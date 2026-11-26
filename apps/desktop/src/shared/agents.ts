@@ -1,0 +1,231 @@
+/**
+ * Coding agents that can be started in the built-in terminal on a task.
+ * Both processes use this: the main process to tell which are installed,
+ * the interface to write the command that starts one.
+ */
+import type { AgentHooks } from './agentStatus'
+export interface SessionAttachment {
+  path: string
+  image: boolean
+}
+
+export interface AgentLaunchOptions {
+  sessionName?: string
+  attachments?: readonly SessionAttachment[]
+  cwd?: string
+  /** Path to a UTF-8 file holding the prompt when it is multi-line or long. */
+  promptFile?: string
+  platform?: string
+  /** Start the agent with CLI arguments that allow all tool calls without prompting. */
+  allowAllTools?: boolean
+}
+
+export interface AgentDef {
+  id: string
+  name: string
+  /** The executable, which is also how the command starts. */
+  command: string
+  /** Options that come between the command and the task. */
+  options?: readonly string[]
+  /** Arguments that resume a previous session by its id, placed before the quoted session id. */
+  resumeArgs: readonly string[]
+  /** The agent can tell what it is doing as it works, by hooks of this kind; see `agentStatus`. */
+  hooks?: AgentHooks
+  /** How file and image attachments are passed when starting an interactive session. */
+  attachMode?: 'at-args' | 'codex-image' | 'prompt-paths'
+  /** CLI flag to grant access to directories containing attached files outside the working directory. */
+  addDirFlag?: string
+  /** CLI flag to set the session's display name on startup. */
+  nameFlag?: string
+  /** CLI arguments added when allow-all-tools is enabled for this agent. */
+  allowAllToolsArgs?: readonly string[]
+  /** Optional agent-specific name for allow-all-tools mode (e.g. Turbo mode). */
+  allowAllToolsLabel?: string
+  /** Explanation when the agent has no separate allow-all-tools flag. */
+  allowAllToolsNote?: string
+}
+
+// Each line is how the agent's own command line takes a starting task, checked
+// against `--help` where the agent was at hand to run it. `hooks` is where the agent's own hooks reference
+// says it can be told to run a command at the moments of its session.
+export const AGENTS: readonly AgentDef[] = [
+  { id: 'claude', name: 'Claude Code', command: 'claude', resumeArgs: ['--resume'], hooks: 'claude', attachMode: 'prompt-paths', addDirFlag: '--add-dir', nameFlag: '--name', allowAllToolsArgs: ['--dangerously-skip-permissions'] },
+  { id: 'cursor', name: 'Cursor', command: 'cursor-agent', resumeArgs: ['--resume'], attachMode: 'prompt-paths', addDirFlag: '--add-dir', allowAllToolsArgs: ['--force'] },
+  { id: 'codex', name: 'Codex', command: 'codex', resumeArgs: ['resume'], attachMode: 'codex-image', allowAllToolsArgs: ['--dangerously-bypass-approvals-and-sandbox'] },
+  // Antigravity CLI takes an initial interactive prompt with --prompt-interactive (`-p`/`--prompt` is headless).
+  { id: 'antigravity', name: 'Antigravity CLI', command: 'agy', options: ['--prompt-interactive'], resumeArgs: ['--conversation'], attachMode: 'prompt-paths', addDirFlag: '--add-dir', allowAllToolsArgs: ['--dangerously-skip-permissions'], allowAllToolsLabel: 'Turbo mode' },
+  // pi's command line: `pi [options] [messages...]`, interactive unless `--print`.
+  { id: 'pi', name: 'pi', command: 'pi', resumeArgs: ['--session-id'], hooks: 'pi', attachMode: 'at-args', nameFlag: '--name', allowAllToolsNote: 'pi already executes all tool calls without prompting.' },
+  // The positional argument of the OpenCode CLI is a folder; the task goes in --prompt.
+  { id: 'opencode', name: 'OpenCode', command: 'opencode', options: ['--prompt'], resumeArgs: ['--session'], hooks: 'opencode', attachMode: 'prompt-paths', allowAllToolsArgs: ['--auto'] },
+  { id: 'copilot', name: 'GitHub Copilot', command: 'copilot', options: ['-i'], resumeArgs: ['--resume'], attachMode: 'prompt-paths', allowAllToolsArgs: ['--allow-all-tools'] },
+]
+
+/** Look up a known agent by its display name (as reported by `agentOfNote`). */
+export function findAgentByName(name: string): AgentDef | undefined {
+  return AGENTS.find((agent) => agent.name === name)
+}
+
+/** The id under which the user types a command of their own. */
+export const CUSTOM_AGENT = 'custom'
+
+/** `text` as one word for a POSIX shell, whatever it contains. */
+export function shellQuote(text: string): string {
+  return `'${text.replaceAll("'", `'\\''`)}'`
+}
+
+/** How attachment paths should be inlined into the prompt text for `agentId`. */
+export function inlineAttachmentMode(agentId: string): 'none' | 'non-images' | 'all' {
+  if (agentId === 'pi') return 'none'
+  if (agentId === 'codex') return 'non-images'
+  return 'all'
+}
+
+/** Format `prompt` with attached file paths according to `mode`. */
+export function formatPromptWithAttachments(prompt: string, attachments: readonly SessionAttachment[], mode: 'none' | 'non-images' | 'all'): string {
+  const trimmed = prompt.trim()
+  const included =
+    mode === 'none' ? [] : mode === 'non-images' ? attachments.filter((att) => !att.image) : attachments
+  if (included.length === 0) return trimmed
+  const lines = included.map((att) => `- ${att.path}`).join('\n')
+  return trimmed ? `${trimmed}\n\nAttached files:\n${lines}` : `Inspect the attached files:\n${lines}`
+}
+
+/** Return a shell argument representing `text`, reading from `promptFile` when provided. */
+export function promptShellArg(text: string, promptFile?: string, platform?: string): string {
+  if (promptFile) {
+    return platform === 'win32'
+      ? `(Get-Content -Raw -Encoding UTF8 '${promptFile.replaceAll("'", "''")}')`
+      : `"$(cat ${shellQuote(promptFile)})"`
+  }
+  return shellQuote(text)
+}
+
+/** Deduplicated parent directories of attachments that live outside `cwd`. */
+export function externalAttachmentDirs(attachments: readonly SessionAttachment[], cwd?: string): string[] {
+  const normalize = (value: string) => value.replace(/\\/g, '/').replace(/\/+$/, '')
+  const base = cwd ? normalize(cwd) : ''
+  const seen = new Set<string>()
+  const dirs: string[] = []
+  for (const att of attachments) {
+    const normalized = normalize(att.path)
+    const slash = normalized.lastIndexOf('/')
+    const parent = slash > 0 ? normalized.slice(0, slash) : slash === 0 ? '/' : ''
+    if (!parent) continue
+    if (base && (parent === base || parent.startsWith(`${base}/`))) continue
+    if (seen.has(parent)) continue
+    seen.add(parent)
+    dirs.push(parent)
+  }
+  return dirs
+}
+
+/**
+ * The command line, as typed in a shell, that starts `agent` on `task`; `extra` are more options, straight after the
+ * command: before its own, which may be the one that takes the task.
+ */
+export function agentCommand(agent: AgentDef, task: string, extra: readonly string[] = [], options: AgentLaunchOptions = {}): string {
+  const permissionArgs = options.allowAllTools && agent.allowAllToolsArgs ? agent.allowAllToolsArgs : []
+  const nameArgs = options.sessionName?.trim() && agent.nameFlag ? [agent.nameFlag, shellQuote(options.sessionName.trim())] : []
+  const attachments = options.attachments ?? []
+  const addDirArgs: string[] = []
+  if (agent.addDirFlag && attachments.length > 0) {
+    for (const dir of externalAttachmentDirs(attachments, options.cwd)) {
+      addDirArgs.push(agent.addDirFlag, shellQuote(dir))
+    }
+  }
+  const attachArgs: string[] = []
+  const atArgs: string[] = []
+  if (agent.attachMode === 'codex-image') {
+    for (const att of attachments) {
+      if (att.image) attachArgs.push('-i', shellQuote(att.path))
+    }
+  } else if (agent.attachMode === 'at-args') {
+    for (const att of attachments) {
+      atArgs.push(shellQuote(`@${att.path}`))
+    }
+  }
+
+  let effectiveTask = task
+  let hasPrompt = Boolean(effectiveTask.trim() || options.promptFile)
+  if (!hasPrompt && agent.attachMode === 'codex-image' && attachArgs.length > 0) {
+    effectiveTask = 'See attached image(s).'
+    hasPrompt = true
+  }
+
+  if (!hasPrompt && atArgs.length === 0) {
+    return [agent.command, ...extra, ...permissionArgs, ...nameArgs, ...addDirArgs].join(' ')
+  }
+
+  const promptArg = hasPrompt ? promptShellArg(effectiveTask, options.promptFile, options.platform) : ''
+  const positionalAgent = !agent.options?.length
+  const needsDoubleDash =
+    positionalAgent &&
+    ((addDirArgs.length > 0 && agent.id === 'claude') ||
+      (attachArgs.length > 0 && agent.id === 'codex') ||
+      (hasPrompt && !options.promptFile && effectiveTask.trimStart().startsWith('-')))
+
+  return [
+    agent.command,
+    ...extra,
+    ...permissionArgs,
+    ...nameArgs,
+    ...addDirArgs,
+    ...attachArgs,
+    ...(needsDoubleDash ? ['--'] : []),
+    ...atArgs,
+    ...(hasPrompt ? [...(agent.options ?? []), promptArg] : []),
+  ].join(' ')
+}
+
+/**
+ * The command line, as typed in a shell, that resumes `agent` on a previous `sessionId`;
+ * `extra` are status/hook options placed straight after the command.
+ */
+export function agentResumeCommand(
+  agent: AgentDef,
+  sessionId: string,
+  extra: readonly string[] = [],
+  options: { allowAllTools?: boolean } = {},
+): string {
+  const permissionArgs = options.allowAllTools && agent.allowAllToolsArgs ? agent.allowAllToolsArgs : []
+  return [agent.command, ...extra, ...permissionArgs, ...agent.resumeArgs, shellQuote(sessionId)].join(' ')
+}
+
+/**
+ * A custom command with `{task}` standing for the task in quotes. Without the
+ * placeholder the task follows the command, as it does for the known agents.
+ */
+export function customAgentCommand(command: string, task: string, options: { promptFile?: string; platform?: string } = {}): string {
+  const quoted = promptShellArg(task, options.promptFile, options.platform)
+  return command.includes('{task}') ? command.replaceAll('{task}', quoted) : `${command} ${quoted}`
+}
+
+/** A short name for the task, usable as a branch and as part of a folder name. */
+export function taskSlug(task: string): string {
+  const slug = task
+    // Decomposed, a letter with an accent is the letter and a mark; the mark goes.
+    .normalize('NFKD')
+    .replace(/\p{M}+/gu, '')
+    // Letters and digits only, with runs of anything else as single hyphens.
+    .replace(/[^a-zA-Z0-9]+/g, '-')
+    .replace(/^-|-$/g, '')
+    .toLowerCase()
+    .slice(0, 40)
+    .replace(/-$/, '')
+  return slug || 'task'
+}
+
+/** Normalize raw prompt or title text into a concise single-line session display name. */
+export function cleanSessionTitle(text: string, max = 56): string {
+  const line =
+    text
+      .split(/\r?\n/)
+      .map((part) => part.trim())
+      .find(Boolean) ?? ''
+  const collapsed = line.replace(/\s+/g, ' ').replace(/^["'`]+|["'`]+$/g, '').trim()
+  if (collapsed.length <= max) return collapsed
+  const cut = collapsed.slice(0, max)
+  const space = cut.lastIndexOf(' ')
+  return (space > max * 0.5 ? cut.slice(0, space) : cut).trim()
+}

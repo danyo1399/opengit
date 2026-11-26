@@ -1,0 +1,537 @@
+/* Agent chat (AgentChatView), shown as a second right panel. */
+.og-chat {
+  overflow: hidden;
+}
+.og-chat__header {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  height: 40px;
+  padding: 0 6px 0 12px;
+  background: var(--bg-panel);
+  border-bottom: 1px solid var(--border);
+}
+.og-chat__title {
+  display: inline-flex;
+  flex: 1;
+  min-width: 0;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+  color: var(--text-strong);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.og-chat__header-actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+}
+.og-chat__minimal-toggle {
+  flex: none;
+  margin-right: 4px;
+  white-space: nowrap;
+}
+.og-chat__controls {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  background: var(--bg-panel);
+  border-bottom: 1px solid var(--border);
+}
+.og-chat__model {
+  flex: 1;
+  min-width: 100px;
+  height: 28px;
+  padding: 0 6px;
+  font: inherit;
+  font-size: var(--font-size-sm);
+  color: var(--text);
+  background: var(--bg-input);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius);
+}
+.og-chat__access {
+  flex: none;
+  margin-left: auto;
+}
+.og-chat__access--full .og-segmented__item--active {
+  color: var(--warning);
+}
+.og-chat__body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--bg-graph);
+}
+.og-chat__transcript-wrap {
+  position: relative;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+.og-chat__transcript {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  padding: var(--space-3);
+  user-select: text;
+  cursor: auto;
+}
+.og-chat__jump {
+  position: absolute;
+  right: 14px;
+  bottom: 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  color: var(--text);
+  background: var(--bg-raised);
+  border: 1px solid var(--border-soft);
+  border-radius: 50%;
+  box-shadow: var(--shadow);
+  cursor: pointer;
+  transition:
+    background 0.12s var(--ease),
+    border-color 0.12s var(--ease),
+    color 0.12s var(--ease);
+}
+.og-chat__jump:hover {
+  color: var(--text-strong);
+  background: var(--bg-hover);
+  border-color: var(--accent);
+}
+.og-chat__transcript .og-empty {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.og-chat__user {
+  align-self: flex-end;
+  max-width: 88%;
+  padding: var(--space-2) var(--space-3);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--text-strong);
+  background: var(--accent-soft);
+  border-radius: var(--radius-lg);
+}
+.og-chat__assistant {
+  max-width: 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--text);
+}
+/* The message reads as part of the conversation: it does not scroll or pad itself as a page would. */
+.og-chat__assistant .og-markdown {
+  flex: none;
+  overflow: visible;
+  padding: 0;
+  background: transparent;
+}
+.og-chat__assistant .og-markdown > :first-child {
+  margin-top: 0;
+}
+.og-chat__assistant .og-markdown > :last-child {
+  margin-bottom: 0;
+}
+.og-chat__thinking {
+  margin-bottom: var(--space-1);
+  font-size: var(--font-size-sm);
+  color: var(--text-muted);
+}
+.og-chat__thinking-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  list-style: none;
+  cursor: pointer;
+  user-select: none;
+}
+.og-chat__thinking-head::-webkit-details-marker {
+  display: none;
+}
+.og-chat__thinking[open] > .og-chat__thinking-head .og-chat__chevron {
+  transform: rotate(90deg);
+}
+.og-chat__thinking--active .og-chat__thinking-label {
+  color: var(--text);
+  animation: og-chat-pulse 1.6s ease-in-out infinite;
+}
+.og-chat__thinking > div {
+  padding: var(--space-1) 0 0 var(--space-3);
+  white-space: pre-wrap;
+  border-left: 2px solid var(--border-soft);
+}
+.og-chat__activity {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 0;
+  font-size: var(--font-size-sm);
+  color: var(--text);
+  user-select: none;
+}
+.og-chat__activity-label {
+  animation: og-chat-pulse 1.6s ease-in-out infinite;
+}
+.og-chat__active-icon {
+  color: var(--accent);
+}
+.og-chat__timer {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-faint);
+}
+.og-chat__timer--active {
+  color: var(--accent);
+}
+@keyframes og-chat-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.55;
+  }
+}
+.og-chat__error,
+.og-chat__notice--error {
+  color: var(--danger);
+}
+.og-chat__notice {
+  font-size: var(--font-size-sm);
+  color: var(--text-muted);
+  text-align: center;
+}
+.og-chat__tool {
+  font-size: var(--font-size-sm);
+  background: var(--bg-panel);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius);
+}
+.og-chat__tool--active {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border-soft));
+}
+.og-chat__tool--error {
+  border-color: var(--danger-soft);
+}
+.og-chat__tool-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 4px 8px;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  background: none;
+  border: 0;
+  cursor: pointer;
+  user-select: none;
+}
+.og-chat__tool-name {
+  flex: none;
+  font-weight: 600;
+}
+.og-chat__tool-summary {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  font-family: var(--font-mono);
+  color: var(--text-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.og-chat__chevron {
+  width: 12px;
+  height: 12px;
+  flex: none;
+  transition: transform 0.12s var(--ease);
+}
+.og-chat__chevron--open {
+  transform: rotate(90deg);
+}
+.og-chat__spin {
+  animation: og-spin 0.9s linear infinite;
+}
+.og-chat__tool-output {
+  max-height: 240px;
+  margin: 0;
+  padding: 6px 8px;
+  overflow: auto;
+  font-family: var(--font-mono);
+  font-size: var(--font-size-mono);
+  white-space: pre-wrap;
+  word-break: break-word;
+  border-top: 1px solid var(--border-soft);
+}
+.og-chat__tool--waiting {
+  background: var(--bg-raised);
+  border-color: var(--warning);
+}
+.og-chat__tool-answer {
+  flex: none;
+  font-size: var(--font-size-xs);
+  color: var(--text-faint);
+}
+.og-chat__tool-answer--denied {
+  color: var(--danger);
+}
+.og-chat__approval-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border-top: 1px solid var(--border-soft);
+  user-select: none;
+}
+.og-chat__approval-ask {
+  margin-right: auto;
+  color: var(--text-muted);
+}
+.og-chat__context {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 6px;
+  padding: 7px var(--space-3) 8px;
+  background: var(--bg-panel);
+  border-top: 1px solid var(--border);
+}
+.og-chat__context + .og-chat__composer {
+  border-top-color: var(--border-soft);
+}
+.og-chat__context-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.og-chat__context-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+.og-chat__context-pin {
+  width: 11px;
+  height: 11px;
+  flex: none;
+  color: var(--text-faint);
+}
+.og-chat__context-count {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  font-weight: 500;
+  letter-spacing: 0;
+  color: var(--text-faint);
+}
+.og-chat__context-clear {
+  padding: 0 4px;
+  font: inherit;
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+  background: none;
+  border: 0;
+  border-radius: var(--radius);
+  cursor: pointer;
+}
+.og-chat__context-clear:hover {
+  color: var(--text-strong);
+  background: var(--bg-hover);
+}
+.og-chat__context-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-height: 96px;
+  overflow-y: auto;
+}
+.og-chat__composer {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 6px;
+  padding: var(--space-2) var(--space-3) var(--space-3);
+  background: var(--bg-panel);
+  border-top: 1px solid var(--border);
+}
+.og-chat__input {
+  width: 100%;
+  min-height: 56px;
+  max-height: min(200px, 35vh);
+  resize: none;
+  overflow-y: hidden;
+  padding: 6px 8px;
+  font: inherit;
+  color: var(--text);
+  background: var(--bg-input);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius);
+  user-select: text;
+  cursor: text;
+}
+.og-chat__input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+.og-chat__composer-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+/* Files and images: waiting in the composer, and on the messages they went with. */
+.og-chat__composer--dropping {
+  background: var(--accent-soft);
+  outline: 2px dashed var(--accent);
+  outline-offset: -4px;
+}
+.og-chat__attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.og-chat__user .og-chat__attachments {
+  margin-bottom: 6px;
+}
+.og-chat__user .og-chat__attachments:last-child {
+  margin-bottom: 0;
+}
+.og-chat__attachment-image {
+  display: block;
+  max-width: min(240px, 100%);
+  max-height: 180px;
+  object-fit: contain;
+  border-radius: var(--radius);
+  background: var(--bg-input);
+}
+.og-chat__chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: min(260px, 100%);
+  height: 28px;
+  padding: 0 4px 0 8px;
+  font-size: var(--font-size-sm);
+  color: var(--text);
+  background: var(--bg-input);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius);
+}
+.og-chat__user .og-chat__chip {
+  padding-right: 8px;
+}
+.og-chat__chip--image {
+  padding-left: 2px;
+}
+/* Colored labels for attached git context (commits, branches, worktrees, and changed files). */
+.og-chat__chip--git {
+  --og-chip-color: var(--accent);
+  height: 24px;
+  gap: 5px;
+  padding: 0 4px 0 8px;
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+  color: var(--text-strong);
+  background: color-mix(in srgb, var(--og-chip-color) 20%, var(--bg-input));
+  border-color: color-mix(in srgb, var(--og-chip-color) 52%, var(--border-soft));
+  border-radius: 999px;
+}
+.og-chat__user .og-chat__chip--git {
+  padding-right: 8px;
+  background: color-mix(in srgb, var(--og-chip-color) 24%, var(--bg-panel));
+}
+[data-theme='light'] .og-chat__chip--git {
+  background: color-mix(in srgb, var(--og-chip-color) 16%, var(--bg-input));
+  border-color: color-mix(in srgb, var(--og-chip-color) 48%, var(--border-soft));
+}
+.og-chat__chip--git .og-btn__icon {
+  color: var(--og-chip-color);
+}
+.og-chat__chip--git .og-chat__chip-remove {
+  color: color-mix(in srgb, var(--og-chip-color) 70%, var(--text-muted));
+  border-radius: 50%;
+}
+.og-chat__chip--git .og-chat__chip-remove:hover {
+  color: var(--text-strong);
+  background: color-mix(in srgb, var(--og-chip-color) 26%, transparent);
+}
+.og-chat__chip--commit {
+  --og-chip-color: var(--branch-3);
+}
+.og-chat__chip--branch {
+  --og-chip-color: var(--branch-0);
+}
+.og-chat__chip--worktree {
+  --og-chip-color: var(--branch-2);
+}
+.og-chat__chip--file {
+  --og-chip-color: var(--branch-1);
+}
+.og-chat__chip-thumb {
+  width: 22px;
+  height: 22px;
+  flex: none;
+  object-fit: cover;
+  border-radius: calc(var(--radius) - 2px);
+}
+.og-chat__chip-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.og-chat__chip-remove {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  color: var(--text-muted);
+  background: none;
+  border: 0;
+  border-radius: var(--radius);
+  cursor: pointer;
+}
+.og-chat__chip-remove:hover {
+  color: var(--text-strong);
+  background: var(--bg-raised);
+}
+.og-chat__chip-remove svg {
+  width: 12px;
+  height: 12px;
+}
+.og-chat__composer-note {
+  font-size: var(--font-size-sm);
+  color: var(--warning);
+}
+.og-chat__composer-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-right: auto;
+}

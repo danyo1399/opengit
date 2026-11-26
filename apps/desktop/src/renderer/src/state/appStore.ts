@@ -1,0 +1,530 @@
+/**
+ * Application state: which tabs are open, settings, and the busy/progress
+ * state the main process reports for each repository.
+ */
+import { create } from 'zustand'
+import type { StoreApi } from 'zustand'
+import type { GitProgress } from '@opengit/core'
+import type { AppInfo, AppSettings, OpenTabs, RecentRepo, RepoChangeReason, RepoInfo, SavedActiveTab, SavedAgentSession, Workspace } from '@shared/types'
+import { parseOpenTabs, snapshotOpenTabs } from '@shared/openTabs'
+import { mergeSavedAgentSessions, sameSessionPath } from '@shared/savedAgentSessions'
+import { DEFAULT_SETTINGS, mergeSettings, type SettingsPatch } from '@shared/settings'
+import { DEFAULT_PROFILE, type ProfileList } from '@shared/profiles'
+import { setGitHubHosts } from '@shared/github'
+import { api, errorMessage } from '@renderer/api/client'
+import { setHighlightTheme } from '@renderer/components/diff/highlight'
+import { createRepoStore, type RepoState } from '@renderer/state/repoStore'
+import { closeTerminals } from '@renderer/state/actions/terminal'
+import { followLink } from '@renderer/state/actions/links'
+import { toast } from '@renderer/state/uiStore'
+import { baseName } from '@renderer/util/format'
+import { samePath } from '@renderer/util/paths'
+
+export type Tab =
+  | { id: string; kind: 'repo'; repoPath: string; commonDir: string; name: string; worktree?: string }
+  | { id: string; kind: 'launchpad' }
+  | { id: string; kind: 'preferences' }
+  | { id: string; kind: 'activity' }
+
+const LAUNCHPAD_TAB: Tab = { id: 'launchpad', kind: 'launchpad' }
+const PREFERENCES_TAB: Tab = { id: 'preferences', kind: 'preferences' }
+const ACTIVITY_TAB: Tab = { id: 'activity', kind: 'activity' }
+/** Where earlier versions kept the open tabs; read once, when the main process has none written down yet. */
+const LEGACY_TABS_STORAGE_KEY = 'opengit.open-tabs'
+
+
+export interface AppState {
+  info: AppInfo | null
+  settings: AppSettings
+  recentRepos: RecentRepo[]
+  workspaces: Workspace[]
+  favorites: RecentRepo[]
+  /** The profiles, and which one the app runs in. */
+  profiles: ProfileList
+  /** The GitHub Enterprise Server hosts `gh` is signed in to, which count as GitHub beside github.com. */
+  githubHosts: string[]
+  tabs: Tab[]
+  /** The page shown in the preferences tab, by the id of its section. */
+  preferencesSection: string
+  /** The tab on screen; null is the welcome screen. */
+  activeTabId: string | null
+  /** Stores of the repositories open in tabs, by repository path. */
+  repoStores: Record<string, StoreApi<RepoState>>
+  /** Paused agent sessions remembered from earlier runs, awaiting lazy resume or dismissal. */
+  savedAgentSessions: SavedAgentSession[]
+  /** Label of the operation in progress, by repository path. */
+  busy: Record<string, string | undefined>
+  progress: Record<string, GitProgress | undefined>
+
+  bootstrap: () => Promise<void>
+  /** Forget one paused saved agent session and update disk. */
+  dismissSavedAgentSession: (id: string) => void
+  /** Rename one paused saved agent session and update disk. */
+  renameSavedAgentSession: (id: string, sessionName: string) => void
+  /** Forget every paused saved agent session whose folder is `cwd` and update disk. */
+  dismissSavedAgentSessionsForCwd: (cwd: string) => void
+  updateSettings: (patch: SettingsPatch) => Promise<void>
+  /** Accept settings pushed from the main process unless this window still has its own saves in flight. */
+  receiveSettings: (settings: AppSettings) => void
+  openRepo: (target: string, options?: { activate?: boolean }) => Promise<Tab | null>
+  openWorkspace: (workspace: Workspace) => Promise<void>
+  closeTab: (id: string) => void
+  /** Unwatch and discard a cached repository store, e.g. after a linked worktree is removed. */
+  forgetRepoStore: (repoPath: string) => void
+  activateTab: (id: string | null) => void
+  showLaunchpad: () => void
+  showPreferences: (section?: string) => void
+  refreshProfiles: () => Promise<void>
+  /** Note the GitHub hosts `gh` is signed in to, once the main process has asked: repositories on them count as GitHub's. */
+  noteGitHubHosts: (hosts: readonly string[]) => void
+  showActivity: () => void
+  goHome: () => void
+  refreshRecents: () => Promise<void>
+  /** Add the repository to the favorites, or take it out. */
+  toggleFavorite: (repo: RecentRepo) => Promise<void>
+  /** Show the favorite at `index`: its tab if it is open, else open it. */
+  openFavorite: (index: number) => void
+  refreshWorkspaces: () => Promise<void>
+  repoChanged: (repoPath: string, reason: RepoChangeReason) => void
+  setBusy: (repoPath: string, label: string | undefined) => void
+  setProgress: (repoPath: string, progress: GitProgress | undefined) => void
+}
+
+/** Apply the theme and text size preference to the document. */
+function applyTheme(settings: AppSettings): void {
+  const root = document.documentElement
+  root.dataset.theme = settings.theme
+  root.dataset.uiScale = settings.uiScale
+  void setHighlightTheme(settings.theme)
+}
+
+/** The repositories open last time: the main process's record, else what an earlier version left in local storage (default profile only). */
+function savedOpenTabs(saved: OpenTabs | null, isDefaultProfile: boolean): OpenTabs {
+  if (saved) {
+    if (isDefaultProfile) {
+      try {
+        localStorage.removeItem(LEGACY_TABS_STORAGE_KEY)
+      } catch {
+        // Ignore storage errors.
+      }
+    }
+    return saved
+  }
+  if (!isDefaultProfile) return { repoPaths: [], activeTab: null }
+  try {
+    const raw = localStorage.getItem(LEGACY_TABS_STORAGE_KEY)
+    localStorage.removeItem(LEGACY_TABS_STORAGE_KEY)
+    const legacy: unknown = JSON.parse(raw ?? '[]')
+    return parseOpenTabs(legacy) ?? { repoPaths: [], activeTab: null }
+  } catch {
+    return { repoPaths: [], activeTab: null }
+  }
+}
+
+/** The settings saves still to finish, in the order they were asked for. */
+let savingSettings: Promise<void> = Promise.resolve()
+/** Number of `updateSettings` calls still in flight, so an earlier save's broadcast cannot overwrite a newer optimistic value. */
+let pendingSettingsSaves = 0
+/** Whether `bootstrap` has loaded saved agent sessions yet; nothing writes before then. */
+let agentSessionsBootstrapped = false
+/** Last JSON written for saved agent sessions, to skip redundant writes. */
+let writtenSavedSessions = ''
+
+/** Extract currently running resumable agent sessions from one repository store. */
+function liveSessionsOf(repoPath: string, store: StoreApi<RepoState>): SavedAgentSession[] {
+  const result: SavedAgentSession[] = []
+  for (const tab of store.getState().terminals) {
+    const agent = tab.agent
+    if (tab.exitCode !== null || !agent?.id || !agent.sessionId || agent.status?.activity === 'ended') continue
+    result.push({
+      id: tab.id,
+      repoPath,
+      cwd: tab.cwd ?? repoPath,
+      agentId: agent.id,
+      agentName: agent.name,
+      sessionId: agent.sessionId,
+      task: agent.task,
+      ...(agent.sessionName ? { sessionName: agent.sessionName } : {}),
+      savedAt: agent.savedAt ?? Date.now(),
+    })
+  }
+  return result
+}
+
+/** Write every paused and currently running resumable agent session to disk when the list changes. */
+export function syncSavedAgentSessions(): void {
+  if (!agentSessionsBootstrapped) return
+  const { savedAgentSessions, repoStores } = useApp.getState()
+  const live = Object.entries(repoStores).flatMap(([repoPath, store]) => liveSessionsOf(repoPath, store))
+  const merged = mergeSavedAgentSessions(savedAgentSessions, live)
+  const text = JSON.stringify(merged)
+  if (text === writtenSavedSessions) return
+  writtenSavedSessions = text
+  api.app.setSavedAgentSessions(merged).catch(() => {
+    // Tried again on the next change.
+    writtenSavedSessions = ''
+  })
+}
+
+export const useApp = create<AppState>()((set, get) => ({
+  info: null,
+  settings: DEFAULT_SETTINGS,
+  recentRepos: [],
+  workspaces: [],
+  favorites: [],
+  profiles: { current: DEFAULT_PROFILE.id, profiles: [] },
+  githubHosts: [],
+  tabs: [],
+  activeTabId: null,
+  preferencesSection: 'general',
+  repoStores: {},
+  savedAgentSessions: [],
+  busy: {},
+  progress: {},
+
+  bootstrap: async () => {
+    const [info, settings, recentRepos, workspaces, favorites, profiles, launchPaths, openTabs, savedAgentSessions] = await Promise.all([
+      api.app.getInfo(),
+      api.app.getSettings(),
+      api.app.getRecentRepos(),
+      api.app.getWorkspaces(),
+      api.app.getFavorites(),
+      api.app.listProfiles(),
+      api.app.getLaunchPaths(),
+      api.app.getOpenTabs().catch(() => null),
+      api.app.getSavedAgentSessions().catch(() => [] as SavedAgentSession[]),
+    ])
+    applyTheme(settings)
+    agentSessionsBootstrapped = true
+    set({ info, settings, recentRepos, workspaces, favorites, profiles, savedAgentSessions })
+
+    // Repositories named on the command line win over the ones reopened from last time.
+    const saved = savedOpenTabs(openTabs, profiles.current === DEFAULT_PROFILE.id)
+    const fromLaunch = launchPaths.length > 0
+    const targets = fromLaunch ? launchPaths : settings.reopenLastTabs ? saved.repoPaths : []
+    const wantedActive = !fromLaunch && settings.reopenLastTabs ? saved.activeTab : null
+    if (targets.length === 0) {
+      if (settings.startInLaunchpad) set({ tabs: [LAUNCHPAD_TAB], activeTabId: LAUNCHPAD_TAB.id })
+    } else {
+      let opened = 0
+      let matchedActive: Tab | null = null
+      for (const target of targets) {
+        const tab = await get().openRepo(target, { activate: false })
+        if (!tab) continue
+        opened++
+        if (
+          wantedActive?.kind === 'repo' &&
+          (samePath(target, wantedActive.repoPath) || (tab.kind === 'repo' && samePath(tab.repoPath, wantedActive.repoPath)))
+        ) {
+          matchedActive = tab
+        }
+      }
+      if (opened === 0) {
+        if (settings.startInLaunchpad) set({ tabs: [LAUNCHPAD_TAB], activeTabId: LAUNCHPAD_TAB.id })
+      } else if (wantedActive?.kind === 'launchpad') {
+        get().showLaunchpad()
+      } else {
+        const repoTabs = get().tabs.filter((tab) => tab.kind === 'repo')
+        const active = matchedActive && repoTabs.some((tab) => tab.id === matchedActive.id) ? matchedActive : repoTabs.at(-1)
+        if (active) get().activateTab(active.id)
+      }
+    }
+    // A link the system handed over before the interface listened is followed now; from now on each arrives as it comes.
+    for (const link of await api.app.takeLinks().catch(() => [])) void followLink(link)
+  },
+
+  updateSettings: async (patch) => {
+    // Applied at once, as an input bound to a setting has to show the key just typed in this render: one
+    // that waits for the save is put back to its old value and then set from outside, and its caret jumps to the end.
+    const optimistic = mergeSettings(get().settings, patch)
+    applyTheme(optimistic)
+    set({ settings: optimistic })
+    pendingSettingsSaves++
+    // Saved one at a time and in order, as each keystroke is a save of its own.
+    const saved = savingSettings.then(() => api.app.updateSettings(patch))
+    const queued = (savingSettings = saved.then(
+      () => {},
+      () => {},
+    ))
+    try {
+      const settings = await saved
+      // Only the last save's answer is taken: an earlier one would undo what was typed since.
+      if (savingSettings !== queued) return
+      applyTheme(settings)
+      set({ settings })
+    } catch (error) {
+      toast('error', 'Could not save settings', errorMessage(error))
+    } finally {
+      pendingSettingsSaves--
+    }
+  },
+
+  receiveSettings: (settings) => {
+    if (pendingSettingsSaves > 0) return
+    applyTheme(settings)
+    set({ settings })
+  },
+
+  openRepo: async (target, options = {}) => {
+    let info: RepoInfo | null
+    try {
+      info = await api.repo.inspect(target)
+      if (!info) {
+        toast('error', 'Not a Git repository', `"${target}" is not inside a Git repository.`)
+        return null
+      }
+    } catch (error) {
+      toast('error', 'Could not open the repository', errorMessage(error))
+      return null
+    }
+
+    const repoPath = info.path
+    const commonDir = info.commonDir
+    const name = info.name
+    const worktree = info.isLinkedWorktree ? baseName(repoPath) : undefined
+
+    const state = get()
+    const existing = state.tabs.find((tab) => tab.kind === 'repo' && samePath(tab.repoPath, repoPath))
+    if (existing) {
+      if (options.activate !== false) set({ activeTabId: existing.id })
+      return existing
+    }
+
+    const tab: Tab = { id: `repo:${repoPath}`, kind: 'repo', repoPath, commonDir, name, ...(worktree ? { worktree } : {}) }
+    const cached = state.repoStores[repoPath]
+    const store = cached ?? createRepoStore(repoPath, () => get().settings, info)
+    set((current) => {
+      // Worktrees of an already-open repository switch that tab in place instead of opening another tab.
+      const sameRepo = current.tabs.find((item) => item.kind === 'repo' && samePath(item.commonDir, commonDir))
+      const tabs = sameRepo ? current.tabs.map((item) => (item === sameRepo ? tab : item)) : [...current.tabs, tab]
+      const activeTabId =
+        options.activate === false
+          ? sameRepo && current.activeTabId === sameRepo.id
+            ? tab.id
+            : current.activeTabId
+          : tab.id
+      return {
+        tabs,
+        activeTabId,
+        repoStores: { ...current.repoStores, [repoPath]: store },
+      }
+    })
+    void api.repo.watch(repoPath)
+    void api.app.addRecentRepo(info.mainWorktreePath ?? repoPath).then(() => get().refreshRecents())
+    if (cached) void store.getState().refresh('refs')
+    else void store.getState().init()
+    return tab
+  },
+
+  openWorkspace: async (workspace) => {
+    for (const repoPath of workspace.repoPaths) {
+      await get().openRepo(repoPath, { activate: false })
+    }
+    const last = get().tabs.filter((tab) => tab.kind === 'repo').at(-1)
+    if (last) get().activateTab(last.id)
+  },
+
+  dismissSavedAgentSession: (id) => {
+    set((state) => ({ savedAgentSessions: state.savedAgentSessions.filter((session) => session.id !== id) }))
+    syncSavedAgentSessions()
+  },
+
+  renameSavedAgentSession: (id, sessionName) => {
+    const trimmed = sessionName.trim()
+    set((state) => ({
+      savedAgentSessions: state.savedAgentSessions.map((session) => {
+        if (session.id !== id) return session
+        const { sessionName: _prev, ...rest } = session
+        return trimmed ? { ...rest, sessionName: trimmed } : rest
+      }),
+    }))
+    syncSavedAgentSessions()
+  },
+
+  dismissSavedAgentSessionsForCwd: (cwd) => {
+    set((state) => ({ savedAgentSessions: state.savedAgentSessions.filter((session) => !sameSessionPath(session.cwd, cwd)) }))
+    syncSavedAgentSessions()
+  },
+
+  closeTab: (id) => {
+    const { tabs } = get()
+    const index = tabs.findIndex((tab) => tab.id === id)
+    if (index < 0) return
+    const closing = tabs[index]
+    const remaining = tabs.filter((tab) => tab.id !== id)
+    const activeId = get().activeTabId === id ? (remaining[Math.min(index, remaining.length - 1)]?.id ?? null) : get().activeTabId
+    set({ tabs: remaining, activeTabId: activeId })
+
+    if (closing.kind === 'repo') {
+      const stillOpen = remaining.some((tab) => tab.kind === 'repo' && samePath(tab.commonDir, closing.commonDir))
+      if (!stillOpen) {
+        const repoStores = { ...get().repoStores }
+        const pausedFromClosed: SavedAgentSession[] = []
+        for (const [storePath, store] of Object.entries(repoStores)) {
+          const storeCommon = store.getState().info?.commonDir
+          if (samePath(storePath, closing.repoPath) || (storeCommon && samePath(storeCommon, closing.commonDir))) {
+            void api.repo.unwatch(storePath)
+            // Keep resumable sessions paused for when the repository is opened again.
+            pausedFromClosed.push(...liveSessionsOf(storePath, store))
+            // Its shells must not outlive the repository's view.
+            closeTerminals(store)
+            delete repoStores[storePath]
+          }
+        }
+        set((state) => ({
+          repoStores,
+          ...(pausedFromClosed.length > 0
+            ? { savedAgentSessions: mergeSavedAgentSessions(state.savedAgentSessions, pausedFromClosed) }
+            : {}),
+        }))
+        syncSavedAgentSessions()
+      }
+    }
+  },
+
+  forgetRepoStore: (repoPath) => {
+    const repoStores = { ...get().repoStores }
+    let changed = false
+    for (const [storePath, store] of Object.entries(repoStores)) {
+      if (!samePath(storePath, repoPath)) continue
+      void api.repo.unwatch(storePath)
+      closeTerminals(store)
+      delete repoStores[storePath]
+      changed = true
+    }
+    const hadSaved = get().savedAgentSessions.some((session) => sameSessionPath(session.cwd, repoPath))
+    if (changed || hadSaved) {
+      set((state) => ({
+        ...(changed ? { repoStores } : {}),
+        ...(hadSaved ? { savedAgentSessions: state.savedAgentSessions.filter((session) => !sameSessionPath(session.cwd, repoPath)) } : {}),
+      }))
+      syncSavedAgentSessions()
+    }
+  },
+
+  activateTab: (id) => set({ activeTabId: id }),
+
+  showLaunchpad: () =>
+    set((state) => ({
+      tabs: state.tabs.some((tab) => tab.id === LAUNCHPAD_TAB.id) ? state.tabs : [...state.tabs, LAUNCHPAD_TAB],
+      activeTabId: LAUNCHPAD_TAB.id,
+    })),
+
+  showPreferences: (section = 'general') =>
+    set((state) => ({
+      tabs: state.tabs.some((tab) => tab.id === PREFERENCES_TAB.id) ? state.tabs : [...state.tabs, PREFERENCES_TAB],
+      activeTabId: PREFERENCES_TAB.id,
+      preferencesSection: section,
+    })),
+
+  noteGitHubHosts: (hosts) => {
+    setGitHubHosts(hosts)
+    // Kept in the state too, so that what depends on it is drawn again.
+    set({ githubHosts: [...hosts] })
+  },
+
+  refreshProfiles: async () => {
+    try {
+      set({ profiles: await api.app.listProfiles() })
+    } catch (error) {
+      toast('error', 'Could not read the profiles', errorMessage(error))
+    }
+  },
+
+  showActivity: () =>
+    set((state) => ({
+      tabs: state.tabs.some((tab) => tab.id === ACTIVITY_TAB.id) ? state.tabs : [...state.tabs, ACTIVITY_TAB],
+      activeTabId: ACTIVITY_TAB.id,
+    })),
+
+  goHome: () => set({ activeTabId: null }),
+
+  refreshRecents: async () => {
+    try {
+      set({ recentRepos: await api.app.getRecentRepos() })
+    } catch {
+      // Recents are a convenience; ignore failures.
+    }
+  },
+
+  toggleFavorite: async (repo) => {
+    try {
+      const favorite = !get().favorites.some((item) => item.path === repo.path)
+      set({ favorites: await api.app.setFavorite(repo, favorite) })
+    } catch {
+      // Favorites are a convenience; ignore failures.
+    }
+  },
+
+  openFavorite: (index) => {
+    const favorite = get().favorites[index]
+    if (!favorite) return
+    const open = get().tabs.find((tab): tab is Extract<Tab, { kind: 'repo' }> => tab.kind === 'repo' && tab.repoPath === favorite.path)
+    if (open) get().activateTab(open.id)
+    else void get().openRepo(favorite.path)
+  },
+
+  refreshWorkspaces: async () => {
+    try {
+      set({ workspaces: await api.app.getWorkspaces() })
+    } catch {
+      // Workspaces are a convenience; ignore failures.
+    }
+  },
+
+  repoChanged: (repoPath, reason) => {
+    const store = get().repoStores[repoPath]
+    if (store) void store.getState().refresh(reason)
+  },
+
+  setBusy: (repoPath, label) =>
+    set((state) => {
+      if (state.busy[repoPath] === label) return state
+      const busy = { ...state.busy }
+      if (label) busy[repoPath] = label
+      else delete busy[repoPath]
+      return { busy }
+    }),
+
+  setProgress: (repoPath, progress) =>
+    set((state) => {
+      const next = { ...state.progress }
+      if (progress) next[repoPath] = progress
+      else delete next[repoPath]
+      return { progress: next }
+    }),
+}))
+
+/** Runs once per window, even when React StrictMode mounts twice in development. */
+let bootPromise: Promise<void> | null = null
+
+/** The launch sequence; call once when the window opens. */
+export function bootstrapApp(): Promise<void> {
+  if (bootPromise) return bootPromise
+  bootPromise = (async () => {
+    await useApp.getState().bootstrap()
+    // Written down by the main process at once, so that they survive however the app comes to an end:
+    // local storage reaches the disk only some time later, and not at all when the app is killed.
+    let written = ''
+    let lastActive: SavedActiveTab | null = null
+    const persist = () => {
+      const { tabs, activeTabId } = useApp.getState()
+      const snapshot = snapshotOpenTabs(tabs, activeTabId, lastActive)
+      lastActive = snapshot.activeTab
+      const text = JSON.stringify(snapshot)
+      if (text === written) return
+      written = text
+      api.app.setOpenTabs(snapshot).catch(() => {
+        // Tried again on the next change.
+        written = ''
+      })
+    }
+    // What opening the app opened counts as open too: it was open before anything listened for a change.
+    persist()
+    syncSavedAgentSessions()
+    useApp.subscribe((state, previous) => {
+      if (state.tabs !== previous.tabs || state.activeTabId !== previous.activeTabId) persist()
+    })
+  })()
+  return bootPromise
+}

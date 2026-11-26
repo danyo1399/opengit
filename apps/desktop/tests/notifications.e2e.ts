@@ -1,0 +1,212 @@
+import { promises as fs } from 'node:fs'
+import path from 'node:path'
+import { afterEach, describe, expect, test } from 'vitest'
+import { createFixture, cleanupFixtures } from './fixture'
+import { configureAi, launchApp, standInAgentModel, waitFor, type LaunchedApp } from './harness'
+
+let app: LaunchedApp | null = null
+const cleanups: (() => Promise<void>)[] = []
+
+afterEach(async () => {
+  await app?.close()
+  app = null
+  for (const cleanup of cleanups.splice(0)) await cleanup()
+  await cleanupFixtures()
+})
+
+interface LoggedNotification {
+  id: string
+  title: string
+  body: string
+}
+
+async function readOsNotifications(userDataDir: string): Promise<LoggedNotification[]> {
+  const text = await fs.readFile(path.join(userDataDir, 'notifications.jsonl'), 'utf8').catch(() => '')
+  return text
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line) as LoggedNotification)
+}
+
+const STAND_IN_CLAUDE_NOTIFY = `#!/usr/bin/env node
+const fs = require('node:fs')
+const path = require('node:path')
+const { spawnSync } = require('node:child_process')
+const args = process.argv.slice(2)
+const at = args.indexOf('--settings')
+if (at < 0) process.exit(2)
+const settings = JSON.parse(fs.readFileSync(args[at + 1], 'utf8'))
+const base = { session_id: 'session-notify-1', cwd: process.cwd(), transcript_path: '/nowhere.jsonl', permission_mode: 'default' }
+const tell = (event, fields) => {
+  const hook = settings.hooks[event]?.[0]?.hooks?.[0]
+  if (!hook) return
+  spawnSync(hook.command, hook.args ?? [], { input: JSON.stringify({ ...base, hook_event_name: event, ...fields }), encoding: 'utf8' })
+}
+tell('SessionStart', { source: 'startup' })
+spawnSync('sleep', ['0.2'])
+tell('UserPromptSubmit', { prompt: 'Implement notifications' })
+while (!fs.existsSync(path.join(process.cwd(), 'finish-agent'))) {
+  spawnSync('sleep', ['0.05'])
+}
+tell('Stop', { last_assistant_message: 'Notification bell implemented.' })
+spawnSync('sleep', ['0.1'])
+tell('SessionEnd', { reason: 'other' })
+`
+
+describe('notification bell and OS notifications', () => {
+  test('notifies on AI agent completion, navigates to source without auto-marking read, and supports mark as read + show all', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+      await fs.mkdir(f.path('bin'), { recursive: true })
+      await fs.writeFile(path.join(f.path('bin'), 'claude'), STAND_IN_CLAUDE_NOTIFY)
+      await fs.chmod(path.join(f.path('bin'), 'claude'), 0o755)
+      await fs.mkdir(f.path('home'), { recursive: true })
+    })
+
+    app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin'), home: fixture.path('home') })
+    const { page, userDataDir, screenshot } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('graph-row').first().waitFor()
+
+    // No unread badge initially, and popover shows empty state.
+    expect(await page.getByTestId('notification-badge').count()).toBe(0)
+    await page.getByTestId('notification-bell').click()
+    await page.getByTestId('notification-popover').waitFor()
+    await page.getByText('No notifications yet').waitFor()
+    await page.keyboard.press('Escape')
+    await page.getByTestId('notification-popover').waitFor({ state: 'detached' })
+
+    // Start Claude Code in the checkout.
+    await page.getByRole('radio', { name: 'Agents' }).click()
+    await page.getByTestId('agents-view').waitFor()
+    await page.getByTestId('agent-card').first().getByRole('button', { name: 'Worktree actions' }).click()
+    await page.getByRole('menuitem', { name: 'Start Agent Session' }).hover()
+    await page.getByRole('menuitem', { name: 'Claude Code' }).click()
+
+    // Wait until the agent is actively working, then hide the terminal and switch to Launchpad.
+    await expect.poll(() => page.getByTestId('agent-session').getAttribute('data-activity'), { timeout: 20_000 }).toBe('working')
+    await page.getByTestId('terminal-hide').click()
+    await expect.poll(() => page.getByTestId('terminal-panel').isVisible()).toBe(false)
+    await page.getByRole('tab', { name: 'Launchpad' }).click()
+    await page.getByTestId('repo-view').waitFor({ state: 'detached' })
+
+    // Signal the agent to finish while the user is away on Launchpad.
+    await fs.writeFile(path.join(fixture.dir, 'finish-agent'), '')
+
+    // Unread badge appears and OS notification was sent.
+    await expect.poll(() => page.getByTestId('notification-badge').innerText(), { timeout: 15_000 }).toBe('1')
+    const osNotifs = await waitFor(() => readOsNotifications(userDataDir), (list) => list.length === 1, 'OS notification for agent completion')
+    expect(osNotifs[0].title).toBe('Claude Code completed')
+    expect(osNotifs[0].body).toContain('Notification bell implemented.')
+
+    // Open the popover and click the notification: navigates back to the repo and opens its terminal, without marking read.
+    await page.getByTestId('notification-bell').click()
+    const popover = page.getByTestId('notification-popover')
+    await popover.waitFor()
+    const item = popover.getByTestId('notification-item')
+    expect(await item.count()).toBe(1)
+    expect(await item.getAttribute('data-read')).toBe('false')
+    expect(await item.innerText()).toContain('Claude Code completed')
+    await screenshot('notification-popover-unread')
+
+    await item.getByTestId('notification-open').click()
+    await popover.waitFor({ state: 'detached' })
+    await page.getByTestId('repo-view').waitFor()
+    await expect.poll(() => page.getByTestId('terminal-panel').isVisible()).toBe(true)
+
+    // Still unread after clicking to navigate.
+    expect(await page.getByTestId('notification-badge').innerText()).toBe('1')
+
+    // Explicitly mark as read: badge clears and read notification is hidden by default.
+    await page.getByTestId('notification-bell').click()
+    await popover.waitFor()
+    await popover.getByTestId('notification-mark-read').click()
+    await expect.poll(() => page.getByTestId('notification-badge').count()).toBe(0)
+    await expect.poll(() => popover.getByTestId('notification-item').count()).toBe(0)
+    await popover.getByText('No unread notifications').waitFor()
+
+    // Turning on Show all reveals the read notification.
+    await popover.getByTestId('notifications-show-all').click()
+    await expect.poll(() => popover.getByTestId('notification-item').count()).toBe(1)
+    expect(await popover.getByTestId('notification-item').getAttribute('data-read')).toBe('true')
+    expect(await popover.getByTestId('notification-mark-read').count()).toBe(0)
+  })
+
+  test('notifies on AI chat completion, navigates to chat panel, and respects OS notification toggle', async () => {
+    let releaseReply!: () => void
+    const replyHold = new Promise<void>((resolve) => {
+      releaseReply = resolve
+    })
+    const model = await standInAgentModel({ replyHold })
+    cleanups.push(model.close)
+
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+    })
+
+    app = await launchApp({ openPath: fixture.dir })
+    const { page, userDataDir } = app
+    await page.getByTestId('repo-view').waitFor()
+    await configureAi(page, model.url, 'stand-in', 'openai', 'stand-in-key')
+
+    await page.getByTestId('toolbar-chat').click()
+    await page.getByTestId('agent-chat').waitFor()
+    await expect.poll(() => page.getByTestId('chat-model').inputValue()).toBe('standin/stand-in')
+
+    // Enable Full access so the tool call completes without approval, then send a prompt.
+    await page.getByRole('radio', { name: 'Full access' }).click()
+    await page.getByTestId('chat-input').fill('What does echo print?')
+    await page.getByTestId('chat-input').press('Enter')
+
+    // Wait for the tool call to run, then close chat and switch to Launchpad before the model answers.
+    await waitFor(() => model.requests.length, (count) => count >= 2, 'second model request')
+    await page.getByTestId('chat-close').click()
+    await page.getByTestId('chat-panel').waitFor({ state: 'detached' })
+    await page.getByRole('tab', { name: 'Launchpad' }).click()
+    await page.getByTestId('repo-view').waitFor({ state: 'detached' })
+
+    // Allow the chat response to finish.
+    releaseReply()
+
+    // Notification badge updates to 1 and OS notification was logged.
+    await expect.poll(() => page.getByTestId('notification-badge').innerText(), { timeout: 15_000 }).toBe('1')
+    const firstOs = await waitFor(() => readOsNotifications(userDataDir), (list) => list.length === 1, 'OS notification for chat completion')
+    expect(firstOs[0].title).toBe('Agent chat completed')
+    expect(firstOs[0].body).toContain('The command printed')
+
+    // Clicking the notification returns to the repo and opens the chat panel, keeping it unread.
+    await page.getByTestId('notification-bell').click()
+    const popover = page.getByTestId('notification-popover')
+    await popover.waitFor()
+    await popover.getByTestId('notification-open').click()
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('chat-panel').waitFor()
+    expect(await page.getByTestId('notification-badge').innerText()).toBe('1')
+
+    // Turn off OS notifications in the popover and run a second prompt.
+    await page.getByTestId('notification-bell').click()
+    await popover.waitFor()
+    await popover.getByTestId('notifications-system-toggle').click()
+    await expect.poll(async () => popover.getByTestId('notifications-system-toggle').getAttribute('aria-checked')).toBe('false')
+    await page.keyboard.press('Escape')
+
+    await page.getByTestId('chat-input').fill('Run again please')
+    await page.getByTestId('chat-input').press('Enter')
+    await expect.poll(() => page.getByTestId('notification-badge').innerText(), { timeout: 15_000 }).toBe('2')
+
+    // OS notification log still has only the first notification because OS notifications were turned off.
+    expect(await readOsNotifications(userDataDir)).toHaveLength(1)
+
+    // Mark all read clears the badge and hides both until Show all is enabled.
+    await page.getByTestId('notification-bell').click()
+    await popover.waitFor()
+    await popover.getByTestId('notifications-mark-all-read').click()
+    await expect.poll(() => page.getByTestId('notification-badge').count()).toBe(0)
+    await expect.poll(() => popover.getByTestId('notification-item').count()).toBe(0)
+
+    await popover.getByTestId('notifications-show-all').click()
+    await expect.poll(() => popover.getByTestId('notification-item').count()).toBe(2)
+  })
+})

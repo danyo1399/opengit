@@ -1,0 +1,194 @@
+import type { ReactNode } from 'react'
+import { Download, FolderGit2, FolderPlus, Layers, Ellipsis, Star } from 'lucide-react'
+import type { LucideIcon } from 'lucide-react'
+import type { RecentRepo } from '@shared/types'
+import { api } from '@renderer/api/client'
+import { useApp } from '@renderer/state/appStore'
+import { cloneRepository, initRepository, openRepository, revealInFolder } from '@renderer/state/actions'
+import { createWorkspaceDialog } from '@renderer/state/actions/workspaces'
+import { confirm } from '@renderer/ui/confirm'
+import { openContextMenu, type MenuItem } from '@renderer/state/uiStore'
+import { IconButton } from '@renderer/ui/Button'
+import { countLabel } from '@renderer/util/format'
+import { cx } from '@renderer/util/cx'
+import { AppLogo } from '@renderer/shell/TabBar'
+
+async function removeWorkspace(id: string): Promise<void> {
+  const confirmed = await confirm({
+    title: 'Remove this workspace?',
+    description: 'The repositories stay on disk; only the grouping is removed.',
+    confirmLabel: 'Remove workspace',
+    danger: true,
+  })
+  if (confirmed) {
+    await api.app.deleteWorkspace(id)
+    await useApp.getState().refreshWorkspaces()
+  }
+}
+
+function ActionCard({ icon: Icon, title, description, onClick }: { icon: LucideIcon; title: string; description: string; onClick: () => void }) {
+  return (
+    <button type="button" className="og-welcome__card" onClick={onClick}>
+      <Icon className="og-welcome__card-icon" aria-hidden />
+      <span className="og-welcome__card-title">{title}</span>
+      <span className="og-welcome__card-text">{description}</span>
+    </button>
+  )
+}
+
+function Section({ title, action, children }: { title: string; action?: ReactNode; children: ReactNode }) {
+  return (
+    <section className="og-welcome__section">
+      <div className="og-welcome__section-head">
+        <h2>{title}</h2>
+        {action}
+      </div>
+      {children}
+    </section>
+  )
+}
+
+/**
+ * A repository of the lists: opened by a click, with its menu on a right-click, and a star that
+ * adds it to the favorites or takes it out of them.
+ */
+function RepoRow({ repo, menu }: { repo: RecentRepo; menu: MenuItem[] }) {
+  const favorites = useApp((state) => state.favorites)
+  const toggleFavorite = useApp((state) => state.toggleFavorite)
+  const openRepo = useApp((state) => state.openRepo)
+  const favorite = favorites.some((item) => item.path === repo.path)
+  return (
+    <li className="og-recent-item" data-repo={repo.path}>
+      <button
+        type="button"
+        className="og-recent"
+        onClick={() => void openRepo(repo.path)}
+        onDoubleClick={() => void openRepo(repo.path)}
+        onContextMenu={(event) => {
+          event.preventDefault()
+          openContextMenu(event, [...menu, { type: 'separator' }, { label: favorite ? 'Remove from favorites' : 'Add to favorites', onSelect: () => void toggleFavorite(repo) }])
+        }}
+      >
+        <FolderGit2 className="og-recent__icon" aria-hidden />
+        <span className="og-recent__text">
+          <span className="og-recent__name">{repo.name}</span>
+          <span className="og-recent__path">{repo.path}</span>
+        </span>
+        <Ellipsis className="og-recent__more" aria-hidden />
+      </button>
+      <IconButton
+        icon={Star}
+        label={favorite ? `Remove ${repo.name} from favorites` : `Add ${repo.name} to favorites`}
+        size="sm"
+        className={cx('og-recent__star', favorite && 'og-recent__star--on')}
+        aria-pressed={favorite}
+        onClick={() => void toggleFavorite(repo)}
+      />
+    </li>
+  )
+}
+
+/** The screen shown when no repository tab is active. */
+export function WelcomeView() {
+  const recents = useApp((state) => state.recentRepos)
+  const workspaces = useApp((state) => state.workspaces)
+  const favorites = useApp((state) => state.favorites)
+  const { openRepo, openWorkspace, refreshRecents } = useApp.getState()
+  const repoMenu = (repo: RecentRepo): MenuItem[] => [
+    { label: 'Open', onSelect: () => void openRepo(repo.path) },
+    { label: 'Reveal in file manager', onSelect: () => revealInFolder(repo.path) },
+    { label: 'Copy path', onSelect: () => void navigator.clipboard.writeText(repo.path) },
+  ]
+
+  return (
+    <div className="og-welcome" data-testid="welcome-view">
+      <div className="og-welcome__scroll">
+        <header className="og-welcome__brand">
+          <AppLogo size={56} />
+          <h1>Welcome to opengit</h1>
+          <p>Open a repository to see its history, or start from one of these.</p>
+        </header>
+
+        <div className="og-welcome__actions">
+          <ActionCard icon={FolderGit2} title="Open a repository" description="Browse for a folder that already is a repository" onClick={() => void openRepository()} />
+          <ActionCard icon={Download} title="Clone a repository" description="Copy a remote repository to this computer" onClick={() => void cloneRepository()} />
+          <ActionCard icon={FolderPlus} title="Create a repository" description="Start a new repository in a folder" onClick={() => void initRepository()} />
+        </div>
+
+        {favorites.length > 0 && (
+          <Section title="Favorites">
+            <ul className="og-welcome__list">
+              {favorites.map((repo) => (
+                <RepoRow key={repo.path} repo={repo} menu={repoMenu(repo)} />
+              ))}
+            </ul>
+          </Section>
+        )}
+
+        <Section title="Recent repositories">
+          {recents.length === 0 ? (
+            <p className="og-muted">Repositories you open will be listed here.</p>
+          ) : (
+            <ul className="og-welcome__list">
+              {recents.map((repo) => (
+                <RepoRow
+                  key={repo.path}
+                  repo={repo}
+                  menu={[
+                    ...repoMenu(repo),
+                    { type: 'separator' },
+                    { label: 'Remove from this list', onSelect: () => void api.app.removeRecentRepo(repo.path).then(() => refreshRecents()) },
+                  ]}
+                />
+              ))}
+            </ul>
+          )}
+        </Section>
+
+        <Section
+          title="Workspaces"
+          action={
+            <button type="button" className="og-btn og-btn--ghost og-btn--sm" onClick={() => void createWorkspaceDialog()}>
+              New workspace
+            </button>
+          }
+        >
+          {workspaces.length === 0 ? (
+            <p className="og-muted">
+              Group repositories you work on together, and open them all at once.{' '}
+              <button type="button" className="og-link" onClick={() => void createWorkspaceDialog()}>
+                Create a workspace
+              </button>
+            </p>
+          ) : (
+            <ul className="og-welcome__list">
+              {workspaces.map((workspace) => (
+                <li key={workspace.id}>
+                  <button
+                    type="button"
+                    className="og-recent"
+                    onClick={() => void openWorkspace(workspace)}
+                    onContextMenu={(event) => {
+                      event.preventDefault()
+                      openContextMenu(event, [
+                        { label: 'Open workspace', onSelect: () => void openWorkspace(workspace) },
+                        { label: 'Remove workspace', danger: true, onSelect: () => void removeWorkspace(workspace.id) },
+                      ])
+                    }}
+                  >
+                    <Layers className={cx('og-recent__icon', 'og-faint')} aria-hidden />
+                    <span className="og-recent__text">
+                      <span className="og-recent__name">{workspace.name}</span>
+                      <span className="og-recent__path">{countLabel(workspace.repoPaths.length, 'repository', 'repositories')}</span>
+                    </span>
+                    <Ellipsis className="og-recent__more" aria-hidden />
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </Section>
+      </div>
+    </div>
+  )
+}

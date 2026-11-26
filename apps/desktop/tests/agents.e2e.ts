@@ -1,0 +1,1395 @@
+import { promises as fs } from 'node:fs'
+import path from 'node:path'
+import { afterEach, describe, expect, test } from 'vitest'
+import { createFixture, cleanupFixtures, type Fixture } from './fixture'
+import { AI_KEY, configureAi, launchApp, standInAi, waitFor, type LaunchedApp } from './harness'
+
+let app: LaunchedApp | null = null
+
+afterEach(async () => {
+  await app?.close()
+  app = null
+  await cleanupFixtures()
+})
+
+type Page = LaunchedApp['page']
+
+/**
+ * A stand-in for a coding agent, outside the repository. It records where it
+ * ran, and leaves a file behind like an agent leaves changes.
+ */
+async function fakeAgent(fixture: Fixture): Promise<string> {
+  const file = fixture.path('fake-agent')
+  await fs.writeFile(file, ['#!/bin/sh', 'echo "ran in $PWD" > agent-ran.txt', 'echo done > agent-done.txt', ''].join('\n'))
+  await fs.chmod(file, 0o755)
+  return file
+}
+
+/** Switch the left panel to the Agents view. */
+async function showAgents(page: Page): Promise<void> {
+  await page.getByRole('radio', { name: 'Agents' }).click()
+  await page.getByTestId('agents-view').waitFor()
+}
+
+/** Open "Start an Agent Session" from the Agents view, set to start `command`. */
+async function askForAgent(page: Page, command: string) {
+  await showAgents(page)
+  await page.getByTestId('start-agent-session').click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByLabel('Coding agent', { exact: true }).selectOption('custom')
+  await dialog.getByLabel('Command', { exact: true }).fill(command)
+  return dialog
+}
+
+/** Where a session's worktree goes: `<repo>.worktrees/<branch>`, beside the repository. */
+const worktreeOf = async (fixture: Fixture, branch: string): Promise<string> => path.join(await fs.realpath(fixture.root), 'repo.worktrees', branch)
+const exists = (file: string): Promise<boolean> => fs.access(file).then(() => true, () => false)
+const cardOf = (page: Page, worktree: string) => page.locator(`[data-testid="agent-card"][data-checkout="${worktree}"]`)
+const worktreeCount = (fixture: Fixture): number => fixture.git(['worktree', 'list']).split('\n').filter(Boolean).length
+
+describe('agent sessions', () => {
+  test('starts an agent in a worktree of its own, in this tab’s terminal, after the setup commands', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+      // Work in progress that the agent must not touch.
+      await f.write('work.txt', 'half done\n')
+    })
+    const agent = await fakeAgent(fixture)
+    app = await launchApp({ openPath: fixture.dir })
+    const { page, screenshot } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('graph-row').first().waitFor()
+
+    // The setup commands are the repository's, set in Preferences, where the dialog's link goes.
+    let dialog = await askForAgent(page, agent)
+    await dialog.getByTestId('configure-setup-commands').click()
+    const setup = page.getByTestId('agent-setup-commands')
+    await setup.fill('echo "set up in $PWD" > setup.txt\necho second >> setup.txt')
+    await page.getByRole('heading', { name: 'Agents' }).click()
+    // Saved once the field is left.
+    const saved = () =>
+      page.evaluate(async () => {
+        const result = await window.opengit.invoke<{ agents: { setupCommands: Record<string, string> } }>('app.getSettings', [])
+        return result.ok ? Object.values(result.value.agents.setupCommands).join() : ''
+      })
+    await expect.poll(saved).toContain('set up in')
+    await page.locator('[data-tab-id^="repo:"]').first().click()
+
+    // The dialog offers main as the branch, checked to create a new worktree, and the agent chosen.
+    dialog = await askForAgent(page, agent)
+    expect(await dialog.getByLabel('Branch', { exact: true }).inputValue()).toBe('main')
+    expect(await dialog.getByTestId('session-new-worktree').isChecked()).toBe(true)
+    await screenshot('agent-session')
+    await dialog.getByRole('button', { name: 'Start an Agent Session' }).click()
+
+    // The worktree goes beside the repository, on its branch; no tab opens for it.
+    const worktree = await worktreeOf(fixture, 'main-1')
+    await waitFor(() => exists(path.join(worktree, 'agent-done.txt')), (done) => done, 'the agent to finish')
+    expect(fixture.git(['rev-parse', '--abbrev-ref', 'main-1']).trim()).toBe('main-1')
+    expect(await page.locator('[data-tab-id^="repo:"]').count()).toBe(1)
+    // The agent ran there, after the setup commands, in turn.
+    expect(await fs.readFile(path.join(worktree, 'agent-ran.txt'), 'utf8')).toBe(`ran in ${worktree}\n`)
+    expect(await fs.readFile(path.join(worktree, 'setup.txt'), 'utf8')).toBe(`set up in ${worktree}\nsecond\n`)
+    // In this tab's terminal panel, named for the agent and its worktree.
+    await expect.poll(() => page.getByTestId('terminal-tab').first().innerText()).toContain('fake-agent · main-1')
+
+    // The work at hand is as it was.
+    expect(await fixture.read('work.txt')).toBe('half done\n')
+    expect(await fixture.exists('agent-ran.txt')).toBe(false)
+    expect(await fixture.exists('setup.txt')).toBe(false)
+
+    // The next blank session gets the next branch.
+    dialog = await askForAgent(page, agent)
+    expect(await dialog.getByTestId('session-branch-hint').innerText()).toContain('main-2')
+    await dialog.getByRole('button', { name: 'Cancel' }).click()
+  })
+
+  test('branches off main by default, whichever branch is checked out', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+      f.git(['checkout', '-b', 'feature'])
+      await f.write('feature.txt', 'feature\n')
+      f.commit('Feature', '2026-11-02T10:00:00Z')
+    })
+    const agent = await fakeAgent(fixture)
+    app = await launchApp({ openPath: fixture.dir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('graph-row').first().waitFor()
+
+    const dialog = await askForAgent(page, agent)
+    expect(await dialog.getByLabel('Branch', { exact: true }).inputValue()).toBe('main')
+    expect(await dialog.getByTestId('session-new-worktree').isChecked()).toBe(true)
+    await dialog.getByRole('button', { name: 'Start an Agent Session' }).click()
+
+    const worktree = await worktreeOf(fixture, 'main-1')
+    await waitFor(() => exists(path.join(worktree, 'agent-done.txt')), (done) => done, 'the agent to finish')
+    expect(fixture.git(['rev-parse', 'main-1']).trim()).toBe(fixture.git(['rev-parse', 'main']).trim())
+    expect(await exists(path.join(worktree, 'feature.txt'))).toBe(false)
+  })
+
+  test('shows every worktree as a card, with its agent, and manages it from there', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First')
+    })
+    const agent = await fakeAgent(fixture)
+    app = await launchApp({ openPath: fixture.dir })
+    const { page, screenshot } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('graph-row').first().waitFor()
+    await showAgents(page)
+
+    // Just this checkout so far.
+    await expect.poll(() => page.getByTestId('agent-card').count()).toBe(1)
+    expect(await page.getByTestId('agent-card-count').innerText()).toBe('1')
+    expect(await page.getByTestId('agent-card').first().getAttribute('aria-pressed')).toBe('true')
+
+    const dialog = await askForAgent(page, agent)
+    await dialog.getByRole('button', { name: 'Start an Agent Session' }).click()
+    const worktree = await worktreeOf(fixture, 'main-1')
+    await waitFor(() => exists(path.join(worktree, 'agent-done.txt')), (done) => done, 'the agent to finish')
+    const card = cardOf(page, worktree)
+    await card.waitFor()
+    // The card shows the branch, the folder, the files its agent left, and the agent at work; it is the one on show.
+    await expect.poll(() => card.innerText()).toContain('main-1')
+    await expect.poll(() => card.getByTestId('agent-card-changes').innerText(), { timeout: 15_000 }).toContain('2 changed')
+    expect(await card.getByTestId('agent-session').innerText()).toContain('Running')
+    expect(await card.getAttribute('aria-pressed')).toBe('true')
+    expect(await page.getByTestId('agent-card-count').innerText()).toBe('2')
+    await screenshot('agents-view')
+
+    // A click on this checkout's card hides the agent's terminal; one on the worktree's shows it again.
+    await page.getByTestId('agent-card').first().click()
+    await expect.poll(() => card.getAttribute('aria-pressed')).toBe('false')
+    await card.click()
+    await expect.poll(() => card.getAttribute('aria-pressed')).toBe('true')
+    expect(await page.getByTestId('terminal-tab').first().innerText()).toContain('fake-agent · main-1')
+
+    // The filters narrow the cards to what is going on.
+    const filterTo = async (name: string) => {
+      await page.getByTestId('agents-filter').click()
+      await page.getByRole('menuitem', { name }).click()
+    }
+    await filterTo('With an agent running')
+    await expect.poll(() => page.getByTestId('agent-card').count()).toBe(1)
+    await filterTo('This checkout')
+    await expect.poll(() => page.getByTestId('agent-card').count()).toBe(1)
+    expect(await page.getByTestId('agent-card').getAttribute('data-checkout')).not.toBe(worktree)
+    await filterTo('All worktrees')
+    await expect.poll(() => page.getByTestId('agent-card').count()).toBe(2)
+    // And the search, by branch or folder.
+    await page.getByTestId('agents-search').click()
+    await page.getByLabel('Worktree name').fill('main-1')
+    await expect.poll(() => page.getByTestId('agent-card').count()).toBe(1)
+    await page.getByTestId('agents-search').click()
+    await expect.poll(() => page.getByTestId('agent-card').count()).toBe(2)
+
+    // Locked and unlocked from its menu.
+    await card.getByRole('button', { name: 'Worktree actions' }).click()
+    await page.getByRole('menuitem', { name: 'Lock this worktree' }).click()
+    await waitFor(() => fixture.git(['worktree', 'list', '--porcelain']), (list) => /\nlocked/.test(list), 'the worktree to be locked')
+    await card.getByLabel('Locked').waitFor()
+    await card.getByRole('button', { name: 'Worktree actions' }).click()
+    await page.getByRole('menuitem', { name: 'Unlock this worktree' }).click()
+    await waitFor(() => fixture.git(['worktree', 'list', '--porcelain']), (list) => !/\nlocked/.test(list), 'the worktree to be unlocked')
+
+    // Removed with its branch: the agent's shell there ends with it.
+    await card.getByRole('button', { name: 'Worktree actions' }).click()
+    await page.getByRole('menuitem', { name: 'Remove worktree and delete branch' }).click()
+    const remove = page.getByRole('dialog')
+    await remove.getByLabel('Remove it even if it has uncommitted or unpushed changes').check()
+    await remove.getByRole('button', { name: 'Remove worktree' }).click()
+    await page.getByRole('dialog').getByRole('button', { name: 'Delete branch' }).click()
+    await waitFor(() => worktreeCount(fixture), (count) => count === 1, 'the worktree to be removed')
+    await waitFor(() => fixture.git(['branch', '--list', 'main-1']).trim(), (list) => list === '', 'the branch to be deleted')
+    await expect.poll(() => page.getByTestId('agent-card').count()).toBe(1)
+    await expect.poll(() => page.getByTestId('terminal-tab').count()).toBe(0)
+  })
+
+  test('needs a command for an agent of the user’s own', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First')
+    })
+    app = await launchApp({ openPath: fixture.dir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('graph-row').first().waitFor()
+
+    const dialog = await askForAgent(page, '')
+    await dialog.getByRole('button', { name: 'Start an Agent Session' }).click()
+    await expect.poll(() => dialog.getByText('Enter the command that starts the agent.').first().isVisible()).toBe(true)
+    // Nothing has started.
+    expect(worktreeCount(fixture)).toBe(1)
+    await dialog.getByRole('button', { name: 'Cancel' }).click()
+  })
+})
+
+/** An agent that changes a file of the project and adds one; with `commit`, it commits them in two commits. */
+async function writingAgent(fixture: Fixture, options: { commit?: boolean } = {}): Promise<string> {
+  const file = fixture.path(options.commit ? 'committing-agent' : 'writing-agent')
+  await fs.writeFile(
+    file,
+    [
+      '#!/bin/sh',
+      "printf '\nhello from the agent\n' >> README.md",
+      "printf 'a new file from the agent\n' > greeting.txt",
+      ...(options.commit ? ['git add -A; git commit -q -m "Add a greeting"; printf "and a second file\\n" > second.txt; git add second.txt; git commit -q -m "Add a second file"'] : []),
+      'echo done > agent-done.txt',
+      '',
+    ].join('\n'),
+  )
+  await fs.chmod(file, 0o755)
+  return file
+}
+
+/** Wait until the agent says it is done in `worktree`. */
+async function finishedWorktree(worktree: string): Promise<void> {
+  await waitFor(() => exists(path.join(worktree, 'agent-done.txt')), (done) => done, 'the agent to finish')
+}
+
+const tabOf = (page: Page, worktree: string) => page.locator(`[data-tab-id="repo:${worktree}"]`)
+/** The subjects of `ref`'s commits, newest first, joined; empty while `dir` is not a repository yet. */
+const subjects = (fixture: Fixture, dir: string, ref: string): string => {
+  try {
+    return fixture.gitIn(dir, ['log', '--format=%s', ref]).split('\n').filter(Boolean).join()
+  } catch {
+    return ''
+  }
+}
+
+/** Switch the repository tab to a worktree's checkout from its card's menu. */
+async function openFromCard(page: Page, worktree: string): Promise<void> {
+  await cardOf(page, worktree).getByRole('button', { name: 'Worktree actions' }).click()
+  await page.getByRole('menuitem', { name: 'Open worktree' }).click()
+  await expect.poll(() => tabOf(page, worktree).getAttribute('aria-selected')).toBe('true')
+  expect(await page.locator('[data-tab-id^="repo:"]').count()).toBe(1)
+}
+
+/**
+ * A stand-in for Claude Code, as its hooks reference says it behaves towards settings given with `--settings`:
+ * at each moment of a session it runs the hook set for that moment, told on its input what the moment was, and
+ * nothing where none is set. It insists that such a hook neither fails nor answers, as one that only takes notes
+ * must not, and records how it was started. It takes its time between moments, as a session does, so that each
+ * can be seen.
+ */
+const STAND_IN_CLAUDE = `#!/usr/bin/env node
+const fs = require('node:fs')
+const path = require('node:path')
+const { spawnSync } = require('node:child_process')
+const args = process.argv.slice(2)
+fs.appendFileSync(path.join(__dirname, '..', 'claude.log'), args.join(' ') + '\\n')
+const at = args.indexOf('--settings')
+if (at < 0) { console.error('started without settings'); process.exit(2) }
+const settings = JSON.parse(fs.readFileSync(args[at + 1], 'utf8'))
+const base = { session_id: 'session-1', cwd: process.cwd(), transcript_path: '/nowhere.jsonl', permission_mode: 'default' }
+const moments = [
+  ['SessionStart', { source: 'startup' }],
+  // The prompt the user types in the terminal, as a session started without a task is given one.
+  ['UserPromptSubmit', { prompt: args[at + 2] ?? 'Add a greeting' }],
+  ['PreToolUse', { tool_name: 'Edit', tool_input: { file_path: path.join(process.cwd(), 'src', 'greeting.ts') } }],
+  ['PreToolUse', { tool_name: 'Bash', tool_input: { command: 'pnpm test 2>&1', description: 'Run the tests' } }],
+  ['PermissionRequest', { tool_name: 'Bash', tool_input: { command: 'pnpm test', description: 'Run the tests' } }],
+  ['PostToolUse', { tool_name: 'Bash', tool_input: { command: 'pnpm test' } }],
+  ['Stop', { last_assistant_message: 'The greeting is added.\\n\\nNothing else was touched.' }],
+  ['SessionEnd', { reason: 'other' }],
+]
+for (const [event, fields] of moments) {
+  const hook = settings.hooks[event]?.[0]?.hooks?.[0]
+  // As Claude Code does where no hook is set for a moment: nothing runs, and the session goes on.
+  if (!hook) { console.log(event + ' without a hook'); spawnSync('sleep', ['0.6']); continue }
+  const told = spawnSync(hook.command, hook.args ?? [], { input: JSON.stringify({ ...base, hook_event_name: event, ...fields }), encoding: 'utf8' })
+  if (told.status !== 0 || told.stdout !== '' || told.stderr !== '') { console.error('the hook for ' + event + ' failed or answered: ' + told.status + ' ' + told.stdout + told.stderr); process.exit(4) }
+  console.log(event + ' told')
+  spawnSync('sleep', ['0.6'])
+}
+`
+
+describe('what the Agents view says of a session', () => {
+  /** Start a session of Claude Code's stand-in in the checkout as it is, from its card's menu. */
+  async function startClaude(page: Page): Promise<void> {
+    await showAgents(page)
+    await page.getByTestId('agent-card').first().getByRole('button', { name: 'Worktree actions' }).click()
+    await page.getByRole('menuitem', { name: 'Start Agent Session' }).hover()
+    await page.getByRole('menuitem', { name: 'Claude Code' }).click()
+  }
+
+  test('a session that ends while its checkout is in the background is not left as running', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+      // An agent that is done once told to: the test decides when, with the checkout elsewhere. It ends its shell
+      // as it goes, as a session ends when the shell it ran in is closed.
+      await fs.writeFile(f.path('agent'), ['#!/bin/sh', 'while [ ! -f go ]; do sleep 0.05; done', 'echo finished', ''].join('\n'))
+      await fs.chmod(f.path('agent'), 0o755)
+    })
+    app = await launchApp({ openPath: fixture.dir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('graph-row').first().waitFor()
+
+    // A session in a worktree of its own, with its terminal panel hidden while the work at hand goes on.
+    const dialog = await askForAgent(page, `${fixture.path('agent')}; exit`)
+    await dialog.getByRole('button', { name: 'Start an Agent Session' }).click()
+    const worktree = await worktreeOf(fixture, 'main-1')
+    await waitFor(() => fs.readdir(worktree).catch(() => [] as string[]), (names) => names.includes('.git'), 'the checkout to be there')
+    await page.getByTestId('agent-card').first().click()
+
+    // The agent finishes, and its shell with it.
+    await fs.writeFile(path.join(worktree, 'go'), '')
+    const session = (): Promise<string> => cardOf(page, worktree).getByTestId('agent-session').innerText().catch(() => '')
+    // Told at once that it has ended, and not left as running.
+    await waitFor(session, (text) => /Ended/.test(text), 'the session to be shown as ended', 20_000)
+    expect(await cardOf(page, worktree).getByTestId('agent-session').getAttribute('data-running')).toBe('false')
+  })
+
+  test('an agent that can tell what it is doing is given what makes it, and what it tells is shown as it works', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+      await fs.mkdir(f.path('bin'), { recursive: true })
+      await fs.writeFile(path.join(f.path('bin'), 'claude'), STAND_IN_CLAUDE)
+      await fs.chmod(path.join(f.path('bin'), 'claude'), 0o755)
+      // An empty home for the app: its shells read no profile, so `claude` is the stand-in and never the real one,
+      // whichever is installed on the machine the test runs on.
+      await fs.mkdir(f.path('home'), { recursive: true })
+    })
+    app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin'), home: fixture.path('home') })
+    const { page, userDataDir } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('graph-row').first().waitFor()
+
+    await startClaude(page)
+    const card = page.getByTestId('agent-card').first()
+    const row = card.getByTestId('agent-session')
+    const activity = (): Promise<string | null> => row.getAttribute('data-activity')
+    const says = (): Promise<string> => row.getByTestId('agent-session-state').innerText()
+
+    // Each moment as it comes: ready for a task, on the task, at work with a tool, waiting for the user, then done with its turn.
+    await expect.poll(activity, { timeout: 20_000 }).toBe('ready')
+    // The row says which agent it is, with what it is doing on its own line below.
+    expect(await row.innerText()).toContain('Claude Code')
+    expect(await says()).toBe('Ready')
+    const agentBox = await row.locator('.og-wtcard__agent').boundingBox()
+    const stateBox = await row.getByTestId('agent-session-state').boundingBox()
+    expect(agentBox).not.toBeNull()
+    expect(stateBox).not.toBeNull()
+    expect(stateBox!.y).toBeGreaterThanOrEqual(agentBox!.y + agentBox!.height - 1)
+    await expect.poll(says).toBe('On: Add a greeting')
+    expect(await activity()).toBe('working')
+    await expect.poll(() => row.getByTestId('agent-session-name').innerText()).toBe('Add a greeting')
+    await expect.poll(says).toBe('Edit greeting.ts')
+    await expect.poll(says).toBe('Bash: Run the tests')
+    await expect.poll(says).toBe('Needs your permission: Bash: Run the tests')
+    expect(await activity()).toBe('waiting')
+    // Waiting for the user, the card shows a bell and the Agents tab a dot.
+    expect(await card.getByLabel('Waiting for you').count()).toBe(1)
+    expect(await page.getByRole('radio', { name: 'Agents' }).getByTestId('segment-dot').count()).toBe(1)
+    // The whole of what it is waiting for is in the tooltip.
+    await expect.poll(() => row.getAttribute('data-tip')).toBe('Add a greeting (Claude Code): Needs your permission: Bash: Run the tests')
+    // Two hops after it asked: a moment without a hook, then the end of its turn. The wait is given the time that takes.
+    await expect.poll(says, { timeout: 5_000 }).toBe('Done')
+    expect(await row.getAttribute('data-tip')).toBe('Add a greeting (Claude Code): The greeting is added.')
+    expect(await page.getByTestId('segment-dot').count()).toBe(0)
+
+    // The session over, it says so, though its shell is still there to be typed in.
+    await expect.poll(says, { timeout: 5_000 }).toBe('Ended')
+    expect(await activity()).toBe('ended')
+    expect(await row.getAttribute('data-running')).toBe('true')
+
+    // The stand-in, and nothing else: it was started, as Claude Code takes settings beside the task, with a file of the app's.
+    const started = (await fs.readFile(fixture.path('claude.log'), 'utf8')).trim()
+    expect(started).toMatch(/^--settings \S+$/)
+    const settings = JSON.parse(await fs.readFile(started.split(' ')[1], 'utf8')) as { hooks: Record<string, { hooks: { type: string; command: string; args: string[] }[] }[]> }
+    expect(Object.keys(settings.hooks)).toEqual(['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PermissionRequest', 'Notification', 'Stop', 'StopFailure', 'SessionEnd'])
+    expect(settings.hooks.Stop[0].hooks[0]).toMatchObject({ type: 'command', command: '/bin/sh' })
+    // The last note is where the app reads it, saying what the last moment was.
+    const notes = path.join(userDataDir, 'agent-status')
+    const [note] = (await fs.readdir(notes)).filter((name) => name.endsWith('.json') && !name.endsWith('.settings.json'))
+    expect(JSON.parse(await fs.readFile(path.join(notes, note), 'utf8'))).toMatchObject({ hook_event_name: 'SessionEnd', reason: 'other' })
+
+    // And once the shell is gone, the notes of the session are gone too.
+    await page.evaluate((id: string) => window.opengit.invoke('terminal.close', [id]), note.slice(0, -'.json'.length))
+    await waitFor(() => fs.readdir(notes), (left) => !left.some((name) => name.startsWith(note.slice(0, -'.json'.length))), 'the notes of the session to go')
+  })
+})
+
+describe('the work an agent leaves behind', () => {
+  test('its changes are looked over where it made them, thrown away and brought back, and kept with a commit', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+    })
+    const agent = await writingAgent(fixture)
+    app = await launchApp({ openPath: fixture.dir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('graph-row').first().waitFor()
+
+    // The agent runs in a worktree of its own and leaves changes behind, uncommitted.
+    const dialog = await askForAgent(page, agent)
+    await dialog.getByRole('button', { name: 'Start an Agent Session' }).click()
+    const worktree = await worktreeOf(fixture, 'main-1')
+    await finishedWorktree(worktree)
+    const card = cardOf(page, worktree)
+    await card.waitFor()
+    // The file it changed, the one it added, and the marker it leaves when done.
+    await expect.poll(() => card.getByTestId('agent-card-changes').innerText(), { timeout: 15_000 }).toContain('3 changed')
+    // The work at hand is as it was.
+    expect(await fixture.read('README.md')).toBe('# demo\n')
+    expect(await fs.readdir(fixture.dir)).not.toContain('greeting.txt')
+
+    // Its card's menu opens the checkout; the graph's row for uncommitted changes lists what it did, and the project's file shows how.
+    await openFromCard(page, worktree)
+    await page.getByTestId('graph-wip').click()
+    await page.locator('[data-testid="unstaged-files"] [data-file="README.md"]').click()
+    const diff = page.getByTestId('diff-view')
+    await diff.waitFor()
+    await expect.poll(() => diff.innerText()).toContain('hello from the agent')
+
+    // Thrown away from the commit panel, and brought back with undo.
+    await page.getByTestId('close-view').click()
+    await page.getByRole('button', { name: 'Discard all changes' }).click()
+    await page.getByRole('dialog').getByRole('button', { name: 'Discard all' }).click()
+    await waitFor(() => fs.readFile(path.join(worktree, 'README.md'), 'utf8'), (text) => text === '# demo\n', 'the change to be thrown away')
+    await page.getByRole('button', { name: 'Undo', exact: true }).first().click()
+    await page.getByRole('dialog').getByRole('button', { name: 'Undo', exact: true }).click()
+    await waitFor(() => fs.readFile(path.join(worktree, 'README.md'), 'utf8'), (text) => text.includes('hello from the agent'), 'the change to come back')
+    // Kept, with a commit made in the app.
+    await page.getByTestId('stage-all').click()
+    await page.getByRole('textbox', { name: 'Commit summary' }).fill('Keep the greeting')
+    await page.getByTestId('commit-button').click()
+    await waitFor(() => subjects(fixture, worktree, '-1'), (subject) => subject === 'Keep the greeting', 'the commit to be made')
+    expect((await fs.readFile(path.join(worktree, 'README.md'), 'utf8')).includes('hello from the agent')).toBe(true)
+  })
+
+  test('the commits it made are squashed into one from its checkout, and the work is brought into the main branch', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+    })
+    const agent = await writingAgent(fixture, { commit: true })
+    app = await launchApp({ openPath: fixture.dir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('graph-row').first().waitFor()
+
+    // This time the agent commits as it goes.
+    const dialog = await askForAgent(page, agent)
+    await dialog.getByRole('button', { name: 'Start an Agent Session' }).click()
+    const worktree = await worktreeOf(fixture, 'main-1')
+    await waitFor(() => subjects(fixture, worktree, '-3'), (log) => log === 'Add a second file,Add a greeting,First', 'the agent to commit')
+    const card = cardOf(page, worktree)
+    await card.waitFor()
+    // Committed, so only its marker is a change.
+    await expect.poll(() => card.getByTestId('agent-card-changes').innerText(), { timeout: 15_000 }).toContain('1 changed')
+    await openFromCard(page, worktree)
+
+    // Tidied into one commit before it goes anywhere: the two at the tip, squashed from their menu.
+    const branch = fixture.gitIn(worktree, ['branch', '--show-current']).trim()
+    const row = (subject: string) => page.locator('[data-testid="graph-row"]', { hasText: subject })
+    await row('Add a second file').waitFor()
+    await row('Add a second file').click({ modifiers: ['Meta'] })
+    await row('Add a greeting').click({ modifiers: ['Shift'] })
+    await row('Add a greeting').click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Squash 2 commits' }).click()
+    await waitFor(() => subjects(fixture, worktree, '-2'), (log) => log.startsWith('Add a greeting'), 'the commits to be squashed')
+    expect(fixture.gitIn(worktree, ['rev-list', '--count', 'HEAD']).trim()).toBe('2')
+    expect((await fs.readFile(path.join(worktree, 'second.txt'), 'utf8')).includes('and a second file')).toBe(true)
+    // The checkout is back on its branch.
+    await waitFor(() => fixture.gitIn(worktree, ['branch', '--show-current']).trim(), (current) => current === branch, 'the checkout to be back on its branch')
+
+    // Return to the main checkout in the same tab and merge the branch from its list of branches.
+    await page.getByTestId('toolbar-worktree-close').click()
+    await page.getByTestId('toolbar-worktree-close').waitFor({ state: 'detached' })
+    await page.getByRole('radio', { name: 'List' }).click()
+    await page.locator(`[data-branch="${branch}"]`).click({ button: 'right' })
+    await page.getByRole('menuitem', { name: new RegExp(`^Merge ${branch.replaceAll('.', '\\.')} into main`) }).click()
+    await page.getByRole('dialog').getByRole('button', { name: 'Merge', exact: true }).click()
+    // Main had not moved, so the work is brought in as it is: one commit on top of the first.
+    await waitFor(() => subjects(fixture, fixture.dir, 'main'), (log) => log === 'Add a greeting,First', 'the work to be merged')
+    expect((await fixture.read('README.md')).includes('hello from the agent')).toBe(true)
+    expect(await fixture.read('greeting.txt')).toBe('a new file from the agent\n')
+    expect(fixture.git(['rev-list', '--count', 'main']).trim()).toBe('2')
+  })
+})
+
+/**
+ * A stand-in for Claude Code started by hand, with only the hooks of its own settings file, as an agent plugin
+ * leaves them: each moment runs each hook's command in a shell, told on its input what the moment was. It waits
+ * for the user's permission until told to go on, so that the wait can be seen.
+ */
+const GLOBAL_CLAUDE = `#!/usr/bin/env node
+const fs = require('node:fs')
+const path = require('node:path')
+const { spawnSync } = require('node:child_process')
+const file = path.join(process.env.CLAUDE_CONFIG_DIR, 'settings.json')
+const settings = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : {}
+const base = { session_id: 'session-2', cwd: process.cwd(), transcript_path: '/Users/someone/.claude/projects/repo/session-2.jsonl', permission_mode: 'default' }
+const tell = (event, fields) => {
+  for (const entry of settings.hooks?.[event] ?? []) for (const hook of entry.hooks ?? []) {
+    const told = spawnSync('/bin/sh', ['-c', hook.command], { input: JSON.stringify({ ...base, hook_event_name: event, ...fields }), encoding: 'utf8' })
+    if (told.status !== 0 || told.stdout !== '') { console.error('the hook for ' + event + ' failed or answered'); process.exit(4) }
+  }
+}
+tell('SessionStart', { source: 'startup' })
+tell('UserPromptSubmit', { prompt: 'Tidy the readme' })
+tell('PermissionRequest', { tool_name: 'Bash', tool_input: { command: 'rm notes.txt', description: 'Remove the notes' } })
+while (!fs.existsSync('go')) spawnSync('sleep', ['0.1'])
+tell('Stop', { last_assistant_message: 'Tidied.' })
+`
+
+/**
+ * A stand-in for Cursor's command line, as its hooks reference says it treats a user's hooks file: at each moment it
+ * runs each hook's command, told on its input what the moment was, with the fields every note of Cursor's has. It
+ * insists that a hook neither fails nor answers, and is on its task until told to go on.
+ */
+const CURSOR_AGENT = `#!/usr/bin/env node
+const fs = require('node:fs')
+const path = require('node:path')
+const { spawnSync } = require('node:child_process')
+const file = path.join(process.env.HOME, '.cursor', 'hooks.json')
+const config = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : { hooks: {} }
+const base = { conversation_id: 'c-1', generation_id: 'g-1', model: 'auto', cursor_version: '2026.10.22', workspace_roots: [process.cwd()], transcript_path: path.join(process.env.HOME, '.cursor', 'chats', 'c-1.jsonl') }
+const tell = (event, fields) => {
+  for (const hook of config.hooks?.[event] ?? []) {
+    const told = spawnSync('/bin/sh', ['-c', hook.command], { input: JSON.stringify({ ...base, hook_event_name: event, ...fields }), encoding: 'utf8' })
+    if (told.status !== 0 || told.stdout !== '') { console.error('the hook for ' + event + ' failed or answered'); process.exit(4) }
+  }
+}
+tell('sessionStart', { session_id: 's-1', is_background_agent: false, composer_mode: 'agent' })
+tell('beforeSubmitPrompt', { prompt: 'Tidy the readme', attachments: [] })
+tell('postToolUse', { tool_name: 'Edit', tool_input: { file_path: path.join(process.cwd(), 'README.md') }, tool_output: '{}', cwd: process.cwd() })
+while (!fs.existsSync('go')) spawnSync('sleep', ['0.1'])
+tell('stop', { status: 'completed', loop_count: 0 })
+`
+
+/**
+ * A stand-in for Antigravity CLI (`agy`), following its hooks reference: reads named hook groups from
+ * `~/.gemini/config/hooks.json`, sends camelCase JSON on stdin, and requires every hook to exit 0 with valid JSON
+ * on stdout (with `decision: "allow"` for `PreToolUse`).
+ */
+const AGY_AGENT = `#!/usr/bin/env node
+const fs = require('node:fs')
+const path = require('node:path')
+const { spawnSync } = require('node:child_process')
+const file = path.join(process.env.HOME, '.gemini', 'config', 'hooks.json')
+const config = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : {}
+const base = {
+  conversationId: 'conv-1',
+  workspacePaths: [process.cwd()],
+  transcriptPath: path.join(process.env.HOME, '.gemini', 'antigravity-cli', 'brain', 'conv-1', '.system_generated', 'logs', 'transcript.jsonl'),
+  artifactDirectoryPath: path.join(process.env.HOME, '.gemini', 'antigravity-cli', 'brain', 'conv-1'),
+  modelName: 'gemini-3.6-flash-medium',
+}
+const tell = (event, fields) => {
+  for (const group of Object.values(config)) {
+    const entries = group?.[event] ?? []
+    const handlers = event === 'PreToolUse' || event === 'PostToolUse'
+      ? entries.flatMap((entry) => entry.hooks ?? [])
+      : entries
+    for (const hook of handlers) {
+      const told = spawnSync('/bin/sh', ['-c', hook.command], { input: JSON.stringify({ ...base, hookEventName: event, ...fields }), encoding: 'utf8' })
+      if (told.status !== 0 || told.stderr !== '') { console.error('the hook for ' + event + ' failed'); process.exit(4) }
+      const reply = JSON.parse(told.stdout)
+      if (event === 'PreToolUse' && reply.decision !== 'allow') { console.error('PreToolUse hook did not return allow'); process.exit(5) }
+    }
+  }
+}
+tell('SessionStart', {})
+tell('PreInvocation', { invocationNum: 0, initialNumSteps: 1, lastUserInput: 'Tidy the readme' })
+tell('PreToolUse', { stepIdx: 1, toolCall: { id: 'tc-1', name: 'replace_file_content', args: { TargetFile: path.join(process.cwd(), 'README.md') } } })
+while (!fs.existsSync('go')) spawnSync('sleep', ['0.1'])
+tell('Stop', { executionNum: 1, terminationReason: 'model_stop', error: '', fullyIdle: true })
+`
+
+describe('agent plugins', () => {
+  test('installed from the Agents view, they make an agent started by hand in opengit’s terminal tell what it is doing', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First')
+      await fs.mkdir(f.path('bin'), { recursive: true })
+      await fs.writeFile(path.join(f.path('bin'), 'claude'), GLOBAL_CLAUDE)
+      await fs.chmod(path.join(f.path('bin'), 'claude'), 0o755)
+      await fs.mkdir(f.path('home'), { recursive: true })
+      // The user's own settings, which the plugin must leave as they are.
+      await fs.mkdir(f.path('claude-config'), { recursive: true })
+      await fs.writeFile(path.join(f.path('claude-config'), 'settings.json'), JSON.stringify({ model: 'opus', hooks: { Stop: [{ hooks: [{ type: 'command', command: 'true' }] }] } }))
+    })
+    const settingsFile = path.join(fixture.path('claude-config'), 'settings.json')
+    app = await launchApp({
+      openPath: fixture.dir,
+      path: fixture.path('bin'),
+      home: fixture.path('home'),
+      env: { CLAUDE_CONFIG_DIR: fixture.path('claude-config'), CODEX_HOME: fixture.path('codex-home') },
+    })
+    const { page, screenshot } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('graph-row').first().waitFor()
+    await showAgents(page)
+
+    // The plug button lists the agents' plugins; Claude Code's is installed from there.
+    await page.getByTestId('agent-plugins').click()
+    const popover = page.getByTestId('agent-plugins-popover')
+    const row = (id: string) => popover.locator(`[data-plugin="${id}"]`)
+    await expect.poll(() => row('claude').innerText()).toContain('Not installed')
+    expect(await row('opencode').getByRole('button', { name: 'Install' }).isDisabled()).toBe(true)
+    await screenshot('agent-plugins')
+    await row('claude').getByRole('button', { name: 'Install' }).click()
+    await expect.poll(() => row('claude').getAttribute('data-installed')).toBe('true')
+    await page.getByText('Claude Code plugin installed').waitFor()
+    const installed = JSON.parse(await fs.readFile(settingsFile, 'utf8')) as { model: string; hooks: Record<string, unknown[]> }
+    expect(installed.model).toBe('opus')
+    expect(installed.hooks.Stop).toHaveLength(2)
+    await popover.getByRole('button', { name: 'Close' }).click()
+
+    // Claude Code started by hand in a plain terminal: its card says what it is doing, as a session's would.
+    await page.getByRole('toolbar', { name: 'Repository actions' }).getByRole('button', { name: 'Terminal', exact: true }).click()
+    await page.locator('[data-testid="terminal-view"]:not(.og-terminal__view--off)').click()
+    await page.keyboard.type('claude')
+    await page.keyboard.press('Enter')
+    const card = page.getByTestId('agent-card').first()
+    const status = card.getByTestId('agent-session')
+    await expect.poll(() => status.innerText().catch(() => ''), { timeout: 20_000 }).toContain('Needs your permission: Bash: Remove the notes')
+    expect(await card.getByLabel('Waiting for you').count()).toBe(1)
+    await expect.poll(() => page.getByTestId('terminal-tab').first().innerText()).toContain('Claude Code')
+    await fs.writeFile(path.join(fixture.dir, 'go'), '')
+    await expect.poll(() => status.innerText()).toContain('Done')
+    expect(await status.getAttribute('data-tip')).toContain('Tidied.')
+
+    // Uninstalled from Preferences, the user's settings are as they were.
+    await page.getByTestId('agent-plugins').click()
+    await popover.getByRole('button', { name: 'Manage in Preferences' }).click()
+    await page.getByTestId('preferences-agents').locator('[data-plugin="claude"]').getByRole('button', { name: 'Uninstall' }).click()
+    await waitFor(() => fs.readFile(settingsFile, 'utf8').then((text) => JSON.parse(text) as unknown), (settings) => JSON.stringify(settings) === JSON.stringify({ model: 'opus', hooks: { Stop: [{ hooks: [{ type: 'command', command: 'true' }] }] } }), 'the plugin to be taken out')
+  })
+
+  test('Cursor’s, installed from the popover, make its command line tell what it is doing', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First')
+      await fs.mkdir(f.path('bin'), { recursive: true })
+      await fs.writeFile(path.join(f.path('bin'), 'cursor-agent'), CURSOR_AGENT)
+      await fs.chmod(path.join(f.path('bin'), 'cursor-agent'), 0o755)
+      // Cursor keeps its hooks in the home folder; the user has one of their own there.
+      await fs.mkdir(path.join(f.path('home'), '.cursor'), { recursive: true })
+      await fs.writeFile(path.join(f.path('home'), '.cursor', 'hooks.json'), JSON.stringify({ version: 1, hooks: { stop: [{ command: 'true' }] } }))
+    })
+    const hooksFile = path.join(fixture.path('home'), '.cursor', 'hooks.json')
+    app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin'), home: fixture.path('home') })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('graph-row').first().waitFor()
+    await showAgents(page)
+
+    await page.getByTestId('agent-plugins').click()
+    const row = page.getByTestId('agent-plugins-popover').locator('[data-plugin="cursor"]')
+    await expect.poll(() => row.innerText()).toContain('Not installed')
+    await row.getByRole('button', { name: 'Install' }).click()
+    await expect.poll(() => row.getAttribute('data-installed')).toBe('true')
+    const installed = JSON.parse(await fs.readFile(hooksFile, 'utf8')) as { version: number; hooks: Record<string, unknown[]> }
+    expect(installed.version).toBe(1)
+    expect(installed.hooks.stop).toHaveLength(2)
+    await page.keyboard.press('Escape')
+
+    // Started by hand in a plain terminal, it is shown as Cursor, with what it is on and when it is done.
+    await page.getByRole('toolbar', { name: 'Repository actions' }).getByRole('button', { name: 'Terminal', exact: true }).click()
+    await page.locator('[data-testid="terminal-view"]:not(.og-terminal__view--off)').click()
+    await page.keyboard.type('cursor-agent')
+    await page.keyboard.press('Enter')
+    const status = page.getByTestId('agent-card').first().getByTestId('agent-session')
+    // On its task, at the last tool it used, while it waits to be told to go on.
+    await expect.poll(() => status.innerText().catch(() => ''), { timeout: 20_000 }).toContain('Edit README.md')
+    await expect.poll(() => page.getByTestId('terminal-tab').first().innerText()).toContain('Cursor')
+    await fs.writeFile(path.join(fixture.dir, 'go'), '')
+    await expect.poll(() => status.innerText()).toContain('Done')
+  })
+
+  test('Antigravity CLI’s, installed from the popover, make agy tell what it is doing', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First')
+      await fs.mkdir(f.path('bin'), { recursive: true })
+      await fs.writeFile(path.join(f.path('bin'), 'agy'), AGY_AGENT)
+      await fs.chmod(path.join(f.path('bin'), 'agy'), 0o755)
+      await fs.mkdir(path.join(f.path('home'), '.gemini', 'config'), { recursive: true })
+      await fs.writeFile(
+        path.join(f.path('home'), '.gemini', 'config', 'hooks.json'),
+        JSON.stringify({ 'my-hook': { PostToolUse: [{ matcher: 'run_command', hooks: [{ type: 'command', command: 'printf "{}\\n"' }] }] } }),
+      )
+    })
+    const hooksFile = path.join(fixture.path('home'), '.gemini', 'config', 'hooks.json')
+    app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin'), home: fixture.path('home') })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('graph-row').first().waitFor()
+    await showAgents(page)
+
+    await page.getByTestId('agent-plugins').click()
+    const row = page.getByTestId('agent-plugins-popover').locator('[data-plugin="antigravity"]')
+    await expect.poll(() => row.innerText()).toContain('Not installed')
+    await row.getByRole('button', { name: 'Install' }).click()
+    await expect.poll(() => row.getAttribute('data-installed')).toBe('true')
+    const installed = JSON.parse(await fs.readFile(hooksFile, 'utf8')) as Record<string, unknown>
+    expect(Object.keys(installed).sort()).toEqual(['my-hook', 'opengit'])
+    await page.keyboard.press('Escape')
+
+    // Started by hand in a plain terminal, agy is shown as Antigravity CLI, with its active tool and when it finishes.
+    await page.getByRole('toolbar', { name: 'Repository actions' }).getByRole('button', { name: 'Terminal', exact: true }).click()
+    await page.locator('[data-testid="terminal-view"]:not(.og-terminal__view--off)').click()
+    await page.keyboard.type('agy')
+    await page.keyboard.press('Enter')
+    const status = page.getByTestId('agent-card').first().getByTestId('agent-session')
+    await expect.poll(() => status.innerText().catch(() => ''), { timeout: 20_000 }).toContain('Edit README.md')
+    await expect.poll(() => page.getByTestId('terminal-tab').first().innerText()).toContain('Antigravity CLI')
+    await fs.writeFile(path.join(fixture.dir, 'go'), '')
+    await expect.poll(() => status.innerText()).toContain('Done')
+  })
+})
+
+describe('starting an agent whose plugin is not installed', () => {
+  test('offers to install it once, and starts the agent either way', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First')
+      // Cursor's command line, standing in: it waits, as an agent waits for its task.
+      await fs.mkdir(f.path('bin'), { recursive: true })
+      await fs.writeFile(path.join(f.path('bin'), 'cursor-agent'), ['#!/bin/sh', 'echo cursor ready', 'sleep 60', ''].join('\n'))
+      await fs.chmod(path.join(f.path('bin'), 'cursor-agent'), 0o755)
+      await fs.mkdir(f.path('home'), { recursive: true })
+    })
+    const hooksFile = path.join(fixture.path('home'), '.cursor', 'hooks.json')
+    app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin'), home: fixture.path('home') })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('graph-row').first().waitFor()
+    await showAgents(page)
+    const startCursor = async () => {
+      await page.getByTestId('agent-card').first().getByRole('button', { name: 'Worktree actions' }).click()
+      await page.getByRole('menuitem', { name: 'Start Agent Session' }).hover()
+      await page.getByRole('menuitem', { name: 'Cursor' }).click()
+    }
+
+    await startCursor()
+    const offer = page.getByRole('dialog', { name: 'Install the Cursor plugin?' })
+    await offer.waitFor()
+    await offer.getByRole('button', { name: 'Install and start' }).click()
+    await page.getByText('Cursor plugin installed').waitFor()
+    const hooks = JSON.parse(await fs.readFile(hooksFile, 'utf8')) as { version: number; hooks: Record<string, { command: string }[]> }
+    expect(hooks.hooks.stop[0].command).toContain('OPENGIT_AGENT_HOOK')
+    // The session starts, and its row says which agent it is.
+    const rows = page.getByTestId('agent-card').first().getByTestId('agent-session')
+    await expect.poll(() => rows.count()).toBe(1)
+    expect(await rows.first().innerText()).toContain('Cursor')
+
+    // Installed, it is not offered again: a second Cursor starts beside the first, each with a row of its own.
+    await startCursor()
+    await expect.poll(() => rows.count()).toBe(2)
+    expect(await page.getByRole('dialog', { name: 'Install the Cursor plugin?' }).count()).toBe(0)
+  })
+})
+
+/**
+ * Stand-in for Claude Code that logs each invocation's arguments, reports its `session_id` through `--settings`,
+ * and stays alive until the terminal closes or the app exits.
+ */
+const RESUMABLE_CLAUDE = `#!/usr/bin/env node
+const fs = require('node:fs')
+const { spawnSync } = require('node:child_process')
+const args = process.argv.slice(2)
+fs.appendFileSync('claude-invocations.jsonl', JSON.stringify(args) + '\\n')
+const settingsIndex = args.indexOf('--settings')
+const resumeIndex = args.indexOf('--resume')
+const sessionId = resumeIndex >= 0 ? args[resumeIndex + 1] : 'claude-sess-42'
+if (settingsIndex >= 0) {
+  const settings = JSON.parse(fs.readFileSync(args[settingsIndex + 1], 'utf8'))
+  for (const entry of settings.hooks?.SessionStart ?? []) for (const hook of entry.hooks ?? []) {
+    spawnSync(hook.command, hook.args ?? [], {
+      input: JSON.stringify({ hook_event_name: 'SessionStart', source: resumeIndex >= 0 ? 'resume' : 'startup', session_id: sessionId, cwd: process.cwd() }),
+      encoding: 'utf8',
+    })
+  }
+}
+setInterval(() => {}, 1000)
+`
+
+describe('agent session persistence across restarts', () => {
+  test('remembers the session id, shows paused sessions on restart, lazily resumes on click, and clears on close or dismiss', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First')
+      await fs.mkdir(f.path('bin'), { recursive: true })
+      await fs.writeFile(path.join(f.path('bin'), 'claude'), RESUMABLE_CLAUDE)
+      await fs.chmod(path.join(f.path('bin'), 'claude'), 0o755)
+    })
+    const data = fixture.path('data')
+    await fs.mkdir(data, { recursive: true })
+    const savedFile = path.join(data, 'saved-agent-sessions.json')
+    const readSaved = () =>
+      fs
+        .readFile(savedFile, 'utf8')
+        .then((text) => JSON.parse(text) as { agentId: string; sessionId: string; cwd: string }[])
+        .catch(() => [])
+
+    app = await launchApp({ userDataDir: data, openPath: fixture.dir, path: fixture.path('bin') })
+    await app.page.getByTestId('repo-view').waitFor()
+    await app.page.getByTestId('graph-row').first().waitFor()
+    await showAgents(app.page)
+
+    // Start a Claude Code session in a new worktree (`main-1`).
+    await app.page.getByTestId('start-agent-session').click()
+    const dialog = app.page.getByRole('dialog')
+    await dialog.getByLabel('Coding agent', { exact: true }).selectOption('claude')
+    await dialog.getByRole('button', { name: 'Start an Agent Session' }).click()
+
+    const worktree = await worktreeOf(fixture, 'main-1')
+    const card = cardOf(app.page, worktree)
+    await card.waitFor()
+    await expect.poll(() => card.getByTestId('agent-session').innerText().catch(() => ''), { timeout: 20_000 }).toContain('Ready')
+
+    // The session id is persisted to disk immediately (survives even SIGKILL).
+    await waitFor(
+      readSaved,
+      (list) => list.some((item) => item.agentId === 'claude' && item.sessionId === 'claude-sess-42' && item.cwd === worktree),
+      'the agent session id to be saved',
+    )
+    const invocationsFile = path.join(worktree, 'claude-invocations.jsonl')
+    const readInvocations = () =>
+      fs
+        .readFile(invocationsFile, 'utf8')
+        .then((text) => text.trim().split('\n').filter(Boolean).map((line) => JSON.parse(line) as string[]))
+        .catch(() => [] as string[][])
+    expect(await readInvocations()).toHaveLength(1)
+
+    // Simulate a hard restart.
+    app.electron.process().kill('SIGKILL')
+    await new Promise((resolve) => app!.electron.process().once('exit', resolve))
+    app = null
+
+    // Relaunch with the same profile data: repo tab reopens, session is shown as Paused, no terminal auto-spawned.
+    app = await launchApp({ userDataDir: data, path: fixture.path('bin') })
+    await app.page.getByTestId('repo-view').waitFor()
+    await app.page.getByTestId('graph-row').first().waitFor()
+    await showAgents(app.page)
+
+    const restartedCard = cardOf(app.page, worktree)
+    await restartedCard.waitFor()
+    const pausedRow = restartedCard.getByTestId('agent-session-paused')
+    await pausedRow.waitFor()
+    expect(await pausedRow.innerText()).toContain('Claude Code')
+    expect(await pausedRow.innerText()).toContain('Paused')
+    expect(await app.page.getByTestId('terminal-tab').count()).toBe(0)
+    expect(await readInvocations()).toHaveLength(1)
+
+    // Clicking the paused session lazily spawns a terminal and passes `--resume claude-sess-42`.
+    await pausedRow.click()
+    await expect.poll(() => restartedCard.getByTestId('agent-session-paused').count()).toBe(0)
+    await expect.poll(() => restartedCard.getByTestId('agent-session').innerText().catch(() => ''), { timeout: 20_000 }).toContain('Ready')
+    await waitFor(readInvocations, (calls) => calls.length === 2, 'claude to be resumed')
+    const resumedArgs = (await readInvocations())[1]
+    expect(resumedArgs).toContain('--settings')
+    expect(resumedArgs).toContain('--resume')
+    expect(resumedArgs[resumedArgs.indexOf('--resume') + 1]).toBe('claude-sess-42')
+
+    // Closing the terminal tab removes the session from persistence.
+    await app.page.getByTestId('terminal-tab-close').first().click()
+    await waitFor(readSaved, (list) => list.length === 0, 'saved session to be cleared on close')
+    await app.close()
+    app = null
+
+    // A saved session can also be dismissed directly from the paused row without resuming it.
+    await fs.writeFile(
+      savedFile,
+      JSON.stringify([
+        {
+          id: 'saved-1',
+          repoPath: await fs.realpath(fixture.dir),
+          cwd: worktree,
+          agentId: 'claude',
+          agentName: 'Claude Code',
+          sessionId: 'claude-sess-99',
+          task: '',
+          savedAt: Date.now(),
+        },
+      ]),
+    )
+    app = await launchApp({ userDataDir: data, path: fixture.path('bin') })
+    await app.page.getByTestId('repo-view').waitFor()
+    await showAgents(app.page)
+    const dismissCard = cardOf(app.page, worktree)
+    await dismissCard.getByTestId('agent-session-paused').waitFor()
+    await dismissCard.getByTestId('dismiss-paused-session').click({ force: true })
+    await expect.poll(() => dismissCard.getByTestId('agent-session-paused').count()).toBe(0)
+    await waitFor(readSaved, (list) => list.length === 0, 'dismissed session to be removed from disk')
+    expect(await readInvocations()).toHaveLength(2)
+  })
+
+  test('starts a session with a prompt and attached file in a new worktree and shows the session name', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+    })
+    const note = fixture.path('bug-notes.txt')
+    await fs.writeFile(note, 'Login redirect fails\n', 'utf8')
+    const agent = fixture.path('prompt-agent')
+    await fs.writeFile(
+      agent,
+      ['#!/bin/sh', 'printf "%s" "$1" > received-prompt.txt', 'echo done > agent-done.txt', ''].join('\n'),
+    )
+    await fs.chmod(agent, 0o755)
+
+    app = await launchApp({ openPath: fixture.dir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('graph-row').first().waitFor()
+
+    const dialog = await askForAgent(page, agent)
+    await dialog.getByTestId('session-prompt').fill('Fix login redirect bug')
+    await dialog.getByTestId('session-file-input').setInputFiles([note])
+    await dialog.getByTestId('session-attachment-chip').waitFor()
+    await dialog.getByRole('button', { name: 'Start an Agent Session' }).click()
+
+    const worktree = await worktreeOf(fixture, 'fix-login-redirect-bug')
+    await waitFor(() => exists(path.join(worktree, 'agent-done.txt')), (done) => done, 'the agent to finish')
+    expect(fixture.git(['rev-parse', '--abbrev-ref', 'fix-login-redirect-bug']).trim()).toBe('fix-login-redirect-bug')
+
+    const received = await fs.readFile(path.join(worktree, 'received-prompt.txt'), 'utf8')
+    expect(received).toContain('Fix login redirect bug')
+    expect(received).toContain(note)
+
+    const card = cardOf(page, worktree)
+    await card.waitFor()
+    await expect.poll(() => card.getByTestId('agent-session-name').innerText()).toBe('Fix login redirect bug')
+    const namedRow = card.getByTestId('agent-session')
+    const namedAgentBox = await namedRow.locator('.og-wtcard__agent').boundingBox()
+    const namedStateBox = await namedRow.getByTestId('agent-session-state').boundingBox()
+    expect(namedAgentBox).not.toBeNull()
+    expect(namedStateBox).not.toBeNull()
+    expect(namedStateBox!.y).toBeGreaterThanOrEqual(namedAgentBox!.y + namedAgentBox!.height - 1)
+    await expect.poll(() => page.getByTestId('terminal-tab').first().innerText()).toContain('prompt-agent · Fix login redirect bug')
+  })
+
+  test('runs on a chosen existing branch without creating a worktree', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+      f.git(['branch', 'feature'])
+    })
+    const agent = fixture.path('branch-agent')
+    await fs.writeFile(
+      agent,
+      ['#!/bin/sh', 'printf "%s" "$1" > received-prompt.txt', 'echo done > agent-done.txt', ''].join('\n'),
+    )
+    await fs.chmod(agent, 0o755)
+
+    app = await launchApp({ openPath: fixture.dir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('graph-row').first().waitFor()
+
+    const dialog = await askForAgent(page, agent)
+    await dialog.getByTestId('session-prompt').fill('Audit feature branch')
+    await dialog.getByLabel('Branch', { exact: true }).selectOption('feature')
+    await dialog.getByTestId('session-new-worktree').uncheck()
+    await expect.poll(() => dialog.getByTestId('session-branch-hint').innerText()).toContain('Switches this checkout to feature')
+    await dialog.getByRole('button', { name: 'Start an Agent Session' }).click()
+
+    await waitFor(() => fixture.exists('agent-done.txt'), (done) => done, 'the agent to finish in checkout')
+    expect(worktreeCount(fixture)).toBe(1)
+    expect(fixture.git(['rev-parse', '--abbrev-ref', 'HEAD']).trim()).toBe('feature')
+    expect(await fixture.read('received-prompt.txt')).toBe('Audit feature branch')
+
+    const mainCard = page.getByTestId('agent-card').first()
+    await expect.poll(() => mainCard.getByTestId('agent-session-name').innerText()).toBe('Audit feature branch')
+  })
+
+  test('uses AI to generate the branch name and session name when creating a new worktree', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+    })
+    const agent = await fakeAgent(fixture)
+    const endpoint = await standInAi(() => '{"sessionName":"Refine sidebar layout","branchName":"feat/refine-sidebar"}', 'openai')
+    try {
+      app = await launchApp({ openPath: fixture.dir })
+      const { page } = app
+      await page.getByTestId('repo-view').waitFor()
+      await page.getByTestId('graph-row').first().waitFor()
+      await configureAi(page, endpoint.url, 'stand-in', 'openai', AI_KEY)
+
+      const dialog = await askForAgent(page, agent)
+      await dialog.getByTestId('session-prompt').fill('Please clean up the sidebar card spacing and typography')
+      await dialog.getByRole('button', { name: 'Start an Agent Session' }).click()
+
+      const worktree = await worktreeOf(fixture, 'feat-refine-sidebar')
+      await waitFor(() => exists(path.join(worktree, 'agent-done.txt')), (done) => done, 'the AI-named worktree session to finish')
+      expect(fixture.git(['rev-parse', '--abbrev-ref', 'feat/refine-sidebar']).trim()).toBe('feat/refine-sidebar')
+
+      const card = cardOf(page, worktree)
+      await card.waitFor()
+      await expect.poll(() => card.getByTestId('agent-session-name').innerText()).toBe('Refine sidebar layout')
+      expect(endpoint.asked[0]?.prompt).toContain('clean up the sidebar card spacing')
+    } finally {
+      await endpoint.close()
+    }
+  })
+
+  test('keeps agent sessions scoped to their own worktree when a linked worktree is open at the same commit as main', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+    })
+    const featurePath = fixture.path('repo.worktrees/feature')
+    fixture.git(['worktree', 'add', '-b', 'feature', featurePath])
+    const realMain = await fs.realpath(fixture.dir)
+    const realFeature = await fs.realpath(featurePath)
+
+    const liveAgent = fixture.path('live-agent')
+    await fs.writeFile(liveAgent, ['#!/bin/sh', 'echo "ran in $PWD" > agent-ran.txt', 'exec sleep 60', ''].join('\n'))
+    await fs.chmod(liveAgent, 0o755)
+
+    app = await launchApp({ openPath: featurePath })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('graph-row').first().waitFor()
+
+    // Start an agent in the open linked worktree without creating a new worktree.
+    let dialog = await askForAgent(page, liveAgent)
+    await dialog.getByLabel('Branch', { exact: true }).selectOption('feature')
+    await dialog.getByTestId('session-new-worktree').uncheck()
+    await dialog.getByRole('button', { name: 'Start an Agent Session' }).click()
+
+    await waitFor(() => exists(path.join(realFeature, 'agent-ran.txt')), (done) => done, 'agent in feature worktree to start')
+    expect(await fs.readFile(path.join(realFeature, 'agent-ran.txt'), 'utf8')).toBe(`ran in ${realFeature}\n`)
+    expect(await exists(path.join(realMain, 'agent-ran.txt'))).toBe(false)
+
+    const featureCard = cardOf(page, realFeature)
+    const mainCard = cardOf(page, realMain)
+    await featureCard.waitFor()
+    await mainCard.waitFor()
+
+    await expect.poll(() => featureCard.getByTestId('agent-session').count()).toBe(1)
+    expect(await featureCard.getAttribute('aria-pressed')).toBe('true')
+    expect(await mainCard.getByTestId('agent-session').count()).toBe(0)
+    expect(await mainCard.getAttribute('aria-pressed')).toBe('false')
+
+    // "This checkout" filter matches the open linked worktree, not main.
+    await page.getByTestId('agents-filter').click()
+    await page.getByRole('menuitem', { name: 'This checkout' }).click()
+    await expect.poll(() => page.getByTestId('agent-card').count()).toBe(1)
+    expect(await page.getByTestId('agent-card').getAttribute('data-checkout')).toBe(realFeature)
+    await page.getByTestId('agents-filter').click()
+    await page.getByRole('menuitem', { name: 'All worktrees' }).click()
+    await expect.poll(() => page.getByTestId('agent-card').count()).toBe(2)
+
+    // In List view, the running agent badge appears only on the linked worktree row, not on main.
+    await page.getByRole('radio', { name: 'List' }).click()
+    const worktreesSection = page.locator('[data-section="worktrees"]')
+    await expect.poll(() => worktreesSection.locator(`[data-worktree="${realFeature}"] [data-testid="agent-running"]`).count()).toBe(1)
+    expect(await worktreesSection.locator(`[data-worktree="${realMain}"] [data-testid="agent-running"]`).count()).toBe(0)
+
+    // Starting an agent targeted at main runs in main and attaches its session only to main's card.
+    dialog = await askForAgent(page, liveAgent)
+    await dialog.getByLabel('Branch', { exact: true }).selectOption('main')
+    await dialog.getByTestId('session-new-worktree').uncheck()
+    await dialog.getByRole('button', { name: 'Start an Agent Session' }).click()
+
+    await waitFor(() => exists(path.join(realMain, 'agent-ran.txt')), (done) => done, 'agent in main worktree to start')
+    expect(await fs.readFile(path.join(realMain, 'agent-ran.txt'), 'utf8')).toBe(`ran in ${realMain}\n`)
+
+    await expect.poll(() => mainCard.getByTestId('agent-session').count()).toBe(1)
+    expect(await mainCard.getAttribute('aria-pressed')).toBe('true')
+    expect(await featureCard.getByTestId('agent-session').count()).toBe(1)
+    expect(await featureCard.getAttribute('aria-pressed')).toBe('false')
+  })
+})
+
+describe('per-agent configuration', () => {
+  test('toggles allow all tool calls per agent in Preferences and passes the flag only to configured agents', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First')
+      await fs.mkdir(f.path('bin'), { recursive: true })
+      const loggerScript = (logFile: string) =>
+        [
+          '#!/usr/bin/env node',
+          'const fs = require("node:fs")',
+          `fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(process.argv.slice(2)) + "\\n")`,
+          'setInterval(() => {}, 1000)',
+          '',
+        ].join('\n')
+      await fs.writeFile(path.join(f.path('bin'), 'agy'), loggerScript(f.path('agy-args.jsonl')))
+      await fs.chmod(path.join(f.path('bin'), 'agy'), 0o755)
+      await fs.writeFile(path.join(f.path('bin'), 'claude'), loggerScript(f.path('claude-args.jsonl')))
+      await fs.chmod(path.join(f.path('bin'), 'claude'), 0o755)
+      await fs.mkdir(f.path('home'), { recursive: true })
+    })
+    const readArgs = (file: string) =>
+      fs
+        .readFile(fixture.path(file), 'utf8')
+        .then((text) => text.trim().split('\n').filter(Boolean).map((line) => JSON.parse(line) as string[]))
+        .catch(() => [] as string[][])
+
+    app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin'), home: fixture.path('home') })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('graph-row').first().waitFor()
+
+    const openAgentPrefs = async () => {
+      if (await page.getByRole('tab', { name: 'Preferences' }).count()) await page.getByRole('tab', { name: 'Preferences' }).click()
+      else await page.getByRole('tablist', { name: 'Open repositories' }).getByRole('button', { name: 'Preferences', exact: true }).click()
+      await page.getByRole('navigation', { name: 'Preferences sections' }).getByRole('button', { name: 'Agents', exact: true }).click()
+      await page.getByTestId('preferences-agents').waitFor()
+    }
+
+    await openAgentPrefs()
+    const prefs = page.getByTestId('preferences-agents')
+    const agyRow = prefs.locator('[data-testid="agent-config"][data-agent="antigravity"]')
+    await agyRow.waitFor()
+    expect(await agyRow.innerText()).toContain('Turbo mode')
+    expect(await agyRow.innerText()).toContain('--dangerously-skip-permissions')
+    const piRow = prefs.locator('[data-testid="agent-config"][data-agent="pi"]')
+    expect(await piRow.innerText()).toContain('Always allowed')
+
+    await prefs.getByTestId('agent-allow-all-antigravity').click()
+    await expect
+      .poll(() =>
+        page.evaluate(async () => {
+          const result = await window.opengit.invoke<{ agents: { configs: Record<string, { allowAllTools: boolean }> } }>('app.getSettings', [])
+          return result.ok ? result.value.agents.configs : {}
+        }),
+      )
+      .toEqual({ antigravity: { allowAllTools: true } })
+
+    await page.locator('[data-tab-id^="repo:"]').first().click()
+    await showAgents(page)
+
+    const startAgentFromCard = async (menuLabel: string) => {
+      await page.getByTestId('agent-card').first().getByRole('button', { name: 'Worktree actions' }).click()
+      await page.getByRole('menuitem', { name: 'Start Agent Session' }).hover()
+      await page.getByRole('menuitem', { name: menuLabel }).click()
+    }
+
+    await startAgentFromCard('Antigravity CLI')
+    const pluginOffer = page.getByRole('dialog', { name: 'Install the Antigravity CLI plugin?' })
+    await pluginOffer.waitFor()
+    await pluginOffer.getByRole('button', { name: 'Start without it' }).click()
+    await waitFor(() => readArgs('agy-args.jsonl'), (calls) => calls.length === 1, 'agy to start')
+    expect((await readArgs('agy-args.jsonl'))[0]).toEqual(['--dangerously-skip-permissions'])
+
+    // Claude Code still has allow-all-tools disabled: started without --dangerously-skip-permissions.
+    await startAgentFromCard('Claude Code')
+    await waitFor(() => readArgs('claude-args.jsonl'), (calls) => calls.length === 1, 'claude to start without skip-permissions')
+    const firstClaude = (await readArgs('claude-args.jsonl'))[0]
+    expect(firstClaude).toContain('--settings')
+    expect(firstClaude).not.toContain('--dangerously-skip-permissions')
+
+    // Enable allow-all-tools for Claude Code and verify the next session receives --dangerously-skip-permissions.
+    await openAgentPrefs()
+    await prefs.getByTestId('agent-allow-all-claude').click()
+    await expect
+      .poll(() =>
+        page.evaluate(async () => {
+          const result = await window.opengit.invoke<{ agents: { configs: Record<string, { allowAllTools: boolean }> } }>('app.getSettings', [])
+          return result.ok ? result.value.agents.configs : {}
+        }),
+      )
+      .toEqual({ antigravity: { allowAllTools: true }, claude: { allowAllTools: true } })
+
+    await page.locator('[data-tab-id^="repo:"]').first().click()
+    await showAgents(page)
+    await startAgentFromCard('Claude Code')
+    await waitFor(() => readArgs('claude-args.jsonl'), (calls) => calls.length === 2, 'claude to start with skip-permissions')
+    const secondClaude = (await readArgs('claude-args.jsonl'))[1]
+    expect(secondClaude).toContain('--settings')
+    expect(secondClaude).toContain('--dangerously-skip-permissions')
+  })
+})
+
+describe('auto-naming and context-menu session rename', () => {
+  test('auto-names an unnamed session on its first prompt via Cursor plugin and does not overwrite on subsequent prompts', async () => {
+    const gatedCursor = `#!/usr/bin/env node
+const fs = require('node:fs')
+const path = require('node:path')
+const { spawnSync } = require('node:child_process')
+const file = path.join(process.env.HOME, '.cursor', 'hooks.json')
+const config = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : { hooks: {} }
+const base = { conversation_id: 'cursor-conv-1', generation_id: 'g-1', model: 'auto', cursor_version: '2026.10.22', workspace_roots: [process.cwd()], transcript_path: path.join(process.env.HOME, '.cursor', 'chats', 'cursor-conv-1.jsonl') }
+const tell = (event, fields) => {
+  for (const hook of config.hooks?.[event] ?? []) {
+    const told = spawnSync('/bin/sh', ['-c', hook.command], { input: JSON.stringify({ ...base, hook_event_name: event, ...fields }), encoding: 'utf8' })
+    if (told.status !== 0 || told.stdout !== '') { console.error('the hook for ' + event + ' failed'); process.exit(4) }
+  }
+}
+tell('sessionStart', { session_id: 'cursor-s-1', is_background_agent: false, composer_mode: 'agent' })
+while (!fs.existsSync('prompt1')) spawnSync('sleep', ['0.05'])
+tell('beforeSubmitPrompt', { prompt: 'Investigate the agent portal backoffice timeout', attachments: [] })
+while (!fs.existsSync('prompt2')) spawnSync('sleep', ['0.05'])
+tell('beforeSubmitPrompt', { prompt: 'Follow-up prompt that should not rename', attachments: [] })
+tell('stop', { status: 'completed', loop_count: 0 })
+setInterval(() => {}, 1000)
+`
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First')
+      await fs.mkdir(f.path('bin'), { recursive: true })
+      await fs.writeFile(path.join(f.path('bin'), 'cursor-agent'), gatedCursor)
+      await fs.chmod(path.join(f.path('bin'), 'cursor-agent'), 0o755)
+      await fs.mkdir(path.join(f.path('home'), '.cursor'), { recursive: true })
+    })
+    const endpoint = await standInAi(() => '{"sessionName":"Investigate portal timeout"}', 'openai')
+    try {
+      app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin'), home: fixture.path('home') })
+      const { page } = app
+      await page.getByTestId('repo-view').waitFor()
+      await page.getByTestId('graph-row').first().waitFor()
+      await configureAi(page, endpoint.url, 'stand-in', 'openai', AI_KEY)
+      await showAgents(page)
+
+      // Pre-install Cursor plugin so no modal interrupts starting the session.
+      await page.getByTestId('agent-plugins').click()
+      const pluginRow = page.getByTestId('agent-plugins-popover').locator('[data-plugin="cursor"]')
+      await pluginRow.getByRole('button', { name: 'Install' }).click()
+      await expect.poll(() => pluginRow.getAttribute('data-installed')).toBe('true')
+      await page.keyboard.press('Escape')
+
+      // Start Cursor without an initial prompt from the worktree card menu.
+      const card = page.getByTestId('agent-card').first()
+      await card.getByRole('button', { name: 'Worktree actions' }).click()
+      await page.getByRole('menuitem', { name: 'Start Agent Session' }).hover()
+      await page.getByRole('menuitem', { name: 'Cursor' }).click()
+
+      const row = card.getByTestId('agent-session')
+      await expect.poll(() => row.getAttribute('data-activity'), { timeout: 20_000 }).toBe('ready')
+      expect(await row.getByTestId('agent-session-name').count()).toBe(0)
+
+      // First prompt triggers AI session naming and updates both the card and terminal tab.
+      await fs.writeFile(path.join(fixture.dir, 'prompt1'), '')
+      await expect.poll(() => row.getByTestId('agent-session-name').innerText(), { timeout: 15_000 }).toBe('Investigate portal timeout')
+      await expect.poll(() => page.getByTestId('terminal-tab').first().innerText()).toContain('Cursor · Investigate portal timeout')
+      expect(endpoint.asked).toHaveLength(1)
+
+      // Second prompt updates status/activity but keeps the first prompt's session name.
+      await fs.writeFile(path.join(fixture.dir, 'prompt2'), '')
+      await expect.poll(() => row.getByTestId('agent-session-state').innerText()).toBe('Done')
+      expect(await row.getByTestId('agent-session-name').innerText()).toBe('Investigate portal timeout')
+      expect(endpoint.asked).toHaveLength(1)
+    } finally {
+      await app?.close()
+      app = null
+      await endpoint.close()
+    }
+  })
+
+  test('renames live and paused sessions via right-click context menu and persists across restarts', async () => {
+    const promptGatedClaude = `#!/usr/bin/env node
+const fs = require('node:fs')
+const { spawnSync } = require('node:child_process')
+const args = process.argv.slice(2)
+const settingsIndex = args.indexOf('--settings')
+const resumeIndex = args.indexOf('--resume')
+const sessionId = resumeIndex >= 0 ? args[resumeIndex + 1] : 'claude-rename-1'
+const settings = settingsIndex >= 0 ? JSON.parse(fs.readFileSync(args[settingsIndex + 1], 'utf8')) : { hooks: {} }
+const tell = (event, fields) => {
+  for (const entry of settings.hooks?.[event] ?? []) for (const hook of entry.hooks ?? []) {
+    spawnSync(hook.command, hook.args ?? [], {
+      input: JSON.stringify({ hook_event_name: event, session_id: sessionId, cwd: process.cwd(), ...fields }),
+      encoding: 'utf8',
+    })
+  }
+}
+tell('SessionStart', { source: resumeIndex >= 0 ? 'resume' : 'startup' })
+if (resumeIndex < 0) {
+  while (!fs.existsSync('send-prompt')) spawnSync('sleep', ['0.05'])
+  tell('UserPromptSubmit', { prompt: 'Should not re-name cleared session' })
+}
+setInterval(() => {}, 1000)
+`
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First')
+      await fs.mkdir(f.path('bin'), { recursive: true })
+      await fs.writeFile(path.join(f.path('bin'), 'claude'), promptGatedClaude)
+      await fs.chmod(path.join(f.path('bin'), 'claude'), 0o755)
+    })
+    const data = fixture.path('data')
+    await fs.mkdir(data, { recursive: true })
+    const savedFile = path.join(data, 'saved-agent-sessions.json')
+    const readSaved = () =>
+      fs
+        .readFile(savedFile, 'utf8')
+        .then((text) => JSON.parse(text) as { agentId: string; sessionId: string; sessionName?: string }[])
+        .catch(() => [])
+
+    app = await launchApp({ userDataDir: data, openPath: fixture.dir, path: fixture.path('bin') })
+    await app.page.getByTestId('repo-view').waitFor()
+    await app.page.getByTestId('graph-row').first().waitFor()
+    await showAgents(app.page)
+
+    // Start Claude without an initial prompt.
+    const card = app.page.getByTestId('agent-card').first()
+    await card.getByRole('button', { name: 'Worktree actions' }).click()
+    await app.page.getByRole('menuitem', { name: 'Start Agent Session' }).hover()
+    await app.page.getByRole('menuitem', { name: 'Claude Code' }).click()
+
+    const row = card.getByTestId('agent-session')
+    await expect.poll(() => row.innerText().catch(() => ''), { timeout: 20_000 }).toContain('Ready')
+    await waitFor(readSaved, (list) => list.length === 1, 'session id to be persisted')
+
+    // Right-click the live session row: shows session actions, not the parent worktree menu.
+    await row.click({ button: 'right' })
+    await app.page.getByRole('menuitem', { name: 'Rename session…' }).waitFor()
+    expect(await app.page.getByRole('menuitem', { name: 'Start Agent Session' }).count()).toBe(0)
+    await app.page.getByRole('menuitem', { name: 'Rename session…' }).click()
+
+    const renameDialog = app.page.getByRole('dialog', { name: 'Rename session' })
+    await renameDialog.getByLabel('Session name', { exact: true }).fill('Custom investigation')
+    await renameDialog.getByRole('button', { name: 'Rename session' }).click()
+
+    await expect.poll(() => row.getByTestId('agent-session-name').innerText()).toBe('Custom investigation')
+    await expect.poll(() => app!.page.getByTestId('terminal-tab').first().innerText()).toContain('Claude Code · Custom investigation')
+    await waitFor(readSaved, (list) => list[0]?.sessionName === 'Custom investigation', 'renamed session to persist')
+
+    // Clearing the name via context menu removes the display name and prevents subsequent auto-naming.
+    await row.click({ button: 'right' })
+    await app.page.getByRole('menuitem', { name: 'Rename session…' }).click()
+    const clearDialog = app.page.getByRole('dialog', { name: 'Rename session' })
+    await clearDialog.getByLabel('Session name', { exact: true }).fill('')
+    await clearDialog.getByRole('button', { name: 'Rename session' }).click()
+    await expect.poll(() => row.getByTestId('agent-session-name').count()).toBe(0)
+    await waitFor(readSaved, (list) => list.length === 1 && list[0]?.sessionName === undefined, 'cleared sessionName to persist')
+
+    await fs.writeFile(path.join(fixture.dir, 'send-prompt'), '')
+    await expect.poll(() => row.getByTestId('agent-session-state').innerText()).toContain('On: Should not re-name cleared session')
+    expect(await row.getByTestId('agent-session-name').count()).toBe(0)
+
+    // Hard restart so the session becomes a paused saved session.
+    app.electron.process().kill('SIGKILL')
+    await new Promise((resolve) => app!.electron.process().once('exit', resolve))
+    app = null
+
+    app = await launchApp({ userDataDir: data, path: fixture.path('bin') })
+    await app.page.getByTestId('repo-view').waitFor()
+    await showAgents(app.page)
+
+    const pausedRow = app.page.getByTestId('agent-card').first().getByTestId('agent-session-paused')
+    await pausedRow.waitFor()
+    await pausedRow.click({ button: 'right' })
+    await app.page.getByRole('menuitem', { name: 'Rename session…' }).click()
+    const pausedDialog = app.page.getByRole('dialog', { name: 'Rename session' })
+    await pausedDialog.getByLabel('Session name', { exact: true }).fill('Resumed audit')
+    await pausedDialog.getByRole('button', { name: 'Rename session' }).click()
+
+    await expect.poll(() => pausedRow.getByTestId('agent-session-name').innerText()).toBe('Resumed audit')
+    await waitFor(readSaved, (list) => list[0]?.sessionName === 'Resumed audit', 'paused session rename to persist')
+
+    // Resuming preserves the renamed session name on the live row and terminal tab.
+    await pausedRow.click()
+    const resumedRow = app.page.getByTestId('agent-card').first().getByTestId('agent-session')
+    await expect.poll(() => resumedRow.getByTestId('agent-session-name').innerText(), { timeout: 20_000 }).toBe('Resumed audit')
+    await expect.poll(() => app!.page.getByTestId('terminal-tab').first().innerText()).toContain('Claude Code · Resumed audit')
+  })
+})

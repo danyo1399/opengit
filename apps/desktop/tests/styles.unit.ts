@@ -1,0 +1,102 @@
+import { readdirSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { describe, expect, it } from 'vitest'
+import { themeBackgroundColor } from '../src/shared/settings'
+
+/** Every stylesheet of the interface, recursively. */
+function stylesheets(folder: string): string[] {
+  return readdirSync(folder, { withFileTypes: true }).flatMap((entry) => {
+    const file = join(folder, entry.name)
+    if (entry.isDirectory()) return stylesheets(file)
+    return entry.name.endsWith('.css') ? [file] : []
+  })
+}
+
+/**
+ * What a stylesheet leaves open: a brace, a comment or a string. The browser
+ * does not merely skip what follows: it throws rules away until it finds its
+ * footing again, far past the mistake.
+ */
+function leftOpen(css: string): string | undefined {
+  let depth = 0
+  for (let at = 0; at < css.length; at++) {
+    const char = css[at]
+    if (char === '/' && css[at + 1] === '*') {
+      const end = css.indexOf('*/', at + 2)
+      if (end < 0) return `a comment opened at ${at} is never closed`
+      at = end + 1
+    } else if (char === '"' || char === "'") {
+      let close = at + 1
+      while (close < css.length && css[close] !== char) close += css[close] === '\\' ? 2 : 1
+      if (close >= css.length) return `a string opened at ${at} is never closed`
+      at = close
+    } else if (char === '{') {
+      depth++
+    } else if (char === '}' && --depth < 0) {
+      return `a brace closes at ${at} that nothing opened`
+    }
+  }
+  return depth > 0 ? `${depth} brace(s) never closed` : undefined
+}
+
+describe('the stylesheets', () => {
+  const folder = join(import.meta.dirname, '..', 'src', 'renderer', 'src')
+
+  it('close every brace, comment and string they open', () => {
+    const files = stylesheets(folder)
+    expect(files.length).toBeGreaterThan(10)
+    for (const file of files) expect(leftOpen(readFileSync(file, 'utf8')), file).toBeUndefined()
+  })
+
+  it('are read as the browser reads them, for what it is worth: a rule left open takes what follows', () => {
+    // The mistake once made: a rule rewritten without its closing brace.
+    const open = '.og-session {\n  display: grid;\n  font-size: 12px;\n\n/* a comment */\n.og-session > .og-btn__icon {\n  grid-row: 1 / span 2;\n}\n'
+    expect(leftOpen(open)).toBe('1 brace(s) never closed')
+    expect(leftOpen(open.replace('font-size: 12px;\n', 'font-size: 12px;\n}\n'))).toBeUndefined()
+    expect(leftOpen('/* never closed\n.a { color: red }')).toMatch(/^a comment opened/)
+    expect(leftOpen('.a::after { content: "unclosed } ; }\n.b { }')).toMatch(/^a string opened/)
+    // Braces and comment marks inside strings are nothing.
+    expect(leftOpen('.a { content: "};{/*" }\n.b::before { content: "{" }')).toBeUndefined()
+    // An escaped quote inside a string is no end of it.
+    const quote = "'"
+    expect(leftOpen(`.a::after { content: ${quote}it${'\\'}${quote}s }${quote} }`)).toBeUndefined()
+    expect(leftOpen(`.a { color: red }${'\n'}}${'\n'}`)).toMatch(/^a brace closes/)
+  })
+})
+
+/** Extract custom property map (`--name: value`) inside `[data-theme='<theme>'] { ... }`. */
+function themeTokens(css: string, theme: 'dark' | 'light'): Record<string, string> {
+  const escaped = `[data-theme='${theme}']`
+  const marker = css.indexOf(escaped)
+  if (marker < 0) throw new Error(`missing block for ${escaped}`)
+  const open = css.indexOf('{', marker)
+  const close = css.indexOf('}', open)
+  const block = css.slice(open + 1, close)
+  const tokens: Record<string, string> = {}
+  for (const match of block.matchAll(/(--[\w-]+)\s*:\s*([^;]+);/g)) {
+    tokens[match[1]] = match[2].trim()
+  }
+  return tokens
+}
+
+describe('the themes', () => {
+  const baseCss = readFileSync(join(import.meta.dirname, '..', 'src', 'renderer', 'src', 'styles', 'base.css'), 'utf8')
+
+  it('define the exact same set of custom properties for dark and light modes', () => {
+    const darkKeys = Object.keys(themeTokens(baseCss, 'dark')).sort()
+    const lightKeys = Object.keys(themeTokens(baseCss, 'light')).sort()
+    expect(darkKeys.length).toBeGreaterThan(20)
+    expect(lightKeys).toEqual(darkKeys)
+  })
+
+  it('keep native window background colors aligned with theme surface tokens', () => {
+    const darkTokens = themeTokens(baseCss, 'dark')
+    const lightTokens = themeTokens(baseCss, 'light')
+    const darkBg = themeBackgroundColor('dark')
+    const lightBg = themeBackgroundColor('light')
+    expect(darkBg).toMatch(/^#[0-9a-f]{6}$/i)
+    expect(lightBg).toMatch(/^#[0-9a-f]{6}$/i)
+    expect(darkBg.toLowerCase()).toBe(darkTokens['--bg-graph'].toLowerCase())
+    expect(lightBg.toLowerCase()).toBe(lightTokens['--bg-panel'].toLowerCase())
+  })
+})

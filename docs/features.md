@@ -1,0 +1,235 @@
+# Features and what stands behind them
+
+What opengit has, feature by feature, and what stands behind each: the tests
+that drive it, and what no test shows.
+
+## How to read this
+
+| Mark | Meaning |
+| --- | --- |
+| **Tested** | An automated test drives the real thing: the app in Electron against a throwaway repository (`apps/desktop/tests/*.e2e.ts`), or the engine against real git (`packages/core/tests/*.test.ts`). |
+| **Built, unverified** | It is in the interface, but no test drives it end to end. Where a unit test covers part of it, that is named. |
+
+Some of what is tested reaches outside the computer, and the tests do not: the
+GitHub, GitLab and Azure DevOps command-line tools, Atlassian's for Jira, and
+an AI endpoint are stood in for by scripts that answer what the real ones
+would, each written from what the tool documents or from what the service was
+seen to answer; the APIs of Bitbucket and Trello, which the app calls over
+HTTP itself, by a server on the machine. Those tests show that opengit asks the right thing and
+reads the answer rightly, not that the service answers at all. The opt-in live
+test below is what reaches GitHub itself; nothing reaches the others. And
+nothing a test opens reaches the system: under test the app writes down the
+address it would have opened, and the test reads that.
+
+Everything was run on macOS on Apple silicon only. The end-to-end tests
+create their own repositories with their own identity, so none of them
+touches your own.
+
+## Start here
+
+| Feature | State | Evidence and notes |
+| --- | --- | --- |
+| Interface guide | **Tested** | `smoke`, `shell`, `repo`: tabs, toolbar, left panel, commit panel and graph. `repository` "the repositories open last time": they are reopened for as long as the setting is on, those the app was started with included. |
+| Profiles | **Tested** | `profiles` (3 tests): a profile is made from the profile's button with a name, an author and an email, and written down with the repositories open at the time, which are opened the first time the app runs in it; choosing another restarts the app for real, and it comes back in that profile's own data folder; `packaged` "switching profiles restarts the packaged app in the other profile" follows a switch in the packaged app itself, which comes back as the same executable with the profile on its command line; each keeps its own theme, recent repositories and open tabs; a profile is changed from its page, and removed with its folder, while the one in use and the default one stay; one that no longer exists brings the app up in the default profile; with "Keep my .gitconfig updated" on, the profile's name and email are in the global `.gitconfig` before anything commits, and a commit made in the app is theirs. The names, the ids and the arguments of the restart: `apps/desktop/tests/profiles.unit.ts` (9). Several profiles need no subscription; a profile is shown by its initials, not by an avatar fetched for its email; nothing is kept per profile of integrations, as GitHub is reached through the user's own `gh` login, which the app does not store. |
+| Integrations | | See [Git providers](#git-providers). |
+| Command palette | **Tested** | The fuzzy finder (`⌘P`): `workflows` "the fuzzy finder jumps to a branch", `markdown` "Edit a file…" from it. |
+| Keyboard shortcuts | **Tested** | `shell` (undo and redo in a text field), `terminal` (the terminal's keystroke, where the shell has every other key), `favorites` (favorites by number). |
+| Preferences | **Tested** | `shell` (a graph setting), `tools` (hooks, LFS and SSH sections). |
+| Themes | **Tested** | `shell` "switches between the dark and light themes". |
+
+## Working with files
+
+| Feature | State | Evidence and notes |
+| --- | --- | --- |
+| Add and delete files | **Tested** | `editing` "creates a file and opens it for editing", "deletes a file from its menu…". |
+| Filter files | **Tested** | `file-filter`: every word of the filter must occur in a path, in any case; the counts and the bulk actions follow the files shown. |
+| Cherry-pick | **Tested** | `diffs` "reverts a commit from its menu and cherry-picks one onto the branch", `workflows` "goes on cherry-picking when one of the selected commits has nothing to apply". |
+| Committing | **Tested** | `repo` "commits staged changes and can undo the commit", `repository` "replaces the last commit, message and all, and undo brings the original back", `workflows` "commits and pushes in one go from the commit panel", and "commits and pulls in one go from the commit panel, bringing in what the remote received elsewhere". |
+| Detached HEAD | **Tested** | `diffs` "checks out a commit, then returns to the branch". |
+| Diff, file history, blame | **Tested** | `diffs`: "shows a file at a commit, who wrote each line, and its history", "switches the diff between side-by-side and inline", "keeps Windows line endings when staging a hunk". |
+| Edit files | **Tested** | `editing` (9 tests): edit from a diff or the file's menu, save with `⌘S`, unsaved edits kept across views, asked about before staging, refused for files that are not UTF-8, a file changed on disk in the meantime is asked about. |
+| Edit files: Markdown preview | **Tested** | `markdown`: headings, lists, task lists, tables, fenced code coloured as its language, links to other files of the repository, images beside the file, a missing image said to be, the source a switch away. |
+| Edit files: choose the encoding | **Tested** | `editing`: a file in Windows-1252 is known for that, edited, and saved back in it with the same bytes; a UTF-16 file with its mark and Windows line endings is read, edited and saved as UTF-16, then as UTF-8 once that is chosen. The encodings themselves against how Node writes them: `packages/core/tests/encoding.test.ts` (6). |
+| Edit files: "Edit File" from the command palette | **Tested** | `markdown` '"Edit a file…" in the fuzzy finder opens the file picked for editing'. |
+
+## Working with commits
+
+| Feature | State | Evidence and notes |
+| --- | --- | --- |
+| Stage and unstage files | **Tested** | `diffs`: a hunk, a file, and part of an untracked file. |
+| Stage selected lines | **Tested** | `diffs`: a picked line staged, picked lines unstaged next to a change that stays staged, a picked line discarded, and a pick kept while the diff is read again and reads the same, as it is when the repository is read over for a reason of its own. What reads the same: `sameDiff` in `apps/desktop/tests/renderer-utils.unit.ts`. Engine: `packages/core/tests/diff-patch.test.ts` takes every selection out of the index and out of the working tree, in three histories, one of a file ending without a newline. |
+| Discard changes | **Tested** | `diffs` "discards a file change and undoes it", "stages one hunk, then discards the other". |
+| Ignore files | **Tested** | `ignore` (3 tests): the file, its extension or its folder; a tracked file asks whether to stop tracking it; a conflicted file gets the rule only. Engine: `packages/core/tests/ignore.test.ts` (13). |
+| Squash | **Tested** | `squash`: the commits at the tip of the branch combined into one with both messages, which are then edited and amended; both undone. Only a consecutive line ending at the tip can be squashed this way, as the combined message is edited by amending that commit; deeper down, the interactive rebase does it (`workflows`). Which selections qualify: `apps/desktop/tests/squash.unit.ts`. |
+| Stash | **Tested** | `workflows` "stashes uncommitted changes and pops them back"; `repository` on a stash that cannot be applied, and one that no longer fits. |
+| Search commits | **Tested** | `workflows` "searches the commit history from the box above the graph"; `packages/core/tests/log.test.ts` for the engine's search. |
+| Undo and redo | **Tested** | `history`: back through two actions in reverse order, each undone once, and forward again. Others each undo something of their own: a commit (`repo`), an amend (`repository`), a discard (`diffs`), a dropped commit (`workflows`), a squash and the message amended over it (`squash`), a deleted tag (`workflows`). |
+
+## Working with repositories
+
+| Feature | State | Evidence and notes |
+| --- | --- | --- |
+| Open, clone, initialize | **Tested** | `repository` (3 tests), from the welcome screen. |
+| Activity log | **Tested** | `activity`: opened from the status bar; each operation on the repository is listed as it happens with the time, what it was on and how long it took; a call that fails is listed with what went wrong; the application's own doings in their own log; the filter, the copy and the clearing; with the extended setting on, the calls that only read are listed too. What a call is called: `apps/desktop/tests/activity.unit.ts` (6). |
+| Status bar | **Tested** | `status-bar` (2 tests): the activity log, the keyboard shortcuts and the about box opened from it, and the version shown; the zoom picked from its menu, which rises above the bar with the current zoom checked, stepped with `⌘=` and `⌘-`, reset from the View menu, and kept for the next start. |
+| Diagnostic log | **Tested** | `logging`: a call, the git command it ran and its answer, a call that fails with git's own words, and a line from the page are written to the day's file in the profile's data folder, a secret in it kept out. The files, their days, parts and the week they are kept, and what is kept out of a line: `apps/desktop/tests/log.unit.ts`. |
+| Favorite repositories | **Tested** | `favorites`: starred above the recents, opened by click and by `⌃⌘1`…`⌃⌘9`, kept for next time, removed again. |
+| Branch, merge, rebase | **Tested** | `repo`, `diffs`, `workflows`: checkout, create, rename, delete, fast-forward, a merge conflict resolved and one aborted, a rebase stopped on a conflict and carried on. |
+| Fork | **Tested** | `github`, with a stand-in for the CLI: offered for a remote on GitHub and not for another; asked as `gh repo fork <repository> --remote` from inside the repository, so that the fork becomes `origin` and the remote before it `upstream`; both are then listed. A fork made on GitHub itself is not exercised, as it would leave a repository behind under the user's account. |
+| Git hooks | **Tested** | `tools`: a hook added in the app is run by git and refuses a commit; switched off and on; edited. Engine: `packages/core/tests/hooks.test.ts`. |
+| Hide and solo | **Tested** | `hide-solo` (3 tests): hide a branch, a whole remote or all tags; solo; show again from the mark, the menu, the section header or the graph; kept for the repository; a rule for a deleted branch is dropped. Logic: `apps/desktop/tests/ref-visibility.unit.ts` (9), and git's `--exclude` against real git in `packages/core/tests/log.test.ts` (3). |
+| Interactive rebase | **Tested** | `workflows`, each of the six things a plan can do with a commit: "rebases interactively: squashes the last two commits into one", "…a fixup folds a commit into the one above it and drops its message", "…a reword gives a commit a new message and nothing else changes, and undo brings the old one back", "…stops at a commit so it can be amended, then goes on with what was made of it" (paused with the commit in the working tree, as the banner says, and not a failure; amended through the commit panel, then continued), and "drops a commit with an interactive rebase, then undoes it". |
+| Deep linking | **Tested** | `links`: the link to a commit, a branch and a tag is copied from its menu; a link opens the repository it names, found among those opened before by its address however the address was spelled, on the commit, the branch's tip or the tag; a repository never opened brings up the clone dialog with the address filled in; with several copies, a choice of which. The links themselves: `apps/desktop/tests/links.unit.ts` (5). The app declares the `opengit` scheme and takes links from the system's URL event and from a second launch; only the launch itself can be driven by a test, so a click on a link in another program is not exercised. |
+| Push, pull, fetch | **Tested** | `workflows`: "pushes a commit, then pulls one the remote received elsewhere", "offers a force push when the remote has moved on", "pulls a remote branch into the current one from its menu", and the toolbar's Fetch. |
+| Pull requests: the list | **Tested** | `github`, with a stand-in for the CLI: the panel's list with a draft, one waiting for the user's review and one that conflicts; the Launchpad's sections. What the real `gh` returns: the opt-in live test. The same panel serves GitLab and Azure DevOps: `gitlab`, `azure`. |
+| Branch menu | **Tested** | `branch-menu`: a branch label offers the branch's own actions and those of the commit at its tip; a commit message edited, a commit moved down from its row and the tip dropped, each replaying the commits above it; the tip saved as a patch, and a patch file applied to the working tree. `github` "pushes a branch from its label in the graph and starts a pull request of it": pushed, with an upstream, before the form opens from the branch as the remote names it. Which commits can be rewritten: `apps/desktop/tests/rewrite.unit.ts`. |
+| Pull requests: creating one | **Tested** | `github`, `gitlab`, `azure`, `bitbucket`: the form is filled in from the branch and gone through with, and what each service is asked is checked flag by flag, or field by field, with a stand-in answering. Going through with it for the first time found that no base branch was ever submitted, on every service, as the form showed its first choice without holding it; that is fixed and is what the tests now look for. No test creates one on a real service: that would leave a pull request behind, which is not the tests' to do. |
+| GitHub Issues | **Tested** | An **Issues** section in the left panel: the open issues assigned to you, or all of them, narrowed by GitHub's own search syntax for issues (`is:closed` becomes the state asked for); one opened in the app with its state, labels, assignee, its text rendered and the comments under it; a branch made for it, named from its number and title; a comment added, an issue closed, reopened and created. `github` with a stand-in for the CLI, which keeps what was done to an issue. What GitHub itself returns: the opt-in live test (2 tests, read-only). A comment, a closing, a reopening or a new issue is made on GitHub for real by no test, as each would leave something behind on a repository. The reading of a filter and the naming of a branch: `apps/desktop/tests/file-filter.unit.ts`. Not built: editing a title, labels or assignees in the app (the issue opens on GitHub for that), and saved filters beyond the two lists. |
+| Checking a pull request out | **Tested** | `github`, `gitlab`, `bitbucket`, and `azure` in part: from its menu, as it is on the remote. Where its branch is on no remote, as for one from a fork or one whose branch is since deleted, fetched from the ref the service keeps for the change itself (GitHub's `pull/N/head`, GitLab's `merge-requests/N/head`) into the place its branch's remote-tracking ref would be, then checked out. The fetch is answered by a stand-in for the service's git server on the machine, which git is told to reach through as through a proxy, so that no request leaves the computer and the remote still shows the service's address. Not on Azure DevOps or Bitbucket, which keep no such ref for a change from a fork: there a branch must be on a remote. |
+| Pull request filter syntax | **Tested** | `github`, with a stand-in for the CLI: a filter in GitHub's search syntax narrows the list and is handed on as typed; `is:merged` becomes the state asked for. `gitlab`: the filter is in the syntax of GitLab's own filter bar (`Label = bug`, `assignee:@me`, `Status = merged`), each attribute becoming the option `glab` takes for it, and what that bar filters by but the tool has no option for is said so under the list rather than dropped. `azure`: by what its list filters by, named as its tool names them (`status=completed`, `source=dev`, `target=main`); other words are looked for in titles. `bitbucket`: the filter is the API's own query language as typed (`state = "MERGED"`, `destination.branch.name = "main"`, `author = me`); other words are looked for in titles, and a comparison on a field the service does not define is too, as it would have the whole query refused. The reading of a filter: `apps/desktop/tests/file-filter.unit.ts`, `apps/desktop/tests/gitlab.unit.ts`, `apps/desktop/tests/azure.unit.ts`, `apps/desktop/tests/bitbucket.unit.ts`. |
+| Submodules | **Tested** | `tools`: listed, initialized, opened in a tab, added from its address, and updated to the commit the parent records. Engine: `packages/core/tests/submodule.test.ts`. Not built: a prompt to initialize them after cloning (the clone dialog has a box for it), and automatic updates. |
+| GitLab Issues | **Tested** | In the same **Issues** section, for a repository on GitLab: those assigned to you, or all of them, narrowed by GitLab's own filter syntax (`Status = closed` becomes the state asked for); one opened in the app with its description and the comments under it, GitLab's own bookkeeping notes left out; a comment added, an issue closed, reopened and created, and a branch made for it. `gitlab` with a stand-in for the CLI (2 tests). **Not checked against a real GitLab**, for the reason given under GitLab below. |
+| Tags | **Tested** | `workflows`: created from the commit view, pushed to the remote, deleted, and the deletion undone. |
+| Terminal | **Tested** | `terminal` (3 tests): runs in the repository, several shells, shown and hidden from the keyboard. |
+| Worktrees | **Tested** | `workflows` "adds a linked worktree and opens it in a tab"; `agents` and `hide-solo` work in them too. |
+
+## Workspaces
+
+**Tested** — `tools` "groups repositories and opens them together", and removes one again.
+
+## Launchpad
+
+**Tested** — every recent repository by the service it is hosted on, and each
+of those asked for what its repositories have, with stand-ins for the CLI
+tools and for Bitbucket's API: `github` "the Launchpad gathers the
+repositories, the pull requests and the issues", `gitlab` "the Launchpad
+gathers the repository, its merge requests and its issues", `azure` "the
+Launchpad gathers the repository, its pull requests and its work items", and
+`bitbucket` "the Launchpad gathers the repository and its pull requests, and
+lists no issues, as the API has none": the pull requests waiting for the
+user's review, the user's own, and the issues assigned to them, the most
+recently changed first whichever service they are on. A service that cannot be
+used for its repositories says why once, and the others are still listed. A
+service without issues, as Bitbucket, has no section of issues. The only part
+that reaches GitHub itself is the opt-in live test.
+
+## AI assistance
+
+**Tested** — in both forms the app speaks, the OpenAI-compatible endpoint and
+Anthropic's Messages API, against a stand-in for each: `ai` has the commit
+message written from the staged changes, the commit made with it, and the
+commit explained; `github` "offers a description of a new pull request written
+by the AI endpoint from the commits and the change … and creates it with
+that", asked with the branch's commits over its base and the latest change,
+and put in the form to be edited before the pull request is created with it;
+and `workflows` "suggests how to resolve a conflicted file from the AI
+endpoint … to be read, edited and saved as the resolution", where the merge
+tool's **Suggest a resolution** puts the whole file the model writes into the
+result, and the user reads, edits and saves it. Each runs twice, once through
+each form. The stand-in for Anthropic's form is strict: it answers only a
+Message as the service's reference has one, `POST /v1/messages` with an
+`anthropic-version` header, the key in `x-api-key` or as `Authorization:
+Bearer`, a `model`, a `max_tokens`, a `system` string and one user message,
+and it refuses a request in the other form's shape, as a system prompt among
+the messages; each test checks that nothing was refused. Its answer carries
+the text in a block of type `text` after one of another type, and only the
+text is read. Driving it settled the headers by the reference: the key in
+both forms it has documented for the Messages API. Driving the merge
+suggestion for the first time found that every answer was trimmed as a
+message is, so a proposed file lost its last line ending before it was saved;
+a file is now returned as it was written, ending as the file being resolved
+ends (`apps/desktop/tests/ai.unit.ts`). The offline suggestions are
+unit-tested (`apps/desktop/tests/main-utils.unit.ts`). Not driven by any
+test: nothing in this section — but no real endpoint has been reached, as
+that takes an account.
+
+## Agent workflows
+
+| Feature | State | Evidence and notes |
+| --- | --- | --- |
+| Coding agents | **Tested** | `agents` (8 tests): a session in a worktree of its own, or in the working copy; the Agents view with every checkout, its sessions and its changes; removing a worktree and its branch; a session that ends while its checkout is in the background is shown as ended, as one is whichever terminal is on show. `apps/desktop/tests/agents.unit.ts` covers the commands. |
+| Review and undo agent changes | **Tested** | `agents` "its changes are looked over where it made them, thrown away and brought back, and kept with a commit": an agent's card opens its checkout, the uncommitted changes show what it did, a discard is undone, and what is kept is committed. |
+| Clean up agent commits | **Tested** | `agents` "the commits it made are squashed into one from its checkout, and the work is brought into the main branch". |
+| Agent merge conflicts | **Tested** | The merge tool: `workflows` "resolves a merge conflict in the merge tool and concludes the merge", and `gallery-merge` (4 tests). With an AI provider configured, the tool offers **Suggest a resolution**: `workflows` "suggests how to resolve a conflicted file from the AI endpoint … to be read, edited and saved as the resolution". |
+| Clean up agent worktrees | **Tested** | `agents` "shows every checkout with its agents in one place…". |
+| Live status from agent plugins | **Tested** | `agents` "an agent that can tell what it is doing is given what makes it, and what it tells is shown as it works": Claude Code is started with a settings file of the app's (`--settings`, beside whatever settings of the user's it reads) that makes it run a command of the app's at eight moments of its session, as its hooks reference documents them; the command leaves a note, read as it changes, and the session's row says: starting, on a task, the tool it is using and on what, waiting for permission or for the user, done with what it last said, failed and why, ended. What each note means: `apps/desktop/tests/agents.unit.ts`. The agent in the test is a stand-in that follows the documented contract; no real session was run, as that would be had on the user's own account. Only Claude Code: Codex documents hooks too, but under a flag, and was not at hand to check against; Cursor, Antigravity CLI, OpenCode and GitHub Copilot say nothing of any. For them a session is running while its shell is, as before. |
+
+## Git providers
+
+| Provider | State | Evidence and notes |
+| --- | --- | --- |
+| GitHub | **Tested** | Through your own `gh`; opengit never holds a token. The lists and the Actions view with a stand-in for the CLI (`github`, `actions`); what GitHub itself returns by the opt-in live test (5 tests, read-only). |
+| GitHub Enterprise Server | **Tested** | Through the same `gh`, which says, asked with `gh auth status` once it matters (a remote that is not on github.com, so that nothing is asked of `gh` for the others), which servers it is signed in to: a remote on one of them counts as GitHub, and is asked of by the name `gh` takes, `server/owner/repository`, with the account signed in there; a server it is not signed in to is left alone as any other host, as is one that only looks like it. `github` "counts as GitHub once gh has said which server it is signed in to" (2 tests, with a stand-in for the CLI), and the reading of both of `gh`'s answers in `apps/desktop/tests/main-utils.unit.ts`. Not checked against a real Enterprise server: there is none to reach, and `gh` here is signed in to GitHub alone. |
+| GitLab | **Tested** | Through your own `glab`; opengit never holds a token there either. Merge requests and issues with a stand-in for the CLI (`gitlab`, 6 tests): the list with what stands out about each, checked out, made new; the filter in GitLab's own syntax; issues listed, read with their comments, commented on, closed, reopened and created, and a branch made for one. A server of GitLab's own counts once `glab auth status` says it is signed in to it, as for GitHub's. The stand-in is written from what `glab` documents and from the names the GitLab API gives its entities, read in `glab`'s own client code; the arguments, the filter and the reading of the answers: `apps/desktop/tests/gitlab.unit.ts` (14). **Not checked against a real GitLab**: `glab` is not installed on the machine the tests ran on and there is no account there. |
+| Azure DevOps | **Tested** | Through your own `az`, the Azure CLI, with its Azure DevOps extension; told the organization, the project and the repository from the remote's address, so it is asked nothing to find them. Pull requests and work items with a stand-in for the CLI (`azure`, 6 tests): the list, narrowed as its web list is; made new; work items listed by a query in WIQL and read with their description (kept as HTML, shown as Markdown) and the discussion under it; a comment added; one created; and one moved to another state, offered only those its type allows, as the service tells of the type. What each command prints was read from four places, and the row says which is which: the commands and their flags from the tool's own help and code, which is installed there; the shape of a pull request and of the connection data from the service itself, read anonymously from a public project; a work item and its comments from Microsoft's REST reference, as no public board answered; a work item type, with the states it allows and which lead where, from the service itself, read anonymously from a public project; and the tool's own words when nobody is signed in, seen by running it. The arguments, the queries, the reading of the answers, of HTML as Markdown and of a type's states: `apps/desktop/tests/azure.unit.ts` (23). **Not checked against a real organization**: there is none to reach. Three calls are not confirmed for that reason: the comments, the signed-in user and a work item type are read through `az devops invoke`, whose resource names come from the REST reference and not from a run. If the comments cannot be read, the work item is shown with the tool's reason under it. A work item is not closed or reopened as such: each project names its own states, so it is moved to one of those its type allows, and whether it is over is read from the category the service puts that state in. A server of one's own is not recognised, as the tool itself serves the service alone. |
+| Bitbucket | **Tested** | Through its REST API with the API token the user already has for it: the service says one token serves both its API and git, so opengit asks git for the one it keeps for pushing to Bitbucket over HTTPS (`git credential fill`, with prompting disabled on every term, so Git Credential Manager and the like open no window), uses it for the call at hand and keeps nothing. It is read as the service's own definition of its API has it, fetched from the reference's OpenAPI document. Pull requests with a stand-in for the API on the machine (`bitbucket`, 2 tests): the list, checked out, made new, and narrowed by the API's query language; every request is checked for its path, its query and its authorization, and git for what it was asked, once. The address, the filter and the reading of answers: `apps/desktop/tests/bitbucket.unit.ts` (11). **Not checked against a real Bitbucket**: there is no account to reach. Not built: issues, as the API's definition has none any more; Bitbucket Server, which is another API; and whether a change merges cleanly or how its checks stand, which are other resources. A user who pushes over SSH has no token in git's store and would have to put one there. Where the API is answered can be set (`OPENGIT_BITBUCKET_API_URL`), which is how the tests stand one in. |
+| Jira | **Tested** | A **Jira** section of its own in the left panel, wherever Atlassian's command-line tool for it (`acli`) is installed, as Jira is tied to no repository host: the work items assigned to you, or what a filter in JQL brings; one opened in the app by its key, with its description read from Atlassian Document Format and the discussion under it; a comment added; a branch made for it, named for its key and summary; and one made new in a project and of a type. `jira` with a stand-in for the tool (2 tests), answering on the commands its reference documents. **Read on a shape the reference does not show**: `acli` documents what to ask for, and one example of what `view --json` passes through (the REST API's object, with its `fields`), but not what a list prints; the list is read wherever in its answer the items are, and where an answer holds none it says so rather than showing an empty list. **Not checked against a real Jira**: the tool is closed-source and not installed here, and there is no site to reach. Not built: moving a work item to another state, as each project's workflow names its own; and who is signed in is not known, as the tool's status is text alone. |
+| Trello | **Tested** | Through its REST API with the user's own key and token, given to the app as `TRELLO_API_KEY` and `TRELLO_TOKEN` in its environment and kept nowhere. A **Trello** section of its own in the left panel, wherever those are set, as Trello is tied to no repository host: the open cards the user is on, or what a search brings for a filter; one opened in the app by its short link, with its description and the comments under it; a comment added; archived, which Trello calls closing a card, and brought back; moved to another open list of its board; a branch made for it; and one made new in a board's first open list. `trello` with a stand-in for the API on the machine (2 tests), answering as the service's definition of its cards says, and checking that every request carried the key and the token. What each call takes is read from the reference's OpenAPI document, and the key and token from its authorization guide. The paths and the reading of answers: `apps/desktop/tests/trello.unit.ts` (6). **Not checked against a real Trello**: there is no key or token to reach it with. Left open by the definition itself: a search's answer is given there as a list of mixed objects, where the API is known to answer an object of `cards`; both are read. The filter is a query of words, as the definition describes it, and not the search box's operators, which the reference does not document. |
+| Any other git host | **Tested** | Clone, push and pull over any remote: `repository`, `workflows`, against a local bare repository. |
+
+## Git workflows and extensions
+
+| Feature | State | Evidence and notes |
+| --- | --- | --- |
+| Gitflow | **Tested** | `gitflow`: initialized from the preferences after its names are checked, develop made from main; a feature started on develop and finished into it with a merge commit; a release and a hotfix finished into main and develop and tagged; a finish that stops on a conflict, then completes when run again after the merge is resolved and concluded in the app. Engine: `packages/core/tests/gitflow.test.ts` (10), including taking develop from the remote and refusing to start without a main. Not built: changing the recorded commit from inside the submodule, and automatic updates on checkout. |
+| Git LFS | **Tested** | `tools`: reported as not installed when it is not, and install, fetch, pull and push. Engine: `packages/core/tests/lfs.test.ts`. git-lfs is not installed on the machine the tests ran on, so the end-to-end test puts a stand-in on the app's `PATH` and checks what it is asked to do; opengit's side is what is verified, not git-lfs itself. |
+| Commit signing | **Tested** | `signing`: with a real SSH key, chosen in the preferences, a commit made in the app is signed and its signature holds; the badge on the commit reads Verified, and Signed or Unverified when it cannot be checked or matches no one allowed to have signed; a tag is signed from its dialog. OpenPGP: the key is chosen, generated and exported through the gpg program, which a stand-in answers for, as GPG is not installed on the machine the tests ran on. Engine: `packages/core/tests/signing.test.ts` (6). |
+| GitHub Actions | **Tested** | `actions` (3 tests) with a stand-in for the CLI: the current branch's runs with how each ended, another branch's on a change of branch, a refresh, and why nothing shows when the CLI cannot be used. The arguments and the reading of the answer: `apps/desktop/tests/main-utils.unit.ts`. What the real `gh run list` returns: the opt-in live test. |
+
+## Summary
+
+| | Count |
+| --- | --- |
+| Tested | 65 |
+| Built, unverified | 0 |
+
+### Nothing is built but unverified
+
+No feature is built but unverified: each is driven by a test. One part inside
+a tested feature is built and not driven by any test, and its row says so: the
+system handing the app a link clicked in another program (the app's taking of
+the link is tested; the hand-over is not, as only the launch can be driven).
+What no test does is act on a real service: a pull request, a fork, a comment
+or an issue is created on none, and an issue is closed on none, as each would
+leave something behind that is not the tests' to leave. Creation is gone
+through with against a stand-in for each of GitHub, GitLab, Azure DevOps and
+Bitbucket. The opt-in live test reads GitHub alone.
+
+### Yours to decide
+
+Three things would make this record say more, and none is the tests' to do
+unasked:
+
+1. **A pull request made for real.** It needs a repository of yours to make it
+   on, and it would stay there.
+2. **One real session of Claude Code.** It would confirm the live status
+   against the agent itself; it uses your own account.
+3. **A sample of what these services really answer.** Jira is built on the
+   shape the reference shows for one command and not for a list; Bitbucket,
+   Trello, GitLab and Azure DevOps on definitions and documents, never on a
+   live answer. If you have one of them signed in, or a key and a token for
+   Trello, three lines of what its list really prints (for Jira, of `acli jira
+   workitem search --jql "assignee = currentUser()" --limit 3 --json`) would
+   turn its row from a stand-in's word into the service's own, or show where
+   the reading is wrong.
+
+Everything was checked on macOS on Apple Silicon only, and GPG is not
+installed on that machine, so OpenPGP signing was driven through a stand-in.
+
+A test is named by its file without the suffix: `workflows` is
+`apps/desktop/tests/workflows.e2e.ts`, and a quoted phrase is the name of
+one of its tests.
+
+## Running the tests
+
+```sh
+pnpm test      # unit tests, in every package
+pnpm e2e       # end to end, in apps/desktop
+```
+
+The opt-in check against GitHub itself, which only reads public data
+through your own `gh` login:
+
+```sh
+OPENGIT_LIVE_GITHUB=1 pnpm --filter opengit e2e tests/live-github.e2e.ts
+```

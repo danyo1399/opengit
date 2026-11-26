@@ -1,0 +1,295 @@
+/** Linked worktrees: a second checkout of the repository in its own folder. */
+import type { Branch, Worktree } from '@opengit/core'
+import type { StoreApi } from 'zustand'
+import { api } from '@renderer/api/client'
+import { useApp } from '@renderer/state/appStore'
+import { reportError, runOperation } from '@renderer/state/run'
+import type { RepoState } from '@renderer/state/repoStore'
+import { baseName, dirName, shortSha } from '@renderer/util/format'
+import { samePath } from '@renderer/util/paths'
+import { refNameError, refNameTaken, spacesToDashes } from '@renderer/util/refs'
+import { confirm } from '@renderer/ui/confirm'
+import { prompt } from '@renderer/ui/prompt'
+import { closeTerminal } from './terminal'
+
+/** The main checkout's path, so git commands survive even when removing the worktree currently open. */
+function mainRepoPath(state: RepoState): string {
+  return state.worktrees.find((item) => item.isMain)?.path ?? state.info?.mainWorktreePath ?? state.path
+}
+
+/** Close any terminal shells whose working directory is inside `worktreePath`, since open shells hold the folder. */
+function closeWorktreeTerminals(worktreePath: string): void {
+  for (const [repoPath, repoStore] of Object.entries(useApp.getState().repoStores)) {
+    for (const tab of repoStore.getState().terminals) {
+      if (samePath(tab.cwd ?? repoPath, worktreePath)) closeTerminal(repoStore, tab.id)
+    }
+  }
+}
+
+/** Switch the tab back to the main checkout if the removed worktree was active, drop its store, and refresh surviving stores. */
+async function settleRemovedWorktree(store: StoreApi<RepoState>, worktreePath: string, mainPath: string): Promise<void> {
+  const removingCurrent = samePath(worktreePath, store.getState().path)
+  if (removingCurrent && !samePath(mainPath, worktreePath)) {
+    await useApp.getState().openRepo(mainPath)
+  }
+  const tab = useApp.getState().tabs.find((item) => item.kind === 'repo' && samePath(item.repoPath, worktreePath))
+  if (tab) useApp.getState().closeTab(tab.id)
+  useApp.getState().forgetRepoStore(worktreePath)
+  const stores = new Set<StoreApi<RepoState>>()
+  if (!removingCurrent) stores.add(store)
+  for (const [openPath, openStore] of Object.entries(useApp.getState().repoStores)) {
+    if (samePath(openPath, mainPath)) stores.add(openStore)
+  }
+  await Promise.all([...stores].map((target) => target.getState().refresh('refs')))
+}
+
+export async function addWorktree(store: StoreApi<RepoState>): Promise<void> {
+  const state = store.getState()
+  const repoPath = state.path
+  const inUse = new Set(state.worktrees.map((worktree) => worktree.branch).filter(Boolean))
+  const localNames = state.branches.filter((branch) => branch.isLocal).map((branch) => branch.name)
+  await prompt({
+    title: 'Add a worktree',
+    description: 'A worktree is another checkout of this repository in its own folder, usually on a different branch.',
+    fields: [
+      {
+        name: 'path',
+        type: 'path',
+        label: 'Folder',
+        value: `${dirName(repoPath)}/${baseName(repoPath)}-worktree`,
+        pick: 'directory',
+        pickTitle: 'Choose a folder for the worktree',
+      },
+      {
+        name: 'branch',
+        type: 'select',
+        label: 'Branch',
+        options: [
+          { value: '', label: 'Create a new branch' },
+          ...state.branches
+            .filter((branch) => branch.isLocal)
+            .map((branch) => ({ value: branch.name, label: inUse.has(`refs/heads/${branch.name}`) ? `${branch.name} (already checked out)` : branch.name, disabled: inUse.has(`refs/heads/${branch.name}`) })),
+        ],
+      },
+      { name: 'newBranch', type: 'text', label: 'New branch name', placeholder: 'feature/parallel-work', transform: spacesToDashes },
+    ],
+    submitLabel: 'Add worktree',
+    validate: (values) => {
+      if (!String(values.path).trim()) return 'Choose a folder.'
+      if (!values.branch) return refNameError(String(values.newBranch)) ?? refNameTaken(String(values.newBranch), localNames)
+      return undefined
+    },
+    onSubmit: async (values) => {
+      const newBranch = values.branch ? undefined : String(values.newBranch)
+      const worktree = await api.git.addWorktree(repoPath, {
+        path: String(values.path),
+        ...(values.branch ? { branch: String(values.branch) } : { newBranch }),
+      })
+      await store.getState().refresh('refs')
+      void useApp.getState().openRepo(worktree.path)
+    },
+  })
+}
+
+/**
+ * Add a worktree that starts at a commit: on a new branch made there, or with the commit
+ * checked out on a detached HEAD when no branch name is given. It opens in its own tab.
+ */
+export async function addWorktreeAt(store: StoreApi<RepoState>, sha: string): Promise<void> {
+  const state = store.getState()
+  const repoPath = state.path
+  const localNames = state.branches.filter((branch) => branch.isLocal).map((branch) => branch.name)
+  await prompt({
+    title: 'Create a worktree from this commit',
+    description: `A worktree is another checkout of this repository in its own folder. This one starts at ${shortSha(sha)}.`,
+    fields: [
+      {
+        name: 'path',
+        type: 'path',
+        label: 'Folder',
+        value: `${dirName(repoPath)}/${baseName(repoPath)}-${shortSha(sha)}`,
+        pick: 'directory',
+        pickTitle: 'Choose a folder for the worktree',
+      },
+      {
+        name: 'newBranch',
+        type: 'text',
+        label: 'New branch name',
+        placeholder: 'feature/parallel-work',
+        hint: 'Leave it empty to check out the commit on a detached HEAD.',
+        transform: spacesToDashes,
+      },
+    ],
+    submitLabel: 'Create worktree',
+    validate: (values) => {
+      if (!String(values.path).trim()) return 'Choose a folder.'
+      const name = String(values.newBranch).trim()
+      return name ? (refNameError(name) ?? refNameTaken(name, localNames)) : undefined
+    },
+    onSubmit: async (values) => {
+      const newBranch = String(values.newBranch).trim()
+      const worktree = await api.git.addWorktree(repoPath, { path: String(values.path), sha, ...(newBranch ? { newBranch } : {}) })
+      await store.getState().refresh('refs')
+      void useApp.getState().openRepo(worktree.path)
+    },
+  })
+}
+
+/**
+ * Add a worktree from a branch: checking out an existing local branch directly, or creating a
+ * new local branch starting from a remote-tracking branch (or detaching HEAD if left empty).
+ */
+export async function addWorktreeFromBranch(store: StoreApi<RepoState>, branch: Branch): Promise<void> {
+  const state = store.getState()
+  const repoPath = state.path
+  const suffix = branch.shortName.replace(/[\\/]+/g, '-')
+  const defaultPath = `${dirName(repoPath)}/${baseName(repoPath)}-${suffix}`
+
+  if (branch.isLocal) {
+    await prompt({
+      title: `Create a worktree from ${branch.name}`,
+      description: `A worktree is another checkout of this repository in its own folder, checking out "${branch.name}".`,
+      fields: [
+        {
+          name: 'path',
+          type: 'path',
+          label: 'Folder',
+          value: defaultPath,
+          pick: 'directory',
+          pickTitle: 'Choose a folder for the worktree',
+        },
+      ],
+      submitLabel: 'Create worktree',
+      validate: (values) => (!String(values.path).trim() ? 'Choose a folder.' : undefined),
+      onSubmit: async (values) => {
+        const worktree = await api.git.addWorktree(repoPath, { path: String(values.path), branch: branch.name })
+        await store.getState().refresh('refs')
+        void useApp.getState().openRepo(worktree.path)
+      },
+    })
+    return
+  }
+
+  const localNames = state.branches.filter((item) => item.isLocal).map((item) => item.name)
+  const suggestedBranch = localNames.includes(branch.shortName) ? '' : branch.shortName
+  await prompt({
+    title: `Create a worktree from ${branch.name}`,
+    description: `A worktree is another checkout of this repository in its own folder, starting from "${branch.name}".`,
+    fields: [
+      {
+        name: 'path',
+        type: 'path',
+        label: 'Folder',
+        value: defaultPath,
+        pick: 'directory',
+        pickTitle: 'Choose a folder for the worktree',
+      },
+      {
+        name: 'newBranch',
+        type: 'text',
+        label: 'New branch name',
+        value: suggestedBranch,
+        placeholder: 'feature/parallel-work',
+        hint: `Leave it empty to check out ${branch.name} on a detached HEAD.`,
+      },
+    ],
+    submitLabel: 'Create worktree',
+    validate: (values) => {
+      if (!String(values.path).trim()) return 'Choose a folder.'
+      const name = String(values.newBranch).trim()
+      return name ? (refNameError(name) ?? refNameTaken(name, localNames)) : undefined
+    },
+    onSubmit: async (values) => {
+      const newBranch = String(values.newBranch).trim()
+      const worktree = await api.git.addWorktree(repoPath, {
+        path: String(values.path),
+        sha: newBranch ? branch.name : branch.sha,
+        ...(newBranch ? { newBranch } : { detach: true }),
+      })
+      await store.getState().refresh('refs')
+      void useApp.getState().openRepo(worktree.path)
+    },
+  })
+}
+
+export async function removeWorktree(store: StoreApi<RepoState>, worktree: Worktree): Promise<boolean> {
+  const choice = await prompt<boolean>({
+    title: `Remove the worktree "${worktree.name}"?`,
+    description: 'Its folder and its checkout are deleted from this computer. The branch and its commits are kept.',
+    fields: [{ name: 'force', type: 'checkbox', label: 'Remove it even if it has uncommitted or unpushed changes', value: false }],
+    danger: true,
+    submitLabel: 'Remove worktree',
+    onSubmit: (values) => Boolean(values.force),
+  })
+  if (choice === null) return false
+  const state = store.getState()
+  const targetRepo = mainRepoPath(state)
+  const removingCurrent = samePath(worktree.path, state.path)
+  closeWorktreeTerminals(worktree.path)
+  try {
+    await api.git.removeWorktree(targetRepo, worktree.path, { force: choice })
+  } catch (error) {
+    reportError(error, 'Remove worktree')
+    if (!removingCurrent) await store.getState().refresh('worktree')
+    return false
+  }
+  await settleRemovedWorktree(store, worktree.path, targetRepo)
+  return true
+}
+
+/** Remove a linked worktree and delete the local branch checked out in it. */
+export async function removeWorktreeAndDeleteBranch(store: StoreApi<RepoState>, worktree: Worktree, branchName: string): Promise<boolean> {
+  const state = store.getState()
+  const targetRepo = mainRepoPath(state)
+  const removingCurrent = samePath(worktree.path, state.path)
+  const branch = state.branches.find((item) => item.isLocal && item.name === branchName)
+  const head = state.status?.head
+  const compareSha = removingCurrent
+    ? state.worktrees.find((item) => item.isMain)?.sha
+    : head && head.type !== 'unborn'
+      ? head.sha
+      : undefined
+  const merged = branch && compareSha ? await api.git.isAncestor(targetRepo, branch.sha, compareSha).catch(() => false) : false
+  const choice = await prompt<boolean>({
+    title: `Remove "${worktree.name}" and delete "${branchName}"?`,
+    description: merged
+      ? `Its folder and its checkout are deleted from this computer, and the local branch "${branchName}" is deleted.`
+      : `Its folder and its checkout are deleted from this computer, and the local branch "${branchName}" has commits that are not merged. They will no longer be reachable from any branch.`,
+    fields: [{ name: 'force', type: 'checkbox', label: 'Remove it even if it has uncommitted or unpushed changes', value: false }],
+    danger: true,
+    submitLabel: 'Remove and delete branch',
+    onSubmit: (values) => Boolean(values.force),
+  })
+  if (choice === null) return false
+  closeWorktreeTerminals(worktree.path)
+  try {
+    await api.git.removeWorktree(targetRepo, worktree.path, { force: choice })
+  } catch (error) {
+    reportError(error, 'Remove worktree')
+    if (!removingCurrent) await store.getState().refresh('worktree')
+    return false
+  }
+  try {
+    await api.git.deleteBranch(targetRepo, branchName, { force: true })
+  } catch (error) {
+    reportError(error, `Delete branch ${branchName}`)
+    await settleRemovedWorktree(store, worktree.path, targetRepo)
+    return false
+  }
+  await settleRemovedWorktree(store, worktree.path, targetRepo)
+  return true
+}
+
+export async function pruneWorktrees(store: StoreApi<RepoState>): Promise<void> {
+  const confirmed = await confirm({
+    title: 'Prune worktrees?',
+    description: 'Removes the records of worktrees whose folders were deleted by hand.',
+    confirmLabel: 'Prune',
+  })
+  if (confirmed) await runOperation(store, 'Prune worktrees', () => api.git.pruneWorktrees(store.getState().path))
+}
+
+/** Open a worktree, switching the repository's tab to it in place. */
+export function openWorktree(worktree: Worktree): void {
+  void useApp.getState().openRepo(worktree.path)
+}

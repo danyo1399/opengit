@@ -1,0 +1,992 @@
+/**
+ * Agent chat, for the checkout of this tab. The session lives in the main
+ * process, so closing the view leaves the agent working and opening it again
+ * finds the transcript as it was.
+ */
+import { useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent, type MouseEvent as ReactMouseEvent } from 'react'
+import {
+  ArrowDown,
+  Bot,
+  Check,
+  ChevronRight,
+  CircleAlert,
+  CircleHelp,
+  FileDiff,
+  FileText,
+  FolderTree,
+  GitBranch,
+  GitCommitHorizontal,
+  LoaderCircle,
+  Paperclip,
+  Pin,
+  Send,
+  Settings,
+  Square,
+  SquarePen,
+  Wrench,
+  X,
+} from 'lucide-react'
+import { api, errorMessage, useAppEvent } from '@renderer/api/client'
+import { useApp } from '@renderer/state/appStore'
+import { useRepo, useRepoStore } from '@renderer/state/repoStore'
+import { openContextMenu, openDropup, toast, type MenuItem } from '@renderer/state/uiStore'
+import { Button, IconButton } from '@renderer/ui/Button'
+import { EmptyState, SegmentedControl } from '@renderer/ui/Misc'
+import { MarkdownView } from '@renderer/components/code/MarkdownView'
+import { cx } from '@renderer/util/cx'
+import {
+  applyAgentChatEvent,
+  formatElapsed,
+  gitContextDetail,
+  gitContextKey,
+  gitContextLabel,
+  visibleTranscriptItems,
+  type AgentApproval,
+  type AgentApprovalState,
+  type AgentAttachment,
+  type AgentAttachmentInfo,
+  type AgentGitContext,
+  type AgentGitContextKind,
+  type AgentModelInfo,
+  type AgentSessionInfo,
+  type AgentTranscript,
+  type AgentTranscriptItem,
+} from '@shared/agentChat'
+import { modelRefKey, parseModelRefKey } from '@shared/settings'
+import '../styles/agentChat.css'
+
+/** A file or image waiting in the composer to go with the next message. */
+interface Pending {
+  key: number
+  name: string
+  attachment: AgentAttachment
+  /** It is an image. */
+  image: boolean
+  /** An object URL to show the image by, where there is one. */
+  preview?: string
+}
+
+const IMAGE_FILE = /\.(png|jpe?g|gif|webp|bmp|tiff?|heic|heif|avif)$/i
+const baseName = (file: string) => file.split(/[\\/]/).pop() || file
+let nextKey = 0
+let pastedImages = 0
+
+/** Files given to the page, by drop, paste or the file picker, as attachments. Files with no path that are not images cannot be sent. */
+async function pendingFiles(files: File[]): Promise<Pending[]> {
+  const pending: Pending[] = []
+  for (const file of files) {
+    const image = file.type.startsWith('image/') || IMAGE_FILE.test(file.name)
+    const preview = image ? URL.createObjectURL(file) : undefined
+    const path = window.opengit.pathForFile(file)
+    if (path) {
+      pending.push({ key: nextKey++, name: file.name || baseName(path), attachment: { path }, image, preview })
+    } else if (image) {
+      const data = await base64(file)
+      // A pasted image comes as `image.png` whatever it is.
+      const name = file.name && file.name !== 'image.png' ? file.name : `Pasted image ${++pastedImages}.${file.type.split('/')[1] || 'png'}`
+      pending.push({ key: nextKey++, name, attachment: { name, mimeType: file.type || 'image/png', data }, image, preview })
+    } else {
+      toast('error', `${file.name || 'The file'} could not be attached`, 'It is not a file on this computer.')
+    }
+  }
+  return pending
+}
+
+function base64(file: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result).replace(/^data:[^,]*,/, ''))
+    reader.onerror = () => reject(reader.error ?? new Error('The file could not be read.'))
+    reader.readAsDataURL(file)
+  })
+}
+
+const release = (items: Pending[]) => items.forEach((item) => item.preview && URL.revokeObjectURL(item.preview))
+
+function gitContextIcon(kind: AgentGitContextKind) {
+  switch (kind) {
+    case 'commit':
+      return GitCommitHorizontal
+    case 'branch':
+      return GitBranch
+    case 'worktree':
+      return FolderTree
+    case 'file':
+      return FileDiff
+  }
+}
+
+/** The files, images, and git context labels a message was sent with. */
+function Attachments({ items }: { items: AgentAttachmentInfo[] }) {
+  return (
+    <div className="og-chat__attachments">
+      {items.map((item, index) => {
+        if (item.kind) {
+          const Icon = gitContextIcon(item.kind)
+          return (
+            <span
+              key={index}
+              className={cx('og-chat__chip', 'og-chat__chip--git', `og-chat__chip--${item.kind}`)}
+              data-testid="chat-context-chip"
+              data-context-kind={item.kind}
+              title={item.detail ?? item.path ?? item.name}
+            >
+              <Icon className="og-btn__icon" aria-hidden />
+              <span className="og-chat__chip-name">{item.name}</span>
+            </span>
+          )
+        }
+        return item.image ? (
+          <img key={index} className="og-chat__attachment-image" src={item.image} alt={item.name} title={item.path ?? item.name} />
+        ) : (
+          <span key={index} className="og-chat__chip" title={item.path ?? item.name}>
+            <FileText className="og-btn__icon" aria-hidden />
+            <span className="og-chat__chip-name">{item.name}</span>
+          </span>
+        )
+      })}
+    </div>
+  )
+}
+
+/** The buttons that answer a tool call waiting for the user. */
+function ApprovalActions({ requestId, tool }: { requestId: string; tool: string }) {
+  const answer = (choice: AgentApproval) => void api.chat.answer(requestId, choice).catch((error) => toast('error', 'The answer did not reach the agent', errorMessage(error)))
+  return (
+    <div className="og-chat__approval-actions" data-testid="chat-approval">
+      <span className="og-chat__approval-ask">Run this?</span>
+      <Button size="sm" variant="primary" icon={Check} onClick={() => answer('once')} data-testid="chat-allow">
+        Allow
+      </Button>
+      <Button size="sm" onClick={() => answer('always')} data-testid="chat-allow-always">
+        Always allow {tool}
+      </Button>
+      <Button size="sm" variant="ghost" icon={X} onClick={() => answer('deny')} data-testid="chat-deny">
+        Deny
+      </Button>
+    </div>
+  )
+}
+
+const ANSWERED: Record<AgentApprovalState, string> = { pending: '', allowed: 'allowed', denied: 'denied' }
+
+/** A live ticking elapsed timer for an action currently in progress. */
+function ElapsedTimer({
+  since,
+  baseMs = 0,
+  className,
+  testId,
+}: {
+  since?: number
+  baseMs?: number
+  className?: string
+  testId?: string
+}) {
+  const fallback = useRef(Date.now())
+  const start = since ?? fallback.current
+  const [now, setNow] = useState(() => Date.now())
+  const elapsed = baseMs + Math.max(0, now - start)
+  const subMinute = elapsed < 60_000
+
+  useEffect(() => {
+    setNow(Date.now())
+    const id = window.setInterval(() => setNow(Date.now()), subMinute ? 100 : 1_000)
+    return () => window.clearInterval(id)
+  }, [start, subMinute])
+
+  return (
+    <span className={cx('og-chat__timer og-chat__timer--active', className)} data-testid={testId} aria-live="off">
+      {formatElapsed(elapsed)}
+    </span>
+  )
+}
+
+/** What the transcript shows at the bottom when the agent is working outside an active thinking block or tool call. */
+function activeStatus(transcript: AgentTranscript | null): { label: string; since?: number } | null {
+  if (!transcript?.busy) return null
+  const items = transcript.items
+  const waitingApproval = items.some((item) => (item.kind === 'approval' && item.answer === 'pending') || (item.kind === 'tool' && item.approval?.answer === 'pending'))
+  if (waitingApproval) return null
+  if (items.some((item) => item.kind === 'tool' && item.status === 'running')) return null
+  const last = items.at(-1)
+  if (last?.kind === 'assistant' && last.streaming) {
+    if (last.thinkingActive) return null
+    if (last.preparingTool) return { label: 'Preparing tool call…', since: transcript.activityStartedAt }
+    if (last.text) return { label: 'Working…', since: transcript.activityStartedAt }
+  }
+  return { label: 'Thinking…', since: transcript.activityStartedAt }
+}
+
+function ToolItem({ item }: { item: Extract<AgentTranscriptItem, { kind: 'tool' }> }) {
+  const [open, setOpen] = useState(false)
+  const waiting = item.approval?.answer === 'pending'
+  const running = item.status === 'running' && !waiting
+  const Icon = waiting ? CircleHelp : item.status === 'running' ? LoaderCircle : item.status === 'error' ? CircleAlert : Wrench
+  return (
+    <div className={cx('og-chat__tool', `og-chat__tool--${item.status}`, running && 'og-chat__tool--active', waiting && 'og-chat__tool--waiting')} data-testid="chat-tool">
+      <button type="button" className="og-chat__tool-head" onClick={() => setOpen(!open)} aria-expanded={open}>
+        <ChevronRight className={cx('og-chat__chevron', open && 'og-chat__chevron--open')} aria-hidden />
+        <Icon className={cx('og-btn__icon', running && 'og-chat__spin og-chat__active-icon')} aria-hidden />
+        <span className="og-chat__tool-name">{item.name}</span>
+        <span className="og-chat__tool-summary">{item.summary}</span>
+        {item.approval && !waiting && <span className={cx('og-chat__tool-answer', `og-chat__tool-answer--${item.approval.answer}`)}>{ANSWERED[item.approval.answer]}</span>}
+        {running ? (
+          <ElapsedTimer since={item.startedAt} testId="chat-tool-timer" />
+        ) : (
+          !waiting &&
+          item.durationMs !== undefined && (
+            <span className="og-chat__timer" data-testid="chat-tool-timer">
+              {formatElapsed(item.durationMs)}
+            </span>
+          )
+        )}
+      </button>
+      {/* What is to run is shown in full while it waits: the line above may be cut short. */}
+      {waiting && item.summary.length > 60 && <pre className="og-chat__tool-output selectable">{item.summary}</pre>}
+      {waiting && item.approval && <ApprovalActions requestId={item.approval.requestId} tool={item.name} />}
+      {open && item.output && <pre className="og-chat__tool-output selectable">{item.output}</pre>}
+    </div>
+  )
+}
+
+/** A call asked about before it has been reported as started. */
+function ApprovalItem({ item }: { item: Extract<AgentTranscriptItem, { kind: 'approval' }> }) {
+  return (
+    <div className={cx('og-chat__tool', item.answer === 'pending' && 'og-chat__tool--waiting')} data-testid="chat-tool">
+      <div className="og-chat__tool-head">
+        <CircleHelp className="og-btn__icon" aria-hidden />
+        <span className="og-chat__tool-name">{item.tool}</span>
+        <span className="og-chat__tool-summary">{item.summary}</span>
+        {item.answer !== 'pending' && <span className={cx('og-chat__tool-answer', `og-chat__tool-answer--${item.answer}`)}>{ANSWERED[item.answer]}</span>}
+      </div>
+      {item.answer === 'pending' && <ApprovalActions requestId={item.requestId} tool={item.tool} />}
+    </div>
+  )
+}
+
+function Item({
+  item,
+  showThinking,
+  repoPath,
+  openFile,
+}: {
+  item: AgentTranscriptItem
+  showThinking: boolean
+  repoPath: string
+  openFile: (path: string) => void
+}) {
+  switch (item.kind) {
+    case 'user':
+      return (
+        <div className="og-chat__user selectable" data-testid="chat-user">
+          {item.attachments?.length ? <Attachments items={item.attachments} /> : null}
+          {item.text}
+        </div>
+      )
+    case 'assistant': {
+      return (
+        <div className="og-chat__assistant selectable" data-testid="chat-assistant">
+          {showThinking && (
+            <details className={cx('og-chat__thinking', item.thinkingActive && 'og-chat__thinking--active')} data-testid="chat-thinking">
+              <summary className="og-chat__thinking-head">
+                <ChevronRight className="og-chat__chevron" aria-hidden />
+                {item.thinkingActive && <LoaderCircle className="og-btn__icon og-chat__spin og-chat__active-icon" aria-hidden />}
+                <span className="og-chat__thinking-label">{item.thinkingActive ? 'Thinking…' : 'Thinking'}</span>
+                {item.thinkingActive ? (
+                  <ElapsedTimer since={item.thinkingStartedAt} baseMs={item.thinkingDurationMs} testId="chat-thinking-timer" />
+                ) : (
+                  item.thinkingDurationMs !== undefined && (
+                    <span className="og-chat__timer" data-testid="chat-thinking-timer">
+                      {formatElapsed(item.thinkingDurationMs)}
+                    </span>
+                  )
+                )}
+              </summary>
+              {item.thinking && <div className="selectable">{item.thinking}</div>}
+            </details>
+          )}
+          {item.text && <MarkdownView source={item.text} path="" repoPath={repoPath} onOpenFile={openFile} />}
+          {item.error && <div className="og-chat__error selectable">{item.error}</div>}
+        </div>
+      )
+    }
+    case 'tool':
+      return <ToolItem item={item} />
+    case 'approval':
+      return <ApprovalItem item={item} />
+    case 'notice':
+      return <div className={cx('og-chat__notice', item.tone === 'error' && 'og-chat__notice--error')}>{item.text}</div>
+  }
+}
+
+export function AgentChatView({ onClose }: { onClose: () => void }) {
+  const store = useRepoStore()
+  const repoPath = useRepo((state) => state.path)
+  const gitContext = useRepo((state) => state.chatContext)
+  const sentChatContextKeys = useRepo((state) => state.sentChatContextKeys)
+  const chatFocusRequests = useRepo((state) => state.chatFocusRequests)
+  const removeChatContext = useRepo((state) => state.removeChatContext)
+  const clearChatContext = useRepo((state) => state.clearChatContext)
+  const markChatContextSent = useRepo((state) => state.markChatContextSent)
+  const setSentChatContextKeys = useRepo((state) => state.setSentChatContextKeys)
+  const branches = useRepo((state) => state.branches)
+  const commits = useRepo((state) => state.commits)
+  const worktrees = useRepo((state) => state.worktrees)
+  const status = useRepo((state) => state.status)
+  const chatAccess = useApp((state) => state.settings.agents.chatAccess)
+  const chatMinimalView = useApp((state) => state.settings.agents.chatMinimalView ?? false)
+  const aiSettings = useApp((state) => state.settings.ai)
+  const updateSettings = useApp((state) => state.updateSettings)
+  const showPreferences = useApp((state) => state.showPreferences)
+  const [session, setSession] = useState<AgentSessionInfo | null>(null)
+  const [transcript, setTranscript] = useState<AgentTranscript | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [draft, setDraft] = useState('')
+  const [attached, setAttached] = useState<Pending[]>([])
+  const [dropping, setDropping] = useState(false)
+  const [pinned, setPinned] = useState(true)
+  const scroller = useRef<HTMLDivElement>(null)
+  const pinnedRef = useRef(true)
+  const lastScrollTop = useRef(0)
+  const input = useRef<HTMLTextAreaElement>(null)
+  const picker = useRef<HTMLInputElement>(null)
+  // What is still attached when the view goes is let go of with it.
+  const attachedNow = useRef(attached)
+  attachedNow.current = attached
+  useEffect(() => () => release(attachedNow.current), [])
+
+  const updatePinned = (next: boolean) => {
+    if (pinnedRef.current === next) return
+    pinnedRef.current = next
+    setPinned(next)
+  }
+
+  const scrollToBottom = () => {
+    updatePinned(true)
+    const el = scroller.current
+    if (!el) return
+    el.scrollTop = el.scrollHeight
+    lastScrollTop.current = el.scrollTop
+  }
+
+  const adopt = (info: AgentSessionInfo) => {
+    if (info.transcript.items.length === 0 && store.getState().sentChatContextKeys.length > 0) {
+      setSentChatContextKeys([])
+    }
+    updatePinned(true)
+    setSession(info)
+    setTranscript(info.transcript)
+  }
+
+  useEffect(() => {
+    let current = true
+    setError(null)
+    api.chat.open(repoPath).then(
+      (info) => current && adopt(info),
+      (cause) => current && setError(errorMessage(cause)),
+    )
+    return () => {
+      current = false
+    }
+  }, [repoPath, aiSettings])
+
+  useAppEvent('chat:event', ({ cwd, event }) => {
+    if (cwd === repoPath) setTranscript((before) => (before ? applyAgentChatEvent(before, event) : before))
+  })
+
+  // Focus the composer input when the user adds git context to the chat.
+  const seenFocusRequests = useRef(chatFocusRequests)
+  useEffect(() => {
+    if (chatFocusRequests === seenFocusRequests.current) return
+    seenFocusRequests.current = chatFocusRequests
+    if (session?.model) input.current?.focus()
+  }, [chatFocusRequests, session?.model])
+
+  // Keep the newest part in view as it is written, unless the user scrolled up to read earlier messages.
+  useLayoutEffect(() => {
+    const el = scroller.current
+    if (!el) return
+    if (pinnedRef.current) {
+      el.scrollTop = el.scrollHeight
+      lastScrollTop.current = el.scrollTop
+      return
+    }
+    if (el.scrollHeight - el.scrollTop - el.clientHeight <= 4) {
+      updatePinned(true)
+      lastScrollTop.current = el.scrollTop
+    }
+  }, [transcript, gitContext.length, chatMinimalView])
+
+  const syncInputHeight = () => {
+    const el = input.current
+    if (!el) return
+    const style = getComputedStyle(el)
+    const borderY = (parseFloat(style.borderTopWidth) || 0) + (parseFloat(style.borderBottomWidth) || 0)
+    const parsedMax = parseFloat(style.maxHeight)
+    const maxHeight = Number.isFinite(parsedMax) ? parsedMax : Number.POSITIVE_INFINITY
+    el.style.height = 'auto'
+    const contentHeight = el.scrollHeight + borderY
+    const nextHeight = Math.min(contentHeight, maxHeight)
+    el.style.height = `${nextHeight}px`
+    el.style.overflowY = contentHeight > maxHeight + 1 ? 'auto' : 'hidden'
+    if (pinnedRef.current && scroller.current) {
+      scroller.current.scrollTop = scroller.current.scrollHeight
+      lastScrollTop.current = scroller.current.scrollTop
+    }
+  }
+
+  const busy = transcript?.busy ?? false
+  const hasModel = !!session?.model
+
+  useLayoutEffect(() => {
+    syncInputHeight()
+  }, [draft, busy, hasModel])
+
+  useEffect(() => {
+    const el = input.current
+    if (!el) return
+    let lastWidth: number | null = null
+    const observer = new ResizeObserver((entries) => {
+      const width = entries[0]?.contentRect.width
+      if (width === undefined) return
+      if (lastWidth === null) {
+        lastWidth = width
+        return
+      }
+      if (width === lastWidth) return
+      lastWidth = width
+      syncInputHeight()
+    })
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [])
+
+  const handleScroll = () => {
+    const el = scroller.current
+    if (!el) return
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight
+    const delta = el.scrollTop - lastScrollTop.current
+    lastScrollTop.current = el.scrollTop
+    if (delta < 0 && distanceFromBottom > 4) updatePinned(false)
+    else if (delta > 0 && distanceFromBottom <= 24) updatePinned(true)
+    else if (distanceFromBottom <= 4) updatePinned(true)
+  }
+
+  const handleWheel = (deltaY: number) => {
+    const el = scroller.current
+    if (!el || el.scrollHeight <= el.clientHeight) return
+    if (deltaY < 0) updatePinned(false)
+  }
+
+  const activity = activeStatus(transcript)
+  const attach = (items: Pending[]) => items.length && setAttached((before) => [...before, ...items])
+  const detach = (key: number) =>
+    setAttached((before) => {
+      release(before.filter((item) => item.key === key))
+      return before.filter((item) => item.key !== key)
+    })
+  const attachFiles = (files: File[]) => void pendingFiles(files).then(attach, (cause) => toast('error', 'The files could not be attached', errorMessage(cause)))
+  /** A paste of files attaches them; a paste of text is left to the box. */
+  const paste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
+    const files = [...event.clipboardData.files]
+    if (!files.length) return
+    event.preventDefault()
+    const text = event.clipboardData.getData('text/plain')
+    void (async () => {
+      // Files copied in the Finder or Explorer come as their icons: the files themselves are what was meant.
+      const copied = await api.terminal.clipboardFiles(false).catch(() => [])
+      if (copied.length) return attach(copied.map((path) => ({ key: nextKey++, name: baseName(path), attachment: { path }, image: IMAGE_FILE.test(path) })))
+      // An image that comes with text, as a cell copied from a spreadsheet does, is only another form of the text.
+      if (text) {
+        input.current?.focus()
+        document.execCommand('insertText', false, text)
+        return
+      }
+      attachFiles(files)
+    })()
+  }
+  const sentContextKeys = new Set(sentChatContextKeys)
+  const unsentGitContext = gitContext.filter((item) => !sentContextKeys.has(gitContextKey(item)))
+  const hasModels = (session?.models.length ?? 0) > 0
+  const imagesUnsupported = !!session?.model && !session.model.images && attached.some((item) => item.image)
+  const hasPendingAttachments = attached.length > 0 || unsentGitContext.length > 0
+  const canSend = !!session && !!session.model && (!!draft.trim() || hasPendingAttachments) && !imagesUnsupported
+  const send = async () => {
+    const text = draft.trim()
+    const sendingFiles = attached
+    const sendingContext = unsentGitContext
+    const sendingKeys = sendingContext.map(gitContextKey)
+    if (!canSend) return
+    setDraft('')
+    setAttached([])
+    if (sendingKeys.length > 0) markChatContextSent(sendingKeys)
+    scrollToBottom()
+    try {
+      const payload: AgentAttachment[] = [...sendingContext, ...sendingFiles.map((item) => item.attachment)]
+      await api.chat.prompt(repoPath, text, payload)
+      release(sendingFiles)
+    } catch (cause) {
+      setDraft(text)
+      setAttached(sendingFiles)
+      if (sendingKeys.length > 0) {
+        const rollback = new Set(sendingKeys)
+        setSentChatContextKeys(store.getState().sentChatContextKeys.filter((key) => !rollback.has(key)))
+      }
+      toast('error', 'The agent could not start', errorMessage(cause))
+    }
+  }
+  const openGitContextMenu = (anchor: HTMLElement) => {
+    const attachedKeys = new Set(gitContext.map(gitContextKey))
+    const localBranches = branches.filter((branch) => branch.isLocal)
+    const remoteBranches = branches.filter((branch) => branch.isRemote)
+    const recentCommits = commits.slice(0, 15)
+    const activeWorktrees = worktrees.filter((worktree) => !worktree.isBare)
+    const changedFiles = status?.files ?? []
+    const toggleContext = (item: AgentGitContext) => {
+      const key = gitContextKey(item)
+      if (attachedKeys.has(key)) removeChatContext(key)
+      else store.getState().addChatContext(item)
+    }
+    const branchItem = (branch: (typeof branches)[number]): MenuItem => {
+      const context: AgentGitContext = {
+        kind: 'branch',
+        name: branch.name,
+        ...(branch.sha ? { sha: branch.sha } : {}),
+        ...(branch.isRemote ? { isRemote: true } : {}),
+      }
+      return {
+        label: branch.name,
+        checked: attachedKeys.has(gitContextKey(context)),
+        onSelect: () => toggleContext(context),
+      }
+    }
+    openDropup(anchor, [
+      {
+        label: 'Commits',
+        icon: <GitCommitHorizontal />,
+        disabled: recentCommits.length === 0,
+        submenu: recentCommits.map((commit) => {
+          const context: AgentGitContext = { kind: 'commit', sha: commit.sha, summary: commit.summary }
+          const title = `${commit.sha.slice(0, 7)} ${commit.summary}`
+          return {
+            label: title.length > 60 ? `${title.slice(0, 59)}…` : title,
+            checked: attachedKeys.has(gitContextKey(context)),
+            onSelect: () => toggleContext(context),
+          }
+        }),
+      },
+      {
+        label: 'Branches',
+        icon: <GitBranch />,
+        disabled: branches.length === 0,
+        submenu: [
+          ...localBranches.map(branchItem),
+          ...(localBranches.length > 0 && remoteBranches.length > 0 ? [{ type: 'separator' as const }] : []),
+          ...remoteBranches.map(branchItem),
+        ],
+      },
+      {
+        label: 'Worktrees',
+        icon: <FolderTree />,
+        disabled: activeWorktrees.length === 0,
+        submenu: activeWorktrees.map((worktree) => {
+          const context: AgentGitContext = {
+            kind: 'worktree',
+            path: worktree.path,
+            name: worktree.name,
+            ...(worktree.branch ? { branch: worktree.branch } : {}),
+            ...(worktree.sha ? { sha: worktree.sha } : {}),
+            isMain: worktree.isMain,
+          }
+          return {
+            label: worktree.branch && worktree.branch !== worktree.name ? `${worktree.name} (${worktree.branch})` : worktree.name,
+            checked: attachedKeys.has(gitContextKey(context)),
+            onSelect: () => toggleContext(context),
+          }
+        }),
+      },
+      {
+        label: 'Changed files',
+        icon: <FileDiff />,
+        disabled: changedFiles.length === 0,
+        submenu: changedFiles.map((file) => {
+          const context: AgentGitContext = {
+            kind: 'file',
+            path: file.path,
+            ...(file.originalPath ? { originalPath: file.originalPath } : {}),
+          }
+          return {
+            label: file.path.length > 60 ? `…${file.path.slice(-59)}` : file.path,
+            checked: attachedKeys.has(gitContextKey(context)),
+            onSelect: () => toggleContext(context),
+          }
+        }),
+      },
+    ])
+  }
+  const run = (action: () => Promise<AgentSessionInfo | void>, failure: string) => async () => {
+    try {
+      const info = await action()
+      if (info) adopt(info)
+    } catch (cause) {
+      toast('error', failure, errorMessage(cause))
+    }
+  }
+  const openFile = (path: string) => store.getState().openView({ kind: 'file', path })
+
+  const openTranscriptContextMenu = (event: ReactMouseEvent<HTMLDivElement>) => {
+    const selected = window.getSelection()?.toString() ?? ''
+    const messageEl = event.target instanceof Element ? event.target.closest('.og-chat__assistant, .og-chat__user') : null
+    const messageText = messageEl instanceof HTMLElement ? messageEl.innerText.trim() : ''
+    if (!selected && !messageText) return
+    const items: MenuItem[] = [{ label: 'Copy', disabled: !selected, onSelect: () => void navigator.clipboard.writeText(selected) }]
+    if (messageText) items.push({ label: 'Copy message', onSelect: () => void navigator.clipboard.writeText(messageText) })
+    openContextMenu(event, items)
+  }
+
+  const openInputContextMenu = (event: ReactMouseEvent<HTMLTextAreaElement>) => {
+    const el = event.currentTarget
+    const start = el.selectionStart ?? 0
+    const end = el.selectionEnd ?? 0
+    const selected = el.value.slice(start, end)
+    const editable = !el.disabled
+    openContextMenu(event, [
+      {
+        label: 'Cut',
+        disabled: !editable || !selected,
+        onSelect: () => {
+          void navigator.clipboard.writeText(selected)
+          setDraft(el.value.slice(0, start) + el.value.slice(end))
+          requestAnimationFrame(() => {
+            el.focus()
+            el.setSelectionRange(start, start)
+          })
+        },
+      },
+      {
+        label: 'Copy',
+        disabled: !selected,
+        onSelect: () => void navigator.clipboard.writeText(selected),
+      },
+      {
+        label: 'Paste',
+        disabled: !editable,
+        onSelect: () => {
+          void navigator.clipboard
+            .readText()
+            .then((pasted) => {
+              if (!pasted) return
+              const base = input.current?.value ?? draft
+              setDraft(base.slice(0, start) + pasted + base.slice(end))
+              const caret = start + pasted.length
+              requestAnimationFrame(() => {
+                const target = input.current
+                if (!target) return
+                target.focus()
+                target.setSelectionRange(caret, caret)
+              })
+            })
+            .catch(() => undefined)
+        },
+      },
+      { type: 'separator' },
+      {
+        label: 'Select all',
+        disabled: !el.value,
+        onSelect: () => {
+          el.focus()
+          el.select()
+        },
+      },
+    ])
+  }
+
+  const providers = new Map<string, { label: string; models: AgentModelInfo[] }>()
+  for (const model of session?.models ?? []) {
+    const group = providers.get(model.provider) ?? { label: model.providerName || model.provider, models: [] }
+    group.models.push(model)
+    providers.set(model.provider, group)
+  }
+
+  return (
+    <div className="og-side og-side--right og-chat" data-testid="agent-chat">
+      <header className="og-chat__header">
+        <span className="og-chat__title">
+          <Bot className="og-btn__icon" aria-hidden />
+          Agent chat
+        </span>
+        <div className="og-chat__header-actions">
+          <button
+            type="button"
+            className={cx('og-chip', 'og-chat__minimal-toggle', chatMinimalView && 'og-chip--active')}
+            aria-pressed={chatMinimalView}
+            data-tip={
+              chatMinimalView
+                ? 'Minimal view is on: showing only the current step. Click to show all thinking and tool calls.'
+                : 'Minimal view: hide previous thinking and tool calls, showing only the current step.'
+            }
+            data-testid="chat-minimal-toggle"
+            onClick={() => void updateSettings({ agents: { chatMinimalView: !chatMinimalView } })}
+          >
+            Minimal
+          </button>
+          <IconButton
+            icon={Settings}
+            label="AI settings"
+            tip="Configure AI providers and models"
+            size="sm"
+            onClick={() => showPreferences('ai')}
+            data-testid="chat-settings"
+          />
+          {session && (
+            <IconButton
+              icon={SquarePen}
+              label="New chat"
+              tip="Start a new chat"
+              size="sm"
+              disabled={busy}
+              onClick={run(async () => {
+                const info = await api.chat.reset(repoPath)
+                clearChatContext()
+                return info
+              }, 'A new chat could not be started')}
+              data-testid="chat-new"
+            />
+          )}
+          <IconButton icon={X} label="Close chat" tip="Close chat" size="sm" onClick={onClose} data-testid="chat-close" />
+        </div>
+      </header>
+      <div className="og-chat__controls">
+        {session && (
+          <select
+            className="og-chat__model"
+            aria-label="Model"
+            data-testid="chat-model"
+            value={session.model ? modelRefKey(session.model) : ''}
+            disabled={busy || !hasModels}
+            onChange={(event) => {
+              const ref = parseModelRefKey(event.target.value)
+              if (!ref) return
+              void run(() => api.chat.setModel(repoPath, ref.provider, ref.id), 'The model could not be changed')()
+            }}
+          >
+            {!session.model && <option value="">No model configured</option>}
+            {[...providers].map(([providerId, group]) => (
+              <optgroup key={providerId} label={group.label}>
+                {group.models.map((model) => (
+                  <option key={modelRefKey(model)} value={modelRefKey(model)}>
+                    {model.name}
+                  </option>
+                ))}
+              </optgroup>
+            ))}
+          </select>
+        )}
+        <SegmentedControl
+          label="Tool access"
+          className={cx('og-chat__access', chatAccess === 'full' && 'og-chat__access--full')}
+          value={chatAccess}
+          onChange={(next) => void updateSettings({ agents: { chatAccess: next } })}
+          options={[
+            { value: 'ask', label: 'Ask', tip: 'Ask before running commands or editing files' },
+            { value: 'full', label: 'Full access', tip: 'Run commands and edits without asking' },
+          ]}
+        />
+      </div>
+      <div className="og-chat__body">
+        <div className="og-chat__transcript-wrap">
+          <div
+            ref={scroller}
+            className="og-chat__transcript"
+            data-testid="chat-transcript"
+            onScroll={handleScroll}
+            onWheel={(event) => handleWheel(event.deltaY)}
+            onContextMenu={openTranscriptContextMenu}
+          >
+            {error && <EmptyState title="Agent chat could not start">{error}</EmptyState>}
+            {!error && !transcript && <EmptyState title="Starting agent chat…" />}
+            {transcript?.items.length === 0 && !session?.model && (
+              <EmptyState
+                title="No AI model configured"
+                actions={
+                  <Button variant="primary" size="sm" onClick={() => showPreferences('ai')} data-testid="chat-configure-ai">
+                    Configure AI…
+                  </Button>
+                }
+              >
+                Add an AI provider and model in Preferences to start chatting with the agent.
+              </EmptyState>
+            )}
+            {transcript?.items.length === 0 && session?.model && (
+              <EmptyState title="Ask the agent about this checkout">
+                {chatAccess === 'full'
+                  ? `It works in ${repoPath}. Full access is on: commands and edits run without asking.`
+                  : `It works in ${repoPath}. Reading runs at once; commands and edits wait for you to allow them.`}
+              </EmptyState>
+            )}
+            {transcript &&
+              visibleTranscriptItems(transcript.items, chatMinimalView).map(({ item, index, showThinking }) => (
+                <Item key={index} item={item} showThinking={showThinking} repoPath={repoPath} openFile={openFile} />
+              ))}
+            {activity && (
+              <div className="og-chat__activity" role="status" data-testid="chat-activity">
+                <LoaderCircle className="og-btn__icon og-chat__spin og-chat__active-icon" aria-hidden />
+                <span className="og-chat__activity-label">{activity.label}</span>
+                <ElapsedTimer since={activity.since} testId="chat-activity-timer" />
+              </div>
+            )}
+          </div>
+          {!pinned && (
+            <button
+              type="button"
+              className="og-chat__jump"
+              aria-label="Scroll to latest"
+              title="Scroll to latest"
+              data-testid="chat-scroll-bottom"
+              onClick={scrollToBottom}
+            >
+              <ArrowDown className="og-btn__icon" aria-hidden />
+            </button>
+          )}
+        </div>
+        {gitContext.length > 0 && (
+          <section className="og-chat__context" aria-label="Chat context" data-testid="chat-context">
+            <div className="og-chat__context-head">
+              <span className="og-chat__context-label">
+                <Pin className="og-chat__context-pin" aria-hidden />
+                Context
+                <span className="og-chat__context-count">{gitContext.length}</span>
+              </span>
+              {gitContext.length > 1 && (
+                <button type="button" className="og-chat__context-clear" onClick={clearChatContext} data-testid="chat-context-clear">
+                  Clear
+                </button>
+              )}
+            </div>
+            <div className="og-chat__context-list">
+              {gitContext.map((item) => {
+                const key = gitContextKey(item)
+                const label = gitContextLabel(item)
+                const Icon = gitContextIcon(item.kind)
+                return (
+                  <span
+                    key={key}
+                    className={cx('og-chat__chip', 'og-chat__chip--git', `og-chat__chip--${item.kind}`)}
+                    data-testid="chat-context-chip"
+                    data-context-kind={item.kind}
+                    title={gitContextDetail(item)}
+                  >
+                    <Icon className="og-btn__icon" aria-hidden />
+                    <span className="og-chat__chip-name">{label}</span>
+                    <button type="button" className="og-chat__chip-remove" aria-label={`Remove ${label}`} onClick={() => removeChatContext(key)}>
+                      <X aria-hidden />
+                    </button>
+                  </span>
+                )
+              })}
+            </div>
+          </section>
+        )}
+        <form
+          className={cx('og-chat__composer', dropping && 'og-chat__composer--dropping')}
+          data-testid="chat-composer"
+          onSubmit={(event) => {
+            event.preventDefault()
+            void send()
+          }}
+          onDragOver={(event) => {
+            if (!session || !event.dataTransfer.types.includes('Files')) return
+            event.preventDefault()
+            event.dataTransfer.dropEffect = 'copy'
+            setDropping(true)
+          }}
+          onDragLeave={(event) => {
+            if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDropping(false)
+          }}
+          onDrop={(event) => {
+            setDropping(false)
+            if (!session || !event.dataTransfer.files.length) return
+            event.preventDefault()
+            attachFiles([...event.dataTransfer.files])
+          }}
+        >
+          {attached.length > 0 && (
+            <div className="og-chat__attachments og-chat__attachments--pending" data-testid="chat-attachments">
+              {attached.map((item) => (
+                <span key={item.key} className={cx('og-chat__chip', item.preview && 'og-chat__chip--image')} title={'path' in item.attachment ? item.attachment.path : item.name}>
+                  {item.preview ? <img className="og-chat__chip-thumb" src={item.preview} alt="" /> : <FileText className="og-btn__icon" aria-hidden />}
+                  <span className="og-chat__chip-name">{item.name}</span>
+                  <button type="button" className="og-chat__chip-remove" aria-label={`Take off ${item.name}`} onClick={() => detach(item.key)}>
+                    <X aria-hidden />
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
+          {imagesUnsupported && session?.model && (
+            <div className="og-chat__composer-note" data-testid="chat-no-images">
+              {session.model.name} cannot be given images. Pick a model that can, or take the images off.
+            </div>
+          )}
+          <textarea
+            ref={input}
+            className="og-chat__input"
+            value={draft}
+            rows={2}
+            placeholder={
+              !session?.model
+                ? 'Configure an AI provider in Preferences to send messages…'
+                : busy
+                  ? 'Steer the agent while it works…'
+                  : 'Ask the agent to do something (Enter sends, Shift+Enter for a new line; paste or drop files to attach them)'
+            }
+            aria-label="Message to the agent"
+            data-testid="chat-input"
+            disabled={!session || !session.model}
+            onChange={(event) => setDraft(event.target.value)}
+            onPaste={paste}
+            onContextMenu={openInputContextMenu}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+                event.preventDefault()
+                void send()
+              }
+            }}
+          />
+          <div className="og-chat__composer-actions">
+            <input
+              ref={picker}
+              type="file"
+              multiple
+              hidden
+              data-testid="chat-file-input"
+              onChange={(event) => {
+                attachFiles([...(event.target.files ?? [])])
+                event.target.value = ''
+              }}
+            />
+            <div className="og-chat__composer-left">
+              <IconButton icon={Paperclip} label="Attach files" size="sm" disabled={!session || !session.model} onClick={() => picker.current?.click()} data-testid="chat-attach" />
+              <IconButton
+                icon={GitBranch}
+                label="Attach git context"
+                tip="Attach commit, branch, worktree, or changed file"
+                size="sm"
+                onClick={(event) => openGitContextMenu(event.currentTarget)}
+                data-testid="chat-attach-git"
+              />
+            </div>
+            {busy && (
+              <Button type="button" size="sm" variant="danger" icon={Square} onClick={run(() => api.chat.abort(repoPath), 'The agent could not be stopped')} data-testid="chat-stop">
+                Stop
+              </Button>
+            )}
+            <Button type="submit" size="sm" variant="primary" icon={Send} disabled={!canSend} data-testid="chat-send">
+              Send
+            </Button>
+          </div>
+        </form>
+      </div>
+    </div>
+  )
+}

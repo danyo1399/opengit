@@ -1,0 +1,137 @@
+/*
+ * The terminal panel, docked under the commit graph. xterm draws the shell itself
+ * inside `.og-terminal__view`; the colours it uses are read from the theme tokens.
+ */
+
+.og-terminal {
+  position: relative;
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  height: var(--og-terminal-height, 260px);
+  min-height: 0;
+  background: var(--bg-input);
+  border-top: 1px solid var(--border);
+  outline: none;
+}
+
+.og-terminal--hidden {
+  display: none;
+}
+
+/* Dragging the edge while the shell is redrawn is smoother without text selection in between. */
+.og-terminal--dragging {
+  user-select: none;
+  cursor: row-resize;
+}
+
+.og-terminal__edge {
+  position: absolute;
+  z-index: 2;
+  top: -4px;
+  left: 0;
+  right: 0;
+  height: 8px;
+  cursor: row-resize;
+}
+
+.og-terminal__tabs {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  height: 34px;
+  padding: 0 6px 0 8px;
+  background: var(--bg-panel);
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.og-terminal__tab {
+  display: flex;
+  align-items: center;
+  height: 26px;
+  border-radius: var(--radius-sm);
+}
+
+.og-terminal__tab--active {
+  background: var(--bg-input);
+}
+
+.og-terminal__select {
+  height: 100%;
+  padding: 0 4px 0 8px;
+  border: 0;
+  background: none;
+  color: var(--text-muted);
+  font-family: var(--font-ui);
+  font-size: var(--font-size-sm);
+  cursor: pointer;
+}
+
+.og-terminal__tab--active .og-terminal__select {
+  color: var(--text-strong);
+  cursor: default;
+}
+
+.og-terminal__exited {
+  margin-left: 6px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--bg-raised);
+  color: var(--text-faint);
+  font-size: var(--font-size-xs);
+}
+
+.og-terminal__close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--text-faint);
+  opacity: 0;
+  cursor: pointer;
+}
+
+.og-terminal__tab:hover .og-terminal__close,
+.og-terminal__close:focus-visible {
+  opacity: 1;
+}
+
+.og-terminal__close:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.og-terminal__spacer {
+  flex: 1;
+}
+
+.og-terminal__body {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+}
+
+.og-terminal__view {
+  position: absolute;
+  inset: 4px 2px 2px 6px;
+  /* A whole number of character cells is fitted into this space; the remainder must not scroll. */
+  overflow: hidden;
+}
+
+.og-terminal__view--off {
+  display: none;
+}
+
+/* Kept across the view's comings and goings: see keptTerminals.ts. */
+.og-terminal__screen {
+  height: 100%;
+}
+
+.og-terminal__view .xterm {
+  height: 100%;
+}

@@ -1,0 +1,219 @@
+/* Design tokens for opengit. Every component styles itself through these. */
+
+:root {
+  --font-ui: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+  --font-mono: ui-monospace, 'SF Mono', SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace;
+  --font-size-ui: 13px;
+  --font-size-mono: 12px;
+  --font-size-sm: 11.5px;
+  --font-size-xs: 11px;
+  --radius: 4px;
+  --radius-lg: 6px;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --ease: cubic-bezier(0.2, 0, 0, 1);
+}
+
+/* Branch colours used by the commit graph and by ref chips. */
+:root {
+  --branch-0: #57ab5a;
+  --branch-1: #e0b23e;
+  --branch-2: #a878d6;
+  --branch-3: #4d9be6;
+  --branch-4: #e5554e;
+  --branch-5: #43b8b0;
+  --branch-6: #d97bb0;
+  --branch-7: #8fbf4d;
+  --branch-8: #c98a5b;
+  --branch-9: #7f95e8;
+}
+
+:root,
+[data-theme='dark'] {
+  color-scheme: dark;
+  --bg-app: #202328;
+  --bg-panel: #262a30;
+  --bg-graph: #1c1e22;
+  --bg-raised: #2e333b;
+  --bg-input: #1e2226;
+  --bg-hover: #343942;
+  --bg-active: #3d434f;
+  --bg-selected: #2e3c5c;
+  --border: #16181c;
+  --border-soft: #383d47;
+  --text: #d8dbe0;
+  --text-strong: #f3f5f8;
+  --text-muted: #969ca6;
+  --text-faint: #6b707a;
+  --accent: #4d88eb;
+  --accent-hover: #669bf2;
+  --accent-fg: #ffffff;
+  --accent-soft: rgba(77, 136, 235, 0.18);
+  --danger: #e05d56;
+  --danger-soft: rgba(224, 93, 86, 0.16);
+  --success: #4db563;
+  --success-hover: #5cc472;
+  --success-fg: #ffffff;
+  --success-soft: rgba(77, 181, 99, 0.18);
+  --warning: #e0a842;
+  --ai: #b48eff;
+  --ai-soft: rgba(139, 92, 246, 0.18);
+  --ai-border: rgba(157, 116, 247, 0.55);
+  --add-bg: rgba(77, 181, 99, 0.15);
+  --add-fg: #6fd082;
+  --add-word: rgba(77, 181, 99, 0.34);
+  --del-bg: rgba(224, 93, 86, 0.15);
+  --del-fg: #f08982;
+  --del-word: rgba(224, 93, 86, 0.34);
+  --scrollbar: rgba(255, 255, 255, 0.16);
+  --scrollbar-hover: rgba(255, 255, 255, 0.28);
+  --tooltip-bg: #121418;
+  --shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  --term-selection: rgba(77, 136, 235, 0.35);
+  --term-black: #262a30;
+  --term-magenta: #b48eff;
+  --term-bright-magenta: #cdaeff;
+  --term-cyan: #56b6c2;
+  --term-bright-cyan: #7fd4e0;
+}
+
+[data-theme='light'] {
+  color-scheme: light;
+  --bg-app: #e6e8ec;
+  --bg-panel: #f3f4f7;
+  --bg-graph: #ffffff;
+  --bg-raised: #ffffff;
+  --bg-input: #ffffff;
+  --bg-hover: #e8ebf0;
+  --bg-active: #dce0e8;
+  --bg-selected: #dce6fa;
+  --border: #cfd4dd;
+  --border-soft: #dfe3ea;
+  --text: #22262c;
+  --text-strong: #0d1015;
+  --text-muted: #59606d;
+  --text-faint: #848b99;
+  --accent: #336fd6;
+  --accent-hover: #265ec2;
+  --accent-fg: #ffffff;
+  --accent-soft: rgba(51, 111, 214, 0.13);
+  --danger: #cf3a32;
+  --danger-soft: rgba(207, 58, 50, 0.11);
+  --success: #2c8c42;
+  --success-hover: #247837;
+  --success-fg: #ffffff;
+  --success-soft: rgba(44, 140, 66, 0.12);
+  --warning: #b47a08;
+  --ai: #6d3fd1;
+  --ai-soft: rgba(109, 63, 209, 0.1);
+  --ai-border: rgba(109, 63, 209, 0.42);
+  --add-bg: #e6f6ea;
+  --add-fg: #1d7434;
+  --add-word: #bce8c6;
+  --del-bg: #fceae8;
+  --del-fg: #b32922;
+  --del-word: #f6c4c0;
+  --scrollbar: rgba(15, 23, 42, 0.2);
+  --scrollbar-hover: rgba(15, 23, 42, 0.36);
+  --tooltip-bg: #1c1e22;
+  --shadow: 0 8px 24px rgba(15, 23, 42, 0.14);
+  --term-selection: rgba(51, 111, 214, 0.24);
+  --term-black: #22262c;
+  --term-magenta: #7c3aed;
+  --term-bright-magenta: #9333ea;
+  --term-cyan: #0e7490;
+  --term-bright-cyan: #0891b2;
+}
+
+/* Monospace size preference for diffs, file views and the graph's hashes. */
+[data-ui-scale='sm'] {
+  --font-size-mono: 11px;
+}
+
+[data-ui-scale='lg'] {
+  --font-size-mono: 14px;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  font-family: var(--font-ui);
+  font-size: var(--font-size-ui);
+  line-height: 1.45;
+  color: var(--text);
+  background: var(--bg-app);
+  -webkit-font-smoothing: antialiased;
+  overflow: hidden;
+  /* App chrome is not selectable; content areas opt back in with `.selectable`. */
+  user-select: none;
+  cursor: default;
+}
+
+.selectable {
+  user-select: text;
+  cursor: auto;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+a {
+  color: var(--accent);
+}
+
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--scrollbar);
+  border-radius: 5px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--scrollbar-hover);
+  background-clip: content-box;
+}
+
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+.mono {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-mono);
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}

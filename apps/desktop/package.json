@@ -1,0 +1,119 @@
+{
+  "name": "opengit",
+  "productName": "opengit",
+  "version": "0.1.0",
+  "license": "MIT",
+  "private": true,
+  "description": "opengit - a cross-platform Git GUI client",
+  "type": "module",
+  "main": "out/main/index.js",
+  "scripts": {
+    "dev": "electron-vite dev",
+    "build": "electron-vite build",
+    "start": "electron-vite preview",
+    "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json && tsc --noEmit -p tsconfig.e2e.json",
+    "test": "vitest run",
+    "e2e": "electron-vite build && vitest run --config vitest.e2e.config.ts",
+    "package": "electron-vite build && node ../../scripts/prepare-install.mjs && electron-builder --dir",
+    "dist": "electron-vite build && node ../../scripts/prepare-install.mjs && electron-builder"
+  },
+  "//": "Every package is a dev dependency: the build bundles all of them, so the packaged app needs only Electron.",
+  "devDependencies": {
+    "@opengit/core": "workspace:*",
+    "@shikijs/langs": "^4.6.0",
+    "@types/node": "^26.6.10",
+    "@types/react": "^19.3.2",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.0",
+    "@xterm/addon-fit": "0.11.0",
+    "@xterm/xterm": "6.0.0",
+    "diff": "^9.0.0",
+    "electron": "^45.5.0",
+    "electron-builder": "^26.18.0",
+    "electron-vite": "^6.0.0",
+    "lucide-react": "^1.80.0",
+    "playwright-core": "^1.65.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "react-markdown": "^10.1.0",
+    "remark-gfm": "^4.0.1",
+    "shiki": "^4.6.0",
+    "typescript": "^7.0.2",
+    "vite": "^8.3.8",
+    "vitest": "^5.1.2",
+    "zustand": "^5.1.0"
+  },
+  "build": {
+    "appId": "ai.opengit.desktop",
+    "productName": "opengit",
+    "asar": true,
+    "npmRebuild": false,
+    "afterSign": "./build/after-sign.cjs",
+    "asarUnpack": [
+      "out/node_modules/node-pty/prebuilds/**",
+      "out/node_modules/node-pty/build/**",
+      "out/node_modules/**/*.node"
+    ],
+    "protocols": [{ "name": "opengit link", "schemes": ["opengit"] }],
+    "directories": {
+      "output": "release",
+      "buildResources": "build"
+    },
+    "files": [
+      "out/**/*",
+      "!node_modules/**"
+    ],
+    "mac": {
+      "category": "public.app-category.developer-tools",
+      "icon": "build/icon.png",
+      "hardenedRuntime": true,
+      "gatekeeperAssess": false,
+      "entitlements": "build/entitlements.mac.plist",
+      "entitlementsInherit": "build/entitlements.mac.plist",
+      "extendInfo": {
+        "NSAppleEventsUsageDescription": "opengit uses Apple Events to open your chosen terminal application in a repository."
+      },
+      "target": [
+        "dmg",
+        "zip"
+      ]
+    },
+    "dmg": {
+      "contents": [
+        {
+          "x": 130,
+          "y": 220
+        },
+        {
+          "x": 410,
+          "y": 220,
+          "type": "link",
+          "path": "/Applications"
+        }
+      ]
+    },
+    "linux": {
+      "category": "Development",
+      "icon": "build/icon.png",
+      "target": [
+        "AppImage",
+        "deb"
+      ]
+    },
+    "win": {
+      "icon": "build/icon.png",
+      "target": [
+        "nsis",
+        "zip"
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true
+    }
+  },
+  "dependencies": {
+    "@earendil-works/pi-coding-agent": "1.7.0",
+    "node-pty": "1.1.0"
+  }
+}

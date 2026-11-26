@@ -1,0 +1,256 @@
+import { execFileSync } from 'node:child_process'
+import { promises as fs } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { MAX_ATTACHMENTS, readAttachments } from '../src/main/agentAttachments'
+import { MAX_INLINE_FILE_BYTES } from '../src/shared/agentChat'
+
+type Pi = typeof import('@earendil-works/pi-coding-agent')
+
+// A 2×2 red PNG.
+const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGP4z8AARAwQCgAf7gP9i18U1AAAAABJRU5ErkJggg==', 'base64')
+
+let sdk: Pi
+let dir: string
+const file = (name: string) => path.join(dir, name)
+
+beforeAll(async () => {
+  sdk = await import('@earendil-works/pi-coding-agent')
+  dir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-chat-attach-'))
+  await fs.writeFile(file('notes.md'), '﻿# Notes\nsome text\n')
+  await fs.writeFile(file('blob.bin'), Buffer.from([1, 2, 0, 3, 4]))
+  await fs.writeFile(file('big.log'), 'x'.repeat(MAX_INLINE_FILE_BYTES + 1))
+  await fs.writeFile(file('empty.txt'), '')
+  await fs.writeFile(file('red.png'), PNG)
+  // A PNG by its signature whose image data is damaged.
+  await fs.writeFile(file('broken.png'), Buffer.concat([PNG.subarray(0, 40), Buffer.alloc(20, 7)]))
+  await fs.mkdir(file('folder'))
+}, 30_000)
+
+afterAll(() => fs.rm(dir, { recursive: true, force: true }))
+
+describe('attachments to agent chat', () => {
+  it('puts a text file into the message whole', async () => {
+    const read = await readAttachments(sdk, [{ path: file('notes.md') }])
+    expect(read.text).toBe(`<file name="${file('notes.md')}">\n# Notes\nsome text\n\n</file>\n`)
+    expect(read.images).toEqual([])
+    expect(read.shown).toEqual([{ name: 'notes.md', path: file('notes.md') }])
+  })
+
+  it('names files it does not put in: not text, too long, empty, or a folder', async () => {
+    const read = await readAttachments(sdk, ['blob.bin', 'big.log', 'empty.txt', 'folder'].map((name) => ({ path: file(name) })))
+    expect(read.images).toEqual([])
+    expect(read.text).toContain(`<file name="${file('blob.bin')}">\n[Not put in the message: it is not text`)
+    expect(read.text).toContain(`<file name="${file('big.log')}">\n[Not put in the message: it is 195 KB.`)
+    expect(read.text).toContain(`<file name="${file('empty.txt')}">\n[An empty file.]`)
+    expect(read.text).toContain(`<file name="${file('folder')}">\n[A folder.`)
+    expect(read.text).not.toContain('xxxx')
+    expect(read.shown.map((item) => item.name)).toEqual(['blob.bin', 'big.log', 'empty.txt', 'folder'])
+  })
+
+  it('sends an image file and a pasted one as images', async () => {
+    const read = await readAttachments(sdk, [{ path: file('red.png') }, { name: 'Pasted image 1.png', mimeType: 'image/png', data: PNG.toString('base64') }])
+    expect(read.images).toHaveLength(2)
+    expect(read.images[0]).toMatchObject({ type: 'image', mimeType: 'image/png' })
+    expect(read.images[0]?.data.length).toBeGreaterThan(0)
+    expect(read.text).toBe(`<file name="${file('red.png')}"></file>\n<file name="Pasted image 1.png"></file>\n`)
+    expect(read.shown[0]).toMatchObject({ name: 'red.png', path: file('red.png') })
+    expect(read.shown[0]?.image).toMatch(/^data:image\/png;base64,/)
+    expect(read.shown[1]).toMatchObject({ name: 'Pasted image 1.png' })
+  }, 30_000)
+
+  it('says so when an image cannot be read', async () => {
+    const read = await readAttachments(sdk, [{ path: file('broken.png') }])
+    expect(read.images).toEqual([])
+    expect(read.text).toContain('[Image left out:')
+    expect(read.shown).toEqual([{ name: 'broken.png', path: file('broken.png') }])
+  })
+
+  it('refuses what it cannot send', async () => {
+    await expect(readAttachments(sdk, [{ path: file('missing.txt') }])).rejects.toThrow('could not be found')
+    const many = Array.from({ length: MAX_ATTACHMENTS + 1 }, () => ({ path: file('notes.md') }))
+    await expect(readAttachments(sdk, many)).rejects.toThrow(`at most ${MAX_ATTACHMENTS}`)
+  })
+})
+
+describe('git context attachments to agent chat', () => {
+  let repoDir: string
+  let wtDir: string
+  let mainSha: string
+  let featureSha: string
+
+  const git = (cwd: string, args: string[]) =>
+    execFileSync('git', args, {
+      cwd,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: 'Test Dev',
+        GIT_AUTHOR_EMAIL: 'dev@example.com',
+        GIT_COMMITTER_NAME: 'Test Dev',
+        GIT_COMMITTER_EMAIL: 'dev@example.com',
+      },
+    }).trim()
+
+  beforeAll(async () => {
+    repoDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-chat-git-ctx-'))
+    wtDir = `${repoDir}-wt`
+    git(repoDir, ['init', '-b', 'main'])
+    await fs.writeFile(path.join(repoDir, 'app.ts'), 'export const version = 1\n')
+    git(repoDir, ['add', 'app.ts'])
+    git(repoDir, ['commit', '-m', 'Initial commit'])
+    mainSha = git(repoDir, ['rev-parse', 'HEAD'])
+
+    git(repoDir, ['checkout', '-b', 'feature/greeting'])
+    await fs.writeFile(path.join(repoDir, 'greet.ts'), 'export const greet = () => "hello world"\n')
+    git(repoDir, ['add', 'greet.ts'])
+    git(repoDir, ['commit', '-m', 'Add greeting helper'])
+    featureSha = git(repoDir, ['rev-parse', 'HEAD'])
+
+    git(repoDir, ['checkout', 'main'])
+    git(repoDir, ['worktree', 'add', '-b', 'wt/experiment', wtDir, 'main'])
+    await fs.writeFile(path.join(wtDir, 'app.ts'), 'export const version = 2\n')
+    await fs.writeFile(path.join(wtDir, 'draft.txt'), 'work in progress\n')
+  }, 30_000)
+
+  afterAll(async () => {
+    await fs.rm(wtDir, { recursive: true, force: true })
+    await fs.rm(repoDir, { recursive: true, force: true })
+  })
+
+  it('includes commit metadata and diff for an attached commit', async () => {
+    const read = await readAttachments(sdk, [{ kind: 'commit', sha: featureSha, summary: 'Add greeting helper' }], repoDir)
+    expect(read.images).toEqual([])
+    expect(read.text).toContain(`<git-context kind="commit" sha="${featureSha}">`)
+    expect(read.text).toContain('Add greeting helper')
+    expect(read.text).toContain('export const greet = () => "hello world"')
+    expect(read.shown).toEqual([
+      {
+        name: `${featureSha.slice(0, 7)} Add greeting helper`,
+        kind: 'commit',
+        detail: `Commit ${featureSha}\nAdd greeting helper`,
+      },
+    ])
+  })
+
+  it('includes branch commits and diff against base for an attached branch', async () => {
+    const read = await readAttachments(sdk, [{ kind: 'branch', name: 'feature/greeting', sha: featureSha }], repoDir)
+    expect(read.text).toContain(`<git-context kind="branch" name="feature/greeting" sha="${featureSha}">`)
+    expect(read.text).toContain('Commits ahead of main')
+    expect(read.text).toContain('Add greeting helper')
+    expect(read.text).toContain('greet.ts')
+    expect(read.shown).toEqual([
+      {
+        name: 'feature/greeting',
+        kind: 'branch',
+        detail: `Branch feature/greeting (${featureSha.slice(0, 7)})`,
+      },
+    ])
+  })
+
+  it('includes worktree path, branch, status, and uncommitted changes for an attached worktree', async () => {
+    const read = await readAttachments(
+      sdk,
+      [{ kind: 'worktree', path: wtDir, name: path.basename(wtDir), branch: 'wt/experiment', sha: mainSha, isMain: false }],
+      repoDir,
+    )
+    expect(read.text).toContain(`kind="worktree"`)
+    expect(read.text).toContain('Branch: wt/experiment')
+    expect(read.text).toContain('draft.txt')
+    expect(read.text).toContain('export const version = 2')
+    expect(read.shown).toEqual([
+      {
+        name: `${path.basename(wtDir)} (wt/experiment)`,
+        path: path.resolve(wtDir),
+        kind: 'worktree',
+        detail: `Worktree ${path.basename(wtDir)}\n${path.resolve(wtDir)}\nBranch: wt/experiment`,
+      },
+    ])
+  })
+
+  it('rejects missing commits, branches, or worktrees', async () => {
+    await expect(readAttachments(sdk, [{ kind: 'commit', sha: 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeef' }], repoDir)).rejects.toThrow('could not be found')
+    await expect(readAttachments(sdk, [{ kind: 'branch', name: 'no-such-branch' }], repoDir)).rejects.toThrow('could not be found')
+    await expect(readAttachments(sdk, [{ kind: 'worktree', path: path.join(repoDir, 'missing-wt'), name: 'missing-wt' }], repoDir)).rejects.toThrow('could not be found')
+  })
+
+  it('includes staged diff, unstaged diff, status, and content for changed files', async () => {
+    const fileRepo = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-chat-file-ctx-'))
+    try {
+      git(fileRepo, ['init', '-b', 'main'])
+      await fs.mkdir(path.join(fileRepo, 'pages'), { recursive: true })
+      await fs.writeFile(path.join(fileRepo, 'app.ts'), 'export const v = 1\n')
+      await fs.writeFile(path.join(fileRepo, 'pages', '[[...slug]].ts'), 'export const slug = true\n')
+      await fs.writeFile(path.join(fileRepo, 'old.ts'), 'export const renamed = () => 1\n')
+      git(fileRepo, ['add', '.'])
+      git(fileRepo, ['commit', '-m', 'Initial'])
+
+      // 1. Modified file with both staged and unstaged changes.
+      await fs.writeFile(path.join(fileRepo, 'app.ts'), 'export const v = 2\n')
+      git(fileRepo, ['add', 'app.ts'])
+      await fs.writeFile(path.join(fileRepo, 'app.ts'), 'export const v = 3\n')
+      const modified = await readAttachments(sdk, [{ kind: 'file', path: 'app.ts' }], fileRepo)
+      expect(modified.images).toEqual([])
+      expect(modified.text).toContain('<git-context kind="file" path="app.ts">')
+      expect(modified.text).toContain('MM app.ts')
+      expect(modified.text).toContain('Staged diff:')
+      expect(modified.text).toContain('+export const v = 2')
+      expect(modified.text).toContain('Unstaged diff:')
+      expect(modified.text).toContain('+export const v = 3')
+      expect(modified.text).toContain('Current file content:\nexport const v = 3')
+      expect(modified.shown).toEqual([
+        {
+          name: 'app.ts',
+          path: path.resolve(fileRepo, 'app.ts'),
+          kind: 'file',
+          detail: 'Changed file app.ts',
+        },
+      ])
+
+      // 2. Untracked file.
+      await fs.writeFile(path.join(fileRepo, 'notes.txt'), 'untracked note\n')
+      const untracked = await readAttachments(sdk, [{ kind: 'file', path: 'notes.txt' }], fileRepo)
+      expect(untracked.text).toContain('?? notes.txt')
+      expect(untracked.text).toContain('Current file content:\nuntracked note')
+
+      // 3. Deleted unstaged file with square brackets in path.
+      await fs.rm(path.join(fileRepo, 'pages', '[[...slug]].ts'))
+      const deleted = await readAttachments(sdk, [{ kind: 'file', path: 'pages/[[...slug]].ts' }], fileRepo)
+      expect(deleted.text).toContain('<git-context kind="file" path="pages/[[...slug]].ts">')
+      expect(deleted.text).toContain('Unstaged diff:')
+      expect(deleted.text).toContain('-export const slug = true')
+      expect(deleted.text).toContain('Working tree file: deleted (not present on disk)')
+      expect(deleted.shown).toEqual([
+        {
+          name: '[[...slug]].ts',
+          path: path.resolve(fileRepo, 'pages/[[...slug]].ts'),
+          kind: 'file',
+          detail: 'Changed file pages/[[...slug]].ts',
+        },
+      ])
+
+      // 4. Renamed staged file.
+      await fs.rename(path.join(fileRepo, 'old.ts'), path.join(fileRepo, 'new.ts'))
+      git(fileRepo, ['add', 'old.ts', 'new.ts'])
+      const renamed = await readAttachments(sdk, [{ kind: 'file', path: 'new.ts', originalPath: 'old.ts' }], fileRepo)
+      expect(renamed.text).toContain('<git-context kind="file" path="new.ts" originalPath="old.ts">')
+      expect(renamed.text).toContain('Renamed from: old.ts')
+      expect(renamed.text).toContain('Staged diff:')
+      expect(renamed.shown).toEqual([
+        {
+          name: 'new.ts',
+          path: path.resolve(fileRepo, 'new.ts'),
+          kind: 'file',
+          detail: 'Changed file new.ts\nRenamed from: old.ts',
+        },
+      ])
+
+      // 5. Missing file and path traversal errors.
+      await expect(readAttachments(sdk, [{ kind: 'file', path: 'does-not-exist.ts' }], fileRepo)).rejects.toThrow('could not be found')
+      await expect(readAttachments(sdk, [{ kind: 'file', path: '../outside.txt' }], fileRepo)).rejects.toThrow('outside the repository')
+    } finally {
+      await fs.rm(fileRepo, { recursive: true, force: true })
+    }
+  })
+})

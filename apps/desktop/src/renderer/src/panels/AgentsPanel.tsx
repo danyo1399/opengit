@@ -1,0 +1,645 @@
+/**
+ * The Agents view of the left panel: the repository's
+ * worktrees as cards, each with what its agent is doing, and the buttons that
+ * start a session. A session runs in this tab's terminal panel, in its worktree's
+ * folder, so the work goes on where it can be watched beside the graph.
+ */
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type MouseEvent as ReactMouseEvent } from 'react'
+import { Bell, EllipsisVertical, Folder, GitBranch, House, ListFilter, Lock, MessageSquare, MessageSquarePlus, Plug, Plus, Search, X, Zap } from 'lucide-react'
+import type { AgentInfo, CheckoutSummary, SavedAgentSession } from '@shared/types'
+import { api, errorMessage } from '@renderer/api/client'
+import { deleteBranch } from '@renderer/state/actions/branch'
+import { defaultAgent, quickAgentSession, renameAgentSession, renameSavedAgentSession, resumeAgentSession, startAgentIn, startAgentSession } from '@renderer/state/actions/agents'
+import { addWorktreeToChat } from '@renderer/state/actions/chatContext'
+import { closeTerminal } from '@renderer/state/actions/terminal'
+import { openInTerminal } from '@renderer/state/actions/repository'
+import { removeWorktree } from '@renderer/state/actions/worktrees'
+import { useApp } from '@renderer/state/appStore'
+import { useRepo, useRepoStore, type TerminalTab } from '@renderer/state/repoStore'
+import { openMenuAt, toast, type MenuItem } from '@renderer/state/uiStore'
+import { aheadBehind, baseName } from '@renderer/util/format'
+import { pathKey, samePath } from '@renderer/util/paths'
+import { agentStatusText } from '@shared/agentStatus'
+import { cx } from '@renderer/util/cx'
+import { Button, IconButton } from '@renderer/ui/Button'
+import { AgentPluginsPopover } from './AgentPlugins'
+
+type Filter = 'all' | 'sessions' | 'changes' | 'current'
+
+const FILTERS: readonly (readonly [Filter, string])[] = [
+  ['all', 'All worktrees'],
+  ['sessions', 'With an agent running'],
+  ['changes', 'With changes'],
+  ['current', 'This checkout'],
+]
+
+/** A session in a checkout's folder, with the tab that holds it: this one, or the checkout's own. */
+export interface AgentSession {
+  tab: TerminalTab
+  /** The repository tab whose terminal panel the session is in. */
+  repoPath: string
+  /** The folder the agent works in. */
+  cwd: string
+}
+
+/**
+ * Every agent session of every open repository tab, by the folder it works in.
+ * Subscribed to each tab's state at once, so that a session starting, ending or
+ * telling what it does anywhere shows here at once.
+ */
+export function useAgentSessions(): Record<string, AgentSession[]> {
+  const repoStores = useApp((state) => state.repoStores)
+  const last = useRef<Record<string, AgentSession[]>>({})
+  const subscribe = useCallback(
+    (onChange: () => void) => {
+      const stop = Object.values(repoStores).map((store) => store.subscribe(onChange))
+      return () => stop.forEach((off) => off())
+    },
+    [repoStores],
+  )
+  const snapshot = useCallback(() => {
+    const next: Record<string, AgentSession[]> = {}
+    for (const [repoPath, store] of Object.entries(repoStores)) {
+      for (const tab of store.getState().terminals) {
+        if (!tab.agent) continue
+        const cwd = tab.cwd ?? repoPath
+        const key = pathKey(cwd)
+        next[key] = [...(next[key] ?? []), { tab, repoPath, cwd }]
+      }
+    }
+    // The same sessions must be the same object, or the store would never settle.
+    const previous = last.current
+    const unchanged =
+      Object.keys(next).length === Object.keys(previous).length &&
+      Object.entries(next).every(([cwd, sessions]) => {
+        const before = previous[cwd]
+        return before !== undefined && before.length === sessions.length && sessions.every((session, index) => before[index].tab === session.tab)
+      })
+    if (unchanged) return previous
+    last.current = next
+    return next
+  }, [repoStores])
+  return useSyncExternalStore(subscribe, snapshot, snapshot)
+}
+
+/** An agent waits for the user somewhere: the Agents tab shows a dot. */
+export function useAgentWaiting(): boolean {
+  const sessions = useAgentSessions()
+  return Object.values(sessions).some((list) => list.some(({ tab }) => tab.exitCode === null && tab.agent?.status?.activity === 'waiting'))
+}
+
+/** What a card says of one agent session, as one line. */
+function sessionState(tab: TerminalTab): { text: string; activity: string } {
+  if (tab.exitCode !== null) return { text: tab.exitCode === 0 ? 'Ended' : `Exited (${tab.exitCode})`, activity: 'ended' }
+  const status = tab.agent?.status
+  if (!status) return { text: 'Running', activity: 'running' }
+  if (status.activity === 'waiting') return { text: status.detail || 'Waiting for input', activity: 'waiting' }
+  return { text: agentStatusText(status) || 'Working', activity: status.activity }
+}
+
+/** The tip of a session's row: what it last told, or why it tells nothing. */
+function sessionTip(tab: TerminalTab, folder: string): string {
+  const name = tab.agent?.name ?? 'Agent'
+  const label = tab.agent?.sessionName ? `${tab.agent.sessionName} (${name})` : name
+  if (tab.agent?.status?.detail) {
+    return tab.agent.sessionName ? `${label}: ${tab.agent.status.detail}` : tab.agent.status.detail
+  }
+  // Started without settings of its own that make it tell, and nothing heard since: only a plugin can make it.
+  if (tab.exitCode === null && !tab.agent?.status && !tab.agent?.live)
+    return `${label} in ${folder}. It has not said what it is doing; an agent with a plugin (the plug button above) can, once that is installed.`
+  return `${label} in ${folder}`
+}
+
+/** One agent session of a card: which agent it is and what it is doing. Clicking it shows its terminal. */
+function SessionRow({
+  tab,
+  folder,
+  onSelect,
+  onRename,
+  onClose,
+}: {
+  tab: TerminalTab
+  folder: string
+  onSelect: () => void
+  onRename: () => void
+  onClose: () => void
+}) {
+  const state = sessionState(tab)
+  const sessionName = tab.agent?.sessionName
+  return (
+    <div
+      className={cx('og-wtcard__status', `og-wtcard__status--${state.activity}`, sessionName && 'og-wtcard__status--named')}
+      data-testid="agent-session"
+      data-running={tab.exitCode === null}
+      data-activity={tab.exitCode === null ? (tab.agent?.status?.activity ?? 'unknown') : undefined}
+      data-tip={sessionTip(tab, folder)}
+      onClick={(event) => {
+        event.stopPropagation()
+        onSelect()
+      }}
+      onContextMenu={(event) => {
+        event.preventDefault()
+        event.stopPropagation()
+        openMenuAt(event.clientX, event.clientY, [
+          { label: 'Rename session…', onSelect: onRename },
+          { type: 'separator' },
+          { label: 'Close session', danger: true, onSelect: onClose },
+        ])
+      }}
+    >
+      <span className="og-wtcard__dot" aria-hidden />
+      <div className="og-wtcard__session-body">
+        {sessionName && (
+          <span className="og-wtcard__session-title og-truncate" data-testid="agent-session-name">
+            {sessionName}
+          </span>
+        )}
+        <span className="og-wtcard__agent og-truncate">{tab.agent?.name ?? 'Agent'}</span>
+        <span className="og-wtcard__session-state og-truncate" data-testid="agent-session-state">
+          {state.text}
+        </span>
+      </div>
+    </div>
+  )
+}
+
+/** A session remembered from an earlier run. Clicking it spawns a terminal and resumes it. */
+function PausedSessionRow({
+  saved,
+  folder,
+  onResume,
+  onRename,
+  onDismiss,
+}: {
+  saved: SavedAgentSession
+  folder: string
+  onResume: () => void
+  onRename: () => void
+  onDismiss: () => void
+}) {
+  const sessionName = saved.sessionName
+  const label = !sessionName && saved.task ? `Paused · ${saved.task}` : 'Paused'
+  const tipLabel = sessionName ? `${sessionName} (${saved.agentName})` : saved.agentName
+  return (
+    <div
+      className={cx('og-wtcard__status og-wtcard__status--paused', sessionName && 'og-wtcard__status--named')}
+      data-testid="agent-session-paused"
+      data-agent-id={saved.agentId}
+      data-session-id={saved.sessionId}
+      data-tip={`${tipLabel} in ${folder} — paused from an earlier run. Click to resume.`}
+      onClick={(event) => {
+        event.stopPropagation()
+        onResume()
+      }}
+      onContextMenu={(event) => {
+        event.preventDefault()
+        event.stopPropagation()
+        openMenuAt(event.clientX, event.clientY, [
+          { label: `Resume ${saved.agentName}`, onSelect: onResume },
+          { label: 'Rename session…', onSelect: onRename },
+          { type: 'separator' },
+          { label: 'Dismiss saved session', danger: true, onSelect: onDismiss },
+        ])
+      }}
+    >
+      <span className="og-wtcard__dot" aria-hidden />
+      <div className="og-wtcard__session-body">
+        {sessionName && (
+          <span className="og-wtcard__session-title og-truncate" data-testid="agent-session-name">
+            {sessionName}
+          </span>
+        )}
+        <span className="og-wtcard__agent og-truncate">{saved.agentName}</span>
+        <span className="og-wtcard__session-state og-truncate" data-testid="agent-session-state">
+          {label}
+        </span>
+      </div>
+      <button
+        type="button"
+        className="og-wtcard__dismiss"
+        aria-label={`Dismiss saved ${saved.agentName} session`}
+        data-testid="dismiss-paused-session"
+        data-tip="Dismiss saved session"
+        onClick={(event) => {
+          event.stopPropagation()
+          onDismiss()
+        }}
+      >
+        <X className="og-btn__icon" aria-hidden />
+      </button>
+    </div>
+  )
+}
+
+/** One worktree: its branch and folder, and what the agent at work there is doing. */
+function WorktreeCard({
+  checkout,
+  sessions,
+  paused,
+  selected,
+  isCurrent,
+  agents,
+  onSelect,
+  onSelectSession,
+  onRenameSession,
+  onCloseSession,
+  onResume,
+  onRenamePaused,
+  onDismissPaused,
+  onStart,
+  onOpen,
+  onOpenTerminal,
+  onAddToChat,
+  onRemove,
+  onLock,
+}: {
+  checkout: CheckoutSummary
+  sessions: readonly AgentSession[]
+  paused: readonly SavedAgentSession[]
+  selected: boolean
+  isCurrent: boolean
+  agents: readonly AgentInfo[]
+  onSelect: () => void
+  onSelectSession: (session: AgentSession) => void
+  onRenameSession: (session: AgentSession) => void
+  onCloseSession: (session: AgentSession) => void
+  onResume: (saved: SavedAgentSession) => void
+  onRenamePaused: (saved: SavedAgentSession) => void
+  onDismissPaused: (saved: SavedAgentSession) => void
+  onStart: (agent: string) => void
+  onOpen: () => void
+  onOpenTerminal: () => void
+  onAddToChat: () => void
+  onRemove: (deleteBranchToo: boolean) => void
+  onLock: (locked: boolean) => void
+}) {
+  const name = checkout.branch ?? checkout.name
+  const folder = baseName(checkout.path) || checkout.path
+  // Any of its agents waiting for the user puts the bell on the card.
+  const waiting = sessions.some(({ tab }) => tab.exitCode === null && tab.agent?.status?.activity === 'waiting')
+  const installed = agents.filter((agent) => agent.available)
+  const items: MenuItem[] = [
+    {
+      label: 'Start Agent Session',
+      disabled: installed.length === 0,
+      submenu: installed.map((agent) => ({ label: agent.name, onSelect: () => onStart(agent.id) })),
+    },
+    ...(isCurrent ? [] : [{ label: 'Open worktree', onSelect: onOpen }]),
+    { label: 'Open in terminal', onSelect: onOpenTerminal },
+    { type: 'separator' as const },
+    { label: 'Add to chat', icon: <MessageSquarePlus />, onSelect: onAddToChat },
+    ...(checkout.isMain
+      ? []
+      : [
+          { type: 'separator' as const },
+          { label: 'Remove this worktree', danger: true, onSelect: () => onRemove(false) },
+          // Offered once the branch has a name to delete.
+          ...(checkout.branch ? [{ label: 'Remove worktree and delete branch', danger: true, onSelect: () => onRemove(true) }] : []),
+          { type: 'separator' as const },
+          { label: checkout.locked ? 'Unlock this worktree' : 'Lock this worktree', onSelect: () => onLock(!checkout.locked) },
+        ]),
+  ]
+  const menu = (event: ReactMouseEvent) => {
+    event.preventDefault()
+    event.stopPropagation()
+    openMenuAt(event.clientX, event.clientY, items)
+  }
+  const changes = [checkout.changed > 0 ? `${checkout.changed} changed` : '', aheadBehind(checkout.ahead, checkout.behind)].filter(Boolean).join(' · ')
+  return (
+    <div
+      className={cx('og-wtcard', selected && 'og-wtcard--selected')}
+      data-testid="agent-card"
+      data-checkout={checkout.path}
+      role="button"
+      tabIndex={0}
+      aria-pressed={selected}
+      onClick={onSelect}
+      onDoubleClick={isCurrent ? undefined : onOpen}
+      onKeyDown={(event) => {
+        if (event.key === 'Enter') onSelect()
+      }}
+      onContextMenu={menu}
+    >
+      <div className="og-wtcard__head">
+        {checkout.isMain && <House className="og-wtcard__icon" aria-label="Main checkout" />}
+        {waiting && <Bell className="og-wtcard__icon og-wtcard__icon--waiting" aria-label="Waiting for you" />}
+        <GitBranch className="og-wtcard__icon" aria-hidden />
+        <span className="og-wtcard__name og-truncate" data-tip={name}>
+          {name}
+        </span>
+        {checkout.locked && <Lock className="og-wtcard__icon og-faint" aria-label="Locked" />}
+        {checkout.missing && <span className="og-badge og-badge--warning">Folder missing</span>}
+        <IconButton
+          icon={EllipsisVertical}
+          label="Worktree actions"
+          size="sm"
+          className="og-wtcard__menu"
+          onClick={(event) => {
+            event.stopPropagation()
+            const rect = event.currentTarget.getBoundingClientRect()
+            openMenuAt(rect.left, rect.bottom + 2, items)
+          }}
+        />
+      </div>
+      <div className="og-wtcard__folder">
+        <Folder className="og-wtcard__icon" aria-hidden />
+        <span className="og-truncate" data-tip={checkout.path}>
+          {folder}
+        </span>
+        {changes && (
+          <span className="og-wtcard__changes" data-testid="agent-card-changes">
+            {changes}
+          </span>
+        )}
+      </div>
+      {(sessions.length > 0 || paused.length > 0) && (
+        <div className="og-wtcard__sessions">
+          {sessions.map((session) => (
+            <SessionRow
+              key={session.tab.id}
+              tab={session.tab}
+              folder={folder}
+              onSelect={() => onSelectSession(session)}
+              onRename={() => onRenameSession(session)}
+              onClose={() => onCloseSession(session)}
+            />
+          ))}
+          {paused.map((saved) => (
+            <PausedSessionRow
+              key={saved.id}
+              saved={saved}
+              folder={folder}
+              onResume={() => onResume(saved)}
+              onRename={() => onRenamePaused(saved)}
+              onDismiss={() => onDismissPaused(saved)}
+            />
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}
+
+/** `query` filters the cards by branch and folder name. */
+export function AgentsPanel() {
+  const store = useRepoStore()
+  const repoPath = useRepo((state) => state.path)
+  const activeTerminal = useRepo((state) => state.activeTerminal)
+  const terminalOpen = useRepo((state) => state.terminalOpen)
+  const chatOpen = useRepo((state) => state.chatOpen)
+  // This checkout's own changes and commits: when they change, the others are looked at again.
+  const status = useRepo((state) => state.status)
+  const head = useRepo((state) => state.commits[0]?.sha)
+  const tabs = useApp((state) => state.tabs)
+  const [checkouts, setCheckouts] = useState<CheckoutSummary[] | null>(null)
+  const [agents, setAgents] = useState<AgentInfo[]>([])
+  const [error, setError] = useState('')
+  const [filter, setFilter] = useState<Filter>('all')
+  const [searching, setSearching] = useState(false)
+  const [plugins, setPlugins] = useState(false)
+  const [query, setQuery] = useState('')
+  const sessions = useAgentSessions()
+  const savedAgentSessions = useApp((state) => state.savedAgentSessions)
+  // The default agent follows the settings: a session started with another makes that one the default.
+  const settingsAgent = useApp((state) => state.settings.agents.defaultAgent)
+
+  const load = useCallback(async () => {
+    try {
+      setCheckouts(await api.git.checkouts(repoPath))
+      setError('')
+    } catch (cause) {
+      setError(errorMessage(cause))
+    }
+  }, [repoPath])
+  useEffect(() => void load(), [load, status, head, tabs, sessions])
+  // A worktree reports nothing by itself: look again from time to time, and more often while an agent works in one.
+  const working = Object.values(sessions).some((list) => list.some(({ tab }) => tab.exitCode === null))
+  useEffect(() => {
+    const timer = window.setInterval(() => void load(), working ? 2000 : 5000)
+    return () => window.clearInterval(timer)
+  }, [load, working])
+  useEffect(() => {
+    void api.app.listAgents().then(setAgents, () => setAgents([]))
+  }, [])
+
+  const isCurrent = (checkout: CheckoutSummary) => samePath(checkout.path, repoPath)
+  // This tab's own checkout is addressed by the path the tab opened with, which matches `tab.cwd` when omitted.
+  const targetPathOf = (checkout: CheckoutSummary) => (isCurrent(checkout) ? repoPath : checkout.path)
+  const sessionsFor = (checkout: CheckoutSummary) => sessions[pathKey(checkout.path)] ?? []
+  const pausedFor = (checkout: CheckoutSummary): SavedAgentSession[] => {
+    if (checkout.missing) return []
+    const live = sessionsFor(checkout)
+    return savedAgentSessions.filter(
+      (saved) =>
+        samePath(saved.cwd, checkout.path) &&
+        !live.some(({ tab }) => tab.agent?.id === saved.agentId && tab.agent?.sessionId === saved.sessionId),
+    )
+  }
+  const starter = defaultAgent(agents)
+  void settingsAgent
+
+  // The card selected is the one whose session is on show in the terminal panel; else this tab's own checkout.
+  const shownSession = terminalOpen
+    ? Object.values(sessions)
+        .flat()
+        .find(({ tab, repoPath: holder }) => samePath(holder, repoPath) && tab.id === activeTerminal)
+    : undefined
+  const isSelected = (checkout: CheckoutSummary) => (shownSession ? samePath(shownSession.cwd, checkout.path) : isCurrent(checkout))
+
+  /** Show a session's terminal, in the tab that holds it. */
+  const showSession = (session: AgentSession) => {
+    if (!samePath(session.repoPath, repoPath)) void useApp.getState().openRepo(session.repoPath)
+    useApp.getState().repoStores[session.repoPath]?.setState({ activeTerminal: session.tab.id, terminalOpen: true })
+  }
+  /** Show the checkout's latest session where it runs; a checkout without one is shown as this tab's. */
+  const select = (checkout: CheckoutSummary) => {
+    const session = sessionsFor(checkout).at(-1)
+    if (session) showSession(session)
+    else if (isCurrent(checkout)) store.setState({ terminalOpen: false })
+  }
+  const remove = async (checkout: CheckoutSummary, deleteBranchToo: boolean) => {
+    // The agents at work there go first: their shells hold the folder.
+    for (const { tab, repoPath: holder } of sessionsFor(checkout)) {
+      const holderStore = useApp.getState().repoStores[holder]
+      if (holderStore) closeTerminal(holderStore, tab.id)
+    }
+    const removed = await removeWorktree(store, {
+      path: checkout.path,
+      name: checkout.name,
+      // A detached HEAD has no branch, and is removed all the same.
+      ...(checkout.branch ? { branch: checkout.branch } : {}),
+      sha: checkout.sha,
+      isMain: false,
+      isBare: false,
+      locked: checkout.locked,
+      prunable: checkout.missing,
+    })
+    if (removed) {
+      useApp.getState().dismissSavedAgentSessionsForCwd(checkout.path)
+    }
+    const left = await api.git.worktrees(repoPath)
+    if (deleteBranchToo && checkout.branch && !left.some((worktree) => samePath(worktree.path, checkout.path))) await deleteBranch(store, checkout.branch)
+    await load()
+  }
+  const lock = async (checkout: CheckoutSummary, locked: boolean) => {
+    try {
+      await api.git.setWorktreeLocked(repoPath, checkout.path, locked)
+      await load()
+    } catch (cause) {
+      toast('error', locked ? 'The worktree could not be locked' : 'The worktree could not be unlocked', errorMessage(cause))
+    }
+  }
+
+  const wanted = (checkout: CheckoutSummary) => {
+    if (filter === 'current') return isCurrent(checkout)
+    if (filter === 'sessions') return sessionsFor(checkout).some(({ tab }) => tab.exitCode === null)
+    if (filter === 'changes') return checkout.changed + checkout.ahead + checkout.behind > 0
+    return true
+  }
+  const text = query.trim().toLowerCase()
+  const shown = (checkouts ?? []).filter(
+    (checkout) =>
+      wanted(checkout) &&
+      (!text ||
+        checkout.branch?.toLowerCase().includes(text) ||
+        baseName(checkout.path).toLowerCase().includes(text) ||
+        sessionsFor(checkout).some(({ tab }) => tab.agent?.sessionName?.toLowerCase().includes(text)) ||
+        pausedFor(checkout).some((saved) => saved.sessionName?.toLowerCase().includes(text))),
+  )
+
+  return (
+    <div className="og-agents" data-testid="agents-view">
+      <div className="og-agents__header">
+        <span className="og-agents__title">Worktrees</span>
+        {checkouts && (
+          <span className="og-agents__count" data-testid="agent-card-count">
+            {shown.length === checkouts.length ? checkouts.length : `${shown.length}/${checkouts.length}`}
+          </span>
+        )}
+        <span className="og-agents__spacer" />
+        <IconButton
+          icon={Plug}
+          label="Agent plugins"
+          tip="Agent plugins: let agents tell opengit what they are doing"
+          size="sm"
+          className={cx(plugins && 'og-btn--on')}
+          aria-expanded={plugins}
+          onClick={() => setPlugins(!plugins)}
+          data-testid="agent-plugins"
+        />
+        <IconButton
+          icon={MessageSquare}
+          label="Agent chat"
+          tip="Open agent chat for this checkout"
+          size="sm"
+          active={chatOpen}
+          onClick={() => store.getState().toggleChat()}
+          data-testid="open-agent-chat"
+        />
+        <IconButton
+          icon={Search}
+          label="Search worktrees"
+          size="sm"
+          className={cx(searching && 'og-btn--on')}
+          onClick={() => {
+            if (searching) setQuery('')
+            setSearching(!searching)
+          }}
+          data-testid="agents-search"
+        />
+        <IconButton
+          icon={ListFilter}
+          label="Filter worktrees"
+          tip={FILTERS.find(([value]) => value === filter)?.[1]}
+          size="sm"
+          className={cx(filter !== 'all' && 'og-btn--on')}
+          onClick={(event) => {
+            const rect = event.currentTarget.getBoundingClientRect()
+            openMenuAt(
+              rect.left,
+              rect.bottom + 2,
+              FILTERS.map(([value, label]) => ({ label, checked: filter === value, onSelect: () => setFilter(value) })),
+            )
+          }}
+          data-testid="agents-filter"
+        />
+      </div>
+      {plugins && <AgentPluginsPopover onClose={() => setPlugins(false)} />}
+      {searching && (
+        <div className="og-agents__search">
+          <input
+            className="og-input"
+            autoFocus
+            placeholder="Filter worktrees…"
+            aria-label="Worktree name"
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === 'Escape') {
+                setQuery('')
+                setSearching(false)
+              }
+            }}
+          />
+          {query && <IconButton icon={X} label="Clear" size="sm" onClick={() => setQuery('')} />}
+        </div>
+      )}
+      <div className="og-agents__start">
+        <Button className="og-agents__start-button" icon={Plus} onClick={() => void startAgentSession(store)} data-testid="start-agent-session">
+          <span className="og-truncate">{starter ? `Start ${starter.name}` : 'Start an Agent Session'}</span>
+        </Button>
+        <IconButton
+          icon={Zap}
+          label="Quick start"
+          tip={starter ? `Start ${starter.name} at once, in a new worktree off the branch checked out` : 'Start an agent at once, in a new worktree'}
+          className="og-agents__quick"
+          onClick={() => void quickAgentSession(store)}
+          data-testid="quick-agent-session"
+        />
+      </div>
+      <div className="og-agents__cards">
+        {error && <div className="og-side__note">{error}</div>}
+        {!error && !checkouts && <div className="og-side__note">Looking at the worktrees…</div>}
+        {checkouts && shown.length === 0 && <div className="og-side__note">No worktree matches.</div>}
+        {shown.map((checkout) => (
+          <WorktreeCard
+            key={checkout.path}
+            checkout={checkout}
+            sessions={sessionsFor(checkout)}
+            paused={pausedFor(checkout)}
+            selected={isSelected(checkout)}
+            isCurrent={isCurrent(checkout)}
+            agents={agents}
+            onSelect={() => select(checkout)}
+            onSelectSession={showSession}
+            onRenameSession={(session) => {
+              const holderStore = useApp.getState().repoStores[session.repoPath]
+              if (holderStore) void renameAgentSession(holderStore, session.tab.id)
+            }}
+            onCloseSession={(session) => {
+              const holderStore = useApp.getState().repoStores[session.repoPath]
+              if (holderStore) closeTerminal(holderStore, session.tab.id)
+            }}
+            onResume={(saved) => void resumeAgentSession(store, saved)}
+            onRenamePaused={(saved) => void renameSavedAgentSession(saved)}
+            onDismissPaused={(saved) => useApp.getState().dismissSavedAgentSession(saved.id)}
+            onStart={(agent) => void startAgentIn(store, targetPathOf(checkout), agent)}
+            onOpen={() => void useApp.getState().openRepo(checkout.path)}
+            onOpenTerminal={() => openInTerminal(targetPathOf(checkout))}
+            onAddToChat={() =>
+              addWorktreeToChat(store, {
+                path: targetPathOf(checkout),
+                name: checkout.name,
+                ...(checkout.branch ? { branch: checkout.branch } : {}),
+                sha: checkout.sha,
+                isMain: checkout.isMain,
+              })
+            }
+            onRemove={(also) => void remove(checkout, also)}
+            onLock={(locked) => void lock(checkout, locked)}
+          />
+        ))}
+      </div>
+    </div>
+  )
+}

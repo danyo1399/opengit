@@ -1,0 +1,498 @@
+import { execFileSync } from 'node:child_process'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { describe, expect, it } from 'vitest'
+import {
+  appleScriptString,
+  buildPosixLaunchScript,
+  buildWindowsLaunchScript,
+  listEditors,
+  listTerminals,
+  resolveEditorLaunch,
+  resolveTerminalLaunch,
+  winBatchCommandLine,
+  type ToolingEnv,
+} from '../src/main/tooling'
+import { renderCustomTerminalArgs, splitCommandArgs } from '../src/shared/terminals'
+
+function fakeEnv(
+  platform: NodeJS.Platform,
+  options: {
+    env?: NodeJS.ProcessEnv
+    homeDir?: string
+    searchPath?: string
+    files?: readonly string[]
+    executables?: readonly string[]
+    dirs?: readonly string[]
+    dirEntries?: Record<string, string[]>
+  } = {},
+): ToolingEnv {
+  const files = new Set(options.files ?? [])
+  const executables = new Set(options.executables ?? [])
+  const dirs = new Set(options.dirs ?? [])
+  const dirEntries = options.dirEntries ?? {}
+  return {
+    platform,
+    env: options.env ?? {},
+    homeDir: options.homeDir ?? (platform === 'win32' ? 'C:\\Users\\ada' : '/home/ada'),
+    searchPath: async () => options.searchPath ?? '',
+    isFile: async (p) => files.has(p) || executables.has(p),
+    isExecutable: async (p) => executables.has(p),
+    exists: async (p) => files.has(p) || executables.has(p) || dirs.has(p),
+    readDir: async (p) => dirEntries[p] ?? [],
+  }
+}
+
+describe('tooling IDE detection and launching', () => {
+  describe('macOS (darwin)', () => {
+    it('prefers a CLI binary on PATH when present', async () => {
+      const env = fakeEnv('darwin', {
+        homeDir: '/Users/ada',
+        searchPath: '/opt/homebrew/bin:/usr/local/bin',
+        executables: ['/opt/homebrew/bin/code'],
+        dirs: ['/Applications/Visual Studio Code.app'],
+      })
+      expect(await resolveEditorLaunch('vscode', '/repo/demo', undefined, undefined, env)).toEqual({
+        command: '/opt/homebrew/bin/code',
+        args: ['/repo/demo'],
+      })
+    })
+
+    it('detects macOS .app bundles and uses bundled CLI when available', async () => {
+      const env = fakeEnv('darwin', {
+        homeDir: '/Users/ada',
+        dirs: ['/Applications/Visual Studio Code.app', '/Users/ada/Applications/Cursor.app'],
+        executables: [
+          '/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code',
+          '/Users/ada/Applications/Cursor.app/Contents/Resources/app/bin/cursor',
+        ],
+      })
+      expect(await resolveEditorLaunch('vscode', '/repo/demo', undefined, undefined, env)).toEqual({
+        command: '/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code',
+        args: ['/repo/demo'],
+      })
+      expect(await resolveEditorLaunch('cursor', '/repo/demo', 'src/index.ts', 12, env)).toEqual({
+        command: '/Users/ada/Applications/Cursor.app/Contents/Resources/app/bin/cursor',
+        args: ['-g', '/repo/demo/src/index.ts:12:1'],
+      })
+    })
+
+    it('falls back to `open -a` for .app bundles without bundled CLI (Xcode, Android Studio, JetBrains Toolbox)', async () => {
+      const env = fakeEnv('darwin', {
+        homeDir: '/Users/ada',
+        dirs: [
+          '/Applications/Xcode.app',
+          '/Applications/Android Studio.app',
+          '/Users/ada/Applications/JetBrains Toolbox/WebStorm.app',
+        ],
+      })
+      expect(await resolveEditorLaunch('xcode', '/repo/ios', undefined, undefined, env)).toEqual({
+        command: 'open',
+        args: ['-a', '/Applications/Xcode.app', '/repo/ios'],
+      })
+      expect(await resolveEditorLaunch('android-studio', '/repo/app', undefined, undefined, env)).toEqual({
+        command: 'open',
+        args: ['-a', '/Applications/Android Studio.app', '/repo/app'],
+      })
+      expect(await resolveEditorLaunch('webstorm', '/repo/web', undefined, undefined, env)).toEqual({
+        command: 'open',
+        args: ['-a', '/Users/ada/Applications/JetBrains Toolbox/WebStorm.app', '/repo/web'],
+      })
+    })
+
+    it('does not falsely detect Xcode from `/usr/bin/xed` alone and filters out Windows-only IDEs', async () => {
+      const env = fakeEnv('darwin', {
+        searchPath: '/usr/bin:/bin',
+        executables: ['/usr/bin/xed'],
+      })
+      const editors = await listEditors(env)
+      expect(editors.find((e) => e.id === 'xcode')?.available).toBe(false)
+      expect(editors.find((e) => e.id === 'visual-studio')).toBeUndefined()
+    })
+  })
+
+  describe('Windows (win32)', () => {
+    it('detects .cmd/.bat/.exe commands on PATH and formats batch command lines safely', async () => {
+      const env = fakeEnv('win32', {
+        env: { LOCALAPPDATA: 'C:\\Users\\ada\\AppData\\Local', ProgramFiles: 'C:\\Program Files' },
+        searchPath: 'C:\\Windows\\System32;C:\\Users\\ada\\AppData\\Local\\Programs\\Microsoft VS Code\\bin',
+        files: ['C:\\Users\\ada\\AppData\\Local\\Programs\\Microsoft VS Code\\bin\\code.cmd'],
+      })
+      const launch = await resolveEditorLaunch('vscode', 'C:\\work\\my repo', undefined, undefined, env)
+      expect(launch).toEqual({
+        command: 'C:\\Users\\ada\\AppData\\Local\\Programs\\Microsoft VS Code\\bin\\code.cmd',
+        args: ['C:\\work\\my repo'],
+      })
+      expect(winBatchCommandLine('C:\\Program Files\\Microsoft VS Code\\bin\\code.cmd', ['C:\\work\\my repo'])).toBe(
+        '""C:\\Program Files\\Microsoft VS Code\\bin\\code.cmd" "C:\\work\\my repo""',
+      )
+    })
+
+    it('detects standard Windows install paths, newest versioned JetBrains installs, and Visual Studio', async () => {
+      const env = fakeEnv('win32', {
+        env: {
+          LOCALAPPDATA: 'C:\\Users\\ada\\AppData\\Local',
+          ProgramFiles: 'C:\\Program Files',
+          'ProgramFiles(x86)': 'C:\\Program Files (x86)',
+        },
+        files: [
+          'C:\\Users\\ada\\AppData\\Local\\Programs\\cursor\\resources\\app\\bin\\cursor.cmd',
+          'C:\\Users\\ada\\AppData\\Local\\Programs\\WebStorm\\bin\\webstorm64.exe',
+          'C:\\Program Files\\JetBrains\\IntelliJ IDEA 2024.1\\bin\\idea64.exe',
+          'C:\\Program Files\\JetBrains\\IntelliJ IDEA 2025.2\\bin\\idea64.exe',
+          'C:\\Program Files\\Microsoft Visual Studio\\2022\\Community\\Common7\\IDE\\devenv.exe',
+        ],
+        dirEntries: {
+          'C:\\Program Files\\JetBrains': ['IntelliJ IDEA 2024.1', 'IntelliJ IDEA 2025.2'],
+        },
+      })
+      expect(await resolveEditorLaunch('cursor', 'C:\\repo', undefined, undefined, env)).toEqual({
+        command: 'C:\\Users\\ada\\AppData\\Local\\Programs\\cursor\\resources\\app\\bin\\cursor.cmd',
+        args: ['C:\\repo'],
+      })
+      expect(await resolveEditorLaunch('webstorm', 'C:\\repo', 'src\\app.ts', 7, env)).toEqual({
+        command: 'C:\\Users\\ada\\AppData\\Local\\Programs\\WebStorm\\bin\\webstorm64.exe',
+        args: ['--line', '7', 'C:\\repo\\src\\app.ts'],
+      })
+      expect(await resolveEditorLaunch('idea', 'C:\\repo', undefined, undefined, env)).toEqual({
+        command: 'C:\\Program Files\\JetBrains\\IntelliJ IDEA 2025.2\\bin\\idea64.exe',
+        args: ['C:\\repo'],
+      })
+      expect(await resolveEditorLaunch('visual-studio', 'C:\\repo', undefined, undefined, env)).toEqual({
+        command: 'C:\\Program Files\\Microsoft Visual Studio\\2022\\Community\\Common7\\IDE\\devenv.exe',
+        args: ['C:\\repo'],
+      })
+
+      const editors = await listEditors(env)
+      expect(editors.find((e) => e.id === 'visual-studio')?.available).toBe(true)
+      expect(editors.find((e) => e.id === 'xcode')).toBeUndefined()
+    })
+  })
+
+  describe('Linux', () => {
+    it('detects PATH executables, /opt and /usr/share binaries, and Flatpak apps', async () => {
+      const env = fakeEnv('linux', {
+        homeDir: '/home/ada',
+        searchPath: '/usr/bin:/home/ada/.local/bin',
+        executables: [
+          '/usr/bin/flatpak',
+          '/home/ada/.local/bin/zeditor',
+          '/opt/cursor/cursor',
+        ],
+        dirs: ['/var/lib/flatpak/app/com.visualstudio.code'],
+      })
+      expect(await resolveEditorLaunch('zed', '/home/ada/repo', 'main.rs', 42, env)).toEqual({
+        command: '/home/ada/.local/bin/zeditor',
+        args: ['/home/ada/repo/main.rs:42'],
+      })
+      expect(await resolveEditorLaunch('cursor', '/home/ada/repo', undefined, undefined, env)).toEqual({
+        command: '/opt/cursor/cursor',
+        args: ['/home/ada/repo'],
+      })
+      expect(await resolveEditorLaunch('vscode', '/home/ada/repo', undefined, undefined, env)).toEqual({
+        command: '/usr/bin/flatpak',
+        args: ['run', 'com.visualstudio.code', '/home/ada/repo'],
+      })
+
+      const editors = await listEditors(env)
+      expect(editors.find((e) => e.id === 'xcode')).toBeUndefined()
+      expect(editors.find((e) => e.id === 'visual-studio')).toBeUndefined()
+    })
+
+    it('ignores Flatpak directories when the flatpak binary is missing', async () => {
+      const env = fakeEnv('linux', {
+        homeDir: '/home/ada',
+        dirs: ['/home/ada/.local/share/flatpak/app/com.visualstudio.code'],
+      })
+      expect(await resolveEditorLaunch('vscode', '/home/ada/repo', undefined, undefined, env)).toBeNull()
+    })
+  })
+})
+
+describe('tooling terminal detection and launching', () => {
+  describe('macOS (darwin)', () => {
+    it('detects macOS terminals including Kitty, iTerm2, Ghostty, Warp, Alacritty, WezTerm, Rio, and Tabby', async () => {
+      const env = fakeEnv('darwin', {
+        homeDir: '/Users/ada',
+        searchPath: '/opt/homebrew/bin',
+        executables: ['/opt/homebrew/bin/kitty'],
+        dirs: [
+          '/System/Applications/Utilities/Terminal.app',
+          '/Applications/iTerm.app',
+          '/Applications/Ghostty.app',
+          '/Applications/Warp.app',
+          '/Users/ada/Applications/Alacritty.app',
+        ],
+      })
+      const terminals = await listTerminals(env)
+      const byId = Object.fromEntries(terminals.map((t) => [t.id, t.available]))
+      expect(byId['']).toBe(true)
+      expect(byId['terminal']).toBe(true)
+      expect(byId['iterm']).toBe(true)
+      expect(byId['kitty']).toBe(true)
+      expect(byId['ghostty']).toBe(true)
+      expect(byId['warp']).toBe(true)
+      expect(byId['alacritty']).toBe(true)
+      expect(byId['wezterm']).toBe(false)
+      expect(byId['wt']).toBeUndefined()
+    })
+
+    it('resolves plain and command launches for macOS terminals', async () => {
+      const env = fakeEnv('darwin', {
+        homeDir: '/Users/ada',
+        searchPath: '/opt/homebrew/bin',
+        executables: [
+          '/opt/homebrew/bin/kitty',
+          '/Applications/WezTerm.app/Contents/MacOS/wezterm',
+        ],
+        dirs: [
+          '/System/Applications/Utilities/Terminal.app',
+          '/Applications/iTerm.app',
+          '/Applications/Ghostty.app',
+          '/Applications/Warp.app',
+          '/Applications/Alacritty.app',
+          '/Applications/WezTerm.app',
+          '/Applications/Rio.app',
+        ],
+      })
+
+      expect(await resolveTerminalLaunch('terminal', '/repo/my app', undefined, env)).toEqual({
+        command: 'open',
+        args: ['-a', '/System/Applications/Utilities/Terminal.app/'.slice(0, -1), '/repo/my app'],
+      })
+      const termCmd = await resolveTerminalLaunch('terminal', '/repo/my app', { command: 'claude', scriptPath: '/tmp/s.sh' }, env)
+      expect(termCmd?.command).toBe('osascript')
+      expect(termCmd?.args[1]).toContain('tell application "Terminal"')
+      expect(termCmd?.args[1]).toContain('sh ')
+      expect(termCmd?.args[1]).toContain('/tmp/s.sh')
+
+      const itermPlain = await resolveTerminalLaunch('iterm', '/repo/demo', undefined, env)
+      expect(itermPlain?.command).toBe('osascript')
+      expect(itermPlain?.args[1]).toContain('tell application "iTerm"')
+      expect(itermPlain?.args[1]).toContain('tell current session of current window')
+
+      const itermCmd = await resolveTerminalLaunch('iterm', '/repo/demo', { command: 'claude', scriptPath: '/tmp/s.sh' }, env)
+      expect(itermCmd?.command).toBe('osascript')
+      expect(itermCmd?.args[1]).toContain('; sh ')
+
+      expect(await resolveTerminalLaunch('kitty', '/repo/demo', undefined, env)).toEqual({
+        command: '/opt/homebrew/bin/kitty',
+        args: ['--directory', '/repo/demo'],
+      })
+      expect(await resolveTerminalLaunch('kitty', '/repo/demo', { command: 'claude', scriptPath: '/tmp/s.sh' }, env)).toEqual({
+        command: '/opt/homebrew/bin/kitty',
+        args: ['--directory', '/repo/demo', '/tmp/s.sh'],
+      })
+
+      expect(await resolveTerminalLaunch('ghostty', '/repo/demo', undefined, env)).toEqual({
+        command: 'open',
+        args: ['-a', '/Applications/Ghostty.app', '/repo/demo'],
+      })
+      expect(await resolveTerminalLaunch('ghostty', '/repo/demo', { command: 'claude', scriptPath: '/tmp/s.sh' }, env)).toEqual({
+        command: 'open',
+        args: ['-na', '/Applications/Ghostty.app', '--args', '--working-directory=/repo/demo', '-e', '/tmp/s.sh'],
+      })
+
+      expect(await resolveTerminalLaunch('warp', '/repo/demo', undefined, env)).toEqual({
+        command: 'open',
+        args: ['-a', '/Applications/Warp.app', '/repo/demo'],
+      })
+      expect(await resolveTerminalLaunch('warp', '/repo/demo', { command: 'claude', scriptPath: '/tmp/s.sh', warpLaunchName: 'opengit-1' }, env)).toEqual({
+        command: 'open',
+        args: ['warp://launch/opengit-1'],
+      })
+
+      expect(await resolveTerminalLaunch('wezterm', '/repo/demo', { command: 'claude', scriptPath: '/tmp/s.sh' }, env)).toEqual({
+        command: '/Applications/WezTerm.app/Contents/MacOS/wezterm',
+        args: ['start', '--cwd', '/repo/demo', '--', '/tmp/s.sh'],
+      })
+
+      expect(await resolveTerminalLaunch('rio', '/repo/demo', { command: 'claude', scriptPath: '/tmp/s.sh' }, env)).toEqual({
+        command: 'open',
+        args: ['-na', '/Applications/Rio.app', '--args', '--working-dir', '/repo/demo', '-e', '/tmp/s.sh'],
+      })
+    })
+  })
+
+  describe('Windows (win32)', () => {
+    it('prefers Windows Terminal as system default and detects PowerShell, cmd, Git Bash, Alacritty, and WezTerm', async () => {
+      const env = fakeEnv('win32', {
+        env: {
+          LOCALAPPDATA: 'C:\\Users\\ada\\AppData\\Local',
+          ProgramFiles: 'C:\\Program Files',
+        },
+        searchPath: 'C:\\Windows\\System32;C:\\Program Files\\PowerShell\\7',
+        files: [
+          'C:\\Users\\ada\\AppData\\Local\\Microsoft\\WindowsApps\\wt.exe',
+          'C:\\Program Files\\PowerShell\\7\\pwsh.exe',
+          'C:\\Program Files\\Git\\git-bash.exe',
+          'C:\\Program Files\\Alacritty\\alacritty.exe',
+        ],
+      })
+      const terminals = await listTerminals(env)
+      const byId = Object.fromEntries(terminals.map((t) => [t.id, t.available]))
+      expect(byId['wt']).toBe(true)
+      expect(byId['powershell']).toBe(true)
+      expect(byId['cmd']).toBe(true)
+      expect(byId['git-bash']).toBe(true)
+      expect(byId['alacritty']).toBe(true)
+      expect(byId['kitty']).toBeUndefined()
+
+      expect(await resolveTerminalLaunch('', 'C:\\work\\repo', undefined, env)).toEqual({
+        command: 'C:\\Users\\ada\\AppData\\Local\\Microsoft\\WindowsApps\\wt.exe',
+        args: ['-d', 'C:\\work\\repo'],
+      })
+      expect(
+        await resolveTerminalLaunch('wt', 'C:\\work\\repo', { command: 'claude', scriptPath: 'C:\\tmp\\s.ps1' }, env),
+      ).toEqual({
+        command: 'C:\\Users\\ada\\AppData\\Local\\Microsoft\\WindowsApps\\wt.exe',
+        args: ['-d', 'C:\\work\\repo', 'C:\\Program Files\\PowerShell\\7\\pwsh.exe', '-NoExit', '-ExecutionPolicy', 'Bypass', '-File', 'C:\\tmp\\s.ps1'],
+      })
+      expect(
+        await resolveTerminalLaunch('git-bash', 'C:\\work\\repo', { command: 'claude', scriptPath: 'C:\\tmp\\s.sh' }, env),
+      ).toEqual({
+        command: 'C:\\Program Files\\Git\\git-bash.exe',
+        args: ['--cd=C:\\work\\repo', '-c', "sh 'C:/tmp/s.sh'; exec bash"],
+      })
+    })
+  })
+
+  describe('Linux', () => {
+    it('respects $TERMINAL for system default and detects modern Linux terminals', async () => {
+      const env = fakeEnv('linux', {
+        homeDir: '/home/ada',
+        env: { TERMINAL: 'konsole' },
+        searchPath: '/usr/bin:/home/ada/.local/bin',
+        executables: [
+          '/usr/bin/gnome-terminal',
+          '/usr/bin/konsole',
+          '/usr/bin/kgx',
+          '/usr/bin/ptyxis',
+          '/usr/bin/xfce4-terminal',
+          '/usr/bin/foot',
+          '/home/ada/.local/kitty.app/bin/kitty',
+        ],
+      })
+      expect(await resolveTerminalLaunch('', '/home/ada/repo', undefined, env)).toEqual({
+        command: '/usr/bin/konsole',
+        args: ['--workdir', '/home/ada/repo'],
+      })
+      expect(await resolveTerminalLaunch('kitty', '/home/ada/repo', { command: 'claude', scriptPath: '/tmp/s.sh' }, env)).toEqual({
+        command: '/home/ada/.local/kitty.app/bin/kitty',
+        args: ['--directory', '/home/ada/repo', '/tmp/s.sh'],
+      })
+      expect(await resolveTerminalLaunch('kgx', '/home/ada/repo', { command: 'claude', scriptPath: '/tmp/s.sh' }, env)).toEqual({
+        command: '/usr/bin/kgx',
+        args: ['--working-directory', '/home/ada/repo', '--', '/tmp/s.sh'],
+      })
+      expect(await resolveTerminalLaunch('ptyxis', '/home/ada/repo', undefined, env)).toEqual({
+        command: '/usr/bin/ptyxis',
+        args: ['--new-window', '--working-directory', '/home/ada/repo'],
+      })
+      expect(await resolveTerminalLaunch('xfce4-terminal', '/home/ada/repo', { command: 'claude', scriptPath: '/tmp/s.sh' }, env)).toEqual({
+        command: '/usr/bin/xfce4-terminal',
+        args: ['--working-directory', '/home/ada/repo', '-x', '/tmp/s.sh'],
+      })
+      expect(await resolveTerminalLaunch('foot', '/home/ada/repo', { command: 'claude', scriptPath: '/tmp/s.sh' }, env)).toEqual({
+        command: '/usr/bin/foot',
+        args: ['--working-directory', '/home/ada/repo', '/tmp/s.sh'],
+      })
+    })
+  })
+
+  describe('Custom terminal and launcher scripts', () => {
+    it('splits args safely and preserves spaces inside substituted {cwd} and {command}', () => {
+      expect(splitCommandArgs(`--title "My Terminal" --flag 'a b' plain\\ arg`)).toEqual([
+        '--title',
+        'My Terminal',
+        '--flag',
+        'a b',
+        'plain arg',
+      ])
+      expect(
+        renderCustomTerminalArgs('--working-directory {cwd} -e {command}', {
+          cwd: '/Users/ada/my project',
+          command: '/tmp/run script.sh',
+        }),
+      ).toEqual(['--working-directory', '/Users/ada/my project', '-e', '/tmp/run script.sh'])
+    })
+
+    it('resolves custom terminal executables and macOS .app bundles', async () => {
+      const macEnv = fakeEnv('darwin', {
+        homeDir: '/Users/ada',
+        searchPath: '/usr/local/bin',
+        executables: ['/usr/local/bin/my-term'],
+        dirs: ['/Applications/CustomTerm.app'],
+      })
+
+      expect(
+        await resolveTerminalLaunch(
+          'custom',
+          '/repo/my app',
+          { customTerminal: { command: 'my-term', args: '--dir={cwd}', commandArgs: '' } },
+          macEnv,
+        ),
+      ).toEqual({
+        command: '/usr/local/bin/my-term',
+        args: ['--dir=/repo/my app'],
+      })
+
+      expect(
+        await resolveTerminalLaunch(
+          'custom',
+          '/repo/my app',
+          {
+            command: 'claude',
+            scriptPath: '/tmp/s.sh',
+            customTerminal: { command: 'CustomTerm.app', args: '', commandArgs: '--cwd {cwd} --run {command}' },
+          },
+          macEnv,
+        ),
+      ).toEqual({
+        command: 'open',
+        args: ['-na', '/Applications/CustomTerm.app', '--args', '--cwd', '/repo/my app', '--run', '/tmp/s.sh'],
+      })
+    })
+
+    it('escapes AppleScript strings and executes generated POSIX launch scripts with cleanup', () => {
+      expect(appleScriptString('a\\b "c"')).toBe('"a\\\\b \\"c\\""')
+
+      const dir = mkdtempSync(join(tmpdir(), 'opengit-launch-test-'))
+      try {
+        const workdir = join(dir, 'repo with spaces')
+        const outFile = join(dir, 'out.txt')
+        const extraCleanup = join(dir, 'extra.yaml')
+        const scriptPath = join(dir, 'launch.sh')
+        execFileSync('mkdir', ['-p', workdir])
+        execFileSync('touch', [extraCleanup])
+
+        const script = buildPosixLaunchScript({
+          cwd: workdir,
+          command: `printf '%s|%s' "$PWD" "$OPENGIT_TEST_VAR" > '${outFile}'`,
+          env: { OPENGIT_TEST_VAR: "it's ok" },
+          keepOpen: false,
+          cleanupPaths: [extraCleanup],
+        })
+        execFileSync('sh', ['-c', `cat > '${scriptPath}' && chmod 755 '${scriptPath}'`], { input: script })
+        execFileSync('sh', [scriptPath])
+
+        expect(readFileSync(outFile, 'utf8')).toBe(`${workdir}|it's ok`)
+        expect(() => readFileSync(scriptPath)).toThrow()
+        expect(() => readFileSync(extraCleanup)).toThrow()
+
+        const ps = buildWindowsLaunchScript({
+          cwd: "C:\\work\\ada's repo",
+          command: 'claude',
+          env: { MY_VAR: "hello 'world'" },
+          cleanupPaths: ['C:\\temp\\warp.yaml'],
+        })
+        expect(ps).toContain("Set-Location -LiteralPath 'C:\\work\\ada''s repo'")
+        expect(ps).toContain("$env:MY_VAR = 'hello ''world'''")
+        expect(ps).toContain("Remove-Item -LiteralPath 'C:\\temp\\warp.yaml'")
+      } finally {
+        rmSync(dir, { recursive: true, force: true })
+      }
+    })
+  })
+})

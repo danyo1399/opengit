@@ -1,0 +1,183 @@
+/* A Markdown file shown rendered, in the file view. */
+
+.og-markdown {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 12px 32px 40px;
+  background: var(--bg-graph);
+  color: var(--text);
+  font-size: var(--font-size);
+  line-height: 1.6;
+  word-wrap: break-word;
+  user-select: text;
+  cursor: auto;
+}
+
+/* Keep prose within a line length that reads well, however wide the view. */
+.og-markdown > * {
+  max-width: 860px;
+  margin-left: auto;
+  margin-right: auto;
+}
+
+.og-markdown > :first-child {
+  margin-top: 0;
+}
+
+.og-markdown h1,
+.og-markdown h2,
+.og-markdown h3,
+.og-markdown h4,
+.og-markdown h5,
+.og-markdown h6 {
+  margin: 1.5em 0 0.6em;
+  color: var(--text-strong);
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.og-markdown h1 {
+  font-size: 1.8em;
+  padding-bottom: 0.3em;
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.og-markdown h2 {
+  font-size: 1.4em;
+  padding-bottom: 0.3em;
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.og-markdown h3 {
+  font-size: 1.17em;
+}
+
+.og-markdown p,
+.og-markdown ul,
+.og-markdown ol,
+.og-markdown blockquote,
+.og-markdown pre,
+.og-markdown table {
+  margin: 0 0 1em;
+}
+
+.og-markdown ul,
+.og-markdown ol {
+  padding-left: 2em;
+}
+
+.og-markdown li + li {
+  margin-top: 0.25em;
+}
+
+.og-markdown li > ul,
+.og-markdown li > ol {
+  margin-bottom: 0;
+}
+
+/* A task list's boxes are for reading only: the file is what says what is done. */
+.og-markdown li:has(> input[type='checkbox']) {
+  list-style: none;
+  margin-left: -1.4em;
+}
+
+.og-markdown input[type='checkbox'] {
+  margin-right: 0.5em;
+  accent-color: var(--accent);
+}
+
+.og-markdown a {
+  color: var(--accent);
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.og-markdown a:hover {
+  text-decoration: underline;
+}
+
+.og-markdown blockquote {
+  padding: 0 1em;
+  border-left: 4px solid var(--border);
+  color: var(--text-muted);
+}
+
+.og-markdown hr {
+  margin: 1.5em 0;
+  border: 0;
+  border-top: 1px solid var(--border-soft);
+}
+
+.og-markdown__inline {
+  padding: 0.15em 0.4em;
+  border-radius: 4px;
+  background: var(--bg-input);
+  font-family: var(--font-mono);
+  font-size: 0.9em;
+}
+
+.og-markdown pre {
+  padding: 12px 14px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-md, 6px);
+  background: var(--bg-input);
+  overflow: auto;
+  font-family: var(--font-mono);
+  font-size: var(--font-size-mono);
+  line-height: 1.55;
+}
+
+.og-markdown pre .og-markdown__code {
+  font: inherit;
+  background: none;
+  padding: 0;
+}
+
+.og-markdown__code-line {
+  display: block;
+  min-height: 1.55em;
+  white-space: pre;
+}
+
+.og-markdown table {
+  border-collapse: collapse;
+  display: block;
+  overflow-x: auto;
+  font-size: var(--font-size-sm);
+}
+
+.og-markdown th,
+.og-markdown td {
+  padding: 6px 13px;
+  border: 1px solid var(--border-soft);
+}
+
+.og-markdown th {
+  background: var(--bg-input);
+  color: var(--text-strong);
+  font-weight: 600;
+}
+
+.og-markdown__image {
+  display: block;
+  max-width: 100%;
+  margin: 0 auto 1em;
+  border-radius: 4px;
+}
+
+.og-markdown__image--loading,
+.og-markdown__image--missing {
+  display: inline-block;
+  padding: 2px 10px;
+  margin-bottom: 1em;
+  border: 1px dashed var(--border);
+  border-radius: 4px;
+  color: var(--text-muted);
+  font-size: var(--font-size-sm);
+}
+
+/* The choice between the rendered file and its text. */
+.og-fileview__markdown {
+  margin-right: 4px;
+}

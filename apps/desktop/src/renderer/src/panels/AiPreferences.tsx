@@ -1,0 +1,647 @@
+/**
+ * AI providers and models configuration in Preferences › AI.
+ *
+ * Manages built-in catalog providers (API key + optional overrides) and custom
+ * endpoints (OpenAI-compatible, OpenAI Responses, Anthropic Messages) used by
+ * both Agent chat and Git AI utilities (commit messages, explanations, PRs,
+ * merge conflict resolution).
+ */
+import { useEffect, useMemo, useState } from 'react'
+import { ChevronRight, Plus, Trash2 } from 'lucide-react'
+import type { AgentModelInfo } from '@shared/agentChat'
+import { isProviderUsable, modelRefKey, parseModelRefKey, slugifyProviderId } from '@shared/settings'
+import type { AiApiProtocol, AiCatalogProvider, AiCustomModel, AiModelRef, AiProviderConfig } from '@shared/types'
+import { api, errorMessage } from '@renderer/api/client'
+import { useApp } from '@renderer/state/appStore'
+import { Button, IconButton } from '@renderer/ui/Button'
+import { Checkbox, Select, TextArea, TextField, Toggle } from '@renderer/ui/Field'
+import { EmptyState } from '@renderer/ui/Misc'
+import { confirm } from '@renderer/ui/confirm'
+import { prompt } from '@renderer/ui/prompt'
+import { cx } from '@renderer/util/cx'
+
+const PROTOCOL_OPTIONS: { value: AiApiProtocol; label: string; placeholderUrl: string; placeholderModel: string }[] = [
+  { value: 'openai-completions', label: 'OpenAI-compatible', placeholderUrl: 'http://localhost:11434/v1', placeholderModel: 'llama3.1' },
+  { value: 'openai-responses', label: 'OpenAI Responses', placeholderUrl: 'https://api.openai.com/v1', placeholderModel: 'gpt-5' },
+  { value: 'anthropic-messages', label: 'Anthropic', placeholderUrl: 'https://api.anthropic.com', placeholderModel: 'claude-sonnet-4-5' },
+]
+
+function protocolLabel(api: AiApiProtocol | undefined): string {
+  return PROTOCOL_OPTIONS.find((item) => item.value === api)?.label ?? 'OpenAI-compatible'
+}
+
+function formatHeadersText(headers: Record<string, string> | undefined): string {
+  if (!headers) return ''
+  return Object.entries(headers)
+    .map(([key, value]) => `${key}: ${value}`)
+    .join('\n')
+}
+
+function parseHeadersText(text: string): Record<string, string> | undefined {
+  const entries: [string, string][] = []
+  for (const rawLine of text.split('\n')) {
+    const line = rawLine.trim()
+    if (!line) continue
+    const colon = line.indexOf(':')
+    if (colon <= 0) continue
+    const key = line.slice(0, colon).trim()
+    const value = line.slice(colon + 1).trim()
+    if (key) entries.push([key, value])
+  }
+  return entries.length > 0 ? Object.fromEntries(entries) : undefined
+}
+
+function ModelPicker({
+  label,
+  value,
+  models,
+  allowInherit,
+  inheritLabel,
+  onChange,
+  testId,
+}: {
+  label: string
+  value: string
+  models: AgentModelInfo[]
+  allowInherit?: boolean
+  inheritLabel?: string
+  onChange: (ref: AiModelRef | null) => void
+  testId?: string
+}) {
+  const groups = useMemo(() => {
+    const map = new Map<string, { label: string; models: AgentModelInfo[] }>()
+    for (const model of models) {
+      const group = map.get(model.provider) ?? { label: model.providerName || model.provider, models: [] }
+      group.models.push(model)
+      map.set(model.provider, group)
+    }
+    return [...map.entries()]
+  }, [models])
+
+  return (
+    <select
+      className="og-select"
+      aria-label={label}
+      data-testid={testId}
+      value={value}
+      disabled={models.length === 0}
+      onChange={(event) => onChange(parseModelRefKey(event.target.value))}
+    >
+      {allowInherit && <option value="">{inheritLabel ?? 'Same as default'}</option>}
+      {!allowInherit && !value && <option value="">Automatic (first available)</option>}
+      {groups.map(([providerId, group]) => (
+        <optgroup key={providerId} label={group.label}>
+          {group.models.map((model) => (
+            <option key={modelRefKey(model)} value={modelRefKey(model)}>
+              {model.name}
+            </option>
+          ))}
+        </optgroup>
+      ))}
+    </select>
+  )
+}
+
+function CustomModelRow({
+  model,
+  canRemove,
+  onChange,
+  onRemove,
+}: {
+  model: AiCustomModel
+  canRemove: boolean
+  onChange: (next: AiCustomModel) => void
+  onRemove: () => void
+}) {
+  return (
+    <div className="og-ai-model" data-testid="ai-model-row">
+      <div className="og-ai-model__fields">
+        <TextField
+          mono
+          aria-label="Model"
+          placeholder="Model ID (e.g. llama3.1)"
+          value={model.id}
+          onChange={(event) => onChange({ ...model, id: event.target.value })}
+        />
+        <TextField
+          aria-label="Model display name"
+          placeholder="Display name (optional)"
+          value={model.name ?? ''}
+          onChange={(event) => onChange({ ...model, name: event.target.value || undefined })}
+        />
+        <TextField
+          type="number"
+          min={1024}
+          step={1024}
+          aria-label="Context window"
+          placeholder="Context window"
+          value={model.contextWindow ? String(model.contextWindow) : ''}
+          onChange={(event) => {
+            const parsed = Number(event.target.value)
+            onChange({ ...model, contextWindow: Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : undefined })
+          }}
+        />
+        <TextField
+          type="number"
+          min={256}
+          step={256}
+          aria-label="Max output tokens"
+          placeholder="Max tokens"
+          value={model.maxTokens ? String(model.maxTokens) : ''}
+          onChange={(event) => {
+            const parsed = Number(event.target.value)
+            onChange({ ...model, maxTokens: Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : undefined })
+          }}
+        />
+      </div>
+      <div className="og-ai-model__flags">
+        <Checkbox label="Images" checked={Boolean(model.images)} onChange={(images) => onChange({ ...model, images })} />
+        <Checkbox label="Reasoning" checked={Boolean(model.reasoning)} onChange={(reasoning) => onChange({ ...model, reasoning })} />
+        {canRemove && <IconButton className="og-ai-model__remove" icon={Trash2} label="Remove model" size="sm" onClick={onRemove} />}
+      </div>
+    </div>
+  )
+}
+
+function ProviderCard({
+  provider,
+  catalog,
+  expanded,
+  onToggleExpand,
+  onChange,
+  onRemove,
+  firstModel,
+}: {
+  provider: AiProviderConfig
+  catalog?: AiCatalogProvider
+  expanded: boolean
+  onToggleExpand: () => void
+  onChange: (next: AiProviderConfig) => void
+  onRemove: () => void
+  firstModel?: AiModelRef
+}) {
+  const [testing, setTesting] = useState(false)
+  const [testStatus, setTestStatus] = useState('')
+  const [headersDraft, setHeadersDraft] = useState(() => formatHeadersText(provider.headers))
+  useEffect(() => {
+    setHeadersDraft(formatHeadersText(provider.headers))
+  }, [provider.headers])
+
+  const usable = isProviderUsable(provider)
+  const protocolMeta = PROTOCOL_OPTIONS.find((item) => item.value === (provider.api ?? 'openai-completions')) ?? PROTOCOL_OPTIONS[0]
+  const builtinModelCount = catalog?.models.length ?? 0
+  const customCount = provider.models.filter((m) => m.id.trim().length > 0).length
+  const totalModels = provider.kind === 'builtin' ? builtinModelCount + customCount : customCount
+
+  const summary = !provider.enabled
+    ? 'Disabled'
+    : !usable
+      ? provider.kind === 'builtin'
+        ? 'API key required'
+        : !provider.baseUrl?.trim()
+          ? 'Base URL required'
+          : 'Add at least one model'
+      : `${totalModels} ${totalModels === 1 ? 'model' : 'models'}`
+
+  const testProvider = async () => {
+    if (!firstModel) return
+    setTesting(true)
+    setTestStatus('')
+    try {
+      const result = await api.ai.test(firstModel)
+      setTestStatus(result.ok ? result.message : result.message)
+    } catch (cause) {
+      setTestStatus(errorMessage(cause))
+    } finally {
+      setTesting(false)
+    }
+  }
+
+  const updateModel = (index: number, next: AiCustomModel) => {
+    const models = provider.models.map((item, i) => (i === index ? next : item))
+    onChange({ ...provider, models })
+  }
+
+  const removeModel = (index: number) => {
+    onChange({ ...provider, models: provider.models.filter((_, i) => i !== index) })
+  }
+
+  const addModel = () => {
+    onChange({ ...provider, models: [...provider.models, { id: '', images: true }] })
+  }
+
+  return (
+    <div className={cx('og-ai-card', !provider.enabled && 'og-ai-card--disabled')} data-testid={`ai-provider-${provider.id}`}>
+      <div className="og-ai-card__head">
+        <button type="button" className="og-ai-card__toggle" onClick={onToggleExpand} aria-expanded={expanded}>
+          <ChevronRight className={cx('og-ai-card__chevron', expanded && 'og-ai-card__chevron--open')} aria-hidden />
+          <span className="og-ai-card__name">{provider.name}</span>
+          <span className="og-badge">{provider.kind === 'builtin' ? 'Built-in' : protocolLabel(provider.api)}</span>
+          <span className={cx('og-ai-card__summary', !usable && provider.enabled && 'og-ai-card__summary--warn')}>{summary}</span>
+        </button>
+        <div className="og-ai-card__actions">
+          <Toggle checked={provider.enabled} onChange={(enabled) => onChange({ ...provider, enabled })} label={`Enable ${provider.name}`} />
+          <IconButton icon={Trash2} label={`Remove ${provider.name}`} size="sm" onClick={onRemove} data-testid={`ai-provider-remove-${provider.id}`} />
+        </div>
+      </div>
+      {expanded && (
+        <div className="og-ai-card__body">
+          {provider.kind === 'custom' && (
+            <>
+              <div className="og-pref__row">
+                <div className="og-pref__label">
+                  <div>Name</div>
+                </div>
+                <div className="og-pref__control">
+                  <TextField aria-label="Provider name" value={provider.name} onChange={(event) => onChange({ ...provider, name: event.target.value })} />
+                </div>
+              </div>
+              <div className="og-pref__row">
+                <div className="og-pref__label">
+                  <div>API protocol</div>
+                  <div className="og-hint">The wire format this endpoint speaks.</div>
+                </div>
+                <div className="og-pref__control">
+                  <Select
+                    aria-label="API protocol"
+                    value={provider.api ?? 'openai-completions'}
+                    onChange={(event) => onChange({ ...provider, api: event.target.value as AiApiProtocol })}
+                    options={PROTOCOL_OPTIONS.map((item) => ({ value: item.value, label: item.label }))}
+                  />
+                </div>
+              </div>
+            </>
+          )}
+
+          <div className="og-pref__row">
+            <div className="og-pref__label">
+              <div>Base URL</div>
+              <div className="og-hint">
+                {provider.kind === 'builtin'
+                  ? 'Optional. Leave empty to use the provider default.'
+                  : 'Endpoint base URL (e.g. http://localhost:11434/v1 for Ollama).'}
+              </div>
+            </div>
+            <div className="og-pref__control">
+              <TextField
+                mono
+                aria-label="Base URL"
+                placeholder={provider.kind === 'builtin' ? (catalog?.defaultBaseUrl ?? 'Default') : protocolMeta.placeholderUrl}
+                value={provider.baseUrl ?? ''}
+                onChange={(event) => onChange({ ...provider, baseUrl: event.target.value || undefined })}
+              />
+            </div>
+          </div>
+
+          <div className="og-pref__row">
+            <div className="og-pref__label">
+              <div>API key</div>
+              <div className="og-hint">
+                {provider.kind === 'builtin'
+                  ? 'Encrypted in your OS keychain when available.'
+                  : 'Encrypted in your OS keychain when available. Leave empty for local servers that need no key.'}
+              </div>
+            </div>
+            <div className="og-pref__control">
+              <TextField
+                type="password"
+                aria-label="API key"
+                value={provider.apiKey}
+                onChange={(event) => onChange({ ...provider, apiKey: event.target.value })}
+              />
+            </div>
+          </div>
+
+          <div className="og-ai-card__section">
+            <div className="og-ai-card__section-head">
+              <div>
+                <div className="og-ai-card__section-title">{provider.kind === 'builtin' ? 'Additional custom models' : 'Models'}</div>
+                <div className="og-hint">
+                  {provider.kind === 'builtin'
+                    ? `Includes ${builtinModelCount} built-in models automatically. Add custom model IDs below if needed.`
+                    : 'Models available on this endpoint.'}
+                </div>
+              </div>
+              <Button size="sm" icon={Plus} onClick={addModel} data-testid={`ai-add-model-${provider.id}`}>
+                Add model
+              </Button>
+            </div>
+            {provider.models.length > 0 && (
+              <div className="og-ai-models">
+                {provider.models.map((model, index) => (
+                  <CustomModelRow
+                    key={index}
+                    model={model}
+                    canRemove={provider.kind === 'builtin' || provider.models.length > 1}
+                    onChange={(next) => updateModel(index, next)}
+                    onRemove={() => removeModel(index)}
+                  />
+                ))}
+              </div>
+            )}
+          </div>
+
+          <details className="og-ai-card__advanced">
+            <summary>Custom HTTP headers (optional)</summary>
+            <TextArea
+              mono
+              rows={2}
+              aria-label="Custom HTTP headers"
+              placeholder={'X-Custom-Header: value'}
+              hint="One Header: Value pair per line."
+              value={headersDraft}
+              onChange={(event) => setHeadersDraft(event.target.value)}
+              onBlur={() => onChange({ ...provider, headers: parseHeadersText(headersDraft) })}
+            />
+          </details>
+
+          <div className="og-pref__toolbar">
+            <Button size="sm" disabled={testing || !usable || !firstModel} onClick={() => void testProvider()} data-testid={`ai-test-${provider.id}`}>
+              {testing ? 'Testing…' : 'Test provider'}
+            </Button>
+            {testStatus && <span className="og-muted">{testStatus}</span>}
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
+
+export function AiPreferences() {
+  const ai = useApp((state) => state.settings.ai)
+  const update = useApp((state) => state.updateSettings)
+  const [catalog, setCatalog] = useState<AiCatalogProvider[]>([])
+  const [models, setModels] = useState<AgentModelInfo[]>([])
+  const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set(ai.providers.length === 1 ? [ai.providers[0].id] : []))
+  const [testing, setTesting] = useState(false)
+  const [status, setStatus] = useState('')
+
+  useEffect(() => {
+    void api.ai.listCatalogProviders().then(setCatalog, () => setCatalog([]))
+  }, [])
+
+  useEffect(() => {
+    let active = true
+    void api.ai.listModels().then(
+      (list) => active && setModels(list),
+      () => active && setModels([]),
+    )
+    return () => {
+      active = false
+    }
+  }, [ai])
+
+  const catalogById = useMemo(() => new Map(catalog.map((entry) => [entry.id, entry])), [catalog])
+  const existingIds = useMemo(() => new Set(ai.providers.map((p) => p.id)), [ai.providers])
+  const availableBuiltins = useMemo(() => catalog.filter((entry) => !existingIds.has(entry.id)), [catalog, existingIds])
+
+  const saveAi = (patch: Partial<typeof ai>) => void update({ ai: patch })
+
+  const toggleExpand = (id: string) => {
+    setExpandedIds((before) => {
+      const next = new Set(before)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }
+
+  const updateProvider = (index: number, next: AiProviderConfig) => {
+    const providers = ai.providers.map((item, i) => (i === index ? next : item))
+    saveAi({ providers })
+  }
+
+  const removeProvider = async (provider: AiProviderConfig) => {
+    const ok = await confirm({
+      title: `Remove ${provider.name}?`,
+      description: 'Its configuration and stored API key will be removed from opengit.',
+      confirmLabel: 'Remove',
+      danger: true,
+    })
+    if (!ok) return
+    const providers = ai.providers.filter((item) => item.id !== provider.id)
+    const defaultModel = ai.defaultModel?.provider === provider.id ? null : ai.defaultModel
+    const chatModel = ai.chatModel?.provider === provider.id ? null : ai.chatModel
+    saveAi({ providers, defaultModel, chatModel })
+  }
+
+  const addBuiltinProvider = async () => {
+    if (availableBuiltins.length === 0) return
+    const result = await prompt<{ providerId: string; apiKey: string }>({
+      title: 'Add AI provider',
+      description: 'Choose a built-in provider and enter its API key. Its model catalog is included automatically.',
+      fields: [
+        {
+          name: 'providerId',
+          type: 'select',
+          label: 'Provider',
+          value: availableBuiltins[0].id,
+          options: availableBuiltins.map((entry) => ({ value: entry.id, label: `${entry.name} (${entry.models.length} models)` })),
+        },
+        {
+          name: 'apiKey',
+          type: 'password',
+          label: 'API key',
+          hint: 'Stored encrypted in your OS keychain when available.',
+          autoFocus: true,
+          validate: (value) => (!value.trim() ? 'Enter an API key.' : undefined),
+        },
+      ],
+      submitLabel: 'Add provider',
+      onSubmit: (values) => ({
+        providerId: String(values.providerId),
+        apiKey: String(values.apiKey).trim(),
+      }),
+    })
+    if (!result) return
+    const chosen = catalogById.get(result.providerId)
+    if (!chosen) return
+    const provider: AiProviderConfig = {
+      id: chosen.id,
+      name: chosen.name,
+      kind: 'builtin',
+      enabled: true,
+      apiKey: result.apiKey,
+      models: [],
+    }
+    const defaultModel = ai.defaultModel ?? (chosen.models[0] ? { provider: chosen.id, id: chosen.models[0].id } : null)
+    saveAi({ providers: [...ai.providers, provider], defaultModel })
+    setExpandedIds((before) => new Set(before).add(provider.id))
+  }
+
+  const addCustomEndpoint = async () => {
+    const result = await prompt<{ name: string; api: AiApiProtocol; baseUrl: string; modelId: string; apiKey: string }>({
+      title: 'Add custom AI endpoint',
+      description: 'Connect an OpenAI-compatible or Anthropic-compatible server such as Ollama, LM Studio, vLLM, or a private gateway.',
+      fields: [
+        {
+          name: 'name',
+          type: 'text',
+          label: 'Name',
+          value: 'Ollama',
+          autoFocus: true,
+          selectOnFocus: true,
+          validate: (value) => (!value.trim() ? 'Enter a name for this endpoint.' : undefined),
+        },
+        {
+          name: 'api',
+          type: 'select',
+          label: 'API protocol',
+          value: 'openai-completions',
+          options: PROTOCOL_OPTIONS.map((item) => ({ value: item.value, label: item.label })),
+        },
+        {
+          name: 'baseUrl',
+          type: 'text',
+          label: 'Base URL',
+          placeholder: 'http://localhost:11434/v1',
+          validate: (value) => (!value.trim() ? 'Enter the endpoint base URL.' : undefined),
+        },
+        {
+          name: 'modelId',
+          type: 'text',
+          label: 'Model ID',
+          placeholder: 'llama3.1',
+          validate: (value) => (!value.trim() ? 'Enter at least one model ID.' : undefined),
+        },
+        {
+          name: 'apiKey',
+          type: 'password',
+          label: 'API key',
+          hint: 'Optional for local servers that require no authentication.',
+        },
+      ],
+      submitLabel: 'Add endpoint',
+      onSubmit: (values) => ({
+        name: String(values.name).trim(),
+        api: String(values.api) as AiApiProtocol,
+        baseUrl: String(values.baseUrl).trim(),
+        modelId: String(values.modelId).trim(),
+        apiKey: String(values.apiKey).trim(),
+      }),
+    })
+    if (!result) return
+    const id = slugifyProviderId(result.name, existingIds)
+    const provider: AiProviderConfig = {
+      id,
+      name: result.name,
+      kind: 'custom',
+      enabled: true,
+      api: result.api,
+      baseUrl: result.baseUrl,
+      apiKey: result.apiKey,
+      models: [{ id: result.modelId, name: result.modelId, images: true }],
+    }
+    const defaultModel = ai.defaultModel ?? { provider: id, id: result.modelId }
+    saveAi({ providers: [...ai.providers, provider], defaultModel })
+    setExpandedIds((before) => new Set(before).add(provider.id))
+  }
+
+  const testDefault = async () => {
+    setTesting(true)
+    setStatus('')
+    try {
+      const result = await api.ai.test()
+      setStatus(result.ok ? result.message : result.message)
+    } catch (cause) {
+      setStatus(errorMessage(cause))
+    } finally {
+      setTesting(false)
+    }
+  }
+
+  const defaultModelKey = ai.defaultModel ? modelRefKey(ai.defaultModel) : ''
+  const chatModelKey = ai.chatModel ? modelRefKey(ai.chatModel) : ''
+
+  return (
+    <div className="og-pref__page" data-testid="preferences-ai">
+      <h1>AI</h1>
+      <p>
+        Configure AI providers and models for Agent chat, commit messages, commit and branch explanations, pull request descriptions, and merge conflict
+        resolution. Requests are sent only to the providers you configure here.
+      </p>
+
+      <section className="og-pref__group">
+        <h2>Models</h2>
+        <div className="og-pref__row">
+          <div className="og-pref__label">
+            <div>Default model</div>
+            <div className="og-hint">Used for commit messages, explanations, pull request descriptions, conflict resolution, and Agent chat.</div>
+          </div>
+          <div className="og-pref__control">
+            <ModelPicker
+              label="Default model"
+              testId="ai-default-model"
+              value={models.some((m) => modelRefKey(m) === defaultModelKey) ? defaultModelKey : ''}
+              models={models}
+              onChange={(defaultModel) => saveAi({ defaultModel })}
+            />
+          </div>
+        </div>
+        <div className="og-pref__row">
+          <div className="og-pref__label">
+            <div>Agent chat model</div>
+            <div className="og-hint">Optional separate default model for Agent chat sessions.</div>
+          </div>
+          <div className="og-pref__control">
+            <ModelPicker
+              label="Agent chat model"
+              testId="ai-chat-model"
+              value={models.some((m) => modelRefKey(m) === chatModelKey) ? chatModelKey : ''}
+              models={models}
+              allowInherit
+              inheritLabel="Same as default"
+              onChange={(chatModel) => saveAi({ chatModel })}
+            />
+          </div>
+        </div>
+        <div className="og-pref__toolbar">
+          <Button disabled={testing || models.length === 0} onClick={() => void testDefault()} data-testid="ai-test-default">
+            {testing ? 'Testing…' : 'Test connection'}
+          </Button>
+          {status && (
+            <span className="og-muted" data-testid="ai-test-status">
+              {status}
+            </span>
+          )}
+        </div>
+      </section>
+
+      <section className="og-pref__group">
+        <h2>Providers</h2>
+        {ai.providers.length === 0 ? (
+          <EmptyState title="No AI providers configured">
+            Add a built-in provider with an API key, or connect a custom OpenAI- or Anthropic-compatible endpoint. Without a provider, commit and stash
+            messages use a local heuristic.
+          </EmptyState>
+        ) : (
+          <div className="og-ai-providers">
+            {ai.providers.map((provider, index) => {
+              const first = models.find((m) => m.provider === provider.id)
+              return (
+                <ProviderCard
+                  key={provider.id}
+                  provider={provider}
+                  catalog={catalogById.get(provider.id)}
+                  expanded={expandedIds.has(provider.id)}
+                  onToggleExpand={() => toggleExpand(provider.id)}
+                  onChange={(next) => updateProvider(index, next)}
+                  onRemove={() => void removeProvider(provider)}
+                  firstModel={first ? { provider: first.provider, id: first.id } : undefined}
+                />
+              )
+            })}
+          </div>
+        )}
+        <div className="og-pref__toolbar">
+          <Button variant="primary" icon={Plus} disabled={availableBuiltins.length === 0} onClick={() => void addBuiltinProvider()} data-testid="ai-add-provider">
+            Add provider…
+          </Button>
+          <Button icon={Plus} onClick={() => void addCustomEndpoint()} data-testid="ai-add-custom">
+            Add custom endpoint…
+          </Button>
+        </div>
+      </section>
+    </div>
+  )
+}

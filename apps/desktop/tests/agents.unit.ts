@@ -1,0 +1,588 @@
+import { execFileSync } from 'node:child_process'
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import {
+  AGENTS,
+  agentCommand,
+  agentResumeCommand,
+  cleanSessionTitle,
+  customAgentCommand,
+  externalAttachmentDirs,
+  findAgentByName,
+  formatPromptWithAttachments,
+  inlineAttachmentMode,
+  shellQuote,
+  taskSlug,
+} from '../src/shared/agents'
+import { CLAUDE_HOOK_EVENTS, agentStatusArgs, agentStatusText, claudeHookSettings, promptFromHook, sessionIdFromHook, statusFromHook } from '../src/shared/agentStatus'
+import { mergeSavedAgentSessions, parseSavedAgentSessions } from '../src/shared/savedAgentSessions'
+import { DEFAULT_SETTINGS, mergeSettings, normalizeAgentConfigs, normalizeCustomTerminal } from '../src/shared/settings'
+import {
+  BUILTIN_TERMINAL,
+  CUSTOM_TERMINAL,
+  EXTERNAL_TERMINAL,
+  SYSTEM_TERMINAL,
+  agentTerminalChoiceForDialog,
+  customTerminalLabel,
+  resolveAgentTerminal,
+} from '../src/shared/terminals'
+import { stageSessionFiles } from '../src/main/sessionFiles'
+
+/**
+ * A folder of stand-ins for the agents, as the real ones exist: executables on
+ * the PATH. Each prints how many arguments it was given, then the first two.
+ */
+let stubs = ''
+beforeAll(() => {
+  stubs = mkdtempSync(join(tmpdir(), 'opengit-agents-'))
+  for (const agent of AGENTS) {
+    const file = join(stubs, agent.command)
+    writeFileSync(file, '#!/bin/sh\nprintf \'#%s:%s:%s:\' "$#" "$@"\n')
+    chmodSync(file, 0o755)
+  }
+})
+afterAll(() => rmSync(stubs, { recursive: true, force: true }))
+
+/** What a stub prints for `args`: their count, then each, up to three fields, each ending in a colon. */
+const printed = (args: string[]): string => [String(args.length), ...args, '', ''].slice(0, 3).join(':') + ':'
+
+/** Run `command` in a POSIX shell that can start any of the agents. */
+function shell(command: string): string {
+  return execFileSync('sh', ['-c', command], { encoding: 'utf8', env: { ...process.env, PATH: `${stubs}${process.env.PATH ? `:${process.env.PATH}` : ''}` } })
+}
+
+describe('shellQuote', () => {
+  it('wraps in single quotes, and quotes a quote the one way a POSIX shell reads back', () => {
+    expect(shellQuote('fix the login')).toBe("'fix the login'")
+    expect(shellQuote(`it's`)).toBe(`'it'\\''s'`)
+  })
+
+  it('gives the shell back exactly what was quoted', () => {
+    const odd = `It's "quoted" (and $HOME, ~, \`backticks\` and \\ too) 日本語`
+    expect(shell(`printf '%s' ${shellQuote(odd)}`)).toBe(odd)
+  })
+})
+
+describe('agentCommand', () => {
+  it('gives every known agent the task as one argument, after its options', () => {
+    expect(AGENTS.map((agent) => agent.id)).toEqual(['claude', 'cursor', 'codex', 'antigravity', 'pi', 'opencode', 'copilot'])
+    for (const agent of AGENTS) {
+      const options = agent.options ?? []
+      expect(shell(agentCommand(agent, 'Fix the login')), agent.id).toBe(`#${printed([...options, 'Fix the login'])}`)
+    }
+  })
+
+  it('carries more options straight after the command, before its own: what makes an agent take the settings given to it', () => {
+    const claude = AGENTS.find((agent) => agent.id === 'claude')!
+    // Quoted as the app quotes it, as a folder's name may hold anything; read back by the shell as the one argument it is.
+    const settings = shellQuote("/data/it's settings.json")
+    expect(shell(agentCommand(claude, 'Fix the login', ['--settings', settings]))).toBe("#3:--settings:/data/it's settings.json:#Fix the login:::")
+  })
+
+  it("keeps a task with quotes, variables and spaces as one argument", () => {
+    const task = `Make "it's" print $HOME, then stop; rm -rf nothing`
+    for (const agent of AGENTS) {
+      const out = shell(agentCommand(agent, task))
+      const options = agent.options ?? []
+      expect(out, agent.id).toBe(`#${printed([...options, task])}`)
+    }
+  })
+})
+
+describe('customAgentCommand', () => {
+  it('puts the task where {task} stands, quoted', () => {
+    expect(shell(customAgentCommand('copilot --agent {task}', 'do it'))).toBe(`#${printed(['--agent', 'do it'])}`)
+  })
+
+  it('follows the command with the task when there is no placeholder', () => {
+    expect(customAgentCommand('my-agent --fast', 'do it')).toBe(`my-agent --fast 'do it'`)
+  })
+})
+
+describe('taskSlug', () => {
+  it('keeps letters and digits, and folds everything else into single hyphens', () => {
+    expect(taskSlug('Fix the login page')).toBe('fix-the-login-page')
+    expect(taskSlug('  Add   tests: "edge" cases!  ')).toBe('add-tests-edge-cases')
+    expect(taskSlug('Ünïcode café —— done')).toBe('unicode-cafe-done')
+    // Digits stay, including a leading one.
+    expect(taskSlug('2x faster')).toBe('2x-faster')
+  })
+
+  it('is cut to a length a branch name can live with, without a dangling hyphen', () => {
+    expect(taskSlug('a'.repeat(60))).toHaveLength(40)
+    // Forty characters cut in the middle of "word-last" leave "...word-", and the hyphen goes too.
+    expect(taskSlug(`${'word-'.repeat(12)}last one`)).toBe(`${'word-'.repeat(7)}word`)
+  })
+
+  it('is still a name when nothing is left', () => {
+    expect(taskSlug('!!!')).toBe('task')
+    expect(taskSlug('日本語')).toBe('task')
+  })
+})
+
+describe('statusFromHook', () => {
+  const at = 1_700_000_000_000
+  const told = (note: unknown) => statusFromHook(note, at)
+
+  it("reads the moments of a session as Claude Code's hooks reference documents them", () => {
+    expect(told({ hook_event_name: 'SessionStart', source: 'startup' })).toEqual({ activity: 'ready', detail: 'Waiting for a task', at })
+    expect(told({ hook_event_name: 'UserPromptSubmit', prompt: 'Fix the login\n\nIt fails when…' })).toEqual({ activity: 'working', detail: 'On: Fix the login', at })
+    expect(told({ hook_event_name: 'PreToolUse', tool_name: 'Edit', tool_input: { file_path: '/work/src/login.ts' } })).toEqual({ activity: 'working', detail: 'Edit login.ts', at })
+    expect(told({ hook_event_name: 'PreToolUse', tool_name: 'Write', tool_input: { file_path: '/work/notes.md' } })).toEqual({ activity: 'working', detail: 'Write notes.md', at })
+    expect(told({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'pnpm test 2>&1 | tee out.log', description: 'Run the tests' } })).toEqual({ activity: 'working', detail: 'Bash: Run the tests', at })
+    expect(told({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'pnpm test' } })).toEqual({ activity: 'working', detail: 'Bash: pnpm test', at })
+    expect(told({ hook_event_name: 'PreToolUse', tool_name: 'mcp__github__search_issues', tool_input: { query: 'login' } })).toEqual({ activity: 'working', detail: 'github__search_issues', at })
+    expect(told({ hook_event_name: 'PermissionRequest', tool_name: 'Bash', tool_input: { command: 'rm -rf node_modules' } })).toEqual({
+      activity: 'waiting',
+      detail: 'Needs your permission: Bash: rm -rf node_modules',
+      at,
+    })
+    expect(told({ hook_event_name: 'Notification', message: 'Claude needs your permission', notification_type: 'permission_prompt' })).toEqual({
+      activity: 'waiting',
+      detail: 'Needs your permission',
+      at,
+    })
+    expect(told({ hook_event_name: 'Stop', last_assistant_message: 'Done: the login is fixed.\n\nDetails follow.' })).toEqual({
+      activity: 'done',
+      detail: 'Done: the login is fixed.',
+      at,
+    })
+    expect(told({ hook_event_name: 'StopFailure', error: 'rate_limit', error_details: '429 Too Many Requests' })).toEqual({
+      activity: 'failed',
+      detail: 'rate_limit: 429 Too Many Requests',
+      at,
+    })
+    expect(told({ hook_event_name: 'SessionEnd', reason: 'other' })).toEqual({ activity: 'ended', detail: 'Session ended (other)', at })
+  })
+
+  it('hears nothing new from what changes nothing for the one watching', () => {
+    for (const note of [
+      { hook_event_name: 'PreCompact' },
+      { hook_event_name: 'PostToolUse', tool_name: 'Bash', tool_input: { command: 'pnpm test' } },
+      { hook_event_name: 'SubagentStop' },
+      { hook_event_name: 'SessionStart', source: 'compact' },
+      { hook_event_name: 'Notification', notification_type: 'auth_success' },
+      // A minute idle after its turn: still done, not waiting on the user.
+      { hook_event_name: 'Notification', notification_type: 'idle_prompt' },
+      { hook_event_name: 'MessageDisplay' },
+    ]) {
+      expect(told(note), JSON.stringify(note)).toBeNull()
+    }
+    expect(told('nothing')).toBeNull()
+    expect(told(null)).toBeNull()
+  })
+
+  it('sees work going on in the background, a turn that ended in a question, and a session cleared', () => {
+    expect(told({ hook_event_name: 'Stop', background_tasks: [{ id: 1 }, { id: 2 }] })).toEqual({ activity: 'working', detail: 'Waiting on 2 background tasks', at })
+    expect(told({ hook_event_name: 'Stop', background_tasks: [{ id: 1 }] })).toEqual({ activity: 'working', detail: 'Waiting on 1 background task', at })
+    expect(told({ hook_event_name: 'Notification', message: 'Which file do you mean?', notification_type: 'agent_needs_input' })).toEqual({
+      activity: 'waiting',
+      detail: 'Which file do you mean?',
+      at,
+    })
+    expect(told({ hook_event_name: 'SessionStart', source: 'clear' })).toEqual({ activity: 'ready', detail: 'Cleared; waiting for a task', at })
+    // Told nothing of what it said: still that it is done.
+    expect(told({ hook_event_name: 'Stop' })).toEqual({ activity: 'done', detail: 'Finished', at })
+    // Whatever a tool is called or given, a few words come of it.
+    expect(told({ hook_event_name: 'PreToolUse' })).toEqual({ activity: 'working', detail: 'a tool', at })
+    expect(told({ hook_event_name: 'PreToolUse', tool_name: 'Read', tool_input: 'not an object' })).toEqual({ activity: 'working', detail: 'Read a file', at })
+  })
+})
+
+describe('claudeHookSettings', () => {
+  it('makes Claude Code note each moment that says what is going on, by running what it is given: told what the moment was on its input', () => {
+    const tell = { command: '/bin/sh', args: ['/data/agent-status/note.sh', "/data/agent-status/it's.json"] }
+    const settings = JSON.parse(claudeHookSettings(tell)) as { hooks: Record<string, unknown> }
+    expect(Object.keys(settings.hooks)).toEqual([...CLAUDE_HOOK_EVENTS])
+    // Run directly with its arguments, not through a shell: nothing in a folder's name can go wrong.
+    for (const event of CLAUDE_HOOK_EVENTS) expect(settings.hooks[event], event).toEqual([{ hooks: [{ type: 'command', ...tell }] }])
+  })
+})
+
+describe('agentStatusArgs', () => {
+  it('gives what makes an agent take the settings it was given, and nothing for one that cannot tell', () => {
+    expect(agentStatusArgs('claude', "/data/it's settings.json")).toEqual({ env: [], args: ['--settings', "'/data/it'\\''s settings.json'"] })
+    expect(agentStatusArgs(undefined, '/data/a settings.json')).toEqual({ env: [], args: [] })
+    expect(agentStatusArgs('pi', '/data/opengit-agent-status.ts')).toEqual({ env: [], args: ['-e', "'/data/opengit-agent-status.ts'"] })
+    // OpenCode: its plugin in the configuration of this run alone, and a server of its own, before the option that takes the task.
+    const opencode = agentStatusArgs('opencode', '/Application Support/opencode-status')
+    expect(opencode).toEqual({ env: [`OPENCODE_CONFIG_CONTENT='{"plugins":["/Application Support/opencode-status"]}'`], args: ['--standalone'] })
+    const agent = AGENTS.find((item) => item.id === 'opencode')!
+    expect([...opencode.env, agentCommand(agent, 'Fix it', opencode.args)].join(' ')).toBe(
+      `OPENCODE_CONFIG_CONTENT='{"plugins":["/Application Support/opencode-status"]}' opencode --standalone --prompt 'Fix it'`,
+    )
+  })
+})
+
+describe('agentStatusText', () => {
+  const said = (activity: string, detail: string): string => agentStatusText({ activity: activity as never, detail, at: 0 })
+
+  it('says in a few words what the agent is doing, and what it ended with', () => {
+    expect(said('ready', 'Waiting for a task')).toBe('Ready')
+    expect(said('working', 'Edit login.ts')).toBe('Edit login.ts')
+    expect(said('waiting', 'Needs your permission')).toBe('Needs your permission')
+    expect(said('done', 'Done: the login is fixed.')).toBe('Done')
+    expect(said('failed', 'rate_limit: 429 Too Many Requests')).toBe('Failed: rate_limit: 429 Too Many Requests')
+    expect(said('ended', 'Session ended (other)')).toBe('Ended')
+  })
+})
+
+describe('agentResumeCommand', () => {
+  it('resumes every known agent by its own session id flag or subcommand', () => {
+    const byId = new Map(AGENTS.map((agent) => [agent.id, agent]))
+    expect(agentResumeCommand(byId.get('claude')!, 'uuid-1', ['--settings', "'/tmp/s.json'"])).toBe("claude --settings '/tmp/s.json' --resume 'uuid-1'")
+    expect(agentResumeCommand(byId.get('cursor')!, 'chat-1')).toBe("cursor-agent --resume 'chat-1'")
+    expect(agentResumeCommand(byId.get('codex')!, 'thr_1')).toBe("codex resume 'thr_1'")
+    expect(agentResumeCommand(byId.get('antigravity')!, 'conv-1')).toBe("agy --conversation 'conv-1'")
+    expect(agentResumeCommand(byId.get('pi')!, 'pi-1', ['-e', "'/tmp/ext.ts'"])).toBe("pi -e '/tmp/ext.ts' --session-id 'pi-1'")
+    expect(agentResumeCommand(byId.get('opencode')!, 'ses_1', ['--standalone'])).toBe("opencode --standalone --session 'ses_1'")
+    expect(agentResumeCommand(byId.get('copilot')!, 'cop-1')).toBe("copilot --resume 'cop-1'")
+    // Shell-quotes session ids safely for every known agent.
+    for (const agent of AGENTS) {
+      expect(shell(agentResumeCommand(agent, "id's 1")), agent.id).toBe(`#${printed([...agent.resumeArgs, "id's 1"])}`)
+    }
+  })
+
+  it('finds known agents by display name', () => {
+    expect(findAgentByName('Claude Code')?.id).toBe('claude')
+    expect(findAgentByName('Antigravity CLI')?.id).toBe('antigravity')
+    expect(findAgentByName('OpenCode')?.id).toBe('opencode')
+    expect(findAgentByName('Unknown')).toBeUndefined()
+  })
+})
+
+describe('sessionIdFromHook', () => {
+  it('extracts the session or conversation id from each harness note shape', () => {
+    expect(sessionIdFromHook({ session_id: 'claude-123' })).toBe('claude-123')
+    expect(sessionIdFromHook({ sessionId: 'copilot-456' })).toBe('copilot-456')
+    expect(sessionIdFromHook({ conversationId: 'agy-789' })).toBe('agy-789')
+    expect(sessionIdFromHook({ conversation_id: 'cursor-abc' })).toBe('cursor-abc')
+    expect(sessionIdFromHook({ session_id: '  trimmed  ' })).toBe('trimmed')
+    expect(sessionIdFromHook({ session_id: '   ' })).toBeUndefined()
+    expect(sessionIdFromHook({})).toBeUndefined()
+    expect(sessionIdFromHook(null)).toBeUndefined()
+  })
+
+  it('extracts the user prompt from prompt submission hooks across agents', () => {
+    expect(promptFromHook({ hook_event_name: 'UserPromptSubmit', prompt: '  Fix login redirect  ' })).toBe('Fix login redirect')
+    expect(promptFromHook({ hook_event_name: 'beforeSubmitPrompt', prompt: 'Audit auth flow\nwith details' })).toBe('Audit auth flow\nwith details')
+    expect(promptFromHook({ hookEventName: 'PreInvocation', lastUserInput: 'Investigate flaky test' })).toBe('Investigate flaky test')
+    expect(promptFromHook({ invocationNum: 0, lastUserInput: 'Fallback shape prompt' })).toBe('Fallback shape prompt')
+
+    expect(promptFromHook({ hook_event_name: 'UserPromptSubmit', prompt: '   ' })).toBeUndefined()
+    expect(promptFromHook({ hookEventName: 'PreInvocation', lastUserInput: '   ' })).toBeUndefined()
+    expect(promptFromHook({ hook_event_name: 'PreToolUse', tool_name: 'Read' })).toBeUndefined()
+    expect(promptFromHook({ hookEventName: 'Stop', fullyIdle: true })).toBeUndefined()
+    expect(promptFromHook(null)).toBeUndefined()
+    expect(promptFromHook({ hook_event_name: 'UserPromptSubmit', prompt: 'x'.repeat(2500) })).toHaveLength(2000)
+  })
+})
+
+describe('cleanSessionTitle', () => {
+  it('collapses whitespace, strips outer quotes, and truncates cleanly at word boundaries', () => {
+    expect(cleanSessionTitle('  "Fix   the login\nmore details"  ')).toBe('Fix the login')
+    expect(cleanSessionTitle('`Refactor auth middleware`')).toBe('Refactor auth middleware')
+    expect(cleanSessionTitle('word '.repeat(20), 18)).toBe('word word word')
+    expect(cleanSessionTitle('   \n   ')).toBe('')
+  })
+})
+
+describe('savedAgentSessions', () => {
+  it('parses valid entries, drops unknown agents and malformed records, and deduplicates by (cwd, agentId, sessionId)', () => {
+    const parsed = parseSavedAgentSessions([
+      { id: 't1', repoPath: '/repo', cwd: '/repo', agentId: 'claude', agentName: 'Claude Code', sessionId: 's1', task: '', savedAt: 10 },
+      // Duplicate with trailing slash on cwd.
+      { id: 't2', repoPath: '/repo', cwd: '/repo/', agentId: 'claude', agentName: 'Claude Code', sessionId: 's1', task: '', savedAt: 20 },
+      // Removed/unknown agent id is ignored.
+      { id: 't3', repoPath: '/repo', cwd: '/repo', agentId: 'aider', agentName: 'Aider', sessionId: 's2', task: '', savedAt: 30 },
+      // Missing sessionId is ignored.
+      { id: 't4', repoPath: '/repo', cwd: '/repo', agentId: 'pi', agentName: 'pi', sessionId: '', task: '', savedAt: 40 },
+      // Valid OpenCode session in a worktree with missing agentName falls back to canonical name.
+      { id: 't5', repoPath: '/repo', cwd: '/repo.worktrees/feat', agentId: 'opencode', sessionId: 'ses_1', savedAt: 50 },
+    ])
+    expect(parsed).toEqual([
+      { id: 't1', repoPath: '/repo', cwd: '/repo', agentId: 'claude', agentName: 'Claude Code', sessionId: 's1', task: '', savedAt: 10 },
+      { id: 't5', repoPath: '/repo', cwd: '/repo.worktrees/feat', agentId: 'opencode', agentName: 'OpenCode', sessionId: 'ses_1', task: '', savedAt: 50 },
+    ])
+  })
+
+  it('merges paused and live sessions, letting live sessions replace matching paused ones while keeping other paused sessions', () => {
+    const paused = [
+      { id: 'old-1', repoPath: '/repo', cwd: '/repo', agentId: 'claude', agentName: 'Claude Code', sessionId: 's1', task: '', savedAt: 10 },
+      { id: 'old-2', repoPath: '/other', cwd: '/other', agentId: 'opencode', agentName: 'OpenCode', sessionId: 'ses_2', task: '', savedAt: 20 },
+    ]
+    const live = [
+      { id: 'new-1', repoPath: '/repo', cwd: '/repo/', agentId: 'claude', agentName: 'Claude Code', sessionId: 's1', task: '', savedAt: 30 },
+      { id: 'new-3', repoPath: '/repo', cwd: '/repo.worktrees/a', agentId: 'pi', agentName: 'pi', sessionId: 'pi_3', task: 'Fix', savedAt: 40 },
+    ]
+    expect(mergeSavedAgentSessions(paused, live)).toEqual([
+      paused[1],
+      live[0],
+      live[1],
+    ])
+  })
+
+  it('preserves optional sessionName on saved sessions', () => {
+    const parsed = parseSavedAgentSessions([
+      { id: 't1', repoPath: '/repo', cwd: '/repo', agentId: 'claude', agentName: 'Claude Code', sessionId: 's1', task: 'Do X', sessionName: '  Fix auth  ', savedAt: 10 },
+    ])
+    expect(parsed).toEqual([
+      { id: 't1', repoPath: '/repo', cwd: '/repo', agentId: 'claude', agentName: 'Claude Code', sessionId: 's1', task: 'Do X', sessionName: 'Fix auth', savedAt: 10 },
+    ])
+  })
+})
+
+describe('session attachments, prompt files, and agent launch options', () => {
+  const byId = new Map(AGENTS.map((agent) => [agent.id, agent]))
+
+  it('formats inline attachment paths according to agent capability', () => {
+    const attachments = [
+      { path: '/tmp/shot.png', image: true },
+      { path: '/repo/src/app.ts', image: false },
+    ]
+    expect(inlineAttachmentMode('pi')).toBe('none')
+    expect(inlineAttachmentMode('codex')).toBe('non-images')
+    expect(inlineAttachmentMode('claude')).toBe('all')
+
+    expect(formatPromptWithAttachments('Fix bug', attachments, 'none')).toBe('Fix bug')
+    expect(formatPromptWithAttachments('Fix bug', attachments, 'non-images')).toBe('Fix bug\n\nAttached files:\n- /repo/src/app.ts')
+    expect(formatPromptWithAttachments('Fix bug', attachments, 'all')).toBe('Fix bug\n\nAttached files:\n- /tmp/shot.png\n- /repo/src/app.ts')
+    expect(formatPromptWithAttachments('', attachments, 'all')).toBe('Inspect the attached files:\n- /tmp/shot.png\n- /repo/src/app.ts')
+  })
+
+  it('deduplicates attachment parent dirs outside cwd', () => {
+    const dirs = externalAttachmentDirs(
+      [
+        { path: '/repo/src/a.ts', image: false },
+        { path: '/repo/b.ts', image: false },
+        { path: '/tmp/shots/1.png', image: true },
+        { path: '/tmp/shots/2.png', image: true },
+        { path: '/other/notes.md', image: false },
+      ],
+      '/repo',
+    )
+    expect(dirs).toEqual(['/tmp/shots', '/other'])
+  })
+
+  it('passes --name for pi and claude and ignores it on agents without nameFlag', () => {
+    expect(agentCommand(byId.get('pi')!, 'Fix login', [], { sessionName: 'Fix login' })).toBe("pi --name 'Fix login' 'Fix login'")
+    expect(agentCommand(byId.get('claude')!, '', [], { sessionName: 'Audit auth' })).toBe("claude --name 'Audit auth'")
+    expect(agentCommand(byId.get('codex')!, 'Fix login', [], { sessionName: 'Fix login' })).toBe("codex 'Fix login'")
+  })
+
+  it('passes @files for pi, -i for codex images, --add-dir for external dirs, and -- before positional prompt when needed', () => {
+    const attachments = [
+      { path: '/tmp/shots/ui.png', image: true },
+      { path: '/repo/src/login.ts', image: false },
+    ]
+    // pi receives @file args and separates leading-dash prompts with --
+    const piCmd = agentCommand(byId.get('pi')!, '- check this', [], { attachments, sessionName: 'Check UI' })
+    expect(piCmd).toBe("pi --name 'Check UI' -- '@/tmp/shots/ui.png' '@/repo/src/login.ts' '- check this'")
+    expect(shell(piCmd)).toBe("#6:--name:Check UI:#--:@/tmp/shots/ui.png:@/repo/src/login.ts:#- check this:::")
+
+    // pi with attachments and empty prompt
+    expect(agentCommand(byId.get('pi')!, '', [], { attachments })).toBe("pi '@/tmp/shots/ui.png' '@/repo/src/login.ts'")
+
+    // codex gets -i for images only and terminates variadic -i with --
+    const codexCmd = agentCommand(byId.get('codex')!, 'Fix layout', [], { attachments })
+    expect(codexCmd).toBe("codex -i '/tmp/shots/ui.png' -- 'Fix layout'")
+
+    // codex with image only gets a fallback prompt
+    expect(agentCommand(byId.get('codex')!, '', [], { attachments: [{ path: '/tmp/ui.png', image: true }] })).toBe(
+      "codex -i '/tmp/ui.png' -- 'See attached image(s).'",
+    )
+
+    // claude gets --add-dir for external folder only and terminates variadic --add-dir with --
+    const claudeCmd = agentCommand(byId.get('claude')!, 'Fix layout', [], { attachments, cwd: '/repo' })
+    expect(claudeCmd).toBe("claude --add-dir '/tmp/shots' -- 'Fix layout'")
+
+    // copilot uses -i
+    expect(agentCommand(byId.get('copilot')!, 'Fix layout')).toBe("copilot -i 'Fix layout'")
+  })
+
+  it('reads long/multi-line prompts from promptFile safely via shell command substitution', () => {
+    const promptFile = join(stubs, "my prompt's.txt")
+    const body = 'Line 1 with $HOME and "quotes"\nLine 2'
+    writeFileSync(promptFile, body, 'utf8')
+    const cmd = agentCommand(byId.get('claude')!, body, [], { promptFile })
+    expect(cmd).toBe(`claude "$(cat '${promptFile.replaceAll("'", `'\\''`)}')"`)
+    expect(shell(cmd)).toBe(`#${printed([body])}`)
+
+    const custom = customAgentCommand('copilot --agent {task}', body, { promptFile })
+    expect(shell(custom)).toBe(`#${printed(['--agent', body])}`)
+  })
+
+  it('stages pasted base64 images and long/multi-line prompts to disk when needed', async () => {
+    const base = mkdtempSync(join(tmpdir(), 'opengit-stage-'))
+    try {
+      const short = await stageSessionFiles(
+        {
+          prompt: 'Fix typo',
+          attachments: [{ path: '/repo/README.md', image: false }],
+          inlinePaths: 'none',
+        },
+        base,
+      )
+      expect(short.promptFile).toBeUndefined()
+      expect(short.prompt).toBe('Fix typo')
+      expect(short.attachments).toEqual([{ path: '/repo/README.md', image: false }])
+
+      const multi = await stageSessionFiles(
+        {
+          prompt: 'Inspect screenshot',
+          attachments: [
+            { name: 'Pasted image.png', mimeType: 'image/png', data: Buffer.from('pngbytes').toString('base64'), image: true },
+            { name: 'Pasted image.png', mimeType: 'image/png', data: Buffer.from('pngbytes2').toString('base64'), image: true },
+          ],
+          inlinePaths: 'all',
+        },
+        base,
+      )
+      expect(multi.attachments).toHaveLength(2)
+      expect(multi.attachments[0].path).not.toBe(multi.attachments[1].path)
+      expect(readFileSync(multi.attachments[0].path, 'utf8')).toBe('pngbytes')
+      expect(readFileSync(multi.attachments[1].path, 'utf8')).toBe('pngbytes2')
+      expect(multi.promptFile).toBeDefined()
+      expect(readFileSync(multi.promptFile!, 'utf8')).toBe(multi.prompt)
+      expect(multi.prompt).toContain('Inspect screenshot')
+      expect(multi.prompt).toContain(multi.attachments[0].path)
+    } finally {
+      rmSync(base, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('per-agent allowAllTools configuration', () => {
+  const expectedFlags: Record<string, string[]> = {
+    claude: ['--dangerously-skip-permissions'],
+    cursor: ['--force'],
+    codex: ['--dangerously-bypass-approvals-and-sandbox'],
+    antigravity: ['--dangerously-skip-permissions'],
+    pi: [],
+    opencode: ['--auto'],
+    copilot: ['--allow-all-tools'],
+  }
+
+  const shellOutput = (args: string[]): string => {
+    const items = [String(args.length), ...args]
+    let out = ''
+    for (let i = 0; i < items.length; i += 3) {
+      out += `#${items[i] ?? ''}:${items[i + 1] ?? ''}:${items[i + 2] ?? ''}:`
+    }
+    return out
+  }
+
+  it('passes per-agent allowAllTools CLI flags when enabled, both with and without a prompt', () => {
+    for (const agent of AGENTS) {
+      const flags = expectedFlags[agent.id]
+      const options = agent.options ?? []
+      expect(shell(agentCommand(agent, 'Fix it', [], { allowAllTools: true })), `${agent.id} with prompt`).toBe(
+        shellOutput([...flags, ...options, 'Fix it']),
+      )
+      expect(shell(agentCommand(agent, '', [], { allowAllTools: true })), `${agent.id} without prompt`).toBe(
+        shellOutput(flags),
+      )
+      expect(shell(agentCommand(agent, 'Fix it', ['--extra', 'val'], { allowAllTools: true })), `${agent.id} with extra`).toBe(
+        shellOutput(['--extra', 'val', ...flags, ...options, 'Fix it']),
+      )
+    }
+  })
+
+  it('omits allowAllTools CLI flags when disabled or unset', () => {
+    for (const agent of AGENTS) {
+      const options = agent.options ?? []
+      expect(shell(agentCommand(agent, 'Fix it', [], { allowAllTools: false })), agent.id).toBe(
+        shellOutput([...options, 'Fix it']),
+      )
+      expect(agentCommand(agent, '', [], { allowAllTools: false }), agent.id).toBe(agent.command)
+    }
+  })
+
+  it('passes per-agent allowAllTools CLI flags before resumeArgs when resuming', () => {
+    for (const agent of AGENTS) {
+      const flags = expectedFlags[agent.id]
+      expect(shell(agentResumeCommand(agent, 'sess-1', [], { allowAllTools: true })), agent.id).toBe(
+        shellOutput([...flags, ...agent.resumeArgs, 'sess-1']),
+      )
+      expect(shell(agentResumeCommand(agent, 'sess-1', ['--hook', 'h'], { allowAllTools: true })), `${agent.id} with extra`).toBe(
+        shellOutput(['--hook', 'h', ...flags, ...agent.resumeArgs, 'sess-1']),
+      )
+    }
+  })
+
+  it('normalizes and merges per-agent configs cleanly', () => {
+    expect(DEFAULT_SETTINGS.agents.configs).toEqual({})
+    expect(normalizeAgentConfigs(null)).toEqual({})
+    expect(normalizeAgentConfigs([])).toEqual({})
+    expect(
+      normalizeAgentConfigs({
+        '': { allowAllTools: true },
+        claude: { allowAllTools: true },
+        cursor: { allowAllTools: false },
+        codex: 'invalid',
+        antigravity: { allowAllTools: true, extra: 1 },
+      }),
+    ).toEqual({
+      claude: { allowAllTools: true },
+      antigravity: { allowAllTools: true },
+    })
+
+    const merged = mergeSettings(DEFAULT_SETTINGS, {
+      agents: { configs: { antigravity: { allowAllTools: true } } },
+    })
+    expect(merged.agents.configs).toEqual({ antigravity: { allowAllTools: true } })
+    expect(merged.agents.showWorktreeWip).toBe(true)
+  })
+
+  it('resolves agent terminal settings and normalizes custom terminal config', () => {
+    expect(DEFAULT_SETTINGS.agents.terminal).toBe('')
+    expect(DEFAULT_SETTINGS.customTerminal).toEqual({ command: '', args: '', commandArgs: '' })
+
+    expect(
+      resolveAgentTerminal({ terminalInApp: true, terminal: 'kitty', agents: { terminal: '' } }),
+    ).toEqual({ kind: 'builtin' })
+    expect(
+      resolveAgentTerminal({ terminalInApp: false, terminal: 'kitty', agents: { terminal: '' } }),
+    ).toEqual({ kind: 'external', terminalId: 'kitty' })
+    expect(
+      resolveAgentTerminal({ terminalInApp: true, terminal: 'iterm', agents: { terminal: EXTERNAL_TERMINAL } }),
+    ).toEqual({ kind: 'external', terminalId: 'iterm' })
+    expect(
+      resolveAgentTerminal({ terminalInApp: true, terminal: 'iterm', agents: { terminal: SYSTEM_TERMINAL } }),
+    ).toEqual({ kind: 'external', terminalId: '' })
+    expect(
+      resolveAgentTerminal({ terminalInApp: false, terminal: 'kitty', agents: { terminal: BUILTIN_TERMINAL } }),
+    ).toEqual({ kind: 'builtin' })
+    expect(
+      resolveAgentTerminal({ terminalInApp: true, terminal: '', agents: { terminal: 'ghostty' } }),
+    ).toEqual({ kind: 'external', terminalId: 'ghostty' })
+    expect(
+      resolveAgentTerminal({ terminalInApp: true, terminal: '', agents: { terminal: '' } }, CUSTOM_TERMINAL),
+    ).toEqual({ kind: 'external', terminalId: CUSTOM_TERMINAL })
+
+    expect(
+      agentTerminalChoiceForDialog({ terminalInApp: true, terminal: 'kitty', agents: { terminal: '' } }),
+    ).toBe(BUILTIN_TERMINAL)
+    expect(
+      agentTerminalChoiceForDialog({ terminalInApp: false, terminal: '', agents: { terminal: '' } }),
+    ).toBe(SYSTEM_TERMINAL)
+    expect(
+      agentTerminalChoiceForDialog({ terminalInApp: true, terminal: 'kitty', agents: { terminal: EXTERNAL_TERMINAL } }),
+    ).toBe('kitty')
+
+    expect(customTerminalLabel({ command: '', args: '', commandArgs: '' })).toBe('Custom terminal')
+    expect(customTerminalLabel({ command: '/Applications/kitty.app', args: '', commandArgs: '' })).toBe('Custom (kitty)')
+    expect(customTerminalLabel({ command: 'C:\\Tools\\wezterm.exe', args: '', commandArgs: '' })).toBe('Custom (wezterm)')
+
+    expect(normalizeCustomTerminal(null)).toEqual({ command: '', args: '', commandArgs: '' })
+    expect(normalizeCustomTerminal({ command: 'kitty', args: 42, commandArgs: '-e {command}' })).toEqual({
+      command: 'kitty',
+      args: '',
+      commandArgs: '-e {command}',
+    })
+    const mergedCustom = mergeSettings(DEFAULT_SETTINGS, { customTerminal: { command: 'kitty' } })
+    expect(mergedCustom.customTerminal).toEqual({ command: 'kitty', args: '', commandArgs: '' })
+  })
+})

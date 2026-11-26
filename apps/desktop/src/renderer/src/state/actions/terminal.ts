@@ -1,0 +1,278 @@
+/**
+ * The built-in terminal panel: shells in the repository, shown under the commit graph.
+ */
+import type { StoreApi } from 'zustand'
+import { cleanSessionTitle, findAgentByName } from '@shared/agents'
+import type { AgentHooks, AgentStatus } from '@shared/agentStatus'
+import { firstNonEmptyLine, shouldNotifyAgentExit, shouldNotifyAgentStatus } from '@shared/notifications'
+import { api, errorMessage } from '@renderer/api/client'
+import { syncSavedAgentSessions } from '@renderer/state/appStore'
+import { repoContextLabel, useNotifications } from '@renderer/state/notificationsStore'
+import type { RepoState } from '@renderer/state/repoStore'
+import { toast } from '@renderer/state/uiStore'
+import { releaseTerminal } from '@renderer/components/terminal/keptTerminals'
+
+/** Repositories whose view has gone: a shell that finishes starting for one is ended at once. */
+const gone = new WeakSet<StoreApi<RepoState>>()
+
+/** Terminals for which automatic naming from the first prompt has already run or been suppressed by a manual rename. */
+const autoNameAttempted = new Set<string>()
+/** Per-terminal revision counter incremented on manual rename so an in-flight auto-name cannot overwrite a manual edit. */
+const renameRevision = new Map<string, number>()
+
+/** `zsh`, and `zsh 2` once there is more than one. */
+const title = (shell: string, count: number): string => (count === 1 ? shell : `${shell} ${count}`)
+
+/** Display title for an agent terminal tab. */
+export function agentTerminalTitle(agent: { name: string; task: string; sessionName?: string }, cwd?: string): string {
+  return [agent.name, agent.sessionName || agent.task || (cwd ? cwd.split(/[\\/]/).at(-1) : '')].filter(Boolean).join(' · ')
+}
+
+/** Show the panel, or hide it when it is showing. */
+export async function toggleTerminal(store: StoreApi<RepoState>): Promise<void> {
+  if (store.getState().terminalOpen) hideTerminal(store)
+  else await openTerminal(store)
+}
+
+/** Show the panel and its terminal, starting a shell when there is none. */
+export async function openTerminal(store: StoreApi<RepoState>): Promise<void> {
+  store.setState({ terminalOpen: true })
+  if (store.getState().terminals.length === 0) await addTerminal(store)
+}
+
+/** Hide the panel. Its shells go on running, and are there when it is shown again. */
+export function hideTerminal(store: StoreApi<RepoState>): void {
+  store.setState({ terminalOpen: false })
+}
+
+/**
+ * Start another shell and show it: in the repository, or in `cwd`, as an agent's worktree is.
+ * `agent` names a coding agent it was started for.
+ */
+export async function addTerminal(
+  store: StoreApi<RepoState>,
+  agent?: { id?: string; name: string; task: string; sessionName?: string; hooks?: AgentHooks; sessionId?: string },
+  cwd?: string,
+): Promise<string | null> {
+  const handle = await api.terminal
+    .open(cwd ?? store.getState().path, { cols: 80, rows: 24 }, agent?.hooks ? { hooks: agent.hooks } : undefined)
+    .catch((cause: unknown) => {
+      // With no shell to show, the panel would be an empty box.
+      if (store.getState().terminals.length === 0) store.setState({ terminalOpen: false })
+      toast('error', 'The terminal could not start', errorMessage(cause))
+      return null
+    })
+  if (!handle) return null
+  // The repository's view was closed while the shell was starting.
+  if (gone.has(store)) {
+    api.terminal.close(handle.id)
+    return null
+  }
+  store.setState((state) => ({
+    terminals: [
+      ...state.terminals,
+      {
+        id: handle.id,
+        title: agent ? agentTerminalTitle(agent, cwd) : title(handle.shell, state.terminals.length + 1),
+        exitCode: null,
+        ...(cwd ? { cwd } : {}),
+        // With what the agent was given to make it tell what it is doing; without it when that could not be made.
+        agent: agent
+          ? {
+              ...(agent.id ? { id: agent.id } : {}),
+              name: agent.name,
+              task: agent.task,
+              ...(agent.sessionName ? { sessionName: agent.sessionName } : {}),
+              ...(agent.sessionId ? { sessionId: agent.sessionId, savedAt: Date.now() } : {}),
+              live: agent.hooks && handle.agentStatus ? { hooks: agent.hooks, settings: handle.agentStatus.settings } : undefined,
+            }
+          : undefined,
+      },
+    ],
+    activeTerminal: handle.id,
+    terminalOpen: true,
+  }))
+  if (agent?.id && agent.sessionId) syncSavedAgentSessions()
+  return handle.id
+}
+
+/** End a shell and drop its tab. The one before it is shown instead. */
+export function closeTerminal(store: StoreApi<RepoState>, id: string): void {
+  api.terminal.close(id)
+  releaseTerminal(id)
+  autoNameAttempted.delete(id)
+  renameRevision.delete(id)
+  const { terminals, activeTerminal } = store.getState()
+  const rest = terminals.filter((tab) => tab.id !== id)
+  const before = rest[Math.max(0, terminals.findIndex((tab) => tab.id === id) - 1)]
+  store.setState({
+    terminals: rest,
+    activeTerminal: activeTerminal === id ? (before?.id ?? null) : activeTerminal,
+    terminalOpen: rest.length > 0,
+  })
+  syncSavedAgentSessions()
+}
+
+/** Update an agent terminal's session display name (and tab title) and persist it if resumable. */
+export function setAgentSessionName(store: StoreApi<RepoState>, id: string, sessionName: string, options: { manual?: boolean } = {}): void {
+  const trimmed = sessionName.trim()
+  if (options.manual) {
+    autoNameAttempted.add(id)
+    renameRevision.set(id, (renameRevision.get(id) ?? 0) + 1)
+  }
+  let persistChanged = false
+  store.setState((state) => ({
+    terminals: state.terminals.map((tab) => {
+      if (tab.id !== id || !tab.agent) return tab
+      if ((tab.agent.sessionName ?? '') === trimmed) return tab
+      const { sessionName: _prev, ...restAgent } = tab.agent
+      const nextAgent = {
+        ...restAgent,
+        ...(trimmed ? { sessionName: trimmed } : {}),
+      }
+      if (nextAgent.id && nextAgent.sessionId) persistChanged = true
+      return {
+        ...tab,
+        title: agentTerminalTitle(nextAgent, tab.cwd),
+        agent: nextAgent,
+      }
+    }),
+  }))
+  if (persistChanged) syncSavedAgentSessions()
+}
+
+async function autoNameAgentSession(store: StoreApi<RepoState>, id: string, promptText: string): Promise<void> {
+  autoNameAttempted.add(id)
+  const revision = renameRevision.get(id) ?? 0
+  const meta = await api.ai
+    .agentSessionMeta({
+      prompt: promptText,
+      attachmentNames: [],
+      existingBranches: [],
+      needBranch: false,
+    })
+    .catch(() => ({ sessionName: cleanSessionTitle(promptText) }))
+  const nextName = meta.sessionName.trim()
+  if (!nextName) return
+  if ((renameRevision.get(id) ?? 0) !== revision) return
+  const current = store.getState().terminals.find((tab) => tab.id === id)
+  if (!current?.agent || current.agent.sessionName) return
+  setAgentSessionName(store, id, nextName)
+}
+
+/**
+ * Note what an agent in one of the terminals told of what it is doing, and remember its session id if reported.
+ * One the user started in a plain terminal, told by an agent plugin, makes that terminal an agent's from then on,
+ * called `agent` where the note said.
+ */
+export function agentStatusHeard(
+  store: StoreApi<RepoState>,
+  id: string,
+  status?: AgentStatus,
+  agent?: string,
+  sessionId?: string,
+  prompt?: string,
+): void {
+  const before = store.getState().terminals.find((tab) => tab.id === id)
+  const detected = agent ? findAgentByName(agent) : undefined
+  let persistChanged = false
+  store.setState((state) => ({
+    terminals: state.terminals.map((tab) => {
+      if (tab.id !== id) return tab
+      if (tab.agent) {
+        const nextId = tab.agent.id ?? detected?.id
+        const nextSessionId = sessionId ?? tab.agent.sessionId
+        const nextStatus = status ?? tab.agent.status
+        const nextSavedAt = sessionId && sessionId !== tab.agent.sessionId ? Date.now() : tab.agent.savedAt
+        if (
+          nextId !== tab.agent.id ||
+          nextSessionId !== tab.agent.sessionId ||
+          (nextStatus?.activity === 'ended') !== (tab.agent.status?.activity === 'ended')
+        ) {
+          persistChanged = true
+        }
+        return {
+          ...tab,
+          agent: {
+            ...tab.agent,
+            ...(nextId ? { id: nextId } : {}),
+            ...(nextSessionId ? { sessionId: nextSessionId } : {}),
+            ...(nextSavedAt !== undefined ? { savedAt: nextSavedAt } : {}),
+            ...(nextStatus ? { status: nextStatus } : {}),
+          },
+        }
+      }
+      // Found to be an agent's, the tab is named for it, as a session's is.
+      if (detected?.id && sessionId) persistChanged = true
+      const nextAgent = {
+        ...(detected?.id ? { id: detected.id } : {}),
+        name: agent ?? 'Agent',
+        task: '',
+        ...(sessionId ? { sessionId, savedAt: Date.now() } : {}),
+        ...(status ? { status } : {}),
+      }
+      return {
+        ...tab,
+        title: agentTerminalTitle(nextAgent, tab.cwd),
+        agent: nextAgent,
+      }
+    }),
+  }))
+  if (persistChanged) syncSavedAgentSessions()
+  const after = store.getState().terminals.find((tab) => tab.id === id)
+  const trimmedPrompt = prompt?.trim()
+  if (trimmedPrompt && after?.agent && !after.agent.sessionName && !autoNameAttempted.has(id)) {
+    void autoNameAgentSession(store, id, trimmedPrompt)
+  }
+  if (before && shouldNotifyAgentStatus(before.agent?.status?.activity, status)) {
+    const repoPath = store.getState().path
+    const cwd = after?.cwd ?? before.cwd ?? repoPath
+    const agentName = after?.agent?.name ?? agent ?? before.agent?.name ?? 'Agent'
+    const failed = status!.activity === 'failed'
+    useNotifications.getState().add({
+      kind: 'agent-complete',
+      title: failed ? `${agentName} failed` : `${agentName} completed`,
+      body: firstNonEmptyLine(status!.detail) || (failed ? 'The turn failed' : 'Finished'),
+      context: repoContextLabel(repoPath, cwd),
+      source: { kind: 'agent-terminal', repoPath, terminalId: id, cwd, agentName },
+    })
+  }
+}
+
+/**
+ * Note that a shell has ended. A plain shell that ended cleanly (`exit`, Ctrl+D) takes its tab with it;
+ * one that failed, or that ran an agent, stays, marked as exited, so what it last printed can still be read.
+ */
+export function terminalExited(store: StoreApi<RepoState>, id: string, exitCode: number): void {
+  const tab = store.getState().terminals.find((item) => item.id === id)
+  if (!tab) return
+  if (exitCode === 0 && !tab.agent) {
+    closeTerminal(store, id)
+    return
+  }
+  store.setState((state) => ({ terminals: state.terminals.map((item) => (item.id === id ? { ...item, exitCode } : item)) }))
+  if (tab.agent?.sessionId) syncSavedAgentSessions()
+  if (tab.agent && shouldNotifyAgentExit(true, tab.agent.status?.activity)) {
+    const repoPath = store.getState().path
+    const cwd = tab.cwd ?? repoPath
+    useNotifications.getState().add({
+      kind: 'agent-complete',
+      title: exitCode === 0 ? `${tab.agent.name} completed` : `${tab.agent.name} exited (${exitCode})`,
+      body: firstNonEmptyLine(tab.agent.task) || (exitCode === 0 ? 'Finished' : `Exited with code ${exitCode}`),
+      context: repoContextLabel(repoPath, cwd),
+      source: { kind: 'agent-terminal', repoPath, terminalId: id, cwd, agentName: tab.agent.name },
+    })
+  }
+}
+
+/** End every shell, because the repository's view is closing. */
+export function closeTerminals(store: StoreApi<RepoState>): void {
+  gone.add(store)
+  for (const tab of store.getState().terminals) {
+    api.terminal.close(tab.id)
+    releaseTerminal(tab.id)
+    autoNameAttempted.delete(tab.id)
+    renameRevision.delete(tab.id)
+  }
+  store.setState({ terminals: [], activeTerminal: null, terminalOpen: false })
+}

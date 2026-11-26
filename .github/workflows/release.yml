@@ -1,0 +1,237 @@
+# Builds opengit for macOS, Windows and Linux and publishes a GitHub release
+# when a version tag (v1.2.3, or v1.2.3-beta.1 for a prerelease) is pushed for a
+# commit on main:
+#
+#   git tag v0.2.0 && git push origin v0.2.0
+#
+# The version comes from the tag: it is written into package.json for the build
+# only, so the tag is the one place it has to be set.
+#
+# macOS release builds require the following repository/environment secrets for
+# Developer ID code signing and Apple notarization:
+#   CSC_LINK, CSC_KEY_PASSWORD, APPLE_API_KEY, APPLE_API_KEY_ID, APPLE_API_ISSUER
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+      - 'v[0-9]+.[0-9]+.[0-9]+-*'
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  NODE_VERSION: '24'
+
+jobs:
+  verify:
+    name: Verify tag
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Read the version from the tag
+        id: version
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          version="${tag#v}"
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Tag $tag is not a version tag like v1.2.3 or v1.2.3-beta.1"
+            exit 1
+          fi
+          prerelease=false
+          [[ "$version" == *-* ]] && prerelease=true
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+          echo "Releasing $version (prerelease: $prerelease)"
+
+      - name: Check the tagged commit is on main
+        run: |
+          git fetch origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::Tag $GITHUB_REF_NAME points at $GITHUB_SHA, which is not on main. Tag a commit on main."
+            exit 1
+          fi
+
+  test:
+    name: Typecheck and test
+    needs: verify
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck
+      - run: pnpm test
+
+  build:
+    name: Build (${{ matrix.name }})
+    needs: [verify, test]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS arm64
+            os: macos-latest
+          - name: Windows x64
+            os: windows-latest
+          - name: Linux x64
+            os: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    env:
+      VERSION: ${{ needs.verify.outputs.version }}
+    steps:
+      - name: Verify macOS signing and notarization secrets
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          APPLE_API_KEY_SECRET: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          missing=()
+          [[ -z "${CSC_LINK:-}" ]] && missing+=(CSC_LINK)
+          [[ -z "${CSC_KEY_PASSWORD:-}" ]] && missing+=(CSC_KEY_PASSWORD)
+          [[ -z "${APPLE_API_KEY_SECRET:-}" ]] && missing+=(APPLE_API_KEY)
+          [[ -z "${APPLE_API_KEY_ID:-}" ]] && missing+=(APPLE_API_KEY_ID)
+          [[ -z "${APPLE_API_ISSUER:-}" ]] && missing+=(APPLE_API_ISSUER)
+          if (( ${#missing[@]} > 0 )); then
+            echo "::error::Missing required macOS signing/notarization secrets: ${missing[*]}"
+            exit 1
+          fi
+
+          key_path="$RUNNER_TEMP/AuthKey_${APPLE_API_KEY_ID}.p8"
+          if [[ "$APPLE_API_KEY_SECRET" == *"BEGIN PRIVATE KEY"* ]]; then
+            printf '%s\n' "$APPLE_API_KEY_SECRET" > "$key_path"
+          else
+            printf '%s' "$APPLE_API_KEY_SECRET" | tr -d '\r\n ' | base64 --decode > "$key_path"
+          fi
+          chmod 600 "$key_path"
+
+          if ! grep -q "BEGIN PRIVATE KEY" "$key_path"; then
+            echo "::error::APPLE_API_KEY secret did not decode to a valid PEM .p8 private key"
+            exit 1
+          fi
+
+          echo "APPLE_API_KEY=$key_path" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@v5
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: Set the version from the tag
+        working-directory: apps/desktop
+        shell: bash
+        run: npm pkg set "version=$VERSION"
+
+      # The deb package needs a maintainer with an email, and package.json names no author.
+      - name: Set the package maintainer (Linux)
+        if: runner.os == 'Linux'
+        working-directory: apps/desktop
+        env:
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          npm pkg set "author.name=$OWNER" "author.email=$OWNER@users.noreply.github.com"
+          npm pkg set "homepage=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+
+      - name: Build, sign, and notarize installers (macOS)
+        if: runner.os == 'macOS'
+        working-directory: apps/desktop
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          REQUIRE_MAC_SIGNING: 'true'
+        run: pnpm run dist --publish never -c.mac.forceCodeSigning=true
+
+      - name: Build installers (Windows/Linux)
+        if: runner.os != 'macOS'
+        working-directory: apps/desktop
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: pnpm run dist --publish never
+
+      - name: Verify macOS signature and notarization
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          app="apps/desktop/release/mac-arm64/opengit.app"
+          if [[ ! -d "$app" ]]; then
+            echo "::error::Expected macOS app bundle at $app"
+            exit 1
+          fi
+          codesign --verify --deep --strict --verbose=2 "$app"
+          spctl --assess --type execute --verbose=4 "$app"
+          xcrun stapler validate "$app"
+
+      - name: Clean up temporary Apple API key
+        if: always() && runner.os == 'macOS'
+        shell: bash
+        run: |
+          if [[ -n "${APPLE_API_KEY:-}" && -f "$APPLE_API_KEY" ]]; then
+            rm -f "$APPLE_API_KEY"
+          fi
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: opengit-${{ env.VERSION }}-${{ runner.os }}
+          if-no-files-found: error
+          path: |
+            apps/desktop/release/*.dmg
+            apps/desktop/release/*.zip
+            apps/desktop/release/*.exe
+            apps/desktop/release/*.AppImage
+            apps/desktop/release/*.deb
+
+  publish:
+    name: Publish release
+    needs: [verify, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum -- * > SHA256SUMS.txt && cat SHA256SUMS.txt
+
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.verify.outputs.version }}
+          PRERELEASE: ${{ needs.verify.outputs.prerelease }}
+        run: |
+          flags=()
+          [[ "$PRERELEASE" == true ]] && flags+=(--prerelease)
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "opengit $VERSION" \
+            --generate-notes \
+            --verify-tag \
+            "${flags[@]}"

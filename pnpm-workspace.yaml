@@ -1,0 +1,9 @@
+packages:
+  - packages/*
+  - apps/*
+
+onlyBuiltDependencies:
+  - electron
+  - esbuild
+  # Ships prebuilt binaries for macOS and Windows; Linux compiles it here.
+  - node-pty

@@ -1,0 +1,93 @@
+/**
+ * Black-box interface for opengit's AI completions and agent chat sessions.
+ *
+ * The rest of the application talks only to this interface so the underlying
+ * model/agent engine can be swapped without changing callers, IPC, or the UI.
+ */
+import type {
+  AgentAttachment,
+  AgentAttachmentInfo,
+  AgentChatEvent,
+  AgentModelInfo,
+} from '../shared/agentChat'
+import type { AiCatalogProvider, AiModelRef, AiSettings } from '../shared/types'
+
+/** A single-turn text completion request (commit messages, explanations, conflict resolution, connection test). */
+export interface AiCompleteOptions {
+  system: string
+  prompt: string
+  /** Specific model to use; when omitted, uses the configured default model. */
+  model?: AiModelRef
+  /** Optional request timeout in milliseconds. */
+  timeoutMs?: number
+}
+
+export interface AiCompleteResult {
+  text: string
+  model: AgentModelInfo
+}
+
+/** Decision returned by the host before an agent tool runs. */
+export type AgentToolDecision = { block: true; reason: string } | undefined
+
+/** Callback invoked before a tool executes in an interactive agent chat session. */
+export type AgentToolApprovalHook = (call: {
+  toolCallId: string
+  toolName: string
+  input: unknown
+}) => Promise<AgentToolDecision>
+
+/** Attachment content prepared for sending to an agent session. */
+export interface PreparedAttachments {
+  text: string
+  images: Array<{ type: 'image'; data: string; mimeType: string }>
+  shown: AgentAttachmentInfo[]
+}
+
+/** Live handle to one interactive agent chat session. */
+export interface AgentChatSessionHandle {
+  /** Currently active model for this session, or null when none is configured. */
+  readonly model: AgentModelInfo | null
+  /** Whether the agent is currently streaming a turn. */
+  readonly isStreaming: boolean
+  /** Subscribe to normalized chat events emitted during turns. */
+  subscribe(listener: (event: AgentChatEvent) => void): () => void
+  /** Prepare file/image attachments for a prompt. */
+  prepareAttachments(attachments: AgentAttachment[]): Promise<PreparedAttachments>
+  /** Send a new user message (or steer an active run). */
+  prompt(message: string, images?: PreparedAttachments['images']): Promise<void>
+  /** Steer an in-progress run with additional input. */
+  steer(message: string, images?: PreparedAttachments['images']): Promise<void>
+  /** Abort the current run. */
+  abort(): Promise<void>
+  /** Switch the session's model to a configured model. */
+  setModel(provider: string, id: string): Promise<AgentModelInfo>
+  /** Re-validate or adopt a model after app AI settings change. */
+  syncModel(preferred: AiModelRef | null): Promise<void>
+  /** Release resources held by this session. */
+  dispose(): void
+}
+
+export interface CreateChatSessionOptions {
+  cwd: string
+  preferredModel?: AiModelRef | null
+  beforeToolCall: AgentToolApprovalHook
+}
+
+/** Black-box AI and agent chat engine. */
+export interface AiBackend {
+  /** Built-in providers offered in Preferences (excluding OAuth-only providers). */
+  listCatalogProviders(): Promise<AiCatalogProvider[]>
+  /** All models currently usable from app-configured providers. */
+  listAvailableModels(): Promise<AgentModelInfo[]>
+  /** Resolve a specific model or fall back to the active default model. */
+  resolveModel(preferred?: AiModelRef | null): Promise<AgentModelInfo | null>
+  /** Complete a single-turn prompt using a configured model. */
+  complete(options: AiCompleteOptions): Promise<AiCompleteResult>
+  /** Synchronize runtime providers and credentials with app settings. */
+  syncSettings(ai: AiSettings): Promise<void>
+  /** Create a new interactive agent chat session rooted in `cwd`. */
+  createChatSession(options: CreateChatSessionOptions): Promise<AgentChatSessionHandle>
+  /** Clean up any resources held by the backend. */
+  shutdown(): void
+}

@@ -1,0 +1,506 @@
+/**
+ * AI assistance: drafts commit messages, explains changes, writes pull request
+ * descriptions and suggests merge resolutions. Delegates all model requests to
+ * the app's unified `AiBackend`. With no provider configured, commit and stash
+ * messages come from a local heuristic instead.
+ */
+import { Buffer } from 'node:buffer'
+import { promises as fs } from 'node:fs'
+import path from 'node:path'
+import * as core from '@opengit/core/git'
+import { cleanSessionTitle, taskSlug } from '../shared/agents'
+import type { AgentSessionMeta, AiApi } from '../shared/api'
+import { isAiConfigured } from '../shared/settings'
+import type { AiModelRef, AiSettings, AppSettings } from '../shared/types'
+import type { AiBackend } from './aiBackend'
+
+/** Longest change fed to the model, in characters. */
+const MAX_DIFF_CHARS = 12_000
+const MAX_UNTRACKED_FILES = 20
+const MAX_UNTRACKED_FILE_BYTES = 4_000
+const TIMEOUT_MS = 90_000
+
+export interface AiContext {
+  backend: AiBackend
+  loadSettings: () => Promise<AppSettings>
+  saveSettings: (settings: AppSettings) => Promise<void>
+}
+
+async function openRepository(repoPath: string): Promise<core.Repo> {
+  const repo = await core.openRepo(repoPath)
+  if (!repo) throw new Error(`Not a git repository: ${repoPath}`)
+  return repo
+}
+
+/** A trimmed summary of a diff or show command, or `''` when there are no changes. */
+async function diffSummary(repo: core.Repo, base: string[]): Promise<string> {
+  const [names, stat, patch] = await Promise.all([
+    repo.text([...base, '--name-status']),
+    repo.text([...base, '--stat']),
+    repo.text([...base, '--unified=1']),
+  ])
+  return [names, stat, patch].filter(Boolean).join('\n\n').trim()
+}
+
+/** A trimmed summary of what a commit did, or of the staged changes when no commit is given. */
+async function changeSummary(repo: core.Repo, sha?: string): Promise<string> {
+  // `git show` handles the first commit too, where `<sha>^` does not exist.
+  const base = sha
+    ? ['show', '--format=', '--no-color', '--no-ext-diff', '--no-textconv', sha]
+    : ['diff', '--cached', '--no-color', '--no-ext-diff', '--no-textconv']
+  return (await diffSummary(repo, base)).slice(0, MAX_DIFF_CHARS)
+}
+
+function parseNameStatus(output: string): { status: string; path: string }[] {
+  return output
+    .split('\n')
+    .map((line) => line.split('\t'))
+    .filter((parts) => parts.length >= 2)
+    .map((parts) => ({ status: parts[0][0], path: parts[parts.length - 1] }))
+}
+
+/** File name and change kind of each staged change, e.g. `A\tsrc/app.ts`. */
+async function stagedNameStatus(repo: core.Repo): Promise<{ status: string; path: string }[]> {
+  return parseNameStatus(await repo.text(['diff', '--cached', '--name-status']))
+}
+
+/** File name and change kind of each change in a commit. */
+async function commitNameStatus(repo: core.Repo, sha: string): Promise<{ status: string; path: string }[]> {
+  return parseNameStatus(await repo.text(['show', '--format=', '--name-status', sha]))
+}
+
+/** Read a bounded UTF-8 preview of a regular file, detecting NUL bytes as binary. */
+async function readTextPreview(
+  filePath: string,
+  maxBytes: number,
+): Promise<{ content: string; truncated: boolean } | 'binary' | null> {
+  try {
+    const stat = await fs.lstat(filePath)
+    if (!stat.isFile()) return null
+    const bytesToRead = Math.min(stat.size, maxBytes)
+    if (bytesToRead === 0) return { content: '', truncated: false }
+    const handle = await fs.open(filePath, 'r')
+    try {
+      const buffer = Buffer.allocUnsafe(bytesToRead)
+      let bytesRead = 0
+      while (bytesRead < bytesToRead) {
+        const read = await handle.read(buffer, bytesRead, bytesToRead - bytesRead, bytesRead)
+        if (read.bytesRead === 0) break
+        bytesRead += read.bytesRead
+      }
+      const slice = buffer.subarray(0, bytesRead)
+      if (slice.includes(0)) return 'binary'
+      return { content: slice.toString('utf8'), truncated: stat.size > bytesRead }
+    } finally {
+      await handle.close()
+    }
+  } catch {
+    return null
+  }
+}
+
+/** Bounded summary of untracked non-ignored files in the working tree. */
+async function untrackedSummary(repo: core.Repo, maxChars: number): Promise<string> {
+  const out = (await repo.run(['ls-files', '--others', '--exclude-standard', '-z'])).stdout
+  const files = out.split('\0').filter(Boolean)
+  if (files.length === 0) return ''
+
+  const names = files.map((file) => `A\t${file}`).join('\n')
+  const sections: string[] = []
+  let totalLength = names.length
+
+  for (const file of files.slice(0, MAX_UNTRACKED_FILES)) {
+    const remaining = maxChars - totalLength - 2
+    if (remaining <= 0) break
+    const preview = await readTextPreview(path.join(repo.rootDir, file), Math.min(MAX_UNTRACKED_FILE_BYTES, remaining))
+    if (!preview) continue
+    let section: string
+    if (preview === 'binary') {
+      section = `Untracked binary file: ${file}`
+    } else if (preview.content === '') {
+      section = `Untracked empty file: ${file}`
+    } else {
+      section = `Untracked file: ${file}\n${preview.content}${preview.truncated ? '\n…' : ''}`
+    }
+    sections.push(section)
+    totalLength += section.length + 2
+  }
+
+  return [names, ...sections].filter(Boolean).join('\n\n').slice(0, maxChars)
+}
+
+/** Bounded summary of unstaged tracked diffs and untracked files in the working tree. */
+async function pendingSummary(repo: core.Repo): Promise<string> {
+  const [unstaged, untracked] = await Promise.all([
+    diffSummary(repo, ['diff', '--no-color', '--no-ext-diff', '--no-textconv']),
+    untrackedSummary(repo, MAX_DIFF_CHARS),
+  ])
+  return [unstaged, untracked].filter(Boolean).join('\n\n').slice(0, MAX_DIFF_CHARS)
+}
+
+const KIND: Record<string, string> = { A: 'Added', M: 'Modified', D: 'Deleted', R: 'Renamed', C: 'Copied', T: 'Changed type of' }
+
+/**
+ * The changes `git status --porcelain=v2` lists, each with the letter a commit
+ * or stash would record for it: an untracked file is an addition, a change that
+ * is staged counts as staged even when it has been edited further since, and an
+ * unmerged path counts as modified.
+ */
+export function changedFilesFromStatus(output: string): { status: string; path: string }[] {
+  const files: { status: string; path: string }[] = []
+  for (const line of output.split('\n')) {
+    if (line.startsWith('? ')) {
+      files.push({ status: 'A', path: line.slice(2) })
+      continue
+    }
+    // `1` is an ordinary change, `2` a rename or copy, `u` an unmerged path; `!` is an ignored file.
+    const kind = line.charAt(0)
+    if (kind !== '1' && kind !== '2' && kind !== 'u') continue
+    // An unchanged side is a dot: `.M` is modified in the working tree only, `M.` staged only.
+    const [index = '.', worktree = '.'] = line.slice(2, 4)
+    // Before the path come the kind, the two status letters, submodule flags, three modes and two
+    // object ids (three for an unmerged path). The path is the rest, spaces in it included; a rename
+    // is known by the name it is given, which comes before a tab and its old name.
+    const path = line.split(' ').slice(kind === 'u' ? 10 : 8).join(' ').split('\t')[0]
+    if (path) files.push({ status: kind === 'u' ? 'M' : index !== '.' ? index : worktree, path })
+  }
+  return files
+}
+
+/**
+ * A conventional-commit style message worked out from the files alone. It is
+ * only a starting point, but it is available offline and without a key.
+ */
+export function suggestCommitMessage(files: readonly { status: string; path: string }[]): string {
+  if (files.length === 0) return ''
+  const base = (file: { path: string }) => file.path.slice(file.path.lastIndexOf('/') + 1)
+  const lower = files.map((file) => file.path.toLowerCase())
+  const only = (status: string) => files.every((file) => file.status === status)
+  const allMatching = (pattern: RegExp) => lower.every((path) => pattern.test(path))
+
+  let type = 'feat'
+  if (allMatching(/(^|\/)[^/]*\.(test|spec)\.[jt]sx?$|^tests?\//)) type = 'test'
+  else if (allMatching(/\.md$|^docs?\//)) type = 'docs'
+  else if (allMatching(/(^|\/)(package(-lock)?\.json|tsconfig.*\.json|\.?eslint.*|\.?prettier.*|\.editorconfig|\.gitignore|dockerfile|makefile)$/)) type = 'chore'
+  else if (allMatching(/\.(css|scss|less|html)$/)) type = 'style'
+  else if (only('D')) type = 'chore'
+  else if (only('A')) type = 'feat'
+  else if (only('M')) type = 'fix'
+
+  const verb = only('A') ? 'add' : only('D') ? 'remove' : only('R') ? 'rename' : 'update'
+  const names = [...new Set(files.map(base))].slice(0, 3)
+  const more = files.length > names.length ? ` and ${files.length - names.length} more` : ''
+  const subject = `${type}: ${verb} ${names.join(', ')}${more}`.slice(0, 72)
+
+  const body = files
+    .slice(0, 10)
+    .map((file) => `- ${KIND[file.status] ?? 'Changed'} ${file.path}`)
+    .join('\n')
+  return body ? `${subject}\n\n${body}` : subject
+}
+
+/**
+ * A starting point for the message of a stash, from the files it holds. It is
+ * one line, the subject: a stash's message is a label, and the field it is
+ * typed into holds no line breaks.
+ */
+export function suggestStashMessage(files: readonly { status: string; path: string }[]): string {
+  if (files.length === 0) return ''
+  // A stash is work in progress rather than a finished change, so it says so instead of the type.
+  return suggestCommitMessage(files).split('\n')[0].replace(/^[a-z]+(?:\([^)]*\))?: /, 'WIP: ')
+}
+
+/**
+ * Strip the markdown fence a model tends to add around file contents. What
+ * was fenced comes back ending in the line ending that ended its last line,
+ * as a closing fence starts on a line of its own.
+ */
+export function unfence(text: string): string {
+  const fenced = /^```[^\n]*\n([\s\S]*?)\n```\s*$/.exec(text)
+  return fenced ? `${fenced[1]}\n` : text
+}
+
+/**
+ * A resolved file ends as the file being resolved ends: with a final line
+ * ending where that has one, without one where it has none. A model's answer
+ * cannot always say which, as a fence has the first and a trimmed reply the
+ * second, so the file says it.
+ */
+export function matchEndOf(text: string, original: string): string {
+  return original.endsWith('\n') ? (text.endsWith('\n') ? text : `${text}\n`) : text.replace(/\n+$/, '')
+}
+
+const COMMIT_SYSTEM =
+  'You write git commit messages. Reply with the commit message only: a summary line of at most 72 characters in conventional-commit form (type: subject), followed, when useful, by a blank line and a short body. No markdown, no quotes, no commentary.'
+const EXPLAIN_SYSTEM =
+  'You explain git commits to a developer. Reply in short markdown: one sentence on what the change does, then up to five bullets on the notable parts of the diff. No preamble.'
+const EXPLAIN_BRANCH_SYSTEM =
+  "You explain a git branch's changes to a developer. Reply in short markdown: one sentence summarising the purpose of the branch, then up to six bullets on the notable changes. No preamble."
+const RESOLVE_SYSTEM =
+  'You resolve git merge conflicts. Reply with the complete resolved file content only: no markdown fences, no markers, no commentary. Keep both sides when they change different things and follow the style of the surrounding code.'
+const SESSION_META_SYSTEM =
+  'You name coding agent sessions and git branches. Reply with JSON only: {"sessionName":"...","branchName":"..."} (omit branchName if not requested). sessionName must be a concise 2-6 word title in plain text (at most 50 characters, no quotes or markdown). branchName must be a valid lowercase git branch slug (2-5 words, letters/digits/hyphens with at most one "/" prefix like feat/ or fix/, at most 48 characters).'
+
+/** Normalize a candidate string into a safe, git-valid lowercase branch name, or '' if unusable. */
+export function sanitizeBranchName(raw: string): string {
+  const cleaned = raw
+    .normalize('NFKD')
+    .replace(/\p{M}+/gu, '')
+    .toLowerCase()
+    .replace(/\.lock(?:$|\/)/g, '-')
+    .replace(/[^a-z0-9/-]+/g, '-')
+    .replace(/\/+/g, '/')
+    .replace(/-+/g, '-')
+  const segments = cleaned
+    .split('/')
+    .map((segment) => segment.replace(/^-+|-+$/g, '').replace(/^\.+|\.+$/g, ''))
+    .filter(Boolean)
+    .slice(0, 2)
+  const joined = segments.join('/').slice(0, 48).replace(/[-/]+$/g, '')
+  if (!joined || joined === 'head' || joined.includes('..') || joined.includes('@{')) return ''
+  return joined
+}
+
+/** Return `candidate` or `<candidate>-2`, `<candidate>-3`, ... avoiding case-insensitive collisions with `existing`. */
+export function uniqueBranchName(candidate: string, existing: readonly string[]): string {
+  const taken = new Set(existing.map((item) => item.toLowerCase()))
+  const stem = candidate || 'agent'
+  if (!taken.has(stem.toLowerCase())) return stem
+  for (let attempt = 2; ; attempt++) {
+    const next = `${stem}-${attempt}`
+    if (!taken.has(next.toLowerCase())) return next
+  }
+}
+
+/** Deterministic offline fallback for session name and optional branch name. */
+export function fallbackSessionMeta(
+  prompt: string,
+  attachmentNames: readonly string[],
+  existingBranches: readonly string[],
+  needBranch: boolean,
+): AgentSessionMeta {
+  const trimmedPrompt = prompt.trim()
+  const attachmentLabel =
+    attachmentNames.length > 0
+      ? `Inspect ${attachmentNames[0]}${attachmentNames.length > 1 ? ` +${attachmentNames.length - 1}` : ''}`
+      : ''
+  const sessionName = cleanSessionTitle(trimmedPrompt) || cleanSessionTitle(attachmentLabel)
+  if (!needBranch) return { sessionName }
+  const branchStem = sanitizeBranchName(taskSlug(cleanSessionTitle(trimmedPrompt) || attachmentNames[0] || '')) || 'task'
+  return { sessionName, branchName: uniqueBranchName(branchStem, existingBranches) }
+}
+
+/** Parse the JSON returned by the AI model, falling back cleanly per field when malformed. */
+export function parseAgentSessionMeta(
+  raw: string,
+  fallback: AgentSessionMeta,
+  existingBranches: readonly string[],
+  needBranch: boolean,
+): AgentSessionMeta {
+  const unfenced = unfence(raw).trim()
+  const jsonText = unfenced.startsWith('{') ? unfenced : (unfenced.match(/\{[\s\S]*\}/)?.[0] ?? '')
+  let parsed: Record<string, unknown> | null = null
+  if (jsonText) {
+    try {
+      const value = JSON.parse(jsonText) as unknown
+      if (value && typeof value === 'object' && !Array.isArray(value)) parsed = value as Record<string, unknown>
+    } catch {
+      parsed = null
+    }
+  }
+  const aiSessionName = typeof parsed?.sessionName === 'string' ? cleanSessionTitle(parsed.sessionName, 60) : ''
+  const sessionName = aiSessionName || fallback.sessionName
+  if (!needBranch) return { sessionName }
+  const aiBranch = typeof parsed?.branchName === 'string' ? sanitizeBranchName(parsed.branchName) : ''
+  const branchName = aiBranch ? uniqueBranchName(aiBranch, existingBranches) : fallback.branchName
+  return { sessionName, branchName }
+}
+
+export function createAiApi(context: AiContext): AiApi {
+  const aiOf = async (): Promise<AiSettings> => (await context.loadSettings()).ai
+
+  const ask = async (system: string, prompt: string, whole = false, model?: AiModelRef): Promise<string> => {
+    const result = await context.backend.complete({ system, prompt, model, timeoutMs: TIMEOUT_MS })
+    return whole ? result.text : result.text.trim()
+  }
+
+  const withProvider = async <T>(fallback: () => Promise<T>, run: () => Promise<T>): Promise<T> => {
+    const ai = await aiOf()
+    return isAiConfigured(ai) ? run() : fallback()
+  }
+
+  /** Draft a commit message for staged changes (falling back to all pending changes), or for a commit when `sha` is given. */
+  async function commitMessage(repoPath: string, sha?: string): Promise<string> {
+    const repo = await openRepository(repoPath)
+    if (sha) {
+      return withProvider(
+        async () => suggestCommitMessage(await commitNameStatus(repo, sha)),
+        async () => {
+          const change = await changeSummary(repo, sha)
+          return change ? ask(COMMIT_SYSTEM, `Write a commit message for this change:\n\n${change}`) : ''
+        },
+      )
+    }
+    return withProvider(
+      async () => {
+        const staged = await stagedNameStatus(repo)
+        return suggestCommitMessage(staged.length > 0 ? staged : await workingNameStatus(repo))
+      },
+      async () => {
+        const staged = await changeSummary(repo)
+        if (staged) return ask(COMMIT_SYSTEM, `Write a commit message for these staged changes:\n\n${staged}`)
+        const pending = await pendingSummary(repo)
+        if (!pending) return ''
+        return ask(COMMIT_SYSTEM, `Write a commit message for these uncommitted changes:\n\n${pending}`)
+      },
+    )
+  }
+
+  /** A short description of the uncommitted changes, staged or not. */
+  async function stashMessage(repoPath: string): Promise<string> {
+    const repo = await openRepository(repoPath)
+    return withProvider(
+      async () => {
+        const staged = await stagedNameStatus(repo)
+        return suggestStashMessage(staged.length > 0 ? staged : await workingNameStatus(repo))
+      },
+      async () => {
+        const [staged, pending] = await Promise.all([changeSummary(repo), pendingSummary(repo)])
+        const combined = [staged, pending].filter(Boolean).join('\n\n').slice(0, MAX_DIFF_CHARS)
+        if (!combined) return ''
+        return ask(COMMIT_SYSTEM, `Write a short message describing the current uncommitted changes:\n\n${combined}`)
+      },
+    )
+  }
+
+  return {
+    async status() {
+      const ai = await aiOf()
+      if (!isAiConfigured(ai)) return { configured: false, model: null }
+      const resolved = await context.backend.resolveModel()
+      return {
+        configured: resolved !== null,
+        model: resolved ? { provider: resolved.provider, id: resolved.id } : null,
+      }
+    },
+
+    listCatalogProviders: () => context.backend.listCatalogProviders(),
+
+    listModels: () => context.backend.listAvailableModels(),
+
+    async updateSettings(ai) {
+      const settings = await context.loadSettings()
+      await context.saveSettings({ ...settings, ai })
+      await context.backend.syncSettings(ai)
+    },
+
+    async test(model) {
+      try {
+        const result = await context.backend.complete({
+          system: 'Reply with the single word: OK',
+          prompt: 'Hello',
+          model,
+          timeoutMs: TIMEOUT_MS,
+        })
+        return { ok: true, message: `Connected to ${result.model.name}: ${result.text.trim().slice(0, 60)}` }
+      } catch (error) {
+        let message = error instanceof Error ? error.message : String(error)
+        const cause = error instanceof Error ? error.cause : undefined
+        if (message === 'fetch failed' && cause instanceof Error) message = `The AI endpoint could not be reached: ${cause.message}`
+        return { ok: false, message }
+      }
+    },
+
+    commitMessage,
+
+    async explainCommit(repoPath, sha) {
+      const change = await changeSummary(await openRepository(repoPath), sha)
+      return ask(EXPLAIN_SYSTEM, `Explain this commit:\n\n${change}`)
+    },
+
+    async explainBranch(repoPath, branch, base) {
+      const repo = await openRepository(repoPath)
+      const [branchSha, baseSha] = await Promise.all([
+        repo.text(['rev-parse', '--verify', `${branch}^{commit}`]).catch(() => ''),
+        base && base !== branch ? repo.text(['merge-base', base, branch]).catch(() => '') : Promise.resolve(''),
+      ])
+      if (base && baseSha && branchSha && baseSha !== branchSha) {
+        const range = `${baseSha}..${branch}`
+        const [log, names, stat, patch] = await Promise.all([
+          repo.text(['log', '--oneline', '-n', '30', range]).catch(() => ''),
+          repo.text(['diff', '--no-color', '--name-status', baseSha, branch]).catch(() => ''),
+          repo.text(['diff', '--no-color', '--stat', baseSha, branch]).catch(() => ''),
+          repo.text(['diff', '--no-color', '--unified=1', baseSha, branch]).catch(() => ''),
+        ])
+        const diff = `${names}\n\n${stat}\n\n${patch}`.slice(0, MAX_DIFF_CHARS)
+        return ask(
+          EXPLAIN_BRANCH_SYSTEM,
+          `Explain the changes on branch "${branch}" compared to "${base}":\n\nCommits:\n${log}\n\nDiff:\n${diff}`,
+        )
+      }
+      const [log, change] = await Promise.all([
+        repo.text(['log', '--oneline', '-n', '10', branch]).catch(() => ''),
+        changeSummary(repo, branch).catch(() => ''),
+      ])
+      return ask(
+        EXPLAIN_BRANCH_SYSTEM,
+        `Explain the recent changes on branch "${branch}":\n\nRecent commits:\n${log}\n\nLatest commit diff:\n${change}`,
+      )
+    },
+
+    stashMessage,
+
+    async pullRequestDescription(repoPath, base, head) {
+      const repo = await openRepository(repoPath)
+      const [log, change] = await Promise.all([
+        repo.text(['log', '--oneline', `${base}..${head}`]).catch(() => ''),
+        changeSummary(repo, head).catch(() => ''),
+      ])
+      return ask(
+        'You write pull request descriptions. Reply in markdown with a "## Summary" section of up to five bullets and a "## Testing" section suggesting how to verify the change. No title, no commentary.',
+        `Commits:\n${log}\n\nLatest change:\n${change}`,
+      )
+    },
+
+    async resolveConflict(repoPath, path) {
+      const repo = await openRepository(repoPath)
+      const stages = await core.getMergeStages(repo, path)
+      if (stages.binary) throw new Error('This is a binary file; it cannot be merged as text.')
+      const resolved = await ask(RESOLVE_SYSTEM, `File: ${path}\nResolve this conflict. Return the whole file.\n\n${stages.result}`, true)
+      return matchEndOf(unfence(resolved), stages.result)
+    },
+
+    async agentSessionMeta(input) {
+      const attachments = input.attachmentNames ?? []
+      const existing = input.existingBranches ?? []
+      const fallback = fallbackSessionMeta(input.prompt, attachments, existing, input.needBranch)
+      if (!input.prompt.trim() && attachments.length === 0) return fallback
+      return withProvider(
+        async () => fallback,
+        async () => {
+          try {
+            const parts = [
+              input.needBranch ? 'Generate both sessionName and branchName.' : 'Generate sessionName only (omit branchName).',
+              input.prompt.trim() ? `Prompt:\n${input.prompt.trim().slice(0, 2000)}` : '',
+              attachments.length > 0 ? `Attached files: ${attachments.join(', ')}` : '',
+            ].filter(Boolean)
+            const result = await context.backend.complete({
+              system: SESSION_META_SYSTEM,
+              prompt: parts.join('\n\n'),
+              timeoutMs: 15_000,
+            })
+            return parseAgentSessionMeta(result.text, fallback, existing, input.needBranch)
+          } catch {
+            return fallback
+          }
+        },
+      )
+    },
+  }
+}
+
+/** File name and change kind of each change in the working tree, as a commit or a stash would hold it. */
+async function workingNameStatus(repo: core.Repo): Promise<{ status: string; path: string }[]> {
+  // Read untrimmed: porcelain v2 starts each record with its kind, and holds both paths of a rename on one line.
+  return changedFilesFromStatus((await repo.run(['status', '--porcelain=v2', '--untracked-files=all'])).stdout)
+}

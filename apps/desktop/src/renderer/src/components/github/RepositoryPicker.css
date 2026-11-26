@@ -1,0 +1,139 @@
+/* The GitHub repositories to pick one to clone from, in the Clone dialog. */
+.og-repo-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.og-repo-picker__bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.og-repo-picker__account {
+  flex: none;
+  width: 190px;
+}
+
+.og-repo-picker__search {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+}
+
+.og-repo-picker__search .og-input {
+  padding-left: 28px;
+}
+
+/* Centred on the 28px input, 8px in from its left edge. */
+.og-repo-picker__search-icon {
+  position: absolute;
+  left: 8px;
+  top: 7px;
+  width: 14px;
+  height: 14px;
+  color: var(--text-faint);
+  pointer-events: none;
+}
+
+.og-repo-picker__spin {
+  animation: og-spin 0.9s linear infinite;
+}
+
+.og-repo-picker__list {
+  height: 260px;
+  overflow-y: auto;
+  padding: 4px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius);
+  background: var(--bg-input);
+}
+
+.og-repo-picker__row {
+  display: grid;
+  grid-template-columns: minmax(0, auto) minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: var(--radius);
+  color: var(--text);
+  cursor: default;
+  white-space: nowrap;
+}
+
+.og-repo-picker__row--highlight {
+  background: var(--bg-hover);
+}
+
+.og-repo-picker__row--selected,
+.og-repo-picker__row--selected.og-repo-picker__row--highlight {
+  background: var(--bg-selected);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+.og-repo-picker__name {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.og-repo-picker__full {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.og-repo-picker__owner {
+  color: var(--text-muted);
+}
+
+.og-repo-picker__repo {
+  color: var(--text-strong);
+  font-weight: 500;
+}
+
+.og-repo-picker__flag {
+  flex: none;
+  width: 12px;
+  height: 12px;
+  margin-left: 2px;
+  color: var(--text-faint);
+}
+
+.og-repo-picker__description {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text-faint);
+  font-size: var(--font-size-sm);
+}
+
+/* With no description, the time keeps to the right. */
+.og-repo-picker__name + .og-repo-picker__time {
+  grid-column: 3;
+}
+
+.og-repo-picker__time {
+  color: var(--text-faint);
+  font-size: var(--font-size-xs);
+}
+
+.og-repo-picker__state {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 48px;
+  padding: 12px;
+  color: var(--text-muted);
+  text-align: center;
+}
+
+.og-repo-picker__list > .og-repo-picker__state:only-child {
+  height: 100%;
+}

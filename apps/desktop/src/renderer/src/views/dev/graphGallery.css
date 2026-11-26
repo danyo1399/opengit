@@ -1,0 +1,58 @@
+/* Development gallery for the commit graph: a toolbar, the graph and a status line. */
+
+.og-graph-gallery {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--bg-graph);
+}
+
+.og-graph-gallery__bar,
+.og-graph-gallery__status {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 0 16px;
+  background: var(--bg-panel);
+  white-space: nowrap;
+}
+
+.og-graph-gallery__bar {
+  height: 44px;
+  border-bottom: 1px solid var(--border);
+}
+
+.og-graph-gallery__status {
+  height: 30px;
+  border-top: 1px solid var(--border);
+  color: var(--text-strong);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  overflow: hidden;
+}
+
+.og-graph-gallery__title {
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.og-graph-gallery__note {
+  color: var(--text-muted);
+  font-size: var(--font-size-sm);
+}
+
+.og-graph-gallery__spacer {
+  flex: 1;
+}
+
+.og-graph-gallery__toggle[aria-pressed='true'] {
+  border-color: var(--border-soft);
+  background: var(--bg-active);
+  color: var(--text-strong);
+}
+
+.og-graph-gallery__stage {
+  flex: 1;
+  min-height: 0;
+}

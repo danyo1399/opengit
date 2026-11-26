@@ -1,0 +1,609 @@
+/**
+ * Encapsulated AI backend powered by `@earendil-works/pi-coding-agent`.
+ *
+ * Strictly app-only: never reads `~/.pi/agent`, `PI_CODING_AGENT_DIR`, or
+ * ambient provider API keys from `process.env`. All providers, models, and
+ * credentials come exclusively from opengit's own `AiSettings`.
+ */
+import type { AgentSessionEvent, ExtensionFactory, ModelRuntime, ProviderConfig } from '@earendil-works/pi-coding-agent'
+import { toolOutput, toolSummary, type AgentChatEvent, type AgentModelInfo } from '../shared/agentChat'
+import { DEFAULT_AI_SETTINGS, isProviderUsable } from '../shared/settings'
+import type { AiCatalogProvider, AiCustomModel, AiModelRef, AiSettings } from '../shared/types'
+import { readAttachments, type AttachmentImageTools } from './agentAttachments'
+import type { AgentChatSessionHandle, AiBackend, AiCompleteOptions, AiCompleteResult, CreateChatSessionOptions } from './aiBackend'
+import { logger } from './log'
+
+const log = logger('ai-backend')
+
+type PiSdk = typeof import('@earendil-works/pi-coding-agent')
+
+const DEFAULT_TIMEOUT_MS = 90_000
+
+/** Well-known providers listed first in the Preferences picker. */
+const FEATURED_PROVIDERS: readonly string[] = [
+  'anthropic',
+  'openai',
+  'google',
+  'openrouter',
+  'groq',
+  'deepseek',
+  'mistral',
+  'xai',
+  'fireworks',
+  'together',
+  'cerebras',
+]
+
+/** Internal/test or OAuth-only built-in providers hidden from API-key setup. */
+const EXCLUDED_CATALOG_PROVIDERS: ReadonlySet<string> = new Set(['faux', 'radius', 'typesafe'])
+
+/** Escape a literal header value so pi's config resolver never expands `$ENV` or executes `!cmd`. */
+function escapeLiteralConfigValue(value: string): string {
+  const escapedDollars = value.replace(/\$/g, '$$')
+  return escapedDollars.startsWith('!') ? `$!${escapedDollars.slice(1)}` : escapedDollars
+}
+
+function escapeHeaders(headers: Record<string, string> | undefined): Record<string, string> | undefined {
+  if (!headers) return undefined
+  const entries = Object.entries(headers)
+    .map(([k, v]) => [k.trim(), escapeLiteralConfigValue(v)] as const)
+    .filter(([k]) => k.length > 0)
+  return entries.length > 0 ? Object.fromEntries(entries) : undefined
+}
+
+/**
+ * In-memory CredentialStore fed strictly by opengit's `AiSettings`.
+ * Never touches `~/.pi/agent/auth.json`.
+ */
+class AppCredentialStore {
+  private keys = new Map<string, string>()
+
+  replace(next: Map<string, string>): void {
+    this.keys = new Map(next)
+  }
+
+  async read(providerId: string): Promise<{ type: 'api_key'; key: string } | undefined> {
+    const key = this.keys.get(providerId)
+    return key ? { type: 'api_key', key } : undefined
+  }
+
+  async list(): Promise<readonly { providerId: string; type: 'api_key' }[]> {
+    return [...this.keys.keys()].map((providerId) => ({ providerId, type: 'api_key' as const }))
+  }
+
+  async modify(
+    providerId: string,
+    fn: (current: { type: 'api_key'; key: string } | undefined) => Promise<{ type: 'api_key'; key: string } | undefined>,
+  ): Promise<{ type: 'api_key'; key: string } | undefined> {
+    const current = await this.read(providerId)
+    const next = await fn(current)
+    if (next?.key) this.keys.set(providerId, next.key)
+    else this.keys.delete(providerId)
+    return next
+  }
+
+  async delete(providerId: string): Promise<void> {
+    this.keys.delete(providerId)
+  }
+}
+
+interface RawModelLike {
+  provider: string
+  id: string
+  name?: string
+  input?: readonly string[]
+  reasoning?: boolean
+  api?: string
+  baseUrl?: string
+  contextWindow?: number
+  maxTokens?: number
+  cost?: { input: number; output: number; cacheRead: number; cacheWrite: number }
+}
+
+function toModelInfo(model: RawModelLike | undefined | null, providerNames: ReadonlyMap<string, string>): AgentModelInfo | null {
+  if (!model) return null
+  return {
+    provider: model.provider,
+    providerName: providerNames.get(model.provider) ?? model.provider,
+    id: model.id,
+    name: model.name || model.id,
+    images: model.input?.includes('image') ?? false,
+    reasoning: Boolean(model.reasoning),
+  }
+}
+
+function customModelConfig(
+  model: AiCustomModel,
+  defaults: { api?: string; baseUrl?: string },
+): NonNullable<ProviderConfig['models']>[number] {
+  return {
+    id: model.id.trim(),
+    name: model.name?.trim() || model.id.trim(),
+    ...(defaults.api ? { api: defaults.api as never } : {}),
+    ...(defaults.baseUrl ? { baseUrl: defaults.baseUrl } : {}),
+    input: model.images ? ['text', 'image'] : ['text'],
+    reasoning: model.reasoning ?? false,
+    contextWindow: model.contextWindow ?? 128_000,
+    maxTokens: model.maxTokens ?? 16_384,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+  }
+}
+
+function builtinModelToConfig(model: RawModelLike, baseUrl?: string): NonNullable<ProviderConfig['models']>[number] {
+  return {
+    id: model.id,
+    name: model.name || model.id,
+    api: model.api as never,
+    baseUrl: baseUrl ?? model.baseUrl,
+    input: (model.input?.includes('image') ? ['text', 'image'] : ['text']) as ('text' | 'image')[],
+    reasoning: Boolean(model.reasoning),
+    contextWindow: model.contextWindow ?? 128_000,
+    maxTokens: model.maxTokens ?? 16_384,
+    cost: model.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+  }
+}
+
+function formatCompletionError(error: unknown): Error {
+  if (error instanceof Error) {
+    const cause = error.cause
+    if (error.message === 'fetch failed' && cause instanceof Error) {
+      return new Error(`The AI endpoint could not be reached: ${cause.message}`)
+    }
+    return error
+  }
+  return new Error(String(error))
+}
+
+export interface CreatePiBackendOptions {
+  /** Directory inside opengit's userData folder for any runtime scratch files (never `~/.pi/agent`). */
+  agentDir: () => string
+  /** Initial AI settings loaded from disk. */
+  initialSettings?: AiSettings
+}
+
+export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
+  let sdkPromise: Promise<PiSdk> | null = null
+  let runtimePromise: Promise<ModelRuntime> | null = null
+  let currentSettings: AiSettings = options.initialSettings ?? DEFAULT_AI_SETTINGS
+  let syncQueue: Promise<void> = Promise.resolve()
+
+  const credentialStore = new AppCredentialStore()
+  /** Provider ids registered via `runtime.registerProvider`, tracked so removals can unregister cleanly. */
+  const registeredProviderIds = new Set<string>()
+  /** Provider ids explicitly enabled and usable in app settings. */
+  const activeProviderIds = new Set<string>()
+  /** Display names for configured providers (and built-ins). */
+  const providerNames = new Map<string, string>()
+  /** Snapshot of original unmodified built-in catalog models, captured before any user overrides. */
+  const builtinCatalogModels = new Map<string, RawModelLike[]>()
+  let catalogSnapshot: AiCatalogProvider[] | null = null
+
+  const loadSdk = (): Promise<PiSdk> => (sdkPromise ??= import('@earendil-works/pi-coding-agent'))
+
+  async function initRuntime(): Promise<ModelRuntime> {
+    const sdk = await loadSdk()
+    const runtime = await sdk.ModelRuntime.create({
+      credentials: credentialStore as never,
+      modelsPath: null,
+      allowModelNetwork: false,
+      refreshOnCreate: false,
+    })
+
+    // Capture the unmodified built-in catalog once, before applying user overrides.
+    const catalog: AiCatalogProvider[] = []
+    for (const provider of runtime.getProviders()) {
+      const models = runtime.getModels(provider.id) as unknown as RawModelLike[]
+      builtinCatalogModels.set(provider.id, models)
+      providerNames.set(provider.id, provider.name || provider.id)
+      // Exclude OAuth-only providers (OAuth sign-in is out of scope for now) and internal/test providers.
+      const hasApiKeyAuth = Boolean((provider as { auth?: { apiKey?: unknown } }).auth?.apiKey)
+      if (!hasApiKeyAuth || EXCLUDED_CATALOG_PROVIDERS.has(provider.id) || models.length === 0) continue
+      const defaultBaseUrl = (provider as { baseUrl?: string }).baseUrl || models[0]?.baseUrl
+      catalog.push({
+        id: provider.id,
+        name: provider.name || provider.id,
+        ...(defaultBaseUrl ? { defaultBaseUrl } : {}),
+        models: models.map((m) => toModelInfo(m, providerNames)!),
+      })
+    }
+    catalog.sort((a, b) => {
+      const ai = FEATURED_PROVIDERS.indexOf(a.id)
+      const bi = FEATURED_PROVIDERS.indexOf(b.id)
+      if (ai >= 0 && bi >= 0) return ai - bi
+      if (ai >= 0) return -1
+      if (bi >= 0) return 1
+      return a.name.localeCompare(b.name)
+    })
+    catalogSnapshot = catalog
+
+    await applySettingsToRuntime(runtime, currentSettings)
+    return runtime
+  }
+
+  const ensureRuntime = async (): Promise<ModelRuntime> => {
+    await syncQueue
+    if (!runtimePromise) {
+      runtimePromise = initRuntime().catch((error) => {
+        runtimePromise = null
+        throw error
+      })
+    }
+    return runtimePromise
+  }
+
+  async function applySettingsToRuntime(runtime: ModelRuntime, ai: AiSettings): Promise<void> {
+    const nextKeys = new Map<string, string>()
+    const nextRegistered = new Set<string>()
+    const nextActive = new Set<string>()
+
+    // Reset display names to built-ins before layering user provider names.
+    for (const entry of catalogSnapshot ?? []) providerNames.set(entry.id, entry.name)
+
+    const usableProviders = ai.providers.filter(isProviderUsable)
+
+    // Unregister any previously registered provider that is no longer active.
+    const nextUsableIds = new Set(usableProviders.map((p) => p.id))
+    for (const oldId of [...registeredProviderIds]) {
+      if (!nextUsableIds.has(oldId)) {
+        try {
+          runtime.unregisterProvider(oldId)
+        } catch (error) {
+          log.warn('failed to unregister removed provider', { providerId: oldId, error })
+        }
+        registeredProviderIds.delete(oldId)
+      }
+    }
+
+    for (const provider of usableProviders) {
+      providerNames.set(provider.id, provider.name || provider.id)
+      if (provider.kind === 'builtin') {
+        const baseModels = builtinCatalogModels.get(provider.id)
+        if (!baseModels) {
+          log.warn('unknown built-in provider in settings; skipping', { providerId: provider.id })
+          continue
+        }
+        nextKeys.set(provider.id, provider.apiKey.trim())
+        const baseUrl = provider.baseUrl?.trim().replace(/\/+$/, '') || undefined
+        const headers = escapeHeaders(provider.headers)
+        const extraModels = provider.models.filter((m) => m.id.trim().length > 0)
+
+        if (baseUrl || headers || extraModels.length > 0) {
+          const config: ProviderConfig = {
+            ...(baseUrl ? { baseUrl } : {}),
+            ...(headers ? { headers } : {}),
+          }
+          if (extraModels.length > 0) {
+            // `registerProvider` replaces the model list when `models` is provided,
+            // so preserve the built-in catalog and merge user-added models on top.
+            const defaultApi = baseModels[0]?.api
+            const defaultBaseUrl = baseUrl ?? baseModels[0]?.baseUrl
+            const merged = new Map<string, NonNullable<ProviderConfig['models']>[number]>()
+            for (const m of baseModels) merged.set(m.id, builtinModelToConfig(m, baseUrl))
+            for (const m of extraModels) merged.set(m.id.trim(), customModelConfig(m, { api: defaultApi, baseUrl: defaultBaseUrl }))
+            config.models = [...merged.values()]
+          }
+          try {
+            runtime.registerProvider(provider.id, config)
+            nextRegistered.add(provider.id)
+          } catch (error) {
+            log.warn('failed to apply built-in provider overrides', { providerId: provider.id, error })
+            continue
+          }
+        } else if (registeredProviderIds.has(provider.id)) {
+          runtime.unregisterProvider(provider.id)
+          registeredProviderIds.delete(provider.id)
+        }
+        nextActive.add(provider.id)
+      } else {
+        const baseUrl = provider.baseUrl?.trim().replace(/\/+$/, '')
+        const models = provider.models.filter((m) => m.id.trim().length > 0)
+        if (!baseUrl || models.length === 0) continue
+        const api = provider.api ?? 'openai-completions'
+        // Keyless local servers (Ollama, LM Studio, etc.) still need a non-empty placeholder for SDK clients.
+        nextKeys.set(provider.id, provider.apiKey.trim() || 'unused')
+        const headers = escapeHeaders(provider.headers)
+        try {
+          runtime.registerProvider(provider.id, {
+            name: provider.name || provider.id,
+            baseUrl,
+            api,
+            ...(headers ? { headers } : {}),
+            models: models.map((m) => customModelConfig(m, { api, baseUrl })),
+          })
+          nextRegistered.add(provider.id)
+          nextActive.add(provider.id)
+        } catch (error) {
+          log.warn('failed to register custom provider', { providerId: provider.id, error })
+        }
+      }
+    }
+
+    registeredProviderIds.clear()
+    for (const id of nextRegistered) registeredProviderIds.add(id)
+    activeProviderIds.clear()
+    for (const id of nextActive) activeProviderIds.add(id)
+
+    credentialStore.replace(nextKeys)
+    await runtime.refresh({ allowNetwork: false })
+  }
+
+  function getAppModels(runtime: ModelRuntime): RawModelLike[] {
+    const models: RawModelLike[] = []
+    for (const provider of currentSettings.providers) {
+      if (!activeProviderIds.has(provider.id)) continue
+      const providerModels = runtime.getModels(provider.id) as unknown as RawModelLike[]
+      models.push(...providerModels)
+    }
+    return models
+  }
+
+  function resolveRawModel(runtime: ModelRuntime, preferred?: AiModelRef | null): RawModelLike | null {
+    const candidates: Array<AiModelRef | null | undefined> = [preferred, currentSettings.defaultModel]
+    for (const ref of candidates) {
+      if (!ref || !activeProviderIds.has(ref.provider)) continue
+      const found = runtime.getModel(ref.provider, ref.id) as unknown as RawModelLike | undefined
+      if (found) return found
+    }
+    return getAppModels(runtime)[0] ?? null
+  }
+
+  async function syncSettings(ai: AiSettings): Promise<void> {
+    currentSettings = ai
+    if (!runtimePromise) return
+    const task = syncQueue.then(async () => {
+      const runtime = await runtimePromise!
+      await applySettingsToRuntime(runtime, currentSettings)
+    })
+    syncQueue = task.catch((error) => {
+      log.error('failed to sync AI settings', { error })
+    })
+    await task
+  }
+
+  async function listCatalogProviders(): Promise<AiCatalogProvider[]> {
+    await ensureRuntime()
+    return catalogSnapshot ?? []
+  }
+
+  async function listAvailableModels(): Promise<AgentModelInfo[]> {
+    const runtime = await ensureRuntime()
+    return getAppModels(runtime)
+      .map((model) => toModelInfo(model, providerNames))
+      .filter((model): model is AgentModelInfo => model !== null)
+  }
+
+  async function resolveModel(preferred?: AiModelRef | null): Promise<AgentModelInfo | null> {
+    const runtime = await ensureRuntime()
+    return toModelInfo(resolveRawModel(runtime, preferred), providerNames)
+  }
+
+  async function complete(req: AiCompleteOptions): Promise<AiCompleteResult> {
+    const runtime = await ensureRuntime()
+    const rawModel = req.model
+      ? activeProviderIds.has(req.model.provider)
+        ? (runtime.getModel(req.model.provider, req.model.id) as unknown as RawModelLike | undefined)
+        : undefined
+      : resolveRawModel(runtime)
+    if (!rawModel) {
+      throw new Error(
+        req.model
+          ? `The model ${req.model.provider}/${req.model.id} is not configured.`
+          : 'No AI model is configured. Add a provider and model in Preferences › AI.',
+      )
+    }
+    const timeoutMs = req.timeoutMs ?? DEFAULT_TIMEOUT_MS
+    let assistant
+    try {
+      assistant = await runtime.completeSimple(
+        rawModel as never,
+        {
+          systemPrompt: req.system,
+          messages: [{ role: 'user', content: req.prompt, timestamp: Date.now() }],
+        },
+        {
+          signal: AbortSignal.timeout(timeoutMs),
+          maxRetries: 0,
+        },
+      )
+    } catch (error) {
+      throw formatCompletionError(error)
+    }
+
+    if (assistant.stopReason === 'error') {
+      const detail = assistant.errorMessage?.trim() || 'The AI request failed.'
+      if (detail === 'fetch failed') throw new Error('The AI endpoint could not be reached.')
+      throw new Error(detail)
+    }
+
+    const text = assistant.content
+      .filter((part): part is { type: 'text'; text: string } => part.type === 'text')
+      .map((part) => part.text)
+      .join('')
+
+    if (!text.trim()) {
+      if (assistant.stopReason === 'length') {
+        const hadThinking = assistant.content.some(
+          (part) => part.type === 'thinking' && typeof (part as { thinking?: unknown }).thinking === 'string' && ((part as { thinking: string }).thinking).trim().length > 0,
+        )
+        throw new Error(
+          hadThinking
+            ? "The model reached the server's output limit while reasoning and never answered. Raise the limit on the server, or turn the model's reasoning down."
+            : "The model reached the server's output limit without answering. Raise the limit on the server.",
+        )
+      }
+      throw new Error('The model returned an empty answer.')
+    }
+
+    return {
+      text,
+      model: toModelInfo(rawModel, providerNames)!,
+    }
+  }
+
+  function forwardEvent(event: AgentSessionEvent, emit: (event: AgentChatEvent) => void): void {
+    switch (event.type) {
+      case 'message_update': {
+        const part = event.assistantMessageEvent
+        if (part.type === 'text_delta') emit({ type: 'text', delta: part.delta })
+        else if (part.type === 'thinking_start') emit({ type: 'thinking_start' })
+        else if (part.type === 'thinking_delta') emit({ type: 'thinking', delta: part.delta })
+        else if (part.type === 'thinking_end') emit({ type: 'thinking_end' })
+        else if (part.type === 'toolcall_start') emit({ type: 'toolcall_start' })
+        break
+      }
+      case 'message_end': {
+        const message = event.message as { role?: string; stopReason?: string; errorMessage?: string }
+        if (message.role !== 'assistant') break
+        emit({ type: 'message_end', error: message.stopReason === 'error' ? (message.errorMessage ?? 'The model failed.') : undefined })
+        break
+      }
+      case 'tool_execution_start':
+        emit({ type: 'tool_start', id: event.toolCallId, name: event.toolName, summary: toolSummary(event.toolName, event.args) })
+        break
+      case 'tool_execution_end':
+        emit({
+          type: 'tool_end',
+          id: event.toolCallId,
+          isError: event.isError,
+          output: toolOutput(event.result),
+          durationMs: (event as { durationMs?: number }).durationMs,
+        })
+        break
+      case 'auto_retry_start':
+        emit({ type: 'notice', tone: 'info', text: `Retrying (${event.attempt} of ${event.maxAttempts}): ${event.errorMessage}` })
+        break
+      case 'compaction_start':
+        emit({ type: 'notice', tone: 'info', text: 'Compacting the conversation…' })
+        break
+      case 'agent_settled':
+        emit({ type: 'settled', aborted: event.aborted })
+        break
+    }
+  }
+
+  async function createChatSession(sessionOptions: CreateChatSessionOptions): Promise<AgentChatSessionHandle> {
+    const sdk = await loadSdk()
+    const runtime = await ensureRuntime()
+    const agentDir = options.agentDir()
+
+    const approvalsExtension: ExtensionFactory = (agent) => {
+      agent.on('tool_call', async (event) => {
+        return sessionOptions.beforeToolCall({
+          toolCallId: event.toolCallId,
+          toolName: event.toolName,
+          input: event.input,
+        })
+      })
+    }
+
+    const settingsManager = sdk.SettingsManager.inMemory({})
+    const resourceLoader = new sdk.DefaultResourceLoader({
+      cwd: sessionOptions.cwd,
+      agentDir,
+      settingsManager,
+      extensionFactories: [{ name: 'opengit-approvals', factory: approvalsExtension, hidden: true }],
+      // Strictly app-only: never discover external ~/.pi/agent extensions, skills, prompts, or themes.
+      noExtensions: true,
+      noSkills: true,
+      noPromptTemplates: true,
+      noThemes: true,
+      packageCommandOutput: 'capture',
+    })
+    await resourceLoader.reload()
+
+    const initialModel = resolveRawModel(runtime, sessionOptions.preferredModel ?? currentSettings.chatModel)
+    const { session: agent } = await sdk.createAgentSession({
+      cwd: sessionOptions.cwd,
+      agentDir,
+      modelRuntime: runtime,
+      settingsManager,
+      resourceLoader,
+      ...(initialModel ? { model: initialModel as never } : {}),
+      sessionManager: sdk.SessionManager.inMemory(sessionOptions.cwd),
+    })
+
+    // Strictly expose only app-configured models (never an ambient env-var model picked by the SDK).
+    const activeModel = (): AgentModelInfo | null => {
+      const m = agent.model as unknown as RawModelLike | undefined
+      if (!m || !activeProviderIds.has(m.provider)) return null
+      // Re-resolve from runtime so updated names/capabilities are reflected.
+      const latest = (runtime.getModel(m.provider, m.id) as unknown as RawModelLike | undefined) ?? m
+      return toModelInfo(latest, providerNames)
+    }
+
+    const imageTools: AttachmentImageTools = {
+      detectSupportedImageMimeTypeFromFile: sdk.detectSupportedImageMimeTypeFromFile,
+      convertToPng: sdk.convertToPng,
+      resizeImage: sdk.resizeImage,
+      formatDimensionNote: sdk.formatDimensionNote,
+    }
+
+    const handle: AgentChatSessionHandle = {
+      get model() {
+        return activeModel()
+      },
+      get isStreaming() {
+        return agent.isStreaming
+      },
+      subscribe(listener) {
+        return agent.subscribe((event) => forwardEvent(event, listener))
+      },
+      prepareAttachments(attachments) {
+        return readAttachments(imageTools, attachments, sessionOptions.cwd)
+      },
+      async prompt(message, images) {
+        if (!activeModel()) {
+          throw new Error('No AI model is configured. Add a provider and model in Preferences › AI.')
+        }
+        await agent.prompt(message, images ? { images } : undefined)
+      },
+      async steer(message, images) {
+        if (!activeModel()) {
+          throw new Error('No AI model is configured. Add a provider and model in Preferences › AI.')
+        }
+        await agent.steer(message, images)
+      },
+      async abort() {
+        await agent.abort()
+      },
+      async setModel(provider, id) {
+        if (!activeProviderIds.has(provider)) {
+          throw new Error(`The model ${provider}/${id} is not configured.`)
+        }
+        const model = runtime.getModel(provider, id)
+        if (!model) throw new Error(`The model ${provider}/${id} is not available.`)
+        await agent.setModel(model)
+        return toModelInfo(model as unknown as RawModelLike, providerNames)!
+      },
+      async syncModel(preferred) {
+        const current = agent.model as unknown as RawModelLike | undefined
+        if (current && activeProviderIds.has(current.provider)) {
+          const refreshed = runtime.getModel(current.provider, current.id)
+          if (refreshed) {
+            await agent.setModel(refreshed)
+            return
+          }
+        }
+        const next = resolveRawModel(runtime, preferred ?? currentSettings.chatModel)
+        if (next) await agent.setModel(next as never)
+      },
+      dispose() {
+        agent.dispose()
+      },
+    }
+
+    return handle
+  }
+
+  return {
+    listCatalogProviders,
+    listAvailableModels,
+    resolveModel,
+    complete,
+    syncSettings,
+    createChatSession,
+    shutdown() {
+      // Sessions are disposed by the chat manager; nothing extra to tear down here.
+    },
+  }
+}

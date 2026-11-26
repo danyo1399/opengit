@@ -1,0 +1,639 @@
+/**
+ * Per-repository UI state: everything the repository's screens show, plus the
+ * basic actions for loading it. Git operations live in `state/actions/*` and
+ * take this store as their first argument.
+ */
+import { createContext, useContext } from 'react'
+import { createStore, useStore, type StoreApi } from 'zustand'
+import type {
+  Branch,
+  Commit,
+  FileChange,
+  GitflowConfig,
+  InProgressOperation,
+  RebaseStep,
+  Ref,
+  Remote,
+  Sha,
+  Stash,
+  Submodule,
+  Tag,
+  TextEncoding,
+  WorkingTreeStatus,
+  Worktree,
+} from '@opengit/core'
+import type { AppSettings, RepoChangeReason, RepoInfo } from '@shared/types'
+import type { AgentHooks, AgentStatus } from '@shared/agentStatus'
+import { gitContextKey, type AgentGitContext } from '@shared/agentChat'
+import { api, errorMessage } from '@renderer/api/client'
+import { loadPinnedRefs, prunePinnedRefs, savePinnedRefs } from '@renderer/state/pinnedRefs'
+import { activeBranchForAuto, graphRevisions, loadRefVisibility, pruneRefVisibility, resolveAutoRefs, saveRefVisibility, type RefVisibility } from '@renderer/state/refVisibility'
+
+/** What the centre of the repository view is showing: the graph, or one view over it. */
+export type CenterView =
+  | { kind: 'graph' }
+  | { kind: 'diff'; target: DiffTarget; path?: string; oldPath?: string; title?: string }
+  | { kind: 'file'; path: string; rev?: string; line?: number; editing?: boolean }
+  | { kind: 'blame'; path: string; rev?: string }
+  | { kind: 'history'; path: string }
+  | { kind: 'merge'; path?: string }
+  | { kind: 'rebase'; onto: string; steps: RebaseStep[] }
+  | { kind: 'search'; text: string; regex: boolean; caseSensitive: boolean; wholeWord: boolean }
+  /** An issue of the repository's service by its number; or of a service that tracks work apart from repositories, by its own name for it. */
+  | { kind: 'issue'; number: number; key?: string; tracker?: 'jira' | 'trello' }
+  /** A pull request of the repository on GitHub, by its number. */
+  | { kind: 'pullRequest'; number: number }
+
+/** A set of changes to show as a diff. */
+export type DiffTarget =
+  | { kind: 'unstaged' }
+  | { kind: 'staged' }
+  | { kind: 'worktree' }
+  | { kind: 'commit'; sha: string; parent?: number }
+  | { kind: 'range'; from: string; to: string; title: string }
+  /** The working tree compared with a commit: every change since it, committed or not. */
+  | { kind: 'againstWorktree'; sha: string }
+  | { kind: 'stash'; index: number }
+
+export interface UndoEntry {
+  id: number
+  /** What was done, e.g. "Merge feature". */
+  label: string
+  /** What undoing will do. */
+  description: string
+  undo: () => Promise<void>
+  redo: () => Promise<void>
+}
+
+/** A file's unsaved edits, kept for as long as the repository's view is open. */
+export interface FileDraft {
+  /** The edited text, with LF line endings and without a byte-order mark. */
+  text: string
+  /** The file as read when editing began: its line endings are kept, and it is what saving compares the file on disk with. */
+  base: string
+  /** The encoding the file is saved in: the one it was read in, unless another was chosen. */
+  encoding: TextEncoding
+  /** The encoding `base` was read in, which the file on disk is read in again to compare with it. */
+  readAs: TextEncoding
+}
+
+/** A shell running in the terminal panel. */
+export interface TerminalTab {
+  id: string
+  /** The shell's name, numbered once there are several: `zsh`, `zsh 2`. */
+  title: string
+  /** Set once the shell has ended; the tab stays until it is closed. */
+  exitCode: number | null
+  /** The folder the shell started in, when it is not the repository's own: an agent's worktree. */
+  cwd?: string
+  /** A coding agent the shell was started for, if any. */
+  agent?: {
+    /** Known agent id from `AGENTS`, when the agent is a known CLI rather than a custom command. */
+    id?: string
+    name: string
+    task: string
+    /** Optional short display name generated or chosen for the session. */
+    sessionName?: string
+    /** The agent's own session or conversation id, captured from its hooks/plugin so it can be resumed later. */
+    sessionId?: string
+    /** Epoch milliseconds when `sessionId` was recorded, kept stable across status updates. */
+    savedAt?: number
+    /** The agent can tell what it is doing: by hooks of this kind, given these settings to make it. */
+    live?: { hooks: AgentHooks; settings: string }
+    /** What it last told of what it is doing. */
+    status?: AgentStatus
+  }
+}
+
+export interface RepoState {
+  path: string
+  info: RepoInfo | null
+  loaded: boolean
+  loadError: string | null
+
+  /** The terminal panel's shells, the one on show, and whether the panel is in view. */
+  terminals: TerminalTab[]
+  activeTerminal: string | null
+  terminalOpen: boolean
+  /** Unsaved edits by file path, so that leaving a file does not lose them. */
+  drafts: Record<string, FileDraft>
+
+  status: WorkingTreeStatus | null
+  refs: Ref[]
+  branches: Branch[]
+  tags: Tag[]
+  remotes: Remote[]
+  stashes: Stash[]
+  submodules: Submodule[]
+  worktrees: Worktree[]
+  operation: InProgressOperation | null
+
+  /** Newest first; grows as the user scrolls or asks for more. */
+  commits: Commit[]
+  commitsExhausted: boolean
+  loadingCommits: boolean
+  /** Text filter applied to the graph; empty shows the normal history. */
+  graphFilter: string
+  /** Result of the graph filter, replacing `commits` when set. */
+  graphResults: Commit[] | null
+  /** The refs hidden from the graph, and the ones soloed in it. */
+  refVisibility: RefVisibility
+  /** Cached base branch ref (`refs/remotes/...` or `refs/heads/...`) for the active branch when Auto mode is enabled. */
+  branchBase: { branch: string; ref: string | null } | null
+  /** Refs pinned to the leftmost lanes of the graph, by full ref name. */
+  pinnedRefs: string[]
+  /** Gitflow's configuration, while it is initialised in the repository. */
+  gitflow: GitflowConfig | null
+
+  /** Selected commits; the first one is the primary selection. */
+  selected: Sha[]
+  /** Incremented whenever a commit is explicitly navigated to, so the graph scrolls to it even if already selected. */
+  revealRequest: number
+  /**
+   * What is open over the commit graph, or null for the graph itself. There is only ever one: opening
+   * another view replaces it, and closing it always comes back to the graph.
+   */
+  view: CenterView | null
+  /**
+   * Whether the right panel is open. It is closed until a row of the graph is
+   * clicked, and clicking that row again closes it.
+   */
+  panelOpen: boolean
+  /** Whether the agent chat panel is open on the right. */
+  chatOpen: boolean
+  /** Git commits, branches, and worktrees explicitly attached by the user as context for the agent chat. */
+  chatContext: AgentGitContext[]
+  /** Keys of pinned git context items already delivered to the current agent chat session. */
+  sentChatContextKeys: string[]
+  /** Incremented when git context is added to chat so the composer input can take focus. */
+  chatFocusRequests: number
+  /** The commit the right panel shows, or null for the working tree's changes and the commit box. */
+  inspected: Sha | null
+  leftFilter: string
+  commitMessage: string
+  amend: boolean
+  undoStack: UndoEntry[]
+  redoStack: UndoEntry[]
+
+  /** Load everything, or refresh it after a change on disk. */
+  init: () => Promise<void>
+  refresh: (reason?: RepoChangeReason) => Promise<void>
+  loadMoreCommits: () => Promise<void>
+  /** Select commits. While the right panel shows a commit, it follows the primary selection. */
+  select: (shas: readonly Sha[], primary?: Sha) => void
+  /** Open a view over the graph, in place of any open already. */
+  openView: (view: CenterView) => void
+  /** Close the view over the graph, back to the graph. */
+  closeView: () => void
+  /** Open the right panel on a commit, or on the working tree's changes with null. */
+  inspect: (sha: Sha | null) => void
+  /** Close the right panel, and clear the selection it was showing. */
+  closePanel: () => void
+  /** Open, close, or toggle the agent chat panel. */
+  toggleChat: (open?: boolean) => void
+  /** Attach one or more git context items to the agent chat and open the chat panel. */
+  addChatContext: (items: AgentGitContext | readonly AgentGitContext[]) => void
+  /** Remove one pinned git context item from the agent chat by key. */
+  removeChatContext: (key: string) => void
+  /** Clear all pinned git context items from the agent chat. */
+  clearChatContext: () => void
+  /** Replace all pinned git context items (e.g. restoring them after a failed send). */
+  setChatContext: (items: readonly AgentGitContext[]) => void
+  /** Mark git context item keys as delivered to the current agent chat session. */
+  markChatContextSent: (keys: readonly string[]) => void
+  /** Replace the set of git context item keys marked as delivered to the current session. */
+  setSentChatContextKeys: (keys: readonly string[]) => void
+  /** Go to a commit: the graph, with the commit selected and shown in the right panel. */
+  showCommit: (sha: Sha) => void
+  /** Set a file's unsaved edits, or clear them with null. */
+  editFile: (path: string, draft: FileDraft | null) => void
+  setGraphFilter: (text: string) => void
+  setLeftFilter: (text: string) => void
+  /** Keep what the graph hides or solos for the repository. The caller refreshes for the graph to follow. */
+  setRefVisibility: (next: RefVisibility) => void
+  /** Keep which refs are pinned to the left edge of the graph for this repository. */
+  setPinnedRefs: (next: readonly string[]) => void
+  setCommitMessage: (message: string, amend?: boolean) => void
+  pushUndo: (entry: Omit<UndoEntry, 'id'>) => void
+/** Take the most recent entry off, which is the last: undo goes back through the actions in reverse order. */
+  popUndo: () => UndoEntry | undefined
+  /** Put the most recent entry back, when its undo failed. */
+  putBackUndo: (entry: UndoEntry) => void
+  pushRedo: (entry: UndoEntry) => void
+  popRedo: () => UndoEntry | undefined
+  clearHistory: () => void
+}
+
+let nextUndoId = 1
+
+/** Whether a change warrants reloading refs and history, not just the status. */
+function isHeavy(reason: RepoChangeReason): boolean {
+  return reason !== 'worktree' && reason !== 'index'
+}
+
+export function createRepoStore(path: string, settings: () => AppSettings, initialInfo: RepoInfo | null = null): StoreApi<RepoState> {
+  // Only the latest refresh may write state: file watchers fire in bursts.
+  let refreshToken = 0
+  // Only the latest navigation request may keep loading older commits to find its target.
+  let revealToken = 0
+
+  const loadRefs = async () => {
+    const [refs, branches, tags, remotes, stashes, worktrees, submodules, gitflow] = await Promise.all([
+      api.git.refs(path),
+      api.git.branches(path),
+      api.git.tags(path),
+      api.git.remotes(path),
+      api.git.stashes(path),
+      api.git.worktrees(path),
+      api.git.submodules(path),
+      api.git.gitflowConfig(path),
+    ])
+    return { refs, branches, tags, remotes, stashes, worktrees, submodules, gitflow }
+  }
+
+  // Stash entries are commits too, so they are listed and drawn in the graph. What is walked follows
+  // what is hidden, soloed, or auto-focused: the refs are needed to know whether a rule still matches anything.
+  const loadCommits = async (
+    count: number,
+    refs: readonly Ref[],
+    stashes: readonly Stash[],
+    visibility: RefVisibility,
+    autoRevisions?: readonly string[],
+  ) => {
+    const limit = Math.max(count, settings().graph.pageSize)
+    const commits = await api.git.log(path, { limit, refs: graphRevisions(visibility, refs, stashes, autoRevisions) })
+    return { commits, commitsExhausted: commits.length < limit }
+  }
+
+  const computeAutoRevisions = (
+    state: Pick<RepoState, 'status' | 'operation' | 'branches' | 'refs' | 'branchBase'>,
+  ): string[] => {
+    const rebasing = state.operation?.type === 'rebase' ? state.operation.branch : undefined
+    const activeBranch = activeBranchForAuto(state.status?.head ?? null, rebasing)
+    const baseRef = state.branchBase && state.branchBase.branch === activeBranch ? state.branchBase.ref : null
+    return resolveAutoRefs({
+      head: state.status?.head ?? null,
+      rebasing,
+      branches: state.branches,
+      refs: state.refs,
+      baseRef,
+    }).revisions
+  }
+
+  /** Drops selected commits that are no longer in the loaded history. */
+  const pruneSelection = (commits: readonly Commit[], selected: readonly Sha[]) =>
+    selected.filter((sha) => commits.some((commit) => commit.sha === sha))
+
+  const store = createStore<RepoState>()((set, get) => ({
+    path,
+    info: initialInfo,
+    loaded: false,
+    loadError: null,
+    terminals: [],
+    activeTerminal: null,
+    terminalOpen: false,
+    drafts: {},
+    status: null,
+    refs: [],
+    branches: [],
+    tags: [],
+    remotes: [],
+    stashes: [],
+    submodules: [],
+    worktrees: [],
+    operation: null,
+    commits: [],
+    commitsExhausted: false,
+    loadingCommits: false,
+    graphFilter: '',
+    graphResults: null,
+    refVisibility: loadRefVisibility(path),
+    branchBase: null,
+    pinnedRefs: loadPinnedRefs(path),
+    gitflow: null,
+    selected: [],
+    revealRequest: 0,
+    view: null,
+    panelOpen: false,
+    chatOpen: false,
+    chatContext: [],
+    sentChatContextKeys: [],
+    chatFocusRequests: 0,
+    inspected: null,
+    leftFilter: '',
+    commitMessage: '',
+    amend: false,
+    undoStack: [],
+    redoStack: [],
+
+    init: async () => {
+      const state = get()
+      if (state.loaded || state.loadError) return
+      try {
+        await get().refresh('refs')
+      } catch {
+        // `refresh` records the error itself.
+      }
+    },
+
+    refresh: async (reason = 'worktree') => {
+      const token = ++refreshToken
+      const heavy = isHeavy(reason)
+      const first = !get().loaded
+      try {
+        const [info, status, operation] = await Promise.all([
+          first && !get().info ? api.repo.inspect(path) : Promise.resolve(get().info),
+          api.git.status(path),
+          api.git.operation(path),
+        ])
+        if (token !== refreshToken) return
+        set({ info, status, operation })
+
+        if (heavy || first) {
+          const refs = await loadRefs()
+          if (token !== refreshToken) return
+          set(refs)
+          // A rule for a ref that is gone, such as a branch deleted in a terminal, is dropped with the ref.
+          const visibility = pruneRefVisibility(get().refVisibility, refs.refs, refs.stashes)
+          if (visibility !== get().refVisibility) get().setRefVisibility(visibility)
+          const pinned = prunePinnedRefs(get().pinnedRefs, refs.refs)
+          if (pinned !== get().pinnedRefs) get().setPinnedRefs(pinned)
+
+          const rebasing = operation?.type === 'rebase' ? operation.branch : undefined
+          const activeBranch = activeBranchForAuto(status?.head ?? null, rebasing)
+          let branchBase = get().branchBase
+          if (visibility.auto && activeBranch) {
+            const validCached =
+              branchBase?.branch === activeBranch &&
+              branchBase.ref !== null &&
+              refs.refs.some((ref) => ref.name === branchBase?.ref)
+            if (!validCached) {
+              const ref = await api.git.branchBase(path, activeBranch).catch(() => null)
+              if (token !== refreshToken) return
+              branchBase = { branch: activeBranch, ref }
+              set({ branchBase })
+            }
+          } else if (!activeBranch && branchBase !== null) {
+            branchBase = null
+            set({ branchBase: null })
+          }
+          const autoRevisions = visibility.auto
+            ? computeAutoRevisions({ status, operation, branches: refs.branches, refs: refs.refs, branchBase })
+            : undefined
+
+          const commits = await loadCommits(get().commits.length, refs.refs, refs.stashes, visibility, autoRevisions)
+          if (token !== refreshToken) return
+          const activeFilter = get().graphFilter.trim()
+          const graphResults = activeFilter
+            ? await api.git.searchCommits(path, { text: activeFilter, sha: activeFilter, limit: 500 })
+            : null
+          if (token !== refreshToken) return
+          const sameFilter = activeFilter !== '' && get().graphFilter.trim() === activeFilter
+          set({
+            commits: commits.commits,
+            commitsExhausted: commits.commitsExhausted,
+            ...(sameFilter ? { graphResults } : {}),
+            selected: pruneSelection(sameFilter && graphResults ? graphResults : commits.commits, get().selected),
+          })
+        }
+        // Only now is there something to show: this avoids flashing an empty history.
+        set({ loaded: true, loadError: null })
+      } catch (error) {
+        if (token !== refreshToken) return
+        set({ loadError: errorMessage(error), loaded: true })
+      }
+    },
+
+    loadMoreCommits: async () => {
+      const { commits, commitsExhausted, loadingCommits } = get()
+      if (commitsExhausted || loadingCommits) return
+      set({ loadingCommits: true })
+      try {
+        const visibility = get().refVisibility
+        const autoRevisions = visibility.auto ? computeAutoRevisions(get()) : undefined
+        const next = await loadCommits(commits.length + settings().graph.pageSize, get().refs, get().stashes, visibility, autoRevisions)
+        if (get().loadingCommits) set(next)
+      } catch (error) {
+        set({ loadError: errorMessage(error) })
+      } finally {
+        set({ loadingCommits: false })
+      }
+    },
+
+    select: (shas, primary) => {
+      const unique = [...new Set(shas)]
+      const head = primary && unique.includes(primary) ? primary : unique[0]
+      set((state) => ({
+        selected: head ? [head, ...unique.filter((sha) => sha !== head)] : [],
+        inspected: state.inspected !== null && head ? head : state.inspected,
+      }))
+    },
+
+    openView: (view) => set({ view }),
+
+    closeView: () => set({ view: null }),
+
+    // The working tree's changes are not a commit, so showing them leaves no commit selected.
+    inspect: (sha) =>
+      set((state) => ({ panelOpen: true, inspected: sha, selected: sha === null ? [] : state.selected[0] !== sha ? [sha] : state.selected })),
+
+    closePanel: () => set({ panelOpen: false, inspected: null, selected: [] }),
+
+    toggleChat: (open) => set((state) => ({ chatOpen: open ?? !state.chatOpen })),
+
+    addChatContext: (incoming) =>
+      set((state) => {
+        const list = Array.isArray(incoming) ? incoming : [incoming]
+        if (list.length === 0) return { chatOpen: true, chatFocusRequests: state.chatFocusRequests + 1 }
+        const seen = new Set(state.chatContext.map(gitContextKey))
+        const next = [...state.chatContext]
+        for (const item of list) {
+          const key = gitContextKey(item)
+          if (seen.has(key)) continue
+          seen.add(key)
+          next.push(item)
+        }
+        return { chatOpen: true, chatContext: next, chatFocusRequests: state.chatFocusRequests + 1 }
+      }),
+
+    removeChatContext: (key) =>
+      set((state) => ({
+        chatContext: state.chatContext.filter((item) => gitContextKey(item) !== key),
+        sentChatContextKeys: state.sentChatContextKeys.filter((sentKey) => sentKey !== key),
+      })),
+
+    clearChatContext: () => set({ chatContext: [], sentChatContextKeys: [] }),
+
+    setChatContext: (items) =>
+      set((state) => {
+        const valid = new Set(items.map(gitContextKey))
+        return {
+          chatContext: [...items],
+          sentChatContextKeys: state.sentChatContextKeys.filter((key) => valid.has(key)),
+        }
+      }),
+
+    markChatContextSent: (keys) =>
+      set((state) => {
+        if (keys.length === 0) return state
+        const seen = new Set(state.sentChatContextKeys)
+        const next = [...state.sentChatContextKeys]
+        for (const key of keys) {
+          if (seen.has(key)) continue
+          seen.add(key)
+          next.push(key)
+        }
+        return next.length === state.sentChatContextKeys.length ? state : { sentChatContextKeys: next }
+      }),
+
+    setSentChatContextKeys: (keys) => set({ sentChatContextKeys: [...new Set(keys)] }),
+
+    showCommit: (sha) => {
+      const state = get()
+      const clearFilter = state.graphResults !== null && !state.graphResults.some((commit) => commit.sha === sha)
+      const nextRequest = state.revealRequest + 1
+      set({
+        view: null,
+        selected: [sha],
+        panelOpen: true,
+        inspected: sha,
+        revealRequest: nextRequest,
+        ...(clearFilter ? { graphFilter: '', graphResults: null } : {}),
+      })
+      const token = ++revealToken
+      const visible = clearFilter ? state.commits : (state.graphResults ?? state.commits)
+      if (visible.some((commit) => commit.sha === sha) || state.commitsExhausted) return
+      void (async () => {
+        let step = settings().graph.pageSize
+        const maxAutoLoad = Math.max(10_000, step * 20)
+        while (token === revealToken) {
+          const current = get()
+          if (current.selected[0] !== sha || current.commitsExhausted) return
+          if (current.commits.some((commit) => commit.sha === sha)) return
+          if (current.commits.length >= maxAutoLoad) return
+          const targetCount = Math.min(maxAutoLoad, current.commits.length + step)
+          const beforeRefresh = refreshToken
+          set({ loadingCommits: true })
+          try {
+            const autoRevisions = current.refVisibility.auto ? computeAutoRevisions(current) : undefined
+            const next = await loadCommits(targetCount, current.refs, current.stashes, current.refVisibility, autoRevisions)
+            if (token !== revealToken || beforeRefresh !== refreshToken) return
+            const grew = next.commits.length > current.commits.length
+            set({ commits: next.commits, commitsExhausted: next.commitsExhausted })
+            if (!grew || next.commits.some((commit) => commit.sha === sha) || next.commitsExhausted) return
+          } catch (error) {
+            if (token === revealToken) set({ loadError: errorMessage(error) })
+            return
+          } finally {
+            if (token === revealToken) set({ loadingCommits: false })
+          }
+          step *= 2
+        }
+      })()
+    },
+
+    editFile: (path, draft) =>
+      set((state) => {
+        if (draft === null) {
+          const { [path]: _removed, ...drafts } = state.drafts
+          return { drafts }
+        }
+        return { drafts: { ...state.drafts, [path]: draft } }
+      }),
+
+
+    setGraphFilter: async (text) => {
+      const trimmed = text.trim()
+      set((state) => ({ graphFilter: text, graphResults: trimmed ? (state.graphResults ?? []) : null }))
+      if (!trimmed) return
+      try {
+        const results = await api.git.searchCommits(path, { text: trimmed, sha: trimmed, limit: 500 })
+        if (get().graphFilter.trim() === trimmed) set({ graphResults: results })
+      } catch (error) {
+        set({ graphFilter: '', graphResults: null, loadError: errorMessage(error) })
+      }
+    },
+
+    setLeftFilter: (text) => set({ leftFilter: text }),
+
+    setRefVisibility: (next) => {
+      saveRefVisibility(path, next)
+      set({ refVisibility: next })
+    },
+
+    setPinnedRefs: (next) => {
+      const list = [...next]
+      savePinnedRefs(path, list)
+      set({ pinnedRefs: list })
+    },
+
+    setCommitMessage: (message, amend = false) => set({ commitMessage: message, amend }),
+
+    pushUndo: (entry) =>
+      set((state) => ({
+        undoStack: [...state.undoStack.slice(-49), { ...entry, id: nextUndoId++ }],
+        // A new action invalidates the redo history.
+        redoStack: [],
+      })),
+
+    popUndo: () => {
+      const entry = get().undoStack.at(-1)
+      if (entry) set((state) => ({ undoStack: state.undoStack.slice(0, -1) }))
+      return entry
+    },
+
+    putBackUndo: (entry) => set((state) => ({ undoStack: [...state.undoStack, entry] })),
+
+    pushRedo: (entry) => set((state) => ({ redoStack: [...state.redoStack, entry] })),
+
+    popRedo: () => {
+      const entry = get().redoStack.at(-1)
+      if (entry) set((state) => ({ redoStack: state.redoStack.slice(0, -1) }))
+      return entry
+    },
+
+    clearHistory: () => set({ undoStack: [], redoStack: [] }),
+  }))
+
+  return store
+}
+
+/** The store of the repository being displayed; provided by the tab's view. */
+export const RepoContext = createContext<StoreApi<RepoState> | null>(null)
+
+/** Read the current repository's state. Re-renders only when the selected value changes. */
+export function useRepo<T>(selector: (state: RepoState) => T): T {
+  const store = useContext(RepoContext)
+  if (!store) throw new Error('useRepo must be used inside a repository view')
+  return useStore(store, selector)
+}
+
+export const useRepoStore = (): StoreApi<RepoState> => {
+  const store = useContext(RepoContext)
+  if (!store) throw new Error('useRepoStore must be used inside a repository view')
+  return store
+}
+
+/** Files with unstaged or untracked changes. */
+export function unstagedFiles(status: WorkingTreeStatus | null): FileChange[] {
+  return (status?.files ?? []).filter((file) => file.unstaged || file.untracked)
+}
+
+/** Files with staged changes. */
+export function stagedFiles(status: WorkingTreeStatus | null): FileChange[] {
+  return (status?.files ?? []).filter((file) => file.staged)
+}
+
+/**
+ * The branch a stopped rebase belongs to. HEAD is detached then, but that
+ * branch is still the one to show as checked out.
+ */
+export function rebasingBranch(state: RepoState): string | undefined {
+  const operation = state.operation
+  return operation?.type === 'rebase' ? operation.branch : undefined
+}
+
+/** Conflicted files, whether or not a merge operation is in progress. */
+export function conflictedFiles(status: WorkingTreeStatus | null): FileChange[] {
+  return (status?.files ?? []).filter((file) => file.conflicted)
+}

@@ -1,0 +1,160 @@
+import { BrowserWindow, nativeTheme, safeStorage } from 'electron'
+import { promises as fs } from 'node:fs'
+import path from 'node:path'
+import { validAgentAccess } from '../shared/agentChat'
+import {
+  DEFAULT_SETTINGS,
+  mergeSettings,
+  normalizeAgentConfigs,
+  normalizeAiSettings,
+  normalizeCustomTerminal,
+  themeBackgroundColor,
+  validZoom,
+  visibleGraphColumnCount,
+  type SettingsPatch,
+} from '../shared/settings'
+import type { AiSettings, AppSettings, ThemeId } from '../shared/types'
+import { logger } from './log'
+import { activeProfileDataDir } from './profiles'
+
+const log = logger('settings')
+
+export { DEFAULT_SETTINGS }
+
+/** What is written to disk: provider API keys are encrypted when the OS provides a keychain. */
+type StoredSettings = Omit<AppSettings, 'ai' | 'agents'> & {
+  ai?: unknown
+  agents?: Partial<AppSettings['agents']> & { piAccess?: unknown }
+  /** Encrypted API keys by provider id. */
+  providerKeysEncrypted?: Record<string, string>
+  /** Legacy single encrypted API key (migrated on load). */
+  apiKeyEncrypted?: string
+}
+
+let cache: AppSettings | null = null
+
+function settingsFile(): string {
+  return path.join(activeProfileDataDir(), 'settings.json')
+}
+
+/** The OS keychain is only usable on some setups; without it keys are stored in plain text. */
+function canEncrypt(): boolean {
+  try {
+    return safeStorage.isEncryptionAvailable()
+  } catch {
+    return false
+  }
+}
+
+function decrypt(text: string): string {
+  try {
+    return safeStorage.decryptString(Buffer.from(text, 'base64'))
+  } catch (error) {
+    log.warn('a stored AI key could not be decrypted; it is left empty', { error })
+    return ''
+  }
+}
+
+function encrypt(text: string): string | null {
+  try {
+    return safeStorage.encryptString(text).toString('base64')
+  } catch {
+    return null
+  }
+}
+
+export async function loadSettings(): Promise<AppSettings> {
+  if (cache) return cache
+  const base = DEFAULT_SETTINGS
+  let stored: Partial<StoredSettings> = {}
+  try {
+    stored = JSON.parse(await fs.readFile(settingsFile(), 'utf8')) as Partial<StoredSettings>
+  } catch (error) {
+    /* First run, or an unreadable file: use the defaults. */
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') log.info('no settings file yet; using the defaults', { file: settingsFile() })
+    else log.error('settings file unreadable; using the defaults', { file: settingsFile(), error })
+  }
+  const { ai, agents, apiKeyEncrypted, providerKeysEncrypted, ...rest } = stored
+  const decryptedKeys: Record<string, string> = {}
+  if (providerKeysEncrypted && typeof providerKeysEncrypted === 'object') {
+    for (const [id, cipher] of Object.entries(providerKeysEncrypted)) {
+      if (typeof cipher === 'string' && cipher) decryptedKeys[id] = decrypt(cipher)
+    }
+  }
+  const legacyApiKey = apiKeyEncrypted ? decrypt(apiKeyEncrypted) : undefined
+  const normalizedAi = normalizeAiSettings(ai, { decryptedKeys, legacyApiKey })
+  const rawAccess = agents?.chatAccess ?? agents?.piAccess
+  const { piAccess: _legacyPiAccess, ...cleanAgents } = agents ?? {}
+  const graph = { ...base.graph, ...(rest.graph ?? {}) }
+  if (visibleGraphColumnCount(graph) === 0) graph.showMessage = true
+  cache = {
+    ...base,
+    ...rest,
+    zoom: validZoom(rest.zoom),
+    systemNotifications: typeof rest.systemNotifications === 'boolean' ? rest.systemNotifications : base.systemNotifications,
+    customTerminal: normalizeCustomTerminal(rest.customTerminal),
+    graph,
+    ai: normalizedAi,
+    agents: {
+      ...base.agents,
+      ...cleanAgents,
+      terminal: typeof cleanAgents.terminal === 'string' ? cleanAgents.terminal : base.agents.terminal,
+      chatAccess: validAgentAccess(rawAccess),
+      chatMinimalView: typeof cleanAgents.chatMinimalView === 'boolean' ? cleanAgents.chatMinimalView : base.agents.chatMinimalView,
+      configs: normalizeAgentConfigs(cleanAgents.configs),
+    },
+  }
+  return cache
+}
+
+export async function saveSettings(settings: AppSettings): Promise<void> {
+  cache = settings
+  const encryptAvailable = canEncrypt()
+  const providerKeysEncrypted: Record<string, string> = {}
+  const storedProviders = settings.ai.providers.map((provider) => {
+    if (provider.apiKey && encryptAvailable) {
+      const cipher = encrypt(provider.apiKey)
+      if (cipher) {
+        providerKeysEncrypted[provider.id] = cipher
+        return { ...provider, apiKey: '' }
+      }
+    }
+    return provider
+  })
+  const storedAi: AiSettings = {
+    ...settings.ai,
+    providers: storedProviders,
+  }
+  const stored: StoredSettings = {
+    ...settings,
+    ai: storedAi,
+    ...(Object.keys(providerKeysEncrypted).length > 0 ? { providerKeysEncrypted } : {}),
+  }
+  await fs.mkdir(path.dirname(settingsFile()), { recursive: true })
+  await fs.writeFile(settingsFile(), `${JSON.stringify(stored, null, 2)}\n`, 'utf8')
+  log.debug('settings saved', { file: settingsFile(), encryptedKeys: Object.keys(providerKeysEncrypted).length })
+}
+
+/** Apply a partial update on top of the current settings and persist it. */
+export async function updateSettings(patch: SettingsPatch): Promise<AppSettings> {
+  const current = await loadSettings()
+  const next = mergeSettings(current, patch)
+  await saveSettings(next)
+  return next
+}
+
+/** Zoom the windows' pages to `zoom` percent: every window's, unless some are named. */
+export function applyZoom(zoom: number, windows: BrowserWindow[] = BrowserWindow.getAllWindows()): void {
+  for (const window of windows) {
+    if (!window.isDestroyed()) window.webContents.setZoomFactor(validZoom(zoom) / 100)
+  }
+}
+
+/** Sync Electron's native theme source and window background color to `theme`. */
+export function applyWindowTheme(theme: ThemeId, windows: BrowserWindow[] = BrowserWindow.getAllWindows()): void {
+  nativeTheme.themeSource = theme
+  const background = themeBackgroundColor(theme)
+  for (const window of windows) {
+    if (!window.isDestroyed()) window.setBackgroundColor(background)
+  }
+}

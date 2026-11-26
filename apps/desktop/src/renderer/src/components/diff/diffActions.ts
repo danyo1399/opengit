@@ -1,0 +1,255 @@
+import type { DiffLine, LineSelection } from '@opengit/core'
+import type { DiffModel, HunkModel, Side } from './diffModel'
+import type { DiffLayout } from './diffTypes'
+
+/** A changed line targeted by pointer hover or right-click; `hunk` is `HunkModel.index`. */
+export interface HoveredLine {
+  hunk: number
+  line: number
+  side: Side
+}
+
+/** Result of resolving what a right-click inside a diff row should act on. */
+export interface ContextTarget {
+  kind: 'selection' | 'line' | 'hunk' | 'none'
+  lineSelections: LineSelection[]
+  lineCount: number
+  highlightLine: HoveredLine | null
+  hunkSource: number
+  copyText: string
+}
+
+/**
+ * The changed line under the pointer on `row` of `hunk`.
+ * In split layout, only the side under the pointer matches (vacant/context cells return null);
+ * in inline layout, whichever changed line the row holds matches from either gutter or code cell.
+ */
+export function hoveredLineAt(hunk: HunkModel, row: number, side: Side | null, layout: DiffLayout): HoveredLine | null {
+  if (hunk.source < 0) return null
+  const model = hunk.rows[row]
+  if (!model) return null
+  const lines = hunk.hunk.lines
+  if (layout === 'split') {
+    if (side === 'old' && model.old >= 0 && lines[model.old]?.type === 'delete') {
+      return { hunk: hunk.index, line: model.old, side: 'old' }
+    }
+    if (side === 'new' && model.new >= 0 && lines[model.new]?.type === 'insert') {
+      return { hunk: hunk.index, line: model.new, side: 'new' }
+    }
+    return null
+  }
+  if (model.old >= 0 && lines[model.old]?.type === 'delete') {
+    return { hunk: hunk.index, line: model.old, side: 'old' }
+  }
+  if (model.new >= 0 && lines[model.new]?.type === 'insert') {
+    return { hunk: hunk.index, line: model.new, side: 'new' }
+  }
+  return null
+}
+
+/**
+ * Converts a `DiffView` selection (keyed by `HunkModel.index`) into `LineSelection[]`
+ * keyed by `HunkModel.source` in display order, skipping inter-hunk unchanged segments.
+ */
+export function selectionToLineSelections(
+  model: DiffModel,
+  selection: ReadonlyMap<number, ReadonlySet<number>>,
+): LineSelection[] {
+  const out: LineSelection[] = []
+  for (const hunk of model.hunks) {
+    if (hunk.source < 0) continue
+    const picked = selection.get(hunk.index)
+    if (!picked || picked.size === 0) continue
+    const lines = [...picked].sort((a, b) => a - b)
+    out.push({ hunk: hunk.source, lines })
+  }
+  return out
+}
+
+/** Text of all picked lines in `selection`, in display order, joined by newlines. */
+export function selectedLinesText(model: DiffModel, selection: ReadonlyMap<number, ReadonlySet<number>>): string {
+  const texts: string[] = []
+  for (const hunk of model.hunks) {
+    if (hunk.source < 0) continue
+    const picked = selection.get(hunk.index)
+    if (!picked || picked.size === 0) continue
+    for (const index of [...picked].sort((a, b) => a - b)) {
+      const line = hunk.hunk.lines[index]
+      if (line) texts.push(line.text)
+    }
+  }
+  return texts.join('\n')
+}
+
+function lineAtCell(hunk: HunkModel, row: number, side: Side | null, layout: DiffLayout): DiffLine | null {
+  const model = hunk.rows[row]
+  if (!model) return null
+  const lines = hunk.hunk.lines
+  if (layout === 'split') {
+    if (side === 'old') return model.old >= 0 ? (lines[model.old] ?? null) : null
+    if (side === 'new') return model.new >= 0 ? (lines[model.new] ?? null) : null
+    return null
+  }
+  const index = model.old >= 0 ? model.old : model.new
+  return index >= 0 ? (lines[index] ?? null) : null
+}
+
+/**
+ * Resolves what a right-click on `(hunk, row, side)` targets:
+ * - if the clicked changed line is inside the current selection, targets the whole selection;
+ * - if the clicked line is an unselected changed line, targets just that single line;
+ * - otherwise (context or vacant cell), targets only the hunk (if any) and copies the cell's line text.
+ */
+export function resolveContextTarget(
+  model: DiffModel,
+  selection: ReadonlyMap<number, ReadonlySet<number>>,
+  hunk: HunkModel,
+  row: number,
+  side: Side | null,
+  layout: DiffLayout,
+): ContextTarget {
+  const under = hoveredLineAt(hunk, row, side, layout)
+  const clickedLine = lineAtCell(hunk, row, side, layout)
+
+  if (under && selection.get(hunk.index)?.has(under.line)) {
+    const lineSelections = selectionToLineSelections(model, selection)
+    const lineCount = lineSelections.reduce((sum, item) => sum + item.lines.length, 0)
+    return {
+      kind: lineCount > 1 ? 'selection' : 'line',
+      lineSelections,
+      lineCount,
+      highlightLine: null,
+      hunkSource: hunk.source,
+      copyText: selectedLinesText(model, selection),
+    }
+  }
+
+  if (under) {
+    return {
+      kind: 'line',
+      lineSelections: [{ hunk: hunk.source, lines: [under.line] }],
+      lineCount: 1,
+      highlightLine: under,
+      hunkSource: hunk.source,
+      copyText: hunk.hunk.lines[under.line]?.text ?? '',
+    }
+  }
+
+  return {
+    kind: hunk.source >= 0 ? 'hunk' : 'none',
+    lineSelections: [],
+    lineCount: 0,
+    highlightLine: null,
+    hunkSource: hunk.source,
+    copyText: clickedLine?.text ?? '',
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Native character-level DOM selection helpers
+// ---------------------------------------------------------------------------
+
+/** Structural equality for hunk->line-index maps, avoiding redundant React state updates. */
+export function sameSelection(
+  a: ReadonlyMap<number, ReadonlySet<number>>,
+  b: ReadonlyMap<number, ReadonlySet<number>>,
+): boolean {
+  if (a === b) return true
+  if (a.size !== b.size) return false
+  for (const [hunk, setA] of a) {
+    const setB = b.get(hunk)
+    if (!setB || setA.size !== setB.size) return false
+    for (const line of setA) {
+      if (!setB.has(line)) return false
+    }
+  }
+  return true
+}
+
+function contentNodeCount(cell: Element): number {
+  const count = cell.childNodes.length
+  return cell.lastElementChild?.classList.contains('og-diff__eof') ? count - 1 : count
+}
+
+function cellTextLength(cell: Element, limit: number): number {
+  let len = 0
+  for (let i = 0; i < limit; i++) {
+    len += cell.childNodes[i]?.textContent?.length ?? 0
+  }
+  return len
+}
+
+function isInsideEofNote(node: Node): boolean {
+  const el = node instanceof Element ? node : node.parentElement
+  return el?.closest('.og-diff__eof') !== null
+}
+
+/**
+ * Clamps `range` to the code content of `cell` (excluding any trailing `.og-diff__eof` badge),
+ * returning `null` when `range` does not meaningfully intersect `cell`'s characters.
+ */
+function clampedCellRange(cell: Element, range: Range): Range | null {
+  if (range.collapsed || !range.intersectsNode(cell)) return null
+  const endChild = contentNodeCount(cell)
+  const startsInside = cell.contains(range.startContainer)
+  const endsInside = cell.contains(range.endContainer)
+  const sub = cell.ownerDocument.createRange()
+
+  if (startsInside) {
+    if (isInsideEofNote(range.startContainer)) sub.setStart(cell, endChild)
+    else sub.setStart(range.startContainer, range.startOffset)
+  } else {
+    sub.setStart(cell, 0)
+  }
+
+  if (endsInside) {
+    if (isInsideEofNote(range.endContainer)) sub.setEnd(cell, endChild)
+    else sub.setEnd(range.endContainer, range.endOffset)
+  } else {
+    sub.setEnd(cell, endChild)
+  }
+
+  if (!startsInside && !endsInside) return sub
+  if (startsInside && endsInside) return sub.collapsed ? null : sub
+  if (startsInside) return !sub.collapsed || cellTextLength(cell, endChild) === 0 ? sub : null
+  return !sub.collapsed ? sub : null
+}
+
+/** True when `range` spans at least one character of `cell` (or `cell` is interior to `range`). */
+export function cellIntersectsRange(cell: Element, range: Range): boolean {
+  return clampedCellRange(cell, range) !== null
+}
+
+/** Changed lines (keyed by `HunkModel.index` -> `lineIndex`) touched by `range` inside `contentEl`. */
+export function extractDomSelection(contentEl: Element, range: Range, selectSide: Side | null): Map<number, Set<number>> {
+  const out = new Map<number, Set<number>>()
+  if (range.collapsed) return out
+  for (const cell of contentEl.querySelectorAll('.og-diff__code[data-hunk][data-line]')) {
+    if (cell.getAttribute('data-line-type') === 'context') continue
+    if (selectSide !== null && cell.getAttribute('data-side') !== selectSide) continue
+    if (!cellIntersectsRange(cell, range)) continue
+    const hunk = Number(cell.getAttribute('data-hunk'))
+    const line = Number(cell.getAttribute('data-line'))
+    if (Number.isNaN(hunk) || Number.isNaN(line) || line < 0) continue
+    let set = out.get(hunk)
+    if (!set) {
+      set = new Set<number>()
+      out.set(hunk, set)
+    }
+    set.add(line)
+  }
+  return out
+}
+
+/** Pure code text covered by `range` inside `contentEl`, excluding gutters, hunk headers, and opposite split side. */
+export function extractDomSelectedText(contentEl: Element, range: Range, selectSide: Side | null): string {
+  if (range.collapsed) return ''
+  const lines: string[] = []
+  for (const cell of contentEl.querySelectorAll('.og-diff__code[data-hunk][data-line]')) {
+    if (selectSide !== null && cell.getAttribute('data-side') !== selectSide) continue
+    const sub = clampedCellRange(cell, range)
+    if (!sub) continue
+    lines.push(sub.toString())
+  }
+  return lines.join('\n')
+}

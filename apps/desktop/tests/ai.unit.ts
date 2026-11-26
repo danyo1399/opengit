@@ -1,0 +1,264 @@
+import { createServer } from 'node:http'
+import { promises as fs } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import { createAiApi, fallbackSessionMeta, matchEndOf, parseAgentSessionMeta, sanitizeBranchName, unfence } from '../src/main/ai'
+import { createPiBackend } from '../src/main/piBackend'
+import { DEFAULT_SETTINGS } from '../src/shared/settings'
+import type { AiSettings } from '../src/shared/types'
+
+const cleanups: (() => Promise<void>)[] = []
+
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0)) await cleanup()
+})
+
+function sseChunks(chunks: unknown[]): string {
+  return [...chunks.map((chunk) => `data: ${JSON.stringify({ id: 'test', object: 'chat.completion.chunk', created: 0, model: 'stand-in', ...(chunk as object) })}\n\n`), 'data: [DONE]\n\n'].join('')
+}
+
+async function startEndpoint(handler: (body: Record<string, unknown>, reqHeaders: Record<string, string | string[] | undefined>) => { status?: number; contentType?: string; body: string }) {
+  const server = createServer((request, response) => {
+    let raw = ''
+    request.on('data', (chunk) => (raw += chunk))
+    request.on('end', () => {
+      const result = handler(JSON.parse(raw || '{}') as Record<string, unknown>, request.headers)
+      response.writeHead(result.status ?? 200, { 'content-type': result.contentType ?? 'text/event-stream' })
+      response.end(result.body)
+    })
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address() as { port: number }
+  cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())))
+  return `http://127.0.0.1:${port}/v1`
+}
+
+async function makeBackend(ai: AiSettings) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-ai-unit-'))
+  cleanups.push(() => fs.rm(dir, { recursive: true, force: true }))
+  return createPiBackend({ agentDir: () => dir, initialSettings: ai })
+}
+
+describe('a file a model resolved', () => {
+  it('loses the fence a model adds around it, and keeps the line ending its last line ended with', () => {
+    expect(unfence('```\nour line\ntheir line\n```')).toBe('our line\ntheir line\n')
+    expect(unfence('```python\nprint(1)\n```')).toBe('print(1)\n')
+    expect(unfence('```python\nprint(1)\n```\n\n')).toBe('print(1)\n')
+    // Not fenced: as it is, whitespace and all, as a file's content is not a message to trim about.
+    expect(unfence('\nour line\ntheir line\n')).toBe('\nour line\ntheir line\n')
+    expect(unfence('no ending')).toBe('no ending')
+  })
+
+  it('ends as the file being resolved ends, where the answer does not say', () => {
+    const withEnding = '<<<<<<< HEAD\nour line\n=======\ntheir line\n>>>>>>> feature\n'
+    // The file ends with a line ending: so does what was made of it, fenced or not.
+    expect(matchEndOf('our line\ntheir line', withEnding)).toBe('our line\ntheir line\n')
+    expect(matchEndOf('our line\ntheir line\n', withEnding)).toBe('our line\ntheir line\n')
+    expect(matchEndOf(unfence('```\nour line\ntheir line\n```'), withEnding)).toBe('our line\ntheir line\n')
+    // The file has no final line ending: neither does what was made of it.
+    const withoutEnding = '<<<<<<< HEAD\nour line\n=======\ntheir line\n>>>>>>> feature'
+    expect(matchEndOf('our line\ntheir line\n', withoutEnding)).toBe('our line\ntheir line')
+    expect(matchEndOf('our line\ntheir line', withoutEnding)).toBe('our line\ntheir line')
+  })
+})
+
+describe('app-only AI backend and connection test', () => {
+  it('ignores ambient environment API keys when no providers are configured in the app', async () => {
+    const previousOpenAi = process.env.OPENAI_API_KEY
+    process.env.OPENAI_API_KEY = 'sk-ambient-should-be-ignored'
+    cleanups.push(async () => {
+      if (previousOpenAi === undefined) delete process.env.OPENAI_API_KEY
+      else process.env.OPENAI_API_KEY = previousOpenAi
+    })
+    const backend = await makeBackend({ providers: [], defaultModel: null, chatModel: null })
+    expect(await backend.listAvailableModels()).toEqual([])
+    expect(await backend.resolveModel()).toBeNull()
+  })
+
+  it('lists built-in catalog providers with API key support and connects to a custom keyless OpenAI-compatible endpoint', async () => {
+    const url = await startEndpoint(() => ({
+      body: sseChunks([
+        { choices: [{ index: 0, delta: { role: 'assistant', content: 'OK' }, finish_reason: null }] },
+        { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] },
+      ]),
+    }))
+    const ai: AiSettings = {
+      providers: [
+        {
+          id: 'local',
+          name: 'Local',
+          kind: 'custom',
+          enabled: true,
+          api: 'openai-completions',
+          baseUrl: url,
+          apiKey: '',
+          models: [{ id: 'stand-in', name: 'Stand-in', images: false }],
+        },
+      ],
+      defaultModel: { provider: 'local', id: 'stand-in' },
+      chatModel: null,
+    }
+    const backend = await makeBackend(ai)
+    const catalog = await backend.listCatalogProviders()
+    expect(catalog.some((p) => p.id === 'anthropic')).toBe(true)
+    expect(catalog.some((p) => p.id === 'openai')).toBe(true)
+
+    const api = createAiApi({
+      backend,
+      loadSettings: async () => ({ ...DEFAULT_SETTINGS, ai }),
+      saveSettings: async () => {},
+    })
+    const result = await api.test()
+    expect(result).toEqual({ ok: true, message: 'Connected to Stand-in: OK' })
+  })
+
+  it("says when the model reached the server's output limit while reasoning", async () => {
+    const url = await startEndpoint(() => ({
+      body: sseChunks([
+        { choices: [{ index: 0, delta: { role: 'assistant', reasoning_content: 'Thinking deeply...' }, finish_reason: null }] },
+        { choices: [{ index: 0, delta: {}, finish_reason: 'length' }] },
+      ]),
+    }))
+    const ai: AiSettings = {
+      providers: [
+        {
+          id: 'local',
+          name: 'Local',
+          kind: 'custom',
+          enabled: true,
+          api: 'openai-completions',
+          baseUrl: url,
+          apiKey: '',
+          models: [{ id: 'stand-in', name: 'Stand-in', reasoning: true }],
+        },
+      ],
+      defaultModel: { provider: 'local', id: 'stand-in' },
+      chatModel: null,
+    }
+    const backend = await makeBackend(ai)
+    const api = createAiApi({
+      backend,
+      loadSettings: async () => ({ ...DEFAULT_SETTINGS, ai }),
+      saveSettings: async () => {},
+    })
+    const result = await api.test()
+    expect(result.ok).toBe(false)
+    expect(result.message).toMatch(/while reasoning/)
+  })
+
+  it('updates available models live when settings change', async () => {
+    const backend = await makeBackend({ providers: [], defaultModel: null, chatModel: null })
+    expect(await backend.listAvailableModels()).toEqual([])
+
+    await backend.syncSettings({
+      providers: [
+        {
+          id: 'anthropic',
+          name: 'Anthropic',
+          kind: 'builtin',
+          enabled: true,
+          apiKey: 'sk-ant-test',
+          models: [{ id: 'custom-claude', name: 'Custom Claude' }],
+        },
+      ],
+      defaultModel: { provider: 'anthropic', id: 'custom-claude' },
+      chatModel: null,
+    })
+    const models = await backend.listAvailableModels()
+    expect(models.length).toBeGreaterThan(1)
+    expect(models.some((m) => m.provider === 'anthropic' && m.id === 'custom-claude')).toBe(true)
+
+    await backend.syncSettings({ providers: [], defaultModel: null, chatModel: null })
+    expect(await backend.listAvailableModels()).toEqual([])
+  })
+})
+
+describe('agentSessionMeta generation and sanitization', () => {
+  it('sanitizes candidate branch names and falls back cleanly offline', () => {
+    expect(sanitizeBranchName('Feat/Fix Login Redirect!!')).toBe('feat/fix-login-redirect')
+    expect(sanitizeBranchName('../HEAD.lock')).toBe('')
+    expect(sanitizeBranchName('a/b/c/d')).toBe('a/b')
+
+    expect(fallbackSessionMeta('Fix login redirect\nMore details', [], ['fix-login-redirect'], true)).toEqual({
+      sessionName: 'Fix login redirect',
+      branchName: 'fix-login-redirect-2',
+    })
+    expect(fallbackSessionMeta('', ['shot.png', 'spec.md'], [], false)).toEqual({
+      sessionName: 'Inspect shot.png +1',
+    })
+  })
+
+  it('parses fenced or plain JSON from AI and deduplicates branch names', () => {
+    const fb = { sessionName: 'Fallback', branchName: 'fallback' }
+    expect(
+      parseAgentSessionMeta('```json\n{"sessionName":"Fix OAuth redirect","branchName":"Fix/OAuth Redirect"}\n```', fb, ['fix/oauth-redirect'], true),
+    ).toEqual({
+      sessionName: 'Fix OAuth redirect',
+      branchName: 'fix/oauth-redirect-2',
+    })
+    expect(parseAgentSessionMeta('not json', fb, [], true)).toEqual(fb)
+    expect(parseAgentSessionMeta('{"sessionName":"Review PR","branchName":"ignored"}', { sessionName: 'Fallback' }, [], false)).toEqual({
+      sessionName: 'Review PR',
+    })
+  })
+
+  it('uses configured AI model for agentSessionMeta and falls back on endpoint failure', async () => {
+    let fail = false
+    const url = await startEndpoint(() =>
+      fail
+        ? { status: 500, contentType: 'application/json', body: '{"error":"boom"}' }
+        : {
+            body: sseChunks([
+              { choices: [{ index: 0, delta: { role: 'assistant', content: '{"sessionName":"Fix dark mode contrast","branchName":"fix/dark-mode-contrast"}' }, finish_reason: null }] },
+              { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] },
+            ]),
+          },
+    )
+    const ai: AiSettings = {
+      providers: [
+        {
+          id: 'local',
+          name: 'Local',
+          kind: 'custom',
+          enabled: true,
+          api: 'openai-completions',
+          baseUrl: url,
+          apiKey: '',
+          models: [{ id: 'stand-in', name: 'Stand-in', images: false }],
+        },
+      ],
+      defaultModel: { provider: 'local', id: 'stand-in' },
+      chatModel: null,
+    }
+    const backend = await makeBackend(ai)
+    const api = createAiApi({
+      backend,
+      loadSettings: async () => ({ ...DEFAULT_SETTINGS, ai }),
+      saveSettings: async () => {},
+    })
+
+    expect(
+      await api.agentSessionMeta({
+        prompt: 'Improve contrast of dark mode buttons',
+        existingBranches: ['main'],
+        needBranch: true,
+      }),
+    ).toEqual({
+      sessionName: 'Fix dark mode contrast',
+      branchName: 'fix/dark-mode-contrast',
+    })
+
+    fail = true
+    expect(
+      await api.agentSessionMeta({
+        prompt: 'Improve contrast of dark mode buttons',
+        existingBranches: ['main'],
+        needBranch: true,
+      }),
+    ).toEqual({
+      sessionName: 'Improve contrast of dark mode buttons',
+      branchName: 'improve-contrast-of-dark-mode-buttons',
+    })
+  })
+})

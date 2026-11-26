@@ -1,0 +1,999 @@
+import { promises as fs } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, describe, expect, test } from 'vitest'
+import { createFixture, cleanupFixtures } from './fixture'
+import { configureAi, launchApp, standInAgentModel, type LaunchedApp } from './harness'
+
+let app: LaunchedApp | null = null
+const cleanups: (() => Promise<void>)[] = []
+
+afterEach(async () => {
+  await app?.close()
+  app = null
+  for (const cleanup of cleanups.splice(0)) await cleanup()
+  await cleanupFixtures()
+})
+
+describe('agent chat', () => {
+  test('ignores external harness directories and prompts the user to configure AI in Preferences', async () => {
+    const externalDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-external-ignored-'))
+    cleanups.push(() => fs.rm(externalDir, { recursive: true, force: true }))
+    await fs.writeFile(
+      path.join(externalDir, 'models.json'),
+      JSON.stringify({ providers: { external: { baseUrl: 'http://127.0.0.1:1/v1', api: 'openai-completions', apiKey: 'k', models: [{ id: 'ext-model' }] } } }),
+    )
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+    })
+    app = await launchApp({ openPath: fixture.dir, env: { PI_CODING_AGENT_DIR: externalDir } })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('toolbar-chat').click()
+    await page.getByTestId('agent-chat').waitFor()
+
+    await page.getByText('No AI model configured').waitFor()
+    expect(await page.getByTestId('chat-model').inputValue()).toBe('')
+    expect(await page.getByTestId('chat-input').isDisabled()).toBe(true)
+
+    await page.getByTestId('chat-configure-ai').click()
+    await page.getByTestId('preferences-ai').waitFor()
+  })
+
+  test('runs a command once allowed, and says what came of it', async () => {
+    const model = await standInAgentModel()
+    cleanups.push(model.close)
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+    })
+    app = await launchApp({ openPath: fixture.dir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await configureAi(page, model.url, 'stand-in', 'openai', 'stand-in-key')
+    await page.getByRole('radio', { name: 'Agents' }).click()
+    await page.getByTestId('agents-view').waitFor()
+    await app.screenshot('agent-chat-agents-panel')
+    await page.getByTestId('open-agent-chat').click()
+
+    await expect.poll(() => page.getByTestId('chat-model').inputValue()).toBe('standin/stand-in')
+    await page.getByTestId('chat-input').fill('What does echo print?')
+    await page.getByTestId('chat-input').press('Enter')
+
+    // The command waits for the user, and runs once allowed.
+    await page.getByTestId('chat-approval').waitFor()
+    expect(await page.getByTestId('chat-tool').textContent()).toContain('echo agent-was-here')
+    await app.screenshot('agent-chat-approval')
+    await page.getByTestId('chat-allow').click()
+
+    await page.getByText('The command printed').waitFor()
+    expect(await page.getByTestId('chat-tool').textContent()).toContain('allowed')
+    await page.getByTestId('chat-tool').getByRole('button').click()
+    expect(await page.getByTestId('chat-tool').textContent()).toContain('agent-was-here')
+    expect(model.requests.length).toBe(2)
+    await app.screenshot('agent-chat')
+
+    // Closed and opened again, the chat is as it was.
+    await page.getByTestId('chat-close').click()
+    await page.getByTestId('chat-panel').waitFor({ state: 'detached' })
+    await page.getByTestId('toolbar-chat').click()
+    await page.getByText('The command printed').waitFor()
+  })
+
+  test('toggles from the top-right button, sits beside the commit panel, and resizes', async () => {
+    const model = await standInAgentModel()
+    cleanups.push(model.close)
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First commit', '2026-11-01T10:00:00Z')
+    })
+    app = await launchApp({ openPath: fixture.dir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await configureAi(page, model.url, 'stand-in', 'openai', 'stand-in-key')
+
+    const toggle = page.getByTestId('toolbar-chat')
+    const chat = page.getByTestId('chat-panel')
+    expect(await toggle.getAttribute('aria-pressed')).toBe('false')
+    expect(await chat.count()).toBe(0)
+
+    // Clicking the toolbar Chat button opens the second right panel without replacing the commit graph.
+    await toggle.click()
+    await chat.waitFor()
+    await expect.poll(() => page.getByTestId('chat-model').inputValue()).toBe('standin/stand-in')
+    expect(await toggle.getAttribute('aria-pressed')).toBe('true')
+    expect(await page.getByTestId('commit-graph').isVisible()).toBe(true)
+
+    // Selecting a commit opens its panel next to the chat panel: two right panels side by side.
+    await page.getByTestId('graph-row').filter({ hasText: 'First commit' }).click()
+    const details = page.getByTestId('commit-details')
+    await details.waitFor()
+    expect(await chat.isVisible()).toBe(true)
+    const detailsBox = await details.boundingBox()
+    const chatBox = await chat.boundingBox()
+    expect(detailsBox).not.toBeNull()
+    expect(chatBox).not.toBeNull()
+    expect(detailsBox!.x + detailsBox!.width).toBeLessThanOrEqual(chatBox!.x + 2)
+    await app.screenshot('agent-chat-two-right-panels')
+
+    // Dragging the chat resizer widens the chat panel.
+    const resizer = page.getByTestId('chat-resizer')
+    const handle = await resizer.boundingBox()
+    expect(handle).not.toBeNull()
+    const startX = handle!.x + handle!.width / 2
+    const startY = handle!.y + handle!.height / 2
+    await page.mouse.move(startX, startY)
+    await page.mouse.down()
+    await page.mouse.move(startX - 100, startY, { steps: 5 })
+    await page.mouse.up()
+
+    const resizedBox = await chat.boundingBox()
+    expect(resizedBox).not.toBeNull()
+    expect(resizedBox!.width).toBeGreaterThan(chatBox!.width + 60)
+
+    // Clicking the toolbar Chat button again closes the chat panel while keeping the commit panel open.
+    await toggle.click()
+    await chat.waitFor({ state: 'detached' })
+    expect(await toggle.getAttribute('aria-pressed')).toBe('false')
+    expect(await details.isVisible()).toBe(true)
+  })
+
+  test('runs commands without prompting in full access mode', async () => {
+    const model = await standInAgentModel()
+    cleanups.push(model.close)
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+    })
+    app = await launchApp({ openPath: fixture.dir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await configureAi(page, model.url, 'stand-in', 'openai', 'stand-in-key')
+    await page.getByTestId('toolbar-chat').click()
+    await expect.poll(() => page.getByTestId('chat-model').inputValue()).toBe('standin/stand-in')
+
+    // Enable Full access before sending: the bash tool runs straight away without an approval prompt.
+    await page.getByRole('radio', { name: 'Full access' }).click()
+    await page.getByTestId('chat-input').fill('What does echo print?')
+    await page.getByTestId('chat-input').press('Enter')
+
+    await page.getByText('The command printed').waitFor()
+    expect(await page.getByTestId('chat-approval').count()).toBe(0)
+    expect(model.requests.length).toBe(2)
+    await app.screenshot('agent-chat-full-access')
+
+    // Switching back to Ask prompts again, and switching to Full access approves the waiting call immediately.
+    await page.getByRole('radio', { name: 'Ask' }).click()
+    await page.getByTestId('chat-new').click()
+    await page.getByTestId('chat-input').fill('Run echo again')
+    await page.getByTestId('chat-input').press('Enter')
+    await page.getByTestId('chat-approval').waitFor()
+
+    await page.getByRole('radio', { name: 'Full access' }).click()
+    await page.getByText('The command printed').waitFor()
+    expect(await page.getByTestId('chat-approval').count()).toBe(0)
+  })
+
+  test('sends files and images with a message', async () => {
+    const model = await standInAgentModel()
+    cleanups.push(model.close)
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+    })
+    // A 2×2 red PNG, and a note, outside the checkout.
+    const outside = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-chat-files-'))
+    cleanups.push(() => fs.rm(outside, { recursive: true, force: true }))
+    const png = path.join(outside, 'red.png')
+    const note = path.join(outside, 'note.txt')
+    await fs.writeFile(png, Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGP4z8AARAwQCgAf7gP9i18U1AAAAABJRU5ErkJggg==', 'base64'))
+    await fs.writeFile(note, 'the note says hello\n')
+
+    app = await launchApp({ openPath: fixture.dir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await configureAi(page, model.url, 'stand-in', 'openai', 'stand-in-key', { images: true })
+    await page.getByRole('radio', { name: 'Agents' }).click()
+    await page.getByTestId('open-agent-chat').click()
+    await expect.poll(() => page.getByTestId('chat-model').inputValue()).toBe('standin/stand-in')
+
+    await page.getByTestId('chat-file-input').setInputFiles([note, png])
+    await page.getByTestId('chat-attachments').getByText('red.png').waitFor()
+    expect(await page.getByTestId('chat-attachments').textContent()).toContain('note.txt')
+    // One taken off is not sent.
+    await page.getByTestId('chat-file-input').setInputFiles([path.join(fixture.dir, 'README.md')])
+    await page.getByRole('button', { name: 'Take off README.md' }).click()
+    await page.getByTestId('chat-input').fill('What is in these?')
+    await app.screenshot('agent-chat-attachments')
+    await page.getByTestId('chat-input').press('Enter')
+
+    // The message shows what went with it, and the model was given the note's text and the image.
+    await page.getByTestId('chat-user').locator('img[alt="red.png"]').waitFor()
+    expect(await page.getByTestId('chat-user').textContent()).toContain('note.txt')
+    expect(await page.getByTestId('chat-attachments').count()).toBe(0)
+    await page.getByTestId('chat-approval').waitFor()
+    const sent = JSON.stringify(model.requests[0])
+    expect(sent).toContain('the note says hello')
+    expect(sent).toContain('data:image/png;base64,')
+    expect(sent).not.toContain('# demo')
+    await app.screenshot('agent-chat-attachments-sent')
+    await page.getByTestId('chat-deny').click()
+  })
+
+  test('will not send images to a model that cannot take them', async () => {
+    const model = await standInAgentModel()
+    cleanups.push(model.close)
+    const fixture = await createFixture(async (f) => {
+      await f.write('shot.png', '')
+      f.commit('First', '2026-11-01T10:00:00Z')
+    })
+    app = await launchApp({ openPath: fixture.dir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await configureAi(page, model.url, 'stand-in', 'openai', 'stand-in-key', { images: false })
+    await page.getByRole('radio', { name: 'Agents' }).click()
+    await page.getByTestId('open-agent-chat').click()
+    await expect.poll(() => page.getByTestId('chat-model').inputValue()).toBe('standin/stand-in')
+
+    await page.getByTestId('chat-file-input').setInputFiles([path.join(fixture.dir, 'shot.png')])
+    await page.getByTestId('chat-no-images').waitFor()
+    expect(await page.getByTestId('chat-send').isDisabled()).toBe(true)
+    await page.getByRole('button', { name: 'Take off shot.png' }).click()
+    expect(await page.getByTestId('chat-no-images').count()).toBe(0)
+  })
+
+  test('attaches what is pasted: copied files, or an image alone', async () => {
+    const model = await standInAgentModel()
+    cleanups.push(model.close)
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+    })
+    app = await launchApp({ openPath: fixture.dir })
+    const { page, electron } = app
+    await page.getByTestId('repo-view').waitFor()
+    await configureAi(page, model.url, 'stand-in', 'openai', 'stand-in-key', { images: true })
+    await page.getByRole('radio', { name: 'Agents' }).click()
+    await page.getByTestId('open-agent-chat').click()
+    await expect.poll(() => page.getByTestId('chat-model').inputValue()).toBe('standin/stand-in')
+
+    // The test stands in for the clipboard, so as not to touch the real one.
+    const holding = (formats: Record<string, string>) =>
+      electron.evaluate(({ clipboard, ClipboardItem }, formats) => {
+        clipboard.read = async () => [new ClipboardItem(formats)]
+      }, formats)
+    // A copied file or image reaches the page as a file; a cell copied from a spreadsheet, as an image and its text.
+    const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGP4z8AARAwQCgAf7gP9i18U1AAAAABJRU5ErkJggg=='
+    const paste = (text = '') =>
+      page.getByTestId('chat-input').evaluate(
+        (textarea, { text, png }) => {
+          textarea.focus()
+          const data = new DataTransfer()
+          data.items.add(new File([Uint8Array.from(atob(png), (c) => c.charCodeAt(0))], 'image.png', { type: 'image/png' }))
+          if (text) data.setData('text/plain', text)
+          textarea.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }))
+        },
+        { text, png: PNG },
+      )
+
+    // A file copied in the file manager is attached as that file.
+    await holding({ 'text/uri-list': `file://${path.join(fixture.dir, 'README.md')}` })
+    await paste()
+    await page.getByTestId('chat-attachments').getByText('README.md').waitFor()
+
+    // An image alone, a screenshot say, is attached as an image.
+    await holding({ 'image/png': 'clipboard-image' })
+    await paste()
+    await page.getByTestId('chat-attachments').getByText('Pasted image 1.png').waitFor()
+
+    // An image that comes with text is only another form of the text.
+    await paste('a spreadsheet cell')
+    await expect.poll(() => page.getByTestId('chat-input').inputValue()).toBe('a spreadsheet cell')
+    expect(await page.getByTestId('chat-attachments').locator('.og-chat__chip').count()).toBe(2)
+    await app.screenshot('agent-chat-pasted')
+
+    await page.getByTestId('chat-input').press('Enter')
+    await page.getByTestId('chat-approval').waitFor()
+    const sent = JSON.stringify(model.requests[0])
+    expect(sent).toContain('# demo')
+    expect(sent).toContain('Pasted image 1.png')
+    expect(sent).toContain('data:image/png;base64,')
+    await page.getByTestId('chat-deny').click()
+  })
+
+  test('shows live timers while thinking, running a tool, and waiting between steps', async () => {
+    let releaseThinking!: () => void
+    const thinkingHold = new Promise<void>((resolve) => {
+      releaseThinking = resolve
+    })
+    let releaseReply!: () => void
+    const replyHold = new Promise<void>((resolve) => {
+      releaseReply = resolve
+    })
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+    })
+    const gateFile = path.join(fixture.dir, '.tool-gate')
+    const command = `while [ ! -f "${gateFile}" ]; do sleep 0.05; done; echo agent-was-here`
+    const model = await standInAgentModel({
+      thinking: { text: 'Inspecting the checkout before running a command.', hold: thinkingHold },
+      command,
+      replyHold,
+    })
+    cleanups.push(model.close)
+
+    app = await launchApp({ openPath: fixture.dir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await configureAi(page, model.url, 'stand-in', 'openai', 'stand-in-key')
+    await page.getByTestId('toolbar-chat').click()
+    await expect.poll(() => page.getByTestId('chat-model').inputValue()).toBe('standin/stand-in')
+    await page.getByRole('radio', { name: 'Full access' }).click()
+
+    await page.getByTestId('chat-input').fill('Check the checkout')
+    await page.getByTestId('chat-input').press('Enter')
+
+    // 1. Active thinking shows a live ticking timer and active styling.
+    const thinking = page.getByTestId('chat-thinking')
+    await thinking.waitFor()
+    await expect.poll(() => thinking.getAttribute('class')).toContain('og-chat__thinking--active')
+    expect(await thinking.textContent()).toContain('Thinking…')
+    const thinkingTimer = page.getByTestId('chat-thinking-timer')
+    const firstThinkingSample = (await thinkingTimer.textContent()) ?? ''
+    expect(firstThinkingSample).toMatch(/^\d+\.\ds$/)
+    await expect.poll(async () => (await thinkingTimer.textContent()) !== firstThinkingSample).toBe(true)
+    await app.screenshot('agent-chat-timer-thinking')
+
+    // 2. Releasing thinking moves into tool execution with a live ticking tool timer.
+    releaseThinking()
+    const tool = page.getByTestId('chat-tool')
+    await tool.waitFor()
+    await expect.poll(() => tool.getAttribute('class')).toContain('og-chat__tool--active')
+    const toolTimer = page.getByTestId('chat-tool-timer')
+    const firstToolSample = (await toolTimer.textContent()) ?? ''
+    expect(firstToolSample).toMatch(/^\d+\.\ds$/)
+    await expect.poll(async () => (await toolTimer.textContent()) !== firstToolSample).toBe(true)
+    await app.screenshot('agent-chat-timer-tool')
+
+    // 3. Finishing the tool shows the between-turn Thinking… activity timer while waiting on the model.
+    await fs.writeFile(gateFile, 'go')
+    const activity = page.getByTestId('chat-activity')
+    await activity.waitFor()
+    expect(await activity.textContent()).toContain('Thinking…')
+    const activityTimer = page.getByTestId('chat-activity-timer')
+    const firstActivitySample = (await activityTimer.textContent()) ?? ''
+    expect(firstActivitySample).toMatch(/^\d+\.\ds$/)
+    await expect.poll(async () => (await activityTimer.textContent()) !== firstActivitySample).toBe(true)
+    await app.screenshot('agent-chat-timer-between-turns')
+
+    // 4. Once the agent settles, active indicators disappear and final static durations remain.
+    releaseReply()
+    await page.getByText('The command printed').waitFor()
+    await activity.waitFor({ state: 'detached' })
+    expect(await thinking.getAttribute('class')).not.toContain('og-chat__thinking--active')
+    expect(await tool.getAttribute('class')).not.toContain('og-chat__tool--active')
+    expect(await thinkingTimer.textContent()).toMatch(/^\d+\.\ds$/)
+    expect(await toolTimer.textContent()).toMatch(/^\d+\.\ds$/)
+    await app.screenshot('agent-chat-timer-settled')
+  })
+
+  test('lets the user scroll up while streaming without jumping back to the bottom', async () => {
+    let releaseBatch2!: () => void
+    const batch2Gate = new Promise<void>((resolve) => {
+      releaseBatch2 = resolve
+    })
+    let releaseBatch3!: () => void
+    const batch3Gate = new Promise<void>((resolve) => {
+      releaseBatch3 = resolve
+    })
+    const lines = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => `Line ${from + i}: details about the repository state.\n\n`).join('')
+    const model = await standInAgentModel({
+      streamText: async (emit) => {
+        emit(lines(1, 35))
+        await batch2Gate
+        emit(lines(36, 55))
+        await batch3Gate
+        emit(lines(56, 70))
+      },
+    })
+    cleanups.push(model.close)
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+    })
+
+    app = await launchApp({ openPath: fixture.dir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await configureAi(page, model.url, 'stand-in', 'openai', 'stand-in-key')
+    await page.getByTestId('toolbar-chat').click()
+    await expect.poll(() => page.getByTestId('chat-model').inputValue()).toBe('standin/stand-in')
+
+    await page.getByTestId('chat-input').fill('Write a long reply')
+    await page.getByTestId('chat-input').press('Enter')
+
+    const transcript = page.getByTestId('chat-transcript')
+    await page.getByText('Line 35:').waitFor()
+    // Initially pinned at the bottom of the overflowing transcript.
+    const metrics = () =>
+      transcript.evaluate((el) => ({
+        scrollTop: el.scrollTop,
+        scrollHeight: el.scrollHeight,
+        clientHeight: el.clientHeight,
+        distanceFromBottom: el.scrollHeight - el.scrollTop - el.clientHeight,
+      }))
+    await expect.poll(async () => (await metrics()).scrollHeight > (await metrics()).clientHeight).toBe(true)
+    await expect.poll(async () => (await metrics()).distanceFromBottom <= 4).toBe(true)
+
+    // Scroll up with the mouse wheel while still streaming.
+    const box = await transcript.boundingBox()
+    expect(box).not.toBeNull()
+    await page.mouse.move(box!.x + box!.width / 2, box!.y + box!.height / 2)
+    await page.mouse.wheel(0, -600)
+    await expect.poll(async () => (await metrics()).distanceFromBottom > 100).toBe(true)
+    const scrolledUpTop = (await metrics()).scrollTop
+    const jumpBtn = page.getByTestId('chat-scroll-bottom')
+    await jumpBtn.waitFor()
+    await app.screenshot('agent-chat-scrolled-up')
+
+    // Stream another batch of lines: scroll position stays put instead of jumping to the bottom.
+    releaseBatch2()
+    await page.getByText('Line 55:').waitFor()
+    const afterBatch2 = await metrics()
+    expect(Math.abs(afterBatch2.scrollTop - scrolledUpTop)).toBeLessThanOrEqual(5)
+    expect(afterBatch2.distanceFromBottom).toBeGreaterThan(200)
+
+    // Clicking the jump button returns to the bottom and resumes auto-scrolling.
+    await jumpBtn.click()
+    await jumpBtn.waitFor({ state: 'detached' })
+    await expect.poll(async () => (await metrics()).distanceFromBottom <= 4).toBe(true)
+
+    releaseBatch3()
+    await page.getByText('Line 70:').waitFor()
+    await expect.poll(async () => (await metrics()).distanceFromBottom <= 4).toBe(true)
+  })
+
+  test('attaches commits, branches, and worktrees via context menu as colored labels and sends them as context', async () => {
+    const model = await standInAgentModel()
+    cleanups.push(model.close)
+
+    const wtParent = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-chat-wt-'))
+    cleanups.push(() => fs.rm(wtParent, { recursive: true, force: true }))
+    const wtDir = path.join(wtParent, 'wt-feature')
+
+    const fixture = await createFixture(async (f) => {
+      await f.write('app.ts', 'export const base = true\n')
+      f.commit('Initial base', '2026-11-01T09:00:00Z')
+      f.git(['checkout', '-b', 'feature/login'])
+      await f.write('login.ts', 'export const login = () => "ok"\n')
+      f.commit('Add login flow', '2026-11-01T10:00:00Z')
+      f.git(['checkout', 'main'])
+      await f.write('readme.md', '# opengit\n')
+      f.commit('Add readme', '2026-11-01T11:00:00Z')
+      f.git(['worktree', 'add', '-b', 'wt-branch', wtDir, 'main'])
+    })
+    await fs.writeFile(path.join(wtDir, 'wip.txt'), 'worktree draft change\n')
+
+    app = await launchApp({ openPath: fixture.dir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('graph-row').first().waitFor()
+    await configureAi(page, model.url, 'stand-in', 'openai', 'stand-in-key')
+
+    // User-initiated only: opening chat and selecting a commit attaches nothing automatically.
+    await page.getByTestId('graph-row').filter({ hasText: 'Add readme' }).click()
+    await page.getByTestId('toolbar-chat').click()
+    await page.getByTestId('agent-chat').waitFor()
+    await expect.poll(() => page.getByTestId('chat-model').inputValue()).toBe('standin/stand-in')
+    expect(await page.getByTestId('chat-attachments').count()).toBe(0)
+    expect(await page.getByTestId('chat-context').count()).toBe(0)
+
+    // Close chat first to verify "Add to chat" re-opens it automatically.
+    await page.getByTestId('chat-close').click()
+    await page.getByTestId('chat-panel').waitFor({ state: 'detached' })
+
+    // 1. Right-click a commit -> "Add to chat" opens chat with a colored commit label in the pinned context section.
+    const commitRow = page.getByTestId('graph-row').filter({ hasText: 'Add login flow' })
+    await commitRow.click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Add to chat', exact: true }).click()
+    await page.getByTestId('chat-panel').waitFor()
+    const pending = page.getByTestId('chat-context')
+    await pending.locator('[data-context-kind="commit"]').waitFor()
+    expect(await pending.locator('[data-context-kind="commit"]').textContent()).toContain('Add login flow')
+
+    // The pinned context section sits directly above the composer input box.
+    const contextBox = await pending.boundingBox()
+    const composerBox = await page.getByTestId('chat-composer').boundingBox()
+    expect(contextBox).not.toBeNull()
+    expect(composerBox).not.toBeNull()
+    expect(contextBox!.y + contextBox!.height).toBeLessThanOrEqual(composerBox!.y + 2)
+
+    // 2. Right-click a branch -> "Add to chat" adds a colored branch label (deduplicated if added twice).
+    const branchRow = page.locator('[data-branch="feature/login"]')
+    await branchRow.click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Add to chat', exact: true }).click()
+    await pending.locator('[data-context-kind="branch"]').waitFor()
+    expect(await pending.locator('[data-context-kind="branch"]').textContent()).toContain('feature/login')
+    await branchRow.click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Add to chat', exact: true }).click()
+    expect(await pending.locator('[data-context-kind="branch"]').count()).toBe(1)
+
+    // 3. Right-click a worktree in the left panel -> "Add to chat" adds a colored worktree label.
+    const wtRow = page.locator('[data-section="worktrees"] [data-worktree]').filter({ hasText: 'wt-feature' })
+    await wtRow.click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Add to chat', exact: true }).click()
+    await pending.locator('[data-context-kind="worktree"]').waitFor()
+    expect(await pending.locator('[data-context-kind="worktree"]').textContent()).toContain('wt-feature')
+
+    // Commit, branch, and worktree labels each have distinct colors.
+    const colors = await pending.evaluate((el) => {
+      const bg = (kind: string) => {
+        const chip = el.querySelector(`[data-context-kind="${kind}"]`)
+        return chip ? getComputedStyle(chip).backgroundColor : ''
+      }
+      return { commit: bg('commit'), branch: bg('branch'), worktree: bg('worktree') }
+    })
+    expect(colors.commit).not.toBe('')
+    expect(colors.commit).not.toBe(colors.branch)
+    expect(colors.branch).not.toBe(colors.worktree)
+    expect(colors.commit).not.toBe(colors.worktree)
+    await app.screenshot('agent-chat-git-context')
+
+    // Also verify Agents panel worktree cards expose "Add to chat" and removing a chip works.
+    await page.getByRole('radio', { name: 'Agents' }).click()
+    await page.getByTestId('agents-view').waitFor()
+    const mainCard = page.getByTestId('agent-card').first()
+    await mainCard.click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Add to chat', exact: true }).click()
+    expect(await pending.locator('[data-context-kind="worktree"]').count()).toBe(2)
+    // Remove the main worktree chip we just added.
+    const mainWorktreeChip = pending.locator('[data-context-kind="worktree"]').nth(1)
+    await mainWorktreeChip.locator('button').click()
+    expect(await pending.locator('[data-context-kind="worktree"]').count()).toBe(1)
+
+    // 4. Send a message: all 3 attached git items are automatically included as context and stay pinned above the composer.
+    await page.getByTestId('chat-input').fill('Compare these changes')
+    await page.getByTestId('chat-input').press('Enter')
+
+    await page.getByTestId('chat-user').locator('[data-context-kind="commit"]').waitFor()
+    expect(await page.getByTestId('chat-user').locator('[data-context-kind="branch"]').count()).toBe(1)
+    expect(await page.getByTestId('chat-user').locator('[data-context-kind="worktree"]').count()).toBe(1)
+    expect(await page.getByTestId('chat-attachments').count()).toBe(0)
+    expect(await pending.locator('[data-context-kind="commit"]').count()).toBe(1)
+    expect(await pending.locator('[data-context-kind="branch"]').count()).toBe(1)
+    expect(await pending.locator('[data-context-kind="worktree"]').count()).toBe(1)
+    expect(await page.getByTestId('chat-send').isDisabled()).toBe(true)
+
+    await page.getByTestId('chat-approval').waitFor()
+    const sent = JSON.stringify(model.requests[0])
+    expect(sent).toContain('<git-context kind=\\"commit\\"')
+    expect(sent).toContain('export const login = () => \\"ok\\"')
+    expect(sent).toContain('<git-context kind=\\"branch\\" name=\\"feature/login\\"')
+    expect(sent).toContain('<git-context kind=\\"worktree\\" name=\\"wt-feature\\"')
+    expect(sent).toContain('wip.txt')
+    await app.screenshot('agent-chat-git-context-sent')
+    await page.getByTestId('chat-deny').click()
+  })
+
+  test('keeps pinned context visible above the composer as the conversation scrolls and does not re-send delivered context', async () => {
+    let replyCount = 0
+    const lines = (prefix: string, count: number) =>
+      Array.from({ length: count }, (_, i) => `${prefix} line ${i + 1}: details about the repository state.\n\n`).join('')
+    const model = await standInAgentModel({
+      streamText: async (emit) => {
+        replyCount += 1
+        emit(lines(`Reply ${replyCount}`, replyCount === 1 ? 45 : 4))
+      },
+    })
+    cleanups.push(model.close)
+
+    const fixture = await createFixture(async (f) => {
+      await f.write('app.ts', 'export const base = true\n')
+      f.commit('Initial base', '2026-11-01T09:00:00Z')
+      f.git(['checkout', '-b', 'feature/login'])
+      await f.write('login.ts', 'export const login = () => "ok"\n')
+      f.commit('Add login flow', '2026-11-01T10:00:00Z')
+      f.git(['checkout', 'main'])
+      await f.write('readme.md', '# opengit\n')
+      f.commit('Add readme', '2026-11-01T11:00:00Z')
+    })
+
+    app = await launchApp({ openPath: fixture.dir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('graph-row').first().waitFor()
+    await configureAi(page, model.url, 'stand-in', 'openai', 'stand-in-key')
+
+    // Pin a commit and a branch to chat context.
+    await page.getByTestId('graph-row').filter({ hasText: 'Add login flow' }).click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Add to chat', exact: true }).click()
+    await page.locator('[data-branch="feature/login"]').click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Add to chat', exact: true }).click()
+
+    const contextSection = page.getByTestId('chat-context')
+    await contextSection.locator('[data-context-kind="commit"]').waitFor()
+    await contextSection.locator('[data-context-kind="branch"]').waitFor()
+
+    // Send first message and let a long reply scroll the original user bubble off the top.
+    await page.getByTestId('chat-input').fill('Summarize these changes')
+    await page.getByTestId('chat-input').press('Enter')
+    await page.getByText('Reply 1 line 45:').waitFor()
+    await page.getByTestId('chat-stop').waitFor({ state: 'detached' })
+
+    const transcriptBox = await page.getByTestId('chat-transcript').boundingBox()
+    const firstUserBox = await page.getByTestId('chat-user').first().boundingBox()
+    const contextBox = await contextSection.boundingBox()
+    const composerBox = await page.getByTestId('chat-composer').boundingBox()
+    expect(transcriptBox).not.toBeNull()
+    expect(firstUserBox).not.toBeNull()
+    expect(contextBox).not.toBeNull()
+    expect(composerBox).not.toBeNull()
+    // The first user message has scrolled above the transcript viewport, while pinned context stays visible above the composer.
+    expect(firstUserBox!.y + firstUserBox!.height).toBeLessThanOrEqual(transcriptBox!.y + 2)
+    expect(contextBox!.y).toBeGreaterThanOrEqual(transcriptBox!.y + transcriptBox!.height - 2)
+    expect(contextBox!.y + contextBox!.height).toBeLessThanOrEqual(composerBox!.y + 2)
+    expect(await contextSection.locator('[data-testid="chat-context-chip"]').count()).toBe(2)
+    await app.screenshot('agent-chat-pinned-context-scrolled')
+
+    // Sending a follow-up message does not repeat already-delivered context blocks or user chips.
+    await page.getByTestId('chat-input').fill('Follow up question')
+    await page.getByTestId('chat-input').press('Enter')
+    await page.getByText('Reply 2 line 4:').waitFor()
+    await page.getByTestId('chat-stop').waitFor({ state: 'detached' })
+    expect(await page.getByTestId('chat-user').nth(1).locator('[data-testid="chat-context-chip"]').count()).toBe(0)
+    const req2 = model.requests[1] as { messages?: Array<{ role: string; content?: unknown }> }
+    const req2LastUser = req2.messages?.filter((m) => m.role === 'user').at(-1)
+    expect(JSON.stringify(req2LastUser)).not.toContain('<git-context')
+
+    // Closing and reopening chat keeps pinned context visible and still avoids re-sending it.
+    await page.getByTestId('chat-close').click()
+    await page.getByTestId('chat-panel').waitFor({ state: 'detached' })
+    await page.getByTestId('toolbar-chat').click()
+    await contextSection.waitFor()
+    expect(await contextSection.locator('[data-testid="chat-context-chip"]').count()).toBe(2)
+
+    await page.getByTestId('chat-input').fill('After reopen')
+    await page.getByTestId('chat-input').press('Enter')
+    await page.getByText('Reply 3 line 4:').waitFor()
+    await page.getByTestId('chat-stop').waitFor({ state: 'detached' })
+    const req3 = model.requests[2] as { messages?: Array<{ role: string; content?: unknown }> }
+    const req3LastUser = req3.messages?.filter((m) => m.role === 'user').at(-1)
+    expect(JSON.stringify(req3LastUser)).not.toContain('<git-context')
+
+    // Individual removal, Clear button, and New chat each clear pinned context as expected.
+    await contextSection.locator('[data-context-kind="commit"] button').click()
+    expect(await contextSection.locator('[data-testid="chat-context-chip"]').count()).toBe(1)
+
+    await page.getByTestId('graph-row').filter({ hasText: 'Add readme' }).click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Add to chat', exact: true }).click()
+    expect(await contextSection.locator('[data-testid="chat-context-chip"]').count()).toBe(2)
+    await page.getByTestId('chat-context-clear').click()
+    expect(await page.getByTestId('chat-context').count()).toBe(0)
+
+    await page.locator('[data-branch="feature/login"]').click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Add to chat', exact: true }).click()
+    expect(await contextSection.locator('[data-testid="chat-context-chip"]').count()).toBe(1)
+    await page.getByTestId('chat-new').click()
+    expect(await page.getByTestId('chat-context').count()).toBe(0)
+  })
+
+  test('auto-grows the chat input up to a maximum height before scrolling and shrinks when cleared', async () => {
+    const model = await standInAgentModel()
+    cleanups.push(model.close)
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+    })
+
+    app = await launchApp({ openPath: fixture.dir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await configureAi(page, model.url, 'stand-in', 'openai', 'stand-in-key')
+    await page.getByTestId('toolbar-chat').click()
+    await expect.poll(() => page.getByTestId('chat-model').inputValue()).toBe('standin/stand-in')
+
+    const chatInput = page.getByTestId('chat-input')
+    const measure = () =>
+      chatInput.evaluate((el) => {
+        const style = getComputedStyle(el)
+        return {
+          height: el.getBoundingClientRect().height,
+          clientHeight: el.clientHeight,
+          scrollHeight: el.scrollHeight,
+          overflowY: style.overflowY,
+          maxHeight: parseFloat(style.maxHeight),
+        }
+      })
+
+    const initial = await measure()
+    expect(initial.overflowY).toBe('hidden')
+
+    // Adding several lines grows the box without enabling a scrollbar yet.
+    await chatInput.fill('Line 1\nLine 2\nLine 3\nLine 4\nLine 5')
+    const medium = await measure()
+    expect(medium.height).toBeGreaterThan(initial.height + 20)
+    expect(medium.height).toBeLessThan(200)
+    expect(medium.overflowY).toBe('hidden')
+
+    // Adding many lines caps at max-height and switches to vertical scrolling.
+    const twentyLines = Array.from({ length: 20 }, (_, i) => `Line ${i + 1}`).join('\n')
+    await chatInput.fill(twentyLines)
+    const capped = await measure()
+    expect(capped.height).toBeGreaterThanOrEqual(150)
+    expect(capped.height).toBeLessThanOrEqual(202)
+    expect(capped.overflowY).toBe('auto')
+    expect(capped.scrollHeight).toBeGreaterThan(capped.clientHeight)
+
+    // Clearing the input shrinks it back down to its initial height.
+    await chatInput.fill('')
+    const afterClear = await measure()
+    expect(Math.abs(afterClear.height - initial.height)).toBeLessThanOrEqual(2)
+    expect(afterClear.overflowY).toBe('hidden')
+
+    // Sending also clears and shrinks the input back down, and returns to initial height once settled.
+    await chatInput.fill(twentyLines)
+    expect((await measure()).overflowY).toBe('auto')
+    await chatInput.press('Enter')
+    await page.getByTestId('chat-approval').waitFor()
+    const whileBusy = await measure()
+    expect(whileBusy.height).toBeLessThanOrEqual(initial.height + 2)
+    expect(whileBusy.overflowY).toBe('hidden')
+    await page.getByTestId('chat-deny').click()
+    await page.getByTestId('chat-stop').waitFor({ state: 'detached' })
+    const afterSettled = await measure()
+    expect(Math.abs(afterSettled.height - initial.height)).toBeLessThanOrEqual(2)
+    expect(afterSettled.overflowY).toBe('hidden')
+  })
+
+  test('lets the user select and copy text from agent chat messages', async () => {
+    const model = await standInAgentModel({
+      streamText: async (emit) => {
+        emit('First paragraph with **selectable** words.\n\n```ts\nconst copiedValue = 42\n```')
+      },
+    })
+    cleanups.push(model.close)
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+    })
+
+    app = await launchApp({ openPath: fixture.dir })
+    const { page, electron } = app
+    const previousClipboard = await electron.evaluate(({ clipboard }) => clipboard.readText())
+    cleanups.push(() => electron.evaluate(({ clipboard }, text) => clipboard.writeText(text), previousClipboard).catch(() => undefined))
+
+    await page.getByTestId('repo-view').waitFor()
+    await configureAi(page, model.url, 'stand-in', 'openai', 'stand-in-key')
+    await page.getByTestId('toolbar-chat').click()
+    await expect.poll(() => page.getByTestId('chat-model').inputValue()).toBe('standin/stand-in')
+
+    await page.getByTestId('chat-input').fill('Check selection')
+    await page.getByTestId('chat-input').press('Enter')
+    await page.getByText('const copiedValue = 42').waitFor()
+    await page.getByTestId('chat-stop').waitFor({ state: 'detached' })
+
+    const selectability = await page.evaluate(() => {
+      const pick = (selector: string) => {
+        const el = document.querySelector(selector)
+        return el ? getComputedStyle(el).userSelect : ''
+      }
+      return {
+        transcript: pick('[data-testid="chat-transcript"]'),
+        assistant: pick('[data-testid="chat-assistant"]'),
+        markdown: pick('[data-testid="chat-assistant"] [data-testid="markdown-view"]'),
+        user: pick('[data-testid="chat-user"]'),
+        input: pick('[data-testid="chat-input"]'),
+      }
+    })
+    expect(selectability).toEqual({
+      transcript: 'text',
+      assistant: 'text',
+      markdown: 'text',
+      user: 'text',
+      input: 'text',
+    })
+
+    // Drag-selecting across the assistant paragraph selects text.
+    const paragraph = page.getByTestId('chat-assistant').locator('p').first()
+    const box = await paragraph.boundingBox()
+    expect(box).not.toBeNull()
+    await page.mouse.move(box!.x + 2, box!.y + box!.height / 2)
+    await page.mouse.down()
+    await page.mouse.move(box!.x + box!.width - 2, box!.y + box!.height / 2, { steps: 5 })
+    await page.mouse.up()
+    const selectedParagraph = await page.evaluate(() => window.getSelection()?.toString() ?? '')
+    expect(selectedParagraph).toContain('selectable')
+
+    // Right-click -> Copy puts the selected text on the clipboard.
+    await electron.evaluate(({ clipboard }) => clipboard.writeText(''))
+    await paragraph.click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Copy', exact: true }).click()
+    await expect.poll(() => electron.evaluate(({ clipboard }) => clipboard.readText())).toContain('selectable')
+
+    // Keyboard shortcut Cmd/Ctrl+C copies the selected code snippet too.
+    await electron.evaluate(({ clipboard }) => clipboard.writeText(''))
+    const codeLine = page.getByTestId('chat-assistant').locator('.og-markdown__code-line').first()
+    await codeLine.evaluate((el) => {
+      const selection = window.getSelection()
+      if (!selection) return
+      const range = document.createRange()
+      range.selectNodeContents(el)
+      selection.removeAllRanges()
+      selection.addRange(range)
+    })
+    await page.keyboard.press(process.platform === 'darwin' ? 'Meta+c' : 'Control+c')
+    await expect.poll(() => electron.evaluate(({ clipboard }) => clipboard.readText())).toContain('copiedValue')
+  })
+
+  test('toggles minimal view to hide previous thinking and tool calls while showing the active step', async () => {
+    let releaseThinking!: () => void
+    const thinkingHold = new Promise<void>((resolve) => {
+      releaseThinking = resolve
+    })
+    let releaseReply!: () => void
+    const replyHold = new Promise<void>((resolve) => {
+      releaseReply = resolve
+    })
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+    })
+    const gateFile = path.join(fixture.dir, '.minimal-tool-gate')
+    const command = `while [ ! -f "${gateFile}" ]; do sleep 0.05; done; echo agent-was-here`
+    const model = await standInAgentModel({
+      thinking: { text: 'Inspecting repository before running command.', hold: thinkingHold },
+      command,
+      replyHold,
+    })
+    cleanups.push(model.close)
+
+    app = await launchApp({ openPath: fixture.dir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await configureAi(page, model.url, 'stand-in', 'openai', 'stand-in-key')
+    await page.getByTestId('toolbar-chat').click()
+    await expect.poll(() => page.getByTestId('chat-model').inputValue()).toBe('standin/stand-in')
+    await page.getByRole('radio', { name: 'Full access' }).click()
+
+    const minimalToggle = page.getByTestId('chat-minimal-toggle')
+    expect(await minimalToggle.getAttribute('aria-pressed')).toBe('false')
+    await minimalToggle.click()
+    expect(await minimalToggle.getAttribute('aria-pressed')).toBe('true')
+
+    await page.getByTestId('chat-input').fill('Check the checkout')
+    await page.getByTestId('chat-input').press('Enter')
+
+    // 1. Active thinking is visible while it is executing.
+    const thinking = page.getByTestId('chat-thinking')
+    await expect.poll(() => thinking.count()).toBe(1)
+    await expect.poll(() => thinking.getAttribute('class')).toContain('og-chat__thinking--active')
+
+    // 2. Releasing thinking moves into tool execution: completed thinking hides, active tool shows, assistant text remains.
+    releaseThinking()
+    const tool = page.getByTestId('chat-tool')
+    await expect.poll(() => tool.count()).toBe(1)
+    await expect.poll(() => tool.getAttribute('class')).toContain('og-chat__tool--active')
+    await expect.poll(() => thinking.count()).toBe(0)
+    await page.getByText('Let me look.').waitFor()
+
+    // 3. Finishing the tool hides the completed tool call and shows the active waiting indicator.
+    await fs.writeFile(gateFile, 'go')
+    const activity = page.getByTestId('chat-activity')
+    await activity.waitFor()
+    expect(await activity.textContent()).toContain('Thinking…')
+    await expect.poll(() => tool.count()).toBe(0)
+
+    // 4. Releasing the reply settles the turn with previous thinking and tool calls hidden.
+    releaseReply()
+    await page.getByText('The command printed').waitFor()
+    await activity.waitFor({ state: 'detached' })
+    expect(await thinking.count()).toBe(0)
+    expect(await tool.count()).toBe(0)
+
+    // 5. Toggling Minimal off immediately reveals all thinking and tool calls.
+    await minimalToggle.click()
+    expect(await minimalToggle.getAttribute('aria-pressed')).toBe('false')
+    await expect.poll(() => thinking.count()).toBe(1)
+    await expect.poll(() => tool.count()).toBe(1)
+
+    // 6. Toggling Minimal back on persists across closing and reopening chat.
+    await minimalToggle.click()
+    expect(await minimalToggle.getAttribute('aria-pressed')).toBe('true')
+    expect(await thinking.count()).toBe(0)
+    expect(await tool.count()).toBe(0)
+
+    await page.getByTestId('chat-close').click()
+    await page.getByTestId('chat-panel').waitFor({ state: 'detached' })
+    await page.getByTestId('toolbar-chat').click()
+    await page.getByText('The command printed').waitFor()
+    expect(await page.getByTestId('chat-minimal-toggle').getAttribute('aria-pressed')).toBe('true')
+    expect(await thinking.count()).toBe(0)
+    expect(await tool.count()).toBe(0)
+  })
+
+  test('adds changed files from the changes list and attach menu to agent chat', async () => {
+    const model = await standInAgentModel({ command: 'echo ok' })
+    cleanups.push(model.close)
+
+    const fixture = await createFixture(async (f) => {
+      await f.write('src/app.ts', 'export const v = 1\n')
+      await f.write('pages/[[...slug]].ts', 'export const slug = "initial"\n')
+      await f.write('src/staged.ts', 'export const staged = 1\n')
+      f.commit('Initial files', '2026-11-01T09:00:00Z')
+
+      // Unstaged modified file, deleted bracketed file, and staged file.
+      await f.write('src/app.ts', 'export const v = 2\n')
+      await f.remove('pages/[[...slug]].ts')
+      await f.write('src/staged.ts', 'export const staged = 2\n')
+      f.git(['add', 'src/staged.ts'])
+    })
+
+    app = await launchApp({ openPath: fixture.dir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('graph-wip').click()
+    await page.getByTestId('commit-panel').waitFor()
+    await configureAi(page, model.url, 'stand-in', 'openai', 'stand-in-key')
+
+    // 1. Right-click an unstaged modified file -> "Add to chat" opens chat with a file context chip.
+    const unstagedApp = page.locator('[data-testid="unstaged-files"] [data-file="src/app.ts"]')
+    await unstagedApp.click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Add to chat', exact: true }).click()
+    await page.getByTestId('chat-panel').waitFor()
+
+    const contextSection = page.getByTestId('chat-context')
+    await contextSection.locator('[data-context-kind="file"]').waitFor()
+    expect(await contextSection.locator('[data-context-kind="file"]').textContent()).toContain('app.ts')
+
+    // Repeat add deduplicates the file chip.
+    await unstagedApp.click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Add to chat', exact: true }).click()
+    expect(await contextSection.locator('[data-context-kind="file"]').count()).toBe(1)
+
+    // 2. Right-click a deleted file with brackets in its path and a staged file -> both are added.
+    await page.locator('[data-testid="unstaged-files"] [data-file="pages/[[...slug]].ts"]').click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Add to chat', exact: true }).click()
+    await page.locator('[data-testid="staged-files"] [data-file="src/staged.ts"]').click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Add to chat', exact: true }).click()
+    expect(await contextSection.locator('[data-context-kind="file"]').count()).toBe(3)
+
+    // File context chips have a distinct color from commit, branch, and worktree chips.
+    await page.getByTestId('graph-row').filter({ hasText: 'Initial files' }).click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Add to chat', exact: true }).click()
+    const colors = await contextSection.evaluate((el) => {
+      const bg = (kind: string) => {
+        const chip = el.querySelector(`[data-context-kind="${kind}"]`)
+        return chip ? getComputedStyle(chip).backgroundColor : ''
+      }
+      return { file: bg('file'), commit: bg('commit') }
+    })
+    expect(colors.file).not.toBe('')
+    expect(colors.file).not.toBe(colors.commit)
+
+    // 3. The chat's "Attach git context" menu lists Changed files with attached ones checked and toggles them.
+    await page.getByTestId('chat-attach-git').click()
+    await page.getByRole('menuitem', { name: 'Changed files', exact: true }).hover()
+    const stagedItem = page.getByRole('menuitem', { name: 'src/staged.ts', exact: true })
+    await stagedItem.waitFor()
+    expect(await stagedItem.locator('.og-menu__check').count()).toBe(1)
+    await stagedItem.click()
+    expect(await contextSection.locator('[data-context-kind="file"]').count()).toBe(2)
+
+    // 4. Send a message: file diffs/content go to the model in <git-context kind="file"> blocks and chips appear on the user message.
+    await page.getByTestId('chat-input').fill('Explain these changed files')
+    await page.getByTestId('chat-input').press('Enter')
+
+    await page.getByTestId('chat-user').locator('[data-context-kind="file"]').first().waitFor()
+    expect(await page.getByTestId('chat-user').locator('[data-context-kind="file"]').count()).toBe(2)
+
+    await page.getByTestId('chat-approval').waitFor()
+    const sent = JSON.stringify(model.requests[0])
+    expect(sent).toContain('<git-context kind=\\"file\\" path=\\"src/app.ts\\"')
+    expect(sent).toContain('+export const v = 2')
+    expect(sent).toContain('<git-context kind=\\"file\\" path=\\"pages/[[...slug]].ts\\"')
+    expect(sent).toContain('-export const slug = \\"initial\\"')
+    await page.getByTestId('chat-deny').click()
+  })
+})

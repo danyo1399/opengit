@@ -1,0 +1,142 @@
+import { BrowserWindow } from 'electron'
+import path from 'node:path'
+import * as core from '@opengit/core/git'
+import type { OpenGitApi, RepoApi } from '../shared/api'
+import type { AppSettings } from '../shared/types'
+import { createAiApi } from './ai'
+import { createAppApi } from './appApi'
+import { createGitApi, retryingSignIn, type SignInRecovery } from './git'
+import { applyStoredCredentials, checkStoredTokens, createGitHubApi, refusedSignInHint, repositoryAccessHint, stopTokenRefreshTimer } from './github'
+import { createGitHubAccountStore } from './githubAccounts'
+import { createGitLabApi } from './gitlab'
+import { createAzureApi } from './azure'
+import { createBitbucketApi } from './bitbucket'
+import { createJiraApi } from './jira'
+import { createTrelloApi } from './trello'
+import { RepoManager } from './repos'
+import { createTerminalApi } from './terminal'
+import { createAgentChatApi } from './agentChat'
+import { createPiBackend } from './piBackend'
+import { broadcast, registerApi } from './rpc'
+import { setExtendedActivityLog } from './activity'
+import { applyWindowTheme, applyZoom, loadSettings, saveSettings } from './settings'
+import { activeProfileDataDir, applyActiveIdentity } from './profiles'
+import { detectGit, type GitInfo } from './tooling'
+import { logger } from './log'
+
+const log = logger('app')
+
+export interface ApiHandle {
+  repos: RepoManager
+  /** Stop watching every repository, e.g. when the app quits. */
+  shutdown: () => void
+}
+
+/**
+ * Wire the typed API to the engine, the file system and the network, and
+ * start answering the renderer's calls.
+ */
+export async function startApi(): Promise<ApiHandle> {
+  const repos = new RepoManager((repoPath, reason) => broadcast('repo:changed', { repoPath, reason }))
+  const git: GitInfo = { path: '', version: '' }
+
+  /** Point the engine at the configured git executable. Hooks inherit its PATH. */
+  const configureGit = async (preferred: string): Promise<void> => {
+    const info = await detectGit(preferred)
+    git.path = info.path
+    git.version = info.version
+    core.setGitBinary(info.path)
+    core.setGitEnv({ PATH: process.env.PATH })
+    log.info('git configured', { preferred, path: info.path, version: info.version, PATH: process.env.PATH })
+  }
+  const initialSettings = await loadSettings()
+  await configureGit(initialSettings.gitPath)
+  // Native surfaces such as dialogs and scrollbars follow the chosen theme.
+  applyWindowTheme(initialSettings.theme)
+  // The identity of the profile the app runs in reaches git before anything commits: this copy's alone,
+  // and the global .gitconfig too where the profile says to.
+  await applyActiveIdentity()
+
+  // The tokens of the GitHub accounts signed in to in Preferences reach git before anything fetches.
+  const githubAccounts = createGitHubAccountStore()
+  await applyStoredCredentials(await githubAccounts.list())
+
+  // Whether every git call reaches the activity log follows the settings, from the first call on.
+  setExtendedActivityLog(initialSettings.extendedActivityLog)
+  const terminal = createTerminalApi()
+  const aiBackend = createPiBackend({
+    agentDir: () => path.join(activeProfileDataDir(), 'agent-runtime'),
+    initialSettings: initialSettings.ai,
+  })
+  const chat = createAgentChatApi({
+    backend: aiBackend,
+    initialAccess: initialSettings.agents.chatAccess,
+    initialSettings: initialSettings.ai,
+  })
+  const app = createAppApi({
+    repos,
+    git,
+    parentWindow: () => BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0] ?? null,
+    onSettingsChanged: (settings: AppSettings) => {
+      applyWindowTheme(settings.theme)
+      setExtendedActivityLog(settings.extendedActivityLog)
+      applyZoom(settings.zoom)
+      chat.setAccess(settings.agents.chatAccess)
+      broadcast('settings:changed', settings)
+    },
+  })
+
+  // A token GitHub has since refused is set aside, and git tries again with the user's own credentials.
+  const signIn: SignInRecovery = { recover: checkStoredTokens, hint: refusedSignInHint, accessHint: repositoryAccessHint }
+
+  const repo: RepoApi = {
+    inspect: (dir) => repos.inspect(dir),
+    watch: (repoPath) => repos.watch(repoPath),
+    unwatch: async (repoPath) => repos.unwatch(repoPath),
+    init: (dir, options) => repos.init(dir, options),
+    clone: (url, dir, options) =>
+      retryingSignIn(signIn, () => repos.clone(url, dir, options, (progress) => broadcast('git:progress', { repoPath: dir, progress }))),
+    lsRemote: (url, options) => retryingSignIn(signIn, () => core.lsRemote(url, options)),
+  }
+
+  const api: OpenGitApi = {
+    app: {
+      ...app,
+      updateSettings: async (patch) => {
+        const settings = await app.updateSettings(patch)
+        if (patch.gitPath !== undefined) await configureGit(patch.gitPath)
+        if (patch.ai !== undefined) {
+          await aiBackend.syncSettings(settings.ai)
+          await chat.syncSettings(settings.ai)
+        }
+        return settings
+      },
+    },
+    repo,
+    git: createGitApi({ repos, signIn, onProgress: (repoPath, progress) => broadcast('git:progress', { repoPath, progress }) }),
+    github: createGitHubApi({ onHosts: (hosts) => broadcast('github:hosts', { hosts }), accounts: githubAccounts }),
+    gitlab: createGitLabApi(),
+    azure: createAzureApi(),
+    bitbucket: createBitbucketApi({ gitPath: () => git.path }),
+    jira: createJiraApi(),
+    trello: createTrelloApi(),
+    ai: createAiApi({ backend: aiBackend, loadSettings, saveSettings }),
+    terminal: terminal.api,
+    chat: chat.api,
+  }
+
+  registerApi(api)
+  // A token GitHub revoked while the app was closed is found out now, before a push or a pull runs into it.
+  void checkStoredTokens().catch((error: unknown) => log.warn('could not check the GitHub tokens', { error }))
+  return {
+    repos,
+    // Shells outlive nothing: ending them here ends the shells the panel started.
+    shutdown: () => {
+      stopTokenRefreshTimer()
+      terminal.shutdown()
+      chat.shutdown()
+      aiBackend.shutdown()
+      repos.close()
+    },
+  }
+}

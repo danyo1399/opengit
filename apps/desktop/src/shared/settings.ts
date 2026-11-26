@@ -1,0 +1,311 @@
+import type { AgentConfig, AgentSettings, AiApiProtocol, AiCustomModel, AiModelRef, AiProviderConfig, AiSettings, AppSettings, CustomTerminalConfig, GraphSettings, ThemeId } from './types'
+
+/** A settings update: every part is optional, including the nested groups. */
+export type SettingsPatch = Partial<Omit<AppSettings, 'graph' | 'ai' | 'agents' | 'customTerminal'>> & {
+  graph?: Partial<GraphSettings>
+  ai?: Partial<AiSettings>
+  agents?: Partial<AgentSettings>
+  customTerminal?: Partial<CustomTerminalConfig>
+}
+
+/** `current` with `patch` on top, the nested groups merged key by key. */
+export function mergeSettings(current: AppSettings, patch: SettingsPatch): AppSettings {
+  return {
+    ...current,
+    ...patch,
+    graph: { ...current.graph, ...(patch.graph ?? {}) },
+    ai: { ...current.ai, ...(patch.ai ?? {}) },
+    agents: { ...current.agents, ...(patch.agents ?? {}) },
+    customTerminal: { ...current.customTerminal, ...(patch.customTerminal ?? {}) },
+  }
+}
+
+export const DEFAULT_AI_SETTINGS: AiSettings = {
+  providers: [],
+  defaultModel: null,
+  chatModel: null,
+}
+
+export type GraphColumnKey = 'showRefs' | 'showGraph' | 'showMessage' | 'showAuthor' | 'showDate' | 'showSha'
+
+export const GRAPH_COLUMN_KEYS: readonly GraphColumnKey[] = [
+  'showRefs',
+  'showGraph',
+  'showMessage',
+  'showAuthor',
+  'showDate',
+  'showSha',
+]
+
+export type GraphLayoutPreset = Pick<GraphSettings, GraphColumnKey | 'compactGraph'>
+
+/** Standard commit graph column layout. */
+export const DEFAULT_GRAPH_LAYOUT: GraphLayoutPreset = {
+  showRefs: true,
+  showGraph: true,
+  showMessage: true,
+  showAuthor: false,
+  showDate: true,
+  showSha: false,
+  compactGraph: false,
+}
+
+/** Compact commit graph column layout with narrow dot lanes and fewer columns. */
+export const COMPACT_GRAPH_LAYOUT: GraphLayoutPreset = {
+  showRefs: true,
+  showGraph: true,
+  showMessage: true,
+  showAuthor: false,
+  showDate: false,
+  showSha: false,
+  compactGraph: true,
+}
+
+/** Count how many commit graph columns are currently visible. */
+export function visibleGraphColumnCount(graph: Pick<GraphSettings, GraphColumnKey>): number {
+  let count = 0
+  for (const key of GRAPH_COLUMN_KEYS) {
+    if (graph[key]) count++
+  }
+  return count
+}
+
+/** Settings on a fresh profile; also fills in any key missing from an older settings file. */
+export const DEFAULT_SETTINGS: AppSettings = {
+  theme: 'dark',
+  uiScale: 'md',
+  zoom: 100,
+  diffLayout: 'hunk',
+  wordDiff: true,
+  ignoreWhitespace: false,
+  diffWordWrap: false,
+  contextLines: 3,
+  defaultPull: 'merge',
+  autoFetch: true,
+  autoFetchInterval: 60,
+  pruneOnFetch: false,
+  graph: {
+    showRemoteBranches: true,
+    showTags: true,
+    showStashes: true,
+    showHeadRefs: true,
+    ...DEFAULT_GRAPH_LAYOUT,
+    useAuthorDate: false,
+    relativeDates: true,
+    pageSize: 500,
+  },
+  terminal: '',
+  terminalInApp: true,
+  customTerminal: {
+    command: '',
+    args: '',
+    commandArgs: '',
+  },
+  editor: '',
+  diffTool: '',
+  gitPath: '',
+  confirmDiscardAll: true,
+  confirmForcePush: true,
+  changesView: 'path',
+  pushAfterCommit: false,
+  startInLaunchpad: false,
+  reopenLastTabs: true,
+  extendedActivityLog: false,
+  systemNotifications: true,
+  ai: DEFAULT_AI_SETTINGS,
+  agents: {
+    showWorktreeWip: true,
+    setupCommands: {},
+    defaultAgent: '',
+    terminal: '',
+    chatAccess: 'ask',
+    chatMinimalView: false,
+    configs: {},
+  },
+}
+
+const VALID_PROTOCOLS: ReadonlySet<string> = new Set(['openai-completions', 'openai-responses', 'anthropic-messages'])
+
+function validProtocol(value: unknown): AiApiProtocol {
+  return typeof value === 'string' && VALID_PROTOCOLS.has(value) ? (value as AiApiProtocol) : 'openai-completions'
+}
+
+function validModelRef(value: unknown): AiModelRef | null {
+  if (!value || typeof value !== 'object') return null
+  const { provider, id } = value as { provider?: unknown; id?: unknown }
+  if (typeof provider !== 'string' || !provider.trim() || typeof id !== 'string' || !id.trim()) return null
+  return { provider: provider.trim(), id: id.trim() }
+}
+
+function normalizeCustomModel(raw: unknown): AiCustomModel | null {
+  if (!raw || typeof raw !== 'object') return null
+  const item = raw as Record<string, unknown>
+  const id = typeof item.id === 'string' ? item.id.trim() : ''
+  if (!id) return null
+  return {
+    id,
+    ...(typeof item.name === 'string' && item.name.trim() ? { name: item.name.trim() } : {}),
+    ...(typeof item.images === 'boolean' ? { images: item.images } : {}),
+    ...(typeof item.reasoning === 'boolean' ? { reasoning: item.reasoning } : {}),
+    ...(typeof item.contextWindow === 'number' && item.contextWindow > 0 ? { contextWindow: Math.floor(item.contextWindow) } : {}),
+    ...(typeof item.maxTokens === 'number' && item.maxTokens > 0 ? { maxTokens: Math.floor(item.maxTokens) } : {}),
+  }
+}
+
+function normalizeHeaders(raw: unknown): Record<string, string> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const entries = Object.entries(raw as Record<string, unknown>).filter(
+    (entry): entry is [string, string] => typeof entry[0] === 'string' && entry[0].trim().length > 0 && typeof entry[1] === 'string',
+  )
+  return entries.length > 0 ? Object.fromEntries(entries.map(([k, v]) => [k.trim(), v])) : undefined
+}
+
+function normalizeProvider(raw: unknown, decryptedKeys?: Record<string, string>): AiProviderConfig | null {
+  if (!raw || typeof raw !== 'object') return null
+  const item = raw as Record<string, unknown>
+  const id = typeof item.id === 'string' ? item.id.trim() : ''
+  if (!id) return null
+  const kind = item.kind === 'builtin' ? 'builtin' : 'custom'
+  const name = typeof item.name === 'string' && item.name.trim() ? item.name.trim() : id
+  const baseUrl = typeof item.baseUrl === 'string' && item.baseUrl.trim() ? item.baseUrl.trim() : undefined
+  const apiKey = decryptedKeys?.[id] ?? (typeof item.apiKey === 'string' ? item.apiKey : '')
+  const models = Array.isArray(item.models) ? item.models.map(normalizeCustomModel).filter((m): m is AiCustomModel => m !== null) : []
+  const headers = normalizeHeaders(item.headers)
+  return {
+    id,
+    name,
+    kind,
+    enabled: item.enabled !== false,
+    ...(kind === 'custom' ? { api: validProtocol(item.api) } : {}),
+    ...(baseUrl ? { baseUrl } : {}),
+    apiKey,
+    ...(headers ? { headers } : {}),
+    models,
+  }
+}
+
+/**
+ * Normalize AI settings from disk, migrating the legacy single-provider shape
+ * (`{ provider: 'openai' | 'anthropic' | 'none', baseUrl, model, apiKey }`) automatically.
+ */
+export function normalizeAiSettings(raw: unknown, options: { decryptedKeys?: Record<string, string>; legacyApiKey?: string } = {}): AiSettings {
+  if (!raw || typeof raw !== 'object') return DEFAULT_AI_SETTINGS
+  const obj = raw as Record<string, unknown>
+  if (Array.isArray(obj.providers)) {
+    const providers = obj.providers
+      .map((entry) => normalizeProvider(entry, options.decryptedKeys))
+      .filter((entry): entry is AiProviderConfig => entry !== null)
+    return {
+      providers,
+      defaultModel: validModelRef(obj.defaultModel),
+      chatModel: validModelRef(obj.chatModel),
+    }
+  }
+  // Legacy single-provider migration.
+  const legacyProvider = obj.provider
+  if (legacyProvider === 'openai' || legacyProvider === 'anthropic') {
+    const baseUrl = typeof obj.baseUrl === 'string' ? obj.baseUrl.trim() : ''
+    const model = typeof obj.model === 'string' ? obj.model.trim() : ''
+    const apiKey = options.legacyApiKey ?? (typeof obj.apiKey === 'string' ? obj.apiKey : '')
+    const id = 'custom'
+    const provider: AiProviderConfig = {
+      id,
+      name: legacyProvider === 'anthropic' ? 'Anthropic (migrated)' : 'OpenAI-compatible (migrated)',
+      kind: 'custom',
+      enabled: true,
+      api: legacyProvider === 'anthropic' ? 'anthropic-messages' : 'openai-completions',
+      baseUrl: baseUrl || (legacyProvider === 'anthropic' ? 'https://api.anthropic.com' : 'https://api.openai.com/v1'),
+      apiKey,
+      models: model ? [{ id: model, name: model, images: true }] : [],
+    }
+    return {
+      providers: [provider],
+      defaultModel: model ? { provider: id, id: model } : null,
+      chatModel: null,
+    }
+  }
+  return DEFAULT_AI_SETTINGS
+}
+
+/** Whether a single configured provider has enough information to serve requests. */
+export function isProviderUsable(provider: AiProviderConfig): boolean {
+  if (!provider.enabled || !provider.id.trim()) return false
+  if (provider.kind === 'builtin') return provider.apiKey.trim().length > 0
+  return Boolean(provider.baseUrl?.trim()) && provider.models.some((model) => model.id.trim().length > 0)
+}
+
+/** Whether at least one AI provider is enabled and ready to use. */
+export function isAiConfigured(ai: AiSettings): boolean {
+  return ai.providers.some(isProviderUsable)
+}
+
+/** Stable string key for a model reference (provider IDs cannot contain `/`). */
+export function modelRefKey(ref: AiModelRef): string {
+  return `${ref.provider}/${ref.id}`
+}
+
+/** Parse a `provider/modelId` key back into a model reference. */
+export function parseModelRefKey(key: string): AiModelRef | null {
+  const slash = key.indexOf('/')
+  if (slash <= 0 || slash === key.length - 1) return null
+  return { provider: key.slice(0, slash), id: key.slice(slash + 1) }
+}
+
+/** Slugify a user-chosen name into a safe custom provider id. */
+export function slugifyProviderId(name: string, existing: ReadonlySet<string>): string {
+  const base = name
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/^-+|-+$/g, '') || 'custom'
+  if (!existing.has(base)) return base
+  let n = 2
+  while (existing.has(`${base}-${n}`)) n++
+  return `${base}-${n}`
+}
+
+/** The zooms the window can be at, in percent, smallest first. */
+export const ZOOM_LEVELS: readonly number[] = [80, 90, 100, 110, 120, 130, 140, 150, 175, 200, 250, 300]
+
+/** The zoom one step in or out of `current`, which stays where it is at either end. */
+export function stepZoom(current: number, direction: 1 | -1): number {
+  const next = direction > 0 ? ZOOM_LEVELS.find((level) => level > current) : ZOOM_LEVELS.findLast((level) => level < current)
+  return next ?? current
+}
+
+/** Normalize per-agent settings from disk, discarding unknown or default-only entries. */
+export function normalizeAgentConfigs(raw: unknown): Record<string, AgentConfig> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  const result: Record<string, AgentConfig> = {}
+  for (const [id, entry] of Object.entries(raw as Record<string, unknown>)) {
+    const key = id.trim()
+    if (!key || !entry || typeof entry !== 'object' || Array.isArray(entry)) continue
+    const allowAllTools = (entry as { allowAllTools?: unknown }).allowAllTools === true
+    if (allowAllTools) result[key] = { allowAllTools: true }
+  }
+  return result
+}
+
+/** Normalize a custom terminal emulator configuration from disk. */
+export function normalizeCustomTerminal(raw: unknown): CustomTerminalConfig {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { command: '', args: '', commandArgs: '' }
+  }
+  const item = raw as Record<string, unknown>
+  return {
+    command: typeof item.command === 'string' ? item.command : '',
+    args: typeof item.args === 'string' ? item.args : '',
+    commandArgs: typeof item.commandArgs === 'string' ? item.commandArgs : '',
+  }
+}
+
+/** A zoom fit to apply: a stored one that is not a number, or is out of range, is the default. */
+export function validZoom(zoom: unknown): number {
+  const lowest = ZOOM_LEVELS[0]
+  const highest = ZOOM_LEVELS[ZOOM_LEVELS.length - 1]
+  return typeof zoom === 'number' && zoom >= lowest && zoom <= highest ? zoom : DEFAULT_SETTINGS.zoom
+}
+
+/** Native window background color matching the active theme before HTML paints. */
+export function themeBackgroundColor(theme: ThemeId): string {
+  return theme === 'light' ? '#f3f4f7' : '#1c1e22'
+}

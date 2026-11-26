@@ -1,0 +1,113 @@
+/**
+ * The application menu. Menu items tell the interface what to do over IPC;
+ * they never act on repositories themselves.
+ */
+import { Menu, type MenuItemConstructorOptions } from 'electron'
+import type { MenuAction } from '../shared/types'
+import { broadcast } from './rpc'
+
+type Item = MenuItemConstructorOptions
+
+/** Tell every window's interface to carry out a command. */
+function send(action: MenuAction): NonNullable<Item['click']> {
+  return () => broadcast('menu:action', { action })
+}
+
+/** An item that names a shortcut without registering it: the interface handles the key itself. */
+function shortcut(label: string, accelerator: string, action: MenuAction): Item {
+  return { label, accelerator, registerAccelerator: false, click: send(action) }
+}
+
+const separator: Item = { type: 'separator' }
+
+/** The menu bar. `mac` adds the application menu and moves some items into it. */
+export function menuTemplate(mac: boolean): Item[] {
+  const file: Item[] = [
+    shortcut('New tab', 'CmdOrCtrl+T', 'new-tab'),
+    shortcut('Open Repository…', 'CmdOrCtrl+O', 'open-repo'),
+    { label: 'Clone Repository…', click: send('clone-repo') },
+    { label: 'Create Repository…', click: send('init-repo') },
+    { label: 'New Agent Session…', click: send('agent-session') },
+    { label: 'New File…', click: send('new-file') },
+    separator,
+    // A file or diff open over the graph, else the tab; not the window: a window closes when its last tab does.
+    shortcut('Close File/Tab', 'CmdOrCtrl+W', 'close-tab'),
+  ]
+  const quitItems: Item[] = [separator, { label: 'Preferences…', accelerator: 'CmdOrCtrl+,', click: send('preferences') }, separator, { role: 'quit' }]
+  if (!mac) file.push(...quitItems)
+
+  const application: Item[] = mac
+    ? [
+        {
+          role: 'appMenu',
+          submenu: [
+            { label: 'About opengit', click: send('about') },
+            separator,
+            { label: 'Preferences…', accelerator: 'CmdOrCtrl+,', click: send('preferences') },
+            separator,
+            { role: 'services' },
+            separator,
+            { role: 'hide' },
+            { role: 'hideOthers' },
+            { role: 'unhide' },
+            separator,
+            { role: 'quit' },
+          ],
+        },
+      ]
+    : []
+
+  const pasteItems: Item[] = mac ? [{ role: 'pasteAndMatchStyle' }] : []
+  const windowItems: Item[] = mac ? [separator, { role: 'front' }] : [{ role: 'close' }]
+
+  return [
+    ...application,
+    { label: 'File', id: 'file', submenu: file },
+    {
+      label: 'Edit',
+      id: 'edit',
+      submenu: [
+        // Undo is resolved in the interface: in a text field it edits the text,
+        // elsewhere it undoes the last repository action.
+        shortcut('Undo', 'CmdOrCtrl+Z', 'undo'),
+        shortcut('Redo', 'Shift+CmdOrCtrl+Z', 'redo'),
+        separator,
+        { role: 'cut' },
+        { role: 'copy' },
+        { role: 'paste' },
+        ...pasteItems,
+        { role: 'delete' },
+        { role: 'selectAll' },
+      ],
+    },
+    {
+      label: 'View',
+      id: 'view',
+      submenu: [
+        shortcut('Launchpad', 'Shift+CmdOrCtrl+L', 'launchpad'),
+        shortcut('Fuzzy finder…', 'CmdOrCtrl+P', 'fuzzy'),
+        // Control on every platform. It works while the terminal has every other
+        // key: the terminal lets this one through.
+        shortcut('Terminal', 'Ctrl+`', 'terminal'),
+        { label: 'Activity log', click: send('activity') },
+        { label: 'Toggle light/dark theme', click: send('toggle-theme') },
+        separator,
+        // The interface zooms, to the steps the status bar offers, and keeps the zoom in the settings.
+        shortcut('Actual Size', 'CmdOrCtrl+0', 'zoom-reset'),
+        shortcut('Zoom In', 'CmdOrCtrl+=', 'zoom-in'),
+        shortcut('Zoom Out', 'CmdOrCtrl+-', 'zoom-out'),
+        separator,
+        // Ctrl+Cmd+F on a Mac, F11 elsewhere.
+        { role: 'togglefullscreen' },
+        separator,
+        { role: 'toggleDevTools' },
+      ],
+    },
+    { label: 'Window', role: 'window', submenu: [{ role: 'minimize' }, { role: 'zoom' }, ...windowItems] },
+    { role: 'help', submenu: [shortcut('Keyboard Shortcuts', 'CmdOrCtrl+/', 'shortcuts')] },
+  ]
+}
+
+export function installMenu(): void {
+  Menu.setApplicationMenu(Menu.buildFromTemplate(menuTemplate(process.platform === 'darwin')))
+}

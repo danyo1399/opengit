@@ -1,0 +1,499 @@
+/* Diff view: hunk bars and lines laid out as one grid, so the columns of every row line up. */
+
+.og-diff-wrap {
+  display: flex;
+  height: 100%;
+  min-height: 0;
+  min-width: 0;
+  background: var(--bg-graph);
+}
+
+.og-diff-wrap > .og-diff {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+
+.og-diff {
+  height: 100%;
+  overflow: auto;
+  background: var(--bg-graph);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-mono);
+  line-height: 20px;
+  font-variant-ligatures: none;
+  /* Keep in step with TAB_COLUMNS in diffModel.ts. */
+  tab-size: 4;
+  overscroll-behavior: contain;
+}
+
+.og-diff__content {
+  display: grid;
+  grid-template-columns: var(--og-diff-num) minmax(var(--og-diff-old), 1fr) var(--og-diff-num) minmax(var(--og-diff-new), 1fr);
+}
+
+.og-diff--inline .og-diff__content {
+  grid-template-columns: var(--og-diff-num) var(--og-diff-num) minmax(var(--og-diff-new), 1fr);
+}
+
+/* Wrapping, the code columns share the width of the view and long lines break onto more lines.
+   `wrapColumns` and `placeRows` in diffModel.ts work out the same breaks to size the rows. */
+.og-diff--wrap .og-diff__content {
+  grid-template-columns: var(--og-diff-num) minmax(0, 1fr) var(--og-diff-num) minmax(0, 1fr);
+}
+
+.og-diff--wrap.og-diff--inline .og-diff__content {
+  grid-template-columns: var(--og-diff-num) var(--og-diff-num) minmax(0, 1fr);
+}
+
+.og-diff--wrap .og-diff__num,
+.og-diff--wrap .og-diff__code {
+  height: auto;
+  min-height: 20px;
+}
+
+.og-diff--wrap .og-diff__code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* Unwrapped side by side, each side is as wide as half the view and scrolls sideways on its own:
+   its text is shifted by the scrollbar under it, which DiffView keeps in --og-diff-x-old and -new. */
+.og-diff--sides .og-diff__content {
+  grid-template-columns: var(--og-diff-num) minmax(0, 1fr) var(--og-diff-num) minmax(0, 1fr);
+}
+
+.og-diff--sides .og-diff__code[data-side='old'] {
+  text-indent: calc(-1 * var(--og-diff-x-old, 0px));
+}
+
+.og-diff--sides .og-diff__code[data-side='new'] {
+  text-indent: calc(-1 * var(--og-diff-x-new, 0px));
+}
+
+.og-diff__hscroll {
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+  display: grid;
+  grid-template-columns: var(--og-diff-num) minmax(0, 1fr) var(--og-diff-num) minmax(0, 1fr);
+  background: var(--bg-graph);
+  border-top: 1px solid var(--border-soft);
+}
+
+.og-diff__hscroll-bar {
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+.og-diff__hscroll-bar > div {
+  height: 1px;
+}
+
+.og-diff__spacer,
+.og-diff__hunk,
+.og-diff__notice {
+  grid-column: 1 / -1;
+}
+
+/* Lines. Each row only holds cells; they take part in the grid of the whole file. */
+
+.og-diff__row {
+  display: contents;
+}
+
+.og-diff__num,
+.og-diff__code {
+  height: 20px;
+  white-space: pre;
+  overflow: hidden;
+  /* A cell is painted in layers: active-change framing, hover tint, selection, add or delete tint, and empty hatch. */
+  --og-diff-active-top: transparent;
+  --og-diff-active-bottom: transparent;
+  --og-diff-active: transparent;
+  --og-diff-hover: transparent;
+  --og-diff-select: transparent;
+  --og-diff-tint: transparent;
+  --og-diff-hatch: none;
+  background-image:
+    linear-gradient(to bottom, var(--og-diff-active-top) 1px, transparent 1px),
+    linear-gradient(to top, var(--og-diff-active-bottom) 1px, transparent 1px),
+    linear-gradient(var(--og-diff-active), var(--og-diff-active)),
+    linear-gradient(var(--og-diff-hover), var(--og-diff-hover)),
+    linear-gradient(var(--og-diff-select), var(--og-diff-select)),
+    linear-gradient(var(--og-diff-tint), var(--og-diff-tint)),
+    var(--og-diff-hatch);
+}
+
+.og-diff__num {
+  position: relative;
+  padding: 0 12px 0 6px;
+  text-align: right;
+  color: var(--text-faint);
+  background-color: var(--bg-graph);
+  user-select: none;
+}
+
+.og-diff--selectable:not(.og-diff--inline) .og-diff__num {
+  padding: 0 12px 0 24px;
+}
+
+.og-diff__quick {
+  position: absolute;
+  top: 2px;
+  left: 3px;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 0;
+  border-radius: 3px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #fff;
+  cursor: pointer;
+  z-index: 1;
+  transition: filter 0.1s var(--ease);
+}
+
+.og-diff--inline .og-diff__num[data-side='old'] .og-diff__quick {
+  left: auto;
+  right: 4px;
+}
+
+.og-diff--inline .og-diff__num[data-side='new'] .og-diff__quick {
+  left: 4px;
+  right: auto;
+}
+
+.og-diff__quick--stage {
+  background: var(--success);
+}
+
+.og-diff__quick--unstage {
+  background: var(--danger);
+}
+
+.og-diff__quick:hover {
+  filter: brightness(1.12);
+}
+
+.og-diff__quick:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.og-diff__code {
+  padding: 0 12px 0 14px;
+  border-left: 1px solid var(--border-soft);
+  user-select: text;
+  cursor: text;
+}
+
+.og-diff__code::selection,
+.og-diff__code *::selection {
+  background: color-mix(in srgb, var(--accent) 34%, transparent);
+}
+
+.og-diff[data-select-side='old'] .og-diff__code[data-side='new'],
+.og-diff[data-select-side='new'] .og-diff__code[data-side='old'] {
+  user-select: none;
+}
+
+.og-diff__cell--insert {
+  --og-diff-tint: var(--add-bg);
+}
+
+.og-diff__cell--delete {
+  --og-diff-tint: var(--del-bg);
+}
+
+.og-diff__num.og-diff__cell--insert {
+  color: var(--add-fg);
+}
+
+.og-diff__num.og-diff__cell--delete {
+  color: var(--del-fg);
+}
+
+.og-diff__cell--empty {
+  --og-diff-hatch: repeating-linear-gradient(135deg, transparent 0 5px, var(--border-soft) 5px 6px);
+  user-select: none;
+  cursor: default;
+}
+
+.og-diff__num.og-diff__cell--selectable {
+  cursor: pointer;
+}
+
+.og-diff__cell--selectable:hover,
+.og-diff__cell--hovered {
+  --og-diff-hover: color-mix(in srgb, var(--text) 6%, transparent);
+}
+
+.og-diff__cell--context {
+  --og-diff-select: color-mix(in srgb, var(--accent) 11%, transparent);
+}
+
+.og-diff__cell--picked {
+  --og-diff-select: var(--accent-soft);
+}
+
+.og-diff__cell--picked.og-diff__cell--start {
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+.og-diff__cell--active {
+  --og-diff-active: color-mix(in srgb, var(--accent) 7%, transparent);
+}
+
+.og-diff__cell--active-top {
+  --og-diff-active-top: color-mix(in srgb, var(--accent) 60%, transparent);
+}
+
+.og-diff__cell--active-bottom {
+  --og-diff-active-bottom: color-mix(in srgb, var(--accent) 60%, transparent);
+}
+
+/* Scrollbar overview markers: deletions on the left half, additions on the right half. */
+
+.og-diff__markers {
+  position: relative;
+  flex: none;
+  width: 13px;
+  height: 100%;
+  background: var(--bg-graph);
+  border-left: 1px solid var(--border-soft);
+  cursor: pointer;
+  user-select: none;
+  overflow: hidden;
+}
+
+.og-diff__marker {
+  position: absolute;
+  border-radius: 1px;
+  pointer-events: none;
+}
+
+.og-diff__marker--delete {
+  left: 1px;
+  width: 5px;
+  background: color-mix(in srgb, var(--danger) 78%, transparent);
+}
+
+.og-diff__marker--insert {
+  left: 6px;
+  width: 5px;
+  background: color-mix(in srgb, var(--success) 78%, transparent);
+}
+
+.og-diff__marker-active {
+  position: absolute;
+  left: 0;
+  right: 0;
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+  box-shadow:
+    inset 0 1px 0 var(--accent),
+    inset 0 -1px 0 var(--accent);
+  pointer-events: none;
+}
+
+/* Words that changed, and tokens as the highlighter styled them. */
+
+.og-diff__word--add {
+  background: var(--add-word);
+  border-radius: 2px;
+}
+
+.og-diff__word--del {
+  background: var(--del-word);
+  border-radius: 2px;
+}
+
+.og-diff__token--italic {
+  font-style: italic;
+}
+
+.og-diff__token--bold {
+  font-weight: 600;
+}
+
+.og-diff__token--bold-italic {
+  font-weight: 600;
+  font-style: italic;
+}
+
+.og-diff__eof {
+  margin-left: 24px;
+  color: var(--text-faint);
+  font-style: italic;
+  font-size: var(--font-size-xs);
+  user-select: none;
+}
+
+/* Hunk bars */
+
+.og-diff__hunk {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  height: 24px;
+  padding: 0 6px 0 12px;
+  background: var(--bg-panel);
+  color: var(--text-muted);
+  border-top: 1px solid var(--border-soft);
+  border-bottom: 1px solid var(--border-soft);
+  white-space: pre;
+  user-select: none;
+}
+
+/* The bar is as wide as the diff, which can be wider than the viewport: its heading
+   stays at the left edge and its actions at the right edge while it scrolls sideways.
+   Both are only as wide as what they hold, so the bar leaves them room to move. */
+.og-diff__hunk-text {
+  position: sticky;
+  left: 0;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.og-diff__hunk-section {
+  margin-left: 10px;
+}
+
+.og-diff__hunk-actions {
+  position: sticky;
+  right: 0;
+  display: flex;
+  gap: 4px;
+  margin-left: auto;
+  padding-left: 12px;
+  background: var(--bg-panel);
+  opacity: 0.85;
+  transition: opacity 0.12s var(--ease);
+}
+
+.og-diff__hunk:hover .og-diff__hunk-actions,
+.og-diff__hunk:focus-within .og-diff__hunk-actions,
+.og-diff__hunk--picked .og-diff__hunk-actions {
+  opacity: 1;
+}
+
+.og-diff__hunk .og-btn {
+  height: 20px;
+  padding: 0 8px;
+  font-size: var(--font-size-xs);
+  color: var(--text-strong);
+}
+
+.og-diff__hunk .og-diff__hunk-btn--stage {
+  border-color: color-mix(in srgb, var(--success) 70%, transparent);
+  color: var(--success);
+}
+
+.og-diff__hunk .og-diff__hunk-btn--stage:hover {
+  background: color-mix(in srgb, var(--success) 15%, transparent);
+  border-color: var(--success);
+}
+
+.og-diff__hunk .og-diff__hunk-btn--unstage {
+  border-color: color-mix(in srgb, var(--danger) 70%, transparent);
+  color: var(--danger);
+}
+
+.og-diff__hunk .og-diff__hunk-btn--unstage:hover {
+  background: var(--danger-soft);
+  border-color: var(--danger);
+}
+
+.og-diff__hunk .og-diff__hunk-btn--discard {
+  color: var(--danger);
+}
+
+.og-diff__hunk .og-diff__hunk-btn--discard:hover {
+  background: var(--danger-soft);
+  border-color: color-mix(in srgb, var(--danger) 70%, transparent);
+}
+
+.og-diff__notice {
+  position: sticky;
+  bottom: 0;
+  padding: 6px 12px;
+  background: color-mix(in srgb, var(--warning) 14%, var(--bg-panel));
+  border-top: 1px solid var(--border-soft);
+  font-size: var(--font-size-sm);
+}
+
+/* Binary files and files without line changes */
+
+.og-diff__state {
+  height: 100%;
+  display: grid;
+  place-items: center;
+}
+
+.og-diff__state p {
+  margin: 0;
+}
+
+.og-diff__state .og-diff__state-name {
+  margin-top: 4px;
+  color: var(--text-faint);
+  font-size: var(--font-size-xs);
+  word-break: break-all;
+}
+
+/* Images */
+
+.og-diff__images {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  height: 100%;
+}
+
+.og-diff__pane {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  margin: 0;
+}
+
+.og-diff__pane + .og-diff__pane {
+  border-left: 1px solid var(--border-soft);
+}
+
+.og-diff__pane-caption {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 5px 12px;
+  background: var(--bg-raised);
+  border-bottom: 1px solid var(--border-soft);
+  color: var(--text-muted);
+  font-size: var(--font-size-sm);
+}
+
+.og-diff__pane-caption strong {
+  color: var(--text-strong);
+  font-weight: 600;
+}
+
+.og-diff__pane-body {
+  flex: 1;
+  min-height: 120px;
+  display: grid;
+  place-items: center;
+  padding: 16px;
+}
+
+.og-diff__pane-body img {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  background:
+    conic-gradient(color-mix(in srgb, var(--text) 7%, transparent) 0 25%, transparent 0 50%, color-mix(in srgb, var(--text) 7%, transparent) 0 75%, transparent 0)
+      0 0 / 16px 16px;
+}

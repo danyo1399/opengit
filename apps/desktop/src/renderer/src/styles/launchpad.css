@@ -1,0 +1,200 @@
+/* Launchpad */
+
+.og-launchpad {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  background: var(--bg-panel);
+}
+
+.og-launchpad__header {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 12px;
+  height: 48px;
+  padding: 0 16px;
+  border-bottom: 1px solid var(--border);
+}
+
+.og-launchpad__header h1 {
+  margin: 0 8px 0 0;
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.og-launchpad__filters {
+  display: flex;
+  flex: 1;
+  gap: 4px;
+}
+
+.og-launchpad__scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px 20px 32px;
+}
+
+.og-launchpad__section {
+  margin-bottom: 24px;
+}
+
+.og-launchpad__section h2 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.og-launchpad__icon {
+  width: 15px;
+  height: 15px;
+  color: var(--accent);
+}
+
+.og-launchpad__count {
+  font-weight: 400;
+  color: var(--text-faint);
+}
+
+.og-launchpad__grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+  gap: 8px;
+}
+
+.og-launchpad__note {
+  padding: 8px 4px;
+  color: var(--text-muted);
+  font-size: var(--font-size-sm);
+}
+
+/* A note of its own between sections, rather than inside one. */
+.og-launchpad__unavailable {
+  margin-bottom: 8px;
+}
+
+.og-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  min-height: 48px;
+  padding: 6px 10px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-lg);
+  background: var(--bg-raised);
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.12s var(--ease);
+}
+
+.og-card:hover {
+  border-color: var(--accent);
+}
+
+.og-card__text {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.og-card__meta {
+  display: flex;
+  gap: 10px;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-muted);
+  font-size: var(--font-size-xs);
+  white-space: nowrap;
+}
+
+.og-repotile__icon,
+.og-prcard__icon {
+  width: 18px;
+  height: 18px;
+  flex: none;
+  color: var(--accent);
+}
+
+.og-repotile__name {
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.og-repotile--conflicts {
+  border-color: var(--danger);
+}
+
+.og-repotile__flags {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 4px;
+  max-width: 45%;
+}
+
+.og-badge--danger {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.og-badge--warning {
+  background: color-mix(in srgb, var(--warning) 20%, transparent);
+  color: var(--warning);
+}
+
+.og-badge--accent {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.og-badge--ok {
+  color: var(--success);
+}
+
+.og-prcard {
+  cursor: pointer;
+}
+
+.og-prcard__avatar {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+}
+
+.og-prcard__number {
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-sm);
+}
+
+.og-prcard__flag {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  color: var(--warning);
+}
+
+.og-prcard__checks {
+  flex: none;
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+}
+
+.og-prcard__checks--ok {
+  color: var(--success);
+}

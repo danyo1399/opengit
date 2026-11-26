@@ -1,0 +1,276 @@
+import { expect, test } from 'vitest'
+import type { Locator, Page } from 'playwright-core'
+import { launchApp, waitFor, type LaunchedApp } from './harness'
+
+/** Blocks of the gallery's text fixture, and what each choice makes of them. */
+const FIRST_BLOCK = `<<<<<<< main
+  if (conflicts > 0) {
+    throw new ConflictError(path, conflicts)
+||||||| merged common ancestors
+  if (conflicts > 0) {
+    throw new Error(path + ' still has conflicts: ' + conflicts)
+=======
+  if (conflicts !== 0) {
+    throw new Error('Unresolved conflicts in ' + path)
+>>>>>>> feature/merge-tool
+`
+const SECOND_BLOCK = `<<<<<<< main
+  log.debug('resolved', path)
+=======
+  stats.increment('files.resolved')
+  stats.record(path)
+>>>>>>> feature/merge-tool
+`
+const THIRD_BLOCK = `<<<<<<< main
+  return side === 'ours' ? 'Current change' : 'Incoming change'
+=======
+  return side === 'ours' ? 'HEAD' : 'Merged'
+>>>>>>> feature/merge-tool
+`
+const TAKEN_OURS = '  if (conflicts > 0) {\n    throw new ConflictError(path, conflicts)\n'
+const TAKEN_THEIRS = "  stats.increment('files.resolved')\n  stats.record(path)\n"
+const TAKEN_BOTH = "  return side === 'ours' ? 'Current change' : 'Incoming change'\n  return side === 'ours' ? 'HEAD' : 'Merged'\n"
+
+/** React applies a click before Playwright's click returns, but polls keep the tests honest. */
+const textIs = (locator: Locator, text: string) => waitFor(() => locator.textContent(), (value) => value === text, text)
+const countIs = (locator: Locator, count: number) => waitFor(() => locator.count(), (value) => value === count, `${count} elements`)
+const valueIs = (locator: Locator, text: string) => waitFor(() => locator.inputValue(), (value) => value === text, 'the output text')
+
+const bar = (page: Page, action: string, conflict: number) => page.locator(`[data-testid="${action}"][data-conflict="${conflict}"]`)
+
+async function openGallery(run: (app: LaunchedApp, page: Page) => Promise<void>) {
+  const app = await launchApp({ gallery: 'merge' })
+  try {
+    const { page } = app
+    await page.getByTestId('gallery-ready').waitFor()
+    await textIs(page.getByTestId('merge-counter'), '0 of 3 conflicts resolved')
+    // Syntax highlighting starts once the first frame is on screen.
+    await page.waitForTimeout(800)
+    // Opening no repository at all is an error the app reports over the gallery.
+    const dismiss = page.getByRole('button', { name: 'Dismiss' })
+    while (await dismiss.count()) await dismiss.first().click()
+    await run(app, page)
+  } finally {
+    await app.close()
+  }
+}
+
+test('merge tool gallery', async () => {
+  await openGallery(async (app, page) => {
+    const output = page.getByTestId('merge-output')
+    const save = page.getByTestId('merge-save')
+    const original = await output.inputValue()
+    expect(original.match(/^<{7} /gm)?.length).toBe(3)
+    await countIs(page.getByTestId('take-ours'), 3)
+    await countIs(page.getByTestId('take-base'), 1)
+    await countIs(page.getByTestId('merge-chip'), 3)
+    await page.getByText('Current: main').first().waitFor()
+    await page.getByText('Incoming: feature/merge-tool').first().waitFor()
+    expect(await save.isDisabled()).toBe(true)
+    console.log(await app.screenshot('merge-gallery'))
+
+    await page.evaluate(() => {
+      document.documentElement.dataset.theme = 'light'
+    })
+    await page.waitForTimeout(600)
+    console.log(await app.screenshot('merge-gallery-light'))
+    await page.evaluate(() => {
+      document.documentElement.dataset.theme = 'dark'
+    })
+    await page.waitForTimeout(600)
+
+    // Take ours resolves the first conflict and the counter follows.
+    await bar(page, 'take-ours', 0).click()
+    await textIs(page.getByTestId('merge-counter'), '1 of 3 conflicts resolved')
+    await valueIs(output, original.replace(FIRST_BLOCK, TAKEN_OURS))
+    expect(await page.locator('[data-testid="merge-chip"][data-conflict="0"]').isDisabled()).toBe(true)
+    await countIs(page.getByTestId('take-ours'), 2)
+
+    await bar(page, 'take-theirs', 1).click()
+    await textIs(page.getByTestId('merge-counter'), '2 of 3 conflicts resolved')
+    await bar(page, 'take-both', 2).click()
+    await textIs(page.getByTestId('merge-counter'), '3 of 3 conflicts resolved')
+    await valueIs(
+      output,
+      original.replace(FIRST_BLOCK, TAKEN_OURS).replace(SECOND_BLOCK, TAKEN_THEIRS).replace(THIRD_BLOCK, TAKEN_BOTH),
+    )
+    expect(await page.getByTestId('take-ours').count()).toBe(0)
+    expect(await save.isDisabled()).toBe(false)
+    console.log(await app.screenshot('merge-gallery-resolved'))
+
+    // Only lines near the viewport are drawn.
+    expect(await page.locator('.og-merge-editor__code .og-merge-row').count()).toBeLessThan(80)
+  })
+})
+
+test('merge tool undoes edits and takes lines from the side panes', async () => {
+  await openGallery(async (app, page) => {
+    const output = page.getByTestId('merge-output')
+    const counter = page.getByTestId('merge-counter')
+    const undo = page.getByRole('button', { name: 'Undo' })
+    const redo = page.getByRole('button', { name: 'Redo' })
+    const original = await output.inputValue()
+    const resolved = original.replace(FIRST_BLOCK, TAKEN_OURS)
+    expect(await undo.isDisabled()).toBe(true)
+
+    // A button-driven edit cannot be undone natively, so the history covers it.
+    await bar(page, 'take-ours', 0).click()
+    await textIs(counter, '1 of 3 conflicts resolved')
+    await page.keyboard.press('ControlOrMeta+z')
+    await textIs(counter, '0 of 3 conflicts resolved')
+    await valueIs(output, original)
+    await page.keyboard.press('ControlOrMeta+Shift+z')
+    await textIs(counter, '1 of 3 conflicts resolved')
+    await valueIs(output, resolved)
+
+    // So does typing, a burst at a time.
+    await output.focus()
+    await output.evaluate((el: HTMLTextAreaElement) => el.setSelectionRange(el.value.length, el.value.length))
+    await page.keyboard.type('typed')
+    await valueIs(output, `${resolved}typed`)
+    await page.keyboard.press('ControlOrMeta+z')
+    await valueIs(output, resolved)
+    await redo.click()
+    await valueIs(output, `${resolved}typed`)
+    await undo.click()
+    await valueIs(output, resolved)
+    expect(await redo.isDisabled()).toBe(false)
+
+    // Tab indents and Enter starts a new line, like any editor.
+    await output.focus()
+    await output.evaluate((el: HTMLTextAreaElement) => el.setSelectionRange(el.value.length, el.value.length))
+    await page.keyboard.press('Enter')
+    await page.keyboard.press('Tab')
+    await valueIs(output, `${resolved}\n  `)
+    for (let i = 0; i < 3 && (await output.inputValue()) !== resolved; i++) await page.keyboard.press('ControlOrMeta+z')
+    await valueIs(output, resolved)
+
+    // The second conflict is the one being looked at; picked lines go below it, in pick order.
+    const picked = '  await writeResolved(path, merged)\n'
+    await page.locator('[data-testid="merge-ours-pane"] [data-line="9"]').click()
+    const once = resolved.replace(SECOND_BLOCK, SECOND_BLOCK + picked)
+    await valueIs(output, once)
+    await page.locator('[data-testid="merge-theirs-pane"] [data-line="10"]').click()
+    await valueIs(output, once.replace(SECOND_BLOCK + picked, `${SECOND_BLOCK}${picked}  stats.record(path)\n`))
+    await textIs(counter, '1 of 3 conflicts resolved')
+    await page.keyboard.press('ControlOrMeta+z')
+    await valueIs(output, once)
+    console.log(await app.screenshot('merge-gallery-picked'))
+  })
+})
+
+test('merge tool refuses to save leftover conflict markers', async () => {
+  await openGallery(async (app, page) => {
+    const output = page.getByTestId('merge-output')
+    const counter = page.getByTestId('merge-counter')
+    const save = page.getByTestId('merge-save')
+    const warning = page.getByText('A conflict marker is left over', { exact: false })
+    const original = await output.inputValue()
+    expect(await warning.count()).toBe(0)
+
+    // Deleting a start marker by hand leaves an incomplete block behind.
+    await output.evaluate((el: HTMLTextAreaElement) => {
+      const start = el.value.indexOf('<<<<<<< main')
+      el.focus()
+      el.setSelectionRange(start, start + '<<<<<<< main\n'.length)
+    })
+    await page.keyboard.press('Backspace')
+    await textIs(counter, '1 of 3 conflicts resolved')
+    await warning.first().waitFor()
+    expect(await save.isDisabled()).toBe(true)
+    console.log(await app.screenshot('merge-gallery-leftover'))
+
+    // Undo brings the conflict back.
+    await page.keyboard.press('ControlOrMeta+z')
+    await valueIs(output, original)
+    await textIs(counter, '0 of 3 conflicts resolved')
+    expect(await warning.count()).toBe(0)
+
+    // Clearing the output by hand resolves everything.
+    await page.keyboard.press('ControlOrMeta+a')
+    await page.keyboard.press('Backspace')
+    await valueIs(output, '')
+    await textIs(counter, '3 of 3 conflicts resolved')
+    expect(await save.isDisabled()).toBe(false)
+    await page.keyboard.press('ControlOrMeta+z')
+    await valueIs(output, original)
+    expect(await save.isDisabled()).toBe(true)
+  })
+})
+
+test('merge tool scrolls long files to their conflicts', async () => {
+  await openGallery(async (app, page) => {
+    await page.getByRole('button', { name: 'long', exact: true }).click()
+    const output = page.getByTestId('merge-output')
+    await textIs(page.getByTestId('merge-counter'), '0 of 3 conflicts resolved')
+    await waitFor(async () => (await output.inputValue()).split('\n').length, (length) => length > 1500, 'the long fixture')
+    expect(await page.locator('.og-merge-editor__code .og-merge-row').count()).toBeLessThan(80)
+    expect(await page.locator('.og-merge-pane--ours .og-merge-row').count()).toBeLessThan(80)
+
+    // Next scrolls all three panes to the following conflict.
+    await page.getByRole('button', { name: 'Next conflict' }).click()
+    await waitFor(() => page.getByTestId('merge-chip').nth(1).getAttribute('aria-current'), (value) => value === 'true', 'chip 2 current')
+    await page.waitForTimeout(900)
+    const scrolled = await page.evaluate(() => ({
+      output: document.querySelector<HTMLTextAreaElement>('[data-testid="merge-output"]')?.scrollTop ?? 0,
+      ours: document.querySelector<HTMLElement>('[data-testid="merge-ours-pane"]')?.scrollTop ?? 0,
+      theirs: document.querySelector<HTMLElement>('[data-testid="merge-theirs-pane"]')?.scrollTop ?? 0,
+    }))
+    expect(scrolled.output).toBeGreaterThan(2000)
+    expect(scrolled.ours).toBeGreaterThan(2000)
+    expect(scrolled.theirs).toBeGreaterThan(2000)
+    console.log(await app.screenshot('merge-gallery-long'))
+
+    // Scrolling one side scrolls the other two with it.
+    await page.evaluate(() => {
+      document.querySelector<HTMLElement>('[data-testid="merge-ours-pane"]')!.scrollTop = 400
+    })
+    await page.waitForTimeout(200)
+    const synced = await page.evaluate(() => ({
+      output: document.querySelector<HTMLTextAreaElement>('[data-testid="merge-output"]')?.scrollTop ?? 0,
+      theirs: document.querySelector<HTMLElement>('[data-testid="merge-theirs-pane"]')?.scrollTop ?? 0,
+    }))
+    expect(Math.abs(synced.output - 400)).toBeLessThan(2)
+    expect(Math.abs(synced.theirs - 400)).toBeLessThan(2)
+
+    // The end of the file stays in reach, and its last lines are drawn.
+    const bottom = await output.evaluate((el: HTMLTextAreaElement) => {
+      el.scrollTop = el.scrollHeight
+      return { top: el.scrollTop, max: el.scrollHeight - el.clientHeight, last: el.value.trimEnd().split('\n').at(-1) }
+    })
+    await page.waitForTimeout(200)
+    expect(Math.abs((await output.evaluate((el: HTMLTextAreaElement) => el.scrollTop)) - bottom.max)).toBeLessThan(2)
+    expect(bottom.top).toBe(bottom.max)
+    await page.locator('.og-merge-editor__code .og-merge-row__text', { hasText: bottom.last }).first().waitFor()
+
+    // Bars off screen are scrolled to before they are clicked.
+    for (const [action, conflict] of [
+      ['take-theirs', 1],
+      ['take-ours', 0],
+      ['take-both', 2],
+    ] as const) {
+      await bar(page, action, conflict).click()
+    }
+    await textIs(page.getByTestId('merge-counter'), '3 of 3 conflicts resolved')
+    expect((await output.inputValue()).match(/^(<{7}|={7}|>{7})/m)).toBeNull()
+    expect(await page.getByTestId('merge-save').isDisabled()).toBe(false)
+  })
+})
+
+test('merge tool picks a side for binary files', async () => {
+  await openGallery(async (app, page) => {
+    await page.getByRole('button', { name: 'binary', exact: true }).click()
+    await page.getByText("This file can't be merged line by line").waitFor()
+    await countIs(page.getByTestId('merge-save'), 0)
+    await countIs(page.getByTestId('use-base'), 0)
+    await countIs(page.getByTestId('use-ours'), 1)
+    expect(await page.getByTestId('use-ours').isEnabled()).toBe(true)
+    await page.getByText('No preview available').first().waitFor()
+    console.log(await app.screenshot('merge-gallery-binary'))
+
+    await page.getByRole('button', { name: 'image', exact: true }).click()
+    await countIs(page.locator('.og-merge__image img'), 3)
+    await countIs(page.getByTestId('use-base'), 1)
+    console.log(await app.screenshot('merge-gallery-image'))
+  })
+})

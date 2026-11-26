@@ -1,0 +1,235 @@
+import { readFile } from 'node:fs/promises'
+import { afterEach, describe, expect, test } from 'vitest'
+import { createFixture, cleanupFixtures } from './fixture'
+import { launchApp, openChanges, type LaunchedApp } from './harness'
+
+let app: LaunchedApp | null = null
+
+afterEach(async () => {
+  await app?.close()
+  app = null
+  await cleanupFixtures()
+})
+
+/** A control in the toolbar above the panels. */
+const toolbar = (page: LaunchedApp['page']) => page.getByRole('toolbar', { name: 'Repository actions' })
+
+/** What the shell on show has printed, as text. */
+const output = (page: LaunchedApp['page']) => page.locator('[data-testid="terminal-view"]:not(.og-terminal__view--off) .xterm-rows').innerText()
+
+/** Type a line for the shell on show and wait until its output shows `text`. */
+async function shell(page: LaunchedApp['page'], command: string, text: string): Promise<void> {
+  await page.locator('[data-testid="terminal-view"]:not(.og-terminal__view--off)').click()
+  await page.keyboard.type(command)
+  await page.keyboard.press('Enter')
+  await expect.poll(() => output(page), { timeout: 20_000 }).toContain(text)
+}
+
+describe('the terminal panel', () => {
+  test('runs the shell in the repository and shows what it prints', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('a.txt', 'one\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+    })
+    app = await launchApp({ openPath: fixture.dir })
+    const { page, screenshot } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('graph-row').first().waitFor()
+
+    await toolbar(page).getByRole('button', { name: 'Terminal', exact: true }).click()
+    await page.getByTestId('terminal-panel').waitFor()
+    // The shell starts in the repository, and what it prints arrives.
+    await shell(page, 'echo "opengit-$((40 + 2)) in $(basename "$PWD")"', 'opengit-42 in repo')
+    expect(await output(page)).toContain(fixture.dir)
+    await screenshot('terminal')
+
+    // Git works there, as in any terminal.
+    await shell(page, 'git status -sb', 'main')
+    // Without a pager, which would wait for a key as it would in any terminal.
+    await shell(page, 'git --no-pager log --oneline', 'First')
+
+    // Changes made in the shell show up in the interface, as changes on disk do.
+    await shell(page, 'echo two >> a.txt && echo appended', 'appended')
+    // They are listed on the right panel, which opens from the graph's WIP row once git reports them.
+    await openChanges(page)
+    await page.locator('[data-testid="unstaged-files"] [data-file="a.txt"]').waitFor()
+
+    // Hiding the panel leaves the shell running; showing it again brings back the same one.
+    await page.getByTestId('terminal-hide').click()
+    await expect.poll(() => page.getByTestId('terminal-panel').isVisible()).toBe(false)
+    await toolbar(page).getByRole('button', { name: 'Terminal', exact: true }).click()
+    await page.getByTestId('terminal-panel').waitFor()
+    // What this shell printed before is still there, and it is still this shell.
+    expect(await output(page)).toContain('opengit-42 in repo')
+    await shell(page, 'echo the-same-shell', 'the-same-shell')
+
+    // Keys belong to the shell while it has them: Escape does not close the commit view above it.
+    await page.locator('[data-testid="graph-row"]').first().click()
+    await page.getByTestId('commit-title').waitFor()
+    await page.locator('[data-testid="terminal-view"]:not(.og-terminal__view--off)').click()
+    await page.keyboard.press('Escape')
+    await page.waitForTimeout(300)
+    await expect.poll(() => page.getByTestId('commit-title').isVisible()).toBe(true)
+
+    // The View menu's Terminal item shows and hides the panel, as its shortcut does.
+    const menuItem = () =>
+      app!.electron.evaluate(({ Menu }) => {
+        Menu.getApplicationMenu()!.getMenuItemById('view')!.submenu!.items.find((item) => item.label === 'Terminal')!.click(undefined as never)
+      })
+    await menuItem()
+    await expect.poll(() => page.getByTestId('terminal-panel').isVisible()).toBe(false)
+    await menuItem()
+    await expect.poll(() => page.getByTestId('terminal-panel').isVisible()).toBe(true)
+
+    // A shell that ends cleanly takes its tab with it.
+    // (A new shell: what Escape left the first one doing is up to the shell.)
+    await page.getByTestId('terminal-new').click()
+    await expect.poll(() => page.getByTestId('terminal-tab').count()).toBe(2)
+    await page.locator('[data-testid="terminal-view"]:not(.og-terminal__view--off)').click()
+    await page.keyboard.type('exit')
+    await page.keyboard.press('Enter')
+    await expect.poll(() => page.getByTestId('terminal-tab').count()).toBe(1)
+
+    // One that fails stays, marked as exited, until it is closed.
+    await page.getByTestId('terminal-new').click()
+    await expect.poll(() => page.getByTestId('terminal-tab').count()).toBe(2)
+    await shell(page, 'exit 3', '[Process exited with code 3]')
+    await expect.poll(() => page.getByTestId('terminal-tab').last().innerText()).toContain('exited')
+    await page.getByTestId('terminal-tab-close').last().click()
+    await expect.poll(() => page.getByTestId('terminal-tab').count()).toBe(1)
+    await page.getByTestId('terminal-tab-close').first().click()
+    await expect.poll(() => page.getByTestId('terminal-panel').count()).toBe(0)
+  })
+
+  test('shows and hides from the keyboard, there where the shell has every other key', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('a.txt', 'one\n')
+      f.commit('First')
+    })
+    app = await launchApp({ openPath: fixture.dir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('graph-row').first().waitFor()
+    await toolbar(page).getByRole('button', { name: 'Terminal', exact: true }).click()
+    const panel = page.getByTestId('terminal-panel')
+    await panel.waitFor()
+    // The shell has the keys.
+    await page.getByTestId('terminal-view').click()
+    // Control on every platform.
+    const toggle = 'Control+`'
+
+    await page.keyboard.press(toggle)
+    await expect.poll(() => panel.isVisible()).toBe(false)
+    await page.keyboard.press(toggle)
+    await expect.poll(() => panel.isVisible()).toBe(true)
+
+    // The shell was not handed the key itself: a backquote would have opened a quotation there
+    // and swallowed the next command.
+    await shell(page, 'echo after-the-shortcut', 'after-the-shortcut')
+  })
+
+  test('keeps several shells, one per tab', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('a.txt', 'one\n')
+      f.commit('First')
+    })
+    app = await launchApp({ openPath: fixture.dir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('graph-row').first().waitFor()
+    await toolbar(page).getByRole('button', { name: 'Terminal', exact: true }).click()
+    await page.getByTestId('terminal-panel').waitFor()
+
+    await shell(page, 'echo first-shell', 'first-shell')
+    await page.getByTestId('terminal-new').click()
+    await expect.poll(() => page.getByTestId('terminal-tab').count()).toBe(2)
+    await shell(page, 'echo second-shell', 'second-shell')
+    expect(await output(page)).not.toContain('first-shell')
+
+    // Each tab keeps its own output while the other is on show.
+    await page.getByTestId('terminal-tab').first().locator('.og-terminal__select').click()
+    await expect.poll(() => output(page)).toContain('first-shell')
+    expect(await output(page)).not.toContain('second-shell')
+
+    await page.getByTestId('terminal-tab-close').nth(1).click()
+    await expect.poll(() => page.getByTestId('terminal-tab').count()).toBe(1)
+    await expect.poll(() => output(page)).toContain('first-shell')
+  })
+
+  test('shows the same screen on coming back from another app tab, with what was printed meanwhile', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('a.txt', 'one\n')
+      f.commit('First')
+    })
+    app = await launchApp({ openPath: fixture.dir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('graph-row').first().waitFor()
+    await toolbar(page).getByRole('button', { name: 'Terminal', exact: true }).click()
+    await page.getByTestId('terminal-panel').waitFor()
+
+    // A program drawing a screen of its own, as an agent does, and then waiting: it draws nothing more unless told to.
+    await shell(page, "printf '\\033[?1049h'; echo on-its-own-screen; sleep 2; echo printed-while-away; read x", 'on-its-own-screen')
+
+    // Away to another app tab, which takes the repository's view down, and back once the program has printed again.
+    await page.getByRole('tab', { name: 'Launchpad' }).click()
+    await expect.poll(() => page.getByTestId('repo-view').count()).toBe(0)
+    await page.waitForTimeout(3000)
+    await page.getByRole('tablist', { name: 'Open repositories' }).getByRole('tab', { name: 'repo Close repo' }).click()
+    await page.getByTestId('terminal-panel').waitFor()
+
+    // The screen is as it was, without a key pressed, and has what came while it was away.
+    await expect.poll(() => output(page)).toContain('on-its-own-screen')
+    await expect.poll(() => output(page), { timeout: 5000 }).toContain('printed-while-away')
+    // Still the same shell, taking keys.
+    await page.keyboard.press('Enter')
+    await shell(page, 'echo the-same-shell', 'the-same-shell')
+  })
+
+  test('pastes a copied file or image as its path, as a terminal window does', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('a.txt', 'one\n')
+      f.commit('First')
+    })
+    app = await launchApp({ openPath: fixture.dir })
+    const { page, electron } = app
+    await page.getByTestId('repo-view').waitFor()
+    await toolbar(page).getByRole('button', { name: 'Terminal', exact: true }).click()
+    await page.getByTestId('terminal-panel').waitFor()
+
+    // The test stands in for the clipboard, so as not to touch the real one.
+    const holding = (formats: Record<string, string>) =>
+      electron.evaluate(({ clipboard, ClipboardItem }, formats) => {
+        clipboard.read = async () => [new ClipboardItem(formats)]
+      }, formats)
+    // For a copied file or image the page is told of a file and no text, which xterm alone pastes as nothing.
+    const paste = () =>
+      page.locator('[data-testid="terminal-view"]:not(.og-terminal__view--off) textarea').evaluate((textarea) => {
+        const data = new DataTransfer()
+        data.items.add(new File([new Uint8Array([1])], 'image.png', { type: 'image/png' }))
+        textarea.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }))
+      })
+    // What the shell reads from a paste, unescaped as it unescapes a path.
+    const read = async (label: string): Promise<string> => {
+      await page.locator('[data-testid="terminal-view"]:not(.og-terminal__view--off)').click()
+      await page.keyboard.type(`read x; echo "${label}=[$x]"`)
+      await page.keyboard.press('Enter')
+      await page.waitForTimeout(300)
+      await paste()
+      await page.keyboard.press('Enter')
+      const line = new RegExp(`^${label}=\\[(.*)\\]$`, 'm')
+      await expect.poll(() => output(page), { timeout: 20_000 }).toMatch(line)
+      return line.exec(await output(page))![1]!.trim()
+    }
+
+    // A file copied in the file manager pastes as its path.
+    await holding({ 'text/uri-list': 'file:///tmp/My%20Shot%20(1).png' })
+    expect(await read('copied')).toBe('/tmp/My Shot (1).png')
+
+    // An image alone, a screenshot say, is saved to a temporary file, whose path is pasted.
+    await holding({ 'image/png': 'not-really-a-png' })
+    const saved = await read('image')
+    expect(saved).toMatch(/opengit-clipboard-[\w-]+\.png$/)
+    expect(await readFile(saved, 'utf8')).toBe('not-really-a-png')
+  })
+})
