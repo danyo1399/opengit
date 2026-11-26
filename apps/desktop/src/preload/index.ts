@@ -1,0 +1,16 @@
+import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron'
+import type { OpenGitBridge } from '../shared/bridge'
+
+const bridge: OpenGitBridge = {
+  invoke: (method, args) => ipcRenderer.invoke('opengit:invoke', method, args),
+  on: (event, listener) => {
+    // Events share one channel; the first argument names the event.
+    const handler = (_event: IpcRendererEvent, name: string, payload: unknown) => {
+      if (name === event) listener(payload as never)
+    }
+    ipcRenderer.on('opengit:event', handler)
+    return () => ipcRenderer.removeListener('opengit:event', handler)
+  },
+}
+
+contextBridge.exposeInMainWorld('opengit', bridge)

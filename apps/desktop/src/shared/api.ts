@@ -1,0 +1,670 @@
+/**
+ * The typed contract between the renderer and the main process. Every method
+ * is invoked over IPC; arguments and results must be JSON-serializable.
+ */
+import type {
+  AddWorktreeOptions,
+  BlameLine,
+  Branch,
+  CheckoutOptions,
+  CherryPickOptions,
+  Commit,
+  CommitDiffOptions,
+  DiffToolInfo,
+  DiffToolRequest,
+  CommitOptions,
+  CommitSearchQuery,
+  CommitSignature,
+  ConfigEntry,
+  ConfigScope,
+  DiffFilter,
+  DiffKind,
+  FetchOptions,
+  FileContent,
+  FileDiff,
+  FinishGitflowOptions,
+  GitflowConfig,
+  GitflowKind,
+  GitflowOutcome,
+  Head,
+  HookInfo,
+  Identity,
+  IgnoreScope,
+  InteractiveRebaseOptions,
+  InProgressOperation,
+  LogOptions,
+  MergeOptions,
+  MergeOutcome,
+  MergeStages,
+  OperationOutcome,
+  PullOptions,
+  PushOptions,
+  Ref,
+  RefSnapshot,
+  Remote,
+  RevertOptions,
+  Sha,
+  SigningConfig,
+  SigningKey,
+  Stash,
+  Submodule,
+  SshKey,
+  Tag,
+  TextEncoding,
+  TextSearchMatch,
+  TextSearchOptions,
+  WorkingTreeStatus,
+  Worktree,
+} from '@opengit/core'
+import type {
+  CheckoutSummary,
+  AiSettings,
+  AiStatus,
+  AppInfo,
+  AppSettings,
+  CreatePullRequestInput,
+  AgentInfo,
+  AgentPluginInfo,
+  EditorInfo,
+  GitHubAccount,
+  GitHubAccounts,
+  GitHubConnection,
+  GitHubDeviceSignIn,
+  GitHubRepository,
+  GitHubOwner,
+  MergeMethod,
+  PullRequestDetails,
+  ForgeConnection,
+  GitHubHost,
+  Issue,
+  IssueDetails,
+  PullRequest,
+  RecentRepo,
+  RepoInfo,
+  TerminalInfo,
+  Workspace,
+  WorkflowRun,
+} from './types'
+import type { RepoLink } from './links'
+import type { AgentHooks } from './agentStatus'
+import type { PiApproval, PiSessionInfo } from './piAgent'
+import type { IssueState, PullRequestState } from './github'
+import type { GitLabQuery } from './gitlab'
+import type { AzureIssueQuery, AzurePullRequestQuery } from './azure'
+import type { ActivityEntry, ActivityScope } from './activity'
+import type { SettingsPatch } from './settings'
+import type { Profile, ProfileInput, ProfileList, ProfilePatch } from './profiles'
+
+export interface AppApi {
+  getInfo(): Promise<AppInfo>
+  /** Read a UTF-8 text file from disk; `binary` when it holds NUL bytes. Null when it cannot be read. */
+  /** `encoding` reads the file as that encoding, where the one detected is not the one wanted. */
+  readTextFile(path: string, options?: { maxBytes?: number; encoding?: TextEncoding }): Promise<FileContent | null>
+  /** The links the system handed over before the interface listened; from then on they are sent as events. */
+  takeLinks(): Promise<RepoLink[]>
+  /** The repositories opened before that are reached at an address. */
+  findReposByUrl(url: string): Promise<string[]>
+  /** The activity log so far: the application's own entries, or one repository's. The oldest first. */
+  activityLog(scope: ActivityScope, repoPath?: string): Promise<ActivityEntry[]>
+  clearActivity(scope: ActivityScope, repoPath?: string): Promise<void>
+  /** An image file as a data URL, to show next to text. Null when it is missing, is not an image, or is too large. */
+  readImage(path: string): Promise<string | null>
+  /** Write a text file as UTF-8, creating it and its folder if they do not exist. */
+  /** Written in the encoding given, and as UTF-8 without one. */
+  writeTextFile(path: string, content: string, encoding?: TextEncoding): Promise<void>
+  /** Delete a file. A tracked file then shows as deleted; an untracked one is simply gone. */
+  deleteFile(path: string): Promise<void>
+  /** Repository paths requested at launch, by command line argument or `OPENGIT_OPEN_PATH`. */
+  getLaunchPaths(): Promise<string[]>
+  pickDirectory(options?: { title?: string; defaultPath?: string }): Promise<string | null>
+  pickFile(options?: { title?: string; defaultPath?: string; filters?: { name: string; extensions: string[] }[] }): Promise<string | null>
+  /** Open a save dialog; returns the chosen path or null. */
+  pickSavePath(options: { title?: string; defaultPath?: string }): Promise<string | null>
+  showItemInFolder(fullPath: string): Promise<void>
+  /** Open a file or folder with the system default application. */
+  openPath(fullPath: string): Promise<void>
+  openExternal(url: string): Promise<void>
+  /** Open a terminal emulator in `repoPath`. */
+  openTerminal(repoPath: string, terminalId?: string): Promise<void>
+  /** Open the repository, or a file in it, in an editor. */
+  openInEditor(repoPath: string, filePath?: string, editorId?: string): Promise<void>
+  listTerminals(): Promise<TerminalInfo[]>
+  listEditors(): Promise<EditorInfo[]>
+  /** The coding agents opengit can start, and whether each is installed. */
+  listAgents(): Promise<AgentInfo[]>
+  /** The agents' plugins: which opengit has, and which are in the agents' settings. */
+  agentPlugins(): Promise<AgentPluginInfo[]>
+  /** Add opengit's hook to an agent's own settings, beside the user's hooks. */
+  installAgentPlugin(id: string): Promise<void>
+  /** Take opengit's hook out of an agent's settings, leaving the rest as it was. */
+  uninstallAgentPlugin(id: string): Promise<void>
+  getSettings(): Promise<AppSettings>
+  /** Apply a partial update; the nested `graph` and `ai` groups may be partial too. */
+  updateSettings(patch: SettingsPatch): Promise<AppSettings>
+  getRecentRepos(): Promise<RecentRepo[]>
+  addRecentRepo(repoPath: string): Promise<void>
+  removeRecentRepo(repoPath: string): Promise<void>
+  /** The repositories open in tabs when the app last ran, in tab order; null before any were written down. */
+  getOpenTabs(): Promise<string[] | null>
+  /** Write down the repositories open in tabs, for the next launch to open again. */
+  setOpenTabs(repoPaths: string[]): Promise<void>
+  /** The favorite repositories, the one added last first. */
+  getFavorites(): Promise<RecentRepo[]>
+  /** Add a repository to the favorites, or take it out. Resolves with the favorites. */
+  setFavorite(repo: RecentRepo, favorite: boolean): Promise<RecentRepo[]>
+  getWorkspaces(): Promise<Workspace[]>
+  saveWorkspace(workspace: Workspace): Promise<void>
+  deleteWorkspace(id: string): Promise<void>
+  /** The profiles, and which one the app runs in. */
+  listProfiles(): Promise<ProfileList>
+  /** Make a profile. `openTabs` are opened the first time the app runs in it. */
+  createProfile(input: ProfileInput, openTabs: string[]): Promise<Profile>
+  updateProfile(id: string, patch: ProfilePatch): Promise<Profile>
+  /** Remove a profile and everything it kept: not the one the app runs in, and never the default one. */
+  deleteProfile(id: string): Promise<void>
+  /** Restart the app in another profile. The app quits, so nothing comes back from the call. */
+  switchProfile(id: string): Promise<void>
+}
+
+export interface RepoApi {
+  /** Describe the repository at or above `dir`; null when there is none. */
+  inspect(dir: string): Promise<RepoInfo | null>
+  /** Emit `repo:changed` while the repository changes on disk. */
+  watch(repoPath: string): Promise<void>
+  unwatch(repoPath: string): Promise<void>
+  init(dir: string, options?: { initialBranch?: string }): Promise<RepoInfo>
+  clone(url: string, dir: string, options?: { branch?: string; recursive?: boolean }): Promise<RepoInfo>
+  /** Remote refs of a URL, used to list the branches a clone can check out. */
+  lsRemote(url: string, options?: { heads?: boolean }): Promise<{ ref: string; sha: Sha }[]>
+}
+
+export interface GitApi {
+  status(repoPath: string): Promise<WorkingTreeStatus>
+  refs(repoPath: string): Promise<Ref[]>
+  head(repoPath: string): Promise<Head>
+  branches(repoPath: string): Promise<Branch[]>
+  tags(repoPath: string): Promise<Tag[]>
+  remotes(repoPath: string): Promise<Remote[]>
+  stashes(repoPath: string): Promise<Stash[]>
+  submodules(repoPath: string): Promise<Submodule[]>
+  /** Add a repository as a submodule at a path: .gitmodules, the clone and the staged entry. */
+  addSubmodule(repoPath: string, url: string, submodulePath: string): Promise<void>
+  worktrees(repoPath: string): Promise<Worktree[]>
+  /** The repository's checkouts, its own and its linked worktrees, with what is going on in each. */
+  checkouts(repoPath: string): Promise<CheckoutSummary[]>
+  log(repoPath: string, options?: LogOptions): Promise<Commit[]>
+  commit(repoPath: string, sha: string): Promise<Commit | null>
+  revParse(repoPath: string, rev: string): Promise<string | null>
+  revRange(repoPath: string, range: string, options?: { noMerges?: boolean }): Promise<string[]>
+  isAncestor(repoPath: string, ancestor: string, descendant: string): Promise<boolean>
+  mergeBase(repoPath: string, a: string, b: string): Promise<string | null>
+  searchCommits(repoPath: string, query: CommitSearchQuery): Promise<Commit[]>
+  searchCode(repoPath: string, options: TextSearchOptions): Promise<TextSearchMatch[]>
+  /** Every file of the working tree, tracked or untracked and not ignored. */
+  listFiles(repoPath: string): Promise<string[]>
+  /** The diff tools git can start, with those set up in this repository's config. */
+  diffTools(repoPath?: string): Promise<DiffToolInfo[]>
+  /** Open a file in the external diff tool, or a conflicted one in the merge tool; resolves once it has started. */
+  openDiffTool(repoPath: string, request: DiffToolRequest): Promise<void>
+  /** The merge, rebase, cherry-pick or revert in progress, or null. */
+  operation(repoPath: string): Promise<InProgressOperation | null>
+
+  diffWorkingTree(repoPath: string, kind: DiffKind, filter?: DiffFilter): Promise<FileDiff[]>
+  diffCommit(repoPath: string, sha: string, options?: CommitDiffOptions): Promise<FileDiff[]>
+  diffBetween(repoPath: string, from: string, to: string, filter?: DiffFilter): Promise<FileDiff[]>
+  /** The working tree compared with a commit; untracked files are left out. */
+  diffAgainstWorkingTree(repoPath: string, rev: string, filter?: DiffFilter): Promise<FileDiff[]>
+  /** An untracked file as an addition: git leaves untracked files out of every diff. */
+  diffUntracked(repoPath: string, path: string, options?: { maxBytes?: number }): Promise<FileDiff[]>
+  fileContent(repoPath: string, rev: string, path: string, options?: { maxBytes?: number }): Promise<FileContent | null>
+  /** A blob (by id or `rev:path`) as a data URL, for image diffs. Null when it does not exist. */
+  imageDataUrl(repoPath: string, blob: string): Promise<string | null>
+  blame(repoPath: string, path: string, options?: { rev?: string; maxLines?: number }): Promise<BlameLine[]>
+  fileHistory(repoPath: string, path: string, options?: { rev?: string; limit?: number }): Promise<Commit[]>
+
+  stage(repoPath: string, paths: string[]): Promise<void>
+  stageAll(repoPath: string, options?: { includeUntracked?: boolean }): Promise<void>
+  unstage(repoPath: string, paths: string[]): Promise<void>
+  unstageAll(repoPath: string): Promise<void>
+  discard(repoPath: string, paths: string[]): Promise<void>
+  discardAll(repoPath: string): Promise<void>
+  /** Files in the index that the ignore rule for `file` covers. */
+  ignoreTracked(repoPath: string, file: string, scope: IgnoreScope): Promise<string[]>
+  /** Add a rule for each file to the `.gitignore` at the root; with `untrack`, remove the files it covers from the index. */
+  ignore(repoPath: string, files: string[], scope: IgnoreScope, options?: { untrack?: boolean }): Promise<string[]>
+  applyPatch(repoPath: string, patch: string, options?: { cached?: boolean; reverse?: boolean; check?: boolean }): Promise<boolean>
+
+  commitChanges(repoPath: string, options: CommitOptions): Promise<string>
+  identity(repoPath: string): Promise<Identity | null>
+
+  createBranch(repoPath: string, name: string, options?: { sha?: string; checkout?: boolean; track?: string }): Promise<Branch>
+  renameBranch(repoPath: string, oldName: string, newName: string): Promise<void>
+  deleteBranch(repoPath: string, name: string, options?: { force?: boolean; remote?: string }): Promise<void>
+  checkout(repoPath: string, options: CheckoutOptions): Promise<Head>
+  setUpstream(repoPath: string, branch: string, upstream: string | null): Promise<void>
+  moveBranch(repoPath: string, name: string, target: string, mode: 'soft' | 'mixed' | 'hard'): Promise<void>
+  canFastForward(repoPath: string, branch: string, to: string): Promise<boolean>
+  fastForward(repoPath: string, branch: string, to: string): Promise<boolean>
+  defaultBranch(repoPath: string, remote: string): Promise<string | null>
+
+  merge(repoPath: string, options: MergeOptions): Promise<MergeOutcome>
+  previewMerge(repoPath: string, ref: string): Promise<{ clean: boolean; conflicted: string[] }>
+  interactiveRebase(repoPath: string, options: InteractiveRebaseOptions): Promise<OperationOutcome>
+  cherryPick(repoPath: string, shas: string[], options?: CherryPickOptions): Promise<OperationOutcome>
+  revert(repoPath: string, shas: string[], options?: RevertOptions): Promise<OperationOutcome>
+  reset(repoPath: string, target: string, mode: 'soft' | 'mixed' | 'hard' | 'keep' | 'merge'): Promise<void>
+  abortOperation(repoPath: string): Promise<void>
+  continueOperation(repoPath: string): Promise<OperationOutcome>
+  skipCommit(repoPath: string): Promise<void>
+
+  /** Options are the engine's, without `onProgress`: a callback cannot cross IPC. Progress comes as events. */
+  fetch(repoPath: string, options?: Omit<FetchOptions, 'onProgress'>): Promise<void>
+  pull(repoPath: string, options?: Omit<PullOptions, 'onProgress'>): Promise<OperationOutcome>
+  push(repoPath: string, options?: Omit<PushOptions, 'onProgress'>): Promise<void>
+  addRemote(repoPath: string, name: string, url: string): Promise<void>
+  removeRemote(repoPath: string, name: string): Promise<void>
+  setRemoteUrl(repoPath: string, name: string, url: string, kind?: 'fetch' | 'push'): Promise<void>
+
+  stashPush(repoPath: string, options?: { message?: string; includeUntracked?: boolean; paths?: string[] }): Promise<Stash | null>
+  stashApply(repoPath: string, index: number, options?: { restoreIndex?: boolean }): Promise<OperationOutcome>
+  stashPop(repoPath: string, index: number, options?: { restoreIndex?: boolean }): Promise<OperationOutcome>
+  stashDrop(repoPath: string, index: number): Promise<void>
+  stashShow(repoPath: string, index: number): Promise<FileDiff[]>
+
+  createTag(repoPath: string, options: { name: string; sha?: string; message?: string; sign?: boolean; force?: boolean }): Promise<Tag>
+  deleteTag(repoPath: string, name: string, options?: { remote?: string }): Promise<void>
+  pushTags(repoPath: string, names: string[], options?: { remote?: string }): Promise<void>
+
+  addWorktree(repoPath: string, options: AddWorktreeOptions): Promise<Worktree>
+  removeWorktree(repoPath: string, path: string, options?: { force?: boolean }): Promise<void>
+  pruneWorktrees(repoPath: string): Promise<void>
+  /** Lock a worktree against pruning and removal, or unlock it. */
+  setWorktreeLocked(repoPath: string, path: string, locked: boolean): Promise<void>
+
+  getConfig(repoPath: string, key: string): Promise<string | null>
+  setConfig(repoPath: string, key: string, value: string | null, options?: { scope?: ConfigScope }): Promise<void>
+  listConfig(repoPath: string, options?: { scope?: ConfigScope }): Promise<ConfigEntry[]>
+
+  mergeStages(repoPath: string, path: string): Promise<MergeStages>
+  resolveConflict(repoPath: string, path: string, content: string): Promise<void>
+  takeConflictSide(repoPath: string, path: string, side: 'ours' | 'theirs' | 'base'): Promise<void>
+
+  listHooks(repoPath: string): Promise<HookInfo[]>
+  setHookEnabled(repoPath: string, name: string, enabled: boolean): Promise<void>
+  saveHook(repoPath: string, name: string, content: string): Promise<void>
+
+  lfsInstalled(): Promise<boolean>
+  isLfsRepo(repoPath: string): Promise<boolean>
+  installLfs(repoPath: string): Promise<void>
+  lfsFetch(repoPath: string): Promise<void>
+  lfsPull(repoPath: string): Promise<void>
+  lfsPush(repoPath: string): Promise<void>
+
+  /** How the repository is told to sign commits and tags, as git resolves it. */
+  signingConfig(repoPath: string): Promise<SigningConfig>
+  /** Change it for the repository. A field left out is kept, and one set to nothing is taken out. */
+  setSigningConfig(repoPath: string, patch: Partial<SigningConfig>): Promise<void>
+  /** The GPG keys on this computer that commits could be signed with. */
+  secretKeys(repoPath: string): Promise<SigningKey[]>
+  /** Generate a GPG key, without a passphrase. Resolves with its id. */
+  generateSecretKey(repoPath: string, who: { name: string; email: string }): Promise<string>
+  /** A GPG public key, to upload to a hosting service. */
+  exportPublicKey(repoPath: string, keyId: string): Promise<string>
+  /** Whether a commit is signed, and if it is, whether its signature holds. */
+  commitSignature(repoPath: string, sha: string): Promise<CommitSignature>
+
+  /** Gitflow's configuration for the repository; null until Gitflow is initialised in it. */
+  gitflowConfig(repoPath: string): Promise<GitflowConfig | null>
+  /** Record the configuration, and create develop where there is none. */
+  initGitflow(repoPath: string, config: GitflowConfig): Promise<void>
+  /** Create a Gitflow branch of a kind at the tip of the branch its kind starts from. Resolves with its name. */
+  startGitflowBranch(repoPath: string, kind: GitflowKind, name: string): Promise<string>
+  /** Bring a Gitflow branch's work where it belongs. Stops, and says so, on a conflict. */
+  finishGitflowBranch(repoPath: string, branch: string, options?: FinishGitflowOptions): Promise<GitflowOutcome>
+
+  /** Remember where every ref points, so an operation can be undone. */
+  snapshot(repoPath: string): Promise<RefSnapshot>
+  restoreRefs(repoPath: string, snapshot: RefSnapshot, options?: { restoreHead?: boolean }): Promise<void>
+  /** Capture tracked changes before discarding them; null when nothing is modified. */
+  backupWorktree(repoPath: string): Promise<string | null>
+  restoreWorktree(repoPath: string, sha: string): Promise<void>
+  /** The index as a tree object, for putting it back later; null while there are conflicts. */
+  indexTree(repoPath: string): Promise<string | null>
+  /** Replace the index with a tree's content, leaving the working tree untouched. */
+  restoreIndex(repoPath: string, tree: string): Promise<void>
+  /** Check out a submodule's recorded commit, fetching it first when needed. */
+  submoduleUpdate(repoPath: string, path: string): Promise<void>
+  /** Put a dropped stash entry back on top of the stash list. */
+  storeStash(repoPath: string, sha: string, message: string): Promise<void>
+
+  /** Public keys in the user's `.ssh` folder. */
+  sshKeys(): Promise<SshKey[]>
+  /** Generate an SSH key pair in the user's `.ssh` folder. Fails when the key already exists. */
+  generateSshKey(options: { name: string; comment: string; passphrase?: string; bits?: number }): Promise<SshKey>
+}
+
+export interface GitHubApi {
+  /** The hosts `gh` is signed in to: github.com always, and any GitHub Enterprise Server, with the account in use on each. */
+  hosts(): Promise<GitHubHost[]>
+  connection(repoPath: string): Promise<GitHubConnection>
+  /** `filter` is the panel's filter, in GitHub's search syntax; see `pullRequestQuery`. */
+  listPullRequests(repoPath: string, state: PullRequestState, filter?: string): Promise<PullRequest[]>
+  /** Pull requests across every given repository, for the Launchpad. */
+  listPullRequestsAcross(repoPaths: string[], state: 'open' | 'closed' | 'merged' | 'all'): Promise<PullRequest[]>
+  /** The repository's issues. `query` is the panel's, see `issueQuery`; with `mine`, only those assigned to the signed-in user. */
+  listIssues(repoPath: string, query: { state: IssueState; search: string; mine: boolean }): Promise<Issue[]>
+  /** Recent runs of GitHub Actions workflows, for one branch when one is given. */
+  listWorkflowRuns(repoPath: string, branch?: string): Promise<WorkflowRun[]>
+  /** Issues assigned to the signed-in user, across every given repository. */
+  listIssuesAcross(repoPaths: string[]): Promise<Issue[]>
+  /** An issue with its text: the body and the comments. */
+  viewIssue(repoPath: string, number: number): Promise<IssueDetails>
+  createIssue(repoPath: string, input: { title: string; body: string }): Promise<IssueDetails>
+  /** Say something about an issue. Resolves with the issue as it stands afterwards. */
+  commentOnIssue(repoPath: string, number: number, body: string): Promise<IssueDetails>
+  /** Close an open issue, or reopen a closed one. Resolves with the issue as it stands afterwards. */
+  setIssueState(repoPath: string, number: number, state: 'open' | 'closed'): Promise<IssueDetails>
+  createPullRequest(repoPath: string, input: CreatePullRequestInput): Promise<PullRequest>
+  /** Fork the repository on GitHub under the signed-in user's account; the fork becomes `origin`, the remote before it `upstream`. */
+  forkRepository(repoPath: string): Promise<{ slug: string; url: string }>
+  /** The repositories the signed-in user owns, collaborates on or reaches through an organisation on `host`, most recently pushed first; for cloning. */
+  listRepositories(host: string): Promise<GitHubRepository[]>
+  /** The forks of the repository's GitHub repository, newest first; for adding one as a remote. */
+  listForks(repoPath: string): Promise<GitHubRepository[]>
+  /** Who a repository can be made under on `host`: the signed-in user first, then their organisations. */
+  listOwners(host: string): Promise<GitHubOwner[]>
+  /** Make a repository on GitHub, empty, under `owner`. */
+  createRepository(input: { host: string; owner: string; name: string; description: string; private: boolean }): Promise<GitHubRepository>
+  /** Add a public SSH key to the signed-in user's account on `host`. Takes one object, so that the key is never the detail of the activity log. */
+  addSshKey(input: { host: string; title: string; key: string }): Promise<void>
+
+  /** One pull request with its conversation, reviews, checks and the merge methods the repository allows. */
+  viewPullRequest(repoPath: string, number: number): Promise<PullRequestDetails>
+  /** Say something about a pull request. Resolves with it as it stands afterwards. */
+  commentOnPullRequest(repoPath: string, number: number, body: string): Promise<PullRequestDetails>
+  /** Approve a pull request, ask for changes, or review it with a comment alone. */
+  reviewPullRequest(repoPath: string, number: number, input: { event: 'APPROVE' | 'REQUEST_CHANGES' | 'COMMENT'; body: string }): Promise<PullRequestDetails>
+  mergePullRequest(repoPath: string, number: number, input: { method: MergeMethod }): Promise<PullRequestDetails>
+  /** Close an open pull request, or reopen a closed one. */
+  setPullRequestState(repoPath: string, number: number, state: 'open' | 'closed'): Promise<PullRequestDetails>
+  /** The repository's pull request template, from its working tree; empty when it has none. */
+  pullRequestTemplate(repoPath: string): Promise<string>
+  /**
+   * The GitHub avatars of commit authors, by email: each looked up through one of
+   * their commits on the repository's GitHub repository. Authors GitHub does not
+   * know are left out.
+   */
+  avatars(repoPath: string, authors: { email: string; sha: string }[]): Promise<Record<string, string>>
+
+  /** The accounts signed in to in Preferences. Where a host has none, `gh` is used for it, when it is signed in there. */
+  accounts(): Promise<GitHubAccounts>
+  /**
+   * Sign in with a token the user pasted: a personal access token, which GitHub Enterprise Server needs.
+   * Checked with GitHub before it is kept. Takes one object, so that the token is never the detail of the activity log.
+   */
+  signInWithToken(input: { host: string; token: string }): Promise<GitHubAccount>
+  /** Start signing in to github.com through the browser: the code to enter at GitHub's address. */
+  startDeviceSignIn(): Promise<GitHubDeviceSignIn>
+  /** Wait until the user has approved the code in the browser, then keep the token. Rejects when it is denied, expires or is cancelled. */
+  finishDeviceSignIn(): Promise<GitHubAccount>
+  /** Stop waiting for the sign-in under way. */
+  cancelDeviceSignIn(): Promise<void>
+  /** Forget the token for `host`. The token stays valid on GitHub until it is revoked there. */
+  signOut(host: string): Promise<void>
+}
+
+/** GitLab through the user's own `glab` CLI; opengit never handles a token there either. */
+export interface GitLabApi {
+  /** Whether the repository is on GitLab and `glab` can be used for it: `slug` is the repository's full address, as `glab` names it. */
+  connection(repoPath: string): Promise<ForgeConnection>
+  /** The repository's merge requests: those of `query.state`, narrowed by the rest of it. */
+  listMergeRequests(repoPath: string, query: GitLabQuery): Promise<PullRequest[]>
+  /** Open a merge request from one branch into another. */
+  createMergeRequest(repoPath: string, input: CreatePullRequestInput): Promise<PullRequest>
+  listIssues(repoPath: string, query: GitLabQuery): Promise<Issue[]>
+  /** An issue with its text: the description and the comments. */
+  viewIssue(repoPath: string, number: number): Promise<IssueDetails>
+  createIssue(repoPath: string, input: { title: string; body: string }): Promise<IssueDetails>
+  commentOnIssue(repoPath: string, number: number, body: string): Promise<IssueDetails>
+  /** Close an open issue, or reopen a closed one. */
+  setIssueState(repoPath: string, number: number, state: 'opened' | 'closed'): Promise<IssueDetails>
+  /** The open merge requests of several repositories, each asked of on its own; for the Launchpad. */
+  listMergeRequestsAcross(repoPaths: string[]): Promise<PullRequest[]>
+  /** The open issues assigned to the signed-in user across several repositories. */
+  listIssuesAcross(repoPaths: string[]): Promise<Issue[]>
+}
+
+/** Azure DevOps through the user's own `az` CLI and its Azure DevOps extension; opengit never handles a token there either. */
+export interface AzureApi {
+  /** Whether the repository is on Azure DevOps and `az` can be used for it: `slug` names where it is. */
+  connection(repoPath: string): Promise<ForgeConnection>
+  /** The repository's pull requests, narrowed as its web list is. */
+  listPullRequests(repoPath: string, query: AzurePullRequestQuery): Promise<PullRequest[]>
+  /** Open a pull request from one branch into another. */
+  createPullRequest(repoPath: string, input: CreatePullRequestInput): Promise<PullRequest>
+  /** The project's work items as issues: the open ones, or those a filter asks for in WIQL; only the signed-in user's when asked. */
+  listIssues(repoPath: string, query: AzureIssueQuery): Promise<Issue[]>
+  /** A work item with its text: the description and the comments. */
+  viewIssue(repoPath: string, number: number): Promise<IssueDetails>
+  /** A new work item, of the Task type every process of Azure Boards has. */
+  createIssue(repoPath: string, input: { title: string; body: string }): Promise<IssueDetails>
+  commentOnIssue(repoPath: string, number: number, body: string): Promise<IssueDetails>
+  /** Move a work item to one of the other states its type allows. */
+  moveWorkItem(repoPath: string, number: number, state: string): Promise<IssueDetails>
+  /** The active pull requests of several repositories, each asked of on its own; for the Launchpad. */
+  listPullRequestsAcross(repoPaths: string[]): Promise<PullRequest[]>
+  /** The work items assigned to the signed-in user across several repositories. */
+  listIssuesAcross(repoPaths: string[]): Promise<Issue[]>
+}
+
+/** Bitbucket Cloud through its REST API, with the API token git keeps for pushing to it; opengit keeps nothing itself. */
+export interface BitbucketApi {
+  /** Whether the repository is on Bitbucket and a token for it is to be had: `slug` names where it is. */
+  connection(repoPath: string): Promise<ForgeConnection>
+  /** The repository's pull requests, narrowed by a filter in the API's own query language. */
+  listPullRequests(repoPath: string, filter: string): Promise<PullRequest[]>
+  /** Open a pull request from one branch into another. */
+  createPullRequest(repoPath: string, input: CreatePullRequestInput): Promise<PullRequest>
+  /** The open pull requests of several repositories, each asked of on its own; for the Launchpad. */
+  listPullRequestsAcross(repoPaths: string[]): Promise<PullRequest[]>
+}
+
+/**
+ * Jira through Atlassian's own command-line tool (`acli`); opengit never handles a token there
+ * either. Not tied to where a repository is hosted: a work item is named by its key.
+ */
+export interface JiraApi {
+  /** Whether the tool is installed; whether it is signed in is learned by asking it, as its status is text alone. */
+  connection(): Promise<{ ready: boolean; reason: string }>
+  /** The work items a query in JQL brings. */
+  listWorkItems(jql: string): Promise<Issue[]>
+  /** A work item with what it says and what was said about it. */
+  viewWorkItem(key: string): Promise<IssueDetails>
+  commentOnWorkItem(key: string, body: string): Promise<IssueDetails>
+  /** A new work item, in a project and of a type. */
+  createWorkItem(input: { project: string; type: string; title: string; body: string }): Promise<IssueDetails>
+}
+
+/**
+ * Trello through its REST API, with the user's own key and token for it, given to the app in its
+ * environment; opengit keeps nothing itself. Not tied to where a repository is hosted: a card is named by its id.
+ */
+export interface TrelloApi {
+  /** Whether the key and the token are there; whether they are the service's is learned by asking it. */
+  connection(): Promise<{ ready: boolean; reason: string }>
+  /** The open cards the user is on, or what a search brings for a filter. */
+  listCards(filter: string): Promise<Issue[]>
+  /** A card with what it says, what was said about it, and the other lists of its board it may be moved to. */
+  viewCard(id: string): Promise<IssueDetails>
+  commentOnCard(id: string, body: string): Promise<IssueDetails>
+  /** Archive a card, which the service calls closing it, or send it back to the board. */
+  setCardState(id: string, state: 'open' | 'closed'): Promise<IssueDetails>
+  moveCard(id: string, list: string): Promise<IssueDetails>
+  /** A new card, in a board by its name, in that board's first open list. */
+  createCard(input: { board: string; title: string; body: string }): Promise<IssueDetails>
+}
+
+export interface AiApi {
+  status(): Promise<AiStatus>
+  updateSettings(settings: AiSettings): Promise<void>
+  /** Sends a tiny request to verify the configured endpoint and key. */
+  test(): Promise<{ ok: boolean; message: string }>
+  commitMessage(repoPath: string, sha?: string): Promise<string>
+  explainCommit(repoPath: string, sha: string): Promise<string>
+  stashMessage(repoPath: string): Promise<string>
+  pullRequestDescription(repoPath: string, base: string, head: string): Promise<string>
+  resolveConflict(repoPath: string, path: string): Promise<string>
+}
+
+/** A shell started by the terminal panel. */
+export interface TerminalHandle {
+  id: string
+  pid: number
+  /** The program that runs, e.g. `zsh`. */
+  shell: string
+  /** For an agent that can tell what it is doing: the settings it is to be started with that make it. */
+  agentStatus?: { settings: string }
+}
+
+/** The built-in terminal panel's shells, which only the main process can start. */
+export interface TerminalApi {
+  /** Start the user's shell in `cwd`. Opened for an agent of kind `agent.hooks`, what the agent tells of what it is doing is read under the shell's id. */
+  open(cwd: string, size?: { cols: number; rows: number }, agent?: { hooks: AgentHooks }): Promise<TerminalHandle>
+  /** Send what was typed to a terminal's shell. */
+  write(id: string, data: string): void
+  /** Tell the shell how much room it has now. */
+  resize(id: string, cols: number, rows: number): void
+  /** End a terminal and its shell. */
+  close(id: string): void
+  /** The clipboard's copied files as paths to paste; failing those and with `images`, an image on it saved to a temporary file. */
+  clipboardFiles(images: boolean): Promise<string[]>
+}
+
+/** The built-in agent (pi), one session per checkout, by the checkout's folder. */
+export interface PiApi {
+  /** The checkout's session, started if it is not running yet, with its transcript and models. */
+  open(cwd: string): Promise<PiSessionInfo>
+  /** Give the agent a task. It returns once the run has started; the run is told by `pi:event`. */
+  prompt(cwd: string, text: string): Promise<void>
+  /** Stop what the agent is doing. */
+  abort(cwd: string): Promise<void>
+  /** End the session and start an empty one. */
+  reset(cwd: string): Promise<PiSessionInfo>
+  setModel(cwd: string, provider: string, id: string): Promise<PiSessionInfo>
+  /** Answer a tool call that waits for the user. */
+  answer(requestId: string, answer: PiApproval): Promise<void>
+}
+
+export interface OpenGitApi {
+  app: AppApi
+  repo: RepoApi
+  git: GitApi
+  github: GitHubApi
+  gitlab: GitLabApi
+  azure: AzureApi
+  bitbucket: BitbucketApi
+  jira: JiraApi
+  trello: TrelloApi
+  ai: AiApi
+  terminal: TerminalApi
+  pi: PiApi
+}
+
+/**
+ * Methods that change the repository. The main process reports them as busy
+ * so the interface can show progress and block duplicate submissions.
+ */
+export const MUTATING_METHODS: ReadonlySet<string> = new Set([
+  'git.stage',
+  'git.stageAll',
+  'git.unstage',
+  'git.unstageAll',
+  'git.discard',
+  'git.discardAll',
+  'git.ignore',
+  'git.applyPatch',
+  'git.commitChanges',
+  'git.createBranch',
+  'git.renameBranch',
+  'git.deleteBranch',
+  'git.checkout',
+  'git.setUpstream',
+  'git.moveBranch',
+  'git.fastForward',
+  'git.merge',
+  'git.interactiveRebase',
+  'git.cherryPick',
+  'git.revert',
+  'git.reset',
+  'git.abortOperation',
+  'git.continueOperation',
+  'git.skipCommit',
+  'git.fetch',
+  'git.pull',
+  'git.push',
+  'git.addRemote',
+  'git.removeRemote',
+  'git.setRemoteUrl',
+  'git.stashPush',
+  'git.stashApply',
+  'git.stashPop',
+  'git.stashDrop',
+  'git.createTag',
+  'git.deleteTag',
+  'git.pushTags',
+  'git.addWorktree',
+  'git.removeWorktree',
+  'git.pruneWorktrees',
+  'git.setWorktreeLocked',
+  'git.resolveConflict',
+  'git.takeConflictSide',
+  'git.installLfs',
+  'git.lfsFetch',
+  'git.lfsPull',
+  'git.lfsPush',
+  'git.restoreRefs',
+  'git.restoreWorktree',
+  'git.restoreIndex',
+  'git.submoduleUpdate',
+  'git.addSubmodule',
+  'git.initGitflow',
+  'git.startGitflowBranch',
+  'git.finishGitflowBranch',
+  'github.forkRepository',
+  'github.mergePullRequest',
+  'git.generateSshKey',
+  'git.storeStash',
+  'repo.init',
+  'repo.clone',
+])
+
+/** Human labels for busy states, keyed by method. */
+export const METHOD_LABELS: Readonly<Record<string, string>> = {
+  'git.fetch': 'Fetching',
+  'git.pull': 'Pulling',
+  'git.push': 'Pushing',
+  'git.commitChanges': 'Committing',
+  'git.checkout': 'Checking out',
+  'git.merge': 'Merging',
+  'git.interactiveRebase': 'Rebasing',
+  'git.cherryPick': 'Cherry-picking',
+  'git.revert': 'Reverting',
+  'git.reset': 'Resetting',
+  'git.stage': 'Staging',
+  'git.stageAll': 'Staging',
+  'git.unstage': 'Unstaging',
+  'git.unstageAll': 'Unstaging',
+  'git.discard': 'Discarding',
+  'git.discardAll': 'Discarding',
+  'git.ignore': 'Ignoring files',
+  'github.forkRepository': 'Forking on GitHub',
+  'github.mergePullRequest': 'Merging on GitHub',
+  'git.applyPatch': 'Applying patch',
+  'git.stashPush': 'Stashing',
+  'git.stashApply': 'Applying stash',
+  'git.stashPop': 'Popping stash',
+  'git.stashDrop': 'Dropping stash',
+  'git.clone': 'Cloning',
+  'repo.clone': 'Cloning',
+  'repo.init': 'Initializing',
+}

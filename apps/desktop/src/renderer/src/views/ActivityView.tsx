@@ -1,0 +1,89 @@
+/** The activity log: what the app did, and what it had git do, as it happened. */
+import { useEffect, useRef, useState } from 'react'
+import { Eraser, Search } from 'lucide-react'
+import type { ActivityEntry, ActivityScope } from '@shared/activity'
+import { activityText } from '@shared/activity'
+import { copyText } from '@renderer/state/actions/repository'
+import { useActivity } from '@renderer/state/activityStore'
+import { useApp, type Tab } from '@renderer/state/appStore'
+import { Button, IconButton } from '@renderer/ui/Button'
+import { EmptyState, SegmentedControl } from '@renderer/ui/Misc'
+import { fullDateTime } from '@renderer/util/format'
+import { cx } from '@renderer/util/cx'
+import '../styles/activity.css'
+
+const NONE: ActivityEntry[] = []
+const clock = (at: number): string => new Date(at).toLocaleTimeString('en-GB', { hour12: false })
+
+export function ActivityView() {
+  const tabs = useApp((state) => state.tabs)
+  // The repository is the one most recently opened, as in the preferences' repository sections.
+  const repoPath = [...tabs].reverse().find((tab): tab is Extract<Tab, { kind: 'repo' }> => tab.kind === 'repo')?.repoPath
+  const [chosen, setChosen] = useState<ActivityScope>(repoPath ? 'repository' : 'application')
+  const scope: ActivityScope = chosen === 'repository' && repoPath ? 'repository' : 'application'
+  const entries = useActivity((state) => (scope === 'application' ? state.application : repoPath ? state.repositories[repoPath] : NONE))
+  const load = useActivity((state) => state.load)
+  const clear = useActivity((state) => state.clear)
+  const [filter, setFilter] = useState('')
+
+  useEffect(() => {
+    void load(scope, repoPath)
+  }, [scope, repoPath, load])
+
+  // The newest is last: the list stays at its end as lines come in, unless the reader has scrolled up.
+  const list = useRef<HTMLDivElement | null>(null)
+  const atEnd = useRef(true)
+  useEffect(() => {
+    if (atEnd.current && list.current) list.current.scrollTop = list.current.scrollHeight
+  }, [entries])
+  const onScroll = () => {
+    const element = list.current
+    if (element) atEnd.current = element.scrollHeight - element.scrollTop - element.clientHeight < 32
+  }
+
+  const words = filter.trim().toLowerCase()
+  const shown = words ? entries.filter((entry) => `${entry.label} ${entry.detail} ${entry.error}`.toLowerCase().includes(words)) : entries
+  const failed = shown.filter((entry) => !entry.ok).length
+
+  return (
+    <div className="og-activity" data-testid="activity-view">
+      <div className="og-activity__bar">
+        <SegmentedControl
+          label="Activity log of"
+          value={scope}
+          onChange={setChosen}
+          options={[{ value: 'application', label: 'Application' }, { value: 'repository', label: repoPath ? `Repository (${repoPath.split(/[\\/]/).at(-1)})` : 'Repository' }]}
+        />
+        <Search className="og-activity__search-icon" aria-hidden />
+        <input
+          className="og-input og-activity__search"
+          placeholder="Filter the log…"
+          aria-label="Filter the activity log"
+          value={filter}
+          onChange={(event) => setFilter(event.target.value)}
+        />
+        <span className="og-faint og-truncate" data-testid="activity-summary">
+          {words ? `${shown.length} of ${entries.length} lines` : `${entries.length} lines`}
+          {failed > 0 ? `, ${failed} failed` : ''}
+        </span>
+        <IconButton icon={Eraser} label="Clear the log" tip="Clear this log" size="sm" onClick={() => void clear(scope, repoPath)} data-testid="activity-clear" />
+        <Button size="sm" onClick={() => void copyText(activityText(shown), 'Log')} data-testid="activity-copy">
+          Copy
+        </Button>
+      </div>
+      <div className="og-activity__list" ref={list} onScroll={onScroll} data-testid="activity-list">
+        {entries.length === 0 && <EmptyState title="Nothing in the log yet">What the app does from now on is listed here as it happens.</EmptyState>}
+        {entries.length > 0 && shown.length === 0 && <EmptyState title="Nothing matches the filter" />}
+        {shown.map((entry) => (
+          <div key={entry.id} className={cx('og-activity__row', !entry.ok && 'og-activity__row--failed')} data-testid="activity-entry" data-ok={entry.ok ? 'true' : 'false'} data-tip={fullDateTime(entry.at)}>
+            <span className="og-activity__time mono">{clock(entry.at)}</span>
+            <span className="og-activity__label">{entry.label}</span>
+            <span className="og-activity__detail og-truncate">{entry.detail}</span>
+            <span className="og-activity__error og-truncate">{entry.error}</span>
+            <span className="og-activity__ms">{Math.max(1, Math.round(entry.durationMs))} ms</span>
+          </div>
+        ))}
+      </div>
+    </div>
+  )
+}

@@ -1,0 +1,1400 @@
+/* Side panels and the repository layout. */
+
+.og-repo {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  background: var(--bg-panel);
+}
+
+.og-repo__columns {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+
+.og-repo__center {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: var(--bg-graph);
+}
+
+.og-repo__center--hidden {
+  display: none;
+}
+
+.og-resizer {
+  width: 5px;
+  margin: 0 -2px;
+  flex: none;
+  cursor: col-resize;
+  z-index: 5;
+}
+
+.og-resizer:hover,
+.og-resizer--dragging {
+  background: var(--accent);
+}
+
+.og-operation {
+  flex: none;
+  flex-wrap: wrap;
+}
+
+.og-operation__conflicts {
+  color: var(--danger);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.og-operation__actions {
+  display: flex;
+  gap: 6px;
+  flex: none;
+}
+
+.og-loading {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  color: var(--text-muted);
+}
+
+.og-load-error {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 24px;
+  text-align: center;
+}
+
+/* Side panels */
+.og-side {
+  display: flex;
+  flex-direction: column;
+  flex: none;
+  min-height: 0;
+  background: var(--bg-panel);
+  font-size: var(--font-size-ui);
+}
+
+.og-side--left {
+  border-right: 1px solid var(--border);
+  width: 100%;
+}
+
+.og-side--right {
+  border-left: 1px solid var(--border);
+  width: 100%;
+}
+
+.og-repo__pane {
+  display: flex;
+  flex: none;
+  min-width: 0;
+  max-width: 80%;
+}
+
+.og-side__search {
+  /* The icon is placed from these, so a variant changes them rather than the padding. */
+  --search-pad-top: 8px;
+  --search-pad-x: 10px;
+  --search-pad-bottom: 6px;
+  position: relative;
+  flex: none;
+  padding: var(--search-pad-top) var(--search-pad-x) var(--search-pad-bottom);
+}
+
+/* Centred on the 28px input, 8px in from its left edge. */
+.og-side__search-icon {
+  position: absolute;
+  left: calc(var(--search-pad-x) + 8px);
+  top: calc(var(--search-pad-top) + 7px);
+  width: 14px;
+  height: 14px;
+  color: var(--text-faint);
+  pointer-events: none;
+}
+
+.og-side__search .og-input {
+  padding-left: 27px;
+  background: var(--bg-input);
+}
+
+.og-side__scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 0 6px 12px;
+}
+
+.og-side__section {
+  margin-top: 4px;
+}
+
+.og-side__header {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 26px;
+  padding: 0 4px 0 0;
+  border-radius: var(--radius);
+  color: var(--text-muted);
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.og-side__toggle {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  height: 26px;
+  padding: 0 4px 0 2px;
+  border: 0;
+  border-radius: var(--radius);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+  text-transform: inherit;
+  text-align: left;
+  cursor: default;
+}
+
+.og-side__toggle:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.og-side__toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.og-side__chevron {
+  width: 12px;
+  height: 12px;
+  flex: none;
+  transition: transform 0.12s var(--ease);
+}
+
+.og-side__chevron--open {
+  transform: rotate(90deg);
+}
+
+.og-side__title {
+  flex: 1;
+  min-width: 0;
+}
+
+.og-side__count {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--text-faint);
+  text-transform: none;
+  letter-spacing: 0;
+}
+
+.og-side__count + .og-side__count {
+  margin-left: 4px;
+}
+
+.og-side__header-action {
+  display: inline-flex;
+  margin-left: auto;
+}
+
+.og-side__items {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding-bottom: 4px;
+}
+
+.og-side__note {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  color: var(--text-muted);
+  font-size: var(--font-size-sm);
+  line-height: 1.4;
+}
+
+.og-side__note--indent {
+  padding-left: 26px;
+}
+
+.og-side__foot {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px 4px 2px 12px;
+  font-size: var(--font-size-xs);
+}
+
+.og-side__foot > span {
+  flex: 1;
+  min-width: 0;
+}
+
+/* Ref rows */
+.og-ref {
+  position: relative;
+  color: var(--text);
+}
+
+.og-ref--current {
+  background: var(--bg-selected);
+  color: var(--text-strong);
+}
+
+.og-ref--current:hover {
+  background: var(--bg-selected);
+}
+
+.og-ref__dot {
+  width: 8px;
+  height: 8px;
+  margin: 0 4px;
+  border-radius: 50%;
+  flex: none;
+}
+
+.og-ref--current .og-ref__dot {
+  box-shadow: 0 0 0 2px var(--bg-selected), 0 0 0 3px currentColor;
+}
+
+.og-ref__icon {
+  width: 14px;
+  height: 14px;
+  margin: 0 3px;
+  flex: none;
+  color: var(--text-muted);
+}
+
+.og-ref__stash {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  color: var(--accent);
+}
+
+.og-ref__ab {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+}
+
+.og-remote__header {
+  font-weight: 600;
+}
+
+/* A workflow run in the left panel. */
+.og-run__icon {
+  width: 14px;
+  height: 14px;
+  margin: 0 3px;
+  flex: none;
+  color: var(--text-faint);
+}
+
+.og-run__icon[data-tone='success'] {
+  color: var(--success);
+}
+
+.og-run__icon[data-tone='danger'] {
+  color: var(--danger);
+}
+
+.og-run__icon[data-tone='running'] {
+  color: var(--accent);
+}
+
+.og-run__icon--spin {
+  animation: og-run-spin 1.2s linear infinite;
+}
+
+@keyframes og-run-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.og-run__time {
+  flex: none;
+  margin-left: 6px;
+  font-size: var(--font-size-xs);
+  color: var(--text-faint);
+}
+
+/* The filter above the pull requests. */
+.og-prfilter {
+  --search-pad-top: 2px;
+  --search-pad-x: 6px;
+  --search-pad-bottom: 4px;
+}
+
+/* The Gitflow section: where each kind of branch is started, and the branches of each kind. */
+.og-gitflow__start {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 10px 6px;
+  font-size: var(--font-size-sm);
+}
+
+.og-gitflow__group {
+  margin-bottom: 2px;
+}
+
+/* The mark of a ref the graph hides or solos stays in view; the others appear with the row's other actions. */
+.og-ref-mark--solo,
+.og-ref-mark--other,
+.og-ref-mark--hidden {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.og-ref-mark--solo {
+  color: var(--warning);
+}
+
+.og-ref-mark--other,
+.og-ref-mark--hidden {
+  color: var(--text-faint);
+}
+
+.og-remote__icon {
+  width: 14px;
+  height: 14px;
+  margin: 0 3px;
+  flex: none;
+  color: var(--text-muted);
+}
+
+.og-remote .og-row {
+  padding-left: 12px;
+}
+
+.og-remote .og-ref--remote {
+  padding-left: 28px;
+}
+
+.og-pr__number {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  color: var(--accent);
+}
+
+.og-pr__flag {
+  width: 13px;
+  height: 13px;
+  flex: none;
+  color: var(--text-muted);
+}
+
+.og-pr__flag--warning {
+  color: var(--warning);
+}
+
+/* Commit panel: the working tree's changes. */
+.og-side--right {
+  overflow: hidden;
+}
+
+.og-wip {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.og-wip__header {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  height: 38px;
+  padding: 0 8px;
+  border-bottom: 1px solid var(--border);
+}
+
+.og-wip__discard {
+  color: var(--danger);
+  border: 1px solid color-mix(in srgb, var(--danger) 55%, transparent);
+}
+
+.og-wip__discard:hover:not(:disabled) {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.og-wip__header-spacer {
+  width: 24px;
+  flex: none;
+}
+
+.og-wip__title {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-size: var(--font-size-sm);
+  white-space: nowrap;
+}
+
+.og-commit__branch-name {
+  --branch-color: var(--accent);
+  min-width: 0;
+  padding: 1px 6px;
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--branch-color) 30%, transparent);
+  color: var(--text);
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.og-commit__tracking,
+.og-commit__detached {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+}
+
+.og-commit__detached {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--warning);
+  font-family: var(--font-ui);
+  font-weight: 600;
+}
+
+.og-wip__toolbar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border);
+}
+
+.og-wip__view .og-segmented__item {
+  padding: 0 8px;
+}
+
+.og-wip__filter {
+  position: relative;
+  flex: 1;
+  min-width: 60px;
+}
+
+.og-wip__filter .og-input {
+  width: 100%;
+  height: 24px;
+  padding-left: 24px;
+  padding-right: 24px;
+  font-size: var(--font-size-sm);
+}
+
+.og-wip__filter-icon {
+  position: absolute;
+  left: 7px;
+  top: 50%;
+  width: 12px;
+  height: 12px;
+  transform: translateY(-50%);
+  color: var(--text-faint);
+  pointer-events: none;
+}
+
+.og-wip__filter-clear {
+  position: absolute;
+  right: 2px;
+  top: 50%;
+  transform: translateY(-50%);
+}
+
+.og-wip__files {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 80px;
+  overflow-y: auto;
+}
+
+.og-files {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  min-height: 0;
+  border-bottom: 1px solid var(--border);
+}
+
+/* Open groups share the height between them, each scrolling its own files. */
+.og-files--grow {
+  flex: 1 1 0;
+  min-height: 90px;
+}
+
+.og-files__header {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 8px 0 4px;
+}
+
+.og-files__toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  padding: 0 4px;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: var(--font-size-ui);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.og-files__caret {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  color: var(--text-muted);
+}
+
+.og-files__count {
+  font-weight: 600;
+}
+
+.og-files__tools {
+  display: inline-flex;
+  gap: 4px;
+  margin-left: auto;
+}
+
+.og-files__body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 0 4px 6px;
+}
+
+.og-wip__bulk {
+  background: transparent;
+  font-weight: 600;
+}
+
+.og-wip__bulk--stage {
+  border-color: var(--success);
+  color: var(--success);
+}
+
+.og-wip__bulk--stage:hover {
+  background: color-mix(in srgb, var(--success) 15%, transparent);
+  border-color: var(--success);
+}
+
+.og-wip__bulk--unstage {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.og-wip__bulk--unstage:hover {
+  background: var(--danger-soft);
+  border-color: var(--danger);
+}
+
+/* The Stage File / Unstage File button that shows on a hovered row. */
+.og-wip__row-btn {
+  height: 20px;
+  margin-left: 4px;
+  padding: 0 6px;
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+}
+
+.og-wip__row-btn--stage {
+  border-color: var(--success);
+  background: color-mix(in srgb, var(--success) 18%, var(--bg-panel));
+  color: var(--text);
+}
+
+.og-wip__row-btn--unstage {
+  border-color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 18%, var(--bg-panel));
+  color: var(--text);
+}
+
+.og-file--folder .og-file__name {
+  font-weight: 400;
+  color: var(--text-muted);
+}
+
+.og-file__caret {
+  width: 12px;
+  height: 12px;
+  flex: none;
+  color: var(--text-faint);
+}
+
+.og-wip__splitter {
+  flex: none;
+  height: 7px;
+  margin-top: -3px;
+  position: relative;
+  z-index: 1;
+  cursor: row-resize;
+}
+
+.og-wip__splitter::after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: 2px;
+  width: 100px;
+  height: 3px;
+  border-radius: 2px;
+  transform: translateX(-50%);
+  background: var(--border);
+}
+
+.og-wip__splitter:hover::after {
+  background: var(--accent);
+}
+
+body.og-resizing-row,
+body.og-resizing-row * {
+  cursor: row-resize !important;
+  user-select: none;
+}
+
+.og-wip__commit {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  min-height: 0;
+  max-height: 75%;
+  background: var(--bg-panel);
+}
+
+.og-wip__tabs {
+  display: flex;
+  flex: none;
+  gap: 2px;
+  padding: 0 8px;
+  border-bottom: 1px solid var(--border);
+}
+
+.og-wip__tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 10px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: var(--font-size-ui);
+  cursor: pointer;
+}
+
+.og-wip__tab:hover {
+  color: var(--text);
+}
+
+.og-wip__tab--active {
+  border-bottom-color: var(--text);
+  color: var(--text);
+}
+
+.og-wip__form {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 0;
+  padding: 10px;
+}
+
+.og-wip__message {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 96px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius);
+  background: var(--bg-input);
+}
+
+.og-wip__message:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.og-wip__summary {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px 0 10px;
+}
+
+.og-wip__summary-input {
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font-family: var(--font-ui);
+  font-size: calc(var(--font-size-ui) + 2px);
+  outline: none;
+}
+
+.og-wip__counter {
+  flex: none;
+  color: var(--text-muted);
+  font-size: var(--font-size-sm);
+  font-variant-numeric: tabular-nums;
+}
+
+.og-wip__counter--over {
+  color: var(--danger);
+  font-weight: 600;
+}
+
+.og-wip__ai {
+  border: 1px solid color-mix(in srgb, #a970ff 60%, transparent);
+  color: #b88cff;
+}
+
+.og-wip__description {
+  flex: 1;
+  min-height: 48px;
+  padding: 4px 10px 8px;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font-family: var(--font-ui);
+  font-size: var(--font-size-ui);
+  line-height: 1.5;
+  resize: none;
+  outline: none;
+}
+
+.og-wip__summary-input::placeholder,
+.og-wip__description::placeholder {
+  color: var(--text-faint);
+}
+
+.og-commit__generating .og-btn__icon {
+  animation: og-spin 0.9s linear infinite;
+}
+
+.og-wip__options {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.og-wip__options-toggle {
+  display: inline-flex;
+  align-self: flex-start;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: var(--font-size-sm);
+  cursor: pointer;
+}
+
+.og-wip__options-toggle:hover {
+  color: var(--text);
+}
+
+.og-wip__options-body {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  padding-left: 18px;
+}
+
+.og-wip__commit-btn {
+  flex: none;
+  gap: 6px;
+}
+
+.og-chip {
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid var(--border-soft);
+  border-radius: 11px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: var(--font-size-sm);
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.og-chip:hover {
+  border-color: var(--text-faint);
+  color: var(--text);
+}
+
+.og-chip--active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+
+/* File rows */
+.og-file {
+  height: 28px;
+  padding-left: 6px;
+}
+
+.og-status-icon {
+  width: 15px;
+  height: 15px;
+  flex: none;
+  color: var(--text-faint);
+}
+
+.og-status-icon--added {
+  color: var(--success);
+}
+
+.og-status-icon--deleted {
+  color: var(--danger);
+}
+
+.og-status-icon--modified {
+  color: var(--warning);
+}
+
+.og-status-icon--renamed {
+  color: var(--accent);
+}
+
+.og-status-icon--conflicted {
+  color: var(--danger);
+}
+
+.og-status-icon--untracked {
+  color: var(--text-muted);
+}
+
+.og-file__text {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  align-items: baseline;
+  gap: 5px;
+  overflow: hidden;
+}
+
+.og-file__name {
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: none;
+  max-width: 70%;
+}
+
+.og-file__dir {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-faint);
+  font-size: var(--font-size-sm);
+}
+
+.og-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0;
+  flex: none;
+}
+
+/* A coding agent is running in this checkout. */
+.og-agent-badge {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 3px;
+  margin-left: auto;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.02em;
+}
+
+/* The switch between the refs and the checkouts of the left panel. */
+.og-side__switch {
+  flex: none;
+  padding: 0 10px 6px;
+}
+
+.og-side__switch .og-segmented {
+  width: 100%;
+}
+
+/* The Agents view: the worktrees as cards, under the buttons that start a session. */
+.og-agents {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.og-agents__header {
+  position: relative;
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 8px 6px 10px;
+}
+
+.og-agents__title {
+  color: var(--text-strong);
+  font-size: var(--font-size-ui);
+  font-weight: 700;
+}
+
+.og-agents__count {
+  color: var(--text-muted);
+  font-size: var(--font-size-sm);
+}
+
+.og-agents__spacer {
+  flex: 1;
+}
+
+/* A header button whose search or filter is in use. */
+.og-agents__header .og-btn--on {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.og-agents__search {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  padding: 0 10px 6px;
+}
+
+.og-agents__search .og-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.og-agents__start {
+  display: flex;
+  flex: none;
+  gap: 6px;
+  padding: 0 10px 8px;
+}
+
+.og-agents__start-button.og-btn {
+  flex: 1;
+  min-width: 0;
+  height: 32px;
+  justify-content: flex-start;
+  border: 1px solid var(--border-soft);
+  background: var(--bg-raised);
+  font-weight: 600;
+}
+
+.og-agents__quick.og-btn {
+  flex: none;
+  width: 32px;
+  height: 32px;
+  border: 1px solid var(--border-soft);
+  background: var(--bg-raised);
+}
+
+.og-agents__cards {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 6px;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 0 10px 12px;
+}
+
+/* One worktree: its branch over its folder, and at the foot what its agent is doing. */
+.og-wtcard {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 4px;
+  min-height: 64px;
+  padding: 8px 6px 8px 10px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-lg);
+  background: var(--bg-raised);
+  cursor: pointer;
+}
+
+.og-wtcard:hover {
+  background: var(--bg-hover);
+}
+
+.og-wtcard--selected {
+  border-color: var(--accent);
+}
+
+.og-wtcard:focus-visible {
+  outline: 2px solid var(--accent);
+}
+
+.og-wtcard__head,
+.og-wtcard__folder,
+.og-wtcard__status {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.og-wtcard__icon {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  color: var(--text-muted);
+}
+
+.og-wtcard__icon--waiting {
+  color: var(--warning);
+}
+
+.og-wtcard__name {
+  flex: 1;
+  min-width: 0;
+  color: var(--text-strong);
+  font-weight: 700;
+}
+
+.og-wtcard__menu {
+  flex: none;
+  margin: -4px 0;
+}
+
+.og-wtcard__folder {
+  color: var(--text-muted);
+  font-size: var(--font-size-sm);
+}
+
+.og-wtcard__changes {
+  flex: none;
+  margin-left: auto;
+  padding-right: 4px;
+  color: var(--text-faint);
+  font-size: var(--font-size-xs);
+}
+
+/* What the agent is doing, at the foot of the card. */
+.og-wtcard__status {
+  margin-top: auto;
+  padding-top: 6px;
+  color: var(--text-muted);
+  font-size: var(--font-size-sm);
+}
+
+.og-wtcard__dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.og-wtcard__status--running,
+.og-wtcard__status--starting,
+.og-wtcard__status--working {
+  color: var(--accent);
+}
+
+.og-wtcard__status--waiting {
+  color: var(--text);
+}
+
+.og-wtcard__status--waiting .og-wtcard__dot {
+  background: var(--text-muted);
+}
+
+.og-wtcard__status--done {
+  color: var(--success);
+}
+
+.og-wtcard__status--failed {
+  color: var(--danger);
+}
+
+.og-wtcard__status--ended {
+  color: var(--text-faint);
+}
+
+.og-badge--warning {
+  background: color-mix(in srgb, var(--warning) 18%, transparent);
+  color: var(--warning);
+}
+
+/* The left panel folded down to a strip of icons, while a file or a diff is open. */
+.og-rail {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  width: 40px;
+  padding: 6px 0;
+  border-right: 1px solid var(--border);
+  background: var(--bg-panel);
+}
+
+.og-rail__button {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  min-height: 32px;
+  padding: 4px 0;
+  border: none;
+  border-radius: var(--radius);
+  background: none;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.og-rail__button:hover {
+  background: var(--bg-hover);
+  color: var(--text-strong);
+}
+
+.og-rail__expand {
+  margin-bottom: 6px;
+}
+
+.og-rail__icon {
+  width: 16px;
+  height: 16px;
+}
+
+.og-rail__count {
+  margin-top: 1px;
+  font-size: 10px;
+  line-height: 1;
+}
+
+/* The button that folds the left panel, beside the List / Agents switch. */
+.og-side__switch:has(.og-side__collapse) {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.og-side__switch:has(.og-side__collapse) .og-segmented {
+  flex: 1;
+  width: auto;
+}
+
+/* The panel's two views as tabs: each with its icon, the open one outlined. */
+.og-side__tabs.og-segmented {
+  gap: 4px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+.og-side__tabs .og-segmented__item {
+  flex: 1;
+  height: 26px;
+  gap: 6px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-lg);
+  font-weight: 600;
+}
+
+.og-side__tabs .og-segmented__item:hover {
+  background: var(--bg-hover);
+}
+
+.og-side__tabs .og-segmented__item--active,
+.og-side__tabs .og-segmented__item--active:hover {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--text-strong);
+}
+
+/* The button that folds the panel away is a round one beside the tabs. */
+.og-side__switch .og-side__collapse {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  min-width: 22px;
+  padding: 0;
+  border-radius: 50%;
+  background: var(--bg-active);
+  color: var(--text-strong);
+}
+
+.og-side__switch .og-side__collapse:hover {
+  background: var(--bg-hover);
+}
+
+/* A tab with news: an agent waits for the user. */
+.og-segmented__dot {
+  width: 6px;
+  height: 6px;
+  margin-left: 2px;
+  border-radius: 50%;
+  background: var(--text-muted);
+}
+
+.og-segmented__item--active .og-segmented__dot {
+  background: var(--accent);
+}
+
+/* The agents' plugins: a popover under the Agents view's plug button, and a list in Preferences. */
+.og-agents {
+  position: relative;
+}
+
+.og-plugins {
+  position: absolute;
+  z-index: 20;
+  top: 34px;
+  left: 10px;
+  right: 10px;
+  min-width: 240px;
+  padding: 10px 12px 12px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-lg);
+  background: var(--bg-raised);
+  box-shadow: var(--shadow);
+}
+
+.og-plugins__header {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-bottom: 8px;
+  color: var(--text-muted);
+  font-size: var(--font-size-sm);
+}
+
+.og-plugins__info {
+  display: inline-flex;
+  color: var(--text-faint);
+}
+
+.og-plugins__spacer {
+  flex: 1;
+}
+
+.og-plugins__list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.og-plugins__row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.og-plugins__text {
+  flex: 1;
+  min-width: 0;
+}
+
+.og-plugins__name {
+  color: var(--text-strong);
+}
+
+.og-plugins__state {
+  overflow: hidden;
+  font-size: var(--font-size-sm);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.og-plugins__state--on {
+  color: var(--success);
+}
+
+.og-plugins__state--off {
+  color: var(--text-muted);
+}
+
+.og-plugins__state--error {
+  color: var(--danger);
+  white-space: normal;
+}
+
+.og-plugins__manage {
+  margin-top: 12px;
+}
+
+.og-plugins__note {
+  color: var(--text-muted);
+  font-size: var(--font-size-sm);
+}
+
+.og-pref__group .og-plugins__list {
+  max-width: 520px;
+}
+
+/* Outlined clearly enough to read as buttons on the raised popover. */
+.og-plugins .og-btn--outline,
+.og-pref__group .og-plugins__row .og-btn--outline {
+  border-color: var(--text-faint);
+}

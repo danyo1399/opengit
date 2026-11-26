@@ -1,0 +1,481 @@
+/** Checking out, creating, renaming, moving and deleting branches. */
+import type { Head, OperationOutcome, RebaseStep, Sha } from '@opengit/core'
+import type { StoreApi } from 'zustand'
+import { api } from '@renderer/api/client'
+import { headRef, isOverwriteError, offerAutostash, reportError, reportStashConflicts, restoreSnapshot, runOperation, runTracked, snapshotRefs } from '@renderer/state/run'
+import type { RepoState } from '@renderer/state/repoStore'
+import { notifyDone, toast } from '@renderer/state/uiStore'
+import { countLabel, shortSha } from '@renderer/util/format'
+import { confirm } from '@renderer/ui/confirm'
+import { prompt } from '@renderer/ui/prompt'
+import { refNameError, refNameTaken } from '@renderer/util/refs'
+import { squashPlan } from '@renderer/util/squash'
+
+/** Whether a merge, rebase, cherry-pick or revert is still under way, e.g. paused at a commit to edit. */
+async function operationInProgress(path: string): Promise<boolean> {
+  return (await api.git.operation(path).catch(() => null)) !== null
+}
+
+/** Name of the checked-out branch; null on a detached HEAD. */
+export function currentBranch(store: StoreApi<RepoState>): string | null {
+  const head = store.getState().status?.head
+  return head && (head.type === 'branch' || head.type === 'unborn') ? head.name : null
+}
+
+/** The sha `snapshot` recorded for a branch, by short name. */
+function branchSha(snapshot: { refs: Record<string, string> }, branch: string): string {
+  return shortSha(snapshot.refs[`refs/heads/${branch}`] ?? '')
+}
+
+/**
+ * Switch to a branch, remote branch, tag or commit. When local changes would
+ * be lost, the user chooses between stashing them or discarding them.
+ */
+export async function checkout(
+  store: StoreApi<RepoState>,
+  ref: string,
+  options: { createLocal?: boolean } = {},
+): Promise<boolean> {
+  const state = store.getState()
+  const path = state.path
+  const previous: Head | undefined = state.status?.head
+  // Already there: there is nothing to switch to, and for a branch without commits git knows no ref.
+  if (ref === currentBranch(store) && !options.createLocal) return true
+  const local = state.branches.find((branch) => branch.isLocal && branch.name === ref)
+
+  // "Checkout origin/x" means "checkout the local x" when that branch exists.
+  const target = options.createLocal && !local ? ref : (local?.name ?? ref)
+  const request = (extra: { autostash?: boolean; force?: boolean } = {}) =>
+    api.git.checkout(path, { ref: target, createLocal: options.createLocal && target === ref, ...extra })
+
+  const finish = (): boolean => {
+    store.getState().pushUndo({
+      label: `Checkout ${target}`,
+      description: previous ? `Switch back to ${headRef(previous)}.` : '',
+      undo: async () => {
+        if (previous) await api.git.checkout(path, { ref: headRef(previous), autostash: true })
+        await store.getState().refresh('refs')
+      },
+      redo: async () => {
+        await checkout(store, ref, options)
+      },
+    })
+    return true
+  }
+
+  try {
+    await request()
+    await store.getState().refresh('refs')
+    return finish()
+  } catch (error) {
+    if (!isOverwriteError(error)) {
+      reportError(error, `Checkout ${target}`)
+      return false
+    }
+  }
+
+  const choice = await prompt<'autostash' | 'force'>({
+    title: 'Local changes would be overwritten',
+    description: `Checking out "${target}" would overwrite uncommitted changes. Stash them and re-apply them afterwards, or discard them.`,
+    choices: [
+      { value: 'autostash', label: 'Stash & checkout', primary: true },
+      { value: 'force', label: 'Discard & checkout', danger: true },
+    ],
+  })
+  if (!choice) return false
+  const ok = await runOperation(store, `Checkout ${target}`, async () => {
+    await request(choice === 'force' ? { force: true } : { autostash: true })
+  })
+  return ok && finish()
+}
+
+/** Create a branch, optionally starting at another commit and checking it out. */
+export async function createBranch(
+  store: StoreApi<RepoState>,
+  options: { sha?: string; name?: string; checkout?: boolean } = {},
+): Promise<void> {
+  const state = store.getState()
+  const path = state.path
+  const localNames = state.branches.filter((branch) => branch.isLocal).map((branch) => branch.name)
+  await prompt({
+    title: 'Create a branch',
+    description: options.sha ? `The branch starts at ${shortSha(options.sha)}.` : undefined,
+    fields: [
+      {
+        name: 'name',
+        type: 'text',
+        label: 'Name',
+        value: options.name ?? '',
+        autoFocus: true,
+        placeholder: 'feature/my-branch',
+        validate: (value) => refNameError(value) ?? refNameTaken(value, localNames),
+      },
+      { name: 'checkout', type: 'checkbox', label: 'Check out the new branch', value: options.checkout ?? true },
+    ],
+    submitLabel: 'Create branch',
+    onSubmit: async (values) => {
+      const name = String(values.name)
+      const withCheckout = Boolean(values.checkout)
+      const previous = store.getState().status?.head
+      const snapshot = await snapshotRefs(store)
+      const create = async () => {
+        await api.git.createBranch(path, name, { sha: options.sha, checkout: withCheckout })
+        await store.getState().refresh('refs')
+      }
+      const ok = await runOperation(store, `Create branch ${name}`, create)
+      if (ok) {
+        store.getState().pushUndo({
+          label: `Create branch ${name}`,
+          description:
+            withCheckout && previous ? `Check out ${headRef(previous)} again, then delete the branch.` : `Delete the branch "${name}".`,
+          undo: async () => {
+            if (withCheckout && previous) await api.git.checkout(path, { ref: headRef(previous), autostash: true })
+            await restoreSnapshot(store, snapshot, 'refs')
+          },
+          redo: create,
+        })
+      }
+      return ok
+    },
+  })
+}
+
+export async function renameBranch(store: StoreApi<RepoState>, oldName: string): Promise<void> {
+  const path = store.getState().path
+  const others = store
+    .getState()
+    .branches.filter((branch) => branch.isLocal && branch.name !== oldName)
+    .map((branch) => branch.name)
+  await prompt({
+    title: `Rename "${oldName}"`,
+    fields: [
+      {
+        name: 'name',
+        type: 'text',
+        label: 'New name',
+        value: oldName,
+        autoFocus: true,
+        selectOnFocus: true,
+        validate: (value) => refNameError(value) ?? refNameTaken(value, others),
+      },
+    ],
+    submitLabel: 'Rename branch',
+    onSubmit: async (values) => {
+      const newName = String(values.name)
+      await runTracked(store, {
+        title: `Rename ${oldName} to ${newName}`,
+        mode: 'refs',
+        describe: () => `Rename the branch back to "${oldName}".`,
+        run: async () => {
+          await api.git.renameBranch(path, oldName, newName)
+        },
+      })
+    },
+  })
+}
+
+/** Delete a local or remote branch, warning about unmerged commits. */
+export async function deleteBranch(store: StoreApi<RepoState>, name: string): Promise<void> {
+  const state = store.getState()
+  const path = state.path
+  const branch = state.branches.find((item) => item.name === name)
+  if (!branch) return
+  const onRemote = branch.isRemote
+
+  let force = false
+  if (onRemote) {
+    const confirmed = await confirm({
+      title: `Delete "${name}" on the remote?`,
+      description: 'The branch is deleted on the server. This cannot be undone.',
+      confirmLabel: 'Delete branch',
+      danger: true,
+    })
+    if (!confirmed) return
+  } else {
+    const head = state.status?.head
+    const merged = head && head.type !== 'unborn' ? await api.git.isAncestor(path, branch.sha, head.sha).catch(() => false) : false
+    force = !merged
+    const confirmed = await confirm({
+      title: `Delete branch "${name}"?`,
+      description: merged
+        ? undefined
+        : `"${name}" has commits that are not merged into the current branch. They will no longer be reachable from any branch.`,
+      confirmLabel: merged ? 'Delete branch' : 'Delete anyway',
+      danger: !merged,
+    })
+    if (!confirmed) return
+  }
+
+  const remoteName = name.slice(0, name.indexOf('/'))
+  await runTracked(store, {
+    title: `Delete branch ${name}`,
+    mode: 'refs',
+    describe: () => (onRemote ? `Restore the remote-tracking ref "${name}".` : `Recreate "${name}" at ${shortSha(branch.sha)}.`),
+    run: () => api.git.deleteBranch(path, onRemote ? branch.shortName : name, { force, ...(onRemote ? { remote: remoteName } : {}) }),
+  })
+}
+
+/** Point a branch's upstream at a remote branch, or clear it. */
+export async function setUpstream(store: StoreApi<RepoState>, branch: string, upstream: string | null): Promise<void> {
+  const path = store.getState().path
+  const previous = store.getState().branches.find((item) => item.name === branch)?.upstream ?? null
+  const apply = async (value: string | null) => {
+    await api.git.setUpstream(path, branch, value)
+    await store.getState().refresh('refs')
+  }
+  const ok = await runOperation(store, `Set upstream for ${branch}`, () => apply(upstream))
+  if (ok) {
+    store.getState().pushUndo({
+      label: `Set upstream for ${branch}`,
+      description: `Restore the upstream of "${branch}" to ${previous ?? '(none)'}.`,
+      undo: () => apply(previous),
+      redo: () => apply(upstream),
+    })
+  }
+}
+
+/** Fast-forward a branch to another commit; false when it has diverged. */
+export async function fastForward(store: StoreApi<RepoState>, branch: string, to: string): Promise<boolean> {
+  const head = store.getState().status?.head
+  const isCurrent = head?.type === 'branch' && head.name === branch
+  const result = await runTracked(store, {
+    title: `Fast-forward ${branch}`,
+    mode: isCurrent ? 'merge' : 'refs',
+    describe: (snapshot) => `Move "${branch}" back to ${branchSha(snapshot, branch)}.`,
+    run: async () => {
+      const moved = await api.git.fastForward(store.getState().path, branch, to)
+      if (!moved) toast('warning', `${branch} could not be fast-forwarded`, 'The branch has diverged; merge or rebase instead.')
+      return moved
+    },
+  })
+  return result.ok && result.result
+}
+
+/** Move a branch pointer to a commit. The current branch asks how to reset. */
+export async function moveBranchTo(store: StoreApi<RepoState>, branch: string, sha: string): Promise<void> {
+  const state = store.getState()
+  const isCurrent = state.status?.head.type === 'branch' && state.status?.head.name === branch
+  if (isCurrent) {
+    await resetTo(store, sha)
+    return
+  }
+  await runTracked(store, {
+    title: `Move ${branch} to ${shortSha(sha)}`,
+    mode: 'refs',
+    describe: (snapshot) => `Move "${branch}" back to ${branchSha(snapshot, branch)}.`,
+    run: () => api.git.moveBranch(state.path, branch, sha, 'mixed'),
+  })
+}
+
+export type ResetMode = 'soft' | 'mixed' | 'hard'
+
+/**
+ * Reset the current branch to a commit. Without a mode, ask which one. A hard reset that
+ * would throw away uncommitted changes is confirmed first: undoing it cannot bring them back.
+ */
+export async function resetTo(store: StoreApi<RepoState>, sha: string, mode?: ResetMode): Promise<void> {
+  const title = `Reset ${currentBranch(store) ?? 'HEAD'} to ${shortSha(sha)}`
+  if (mode) {
+    if (mode === 'hard' && !(await confirmHardReset(store, title))) return
+    await runReset(store, sha, mode, title)
+    return
+  }
+  await prompt({
+    title,
+    description: 'The current branch moves to this commit. Choose what happens to the index and working tree.',
+    fields: [
+      {
+        name: 'mode',
+        type: 'radio',
+        value: 'mixed',
+        options: [
+          { value: 'soft', label: 'Soft', description: 'Keep every change staged.' },
+          { value: 'mixed', label: 'Mixed', description: 'Keep every change, but unstaged.' },
+          { value: 'hard', label: 'Hard', description: 'Discard every change. Untracked files are kept.' },
+        ],
+      },
+    ],
+    danger: true,
+    submitLabel: 'Reset branch',
+    onSubmit: (values) => runReset(store, sha, values.mode as ResetMode, title),
+  })
+}
+
+/** Ask before a hard reset discards changes to tracked files; with none, there is nothing to ask. */
+async function confirmHardReset(store: StoreApi<RepoState>, title: string): Promise<boolean> {
+  const tracked = (store.getState().status?.files ?? []).filter((file) => !file.untracked).length
+  if (tracked === 0) return true
+  return confirm({
+    title: `${title}?`,
+    description: `Uncommitted changes to ${countLabel(tracked, 'file')} will be discarded, and undoing the reset will not bring them back. Untracked files are kept.`,
+    confirmLabel: 'Reset hard',
+    danger: true,
+  })
+}
+
+async function runReset(store: StoreApi<RepoState>, sha: string, mode: ResetMode, title: string): Promise<void> {
+  let indexTree: string | null = null
+  await runTracked(store, {
+    title,
+    // After a hard reset the tree holds the target's content, so undoing must also bring the
+    // old content back. After a soft or mixed reset the tree still has it, and must be kept.
+    mode: mode === 'hard' ? 'merge' : 'soft',
+    describe: () => 'Move the branch back to where it was before the reset.',
+    run: async () => {
+      // A mixed reset also clears the index: remember it so undo can stage the same changes again.
+      if (mode === 'mixed') indexTree = await api.git.indexTree(store.getState().path)
+      await api.git.reset(store.getState().path, sha, mode)
+    },
+    settle: (phase) => {
+      if (phase === 'undo' && indexTree) return api.git.restoreIndex(store.getState().path, indexTree)
+    },
+  })
+}
+
+/** The commits of the current branch after `onto`, oldest first, without merge commits. */
+export async function commitsAfter(store: StoreApi<RepoState>, onto: string): Promise<Sha[]> {
+  const shas = await api.git.revRange(store.getState().path, `${onto}..HEAD`, { noMerges: true })
+  return [...shas].reverse()
+}
+
+/**
+ * Replay commits after `onto` onto `onto`, in the given order. Without steps,
+ * replays the current branch's commits as they are.
+ */
+export async function rebaseOnto(
+  store: StoreApi<RepoState>,
+  onto: string,
+  steps?: RebaseStep[],
+  options: { announce?: boolean } = {},
+): Promise<OperationOutcome | null> {
+  const plan = steps ?? (await commitsAfter(store, onto)).map((sha) => ({ sha, action: 'pick' as const }))
+  const title = `Rebase onto ${shortSha(onto)}`
+  const path = store.getState().path
+  const rebase = async (autostash: boolean): Promise<OperationOutcome> => {
+    const outcome = await api.git.interactiveRebase(path, { onto, steps: plan, autostash })
+    if (reportStashConflicts(outcome, 'rebase')) return outcome
+    if (outcome.status === 'conflicts') {
+      toast('warning', 'Rebase stopped on conflicts', `Resolve the ${countLabel(outcome.conflicted.length, 'file')}, then continue the rebase.`)
+    }
+    return outcome
+  }
+  const before = await api.git.revParse(path, 'HEAD').catch(() => null)
+  const result = await runTracked(store, {
+    title,
+    mode: 'merge',
+    describe: (snapshot) =>
+      `Move ${headRef(snapshot.head)} back to ${snapshot.head.type === 'unborn' ? 'its start' : shortSha(snapshot.head.sha)} and discard the rebase.`,
+    run: () => rebase(false),
+    // Git refuses to rebase over uncommitted changes: offer to stash them first.
+    recover: async (error) => ((await offerAutostash(error, `rebase ${currentBranch(store) ?? 'HEAD'} onto ${shortSha(onto)}`)) ? () => rebase(true) : undefined),
+  })
+  if (!result.ok) return null
+  const outcome = result.result
+  // A rebase that stopped at a commit to edit is clean too, but not done: the banner says what comes next.
+  if (outcome.status === 'clean' && !outcome.stashConflicts && !(await operationInProgress(path))) {
+    const branch = currentBranch(store) ?? 'HEAD'
+    if (before && (await api.git.revParse(path, 'HEAD').catch(() => null)) === before) {
+      // Replaying every commit as it was onto the commit the branch already starts from gives back the same commits.
+      toast('info', 'Already up to date', `${branch} already contains ${shortSha(onto)}, and the plan keeps every commit as it is, so the rebase changed nothing.`)
+    } else if (options.announce !== false) {
+      notifyDone(`Rebased ${branch}`, `Its commits now sit on ${shortSha(onto)}.`)
+    }
+  }
+  return outcome
+}
+
+/**
+ * Squash the selected commits into one. The combined message is then put in the commit panel
+ * with amending on, to be edited and committed over the squashed commit.
+ */
+export async function squashCommits(store: StoreApi<RepoState>, shas: readonly Sha[]): Promise<void> {
+  const plan = squashPlan(store.getState(), shas)
+  if (!plan) return
+  // Squashing says what it did itself, and what comes next.
+  const outcome = await rebaseOnto(store, plan.onto, plan.steps, { announce: false })
+  if (outcome?.status === 'clean') {
+    store.getState().setCommitMessage(plan.message, true)
+    // The panel is closed until it is asked for, and the tree is clean after a squash, so there is no
+    // WIP row to open it from: it is opened here, on the commit box that holds the message.
+    store.getState().inspect(null)
+    toast('info', `Squashed ${shas.length} commits into one`, 'Their messages are in the commit panel. Edit them, and commit to amend the squashed commit.')
+  }
+}
+
+/** Tell the user when a pick or revert had nothing to apply, or skipped a commit that had nothing to apply. */
+function reportEmpty(verb: 'cherry-pick' | 'revert', outcome: { status: string; detail?: string }): void {
+  if (outcome.detail !== 'empty') return
+  if (outcome.status === 'noop') {
+    toast('info', `Nothing to ${verb}`, 'This change is already in the current branch, so there was nothing to apply.')
+  } else {
+    const done = verb === 'cherry-pick' ? 'picked' : 'reverted'
+    toast('warning', 'A commit had nothing to apply', `Its changes are already in this branch, so it was skipped and the rest was ${done}.`)
+  }
+}
+
+/**
+ * A merge commit has several parents, and git needs to be told which one to
+ * work relative to: ask. Undefined when the commit has one parent; null when
+ * the user cancels.
+ */
+async function mainlineFor(store: StoreApi<RepoState>, sha: Sha, purpose: 'cherry-pick' | 'revert'): Promise<number | null | undefined> {
+  const commit = store.getState().commits.find((item) => item.sha === sha) ?? (await api.git.commit(store.getState().path, sha))
+  if (!commit || commit.parents.length < 2) return undefined
+  const choice = await prompt<number>({
+    title: `${purpose === 'cherry-pick' ? 'Cherry-pick' : 'Revert'} "${commit.summary}"`,
+    description:
+      purpose === 'cherry-pick'
+        ? 'A merge commit has several parents. Pick the one to compare it with: the changes the merge brought in on top of it are applied.'
+        : 'A merge commit has several parents. Pick the one whose side is kept: the changes the merge brought in on top of it are undone.',
+    choices: commit.parents.map((parent, index) => ({
+      value: index + 1,
+      label: `${purpose === 'revert' ? 'Keep' : 'Compare with'} parent ${index + 1} · ${shortSha(parent)}`,
+      primary: index === 0,
+    })),
+  })
+  return choice
+}
+
+export async function cherryPick(store: StoreApi<RepoState>, shas: readonly Sha[]): Promise<void> {
+  if (shas.length === 0) return
+  // Git applies a sequence oldest first; a selection in the graph is newest first.
+  const ordered = [...new Set(shas)].reverse()
+  const title = `Cherry-pick ${shortSha(ordered[0])}`
+  // A merge commit on its own can be asked about its parent; a sequence with one in it is left to git to refuse.
+  const mainline = ordered.length === 1 ? await mainlineFor(store, ordered[0], 'cherry-pick') : undefined
+  if (mainline === null) return
+  const result = await runTracked(store, {
+    title,
+    mode: 'merge',
+    describe: () => 'Move the branch back to where it was, removing the cherry-picked commit(s).',
+    run: async () => {
+      const outcome = await api.git.cherryPick(store.getState().path, ordered, { mainline })
+      reportEmpty('cherry-pick', outcome)
+      return outcome
+    },
+  })
+  if (result.ok && result.result.status === 'clean' && result.result.detail !== 'empty') {
+    notifyDone(`Cherry-picked ${countLabel(ordered.length, 'commit')}`, `Applied onto ${currentBranch(store) ?? 'HEAD'}.`)
+  }
+}
+
+export async function revertCommits(store: StoreApi<RepoState>, shas: readonly Sha[]): Promise<void> {
+  if (shas.length === 0) return
+  const ordered = [...new Set(shas)].reverse()
+  const title = `Revert ${shortSha(ordered[0])}`
+  const mainline = ordered.length === 1 ? await mainlineFor(store, ordered[0], 'revert') : undefined
+  if (mainline === null) return
+  const result = await runTracked(store, {
+    title,
+    mode: 'merge',
+    describe: () => 'Move the branch back to where it was, removing the revert commit(s).',
+    run: async () => {
+      const outcome = await api.git.revert(store.getState().path, ordered, { mainline })
+      reportEmpty('revert', outcome)
+      return outcome
+    },
+  })
+  if (result.ok && result.result.status === 'clean' && result.result.detail !== 'empty') {
+    notifyDone(`Reverted ${countLabel(ordered.length, 'commit')}`, `${currentBranch(store) ?? 'HEAD'} has a commit undoing each one.`)
+  }
+}

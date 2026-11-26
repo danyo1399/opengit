@@ -1,0 +1,476 @@
+/* Commit graph: canvas-drawn lanes and a virtualized list of rows over them. */
+
+.og-commit-graph {
+  /* GRAPH_ROW_HEIGHT in graphDraw.ts */
+  --og-commit-graph-row-height: 30px;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  background: var(--bg-graph);
+  color: var(--text);
+}
+
+.og-commit-graph__scroller {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  outline: none;
+}
+
+/* Column headings, in the same columns as the rows below them. */
+
+.og-commit-graph__header {
+  position: relative;
+  flex: none;
+  height: 24px;
+  border-bottom: 1px solid var(--border);
+  color: var(--text-muted);
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  user-select: none;
+}
+
+.og-commit-graph__heading {
+  position: absolute;
+  top: 0;
+  line-height: 24px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.og-commit-graph__heading--refs {
+  left: var(--og-commit-graph-refs-x);
+  width: calc(var(--og-commit-graph-refs-width) - 2 * var(--og-commit-graph-refs-x));
+}
+
+.og-commit-graph__heading--graph {
+  left: calc(var(--og-commit-graph-graph-x) + 8px);
+  width: calc(var(--og-commit-graph-message-x) - var(--og-commit-graph-graph-x) - 8px);
+}
+
+.og-commit-graph__heading--message {
+  left: var(--og-commit-graph-message-x);
+  right: var(--og-commit-graph-message-right);
+}
+
+.og-commit-graph__heading--date {
+  right: var(--og-commit-graph-date-right);
+  width: 130px;
+  text-align: right;
+}
+
+/* The edge of the branch and tag column, dragged to resize it. */
+.og-commit-graph__resize {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: calc(var(--og-commit-graph-graph-x) - 3px);
+  width: 7px;
+  cursor: col-resize;
+  touch-action: none;
+}
+
+.og-commit-graph__resize::after {
+  content: '';
+  position: absolute;
+  top: 4px;
+  bottom: 4px;
+  left: 3px;
+  width: 1px;
+  background: var(--border);
+}
+
+.og-commit-graph__resize:hover::after,
+.og-commit-graph__resize:active::after {
+  top: 0;
+  bottom: 0;
+  background: var(--accent);
+}
+
+.og-commit-graph--dragging,
+.og-commit-graph--dragging * {
+  cursor: grabbing !important;
+}
+
+.og-commit-graph__content {
+  position: relative;
+}
+
+/* Pinned to the viewport from inside the scrolled content; see fitCanvas in CommitGraph.tsx.
+   It sits above the rows, which stay visible because the lines never leave the lanes area. */
+.og-commit-graph__canvas {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 1;
+  /* Sized to the viewport from CommitGraph.tsx. */
+  width: 0;
+  height: 0;
+  pointer-events: none;
+}
+
+.og-commit-graph__empty {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+}
+
+/* Rows */
+
+.og-graph-row {
+  position: absolute;
+  top: 0; /* overridden per row */
+  right: 0;
+  left: 0;
+  height: var(--og-commit-graph-row-height);
+  white-space: nowrap;
+}
+
+.og-graph-row:hover {
+  background: var(--bg-hover);
+}
+
+.og-graph-row--selected,
+.og-graph-row--selected:hover {
+  background: var(--bg-active);
+}
+
+.og-graph-row--primary,
+.og-graph-row--primary:hover {
+  background: var(--bg-selected);
+}
+
+.og-graph-row--drop,
+.og-graph-row--drop:hover {
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
+
+/* Over a commit's node, which is drawn on the canvas: hovering it says who wrote the commit. */
+.og-graph-row__node {
+  position: absolute;
+  top: 4px;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+}
+
+/* A row's labels, and the line that joins them to the commit's node. The width is set per row. */
+.og-graph-row__refs {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: var(--og-commit-graph-refs-x);
+  display: flex;
+  align-items: center;
+}
+
+.og-graph-row__labels {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+/* The first label gives way when even it does not fit; the others go into the "+N". */
+.og-graph-row__labels > .og-graph-ref:first-child {
+  flex: 0 1 auto;
+  min-width: 36px;
+}
+
+.og-graph-row__more {
+  position: relative;
+  display: flex;
+  flex: none;
+}
+
+.og-graph-ref--more {
+  border-color: var(--border-soft);
+  color: var(--text-muted);
+  cursor: default;
+}
+
+.og-graph-row__more:hover > .og-graph-ref--more {
+  border-color: var(--accent);
+  color: var(--text-strong);
+}
+
+/* The labels folded into the "+N", listed under it while it is hovered. The list is inside the
+   "+N", so moving onto it keeps it open. */
+.og-graph-row__overflow {
+  position: absolute;
+  top: 100%;
+  left: -6px;
+  z-index: 3;
+  display: none;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  min-width: max-content;
+  margin-top: 2px;
+  padding: 6px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius);
+  background: var(--bg-raised);
+  box-shadow: var(--shadow);
+}
+
+/* A bridge over the gap between the "+N" and its list, so the pointer can cross it. */
+.og-graph-row__overflow::before {
+  content: '';
+  position: absolute;
+  top: -6px;
+  right: 0;
+  left: 0;
+  height: 6px;
+}
+
+.og-graph-row__more:hover > .og-graph-row__overflow {
+  display: flex;
+}
+
+.og-graph-row__connector {
+  flex: 1;
+  min-width: 0;
+  height: 2px;
+  margin-left: 2px;
+  background: var(--og-ref-line);
+  opacity: 0.7;
+}
+
+.og-graph-row__message,
+.og-graph-row__date {
+  position: absolute;
+  line-height: var(--og-commit-graph-row-height);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.og-graph-row__message {
+  left: var(--og-commit-graph-message-x);
+  right: var(--og-commit-graph-message-right);
+  padding-right: 16px;
+}
+
+.og-graph-row__message--muted {
+  color: var(--text-muted);
+}
+
+.og-graph-row__summary {
+  color: var(--text-strong);
+}
+
+/* The rest of the message follows the summary on the same line, quieter. */
+.og-graph-row__body {
+  margin-left: 8px;
+  color: var(--text-muted);
+}
+
+.og-graph-row__message--wip {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+/* A linked worktree's WIP row: what the agent there is doing follows its changes. */
+.og-graph-row--worktree {
+  cursor: pointer;
+}
+
+.og-graph-row__bell {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  color: var(--warning);
+}
+
+.og-graph-row__worktree-changed {
+  flex: none;
+  color: var(--text-muted);
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+}
+
+.og-graph-row__worktree-status {
+  min-width: 0;
+  color: var(--text-muted);
+}
+
+.og-graph-row__wip-box {
+  min-width: 90px;
+  padding: 0 8px;
+  border: 1px solid var(--border-soft);
+  border-radius: 4px;
+  background: var(--bg-input);
+  color: var(--text-muted);
+  font-style: italic;
+  line-height: 20px;
+}
+
+.og-graph-row__changes {
+  display: inline-flex;
+  gap: 8px;
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+  line-height: 1;
+}
+
+.og-graph-row__change {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.og-graph-row__change-icon {
+  width: 12px;
+  height: 12px;
+}
+
+.og-graph-row__change--modified {
+  color: var(--warning);
+}
+
+.og-graph-row__change--added {
+  color: var(--success);
+}
+
+.og-graph-row__change--deleted,
+.og-graph-row__change--conflicted {
+  color: var(--danger);
+}
+
+.og-graph-row__date {
+  right: var(--og-commit-graph-date-right);
+  width: 130px;
+  color: var(--text-muted);
+  font-size: var(--font-size-sm);
+  text-align: right;
+}
+
+/* Ref labels. graphRefLabel.tsx measures text against these numbers. */
+
+.og-graph-ref {
+  --og-ref-color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: 240px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--og-ref-color) 26%, var(--bg-graph));
+  color: var(--text-strong);
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  flex: none;
+}
+
+.og-graph-ref__text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.og-graph-ref__icon {
+  width: 12px;
+  height: 12px;
+  flex: none;
+}
+
+/* Where the branch is, after its name: on this computer, on a remote, or both. */
+.og-graph-ref__where {
+  opacity: 0.75;
+}
+
+.og-graph-ref--local {
+  background: color-mix(in srgb, var(--og-ref-color) 42%, var(--bg-graph));
+}
+
+/* The checked-out branch stands out with a brighter fill. */
+.og-graph-ref--current {
+  background: color-mix(in srgb, var(--og-ref-color) 70%, var(--bg-graph));
+  color: #fff;
+}
+
+[data-theme='light'] .og-graph-ref {
+  background: color-mix(in srgb, var(--og-ref-color) 22%, var(--bg-graph));
+}
+
+[data-theme='light'] .og-graph-ref--local {
+  background: color-mix(in srgb, var(--og-ref-color) 34%, var(--bg-graph));
+}
+
+[data-theme='light'] .og-graph-ref--current {
+  background: color-mix(in srgb, var(--og-ref-color) 80%, var(--text-strong));
+  color: #fff;
+}
+
+.og-graph-ref--tag {
+  --og-ref-color: var(--warning);
+}
+
+.og-graph-ref--stash {
+  --og-ref-color: var(--accent);
+}
+
+.og-graph-ref--drop {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+/* The label that follows the pointer while a branch is dragged. */
+.og-graph-ref--floating {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 300;
+  background: var(--bg-graph);
+  box-shadow: var(--shadow);
+  pointer-events: none;
+  will-change: transform;
+}
+
+/* The label that follows the pointer while a commit is dragged. */
+.og-commit-graph__ghost {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 300;
+  max-width: 360px;
+  padding: 3px 8px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius);
+  background: var(--bg-raised);
+  box-shadow: var(--shadow);
+  color: var(--text-strong);
+  font-size: var(--font-size-sm);
+  line-height: 1.45;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+  will-change: transform;
+}
+
+/* A branch with an open pull request: its icon, which opens it. */
+.og-graph-ref__pr {
+  display: inline-flex;
+  flex: none;
+  cursor: pointer;
+  opacity: 0.85;
+}
+
+.og-graph-ref__pr:hover {
+  opacity: 1;
+  color: var(--accent);
+}

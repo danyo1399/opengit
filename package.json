@@ -1,0 +1,25 @@
+{
+  "name": "opengit",
+  "version": "0.1.0",
+  "license": "MIT",
+  "private": true,
+  "description": "opengit - a cross-platform Git GUI client",
+  "packageManager": "pnpm@10.25.0",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "postinstall": "node scripts/prepare-install.mjs",
+    "dev": "pnpm --filter opengit dev",
+    "build": "pnpm --filter opengit build",
+    "start": "pnpm --filter opengit start",
+    "package": "pnpm --filter opengit package",
+    "dist": "pnpm --filter opengit dist",
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm -r test",
+    "e2e": "pnpm --filter opengit e2e"
+  },
+  "devDependencies": {
+    "typescript": "^7.0.2"
+  }
+}

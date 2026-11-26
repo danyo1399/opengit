@@ -1,0 +1,349 @@
+import { describe, expect, it } from 'vitest'
+import {
+  BRANCH_PALETTE,
+  assignBranchColors,
+  colorIndexFor,
+  layoutGraph,
+  type GraphCommit,
+  type GraphLayout,
+} from '../src/graph/layout'
+
+const c = (sha: string, ...parents: string[]): GraphCommit => ({ sha, parents })
+const noColors: Record<string, number> = {}
+
+/**
+ * main: B <- A <- M, with the feature branch B <- F1 <- F2 merged into M.
+ * Display order is newest first; the feature commits are newer than A.
+ */
+const fork = [c('M', 'A', 'F2'), c('F2', 'F1'), c('F1', 'B'), c('A', 'B'), c('B')]
+const forkColors = { M: 0, A: 0, B: 0, F2: 1, F1: 1 }
+
+/** The colour a node is drawn in: that of its first edge, or of its now empty lane for a root. */
+function nodeColor(layout: GraphLayout, index: number): number {
+  const row = layout.rows[index]
+  return row.outgoing[0]?.color ?? layout.boundaries[index + 1][row.lane].color
+}
+
+function expectWellFormed(commits: readonly GraphCommit[], layout: GraphLayout): void {
+  const { rows, boundaries, laneCount } = layout
+  const problems: string[] = []
+  const check = (ok: boolean, what: string) => {
+    if (!ok) problems.push(what)
+  }
+
+  check(JSON.stringify(rows.map((row) => row.sha)) === JSON.stringify(commits.map((commit) => commit.sha)), 'rows follow the input order')
+  check(boundaries.length === rows.length + 1, 'one boundary more than rows')
+  check(laneCount === Math.max(...boundaries.map((boundary) => boundary.length)), 'laneCount is the widest boundary')
+
+  boundaries.forEach((boundary, i) => {
+    const row = rows[i - 1]
+    if (i === 0) check(boundaries[0].length === 0, 'no lanes above the first row')
+    boundary.forEach((lane, index) => {
+      check(index < laneCount, `boundary ${i} fits in laneCount`)
+      if (lane.sha === null) return
+      check(BRANCH_PALETTE[lane.color] !== undefined, `boundary ${i} lane ${index} has a palette colour`)
+      // A line below a row either passed through it or was started by one of its edges.
+      const passed = i > 0 && boundaries[i - 1][index]?.sha === lane.sha
+      const started = row?.outgoing.some((edge) => edge.to === index) === true
+      check(passed || started, `boundary ${i} lane ${index} (${lane.sha}) came from somewhere`)
+    })
+  })
+
+  rows.forEach((row, i) => {
+    const above = boundaries[i]
+    const below = boundaries[i + 1]
+    check(row.lane >= 0 && row.lane < laneCount, `${row.sha}: node lane is in range`)
+    for (const lane of row.incoming) check(lane < laneCount, `${row.sha}: incoming lane is in range`)
+    const carrying = above.filter((lane) => lane.sha === row.sha)
+    if (carrying.length > 0) {
+      // Lines reach the node: it sits in the first lane that leads to it, the rest are incoming.
+      check(above[row.lane]?.sha === row.sha, `${row.sha}: its lane leads to it`)
+      for (const lane of row.incoming) check(above[lane]?.sha === row.sha, `${row.sha}: incoming lanes lead to it`)
+      check(carrying.length === row.incoming.length + 1, `${row.sha}: every lane leading to it is known`)
+      check(row.incoming.every((lane) => lane > row.lane), `${row.sha}: the node sits in the first lane that leads to it`)
+    } else {
+      // A tip: nothing above points at it, so it takes a lane that is free.
+      check(row.incoming.length === 0, `${row.sha}: a tip has no incoming lanes`)
+      check(above[row.lane] === undefined || above[row.lane].sha === null, `${row.sha}: a tip takes a free lane`)
+    }
+    check(below[row.lane]?.sha !== row.sha, `${row.sha}: its lanes are freed below`)
+
+    check(JSON.stringify(row.outgoing.map((edge) => edge.parent)) === JSON.stringify(commits[i].parents), `${row.sha}: one edge per parent, in order`)
+    check(row.outgoing.every((edge) => edge.from === row.lane), `${row.sha}: edges leave the node's lane`)
+    if (row.outgoing.length > 0) check(row.outgoing[0].to === row.lane, `${row.sha}: the first parent carries on down the node's lane`)
+    for (const edge of row.outgoing) {
+      check(JSON.stringify(below[edge.to]) === JSON.stringify({ sha: edge.parent, color: edge.color }), `${row.sha}: edge to ${edge.parent} lands in boundary ${i + 1}`)
+    }
+    above.forEach((lane, index) => {
+      if (lane.sha === null) return
+      // A line above a row either passes through it or ends at its node.
+      check(below[index]?.sha === lane.sha || lane.sha === row.sha, `${row.sha}: lane ${index} (${lane.sha}) continues or arrives`)
+      if (lane.sha !== row.sha) check(below[index]?.color === lane.color, `${row.sha}: lane ${index} keeps its colour`)
+    })
+  })
+  expect(problems).toEqual([])
+}
+
+/** A random DAG whose index order has every child before its parents. */
+function randomHistory(size: number, seed: number): GraphCommit[] {
+  let state = (seed * 0x9e3779b1) >>> 0
+  const next = (bound: number): number => {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0
+    return state % bound
+  }
+  return Array.from({ length: size }, (_, i) => {
+    const roll = next(10)
+    const wanted = roll < 1 ? 0 : roll < 7 ? 1 : roll < 9 ? 2 : 3
+    const parents = new Set<string>()
+    for (let tries = 0; tries < wanted * 3 && parents.size < Math.min(wanted, size - i - 1); tries++) {
+      if (size - i - 1 > 0) parents.add(`c${i + 1 + next(size - i - 1)}`)
+    }
+    return c(`c${i}`, ...parents)
+  })
+}
+
+describe('layoutGraph', () => {
+  it('keeps a linear history in one lane', () => {
+    const layout = layoutGraph([c('c', 'b'), c('b', 'a'), c('a')], noColors)
+    expect(layout.rows.map((row) => row.lane)).toEqual([0, 0, 0])
+    expect(layout.rows.map((row) => row.incoming)).toEqual([[], [], []])
+    expect(layout.rows.map((row) => row.outgoing)).toEqual([
+      [{ from: 0, to: 0, color: 0, parent: 'b' }],
+      [{ from: 0, to: 0, color: 0, parent: 'a' }],
+      [],
+    ])
+    expect(layout.laneCount).toBe(1)
+    expectWellFormed([c('c', 'b'), c('b', 'a'), c('a')], layout)
+  })
+
+  it('gives a merged feature branch lane 1 while main keeps lane 0', () => {
+    const layout = layoutGraph(fork, forkColors)
+    expect(layout.rows.map((row) => row.lane)).toEqual([0, 1, 1, 0, 0])
+    expect(layout.laneCount).toBe(2)
+    const [merge, tip] = layout.rows
+    expect(merge.outgoing).toEqual([
+      { from: 0, to: 0, color: 0, parent: 'A' },
+      { from: 0, to: 1, color: 1, parent: 'F2' },
+    ])
+    expect(merge.incoming).toEqual([])
+    // The feature line stays in its own lane until the fork point, where both lines meet.
+    expect(tip.outgoing).toEqual([{ from: 1, to: 1, color: 1, parent: 'F1' }])
+    expect(layout.rows[2]).toEqual({ sha: 'F1', lane: 1, incoming: [], outgoing: [{ from: 1, to: 1, color: 1, parent: 'B' }] })
+    expect(layout.rows[4]).toEqual({
+      sha: 'B',
+      lane: 0,
+      incoming: [1],
+      outgoing: [],
+    })
+    expect(layout.boundaries[4].map((lane) => [lane.sha, lane.color])).toEqual([
+      ['B', 0],
+      ['B', 1],
+    ])
+    expectWellFormed(fork, layout)
+  })
+
+  it('gives the merge row two outgoing edges even when only the tips have a preferred colour', () => {
+    const layout = layoutGraph(fork, { M: 3, F2: 7 })
+    expect(layout.rows[0].outgoing).toEqual([
+      { from: 0, to: 0, color: 3, parent: 'A' },
+      { from: 0, to: 1, color: 7, parent: 'F2' },
+    ])
+    // Colours flow down a branch from its tip.
+    expect(layout.rows.map((_, index) => nodeColor(layout, index))).toEqual([3, 7, 7, 3, 3])
+  })
+
+  it('lays out an octopus merge with one lane per extra parent', () => {
+    const history = [c('O', 'P', 'Q', 'R'), c('Q', 'Base'), c('R', 'Base'), c('P', 'Base'), c('Base')]
+    const layout = layoutGraph(history, { O: 0, Q: 4, R: 6 })
+    expect(layout.rows[0].outgoing).toEqual([
+      { from: 0, to: 0, color: 0, parent: 'P' },
+      { from: 0, to: 1, color: 4, parent: 'Q' },
+      { from: 0, to: 2, color: 6, parent: 'R' },
+    ])
+    expect(layout.rows.map((row) => row.lane)).toEqual([0, 1, 2, 0, 0])
+    expect(layout.laneCount).toBe(3)
+    // All three lines meet at the base commit, which sits in the first lane that leads to it.
+    expect(layout.rows[4].incoming).toEqual([1, 2])
+    expectWellFormed(history, layout)
+  })
+
+  it('runs two siblings in parallel until they share their parent', () => {
+    const history = [c('X', 'P'), c('Y', 'P'), c('P', 'Root'), c('Root')]
+    const layout = layoutGraph(history, noColors)
+    expect(layout.rows.map((row) => row.lane)).toEqual([0, 1, 0, 0])
+    expect(layout.rows[1].outgoing).toEqual([{ from: 1, to: 1, color: 1, parent: 'P' }])
+    expect(layout.rows[2].incoming).toEqual([1])
+    expect(layout.boundaries[2].map((lane) => lane.sha)).toEqual(['P', 'P'])
+    // The siblings are drawn in different colours, and so are their lines.
+    expect(nodeColor(layout, 0)).not.toBe(nodeColor(layout, 1))
+    expectWellFormed(history, layout)
+  })
+
+  it('places a root commit in the first lane and leaves it free', () => {
+    const layout = layoutGraph([c('A')], noColors)
+    expect(layout.rows).toEqual([{ sha: 'A', lane: 0, incoming: [], outgoing: [] }])
+    expect(layout.boundaries).toEqual([[], [{ sha: null, color: 0 }]])
+    expect(layout.laneCount).toBe(1)
+    expect(nodeColor(layout, 0)).toBe(0)
+    expectWellFormed([c('A')], layout)
+  })
+
+  it('stacks two unrelated roots in the same lane', () => {
+    const history = [c('A'), c('B')]
+    const layout = layoutGraph(history, noColors)
+    expect(layout.rows.map((row) => row.lane)).toEqual([0, 0])
+    expect(layout.rows.every((row) => row.outgoing.length === 0)).toBe(true)
+    expect(layout.boundaries).toHaveLength(3)
+    expect(layout.boundaries[2].every((lane) => lane.sha === null)).toBe(true)
+    expect(layout.laneCount).toBe(1)
+    expectWellFormed(history, layout)
+  })
+
+  it('appends a lane when a new tip has nowhere to go, and reuses freed lanes', () => {
+    // A second tip above an unbroken line: no lane is free, so one is appended.
+    const layout = layoutGraph([c('T2', 'R2'), c('T1', 'Base'), c('Base'), c('R2')], noColors)
+    expect(layout.rows.map((row) => row.lane)).toEqual([0, 1, 1, 0])
+    expect(layout.boundaries[2].map((lane) => lane.sha)).toEqual(['R2', 'Base'])
+    expect(layout.laneCount).toBe(2)
+
+    // Once the root frees lane 0, the next commit that needs a lane takes it.
+    const reused = layoutGraph([c('T', 'A'), c('A', 'Base'), c('Base'), c('Orphan', 'R2'), c('R2')], noColors)
+    expect(reused.rows.map((row) => row.lane)).toEqual([0, 0, 0, 0, 0])
+    expect(reused.laneCount).toBe(1)
+  })
+
+  it('prefers the colour the host gives a commit, then the colour of the lane that reaches it', () => {
+    const layout = layoutGraph(fork, { B: 9 })
+    expect(nodeColor(layout, 4)).toBe(9)
+    // Without a preference the fork point takes the colour of the first lane leading to it...
+    const plain = layoutGraph(fork, noColors)
+    expect(nodeColor(plain, 4)).toBe(0)
+    // ...which is main's line, not the feature line that also reaches it.
+    expect(plain.boundaries[4].map((lane) => lane.color)).toEqual([0, 1])
+  })
+
+  it('colours an extra parent by preference, otherwise with a colour no lane is using', () => {
+    const layout = layoutGraph([c('O', 'P', 'Q', 'R'), c('Q', 'Base'), c('R', 'Base'), c('P', 'Base'), c('Base')], noColors)
+    expect(layout.rows[0].outgoing.map((edge) => edge.color)).toEqual([0, 1, 2])
+    const preferred = layoutGraph([c('O', 'P', 'Q', 'R')], { O: 5, Q: 8 })
+    expect(preferred.rows[0].outgoing.map((edge) => edge.color)).toEqual([5, 8, 0])
+  })
+
+  it('keeps the colour of a lane that an extra parent joins', () => {
+    // X already leads to P when the merge looks for it, so the merge's edge joins X's line.
+    const history = [c('X', 'P'), c('M', 'A', 'P'), c('A', 'P'), c('P')]
+    const layout = layoutGraph(history, { M: 4, P: 9 })
+    expect(layout.rows[1].outgoing).toEqual([
+      { from: 1, to: 1, color: 4, parent: 'A' },
+      { from: 1, to: 0, color: 0, parent: 'P' },
+    ])
+    expect(layout.rows[3].incoming).toEqual([1])
+    expectWellFormed(history, layout)
+  })
+
+  it('records the lane state at every row boundary', () => {
+    const layout = layoutGraph(fork, forkColors)
+    expect(layout.boundaries).toHaveLength(layout.rows.length + 1)
+    expect(layout.boundaries.map((boundary) => boundary.map((lane) => lane.sha))).toEqual([
+      [],
+      ['A', 'F2'],
+      ['A', 'F1'],
+      ['A', 'B'],
+      ['B', 'B'],
+      [null, null],
+    ])
+    expect(layout.boundaries[0]).toEqual([])
+    expect(layout.boundaries.at(-1)?.every((lane) => lane.sha === null)).toBe(true)
+  })
+
+  it('finds every parent in the boundary below its row, at the lane its edge points to', () => {
+    const history = [c('M', 'A', 'F2'), c('F2', 'F1'), c('F1', 'B'), c('A', 'B'), c('O', 'B', 'Y', 'Z'), c('Z', 'B'), c('Y', 'B'), c('B')]
+    const layout = layoutGraph(history, noColors)
+    layout.rows.forEach((row, i) => {
+      for (const edge of row.outgoing) {
+        expect(layout.boundaries[i + 1][edge.to]).toEqual({ sha: edge.parent, color: edge.color })
+      }
+    })
+    expectWellFormed(history, layout)
+  })
+
+  it('is prefix-stable: appending commits leaves earlier rows and boundaries untouched', () => {
+    const full = layoutGraph(fork, forkColors)
+    const head = fork.slice(0, 3)
+    const partial = layoutGraph(head, forkColors)
+    expect(partial.rows).toEqual(full.rows.slice(0, 3))
+    expect(partial.boundaries).toEqual(full.boundaries.slice(0, 4))
+
+    // The cut must fall where lanes are still open, not only at a quiet point.
+    const long = randomHistory(8, 11)
+    const whole = layoutGraph(long, noColors)
+    for (let length = 1; length < long.length; length++) {
+      const prefix = layoutGraph(long.slice(0, length), noColors)
+      expect(prefix.rows).toEqual(whole.rows.slice(0, length))
+      expect(prefix.boundaries).toEqual(whole.boundaries.slice(0, length + 1))
+    }
+  })
+
+  it('is deterministic', () => {
+    const history = randomHistory(30, 7)
+    const first = layoutGraph(history, noColors)
+    expect(layoutGraph(history, noColors)).toEqual(first)
+    expect(layoutGraph([...history], noColors)).toEqual(first)
+  })
+
+  it('lays out an empty history', () => {
+    expect(layoutGraph([], noColors)).toEqual({ rows: [], boundaries: [[]], laneCount: 0 })
+  })
+
+  it('keeps every invariant on random histories', () => {
+    for (let seed = 1; seed <= 150; seed++) {
+      const history = randomHistory(1 + (seed % 24), seed)
+      expectWellFormed(history, layoutGraph(history, noColors))
+      expectWellFormed(
+        history,
+        layoutGraph(history, { c0: 3, [history[history.length - 1].sha]: 8 }),
+      )
+    }
+  })
+})
+
+describe('branch colours', () => {
+  it('hashes a name to a stable palette index', () => {
+    for (const name of ['main', 'feature/search', '日本語/ブランチ', 'a', '']) {
+      const color = colorIndexFor(name)
+      expect(Number.isInteger(color)).toBe(true)
+      expect(color).toBeGreaterThanOrEqual(0)
+      expect(color).toBeLessThan(BRANCH_PALETTE.length)
+      expect(colorIndexFor(name)).toBe(color)
+    }
+    const names = ['main', 'master', 'develop', 'release', 'hotfix', 'bugfix/login', 'feature/search', 'ui/polish']
+    expect(new Set(names.map(colorIndexFor)).size).toBeGreaterThanOrEqual(5)
+  })
+
+  it('gives each branch its own colour, moving later ones off collisions', () => {
+    const colors = assignBranchColors(['main', 'master', 'develop'])
+    expect(colors.main).toBe(colorIndexFor('main'))
+    expect(new Set(Object.values(colors)).size).toBe(3)
+    // `chore/deps` hashes to the colour `master` already took, so it gets the next free one.
+    expect(colorIndexFor('chore/deps')).toBe(colorIndexFor('master'))
+    const more = assignBranchColors(['master', 'chore/deps'])
+    expect(more.master).toBe(colorIndexFor('master'))
+    expect(more['chore/deps']).toBe((colorIndexFor('master') + 1) % BRANCH_PALETTE.length)
+    expect(BRANCH_PALETTE[more['chore/deps']]).toBeDefined()
+  })
+
+  it('ignores repeated names and stays stable across reloads', () => {
+    const names = ['main', 'feature/x', 'main', 'feature/x']
+    expect(assignBranchColors(names)).toEqual(assignBranchColors(names))
+    expect(Object.keys(assignBranchColors(names))).toEqual(['main', 'feature/x'])
+  })
+
+  it('wraps around the palette once every colour is taken', () => {
+    const names = Array.from({ length: 14 }, (_, i) => `branch-${i}`)
+    const colors = assignBranchColors(names)
+    const used = new Set(Object.values(colors))
+    expect(used.size).toBe(BRANCH_PALETTE.length)
+    expect(Math.max(...Object.values(colors))).toBeLessThan(BRANCH_PALETTE.length)
+    expect(colors).toEqual(assignBranchColors(names))
+  })
+})

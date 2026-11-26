@@ -1,0 +1,178 @@
+/* Preferences */
+
+.og-pref {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  background: var(--bg-panel);
+}
+
+.og-pref__nav {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  width: 200px;
+  padding: 12px 8px;
+  gap: 2px;
+  border-right: 1px solid var(--border);
+  overflow-y: auto;
+}
+
+.og-pref__navitem {
+  height: 28px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.og-pref__navitem:hover {
+  background: var(--bg-hover);
+}
+
+.og-pref__navitem--active {
+  background: var(--bg-selected);
+  color: var(--text-strong);
+  font-weight: 600;
+}
+
+.og-pref__content {
+  flex: 1;
+  min-width: 0;
+  overflow-y: auto;
+}
+
+.og-pref__page {
+  max-width: 720px;
+  padding: 24px 28px 40px;
+}
+
+.og-pref__page h1 {
+  margin: 0 0 4px;
+  font-size: 20px;
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.og-pref__page > p {
+  margin: 0 0 16px;
+  color: var(--text-muted);
+  line-height: 1.5;
+}
+
+.og-pref__group {
+  margin-top: 20px;
+}
+
+.og-pref__group h2 {
+  margin: 0 0 4px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border-soft);
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.og-pref__row {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  min-height: 44px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.og-pref__label {
+  flex: 1;
+  min-width: 0;
+}
+
+.og-pref__control {
+  flex: none;
+  display: flex;
+  align-items: center;
+  min-width: 220px;
+  justify-content: flex-end;
+}
+
+.og-pref__control .og-field,
+.og-pref__control .og-select,
+.og-pref__control .og-input {
+  width: 100%;
+  max-width: 320px;
+}
+
+.og-pref__inline {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.og-pref__toolbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 16px;
+}
+
+.og-pref__toolbar .og-field {
+  flex: 1;
+}
+
+.og-configtable {
+  width: 100%;
+  margin-top: 12px;
+  border-collapse: collapse;
+}
+
+.og-configtable th {
+  padding: 6px 8px;
+  text-align: left;
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.og-configtable td {
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--border-soft);
+  vertical-align: middle;
+}
+
+.og-configtable td:first-child {
+  width: 34%;
+  color: var(--accent);
+  white-space: nowrap;
+}
+
+.og-configtable td:nth-child(2) {
+  max-width: 0;
+  width: 46%;
+}
+
+.og-configtable__actions {
+  white-space: nowrap;
+  text-align: right;
+}
+
+/* GitHub: the code to enter in the browser while signing in. */
+.og-pref__mono {
+  font-family: var(--font-mono);
+}
+
+.og-pref__device-code {
+  font-family: var(--font-mono);
+  font-size: 22px;
+  letter-spacing: 0.12em;
+  user-select: all;
+}

@@ -1,0 +1,320 @@
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { colorIndexFor, layoutGraph, type Commit, type Sha } from '@opengit/core'
+import type { StoreApi } from 'zustand'
+import { GitCommitHorizontal, Search, X } from 'lucide-react'
+import { CommitGraph } from '@renderer/components/graph/CommitGraph'
+import { wipLane } from '@renderer/components/graph/graphDraw'
+import type { DragSource, DragTarget, RefBadge, WorktreeWipRow } from '@renderer/components/graph/graphTypes'
+import { useWorktreeWip } from '@renderer/state/worktreeWip'
+import { useApp } from '@renderer/state/appStore'
+import { useBranchColors } from '@renderer/state/branchColors'
+import { createBranch, handleDrop, pull, push } from '@renderer/state/actions'
+import { showAllRefs } from '@renderer/state/actions/refVisibility'
+import { covers, stashRef } from '@renderer/state/refVisibility'
+import { fetch } from '@renderer/state/actions/remote'
+import { localBranchMenu, openCommitMenu } from '@renderer/state/actions/menus'
+import { rebasingBranch, useRepo, useRepoStore, type RepoState } from '@renderer/state/repoStore'
+import { useUi, type MenuItem } from '@renderer/state/uiStore'
+import { useAuthorAvatars, useBranchPullRequests } from '@renderer/state/graphGitHub'
+import { forgeOf, isGitHub } from '@renderer/state/forge'
+import { openOnGitHub } from '@renderer/state/actions/github'
+import { EmptyState } from '@renderer/ui/Misc'
+import { IconButton } from '@renderer/ui/Button'
+import { countLabel, fullDateTime, relativeTime } from '@renderer/util/format'
+
+/** The current time, updated once a minute, so relative dates stay honest. */
+export function useNow(intervalMs = 60_000): number {
+  const [now, setNow] = useState(Date.now)
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), intervalMs)
+    return () => clearInterval(timer)
+  }, [intervalMs])
+  return now
+}
+
+const BADGE_ORDER = { local: 0, head: 1, remote: 2, tag: 3, stash: 4 }
+
+/** Commands for the repository, offered when the empty part of the graph is right-clicked. */
+function graphBackgroundMenu(store: StoreApi<RepoState>): MenuItem[] {
+  return [
+    { label: 'Fetch', onSelect: () => void fetch(store) },
+    { label: 'Pull', onSelect: () => void pull(store) },
+    { label: 'Push', onSelect: () => void push(store) },
+    { type: 'separator' },
+    { label: 'Create branch…', onSelect: () => void createBranch(store) },
+    { label: 'Search file contents…', onSelect: () => store.getState().openView({ kind: 'search', text: '', regex: false, caseSensitive: false, wholeWord: false }) },
+    ...(store.getState().refVisibility.hidden.length > 0 || store.getState().refVisibility.solo.length > 0
+      ? [{ label: 'Show all refs in the graph', onSelect: () => showAllRefs(store) }]
+      : []),
+    { type: 'separator' },
+    { label: 'Commit graph preferences…', onSelect: () => useApp.getState().showPreferences() },
+  ]
+}
+
+/** The commit graph with its search box. */
+export function GraphView() {
+  const store = useRepoStore()
+  const graphSettings = useApp((state) => state.settings.graph)
+  const commits = useRepo((state) => state.graphResults ?? state.commits)
+  const graphResults = useRepo((state) => state.graphResults)
+  const graphFilter = useRepo((state) => state.graphFilter)
+  const commitsExhausted = useRepo((state) => state.commitsExhausted)
+  const loadingCommits = useRepo((state) => state.loadingCommits)
+  const selected = useRepo((state) => state.selected)
+  const branches = useRepo((state) => state.branches)
+  const tags = useRepo((state) => state.tags)
+  const stashes = useRepo((state) => state.stashes)
+  const status = useRepo((state) => state.status)
+  const refs = useRepo((state) => state.refs)
+  const rebasing = useRepo(rebasingBranch)
+  const setGraphFilter = useRepo((state) => state.setGraphFilter)
+  const visibility = useRepo((state) => state.refVisibility)
+  const path = useRepo((state) => state.path)
+  // Which branches have an open pull request, asked for again as the current commit changes.
+  const pullRequests = useBranchPullRequests(path, status && status.head.type !== 'unborn' ? status.head.sha : '')
+  const colorOf = useBranchColors()
+  const searchRequests = useUi((state) => state.graphSearchRequests)
+  const searchBox = useRef<HTMLInputElement | null>(null)
+  const now = useNow()
+
+  // The heads whose colour should carry down through the graph.
+  const preferred = useMemo(() => {
+    const colors: Record<string, number> = {}
+    for (const branch of branches) {
+      // A remote branch takes the colour of the branch of the same name.
+      const name = branch.isLocal ? branch.name : branch.shortName
+      colors[branch.sha] ??= colorOf({ name, shortName: branch.shortName, isRemote: false })
+    }
+    return colors
+  }, [branches, colorOf])
+
+  // A stash entry is drawn as a single node on its base commit; the internal commits that hold
+  // its saved index and untracked files are hidden.
+  const { shown, topology } = useMemo(() => {
+    const stashShas = new Set(stashes.map((stash) => stash.sha))
+    const hidden = new Set<Sha>()
+    for (const commit of commits) {
+      if (stashShas.has(commit.sha)) for (const parent of commit.parents.slice(1)) hidden.add(parent)
+    }
+    const visible = commits.filter((commit) => !hidden.has(commit.sha))
+    return {
+      shown: visible,
+      topology: visible.map((commit) => (stashShas.has(commit.sha) ? { sha: commit.sha, parents: commit.parents.slice(0, 1) } : commit)),
+    }
+  }, [commits, stashes])
+
+  const layout = useMemo(() => layoutGraph(topology, preferred), [topology, preferred])
+
+  const refsBySha = useMemo(() => {
+    const map = new Map<Sha, RefBadge[]>()
+    const add = (sha: Sha, badge: RefBadge) => map.set(sha, [...(map.get(sha) ?? []), badge])
+    const head = status?.head
+    // A ref the graph leaves out has no label either; while something is soloed, only what is soloed has.
+    const soloing = visibility.solo.length > 0
+    const shown = (name: string) => (soloing ? covers(visibility.solo, name) : !covers(visibility.hidden, name))
+    // A local branch and a remote copy of it at the same commit share one label.
+    const localLabels = new Map<string, RefBadge>()
+    for (const branch of branches) {
+      const opened = pullRequests.get(branch.isLocal ? branch.name : branch.shortName)
+      const pullRequest = opened ? { number: opened.number, title: opened.title } : undefined
+      if (branch.isLocal && shown(`refs/heads/${branch.name}`)) {
+        const badge: RefBadge = { name: branch.name, color: colorOf(branch), kind: 'local', current: branch.isCurrent || branch.name === rebasing, pullRequest }
+        localLabels.set(`${branch.sha} ${branch.name}`, badge)
+        add(branch.sha, badge)
+      }
+    }
+    if (graphSettings.showRemoteBranches) {
+      for (const branch of branches) {
+        if (branch.isLocal || !shown(`refs/remotes/${branch.name}`)) continue
+        const local = localLabels.get(`${branch.sha} ${branch.shortName}`)
+        if (local) {
+          local.remotes = [...(local.remotes ?? []), branch.name]
+          continue
+        }
+        const opened = pullRequests.get(branch.shortName)
+        const pullRequest = opened ? { number: opened.number, title: opened.title } : undefined
+        add(branch.sha, { name: branch.name, color: colorOf(branch), kind: 'remote', pullRequest })
+      }
+    }
+    if (graphSettings.showTags) for (const tag of tags) if (shown(`refs/tags/${tag.name}`)) add(tag.sha, { name: tag.name, color: colorIndexFor(tag.name), kind: 'tag' })
+    if (graphSettings.showStashes) for (const stash of stashes) if (shown(stashRef(stash))) add(stash.sha, { name: `stash@{${stash.index}}`, color: 8, kind: 'stash' })
+    if (head?.type === 'detached') add(head.sha, { name: 'HEAD', color: 0, kind: 'head' })
+    // A remote's HEAD points at its default branch. It is a ref rather than a branch, so it comes from the ref list,
+    // and takes the colour of the branch it points at.
+    if (graphSettings.showHeadRefs && graphSettings.showRemoteBranches) {
+      for (const ref of refs) {
+        if (ref.type !== 'remote' || ref.remoteBranch !== 'HEAD') continue
+        const target = branches.find((branch) => branch.isRemote && branch.remote === ref.remote && branch.sha === ref.sha)
+        add(ref.sha, { name: ref.shortName, color: colorOf({ name: ref.shortName, shortName: target?.shortName ?? 'HEAD', isRemote: true }), kind: 'head' })
+      }
+    }
+    for (const [sha, badges] of map) {
+      map.set(sha, [...badges].sort((a, b) => BADGE_ORDER[a.kind] - BADGE_ORDER[b.kind]))
+    }
+    return map
+  }, [branches, tags, stashes, status, graphSettings, colorOf, refs, rebasing, visibility, pullRequests])
+
+  // Uncommitted changes get their own row at the top, joined by a dashed line to the current branch's tip.
+  const headSha = status && status.head.type !== 'unborn' ? status.head.sha : null
+  const headName = status && (status.head.type === 'branch' || status.head.type === 'unborn') ? status.head.name : ''
+  const wipSelected = useRepo((state) => state.panelOpen && state.inspected === null)
+  const wip = useMemo(() => {
+    if (!status || status.clean) return null
+    const headRow = headSha ? layout.rows.findIndex((row) => row.sha === headSha) : -1
+    const current = branches.find((branch) => branch.isLocal && (branch.isCurrent || branch.name === rebasing))
+    const changes = { modified: 0, added: 0, deleted: 0, conflicted: 0 }
+    for (const file of status.files) {
+      if (file.conflicted) changes.conflicted++
+      else if (file.kind === 'added' || file.kind === 'untracked' || file.kind === 'copied') changes.added++
+      else if (file.kind === 'deleted') changes.deleted++
+      else changes.modified++
+    }
+    return {
+      label: (rebasing ?? headName) || 'DETACHED',
+      color: current ? colorOf(current) : 0,
+      // Its dashed line runs down to HEAD, past any newer commits of other branches.
+      lane: wipLane(layout, headRow),
+      headRow,
+      selected: wipSelected,
+      changes,
+    }
+  }, [status, headSha, headName, layout, branches, colorOf, rebasing, wipSelected])
+
+  // The linked worktrees with changes or an agent at work, each a WIP row of its own.
+  const showWorktreeWip = useApp((state) => state.settings.agents?.showWorktreeWip ?? true)
+  const worktreeWip = useWorktreeWip(path, showWorktreeWip && !graphResults, `${headSha}:${status?.files.length ?? 0}`)
+  const worktreeRows = useMemo<WorktreeWipRow[]>(
+    () =>
+      worktreeWip.map(({ checkout, session }) => {
+        const label = checkout.branch ?? checkout.name
+        const row = layout.rows.find((item) => item.sha === checkout.sha)
+        return {
+          path: checkout.path,
+          label,
+          color: colorOf({ name: label, shortName: label, isRemote: false }),
+          lane: row?.lane ?? 0,
+          changed: checkout.changed,
+          status: session?.status,
+          waiting: session?.waiting,
+        }
+      }),
+    [worktreeWip, layout, colorOf],
+  )
+
+  useEffect(() => {
+    if (searchRequests > 0) searchBox.current?.focus()
+  }, [searchRequests])
+
+  // The graph draws each commit as its author's avatar, so they are wanted with or without the author column.
+  const avatars = useAuthorAvatars(path, shown, true)
+
+  /** Open a pull request: read in the app on GitHub, on the service's page elsewhere. */
+  const openPullRequest = (number: number): void => {
+    const pullRequest = [...pullRequests.values()].find((item) => item.number === number)
+    if (!pullRequest) return
+    void forgeOf(path).then((forge) => (isGitHub(forge) ? store.getState().openView({ kind: 'pullRequest', number }) : openOnGitHub(pullRequest.url)))
+  }
+
+  const formatDate = (commit: Commit) => {
+    const date = graphSettings.useAuthorDate ? commit.authorDate : commit.commitDate
+    return graphSettings.relativeDates ? relativeTime(date, now) : fullDateTime(date)
+  }
+
+  return (
+    <div className="og-graph">
+      <div className="og-graph__bar">
+        <Search className="og-graph__search-icon" aria-hidden />
+        <input
+          ref={searchBox}
+          className="og-input og-graph__search"
+          placeholder="Search commits…"
+          aria-label="Search commits"
+          value={graphFilter}
+          onChange={(event) => setGraphFilter(event.target.value)}
+        />
+        {graphFilter && (
+          <IconButton icon={X} label="Clear search" size="sm" className="og-graph__clear" onClick={() => setGraphFilter('')} />
+        )}
+        {!graphResults && (visibility.solo.length > 0 || visibility.hidden.length > 0) && (
+          <button type="button" className="og-chip" data-testid="graph-ref-filter" onClick={() => showAllRefs(store)}>
+            {visibility.solo.length > 0 ? 'Solo mode' : 'Some refs hidden'} · Show all
+          </button>
+        )}
+        {graphResults && (
+          <span className="og-graph__results" data-testid="search-summary">
+            {graphResults.length === 0 ? 'No matching commits' : countLabel(graphResults.length, 'matching commit')}
+          </span>
+        )}
+        {loadingCommits && <span className="og-graph__results">Loading…</span>}
+        {!graphResults && !commitsExhausted && !loadingCommits && <span className="og-graph__results og-faint">Scroll for more</span>}
+      </div>
+      <div
+        className="og-graph__canvas"
+        onClick={(event) => {
+          // The icon of a branch's pull request opens it.
+          const icon = (event.target as HTMLElement).closest<HTMLElement>('[data-pull-request]')
+          if (icon) openPullRequest(Number(icon.dataset.pullRequest))
+        }}
+      >
+        <CommitGraph
+          commits={shown}
+          layout={layout}
+          refsBySha={refsBySha}
+          wip={wip}
+          worktrees={worktreeRows}
+          // A worktree's row shows the terminal of the agent at work there.
+          onSelectWorktree={(worktreePath) => {
+            const session = worktreeWip.find((item) => item.checkout.path === worktreePath)?.session
+            session?.store.setState({ activeTerminal: session.terminalId, terminalOpen: true })
+          }}
+          selected={selected}
+          avatars={avatars}
+          showDate={graphSettings.showDate}
+          formatDate={formatDate}
+          onSelect={(shas, primary, event) => {
+            const state = store.getState()
+            const plainClick = event.source === 'pointer' && !event.shiftKey && !event.metaKey && !event.ctrlKey
+            // A plain click on the commit the panel already shows is a toggle: it closes the panel.
+            if (plainClick && state.panelOpen && state.inspected === primary && state.selected.length === 1) {
+              state.closePanel()
+              return
+            }
+            state.select(shas, primary)
+            // A plain click shows the commit in the right panel, and the arrow keys then move it
+            // along. Clicking with a modifier changes the selection, and once that holds several
+            // commits the panel shows the changes across them.
+            if (plainClick || shas.length > 1) state.inspect(primary)
+          }}
+          // The WIP row opens the working tree's changes and the commit box, and closes them again.
+          onSelectWip={() => {
+            const state = store.getState()
+            if (state.panelOpen && state.inspected === null) state.closePanel()
+            else state.inspect(null)
+          }}
+          onContext={(sha, event) => {
+            if (sha) {
+              void openCommitMenu(store, sha, event, selected.includes(sha) ? selected : [sha])
+              return
+            }
+            // Empty space: the commands that apply to the repository as a whole.
+            useUi.getState().openMenu({ items: graphBackgroundMenu(store), x: event.clientX, y: event.clientY })
+          }}
+          onContextBranch={(name, _sha, event) => {
+            const branch = store.getState().branches.find((item) => item.name === name)
+            if (!branch) return
+            const opened = pullRequests.get(branch.isLocal ? branch.name : branch.shortName)
+            const items: MenuItem[] = opened ? [{ label: `Open pull request #${opened.number}`, onSelect: () => openPullRequest(opened.number) }, { type: 'separator' }] : []
+            void localBranchMenu(store, branch).then((branchItems) => useUi.getState().openMenu({ items: [...items, ...branchItems], x: event.clientX, y: event.clientY }))
+          }}
+          onDrop={(source: DragSource, target: DragTarget) => void handleDrop(store, source, target)}
+          onLoadMore={() => void store.getState().loadMoreCommits()}
+          emptyState={
+            <EmptyState icon={GitCommitHorizontal} title={graphFilter ? `No commits match "${graphFilter.trim()}"` : 'No commits yet'}>
+              {!graphFilter && 'Stage files and make the first commit to start the history.'}
+            </EmptyState>
+          }
+        />
+      </div>
+    </div>
+  )
+}

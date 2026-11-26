@@ -1,0 +1,211 @@
+import path from 'node:path'
+import * as core from '@opengit/core/git'
+import type { GitProgress, ProgressCallback } from '@opengit/core'
+import type { CheckoutSummary } from '../shared/types'
+import type { GitApi } from '../shared/api'
+import type { RepoManager } from './repos'
+
+/** Largest image served through IPC as a data URL. */
+const MAX_IMAGE_BYTES = 32 * 1024 * 1024
+
+/** Sniff an image format from its leading bytes. */
+export function imageMimeType(bytes: Uint8Array): string | null {
+  const ascii = (offset: number, length: number): string =>
+    String.fromCharCode(...bytes.subarray(offset, offset + length))
+  if (bytes.length >= 8 && ascii(0, 8) === '\u0089PNG\r\n\u001a\n') return 'image/png'
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg'
+  if (bytes.length >= 6 && /^GIF8[79]a$/.test(ascii(0, 6))) return 'image/gif'
+  if (bytes.length >= 12 && ascii(0, 4) === 'RIFF' && ascii(8, 4) === 'WEBP') return 'image/webp'
+  if (bytes.length >= 2 && ascii(0, 2) === 'BM') return 'image/bmp'
+  if (bytes.length >= 6 && ascii(0, 4) === '\0\0\u0001\0') return 'image/x-icon'
+  if (bytes.length >= 12 && ascii(4, 8) === 'ftypavif') return 'image/avif'
+  const head = ascii(0, Math.min(bytes.length, 512)).trimStart()
+  if (head.startsWith('<svg') || (head.startsWith('<?xml') && head.includes('<svg'))) return 'image/svg+xml'
+  return null
+}
+
+export interface GitApiContext {
+  repos: RepoManager
+  /** Called with `--progress` output from fetch, pull, push and clone. */
+  onProgress: (repoPath: string, progress: GitProgress) => void
+}
+
+export function createGitApi(context: GitApiContext): GitApi {
+  const repo = (repoPath: string) => context.repos.get(repoPath)
+  /** Forward `--progress` output of a repository's network operations. */
+  const progress = (repoPath: string): ProgressCallback => (value) => context.onProgress(repoPath, value)
+
+  return {
+    status: async (p) => core.getStatus(await repo(p)),
+    refs: async (p) => core.getRefs(await repo(p)),
+    head: async (p) => core.getHead(await repo(p)),
+    branches: async (p) => core.listBranches(await repo(p)),
+    tags: async (p) => core.listTags(await repo(p)),
+    remotes: async (p) => core.listRemotes(await repo(p)),
+    stashes: async (p) => core.listStashes(await repo(p)),
+    submodules: async (p) => core.listSubmodules(await repo(p)),
+    worktrees: async (p) => core.listWorktrees(await repo(p)),
+    checkouts: async (p) => {
+      const main = await repo(p)
+      // What goes on in a checkout is only known by looking at it, so each is opened for itself.
+      const summarise = async (path: string, name: string, isMain: boolean, locked = false): Promise<CheckoutSummary> => {
+        const own = await core.openRepo(path)
+        if (!own) return { path, name, sha: '', isMain, locked, missing: true, changed: 0, ahead: 0, behind: 0 }
+        const status = await core.getStatus(own)
+        return {
+          path,
+          name,
+          branch: status.head.type === 'branch' || status.head.type === 'unborn' ? status.head.name : undefined,
+          sha: status.head.type === 'unborn' ? '' : status.head.sha,
+          isMain,
+          locked,
+          missing: false,
+          changed: status.files.length,
+          ahead: status.branch?.ahead ?? 0,
+          behind: status.branch?.behind ?? 0,
+        }
+      }
+      const linked = (await core.listWorktrees(main)).filter((worktree) => !worktree.isMain)
+      return [
+        await summarise(main.rootDir, path.basename(main.rootDir), true),
+        ...(await Promise.all(linked.map((worktree) => summarise(worktree.path, worktree.name, false, worktree.locked)))),
+      ]
+    },
+    log: async (p, options) => core.getLog(await repo(p), options),
+    commit: async (p, sha) => core.getCommit(await repo(p), sha),
+    revParse: async (p, rev) => core.revParse(await repo(p), rev),
+    revRange: async (p, range, options) => core.listRevRange(await repo(p), range, options),
+    isAncestor: async (p, ancestor, descendant) => core.isAncestor(await repo(p), ancestor, descendant),
+    mergeBase: async (p, a, b) => core.mergeBase(await repo(p), a, b),
+    searchCommits: async (p, query) => core.searchCommits(await repo(p), query),
+    listFiles: async (p) => core.listFiles(await repo(p)),
+    diffTools: async (p) => core.listDiffTools(p ? await repo(p) : undefined),
+    openDiffTool: async (p, request) => core.openDiffTool(await repo(p), request),
+    searchCode: async (p, options) => core.searchText(await repo(p), options),
+    operation: async (p) => core.getOperation(await repo(p)),
+
+    diffWorkingTree: async (p, kind, filter) => core.diffWorkingTree(await repo(p), kind, filter),
+    diffCommit: async (p, sha, options) => core.diffCommit(await repo(p), sha, options),
+    diffBetween: async (p, from, to, filter) => core.diffBetween(await repo(p), from, to, filter),
+    diffAgainstWorkingTree: async (p, rev, filter) => core.diffAgainstWorkingTree(await repo(p), rev, filter),
+    diffUntracked: async (p, path, options) => core.diffUntracked(await repo(p), path, options),
+    fileContent: async (p, rev, path, options) => core.getFileContent(await repo(p), rev, path, options),
+    imageDataUrl: async (p, blob) => {
+      const content = await core.readBlob(await repo(p), blob, { maxBytes: MAX_IMAGE_BYTES })
+      if (!content) return null
+      const mime = imageMimeType(content.bytes)
+      return mime ? `data:${mime};base64,${Buffer.from(content.bytes).toString('base64')}` : null
+    },
+    blame: async (p, path, options) => core.blame(await repo(p), path, options),
+    fileHistory: async (p, path, options) => core.getFileHistory(await repo(p), path, options),
+
+    stage: async (p, paths) => core.stage(await repo(p), paths),
+    stageAll: async (p, options) => core.stageAll(await repo(p), options),
+    unstage: async (p, paths) => core.unstage(await repo(p), paths),
+    unstageAll: async (p) => core.unstageAll(await repo(p)),
+    discard: async (p, paths) => core.discard(await repo(p), paths),
+    discardAll: async (p) => core.discardAll(await repo(p)),
+    ignoreTracked: async (p, file, scope) => core.trackedByIgnore(await repo(p), file, scope),
+    ignore: async (p, files, scope, options) => core.ignorePaths(await repo(p), files, scope, options),
+    applyPatch: async (p, patch, options) => core.applyPatch(await repo(p), patch, options),
+    commitChanges: async (p, options) => core.commit(await repo(p), options),
+    identity: async (p) => core.getIdentity(await repo(p)),
+
+    createBranch: async (p, name, options) => core.createBranch(await repo(p), name, options),
+    renameBranch: async (p, oldName, newName) => core.renameBranch(await repo(p), oldName, newName),
+    deleteBranch: async (p, name, options) => core.deleteBranch(await repo(p), name, options),
+    checkout: async (p, options) => core.checkout(await repo(p), options),
+    setUpstream: async (p, branch, upstream) => core.setUpstream(await repo(p), branch, upstream),
+    moveBranch: async (p, name, target, mode) => core.moveBranch(await repo(p), name, target, mode),
+    canFastForward: async (p, branch, to) => core.canFastForward(await repo(p), branch, to),
+    fastForward: async (p, branch, to) => core.fastForward(await repo(p), branch, to),
+    defaultBranch: async (p, remote) => core.getDefaultBranch(await repo(p), remote),
+
+    merge: async (p, options) => core.merge(await repo(p), options),
+    previewMerge: async (p, ref) => core.previewMerge(await repo(p), ref),
+    interactiveRebase: async (p, options) => core.interactiveRebase(await repo(p), options),
+    cherryPick: async (p, shas, options) => core.cherryPick(await repo(p), shas, options),
+    revert: async (p, shas, options) => core.revert(await repo(p), shas, options),
+    reset: async (p, target, mode) => core.reset(await repo(p), target, mode),
+    abortOperation: async (p) => core.abortOperation(await repo(p)),
+    continueOperation: async (p) => core.continueOperation(await repo(p)),
+    skipCommit: async (p) => core.skipCommit(await repo(p)),
+
+    fetch: async (p, options) => core.fetch(await repo(p), { ...options, onProgress: progress(p) }),
+    pull: async (p, options) => core.pull(await repo(p), { ...options, onProgress: progress(p) }),
+    push: async (p, options) => core.push(await repo(p), { ...options, onProgress: progress(p) }),
+    addRemote: async (p, name, url) => core.addRemote(await repo(p), name, url),
+    removeRemote: async (p, name) => core.removeRemote(await repo(p), name),
+    setRemoteUrl: async (p, name, url, kind) => core.setRemoteUrl(await repo(p), name, url, kind),
+
+    stashPush: async (p, options) => core.stashPush(await repo(p), options),
+    stashApply: async (p, index, options) => core.stashApply(await repo(p), index, options),
+    stashPop: async (p, index, options) => core.stashPop(await repo(p), index, options),
+    stashDrop: async (p, index) => core.stashDrop(await repo(p), index),
+    stashShow: async (p, index) => core.stashShow(await repo(p), index),
+
+    createTag: async (p, options) => core.createTag(await repo(p), options),
+    deleteTag: async (p, name, options) => {
+      const handle = await repo(p)
+      if (options?.remote) await core.deleteRemoteTag(handle, name, options.remote, progress(p))
+      await core.deleteTag(handle, name)
+    },
+    pushTags: async (p, names, options) => core.pushTags(await repo(p), names, { ...options, onProgress: progress(p) }),
+    addWorktree: async (p, options) => core.addWorktree(await repo(p), options),
+    removeWorktree: async (p, path, options) => core.removeWorktree(await repo(p), path, options),
+    pruneWorktrees: async (p) => core.pruneWorktrees(await repo(p)),
+    setWorktreeLocked: async (p, path, locked) => core.setWorktreeLocked(await repo(p), path, locked),
+
+    getConfig: async (p, key) => core.getConfig(await repo(p), key),
+    setConfig: async (p, key, value, options) => core.setConfig(await repo(p), key, value, options),
+    listConfig: async (p, options) => core.listConfig(await repo(p), options),
+
+    mergeStages: async (p, path) => core.getMergeStages(await repo(p), path),
+    resolveConflict: async (p, path, content) => core.resolveConflict(await repo(p), path, content),
+    takeConflictSide: async (p, path, side) => core.takeConflictSide(await repo(p), path, side),
+
+    listHooks: async (p) => core.listHooks(await repo(p)),
+    setHookEnabled: async (p, name, enabled) => core.setHookEnabled(await repo(p), name, enabled),
+    saveHook: async (p, name, content) => core.saveHook(await repo(p), name, content),
+
+    lfsInstalled: () => core.isLfsInstalled(),
+    isLfsRepo: async (p) => core.isLfsRepo(await repo(p)),
+    installLfs: async (p) => core.installLfs(await repo(p)),
+    lfsFetch: async (p) => core.lfsFetch(await repo(p)),
+    lfsPull: async (p) => core.lfsPull(await repo(p)),
+    lfsPush: async (p) => core.lfsPush(await repo(p)),
+
+    signingConfig: async (p) => core.signingConfig(await repo(p)),
+    setSigningConfig: async (p, patch) => core.setSigningConfig(await repo(p), patch),
+    secretKeys: async (p) => core.listSecretKeys(await repo(p)),
+    generateSecretKey: async (p, who) => core.generateSecretKey(await repo(p), who),
+    exportPublicKey: async (p, keyId) => core.exportPublicKey(await repo(p), keyId),
+    commitSignature: async (p, sha) => core.commitSignature(await repo(p), sha),
+
+    gitflowConfig: async (p) => core.gitflowConfig(await repo(p)),
+    initGitflow: async (p, config) => core.initGitflow(await repo(p), config),
+    startGitflowBranch: async (p, kind, name) => {
+      const config = await core.gitflowConfig(await repo(p))
+      if (!config) throw new Error('Gitflow is not initialised in this repository.')
+      return core.startGitflowBranch(await repo(p), config, kind, name)
+    },
+    finishGitflowBranch: async (p, branch, options) => {
+      const config = await core.gitflowConfig(await repo(p))
+      if (!config) throw new Error('Gitflow is not initialised in this repository.')
+      return core.finishGitflowBranch(await repo(p), config, branch, options)
+    },
+
+    snapshot: async (p) => core.snapshotRefs(await repo(p)),
+    restoreRefs: async (p, snapshot, options) => core.restoreRefs(await repo(p), snapshot, options),
+    backupWorktree: async (p) => core.createWorktreeBackup(await repo(p)),
+    restoreWorktree: async (p, sha) => core.applyWorktreeBackup(await repo(p), sha),
+    indexTree: async (p) => core.writeIndexTree(await repo(p)),
+    restoreIndex: async (p, tree) => core.readTreeIntoIndex(await repo(p), tree),
+    submoduleUpdate: async (p, submodulePath) => core.updateSubmodule(await repo(p), submodulePath, progress(p)),
+    addSubmodule: async (p, url, submodulePath) => core.addSubmodule(await repo(p), url, submodulePath, progress(p)),
+    storeStash: async (p, sha, message) => core.storeStash(await repo(p), sha, message),
+
+    sshKeys: () => core.listSshKeys(),
+    generateSshKey: (options) => core.generateSshKey(options),
+  }
+}

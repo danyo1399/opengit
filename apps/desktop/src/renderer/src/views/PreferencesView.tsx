@@ -1,0 +1,1330 @@
+import { useEffect, useState, type ReactNode } from 'react'
+import { RefreshCw } from 'lucide-react'
+import type { AgentInfo, AppInfo, AiProvider, EditorInfo, GitHubAccount, GitHubAccounts, GitHubDeviceSignIn, TerminalInfo } from '@shared/types'
+import { DEFAULT_PROFILE, profileIdentity } from '@shared/profiles'
+import { DEFAULT_GITFLOW, type DiffToolInfo, type GitflowConfig, type HookInfo, type SigningConfig, type SigningKey, type SshKey } from '@opengit/core'
+import { api, errorMessage } from '@renderer/api/client'
+import { useApp, type Tab } from '@renderer/state/appStore'
+import { toast } from '@renderer/state/uiStore'
+import { Button, IconButton } from '@renderer/ui/Button'
+import { Select, TextArea, TextField, Toggle } from '@renderer/ui/Field'
+import { EmptyState, SegmentedControl } from '@renderer/ui/Misc'
+import { prompt } from '@renderer/ui/prompt'
+import { confirm } from '@renderer/ui/confirm'
+import { baseName } from '@renderer/util/format'
+import { cx } from '@renderer/util/cx'
+import { copyText } from '@renderer/state/actions/repository'
+import { refNameError } from '@renderer/util/refs'
+import { platform } from '@renderer/util/platform'
+import { editProfile, newProfile, removeProfile, switchProfile } from '@renderer/state/actions/profiles'
+import { AgentPluginList, PLUGINS_HINT } from '@renderer/panels/AgentPlugins'
+import '../styles/preferences.css'
+
+type SectionId = 'general' | 'profiles' | 'graph' | 'diffs' | 'git' | 'tools' | 'config' | 'hooks' | 'lfs' | 'gitflow' | 'signing' | 'github' | 'ssh' | 'ai' | 'agents' | 'workspaces' | 'about'
+
+/** Sections marked `repo` act on the most recently opened repository. */
+const NAV: { id: SectionId; label: string; repo?: boolean }[] = [
+  { id: 'general', label: 'General' },
+  { id: 'profiles', label: 'Profiles' },
+  { id: 'graph', label: 'Commit graph' },
+  { id: 'diffs', label: 'Diffs' },
+  { id: 'git', label: 'Git' },
+  { id: 'tools', label: 'Terminal and editor' },
+  { id: 'config', label: 'Git configuration', repo: true },
+  { id: 'hooks', label: 'Git hooks', repo: true },
+  { id: 'lfs', label: 'Git LFS', repo: true },
+  { id: 'gitflow', label: 'Gitflow', repo: true },
+  { id: 'signing', label: 'Commit signing', repo: true },
+  { id: 'github', label: 'GitHub' },
+  { id: 'ssh', label: 'SSH' },
+  { id: 'ai', label: 'AI' },
+  { id: 'agents', label: 'Agents' },
+  { id: 'workspaces', label: 'Workspaces' },
+  { id: 'about', label: 'About' },
+]
+
+function Page({ title, children }: { title: string; children: ReactNode }) {
+  return (
+    <div className="og-pref__page" data-testid={`preferences-${title.toLowerCase().replace(/\s+/g, '-')}`}>
+      <h1>{title}</h1>
+      {children}
+    </div>
+  )
+}
+
+function Group({ title, children }: { title?: string; children: ReactNode }) {
+  return (
+    <section className="og-pref__group">
+      {title && <h2>{title}</h2>}
+      {children}
+    </section>
+  )
+}
+
+function Row({ label, hint, children }: { label: ReactNode; hint?: string; children: ReactNode }) {
+  return (
+    <div className="og-pref__row">
+      <div className="og-pref__label">
+        <div>{label}</div>
+        {hint && <div className="og-hint">{hint}</div>}
+      </div>
+      <div className="og-pref__control">{children}</div>
+    </div>
+  )
+}
+
+function SwitchRow({ label, hint, value, onChange }: { label: string; hint?: string; value: boolean; onChange: (value: boolean) => void }) {
+  return (
+    <Row label={label} hint={hint}>
+      <Toggle checked={value} onChange={onChange} label={label} />
+    </Row>
+  )
+}
+
+/** Theme, text size, startup and confirmations. */
+function GeneralSection() {
+  const settings = useApp((state) => state.settings)
+  const update = useApp((state) => state.updateSettings)
+  return (
+    <Page title="General">
+      <Row label="Theme" hint="Applies to the whole interface.">
+        <SegmentedControl
+          label="Theme"
+          value={settings.theme}
+          onChange={(theme) => void update({ theme })}
+          options={[
+            { value: 'dark', label: 'Dark' },
+            { value: 'light', label: 'Light' },
+          ]}
+        />
+      </Row>
+      <Row label="Text size" hint="Size of the monospaced text in diffs and file views.">
+        <SegmentedControl
+          label="Text size"
+          value={settings.uiScale}
+          onChange={(uiScale) => void update({ uiScale })}
+          options={[
+            { value: 'sm', label: 'Small' },
+            { value: 'md', label: 'Medium' },
+            { value: 'lg', label: 'Large' },
+          ]}
+        />
+      </Row>
+      <Group title="Startup">
+        <SwitchRow label="Start in the Launchpad" hint="When no repository is open at launch." value={settings.startInLaunchpad} onChange={(startInLaunchpad) => void update({ startInLaunchpad })} />
+        <SwitchRow label="Reopen the repositories from last time" value={settings.reopenLastTabs} onChange={(reopenLastTabs) => void update({ reopenLastTabs })} />
+      </Group>
+      <Group title="Confirmations">
+        <SwitchRow label="Ask before discarding changes" hint="Unstaged changes cannot be recovered once discarded." value={settings.confirmDiscardAll} onChange={(confirmDiscardAll) => void update({ confirmDiscardAll })} />
+        <SwitchRow label="Ask before force pushing" hint="A force push discards commits on the remote branch." value={settings.confirmForcePush} onChange={(confirmForcePush) => void update({ confirmForcePush })} />
+        <SwitchRow
+          label="Extended activity log"
+          hint="Record every git call the app makes in the activity log, not only the operations it starts. Useful when something goes wrong."
+          value={settings.extendedActivityLog}
+          onChange={(extendedActivityLog) => void update({ extendedActivityLog })}
+        />
+      </Group>
+    </Page>
+  )
+}
+
+function GraphSection() {
+  const graph = useApp((state) => state.settings.graph)
+  const update = useApp((state) => state.updateSettings)
+  const set = (patch: Partial<typeof graph>) => void update({ graph: patch })
+  return (
+    <Page title="Commit graph">
+      <Group title="Labels">
+        <SwitchRow label="Show remote branches" value={graph.showRemoteBranches} onChange={(showRemoteBranches) => set({ showRemoteBranches })} />
+        <SwitchRow label="Show tags" value={graph.showTags} onChange={(showTags) => set({ showTags })} />
+        <SwitchRow label="Show stashes" value={graph.showStashes} onChange={(showStashes) => set({ showStashes })} />
+        <SwitchRow label="Show HEAD refs" hint="Labels such as origin/HEAD." value={graph.showHeadRefs} onChange={(showHeadRefs) => set({ showHeadRefs })} />
+      </Group>
+      <Group title="Columns">
+        <SwitchRow label="Show date" value={graph.showDate} onChange={(showDate) => set({ showDate })} />
+        <SwitchRow label="Use the author date" hint="Otherwise the date the commit was last rewritten is shown." value={graph.useAuthorDate} onChange={(useAuthorDate) => set({ useAuthorDate })} />
+        <SwitchRow label="Show relative dates" hint='"2 hours ago" instead of the full date.' value={graph.relativeDates} onChange={(relativeDates) => set({ relativeDates })} />
+      </Group>
+      <Group title="History">
+        <Row label="Commits loaded at a time" hint="More history loads as you scroll down.">
+          <Select
+            aria-label="Commits loaded at a time"
+            value={String(graph.pageSize)}
+            onChange={(event) => set({ pageSize: Number(event.target.value) })}
+            options={[200, 500, 1000, 2000, 5000].map((size) => ({ value: String(size), label: `${size} commits` }))}
+          />
+        </Row>
+      </Group>
+    </Page>
+  )
+}
+
+function DiffsSection() {
+  const settings = useApp((state) => state.settings)
+  const update = useApp((state) => state.updateSettings)
+  return (
+    <Page title="Diffs">
+      <Row label="Default layout" hint="Each diff view can switch between them.">
+        <SegmentedControl
+          label="Default layout"
+          value={settings.diffLayout}
+          onChange={(diffLayout) => void update({ diffLayout })}
+          options={[
+            { value: 'hunk', label: 'Hunk' },
+            { value: 'inline', label: 'Inline' },
+            { value: 'split', label: 'Split' },
+          ]}
+        />
+      </Row>
+      <SwitchRow label="Highlight changed words" hint="Marks the words that differ within a changed line." value={settings.wordDiff} onChange={(wordDiff) => void update({ wordDiff })} />
+      <SwitchRow label="Ignore whitespace changes" value={settings.ignoreWhitespace} onChange={(ignoreWhitespace) => void update({ ignoreWhitespace })} />
+      <SwitchRow label="Wrap long lines" hint="Break long lines to fit the width of the diff." value={settings.diffWordWrap} onChange={(diffWordWrap) => void update({ diffWordWrap })} />
+      <Row label="Context lines" hint="Unchanged lines shown around each change in the hunk view.">
+        <Select
+          aria-label="Context lines"
+          value={String(settings.contextLines)}
+          onChange={(event) => void update({ contextLines: Number(event.target.value) })}
+          options={[3, 5, 10, 25, 50].map((lines) => ({ value: String(lines), label: `${lines} lines` }))}
+        />
+      </Row>
+    </Page>
+  )
+}
+
+function GitSection() {
+  const settings = useApp((state) => state.settings)
+  const info = useApp((state) => state.info)
+  const update = useApp((state) => state.updateSettings)
+  const [gitPath, setGitPath] = useState(settings.gitPath)
+  useEffect(() => setGitPath(settings.gitPath), [settings.gitPath])
+  return (
+    <Page title="Git">
+      <Row label="Pull strategy" hint="How a pull integrates the upstream branch by default.">
+        <SegmentedControl
+          label="Pull strategy"
+          value={settings.defaultPull}
+          onChange={(defaultPull) => void update({ defaultPull })}
+          options={[
+            { value: 'merge', label: 'Merge' },
+            { value: 'rebase', label: 'Rebase' },
+          ]}
+        />
+      </Row>
+      <SwitchRow
+        label="Fetch automatically"
+        hint="Keeps remote branches up to date while a repository is open."
+        value={settings.autoFetch}
+        onChange={(autoFetch) => void update({ autoFetch })}
+      />
+      <Row label="Fetch every" hint="How often the automatic fetch runs.">
+        <Select
+          aria-label="Fetch interval"
+          value={String(settings.autoFetchInterval)}
+          onChange={(event) => void update({ autoFetchInterval: Number(event.target.value) })}
+          options={[5, 15, 30, 60, 180].map((minutes) => ({ value: String(minutes), label: minutes < 60 ? `${minutes} minutes` : `${minutes / 60} hour${minutes > 60 ? 's' : ''}` }))}
+        />
+      </Row>
+      <SwitchRow label="Prune on fetch" hint="Deletes remote-tracking branches that no longer exist on the remote." value={settings.pruneOnFetch} onChange={(pruneOnFetch) => void update({ pruneOnFetch })} />
+      <Row label="Git executable" hint={info ? `Currently using ${info.git} at ${info.gitPath}` : undefined}>
+        <TextField
+          mono
+          aria-label="Git executable"
+          placeholder="Leave empty to use the git on PATH"
+          value={gitPath}
+          onChange={(event) => setGitPath(event.target.value)}
+          onBlur={() => void update({ gitPath: gitPath.trim() })}
+        />
+      </Row>
+    </Page>
+  )
+}
+
+function ToolsSection({ repoPath }: { repoPath?: string }) {
+  const settings = useApp((state) => state.settings)
+  const update = useApp((state) => state.updateSettings)
+  const [terminals, setTerminals] = useState<TerminalInfo[]>([])
+  const [editors, setEditors] = useState<EditorInfo[]>([])
+  const [diffTools, setDiffTools] = useState<DiffToolInfo[]>([])
+  // A tool set up in a repository's own config is listed when that repository is open.
+  useEffect(() => {
+    void api.app.listTerminals().then(setTerminals)
+    void api.app.listEditors().then(setEditors)
+  }, [])
+  useEffect(() => {
+    void api.git.diffTools(repoPath).then(setDiffTools)
+  }, [repoPath])
+  // A tool chosen before stays listed, even where git does not know it.
+  const toolOptions = [
+    { value: '', label: 'The one git’s config names (diff.tool, merge.tool)' },
+    ...diffTools.map((tool) => ({ value: tool.id, label: tool.available ? tool.name : `${tool.name} (not installed)`, disabled: !tool.available })),
+    ...(settings.diffTool && !diffTools.some((tool) => tool.id === settings.diffTool) ? [{ value: settings.diffTool, label: settings.diffTool }] : []),
+  ]
+  return (
+    <Page title="Terminal and editor">
+      <SwitchRow
+        label="Use the built-in terminal"
+        hint="The Terminal button, the View menu and the terminal shortcut show a terminal inside opengit. Turn this off to open the application below instead."
+        value={settings.terminalInApp}
+        onChange={(terminalInApp) => void update({ terminalInApp })}
+      />
+      <Row label="External terminal" hint={settings.terminalInApp ? 'Opened from the Terminal button’s menu, and by “Open in an external terminal”.' : 'Opened by the Terminal button, the View menu and the terminal shortcut.'}>
+        <Select
+          aria-label="Terminal"
+          value={settings.terminal}
+          onChange={(event) => void update({ terminal: event.target.value })}
+          options={terminals.map((terminal) => ({ value: terminal.id, label: terminal.available ? terminal.name : `${terminal.name} (not installed)`, disabled: !terminal.available }))}
+        />
+      </Row>
+      <Row label="Editor" hint="Used by “Open in editor” on files.">
+        <Select
+          aria-label="Editor"
+          value={settings.editor}
+          onChange={(event) => void update({ editor: event.target.value })}
+          options={editors.map((editor) => ({ value: editor.id, label: editor.available ? editor.name : `${editor.name} (not installed)`, disabled: !editor.available }))}
+        />
+      </Row>
+      <Row label="Diff and merge tool" hint={`Opened by ${platform() === 'darwin' ? '⌘' : 'Ctrl+'}D on the file on show: its changes in the diff tool, or a file in conflict in the merge tool. git starts it, as \`git difftool\` and \`git mergetool\` would.`}>
+        <Select aria-label="Diff tool" value={settings.diffTool} onChange={(event) => void update({ diffTool: event.target.value })} options={toolOptions} />
+      </Row>
+    </Page>
+  )
+}
+
+/** View and edit global or repository-level git configuration. */
+function ConfigSection({ repoPath }: { repoPath: string }) {
+  const [scope, setScope] = useState<'global' | 'local'>('local')
+  const [entries, setEntries] = useState<{ key: string; value: string; file?: string }[] | null>(null)
+  const [error, setError] = useState('')
+  const [filter, setFilter] = useState('')
+
+  const load = async () => {
+    setEntries(null)
+    setError('')
+    try {
+      setEntries(await api.git.listConfig(repoPath, { scope }))
+    } catch (cause) {
+      setError(errorMessage(cause))
+    }
+  }
+  useEffect(() => void load(), [repoPath, scope])
+
+  const save = async (key: string, value: string | null) => {
+    try {
+      await api.git.setConfig(repoPath, key, value, { scope })
+      await load()
+    } catch (cause) {
+      toast('error', 'Could not save the setting', errorMessage(cause))
+    }
+  }
+
+  const add = async () => {
+    const result = await prompt<{ key: string; value: string }>({
+      title: `Add a ${scope} setting`,
+      fields: [
+        { name: 'key', type: 'text', label: 'Key', autoFocus: true, placeholder: 'user.name or core.autocrlf', validate: (value) => (!/^[a-z0-9-]+\.[a-zA-Z0-9-]+$/.test(value.trim()) ? 'Use the section.name form, e.g. user.name.' : undefined) },
+        { name: 'value', type: 'text', label: 'Value' },
+      ],
+      submitLabel: 'Add',
+      onSubmit: (values) => ({ key: String(values.key).trim(), value: String(values.value) }),
+    })
+    if (result) await save(result.key, result.value)
+  }
+
+  const edit = async (key: string, value: string) => {
+    const result = await prompt<string>({
+      title: `Change ${key}`,
+      fields: [{ name: 'value', type: 'text', label: 'Value', value, autoFocus: true, selectOnFocus: true, mono: true }],
+      submitLabel: 'Save',
+      onSubmit: (values) => String(values.value),
+    })
+    if (result !== null) await save(key, result)
+  }
+
+  const remove = async (key: string) => {
+    if (await confirm({ title: `Remove ${key}?`, confirmLabel: 'Remove', danger: true })) await save(key, null)
+  }
+
+  const visible = (entries ?? []).filter((entry) => !filter || entry.key.toLowerCase().includes(filter.toLowerCase()))
+  return (
+    <Page title="Git configuration">
+      <Row label="Configuration file">
+        <SegmentedControl
+          label="Configuration file"
+          value={scope}
+          onChange={setScope}
+          options={[
+            { value: 'local', label: 'This repository' },
+            { value: 'global', label: 'Global' },
+          ]}
+        />
+      </Row>
+      <div className="og-pref__toolbar">
+        <TextField aria-label="Filter settings" placeholder="Filter settings…" value={filter} onChange={(event) => setFilter(event.target.value)} />
+        <Button onClick={() => void add()}>Add setting…</Button>
+      </div>
+      {error && <div className="og-error-text">{error}</div>}
+      {!error && !entries && <EmptyState title="Loading…" />}
+      {entries && visible.length === 0 && <EmptyState title="No settings" />}
+      {visible.length > 0 && (
+        <table className="og-configtable" data-testid="config-table">
+          <thead>
+            <tr>
+              <th>Key</th>
+              <th>Value</th>
+              <th />
+            </tr>
+          </thead>
+          <tbody className="selectable">
+            {visible.map((entry) => (
+              <tr key={`${entry.file}:${entry.key}:${entry.value}`}>
+                <td className="mono">{entry.key}</td>
+                <td className="mono og-truncate" data-tip={entry.value}>
+                  {entry.value}
+                </td>
+                <td className="og-configtable__actions">
+                  <Button size="sm" variant="ghost" onClick={() => void edit(entry.key, entry.value)}>
+                    Edit
+                  </Button>
+                  <Button size="sm" variant="ghost" onClick={() => void remove(entry.key)}>
+                    Remove
+                  </Button>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </Page>
+  )
+}
+
+function HooksSection({ repoPath }: { repoPath: string }) {
+  const [hooks, setHooks] = useState<HookInfo[] | null>(null)
+  const [error, setError] = useState('')
+  const load = async () => {
+    try {
+      setHooks(await api.git.listHooks(repoPath))
+    } catch (cause) {
+      setError(errorMessage(cause))
+    }
+  }
+  useEffect(() => void load(), [repoPath])
+
+  const toggle = async (hook: HookInfo, enabled: boolean) => {
+    try {
+      await api.git.setHookEnabled(repoPath, hook.name, enabled)
+      await load()
+    } catch (cause) {
+      toast('error', 'Could not change the hook', errorMessage(cause))
+    }
+  }
+
+  const edit = async (hook: HookInfo) => {
+    const content = await prompt<string>({
+      title: `${hook.name} hook`,
+      description: 'A shell script that git runs at this point. It must start with a shebang, e.g. #!/bin/sh.',
+      width: 'lg',
+      fields: [{ name: 'content', type: 'textarea', label: 'Script', value: hook.content, mono: true, rows: 14 }],
+      submitLabel: 'Save',
+      onSubmit: (values) => String(values.content),
+    })
+    if (content === null) return
+    try {
+      await api.git.saveHook(repoPath, hook.name, content)
+      await load()
+    } catch (cause) {
+      toast('error', 'Could not save the hook', errorMessage(cause))
+    }
+  }
+
+  const create = async () => {
+    const result = await prompt<{ name: string; content: string }>({
+      title: 'Add a hook',
+      fields: [
+        { name: 'name', type: 'select', label: 'Hook', value: 'pre-commit', options: ['pre-commit', 'commit-msg', 'prepare-commit-msg', 'pre-push', 'post-checkout', 'post-merge', 'post-rewrite'].map((name) => ({ value: name, label: name })) },
+        { name: 'content', type: 'textarea', label: 'Script', value: '#!/bin/sh\n', mono: true, rows: 10 },
+      ],
+      submitLabel: 'Add hook',
+      onSubmit: (values) => ({ name: String(values.name), content: String(values.content) }),
+    })
+    if (!result) return
+    try {
+      await api.git.saveHook(repoPath, result.name, result.content)
+      await load()
+    } catch (cause) {
+      toast('error', 'Could not add the hook', errorMessage(cause))
+    }
+  }
+
+  return (
+    <Page title="Git hooks">
+      <p className="og-muted">Hooks are scripts git runs before or after actions such as committing and pushing. opengit runs them exactly like git on the command line does.</p>
+      {error && <div className="og-error-text">{error}</div>}
+      {!error && !hooks && <EmptyState title="Loading…" />}
+      {hooks && hooks.length === 0 && <EmptyState title="No hooks in this repository" />}
+      {hooks &&
+        hooks.map((hook) => (
+          <Row key={hook.name} label={hook.name} hint={hook.path}>
+            <div className="og-pref__inline">
+              <Button size="sm" onClick={() => void edit(hook)}>
+                Edit
+              </Button>
+              <Toggle checked={hook.enabled} onChange={(enabled) => void toggle(hook, enabled)} label={`${hook.name} hook enabled`} />
+            </div>
+          </Row>
+        ))}
+      <div className="og-pref__toolbar">
+        <Button onClick={() => void create()}>Add hook…</Button>
+      </div>
+    </Page>
+  )
+}
+
+function LfsSection({ repoPath }: { repoPath: string }) {
+  const [state, setState] = useState<{ installed: boolean; usesLfs: boolean } | null>(null)
+  const load = async () => {
+    const [installed, usesLfs] = await Promise.all([api.git.lfsInstalled(), api.git.isLfsRepo(repoPath)])
+    setState({ installed, usesLfs })
+  }
+  useEffect(() => void load(), [repoPath])
+  if (!state) return null
+  // Look again afterwards: installing is what makes the repository use LFS.
+  const run = (label: string, action: () => Promise<void>) => () =>
+    void action()
+      .then(load)
+      .catch((cause: unknown) => toast('error', `${label} failed`, errorMessage(cause)))
+  return (
+    <Page title="Git LFS">
+      <Row label="Git LFS" hint={state.installed ? 'Installed on this computer.' : 'Not installed. Install it from git-lfs.github.com to use large file storage.'}>
+        <span className={cx('og-badge', state.installed ? 'og-badge--ok' : 'og-badge--danger')}>{state.installed ? 'Installed' : 'Not installed'}</span>
+      </Row>
+      <Row label="This repository" hint={state.usesLfs ? 'Tracks large files with LFS.' : 'Does not use LFS.'}>
+        <span className="og-badge">{state.usesLfs ? 'Uses LFS' : 'No LFS'}</span>
+      </Row>
+      <Group>
+        <div className="og-pref__inline">
+          <Button disabled={!state.installed} onClick={run('Installing LFS hooks', () => api.git.installLfs(repoPath))}>
+            Install LFS hooks here
+          </Button>
+          <Button disabled={!state.installed || !state.usesLfs} onClick={run('LFS fetch', () => api.git.lfsFetch(repoPath))}>
+            Fetch LFS files
+          </Button>
+          <Button disabled={!state.installed || !state.usesLfs} onClick={run('LFS pull', () => api.git.lfsPull(repoPath))}>
+            Pull LFS files
+          </Button>
+          <Button disabled={!state.installed || !state.usesLfs} onClick={run('LFS push', () => api.git.lfsPush(repoPath))}>
+            Push LFS files
+          </Button>
+        </div>
+      </Group>
+    </Page>
+  )
+}
+
+/** Gitflow's names for the repository, and switching it on. */
+function GitflowSection({ repoPath }: { repoPath: string }) {
+  const [current, setCurrent] = useState<GitflowConfig | null>(null)
+  const [loaded, setLoaded] = useState(false)
+  const [form, setForm] = useState<GitflowConfig>(DEFAULT_GITFLOW)
+  const [error, setError] = useState('')
+
+  useEffect(() => {
+    let cancelled = false
+    setLoaded(false)
+    setError('')
+    api.git.gitflowConfig(repoPath).then(
+      (config) => {
+        if (cancelled) return
+        setCurrent(config)
+        if (config) setForm(config)
+        setLoaded(true)
+      },
+      (cause: unknown) => {
+        if (!cancelled) {
+          setError(errorMessage(cause))
+          setLoaded(true)
+        }
+      },
+    )
+    return () => {
+      cancelled = true
+    }
+  }, [repoPath])
+
+  const field = (key: keyof GitflowConfig, label: string, hint?: string) => (
+    <Row label={label} hint={hint}>
+      <TextField mono value={form[key]} aria-label={label} onChange={(event) => setForm({ ...form, [key]: event.target.value })} />
+    </Row>
+  )
+
+  const save = async () => {
+    // A branch is a whole name, and a prefix the start of one.
+    let problem = !form.main.trim() || !form.develop.trim() ? 'Enter a name.' : refNameError(form.main) ?? refNameError(form.develop)
+    if (!problem && form.main === form.develop) problem = 'The main branch and the develop branch cannot be the same branch.'
+    // What a prefix starts has to be a name too.
+    if (!problem && (['feature', 'release', 'hotfix'] as const).some((kind) => refNameError(`${form[kind]}name`) !== undefined)) {
+      problem = 'A prefix is the start of a branch name: letters, and usually a slash at the end.'
+    }
+    if (!problem) problem = refNameError(`${form.versionTag}1.0.0`)
+    if (problem) {
+      setError(problem)
+      return
+    }
+    try {
+      await api.git.initGitflow(repoPath, form)
+      setCurrent(form)
+      setError('')
+      toast('success', 'Gitflow configured', `Feature and release branches start on ${form.develop}, and hotfixes on ${form.main}.`)
+    } catch (cause) {
+      setError(errorMessage(cause))
+    }
+  }
+
+  return (
+    <Page title="Gitflow">
+      <p className="og-muted">
+        Work on feature, release and hotfix branches off two long-lived ones: {form.main || 'the main branch'} holds what is in production, and {form.develop || 'develop'} what
+        is being made for the next release. A finished feature is merged into develop; a finished release or hotfix into both, with a tag.
+      </p>
+      {error && <div className="og-error-text">{error}</div>}
+      {!loaded && !error && <EmptyState title="Loading…" />}
+      {loaded && (
+        <>
+          {current && (
+            <Row label="This repository" hint="The names are kept as git-flow keeps them, so the command-line tools agree.">
+              <span className="og-badge">Gitflow initialized</span>
+            </Row>
+          )}
+          {field('main', 'Main branch', 'What is in production. It has to exist locally for Gitflow to be initialized.')}
+          {field('develop', 'Develop branch', 'What is being made for the next release. Made from main when it does not exist.')}
+          {field('feature', 'Feature prefix', 'A branch whose name starts this way is a feature.')}
+          {field('release', 'Release prefix')}
+          {field('hotfix', 'Hotfix prefix', 'Hotfixes start from the main branch.')}
+          {field('versionTag', 'Version tag prefix', 'Goes before the name of a release or a hotfix to make its tag: `v` makes `v1.0.0`.')}
+          <Group>
+            <Button variant="primary" onClick={() => void save()} data-testid="gitflow-save">
+              {current ? 'Save configuration' : 'Initialize Gitflow'}
+            </Button>
+          </Group>
+        </>
+      )}
+    </Page>
+  )
+}
+
+/** Commit signing: what the repository is told to sign with, and how to change it. */
+function SigningSection({ repoPath }: { repoPath: string }) {
+  const [config, setConfig] = useState<SigningConfig | null>(null)
+  const [keys, setKeys] = useState<SigningKey[] | null>(null)
+  const [keysNote, setKeysNote] = useState('')
+  const [error, setError] = useState('')
+
+  const load = async () => {
+    try {
+      setConfig(await api.git.signingConfig(repoPath))
+      setError('')
+    } catch (cause) {
+      setError(errorMessage(cause))
+    }
+  }
+  useEffect(() => void load(), [repoPath])
+
+  // The keys to choose from are GPG's; nothing is asked of GPG while SSH signs.
+  const format = config?.format
+  useEffect(() => {
+    if (format !== 'openpgp') return
+    let cancelled = false
+    setKeys(null)
+    void api.git
+      .secretKeys(repoPath)
+      .then(
+        (listed) => {
+          if (!cancelled) {
+            setKeys(listed)
+            setKeysNote(listed.length === 0 ? 'GPG lists no keys of its own on this computer. Generate one, or set the program below.' : '')
+          }
+        },
+        (cause: unknown) => {
+          if (!cancelled) {
+            setKeys([])
+            setKeysNote(errorMessage(cause))
+          }
+        },
+      )
+    return () => {
+      cancelled = true
+    }
+  }, [repoPath, format])
+
+  const change = async (patch: Partial<SigningConfig>) => {
+    try {
+      await api.git.setSigningConfig(repoPath, patch)
+      await load()
+    } catch (cause) {
+      toast('error', 'Could not change the signing settings', errorMessage(cause))
+    }
+  }
+
+  const generate = async () => {
+    const who = await prompt<{ name: string; email: string }>({
+      title: 'Generate a GPG key',
+      description: 'An Ed25519 key is made with the name and address git commits as, without a passphrase so that signing never has to ask for one.',
+      fields: [
+        { name: 'name', type: 'text', label: 'Name', autoFocus: true, validate: (value) => (value.trim() ? undefined : 'Enter a name.') },
+        { name: 'email', type: 'text', label: 'Email', validate: (value) => (/^[^\s@]+@[^\s@]+$/.test(value.trim()) ? undefined : 'Enter an email address.') },
+      ],
+      submitLabel: 'Generate key',
+      onSubmit: (values) => ({ name: String(values.name).trim(), email: String(values.email).trim() }),
+    })
+    if (!who) return
+    try {
+      const id = await api.git.generateSecretKey(repoPath, who)
+      await change({ key: id })
+      toast('success', 'GPG key generated', 'Upload its public key to your hosting service with the button below.')
+    } catch (cause) {
+      toast('error', 'Could not generate the key', errorMessage(cause))
+    }
+  }
+
+  const copyPublic = async () => {
+    if (!config?.key) return
+    try {
+      await navigator.clipboard.writeText(await api.git.exportPublicKey(repoPath, config.key))
+      toast('success', 'Public key copied', 'Add it to GitHub, GitLab or your Git server.')
+    } catch (cause) {
+      toast('error', 'Could not export the public key', errorMessage(cause))
+    }
+  }
+
+  const choose = async (title: string, filters?: { name: string; extensions: string[] }[]) => api.app.pickFile({ title, filters })
+
+  return (
+    <Page title="Commit signing">
+      <p className="og-muted">
+        Sign commits and tags with a GPG or an SSH key, so that GitHub, GitLab and others can show them as yours. Every commit made in this repository follows these
+        settings, in opengit and on the command line alike.
+      </p>
+      {error && <div className="og-error-text">{error}</div>}
+      {!error && !config && <EmptyState title="Loading…" />}
+      {config && (
+        <>
+          <SwitchRow label="Sign commits" hint="commit.gpgsign" value={config.signCommits} onChange={(value) => void change({ signCommits: value })} />
+          <SwitchRow label="Sign tags" hint="tag.gpgsign" value={config.signTags} onChange={(value) => void change({ signTags: value })} />
+          <Row label="Format" hint="SSH needs nothing but ssh-keygen, which comes with git. OpenPGP needs GPG installed.">
+            <SegmentedControl
+              label="Signing format"
+              value={config.format}
+              onChange={(value) => void change({ format: value })}
+              options={[
+                { value: 'openpgp', label: 'OpenPGP' },
+                { value: 'ssh', label: 'SSH' },
+              ]}
+            />
+          </Row>
+          {config.format === 'openpgp' ? (
+            <>
+              <Row label="Signing key" hint="user.signingkey">
+                <select className="og-input" aria-label="Signing key" value={config.key} onChange={(event) => void change({ key: event.target.value })}>
+                  <option value="">None chosen</option>
+                  {(keys ?? []).map((key) => (
+                    <option key={key.id} value={key.id}>
+                      {key.id.slice(-16)} · {key.name} {key.email ? `<${key.email}>` : ''}
+                    </option>
+                  ))}
+                </select>
+              </Row>
+              <Group>
+                <div className="og-pref__inline">
+                  <Button onClick={() => void generate()}>Generate a key…</Button>
+                  <Button disabled={!config.key} onClick={() => void copyPublic()}>
+                    Copy public key
+                  </Button>
+                </div>
+                {keys === null && !keysNote && <div className="og-hint">Looking for keys…</div>}
+                {keysNote && <div className="og-hint">{keysNote}</div>}
+              </Group>
+              <Row label="GPG program" hint="gpg.program: where gpg is, when git cannot find it by itself">
+                <input
+                  className="og-input"
+                  aria-label="GPG program"
+                  data-testid="gpg-program"
+                  placeholder="gpg"
+                  // Set again when the setting is, so that what is typed does not outlive a change of it.
+                  key={`${repoPath}:${config.gpgProgram}`}
+                  defaultValue={config.gpgProgram}
+                  onBlur={(event) => {
+                    if (event.target.value.trim() !== config.gpgProgram) void change({ gpgProgram: event.target.value.trim() })
+                  }}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter') event.currentTarget.blur()
+                  }}
+                />
+              </Row>
+            </>
+          ) : (
+            <>
+              <Row label="Signing key" hint="user.signingkey: the .pub file of an SSH key, with its private key beside it">
+                <span className="mono og-truncate" data-testid="ssh-signing-key">
+                  {config.key || 'None chosen'}
+                </span>
+                <Button
+                  onClick={() =>
+                    void choose('Choose the public key to sign with', [{ name: 'Public key', extensions: ['pub'] }]).then((file) => (file ? change({ key: file }) : undefined))
+                  }
+                >
+                  Choose…
+                </Button>
+              </Row>
+              <Row
+                label="Allowed signers"
+                hint="gpg.ssh.allowedSignersFile: one line per address that may have signed, each with its key, as `you@example.com ssh-ed25519 AAAA…`. Without it, SSH signatures cannot be checked."
+              >
+                <span className="mono og-truncate" data-testid="allowed-signers">
+                  {config.allowedSigners || 'None chosen'}
+                </span>
+                <Button onClick={() => void choose('Choose the file of allowed signers').then((file) => (file ? change({ allowedSigners: file }) : undefined))}>Choose…</Button>
+              </Row>
+            </>
+          )}
+        </>
+      )}
+    </Page>
+  )
+}
+
+/** How an account's token was got, and how it is kept. */
+function accountHint(account: GitHubAccount): string {
+  return [
+    account.host,
+    account.method === 'oauth' ? 'signed in through the browser' : 'signed in with a token',
+    account.encrypted ? 'token encrypted with the OS keychain' : 'token stored in plain text: no OS keychain could be used',
+  ].join(' · ')
+}
+
+/** Signing in to GitHub, through the browser or with a pasted token, and out again. */
+function GitHubSection() {
+  const [state, setState] = useState<GitHubAccounts | null>(null)
+  const [error, setError] = useState('')
+  const [device, setDevice] = useState<GitHubDeviceSignIn | null>(null)
+  const load = async () => {
+    try {
+      setState(await api.github.accounts())
+      setError('')
+    } catch (cause) {
+      setError(errorMessage(cause))
+    }
+  }
+  useEffect(() => {
+    void load()
+    // A sign-in still waiting for the browser is not waited for once the page is left.
+    return () => void api.github.cancelDeviceSignIn()
+  }, [])
+
+  const signInThroughBrowser = async () => {
+    try {
+      const started = await api.github.startDeviceSignIn()
+      setDevice(started)
+      await navigator.clipboard.writeText(started.userCode).catch(() => undefined)
+      await api.app.openExternal(started.verificationUri)
+      const account = await api.github.finishDeviceSignIn()
+      toast('success', `Signed in to GitHub as ${account.login}`)
+      await load()
+    } catch (cause) {
+      const message = errorMessage(cause)
+      if (!/cancelled/.test(message)) toast('error', 'Could not sign in to GitHub', message)
+    } finally {
+      setDevice(null)
+    }
+  }
+
+  const signInWithToken = async () => {
+    const account = await prompt<GitHubAccount>({
+      title: 'Sign in with a token',
+      description:
+        'Paste a personal access token. A classic token needs the repo, read:org and workflow scopes; a fine-grained one, access to the repositories with Contents, Issues, Pull requests and Actions. GitHub Enterprise Server takes a token made on that server.',
+      fields: [
+        { name: 'host', type: 'text', label: 'Host', value: 'github.com', hint: 'github.com, or the name of your GitHub Enterprise Server.' },
+        { name: 'token', type: 'password', label: 'Token', autoFocus: true },
+      ],
+      submitLabel: 'Sign in',
+      onSubmit: (values) => api.github.signInWithToken({ host: String(values.host), token: String(values.token) }),
+    })
+    if (!account) return
+    toast('success', `Signed in to ${account.host} as ${account.login}`)
+    await load()
+  }
+
+  const signOut = async (account: GitHubAccount) => {
+    const sure = await confirm({
+      title: `Sign out of ${account.host}?`,
+      description: 'opengit forgets the token. It stays valid on GitHub until you revoke it there. Where you are signed in with the gh CLI, opengit uses that again.',
+      confirmLabel: 'Sign out',
+      danger: true,
+    })
+    if (!sure) return
+    try {
+      await api.github.signOut(account.host)
+      toast('success', `Signed out of ${account.host}`)
+      await load()
+    } catch (cause) {
+      toast('error', 'Could not sign out', errorMessage(cause))
+    }
+  }
+
+  const onGitHubCom = state?.accounts.some((account) => account.host === 'github.com') ?? false
+  return (
+    <Page title="GitHub">
+      <p className="og-muted">
+        Signed in here, opengit shows pull requests, issues and Actions runs, and pushes and pulls over HTTPS, without the GitHub CLI. The token is given to opengit&apos;s own git
+        commands for HTTPS remotes on its host: your git configuration and keychain are not changed, and git in a terminal is not affected. Where no account is signed in here,
+        opengit uses your gh login.
+      </p>
+      {error && <div className="og-error-text">{error}</div>}
+      {!error && !state && <EmptyState title="Loading…" />}
+      {state && state.accounts.length === 0 && <EmptyState title="Not signed in" />}
+      {state?.accounts.map((account) => (
+        <Row key={account.host} label={account.login} hint={accountHint(account)}>
+          <div className="og-pref__inline" data-testid={`github-account-${account.host}`}>
+            <Button size="sm" onClick={() => void signOut(account)}>
+              Sign out
+            </Button>
+          </div>
+        </Row>
+      ))}
+      {device && (
+        <Group title="Waiting for GitHub">
+          <div data-testid="github-device-code">
+            <p className="og-muted">
+              Enter this code at <span className="og-pref__mono">{device.verificationUri}</span>, which has opened in your browser. It is on your clipboard too.
+            </p>
+            <p className="og-pref__device-code">{device.userCode}</p>
+          </div>
+          <div className="og-pref__toolbar">
+            <Button onClick={() => void api.app.openExternal(device.verificationUri)}>Open GitHub again</Button>
+            <Button onClick={() => void api.github.cancelDeviceSignIn()}>Cancel</Button>
+          </div>
+        </Group>
+      )}
+      {state && !device && (
+        <div className="og-pref__toolbar">
+          {!onGitHubCom && (
+            <Button
+              variant="primary"
+              disabled={!state.deviceFlow}
+              title={state.deviceFlow ? undefined : 'This build has no OAuth App client ID: sign in with a token instead.'}
+              onClick={() => void signInThroughBrowser()}
+            >
+              Sign in with GitHub…
+            </Button>
+          )}
+          <Button onClick={() => void signInWithToken()}>Sign in with a token…</Button>
+        </div>
+      )}
+    </Page>
+  )
+}
+
+function SshSection() {
+  const [keys, setKeys] = useState<SshKey[] | null>(null)
+  const [error, setError] = useState('')
+  const load = async () => {
+    try {
+      setKeys(await api.git.sshKeys())
+      setError('')
+    } catch (cause) {
+      setError(errorMessage(cause))
+    }
+  }
+  useEffect(() => void load(), [])
+
+  /** Add a public key to a GitHub account signed in to, under a title the user can change. */
+  const addToGitHub = async (key: SshKey): Promise<void> => {
+    const hosts = (await api.github.hosts().catch(() => [])).filter((host) => host.login)
+    if (hosts.length === 0) {
+      toast('error', 'Sign in to GitHub first', 'In Preferences › GitHub, or with "gh auth login" in a terminal.')
+      return
+    }
+    const info = useApp.getState().info
+    const added = await prompt<string>({
+      title: 'Add the key to GitHub',
+      description: `${baseName(key.privateKeyPath)}.pub is added to your account, so that git can reach GitHub over SSH with it.`,
+      fields: [
+        ...(hosts.length > 1
+          ? [{ name: 'host', type: 'select' as const, label: 'Account', value: hosts[0].host, options: hosts.map((host) => ({ value: host.host, label: `${host.login} · ${host.host}` })) }]
+          : []),
+        { name: 'title', type: 'text', label: 'Title', value: `opengit · ${info ? `${info.homeDir.split('/').at(-1)}@${info.platform === 'darwin' ? 'mac' : info.platform}` : baseName(key.privateKeyPath)}`, autoFocus: true, selectOnFocus: true },
+      ],
+      submitLabel: 'Add key',
+      onSubmit: async (values) => {
+        const host = String(values.host ?? hosts[0].host)
+        await api.github.addSshKey({ host, title: String(values.title).trim(), key: key.publicKey })
+        return host
+      },
+    })
+    if (added) toast('success', 'SSH key added to GitHub', `${baseName(key.privateKeyPath)} can now be used with ${added}.`)
+  }
+
+  const generate = async () => {
+    const info = useApp.getState().info
+    const result = await prompt<{ name: string; comment: string; passphrase: string; bits: string }>({
+      title: 'Generate an SSH key',
+      description: 'The key is saved to your .ssh folder. Add the public key to GitHub, GitLab or your Git server.',
+      fields: [
+        { name: 'name', type: 'text', label: 'File name', value: 'id_ed25519', autoFocus: true, validate: (value) => (!/^[\w.-]+$/.test(value.trim()) ? 'Use letters, digits, dots and dashes.' : undefined) },
+        { name: 'comment', type: 'text', label: 'Comment', value: info ? `${info.homeDir.split('/').at(-1)}@${info.platform === 'darwin' ? 'mac' : info.platform}` : '' },
+        { name: 'passphrase', type: 'password', label: 'Passphrase', hint: 'Optional. Protects the private key.' },
+        { name: 'bits', type: 'select', label: 'Type', value: 'ed25519', options: [{ value: 'ed25519', label: 'Ed25519 (recommended)' }, { value: 'rsa', label: 'RSA 4096' }] },
+      ],
+      submitLabel: 'Generate',
+      onSubmit: (values) => ({
+        name: String(values.name).trim(),
+        comment: String(values.comment).trim(),
+        passphrase: String(values.passphrase),
+        bits: String(values.bits),
+      }),
+    })
+    if (!result) return
+    try {
+      const key = await api.git.generateSshKey({ name: result.name, comment: result.comment, passphrase: result.passphrase || undefined, ...(result.bits === 'rsa' ? { bits: 4096 } : {}) })
+      await load()
+      await navigator.clipboard.writeText(key.publicKey)
+      toast('success', 'SSH key generated', 'The public key is on your clipboard. Add it to GitHub from its row.')
+    } catch (cause) {
+      toast('error', 'Could not generate the key', errorMessage(cause))
+    }
+  }
+
+  return (
+    <Page title="SSH">
+      <p className="og-muted">Keys opengit finds in your .ssh folder. Git uses these to connect to remotes over SSH.</p>
+      {error && <div className="og-error-text">{error}</div>}
+      {!error && !keys && <EmptyState title="Loading…" />}
+      {keys && keys.length === 0 && <EmptyState title="No SSH keys" />}
+      {keys &&
+        keys.map((key) => (
+          <Row key={key.privateKeyPath} label={baseName(key.privateKeyPath)} hint={`${key.algorithm} · ${key.bits} bits · ${key.privateKeyPath}`}>
+            <div className="og-pref__inline">
+              <Button size="sm" onClick={() => void copyText(key.publicKey, 'Public key')}>
+                Copy public key
+              </Button>
+              <Button size="sm" data-testid={`ssh-add-to-github-${baseName(key.privateKeyPath)}`} onClick={() => void addToGitHub(key)}>
+                Add to GitHub…
+              </Button>
+            </div>
+          </Row>
+        ))}
+      <div className="og-pref__toolbar">
+        <Button variant="primary" onClick={() => void generate()}>
+          Generate a new key…
+        </Button>
+        <IconButton icon={RefreshCw} label="Refresh" onClick={() => void load()} />
+      </div>
+    </Page>
+  )
+}
+
+const PROVIDERS: { value: AiProvider; label: string; hint: string }[] = [
+  { value: 'none', label: 'Off', hint: 'Uses a local heuristic to suggest commit messages.' },
+  { value: 'openai', label: 'OpenAI-compatible', hint: 'OpenAI, Ollama, LM Studio, OpenRouter, Groq…' },
+  { value: 'anthropic', label: 'Anthropic', hint: 'Claude models.' },
+]
+
+function AiSection() {
+  const ai = useApp((state) => state.settings.ai)
+  const update = useApp((state) => state.updateSettings)
+  const [status, setStatus] = useState('')
+  const [testing, setTesting] = useState(false)
+  const set = (patch: Partial<typeof ai>) => void update({ ai: patch })
+
+  const test = async () => {
+    setTesting(true)
+    setStatus('')
+    try {
+      const result = await api.ai.test()
+      setStatus(result.ok ? `Connected: ${result.message}` : result.message)
+    } catch (cause) {
+      setStatus(errorMessage(cause))
+    } finally {
+      setTesting(false)
+    }
+  }
+
+  return (
+    <Page title="AI">
+      <p className="og-muted">When connected, opengit can draft commit messages, explain commits, describe pull requests and suggest merge resolutions. Your code is sent only to the endpoint you configure.</p>
+      <Row label="Provider">
+        <Select aria-label="Provider" value={ai.provider} onChange={(event) => set({ provider: event.target.value as AiProvider })} options={PROVIDERS.map((provider) => ({ value: provider.value, label: provider.label }))} />
+      </Row>
+      {ai.provider !== 'none' && (
+        <>
+          <Row label="Base URL" hint={PROVIDERS.find((provider) => provider.value === ai.provider)?.hint}>
+            <TextField mono aria-label="Base URL" value={ai.baseUrl} placeholder={ai.provider === 'anthropic' ? 'https://api.anthropic.com' : 'http://localhost:11434/v1'} onChange={(event) => set({ baseUrl: event.target.value })} />
+          </Row>
+          <Row label="Model">
+            <TextField mono aria-label="Model" value={ai.model} placeholder={ai.provider === 'anthropic' ? 'claude-sonnet-4-5' : 'llama3.1'} onChange={(event) => set({ model: event.target.value })} />
+          </Row>
+          <Row label="API key" hint="Stored in your user data folder. Leave empty for a local server that needs none.">
+            <TextField type="password" aria-label="API key" value={ai.apiKey} onChange={(event) => set({ apiKey: event.target.value })} />
+          </Row>
+          <Row label="Longest answer" hint="Maximum tokens in a generated answer.">
+            <Select aria-label="Maximum tokens" value={String(ai.maxTokens)} onChange={(event) => set({ maxTokens: Number(event.target.value) })} options={[256, 512, 1024, 2048, 4096].map((n) => ({ value: String(n), label: `${n} tokens` }))} />
+          </Row>
+          <div className="og-pref__toolbar">
+            <Button disabled={testing || !ai.model || !ai.baseUrl} onClick={() => void test()}>
+              {testing ? 'Testing…' : 'Test connection'}
+            </Button>
+            {status && <span className="og-muted">{status}</span>}
+          </div>
+        </>
+      )}
+    </Page>
+  )
+}
+
+/** The profiles, each a set of preferences, repositories and open tabs of its own. Switching restarts the app. */
+/** Agent sessions: how the graph shows their worktrees, which agent starts, and what runs before it. */
+function AgentsSection({ repoPath }: { repoPath?: string }) {
+  const agents = useApp((state) => state.settings.agents)
+  const update = useApp((state) => state.updateSettings)
+  const [installed, setInstalled] = useState<AgentInfo[]>([])
+  useEffect(() => {
+    void api.app.listAgents().then(setInstalled, () => setInstalled([]))
+  }, [])
+  // Kept as typed and saved when the field is left, so that every key typed is not a write.
+  const saved = repoPath ? (agents.setupCommands[repoPath] ?? '') : ''
+  const [setup, setSetup] = useState(saved)
+  useEffect(() => setSetup(saved), [saved])
+  const saveSetup = () => {
+    if (!repoPath || setup === saved) return
+    const setupCommands = { ...agents.setupCommands, [repoPath]: setup }
+    if (!setup.trim()) delete setupCommands[repoPath]
+    void update({ agents: { setupCommands } })
+  }
+  return (
+    <Page title="Agents">
+      <Group>
+        <SwitchRow
+          label="Show worktree WIP nodes in the graph"
+          hint="The graph shows a WIP row for every worktree with uncommitted changes or an agent session at work, with what the agent is doing."
+          value={agents.showWorktreeWip}
+          onChange={(showWorktreeWip) => void update({ agents: { showWorktreeWip } })}
+        />
+        <Row label="Default coding agent" hint="The one the Start button of the Agents view starts. Starting another from the dialog makes it the default.">
+          <Select
+            aria-label="Default coding agent"
+            value={agents.defaultAgent}
+            onChange={(event) => void update({ agents: { defaultAgent: event.target.value } })}
+            options={[
+              { value: '', label: 'The first one installed' },
+              ...installed.map((agent) => ({ value: agent.id, label: agent.available ? agent.name : `${agent.name} (not installed)`, disabled: !agent.available })),
+            ]}
+          />
+        </Row>
+      </Group>
+      <Group title="Agent plugins">
+        <p className="og-hint">{PLUGINS_HINT}</p>
+        <AgentPluginList />
+      </Group>
+      <Group title={repoPath ? `Setup commands for ${baseName(repoPath)}` : 'Setup commands'}>
+        {repoPath ? (
+          <TextArea
+            aria-label="Setup commands"
+            data-testid="agent-setup-commands"
+            mono
+            rows={8}
+            value={setup}
+            placeholder={'npm install\npnpm build'}
+            hint="One per line. They run in turn in a new agent session's worktree before the agent starts, to install dependencies and prepare it; the agent starts once they have all succeeded."
+            onChange={(event) => setSetup(event.target.value)}
+            onBlur={saveSetup}
+          />
+        ) : (
+          <p className="og-hint">Open a repository to set the commands its agent sessions run first.</p>
+        )}
+      </Group>
+    </Page>
+  )
+}
+
+function ProfilesSection() {
+  const { current, profiles } = useApp((state) => state.profiles)
+  return (
+    <Page title="Profiles">
+      <p className="og-muted">
+        A profile keeps its own preferences, recent repositories, favorites and open tabs, and can have a git identity of its own. Switching restarts opengit in the other profile.
+      </p>
+      {profiles.map((profile) => {
+        const inUse = profile.id === current
+        const notes = [profileIdentity(profile), profile.syncGitconfig ? 'Keeps .gitconfig updated' : ''].filter(Boolean).join(' · ')
+        return (
+          <Row
+            key={profile.id}
+            label={
+              <span>
+                {profile.name} {inUse && <span className="og-badge og-badge--accent">in use</span>}
+              </span>
+            }
+            hint={notes || undefined}
+          >
+            <div className="og-pref__inline" data-testid="profile-actions" data-profile={profile.id}>
+              {!inUse && (
+                <Button size="sm" onClick={() => void switchProfile(profile)}>
+                  Switch to
+                </Button>
+              )}
+              <Button size="sm" onClick={() => void editProfile(profile)}>
+                Edit…
+              </Button>
+              {!inUse && profile.id !== DEFAULT_PROFILE.id && (
+                <Button size="sm" variant="danger" onClick={() => void removeProfile(profile)}>
+                  Remove
+                </Button>
+              )}
+            </div>
+          </Row>
+        )
+      })}
+      <div className="og-pref__toolbar">
+        <Button variant="primary" onClick={() => void newProfile()}>
+          New profile…
+        </Button>
+      </div>
+    </Page>
+  )
+}
+
+function WorkspacesSection() {
+  const workspaces = useApp((state) => state.workspaces)
+  const refresh = useApp((state) => state.refreshWorkspaces)
+  const remove = async (id: string) => {
+    if (await confirm({ title: 'Remove this workspace?', confirmLabel: 'Remove', danger: true })) {
+      await api.app.deleteWorkspace(id)
+      void refresh()
+    }
+  }
+  return (
+    <Page title="Workspaces">
+      <p className="og-muted">A workspace is a named group of repositories that opens together, each in its own tab.</p>
+      {workspaces.length === 0 && <EmptyState title="No workspaces">Create one from the welcome screen.</EmptyState>}
+      {workspaces.map((workspace) => (
+        <Row key={workspace.id} label={workspace.name} hint={workspace.repoPaths.join('\n')}>
+          <Button size="sm" variant="danger" onClick={() => void remove(workspace.id)}>
+            Remove
+          </Button>
+        </Row>
+      ))}
+    </Page>
+  )
+}
+
+function AboutSection({ info }: { info: AppInfo | null }) {
+  if (!info) return null
+  const rows: [string, string][] = [
+    ['Version', info.version],
+    ['Git', `${info.git} (${info.gitPath})`],
+    ['Electron', info.electron],
+    ['Chromium', info.chrome],
+    ['Node', info.node],
+    ['Platform', info.platform],
+  ]
+  return (
+    <Page title="About">
+      <p>A cross-platform Git client.</p>
+      <table className="og-about">
+        <tbody>
+          {rows.map(([name, value]) => (
+            <tr key={name}>
+              <th>{name}</th>
+              <td>{value}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </Page>
+  )
+}
+
+/** Application preferences. */
+export function PreferencesView() {
+  const tabs = useApp((state) => state.tabs)
+  const requested = useApp((state) => state.preferencesSection)
+  const showPreferences = useApp((state) => state.showPreferences)
+  const info = useApp((state) => state.info)
+  // Repository-level sections act on the most recently opened repository tab.
+  const repoPath = [...tabs]
+    .reverse()
+    .find((tab): tab is Extract<Tab, { kind: 'repo' }> => tab.kind === 'repo')?.repoPath
+  const current = NAV.find((item) => item.id === requested) ?? NAV[0]
+
+  let content: ReactNode
+  if (current.repo && !repoPath) {
+    content = <EmptyState title="Open a repository first">These settings belong to a repository.</EmptyState>
+  } else {
+    switch (current.id) {
+      case 'general':
+        content = <GeneralSection />
+        break
+      case 'profiles':
+        content = <ProfilesSection />
+        break
+      case 'graph':
+        content = <GraphSection />
+        break
+      case 'diffs':
+        content = <DiffsSection />
+        break
+      case 'git':
+        content = <GitSection />
+        break
+      case 'tools':
+        content = <ToolsSection repoPath={repoPath} />
+        break
+      case 'config':
+        content = <ConfigSection repoPath={repoPath!} />
+        break
+      case 'hooks':
+        content = <HooksSection repoPath={repoPath!} />
+        break
+      case 'lfs':
+        content = <LfsSection repoPath={repoPath!} />
+        break
+      case 'gitflow':
+        content = <GitflowSection repoPath={repoPath!} />
+        break
+      case 'signing':
+        content = <SigningSection repoPath={repoPath!} />
+        break
+      case 'github':
+        content = <GitHubSection />
+        break
+      case 'ssh':
+        content = <SshSection />
+        break
+      case 'ai':
+        content = <AiSection />
+        break
+      case 'agents':
+        content = <AgentsSection repoPath={repoPath} />
+        break
+      case 'workspaces':
+        content = <WorkspacesSection />
+        break
+      case 'about':
+        content = <AboutSection info={info} />
+        break
+    }
+  }
+
+  return (
+    <div className="og-pref" data-testid="preferences">
+      <nav className="og-pref__nav" aria-label="Preferences sections">
+        {NAV.map((item) => (
+          <button key={item.id} type="button" className={cx('og-pref__navitem', item.id === current.id && 'og-pref__navitem--active')} onClick={() => showPreferences(item.id)}>
+            {item.label}
+          </button>
+        ))}
+      </nav>
+      <div className="og-pref__content">{content}</div>
+    </div>
+  )
+}

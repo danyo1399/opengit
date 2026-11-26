@@ -1,0 +1,535 @@
+import { spawn } from 'node:child_process'
+import { promises as fs } from 'node:fs'
+import { createServer, type IncomingMessage, type Server } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import path from 'node:path'
+import { afterEach, describe, expect, test } from 'vitest'
+import { cleanupFixtures, createFixture, type Fixture } from './fixture'
+import { launchApp, waitFor, type LaunchedApp } from './harness'
+
+let app: LaunchedApp | null = null
+const closers: (() => Promise<void>)[] = []
+
+afterEach(async () => {
+  await app?.close()
+  app = null
+  await Promise.all(closers.splice(0).map((close) => close()))
+  await cleanupFixtures()
+})
+
+type Page = LaunchedApp['page']
+
+const listen = async (server: Server): Promise<string> => {
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  closers.push(
+    () =>
+      new Promise<void>((resolve) => {
+        server.closeAllConnections()
+        server.close(() => resolve())
+      }),
+  )
+  return `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+}
+
+const bodyOf = async (request: IncomingMessage): Promise<Buffer> => {
+  const chunks: Buffer[] = []
+  for await (const chunk of request) chunks.push(chunk as Buffer)
+  return Buffer.concat(chunks)
+}
+
+/** The tokens the stand-in for GitHub accepts: the one the device flow hands out, and one pasted. */
+const DEVICE_TOKEN = 'gho_from_the_device_flow'
+const PASTED_TOKEN = 'ghp_pasted_by_hand'
+
+const ago = (minutes: number): string => new Date(Date.now() - minutes * 60_000).toISOString()
+const pullRequest = (number: number, title: string, author: string, extra: Record<string, unknown> = {}) => ({
+  number,
+  title,
+  state: 'OPEN',
+  isDraft: false,
+  author: { login: author, avatarUrl: '' },
+  headRefName: `branch-${number}`,
+  headRefOid: String(number).repeat(40),
+  headRepository: { name: 'demo' },
+  headRepositoryOwner: { login: 'octocat' },
+  isCrossRepository: false,
+  baseRefName: 'main',
+  reviewDecision: 'REVIEW_REQUIRED',
+  mergeable: 'MERGEABLE',
+  additions: 1,
+  deletions: 0,
+  changedFiles: 1,
+  createdAt: ago(300),
+  updatedAt: ago(20),
+  url: `https://github.com/octocat/demo/pull/${number}`,
+  commits: { nodes: [{ commit: { statusCheckRollup: { contexts: { nodes: [{ __typename: 'CheckRun', status: 'COMPLETED', conclusion: 'SUCCESS' }] } } } }] },
+  ...extra,
+})
+const ISSUE = {
+  number: 7,
+  title: 'Nothing works',
+  state: 'OPEN',
+  stateReason: null,
+  author: { login: 'linus', avatarUrl: '' },
+  url: 'https://github.com/octocat/demo/issues/7',
+  createdAt: ago(400),
+  updatedAt: ago(50),
+  labels: { nodes: [{ name: 'bug' }] },
+  assignees: { nodes: [{ login: 'ada' }] },
+}
+
+/**
+ * A stand-in for github.com: its sign-in pages for the device flow, and its
+ * API, answering as GitHub would about octocat/demo for "ada". It writes down
+ * every request, and refuses one without a token it handed out.
+ */
+async function standInGitHub() {
+  const asked: { method: string; path: string; authorization: string; query: string; variables: Record<string, unknown>; body: Record<string, unknown> }[] = []
+  /** What `/user/repos` lists, as the REST API does. */
+  const repositories: Record<string, unknown>[] = []
+  /** What is made with `POST /user/repos`: its address to clone, by name. */
+  const created = new Map<string, string>()
+  /** What has been done to the pull requests, by number, as GitHub would keep it. */
+  const said = new Map<number, { comments: Record<string, unknown>[]; reviews: Record<string, unknown>[]; state: string }>()
+  const of = (number: number) => {
+    if (!said.has(number)) said.set(number, { comments: [{ author: { login: 'linus', avatarUrl: '' }, body: 'Looks fine to me.', createdAt: ago(30), url: 'https://github.com/octocat/demo/pull/1#c1', isMinimized: false }], reviews: [], state: 'OPEN' })
+    return said.get(number)!
+  }
+  const details = (number: number) => ({
+    ...(number === 1 ? pullRequest(1, 'Answer the question', 'ada') : pullRequest(2, 'Rewrite everything', 'linus')),
+    state: of(number).state,
+    body: 'This answers **the question**.',
+    comments: { nodes: of(number).comments },
+    reviews: { nodes: of(number).reviews },
+    reviewRequests: { nodes: [{ requestedReviewer: { __typename: 'User', login: 'grace' } }] },
+    assignees: { nodes: [{ login: 'ada' }] },
+    labels: { nodes: [{ name: 'bug' }] },
+    commits: { nodes: [{ commit: { statusCheckRollup: { contexts: { nodes: [{ __typename: 'CheckRun', name: 'build', status: 'COMPLETED', conclusion: 'SUCCESS', detailsUrl: 'https://github.com/octocat/demo/actions/runs/1' }] } } } }] },
+  })
+  let approved = false
+  const server = createServer((request, response) => {
+    void bodyOf(request).then((raw) => {
+      const text = raw.toString('utf8')
+      const url = request.url ?? ''
+      const json = (status: number, value: unknown, headers: Record<string, string> = {}): void => {
+        response.writeHead(status, { 'Content-Type': 'application/json', ...headers })
+        response.end(JSON.stringify(value))
+      }
+      if (url === '/login/device/code') return json(200, { device_code: 'device-1', user_code: 'WDJB-MJHT', verification_uri: 'https://github.com/login/device', interval: 1, expires_in: 900 })
+      // Waits for the user, until the test says they have approved the code in the browser.
+      if (url === '/login/oauth/access_token') return json(200, approved ? { access_token: DEVICE_TOKEN, token_type: 'bearer', scope: 'repo,read:org,workflow' } : { error: 'authorization_pending' })
+      const authorization = String(request.headers.authorization ?? '')
+      const parsed = text.startsWith('{') ? (JSON.parse(text) as { query?: string; variables?: Record<string, unknown> } & Record<string, unknown>) : {}
+      const method = request.method ?? 'GET'
+      asked.push({ method, path: url, authorization, query: parsed.query ?? '', variables: parsed.variables ?? {}, body: parsed })
+      if (authorization !== `Bearer ${DEVICE_TOKEN}` && authorization !== `Bearer ${PASTED_TOKEN}`) return json(401, { message: 'Bad credentials' })
+      if (url === '/user') return json(200, { login: 'ada' }, { 'X-OAuth-Scopes': 'repo, read:org, workflow' })
+      if (url.startsWith('/user/repos?')) return json(200, new URL(url, 'http://localhost').searchParams.get('page') === '1' ? repositories : [])
+      if (url.startsWith('/user/orgs')) return json(200, [{ login: 'acme' }])
+      if (url === '/user/keys' && method === 'POST') return json(201, { id: 1, title: parsed.title, key: parsed.key })
+      if ((url === '/user/repos' || url === '/orgs/acme/repos') && method === 'POST') {
+        const owner = url === '/user/repos' ? 'ada' : 'acme'
+        const name = String(parsed.name)
+        return json(201, { full_name: `${owner}/${name}`, name, owner: { login: owner }, private: parsed.private, clone_url: created.get(name) ?? `https://github.com/${owner}/${name}.git`, ssh_url: `git@github.com:${owner}/${name}.git` })
+      }
+      if (url.startsWith('/repos/octocat/demo/forks')) return json(200, [{ full_name: 'linus/demo', name: 'demo', owner: { login: 'linus' }, clone_url: 'https://github.com/linus/demo.git', ssh_url: 'git@github.com:linus/demo.git' }])
+      const acting = /^\/repos\/octocat\/demo\/(issues|pulls)\/(\d+)(\/\w+)?$/.exec(url)
+      if (acting && method !== 'GET') {
+        const pr = of(Number(acting[2]))
+        if (acting[3] === '/comments') pr.comments.push({ author: { login: 'ada', avatarUrl: '' }, body: parsed.body, createdAt: new Date().toISOString(), url: 'u', isMinimized: false })
+        if (acting[3] === '/reviews') pr.reviews.push({ author: { login: 'ada', avatarUrl: '' }, state: parsed.event === 'APPROVE' ? 'APPROVED' : parsed.event === 'REQUEST_CHANGES' ? 'CHANGES_REQUESTED' : 'COMMENTED', body: parsed.body ?? '', submittedAt: new Date().toISOString(), url: 'r' })
+        if (acting[3] === '/merge') pr.state = 'MERGED'
+        if (!acting[3] && parsed.state) pr.state = parsed.state === 'closed' ? 'CLOSED' : 'OPEN'
+        return json(200, {})
+      }
+      if (url !== '/graphql') return json(404, { message: 'Not Found' })
+      const query = parsed.query ?? ''
+      if (query.includes('pullRequest(number')) {
+        const number = Number(parsed.variables?.number)
+        return json(200, { data: { repository: { mergeCommitAllowed: true, squashMergeAllowed: true, rebaseMergeAllowed: false, pullRequest: details(number) } } })
+      }
+      if (query.includes('object(oid')) return json(200, { data: { repository: { a0: { author: { user: { avatarUrl: 'https://avatars.example/ada.png' } } } } } })
+      if (query.includes('pullRequests(')) return json(200, { data: { repository: { pullRequests: { nodes: [pullRequest(1, 'Answer the question', 'ada'), pullRequest(2, 'Rewrite everything', 'linus', { isDraft: true })] } } } })
+      if (query.includes('search(')) {
+        const q = String(parsed.variables?.q ?? '')
+        return json(200, { data: { search: { nodes: q.includes('review-requested:@me') ? [{ number: 2 }] : [] } } })
+      }
+      if (query.includes('issues(')) return json(200, { data: { repository: { issues: { nodes: [ISSUE] } } } })
+      return json(200, { data: { repository: null } })
+    })
+  })
+  const url = await listen(server)
+  return { url, asked, repositories, created, approve: () => void (approved = true) }
+}
+
+/**
+ * A git server over smart HTTP, as GitHub's is: `git http-backend` serving the
+ * bare repositories under `root`, to whoever gives `user` and `token` with
+ * basic authentication, and a 401 to anyone else, as GitHub answers.
+ */
+async function serveGitOverHttp(root: string, user: string, token: string) {
+  const refused: string[] = []
+  const server = createServer((request, response) => {
+    if (request.headers.authorization !== `Basic ${Buffer.from(`${user}:${token}`).toString('base64')}`) {
+      refused.push(request.url ?? '')
+      response.writeHead(401, { 'WWW-Authenticate': 'Basic realm="GitHub"' }).end()
+      return
+    }
+    const address = new URL(request.url ?? '/', 'http://localhost')
+    const backend = spawn('git', ['http-backend'], {
+      env: {
+        ...process.env,
+        GIT_PROJECT_ROOT: root,
+        GIT_HTTP_EXPORT_ALL: '1',
+        PATH_INFO: address.pathname,
+        QUERY_STRING: address.search.slice(1),
+        REQUEST_METHOD: request.method ?? 'GET',
+        CONTENT_TYPE: request.headers['content-type'] ?? '',
+        HTTP_CONTENT_ENCODING: request.headers['content-encoding'] ?? '',
+        ...(request.headers['content-length'] ? { CONTENT_LENGTH: request.headers['content-length'] } : {}),
+        GIT_PROTOCOL: String(request.headers['git-protocol'] ?? ''),
+        // Who pushes, without which `git http-backend` takes no push.
+        REMOTE_USER: user,
+        REMOTE_ADDR: '127.0.0.1',
+      },
+    })
+    request.pipe(backend.stdin)
+    // What a CGI program writes: its headers, a blank line, then the body.
+    let head = Buffer.alloc(0)
+    let started = false
+    backend.stdout.on('data', (chunk: Buffer) => {
+      if (started) return void response.write(chunk)
+      head = Buffer.concat([head, chunk])
+      const end = head.indexOf('\r\n\r\n')
+      if (end < 0) return
+      started = true
+      const headers: Record<string, string> = {}
+      let status = 200
+      for (const line of head.subarray(0, end).toString('utf8').split('\r\n')) {
+        const colon = line.indexOf(':')
+        const name = line.slice(0, colon).trim()
+        const value = line.slice(colon + 1).trim()
+        if (name.toLowerCase() === 'status') status = Number.parseInt(value, 10)
+        else headers[name] = value
+      }
+      response.writeHead(status, headers)
+      response.write(head.subarray(end + 4))
+    })
+    backend.on('close', () => response.end())
+  })
+  const url = await listen(server)
+  return { url, refused }
+}
+
+/** A script in the place of `gh`, signed in nowhere, that writes down whatever it is asked. */
+async function signedOutGh(f: Fixture): Promise<string> {
+  await fs.mkdir(f.path('bin'), { recursive: true })
+  await fs.writeFile(path.join(f.path('bin'), 'gh'), `#!/bin/sh\necho "gh $*" >> '${f.path('gh.log')}'\necho 'You are not logged into any GitHub hosts.' >&2\nexit 1\n`, { mode: 0o755 })
+  return f.path('bin')
+}
+
+const openGitHubPreferences = async (page: Page): Promise<void> => {
+  await page.getByRole('tablist', { name: 'Open repositories' }).getByRole('button', { name: 'Preferences', exact: true }).click()
+  await page.getByTestId('preferences').waitFor()
+  await page.locator('.og-pref__nav').getByRole('button', { name: 'GitHub', exact: true }).click()
+  await page.getByTestId('preferences-github').waitFor()
+}
+
+/** The upstream of a branch, or empty while it has none. */
+const upstreamOf = (f: Fixture, branch: string): string => {
+  try {
+    return f.git(['rev-parse', '--abbrev-ref', `${branch}@{upstream}`]).trim()
+  } catch {
+    return ''
+  }
+}
+
+const invoke = (page: Page, method: string, args: unknown[]) => page.evaluate(([name, rest]) => window.opengit.invoke(name, rest), [method, args] as const)
+
+describe('signing in to GitHub in Preferences, instead of with the gh CLI', () => {
+  test('signs in through the browser with the device flow, then lists pull requests and issues with the token alone, and signs out', async () => {
+    const github = await standInGitHub()
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+      f.git(['remote', 'add', 'origin', 'https://github.com/octocat/demo.git'])
+    })
+    const bin = await signedOutGh(fixture)
+    app = await launchApp({
+      openPath: fixture.dir,
+      path: bin,
+      env: { OPENGIT_GITHUB_API_URL: github.url, OPENGIT_GITHUB_LOGIN_URL: github.url, OPENGIT_GITHUB_CLIENT_ID: 'opengit-test-client' },
+    })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    // Neither signed in here nor with gh: the panel says where to sign in.
+    await page.locator('[data-section="pull requests"]').getByText(/Sign in to GitHub in Preferences › GitHub/).waitFor()
+
+    await openGitHubPreferences(page)
+    await page.getByTestId('preferences-github').getByText('Not signed in').waitFor()
+    await page.getByRole('button', { name: 'Sign in with GitHub…' }).click()
+    // The code to enter is shown, and GitHub's page for it opened in the browser.
+    const code = page.getByTestId('github-device-code')
+    await code.getByText('WDJB-MJHT').waitFor()
+    await waitFor(
+      () => fs.readFile(path.join(app!.userDataDir, 'opened-links.txt'), 'utf8').catch(() => ''),
+      (links) => links.includes('https://github.com/login/device'),
+      'the device page to be opened',
+    )
+    // Approved in the browser: the account is signed in.
+    github.approve()
+    const account = page.getByTestId('github-account-github.com')
+    await account.waitFor()
+    expect(await page.getByTestId('preferences-github').innerText()).toContain('ada')
+    expect(await page.getByTestId('preferences-github').innerText()).toContain('signed in through the browser')
+    await code.waitFor({ state: 'detached' })
+
+    // Kept encrypted where the OS has a keychain; never otherwise in the settings.
+    const stored = await fs.readFile(path.join(app.userDataDir, 'github-accounts.json'), 'utf8')
+    expect(stored.includes(DEVICE_TOKEN)).toBe(!stored.includes('tokenEncrypted'))
+    expect(await fs.readFile(path.join(app.userDataDir, 'settings.json'), 'utf8').catch(() => '')).not.toContain(DEVICE_TOKEN)
+
+    // Back in the repository, the pull requests and the issue come from the API, asked with the token.
+    await page.getByRole('tab', { name: 'repo' }).click()
+    await page.getByTestId('pull-request-1').waitFor()
+    expect(await page.getByTestId('pull-request-2').innerText()).toContain('Rewrite everything')
+    await page.getByTestId('pull-request-2').getByRole('img', { name: 'Waiting for your review' }).waitFor()
+    await page.getByTestId('issue-7').waitFor()
+    const graphql = github.asked.filter((item) => item.path === '/graphql')
+    expect(graphql.length).toBeGreaterThan(0)
+    expect(graphql.every((item) => item.authorization === `Bearer ${DEVICE_TOKEN}`)).toBe(true)
+    expect(graphql.some((item) => item.query.includes('issues(') && item.variables.assignee === 'ada')).toBe(true)
+    // gh was never asked for them.
+    const log = await fs.readFile(fixture.path('gh.log'), 'utf8').catch(() => '')
+    expect(log).not.toMatch(/^gh (pr|issue|run) /m)
+
+    // Signed out, the token is forgotten and the panel asks to sign in again.
+    await openGitHubPreferences(page)
+    await account.getByRole('button', { name: 'Sign out' }).click()
+    await page.getByRole('dialog').getByRole('button', { name: 'Sign out' }).click()
+    await page.getByTestId('preferences-github').getByText('Not signed in').waitFor()
+    expect(await fs.readFile(path.join(app.userDataDir, 'github-accounts.json'), 'utf8')).not.toContain('ada')
+    await page.getByRole('tab', { name: 'repo' }).click()
+    await page.locator('[data-section="pull requests"]').getByText(/Sign in to GitHub in Preferences › GitHub/).waitFor()
+  })
+
+  test("pushes and pulls over HTTPS with a pasted token given to opengit's own git, leaving the git configuration alone", async () => {
+    const github = await standInGitHub()
+    let git: Awaited<ReturnType<typeof serveGitOverHttp>> | null = null
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      const first = f.commit('First', '2026-11-01T10:00:00Z')
+      f.gitIn(f.root, ['init', '-q', '--bare', '--initial-branch=main', 'demo.git'])
+      f.git(['push', '-q', f.path('demo.git'), 'main'])
+      git = await serveGitOverHttp(f.root, 'ada', PASTED_TOKEN)
+      f.git(['remote', 'add', 'origin', `${git.url}/demo.git`])
+      f.git(['update-ref', 'refs/remotes/origin/main', first])
+      f.git(['branch', '--set-upstream-to=origin/main', 'main'])
+      await f.write('answer.txt', '42\n')
+      f.commit('Answer', '2026-11-02T10:00:00Z')
+    })
+    const served = git!
+    app = await launchApp({
+      openPath: fixture.dir,
+      path: await signedOutGh(fixture),
+      // github.com's git, for this test, is the server above.
+      env: { OPENGIT_GITHUB_API_URL: github.url, OPENGIT_GITHUB_GIT_URL: served.url },
+    })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    const globalConfig = path.join(app.userDataDir, 'gitconfig')
+    const configBefore = await fs.readFile(globalConfig, 'utf8')
+
+    // Not signed in, git has nothing to give the server, which refuses it.
+    const refused = (await invoke(page, 'git.push', [fixture.dir, {}])) as { ok: boolean; error?: { message: string } }
+    expect(refused.ok).toBe(false)
+    expect(served.refused.length).toBeGreaterThan(0)
+
+    await openGitHubPreferences(page)
+    await page.getByRole('button', { name: 'Sign in with a token…' }).click()
+    const dialog = page.getByRole('dialog')
+    await dialog.getByLabel('Token').fill(PASTED_TOKEN)
+    await dialog.getByRole('button', { name: 'Sign in' }).click()
+    await page.getByTestId('github-account-github.com').waitFor()
+    expect(await page.getByTestId('preferences-github').innerText()).toContain('signed in with a token')
+    expect(github.asked.some((item) => item.path === '/user' && item.authorization === `Bearer ${PASTED_TOKEN}`)).toBe(true)
+
+    // Signed in, the push goes through with the token.
+    expect(await invoke(page, 'git.push', [fixture.dir, {}])).toMatchObject({ ok: true })
+    expect(fixture.gitIn(fixture.path('demo.git'), ['log', '--format=%s', '-1']).trim()).toBe('Answer')
+
+    // Someone else pushes; the pull brings it in, over the same server.
+    const other = fixture.path('other')
+    fixture.gitIn(fixture.root, ['clone', '-q', fixture.path('demo.git'), other])
+    await fs.writeFile(path.join(other, 'later.txt'), 'later\n')
+    fixture.gitIn(other, ['add', '-A'])
+    fixture.gitIn(other, ['commit', '-q', '-m', 'Later'])
+    fixture.gitIn(other, ['push', '-q', 'origin', 'main'])
+    expect(await invoke(page, 'git.pull', [fixture.dir, {}])).toMatchObject({ ok: true })
+    expect(fixture.git(['log', '--format=%s', '-1']).trim()).toBe('Later')
+
+    // Neither the global git configuration nor the repository's was written to.
+    expect(await fs.readFile(globalConfig, 'utf8')).toBe(configBefore)
+    expect(await fixture.read('.git/config')).not.toContain('credential')
+
+    // Signed out, git has the token no more.
+    await page.getByTestId('github-account-github.com').getByRole('button', { name: 'Sign out' }).click()
+    await page.getByRole('dialog').getByRole('button', { name: 'Sign out' }).click()
+    await page.getByTestId('preferences-github').getByText('Not signed in').waitFor()
+    const before = served.refused.length
+    expect(await invoke(page, 'git.fetch', [fixture.dir, {}])).toMatchObject({ ok: false })
+    expect(served.refused.length).toBeGreaterThan(before)
+  })
+
+  test("clones one of the signed-in account's repositories, picked from the list in the Clone dialog, over HTTPS with the token", async () => {
+    const github = await standInGitHub()
+    let git: Awaited<ReturnType<typeof serveGitOverHttp>> | null = null
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+      f.gitIn(f.root, ['init', '-q', '--bare', '--initial-branch=main', 'demo.git'])
+      f.git(['push', '-q', f.path('demo.git'), 'main'])
+      git = await serveGitOverHttp(f.root, 'ada', PASTED_TOKEN)
+      await fs.mkdir(f.path('clones'))
+    })
+    const served = git!
+    github.repositories.push(
+      { full_name: 'acme/website', name: 'website', owner: { login: 'acme' }, description: 'The marketing site', private: false, pushed_at: ago(60 * 24 * 3), clone_url: 'https://github.com/acme/website.git', ssh_url: 'git@github.com:acme/website.git' },
+      { full_name: 'octocat/demo', name: 'demo', owner: { login: 'octocat' }, description: 'A demonstration', private: true, pushed_at: ago(90), clone_url: `${served.url}/demo.git`, ssh_url: 'git@github.com:octocat/demo.git' },
+    )
+    app = await launchApp({ path: await signedOutGh(fixture), env: { OPENGIT_GITHUB_API_URL: github.url, OPENGIT_GITHUB_GIT_URL: served.url } })
+    const { page } = app
+    await page.getByTestId('welcome-view').waitFor()
+
+    // Not signed in, the dialog offers to sign in, and the URL can still be pasted.
+    await page.getByRole('button', { name: /Clone a repository/ }).click()
+    const dialog = page.getByRole('dialog')
+    await dialog.getByText('Sign in to GitHub to choose from your repositories').waitFor()
+    await dialog.getByRole('button', { name: 'Cancel' }).click()
+
+    expect(await invoke(page, 'github.signInWithToken', [{ host: 'github.com', token: PASTED_TOKEN }])).toMatchObject({ ok: true })
+
+    // Signed in, the account's repositories are listed, and the search narrows them.
+    await page.getByRole('button', { name: /Clone a repository/ }).click()
+    const picker = dialog.getByTestId('github-repository-picker')
+    await picker.getByRole('option', { name: 'octocat/demo, private' }).waitFor()
+    expect(await picker.getByRole('option').count()).toBe(2)
+    expect(github.asked.some((item) => item.path.startsWith('/user/repos?') && item.authorization === `Bearer ${PASTED_TOKEN}`)).toBe(true)
+    await picker.getByRole('textbox', { name: 'Search repositories' }).fill('demo')
+    await expect.poll(() => picker.getByRole('option').count()).toBe(1)
+
+    // Enter picks it, which fills in its address; SSH and back changes the address with it.
+    await picker.getByRole('textbox', { name: 'Search repositories' }).press('Enter')
+    const address = dialog.getByLabel('URL', { exact: true })
+    await expect.poll(() => address.inputValue()).toBe(`${served.url}/demo.git`)
+    await picker.getByRole('radio', { name: 'SSH' }).click()
+    await expect.poll(() => address.inputValue()).toBe('git@github.com:octocat/demo.git')
+    await picker.getByRole('radio', { name: 'HTTPS' }).click()
+    await expect.poll(() => address.inputValue()).toBe(`${served.url}/demo.git`)
+
+    // Cloned with the token git is given, it opens in a tab.
+    await dialog.getByRole('textbox', { name: 'Destination folder' }).fill(fixture.path('clones'))
+    await dialog.getByRole('button', { name: 'Clone', exact: true }).click()
+    const clone = path.join(await fs.realpath(fixture.path('clones')), 'demo')
+    await page.locator(`[data-tab-id="repo:${clone}"]`).waitFor()
+    expect(fixture.gitIn(clone, ['log', '--format=%s', '-1']).trim()).toBe('First')
+  })
+
+  test('reads, reviews and merges a pull request in the app, from the list and from its branch in the graph, with avatars and forks from GitHub', async () => {
+    const github = await standInGitHub()
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+      f.git(['branch', 'branch-1'])
+      f.git(['remote', 'add', 'origin', 'https://github.com/octocat/demo.git'])
+    })
+    app = await launchApp({ openPath: fixture.dir, path: await signedOutGh(fixture), env: { OPENGIT_GITHUB_API_URL: github.url } })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    expect(await invoke(page, 'github.signInWithToken', [{ host: 'github.com', token: PASTED_TOKEN }])).toMatchObject({ ok: true })
+    // Signed in after the repository opened: the panel is asked again, as a refresh does.
+    await page.locator('[data-section="pull requests"]').getByRole('button', { name: 'Refresh pull requests' }).click()
+
+    // The branch with a pull request is marked in the graph; its mark opens it in the app.
+    const mark = page.locator('[data-ref-name="branch-1"] [data-pull-request="1"]')
+    await page.getByRole('tab', { name: 'repo' }).click()
+    await page.keyboard.press('Escape')
+    await mark.waitFor()
+    // The author's avatar is looked up through one of their commits.
+    await expect.poll(() => page.getByTestId('graph-node').first().getAttribute('data-avatar')).toBe('https://avatars.example/ada.png')
+    await mark.click()
+    const view = page.getByTestId('pull-request-view')
+    await view.waitFor()
+    expect(await page.getByTestId('pull-request-title').innerText()).toContain('Answer the question')
+    expect(await page.getByTestId('pull-request-checks').innerText()).toContain('build')
+    expect(await page.getByTestId('pull-request-reviewers').innerText()).toContain('grace')
+    expect(await view.innerText()).toContain('Looks fine to me.')
+    // Its own author is not offered to approve it.
+    expect(await page.getByTestId('pull-request-approve').count()).toBe(0)
+
+    await view.getByRole('textbox', { name: 'Write a comment or review' }).fill('Thanks!')
+    await page.getByTestId('pull-request-comment-send').click()
+    await expect.poll(() => view.innerText()).toContain('Thanks!')
+    expect(github.asked.some((item) => item.method === 'POST' && item.path === '/repos/octocat/demo/issues/1/comments' && item.body.body === 'Thanks!')).toBe(true)
+
+    // Merged the way chosen, of those the repository allows, once confirmed.
+    expect(await page.getByRole('combobox', { name: 'Merge method' }).locator('option').allInnerTexts()).toEqual(['Create a merge commit', 'Squash and merge'])
+    await page.getByRole('combobox', { name: 'Merge method' }).selectOption('squash')
+    await page.getByTestId('pull-request-merge-button').click()
+    await page.getByRole('dialog').getByRole('button', { name: 'Squash and merge' }).click()
+    await expect.poll(() => page.getByTestId('pull-request-state').innerText()).toBe('Merged')
+    expect(github.asked.find((item) => item.method === 'PUT')).toMatchObject({ path: '/repos/octocat/demo/pulls/1/merge', body: { merge_method: 'squash' } })
+
+    // Another, from the list: someone else's, which can be approved.
+    await page.getByTestId('pull-request-2').click()
+    await expect.poll(() => page.getByTestId('pull-request-title').innerText()).toContain('Rewrite everything')
+    await page.getByTestId('pull-request-approve').click()
+    await expect.poll(() => page.getByTestId('pull-request-reviewers').innerText()).toContain('ada approved')
+    expect(github.asked.some((item) => item.path === '/repos/octocat/demo/pulls/2/reviews' && item.body.event === 'APPROVE')).toBe(true)
+
+    // Adding a remote offers the forks of the repository, named after their owner when picked.
+    await page.locator('[data-section="remote"]').getByRole('button', { name: 'Add remote' }).click()
+    const dialog = page.getByRole('dialog')
+    await dialog.getByRole('option', { name: 'linus/demo' }).click()
+    await expect.poll(() => dialog.getByLabel('URL', { exact: true }).inputValue()).toBe('https://github.com/linus/demo.git')
+    expect(await dialog.getByLabel('Name', { exact: true }).inputValue()).toBe('linus')
+    await dialog.getByRole('button', { name: 'Cancel' }).click()
+
+    // A public key is added to the account; the key never shows in the activity log.
+    const key = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOpengitTestKey ada@mac'
+    expect(await invoke(page, 'github.addSshKey', [{ host: 'github.com', title: 'laptop', key }])).toMatchObject({ ok: true })
+    expect(github.asked.find((item) => item.path === '/user/keys')?.body).toEqual({ title: 'laptop', key })
+    expect(await invoke(page, 'github.addSshKey', [{ host: 'github.com', title: 'x', key: 'not a key' }])).toMatchObject({ ok: false })
+  })
+
+  test('publishes a repository with no remote to GitHub, under the user, and pushes its branch there', async () => {
+    const github = await standInGitHub()
+    let git: Awaited<ReturnType<typeof serveGitOverHttp>> | null = null
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# notes\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+      f.gitIn(f.root, ['init', '-q', '--bare', '--initial-branch=main', 'notes.git'])
+      git = await serveGitOverHttp(f.root, 'ada', PASTED_TOKEN)
+    })
+    const served = git!
+    // What GitHub would make is, for this test, the empty repository on the server above.
+    github.created.set('notes', `${served.url}/notes.git`)
+    app = await launchApp({ openPath: fixture.dir, path: await signedOutGh(fixture), env: { OPENGIT_GITHUB_API_URL: github.url, OPENGIT_GITHUB_GIT_URL: served.url } })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    expect(await invoke(page, 'github.signInWithToken', [{ host: 'github.com', token: PASTED_TOKEN }])).toMatchObject({ ok: true })
+
+    await page.getByTestId('publish-to-github').click()
+    const dialog = page.getByRole('dialog')
+    expect(await dialog.getByRole('combobox', { name: 'Owner' }).locator('option').allInnerTexts()).toEqual(['ada', 'acme'])
+    await dialog.getByLabel('Name', { exact: true }).fill('notes')
+    await dialog.getByLabel('Description', { exact: true }).fill('My notes')
+    await dialog.getByRole('button', { name: 'Publish' }).click()
+    await dialog.waitFor({ state: 'detached' })
+    await expect.poll(() => fixture.gitIn(fixture.path('notes.git'), ['log', '--format=%s', '-1']).trim()).toBe('First')
+    expect(github.asked.find((item) => item.path === '/user/repos' && item.method === 'POST')?.body).toEqual({ name: 'notes', description: 'My notes', private: true, auto_init: false })
+    expect(fixture.git(['remote', 'get-url', 'origin']).trim()).toBe(`${served.url}/notes.git`)
+    // The upstream is set once the push is through, just after the server has the commit.
+    await expect.poll(() => upstreamOf(fixture, 'main')).toBe('origin/main')
+  })
+})

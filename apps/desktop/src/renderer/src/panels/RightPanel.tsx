@@ -1,0 +1,795 @@
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type ClipboardEvent, type KeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react'
+import type { FileChange } from '@opengit/core'
+import {
+  Archive,
+  ArrowDownAZ,
+  ArrowUpZA,
+  ChevronDown,
+  ChevronRight,
+  Ellipsis,
+  Folder,
+  FolderOpen,
+  GitCommitHorizontal,
+  List,
+  ListTree,
+  Loader2,
+  RotateCcw,
+  Search,
+  Sparkles,
+  Trash2,
+  TriangleAlert,
+  X,
+} from 'lucide-react'
+import { api, errorMessage } from '@renderer/api/client'
+import { useApp } from '@renderer/state/appStore'
+import { useBranchColors } from '@renderer/state/branchColors'
+import { commitStaged, discardAll, discardPaths, runOperation, stageAll, stagePaths, unstageAll, unstagePaths } from '@renderer/state/actions'
+import { stashChanges } from '@renderer/state/actions/stash'
+import { fileMenu } from '@renderer/state/actions/fileMenus'
+import { push } from '@renderer/state/actions/remote'
+import { rebasingBranch, useRepo, useRepoStore } from '@renderer/state/repoStore'
+import { openMenuAt, toast } from '@renderer/state/uiStore'
+import { Button, IconButton } from '@renderer/ui/Button'
+import { Checkbox } from '@renderer/ui/Field'
+import { EmptyState, SegmentedControl } from '@renderer/ui/Misc'
+import { aheadBehind, countLabel } from '@renderer/util/format'
+import { cx } from '@renderer/util/cx'
+import { matchesFileFilter } from '@renderer/util/fileFilter'
+import { buildFileTree, comparePaths, itemsUnder, joinCommitMessage, splitCommitMessage, type FileTreeNode } from '@renderer/util/fileTree'
+import { FileChangeRow, type ChangeSide } from './FileChangeRow'
+import '../styles/panels.css'
+
+/** The length past which a commit summary gets cut off in most places that show it. */
+const SUMMARY_LIMIT = 72
+const COMMIT_HEIGHT_KEY = 'og.commitPanel.height'
+const MIN_COMMIT_HEIGHT = 190
+
+function readCommitHeight(): number | null {
+  try {
+    const value = Number(localStorage.getItem(COMMIT_HEIGHT_KEY))
+    return value >= MIN_COMMIT_HEIGHT ? value : null
+  } catch {
+    return null
+  }
+}
+
+function saveCommitHeight(height: number): void {
+  try {
+    localStorage.setItem(COMMIT_HEIGHT_KEY, String(Math.round(height)))
+  } catch {
+    // Remembering the height is a convenience; without storage it starts from its natural height.
+  }
+}
+
+interface FileListProps {
+  files: readonly FileChange[]
+  side: ChangeSide
+  tree: boolean
+  descending: boolean
+  /** The path of the file whose diff is open from this list. */
+  selected: string | null
+  unsaved: (file: FileChange) => boolean
+  menu?: (file: FileChange) => (event: ReactMouseEvent) => void
+  renderActions: (file: FileChange) => ReactNode
+  /** The actions on a folder of the tree, for the files under it. */
+  renderFolderActions?: (files: FileChange[]) => ReactNode
+  onOpen: (file: FileChange) => void
+}
+
+/** The files of one group, by path or as a tree of folders. */
+function FileList({ files, side, tree, descending, selected, unsaved, menu, renderActions, renderFolderActions, onOpen }: FileListProps) {
+  const [closed, setClosed] = useState<ReadonlySet<string>>(new Set())
+  const toggle = (path: string) =>
+    setClosed((current) => {
+      const next = new Set(current)
+      if (next.has(path)) next.delete(path)
+      else next.add(path)
+      return next
+    })
+
+  const row = (file: FileChange, depth?: number) => (
+    <FileChangeRow
+      key={`${side}:${file.path}`}
+      file={file}
+      side={side}
+      depth={depth}
+      selected={selected === file.path}
+      unsaved={unsaved(file)}
+      onContextMenu={menu?.(file)}
+      onClick={() => onOpen(file)}
+      actions={renderActions(file)}
+    />
+  )
+
+  const nodes = useMemo(() => (tree ? buildFileTree(files, (file) => file.path, descending) : []), [files, tree, descending])
+  const sorted = useMemo(() => (tree ? [] : [...files].sort((a, b) => comparePaths(a.path, b.path, descending))), [files, tree, descending])
+
+  const renderNode = (node: FileTreeNode<FileChange>, depth: number): ReactNode => {
+    if (node.kind === 'file') return row(node.item, depth)
+    const open = !closed.has(node.path)
+    const Icon = open ? FolderOpen : Folder
+    return (
+      <div key={`${side}:${node.path}/`} role="group" aria-label={node.path}>
+        <div
+          className="og-row og-file og-file--folder"
+          style={{ paddingLeft: 6 + depth * 14 }}
+          data-folder={node.path}
+          role="button"
+          tabIndex={0}
+          aria-expanded={open}
+          onClick={() => toggle(node.path)}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter') toggle(node.path)
+          }}
+        >
+          {open ? <ChevronDown className="og-file__caret" aria-hidden /> : <ChevronRight className="og-file__caret" aria-hidden />}
+          <Icon className="og-status-icon" aria-hidden />
+          <span className="og-file__text">
+            <span className="og-file__name">{node.name}</span>
+          </span>
+          {renderFolderActions && <span className="og-row-actions og-row-action">{renderFolderActions(itemsUnder(node))}</span>}
+        </div>
+        {open && node.children.map((child) => renderNode(child, depth + 1))}
+      </div>
+    )
+  }
+
+  return (
+    <div className="og-files__list" data-testid={`${side}-files`}>
+      {tree ? nodes.map((node) => renderNode(node, 0)) : sorted.map((file) => row(file))}
+    </div>
+  )
+}
+
+interface ChangeGroupProps {
+  title: string
+  side: ChangeSide
+  /** The files the group lists, after the filter. */
+  shown: number
+  /** How many files the group holds in all. */
+  total: number
+  collapsed: boolean
+  onToggle: () => void
+  /** The bulk action on the right of the header. */
+  action?: ReactNode
+  note?: ReactNode
+  /** Grows to share the panel's height with the other groups. */
+  grow?: boolean
+  children: ReactNode
+}
+
+/** A header with its count and a bulk action, over a list of files that folds away. */
+function ChangeGroup({ title, side, shown, total, collapsed, onToggle, action, note, grow = true, children }: ChangeGroupProps) {
+  const Caret = collapsed ? ChevronRight : ChevronDown
+  return (
+    <section className={cx('og-files', grow && !collapsed && 'og-files--grow')} data-testid={`${side}-group`} aria-label={title}>
+      <div className="og-files__header">
+        <button type="button" className="og-files__toggle" aria-expanded={!collapsed} onClick={onToggle}>
+          <Caret className="og-files__caret" aria-hidden />
+          <span className="og-files__title">{title}</span>
+          <span className="og-files__count">({shown !== total ? `${shown} of ${total}` : total})</span>
+        </button>
+        <span className="og-files__tools">{action}</span>
+      </div>
+      {!collapsed && (
+        <div className="og-files__body">
+          {note && shown > 0 && <div className="og-side__note">{note}</div>}
+          {shown > 0 && children}
+        </div>
+      )}
+    </section>
+  )
+}
+
+/**
+ * The working tree's changes: what changed and on which branch, the
+ * unstaged and staged files by path or as a tree, and under them the commit's summary and
+ * description (or a stash of the changes).
+ */
+export function RightPanel() {
+  const store = useRepoStore()
+  const repoPath = useRepo((state) => state.path)
+  const status = useRepo((state) => state.status)
+  const operation = useRepo((state) => state.operation)
+  const drafts = useRepo((state) => state.drafts)
+  const view = useRepo((state) => state.view)
+  // Edits made in the app but not saved yet are marked on their files, wherever they are listed.
+  const hasUnsaved = (file: FileChange) => Boolean(drafts[file.path])
+  const branches = useRepo((state) => state.branches)
+  const latestCommit = useRepo((state) => state.commits[0])
+  const message = useRepo((state) => state.commitMessage)
+  const amend = useRepo((state) => state.amend)
+  const setCommitMessage = useRepo((state) => state.setCommitMessage)
+  const busy = useApp((state) => state.busy[repoPath])
+  const { changesView, pushAfterCommit } = useApp((state) => state.settings)
+  const updateSettings = useApp((state) => state.updateSettings)
+  const colorOf = useBranchColors()
+
+  // The filter narrows the file lists, and the lists' bulk actions with them.
+  const [fileFilter, setFileFilter] = useState('')
+  const [descending, setDescending] = useState(false)
+  const [collapsed, setCollapsed] = useState<Record<ChangeSide, boolean>>({ conflicted: false, unstaged: false, staged: false })
+  // While the AI writes a message, the button spins and the message box waits for it.
+  const [generating, setGenerating] = useState(false)
+  const [tab, setTab] = useState<'commit' | 'stash'>('commit')
+  const [showOptions, setShowOptions] = useState(false)
+  const [noVerify, setNoVerify] = useState(false)
+  const [signoff, setSignoff] = useState(false)
+  const [stashMessage, setStashMessage] = useState('')
+  const [stashSuggestion, setStashSuggestion] = useState('')
+  const [stashUntracked, setStashUntracked] = useState(true)
+  const [commitHeight, setCommitHeight] = useState<number | null>(readCommitHeight)
+  const panelRef = useRef<HTMLDivElement>(null)
+  const commitRef = useRef<HTMLDivElement>(null)
+  const descriptionRef = useRef<HTMLTextAreaElement>(null)
+
+  const files = status?.files ?? []
+  const unstaged = useMemo(() => files.filter((file) => file.unstaged || file.untracked), [files])
+  const staged = useMemo(() => files.filter((file) => file.staged), [files])
+  const conflicted = useMemo(() => files.filter((file) => file.conflicted), [files])
+  const underFilter = useMemo(() => files.filter((file) => matchesFileFilter(file, fileFilter)), [files, fileFilter])
+  const filtering = underFilter.length !== files.length
+  const shown = (list: readonly FileChange[]): FileChange[] => (filtering ? list.filter((file) => underFilter.includes(file)) : [...list])
+  const shownUnstaged = useMemo(() => shown(unstaged), [unstaged, underFilter, filtering])
+  const shownStaged = useMemo(() => shown(staged), [staged, underFilter, filtering])
+  const shownConflicted = useMemo(() => shown(conflicted), [conflicted, underFilter, filtering])
+  const pathsOf = (list: readonly FileChange[]): string[] => list.map((file) => file.path)
+
+  // A stopped rebase detaches HEAD without leaving its branch.
+  const rebasing = useRepo(rebasingBranch)
+  const branch = branches.find((item) => item.isLocal && (item.isCurrent || item.name === rebasing))
+  const detached = status?.head.type === 'detached' && !rebasing
+  const unborn = status?.head.type === 'unborn'
+  const headName = status && (status.head.type === 'branch' || status.head.type === 'unborn') ? status.head.name : ''
+  const headSha = status && status.head.type !== 'unborn' ? status.head.sha : null
+  const inMerge = operation?.type === 'merge'
+  const tracking = branch && (branch.ahead > 0 || branch.behind > 0) ? aheadBehind(branch.ahead, branch.behind) : ''
+
+  const { summary, description } = splitCommitMessage(message)
+  const setMessage = (nextSummary: string, nextDescription: string) => setCommitMessage(joinCommitMessage(nextSummary, nextDescription), amend)
+  const hasSomethingToCommit = amend || staged.length > 0 || Boolean(operation)
+  const canCommit = message.trim().length > 0 && hasSomethingToCommit && !busy
+  const remaining = SUMMARY_LIMIT - summary.length
+  const tree = changesView === 'tree'
+
+  const commitLabel = (() => {
+    const andPush = pushAfterCommit ? ' and Push' : ''
+    if (inMerge) return `Commit and Merge${andPush}`
+    if (amend) return `Amend Previous Commit${andPush}`
+    if (!hasSomethingToCommit) return 'Stage Changes to Commit'
+    if (operation) return `Commit Changes${andPush}`
+    if (!summary.trim()) return 'Type a Commit Message'
+    return `Commit Changes to ${countLabel(staged.length, 'File')}${andPush}`
+  })()
+
+  // The diff open over the graph, if it is of one of these files.
+  const openDiffOf = (side: 'staged' | 'unstaged'): string | null =>
+    view?.kind === 'diff' && view.target.kind === side ? (view.path ?? null) : null
+
+  const openDiff = (file: FileChange, target: 'staged' | 'unstaged') =>
+    store.getState().openView({ kind: 'diff', target: { kind: target }, path: file.path, title: file.path })
+
+  const toggleAmend = (next: boolean) => {
+    // Turning amend on with an empty message starts from the commit being amended.
+    const prefill = next && !message && latestCommit && headSha === latestCommit.sha ? latestCommit.message : message
+    setCommitMessage(prefill, next)
+  }
+
+  const commit = async () => {
+    if (!canCommit) return
+    const sha = await commitStaged(store, { noVerify, signoff })
+    if (sha && pushAfterCommit) await push(store)
+  }
+
+  const generateMessage = async () => {
+    if (generating) return
+    setGenerating(true)
+    try {
+      setCommitMessage(await api.ai.commitMessage(repoPath), amend)
+    } catch (error) {
+      toast('error', 'Could not generate a commit message', errorMessage(error))
+    } finally {
+      setGenerating(false)
+    }
+  }
+
+  // Stage All + Commit: every change goes in, then the commit is made as the button would make it.
+  const stageAllAndCommit = async () => {
+    if (busy || !message.trim()) return
+    await stageAll(store)
+    const sha = await commitStaged(store, { noVerify, signoff })
+    if (sha && pushAfterCommit) await push(store)
+  }
+
+  // Mod+Enter commits from the message; with Shift, it stages everything first.
+  const commitOnModEnter = (event: KeyboardEvent) => {
+    if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
+      event.preventDefault()
+      void (event.shiftKey ? stageAllAndCommit() : commit())
+      return true
+    }
+    return false
+  }
+
+  // A summary is one line: Enter moves on to the description, and a pasted message splits across the two.
+  const summaryKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (commitOnModEnter(event)) return
+    if (event.key === 'Enter') {
+      event.preventDefault()
+      descriptionRef.current?.focus()
+    }
+  }
+  const summaryPaste = (event: ClipboardEvent<HTMLInputElement>) => {
+    const text = event.clipboardData.getData('text')
+    if (!text.includes('\n')) return
+    event.preventDefault()
+    const input = event.currentTarget
+    const before = summary.slice(0, input.selectionStart ?? summary.length)
+    const after = summary.slice(input.selectionEnd ?? summary.length)
+    const pasted = splitCommitMessage(`${before}${text.replace(/\r\n/g, '\n')}${after}`)
+    setMessage(pasted.summary, [pasted.description, description].filter(Boolean).join('\n\n'))
+  }
+
+  // A suggested stash message, from the changes; with no AI provider it is a plain description of the files.
+  useEffect(() => {
+    if (tab !== 'stash' || status?.clean) return
+    let cancelled = false
+    api.ai.stashMessage(repoPath).then(
+      (text) => {
+        if (!cancelled) setStashSuggestion(text)
+      },
+      () => undefined,
+    )
+    return () => {
+      cancelled = true
+    }
+  }, [tab, repoPath, status?.clean])
+
+  const stash = async () => {
+    const saved = await stashChanges(store, { message: stashMessage || stashSuggestion, includeUntracked: stashUntracked })
+    if (saved) {
+      setStashMessage('')
+      setStashSuggestion('')
+    }
+  }
+
+  // The bar between the files and the commit message moves up and down.
+  const startResize = (event: ReactMouseEvent) => {
+    event.preventDefault()
+    const startY = event.clientY
+    const startHeight = commitRef.current?.getBoundingClientRect().height ?? MIN_COMMIT_HEIGHT
+    const max = Math.max(MIN_COMMIT_HEIGHT, (panelRef.current?.getBoundingClientRect().height ?? 600) - 160)
+    let height = startHeight
+    const move = (moved: MouseEvent) => {
+      height = Math.min(max, Math.max(MIN_COMMIT_HEIGHT, startHeight + startY - moved.clientY))
+      setCommitHeight(height)
+    }
+    const up = () => {
+      window.removeEventListener('mousemove', move)
+      window.removeEventListener('mouseup', up)
+      document.body.classList.remove('og-resizing-row')
+      saveCommitHeight(height)
+    }
+    window.addEventListener('mousemove', move)
+    window.addEventListener('mouseup', up)
+    document.body.classList.add('og-resizing-row')
+  }
+
+  // The file's menu opens under its "…" button, or at the pointer on a right-click.
+  const fileMenuAt = (file: FileChange, side: 'staged' | 'unstaged', x: number, y: number) => openMenuAt(x, y, fileMenu(store, file, side))
+  const rowMenu = (file: FileChange, side: 'staged' | 'unstaged') => (event: ReactMouseEvent) => {
+    event.stopPropagation()
+    const rect = (event.currentTarget as HTMLElement).getBoundingClientRect()
+    fileMenuAt(file, side, rect.left, rect.bottom + 2)
+  }
+  const rowContextMenu = (side: 'staged' | 'unstaged') => (file: FileChange) => (event: ReactMouseEvent) => {
+    event.preventDefault()
+    fileMenuAt(file, side, event.clientX, event.clientY)
+  }
+
+  const stop = (action: () => void) => (event: ReactMouseEvent) => {
+    event.stopPropagation()
+    action()
+  }
+
+  const takeSide = (file: FileChange, side: 'ours' | 'theirs') =>
+    stop(() => void runOperation(store, `Take ${side}`, () => api.git.takeConflictSide(repoPath, file.path, side), 'worktree'))
+
+  const toggleGroup = (side: ChangeSide) => setCollapsed((current) => ({ ...current, [side]: !current[side] }))
+
+  const shownFiles = shownConflicted.length + shownUnstaged.length + shownStaged.length
+
+  return (
+    <div className="og-side og-side--right og-wip" data-testid="commit-panel" ref={panelRef}>
+      <header className="og-wip__header">
+        <IconButton
+          icon={Trash2}
+          label={filtering ? `Discard the changes of the ${shownFiles} matching files` : 'Discard all changes'}
+          size="sm"
+          className="og-wip__discard"
+          disabled={shownFiles === 0}
+          onClick={() => void (filtering ? discardPaths(store, pathsOf([...shownUnstaged, ...shownStaged])) : discardAll(store))}
+          data-testid="discard-all"
+        />
+        <div className="og-wip__title og-commit__branch">
+          {detached ? (
+            <span className="og-commit__detached" data-tip="HEAD is not on a branch. Commits made here can be lost.">
+              <TriangleAlert className="og-btn__icon" aria-hidden />
+              {files.length > 0 ? `${countLabel(files.length, 'file change')} on detached HEAD` : 'Detached HEAD'}
+            </span>
+          ) : (
+            <>
+              <span>{files.length > 0 ? `${countLabel(files.length, 'file change')} on` : 'No changes on'}</span>
+              <span className="og-commit__branch-name" style={{ '--branch-color': `var(--branch-${branch ? colorOf(branch) : 0})` } as CSSProperties}>
+                {branch?.name ?? headName}
+              </span>
+              {tracking && <span className="og-commit__tracking">{tracking}</span>}
+            </>
+          )}
+        </div>
+        <span className="og-wip__header-spacer" aria-hidden />
+      </header>
+
+      {files.length > 0 && (
+        <div className="og-wip__toolbar">
+          <IconButton
+            icon={descending ? ArrowUpZA : ArrowDownAZ}
+            label={descending ? 'Sort files A to Z' : 'Sort files Z to A'}
+            size="sm"
+            onClick={() => setDescending((value) => !value)}
+            data-testid="sort-files"
+          />
+          <SegmentedControl
+            label="Show files"
+            className="og-wip__view"
+            value={changesView}
+            onChange={(value) => void updateSettings({ changesView: value })}
+            options={[
+              { value: 'path', label: 'Path', icon: List, tip: 'List files by their full path' },
+              { value: 'tree', label: 'Tree', icon: ListTree, tip: 'Group files under their folders' },
+            ]}
+          />
+          <div className="og-wip__filter">
+            <Search className="og-wip__filter-icon" aria-hidden />
+            <input
+              className="og-input"
+              placeholder="Filter"
+              aria-label="Filter files"
+              data-testid="file-filter"
+              value={fileFilter}
+              onChange={(event) => setFileFilter(event.target.value)}
+            />
+            {fileFilter && <IconButton icon={X} label="Clear the file filter" size="sm" className="og-wip__filter-clear" onClick={() => setFileFilter('')} />}
+          </div>
+        </div>
+      )}
+
+      <div className="og-wip__files">
+        {filtering && underFilter.length === 0 && (
+          <div className="og-side__note" role="status">
+            No files match “{fileFilter.trim()}”.
+          </div>
+        )}
+        {unborn && files.length === 0 && <EmptyState title="Nothing here yet">Add files, stage them, then write a summary and make the first commit.</EmptyState>}
+        {status?.clean && !unborn && (
+          <EmptyState title="Working directory clean" icon={Sparkles}>
+            Edit files, or drag a branch onto another to merge or rebase.
+          </EmptyState>
+        )}
+
+        {conflicted.length > 0 && (
+          <ChangeGroup
+            title="Conflicted Files"
+            side="conflicted"
+            shown={shownConflicted.length}
+            total={conflicted.length}
+            collapsed={collapsed.conflicted}
+            onToggle={() => toggleGroup('conflicted')}
+            grow={false}
+            // With no merge or rebase in progress, these are saved changes that conflicted as they were applied again.
+            note={
+              !operation &&
+              'These files conflicted when saved changes were applied again. Resolve them as you would any change; a copy is kept in the stash.'
+            }
+          >
+            <FileList
+              files={shownConflicted}
+              side="conflicted"
+              tree={tree}
+              descending={descending}
+              selected={null}
+              unsaved={hasUnsaved}
+              menu={rowContextMenu('unstaged')}
+              onOpen={(file) => store.getState().openView({ kind: 'merge', path: file.path })}
+              renderActions={(file) => (
+                <>
+                  <button type="button" className="og-btn og-btn--sm" onClick={takeSide(file, 'ours')} data-tip="Keep the current branch's version">
+                    Ours
+                  </button>
+                  <button type="button" className="og-btn og-btn--sm" onClick={takeSide(file, 'theirs')} data-tip="Keep the incoming version">
+                    Theirs
+                  </button>
+                </>
+              )}
+            />
+          </ChangeGroup>
+        )}
+
+        {files.length > 0 && (
+          <>
+            <ChangeGroup
+              title="Unstaged Files"
+              side="unstaged"
+              shown={shownUnstaged.length}
+              total={unstaged.length}
+              collapsed={collapsed.unstaged}
+              onToggle={() => toggleGroup('unstaged')}
+              // Under a filter, the bulk action takes the files shown and no others.
+              action={
+                shownUnstaged.length > 0 && (
+                  <Button
+                    size="sm"
+                    className="og-wip__bulk og-wip__bulk--stage"
+                    aria-label={filtering ? `Stage the ${shownUnstaged.length} matching files` : 'Stage all changes'}
+                    onClick={() => void (filtering ? stagePaths(store, pathsOf(shownUnstaged)) : stageAll(store))}
+                    data-testid="stage-all"
+                  >
+                    {filtering ? 'Stage Matching' : 'Stage All Changes'}
+                  </Button>
+                )
+              }
+            >
+              <FileList
+                files={shownUnstaged}
+                side="unstaged"
+                tree={tree}
+                descending={descending}
+                selected={openDiffOf('unstaged')}
+                unsaved={hasUnsaved}
+                menu={rowContextMenu('unstaged')}
+                onOpen={(file) => openDiff(file, 'unstaged')}
+                renderActions={(file) => (
+                  <>
+                    <IconButton icon={RotateCcw} label="Discard changes" size="sm" onClick={stop(() => void discardPaths(store, [file.path]))} />
+                    <IconButton icon={Ellipsis} label="More" size="sm" onClick={rowMenu(file, 'unstaged')} />
+                    <button
+                      type="button"
+                      className="og-btn og-btn--sm og-wip__row-btn og-wip__row-btn--stage"
+                      aria-label="Stage file"
+                      onClick={stop(() => void stagePaths(store, [file.path]))}
+                    >
+                      Stage File
+                    </button>
+                  </>
+                )}
+                renderFolderActions={(under) => (
+                  <button
+                    type="button"
+                    className="og-btn og-btn--sm og-wip__row-btn og-wip__row-btn--stage"
+                    aria-label="Stage folder"
+                    onClick={stop(() => void stagePaths(store, pathsOf(under)))}
+                  >
+                    Stage Folder
+                  </button>
+                )}
+              />
+            </ChangeGroup>
+
+            <ChangeGroup
+              title="Staged Files"
+              side="staged"
+              shown={shownStaged.length}
+              total={staged.length}
+              collapsed={collapsed.staged}
+              onToggle={() => toggleGroup('staged')}
+              action={
+                shownStaged.length > 0 && (
+                  <Button
+                    size="sm"
+                    className="og-wip__bulk og-wip__bulk--unstage"
+                    aria-label={filtering ? `Unstage the ${shownStaged.length} matching files` : 'Unstage all changes'}
+                    onClick={() => void (filtering ? unstagePaths(store, pathsOf(shownStaged)) : unstageAll(store))}
+                    data-testid="unstage-all"
+                  >
+                    {filtering ? 'Unstage Matching' : 'Unstage All Changes'}
+                  </Button>
+                )
+              }
+            >
+              <FileList
+                files={shownStaged}
+                side="staged"
+                tree={tree}
+                descending={descending}
+                selected={openDiffOf('staged')}
+                unsaved={hasUnsaved}
+                menu={rowContextMenu('staged')}
+                onOpen={(file) => openDiff(file, 'staged')}
+                renderActions={(file) => (
+                  <>
+                    <IconButton icon={Ellipsis} label="More" size="sm" onClick={rowMenu(file, 'staged')} />
+                    <button
+                      type="button"
+                      className="og-btn og-btn--sm og-wip__row-btn og-wip__row-btn--unstage"
+                      aria-label="Unstage file"
+                      onClick={stop(() => void unstagePaths(store, [file.path]))}
+                    >
+                      Unstage File
+                    </button>
+                  </>
+                )}
+                renderFolderActions={(under) => (
+                  <button
+                    type="button"
+                    className="og-btn og-btn--sm og-wip__row-btn og-wip__row-btn--unstage"
+                    aria-label="Unstage folder"
+                    onClick={stop(() => void unstagePaths(store, pathsOf(under)))}
+                  >
+                    Unstage Folder
+                  </button>
+                )}
+              />
+            </ChangeGroup>
+          </>
+        )}
+      </div>
+
+      <div
+        className="og-wip__splitter"
+        role="separator"
+        aria-orientation="horizontal"
+        aria-label="Resize the commit message"
+        onMouseDown={startResize}
+        onDoubleClick={() => {
+          setCommitHeight(null)
+          saveCommitHeight(0)
+        }}
+      />
+
+      <div className="og-wip__commit og-commit" ref={commitRef} style={commitHeight ? { height: commitHeight } : undefined}>
+        <div className="og-wip__tabs" role="tablist" aria-label="Commit or stash">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'commit'}
+            className={cx('og-wip__tab', tab === 'commit' && 'og-wip__tab--active')}
+            onClick={() => setTab('commit')}
+          >
+            <GitCommitHorizontal className="og-btn__icon" aria-hidden />
+            Commit
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'stash'}
+            aria-label="Stash"
+            data-tip="Stash the changes"
+            className={cx('og-wip__tab', tab === 'stash' && 'og-wip__tab--active')}
+            onClick={() => setTab('stash')}
+            data-testid="stash-tab"
+          >
+            <Archive className="og-btn__icon" aria-hidden />
+          </button>
+        </div>
+
+        {tab === 'commit' ? (
+          <div className="og-wip__form" role="tabpanel" aria-label="Commit">
+            <Checkbox label="Amend previous commit" checked={amend} onChange={toggleAmend} />
+
+            <div className="og-wip__message">
+              <div className="og-wip__summary">
+                <input
+                  className="og-wip__summary-input selectable"
+                  aria-label="Commit summary"
+                  placeholder={generating ? 'Generating a commit message…' : inMerge ? 'Merge commit summary' : unborn ? 'Initial commit summary' : 'Commit summary'}
+                  value={summary}
+                  readOnly={generating}
+                  aria-busy={generating}
+                  spellCheck={false}
+                  onChange={(event) => setMessage(event.target.value, description)}
+                  onKeyDown={summaryKeyDown}
+                  onPaste={summaryPaste}
+                  data-testid="commit-summary"
+                />
+                <span
+                  className={cx('og-wip__counter', remaining < 0 && 'og-wip__counter--over')}
+                  data-tip="Characters left before the summary gets cut off in most places that show it"
+                >
+                  {remaining}
+                </span>
+                <IconButton
+                  icon={generating ? Loader2 : Sparkles}
+                  label={generating ? 'Generating commit message…' : 'Generate commit message'}
+                  size="sm"
+                  className={cx('og-wip__ai', generating && 'og-commit__generating')}
+                  disabled={generating}
+                  aria-busy={generating}
+                  onClick={() => void generateMessage()}
+                  data-testid="generate-commit-message"
+                />
+              </div>
+              <textarea
+                ref={descriptionRef}
+                className="og-wip__description selectable"
+                aria-label="Commit description"
+                placeholder="Description"
+                value={description}
+                readOnly={generating}
+                spellCheck={false}
+                onChange={(event) => setMessage(summary, event.target.value)}
+                onKeyDown={commitOnModEnter}
+                data-testid="commit-description"
+              />
+            </div>
+
+            <div className="og-wip__options">
+              <button type="button" className="og-wip__options-toggle" aria-expanded={showOptions} onClick={() => setShowOptions((value) => !value)}>
+                {showOptions ? <ChevronDown className="og-btn__icon" aria-hidden /> : <ChevronRight className="og-btn__icon" aria-hidden />}
+                Commit options
+              </button>
+              {showOptions && (
+                <div className="og-wip__options-body">
+                  <Checkbox label="Skip git hooks (--no-verify)" checked={noVerify} onChange={setNoVerify} />
+                  <Checkbox label="Add a Signed-off-by line" checked={signoff} onChange={setSignoff} />
+                  <button
+                    type="button"
+                    className="og-link"
+                    onClick={() => setMessage(summary, `${description.trimEnd()}${description.trim() ? '\n\n' : ''}Co-authored-by: `)}
+                  >
+                    Add a co-author
+                  </button>
+                </div>
+              )}
+              <Checkbox label="Push after committing" checked={pushAfterCommit} onChange={(value) => void updateSettings({ pushAfterCommit: value })} />
+            </div>
+
+            <Button
+              variant="primary"
+              block
+              size="lg"
+              className="og-wip__commit-btn"
+              disabled={!canCommit}
+              onClick={() => void commit()}
+              data-testid="commit-button"
+            >
+              <GitCommitHorizontal className="og-btn__icon" aria-hidden />
+              {commitLabel}
+            </Button>
+          </div>
+        ) : (
+          <div className="og-wip__form" role="tabpanel" aria-label="Stash">
+            <div className="og-wip__message">
+              <textarea
+                className="og-wip__description selectable"
+                aria-label="Stash message"
+                placeholder={stashSuggestion || 'Stash message (optional)'}
+                value={stashMessage}
+                spellCheck={false}
+                onChange={(event) => setStashMessage(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
+                    event.preventDefault()
+                    void stash()
+                  }
+                }}
+              />
+            </div>
+            <Checkbox label="Include untracked files" checked={stashUntracked} onChange={setStashUntracked} />
+            <Button
+              variant="primary"
+              block
+              size="lg"
+              className="og-wip__commit-btn"
+              disabled={Boolean(status?.clean) || Boolean(busy)}
+              onClick={() => void stash()}
+              data-testid="stash-changes"
+            >
+              <Archive className="og-btn__icon" aria-hidden />
+              Stash Changes
+            </Button>
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}

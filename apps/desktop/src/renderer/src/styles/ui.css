@@ -1,0 +1,836 @@
+/* Shared UI primitives: buttons, fields, dialogs, menus, toasts, tooltips. */
+
+@keyframes og-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes og-pop-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes og-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* Buttons */
+.og-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 12px;
+  border: 1px solid transparent;
+  border-radius: var(--radius);
+  background: var(--bg-raised);
+  color: var(--text);
+  font-family: inherit;
+  font-size: var(--font-size-ui);
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background 0.12s var(--ease),
+    border-color 0.12s var(--ease),
+    color 0.12s var(--ease);
+}
+
+.og-btn:hover {
+  background: var(--bg-hover);
+}
+
+.og-btn:active {
+  background: var(--bg-active);
+}
+
+.og-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.og-btn:focus-visible,
+.og-icon-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.og-btn--primary {
+  background: var(--accent);
+  color: var(--accent-fg);
+  font-weight: 600;
+}
+
+.og-btn--primary:hover {
+  background: var(--accent-hover);
+}
+
+.og-btn--danger {
+  background: var(--danger);
+  color: #fff;
+  font-weight: 600;
+}
+
+.og-btn--danger:hover {
+  filter: brightness(1.1);
+}
+
+.og-btn--ghost {
+  background: transparent;
+  color: var(--text-muted);
+}
+
+.og-btn--ghost:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.og-btn--outline {
+  background: transparent;
+  border-color: var(--border-soft);
+}
+
+.og-btn--outline:hover {
+  border-color: var(--text-faint);
+  background: transparent;
+}
+
+.og-btn--sm {
+  height: 24px;
+  padding: 0 8px;
+  font-size: var(--font-size-sm);
+}
+
+.og-btn--lg {
+  height: 34px;
+  padding: 0 18px;
+  font-size: 14px;
+}
+
+.og-btn--block {
+  width: 100%;
+}
+
+.og-btn__icon {
+  width: 15px;
+  height: 15px;
+  flex: none;
+}
+
+/* Icon buttons */
+.og-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  flex: none;
+  transition:
+    background 0.12s var(--ease),
+    color 0.12s var(--ease);
+}
+
+.og-icon-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.og-icon-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.og-icon-btn--sm {
+  width: 22px;
+  height: 22px;
+}
+
+.og-icon-btn--sm .og-btn__icon {
+  width: 14px;
+  height: 14px;
+}
+
+.og-icon-btn--accent {
+  color: var(--accent);
+}
+
+.og-icon-btn--accent:hover {
+  color: var(--accent-hover);
+  background: var(--accent-soft);
+}
+
+.og-icon-btn--open {
+  background: var(--bg-active);
+  color: var(--text);
+}
+
+/* Actions that only appear when their row is hovered or focused. */
+.og-row-action {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.og-row:hover .og-row-action,
+.og-row:focus-within .og-row-action,
+.og-row--active .og-row-action {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.og-row {
+  display: flex;
+  align-items: center;
+  height: 26px;
+  padding: 0 6px 0 10px;
+  gap: 6px;
+  border-radius: var(--radius);
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.og-row:hover {
+  background: var(--bg-hover);
+}
+
+.og-row--active,
+.og-row--active:hover {
+  background: var(--bg-active);
+}
+
+.og-row__label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Fields */
+.og-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.og-field__label {
+  font-size: var(--font-size-sm);
+  font-weight: 500;
+  color: var(--text-muted);
+}
+
+.og-hint {
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+  line-height: 1.4;
+}
+
+.og-error-text {
+  font-size: var(--font-size-sm);
+  color: var(--danger);
+  white-space: pre-wrap;
+  user-select: text;
+}
+
+.og-input,
+.og-textarea,
+.og-select {
+  width: 100%;
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius);
+  background: var(--bg-input);
+  color: var(--text);
+  font-family: inherit;
+  font-size: var(--font-size-ui);
+  outline: none;
+  transition:
+    border-color 0.12s var(--ease),
+    box-shadow 0.12s var(--ease);
+}
+
+.og-input:hover,
+.og-textarea:hover,
+.og-select:hover {
+  border-color: var(--text-faint);
+}
+
+.og-input:focus,
+.og-textarea:focus,
+.og-select:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.og-input::placeholder,
+.og-textarea::placeholder {
+  color: var(--text-faint);
+}
+
+.og-input--invalid {
+  border-color: var(--danger);
+}
+
+.og-input--mono,
+.og-textarea--mono {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-mono);
+}
+
+.og-textarea {
+  height: auto;
+  min-height: 56px;
+  padding: 6px 8px;
+  line-height: 1.5;
+  resize: vertical;
+  user-select: text;
+}
+
+.og-input-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.og-input-wrap__icon {
+  position: absolute;
+  left: 8px;
+  width: 14px;
+  height: 14px;
+  color: var(--text-faint);
+  pointer-events: none;
+}
+
+.og-input-wrap__icon + .og-input {
+  padding-left: 27px;
+}
+
+.og-input-wrap .og-btn {
+  flex: none;
+}
+
+.og-select {
+  appearance: none;
+  padding-right: 24px;
+  background-image: linear-gradient(45deg, transparent 50%, var(--text-muted) 50%),
+    linear-gradient(135deg, var(--text-muted) 50%, transparent 50%);
+  background-position:
+    calc(100% - 13px) 12px,
+    calc(100% - 8px) 12px;
+  background-size: 5px 5px;
+  background-repeat: no-repeat;
+}
+
+/* Checkboxes and radios */
+.og-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  cursor: pointer;
+  color: var(--text);
+}
+
+.og-check__input {
+  width: 14px;
+  height: 14px;
+  margin: 2px 0 0;
+  accent-color: var(--accent);
+  flex: none;
+  cursor: pointer;
+}
+
+.og-radio-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.og-radio {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: var(--radius);
+  cursor: pointer;
+}
+
+.og-radio:hover {
+  background: var(--bg-hover);
+}
+
+.og-radio__description {
+  display: block;
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+}
+
+/* Segmented control */
+.og-segmented {
+  display: inline-flex;
+  padding: 2px;
+  gap: 2px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius);
+  background: var(--bg-input);
+}
+
+.og-segmented__item {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 22px;
+  min-width: 26px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: var(--font-size-sm);
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.og-segmented__item:hover {
+  color: var(--text);
+}
+
+.og-segmented__item--active {
+  background: var(--bg-active);
+  color: var(--text-strong);
+}
+
+/* Toggle switch */
+.og-toggle {
+  position: relative;
+  width: 34px;
+  height: 18px;
+  padding: 0;
+  border: 1px solid var(--border-soft);
+  border-radius: 9px;
+  background: var(--bg-input);
+  cursor: pointer;
+  transition: background 0.15s var(--ease);
+}
+
+.og-toggle:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.og-toggle--on {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.og-toggle__knob {
+  position: absolute;
+  top: 1px;
+  left: 1px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #fff;
+  transition: transform 0.15s var(--ease);
+}
+
+.og-toggle--on .og-toggle__knob {
+  transform: translateX(16px);
+}
+
+/* Dialogs */
+.og-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(0, 0, 0, 0.5);
+  animation: og-fade-in 0.1s;
+}
+
+.og-dialog {
+  display: flex;
+  flex-direction: column;
+  width: 460px;
+  max-width: calc(100vw - 48px);
+  max-height: calc(100vh - 64px);
+  background: var(--bg-panel);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow);
+  animation: og-pop-in 0.14s var(--ease);
+}
+
+.og-dialog--sm {
+  width: 380px;
+}
+
+.og-dialog--lg {
+  width: 680px;
+}
+
+.og-dialog__header {
+  padding: 18px 20px 0;
+}
+
+.og-dialog__title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.og-dialog__description {
+  margin-top: 6px;
+  color: var(--text-muted);
+  font-size: var(--font-size-ui);
+  line-height: 1.5;
+  white-space: pre-wrap;
+}
+
+.og-dialog__body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 20px;
+  overflow: auto;
+}
+
+.og-dialog__footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 0 20px 16px;
+}
+
+/* Menus */
+.og-menu {
+  position: fixed;
+  z-index: 200;
+  min-width: 190px;
+  max-height: calc(100vh - 8px);
+  padding: 4px;
+  overflow-y: auto;
+  background: var(--bg-raised);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow);
+  animation: og-fade-in 0.08s;
+}
+
+.og-menu__item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 26px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text);
+  font-family: inherit;
+  font-size: var(--font-size-ui);
+  text-align: left;
+  white-space: nowrap;
+  cursor: default;
+}
+
+.og-menu__item--active {
+  background: var(--accent);
+  color: var(--accent-fg);
+}
+
+.og-menu__item--active .og-menu__icon,
+.og-menu__item--active .og-menu__check,
+.og-menu__item--active .og-menu__shortcut,
+.og-menu__item--active .og-menu__arrow {
+  color: inherit;
+}
+
+.og-menu__item--disabled {
+  color: var(--text-faint);
+}
+
+.og-menu__item--danger {
+  color: var(--danger);
+}
+
+.og-menu__item--danger.og-menu__item--active {
+  background: var(--danger);
+  color: #fff;
+}
+
+.og-menu__icon {
+  display: inline-flex;
+  width: 14px;
+  height: 14px;
+  flex: none;
+  color: var(--text-muted);
+}
+
+.og-menu__icon svg {
+  width: 100%;
+  height: 100%;
+}
+
+.og-menu__check {
+  display: inline-flex;
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+
+.og-menu__shortcut {
+  margin-left: auto;
+  padding-left: 20px;
+  font-size: var(--font-size-xs);
+  color: var(--text-faint);
+}
+
+.og-menu__arrow {
+  margin-left: auto;
+  padding-left: 16px;
+  display: inline-flex;
+  width: 12px;
+  height: 12px;
+  color: var(--text-muted);
+}
+
+.og-menu__separator {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--border-soft);
+}
+
+.og-menu__label {
+  padding: 6px 8px 2px;
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-faint);
+}
+
+/* Tooltips */
+.og-tooltip {
+  position: fixed;
+  z-index: 400;
+  max-width: 440px;
+  padding: 4px 8px;
+  background: var(--tooltip-bg);
+  color: #f3f5f8;
+  font-size: var(--font-size-sm);
+  line-height: 1.45;
+  white-space: pre-wrap;
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  pointer-events: none;
+  animation: og-fade-in 0.08s;
+}
+
+/* Toasts */
+.og-toasts {
+  position: fixed;
+  /* Bottom centre of the window, which is the foot of the centre view: clear of the commit panel
+     and of the actions at the foot of views such as the merge tool. */
+  left: 50%;
+  bottom: 16px;
+  translate: -50%;
+  z-index: 300;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 380px;
+  max-width: calc(100vw - 32px);
+}
+
+.og-toast {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 10px 10px 12px;
+  background: var(--bg-raised);
+  border: 1px solid var(--border-soft);
+  border-left: 3px solid var(--accent);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  animation: og-pop-in 0.16s var(--ease);
+}
+
+.og-toast--error {
+  border-left-color: var(--danger);
+}
+
+.og-toast--success {
+  border-left-color: var(--success);
+}
+
+.og-toast--warning {
+  border-left-color: var(--warning);
+}
+
+.og-toast__message {
+  flex: 1;
+  min-width: 0;
+  padding-top: 3px;
+  color: var(--text-strong);
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+.og-toast__detail {
+  margin-top: 4px;
+  max-height: 180px;
+  overflow: auto;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+/* Banners */
+.og-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 12px;
+  background: var(--bg-raised);
+  border-bottom: 1px solid var(--border);
+  color: var(--text);
+  font-size: var(--font-size-ui);
+}
+
+.og-banner--warning {
+  background: color-mix(in srgb, var(--warning) 18%, var(--bg-raised));
+}
+
+.og-banner--danger {
+  background: color-mix(in srgb, var(--danger) 20%, var(--bg-raised));
+}
+
+.og-banner--info {
+  background: color-mix(in srgb, var(--accent) 16%, var(--bg-raised));
+}
+
+.og-banner__text {
+  flex: 1;
+  min-width: 0;
+}
+
+/* Small shared bits */
+/* A block of its own: inline elements ignore width and height, which would collapse it into a line. */
+.og-spinner {
+  display: inline-block;
+  width: 14px;
+  height: 14px;
+  border: 2px solid var(--text-faint);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: og-spin 0.7s linear infinite;
+  flex: none;
+}
+
+.og-kbd {
+  display: inline-block;
+  min-width: 18px;
+  padding: 0 4px;
+  border: 1px solid var(--border-soft);
+  border-bottom-width: 2px;
+  border-radius: 3px;
+  background: var(--bg-input);
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  line-height: 16px;
+  text-align: center;
+}
+
+.og-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 32px 24px;
+  color: var(--text-muted);
+  text-align: center;
+  line-height: 1.5;
+}
+
+.og-empty__title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.og-empty__icon {
+  width: 32px;
+  height: 32px;
+  color: var(--text-faint);
+}
+
+.og-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 8px;
+  background: var(--bg-active);
+  color: var(--text-muted);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+}
+
+.og-truncate {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.og-muted {
+  color: var(--text-muted);
+}
+
+.og-faint {
+  color: var(--text-faint);
+}
+
+.og-danger {
+  color: var(--danger);
+}
+
+/* A link below a dialog's fields, such as one to the preferences the dialog depends on. */
+.og-dialog__link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  align-self: flex-start;
+}

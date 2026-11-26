@@ -1,0 +1,91 @@
+/* Issues: where the list starts from in the left panel, and an issue read in the centre. */
+
+.og-issues__scope {
+  margin: 2px 10px 4px;
+}
+
+.og-issue__article {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 20px 32px 48px;
+}
+
+.og-issue__meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 4px;
+  color: var(--text-muted);
+  font-size: var(--font-size-sm);
+}
+
+.og-issue__author {
+  color: var(--text-strong);
+  font-weight: 600;
+}
+
+.og-issue__text {
+  padding: 12px 0 20px;
+  border-bottom: 1px solid var(--border-soft);
+}
+
+/* The text reads as one page with what was said about it: the Markdown does not scroll in its own right here. */
+.og-issue .og-markdown {
+  flex: none;
+  overflow: visible;
+  padding: 0;
+  background: transparent;
+}
+
+.og-issue__heading {
+  margin: 20px 0 0;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border-soft);
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.og-issue__comment {
+  padding: 14px 0;
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.og-issue__who {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+  margin-bottom: 6px;
+  font-size: var(--font-size-sm);
+}
+
+.og-issue__when {
+  color: var(--text-faint);
+}
+
+.og-issue__composer {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 20px;
+}
+
+.og-issue__comment-box {
+  height: auto;
+  min-height: 72px;
+  padding: 6px 8px;
+  resize: vertical;
+  font: inherit;
+  line-height: 1.5;
+}
+
+.og-issue__actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}

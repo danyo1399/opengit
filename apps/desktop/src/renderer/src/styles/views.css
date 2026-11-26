@@ -1,0 +1,589 @@
+/* Views shown in the centre of the repository, around the commit graph. */
+
+.og-view {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+}
+
+.og-view__header {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  height: 40px;
+  padding: 0 10px;
+  background: var(--bg-panel);
+  border-bottom: 1px solid var(--border);
+}
+
+.og-view__title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.og-view__actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+}
+
+.og-view__body {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+}
+
+.og-view__main {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+}
+
+.og-add {
+  color: var(--success);
+}
+
+.og-del {
+  color: var(--danger);
+}
+
+/* Commit graph */
+.og-graph {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+}
+
+.og-graph__bar {
+  position: relative;
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  height: 36px;
+  padding: 0 10px 0 12px;
+  background: var(--bg-panel);
+  border-bottom: 1px solid var(--border);
+}
+
+.og-graph__search-icon {
+  position: absolute;
+  left: 22px;
+  width: 14px;
+  height: 14px;
+  color: var(--text-faint);
+  pointer-events: none;
+}
+
+.og-graph__search {
+  flex: 1;
+  max-width: 420px;
+  height: 26px;
+  padding-left: 27px;
+  background: var(--bg-input);
+}
+
+.og-graph__clear {
+  margin-left: -40px;
+}
+
+.og-graph__results {
+  font-size: var(--font-size-sm);
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.og-graph__canvas {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+}
+
+/* Changed-file list beside a diff */
+.og-difflist {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  width: 260px;
+  min-height: 0;
+  border-right: 1px solid var(--border);
+  background: var(--bg-panel);
+}
+
+.og-difflist__header {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 12px;
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+  color: var(--text-muted);
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.og-difflist__scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 4px 6px;
+}
+
+.og-difflist__row {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+}
+
+.og-diffstat {
+  display: inline-flex;
+  flex: none;
+  gap: 6px;
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+}
+
+/* Commit details, in the right panel */
+.og-commitpanel {
+  overflow: hidden;
+}
+
+.og-commitpanel__header {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  height: 40px;
+  padding: 0 6px 0 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.og-commitpanel__title {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.og-commitpanel__actions {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.og-commitpanel__compare {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border-soft);
+  font-size: var(--font-size-sm);
+}
+
+.og-commitpanel__changes {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.og-commitpanel__changes .og-difflist {
+  flex: 1;
+  width: auto;
+  border-right: 0;
+}
+
+/* Several commits selected, in the right panel */
+.og-multicommit__list {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 40%;
+  overflow-y: auto;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-panel);
+}
+
+.og-multicommit__card {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: var(--radius);
+  background: var(--bg-raised);
+  font: inherit;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+}
+
+.og-multicommit__card:hover {
+  background: var(--bg-hover);
+}
+
+.og-multicommit__avatar {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 4px;
+  object-fit: cover;
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+  color: #fff;
+}
+
+.og-multicommit__text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.og-multicommit__summary {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--text-strong);
+}
+
+.og-multicommit__meta {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+}
+
+.og-multicommit__sha {
+  flex: none;
+  align-self: flex-start;
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.og-commitinfo {
+  flex: none;
+  max-height: 40%;
+  overflow-y: auto;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-panel);
+}
+
+.og-commitinfo__message {
+  margin: 0 0 8px;
+  font: inherit;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--text-strong);
+}
+
+.og-commitinfo__meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  font-size: var(--font-size-sm);
+  color: var(--text-muted);
+}
+
+.og-commitinfo__refs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+  font-size: var(--font-size-sm);
+}
+
+.og-commitinfo__ref {
+  padding: 0 7px;
+  border: 1px solid var(--accent);
+  border-radius: 9px;
+  color: var(--accent);
+  line-height: 16px;
+}
+
+.og-commitinfo__ref--tag {
+  border-color: var(--warning);
+  color: var(--warning);
+}
+
+.og-commitinfo__parents {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-muted);
+}
+
+/* AI explanation of a commit */
+.og-explain {
+  flex: none;
+  max-height: 30%;
+  overflow-y: auto;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--border);
+  border-left: 3px solid var(--accent);
+  background: var(--bg-panel);
+  font-size: var(--font-size-sm);
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* File history */
+.og-history {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 1px;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 6px;
+}
+
+.og-history__row {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+}
+
+.og-history__sha {
+  flex: none;
+  width: 62px;
+  color: var(--accent);
+  font-size: var(--font-size-xs);
+}
+
+.og-history__author {
+  flex: none;
+  width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text-muted);
+  font-size: var(--font-size-sm);
+}
+
+.og-history__date {
+  flex: none;
+  width: 100px;
+  text-align: right;
+  color: var(--text-muted);
+  font-size: var(--font-size-sm);
+}
+
+/* Text search */
+.og-searchview__form {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 12px 20px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-panel);
+}
+
+.og-searchview__form .og-field {
+  flex: 1 1 320px;
+}
+
+.og-searchview__options {
+  display: flex;
+  gap: 16px;
+  padding-bottom: 4px;
+}
+
+.og-searchview__results {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 6px;
+}
+
+.og-searchview__path {
+  padding: 8px 10px 2px;
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+}
+
+.og-searchview__match {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+}
+
+.og-searchview__line {
+  flex: none;
+  width: 44px;
+  text-align: right;
+  color: var(--text-faint);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+}
+
+/* Interactive rebase */
+.og-rebase__hint {
+  flex: none;
+  padding: 8px 16px;
+  font-size: var(--font-size-sm);
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.og-rebase > .og-error-text {
+  flex: none;
+  padding: 6px 16px;
+}
+
+.og-rebase__list {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 4px;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 8px 10px;
+}
+
+.og-rebase__row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius);
+  background: var(--bg-panel);
+}
+
+.og-rebase__row--dropped {
+  opacity: 0.5;
+}
+
+.og-rebase__row--dragging {
+  opacity: 0.4;
+  border-style: dashed;
+}
+
+.og-rebase__grip {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  color: var(--text-faint);
+  cursor: grab;
+}
+
+/* More specific than the base `.og-select`, so the dropdown keeps its width whatever the stylesheet order. */
+.og-rebase__row select.og-rebase__action {
+  flex: none;
+  width: 112px;
+  height: 24px;
+}
+
+.og-rebase__sha {
+  flex: none;
+  width: 62px;
+  color: var(--accent);
+  font-size: var(--font-size-xs);
+}
+
+/* Takes the remaining width; the message is cut short rather than pushing the row wide. */
+.og-rebase__row > .og-truncate {
+  flex: 1;
+  min-width: 0;
+}
+
+.og-rebase__message {
+  flex: 1;
+  min-height: 40px;
+}
+
+/* Merge tool */
+.og-mergeview__files {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  width: 240px;
+  min-height: 0;
+  overflow-y: auto;
+  padding-bottom: 6px;
+  border-right: 1px solid var(--border);
+  background: var(--bg-panel);
+}
+
+.og-mergeview__file {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+}
+
+.og-fileview__truncated {
+  flex: none;
+  padding: 4px 12px;
+  background: var(--bg-panel);
+  border-top: 1px solid var(--border);
+}
+
+/* Shown above a file that has edits waiting to be saved. */
+.og-fileview__unsaved {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--border-soft);
+}
+
+/* The encoding a file is shown and saved in, in the file view's toolbar. */
+.og-fileview__encoding {
+  width: auto;
+  max-width: 176px;
+  margin-right: 4px;
+}

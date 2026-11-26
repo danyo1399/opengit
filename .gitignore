@@ -1,0 +1,9 @@
+node_modules/
+out/
+dist/
+coverage/
+*.log
+.DS_Store
+apps/desktop/tests/.screenshots/
+apps/desktop/out-*/
+apps/desktop/release/

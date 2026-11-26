@@ -1,0 +1,587 @@
+import { promises as fs } from 'node:fs'
+import path from 'node:path'
+import { afterEach, describe, expect, test } from 'vitest'
+import { createFixture, cleanupFixtures, serveRemote, type Fixture } from './fixture'
+import { AI_KEY, configureAi, launchApp, standInAi, waitFor, type AiForm, type LaunchedApp } from './harness'
+
+let app: LaunchedApp | null = null
+
+afterEach(async () => {
+  await app?.close()
+  app = null
+  await cleanupFixtures()
+})
+
+type Page = LaunchedApp['page']
+
+const ago = (minutes: number): string => new Date(Date.now() - minutes * 60_000).toISOString()
+const address = (kind: 'pull' | 'issues', number: number): string => `https://github.com/octocat/demo/${kind}/${number}`
+
+/**
+ * What the signed-in user "ada" has on octocat/demo, as `gh` would tell it: a pull request of
+ * their own whose checks pass, a draft waiting for their review that conflicts and fails its
+ * checks, and an issue assigned to them. A stand-in answers with this and records what it was
+ * asked: opengit's reading of `gh` is what is checked, not GitHub.
+ */
+const PULL_REQUESTS = [
+  {
+    number: 1,
+    title: 'Answer the question',
+    state: 'OPEN',
+    isDraft: false,
+    author: { login: 'ada' },
+    headRefName: 'feature/answer',
+    headRefOid: '1'.repeat(40),
+    headRepository: { name: 'demo' },
+    headRepositoryOwner: { login: 'octocat' },
+    isCrossRepository: false,
+    baseRefName: 'main',
+    reviewDecision: 'APPROVED',
+    mergeable: 'MERGEABLE',
+    statusCheckRollup: [{ conclusion: 'SUCCESS' }],
+    additions: 10,
+    deletions: 2,
+    changedFiles: 1,
+    createdAt: ago(300),
+    updatedAt: ago(20),
+    url: address('pull', 1),
+  },
+  {
+    number: 2,
+    title: 'Rewrite everything',
+    state: 'OPEN',
+    isDraft: true,
+    author: { login: 'linus' },
+    headRefName: 'rewrite',
+    headRefOid: '2'.repeat(40),
+    headRepository: { name: 'demo' },
+    headRepositoryOwner: { login: 'octocat' },
+    isCrossRepository: false,
+    baseRefName: 'main',
+    reviewDecision: 'REVIEW_REQUIRED',
+    mergeable: 'CONFLICTING',
+    statusCheckRollup: [{ conclusion: 'FAILURE' }, { status: 'IN_PROGRESS' }],
+    additions: 900,
+    deletions: 850,
+    changedFiles: 40,
+    createdAt: ago(200),
+    updatedAt: ago(5),
+    url: address('pull', 2),
+  },
+]
+
+/** What the signed-in user "ada" is assigned to on octocat/demo: an open bug. */
+const ISSUES = [
+  {
+    number: 7,
+    title: 'Nothing works',
+    state: 'OPEN',
+    stateReason: '',
+    author: { login: 'linus' },
+    url: address('issues', 7),
+    createdAt: ago(400),
+    updatedAt: ago(50),
+    labels: [{ name: 'bug' }],
+    assignees: [{ login: 'ada' }],
+  },
+]
+
+/** Another open issue of octocat/demo, of someone else's and assigned to no one; and two that were closed, each in its way. */
+const OTHER_ISSUE = {
+  number: 12,
+  title: 'Add a dark theme',
+  state: 'OPEN',
+  stateReason: '',
+  author: { login: 'guy' },
+  url: address('issues', 12),
+  createdAt: ago(900),
+  updatedAt: ago(600),
+  labels: [{ name: 'enhancement' }],
+  assignees: [],
+}
+const CLOSED_ISSUES = [
+  { ...ISSUES[0], number: 3, title: 'The button is grey', state: 'CLOSED', stateReason: 'COMPLETED', updatedAt: ago(9000), url: address('issues', 3) },
+  { ...ISSUES[0], number: 4, title: 'Turn it upside down', state: 'CLOSED', stateReason: 'NOT_PLANNED', updatedAt: ago(9500), url: address('issues', 4) },
+]
+
+/**
+ * The stand-in for `gh`. It answers as GitHub would about the pull requests
+ * and the issues above, and writes down all it is asked. For an issue it keeps
+ * what was done to it in the fixture's folder, so that a comment, a closing or
+ * a title given at creation is there the next time the issue is read.
+ */
+async function standIn(f: Fixture, signedInTo: readonly string[] = []): Promise<string> {
+  // Signed in to GitHub alone unless told otherwise: the hosts are named for `gh auth status`.
+  if (signedInTo.length > 0) {
+    const account = (host: string): string => JSON.stringify({ state: 'success', active: true, host, login: host === 'github.com' ? 'ada' : 'ada-at-work' })
+    // Answered as `gh auth status --json hosts` answers: the hosts, each with its accounts.
+    await fs.writeFile(f.path('hosts.json'), `{"hosts":{${signedInTo.map((host) => `${JSON.stringify(host)}:[${account(host)}]`).join(',')}}}`)
+  }
+  return String.raw`#!/bin/sh
+D='${f.root}'
+echo "gh $*" >> '${f.path('gh.log')}'
+issue() {
+  state=OPEN; reason=''
+  [ -f "$D/closed-$1" ] && state=CLOSED && reason=COMPLETED
+  comments=''; sep=''
+  if [ -f "$D/comments-$1.txt" ]; then
+    while IFS='|' read -r who when what; do
+      [ -z "$who" ] && continue
+      comments="$comments$sep{\"author\":{\"login\":\"$who\"},\"createdAt\":\"$when\",\"url\":\"https://github.com/octocat/demo/issues/$1#issuecomment-1\",\"body\":\"$what\"}"
+      sep=','
+    done < "$D/comments-$1.txt"
+  fi
+  title='Nothing works'
+  [ -f "$D/title-$1.txt" ] && title="$(cat "$D/title-$1.txt")"
+  cat <<EOF
+{"number":$1,"title":"$title","state":"$state","stateReason":"$reason","author":{"login":"linus"},"url":"https://github.com/octocat/demo/issues/$1","createdAt":"2026-11-01T09:00:00Z","updatedAt":"2026-11-20T10:00:00Z","labels":[{"name":"bug"}],"assignees":[{"login":"ada"}],"body":"It does not work at all.\n\n- [ ] reproduce\n- [ ] then **fix** it.","comments":[$comments]}
+EOF
+}
+case "$1 $2" in
+  'api user') case "$*" in *ghe.example.com*) echo ada-at-work ;; *) echo ada ;; esac ;;
+  'auth status') cat "$D/hosts.json" 2>/dev/null || echo '{"hosts":{"github.com":[{"state":"success","active":true,"host":"github.com","login":"ada"}]}}' ;;
+  'pr list') case "$*" in *review-requested*) echo '[{"number":2}]' ;; *--state=merged*) cat "$D/merged.json" ;; *--search*) cat "$D/matching.json" ;; *) cat "$D/pull-requests.json" ;; esac ;;
+  'pr create') echo 'https://github.com/octocat/demo/pull/9' ;;
+  'pr view') cat "$D/pull-request-9.json" ;;
+  'issue list')
+    case "$*" in
+      *--assignee*) cat "$D/issues.json" ;;
+      *--state=closed*) cat "$D/closed.json" ;;
+      *--search*) cat "$D/matching-issue.json" ;;
+      *) cat "$D/all-issues.json" ;;
+    esac ;;
+  'issue view') issue "$3" ;;
+  'issue create') prev=''; for arg in "$@"; do [ "$prev" = '--title' ] && echo "$arg" > "$D/title-8.txt"; prev="$arg"; done; echo 'https://github.com/octocat/demo/issues/8' ;;
+  'issue comment') prev=''; for arg in "$@"; do prev="$arg"; done; echo "ada|2026-11-27T10:00:00Z|$prev" >> "$D/comments-$3.txt"; echo "https://github.com/octocat/demo/issues/$3#issuecomment-2" ;;
+  'issue close') touch "$D/closed-$3"; echo "Closed issue #$3" ;;
+  'issue reopen') rm -f "$D/closed-$3"; echo "Reopened issue #$3" ;;
+  *) cat "$D/issues.json" ;;
+esac
+`
+}
+
+/**
+ * A repository that tracks GitHub's octocat/demo, with one commit more than its remote has. Its address may be put
+ * on an Enterprise server, and the stand-in for `gh` signed in to the hosts named.
+ */
+async function repository(options: { address?: string; signedInTo?: string[] } = {}): Promise<Fixture> {
+  return createFixture(async (f) => {
+    await f.write('README.md', '# demo\n')
+    const first = f.commit('First', '2026-11-01T10:00:00Z')
+    f.git(['remote', 'add', 'origin', options.address ?? 'https://github.com/octocat/demo.git'])
+    // The remote's main, as a fetch would have left it, before the second commit.
+    f.git(['update-ref', 'refs/remotes/origin/main', first])
+    f.git(['branch', '--set-upstream-to=origin/main', 'main'])
+    await f.write('answer.txt', '42\n')
+    f.commit('Answer', '2026-11-02T10:00:00Z')
+    // Nothing here reaches GitHub: the CLI is stood in for below.
+    await fs.mkdir(f.path('bin'), { recursive: true })
+    await fs.writeFile(path.join(f.path('bin'), 'gh'), await standIn(f, options.signedInTo))
+    await fs.writeFile(f.path('pull-requests.json'), JSON.stringify(PULL_REQUESTS))
+    // The one that opening a pull request makes, as `gh pr view` then reads it.
+    await fs.writeFile(
+      f.path('pull-request-9.json'),
+      JSON.stringify({ ...PULL_REQUESTS[0], number: 9, title: 'Answer it properly', body: 'It does now.', isDraft: true, headRefName: 'feature/answer', url: address('pull', 9) }),
+    )
+    // What GitHub answers to a filter, and to a list of merged pull requests.
+    await fs.writeFile(f.path('matching.json'), JSON.stringify([{ ...PULL_REQUESTS[1], number: 9, title: 'A third one, matching the filter' }]))
+    await fs.writeFile(f.path('merged.json'), JSON.stringify([{ ...PULL_REQUESTS[0], number: 5, title: 'Long since merged', state: 'MERGED' }]))
+    await fs.writeFile(f.path('issues.json'), JSON.stringify(ISSUES))
+    // Issues: every open one, the closed ones, and what a filter brings.
+    await fs.writeFile(f.path('all-issues.json'), JSON.stringify([ISSUES[0], OTHER_ISSUE]))
+    await fs.writeFile(f.path('closed.json'), JSON.stringify(CLOSED_ISSUES))
+    await fs.writeFile(f.path('matching-issue.json'), JSON.stringify([{ ...OTHER_ISSUE, number: 9, title: 'A matching one' }]))
+    await fs.chmod(path.join(f.path('bin'), 'gh'), 0o755)
+  })
+}
+
+const section = (page: Page, title: string) => page.locator('section', { has: page.getByRole('heading', { name: title }) })
+/** The two forms of AI endpoint the app speaks, each named for a test's title. */
+const FORMS: readonly [AiForm, string][] = [
+  ['openai', 'OpenAI-compatible'],
+  ['anthropic', 'Anthropic'],
+]
+
+describe('GitHub pull requests and issues, read through the gh CLI', () => {
+  test('the left panel lists the pull requests with what stands out about each, and offers to open a new one', async () => {
+    const fixture = await repository()
+    app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin') })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    const mine = page.getByTestId('pull-request-1')
+    await mine.waitFor()
+    expect(await mine.innerText()).toContain('Answer the question')
+    // A draft, waiting for the user's review, that would conflict: each said on the row.
+    const review = page.getByTestId('pull-request-2')
+    await review.getByText('Draft', { exact: true }).waitFor()
+    await review.getByRole('img', { name: 'Waiting for your review' }).waitFor()
+    await review.getByRole('img', { name: 'Has merge conflicts' }).waitFor()
+    // The repository is named under the list, with the actions on it.
+    const panel = page.locator('[data-section="pull requests"]')
+    expect(await panel.getByText('octocat/demo', { exact: true }).count()).toBe(1)
+    expect(await page.getByRole('button', { name: 'Create pull request' }).count()).toBe(1)
+
+    // Each has its menu, and the form for a new one opens and can be left.
+    await review.click({ button: 'right' })
+    for (const item of ['Open in browser', 'Check out rewrite', 'Copy link']) await page.getByRole('menuitem', { name: item }).waitFor()
+    await page.keyboard.press('Escape')
+    await page.getByRole('button', { name: 'Create pull request' }).click()
+    const form = page.getByRole('dialog')
+    await form.waitFor()
+    await form.getByRole('button', { name: 'Cancel' }).click()
+    await form.waitFor({ state: 'detached' })
+
+    // A filter, in GitHub's search syntax, narrows the list: handed to the CLI as it was typed.
+    const filter = page.getByTestId('pull-request-filter')
+    await filter.fill('author:linus label:"Release Critical"')
+    await page.getByTestId('pull-request-9').waitFor()
+    expect(await page.getByTestId('pull-request-1').count()).toBe(0)
+    expect(await page.getByTestId('pull-request-summary').innerText()).toContain('author:linus label:"Release Critical"')
+    // `is:` says which pull requests to list at all: it becomes the state asked for, and leaves the search.
+    await filter.fill('is:merged')
+    await page.getByTestId('pull-request-5').waitFor()
+    expect(await page.getByTestId('pull-request-5').innerText()).toContain('Long since merged')
+    expect(await page.getByTestId('pull-request-1').count()).toBe(0)
+    // Cleared, the open ones are back.
+    await filter.fill('')
+    await page.getByTestId('pull-request-1').waitFor()
+    expect(await page.getByTestId('pull-request-9').count()).toBe(0)
+
+    // Asked of the CLI for the list, and separately for what waits for the signed-in user's review.
+    const log = await fs.readFile(fixture.path('gh.log'), 'utf8')
+    expect(log).toContain('gh pr list --repo octocat/demo --state=open --limit 50 --json number,title,state,isDraft,author')
+    expect(log).toContain('--state=open --limit 50 --search author:linus label:"Release Critical" --json number,title')
+    expect(log).toContain('gh pr list --repo octocat/demo --state=merged --limit 50 --json number,title')
+    expect(log).not.toContain('is:merged')
+    expect(log).toContain('--search review-requested:@me --json number')
+  })
+
+  test('opens a pull request from the current branch, with every input given to the CLI as a flag and read back as it stands', async () => {
+    const fixture = await repository()
+    fixture.git(['checkout', '-b', 'feature/answer'])
+    app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin') })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('pull-request-1').waitFor()
+    await page.getByRole('button', { name: 'Create pull request' }).click()
+    const form = page.getByRole('dialog')
+    await form.getByRole('heading', { name: 'Create a pull request' }).waitFor()
+    expect(await form.innerText()).toContain('From feature/answer on octocat/demo.')
+    await form.getByLabel('Title', { exact: true }).fill('Answer it properly')
+    await form.getByLabel('Description').fill('It does now.')
+    await form.getByRole('checkbox', { name: 'Create as a draft' }).check()
+    await form.getByRole('button', { name: 'Create pull request' }).click()
+    await page.getByText('Pull request #9 created').waitFor()
+
+    // A base branch is given, the default one, chosen from the start; and what was made is read back by its number.
+    const log = await fs.readFile(fixture.path('gh.log'), 'utf8')
+    expect(log).toContain('gh pr create --repo octocat/demo --base main --head feature/answer --title Answer it properly --body It does now. --draft')
+    expect(log).toContain(
+      'gh pr view 9 --repo octocat/demo --json body,number,title,state,isDraft,author,headRefName,headRefOid,headRepository,headRepositoryOwner,isCrossRepository,baseRefName,reviewDecision,mergeable,statusCheckRollup,additions,deletions,changedFiles,createdAt,updatedAt,url',
+    )
+  })
+
+  for (const [form, named] of FORMS) {
+    test(`offers a description of a new pull request written by the AI endpoint from the commits and the change, through the ${named} form, and creates it with that`, async () => {
+      const fixture = await repository()
+      fixture.git(['checkout', '-b', 'feature/answer'])
+      const described = '## Summary\n\n- Adds the answer.\n\n## Testing\n\n- Open it.'
+      const endpoint = await standInAi(() => described, form)
+      try {
+        app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin') })
+        const { page } = app
+        await page.getByTestId('repo-view').waitFor()
+        await page.getByTestId('pull-request-1').waitFor()
+        await configureAi(page, endpoint.url, 'stand-in', form, AI_KEY)
+        await page.getByRole('button', { name: 'Create pull request' }).click()
+        const dialog = page.getByRole('dialog')
+        await dialog.getByRole('heading', { name: 'Create a pull request' }).waitFor()
+        // Asked with the commits the branch has over its base, and with the latest change.
+        expect(endpoint.asked[0].prompt).toContain('Commits:\n')
+        expect(endpoint.asked[0].prompt).toContain('Latest change:')
+        await expect.poll(() => dialog.getByLabel('Description').inputValue()).toBe(described)
+        // Created with it, as it stands.
+        await dialog.getByLabel('Title', { exact: true }).fill('Answer the question properly')
+        await dialog.getByRole('button', { name: 'Create pull request' }).click()
+        await page.getByText('Pull request #9 created').waitFor()
+        expect(await fs.readFile(fixture.path('gh.log'), 'utf8')).toContain(`--body ${described}\n`)
+        // Each request in the form the endpoint has, none in the other one's.
+        expect(endpoint.violations()).toEqual([])
+      } finally {
+        await endpoint.close()
+      }
+    })
+  }
+
+  test('checks out a pull request whose branch is not on the remote, from the ref GitHub keeps for it, as for one from a fork', async () => {
+    const fixture = await repository({ address: 'http://github.com/octocat/demo.git' })
+    // Nothing named "rewrite" on the remote: only the ref GitHub holds for the pull request itself.
+    await serveRemote(fixture, 'refs/heads/main', 'refs/pull/2/head')
+    const held = fixture.git(['rev-parse', 'HEAD']).trim()
+    app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin') })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('pull-request-2').click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Check out rewrite' }).click()
+    await waitFor(() => fixture.git(['branch', '--show-current']).trim(), (name) => name === 'rewrite', 'the pull request to be checked out')
+    // Fetched to where its branch's remote-tracking ref would be, at what the pull request holds.
+    expect(fixture.git(['rev-parse', 'refs/remotes/origin/rewrite']).trim()).toBe(held)
+  })
+
+  test('the Launchpad gathers the repositories, the pull requests and the issues', async () => {
+    const fixture = await repository()
+    app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin') })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByRole('tab', { name: 'Launchpad' }).click()
+    await page.getByTestId('launchpad').waitFor()
+
+    // The repository, with what its branch has that the remote has not.
+    const repo = page.getByTestId('launchpad-repo-repo')
+    await repo.waitFor()
+    expect(await repo.innerText()).toContain('1')
+    // The pull request waiting for a review, and the user's own, each with its state.
+    const review = page.getByTestId('launchpad-pr-2')
+    await review.waitFor()
+    expect(await review.innerText()).toContain('Checks failing')
+    expect(await section(page, 'Pull requests to review').getByTestId('launchpad-pr-1').count()).toBe(0)
+    const own = section(page, 'Your pull requests').getByTestId('launchpad-pr-1')
+    expect(await own.innerText()).toContain('Checks pass')
+    expect(await own.innerText()).toContain('feature/answer → main')
+    // The issue assigned to the user.
+    expect(await section(page, 'Issues assigned to you').innerText()).toContain('Nothing works')
+  })
+})
+
+describe('GitHub issues, read and worked on through the gh CLI', () => {
+  const issues = (page: Page) => page.locator('[data-section="issues"]')
+
+  test('the panel lists the issues from whichever list is asked for, and one opens in the app with what it says and what was said about it', async () => {
+    const fixture = await repository()
+    await fs.writeFile(fixture.path('comments-7.txt'), 'linus|2026-11-02T10:00:00Z|Can you share the log?\nada|2026-11-03T10:00:00Z|Here it is: nothing was printed.\n')
+    app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin') })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+
+    // To start with, the issues assigned to the signed-in user: the bug, with its label on the row.
+    const own = page.getByTestId('issue-7')
+    await own.waitFor()
+    expect(await own.innerText()).toContain('Nothing works')
+    expect(await own.innerText()).toContain('bug')
+    expect(await page.getByTestId('issue-12').count()).toBe(0)
+    expect(await page.getByTestId('issue-summary').innerText()).toContain('octocat/demo')
+
+    // Every issue of the repository when asked.
+    await issues(page).getByRole('radio', { name: 'All', exact: true }).click()
+    await page.getByTestId('issue-12').waitFor()
+    expect(await page.getByTestId('issue-12').innerText()).toContain('Add a dark theme')
+
+    // A filter in GitHub's search syntax for issues narrows the list, handed on as typed. `is:closed` says which to list at all.
+    const filter = page.getByTestId('issue-filter')
+    await filter.fill('label:enhancement no:assignee')
+    await page.getByTestId('issue-9').waitFor()
+    expect(await page.getByTestId('issue-12').count()).toBe(0)
+    expect(await page.getByTestId('issue-summary').innerText()).toContain('label:enhancement no:assignee')
+    await filter.fill('is:closed')
+    await page.getByTestId('issue-3').waitFor()
+    expect(await page.getByTestId('issue-3').innerText()).toContain('Closed')
+    expect(await page.getByTestId('issue-4').innerText()).toContain('Not planned')
+    expect(await page.getByTestId('issue-7').count()).toBe(0)
+    await filter.fill('')
+    await page.getByTestId('issue-7').waitFor()
+
+    // Each has its menu.
+    await own.click({ button: 'right' })
+    for (const item of ['Create a branch for this issue', 'Open in browser', 'Copy link']) await page.getByRole('menuitem', { name: item }).waitFor()
+    await page.keyboard.press('Escape')
+
+    // Opened where the graph was: its state, who opened it and when, its labels, and its text rendered.
+    await own.click()
+    const view = page.getByTestId('issue-view')
+    await view.waitFor()
+    expect(await page.getByTestId('issue-title').innerText()).toContain('#7 Nothing works')
+    expect(await page.getByTestId('issue-state').innerText()).toBe('Open')
+    expect(await view.innerText()).toContain('linus opened this')
+    expect(await view.innerText()).toContain('assigned to ada')
+    const body = view.locator('.og-markdown').first()
+    expect(await body.locator('input[type="checkbox"]').count()).toBe(2)
+    expect(await body.locator('strong').innerText()).toBe('fix')
+    // And what was said about it, each with who and when.
+    const comments = view.getByTestId('issue-comment')
+    expect(await comments.count()).toBe(2)
+    expect(await comments.first().innerText()).toContain('Can you share the log?')
+    expect(await comments.last().innerText()).toContain('nothing was printed')
+    expect(await comments.last().innerText()).toContain('ada')
+
+    // A branch is offered for it, named for the issue; made, it is checked out.
+    await page.getByTestId('issue-branch').click()
+    const dialog = page.getByRole('dialog')
+    await expect.poll(() => dialog.getByLabel('Name', { exact: true }).inputValue()).toBe('7-nothing-works')
+    await dialog.getByRole('button', { name: 'Create branch' }).click()
+    await waitFor(() => fixture.git(['branch', '--show-current']).trim(), (name) => name === '7-nothing-works', 'the branch made for the issue')
+
+    // Asked of the CLI: the lists by the state and the assignment, the filter as typed, and the issue with its text.
+    const log = await fs.readFile(fixture.path('gh.log'), 'utf8')
+    expect(log).toContain('gh issue list --repo octocat/demo --state=open --limit 50 --assignee @me --json number,title,state,stateReason,author,url,createdAt,updatedAt,labels,assignees')
+    expect(log).toContain('gh issue list --repo octocat/demo --state=open --limit 50 --json number,title,state,stateReason')
+    expect(log).toContain('--state=open --limit 50 --search label:enhancement no:assignee --json')
+    expect(log).toContain('gh issue list --repo octocat/demo --state=closed --limit 50 --json')
+    expect(log).not.toContain('is:closed')
+    expect(log).toContain('gh issue view 7 --repo octocat/demo --json body,comments,number,title,state,stateReason')
+  })
+
+  test('a comment is added to an issue, it is closed and reopened, and a new one is made, each asked of the CLI as gh takes it', async () => {
+    const fixture = await repository()
+    app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin') })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('issue-7').click()
+    const view = page.getByTestId('issue-view')
+    await view.waitFor()
+    expect(await page.getByTestId('issue-comment').count()).toBe(0)
+
+    // Nothing to send until something is written; sent, it is among the comments at once.
+    expect(await page.getByTestId('issue-comment-send').isDisabled()).toBe(true)
+    await page.getByLabel('Write a comment').fill('Same here, on macOS 15.')
+    await page.getByTestId('issue-comment-send').click()
+    await waitFor(() => page.getByTestId('issue-comment').count(), (count) => count === 1, 'the comment to be listed')
+    expect(await page.getByTestId('issue-comment').first().innerText()).toContain('Same here, on macOS 15.')
+    expect(await page.getByLabel('Write a comment').inputValue()).toBe('')
+
+    // Closed, and so reopened: the state follows what GitHub was told.
+    await page.getByRole('button', { name: 'Close issue' }).click()
+    await expect.poll(() => page.getByTestId('issue-state').innerText()).toBe('Closed')
+    await page.getByRole('button', { name: 'Reopen issue' }).click()
+    await expect.poll(() => page.getByTestId('issue-state').innerText()).toBe('Open')
+
+    // A new issue, with a title and a description: shown as it stands once made.
+    await page.getByTestId('close-view').click()
+    await page.getByRole('button', { name: 'Create issue' }).click()
+    const form = page.getByRole('dialog')
+    await form.getByLabel('Title', { exact: true }).fill('Add a dark theme')
+    await form.getByLabel('Description').fill('Preferably **blue**.')
+    await form.getByRole('button', { name: 'Create issue' }).click()
+    await expect.poll(() => page.getByTestId('issue-title').innerText()).toContain('#8 Add a dark theme')
+    expect(await page.getByTestId('issue-state').innerText()).toBe('Open')
+
+    // Asked of the CLI, in the repository, with what was written.
+    const log = await fs.readFile(fixture.path('gh.log'), 'utf8')
+    expect(log).toContain('gh issue comment 7 --repo octocat/demo --body Same here, on macOS 15.')
+    expect(log).toContain('gh issue close 7 --repo octocat/demo')
+    expect(log).toContain('gh issue reopen 7 --repo octocat/demo')
+    expect(log).toContain('gh issue create --repo octocat/demo --title Add a dark theme --body Preferably **blue**.')
+    expect((await fs.readFile(fixture.path('title-8.txt'), 'utf8')).trim()).toBe('Add a dark theme')
+  })
+})
+
+describe('a repository on GitHub Enterprise Server', () => {
+  const address = 'https://ghe.example.com/octocat/demo.git'
+  /** What the CLI was asked so far; nothing before the first command. */
+  const asked = (fixture: Fixture): Promise<string> => fs.readFile(fixture.path('gh.log'), 'utf8').catch(() => '')
+
+  test('counts as GitHub once gh has said which server it is signed in to, and is asked of by that name', async () => {
+    const fixture = await repository({ address, signedInTo: ['github.com', 'ghe.example.com'] })
+    app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin') })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+
+    // The sections are there, as for any repository on GitHub, with what they list.
+    await page.getByTestId('pull-request-1').waitFor()
+    await page.getByTestId('issue-7').waitFor()
+    expect(await page.getByTestId('issue-summary').innerText()).toBe('ghe.example.com/octocat/demo')
+
+    // Asked of the CLI by the name it takes for the server, and of the account signed in there.
+    const log = await asked(fixture)
+    expect(log).toContain('gh auth status --json hosts')
+    expect(log).toContain('gh pr list --repo ghe.example.com/octocat/demo --state=open')
+    expect(log).toContain('gh issue list --repo ghe.example.com/octocat/demo --state=open --limit 50 --assignee @me')
+    expect(log).toContain('gh api user --hostname ghe.example.com --jq .login')
+    expect(log).not.toContain('--repo octocat/demo')
+
+    // And the fork is offered, as it is for a repository on GitHub.
+    await page.locator('.og-remote__header', { hasText: 'origin' }).click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Fork on GitHub…' }).waitFor()
+  })
+
+  test('is left alone while gh is signed in only to GitHub, as any other host is', async () => {
+    const fixture = await repository({ address, signedInTo: ['github.com'] })
+    app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin') })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    // Once gh has answered about its hosts, and the panel has been drawn again for it.
+    await waitFor(() => asked(fixture), (log) => log.includes('gh auth status --json hosts'), 'the hosts to be asked of the CLI')
+    await expect.poll(() => page.locator('[data-section="pull requests"]').innerText()).toContain('Available for repositories on GitHub, GitLab, Azure DevOps or Bitbucket.')
+    expect(await page.locator('[data-section="issues"]').count()).toBe(0)
+    await page.locator('.og-remote__header', { hasText: 'origin' }).click({ button: 'right' })
+    await page.getByRole('menuitem', { name: /Remove origin/ }).waitFor()
+    expect(await page.getByRole('menuitem', { name: /Fork/ }).count()).toBe(0)
+  })
+})
+
+describe('forking on GitHub', () => {
+  test('forks the repository under the signed-in user, with the fork as origin and the repository before it as upstream', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First')
+      // By name only: nothing here reaches GitHub.
+      f.git(['remote', 'add', 'origin', 'https://github.com/octocat/demo.git'])
+      f.git(['config', 'remote.origin.fetch', '+refs/heads/*:refs/remotes/origin/*'])
+      f.git(['config', 'branch.main.remote', 'origin'])
+      f.git(['config', 'branch.main.merge', 'refs/heads/main'])
+      // A stand-in for the CLI, which does to the remotes what gh does with `--remote`.
+      const bin = f.path('bin')
+      await fs.mkdir(bin, { recursive: true })
+      await fs.writeFile(
+        path.join(bin, 'gh'),
+        [
+          '#!/bin/sh',
+          `echo "gh $*" >> '${f.path('gh.log')}'`,
+          'case "$1 $2" in',
+          '  "api user") echo ada ;;',
+          '  "repo fork") git remote rename origin upstream; git remote add origin "https://github.com/ada/${3#*/}.git"; git config remote.pushDefault origin; echo "✓ Created fork ada/${3#*/}" ;;',
+          '  *) exit 1 ;;',
+          'esac',
+          '',
+        ].join('\n'),
+      )
+      await fs.chmod(path.join(bin, 'gh'), 0o755)
+    })
+    app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin') })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    const remotes = (): string[] => fixture.git(['remote', '-v']).trim().split('\n').map((line) => line.replace(/\s+/g, ' ')).filter((line) => line.includes('(fetch)'))
+    expect(remotes()).toEqual(['origin https://github.com/octocat/demo.git (fetch)'])
+
+    // Asked for from the remote's menu, after saying what it comes to.
+    const origin = page.locator('.og-remote__header', { hasText: 'origin' })
+    await origin.waitFor()
+    await origin.click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Fork on GitHub…' }).click()
+    const ask = page.getByRole('dialog')
+    await ask.getByText('Fork octocat/demo on GitHub?').waitFor()
+    await ask.getByRole('button', { name: 'Fork' }).click()
+    await page.getByText('Forked as https://github.com/ada/demo').waitFor()
+    // Asked of the CLI in the repository, to make the fork and move the remotes.
+    expect(await fs.readFile(fixture.path('gh.log'), 'utf8')).toContain('gh repo fork octocat/demo --remote')
+    expect(remotes()).toEqual(['origin https://github.com/ada/demo.git (fetch)', 'upstream https://github.com/octocat/demo.git (fetch)'])
+    // Both are listed, where the remote was.
+    await page.locator('.og-remote__header', { hasText: 'upstream' }).waitFor()
+    expect(await page.locator('.og-remote__header').count()).toBe(2)
+  })
+
+  test('is not offered for a remote that is not on GitHub', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First')
+      f.git(['remote', 'add', 'origin', 'https://gitlab.com/octocat/demo.git'])
+    })
+    app = await launchApp({ openPath: fixture.dir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    const origin = page.locator('.og-remote__header', { hasText: 'origin' })
+    await origin.waitFor()
+    await origin.click({ button: 'right' })
+    await page.getByRole('menuitem', { name: /Remove origin/ }).waitFor()
+    expect(await page.getByRole('menuitem', { name: /Fork/ }).count()).toBe(0)
+  })
+})

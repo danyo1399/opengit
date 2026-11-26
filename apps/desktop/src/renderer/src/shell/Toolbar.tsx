@@ -1,0 +1,278 @@
+import { useEffect, useState, type MouseEvent } from 'react'
+import {
+  ArrowDownToLine,
+  ArrowUpToLine,
+  ChevronDown,
+  ChevronRight,
+  Command,
+  FolderGit2,
+  Download,
+  GitBranch,
+  Redo2,
+  Search,
+  Terminal,
+  TriangleAlert,
+  Undo2,
+  Upload,
+} from 'lucide-react'
+import type { LucideIcon } from 'lucide-react'
+import type { EditorInfo, TerminalInfo } from '@shared/types'
+import { api } from '@renderer/api/client'
+import { useApp } from '@renderer/state/appStore'
+import { addTerminal, checkout, createBranch, openInTerminal, pull, push, startAgentSession, stashApply, stashDrop, stashSave, terminalCommand } from '@renderer/state/actions'
+import { undoLast, redoLast } from '@renderer/state/actions/history'
+import { fetch } from '@renderer/state/actions/remote'
+import { cloneRepository, initRepository, openRepository } from '@renderer/state/actions/repository'
+import { rebasingBranch, useRepo, useRepoStore } from '@renderer/state/repoStore'
+import { openDropdown, requestGraphSearch, type MenuItem } from '@renderer/state/uiStore'
+import { confirm } from '@renderer/ui/confirm'
+import { Spinner, shortcutLabel } from '@renderer/ui/Misc'
+import { cx } from '@renderer/util/cx'
+import { baseName } from '@renderer/util/format'
+import { platform } from '@renderer/util/platform'
+import { openFuzzy } from '@renderer/views/FuzzyFinder'
+
+interface ToolProps {
+  icon: LucideIcon
+  label: string
+  tip?: string
+  onClick: () => void
+  disabled?: boolean
+  /** More options, shown by the button's arrow when `arrow` is set, and on right-click either way. */
+  items?: MenuItem[]
+  arrow?: boolean
+}
+
+/** A toolbar button with its name written above its icon, and its other options on an arrow or a right-click. */
+function Tool({ icon: Icon, label, tip, onClick, disabled, items, arrow }: ToolProps) {
+  const menu = (event: MouseEvent<HTMLElement>) => {
+    if (!items || disabled) return
+    event.preventDefault()
+    openDropdown(event.currentTarget, items)
+  }
+  return (
+    <span className={cx('og-tool', disabled && 'og-tool--disabled')} onContextMenu={menu}>
+      <button type="button" className="og-tool__main" aria-label={label} data-tip={tip ?? label} disabled={disabled} onClick={onClick}>
+        <span className="og-tool__label">{label}</span>
+        <Icon className="og-tool__icon" aria-hidden />
+      </button>
+      {arrow && items && (
+        <button
+          type="button"
+          className="og-tool__arrow"
+          aria-label={`${label} options`}
+          data-tip={`${label} options`}
+          disabled={disabled}
+          onClick={(event) => openDropdown(event.currentTarget, items)}
+        >
+          <ChevronDown aria-hidden />
+        </button>
+      )}
+    </span>
+  )
+}
+
+/** A name with what it names written small above it, opening a menu to change it: the repository, the branch. */
+function Picker({ caption, value, tip, items, testId }: { caption: string; value: string; tip: string; items: MenuItem[]; testId: string }) {
+  return (
+    <button
+      type="button"
+      className="og-picker"
+      aria-label={`${caption}: ${value}`}
+      data-tip={tip}
+      data-testid={testId}
+      onClick={(event) => openDropdown(event.currentTarget, items)}
+    >
+      <span className="og-picker__caption">{caption}</span>
+      <span className="og-picker__value">
+        <span className="og-picker__name">{value}</span>
+        <ChevronDown className="og-picker__chevron" aria-hidden />
+      </span>
+    </button>
+  )
+}
+
+/** Actions for the open repository: which repository and branch, undo/redo, sync, branches, stash and tools. */
+export function Toolbar() {
+  const store = useRepoStore()
+  const repoPath = useRepo((state) => state.path)
+  const undoStack = useRepo((state) => state.undoStack)
+  const redoStack = useRepo((state) => state.redoStack)
+  const branches = useRepo((state) => state.branches)
+  const tags = useRepo((state) => state.tags)
+  const stashes = useRepo((state) => state.stashes)
+  const remotes = useRepo((state) => state.remotes)
+  const operation = useRepo((state) => state.operation)
+  const head = useRepo((state) => state.status?.head)
+  const rebasing = useRepo(rebasingBranch)
+  // HEAD off any branch, outside a stopped rebase (which detaches it without leaving its branch).
+  const detached = head?.type === 'detached' && !rebasing
+  const busy = useApp((state) => state.busy[repoPath])
+  const progress = useApp((state) => state.progress[repoPath])
+  const recentRepos = useApp((state) => state.recentRepos)
+  const [terminals, setTerminals] = useState<TerminalInfo[]>([])
+  const [editors, setEditors] = useState<EditorInfo[]>([])
+
+  useEffect(() => {
+    void api.app.listTerminals().then(setTerminals)
+    void api.app.listEditors().then(setEditors)
+  }, [])
+
+  const p = platform()
+  const lastUndo = undoStack.at(-1)
+  const lastRedo = redoStack.at(-1)
+  // While a merge or rebase is stopped on conflicts, only its own controls apply.
+  const locked = Boolean(operation)
+  const latest = stashes[0]
+  const branchName = rebasing ?? (head?.type === 'detached' ? head.sha.slice(0, 7) : (head?.name ?? ''))
+
+  const repoItems: MenuItem[] = [
+    ...(recentRepos.some((repo) => repo.path !== repoPath) ? [{ type: 'label' as const, label: 'Recent repositories' }] : []),
+    ...recentRepos
+      .filter((repo) => repo.path !== repoPath)
+      .slice(0, 10)
+      .map((repo) => ({ label: repo.name, icon: <FolderGit2 />, onSelect: () => void useApp.getState().openRepo(repo.path) })),
+    ...(recentRepos.some((repo) => repo.path !== repoPath) ? [{ type: 'separator' as const }] : []),
+    { label: 'Open repository…', shortcut: shortcutLabel('Mod+O', p), onSelect: () => void openRepository() },
+    { label: 'Clone repository…', onSelect: () => void cloneRepository() },
+    { label: 'Create repository…', onSelect: () => void initRepository() },
+  ]
+
+  const localBranches = branches.filter((branch) => branch.isLocal && !branch.isCurrent)
+  const remoteBranches = branches.filter((branch) => branch.isRemote)
+  const checkoutItems: MenuItem[] = [
+    ...(localBranches.length > 0 ? [{ type: 'label' as const, label: 'Local' }] : []),
+    ...localBranches.map((branch) => ({ label: branch.name, disabled: locked, onSelect: () => void checkout(store, branch.name) })),
+    ...(remoteBranches.length > 0 ? [{ type: 'label' as const, label: 'Remote' }] : []),
+    ...remoteBranches.map((branch) => ({
+      label: branch.name,
+      disabled: locked,
+      onSelect: () => void checkout(store, branch.name, { createLocal: true }),
+    })),
+    ...(branches.length > 1 ? [{ type: 'separator' as const }] : []),
+    { label: 'New branch…', icon: <GitBranch />, disabled: locked, onSelect: () => void createBranch(store) },
+  ]
+
+  const pullItems: MenuItem[] = [
+    { label: remotes.length > 1 ? 'Fetch all remotes' : `Fetch ${remotes[0]?.name ?? 'remote'}`, shortcut: shortcutLabel('Mod+L', p), onSelect: () => void fetch(store) },
+    { label: 'Fetch and prune deleted branches', onSelect: () => void fetch(store, { prune: true }) },
+    { type: 'separator' },
+    { label: 'Pull (merge)', onSelect: () => void pull(store, { rebase: false }) },
+    { label: 'Pull (rebase)', onSelect: () => void pull(store, { rebase: true }) },
+  ]
+
+  const forcePush = async () => {
+    const confirmed =
+      !useApp.getState().settings.confirmForcePush ||
+      (await confirm({
+        title: 'Force push?',
+        description: 'The remote branch is made to match your local branch. Commits on the remote that you do not have are discarded for everyone working on it.',
+        confirmLabel: 'Force push',
+        danger: true,
+      }))
+    if (confirmed) await push(store, { forceWithLease: true })
+  }
+  const pushItems: MenuItem[] = [
+    { label: 'Push', onSelect: () => void push(store) },
+    { label: 'Force push…', danger: true, onSelect: () => void forcePush() },
+    { type: 'separator' },
+    { label: tags.length > 0 ? `Push ${tags.length === 1 ? tags[0].name : `${tags.length} tags`}` : 'Push tags', disabled: tags.length === 0, onSelect: () => void push(store, { tags: true }) },
+  ]
+
+  const stashItems: MenuItem[] = [
+    { label: 'Save to stash…', onSelect: () => void stashSave(store) },
+    { type: 'separator' },
+    latest
+      ? { label: `Apply ${latest.branch}: ${latest.message}`, onSelect: () => void stashApply(store, latest.index) }
+      : { label: 'Apply latest stash', disabled: true },
+    latest
+      ? { label: 'Pop latest stash', onSelect: () => void stashApply(store, latest.index, { pop: true }) }
+      : { label: 'Pop latest stash', disabled: true },
+    latest
+      ? { label: 'Drop latest stash', danger: true, onSelect: () => void stashDrop(store, latest.index) }
+      : { label: 'Drop latest stash', disabled: true },
+  ]
+
+  const terminalItems: MenuItem[] = [
+    { label: 'New agent session…', onSelect: () => void startAgentSession(store) },
+    { label: 'New terminal', onSelect: () => void addTerminal(store) },
+    { type: 'separator' },
+    ...terminals.filter((terminal) => terminal.available).map((terminal) => ({
+      label: terminal.name,
+      onSelect: () => openInTerminal(repoPath, terminal.id),
+    })),
+    { type: 'separator' },
+    ...editors.filter((editor) => editor.available).map((editor) => ({
+      label: editor.id ? `Open in ${editor.name}` : 'Open in default editor',
+      onSelect: () => void api.app.openInEditor(repoPath, undefined, editor.id),
+    })),
+  ]
+
+  return (
+    <div className="og-toolbar" role="toolbar" aria-label="Repository actions">
+      <div className="og-toolbar__start">
+        <Picker caption="repository" value={baseName(repoPath)} tip={repoPath} items={repoItems} testId="toolbar-repository" />
+        <ChevronRight className="og-toolbar__crumb" aria-hidden />
+        <Picker caption="branch" value={branchName} tip="Check out another branch" items={checkoutItems} testId="toolbar-branch" />
+        {detached && (
+          <span className="og-toolbar__detached" role="status" data-testid="detached-head" data-tip="HEAD is not on a branch. Commits made here can be lost: check out a branch, or create one here.">
+            <TriangleAlert aria-hidden />
+            Detached HEAD
+          </span>
+        )}
+      </div>
+
+      <div className="og-toolbar__center">
+        <Tool
+          icon={Undo2}
+          label="Undo"
+          tip={lastUndo ? `Undo: ${lastUndo.label}\n${lastUndo.description}` : 'Nothing to undo'}
+          disabled={!lastUndo}
+          onClick={() => void undoLast(store)}
+        />
+        <Tool icon={Redo2} label="Redo" tip={lastRedo ? `Redo: ${lastRedo.label}` : 'Nothing to redo'} disabled={!lastRedo} onClick={() => void redoLast(store)} />
+        <Tool icon={ArrowDownToLine} label="Pull" tip="Pull from the upstream branch" onClick={() => void pull(store)} items={pullItems} arrow disabled={locked} />
+        <Tool icon={ArrowUpToLine} label="Push" tip="Push to the upstream branch (right-click for more)" onClick={() => void push(store)} items={pushItems} disabled={locked} />
+        <Tool icon={GitBranch} label="Branch" tip={`Create a branch here (${shortcutLabel('Mod+B', p)})`} onClick={() => void createBranch(store)} disabled={locked} />
+        <Tool icon={Download} label="Stash" tip="Stash the working tree changes (right-click for more)" onClick={() => void stashSave(store)} items={stashItems} disabled={locked} />
+        <Tool
+          icon={Upload}
+          label="Pop"
+          tip={latest ? `Pop the latest stash: ${latest.message}` : 'No stash to pop'}
+          onClick={() => latest && void stashApply(store, latest.index, { pop: true })}
+          disabled={locked || !latest}
+        />
+        <span className="og-toolbar__separator" />
+        <Tool
+          icon={Terminal}
+          label="Terminal"
+          tip={`Show or hide the terminal (${shortcutLabel('Ctrl+`', p)})`}
+          onClick={() => terminalCommand(store)}
+          items={terminalItems}
+          arrow
+        />
+      </div>
+
+      <div className="og-toolbar__end">
+        {busy && (
+          <div className="og-progress" role="status" data-testid="busy-indicator">
+            <Spinner />
+            <span>{busy}…</span>
+            {progress && progress.percent !== null && (
+              <>
+                <span className="og-progress__detail">
+                  {progress.phase} {progress.percent}%
+                </span>
+                <span className="og-progress__bar">
+                  <span className="og-progress__fill" style={{ width: `${progress.percent}%` }} />
+                </span>
+              </>
+            )}
+          </div>
+        )}
+        <Tool icon={Command} label="Actions" tip={`Actions: run a command or jump to a file (${shortcutLabel('Mod+p', p)})`} onClick={() => openFuzzy()} />
+        <Tool icon={Search} label="Search" tip={`Search the commit history (${shortcutLabel('Mod+F', p)})`} onClick={() => requestGraphSearch()} />
+      </div>
+    </div>
+  )
+}

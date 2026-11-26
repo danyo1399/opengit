@@ -1,0 +1,137 @@
+import { randomUUID } from 'node:crypto'
+import { chmodSync, statSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import path from 'node:path'
+import { spawn as spawnPty, type IPty } from 'node-pty'
+import type { TerminalApi, TerminalHandle } from '../shared/api'
+import { closeAgentStatus, openAgentStatus } from './agentStatus'
+import { clipboardFilePaths } from './clipboardFiles'
+import { broadcast } from './rpc'
+
+/**
+ * The shells of the built-in terminal panel. Each one is a pseudo-terminal
+ * holding the user's login shell in a folder. What the shell prints is sent on
+ * to the interface, which draws it; what is typed there is written to the shell.
+ */
+
+interface Session {
+  pty: IPty
+  /** Output not sent yet. It goes out in batches, so a flood is not one message per byte. */
+  pending: string[]
+  timer: NodeJS.Timeout | null
+}
+
+const sessions = new Map<string, Session>()
+const FLUSH_MS = 8
+
+/** The shell a new terminal runs: the user's own, started as a login shell so that it sets up PATH as a terminal window would. */
+function defaultShell(): { file: string; args: string[] } {
+  if (process.platform === 'win32') return { file: 'powershell.exe', args: [] }
+  const darwin = process.platform === 'darwin'
+  return { file: process.env.SHELL || (darwin ? '/bin/zsh' : '/bin/bash'), args: ['-l'] }
+}
+
+/**
+ * node-pty starts a shell through a helper program of its own, which the
+ * package ships on macOS without the execute bit. Installing opengit sets it;
+ * this covers a checkout whose install step did not run. Where the app cannot
+ * be written to, the failure is reported when the shell is started.
+ */
+function ensureHelperExecutable(): void {
+  if (process.platform !== 'darwin') return
+  const installed = path.join(path.dirname(createRequire(import.meta.url).resolve('node-pty/package.json')), 'prebuilds', `${process.platform}-${process.arch}`)
+  // In a packaged app the helper sits next to the archive, unpacked.
+  const helper = installed.replace('app.asar', 'app.asar.unpacked') + '/spawn-helper'
+  let mode: number
+  try {
+    mode = statSync(installed + '/spawn-helper').mode
+  } catch {
+    return
+  }
+  if (mode & 0o111) return
+  chmodSync(helper, mode | 0o111)
+}
+
+function flush(id: string, session: Session): void {
+  if (session.timer) clearTimeout(session.timer)
+  session.timer = null
+  if (session.pending.length === 0) return
+  const data = session.pending.join('')
+  session.pending = []
+  broadcast('terminal:data', { id, data })
+}
+
+function queue(id: string, session: Session, data: string): void {
+  session.pending.push(data)
+  session.timer ??= setTimeout(() => flush(id, session), FLUSH_MS)
+}
+
+/** The terminal API, and a way to end every shell, e.g. when the app quits. */
+export function createTerminalApi(): { api: TerminalApi; shutdown: () => void } {
+  const end = (id: string): void => {
+    const session = sessions.get(id)
+    if (!session) return
+    sessions.delete(id)
+    flush(id, session)
+    // Taken off the list first, the shell's exit is not reported: so what is kept for it goes here.
+    closeAgentStatus(id)
+    try {
+      session.pty.kill()
+    } catch {
+      // Already gone.
+    }
+  }
+
+  return {
+    api: {
+      async open(cwd, size, agent): Promise<TerminalHandle> {
+        if (!statSync(cwd, { throwIfNoEntry: false })?.isDirectory()) {
+          throw new Error(`Cannot open a terminal: "${cwd}" is not a folder.`)
+        }
+        ensureHelperExecutable()
+        const { file, args } = defaultShell()
+        const id = randomUUID()
+        // Every shell can tell what an agent in it is doing, by an agent plugin's hook; an agent started for a
+        // session that can tell also gets the settings that make it, for the command that starts it. Not made,
+        // for want of a folder to keep it in: the shell runs without, an agent in it known only by its shell.
+        const status = await openAgentStatus(id, agent?.hooks).catch(() => undefined)
+        const agentStatus = status?.settings ? { settings: status.settings } : undefined
+        let pty: IPty
+        try {
+          pty = spawnPty(file, args, { name: 'xterm-256color', cols: size?.cols, rows: size?.rows, cwd, env: { ...process.env, ...status?.env } })
+        } catch (cause) {
+          throw new Error(`The terminal could not start ${file}: ${cause instanceof Error ? cause.message : String(cause)}`, { cause })
+        }
+        const session: Session = { pty, pending: [], timer: null }
+        sessions.set(id, session)
+        pty.onData((data) => queue(id, session, data))
+        pty.onExit(({ exitCode }) => {
+          if (!sessions.has(id)) return
+          sessions.delete(id)
+          flush(id, session)
+          closeAgentStatus(id)
+          broadcast('terminal:exit', { id, exitCode })
+        })
+        return { id, pid: pty.pid, shell: path.basename(file), agentStatus }
+      },
+
+      write: (id, data) => sessions.get(id)?.pty.write(data),
+
+      resize: (id, cols, rows) => {
+        // A shell that has already exited cannot be resized; the view will hear of its exit.
+        try {
+          sessions.get(id)?.pty.resize(Math.max(1, Math.trunc(cols)), Math.max(1, Math.trunc(rows)))
+        } catch {
+          // Nothing to resize.
+        }
+      },
+
+      close: (id) => end(id),
+
+      clipboardFiles: (images) => clipboardFilePaths(images),
+    },
+    shutdown: () => {
+      for (const id of [...sessions.keys()]) end(id)
+    },
+  }
+}

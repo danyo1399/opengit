@@ -1,0 +1,150 @@
+/* A pull request read in the centre: what sets it apart from an issue's page. */
+
+.og-prview__avatar {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: var(--bg-raised);
+}
+
+.og-prview__ref {
+  padding: 1px 5px;
+  border-radius: var(--radius);
+  background: var(--bg-raised);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+}
+
+.og-prview__stat {
+  color: var(--text-muted);
+}
+
+.og-prview__add {
+  color: var(--branch-0);
+  font-weight: 600;
+}
+
+.og-prview__del {
+  color: var(--branch-4);
+  font-weight: 600;
+}
+
+.og-prview__badge-icon {
+  width: 11px;
+  height: 11px;
+  margin-right: 3px;
+}
+
+.og-prview__facts {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 6px 16px;
+  margin: 14px 0 0;
+  font-size: var(--font-size-sm);
+}
+
+.og-prview__facts > div {
+  display: contents;
+}
+
+.og-prview__facts dt {
+  color: var(--text-muted);
+  font-weight: 500;
+}
+
+.og-prview__facts dd {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  margin: 0;
+  min-width: 0;
+  color: var(--text);
+}
+
+.og-prview__reviewer {
+  white-space: nowrap;
+}
+
+.og-prview__reviewer--approved {
+  color: var(--branch-0);
+}
+
+.og-prview__reviewer--changes_requested {
+  color: var(--branch-4);
+}
+
+.og-prview__checks {
+  flex-direction: column;
+  align-items: flex-start !important;
+}
+
+.og-prview__check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+}
+
+.og-prview__check:disabled {
+  cursor: default;
+}
+
+.og-prview__check:not(:disabled):hover {
+  color: var(--accent);
+}
+
+.og-prview__icon {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  color: var(--text-faint);
+}
+
+.og-prview__icon--ok {
+  color: var(--branch-0);
+}
+
+.og-prview__icon--bad {
+  color: var(--branch-4);
+}
+
+.og-prview__icon--wait {
+  color: var(--branch-1);
+}
+
+.og-prview__said {
+  color: var(--text-muted);
+}
+
+.og-prview__said--approved {
+  color: var(--branch-0);
+}
+
+.og-prview__said--changes_requested {
+  color: var(--branch-4);
+}
+
+.og-prview__merge {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-top: 20px;
+  padding: 12px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-lg);
+  background: var(--bg-raised);
+}
+
+.og-prview__method {
+  width: auto;
+  min-width: 200px;
+}

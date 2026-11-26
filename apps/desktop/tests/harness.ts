@@ -1,0 +1,358 @@
+import { execFile } from 'node:child_process'
+import { createRequire } from 'node:module'
+import { promises as fs } from 'node:fs'
+import os from 'node:os'
+import { createServer } from 'node:http'
+import path from 'node:path'
+import { promisify } from 'node:util'
+import { _electron, type ElectronApplication, type Page } from 'playwright-core'
+import type { Gallery } from '../src/shared/types'
+
+const require = createRequire(import.meta.url)
+const projectDir = path.resolve(import.meta.dirname, '..')
+/** Build directory to run. Agents working in parallel each build into their own. */
+export const buildDir = path.join(projectDir, process.env.OPENGIT_E2E_OUT_DIR ?? 'out')
+/** The app's main script in it, and the Electron that runs it: together what tells the app's own processes apart. */
+export const appCommand = `${require('electron') as string} ${path.join(buildDir, 'main/index.js')}`
+
+export interface LaunchedApp {
+  page: Page
+  /** The Electron application, for inspecting the main process (menus, windows). */
+  electron: ElectronApplication
+  /** Scratch profile directory holding settings and recents. */
+  userDataDir: string
+  /** Save a screenshot under tests/.screenshots and return its path. */
+  screenshot(name: string): Promise<string>
+  close(): Promise<void>
+}
+
+export interface LaunchOptions {
+  /** A repository (or several, separated by the path list delimiter) to open at startup. */
+  openPath?: string
+  /** Show one component with fixture data instead of the app. */
+  gallery?: Gallery
+  /** What the native folder and file pickers answer, in order, instead of opening. */
+  picks?: string[]
+  /** A folder of the user's own to stand in for the home folder, e.g. so that no SSH key reaches the real one. */
+  home?: string
+  /** A folder put first on the PATH the app and its git see, e.g. for a stand-in tool. */
+  path?: string
+  /** A profile folder of the test's own, to open the app again with what it kept. It is not removed on close. */
+  userDataDir?: string
+  /** More of the environment for the app and its git, as where a service's API is answered by a stand-in. */
+  env?: Record<string, string>
+  /** A link the system hands the app at launch, as clicking one in another program would. */
+  link?: string
+  /** The profile to run in, as a switch of profiles does: each keeps its own settings and tabs. Needs `userDataDir`. */
+  profile?: string
+}
+
+/**
+ * Launch the built app against a scratch profile, so tests never read or
+ * write the developer's real opengit settings.
+ */
+export async function launchApp(options: LaunchOptions = {}): Promise<LaunchedApp> {
+  const userDataDir = options.userDataDir ?? (await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-e2e-profile-')))
+  // An identity of its own, so commits the app makes in tests never depend on the developer's.
+  const gitconfig = path.join(userDataDir, 'gitconfig')
+  await fs.writeFile(gitconfig, '[user]\n\tname = opengit test\n\temail = opengit-test@example.com\n[commit]\n\tgpgsign = false\n')
+  const env: Record<string, string> = {
+    ...process.env,
+    OPENGIT_USER_DATA_DIR: userDataDir,
+    GIT_CONFIG_GLOBAL: gitconfig,
+    GIT_CONFIG_NOSYSTEM: '1',
+  }
+  delete env.ELECTRON_RUN_AS_NODE
+  // The window is never shown, so the tests take neither the screen nor the focus. OPENGIT_E2E_SHOW=1
+  // shows it, to watch a test or debug one.
+  if (process.env.OPENGIT_E2E_SHOW !== '1') env.OPENGIT_HIDDEN_WINDOW = '1'
+  if (options.openPath) env.OPENGIT_OPEN_PATH = options.openPath
+  if (options.gallery) env.OPENGIT_GALLERY = options.gallery
+  if (options.picks) env.OPENGIT_PICK_PATH = options.picks.join(path.delimiter)
+  if (options.link) env.OPENGIT_OPEN_LINK = options.link
+  if (options.home) env.HOME = options.home
+  if (options.path) env.PATH = `${options.path}${path.delimiter}${env.PATH ?? ''}`
+  // Nothing a test opens reaches the system: the address is written down instead, for the test to read.
+  env.OPENGIT_OPENED_LINKS = path.join(userDataDir, 'opened-links.txt')
+  if (options.env) Object.assign(env, options.env)
+
+  const app: ElectronApplication = await _electron.launch({
+    executablePath: require('electron') as string,
+    args: [path.join(buildDir, 'main/index.js'), ...(options.profile ? [`--opengit-profile=${options.profile}`] : [])],
+    cwd: projectDir,
+    env,
+  })
+  try {
+    const page = await app.firstWindow()
+    if (!page) throw new Error('opengit opened no window')
+    page.on('pageerror', (error) => console.error('[renderer error]', error.stack ?? error.message))
+    page.on('console', (message) => {
+      if (message.type() === 'error') console.error('[renderer console]', message.text())
+    })
+    await page.waitForLoadState('domcontentloaded')
+
+    const screenshotDir = path.join(projectDir, 'tests/.screenshots')
+    return {
+      page,
+      electron: app,
+      userDataDir,
+      async screenshot(name) {
+        await fs.mkdir(screenshotDir, { recursive: true })
+        const file = path.join(screenshotDir, `${name}.png`)
+        await page.screenshot({ path: file })
+        return file
+      },
+      async close() {
+        await app.close()
+        // A profile the test supplied is the test's to remove, e.g. with its fixture.
+        if (!options.userDataDir) await fs.rm(userDataDir, { recursive: true, force: true })
+      },
+    }
+  } catch (error) {
+    await app.close().catch(() => undefined)
+    throw error
+  }
+}
+
+const run = promisify(execFile)
+
+/** Whether a process is still there. */
+export const isAlive = (pid: number): boolean => {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Wait until nothing uses `folder` as its data folder, as the next app to run
+ * there needs its lock back: a copy started while the last one's helpers are
+ * still in it is refused, and quits. The helpers of an app that has quit
+ * follow it within a moment; those that do not are made to.
+ *
+ * macOS and Linux only: it reads the processes' command lines.
+ */
+export async function releaseDataFolder(folder: string): Promise<void> {
+  const using = async (): Promise<number[]> => {
+    const { stdout } = await run('ps', ['-axo', 'pid=,command='])
+    return stdout
+      .split('\n')
+      .filter((line) => line.includes(`--user-data-dir=${folder}`))
+      .map((line) => Number(line.trim().split(/\s+/)[0]))
+      .filter((pid) => pid > 0 && isAlive(pid))
+  }
+  const free = (pids: number[]): boolean => pids.length === 0
+  try {
+    await waitFor(using, free, 'the helpers of the app to follow it', 4_000)
+    return
+  } catch {
+    /* Still there after being given time: made to, below. */
+  }
+  for (const pid of await using()) {
+    try {
+      process.kill(pid, 'SIGKILL')
+    } catch {
+      /* gone in the meantime */
+    }
+  }
+  await waitFor(using, free, 'the data folder to be free', 10_000)
+}
+
+/** Wait until `predicate` returns a truthy value, failing with `message` otherwise. */
+export async function waitFor<T>(
+  source: () => Promise<T> | T,
+  predicate: (value: T) => boolean,
+  message: string,
+  timeoutMs = 15_000,
+): Promise<T> {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    const value = await source()
+    if (predicate(value)) return value
+    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${message}`)
+    await new Promise((resolve) => setTimeout(resolve, 50))
+  }
+}
+
+/** The two forms of AI endpoint the app speaks: the OpenAI-compatible one, and Anthropic's Messages API. */
+export type AiForm = 'openai' | 'anthropic'
+
+/** What a stand-in for an AI endpoint was asked. */
+export interface AiAsked {
+  system: string
+  prompt: string
+  model: string | undefined
+}
+
+/** The key the tests configure, where a form takes one. */
+export const AI_KEY = 'a-key'
+
+/**
+ * A stand-in for an AI endpoint, on the machine, in either form the app
+ * speaks. It answers each request as `answers` says for its prompt, and
+ * records what it was asked. In Anthropic's form it is strict: a request is
+ * answered only if it is a Message as the reference has one, and anything
+ * else, as a request in the other form, is refused and recorded. What is
+ * checked is opengit's side of the exchange, not any model.
+ */
+export async function standInAi(
+  answers: (prompt: string) => string,
+  form: AiForm = 'openai',
+): Promise<{ url: string; asked: AiAsked[]; close: () => Promise<void>; violations: () => string[] }> {
+  const asked: AiAsked[] = []
+  const violations: string[] = []
+  const server = createServer((request, response) => {
+    let body = ''
+    request.on('data', (chunk) => (body += chunk))
+    request.on('end', () => {
+      const reply = (status: number, data: unknown): void => {
+        response.writeHead(status, { 'content-type': 'application/json' })
+        response.end(JSON.stringify(data))
+      }
+      const parsed = JSON.parse(body) as {
+        model?: string
+        max_tokens?: number
+        system?: unknown
+        messages?: { role?: string; content?: unknown }[]
+      }
+      if (form === 'anthropic') {
+        // What the reference has of a Message: the address, two headers, and the body's fields.
+        const key = request.headers['x-api-key']
+        const bearer = /^Bearer (\S+)$/.exec(String(request.headers.authorization ?? ''))?.[1]
+        const fail = (why: string): void => {
+          violations.push(why)
+          reply(400, { type: 'error', error: { type: 'invalid_request_error', message: why } })
+        }
+        if (request.method !== 'POST' || request.url !== '/v1/messages') return fail(`Not a Message: ${request.method} ${request.url}`)
+        if (typeof request.headers['anthropic-version'] !== 'string' || !request.headers['anthropic-version']) return fail('No anthropic-version header')
+        if (key !== AI_KEY && bearer !== AI_KEY) return fail('The key is in neither x-api-key nor Authorization: Bearer')
+        if (typeof parsed.model !== 'string') return fail('No model')
+        if (typeof parsed.max_tokens !== 'number' || !Number.isInteger(parsed.max_tokens) || parsed.max_tokens <= 0) return fail('No max_tokens')
+        if (typeof parsed.system !== 'string') return fail('system is not a string')
+        const message = parsed.messages?.[0]
+        if (parsed.messages?.length !== 1 || message?.role !== 'user' || typeof message.content !== 'string') return fail('Not one user message')
+        if (parsed.messages.some((item) => item.role === 'system')) return fail('The system prompt is among the messages, as in the other form')
+        asked.push({ system: parsed.system, prompt: message.content, model: parsed.model })
+        // The answer's text is in its blocks of type `text`; one of another type comes first, to be left out.
+        return reply(200, {
+          id: 'msg_stand-in',
+          type: 'message',
+          role: 'assistant',
+          model: parsed.model,
+          content: [
+            { type: 'thinking', thinking: 'Not the answer.', signature: '' },
+            { type: 'text', text: answers(message.content), citations: null },
+          ],
+          stop_reason: 'end_turn',
+          stop_sequence: null,
+          usage: { input_tokens: 1, output_tokens: 1 },
+        })
+      }
+      const system = parsed.messages?.find((message) => message.role === 'system')?.content
+      const prompt = parsed.messages?.find((message) => message.role === 'user')?.content
+      asked.push({ system: typeof system === 'string' ? system : '', prompt: typeof prompt === 'string' ? prompt : '', model: parsed.model })
+      reply(200, { id: 'stand-in', choices: [{ message: { role: 'assistant', content: answers(typeof prompt === 'string' ? prompt : '') }, finish_reason: 'stop' }] })
+    })
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address() as { port: number }
+  // The address the app adds each form's own path to: `/chat/completions` after a `/v1`, `/v1/messages` after the origin.
+  const url = form === 'anthropic' ? `http://127.0.0.1:${port}` : `http://127.0.0.1:${port}/v1`
+  return { url, asked, violations: () => violations, close: () => new Promise<void>((resolve) => server.close(() => resolve())) }
+}
+
+/** Tell the app of an AI endpoint, as the preferences would: in which form, where, and with which key. */
+export async function configureAi(page: LaunchedApp['page'], url: string, model = 'stand-in', form: AiForm = 'openai', apiKey = ''): Promise<void> {
+  const saved = await page.evaluate(
+    (settings: { url: string; model: string; form: string; apiKey: string }) =>
+      window.opengit.invoke('app.updateSettings', [{ ai: { provider: settings.form, baseUrl: settings.url, model: settings.model, apiKey: settings.apiKey, maxTokens: 512 } }]) as Promise<unknown>,
+    { url, model, form, apiKey },
+  )
+  if (!saved || typeof saved !== 'object' || (saved as { ok?: boolean }).ok !== true) throw new Error(`The AI settings were not saved: ${JSON.stringify(saved)}`)
+}
+
+/**
+ * Open the right panel on the working tree's changes, as a click on the graph's WIP row does. The
+ * panel is closed until a row is clicked. The WIP row is there only once git reports
+ * a change, so this waits for it; an open panel is left as it is.
+ */
+export async function openChanges(page: Page): Promise<void> {
+  const panel = page.getByTestId('commit-panel')
+  if (await panel.isVisible()) return
+  await page.getByTestId('graph-wip').click()
+  await panel.waitFor()
+}
+
+/**
+ * Open the left panel where it is folded to a strip of icons, as it is while a file or a diff is
+ * open over the graph. An open panel is left as it is.
+ */
+export async function expandLeftPanel(page: Page): Promise<void> {
+  const expand = page.getByTestId('expand-left')
+  if (await expand.isVisible()) await expand.click()
+  await page.locator('.og-side--left').waitFor()
+}
+
+/** What a streamed chat completion sends, one chunk an event, then the end. */
+function stream(chunks: unknown[]): string {
+  return [...chunks.map((chunk) => `data: ${JSON.stringify({ id: 'stand-in', object: 'chat.completion.chunk', created: 0, model: 'stand-in', ...(chunk as object) })}\n\n`), 'data: [DONE]\n\n'].join('')
+}
+
+/**
+ * A model behind an OpenAI-compatible endpoint, which streams as pi asks it to.
+ * Asked first, it runs a command; told the command's output, it says what it was.
+ */
+export async function standInPiModel(): Promise<{ url: string; requests: unknown[]; close: () => Promise<void> }> {
+  const requests: unknown[] = []
+  const server = createServer((request, response) => {
+    let body = ''
+    request.on('data', (chunk) => (body += chunk))
+    request.on('end', () => {
+      const parsed = JSON.parse(body || '{}') as { messages?: { role: string; content?: unknown }[] }
+      requests.push(parsed)
+      const toolResult = parsed.messages?.find((message) => message.role === 'tool')
+      response.writeHead(200, { 'content-type': 'text/event-stream' })
+      if (!toolResult) {
+        response.end(
+          stream([
+            { choices: [{ index: 0, delta: { role: 'assistant', content: 'Let me look.' }, finish_reason: null }] },
+            {
+              choices: [
+                {
+                  index: 0,
+                  delta: { tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'bash', arguments: '{"command":"echo pi-was-here"}' } }] },
+                  finish_reason: null,
+                },
+              ],
+            },
+            { choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] },
+          ]),
+        )
+      } else {
+        const said = JSON.stringify(toolResult.content)
+        response.end(
+          stream([
+            { choices: [{ index: 0, delta: { role: 'assistant', content: said.includes('pi-was-here') ? 'The command printed **pi-was-here**.' : 'Nothing came back.' }, finish_reason: null }] },
+            { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] },
+          ]),
+        )
+      }
+    })
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address() as { port: number }
+  return { url: `http://127.0.0.1:${port}/v1`, requests, close: () => new Promise((resolve) => server.close(() => resolve())) }
+}
+
+/** A pi setup of the test's own (for `PI_CODING_AGENT_DIR`), with the stand-in as its only model. The caller removes it. */
+export async function piSetup(baseUrl: string): Promise<string> {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-e2e-pi-'))
+  await fs.writeFile(
+    path.join(dir, 'models.json'),
+    JSON.stringify({ providers: { standin: { baseUrl, api: 'openai-completions', apiKey: 'stand-in-key', models: [{ id: 'stand-in', name: 'Stand-in' }] } } }),
+  )
+  await fs.writeFile(path.join(dir, 'settings.json'), JSON.stringify({ defaultProvider: 'standin', defaultModel: 'stand-in' }))
+  return dir
+}

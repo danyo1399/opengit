@@ -1,0 +1,714 @@
+/* Application shell: tab bar, toolbar, progress and the welcome screen. */
+
+.og-app {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+
+.og-app__body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+/* Tab bar */
+.og-tabs {
+  display: flex;
+  flex: none;
+  align-items: flex-end;
+  height: 38px;
+  padding: 0 8px;
+  gap: 2px;
+  background: var(--bg-app);
+  border-bottom: 1px solid var(--border);
+  overflow: hidden;
+}
+
+.og-tabs__menu {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 30px;
+  margin-right: 6px;
+  border: 0;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.og-tabs__menu:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.og-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  max-width: 200px;
+  padding: 0 6px 0 10px;
+  border: 1px solid transparent;
+  border-bottom: 0;
+  border-radius: var(--radius) var(--radius) 0 0;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  cursor: pointer;
+}
+
+.og-tab:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.og-tab--active,
+.og-tab--active:hover {
+  margin-bottom: -1px;
+  background: var(--bg-panel);
+  border-color: var(--border);
+  color: var(--text-strong);
+}
+
+.og-tab__icon {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  color: var(--text-faint);
+}
+
+.og-tab__dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text-faint);
+  flex: none;
+}
+
+.og-tab__label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.og-tab__close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--text-faint);
+  cursor: pointer;
+  flex: none;
+}
+
+.og-tab__close svg {
+  width: 12px;
+  height: 12px;
+}
+
+.og-tab__close:hover {
+  background: var(--bg-active);
+  color: var(--text);
+}
+
+.og-tabs__new {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 30px;
+  margin-bottom: -1px;
+  border: 1px solid transparent;
+  border-bottom: 0;
+  border-radius: var(--radius) var(--radius) 0 0;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.og-tabs__new:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.og-tabs__new--active {
+  background: var(--bg-panel);
+  border-color: var(--border);
+  color: var(--accent);
+}
+
+.og-tabs__spacer {
+  flex: 1;
+}
+
+.og-tabs > .og-icon-btn,
+.og-tabs > .og-profile {
+  align-self: center;
+}
+
+/* The profile the app runs in, shown by its initials. */
+.og-profile {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: var(--accent);
+  color: var(--accent-fg);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.og-profile:hover {
+  background: var(--accent-hover);
+}
+
+/* Toolbar: the repository and branch on the left, actions in the middle with their names above their icons. */
+.og-toolbar {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  flex: none;
+  align-items: center;
+  height: 52px;
+  padding: 0 12px 0 16px;
+  gap: 12px;
+  background: var(--bg-panel);
+  border-bottom: 1px solid var(--border);
+}
+
+.og-toolbar__start,
+.og-toolbar__center,
+.og-toolbar__end {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.og-toolbar__start {
+  gap: 2px;
+}
+
+.og-toolbar__center {
+  gap: 4px;
+}
+
+.og-toolbar__end {
+  justify-content: flex-end;
+  gap: 4px;
+}
+
+.og-toolbar__crumb {
+  width: 16px;
+  height: 16px;
+  margin-top: 14px;
+  flex: none;
+  color: var(--text-faint);
+}
+
+.og-toolbar__separator {
+  align-self: stretch;
+  width: 1px;
+  margin: 8px 6px;
+  background: var(--border-soft);
+}
+
+/* The repository and the branch: a caption above the name, which opens a menu to change it. */
+.og-picker {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-start;
+  min-width: 0;
+  max-width: 220px;
+  padding: 3px 6px 4px;
+  border: 0;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text-strong);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.og-picker:hover {
+  background: var(--bg-hover);
+}
+
+.og-picker:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.og-picker__caption {
+  color: var(--text-muted);
+  font-size: var(--font-size-xs);
+  line-height: 14px;
+}
+
+.og-picker__value {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.og-picker__name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.og-toolbar__start > .og-picker:first-child .og-picker__name {
+  font-weight: 700;
+}
+
+.og-picker__chevron {
+  width: 13px;
+  height: 13px;
+  flex: none;
+  color: var(--text-muted);
+}
+
+/* An action: its name in small type above its icon. */
+.og-tool {
+  position: relative;
+  display: inline-flex;
+  align-items: stretch;
+}
+
+.og-tool__main {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  min-width: 46px;
+  height: 44px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+}
+
+.og-tool__label {
+  color: var(--text-muted);
+  font-size: var(--font-size-xs);
+  line-height: 13px;
+  white-space: nowrap;
+}
+
+.og-tool__icon {
+  width: 18px;
+  height: 18px;
+  flex: none;
+}
+
+.og-tool__main:hover:not(:disabled),
+.og-tool__arrow:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+
+.og-tool__main:hover:not(:disabled) .og-tool__label {
+  color: var(--text);
+}
+
+.og-tool__main:focus-visible,
+.og-tool__arrow:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.og-tool__main:disabled,
+.og-tool__arrow:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+/* The arrow beside an action that has more options, level with its icon. */
+.og-tool__arrow {
+  display: inline-flex;
+  align-items: flex-start;
+  justify-content: center;
+  width: 14px;
+  height: 44px;
+  margin-left: -6px;
+  padding: 21px 0 0;
+  border: 0;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.og-tool__arrow svg {
+  width: 12px;
+  height: 12px;
+}
+
+/* HEAD off any branch: said where it is always in view, as the WIP row and its panel may not be. */
+.og-toolbar__detached {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  margin: 14px 0 0 6px;
+  padding: 0 8px;
+  border-radius: 4px;
+  color: var(--warning);
+  background: color-mix(in srgb, var(--warning) 14%, transparent);
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.og-toolbar__detached svg {
+  width: 13px;
+  height: 13px;
+}
+
+.og-progress {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-right: 8px;
+  color: var(--text-muted);
+  font-size: var(--font-size-sm);
+}
+
+.og-progress__detail {
+  color: var(--text-faint);
+  font-variant-numeric: tabular-nums;
+}
+
+.og-progress__bar {
+  width: 80px;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--bg-active);
+  overflow: hidden;
+}
+
+.og-progress__fill {
+  display: block;
+  height: 100%;
+  border-radius: 2px;
+  background: var(--accent);
+  transition: width 0.2s linear;
+}
+
+.og-link {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent);
+  cursor: pointer;
+  font: inherit;
+  text-decoration: none;
+}
+
+.og-link:hover {
+  text-decoration: underline;
+}
+
+/* Welcome screen */
+.og-welcome {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  background: var(--bg-panel);
+}
+
+.og-welcome__scroll {
+  width: 680px;
+  max-width: 100%;
+  margin: 0 auto;
+  padding: 56px 32px 48px;
+}
+
+.og-welcome__brand {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 32px;
+  text-align: center;
+}
+
+.og-welcome__brand h1 {
+  margin: 8px 0 0;
+  font-size: 24px;
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.og-welcome__brand p {
+  margin: 0;
+  color: var(--text-muted);
+}
+
+.og-welcome__actions {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 12px;
+  margin-bottom: 40px;
+}
+
+.og-welcome__card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 20px 14px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-lg);
+  background: var(--bg-raised);
+  color: var(--text);
+  font: inherit;
+  text-align: center;
+  cursor: pointer;
+  transition:
+    border-color 0.12s var(--ease),
+    transform 0.12s var(--ease);
+}
+
+.og-welcome__card:hover {
+  border-color: var(--accent);
+  transform: translateY(-1px);
+}
+
+.og-welcome__card-icon {
+  width: 26px;
+  height: 26px;
+  margin-bottom: 4px;
+  color: var(--accent);
+}
+
+.og-welcome__card-title {
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.og-welcome__card-text {
+  font-size: var(--font-size-sm);
+  color: var(--text-muted);
+  line-height: 1.4;
+}
+
+.og-welcome__section {
+  margin-bottom: 32px;
+}
+
+.og-welcome__section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+}
+
+.og-welcome__section h2 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.og-welcome__list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+}
+
+.og-welcome__list > li + li {
+  border-top: 1px solid var(--border-soft);
+}
+
+.og-recent {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 12px;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.og-recent:hover {
+  background: var(--bg-hover);
+}
+
+.og-recent__icon {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  color: var(--accent);
+}
+
+.og-recent__text {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  flex-direction: column;
+}
+
+.og-recent__name {
+  font-weight: 500;
+  color: var(--text-strong);
+}
+
+.og-recent__path {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.og-recent__more {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  color: var(--text-faint);
+}
+
+/* A repository and its star, which adds it to the favorites or takes it out of them. */
+.og-recent-item {
+  display: flex;
+  align-items: center;
+}
+
+.og-recent-item > .og-recent {
+  flex: 1;
+  min-width: 0;
+}
+
+.og-recent__star {
+  margin: 0 10px 0 4px;
+  flex: none;
+  color: var(--text-faint);
+}
+
+.og-recent__star--on {
+  color: var(--warning);
+}
+
+/* Help dialogs */
+.og-shortcuts {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 70vh;
+  overflow-y: auto;
+}
+
+.og-shortcuts__filter {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  padding-bottom: 6px;
+  background: var(--bg-panel);
+}
+
+.og-shortcuts__filter .og-input {
+  width: 100%;
+  padding-left: 26px;
+}
+
+.og-shortcuts__filter-icon {
+  position: absolute;
+  left: 8px;
+  width: 14px;
+  height: 14px;
+  margin-top: -6px;
+  color: var(--text-muted);
+  pointer-events: none;
+}
+
+.og-shortcuts h3 {
+  margin: 12px 0 4px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border-soft);
+  font-size: 15px;
+  font-weight: 500;
+  color: var(--text);
+}
+
+.og-shortcuts dl {
+  margin: 0;
+}
+
+.og-shortcuts dl > div {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+  padding: 4px 0;
+}
+
+.og-shortcuts dt {
+  color: var(--text);
+}
+
+.og-shortcuts dd {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+}
+
+.og-shortcuts__combo {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.og-shortcuts__or,
+.og-shortcuts__sep {
+  color: var(--text-muted);
+}
+
+.og-about {
+  border-collapse: collapse;
+}
+
+.og-about th {
+  padding: 3px 16px 3px 0;
+  text-align: left;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+
+.og-about td {
+  padding: 3px 0;
+  font-family: var(--font-mono);
+  font-size: var(--font-size-sm);
+}

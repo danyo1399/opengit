@@ -1,0 +1,172 @@
+import type { MouseEvent } from 'react'
+import { Menu, Plus, Rocket, ScrollText, Settings, X } from 'lucide-react'
+import { useApp, type Tab } from '@renderer/state/appStore'
+import { DEFAULT_PROFILE, profileInitials, profileLabel } from '@shared/profiles'
+import { openContextMenu, openDropdown, type MenuItem } from '@renderer/state/uiStore'
+import { shortcutLabel } from '@renderer/ui/Misc'
+import { cx } from '@renderer/util/cx'
+import { platform } from '@renderer/util/platform'
+import { cloneRepository, copyText, initRepository, openInTerminal, openRepository, revealInFolder } from '@renderer/state/actions/repository'
+import { newProfile, switchProfile } from '@renderer/state/actions/profiles'
+import { showAbout, showShortcuts } from './help'
+import { IconButton } from '@renderer/ui/Button'
+
+type ClosableTab = Extract<Tab, { kind: 'repo' } | { kind: 'preferences' } | { kind: 'activity' }>
+
+/** The app's mark: a stylised branch. */
+export function AppLogo({ size = 24 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 32 32" aria-hidden>
+      <rect width="32" height="32" rx="7" fill="var(--accent)" />
+      <path d="M10 8v16M10 16c0-4 4-4 8-4 3 0 4-1.5 4-4" fill="none" stroke="#fff" strokeWidth="2.4" strokeLinecap="round" />
+      <circle cx="10" cy="8" r="2.6" fill="#fff" />
+      <circle cx="10" cy="24" r="2.6" fill="#fff" />
+      <circle cx="22" cy="8" r="2.6" fill="#fff" />
+    </svg>
+  )
+}
+
+function RepoTab({ tab, active, busy }: { tab: ClosableTab; active: boolean; busy: boolean }) {
+  const { activateTab, closeTab } = useApp.getState()
+  const label = tab.kind === 'repo' ? tab.name : tab.kind === 'preferences' ? 'Preferences' : 'Activity log'
+
+  const onContext = (event: MouseEvent) => {
+    event.preventDefault()
+    const repoItems: MenuItem[] =
+      tab.kind === 'repo'
+        ? [
+            { label: 'Copy path', onSelect: () => void copyText(tab.repoPath, 'Path') },
+            { label: 'Reveal in file manager', onSelect: () => revealInFolder(tab.repoPath) },
+            { label: 'Open in terminal', onSelect: () => openInTerminal(tab.repoPath) },
+            { type: 'separator' },
+          ]
+        : []
+    openContextMenu(event, [...repoItems, { label: 'Close', shortcut: shortcutLabel('Mod+W', platform()), onSelect: () => closeTab(tab.id) }])
+  }
+
+  return (
+    <button
+      type="button"
+      role="tab"
+      aria-selected={active}
+      data-tab-id={tab.id}
+      className={cx('og-tab', active && 'og-tab--active')}
+      onClick={() => activateTab(tab.id)}
+      onAuxClick={(event) => {
+        // Middle click closes the tab.
+        if (event.button === 1) closeTab(tab.id)
+      }}
+      onContextMenu={onContext}
+    >
+      {busy ? <span className="og-spinner" /> : <span className="og-tab__dot" />}
+      <span className="og-tab__label">{label}</span>
+      <span
+        className="og-tab__close"
+        role="button"
+        aria-label={`Close ${label}`}
+        onClick={(event) => {
+          event.stopPropagation()
+          closeTab(tab.id)
+        }}
+      >
+        <X />
+      </span>
+    </button>
+  )
+}
+
+/** The profile the app runs in, by its initials, and the way to another: switching restarts the app. */
+export function ProfileButton() {
+  const { current, profiles } = useApp((state) => state.profiles)
+  const active = profiles.find((profile) => profile.id === current) ?? DEFAULT_PROFILE
+  const items: MenuItem[] = [
+    { type: 'label', label: 'Profile' },
+    ...profiles.map((profile) => ({
+      label: profileLabel(profile),
+      checked: profile.id === current,
+      onSelect: profile.id === current ? undefined : () => void switchProfile(profile),
+    })),
+    { type: 'separator' },
+    { label: 'New profile…', onSelect: () => void newProfile() },
+    { label: 'Manage profiles…', onSelect: () => useApp.getState().showPreferences('profiles') },
+  ]
+  return (
+    <button
+      type="button"
+      className="og-profile"
+      aria-label={`Profile: ${active.name}`}
+      aria-haspopup="menu"
+      data-tip={`Profile: ${active.name}`}
+      data-testid="profile-button"
+      onClick={(event) => openDropdown(event.currentTarget, items)}
+    >
+      {profileInitials(active)}
+    </button>
+  )
+}
+
+/** The row of tabs above the main area. */
+export function TabBar() {
+  const tabs = useApp((state) => state.tabs)
+  const activeId = useApp((state) => state.activeTabId)
+  const busy = useApp((state) => state.busy)
+  const { goHome, showLaunchpad } = useApp.getState()
+
+  const appMenu = (anchor: HTMLElement) => {
+    const app = useApp.getState()
+    const dark = app.settings.theme === 'dark'
+    const items: MenuItem[] = [
+      { label: 'New tab', shortcut: shortcutLabel('Mod+T', platform()), onSelect: goHome },
+      { label: 'Open repository…', shortcut: shortcutLabel('Mod+O', platform()), onSelect: () => void openRepository() },
+      { label: 'Clone repository…', onSelect: () => void cloneRepository() },
+      { label: 'Create repository…', onSelect: () => void initRepository() },
+      { type: 'separator' },
+      { label: 'Launchpad', shortcut: shortcutLabel('Mod+Shift+L', platform()), onSelect: showLaunchpad },
+      { label: 'Preferences…', shortcut: shortcutLabel('Mod+,', platform()), onSelect: () => app.showPreferences() },
+      { type: 'separator' },
+      {
+        label: dark ? 'Switch to light theme' : 'Switch to dark theme',
+        onSelect: () => void app.updateSettings({ theme: dark ? 'light' : 'dark' }),
+      },
+      { label: 'Keyboard shortcuts', onSelect: showShortcuts },
+      ...(app.info ? [{ label: 'About opengit', onSelect: () => showAbout(app.info!) }] : []),
+    ]
+    openDropdown(anchor, items)
+  }
+
+  return (
+    <div className="og-tabs" role="tablist" aria-label="Open repositories">
+      <button type="button" className="og-tabs__menu" aria-label="Application menu" data-tip="Menu" onClick={(event) => appMenu(event.currentTarget)}>
+        <Menu className="og-btn__icon" aria-hidden />
+      </button>
+      <button
+        type="button"
+        role="tab"
+        aria-selected={activeId === 'launchpad'}
+        className={cx('og-tab og-tab--fixed', activeId === 'launchpad' && 'og-tab--active')}
+        onClick={showLaunchpad}
+      >
+        <Rocket className="og-tab__icon" aria-hidden />
+        <span className="og-tab__label">Launchpad</span>
+      </button>
+      {tabs
+        .filter((tab): tab is ClosableTab => tab.kind === 'repo' || tab.kind === 'preferences' || tab.kind === 'activity')
+        .map((tab) => (
+          <RepoTab key={tab.id} tab={tab} active={tab.id === activeId} busy={tab.kind === 'repo' && Boolean(busy[tab.repoPath])} />
+        ))}
+      <button
+        type="button"
+        className={cx('og-tabs__new', activeId === null && 'og-tabs__new--active')}
+        aria-label="New tab"
+        data-tip="New tab: open, clone or create a repository"
+        onClick={goHome}
+      >
+        <Plus className="og-btn__icon" aria-hidden />
+      </button>
+      <span className="og-tabs__spacer" />
+      <ProfileButton />
+      <IconButton icon={ScrollText} label="Activity log" tip="Activity log: what the app did, as it happened" onClick={() => useApp.getState().showActivity()} />
+      <IconButton icon={Settings} label="Preferences" tip={`Preferences (${shortcutLabel('Mod+,', platform())})`} onClick={() => useApp.getState().showPreferences()} />
+    </div>
+  )
+}

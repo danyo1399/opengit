@@ -1,0 +1,218 @@
+import {
+  useId,
+  useLayoutEffect,
+  useRef,
+  type InputHTMLAttributes,
+  type ReactNode,
+  type SelectHTMLAttributes,
+  type TextareaHTMLAttributes,
+} from 'react'
+import { FolderOpen } from 'lucide-react'
+import { api } from '@renderer/api/client'
+import { cx } from '@renderer/util/cx'
+
+/** Adds a picker button after an input; chosen paths go to `onPicked`. */
+export interface PickOption {
+  kind: 'directory' | 'file'
+  title?: string
+  onPicked: (path: string) => void
+}
+
+interface TextFieldProps extends InputHTMLAttributes<HTMLInputElement> {
+  label?: string
+  hint?: ReactNode
+  error?: string
+  mono?: boolean
+  pick?: PickOption
+}
+
+/** A labelled single-line input. */
+export function TextField({ label, hint, error, mono, pick, className, id, ...rest }: TextFieldProps) {
+  const autoId = useId()
+  const inputId = id ?? autoId
+  return (
+    <div className={cx('og-field', className)}>
+      {label && (
+        <label className="og-field__label" htmlFor={inputId}>
+          {label}
+        </label>
+      )}
+      <div className="og-input-wrap">
+        <input
+          id={inputId}
+          className={cx('og-input', mono && 'og-input--mono', error && 'og-input--invalid')}
+          aria-invalid={error ? true : undefined}
+          {...rest}
+        />
+        {pick && (
+          <button
+            type="button"
+            className="og-btn og-btn--sm"
+            aria-label={pick.kind === 'directory' ? 'Browse for a folder' : 'Browse for a file'}
+            onClick={async () => {
+              const chosen =
+                pick.kind === 'directory'
+                  ? await api.app.pickDirectory({ title: pick.title })
+                  : await api.app.pickFile({ title: pick.title })
+              if (chosen) pick.onPicked(chosen)
+            }}
+          >
+            <FolderOpen className="og-btn__icon" aria-hidden />
+            Browse
+          </button>
+        )}
+      </div>
+      {error ? <div className="og-error-text">{error}</div> : hint ? <div className="og-hint">{hint}</div> : null}
+    </div>
+  )
+}
+
+interface TextAreaProps extends TextareaHTMLAttributes<HTMLTextAreaElement> {
+  label?: string
+  hint?: ReactNode
+  mono?: boolean
+}
+
+/** A labelled multi-line input that grows with its content. */
+export function TextArea({ label, hint, mono, className, id, rows, ...rest }: TextAreaProps) {
+  const autoId = useId()
+  const ref = useRef<HTMLTextAreaElement | null>(null)
+
+  // Fit the content after every render, so the box grows as the user types.
+  useLayoutEffect(() => {
+    const element = ref.current
+    if (!element) return
+    element.style.height = 'auto'
+    element.style.height = `${element.scrollHeight}px`
+  })
+
+  return (
+    <div className={cx('og-field', className)}>
+      {label && (
+        <label className="og-field__label" htmlFor={id ?? autoId}>
+          {label}
+        </label>
+      )}
+      <textarea
+        ref={ref}
+        id={id ?? autoId}
+        className={cx('og-textarea', mono && 'og-textarea--mono')}
+        rows={rows}
+        {...rest}
+      />
+      {hint && <div className="og-hint">{hint}</div>}
+    </div>
+  )
+}
+
+interface CheckboxProps {
+  label: ReactNode
+  checked: boolean
+  onChange: (checked: boolean) => void
+  disabled?: boolean
+  hint?: ReactNode
+}
+
+export function Checkbox({ label, checked, onChange, disabled, hint }: CheckboxProps) {
+  const id = useId()
+  return (
+    <div>
+      <label className="og-check" htmlFor={id}>
+        <input
+          id={id}
+          type="checkbox"
+          className="og-check__input"
+          checked={checked}
+          disabled={disabled}
+          onChange={(event) => onChange(event.target.checked)}
+        />
+        <span>{label}</span>
+      </label>
+      {hint && <div className="og-hint">{hint}</div>}
+    </div>
+  )
+}
+
+interface SelectProps extends SelectHTMLAttributes<HTMLSelectElement> {
+  label?: string
+  options: { value: string; label: string; disabled?: boolean }[]
+}
+
+export function Select({ label, options, className, id, ...rest }: SelectProps) {
+  const autoId = useId()
+  return (
+    <div className={cx('og-field', className)}>
+      {label && (
+        <label className="og-field__label" htmlFor={id ?? autoId}>
+          {label}
+        </label>
+      )}
+      <select id={id ?? autoId} className="og-select" {...rest}>
+        {options.map((option) => (
+          <option key={option.value} value={option.value} disabled={option.disabled}>
+            {option.label}
+          </option>
+        ))}
+      </select>
+    </div>
+  )
+}
+
+interface RadioGroupProps {
+  label?: string
+  value: string
+  options: { value: string; label: string; description?: string }[]
+  onChange: (value: string) => void
+  className?: string
+}
+
+export function RadioGroup({ label, value, options, onChange, className }: RadioGroupProps) {
+  const name = useId()
+  return (
+    <div className={cx('og-field', className)} role="radiogroup" aria-label={label}>
+      {label && <div className="og-field__label">{label}</div>}
+      <div className="og-radio-group">
+        {options.map((option) => (
+          <label key={option.value} className="og-check og-radio">
+            <input
+              type="radio"
+              className="og-check__input"
+              name={name}
+              checked={value === option.value}
+              onChange={() => onChange(option.value)}
+            />
+            <span>
+              {option.label}
+              {option.description && <span className="og-radio__description">{option.description}</span>}
+            </span>
+          </label>
+        ))}
+      </div>
+    </div>
+  )
+}
+
+interface ToggleProps {
+  checked: boolean
+  onChange: (checked: boolean) => void
+  /** Accessible name for the switch. */
+  label: string
+  disabled?: boolean
+}
+
+/** An on/off switch. */
+export function Toggle({ checked, onChange, label, disabled }: ToggleProps) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      aria-label={label}
+      disabled={disabled}
+      className={cx('og-toggle', checked && 'og-toggle--on')}
+      onClick={() => onChange(!checked)}
+    >
+      <span className="og-toggle__knob" />
+    </button>
+  )
+}
