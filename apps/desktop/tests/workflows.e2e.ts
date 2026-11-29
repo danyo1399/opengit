@@ -858,6 +858,18 @@ describe('committing and pushing, searching, and a tag on the remote', () => {
     expect(await page.getByTestId('search-summary').count()).toBe(0)
   })
 
+  test('gives a remote branch label in the graph the remote branch menu', async () => {
+    const fixture = await publishedFixture()
+    // A commit ahead of origin/main puts origin/main on a label of its own.
+    await fixture.write('a.txt', 'two\n')
+    fixture.commit('Second', '2026-11-02T10:00:00Z')
+    const { page } = await open(fixture)
+
+    await page.locator('[data-ref-kind="remote"][data-ref-name="origin/main"]').click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Delete on remote…' }).waitFor()
+    expect(await page.getByRole('menuitem', { name: 'Rename branch…' }).count()).toBe(0)
+  })
+
   test('pushes a tag to the remote, and deletes the local one after asking whether to delete it there too', async () => {
     const fixture = await publishedFixture()
     fixture.git(['tag', '-a', 'v1.0.0', '-m', 'First release'])

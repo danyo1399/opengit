@@ -12,7 +12,7 @@ import { createBranch, handleDrop, pull, push } from '@renderer/state/actions'
 import { showAllRefs } from '@renderer/state/actions/refVisibility'
 import { covers, stashRef } from '@renderer/state/refVisibility'
 import { fetch } from '@renderer/state/actions/remote'
-import { localBranchMenu, openCommitMenu, tagMenu } from '@renderer/state/actions/menus'
+import { localBranchMenu, openCommitMenu, remoteBranchMenu, tagMenu } from '@renderer/state/actions/menus'
 import { rebasingBranch, useRepo, useRepoStore, type RepoState } from '@renderer/state/repoStore'
 import { useUi, type MenuItem } from '@renderer/state/uiStore'
 import { useAuthorAvatars, useBranchPullRequests } from '@renderer/state/graphGitHub'
@@ -304,7 +304,9 @@ export function GraphView() {
             if (!branch) return
             const opened = pullRequests.get(branch.isLocal ? branch.name : branch.shortName)
             const items: MenuItem[] = opened ? [{ label: `Open pull request #${opened.number}`, onSelect: () => openPullRequest(opened.number) }, { type: 'separator' }] : []
-            void localBranchMenu(store, branch).then((branchItems) => useUi.getState().openMenu({ items: [...items, ...branchItems], x: event.clientX, y: event.clientY }))
+            // A remote-tracking branch such as origin/feature gets the remote branch's menu, not a local one's.
+            const menu = branch.isRemote ? remoteBranchMenu(store, branch) : localBranchMenu(store, branch)
+            void menu.then((branchItems) => useUi.getState().openMenu({ items: [...items, ...branchItems], x: event.clientX, y: event.clientY }))
           }}
           onContextTag={(name, _sha, event) => {
             const tag = store.getState().tags.find((item) => item.name === name)
