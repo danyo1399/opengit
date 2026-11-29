@@ -148,8 +148,9 @@ export function GraphView() {
         add(ref.sha, { name: ref.shortName, color: colorOf({ name: ref.shortName, shortName: target?.shortName ?? 'HEAD', isRemote: true }), kind: 'head' })
       }
     }
+    // The checked-out branch leads, so it is never the one folded into "+N".
     for (const [sha, badges] of map) {
-      map.set(sha, [...badges].sort((a, b) => BADGE_ORDER[a.kind] - BADGE_ORDER[b.kind]))
+      map.set(sha, [...badges].sort((a, b) => Number(Boolean(b.current)) - Number(Boolean(a.current)) || BADGE_ORDER[a.kind] - BADGE_ORDER[b.kind]))
     }
     return map
   }, [branches, tags, stashes, status, graphSettings, colorOf, refs, rebasing, visibility, pullRequests])
