@@ -10,10 +10,14 @@ import { appCommand, isAlive, launchApp, openChanges, releaseDataFolder, waitFor
 const run = promisify(execFile)
 
 let app: LaunchedApp | null = null
+/** A second copy, run beside `app` in another profile. */
+let beside: LaunchedApp | null = null
 
 afterEach(async () => {
   await app?.close()
   app = null
+  await beside?.close()
+  beside = null
   // An app that a switch started again runs on its own, beyond the harness: stop what is left of those.
   await stop(await restartedIn())
   await cleanupFixtures()
@@ -335,5 +339,83 @@ describe('profiles', () => {
     app = await start(data, { profile: 'work', openPath: here })
     await app.page.getByTestId('graph-row').first().waitFor()
     expect(await identity()).toEqual(['opengit test', 'opengit-test@example.com'])
+  })
+
+  test('copies of the app run side by side in different profiles, each committing as its own, and the .gitconfig untouched', async () => {
+    const home = await repository()
+    const office = await repository()
+    const data = await dataFolder(home)
+    const gitconfig = path.join(data, 'gitconfig')
+    const profiles: Profile[] = [
+      { id: 'default', name: 'Home', authorName: 'Ada at home', email: 'ada@home.example', syncGitconfig: false },
+      { id: 'work', name: 'Work', authorName: 'Ada at work', email: 'ada@work.example', syncGitconfig: false },
+    ]
+    await fs.writeFile(path.join(data, 'profiles.json'), JSON.stringify(profiles))
+    await fs.mkdir(path.join(data, 'profiles', 'work'), { recursive: true })
+
+    // Both at once: each holds the lock of its own profile's folder.
+    ;[app, beside] = await Promise.all([
+      launchApp({ userDataDir: data, openPath: await real(home.dir) }),
+      launchApp({ userDataDir: data, profile: 'work', openPath: await real(office.dir) }),
+    ])
+    const titleOf = (launched: LaunchedApp) => launched.electron.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]?.getTitle())
+    expect(await titleOf(app)).toBe('opengit — Home')
+    expect(await titleOf(beside)).toBe('opengit — Work')
+    expect(await profileButton(beside.page).getAttribute('aria-label')).toBe('Profile: Work')
+
+    /** Commit a new file from the app's own changes panel, and say who the commit is by. */
+    const commit = async (page: Page, fixture: Fixture, summary: string): Promise<string> => {
+      await page.getByTestId('graph-row').first().waitFor()
+      await fixture.write(`${summary}.txt`, 'a note\n')
+      await openChanges(page)
+      await page.getByTestId('stage-all').click()
+      await page.getByRole('textbox', { name: 'Commit summary' }).fill(summary)
+      await page.getByTestId('commit-button').click()
+      return waitFor(() => fixture.git(['log', '--format=%s|%an <%ae>|%cn <%ce>', '-1']).trim(), (line) => line.startsWith(`${summary}|`), 'the commit')
+    }
+    expect(await commit(app.page, home, 'home')).toBe('home|Ada at home <ada@home.example>|Ada at home <ada@home.example>')
+    expect(await commit(beside.page, office, 'office')).toBe('office|Ada at work <ada@work.example>|Ada at work <ada@work.example>')
+    // Neither wrote the global configuration.
+    expect(await fs.readFile(gitconfig, 'utf8')).toContain('name = opengit test')
+
+    // A profile open in the other copy is not removed from under it.
+    await preferences(app.page, 'Profiles')
+    await app.page.locator('[data-testid="profile-actions"][data-profile="work"]').getByRole('button', { name: 'Remove' }).click()
+    await dialog(app.page).getByRole('button', { name: 'Remove' }).click()
+    const refused = app.page.locator('.og-toast', { hasText: 'Could not remove the profile' })
+    await refused.getByRole('button', { name: 'Details' }).click()
+    await refused.getByText('"Work" is open in another opengit window', { exact: false }).waitFor()
+    expect((await profilesOf(data)).map((profile) => profile.id)).toEqual(['default', 'work'])
+    expect(await fs.readdir(path.join(data, 'profiles'))).toEqual(['work'])
+  })
+
+  test('a profile opened in a new window runs beside this one, and opening it again brings that copy forward', async () => {
+    const fixture = await repository()
+    const data = await dataFolder(fixture)
+    app = await start(data, { openPath: await real(fixture.dir) })
+    const { page } = app
+    // Made by another copy, it is in the menu all the same: the list is read again as the menu opens.
+    await fs.writeFile(path.join(data, 'profiles.json'), JSON.stringify([{ id: 'work', name: 'Work', authorName: '', email: '', syncGitconfig: false }]))
+    await fs.mkdir(path.join(data, 'profiles', 'work'), { recursive: true })
+
+    const openWork = async (): Promise<void> => {
+      await profileButton(page).click()
+      await menu(page).getByRole('menuitem', { name: 'Open in new window' }).click()
+      // The second of its name: the one in the submenu, not the one that switches.
+      await menu(page).getByRole('menuitem', { name: 'Work', exact: true }).last().click()
+    }
+    await openWork()
+    const started = await waitFor(() => restartedIn('work'), (pids) => pids.length === 1, 'a copy of the app in the profile')
+    const work = path.join(data, 'profiles', 'work')
+    // Up in its own folder, while this one carries on.
+    await waitFor(() => fs.readFile(path.join(work, 'instance.json'), 'utf8').catch(() => ''), (text) => text.includes(String(started[0])), 'the copy to hold its profile')
+    expect(page.isClosed()).toBe(false)
+    expect(await profileButton(page).getAttribute('aria-label')).toBe('Profile: Default')
+
+    // Asked again, the copy that runs in it already is the one: the new one hands over and quits.
+    await openWork()
+    await new Promise((resolve) => setTimeout(resolve, 3_000))
+    await waitFor(() => restartedIn('work'), (pids) => pids.length === 1 && pids[0] === started[0], 'one copy in the profile still')
+    await stop(started, work)
   })
 })

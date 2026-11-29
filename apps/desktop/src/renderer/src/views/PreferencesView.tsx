@@ -16,7 +16,7 @@ import { cx } from '@renderer/util/cx'
 import { copyText } from '@renderer/state/actions/repository'
 import { refNameError } from '@renderer/util/refs'
 import { platform } from '@renderer/util/platform'
-import { editProfile, newProfile, removeProfile, switchProfile } from '@renderer/state/actions/profiles'
+import { editProfile, newProfile, openProfileWindow, removeProfile, switchProfile } from '@renderer/state/actions/profiles'
 import { AgentPluginList, PLUGINS_HINT } from '@renderer/panels/AgentPlugins'
 import '../styles/preferences.css'
 
@@ -1148,7 +1148,7 @@ function ProfilesSection() {
   return (
     <Page title="Profiles">
       <p className="og-muted">
-        A profile keeps its own preferences, recent repositories, favorites and open tabs, and can have a git identity of its own. Switching restarts opengit in the other profile.
+        A profile keeps its own preferences, recent repositories, favorites and open tabs, and can have a git identity of its own. Switching restarts opengit in the other profile; opening one in a new window runs it beside this one, so work and home can be open at once.
       </p>
       {profiles.map((profile) => {
         const inUse = profile.id === current
@@ -1167,6 +1167,11 @@ function ProfilesSection() {
               {!inUse && (
                 <Button size="sm" onClick={() => void switchProfile(profile)}>
                   Switch to
+                </Button>
+              )}
+              {!inUse && (
+                <Button size="sm" onClick={() => void openProfileWindow(profile)}>
+                  Open in new window
                 </Button>
               )}
               <Button size="sm" onClick={() => void editProfile(profile)}>

@@ -13,7 +13,7 @@ import { listRemotes } from '@opengit/core/git'
 import { readJson, writeJson } from './jsonStore'
 import type { RepoManager } from './repos'
 import { loadSettings, updateSettings } from './settings'
-import { createProfile, deleteProfile, listProfiles, switchProfile, takeOpeningTabs, updateProfile } from './profiles'
+import { createProfile, deleteProfile, listProfiles, openProfileWindow, switchProfile, takeOpeningTabs, updateProfile } from './profiles'
 import { activityLog, clearActivity } from './activity'
 import type { ActivityEntry, ActivityScope } from '../shared/activity'
 import { listAgents, listEditors, listTerminals, openInEditor, openTerminal } from './tooling'
@@ -240,6 +240,7 @@ export function createAppApi(context: AppApiContext): AppApi {
     updateProfile: (id, patch) => updateProfile(id, patch),
     deleteProfile: (id) => deleteProfile(id),
     switchProfile: async (id) => switchProfile(id),
+    openProfileWindow: (id) => openProfileWindow(id),
 
     async getWorkspaces(): Promise<Workspace[]> {
       return readJson<Workspace[]>(WORKSPACE_FILE, [])

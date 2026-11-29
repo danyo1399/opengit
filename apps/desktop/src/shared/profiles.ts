@@ -1,8 +1,9 @@
 /**
  * Profiles: separate preferences, repositories and open tabs, and a git
  * identity of one's own, for different contexts such as work and one's own
- * projects. Each profile keeps everything in a folder of its own, and the app
- * runs in one profile at a time: switching restarts it into another.
+ * projects. Each profile keeps everything in a folder of its own. A copy of
+ * the app runs in one profile: switching restarts it into another, and other
+ * profiles can be opened beside it, each in a copy of its own.
  */
 import { slug } from './slug'
 
@@ -81,6 +82,12 @@ export function profileArg(argv: readonly string[]): string | undefined {
 export function relaunchArgs(argv: readonly string[], packaged: boolean, id: string): string[] {
   const positional = argv.slice(1).filter((item) => !item.startsWith('-') && item.trim() !== '')
   return [...(packaged ? [] : positional.slice(0, 1)), `${PROFILE_SWITCH}${id}`]
+}
+
+/** What the app's windows are called: with the profile's name, so copies side by side are told apart, where there is more than one. */
+export function windowTitle({ current, profiles }: ProfileList): string {
+  const profile = profiles.find((item) => item.id === current)
+  return profile && profiles.length > 1 ? `opengit — ${profile.name}` : 'opengit'
 }
 
 /** Who a profile commits as, where it says: `Ada Lovelace <ada@example.com>`. */

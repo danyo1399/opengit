@@ -164,6 +164,8 @@ export interface AppApi {
   deleteProfile(id: string): Promise<void>
   /** Restart the app in another profile. The app quits, so nothing comes back from the call. */
   switchProfile(id: string): Promise<void>
+  /** Start another copy of the app in a profile, beside this one; where one runs in it already, that one comes to the front. */
+  openProfileWindow(id: string): Promise<void>
 }
 
 export interface RepoApi {

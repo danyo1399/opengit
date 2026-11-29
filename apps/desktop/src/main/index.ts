@@ -2,7 +2,7 @@ import { app, BrowserWindow, shell } from 'electron'
 import path from 'node:path'
 import { startApi, type ApiHandle } from './api'
 import { installMenu } from './menu'
-import { locateProfiles } from './profiles'
+import { currentWindowTitle, locateProfiles, markRunning } from './profiles'
 import { watchLinks } from './links'
 
 // The product name, before anything derives names from it: the application menu,
@@ -26,7 +26,7 @@ function createWindow(): BrowserWindow {
     minHeight: 600,
     show: false,
     backgroundColor: '#1e222a',
-    title: 'opengit',
+    title: currentWindowTitle(),
     webPreferences: {
       preload: path.join(import.meta.dirname, '../preload/index.js'),
       contextIsolation: true,
@@ -38,6 +38,8 @@ function createWindow(): BrowserWindow {
     },
   })
   if (!hidden) window.on('ready-to-show', () => window.show())
+  // The title names the profile, which the page's own title would replace.
+  window.on('page-title-updated', (event) => event.preventDefault())
   // Links open in the browser; the app never opens a second window by itself.
   window.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https?:/i.test(url)) void shell.openExternal(url)
@@ -57,11 +59,21 @@ async function main(): Promise<void> {
   // Everything is kept per profile; the data folder is the one of the profile named on the command line.
   locateProfiles()
   // Links opened while the app runs come to the copy already running, which gets them as a second launch.
+  // The lock is the profile's data folder's, so copies in different profiles run side by side.
   if (!app.requestSingleInstanceLock()) {
     app.quit()
     return
   }
+  markRunning()
   watchLinks()
+  // Started again in this profile (a profile opened in a new window, say), the copy already running comes to the front.
+  app.on('second-instance', () => {
+    const window = BrowserWindow.getAllWindows()[0]
+    if (!window || hidden) return
+    if (window.isMinimized()) window.restore()
+    window.show()
+    window.focus()
+  })
   await app.whenReady()
   if (hidden) app.dock?.hide()
   if (process.platform === 'win32') app.setAppUserModelId('ai.opengit.desktop')

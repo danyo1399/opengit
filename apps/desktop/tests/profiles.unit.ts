@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { DEFAULT_PROFILE, isProfileId, profileArg, profileIdOf, profileIdentity, profileInitials, profileInputError, profileLabel, relaunchArgs } from '../src/shared/profiles'
+import { DEFAULT_PROFILE, isProfileId, profileArg, profileIdOf, profileIdentity, profileInitials, profileInputError, profileLabel, relaunchArgs, windowTitle } from '../src/shared/profiles'
 
 const work = { ...DEFAULT_PROFILE, id: 'work', name: 'Work', authorName: 'Ada Lovelace', email: 'ada@example.com' }
 
@@ -93,5 +93,13 @@ describe('how a profile is shown', () => {
     expect(profileInitials(DEFAULT_PROFILE)).toBe('D')
     expect(profileInitials({ ...work, authorName: '屈 原' })).toBe('屈原')
     expect(profileInitials({ ...work, authorName: 'ada' })).toBe('A')
+  })
+})
+
+describe('windowTitle', () => {
+  it('names the profile where there is more than one, so copies side by side are told apart', () => {
+    expect(windowTitle({ current: 'default', profiles: [DEFAULT_PROFILE] })).toBe('opengit')
+    expect(windowTitle({ current: 'work', profiles: [DEFAULT_PROFILE, work] })).toBe('opengit — Work')
+    expect(windowTitle({ current: 'default', profiles: [DEFAULT_PROFILE, work] })).toBe('opengit — Default')
   })
 })

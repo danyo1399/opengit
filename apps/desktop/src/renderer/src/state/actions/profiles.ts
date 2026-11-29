@@ -1,4 +1,4 @@
-/** Profiles: making, changing, removing and switching them. */
+/** Profiles: making, changing, removing and switching them, and opening them beside this one. */
 import type { Profile, ProfileInput } from '@shared/profiles'
 import { profileInputError } from '@shared/profiles'
 import { api, errorMessage } from '@renderer/api/client'
@@ -28,7 +28,7 @@ async function profileForm(profile: Profile | null): Promise<ProfileInput | null
     .map((item) => item.name)
   return prompt<ProfileInput>({
     title: profile ? `Edit "${profile.name}"` : 'New profile',
-    description: 'A profile keeps its own preferences, recent repositories, favorites and open tabs.',
+    description: 'A profile keeps its own preferences, recent repositories, favorites and open tabs. Its author name and email are who opengit and its terminals commit as while it runs in the profile.',
     fields: [
       { name: 'name', type: 'text', label: 'Profile name', value: profile?.name ?? '', autoFocus: true },
       { name: 'authorName', type: 'text', label: 'Author name', value: profile?.authorName ?? '' },
@@ -37,7 +37,7 @@ async function profileForm(profile: Profile | null): Promise<ProfileInput | null
         name: 'syncGitconfig',
         type: 'checkbox',
         label: 'Keep my .gitconfig updated with my profile info',
-        hint: 'Whenever opengit runs in this profile, git on this computer commits as this name and email by default.',
+        hint: 'Also write them to your global .gitconfig whenever opengit runs in this profile, so that git outside opengit commits as them too. Leave it off for profiles you run side by side.',
         value: profile?.syncGitconfig ?? false,
       },
     ],
@@ -100,5 +100,14 @@ export async function switchProfile(profile: Profile): Promise<void> {
     await api.app.switchProfile(profile.id)
   } catch (cause) {
     toast('error', 'Could not switch profile', errorMessage(cause))
+  }
+}
+
+/** Run opengit in `profile` too, in a copy of its own beside this one; one running in it already comes to the front. */
+export async function openProfileWindow(profile: Profile): Promise<void> {
+  try {
+    await api.app.openProfileWindow(profile.id)
+  } catch (cause) {
+    toast('error', `Could not open "${profile.name}"`, errorMessage(cause))
   }
 }

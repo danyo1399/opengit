@@ -18,7 +18,7 @@ import { createPiApi } from './piAgent'
 import { broadcast, registerApi } from './rpc'
 import { setExtendedActivityLog } from './activity'
 import { loadSettings, saveSettings } from './settings'
-import { syncActiveGitconfig } from './profiles'
+import { applyActiveIdentity } from './profiles'
 import { detectGit, type GitInfo } from './tooling'
 
 export interface ApiHandle {
@@ -46,8 +46,9 @@ export async function startApi(): Promise<ApiHandle> {
   await configureGit((await loadSettings()).gitPath)
   // Native surfaces such as dialogs and scrollbars follow the chosen theme.
   nativeTheme.themeSource = (await loadSettings()).theme
-  // The identity of the profile the app runs in goes into the global .gitconfig before anything commits.
-  await syncActiveGitconfig()
+  // The identity of the profile the app runs in reaches git before anything commits: this copy's alone,
+  // and the global .gitconfig too where the profile says to.
+  await applyActiveIdentity()
 
   // The tokens of the GitHub accounts signed in to in Preferences reach git before anything fetches.
   const githubAccounts = createGitHubAccountStore()

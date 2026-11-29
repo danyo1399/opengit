@@ -121,6 +121,8 @@ export function describeCall(method: string, args: readonly unknown[], extended:
       return { scope: 'application', label: 'Profile changed', detail: named(args, 1) }
     case 'app.deleteProfile':
       return { scope: 'application', label: 'Profile removed', detail: named(args, 0) }
+    case 'app.openProfileWindow':
+      return { scope: 'application', label: 'Opened profile in a new window', detail: named(args, 0) }
     case 'app.switchProfile':
       return { scope: 'application', label: 'Switched profile', detail: `${named(args, 0)} (opengit restarts)` }
     case 'repo.init':

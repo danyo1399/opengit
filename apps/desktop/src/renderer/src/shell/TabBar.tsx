@@ -7,7 +7,7 @@ import { shortcutLabel } from '@renderer/ui/Misc'
 import { cx } from '@renderer/util/cx'
 import { platform } from '@renderer/util/platform'
 import { cloneRepository, copyText, initRepository, openInTerminal, openRepository, revealInFolder } from '@renderer/state/actions/repository'
-import { newProfile, switchProfile } from '@renderer/state/actions/profiles'
+import { newProfile, openProfileWindow, switchProfile } from '@renderer/state/actions/profiles'
 import { showAbout, showShortcuts } from './help'
 import { IconButton } from '@renderer/ui/Button'
 
@@ -75,11 +75,11 @@ function RepoTab({ tab, active, busy }: { tab: ClosableTab; active: boolean; bus
   )
 }
 
-/** The profile the app runs in, by its initials, and the way to another: switching restarts the app. */
-export function ProfileButton() {
-  const { current, profiles } = useApp((state) => state.profiles)
-  const active = profiles.find((profile) => profile.id === current) ?? DEFAULT_PROFILE
-  const items: MenuItem[] = [
+/** The profile menu: switching restarts the app in another profile; one opened in a new window runs beside this one. */
+function profileMenu(): MenuItem[] {
+  const { current, profiles } = useApp.getState().profiles
+  const others = profiles.filter((profile) => profile.id !== current)
+  return [
     { type: 'label', label: 'Profile' },
     ...profiles.map((profile) => ({
       label: profileLabel(profile),
@@ -87,9 +87,23 @@ export function ProfileButton() {
       onSelect: profile.id === current ? undefined : () => void switchProfile(profile),
     })),
     { type: 'separator' },
+    ...(others.length > 0
+      ? [{ label: 'Open in new window', submenu: others.map((profile) => ({ label: profile.name, onSelect: () => void openProfileWindow(profile) })) }]
+      : []),
     { label: 'New profile…', onSelect: () => void newProfile() },
     { label: 'Manage profiles…', onSelect: () => useApp.getState().showPreferences('profiles') },
   ]
+}
+
+/** The profile the app runs in, by its initials, and the way to the others. */
+export function ProfileButton() {
+  const { current, profiles } = useApp((state) => state.profiles)
+  const active = profiles.find((profile) => profile.id === current) ?? DEFAULT_PROFILE
+  /** Read again first: a copy of the app in another profile may have made or changed one. */
+  const open = async (button: HTMLElement): Promise<void> => {
+    await useApp.getState().refreshProfiles()
+    openDropdown(button, profileMenu())
+  }
   return (
     <button
       type="button"
@@ -98,7 +112,7 @@ export function ProfileButton() {
       aria-haspopup="menu"
       data-tip={`Profile: ${active.name}`}
       data-testid="profile-button"
-      onClick={(event) => openDropdown(event.currentTarget, items)}
+      onClick={(event) => void open(event.currentTarget)}
     >
       {profileInitials(active)}
     </button>

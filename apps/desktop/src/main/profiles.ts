@@ -1,21 +1,30 @@
 /**
  * Profiles in the main process: which there are, kept in the base data folder,
  * and the folder each keeps everything in. The app runs in the one its command
- * line names, and switching is a restart with another name.
+ * line names, and switching is a restart with another name. Copies of the app
+ * in different profiles can run side by side: each holds the lock of its own
+ * data folder, and its git identity is its own (`profileGitconfig`).
  */
-import { app } from 'electron'
-import { mkdirSync, readFileSync, promises as fs } from 'node:fs'
+import { app, BrowserWindow } from 'electron'
+import { spawn } from 'node:child_process'
+import { mkdirSync, readFileSync, rmSync, writeFileSync, promises as fs } from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import * as core from '@opengit/core/git'
-import { DEFAULT_PROFILE, isProfileId, profileArg, profileIdOf, profileInputError, relaunchArgs, type Profile, type ProfileInput, type ProfileList, type ProfilePatch } from '../shared/profiles'
+import { DEFAULT_PROFILE, isProfileId, profileArg, profileIdOf, profileInputError, relaunchArgs, windowTitle, type Profile, type ProfileInput, type ProfileList, type ProfilePatch } from '../shared/profiles'
 import { recordActivity } from './activity'
+import { environmentForAnotherCopy, globalConfigFiles, inheritedGitConfigGlobal, keptPart, ORIGINAL_GLOBAL_VAR, PROFILE_GITCONFIG, profileGitconfig } from './profileGitconfig'
 
 const PROFILES_FILE = 'profiles.json'
+/** In a profile's folder while a copy of the app runs in it: that copy's process id. */
+const INSTANCE_FILE = 'instance.json'
 
 /** The data folder before any profile is chosen: the default profile's own, and where the list of profiles is kept. */
 let baseDir = ''
 /** The profile the app runs in. */
 let active: Profile = DEFAULT_PROFILE
+/** `GIT_CONFIG_GLOBAL` as this launch inherited it, before the profile's own file took its place. */
+let inheritedGlobal: string | undefined
 
 /** Whether something read from disk is a profile. */
 function isProfile(value: unknown): value is Profile {
@@ -53,7 +62,10 @@ export function profileDataDir(profile: Profile): string {
  */
 export function locateProfiles(): void {
   baseDir = app.getPath('userData')
-  active = readProfiles().find((profile) => profile.id === profileArg(process.argv)) ?? DEFAULT_PROFILE
+  inheritedGlobal = inheritedGitConfigGlobal(process.env)
+  // The default profile as written down, with what it was given (a name, an identity), where none other is named.
+  const profiles = readProfiles()
+  active = profiles.find((profile) => profile.id === profileArg(process.argv)) ?? profiles[0]
   if (active.id === DEFAULT_PROFILE.id) return
   // Made in case it was done away with by hand: what the profile keeps starts over, as for a new one.
   const folder = profileDataDir(active)
@@ -65,27 +77,109 @@ export function listProfiles(): ProfileList {
   return { current: active.id, profiles: readProfiles() }
 }
 
-/** Write the profile's name and email in the global .gitconfig, where it says to. */
+/**
+ * Write the profile's name and email in the global .gitconfig, where it says
+ * to: the real one, not the profile's own file that stands in for it.
+ */
 async function syncGitconfigOf(profile: Profile): Promise<void> {
   if (!profile.syncGitconfig) return
   for (const [key, value] of [
     ['user.name', profile.authorName.trim()],
     ['user.email', profile.email.trim()],
   ] as const) {
-    if (value) await core.runGit(['config', '--global', '--replace-all', key, value])
+    if (value) await core.runGit(['config', '--global', '--replace-all', key, value], { env: { GIT_CONFIG_GLOBAL: inheritedGlobal } })
   }
 }
 
-/** Keep the global .gitconfig in step with the profile the app runs in. A failure is a line of the activity log. */
-export async function syncActiveGitconfig(): Promise<void> {
+/** Let git read the global configuration this launch inherited again. */
+function restoreGlobalConfig(): void {
+  if (inheritedGlobal) process.env.GIT_CONFIG_GLOBAL = inheritedGlobal
+  else delete process.env.GIT_CONFIG_GLOBAL
+  delete process.env[ORIGINAL_GLOBAL_VAR]
+}
+
+/**
+ * Give this copy of the app the profile's identity: its own file in place of
+ * the global configuration, for opengit's git commands and the terminals
+ * opened from now on. A profile without one leaves git as it was.
+ */
+async function applyIdentityOf(profile: Profile): Promise<void> {
+  if (!profile.authorName.trim() && !profile.email.trim()) {
+    restoreGlobalConfig()
+    return
+  }
+  const file = path.join(profileDataDir(profile), PROFILE_GITCONFIG)
+  const existing = await fs.readFile(file, 'utf8').catch(() => '')
+  const includes = globalConfigFiles(inheritedGlobal, process.env, process.env.HOME || os.homedir())
+  await fs.mkdir(path.dirname(file), { recursive: true })
+  await fs.writeFile(file, profileGitconfig({ name: profile.authorName, email: profile.email }, includes, keptPart(existing)), 'utf8')
+  process.env.GIT_CONFIG_GLOBAL = file
+  process.env[ORIGINAL_GLOBAL_VAR] = inheritedGlobal ?? ''
+}
+
+/**
+ * Give git the identity of the profile the app runs in, and keep the global
+ * .gitconfig in step with it where it says to. A failure is a line of the activity log.
+ */
+export async function applyActiveIdentity(): Promise<void> {
   const started = Date.now()
-  const line = { scope: 'application', repoPath: null, label: 'Profile: kept .gitconfig updated', detail: active.name, at: started } as const
+  const line = { scope: 'application', repoPath: null, label: 'Profile: git identity', detail: active.name, at: started } as const
   try {
+    await applyIdentityOf(active)
     await syncGitconfigOf(active)
-    if (active.syncGitconfig) recordActivity({ ...line, durationMs: Date.now() - started, ok: true, error: '' })
+    if (active.syncGitconfig) recordActivity({ ...line, label: 'Profile: kept .gitconfig updated', durationMs: Date.now() - started, ok: true, error: '' })
   } catch (error) {
     recordActivity({ ...line, durationMs: Date.now() - started, ok: false, error: error instanceof Error ? error.message : String(error) })
   }
+}
+
+/** The process id a profile's folder says runs in it, if that process is still there and is not this one. */
+function runningElsewhere(profile: Profile): number | undefined {
+  let pid: unknown
+  try {
+    pid = (JSON.parse(readFileSync(path.join(profileDataDir(profile), INSTANCE_FILE), 'utf8')) as { pid?: unknown }).pid
+  } catch {
+    return undefined
+  }
+  if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0 || pid === process.pid) return undefined
+  try {
+    process.kill(pid, 0)
+    return pid
+  } catch (error) {
+    // Another user's process is there all the same.
+    return (error as NodeJS.ErrnoException).code === 'EPERM' ? pid : undefined
+  }
+}
+
+/**
+ * Say in the profile's folder that this copy of the app runs in it, once it
+ * holds the folder's lock, so that another copy does not remove the profile
+ * from under it. Taken away on quit; one left by a crash names a process that is gone.
+ */
+export function markRunning(): void {
+  const file = path.join(profileDataDir(active), INSTANCE_FILE)
+  try {
+    writeFileSync(file, `${JSON.stringify({ pid: process.pid })}\n`, 'utf8')
+  } catch {
+    return
+  }
+  app.on('will-quit', () => {
+    try {
+      if ((JSON.parse(readFileSync(file, 'utf8')) as { pid?: unknown }).pid === process.pid) rmSync(file, { force: true })
+    } catch {
+      /* Gone already. */
+    }
+  })
+}
+
+/** What the app's windows are called: the profile's name among them where there is more than one profile. */
+export function currentWindowTitle(): string {
+  return windowTitle(listProfiles())
+}
+
+function retitleWindows(): void {
+  const title = currentWindowTitle()
+  for (const window of BrowserWindow.getAllWindows()) window.setTitle(title)
 }
 
 export async function createProfile(input: ProfileInput, openTabs: readonly string[]): Promise<Profile> {
@@ -103,6 +197,7 @@ export async function createProfile(input: ProfileInput, openTabs: readonly stri
   }
   await fs.mkdir(profileDataDir(profile), { recursive: true })
   await writeProfiles([...profiles, profile])
+  retitleWindows()
   return profile
 }
 
@@ -122,8 +217,10 @@ export async function updateProfile(id: string, patch: ProfilePatch): Promise<Pr
   await writeProfiles(profiles.map((profile) => (profile.id === id ? next : profile)))
   if (id === active.id) {
     active = next
+    await applyIdentityOf(next)
     await syncGitconfigOf(next)
   }
+  retitleWindows()
   return next
 }
 
@@ -131,9 +228,12 @@ export async function updateProfile(id: string, patch: ProfilePatch): Promise<Pr
 export async function deleteProfile(id: string): Promise<void> {
   if (id === active.id) throw new Error('The profile in use cannot be removed: switch to another first.')
   if (id === DEFAULT_PROFILE.id) throw new Error('The default profile cannot be removed.')
-  if (!readProfiles().some((profile) => profile.id === id)) return
-  await writeProfiles(readProfiles().filter((profile) => profile.id !== id))
+  const profile = readProfiles().find((item) => item.id === id)
+  if (!profile) return
+  if (runningElsewhere(profile)) throw new Error(`"${profile.name}" is open in another opengit window: quit it there first.`)
+  await writeProfiles(readProfiles().filter((item) => item.id !== id))
   await fs.rm(path.join(baseDir, 'profiles', id), { recursive: true, force: true })
+  retitleWindows()
 }
 
 /**
@@ -159,4 +259,25 @@ export function switchProfile(id: string): void {
   app.relaunch({ args: relaunchArgs(process.argv, app.isPackaged, target.id) })
   // A quit, not an exit: what runs in the background is stopped as it would be on any quit.
   app.quit()
+}
+
+/**
+ * Start another copy of the app in the profile `id`, beside this one. Where a
+ * copy runs in it already, the new one finds the profile's lock held, hands
+ * over to that copy, which comes to the front, and quits.
+ */
+export async function openProfileWindow(id: string): Promise<void> {
+  if (id === active.id) throw new Error('opengit already runs in that profile here.')
+  const target = readProfiles().find((profile) => profile.id === id)
+  if (!target) throw new Error('That profile no longer exists.')
+  // An AppImage runs from a folder that goes away with this copy: the image itself is what is started again.
+  const command = process.env.APPIMAGE || process.execPath
+  const child = spawn(command, relaunchArgs(process.argv, app.isPackaged, target.id), { detached: true, stdio: 'ignore', env: environmentForAnotherCopy(process.env) })
+  return new Promise((resolve, reject) => {
+    child.once('error', reject)
+    child.once('spawn', () => {
+      child.unref()
+      resolve()
+    })
+  })
 }
