@@ -548,7 +548,7 @@ export function LeftPanel({ onCollapse }: { onCollapse?: () => void } = {}) {
               }}
               onContextMenu={(event) => {
                 event.preventDefault()
-                openContextMenu(event, tagMenu(store, tag))
+                void tagMenu(store, tag).then((items) => openContextMenu(event, items))
               }}
             >
               <Tag className="og-ref__icon" aria-hidden />

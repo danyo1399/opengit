@@ -721,6 +721,25 @@ describe('stashes, tags and worktrees', () => {
     expect(fixture.git(['tag', '-l']).trim()).toBe('v1.0.0')
   })
 
+  test('annotates a lightweight tag from its label in the graph', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('a.txt', 'one\n')
+      f.commit('First')
+    })
+    fixture.git(['tag', 'v1.0.0'])
+    const sha = fixture.git(['rev-parse', 'HEAD']).trim()
+    const { page } = await open(fixture)
+
+    await page.locator('[data-ref-kind="tag"][data-ref-name="v1.0.0"]').click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Annotate v1.0.0…' }).click()
+    const dialog = page.getByRole('dialog')
+    await dialog.getByLabel('Message').fill('First release')
+    await dialog.getByRole('button', { name: 'Annotate tag' }).click()
+
+    await waitFor(() => fixture.git(['cat-file', '-t', 'v1.0.0']).trim(), (type) => type === 'tag', 'the tag to become annotated')
+    expect(fixture.git(['rev-parse', 'v1.0.0^{commit}']).trim()).toBe(sha)
+  })
+
   test('adds a linked worktree and opens it in a tab', async () => {
     const fixture = await createFixture(async (f) => {
       await f.write('a.txt', 'one\n')
@@ -846,8 +865,13 @@ describe('committing and pushing, searching, and a tag on the remote', () => {
     const onRemote = () => fixture.gitIn(fixture.path('origin.git'), ['tag', '--list']).trim()
     const tag = page.locator('[data-tag="v1.0.0"]')
 
+    // The tag's label in the graph has the tag's menu, not the commit's.
+    await page.locator('[data-ref-kind="tag"][data-ref-name="v1.0.0"]').click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Copy tag name' }).waitFor()
+    await page.keyboard.press('Escape')
+
     await tag.click({ button: 'right' })
-    await page.getByRole('menuitem', { name: 'Push tag' }).click()
+    await page.getByRole('menuitem', { name: 'Push v1.0.0 to origin' }).click()
     await waitFor(onRemote, (tags) => tags === 'v1.0.0', 'the tag to reach the remote')
 
     // Deleted here only, the box for the remote left as it is; the remote keeps its copy.

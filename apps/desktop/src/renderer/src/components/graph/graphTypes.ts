@@ -83,6 +83,8 @@ export interface CommitGraphProps {
   onContext: (sha: Sha | null, event: { clientX: number; clientY: number }) => void
   /** Right click on a branch label. */
   onContextBranch?: (name: string, sha: Sha, event: { clientX: number; clientY: number }) => void
+  /** Right click on a tag label. */
+  onContextTag?: (name: string, sha: Sha, event: { clientX: number; clientY: number }) => void
   /** A commit or branch label was dropped on a commit row or branch label. */
   onDrop: (source: DragSource, target: DragTarget) => void
   /** The user scrolled close to the end of the loaded history. */

@@ -45,15 +45,17 @@ const MESSAGE_GAP = 16
 const NO_BADGES: readonly RefBadge[] = []
 const NO_WORKTREES: readonly WorktreeWipRow[] = []
 const BRANCH_LABEL = '[data-ref-kind="local"], [data-ref-kind="remote"]'
+const TAG_LABEL = '[data-ref-kind="tag"]'
 
 /** On macOS a Ctrl-click opens the context menu, like a right click. */
 const MAC = /mac/i.test(navigator.platform)
 
-/** What is under the pointer: the commit row, and the branch label when there is one. */
+/** What is under the pointer: the commit row, and the branch or tag label when there is one. */
 interface Hit {
   sha: Sha | null
   wip: boolean
   branch: string | null
+  tag: string | null
 }
 
 function hit(target: EventTarget | null): Hit {
@@ -64,6 +66,7 @@ function hit(target: EventTarget | null): Hit {
     sha,
     wip: row?.hasAttribute('data-wip') ?? false,
     branch: sha ? (element?.closest<HTMLElement>(BRANCH_LABEL)?.dataset.refName ?? null) : null,
+    tag: sha ? (element?.closest<HTMLElement>(TAG_LABEL)?.dataset.refName ?? null) : null,
   }
 }
 
@@ -168,6 +171,7 @@ export function CommitGraph({
   onSelectWorktree,
   onContext,
   onContextBranch,
+  onContextTag,
   onDrop,
   onLoadMore,
   emptyState,
@@ -446,8 +450,9 @@ export function CommitGraph({
   function handleContextMenu(event: ReactMouseEvent<HTMLDivElement>) {
     event.preventDefault()
     const pressed = hit(event.target)
-    // A branch label has its own menu; empty space, and the WIP row, count as no commit.
+    // Branch and tag labels have their own menus; empty space, and the WIP row, count as no commit.
     if (pressed.sha && pressed.branch !== null && onContextBranch) onContextBranch(pressed.branch, pressed.sha, event)
+    else if (pressed.sha && pressed.tag !== null && onContextTag) onContextTag(pressed.tag, pressed.sha, event)
     else onContext(pressed.sha, event)
   }
 

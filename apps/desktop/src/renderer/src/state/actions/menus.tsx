@@ -6,7 +6,7 @@ import type { Branch, Remote, Sha, Stash, Tag } from '@opengit/core'
 import type { StoreApi } from 'zustand'
 import { Cherry, GitBranch, RotateCcw, Undo2 } from 'lucide-react'
 import type { RepoState } from '@renderer/state/repoStore'
-import { addRemote, editRemote, fetch, pullBranch, removeRemote } from '@renderer/state/actions/remote'
+import { addRemote, defaultRemote, editRemote, fetch, pullBranch, removeRemote } from '@renderer/state/actions/remote'
 import { hideRef, showRef, soloRef, unsoloRef } from '@renderer/state/actions/refVisibility'
 import { covers, stashRef } from '@renderer/state/refVisibility'
 import { githubSlug } from '@shared/github'
@@ -24,6 +24,7 @@ import {
   checkout,
   copyText,
   createBranch,
+  annotateTag,
   createTag,
   currentBranch,
   deleteBranch,
@@ -81,20 +82,7 @@ export async function openCommitMenu(
     { type: 'separator' },
     { label: 'Create branch here…', icon: <GitBranch />, onSelect: () => void createBranch(store, { sha }) },
     ...(isHead ? [] : [{ label: 'Cherry-pick commit', icon: <Cherry />, onSelect: () => void cherryPick(store, [sha]) }]),
-    ...(isHead
-      ? []
-      : [
-          { label: `Rebase ${branch} onto this commit…`, onSelect: () => void startRebase(store, sha) },
-          {
-            label: `Reset ${branch} to this commit`,
-            icon: <Undo2 />,
-            submenu: [
-              { label: 'Soft - keep all changes', onSelect: () => void resetTo(store, sha, 'soft') },
-              { label: 'Mixed - keep working copy but reset index', onSelect: () => void resetTo(store, sha, 'mixed') },
-              { label: 'Hard - discard all changes', danger: true, onSelect: () => void resetTo(store, sha, 'hard') },
-            ],
-          },
-        ]),
+    ...(isHead ? [] : [{ label: `Rebase ${branch} onto this commit…`, onSelect: () => void startRebase(store, sha) }, resetItem(store, sha, branch)]),
     { label: 'Revert commit', icon: <RotateCcw />, onSelect: () => void revertCommits(store, [sha]) },
     { type: 'separator' },
     { label: 'Copy commit sha', onSelect: () => void copyText(sha, 'Commit sha') },
@@ -107,6 +95,19 @@ export async function openCommitMenu(
     { label: 'Create annotated tag here…', onSelect: () => void createTag(store, { sha, annotated: true }) },
   ]
   openMenuAt(event.clientX, event.clientY, items)
+}
+
+/** Reset the current branch to a commit, with a submenu for how much of the work to keep. */
+function resetItem(store: StoreApi<RepoState>, sha: Sha, branch: string): MenuItem {
+  return {
+    label: `Reset ${branch} to this commit`,
+    icon: <Undo2 />,
+    submenu: [
+      { label: 'Soft - keep all changes', onSelect: () => void resetTo(store, sha, 'soft') },
+      { label: 'Mixed - keep working copy but reset index', onSelect: () => void resetTo(store, sha, 'mixed') },
+      { label: 'Hard - discard all changes', danger: true, onSelect: () => void resetTo(store, sha, 'hard') },
+    ],
+  }
 }
 
 /** Show every change in the working directory since a commit, committed since or not. */
@@ -238,17 +239,39 @@ export async function remoteBranchMenu(store: StoreApi<RepoState>, branch: Branc
   ]
 }
 
-/** Menu for a tag. */
-export function tagMenu(store: StoreApi<RepoState>, tag: Tag): MenuItem[] {
+/** Menu for a tag, in the left panel or on its label in the graph. */
+export async function tagMenu(store: StoreApi<RepoState>, tag: Tag): Promise<MenuItem[]> {
+  const state = store.getState()
+  const current = currentBranch(store)
+  const branch = current ?? 'HEAD'
+  const remote = defaultRemote(store)
+  const head = state.status?.head
+  const isHead = head !== undefined && head.type !== 'unborn' && head.sha === tag.sha
+  const currentBranchState = state.branches.find((item) => item.isLocal && item.isCurrent)
+  const currentCanMove = current && currentBranchState && currentBranchState.sha !== tag.sha ? await canFastForward(store, current, tag.sha) : false
   return [
+    ...(remote ? [{ label: `Push ${tag.name} to ${remote}`, onSelect: () => void pushTags(store, [tag.name]) }, { type: 'separator' as const }] : []),
+    ...(current && currentCanMove ? [{ label: `Fast-forward ${current} to ${tag.name}`, onSelect: () => void fastForward(store, current, tag.sha) }] : []),
+    ...(current && !isHead
+      ? [
+          { label: `Merge ${tag.name} into ${current}…`, onSelect: () => void mergeDialog(store, tag.name) },
+          { label: `Rebase ${current} onto ${tag.name}…`, onSelect: () => void startRebase(store, tag.sha) },
+          { type: 'separator' as const },
+        ]
+      : []),
     { label: 'View commit', onSelect: () => void viewCommit(store, tag.sha) },
     { label: 'Checkout tag (detached HEAD)', onSelect: () => void checkout(store, tag.name) },
+    { label: 'Create worktree from this tag…', onSelect: () => void addWorktreeAt(store, tag.sha) },
     { type: 'separator' },
-    { label: 'Push tag', onSelect: () => void pushTags(store, [tag.name]) },
+    { label: 'Create branch here…', icon: <GitBranch />, onSelect: () => void createBranch(store, { sha: tag.sha }) },
+    ...(isHead ? [] : [{ label: 'Cherry-pick commit', icon: <Cherry />, onSelect: () => void cherryPick(store, [tag.sha]) }, resetItem(store, tag.sha, branch)]),
+    { label: 'Revert commit', icon: <RotateCcw />, onSelect: () => void revertCommits(store, [tag.sha]) },
+    { type: 'separator' },
+    ...(tag.annotated ? [] : [{ label: `Annotate ${tag.name}…`, onSelect: () => void annotateTag(store, tag) }]),
     { label: 'Delete tag…', danger: true, onSelect: () => void deleteTag(store, tag) },
     { type: 'separator' },
     { label: 'Copy tag name', onSelect: () => void copyText(tag.name, 'Tag name') },
-    { label: 'Copy commit ID', onSelect: () => void copyText(tag.sha, 'Commit ID') },
+    { label: 'Copy commit sha', onSelect: () => void copyText(tag.sha, 'Commit sha') },
     ...linkItems(store, { tag: tag.name }, 'tag'),
     ...visibilityMenu(store, `refs/tags/${tag.name}`),
   ]

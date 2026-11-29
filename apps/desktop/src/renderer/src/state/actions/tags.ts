@@ -101,3 +101,26 @@ export async function pushTags(store: StoreApi<RepoState>, names: readonly strin
   if (!remote) return
   await runOperation(store, 'Push tags', () => api.git.pushTags(store.getState().path, [...names], { remote }))
 }
+
+/**
+ * Turn a lightweight tag into an annotated one at the same commit, by recreating it with a message.
+ * A copy already pushed stays lightweight on the server until it is replaced there too.
+ */
+export async function annotateTag(store: StoreApi<RepoState>, tag: Tag): Promise<void> {
+  const message = await prompt<string>({
+    title: `Annotate tag "${tag.name}"`,
+    description: `The tag stays at ${shortSha(tag.sha)} and gains a message, who tagged it, and when. A copy already pushed keeps the old tag until it is replaced on the server.`,
+    fields: [{ name: 'message', type: 'textarea', label: 'Message', rows: 3, autoFocus: true, validate: (value) => (String(value ?? '').trim() ? undefined : 'An annotated tag needs a message.') }],
+    submitLabel: 'Annotate tag',
+    onSubmit: (values) => String(values.message).trim(),
+  })
+  if (message === null) return
+  await runTracked(store, {
+    title: `Annotate tag ${tag.name}`,
+    mode: 'refs',
+    describe: () => `Point "${tag.name}" back at ${shortSha(tag.sha)} as a lightweight tag.`,
+    run: async () => {
+      await api.git.createTag(store.getState().path, { name: tag.name, sha: tag.sha, message, force: true })
+    },
+  })
+}
