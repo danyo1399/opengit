@@ -43,7 +43,7 @@ describe('shellQuote', () => {
 
 describe('agentCommand', () => {
   it('gives every known agent the task as one argument, after its options', () => {
-    expect(AGENTS.map((agent) => agent.id)).toEqual(['claude', 'cursor', 'codex', 'gemini', 'opencode', 'copilot', 'aider'])
+    expect(AGENTS.map((agent) => agent.id)).toEqual(['claude', 'cursor', 'codex', 'gemini', 'pi', 'opencode', 'copilot', 'aider'])
     for (const agent of AGENTS) {
       const options = agent.options ?? []
       expect(shell(agentCommand(agent, 'Fix the login')), agent.id).toBe(`#${printed([...options, 'Fix the login'])}`)

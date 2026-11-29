@@ -84,13 +84,47 @@ export function useAgentWaiting(): boolean {
   return Object.values(sessions).some((list) => list.some(({ tab }) => tab.exitCode === null && tab.agent?.status?.activity === 'waiting'))
 }
 
-/** What a card says of its agent: the latest session's state, as one line. */
+/** What a card says of one agent session, as one line. */
 function sessionState(tab: TerminalTab): { text: string; activity: string } {
   if (tab.exitCode !== null) return { text: tab.exitCode === 0 ? 'Ended' : `Exited (${tab.exitCode})`, activity: 'ended' }
   const status = tab.agent?.status
   if (!status) return { text: 'Running', activity: 'running' }
   if (status.activity === 'waiting') return { text: status.detail || 'Waiting for input', activity: 'waiting' }
   return { text: agentStatusText(status) || 'Working', activity: status.activity }
+}
+
+/** The tip of a session's row: what it last told, or why it tells nothing. */
+function sessionTip(tab: TerminalTab, folder: string): string {
+  const name = tab.agent?.name ?? 'Agent'
+  if (tab.agent?.status?.detail) return tab.agent.status.detail
+  // Started without settings of its own that make it tell, and nothing heard since: only a plugin can make it.
+  if (tab.exitCode === null && !tab.agent?.status && !tab.agent?.live)
+    return `${name} in ${folder}. It has not said what it is doing; an agent with a plugin (the plug button above) can, once that is installed.`
+  return `${name} in ${folder}`
+}
+
+/** One agent session of a card: which agent it is and what it is doing. Clicking it shows its terminal. */
+function SessionRow({ tab, folder, onSelect }: { tab: TerminalTab; folder: string; onSelect: () => void }) {
+  const state = sessionState(tab)
+  return (
+    <div
+      className={cx('og-wtcard__status', `og-wtcard__status--${state.activity}`)}
+      data-testid="agent-session"
+      data-running={tab.exitCode === null}
+      data-activity={tab.exitCode === null ? (tab.agent?.status?.activity ?? 'unknown') : undefined}
+      data-tip={sessionTip(tab, folder)}
+      onClick={(event) => {
+        event.stopPropagation()
+        onSelect()
+      }}
+    >
+      <span className="og-wtcard__dot" aria-hidden />
+      <span className="og-wtcard__agent">{tab.agent?.name ?? 'Agent'}</span>
+      <span className="og-truncate" data-testid="agent-session-state">
+        {state.text}
+      </span>
+    </div>
+  )
 }
 
 /** One worktree: its branch and folder, and what the agent at work there is doing. */
@@ -100,6 +134,7 @@ function WorktreeCard({
   selected,
   agents,
   onSelect,
+  onSelectSession,
   onStart,
   onOpen,
   onRemove,
@@ -110,6 +145,7 @@ function WorktreeCard({
   selected: boolean
   agents: readonly AgentInfo[]
   onSelect: () => void
+  onSelectSession: (session: AgentSession) => void
   onStart: (agent: string) => void
   onOpen: () => void
   onRemove: (deleteBranchToo: boolean) => void
@@ -117,10 +153,8 @@ function WorktreeCard({
 }) {
   const name = checkout.branch ?? checkout.name
   const folder = baseName(checkout.path) || checkout.path
-  // The latest session is the one the card speaks for; an older one is in the terminal panel's tabs.
-  const latest = sessions.at(-1)?.tab
-  const state = latest ? sessionState(latest) : null
-  const waiting = state?.activity === 'waiting'
+  // Any of its agents waiting for the user puts the bell on the card.
+  const waiting = sessions.some(({ tab }) => tab.exitCode === null && tab.agent?.status?.activity === 'waiting')
   const installed = agents.filter((agent) => agent.available)
   const items: MenuItem[] = [
     {
@@ -193,17 +227,11 @@ function WorktreeCard({
           </span>
         )}
       </div>
-      {latest && state && (
-        <div
-          className={cx('og-wtcard__status', `og-wtcard__status--${state.activity}`)}
-          data-testid="agent-session"
-          data-running={latest.exitCode === null}
-          data-activity={latest.exitCode === null ? (latest.agent?.status?.activity ?? 'unknown') : undefined}
-          data-tip={latest.agent?.status?.detail || `${latest.agent?.name ?? 'Agent'} in ${folder}`}
-        >
-          <span className="og-wtcard__dot" aria-hidden />
-          <span className="og-truncate">{state.text}</span>
-          {sessions.length > 1 && <span className="og-faint">+{sessions.length - 1}</span>}
+      {sessions.length > 0 && (
+        <div className="og-wtcard__sessions">
+          {sessions.map((session) => (
+            <SessionRow key={session.tab.id} tab={session.tab} folder={folder} onSelect={() => onSelectSession(session)} />
+          ))}
         </div>
       )}
     </div>
@@ -260,15 +288,16 @@ export function AgentsPanel() {
   const shownSession = terminalOpen ? Object.values(sessions).flat().find(({ tab, repoPath: holder }) => holder === repoPath && tab.id === activeTerminal) : undefined
   const isSelected = (checkout: CheckoutSummary) => (shownSession ? shownSession.cwd === keyOf(checkout) : checkout.isMain)
 
+  /** Show a session's terminal, in the tab that holds it. */
+  const showSession = (session: AgentSession) => {
+    if (session.repoPath !== repoPath) void useApp.getState().openRepo(session.repoPath)
+    useApp.getState().repoStores[session.repoPath]?.setState({ activeTerminal: session.tab.id, terminalOpen: true })
+  }
   /** Show the checkout's latest session where it runs; a checkout without one is shown as this tab's. */
   const select = (checkout: CheckoutSummary) => {
     const session = sessionsFor(checkout).at(-1)
-    if (!session) {
-      if (checkout.isMain) store.setState({ terminalOpen: false })
-      return
-    }
-    if (session.repoPath !== repoPath) void useApp.getState().openRepo(session.repoPath)
-    useApp.getState().repoStores[session.repoPath]?.setState({ activeTerminal: session.tab.id, terminalOpen: true })
+    if (session) showSession(session)
+    else if (checkout.isMain) store.setState({ terminalOpen: false })
   }
   const remove = async (checkout: CheckoutSummary, deleteBranchToo: boolean) => {
     if (!checkout.branch) return
@@ -412,6 +441,7 @@ export function AgentsPanel() {
             selected={isSelected(checkout)}
             agents={agents}
             onSelect={() => select(checkout)}
+            onSelectSession={showSession}
             onStart={(agent) => void startAgentIn(store, keyOf(checkout), agent)}
             onOpen={() => void useApp.getState().openRepo(checkout.path)}
             onRemove={(also) => void remove(checkout, also)}

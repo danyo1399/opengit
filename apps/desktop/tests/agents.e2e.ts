@@ -347,10 +347,12 @@ describe('what the Agents view says of a session', () => {
     const card = page.getByTestId('agent-card').first()
     const row = card.getByTestId('agent-session')
     const activity = (): Promise<string | null> => row.getAttribute('data-activity')
-    const says = (): Promise<string> => row.innerText()
+    const says = (): Promise<string> => row.getByTestId('agent-session-state').innerText()
 
     // Each moment as it comes: starting, on the task, at work with a tool, waiting for the user, then done with its turn.
     await expect.poll(activity, { timeout: 20_000 }).toBe('starting')
+    // The row says which agent it is, beside what it is doing.
+    expect(await row.innerText()).toContain('Claude Code')
     expect(await says()).toBe('Starting')
     await expect.poll(says).toBe('On: Add a greeting')
     expect(await activity()).toBe('working')

@@ -23,6 +23,8 @@ export const AGENTS: readonly AgentDef[] = [
   { id: 'cursor', name: 'Cursor', command: 'cursor-agent' },
   { id: 'codex', name: 'Codex', command: 'codex' },
   { id: 'gemini', name: 'Gemini CLI', command: 'gemini' },
+  // pi's command line: `pi [options] [messages...]`, interactive unless `--print`.
+  { id: 'pi', name: 'pi', command: 'pi' },
   // The positional argument of the OpenCode CLI is a folder; the task goes in --prompt.
   { id: 'opencode', name: 'OpenCode', command: 'opencode', options: ['--prompt'] },
   { id: 'copilot', name: 'GitHub Copilot', command: 'copilot' },
