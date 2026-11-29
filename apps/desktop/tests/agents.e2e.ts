@@ -643,3 +643,45 @@ describe('agent plugins', () => {
     await expect.poll(() => status.innerText()).toContain('Done')
   })
 })
+
+describe('starting an agent whose plugin is not installed', () => {
+  test('offers to install it once, and starts the agent either way', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First')
+      // Cursor's command line, standing in: it waits, as an agent waits for its task.
+      await fs.mkdir(f.path('bin'), { recursive: true })
+      await fs.writeFile(path.join(f.path('bin'), 'cursor-agent'), ['#!/bin/sh', 'echo cursor ready', 'sleep 60', ''].join('\n'))
+      await fs.chmod(path.join(f.path('bin'), 'cursor-agent'), 0o755)
+      await fs.mkdir(f.path('home'), { recursive: true })
+    })
+    const hooksFile = path.join(fixture.path('home'), '.cursor', 'hooks.json')
+    app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin'), home: fixture.path('home') })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('graph-row').first().waitFor()
+    await showAgents(page)
+    const startCursor = async () => {
+      await page.getByTestId('agent-card').first().getByRole('button', { name: 'Worktree actions' }).click()
+      await page.getByRole('menuitem', { name: 'Start Agent Session' }).hover()
+      await page.getByRole('menuitem', { name: 'Cursor' }).click()
+    }
+
+    await startCursor()
+    const offer = page.getByRole('dialog', { name: 'Install the Cursor plugin?' })
+    await offer.waitFor()
+    await offer.getByRole('button', { name: 'Install and start' }).click()
+    await page.getByText('Cursor plugin installed').waitFor()
+    const hooks = JSON.parse(await fs.readFile(hooksFile, 'utf8')) as { version: number; hooks: Record<string, { command: string }[]> }
+    expect(hooks.hooks.stop[0].command).toContain('OPENGIT_AGENT_HOOK')
+    // The session starts, and its row says which agent it is.
+    const rows = page.getByTestId('agent-card').first().getByTestId('agent-session')
+    await expect.poll(() => rows.count()).toBe(1)
+    expect(await rows.first().innerText()).toContain('Cursor')
+
+    // Installed, it is not offered again: a second Cursor starts beside the first, each with a row of its own.
+    await startCursor()
+    await expect.poll(() => rows.count()).toBe(2)
+    expect(await page.getByRole('dialog', { name: 'Install the Cursor plugin?' }).count()).toBe(0)
+  })
+})

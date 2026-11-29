@@ -6,7 +6,7 @@
  */
 import type { StoreApi } from 'zustand'
 import { Settings } from 'lucide-react'
-import { AGENTS, CUSTOM_AGENT, agentCommand, customAgentCommand, shellQuote } from '@shared/agents'
+import { AGENTS, CUSTOM_AGENT, agentCommand, customAgentCommand } from '@shared/agents'
 import { agentStatusArgs, type AgentHooks } from '@shared/agentStatus'
 import type { AgentInfo } from '@shared/types'
 import { api, errorMessage } from '@renderer/api/client'
@@ -17,6 +17,7 @@ import { useUi } from '@renderer/state/uiStore'
 import { baseName, dirName } from '@renderer/util/format'
 import { joinPath } from '@renderer/util/paths'
 import { prompt } from '@renderer/ui/prompt'
+import { confirm } from '@renderer/ui/confirm'
 import { refNameError, refNameTaken } from '@renderer/util/refs'
 import { addTerminal } from './terminal'
 
@@ -45,13 +46,13 @@ const agentName = (session: Session): string => {
 export function sessionCommand(session: Session, settings?: string): string {
   const task = session.task.trim()
   const agent = AGENTS.find((item) => item.id === session.agent)
-  const status = settings ? agentStatusArgs(agent?.hooks, shellQuote(settings)) : []
+  const status = settings ? agentStatusArgs(agent?.hooks, settings) : { env: [], args: [] }
   // Without a task the agent is started alone, and waits for one in the terminal.
   const start = task
     ? agent
-      ? agentCommand(agent, task, status)
+      ? [...status.env, agentCommand(agent, task, status.args)].join(' ')
       : customAgentCommand(session.command.trim(), task)
-    : [agent?.command ?? session.command.trim().replace(/\s*\{task\}/, ''), ...status].filter(Boolean).join(' ')
+    : [...status.env, agent?.command ?? session.command.trim().replace(/\s*\{task\}/, ''), ...status.args].filter(Boolean).join(' ')
   const setup = session.setup
     .split('\n')
     .map((line) => line.trim())
@@ -105,8 +106,36 @@ export function defaultAgent(agents: readonly AgentInfo[]): AgentInfo | undefine
   return agents.find((agent) => agent.id === chosen && agent.available) ?? agents.find((agent) => agent.available)
 }
 
+/** The agents asked about their plugin since the app started: a no is not asked again until it restarts. */
+const askedForPlugin = new Set<string>()
+
+/**
+ * An agent that cannot be told how to report by how it is started reports only through its plugin: offer to install
+ * it, once, when it is not there. Whatever the answer, the session starts.
+ */
+async function offerPlugin(agentId: string): Promise<void> {
+  if (askedForPlugin.has(agentId) || AGENTS.find((agent) => agent.id === agentId)?.hooks) return
+  const plugin = (await api.app.agentPlugins().catch(() => [])).find((item) => item.id === agentId)
+  if (!plugin || !plugin.supported || plugin.installed || plugin.note) return
+  askedForPlugin.add(agentId)
+  const install = await confirm({
+    title: `Install the ${plugin.name} plugin?`,
+    description: `Without it, opengit can only say that ${plugin.name} is running, not what it is doing or whether it waits for you. The plugin adds a hook to ${plugin.file}; outside opengit it does nothing. You can remove it from Agent plugins at any time.`,
+    confirmLabel: 'Install and start',
+    cancelLabel: 'Start without it',
+  })
+  if (!install) return
+  try {
+    await api.app.installAgentPlugin(agentId)
+    toast('success', `${plugin.name} plugin installed`, agentId === 'codex' ? 'Codex asks you to trust new hooks once: run /hooks in Codex.' : undefined)
+  } catch (cause) {
+    toast('error', `The ${plugin.name} plugin could not be installed`, errorMessage(cause))
+  }
+}
+
 /** Start the session's agent in this tab's terminal panel, in `cwd`. */
 async function run(store: StoreApi<RepoState>, session: Session, cwd: string): Promise<void> {
+  if (session.agent !== CUSTOM_AGENT) await offerPlugin(session.agent)
   // Always a shell of its own, even when the panel has one open already.
   const hooks: AgentHooks | undefined = AGENTS.find((item) => item.id === session.agent)?.hooks
   await addTerminal(store, { name: agentName(session), task: session.task.trim(), hooks }, cwd === store.getState().path ? undefined : cwd)

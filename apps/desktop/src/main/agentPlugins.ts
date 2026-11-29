@@ -7,17 +7,24 @@
  *
  * Claude Code takes hooks in its settings file; Codex in its hooks file, in the
  * same shape; Cursor's command line in its own hooks file, in a shape of its own.
- * OpenCode's plugins are a different thing, still changing, and are not offered yet.
+ * Gemini CLI takes hooks in its settings file, in Claude Code's shape. GitHub Copilot's command line reads every
+ * hooks file in its hooks folder, so its plugin is a file of opengit's own there.
+ * pi has no hooks: its plugin is an extension, a module of its own in pi's extensions folder.
+ * OpenCode runs its plugins in one background service for all its sessions, which cannot tell in whose terminal a
+ * session is: only the sessions opengit starts, with a server of their own, can tell. Aider has no hooks at all.
+ * Neither is offered.
  */
 import { promises as fs } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { CLAUDE_HOOK_EVENTS } from '../shared/agentStatus'
+import { PI_EXTENSION_FILE, PI_EXTENSION_MARK, PI_STATUS_EXTENSION } from '../shared/piStatusExtension'
 import type { AgentPluginInfo } from '../shared/types'
 import { listAgents } from './tooling'
 
 /** What every hook runs: the note script of the terminal it runs in, if it runs in one of opengit's; else nothing. */
-export const PLUGIN_COMMAND = '[ -n "$OPENGIT_AGENT_HOOK" ] && [ -n "$OPENGIT_AGENT_NOTE" ] && "$OPENGIT_AGENT_HOOK" "$OPENGIT_AGENT_NOTE"; exit 0'
+// Never failing and never saying anything: Copilot denies a tool whose hook fails, Gemini CLI shows the user what one prints on stderr.
+export const PLUGIN_COMMAND = '[ -n "$OPENGIT_AGENT_HOOK" ] && [ -n "$OPENGIT_AGENT_NOTE" ] && "$OPENGIT_AGENT_HOOK" "$OPENGIT_AGENT_NOTE" 2>/dev/null; exit 0'
 /** How a hook of opengit's is known again, to say it is there and to take it away. */
 const MARK = 'OPENGIT_AGENT_HOOK'
 
@@ -34,6 +41,10 @@ interface PluginAgent {
   /** The file the hooks go in. */
   file?: () => string
   events?: readonly string[]
+  /** The plugin is a file of its own, `file`, with this in it, rather than hooks in a settings file. */
+  source?: string
+  /** What in a file of its own says it is opengit's. */
+  mark?: string
   /** Why there is no plugin for it. */
   unsupported?: string
 }
@@ -53,8 +64,32 @@ const PLUGIN_AGENTS: readonly PluginAgent[] = [
     file: () => path.join(os.homedir(), '.cursor', 'hooks.json'),
     events: ['sessionStart', 'beforeSubmitPrompt', 'postToolUse', 'stop', 'sessionEnd'],
   },
-  { id: 'opencode', name: 'OpenCode', unsupported: 'Not available yet: OpenCode’s plugin interface is changing.' },
+  // Gemini CLI's moments, by its hooks reference: it has none for a turn that failed.
+  {
+    id: 'gemini',
+    name: 'Gemini CLI',
+    file: () => path.join(process.env.GEMINI_CLI_HOME || os.homedir(), '.gemini', 'settings.json'),
+    events: ['SessionStart', 'BeforeAgent', 'BeforeTool', 'Notification', 'AfterAgent', 'SessionEnd'],
+  },
+  // Copilot's moments by their Claude Code names, under which it tells them in Claude Code's shape.
+  { id: 'copilot', name: 'GitHub Copilot', file: () => path.join(home('COPILOT_HOME', '.copilot'), 'hooks', 'opengit.json'), source: copilotHooks(), mark: MARK },
+  // pi finds its extensions in its own folder, which PI_CODING_AGENT_DIR moves.
+  { id: 'pi', name: 'pi', file: () => path.join(home('PI_CODING_AGENT_DIR', path.join('.pi', 'agent')), 'extensions', PI_EXTENSION_FILE), source: PI_STATUS_EXTENSION, mark: PI_EXTENSION_MARK },
+  {
+    id: 'opencode',
+    name: 'OpenCode',
+    // Sessions opengit starts carry their plugin themselves (`agentStatusArgs`): nothing to install.
+    unsupported: 'Not needed: sessions started from opengit run OpenCode with a server of their own that tells opengit what it is doing. An OpenCode started by hand uses its shared background service, which cannot.',
+  },
+  { id: 'aider', name: 'Aider', unsupported: 'Not available: Aider has no hooks, only a command it runs when it waits for you.' },
 ]
+
+/** Copilot's hooks file of opengit's: a version, and the hook at each moment, as a command for its shell. */
+function copilotHooks(): string {
+  const events = ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'Notification', 'Stop', 'ErrorOccurred', 'SessionEnd']
+  const hook = { type: 'command', bash: PLUGIN_COMMAND, timeoutSec: 10 }
+  return `${JSON.stringify({ version: 1, hooks: Object.fromEntries(events.map((event) => [event, [hook]])) }, null, 2)}\n`
+}
 
 type HookEntry = { matcher?: string; command?: string; hooks?: { type?: string; command?: string }[] }
 type HookSettings = Record<string, unknown> & { hooks?: Record<string, HookEntry[]> }
@@ -115,7 +150,7 @@ const installedIn = (settings: HookSettings): boolean => Object.values(settings.
 const find = (id: string): PluginAgent => {
   const agent = PLUGIN_AGENTS.find((item) => item.id === id)
   if (!agent) throw new Error(`There is no plugin for ${id}.`)
-  if (agent.unsupported || !agent.file || !agent.events) throw new Error(agent.unsupported ?? `There is no plugin for ${agent.name}.`)
+  if (agent.unsupported || !agent.file || (!agent.events && !agent.source)) throw new Error(agent.unsupported ?? `There is no plugin for ${agent.name}.`)
   return agent
 }
 
@@ -127,7 +162,8 @@ export async function agentPlugins(): Promise<AgentPluginInfo[]> {
       if (agent.unsupported || !agent.file) return { ...base, supported: false, installed: false, file: '', note: agent.unsupported ?? '' }
       const file = agent.file()
       try {
-        return { ...base, supported: true, installed: installedIn(await readSettings(file)), file, note: '' }
+        const installed = agent.source ? await ownFileInstalled(file, agent.mark!) : installedIn(await readSettings(file))
+        return { ...base, supported: true, installed, file, note: '' }
       } catch (cause) {
         return { ...base, supported: true, installed: false, file, note: cause instanceof Error ? cause.message : String(cause) }
       }
@@ -135,15 +171,33 @@ export async function agentPlugins(): Promise<AgentPluginInfo[]> {
   )
 }
 
+/** A plugin that is a file of its own is installed when the file is there and is opengit's. */
+async function ownFileInstalled(file: string, mark: string): Promise<boolean> {
+  const text = await fs.readFile(file, 'utf8').catch(() => '')
+  return text.includes(mark)
+}
+
 export async function installAgentPlugin(id: string): Promise<void> {
   const agent = find(id)
   const file = agent.file!()
+  if (agent.source) {
+    await fs.mkdir(path.dirname(file), { recursive: true })
+    const temporary = `${file}.opengit-${process.pid}`
+    await fs.writeFile(temporary, agent.source)
+    await fs.rename(temporary, file)
+    return
+  }
   await writeSettings(file, withPlugin(await readSettings(file), agent.events!, agent.shape))
 }
 
 export async function uninstallAgentPlugin(id: string): Promise<void> {
   const agent = find(id)
   const file = agent.file!()
+  if (agent.source) {
+    // Only a file of opengit's is taken away, never one the user put there under the same name.
+    if (await ownFileInstalled(file, agent.mark!)) await fs.rm(file, { force: true })
+    return
+  }
   const settings = await readSettings(file)
   if (installedIn(settings)) await writeSettings(file, withoutPlugin(settings))
 }

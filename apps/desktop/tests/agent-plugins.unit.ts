@@ -1,18 +1,23 @@
-import { execFileSync } from 'node:child_process'
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs'
+import { execFileSync, spawnSync } from 'node:child_process'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { PLUGIN_COMMAND, agentPlugins, installAgentPlugin, uninstallAgentPlugin, withPlugin, withoutPlugin } from '../src/main/agentPlugins'
-import { statusFromHook } from '../src/shared/agentStatus'
+import { agentStatusText, statusFromHook } from '../src/shared/agentStatus'
+import { PI_EXTENSION_FILE, PI_STATUS_EXTENSION } from '../src/shared/piStatusExtension'
+import { OPENCODE_STATUS_PLUGIN } from '../src/shared/opencodeStatusPlugin'
 
 let dir = ''
-const saved = { claude: process.env.CLAUDE_CONFIG_DIR, codex: process.env.CODEX_HOME, home: process.env.HOME }
+const saved = { claude: process.env.CLAUDE_CONFIG_DIR, codex: process.env.CODEX_HOME, pi: process.env.PI_CODING_AGENT_DIR, gemini: process.env.GEMINI_CLI_HOME, copilot: process.env.COPILOT_HOME, home: process.env.HOME, note: process.env.OPENGIT_AGENT_NOTE }
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'opengit-plugins-'))
   process.env.CLAUDE_CONFIG_DIR = join(dir, 'claude')
   process.env.CODEX_HOME = join(dir, 'codex')
+  process.env.PI_CODING_AGENT_DIR = join(dir, 'pi')
+  process.env.GEMINI_CLI_HOME = join(dir, 'gemini-home')
+  process.env.COPILOT_HOME = join(dir, 'copilot')
   // Cursor keeps its hooks in the home folder, with no variable to move them.
   process.env.HOME = join(dir, 'home')
 })
@@ -22,7 +27,17 @@ afterEach(() => {
   process.env.CLAUDE_CONFIG_DIR = saved.claude
   process.env.CODEX_HOME = saved.codex
   process.env.HOME = saved.home
+  restore('PI_CODING_AGENT_DIR', saved.pi)
+  restore('GEMINI_CLI_HOME', saved.gemini)
+  restore('COPILOT_HOME', saved.copilot)
+  restore('OPENGIT_AGENT_NOTE', saved.note)
 })
+
+/** Put an environment variable back as it was, unset where it was not set. */
+function restore(name: string, value: string | undefined): void {
+  if (value === undefined) delete process.env[name]
+  else process.env[name] = value
+}
 
 const read = (file: string): unknown => JSON.parse(readFileSync(file, 'utf8'))
 
@@ -50,7 +65,11 @@ describe('agent plugins', () => {
       ['claude', true, false],
       ['codex', true, false],
       ['cursor', true, false],
+      ['gemini', true, false],
+      ['copilot', true, false],
+      ['pi', true, false],
       ['opencode', false, false],
+      ['aider', false, false],
     ])
     await installAgentPlugin('claude')
     await installAgentPlugin('codex')
@@ -59,7 +78,7 @@ describe('agent plugins', () => {
     expect((await agentPlugins()).filter((plugin) => plugin.installed).map((plugin) => plugin.id)).toEqual(['claude', 'codex'])
     await uninstallAgentPlugin('claude')
     expect(read(claudeFile)).toEqual({})
-    await expect(installAgentPlugin('opencode')).rejects.toThrow(/not available/i)
+    await expect(installAgentPlugin('opencode')).rejects.toThrow(/not needed/i)
   })
 
   it('writes Cursor’s hooks in its own shape, beside the user’s, and only at moments that decide nothing', async () => {
@@ -118,4 +137,181 @@ describe('agent plugins', () => {
     expect(run({ OPENGIT_AGENT_HOOK: script, OPENGIT_AGENT_NOTE: note })).toBe('')
     expect(read(note)).toEqual({ hook_event_name: 'Stop' })
   })
+
+  it('installs pi’s plugin as an extension of its own, and takes away only opengit’s', async () => {
+    const file = join(dir, 'pi', 'extensions', PI_EXTENSION_FILE)
+    await installAgentPlugin('pi')
+    expect(readFileSync(file, 'utf8')).toBe(PI_STATUS_EXTENSION)
+    expect((await agentPlugins()).find((plugin) => plugin.id === 'pi')?.installed).toBe(true)
+    await uninstallAgentPlugin('pi')
+    expect(existsSync(file)).toBe(false)
+    // A file of the user's under that name is not opengit's to take.
+    writeFileSync(file, 'export default () => {}')
+    expect((await agentPlugins()).find((plugin) => plugin.id === 'pi')?.installed).toBe(false)
+    await uninstallAgentPlugin('pi')
+    expect(existsSync(file)).toBe(true)
+  })
+
+  it('makes pi tell each moment of its session, in notes opengit reads as it reads Claude Code’s', async () => {
+    const file = join(dir, 'extension.ts')
+    writeFileSync(file, PI_STATUS_EXTENSION)
+    const handlers = new Map<string, (event: unknown) => Promise<void>>()
+    const pi = { on: (name: string, handler: (event: unknown) => Promise<void>) => handlers.set(name, handler) }
+    const extension = ((await import(file)) as { default: (api: typeof pi) => void }).default
+
+    // Outside opengit's terminals it does nothing at all.
+    delete process.env.OPENGIT_AGENT_NOTE
+    extension(pi)
+    expect(handlers.size).toBe(0)
+
+    const note = join(dir, 'note.json')
+    process.env.OPENGIT_AGENT_NOTE = note
+    extension(pi)
+    const says = async (name: string, event: unknown = {}) => {
+      await handlers.get(name)!(event)
+      const written = read(note) as Record<string, unknown>
+      expect(written.opengit_agent).toBe('pi')
+      const status = statusFromHook(written, 0)
+      return status && [status.activity, agentStatusText(status)]
+    }
+    expect(await says('session_start', { reason: 'startup' })).toEqual(['starting', 'Starting'])
+    expect(await says('before_agent_start', { messageType: 'user', prompt: 'Add a greeting' })).toEqual(['working', 'On: Add a greeting'])
+    expect(await says('tool_execution_start', { toolName: 'edit', args: { path: 'src/greeting.ts' } })).toEqual(['working', 'Edit greeting.ts'])
+    expect(await says('tool_execution_start', { toolName: 'bash', args: { command: 'pnpm test' } })).toEqual(['working', 'Bash: pnpm test'])
+    expect(await says('ui_prompt_start', { kind: 'confirm', title: 'Delete the notes?' })).toEqual(['waiting', 'Delete the notes?'])
+    expect(await says('ui_prompt_end')).toEqual(['working', 'On: Add a greeting'])
+    await handlers.get('agent_end')!({ messages: [{ role: 'assistant', content: [{ type: 'text', text: 'Added it.' }] }] })
+    const done = await says('agent_settled', { aborted: false })
+    expect(done?.[0]).toBe('done')
+    expect(statusFromHook(read(note), 0)?.detail).toBe('Added it.')
+    await handlers.get('agent_end')!({ messages: [{ role: 'assistant', content: [], stopReason: 'error', errorMessage: 'Rate limited' }] })
+    expect(await says('agent_settled', { aborted: false })).toEqual(['failed', 'Failed: Rate limited'])
+    expect(await says('session_shutdown', { reason: 'quit' })).toEqual(['ended', 'Ended'])
+    // No note is left half-written beside it.
+    expect(readdirSync(dir).filter((name) => name.startsWith('note.json.'))).toEqual([])
+  })
+
+  it('puts Gemini CLI’s hooks in its settings, beside the user’s, in Claude Code’s shape', async () => {
+    const file = join(dir, 'gemini-home', '.gemini', 'settings.json')
+    mkdirSync(join(dir, 'gemini-home', '.gemini'), { recursive: true })
+    writeFileSync(file, JSON.stringify({ theme: 'dark', hooks: { BeforeTool: [{ matcher: 'write_file', hooks: [{ type: 'command', command: 'lint' }] }] } }))
+    await installAgentPlugin('gemini')
+    const settings = read(file) as { theme: string; hooks: Record<string, { matcher?: string; hooks: { command: string }[] }[]> }
+    expect(settings.theme).toBe('dark')
+    expect(Object.keys(settings.hooks)).toEqual(['BeforeTool', 'SessionStart', 'BeforeAgent', 'Notification', 'AfterAgent', 'SessionEnd'])
+    expect(settings.hooks.BeforeTool.map((entry) => entry.hooks[0].command)).toEqual(['lint', PLUGIN_COMMAND])
+    await uninstallAgentPlugin('gemini')
+    expect(read(file)).toEqual({ theme: 'dark', hooks: { BeforeTool: [{ matcher: 'write_file', hooks: [{ type: 'command', command: 'lint' }] }] } })
+  })
+
+  it('reads what Gemini CLI’s notes say', () => {
+    const told = (note: object) => {
+      const status = statusFromHook(note, 0)
+      return status && [status.activity, agentStatusText(status)]
+    }
+    expect(told({ hook_event_name: 'SessionStart', source: 'startup' })).toEqual(['starting', 'Starting'])
+    expect(told({ hook_event_name: 'BeforeAgent', prompt: 'Add a greeting' })).toEqual(['working', 'On: Add a greeting'])
+    expect(told({ hook_event_name: 'BeforeTool', tool_name: 'replace', tool_input: { file_path: '/repo/src/greeting.ts' } })).toEqual(['working', 'Edit greeting.ts'])
+    expect(told({ hook_event_name: 'BeforeTool', tool_name: 'run_shell_command', tool_input: { command: 'npm test' } })).toEqual(['working', 'Bash: npm test'])
+    expect(told({ hook_event_name: 'Notification', notification_type: 'ToolPermission', message: 'Allow?' })).toEqual(['waiting', 'Needs your permission'])
+    expect(told({ hook_event_name: 'AfterAgent', prompt: 'Add a greeting', prompt_response: 'Added it.' })).toEqual(['done', 'Done'])
+    expect(told({ hook_event_name: 'SessionEnd', reason: 'exit' })).toEqual(['ended', 'Ended'])
+  })
+
+  it('writes GitHub Copilot’s hooks as a file of opengit’s own in its hooks folder, and takes only that away', async () => {
+    const file = join(dir, 'copilot', 'hooks', 'opengit.json')
+    await installAgentPlugin('copilot')
+    const hooks = read(file) as { version: number; hooks: Record<string, { type: string; bash: string }[]> }
+    expect(hooks.version).toBe(1)
+    expect(Object.keys(hooks.hooks)).toEqual(['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'Notification', 'Stop', 'ErrorOccurred', 'SessionEnd'])
+    expect(hooks.hooks.PreToolUse).toEqual([{ type: 'command', bash: PLUGIN_COMMAND, timeoutSec: 10 }])
+    expect((await agentPlugins()).find((plugin) => plugin.id === 'copilot')?.installed).toBe(true)
+    await uninstallAgentPlugin('copilot')
+    expect(existsSync(file)).toBe(false)
+  })
+
+  it('reads what GitHub Copilot’s notes say', () => {
+    const told = (note: object) => {
+      const status = statusFromHook(note, 0)
+      return status && [status.activity, agentStatusText(status)]
+    }
+    expect(told({ hook_event_name: 'UserPromptSubmit', prompt: 'Fix the build' })).toEqual(['working', 'On: Fix the build'])
+    expect(told({ hook_event_name: 'PreToolUse', tool_name: 'edit', tool_input: { path: 'src/app.ts' } })).toEqual(['working', 'Edit app.ts'])
+    expect(told({ hook_event_name: 'PreToolUse', tool_name: 'bash', tool_input: '{"command":"ls"}' })).toEqual(['working', 'Bash'])
+    expect(told({ hook_event_name: 'Notification', notification_type: 'elicitation_dialog', message: 'Which branch?' })).toEqual(['waiting', 'Which branch?'])
+    expect(told({ hook_event_name: 'Stop', stop_reason: 'end_turn' })).toEqual(['done', 'Done'])
+    expect(told({ hook_event_name: 'ErrorOccurred', error: { message: 'Rate limited', name: 'Error' } })).toEqual(['failed', 'Failed: Rate limited'])
+  })
+
+  it('never fails and never prints, whatever the note script does', () => {
+    // A hook whose script is gone: Copilot would deny the tool if it failed, Gemini CLI would show what it printed.
+    const run = spawnSync('/bin/sh', ['-c', PLUGIN_COMMAND], { env: { ...process.env, OPENGIT_AGENT_HOOK: join(dir, 'missing.sh'), OPENGIT_AGENT_NOTE: join(dir, 'n.json') }, input: '{}' })
+    expect([run.status, run.stdout.toString(), run.stderr.toString()]).toEqual([0, '', ''])
+  })
+
+  it('makes OpenCode tell each moment of a turn from its event stream, for the session the user talks to only', async () => {
+    mkdirSync(join(dir, 'opencode-status'))
+    const file = join(dir, 'opencode-status', 'index.mjs')
+    writeFileSync(file, OPENCODE_STATUS_PLUGIN)
+    const plugin = ((await import(file)) as { default: { id: string; server: unknown; setup: (ctx: unknown) => Promise<() => Promise<void>> } }).default
+    expect(typeof plugin.server).toBe('function')
+
+    // Events as OpenCode 2.4 sent them for a turn, fed one at a time as the test asks.
+    const queue: { type: string; data: object }[] = []
+    let wake = () => {}
+    const ctx = {
+      event: {
+        subscribe: async function* ({ signal }: { signal: AbortSignal }) {
+          signal.addEventListener('abort', () => wake())
+          while (!signal.aborted) {
+            const next = queue.shift()
+            if (next) yield next
+            else await new Promise<void>((resolve) => (wake = resolve))
+          }
+        },
+      },
+    }
+    // Outside opengit's terminals, and with no context at all, it does nothing and does not fail.
+    delete process.env.OPENGIT_AGENT_NOTE
+    await (await plugin.setup(ctx))()
+    const note = join(dir, 'note.json')
+    process.env.OPENGIT_AGENT_NOTE = note
+    await (await plugin.setup(undefined))()
+    expect(existsSync(note)).toBe(false)
+
+    const stop = await plugin.setup(ctx)
+    const told = () => {
+      const written = read(note) as Record<string, unknown>
+      expect(written.opengit_agent).toBe('opencode')
+      const status = statusFromHook(written, 0)
+      return status && [status.activity, agentStatusText(status)]
+    }
+    const says = async (type: string, data: object) => {
+      queue.push({ type, data })
+      wake()
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      return told()
+    }
+    const session = { sessionID: 'ses_1' }
+    expect(told()).toEqual(['starting', 'Starting'])
+    await says('session.created', { ...session, location: { directory: '/repo' } })
+    await says('session.inbox.enqueued', { ...session, item: { type: 'user', payload: { text: 'Add a greeting' } } })
+    expect(await says('session.execution.started', session)).toEqual(['working', 'On: Add a greeting'])
+    await says('session.tool.input.started', { ...session, id: 'call_1', name: 'edit' })
+    expect(await says('session.tool.called', { ...session, id: 'call_1', input: { filePath: '/repo/src/greeting.ts' } })).toEqual(['working', 'Edit greeting.ts'])
+    await says('session.tool.input.started', { ...session, id: 'call_2', name: 'shell' })
+    expect(await says('session.tool.called', { ...session, id: 'call_2', input: { command: 'pnpm test' } })).toEqual(['working', 'Bash: pnpm test'])
+    expect(await says('permission.asked', { ...session, action: 'bash', resources: ['rm -rf dist'] })).toEqual(['waiting', 'Needs your permission: bash'])
+    expect(await says('permission.replied', session)).toEqual(['working', 'On: Add a greeting'])
+    // A subagent's session, under the user's: what it does is not the turn's end.
+    await says('session.created', { sessionID: 'ses_child', parentID: 'ses_1' })
+    expect(await says('session.execution.succeeded', { sessionID: 'ses_child' })).toEqual(['working', 'On: Add a greeting'])
+    await says('session.text.ended', { ...session, text: 'Added it.' })
+    await says('session.execution.succeeded', session)
+    expect(statusFromHook(read(note), 0)).toMatchObject({ activity: 'done', detail: 'Added it.' })
+    expect(await says('session.execution.failed', { ...session, error: { message: 'Rate limited' } })).toEqual(['failed', 'Failed: Rate limited'])
+    expect(await says('location.shutdown', {})).toEqual(['ended', 'Ended'])
+    await stop()
+  })
 })
+

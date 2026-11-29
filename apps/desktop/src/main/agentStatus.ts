@@ -7,6 +7,8 @@ import { app } from 'electron'
 import { promises as fs, watch as watchFolder } from 'node:fs'
 import path from 'node:path'
 import { claudeHookSettings, statusFromHook, type AgentHooks } from '../shared/agentStatus'
+import { PI_EXTENSION_FILE, PI_NOTE_AGENT, PI_STATUS_EXTENSION } from '../shared/piStatusExtension'
+import { OPENCODE_NOTE_AGENT, OPENCODE_PLUGIN_FOLDER, OPENCODE_STATUS_PLUGIN } from '../shared/opencodeStatusPlugin'
 import { broadcast } from './rpc'
 
 /**
@@ -32,6 +34,10 @@ const folder = (): string => path.join(app.getPath('userData'), 'agent-status')
 const script = (): string => path.join(folder(), 'note.sh')
 const noteOf = (id: string): string => path.join(folder(), `${id}.json`)
 const settingsOf = (id: string): string => path.join(folder(), `${id}.settings.json`)
+/** The pi extension every pi session opengit starts is given: one for all, as it finds its note in its terminal. */
+const piExtension = (): string => path.join(folder(), PI_EXTENSION_FILE)
+/** The OpenCode plugin every OpenCode session opengit starts is given: a folder, as OpenCode takes a configured plugin. */
+const opencodePlugin = (): string => path.join(folder(), OPENCODE_PLUGIN_FOLDER)
 
 /** The note each terminal's session last read, by the id of its terminal: a write is reported more than once. */
 const watching = new Map<string, { last: string }>()
@@ -55,6 +61,10 @@ function watchNotes(): void {
  * A session started in a plain terminal is known by it.
  */
 export function agentOfNote(note: unknown): string | undefined {
+  // opengit's own extensions say whose they are.
+  const own = (note as { opengit_agent?: unknown } | null)?.opengit_agent
+  if (own === PI_NOTE_AGENT) return 'pi'
+  if (own === OPENCODE_NOTE_AGENT) return 'OpenCode'
   // Cursor says so in every note, its own hooks' and the Claude Code hooks it runs too.
   if (typeof (note as { cursor_version?: unknown } | null)?.cursor_version === 'string') return 'Cursor'
   const transcript = (note as { transcript_path?: unknown } | null)?.transcript_path
@@ -62,21 +72,24 @@ export function agentOfNote(note: unknown): string | undefined {
   if (/[\\/]\.codex[\\/]/.test(transcript)) return 'Codex'
   if (/[\\/]\.claude[\\/]/.test(transcript)) return 'Claude Code'
   if (/[\\/]\.cursor[\\/]/.test(transcript)) return 'Cursor'
+  if (/[\\/]\.gemini[\\/]/.test(transcript)) return 'Gemini CLI'
+  if (/[\\/]\.copilot[\\/]/.test(transcript)) return 'GitHub Copilot'
   return undefined
 }
 
-/** Write the note script once it is not there, or is not what it should be. */
-async function ensureScript(): Promise<string> {
-  const file = script()
-  const wanted = NOTE_SCRIPT
+/** Write `file` once it is not there, or is not what it should be. */
+async function ensureFile(file: string, wanted: string, mode = 0o644): Promise<string> {
   const there = await fs.readFile(file, 'utf8').catch(() => '')
   if (there !== wanted) {
-    await fs.mkdir(folder(), { recursive: true })
-    await fs.writeFile(file, wanted, { mode: 0o755 })
-    await fs.chmod(file, 0o755).catch(() => undefined)
+    await fs.mkdir(path.dirname(file), { recursive: true })
+    await fs.writeFile(file, wanted, { mode })
+    await fs.chmod(file, mode).catch(() => undefined)
   }
   return file
 }
+
+/** The note script, for hooks to run. */
+const ensureScript = (): Promise<string> => ensureFile(script(), NOTE_SCRIPT, 0o755)
 
 /** Read a session's note and tell the interface what it says, where it says something. */
 async function announce(id: string): Promise<void> {
@@ -108,7 +121,14 @@ export async function openAgentStatus(id: string, hooks?: AgentHooks): Promise<{
   const hook = await ensureScript()
   await fs.writeFile(note, '')
   let settings: string | undefined
-  if (hooks) {
+  if (hooks === 'pi') {
+    // pi's extension finds the note in its terminal's environment: the same file serves every session.
+    settings = await ensureFile(piExtension(), PI_STATUS_EXTENSION)
+  } else if (hooks === 'opencode') {
+    // Likewise OpenCode's plugin, a folder with the plugin as its index.
+    await ensureFile(path.join(opencodePlugin(), 'index.js'), OPENCODE_STATUS_PLUGIN)
+    settings = opencodePlugin()
+  } else if (hooks) {
     // Told by running the shell with the script and the note's file: no quoting to go wrong, whatever the folder is called.
     const tell = { command: '/bin/sh', args: [script(), note] }
     settings = settingsOf(id)

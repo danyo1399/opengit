@@ -50,7 +50,7 @@ describe('agentCommand', () => {
     }
   })
 
-  it('carries more options after its own and before the task: what makes an agent take the settings given to it', () => {
+  it('carries more options straight after the command, before its own: what makes an agent take the settings given to it', () => {
     const claude = AGENTS.find((agent) => agent.id === 'claude')!
     // Quoted as the app quotes it, as a folder's name may hold anything; read back by the shell as the one argument it is.
     const settings = shellQuote("/data/it's settings.json")
@@ -178,8 +178,16 @@ describe('claudeHookSettings', () => {
 
 describe('agentStatusArgs', () => {
   it('gives what makes an agent take the settings it was given, and nothing for one that cannot tell', () => {
-    expect(agentStatusArgs('claude', "'/data/a settings.json'")).toEqual(['--settings', "'/data/a settings.json'"])
-    expect(agentStatusArgs(undefined, "'/data/a settings.json'")).toEqual([])
+    expect(agentStatusArgs('claude', "/data/it's settings.json")).toEqual({ env: [], args: ['--settings', "'/data/it'\\''s settings.json'"] })
+    expect(agentStatusArgs(undefined, '/data/a settings.json')).toEqual({ env: [], args: [] })
+    expect(agentStatusArgs('pi', '/data/opengit-agent-status.ts')).toEqual({ env: [], args: ['-e', "'/data/opengit-agent-status.ts'"] })
+    // OpenCode: its plugin in the configuration of this run alone, and a server of its own, before the option that takes the task.
+    const opencode = agentStatusArgs('opencode', '/Application Support/opencode-status')
+    expect(opencode).toEqual({ env: [`OPENCODE_CONFIG_CONTENT='{"plugins":["/Application Support/opencode-status"]}'`], args: ['--standalone'] })
+    const agent = AGENTS.find((item) => item.id === 'opencode')!
+    expect([...opencode.env, agentCommand(agent, 'Fix it', opencode.args)].join(' ')).toBe(
+      `OPENCODE_CONFIG_CONTENT='{"plugins":["/Application Support/opencode-status"]}' opencode --standalone --prompt 'Fix it'`,
+    )
   })
 })
 
