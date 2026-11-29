@@ -346,12 +346,12 @@ export async function standInPiModel(): Promise<{ url: string; requests: unknown
   return { url: `http://127.0.0.1:${port}/v1`, requests, close: () => new Promise((resolve) => server.close(() => resolve())) }
 }
 
-/** A pi setup of the test's own (for `PI_CODING_AGENT_DIR`), with the stand-in as its only model. The caller removes it. */
-export async function piSetup(baseUrl: string): Promise<string> {
+/** A pi setup of the test's own (for `PI_CODING_AGENT_DIR`), with the stand-in as its only model (which takes images unless `images` is false). The caller removes it. */
+export async function piSetup(baseUrl: string, images = true): Promise<string> {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-e2e-pi-'))
   await fs.writeFile(
     path.join(dir, 'models.json'),
-    JSON.stringify({ providers: { standin: { baseUrl, api: 'openai-completions', apiKey: 'stand-in-key', models: [{ id: 'stand-in', name: 'Stand-in' }] } } }),
+    JSON.stringify({ providers: { standin: { baseUrl, api: 'openai-completions', apiKey: 'stand-in-key', models: [{ id: 'stand-in', name: 'Stand-in', input: images ? ['text', 'image'] : ['text'] }] } } }),
   )
   await fs.writeFile(path.join(dir, 'settings.json'), JSON.stringify({ defaultProvider: 'standin', defaultModel: 'stand-in' }))
   return dir

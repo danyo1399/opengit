@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron'
+import { contextBridge, ipcRenderer, webUtils, type IpcRendererEvent } from 'electron'
 import type { OpenGitBridge } from '../shared/bridge'
 
 const bridge: OpenGitBridge = {
@@ -10,6 +10,13 @@ const bridge: OpenGitBridge = {
     }
     ipcRenderer.on('opengit:event', handler)
     return () => ipcRenderer.removeListener('opengit:event', handler)
+  },
+  pathForFile: (file) => {
+    try {
+      return webUtils.getPathForFile(file)
+    } catch {
+      return ''
+    }
   },
 }
 

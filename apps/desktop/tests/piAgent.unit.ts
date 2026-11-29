@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { applyPiEvent, EMPTY_TRANSCRIPT, needsApproval, toolOutput, toolSummary, type PiAgentEvent, type PiTranscript } from '../src/shared/piAgent'
+import { applyPiEvent, EMPTY_TRANSCRIPT, fileBlock, looksBinary, needsApproval, toolOutput, toolSummary, type PiAgentEvent, type PiTranscript } from '../src/shared/piAgent'
 
 const fold = (events: PiAgentEvent[], start: PiTranscript = EMPTY_TRANSCRIPT) => events.reduce(applyPiEvent, start)
 
@@ -99,5 +99,24 @@ describe('tool calls of the built-in agent', () => {
     const long = toolOutput({ content: [{ type: 'text', text: 'x'.repeat(5000) }] })
     expect(long).toMatch(/^x{4000}\n… \(1000 more characters\)$/)
     expect(toolOutput(undefined)).toBe('')
+  })
+
+  it('keeps the files and images a message went with', () => {
+    const attachments = [{ name: 'notes.md', path: '/tmp/notes.md' }, { name: 'shot.png', image: 'data:image/png;base64,AA==' }]
+    const transcript = fold([{ type: 'user', text: 'look', attachments }])
+    expect(transcript.items).toEqual([{ kind: 'user', text: 'look', attachments }])
+    // A message with none has none.
+    expect(fold([{ type: 'user', text: 'x', attachments: [] }]).items).toEqual([{ kind: 'user', text: 'x' }])
+  })
+
+  it('puts a file in a message as pi does', () => {
+    expect(fileBlock('/a/b.txt', 'hello')).toBe('<file name="/a/b.txt">\nhello\n</file>\n')
+    expect(fileBlock('shot.png', '')).toBe('<file name="shot.png"></file>\n')
+    expect(fileBlock('a"b', 'x')).toContain('name="a&quot;b"')
+  })
+
+  it('tells text from what is not', () => {
+    expect(looksBinary(new TextEncoder().encode('plain text\n'))).toBe(false)
+    expect(looksBinary(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0, 1]))).toBe(true)
   })
 })

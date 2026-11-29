@@ -6,7 +6,7 @@
 
 /** What the main process tells the chat view about a session as it works. */
 export type PiAgentEvent =
-  | { type: 'user'; text: string }
+  | { type: 'user'; text: string; attachments?: PiAttachmentInfo[] }
   | { type: 'text'; delta: string }
   | { type: 'thinking'; delta: string }
   /** The assistant's message ended; with `error` when it ended because the model failed. */
@@ -24,7 +24,7 @@ export type PiAgentEvent =
 export type PiApprovalState = 'pending' | 'allowed' | 'denied'
 
 export type PiTranscriptItem =
-  | { kind: 'user'; text: string }
+  | { kind: 'user'; text: string; attachments?: PiAttachmentInfo[] }
   | { kind: 'assistant'; text: string; thinking: string; error?: string; streaming: boolean }
   /** A tool call, with the user's answer when it had to wait for one. */
   | { kind: 'tool'; id: string; name: string; summary: string; status: 'running' | 'done' | 'error'; output: string; approval?: { requestId: string; answer: PiApprovalState } }
@@ -45,7 +45,40 @@ export interface PiModelInfo {
   provider: string
   id: string
   name: string
+  /** It can be given images. */
+  images: boolean
 }
+
+/**
+ * Something the user sends with a message: a file by its path, or an image that
+ * has no file of its own (one pasted, or dragged from a web page), as base64.
+ */
+export type PiAttachment = { path: string } | { name: string; mimeType: string; data: string }
+
+/** An attachment as the message it was sent with shows it. */
+export interface PiAttachmentInfo {
+  name: string
+  path?: string
+  /** For an image, the image as a data URL. */
+  image?: string
+}
+
+/** The longest text file put into a message whole. A longer one is named, for the agent to read itself. */
+export const MAX_INLINE_FILE_BYTES = 200_000
+
+/** A file put into a message as pi's own `@file` does: in a `<file>` element, by its name. */
+export function fileBlock(name: string, body: string): string {
+  const quoted = name.replace(/"/g, '&quot;')
+  return body ? `<file name="${quoted}">\n${body}\n</file>\n` : `<file name="${quoted}"></file>\n`
+}
+
+/** The bytes are not text: there is a NUL among the first few thousand, as git judges it. */
+export function looksBinary(bytes: Uint8Array): boolean {
+  return bytes.subarray(0, 8_000).includes(0)
+}
+
+/** The image types models take as they are; any other image is made a PNG first. */
+export const MODEL_IMAGE_TYPES: ReadonlySet<string> = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp'])
 
 /** A checkout's session as the chat view opens it. */
 export interface PiSessionInfo {
@@ -119,7 +152,7 @@ export function applyPiEvent(transcript: PiTranscript, event: PiAgentEvent): PiT
 
   switch (event.type) {
     case 'user':
-      return { items: [...items, { kind: 'user', text: event.text }], busy: true }
+      return { items: [...items, event.attachments?.length ? { kind: 'user', text: event.text, attachments: event.attachments } : { kind: 'user', text: event.text }], busy: true }
     case 'text':
     case 'thinking': {
       const base = streaming ?? { kind: 'assistant' as const, text: '', thinking: '', streaming: true }

@@ -21,6 +21,7 @@ import {
   type PiSessionInfo,
   type PiTranscript,
 } from '../shared/piAgent'
+import { readAttachments } from './piAttachments'
 import { broadcast } from './rpc'
 
 type Pi = typeof import('@earendil-works/pi-coding-agent')
@@ -40,8 +41,8 @@ interface PendingApproval {
   resolve: (answer: PiApproval) => void
 }
 
-const modelInfo = (model: { provider: string; id: string; name?: string } | undefined | null): PiModelInfo | null =>
-  model ? { provider: model.provider, id: model.id, name: model.name || model.id } : null
+const modelInfo = (model: { provider: string; id: string; name?: string; input?: readonly string[] } | undefined | null): PiModelInfo | null =>
+  model ? { provider: model.provider, id: model.id, name: model.name || model.id, images: model.input?.includes('image') ?? false } : null
 
 export function createPiApi(): { api: PiApi; shutdown: () => void } {
   // The SDK is large; it is loaded the first time a session opens, not when the app starts.
@@ -180,17 +181,23 @@ export function createPiApi(): { api: PiApi; shutdown: () => void } {
   const api: PiApi = {
     open: async (cwd) => info(await sessionOf(cwd)),
 
-    prompt: async (cwd, text) => {
+    prompt: async (cwd, text, attachments = []) => {
       const session = await sessionOf(cwd)
-      if (!session.agent.model) throw new Error('pi has no model it can use. Add a key with `pi` and /login, or set one in ~/.pi/agent.')
-      emit(session, { type: 'user', text })
+      const model = session.agent.model
+      if (!model) throw new Error('pi has no model it can use. Add a key with `pi` and /login, or set one in ~/.pi/agent.')
+      // Read before anything is shown, so that a file that cannot be read leaves the message unsent.
+      const read = attachments.length ? await readAttachments(await loadPi(), attachments) : null
+      const images = read?.images.length ? read.images : undefined
+      if (images && !modelInfo(model)?.images) throw new Error(`${model.name || model.id} cannot be given images. Pick a model that can, or take the images off.`)
+      const message = read ? `${read.text}${text}` : text
+      emit(session, { type: 'user', text, attachments: read?.shown })
       // While it works, what is written comes in after the current step, as pi's own steering does.
       if (session.agent.isStreaming) {
-        await session.agent.steer(text)
+        await session.agent.steer(message, images)
         return
       }
       // The run is reported by its events; the call returns once it has started.
-      session.agent.prompt(text).catch((error: unknown) => {
+      session.agent.prompt(message, images ? { images } : undefined).catch((error: unknown) => {
         emit(session, { type: 'notice', tone: 'error', text: error instanceof Error ? error.message : String(error) })
         emit(session, { type: 'settled', aborted: false })
       })

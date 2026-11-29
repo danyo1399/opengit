@@ -190,3 +190,89 @@
   justify-content: flex-end;
   gap: 6px;
 }
+/* Files and images: waiting in the composer, and on the messages they went with. */
+.og-pi__composer--dropping {
+  background: var(--accent-soft);
+  outline: 2px dashed var(--accent);
+  outline-offset: -4px;
+}
+.og-pi__attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.og-pi__user .og-pi__attachments {
+  margin-bottom: 6px;
+}
+.og-pi__user .og-pi__attachments:last-child {
+  margin-bottom: 0;
+}
+.og-pi__attachment-image {
+  display: block;
+  max-width: 240px;
+  max-height: 180px;
+  object-fit: contain;
+  border-radius: var(--radius);
+  background: var(--bg-input);
+}
+.og-pi__chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 260px;
+  height: 28px;
+  padding: 0 4px 0 8px;
+  font-size: var(--font-size-sm);
+  color: var(--text);
+  background: var(--bg-input);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius);
+}
+.og-pi__user .og-pi__chip {
+  padding-right: 8px;
+}
+.og-pi__chip--image {
+  padding-left: 2px;
+}
+.og-pi__chip-thumb {
+  width: 22px;
+  height: 22px;
+  flex: none;
+  object-fit: cover;
+  border-radius: calc(var(--radius) - 2px);
+}
+.og-pi__chip-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.og-pi__chip-remove {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  color: var(--text-muted);
+  background: none;
+  border: 0;
+  border-radius: var(--radius);
+  cursor: pointer;
+}
+.og-pi__chip-remove:hover {
+  color: var(--text-strong);
+  background: var(--bg-raised);
+}
+.og-pi__chip-remove svg {
+  width: 12px;
+  height: 12px;
+}
+.og-pi__composer-note {
+  font-size: var(--font-size-sm);
+  color: var(--warning);
+}
+.og-pi__attach {
+  margin-right: auto;
+}

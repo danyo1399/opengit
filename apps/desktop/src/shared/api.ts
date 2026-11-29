@@ -87,7 +87,7 @@ import type {
 } from './types'
 import type { RepoLink } from './links'
 import type { AgentHooks } from './agentStatus'
-import type { PiApproval, PiSessionInfo } from './piAgent'
+import type { PiApproval, PiAttachment, PiSessionInfo } from './piAgent'
 import type { IssueState, PullRequestState } from './github'
 import type { GitLabQuery } from './gitlab'
 import type { AzureIssueQuery, AzurePullRequestQuery } from './azure'
@@ -544,8 +544,8 @@ export interface TerminalApi {
 export interface PiApi {
   /** The checkout's session, started if it is not running yet, with its transcript and models. */
   open(cwd: string): Promise<PiSessionInfo>
-  /** Give the agent a task. It returns once the run has started; the run is told by `pi:event`. */
-  prompt(cwd: string, text: string): Promise<void>
+  /** Give the agent a task, with any files and images. It returns once the run has started; the run is told by `pi:event`. */
+  prompt(cwd: string, text: string, attachments?: PiAttachment[]): Promise<void>
   /** Stop what the agent is doing. */
   abort(cwd: string): Promise<void>
   /** End the session and start an empty one. */
