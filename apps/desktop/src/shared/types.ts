@@ -54,7 +54,6 @@ export interface AiSettings {
   baseUrl: string
   model: string
   apiKey: string
-  maxTokens: number
 }
 
 export interface AppSettings {

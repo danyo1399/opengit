@@ -28,19 +28,22 @@ describe('a file a model resolved', () => {
 describe('the connection test', () => {
   afterEach(() => vi.unstubAllGlobals())
 
-  /** The AI of an OpenAI-compatible endpoint whose longest answer is `maxTokens` tokens, asking whatever `fetch` is replaced with. */
-  const api = (maxTokens: number) =>
+  /** The AI of an OpenAI-compatible endpoint, asking whatever `fetch` is replaced with. */
+  const api = () =>
     createAiApi({
-      loadSettings: async () => ({ ...DEFAULT_SETTINGS, ai: { provider: 'openai', baseUrl: 'https://endpoint.invalid/v1', model: 'stand-in', apiKey: '', maxTokens } }),
+      loadSettings: async () => ({ ...DEFAULT_SETTINGS, ai: { provider: 'openai', baseUrl: 'https://endpoint.invalid/v1', model: 'stand-in', apiKey: '' } }),
       saveSettings: async () => {},
     })
 
-  /** A stand-in for an endpoint whose model reasons for `thought` tokens before it answers, and is cut off where the budget ends. */
-  function reasoningEndpoint(thought: number, asked: Record<string, unknown>[]) {
+  /**
+   * A stand-in for an endpoint whose model reasons for `thought` tokens before it answers, cut off where
+   * the request's `max_tokens` ends or, with none, where the server's own `limit` does.
+   */
+  function reasoningEndpoint(thought: number, limit: number, asked: Record<string, unknown>[]) {
     vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
       const body = JSON.parse(String(init.body)) as Record<string, unknown>
       asked.push(body)
-      const answered = Number(body.max_tokens) > thought
+      const answered = Number(body.max_tokens ?? limit) > thought
       return Response.json({
         choices: [
           {
@@ -52,34 +55,37 @@ describe('the connection test', () => {
     })
   }
 
-  it('asks with the whole budget set as the longest answer, as a model that reasons before it answers needs', async () => {
+  it('sets no cap of its own, so a model that reasons at length still answers', async () => {
     const asked: Record<string, unknown>[] = []
-    // A budget of a few tokens is spent on the reasoning alone: the answer never comes.
-    reasoningEndpoint(40, asked)
-    const result = await api(1024).test()
+    reasoningEndpoint(5000, 32_768, asked)
+    const result = await api().test()
     expect(result).toEqual({ ok: true, message: 'Connected to stand-in: OK' })
-    expect(asked[0].max_tokens).toBe(1024)
+    expect(asked[0]).not.toHaveProperty('max_tokens')
   })
 
-  it('says when the model spent its whole budget on reasoning, as the features ask with the same budget', async () => {
-    reasoningEndpoint(40, [])
-    const result = await api(16).test()
-    expect(result).toEqual({ ok: false, message: 'The model spent all 16 tokens on reasoning and never answered. Raise "Longest answer".' })
+  it("says when the model reached the server's own limit while reasoning", async () => {
+    reasoningEndpoint(5000, 2048, [])
+    const result = await api().test()
+    expect(result).toEqual({
+      ok: false,
+      message: "The model reached the server's output limit while reasoning and never answered. Raise the limit on the server, or turn the model's reasoning down.",
+    })
   })
 
   it('finds the reasoning where a server names it `reasoning`', async () => {
     vi.stubGlobal('fetch', async () =>
       Response.json({ choices: [{ finish_reason: 'length', message: { role: 'assistant', content: null, reasoning: 'The user greets me, so ' } }] }),
     )
-    const result = await api(16).test()
-    expect(result).toEqual({ ok: false, message: 'The model spent all 16 tokens on reasoning and never answered. Raise "Longest answer".' })
+    const result = await api().test()
+    expect(result.ok).toBe(false)
+    expect(result.message).toMatch(/while reasoning/)
   })
 
   it('names the reason the endpoint could not be reached', async () => {
     vi.stubGlobal('fetch', async () => {
       throw new TypeError('fetch failed', { cause: new Error('getaddrinfo ENOTFOUND endpoint.invalid') })
     })
-    const result = await api(1024).test()
+    const result = await api().test()
     expect(result).toEqual({ ok: false, message: 'The AI endpoint could not be reached: getaddrinfo ENOTFOUND endpoint.invalid' })
   })
 })

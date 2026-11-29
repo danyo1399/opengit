@@ -58,7 +58,6 @@ export const DEFAULT_SETTINGS: AppSettings = {
     baseUrl: 'https://api.openai.com/v1',
     model: '',
     apiKey: '',
-    maxTokens: 1024,
   },
   agents: {
     showWorktreeWip: true,

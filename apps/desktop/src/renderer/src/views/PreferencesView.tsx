@@ -1066,9 +1066,6 @@ function AiSection() {
           <Row label="API key" hint="Stored in your user data folder. Leave empty for a local server that needs none.">
             <TextField type="password" aria-label="API key" value={ai.apiKey} onChange={(event) => set({ apiKey: event.target.value })} />
           </Row>
-          <Row label="Longest answer" hint="Maximum tokens in a generated answer.">
-            <Select aria-label="Maximum tokens" value={String(ai.maxTokens)} onChange={(event) => set({ maxTokens: Number(event.target.value) })} options={[256, 512, 1024, 2048, 4096].map((n) => ({ value: String(n), label: `${n} tokens` }))} />
-          </Row>
           <div className="og-pref__toolbar">
             <Button disabled={testing || !ai.model || !ai.baseUrl} onClick={() => void test()}>
               {testing ? 'Testing…' : 'Test connection'}

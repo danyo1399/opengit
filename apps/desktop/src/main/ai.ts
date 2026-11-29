@@ -11,6 +11,12 @@ import type { AiApi } from '../shared/api'
 /** Longest change fed to the model, in characters. */
 const MAX_DIFF_CHARS = 12_000
 const TIMEOUT_MS = 90_000
+/**
+ * The cap Anthropic's Messages API requires on an answer. It is high, as the
+ * answers are short and the cap only stops one that runs away; every current
+ * Claude model can write this much.
+ */
+const ANTHROPIC_MAX_TOKENS = 8192
 
 export interface AiContext {
   loadSettings: () => Promise<AppSettings>
@@ -150,7 +156,7 @@ async function complete(ai: AiSettings, system: string, prompt: string, whole = 
     const data = (await fetchJson(`${baseUrl}/v1/messages`, {
       method: 'POST',
       headers,
-      body: JSON.stringify({ model: ai.model, max_tokens: ai.maxTokens, system, messages: [{ role: 'user', content: prompt }] }),
+      body: JSON.stringify({ model: ai.model, max_tokens: ANTHROPIC_MAX_TOKENS, system, messages: [{ role: 'user', content: prompt }] }),
     })) as { content?: { type: string; text?: string }[] }
     text = (data.content ?? []).filter((part) => part.type === 'text').map((part) => part.text ?? '').join('')
   } else {
@@ -159,8 +165,9 @@ async function complete(ai: AiSettings, system: string, prompt: string, whole = 
       method: 'POST',
       headers,
       body: JSON.stringify({
+        // No `max_tokens`: a model that reasons spends that budget on its reasoning before it answers, a small one
+        // leaves no answer, and some models refuse the field outright. The server's own limit for the model applies.
         model: ai.model,
-        max_tokens: ai.maxTokens,
         temperature: 0.2,
         messages: [
           { role: 'system', content: system },
@@ -170,13 +177,13 @@ async function complete(ai: AiSettings, system: string, prompt: string, whole = 
     })) as { choices?: { finish_reason?: string | null; message?: { content?: string | null; reasoning_content?: string | null; reasoning?: string | null } }[] }
     const choice = data.choices?.[0]
     text = choice?.message?.content ?? ''
-    // A model that reasons before it answers spends the budget on its reasoning first, so one that runs out leaves no answer to read.
+    // A server can still cap an answer itself, as Ollama does by default; a model that reasons first can spend all of it doing so.
     if (!text.trim() && choice?.finish_reason === 'length') {
       throw new Error(
         // Servers name the reasoning differently: `reasoning_content` (DeepSeek, llama.cpp), `reasoning` (vLLM, Ollama, LM Studio).
         (choice.message?.reasoning_content ?? choice.message?.reasoning)?.trim()
-          ? `The model spent all ${ai.maxTokens} tokens on reasoning and never answered. Raise "Longest answer".`
-          : `The model used up all ${ai.maxTokens} tokens without answering. Raise "Longest answer".`,
+          ? "The model reached the server's output limit while reasoning and never answered. Raise the limit on the server, or turn the model's reasoning down."
+          : "The model reached the server's output limit without answering. Raise the limit on the server.",
       )
     }
   }
@@ -258,7 +265,7 @@ export function createAiApi(context: AiContext): AiApi {
     async test() {
       try {
         const ai = await aiOf()
-        // Asked with the budget the features are asked with, as a model that reasons before it answers needs it for its reasoning.
+        // Asked as the features are asked, so that a model that reasons before it answers is tried as they will find it.
         const answer = await complete(ai, 'Reply with the single word: OK', 'Hello')
         return { ok: true, message: `Connected to ${ai.model}: ${answer.slice(0, 60)}` }
       } catch (error) {

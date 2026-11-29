@@ -267,7 +267,7 @@ export async function standInAi(
 export async function configureAi(page: LaunchedApp['page'], url: string, model = 'stand-in', form: AiForm = 'openai', apiKey = ''): Promise<void> {
   const saved = await page.evaluate(
     (settings: { url: string; model: string; form: string; apiKey: string }) =>
-      window.opengit.invoke('app.updateSettings', [{ ai: { provider: settings.form, baseUrl: settings.url, model: settings.model, apiKey: settings.apiKey, maxTokens: 512 } }]) as Promise<unknown>,
+      window.opengit.invoke('app.updateSettings', [{ ai: { provider: settings.form, baseUrl: settings.url, model: settings.model, apiKey: settings.apiKey } }]) as Promise<unknown>,
     { url, model, form, apiKey },
   )
   if (!saved || typeof saved !== 'object' || (saved as { ok?: boolean }).ok !== true) throw new Error(`The AI settings were not saved: ${JSON.stringify(saved)}`)
