@@ -1,9 +1,10 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { FileChange, MergeStages } from '@opengit/core'
 import { Circle, CircleCheck } from 'lucide-react'
 import { isAiConfigured } from '@shared/settings'
 import { api, errorMessage } from '@renderer/api/client'
 import { MergeTool } from '@renderer/components/merge/MergeTool'
+import { sameStages } from '@renderer/components/merge/mergeState'
 import { abortOperation } from '@renderer/state/actions/operations'
 import { useApp } from '@renderer/state/appStore'
 import { currentBranch } from '@renderer/state/actions'
@@ -45,17 +46,25 @@ export function MergeToolView({ path }: { path?: string }) {
 
   const current = selected ?? listed.find((item) => conflicted.some((file) => file.path === item)) ?? listed[0] ?? null
   const isConflicted = current ? conflicted.some((file) => file.path === current) : false
+  const targetKey = current && isConflicted ? `${repoPath}\0${current}` : null
+  const loadedKey = useRef<string | null>(null)
 
   useEffect(() => {
     let cancelled = false
-    setStages(null)
-    setError('')
-    // What was proposed for another file is not proposed for this one.
-    setSuggestion(null)
+    const sameFile = loadedKey.current !== null && loadedKey.current === targetKey
+    if (!sameFile) {
+      loadedKey.current = targetKey
+      setStages(null)
+      setError('')
+      // What was proposed for another file is not proposed for this one.
+      setSuggestion(null)
+    }
     if (!current || !isConflicted) return
     api.git.mergeStages(repoPath, current).then(
       (result) => {
-        if (!cancelled) setStages(result)
+        if (cancelled) return
+        setError('')
+        setStages((prev) => (sameFile && sameStages(prev, result) ? prev : result))
       },
       (cause: unknown) => {
         if (!cancelled) setError(errorMessage(cause))
@@ -64,7 +73,7 @@ export function MergeToolView({ path }: { path?: string }) {
     return () => {
       cancelled = true
     }
-  }, [repoPath, current, isConflicted, status])
+  }, [repoPath, current, isConflicted, status, targetKey])
 
   // "Theirs" is named after the branch or commit being merged in; with no operation in progress
   // the other side is the saved change that conflicted as it was applied again.
@@ -147,7 +156,7 @@ export function MergeToolView({ path }: { path?: string }) {
       await abortOperation(store)
       if (!store.getState().operation) store.getState().closeView()
     }
-    body = <MergeTool suggestion={suggestion} onSuggest={aiConfigured ? () => void suggest() : undefined} suggesting={suggesting} path={current} stages={stages} labels={{ ours: currentBranch(store) ?? 'ours', theirs }} onCancel={leave} cancelLabel={operation ? 'Abort' : 'Back'} onSave={pendingSave} onTakeSide={(side) => takeSide(side)} />
+    body = <MergeTool key={current} suggestion={suggestion} onSuggest={aiConfigured ? () => void suggest() : undefined} suggesting={suggesting} path={current} stages={stages} labels={{ ours: currentBranch(store) ?? 'ours', theirs }} onCancel={leave} cancelLabel={operation ? 'Abort' : 'Back'} onSave={pendingSave} onTakeSide={(side) => takeSide(side)} />
   }
 
   return (

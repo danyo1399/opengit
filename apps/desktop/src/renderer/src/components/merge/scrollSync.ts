@@ -10,9 +10,9 @@ import type { LineRange } from './sideRanges'
 /** Matching lines in the output and one side's file, in order. */
 export type Anchors = ReadonlyArray<readonly [output: number, side: number]>
 
-export function anchorsFor(
-  blocks: readonly ConflictBlock[],
-  ranges: readonly LineRange[],
+export function anchorsForSpans(
+  outputSpans: readonly LineRange[],
+  sideRanges: readonly LineRange[],
   outputLength: number,
   sideLength: number,
 ): Anchors {
@@ -21,15 +21,28 @@ export function anchorsFor(
     const [lastOutput, lastSide] = anchors[anchors.length - 1]!
     anchors.push([Math.max(output, lastOutput), Math.max(side, lastSide)])
   }
-  blocks.forEach((block, i) => {
-    const range = ranges[i]
+  outputSpans.forEach((span, i) => {
+    const range = sideRanges[i]
     if (!range) return
-    // The output's markers and both sides of the conflict stand against the side's own section.
-    push(block.start, range.start)
-    push(block.end + 1, range.end)
+    push(span.start, range.start)
+    push(span.end, range.end)
   })
   push(outputLength, sideLength)
   return anchors
+}
+
+export function anchorsFor(
+  blocks: readonly ConflictBlock[],
+  ranges: readonly LineRange[],
+  outputLength: number,
+  sideLength: number,
+): Anchors {
+  return anchorsForSpans(
+    blocks.map((block) => ({ start: block.start, end: block.end + 1 })),
+    ranges,
+    outputLength,
+    sideLength,
+  )
 }
 
 /** Where a (fractional) line of one file falls in the other, given their anchors. */

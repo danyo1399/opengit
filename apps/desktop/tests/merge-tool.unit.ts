@@ -1,0 +1,276 @@
+import { describe, expect, it } from 'vitest'
+import { parseConflicts, type MergeStages } from '@opengit/core'
+import {
+  isBlockMarker,
+  MARK_BASE,
+  MARK_BASE_MARKER,
+  MARK_END,
+  MARK_OURS,
+  MARK_PLAIN,
+  MARK_RESOLVED,
+  MARK_RESOLVED_CURRENT,
+  MARK_SEPARATOR,
+  MARK_START,
+  MARK_STRAY,
+  MARK_THEIRS,
+  markLines,
+} from '../src/renderer/src/components/merge/lineMarks'
+import { initialState, mergeReducer, sameStages } from '../src/renderer/src/components/merge/mergeState'
+import {
+  findMatches,
+  matchesByLine,
+  nearestMatchIndex,
+  offsetForPosition,
+  parseLineTarget,
+} from '../src/renderer/src/components/merge/outputSearch'
+import { locateResolvedRegions } from '../src/renderer/src/components/merge/resolvedRegions'
+
+describe('sameStages', () => {
+  const baseStage: MergeStages = {
+    base: 'base\n',
+    ours: 'ours\n',
+    theirs: 'theirs\n',
+    result: '<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> topic\n',
+    binary: false,
+  }
+
+  it('returns false when previous stages are null', () => {
+    expect(sameStages(null, baseStage)).toBe(false)
+  })
+
+  it('returns true across distinct object instances with identical content', () => {
+    expect(sameStages(baseStage, { ...baseStage })).toBe(true)
+  })
+
+  it('returns false when any stage field differs', () => {
+    expect(sameStages(baseStage, { ...baseStage, base: 'other\n' })).toBe(false)
+    expect(sameStages(baseStage, { ...baseStage, ours: 'other\n' })).toBe(false)
+    expect(sameStages(baseStage, { ...baseStage, theirs: 'other\n' })).toBe(false)
+    expect(sameStages(baseStage, { ...baseStage, result: 'changed\n' })).toBe(false)
+    expect(sameStages(baseStage, { ...baseStage, binary: true })).toBe(false)
+  })
+})
+
+describe('markLines and isBlockMarker', () => {
+  it('marks complete conflict blocks and hides only complete block markers', () => {
+    const lines = [
+      'const top = 0',
+      '<<<<<<< HEAD',
+      'const x = 1',
+      '||||||| base',
+      'const x = 0',
+      '=======',
+      'const x = 2',
+      '>>>>>>> topic',
+      '<<<<<<< leftover',
+      'const bottom = 3',
+    ]
+    const blocks = parseConflicts(lines.join('\n')).conflicts
+    const marks = Array.from(markLines(lines, blocks))
+
+    expect(marks).toEqual([
+      MARK_PLAIN,
+      MARK_START,
+      MARK_OURS,
+      MARK_BASE_MARKER,
+      MARK_BASE,
+      MARK_SEPARATOR,
+      MARK_THEIRS,
+      MARK_END,
+      MARK_STRAY,
+      MARK_PLAIN,
+    ])
+
+    expect(marks.map((mark) => isBlockMarker(mark))).toEqual([
+      false,
+      true,
+      false,
+      true,
+      false,
+      true,
+      false,
+      true,
+      false,
+      false,
+    ])
+  })
+
+  it('marks resolved regions without overwriting unresolved blocks or stray markers', () => {
+    const lines = ['top', 'resolved a', 'resolved b', '<<<<<<< stray', 'resolved c', 'tail']
+    const marks = Array.from(markLines(lines, [], [{ slot: 0, start: 1, end: 3 }, { slot: 1, start: 3, end: 5 }], 0))
+    expect(marks).toEqual([MARK_PLAIN, MARK_RESOLVED_CURRENT, MARK_RESOLVED_CURRENT, MARK_STRAY, MARK_RESOLVED, MARK_PLAIN])
+    expect(marks.map((mark) => isBlockMarker(mark))).toEqual([false, false, false, false, false, false])
+  })
+})
+
+describe('locateResolvedRegions', () => {
+  const twoConflicts = [
+    'line 0',
+    'line 1',
+    '<<<<<<< HEAD',
+    'ours 1',
+    '=======',
+    'theirs 1',
+    '>>>>>>> feature',
+    'middle 1',
+    'middle 2',
+    '<<<<<<< HEAD',
+    'ours 2',
+    '=======',
+    'theirs 2',
+    '>>>>>>> feature',
+    'end',
+    '',
+  ].join('\n')
+
+  it('returns empty when no conflicts are resolved yet', () => {
+    const original = parseConflicts(twoConflicts)
+    expect(locateResolvedRegions(original, twoConflicts, original.conflicts, [0, 1])).toEqual([])
+  })
+
+  it('locates a single resolved conflict while keeping the remaining conflict anchored', () => {
+    const original = parseConflicts(twoConflicts)
+    const state = mergeReducer(initialState(twoConflicts), { type: 'resolve', block: 0, choice: 'both' })
+    const regions = locateResolvedRegions(original, state.history[state.index]!.text, state.blocks, state.blockSlots)
+    expect(regions).toEqual([{ slot: 0, start: 2, end: 4 }])
+  })
+
+  it('locates empty (base/removed) resolutions with start === end', () => {
+    const original = parseConflicts(twoConflicts)
+    const state = mergeReducer(initialState(twoConflicts), { type: 'resolve', block: 0, choice: 'base' })
+    const regions = locateResolvedRegions(original, state.history[state.index]!.text, state.blocks, state.blockSlots)
+    expect(regions).toEqual([{ slot: 0, start: 2, end: 2 }])
+  })
+
+  it('locates all resolved regions after AI blended resolution and ignores trailing newline', () => {
+    const original = parseConflicts(twoConflicts)
+    const aiText = [
+      'line 0',
+      'line 1',
+      'blended 1a',
+      'blended 1b',
+      'middle 1',
+      'middle 2',
+      'theirs 2',
+      'end',
+      '',
+    ].join('\n')
+    expect(locateResolvedRegions(original, aiText, [], [])).toEqual([
+      { slot: 0, start: 2, end: 4 },
+      { slot: 1, start: 6, end: 7 },
+    ])
+  })
+
+  it('handles edits to unrelated context lines and clearing the entire file', () => {
+    const original = parseConflicts(twoConflicts)
+    const withExtraHeader = ['extra header', 'line 0', 'line 1', 'ours 1', 'middle 1', 'middle 2', 'theirs 2', 'end', ''].join('\n')
+    expect(locateResolvedRegions(original, withExtraHeader, [], [])).toEqual([
+      { slot: 0, start: 3, end: 4 },
+      { slot: 1, start: 6, end: 7 },
+    ])
+    expect(locateResolvedRegions(original, '', [], [])).toEqual([
+      { slot: 0, start: 0, end: 0 },
+      { slot: 1, start: 0, end: 0 },
+    ])
+  })
+})
+
+describe('mergeReducer review navigation and AI proposals', () => {
+  const twoConflicts = [
+    'top',
+    '<<<<<<< HEAD',
+    'a1',
+    '=======',
+    'b1',
+    '>>>>>>> topic',
+    'mid',
+    '<<<<<<< HEAD',
+    'a2',
+    '=======',
+    'b2',
+    '>>>>>>> topic',
+    'bot',
+    '',
+  ].join('\n')
+
+  it('records resolution origins, allows stepping through resolved conflicts, and supports undoable AI proposals', () => {
+    let state = initialState(twoConflicts)
+    state = mergeReducer(state, { type: 'resolve', block: 0, choice: 'ours' })
+    expect(state.history[state.index]!.origins).toEqual(['ours', null])
+
+    const proposedText = ['top', 'ai 1', 'mid', 'ai 2', 'bot', ''].join('\n')
+    state = mergeReducer(state, { type: 'propose', text: proposedText })
+    expect(state.history[state.index]!.resolved).toEqual([true, true])
+    expect(state.history[state.index]!.origins).toEqual(['ai', 'ai'])
+    expect(state.current).toBe(0)
+
+    state = mergeReducer(state, { type: 'step', delta: 1 })
+    expect(state.current).toBe(1)
+    state = mergeReducer(state, { type: 'step', delta: 1 })
+    expect(state.current).toBe(0)
+    state = mergeReducer(state, { type: 'show', slot: 1 })
+    expect(state.current).toBe(1)
+
+    state = mergeReducer(state, { type: 'undo' })
+    expect(state.history[state.index]!.resolved).toEqual([true, false])
+    expect(state.history[state.index]!.origins).toEqual(['ours', null])
+
+    state = mergeReducer(state, { type: 'redo' })
+    expect(state.history[state.index]!.origins).toEqual(['ai', 'ai'])
+  })
+})
+
+describe('outputSearch', () => {
+  it('finds matches across lines, honors case/whole-word options, and skips hidden block markers', () => {
+    const lines = [
+      'const value = Value + valueOne',
+      '<<<<<<< main',
+      'const mainVal = 1',
+      '=======',
+      'const mainVal = 2',
+      '>>>>>>> feature',
+      '<<<<<<< strayMain',
+    ]
+    const blocks = parseConflicts(lines.join('\n')).conflicts
+    const marks = markLines(lines, blocks)
+
+    const allValue = findMatches(lines, 'value', {}, marks)
+    expect(allValue.map((m) => [m.line, m.start, m.end, m.offset])).toEqual([
+      [0, 6, 11, 6],
+      [0, 14, 19, 14],
+      [0, 22, 27, 22],
+    ])
+
+    const sensitiveWhole = findMatches(lines, 'Value', { caseSensitive: true, wholeWord: true }, marks)
+    expect(sensitiveWhole.map((m) => [m.line, m.start])).toEqual([[0, 14]])
+
+    // Hidden block markers (`<<<<<<< main`) are skipped, while visible stray markers (`<<<<<<< strayMain`) are searched.
+    const mainMatches = findMatches(lines, 'main', {}, marks)
+    expect(mainMatches.map((m) => m.line)).toEqual([2, 4, 6])
+
+    const grouped = matchesByLine(allValue, 1)
+    expect(grouped.get(0)).toEqual([
+      { start: 6, end: 11, active: false },
+      { start: 14, end: 19, active: true },
+      { start: 22, end: 27, active: false },
+    ])
+
+    expect(nearestMatchIndex(allValue, 0)).toBe(0)
+    expect(nearestMatchIndex(allValue, 10)).toBe(1)
+    expect(nearestMatchIndex(allValue, 999)).toBe(0)
+    expect(nearestMatchIndex([], 0)).toBe(-1)
+  })
+
+  it('parses line and column targets and converts them to text offsets', () => {
+    expect(parseLineTarget('42', 100)).toEqual({ line: 41, column: 0 })
+    expect(parseLineTarget(':10:5', 100)).toEqual({ line: 9, column: 4 })
+    expect(parseLineTarget('999', 12)).toEqual({ line: 11, column: 0 })
+    expect(parseLineTarget('0', 10)).toBeNull()
+    expect(parseLineTarget('abc', 10)).toBeNull()
+
+    const lines = ['first', 'second line', 'third']
+    expect(offsetForPosition(lines, 0, 0)).toBe(0)
+    expect(offsetForPosition(lines, 1, 7)).toBe(13)
+    expect(offsetForPosition(lines, 10, 99)).toBe(23)
+  })
+})

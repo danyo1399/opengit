@@ -268,6 +268,16 @@ describe('merging and rebasing', () => {
     await page.getByTestId('resolve-conflicts').click()
     await page.getByTestId('merge-tool').waitFor()
     await screenshot('merge-tool')
+
+    // Cmd/Ctrl+F inside the merge tool opens Output Find (not repo search), and Escape closes only Find.
+    await page.keyboard.press('ControlOrMeta+f')
+    await page.getByTestId('merge-find-bar').waitFor()
+    await page.getByTestId('merge-find-input').fill('their')
+    await expect.poll(() => page.getByTestId('merge-find-count').innerText()).toBe('1 of 1')
+    await page.keyboard.press('Escape')
+    await expect.poll(() => page.getByTestId('merge-find-bar').count()).toBe(0)
+    expect(await page.getByTestId('merge-tool').count()).toBe(1)
+
     await page.getByTestId('take-theirs').first().click()
     await page.getByTestId('merge-save').click()
 
@@ -279,6 +289,52 @@ describe('merging and rebasing', () => {
     expect(await fixture.read('shared.txt')).toBe('their line\n')
     expect(fixture.git(['log', '--merges', '--format=%s', '-1']).trim()).toBe('Merge the feature branch')
     expect(fixture.git(['rev-list', '--count', 'HEAD']).trim()).toBe('4')
+  })
+
+  test('preserves partial conflict decisions when the window loses and regains focus', async () => {
+    const mid = 'mid 1\nmid 2\nmid 3\nmid 4\nmid 5\nmid 6\nmid 7\nmid 8\n'
+    const fixture = await createFixture(async (f) => {
+      await f.write('shared.txt', `first base\n${mid}second base\n`)
+      f.commit('Base', '2026-11-01T10:00:00Z')
+      await f.git(['checkout', '-q', '-b', 'feature/conflict'])
+      await f.write('shared.txt', `first theirs\n${mid}second theirs\n`)
+      f.commit('Change on the feature branch', '2026-11-02T10:00:00Z')
+      await f.git(['checkout', '-q', 'main'])
+      await f.write('shared.txt', `first ours\n${mid}second ours\n`)
+      f.commit('Change on main', '2026-11-03T10:00:00Z')
+    })
+    const { page } = await open(fixture)
+
+    await startMerge(page)
+    await page.getByTestId('resolve-conflicts').click()
+    await page.getByTestId('merge-tool').waitFor()
+    const counter = page.getByTestId('merge-counter')
+    const output = page.getByTestId('merge-output')
+    await expect.poll(() => counter.innerText()).toBe('0 of 2 conflicts resolved')
+
+    // Resolve the first conflict, leaving the second open.
+    await page.locator('[data-testid="take-ours"][data-conflict="0"]').click()
+    await expect.poll(() => counter.innerText()).toBe('1 of 2 conflicts resolved')
+    const afterFirst = await output.inputValue()
+    expect(afterFirst).toContain('first ours\n')
+
+    // Simulate losing and regaining window focus (which runs `refresh('refs')` and reloads `status`).
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event('blur'))
+      window.dispatchEvent(new Event('focus'))
+    })
+    await page.waitForTimeout(500)
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+    await page.waitForTimeout(500)
+
+    expect(await counter.innerText()).toBe('1 of 2 conflicts resolved')
+    expect(await output.inputValue()).toBe(afterFirst)
+
+    // Finish resolving the second conflict and save.
+    await page.locator('[data-testid="take-theirs"][data-conflict="1"]').click()
+    await expect.poll(() => counter.innerText()).toBe('2 of 2 conflicts resolved')
+    await page.getByTestId('merge-save').click()
+    await waitFor(() => fixture.read('shared.txt'), (text) => text === `first ours\n${mid}second theirs\n`, 'both conflict decisions saved')
   })
 
   test('aborts a conflicting merge and leaves the repository as it was', async () => {
@@ -547,6 +603,12 @@ describe('merging and rebasing', () => {
         const output = page.getByTestId('merge-output')
         // Whole, its last line ending too: a file's content is not trimmed about as a message is.
         await expect.poll(() => output.inputValue()).toBe('our line\ntheir line\n')
+        await expect.poll(() => page.getByTestId('merge-counter').innerText()).toBe('1 of 1 conflicts resolved')
+        const resolvedBadge = page.locator('[data-testid="resolved-region"][data-conflict="0"]')
+        await resolvedBadge.waitFor()
+        expect(await resolvedBadge.innerText()).toContain('AI')
+        expect(await page.locator('.og-merge-row--resolved').count()).toBe(2)
+        expect(await page.getByTestId('merge-tool').getByRole('button', { name: 'Undo' }).isDisabled()).toBe(false)
         // Asked with the file as it stands, its conflict markers and all.
         expect(endpoint.asked[0].prompt).toContain('<<<<<<<')
         expect(endpoint.asked[0].prompt).toContain('our line')

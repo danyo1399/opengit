@@ -4,6 +4,7 @@
  * viewport are drawn, and each unresolved conflict has a tint and an action bar.
  */
 import {
+  Fragment,
   useEffect,
   useImperativeHandle,
   useLayoutEffect,
@@ -16,9 +17,13 @@ import {
   type UIEvent,
 } from 'react'
 import type { ConflictBlock, ConflictChoice } from '@opengit/core'
+import { Check } from 'lucide-react'
 import { cx } from '@renderer/util/cx'
-import type { Caret } from './mergeState'
+import { isBlockMarker } from './lineMarks'
+import type { Caret, ResolutionOrigin } from './mergeState'
 import { useOutputHighlight } from './outputHighlight'
+import type { LineMatch } from './outputSearch'
+import type { ResolvedRegion } from './resolvedRegions'
 import { scrollEcho, type ScrollLineHandle } from './scrollSync'
 import { TokenRow } from './TokenRow'
 import { useLineHeight } from './useLineHeight'
@@ -26,6 +31,18 @@ import { useLineHeight } from './useLineHeight'
 export interface OutputEditorHandle extends ScrollLineHandle {
   /** Scroll so that `line` sits under a couple of lines of context. */
   scrollToLine(line: number, behavior: ScrollBehavior): void
+  /** Scroll the editor so `(line, column)` is clearly visible without stealing focus. */
+  revealPosition(line: number, column: number, behavior?: ScrollBehavior): void
+  /** Focus the textarea, set selection `[start, end]`, and scroll it into view. */
+  focusRange(start: number, end?: number, behavior?: ScrollBehavior): void
+  /** Read the current textarea selection and text. */
+  getSelection(): { start: number; end: number; text: string }
+}
+
+export interface CursorPosition {
+  line: number
+  column: number
+  offset: number
 }
 
 interface OutputEditorProps {
@@ -39,14 +56,19 @@ interface OutputEditorProps {
   current: number
   /** What each line is: plain, part of a conflict, or a leftover marker. */
   marks: Uint8Array
+  resolvedRegions: readonly ResolvedRegion[]
+  origins: readonly (ResolutionOrigin | null)[]
   caret: (Caret & { restore: boolean }) | null
+  labels: { ours: string; theirs: string }
   language: string | null
+  lineMatches?: ReadonlyMap<number, readonly LineMatch[]>
   onChange: (text: string, caret: Caret) => void
   onResolve: (block: number, choice: ConflictChoice) => void
   /** An undo or redo that arrived as a native editing command rather than a key. */
   onHistory: (direction: 'undo' | 'redo') => void
   /** The (fractional) line at the top, each time the editor is scrolled other than by `setScrollLine`. */
   onScrollLine?: (line: number) => void
+  onCursorChange?: (pos: CursorPosition) => void
 }
 
 const OVERSCAN = 12
@@ -56,14 +78,37 @@ const CONTEXT_LINES = 2
 const MARK_CLASS = [
   undefined,
   'og-merge-row--conflict og-merge-row--marker',
-  'og-merge-row--conflict og-merge-row--side',
+  'og-merge-row--conflict og-merge-row--ours',
   'og-merge-row--conflict og-merge-row--marker',
-  'og-merge-row--conflict og-merge-row--side',
+  'og-merge-row--conflict og-merge-row--base',
   'og-merge-row--conflict og-merge-row--marker og-merge-row--sep',
-  'og-merge-row--conflict og-merge-row--side',
+  'og-merge-row--conflict og-merge-row--theirs',
   'og-merge-row--conflict og-merge-row--marker',
   'og-merge-row--stray',
+  'og-merge-row--resolved',
+  'og-merge-row--resolved og-merge-row--resolved-current',
 ]
+
+function originLabel(origin: ResolutionOrigin | null): string | null {
+  switch (origin) {
+    case 'ours':
+      return 'Ours'
+    case 'theirs':
+      return 'Theirs'
+    case 'both':
+      return 'Both'
+    case 'both-reversed':
+      return 'Reverse'
+    case 'base':
+      return 'Base'
+    case 'ai':
+      return 'AI'
+    case 'manual':
+      return 'Edited'
+    default:
+      return null
+  }
+}
 
 /** The indentation the file uses, for the Tab key. */
 function detectIndent(lines: readonly string[]): string {
@@ -86,6 +131,21 @@ function lineAt(lines: readonly string[], offset: number): number {
   return line
 }
 
+/** 1-based line and column for a character offset. */
+function positionAt(lines: readonly string[], offset: number): CursorPosition {
+  let line = 0
+  let seen = 0
+  while (line < lines.length - 1 && seen + lines[line]!.length < offset) {
+    seen += lines[line]!.length + 1
+    line++
+  }
+  return {
+    line: line + 1,
+    column: Math.max(0, offset - seen) + 1,
+    offset,
+  }
+}
+
 export function OutputEditor({
   ref,
   text,
@@ -94,12 +154,17 @@ export function OutputEditor({
   blockSlots,
   current,
   marks,
+  resolvedRegions,
+  origins,
   caret,
+  labels,
   language,
+  lineMatches,
   onChange,
   onResolve,
   onHistory,
   onScrollLine,
+  onCursorChange,
 }: OutputEditorProps) {
   const textarea = useRef<HTMLTextAreaElement>(null)
   const codeLayer = useRef<HTMLDivElement>(null)
@@ -107,9 +172,24 @@ export function OutputEditor({
   /** Scroll offsets just applied to a layer, to tell its own scroll events from outside ones. */
   const applied = useRef(new WeakMap<HTMLElement, { top: number; left: number }>())
   const history = useRef(onHistory)
+  const linesRef = useRef(lines)
+  linesRef.current = lines
+  const cursorCallback = useRef(onCursorChange)
+  cursorCallback.current = onCursorChange
+  const lastCursor = useRef<CursorPosition | null>(null)
   const lineHeight = useLineHeight(textarea)
   const [range, setRange] = useState({ first: 0, last: OVERSCAN * 2 })
   const [echo] = useState(scrollEcho)
+
+  const reportCursor = (offset: number, currentLines: readonly string[] = linesRef.current) => {
+    const cb = cursorCallback.current
+    if (!cb) return
+    const next = positionAt(currentLines, offset)
+    const prev = lastCursor.current
+    if (prev && prev.line === next.line && prev.column === next.column && prev.offset === next.offset) return
+    lastCursor.current = next
+    cb(next)
+  }
 
   const tokens = useOutputHighlight(language, lines, caret?.start ?? text.length)
   const indent = useMemo(() => detectIndent(lines), [lines])
@@ -186,7 +266,30 @@ export function OutputEditor({
       el.scrollTop = top + lineHeight - el.clientHeight + lineHeight * CONTEXT_LINES
     }
     follow(el)
+    reportCursor(caret.start, lines)
   }, [lines])
+
+  const reveal = (line: number, column: number, behavior: ScrollBehavior = 'auto') => {
+    const el = textarea.current
+    if (!el) return
+    const y = line * lineHeight
+    let top = el.scrollTop
+    if (y < el.scrollTop + lineHeight || y + lineHeight * 2 > el.scrollTop + el.clientHeight) {
+      top = Math.max(0, y - el.clientHeight / 3)
+    }
+    let left = el.scrollLeft
+    if (column === 0) {
+      left = 0
+    } else {
+      const fontSize = parseFloat(getComputedStyle(el).fontSize) || 12
+      const charWidth = fontSize * 0.6
+      const x = column * charWidth
+      if (x < el.scrollLeft + 24 || x + 48 > el.scrollLeft + el.clientWidth) {
+        left = Math.max(0, x - el.clientWidth / 3)
+      }
+    }
+    el.scrollTo({ top, left, behavior })
+  }
 
   useImperativeHandle(
     ref,
@@ -197,13 +300,40 @@ export function OutputEditor({
       setScrollLine(line) {
         if (textarea.current) echo.follow(textarea.current, line * lineHeight)
       },
+      revealPosition(line, column, behavior = 'auto') {
+        reveal(line, column, behavior)
+      },
+      focusRange(start, end = start, behavior = 'auto') {
+        const el = textarea.current
+        if (!el) return
+        el.focus({ preventScroll: true })
+        el.setSelectionRange(start, end)
+        const pos = positionAt(linesRef.current, start)
+        reveal(pos.line - 1, pos.column - 1, behavior)
+        reportCursor(start)
+      },
+      getSelection() {
+        const el = textarea.current
+        if (!el) return { start: 0, end: 0, text: '' }
+        return {
+          start: el.selectionStart,
+          end: el.selectionEnd,
+          text: el.value.slice(el.selectionStart, el.selectionEnd),
+        }
+      },
     }),
     [lineHeight],
   )
 
   const onChangeValue = (event: ChangeEvent<HTMLTextAreaElement>) => {
     const el = event.currentTarget
+    const nextLines = el.value.split('\n')
     onChange(el.value, { start: el.selectionStart, end: el.selectionEnd })
+    reportCursor(el.selectionStart, nextLines)
+  }
+
+  const syncCursor = (event: { currentTarget: HTMLTextAreaElement }) => {
+    reportCursor(event.currentTarget.selectionStart)
   }
 
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -216,7 +346,18 @@ export function OutputEditor({
   const rows = []
   const last = Math.min(range.last, lines.length)
   for (let i = range.first; i < last; i++) {
-    rows.push(<TokenRow key={i} line={lines[i]!} tokens={tokens[i]} number={i + 1} className={MARK_CLASS[marks[i]!]} />)
+    const mark = marks[i]!
+    const hidden = isBlockMarker(mark)
+    rows.push(
+      <TokenRow
+        key={i}
+        line={hidden ? '' : lines[i]!}
+        tokens={hidden ? undefined : tokens[i]}
+        number={hidden ? undefined : i + 1}
+        matches={hidden ? undefined : lineMatches?.get(i)}
+        className={MARK_CLASS[mark]}
+      />,
+    )
   }
   // The layers stand in for the whole file, with a line to spare so the editor can always scroll as far as
   // they do; only the rows near the viewport are drawn, below the body's padding.
@@ -240,6 +381,9 @@ export function OutputEditor({
         autoCorrect="off"
         aria-label="Merge output"
         onChange={onChangeValue}
+        onSelect={syncCursor}
+        onClick={syncCursor}
+        onKeyUp={syncCursor}
         onScroll={onScroll}
         onKeyDown={onKeyDown}
       />
@@ -248,65 +392,125 @@ export function OutputEditor({
           {blocks.map((block, i) => {
             const slot = blockSlots[i]!
             const act = (choice: ConflictChoice) => () => onResolve(i, choice)
+            const baseLine = block.base !== null ? block.start + 1 + block.ours.length : null
+            const sepLine = block.start + 1 + block.ours.length + (block.base !== null ? 1 + block.base.length : 0)
             return (
-              <div
-                key={slot}
-                role="group"
-                aria-label={`Conflict ${slot + 1}`}
-                className={cx('og-merge-editor__bar', slot === current && 'og-merge-editor__bar--current')}
-                style={{ top: block.start * lineHeight }}
-              >
-                <span className="og-merge-editor__bar-number">{slot + 1}</span>
-                <button
-                  type="button"
-                  className="og-merge-action og-merge-action--ours"
-                  data-testid="take-ours"
-                  data-conflict={slot}
-                  onClick={act('ours')}
+              <Fragment key={slot}>
+                <div
+                  role="group"
+                  aria-label={`Conflict ${slot + 1}`}
+                  className={cx('og-merge-editor__bar', slot === current && 'og-merge-editor__bar--current')}
+                  style={{ top: block.start * lineHeight }}
                 >
-                  Take ours
-                </button>
-                <button
-                  type="button"
-                  className="og-merge-action og-merge-action--theirs"
-                  data-testid="take-theirs"
-                  data-conflict={slot}
-                  onClick={act('theirs')}
-                >
-                  Take theirs
-                </button>
-                <button
-                  type="button"
-                  className="og-merge-action"
-                  data-testid="take-both"
-                  data-conflict={slot}
-                  data-tip="Ours, then theirs"
-                  onClick={act('both')}
-                >
-                  Take both
-                </button>
-                <button
-                  type="button"
-                  className="og-merge-action"
-                  data-testid="take-reverse"
-                  data-conflict={slot}
-                  data-tip="Theirs, then ours"
-                  onClick={act('both-reversed')}
-                >
-                  Take reverse
-                </button>
-                {block.base && (
+                  <span className="og-merge-editor__bar-number">{slot + 1}</span>
+                  <button
+                    type="button"
+                    className="og-merge-action og-merge-action--ours"
+                    data-testid="take-ours"
+                    data-conflict={slot}
+                    onClick={act('ours')}
+                  >
+                    Take ours
+                  </button>
+                  <button
+                    type="button"
+                    className="og-merge-action og-merge-action--theirs"
+                    data-testid="take-theirs"
+                    data-conflict={slot}
+                    onClick={act('theirs')}
+                  >
+                    Take theirs
+                  </button>
                   <button
                     type="button"
                     className="og-merge-action"
-                    data-testid="take-base"
+                    data-testid="take-both"
                     data-conflict={slot}
-                    data-tip="The version both sides started from"
-                    onClick={act('base')}
+                    data-tip="Ours, then theirs"
+                    onClick={act('both')}
                   >
-                    Take base
+                    Take both
                   </button>
+                  <button
+                    type="button"
+                    className="og-merge-action"
+                    data-testid="take-reverse"
+                    data-conflict={slot}
+                    data-tip="Theirs, then ours"
+                    onClick={act('both-reversed')}
+                  >
+                    Take reverse
+                  </button>
+                  {block.base && (
+                    <button
+                      type="button"
+                      className="og-merge-action"
+                      data-testid="take-base"
+                      data-conflict={slot}
+                      data-tip="The version both sides started from"
+                      onClick={act('base')}
+                    >
+                      Take base
+                    </button>
+                  )}
+                  <span className="og-merge-editor__bar-side" aria-hidden="true">
+                    <i className="og-merge__dot og-merge__dot--ours" />
+                    <span className="og-merge-editor__divider-label">Ours</span>
+                    <span className="og-merge-editor__divider-branch">{labels.ours}</span>
+                  </span>
+                </div>
+                {baseLine !== null && (
+                  <div
+                    className="og-merge-editor__divider og-merge-editor__divider--base"
+                    aria-hidden="true"
+                    style={{ top: baseLine * lineHeight }}
+                  >
+                    <span className="og-merge-editor__divider-label">Base</span>
+                    <span className="og-merge-editor__divider-rule" />
+                  </div>
                 )}
+                <div
+                  className="og-merge-editor__divider og-merge-editor__divider--theirs"
+                  aria-hidden="true"
+                  style={{ top: sepLine * lineHeight }}
+                >
+                  <i className="og-merge__dot og-merge__dot--theirs" />
+                  <span className="og-merge-editor__divider-label">Theirs</span>
+                  <span className="og-merge-editor__divider-branch">{labels.theirs}</span>
+                  <span className="og-merge-editor__divider-rule" />
+                </div>
+                <div
+                  className="og-merge-editor__divider og-merge-editor__divider--end"
+                  aria-hidden="true"
+                  style={{ top: block.end * lineHeight }}
+                >
+                  <span className="og-merge-editor__divider-rule" />
+                </div>
+              </Fragment>
+            )
+          })}
+          {resolvedRegions.map((region) => {
+            const empty = region.start === region.end
+            const sourceLabel = originLabel(origins[region.slot] ?? null)
+            const detail = [sourceLabel, empty ? 'Removed' : null].filter(Boolean).join(' · ')
+            return (
+              <div
+                key={`resolved-${region.slot}`}
+                className={cx(
+                  'og-merge-editor__resolved',
+                  region.slot === current && 'og-merge-editor__resolved--current',
+                  empty && 'og-merge-editor__resolved--empty',
+                )}
+                data-testid="resolved-region"
+                data-conflict={region.slot}
+                aria-hidden="true"
+                style={{ top: region.start * lineHeight }}
+              >
+                <span className="og-merge-editor__resolved-badge">
+                  <Check aria-hidden />
+                  <span>Conflict {region.slot + 1}</span>
+                  {detail && <span className="og-merge-editor__resolved-origin">{detail}</span>}
+                </span>
               </div>
             )
           })}

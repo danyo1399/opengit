@@ -67,6 +67,16 @@ test('merge tool gallery', async () => {
     await page.getByText('Current: main').first().waitFor()
     await page.getByText('Incoming: feature/merge-tool').first().waitFor()
     expect(await save.isDisabled()).toBe(true)
+
+    // Raw git markers stay out of the visible code layer; styled dividers take their place.
+    const visibleCode = await page.locator('.og-merge-editor__code').innerText()
+    expect(visibleCode).not.toContain('<<<<<<<')
+    expect(visibleCode).not.toContain('|||||||')
+    expect(visibleCode).not.toContain('=======')
+    expect(visibleCode).not.toContain('>>>>>>>')
+    await countIs(page.locator('.og-merge-editor__divider--theirs'), 3)
+    await countIs(page.locator('.og-merge-editor__divider--end'), 3)
+    await countIs(page.locator('.og-merge-editor__divider--base'), 1)
     console.log(await app.screenshot('merge-gallery'))
 
     await page.evaluate(() => {
@@ -83,7 +93,13 @@ test('merge tool gallery', async () => {
     await bar(page, 'take-ours', 0).click()
     await textIs(page.getByTestId('merge-counter'), '1 of 3 conflicts resolved')
     await valueIs(output, original.replace(FIRST_BLOCK, TAKEN_OURS))
-    expect(await page.locator('[data-testid="merge-chip"][data-conflict="0"]').isDisabled()).toBe(true)
+    const chip0 = page.locator('[data-testid="merge-chip"][data-conflict="0"]')
+    expect(await chip0.isDisabled()).toBe(false)
+    expect(await chip0.getAttribute('class')).toContain('og-merge-chip--resolved')
+    await countIs(page.locator('[data-testid="resolved-region"][data-conflict="0"]'), 1)
+    expect(await page.locator('[data-testid="resolved-region"][data-conflict="0"]').innerText()).toContain('Conflict 1')
+    expect(await page.locator('[data-testid="resolved-region"][data-conflict="0"]').innerText()).toContain('Ours')
+    await countIs(page.locator('.og-merge-row--resolved'), 2)
     await countIs(page.getByTestId('take-ours'), 2)
 
     await bar(page, 'take-theirs', 1).click()
@@ -95,8 +111,22 @@ test('merge tool gallery', async () => {
       original.replace(FIRST_BLOCK, TAKEN_OURS).replace(SECOND_BLOCK, TAKEN_THEIRS).replace(THIRD_BLOCK, TAKEN_BOTH),
     )
     expect(await page.getByTestId('take-ours').count()).toBe(0)
+    expect(await page.locator('.og-merge-editor__divider').count()).toBe(0)
+    await countIs(page.getByTestId('resolved-region'), 3)
+    expect(await page.locator('[data-testid="resolved-region"][data-conflict="1"]').innerText()).toContain('Theirs')
+    expect(await page.locator('[data-testid="resolved-region"][data-conflict="2"]').innerText()).toContain('Both')
     expect(await save.isDisabled()).toBe(false)
     console.log(await app.screenshot('merge-gallery-resolved'))
+
+    // Clicking a resolved chip jumps to and highlights that region and its side-pane context.
+    await chip0.click()
+    expect(await chip0.getAttribute('aria-current')).toBe('true')
+    await countIs(page.locator('.og-merge-row--resolved-current'), 2)
+    expect(await page.locator('[data-testid="merge-ours-pane"] .og-merge-row--active').count()).toBeGreaterThan(0)
+    expect(await page.locator('[data-testid="merge-theirs-pane"] .og-merge-row--active').count()).toBeGreaterThan(0)
+
+    await page.getByRole('button', { name: 'Next conflict' }).click()
+    expect(await page.locator('[data-testid="merge-chip"][data-conflict="1"]').getAttribute('aria-current')).toBe('true')
 
     // Only lines near the viewport are drawn.
     expect(await page.locator('.og-merge-editor__code .og-merge-row').count()).toBeLessThan(80)
@@ -177,6 +207,9 @@ test('merge tool refuses to save leftover conflict markers', async () => {
     await page.keyboard.press('Backspace')
     await textIs(counter, '1 of 3 conflicts resolved')
     await warning.first().waitFor()
+    await countIs(page.locator('.og-merge-row--stray'), 2)
+    expect(await page.locator('.og-merge-row--stray .og-merge-row__text').nth(0).innerText()).toContain('||||||| merged common ancestors')
+    expect(await page.locator('.og-merge-row--stray .og-merge-row__text').nth(1).innerText()).toContain('>>>>>>> feature/merge-tool')
     expect(await save.isDisabled()).toBe(true)
     console.log(await app.screenshot('merge-gallery-leftover'))
 
@@ -272,5 +305,72 @@ test('merge tool picks a side for binary files', async () => {
     await countIs(page.locator('.og-merge__image img'), 3)
     await countIs(page.getByTestId('use-base'), 1)
     console.log(await app.screenshot('merge-gallery-image'))
+  })
+})
+
+test('merge tool finds text and jumps to lines in output', async () => {
+  await openGallery(async (_app, page) => {
+    const output = page.getByTestId('merge-output')
+    const findBar = page.getByTestId('merge-find-bar')
+    const findInput = page.getByTestId('merge-find-input')
+    const findCount = page.getByTestId('merge-find-count')
+
+    await page.keyboard.press('ControlOrMeta+f')
+    await findBar.waitFor()
+    await expect.poll(() => findInput.evaluate((el) => document.activeElement === el)).toBe(true)
+
+    // Hidden block markers (`<<<<<<< main`) are not searched.
+    await findInput.fill('main')
+    await textIs(findCount, 'No matches')
+
+    await findInput.fill('conflicts')
+    await textIs(findCount, '1 of 10')
+    await countIs(page.locator('.og-merge-match--current'), 1)
+
+    await page.getByTestId('merge-find-word').click()
+    await textIs(findCount, '1 of 8')
+    await page.getByTestId('merge-find-word').click()
+    await textIs(findCount, '1 of 10')
+
+    await page.getByTestId('merge-find-case').click()
+    await findInput.fill('Conflicts')
+    await textIs(findCount, '1 of 2')
+    await page.getByTestId('merge-find-case').click()
+
+    await findInput.fill('conflicts')
+    await textIs(findCount, '1 of 10')
+    await findInput.press('Enter')
+    await textIs(findCount, '2 of 10')
+    await findInput.press('Shift+Enter')
+    await textIs(findCount, '1 of 10')
+    await page.getByTestId('merge-find-next').click()
+    await textIs(findCount, '2 of 10')
+
+    // Escape closes Find and selects the active match in the Output editor.
+    await findInput.press('Escape')
+    await countIs(findBar, 0)
+    await expect.poll(() => output.evaluate((el: HTMLTextAreaElement) => document.activeElement === el)).toBe(true)
+    const selected = await output.evaluate((el: HTMLTextAreaElement) => el.value.slice(el.selectionStart, el.selectionEnd))
+    expect(selected.toLowerCase()).toBe('conflicts')
+
+    // Finding a distant symbol in a 1500+ line file scrolls the Output pane to reveal it.
+    await page.getByRole('button', { name: 'long', exact: true }).click()
+    await waitFor(async () => (await output.inputValue()).split('\n').length, (length) => length > 1500, 'the long fixture')
+    await page.keyboard.press('ControlOrMeta+f')
+    await findBar.waitFor()
+    await findInput.fill('resolveFile')
+    await textIs(findCount, '1 of 1')
+    await waitFor(() => output.evaluate((el: HTMLTextAreaElement) => el.scrollTop), (top) => top > 2000, 'scroll to distant match')
+    await findInput.press('Escape')
+
+    // Go to line jumps back near line 10 and updates the cursor position indicator.
+    await page.getByTestId('merge-goto-line').click()
+    const gotoInput = page.getByTestId('merge-goto-input')
+    await gotoInput.waitFor()
+    await gotoInput.fill('10')
+    await gotoInput.press('Enter')
+    await countIs(page.getByTestId('merge-goto-bar'), 0)
+    await waitFor(() => output.evaluate((el: HTMLTextAreaElement) => el.scrollTop), (top) => top < 400, 'scroll back to line 10')
+    await textIs(page.getByTestId('merge-goto-line'), 'Ln 10, Col 1')
   })
 })

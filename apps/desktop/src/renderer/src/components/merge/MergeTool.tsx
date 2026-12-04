@@ -5,21 +5,34 @@
  */
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState, type KeyboardEvent } from 'react'
 import { parseConflicts } from '@opengit/core'
-import { Check, ChevronDown, ChevronUp, GitMerge, Redo2, Save, Sparkles, TriangleAlert, Undo2 } from 'lucide-react'
+import { CaseSensitive, Check, ChevronDown, ChevronUp, GitMerge, Redo2, Save, Search, Sparkles, TriangleAlert, Undo2, WholeWord, X } from 'lucide-react'
 import { languageForPath } from '@renderer/components/diff/highlight'
+import { useUi } from '@renderer/state/uiStore'
 import { Button, IconButton } from '@renderer/ui/Button'
 import { Spinner } from '@renderer/ui/Misc'
 import { cx } from '@renderer/util/cx'
 import { BinaryMerge } from './BinaryMerge'
 import { SidePane, type CodePaneHandle } from './CodePane'
-import { initialState, mergeReducer } from './mergeState'
+import { initialState, mergeReducer, type ResolutionOrigin } from './mergeState'
 import type { MergeToolProps } from './mergeTypes'
 import { useHighlight } from './outputHighlight'
 import { countStray, markLines } from './lineMarks'
-import { OutputEditor, type OutputEditorHandle } from './OutputEditor'
-import { anchorsFor, mapLine } from './scrollSync'
-import { locateSections } from './sideRanges'
+import { OutputEditor, type CursorPosition, type OutputEditorHandle } from './OutputEditor'
+import { findMatches, matchesByLine, nearestMatchIndex, offsetForPosition, parseLineTarget } from './outputSearch'
+import { locateResolvedRegions } from './resolvedRegions'
+import { anchorsForSpans, mapLine } from './scrollSync'
+import { locateSections, type LineRange } from './sideRanges'
 import './MergeTool.css'
+
+const ORIGIN_TIP: Record<ResolutionOrigin, string> = {
+  ours: 'ours',
+  theirs: 'theirs',
+  both: 'both',
+  'both-reversed': 'reverse',
+  base: 'base',
+  ai: 'AI',
+  manual: 'edited',
+}
 
 const NO_LINES: string[] = []
 /** The editor works in line feeds; the file's own ending goes back on save. */
@@ -46,21 +59,28 @@ export function MergeTool({ path, stages, labels, images, onCancel, cancelLabel 
   useEffect(() => {
     if (!suggestion || proposed.current === suggestion.nonce) return
     proposed.current = suggestion.nonce
-    dispatch({ type: 'reset', text: suggestion.text })
+    dispatch({ type: 'propose', text: toEditor(suggestion.text) })
+    setTrip((n) => n + 1)
   }, [suggestion])
 
   const snapshot = state.history[state.index]!
   const text = snapshot.text
   const lines = useMemo(() => text.split('\n'), [text])
   const language = useMemo(() => languageForPath(path), [path])
+  const originalParse = useMemo(() => parseConflicts(source), [source])
   const eol = useMemo(() => parseConflicts(stages.result).eol, [stages.result])
   const total = snapshot.resolved.length
   const resolved = snapshot.resolved.filter(Boolean).length
   const currentBlock = state.blockSlots.indexOf(state.current)
+  const resolvedRegions = useMemo(
+    () => locateResolvedRegions(originalParse, text, state.blocks, state.blockSlots),
+    [originalParse, text, state.blocks, state.blockSlots],
+  )
+  const resolvedBySlot = useMemo(() => new Map(resolvedRegions.map((region) => [region.slot, region])), [resolvedRegions])
   // Each line's tint, and the markers outside complete blocks that would be saved as ordinary text.
   const { marks, stray } = useMemo(
-    () => ({ marks: markLines(lines, state.blocks), stray: countStray(lines, state.blocks) }),
-    [lines, state.blocks],
+    () => ({ marks: markLines(lines, state.blocks, resolvedRegions, state.current), stray: countStray(lines, state.blocks) }),
+    [lines, state.blocks, resolvedRegions, state.current],
   )
 
   const oursLines = useMemo(() => toLines(stages.ours), [stages.ours])
@@ -75,8 +95,18 @@ export function MergeTool({ path, stages, labels, images, onCancel, cancelLabel 
     () => (theirsLines ? locateSections(theirsLines, lines, state.blocks, (block) => block.theirs) : []),
     [theirsLines, lines, state.blocks],
   )
-  const oursActive = (currentBlock >= 0 ? oursRanges[currentBlock] : null) ?? null
-  const theirsActive = (currentBlock >= 0 ? theirsRanges[currentBlock] : null) ?? null
+  const oursOriginalRanges = useMemo(
+    () => (oursLines ? locateSections(oursLines, originalParse.lines, originalParse.conflicts, (block) => block.ours) : []),
+    [oursLines, originalParse],
+  )
+  const theirsOriginalRanges = useMemo(
+    () => (theirsLines ? locateSections(theirsLines, originalParse.lines, originalParse.conflicts, (block) => block.theirs) : []),
+    [theirsLines, originalParse],
+  )
+  const oursActive =
+    (currentBlock >= 0 ? oursRanges[currentBlock] : state.current >= 0 ? oursOriginalRanges[state.current] : null) ?? null
+  const theirsActive =
+    (currentBlock >= 0 ? theirsRanges[currentBlock] : state.current >= 0 ? theirsOriginalRanges[state.current] : null) ?? null
   // Clicking a side's line adds it below the conflict being looked at.
   const pick = currentBlock < 0 ? null : (line: string) => dispatch({ type: 'insert', block: currentBlock, line })
 
@@ -88,18 +118,49 @@ export function MergeTool({ path, stages, labels, images, onCancel, cancelLabel 
   // Only the output is scrolled there; the sides follow it.
   useEffect(() => {
     const behavior = trip === 0 ? 'auto' : 'smooth'
-    if (currentBlock >= 0) output.current?.scrollToLine(state.blocks[currentBlock]!.start, behavior)
+    if (currentBlock >= 0) {
+      output.current?.scrollToLine(state.blocks[currentBlock]!.start, behavior)
+    } else {
+      const region = resolvedBySlot.get(state.current)
+      if (region) output.current?.scrollToLine(region.start, behavior)
+    }
   }, [trip])
 
   // Scrolling any pane scrolls the other two to the matching lines.
-  const oursAnchors = useMemo(
-    () => (oursLines ? anchorsFor(state.blocks, oursRanges, lines.length, oursLines.length) : null),
-    [state.blocks, oursRanges, lines.length, oursLines],
-  )
-  const theirsAnchors = useMemo(
-    () => (theirsLines ? anchorsFor(state.blocks, theirsRanges, lines.length, theirsLines.length) : null),
-    [state.blocks, theirsRanges, lines.length, theirsLines],
-  )
+  const allSpans = useMemo(() => {
+    const entries: Array<{ slot: number; start: number; end: number; liveIndex?: number }> = []
+    state.blocks.forEach((block, i) => {
+      entries.push({ slot: state.blockSlots[i]!, start: block.start, end: block.end + 1, liveIndex: i })
+    })
+    for (const region of resolvedRegions) {
+      entries.push({ slot: region.slot, start: region.start, end: region.end })
+    }
+    return entries.sort((a, b) => a.start - b.start)
+  }, [state.blocks, state.blockSlots, resolvedRegions])
+  const oursAnchors = useMemo(() => {
+    if (!oursLines) return null
+    const spans: LineRange[] = []
+    const side: LineRange[] = []
+    for (const entry of allSpans) {
+      const range = entry.liveIndex !== undefined ? oursRanges[entry.liveIndex] : oursOriginalRanges[entry.slot]
+      if (!range) continue
+      spans.push({ start: entry.start, end: entry.end })
+      side.push(range)
+    }
+    return anchorsForSpans(spans, side, lines.length, oursLines.length)
+  }, [allSpans, oursLines, oursRanges, oursOriginalRanges, lines.length])
+  const theirsAnchors = useMemo(() => {
+    if (!theirsLines) return null
+    const spans: LineRange[] = []
+    const side: LineRange[] = []
+    for (const entry of allSpans) {
+      const range = entry.liveIndex !== undefined ? theirsRanges[entry.liveIndex] : theirsOriginalRanges[entry.slot]
+      if (!range) continue
+      spans.push({ start: entry.start, end: entry.end })
+      side.push(range)
+    }
+    return anchorsForSpans(spans, side, lines.length, theirsLines.length)
+  }, [allSpans, theirsLines, theirsRanges, theirsOriginalRanges, lines.length])
   const syncFrom = (source: 'output' | 'ours' | 'theirs', line: number) => {
     const at =
       source === 'output'
@@ -132,6 +193,8 @@ export function MergeTool({ path, stages, labels, images, onCancel, cancelLabel 
   // The shortcut is kept from the rest of the app, whose undo would act on the repository.
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     if (event.nativeEvent.isComposing) return
+    // Let native undo/redo work inside the Find and Go-to-line inputs.
+    if (event.target instanceof HTMLInputElement) return
     const key = event.key.toLowerCase()
     const undoKey = (event.metaKey || event.ctrlKey) && key === 'z'
     const redoKey = (undoKey && event.shiftKey) || (event.ctrlKey && !event.metaKey && key === 'y')
@@ -152,8 +215,161 @@ export function MergeTool({ path, stages, labels, images, onCancel, cancelLabel 
   const name = slash >= 0 ? path.slice(slash + 1) : path
   const binary = stages.binary
 
+  // Output navigation: Find bar and Go-to-line bar.
+  const mergeRootRef = useRef<HTMLDivElement>(null)
+  const findInputRef = useRef<HTMLInputElement>(null)
+  const gotoInputRef = useRef<HTMLInputElement>(null)
+  const [findOpen, setFindOpen] = useState(false)
+  const [query, setQuery] = useState('')
+  const [caseSensitive, setCaseSensitive] = useState(false)
+  const [wholeWord, setWholeWord] = useState(false)
+  const [activeMatch, setActiveMatch] = useState(-1)
+  const [gotoOpen, setGotoOpen] = useState(false)
+  const [gotoInput, setGotoInput] = useState('')
+  const [gotoError, setGotoError] = useState(false)
+  const [cursor, setCursor] = useState<CursorPosition>({ line: 1, column: 1, offset: 0 })
+
+  const matches = useMemo(
+    () => (findOpen && query ? findMatches(lines, query, { caseSensitive, wholeWord }, marks) : []),
+    [findOpen, lines, query, caseSensitive, wholeWord, marks],
+  )
+  const lineMatches = useMemo(() => matchesByLine(matches, activeMatch), [matches, activeMatch])
+
+  const searchKey = `${findOpen ? 1 : 0}\0${query}\0${caseSensitive ? 1 : 0}\0${wholeWord ? 1 : 0}`
+  const prevSearchKey = useRef(searchKey)
+  useEffect(() => {
+    const keyChanged = prevSearchKey.current !== searchKey
+    prevSearchKey.current = searchKey
+    if (!findOpen) return
+    if (keyChanged) {
+      const next = nearestMatchIndex(matches, cursor.offset)
+      setActiveMatch(next)
+      if (next >= 0) {
+        const target = matches[next]!
+        output.current?.revealPosition(target.line, target.start, 'auto')
+      }
+      return
+    }
+    setActiveMatch((prev) => {
+      if (matches.length === 0) return -1
+      if (prev < 0) return 0
+      return Math.min(prev, matches.length - 1)
+    })
+  }, [searchKey, findOpen, matches, cursor.offset])
+
+  const openFind = useCallback(() => {
+    setGotoOpen(false)
+    setGotoError(false)
+    const selection = output.current?.getSelection()
+    if (selection && selection.text && !selection.text.includes('\n')) {
+      setQuery(selection.text)
+    }
+    setFindOpen(true)
+    requestAnimationFrame(() => {
+      findInputRef.current?.focus()
+      findInputRef.current?.select()
+    })
+  }, [])
+
+  const closeFind = useCallback(() => {
+    setFindOpen(false)
+    const target = activeMatch >= 0 ? matches[activeMatch] : undefined
+    if (target) {
+      output.current?.focusRange(target.offset, target.offset + target.length, 'auto')
+    } else {
+      const selection = output.current?.getSelection()
+      output.current?.focusRange(selection?.start ?? 0, selection?.end ?? 0, 'auto')
+    }
+  }, [activeMatch, matches])
+
+  const stepMatch = useCallback(
+    (delta: 1 | -1) => {
+      if (matches.length === 0) return
+      const next = ((activeMatch < 0 ? (delta > 0 ? -1 : 0) : activeMatch) + delta + matches.length) % matches.length
+      setActiveMatch(next)
+      const target = matches[next]!
+      output.current?.revealPosition(target.line, target.start, 'smooth')
+    },
+    [matches, activeMatch],
+  )
+
+  const openGoto = useCallback(() => {
+    setGotoOpen(true)
+    setGotoInput('')
+    setGotoError(false)
+    requestAnimationFrame(() => gotoInputRef.current?.focus())
+  }, [])
+
+  const closeGoto = useCallback(() => {
+    setGotoOpen(false)
+    setGotoError(false)
+    const selection = output.current?.getSelection()
+    output.current?.focusRange(selection?.start ?? 0, selection?.end ?? 0, 'auto')
+  }, [])
+
+  const submitGoto = () => {
+    const target = parseLineTarget(gotoInput, lines.length)
+    if (!target) {
+      setGotoError(true)
+      return
+    }
+    const offset = offsetForPosition(lines, target.line, target.column)
+    setGotoOpen(false)
+    setGotoError(false)
+    output.current?.focusRange(offset, offset, 'smooth')
+  }
+
+  useEffect(() => {
+    if (binary) return
+    const onWindowKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.isComposing) return
+      const ui = useUi.getState()
+      if (ui.dialog || ui.menu) return
+      const target = event.target instanceof Element ? event.target : null
+      if (target?.closest('[role="dialog"], .og-menu, .og-fuzzy, .og-terminal, [data-testid="chat-panel"]')) return
+
+      const key = event.key.toLowerCase()
+      const outsideMerge = target !== null && !mergeRootRef.current?.contains(target) && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')
+
+      if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && key === 'f') {
+        if (outsideMerge) return
+        event.preventDefault()
+        event.stopPropagation()
+        openFind()
+        return
+      }
+      if (event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey && key === 'g') {
+        if (outsideMerge) return
+        event.preventDefault()
+        event.stopPropagation()
+        openGoto()
+        return
+      }
+      const nextMatchKey = event.key === 'F3' || (event.metaKey && !event.ctrlKey && !event.altKey && key === 'g')
+      if (nextMatchKey && findOpen && matches.length > 0) {
+        event.preventDefault()
+        event.stopPropagation()
+        stepMatch(event.shiftKey ? -1 : 1)
+        return
+      }
+      if (event.key === 'Escape') {
+        if (gotoOpen) {
+          event.preventDefault()
+          event.stopPropagation()
+          closeGoto()
+        } else if (findOpen) {
+          event.preventDefault()
+          event.stopPropagation()
+          closeFind()
+        }
+      }
+    }
+    window.addEventListener('keydown', onWindowKeyDown, true)
+    return () => window.removeEventListener('keydown', onWindowKeyDown, true)
+  }, [binary, findOpen, gotoOpen, matches.length, openFind, closeFind, openGoto, closeGoto, stepMatch])
+
   return (
-    <div className={cx('og-merge', className)} data-testid="merge-tool" onKeyDown={onKeyDown}>
+    <div ref={mergeRootRef} className={cx('og-merge', className)} data-testid="merge-tool" onKeyDown={onKeyDown}>
       <header className="og-merge__header">
         <div className="og-merge__title-row">
           <GitMerge className="og-merge__icon" aria-hidden />
@@ -193,23 +409,36 @@ export function MergeTool({ path, stages, labels, images, onCancel, cancelLabel 
             )}
             <div className="og-merge__nav-end">
               <div className="og-merge__nav-controls">
-                <IconButton icon={ChevronUp} label="Previous conflict" disabled={state.current < 0} onClick={() => go({ type: 'step', delta: -1 })} />
-                <IconButton icon={ChevronDown} label="Next conflict" disabled={state.current < 0} onClick={() => go({ type: 'step', delta: 1 })} />
+                <IconButton icon={ChevronUp} label="Previous conflict" disabled={total === 0} onClick={() => go({ type: 'step', delta: -1 })} />
+                <IconButton icon={ChevronDown} label="Next conflict" disabled={total === 0} onClick={() => go({ type: 'step', delta: 1 })} />
                 <div className="og-merge__chips">
-                  {snapshot.resolved.map((done, slot) => (
-                    <button
-                      key={slot}
-                      type="button"
-                      className={cx('og-merge-chip', slot === state.current && 'og-merge-chip--current', done && 'og-merge-chip--resolved')}
-                      data-testid="merge-chip"
-                      data-conflict={slot}
-                      aria-current={slot === state.current ? 'true' : undefined}
-                      disabled={done}
-                      onClick={() => go({ type: 'show', slot })}
-                    >
-                      {done ? <Check aria-hidden /> : slot + 1}
-                    </button>
-                  ))}
+                  {snapshot.resolved.map((done, slot) => {
+                    const origin = snapshot.origins[slot]
+                    const statusLabel = done ? (origin ? `resolved (${ORIGIN_TIP[origin]})` : 'resolved') : 'unresolved'
+                    const label = `Conflict ${slot + 1} — ${statusLabel}`
+                    return (
+                      <button
+                        key={slot}
+                        type="button"
+                        className={cx('og-merge-chip', slot === state.current && 'og-merge-chip--current', done && 'og-merge-chip--resolved')}
+                        data-testid="merge-chip"
+                        data-conflict={slot}
+                        aria-label={label}
+                        data-tip={label}
+                        aria-current={slot === state.current ? 'true' : undefined}
+                        onClick={() => go({ type: 'show', slot })}
+                      >
+                        {done ? (
+                          <>
+                            <Check aria-hidden />
+                            <span>{slot + 1}</span>
+                          </>
+                        ) : (
+                          slot + 1
+                        )}
+                      </button>
+                    )
+                  })}
                 </div>
               </div>
               <div className="og-merge__history">
@@ -252,9 +481,140 @@ export function MergeTool({ path, stages, labels, images, onCancel, cancelLabel 
             onScrollLine={(line) => syncFrom('theirs', line)}
           />
           <section className="og-merge-pane og-merge-pane--output">
-            <h2 className="og-merge-pane__header">
-              Output <span className="og-merge-pane__hint">Editable</span>
-            </h2>
+            <div className="og-merge-pane__header">
+              <h2 className="og-merge-pane__title">Output</h2>
+              <span className="og-merge-pane__hint">Editable</span>
+              <div className="og-merge-pane__tools">
+                <button
+                  type="button"
+                  className="og-merge-pane__pos"
+                  data-testid="merge-goto-line"
+                  data-tip="Go to line (Ctrl+G)"
+                  onClick={openGoto}
+                >
+                  Ln {cursor.line}, Col {cursor.column}
+                </button>
+                <IconButton
+                  icon={Search}
+                  label="Find in output"
+                  tip="Find in output (⌘F)"
+                  data-testid="merge-find-toggle"
+                  aria-expanded={findOpen}
+                  onClick={() => (findOpen ? closeFind() : openFind())}
+                />
+              </div>
+            </div>
+            {findOpen && (
+              <div className="og-merge-find" role="search" aria-label="Find in output" data-testid="merge-find-bar">
+                <div className="og-merge-find__box">
+                  <Search className="og-merge-find__icon" aria-hidden />
+                  <input
+                    ref={findInputRef}
+                    type="text"
+                    className="og-merge-find__input"
+                    data-testid="merge-find-input"
+                    aria-label="Find in output"
+                    placeholder="Find in output…"
+                    value={query}
+                    onChange={(event) => setQuery(event.target.value)}
+                    onKeyDown={(event) => {
+                      if (event.nativeEvent.isComposing) return
+                      if (event.key === 'Enter') {
+                        event.preventDefault()
+                        stepMatch(event.shiftKey ? -1 : 1)
+                      } else if (event.key === 'Escape') {
+                        event.preventDefault()
+                        event.stopPropagation()
+                        closeFind()
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className={cx('og-merge-find__toggle', caseSensitive && 'og-merge-find__toggle--active')}
+                    data-testid="merge-find-case"
+                    aria-label="Match case"
+                    aria-pressed={caseSensitive}
+                    data-tip="Match case"
+                    onClick={() => setCaseSensitive((value) => !value)}
+                  >
+                    <CaseSensitive aria-hidden />
+                  </button>
+                  <button
+                    type="button"
+                    className={cx('og-merge-find__toggle', wholeWord && 'og-merge-find__toggle--active')}
+                    data-testid="merge-find-word"
+                    aria-label="Whole word"
+                    aria-pressed={wholeWord}
+                    data-tip="Whole word"
+                    onClick={() => setWholeWord((value) => !value)}
+                  >
+                    <WholeWord aria-hidden />
+                  </button>
+                </div>
+                <span
+                  className={cx('og-merge-find__count', query && matches.length === 0 && 'og-merge-find__count--empty')}
+                  data-testid="merge-find-count"
+                  aria-live="polite"
+                >
+                  {!query ? '' : matches.length === 0 ? 'No matches' : `${activeMatch + 1} of ${matches.length}`}
+                </span>
+                <IconButton
+                  icon={ChevronUp}
+                  label="Previous match"
+                  data-testid="merge-find-prev"
+                  disabled={matches.length === 0}
+                  onClick={() => stepMatch(-1)}
+                />
+                <IconButton
+                  icon={ChevronDown}
+                  label="Next match"
+                  data-testid="merge-find-next"
+                  disabled={matches.length === 0}
+                  onClick={() => stepMatch(1)}
+                />
+                <IconButton icon={X} label="Close find" data-testid="merge-find-close" onClick={closeFind} />
+              </div>
+            )}
+            {gotoOpen && (
+              <form
+                className="og-merge-goto"
+                data-testid="merge-goto-bar"
+                onSubmit={(event) => {
+                  event.preventDefault()
+                  submitGoto()
+                }}
+              >
+                <label className="og-merge-goto__label" htmlFor="og-merge-goto-input">
+                  Go to line
+                </label>
+                <input
+                  id="og-merge-goto-input"
+                  ref={gotoInputRef}
+                  type="text"
+                  className={cx('og-merge-goto__input', gotoError && 'og-merge-goto__input--error')}
+                  data-testid="merge-goto-input"
+                  aria-label="Go to line"
+                  placeholder={`Line (1–${lines.length}) or line:col`}
+                  value={gotoInput}
+                  onChange={(event) => {
+                    setGotoInput(event.target.value)
+                    if (gotoError) setGotoError(false)
+                  }}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Escape') {
+                      event.preventDefault()
+                      event.stopPropagation()
+                      closeGoto()
+                    }
+                  }}
+                />
+                <Button type="submit" size="sm" variant="primary">
+                  Go
+                </Button>
+                <IconButton icon={X} label="Close go to line" onClick={closeGoto} />
+              </form>
+            )}
             <OutputEditor
               ref={output}
               text={text}
@@ -263,12 +623,17 @@ export function MergeTool({ path, stages, labels, images, onCancel, cancelLabel 
               blockSlots={state.blockSlots}
               current={state.current}
               marks={marks}
+              resolvedRegions={resolvedRegions}
+              origins={snapshot.origins}
               caret={state.caret}
+              labels={labels}
               language={language}
+              lineMatches={lineMatches}
               onChange={(next, caret) => dispatch({ type: 'edit', text: next, caret, now: Date.now() })}
               onResolve={(block, choice) => dispatch({ type: 'resolve', block, choice })}
               onHistory={onHistory}
               onScrollLine={(line) => syncFrom('output', line)}
+              onCursorChange={setCursor}
             />
           </section>
         </div>

@@ -3,14 +3,28 @@
  * resolved, and the undo history. The history covers typed and button-driven
  * edits alike, because a programmatic edit cannot be undone natively.
  */
-import type { ConflictBlock, ConflictChoice, ConflictParse } from '@opengit/core'
+import type { ConflictBlock, ConflictChoice, ConflictParse, MergeStages } from '@opengit/core'
 import { parseConflicts, resolveConflicts } from '@opengit/core'
+
+/** Whether two loaded merge stage snapshots have identical file content. */
+export function sameStages(a: MergeStages | null, b: MergeStages): boolean {
+  return (
+    a !== null &&
+    a.base === b.base &&
+    a.ours === b.ours &&
+    a.theirs === b.theirs &&
+    a.result === b.result &&
+    a.binary === b.binary
+  )
+}
 
 /** Typing that comes in bursts is undone one burst at a time. */
 const EDIT_GROUP_MS = 400
 /** Longest edit, in characters, that may join the burst before it. */
 const EDIT_GROUP_CHARS = 4
 const HISTORY_LIMIT = 100
+
+export type ResolutionOrigin = 'ours' | 'theirs' | 'both' | 'both-reversed' | 'base' | 'ai' | 'manual'
 
 export interface Caret {
   start: number
@@ -22,6 +36,8 @@ interface Snapshot {
   text: string
   /** Per conflict: its block no longer has markers. */
   resolved: boolean[]
+  /** How each resolved conflict was settled, or null while open. */
+  origins: (ResolutionOrigin | null)[]
   /** The text each conflict's block last had, to know it again when it comes back. */
   signatures: string[]
   caret: Caret
@@ -35,7 +51,7 @@ export interface MergeState {
   blocks: ConflictBlock[]
   /** Conflict each entry of `blocks` belongs to. */
   blockSlots: number[]
-  /** Conflict being looked at, or -1 once none is left. */
+  /** Conflict being looked at (open or resolved), or -1 when the file has no conflicts. */
   current: number
   /** Line after which the next line picked from a side pane goes, so picks keep their order. */
   tail: { slot: number; line: number } | null
@@ -46,6 +62,7 @@ export interface MergeState {
 
 export type MergeAction =
   | { type: 'reset'; text: string }
+  | { type: 'propose'; text: string }
   | { type: 'edit'; text: string; caret: Caret; now: number }
   | { type: 'resolve'; block: number; choice: ConflictChoice }
   | { type: 'insert'; block: number; line: string }
@@ -107,23 +124,29 @@ function place(resolvedIn: readonly boolean[], signaturesIn: readonly string[], 
   return { resolved, signatures, blockSlots }
 }
 
-/** The conflict to look at: `preferred` while it is open, else the next one, else the previous one. */
+/** The conflict to look at: `preferred` while it is open, else the next/previous open one, else a resolved slot for review. */
 function pickCurrent(resolved: readonly boolean[], preferred: number): number {
+  if (resolved.length === 0) return -1
   if (resolved[preferred] === false) return preferred
   for (let slot = preferred + 1; slot < resolved.length; slot++) if (!resolved[slot]) return slot
   for (let slot = preferred - 1; slot >= 0; slot--) if (!resolved[slot]) return slot
-  return -1
+  return preferred >= 0 && preferred < resolved.length ? preferred : 0
 }
 
 function stepSlot(resolved: readonly boolean[], from: number, delta: 1 | -1): number {
-  let cursor = delta > 0 ? from : from < 0 ? resolved.length : from
-  for (let step = 0; step < resolved.length; step++) {
-    cursor += delta
-    if (cursor < 0) cursor = resolved.length - 1
-    if (cursor >= resolved.length) cursor = 0
-    if (!resolved[cursor]) return cursor
+  if (resolved.length === 0) return -1
+  if (resolved.some((done) => !done)) {
+    let cursor = delta > 0 ? from : from < 0 ? resolved.length : from
+    for (let step = 0; step < resolved.length; step++) {
+      cursor += delta
+      if (cursor < 0) cursor = resolved.length - 1
+      if (cursor >= resolved.length) cursor = 0
+      if (!resolved[cursor]) return cursor
+    }
+    return -1
   }
-  return -1
+  const start = from < 0 ? (delta > 0 ? -1 : 0) : from
+  return (start + delta + resolved.length) % resolved.length
 }
 
 function view(text: string): { blocks: ConflictBlock[]; parse: ConflictParse } {
@@ -136,7 +159,15 @@ export function initialState(text: string): MergeState {
   const { blocks, parse } = view(text)
   const placed = place([], [], parse)
   return {
-    history: [{ text, resolved: placed.resolved, signatures: placed.signatures, caret: { start: 0, end: 0 } }],
+    history: [
+      {
+        text,
+        resolved: placed.resolved,
+        origins: placed.resolved.map(() => null),
+        signatures: placed.signatures,
+        caret: { start: 0, end: 0 },
+      },
+    ],
     index: 0,
     blocks,
     blockSlots: placed.blockSlots,
@@ -150,6 +181,31 @@ export function initialState(text: string): MergeState {
 export function mergeReducer(state: MergeState, action: MergeAction): MergeState {
   const before = state.history[state.index]
   if (action.type === 'reset') return initialState(action.text)
+
+  if (action.type === 'propose') {
+    if (action.text === before.text) return state
+    const { blocks, parse } = view(action.text)
+    const placed = place(before.resolved, before.signatures, parse)
+    const origins: (ResolutionOrigin | null)[] = placed.resolved.map((done) => (done ? 'ai' : null))
+    const snapshot: Snapshot = {
+      text: action.text,
+      resolved: placed.resolved,
+      origins,
+      signatures: placed.signatures,
+      caret: { start: 0, end: 0 },
+    }
+    const history = [...state.history.slice(0, state.index + 1), snapshot].slice(-HISTORY_LIMIT)
+    return {
+      history,
+      index: history.length - 1,
+      blocks,
+      blockSlots: placed.blockSlots,
+      current: pickCurrent(placed.resolved, 0),
+      tail: null,
+      caret: { start: 0, end: 0, restore: false },
+      lastEditAt: 0,
+    }
+  }
 
   if (action.type === 'show') return state.current === action.slot ? state : { ...state, current: action.slot, tail: null }
   if (action.type === 'step') {
@@ -182,6 +238,8 @@ export function mergeReducer(state: MergeState, action: MergeAction): MergeState
   let signatures = before.signatures
   let caret: Caret
   let tail: MergeState['tail'] = null
+  let resolvedSlot: number | null = null
+  let resolvedOrigin: ResolutionOrigin | null = null
 
   if (action.type === 'edit') {
     if (action.text === before.text) return state
@@ -202,6 +260,8 @@ export function mergeReducer(state: MergeState, action: MergeAction): MergeState
       resolved[slot] = true
       signatures = [...before.signatures]
       signatures[slot] = signature(parse.lines, block)
+      resolvedSlot = slot
+      resolvedOrigin = typeof action.choice === 'string' ? action.choice : 'manual'
       const start = offsetOf(parse.lines, block.start)
       caret = { start, end: start }
     } else {
@@ -217,7 +277,13 @@ export function mergeReducer(state: MergeState, action: MergeAction): MergeState
 
   const { blocks, parse } = view(text)
   const placed = place(resolved, signatures, parse)
-  const snapshot: Snapshot = { text, resolved: placed.resolved, signatures: placed.signatures, caret }
+  const origins: (ResolutionOrigin | null)[] = placed.resolved.map((done, slot) => {
+    if (!done) return null
+    if (slot === resolvedSlot && resolvedOrigin) return resolvedOrigin
+    if (!before.resolved[slot]) return 'manual'
+    return before.origins[slot] ?? 'manual'
+  })
+  const snapshot: Snapshot = { text, resolved: placed.resolved, origins, signatures: placed.signatures, caret }
   const burst = action.type === 'edit'
   const join = burst && action.now - state.lastEditAt < EDIT_GROUP_MS && Math.abs(text.length - before.text.length) <= EDIT_GROUP_CHARS
   const history = join ? state.history.with(state.index, snapshot) : [...state.history.slice(0, state.index + 1), snapshot].slice(-HISTORY_LIMIT)
