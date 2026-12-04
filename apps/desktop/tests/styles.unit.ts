@@ -100,3 +100,18 @@ describe('the themes', () => {
     expect(lightBg.toLowerCase()).toBe(lightTokens['--bg-panel'].toLowerCase())
   })
 })
+
+describe('diff view styles', () => {
+  const diffCss = readFileSync(join(import.meta.dirname, '..', 'src', 'renderer', 'src', 'components', 'diff', 'DiffView.css'), 'utf8')
+
+  it('does not style .og-diff__cell--context so unchanged lines keep the canvas background', () => {
+    expect(diffCss).not.toMatch(/\.og-diff__cell--context(?![\w-])/)
+    expect(diffCss).toContain('.og-diff__cell--context-target')
+  })
+
+  it('uses --bg-input rather than --bg-graph for diff surfaces', () => {
+    expect(diffCss).not.toContain('var(--bg-graph)')
+    expect(diffCss).toContain('background: var(--bg-input)')
+    expect(diffCss).toContain('background-color: var(--bg-input)')
+  })
+})

@@ -5,7 +5,7 @@
   height: 100%;
   min-height: 0;
   min-width: 0;
-  background: var(--bg-graph);
+  background: var(--bg-input);
 }
 
 .og-diff-wrap > .og-diff {
@@ -17,7 +17,7 @@
 .og-diff {
   height: 100%;
   overflow: auto;
-  background: var(--bg-graph);
+  background: var(--bg-input);
   color: var(--text);
   font-family: var(--font-mono);
   font-size: var(--font-size-mono);
@@ -78,7 +78,7 @@
   z-index: 1;
   display: grid;
   grid-template-columns: var(--og-diff-num) minmax(0, 1fr) var(--og-diff-num) minmax(0, 1fr);
-  background: var(--bg-graph);
+  background: var(--bg-input);
   border-top: 1px solid var(--border-soft);
 }
 
@@ -131,7 +131,7 @@
   padding: 0 12px 0 6px;
   text-align: right;
   color: var(--text-faint);
-  background-color: var(--bg-graph);
+  background-color: var(--bg-input);
   user-select: none;
 }
 
@@ -232,7 +232,7 @@
   --og-diff-hover: color-mix(in srgb, var(--text) 6%, transparent);
 }
 
-.og-diff__cell--context {
+.og-diff__cell--context-target {
   --og-diff-select: color-mix(in srgb, var(--accent) 11%, transparent);
 }
 
@@ -263,7 +263,7 @@
   flex: none;
   width: 13px;
   height: 100%;
-  background: var(--bg-graph);
+  background: var(--bg-input);
   border-left: 1px solid var(--border-soft);
   cursor: pointer;
   user-select: none;

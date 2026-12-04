@@ -451,7 +451,7 @@ function Gutter({ value, type, side, picked, start, selectable, vacant, active, 
       start && 'og-diff__cell--start',
       vacant && 'og-diff__cell--empty',
       hovered && 'og-diff__cell--hovered',
-      context && 'og-diff__cell--context',
+      context && 'og-diff__cell--context-target',
       activeClasses(active),
     ),
   )
@@ -511,7 +511,7 @@ const Code = memo(function Code({ line, side, hunkIndex, lineIndex, tokens, mark
         line.type,
         picked,
         selectable,
-        cx(hovered && 'og-diff__cell--hovered', context && 'og-diff__cell--context', activeClasses(active)),
+        cx(hovered && 'og-diff__cell--hovered', context && 'og-diff__cell--context-target', activeClasses(active)),
       )}
       data-line-type={line.type}
       data-side={side}
