@@ -7,7 +7,7 @@
  */
 import type { AgentSessionEvent, ExtensionFactory, ModelRuntime, ProviderConfig } from '@earendil-works/pi-coding-agent'
 import { toolOutput, toolSummary, type AgentChatEvent, type AgentModelInfo } from '../shared/agentChat'
-import { DEFAULT_AI_SETTINGS, isProviderUsable } from '../shared/settings'
+import { DEFAULT_AI_SETTINGS, isChatModelDisabled, isProviderUsable } from '../shared/settings'
 import type { AiCatalogProvider, AiCustomModel, AiModelRef, AiSettings } from '../shared/types'
 import { readAttachments, type AttachmentImageTools } from './agentAttachments'
 import type { AgentChatSessionHandle, AiBackend, AiCompleteOptions, AiCompleteResult, CreateChatSessionOptions } from './aiBackend'
@@ -337,14 +337,16 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
     return models
   }
 
-  function resolveRawModel(runtime: ModelRuntime, preferred?: AiModelRef | null): RawModelLike | null {
+  function resolveRawModel(runtime: ModelRuntime, preferred?: AiModelRef | null, skipChatDisabled = false): RawModelLike | null {
     const candidates: Array<AiModelRef | null | undefined> = [preferred, currentSettings.defaultModel]
     for (const ref of candidates) {
       if (!ref || !activeProviderIds.has(ref.provider)) continue
+      if (skipChatDisabled && isChatModelDisabled(currentSettings, ref)) continue
       const found = runtime.getModel(ref.provider, ref.id) as unknown as RawModelLike | undefined
       if (found) return found
     }
-    return getAppModels(runtime)[0] ?? null
+    const models = getAppModels(runtime)
+    return (skipChatDisabled ? models.find((model) => !isChatModelDisabled(currentSettings, model)) : models[0]) ?? null
   }
 
   async function syncSettings(ai: AiSettings): Promise<void> {
@@ -370,6 +372,11 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
     return getAppModels(runtime)
       .map((model) => toModelInfo(model, providerNames))
       .filter((model): model is AgentModelInfo => model !== null)
+  }
+
+  async function listChatModels(): Promise<AgentModelInfo[]> {
+    const models = await listAvailableModels()
+    return models.filter((model) => !isChatModelDisabled(currentSettings, model))
   }
 
   async function resolveModel(preferred?: AiModelRef | null): Promise<AgentModelInfo | null> {
@@ -511,7 +518,7 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
     })
     await resourceLoader.reload()
 
-    const initialModel = resolveRawModel(runtime, sessionOptions.preferredModel ?? currentSettings.chatModel)
+    const initialModel = resolveRawModel(runtime, sessionOptions.preferredModel ?? currentSettings.chatModel, true)
     const { session: agent } = await sdk.createAgentSession({
       cwd: sessionOptions.cwd,
       agentDir,
@@ -525,7 +532,7 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
     // Strictly expose only app-configured models (never an ambient env-var model picked by the SDK).
     const activeModel = (): AgentModelInfo | null => {
       const m = agent.model as unknown as RawModelLike | undefined
-      if (!m || !activeProviderIds.has(m.provider)) return null
+      if (!m || !activeProviderIds.has(m.provider) || isChatModelDisabled(currentSettings, m)) return null
       // Re-resolve from runtime so updated names/capabilities are reflected.
       const latest = (runtime.getModel(m.provider, m.id) as unknown as RawModelLike | undefined) ?? m
       return toModelInfo(latest, providerNames)
@@ -570,6 +577,9 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
         if (!activeProviderIds.has(provider)) {
           throw new Error(`The model ${provider}/${id} is not configured.`)
         }
+        if (isChatModelDisabled(currentSettings, { provider, id })) {
+          throw new Error(`The model ${provider}/${id} is turned off for Agent chat.`)
+        }
         const model = runtime.getModel(provider, id)
         if (!model) throw new Error(`The model ${provider}/${id} is not available.`)
         await agent.setModel(model)
@@ -577,14 +587,15 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
       },
       async syncModel(preferred) {
         const current = agent.model as unknown as RawModelLike | undefined
-        if (current && activeProviderIds.has(current.provider)) {
+        // A model turned off for chat is left behind, even mid-session.
+        if (current && activeProviderIds.has(current.provider) && !isChatModelDisabled(currentSettings, current)) {
           const refreshed = runtime.getModel(current.provider, current.id)
           if (refreshed) {
             await agent.setModel(refreshed)
             return
           }
         }
-        const next = resolveRawModel(runtime, preferred ?? currentSettings.chatModel)
+        const next = resolveRawModel(runtime, preferred ?? currentSettings.chatModel, true)
         if (next) await agent.setModel(next as never)
       },
       dispose() {
@@ -598,6 +609,7 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
   return {
     listCatalogProviders,
     listAvailableModels,
+    listChatModels,
     resolveModel,
     complete,
     syncSettings,

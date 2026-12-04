@@ -10,11 +10,13 @@ export type SettingsPatch = Partial<Omit<AppSettings, 'graph' | 'ai' | 'agents' 
 
 /** `current` with `patch` on top, the nested groups merged key by key. */
 export function mergeSettings(current: AppSettings, patch: SettingsPatch): AppSettings {
+  const ai: AiSettings = { ...current.ai, ...(patch.ai ?? {}) }
+  if (!ai.chatDisabledModels?.length) delete ai.chatDisabledModels
   return {
     ...current,
     ...patch,
     graph: { ...current.graph, ...(patch.graph ?? {}) },
-    ai: { ...current.ai, ...(patch.ai ?? {}) },
+    ai,
     agents: { ...current.agents, ...(patch.agents ?? {}) },
     customTerminal: { ...current.customTerminal, ...(patch.customTerminal ?? {}) },
   }
@@ -184,6 +186,23 @@ function normalizeProvider(raw: unknown, decryptedKeys?: Record<string, string>)
   }
 }
 
+/** Validated list of `provider/modelId` keys, or undefined when there are none to keep. */
+function normalizeModelRefKeys(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const keys: string[] = []
+  for (const item of raw) {
+    if (typeof item !== 'string') continue
+    const parsed = parseModelRefKey(item.trim())
+    if (!parsed) continue
+    const provider = parsed.provider.trim()
+    const id = parsed.id.trim()
+    if (!provider || !id) continue
+    const key = modelRefKey({ provider, id })
+    if (!keys.includes(key)) keys.push(key)
+  }
+  return keys.length > 0 ? keys : undefined
+}
+
 /**
  * Normalize AI settings from disk, migrating the legacy single-provider shape
  * (`{ provider: 'openai' | 'anthropic' | 'none', baseUrl, model, apiKey }`) automatically.
@@ -195,10 +214,12 @@ export function normalizeAiSettings(raw: unknown, options: { decryptedKeys?: Rec
     const providers = obj.providers
       .map((entry) => normalizeProvider(entry, options.decryptedKeys))
       .filter((entry): entry is AiProviderConfig => entry !== null)
+    const chatDisabledModels = normalizeModelRefKeys(obj.chatDisabledModels)
     return {
       providers,
       defaultModel: validModelRef(obj.defaultModel),
       chatModel: validModelRef(obj.chatModel),
+      ...(chatDisabledModels ? { chatDisabledModels } : {}),
     }
   }
   // Legacy single-provider migration.
@@ -242,6 +263,11 @@ export function isAiConfigured(ai: AiSettings): boolean {
 /** Stable string key for a model reference (provider IDs cannot contain `/`). */
 export function modelRefKey(ref: AiModelRef): string {
   return `${ref.provider}/${ref.id}`
+}
+
+/** Whether a model has been turned off for agent chat. */
+export function isChatModelDisabled(ai: Pick<AiSettings, 'chatDisabledModels'>, ref: AiModelRef): boolean {
+  return (ai.chatDisabledModels ?? []).includes(modelRefKey(ref))
 }
 
 /** Parse a `provider/modelId` key back into a model reference. */

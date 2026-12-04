@@ -80,6 +80,8 @@ export interface AiBackend {
   listCatalogProviders(): Promise<AiCatalogProvider[]>
   /** All models currently usable from app-configured providers. */
   listAvailableModels(): Promise<AgentModelInfo[]>
+  /** Models offered in agent chat: the available ones, minus any turned off for chat. */
+  listChatModels(): Promise<AgentModelInfo[]>
   /** Resolve a specific model or fall back to the active default model. */
   resolveModel(preferred?: AiModelRef | null): Promise<AgentModelInfo | null>
   /** Complete a single-turn prompt using a configured model. */

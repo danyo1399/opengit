@@ -93,6 +93,7 @@ describe('changedFilesFromStatus', () => {
         backend: {
           listCatalogProviders: async () => [],
           listAvailableModels: async () => [],
+          listChatModels: async () => [],
           resolveModel: async () => null,
           complete: async () => {
             throw new Error('not expected')
@@ -525,6 +526,7 @@ describe('createAiApi commitMessage and stashMessage', () => {
       backend: {
         listCatalogProviders: async () => [],
         listAvailableModels: async () => [],
+        listChatModels: async () => [],
         resolveModel: async () => ({ provider: 'test-custom', id: 'test-model', name: 'Test Model', images: false }),
         complete: async (options) => {
           calls.push(options)

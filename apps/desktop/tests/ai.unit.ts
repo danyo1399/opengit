@@ -172,6 +172,94 @@ describe('app-only AI backend and connection test', () => {
     await backend.syncSettings({ providers: [], defaultModel: null, chatModel: null })
     expect(await backend.listAvailableModels()).toEqual([])
   })
+
+  it('hides models turned off for agent chat from the chat model list, not the full one', async () => {
+    const ai: AiSettings = {
+      providers: [
+        {
+          id: 'local',
+          name: 'Local',
+          kind: 'custom',
+          enabled: true,
+          api: 'openai-completions',
+          baseUrl: 'http://127.0.0.1:1/v1',
+          apiKey: '',
+          models: [{ id: 'alpha' }, { id: 'beta' }],
+        },
+      ],
+      defaultModel: { provider: 'local', id: 'alpha' },
+      chatModel: null,
+      chatDisabledModels: ['local/alpha'],
+    }
+    const backend = await makeBackend(ai)
+    // The full list still offers both; only the chat list drops the disabled one.
+    expect((await backend.listAvailableModels()).map((m) => m.id).sort()).toEqual(['alpha', 'beta'])
+    expect((await backend.listChatModels()).map((m) => m.id)).toEqual(['beta'])
+    // Other AI tasks are untouched by the chat setting.
+    expect((await backend.resolveModel({ provider: 'local', id: 'alpha' }))?.id).toBe('alpha')
+
+    // Turning it back on restores it in chat.
+    await backend.syncSettings({ ...ai, chatDisabledModels: [] })
+    expect((await backend.listChatModels()).map((m) => m.id).sort()).toEqual(['alpha', 'beta'])
+  })
+
+  it('enforces chatDisabledModels in chat sessions across creation, setModel, syncModel, and prompt', async () => {
+    const repoDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-chat-session-'))
+    cleanups.push(() => fs.rm(repoDir, { recursive: true, force: true }))
+
+    const ai: AiSettings = {
+      providers: [
+        {
+          id: 'local',
+          name: 'Local',
+          kind: 'custom',
+          enabled: true,
+          api: 'openai-completions',
+          baseUrl: 'http://127.0.0.1:1/v1',
+          apiKey: '',
+          models: [{ id: 'alpha' }, { id: 'beta' }],
+        },
+      ],
+      defaultModel: { provider: 'local', id: 'alpha' },
+      chatModel: { provider: 'local', id: 'alpha' },
+      chatDisabledModels: ['local/alpha'],
+    }
+    const backend = await makeBackend(ai)
+
+    const session = await backend.createChatSession({
+      cwd: repoDir,
+      preferredModel: ai.chatModel,
+      beforeToolCall: async () => undefined,
+    })
+    cleanups.push(async () => session.dispose())
+
+    // Skips disabled chatModel/defaultModel and selects the remaining enabled model.
+    expect(session.model?.id).toBe('beta')
+
+    // Rejects switching explicitly to a disabled chat model.
+    await expect(session.setModel('local', 'alpha')).rejects.toThrow(/turned off for Agent chat/)
+
+    // Disabling the last remaining model mid-session makes handle.model null and blocks prompting.
+    await backend.syncSettings({ ...ai, chatDisabledModels: ['local/alpha', 'local/beta'] })
+    await session.syncModel(null)
+    expect(session.model).toBeNull()
+    await expect(session.prompt('hi')).rejects.toThrow(/No AI model is configured/)
+
+    // Creating a new session when all models are disabled also exposes null model and blocks prompting.
+    const emptySession = await backend.createChatSession({
+      cwd: repoDir,
+      preferredModel: ai.chatModel,
+      beforeToolCall: async () => undefined,
+    })
+    cleanups.push(async () => emptySession.dispose())
+    expect(emptySession.model).toBeNull()
+    await expect(emptySession.prompt('hi')).rejects.toThrow(/No AI model is configured/)
+
+    // Re-enabling a model restores it via syncModel.
+    await backend.syncSettings({ ...ai, chatDisabledModels: ['local/beta'] })
+    await session.syncModel(null)
+    expect(session.model?.id).toBe('alpha')
+  })
 })
 
 describe('agentSessionMeta generation and sanitization', () => {

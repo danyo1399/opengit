@@ -20,7 +20,7 @@ import {
   type AgentGitContext,
   type AgentTranscript,
 } from '../src/shared/agentChat'
-import { isAiConfigured, isProviderUsable, normalizeAiSettings, slugifyProviderId } from '../src/shared/settings'
+import { DEFAULT_SETTINGS, isAiConfigured, isChatModelDisabled, isProviderUsable, mergeSettings, normalizeAiSettings, slugifyProviderId } from '../src/shared/settings'
 
 const fold = (events: AgentChatEvent[], start: AgentTranscript = EMPTY_TRANSCRIPT) => events.reduce(applyAgentChatEvent, start)
 
@@ -371,5 +371,46 @@ describe('AI settings normalization and migration', () => {
     const existing = new Set(['ollama', 'ollama-2'])
     expect(slugifyProviderId('Ollama', existing)).toBe('ollama-3')
     expect(slugifyProviderId('LM Studio (Local)', existing)).toBe('lm-studio-local')
+  })
+
+  it('keeps only valid model keys among the chat-disabled models', () => {
+    const normalized = normalizeAiSettings({
+      providers: [{ id: 'local', name: 'Local', kind: 'custom', enabled: true, api: 'openai-completions', baseUrl: 'http://localhost:1/v1', apiKey: '', models: [{ id: 'alpha' }] }],
+      defaultModel: null,
+      chatModel: null,
+      chatDisabledModels: [' local/alpha ', 'no-slash', '/', 'local/', '/alpha', 'local/ ', ' local / alpha ', 'local/alpha', '', 42],
+    })
+    expect(normalized.chatDisabledModels).toEqual(['local/alpha'])
+    expect(isChatModelDisabled(normalized, { provider: 'local', id: 'alpha' })).toBe(true)
+    expect(isChatModelDisabled(normalized, { provider: 'local', id: 'beta' })).toBe(false)
+
+    // With none, the key is left off and nothing is disabled.
+    const empty = normalizeAiSettings({ providers: [], defaultModel: null, chatModel: null, chatDisabledModels: [] })
+    expect(empty.chatDisabledModels).toBeUndefined()
+    expect(isChatModelDisabled(empty, { provider: 'local', id: 'alpha' })).toBe(false)
+  })
+
+  it('drops empty chatDisabledModels when merging settings and preserves existing ones on unrelated patches', () => {
+    const withDisabled = mergeSettings(DEFAULT_SETTINGS, {
+      ai: { chatDisabledModels: ['local/alpha'] },
+    })
+    expect(withDisabled.ai.chatDisabledModels).toEqual(['local/alpha'])
+
+    const unrelatedPatch = mergeSettings(withDisabled, {
+      ai: { chatModel: { provider: 'local', id: 'beta' } },
+    })
+    expect(unrelatedPatch.ai.chatDisabledModels).toEqual(['local/alpha'])
+
+    const cleared = mergeSettings(unrelatedPatch, {
+      ai: { chatDisabledModels: [] },
+    })
+    expect(cleared.ai.chatDisabledModels).toBeUndefined()
+    expect('chatDisabledModels' in cleared.ai).toBe(false)
+
+    const clearedUndefined = mergeSettings(unrelatedPatch, {
+      ai: { chatDisabledModels: undefined },
+    })
+    expect(clearedUndefined.ai.chatDisabledModels).toBeUndefined()
+    expect('chatDisabledModels' in clearedUndefined.ai).toBe(false)
   })
 })

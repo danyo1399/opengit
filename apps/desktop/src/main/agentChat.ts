@@ -134,7 +134,7 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
   }
 
   async function info(session: Session): Promise<AgentSessionInfo> {
-    const models = await options.backend.listAvailableModels()
+    const models = await options.backend.listChatModels()
     return {
       cwd: session.cwd,
       transcript: session.transcript,

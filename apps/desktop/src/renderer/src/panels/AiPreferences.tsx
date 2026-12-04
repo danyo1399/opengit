@@ -9,7 +9,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { ChevronRight, Plus, Trash2 } from 'lucide-react'
 import type { AgentModelInfo } from '@shared/agentChat'
-import { isProviderUsable, modelRefKey, parseModelRefKey, slugifyProviderId } from '@shared/settings'
+import { isChatModelDisabled, isProviderUsable, modelRefKey, parseModelRefKey, slugifyProviderId } from '@shared/settings'
 import type { AiApiProtocol, AiCatalogProvider, AiCustomModel, AiModelRef, AiProviderConfig } from '@shared/types'
 import { api, errorMessage } from '@renderer/api/client'
 import { useApp } from '@renderer/state/appStore'
@@ -375,6 +375,7 @@ export function AiPreferences() {
   const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set(ai.providers.length === 1 ? [ai.providers[0].id] : []))
   const [testing, setTesting] = useState(false)
   const [status, setStatus] = useState('')
+  const [chatModelFilter, setChatModelFilter] = useState('')
 
   useEffect(() => {
     void api.ai.listCatalogProviders().then(setCatalog, () => setCatalog([]))
@@ -422,7 +423,8 @@ export function AiPreferences() {
     const providers = ai.providers.filter((item) => item.id !== provider.id)
     const defaultModel = ai.defaultModel?.provider === provider.id ? null : ai.defaultModel
     const chatModel = ai.chatModel?.provider === provider.id ? null : ai.chatModel
-    saveAi({ providers, defaultModel, chatModel })
+    const chatDisabledModels = (ai.chatDisabledModels ?? []).filter((key) => parseModelRefKey(key)?.provider !== provider.id)
+    saveAi({ providers, defaultModel, chatModel, chatDisabledModels })
   }
 
   const addBuiltinProvider = async () => {
@@ -553,6 +555,46 @@ export function AiPreferences() {
   const defaultModelKey = ai.defaultModel ? modelRefKey(ai.defaultModel) : ''
   const chatModelKey = ai.chatModel ? modelRefKey(ai.chatModel) : ''
 
+  const chatModels = useMemo(() => models.filter((model) => !isChatModelDisabled(ai, model)), [models, ai.chatDisabledModels])
+
+  const chatModelGroups = useMemo(() => {
+    const map = new Map<string, { label: string; models: AgentModelInfo[] }>()
+    for (const model of models) {
+      const group = map.get(model.provider) ?? { label: model.providerName || model.provider, models: [] }
+      group.models.push(model)
+      map.set(model.provider, group)
+    }
+    return [...map.entries()]
+  }, [models])
+
+  const filteredChatModelGroups = useMemo(() => {
+    const query = chatModelFilter.trim().toLowerCase()
+    if (!query) return chatModelGroups
+    return chatModelGroups
+      .map(([providerId, group]) => {
+        if (group.label.toLowerCase().includes(query)) return [providerId, group] as const
+        const matched = group.models.filter((model) => model.name.toLowerCase().includes(query) || model.id.toLowerCase().includes(query))
+        return matched.length > 0 ? ([providerId, { ...group, models: matched }] as const) : null
+      })
+      .filter((entry): entry is readonly [string, { label: string; models: AgentModelInfo[] }] => entry !== null)
+  }, [chatModelGroups, chatModelFilter])
+
+  const toggleChatModel = (model: AgentModelInfo, enabled: boolean) => {
+    const key = modelRefKey(model)
+    const keys = (ai.chatDisabledModels ?? []).filter((item) => item !== key)
+    if (!enabled) keys.push(key)
+    const chatModel = !enabled && ai.chatModel && modelRefKey(ai.chatModel) === key ? null : ai.chatModel
+    saveAi({ chatDisabledModels: keys, chatModel })
+  }
+
+  const setProviderChatModels = (providerModels: AgentModelInfo[], enabled: boolean) => {
+    const targetKeys = new Set(providerModels.map(modelRefKey))
+    const remaining = (ai.chatDisabledModels ?? []).filter((item) => !targetKeys.has(item))
+    const chatDisabledModels = enabled ? remaining : [...remaining, ...targetKeys]
+    const chatModel = !enabled && ai.chatModel && targetKeys.has(modelRefKey(ai.chatModel)) ? null : ai.chatModel
+    saveAi({ chatDisabledModels, chatModel })
+  }
+
   return (
     <div className="og-pref__page" data-testid="preferences-ai">
       <h1>AI</h1>
@@ -587,13 +629,76 @@ export function AiPreferences() {
             <ModelPicker
               label="Agent chat model"
               testId="ai-chat-model"
-              value={models.some((m) => modelRefKey(m) === chatModelKey) ? chatModelKey : ''}
-              models={models}
+              value={chatModels.some((m) => modelRefKey(m) === chatModelKey) ? chatModelKey : ''}
+              models={chatModels}
               allowInherit
               inheritLabel="Same as default"
               onChange={(chatModel) => saveAi({ chatModel })}
             />
           </div>
+        </div>
+        <div className="og-pref__row og-pref__row--stack">
+          <div className="og-pref__label">
+            <div>Agent chat models</div>
+            <div className="og-hint">Models offered in Agent chat. Turn one off to hide it from the chat model picker; it stays available for other AI tasks.</div>
+          </div>
+          {models.length === 0 ? (
+            <div className="og-hint">No models configured yet.</div>
+          ) : (
+            <div className="og-chat-models" data-testid="ai-chat-models">
+              {models.length > 8 && (
+                <TextField
+                  aria-label="Filter agent chat models"
+                  placeholder="Filter models…"
+                  value={chatModelFilter}
+                  onChange={(event) => setChatModelFilter(event.target.value)}
+                />
+              )}
+              <div className="og-chat-models__list">
+                {filteredChatModelGroups.length === 0 ? (
+                  <div className="og-hint">No matching models.</div>
+                ) : (
+                  filteredChatModelGroups.map(([providerId, group]) => {
+                    const allEnabled = group.models.every((model) => !isChatModelDisabled(ai, model))
+                    const allDisabled = group.models.every((model) => isChatModelDisabled(ai, model))
+                    return (
+                      <div key={providerId} className="og-chat-models__group">
+                        <div className="og-chat-models__provider">
+                          <span>{group.label}</span>
+                          <div className="og-chat-models__actions">
+                            <button
+                              type="button"
+                              className="og-chat-models__action"
+                              disabled={allEnabled}
+                              onClick={() => setProviderChatModels(group.models, true)}
+                            >
+                              All
+                            </button>
+                            <button
+                              type="button"
+                              className="og-chat-models__action"
+                              disabled={allDisabled}
+                              onClick={() => setProviderChatModels(group.models, false)}
+                            >
+                              None
+                            </button>
+                          </div>
+                        </div>
+                        {group.models.map((model) => (
+                          <Checkbox
+                            key={modelRefKey(model)}
+                            label={model.name}
+                            checked={!isChatModelDisabled(ai, model)}
+                            onChange={(enabled) => toggleChatModel(model, enabled)}
+                          />
+                        ))}
+                      </div>
+                    )
+                  })
+                )}
+              </div>
+            </div>
+          )}
         </div>
         <div className="og-pref__toolbar">
           <Button disabled={testing || models.length === 0} onClick={() => void testDefault()} data-testid="ai-test-default">

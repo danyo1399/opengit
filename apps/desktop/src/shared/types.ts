@@ -132,6 +132,8 @@ export interface AiSettings {
   defaultModel: AiModelRef | null
   /** Optional default model specifically for agent chat; falls back to `defaultModel`. */
   chatModel: AiModelRef | null
+  /** Models turned off for agent chat, as `provider/modelId` keys. They stay usable for other AI tasks. */
+  chatDisabledModels?: string[]
 }
 
 export interface AppSettings {
