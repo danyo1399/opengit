@@ -88,6 +88,7 @@ import type {
   TerminalInfo,
   Workspace,
   WorkflowRun,
+  WorkflowRunDetails,
 } from './types'
 import type { RepoLink } from './links'
 import type { SessionAttachment } from './agents'
@@ -381,6 +382,8 @@ export interface GitHubApi {
   listIssues(repoPath: string, query: { state: IssueState; search: string; mine: boolean }): Promise<Issue[]>
   /** Recent runs of GitHub Actions workflows, for one branch when one is given. */
   listWorkflowRuns(repoPath: string, branch?: string): Promise<WorkflowRun[]>
+  /** One workflow run with its actor, timing, jobs, and steps. */
+  viewWorkflowRun(repoPath: string, runId: number): Promise<WorkflowRunDetails>
   /** Issues assigned to the signed-in user, across every given repository. */
   listIssuesAcross(repoPaths: string[]): Promise<Issue[]>
   /** An issue with its text: the body and the comments. */

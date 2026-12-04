@@ -21,6 +21,31 @@ export function relativeTime(timestamp: number, now: number = Date.now()): strin
   return plural(Math.round(days / 365), 'year')
 }
 
+/** Compact relative timestamp for narrow sidebar rows: "now", "3m", "4h", "4d", "2mo", "1y". */
+export function compactRelativeTime(timestamp: number, now: number = Date.now()): string {
+  const elapsed = Math.max(0, now - timestamp)
+  if (elapsed < MINUTE) return 'now'
+  if (elapsed < HOUR) return `${Math.round(elapsed / MINUTE)}m`
+  if (elapsed < DAY) return `${Math.round(elapsed / HOUR)}h`
+  const days = Math.round(elapsed / DAY)
+  if (days < 30) return `${days}d`
+  if (days < 365) return `${Math.max(1, Math.round(days / 30))}mo`
+  return `${Math.max(1, Math.round(days / 365))}y`
+}
+
+/** Concise human duration for workflow runs and steps: "42s", "2m 14s", "1h 5m". */
+export function formatDuration(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) return ''
+  const totalSeconds = Math.round(ms / 1000)
+  if (totalSeconds < 60) return `${totalSeconds}s`
+  const totalMinutes = Math.floor(totalSeconds / 60)
+  const seconds = totalSeconds % 60
+  if (totalMinutes < 60) return seconds > 0 ? `${totalMinutes}m ${seconds}s` : `${totalMinutes}m`
+  const hours = Math.floor(totalMinutes / 60)
+  const minutes = totalMinutes % 60
+  return minutes > 0 ? `${hours}h ${minutes}m` : `${hours}h`
+}
+
 /** Locale date and time without seconds, e.g. "Mar 3, 2024, 2:05 PM". */
 export function fullDateTime(timestamp: number): string {
   return new Date(timestamp).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })

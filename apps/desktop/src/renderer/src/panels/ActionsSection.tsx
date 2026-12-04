@@ -1,42 +1,46 @@
-/** The recent runs of the repository's GitHub Actions workflows on the current branch, in the left panel. */
+/** The recent runs of the repository's GitHub Actions workflows, in the left panel. */
 import { useEffect, useState } from 'react'
-import { Ban, CheckCircle2, Clock, Loader2, SkipForward, XCircle } from 'lucide-react'
 import type { WorkflowRun } from '@shared/types'
 import { api, errorMessage } from '@renderer/api/client'
-import { useRepo } from '@renderer/state/repoStore'
-import { Spinner } from '@renderer/ui/Misc'
-import { relativeTime } from '@renderer/util/format'
+import { copyText } from '@renderer/state/actions/repository'
+import { useRepo, useRepoStore } from '@renderer/state/repoStore'
+import { openContextMenu, type MenuItem } from '@renderer/state/uiStore'
+import { SegmentedControl, Spinner } from '@renderer/ui/Misc'
+import { cx } from '@renderer/util/cx'
+import { compactRelativeTime, relativeTime, shortSha } from '@renderer/util/format'
+import { eventLabel, runDuration, runStateOf, workflowRunLabel } from '@renderer/util/workflowRuns'
 
 type Load =
   | { status: 'loading' }
   | { status: 'unavailable'; reason: string }
   | { status: 'ready'; runs: WorkflowRun[]; slug: string; branch: string }
 
-/** The mark of a run's state, and what it is called. */
-function stateOf(run: WorkflowRun): { icon: typeof Ban; label: string; tone: 'success' | 'danger' | 'running' | 'muted' } {
-  if (run.status === 'in_progress') return { icon: Loader2, label: 'Running', tone: 'running' }
-  if (run.status === 'queued') return { icon: Clock, label: 'Queued', tone: 'muted' }
-  switch (run.conclusion) {
-    case 'success':
-      return { icon: CheckCircle2, label: 'Succeeded', tone: 'success' }
-    case 'failure':
-    case 'timed_out':
-      return { icon: XCircle, label: run.conclusion === 'timed_out' ? 'Timed out' : 'Failed', tone: 'danger' }
-    case 'cancelled':
-      return { icon: Ban, label: 'Cancelled', tone: 'muted' }
-    case 'skipped':
-      return { icon: SkipForward, label: 'Skipped', tone: 'muted' }
-    default:
-      return { icon: XCircle, label: 'Finished', tone: 'muted' }
-  }
+function runTip(run: WorkflowRun, statusLabel: string, duration: string): string {
+  const when = relativeTime(run.updatedAt || run.createdAt)
+  const details = [
+    run.branch,
+    run.sha ? shortSha(run.sha) : '',
+    eventLabel(run.event),
+    run.actor ? `by ${run.actor}` : '',
+  ]
+    .filter(Boolean)
+    .join(' · ')
+  const summary = [workflowRunLabel(run), duration ? `${statusLabel} (${duration})` : statusLabel, when].filter(Boolean).join(' · ')
+  return [run.title || run.name, summary, details].filter(Boolean).join('\n')
 }
 
 export function ActionsSection({ refreshKey = 0 }: { refreshKey?: number } = {}) {
+  const store = useRepoStore()
   const path = useRepo((state) => state.path)
   const head = useRepo((state) => state.status?.head)
+  const activeRunId = useRepo((state) => (state.view?.kind === 'workflowRun' ? state.view.runId : null))
   // Without a branch, as on a detached HEAD, the runs of every branch are listed.
   const branch = head && (head.type === 'branch' || head.type === 'unborn') ? head.name : ''
+  const headSha = head && head.type !== 'unborn' ? head.sha : ''
+  const [scope, setScope] = useState<'all' | 'branch'>('all')
   const [load, setLoad] = useState<Load>({ status: 'loading' })
+
+  const effectiveBranch = scope === 'branch' && branch ? branch : ''
 
   useEffect(() => {
     let cancelled = false
@@ -53,8 +57,8 @@ export function ActionsSection({ refreshKey = 0 }: { refreshKey?: number } = {})
           setLoad({ status: 'unavailable', reason: connection.reason })
           return
         }
-        const runs = await api.github.listWorkflowRuns(path, branch || undefined)
-        if (!cancelled) setLoad({ status: 'ready', runs, slug: connection.slug, branch })
+        const runs = await api.github.listWorkflowRuns(path, effectiveBranch || undefined)
+        if (!cancelled) setLoad({ status: 'ready', runs, slug: connection.slug, branch: effectiveBranch })
       } catch (error) {
         if (!cancelled) setLoad({ status: 'unavailable', reason: errorMessage(error) })
       }
@@ -62,12 +66,31 @@ export function ActionsSection({ refreshKey = 0 }: { refreshKey?: number } = {})
     return () => {
       cancelled = true
     }
-    // Reloaded for another branch, or when asked: pushes and pulls change what ran, and the
-    // list is asked for again then by the next change of branch rather than on every keystroke.
-  }, [path, branch, refreshKey])
+  }, [path, effectiveBranch, headSha, refreshKey])
+
+  const openRun = (run: WorkflowRun): void => store.getState().openView({ kind: 'workflowRun', runId: run.id, initialRun: run })
+
+  const menu = (run: WorkflowRun): MenuItem[] => [
+    { label: 'Open details', onSelect: () => openRun(run) },
+    { label: 'Open on GitHub', onSelect: () => void api.app.openExternal(run.url) },
+    ...(run.sha ? [{ label: `Show commit ${shortSha(run.sha)}`, onSelect: () => store.getState().showCommit(run.sha) }] : []),
+    { label: 'Copy link', onSelect: () => void copyText(run.url, 'Link') },
+  ]
 
   return (
     <div data-testid="actions-section">
+      {branch && load.status !== 'unavailable' && (
+        <SegmentedControl
+          label="Workflow runs to show"
+          className="og-actions__scope"
+          value={scope}
+          onChange={setScope}
+          options={[
+            { value: 'all', label: 'All' },
+            { value: 'branch', label: 'This branch', tip: `Only runs on ${branch}` },
+          ]}
+        />
+      )}
       {load.status === 'loading' && (
         <div className="og-side__note">
           <Spinner />
@@ -75,28 +98,53 @@ export function ActionsSection({ refreshKey = 0 }: { refreshKey?: number } = {})
         </div>
       )}
       {load.status === 'unavailable' && <div className="og-side__note">{load.reason}</div>}
-      {load.status === 'ready' && load.runs.length === 0 && <div className="og-side__note">No workflow runs{load.branch ? ` on ${load.branch}` : ''} yet.</div>}
+      {load.status === 'ready' && load.runs.length === 0 && (
+        <div className="og-side__note">No workflow runs{load.branch ? ` on ${load.branch}` : ''} yet.</div>
+      )}
       {load.status === 'ready' &&
         load.runs.map((run) => {
-          const state = stateOf(run)
+          const state = runStateOf(run.status, run.conclusion)
           const Icon = state.icon
+          const duration = runDuration(run)
+          const timestamp = run.updatedAt || run.createdAt
           return (
             <div
               key={run.id}
-              className="og-row og-run"
+              className={cx('og-row og-run', activeRunId === run.id && 'og-row--active')}
               data-testid={`workflow-run-${run.id}`}
-              data-state={state.label.toLowerCase().replace(' ', '-')}
+              data-state={state.stateKey}
               role="button"
               tabIndex={0}
-              data-tip={`${run.title}\n${run.event} · ${relativeTime(run.updatedAt || run.createdAt)}`}
-              onClick={() => void api.app.openExternal(run.url)}
+              data-tip={runTip(run, state.label, duration)}
+              onClick={() => openRun(run)}
               onKeyDown={(event) => {
-                if (event.key === 'Enter') void api.app.openExternal(run.url)
+                if (event.key === 'Enter' || event.key === ' ') {
+                  event.preventDefault()
+                  openRun(run)
+                }
+              }}
+              onContextMenu={(event) => {
+                event.preventDefault()
+                openContextMenu(event, menu(run))
               }}
             >
-              <Icon className={state.tone === 'running' ? 'og-run__icon og-run__icon--spin' : 'og-run__icon'} data-tone={state.tone} aria-label={state.label} />
-              <span className="og-row__label og-truncate">{run.name || run.title}</span>
-              <span className="og-run__time">{relativeTime(run.updatedAt || run.createdAt)}</span>
+              <Icon
+                className={state.tone === 'running' ? 'og-run__icon og-run__icon--spin' : 'og-run__icon'}
+                data-tone={state.tone}
+                aria-label={state.label}
+              />
+              <div className="og-run__body">
+                <div className="og-run__top">
+                  <span className="og-run__title og-truncate">{run.title || run.name}</span>
+                  <span className="og-run__time">{compactRelativeTime(timestamp)}</span>
+                </div>
+                <div className="og-run__meta">
+                  <span className="og-run__workflow og-truncate">{workflowRunLabel(run)}</span>
+                  {run.branch && <span className="og-run__ref og-truncate">{run.branch}</span>}
+                  {run.sha && <span className="og-run__sha">{shortSha(run.sha)}</span>}
+                  {duration && <span className="og-run__duration">{duration}</span>}
+                </div>
+              </div>
             </div>
           )
         })}

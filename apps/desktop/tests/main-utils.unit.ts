@@ -9,7 +9,7 @@ import { DEFAULT_SETTINGS } from '../src/shared/settings'
 import type { AppSettings } from '../src/shared/types'
 import { classifyChange, reasonFor } from '../src/main/repos'
 import { imageMimeType, retryingSignIn } from '../src/main/git'
-import { parseGitHubHosts, parseGitHubHostsText, parseWorkflowRuns, pullRequestCreateArgs, workflowRunListArgs } from '../src/main/github'
+import { parseGitHubHosts, parseGitHubHostsText, parseWorkflowRuns, pullRequestCreateArgs, readWorkflowJobs, toWorkflowRunDetails, workflowRunListArgs } from '../src/main/github'
 import { githubPage, githubSlug, hostOf, setGitHubHosts } from '../src/shared/github'
 import { AuthError, GitError, parseProgressLine } from '@opengit/core/git'
 
@@ -169,17 +169,23 @@ describe('workflowRunListArgs', () => {
     expect(args.slice(0, 4)).toEqual(['run', 'list', '--repo', 'octocat/demo'])
     expect(args.at(-2)).toBe('--json')
     expect(args.at(-1)).toContain('databaseId')
+    expect(args.at(-1)).toContain('number')
+    expect(args.at(-1)).toContain('attempt')
+    expect(args.at(-1)).toContain('startedAt')
     expect(workflowRunListArgs('octocat/demo', 'main').slice(-2)).toEqual(['--branch', 'main'])
   })
 })
 
 describe('parseWorkflowRuns', () => {
   const run = {
+    number: 48,
+    attempt: 2,
     workflowName: 'CI',
     displayTitle: 'Fix the answer',
     event: 'push',
     headBranch: 'main',
     headSha: 'abc123',
+    startedAt: '2026-11-01T10:00:30Z',
     createdAt: '2026-11-01T10:00:00Z',
     updatedAt: '2026-11-01T10:03:00Z',
     url: 'https://github.com/octocat/demo/actions/runs/1',
@@ -204,11 +210,16 @@ describe('parseWorkflowRuns', () => {
     ])
     expect(runs[0]).toMatchObject({
       id: 1,
+      runNumber: 48,
+      attempt: 2,
       name: 'CI',
       title: 'Fix the answer',
       event: 'push',
       branch: 'main',
       sha: 'abc123',
+      actor: '',
+      actorAvatarUrl: '',
+      startedAt: Date.parse('2026-11-01T10:00:30Z'),
       createdAt: Date.parse('2026-11-01T10:00:00Z'),
       updatedAt: Date.parse('2026-11-01T10:03:00Z'),
     })
@@ -216,6 +227,83 @@ describe('parseWorkflowRuns', () => {
 
   it('leaves out a run that has no identifier or no address', () => {
     expect(parseWorkflowRuns(JSON.stringify([{ ...run, databaseId: 1 }, { ...run, url: undefined }]))).toHaveLength(1)
+  })
+})
+
+describe('readWorkflowJobs and toWorkflowRunDetails', () => {
+  it('parses jobs and sorted steps, normalizing status and conclusion', () => {
+    const jobs = readWorkflowJobs([
+      {
+        id: 101,
+        name: 'Build and test',
+        status: 'completed',
+        conclusion: 'failure',
+        started_at: '2026-11-01T10:01:00Z',
+        completed_at: '2026-11-01T10:03:00Z',
+        runner_name: 'ubuntu-latest',
+        html_url: 'https://github.com/octocat/demo/actions/runs/1/job/101',
+        steps: [
+          { name: 'Run tests', number: 2, status: 'completed', conclusion: 'failure', started_at: '2026-11-01T10:02:00Z', completed_at: '2026-11-01T10:03:00Z' },
+          { name: 'Checkout', number: 1, status: 'completed', conclusion: 'success', started_at: '2026-11-01T10:01:00Z', completed_at: '2026-11-01T10:02:00Z' },
+        ],
+      },
+      {
+        id: 102,
+        name: 'Lint',
+        status: 'in_progress',
+        conclusion: 'success',
+        started_at: '2026-11-01T10:01:00Z',
+        completed_at: null,
+        runner_name: null,
+        html_url: 'https://github.com/octocat/demo/actions/runs/1/job/102',
+        steps: [{ name: 'ESLint', number: 1, status: 'waiting', conclusion: 'failure' }],
+      },
+      { id: undefined as unknown as number, name: 'Malformed' },
+    ])
+
+    expect(jobs).toHaveLength(2)
+    expect(jobs[0]).toMatchObject({
+      id: 101,
+      name: 'Build and test',
+      status: 'completed',
+      conclusion: 'failure',
+      runnerName: 'ubuntu-latest',
+    })
+    expect(jobs[0].steps.map((step) => [step.number, step.name, step.conclusion])).toEqual([
+      [1, 'Checkout', 'success'],
+      [2, 'Run tests', 'failure'],
+    ])
+    expect(jobs[1].conclusion).toBeNull()
+    expect(jobs[1].steps[0]).toMatchObject({ number: 1, status: 'queued', conclusion: null })
+
+    const details = toWorkflowRunDetails(
+      {
+        id: 1,
+        run_number: 48,
+        run_attempt: 1,
+        name: 'CI',
+        display_title: 'Fix the answer',
+        status: 'completed',
+        conclusion: 'failure',
+        event: 'push',
+        head_branch: 'main',
+        head_sha: 'abc123',
+        actor: { login: 'ada', avatar_url: 'https://example.com/ada.png' },
+        run_started_at: '2026-11-01T10:00:30Z',
+        created_at: '2026-11-01T10:00:00Z',
+        updated_at: '2026-11-01T10:03:00Z',
+        html_url: 'https://github.com/octocat/demo/actions/runs/1',
+      },
+      [{ id: 101, name: 'Build and test', status: 'completed', conclusion: 'failure' }],
+    )
+    expect(details).toMatchObject({
+      id: 1,
+      runNumber: 48,
+      actor: 'ada',
+      actorAvatarUrl: 'https://example.com/ada.png',
+    })
+    expect(details.jobs).toHaveLength(1)
+    expect(() => toWorkflowRunDetails({ id: undefined as unknown as number }, [])).toThrow(/invalid workflow run/i)
   })
 })
 

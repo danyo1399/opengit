@@ -22,7 +22,7 @@ import type {
   WorkingTreeStatus,
   Worktree,
 } from '@opengit/core'
-import type { AppSettings, RepoChangeReason, RepoInfo } from '@shared/types'
+import type { AppSettings, RepoChangeReason, RepoInfo, WorkflowRun } from '@shared/types'
 import type { AgentHooks, AgentStatus } from '@shared/agentStatus'
 import { gitContextKey, type AgentGitContext } from '@shared/agentChat'
 import { api, errorMessage } from '@renderer/api/client'
@@ -43,6 +43,8 @@ export type CenterView =
   | { kind: 'issue'; number: number; key?: string; tracker?: 'jira' | 'trello' }
   /** A pull request of the repository on GitHub, by its number. */
   | { kind: 'pullRequest'; number: number }
+  /** A run of a GitHub Actions workflow, by its database ID. */
+  | { kind: 'workflowRun'; runId: number; initialRun?: WorkflowRun }
 
 /** A set of changes to show as a diff. */
 export type DiffTarget =

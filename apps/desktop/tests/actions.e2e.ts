@@ -12,15 +12,28 @@ afterEach(async () => {
   await cleanupFixtures()
 })
 
-const run = (id: number, name: string, title: string, status: string, conclusion: string | null, minutesAgo: number) => ({
+const run = (
+  id: number,
+  runNumber: number,
+  name: string,
+  title: string,
+  status: string,
+  conclusion: string | null,
+  branch: string,
+  minutesAgo: number,
+  sha = 'a8cd387' + '0'.repeat(33),
+) => ({
   databaseId: id,
+  number: runNumber,
+  attempt: 1,
   workflowName: name,
   displayTitle: title,
   status,
   conclusion,
   event: 'push',
-  headBranch: 'main',
-  headSha: 'a'.repeat(40),
+  headBranch: branch,
+  headSha: sha,
+  startedAt: new Date(Date.now() - (minutesAgo + 2) * 60_000).toISOString(),
   createdAt: new Date(Date.now() - (minutesAgo + 3) * 60_000).toISOString(),
   updatedAt: new Date(Date.now() - minutesAgo * 60_000).toISOString(),
   url: `https://github.com/octocat/demo/actions/runs/${id}`,
@@ -28,17 +41,95 @@ const run = (id: number, name: string, title: string, status: string, conclusion
 
 /**
  * A stand-in for the GitHub CLI, first on the app's PATH: signed in as anyone, it answers the
- * one request opengit makes for workflow runs, and records what it was asked. It says nothing of
- * GitHub itself, only of opengit's side of the exchange.
+ * requests opengit makes for workflow runs and run details, and records what it was asked.
  */
-async function standInGh(fixture: Fixture, onMain: unknown[], onFeature: unknown[]): Promise<string> {
+async function standInGh(fixture: Fixture, allRuns: unknown[], onMain: unknown[], onFeature: unknown[]): Promise<string> {
   const bin = fixture.path('bin')
   const log = fixture.path('gh.log')
-  const main = fixture.path('runs-main.json')
-  const feature = fixture.path('runs-feature.json')
+  const allFile = fixture.path('runs-all.json')
+  const mainFile = fixture.path('runs-main.json')
+  const featureFile = fixture.path('runs-feature.json')
+  const runDetailFile = fixture.path('run-detail.json')
+  const jobsFile = fixture.path('run-jobs.json')
   await fs.mkdir(bin, { recursive: true })
-  await fs.writeFile(main, JSON.stringify(onMain))
-  await fs.writeFile(feature, JSON.stringify(onFeature))
+  await fs.writeFile(allFile, JSON.stringify(allRuns))
+  await fs.writeFile(mainFile, JSON.stringify(onMain))
+  await fs.writeFile(featureFile, JSON.stringify(onFeature))
+  await fs.writeFile(
+    runDetailFile,
+    JSON.stringify({
+      id: 2,
+      run_number: 6,
+      run_attempt: 1,
+      name: 'Release',
+      display_title: 'Switch macOS workflows to macos-26-intel runner',
+      status: 'completed',
+      conclusion: 'failure',
+      event: 'push',
+      head_branch: 'v0.1.1',
+      head_sha: 'a8cd387' + '0'.repeat(33),
+      actor: { login: 'danyo1399', avatar_url: '' },
+      run_started_at: new Date(Date.now() - 8 * 60_000).toISOString(),
+      created_at: new Date(Date.now() - 9 * 60_000).toISOString(),
+      updated_at: new Date(Date.now() - 5 * 60_000).toISOString(),
+      html_url: 'https://github.com/octocat/demo/actions/runs/2',
+    }),
+  )
+  await fs.writeFile(
+    jobsFile,
+    JSON.stringify({
+      jobs: [
+        {
+          id: 201,
+          name: 'Build macOS',
+          status: 'completed',
+          conclusion: 'failure',
+          started_at: new Date(Date.now() - 8 * 60_000).toISOString(),
+          completed_at: new Date(Date.now() - 5 * 60_000).toISOString(),
+          runner_name: 'macos-26-intel',
+          html_url: 'https://github.com/octocat/demo/actions/runs/2/job/201',
+          steps: [
+            {
+              name: 'Checkout',
+              number: 1,
+              status: 'completed',
+              conclusion: 'success',
+              started_at: new Date(Date.now() - 8 * 60_000).toISOString(),
+              completed_at: new Date(Date.now() - 7 * 60_000).toISOString(),
+            },
+            {
+              name: 'Package DMG',
+              number: 2,
+              status: 'completed',
+              conclusion: 'failure',
+              started_at: new Date(Date.now() - 7 * 60_000).toISOString(),
+              completed_at: new Date(Date.now() - 5 * 60_000).toISOString(),
+            },
+          ],
+        },
+        {
+          id: 202,
+          name: 'Verify checksums',
+          status: 'completed',
+          conclusion: 'success',
+          started_at: new Date(Date.now() - 8 * 60_000).toISOString(),
+          completed_at: new Date(Date.now() - 6 * 60_000).toISOString(),
+          runner_name: 'ubuntu-latest',
+          html_url: 'https://github.com/octocat/demo/actions/runs/2/job/202',
+          steps: [
+            {
+              name: 'Check SHA256',
+              number: 1,
+              status: 'completed',
+              conclusion: 'success',
+              started_at: new Date(Date.now() - 8 * 60_000).toISOString(),
+              completed_at: new Date(Date.now() - 6 * 60_000).toISOString(),
+            },
+          ],
+        },
+      ],
+    }),
+  )
   await fs.writeFile(
     path.join(bin, 'gh'),
     [
@@ -46,8 +137,14 @@ async function standInGh(fixture: Fixture, onMain: unknown[], onFeature: unknown
       `echo "gh $*" >> '${log}'`,
       'case "$1 $2" in',
       '  "api user") echo ada ;;',
+      '  "api --method")',
+      '    case "$4" in',
+      `      repos/*/actions/runs/*/jobs*) cat '${jobsFile}' ;;`,
+      `      repos/*/actions/runs/*) cat '${runDetailFile}' ;;`,
+      '      *) echo "unexpected api: $*" >&2; exit 1 ;;',
+      '    esac ;;',
       '  "pr list") echo "[]" ;;',
-      `  "run list") case "$*" in *--branch\\ feature*) cat '${feature}' ;; *) cat '${main}' ;; esac ;;`,
+      `  "run list") case "$*" in *--branch\\ feature*) cat '${featureFile}' ;; *--branch\\ main*) cat '${mainFile}' ;; *) cat '${allFile}' ;; esac ;;`,
       '  *) echo "unexpected: $*" >&2; exit 1 ;;',
       'esac',
       '',
@@ -75,39 +172,82 @@ async function open(fixture: Fixture, options: { path?: string } = {}): Promise<
 }
 
 describe('GitHub Actions', () => {
-  test('lists the workflow runs of the current branch, follows a change of branch, and refreshes on request', async () => {
+  test('lists all repository runs by default, filters by branch on request, opens run details, and refreshes', async () => {
     const fixture = await repository()
-    const bin = await standInGh(
-      fixture,
-      [run(1, 'CI', 'Fix the answer', 'completed', 'success', 5), run(2, 'CI', 'Break the answer', 'completed', 'failure', 60), run(3, 'CI', 'Try again', 'in_progress', null, 1)],
-      [run(4, 'Deploy', 'Ship the feature', 'completed', 'success', 30)],
-    )
+    const ciMain = run(1, 48, 'CI', 'Switch macOS workflows to macos-26-intel runner', 'in_progress', null, 'main', 3)
+    const releaseTag = run(2, 6, 'Release', 'Switch macOS workflows to macos-26-intel runner', 'completed', 'failure', 'v0.1.1', 5)
+    const ciOlder = run(3, 47, 'CI', 'Fix build cache', 'completed', 'success', 'main', 60)
+    const featureRun = run(4, 12, 'Deploy', 'Ship the feature', 'completed', 'success', 'feature', 30)
+
+    const bin = await standInGh(fixture, [ciMain, releaseTag, ciOlder], [ciMain, ciOlder], [featureRun])
     const { page } = await open(fixture, { path: bin })
     const section = page.locator('[data-section="actions"]')
     await section.waitFor()
 
-    // One run per row, with how it ended and when.
+    // By default (All), both the main CI run and the tag-triggered Release run appear with rich metadata.
     const first = section.getByTestId('workflow-run-1')
+    const second = section.getByTestId('workflow-run-2')
     await first.waitFor()
-    expect(await first.innerText()).toContain('CI')
-    expect(await first.getAttribute('data-state')).toBe('succeeded')
-    expect(await section.getByTestId('workflow-run-2').getAttribute('data-state')).toBe('failed')
-    expect(await section.getByTestId('workflow-run-3').getAttribute('data-state')).toBe('running')
+    await second.waitFor()
     expect(await section.locator('[data-testid^="workflow-run-"]').count()).toBe(3)
-    // The run's commit message is in the row's tip, and the branch the list is of under the rows.
-    expect(await first.getAttribute('data-tip')).toContain('Fix the answer')
+
+    const firstText = await first.innerText()
+    expect(firstText).toContain('Switch macOS workflows to macos-26-intel runner')
+    expect(firstText).toContain('CI #48')
+    expect(firstText).toContain('main')
+    expect(firstText).toContain('a8cd387')
+    expect(await first.getAttribute('data-state')).toBe('running')
+
+    const secondText = await second.innerText()
+    expect(secondText).toContain('Release #6')
+    expect(secondText).toContain('v0.1.1')
+    expect(secondText).toContain('a8cd387')
+    expect(await second.getAttribute('data-state')).toBe('failed')
+
+    expect(await first.getAttribute('data-tip')).toContain('Switch macOS workflows to macos-26-intel runner')
+    await expect.poll(() => section.locator('.og-side__foot').innerText()).toContain('octocat/demo')
+
+    const initialLog = await fs.readFile(fixture.path('gh.log'), 'utf8')
+    expect(initialLog.split('\n').filter(Boolean)[0]).toBe('gh api user --jq .login')
+    expect(initialLog).toContain(
+      'gh run list --repo octocat/demo --limit 30 --json databaseId,number,attempt,workflowName,displayTitle,status,conclusion,event,headBranch,headSha,startedAt,createdAt,updatedAt,url',
+    )
+    expect(initialLog).not.toContain('--branch main')
+
+    // Clicking a run opens its details view in the centre pane with jobs and steps.
+    await second.click()
+    const detailsView = page.getByTestId('workflow-run-view')
+    await detailsView.waitFor()
+    const failedJob = page.getByTestId('workflow-job-201')
+    await failedJob.waitFor()
+    expect(await page.getByTestId('workflow-run-title').innerText()).toContain('Release #6')
+    expect(await page.getByTestId('workflow-run-state').innerText()).toContain('Failed')
+    expect(await detailsView.innerText()).toContain('danyo1399')
+    expect(await detailsView.innerText()).toContain('v0.1.1')
+    expect(await detailsView.innerText()).toContain('a8cd387')
+    expect(await failedJob.innerText()).toContain('Build macOS')
+    expect(await failedJob.innerText()).toContain('macos-26-intel')
+    expect(await failedJob.innerText()).toContain('Package DMG')
+    await page.getByTestId('workflow-job-202').waitFor()
+
+    await page.getByTestId('close-view').click()
+    await detailsView.waitFor({ state: 'detached' })
+
+    // Switching scope to This branch filters by the current branch.
+    await section.getByRole('radio', { name: 'This branch' }).click()
+    await waitFor(
+      () => section.locator('[data-testid^="workflow-run-"]').count(),
+      (count) => count === 2,
+      'only main runs to be listed',
+    )
+    expect(await section.getByTestId('workflow-run-2').count()).toBe(0)
     await expect.poll(() => section.locator('.og-side__foot').innerText()).toContain('octocat/demo · main')
 
-    // Asked of the CLI for this branch, with the signed-in user known first.
-    const log = await fs.readFile(fixture.path('gh.log'), 'utf8')
-    expect(log.split('\n').filter(Boolean)[0]).toBe('gh api user --jq .login')
-    expect(log).toContain('gh run list --repo octocat/demo --limit 20 --json databaseId,workflowName,displayTitle,status,conclusion,event,headBranch,headSha,createdAt,updatedAt,url --branch main')
-
-    // On another branch, the runs of that branch.
+    // On another branch, This branch follows the change of branch.
     await page.locator('[data-branch="feature"]').dblclick()
     await section.getByTestId('workflow-run-4').waitFor()
     expect(await section.locator('[data-testid^="workflow-run-"]').count()).toBe(1)
-    expect(await section.getByTestId('workflow-run-4').innerText()).toContain('Deploy')
+    expect(await section.getByTestId('workflow-run-4').innerText()).toContain('Deploy #12')
     await expect.poll(() => section.locator('.og-side__foot').innerText()).toContain('octocat/demo · feature')
 
     // Refreshed on request from the section header.

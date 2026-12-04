@@ -20,6 +20,7 @@ import { BlameView } from './BlameView'
 import { DiffPage } from './DiffPage'
 import { IssueView } from './IssueView'
 import { PullRequestView } from './PullRequestView'
+import { WorkflowRunView } from './WorkflowRunView'
 import { FileHistoryView } from './FileHistoryView'
 import { FileView } from './FileView'
 import { GraphView } from './GraphView'
@@ -163,6 +164,8 @@ function Center({ view }: { view: CenterView }) {
     case 'pullRequest':
       // Keyed by number: another pull request starts with nothing of this one.
       return <PullRequestView key={view.number} number={view.number} />
+    case 'workflowRun':
+      return <WorkflowRunView key={view.runId} runId={view.runId} initialRun={view.initialRun} />
   }
 }
 

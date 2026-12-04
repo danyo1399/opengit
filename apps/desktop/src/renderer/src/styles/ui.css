@@ -1090,6 +1090,26 @@
   line-height: 1;
 }
 
+.og-badge--danger {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.og-badge--warning {
+  background: color-mix(in srgb, var(--warning) 20%, transparent);
+  color: var(--warning);
+}
+
+.og-badge--accent {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.og-badge--ok {
+  background: var(--success-soft);
+  color: var(--success);
+}
+
 .og-truncate {
   min-width: 0;
   overflow: hidden;

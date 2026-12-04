@@ -1,0 +1,159 @@
+/* Workflow run details view in the centre pane. */
+
+.og-runview__badge-icon {
+  width: 11px;
+  height: 11px;
+  margin-right: 4px;
+}
+
+.og-runview__commit-btn {
+  padding: 1px 6px;
+  border: 0;
+  border-radius: var(--radius);
+  background: var(--bg-raised);
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  cursor: pointer;
+}
+
+.og-runview__commit-btn:hover {
+  background: var(--bg-hover);
+  text-decoration: underline;
+}
+
+.og-runview__heading-summary {
+  font-weight: 500;
+  text-transform: none;
+  letter-spacing: 0;
+  color: var(--text-faint);
+}
+
+.og-runview__loading,
+.og-runview__empty {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 0;
+  font-size: var(--font-size-sm);
+  color: var(--text-muted);
+}
+
+.og-runview__error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 12px;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--danger) 40%, transparent);
+  border-radius: var(--radius);
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: var(--font-size-sm);
+}
+
+.og-runview__jobs {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.og-runview__job {
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-lg);
+  background: var(--bg-panel);
+  overflow: hidden;
+}
+
+.og-runview__job-bar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding-right: 6px;
+  background: var(--bg-raised);
+}
+
+.og-runview__job-header {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 8px 8px 8px 10px;
+  border: 0;
+  background: transparent;
+  color: var(--text-strong);
+  font: inherit;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.og-runview__job-header:hover {
+  background: var(--bg-hover);
+}
+
+.og-runview__job-header .og-run__icon {
+  margin: 0;
+}
+
+.og-runview__job-name {
+  flex: 1;
+  min-width: 0;
+}
+
+.og-runview__job-runner {
+  flex: none;
+  font-family: var(--font-mono);
+  font-weight: 500;
+}
+
+.og-runview__duration {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  font-weight: 400;
+  color: var(--text-faint);
+}
+
+.og-runview__steps {
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--border-soft);
+  padding: 4px 0;
+}
+
+.og-runview__step {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 4px 12px 4px 28px;
+  font-size: var(--font-size-sm);
+  color: var(--text);
+}
+
+.og-runview__step .og-run__icon {
+  margin: 0;
+}
+
+.og-runview__step--danger {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.og-runview__step-num {
+  flex: none;
+  width: 20px;
+  text-align: right;
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  color: var(--text-faint);
+}
+
+.og-runview__step-name {
+  flex: 1;
+  min-width: 0;
+}

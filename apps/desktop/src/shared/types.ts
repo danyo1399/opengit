@@ -365,6 +365,10 @@ export interface PullRequest {
 /** A run of a GitHub Actions workflow, as `gh run list` reports it. */
 export interface WorkflowRun {
   id: number
+  /** Run number within the workflow, e.g. 48 for `CI #48`; 0 when unavailable. */
+  runNumber: number
+  /** Attempt number of the workflow run; defaults to 1. */
+  attempt: number
   /** The workflow's name. */
   name: string
   /** The first line of the commit's message. */
@@ -378,9 +382,40 @@ export interface WorkflowRun {
   branch: string
   /** The commit the run is of. */
   sha: string
+  /** GitHub login of who triggered the run; empty when unavailable. */
+  actor: string
+  /** Avatar URL of who triggered the run; empty when unavailable. */
+  actorAvatarUrl: string
+  /** Epoch milliseconds when execution started; 0 when unavailable. */
+  startedAt: number
   createdAt: number
   updatedAt: number
   url: string
+}
+
+export interface WorkflowStep {
+  name: string
+  number: number
+  status: 'queued' | 'in_progress' | 'completed'
+  conclusion: WorkflowRun['conclusion']
+  startedAt: number
+  completedAt: number
+}
+
+export interface WorkflowJob {
+  id: number
+  name: string
+  status: 'queued' | 'in_progress' | 'completed'
+  conclusion: WorkflowRun['conclusion']
+  startedAt: number
+  completedAt: number
+  runnerName: string
+  url: string
+  steps: WorkflowStep[]
+}
+
+export interface WorkflowRunDetails extends WorkflowRun {
+  jobs: WorkflowJob[]
 }
 
 export interface Issue {

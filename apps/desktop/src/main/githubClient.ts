@@ -563,37 +563,83 @@ export async function setIssueState(credential: Credential, slug: string, number
 }
 
 /** A run as the REST API answers for it. */
-interface RestRun {
+export interface RestRun {
   id: number
+  run_number?: number
+  run_attempt?: number
   name?: string
   display_title?: string
   status?: string
   conclusion?: string | null
   event?: string
-  head_branch?: string
+  head_branch?: string | null
   head_sha?: string
+  actor?: { login?: string; avatar_url?: string } | null
+  run_started_at?: string | null
   created_at?: string
   updated_at?: string
   html_url?: string
+}
+
+/** One step inside a job as the REST API answers for it. */
+export interface RestJobStep {
+  name?: string
+  number?: number
+  status?: string
+  conclusion?: string | null
+  started_at?: string | null
+  completed_at?: string | null
+}
+
+/** One job inside a workflow run as the REST API answers for it. */
+export interface RestJob {
+  id: number
+  name?: string
+  status?: string
+  conclusion?: string | null
+  started_at?: string | null
+  completed_at?: string | null
+  runner_name?: string | null
+  html_url?: string
+  steps?: RestJobStep[]
+}
+
+/** A REST workflow run put in the shape `gh run list --json` prints it. Pure. */
+export function toGhRun(run: RestRun): Record<string, unknown> {
+  return {
+    databaseId: run.id,
+    number: run.run_number,
+    attempt: run.run_attempt,
+    workflowName: run.name,
+    displayTitle: run.display_title,
+    status: run.status,
+    conclusion: run.conclusion,
+    event: run.event,
+    headBranch: run.head_branch ?? '',
+    headSha: run.head_sha ?? '',
+    actor: run.actor?.login ?? '',
+    actorAvatarUrl: run.actor?.avatar_url ?? '',
+    startedAt: run.run_started_at ?? '',
+    createdAt: run.created_at,
+    updatedAt: run.updated_at,
+    url: run.html_url,
+  }
 }
 
 /** Recent runs of the repository's workflows, in the shape `gh run list --json` prints them. */
 export async function listWorkflowRuns(credential: Credential, slug: string, limit: number, branch?: string): Promise<Record<string, unknown>[]> {
   const query = new URLSearchParams({ per_page: String(limit), ...(branch ? { branch } : {}) })
   const { value } = await rest<{ workflow_runs?: RestRun[] }>(credential, 'GET', `${repoPath(slug)}/actions/runs?${query}`)
-  return (value?.workflow_runs ?? []).map((run) => ({
-    databaseId: run.id,
-    workflowName: run.name,
-    displayTitle: run.display_title,
-    status: run.status,
-    conclusion: run.conclusion,
-    event: run.event,
-    headBranch: run.head_branch,
-    headSha: run.head_sha,
-    createdAt: run.created_at,
-    updatedAt: run.updated_at,
-    url: run.html_url,
-  }))
+  return (value?.workflow_runs ?? []).map(toGhRun)
+}
+
+/** One workflow run together with its jobs and steps. */
+export async function viewWorkflowRun(requester: Requester, slug: string, runId: number): Promise<{ run: RestRun; jobs: RestJob[] }> {
+  const [run, jobsResponse] = await Promise.all([
+    requester.rest<RestRun>('GET', `${repoPath(slug)}/actions/runs/${runId}`),
+    requester.rest<{ jobs?: RestJob[] }>('GET', `${repoPath(slug)}/actions/runs/${runId}/jobs?per_page=100`),
+  ])
+  return { run, jobs: jobsResponse?.jobs ?? [] }
 }
 
 /** A repository as the REST API lists it; only the parts that are read. */

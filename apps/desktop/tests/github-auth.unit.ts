@@ -32,6 +32,7 @@ import {
   repositoryNameFor,
   tokenRequester,
   listWorkflowRuns,
+  viewWorkflowRun,
   pollDeviceToken,
   pullRequestSearch,
   refreshOAuthToken,
@@ -42,7 +43,7 @@ import {
   tokenOwner,
   repositoryAccessError,
 } from '../src/main/githubClient'
-import { checkStoredTokens, createGitHubApi, findGitHubAccessHint, findPullRequestTemplate, findRefusedAccessHint, findRefusedSignInHint, ghRestArgs, parseRepositoryLines, pullRequestCreateArgs, readWorkflowRuns, repositoryListArgs, stopTokenRefreshTimer } from '../src/main/github'
+import { checkStoredTokens, createGitHubApi, findGitHubAccessHint, findPullRequestTemplate, findRefusedAccessHint, findRefusedSignInHint, ghRestArgs, parseRepositoryLines, pullRequestCreateArgs, readWorkflowRuns, repositoryListArgs, stopTokenRefreshTimer, toWorkflowRunDetails } from '../src/main/github'
 import { mkdirSync } from 'node:fs'
 
 const grant = { url: 'https://github.com', username: 'ada', token: 'gho_secret' }
@@ -387,15 +388,95 @@ describe('the GitHub API, asked with a token', () => {
     answers.set('GET /repos/octocat/demo/actions/runs', () => ({
       json: {
         workflow_runs: [
-          { id: 9, name: 'CI', display_title: 'Answer', status: 'completed', conclusion: 'success', event: 'push', head_branch: 'main', head_sha: 'abc', created_at: '2026-11-01T10:00:00Z', updated_at: '2026-11-01T10:05:00Z', html_url: 'https://github.com/octocat/demo/actions/runs/9' },
+          {
+            id: 9,
+            run_number: 48,
+            run_attempt: 1,
+            name: 'CI',
+            display_title: 'Answer',
+            status: 'completed',
+            conclusion: 'success',
+            event: 'push',
+            head_branch: 'main',
+            head_sha: 'abc',
+            actor: { login: 'ada', avatar_url: 'https://example.com/ada.png' },
+            run_started_at: '2026-11-01T10:01:00Z',
+            created_at: '2026-11-01T10:00:00Z',
+            updated_at: '2026-11-01T10:05:00Z',
+            html_url: 'https://github.com/octocat/demo/actions/runs/9',
+          },
         ],
       },
     }))
     const runs = readWorkflowRuns(await listWorkflowRuns(credential, 'octocat/demo', 20, 'main'))
     expect(runs).toEqual([
-      { id: 9, name: 'CI', title: 'Answer', status: 'completed', conclusion: 'success', event: 'push', branch: 'main', sha: 'abc', createdAt: Date.parse('2026-11-01T10:00:00Z'), updatedAt: Date.parse('2026-11-01T10:05:00Z'), url: 'https://github.com/octocat/demo/actions/runs/9' },
+      {
+        id: 9,
+        runNumber: 48,
+        attempt: 1,
+        name: 'CI',
+        title: 'Answer',
+        status: 'completed',
+        conclusion: 'success',
+        event: 'push',
+        branch: 'main',
+        sha: 'abc',
+        actor: 'ada',
+        actorAvatarUrl: 'https://example.com/ada.png',
+        startedAt: Date.parse('2026-11-01T10:01:00Z'),
+        createdAt: Date.parse('2026-11-01T10:00:00Z'),
+        updatedAt: Date.parse('2026-11-01T10:05:00Z'),
+        url: 'https://github.com/octocat/demo/actions/runs/9',
+      },
     ])
     expect(asked[0].path).toBe('/repos/octocat/demo/actions/runs?per_page=20&branch=main')
+  })
+
+  it('reads a workflow run and its jobs from the REST API', async () => {
+    answers.set('GET /repos/octocat/demo/actions/runs/9', () => ({
+      json: {
+        id: 9,
+        run_number: 48,
+        run_attempt: 2,
+        name: 'CI',
+        display_title: 'Answer',
+        status: 'completed',
+        conclusion: 'failure',
+        event: 'push',
+        head_branch: 'main',
+        head_sha: 'abc',
+        actor: { login: 'ada', avatar_url: 'https://example.com/ada.png' },
+        run_started_at: '2026-11-01T10:01:00Z',
+        created_at: '2026-11-01T10:00:00Z',
+        updated_at: '2026-11-01T10:05:00Z',
+        html_url: 'https://github.com/octocat/demo/actions/runs/9',
+      },
+    }))
+    answers.set('GET /repos/octocat/demo/actions/runs/9/jobs', () => ({
+      json: {
+        jobs: [
+          {
+            id: 50,
+            name: 'test',
+            status: 'completed',
+            conclusion: 'failure',
+            started_at: '2026-11-01T10:01:10Z',
+            completed_at: '2026-11-01T10:04:50Z',
+            runner_name: 'GitHub Actions 2',
+            html_url: 'https://github.com/octocat/demo/actions/runs/9/job/50',
+            steps: [{ name: 'Test', number: 1, status: 'completed', conclusion: 'failure', started_at: '2026-11-01T10:02:00Z', completed_at: '2026-11-01T10:04:45Z' }],
+          },
+        ],
+      },
+    }))
+    const raw = await viewWorkflowRun(tokenRequester(credential), 'octocat/demo', 9)
+    const details = toWorkflowRunDetails(raw.run, raw.jobs)
+    expect(details.runNumber).toBe(48)
+    expect(details.attempt).toBe(2)
+    expect(details.actor).toBe('ada')
+    expect(details.jobs).toHaveLength(1)
+    expect(details.jobs[0]).toMatchObject({ id: 50, name: 'test', runnerName: 'GitHub Actions 2', conclusion: 'failure' })
+    expect(details.jobs[0].steps[0]).toMatchObject({ number: 1, name: 'Test', conclusion: 'failure' })
   })
 
   it('lists every page of the repositories the user can reach, most recently pushed first, and stops at a short page', async () => {

@@ -10,7 +10,7 @@ import { promises as fs } from 'node:fs'
 import { join } from 'node:path'
 import * as core from '@opengit/core/git'
 import type { GitHubApi } from '../shared/api'
-import type { CreatePullRequestInput, GitHubAccount, GitHubAccounts, GitHubConnection, GitHubHost, GitHubOwner, GitHubRepository, Issue, IssueComment, IssueDetails, PullRequest, PullRequestDetails, WorkflowRun } from '../shared/types'
+import type { CreatePullRequestInput, GitHubAccount, GitHubAccounts, GitHubConnection, GitHubHost, GitHubOwner, GitHubRepository, Issue, IssueComment, IssueDetails, PullRequest, PullRequestDetails, WorkflowJob, WorkflowRun, WorkflowRunDetails, WorkflowStep } from '../shared/types'
 import { pooled } from './concurrency'
 import { findExecutable } from './tooling'
 import { githubPage, githubSlug, hostOf, isEnterpriseHost, setGitHubHosts, type IssueState } from '../shared/github'
@@ -54,21 +54,26 @@ const PR_FIELDS = [
 const PR_VIEW_FIELDS = `body,${PR_FIELDS}`
 
 /** Fields of `gh run list --json` that opengit reads. */
-const RUN_FIELDS = 'databaseId,workflowName,displayTitle,status,conclusion,event,headBranch,headSha,createdAt,updatedAt,url'
+const RUN_FIELDS = 'databaseId,number,attempt,workflowName,displayTitle,status,conclusion,event,headBranch,headSha,startedAt,createdAt,updatedAt,url'
 
 /** How many workflow runs are listed. */
-const RUN_LIMIT = 20
+const RUN_LIMIT = 30
 
 /** The arguments that list a repository's recent runs of GitHub Actions workflows, for one branch when one is given. */
 export function workflowRunListArgs(slug: string, branch?: string): string[] {
   return ['run', 'list', '--repo', slug, '--limit', String(RUN_LIMIT), '--json', RUN_FIELDS, ...(branch ? ['--branch', branch] : [])]
 }
 
-/** The outcome of a finished run, as the interface names it; `other` for the rest. */
+/** The outcome of a finished run, job, or step as the interface names it; `other` for the rest. */
 function conclusionOf(value: unknown): WorkflowRun['conclusion'] {
   return value === 'success' || value === 'failure' || value === 'cancelled' || value === 'skipped' || value === 'neutral' || value === 'timed_out'
     ? value
     : 'other'
+}
+
+/** Normalize the execution status of a run, job, or step. */
+function runStatusOf(value: unknown): WorkflowRun['status'] {
+  return value === 'completed' ? 'completed' : value === 'in_progress' ? 'in_progress' : 'queued'
 }
 
 /**
@@ -85,10 +90,18 @@ export function readWorkflowRuns(listed: readonly Record<string, unknown>[]): Wo
   const runs: WorkflowRun[] = []
   for (const run of listed) {
     if (typeof run.databaseId !== 'number' || typeof run.url !== 'string') continue
-    const status = run.status === 'completed' ? 'completed' : run.status === 'in_progress' ? 'in_progress' : 'queued'
+    const status = runStatusOf(run.status)
     const text = (value: unknown): string => (typeof value === 'string' ? value : '')
+    const actor =
+      typeof run.actor === 'string'
+        ? run.actor
+        : typeof (run.actor as { login?: unknown } | null)?.login === 'string'
+          ? String((run.actor as { login: string }).login)
+          : ''
     runs.push({
       id: run.databaseId,
+      runNumber: typeof run.number === 'number' && Number.isFinite(run.number) ? run.number : 0,
+      attempt: typeof run.attempt === 'number' && Number.isFinite(run.attempt) && run.attempt > 0 ? run.attempt : 1,
       name: text(run.workflowName),
       title: text(run.displayTitle),
       status,
@@ -96,12 +109,58 @@ export function readWorkflowRuns(listed: readonly Record<string, unknown>[]): Wo
       event: text(run.event),
       branch: text(run.headBranch),
       sha: text(run.headSha),
+      actor,
+      actorAvatarUrl: text(run.actorAvatarUrl),
+      startedAt: Date.parse(text(run.startedAt)) || 0,
       createdAt: Date.parse(text(run.createdAt)) || 0,
       updatedAt: Date.parse(text(run.updatedAt)) || 0,
       url: run.url,
     })
   }
   return runs
+}
+
+/** Parse workflow jobs and their steps from GitHub's REST `/actions/runs/{id}/jobs` payload. Pure. */
+export function readWorkflowJobs(listed: readonly client.RestJob[]): WorkflowJob[] {
+  const text = (value: unknown): string => (typeof value === 'string' ? value : '')
+  const time = (value: unknown): number => Date.parse(text(value)) || 0
+  const jobs: WorkflowJob[] = []
+  for (const job of listed) {
+    if (typeof job.id !== 'number') continue
+    const status = runStatusOf(job.status)
+    const steps: WorkflowStep[] = (Array.isArray(job.steps) ? job.steps : [])
+      .map((step, index) => {
+        const stepStatus = runStatusOf(step.status)
+        return {
+          name: text(step.name) || `Step ${index + 1}`,
+          number: typeof step.number === 'number' && Number.isFinite(step.number) ? step.number : index + 1,
+          status: stepStatus,
+          conclusion: stepStatus === 'completed' ? conclusionOf(step.conclusion) : null,
+          startedAt: time(step.started_at),
+          completedAt: time(step.completed_at),
+        }
+      })
+      .sort((a, b) => a.number - b.number)
+    jobs.push({
+      id: job.id,
+      name: text(job.name) || `Job #${job.id}`,
+      status,
+      conclusion: status === 'completed' ? conclusionOf(job.conclusion) : null,
+      startedAt: time(job.started_at),
+      completedAt: time(job.completed_at),
+      runnerName: text(job.runner_name),
+      url: text(job.html_url),
+      steps,
+    })
+  }
+  return jobs
+}
+
+/** Combine a workflow run and its jobs from the REST API into `WorkflowRunDetails`. Pure. */
+export function toWorkflowRunDetails(run: client.RestRun, jobs: readonly client.RestJob[]): WorkflowRunDetails {
+  const parsed = readWorkflowRuns([client.toGhRun(run)])[0]
+  if (!parsed) throw new Error('GitHub returned an invalid workflow run.')
+  return { ...parsed, jobs: readWorkflowJobs(jobs) }
 }
 
 /** Fields of `gh issue list --json` that opengit reads. Bodies and comments are left out of lists, as they are asked for one issue at a time. */
@@ -1009,6 +1068,14 @@ export function createGitHubApi(context: GitHubContext = {}): GitHubApi {
       if (credential) return readWorkflowRuns(await client.listWorkflowRuns(credential, slug, RUN_LIMIT, branch))
       if (!(await loginName(hostOf(slug)))) throw new Error(SIGN_IN)
       return parseWorkflowRuns(await gh(workflowRunListArgs(slug, branch)))
+    },
+
+    async viewWorkflowRun(repoPath, runId) {
+      if (!Number.isInteger(runId) || runId <= 0) throw new Error(`"${runId}" is not a workflow run id.`)
+      const slug = await repoSlug(repoPath)
+      if (!slug) throw new Error('This repository is not hosted on GitHub.')
+      const read = await client.viewWorkflowRun(await requesterFor(hostOf(slug)), slug, runId)
+      return toWorkflowRunDetails(read.run, read.jobs)
     },
 
     async listIssuesAcross(repoPaths) {
