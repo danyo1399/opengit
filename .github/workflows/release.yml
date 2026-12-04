@@ -66,7 +66,7 @@ jobs:
   test:
     name: Typecheck and test
     needs: verify
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
       - uses: pnpm/action-setup@v4
@@ -166,6 +166,56 @@ jobs:
           REQUIRE_MAC_SIGNING: 'true'
         run: pnpm run dist --publish never -c.mac.forceCodeSigning=true
 
+      - name: Sign, notarize, and staple DMG (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          dmg="apps/desktop/release/opengit-${VERSION}-arm64.dmg"
+          if [[ ! -f "$dmg" ]]; then
+            echo "::error::Expected macOS DMG at $dmg"
+            exit 1
+          fi
+
+          p12_path="$RUNNER_TEMP/dmg-signing.p12"
+          keychain_path="$RUNNER_TEMP/dmg-signing.keychain-db"
+          keychain_pass="$(openssl rand -hex 24)"
+
+          printf '%s' "$CSC_LINK" | sed 's/^data:[^,]*,//' | tr -d '\r\n ' | base64 --decode > "$p12_path"
+          chmod 600 "$p12_path"
+
+          security create-keychain -p "$keychain_pass" "$keychain_path"
+          security set-keychain-settings -lut 21600 "$keychain_path"
+          security unlock-keychain -p "$keychain_pass" "$keychain_path"
+
+          existing_keychains=()
+          while IFS= read -r line; do
+            kc="$(printf '%s' "$line" | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//')"
+            [[ -n "$kc" ]] && existing_keychains+=("$kc")
+          done < <(security list-keychains -d user)
+          security list-keychains -d user -s "$keychain_path" "${existing_keychains[@]}"
+
+          security import "$p12_path" -k "$keychain_path" -P "$CSC_KEY_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_pass" "$keychain_path"
+
+          identity="$(security find-identity -v -p codesigning "$keychain_path" | awk '/"Developer ID Application:/ { print $2; exit }')"
+          if [[ -z "$identity" ]]; then
+            echo "::error::Could not find a Developer ID Application signing identity in temporary keychain"
+            exit 1
+          fi
+
+          codesign --force --sign "$identity" --timestamp --keychain "$keychain_path" "$dmg"
+          xcrun notarytool submit "$dmg" \
+            --key "$APPLE_API_KEY" \
+            --key-id "$APPLE_API_KEY_ID" \
+            --issuer "$APPLE_API_ISSUER" \
+            --wait
+          xcrun stapler staple "$dmg"
+
       - name: Build installers (Windows/Linux)
         if: runner.os != 'macOS'
         working-directory: apps/desktop
@@ -178,20 +228,51 @@ jobs:
         shell: bash
         run: |
           app="apps/desktop/release/mac-arm64/opengit.app"
-          if [[ ! -d "$app" ]]; then
-            echo "::error::Expected macOS app bundle at $app"
-            exit 1
-          fi
+          dmg="apps/desktop/release/opengit-${VERSION}-arm64.dmg"
+          zip="apps/desktop/release/opengit-${VERSION}-arm64-mac.zip"
+          for target in "$app" "$dmg" "$zip"; do
+            if [[ ! -e "$target" ]]; then
+              echo "::error::Expected macOS release artifact at $target"
+              exit 1
+            fi
+          done
+
           codesign --verify --deep --strict --verbose=2 "$app"
           spctl --assess --type execute --verbose=4 "$app"
           xcrun stapler validate "$app"
 
-      - name: Clean up temporary Apple API key
+          codesign --verify --strict --verbose=2 "$dmg"
+          spctl --assess --type open --context context:primary-signature --verbose=4 "$dmg"
+          xcrun stapler validate "$dmg"
+
+          mnt="$(mktemp -d "${RUNNER_TEMP}/dmg-verify.XXXXXX")"
+          zip_dir="$(mktemp -d "${RUNNER_TEMP}/zip-verify.XXXXXX")"
+          cleanup_verify() {
+            hdiutil detach "$mnt" -quiet 2>/dev/null || true
+            rm -rf "$mnt" "$zip_dir"
+          }
+          trap cleanup_verify EXIT
+
+          hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$dmg"
+          codesign --verify --deep --strict --verbose=2 "$mnt/opengit.app"
+          spctl --assess --type execute --verbose=4 "$mnt/opengit.app"
+          xcrun stapler validate "$mnt/opengit.app"
+
+          ditto -x -k "$zip" "$zip_dir"
+          codesign --verify --deep --strict --verbose=2 "$zip_dir/opengit.app"
+          spctl --assess --type execute --verbose=4 "$zip_dir/opengit.app"
+          xcrun stapler validate "$zip_dir/opengit.app"
+
+      - name: Clean up temporary macOS signing files
         if: always() && runner.os == 'macOS'
         shell: bash
         run: |
           if [[ -n "${APPLE_API_KEY:-}" && -f "$APPLE_API_KEY" ]]; then
             rm -f "$APPLE_API_KEY"
+          fi
+          rm -f "$RUNNER_TEMP/dmg-signing.p12"
+          if [[ -f "$RUNNER_TEMP/dmg-signing.keychain-db" ]]; then
+            security delete-keychain "$RUNNER_TEMP/dmg-signing.keychain-db" || rm -f "$RUNNER_TEMP/dmg-signing.keychain-db"
           fi
 
       - uses: actions/upload-artifact@v5
