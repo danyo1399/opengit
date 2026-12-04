@@ -86,12 +86,14 @@
   min-height: 0;
   overflow-x: hidden;
   overflow-y: auto;
-  padding: var(--space-3);
+  /* Extra bottom padding leaves room for the final message's copy button. */
+  padding: var(--space-3) var(--space-3) 32px;
   user-select: text;
   cursor: auto;
 }
 .og-chat__jump {
   position: absolute;
+  z-index: 2;
   right: 14px;
   bottom: 10px;
   display: inline-flex;
@@ -119,6 +121,69 @@
 .og-chat__transcript .og-empty {
   max-width: 100%;
   overflow-wrap: anywhere;
+}
+/* The copy button rests just below the message and fades in with it. */
+.og-chat__user,
+.og-chat__assistant {
+  position: relative;
+}
+.og-chat__copy {
+  position: absolute;
+  z-index: 1;
+  top: 100%;
+  right: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  margin-top: 2px;
+  padding: 0;
+  color: var(--text-muted);
+  background: var(--bg-raised);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius);
+  opacity: 0;
+  pointer-events: none;
+  cursor: pointer;
+  transition:
+    opacity 0.12s var(--ease),
+    color 0.12s var(--ease),
+    border-color 0.12s var(--ease);
+}
+/* Bridges the 2px gap (plus 1px border and 1px subpixel tolerance) so the pointer never crosses unhovered space without reaching into the message text. */
+.og-chat__copy::before {
+  content: '';
+  position: absolute;
+  top: -4px;
+  right: 0;
+  left: 0;
+  height: 4px;
+}
+.og-chat__assistant .og-chat__copy {
+  right: auto;
+  left: 0;
+}
+.og-chat__user:hover > .og-chat__copy,
+.og-chat__assistant:hover > .og-chat__copy,
+.og-chat__copy:focus-visible {
+  opacity: 1;
+  pointer-events: auto;
+}
+.og-chat__copy:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.og-chat__copy:hover {
+  color: var(--text-strong);
+  border-color: var(--border);
+}
+/* The confirmation stays green while hovered and stays visible for its moment even if the cursor moves away. */
+.og-chat__copy--done,
+.og-chat__copy--done:hover {
+  color: var(--success);
+  opacity: 1;
+  pointer-events: auto;
 }
 .og-chat__user {
   align-self: flex-end;

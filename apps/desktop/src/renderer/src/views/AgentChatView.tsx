@@ -11,6 +11,7 @@ import {
   ChevronRight,
   CircleAlert,
   CircleHelp,
+  Copy,
   FileDiff,
   FileText,
   FolderTree,
@@ -170,6 +171,40 @@ function ApprovalActions({ requestId, tool }: { requestId: string; tool: string 
 
 const ANSWERED: Record<AgentApprovalState, string> = { pending: '', allowed: 'allowed', denied: 'denied' }
 
+/** Copies a message to the clipboard, confirming with a check for a moment. */
+function CopyButton({ text }: { text: string }) {
+  const [copied, setCopied] = useState(false)
+  const timer = useRef<number | null>(null)
+  useEffect(() => () => {
+    if (timer.current !== null) window.clearTimeout(timer.current)
+  }, [])
+  const copy = () => {
+    void navigator.clipboard.writeText(text).then(
+      () => {
+        setCopied(true)
+        if (timer.current !== null) window.clearTimeout(timer.current)
+        timer.current = window.setTimeout(() => setCopied(false), 1500)
+      },
+      (cause) => toast('error', 'The message could not be copied', errorMessage(cause)),
+    )
+  }
+  return (
+    <button
+      type="button"
+      className={cx('og-chat__copy', copied && 'og-chat__copy--done')}
+      aria-label={copied ? 'Copied' : 'Copy message'}
+      data-tip={copied ? 'Copied' : 'Copy message'}
+      data-testid="chat-copy"
+      onClick={(event) => {
+        event.stopPropagation()
+        copy()
+      }}
+    >
+      {copied ? <Check className="og-btn__icon" aria-hidden /> : <Copy className="og-btn__icon" aria-hidden />}
+    </button>
+  )
+}
+
 /** A live ticking elapsed timer for an action currently in progress. */
 function ElapsedTimer({
   since,
@@ -281,6 +316,7 @@ function Item({
         <div className="og-chat__user selectable" data-testid="chat-user">
           {item.attachments?.length ? <Attachments items={item.attachments} /> : null}
           {item.text}
+          {item.text.trim() && <CopyButton text={item.text} />}
         </div>
       )
     case 'assistant': {
@@ -307,6 +343,8 @@ function Item({
           )}
           {item.text && <MarkdownView source={item.text} path="" repoPath={repoPath} onOpenFile={openFile} />}
           {item.error && <div className="og-chat__error selectable">{item.error}</div>}
+          {/* The button waits for the reply to finish: mid-stream there is only partial text, and it would sit on the activity line. */}
+          {!item.streaming && item.text.trim() && <CopyButton text={item.text} />}
         </div>
       )
     }

@@ -827,6 +827,68 @@ describe('agent chat', () => {
     await expect.poll(() => electron.evaluate(({ clipboard }) => clipboard.readText())).toContain('copiedValue')
   })
 
+  test('copies messages with the copy button', async () => {
+    const model = await standInAgentModel({
+      streamText: async (emit) => {
+        emit('Here is the answer to copy.')
+      },
+    })
+    cleanups.push(model.close)
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+    })
+
+    app = await launchApp({ openPath: fixture.dir })
+    const { page, electron } = app
+    const previousClipboard = await electron.evaluate(({ clipboard }) => clipboard.readText())
+    cleanups.push(() => electron.evaluate(({ clipboard }, text) => clipboard.writeText(text), previousClipboard).catch(() => undefined))
+
+    await page.getByTestId('repo-view').waitFor()
+    await configureAi(page, model.url, 'stand-in', 'openai', 'stand-in-key')
+    await page.getByTestId('toolbar-chat').click()
+
+    await page.getByTestId('chat-input').fill('Say something')
+    await page.getByTestId('chat-input').press('Enter')
+    await page.getByText('Here is the answer to copy.').waitFor()
+    await page.getByTestId('chat-stop').waitFor({ state: 'detached' })
+
+    await electron.evaluate(({ clipboard }) => clipboard.writeText(''))
+
+    // The button is inert until the message is hovered.
+    const assistantMsg = page.getByTestId('chat-assistant')
+    const assistantCopy = assistantMsg.getByTestId('chat-copy')
+    expect(await assistantCopy.evaluate((el) => getComputedStyle(el).pointerEvents)).toBe('none')
+
+    // The pointer travels down from the message onto the button in small steps, so a hover gap between the two would lose the button mid-way.
+    const msgBox = (await assistantMsg.boundingBox())!
+    const copyBox = (await assistantCopy.boundingBox())!
+    await page.mouse.move(copyBox.x + copyBox.width / 2, msgBox.y + msgBox.height - 1)
+    await page.mouse.move(copyBox.x + copyBox.width / 2, copyBox.y + copyBox.height / 2, { steps: 10 })
+    expect(await assistantCopy.evaluate((el) => getComputedStyle(el).pointerEvents)).toBe('auto')
+
+    await page.mouse.down()
+    await page.mouse.up()
+    await expect.poll(() => electron.evaluate(({ clipboard }) => clipboard.readText())).toBe('Here is the answer to copy.')
+
+    // The confirmation shows while the pointer is still on the button, then goes away.
+    await expect.poll(() => assistantCopy.getAttribute('data-tip')).toBe('Copied')
+    expect(await assistantCopy.getAttribute('aria-label')).toBe('Copied')
+    await expect.poll(() => assistantCopy.getAttribute('data-tip'), { timeout: 3000 }).toBe('Copy message')
+
+    // The user message has its own button, which copies what was typed.
+    await electron.evaluate(({ clipboard }) => clipboard.writeText(''))
+    const userMsg = page.getByTestId('chat-user')
+    const userCopy = userMsg.getByTestId('chat-copy')
+    const userBox = (await userMsg.boundingBox())!
+    const userCopyBox = (await userCopy.boundingBox())!
+    await page.mouse.move(userCopyBox.x + userCopyBox.width / 2, userBox.y + userBox.height / 2)
+    await page.mouse.move(userCopyBox.x + userCopyBox.width / 2, userCopyBox.y + userCopyBox.height / 2, { steps: 10 })
+    await page.mouse.down()
+    await page.mouse.up()
+    await expect.poll(() => electron.evaluate(({ clipboard }) => clipboard.readText())).toBe('Say something')
+  })
+
   test('toggles minimal view to hide previous thinking and tool calls while showing the active step', async () => {
     let releaseThinking!: () => void
     const thinkingHold = new Promise<void>((resolve) => {
