@@ -126,13 +126,16 @@ describe('agent plugins', () => {
     writeFileSync(script, '#!/bin/sh\ncat > "$1"\n')
     chmodSync(script, 0o755)
     const note = join(dir, 'note.json')
+    // Use spawnSync because /bin/sh exits 0 without reading stdin outside opengit, which can raise EPIPE on execFileSync.
     const run = (env: Record<string, string>) =>
-      execFileSync('/bin/sh', ['-c', PLUGIN_COMMAND], { input: '{"hook_event_name":"Stop"}', env: { PATH: process.env.PATH ?? '', ...env }, encoding: 'utf8' })
+      spawnSync('/bin/sh', ['-c', PLUGIN_COMMAND], { input: '{"hook_event_name":"Stop"}', env: { PATH: process.env.PATH ?? '', ...env }, encoding: 'utf8' })
     // Outside opengit: no output, no failure, no note.
-    expect(run({})).toBe('')
+    const outside = run({})
+    expect([outside.status, outside.stdout, outside.stderr]).toEqual([0, '', ''])
     expect(existsSync(note)).toBe(false)
     // In one of its terminals: the note is written, and still nothing is said.
-    expect(run({ OPENGIT_AGENT_HOOK: script, OPENGIT_AGENT_NOTE: note })).toBe('')
+    const inside = run({ OPENGIT_AGENT_HOOK: script, OPENGIT_AGENT_NOTE: note })
+    expect([inside.status, inside.stdout, inside.stderr]).toEqual([0, '', ''])
     expect(read(note)).toEqual({ hook_event_name: 'Stop' })
   })
 
