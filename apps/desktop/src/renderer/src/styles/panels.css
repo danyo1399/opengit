@@ -533,11 +533,6 @@
   color: var(--danger);
 }
 
-.og-wip__header-spacer {
-  width: 24px;
-  flex: none;
-}
-
 .og-wip__title {
   display: flex;
   flex: 1;

@@ -1,9 +1,9 @@
 /** Staging, unstaging, discarding and committing. */
-import type { FileChange, Sha } from '@opengit/core'
+import type { FileChange, Sha, WorkingTreeStatus } from '@opengit/core'
 import type { StoreApi } from 'zustand'
 import { api } from '@renderer/api/client'
 import { useApp } from '@renderer/state/appStore'
-import type { RepoState } from '@renderer/state/repoStore'
+import type { CenterView, RepoState } from '@renderer/state/repoStore'
 import { stagedFiles } from '@renderer/state/repoStore'
 import { runOperation, runTracked } from '@renderer/state/run'
 import { toast } from '@renderer/state/uiStore'
@@ -144,6 +144,26 @@ async function confirmDiscard(files: readonly FileChange[], all = false): Promis
 }
 
 /**
+ * Whether an open view is a working-tree diff whose changes are gone after a commit.
+ * After a successful commit, staged changes are always empty; unstaged/worktree diffs
+ * are stale when the file (or whole tree) no longer has matching changes in `status`.
+ */
+export function isWorkingTreeDiffStaleAfterCommit(view: CenterView | null, status: WorkingTreeStatus | null): boolean {
+  if (view?.kind !== 'diff') return false
+  const { kind } = view.target
+  if (kind === 'staged') return true
+  if (kind !== 'unstaged' && kind !== 'worktree') return false
+  if (!status) return false
+  const files = status.files
+  if (kind === 'unstaged') {
+    return view.path
+      ? !files.some((file) => file.path === view.path && (file.unstaged || file.untracked))
+      : !files.some((file) => file.unstaged || file.untracked)
+  }
+  return view.path ? !files.some((file) => file.path === view.path) : files.length === 0
+}
+
+/**
  * Commit the staged changes (or amend the last commit) with the message typed
  * in the commit panel. Returns the new sha, or null when nothing was committed.
  */
@@ -174,5 +194,10 @@ export async function commitStaged(
       store.getState().setCommitMessage(phase === 'run' ? '' : message, amend)
     },
   })
-  return result.ok ? result.result : null
+  if (result.ok) {
+    const next = store.getState()
+    if (isWorkingTreeDiffStaleAfterCommit(next.view, next.status)) next.closeView()
+    return result.result
+  }
+  return null
 }

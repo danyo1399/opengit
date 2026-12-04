@@ -454,7 +454,14 @@ export function RightPanel() {
             </>
           )}
         </div>
-        <span className="og-wip__header-spacer" aria-hidden />
+        <IconButton
+          icon={X}
+          label="Close changes"
+          tip="Close (Esc)"
+          size="sm"
+          onClick={() => store.getState().closePanel()}
+          data-testid="close-changes"
+        />
       </header>
 
       {files.length > 0 && (

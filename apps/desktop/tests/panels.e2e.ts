@@ -78,6 +78,63 @@ describe('the side panels', () => {
     await row('First').click()
     await page.getByTestId('close-commit').click()
     await commitTitle.waitFor({ state: 'detached' })
+
+    // The changes panel has its own close button too.
+    await page.getByTestId('graph-wip').click()
+    await changes.waitFor()
+    await page.getByTestId('close-changes').click()
+    await changes.waitFor({ state: 'detached' })
+  })
+
+  test('closes a stale working-tree diff after committing and lets the clean changes panel be closed', async () => {
+    const fixture = await editedFixture()
+    const { page } = await open(fixture)
+    const changes = page.getByTestId('commit-panel')
+    const left = page.locator('.og-side--left')
+    const rail = page.getByTestId('left-rail')
+
+    // Open the changes panel, stage only a.txt, and open the unstaged diff of b.txt.
+    await page.getByTestId('graph-wip').click()
+    await changes.waitFor()
+    const unstagedA = page.locator('[data-testid="unstaged-files"] [data-file="a.txt"]')
+    await unstagedA.hover()
+    await unstagedA.getByRole('button', { name: 'Stage file' }).click()
+    await page.locator('[data-testid="staged-files"] [data-file="a.txt"]').waitFor()
+
+    const unstagedB = page.locator('[data-testid="unstaged-files"] [data-file="b.txt"]')
+    await unstagedB.click()
+    await page.getByTestId('diff-view').waitFor()
+    await rail.waitFor()
+
+    // Committing a.txt leaves b.txt's unstaged diff open since b.txt still has changes.
+    await page.getByTestId('commit-summary').fill('Commit a')
+    await page.getByTestId('commit-button').click()
+    await page.getByTestId('staged-files').waitFor({ state: 'detached' })
+    expect(fixture.git(['log', '--format=%s', '-1']).trim()).toBe('Commit a')
+    expect(await page.getByTestId('diff-view').isVisible()).toBe(true)
+
+    // Stage b.txt and open its staged diff, then commit it.
+    await unstagedB.hover()
+    await unstagedB.getByRole('button', { name: 'Stage file' }).click()
+    const stagedB = page.locator('[data-testid="staged-files"] [data-file="b.txt"]')
+    await stagedB.waitFor()
+    await stagedB.click()
+    await page.getByTestId('diff-unstage-file').waitFor()
+    await page.getByTestId('diff-view').waitFor()
+    await rail.waitFor()
+
+    await page.getByTestId('commit-summary').fill('Commit b')
+    await page.getByTestId('commit-button').click()
+
+    // The stale diff closes back to the graph and left panel, while the changes panel stays open and can be closed.
+    await page.getByTestId('diff-view').waitFor({ state: 'detached' })
+    await left.waitFor()
+    expect(await rail.count()).toBe(0)
+    await page.getByTestId('graph-row').filter({ hasText: 'Commit b' }).waitFor()
+    await expect.poll(() => changes.innerText()).toContain('Working directory clean')
+
+    await page.getByTestId('close-changes').click()
+    await changes.waitFor({ state: 'detached' })
   })
 
   test('a diff folds the left panel to a strip of icons, which opens it again', async () => {
