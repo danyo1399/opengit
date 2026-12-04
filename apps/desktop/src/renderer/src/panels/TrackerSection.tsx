@@ -5,7 +5,7 @@
  * of itself.
  */
 import { useEffect, useState } from 'react'
-import { Plus, RefreshCw, Search } from 'lucide-react'
+import { Plus, Search } from 'lucide-react'
 import type { Issue } from '@shared/types'
 import { errorMessage } from '@renderer/api/client'
 import { createBranchForIssue, openOnGitHub } from '@renderer/state/actions/github'
@@ -21,12 +21,11 @@ type Load = { status: 'loading' } | { status: 'unavailable'; reason: string } | 
 /** How many are listed before pointing to the service for the rest. */
 const SHOWN = 10
 
-export function TrackerSection({ tracker }: { tracker: Tracker }) {
+export function TrackerSection({ tracker, refreshKey = 0 }: { tracker: Tracker; refreshKey?: number }) {
   const store = useRepoStore()
   const source = useTracker(tracker.kind)
   const kind = tracker.kind
   const [load, setLoad] = useState<Load>({ status: 'loading' })
-  const [attempt, setAttempt] = useState(0)
   // The filter, in whatever the service takes; asked of it once typing pauses.
   const [filter, setFilter] = useState('')
   const [paused, setPaused] = useState('')
@@ -51,7 +50,7 @@ export function TrackerSection({ tracker }: { tracker: Tracker }) {
     return () => {
       cancelled = true
     }
-  }, [paused, attempt, source, tracker])
+  }, [paused, refreshKey, source, tracker])
 
   // Opened by what the service calls it: its id, where that is not its name.
   const show = (issue: Issue): void => store.getState().openView({ kind: 'issue', number: issue.number, key: issue.id ?? issue.key, tracker: kind })
@@ -116,7 +115,6 @@ export function TrackerSection({ tracker }: { tracker: Tracker }) {
           <span className="og-truncate og-faint" data-testid={`${kind}-summary`}>
             {paused.trim() || 'Assigned to you'}
           </span>
-          <IconButton icon={RefreshCw} label={`Refresh ${tracker.items}`} size="sm" onClick={() => setAttempt((value) => value + 1)} />
           <IconButton icon={Plus} label={`Create ${tracker.one}`} size="sm" onClick={() => void tracker.create(store)} />
         </div>
       )}

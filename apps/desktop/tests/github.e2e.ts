@@ -220,6 +220,8 @@ describe('GitHub pull requests and issues, read through the gh CLI', () => {
     const panel = page.locator('[data-section="pull requests"]')
     expect(await panel.getByText('octocat/demo', { exact: true }).count()).toBe(1)
     expect(await page.getByRole('button', { name: 'Create pull request' }).count()).toBe(1)
+    expect(await panel.locator('> header').getByRole('button', { name: 'Refresh pull requests' }).count()).toBe(1)
+    expect(await panel.locator('.og-side__foot').getByRole('button', { name: 'Refresh pull requests' }).count()).toBe(0)
 
     // Each has its menu, and the form for a new one opens and can be left.
     await review.click({ button: 'right' })
@@ -402,6 +404,8 @@ describe('GitHub issues, read and worked on through the gh CLI', () => {
     expect(await own.innerText()).toContain('bug')
     expect(await page.getByTestId('issue-12').count()).toBe(0)
     expect(await page.getByTestId('issue-summary').innerText()).toContain('octocat/demo')
+    expect(await issues(page).locator('> header').getByRole('button', { name: 'Refresh issues' }).count()).toBe(1)
+    expect(await issues(page).locator('.og-side__foot').getByRole('button', { name: 'Refresh issues' }).count()).toBe(0)
 
     // Every issue of the repository when asked.
     await issues(page).getByRole('radio', { name: 'All', exact: true }).click()

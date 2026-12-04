@@ -1,6 +1,6 @@
 /** The open repository's issues on the service it is hosted on, GitHub or GitLab, listed in the left panel: those assigned to the signed-in user, or all of them. */
 import { useEffect, useState } from 'react'
-import { Plus, RefreshCw, Search } from 'lucide-react'
+import { Plus, Search } from 'lucide-react'
 import type { Issue } from '@shared/types'
 import { errorMessage } from '@renderer/api/client'
 import { createBranchForIssue, createIssueDialog, openOnGitHub } from '@renderer/state/actions/github'
@@ -18,7 +18,7 @@ type Load =
 /** How many issues the panel lists before pointing to the service for the rest. */
 const SHOWN = 10
 
-export function IssuesSection() {
+export function IssuesSection({ refreshKey = 0 }: { refreshKey?: number } = {}) {
   const store = useRepoStore()
   const path = useRepo((state) => state.path)
   // The service the repository is on, where it has issues; Bitbucket has none.
@@ -28,7 +28,6 @@ export function IssuesSection() {
   // Read again whenever the current commit changes, as a push may have closed one or a fetch brought others.
   const headSha = head && head.type !== 'unborn' ? head.sha : ''
   const [load, setLoad] = useState<Load>({ status: 'loading' })
-  const [attempt, setAttempt] = useState(0)
   // The filter, in the service's own search syntax for issues. It is asked of the service once typing pauses.
   const [filter, setFilter] = useState('')
   const [paused, setPaused] = useState('')
@@ -60,7 +59,7 @@ export function IssuesSection() {
     return () => {
       cancelled = true
     }
-  }, [path, headSha, paused, mine, attempt, forge])
+  }, [path, headSha, paused, mine, refreshKey, forge])
 
   const show = (issue: Issue): void => store.getState().openView({ kind: 'issue', number: issue.number })
   const menu = (issue: Issue): MenuItem[] => [
@@ -149,7 +148,6 @@ export function IssuesSection() {
             {load.slug}
             {load.summary ? ` · ${load.summary}` : ''}
           </span>
-          <IconButton icon={RefreshCw} label="Refresh issues" size="sm" onClick={() => setAttempt((value) => value + 1)} />
           <IconButton icon={Plus} label="Create issue" size="sm" onClick={() => void createIssueDialog(store)} />
         </div>
       )}

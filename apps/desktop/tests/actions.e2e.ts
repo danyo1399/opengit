@@ -110,9 +110,10 @@ describe('GitHub Actions', () => {
     expect(await section.getByTestId('workflow-run-4').innerText()).toContain('Deploy')
     await expect.poll(() => section.locator('.og-side__foot').innerText()).toContain('octocat/demo · feature')
 
-    // Refreshed on request.
+    // Refreshed on request from the section header.
     const before = (await fs.readFile(fixture.path('gh.log'), 'utf8')).split('\n').filter(Boolean).length
-    await section.getByRole('button', { name: 'Refresh workflow runs' }).click()
+    expect(await section.locator('.og-side__foot').getByRole('button', { name: 'Refresh workflow runs' }).count()).toBe(0)
+    await section.locator('> header').getByRole('button', { name: 'Refresh workflow runs' }).click()
     await waitFor(
       () => fs.readFile(fixture.path('gh.log'), 'utf8'),
       (text) => text.split('\n').filter(Boolean).length === before + 1,

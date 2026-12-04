@@ -1,6 +1,6 @@
 /** The open repository's proposed changes on the service it is hosted on, listed in the left panel: pull requests on GitHub, merge requests on GitLab. */
 import { useEffect, useState } from 'react'
-import { AlertTriangle, Eye, Plus, RefreshCw, Search } from 'lucide-react'
+import { AlertTriangle, Eye, Plus, Search } from 'lucide-react'
 import type { PullRequest } from '@shared/types'
 import { errorMessage } from '@renderer/api/client'
 import { checkoutPullRequest, createPullRequestDialog, openOnGitHub } from '@renderer/state/actions/github'
@@ -19,7 +19,7 @@ type Load =
 /** How many are listed before pointing to the service for the rest. */
 const SHOWN = 10
 
-export function PullRequestsSection() {
+export function PullRequestsSection({ refreshKey = 0 }: { refreshKey?: number } = {}) {
   const store = useRepoStore()
   const path = useRepo((state) => state.path)
   // The service the repository is on: not known yet, neither, or one of them.
@@ -76,7 +76,7 @@ export function PullRequestsSection() {
     return () => {
       cancelled = true
     }
-  }, [path, headSha, paused, attempt, forge])
+  }, [path, headSha, paused, attempt, refreshKey, forge])
 
   const words = forge?.words
   // On GitHub a pull request is read in the app; elsewhere on the service's own page.
@@ -150,7 +150,6 @@ export function PullRequestsSection() {
             {load.slug}
             {load.summary ? ` · ${load.summary}` : ''}
           </span>
-          <IconButton icon={RefreshCw} label={load.forge.words.refresh} size="sm" onClick={() => setAttempt((value) => value + 1)} />
           <IconButton icon={Plus} label={load.forge.words.create} size="sm" busy={creating} onClick={() => void create()} />
         </div>
       )}

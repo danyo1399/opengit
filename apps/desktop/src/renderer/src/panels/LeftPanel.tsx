@@ -27,6 +27,7 @@ import {
   Package,
   Pin,
   Plus,
+  RefreshCw,
   Search,
   Tag,
   Trash2,
@@ -649,6 +650,18 @@ export function LeftPanel({ onCollapse }: { onCollapse?: () => void } = {}) {
   const [sectionHeights, setSectionHeights] = useState<Record<string, number>>(() => loadSectionHeights(repoPath))
   const [maximized, setMaximized] = useState<{ id: string; restore: Record<string, boolean> } | null>(null)
   const [draggingSplitter, setDraggingSplitter] = useState<string | null>(null)
+  const [refreshCounts, setRefreshCounts] = useState<Record<string, number>>({})
+  const refreshSection = (id: string) => {
+    setRefreshCounts((current) => ({ ...current, [id]: (current[id] ?? 0) + 1 }))
+    if (sectionOpen[id] === false) {
+      if (maximized !== null && maximized.id !== id) setMaximized(null)
+      setSectionOpen((current) => {
+        const next = { ...current, [id]: true }
+        saveSectionOpen(repoPath, next)
+        return next
+      })
+    }
+  }
 
   const mountedRepo = useRef(repoPath)
   useEffect(() => {
@@ -928,28 +941,35 @@ export function LeftPanel({ onCollapse }: { onCollapse?: () => void } = {}) {
     {
       id: 'pull-requests',
       title: forge?.words.plural ?? 'Pull requests',
-      render: () => <PullRequestsSection />,
+      action: forge ? <IconButton icon={RefreshCw} label={forge.words.refresh} size="sm" onClick={() => refreshSection('pull-requests')} /> : undefined,
+      render: () => <PullRequestsSection refreshKey={refreshCounts['pull-requests'] ?? 0} />,
     },
     ...(hasIssues(forge)
       ? [
           {
             id: 'issues',
             title: 'Issues',
-            render: () => <IssuesSection />,
+            action: <IconButton icon={RefreshCw} label="Refresh issues" size="sm" onClick={() => refreshSection('issues')} />,
+            render: () => <IssuesSection refreshKey={refreshCounts.issues ?? 0} />,
           },
         ]
       : []),
-    ...TRACKERS.filter((tracker) => askable.get(tracker.kind)).map((tracker) => ({
-      id: `tracker:${tracker.kind}`,
-      title: tracker.name,
-      render: () => <TrackerSection tracker={tracker} />,
-    })),
+    ...TRACKERS.filter((tracker) => askable.get(tracker.kind)).map((tracker) => {
+      const id = `tracker:${tracker.kind}`
+      return {
+        id,
+        title: tracker.name,
+        action: <IconButton icon={RefreshCw} label={`Refresh ${tracker.items}`} size="sm" onClick={() => refreshSection(id)} />,
+        render: () => <TrackerSection tracker={tracker} refreshKey={refreshCounts[id] ?? 0} />,
+      }
+    }),
     ...(onGitHub
       ? [
           {
             id: 'actions',
             title: 'Actions',
-            render: () => <ActionsSection />,
+            action: <IconButton icon={RefreshCw} label="Refresh workflow runs" size="sm" onClick={() => refreshSection('actions')} />,
+            render: () => <ActionsSection refreshKey={refreshCounts.actions ?? 0} />,
           },
         ]
       : []),

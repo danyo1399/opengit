@@ -1,10 +1,9 @@
 /** The recent runs of the repository's GitHub Actions workflows on the current branch, in the left panel. */
 import { useEffect, useState } from 'react'
-import { Ban, CheckCircle2, Clock, Loader2, RefreshCw, SkipForward, XCircle } from 'lucide-react'
+import { Ban, CheckCircle2, Clock, Loader2, SkipForward, XCircle } from 'lucide-react'
 import type { WorkflowRun } from '@shared/types'
 import { api, errorMessage } from '@renderer/api/client'
 import { useRepo } from '@renderer/state/repoStore'
-import { IconButton } from '@renderer/ui/Button'
 import { Spinner } from '@renderer/ui/Misc'
 import { relativeTime } from '@renderer/util/format'
 
@@ -32,13 +31,12 @@ function stateOf(run: WorkflowRun): { icon: typeof Ban; label: string; tone: 'su
   }
 }
 
-export function ActionsSection() {
+export function ActionsSection({ refreshKey = 0 }: { refreshKey?: number } = {}) {
   const path = useRepo((state) => state.path)
   const head = useRepo((state) => state.status?.head)
   // Without a branch, as on a detached HEAD, the runs of every branch are listed.
   const branch = head && (head.type === 'branch' || head.type === 'unborn') ? head.name : ''
   const [load, setLoad] = useState<Load>({ status: 'loading' })
-  const [attempt, setAttempt] = useState(0)
 
   useEffect(() => {
     let cancelled = false
@@ -66,7 +64,7 @@ export function ActionsSection() {
     }
     // Reloaded for another branch, or when asked: pushes and pulls change what ran, and the
     // list is asked for again then by the next change of branch rather than on every keystroke.
-  }, [path, branch, attempt])
+  }, [path, branch, refreshKey])
 
   return (
     <div data-testid="actions-section">
@@ -108,7 +106,6 @@ export function ActionsSection() {
             {load.slug}
             {load.branch ? ` · ${load.branch}` : ''}
           </span>
-          <IconButton icon={RefreshCw} label="Refresh workflow runs" size="sm" onClick={() => setAttempt((value) => value + 1)} />
         </div>
       )}
     </div>
