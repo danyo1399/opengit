@@ -3,11 +3,12 @@ import path from 'node:path'
 import type { AddWorktreeOptions, Worktree } from '../types'
 import type { Repo } from './repo'
 
-/** Every worktree of the repository, the main worktree first. */
+/** Every worktree of the repository, the main worktree first and linked worktrees in creation order. */
 export async function listWorktrees(repo: Repo): Promise<Worktree[]> {
   const out = await repo.text(['worktree', 'list', '--porcelain'])
   // Blocks are separated by a blank line; `text()` has trimmed the final one away.
-  return out === '' ? [] : out.split('\n\n').map(parseWorktree)
+  const worktrees = out === '' ? [] : out.split('\n\n').map(parseWorktree)
+  return sortLinkedWorktreesByCreation(repo, worktrees)
 }
 
 export async function addWorktree(repo: Repo, options: AddWorktreeOptions): Promise<Worktree> {
@@ -65,9 +66,88 @@ function parseWorktree(block: string, index: number): Worktree {
   }
 }
 
+/** Sort linked worktrees by creation time (oldest first, newest last), keeping the main worktree first. */
+async function sortLinkedWorktreesByCreation(repo: Repo, worktrees: Worktree[]): Promise<Worktree[]> {
+  const main = worktrees.filter((worktree) => worktree.isMain)
+  const linked = worktrees.filter((worktree) => !worktree.isMain)
+  if (linked.length <= 1 || !repo.commonDir) return worktrees
+
+  const adminRoot = repo.commonPath('worktrees')
+  const entries = await fs.readdir(adminRoot, { withFileTypes: true }).catch(() => [])
+  const createdByPath = new Map<string, bigint>()
+
+  await Promise.all(
+    entries.map(async (entry) => {
+      if (!entry.isDirectory()) return
+      const adminDir = path.join(adminRoot, entry.name)
+      const gitdirRaw = await fs.readFile(path.join(adminDir, 'gitdir'), 'utf8').catch(() => '')
+      const trimmed = gitdirRaw.trim()
+      if (!trimmed) return
+      const gitFilePath = path.isAbsolute(trimmed) ? trimmed : path.resolve(adminDir, trimmed)
+      const worktreeDir = path.dirname(gitFilePath)
+      const [key, createdAt] = await Promise.all([canonicalPath(worktreeDir), readWorktreeCreatedAt(adminDir)])
+      if (createdAt !== null) createdByPath.set(key, createdAt)
+    }),
+  )
+
+  const keyed = await Promise.all(
+    linked.map(async (worktree, index) => ({
+      worktree,
+      index,
+      createdAt: createdByPath.get(await canonicalPath(worktree.path)) ?? null,
+    })),
+  )
+
+  keyed.sort((a, b) => {
+    if (a.createdAt !== null && b.createdAt !== null) {
+      if (a.createdAt !== b.createdAt) return a.createdAt < b.createdAt ? -1 : 1
+    } else if (a.createdAt !== null) {
+      return -1
+    } else if (b.createdAt !== null) {
+      return 1
+    }
+    return a.index - b.index
+  })
+
+  return [...main, ...keyed.map((entry) => entry.worktree)]
+}
+
+/**
+ * Read the creation timestamp of a linked worktree from its admin directory.
+ * Prefers `commondir` (written once on creation and untouched by subsequent git operations),
+ * falling back to `gitdir` and finally the admin directory itself.
+ */
+async function readWorktreeCreatedAt(adminDir: string): Promise<bigint | null> {
+  for (const candidate of [path.join(adminDir, 'commondir'), path.join(adminDir, 'gitdir'), adminDir]) {
+    const timestamp = await statCreatedNs(candidate)
+    if (timestamp !== null) return timestamp
+  }
+  return null
+}
+
+/** Best-effort nanosecond creation timestamp from file stats, preferring birth time over later mtime bumps. */
+async function statCreatedNs(file: string): Promise<bigint | null> {
+  try {
+    const stat = await fs.stat(file, { bigint: true })
+    if (stat.birthtimeNs > 0n && stat.mtimeNs > 0n) {
+      return stat.birthtimeNs < stat.mtimeNs ? stat.birthtimeNs : stat.mtimeNs
+    }
+    if (stat.birthtimeNs > 0n) return stat.birthtimeNs
+    if (stat.mtimeNs > 0n) return stat.mtimeNs
+    return null
+  } catch {
+    return null
+  }
+}
+
+async function canonicalPath(file: string): Promise<string> {
+  const resolved = await fs.realpath(file).catch(() => path.resolve(file))
+  const normalized = path.normalize(resolved)
+  return process.platform === 'win32' ? normalized.toLowerCase() : normalized
+}
+
 /** git records the real path of a worktree, which may differ from the one that was given. */
 async function samePath(a: string, b: string): Promise<boolean> {
-  const real = (file: string): Promise<string> => fs.realpath(file).catch(() => path.resolve(file))
-  const [left, right] = await Promise.all([real(a), real(b)])
+  const [left, right] = await Promise.all([canonicalPath(a), canonicalPath(b)])
   return left === right
 }

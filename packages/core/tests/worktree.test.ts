@@ -111,6 +111,91 @@ describe('listWorktrees', () => {
     const fromLinked = await r.open(dir)
     expect((await listWorktrees(fromLinked)).map((worktree) => worktree.isMain)).toEqual([true, false])
   })
+
+  it('orders linked worktrees by creation date with the newest last', async () => {
+    const r = await fixture()
+    const zebra = await worktreeDir(r, 'zebra')
+    const middle = await worktreeDir(r, 'middle')
+    const alpha = await worktreeDir(r, 'alpha')
+    const pause = () => new Promise((resolve) => setTimeout(resolve, 25))
+
+    await addWorktree(r.repo, { path: zebra, newBranch: 'zebra' })
+    await pause()
+    await addWorktree(r.repo, { path: middle, newBranch: 'middle' })
+    await pause()
+    await addWorktree(r.repo, { path: alpha, newBranch: 'alpha' })
+
+    // Git's raw output sorts linked worktrees alphabetically by admin directory name.
+    const rawNames = (await r.git(['worktree', 'list', '--porcelain']))
+      .trim()
+      .split('\n\n')
+      .map((block) => path.basename(block.split('\n')[0]!.slice('worktree '.length)))
+    expect(rawNames).toEqual([path.basename(r.repo.rootDir), path.basename(alpha), path.basename(middle), path.basename(zebra)])
+
+    const worktrees = await listWorktrees(r.repo)
+    expect(worktrees.map((worktree) => worktree.branch)).toEqual(['main', 'zebra', 'middle', 'alpha'])
+
+    // Committing or locking/unlocking the oldest linked worktree must not reorder it.
+    await fs.writeFile(path.join(zebra, 'note.txt'), 'hello\n')
+    await r.git(['add', 'note.txt'], zebra)
+    await r.git(['commit', '-q', '-m', 'touch zebra'], zebra)
+    await r.git(['worktree', 'lock', zebra])
+    await r.git(['worktree', 'unlock', zebra])
+    expect((await listWorktrees(r.repo)).map((worktree) => worktree.branch)).toEqual(['main', 'zebra', 'middle', 'alpha'])
+
+    // Opening from any linked worktree reports the same creation order.
+    const fromAlpha = await r.open(alpha)
+    expect((await listWorktrees(fromAlpha)).map((worktree) => worktree.branch)).toEqual(['main', 'zebra', 'middle', 'alpha'])
+  })
+
+  it('keeps creation order for prunable worktrees and relative gitdir files', async () => {
+    const r = await fixture()
+    const zebra = await worktreeDir(r, 'zebra')
+    const middle = await worktreeDir(r, 'middle')
+    const alpha = await worktreeDir(r, 'alpha')
+    const pause = () => new Promise((resolve) => setTimeout(resolve, 25))
+
+    await addWorktree(r.repo, { path: zebra, newBranch: 'zebra' })
+    await pause()
+    await addWorktree(r.repo, { path: middle, newBranch: 'middle' })
+    await pause()
+    await addWorktree(r.repo, { path: alpha, newBranch: 'alpha' })
+
+    // Rewrite alpha's admin gitdir file to a relative path (as `worktree.useRelativePaths = true` writes).
+    const alphaAdmin = path.join(r.repo.commonDir, 'worktrees', path.basename(alpha))
+    const alphaRealGitFile = path.join(await fs.realpath(alpha), '.git')
+    await fs.writeFile(path.join(alphaAdmin, 'gitdir'), `${path.relative(alphaAdmin, alphaRealGitFile)}\n`)
+
+    // Delete middle's directory so it becomes prunable.
+    await fs.rm(middle, { recursive: true })
+
+    const worktrees = await listWorktrees(r.repo)
+    expect(worktrees.map((worktree) => ({ branch: worktree.branch, prunable: worktree.prunable }))).toEqual([
+      { branch: 'main', prunable: false },
+      { branch: 'zebra', prunable: false },
+      { branch: 'middle', prunable: true },
+      { branch: 'alpha', prunable: false },
+    ])
+  })
+
+  it('falls back to git order when two worktrees have identical creation timestamps', async () => {
+    const r = await fixture()
+    const zebra = await worktreeDir(r, 'zebra')
+    const alpha = await worktreeDir(r, 'alpha')
+
+    await addWorktree(r.repo, { path: zebra, newBranch: 'zebra' })
+    await addWorktree(r.repo, { path: alpha, newBranch: 'alpha' })
+
+    // Pass an earlier timestamp so macOS APFS aligns birthtime as well as mtime.
+    const sameTime = new Date(Date.now() - 60_000)
+    for (const dir of [zebra, alpha]) {
+      const commondir = path.join(r.repo.commonDir, 'worktrees', path.basename(dir), 'commondir')
+      await fs.utimes(commondir, sameTime, sameTime)
+    }
+
+    const worktrees = await listWorktrees(r.repo)
+    expect(worktrees.map((worktree) => worktree.branch)).toEqual(['main', 'alpha', 'zebra'])
+  })
 })
 
 describe('addWorktree', () => {
