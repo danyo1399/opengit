@@ -2,9 +2,12 @@
  * Working with the proposed changes of a repository on the service it is hosted on, GitHub,
  * GitLab or Azure DevOps, and with its issues: check-out, creation, and a branch for an issue.
  */
+import { createElement } from 'react'
 import type { Remote } from '@opengit/core'
 import type { StoreApi } from 'zustand'
 import { branchForIssue, githubSlug } from '@shared/github'
+import { isAiConfigured } from '@shared/settings'
+import { PullRequestDraftLoader } from '@renderer/components/github/PullRequestDraftLoader'
 import { forgeOf, hasIssues, isGitHub, type Proposals } from '@renderer/state/forge'
 import { proposalsChanged } from '@renderer/state/graphGitHub'
 import type { Issue, PullRequest } from '@shared/types'
@@ -125,30 +128,45 @@ export async function createPullRequestDialog(store: StoreApi<RepoState>, option
   const state = store.getState()
   const head = options.from ?? state.branches.find((branch) => branch.isLocal && branch.isCurrent)?.name
   const forge = await forgeOf(state.path)
-  const connection = forge ? await forge.connection(state.path).catch(() => null) : null
+  const github = isGitHub(forge)
+  const [connection, defaultBranchRaw, template] = await Promise.all([
+    forge ? forge.connection(state.path).catch(() => null) : Promise.resolve(null),
+    api.git.defaultBranch(state.path, 'origin').catch(() => null),
+    github ? api.github.pullRequestTemplate(state.path).catch(() => '') : Promise.resolve(''),
+  ])
   if (!head || !forge || !connection?.ready || !connection.slug) {
     toast('error', `${forge?.words.on ?? 'That service'} is not connected for this repository`, connection?.reason ?? 'Check out a local branch first.')
     return
   }
-  const github = isGitHub(forge)
-  const defaultBranch = (await api.git.defaultBranch(state.path, 'origin').catch(() => null)) ?? 'main'
+  const defaultBranch = defaultBranchRaw ?? 'main'
   const others = state.branches.filter((branch) => branch.isLocal && branch.name !== head).map((branch) => branch.name)
   const bases = [...new Set([options.into ?? defaultBranch, ...(options.into ? [defaultBranch] : []), ...others])].filter((base) => base !== head)
   const headSha = state.branches.find((branch) => branch.name === head || (branch.isRemote && branch.shortName === head))?.sha
   const suggestion = state.commits.find((commit) => commit.sha === headSha)?.summary ?? ''
-  // The repository's template where it has one; else a description drafted against the base, which stays empty without an AI provider.
-  const template = github ? await api.github.pullRequestTemplate(state.path).catch(() => '') : ''
-  const draft = template || (await api.ai.pullRequestDescription(state.path, bases[0] ?? defaultBranch, head).catch(() => ''))
+  // The repository's template where it has one; else a description drafted against the base asynchronously while the dialog is open.
+  const initialBase = bases[0] ?? defaultBranch
+  const shouldDraft = !template && isAiConfigured(useApp.getState().settings.ai)
 
   await prompt({
     title: forge.words.createTitle,
     description: `From ${head} on ${connection.slug}.`,
     width: 'lg',
+    body: shouldDraft
+      ? (form) =>
+          createElement(PullRequestDraftLoader, {
+            repoPath: state.path,
+            base: String(form.values.base || initialBase),
+            head,
+            proposalOne: forge.words.one,
+            bodyValue: String(form.values.body ?? ''),
+            setBody: (value: string) => form.setValue('body', value),
+          })
+      : undefined,
     fields: [
       // The base chosen from the start: a select shows its first option, but submits nothing until one is its value.
       { name: 'base', type: 'select', label: 'Base branch', value: bases[0], options: bases.map((base) => ({ value: base, label: base })) },
       { name: 'title', type: 'text', label: 'Title', value: suggestion, autoFocus: true, validate: (value) => (!value.trim() ? 'Enter a title.' : undefined) },
-      { name: 'body', type: 'textarea', label: 'Description', rows: template ? 10 : 6, value: draft },
+      { name: 'body', type: 'textarea', label: 'Description', rows: template ? 10 : 6, value: template },
       ...(github
         ? ([
             { name: 'reviewers', type: 'text', label: 'Reviewers', placeholder: 'octocat, my-org/team', hint: 'GitHub logins or teams, separated by commas.' },
