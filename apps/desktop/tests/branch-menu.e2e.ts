@@ -45,6 +45,7 @@ describe('the menu of a branch label in the graph', () => {
     for (const item of [
       'Pull',
       'Push',
+      'Force push…',
       'Set upstream',
       'Unset upstream',
       'Checkout this commit',
@@ -139,6 +140,7 @@ describe('the menu of a branch label in the graph', () => {
     for (const item of [
       'Pull',
       'Push',
+      'Force push…',
       'Set upstream',
       'Fast-forward footer to main',
       'Merge footer into main…',
@@ -382,5 +384,77 @@ describe('the menu of a branch label in the graph', () => {
     } finally {
       await endpoint.close()
     }
+  })
+
+  test('force pushes a rebased non-current branch from its graph label, both directly and after a rejected push', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('base.txt', 'base\n')
+      f.commit('Base', '2026-11-01T09:00:00Z')
+      f.git(['init', '--bare', '-q', '-b', 'main', f.path('origin.git')])
+      f.git(['remote', 'add', 'origin', f.path('origin.git')])
+      f.git(['push', '-q', '-u', 'origin', 'main'])
+
+      f.git(['checkout', '-q', '-b', 'feature'])
+      await f.write('feature.txt', 'feature\n')
+      f.commit('Feature work', '2026-11-01T10:00:00Z')
+      f.git(['push', '-q', '-u', 'origin', 'feature'])
+
+      f.git(['checkout', '-q', '-b', 'topic', 'main'])
+      await f.write('topic.txt', 'topic\n')
+      f.commit('Topic work', '2026-11-01T11:00:00Z')
+      f.git(['push', '-q', '-u', 'origin', 'topic'])
+
+      f.git(['checkout', '-q', 'main'])
+      await f.write('main.txt', 'main\n')
+      f.commit('Main advance', '2026-11-01T12:00:00Z')
+
+      // Rebase both non-current branches onto the advanced main so their histories diverge from origin.
+      f.git(['rebase', '-q', 'main', 'feature'], { GIT_AUTHOR_DATE: '2026-11-01T13:00:00Z', GIT_COMMITTER_DATE: '2026-11-01T13:00:00Z' })
+      f.git(['rebase', '-q', 'main', 'topic'], { GIT_AUTHOR_DATE: '2026-11-01T14:00:00Z', GIT_COMMITTER_DATE: '2026-11-01T14:00:00Z' })
+      f.git(['checkout', '-q', 'main'])
+    })
+
+    const origin = fixture.path('origin.git')
+    const featureSha = fixture.git(['rev-parse', 'feature']).trim()
+    const topicSha = fixture.git(['rev-parse', 'topic']).trim()
+    const mainSha = fixture.git(['rev-parse', 'main']).trim()
+    expect(fixture.gitIn(origin, ['rev-parse', 'feature']).trim()).not.toBe(featureSha)
+    expect(fixture.gitIn(origin, ['rev-parse', 'topic']).trim()).not.toBe(topicSha)
+
+    const { page } = await open(fixture)
+
+    // 1. Direct "Force push…" from the rebased non-current branch's graph label.
+    const featureLabel = page.locator('[data-ref-kind="local"][data-ref-name="feature"]')
+    await featureLabel.waitFor()
+    await featureLabel.click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Force push…', exact: true }).click()
+    const directDialog = page.getByRole('dialog')
+    await directDialog.getByRole('heading', { name: 'Force push "feature"?' }).waitFor()
+    await directDialog.getByRole('button', { name: 'Force push', exact: true }).click()
+    await waitFor(
+      () => fixture.gitIn(origin, ['rev-parse', 'feature']).trim(),
+      (sha) => sha === featureSha,
+      'the direct force push to update origin/feature',
+    )
+    await page.locator('.og-toast', { hasText: 'Force pushed feature' }).waitFor()
+    expect(fixture.git(['symbolic-ref', '--short', 'HEAD']).trim()).toBe('main')
+    expect(fixture.git(['rev-parse', 'HEAD']).trim()).toBe(mainSha)
+
+    // 2. Plain "Push" on a rebased non-current branch offers a force push when the remote rejects it.
+    const topicLabel = page.locator('[data-ref-kind="local"][data-ref-name="topic"]')
+    await topicLabel.waitFor()
+    await topicLabel.click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Push', exact: true }).click()
+    const rejectedDialog = page.getByRole('dialog')
+    await rejectedDialog.getByRole('heading', { name: 'Push rejected' }).waitFor()
+    await rejectedDialog.getByRole('button', { name: 'Force push', exact: true }).click()
+    await waitFor(
+      () => fixture.gitIn(origin, ['rev-parse', 'topic']).trim(),
+      (sha) => sha === topicSha,
+      'the rejected-push force push to update origin/topic',
+    )
+    await page.locator('.og-toast', { hasText: 'Force pushed topic' }).waitFor()
+    expect(fixture.git(['symbolic-ref', '--short', 'HEAD']).trim()).toBe('main')
+    expect(fixture.git(['rev-parse', 'HEAD']).trim()).toBe(mainSha)
   })
 })

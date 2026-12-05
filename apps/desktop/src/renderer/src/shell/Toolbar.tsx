@@ -26,7 +26,7 @@ import type { EditorInfo, TerminalInfo } from '@shared/types'
 import { CUSTOM_TERMINAL, customTerminalLabel } from '@shared/terminals'
 import { api } from '@renderer/api/client'
 import { useApp } from '@renderer/state/appStore'
-import { addTerminal, checkout, createBranch, openInEditor, openInTerminal, pull, push, startAgentSession, stashApply, stashDrop, stashSave, terminalCommand } from '@renderer/state/actions'
+import { addTerminal, checkout, createBranch, forcePush, openInEditor, openInTerminal, pull, push, startAgentSession, stashApply, stashDrop, stashSave, terminalCommand } from '@renderer/state/actions'
 import { openProposal } from '@renderer/state/actions/github'
 import { undoLast, redoLast } from '@renderer/state/actions/history'
 import { fetch } from '@renderer/state/actions/remote'
@@ -36,7 +36,6 @@ import { useForge } from '@renderer/state/forge'
 import { useRepoPullRequests } from '@renderer/state/graphGitHub'
 import { rebasingBranch, useRepo, useRepoStore } from '@renderer/state/repoStore'
 import { openDropdown, requestGraphSearch, type MenuItem } from '@renderer/state/uiStore'
-import { confirm } from '@renderer/ui/confirm'
 import { Spinner, shortcutLabel } from '@renderer/ui/Misc'
 import { PullRequestPill } from '@renderer/ui/PullRequestPill'
 import { cx } from '@renderer/util/cx'
@@ -282,20 +281,9 @@ export function Toolbar() {
     { label: 'Pull (rebase)', onSelect: () => void pull(store, { rebase: true }) },
   ]
 
-  const forcePush = async () => {
-    const confirmed =
-      !useApp.getState().settings.confirmForcePush ||
-      (await confirm({
-        title: 'Force push?',
-        description: 'The remote branch is made to match your local branch. Commits on the remote that you do not have are discarded for everyone working on it.',
-        confirmLabel: 'Force push',
-        danger: true,
-      }))
-    if (confirmed) await push(store, { forceWithLease: true })
-  }
   const pushItems: MenuItem[] = [
     { label: 'Push', onSelect: () => void push(store) },
-    { label: 'Force push…', danger: true, onSelect: () => void forcePush() },
+    { label: 'Force push…', danger: true, onSelect: () => void forcePush(store) },
     { type: 'separator' },
     { label: tags.length > 0 ? `Push ${tags.length === 1 ? tags[0].name : `${tags.length} tags`}` : 'Push tags', disabled: tags.length === 0, onSelect: () => void push(store, { tags: true }) },
   ]
