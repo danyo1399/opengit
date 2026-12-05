@@ -52,7 +52,7 @@ export function hideTerminal(store: StoreApi<RepoState>): void {
  */
 export async function addTerminal(
   store: StoreApi<RepoState>,
-  agent?: { id?: string; name: string; task: string; sessionName?: string; hooks?: AgentHooks; sessionId?: string },
+  agent?: { id?: string; name: string; task: string; sessionName?: string; hooks?: AgentHooks; sessionId?: string; status?: AgentStatus },
   cwd?: string,
 ): Promise<string | null> {
   const handle = await api.terminal
@@ -85,6 +85,7 @@ export async function addTerminal(
               task: agent.task,
               ...(agent.sessionName ? { sessionName: agent.sessionName } : {}),
               ...(agent.sessionId ? { sessionId: agent.sessionId, savedAt: Date.now() } : {}),
+              ...(agent.status ? { status: agent.status } : {}),
               live: agent.hooks && handle.agentStatus ? { hooks: agent.hooks, settings: handle.agentStatus.settings } : undefined,
             }
           : undefined,

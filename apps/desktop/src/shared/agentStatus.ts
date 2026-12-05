@@ -250,6 +250,11 @@ export function claudeHookSettings(note: { command: string; args: string[] }): s
   return JSON.stringify({ hooks: Object.fromEntries(CLAUDE_HOOK_EVENTS.map((event) => [event, [{ hooks: [hook] }]])) })
 }
 
+/** Initial status for a resumed agent session before hooks report new activity: idle at its prompt, not busy. */
+export function resumedAgentStatus(at = Date.now()): AgentStatus {
+  return { activity: 'ready', detail: 'Waiting for a task', at }
+}
+
 /** What the Agents view calls an agent's activity in a few words, with what it last told. */
 export function agentStatusText(status: AgentStatus): string {
   switch (status.activity) {

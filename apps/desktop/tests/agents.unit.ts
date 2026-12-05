@@ -18,7 +18,8 @@ import {
   taskSlug,
 } from '../src/shared/agents'
 import { ADJECTIVES, SCIENTISTS, generateWorkspaceName } from '../src/shared/agentNames'
-import { CLAUDE_HOOK_EVENTS, agentStatusArgs, agentStatusText, claudeHookSettings, promptFromHook, sessionIdFromHook, statusFromHook } from '../src/shared/agentStatus'
+import { CLAUDE_HOOK_EVENTS, agentStatusArgs, agentStatusText, claudeHookSettings, promptFromHook, resumedAgentStatus, sessionIdFromHook, statusFromHook } from '../src/shared/agentStatus'
+import { shouldNotifyAgentExit } from '../src/shared/notifications'
 import { mergeSavedAgentSessions, parseSavedAgentSessions, pickSurvivingRepoStore } from '../src/shared/savedAgentSessions'
 import { DEFAULT_SETTINGS, mergeSettings, normalizeAgentConfigs, normalizeCustomTerminal } from '../src/shared/settings'
 import {
@@ -270,6 +271,13 @@ describe('agentStatusText', () => {
     expect(said('done', 'Done: the login is fixed.')).toBe('Done')
     expect(said('failed', 'rate_limit: 429 Too Many Requests')).toBe('Failed: rate_limit: 429 Too Many Requests')
     expect(said('ended', 'Session ended (other)')).toBe('Ended')
+  })
+
+  it('initializes resumed sessions as Ready without triggering exit completion notifications', () => {
+    const status = resumedAgentStatus(1234)
+    expect(status).toEqual({ activity: 'ready', detail: 'Waiting for a task', at: 1234 })
+    expect(agentStatusText(status)).toBe('Ready')
+    expect(shouldNotifyAgentExit(true, status.activity)).toBe(false)
   })
 })
 

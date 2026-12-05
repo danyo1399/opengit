@@ -1077,6 +1077,69 @@ describe('agent session persistence across restarts', () => {
     await expect.poll(() => app!.page.getByTestId('agent-card').count()).toBe(0)
   })
 
+  test('shows resumed sessions as Ready even when the agent does not emit SessionStart on resume', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First')
+    })
+    const repoPath = await fs.realpath(fixture.dir)
+    const invocationsFile = path.join(repoPath, 'agy-invocations.jsonl')
+    await fs.mkdir(fixture.path('bin'), { recursive: true })
+    await fs.writeFile(
+      path.join(fixture.path('bin'), 'agy'),
+      [
+        '#!/usr/bin/env node',
+        "const fs = require('node:fs')",
+        `fs.appendFileSync(${JSON.stringify(invocationsFile)}, JSON.stringify(process.argv.slice(2)) + '\\n')`,
+        'setInterval(() => {}, 1000)',
+        '',
+      ].join('\n'),
+    )
+    await fs.chmod(path.join(fixture.path('bin'), 'agy'), 0o755)
+
+    const data = fixture.path('data')
+    await fs.mkdir(data, { recursive: true })
+    await fs.writeFile(
+      path.join(data, 'saved-agent-sessions.json'),
+      JSON.stringify([
+        {
+          id: 'saved-agy-1',
+          repoPath,
+          cwd: repoPath,
+          agentId: 'antigravity',
+          agentName: 'Antigravity CLI',
+          sessionId: 'agy-conv-1',
+          task: '',
+          savedAt: Date.now(),
+        },
+      ]),
+    )
+    const readInvocations = () =>
+      fs
+        .readFile(invocationsFile, 'utf8')
+        .then((text) => text.trim().split('\n').filter(Boolean).map((line) => JSON.parse(line) as string[]))
+        .catch(() => [] as string[][])
+
+    app = await launchApp({ userDataDir: data, openPath: fixture.dir, path: fixture.path('bin') })
+    await app.page.getByTestId('repo-view').waitFor()
+    await app.page.getByTestId('graph-row').first().waitFor()
+    await showAgents(app.page)
+
+    const card = cardOf(app.page, repoPath)
+    await card.waitFor()
+    const pausedRow = card.getByTestId('agent-session-paused')
+    await pausedRow.waitFor()
+    await pausedRow.click()
+
+    await waitFor(readInvocations, (calls) => calls.length === 1, 'agy to be resumed')
+    expect((await readInvocations())[0]).toEqual(['--conversation', 'agy-conv-1'])
+
+    const liveRow = card.getByTestId('agent-session')
+    await liveRow.waitFor()
+    await expect.poll(() => liveRow.getAttribute('data-activity')).toBe('ready')
+    await expect.poll(() => liveRow.getByTestId('agent-session-state').innerText()).toBe('Ready')
+  })
+
   test('starts a session with a prompt and attached file in a new worktree and shows the session name', async () => {
     const fixture = await createFixture(async (f) => {
       await f.write('README.md', '# demo\n')

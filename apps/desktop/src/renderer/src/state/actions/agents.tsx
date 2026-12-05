@@ -18,7 +18,7 @@ import {
   type SessionAttachment,
 } from '@shared/agents'
 import { generateWorkspaceName } from '@shared/agentNames'
-import { agentStatusArgs, type AgentHooks } from '@shared/agentStatus'
+import { agentStatusArgs, resumedAgentStatus, type AgentHooks } from '@shared/agentStatus'
 import {
   BUILTIN_TERMINAL,
   CUSTOM_TERMINAL,
@@ -303,6 +303,7 @@ export async function resumeAgentSession(store: StoreApi<RepoState>, saved: Save
         ...(saved.sessionName ? { sessionName: saved.sessionName } : {}),
         hooks: agent.hooks,
         sessionId: saved.sessionId,
+        status: resumedAgentStatus(),
       },
       samePath(saved.cwd, targetStore.getState().path) ? undefined : saved.cwd,
     )
