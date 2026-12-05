@@ -195,10 +195,14 @@ describe('configurable external terminal emulators', () => {
     await dialog.getByLabel('Coding agent', { exact: true }).selectOption('custom')
     await dialog.getByLabel('Command', { exact: true }).fill(fakeAgent)
     await dialog.getByLabel('Terminal', { exact: true }).selectOption('custom')
+    const hint = await dialog.getByTestId('session-branch-hint').innerText()
+    const match = /\(e\.g\. ([a-z]+-[a-z]+)\)/.exec(hint)
+    expect(match, `expected Docker-style branch hint, got: ${hint}`).not.toBeNull()
+    const branch = match![1]
     await dialog.getByRole('button', { name: 'Start an Agent Session' }).click()
 
     const realRoot = await fs.realpath(fixture.root)
-    const worktree = path.join(realRoot, 'repo.worktrees', 'main-1')
+    const worktree = path.join(realRoot, 'repo.worktrees', branch)
     await waitFor(
       () => fs.access(path.join(worktree, 'agent-done.txt')).then(() => true, () => false),
       (done) => done,

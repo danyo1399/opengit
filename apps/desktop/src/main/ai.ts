@@ -9,6 +9,7 @@ import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import * as core from '@opengit/core/git'
 import { cleanSessionTitle, taskSlug } from '../shared/agents'
+import { generateWorkspaceName } from '../shared/agentNames'
 import type { AgentSessionMeta, AiApi } from '../shared/api'
 import { isAiConfigured } from '../shared/settings'
 import type { AiModelRef, AiSettings, AppSettings } from '../shared/types'
@@ -286,6 +287,9 @@ export function fallbackSessionMeta(
       : ''
   const sessionName = cleanSessionTitle(trimmedPrompt) || cleanSessionTitle(attachmentLabel)
   if (!needBranch) return { sessionName }
+  if (!trimmedPrompt && attachmentNames.length === 0) {
+    return { sessionName, branchName: generateWorkspaceName(existingBranches) }
+  }
   const branchStem = sanitizeBranchName(taskSlug(cleanSessionTitle(trimmedPrompt) || attachmentNames[0] || '')) || 'task'
   return { sessionName, branchName: uniqueBranchName(branchStem, existingBranches) }
 }
