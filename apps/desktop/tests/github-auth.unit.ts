@@ -18,6 +18,7 @@ import {
   listRepositories,
   listForks,
   listOwners,
+  createPullRequest,
   createRepository,
   addSshKey,
   addPullRequestExtras,
@@ -616,6 +617,95 @@ describe('the GitHub API, asked with a token', () => {
     ])
     expect(asked[0].path).toBe('/repos/octocat/demo/forks?sort=newest&per_page=100')
     expect(repositoryNameFor('  My new repo! ')).toBe('My-new-repo')
+  })
+
+  it('surfaces GitHub 422 validation reasons from the errors array on a single line', async () => {
+    const prInput = { base: 'main', head: 'feature', title: 'T', body: 'B', draft: false }
+
+    answers.set('POST /repos/octocat/demo/pulls', () => ({
+      status: 422,
+      json: {
+        message: 'Validation Failed',
+        errors: [{ resource: 'PullRequest', code: 'custom', message: 'A pull request already exists\nfor octocat:feature.' }],
+      },
+    }))
+    await expect(createPullRequest(credential, 'octocat/demo', prInput)).rejects.toThrow(
+      'GitHub answered 422: A pull request already exists for octocat:feature.',
+    )
+
+    answers.set('POST /repos/octocat/demo/pulls', () => ({
+      status: 422,
+      json: {
+        message: 'Validation Failed',
+        errors: [{ resource: 'PullRequest', code: 'custom', message: 'No commits between main and feature' }],
+      },
+    }))
+    await expect(createPullRequest(credential, 'octocat/demo', prInput)).rejects.toThrow(
+      'GitHub answered 422: No commits between main and feature',
+    )
+
+    answers.set('POST /repos/octocat/demo/pulls', () => ({
+      status: 422,
+      json: {
+        message: 'Validation Failed',
+        errors: [{ resource: 'PullRequest', field: 'head', code: 'invalid' }],
+      },
+    }))
+    await expect(createPullRequest(credential, 'octocat/demo', prInput)).rejects.toThrow(
+      'GitHub answered 422: Pull request head branch is invalid (make sure it has been pushed to GitHub)',
+    )
+
+    answers.set('POST /repos/octocat/demo/pulls', () => ({
+      status: 422,
+      json: {
+        message: 'Validation Failed',
+        errors: [{ resource: 'PullRequest', field: 'base', code: 'invalid' }],
+      },
+    }))
+    await expect(createPullRequest(credential, 'octocat/demo', prInput)).rejects.toThrow(
+      'GitHub answered 422: Pull request base branch is invalid (make sure it exists on GitHub)',
+    )
+
+    answers.set('POST /repos/octocat/demo/pulls', () => ({
+      status: 422,
+      json: {
+        message: 'Validation Failed',
+        errors: [
+          { resource: 'PullRequest', field: 'body', code: 'custom', message: 'is too long (maximum is 65536 characters)' },
+          { resource: 'PullRequest', field: 'title', code: 'missing_field' },
+          'Head sha cannot be blank',
+        ],
+      },
+    }))
+    await expect(createPullRequest(credential, 'octocat/demo', prInput)).rejects.toThrow(
+      'GitHub answered 422: body is too long (maximum is 65536 characters); title is required; Head sha cannot be blank',
+    )
+
+    answers.set('POST /user/repos', () => ({
+      status: 422,
+      json: {
+        message: 'Repository creation failed.',
+        errors: [
+          { resource: 'Repository', field: 'name', code: 'custom', message: 'name already exists on this account' },
+          { resource: 'Repository', field: 'slug', code: 'already_exists' },
+        ],
+      },
+    }))
+    await expect(
+      createRepository(tokenRequester(credential), { owner: 'ada', ownerKind: 'user', name: 'notes', description: '', private: true }),
+    ).rejects.toThrow('GitHub answered 422: Repository creation failed: name already exists on this account; slug already exists')
+
+    answers.set('POST /repos/octocat/demo/pulls', () => ({
+      status: 422,
+      json: { message: 'Validation Failed', errors: [] },
+    }))
+    await expect(createPullRequest(credential, 'octocat/demo', prInput)).rejects.toThrow('GitHub answered 422: Validation Failed')
+
+    answers.set('POST /repos/octocat/demo/pulls', () => ({
+      status: 422,
+      json: { message: 'Validation Failed' },
+    }))
+    await expect(createPullRequest(credential, 'octocat/demo', prInput)).rejects.toThrow('GitHub answered 422: Validation Failed')
   })
 
   it('finds avatars of noreply addresses without asking, and of others through one of their commits', async () => {

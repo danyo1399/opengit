@@ -98,13 +98,81 @@ const headers = (token: string): Record<string, string> => ({
   'X-GitHub-Api-Version': '2022-11-28',
 })
 
+const normalizeSpace = (value: unknown): string => (typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : '')
+
+const CODE_REASONS: Record<string, string> = {
+  missing_field: 'is required',
+  already_exists: 'already exists',
+  missing: 'was not found',
+  invalid: 'is invalid',
+  unprocessable: 'could not be processed',
+}
+
+/** Format one entry from GitHub's REST `errors` array into a single-line human-readable reason. */
+function formatRestErrorEntry(entry: unknown): string | null {
+  if (typeof entry === 'string') return normalizeSpace(entry) || null
+  if (!entry || typeof entry !== 'object') return null
+  const { resource, field, code, message } = entry as Record<string, unknown>
+  const res = normalizeSpace(resource)
+  const fld = normalizeSpace(field)
+  const cd = normalizeSpace(code)
+  const msg = normalizeSpace(message)
+  if (msg) {
+    if (fld) {
+      const escapedField = fld.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      if (!new RegExp(`\\b${escapedField}\\b`, 'i').test(msg)) {
+        return /^[a-z]/.test(msg) ? `${fld} ${msg}` : `${fld}: ${msg}`
+      }
+    }
+    return msg
+  }
+  if (res === 'PullRequest' && cd === 'invalid' && fld === 'head') {
+    return 'Pull request head branch is invalid (make sure it has been pushed to GitHub)'
+  }
+  if (res === 'PullRequest' && cd === 'invalid' && fld === 'base') {
+    return 'Pull request base branch is invalid (make sure it exists on GitHub)'
+  }
+  if (fld) {
+    if (!cd) return `${fld} is invalid`
+    return CODE_REASONS[cd] ? `${fld} ${CODE_REASONS[cd]}` : `${fld}: ${cd}`
+  }
+  if (res && cd) {
+    return CODE_REASONS[cd] ? `${res} ${CODE_REASONS[cd]}` : `${res}: ${cd}`
+  }
+  return cd || null
+}
+
+/** Extract a single-line explanation from a parsed GitHub REST error response body. */
+function formatRestErrorBody(parsed: { message?: unknown; errors?: unknown }): string {
+  const message = typeof parsed.message === 'string' ? normalizeSpace(parsed.message) : parsed.message == null ? '' : normalizeSpace(String(parsed.message))
+  const details: string[] = []
+  if (Array.isArray(parsed.errors)) {
+    const seen = new Set<string>()
+    for (const entry of parsed.errors) {
+      const formatted = formatRestErrorEntry(entry)
+      if (formatted && !seen.has(formatted)) {
+        seen.add(formatted)
+        details.push(formatted)
+      }
+    }
+  }
+  if (details.length > 0) {
+    const detail = details.join('; ')
+    if (!message || /^validation failed\.?$/i.test(message) || details.some((item) => item.toLowerCase() === message.toLowerCase())) {
+      return detail
+    }
+    return `${message.replace(/\.+$/, '')}: ${detail}`
+  }
+  return message
+}
+
 /** What GitHub says went wrong, from the body of a failed answer. */
 function failure(status: number, body: string, host: string): GitHubRequestError {
   let said = ''
   try {
-    said = String((JSON.parse(body) as { message?: unknown }).message ?? '')
+    said = formatRestErrorBody(JSON.parse(body) as { message?: unknown; errors?: unknown })
   } catch {
-    said = body.slice(0, 200)
+    said = normalizeSpace(body).slice(0, 200)
   }
   if (status === 401) return new GitHubRequestError(`GitHub did not accept opengit's token for ${host}. Sign in again in Preferences › GitHub.`, status)
   return new GitHubRequestError(`GitHub answered ${status}${said ? `: ${said}` : ''}`, status)
