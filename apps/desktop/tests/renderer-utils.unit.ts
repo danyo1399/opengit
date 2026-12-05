@@ -7,14 +7,22 @@ import { joinPath, pathKey, repositoryName, samePath } from '../src/renderer/src
 import { refNameError, spacesToDashes } from '../src/renderer/src/util/refs'
 import { cloneUrlOf, filterRepositories } from '../src/renderer/src/util/repositories'
 import {
+  PR_REFRESH_ACTIVE_MS,
+  PR_REFRESH_CLOSED_MS,
+  PR_REFRESH_FOCUS_STALE_MS,
+  PR_REFRESH_IDLE_MS,
+  PR_REFRESH_MAX_BACKOFF_MS,
   branchPullRequests,
   listOf,
+  pullRequestRefreshInterval,
   pullRequestStatusLabel,
+  pullRequestSummaryChanged,
   pullRequestTip,
   pullRequestTone,
   pullRequestsByBranch,
   reviewerStates,
   shouldFetchMergedProposals,
+  shouldRefreshOnFocus,
 } from '../src/renderer/src/util/pullRequests'
 import { shortcutLabel } from '../src/renderer/src/ui/Misc'
 import { sameDiff } from '../src/renderer/src/util/diff'
@@ -483,6 +491,54 @@ describe('reading pull requests', () => {
         defaultBranchNames: ['main', 'master'],
       }),
     ).toBe(true)
+  })
+
+  it('chooses a background refresh interval from PR state, active checks, and failure backoff', () => {
+    expect(pullRequestRefreshInterval(null)).toBeNull()
+    expect(pullRequestRefreshInterval({ state: 'open', checks: 'PENDING', checkRuns: [], mergeable: 'MERGEABLE' })).toBe(PR_REFRESH_ACTIVE_MS)
+    expect(
+      pullRequestRefreshInterval({
+        state: 'open',
+        checks: 'SUCCESS',
+        checkRuns: [{ name: 'build', status: 'pending', url: '' }],
+        mergeable: 'MERGEABLE',
+      }),
+    ).toBe(PR_REFRESH_ACTIVE_MS)
+    expect(pullRequestRefreshInterval({ state: 'open', checks: 'SUCCESS', checkRuns: [], mergeable: 'UNKNOWN' })).toBe(PR_REFRESH_ACTIVE_MS)
+    expect(pullRequestRefreshInterval({ state: 'open', checks: 'SUCCESS', checkRuns: [{ name: 'build', status: 'success', url: '' }], mergeable: 'MERGEABLE' })).toBe(PR_REFRESH_IDLE_MS)
+    expect(pullRequestRefreshInterval({ state: 'open', checks: 'FAILURE', checkRuns: [], mergeable: 'CONFLICTING' })).toBe(PR_REFRESH_IDLE_MS)
+    expect(pullRequestRefreshInterval({ state: 'closed', checks: 'PENDING', checkRuns: [], mergeable: 'UNKNOWN' })).toBe(PR_REFRESH_CLOSED_MS)
+    expect(pullRequestRefreshInterval({ state: 'merged', checks: 'PENDING', checkRuns: [], mergeable: 'UNKNOWN' })).toBe(PR_REFRESH_CLOSED_MS)
+
+    expect(pullRequestRefreshInterval({ state: 'open', checks: 'SUCCESS', checkRuns: [], mergeable: 'MERGEABLE' }, 1)).toBe(PR_REFRESH_IDLE_MS * 2)
+    expect(pullRequestRefreshInterval({ state: 'open', checks: 'SUCCESS', checkRuns: [], mergeable: 'MERGEABLE' }, 2)).toBe(PR_REFRESH_IDLE_MS * 4)
+    expect(pullRequestRefreshInterval({ state: 'open', checks: 'SUCCESS', checkRuns: [], mergeable: 'MERGEABLE' }, 10)).toBe(PR_REFRESH_MAX_BACKOFF_MS)
+  })
+
+  it('refreshes on window focus only after a pull request has loaded and aged past the threshold', () => {
+    expect(shouldRefreshOnFocus(0, 10_000)).toBe(false)
+    expect(shouldRefreshOnFocus(1_000, 1_000 + PR_REFRESH_FOCUS_STALE_MS - 1)).toBe(false)
+    expect(shouldRefreshOnFocus(1_000, 1_000 + PR_REFRESH_FOCUS_STALE_MS)).toBe(true)
+  })
+
+  it('detects when summary fields shown in lists or graphs changed', () => {
+    const base = {
+      state: 'open' as const,
+      draft: false,
+      title: 'Fix bug',
+      reviewDecision: 'REVIEW_REQUIRED' as const,
+      checks: 'PENDING' as const,
+      mergeable: 'MERGEABLE' as const,
+      head: { label: 'fix', ref: 'fix', sha: 'aaa', repo: 'octocat/demo' },
+    }
+    expect(pullRequestSummaryChanged(base, { ...base, head: { ...base.head } })).toBe(false)
+    expect(pullRequestSummaryChanged(base, { ...base, state: 'merged' })).toBe(true)
+    expect(pullRequestSummaryChanged(base, { ...base, draft: true })).toBe(true)
+    expect(pullRequestSummaryChanged(base, { ...base, title: 'Fix another bug' })).toBe(true)
+    expect(pullRequestSummaryChanged(base, { ...base, reviewDecision: 'APPROVED' })).toBe(true)
+    expect(pullRequestSummaryChanged(base, { ...base, checks: 'SUCCESS' })).toBe(true)
+    expect(pullRequestSummaryChanged(base, { ...base, mergeable: 'CONFLICTING' })).toBe(true)
+    expect(pullRequestSummaryChanged(base, { ...base, head: { ...base.head, sha: 'bbb' } })).toBe(true)
   })
 })
 

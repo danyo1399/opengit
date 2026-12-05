@@ -23,6 +23,48 @@ export function pullRequestsByBranch(pullRequests: readonly PullRequest[]): Map<
   return byBranch
 }
 
+export const PR_REFRESH_ACTIVE_MS = 15_000
+export const PR_REFRESH_IDLE_MS = 30_000
+export const PR_REFRESH_CLOSED_MS = 60_000
+export const PR_REFRESH_MAX_BACKOFF_MS = 5 * 60_000
+export const PR_REFRESH_FOCUS_STALE_MS = 5_000
+
+/** How long to wait before refreshing a pull request in the background, backing off on consecutive failures. */
+export function pullRequestRefreshInterval(
+  pullRequest: Pick<PullRequestDetails, 'state' | 'checks' | 'checkRuns' | 'mergeable'> | null,
+  consecutiveFailures = 0,
+): number | null {
+  if (!pullRequest) return null
+  let base = PR_REFRESH_IDLE_MS
+  if (pullRequest.state !== 'open') base = PR_REFRESH_CLOSED_MS
+  else if (pullRequest.checks === 'PENDING' || pullRequest.checkRuns.some((check) => check.status === 'pending') || pullRequest.mergeable === 'UNKNOWN') {
+    base = PR_REFRESH_ACTIVE_MS
+  }
+  if (consecutiveFailures > 0) return Math.min(PR_REFRESH_MAX_BACKOFF_MS, base * 2 ** Math.min(consecutiveFailures, 4))
+  return base
+}
+
+/** True when enough time has passed since the last load to refresh on window focus. */
+export function shouldRefreshOnFocus(lastLoadedAt: number, now: number, staleMs = PR_REFRESH_FOCUS_STALE_MS): boolean {
+  return lastLoadedAt > 0 && now - lastLoadedAt >= staleMs
+}
+
+/** True when summary fields shown in the PR list or commit graph changed between snapshots. */
+export function pullRequestSummaryChanged(
+  previous: Pick<PullRequest, 'state' | 'draft' | 'title' | 'reviewDecision' | 'checks' | 'mergeable' | 'head'>,
+  next: Pick<PullRequest, 'state' | 'draft' | 'title' | 'reviewDecision' | 'checks' | 'mergeable' | 'head'>,
+): boolean {
+  return (
+    previous.state !== next.state ||
+    previous.draft !== next.draft ||
+    previous.title !== next.title ||
+    previous.reviewDecision !== next.reviewDecision ||
+    previous.checks !== next.checks ||
+    previous.mergeable !== next.mergeable ||
+    previous.head.sha !== next.head.sha
+  )
+}
+
 /** Each reviewer's last say: approved, changes asked for, or only commented; and who is asked and has not yet said. */
 export function reviewerStates(pullRequest: Pick<PullRequestDetails, 'reviews' | 'requestedReviewers'>): { who: string; state: PullRequestReview['state'] | 'REQUESTED' }[] {
   const last = new Map<string, PullRequestReview['state'] | 'REQUESTED'>()
