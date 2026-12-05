@@ -754,6 +754,66 @@ describe('createAgentChatApi multi-session manager and persistence', () => {
     chat2.shutdown()
     await chat2.flush()
   })
+
+  it('persists final metadata when shutdown races with queued writes and keeps shutdown idempotent', async () => {
+    const cwd = '/tmp/repo-shutdown-race'
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const storageDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-chat-race-'))
+      let chat1: ReturnType<typeof createAgentChatApi> | null = null
+      let chat2: ReturnType<typeof createAgentChatApi> | null = null
+      let chat3: ReturnType<typeof createAgentChatApi> | null = null
+      cleanups.push(async () => {
+        chat1?.shutdown()
+        chat2?.shutdown()
+        chat3?.shutdown()
+        if (chat1) await chat1.flush()
+        if (chat2) await chat2.flush()
+        if (chat3) await chat3.flush()
+        await fs.rm(storageDir, { recursive: true, force: true })
+      })
+
+      const { backend: b1 } = createMockBackend()
+      chat1 = createAgentChatApi({ backend: b1, storageDir: () => storageDir, emitEvent: () => undefined })
+      const s1 = await chat1.api.create(cwd)
+      await chat1.api.prompt(cwd, `prompt ${attempt}`, [], s1.id)
+      await viWaitFor(async () => {
+        const info = await chat1!.api.open(cwd, s1.id)
+        return !info.transcript.busy ? info : undefined
+      })
+
+      await chat1.api.rename(cwd, s1.id, `Final Title ${attempt}`)
+      await chat1.api.setArchived(cwd, s1.id, true)
+      await chat1.api.setUnread(cwd, s1.id, false)
+      chat1.shutdown()
+      await chat1.flush()
+
+      const { backend: b2 } = createMockBackend()
+      chat2 = createAgentChatApi({ backend: b2, storageDir: () => storageDir, emitEvent: () => undefined })
+      const list2 = await chat2.api.list(cwd)
+      expect(list2.sessions).toHaveLength(1)
+      expect(list2.sessions[0]).toMatchObject({
+        id: s1.id,
+        title: `Final Title ${attempt}`,
+        titleManual: true,
+        archived: true,
+        unread: false,
+      })
+
+      await chat2.api.delete(cwd, s1.id)
+      chat2.shutdown()
+      await chat2.flush()
+
+      // Calling shutdown() again on an already-closed manager must not resurrect deleted sessions.
+      chat1.shutdown()
+      await chat1.flush()
+
+      const { backend: b3 } = createMockBackend()
+      chat3 = createAgentChatApi({ backend: b3, storageDir: () => storageDir, emitEvent: () => undefined })
+      expect((await chat3.api.list(cwd)).sessions).toHaveLength(0)
+      chat3.shutdown()
+      await chat3.flush()
+    }
+  })
 })
 
 async function viWaitFor<T>(check: () => Promise<T | undefined> | T | undefined, timeoutMs = 3_000): Promise<T> {
