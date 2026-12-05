@@ -175,6 +175,58 @@ export async function pullWorktreeBranch(store: StoreApi<RepoState>, branchName:
   return true
 }
 
+/** Confirm before force pushing when the user preference asks for it. */
+async function confirmForcePush(branch: string): Promise<boolean> {
+  return (
+    !useApp.getState().settings.confirmForcePush ||
+    confirm({
+      title: `Force push "${branch}"?`,
+      description: 'The remote branch is made to match your local branch. Commits on the remote that you do not have are discarded for everyone working on it.',
+      confirmLabel: 'Force push',
+      danger: true,
+    })
+  )
+}
+
+/** Run a push request, offering a force push if the remote rejects it. */
+async function executePush(store: StoreApi<RepoState>, branch: string, request: PushRequest, title: string): Promise<boolean> {
+  const state = store.getState()
+  const local = state.branches.find((item) => item.isLocal && item.name === branch)
+  try {
+    await api.git.push(state.path, request)
+    await store.getState().refresh('refs')
+    notifyDone(
+      request.tags ? 'Pushed tags' : request.forceWithLease ? `Force pushed ${branch}` : `Pushed ${branch}`,
+      pushedTo(store, branch, request.remote),
+      { system: true },
+    )
+    return true
+  } catch (error) {
+    if (!(error instanceof ApiError && error.kind === 'PushRejectedError')) {
+      reportError(error, title)
+      return false
+    }
+  }
+
+  // The remote moved on. Fetch, so the branch shows what it would overwrite and a force push's
+  // safety check (which compares against the last fetched state) judges the real remote.
+  const remote = request.remote ?? local?.upstreamRemote ?? local?.upstream?.split('/')[0] ?? defaultRemote(store)
+  if (remote) await fetch(store, { remote, automatic: true })
+
+  const confirmed =
+    !useApp.getState().settings.confirmForcePush ||
+    (await confirm({
+      title: 'Push rejected',
+      description: 'The remote branch has commits that this branch does not have. Force pushing makes the remote match your local branch, which discards those commits for everyone working on it.',
+      confirmLabel: 'Force push',
+      danger: true,
+    }))
+  if (!confirmed) return false
+  const forced = await runOperation(store, 'Force push', () => api.git.push(state.path, { ...request, forceWithLease: true }))
+  if (forced) notifyDone(`Force pushed ${branch}`, pushedTo(store, branch, request.remote), { system: true })
+  return forced
+}
+
 /** Push the current branch. A rejected push offers a force push. */
 export async function push(store: StoreApi<RepoState>, options: { forceWithLease?: boolean; tags?: boolean } = {}): Promise<boolean> {
   const state = store.getState()
@@ -205,35 +257,23 @@ export async function push(store: StoreApi<RepoState>, options: { forceWithLease
     request = { ...request, remote: choice.remote, branch, setUpstream: choice.setUpstream }
   }
 
-  try {
-    await api.git.push(state.path, request)
-    await store.getState().refresh('refs')
-    notifyDone(options.tags ? 'Pushed tags' : `Pushed ${branch}`, pushedTo(store, branch, request.remote), { system: true })
-    return true
-  } catch (error) {
-    if (!(error instanceof ApiError && error.kind === 'PushRejectedError')) {
-      reportError(error, 'Push')
-      return false
-    }
+  return executePush(store, branch, request, options.forceWithLease ? 'Force push' : 'Push')
+}
+
+/** Confirm and force-push the current branch with `--force-with-lease`. */
+export async function forcePush(store: StoreApi<RepoState>): Promise<boolean> {
+  const state = store.getState()
+  const branch = currentBranch(store)
+  if (!branch) {
+    toast('error', 'Cannot push', 'HEAD is detached. Check out a branch to push.')
+    return false
   }
-
-  // The remote moved on. Fetch, so the branch shows what it would overwrite and a force push's
-  // safety check (which compares against the last fetched state) judges the real remote.
-  const remote = request.remote ?? local?.upstream?.split('/')[0] ?? defaultRemote(store)
-  if (remote) await fetch(store, { remote, automatic: true })
-
-  const confirmed =
-    !useApp.getState().settings.confirmForcePush ||
-    (await confirm({
-      title: 'Push rejected',
-      description: 'The remote branch has commits that this branch does not have. Force pushing makes the remote match your local branch, which discards those commits for everyone working on it.',
-      confirmLabel: 'Force push',
-      danger: true,
-    }))
-  if (!confirmed) return false
-  const forced = await runOperation(store, 'Force push', () => api.git.push(state.path, { ...request, forceWithLease: true }))
-  if (forced) notifyDone(`Force pushed ${branch}`, pushedTo(store, branch, request.remote), { system: true })
-  return forced
+  if (state.remotes.length === 0) {
+    toast('error', 'No remotes', 'Add a remote before pushing.')
+    return false
+  }
+  if (!(await confirmForcePush(branch))) return false
+  return push(store, { forceWithLease: true })
 }
 
 /** Where a push of `branch` went, for its notification: its upstream, or the remote it was pushed to. */
@@ -242,8 +282,8 @@ function pushedTo(store: StoreApi<RepoState>, branch: string, remote?: string): 
   return upstream ? `To ${upstream}.` : remote ? `To ${remote}.` : undefined
 }
 
-/** Push a local branch to a remote by name, e.g. from the branch's menu. */
-export async function pushBranch(store: StoreApi<RepoState>, branch: string): Promise<boolean> {
+/** Push a local branch to a remote by name, e.g. from the branch's menu. A rejected push offers a force push. */
+export async function pushBranch(store: StoreApi<RepoState>, branch: string, options: { forceWithLease?: boolean } = {}): Promise<boolean> {
   const state = store.getState()
   const local = state.branches.find((item) => item.isLocal && item.name === branch)
   const remote = local?.upstream ? undefined : defaultRemote(store)
@@ -251,9 +291,21 @@ export async function pushBranch(store: StoreApi<RepoState>, branch: string): Pr
     toast('error', 'No remotes', 'Add a remote before pushing.')
     return false
   }
-  const pushed = await runOperation(store, `Push ${branch}`, () => api.git.push(state.path, remote ? { remote, branch, setUpstream: true } : { branch }))
-  if (pushed) notifyDone(`Pushed ${branch}`, pushedTo(store, branch, remote), { system: true })
-  return pushed
+  const request: PushRequest = { ...options, ...(remote ? { remote, branch, setUpstream: true } : { branch }) }
+  return executePush(store, branch, request, options.forceWithLease ? `Force push ${branch}` : `Push ${branch}`)
+}
+
+/** Confirm and force-push a local branch by name with `--force-with-lease`. */
+export async function forcePushBranch(store: StoreApi<RepoState>, branch: string): Promise<boolean> {
+  const state = store.getState()
+  const local = state.branches.find((item) => item.isLocal && item.name === branch)
+  const remote = local?.upstream ? undefined : defaultRemote(store)
+  if (!local?.upstream && !remote) {
+    toast('error', 'No remotes', 'Add a remote before pushing.')
+    return false
+  }
+  if (!(await confirmForcePush(branch))) return false
+  return pushBranch(store, branch, { forceWithLease: true })
 }
 
 /**

@@ -39,6 +39,8 @@ import {
   deleteBranch,
   deleteTag,
   fastForward,
+  forcePush,
+  forcePushBranch,
   mergeDialog,
   pull,
   push,
@@ -322,11 +324,17 @@ export async function localBranchMenu(store: StoreApi<RepoState>, branch: Branch
       ]
     : []
   const branchItems: MenuItem[] = branch.isCurrent
-    ? [{ label: 'Pull', onSelect: () => void pull(store) }, { label: 'Push', onSelect: () => void push(store) }, ...upstreamItems(store, branch)]
+    ? [
+        { label: 'Pull', onSelect: () => void pull(store) },
+        { label: 'Push', onSelect: () => void push(store) },
+        { label: 'Force push…', danger: true, onSelect: () => void forcePush(store) },
+        ...upstreamItems(store, branch),
+      ]
     : otherWorktree
       ? [
           { label: 'Pull', onSelect: () => void pullWorktreeBranch(store, branch.name, otherWorktree) },
           { label: 'Push', onSelect: () => void pushBranch(store, branch.name) },
+          { label: 'Force push…', danger: true, onSelect: () => void forcePushBranch(store, branch.name) },
           ...(upstreamBranch && canMoveToUpstream
             ? [{ label: `Fast-forward from ${branch.upstream}`, onSelect: () => void fastForward(store, branch.name, upstreamBranch.sha, otherWorktree.path) }]
             : []),
@@ -341,6 +349,7 @@ export async function localBranchMenu(store: StoreApi<RepoState>, branch: Branch
           ...integrationItems,
           { type: 'separator' },
           { label: 'Push', onSelect: () => void pushBranch(store, branch.name) },
+          { label: 'Force push…', danger: true, onSelect: () => void forcePushBranch(store, branch.name) },
           ...(upstreamBranch && canMoveToUpstream
             ? [{ label: `Fast-forward from ${branch.upstream}`, onSelect: () => void fastForward(store, branch.name, upstreamBranch.sha) }]
             : []),
