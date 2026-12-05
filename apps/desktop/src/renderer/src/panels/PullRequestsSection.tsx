@@ -1,9 +1,9 @@
 /** The open repository's proposed changes on the service it is hosted on, listed in the left panel: pull requests on GitHub, merge requests on GitLab. */
 import { useEffect, useState } from 'react'
-import { AlertTriangle, Eye, Plus, Search } from 'lucide-react'
+import { AlertTriangle, Check, CircleAlert, Eye, Plus, Search } from 'lucide-react'
 import type { PullRequest } from '@shared/types'
 import { errorMessage } from '@renderer/api/client'
-import { checkoutPullRequest, createPullRequestDialog, openOnGitHub } from '@renderer/state/actions/github'
+import { checkoutPullRequest, createPullRequestDialog, openOnGitHub, openProposal } from '@renderer/state/actions/github'
 import { onProposalsChanged, openProposals } from '@renderer/state/graphGitHub'
 import { isGitHub, listWords, useForge, type Proposals } from '@renderer/state/forge'
 import { useRepo, useRepoStore } from '@renderer/state/repoStore'
@@ -80,7 +80,7 @@ export function PullRequestsSection({ refreshKey = 0 }: { refreshKey?: number } 
 
   const words = forge?.words
   // On GitHub a pull request is read in the app; elsewhere on the service's own page.
-  const open = (pullRequest: PullRequest): void => (isGitHub(forge) ? store.getState().openView({ kind: 'pullRequest', number: pullRequest.number }) : openOnGitHub(pullRequest.url))
+  const open = (pullRequest: PullRequest): void => openProposal(store, pullRequest, forge)
   const menu = (pullRequest: PullRequest) => [
     ...(isGitHub(forge) ? [{ label: 'Open', onSelect: () => open(pullRequest) }] : []),
     { label: 'Open in browser', onSelect: () => openOnGitHub(pullRequest.url) },
@@ -129,8 +129,22 @@ export function PullRequestsSection({ refreshKey = 0 }: { refreshKey?: number } 
             </span>
             {pullRequest.draft && <span className="og-badge">Draft</span>}
             {pullRequest.isReviewer && <Eye className="og-pr__flag" data-tip="Waiting for your review" aria-label="Waiting for your review" />}
+            {pullRequest.state === 'open' && pullRequest.reviewDecision === 'APPROVED' && (
+              <Check className="og-pr__flag og-pr__flag--ok" data-tip="Approved" aria-label="Approved" />
+            )}
+            {pullRequest.state === 'open' && pullRequest.reviewDecision === 'CHANGES_REQUESTED' && (
+              <CircleAlert className="og-pr__flag og-pr__flag--danger" data-tip="Changes requested" aria-label="Changes requested" />
+            )}
             {pullRequest.mergeable === 'CONFLICTING' && (
               <AlertTriangle className="og-pr__flag og-pr__flag--warning" data-tip="Has merge conflicts" aria-label="Has merge conflicts" />
+            )}
+            {pullRequest.state === 'open' && pullRequest.checks !== 'NONE' && (
+              <span
+                className={`og-pr__check og-pr__check--${pullRequest.checks.toLowerCase()}`}
+                role="img"
+                aria-label={pullRequest.checks === 'SUCCESS' ? 'Checks pass' : pullRequest.checks === 'FAILURE' ? 'Checks failing' : 'Checks pending'}
+                data-tip={pullRequest.checks === 'SUCCESS' ? 'Checks pass' : pullRequest.checks === 'FAILURE' ? 'Checks failing' : 'Checks pending'}
+              />
             )}
           </div>
         ))}

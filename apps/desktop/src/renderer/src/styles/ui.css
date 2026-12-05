@@ -1289,3 +1289,119 @@
   gap: 5px;
   align-self: flex-start;
 }
+
+/* Pull request status pill shared across toolbar, worktrees, branches, and commit details. */
+.og-pr-pill {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  gap: 4px;
+  height: 18px;
+  padding: 0 7px;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  background: var(--bg-active);
+  color: var(--text-muted);
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: filter 0.12s var(--ease), border-color 0.12s var(--ease), background 0.12s var(--ease);
+}
+
+.og-pr-pill:hover {
+  filter: brightness(1.1);
+}
+
+.og-pr-pill:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.og-pr-pill--open {
+  background: var(--success-soft);
+  border-color: color-mix(in srgb, var(--success) 40%, transparent);
+  color: var(--success);
+}
+
+.og-pr-pill--draft {
+  background: var(--bg-active);
+  border-color: var(--border-soft);
+  color: var(--text-muted);
+}
+
+.og-pr-pill--merged {
+  background: var(--pr-merged-soft);
+  border-color: color-mix(in srgb, var(--pr-merged) 45%, transparent);
+  color: var(--pr-merged);
+}
+
+.og-pr-pill--closed {
+  background: var(--danger-soft);
+  border-color: color-mix(in srgb, var(--danger) 40%, transparent);
+  color: var(--danger);
+}
+
+.og-pr-pill--compact {
+  height: 16px;
+  gap: 3px;
+  padding: 0 5px;
+  font-size: 10px;
+}
+
+.og-pr-pill__icon {
+  width: 11px;
+  height: 11px;
+  flex: none;
+}
+
+.og-pr-pill--compact .og-pr-pill__icon {
+  width: 10px;
+  height: 10px;
+}
+
+.og-pr-pill__num {
+  font-family: var(--font-mono);
+}
+
+.og-pr-pill__state {
+  font-weight: 600;
+}
+
+.og-pr-pill__check {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: 50%;
+}
+
+.og-pr-pill__check--success {
+  background: var(--success);
+}
+
+.og-pr-pill__check--failure {
+  background: var(--danger);
+}
+
+.og-pr-pill__check--pending {
+  background: var(--warning);
+}
+
+.og-pr-pill__flag {
+  width: 11px;
+  height: 11px;
+  flex: none;
+}
+
+.og-pr-pill__flag--ok {
+  color: var(--success);
+}
+
+.og-pr-pill__flag--danger {
+  color: var(--danger);
+}
+
+.og-pr-pill__flag--warning {
+  color: var(--warning);
+}

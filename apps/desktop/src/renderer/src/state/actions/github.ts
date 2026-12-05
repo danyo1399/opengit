@@ -28,6 +28,19 @@ export function openOnGitHub(url: string): void {
   void api.app.openExternal(url)
 }
 
+/** Open a pull request or merge request: in-app on GitHub, or in the browser on other forges. */
+export function openProposal(store: StoreApi<RepoState>, pullRequest: Pick<PullRequest, 'number' | 'url'>, forge?: Proposals | null): void {
+  if (forge !== undefined) {
+    if (isGitHub(forge)) store.getState().openView({ kind: 'pullRequest', number: pullRequest.number })
+    else openOnGitHub(pullRequest.url)
+    return
+  }
+  void forgeOf(store.getState().path).then((resolved) => {
+    if (isGitHub(resolved)) store.getState().openView({ kind: 'pullRequest', number: pullRequest.number })
+    else openOnGitHub(pullRequest.url)
+  })
+}
+
 /**
  * Check out the branch a pull request, or a merge request, comes from: as it
  * is on a remote when it is there; otherwise fetched from the ref the service

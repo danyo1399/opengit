@@ -37,7 +37,7 @@ import { gitflowKindOf, type Branch, type GitflowKind, type Remote, type Stash }
 import { useBranchColors } from '@renderer/state/branchColors'
 import { checkout, createBranch, push, startGitflow, stashApply, stashDrop, stashSave, viewStash } from '@renderer/state/actions'
 import { addRemote, fetch, pull } from '@renderer/state/actions/remote'
-import { publishToGitHub } from '@renderer/state/actions/github'
+import { openProposal, publishToGitHub } from '@renderer/state/actions/github'
 import { addWorktree } from '@renderer/state/actions/worktrees'
 import { unpinRef } from '@renderer/state/actions/pinnedRefs'
 import { isPinned } from '@renderer/state/pinnedRefs'
@@ -48,6 +48,7 @@ import { addSubmoduleDialog, submoduleMenu, worktreeMenu } from '@renderer/state
 import { rebasingBranch, useRepo, useRepoStore } from '@renderer/state/repoStore'
 import { openContextMenu, useUi, type MenuItem } from '@renderer/state/uiStore'
 import { IconButton } from '@renderer/ui/Button'
+import { PullRequestPill } from '@renderer/ui/PullRequestPill'
 import { SegmentedControl } from '@renderer/ui/Misc'
 import { AgentsPanel, useAgentSessions, type AgentSession } from './AgentsPanel'
 import { aheadBehind, countLabel, shortSha } from '@renderer/util/format'
@@ -75,12 +76,13 @@ import {
 } from '@renderer/util/sidebarLayout'
 import { useApp } from '@renderer/state/appStore'
 import { useCheckouts } from '@renderer/state/worktreeWip'
-import type { ChangeCounts } from '@shared/types'
+import type { ChangeCounts, PullRequest } from '@shared/types'
 import { githubSlug } from '@shared/github'
 import { ActionsSection } from './ActionsSection'
 import { IssuesSection } from './IssuesSection'
 import { TrackerSection } from './TrackerSection'
-import { hasIssues, useForge, useJira, useTrello } from '@renderer/state/forge'
+import { hasIssues, useForge, useJira, useTrello, type Proposals } from '@renderer/state/forge'
+import { useRepoPullRequests } from '@renderer/state/graphGitHub'
 import { TRACKERS, type TrackerKind } from '@renderer/state/trackers'
 import { PullRequestsSection } from './PullRequestsSection'
 
@@ -200,7 +202,21 @@ function PinMark({ name }: { name: string }) {
   )
 }
 
-function LocalBranchRow({ branch, color, label, indent }: { branch: Branch; color: number; label?: string; indent?: number }) {
+function LocalBranchRow({
+  branch,
+  color,
+  label,
+  indent,
+  pullRequest,
+  forge,
+}: {
+  branch: Branch
+  color: number
+  label?: string
+  indent?: number
+  pullRequest?: PullRequest
+  forge?: Proposals | null
+}) {
   const store = useRepoStore()
   // A stopped rebase detaches HEAD, but its branch is still shown as the one checked out.
   const highlighted = branch.isCurrent || branch.name === useRepo(rebasingBranch)
@@ -236,12 +252,23 @@ function LocalBranchRow({ branch, color, label, indent }: { branch: Branch; colo
       }}
       onContextMenu={(event) => {
         event.preventDefault()
-        void localBranchMenu(store, branch).then((items) => openContextMenu(event, items))
+        const prefix: MenuItem[] = pullRequest
+          ? [{ label: `Open ${forge?.words.one ?? 'pull request'} #${pullRequest.number}`, onSelect: () => openProposal(store, pullRequest, forge) }, { type: 'separator' }]
+          : []
+        void localBranchMenu(store, branch).then((items) => openContextMenu(event, [...prefix, ...items]))
       }}
     >
       <span className="og-ref__dot" style={{ background: `var(--branch-${color})` }} />
       <span className="og-row__label og-truncate">{display}</span>
       {tracking && <span className="og-ref__ab">{tracking}</span>}
+      {pullRequest && (
+        <PullRequestPill
+          pullRequest={pullRequest}
+          variant="compact"
+          testId={`branch-pr-${pullRequest.number}`}
+          onClick={() => openProposal(store, pullRequest, forge)}
+        />
+      )}
       <PinMark name={`refs/heads/${branch.name}`} />
       <VisibilityMark name={`refs/heads/${branch.name}`} />
       {branch.isCurrent && branch.behind > 0 && (
@@ -272,7 +299,21 @@ function LocalBranchRow({ branch, color, label, indent }: { branch: Branch; colo
   )
 }
 
-function RemoteBranchRow({ branch, color, label, indent }: { branch: Branch; color: number; label?: string; indent?: number }) {
+function RemoteBranchRow({
+  branch,
+  color,
+  label,
+  indent,
+  pullRequest,
+  forge,
+}: {
+  branch: Branch
+  color: number
+  label?: string
+  indent?: number
+  pullRequest?: PullRequest
+  forge?: Proposals | null
+}) {
   const store = useRepoStore()
   const reveal = () => {
     if (branch.sha) viewCommit(store, branch.sha)
@@ -295,11 +336,17 @@ function RemoteBranchRow({ branch, color, label, indent }: { branch: Branch; col
       }}
       onContextMenu={(event) => {
         event.preventDefault()
-        void remoteBranchMenu(store, branch).then((items) => openContextMenu(event, items))
+        const prefix: MenuItem[] = pullRequest
+          ? [{ label: `Open ${forge?.words.one ?? 'pull request'} #${pullRequest.number}`, onSelect: () => openProposal(store, pullRequest, forge) }, { type: 'separator' }]
+          : []
+        void remoteBranchMenu(store, branch).then((items) => openContextMenu(event, [...prefix, ...items]))
       }}
     >
       <span className="og-ref__dot" style={{ background: `var(--branch-${color})` }} />
       <span className="og-row__label og-truncate">{label ?? branch.shortName}</span>
+      {pullRequest && (
+        <PullRequestPill pullRequest={pullRequest} variant="compact" onClick={() => openProposal(store, pullRequest, forge)} />
+      )}
       <PinMark name={`refs/remotes/${branch.name}`} />
       <VisibilityMark name={`refs/remotes/${branch.name}`} />
     </div>
@@ -445,6 +492,8 @@ function RemoteGroup({
   folderState,
   onToggleFolder,
   onSetRemoteFolders,
+  pullRequests,
+  forge,
 }: {
   remote: Remote
   expanded: boolean
@@ -452,6 +501,8 @@ function RemoteGroup({
   folderState: Record<string, boolean>
   onToggleFolder: (key: string, open: boolean) => void
   onSetRemoteFolders: (remoteName: string, paths: readonly string[], open: boolean) => void
+  pullRequests: ReadonlyMap<string, PullRequest>
+  forge?: Proposals | null
 }) {
   const store = useRepoStore()
   const branches = useRepo((state) => state.branches)
@@ -537,6 +588,8 @@ function RemoteGroup({
                 color={colorOf(node.branch)}
                 label={node.name}
                 indent={depth === 0 ? 28 : 24 + depth * 14}
+                pullRequest={pullRequests.get(node.branch.shortName)}
+                forge={forge}
               />
             )}
           />
@@ -803,6 +856,7 @@ export function LeftPanel({ onCollapse }: { onCollapse?: () => void } = {}) {
   const onGitHub = remotes.some((remote) => remote.fetchUrl !== undefined && githubSlug(remote.fetchUrl) !== null)
   // Issues are listed for GitLab too; and a repository there calls its proposed changes merge requests.
   const forge = useForge(repoPath)
+  const { byBranch: pullRequests } = useRepoPullRequests()
   // Jira and Trello are tied to no host: each is listed where it can be asked.
   const askable = new Map<TrackerKind, boolean>([
     ['jira', Boolean(useJira())],
@@ -843,6 +897,8 @@ export function LeftPanel({ onCollapse }: { onCollapse?: () => void } = {}) {
                 color={colorOf(node.branch)}
                 label={node.name}
                 indent={depth === 0 ? undefined : 8 + depth * 14}
+                pullRequest={pullRequests.get(node.branch.name)}
+                forge={forge}
               />
             )}
           />
@@ -885,7 +941,7 @@ export function LeftPanel({ onCollapse }: { onCollapse?: () => void } = {}) {
                     <div key={kind} className="og-gitflow__group" data-testid={`gitflow-${kind}s`}>
                       <div className="og-side__note">{kind}s</div>
                       {ofKind.map((branch) => (
-                        <LocalBranchRow key={branch.name} branch={branch} color={colorOf(branch)} />
+                        <LocalBranchRow key={branch.name} branch={branch} color={colorOf(branch)} pullRequest={pullRequests.get(branch.name)} forge={forge} />
                       ))}
                     </div>
                   )
@@ -933,6 +989,8 @@ export function LeftPanel({ onCollapse }: { onCollapse?: () => void } = {}) {
               folderState={folderState}
               onToggleFolder={toggleFolder}
               onSetRemoteFolders={(remoteName, paths, open) => setScopeFolders('remote', paths, open, remoteName)}
+              pullRequests={pullRequests}
+              forge={forge}
             />
           ))}
         </>
@@ -1073,6 +1131,7 @@ export function LeftPanel({ onCollapse }: { onCollapse?: () => void } = {}) {
             const summary = checkouts.find((item) => samePath(item.path, worktree.path))
             const dirty = current ? statusFileCount : (summary?.changed ?? 0)
             const tracking = summary && (summary.ahead > 0 || summary.behind > 0) ? aheadBehind(summary.ahead, summary.behind) : ''
+            const pullRequest = worktree.branch ? pullRequests.get(worktree.branch) : undefined
             return (
               <div
                 key={worktree.path}
@@ -1089,13 +1148,21 @@ export function LeftPanel({ onCollapse }: { onCollapse?: () => void } = {}) {
                 }}
                 onContextMenu={(event) => {
                   event.preventDefault()
-                  openContextMenu(event, worktreeMenu(store, worktree))
+                  openContextMenu(event, worktreeMenu(store, worktree, pullRequest))
                 }}
               >
                 {worktree.isMain ? <House className="og-ref__icon" aria-hidden /> : <FolderTree className="og-ref__icon" aria-hidden />}
                 <span className="og-row__label og-truncate">{worktree.name}</span>
                 {worktree.branch && worktree.branch !== worktree.name && <span className="og-faint">{worktree.branch}</span>}
                 {tracking && <span className="og-ref__ab">{tracking}</span>}
+                {pullRequest && (
+                  <PullRequestPill
+                    pullRequest={pullRequest}
+                    variant="compact"
+                    testId={`worktree-row-pr-${pullRequest.number}`}
+                    onClick={() => openProposal(store, pullRequest, forge)}
+                  />
+                )}
                 <AgentMarker sessions={agentSessions[pathKey(worktree.path)]} />
                 {dirty > 0 && (
                   <span

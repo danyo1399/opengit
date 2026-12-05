@@ -77,6 +77,8 @@
   --term-bright-magenta: #cdaeff;
   --term-cyan: #56b6c2;
   --term-bright-cyan: #7fd4e0;
+  --pr-merged: #b48eff;
+  --pr-merged-soft: rgba(180, 142, 255, 0.18);
 }
 
 [data-theme='light'] {
@@ -125,6 +127,8 @@
   --term-bright-magenta: #9333ea;
   --term-cyan: #0e7490;
   --term-bright-cyan: #0891b2;
+  --pr-merged: #6d3fd1;
+  --pr-merged-soft: rgba(109, 63, 209, 0.12);
 }
 
 /* Monospace size preference for diffs, file views and the graph's hashes. */

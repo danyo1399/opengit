@@ -2,6 +2,7 @@
 import type { FileChange, IgnoreScope, Submodule, Worktree } from '@opengit/core'
 import type { StoreApi } from 'zustand'
 import { MessageSquarePlus } from 'lucide-react'
+import type { PullRequest } from '@shared/types'
 import { api, errorMessage } from '@renderer/api/client'
 import { useApp } from '@renderer/state/appStore'
 import {
@@ -20,6 +21,7 @@ import {
   unstagePaths,
 } from '@renderer/state/actions'
 import { addFileToChat, addWorktreeToChat } from '@renderer/state/actions/chatContext'
+import { openProposal } from '@renderer/state/actions/github'
 import { tidy } from '@renderer/state/actions/menus'
 import { removeWorktree, removeWorktreeAndDeleteBranch } from '@renderer/state/actions/worktrees'
 import type { ChangeSide } from '@renderer/panels/FileChangeRow'
@@ -210,9 +212,15 @@ export function submoduleMenu(store: StoreApi<RepoState>, submodule: Submodule):
 }
 
 /** Menu for a worktree row in the left panel or on the commit graph. */
-export function worktreeMenu(store: StoreApi<RepoState>, worktree: Worktree): MenuItem[] {
+export function worktreeMenu(store: StoreApi<RepoState>, worktree: Worktree, pullRequest?: PullRequest): MenuItem[] {
   const current = samePath(worktree.path, store.getState().path)
   return [
+    ...(pullRequest
+      ? [
+          { label: `Open pull request #${pullRequest.number}`, onSelect: () => openProposal(store, pullRequest) },
+          { type: 'separator' as const },
+        ]
+      : []),
     ...(!current ? [{ label: 'Open worktree', onSelect: () => void useApp.getState().openRepo(worktree.path) }] : []),
     { label: 'Open in terminal', onSelect: () => openInTerminal(worktree.path) },
     { type: 'separator' as const },

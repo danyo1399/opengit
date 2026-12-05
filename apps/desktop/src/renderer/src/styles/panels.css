@@ -665,6 +665,33 @@
   color: var(--warning);
 }
 
+.og-pr__flag--ok {
+  color: var(--success);
+}
+
+.og-pr__flag--danger {
+  color: var(--danger);
+}
+
+.og-pr__check {
+  width: 7px;
+  height: 7px;
+  flex: none;
+  border-radius: 50%;
+}
+
+.og-pr__check--success {
+  background: var(--success);
+}
+
+.og-pr__check--failure {
+  background: var(--danger);
+}
+
+.og-pr__check--pending {
+  background: var(--warning);
+}
+
 /* Commit panel: the working tree's changes. */
 .og-side--right {
   overflow: hidden;
@@ -1428,6 +1455,19 @@ body.og-resizing-row * {
   padding-right: 4px;
   color: var(--text-faint);
   font-size: var(--font-size-xs);
+}
+
+.og-wtcard__pr {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding-top: 2px;
+}
+
+.og-wtcard__pr-title {
+  color: var(--text-muted);
+  font-size: var(--font-size-sm);
 }
 
 /* What the agent is doing, at the foot of the card. */
