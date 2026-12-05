@@ -218,6 +218,9 @@ export function createGitApi(context: GitApiContext): GitApi {
     mergeStages: async (p, path) => core.getMergeStages(await repo(p), path),
     resolveConflict: async (p, path, content) => core.resolveConflict(await repo(p), path, content),
     takeConflictSide: async (p, path, side) => core.takeConflictSide(await repo(p), path, side),
+    deleteConflictedFile: async (p, path) => core.deleteConflictedFile(await repo(p), path),
+    rerereStatus: async (p) => core.getRerereStatus(await repo(p)),
+    forgetRerere: async (p, path) => core.forgetRerere(await repo(p), path),
 
     listHooks: async (p) => core.listHooks(await repo(p)),
     setHookEnabled: async (p, name, enabled) => core.setHookEnabled(await repo(p), name, enabled),

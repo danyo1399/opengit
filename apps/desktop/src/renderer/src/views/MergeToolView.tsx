@@ -1,20 +1,23 @@
 import { useEffect, useRef, useState } from 'react'
-import type { FileChange, MergeStages } from '@opengit/core'
-import { Circle, CircleCheck, Sparkles } from 'lucide-react'
+import type { FileChange, MergeStages, RerereStatus } from '@opengit/core'
+import { Bot, Circle, CircleCheck, ExternalLink, Sparkles } from 'lucide-react'
 import { isAiConfigured } from '@shared/settings'
 import type { AiConflictProposal, AiHunkProposal } from '@shared/types'
 import { api, errorMessage } from '@renderer/api/client'
 import { MergeTool } from '@renderer/components/merge/MergeTool'
 import { sameStages } from '@renderer/components/merge/mergeState'
+import { handoffConflictsToAgent } from '@renderer/state/actions/chatContext'
+import { openInDiffTool } from '@renderer/state/actions/diffTool'
 import { abortOperation } from '@renderer/state/actions/operations'
 import { useApp } from '@renderer/state/appStore'
 import { currentBranch } from '@renderer/state/actions'
 import { useRepo, useRepoStore } from '@renderer/state/repoStore'
+import { confirm } from '@renderer/ui/confirm'
 import { toast } from '@renderer/state/uiStore'
 import { EmptyState, Spinner } from '@renderer/ui/Misc'
 import { Button } from '@renderer/ui/Button'
 import { ViewFrame } from './RepoView'
-import { shortSha } from '@renderer/util/format'
+import { countLabel, shortSha } from '@renderer/util/format'
 import { cx } from '@renderer/util/cx'
 
 const NO_FILES: FileChange[] = []
@@ -33,7 +36,9 @@ export function MergeToolView({ path }: { path?: string }) {
   const [listed, setListed] = useState<readonly string[]>(path ? [path] : [])
   const [selected, setSelected] = useState<string | null>(path ?? null)
   const [stages, setStages] = useState<MergeStages | null>(null)
+  const [rerere, setRerere] = useState<RerereStatus | null>(null)
   const [error, setError] = useState('')
+  const [bulkBusy, setBulkBusy] = useState(false)
   // A resolution proposed by the configured AI model, where one is configured: in the result for the user to read, edit and save.
   const aiConfigured = useApp((state) => isAiConfigured(state.settings.ai))
   const wordDiff = useApp((state) => state.settings.wordDiff)
@@ -81,6 +86,25 @@ export function MergeToolView({ path }: { path?: string }) {
     }
   }, [repoPath, current, isConflicted, status, targetKey])
 
+  useEffect(() => {
+    if (!targetKey) {
+      setRerere(null)
+      return
+    }
+    let cancelled = false
+    void api.git.rerereStatus(repoPath).then(
+      (result) => {
+        if (!cancelled) setRerere(result)
+      },
+      () => {
+        if (!cancelled) setRerere(null)
+      },
+    )
+    return () => {
+      cancelled = true
+    }
+  }, [repoPath, targetKey])
+
   // "Theirs" is named after the branch or commit being merged in; with no operation in progress
   // the other side is the saved change that conflicted as it was applied again.
   const theirs = (() => {
@@ -126,6 +150,65 @@ export function MergeToolView({ path }: { path?: string }) {
     clearProposalFor(current)
     await store.getState().refresh('worktree')
     advance()
+  }
+
+  const deleteFile = async () => {
+    if (!current) return
+    await api.git.deleteConflictedFile(repoPath, current)
+    clearProposalFor(current)
+    await store.getState().refresh('worktree')
+    advance()
+  }
+
+  const forgetRerere = async () => {
+    if (!current) return
+    try {
+      await api.git.forgetRerere(repoPath, current)
+      clearProposalFor(current)
+      await store.getState().refresh('worktree')
+      const [fresh, freshRerere] = await Promise.all([
+        api.git.mergeStages(repoPath, current),
+        api.git.rerereStatus(repoPath).catch(() => null),
+      ])
+      setStages(fresh)
+      setRerere(freshRerere)
+    } catch (cause) {
+      toast('error', 'Could not forget rerere resolution', errorMessage(cause))
+    }
+  }
+
+  const bulkTakeSide = async (side: 'ours' | 'theirs') => {
+    const targets = conflicted.map((file) => file.path)
+    if (targets.length === 0 || bulkBusy) return
+    const ok = await confirm({
+      title: `Take ${side} for all remaining conflicts?`,
+      description: `This resolves ${countLabel(targets.length, 'conflicted file')} by taking ${side === 'ours' ? 'the current branch' : 'the incoming branch'} and staging each file.`,
+      confirmLabel: `Take all ${side}`,
+      danger: true,
+    })
+    if (!ok) return
+    setBulkBusy(true)
+    let failed = 0
+    try {
+      for (const filePath of targets) {
+        try {
+          await api.git.takeConflictSide(repoPath, filePath, side)
+          clearProposalFor(filePath)
+        } catch {
+          failed++
+        }
+      }
+      await store.getState().refresh('worktree')
+      if (failed > 0) {
+        toast('warning', 'Some files still need attention', `${countLabel(failed, 'file')} could not take ${side} automatically (such as a deleted file).`)
+      } else {
+        store.getState().closeView()
+        if (operation && operation.type !== 'merge') toast('success', 'All conflicts resolved', `Continue the ${operation.type} when you are ready.`)
+        else toast('success', 'All conflicts resolved', 'Review the staged files, then commit.')
+      }
+    } finally {
+      setBulkBusy(false)
+    }
   }
 
   const suggest = async () => {
@@ -254,10 +337,23 @@ export function MergeToolView({ path }: { path?: string }) {
       await abortOperation(store)
       if (!store.getState().operation) store.getState().closeView()
     }
+    const images =
+      stages.binary && stages.isImage && stages.stageShas
+        ? {
+            base: stages.stageShas.base,
+            ours: stages.stageShas.ours,
+            theirs: stages.stageShas.theirs,
+            load: (blob: string) => api.git.imageDataUrl(repoPath, blob),
+          }
+        : undefined
+    const rerereApplied = Boolean(rerere?.enabled && rerere.resolved.includes(current))
     body = (
       <MergeTool
         key={current}
         wordDiff={wordDiff}
+        images={images}
+        rerereApplied={rerereApplied}
+        onForgetRerere={() => forgetRerere()}
         suggestion={suggestion}
         aiProposal={proposals[current] ?? null}
         onApplyAiHunk={(hunk) => dismissProposal(current, hunk.index)}
@@ -274,6 +370,7 @@ export function MergeToolView({ path }: { path?: string }) {
         cancelLabel={operation ? 'Abort' : 'Back'}
         onSave={pendingSave}
         onTakeSide={(side) => takeSide(side)}
+        onDeleteFile={() => deleteFile()}
       />
     )
   }
@@ -285,6 +382,28 @@ export function MergeToolView({ path }: { path?: string }) {
         <span className="mono og-truncate" data-testid="merge-title">
           {current ? `Resolve conflicts in ${current}` : 'Resolve conflicts'}
         </span>
+      }
+      actions={
+        current && isConflicted ? (
+          <>
+            <Button
+              size="sm"
+              icon={Bot}
+              data-testid="merge-handoff-agent"
+              onClick={() => handoffConflictsToAgent(store, [current])}
+            >
+              Resolve with Agent
+            </Button>
+            <Button
+              size="sm"
+              icon={ExternalLink}
+              data-testid="merge-open-external"
+              onClick={() => void openInDiffTool(store)}
+            >
+              External tool
+            </Button>
+          </>
+        ) : undefined
       }
       onBack={() => store.getState().closeView()}
       aside={
@@ -322,6 +441,26 @@ export function MergeToolView({ path }: { path?: string }) {
                 </button>
               )
             })}
+            {conflicted.length > 1 && (
+              <div className="og-mergeview__bulk">
+                <Button
+                  size="sm"
+                  data-testid="merge-bulk-ours"
+                  disabled={bulkBusy}
+                  onClick={() => void bulkTakeSide('ours')}
+                >
+                  All ours
+                </Button>
+                <Button
+                  size="sm"
+                  data-testid="merge-bulk-theirs"
+                  disabled={bulkBusy}
+                  onClick={() => void bulkTakeSide('theirs')}
+                >
+                  All theirs
+                </Button>
+              </div>
+            )}
           </div>
         ) : undefined
       }

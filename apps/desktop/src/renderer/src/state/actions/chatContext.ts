@@ -49,3 +49,24 @@ export function addFileToChat(store: StoreApi<RepoState>, file: Pick<FileChange,
     ...(file.originalPath ? { originalPath: file.originalPath } : {}),
   })
 }
+
+/** Hand off one or all conflicted files to Agent chat with a pre-filled verification prompt. */
+export function handoffConflictsToAgent(store: StoreApi<RepoState>, paths?: readonly string[]): void {
+  const state = store.getState()
+  const targets =
+    paths && paths.length > 0
+      ? [...paths]
+      : (state.status?.files.filter((file) => file.conflicted).map((file) => file.path) ?? [])
+  if (targets.length === 0) return
+
+  state.addChatContext(targets.map((path) => ({ kind: 'file', path })))
+  const opName = state.operation?.type ?? 'merge'
+  const fileList = targets.map((p) => `- ${p}`).join('\n')
+  const prompt = [
+    `Resolve the ${opName} conflict${targets.length === 1 ? '' : 's'} in:`,
+    fileList,
+    '',
+    'Inspect the surrounding callers and types, combine both sides cleanly without leaving any conflict markers, stage the resolved files, and run relevant typechecks/tests to verify.',
+  ].join('\n')
+  state.prefillChatDraft(prompt)
+}

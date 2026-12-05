@@ -179,6 +179,8 @@ export interface RepoState {
   sentChatContextKeys: string[]
   /** Incremented when git context is added to chat so the composer input can take focus. */
   chatFocusRequests: number
+  /** Pre-filled draft text requested by another view (e.g. "Resolve with Agent"). */
+  chatDraftPrefill: { text: string; nonce: number } | null
   /** The commit the right panel shows, or null for the working tree's changes and the commit box. */
   inspected: Sha | null
   leftFilter: string
@@ -223,6 +225,8 @@ export interface RepoState {
   markChatContextSent: (keys: readonly string[]) => void
   /** Replace the set of git context item keys marked as delivered to the current session. */
   setSentChatContextKeys: (keys: readonly string[]) => void
+  /** Populate the agent chat composer draft and open/focus the chat panel. */
+  prefillChatDraft: (text: string) => void
   /** Go to a commit: the graph, with the commit selected and shown in the right panel. */
   showCommit: (sha: Sha) => void
   /** Set a file's unsaved edits, or clear them with null. */
@@ -349,6 +353,7 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
     chatContext: [],
     sentChatContextKeys: [],
     chatFocusRequests: 0,
+    chatDraftPrefill: null,
     inspected: null,
     leftFilter: '',
     commitMessage: '',
@@ -634,6 +639,13 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
           },
         }
       }),
+
+    prefillChatDraft: (text) =>
+      set((state) => ({
+        chatOpen: true,
+        chatDraftPrefill: { text, nonce: Date.now() + Math.random() },
+        chatFocusRequests: state.chatFocusRequests + 1,
+      })),
 
     showCommit: (sha) => {
       const state = get()

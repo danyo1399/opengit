@@ -43,6 +43,7 @@ import type {
   Ref,
   RefSnapshot,
   Remote,
+  RerereStatus,
   RevertOptions,
   Sha,
   SigningConfig,
@@ -327,6 +328,9 @@ export interface GitApi {
   mergeStages(repoPath: string, path: string): Promise<MergeStages>
   resolveConflict(repoPath: string, path: string, content: string): Promise<void>
   takeConflictSide(repoPath: string, path: string, side: 'ours' | 'theirs' | 'base'): Promise<void>
+  deleteConflictedFile(repoPath: string, path: string): Promise<void>
+  rerereStatus(repoPath: string): Promise<RerereStatus>
+  forgetRerere(repoPath: string, path: string): Promise<void>
 
   listHooks(repoPath: string): Promise<HookInfo[]>
   setHookEnabled(repoPath: string, name: string, enabled: boolean): Promise<void>
@@ -704,6 +708,8 @@ export const MUTATING_METHODS: ReadonlySet<string> = new Set([
   'git.setWorktreeLocked',
   'git.resolveConflict',
   'git.takeConflictSide',
+  'git.deleteConflictedFile',
+  'git.forgetRerere',
   'git.installLfs',
   'git.lfsFetch',
   'git.lfsPull',

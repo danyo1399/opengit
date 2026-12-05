@@ -1,5 +1,6 @@
 /** The strip above the panels while a merge, rebase, cherry-pick or revert is in progress. */
-import { AlertTriangle, ChevronRight, Play, SkipForward, X } from 'lucide-react'
+import { AlertTriangle, Bot, ChevronRight, Play, SkipForward, X } from 'lucide-react'
+import { handoffConflictsToAgent } from '@renderer/state/actions/chatContext'
 import { abortOperation, continueOperation, skipCommit } from '@renderer/state/actions/operations'
 import { useRepo, useRepoStore, type RepoState } from '@renderer/state/repoStore'
 import { toast } from '@renderer/state/uiStore'
@@ -72,6 +73,10 @@ export function OperationBanner() {
             <Button size="sm" variant="primary" onClick={resolve} data-testid="resolve-conflicts">
               <ChevronRight className="og-btn__icon" aria-hidden />
               Resolve conflicts
+            </Button>
+            <Button size="sm" onClick={() => handoffConflictsToAgent(store)} data-testid="banner-handoff-agent">
+              <Bot className="og-btn__icon" aria-hidden />
+              Resolve with Agent
             </Button>
             {name !== 'merge' && (
               <Button size="sm" onClick={() => void skipCommit(store)}>
