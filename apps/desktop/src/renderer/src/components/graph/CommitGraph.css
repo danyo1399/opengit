@@ -556,17 +556,56 @@
   will-change: transform;
 }
 
-/* A branch with an open pull request: its icon, which opens it. */
+/* A branch with an open or merged pull request: its icon, which opens it. */
 .og-graph-ref__pr {
+  position: relative;
   display: inline-flex;
   flex: none;
   cursor: pointer;
-  opacity: 0.85;
+  opacity: 0.9;
+}
+
+.og-graph-ref__pr--open {
+  color: var(--success);
+}
+
+.og-graph-ref__pr--draft {
+  color: var(--text-muted);
+}
+
+.og-graph-ref__pr--merged {
+  color: var(--pr-merged);
+}
+
+.og-graph-ref__pr--closed {
+  color: var(--danger);
 }
 
 .og-graph-ref__pr:hover {
   opacity: 1;
-  color: var(--accent);
+  filter: brightness(1.15);
+}
+
+.og-graph-ref__pr-dot {
+  position: absolute;
+  top: -1px;
+  right: -1px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  box-shadow: 0 0 0 1px var(--bg-graph);
+}
+
+.og-graph-ref__pr-dot--success {
+  background: var(--success);
+}
+
+.og-graph-ref__pr-dot--failure {
+  background: var(--danger);
+}
+
+.og-graph-ref__pr-dot--pending {
+  background: var(--warning);
 }
 
 /* Full commit message popover shown after hovering still over a row's message. */

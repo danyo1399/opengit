@@ -5,10 +5,14 @@ import { api, errorMessage } from '@renderer/api/client'
 import { DiffFileList } from '@renderer/components/diff/DiffFileList'
 import { useApp } from '@renderer/state/appStore'
 import { checkout, createBranch, createTag } from '@renderer/state/actions'
+import { openProposal } from '@renderer/state/actions/github'
 import { openCommitMenu } from '@renderer/state/actions/menus'
+import { useForge } from '@renderer/state/forge'
+import { useRepoPullRequests } from '@renderer/state/graphGitHub'
 import { useRepo, useRepoStore, type CenterView } from '@renderer/state/repoStore'
 import { Button, IconButton } from '@renderer/ui/Button'
 import { EmptyState, SegmentedControl } from '@renderer/ui/Misc'
+import { PullRequestPill } from '@renderer/ui/PullRequestPill'
 import { fullDateTime, shortSha } from '@renderer/util/format'
 import { cx } from '@renderer/util/cx'
 import '../styles/panels.css'
@@ -154,6 +158,16 @@ export function CommitPanel({ sha }: { sha: string }) {
   const commit = loaded ?? fetched
   const here = branches.filter((branch) => branch.sha === sha)
   const hereTags = tags.filter((tag) => tag.sha === sha)
+  const { byBranch: pullRequests } = useRepoPullRequests()
+  const forge = useForge(repoPath)
+  const herePullRequests = [
+    ...new Map(
+      here
+        .map((branch) => pullRequests.get(branch.isLocal ? branch.name : branch.shortName))
+        .filter((item): item is NonNullable<typeof item> => Boolean(item))
+        .map((item) => [item.number, item]),
+    ).values(),
+  ]
   const openFile = openFileOf(view, sha)
 
   const openDiff = (path: string) => {
@@ -247,6 +261,14 @@ export function CommitPanel({ sha }: { sha: string }) {
               <span key={branch.name} className="og-commitinfo__ref">
                 {branch.name}
               </span>
+            ))}
+            {herePullRequests.map((pr) => (
+              <PullRequestPill
+                key={pr.number}
+                pullRequest={pr}
+                testId={`commit-pr-${pr.number}`}
+                onClick={() => openProposal(store, pr, forge)}
+              />
             ))}
             {hereTags.map((tag) => (
               <span key={tag.name} className="og-commitinfo__ref og-commitinfo__ref--tag">

@@ -18,9 +18,8 @@ import { cx } from '@renderer/util/cx'
 import { samePath } from '@renderer/util/paths'
 import { rebasingBranch, useRepo, useRepoStore, type RepoState } from '@renderer/state/repoStore'
 import { useUi, type MenuItem } from '@renderer/state/uiStore'
-import { useAuthorAvatars, useBranchPullRequests } from '@renderer/state/graphGitHub'
-import { forgeOf, isGitHub } from '@renderer/state/forge'
-import { openOnGitHub } from '@renderer/state/actions/github'
+import { useAuthorAvatars, useRepoPullRequests } from '@renderer/state/graphGitHub'
+import { openProposal } from '@renderer/state/actions/github'
 import { EmptyState } from '@renderer/ui/Misc'
 import { IconButton } from '@renderer/ui/Button'
 import { countLabel, fullDateTime, relativeTime } from '@renderer/util/format'
@@ -86,8 +85,8 @@ export function GraphView() {
   const branchBase = useRepo((state) => state.branchBase)
   const pinnedRefs = useRepo((state) => state.pinnedRefs)
   const path = useRepo((state) => state.path)
-  // Which branches have an open pull request, asked for again as the current commit changes.
-  const pullRequests = useBranchPullRequests(path, status && status.head.type !== 'unborn' ? status.head.sha : '')
+  // Which branches have an open or recently merged pull request, asked for again as the current commit changes.
+  const { byBranch: pullRequests } = useRepoPullRequests()
   const colorOf = useBranchColors()
   const searchRequests = useUi((state) => state.graphSearchRequests)
   const searchBox = useRef<HTMLInputElement | null>(null)
@@ -152,7 +151,18 @@ export function GraphView() {
     const localLabels = new Map<string, RefBadge>()
     for (const branch of branches) {
       const opened = pullRequests.get(branch.isLocal ? branch.name : branch.shortName)
-      const pullRequest = opened ? { number: opened.number, title: opened.title } : undefined
+      const pullRequest = opened
+        ? {
+            number: opened.number,
+            title: opened.title,
+            state: opened.state,
+            draft: opened.draft,
+            checks: opened.checks,
+            reviewDecision: opened.reviewDecision,
+            mergeable: opened.mergeable,
+            isReviewer: opened.isReviewer,
+          }
+        : undefined
       if (branch.isLocal && shown(`refs/heads/${branch.name}`)) {
         const badge: RefBadge = {
           name: branch.name,
@@ -180,7 +190,18 @@ export function GraphView() {
           continue
         }
         const opened = pullRequests.get(branch.shortName)
-        const pullRequest = opened ? { number: opened.number, title: opened.title } : undefined
+        const pullRequest = opened
+          ? {
+              number: opened.number,
+              title: opened.title,
+              state: opened.state,
+              draft: opened.draft,
+              checks: opened.checks,
+              reviewDecision: opened.reviewDecision,
+              mergeable: opened.mergeable,
+              isReviewer: opened.isReviewer,
+            }
+          : undefined
         add(branch.sha, { name: branch.name, color: colorOf(branch), kind: 'remote', pinned: remotePinned, pullRequest })
       }
     }
@@ -266,8 +287,7 @@ export function GraphView() {
   /** Open a pull request: read in the app on GitHub, on the service's page elsewhere. */
   const openPullRequest = (number: number): void => {
     const pullRequest = [...pullRequests.values()].find((item) => item.number === number)
-    if (!pullRequest) return
-    void forgeOf(path).then((forge) => (isGitHub(forge) ? store.getState().openView({ kind: 'pullRequest', number }) : openOnGitHub(pullRequest.url)))
+    if (pullRequest) openProposal(store, pullRequest)
   }
 
   const formatDate = (commit: Commit) => {
@@ -405,7 +425,8 @@ export function GraphView() {
           onContextWorktree={(worktreePath, event) => {
             const worktree = store.getState().worktrees.find((item) => samePath(item.path, worktreePath))
             if (!worktree) return
-            useUi.getState().openMenu({ items: worktreeMenu(store, worktree), x: event.clientX, y: event.clientY })
+            const pullRequest = worktree.branch ? pullRequests.get(worktree.branch) : undefined
+            useUi.getState().openMenu({ items: worktreeMenu(store, worktree, pullRequest), x: event.clientX, y: event.clientY })
           }}
           onDrop={(source: DragSource, target: DragTarget) => void handleDrop(store, source, target)}
           onLoadMore={() => void store.getState().loadMoreCommits()}

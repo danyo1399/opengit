@@ -6,15 +6,18 @@
  */
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type MouseEvent as ReactMouseEvent } from 'react'
 import { Bell, EllipsisVertical, Folder, GitBranch, House, ListFilter, Lock, MessageSquare, MessageSquarePlus, Plug, Plus, Search, X, Zap } from 'lucide-react'
-import type { AgentInfo, CheckoutSummary, SavedAgentSession } from '@shared/types'
+import type { AgentInfo, CheckoutSummary, PullRequest, SavedAgentSession } from '@shared/types'
 import { api, errorMessage } from '@renderer/api/client'
 import { deleteBranch } from '@renderer/state/actions/branch'
 import { defaultAgent, quickAgentSession, renameAgentSession, renameSavedAgentSession, resumeAgentSession, startAgentIn, startAgentSession } from '@renderer/state/actions/agents'
 import { addWorktreeToChat } from '@renderer/state/actions/chatContext'
+import { openProposal, pushAndCreatePullRequest } from '@renderer/state/actions/github'
 import { closeTerminal, focusAgentTerminal } from '@renderer/state/actions/terminal'
 import { openInTerminal } from '@renderer/state/actions/repository'
 import { removeWorktree } from '@renderer/state/actions/worktrees'
 import { useApp } from '@renderer/state/appStore'
+import { useForge, type Proposals } from '@renderer/state/forge'
+import { useRepoPullRequests } from '@renderer/state/graphGitHub'
 import { useRepo, useRepoStore, type TerminalTab } from '@renderer/state/repoStore'
 import { openMenuAt, toast, type MenuItem } from '@renderer/state/uiStore'
 import { aheadBehind, baseName } from '@renderer/util/format'
@@ -22,6 +25,7 @@ import { pathKey, samePath } from '@renderer/util/paths'
 import { agentStatusText } from '@shared/agentStatus'
 import { cx } from '@renderer/util/cx'
 import { Button, IconButton } from '@renderer/ui/Button'
+import { PullRequestPill } from '@renderer/ui/PullRequestPill'
 import { AgentPluginsPopover } from './AgentPlugins'
 
 type Filter = 'all' | 'sessions' | 'changes' | 'current'
@@ -240,6 +244,8 @@ function WorktreeCard({
   checkout,
   sessions,
   paused,
+  pullRequest,
+  forge,
   selected,
   isCurrent,
   agents,
@@ -253,6 +259,8 @@ function WorktreeCard({
   onStart,
   onOpen,
   onOpenTerminal,
+  onOpenPullRequest,
+  onCreatePullRequest,
   onAddToChat,
   onRemove,
   onLock,
@@ -260,6 +268,8 @@ function WorktreeCard({
   checkout: CheckoutSummary
   sessions: readonly AgentSession[]
   paused: readonly SavedAgentSession[]
+  pullRequest?: PullRequest
+  forge?: Proposals | null
   selected: boolean
   isCurrent: boolean
   agents: readonly AgentInfo[]
@@ -273,6 +283,8 @@ function WorktreeCard({
   onStart: (agent: string) => void
   onOpen: () => void
   onOpenTerminal: () => void
+  onOpenPullRequest: (pullRequest: PullRequest) => void
+  onCreatePullRequest: () => void
   onAddToChat: () => void
   onRemove: (deleteBranchToo: boolean) => void
   onLock: (locked: boolean) => void
@@ -283,6 +295,17 @@ function WorktreeCard({
   const waiting = sessions.some(({ tab }) => tab.exitCode === null && tab.agent?.status?.activity === 'waiting')
   const installed = agents.filter((agent) => agent.available)
   const items: MenuItem[] = [
+    ...(pullRequest
+      ? [
+          { label: `Open ${forge?.words.one ?? 'pull request'} #${pullRequest.number}`, onSelect: () => onOpenPullRequest(pullRequest) },
+          { type: 'separator' as const },
+        ]
+      : forge && checkout.branch && !checkout.isMain
+        ? [
+            { label: `Push ${checkout.branch} and start a ${forge.words.one}…`, onSelect: onCreatePullRequest },
+            { type: 'separator' as const },
+          ]
+        : []),
     {
       label: 'Start Agent Session',
       disabled: installed.length === 0,
@@ -356,6 +379,26 @@ function WorktreeCard({
           </span>
         )}
       </div>
+      {pullRequest && (
+        <div
+          className="og-wtcard__pr"
+          data-testid="worktree-card-pr"
+          onClick={(event) => {
+            event.stopPropagation()
+            onOpenPullRequest(pullRequest)
+          }}
+          onDoubleClick={(event) => event.stopPropagation()}
+        >
+          <PullRequestPill
+            pullRequest={pullRequest}
+            testId={`worktree-pr-${pullRequest.number}`}
+            onClick={() => onOpenPullRequest(pullRequest)}
+          />
+          <span className="og-wtcard__pr-title og-truncate" data-tip={pullRequest.title}>
+            {pullRequest.title}
+          </span>
+        </div>
+      )}
       {(sessions.length > 0 || paused.length > 0) && (
         <div className="og-wtcard__sessions">
           {sessions.map((session) => (
@@ -404,6 +447,8 @@ export function AgentsPanel() {
   const [query, setQuery] = useState('')
   const sessions = useAgentSessions()
   const savedAgentSessions = useApp((state) => state.savedAgentSessions)
+  const { byBranch: pullRequests } = useRepoPullRequests({ alwaysMerged: true })
+  const forge = useForge(repoPath)
   // The default agent follows the settings: a session started with another makes that one the default.
   const settingsAgent = useApp((state) => state.settings.agents.defaultAgent)
 
@@ -615,6 +660,8 @@ export function AgentsPanel() {
             checkout={checkout}
             sessions={sessionsFor(checkout)}
             paused={pausedFor(checkout)}
+            pullRequest={checkout.branch ? pullRequests.get(checkout.branch) : undefined}
+            forge={forge}
             selected={isSelected(checkout)}
             isCurrent={isCurrent(checkout)}
             agents={agents}
@@ -634,6 +681,10 @@ export function AgentsPanel() {
             onStart={(agent) => void startAgentIn(store, targetPathOf(checkout), agent)}
             onOpen={() => void useApp.getState().openRepo(checkout.path)}
             onOpenTerminal={() => openInTerminal(targetPathOf(checkout))}
+            onOpenPullRequest={(pr) => openProposal(store, pr, forge)}
+            onCreatePullRequest={() => {
+              if (checkout.branch) void pushAndCreatePullRequest(store, checkout.branch)
+            }}
             onAddToChat={() =>
               addWorktreeToChat(store, {
                 path: targetPathOf(checkout),

@@ -1,7 +1,8 @@
 import type { CSSProperties } from 'react'
-import { Check, Cloud, FolderTree, GitPullRequest, Laptop, Pin, Tag } from 'lucide-react'
+import { Check, Cloud, FolderTree, GitMerge, GitPullRequest, GitPullRequestDraft, Laptop, Pin, Tag } from 'lucide-react'
 import { cx } from '@renderer/util/cx'
 import { aheadBehind } from '@renderer/util/format'
+import { pullRequestTip, pullRequestTone } from '@renderer/util/pullRequests'
 import type { RefBadge } from './graphTypes'
 
 // These mirror `.og-graph-ref` in CommitGraph.css, so that measured widths match what is drawn.
@@ -123,17 +124,34 @@ export function RefLabel({ badge, dropped = false, cut = false }: RefLabelProps)
         ))}
       {remotes.length > 0 && <Cloud className="og-graph-ref__icon og-graph-ref__where" aria-label={`Also ${remotes.join(', ')}`} data-testid="ref-remote" />}
       {badge.kind === 'remote' && <Cloud className="og-graph-ref__icon og-graph-ref__where" aria-label="Remote" />}
-      {badge.pullRequest && (
-        <span
-          className="og-graph-ref__pr"
-          role="button"
-          aria-label={`Pull request #${badge.pullRequest.number}`}
-          data-pull-request={badge.pullRequest.number}
-          data-tip={`#${badge.pullRequest.number} ${badge.pullRequest.title}`}
-        >
-          <GitPullRequest className="og-graph-ref__icon" aria-hidden />
-        </span>
-      )}
+      {badge.pullRequest && (() => {
+        const pr = badge.pullRequest
+        const tone = pullRequestTone({ state: pr.state ?? 'open', draft: Boolean(pr.draft) })
+        const Icon = tone === 'merged' ? GitMerge : tone === 'draft' ? GitPullRequestDraft : GitPullRequest
+        const checkTone =
+          (pr.state ?? 'open') === 'open'
+            ? pr.checks === 'SUCCESS'
+              ? 'success'
+              : pr.checks === 'FAILURE'
+                ? 'failure'
+                : pr.checks === 'PENDING'
+                  ? 'pending'
+                  : null
+            : null
+        return (
+          <span
+            className={cx('og-graph-ref__pr', `og-graph-ref__pr--${tone}`)}
+            role="button"
+            aria-label={`Pull request #${pr.number}`}
+            data-pull-request={pr.number}
+            data-pr-state={tone}
+            data-tip={pullRequestTip(pr)}
+          >
+            <Icon className="og-graph-ref__icon" aria-hidden />
+            {checkTone && <span className={cx('og-graph-ref__pr-dot', `og-graph-ref__pr-dot--${checkTone}`)} aria-hidden />}
+          </span>
+        )
+      })()}
     </span>
   )
 }

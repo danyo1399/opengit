@@ -444,6 +444,10 @@
   height: 13px;
 }
 
+.og-toolbar__pr {
+  margin: 12px 0 0 6px;
+}
+
 .og-progress {
   display: flex;
   align-items: center;

@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react'
 import type { Commit, GraphLayout, Sha } from '@opengit/core'
-import type { ChangeCounts } from '@shared/types'
+import type { ChangeCounts, PullRequest } from '@shared/types'
 
 /** A ref label drawn next to a commit's node. */
 export interface RefBadge {
@@ -21,8 +21,17 @@ export interface RefBadge {
    * name and the commits each has that the other lacks.
    */
   tracking?: { upstream: string; ahead: number; behind: number }
-  /** The open pull request, or merge request, the branch is the head of. */
-  pullRequest?: { number: number; title: string }
+  /** The open or recently merged pull request, or merge request, the branch is the head of. */
+  pullRequest?: {
+    number: number
+    title: string
+    state?: PullRequest['state']
+    draft?: boolean
+    checks?: PullRequest['checks']
+    reviewDecision?: PullRequest['reviewDecision']
+    mergeable?: PullRequest['mergeable']
+    isReviewer?: boolean
+  }
 }
 
 /** The working directory row drawn above the history when there are uncommitted changes. */

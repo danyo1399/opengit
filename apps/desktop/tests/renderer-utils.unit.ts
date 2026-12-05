@@ -6,7 +6,16 @@ import { fuzzyMatch, fuzzyScore } from '../src/renderer/src/util/fuzzy'
 import { joinPath, pathKey, repositoryName, samePath } from '../src/renderer/src/util/paths'
 import { refNameError, spacesToDashes } from '../src/renderer/src/util/refs'
 import { cloneUrlOf, filterRepositories } from '../src/renderer/src/util/repositories'
-import { listOf, pullRequestsByBranch, reviewerStates } from '../src/renderer/src/util/pullRequests'
+import {
+  branchPullRequests,
+  listOf,
+  pullRequestStatusLabel,
+  pullRequestTip,
+  pullRequestTone,
+  pullRequestsByBranch,
+  reviewerStates,
+  shouldFetchMergedProposals,
+} from '../src/renderer/src/util/pullRequests'
 import { shortcutLabel } from '../src/renderer/src/ui/Misc'
 import { sameDiff } from '../src/renderer/src/util/diff'
 import { fileTextOf, lineEndingOf, newPathError } from '../src/renderer/src/util/fileText'
@@ -304,6 +313,176 @@ describe('reading pull requests', () => {
       { who: 'linus', state: 'COMMENTED' },
       { who: 'core', state: 'REQUESTED' },
     ])
+  })
+
+  it('merges open and merged pull requests by branch, keeping open PRs over older merged ones and newest merged among merged', () => {
+    const full = (number: number, ref: string, state: 'open' | 'merged' | 'closed', headRepo = 'octocat/demo') =>
+      ({
+        number,
+        title: `PR ${number}`,
+        state,
+        head: { label: ref, ref, sha: '', repo: headRepo },
+        base: { label: 'main', ref: 'main', sha: '', repo: 'octocat/demo' },
+      }) as never
+    const byBranch = branchPullRequests(
+      [full(10, 'feature', 'open')],
+      [full(2, 'feature', 'merged'), full(4, 'shipped', 'merged'), full(7, 'shipped', 'merged'), full(8, 'forked', 'merged', 'linus/demo')],
+    )
+    expect([...byBranch].map(([ref, item]) => [ref, (item as { number: number; state: string }).number, (item as { state: string }).state])).toEqual([
+      ['feature', 10, 'open'],
+      ['shipped', 7, 'merged'],
+    ])
+  })
+
+  it('derives tone, status label, and multi-line tooltips for open, draft, and merged pull requests', () => {
+    expect(pullRequestTone({ state: 'open', draft: false })).toBe('open')
+    expect(pullRequestTone({ state: 'open', draft: true })).toBe('draft')
+    expect(pullRequestTone({ state: 'merged', draft: false })).toBe('merged')
+    expect(pullRequestTone({ state: 'closed', draft: true })).toBe('closed')
+    expect(pullRequestStatusLabel({ state: 'merged', draft: false })).toBe('Merged')
+
+    expect(
+      pullRequestTip({
+        number: 1,
+        title: 'Answer the question',
+        state: 'open',
+        draft: false,
+        reviewDecision: 'APPROVED',
+        checks: 'SUCCESS',
+        mergeable: 'MERGEABLE',
+        isReviewer: false,
+      }),
+    ).toBe('#1 Answer the question\nOpen · Approved · Checks pass')
+
+    expect(
+      pullRequestTip({
+        number: 2,
+        title: 'Rewrite everything',
+        state: 'open',
+        draft: true,
+        reviewDecision: 'REVIEW_REQUIRED',
+        checks: 'FAILURE',
+        mergeable: 'CONFLICTING',
+        isReviewer: true,
+      }),
+    ).toBe('#2 Rewrite everything\nDraft · Review requested · Checks failing · Conflicts')
+
+    expect(
+      pullRequestTip({
+        number: 5,
+        title: 'Long since merged',
+        state: 'merged',
+        draft: false,
+        reviewDecision: 'APPROVED',
+        checks: 'FAILURE',
+        mergeable: 'CONFLICTING',
+        isReviewer: true,
+      }),
+    ).toBe('#5 Long since merged\nMerged')
+  })
+
+  it('gates merged proposal fetching to worktrees or settled non-default remote-backed branches without an open PR', () => {
+    const branch = (name: string, extra: Record<string, unknown> = {}) =>
+      ({ name, shortName: name, sha: 'a', isLocal: true, isRemote: false, isCurrent: true, ahead: 0, behind: 0, gone: false, ...extra }) as never
+    const remoteBranch = (shortName: string) =>
+      ({ name: `origin/${shortName}`, shortName, sha: 'a', isLocal: false, isRemote: true, remote: 'origin', isCurrent: false, ahead: 0, behind: 0, gone: false }) as never
+    const openMap = new Map([['feature/open', { number: 1 } as never]])
+
+    expect(
+      shouldFetchMergedProposals({
+        linkedWorktreeCount: 1,
+        isLinkedWorktree: false,
+        currentBranch: branch('main'),
+        openPullRequests: openMap,
+        openSettled: false,
+        branches: [],
+        defaultBranchNames: ['main', 'master'],
+      }),
+    ).toBe(true)
+
+    expect(
+      shouldFetchMergedProposals({
+        linkedWorktreeCount: 0,
+        isLinkedWorktree: true,
+        currentBranch: branch('main'),
+        openPullRequests: openMap,
+        openSettled: false,
+        branches: [],
+        defaultBranchNames: ['main', 'master'],
+      }),
+    ).toBe(true)
+
+    expect(
+      shouldFetchMergedProposals({
+        linkedWorktreeCount: 0,
+        isLinkedWorktree: false,
+        currentBranch: branch('feature/shipped', { upstream: 'origin/feature/shipped' }),
+        openPullRequests: openMap,
+        openSettled: false,
+        branches: [],
+        defaultBranchNames: ['main', 'master'],
+      }),
+    ).toBe(false)
+
+    expect(
+      shouldFetchMergedProposals({
+        linkedWorktreeCount: 0,
+        isLinkedWorktree: false,
+        currentBranch: branch('main', { upstream: 'origin/main' }),
+        openPullRequests: openMap,
+        openSettled: true,
+        branches: [remoteBranch('main')],
+        defaultBranchNames: ['main', 'master'],
+      }),
+    ).toBe(false)
+
+    expect(
+      shouldFetchMergedProposals({
+        linkedWorktreeCount: 0,
+        isLinkedWorktree: false,
+        currentBranch: branch('feature/open', { upstream: 'origin/feature/open' }),
+        openPullRequests: openMap,
+        openSettled: true,
+        branches: [remoteBranch('feature/open')],
+        defaultBranchNames: ['main', 'master'],
+      }),
+    ).toBe(false)
+
+    expect(
+      shouldFetchMergedProposals({
+        linkedWorktreeCount: 0,
+        isLinkedWorktree: false,
+        currentBranch: branch('feature/local-only'),
+        openPullRequests: openMap,
+        openSettled: true,
+        branches: [],
+        defaultBranchNames: ['main', 'master'],
+      }),
+    ).toBe(false)
+
+    expect(
+      shouldFetchMergedProposals({
+        linkedWorktreeCount: 0,
+        isLinkedWorktree: false,
+        currentBranch: branch('feature/shipped', { gone: true }),
+        openPullRequests: openMap,
+        openSettled: true,
+        branches: [],
+        defaultBranchNames: ['main', 'master'],
+      }),
+    ).toBe(true)
+
+    expect(
+      shouldFetchMergedProposals({
+        linkedWorktreeCount: 0,
+        isLinkedWorktree: false,
+        currentBranch: branch('feature/shipped'),
+        openPullRequests: openMap,
+        openSettled: true,
+        branches: [remoteBranch('feature/shipped')],
+        defaultBranchNames: ['main', 'master'],
+      }),
+    ).toBe(true)
   })
 })
 

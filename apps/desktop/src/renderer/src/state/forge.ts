@@ -50,6 +50,8 @@ export interface Proposals {
   connection(path: string): Promise<ForgeConnection>
   /** The proposed changes, narrowed by the panel's filter, in the service's own search syntax. */
   listProposals(path: string, filter: string): Promise<Listed<PullRequest>>
+  /** Recently merged proposed changes, used to annotate branches and worktrees whose PRs shipped. */
+  listMergedProposals(path: string): Promise<PullRequest[]>
   createProposal(path: string, input: CreatePullRequestInput): Promise<PullRequest>
   /** The page of the repository's own pull requests, for the rest of them. */
   proposalsPage(slug: string): string
@@ -100,6 +102,7 @@ const GITHUB: ForgeApi = {
     const { state, search } = pullRequestQuery(filter)
     return { items: await api.github.listPullRequests(path, state, search), state, summary: search || (state !== 'open' ? state : ''), unsupported: [] }
   },
+  listMergedProposals: (path) => api.github.listPullRequests(path, 'merged', ''),
   createProposal: (path, input) => api.github.createPullRequest(path, input),
   proposalsPage: (slug) => githubPage(slug, 'pulls'),
   listProposalsAcross: (paths) => api.github.listPullRequestsAcross(paths, 'open'),
@@ -142,6 +145,7 @@ const GITLAB: ForgeApi = {
     const query = mergeRequestQuery(filter, 'mr')
     return { items: await api.gitlab.listMergeRequests(path, query), state: query.state, summary: summaryOf(filter, query), unsupported: query.unsupported }
   },
+  listMergedProposals: (path) => api.gitlab.listMergeRequests(path, { state: 'merged', args: [], search: '', unsupported: [] }),
   createProposal: (path, input) => api.gitlab.createMergeRequest(path, input),
   proposalsPage: (slug) => gitlabPage(slug, 'merge_requests'),
   listProposalsAcross: (paths) => api.gitlab.listMergeRequestsAcross(paths),
@@ -181,6 +185,7 @@ const AZURE: ForgeApi = {
     const query = azurePullRequestQuery(filter)
     return { items: await api.azure.listPullRequests(path, query), state: query.status, summary: query.text || (query.status !== 'active' ? query.status : ''), unsupported: [] }
   },
+  listMergedProposals: (path) => api.azure.listPullRequests(path, { status: 'completed', args: [], text: '' }),
   createProposal: (path, input) => api.azure.createPullRequest(path, input),
   // The slug is the repository's own address; its pull requests are a page of it, and work items are the project's, before it.
   proposalsPage: (slug) => `https://${slug}/pullrequests`,
@@ -231,6 +236,7 @@ const BITBUCKET: Proposals = {
   async listProposals(path, filter) {
     return { items: await api.bitbucket.listPullRequests(path, filter), state: 'open', summary: filter.trim(), unsupported: [] }
   },
+  listMergedProposals: (path) => api.bitbucket.listPullRequests(path, 'state = "MERGED"'),
   createProposal: (path, input) => api.bitbucket.createPullRequest(path, input),
   // The slug is the repository's address; its pull requests are a page of it.
   proposalsPage: (slug) => `https://${slug}/pull-requests/`,

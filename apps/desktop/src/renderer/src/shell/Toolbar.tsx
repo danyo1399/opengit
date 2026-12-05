@@ -27,14 +27,18 @@ import { CUSTOM_TERMINAL, customTerminalLabel } from '@shared/terminals'
 import { api } from '@renderer/api/client'
 import { useApp } from '@renderer/state/appStore'
 import { addTerminal, checkout, createBranch, openInEditor, openInTerminal, pull, push, startAgentSession, stashApply, stashDrop, stashSave, terminalCommand } from '@renderer/state/actions'
+import { openProposal } from '@renderer/state/actions/github'
 import { undoLast, redoLast } from '@renderer/state/actions/history'
 import { fetch } from '@renderer/state/actions/remote'
 import { cloneRepository, initRepository, openRepository } from '@renderer/state/actions/repository'
 import { addWorktree } from '@renderer/state/actions/worktrees'
+import { useForge } from '@renderer/state/forge'
+import { useRepoPullRequests } from '@renderer/state/graphGitHub'
 import { rebasingBranch, useRepo, useRepoStore } from '@renderer/state/repoStore'
 import { openDropdown, requestGraphSearch, type MenuItem } from '@renderer/state/uiStore'
 import { confirm } from '@renderer/ui/confirm'
 import { Spinner, shortcutLabel } from '@renderer/ui/Misc'
+import { PullRequestPill } from '@renderer/ui/PullRequestPill'
 import { cx } from '@renderer/util/cx'
 import { baseName } from '@renderer/util/format'
 import { samePath } from '@renderer/util/paths'
@@ -197,6 +201,9 @@ export function Toolbar() {
   const locked = Boolean(operation)
   const latest = stashes[0]
   const branchName = rebasing ?? (head?.type === 'detached' ? head.sha.slice(0, 7) : (head?.name ?? ''))
+  const { byBranch: pullRequests } = useRepoPullRequests()
+  const forge = useForge(repoPath)
+  const activePullRequest = !detached && branchName ? pullRequests.get(branchName) : undefined
   const isLinkedWorktree = Boolean(info?.isLinkedWorktree)
   const mainRepoPath = info?.mainWorktreePath ?? repoPath
   const repoName = info?.name ?? baseName(mainRepoPath)
@@ -354,6 +361,14 @@ export function Toolbar() {
             <ChevronRight className="og-toolbar__crumb" aria-hidden />
             <Picker caption="branch" value={branchName} tip="Check out another branch" items={checkoutItems} testId="toolbar-branch" />
           </>
+        )}
+        {activePullRequest && (
+          <PullRequestPill
+            pullRequest={activePullRequest}
+            className="og-toolbar__pr"
+            testId="toolbar-pr"
+            onClick={() => openProposal(store, activePullRequest, forge)}
+          />
         )}
         {detached && (
           <span className="og-toolbar__detached" role="status" data-testid="detached-head" data-tip="HEAD is not on a branch. Commits made here can be lost: check out a branch, or create one here.">
