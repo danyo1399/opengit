@@ -257,6 +257,13 @@ export async function resumeAgentSession(store: StoreApi<RepoState>, saved: Save
   }
   resumingSaved.add(saved.id)
   try {
+    let targetStore = store
+    if (!samePath(saved.cwd, store.getState().path)) {
+      const opened = await useApp.getState().openRepo(saved.cwd)
+      if (opened?.kind === 'repo') {
+        targetStore = useApp.getState().repoStores[opened.repoPath] ?? store
+      }
+    }
     const target = resolveAgentTerminal(useApp.getState().settings)
     if (target.kind === 'external') {
       const command = resumeSessionCommand(agent.id, saved.sessionId, undefined, {
@@ -269,7 +276,7 @@ export async function resumeAgentSession(store: StoreApi<RepoState>, saved: Save
       return
     }
     const terminalId = await addTerminal(
-      store,
+      targetStore,
       {
         id: agent.id,
         name: saved.agentName || agent.name,
@@ -278,13 +285,13 @@ export async function resumeAgentSession(store: StoreApi<RepoState>, saved: Save
         hooks: agent.hooks,
         sessionId: saved.sessionId,
       },
-      samePath(saved.cwd, store.getState().path) ? undefined : saved.cwd,
+      samePath(saved.cwd, targetStore.getState().path) ? undefined : saved.cwd,
     )
     if (!terminalId) return
     // Remove from the paused list now that the live terminal carries this session id.
     useApp.setState((state) => ({ savedAgentSessions: state.savedAgentSessions.filter((item) => item.id !== saved.id) }))
     syncSavedAgentSessions()
-    const terminal = store.getState().terminals.find((tab) => tab.id === terminalId)
+    const terminal = targetStore.getState().terminals.find((tab) => tab.id === terminalId)
     const command = terminal
       ? resumeSessionCommand(agent.id, saved.sessionId, terminal.agent?.live?.settings, { allowAllTools: allowAllToolsFor(agent.id) })
       : null

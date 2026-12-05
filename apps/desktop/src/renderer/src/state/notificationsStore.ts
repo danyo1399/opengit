@@ -14,6 +14,7 @@ import {
   type AppNotification,
 } from '@shared/notifications'
 import { api } from '@renderer/api/client'
+import { focusAgentTerminal } from '@renderer/state/actions/terminal'
 import { useApp } from '@renderer/state/appStore'
 import type { RepoState } from '@renderer/state/repoStore'
 import { toast } from '@renderer/state/uiStore'
@@ -110,6 +111,20 @@ export function notifyAgentChatEvent(cwd: string, event: AgentChatEvent): void {
  */
 export async function navigateToNotification(notification: AppNotification): Promise<void> {
   const app = useApp.getState()
+  if (notification.source.kind === 'agent-terminal') {
+    const shown = await focusAgentTerminal(notification.source.terminalId, {
+      preferredCwd: notification.source.cwd,
+    })
+    if (!shown) {
+      const fallbackPath = notification.source.cwd ?? notification.source.repoPath
+      const existing = app.tabs.find((tab) => tab.kind === 'repo' && samePath(tab.repoPath, fallbackPath))
+      if (existing && existing.kind === 'repo') app.activateTab(existing.id)
+      else await app.openRepo(fallbackPath)
+      toast('info', 'Agent terminal was closed')
+    }
+    return
+  }
+
   let targetRepoPath = notification.source.repoPath
   const existing = app.tabs.find((tab) => tab.kind === 'repo' && samePath(tab.repoPath, targetRepoPath))
   if (existing && existing.kind === 'repo') {
@@ -124,17 +139,7 @@ export async function navigateToNotification(notification: AppNotification): Pro
   const store = findRepoStore(targetRepoPath)
   if (!store) return
 
-  if (notification.source.kind === 'agent-terminal') {
-    const { terminalId } = notification.source
-    const exists = store.getState().terminals.some((tab) => tab.id === terminalId)
-    if (exists) {
-      store.setState({ activeTerminal: terminalId, terminalOpen: true })
-    } else {
-      toast('info', 'Agent terminal was closed')
-    }
-  } else {
-    store.getState().toggleChat(true)
-  }
+  store.getState().toggleChat(true)
 }
 
 /** Navigate to a notification by its id (e.g. when clicked from an OS notification). */
