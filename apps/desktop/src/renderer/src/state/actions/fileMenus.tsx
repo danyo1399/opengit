@@ -23,7 +23,7 @@ import {
 import { addFileToChat, addWorktreeToChat } from '@renderer/state/actions/chatContext'
 import { openProposal } from '@renderer/state/actions/github'
 import { tidy } from '@renderer/state/actions/menus'
-import { removeWorktree, removeWorktreeAndDeleteBranch } from '@renderer/state/actions/worktrees'
+import { findWorktreeInCommitGraph, removeWorktree, removeWorktreeAndDeleteBranch, resolveWorktreeSha } from '@renderer/state/actions/worktrees'
 import type { ChangeSide } from '@renderer/panels/FileChangeRow'
 import type { RepoState } from '@renderer/state/repoStore'
 import type { MenuItem } from '@renderer/state/uiStore'
@@ -213,7 +213,9 @@ export function submoduleMenu(store: StoreApi<RepoState>, submodule: Submodule):
 
 /** Menu for a worktree row in the left panel or on the commit graph. */
 export function worktreeMenu(store: StoreApi<RepoState>, worktree: Worktree, pullRequest?: PullRequest): MenuItem[] {
-  const current = samePath(worktree.path, store.getState().path)
+  const state = store.getState()
+  const current = samePath(worktree.path, state.path)
+  const canFindInGraph = resolveWorktreeSha(state, worktree) !== ''
   return [
     ...(pullRequest
       ? [
@@ -222,6 +224,7 @@ export function worktreeMenu(store: StoreApi<RepoState>, worktree: Worktree, pul
         ]
       : []),
     ...(!current ? [{ label: 'Open worktree', onSelect: () => void useApp.getState().openRepo(worktree.path) }] : []),
+    { label: 'Find in commit graph', disabled: !canFindInGraph, onSelect: () => void findWorktreeInCommitGraph(store, worktree) },
     { label: 'Open in terminal', onSelect: () => openInTerminal(worktree.path) },
     { type: 'separator' as const },
     { label: 'Add to chat', icon: <MessageSquarePlus />, onSelect: () => addWorktreeToChat(store, worktree) },

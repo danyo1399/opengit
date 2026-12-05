@@ -4,8 +4,9 @@ import type { SavedAgentSession } from '@shared/types'
 import type { StoreApi } from 'zustand'
 import { api } from '@renderer/api/client'
 import { liveSessionsOf, useApp } from '@renderer/state/appStore'
+import { activeBranchForAuto, resolveAutoRefs, visibilityIncludingRef } from '@renderer/state/refVisibility'
 import { reportError, runOperation } from '@renderer/state/run'
-import type { RepoState } from '@renderer/state/repoStore'
+import { rebasingBranch, type RepoState } from '@renderer/state/repoStore'
 import { baseName, dirName, shortSha } from '@renderer/util/format'
 import { samePath } from '@renderer/util/paths'
 import { linkedRemoteBranches, refNameError, refNameTaken, spacesToDashes, type LinkedRemoteBranch } from '@renderer/util/refs'
@@ -327,4 +328,58 @@ export async function pruneWorktrees(store: StoreApi<RepoState>): Promise<void> 
 /** Open a worktree, switching the repository's tab to it in place. */
 export function openWorktree(worktree: Worktree): void {
   void useApp.getState().openRepo(worktree.path)
+}
+
+export interface WorktreeGraphTarget {
+  path: string
+  branch?: string
+  sha?: string
+}
+
+/** Resolve the commit SHA for a worktree target, falling back to `worktrees` or local `branches`. */
+export function resolveWorktreeSha(state: Pick<RepoState, 'worktrees' | 'branches'>, target: WorktreeGraphTarget): string {
+  if (target.sha) return target.sha
+  const wt = state.worktrees.find((item) => samePath(item.path, target.path))
+  if (wt?.sha) return wt.sha
+  const branchName = target.branch ?? wt?.branch
+  if (branchName) return state.branches.find((b) => b.isLocal && b.name === branchName)?.sha ?? ''
+  return ''
+}
+
+/** Reveal and select a worktree's commit in the commit graph, expanding ref visibility if needed. */
+export async function findWorktreeInCommitGraph(store: StoreApi<RepoState>, target: WorktreeGraphTarget): Promise<void> {
+  const state = store.getState()
+  const sha = resolveWorktreeSha(state, target)
+  if (!sha) return
+
+  const branchName = target.branch ?? state.worktrees.find((item) => samePath(item.path, target.path))?.branch
+  const refName = branchName ? `refs/heads/${branchName}` : null
+  const inLoadedCommits = state.commits.some((commit) => commit.sha === sha)
+
+  if (!inLoadedCommits) {
+    let coveredByAuto = false
+    if (state.refVisibility.auto && refName) {
+      const rebasing = rebasingBranch(state)
+      const activeBranch = activeBranchForAuto(state.status?.head ?? null, rebasing)
+      const baseRef = state.branchBase && state.branchBase.branch === activeBranch ? state.branchBase.ref : null
+      coveredByAuto = resolveAutoRefs({
+        head: state.status?.head ?? null,
+        rebasing,
+        branches: state.branches,
+        refs: state.refs,
+        baseRef,
+        pinnedRefs: state.pinnedRefs,
+      }).refNames.includes(refName)
+    }
+
+    const nextVisibility = coveredByAuto ? state.refVisibility : visibilityIncludingRef(state.refVisibility, refName)
+    if (!coveredByAuto && nextVisibility !== state.refVisibility) {
+      state.setRefVisibility(nextVisibility)
+      await store.getState().refresh('refs')
+    } else if (state.commitsExhausted) {
+      await store.getState().refresh('refs')
+    }
+  }
+
+  store.getState().showCommit(sha)
 }

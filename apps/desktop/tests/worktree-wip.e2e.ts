@@ -119,4 +119,72 @@ describe('worktree WIP rows in the graph', () => {
     await expect.poll(() => sidebar.locator(`[data-worktree="${realWtOne}"] [data-testid="worktree-dirty"]`).count()).toBe(0)
     expect(await wtTwoRow.count()).toBe(1)
   })
+
+  test('finds a worktree commit in the commit graph from the Agents card menu and the sidebar worktrees menu', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('Initial commit', '2026-11-01T10:00:00Z')
+    })
+
+    const wtDir = fixture.path('repo.worktrees/feat-graph-find')
+    fixture.git(['worktree', 'add', '-b', 'feat/graph-find', wtDir])
+    await fs.writeFile(path.join(wtDir, 'feature.txt'), 'feature work\n')
+    fixture.git(['-C', wtDir, 'add', '-A'])
+    fixture.git(['-C', wtDir, 'commit', '-m', 'Feature commit in linked worktree'], {
+      GIT_AUTHOR_DATE: '2026-11-02T10:00:00Z',
+      GIT_COMMITTER_DATE: '2026-11-02T10:00:00Z',
+    })
+    const featSha = fixture.git(['-C', wtDir, 'rev-parse', 'HEAD']).trim()
+
+    await fixture.write('main1.txt', '1\n')
+    fixture.commit('Main commit 1', '2026-11-03T10:00:00Z')
+    await fixture.write('main2.txt', '2\n')
+    fixture.commit('Main commit 2', '2026-11-04T10:00:00Z')
+    const mainHeadSha = fixture.git(['rev-parse', 'HEAD']).trim()
+
+    const realMain = await fs.realpath(fixture.dir)
+    const realWt = await fs.realpath(wtDir)
+
+    app = await launchApp({ openPath: fixture.dir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('graph-row').first().waitFor()
+
+    // Enable Auto mode so the linked worktree's branch commit is hidden from the graph.
+    const autoToggle = page.getByTestId('graph-auto-toggle')
+    await autoToggle.click()
+    await expect.poll(() => autoToggle.getAttribute('aria-pressed')).toBe('true')
+    await waitFor(
+      () => page.locator(`[data-testid="graph-row"][data-sha="${featSha}"]`).count(),
+      (count) => count === 0,
+      'feat/graph-find commit to be hidden in Auto mode',
+    )
+
+    // Switch to the Agents view and use "Find in commit graph" on the linked worktree card.
+    await page.getByRole('radio', { name: 'Agents' }).click()
+    await page.getByTestId('agents-view').waitFor()
+    const wtCard = page.locator(`[data-testid="agent-card"][data-checkout="${realWt}"]`)
+    await wtCard.waitFor()
+    await wtCard.getByRole('button', { name: 'Worktree actions' }).click()
+    await page.getByRole('menuitem', { name: 'Find in commit graph', exact: true }).click()
+
+    // Tab stays on main, Auto mode turns off, and the linked worktree's commit is selected & inspected.
+    await expect.poll(() => page.locator(`[data-tab-id="repo:${realMain}"]`).getAttribute('aria-selected')).toBe('true')
+    expect(await page.locator('[data-tab-id^="repo:"]').count()).toBe(1)
+    await expect.poll(() => autoToggle.getAttribute('aria-pressed')).toBe('false')
+    const featRow = page.locator(`[data-testid="graph-row"][data-sha="${featSha}"]`)
+    await featRow.waitFor()
+    await expect.poll(() => featRow.getAttribute('aria-selected')).toBe('true')
+    await expect.poll(() => page.getByTestId('commit-details').innerText()).toContain('Feature commit in linked worktree')
+
+    // Switch back to the List sidebar and use "Find in commit graph" from the Worktrees section context menu.
+    await page.getByRole('radio', { name: 'List' }).click()
+    const mainWorktreeRow = page.locator(`[data-section="worktrees"] [data-worktree="${realMain}"]`)
+    await mainWorktreeRow.waitFor()
+    await mainWorktreeRow.click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Find in commit graph', exact: true }).click()
+
+    const mainRow = page.locator(`[data-testid="graph-row"][data-sha="${mainHeadSha}"]`)
+    await expect.poll(() => mainRow.getAttribute('aria-selected')).toBe('true')
+  })
 })

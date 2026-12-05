@@ -11,6 +11,7 @@ import {
   resolveAutoRefs,
   saveRefVisibility,
   stashRef,
+  visibilityIncludingRef,
 } from '@renderer/state/refVisibility'
 
 const ref = (name: string): Ref => ({ name, shortName: name, type: name.startsWith('refs/heads/') ? 'head' : name.startsWith('refs/tags/') ? 'tag' : 'remote', sha: '0'.repeat(40) })
@@ -465,5 +466,68 @@ describe('loadRefVisibility and saveRefVisibility', () => {
     } finally {
       Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: originalStorage })
     }
+  })
+})
+
+describe('visibilityIncludingRef', () => {
+  it('returns the same reference when NO_VISIBILITY and ref is provided or null', () => {
+    expect(visibilityIncludingRef(NO_VISIBILITY, 'refs/heads/feature')).toBe(NO_VISIBILITY)
+    expect(visibilityIncludingRef(NO_VISIBILITY, null)).toBe(NO_VISIBILITY)
+  })
+
+  it('disables auto mode and clears related hidden rules', () => {
+    const current = { auto: true, hidden: ['refs/heads/feature', 'refs/heads/other'], solo: [] }
+    expect(visibilityIncludingRef(current, 'refs/heads/feature')).toEqual({
+      auto: false,
+      hidden: ['refs/heads/other'],
+      solo: [],
+    })
+  })
+
+  it('adds ref to solo when solo is non-empty and does not cover the ref, or leaves unchanged when covered', () => {
+    const exactSolo = { auto: false, hidden: [], solo: ['refs/heads/feature'] }
+    expect(visibilityIncludingRef(exactSolo, 'refs/heads/feature')).toBe(exactSolo)
+
+    const folderSolo = { auto: false, hidden: [], solo: ['refs/heads/feature/'] }
+    expect(visibilityIncludingRef(folderSolo, 'refs/heads/feature/2')).toBe(folderSolo)
+
+    const otherSolo = { auto: false, hidden: ['refs/heads/feature'], solo: ['refs/heads/main'] }
+    expect(visibilityIncludingRef(otherSolo, 'refs/heads/feature')).toEqual({
+      auto: false,
+      hidden: [],
+      solo: ['refs/heads/main', 'refs/heads/feature'],
+    })
+  })
+
+  it('removes exact, folder, or kind hidden rules covering the ref, and leaves unrelated hidden rules unchanged', () => {
+    const hiddenExact = { auto: false, hidden: ['refs/heads/feature', 'refs/heads/other'], solo: [] }
+    expect(visibilityIncludingRef(hiddenExact, 'refs/heads/feature')).toEqual({
+      auto: false,
+      hidden: ['refs/heads/other'],
+      solo: [],
+    })
+
+    const hiddenFolder = { auto: false, hidden: ['refs/heads/feature/', 'refs/tags'], solo: [] }
+    expect(visibilityIncludingRef(hiddenFolder, 'refs/heads/feature/2')).toEqual({
+      auto: false,
+      hidden: ['refs/tags'],
+      solo: [],
+    })
+
+    const hiddenKind = { auto: false, hidden: ['refs/heads'], solo: [] }
+    expect(visibilityIncludingRef(hiddenKind, 'refs/heads/feature')).toEqual({
+      auto: false,
+      hidden: [],
+      solo: [],
+    })
+
+    const hiddenUnrelated = { auto: false, hidden: ['refs/heads/other'], solo: [] }
+    expect(visibilityIncludingRef(hiddenUnrelated, 'refs/heads/feature')).toBe(hiddenUnrelated)
+  })
+
+  it('returns NO_VISIBILITY when refName is null and any visibility filter is active', () => {
+    expect(visibilityIncludingRef({ auto: true, hidden: [], solo: [] }, null)).toBe(NO_VISIBILITY)
+    expect(visibilityIncludingRef({ auto: false, hidden: ['refs/heads/main'], solo: [] }, null)).toBe(NO_VISIBILITY)
+    expect(visibilityIncludingRef({ auto: false, hidden: [], solo: ['refs/heads/main'] }, null)).toBe(NO_VISIBILITY)
   })
 })

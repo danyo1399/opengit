@@ -243,3 +243,25 @@ export function saveRefVisibility(repoPath: string, visibility: RefVisibility): 
     // Storage that is full or refused costs the choice its persistence, nothing else.
   }
 }
+
+/** Return a visibility configuration guaranteed to include `refName` (or all refs if `refName` is null). */
+export function visibilityIncludingRef(visibility: RefVisibility, refName: string | null): RefVisibility {
+  if (refName === null) {
+    return visibility.auto || visibility.hidden.length > 0 || visibility.solo.length > 0 ? NO_VISIBILITY : visibility
+  }
+  const withoutCovered = (rules: readonly string[]): string[] => rules.filter((rule) => rule !== refName && !covers([refName], rule))
+  const withoutRelated = (rules: readonly string[]): string[] =>
+    rules.filter((rule) => !covers([rule], refName) && !covers([refName], rule))
+
+  if (visibility.auto) {
+    return { auto: false, solo: [], hidden: withoutRelated(visibility.hidden) }
+  }
+  if (visibility.solo.length > 0) {
+    if (covers(visibility.solo, refName)) return visibility
+    return { auto: false, hidden: withoutCovered(visibility.hidden), solo: [...withoutCovered(visibility.solo), refName] }
+  }
+  if (covers(visibility.hidden, refName)) {
+    return { auto: false, solo: [], hidden: withoutRelated(visibility.hidden) }
+  }
+  return visibility
+}

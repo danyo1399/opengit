@@ -14,7 +14,7 @@ import { addWorktreeToChat } from '@renderer/state/actions/chatContext'
 import { openProposal, pushAndCreatePullRequest } from '@renderer/state/actions/github'
 import { closeTerminal, focusAgentTerminal } from '@renderer/state/actions/terminal'
 import { openInTerminal } from '@renderer/state/actions/repository'
-import { removeWorktree, removeWorktreeAndDeleteBranch } from '@renderer/state/actions/worktrees'
+import { findWorktreeInCommitGraph, removeWorktree, removeWorktreeAndDeleteBranch, resolveWorktreeSha } from '@renderer/state/actions/worktrees'
 import { useApp } from '@renderer/state/appStore'
 import { useForge, type Proposals } from '@renderer/state/forge'
 import { useRepoPullRequests } from '@renderer/state/graphGitHub'
@@ -308,6 +308,8 @@ function WorktreeCard({
   onDismissPaused,
   onStart,
   onOpen,
+  onFindInGraph,
+  canFindInGraph,
   onOpenTerminal,
   onOpenPullRequest,
   onCreatePullRequest,
@@ -336,6 +338,8 @@ function WorktreeCard({
   onDismissPaused: (saved: SavedAgentSession) => void
   onStart: (agent: string) => void
   onOpen: () => void
+  onFindInGraph: () => void
+  canFindInGraph: boolean
   onOpenTerminal: () => void
   onOpenPullRequest: (pullRequest: PullRequest) => void
   onCreatePullRequest: () => void
@@ -367,6 +371,7 @@ function WorktreeCard({
       submenu: installed.map((agent) => ({ label: agent.name, onSelect: () => onStart(agent.id) })),
     },
     ...(isCurrent ? [] : [{ label: 'Open worktree', onSelect: onOpen }]),
+    { label: 'Find in commit graph', disabled: !canFindInGraph, onSelect: onFindInGraph },
     { label: 'Open in terminal', onSelect: onOpenTerminal },
     { type: 'separator' as const },
     {
@@ -525,6 +530,8 @@ export function AgentsPanel() {
   // This checkout's own changes and commits: when they change, the others are looked at again.
   const status = useRepo((state) => state.status)
   const head = useRepo((state) => state.commits[0]?.sha)
+  const worktrees = useRepo((state) => state.worktrees)
+  const branches = useRepo((state) => state.branches)
   const tabs = useApp((state) => state.tabs)
   const [checkouts, setCheckouts] = useState<CheckoutSummary[] | null>(null)
   const [agents, setAgents] = useState<AgentInfo[]>([])
@@ -726,6 +733,8 @@ export function AgentsPanel() {
       onDismissPaused={(saved) => useApp.getState().dismissSavedAgentSession(saved.id)}
       onStart={(agent) => void startAgentIn(store, targetPathOf(checkout), agent)}
       onOpen={() => void useApp.getState().openRepo(checkout.path)}
+      canFindInGraph={resolveWorktreeSha({ worktrees, branches }, checkout) !== ''}
+      onFindInGraph={() => void findWorktreeInCommitGraph(store, checkout)}
       onOpenTerminal={() => openInTerminal(targetPathOf(checkout))}
       onOpenPullRequest={(pr) => openProposal(store, pr, forge)}
       onCreatePullRequest={() => {
