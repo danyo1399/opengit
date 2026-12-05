@@ -4,6 +4,7 @@ import type { StagedAttachmentInput } from '@shared/api'
 import { IconButton } from '@renderer/ui/Button'
 import { Select, TextField } from '@renderer/ui/Field'
 import type { DialogForm } from '@renderer/ui/dialogs'
+import { ImagePreviewModal, type ImagePreviewItem } from '@renderer/ui/ImagePreviewModal'
 import { toast } from '@renderer/state/uiStore'
 import { cx } from '@renderer/util/cx'
 import { refNameError, refNameTaken, spacesToDashes } from '@renderer/util/refs'
@@ -92,6 +93,7 @@ export function StartAgentSessionBody({
   const [newWorktree, setNewWorktree] = useState(draftRef.current.newWorktree)
   const [newBranch, setNewBranch] = useState(draftRef.current.newBranch)
   const [dropping, setDropping] = useState(false)
+  const [previewKey, setPreviewKey] = useState<number | null>(null)
   const promptId = useId()
   const worktreeId = useId()
   const pickerRef = useRef<HTMLInputElement>(null)
@@ -140,14 +142,30 @@ export function StartAgentSessionBody({
   }
 
   const detach = (key: number) => {
-    setAttachments((current) => {
-      const removed = current.find((item) => item.key === key)
-      if (removed?.preview) URL.revokeObjectURL(removed.preview)
-      const next = current.filter((item) => item.key !== key)
-      draftRef.current.attachments = next
-      return next
-    })
+    const current = attachmentsRef.current
+    const removed = current.find((item) => item.key === key)
+    const next = current.filter((item) => item.key !== key)
+    if (previewKey === key) {
+      const currentPreviewable = current.filter((item) => Boolean(item.preview))
+      const removedIndex = currentPreviewable.findIndex((item) => item.key === key)
+      const nextPreviewable = next.filter((item) => Boolean(item.preview))
+      const replacement = nextPreviewable[removedIndex] ?? nextPreviewable[removedIndex - 1] ?? null
+      setPreviewKey(replacement ? replacement.key : null)
+    }
+    if (removed?.preview) URL.revokeObjectURL(removed.preview)
+    draftRef.current.attachments = next
+    setAttachments(next)
   }
+
+  const previewItems: ImagePreviewItem[] = attachments
+    .filter((item): item is PendingSessionAttachment & { preview: string } => Boolean(item.preview))
+    .map((item) => ({
+      key: item.key,
+      name: item.name,
+      src: item.preview,
+      detail: 'path' in item.input ? item.input.path : 'Pasted image',
+    }))
+  const activePreviewIndex = previewKey === null ? -1 : previewItems.findIndex((item) => item.key === previewKey)
 
   const handlePaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
     const items = [...(event.clipboardData?.items ?? [])]
@@ -199,25 +217,53 @@ export function StartAgentSessionBody({
         >
           {attachments.length > 0 && (
             <div className="og-chat__attachments og-session-composer__attachments" data-testid="session-attachments">
-              {attachments.map((item) => (
-                <span
-                  key={item.key}
-                  className={cx('og-chat__chip', item.preview && 'og-chat__chip--image')}
-                  data-testid="session-attachment-chip"
-                  title={'path' in item.input ? item.input.path : item.name}
-                >
-                  {item.preview ? <img className="og-chat__chip-thumb" src={item.preview} alt="" /> : <FileText className="og-btn__icon" aria-hidden />}
-                  <span className="og-chat__chip-name">{item.name}</span>
-                  <button
-                    type="button"
-                    className="og-chat__chip-remove"
-                    aria-label={`Remove ${item.name}`}
-                    onClick={() => detach(item.key)}
+              {attachments.map((item) =>
+                item.preview ? (
+                  <span
+                    key={item.key}
+                    className="og-chat__chip og-chat__chip--image og-session-attachment--previewable"
+                    data-testid="session-attachment-chip"
                   >
-                    <X aria-hidden />
-                  </button>
-                </span>
-              ))}
+                    <button
+                      type="button"
+                      className="og-session-attachment__trigger"
+                      aria-label={`Preview ${item.name}`}
+                      data-tip={`Preview ${item.name}`}
+                      data-testid="session-attachment-preview"
+                      onClick={() => setPreviewKey(item.key)}
+                    >
+                      <img className="og-chat__chip-thumb" src={item.preview} alt="" />
+                      <span className="og-chat__chip-name">{item.name}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="og-chat__chip-remove"
+                      aria-label={`Remove ${item.name}`}
+                      onClick={() => detach(item.key)}
+                    >
+                      <X aria-hidden />
+                    </button>
+                  </span>
+                ) : (
+                  <span
+                    key={item.key}
+                    className="og-chat__chip"
+                    data-testid="session-attachment-chip"
+                    title={'path' in item.input ? item.input.path : item.name}
+                  >
+                    <FileText className="og-btn__icon" aria-hidden />
+                    <span className="og-chat__chip-name">{item.name}</span>
+                    <button
+                      type="button"
+                      className="og-chat__chip-remove"
+                      aria-label={`Remove ${item.name}`}
+                      onClick={() => detach(item.key)}
+                    >
+                      <X aria-hidden />
+                    </button>
+                  </span>
+                ),
+              )}
             </div>
           )}
           <textarea
@@ -308,6 +354,19 @@ export function StartAgentSessionBody({
           error={newBranchError}
           hint={<span data-testid="session-branch-hint">{branchHint}</span>}
           onChange={(event) => updateNewBranch(event.target.value)}
+        />
+      )}
+
+      {activePreviewIndex >= 0 && (
+        <ImagePreviewModal
+          items={previewItems}
+          activeIndex={activePreviewIndex}
+          onSelect={(index) => {
+            const next = previewItems[index]
+            if (next) setPreviewKey(Number(next.key))
+          }}
+          onClose={() => setPreviewKey(null)}
+          onRemove={(item) => detach(Number(item.key))}
         />
       )}
     </div>
