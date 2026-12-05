@@ -6,15 +6,15 @@
  */
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type MouseEvent as ReactMouseEvent } from 'react'
 import { Bell, EllipsisVertical, Folder, GitBranch, House, ListFilter, Lock, MessageSquare, MessageSquarePlus, Pin, PinOff, Plug, Plus, Search, X, Zap } from 'lucide-react'
+import type { Worktree } from '@opengit/core'
 import type { AgentInfo, CheckoutSummary, PullRequest, SavedAgentSession } from '@shared/types'
 import { api, errorMessage } from '@renderer/api/client'
-import { deleteBranch } from '@renderer/state/actions/branch'
 import { defaultAgent, quickAgentSession, renameAgentSession, renameSavedAgentSession, resumeAgentSession, startAgentIn, startAgentSession } from '@renderer/state/actions/agents'
 import { addWorktreeToChat } from '@renderer/state/actions/chatContext'
 import { openProposal, pushAndCreatePullRequest } from '@renderer/state/actions/github'
 import { closeTerminal, focusAgentTerminal } from '@renderer/state/actions/terminal'
 import { openInTerminal } from '@renderer/state/actions/repository'
-import { removeWorktree } from '@renderer/state/actions/worktrees'
+import { removeWorktree, removeWorktreeAndDeleteBranch } from '@renderer/state/actions/worktrees'
 import { useApp } from '@renderer/state/appStore'
 import { useForge, type Proposals } from '@renderer/state/forge'
 import { useRepoPullRequests } from '@renderer/state/graphGitHub'
@@ -557,12 +557,7 @@ export function AgentsPanel() {
   const remove = async (checkout: CheckoutSummary, deleteBranchToo: boolean) => {
     const mainPath = store.getState().worktrees.find((item) => item.isMain)?.path ?? store.getState().info?.mainWorktreePath ?? repoPath
     const removingCurrent = samePath(checkout.path, repoPath)
-    // The agents at work there go first: their shells hold the folder.
-    for (const { tab, repoPath: holder } of sessionsFor(checkout)) {
-      const holderStore = useApp.getState().repoStores[holder]
-      if (holderStore) closeTerminal(holderStore, tab.id)
-    }
-    const removed = await removeWorktree(store, {
+    const worktree: Worktree = {
       path: checkout.path,
       name: checkout.name,
       // A detached HEAD has no branch, and is removed all the same.
@@ -572,8 +567,15 @@ export function AgentsPanel() {
       isBare: false,
       locked: checkout.locked,
       prunable: checkout.missing,
-    })
-    if (removed) {
+    }
+    const removed =
+      deleteBranchToo && checkout.branch
+        ? await removeWorktreeAndDeleteBranch(store, worktree, checkout.branch)
+        : await removeWorktree(store, worktree)
+    const targetRepo = removingCurrent ? mainPath : repoPath
+    const left = await api.git.worktrees(targetRepo)
+    const gone = removed || !left.some((item) => samePath(item.path, checkout.path))
+    if (gone) {
       useApp.getState().dismissSavedAgentSessionsForCwd(checkout.path)
       if (isWorktreePinned(pinnedWorktrees, checkout.path)) {
         const next = withoutPinnedWorktree(pinnedWorktrees, checkout.path)
@@ -581,10 +583,6 @@ export function AgentsPanel() {
         setPinnedWorktrees(next)
       }
     }
-    const targetRepo = removingCurrent ? mainPath : repoPath
-    const targetStore = Object.entries(useApp.getState().repoStores).find(([storePath]) => samePath(storePath, targetRepo))?.[1] ?? store
-    const left = await api.git.worktrees(targetRepo)
-    if (deleteBranchToo && checkout.branch && !left.some((worktree) => samePath(worktree.path, checkout.path))) await deleteBranch(targetStore, checkout.branch)
     if (!removingCurrent) await load()
   }
   const lock = async (checkout: CheckoutSummary, locked: boolean) => {

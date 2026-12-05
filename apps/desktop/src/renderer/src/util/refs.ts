@@ -1,4 +1,68 @@
 /** Client-side checks for ref names; git remains the final authority. */
+import type { Branch, Remote } from '@opengit/core'
+
+export interface LinkedRemoteBranch {
+  /** Full remote-tracking branch name, e.g. `origin/feature/foo`. */
+  name: string
+  /** Remote name, e.g. `origin`. */
+  remote: string
+  /** Branch name on the remote, e.g. `feature/foo`. */
+  branch: string
+  /** True when this is the local branch's configured upstream tracking branch. */
+  isUpstream: boolean
+}
+
+/**
+ * Find remote-tracking branches linked to `branchName`: its configured remote upstream
+ * (unless it belongs to another local branch, e.g. `origin/main` tracked by a feature branch)
+ * followed by any same-named remote branches across configured remotes.
+ */
+export function linkedRemoteBranches(
+  branches: readonly Branch[],
+  branchName: string,
+  remotes?: readonly Remote[],
+): LinkedRemoteBranch[] {
+  const local = branches.find((item) => item.isLocal && item.name === branchName)
+  const remoteBranches = branches.filter((item) => item.isRemote && item.remote && item.shortName)
+  const defaultRemoteName = remotes?.find((remote) => remote.isDefault)?.name ?? 'origin'
+  const result: LinkedRemoteBranch[] = []
+  const seen = new Set<string>()
+
+  if (local?.upstreamRemote && local.upstreamBranch && !local.gone) {
+    const upstream = remoteBranches.find(
+      (item) => item.remote === local.upstreamRemote && item.shortName === local.upstreamBranch,
+    )
+    if (upstream) {
+      const sharedOtherBranch =
+        upstream.shortName !== branchName &&
+        branches.some(
+          (other) =>
+            other.isLocal &&
+            other.name !== branchName &&
+            (other.name === upstream.shortName || other.upstream === upstream.name),
+        )
+      if (!sharedOtherBranch) {
+        result.push({ name: upstream.name, remote: upstream.remote!, branch: upstream.shortName, isUpstream: true })
+        seen.add(upstream.name)
+      }
+    }
+  }
+
+  const sameName = remoteBranches
+    .filter((item) => item.shortName === branchName && !seen.has(item.name))
+    .sort((a, b) => {
+      const aDefault = a.remote === defaultRemoteName
+      const bDefault = b.remote === defaultRemoteName
+      if (aDefault !== bDefault) return aDefault ? -1 : 1
+      return a.name.localeCompare(b.name)
+    })
+
+  for (const item of sameName) {
+    result.push({ name: item.name, remote: item.remote!, branch: item.shortName, isUpstream: false })
+  }
+
+  return result
+}
 
 const FORBIDDEN = /[\x00-\x20\x7f~^:?*[\\]/
 
