@@ -320,6 +320,44 @@ describe('agent sessions', () => {
 
     await sessionDialog.getByRole('button', { name: 'Cancel' }).click()
   })
+
+  test('appends new agent session worktrees to the end of the worktree list in creation order', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+    })
+    const agent = await fakeAgent(fixture)
+    const realMain = await fs.realpath(fixture.dir)
+    app = await launchApp({ openPath: fixture.dir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('graph-row').first().waitFor()
+
+    // Start zeta-session first, then alpha-session: alphabetically alpha < zeta, so creation order puts alpha last.
+    const firstDialog = await askForAgent(page, agent)
+    await firstDialog.getByTestId('session-new-branch').fill('zeta-session')
+    await firstDialog.getByRole('button', { name: 'Start an Agent Session' }).click()
+    const zetaWorktree = await worktreeOf(fixture, 'zeta-session')
+    await waitFor(() => exists(path.join(zetaWorktree, 'agent-done.txt')), (done) => done, 'the zeta agent to finish')
+    await cardOf(page, zetaWorktree).waitFor()
+
+    const secondDialog = await askForAgent(page, agent)
+    await secondDialog.getByTestId('session-new-branch').fill('alpha-session')
+    await secondDialog.getByRole('button', { name: 'Start an Agent Session' }).click()
+    const alphaWorktree = await worktreeOf(fixture, 'alpha-session')
+    await waitFor(() => exists(path.join(alphaWorktree, 'agent-done.txt')), (done) => done, 'the alpha agent to finish')
+    await cardOf(page, alphaWorktree).waitFor()
+
+    const expectedOrder = [realMain, zetaWorktree, alphaWorktree]
+    await expect
+      .poll(async () => page.getByTestId('agent-card').evaluateAll((els) => els.map((el) => el.getAttribute('data-checkout'))))
+      .toEqual(expectedOrder)
+
+    await page.getByRole('radio', { name: 'List' }).click()
+    const sidebarWorktrees = page.locator('[data-section="worktrees"] [data-worktree]')
+    await expect.poll(() => sidebarWorktrees.count()).toBe(3)
+    expect(await sidebarWorktrees.evaluateAll((els) => els.map((el) => el.getAttribute('data-worktree')))).toEqual(expectedOrder)
+  })
 })
 
 /** An agent that changes a file of the project and adds one; with `commit`, it commits them in two commits. */
