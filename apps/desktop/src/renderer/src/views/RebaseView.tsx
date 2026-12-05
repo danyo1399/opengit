@@ -1,12 +1,13 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import type { RebaseStep } from '@opengit/core'
-import { ArrowDown, ArrowUp, GripVertical } from 'lucide-react'
+import { AlertTriangle, ArrowDown, ArrowUp, GripVertical } from 'lucide-react'
+import { api } from '@renderer/api/client'
 import { rebaseOnto } from '@renderer/state/actions'
 import { useRepo, useRepoStore } from '@renderer/state/repoStore'
 import { Button, IconButton } from '@renderer/ui/Button'
-import { EmptyState } from '@renderer/ui/Misc'
+import { Banner, EmptyState } from '@renderer/ui/Misc'
 import { ViewFrame } from './RepoView'
-import { shortSha } from '@renderer/util/format'
+import { countLabel, shortSha } from '@renderer/util/format'
 import { cx } from '@renderer/util/cx'
 
 type Action = RebaseStep['action']
@@ -36,12 +37,28 @@ export function validateSteps(steps: readonly RebaseStep[]): string | undefined 
  */
 export function RebaseView({ onto, steps }: { onto: string; steps: RebaseStep[] }) {
   const store = useRepoStore()
+  const repoPath = useRepo((state) => state.path)
   const commits = useRepo((state) => state.commits)
   // Oldest first: the order git applies them in.
   const [order, setOrder] = useState<RebaseStep[]>(steps)
   const [error, setError] = useState('')
   const [dragging, setDragging] = useState<number | null>(null)
+  const [predictedConflicts, setPredictedConflicts] = useState<string[]>([])
   const base = commits.find((commit) => commit.sha === onto)
+
+  useEffect(() => {
+    let cancelled = false
+    setPredictedConflicts([])
+    void api.git.previewMerge(repoPath, onto).then(
+      (preview) => {
+        if (!cancelled && !preview.clean) setPredictedConflicts(preview.conflicted)
+      },
+      () => {},
+    )
+    return () => {
+      cancelled = true
+    }
+  }, [repoPath, onto])
 
   const update = (index: number, patch: Partial<RebaseStep>) => setOrder((current) => current.map((step, at) => (at === index ? { ...step, ...patch } : step)))
   const move = (from: number, to: number) =>
@@ -84,6 +101,15 @@ export function RebaseView({ onto, steps }: { onto: string; steps: RebaseStep[] 
       }
     >
       <div className="og-rebase__hint og-muted">Commits are applied from top to bottom. Drag to reorder, or choose what to do with each one.</div>
+      {predictedConflicts.length > 0 && (
+        <Banner tone="warning" icon={AlertTriangle} testId="rebase-conflict-preview">
+          <strong>Rebasing onto {shortSha(onto)} is likely to conflict in {countLabel(predictedConflicts.length, 'file')}:</strong>{' '}
+          <span className="mono">
+            {predictedConflicts.slice(0, 4).join(', ')}
+            {predictedConflicts.length > 4 ? ` +${predictedConflicts.length - 4} more` : ''}
+          </span>
+        </Banner>
+      )}
       {error && (
         <div className="og-error-text" role="alert">
           {error}

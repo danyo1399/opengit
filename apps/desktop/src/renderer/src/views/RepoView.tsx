@@ -8,6 +8,7 @@ import { useUi } from '@renderer/state/uiStore'
 import { useRepoLifecycle } from '@renderer/state/repoLifecycle'
 import { LeftPanel } from '@renderer/panels/LeftPanel'
 import { OperationBanner } from '@renderer/panels/OperationBanner'
+import { ConflictAlertBanner } from '@renderer/panels/ConflictAlertBanner'
 import { CommitPanel } from '@renderer/panels/CommitPanel'
 import { MultiCommitPanel } from '@renderer/panels/MultiCommitPanel'
 import { RightPanel } from '@renderer/panels/RightPanel'
@@ -272,6 +273,7 @@ function RepoLayout() {
     <div className="og-repo" data-testid="repo-view">
       <Toolbar />
       <OperationBanner />
+      <ConflictAlertBanner />
       {loadError ? (
         <div className="og-load-error" role="alert">
           <div className="og-empty__title">The repository could not be read</div>

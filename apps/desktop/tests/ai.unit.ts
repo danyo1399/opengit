@@ -1,9 +1,11 @@
+import { execFile } from 'node:child_process'
 import { createServer } from 'node:http'
 import { promises as fs } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { createAiApi, fallbackSessionMeta, matchEndOf, parseAgentSessionMeta, sanitizeBranchName, unfence } from '../src/main/ai'
+import { parseConflicts } from '@opengit/core'
+import { createAiApi, fallbackSessionMeta, matchEndOf, parseAgentSessionMeta, parseConflictProposal, sanitizeBranchName, unfence } from '../src/main/ai'
 import { createPiBackend } from '../src/main/piBackend'
 import { DEFAULT_SETTINGS } from '../src/shared/settings'
 import type { AiSettings } from '../src/shared/types'
@@ -353,5 +355,133 @@ describe('agentSessionMeta generation and sanitization', () => {
       sessionName: 'Improve contrast of dark mode buttons',
       branchName: 'improve-contrast-of-dark-mode-buttons',
     })
+  })
+})
+
+describe('parseConflictProposal and analyzeConflict', () => {
+  const twoConflictFile = [
+    'top',
+    '<<<<<<< ours',
+    'const a = 1',
+    '=======',
+    'const a = 2',
+    '>>>>>>> theirs',
+    'mid',
+    '<<<<<<< ours',
+    'const b = 1',
+    '=======',
+    'const b = 2',
+    '>>>>>>> theirs',
+    'bot',
+    '',
+  ].join('\n')
+
+  it('parses structured JSON proposals, filters by targetIndex, and falls back on plain text', () => {
+    const parse = parseConflicts(twoConflictFile)
+
+    const structured = JSON.stringify({
+      summary: 'Merged both constants cleanly',
+      hunks: [
+        { index: 0, confidence: 'high', explanation: 'Kept newer constant a', resolution: 'const a = 2' },
+        { index: 1, confidence: 'low', explanation: 'Combined b values', resolution: 'const b = 3\n' },
+      ],
+    })
+
+    const full = parseConflictProposal(`\`\`\`json\n${structured}\n\`\`\``, parse, twoConflictFile)
+    expect(full.summary).toBe('Merged both constants cleanly')
+    expect(full.hunks).toEqual([
+      { index: 0, confidence: 'high', explanation: 'Kept newer constant a', lines: ['const a = 2'] },
+      { index: 1, confidence: 'low', explanation: 'Combined b values', lines: ['const b = 3'] },
+    ])
+    expect(full.resolvedText).toBe('top\nconst a = 2\nmid\nconst b = 3\nbot\n')
+
+    const single = parseConflictProposal(structured, parse, twoConflictFile, 1)
+    expect(single.hunks).toHaveLength(1)
+    expect(single.hunks[0]!.index).toBe(1)
+    expect(single.resolvedText).toContain('<<<<<<< ours\nconst a = 1\n=======')
+    expect(single.resolvedText).toContain('mid\nconst b = 3\nbot\n')
+
+    const plain = parseConflictProposal('top\nplain resolved\nbot', parse, twoConflictFile)
+    expect(plain.hunks).toEqual([])
+    expect(plain.resolvedText).toBe('top\nplain resolved\nbot\n')
+  })
+
+  it('calls the configured AI endpoint via analyzeConflict and includes base stage when diff3 is absent', async () => {
+    const repoDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-ai-conflict-'))
+    cleanups.push(() => fs.rm(repoDir, { recursive: true, force: true }))
+    const runGit = (args: string[]) =>
+      new Promise<void>((resolve, reject) => {
+        execFile(
+          'git',
+          args,
+          {
+            cwd: repoDir,
+            env: {
+              ...process.env,
+              GIT_AUTHOR_NAME: 'Test',
+              GIT_AUTHOR_EMAIL: 'test@example.com',
+              GIT_COMMITTER_NAME: 'Test',
+              GIT_COMMITTER_EMAIL: 'test@example.com',
+            },
+          },
+          (err) => (err ? reject(err) : resolve()),
+        )
+      })
+    await runGit(['init', '-q', '-b', 'main'])
+    await fs.writeFile(path.join(repoDir, 'file.txt'), 'line1\nbase\n')
+    await runGit(['add', 'file.txt'])
+    await runGit(['commit', '-q', '-m', 'base'])
+    await runGit(['checkout', '-q', '-b', 'theirs'])
+    await fs.writeFile(path.join(repoDir, 'file.txt'), 'line1\ntheirs\n')
+    await runGit(['commit', '-q', '-am', 'theirs'])
+    await runGit(['checkout', '-q', 'main'])
+    await fs.writeFile(path.join(repoDir, 'file.txt'), 'line1\nours\n')
+    await runGit(['commit', '-q', '-am', 'ours'])
+    await runGit(['merge', 'theirs']).catch(() => {})
+
+    const askedPrompts: string[] = []
+    const payload = JSON.stringify({
+      summary: 'Kept both changes',
+      hunks: [{ index: 0, confidence: 'high', explanation: 'Combined ours and theirs', resolution: 'ours\ntheirs' }],
+    })
+    const url = await startEndpoint((body) => {
+      const messages = body.messages as { content?: string }[] | undefined
+      askedPrompts.push(messages?.map((m) => m.content ?? '').join('\n') ?? '')
+      return {
+        body: sseChunks([
+          { choices: [{ index: 0, delta: { role: 'assistant', content: payload }, finish_reason: null }] },
+          { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] },
+        ]),
+      }
+    })
+    const ai: AiSettings = {
+      providers: [
+        {
+          id: 'local',
+          name: 'Local',
+          kind: 'custom',
+          enabled: true,
+          api: 'openai-completions',
+          baseUrl: url,
+          apiKey: '',
+          models: [{ id: 'stand-in', name: 'Stand-in', images: false }],
+        },
+      ],
+      defaultModel: { provider: 'local', id: 'stand-in' },
+      chatModel: null,
+    }
+    const backend = await makeBackend(ai)
+    const api = createAiApi({
+      backend,
+      loadSettings: async () => ({ ...DEFAULT_SETTINGS, ai }),
+      saveSettings: async () => {},
+    })
+
+    const proposal = await api.analyzeConflict(repoDir, 'file.txt')
+    expect(proposal.hunks).toEqual([
+      { index: 0, confidence: 'high', explanation: 'Combined ours and theirs', lines: ['ours', 'theirs'] },
+    ])
+    expect(proposal.resolvedText).toBe('line1\nours\ntheirs\n')
+    expect(askedPrompts[0]).toContain('Common ancestor (base):')
   })
 })

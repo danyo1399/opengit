@@ -8,11 +8,12 @@ import { Buffer } from 'node:buffer'
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import * as core from '@opengit/core/git'
+import { parseConflicts, resolveConflicts, type ConflictChoice, type ConflictParse } from '@opengit/core'
 import { cleanSessionTitle, taskSlug } from '../shared/agents'
 import { generateWorkspaceName } from '../shared/agentNames'
 import type { AgentSessionMeta, AiApi } from '../shared/api'
 import { isAiConfigured } from '../shared/settings'
-import type { AiModelRef, AiSettings, AppSettings } from '../shared/types'
+import type { AiConfidence, AiConflictProposal, AiHunkProposal, AiModelRef, AiSettings, AppSettings } from '../shared/types'
 import type { AiBackend } from './aiBackend'
 
 /** Longest change fed to the model, in characters. */
@@ -239,6 +240,89 @@ const EXPLAIN_BRANCH_SYSTEM =
   "You explain a git branch's changes to a developer. Reply in short markdown: one sentence summarising the purpose of the branch, then up to six bullets on the notable changes. No preamble."
 const RESOLVE_SYSTEM =
   'You resolve git merge conflicts. Reply with the complete resolved file content only: no markdown fences, no markers, no commentary. Keep both sides when they change different things and follow the style of the surrounding code.'
+const RESOLVE_STRUCTURED_SYSTEM =
+  'You resolve git merge conflicts. Reply with valid JSON only (no markdown fences, no prose outside JSON): {"summary":"one-sentence summary","hunks":[{"index":0,"confidence":"high"|"medium"|"low","explanation":"concise reason for this merge","resolution":"exact replacement lines for this conflict block without conflict markers"}]}. Include one entry per conflict index requested. Keep both sides when they change different things and preserve indentation and style.'
+function normalizeConfidence(value: unknown): AiConfidence {
+  return value === 'high' || value === 'low' ? value : 'medium'
+}
+
+function resolutionLines(value: unknown): string[] | null {
+  if (typeof value === 'string') {
+    const normalized = value.replace(/\r\n?/g, '\n').replace(/\n$/, '')
+    return normalized === '' ? [] : normalized.split('\n')
+  }
+  if (Array.isArray(value) && value.every((item) => typeof item === 'string')) {
+    return value
+  }
+  return null
+}
+
+/**
+ * Parse a structured JSON conflict proposal from the model, or fall back to
+ * treating the raw answer as a plain resolved file when the model did not emit JSON.
+ */
+export function parseConflictProposal(
+  raw: string,
+  parse: ConflictParse,
+  originalResult: string,
+  targetIndex?: number,
+): AiConflictProposal {
+  const trimmed = unfence(raw).trim()
+  const jsonText = trimmed.startsWith('{') ? trimmed : (trimmed.match(/\{[\s\S]*\}/)?.[0] ?? '')
+  let parsed: Record<string, unknown> | null = null
+  if (jsonText) {
+    try {
+      const value = JSON.parse(jsonText) as unknown
+      if (value && typeof value === 'object' && !Array.isArray(value)) parsed = value as Record<string, unknown>
+    } catch {
+      parsed = null
+    }
+  }
+
+  if (parsed && Array.isArray(parsed.hunks) && parse.conflicts.length > 0) {
+    const hunksByIndex = new Map<number, AiHunkProposal>()
+    for (const item of parsed.hunks) {
+      if (!item || typeof item !== 'object') continue
+      const record = item as Record<string, unknown>
+      const index = typeof record.index === 'number' ? Math.trunc(record.index) : -1
+      if (index < 0 || index >= parse.conflicts.length) continue
+      if (targetIndex !== undefined && index !== targetIndex) continue
+      const lines = resolutionLines(record.resolution)
+      if (!lines) continue
+      hunksByIndex.set(index, {
+        index,
+        lines,
+        explanation: typeof record.explanation === 'string' ? record.explanation.trim() : '',
+        confidence: normalizeConfidence(record.confidence),
+      })
+    }
+
+    if (hunksByIndex.size > 0) {
+      const hunks = [...hunksByIndex.values()].sort((a, b) => a.index - b.index)
+      const choices: ConflictChoice[] = parse.conflicts.map((block, index) => {
+        const proposed = hunksByIndex.get(index)
+        return proposed ? { lines: proposed.lines } : { lines: parse.lines.slice(block.start, block.end + 1) }
+      })
+      const resolvedText = matchEndOf(resolveConflicts(parse, choices), originalResult)
+      const summary = typeof parsed.summary === 'string' && parsed.summary.trim() ? parsed.summary.trim() : undefined
+      return { hunks, resolvedText, ...(summary ? { summary } : {}) }
+    }
+  }
+
+  return {
+    hunks: [],
+    resolvedText: matchEndOf(unfence(raw), originalResult),
+  }
+}
+
+function conflictPromptSnippet(parse: ConflictParse, targetIndex: number): string {
+  const block = parse.conflicts[targetIndex]
+  if (!block) return ''
+  const contextBefore = Math.max(0, block.start - 30)
+  const contextAfter = Math.min(parse.lines.length, block.end + 31)
+  return parse.lines.slice(contextBefore, contextAfter).join('\n')
+}
+
 export const SESSION_META_SYSTEM =
   'You name coding agent sessions and git branches. Reply with JSON only: {"sessionName":"...","branchName":"..."} (omit branchName if not requested). sessionName must be a concise 2-6 word title in plain text (at most 50 characters, no quotes or markdown). branchName must be a valid lowercase git branch slug (2-5 words, letters/digits/hyphens with at most one "/" prefix like feat/ or fix/, at most 48 characters).'
 
@@ -472,6 +556,25 @@ export function createAiApi(context: AiContext): AiApi {
       if (stages.binary) throw new Error('This is a binary file; it cannot be merged as text.')
       const resolved = await ask(RESOLVE_SYSTEM, `File: ${path}\nResolve this conflict. Return the whole file.\n\n${stages.result}`, true)
       return matchEndOf(unfence(resolved), stages.result)
+    },
+
+    async analyzeConflict(repoPath, path, options) {
+      const repo = await openRepository(repoPath)
+      const stages = await core.getMergeStages(repo, path)
+      if (stages.binary) throw new Error('This is a binary file; it cannot be merged as text.')
+      const parse = parseConflicts(stages.result)
+      const targetIndex = options?.conflictIndex
+      const snippet = targetIndex !== undefined ? conflictPromptSnippet(parse, targetIndex) : stages.result
+      const scopeNote =
+        targetIndex !== undefined
+          ? `Resolve this conflict (focus on conflict index ${targetIndex}, 0-based).`
+          : `Resolve this conflict (${parse.conflicts.length} conflict ${parse.conflicts.length === 1 ? 'block' : 'blocks'}, 0-based indices 0..${Math.max(0, parse.conflicts.length - 1)}).`
+      const baseNote =
+        stages.base !== null && parse.conflicts.every((block) => block.base === null)
+          ? `\n\nCommon ancestor (base):\n${stages.base.slice(0, MAX_DIFF_CHARS)}`
+          : ''
+      const raw = await ask(RESOLVE_STRUCTURED_SYSTEM, `File: ${path}\n${scopeNote}\n\n${snippet}${baseNote}`, true)
+      return parseConflictProposal(raw, parse, stages.result, targetIndex)
     },
 
     async agentSessionMeta(input) {

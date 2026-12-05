@@ -11,7 +11,10 @@ import type {
   RebaseStep,
   RevertOptions,
   Sha,
+  TargetConflictCheck,
 } from '../types'
+import { getBranchBase } from './branch'
+import { getConfig } from './config'
 import type { Repo, RunResult } from './repo'
 import { GitError } from './repo'
 
@@ -93,6 +96,70 @@ export async function previewMerge(repo: Repo, ref: string): Promise<MergePrevie
     conflicted.push(line)
   }
   return { clean: false, conflicted }
+}
+
+/** Strip `refs/remotes/` or `refs/heads/` from a ref name for display. */
+function shortRefName(fullRef: string): string {
+  if (fullRef.startsWith('refs/remotes/')) return fullRef.slice('refs/remotes/'.length)
+  if (fullRef.startsWith('refs/heads/')) return fullRef.slice('refs/heads/'.length)
+  return fullRef
+}
+
+/** Count commits reachable from `to` and not from `from`. Returns 0 on failure (e.g. unborn). */
+async function revCount(repo: Repo, from: string, to: string): Promise<number> {
+  const result = await repo.run(['rev-list', '--count', `${from}..${to}`], { allowFailure: true })
+  if (result.exitCode !== 0) return 0
+  const count = Number(result.stdout.trim())
+  return Number.isFinite(count) ? count : 0
+}
+
+/**
+ * Check whether the current branch diverges from its target branch and would
+ * conflict if merged/rebased right now. Returns null when detached, unborn,
+ * in an operation, or when no target branch is known.
+ */
+export async function checkTargetConflicts(repo: Repo, targetRef?: string): Promise<TargetConflictCheck | null> {
+  if ((await getOperation(repo)) !== null) return null
+
+  const headRefRes = await repo.run(['symbolic-ref', '--short', 'HEAD'], { allowFailure: true })
+  if (headRefRes.exitCode !== 0) return null
+  const currentBranch = headRefRes.stdout.trim()
+  if (!currentBranch) return null
+
+  const headExists = await repo.run(['rev-parse', '--verify', '--quiet', 'HEAD'], { allowFailure: true })
+  if (headExists.exitCode !== 0) return null
+
+  let target = targetRef ?? (await getBranchBase(repo, currentBranch))
+  if (!target) {
+    // Also check configured upstream tracking branch if no base branch was inferred.
+    const [remote, merge] = await Promise.all([
+      getConfig(repo, `branch.${currentBranch}.remote`),
+      getConfig(repo, `branch.${currentBranch}.merge`),
+    ])
+    if (remote && remote !== '.' && merge) {
+      const upstream = `refs/remotes/${remote}/${merge.replace(/^refs\/heads\//, '')}`
+      const exists = await repo.run(['rev-parse', '--verify', '--quiet', '--end-of-options', upstream], { allowFailure: true })
+      if (exists.exitCode === 0) target = upstream
+    }
+  }
+  if (!target) return null
+
+  const targetVerify = await repo.run(['rev-parse', '--verify', '--quiet', '--end-of-options', target], { allowFailure: true })
+  if (targetVerify.exitCode !== 0) return null
+
+  const targetName = shortRefName(target)
+  const [behind, ahead] = await Promise.all([revCount(repo, 'HEAD', target), revCount(repo, target, 'HEAD')])
+  if (behind === 0 || ahead === 0) {
+    return { targetRef: target, targetName, behind, conflicted: [] }
+  }
+
+  const preview = await previewMerge(repo, target)
+  return {
+    targetRef: target,
+    targetName,
+    behind,
+    conflicted: preview.clean ? [] : preview.conflicted,
+  }
 }
 
 /** Rebase the current branch onto `onto`, replaying only `steps` in the given order. Never throws on conflicts. */

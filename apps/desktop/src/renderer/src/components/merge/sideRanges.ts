@@ -2,6 +2,7 @@
  * Where a conflict's lines sit in one side's own file, so the side pane can
  * highlight and scroll to them.
  */
+import { diffArrays } from 'diff'
 import type { ConflictBlock } from '@opengit/core'
 
 /** Half-open range of lines; empty when a side has nothing in the conflict. */
@@ -46,4 +47,68 @@ export function locateSections(
     }
   }
   return ranges
+}
+
+/**
+ * Locate each conflict block's corresponding range in the common ancestor (`base`) file,
+ * working whether or not git emitted `diff3` (`|||||||`) base sections in the conflict markers.
+ */
+export function locateBaseSections(
+  baseLines: readonly string[],
+  originalLines: readonly string[],
+  blocks: readonly ConflictBlock[],
+): LineRange[] {
+  if (blocks.length === 0) return []
+  if (blocks.every((block) => block.base !== null)) {
+    return locateSections(baseLines, originalLines, blocks, (block) => block.base ?? [])
+  }
+
+  const origSeq: Array<string | symbol> = []
+  const sentinelToIndex = new Map<symbol, number>()
+  let cursor = 0
+  for (let idx = 0; idx < blocks.length; idx++) {
+    const block = blocks[idx]!
+    for (let i = cursor; i < block.start; i++) origSeq.push(originalLines[i]!)
+    const sym = Symbol(String(idx))
+    sentinelToIndex.set(sym, idx)
+    origSeq.push(sym)
+    cursor = block.end + 1
+  }
+  for (let i = cursor; i < originalLines.length; i++) origSeq.push(originalLines[i]!)
+
+  const parts = diffArrays<string | symbol>(origSeq, baseLines as string[])
+  const ranges: Array<{ index: number; start: number; end: number }> = []
+  const pending: Array<{ index: number; start: number }> = []
+  let baseIdx = 0
+  let lastMatchedBase = -1
+
+  for (const part of parts) {
+    if (!part.added && !part.removed) {
+      for (const item of pending) {
+        ranges.push({ index: item.index, start: item.start, end: baseIdx })
+      }
+      pending.length = 0
+      baseIdx += part.value.length
+      lastMatchedBase = baseIdx - 1
+    } else if (part.removed) {
+      for (const item of part.value) {
+        if (typeof item === 'symbol') {
+          pending.push({ index: sentinelToIndex.get(item)!, start: lastMatchedBase + 1 })
+        }
+      }
+    } else {
+      baseIdx += part.value.length
+    }
+  }
+
+  for (const item of pending) {
+    ranges.push({ index: item.index, start: item.start, end: baseLines.length })
+  }
+
+  return ranges
+    .sort((a, b) => a.index - b.index)
+    .map(({ start, end }) => ({
+      start: Math.max(0, Math.min(start, baseLines.length)),
+      end: Math.max(Math.max(0, Math.min(start, baseLines.length)), Math.min(end, baseLines.length)),
+    }))
 }

@@ -273,6 +273,12 @@ function GitSection() {
         />
       </Row>
       <SwitchRow label="Prune on fetch" hint="Deletes remote-tracking branches that no longer exist on the remote." value={settings.pruneOnFetch} onChange={(pruneOnFetch) => void update({ pruneOnFetch })} />
+      <SwitchRow
+        label="Predict conflicts and overlaps"
+        hint="Check the current branch against its target branch, sibling worktrees, and active branches for potential conflicts."
+        value={settings.predictTargetConflicts}
+        onChange={(predictTargetConflicts) => void update({ predictTargetConflicts })}
+      />
       <Row label="Git executable" hint={info ? `Currently using ${info.git} at ${info.gitPath}` : undefined}>
         <TextField
           mono

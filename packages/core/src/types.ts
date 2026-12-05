@@ -709,3 +709,39 @@ export interface DiffToolRequest {
   from?: string
   to?: string
 }
+
+/** Proactive check predicting whether merging a target branch into HEAD will conflict. */
+export interface TargetConflictCheck {
+  targetRef: string
+  targetName: string
+  behind: number
+  conflicted: string[]
+}
+
+/** 1-based inclusive line range in the common base file. */
+export interface LineSpanOverlap {
+  start: number
+  end: number
+}
+
+/** One file touched by both the current checkout and another worktree or branch. */
+export interface FileOverlap {
+  path: string
+  lineOverlaps: LineSpanOverlap[]
+}
+
+/** Another worktree or active branch touching files modified in the current checkout. */
+export interface BranchOverlap {
+  source: 'worktree' | 'remote-branch' | 'local-branch'
+  name: string
+  refOrPath: string
+  author?: string
+  updatedAt?: number
+  files: FileOverlap[]
+}
+
+export interface OverlapReport {
+  baseRef: string | null
+  currentFiles: string[]
+  overlaps: BranchOverlap[]
+}

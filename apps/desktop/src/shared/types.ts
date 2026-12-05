@@ -178,6 +178,8 @@ export interface AppSettings {
   extendedActivityLog: boolean
   /** Send operating system notifications when an AI agent or agent chat completes. */
   systemNotifications: boolean
+  /** Check the current branch against its target branch, sibling worktrees, and active branches for conflicts and overlaps. */
+  predictTargetConflicts: boolean
   ai: AiSettings
   agents: AgentSettings
 }
@@ -589,6 +591,26 @@ export interface GitHubOwner {
 export interface AiStatus {
   configured: boolean
   model: AiModelRef | null
+}
+
+export type AiConfidence = 'high' | 'medium' | 'low'
+
+export interface AiHunkProposal {
+  /** 0-based conflict index in the file. */
+  index: number
+  /** Proposed replacement lines for this conflict block. */
+  lines: string[]
+  /** Plain-English reasoning for why this merge resolution was chosen. */
+  explanation: string
+  confidence: AiConfidence
+}
+
+export interface AiConflictProposal {
+  /** Per-hunk structured proposals; empty when the model returned plain file text instead of JSON. */
+  hunks: AiHunkProposal[]
+  /** Full resolved file text (with unproposed blocks kept if only a subset was proposed). */
+  resolvedText: string
+  summary?: string
 }
 
 /** What the application menu asks the interface to do. */

@@ -114,6 +114,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   reopenLastTabs: true,
   extendedActivityLog: false,
   systemNotifications: true,
+  predictTargetConflicts: true,
   ai: DEFAULT_AI_SETTINGS,
   agents: {
     showWorktreeWip: true,

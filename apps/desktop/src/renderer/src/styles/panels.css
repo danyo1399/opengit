@@ -60,6 +60,87 @@
   flex: none;
 }
 
+.og-conflict-alert__content {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.og-conflict-alert__summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.og-conflict-alert__toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 1px 6px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius);
+  background: var(--bg-raised);
+  color: var(--text);
+  font-size: var(--font-size-xs);
+  cursor: pointer;
+}
+
+.og-conflict-alert__toggle:hover {
+  background: var(--bg-hover);
+}
+
+.og-conflict-alert__toggle svg {
+  width: 12px;
+  height: 12px;
+}
+
+.og-conflict-alert__files {
+  margin: 0;
+  padding-left: 18px;
+  font-size: var(--font-size-xs);
+  max-height: 110px;
+  overflow: auto;
+}
+
+.og-conflict-alert__overlaps {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  max-height: 140px;
+  overflow: auto;
+}
+
+.og-conflict-alert__overlap-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px 8px;
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--bg-panel) 70%, transparent);
+}
+
+.og-conflict-alert__overlap-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.og-conflict-alert__overlap-head svg {
+  width: 13px;
+  height: 13px;
+  color: var(--text-muted);
+}
+
+.og-conflict-alert__overlap-files {
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+}
+
 .og-loading {
   flex: 1;
   display: flex;

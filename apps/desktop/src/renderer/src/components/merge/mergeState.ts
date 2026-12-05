@@ -5,6 +5,7 @@
  */
 import type { ConflictBlock, ConflictChoice, ConflictParse, MergeStages } from '@opengit/core'
 import { parseConflicts, resolveConflicts } from '@opengit/core'
+import { locateResolvedRegions } from './resolvedRegions'
 
 /** Whether two loaded merge stage snapshots have identical file content. */
 export function sameStages(a: MergeStages | null, b: MergeStages): boolean {
@@ -24,7 +25,14 @@ const EDIT_GROUP_MS = 400
 const EDIT_GROUP_CHARS = 4
 const HISTORY_LIMIT = 100
 
-export type ResolutionOrigin = 'ours' | 'theirs' | 'both' | 'both-reversed' | 'base' | 'ai' | 'manual'
+export type ResolutionOrigin = 'ours' | 'theirs' | 'both' | 'both-reversed' | 'base' | 'picked' | 'ai' | 'manual'
+
+export interface PickedLine {
+  side: 'ours' | 'theirs'
+  /** 0-based index of the line within this conflict's side section. */
+  index: number
+  text: string
+}
 
 export interface Caret {
   start: number
@@ -38,12 +46,15 @@ interface Snapshot {
   resolved: boolean[]
   /** How each resolved conflict was settled, or null while open. */
   origins: (ResolutionOrigin | null)[]
+  /** Checkbox-picked lines per conflict slot, preserved in exact click order. */
+  picks: Record<number, PickedLine[]>
   /** The text each conflict's block last had, to know it again when it comes back. */
   signatures: string[]
   caret: Caret
 }
 
 export interface MergeState {
+  originalText: string
   history: Snapshot[]
   /** Index of the current snapshot. */
   index: number
@@ -64,7 +75,9 @@ export type MergeAction =
   | { type: 'reset'; text: string }
   | { type: 'propose'; text: string }
   | { type: 'edit'; text: string; caret: Caret; now: number }
-  | { type: 'resolve'; block: number; choice: ConflictChoice }
+  | { type: 'resolve'; block: number; choice: ConflictChoice; origin?: ResolutionOrigin }
+  | { type: 'apply-ai-hunks'; hunks: readonly { slot: number; lines: string[] }[] }
+  | { type: 'toggle-pick'; slot: number; side: 'ours' | 'theirs'; index: number; text: string }
   | { type: 'insert'; block: number; line: string }
   | { type: 'undo' }
   | { type: 'redo' }
@@ -159,11 +172,13 @@ export function initialState(text: string): MergeState {
   const { blocks, parse } = view(text)
   const placed = place([], [], parse)
   return {
+    originalText: text,
     history: [
       {
         text,
         resolved: placed.resolved,
         origins: placed.resolved.map(() => null),
+        picks: {},
         signatures: placed.signatures,
         caret: { start: 0, end: 0 },
       },
@@ -191,11 +206,13 @@ export function mergeReducer(state: MergeState, action: MergeAction): MergeState
       text: action.text,
       resolved: placed.resolved,
       origins,
+      picks: {},
       signatures: placed.signatures,
       caret: { start: 0, end: 0 },
     }
     const history = [...state.history.slice(0, state.index + 1), snapshot].slice(-HISTORY_LIMIT)
     return {
+      ...state,
       history,
       index: history.length - 1,
       blocks,
@@ -236,15 +253,120 @@ export function mergeReducer(state: MergeState, action: MergeAction): MergeState
   let text: string
   let resolved = before.resolved
   let signatures = before.signatures
+  let picks = before.picks
   let caret: Caret
   let tail: MergeState['tail'] = null
   let resolvedSlot: number | null = null
   let resolvedOrigin: ResolutionOrigin | null = null
+  let keepCurrentSlot: number | null = null
 
   if (action.type === 'edit') {
     if (action.text === before.text) return state
     text = action.text
     caret = action.caret
+  } else if (action.type === 'toggle-pick') {
+    const { slot, side, index, text: lineText } = action
+    const existing = before.picks[slot] ?? []
+    const already = existing.some((item) => item.side === side && item.index === index)
+    const nextSlotPicks = already
+      ? existing.filter((item) => !(item.side === side && item.index === index))
+      : [...existing, { side, index, text: lineText }]
+
+    const parse = parseConflicts(before.text)
+    const contentLines = before.text === '' ? [] : parse.lines
+    const blockIdx = state.blockSlots.indexOf(slot)
+    let startLine: number
+    let endLine: number
+    let replacement: string[]
+
+    if (blockIdx >= 0) {
+      const block = state.blocks[blockIdx]!
+      startLine = block.start
+      endLine = block.end + 1
+      replacement = nextSlotPicks.map((item) => item.text)
+      signatures = [...before.signatures]
+      signatures[slot] = signature(parse.lines, block)
+    } else {
+      const originalParse = parseConflicts(state.originalText)
+      const region = locateResolvedRegions(originalParse, before.text, state.blocks, state.blockSlots).find((r) => r.slot === slot)
+      if (!region) return state
+      startLine = region.start
+      endLine = region.end
+      replacement = nextSlotPicks.length > 0 ? nextSlotPicks.map((item) => item.text) : (before.signatures[slot] ?? '').split('\n')
+    }
+
+    const nextLines = [...contentLines]
+    nextLines.splice(startLine, endLine - startLine, ...replacement)
+    const trailing = before.text === '' ? parseConflicts(state.originalText).endsWithNewline : parse.endsWithNewline
+    text = nextLines.length === 0 ? '' : nextLines.join('\n') + (trailing ? '\n' : '')
+
+    resolved = [...before.resolved]
+    resolved[slot] = nextSlotPicks.length > 0
+    picks = { ...before.picks }
+    if (nextSlotPicks.length > 0) {
+      picks[slot] = nextSlotPicks
+      resolvedSlot = slot
+      resolvedOrigin = 'picked'
+    } else {
+      delete picks[slot]
+    }
+    keepCurrentSlot = slot
+    const caretLine = Math.min(startLine + Math.max(0, replacement.length - 1), Math.max(0, nextLines.length - 1))
+    const caretPos = nextLines.length === 0 ? 0 : offsetOf(nextLines, caretLine) + (nextLines[caretLine]?.length ?? 0)
+    caret = { start: caretPos, end: caretPos }
+  } else if (action.type === 'apply-ai-hunks') {
+    const bySlot = new Map(action.hunks.map((h) => [h.slot, h.lines]))
+    const parse = parseConflicts(before.text)
+    if (parse.conflicts.length === 0) return state
+    const resolvedBySlot = new Set<number>()
+    const choices: ConflictChoice[] = parse.conflicts.map((other, i) => {
+      const slot = state.blockSlots[i]
+      const proposed = slot !== undefined ? bySlot.get(slot) : undefined
+      if (proposed) {
+        resolvedBySlot.add(slot)
+        return { lines: proposed }
+      }
+      return { lines: parse.lines.slice(other.start, other.end + 1) }
+    })
+    if (resolvedBySlot.size === 0) return state
+    text = resolveConflicts(parse, choices)
+    resolved = [...before.resolved]
+    signatures = [...before.signatures]
+    picks = { ...before.picks }
+    parse.conflicts.forEach((block, i) => {
+      const slot = state.blockSlots[i]
+      if (slot !== undefined && resolvedBySlot.has(slot)) {
+        resolved[slot] = true
+        signatures[slot] = signature(parse.lines, block)
+        delete picks[slot]
+      }
+    })
+    const { blocks, parse: nextParse } = view(text)
+    const placed = place(resolved, signatures, nextParse)
+    const origins: (ResolutionOrigin | null)[] = placed.resolved.map((done, slot) => {
+      if (!done) return null
+      if (resolvedBySlot.has(slot)) return 'ai'
+      if (!before.resolved[slot]) return 'manual'
+      return before.origins[slot] ?? 'manual'
+    })
+    const cleanedPicks: Record<number, PickedLine[]> = {}
+    for (const [key, list] of Object.entries(picks)) {
+      const slot = Number(key)
+      if (origins[slot] === 'picked') cleanedPicks[slot] = list
+    }
+    const snapshot: Snapshot = { text, resolved: placed.resolved, origins, picks: cleanedPicks, signatures: placed.signatures, caret: { start: 0, end: 0 } }
+    const history = [...state.history.slice(0, state.index + 1), snapshot].slice(-HISTORY_LIMIT)
+    return {
+      ...state,
+      history,
+      index: history.length - 1,
+      blocks,
+      blockSlots: placed.blockSlots,
+      current: pickCurrent(placed.resolved, state.current),
+      tail: null,
+      caret: { start: 0, end: 0, restore: false },
+      lastEditAt: 0,
+    }
   } else {
     const block = state.blocks[action.block]
     if (!block) return state
@@ -260,8 +382,12 @@ export function mergeReducer(state: MergeState, action: MergeAction): MergeState
       resolved[slot] = true
       signatures = [...before.signatures]
       signatures[slot] = signature(parse.lines, block)
+      if (picks[slot]) {
+        picks = { ...picks }
+        delete picks[slot]
+      }
       resolvedSlot = slot
-      resolvedOrigin = typeof action.choice === 'string' ? action.choice : 'manual'
+      resolvedOrigin = action.origin ?? (typeof action.choice === 'string' ? action.choice : 'manual')
       const start = offsetOf(parse.lines, block.start)
       caret = { start, end: start }
     } else {
@@ -283,16 +409,22 @@ export function mergeReducer(state: MergeState, action: MergeAction): MergeState
     if (!before.resolved[slot]) return 'manual'
     return before.origins[slot] ?? 'manual'
   })
-  const snapshot: Snapshot = { text, resolved: placed.resolved, origins, signatures: placed.signatures, caret }
+  const cleanedPicks: Record<number, PickedLine[]> = {}
+  for (const [key, list] of Object.entries(picks)) {
+    const slot = Number(key)
+    if (origins[slot] === 'picked') cleanedPicks[slot] = list
+  }
+  const snapshot: Snapshot = { text, resolved: placed.resolved, origins, picks: cleanedPicks, signatures: placed.signatures, caret }
   const burst = action.type === 'edit'
   const join = burst && action.now - state.lastEditAt < EDIT_GROUP_MS && Math.abs(text.length - before.text.length) <= EDIT_GROUP_CHARS
   const history = join ? state.history.with(state.index, snapshot) : [...state.history.slice(0, state.index + 1), snapshot].slice(-HISTORY_LIMIT)
   return {
+    ...state,
     history,
     index: join ? state.index : history.length - 1,
     blocks,
     blockSlots: placed.blockSlots,
-    current: pickCurrent(placed.resolved, state.current),
+    current: keepCurrentSlot ?? pickCurrent(placed.resolved, state.current),
     tail,
     caret: { ...caret, restore: !burst },
     lastEditAt: burst ? action.now : 0,
