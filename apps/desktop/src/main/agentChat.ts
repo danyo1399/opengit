@@ -151,6 +151,7 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
   api: AgentChatApi
   setAccess: (mode: AgentAccessMode) => void
   syncSettings: (ai: AiSettings) => Promise<void>
+  flush: () => Promise<void>
   shutdown: () => void
 } {
   let accessMode: AgentAccessMode = options.initialAccess ?? 'ask'
@@ -181,16 +182,30 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
   }
 
   async function writeAtomic(target: string, content: string): Promise<void> {
+    if (closed) return
     await fs.mkdir(path.dirname(target), { recursive: true })
+    if (closed) return
     const tmp = `${target}.${process.pid}.${Date.now()}.${++tempSeq}.tmp`
-    await fs.writeFile(tmp, content, 'utf8')
-    await fs.rename(tmp, target)
+    try {
+      await fs.writeFile(tmp, content, 'utf8')
+      if (closed) return
+      await fs.rename(tmp, target)
+    } catch (error) {
+      if (!closed) throw error
+    } finally {
+      if (closed) await fs.rm(tmp, { force: true }).catch(() => undefined)
+    }
   }
 
   function enqueueWrite(task: () => Promise<void>): void {
-    writeQueue = writeQueue.then(task).catch((error: unknown) => {
-      log.warn('could not persist chat session data', { error })
-    })
+    writeQueue = writeQueue
+      .then(async () => {
+        if (closed) return
+        await task()
+      })
+      .catch((error: unknown) => {
+        if (!closed) log.warn('could not persist chat session data', { error })
+      })
   }
 
   function saveIndex(): void {
@@ -316,7 +331,7 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
 
   async function generateAiTitle(session: LiveSession): Promise<void> {
     const model = session.handle.model
-    if (!model || session.disposed || session.titleManual || !records.has(session.id)) return
+    if (!model || closed || session.disposed || session.titleManual || !records.has(session.id)) return
     const prompt = session.firstPromptText.trim()
     const attachments = session.firstAttachmentNames
     if (!prompt && attachments.length === 0) return
@@ -333,7 +348,7 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
         model: { provider: model.provider, id: model.id },
         timeoutMs: 15_000,
       })
-      if (session.disposed || session.titleManual || !records.has(session.id)) return
+      if (closed || session.disposed || session.titleManual || !records.has(session.id)) return
       const parsed = parseAgentSessionMeta(result.text, fallback, [], false)
       if (parsed.sessionName && parsed.sessionName !== session.title) {
         session.title = parsed.sessionName
@@ -802,10 +817,13 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
 
       const paths = storagePaths()
       if (paths) {
-        await fs.rm(path.join(paths.transcriptsDir, `${sessionId}.json`), { force: true }).catch(() => undefined)
-        if (existing?.piSessionFile) {
-          await fs.rm(path.join(paths.piDir, existing.piSessionFile), { force: true }).catch(() => undefined)
-        }
+        enqueueWrite(async () => {
+          await fs.rm(path.join(paths.transcriptsDir, `${sessionId}.json`), { force: true }).catch(() => undefined)
+          if (existing?.piSessionFile) {
+            await fs.rm(path.join(paths.piDir, existing.piSessionFile), { force: true }).catch(() => undefined)
+          }
+        })
+        await writeQueue
       }
       broadcastSessions(existing?.cwd || cwd)
     },
@@ -840,6 +858,7 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
       for (const meta of records.values()) touchedCwds.add(meta.cwd)
       for (const cwd of touchedCwds) broadcastSessions(cwd)
     },
+    flush: () => writeQueue,
     shutdown: () => {
       closed = true
       const paths = storagePaths()
@@ -866,6 +885,7 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
           log.warn('failed to flush chat sessions on shutdown', { error })
         }
       }
+      for (const session of [...resolvedLive.values()]) disposeSession(session)
       for (const session of liveSessions.values()) void session.then(disposeSession, () => undefined)
       liveSessions.clear()
       resolvedLive.clear()

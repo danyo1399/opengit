@@ -615,7 +615,12 @@ describe('createAgentChatApi multi-session manager and persistence', () => {
 
   it('keeps drafts hidden until prompted, runs concurrent sessions, and auto-titles', async () => {
     const storageDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-chat-store-'))
-    cleanups.push(() => fs.rm(storageDir, { recursive: true, force: true }))
+    let chat: ReturnType<typeof createAgentChatApi> | null = null
+    cleanups.push(async () => {
+      chat?.shutdown()
+      if (chat) await chat.flush()
+      await fs.rm(storageDir, { recursive: true, force: true })
+    })
 
     let releaseFirstTool!: () => void
     const firstToolGate = new Promise<void>((resolve) => {
@@ -638,7 +643,7 @@ describe('createAgentChatApi multi-session manager and persistence', () => {
       },
     })
 
-    const chat = createAgentChatApi({
+    chat = createAgentChatApi({
       backend,
       storageDir: () => storageDir,
       emitEvent: (name, payload) => {
@@ -682,15 +687,24 @@ describe('createAgentChatApi multi-session manager and persistence', () => {
     expect(openedA.transcript.items.some((i) => i.kind === 'assistant' && i.text.includes('Done: run slow check'))).toBe(true)
     expect(openedB.transcript.items.some((i) => i.kind === 'assistant' && i.text.includes('Done: tell me a joke'))).toBe(true)
     chat.shutdown()
+    await chat.flush()
   })
 
   it('persists sessions across restarts, supports rename/archive/delete, and preserves manual titles', async () => {
     const storageDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-chat-persist-'))
-    cleanups.push(() => fs.rm(storageDir, { recursive: true, force: true }))
+    let chat1: ReturnType<typeof createAgentChatApi> | null = null
+    let chat2: ReturnType<typeof createAgentChatApi> | null = null
+    cleanups.push(async () => {
+      chat1?.shutdown()
+      chat2?.shutdown()
+      if (chat1) await chat1.flush()
+      if (chat2) await chat2.flush()
+      await fs.rm(storageDir, { recursive: true, force: true })
+    })
     const cwd = '/tmp/repo-persist'
 
     const { backend: b1 } = createMockBackend({ aiTitle: 'Should Not Overwrite Manual' })
-    const chat1 = createAgentChatApi({ backend: b1, storageDir: () => storageDir, emitEvent: () => undefined })
+    chat1 = createAgentChatApi({ backend: b1, storageDir: () => storageDir, emitEvent: () => undefined })
 
     const s1 = await chat1.api.create(cwd)
     await chat1.api.rename(cwd, s1.id, 'My Custom Session')
@@ -705,10 +719,11 @@ describe('createAgentChatApi multi-session manager and persistence', () => {
     await chat1.api.setArchived(cwd, s1.id, true)
     await chat1.api.setUnread(cwd, s1.id, false)
     chat1.shutdown()
+    await chat1.flush()
 
     // Simulate app restart with a fresh chat manager pointing at the same storageDir.
     const { backend: b2, createdOptions } = createMockBackend()
-    const chat2 = createAgentChatApi({ backend: b2, storageDir: () => storageDir, emitEvent: () => undefined })
+    chat2 = createAgentChatApi({ backend: b2, storageDir: () => storageDir, emitEvent: () => undefined })
     const list2 = await chat2.api.list(cwd)
     expect(list2.sessions).toHaveLength(1)
     expect(list2.sessions[0]).toMatchObject({
@@ -737,6 +752,7 @@ describe('createAgentChatApi multi-session manager and persistence', () => {
     expect((await chat2.api.list(cwd)).sessions.some((s) => s.id === s1.id)).toBe(false)
     await expect(fs.stat(path.join(storageDir, 'transcripts', `${s1.id}.json`))).rejects.toThrow()
     chat2.shutdown()
+    await chat2.flush()
   })
 })
 
