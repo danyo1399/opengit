@@ -1,13 +1,13 @@
 /**
  * Which refs the commit graph shows. Auto mode follows the current branch,
- * its upstream, and its base branch; hiding a ref takes its own commits out
- * of the graph, soloing refs leaves only theirs in it. Neither changes the
- * repository: the choice is kept per repository, and lasts until changed.
+ * its upstream, its base branch, and any pinned branches; hiding a ref takes
+ * its own commits out of the graph, soloing refs leaves only theirs in it.
+ * Neither changes the repository: the choice is kept per repository, and lasts until changed.
  */
 import type { Branch, Head, Ref, Stash } from '@opengit/core'
 
 export interface RefVisibility {
-  /** Follow the checked-out branch, its upstream, and its base branch. */
+  /** Follow the checked-out branch, its upstream, its base branch, and pinned branches. */
   auto: boolean
   /** Refs left out of the graph, by full name. A remote, or a whole kind of ref such as `refs/tags`, covers everything under it. */
   hidden: string[]
@@ -40,8 +40,9 @@ export function resolveAutoRefs(input: {
   branches: readonly Branch[]
   refs: readonly Ref[]
   baseRef: string | null
+  pinnedRefs?: readonly string[]
 }): AutoRefs {
-  const { head, rebasing, branches, refs, baseRef } = input
+  const { head, rebasing, branches, refs, baseRef, pinnedRefs } = input
   const branchName = activeBranchForAuto(head, rebasing)
   const refSet = new Set(refs.map((ref) => ref.name))
 
@@ -58,6 +59,32 @@ export function resolveAutoRefs(input: {
     labels.push(label)
   }
 
+  const pushBranchWithCounterpart = (fullRef: string) => {
+    if (fullRef.startsWith('refs/remotes/')) {
+      const remoteShort = fullRef.slice('refs/remotes/'.length)
+      const remoteBranchName =
+        refs.find((ref) => ref.name === fullRef)?.remoteBranch ??
+        branches.find((branch) => branch.isRemote && branch.name === remoteShort)?.shortName ??
+        (remoteShort.includes('/') ? remoteShort.slice(remoteShort.indexOf('/') + 1) : null)
+      if (remoteBranchName) {
+        pushRef(`refs/heads/${remoteBranchName}`, remoteBranchName)
+      }
+      pushRef(fullRef, remoteShort)
+    } else if (fullRef.startsWith('refs/heads/')) {
+      const localName = fullRef.slice('refs/heads/'.length)
+      pushRef(fullRef, localName)
+      const localBranch = branches.find((branch) => branch.isLocal && branch.name === localName)
+      if (localBranch?.upstream && !localBranch.gone) {
+        const upstreamRef = localBranch.upstreamRemote
+          ? `refs/remotes/${localBranch.upstream}`
+          : `refs/heads/${localBranch.upstream}`
+        pushRef(upstreamRef, localBranch.upstream)
+      }
+    } else {
+      pushRef(fullRef, fullRef.replace(/^refs\/(heads|remotes)\//, ''))
+    }
+  }
+
   if (branchName) {
     pushRef(`refs/heads/${branchName}`, branchName)
     const localBranch = branches.find((branch) => branch.isLocal && branch.name === branchName)
@@ -68,13 +95,17 @@ export function resolveAutoRefs(input: {
       pushRef(upstreamRef, localBranch.upstream)
     }
     if (baseRef) {
-      pushRef(baseRef, baseRef.replace(/^refs\/(heads|remotes)\//, ''))
+      pushBranchWithCounterpart(baseRef)
     }
+  }
+
+  for (const pinnedRef of pinnedRefs ?? []) {
+    pushBranchWithCounterpart(pinnedRef)
   }
 
   if (head?.type === 'detached') {
     revisions.unshift('HEAD')
-    if (labels.length === 0) labels.push('HEAD')
+    if (!branchName) labels.unshift('HEAD')
   }
 
   if (revisions.length === 0) {
@@ -146,7 +177,7 @@ export function pruneRefVisibility(visibility: RefVisibility, refs: readonly Ref
 
 /**
  * The revisions the graph walks. In Auto mode, walks the resolved current,
- * upstream and base refs (`autoRevisions`, falling back to `HEAD`). With a
+ * upstream, base, and pinned refs (`autoRevisions`, falling back to `HEAD`). With a
  * solo rule, only the refs it covers. Otherwise every branch, remote, tag and
  * stash but the hidden ones: a hidden branch's own commits leave the graph,
  * while commits that another ref reaches stay. `HEAD` is always walked, so the

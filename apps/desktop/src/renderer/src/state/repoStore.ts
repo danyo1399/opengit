@@ -28,8 +28,9 @@ import type { AppSettings, RepoChangeReason, RepoInfo, WorkflowRun } from '@shar
 import type { AgentHooks, AgentStatus } from '@shared/agentStatus'
 import { gitContextKey, type AgentGitContext } from '@shared/agentChat'
 import { api, errorMessage } from '@renderer/api/client'
-import { loadPinnedRefs, prunePinnedRefs, savePinnedRefs } from '@renderer/state/pinnedRefs'
+import { loadPinnedRefs, prunePinnedRefs, readPinnedRefs, savePinnedRefs } from '@renderer/state/pinnedRefs'
 import { activeBranchForAuto, graphRevisions, loadRefVisibility, pruneRefVisibility, resolveAutoRefs, saveRefVisibility, type RefVisibility } from '@renderer/state/refVisibility'
+import { pathKey } from '@renderer/util/paths'
 
 /** What the centre of the repository view is showing: the graph, or one view over it. */
 export type CenterView =
@@ -293,8 +294,11 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
     return { commits, commitsExhausted: commits.length < limit }
   }
 
+  const pinnedStorageKey = (info: RepoInfo | null): string => pathKey(info?.commonDir ?? path)
+  const sameList = (a: readonly string[], b: readonly string[]): boolean => a.length === b.length && a.every((item, i) => item === b[i])
+
   const computeAutoRevisions = (
-    state: Pick<RepoState, 'status' | 'operation' | 'branches' | 'refs' | 'branchBase'>,
+    state: Pick<RepoState, 'status' | 'operation' | 'branches' | 'refs' | 'branchBase'> & { pinnedRefs: readonly string[] },
   ): string[] => {
     const rebasing = state.operation?.type === 'rebase' ? state.operation.branch : undefined
     const activeBranch = activeBranchForAuto(state.status?.head ?? null, rebasing)
@@ -305,6 +309,7 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
       branches: state.branches,
       refs: state.refs,
       baseRef,
+      pinnedRefs: state.pinnedRefs,
     }).revisions
   }
 
@@ -341,7 +346,7 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
     graphResults: null,
     refVisibility: loadRefVisibility(path),
     branchBase: null,
-    pinnedRefs: loadPinnedRefs(path),
+    pinnedRefs: loadPinnedRefs(pinnedStorageKey(initialInfo), path),
     gitflow: null,
     selected: [],
     revealRequest: 0,
@@ -391,8 +396,11 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
           // A rule for a ref that is gone, such as a branch deleted in a terminal, is dropped with the ref.
           const visibility = pruneRefVisibility(get().refVisibility, refs.refs, refs.stashes)
           if (visibility !== get().refVisibility) get().setRefVisibility(visibility)
-          const pinned = prunePinnedRefs(get().pinnedRefs, refs.refs)
-          if (pinned !== get().pinnedRefs) get().setPinnedRefs(pinned)
+          const storedPinned = readPinnedRefs(pinnedStorageKey(info), path)
+          const currentPinned = storedPinned ?? get().pinnedRefs
+          const pinned = prunePinnedRefs(currentPinned, refs.refs)
+          if (pinned !== currentPinned) get().setPinnedRefs(pinned)
+          else if (!sameList(pinned, get().pinnedRefs)) set({ pinnedRefs: [...pinned] })
 
           const rebasing = operation?.type === 'rebase' ? operation.branch : undefined
           const activeBranch = activeBranchForAuto(status?.head ?? null, rebasing)
@@ -413,7 +421,7 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
             set({ branchBase: null })
           }
           const autoRevisions = visibility.auto
-            ? computeAutoRevisions({ status, operation, branches: refs.branches, refs: refs.refs, branchBase })
+            ? computeAutoRevisions({ status, operation, branches: refs.branches, refs: refs.refs, branchBase, pinnedRefs: pinned })
             : undefined
 
           const commits = await loadCommits(get().commits.length, refs.refs, refs.stashes, visibility, autoRevisions)
@@ -722,7 +730,7 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
 
     setPinnedRefs: (next) => {
       const list = [...next]
-      savePinnedRefs(path, list)
+      savePinnedRefs(pinnedStorageKey(get().info), list)
       set({ pinnedRefs: list })
     },
 

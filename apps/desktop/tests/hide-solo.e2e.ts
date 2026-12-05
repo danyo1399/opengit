@@ -1,4 +1,5 @@
 import { promises as fs } from 'node:fs'
+import path from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import { createFixture, cleanupFixtures, type Fixture } from './fixture'
 import { launchApp, waitFor, type LaunchedApp } from './harness'
@@ -209,13 +210,14 @@ describe('hide and solo', () => {
     await commitRow(page, shas.release).waitFor()
     await commitRow(page, shas.feature).waitFor()
 
-    // Toggle Auto mode on: shows feature, origin/feature, and base origin/main; hides release, tags, stashes, and unrelated remote branches.
+    // Toggle Auto mode on: shows feature, origin/feature, and base main and origin/main; hides release, tags, stashes, and unrelated remote branches.
     await autoToggle.click()
     await waitFor(() => autoToggle.getAttribute('aria-pressed'), (value) => value === 'true', 'Auto mode to turn on')
     await commitRow(page, shas.feature).waitFor()
     await commitRow(page, shas.base).waitFor()
     await commitRow(page, shas.release).waitFor({ state: 'detached' })
     await label(page, 'feature').waitFor({ state: 'attached' })
+    await label(page, 'main').waitFor({ state: 'attached' })
     await label(page, 'origin/main').waitFor({ state: 'attached' })
     for (const name of ['release', 'v1', 'origin/only-there', 'stash@{0}']) await label(page, name).waitFor({ state: 'detached' })
 
@@ -242,5 +244,55 @@ describe('hide and solo', () => {
     await commitRow(page2, shas.release).waitFor()
     await label(page2, 'v1').waitFor({ state: 'attached' })
     await label(page2, 'stash@{0}').waitFor({ state: 'attached' })
+  })
+
+  test('keeps pinned branches in Auto mode and across branches and worktrees of the same repository', async () => {
+    const { fixture, shas, profile } = await history()
+    fixture.git(['branch', '--set-upstream-to=origin/main', 'main'])
+    fixture.git(['branch', '--set-upstream-to=origin/feature', 'feature'])
+    fixture.git(['checkout', '-q', 'feature'])
+
+    const wtDir = path.join(fixture.root, 'repo.worktrees', 'wt-feature')
+    await fs.mkdir(path.dirname(wtDir), { recursive: true })
+    fixture.git(['worktree', 'add', '-q', '-b', 'wt-branch', wtDir, 'main'])
+
+    const { page } = await open(fixture, profile)
+    const autoToggle = page.getByTestId('graph-auto-toggle')
+    await autoToggle.click()
+    await waitFor(() => autoToggle.getAttribute('aria-pressed'), (value) => value === 'true', 'Auto mode to turn on')
+    await commitRow(page, shas.release).waitFor({ state: 'detached' })
+
+    // Pinning `release` while Auto mode is active immediately includes it in the graph.
+    await choose(page, branch(page, 'release'), 'Pin to Left')
+    await commitRow(page, shas.release).waitFor()
+    await label(page, 'release').waitFor({ state: 'attached' })
+    await branch(page, 'release').locator('[data-pinned="true"]').waitFor({ state: 'attached' })
+
+    // Switching to another branch keeps `release` pinned and visible in Auto mode.
+    await branch(page, 'main').dblclick()
+    await commitRow(page, shas.release).waitFor()
+    await label(page, 'release').waitFor({ state: 'attached' })
+    await branch(page, 'release').locator('[data-pinned="true"]').waitFor({ state: 'attached' })
+
+    // Opening a linked worktree of the same repository preserves the pinned branch and Auto mode inclusion.
+    await (app as LaunchedApp).close()
+    app = null
+    app = await launchApp({ openPath: wtDir, userDataDir: profile })
+    await app.page.getByTestId('repo-view').waitFor()
+    await app.page.locator('[data-testid="graph-row"]').first().waitFor()
+
+    const wtAutoToggle = app.page.getByTestId('graph-auto-toggle')
+    if ((await wtAutoToggle.getAttribute('aria-pressed')) !== 'true') {
+      await wtAutoToggle.click()
+      await waitFor(() => wtAutoToggle.getAttribute('aria-pressed'), (value) => value === 'true', 'Auto mode on worktree')
+    }
+    await commitRow(app.page, shas.release).waitFor()
+    await label(app.page, 'release').waitFor({ state: 'attached' })
+    await branch(app.page, 'release').locator('[data-pinned="true"]').waitFor({ state: 'attached' })
+
+    // Unpinning `release` removes it from Auto mode when it isn't the active/base branch.
+    await branch(app.page, 'release').locator('[data-pinned="true"]').click({ force: true })
+    await branch(app.page, 'release').locator('[data-pinned="true"]').waitFor({ state: 'detached' })
+    await commitRow(app.page, shas.release).waitFor({ state: 'detached' })
   })
 })

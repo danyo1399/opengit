@@ -1,6 +1,10 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { Ref } from '@opengit/core'
-import { isPinned, prunePinnedRefs, withPinned, withoutPinned } from '@renderer/state/pinnedRefs'
+import { isPinned, loadPinnedRefs, prunePinnedRefs, readPinnedRefs, savePinnedRefs, withPinned, withoutPinned } from '@renderer/state/pinnedRefs'
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+})
 
 const ref = (name: string): Ref => ({
   name,
@@ -29,5 +33,65 @@ describe('pinnedRefs', () => {
     const kept = ['refs/heads/main', 'refs/remotes/origin/main']
     expect(prunePinnedRefs(kept, refs)).toBe(kept)
     expect(prunePinnedRefs(['refs/heads/gone', 'refs/remotes/origin/main'], refs)).toEqual(['refs/remotes/origin/main'])
+  })
+
+  it('persists, loads, and migrates pinned refs by normalized repository key', () => {
+    const store = new Map<string, string>()
+    vi.stubGlobal('localStorage', {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        store.set(k, v)
+      },
+      removeItem: (k: string) => {
+        store.delete(k)
+      },
+    })
+
+    expect(loadPinnedRefs('/repo/.git')).toEqual([])
+
+    savePinnedRefs('/repo/.git/', ['refs/heads/develop', 'refs/remotes/origin/staging'])
+    expect(loadPinnedRefs('/repo/.git')).toEqual(['refs/heads/develop', 'refs/remotes/origin/staging'])
+    expect(loadPinnedRefs('C:\\repo\\.git\\')).toEqual([])
+
+    // Migrates legacy per-worktree entries, merges with canonical pins, and deletes legacy key.
+    store.set('opengit.pinned-refs:/repo.wt/feature/', JSON.stringify(['refs/heads/staging', 'refs/heads/develop', '', 42, null]))
+    expect(readPinnedRefs('/repo/.git', '/repo.wt/feature/')).toEqual([
+      'refs/heads/develop',
+      'refs/remotes/origin/staging',
+      'refs/heads/staging',
+    ])
+    expect(store.has('opengit.pinned-refs:/repo.wt/feature/')).toBe(false)
+    expect(store.has('opengit.pinned-refs:/repo.wt/feature')).toBe(false)
+    expect(loadPinnedRefs('/repo/.git')).toEqual([
+      'refs/heads/develop',
+      'refs/remotes/origin/staging',
+      'refs/heads/staging',
+    ])
+
+    // Saving empty list clears the storage key.
+    savePinnedRefs('/repo/.git', [])
+    expect(store.has('opengit.pinned-refs:/repo/.git')).toBe(false)
+  })
+
+  it('handles corrupted or throwing localStorage gracefully', () => {
+    const store = new Map<string, string>([['opengit.pinned-refs:/repo/.git', '{not-json']])
+    vi.stubGlobal('localStorage', {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: () => {
+        throw new Error('quota exceeded')
+      },
+      removeItem: () => {
+        throw new Error('denied')
+      },
+    })
+
+    expect(readPinnedRefs('/repo/.git')).toBeNull()
+    expect(loadPinnedRefs('/repo/.git')).toEqual([])
+    expect(() => savePinnedRefs('/repo/.git', ['refs/heads/main'])).not.toThrow()
+    expect(() => savePinnedRefs('/repo/.git', [])).not.toThrow()
+
+    store.set('opengit.pinned-refs:/repo/.git', JSON.stringify({ ref: 'refs/heads/main' }))
+    expect(readPinnedRefs('/repo/.git')).toEqual([])
+    expect(loadPinnedRefs('/repo/.git')).toEqual([])
   })
 })

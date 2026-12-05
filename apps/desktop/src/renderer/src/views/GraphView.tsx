@@ -133,8 +133,8 @@ export function GraphView() {
     if (!visibility.auto) return null
     const activeBranch = activeBranchForAuto(status?.head ?? null, rebasing)
     const baseRef = branchBase && branchBase.branch === activeBranch ? branchBase.ref : null
-    return resolveAutoRefs({ head: status?.head ?? null, rebasing, branches, refs, baseRef })
-  }, [visibility.auto, status, rebasing, branches, refs, branchBase])
+    return resolveAutoRefs({ head: status?.head ?? null, rebasing, branches, refs, baseRef, pinnedRefs })
+  }, [visibility.auto, status, rebasing, branches, refs, branchBase, pinnedRefs])
 
   const refsBySha = useMemo(() => {
     const map = new Map<Sha, RefBadge[]>()
@@ -320,7 +320,7 @@ export function GraphView() {
           data-tip={
             visibility.auto
               ? `Auto: ${autoRefs?.labels.join(', ') || 'HEAD'} · Click to show all branches`
-              : 'Auto mode · Focus graph on current branch, upstream, and base branch'
+              : 'Auto mode · Focus graph on current branch, upstream, base, and pinned branches'
           }
           onClick={() => toggleAutoMode(store)}
         >

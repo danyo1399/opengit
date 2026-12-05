@@ -211,9 +211,9 @@ describe('resolveAutoRefs', () => {
         baseRef: 'refs/remotes/origin/main',
       }),
     ).toEqual({
-      revisions: ['refs/heads/feature', 'refs/remotes/origin/feature', 'refs/remotes/origin/main'],
-      refNames: ['refs/heads/feature', 'refs/remotes/origin/feature', 'refs/remotes/origin/main'],
-      labels: ['feature', 'origin/feature', 'origin/main'],
+      revisions: ['refs/heads/feature', 'refs/remotes/origin/feature', 'refs/heads/main', 'refs/remotes/origin/main'],
+      refNames: ['refs/heads/feature', 'refs/remotes/origin/feature', 'refs/heads/main', 'refs/remotes/origin/main'],
+      labels: ['feature', 'origin/feature', 'main', 'origin/main'],
     })
   })
 
@@ -246,9 +246,9 @@ describe('resolveAutoRefs', () => {
         baseRef: 'refs/remotes/origin/main',
       }),
     ).toEqual({
-      revisions: ['refs/heads/feature', 'refs/remotes/origin/main'],
-      refNames: ['refs/heads/feature', 'refs/remotes/origin/main'],
-      labels: ['feature', 'origin/main'],
+      revisions: ['refs/heads/feature', 'refs/heads/main', 'refs/remotes/origin/main'],
+      refNames: ['refs/heads/feature', 'refs/heads/main', 'refs/remotes/origin/main'],
+      labels: ['feature', 'main', 'origin/main'],
     })
     expect(
       resolveAutoRefs({
@@ -290,9 +290,9 @@ describe('resolveAutoRefs', () => {
         baseRef: 'refs/remotes/origin/main',
       }),
     ).toEqual({
-      revisions: ['HEAD', 'refs/heads/feature', 'refs/remotes/origin/feature', 'refs/remotes/origin/main'],
-      refNames: ['refs/heads/feature', 'refs/remotes/origin/feature', 'refs/remotes/origin/main'],
-      labels: ['feature', 'origin/feature', 'origin/main'],
+      revisions: ['HEAD', 'refs/heads/feature', 'refs/remotes/origin/feature', 'refs/heads/main', 'refs/remotes/origin/main'],
+      refNames: ['refs/heads/feature', 'refs/remotes/origin/feature', 'refs/heads/main', 'refs/remotes/origin/main'],
+      labels: ['feature', 'origin/feature', 'main', 'origin/main'],
     })
 
     expect(
@@ -306,6 +306,136 @@ describe('resolveAutoRefs', () => {
       revisions: ['HEAD'],
       refNames: [],
       labels: ['main'],
+    })
+  })
+
+  it('includes matching local or remote counterparts for baseRef without false matches', () => {
+    // Remote baseRef when matching local branch does not exist -> only remote baseRef.
+    expect(
+      resolveAutoRefs({
+        head: { type: 'branch', name: 'feature', sha: sha('1') },
+        branches: [branch({ name: 'feature', isCurrent: true })],
+        refs: [ref('refs/heads/feature'), ref('refs/remotes/origin/main')],
+        baseRef: 'refs/remotes/origin/main',
+      }),
+    ).toEqual({
+      revisions: ['refs/heads/feature', 'refs/remotes/origin/main'],
+      refNames: ['refs/heads/feature', 'refs/remotes/origin/main'],
+      labels: ['feature', 'origin/main'],
+    })
+
+    // Remote baseRef with slash in branch name -> matches local release/1.0.
+    expect(
+      resolveAutoRefs({
+        head: { type: 'branch', name: 'feature', sha: sha('1') },
+        branches: [
+          branch({ name: 'feature', isCurrent: true }),
+          branch({ name: 'release/1.0' }),
+          branch({ name: 'origin/release/1.0', isRemote: true, remote: 'origin', shortName: 'release/1.0' }),
+        ],
+        refs: [
+          ref('refs/heads/feature'),
+          ref('refs/heads/release/1.0'),
+          { name: 'refs/remotes/origin/release/1.0', shortName: 'origin/release/1.0', type: 'remote', sha: sha('1'), remote: 'origin', remoteBranch: 'release/1.0' },
+        ],
+        baseRef: 'refs/remotes/origin/release/1.0',
+      }),
+    ).toEqual({
+      revisions: ['refs/heads/feature', 'refs/heads/release/1.0', 'refs/remotes/origin/release/1.0'],
+      refNames: ['refs/heads/feature', 'refs/heads/release/1.0', 'refs/remotes/origin/release/1.0'],
+      labels: ['feature', 'release/1.0', 'origin/release/1.0'],
+    })
+
+    // Local baseRef tracking origin/main -> includes both when not gone, skips gone upstream.
+    expect(
+      resolveAutoRefs({
+        head: { type: 'branch', name: 'feature', sha: sha('1') },
+        branches: [
+          branch({ name: 'feature', isCurrent: true }),
+          branch({ name: 'main', upstream: 'origin/main', upstreamRemote: 'origin', upstreamBranch: 'main' }),
+        ],
+        refs,
+        baseRef: 'refs/heads/main',
+      }),
+    ).toEqual({
+      revisions: ['refs/heads/feature', 'refs/heads/main', 'refs/remotes/origin/main'],
+      refNames: ['refs/heads/feature', 'refs/heads/main', 'refs/remotes/origin/main'],
+      labels: ['feature', 'main', 'origin/main'],
+    })
+
+    expect(
+      resolveAutoRefs({
+        head: { type: 'branch', name: 'feature', sha: sha('1') },
+        branches: [
+          branch({ name: 'feature', isCurrent: true }),
+          branch({ name: 'main', upstream: 'origin/main', upstreamRemote: 'origin', upstreamBranch: 'main', gone: true }),
+        ],
+        refs,
+        baseRef: 'refs/heads/main',
+      }),
+    ).toEqual({
+      revisions: ['refs/heads/feature', 'refs/heads/main'],
+      refNames: ['refs/heads/feature', 'refs/heads/main'],
+      labels: ['feature', 'main'],
+    })
+  })
+
+  it('always includes pinned branches and their counterparts without duplicates', () => {
+    const allRefs = [
+      ...refs,
+      ref('refs/heads/develop'),
+      ref('refs/remotes/origin/develop'),
+      ref('refs/remotes/origin/staging'),
+    ]
+    const branches = [
+      branch({ name: 'feature', isCurrent: true, upstream: 'origin/feature', upstreamRemote: 'origin', upstreamBranch: 'feature' }),
+      branch({ name: 'develop', upstream: 'origin/develop', upstreamRemote: 'origin', upstreamBranch: 'develop' }),
+    ]
+
+    // Pinned local branch includes both local and upstream; pinned remote-only branch includes remote; duplicates with active/base are ignored.
+    expect(
+      resolveAutoRefs({
+        head: { type: 'branch', name: 'feature', sha: sha('1') },
+        branches,
+        refs: allRefs,
+        baseRef: 'refs/remotes/origin/main',
+        pinnedRefs: ['refs/heads/develop', 'refs/remotes/origin/staging', 'refs/heads/feature', 'refs/remotes/origin/main'],
+      }),
+    ).toEqual({
+      revisions: [
+        'refs/heads/feature',
+        'refs/remotes/origin/feature',
+        'refs/heads/main',
+        'refs/remotes/origin/main',
+        'refs/heads/develop',
+        'refs/remotes/origin/develop',
+        'refs/remotes/origin/staging',
+      ],
+      refNames: [
+        'refs/heads/feature',
+        'refs/remotes/origin/feature',
+        'refs/heads/main',
+        'refs/remotes/origin/main',
+        'refs/heads/develop',
+        'refs/remotes/origin/develop',
+        'refs/remotes/origin/staging',
+      ],
+      labels: ['feature', 'origin/feature', 'main', 'origin/main', 'develop', 'origin/develop', 'origin/staging'],
+    })
+
+    // Detached HEAD with pinned branches keeps HEAD and shows pinned branches in labels too.
+    expect(
+      resolveAutoRefs({
+        head: { type: 'detached', sha: sha('1') },
+        branches,
+        refs: allRefs,
+        baseRef: null,
+        pinnedRefs: ['refs/heads/develop', 'refs/remotes/origin/staging'],
+      }),
+    ).toEqual({
+      revisions: ['HEAD', 'refs/heads/develop', 'refs/remotes/origin/develop', 'refs/remotes/origin/staging'],
+      refNames: ['refs/heads/develop', 'refs/remotes/origin/develop', 'refs/remotes/origin/staging'],
+      labels: ['HEAD', 'develop', 'origin/develop', 'origin/staging'],
     })
   })
 })
