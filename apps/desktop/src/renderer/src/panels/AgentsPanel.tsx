@@ -39,12 +39,31 @@ import { AgentPluginsPopover } from './AgentPlugins'
 
 type Filter = 'all' | 'sessions' | 'changes' | 'current'
 
+const WORKTREE_FILTER_KEY = 'opengit.worktree-filter'
+
 const FILTERS: readonly (readonly [Filter, string])[] = [
   ['all', 'All worktrees'],
   ['sessions', 'With an agent running'],
   ['changes', 'With changes'],
   ['current', 'This checkout'],
 ]
+
+function loadWorktreeFilter(): Filter {
+  try {
+    const saved = localStorage.getItem(WORKTREE_FILTER_KEY)
+    return FILTERS.some(([value]) => value === saved) ? (saved as Filter) : 'all'
+  } catch {
+    return 'all'
+  }
+}
+
+function saveWorktreeFilter(filter: Filter): void {
+  try {
+    localStorage.setItem(WORKTREE_FILTER_KEY, filter)
+  } catch {
+    // Remembering the filter is a convenience only.
+  }
+}
 
 /** A session in a checkout's folder, with the tab that holds it: this one, or the checkout's own. */
 export interface AgentSession {
@@ -477,7 +496,12 @@ export function AgentsPanel() {
   const [checkouts, setCheckouts] = useState<CheckoutSummary[] | null>(null)
   const [agents, setAgents] = useState<AgentInfo[]>([])
   const [error, setError] = useState('')
-  const [filter, setFilter] = useState<Filter>('all')
+  // The selected filter is kept across worktree switches, tabs and restarts.
+  const [filter, chooseFilter] = useState<Filter>(loadWorktreeFilter)
+  const setFilter = (next: Filter) => {
+    saveWorktreeFilter(next)
+    chooseFilter(next)
+  }
   const [searching, setSearching] = useState(false)
   const [plugins, setPlugins] = useState(false)
   const [query, setQuery] = useState('')

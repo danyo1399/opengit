@@ -1846,3 +1846,73 @@ describe('pinning worktrees in the Agents view', () => {
     expect(await app.page.locator('[data-testid="agents-view"] [role="separator"]').count()).toBe(0)
   })
 })
+
+describe('worktree filter persistence', () => {
+  test('preserves the selected worktree filter when switching worktrees', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+      await f.write('main-dirty.txt', 'uncommitted\n')
+    })
+    const dirtyPath = fixture.path('repo.worktrees/wt-dirty')
+    const cleanPath = fixture.path('repo.worktrees/wt-clean')
+    fixture.git(['worktree', 'add', '-b', 'wt-dirty', dirtyPath])
+    fixture.git(['worktree', 'add', '-b', 'wt-clean', cleanPath])
+    await fs.writeFile(path.join(dirtyPath, 'dirty.txt'), 'uncommitted\n')
+
+    const realMain = await fs.realpath(fixture.dir)
+    const realDirty = await fs.realpath(dirtyPath)
+    const realClean = await fs.realpath(cleanPath)
+
+    app = await launchApp({ openPath: fixture.dir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('graph-row').first().waitFor()
+    await showAgents(page)
+
+    await expect.poll(() => page.getByTestId('agent-card').count()).toBe(3)
+
+    const filterBtn = page.getByTestId('agents-filter')
+    const filterTo = async (name: string) => {
+      await filterBtn.click()
+      await page.getByRole('menuitem', { name }).click()
+    }
+
+    await filterTo('With changes')
+    await expect.poll(() => page.getByTestId('agent-card').count()).toBe(2)
+    expect(await page.getByTestId('agent-card-count').innerText()).toBe('2/3')
+    await cardOf(page, realMain).waitFor()
+    await cardOf(page, realDirty).waitFor()
+    expect(await cardOf(page, realClean).count()).toBe(0)
+    expect(await filterBtn.getAttribute('data-tip')).toBe('With changes')
+    expect(await filterBtn.getAttribute('class')).toContain('og-btn--on')
+
+    // Switching worktrees preserves the "With changes" filter.
+    await cardOf(page, realDirty).click()
+    await expect.poll(() => page.getByTestId('toolbar-worktree').getAttribute('aria-label')).toBe('worktree: wt-dirty')
+    await expect.poll(() => page.getByTestId('agent-card').count()).toBe(2)
+    expect(await filterBtn.getAttribute('data-tip')).toBe('With changes')
+    expect(await filterBtn.getAttribute('class')).toContain('og-btn--on')
+    expect(await page.getByTestId('agent-card-count').innerText()).toBe('2/3')
+    expect(await cardOf(page, realClean).count()).toBe(0)
+
+    // Switching back to main preserves the "This checkout" filter and updates the visible checkout to main.
+    await filterTo('This checkout')
+    await expect.poll(() => page.getByTestId('agent-card').count()).toBe(1)
+    expect(await page.getByTestId('agent-card').getAttribute('data-checkout')).toBe(realDirty)
+
+    await page.getByTestId('toolbar-worktree-close').click()
+    await expect.poll(() => page.getByTestId('toolbar-worktree').count()).toBe(0)
+    await expect.poll(() => page.getByTestId('agent-card').getAttribute('data-checkout')).toBe(realMain)
+    expect(await page.getByTestId('agent-card').count()).toBe(1)
+    expect(await filterBtn.getAttribute('data-tip')).toBe('This checkout')
+    expect(await filterBtn.getAttribute('class')).toContain('og-btn--on')
+
+    // Switching left panel to List and back to Agents also preserves the filter.
+    await page.getByRole('radio', { name: 'List' }).click()
+    await showAgents(page)
+    await expect.poll(() => page.getByTestId('agent-card').count()).toBe(1)
+    expect(await page.getByTestId('agent-card').getAttribute('data-checkout')).toBe(realMain)
+    expect(await filterBtn.getAttribute('data-tip')).toBe('This checkout')
+  })
+})
