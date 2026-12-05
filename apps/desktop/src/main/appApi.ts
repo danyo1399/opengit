@@ -20,6 +20,7 @@ import { activityLog, clearActivity } from './activity'
 import type { ActivityEntry, ActivityScope } from '../shared/activity'
 import { listAgents, listEditors, listTerminals, openInEditor, openTerminal } from './tooling'
 import { agentPlugins, installAgentPlugin, uninstallAgentPlugin } from './agentPlugins'
+import { trustAgentWorkspace } from './agentTrust'
 import { showSystemNotification } from './notifications'
 
 const MAX_RECENT_REPOS = 30
@@ -200,6 +201,7 @@ export function createAppApi(context: AppApiContext): AppApi {
     agentPlugins: () => agentPlugins(),
     installAgentPlugin: (id) => installAgentPlugin(id),
     uninstallAgentPlugin: (id) => uninstallAgentPlugin(id),
+    trustAgentWorkspace: (agentId, cwd) => trustAgentWorkspace(agentId, cwd),
 
     getSettings: () => loadSettings(),
 

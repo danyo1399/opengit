@@ -7,6 +7,7 @@ import {
   AGENTS,
   agentCommand,
   agentResumeCommand,
+  agentTrustArgs,
   cleanSessionTitle,
   customAgentCommand,
   externalAttachmentDirs,
@@ -627,5 +628,77 @@ describe('per-agent allowAllTools configuration', () => {
     })
     const mergedCustom = mergeSettings(DEFAULT_SETTINGS, { customTerminal: { command: 'kitty' } })
     expect(mergedCustom.customTerminal).toEqual({ command: 'kitty', args: '', commandArgs: '' })
+  })
+})
+
+describe('agentTrustArgs and CLI trust overrides', () => {
+  const byId = new Map(AGENTS.map((agent) => [agent.id, agent]))
+
+  // Matches the stub executable format `#<count>:<arg1>:<arg2>:...`, which joins 3 fields at a time.
+  const shellOutput = (args: string[]): string => {
+    const items = [String(args.length), ...args]
+    let out = ''
+    for (let i = 0; i < items.length; i += 3) {
+      out += `#${items[i] ?? ''}:${items[i + 1] ?? ''}:${items[i + 2] ?? ''}:`
+    }
+    return out
+  }
+
+  it('deduplicates and trims paths, and emits inline trust overrides only for antigravity and codex on POSIX', () => {
+    const dir = `/tmp/work tree/it's-branch`
+    expect(agentTrustArgs('antigravity', [' ', dir, dir])).toEqual([
+      '--settings',
+      shellQuote(JSON.stringify({ trustedWorkspaces: [dir] })),
+    ])
+    expect(agentTrustArgs('codex', [' ', dir, dir])).toEqual([
+      '-c',
+      shellQuote(`projects.${JSON.stringify(dir)}.trust_level="trusted"`),
+    ])
+
+    for (const id of ['claude', 'cursor', 'pi', 'opencode', 'copilot']) {
+      expect(agentTrustArgs(id, [dir]), id).toEqual([])
+    }
+    expect(agentTrustArgs('antigravity', [])).toEqual([])
+    expect(agentTrustArgs('codex', ['  ', ''])).toEqual([])
+  })
+
+  it('returns no CLI trust args on win32 for any agent', () => {
+    for (const agent of AGENTS) {
+      expect(agentTrustArgs(agent.id, ['C:\\repo.worktrees\\feat'], 'win32'), agent.id).toEqual([])
+    }
+  })
+
+  it('places trust args before allowAllTools and prompt/resume args and survives POSIX shell quoting', () => {
+    const dir = `/tmp/work trees/it's "ready"`
+    const agy = byId.get('antigravity')!
+    const agySettings = JSON.stringify({ trustedWorkspaces: [dir] })
+    const agyStart = agentCommand(agy, 'Fix bug', [], { allowAllTools: true, trustPaths: [dir] })
+    expect(shell(agyStart)).toBe(
+      shellOutput(['--settings', agySettings, '--dangerously-skip-permissions', '--prompt-interactive', 'Fix bug']),
+    )
+
+    expect(shell(agentCommand(agy, '', [], { allowAllTools: true, trustPaths: [dir] }))).toBe(
+      shellOutput(['--settings', agySettings, '--dangerously-skip-permissions']),
+    )
+
+    expect(shell(agentResumeCommand(agy, 'conv-1', [], { allowAllTools: true, trustPaths: [dir] }))).toBe(
+      shellOutput(['--settings', agySettings, '--dangerously-skip-permissions', '--conversation', 'conv-1']),
+    )
+
+    const codex = byId.get('codex')!
+    const codexOverride = `projects.${JSON.stringify(dir)}.trust_level="trusted"`
+    expect(shell(agentCommand(codex, 'Fix bug', [], { allowAllTools: true, trustPaths: [dir] }))).toBe(
+      shellOutput(['-c', codexOverride, '--dangerously-bypass-approvals-and-sandbox', 'Fix bug']),
+    )
+
+    expect(shell(agentResumeCommand(codex, 'thr-1', [], { allowAllTools: true, trustPaths: [dir] }))).toBe(
+      shellOutput(['-c', codexOverride, '--dangerously-bypass-approvals-and-sandbox', 'resume', 'thr-1']),
+    )
+
+    for (const id of ['claude', 'cursor', 'pi', 'opencode', 'copilot']) {
+      const agent = byId.get(id)!
+      expect(agentCommand(agent, 'Fix bug', [], { trustPaths: [dir] }), id).toBe(agentCommand(agent, 'Fix bug'))
+      expect(agentResumeCommand(agent, 'sess-1', [], { trustPaths: [dir] }), id).toBe(agentResumeCommand(agent, 'sess-1'))
+    }
   })
 })
