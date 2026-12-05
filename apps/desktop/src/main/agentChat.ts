@@ -860,29 +860,46 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
     },
     flush: () => writeQueue,
     shutdown: () => {
+      if (closed) return
       closed = true
+      const writeSnapshots = (snapshots: readonly [string, string][]): void => {
+        for (const [target, content] of snapshots) {
+          mkdirSync(path.dirname(target), { recursive: true })
+          writeFileSync(target, content, 'utf8')
+        }
+      }
       const paths = storagePaths()
+      const finalSnapshots: [string, string][] = []
       if (paths) {
-        try {
-          if (indexDirty || records.size > 0) {
-            mkdirSync(paths.root, { recursive: true })
-            for (const session of resolvedLive.values()) {
-              if (session.committed) syncRecord(session)
-            }
-            writeFileSync(paths.indexFile, `${JSON.stringify([...records.values()], null, 2)}\n`, 'utf8')
+        if (indexDirty || records.size > 0) {
+          for (const session of resolvedLive.values()) {
+            if (session.committed) syncRecord(session)
           }
-          if (dirtyTranscripts.size > 0 || resolvedLive.size > 0) {
-            mkdirSync(paths.transcriptsDir, { recursive: true })
-            for (const session of resolvedLive.values()) {
-              if (!session.committed) continue
-              if (dirtyTranscripts.has(session.id) || session.transcript.busy) {
-                const sanitized = sanitizePersistedTranscript(session.transcript)
-                writeFileSync(path.join(paths.transcriptsDir, `${session.id}.json`), JSON.stringify(sanitized), 'utf8')
-              }
+          finalSnapshots.push([paths.indexFile, `${JSON.stringify([...records.values()], null, 2)}\n`])
+        }
+        if (dirtyTranscripts.size > 0 || resolvedLive.size > 0) {
+          for (const session of resolvedLive.values()) {
+            if (!session.committed) continue
+            if (dirtyTranscripts.has(session.id) || session.transcript.busy) {
+              const sanitized = sanitizePersistedTranscript(session.transcript)
+              finalSnapshots.push([path.join(paths.transcriptsDir, `${session.id}.json`), JSON.stringify(sanitized)])
             }
           }
-        } catch (error) {
-          log.warn('failed to flush chat sessions on shutdown', { error })
+        }
+        if (finalSnapshots.length > 0) {
+          try {
+            writeSnapshots(finalSnapshots)
+          } catch (error) {
+            log.warn('failed to flush chat sessions on shutdown', { error })
+          }
+          writeQueue = writeQueue
+            .catch(() => undefined)
+            .then(() => {
+              writeSnapshots(finalSnapshots)
+            })
+            .catch((error: unknown) => {
+              log.warn('failed to finalize chat sessions on shutdown', { error })
+            })
         }
       }
       for (const session of [...resolvedLive.values()]) disposeSession(session)
