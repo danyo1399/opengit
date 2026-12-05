@@ -364,7 +364,7 @@ function App() {
   useAppEvent('agent:status', ({ id, status, agent, sessionId, prompt }) => {
     for (const store of terminalsOf(id)) agentStatusHeard(store, id, status, agent, sessionId, prompt)
   })
-  useAppEvent('chat:event', ({ cwd, event }) => notifyAgentChatEvent(cwd, event))
+  useAppEvent('chat:event', ({ cwd, sessionId, event }) => notifyAgentChatEvent(cwd, sessionId, event))
   useAppEvent('notification:clicked', ({ id }) => void navigateToNotificationById(id))
   useAppEvent('github:hosts', ({ hosts }) => useApp.getState().noteGitHubHosts(hosts.map((item) => item.host)))
   useAppEvent('settings:changed', (settings) => useApp.getState().receiveSettings(settings))

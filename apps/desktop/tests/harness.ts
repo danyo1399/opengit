@@ -425,6 +425,27 @@ export async function standInAgentModel(options: StandInAgentModelOptions = {}):
     request.on('data', (chunk) => (body += chunk))
     request.on('end', () => {
       const parsed = JSON.parse(body || '{}') as { messages?: { role: string; content?: unknown }[] }
+      const systemContent = parsed.messages?.[0]?.role === 'system' && typeof parsed.messages[0].content === 'string' ? parsed.messages[0].content : ''
+      if (systemContent.includes('You name coding agent sessions')) {
+        const userText = typeof parsed.messages?.[1]?.content === 'string' ? parsed.messages[1].content : ''
+        const promptPart = userText.split('Prompt:\n')[1]?.split('\n\n')[0]?.trim() ?? ''
+        const words = promptPart
+          .replace(/[^a-zA-Z0-9\s]/g, ' ')
+          .trim()
+          .split(/\s+/)
+          .filter(Boolean)
+          .slice(0, 3)
+          .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+        const sessionName = words.length > 0 ? words.join(' ') : 'Agent Task'
+        response.writeHead(200, { 'content-type': 'text/event-stream' })
+        response.end(
+          stream([
+            { choices: [{ index: 0, delta: { role: 'assistant', content: JSON.stringify({ sessionName }) }, finish_reason: null }] },
+            { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] },
+          ]),
+        )
+        return
+      }
       requests.push(parsed)
       const toolResult = parsed.messages?.find((message) => message.role === 'tool')
       response.writeHead(200, { 'content-type': 'text/event-stream' })

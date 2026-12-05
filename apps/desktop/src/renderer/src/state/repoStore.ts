@@ -163,6 +163,10 @@ export interface RepoState {
   panelOpen: boolean
   /** Whether the agent chat panel is open on the right. */
   chatOpen: boolean
+  /** Currently open agent chat session id, or null for the sessions list / new chat draft. */
+  activeChatSessionId: string | null
+  /** Saved git context items and delivered keys per chat session id (or `'__draft__'`). */
+  chatContextBySession: Record<string, { items: AgentGitContext[]; sentKeys: string[] }>
   /** Git commits, branches, and worktrees explicitly attached by the user as context for the agent chat. */
   chatContext: AgentGitContext[]
   /** Keys of pinned git context items already delivered to the current agent chat session. */
@@ -193,6 +197,14 @@ export interface RepoState {
   closePanel: () => void
   /** Open, close, or toggle the agent chat panel. */
   toggleChat: (open?: boolean) => void
+  /** Switch the active agent chat session (saving and restoring per-session pinned git context). */
+  setActiveChatSession: (sessionId: string | null) => void
+  /** Open the agent chat panel on a specific session id. */
+  openChatSession: (sessionId: string) => void
+  /** Move draft pinned git context onto a newly created session id and activate it. */
+  promoteDraftChatContext: (sessionId: string) => void
+  /** Drop stored pinned git context for a deleted session id. */
+  dropChatSessionContext: (sessionId: string) => void
   /** Attach one or more git context items to the agent chat and open the chat panel. */
   addChatContext: (items: AgentGitContext | readonly AgentGitContext[]) => void
   /** Remove one pinned git context item from the agent chat by key. */
@@ -318,6 +330,8 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
     view: null,
     panelOpen: false,
     chatOpen: false,
+    activeChatSessionId: null,
+    chatContextBySession: {},
     chatContext: [],
     sentChatContextKeys: [],
     chatFocusRequests: 0,
@@ -443,6 +457,67 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
 
     toggleChat: (open) => set((state) => ({ chatOpen: open ?? !state.chatOpen })),
 
+    setActiveChatSession: (sessionId) =>
+      set((state) => {
+        if (state.activeChatSessionId === sessionId) return state
+        const prevKey = state.activeChatSessionId ?? '__draft__'
+        const nextKey = sessionId ?? '__draft__'
+        const nextMap = {
+          ...state.chatContextBySession,
+          [prevKey]: { items: state.chatContext, sentKeys: state.sentChatContextKeys },
+        }
+        const restored = nextMap[nextKey] ?? { items: [], sentKeys: [] }
+        return {
+          activeChatSessionId: sessionId,
+          chatContextBySession: nextMap,
+          chatContext: restored.items,
+          sentChatContextKeys: restored.sentKeys,
+        }
+      }),
+
+    openChatSession: (sessionId) =>
+      set((state) => {
+        if (state.activeChatSessionId === sessionId) return state.chatOpen ? state : { chatOpen: true }
+        const prevKey = state.activeChatSessionId ?? '__draft__'
+        const nextMap = {
+          ...state.chatContextBySession,
+          [prevKey]: { items: state.chatContext, sentKeys: state.sentChatContextKeys },
+        }
+        const restored = nextMap[sessionId] ?? { items: [], sentKeys: [] }
+        return {
+          chatOpen: true,
+          activeChatSessionId: sessionId,
+          chatContextBySession: nextMap,
+          chatContext: restored.items,
+          sentChatContextKeys: restored.sentKeys,
+        }
+      }),
+
+    promoteDraftChatContext: (sessionId) =>
+      set((state) => {
+        const { __draft__: _ignored, ...rest } = state.chatContextBySession
+        return {
+          activeChatSessionId: sessionId,
+          chatContextBySession: {
+            ...rest,
+            [sessionId]: { items: state.chatContext, sentKeys: state.sentChatContextKeys },
+          },
+        }
+      }),
+
+    dropChatSessionContext: (sessionId) =>
+      set((state) => {
+        const { [sessionId]: _removed, ...rest } = state.chatContextBySession
+        if (state.activeChatSessionId !== sessionId) return { chatContextBySession: rest }
+        const draft = rest.__draft__ ?? { items: [], sentKeys: [] }
+        return {
+          activeChatSessionId: null,
+          chatContextBySession: rest,
+          chatContext: draft.items,
+          sentChatContextKeys: draft.sentKeys,
+        }
+      }),
+
     addChatContext: (incoming) =>
       set((state) => {
         const list = Array.isArray(incoming) ? incoming : [incoming]
@@ -455,23 +530,59 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
           seen.add(key)
           next.push(item)
         }
-        return { chatOpen: true, chatContext: next, chatFocusRequests: state.chatFocusRequests + 1 }
+        const activeKey = state.activeChatSessionId ?? '__draft__'
+        return {
+          chatOpen: true,
+          chatContext: next,
+          chatContextBySession: {
+            ...state.chatContextBySession,
+            [activeKey]: { items: next, sentKeys: state.sentChatContextKeys },
+          },
+          chatFocusRequests: state.chatFocusRequests + 1,
+        }
       }),
 
     removeChatContext: (key) =>
-      set((state) => ({
-        chatContext: state.chatContext.filter((item) => gitContextKey(item) !== key),
-        sentChatContextKeys: state.sentChatContextKeys.filter((sentKey) => sentKey !== key),
-      })),
+      set((state) => {
+        const nextItems = state.chatContext.filter((item) => gitContextKey(item) !== key)
+        const nextSent = state.sentChatContextKeys.filter((sentKey) => sentKey !== key)
+        const activeKey = state.activeChatSessionId ?? '__draft__'
+        return {
+          chatContext: nextItems,
+          sentChatContextKeys: nextSent,
+          chatContextBySession: {
+            ...state.chatContextBySession,
+            [activeKey]: { items: nextItems, sentKeys: nextSent },
+          },
+        }
+      }),
 
-    clearChatContext: () => set({ chatContext: [], sentChatContextKeys: [] }),
+    clearChatContext: () =>
+      set((state) => {
+        const activeKey = state.activeChatSessionId ?? '__draft__'
+        return {
+          chatContext: [],
+          sentChatContextKeys: [],
+          chatContextBySession: {
+            ...state.chatContextBySession,
+            [activeKey]: { items: [], sentKeys: [] },
+          },
+        }
+      }),
 
     setChatContext: (items) =>
       set((state) => {
         const valid = new Set(items.map(gitContextKey))
+        const nextItems = [...items]
+        const nextSent = state.sentChatContextKeys.filter((key) => valid.has(key))
+        const activeKey = state.activeChatSessionId ?? '__draft__'
         return {
-          chatContext: [...items],
-          sentChatContextKeys: state.sentChatContextKeys.filter((key) => valid.has(key)),
+          chatContext: nextItems,
+          sentChatContextKeys: nextSent,
+          chatContextBySession: {
+            ...state.chatContextBySession,
+            [activeKey]: { items: nextItems, sentKeys: nextSent },
+          },
         }
       }),
 
@@ -485,10 +596,29 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
           seen.add(key)
           next.push(key)
         }
-        return next.length === state.sentChatContextKeys.length ? state : { sentChatContextKeys: next }
+        if (next.length === state.sentChatContextKeys.length) return state
+        const activeKey = state.activeChatSessionId ?? '__draft__'
+        return {
+          sentChatContextKeys: next,
+          chatContextBySession: {
+            ...state.chatContextBySession,
+            [activeKey]: { items: state.chatContext, sentKeys: next },
+          },
+        }
       }),
 
-    setSentChatContextKeys: (keys) => set({ sentChatContextKeys: [...new Set(keys)] }),
+    setSentChatContextKeys: (keys) =>
+      set((state) => {
+        const nextSent = [...new Set(keys)]
+        const activeKey = state.activeChatSessionId ?? '__draft__'
+        return {
+          sentChatContextKeys: nextSent,
+          chatContextBySession: {
+            ...state.chatContextBySession,
+            [activeKey]: { items: state.chatContext, sentKeys: nextSent },
+          },
+        }
+      }),
 
     showCommit: (sha) => {
       const state = get()

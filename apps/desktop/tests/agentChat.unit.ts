@@ -1,23 +1,35 @@
-import { describe, expect, it } from 'vitest'
+import { promises as fs, writeFileSync } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import { createAgentChatApi } from '../src/main/agentChat'
+import type { AgentChatSessionHandle, AiBackend, CreateChatSessionOptions } from '../src/main/aiBackend'
 import {
   applyAgentChatEvent,
   EMPTY_TRANSCRIPT,
   fileBlock,
+  filterChatSessions,
   formatElapsed,
+  formatSessionDateBucket,
+  formatSessionRelativeTime,
   gitContextBlock,
   gitContextDetail,
   gitContextKey,
   gitContextLabel,
+  hasPendingApproval,
   isGitContextAttachment,
   looksBinary,
   needsApproval,
   requiresApproval,
+  sanitizePersistedTranscript,
   toolOutput,
   toolSummary,
   validAgentAccess,
   visibleTranscriptItems,
   type AgentChatEvent,
   type AgentGitContext,
+  type AgentModelInfo,
+  type AgentSessionSummary,
   type AgentTranscript,
 } from '../src/shared/agentChat'
 import { DEFAULT_SETTINGS, isAiConfigured, isChatModelDisabled, isProviderUsable, mergeSettings, normalizeAiSettings, slugifyProviderId } from '../src/shared/settings'
@@ -414,3 +426,326 @@ describe('AI settings normalization and migration', () => {
     expect('chatDisabledModels' in clearedUndefined.ai).toBe(false)
   })
 })
+
+describe('multi-session helpers', () => {
+  it('detects pending approvals on tool items and standalone approvals', () => {
+    expect(hasPendingApproval(EMPTY_TRANSCRIPT)).toBe(false)
+    expect(
+      hasPendingApproval({
+        busy: true,
+        items: [{ kind: 'tool', id: 't1', name: 'bash', summary: 'ls', status: 'running', output: '', approval: { requestId: 'r1', answer: 'pending' } }],
+      }),
+    ).toBe(true)
+    expect(
+      hasPendingApproval({
+        busy: true,
+        items: [{ kind: 'approval', requestId: 'r2', tool: 'write', summary: 'a.txt', answer: 'pending' }],
+      }),
+    ).toBe(true)
+    expect(
+      hasPendingApproval({
+        busy: false,
+        items: [{ kind: 'approval', requestId: 'r2', tool: 'write', summary: 'a.txt', answer: 'allowed' }],
+      }),
+    ).toBe(false)
+  })
+
+  it('sanitizes persisted transcripts so interrupted streaming or running items recover cleanly', () => {
+    const dirty: AgentTranscript = {
+      busy: true,
+      activityStartedAt: 1000,
+      items: [
+        { kind: 'user', text: 'run check' },
+        {
+          kind: 'assistant',
+          text: 'Checking...',
+          thinking: 'reasoning',
+          streaming: true,
+          thinkingActive: true,
+          thinkingStartedAt: 1100,
+          preparingTool: true,
+        },
+        {
+          kind: 'tool',
+          id: 't1',
+          name: 'bash',
+          summary: 'pnpm test',
+          status: 'running',
+          output: '',
+          startedAt: 1200,
+          approval: { requestId: 'r1', answer: 'pending' },
+        },
+        { kind: 'approval', requestId: 'r2', tool: 'write', summary: 'b.txt', answer: 'pending' },
+      ],
+    }
+    const clean = sanitizePersistedTranscript(dirty)
+    expect(clean.busy).toBe(false)
+    expect(clean.activityStartedAt).toBeUndefined()
+    expect(clean.items[1]).toEqual({
+      kind: 'assistant',
+      text: 'Checking...',
+      thinking: 'reasoning',
+      streaming: false,
+    })
+    expect(clean.items[2]).toEqual({
+      kind: 'tool',
+      id: 't1',
+      name: 'bash',
+      summary: 'pnpm test',
+      status: 'error',
+      output: 'Interrupted.',
+      approval: { requestId: 'r1', answer: 'denied' },
+    })
+    expect(clean.items[3]).toEqual({
+      kind: 'approval',
+      requestId: 'r2',
+      tool: 'write',
+      summary: 'b.txt',
+      answer: 'denied',
+    })
+  })
+
+  it('formats relative session timestamps and date buckets', () => {
+    const now = new Date(2026, 11, 5, 13, 0, 0).getTime()
+    expect(formatSessionRelativeTime(now - 10_000, now)).toBe('now')
+    expect(formatSessionRelativeTime(now - 60_000, now)).toBe('1 min ago')
+    expect(formatSessionRelativeTime(now - 120_000, now)).toBe('2 mins ago')
+    expect(formatSessionRelativeTime(now - 3_600_000, now)).toBe('1 hr ago')
+    expect(formatSessionRelativeTime(now - 3 * 3_600_000, now)).toBe('3 hrs ago')
+    expect(formatSessionRelativeTime(now - 24 * 3_600_000, now)).toBe('Yesterday')
+    expect(formatSessionRelativeTime(now - 4 * 24 * 3_600_000, now)).toBe('4 days ago')
+
+    expect(formatSessionDateBucket(now - 1_000, now)).toBe('Today')
+    expect(formatSessionDateBucket(new Date(2026, 11, 4, 22, 0, 0).getTime(), now)).toBe('Yesterday')
+    expect(formatSessionDateBucket(new Date(2026, 10, 20, 10, 0, 0).getTime(), now)).toContain('20')
+  })
+
+  it('filters sessions by archive state and query against title or model name', () => {
+    const modelA: AgentModelInfo = { provider: 'openai', id: 'gpt-5', name: 'GPT-5', images: true }
+    const modelB: AgentModelInfo = { provider: 'anthropic', id: 'claude', name: 'Claude Sonnet', images: true }
+    const sessions: AgentSessionSummary[] = [
+      { id: '1', cwd: '/r', title: 'Joke Time', titleManual: false, createdAt: 1, updatedAt: 2, archived: false, unread: false, busy: false, waitingApproval: false, model: modelA, messageCount: 1 },
+      { id: '2', cwd: '/r', title: 'Time Inquiry', titleManual: false, createdAt: 1, updatedAt: 3, archived: true, unread: false, busy: false, waitingApproval: false, model: modelB, messageCount: 1 },
+    ]
+    expect(filterChatSessions(sessions, { filter: 'active' }).map((s) => s.id)).toEqual(['1'])
+    expect(filterChatSessions(sessions, { filter: 'archived' }).map((s) => s.id)).toEqual(['2'])
+    expect(filterChatSessions(sessions, { filter: 'all' }).map((s) => s.id)).toEqual(['1', '2'])
+    expect(filterChatSessions(sessions, { filter: 'all', query: 'sonnet' }).map((s) => s.id)).toEqual(['2'])
+    expect(filterChatSessions(sessions, { filter: 'all', query: 'joke' }).map((s) => s.id)).toEqual(['1'])
+  })
+})
+
+describe('createAgentChatApi multi-session manager and persistence', () => {
+  const cleanups: (() => Promise<void>)[] = []
+
+  afterEach(async () => {
+    for (const fn of cleanups.splice(0)) await fn()
+  })
+
+  function createMockBackend(opts: {
+    aiTitle?: string
+    onPrompt?: (sessionId: string, message: string, emit: (event: AgentChatEvent) => void, beforeToolCall: CreateChatSessionOptions['beforeToolCall']) => Promise<void>
+  } = {}) {
+    const model: AgentModelInfo = { provider: 'mock', providerName: 'Mock', id: 'm1', name: 'Mock Model', images: true }
+    const createdOptions: CreateChatSessionOptions[] = []
+    let completeCount = 0
+
+    const backend: AiBackend = {
+      listCatalogProviders: async () => [],
+      listAvailableModels: async () => [model],
+      listChatModels: async () => [model],
+      resolveModel: async () => model,
+      complete: async () => {
+        completeCount++
+        return { text: JSON.stringify({ sessionName: opts.aiTitle ?? `AI Title ${completeCount}` }), model }
+      },
+      syncSettings: async () => undefined,
+      shutdown: () => undefined,
+      createChatSession: async (sessionOpts) => {
+        createdOptions.push(sessionOpts)
+        const listeners = new Set<(event: AgentChatEvent) => void>()
+        const emit = (event: AgentChatEvent) => {
+          for (const listener of listeners) listener(event)
+        }
+        const sessionFile = sessionOpts.sessionFile ?? (sessionOpts.sessionDir ? path.join(sessionOpts.sessionDir, `${sessionOpts.sessionId ?? 's'}.jsonl`) : undefined)
+        let streaming = false
+        const handle: AgentChatSessionHandle = {
+          model,
+          get isStreaming() {
+            return streaming
+          },
+          sessionFile,
+          subscribe: (listener) => {
+            listeners.add(listener)
+            return () => listeners.delete(listener)
+          },
+          prepareAttachments: async () => ({ text: '', images: [], shown: [] }),
+          prompt: async (message) => {
+            streaming = true
+            if (sessionFile) {
+              await fs.mkdir(path.dirname(sessionFile), { recursive: true })
+              writeFileSync(sessionFile, JSON.stringify({ type: 'message', message }) + '\n', { flag: 'a' })
+            }
+            try {
+              if (opts.onPrompt) {
+                await opts.onPrompt(sessionOpts.sessionId ?? '', message, emit, sessionOpts.beforeToolCall)
+              } else {
+                emit({ type: 'text', delta: `Reply to: ${message}` })
+                emit({ type: 'message_end' })
+                emit({ type: 'settled', aborted: false })
+              }
+            } finally {
+              streaming = false
+            }
+          },
+          steer: async () => undefined,
+          abort: async () => {
+            streaming = false
+            emit({ type: 'settled', aborted: true })
+          },
+          setModel: async () => model,
+          syncModel: async () => undefined,
+          dispose: () => undefined,
+        }
+        return handle
+      },
+    }
+    return { backend, createdOptions }
+  }
+
+  it('keeps drafts hidden until prompted, runs concurrent sessions, and auto-titles', async () => {
+    const storageDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-chat-store-'))
+    cleanups.push(() => fs.rm(storageDir, { recursive: true, force: true }))
+
+    let releaseFirstTool!: () => void
+    const firstToolGate = new Promise<void>((resolve) => {
+      releaseFirstTool = resolve
+    })
+    const events: Array<{ sessionId: string; event: AgentChatEvent }> = []
+
+    const { backend } = createMockBackend({
+      aiTitle: 'Generated Joke Title',
+      onPrompt: async (_id, message, emit, beforeToolCall) => {
+        if (message.includes('slow')) {
+          emit({ type: 'tool_start', id: 'tool-1', name: 'bash', summary: 'echo slow' })
+          await beforeToolCall({ toolCallId: 'tool-1', toolName: 'bash', input: { command: 'echo slow' } })
+          await firstToolGate
+          emit({ type: 'tool_end', id: 'tool-1', isError: false, output: 'slow' })
+        }
+        emit({ type: 'text', delta: `Done: ${message}` })
+        emit({ type: 'message_end' })
+        emit({ type: 'settled', aborted: false })
+      },
+    })
+
+    const chat = createAgentChatApi({
+      backend,
+      storageDir: () => storageDir,
+      emitEvent: (name, payload) => {
+        if (name === 'chat:event') {
+          const p = payload as { sessionId: string; event: AgentChatEvent }
+          events.push({ sessionId: p.sessionId, event: p.event })
+        }
+      },
+    })
+
+    const cwd = '/tmp/repo-a'
+    // Creating a draft does not show up in list() until the user sends a message.
+    const draft = await chat.api.create(cwd)
+    expect((await chat.api.list(cwd)).sessions).toHaveLength(0)
+
+    // Start slow session A (waits on approval).
+    await chat.api.prompt(cwd, 'run slow check', [], draft.id)
+    const approvalEvent = await viWaitFor(() =>
+      events.find((e) => e.sessionId === draft.id && e.event.type === 'approval')?.event as Extract<AgentChatEvent, { type: 'approval' }> | undefined,
+    )
+    expect((await chat.api.list(cwd)).sessions).toHaveLength(1)
+    expect((await chat.api.list(cwd)).sessions[0].waitingApproval).toBe(true)
+
+    // Meanwhile start and finish session B independently.
+    const second = await chat.api.create(cwd)
+    await chat.api.prompt(cwd, 'tell me a joke', [], second.id)
+    await viWaitFor(() => (events.some((e) => e.sessionId === second.id && e.event.type === 'settled') ? true : undefined))
+    await viWaitFor(async () => {
+      const list = await chat.api.list(cwd)
+      const s2 = list.sessions.find((s) => s.id === second.id)
+      return s2?.title === 'Generated Joke Title' ? s2 : undefined
+    })
+
+    // Approving session A finishes it without affecting session B.
+    await chat.api.answer(approvalEvent.requestId, 'once')
+    releaseFirstTool()
+    await viWaitFor(() => (events.some((e) => e.sessionId === draft.id && e.event.type === 'settled') ? true : undefined))
+
+    const openedA = await chat.api.open(cwd, draft.id)
+    const openedB = await chat.api.open(cwd, second.id)
+    expect(openedA.transcript.items.some((i) => i.kind === 'assistant' && i.text.includes('Done: run slow check'))).toBe(true)
+    expect(openedB.transcript.items.some((i) => i.kind === 'assistant' && i.text.includes('Done: tell me a joke'))).toBe(true)
+    chat.shutdown()
+  })
+
+  it('persists sessions across restarts, supports rename/archive/delete, and preserves manual titles', async () => {
+    const storageDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-chat-persist-'))
+    cleanups.push(() => fs.rm(storageDir, { recursive: true, force: true }))
+    const cwd = '/tmp/repo-persist'
+
+    const { backend: b1 } = createMockBackend({ aiTitle: 'Should Not Overwrite Manual' })
+    const chat1 = createAgentChatApi({ backend: b1, storageDir: () => storageDir, emitEvent: () => undefined })
+
+    const s1 = await chat1.api.create(cwd)
+    await chat1.api.rename(cwd, s1.id, 'My Custom Session')
+    await chat1.api.prompt(cwd, 'first prompt', [], s1.id)
+    await viWaitFor(async () => {
+      const info = await chat1.api.open(cwd, s1.id)
+      return !info.transcript.busy ? info : undefined
+    })
+    // Manual title stays intact after AI naming completes.
+    expect((await chat1.api.open(cwd, s1.id)).title).toBe('My Custom Session')
+
+    await chat1.api.setArchived(cwd, s1.id, true)
+    await chat1.api.setUnread(cwd, s1.id, false)
+    chat1.shutdown()
+
+    // Simulate app restart with a fresh chat manager pointing at the same storageDir.
+    const { backend: b2, createdOptions } = createMockBackend()
+    const chat2 = createAgentChatApi({ backend: b2, storageDir: () => storageDir, emitEvent: () => undefined })
+    const list2 = await chat2.api.list(cwd)
+    expect(list2.sessions).toHaveLength(1)
+    expect(list2.sessions[0]).toMatchObject({
+      id: s1.id,
+      title: 'My Custom Session',
+      titleManual: true,
+      archived: true,
+      unread: false,
+      messageCount: 1,
+    })
+
+    const reopened = await chat2.api.open(cwd, s1.id)
+    expect(reopened.transcript.items.some((i) => i.kind === 'assistant' && i.text.includes('Reply to: first prompt'))).toBe(true)
+    expect(createdOptions[0]?.sessionFile).toContain(`${s1.id}.jsonl`)
+
+    // Backwards-compatible open(cwd) + prompt(cwd, ...) without sessionId works cleanly.
+    const fallbackSession = await chat2.api.reset(cwd)
+    await chat2.api.prompt(cwd, 'no session id prompt')
+    await viWaitFor(async () => {
+      const info = await chat2.api.open(cwd)
+      return info.id === fallbackSession.id && !info.transcript.busy ? info : undefined
+    })
+
+    // Deleting removes the session and its files on disk.
+    await chat2.api.delete(cwd, s1.id)
+    expect((await chat2.api.list(cwd)).sessions.some((s) => s.id === s1.id)).toBe(false)
+    await expect(fs.stat(path.join(storageDir, 'transcripts', `${s1.id}.json`))).rejects.toThrow()
+    chat2.shutdown()
+  })
+})
+
+async function viWaitFor<T>(check: () => Promise<T | undefined> | T | undefined, timeoutMs = 3_000): Promise<T> {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    const val = await check()
+    if (val !== undefined) return val
+    if (Date.now() > deadline) throw new Error('Timed out waiting in unit test')
+    await new Promise((resolve) => setTimeout(resolve, 15))
+  }
+}

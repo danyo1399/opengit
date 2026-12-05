@@ -9,7 +9,7 @@ export type NotificationKind = 'agent-complete' | 'agent-chat-complete'
 
 export type NotificationSource =
   | { kind: 'agent-terminal'; repoPath: string; terminalId: string; cwd: string; agentName: string }
-  | { kind: 'agent-chat'; repoPath: string }
+  | { kind: 'agent-chat'; repoPath: string; sessionId?: string }
 
 export interface AppNotification {
   id: string

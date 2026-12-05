@@ -197,13 +197,135 @@ export function looksBinary(bytes: Uint8Array): boolean {
 /** The image types models take as they are; any other image is made a PNG first. */
 export const MODEL_IMAGE_TYPES: ReadonlySet<string> = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp'])
 
+/** Summary metadata for an agent chat session shown in the sessions list and quick-switcher. */
+export interface AgentSessionSummary {
+  id: string
+  cwd: string
+  title: string
+  titleManual: boolean
+  createdAt: number
+  updatedAt: number
+  archived: boolean
+  unread: boolean
+  busy: boolean
+  waitingApproval: boolean
+  model: AgentModelInfo | null
+  messageCount: number
+}
+
+/** Listed sessions and available models for a checkout. */
+export interface AgentSessionListInfo {
+  cwd: string
+  sessions: AgentSessionSummary[]
+  defaultModel: AgentModelInfo | null
+  models: AgentModelInfo[]
+}
+
 /** A checkout's session as the chat view opens it. */
 export interface AgentSessionInfo {
+  id: string
   cwd: string
+  title: string
+  titleManual: boolean
+  createdAt: number
+  updatedAt: number
+  archived: boolean
+  unread: boolean
   transcript: AgentTranscript
   /** The model in use, or null when no model is configured. */
   model: AgentModelInfo | null
   models: AgentModelInfo[]
+}
+
+/** True when any transcript item is waiting for the user to approve a tool call. */
+export function hasPendingApproval(transcript: AgentTranscript): boolean {
+  return transcript.items.some(
+    (item) => (item.kind === 'approval' && item.answer === 'pending') || (item.kind === 'tool' && item.approval?.answer === 'pending'),
+  )
+}
+
+/** Normalize a transcript loaded from disk after an app restart so nothing remains stuck streaming or running. */
+export function sanitizePersistedTranscript(transcript: AgentTranscript): AgentTranscript {
+  const items = transcript.items.map((item): AgentTranscriptItem => {
+    if (item.kind === 'assistant') {
+      const { thinkingActive: _ta, thinkingStartedAt: _ts, preparingTool: _pt, ...rest } = item
+      return { ...rest, streaming: false }
+    }
+    if (item.kind === 'tool') {
+      const { startedAt: _s, ...rest } = item
+      const approval = item.approval?.answer === 'pending' ? { ...item.approval, answer: 'denied' as const } : item.approval
+      if (item.status === 'running') {
+        return {
+          ...rest,
+          ...(approval ? { approval } : {}),
+          status: 'error',
+          output: item.output || 'Interrupted.',
+        }
+      }
+      return approval ? { ...rest, approval } : rest
+    }
+    if (item.kind === 'approval' && item.answer === 'pending') {
+      return { ...item, answer: 'denied' }
+    }
+    return item
+  })
+  return { items, busy: false }
+}
+
+const SESSION_MINUTE = 60_000
+const SESSION_HOUR = 60 * SESSION_MINUTE
+const SESSION_DAY = 24 * SESSION_HOUR
+
+/** Compact relative timestamp for session rows: "now", "1 min ago", "2 mins ago", "Yesterday", etc. */
+export function formatSessionRelativeTime(timestamp: number, now: number = Date.now()): string {
+  const elapsed = Math.max(0, now - timestamp)
+  if (elapsed < SESSION_MINUTE) return 'now'
+  if (elapsed < SESSION_HOUR) {
+    const mins = Math.max(1, Math.round(elapsed / SESSION_MINUTE))
+    return `${mins} ${mins === 1 ? 'min' : 'mins'} ago`
+  }
+  if (elapsed < SESSION_DAY) {
+    const hrs = Math.max(1, Math.round(elapsed / SESSION_HOUR))
+    return `${hrs} ${hrs === 1 ? 'hr' : 'hrs'} ago`
+  }
+  const days = Math.max(1, Math.round(elapsed / SESSION_DAY))
+  if (days === 1) return 'Yesterday'
+  if (days < 30) return `${days} days ago`
+  if (days < 365) {
+    const mos = Math.max(1, Math.round(days / 30))
+    return `${mos} ${mos === 1 ? 'mo' : 'mos'} ago`
+  }
+  const yrs = Math.max(1, Math.round(days / 365))
+  return `${yrs} ${yrs === 1 ? 'yr' : 'yrs'} ago`
+}
+
+/** Calendar bucket label for the right side of the session quick-switcher: "Today", "Yesterday", or short date. */
+export function formatSessionDateBucket(timestamp: number, now: number = Date.now()): string {
+  const startOfDay = (ms: number) => {
+    const d = new Date(ms)
+    return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime()
+  }
+  const dayDiff = Math.round((startOfDay(now) - startOfDay(timestamp)) / SESSION_DAY)
+  if (dayDiff <= 0) return 'Today'
+  if (dayDiff === 1) return 'Yesterday'
+  return new Date(timestamp).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
+}
+
+export type ChatSessionFilter = 'active' | 'all' | 'archived'
+
+/** Filter session summaries by archive state and optional search query. */
+export function filterChatSessions(
+  sessions: readonly AgentSessionSummary[],
+  options: { query?: string; filter?: ChatSessionFilter } = {},
+): AgentSessionSummary[] {
+  const filter = options.filter ?? 'active'
+  const q = options.query?.trim().toLowerCase() ?? ''
+  return sessions.filter((session) => {
+    if (filter === 'active' && session.archived) return false
+    if (filter === 'archived' && !session.archived) return false
+    if (!q) return true
+    return session.title.toLowerCase().includes(q) || (session.model?.name.toLowerCase().includes(q) ?? false)
+  })
 }
 
 /** How the user answers a tool call that waits: once, for every call of that tool this session, or not. */

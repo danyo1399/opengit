@@ -72,6 +72,8 @@ export async function startApi(): Promise<ApiHandle> {
     backend: aiBackend,
     initialAccess: initialSettings.agents.chatAccess,
     initialSettings: initialSettings.ai,
+    storageDir: () => path.join(activeProfileDataDir(), 'chat-sessions'),
+    emitEvent: broadcast,
   })
   const app = createAppApi({
     repos,

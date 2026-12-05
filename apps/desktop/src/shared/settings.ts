@@ -122,6 +122,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     terminal: '',
     chatAccess: 'ask',
     chatMinimalView: false,
+    chatSessionsSidebar: false,
     configs: {},
   },
 }

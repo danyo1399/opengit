@@ -93,7 +93,14 @@ import type {
 import type { RepoLink } from './links'
 import type { SessionAttachment } from './agents'
 import type { AgentHooks } from './agentStatus'
-import type { AgentApproval, AgentAttachment, AgentModelInfo, AgentSessionInfo } from './agentChat'
+import type {
+  AgentApproval,
+  AgentAttachment,
+  AgentModelInfo,
+  AgentSessionInfo,
+  AgentSessionListInfo,
+  AgentSessionSummary,
+} from './agentChat'
 import type { IssueState, PullRequestState } from './github'
 import type { GitLabQuery } from './gitlab'
 import type { AzureIssueQuery, AzurePullRequestQuery } from './azure'
@@ -601,17 +608,29 @@ export interface TerminalApi {
   }): Promise<StagedSessionFiles>
 }
 
-/** The built-in agent chat, one session per checkout, by the checkout's folder. */
+/** The built-in agent chat, supporting multiple persisted sessions per checkout. */
 export interface AgentChatApi {
-  /** The checkout's session, started if it is not running yet, with its transcript and models. */
-  open(cwd: string): Promise<AgentSessionInfo>
+  /** All committed sessions for `cwd` along with available models. */
+  list(cwd: string): Promise<AgentSessionListInfo>
+  /** Open an existing session (or the active/draft session when `sessionId` is omitted). */
+  open(cwd: string, sessionId?: string): Promise<AgentSessionInfo>
+  /** Create a new draft chat session in `cwd`. */
+  create(cwd: string, model?: AiModelRef | null): Promise<AgentSessionInfo>
   /** Give the agent a task, with any files and images. It returns once the run has started; the run is told by `chat:event`. */
-  prompt(cwd: string, text: string, attachments?: AgentAttachment[]): Promise<void>
+  prompt(cwd: string, text: string, attachments?: AgentAttachment[], sessionId?: string): Promise<void>
   /** Stop what the agent is doing. */
-  abort(cwd: string): Promise<void>
-  /** End the session and start an empty one. */
-  reset(cwd: string): Promise<AgentSessionInfo>
-  setModel(cwd: string, provider: string, id: string): Promise<AgentSessionInfo>
+  abort(cwd: string, sessionId?: string): Promise<void>
+  /** Start a fresh draft session in `cwd` (leaving existing committed sessions intact). */
+  reset(cwd: string, sessionId?: string): Promise<AgentSessionInfo>
+  setModel(cwd: string, provider: string, id: string, sessionId?: string): Promise<AgentSessionInfo>
+  /** Rename a session manually. */
+  rename(cwd: string, sessionId: string, title: string): Promise<AgentSessionSummary>
+  /** Archive or unarchive a session. */
+  setArchived(cwd: string, sessionId: string, archived: boolean): Promise<AgentSessionSummary>
+  /** Mark a session read or unread. */
+  setUnread(cwd: string, sessionId: string, unread: boolean): Promise<AgentSessionSummary>
+  /** Permanently delete a session and its persisted history. */
+  delete(cwd: string, sessionId: string): Promise<void>
   /** Answer a tool call that waits for the user. */
   answer(requestId: string, answer: AgentApproval): Promise<void>
 }

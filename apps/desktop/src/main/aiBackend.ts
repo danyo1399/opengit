@@ -50,6 +50,8 @@ export interface AgentChatSessionHandle {
   readonly model: AgentModelInfo | null
   /** Whether the agent is currently streaming a turn. */
   readonly isStreaming: boolean
+  /** Path to the persisted pi session file, if file-backed persistence is enabled. */
+  readonly sessionFile?: string
   /** Subscribe to normalized chat events emitted during turns. */
   subscribe(listener: (event: AgentChatEvent) => void): () => void
   /** Prepare file/image attachments for a prompt. */
@@ -72,6 +74,12 @@ export interface CreateChatSessionOptions {
   cwd: string
   preferredModel?: AiModelRef | null
   beforeToolCall: AgentToolApprovalHook
+  /** Directory where pi session files are stored when disk persistence is enabled. */
+  sessionDir?: string
+  /** Existing pi session file to resume. */
+  sessionFile?: string
+  /** Optional explicit session id for newly created persisted sessions. */
+  sessionId?: string
 }
 
 /** Black-box AI and agent chat engine. */

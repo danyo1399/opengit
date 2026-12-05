@@ -40,7 +40,7 @@ const DEFAULT_WIDTHS = { left: 260, right: 320, chat: 380 }
 const WIDTH_BOUNDS = {
   left: { min: 180, max: 640 },
   right: { min: 180, max: 640 },
-  chat: { min: 260, max: 800 },
+  chat: { min: 260, max: 1050 },
 } as const
 const MIN_CENTER_WIDTH = 160
 

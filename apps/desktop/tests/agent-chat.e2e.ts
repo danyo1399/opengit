@@ -3,7 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import { createFixture, cleanupFixtures } from './fixture'
-import { configureAi, launchApp, standInAgentModel, type LaunchedApp } from './harness'
+import { configureAi, launchApp, releaseDataFolder, standInAgentModel, type LaunchedApp } from './harness'
 
 let app: LaunchedApp | null = null
 const cleanups: (() => Promise<void>)[] = []
@@ -1057,5 +1057,203 @@ describe('agent chat', () => {
     expect(sent).toContain('<git-context kind=\\"file\\" path=\\"pages/[[...slug]].ts\\"')
     expect(sent).toContain('-export const slug = \\"initial\\"')
     await page.getByTestId('chat-deny').click()
+  })
+
+  test('supports multiple sessions with Sessions home list, quick-switcher popover, rename, archive, delete, and sidebar', async () => {
+    let turn = 0
+    const multiModel = await standInAgentModel({
+      streamText: async (emit) => {
+        turn++
+        if (turn === 1) emit('Why did the developer go broke? Because they used up all their cache.')
+        else if (turn === 2) emit('It is 1:00 PM NZDT.')
+        else emit(`Follow-up reply ${turn}.`)
+      },
+    })
+    cleanups.push(multiModel.close)
+
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+    })
+
+    app = await launchApp({ openPath: fixture.dir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await configureAi(page, multiModel.url, 'stand-in', 'openai', 'stand-in-key')
+    await page.getByTestId('toolbar-chat').click()
+    await expect.poll(() => page.getByTestId('chat-model').inputValue()).toBe('standin/stand-in')
+
+    // 1. Send first session prompt ("Joke time") and wait for reply + AI auto-title.
+    await page.getByTestId('chat-input').fill('Joke time')
+    await page.getByTestId('chat-input').press('Enter')
+    await page.getByText('Why did the developer go broke?').waitFor()
+    await page.getByTestId('chat-stop').waitFor({ state: 'detached' })
+    await expect.poll(() => page.getByTestId('chat-session-switcher').textContent()).toContain('Joke Time')
+
+    // 2. Start a second session via New chat and send "Time inquiry".
+    await page.getByTestId('chat-new').click()
+    await page.getByTestId('chat-sessions-home').waitFor()
+    await page.getByTestId('chat-input').fill('Time inquiry')
+    await page.getByTestId('chat-input').press('Enter')
+    await page.getByText('It is 1:00 PM NZDT.').waitFor()
+    await page.getByTestId('chat-stop').waitFor({ state: 'detached' })
+    await expect.poll(() => page.getByTestId('chat-session-switcher').textContent()).toContain('Time Inquiry')
+    await app.screenshot('agent-chat-active-switcher')
+
+    // 3. Back button returns to the Sessions home list showing both sessions.
+    await page.getByTestId('chat-back-to-sessions').click()
+    const homeList = page.getByTestId('chat-sessions-home')
+    await homeList.waitFor()
+    await expect.poll(() => homeList.getByTestId('chat-session-item').count()).toBe(2)
+    await app.screenshot('agent-chat-sessions-home')
+
+    // Search filters the sessions list.
+    await page.getByTestId('chat-sessions-search-toggle').click()
+    await page.getByTestId('chat-sessions-search').fill('Joke')
+    expect(await homeList.getByTestId('chat-session-item').count()).toBe(1)
+    expect(await homeList.getByTestId('chat-session-item').first().textContent()).toContain('Joke Time')
+    await page.getByTestId('chat-sessions-search').press('Escape')
+    expect(await homeList.getByTestId('chat-session-item').count()).toBe(2)
+
+    // 4. Click "Joke Time" to switch back to its transcript.
+    await homeList.getByTestId('chat-session-item').filter({ hasText: 'Joke Time' }).click()
+    await page.getByText('Why did the developer go broke?').waitFor()
+
+    // 5. Open the clickable title quick-switcher popover and switch via keyboard / click.
+    await page.getByTestId('chat-session-switcher').click()
+    const popover = page.getByTestId('chat-session-popover')
+    await popover.waitFor()
+    expect(await popover.getByTestId('chat-switcher-item').count()).toBe(2)
+    await app.screenshot('agent-chat-switcher-popover')
+
+    await page.getByTestId('chat-switcher-search').fill('Inquiry')
+    expect(await popover.getByTestId('chat-switcher-item').count()).toBe(1)
+    await page.getByTestId('chat-switcher-search').press('Enter')
+    await popover.waitFor({ state: 'detached' })
+    await page.getByText('It is 1:00 PM NZDT.').waitFor()
+    expect(await page.getByTestId('chat-session-switcher').textContent()).toContain('Time Inquiry')
+
+    // 6. Inline rename inside the popover.
+    await page.getByTestId('chat-session-switcher').click()
+    await popover.waitFor()
+    const jokeSwitcherRow = popover.getByTestId('chat-switcher-item').filter({ hasText: 'Joke Time' })
+    await jokeSwitcherRow.hover()
+    await jokeSwitcherRow.getByTestId('chat-switcher-rename').click()
+    const renameInput = popover.getByTestId('chat-session-rename-input')
+    await renameInput.fill('Developer Jokes')
+    await renameInput.press('Enter')
+    await expect.poll(() => popover.textContent()).toContain('Developer Jokes')
+    await page.getByTestId('chat-switcher-search').press('Escape')
+    await popover.waitFor({ state: 'detached' })
+
+    // 7. Archive and filter archived sessions in the Sessions list.
+    await page.getByTestId('chat-back-to-sessions').click()
+    await homeList.waitFor()
+    const devJokesRow = homeList.getByTestId('chat-session-item').filter({ hasText: 'Developer Jokes' })
+    await devJokesRow.hover()
+    await devJokesRow.getByTestId('chat-session-archive').click()
+    await expect.poll(() => homeList.getByTestId('chat-session-item').count()).toBe(1)
+
+    await page.getByTestId('chat-sessions-filter').click()
+    await page.getByRole('menuitem', { name: /Archived/ }).click()
+    await expect.poll(() => homeList.getByTestId('chat-session-item').count()).toBe(1)
+    expect(await homeList.getByTestId('chat-session-item').first().textContent()).toContain('Developer Jokes')
+
+    await homeList.getByTestId('chat-session-item').first().hover()
+    await homeList.getByTestId('chat-session-item').first().getByTestId('chat-session-archive').click()
+    await page.getByTestId('chat-sessions-filter').click()
+    await page.getByRole('menuitem', { name: 'Active sessions', exact: true }).click()
+    await expect.poll(() => homeList.getByTestId('chat-session-item').count()).toBe(2)
+
+    // 8. Toggle side-by-side sessions sidebar and delete a session.
+    await page.getByTestId('chat-sessions-sidebar-toggle').click()
+    const sidebar = page.getByTestId('chat-sessions-sidebar')
+    await sidebar.waitFor()
+    await sidebar.getByTestId('chat-session-item').filter({ hasText: 'Time Inquiry' }).click()
+    await page.getByText('It is 1:00 PM NZDT.').waitFor()
+    await app.screenshot('agent-chat-sidebar-split')
+
+    const sidebarDevRow = sidebar.getByTestId('chat-session-item').filter({ hasText: 'Developer Jokes' })
+    await sidebarDevRow.hover()
+    await sidebarDevRow.getByTestId('chat-session-delete').click()
+    await expect.poll(() => sidebar.getByTestId('chat-session-item').count()).toBe(1)
+  })
+
+  test('persists chat sessions and full LLM conversation history across app restarts', async () => {
+    const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-chat-restart-'))
+    cleanups.push(async () => {
+      await releaseDataFolder(userDataDir).catch(() => undefined)
+      await fs.rm(userDataDir, { recursive: true, force: true })
+    })
+
+    let turn = 0
+    const model = await standInAgentModel({
+      streamText: async (emit) => {
+        turn++
+        if (turn === 1) emit('Cache joke answer.')
+        else if (turn === 2) emit('Current time answer.')
+        else emit('Another joke after restart.')
+      },
+    })
+    cleanups.push(model.close)
+
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+    })
+
+    // First run: create two sessions.
+    app = await launchApp({ openPath: fixture.dir, userDataDir })
+    {
+      const { page } = app
+      await page.getByTestId('repo-view').waitFor()
+      await configureAi(page, model.url, 'stand-in', 'openai', 'stand-in-key')
+      await page.getByTestId('toolbar-chat').click()
+      await expect.poll(() => page.getByTestId('chat-model').inputValue()).toBe('standin/stand-in')
+
+      await page.getByTestId('chat-input').fill('Joke time')
+      await page.getByTestId('chat-input').press('Enter')
+      await page.getByText('Cache joke answer.').waitFor()
+      await page.getByTestId('chat-stop').waitFor({ state: 'detached' })
+      await expect.poll(() => page.getByTestId('chat-session-switcher').textContent()).toContain('Joke Time')
+
+      await page.getByTestId('chat-new').click()
+      await page.getByTestId('chat-input').fill('Time inquiry')
+      await page.getByTestId('chat-input').press('Enter')
+      await page.getByText('Current time answer.').waitFor()
+      await page.getByTestId('chat-stop').waitFor({ state: 'detached' })
+      await expect.poll(() => page.getByTestId('chat-session-switcher').textContent()).toContain('Time Inquiry')
+    }
+    await app.close()
+    app = null
+    await releaseDataFolder(userDataDir)
+
+    // Second run: sessions list and full transcripts + LLM context are restored from disk.
+    app = await launchApp({ openPath: fixture.dir, userDataDir })
+    {
+      const { page } = app
+      await page.getByTestId('repo-view').waitFor()
+      await page.getByTestId('toolbar-chat').click()
+
+      const homeList = page.getByTestId('chat-sessions-home')
+      await homeList.waitFor()
+      await expect.poll(() => homeList.getByTestId('chat-session-item').count()).toBe(2)
+
+      await homeList.getByTestId('chat-session-item').filter({ hasText: 'Joke Time' }).click()
+      await page.getByText('Cache joke answer.').waitFor()
+      await expect.poll(() => page.getByTestId('chat-model').inputValue()).toBe('standin/stand-in')
+
+      const beforeCount = model.requests.length
+      await page.getByTestId('chat-input').fill('Another joke')
+      await page.getByTestId('chat-input').press('Enter')
+      await page.getByText('Another joke after restart.').waitFor()
+      await page.getByTestId('chat-stop').waitFor({ state: 'detached' })
+
+      expect(model.requests.length).toBe(beforeCount + 1)
+      const serialized = JSON.stringify(model.requests.at(-1))
+      expect(serialized).toContain('Joke time')
+      expect(serialized).toContain('Cache joke answer.')
+      expect(serialized).toContain('Another joke')
+    }
   })
 })
