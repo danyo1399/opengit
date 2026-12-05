@@ -1386,6 +1386,13 @@ body.og-resizing-row * {
   padding: 0 10px 12px;
 }
 
+.og-agents__pin-divider {
+  flex: none;
+  height: 1px;
+  margin: 2px 2px;
+  background: var(--border-soft);
+}
+
 /* One worktree: its branch over its folder, and at the foot what its agent is doing. */
 .og-wtcard {
   display: flex;
@@ -1437,6 +1444,24 @@ body.og-resizing-row * {
   min-width: 0;
   color: var(--text-strong);
   font-weight: 700;
+}
+
+.og-wtcard__pin {
+  flex: none;
+  margin: -4px 0;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.og-wtcard:hover .og-wtcard__pin,
+.og-wtcard:focus-within .og-wtcard__pin,
+.og-wtcard__pin--pinned {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.og-wtcard__pin--pinned {
+  color: var(--accent);
 }
 
 .og-wtcard__menu {

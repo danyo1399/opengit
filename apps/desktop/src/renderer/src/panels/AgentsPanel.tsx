@@ -5,7 +5,7 @@
  * folder, so the work goes on where it can be watched beside the graph.
  */
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type MouseEvent as ReactMouseEvent } from 'react'
-import { Bell, EllipsisVertical, Folder, GitBranch, House, ListFilter, Lock, MessageSquare, MessageSquarePlus, Plug, Plus, Search, X, Zap } from 'lucide-react'
+import { Bell, EllipsisVertical, Folder, GitBranch, House, ListFilter, Lock, MessageSquare, MessageSquarePlus, Pin, PinOff, Plug, Plus, Search, X, Zap } from 'lucide-react'
 import type { AgentInfo, CheckoutSummary, PullRequest, SavedAgentSession } from '@shared/types'
 import { api, errorMessage } from '@renderer/api/client'
 import { deleteBranch } from '@renderer/state/actions/branch'
@@ -21,6 +21,15 @@ import { useRepoPullRequests } from '@renderer/state/graphGitHub'
 import { useRepo, useRepoStore, type TerminalTab } from '@renderer/state/repoStore'
 import { openMenuAt, toast, type MenuItem } from '@renderer/state/uiStore'
 import { aheadBehind, baseName } from '@renderer/util/format'
+import {
+  isWorktreePinned,
+  loadPinnedWorktrees,
+  orderPinnedWorktrees,
+  prunePinnedWorktrees,
+  savePinnedWorktrees,
+  withoutPinnedWorktree,
+  withPinnedWorktree,
+} from '@renderer/state/pinnedWorktrees'
 import { pathKey, samePath } from '@renderer/util/paths'
 import { agentStatusText } from '@shared/agentStatus'
 import { cx } from '@renderer/util/cx'
@@ -247,6 +256,7 @@ function WorktreeCard({
   pullRequest,
   forge,
   selected,
+  pinned,
   isCurrent,
   agents,
   onSelect,
@@ -261,6 +271,7 @@ function WorktreeCard({
   onOpenTerminal,
   onOpenPullRequest,
   onCreatePullRequest,
+  onTogglePin,
   onAddToChat,
   onRemove,
   onLock,
@@ -271,6 +282,7 @@ function WorktreeCard({
   pullRequest?: PullRequest
   forge?: Proposals | null
   selected: boolean
+  pinned: boolean
   isCurrent: boolean
   agents: readonly AgentInfo[]
   onSelect: () => void
@@ -285,6 +297,7 @@ function WorktreeCard({
   onOpenTerminal: () => void
   onOpenPullRequest: (pullRequest: PullRequest) => void
   onCreatePullRequest: () => void
+  onTogglePin: () => void
   onAddToChat: () => void
   onRemove: (deleteBranchToo: boolean) => void
   onLock: (locked: boolean) => void
@@ -314,6 +327,11 @@ function WorktreeCard({
     ...(isCurrent ? [] : [{ label: 'Open worktree', onSelect: onOpen }]),
     { label: 'Open in terminal', onSelect: onOpenTerminal },
     { type: 'separator' as const },
+    {
+      label: pinned ? 'Unpin from top' : 'Pin to top',
+      icon: pinned ? <PinOff /> : <Pin />,
+      onSelect: onTogglePin,
+    },
     { label: 'Add to chat', icon: <MessageSquarePlus />, onSelect: onAddToChat },
     ...(checkout.isMain
       ? []
@@ -334,9 +352,10 @@ function WorktreeCard({
   const changes = [checkout.changed > 0 ? `${checkout.changed} changed` : '', aheadBehind(checkout.ahead, checkout.behind)].filter(Boolean).join(' · ')
   return (
     <div
-      className={cx('og-wtcard', selected && 'og-wtcard--selected')}
+      className={cx('og-wtcard', selected && 'og-wtcard--selected', pinned && 'og-wtcard--pinned')}
       data-testid="agent-card"
       data-checkout={checkout.path}
+      data-pinned={pinned ? 'true' : undefined}
       role="button"
       tabIndex={0}
       aria-pressed={selected}
@@ -356,6 +375,21 @@ function WorktreeCard({
         </span>
         {checkout.locked && <Lock className="og-wtcard__icon og-faint" aria-label="Locked" />}
         {checkout.missing && <span className="og-badge og-badge--warning">Folder missing</span>}
+        <IconButton
+          icon={Pin}
+          label={pinned ? 'Unpin from top' : 'Pin to top'}
+          size="sm"
+          className={cx('og-wtcard__pin', pinned && 'og-wtcard__pin--pinned')}
+          data-testid="agent-card-pin"
+          onClick={(event) => {
+            event.stopPropagation()
+            onTogglePin()
+          }}
+          onDoubleClick={(event) => event.stopPropagation()}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter') event.stopPropagation()
+          }}
+        />
         <IconButton
           icon={EllipsisVertical}
           label="Worktree actions"
@@ -431,6 +465,8 @@ function WorktreeCard({
 export function AgentsPanel() {
   const store = useRepoStore()
   const repoPath = useRepo((state) => state.path)
+  const info = useRepo((state) => state.info)
+  const repoKey = pathKey(info?.commonDir ?? repoPath)
   const activeTerminal = useRepo((state) => state.activeTerminal)
   const terminalOpen = useRepo((state) => state.terminalOpen)
   const chatOpen = useRepo((state) => state.chatOpen)
@@ -445,6 +481,7 @@ export function AgentsPanel() {
   const [searching, setSearching] = useState(false)
   const [plugins, setPlugins] = useState(false)
   const [query, setQuery] = useState('')
+  const [pinnedWorktrees, setPinnedWorktrees] = useState<string[]>(() => loadPinnedWorktrees(repoKey))
   const sessions = useAgentSessions()
   const savedAgentSessions = useApp((state) => state.savedAgentSessions)
   const { byBranch: pullRequests } = useRepoPullRequests({ alwaysMerged: true })
@@ -470,6 +507,17 @@ export function AgentsPanel() {
   useEffect(() => {
     void api.app.listAgents().then(setAgents, () => setAgents([]))
   }, [])
+  useEffect(() => {
+    setPinnedWorktrees(loadPinnedWorktrees(repoKey))
+  }, [repoKey])
+  useEffect(() => {
+    if (!checkouts) return
+    const pruned = prunePinnedWorktrees(pinnedWorktrees, checkouts)
+    if (pruned !== pinnedWorktrees) {
+      savePinnedWorktrees(repoKey, pruned)
+      setPinnedWorktrees([...pruned])
+    }
+  }, [checkouts, pinnedWorktrees, repoKey])
 
   const isCurrent = (checkout: CheckoutSummary) => samePath(checkout.path, repoPath)
   // This tab's own checkout is addressed by the path the tab opened with, which matches `tab.cwd` when omitted.
@@ -527,6 +575,11 @@ export function AgentsPanel() {
     })
     if (removed) {
       useApp.getState().dismissSavedAgentSessionsForCwd(checkout.path)
+      if (isWorktreePinned(pinnedWorktrees, checkout.path)) {
+        const next = withoutPinnedWorktree(pinnedWorktrees, checkout.path)
+        savePinnedWorktrees(repoKey, next)
+        setPinnedWorktrees(next)
+      }
     }
     const targetRepo = removingCurrent ? mainPath : repoPath
     const targetStore = Object.entries(useApp.getState().repoStores).find(([storePath]) => samePath(storePath, targetRepo))?.[1] ?? store
@@ -543,6 +596,14 @@ export function AgentsPanel() {
     }
   }
 
+  const togglePin = (checkout: CheckoutSummary) => {
+    const next = isWorktreePinned(pinnedWorktrees, checkout.path)
+      ? withoutPinnedWorktree(pinnedWorktrees, checkout.path)
+      : withPinnedWorktree(pinnedWorktrees, checkout.path)
+    savePinnedWorktrees(repoKey, next)
+    setPinnedWorktrees(next)
+  }
+
   const wanted = (checkout: CheckoutSummary) => {
     if (filter === 'current') return isCurrent(checkout)
     if (filter === 'sessions') return sessionsFor(checkout).some(({ tab }) => tab.exitCode === null)
@@ -550,7 +611,8 @@ export function AgentsPanel() {
     return true
   }
   const text = query.trim().toLowerCase()
-  const shown = (checkouts ?? []).filter(
+  const ordered = orderPinnedWorktrees(checkouts ?? [], pinnedWorktrees)
+  const shown = ordered.filter(
     (checkout) =>
       wanted(checkout) &&
       (!text ||
@@ -558,6 +620,54 @@ export function AgentsPanel() {
         baseName(checkout.path).toLowerCase().includes(text) ||
         sessionsFor(checkout).some(({ tab }) => tab.agent?.sessionName?.toLowerCase().includes(text)) ||
         pausedFor(checkout).some((saved) => saved.sessionName?.toLowerCase().includes(text))),
+  )
+  const pinnedShown = shown.filter((checkout) => isWorktreePinned(pinnedWorktrees, checkout.path))
+  const unpinnedShown = shown.filter((checkout) => !isWorktreePinned(pinnedWorktrees, checkout.path))
+  const renderCard = (checkout: CheckoutSummary) => (
+    <WorktreeCard
+      key={checkout.path}
+      checkout={checkout}
+      sessions={sessionsFor(checkout)}
+      paused={pausedFor(checkout)}
+      pullRequest={checkout.branch ? pullRequests.get(checkout.branch) : undefined}
+      forge={forge}
+      selected={isSelected(checkout)}
+      pinned={isWorktreePinned(pinnedWorktrees, checkout.path)}
+      isCurrent={isCurrent(checkout)}
+      agents={agents}
+      onSelect={() => select(checkout)}
+      onSelectSession={(session) => showSession(session, checkout.missing)}
+      onRenameSession={(session) => {
+        const holderStore = useApp.getState().repoStores[session.repoPath]
+        if (holderStore) void renameAgentSession(holderStore, session.tab.id)
+      }}
+      onCloseSession={(session) => {
+        const holderStore = useApp.getState().repoStores[session.repoPath]
+        if (holderStore) closeTerminal(holderStore, session.tab.id)
+      }}
+      onResume={(saved) => void resumeAgentSession(store, saved)}
+      onRenamePaused={(saved) => void renameSavedAgentSession(saved)}
+      onDismissPaused={(saved) => useApp.getState().dismissSavedAgentSession(saved.id)}
+      onStart={(agent) => void startAgentIn(store, targetPathOf(checkout), agent)}
+      onOpen={() => void useApp.getState().openRepo(checkout.path)}
+      onOpenTerminal={() => openInTerminal(targetPathOf(checkout))}
+      onOpenPullRequest={(pr) => openProposal(store, pr, forge)}
+      onCreatePullRequest={() => {
+        if (checkout.branch) void pushAndCreatePullRequest(store, checkout.branch)
+      }}
+      onTogglePin={() => togglePin(checkout)}
+      onAddToChat={() =>
+        addWorktreeToChat(store, {
+          path: targetPathOf(checkout),
+          name: checkout.name,
+          ...(checkout.branch ? { branch: checkout.branch } : {}),
+          sha: checkout.sha,
+          isMain: checkout.isMain,
+        })
+      }
+      onRemove={(also) => void remove(checkout, also)}
+      onLock={(locked) => void lock(checkout, locked)}
+    />
   )
 
   return (
@@ -654,50 +764,9 @@ export function AgentsPanel() {
         {error && <div className="og-side__note">{error}</div>}
         {!error && !checkouts && <div className="og-side__note">Looking at the worktrees…</div>}
         {checkouts && shown.length === 0 && <div className="og-side__note">No worktree matches.</div>}
-        {shown.map((checkout) => (
-          <WorktreeCard
-            key={checkout.path}
-            checkout={checkout}
-            sessions={sessionsFor(checkout)}
-            paused={pausedFor(checkout)}
-            pullRequest={checkout.branch ? pullRequests.get(checkout.branch) : undefined}
-            forge={forge}
-            selected={isSelected(checkout)}
-            isCurrent={isCurrent(checkout)}
-            agents={agents}
-            onSelect={() => select(checkout)}
-            onSelectSession={(session) => showSession(session, checkout.missing)}
-            onRenameSession={(session) => {
-              const holderStore = useApp.getState().repoStores[session.repoPath]
-              if (holderStore) void renameAgentSession(holderStore, session.tab.id)
-            }}
-            onCloseSession={(session) => {
-              const holderStore = useApp.getState().repoStores[session.repoPath]
-              if (holderStore) closeTerminal(holderStore, session.tab.id)
-            }}
-            onResume={(saved) => void resumeAgentSession(store, saved)}
-            onRenamePaused={(saved) => void renameSavedAgentSession(saved)}
-            onDismissPaused={(saved) => useApp.getState().dismissSavedAgentSession(saved.id)}
-            onStart={(agent) => void startAgentIn(store, targetPathOf(checkout), agent)}
-            onOpen={() => void useApp.getState().openRepo(checkout.path)}
-            onOpenTerminal={() => openInTerminal(targetPathOf(checkout))}
-            onOpenPullRequest={(pr) => openProposal(store, pr, forge)}
-            onCreatePullRequest={() => {
-              if (checkout.branch) void pushAndCreatePullRequest(store, checkout.branch)
-            }}
-            onAddToChat={() =>
-              addWorktreeToChat(store, {
-                path: targetPathOf(checkout),
-                name: checkout.name,
-                ...(checkout.branch ? { branch: checkout.branch } : {}),
-                sha: checkout.sha,
-                isMain: checkout.isMain,
-              })
-            }
-            onRemove={(also) => void remove(checkout, also)}
-            onLock={(locked) => void lock(checkout, locked)}
-          />
-        ))}
+        {pinnedShown.map(renderCard)}
+        {pinnedShown.length > 0 && unpinnedShown.length > 0 && <div className="og-agents__pin-divider" role="separator" />}
+        {unpinnedShown.map(renderCard)}
       </div>
     </div>
   )
