@@ -238,6 +238,88 @@ describe('agent sessions', () => {
     expect(worktreeCount(fixture)).toBe(1)
     await dialog.getByRole('button', { name: 'Cancel' }).click()
   })
+
+  test('previews attached screenshots in the start agent session dialog', async () => {
+    // 2x2 valid PNG bytes.
+    const png = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGP4z8AARAwQCgAf7gP9i18U1AAAAABJRU5ErkJggg==',
+      'base64',
+    )
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First')
+    })
+    const firstShot = fixture.path('OpenSnap Screenshot first.png')
+    const secondShot = fixture.path('OpenSnap Screenshot second.png')
+    const notesFile = fixture.path('notes.txt')
+    await fs.writeFile(firstShot, png)
+    await fs.writeFile(secondShot, png)
+    await fs.writeFile(notesFile, 'some notes\n', 'utf8')
+
+    app = await launchApp({ openPath: fixture.dir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('graph-row').first().waitFor()
+
+    await showAgents(page)
+    await page.getByTestId('start-agent-session').click()
+    const sessionDialog = page.getByRole('dialog', { name: 'Start an Agent Session' })
+    await sessionDialog.waitFor()
+    await sessionDialog.getByTestId('session-prompt').fill('Inspect these screenshots')
+    await sessionDialog.getByTestId('session-file-input').setInputFiles([firstShot, secondShot, notesFile])
+
+    await expect.poll(() => sessionDialog.getByTestId('session-attachment-chip').count()).toBe(3)
+    expect(await sessionDialog.getByTestId('session-attachment-preview').count()).toBe(2)
+
+    // Clicking the first screenshot chip opens the preview lightbox.
+    await sessionDialog.getByTestId('session-attachment-preview').first().click()
+    const preview = page.getByTestId('image-preview-modal')
+    await preview.waitFor()
+    expect(await preview.getByTestId('image-preview-name').innerText()).toBe('OpenSnap Screenshot first.png')
+    expect(await preview.getByTestId('image-preview-detail').innerText()).toBe(firstShot)
+    expect(await preview.getByTestId('image-preview-counter').innerText()).toBe('1 / 2')
+    const img = preview.getByTestId('image-preview-img')
+    await expect.poll(() => img.getAttribute('src')).toMatch(/^blob:/)
+    await expect.poll(() => img.evaluate((el: HTMLImageElement) => el.complete && el.naturalWidth > 0)).toBe(true)
+
+    // Keyboard and button navigation move between attached screenshots.
+    await page.keyboard.press('ArrowRight')
+    await expect.poll(() => preview.getByTestId('image-preview-counter').innerText()).toBe('2 / 2')
+    expect(await preview.getByTestId('image-preview-name').innerText()).toBe('OpenSnap Screenshot second.png')
+    await preview.getByTestId('image-preview-prev').click()
+    await expect.poll(() => preview.getByTestId('image-preview-counter').innerText()).toBe('1 / 2')
+    expect(await preview.getByTestId('image-preview-name').innerText()).toBe('OpenSnap Screenshot first.png')
+
+    // Escape closes only the preview modal, leaving the session dialog and its prompt/attachments intact.
+    await page.keyboard.press('Escape')
+    await preview.waitFor({ state: 'detached' })
+    expect(await sessionDialog.isVisible()).toBe(true)
+    expect(await sessionDialog.getByTestId('session-prompt').inputValue()).toBe('Inspect these screenshots')
+    expect(await sessionDialog.getByTestId('session-attachment-chip').count()).toBe(3)
+
+    // Clicking the backdrop outside the frame closes the preview without closing the session dialog.
+    await sessionDialog.getByTestId('session-attachment-preview').first().click()
+    await preview.waitFor()
+    await preview.click({ position: { x: 8, y: 8 } })
+    await preview.waitFor({ state: 'detached' })
+    expect(await sessionDialog.isVisible()).toBe(true)
+
+    // Removing attachments from inside the preview advances to the remaining screenshot and closes when none remain.
+    await sessionDialog.getByTestId('session-attachment-preview').first().click()
+    await preview.waitFor()
+    await preview.getByTestId('image-preview-remove').click()
+    await expect.poll(() => preview.getByTestId('image-preview-name').innerText()).toBe('OpenSnap Screenshot second.png')
+    expect(await preview.getByTestId('image-preview-counter').count()).toBe(0)
+    expect(await sessionDialog.getByTestId('session-attachment-chip').count()).toBe(2)
+
+    await preview.getByTestId('image-preview-remove').click()
+    await preview.waitFor({ state: 'detached' })
+    expect(await sessionDialog.isVisible()).toBe(true)
+    expect(await sessionDialog.getByTestId('session-attachment-chip').count()).toBe(1)
+    expect(await sessionDialog.getByTestId('session-attachment-preview').count()).toBe(0)
+
+    await sessionDialog.getByRole('button', { name: 'Cancel' }).click()
+  })
 })
 
 /** An agent that changes a file of the project and adds one; with `commit`, it commits them in two commits. */
