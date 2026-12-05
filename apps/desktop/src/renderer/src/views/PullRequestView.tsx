@@ -2,8 +2,8 @@
  * A pull request on GitHub read in the app: what it says, its checks and reviews, the conversation, and
  * what can be done with it here: comment, review, merge, close or reopen, check out, and see its changes.
  */
-import { useCallback, useEffect, useMemo, useState } from 'react'
-import { AlertTriangle, Check, CircleDot, ExternalLink, FileDiff, GitBranch, Link2, MinusCircle, X } from 'lucide-react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { AlertTriangle, Check, CircleDot, ExternalLink, FileDiff, GitBranch, Link2, MinusCircle, RefreshCw, X } from 'lucide-react'
 import type { MergeMethod, PullRequestCheck, PullRequestDetails, PullRequestReview } from '@shared/types'
 import { api, errorMessage } from '@renderer/api/client'
 import { MarkdownView } from '@renderer/components/code/MarkdownView'
@@ -18,7 +18,7 @@ import { confirm } from '@renderer/ui/confirm'
 import { EmptyState } from '@renderer/ui/Misc'
 import { cx } from '@renderer/util/cx'
 import { relativeTime } from '@renderer/util/format'
-import { reviewerStates } from '@renderer/util/pullRequests'
+import { pullRequestRefreshInterval, pullRequestSummaryChanged, reviewerStates, shouldRefreshOnFocus } from '@renderer/util/pullRequests'
 import { ViewFrame } from './RepoView'
 import '../styles/issues.css'
 import '../styles/pull-request.css'
@@ -59,38 +59,145 @@ export function PullRequestView({ number }: { number: number }) {
   const [error, setError] = useState('')
   const [text, setText] = useState('')
   const [busy, setBusy] = useState(false)
+  const [refreshing, setRefreshing] = useState(false)
   const [method, setMethod] = useState<MergeMethod>('merge')
 
-  const load = useCallback(async (): Promise<void> => {
-    try {
-      const read = await api.github.viewPullRequest(repoPath, number)
-      setPullRequest(read)
-      setMethod((current) => (read.mergeMethods.includes(current) ? current : (read.mergeMethods[0] ?? 'merge')))
-      setError('')
-    } catch (cause) {
-      setError(errorMessage(cause))
+  const mountedRef = useRef(true)
+  const requestIdRef = useRef(0)
+  const activeLoadsRef = useRef<Set<number>>(new Set())
+  const busyRef = useRef(false)
+  const pullRequestRef = useRef<PullRequestDetails | null>(null)
+  const snapshotRef = useRef('')
+  const lastLoadedAtRef = useRef(0)
+  const failuresRef = useRef(0)
+  const timerRef = useRef<number | undefined>(undefined)
+  const loadRef = useRef<(mode: 'initial' | 'manual' | 'background') => Promise<void>>(async () => undefined)
+
+  const clearTimer = useCallback(() => {
+    if (timerRef.current !== undefined) {
+      window.clearTimeout(timerRef.current)
+      timerRef.current = undefined
     }
-  }, [repoPath, number])
+  }, [])
+
+  const scheduleNext = useCallback(
+    (current: PullRequestDetails | null) => {
+      clearTimer()
+      if (!mountedRef.current) return
+      const delay = pullRequestRefreshInterval(current, failuresRef.current)
+      if (delay === null) return
+      timerRef.current = window.setTimeout(() => {
+        timerRef.current = undefined
+        void loadRef.current('background')
+      }, delay)
+    },
+    [clearTimer],
+  )
+
+  const load = useCallback(
+    async (mode: 'initial' | 'manual' | 'background'): Promise<void> => {
+      if (mode === 'background' && (activeLoadsRef.current.has(requestIdRef.current) || busyRef.current)) {
+        scheduleNext(pullRequestRef.current)
+        return
+      }
+      clearTimer()
+      const id = ++requestIdRef.current
+      activeLoadsRef.current.add(id)
+      if (mode === 'manual') setRefreshing(true)
+      try {
+        const read = await api.github.viewPullRequest(repoPath, number)
+        if (!mountedRef.current || id !== requestIdRef.current) return
+        failuresRef.current = 0
+        lastLoadedAtRef.current = Date.now()
+        const nextSnapshot = JSON.stringify(read)
+        if (nextSnapshot !== snapshotRef.current) {
+          const previous = pullRequestRef.current
+          snapshotRef.current = nextSnapshot
+          pullRequestRef.current = read
+          setPullRequest(read)
+          setMethod((current) => (read.mergeMethods.includes(current) ? current : (read.mergeMethods[0] ?? 'merge')))
+          if (previous && pullRequestSummaryChanged(previous, read)) proposalsChanged(repoPath)
+        }
+        setError('')
+        scheduleNext(pullRequestRef.current)
+      } catch (cause) {
+        if (!mountedRef.current || id !== requestIdRef.current) return
+        if (mode === 'initial' || (mode === 'manual' && !pullRequestRef.current)) {
+          setError(errorMessage(cause))
+        } else if (mode === 'manual') {
+          toast('error', 'Could not refresh pull request', errorMessage(cause))
+          scheduleNext(pullRequestRef.current)
+        } else {
+          failuresRef.current += 1
+          scheduleNext(pullRequestRef.current)
+        }
+      } finally {
+        activeLoadsRef.current.delete(id)
+        if (mode === 'manual' && mountedRef.current) setRefreshing(false)
+      }
+    },
+    [repoPath, number, clearTimer, scheduleNext],
+  )
+  loadRef.current = load
 
   useEffect(() => {
+    mountedRef.current = true
+    requestIdRef.current += 1
+    clearTimer()
+    failuresRef.current = 0
+    lastLoadedAtRef.current = 0
+    snapshotRef.current = ''
+    pullRequestRef.current = null
     setPullRequest(null)
-    void load()
+    setError('')
+    setRefreshing(false)
+    void load('initial')
+    return () => {
+      mountedRef.current = false
+      requestIdRef.current += 1
+      clearTimer()
+    }
+  }, [load, clearTimer])
+
+  useEffect(() => {
+    const onFocus = () => {
+      if (pullRequestRef.current && shouldRefreshOnFocus(lastLoadedAtRef.current, Date.now())) {
+        void load('background')
+      }
+    }
+    window.addEventListener('focus', onFocus)
+    return () => window.removeEventListener('focus', onFocus)
   }, [load])
 
   /** Do something to the pull request; what GitHub answers is the pull request as it stands afterwards. */
   const act = async (doing: string, done: string, run: () => Promise<PullRequestDetails>): Promise<boolean> => {
+    busyRef.current = true
     setBusy(true)
+    clearTimer()
     try {
-      setPullRequest(await run())
-      // Merged, closed, reopened or reviewed, it may join or leave the list of open ones, or change its marks there.
-      proposalsChanged(repoPath)
-      toast('success', done)
+      const next = await run()
+      if (mountedRef.current) {
+        requestIdRef.current += 1
+        failuresRef.current = 0
+        lastLoadedAtRef.current = Date.now()
+        snapshotRef.current = JSON.stringify(next)
+        pullRequestRef.current = next
+        setPullRequest(next)
+        setMethod((current) => (next.mergeMethods.includes(current) ? current : (next.mergeMethods[0] ?? 'merge')))
+        // Merged, closed, reopened or reviewed, it may join or leave the list of open ones, or change its marks there.
+        proposalsChanged(repoPath)
+        toast('success', done)
+      }
       return true
     } catch (cause) {
       toast('error', `Could not ${doing}`, errorMessage(cause))
       return false
     } finally {
-      setBusy(false)
+      busyRef.current = false
+      if (mountedRef.current) {
+        setBusy(false)
+        scheduleNext(pullRequestRef.current)
+      }
     }
   }
 
@@ -119,6 +226,8 @@ export function PullRequestView({ number }: { number: number }) {
     return entries.sort((a, b) => a.at - b.at)
   }, [pullRequest])
 
+  const openFile = useCallback((file: string) => store.getState().openView({ kind: 'file', path: file }), [store])
+
   const state = pullRequest ? stateOf(pullRequest) : null
   const reviewers = pullRequest ? reviewerStates(pullRequest) : []
   const open = pullRequest?.state === 'open'
@@ -138,6 +247,7 @@ export function PullRequestView({ number }: { number: number }) {
       actions={
         pullRequest && (
           <>
+            <IconButton icon={RefreshCw} label="Refresh pull request" busy={refreshing} disabled={busy} onClick={() => void load('manual')} data-testid="pull-request-refresh" />
             <Button size="sm" icon={FileDiff} onClick={() => void showPullRequestChanges(store, pullRequest)} data-testid="pull-request-changes">
               View changes
             </Button>
@@ -152,7 +262,7 @@ export function PullRequestView({ number }: { number: number }) {
     >
       {!pullRequest && !error && <EmptyState title="Loading…" />}
       {error && !pullRequest && (
-        <EmptyState title={`Pull request #${number} could not be read`} actions={<Button onClick={() => void load()}>Try again</Button>}>
+        <EmptyState title={`Pull request #${number} could not be read`} actions={<Button onClick={() => void load('initial')}>Try again</Button>}>
           {error}
         </EmptyState>
       )}
@@ -232,7 +342,7 @@ export function PullRequestView({ number }: { number: number }) {
 
           {pullRequest.body.trim() ? (
             <div className="og-issue__text">
-              <MarkdownView source={pullRequest.body} path="" repoPath={repoPath} onOpenFile={(file) => store.getState().openView({ kind: 'file', path: file })} />
+              <MarkdownView source={pullRequest.body} path="" repoPath={repoPath} onOpenFile={openFile} />
             </div>
           ) : (
             <p className="og-muted og-issue__text">No description.</p>
@@ -249,7 +359,7 @@ export function PullRequestView({ number }: { number: number }) {
                     {entry.state && <span className={cx('og-prview__said', `og-prview__said--${entry.state.toLowerCase()}`)}>{REVIEW_WORDS[entry.state]}</span>}
                     <span className="og-issue__when">{relativeTime(entry.at)}</span>
                   </div>
-                  {entry.body.trim() && <MarkdownView source={entry.body} path="" repoPath={repoPath} onOpenFile={(file) => store.getState().openView({ kind: 'file', path: file })} />}
+                  {entry.body.trim() && <MarkdownView source={entry.body} path="" repoPath={repoPath} onOpenFile={openFile} />}
                 </div>
               ))}
             </section>

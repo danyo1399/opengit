@@ -90,23 +90,36 @@ async function standInGitHub() {
   /** What is made with `POST /user/repos`: its address to clone, by name. */
   const created = new Map<string, string>()
   /** What has been done to the pull requests, by number, as GitHub would keep it. */
-  const said = new Map<number, { comments: Record<string, unknown>[]; reviews: Record<string, unknown>[]; state: string }>()
+  const said = new Map<number, { title?: string; comments: Record<string, unknown>[]; reviews: Record<string, unknown>[]; state: string; checks: Record<string, unknown>[] }>()
   const of = (number: number) => {
-    if (!said.has(number)) said.set(number, { comments: [{ author: { login: 'linus', avatarUrl: '' }, body: 'Looks fine to me.', createdAt: ago(30), url: 'https://github.com/octocat/demo/pull/1#c1', isMinimized: false }], reviews: [], state: 'OPEN' })
+    if (!said.has(number)) {
+      said.set(number, {
+        comments: [{ author: { login: 'linus', avatarUrl: '' }, body: 'Looks fine to me.', createdAt: ago(30), url: 'https://github.com/octocat/demo/pull/1#c1', isMinimized: false }],
+        reviews: [],
+        state: 'OPEN',
+        checks: [{ __typename: 'CheckRun', name: 'build', status: 'COMPLETED', conclusion: 'SUCCESS', detailsUrl: 'https://github.com/octocat/demo/actions/runs/1' }],
+      })
+    }
     return said.get(number)!
   }
-  const details = (number: number) => ({
-    ...(number === 1 ? pullRequest(1, 'Answer the question', 'ada') : pullRequest(2, 'Rewrite everything', 'linus')),
-    state: of(number).state,
-    body: 'This answers **the question**.',
-    comments: { nodes: of(number).comments },
-    reviews: { nodes: of(number).reviews },
-    reviewRequests: { nodes: [{ requestedReviewer: { __typename: 'User', login: 'grace' } }] },
-    assignees: { nodes: [{ login: 'ada' }] },
-    labels: { nodes: [{ name: 'bug' }] },
-    commits: { nodes: [{ commit: { statusCheckRollup: { contexts: { nodes: [{ __typename: 'CheckRun', name: 'build', status: 'COMPLETED', conclusion: 'SUCCESS', detailsUrl: 'https://github.com/octocat/demo/actions/runs/1' }] } } } }] },
-  })
+  const details = (number: number) => {
+    const base = number === 1 ? pullRequest(1, 'Answer the question', 'ada') : pullRequest(2, 'Rewrite everything', 'linus')
+    const current = of(number)
+    return {
+      ...base,
+      ...(current.title ? { title: current.title } : {}),
+      state: current.state,
+      body: 'This answers **the question**.',
+      comments: { nodes: current.comments },
+      reviews: { nodes: current.reviews },
+      reviewRequests: { nodes: [{ requestedReviewer: { __typename: 'User', login: 'grace' } }] },
+      assignees: { nodes: [{ login: 'ada' }] },
+      labels: { nodes: [{ name: 'bug' }] },
+      commits: { nodes: [{ commit: { statusCheckRollup: { contexts: { nodes: current.checks } } } }] },
+    }
+  }
   let approved = false
+  let failNextDetails = false
   /** Tokens revoked since they were handed out, which are refused as GitHub refuses them. */
   const revoked = new Set<string>()
   const server = createServer((request, response) => {
@@ -148,6 +161,10 @@ async function standInGitHub() {
       if (url !== '/graphql') return json(404, { message: 'Not Found' })
       const query = parsed.query ?? ''
       if (query.includes('pullRequest(number')) {
+        if (failNextDetails) {
+          failNextDetails = false
+          return json(500, { message: 'Temporary failure' })
+        }
         const number = Number(parsed.variables?.number)
         return json(200, { data: { repository: { mergeCommitAllowed: true, squashMergeAllowed: true, rebaseMergeAllowed: false, pullRequest: details(number) } } })
       }
@@ -162,7 +179,7 @@ async function standInGitHub() {
     })
   })
   const url = await listen(server)
-  return { url, asked, repositories, created, revoked, approve: () => void (approved = true) }
+  return { url, asked, repositories, created, revoked, approve: () => void (approved = true), pullRequest: of, failNextDetails: () => void (failNextDetails = true) }
 }
 
 /**
@@ -616,5 +633,107 @@ describe('signing in to GitHub in Preferences, instead of with the gh CLI', () =
     expect(fixture.git(['remote', 'get-url', 'origin']).trim()).toBe(`${served.url}/notes.git`)
     // The upstream is set once the push is through, just after the server has the commit.
     await expect.poll(() => upstreamOf(fixture, 'main')).toBe('origin/main')
+  })
+
+  test('refreshes pull request details manually and automatically in the background', async () => {
+    const github = await standInGitHub()
+    github.pullRequest(1).checks = [
+      { __typename: 'CheckRun', name: 'build', status: 'IN_PROGRESS', conclusion: null, detailsUrl: 'https://github.com/octocat/demo/actions/runs/1' },
+    ]
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+      f.git(['remote', 'add', 'origin', 'https://github.com/octocat/demo.git'])
+    })
+    app = await launchApp({ openPath: fixture.dir, path: await signedOutGh(fixture), env: { OPENGIT_GITHUB_API_URL: github.url } })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    expect(await invoke(page, 'github.signInWithToken', [{ host: 'github.com', token: PASTED_TOKEN }])).toMatchObject({ ok: true })
+    await page.locator('[data-section="pull requests"]').getByRole('button', { name: 'Refresh pull requests' }).click()
+    await page.getByTestId('pull-request-1').waitFor()
+
+    await page.clock.install()
+    await page.getByTestId('pull-request-1').click()
+    const view = page.getByTestId('pull-request-view')
+    await view.waitFor()
+    expect(await page.getByTestId('pull-request-checks').innerText()).toContain('build')
+
+    // Manual refresh updates the PR while preserving an unsent comment draft.
+    const composer = view.getByRole('textbox', { name: 'Write a comment or review' })
+    await composer.fill('Draft still being written')
+    github.pullRequest(1).comments.push({
+      author: { login: 'grace', avatarUrl: '' },
+      body: 'Manual refresh comment',
+      createdAt: ago(1),
+      url: 'https://github.com/octocat/demo/pull/1#c2',
+      isMinimized: false,
+    })
+    github.pullRequest(1).checks.push({
+      __typename: 'CheckRun',
+      name: 'lint',
+      status: 'IN_PROGRESS',
+      conclusion: null,
+      detailsUrl: 'https://github.com/octocat/demo/actions/runs/2',
+    })
+    const refreshButton = page.getByTestId('pull-request-refresh')
+    expect(await refreshButton.getAttribute('aria-label')).toBe('Refresh pull request')
+    await refreshButton.click()
+    await expect.poll(() => view.innerText()).toContain('Manual refresh comment')
+    expect(await page.getByTestId('pull-request-checks').innerText()).toContain('lint')
+    expect(await composer.inputValue()).toBe('Draft still being written')
+
+    // Manual refresh failure surfaces an error toast without clearing the open PR view.
+    github.failNextDetails()
+    await refreshButton.click()
+    await page.locator('.og-toast--error', { hasText: 'Could not refresh pull request' }).waitFor()
+    expect(await view.innerText()).toContain('Manual refresh comment')
+
+    // Background auto-refresh picks up new comments and check state after the active interval.
+    github.pullRequest(1).checks = [
+      { __typename: 'CheckRun', name: 'build', status: 'COMPLETED', conclusion: 'SUCCESS', detailsUrl: 'https://github.com/octocat/demo/actions/runs/1' },
+      { __typename: 'CheckRun', name: 'lint', status: 'COMPLETED', conclusion: 'SUCCESS', detailsUrl: 'https://github.com/octocat/demo/actions/runs/2' },
+    ]
+    github.pullRequest(1).comments.push({
+      author: { login: 'grace', avatarUrl: '' },
+      body: 'Arrived in background',
+      createdAt: ago(0),
+      url: 'https://github.com/octocat/demo/pull/1#c3',
+      isMinimized: false,
+    })
+    await page.clock.fastForward(16_000)
+    await expect.poll(() => view.innerText()).toContain('Arrived in background')
+
+    // Background refresh failure stays silent and recovers on the backed-off retry.
+    const toastsBefore = await page.locator('.og-toast--error').count()
+    const detailsQueriesBefore = github.asked.filter((item) => item.query.includes('pullRequest(number')).length
+    github.failNextDetails()
+    await page.clock.fastForward(31_000)
+    await expect.poll(() => github.asked.filter((item) => item.query.includes('pullRequest(number')).length).toBe(detailsQueriesBefore + 1)
+    // Allow the IPC error reply to reach the renderer so the backed-off 60s timer is scheduled before fast-forwarding.
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    expect(await page.locator('.og-toast--error').count()).toBe(toastsBefore)
+    expect(await view.innerText()).toContain('Arrived in background')
+
+    github.pullRequest(1).comments.push({
+      author: { login: 'grace', avatarUrl: '' },
+      body: 'Recovered after blip',
+      createdAt: ago(0),
+      url: 'https://github.com/octocat/demo/pull/1#c4',
+      isMinimized: false,
+    })
+    await page.clock.fastForward(61_000)
+    await expect.poll(() => view.innerText()).toContain('Recovered after blip')
+
+    // Window focus refreshes immediately once the loaded snapshot is stale.
+    github.pullRequest(1).comments.push({
+      author: { login: 'grace', avatarUrl: '' },
+      body: 'Updated while away',
+      createdAt: ago(0),
+      url: 'https://github.com/octocat/demo/pull/1#c5',
+      isMinimized: false,
+    })
+    await page.clock.fastForward(6_000)
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+    await expect.poll(() => view.innerText()).toContain('Updated while away')
   })
 })
