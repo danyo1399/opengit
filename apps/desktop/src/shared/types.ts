@@ -6,7 +6,7 @@ import type { GitProgress } from '@opengit/core'
 import type { AgentStatus } from './agentStatus'
 import type { ActivityEntry } from './activity'
 import type { RepoLink } from './links'
-import type { AgentAccessMode, AgentChatEvent, AgentModelInfo } from './agentChat'
+import type { AgentAccessMode, AgentChatEvent, AgentModelInfo, AgentSessionSummary } from './agentChat'
 
 // ---------------------------------------------------------------------------
 // Settings
@@ -112,6 +112,8 @@ export interface AgentSettings {
   chatAccess: AgentAccessMode
   /** Hide completed thinking blocks and tool calls in agent chat, showing only the currently active step. */
   chatMinimalView: boolean
+  /** Show the sessions list beside the active conversation in agent chat. */
+  chatSessionsSidebar?: boolean
   /** Per-agent configuration settings, keyed by known agent id. */
   configs: Record<string, AgentConfig>
 }
@@ -636,7 +638,9 @@ export interface AppEvents {
   /** `agent` names the agent where the note tells which it is: one started in a plain terminal is known by it. */
   'agent:status': { id: string; status?: AgentStatus; agent?: string; sessionId?: string; prompt?: string }
   /** Agent chat for the checkout at `cwd` emitted an event. */
-  'chat:event': { cwd: string; event: AgentChatEvent }
+  'chat:event': { cwd: string; sessionId: string; event: AgentChatEvent }
+  /** Committed agent chat sessions for the checkout at `cwd` changed. */
+  'chat:sessions': { cwd: string; sessions: AgentSessionSummary[] }
   /** An operating system notification was clicked; navigate to its source. */
   'notification:clicked': { id: string }
   /** Which GitHub hosts count was asked of `gh`, and answered. */

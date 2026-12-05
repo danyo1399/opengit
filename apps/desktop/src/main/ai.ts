@@ -239,7 +239,7 @@ const EXPLAIN_BRANCH_SYSTEM =
   "You explain a git branch's changes to a developer. Reply in short markdown: one sentence summarising the purpose of the branch, then up to six bullets on the notable changes. No preamble."
 const RESOLVE_SYSTEM =
   'You resolve git merge conflicts. Reply with the complete resolved file content only: no markdown fences, no markers, no commentary. Keep both sides when they change different things and follow the style of the surrounding code.'
-const SESSION_META_SYSTEM =
+export const SESSION_META_SYSTEM =
   'You name coding agent sessions and git branches. Reply with JSON only: {"sessionName":"...","branchName":"..."} (omit branchName if not requested). sessionName must be a concise 2-6 word title in plain text (at most 50 characters, no quotes or markdown). branchName must be a valid lowercase git branch slug (2-5 words, letters/digits/hyphens with at most one "/" prefix like feat/ or fix/, at most 48 characters).'
 
 /** Normalize a candidate string into a safe, git-valid lowercase branch name, or '' if unusable. */

@@ -93,15 +93,15 @@ export function repoContextLabel(repoPath: string, cwd?: string): string {
 const chatTracker = new ChatCompletionTracker()
 
 /** Feed a global `chat:event` into the completion tracker and notify when settled. */
-export function notifyAgentChatEvent(cwd: string, event: AgentChatEvent): void {
-  const completion = chatTracker.observe(cwd, event)
+export function notifyAgentChatEvent(cwd: string, sessionId: string, event: AgentChatEvent): void {
+  const completion = chatTracker.observe(`${cwd}\0${sessionId}`, event)
   if (!completion) return
   useNotifications.getState().add({
     kind: 'agent-chat-complete',
     title: completion.title,
     body: completion.body,
     context: repoContextLabel(cwd),
-    source: { kind: 'agent-chat', repoPath: cwd },
+    source: { kind: 'agent-chat', repoPath: cwd, sessionId },
   })
 }
 
@@ -139,7 +139,8 @@ export async function navigateToNotification(notification: AppNotification): Pro
   const store = findRepoStore(targetRepoPath)
   if (!store) return
 
-  store.getState().toggleChat(true)
+  if (notification.source.sessionId) store.getState().openChatSession(notification.source.sessionId)
+  else store.getState().toggleChat(true)
 }
 
 /** Navigate to a notification by its id (e.g. when clicked from an OS notification). */

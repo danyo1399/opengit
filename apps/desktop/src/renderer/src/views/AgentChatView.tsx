@@ -18,6 +18,7 @@ import {
   GitBranch,
   GitCommitHorizontal,
   LoaderCircle,
+  PanelLeft,
   Paperclip,
   Pin,
   Send,
@@ -34,13 +35,17 @@ import { openContextMenu, openDropup, toast, type MenuItem } from '@renderer/sta
 import { Button, IconButton } from '@renderer/ui/Button'
 import { EmptyState, SegmentedControl } from '@renderer/ui/Misc'
 import { MarkdownView } from '@renderer/components/code/MarkdownView'
+import { ChatSessionsList } from '@renderer/components/chat/ChatSessionsList'
+import { ChatSessionSwitcher } from '@renderer/components/chat/ChatSessionSwitcher'
 import { cx } from '@renderer/util/cx'
+import { samePath } from '@renderer/util/paths'
 import {
   applyAgentChatEvent,
   formatElapsed,
   gitContextDetail,
   gitContextKey,
   gitContextLabel,
+  hasPendingApproval,
   visibleTranscriptItems,
   type AgentApproval,
   type AgentApprovalState,
@@ -50,6 +55,7 @@ import {
   type AgentGitContextKind,
   type AgentModelInfo,
   type AgentSessionInfo,
+  type AgentSessionSummary,
   type AgentTranscript,
   type AgentTranscriptItem,
 } from '@shared/agentChat'
@@ -362,7 +368,11 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
   const repoPath = useRepo((state) => state.path)
   const gitContext = useRepo((state) => state.chatContext)
   const sentChatContextKeys = useRepo((state) => state.sentChatContextKeys)
+  const activeChatSessionId = useRepo((state) => state.activeChatSessionId)
   const chatFocusRequests = useRepo((state) => state.chatFocusRequests)
+  const setActiveChatSession = useRepo((state) => state.setActiveChatSession)
+  const promoteDraftChatContext = useRepo((state) => state.promoteDraftChatContext)
+  const dropChatSessionContext = useRepo((state) => state.dropChatSessionContext)
   const removeChatContext = useRepo((state) => state.removeChatContext)
   const clearChatContext = useRepo((state) => state.clearChatContext)
   const markChatContextSent = useRepo((state) => state.markChatContextSent)
@@ -373,11 +383,19 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
   const status = useRepo((state) => state.status)
   const chatAccess = useApp((state) => state.settings.agents.chatAccess)
   const chatMinimalView = useApp((state) => state.settings.agents.chatMinimalView ?? false)
+  const chatSessionsSidebar = useApp((state) => state.settings.agents.chatSessionsSidebar ?? false)
   const aiSettings = useApp((state) => state.settings.ai)
+  const aiSettingsKey = JSON.stringify(aiSettings)
   const updateSettings = useApp((state) => state.updateSettings)
   const showPreferences = useApp((state) => state.showPreferences)
+  const [sessions, setSessions] = useState<AgentSessionSummary[]>([])
+  const [models, setModels] = useState<AgentModelInfo[]>([])
+  const [defaultModel, setDefaultModel] = useState<AgentModelInfo | null>(null)
+  const [draftModel, setDraftModel] = useState<AgentModelInfo | null>(null)
+  const [listLoaded, setListLoaded] = useState(false)
   const [session, setSession] = useState<AgentSessionInfo | null>(null)
   const [transcript, setTranscript] = useState<AgentTranscript | null>(null)
+  const [loadingSession, setLoadingSession] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [draft, setDraft] = useState('')
   const [attached, setAttached] = useState<Pending[]>([])
@@ -388,6 +406,9 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
   const lastScrollTop = useRef(0)
   const input = useRef<HTMLTextAreaElement>(null)
   const picker = useRef<HTMLInputElement>(null)
+  const activeSessionIdRef = useRef<string | null>(activeChatSessionId)
+  const justCreatedIdRef = useRef<string | null>(null)
+  const prevAiKeyRef = useRef(aiSettingsKey)
   // What is still attached when the view goes is let go of with it.
   const attachedNow = useRef(attached)
   attachedNow.current = attached
@@ -407,11 +428,12 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
     lastScrollTop.current = el.scrollTop
   }
 
-  const adopt = (info: AgentSessionInfo) => {
-    if (info.transcript.items.length === 0 && store.getState().sentChatContextKeys.length > 0) {
+  const adopt = (info: AgentSessionInfo, clearEmptySent = true) => {
+    if (clearEmptySent && info.transcript.items.length === 0 && store.getState().sentChatContextKeys.length > 0) {
       setSentChatContextKeys([])
     }
     updatePinned(true)
+    setModels(info.models)
     setSession(info)
     setTranscript(info.transcript)
   }
@@ -419,26 +441,107 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
   useEffect(() => {
     let current = true
     setError(null)
-    api.chat.open(repoPath).then(
-      (info) => current && adopt(info),
-      (cause) => current && setError(errorMessage(cause)),
+    api.chat.list(repoPath).then(
+      (list) => {
+        if (!current) return
+        setSessions(list.sessions)
+        setModels(list.models)
+        setDefaultModel(list.defaultModel)
+        setDraftModel((prev) => {
+          if (prev && list.models.some((m) => m.provider === prev.provider && m.id === prev.id)) return prev
+          return list.defaultModel
+        })
+        setListLoaded(true)
+      },
+      (cause) => {
+        if (!current) return
+        setError(errorMessage(cause))
+        setListLoaded(true)
+      },
     )
     return () => {
       current = false
     }
-  }, [repoPath, aiSettings])
+  }, [repoPath, aiSettingsKey])
 
-  useAppEvent('chat:event', ({ cwd, event }) => {
-    if (cwd === repoPath) setTranscript((before) => (before ? applyAgentChatEvent(before, event) : before))
+  useEffect(() => {
+    const aiChanged = prevAiKeyRef.current !== aiSettingsKey
+    prevAiKeyRef.current = aiSettingsKey
+    if (!activeChatSessionId) {
+      activeSessionIdRef.current = null
+      justCreatedIdRef.current = null
+      setSession(null)
+      setTranscript(null)
+      setLoadingSession(false)
+      return
+    }
+    if (!aiChanged && justCreatedIdRef.current === activeChatSessionId) {
+      justCreatedIdRef.current = null
+      return
+    }
+    justCreatedIdRef.current = null
+    activeSessionIdRef.current = activeChatSessionId
+    let current = true
+    setLoadingSession(true)
+    setError(null)
+    api.chat.open(repoPath, activeChatSessionId).then(
+      (info) => {
+        if (!current) return
+        setLoadingSession(false)
+        adopt(info)
+        if (info.unread) void api.chat.setUnread(repoPath, info.id, false).catch(() => undefined)
+      },
+      (cause) => {
+        if (!current) return
+        setLoadingSession(false)
+        setError(errorMessage(cause))
+      },
+    )
+    return () => {
+      current = false
+    }
+  }, [repoPath, activeChatSessionId, aiSettingsKey])
+
+  useAppEvent('chat:event', ({ cwd, sessionId, event }) => {
+    if (!samePath(cwd, repoPath) || sessionId !== activeSessionIdRef.current) return
+    setTranscript((before) => (before ? applyAgentChatEvent(before, event) : before))
+    if (event.type === 'settled') {
+      void api.chat.setUnread(repoPath, sessionId, false).catch(() => undefined)
+    }
   })
+
+  useAppEvent('chat:sessions', ({ cwd, sessions: next }) => {
+    if (!samePath(cwd, repoPath)) return
+    setSessions(next)
+    const activeId = activeSessionIdRef.current
+    if (!activeId) return
+    const match = next.find((item) => item.id === activeId)
+    if (!match) return
+    setSession((prev) =>
+      prev && prev.id === match.id
+        ? {
+            ...prev,
+            title: match.title,
+            titleManual: match.titleManual,
+            updatedAt: match.updatedAt,
+            archived: match.archived,
+            unread: match.unread,
+            model: match.model ?? prev.model,
+          }
+        : prev,
+    )
+  })
+
+  const activeModel = session ? session.model : (draftModel ?? defaultModel)
+  const availableModels = session ? session.models : models
 
   // Focus the composer input when the user adds git context to the chat.
   const seenFocusRequests = useRef(chatFocusRequests)
   useEffect(() => {
     if (chatFocusRequests === seenFocusRequests.current) return
     seenFocusRequests.current = chatFocusRequests
-    if (session?.model) input.current?.focus()
-  }, [chatFocusRequests, session?.model])
+    if (activeModel) input.current?.focus()
+  }, [chatFocusRequests, activeModel])
 
   // Keep the newest part in view as it is written, unless the user scrolled up to read earlier messages.
   useLayoutEffect(() => {
@@ -474,7 +577,7 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
   }
 
   const busy = transcript?.busy ?? false
-  const hasModel = !!session?.model
+  const hasModel = !!activeModel
 
   useLayoutEffect(() => {
     syncInputHeight()
@@ -545,10 +648,10 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
   }
   const sentContextKeys = new Set(sentChatContextKeys)
   const unsentGitContext = gitContext.filter((item) => !sentContextKeys.has(gitContextKey(item)))
-  const hasModels = (session?.models.length ?? 0) > 0
-  const imagesUnsupported = !!session?.model && !session.model.images && attached.some((item) => item.image)
+  const hasModels = availableModels.length > 0
+  const imagesUnsupported = !!activeModel && !activeModel.images && attached.some((item) => item.image)
   const hasPendingAttachments = attached.length > 0 || unsentGitContext.length > 0
-  const canSend = !!session && !!session.model && (!!draft.trim() || hasPendingAttachments) && !imagesUnsupported
+  const canSend = listLoaded && !!activeModel && (!!draft.trim() || hasPendingAttachments) && !imagesUnsupported
   const send = async () => {
     const text = draft.trim()
     const sendingFiles = attached
@@ -560,8 +663,17 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
     if (sendingKeys.length > 0) markChatContextSent(sendingKeys)
     scrollToBottom()
     try {
+      let targetId = activeSessionIdRef.current
+      if (!targetId) {
+        const created = await api.chat.create(repoPath, activeModel ? { provider: activeModel.provider, id: activeModel.id } : null)
+        justCreatedIdRef.current = created.id
+        activeSessionIdRef.current = created.id
+        adopt(created, false)
+        promoteDraftChatContext(created.id)
+        targetId = created.id
+      }
       const payload: AgentAttachment[] = [...sendingContext, ...sendingFiles.map((item) => item.attachment)]
-      await api.chat.prompt(repoPath, text, payload)
+      await api.chat.prompt(repoPath, text, payload, targetId)
       release(sendingFiles)
     } catch (cause) {
       setDraft(text)
@@ -740,11 +852,83 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
   }
 
   const providers = new Map<string, { label: string; models: AgentModelInfo[] }>()
-  for (const model of session?.models ?? []) {
+  for (const model of availableModels) {
     const group = providers.get(model.provider) ?? { label: model.providerName || model.provider, models: [] }
     group.models.push(model)
     providers.set(model.provider, group)
   }
+
+  const startNewSession = () => {
+    setError(null)
+    activeSessionIdRef.current = null
+    setActiveChatSession(null)
+    clearChatContext()
+    setDraft('')
+    setAttached((before) => {
+      release(before)
+      return []
+    })
+    requestAnimationFrame(() => input.current?.focus())
+  }
+
+  const selectSession = (sessionId: string) => {
+    setError(null)
+    setActiveChatSession(sessionId)
+  }
+
+  const renameSession = async (sessionId: string, title: string) => {
+    try {
+      await api.chat.rename(repoPath, sessionId, title)
+    } catch (cause) {
+      toast('error', 'The session could not be renamed', errorMessage(cause))
+    }
+  }
+
+  const archiveSession = async (sessionId: string, archived: boolean) => {
+    try {
+      await api.chat.setArchived(repoPath, sessionId, archived)
+    } catch (cause) {
+      toast('error', archived ? 'The session could not be archived' : 'The session could not be unarchived', errorMessage(cause))
+    }
+  }
+
+  const setSessionUnread = async (sessionId: string, unread: boolean) => {
+    try {
+      await api.chat.setUnread(repoPath, sessionId, unread)
+    } catch (cause) {
+      toast('error', 'The session could not be updated', errorMessage(cause))
+    }
+  }
+
+  const deleteSession = async (sessionId: string) => {
+    try {
+      await api.chat.delete(repoPath, sessionId)
+      dropChatSessionContext(sessionId)
+    } catch (cause) {
+      toast('error', 'The session could not be deleted', errorMessage(cause))
+    }
+  }
+
+  const activeSummary = activeChatSessionId ? sessions.find((item) => item.id === activeChatSessionId) : undefined
+  const activeSwitcherInfo =
+    session && session.id === activeChatSessionId
+      ? {
+          id: session.id,
+          title: session.title,
+          busy,
+          waitingApproval: transcript ? hasPendingApproval(transcript) : false,
+          model: session.model,
+        }
+      : activeSummary
+        ? {
+            id: activeSummary.id,
+            title: activeSummary.title,
+            busy: activeSummary.busy,
+            waitingApproval: activeSummary.waitingApproval,
+            model: activeSummary.model,
+          }
+        : null
+  const showHomeSessionsList = !activeChatSessionId && !chatSessionsSidebar && sessions.length > 0
 
   return (
     <div className="og-side og-side--right og-chat" data-testid="agent-chat">
@@ -769,6 +953,16 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
             Minimal
           </button>
           <IconButton
+            icon={PanelLeft}
+            label="Toggle sessions sidebar"
+            tip={chatSessionsSidebar ? 'Hide sessions sidebar' : 'Show sessions sidebar'}
+            size="sm"
+            active={chatSessionsSidebar}
+            aria-pressed={chatSessionsSidebar}
+            onClick={() => void updateSettings({ agents: { chatSessionsSidebar: !chatSessionsSidebar } })}
+            data-testid="chat-sessions-sidebar-toggle"
+          />
+          <IconButton
             icon={Settings}
             label="AI settings"
             tip="Configure AI providers and models"
@@ -776,254 +970,315 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
             onClick={() => showPreferences('ai')}
             data-testid="chat-settings"
           />
-          {session && (
-            <IconButton
-              icon={SquarePen}
-              label="New chat"
-              tip="Start a new chat"
-              size="sm"
-              disabled={busy}
-              onClick={run(async () => {
-                const info = await api.chat.reset(repoPath)
-                clearChatContext()
-                return info
-              }, 'A new chat could not be started')}
-              data-testid="chat-new"
-            />
-          )}
+          <IconButton
+            icon={SquarePen}
+            label="New chat"
+            tip="Start a new chat"
+            size="sm"
+            onClick={startNewSession}
+            data-testid="chat-new"
+          />
           <IconButton icon={X} label="Close chat" tip="Close chat" size="sm" onClick={onClose} data-testid="chat-close" />
         </div>
       </header>
-      <div className="og-chat__controls">
-        {session && (
-          <select
-            className="og-chat__model"
-            aria-label="Model"
-            data-testid="chat-model"
-            value={session.model ? modelRefKey(session.model) : ''}
-            disabled={busy || !hasModels}
-            onChange={(event) => {
-              const ref = parseModelRefKey(event.target.value)
-              if (!ref) return
-              void run(() => api.chat.setModel(repoPath, ref.provider, ref.id), 'The model could not be changed')()
-            }}
-          >
-            {!session.model && <option value="">No model configured</option>}
-            {[...providers].map(([providerId, group]) => (
-              <optgroup key={providerId} label={group.label}>
-                {group.models.map((model) => (
-                  <option key={modelRefKey(model)} value={modelRefKey(model)}>
-                    {model.name}
-                  </option>
-                ))}
-              </optgroup>
-            ))}
-          </select>
+      <div className={cx('og-chat__workspace', chatSessionsSidebar && 'og-chat__workspace--split')}>
+        {chatSessionsSidebar && (
+          <ChatSessionsList
+            variant="sidebar"
+            sessions={sessions}
+            activeSessionId={activeChatSessionId}
+            onSelect={selectSession}
+            onNewSession={startNewSession}
+            onRename={renameSession}
+            onArchive={archiveSession}
+            onSetUnread={setSessionUnread}
+            onDelete={deleteSession}
+          />
         )}
-        <SegmentedControl
-          label="Tool access"
-          className={cx('og-chat__access', chatAccess === 'full' && 'og-chat__access--full')}
-          value={chatAccess}
-          onChange={(next) => void updateSettings({ agents: { chatAccess: next } })}
-          options={[
-            { value: 'ask', label: 'Ask', tip: 'Ask before running commands or editing files' },
-            { value: 'full', label: 'Full access', tip: 'Run commands and edits without asking' },
-          ]}
-        />
-      </div>
-      <div className="og-chat__body">
-        <div className="og-chat__transcript-wrap">
-          <div
-            ref={scroller}
-            className="og-chat__transcript"
-            data-testid="chat-transcript"
-            onScroll={handleScroll}
-            onWheel={(event) => handleWheel(event.deltaY)}
-            onContextMenu={openTranscriptContextMenu}
-          >
-            {error && <EmptyState title="Agent chat could not start">{error}</EmptyState>}
-            {!error && !transcript && <EmptyState title="Starting agent chat…" />}
-            {transcript?.items.length === 0 && !session?.model && (
-              <EmptyState
-                title="No AI model configured"
-                actions={
-                  <Button variant="primary" size="sm" onClick={() => showPreferences('ai')} data-testid="chat-configure-ai">
-                    Configure AI…
-                  </Button>
-                }
+        <div className="og-chat__main">
+          {activeSwitcherInfo && (
+            <ChatSessionSwitcher
+              activeSession={activeSwitcherInfo}
+              sessions={sessions}
+              showBack={!chatSessionsSidebar}
+              onBack={() => setActiveChatSession(null)}
+              onSelect={selectSession}
+              onNewSession={startNewSession}
+              onRename={renameSession}
+              onArchive={archiveSession}
+              onDelete={deleteSession}
+            />
+          )}
+          <div className="og-chat__controls">
+            {listLoaded && (
+              <select
+                className="og-chat__model"
+                aria-label="Model"
+                data-testid="chat-model"
+                value={activeModel ? modelRefKey(activeModel) : ''}
+                disabled={busy || !hasModels}
+                onChange={(event) => {
+                  const ref = parseModelRefKey(event.target.value)
+                  if (!ref) return
+                  if (session && session.id === activeChatSessionId) {
+                    void run(() => api.chat.setModel(repoPath, ref.provider, ref.id, session.id), 'The model could not be changed')()
+                  } else {
+                    const picked = availableModels.find((m) => m.provider === ref.provider && m.id === ref.id) ?? null
+                    setDraftModel(picked)
+                  }
+                }}
               >
-                Add an AI provider and model in Preferences to start chatting with the agent.
-              </EmptyState>
+                {!activeModel && <option value="">No model configured</option>}
+                {[...providers].map(([providerId, group]) => (
+                  <optgroup key={providerId} label={group.label}>
+                    {group.models.map((model) => (
+                      <option key={modelRefKey(model)} value={modelRefKey(model)}>
+                        {model.name}
+                      </option>
+                    ))}
+                  </optgroup>
+                ))}
+              </select>
             )}
-            {transcript?.items.length === 0 && session?.model && (
-              <EmptyState title="Ask the agent about this checkout">
-                {chatAccess === 'full'
-                  ? `It works in ${repoPath}. Full access is on: commands and edits run without asking.`
-                  : `It works in ${repoPath}. Reading runs at once; commands and edits wait for you to allow them.`}
-              </EmptyState>
-            )}
-            {transcript &&
-              visibleTranscriptItems(transcript.items, chatMinimalView).map(({ item, index, showThinking }) => (
-                <Item key={index} item={item} showThinking={showThinking} repoPath={repoPath} openFile={openFile} />
-              ))}
-            {activity && (
-              <div className="og-chat__activity" role="status" data-testid="chat-activity">
-                <LoaderCircle className="og-btn__icon og-chat__spin og-chat__active-icon" aria-hidden />
-                <span className="og-chat__activity-label">{activity.label}</span>
-                <ElapsedTimer since={activity.since} testId="chat-activity-timer" />
+            <SegmentedControl
+              label="Tool access"
+              className={cx('og-chat__access', chatAccess === 'full' && 'og-chat__access--full')}
+              value={chatAccess}
+              onChange={(next) => void updateSettings({ agents: { chatAccess: next } })}
+              options={[
+                { value: 'ask', label: 'Ask', tip: 'Ask before running commands or editing files' },
+                { value: 'full', label: 'Full access', tip: 'Run commands and edits without asking' },
+              ]}
+            />
+          </div>
+          <div className="og-chat__body">
+            {showHomeSessionsList ? (
+              <div className="og-chat__home">
+                {error && <div className="og-chat__notice og-chat__notice--error">{error}</div>}
+                {listLoaded && !activeModel && (
+                  <div className="og-chat__home-notice">
+                    <span>No AI model configured.</span>
+                    <Button variant="primary" size="sm" onClick={() => showPreferences('ai')} data-testid="chat-configure-ai">
+                      Configure AI…
+                    </Button>
+                  </div>
+                )}
+                <ChatSessionsList
+                  variant="home"
+                  sessions={sessions}
+                  activeSessionId={activeChatSessionId}
+                  onSelect={selectSession}
+                  onRename={renameSession}
+                  onArchive={archiveSession}
+                  onSetUnread={setSessionUnread}
+                  onDelete={deleteSession}
+                />
+              </div>
+            ) : (
+              <div className="og-chat__transcript-wrap">
+                <div
+                  ref={scroller}
+                  className="og-chat__transcript"
+                  data-testid="chat-transcript"
+                  onScroll={handleScroll}
+                  onWheel={(event) => handleWheel(event.deltaY)}
+                  onContextMenu={openTranscriptContextMenu}
+                >
+                  {error && <EmptyState title="Agent chat could not start">{error}</EmptyState>}
+                  {!error && (!listLoaded || (activeChatSessionId && loadingSession && !transcript)) && (
+                    <EmptyState title="Starting agent chat…" />
+                  )}
+                  {!error && listLoaded && !loadingSession && (!activeChatSessionId || transcript?.items.length === 0) && !activeModel && (
+                    <EmptyState
+                      title="No AI model configured"
+                      actions={
+                        <Button variant="primary" size="sm" onClick={() => showPreferences('ai')} data-testid="chat-configure-ai">
+                          Configure AI…
+                        </Button>
+                      }
+                    >
+                      Add an AI provider and model in Preferences to start chatting with the agent.
+                    </EmptyState>
+                  )}
+                  {!error && listLoaded && !loadingSession && (!activeChatSessionId || transcript?.items.length === 0) && activeModel && (
+                    <EmptyState title="Ask the agent about this checkout">
+                      {chatAccess === 'full'
+                        ? `It works in ${repoPath}. Full access is on: commands and edits run without asking.`
+                        : `It works in ${repoPath}. Reading runs at once; commands and edits wait for you to allow them.`}
+                    </EmptyState>
+                  )}
+                  {transcript &&
+                    visibleTranscriptItems(transcript.items, chatMinimalView).map(({ item, index, showThinking }) => (
+                      <Item key={index} item={item} showThinking={showThinking} repoPath={repoPath} openFile={openFile} />
+                    ))}
+                  {activity && (
+                    <div className="og-chat__activity" role="status" data-testid="chat-activity">
+                      <LoaderCircle className="og-btn__icon og-chat__spin og-chat__active-icon" aria-hidden />
+                      <span className="og-chat__activity-label">{activity.label}</span>
+                      <ElapsedTimer since={activity.since} testId="chat-activity-timer" />
+                    </div>
+                  )}
+                </div>
+                {!pinned && (
+                  <button
+                    type="button"
+                    className="og-chat__jump"
+                    aria-label="Scroll to latest"
+                    title="Scroll to latest"
+                    data-testid="chat-scroll-bottom"
+                    onClick={scrollToBottom}
+                  >
+                    <ArrowDown className="og-btn__icon" aria-hidden />
+                  </button>
+                )}
               </div>
             )}
-          </div>
-          {!pinned && (
-            <button
-              type="button"
-              className="og-chat__jump"
-              aria-label="Scroll to latest"
-              title="Scroll to latest"
-              data-testid="chat-scroll-bottom"
-              onClick={scrollToBottom}
-            >
-              <ArrowDown className="og-btn__icon" aria-hidden />
-            </button>
-          )}
-        </div>
-        {gitContext.length > 0 && (
-          <section className="og-chat__context" aria-label="Chat context" data-testid="chat-context">
-            <div className="og-chat__context-head">
-              <span className="og-chat__context-label">
-                <Pin className="og-chat__context-pin" aria-hidden />
-                Context
-                <span className="og-chat__context-count">{gitContext.length}</span>
-              </span>
-              {gitContext.length > 1 && (
-                <button type="button" className="og-chat__context-clear" onClick={clearChatContext} data-testid="chat-context-clear">
-                  Clear
-                </button>
-              )}
-            </div>
-            <div className="og-chat__context-list">
-              {gitContext.map((item) => {
-                const key = gitContextKey(item)
-                const label = gitContextLabel(item)
-                const Icon = gitContextIcon(item.kind)
-                return (
-                  <span
-                    key={key}
-                    className={cx('og-chat__chip', 'og-chat__chip--git', `og-chat__chip--${item.kind}`)}
-                    data-testid="chat-context-chip"
-                    data-context-kind={item.kind}
-                    title={gitContextDetail(item)}
-                  >
-                    <Icon className="og-btn__icon" aria-hidden />
-                    <span className="og-chat__chip-name">{label}</span>
-                    <button type="button" className="og-chat__chip-remove" aria-label={`Remove ${label}`} onClick={() => removeChatContext(key)}>
-                      <X aria-hidden />
-                    </button>
+            {gitContext.length > 0 && (
+              <section className="og-chat__context" aria-label="Chat context" data-testid="chat-context">
+                <div className="og-chat__context-head">
+                  <span className="og-chat__context-label">
+                    <Pin className="og-chat__context-pin" aria-hidden />
+                    Context
+                    <span className="og-chat__context-count">{gitContext.length}</span>
                   </span>
-                )
-              })}
-            </div>
-          </section>
-        )}
-        <form
-          className={cx('og-chat__composer', dropping && 'og-chat__composer--dropping')}
-          data-testid="chat-composer"
-          onSubmit={(event) => {
-            event.preventDefault()
-            void send()
-          }}
-          onDragOver={(event) => {
-            if (!session || !event.dataTransfer.types.includes('Files')) return
-            event.preventDefault()
-            event.dataTransfer.dropEffect = 'copy'
-            setDropping(true)
-          }}
-          onDragLeave={(event) => {
-            if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDropping(false)
-          }}
-          onDrop={(event) => {
-            setDropping(false)
-            if (!session || !event.dataTransfer.files.length) return
-            event.preventDefault()
-            attachFiles([...event.dataTransfer.files])
-          }}
-        >
-          {attached.length > 0 && (
-            <div className="og-chat__attachments og-chat__attachments--pending" data-testid="chat-attachments">
-              {attached.map((item) => (
-                <span key={item.key} className={cx('og-chat__chip', item.preview && 'og-chat__chip--image')} title={'path' in item.attachment ? item.attachment.path : item.name}>
-                  {item.preview ? <img className="og-chat__chip-thumb" src={item.preview} alt="" /> : <FileText className="og-btn__icon" aria-hidden />}
-                  <span className="og-chat__chip-name">{item.name}</span>
-                  <button type="button" className="og-chat__chip-remove" aria-label={`Take off ${item.name}`} onClick={() => detach(item.key)}>
-                    <X aria-hidden />
-                  </button>
-                </span>
-              ))}
-            </div>
-          )}
-          {imagesUnsupported && session?.model && (
-            <div className="og-chat__composer-note" data-testid="chat-no-images">
-              {session.model.name} cannot be given images. Pick a model that can, or take the images off.
-            </div>
-          )}
-          <textarea
-            ref={input}
-            className="og-chat__input"
-            value={draft}
-            rows={2}
-            placeholder={
-              !session?.model
-                ? 'Configure an AI provider in Preferences to send messages…'
-                : busy
-                  ? 'Steer the agent while it works…'
-                  : 'Ask the agent to do something (Enter sends, Shift+Enter for a new line; paste or drop files to attach them)'
-            }
-            aria-label="Message to the agent"
-            data-testid="chat-input"
-            disabled={!session || !session.model}
-            onChange={(event) => setDraft(event.target.value)}
-            onPaste={paste}
-            onContextMenu={openInputContextMenu}
-            onKeyDown={(event) => {
-              if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+                  {gitContext.length > 1 && (
+                    <button type="button" className="og-chat__context-clear" onClick={clearChatContext} data-testid="chat-context-clear">
+                      Clear
+                    </button>
+                  )}
+                </div>
+                <div className="og-chat__context-list">
+                  {gitContext.map((item) => {
+                    const key = gitContextKey(item)
+                    const label = gitContextLabel(item)
+                    const Icon = gitContextIcon(item.kind)
+                    return (
+                      <span
+                        key={key}
+                        className={cx('og-chat__chip', 'og-chat__chip--git', `og-chat__chip--${item.kind}`)}
+                        data-testid="chat-context-chip"
+                        data-context-kind={item.kind}
+                        title={gitContextDetail(item)}
+                      >
+                        <Icon className="og-btn__icon" aria-hidden />
+                        <span className="og-chat__chip-name">{label}</span>
+                        <button type="button" className="og-chat__chip-remove" aria-label={`Remove ${label}`} onClick={() => removeChatContext(key)}>
+                          <X aria-hidden />
+                        </button>
+                      </span>
+                    )
+                  })}
+                </div>
+              </section>
+            )}
+            <form
+              className={cx('og-chat__composer', dropping && 'og-chat__composer--dropping')}
+              data-testid="chat-composer"
+              onSubmit={(event) => {
                 event.preventDefault()
                 void send()
-              }
-            }}
-          />
-          <div className="og-chat__composer-actions">
-            <input
-              ref={picker}
-              type="file"
-              multiple
-              hidden
-              data-testid="chat-file-input"
-              onChange={(event) => {
-                attachFiles([...(event.target.files ?? [])])
-                event.target.value = ''
               }}
-            />
-            <div className="og-chat__composer-left">
-              <IconButton icon={Paperclip} label="Attach files" size="sm" disabled={!session || !session.model} onClick={() => picker.current?.click()} data-testid="chat-attach" />
-              <IconButton
-                icon={GitBranch}
-                label="Attach git context"
-                tip="Attach commit, branch, worktree, or changed file"
-                size="sm"
-                onClick={(event) => openGitContextMenu(event.currentTarget)}
-                data-testid="chat-attach-git"
+              onDragOver={(event) => {
+                if (!listLoaded || !activeModel || !event.dataTransfer.types.includes('Files')) return
+                event.preventDefault()
+                event.dataTransfer.dropEffect = 'copy'
+                setDropping(true)
+              }}
+              onDragLeave={(event) => {
+                if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDropping(false)
+              }}
+              onDrop={(event) => {
+                setDropping(false)
+                if (!listLoaded || !activeModel || !event.dataTransfer.files.length) return
+                event.preventDefault()
+                attachFiles([...event.dataTransfer.files])
+              }}
+            >
+              {attached.length > 0 && (
+                <div className="og-chat__attachments og-chat__attachments--pending" data-testid="chat-attachments">
+                  {attached.map((item) => (
+                    <span key={item.key} className={cx('og-chat__chip', item.preview && 'og-chat__chip--image')} title={'path' in item.attachment ? item.attachment.path : item.name}>
+                      {item.preview ? <img className="og-chat__chip-thumb" src={item.preview} alt="" /> : <FileText className="og-btn__icon" aria-hidden />}
+                      <span className="og-chat__chip-name">{item.name}</span>
+                      <button type="button" className="og-chat__chip-remove" aria-label={`Take off ${item.name}`} onClick={() => detach(item.key)}>
+                        <X aria-hidden />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
+              {imagesUnsupported && activeModel && (
+                <div className="og-chat__composer-note" data-testid="chat-no-images">
+                  {activeModel.name} cannot be given images. Pick a model that can, or take the images off.
+                </div>
+              )}
+              <textarea
+                ref={input}
+                className="og-chat__input"
+                value={draft}
+                rows={2}
+                placeholder={
+                  !activeModel
+                    ? 'Configure an AI provider in Preferences to send messages…'
+                    : busy
+                      ? 'Steer the agent while it works…'
+                      : 'Ask the agent to do something (Enter sends, Shift+Enter for a new line; paste or drop files to attach them)'
+                }
+                aria-label="Message to the agent"
+                data-testid="chat-input"
+                disabled={!listLoaded || !activeModel}
+                onChange={(event) => setDraft(event.target.value)}
+                onPaste={paste}
+                onContextMenu={openInputContextMenu}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+                    event.preventDefault()
+                    void send()
+                  }
+                }}
               />
-            </div>
-            {busy && (
-              <Button type="button" size="sm" variant="danger" icon={Square} onClick={run(() => api.chat.abort(repoPath), 'The agent could not be stopped')} data-testid="chat-stop">
-                Stop
-              </Button>
-            )}
-            <Button type="submit" size="sm" variant="primary" icon={Send} disabled={!canSend} data-testid="chat-send">
-              Send
-            </Button>
+              <div className="og-chat__composer-actions">
+                <input
+                  ref={picker}
+                  type="file"
+                  multiple
+                  hidden
+                  data-testid="chat-file-input"
+                  onChange={(event) => {
+                    attachFiles([...(event.target.files ?? [])])
+                    event.target.value = ''
+                  }}
+                />
+                <div className="og-chat__composer-left">
+                  <IconButton icon={Paperclip} label="Attach files" size="sm" disabled={!listLoaded || !activeModel} onClick={() => picker.current?.click()} data-testid="chat-attach" />
+                  <IconButton
+                    icon={GitBranch}
+                    label="Attach git context"
+                    tip="Attach commit, branch, worktree, or changed file"
+                    size="sm"
+                    onClick={(event) => openGitContextMenu(event.currentTarget)}
+                    data-testid="chat-attach-git"
+                  />
+                </div>
+                {busy && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="danger"
+                    icon={Square}
+                    onClick={run(() => api.chat.abort(repoPath, activeSessionIdRef.current ?? undefined), 'The agent could not be stopped')}
+                    data-testid="chat-stop"
+                  >
+                    Stop
+                  </Button>
+                )}
+                <Button type="submit" size="sm" variant="primary" icon={Send} disabled={!canSend} data-testid="chat-send">
+                  Send
+                </Button>
+              </div>
+            </form>
           </div>
-        </form>
+        </div>
       </div>
     </div>
   )

@@ -1,38 +1,74 @@
 /**
- * Built-in agent chat: manages one interactive session per checkout on top of
- * the black-box `AiBackend`. Session events are broadcast as `chat:event`, and
- * transcripts live here so reopening the panel restores the conversation.
+ * Built-in agent chat: manages multiple persisted interactive sessions per
+ * checkout on top of the black-box `AiBackend`. Session events are broadcast as
+ * `chat:event` and session list changes as `chat:sessions`.
  */
 import { randomUUID } from 'node:crypto'
-import type { AgentChatApi } from '../shared/api'
+import { existsSync, mkdirSync, promises as fs, writeFileSync } from 'node:fs'
+import path from 'node:path'
 import {
   applyAgentChatEvent,
   EMPTY_TRANSCRIPT,
+  hasPendingApproval,
   requiresApproval,
+  sanitizePersistedTranscript,
   toolSummary,
   type AgentAccessMode,
   type AgentApproval,
   type AgentChatEvent,
+  type AgentModelInfo,
   type AgentSessionInfo,
+  type AgentSessionSummary,
   type AgentTranscript,
 } from '../shared/agentChat'
-import type { AiSettings } from '../shared/types'
+import type { AgentChatApi } from '../shared/api'
+import { isChatModelDisabled } from '../shared/settings'
+import type { AiModelRef, AiSettings, AppEvents } from '../shared/types'
+import { fallbackSessionMeta, parseAgentSessionMeta, SESSION_META_SYSTEM } from './ai'
 import type { AgentChatSessionHandle, AiBackend } from './aiBackend'
-import { broadcast } from './rpc'
 import { logger } from './log'
+import { broadcast } from './rpc'
 
 const log = logger('chat')
 
-interface Session {
+interface StoredSessionMeta {
+  id: string
   cwd: string
+  title: string
+  titleManual: boolean
+  createdAt: number
+  updatedAt: number
+  archived: boolean
+  unread: boolean
+  model: AgentModelInfo | null
+  piSessionFile?: string
+  messageCount: number
+}
+
+interface LiveSession {
+  id: string
+  cwd: string
+  normCwd: string
+  committed: boolean
+  title: string
+  titleManual: boolean
+  createdAt: number
+  updatedAt: number
+  archived: boolean
+  unread: boolean
   handle: AgentChatSessionHandle
   transcript: AgentTranscript
   /** Tools the user allowed for the rest of the session. */
   alwaysAllowed: Set<string>
   unsubscribe: () => void
+  firstPromptText: string
+  firstAttachmentNames: string[]
+  aiTitleAttempted: boolean
+  disposed: boolean
 }
 
 interface PendingApproval {
+  sessionId: string
   cwd: string
   tool: string
   resolve: (answer: AgentApproval) => void
@@ -42,6 +78,73 @@ export interface CreateAgentChatOptions {
   backend: AiBackend
   initialAccess?: AgentAccessMode
   initialSettings?: AiSettings
+  /** Directory under the active profile where session metadata and transcripts are persisted. */
+  storageDir?: () => string
+  /** Optional event broadcaster override (useful in unit tests outside Electron). */
+  emitEvent?: <K extends 'chat:event' | 'chat:sessions'>(event: K, payload: AppEvents[K]) => void
+}
+
+function normalizeCwd(cwd: string): string {
+  const cleaned = cwd.replace(/\\/g, '/').replace(/\/+$/, '')
+  return cleaned || '/'
+}
+
+function countUserMessages(transcript: AgentTranscript): number {
+  let count = 0
+  for (const item of transcript.items) if (item.kind === 'user') count++
+  return count
+}
+
+function parseStoredModel(raw: unknown): AgentModelInfo | null {
+  if (!raw || typeof raw !== 'object') return null
+  const item = raw as Record<string, unknown>
+  const provider = typeof item.provider === 'string' ? item.provider.trim() : ''
+  const id = typeof item.id === 'string' ? item.id.trim() : ''
+  if (!provider || !id) return null
+  return {
+    provider,
+    ...(typeof item.providerName === 'string' && item.providerName.trim() ? { providerName: item.providerName.trim() } : {}),
+    id,
+    name: typeof item.name === 'string' && item.name.trim() ? item.name.trim() : id,
+    images: Boolean(item.images),
+    ...(typeof item.reasoning === 'boolean' ? { reasoning: item.reasoning } : {}),
+  }
+}
+
+function parseStoredIndex(raw: unknown): StoredSessionMeta[] {
+  if (!Array.isArray(raw)) return []
+  const seen = new Set<string>()
+  const parsed: StoredSessionMeta[] = []
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object') continue
+    const item = entry as Record<string, unknown>
+    const id = typeof item.id === 'string' ? item.id.trim() : ''
+    const cwd = typeof item.cwd === 'string' ? item.cwd.trim() : ''
+    if (!id || !cwd || seen.has(id)) continue
+    seen.add(id)
+    const createdAt = typeof item.createdAt === 'number' && Number.isFinite(item.createdAt) ? item.createdAt : Date.now()
+    const updatedAt = typeof item.updatedAt === 'number' && Number.isFinite(item.updatedAt) ? item.updatedAt : createdAt
+    parsed.push({
+      id,
+      cwd,
+      title: typeof item.title === 'string' && item.title.trim() ? item.title.trim() : 'New session',
+      titleManual: Boolean(item.titleManual),
+      createdAt,
+      updatedAt,
+      archived: Boolean(item.archived),
+      unread: Boolean(item.unread),
+      model: parseStoredModel(item.model),
+      ...(typeof item.piSessionFile === 'string' && item.piSessionFile.trim() ? { piSessionFile: item.piSessionFile.trim() } : {}),
+      messageCount: typeof item.messageCount === 'number' && Number.isFinite(item.messageCount) ? Math.max(0, Math.floor(item.messageCount)) : 0,
+    })
+  }
+  return parsed
+}
+
+function parseStoredTranscript(raw: unknown): AgentTranscript {
+  if (!raw || typeof raw !== 'object') return EMPTY_TRANSCRIPT
+  const items = Array.isArray((raw as { items?: unknown }).items) ? ((raw as { items: AgentTranscript['items'] }).items) : []
+  return sanitizePersistedTranscript({ items, busy: false })
 }
 
 export function createAgentChatApi(options: CreateAgentChatOptions): {
@@ -52,27 +155,262 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
 } {
   let accessMode: AgentAccessMode = options.initialAccess ?? 'ask'
   let aiSettings: AiSettings | undefined = options.initialSettings
+  const emitAppEvent = options.emitEvent ?? broadcast
 
-  const sessions = new Map<string, Promise<Session>>()
+  const records = new Map<string, StoredSessionMeta>()
+  const liveSessions = new Map<string, Promise<LiveSession>>()
+  const resolvedLive = new Map<string, LiveSession>()
+  const activeByCwd = new Map<string, string>()
   const approvals = new Map<string, PendingApproval>()
+  const dirtyTranscripts = new Set<string>()
+  let indexDirty = false
+  let loadedPromise: Promise<void> | null = null
+  let writeQueue: Promise<void> = Promise.resolve()
+  let tempSeq = 0
+  let closed = false
+
+  function storagePaths(): { root: string; indexFile: string; transcriptsDir: string; piDir: string } | null {
+    const root = options.storageDir?.()
+    if (!root) return null
+    return {
+      root,
+      indexFile: path.join(root, 'index.json'),
+      transcriptsDir: path.join(root, 'transcripts'),
+      piDir: path.join(root, 'pi'),
+    }
+  }
+
+  async function writeAtomic(target: string, content: string): Promise<void> {
+    await fs.mkdir(path.dirname(target), { recursive: true })
+    const tmp = `${target}.${process.pid}.${Date.now()}.${++tempSeq}.tmp`
+    await fs.writeFile(tmp, content, 'utf8')
+    await fs.rename(tmp, target)
+  }
+
+  function enqueueWrite(task: () => Promise<void>): void {
+    writeQueue = writeQueue.then(task).catch((error: unknown) => {
+      log.warn('could not persist chat session data', { error })
+    })
+  }
+
+  function saveIndex(): void {
+    const paths = storagePaths()
+    if (!paths || closed) return
+    indexDirty = true
+    const snapshot = JSON.stringify([...records.values()], null, 2) + '\n'
+    enqueueWrite(async () => {
+      await writeAtomic(paths.indexFile, snapshot)
+      indexDirty = false
+    })
+  }
+
+  function saveTranscript(session: LiveSession): void {
+    const paths = storagePaths()
+    if (!paths || !session.committed || closed) return
+    dirtyTranscripts.add(session.id)
+    const file = path.join(paths.transcriptsDir, `${session.id}.json`)
+    const snapshot = JSON.stringify(session.transcript)
+    enqueueWrite(async () => {
+      if (!records.has(session.id)) {
+        dirtyTranscripts.delete(session.id)
+        return
+      }
+      await writeAtomic(file, snapshot)
+      dirtyTranscripts.delete(session.id)
+    })
+  }
+
+  async function ensureLoaded(): Promise<void> {
+    if (!loadedPromise) {
+      loadedPromise = (async () => {
+        const paths = storagePaths()
+        if (!paths) return
+        try {
+          const raw = JSON.parse(await fs.readFile(paths.indexFile, 'utf8')) as unknown
+          for (const meta of parseStoredIndex(raw)) {
+            records.set(meta.id, meta)
+          }
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+            log.warn('chat session index unreadable; starting fresh', { error })
+          }
+        }
+      })()
+    }
+    await loadedPromise
+  }
+
+  function piRelativePath(handle: AgentChatSessionHandle): string | undefined {
+    const paths = storagePaths()
+    if (!paths || !handle.sessionFile) return undefined
+    const rel = path.relative(paths.piDir, handle.sessionFile)
+    return rel && !rel.startsWith('..') && !path.isAbsolute(rel) ? rel : path.basename(handle.sessionFile)
+  }
+
+  function syncRecord(session: LiveSession): void {
+    if (!session.committed) return
+    const existing = records.get(session.id)
+    const piSessionFile = piRelativePath(session.handle) ?? existing?.piSessionFile
+    records.set(session.id, {
+      id: session.id,
+      cwd: session.cwd,
+      title: session.title,
+      titleManual: session.titleManual,
+      createdAt: session.createdAt,
+      updatedAt: session.updatedAt,
+      archived: session.archived,
+      unread: session.unread,
+      model: session.handle.model ?? existing?.model ?? null,
+      ...(piSessionFile ? { piSessionFile } : {}),
+      messageCount: countUserMessages(session.transcript),
+    })
+  }
+
+  function summaryOfRecord(meta: StoredSessionMeta): AgentSessionSummary {
+    const live = resolvedLive.get(meta.id)
+    if (live && !live.disposed) {
+      return {
+        id: live.id,
+        cwd: live.cwd,
+        title: live.title,
+        titleManual: live.titleManual,
+        createdAt: live.createdAt,
+        updatedAt: live.updatedAt,
+        archived: live.archived,
+        unread: live.unread,
+        busy: live.transcript.busy,
+        waitingApproval: hasPendingApproval(live.transcript),
+        model: live.handle.model ?? meta.model,
+        messageCount: countUserMessages(live.transcript),
+      }
+    }
+    return {
+      id: meta.id,
+      cwd: meta.cwd,
+      title: meta.title,
+      titleManual: meta.titleManual,
+      createdAt: meta.createdAt,
+      updatedAt: meta.updatedAt,
+      archived: meta.archived,
+      unread: meta.unread,
+      busy: false,
+      waitingApproval: false,
+      model: meta.model,
+      messageCount: meta.messageCount,
+    }
+  }
+
+  function summariesForCwd(cwd: string): AgentSessionSummary[] {
+    const norm = normalizeCwd(cwd)
+    const list: AgentSessionSummary[] = []
+    for (const meta of records.values()) {
+      if (normalizeCwd(meta.cwd) === norm) list.push(summaryOfRecord(meta))
+    }
+    list.sort((a, b) => b.updatedAt - a.updatedAt || b.createdAt - a.createdAt)
+    return list
+  }
+
+  function broadcastSessions(cwd: string): void {
+    emitAppEvent('chat:sessions', { cwd, sessions: summariesForCwd(cwd) })
+  }
+
+  async function generateAiTitle(session: LiveSession): Promise<void> {
+    const model = session.handle.model
+    if (!model || session.disposed || session.titleManual || !records.has(session.id)) return
+    const prompt = session.firstPromptText.trim()
+    const attachments = session.firstAttachmentNames
+    if (!prompt && attachments.length === 0) return
+    const fallback = fallbackSessionMeta(prompt, attachments, [], false)
+    const parts = [
+      'Generate sessionName only (omit branchName).',
+      prompt ? `Prompt:\n${prompt.slice(0, 2000)}` : '',
+      attachments.length > 0 ? `Attached files: ${attachments.join(', ')}` : '',
+    ].filter(Boolean)
+    try {
+      const result = await options.backend.complete({
+        system: SESSION_META_SYSTEM,
+        prompt: parts.join('\n\n'),
+        model: { provider: model.provider, id: model.id },
+        timeoutMs: 15_000,
+      })
+      if (session.disposed || session.titleManual || !records.has(session.id)) return
+      const parsed = parseAgentSessionMeta(result.text, fallback, [], false)
+      if (parsed.sessionName && parsed.sessionName !== session.title) {
+        session.title = parsed.sessionName
+        syncRecord(session)
+        saveIndex()
+        broadcastSessions(session.cwd)
+      }
+    } catch {
+      // Naming is best-effort; keep the immediate local fallback title on failure.
+    }
+  }
 
   /** Fold `event` into the session's transcript and tell the windows. */
-  function emit(session: Session, event: AgentChatEvent): void {
+  function emit(session: LiveSession, event: AgentChatEvent): void {
+    if (session.disposed) return
     const stamped: AgentChatEvent = event.at === undefined ? { ...event, at: Date.now() } : event
-    // Everything but the streamed text, which would be a line a word.
     if (stamped.type !== 'text' && stamped.type !== 'thinking') {
       const level = (stamped.type === 'notice' && stamped.tone === 'error') || (stamped.type === 'message_end' && stamped.error) ? 'warn' : 'debug'
-      log[level](`event ${stamped.type}`, { cwd: session.cwd, event: stamped })
+      log[level](`event ${stamped.type}`, { cwd: session.cwd, sessionId: session.id, event: stamped })
     }
     session.transcript = applyAgentChatEvent(session.transcript, stamped)
-    broadcast('chat:event', { cwd: session.cwd, event: stamped })
+
+    if (stamped.type === 'user') {
+      if (!session.committed) {
+        session.committed = true
+        session.firstPromptText = stamped.text
+        session.firstAttachmentNames = (stamped.attachments ?? []).map((item) => item.name)
+        if (!session.titleManual) {
+          session.title = fallbackSessionMeta(stamped.text, session.firstAttachmentNames, [], false).sessionName || 'New session'
+        }
+      }
+      session.updatedAt = stamped.at ?? Date.now()
+      session.unread = false
+      syncRecord(session)
+      saveIndex()
+      saveTranscript(session)
+      broadcastSessions(session.cwd)
+    }
+
+    emitAppEvent('chat:event', { cwd: session.cwd, sessionId: session.id, event: stamped })
+
+    if (stamped.type === 'settled') {
+      denyPending(session.id)
+      session.updatedAt = stamped.at ?? Date.now()
+      if (session.committed) {
+        if (!stamped.aborted) session.unread = true
+        syncRecord(session)
+        saveIndex()
+        saveTranscript(session)
+        broadcastSessions(session.cwd)
+        if (!stamped.aborted && !session.titleManual && !session.aiTitleAttempted) {
+          session.aiTitleAttempted = true
+          void generateAiTitle(session)
+        }
+      }
+    } else if (stamped.type === 'approval' || stamped.type === 'approval_done') {
+      if (session.committed) {
+        session.updatedAt = stamped.at ?? Date.now()
+        syncRecord(session)
+        broadcastSessions(session.cwd)
+        if (stamped.type === 'approval_done') saveTranscript(session)
+      }
+    } else if (stamped.type === 'message_end' || stamped.type === 'tool_end' || stamped.type === 'notice') {
+      if (session.committed) {
+        session.updatedAt = stamped.at ?? Date.now()
+        syncRecord(session)
+        saveTranscript(session)
+      }
+    }
   }
 
   /** Ask the user about a tool call, and wait for the answer. */
-  function askUser(session: Session, toolCallId: string, tool: string, summary: string): Promise<AgentApproval> {
+  function askUser(session: LiveSession, toolCallId: string, tool: string, summary: string): Promise<AgentApproval> {
     const requestId = randomUUID()
     return new Promise<AgentApproval>((resolve) => {
       approvals.set(requestId, {
+        sessionId: session.id,
         cwd: session.cwd,
         tool,
         resolve: (answer) => {
@@ -85,9 +423,9 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
     })
   }
 
-  /** Deny every tool call of a checkout that still waits, as happens when its run stops. */
-  function denyPending(cwd: string): void {
-    for (const pending of [...approvals.values()]) if (pending.cwd === cwd) pending.resolve('deny')
+  /** Deny every tool call of a session that still waits, as happens when its run stops. */
+  function denyPending(sessionId: string): void {
+    for (const pending of [...approvals.values()]) if (pending.sessionId === sessionId) pending.resolve('deny')
   }
 
   /** Allow every tool call currently waiting, as when switching to full access. */
@@ -95,65 +433,221 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
     for (const pending of [...approvals.values()]) pending.resolve('once')
   }
 
-  async function createSession(cwd: string): Promise<Session> {
-    log.info('starting session', { cwd })
-    let session: Session | null = null
+  async function startLiveSession(params: {
+    id: string
+    cwd: string
+    committed: boolean
+    title: string
+    titleManual: boolean
+    createdAt: number
+    updatedAt: number
+    archived: boolean
+    unread: boolean
+    transcript: AgentTranscript
+    preferredModel?: AiModelRef | null
+    piSessionFile?: string
+  }): Promise<LiveSession> {
+    const paths = storagePaths()
+    const resolvedPiFile = paths && params.piSessionFile ? path.join(paths.piDir, params.piSessionFile) : undefined
+    log.info('starting session', { cwd: params.cwd, sessionId: params.id, committed: params.committed })
+    let session: LiveSession | null = null
     const handle = await options.backend.createChatSession({
-      cwd,
-      preferredModel: aiSettings?.chatModel ?? aiSettings?.defaultModel ?? null,
+      cwd: params.cwd,
+      preferredModel: params.preferredModel ?? aiSettings?.chatModel ?? aiSettings?.defaultModel ?? null,
+      ...(paths ? { sessionDir: paths.piDir, sessionId: params.id } : {}),
+      ...(resolvedPiFile && existsSync(resolvedPiFile) ? { sessionFile: resolvedPiFile } : {}),
       beforeToolCall: async (call) => {
-        if (!session || !requiresApproval(call.toolName, accessMode) || session.alwaysAllowed.has(call.toolName)) return undefined
+        if (!session || session.disposed || !requiresApproval(call.toolName, accessMode) || session.alwaysAllowed.has(call.toolName)) return undefined
         const answer = await askUser(session, call.toolCallId, call.toolName, toolSummary(call.toolName, call.input))
         if (answer === 'always') session.alwaysAllowed.add(call.toolName)
         return answer === 'deny' ? { block: true, reason: 'The user did not allow this.' } : undefined
       },
     })
 
-    const created: Session = { cwd, handle, transcript: EMPTY_TRANSCRIPT, alwaysAllowed: new Set(), unsubscribe: () => undefined }
-    created.unsubscribe = handle.subscribe((event) => {
-      if (event.type === 'settled') denyPending(created.cwd)
-      emit(created, event)
-    })
+    const created: LiveSession = {
+      id: params.id,
+      cwd: params.cwd,
+      normCwd: normalizeCwd(params.cwd),
+      committed: params.committed,
+      title: params.title,
+      titleManual: params.titleManual,
+      createdAt: params.createdAt,
+      updatedAt: params.updatedAt,
+      archived: params.archived,
+      unread: params.unread,
+      handle,
+      transcript: params.transcript,
+      alwaysAllowed: new Set(),
+      unsubscribe: () => undefined,
+      firstPromptText: '',
+      firstAttachmentNames: [],
+      aiTitleAttempted: params.committed,
+      disposed: false,
+    }
+    created.unsubscribe = handle.subscribe((event) => emit(created, event))
     session = created
-    log.info('session started', { cwd, model: handle.model })
+    resolvedLive.set(created.id, created)
+    log.info('session started', { cwd: params.cwd, sessionId: created.id, model: handle.model })
     return created
   }
 
-  function sessionOf(cwd: string): Promise<Session> {
-    let session = sessions.get(cwd)
-    if (!session) {
-      session = createSession(cwd)
-      // One that failed to start is tried again next time.
-      session.catch((error: unknown) => {
-        log.error('session failed to start', { cwd, error })
-        sessions.delete(cwd)
-      })
-      sessions.set(cwd, session)
+  async function loadTranscriptFromDisk(id: string): Promise<AgentTranscript> {
+    const paths = storagePaths()
+    if (!paths) return EMPTY_TRANSCRIPT
+    try {
+      const raw = JSON.parse(await fs.readFile(path.join(paths.transcriptsDir, `${id}.json`), 'utf8')) as unknown
+      return parseStoredTranscript(raw)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        log.warn('chat transcript unreadable; starting empty transcript', { sessionId: id, error })
+      }
+      return EMPTY_TRANSCRIPT
     }
-    return session
   }
 
-  async function info(session: Session): Promise<AgentSessionInfo> {
+  function hydrateRecord(meta: StoredSessionMeta): Promise<LiveSession> {
+    const existing = liveSessions.get(meta.id)
+    if (existing) return existing
+    const pending = (async () => {
+      const transcript = await loadTranscriptFromDisk(meta.id)
+      return startLiveSession({
+        id: meta.id,
+        cwd: meta.cwd,
+        committed: true,
+        title: meta.title,
+        titleManual: meta.titleManual,
+        createdAt: meta.createdAt,
+        updatedAt: meta.updatedAt,
+        archived: meta.archived,
+        unread: meta.unread,
+        transcript,
+        preferredModel: meta.model ? { provider: meta.model.provider, id: meta.model.id } : null,
+        piSessionFile: meta.piSessionFile,
+      })
+    })()
+    pending.catch((error: unknown) => {
+      log.error('session failed to hydrate', { sessionId: meta.id, cwd: meta.cwd, error })
+      liveSessions.delete(meta.id)
+      resolvedLive.delete(meta.id)
+    })
+    liveSessions.set(meta.id, pending)
+    return pending
+  }
+
+  function createDraft(cwd: string, model?: AiModelRef | null): Promise<LiveSession> {
+    const id = randomUUID()
+    const now = Date.now()
+    const pending = startLiveSession({
+      id,
+      cwd,
+      committed: false,
+      title: 'New session',
+      titleManual: false,
+      createdAt: now,
+      updatedAt: now,
+      archived: false,
+      unread: false,
+      transcript: EMPTY_TRANSCRIPT,
+      preferredModel: model,
+    })
+    pending.catch((error: unknown) => {
+      log.error('session failed to start', { cwd, sessionId: id, error })
+      liveSessions.delete(id)
+      resolvedLive.delete(id)
+    })
+    liveSessions.set(id, pending)
+    activeByCwd.set(normalizeCwd(cwd), id)
+    return pending
+  }
+
+  async function resolveSession(cwd: string, sessionId?: string, createIfMissing = true): Promise<LiveSession | null> {
+    await ensureLoaded()
+    const norm = normalizeCwd(cwd)
+    if (sessionId) {
+      const live = liveSessions.get(sessionId)
+      if (live) {
+        const s = await live
+        activeByCwd.set(norm, s.id)
+        return s
+      }
+      const meta = records.get(sessionId)
+      if (!meta) throw new Error('Chat session not found.')
+      const s = await hydrateRecord(meta)
+      activeByCwd.set(norm, s.id)
+      return s
+    }
+
+    const activeId = activeByCwd.get(norm)
+    if (activeId) {
+      const live = liveSessions.get(activeId)
+      if (live) return live
+      const meta = records.get(activeId)
+      if (meta) return hydrateRecord(meta)
+    }
+
+    if (!createIfMissing) return null
+    return createDraft(cwd)
+  }
+
+  async function info(session: LiveSession): Promise<AgentSessionInfo> {
     const models = await options.backend.listChatModels()
     return {
+      id: session.id,
       cwd: session.cwd,
+      title: session.title,
+      titleManual: session.titleManual,
+      createdAt: session.createdAt,
+      updatedAt: session.updatedAt,
+      archived: session.archived,
+      unread: session.unread,
       transcript: session.transcript,
       model: session.handle.model,
       models,
     }
   }
 
-  function dispose(session: Session): void {
-    denyPending(session.cwd)
+  function disposeSession(session: LiveSession): void {
+    if (session.disposed) return
+    session.disposed = true
+    denyPending(session.id)
     session.unsubscribe()
     session.handle.dispose()
+    resolvedLive.delete(session.id)
+  }
+
+  async function defaultChatModel(): Promise<AgentModelInfo | null> {
+    const preferred = aiSettings?.chatModel ?? aiSettings?.defaultModel ?? null
+    const resolved = await options.backend.resolveModel(preferred)
+    if (resolved && (!aiSettings || !isChatModelDisabled(aiSettings, resolved))) return resolved
+    const chatModels = await options.backend.listChatModels()
+    return chatModels[0] ?? null
   }
 
   const api: AgentChatApi = {
-    open: async (cwd) => info(await sessionOf(cwd)),
+    list: async (cwd) => {
+      await ensureLoaded()
+      const [models, defaultModel] = await Promise.all([options.backend.listChatModels(), defaultChatModel()])
+      return {
+        cwd,
+        sessions: summariesForCwd(cwd),
+        defaultModel,
+        models,
+      }
+    },
 
-    prompt: async (cwd, text, attachments = []) => {
-      const session = await sessionOf(cwd)
+    open: async (cwd, sessionId) => {
+      const session = await resolveSession(cwd, sessionId, true)
+      return info(session!)
+    },
+
+    create: async (cwd, model) => {
+      await ensureLoaded()
+      const created = await createDraft(cwd, model)
+      return info(created)
+    },
+
+    prompt: async (cwd, text, attachments = [], sessionId) => {
+      const session = (await resolveSession(cwd, sessionId, true))!
       const model = session.handle.model
       if (!model) throw new Error('No AI model is configured. Add a provider and model in Preferences › AI.')
       // Read before anything is shown, so that a file that cannot be read leaves the message unsent.
@@ -169,30 +663,151 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
       }
       // The run is reported by its events; the call returns once it has started.
       session.handle.prompt(message, images).catch((error: unknown) => {
-        log.error('prompt failed', { cwd, model, error })
+        log.error('prompt failed', { cwd: session.cwd, sessionId: session.id, model, error })
         emit(session, { type: 'notice', tone: 'error', text: error instanceof Error ? error.message : String(error) })
         emit(session, { type: 'settled', aborted: false })
       })
     },
 
-    abort: async (cwd) => {
-      const session = await sessions.get(cwd)
+    abort: async (cwd, sessionId) => {
+      const session = await resolveSession(cwd, sessionId, false)
       if (!session) return
-      denyPending(cwd)
+      denyPending(session.id)
       await session.handle.abort()
     },
 
-    reset: async (cwd) => {
-      const old = sessions.get(cwd)
-      sessions.delete(cwd)
-      if (old) dispose(await old)
-      return info(await sessionOf(cwd))
+    reset: async (cwd, sessionId) => {
+      await ensureLoaded()
+      const norm = normalizeCwd(cwd)
+      const targetId = sessionId ?? activeByCwd.get(norm)
+      if (targetId) {
+        const old = liveSessions.get(targetId)
+        if (old) {
+          const loaded = await old.catch(() => null)
+          if (loaded && !loaded.committed) {
+            liveSessions.delete(targetId)
+            disposeSession(loaded)
+          }
+        }
+      }
+      const next = await createDraft(cwd)
+      return info(next)
     },
 
-    setModel: async (cwd, provider, id) => {
-      const session = await sessionOf(cwd)
+    setModel: async (cwd, provider, id, sessionId) => {
+      const session = (await resolveSession(cwd, sessionId, true))!
       await session.handle.setModel(provider, id)
+      if (session.committed) {
+        syncRecord(session)
+        saveIndex()
+        broadcastSessions(session.cwd)
+      }
       return info(session)
+    },
+
+    rename: async (cwd, sessionId, title) => {
+      await ensureLoaded()
+      const trimmed = title.trim().replace(/\s+/g, ' ').slice(0, 80)
+      if (!trimmed) throw new Error('Session name cannot be empty.')
+      const livePromise = liveSessions.get(sessionId)
+      const live = livePromise ? await livePromise.catch(() => null) : null
+      if (live && !live.disposed) {
+        live.title = trimmed
+        live.titleManual = true
+        if (live.committed) {
+          syncRecord(live)
+          saveIndex()
+          broadcastSessions(live.cwd)
+        }
+        return summaryOfRecord(records.get(sessionId) ?? {
+          id: live.id,
+          cwd: live.cwd,
+          title: live.title,
+          titleManual: live.titleManual,
+          createdAt: live.createdAt,
+          updatedAt: live.updatedAt,
+          archived: live.archived,
+          unread: live.unread,
+          model: live.handle.model,
+          messageCount: countUserMessages(live.transcript),
+        })
+      }
+      const meta = records.get(sessionId)
+      if (!meta) throw new Error('Chat session not found.')
+      const updated: StoredSessionMeta = { ...meta, title: trimmed, titleManual: true }
+      records.set(sessionId, updated)
+      saveIndex()
+      broadcastSessions(meta.cwd || cwd)
+      return summaryOfRecord(updated)
+    },
+
+    setArchived: async (cwd, sessionId, archived) => {
+      await ensureLoaded()
+      const livePromise = liveSessions.get(sessionId)
+      const live = livePromise ? await livePromise.catch(() => null) : null
+      if (live && !live.disposed) {
+        live.archived = archived
+        if (live.committed) {
+          syncRecord(live)
+          saveIndex()
+          broadcastSessions(live.cwd)
+        }
+      }
+      const meta = records.get(sessionId)
+      if (!meta) throw new Error('Chat session not found.')
+      const updated: StoredSessionMeta = { ...meta, archived }
+      records.set(sessionId, updated)
+      saveIndex()
+      broadcastSessions(meta.cwd || cwd)
+      return summaryOfRecord(updated)
+    },
+
+    setUnread: async (cwd, sessionId, unread) => {
+      await ensureLoaded()
+      const livePromise = liveSessions.get(sessionId)
+      const live = livePromise ? await livePromise.catch(() => null) : null
+      if (live && !live.disposed) {
+        live.unread = unread
+        if (live.committed) {
+          syncRecord(live)
+          saveIndex()
+          broadcastSessions(live.cwd)
+        }
+      }
+      const meta = records.get(sessionId)
+      if (!meta) throw new Error('Chat session not found.')
+      const updated: StoredSessionMeta = { ...meta, unread }
+      records.set(sessionId, updated)
+      saveIndex()
+      broadcastSessions(meta.cwd || cwd)
+      return summaryOfRecord(updated)
+    },
+
+    delete: async (cwd, sessionId) => {
+      await ensureLoaded()
+      const norm = normalizeCwd(cwd)
+      const livePromise = liveSessions.get(sessionId)
+      liveSessions.delete(sessionId)
+      if (livePromise) {
+        const live = await livePromise.catch(() => null)
+        if (live) {
+          if (live.handle.isStreaming) await live.handle.abort().catch(() => undefined)
+          disposeSession(live)
+        }
+      }
+      const existing = records.get(sessionId)
+      records.delete(sessionId)
+      if (activeByCwd.get(norm) === sessionId) activeByCwd.delete(norm)
+      saveIndex()
+
+      const paths = storagePaths()
+      if (paths) {
+        await fs.rm(path.join(paths.transcriptsDir, `${sessionId}.json`), { force: true }).catch(() => undefined)
+        if (existing?.piSessionFile) {
+          await fs.rm(path.join(paths.piDir, existing.piSessionFile), { force: true }).catch(() => undefined)
+        }
+      }
+      broadcastSessions(existing?.cwd || cwd)
     },
 
     answer: async (requestId, answer) => {
@@ -209,16 +824,51 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
     syncSettings: async (ai) => {
       aiSettings = ai
       const preferred = ai.chatModel ?? ai.defaultModel ?? null
+      const touchedCwds = new Set<string>()
       await Promise.all(
-        [...sessions.values()].map(async (entry) => {
+        [...liveSessions.values()].map(async (entry) => {
           const session = await entry.catch(() => null)
-          if (session) await session.handle.syncModel(preferred).catch((error: unknown) => log.warn('could not sync session model', { cwd: session.cwd, error }))
+          if (!session || session.disposed) return
+          await session.handle.syncModel(preferred).catch((error: unknown) => log.warn('could not sync session model', { cwd: session.cwd, sessionId: session.id, error }))
+          if (session.committed) {
+            syncRecord(session)
+            touchedCwds.add(session.cwd)
+          }
         }),
       )
+      if (touchedCwds.size > 0) saveIndex()
+      for (const meta of records.values()) touchedCwds.add(meta.cwd)
+      for (const cwd of touchedCwds) broadcastSessions(cwd)
     },
     shutdown: () => {
-      for (const session of sessions.values()) void session.then(dispose, () => undefined)
-      sessions.clear()
+      closed = true
+      const paths = storagePaths()
+      if (paths) {
+        try {
+          if (indexDirty || records.size > 0) {
+            mkdirSync(paths.root, { recursive: true })
+            for (const session of resolvedLive.values()) {
+              if (session.committed) syncRecord(session)
+            }
+            writeFileSync(paths.indexFile, `${JSON.stringify([...records.values()], null, 2)}\n`, 'utf8')
+          }
+          if (dirtyTranscripts.size > 0 || resolvedLive.size > 0) {
+            mkdirSync(paths.transcriptsDir, { recursive: true })
+            for (const session of resolvedLive.values()) {
+              if (!session.committed) continue
+              if (dirtyTranscripts.has(session.id) || session.transcript.busy) {
+                const sanitized = sanitizePersistedTranscript(session.transcript)
+                writeFileSync(path.join(paths.transcriptsDir, `${session.id}.json`), JSON.stringify(sanitized), 'utf8')
+              }
+            }
+          }
+        } catch (error) {
+          log.warn('failed to flush chat sessions on shutdown', { error })
+        }
+      }
+      for (const session of liveSessions.values()) void session.then(disposeSession, () => undefined)
+      liveSessions.clear()
+      resolvedLive.clear()
     },
   }
 }

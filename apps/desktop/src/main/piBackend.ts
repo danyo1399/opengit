@@ -5,6 +5,7 @@
  * ambient provider API keys from `process.env`. All providers, models, and
  * credentials come exclusively from opengit's own `AiSettings`.
  */
+import { existsSync, promises as fs } from 'node:fs'
 import type { AgentSessionEvent, ExtensionFactory, ModelRuntime, ProviderConfig } from '@earendil-works/pi-coding-agent'
 import { toolOutput, toolSummary, type AgentChatEvent, type AgentModelInfo } from '../shared/agentChat'
 import { DEFAULT_AI_SETTINGS, isChatModelDisabled, isProviderUsable } from '../shared/settings'
@@ -518,6 +519,22 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
     })
     await resourceLoader.reload()
 
+    let sessionManager
+    if (sessionOptions.sessionDir) {
+      await fs.mkdir(sessionOptions.sessionDir, { recursive: true })
+      if (sessionOptions.sessionFile && existsSync(sessionOptions.sessionFile)) {
+        sessionManager = sdk.SessionManager.open(sessionOptions.sessionFile, sessionOptions.sessionDir, sessionOptions.cwd)
+      } else {
+        sessionManager = sdk.SessionManager.create(
+          sessionOptions.cwd,
+          sessionOptions.sessionDir,
+          sessionOptions.sessionId ? { id: sessionOptions.sessionId } : undefined,
+        )
+      }
+    } else {
+      sessionManager = sdk.SessionManager.inMemory(sessionOptions.cwd)
+    }
+
     const initialModel = resolveRawModel(runtime, sessionOptions.preferredModel ?? currentSettings.chatModel, true)
     const { session: agent } = await sdk.createAgentSession({
       cwd: sessionOptions.cwd,
@@ -526,7 +543,7 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
       settingsManager,
       resourceLoader,
       ...(initialModel ? { model: initialModel as never } : {}),
-      sessionManager: sdk.SessionManager.inMemory(sessionOptions.cwd),
+      sessionManager,
     })
 
     // Strictly expose only app-configured models (never an ambient env-var model picked by the SDK).
@@ -551,6 +568,9 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
       },
       get isStreaming() {
         return agent.isStreaming
+      },
+      get sessionFile() {
+        return sessionManager.getSessionFile()
       },
       subscribe(listener) {
         return agent.subscribe((event) => forwardEvent(event, listener))

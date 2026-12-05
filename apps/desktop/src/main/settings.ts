@@ -101,6 +101,7 @@ export async function loadSettings(): Promise<AppSettings> {
       terminal: typeof cleanAgents.terminal === 'string' ? cleanAgents.terminal : base.agents.terminal,
       chatAccess: validAgentAccess(rawAccess),
       chatMinimalView: typeof cleanAgents.chatMinimalView === 'boolean' ? cleanAgents.chatMinimalView : base.agents.chatMinimalView,
+      chatSessionsSidebar: typeof cleanAgents.chatSessionsSidebar === 'boolean' ? cleanAgents.chatSessionsSidebar : base.agents.chatSessionsSidebar,
       configs: normalizeAgentConfigs(cleanAgents.configs),
     },
   }
