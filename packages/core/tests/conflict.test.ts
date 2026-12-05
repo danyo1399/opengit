@@ -3,7 +3,8 @@ import path from 'node:path'
 import { onTestFinished } from 'vitest'
 import { describe, expect, it } from 'vitest'
 import { commit } from '../src/git/commit'
-import { getMergeStages, resolveConflict, takeConflictSide } from '../src/git/conflict'
+import { deleteConflictedFile, forgetRerere, getMergeStages, getRerereStatus, resolveConflict, takeConflictSide } from '../src/git/conflict'
+import { setConfig } from '../src/git/config'
 import { GitError } from '../src/git/repo'
 import { createTempRepo, type TestRepo } from './helpers'
 
@@ -260,5 +261,71 @@ describe('takeConflictSide', () => {
     expect(await r.exists('gone.txt')).toBe(true)
     expect(await out(r, ['ls-files', '-u', '--', 'gone.txt'])).not.toBe('')
     await expect(takeConflictSide(r.repo, 'never-existed.txt', 'ours')).rejects.toBeInstanceOf(GitError)
+  })
+})
+
+describe('image stages, deleteConflictedFile, and git rerere', () => {
+  it('includes stageShas and isImage for conflicted image files', async () => {
+    const r = await createTempRepo()
+    await r.write('logo.png', '\x89PNG\r\n\x1a\nbase\0')
+    await r.commit('base')
+    await r.git(['checkout', '-q', '-b', 'theirs'])
+    await r.write('logo.png', '\x89PNG\r\n\x1a\ntheirs\0')
+    await r.commit('theirs')
+    await r.git(['checkout', '-q', 'main'])
+    await r.write('logo.png', '\x89PNG\r\n\x1a\nours\0')
+    await r.commit('ours')
+    await r.git(['merge', 'theirs']).catch(() => '')
+
+    const stages = await getMergeStages(r.repo, 'logo.png')
+    expect(stages.binary).toBe(true)
+    expect(stages.isImage).toBe(true)
+    expect(stages.stageShas?.base).toMatch(/^[0-9a-f]{40}$/)
+    expect(stages.stageShas?.ours).toMatch(/^[0-9a-f]{40}$/)
+    expect(stages.stageShas?.theirs).toMatch(/^[0-9a-f]{40}$/)
+  })
+
+  it('resolves a modify/delete conflict by removing the file with deleteConflictedFile', async () => {
+    const r = await conflicted()
+    await deleteConflictedFile(r.repo, 'gone.txt')
+    expect(await r.exists('gone.txt')).toBe(false)
+    expect(await out(r, ['ls-files', '-u', '--', 'gone.txt'])).toBe('')
+  })
+
+  it('reports rerere pre-resolved files and restores markers with forgetRerere', async () => {
+    const r = await createTempRepo()
+    await setConfig(r.repo, 'rerere.enabled', 'true', { scope: 'local' })
+    await r.write('app.txt', 'top\nbase\nbot\n')
+    await r.commit('base')
+    await r.git(['checkout', '-q', '-b', 'theirs'])
+    await r.write('app.txt', 'top\ntheirs\nbot\n')
+    await r.commit('theirs')
+    await r.git(['checkout', '-q', 'main'])
+    await r.write('app.txt', 'top\nours\nbot\n')
+    await r.commit('ours')
+
+    // First merge records the resolution when resolved & committed.
+    await r.git(['merge', 'theirs']).catch(() => '')
+    const initialRerere = await getRerereStatus(r.repo)
+    expect(initialRerere.enabled).toBe(true)
+    expect(initialRerere.remaining).toContain('app.txt')
+    expect(initialRerere.resolved).toEqual([])
+
+    await resolveConflict(r.repo, 'app.txt', 'top\nmerged\nbot\n')
+    await commit(r.repo, { message: 'merged once' })
+
+    // Reset back before the merge and merge again: rerere pre-resolves app.txt.
+    await r.git(['reset', '--hard', 'HEAD~1'])
+    await r.git(['merge', 'theirs']).catch(() => '')
+    const replayed = await getRerereStatus(r.repo)
+    expect(replayed.enabled).toBe(true)
+    expect(replayed.resolved).toContain('app.txt')
+    expect(replayed.remaining).not.toContain('app.txt')
+    expect(await r.read('app.txt')).toBe('top\nmerged\nbot\n')
+
+    await forgetRerere(r.repo, 'app.txt')
+    expect(await r.read('app.txt')).toContain('<<<<<<<')
+    const afterForget = await getRerereStatus(r.repo)
+    expect(afterForget.resolved).not.toContain('app.txt')
   })
 })

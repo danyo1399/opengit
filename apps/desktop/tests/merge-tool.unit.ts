@@ -388,4 +388,31 @@ describe('mergeReducer checkbox picking and structured AI hunks', () => {
     state = mergeReducer(state, { type: 'undo' })
     expect(state.history[state.index]!.origins).toEqual(['ours', null])
   })
+
+  it('resolves all remaining open conflicts in one undoable step with resolve-all while preserving prior resolutions', () => {
+    let state = initialState(twoConflicts)
+    state = mergeReducer(state, { type: 'resolve', block: 0, choice: 'theirs' })
+    state = mergeReducer(state, { type: 'resolve-all', choice: 'ours' })
+    expect(state.history[state.index]!.resolved).toEqual([true, true])
+    expect(state.history[state.index]!.origins).toEqual(['theirs', 'ours'])
+    expect(state.history[state.index]!.text).toContain('top\ntheirs 1a\nmid\nours 2\nbot\n')
+
+    state = mergeReducer(state, { type: 'undo' })
+    expect(state.history[state.index]!.origins).toEqual(['theirs', null])
+  })
+
+  it('compares isImage and stageShas in sameStages', () => {
+    const img: MergeStages = {
+      base: 'b',
+      ours: 'o',
+      theirs: 't',
+      result: '',
+      binary: true,
+      isImage: true,
+      stageShas: { base: '111', ours: '222', theirs: '333' },
+    }
+    expect(sameStages(img, { ...img, stageShas: { base: '111', ours: '222', theirs: '333' } })).toBe(true)
+    expect(sameStages(img, { ...img, isImage: false })).toBe(false)
+    expect(sameStages(img, { ...img, stageShas: { base: '111', ours: '999', theirs: '333' } })).toBe(false)
+  })
 })

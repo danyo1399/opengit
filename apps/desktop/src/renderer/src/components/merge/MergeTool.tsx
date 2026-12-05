@@ -5,7 +5,7 @@
  */
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState, type KeyboardEvent } from 'react'
 import { parseConflicts } from '@opengit/core'
-import { CaseSensitive, Check, ChevronDown, ChevronUp, Columns3, GitMerge, Redo2, Save, Search, Sparkles, TriangleAlert, Undo2, WholeWord, X } from 'lucide-react'
+import { CaseSensitive, Check, ChevronDown, ChevronUp, Columns3, GitMerge, History, Redo2, RotateCcw, Save, Search, Sparkles, TriangleAlert, Undo2, WholeWord, X } from 'lucide-react'
 import { languageForPath } from '@renderer/components/diff/highlight'
 import { useUi } from '@renderer/state/uiStore'
 import { Button, IconButton } from '@renderer/ui/Button'
@@ -14,6 +14,7 @@ import { cx } from '@renderer/util/cx'
 import { AiResolutionReview } from './AiResolutionReview'
 import { BinaryMerge } from './BinaryMerge'
 import { SidePane, type CodePaneHandle } from './CodePane'
+import { TreeConflictMerge } from './TreeConflictMerge'
 import { initialState, mergeReducer, type PickedLine, type ResolutionOrigin } from './mergeState'
 import type { MergeToolProps } from './mergeTypes'
 import { computeConflictWordSpans } from './mergeWordDiff'
@@ -57,6 +58,9 @@ export function MergeTool({
   cancelLabel = 'Abort',
   onSave,
   onTakeSide,
+  onDeleteFile,
+  rerereApplied = false,
+  onForgetRerere,
   suggestion = null,
   aiProposal = null,
   onApplyAiHunk,
@@ -74,6 +78,8 @@ export function MergeTool({
   useEffect(() => setShowWordDiff(wordDiff), [wordDiff])
   const hasBaseStage = stages.base !== null
   const [showBase, setShowBase] = useState(false)
+  const [forceEditor, setForceEditor] = useState(false)
+  const [forgettingRerere, setForgettingRerere] = useState(false)
   useEffect(() => {
     if (!hasBaseStage) setShowBase(false)
   }, [hasBaseStage])
@@ -82,6 +88,7 @@ export function MergeTool({
   useEffect(() => {
     if (opened.current === source) return
     opened.current = source
+    setForceEditor(false)
     dispatch({ type: 'reset', text: source })
   }, [source])
 
@@ -295,6 +302,8 @@ export function MergeTool({
   const directory = slash >= 0 ? path.slice(0, slash + 1) : ''
   const name = slash >= 0 ? path.slice(slash + 1) : path
   const binary = stages.binary
+  const isTreeConflict = !binary && !forceEditor && (stages.ours === null || stages.theirs === null) && originalParse.conflicts.length === 0
+  const showEditor = !binary && !isTreeConflict
 
   // Output navigation: Find bar and Go-to-line bar.
   const mergeRootRef = useRef<HTMLDivElement>(null)
@@ -401,7 +410,7 @@ export function MergeTool({
   }
 
   useEffect(() => {
-    if (binary) return
+    if (!showEditor) return
     const onWindowKeyDown = (event: globalThis.KeyboardEvent) => {
       if (event.isComposing) return
       const ui = useUi.getState()
@@ -411,6 +420,7 @@ export function MergeTool({
 
       const key = event.key.toLowerCase()
       const outsideMerge = target !== null && !mergeRootRef.current?.contains(target) && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')
+      const inMergeInput = target instanceof HTMLInputElement && Boolean(mergeRootRef.current?.contains(target))
 
       if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && key === 'f') {
         if (outsideMerge) return
@@ -419,12 +429,46 @@ export function MergeTool({
         openFind()
         return
       }
+      if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && key === 's') {
+        if (outsideMerge || !canSave) return
+        event.preventDefault()
+        event.stopPropagation()
+        void save()
+        return
+      }
       if (event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey && key === 'g') {
         if (outsideMerge) return
         event.preventDefault()
         event.stopPropagation()
         openGoto()
         return
+      }
+      if (!outsideMerge && !inMergeInput) {
+        if ((event.altKey && !event.metaKey && !event.ctrlKey && event.key === 'ArrowDown') || (event.key === 'F7' && !event.shiftKey)) {
+          if (total > 0) {
+            event.preventDefault()
+            event.stopPropagation()
+            go({ type: 'step', delta: 1 })
+            return
+          }
+        }
+        if ((event.altKey && !event.metaKey && !event.ctrlKey && event.key === 'ArrowUp') || (event.key === 'F7' && event.shiftKey)) {
+          if (total > 0) {
+            event.preventDefault()
+            event.stopPropagation()
+            go({ type: 'step', delta: -1 })
+            return
+          }
+        }
+        if (event.altKey && !event.metaKey && !event.ctrlKey && !event.shiftKey && currentBlock >= 0) {
+          const choice = key === '1' ? 'ours' : key === '2' ? 'theirs' : key === '3' ? 'both' : null
+          if (choice) {
+            event.preventDefault()
+            event.stopPropagation()
+            dispatch({ type: 'resolve', block: currentBlock, choice })
+            return
+          }
+        }
       }
       const nextMatchKey = event.key === 'F3' || (event.metaKey && !event.ctrlKey && !event.altKey && key === 'g')
       if (nextMatchKey && findOpen && matches.length > 0) {
@@ -447,7 +491,7 @@ export function MergeTool({
     }
     window.addEventListener('keydown', onWindowKeyDown, true)
     return () => window.removeEventListener('keydown', onWindowKeyDown, true)
-  }, [binary, findOpen, gotoOpen, matches.length, openFind, closeFind, openGoto, closeGoto, stepMatch])
+  }, [showEditor, canSave, total, currentBlock, findOpen, gotoOpen, matches.length, openFind, closeFind, openGoto, closeGoto, stepMatch])
 
   return (
     <div ref={mergeRootRef} className={cx('og-merge', className)} data-testid="merge-tool" onKeyDown={onKeyDown}>
@@ -473,7 +517,7 @@ export function MergeTool({
             </span>
           </div>
         </div>
-        {!binary && (
+        {showEditor && (
           <div className="og-merge__nav">
             <span
               className={cx('og-merge__counter', total > 0 && resolved === total && 'og-merge__counter--done')}
@@ -482,6 +526,26 @@ export function MergeTool({
             >
               {total === 0 ? 'No conflicts' : `${resolved} of ${total} conflicts resolved`}
             </span>
+            {rerereApplied && (
+              <span className="og-merge-rerere" data-testid="merge-rerere-badge">
+                <History aria-hidden />
+                <span>Pre-resolved by git rerere</span>
+                {onForgetRerere && (
+                  <button
+                    type="button"
+                    className="og-merge-rerere__forget"
+                    data-testid="merge-rerere-forget"
+                    disabled={forgettingRerere}
+                    onClick={() => {
+                      setForgettingRerere(true)
+                      void Promise.resolve(onForgetRerere()).finally(() => setForgettingRerere(false))
+                    }}
+                  >
+                    {forgettingRerere ? 'Restoring…' : 'Forget & re-resolve'}
+                  </button>
+                )}
+              </span>
+            )}
             {stray > 0 && (
               <span className="og-merge__warning" role="status">
                 <TriangleAlert aria-hidden />A conflict marker is left over from an incomplete block. Remove it by
@@ -489,9 +553,31 @@ export function MergeTool({
               </span>
             )}
             <div className="og-merge__nav-end">
+              {state.blocks.length > 1 && (
+                <div className="og-merge__bulk">
+                  <button
+                    type="button"
+                    className="og-merge-action og-merge-action--ours"
+                    data-testid="merge-all-ours"
+                    data-tip="Resolve all remaining conflicts in this file using Ours"
+                    onClick={() => dispatch({ type: 'resolve-all', choice: 'ours' })}
+                  >
+                    All ours
+                  </button>
+                  <button
+                    type="button"
+                    className="og-merge-action og-merge-action--theirs"
+                    data-testid="merge-all-theirs"
+                    data-tip="Resolve all remaining conflicts in this file using Theirs"
+                    onClick={() => dispatch({ type: 'resolve-all', choice: 'theirs' })}
+                  >
+                    All theirs
+                  </button>
+                </div>
+              )}
               <div className="og-merge__nav-controls">
-                <IconButton icon={ChevronUp} label="Previous conflict" disabled={total === 0} onClick={() => go({ type: 'step', delta: -1 })} />
-                <IconButton icon={ChevronDown} label="Next conflict" disabled={total === 0} onClick={() => go({ type: 'step', delta: 1 })} />
+                <IconButton icon={ChevronUp} label="Previous conflict" tip="Previous conflict (Alt+↑)" disabled={total === 0} onClick={() => go({ type: 'step', delta: -1 })} />
+                <IconButton icon={ChevronDown} label="Next conflict" tip="Next conflict (Alt+↓)" disabled={total === 0} onClick={() => go({ type: 'step', delta: 1 })} />
                 <div className="og-merge__chips">
                   {snapshot.resolved.map((done, slot) => {
                     const origin = snapshot.origins[slot]
@@ -538,6 +624,15 @@ export function MergeTool({
                 )}
                 <IconButton icon={Undo2} label="Undo" disabled={state.index === 0} onClick={undo} />
                 <IconButton icon={Redo2} label="Redo" disabled={state.index === state.history.length - 1} onClick={redo} />
+                {state.index > 0 && (
+                  <IconButton
+                    icon={RotateCcw}
+                    label="Reset file"
+                    tip="Reset this file to initial conflicts"
+                    data-testid="merge-reset-file"
+                    onClick={() => dispatch({ type: 'reset', text: source })}
+                  />
+                )}
               </div>
             </div>
           </div>
@@ -551,6 +646,15 @@ export function MergeTool({
           hasBase={images ? images.base !== null : stages.base !== null}
           images={images}
           onTakeSide={onTakeSide}
+        />
+      ) : isTreeConflict ? (
+        <TreeConflictMerge
+          path={path}
+          stages={stages}
+          labels={labels}
+          onTakeSide={onTakeSide}
+          onDeleteFile={onDeleteFile}
+          onEditManually={() => setForceEditor(true)}
         />
       ) : (
         <div className={cx('og-merge__panes', showBase && hasBaseStage && 'og-merge__panes--with-base')}>
@@ -782,6 +886,7 @@ export function MergeTool({
               onResolve={(block, choice) => dispatch({ type: 'resolve', block, choice })}
               onAskAiHunk={onAskAiHunk ? (_block, slot) => onAskAiHunk(slot) : undefined}
               askingHunk={askingHunk}
+              onSelectConflict={(slot) => go({ type: 'show', slot })}
               onHistory={onHistory}
               onScrollLine={(line) => syncFrom('output', line)}
               onCursorChange={setCursor}
@@ -798,7 +903,7 @@ export function MergeTool({
             </p>
           )}
         </div>
-        {onSuggest && (
+        {showEditor && onSuggest && (
           <Button variant="ghost" icon={Sparkles} data-testid="merge-suggest" disabled={saving || suggesting} onClick={onSuggest}>
             {suggesting && <Spinner />}
             Suggest a resolution
@@ -807,7 +912,7 @@ export function MergeTool({
         <Button variant="ghost" className="og-merge__abort" disabled={saving} onClick={onCancel}>
           {cancelLabel}
         </Button>
-        {!binary && (
+        {showEditor && (
           <Button
             variant="primary"
             icon={Save}

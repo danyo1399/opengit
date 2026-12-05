@@ -68,6 +68,7 @@ interface OutputEditorProps {
   onResolve: (block: number, choice: ConflictChoice) => void
   onAskAiHunk?: (block: number, slot: number) => void
   askingHunk?: number | null
+  onSelectConflict?: (slot: number) => void
   /** An undo or redo that arrived as a native editing command rather than a key. */
   onHistory: (direction: 'undo' | 'redo') => void
   /** The (fractional) line at the top, each time the editor is scrolled other than by `setScrollLine`. */
@@ -171,6 +172,7 @@ export function OutputEditor({
   onResolve,
   onAskAiHunk,
   askingHunk,
+  onSelectConflict,
   onHistory,
   onScrollLine,
   onCursorChange,
@@ -373,8 +375,11 @@ export function OutputEditor({
   // they do; only the rows near the viewport are drawn, below the body's padding.
   const height = (lines.length + 1) * lineHeight
 
+  const totalLines = Math.max(1, lines.length)
+  const hasRail = blocks.length > 0 || resolvedRegions.length > 0
+
   return (
-    <div className="og-merge-editor">
+    <div className={cx('og-merge-editor', hasRail && 'og-merge-editor--with-rail')}>
       <div ref={codeLayer} className="og-merge-editor__code" aria-hidden onScroll={onLayerScroll}>
         <div className="og-merge-editor__body" style={{ height, paddingTop: range.first * lineHeight }}>
           {rows}
@@ -539,6 +544,42 @@ export function OutputEditor({
           })}
         </div>
       </div>
+      {hasRail && (
+        <div className="og-merge-rail" data-testid="merge-overview-rail" aria-label="Conflict overview">
+          {blocks.map((block, i) => {
+            const slot = blockSlots[i]!
+            const topPct = (block.start / totalLines) * 100
+            const heightPct = Math.max(1.5, ((block.end - block.start + 1) / totalLines) * 100)
+            return (
+              <button
+                key={`rail-open-${slot}`}
+                type="button"
+                className={cx('og-merge-rail__marker', 'og-merge-rail__marker--open', slot === current && 'og-merge-rail__marker--current')}
+                style={{ top: `${topPct}%`, height: `${heightPct}%` }}
+                aria-label={`Jump to unresolved conflict ${slot + 1}`}
+                title={`Conflict ${slot + 1} (unresolved)`}
+                onClick={() => onSelectConflict?.(slot)}
+              />
+            )
+          })}
+          {resolvedRegions.map((region) => {
+            const topPct = (region.start / totalLines) * 100
+            const span = Math.max(1, region.end - region.start)
+            const heightPct = Math.max(1.2, (span / totalLines) * 100)
+            return (
+              <button
+                key={`rail-done-${region.slot}`}
+                type="button"
+                className={cx('og-merge-rail__marker', 'og-merge-rail__marker--resolved', region.slot === current && 'og-merge-rail__marker--current')}
+                style={{ top: `${topPct}%`, height: `${heightPct}%` }}
+                aria-label={`Jump to resolved conflict ${region.slot + 1}`}
+                title={`Conflict ${region.slot + 1} (resolved)`}
+                onClick={() => onSelectConflict?.(region.slot)}
+              />
+            )
+          })}
+        </div>
+      )}
     </div>
   )
 }

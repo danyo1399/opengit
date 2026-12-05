@@ -370,6 +370,7 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
   const sentChatContextKeys = useRepo((state) => state.sentChatContextKeys)
   const activeChatSessionId = useRepo((state) => state.activeChatSessionId)
   const chatFocusRequests = useRepo((state) => state.chatFocusRequests)
+  const chatDraftPrefill = useRepo((state) => state.chatDraftPrefill)
   const setActiveChatSession = useRepo((state) => state.setActiveChatSession)
   const promoteDraftChatContext = useRepo((state) => state.promoteDraftChatContext)
   const dropChatSessionContext = useRepo((state) => state.dropChatSessionContext)
@@ -542,6 +543,14 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
     seenFocusRequests.current = chatFocusRequests
     if (activeModel) input.current?.focus()
   }, [chatFocusRequests, activeModel])
+
+  const seenPrefillNonce = useRef<number | null>(null)
+  useEffect(() => {
+    if (!chatDraftPrefill || seenPrefillNonce.current === chatDraftPrefill.nonce) return
+    seenPrefillNonce.current = chatDraftPrefill.nonce
+    setDraft(chatDraftPrefill.text)
+    requestAnimationFrame(() => input.current?.focus())
+  }, [chatDraftPrefill])
 
   // Keep the newest part in view as it is written, unless the user scrolled up to read earlier messages.
   useLayoutEffect(() => {

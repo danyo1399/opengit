@@ -15,7 +15,11 @@ export function sameStages(a: MergeStages | null, b: MergeStages): boolean {
     a.ours === b.ours &&
     a.theirs === b.theirs &&
     a.result === b.result &&
-    a.binary === b.binary
+    a.binary === b.binary &&
+    a.isImage === b.isImage &&
+    a.stageShas?.base === b.stageShas?.base &&
+    a.stageShas?.ours === b.stageShas?.ours &&
+    a.stageShas?.theirs === b.stageShas?.theirs
   )
 }
 
@@ -76,6 +80,7 @@ export type MergeAction =
   | { type: 'propose'; text: string }
   | { type: 'edit'; text: string; caret: Caret; now: number }
   | { type: 'resolve'; block: number; choice: ConflictChoice; origin?: ResolutionOrigin }
+  | { type: 'resolve-all'; choice: 'ours' | 'theirs' }
   | { type: 'apply-ai-hunks'; hunks: readonly { slot: number; lines: string[] }[] }
   | { type: 'toggle-pick'; slot: number; side: 'ours' | 'theirs'; index: number; text: string }
   | { type: 'insert'; block: number; line: string }
@@ -314,6 +319,53 @@ export function mergeReducer(state: MergeState, action: MergeAction): MergeState
     const caretLine = Math.min(startLine + Math.max(0, replacement.length - 1), Math.max(0, nextLines.length - 1))
     const caretPos = nextLines.length === 0 ? 0 : offsetOf(nextLines, caretLine) + (nextLines[caretLine]?.length ?? 0)
     caret = { start: caretPos, end: caretPos }
+  } else if (action.type === 'resolve-all') {
+    const parse = parseConflicts(before.text)
+    if (parse.conflicts.length === 0) return state
+    const resolvedBySlot = new Set<number>()
+    const choices: ConflictChoice[] = parse.conflicts.map((_, i) => {
+      const slot = state.blockSlots[i]
+      if (slot !== undefined) resolvedBySlot.add(slot)
+      return action.choice
+    })
+    text = resolveConflicts(parse, choices)
+    resolved = [...before.resolved]
+    signatures = [...before.signatures]
+    picks = { ...before.picks }
+    parse.conflicts.forEach((block, i) => {
+      const slot = state.blockSlots[i]
+      if (slot !== undefined) {
+        resolved[slot] = true
+        signatures[slot] = signature(parse.lines, block)
+        delete picks[slot]
+      }
+    })
+    const { blocks, parse: nextParse } = view(text)
+    const placed = place(resolved, signatures, nextParse)
+    const origins: (ResolutionOrigin | null)[] = placed.resolved.map((done, slot) => {
+      if (!done) return null
+      if (resolvedBySlot.has(slot)) return action.choice
+      if (!before.resolved[slot]) return 'manual'
+      return before.origins[slot] ?? 'manual'
+    })
+    const cleanedPicks: Record<number, PickedLine[]> = {}
+    for (const [key, list] of Object.entries(picks)) {
+      const slot = Number(key)
+      if (origins[slot] === 'picked') cleanedPicks[slot] = list
+    }
+    const snapshot: Snapshot = { text, resolved: placed.resolved, origins, picks: cleanedPicks, signatures: placed.signatures, caret: { start: 0, end: 0 } }
+    const history = [...state.history.slice(0, state.index + 1), snapshot].slice(-HISTORY_LIMIT)
+    return {
+      ...state,
+      history,
+      index: history.length - 1,
+      blocks,
+      blockSlots: placed.blockSlots,
+      current: pickCurrent(placed.resolved, state.current),
+      tail: null,
+      caret: { start: 0, end: 0, restore: false },
+      lastEditAt: 0,
+    }
   } else if (action.type === 'apply-ai-hunks') {
     const bySlot = new Map(action.hunks.map((h) => [h.slot, h.lines]))
     const parse = parseConflicts(before.text)

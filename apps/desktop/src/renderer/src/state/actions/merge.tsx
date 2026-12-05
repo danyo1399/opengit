@@ -20,6 +20,18 @@ export async function mergeDialog(store: StoreApi<RepoState>, ref: string): Prom
     body: conflicts.length > 0 ? <ConflictList files={conflicts} /> : undefined,
     fields: [
       { name: 'message', type: 'text', label: 'Commit message', value: `Merge ${ref} into ${branch}` },
+      {
+        name: 'strategyOption',
+        type: 'select',
+        label: 'Conflict strategy',
+        value: '',
+        options: [
+          { value: '', label: 'Manual (mark conflicts)' },
+          { value: 'ours', label: 'Prefer current branch (-X ours)' },
+          { value: 'theirs', label: 'Prefer incoming branch (-X theirs)' },
+          { value: 'ignore-space-change', label: 'Ignore whitespace changes (-X ignore-space-change)' },
+        ],
+      },
       { name: 'noFf', type: 'checkbox', label: 'Create a merge commit even when a fast-forward is possible' },
       { name: 'noCommit', type: 'checkbox', label: 'Stop before committing, so the result can be reviewed' },
       { name: 'squash', type: 'checkbox', label: 'Squash the commits into a single staged change' },
@@ -30,6 +42,7 @@ export async function mergeDialog(store: StoreApi<RepoState>, ref: string): Prom
       await merge(store, {
         ref,
         message: String(values.message),
+        strategyOption: values.strategyOption ? String(values.strategyOption) : undefined,
         noFf: Boolean(values.noFf),
         noCommit: Boolean(values.noCommit),
         squash: Boolean(values.squash),

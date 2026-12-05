@@ -239,12 +239,38 @@ function DiffsSection() {
   )
 }
 
-function GitSection() {
+function GitSection({ repoPath }: { repoPath?: string }) {
   const settings = useApp((state) => state.settings)
   const info = useApp((state) => state.info)
   const update = useApp((state) => state.updateSettings)
   const [gitPath, setGitPath] = useState(settings.gitPath)
+  const [rerereEnabled, setRerereEnabled] = useState(false)
+  const [conflictStyle, setConflictStyle] = useState<'merge' | 'diff3' | 'zdiff3'>('merge')
+
   useEffect(() => setGitPath(settings.gitPath), [settings.gitPath])
+
+  useEffect(() => {
+    if (!repoPath) return
+    let cancelled = false
+    void Promise.all([
+      api.git.getConfig(repoPath, 'rerere.enabled').catch(() => null),
+      api.git.getConfig(repoPath, 'merge.conflictStyle').catch(() => null),
+    ]).then(([rerere, style]) => {
+      if (cancelled) return
+      setRerereEnabled(/^(true|1|yes)$/i.test((rerere ?? '').trim()))
+      const normalized = (style ?? '').trim().toLowerCase()
+      setConflictStyle(normalized === 'diff3' || normalized === 'zdiff3' ? normalized : 'merge')
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [repoPath])
+
+  const updateRepoConfig = async (key: string, value: string) => {
+    if (!repoPath) return
+    await api.git.setConfig(repoPath, key, value, { scope: 'local' })
+  }
+
   return (
     <Page title="Git">
       <Row label="Pull strategy" hint="How a pull integrates the upstream branch by default.">
@@ -289,6 +315,34 @@ function GitSection() {
           onBlur={() => void update({ gitPath: gitPath.trim() })}
         />
       </Row>
+      {repoPath && (
+        <>
+          <SwitchRow
+            label="Reuse recorded resolutions (git rerere)"
+            hint="Remember how conflicts are resolved in this repository and replay them in future merges or rebases."
+            value={rerereEnabled}
+            onChange={(next) => {
+              setRerereEnabled(next)
+              void updateRepoConfig('rerere.enabled', next ? 'true' : 'false')
+            }}
+          />
+          <Row label="Conflict marker style" hint="diff3 and zdiff3 include the common ancestor (Base) in git conflict markers for this repository.">
+            <SegmentedControl
+              label="Conflict marker style"
+              value={conflictStyle}
+              onChange={(next) => {
+                setConflictStyle(next)
+                void updateRepoConfig('merge.conflictStyle', next)
+              }}
+              options={[
+                { value: 'merge', label: 'merge' },
+                { value: 'diff3', label: 'diff3' },
+                { value: 'zdiff3', label: 'zdiff3' },
+              ]}
+            />
+          </Row>
+        </>
+      )}
     </Page>
   )
 }
@@ -1509,7 +1563,7 @@ export function PreferencesView() {
         content = <DiffsSection />
         break
       case 'git':
-        content = <GitSection />
+        content = <GitSection repoPath={repoPath} />
         break
       case 'tools':
         content = <ToolsSection repoPath={repoPath} />

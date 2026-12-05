@@ -23,6 +23,12 @@ export interface MergeToolProps {
   onSave: (content: string) => Promise<void> | void
   /** Take one side wholesale, for files that cannot be merged as text. */
   onTakeSide?: (side: 'ours' | 'theirs' | 'base') => Promise<void> | void
+  /** Resolve a modify/delete conflict by deleting the conflicted path. */
+  onDeleteFile?: () => Promise<void> | void
+  /** True when `git rerere` pre-resolved this file's conflicts automatically. */
+  rerereApplied?: boolean
+  /** Forget the recorded rerere resolution and restore git conflict markers. */
+  onForgetRerere?: () => Promise<void> | void
   /**
    * The whole file as proposed from outside, as by a model: it takes the
    * place of what is in the result, to be read, edited and saved by the user.

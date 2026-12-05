@@ -677,11 +677,57 @@
   line-height: var(--merge-line-height);
 }
 
+.og-merge-editor--with-rail {
+  padding-right: 13px;
+}
+
 .og-merge-editor__code,
 .og-merge-editor__bars {
   position: absolute;
   inset: 0;
   overflow: hidden;
+}
+
+.og-merge-editor--with-rail .og-merge-editor__code,
+.og-merge-editor--with-rail .og-merge-editor__bars {
+  right: 13px;
+}
+
+.og-merge-rail {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 3;
+  width: 13px;
+  border-left: 1px solid var(--border-soft);
+  background: var(--bg-panel);
+  overflow: hidden;
+}
+
+.og-merge-rail__marker {
+  position: absolute;
+  left: 2px;
+  right: 2px;
+  min-height: 3px;
+  padding: 0;
+  border: 0;
+  border-radius: 2px;
+  cursor: pointer;
+}
+
+.og-merge-rail__marker--open {
+  background: color-mix(in srgb, var(--warning) 75%, transparent);
+}
+
+.og-merge-rail__marker--resolved {
+  background: color-mix(in srgb, var(--success) 65%, transparent);
+}
+
+.og-merge-rail__marker--current {
+  left: 1px;
+  right: 1px;
+  box-shadow: 0 0 0 1px var(--text-strong);
 }
 
 .og-merge-editor__code {
@@ -1182,6 +1228,83 @@
   width: 13px;
   height: 13px;
   color: var(--accent);
+}
+
+.og-merge-rerere {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px;
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
+  border-radius: 10px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: var(--font-size-xs);
+  font-weight: 500;
+}
+
+.og-merge-rerere svg {
+  width: 12px;
+  height: 12px;
+}
+
+.og-merge-rerere__forget {
+  padding: 1px 6px;
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+  border-radius: 8px;
+  background: var(--bg-raised);
+  color: var(--text-strong);
+  font-size: var(--font-size-xs);
+  cursor: pointer;
+}
+
+.og-merge-rerere__forget:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+
+.og-merge__bulk {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding-right: 6px;
+  border-right: 1px solid var(--border-soft);
+}
+
+.og-merge-tree {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 16px;
+  min-height: 0;
+  padding: 20px;
+  overflow: auto;
+}
+
+.og-merge-tree__card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  max-width: 520px;
+  margin: 0 auto;
+  text-align: center;
+}
+
+.og-merge-tree__preview {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 200px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+
+.og-mergeview__bulk {
+  display: flex;
+  gap: 6px;
+  padding: 8px 10px;
+  margin-top: auto;
+  border-top: 1px solid var(--border-soft);
 }
 
 /* Footer */

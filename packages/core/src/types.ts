@@ -669,6 +669,18 @@ export interface MergeStages {
   /** Current working tree content, including conflict markers. */
   result: string
   binary: boolean
+  /** Stage blob SHAs, populated for binary/image conflicts. */
+  stageShas?: { base: Sha | null; ours: Sha | null; theirs: Sha | null }
+  /** True when the conflicted path is an image format the browser can preview. */
+  isImage?: boolean
+}
+
+export interface RerereStatus {
+  enabled: boolean
+  /** Conflicted paths that still need manual resolution. */
+  remaining: string[]
+  /** Conflicted paths pre-resolved by `git rerere`. */
+  resolved: string[]
 }
 
 export interface RefSnapshot {
