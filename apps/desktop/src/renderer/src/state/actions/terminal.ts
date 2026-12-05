@@ -313,12 +313,14 @@ export function moveTerminal(fromStore: StoreApi<RepoState>, toStore: StoreApi<R
   const movedTab: TerminalTab = tab.cwd ? tab : samePath(effectiveCwd, toStore.getState().path) ? tab : { ...tab, cwd: effectiveCwd }
   toStore.setState((state) => ({
     terminals: state.terminals.some((item) => item.id === terminalId) ? state.terminals : [...state.terminals, movedTab],
+    activeTerminal: state.activeTerminal ?? terminalId,
   }))
   if (tab.agent?.sessionId) syncSavedAgentSessions()
   return true
 }
 
-function adoptWorktreeTerminals(targetStore: StoreApi<RepoState>): void {
+/** Adopt any terminal tabs hosted in other stores whose working directory matches `targetStore`'s checkout. */
+export function adoptWorktreeTerminals(targetStore: StoreApi<RepoState>): void {
   const targetPath = targetStore.getState().path
   for (const [otherPath, otherStore] of Object.entries(useApp.getState().repoStores)) {
     if (otherStore === targetStore) continue

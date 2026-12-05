@@ -7,14 +7,14 @@ import type { StoreApi } from 'zustand'
 import type { GitProgress } from '@opengit/core'
 import type { AppInfo, AppSettings, OpenTabs, RecentRepo, RepoChangeReason, RepoInfo, SavedActiveTab, SavedAgentSession, Workspace } from '@shared/types'
 import { parseOpenTabs, snapshotOpenTabs } from '@shared/openTabs'
-import { mergeSavedAgentSessions, sameSessionPath } from '@shared/savedAgentSessions'
+import { mergeSavedAgentSessions, pickSurvivingRepoStore, sameSessionPath } from '@shared/savedAgentSessions'
 import { DEFAULT_SETTINGS, mergeSettings, type SettingsPatch } from '@shared/settings'
 import { DEFAULT_PROFILE, type ProfileList } from '@shared/profiles'
 import { setGitHubHosts } from '@shared/github'
 import { api, errorMessage } from '@renderer/api/client'
 import { setHighlightTheme } from '@renderer/components/diff/highlight'
 import { createRepoStore, type RepoState } from '@renderer/state/repoStore'
-import { closeTerminals } from '@renderer/state/actions/terminal'
+import { adoptWorktreeTerminals, closeTerminals, moveTerminal } from '@renderer/state/actions/terminal'
 import { followLink } from '@renderer/state/actions/links'
 import { toast } from '@renderer/state/uiStore'
 import { baseName } from '@renderer/util/format'
@@ -63,6 +63,8 @@ export interface AppState {
   renameSavedAgentSession: (id: string, sessionName: string) => void
   /** Forget every paused saved agent session whose folder is `cwd` and update disk. */
   dismissSavedAgentSessionsForCwd: (cwd: string) => void
+  /** Keep paused saved agent sessions on disk (e.g. after a failed worktree removal closed their terminals). */
+  preserveSavedAgentSessions: (sessions: readonly SavedAgentSession[]) => void
   updateSettings: (patch: SettingsPatch) => Promise<void>
   /** Accept settings pushed from the main process unless this window still has its own saves in flight. */
   receiveSettings: (settings: AppSettings) => void
@@ -131,7 +133,7 @@ let agentSessionsBootstrapped = false
 let writtenSavedSessions = ''
 
 /** Extract currently running resumable agent sessions from one repository store. */
-function liveSessionsOf(repoPath: string, store: StoreApi<RepoState>): SavedAgentSession[] {
+export function liveSessionsOf(repoPath: string, store: StoreApi<RepoState>): SavedAgentSession[] {
   const result: SavedAgentSession[] = []
   for (const tab of store.getState().terminals) {
     const agent = tab.agent
@@ -284,9 +286,11 @@ export const useApp = create<AppState>()((set, get) => ({
     const worktree = info.isLinkedWorktree ? baseName(repoPath) : undefined
 
     const state = get()
-    const existing = state.tabs.find((tab) => tab.kind === 'repo' && samePath(tab.repoPath, repoPath))
+    const existing = state.tabs.find((tab): tab is Extract<Tab, { kind: 'repo' }> => tab.kind === 'repo' && samePath(tab.repoPath, repoPath))
     if (existing) {
       if (options.activate !== false) set({ activeTabId: existing.id })
+      const existingStore = get().repoStores[existing.repoPath]
+      if (existingStore) adoptWorktreeTerminals(existingStore)
       return existing
     }
 
@@ -309,6 +313,7 @@ export const useApp = create<AppState>()((set, get) => ({
         repoStores: { ...current.repoStores, [repoPath]: store },
       }
     })
+    adoptWorktreeTerminals(store)
     void api.repo.watch(repoPath)
     void api.app.addRecentRepo(info.mainWorktreePath ?? repoPath).then(() => get().refreshRecents())
     if (cached) void store.getState().refresh('refs')
@@ -343,6 +348,12 @@ export const useApp = create<AppState>()((set, get) => ({
 
   dismissSavedAgentSessionsForCwd: (cwd) => {
     set((state) => ({ savedAgentSessions: state.savedAgentSessions.filter((session) => !sameSessionPath(session.cwd, cwd)) }))
+    syncSavedAgentSessions()
+  },
+
+  preserveSavedAgentSessions: (sessions) => {
+    if (sessions.length === 0) return
+    set((state) => ({ savedAgentSessions: mergeSavedAgentSessions(state.savedAgentSessions, sessions) }))
     syncSavedAgentSessions()
   },
 
@@ -383,21 +394,50 @@ export const useApp = create<AppState>()((set, get) => ({
   },
 
   forgetRepoStore: (repoPath) => {
-    const repoStores = { ...get().repoStores }
+    const current = get()
+    const repoStores = { ...current.repoStores }
+    const activeTab = current.tabs.find((tab) => tab.id === current.activeTabId)
+    const activeRepoPath = activeTab?.kind === 'repo' ? activeTab.repoPath : null
+    const surviving = Object.entries(repoStores)
+      .filter(([candidatePath]) => !samePath(candidatePath, repoPath))
+      .map(([candidatePath, candidateStore]) => {
+        const info = candidateStore.getState().info
+        return {
+          path: candidatePath,
+          commonDir: info?.commonDir,
+          isLinkedWorktree: info?.isLinkedWorktree,
+          store: candidateStore,
+        }
+      })
+
     let changed = false
+    const pausedForeign: SavedAgentSession[] = []
     for (const [storePath, store] of Object.entries(repoStores)) {
       if (!samePath(storePath, repoPath)) continue
+      const sourceCommonDir = store.getState().info?.commonDir
+      const foreignTerminals = store.getState().terminals.filter((tab) => !samePath(tab.cwd ?? storePath, repoPath))
+      for (const tab of foreignTerminals) {
+        const effectiveCwd = tab.cwd ?? storePath
+        const targetStore = pickSurvivingRepoStore(surviving, { effectiveCwd, sourceCommonDir, activeRepoPath })
+        if (targetStore) moveTerminal(store, targetStore, tab.id)
+      }
+      pausedForeign.push(...liveSessionsOf(storePath, store).filter((session) => !sameSessionPath(session.cwd, repoPath)))
       void api.repo.unwatch(storePath)
       closeTerminals(store)
       delete repoStores[storePath]
       changed = true
     }
-    const hadSaved = get().savedAgentSessions.some((session) => sameSessionPath(session.cwd, repoPath))
-    if (changed || hadSaved) {
-      set((state) => ({
-        ...(changed ? { repoStores } : {}),
-        ...(hadSaved ? { savedAgentSessions: state.savedAgentSessions.filter((session) => !sameSessionPath(session.cwd, repoPath)) } : {}),
-      }))
+    const hadSaved = current.savedAgentSessions.some((session) => sameSessionPath(session.cwd, repoPath))
+    if (changed || hadSaved || pausedForeign.length > 0) {
+      set((state) => {
+        const remaining = state.savedAgentSessions.filter((session) => !sameSessionPath(session.cwd, repoPath))
+        return {
+          ...(changed ? { repoStores } : {}),
+          ...(hadSaved || pausedForeign.length > 0
+            ? { savedAgentSessions: pausedForeign.length > 0 ? mergeSavedAgentSessions(remaining, pausedForeign) : remaining }
+            : {}),
+        }
+      })
       syncSavedAgentSessions()
     }
   },

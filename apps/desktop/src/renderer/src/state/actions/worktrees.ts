@@ -1,8 +1,9 @@
 /** Linked worktrees: a second checkout of the repository in its own folder. */
 import type { Branch, Worktree } from '@opengit/core'
+import type { SavedAgentSession } from '@shared/types'
 import type { StoreApi } from 'zustand'
 import { api } from '@renderer/api/client'
-import { useApp } from '@renderer/state/appStore'
+import { liveSessionsOf, useApp } from '@renderer/state/appStore'
 import { reportError, runOperation } from '@renderer/state/run'
 import type { RepoState } from '@renderer/state/repoStore'
 import { baseName, dirName, shortSha } from '@renderer/util/format'
@@ -17,13 +18,19 @@ function mainRepoPath(state: RepoState): string {
   return state.worktrees.find((item) => item.isMain)?.path ?? state.info?.mainWorktreePath ?? state.path
 }
 
-/** Close any terminal shells whose working directory is inside `worktreePath`, since open shells hold the folder. */
-function closeWorktreeTerminals(worktreePath: string): void {
+/** Close any terminal shells whose working directory is inside `worktreePath`, returning resumable sessions that were running there. */
+function closeWorktreeTerminals(worktreePath: string): SavedAgentSession[] {
+  const closed: SavedAgentSession[] = []
   for (const [repoPath, repoStore] of Object.entries(useApp.getState().repoStores)) {
+    const liveById = new Map(liveSessionsOf(repoPath, repoStore).map((session) => [session.id, session]))
     for (const tab of repoStore.getState().terminals) {
-      if (samePath(tab.cwd ?? repoPath, worktreePath)) closeTerminal(repoStore, tab.id)
+      if (!samePath(tab.cwd ?? repoPath, worktreePath)) continue
+      const saved = liveById.get(tab.id)
+      if (saved) closed.push(saved)
+      closeTerminal(repoStore, tab.id)
     }
   }
+  return closed
 }
 
 /** Switch the tab back to the main checkout if the removed worktree was active, drop its store, and refresh surviving stores. */
@@ -225,10 +232,11 @@ export async function removeWorktree(store: StoreApi<RepoState>, worktree: Workt
   const state = store.getState()
   const targetRepo = mainRepoPath(state)
   const removingCurrent = samePath(worktree.path, state.path)
-  closeWorktreeTerminals(worktree.path)
+  const closedSessions = closeWorktreeTerminals(worktree.path)
   try {
     await api.git.removeWorktree(targetRepo, worktree.path, { force: choice })
   } catch (error) {
+    if (closedSessions.length > 0) useApp.getState().preserveSavedAgentSessions(closedSessions)
     reportError(error, 'Remove worktree')
     if (!removingCurrent) await store.getState().refresh('worktree')
     return false
@@ -278,10 +286,11 @@ export async function removeWorktreeAndDeleteBranch(store: StoreApi<RepoState>, 
     }),
   })
   if (choice === null) return false
-  closeWorktreeTerminals(worktree.path)
+  const closedSessions = closeWorktreeTerminals(worktree.path)
   try {
     await api.git.removeWorktree(targetRepo, worktree.path, { force: choice.force })
   } catch (error) {
+    if (closedSessions.length > 0) useApp.getState().preserveSavedAgentSessions(closedSessions)
     reportError(error, 'Remove worktree')
     if (!removingCurrent) await store.getState().refresh('worktree')
     return false

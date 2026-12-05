@@ -1665,6 +1665,118 @@ setInterval(() => {}, 1000)
     await expect.poll(() => resumedRow.getByTestId('agent-session-name').innerText(), { timeout: 20_000 }).toBe('Resumed audit')
     await expect.poll(() => app!.page.getByTestId('terminal-tab').first().innerText()).toContain('Claude Code · Resumed audit')
   })
+
+  test('preserves another worktree session when removing its host worktree, cancelling removal, or failing removal', async () => {
+    const perWorktreeClaude = `#!/usr/bin/env node
+const fs = require('node:fs')
+const path = require('node:path')
+const { spawnSync } = require('node:child_process')
+const args = process.argv.slice(2)
+const settingsIndex = args.indexOf('--settings')
+const resumeIndex = args.indexOf('--resume')
+const sessionId = resumeIndex >= 0 ? args[resumeIndex + 1] : 'claude-' + path.basename(process.cwd())
+if (settingsIndex >= 0) {
+  const settings = JSON.parse(fs.readFileSync(args[settingsIndex + 1], 'utf8'))
+  for (const entry of settings.hooks?.SessionStart ?? []) for (const hook of entry.hooks ?? []) {
+    spawnSync(hook.command, hook.args ?? [], {
+      input: JSON.stringify({ hook_event_name: 'SessionStart', source: resumeIndex >= 0 ? 'resume' : 'startup', session_id: sessionId, cwd: process.cwd() }),
+      encoding: 'utf8',
+    })
+  }
+}
+setInterval(() => {}, 1000)
+`
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First')
+      await fs.mkdir(f.path('bin'), { recursive: true })
+      await fs.writeFile(path.join(f.path('bin'), 'claude'), perWorktreeClaude)
+      await fs.chmod(path.join(f.path('bin'), 'claude'), 0o755)
+    })
+    const data = fixture.path('data')
+    await fs.mkdir(data, { recursive: true })
+    const savedFile = path.join(data, 'saved-agent-sessions.json')
+    const readSaved = () =>
+      fs
+        .readFile(savedFile, 'utf8')
+        .then((text) => JSON.parse(text) as { agentId: string; sessionId: string; cwd: string }[])
+        .catch(() => [])
+
+    app = await launchApp({ userDataDir: data, openPath: fixture.dir, path: fixture.path('bin') })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('graph-row').first().waitFor()
+    await showAgents(page)
+
+    const startClaudeInWorktree = async (branchName: string) => {
+      await page.getByTestId('start-agent-session').click()
+      const dialog = page.getByRole('dialog')
+      await dialog.getByLabel('Coding agent', { exact: true }).selectOption('claude')
+      await dialog.getByTestId('session-new-branch').fill(branchName)
+      await dialog.getByRole('button', { name: 'Start an Agent Session' }).click()
+    }
+
+    // Create worktree A with a session and switch the active tab to worktree A.
+    await startClaudeInWorktree('wt-a')
+    const wtA = await worktreeOf(fixture, 'wt-a')
+    const cardA = cardOf(page, wtA)
+    await cardA.waitFor()
+    await expect.poll(() => cardA.getByTestId('agent-session').innerText().catch(() => ''), { timeout: 20_000 }).toContain('Ready')
+    await openFromCard(page, wtA)
+
+    // While worktree A is active, create worktree B with a session so its terminal is hosted in A's store.
+    await startClaudeInWorktree('wt-b')
+    const wtB = await worktreeOf(fixture, 'wt-b')
+    const cardB = cardOf(page, wtB)
+    await cardB.waitFor()
+    await expect.poll(() => cardB.getByTestId('agent-session').innerText().catch(() => ''), { timeout: 20_000 }).toContain('Ready')
+
+    await waitFor(
+      readSaved,
+      (list) => list.some((s) => s.sessionId === 'claude-wt-a' && s.cwd === wtA) && list.some((s) => s.sessionId === 'claude-wt-b' && s.cwd === wtB),
+      'both worktree sessions to be saved',
+    )
+
+    // Cancelling "Remove this worktree" on wt-b must leave wt-b's live session untouched.
+    await cardB.getByRole('button', { name: 'Worktree actions' }).click()
+    await page.getByRole('menuitem', { name: 'Remove this worktree' }).click()
+    await page.getByRole('dialog').getByRole('button', { name: 'Cancel' }).click()
+    expect(await cardB.getByTestId('agent-session').getAttribute('data-running')).toBe('true')
+    expect((await readSaved()).some((s) => s.sessionId === 'claude-wt-b' && s.cwd === wtB)).toBe(true)
+
+    // Removing host worktree wt-a must re-home wt-b's live session instead of killing and losing it.
+    await cardA.getByRole('button', { name: 'Worktree actions' }).click()
+    await page.getByRole('menuitem', { name: 'Remove this worktree' }).click()
+    await page.getByRole('dialog').getByRole('button', { name: 'Remove worktree' }).click()
+    await waitFor(() => worktreeCount(fixture), (count) => count === 2, 'wt-a to be removed')
+    await expect.poll(() => cardA.count()).toBe(0)
+
+    expect(await cardB.getByTestId('agent-session').getAttribute('data-running')).toBe('true')
+    await waitFor(
+      readSaved,
+      (list) => !list.some((s) => s.cwd === wtA) && list.some((s) => s.sessionId === 'claude-wt-b' && s.cwd === wtB),
+      'wt-b session to remain saved after removing wt-a',
+    )
+
+    // Clicking wt-b's session opens wt-b and adopts its surviving live terminal.
+    await cardB.getByTestId('agent-session').click()
+    await expect.poll(() => tabOf(page, wtB).getAttribute('aria-selected')).toBe('true')
+    await expect.poll(() => page.getByTestId('terminal-tab').first().innerText()).toContain('Claude Code · wt-b')
+
+    // Failing to remove wt-b (untracked file without force) must preserve its session as Paused.
+    await fs.writeFile(path.join(wtB, 'pending.txt'), 'uncommitted change\n')
+    await cardB.getByRole('button', { name: 'Worktree actions' }).click()
+    await page.getByRole('menuitem', { name: 'Remove this worktree' }).click()
+    await page.getByRole('dialog').getByRole('button', { name: 'Remove worktree' }).click()
+    await page.getByRole('alert').filter({ hasText: 'Remove worktree failed' }).waitFor()
+
+    await expect.poll(() => cardB.getByTestId('agent-session-paused').count()).toBe(1)
+    await waitFor(
+      readSaved,
+      (list) => list.some((s) => s.sessionId === 'claude-wt-b' && s.cwd === wtB),
+      'wt-b session to be preserved as paused after failed removal',
+    )
+  })
 })
 
 describe('pinning worktrees in the Agents view', () => {

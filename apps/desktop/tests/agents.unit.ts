@@ -19,7 +19,7 @@ import {
 } from '../src/shared/agents'
 import { ADJECTIVES, SCIENTISTS, generateWorkspaceName } from '../src/shared/agentNames'
 import { CLAUDE_HOOK_EVENTS, agentStatusArgs, agentStatusText, claudeHookSettings, promptFromHook, sessionIdFromHook, statusFromHook } from '../src/shared/agentStatus'
-import { mergeSavedAgentSessions, parseSavedAgentSessions } from '../src/shared/savedAgentSessions'
+import { mergeSavedAgentSessions, parseSavedAgentSessions, pickSurvivingRepoStore } from '../src/shared/savedAgentSessions'
 import { DEFAULT_SETTINGS, mergeSettings, normalizeAgentConfigs, normalizeCustomTerminal } from '../src/shared/settings'
 import {
   BUILTIN_TERMINAL,
@@ -375,6 +375,58 @@ describe('savedAgentSessions', () => {
     expect(parsed).toEqual([
       { id: 't1', repoPath: '/repo', cwd: '/repo', agentId: 'claude', agentName: 'Claude Code', sessionId: 's1', task: 'Do X', sessionName: 'Fix auth', savedAt: 10 },
     ])
+  })
+
+  it('picks the best surviving store in the same repo for a foreign-cwd terminal', () => {
+    const otherRepo = { path: '/other', commonDir: '/other/.git', isLinkedWorktree: false, store: 'other' }
+    const linked = { path: '/repo.worktrees/wt-b', commonDir: '/repo/.git', isLinkedWorktree: true, store: 'wt-b' }
+    const activeWt = { path: '/repo.worktrees/wt-c', commonDir: '/repo/.git', isLinkedWorktree: true, store: 'wt-c' }
+    const main = { path: '/repo', commonDir: '/repo/.git', isLinkedWorktree: false, store: 'main' }
+
+    // 1. Exact cwd match wins over active tab and main checkout.
+    expect(
+      pickSurvivingRepoStore([otherRepo, main, activeWt, linked], {
+        effectiveCwd: '/repo.worktrees/wt-b/',
+        sourceCommonDir: '/repo/.git',
+        activeRepoPath: '/repo.worktrees/wt-c',
+      }),
+    ).toBe('wt-b')
+
+    // 2. Otherwise the currently active tab in the same repo wins over main.
+    expect(
+      pickSurvivingRepoStore([otherRepo, main, activeWt], {
+        effectiveCwd: '/repo.worktrees/wt-b',
+        sourceCommonDir: '/repo/.git',
+        activeRepoPath: '/repo.worktrees/wt-c',
+      }),
+    ).toBe('wt-c')
+
+    // 3. Otherwise the main checkout in the same repo wins over another linked worktree.
+    expect(
+      pickSurvivingRepoStore([otherRepo, activeWt, main], {
+        effectiveCwd: '/repo.worktrees/wt-b',
+        sourceCommonDir: '/repo/.git',
+        activeRepoPath: '/other',
+      }),
+    ).toBe('main')
+
+    // 4. Otherwise any surviving store in the same repo.
+    expect(
+      pickSurvivingRepoStore([otherRepo, activeWt], {
+        effectiveCwd: '/repo.worktrees/wt-b',
+        sourceCommonDir: '/repo/.git',
+        activeRepoPath: null,
+      }),
+    ).toBe('wt-c')
+
+    // 5. Never crosses over to an unrelated repository.
+    expect(
+      pickSurvivingRepoStore([otherRepo], {
+        effectiveCwd: '/repo.worktrees/wt-b',
+        sourceCommonDir: '/repo/.git',
+        activeRepoPath: '/other',
+      }),
+    ).toBeUndefined()
   })
 })
 

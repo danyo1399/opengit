@@ -69,3 +69,33 @@ export function mergeSavedAgentSessions(paused: readonly SavedAgentSession[], li
   for (const entry of live) push(entry)
   return merged
 }
+
+export interface RepoStoreDescriptor<T> {
+  path: string
+  commonDir?: string
+  isLinkedWorktree?: boolean
+  store: T
+}
+
+/**
+ * Pick the best surviving repository store in the same Git repository to host a
+ * foreign-cwd terminal when its current host store is being forgotten.
+ */
+export function pickSurvivingRepoStore<T>(
+  candidates: readonly RepoStoreDescriptor<T>[],
+  options: { effectiveCwd: string; sourceCommonDir?: string; activeRepoPath?: string | null },
+): T | undefined {
+  const sameRepo = options.sourceCommonDir
+    ? candidates.filter((candidate) => Boolean(candidate.commonDir && sameSessionPath(candidate.commonDir, options.sourceCommonDir!)))
+    : []
+  const exact = (sameRepo.length > 0 ? sameRepo : candidates).find((candidate) => sameSessionPath(candidate.path, options.effectiveCwd))
+  if (exact) return exact.store
+  if (sameRepo.length === 0) return undefined
+  if (options.activeRepoPath) {
+    const active = sameRepo.find((candidate) => sameSessionPath(candidate.path, options.activeRepoPath!))
+    if (active) return active.store
+  }
+  const main = sameRepo.find((candidate) => candidate.isLinkedWorktree === false)
+  if (main) return main.store
+  return sameRepo[0]?.store
+}
