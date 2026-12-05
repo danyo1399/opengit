@@ -3,7 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { onTestFinished } from 'vitest'
 import { describe, expect, it, vi } from 'vitest'
-import { abortOperation, cherryPick, continueOperation, getOperation, interactiveRebase, merge, previewMerge, reset, revert, skipCommit, unmerged } from '../src/git/integration'
+import { abortOperation, checkTargetConflicts, cherryPick, continueOperation, getOperation, interactiveRebase, merge, previewMerge, reset, revert, skipCommit, unmerged } from '../src/git/integration'
 import { GitError } from '../src/git/repo'
 import { createTempRepo, type TestRepo } from './helpers'
 
@@ -315,6 +315,47 @@ describe('previewMerge', () => {
     expect((await fs.readFile(path.join(f.r.dir, '.git', 'index'))).toString('base64')).toBe(before.index)
     expect(await f.r.read('f.txt')).toBe('ONTO\nline2\nline3\n')
     expect(await getOperation(f.r.repo)).toBeNull()
+  })
+})
+
+describe('checkTargetConflicts', () => {
+  it('reports conflicts against a diverging target branch, clean when none, and null when detached or merging', async () => {
+    const f = await fixture()
+    // On `onto`, main has diverged and modified f.txt differently.
+    await f.r.git(['checkout', '-q', 'onto'])
+    expect(await checkTargetConflicts(f.r.repo, 'refs/heads/main')).toEqual({
+      targetRef: 'refs/heads/main',
+      targetName: 'main',
+      behind: 4,
+      conflicted: ['f.txt'],
+    })
+
+    // On `side`, merging `main` is clean.
+    await f.r.git(['checkout', '-q', 'side'])
+    expect(await checkTargetConflicts(f.r.repo, 'refs/heads/main')).toEqual({
+      targetRef: 'refs/heads/main',
+      targetName: 'main',
+      behind: 4,
+      conflicted: [],
+    })
+
+    // On `main`, checking `main` is up to date (behind 0).
+    await f.r.git(['checkout', '-q', 'main'])
+    expect(await checkTargetConflicts(f.r.repo, 'refs/heads/main')).toEqual({
+      targetRef: 'refs/heads/main',
+      targetName: 'main',
+      behind: 0,
+      conflicted: [],
+    })
+
+    // Detached HEAD returns null.
+    await f.r.git(['checkout', '-q', '--detach', f.base])
+    expect(await checkTargetConflicts(f.r.repo, 'refs/heads/main')).toBeNull()
+
+    // Active merge operation returns null.
+    await f.r.git(['checkout', '-q', 'onto'])
+    await merge(f.r.repo, { ref: 'main' })
+    expect(await checkTargetConflicts(f.r.repo, 'refs/heads/main')).toBeNull()
   })
 })
 

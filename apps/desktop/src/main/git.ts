@@ -176,6 +176,8 @@ export function createGitApi(context: GitApiContext): GitApi {
 
     merge: async (p, options) => core.merge(await repo(p), options),
     previewMerge: async (p, ref) => core.previewMerge(await repo(p), ref),
+    checkTargetConflicts: async (p, targetRef) => core.checkTargetConflicts(await repo(p), targetRef),
+    detectOverlaps: async (p) => core.detectOverlaps(await repo(p)),
     interactiveRebase: async (p, options) => core.interactiveRebase(await repo(p), options),
     cherryPick: async (p, shas, options) => core.cherryPick(await repo(p), shas, options),
     revert: async (p, shas, options) => core.revert(await repo(p), shas, options),

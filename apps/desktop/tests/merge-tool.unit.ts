@@ -16,6 +16,7 @@ import {
   markLines,
 } from '../src/renderer/src/components/merge/lineMarks'
 import { initialState, mergeReducer, sameStages } from '../src/renderer/src/components/merge/mergeState'
+import { computeConflictWordSpans } from '../src/renderer/src/components/merge/mergeWordDiff'
 import {
   findMatches,
   matchesByLine,
@@ -24,6 +25,7 @@ import {
   parseLineTarget,
 } from '../src/renderer/src/components/merge/outputSearch'
 import { locateResolvedRegions } from '../src/renderer/src/components/merge/resolvedRegions'
+import { locateBaseSections } from '../src/renderer/src/components/merge/sideRanges'
 
 describe('sameStages', () => {
   const baseStage: MergeStages = {
@@ -272,5 +274,118 @@ describe('outputSearch', () => {
     expect(offsetForPosition(lines, 0, 0)).toBe(0)
     expect(offsetForPosition(lines, 1, 7)).toBe(13)
     expect(offsetForPosition(lines, 10, 99)).toBe(23)
+  })
+})
+
+describe('computeConflictWordSpans', () => {
+  it('marks differing tokens on paired ours/theirs lines across output and side panes', () => {
+    const text = [
+      'header',
+      '<<<<<<< main',
+      'const timeout = 1000',
+      '||||||| base',
+      'const timeout = 500',
+      '=======',
+      'const timeout = 2500',
+      '>>>>>>> topic',
+      'footer',
+      '',
+    ].join('\n')
+    const blocks = parseConflicts(text).conflicts
+    const spans = computeConflictWordSpans(blocks, [{ start: 1, end: 2 }], [{ start: 1, end: 2 }])
+
+    expect(spans.output.get(2)).toEqual([{ start: 16, end: 20, kind: 'ours' }])
+    expect(spans.output.get(6)).toEqual([{ start: 16, end: 20, kind: 'theirs' }])
+    expect(spans.ours.get(1)).toEqual([{ start: 16, end: 20, kind: 'ours' }])
+    expect(spans.theirs.get(1)).toEqual([{ start: 16, end: 20, kind: 'theirs' }])
+  })
+})
+
+describe('locateBaseSections', () => {
+  it('finds base ranges even when conflict markers lack diff3 base sections', () => {
+    const baseLines = ['top', 'old one', 'old two', 'mid', 'old three', 'bot']
+    const resultLines = [
+      'top',
+      '<<<<<<< ours',
+      'ours one',
+      '=======',
+      'theirs one',
+      '>>>>>>> theirs',
+      'mid',
+      '<<<<<<< ours',
+      'ours three',
+      '=======',
+      'theirs three',
+      '>>>>>>> theirs',
+      'bot',
+    ]
+    const blocks = parseConflicts(resultLines.join('\n')).conflicts
+    expect(locateBaseSections(baseLines, resultLines, blocks)).toEqual([
+      { start: 1, end: 3 },
+      { start: 4, end: 5 },
+    ])
+  })
+})
+
+describe('mergeReducer checkbox picking and structured AI hunks', () => {
+  const twoConflicts = [
+    'top',
+    '<<<<<<< HEAD',
+    'ours 1a',
+    'ours 1b',
+    '=======',
+    'theirs 1a',
+    '>>>>>>> topic',
+    'mid',
+    '<<<<<<< HEAD',
+    'ours 2',
+    '=======',
+    'theirs 2',
+    '>>>>>>> topic',
+    'bot',
+    '',
+  ].join('\n')
+
+  it('toggles lines in exact click order, restores the block when last pick is unchecked, and supports undo/redo', () => {
+    let state = initialState(twoConflicts)
+    // Pick theirs first, then ours second: order is preserved.
+    state = mergeReducer(state, { type: 'toggle-pick', slot: 0, side: 'theirs', index: 0, text: 'theirs 1a' })
+    expect(state.history[state.index]!.resolved).toEqual([true, false])
+    expect(state.history[state.index]!.origins).toEqual(['picked', null])
+    expect(state.current).toBe(0)
+    expect(state.history[state.index]!.text).toContain('top\ntheirs 1a\nmid\n')
+
+    state = mergeReducer(state, { type: 'toggle-pick', slot: 0, side: 'ours', index: 1, text: 'ours 1b' })
+    expect(state.history[state.index]!.text).toContain('top\ntheirs 1a\nours 1b\nmid\n')
+    expect(state.history[state.index]!.picks[0]).toHaveLength(2)
+
+    // Unchecking theirs leaves ours 1b.
+    state = mergeReducer(state, { type: 'toggle-pick', slot: 0, side: 'theirs', index: 0, text: 'theirs 1a' })
+    expect(state.history[state.index]!.text).toContain('top\nours 1b\nmid\n')
+
+    // Unchecking the last line restores the original conflict block.
+    state = mergeReducer(state, { type: 'toggle-pick', slot: 0, side: 'ours', index: 1, text: 'ours 1b' })
+    expect(state.history[state.index]!.resolved).toEqual([false, false])
+    expect(state.history[state.index]!.text).toBe(twoConflicts)
+
+    // Undo brings back the 1-line picked resolution.
+    state = mergeReducer(state, { type: 'undo' })
+    expect(state.history[state.index]!.resolved).toEqual([true, false])
+    expect(state.history[state.index]!.origins).toEqual(['picked', null])
+  })
+
+  it('applies selected AI hunks in one undoable step without overwriting prior manual resolutions', () => {
+    let state = initialState(twoConflicts)
+    state = mergeReducer(state, { type: 'resolve', block: 0, choice: 'ours' })
+    state = mergeReducer(state, {
+      type: 'apply-ai-hunks',
+      hunks: [{ slot: 1, lines: ['ours 2', 'theirs 2'] }],
+    })
+    expect(state.history[state.index]!.resolved).toEqual([true, true])
+    expect(state.history[state.index]!.origins).toEqual(['ours', 'ai'])
+    expect(state.history[state.index]!.text).toContain('ours 1a\nours 1b\nmid\nours 2\ntheirs 2\nbot\n')
+
+    state = mergeReducer(state, { type: 'undo' })
+    expect(state.history[state.index]!.origins).toEqual(['ours', null])
   })
 })

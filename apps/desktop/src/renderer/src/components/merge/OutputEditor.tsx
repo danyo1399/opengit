@@ -17,10 +17,11 @@ import {
   type UIEvent,
 } from 'react'
 import type { ConflictBlock, ConflictChoice } from '@opengit/core'
-import { Check } from 'lucide-react'
+import { Check, Sparkles } from 'lucide-react'
 import { cx } from '@renderer/util/cx'
 import { isBlockMarker } from './lineMarks'
 import type { Caret, ResolutionOrigin } from './mergeState'
+import type { WordSpan } from './mergeWordDiff'
 import { useOutputHighlight } from './outputHighlight'
 import type { LineMatch } from './outputSearch'
 import type { ResolvedRegion } from './resolvedRegions'
@@ -62,8 +63,11 @@ interface OutputEditorProps {
   labels: { ours: string; theirs: string }
   language: string | null
   lineMatches?: ReadonlyMap<number, readonly LineMatch[]>
+  wordSpans?: ReadonlyMap<number, readonly WordSpan[]>
   onChange: (text: string, caret: Caret) => void
   onResolve: (block: number, choice: ConflictChoice) => void
+  onAskAiHunk?: (block: number, slot: number) => void
+  askingHunk?: number | null
   /** An undo or redo that arrived as a native editing command rather than a key. */
   onHistory: (direction: 'undo' | 'redo') => void
   /** The (fractional) line at the top, each time the editor is scrolled other than by `setScrollLine`. */
@@ -101,6 +105,8 @@ function originLabel(origin: ResolutionOrigin | null): string | null {
       return 'Reverse'
     case 'base':
       return 'Base'
+    case 'picked':
+      return 'Picked'
     case 'ai':
       return 'AI'
     case 'manual':
@@ -160,8 +166,11 @@ export function OutputEditor({
   labels,
   language,
   lineMatches,
+  wordSpans,
   onChange,
   onResolve,
+  onAskAiHunk,
+  askingHunk,
   onHistory,
   onScrollLine,
   onCursorChange,
@@ -355,6 +364,7 @@ export function OutputEditor({
         tokens={hidden ? undefined : tokens[i]}
         number={hidden ? undefined : i + 1}
         matches={hidden ? undefined : lineMatches?.get(i)}
+        wordSpans={hidden ? undefined : wordSpans?.get(i)}
         className={MARK_CLASS[mark]}
       />,
     )
@@ -451,6 +461,19 @@ export function OutputEditor({
                       onClick={act('base')}
                     >
                       Take base
+                    </button>
+                  )}
+                  {onAskAiHunk && (
+                    <button
+                      type="button"
+                      className="og-merge-action og-merge-action--ai"
+                      data-testid="take-ai"
+                      data-conflict={slot}
+                      disabled={askingHunk !== null && askingHunk !== undefined}
+                      onClick={() => onAskAiHunk(i, slot)}
+                    >
+                      <Sparkles aria-hidden />
+                      {askingHunk === slot ? 'Thinking…' : 'Ask AI'}
                     </button>
                   )}
                   <span className="og-merge-editor__bar-side" aria-hidden="true">

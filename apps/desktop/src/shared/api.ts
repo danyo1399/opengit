@@ -37,6 +37,7 @@ import type {
   MergeOutcome,
   MergeStages,
   OperationOutcome,
+  OverlapReport,
   PullOptions,
   PushOptions,
   Ref,
@@ -50,6 +51,7 @@ import type {
   Submodule,
   SshKey,
   Tag,
+  TargetConflictCheck,
   TextEncoding,
   TextSearchMatch,
   TextSearchOptions,
@@ -59,6 +61,7 @@ import type {
 import type {
   CheckoutSummary,
   AiCatalogProvider,
+  AiConflictProposal,
   AiModelRef,
   AiSettings,
   AiStatus,
@@ -282,6 +285,8 @@ export interface GitApi {
 
   merge(repoPath: string, options: MergeOptions): Promise<MergeOutcome>
   previewMerge(repoPath: string, ref: string): Promise<{ clean: boolean; conflicted: string[] }>
+  checkTargetConflicts(repoPath: string, targetRef?: string): Promise<TargetConflictCheck | null>
+  detectOverlaps(repoPath: string): Promise<OverlapReport>
   interactiveRebase(repoPath: string, options: InteractiveRebaseOptions): Promise<OperationOutcome>
   cherryPick(repoPath: string, shas: string[], options?: CherryPickOptions): Promise<OperationOutcome>
   revert(repoPath: string, shas: string[], options?: RevertOptions): Promise<OperationOutcome>
@@ -570,6 +575,7 @@ export interface AiApi {
   stashMessage(repoPath: string): Promise<string>
   pullRequestDescription(repoPath: string, base: string, head: string): Promise<string>
   resolveConflict(repoPath: string, path: string): Promise<string>
+  analyzeConflict(repoPath: string, path: string, options?: { conflictIndex?: number }): Promise<AiConflictProposal>
   agentSessionMeta(input: {
     prompt: string
     attachmentNames?: string[]

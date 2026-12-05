@@ -11,6 +11,7 @@ import type {
   FileChange,
   GitflowConfig,
   InProgressOperation,
+  OverlapReport,
   RebaseStep,
   Ref,
   Remote,
@@ -18,6 +19,7 @@ import type {
   Stash,
   Submodule,
   Tag,
+  TargetConflictCheck,
   TextEncoding,
   WorkingTreeStatus,
   Worktree,
@@ -129,6 +131,10 @@ export interface RepoState {
   submodules: Submodule[]
   worktrees: Worktree[]
   operation: InProgressOperation | null
+  targetConflicts: TargetConflictCheck | null
+  overlaps: OverlapReport | null
+  dismissedConflictKey: string | null
+  dismissedOverlapKey: string | null
 
   /** Newest first; grows as the user scrolls or asks for more. */
   commits: Commit[]
@@ -236,6 +242,8 @@ export interface RepoState {
   pushRedo: (entry: UndoEntry) => void
   popRedo: () => UndoEntry | undefined
   clearHistory: () => void
+  dismissTargetConflicts: () => void
+  dismissOverlaps: () => void
 }
 
 let nextUndoId = 1
@@ -250,6 +258,8 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
   let refreshToken = 0
   // Only the latest navigation request may keep loading older commits to find its target.
   let revealToken = 0
+  // Only the latest background conflict/overlap check may write state.
+  let conflictToken = 0
 
   const loadRefs = async () => {
     const [refs, branches, tags, remotes, stashes, worktrees, submodules, gitflow] = await Promise.all([
@@ -316,6 +326,10 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
     submodules: [],
     worktrees: [],
     operation: null,
+    targetConflicts: null,
+    overlaps: null,
+    dismissedConflictKey: null,
+    dismissedOverlapKey: null,
     commits: [],
     commitsExhausted: false,
     loadingCommits: false,
@@ -414,6 +428,7 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
         }
         // Only now is there something to show: this avoids flashing an empty history.
         set({ loaded: true, loadError: null })
+        scheduleConflictChecks(heavy || first)
       } catch (error) {
         if (token !== refreshToken) return
         set({ loadError: errorMessage(error), loaded: true })
@@ -725,7 +740,47 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
     },
 
     clearHistory: () => set({ undoStack: [], redoStack: [] }),
+
+    dismissTargetConflicts: () => {
+      const tc = get().targetConflicts
+      if (!tc) return
+      set({ dismissedConflictKey: `${tc.targetRef}\0${tc.conflicted.join('\0')}` })
+    },
+
+    dismissOverlaps: () => {
+      const ov = get().overlaps
+      if (!ov) return
+      const key = ov.overlaps.map((o) => `${o.refOrPath}:${o.files.map((f) => f.path).join(',')}`).join('\0')
+      set({ dismissedOverlapKey: key })
+    },
   }))
+
+  function scheduleConflictChecks(includeTarget: boolean) {
+    const token = ++conflictToken
+    const state = store.getState()
+    if (state.operation !== null || !settings().predictTargetConflicts) {
+      if (state.targetConflicts !== null || state.overlaps !== null) {
+        store.setState({ targetConflicts: null, overlaps: null })
+      }
+      return
+    }
+    void (async () => {
+      try {
+        const [targetConflicts, overlaps] = await Promise.all([
+          includeTarget ? api.git.checkTargetConflicts(path).catch(() => null) : Promise.resolve(store.getState().targetConflicts),
+          api.git.detectOverlaps(path).catch(() => null),
+        ])
+        if (token !== conflictToken) return
+        if (store.getState().operation !== null || !settings().predictTargetConflicts) return
+        store.setState({
+          ...(includeTarget ? { targetConflicts } : {}),
+          ...(overlaps !== null ? { overlaps } : {}),
+        })
+      } catch {
+        // Background prediction never surfaces as a load error.
+      }
+    })()
+  }
 
   return store
 }

@@ -1,10 +1,13 @@
 import type { MergeStages } from '@opengit/core'
+import type { AiConflictProposal, AiHunkProposal } from '@shared/types'
 
 export interface MergeToolProps {
   path: string
   /** The three sides of the conflicted file and the working tree's marked-up content. */
   stages: MergeStages
   labels: { ours: string; theirs: string }
+  /** Highlight differing words within conflicting lines; defaults to true. */
+  wordDiff?: boolean
   /** For image conflicts: blob ids of each side and a way to load them as data URLs. */
   images?: {
     base: string | null
@@ -26,6 +29,14 @@ export interface MergeToolProps {
    * `nonce` tells one proposal from another of the same text.
    */
   suggestion?: { text: string; nonce: number } | null
+  /** Structured per-hunk AI proposal waiting for review before applying. */
+  aiProposal?: AiConflictProposal | null
+  onApplyAiHunk?: (hunk: AiHunkProposal) => void
+  onApplyAllAi?: () => void
+  onDismissAi?: (conflictIndex?: number) => void
+  /** Ask AI to analyze one specific conflict hunk. */
+  onAskAiHunk?: (conflictSlot: number) => void
+  askingHunk?: number | null
   /** Ask for such a proposal; absent where there is none to ask. */
   onSuggest?: () => void
   suggesting?: boolean

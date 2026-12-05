@@ -2,6 +2,7 @@
 import { memo, type ReactNode } from 'react'
 import type { SyntaxToken } from '@renderer/components/diff/highlight'
 import { cx } from '@renderer/util/cx'
+import type { WordSpan } from './mergeWordDiff'
 import type { LineMatch } from './outputSearch'
 
 function renderPlainTokens(line: string, tokens: readonly SyntaxToken[] | undefined): ReactNode {
@@ -36,8 +37,9 @@ export function renderTokens(
   line: string,
   tokens: readonly SyntaxToken[] | undefined,
   matches?: readonly LineMatch[],
+  wordSpans?: readonly WordSpan[],
 ): ReactNode {
-  if (!matches?.length) return renderPlainTokens(line, tokens)
+  if (!matches?.length && !wordSpans?.length) return renderPlainTokens(line, tokens)
 
   const cuts = new Set<number>([0, line.length])
   if (tokens) {
@@ -48,17 +50,28 @@ export function renderTokens(
       cuts.add(end)
     }
   }
-  for (const match of matches) {
-    const start = Math.max(0, Math.min(match.start, line.length))
-    const end = Math.max(start, Math.min(match.end, line.length))
-    cuts.add(start)
-    cuts.add(end)
+  if (matches) {
+    for (const match of matches) {
+      const start = Math.max(0, Math.min(match.start, line.length))
+      const end = Math.max(start, Math.min(match.end, line.length))
+      cuts.add(start)
+      cuts.add(end)
+    }
+  }
+  if (wordSpans) {
+    for (const span of wordSpans) {
+      const start = Math.max(0, Math.min(span.start, line.length))
+      const end = Math.max(start, Math.min(span.end, line.length))
+      cuts.add(start)
+      cuts.add(end)
+    }
   }
 
   const points = [...cuts].sort((a, b) => a - b)
   const parts: ReactNode[] = []
   let tokenIdx = 0
   let matchIdx = 0
+  let wordIdx = 0
 
   for (let p = 0; p < points.length - 1; p++) {
     const start = points[p]!
@@ -68,17 +81,22 @@ export function renderTokens(
     while (tokens && tokenIdx < tokens.length && tokens[tokenIdx]!.offset + tokens[tokenIdx]!.length <= start) {
       tokenIdx++
     }
-    while (matchIdx < matches.length && matches[matchIdx]!.end <= start) {
+    while (matches && matchIdx < matches.length && matches[matchIdx]!.end <= start) {
       matchIdx++
+    }
+    while (wordSpans && wordIdx < wordSpans.length && wordSpans[wordIdx]!.end <= start) {
+      wordIdx++
     }
 
     const token = tokens?.[tokenIdx]
     const activeToken = token && token.offset <= start && token.offset + token.length >= end ? token : undefined
-    const match = matches[matchIdx]
+    const match = matches?.[matchIdx]
     const activeMatch = match && match.start <= start && match.end >= end ? match : undefined
+    const word = wordSpans?.[wordIdx]
+    const activeWord = word && word.start <= start && word.end >= end ? word : undefined
 
     const slice = line.slice(start, end)
-    const content = activeToken ? (
+    let content: ReactNode = activeToken ? (
       <span
         key={`t-${p}`}
         className={activeToken.style && `og-merge-token--${activeToken.style}`}
@@ -89,6 +107,14 @@ export function renderTokens(
     ) : (
       slice
     )
+
+    if (activeWord) {
+      content = (
+        <span key={`w-${p}`} className={cx('og-merge-word', `og-merge-word--${activeWord.kind}`)}>
+          {content}
+        </span>
+      )
+    }
 
     if (activeMatch) {
       parts.push(
@@ -104,6 +130,13 @@ export function renderTokens(
   return parts
 }
 
+export interface LineCheckState {
+  checked: boolean
+  order?: number
+  side: 'ours' | 'theirs'
+  onToggle: () => void
+}
+
 interface TokenRowProps {
   line: string
   tokens: readonly SyntaxToken[] | undefined
@@ -112,16 +145,37 @@ interface TokenRowProps {
   /** 1-based line number; omitted on synthetic chrome rows. */
   number?: number
   matches?: readonly LineMatch[]
+  wordSpans?: readonly WordSpan[]
+  check?: LineCheckState
   className?: string
   onClick?: () => void
 }
 
-/** Memoised on its text, tokens, and matches, so scrolling and typing leave untouched rows alone. */
-export const TokenRow = memo(function TokenRow({ line, tokens, index, number, matches, className, onClick }: TokenRowProps) {
+/** Memoised on its text, tokens, matches, wordSpans, and check state, so scrolling and typing leave untouched rows alone. */
+export const TokenRow = memo(function TokenRow({ line, tokens, index, number, matches, wordSpans, check, className, onClick }: TokenRowProps) {
   return (
     <div className={cx('og-merge-row', className)} data-line={index} onClick={onClick}>
-      <span className="og-merge-row__number">{number ?? ''}</span>
-      <span className="og-merge-row__text">{renderTokens(line, tokens, matches)}</span>
+      <span className="og-merge-row__number">
+        {check && (
+          <button
+            type="button"
+            role="checkbox"
+            aria-checked={check.checked}
+            aria-label={check.checked ? `Remove line ${number ?? ''} (#${check.order}) from output` : `Include line ${number ?? ''} in output`}
+            data-testid="merge-line-check"
+            data-side={check.side}
+            className={cx('og-merge-row__check', check.checked && 'og-merge-row__check--on', `og-merge-row__check--${check.side}`)}
+            onClick={(event) => {
+              event.stopPropagation()
+              check.onToggle()
+            }}
+          >
+            {check.checked ? check.order : ''}
+          </button>
+        )}
+        <span className="og-merge-row__num-text">{number ?? ''}</span>
+      </span>
+      <span className="og-merge-row__text">{renderTokens(line, tokens, matches, wordSpans)}</span>
     </div>
   )
 })
