@@ -74,7 +74,7 @@ const agentName = (session: Session): string => {
 export function sessionCommand(
   session: Session,
   settings?: string,
-  options?: { cwd?: string; platform?: string; allowAllTools?: boolean },
+  options?: { cwd?: string; platform?: string; allowAllTools?: boolean; trustPaths?: readonly string[] },
 ): string {
   const task = session.task.trim()
   const agent = AGENTS.find((item) => item.id === session.agent)
@@ -89,6 +89,7 @@ export function sessionCommand(
         promptFile: session.promptFile,
         platform: options?.platform,
         allowAllTools: options?.allowAllTools,
+        trustPaths: options?.trustPaths,
       })].join(' ')
     : hasPromptOrFiles
       ? customAgentCommand(session.command.trim(), task, { promptFile: session.promptFile, platform: options?.platform })
@@ -106,12 +107,19 @@ export function resumeSessionCommand(
   agentId: string,
   sessionId: string,
   settings?: string,
-  options?: { allowAllTools?: boolean },
+  options?: { allowAllTools?: boolean; trustPaths?: readonly string[]; platform?: string },
 ): string | null {
   const agent = AGENTS.find((item) => item.id === agentId)
   if (!agent) return null
   const status = settings ? agentStatusArgs(agent.hooks, settings) : { env: [], args: [] }
-  return [...status.env, agentResumeCommand(agent, sessionId, status.args, { allowAllTools: options?.allowAllTools })].join(' ')
+  return [
+    ...status.env,
+    agentResumeCommand(agent, sessionId, status.args, {
+      allowAllTools: options?.allowAllTools,
+      trustPaths: options?.trustPaths,
+      platform: options?.platform,
+    }),
+  ].join(' ')
 }
 
 /** Run `command` in a terminal once its shell is up: a shell prints a prompt before it reads anything. */
@@ -205,12 +213,18 @@ const resumingSaved = new Set<string>()
 /** Start the session's agent in the configured terminal (built-in panel or external terminal emulator), in `cwd`. */
 async function run(store: StoreApi<RepoState>, session: Session, cwd: string, terminalOverride?: string): Promise<void> {
   const settings = useApp.getState().settings
+  const platform = useApp.getState().info?.platform
+  const trustPaths =
+    session.agent !== CUSTOM_AGENT
+      ? (await api.app.trustAgentWorkspace(session.agent, cwd).catch(() => ({ paths: [cwd] }))).paths
+      : undefined
   const target = resolveAgentTerminal(settings, terminalOverride)
   if (target.kind === 'external') {
     const command = sessionCommand(session, undefined, {
       cwd,
-      platform: useApp.getState().info?.platform,
+      platform,
       allowAllTools: allowAllToolsFor(session.agent),
+      trustPaths,
     })
     await api.app
       .openTerminal(cwd, target.terminalId, { command })
@@ -239,8 +253,9 @@ async function run(store: StoreApi<RepoState>, session: Session, cwd: string, te
       terminal.id,
       sessionCommand(session, terminal.agent?.live?.settings, {
         cwd,
-        platform: useApp.getState().info?.platform,
+        platform,
         allowAllTools: allowAllToolsFor(session.agent),
+        trustPaths,
       }),
     )
   }
@@ -264,10 +279,14 @@ export async function resumeAgentSession(store: StoreApi<RepoState>, saved: Save
         targetStore = useApp.getState().repoStores[opened.repoPath] ?? store
       }
     }
+    const platform = useApp.getState().info?.platform
+    const trustPaths = (await api.app.trustAgentWorkspace(agent.id, saved.cwd).catch(() => ({ paths: [saved.cwd] }))).paths
     const target = resolveAgentTerminal(useApp.getState().settings)
     if (target.kind === 'external') {
       const command = resumeSessionCommand(agent.id, saved.sessionId, undefined, {
         allowAllTools: allowAllToolsFor(agent.id),
+        trustPaths,
+        platform,
       })
       if (!command) return
       await api.app
@@ -293,7 +312,11 @@ export async function resumeAgentSession(store: StoreApi<RepoState>, saved: Save
     syncSavedAgentSessions()
     const terminal = targetStore.getState().terminals.find((tab) => tab.id === terminalId)
     const command = terminal
-      ? resumeSessionCommand(agent.id, saved.sessionId, terminal.agent?.live?.settings, { allowAllTools: allowAllToolsFor(agent.id) })
+      ? resumeSessionCommand(agent.id, saved.sessionId, terminal.agent?.live?.settings, {
+          allowAllTools: allowAllToolsFor(agent.id),
+          trustPaths,
+          platform,
+        })
       : null
     if (terminal && command) runWhenReady(terminal.id, command)
   } finally {

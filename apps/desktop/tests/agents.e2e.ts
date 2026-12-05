@@ -1444,7 +1444,11 @@ describe('per-agent configuration', () => {
     await pluginOffer.waitFor()
     await pluginOffer.getByRole('button', { name: 'Start without it' }).click()
     await waitFor(() => readArgs('agy-args.jsonl'), (calls) => calls.length === 1, 'agy to start')
-    expect((await readArgs('agy-args.jsonl'))[0]).toEqual(['--dangerously-skip-permissions'])
+    const canonicalDir = await fs.realpath(fixture.dir)
+    const agyArgs = (await readArgs('agy-args.jsonl'))[0]
+    expect(agyArgs[0]).toBe('--settings')
+    expect(JSON.parse(agyArgs[1])).toEqual({ trustedWorkspaces: expect.arrayContaining([canonicalDir]) })
+    expect(agyArgs.slice(2)).toEqual(['--dangerously-skip-permissions'])
 
     // Claude Code still has allow-all-tools disabled: started without --dangerously-skip-permissions.
     await startAgentFromCard('Claude Code')
@@ -1452,6 +1456,10 @@ describe('per-agent configuration', () => {
     const firstClaude = (await readArgs('claude-args.jsonl'))[0]
     expect(firstClaude).toContain('--settings')
     expect(firstClaude).not.toContain('--dangerously-skip-permissions')
+    const claudeConfig = JSON.parse(await fs.readFile(path.join(fixture.path('home'), '.claude.json'), 'utf8')) as {
+      projects?: Record<string, { hasTrustDialogAccepted?: boolean }>
+    }
+    expect(claudeConfig.projects?.[canonicalDir]?.hasTrustDialogAccepted).toBe(true)
 
     // Enable allow-all-tools for Claude Code and verify the next session receives --dangerously-skip-permissions.
     await openAgentPrefs()

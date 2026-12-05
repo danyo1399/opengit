@@ -163,6 +163,8 @@ export interface AppApi {
   installAgentPlugin(id: string): Promise<void>
   /** Take opengit's hook out of an agent's settings, leaving the rest as it was. */
   uninstallAgentPlugin(id: string): Promise<void>
+  /** Resolve canonical paths for `cwd` and pre-trust the workspace for agents that lack a CLI trust flag. */
+  trustAgentWorkspace(agentId: string, cwd: string): Promise<{ paths: string[] }>
   getSettings(): Promise<AppSettings>
   /** Apply a partial update; the nested `graph` and `ai` groups may be partial too. */
   updateSettings(patch: SettingsPatch): Promise<AppSettings>

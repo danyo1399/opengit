@@ -18,6 +18,8 @@ export interface AgentLaunchOptions {
   platform?: string
   /** Start the agent with CLI arguments that allow all tool calls without prompting. */
   allowAllTools?: boolean
+  /** Resolved workspace paths to pre-trust via CLI flags where supported (e.g. Antigravity CLI, Codex). */
+  trustPaths?: readonly string[]
 }
 
 export interface AgentDef {
@@ -121,10 +123,28 @@ export function externalAttachmentDirs(attachments: readonly SessionAttachment[]
 }
 
 /**
+ * CLI arguments that pre-trust `trustPaths` for agents that support inline trust overrides on startup.
+ * Skipped on Windows because PowerShell strips embedded quotes in native command arguments; Windows uses
+ * config-file pre-trust in the main process instead.
+ */
+export function agentTrustArgs(agentId: string, trustPaths: readonly string[], platform?: string): string[] {
+  const paths = [...new Set(trustPaths.map((item) => item.trim()).filter(Boolean))]
+  if (paths.length === 0 || platform === 'win32') return []
+  if (agentId === 'antigravity') {
+    return ['--settings', shellQuote(JSON.stringify({ trustedWorkspaces: paths }))]
+  }
+  if (agentId === 'codex') {
+    return paths.flatMap((dir) => ['-c', shellQuote(`projects.${JSON.stringify(dir)}.trust_level="trusted"`)])
+  }
+  return []
+}
+
+/**
  * The command line, as typed in a shell, that starts `agent` on `task`; `extra` are more options, straight after the
  * command: before its own, which may be the one that takes the task.
  */
 export function agentCommand(agent: AgentDef, task: string, extra: readonly string[] = [], options: AgentLaunchOptions = {}): string {
+  const trustArgs = options.trustPaths?.length ? agentTrustArgs(agent.id, options.trustPaths, options.platform) : []
   const permissionArgs = options.allowAllTools && agent.allowAllToolsArgs ? agent.allowAllToolsArgs : []
   const nameArgs = options.sessionName?.trim() && agent.nameFlag ? [agent.nameFlag, shellQuote(options.sessionName.trim())] : []
   const attachments = options.attachments ?? []
@@ -154,7 +174,7 @@ export function agentCommand(agent: AgentDef, task: string, extra: readonly stri
   }
 
   if (!hasPrompt && atArgs.length === 0) {
-    return [agent.command, ...extra, ...permissionArgs, ...nameArgs, ...addDirArgs].join(' ')
+    return [agent.command, ...extra, ...trustArgs, ...permissionArgs, ...nameArgs, ...addDirArgs].join(' ')
   }
 
   const promptArg = hasPrompt ? promptShellArg(effectiveTask, options.promptFile, options.platform) : ''
@@ -168,6 +188,7 @@ export function agentCommand(agent: AgentDef, task: string, extra: readonly stri
   return [
     agent.command,
     ...extra,
+    ...trustArgs,
     ...permissionArgs,
     ...nameArgs,
     ...addDirArgs,
@@ -186,10 +207,11 @@ export function agentResumeCommand(
   agent: AgentDef,
   sessionId: string,
   extra: readonly string[] = [],
-  options: { allowAllTools?: boolean } = {},
+  options: { allowAllTools?: boolean; trustPaths?: readonly string[]; platform?: string } = {},
 ): string {
+  const trustArgs = options.trustPaths?.length ? agentTrustArgs(agent.id, options.trustPaths, options.platform) : []
   const permissionArgs = options.allowAllTools && agent.allowAllToolsArgs ? agent.allowAllToolsArgs : []
-  return [agent.command, ...extra, ...permissionArgs, ...agent.resumeArgs, shellQuote(sessionId)].join(' ')
+  return [agent.command, ...extra, ...trustArgs, ...permissionArgs, ...agent.resumeArgs, shellQuote(sessionId)].join(' ')
 }
 
 /**
