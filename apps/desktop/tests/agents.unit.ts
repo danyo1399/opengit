@@ -16,6 +16,7 @@ import {
   shellQuote,
   taskSlug,
 } from '../src/shared/agents'
+import { ADJECTIVES, SCIENTISTS, generateWorkspaceName } from '../src/shared/agentNames'
 import { CLAUDE_HOOK_EVENTS, agentStatusArgs, agentStatusText, claudeHookSettings, promptFromHook, sessionIdFromHook, statusFromHook } from '../src/shared/agentStatus'
 import { mergeSavedAgentSessions, parseSavedAgentSessions } from '../src/shared/savedAgentSessions'
 import { DEFAULT_SETTINGS, mergeSettings, normalizeAgentConfigs, normalizeCustomTerminal } from '../src/shared/settings'
@@ -119,6 +120,48 @@ describe('taskSlug', () => {
   it('is still a name when nothing is left', () => {
     expect(taskSlug('!!!')).toBe('task')
     expect(taskSlug('日本語')).toBe('task')
+  })
+})
+
+describe('generateWorkspaceName', () => {
+  it('uses curated, duplicate-free lowercase ASCII word lists with ample variety', () => {
+    expect(new Set(ADJECTIVES).size).toBe(ADJECTIVES.length)
+    expect(new Set(SCIENTISTS).size).toBe(SCIENTISTS.length)
+    for (const word of ADJECTIVES) expect(word).toMatch(/^[a-z]+$/)
+    for (const word of SCIENTISTS) expect(word).toMatch(/^[a-z]+$/)
+    expect(ADJECTIVES.length * SCIENTISTS.length).toBeGreaterThanOrEqual(10_000)
+  })
+
+  it('generates Docker-style <adjective>-<scientist> names', () => {
+    const first = generateWorkspaceName([], () => 0)
+    expect(first).toBe(`${ADJECTIVES[0]}-${SCIENTISTS[0]}`)
+    expect(first).toMatch(/^[a-z]+-[a-z]+$/)
+
+    const last = generateWorkspaceName([], () => 0.999999)
+    expect(last).toBe(`${ADJECTIVES[ADJECTIVES.length - 1]}-${SCIENTISTS[SCIENTISTS.length - 1]}`)
+  })
+
+  it('avoids case-insensitive collisions even if random repeatedly hits taken pairs', () => {
+    const first = `${ADJECTIVES[0]}-${SCIENTISTS[0]}`
+    const second = `${ADJECTIVES[0]}-${SCIENTISTS[1]}`
+    const picked = generateWorkspaceName([first.toUpperCase(), second], () => 0)
+    expect(picked).toBe(`${ADJECTIVES[0]}-${SCIENTISTS[2]}`)
+  })
+
+  it('handles out-of-range and non-finite random values safely', () => {
+    expect(generateWorkspaceName([], () => -1)).toBe(`${ADJECTIVES[0]}-${SCIENTISTS[0]}`)
+    expect(generateWorkspaceName([], () => 1)).toBe(`${ADJECTIVES[ADJECTIVES.length - 1]}-${SCIENTISTS[SCIENTISTS.length - 1]}`)
+    expect(generateWorkspaceName([], () => Number.NaN)).toBe(`${ADJECTIVES[0]}-${SCIENTISTS[0]}`)
+  })
+
+  it('falls back to a numeric suffix only when every adjective-scientist pair is taken', () => {
+    const allPairs: string[] = []
+    for (const adj of ADJECTIVES) {
+      for (const sci of SCIENTISTS) {
+        allPairs.push(`${adj}-${sci}`)
+      }
+    }
+    expect(generateWorkspaceName(allPairs, () => 0)).toBe(`${ADJECTIVES[0]}-${SCIENTISTS[0]}-2`)
   })
 })
 

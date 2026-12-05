@@ -275,6 +275,11 @@ describe('agentSessionMeta generation and sanitization', () => {
     expect(fallbackSessionMeta('', ['shot.png', 'spec.md'], [], false)).toEqual({
       sessionName: 'Inspect shot.png +1',
     })
+
+    const promptless = fallbackSessionMeta('', [], ['main'], true)
+    expect(promptless.sessionName).toBe('')
+    expect(promptless.branchName).toMatch(/^[a-z]+-[a-z]+$/)
+    expect(promptless.branchName).not.toBe('main')
   })
 
   it('parses fenced or plain JSON from AI and deduplicates branch names', () => {

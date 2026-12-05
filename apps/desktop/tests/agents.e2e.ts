@@ -47,6 +47,13 @@ const exists = (file: string): Promise<boolean> => fs.access(file).then(() => tr
 const cardOf = (page: Page, worktree: string) => page.locator(`[data-testid="agent-card"][data-checkout="${worktree}"]`)
 const worktreeCount = (fixture: Fixture): number => fixture.git(['worktree', 'list']).split('\n').filter(Boolean).length
 
+async function previewedBranch(dialog: ReturnType<Page['getByRole']>): Promise<string> {
+  const hint = await dialog.getByTestId('session-branch-hint').innerText()
+  const match = /\(e\.g\. ([a-z]+-[a-z]+)\)/.exec(hint)
+  expect(match, `expected Docker-style branch hint, got: ${hint}`).not.toBeNull()
+  return match![1]
+}
+
 describe('agent sessions', () => {
   test('starts an agent in a worktree of its own, in this tab’s terminal, after the setup commands', async () => {
     const fixture = await createFixture(async (f) => {
@@ -80,28 +87,30 @@ describe('agent sessions', () => {
     dialog = await askForAgent(page, agent)
     expect(await dialog.getByLabel('Branch', { exact: true }).inputValue()).toBe('main')
     expect(await dialog.getByTestId('session-new-worktree').isChecked()).toBe(true)
+    const branch = await previewedBranch(dialog)
     await screenshot('agent-session')
     await dialog.getByRole('button', { name: 'Start an Agent Session' }).click()
 
     // The worktree goes beside the repository, on its branch; no tab opens for it.
-    const worktree = await worktreeOf(fixture, 'main-1')
+    const worktree = await worktreeOf(fixture, branch)
     await waitFor(() => exists(path.join(worktree, 'agent-done.txt')), (done) => done, 'the agent to finish')
-    expect(fixture.git(['rev-parse', '--abbrev-ref', 'main-1']).trim()).toBe('main-1')
+    expect(fixture.git(['rev-parse', '--abbrev-ref', branch]).trim()).toBe(branch)
     expect(await page.locator('[data-tab-id^="repo:"]').count()).toBe(1)
     // The agent ran there, after the setup commands, in turn.
     expect(await fs.readFile(path.join(worktree, 'agent-ran.txt'), 'utf8')).toBe(`ran in ${worktree}\n`)
     expect(await fs.readFile(path.join(worktree, 'setup.txt'), 'utf8')).toBe(`set up in ${worktree}\nsecond\n`)
     // In this tab's terminal panel, named for the agent and its worktree.
-    await expect.poll(() => page.getByTestId('terminal-tab').first().innerText()).toContain('fake-agent · main-1')
+    await expect.poll(() => page.getByTestId('terminal-tab').first().innerText()).toContain(`fake-agent · ${branch}`)
 
     // The work at hand is as it was.
     expect(await fixture.read('work.txt')).toBe('half done\n')
     expect(await fixture.exists('agent-ran.txt')).toBe(false)
     expect(await fixture.exists('setup.txt')).toBe(false)
 
-    // The next blank session gets the next branch.
+    // The next blank session gets a fresh Docker-style branch.
     dialog = await askForAgent(page, agent)
-    expect(await dialog.getByTestId('session-branch-hint').innerText()).toContain('main-2')
+    const nextBranch = await previewedBranch(dialog)
+    expect(nextBranch).not.toBe(branch)
     await dialog.getByRole('button', { name: 'Cancel' }).click()
   })
 
@@ -122,11 +131,12 @@ describe('agent sessions', () => {
     const dialog = await askForAgent(page, agent)
     expect(await dialog.getByLabel('Branch', { exact: true }).inputValue()).toBe('main')
     expect(await dialog.getByTestId('session-new-worktree').isChecked()).toBe(true)
+    const branch = await previewedBranch(dialog)
     await dialog.getByRole('button', { name: 'Start an Agent Session' }).click()
 
-    const worktree = await worktreeOf(fixture, 'main-1')
+    const worktree = await worktreeOf(fixture, branch)
     await waitFor(() => exists(path.join(worktree, 'agent-done.txt')), (done) => done, 'the agent to finish')
-    expect(fixture.git(['rev-parse', 'main-1']).trim()).toBe(fixture.git(['rev-parse', 'main']).trim())
+    expect(fixture.git(['rev-parse', branch]).trim()).toBe(fixture.git(['rev-parse', 'main']).trim())
     expect(await exists(path.join(worktree, 'feature.txt'))).toBe(false)
   })
 
@@ -148,13 +158,14 @@ describe('agent sessions', () => {
     expect(await page.getByTestId('agent-card').first().getAttribute('aria-pressed')).toBe('true')
 
     const dialog = await askForAgent(page, agent)
+    const branch = await previewedBranch(dialog)
     await dialog.getByRole('button', { name: 'Start an Agent Session' }).click()
-    const worktree = await worktreeOf(fixture, 'main-1')
+    const worktree = await worktreeOf(fixture, branch)
     await waitFor(() => exists(path.join(worktree, 'agent-done.txt')), (done) => done, 'the agent to finish')
     const card = cardOf(page, worktree)
     await card.waitFor()
     // The card shows the branch, the folder, the files its agent left, and the agent at work; it is the one on show.
-    await expect.poll(() => card.innerText()).toContain('main-1')
+    await expect.poll(() => card.innerText()).toContain(branch)
     await expect.poll(() => card.getByTestId('agent-card-changes').innerText(), { timeout: 15_000 }).toContain('2 changed')
     expect(await card.getByTestId('agent-session').innerText()).toContain('Running')
     expect(await card.getAttribute('aria-pressed')).toBe('true')
@@ -166,7 +177,7 @@ describe('agent sessions', () => {
     await expect.poll(() => card.getAttribute('aria-pressed')).toBe('false')
     await card.click()
     await expect.poll(() => card.getAttribute('aria-pressed')).toBe('true')
-    expect(await page.getByTestId('terminal-tab').first().innerText()).toContain('fake-agent · main-1')
+    expect(await page.getByTestId('terminal-tab').first().innerText()).toContain(`fake-agent · ${branch}`)
 
     // The filters narrow the cards to what is going on.
     const filterTo = async (name: string) => {
@@ -182,7 +193,7 @@ describe('agent sessions', () => {
     await expect.poll(() => page.getByTestId('agent-card').count()).toBe(2)
     // And the search, by branch or folder.
     await page.getByTestId('agents-search').click()
-    await page.getByLabel('Worktree name').fill('main-1')
+    await page.getByLabel('Worktree name').fill(branch)
     await expect.poll(() => page.getByTestId('agent-card').count()).toBe(1)
     await page.getByTestId('agents-search').click()
     await expect.poll(() => page.getByTestId('agent-card').count()).toBe(2)
@@ -204,7 +215,7 @@ describe('agent sessions', () => {
     await remove.getByRole('button', { name: 'Remove worktree' }).click()
     await page.getByRole('dialog').getByRole('button', { name: 'Delete branch' }).click()
     await waitFor(() => worktreeCount(fixture), (count) => count === 1, 'the worktree to be removed')
-    await waitFor(() => fixture.git(['branch', '--list', 'main-1']).trim(), (list) => list === '', 'the branch to be deleted')
+    await waitFor(() => fixture.git(['branch', '--list', branch]).trim(), (list) => list === '', 'the branch to be deleted')
     await expect.poll(() => page.getByTestId('agent-card').count()).toBe(1)
     await expect.poll(() => page.getByTestId('terminal-tab').count()).toBe(0)
   })
@@ -333,8 +344,9 @@ describe('what the Agents view says of a session', () => {
 
     // A session in a worktree of its own, with its terminal panel hidden while the work at hand goes on.
     const dialog = await askForAgent(page, `${fixture.path('agent')}; exit`)
+    const branch = await previewedBranch(dialog)
     await dialog.getByRole('button', { name: 'Start an Agent Session' }).click()
-    const worktree = await worktreeOf(fixture, 'main-1')
+    const worktree = await worktreeOf(fixture, branch)
     await waitFor(() => fs.readdir(worktree).catch(() => [] as string[]), (names) => names.includes('.git'), 'the checkout to be there')
     await page.getByTestId('agent-card').first().click()
 
@@ -431,8 +443,9 @@ describe('the work an agent leaves behind', () => {
 
     // The agent runs in a worktree of its own and leaves changes behind, uncommitted.
     const dialog = await askForAgent(page, agent)
+    const branch = await previewedBranch(dialog)
     await dialog.getByRole('button', { name: 'Start an Agent Session' }).click()
-    const worktree = await worktreeOf(fixture, 'main-1')
+    const worktree = await worktreeOf(fixture, branch)
     await finishedWorktree(worktree)
     const card = cardOf(page, worktree)
     await card.waitFor()
@@ -479,8 +492,9 @@ describe('the work an agent leaves behind', () => {
 
     // This time the agent commits as it goes.
     const dialog = await askForAgent(page, agent)
+    const worktreeBranch = await previewedBranch(dialog)
     await dialog.getByRole('button', { name: 'Start an Agent Session' }).click()
-    const worktree = await worktreeOf(fixture, 'main-1')
+    const worktree = await worktreeOf(fixture, worktreeBranch)
     await waitFor(() => subjects(fixture, worktree, '-3'), (log) => log === 'Add a second file,Add a greeting,First', 'the agent to commit')
     const card = cardOf(page, worktree)
     await card.waitFor()
@@ -839,13 +853,14 @@ describe('agent session persistence across restarts', () => {
     await app.page.getByTestId('graph-row').first().waitFor()
     await showAgents(app.page)
 
-    // Start a Claude Code session in a new worktree (`main-1`).
+    // Start a Claude Code session in a new worktree.
     await app.page.getByTestId('start-agent-session').click()
     const dialog = app.page.getByRole('dialog')
     await dialog.getByLabel('Coding agent', { exact: true }).selectOption('claude')
+    const branch = await previewedBranch(dialog)
     await dialog.getByRole('button', { name: 'Start an Agent Session' }).click()
 
-    const worktree = await worktreeOf(fixture, 'main-1')
+    const worktree = await worktreeOf(fixture, branch)
     const card = cardOf(app.page, worktree)
     await card.waitFor()
     await expect.poll(() => card.getByTestId('agent-session').innerText().catch(() => ''), { timeout: 20_000 }).toContain('Ready')
@@ -1032,6 +1047,58 @@ describe('agent session persistence across restarts', () => {
       await card.waitFor()
       await expect.poll(() => card.getByTestId('agent-session-name').innerText()).toBe('Refine sidebar layout')
       expect(endpoint.asked[0]?.prompt).toContain('clean up the sidebar card spacing')
+    } finally {
+      await endpoint.close()
+    }
+  })
+
+  test('uses an optional custom branch name instead of AI branch generation when provided', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+    })
+    const agent = await fakeAgent(fixture)
+    const endpoint = await standInAi(() => '{"sessionName":"Explore login flow","branchName":"ai-should-not-be-used"}', 'openai')
+    try {
+      app = await launchApp({ openPath: fixture.dir })
+      const { page } = app
+      await page.getByTestId('repo-view').waitFor()
+      await page.getByTestId('graph-row').first().waitFor()
+      await configureAi(page, endpoint.url, 'stand-in', 'openai', AI_KEY)
+
+      const dialog = await askForAgent(page, agent)
+      const branchInput = dialog.getByTestId('session-new-branch')
+      await branchInput.waitFor()
+
+      // Hiding/unchecking "Work in a New Worktree" hides the custom branch field; re-checking restores it.
+      await dialog.getByTestId('session-new-worktree').uncheck()
+      expect(await branchInput.count()).toBe(0)
+      await dialog.getByTestId('session-new-worktree').check()
+      await branchInput.waitFor()
+
+      // Entering an existing branch name shows an error and prevents creation.
+      await branchInput.fill('main')
+      await dialog.getByRole('button', { name: 'Start an Agent Session' }).click()
+      await expect.poll(() => dialog.getByText('"main" already exists.').first().isVisible()).toBe(true)
+      expect(worktreeCount(fixture)).toBe(1)
+
+      // Providing a probing prompt and an explicit branch uses the explicit branch while still letting AI name the session.
+      await dialog.getByTestId('session-prompt').fill('How does the login flow work right now?')
+      await branchInput.fill('feat/auth exploration')
+      expect(await branchInput.inputValue()).toBe('feat/auth-exploration')
+      await expect.poll(() => dialog.getByTestId('session-branch-hint').innerText()).toContain(
+        'Creates a new worktree off main on branch feat/auth-exploration.',
+      )
+      await dialog.getByRole('button', { name: 'Start an Agent Session' }).click()
+
+      const worktree = await worktreeOf(fixture, 'feat-auth-exploration')
+      await waitFor(() => exists(path.join(worktree, 'agent-done.txt')), (done) => done, 'the custom-branch worktree session to finish')
+      expect(fixture.git(['rev-parse', '--abbrev-ref', 'feat/auth-exploration']).trim()).toBe('feat/auth-exploration')
+
+      const card = cardOf(page, worktree)
+      await card.waitFor()
+      await expect.poll(() => card.getByTestId('agent-session-name').innerText()).toBe('Explore login flow')
+      expect(endpoint.asked[0]?.prompt).toContain('Generate sessionName only')
     } finally {
       await endpoint.close()
     }

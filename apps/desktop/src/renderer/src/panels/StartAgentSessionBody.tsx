@@ -2,10 +2,11 @@ import { useEffect, useId, useRef, useState, type ClipboardEvent } from 'react'
 import { FileText, GitFork, Paperclip, X } from 'lucide-react'
 import type { StagedAttachmentInput } from '@shared/api'
 import { IconButton } from '@renderer/ui/Button'
-import { Select } from '@renderer/ui/Field'
+import { Select, TextField } from '@renderer/ui/Field'
 import type { DialogForm } from '@renderer/ui/dialogs'
 import { toast } from '@renderer/state/uiStore'
 import { cx } from '@renderer/util/cx'
+import { refNameError, refNameTaken, spacesToDashes } from '@renderer/util/refs'
 
 export interface PendingSessionAttachment {
   key: number
@@ -19,6 +20,7 @@ export interface SessionDialogDraft {
   attachments: PendingSessionAttachment[]
   branch: string
   newWorktree: boolean
+  newBranch: string
 }
 
 const IMAGE_FILE = /\.(png|jpe?g|gif|webp|bmp|tiff?|heic|heif|avif)$/i
@@ -70,7 +72,7 @@ export interface StartAgentSessionBodyProps {
   draftRef: { current: SessionDialogDraft }
   branches: readonly string[]
   checkedOutBranches: ReadonlySet<string>
-  nextFallbackBranch: (base: string) => string
+  fallbackBranch: string
 }
 
 /**
@@ -82,12 +84,13 @@ export function StartAgentSessionBody({
   draftRef,
   branches,
   checkedOutBranches,
-  nextFallbackBranch,
+  fallbackBranch,
 }: StartAgentSessionBodyProps) {
   const [prompt, setPrompt] = useState(draftRef.current.prompt)
   const [attachments, setAttachments] = useState<PendingSessionAttachment[]>(draftRef.current.attachments)
   const [branch, setBranch] = useState(draftRef.current.branch)
   const [newWorktree, setNewWorktree] = useState(draftRef.current.newWorktree)
+  const [newBranch, setNewBranch] = useState(draftRef.current.newBranch)
   const [dropping, setDropping] = useState(false)
   const promptId = useId()
   const worktreeId = useId()
@@ -116,6 +119,12 @@ export function StartAgentSessionBody({
   const updateNewWorktree = (value: boolean) => {
     setNewWorktree(value)
     draftRef.current.newWorktree = value
+  }
+
+  const updateNewBranch = (value: string) => {
+    const next = spacesToDashes(value)
+    setNewBranch(next)
+    draftRef.current.newBranch = next
   }
 
   const attachFiles = (files: File[]) => {
@@ -150,12 +159,16 @@ export function StartAgentSessionBody({
 
   const hasPromptOrFiles = Boolean(prompt.trim() || attachments.length > 0)
   const hasBranches = branches.length > 0
+  const trimmedNewBranch = newBranch.trim()
+  const newBranchError = trimmedNewBranch ? (refNameError(trimmedNewBranch) ?? refNameTaken(trimmedNewBranch, branches)) : undefined
   const branchHint = !hasBranches
     ? 'Starts a session in this repository checkout.'
     : newWorktree
-      ? hasPromptOrFiles
-        ? `Creates a new worktree off ${branch} with an AI-generated branch and session name.`
-        : `Creates a new worktree off ${branch} (e.g. ${nextFallbackBranch(branch)}).`
+      ? trimmedNewBranch
+        ? `Creates a new worktree off ${branch} on branch ${trimmedNewBranch}.`
+        : hasPromptOrFiles
+          ? `Creates a new worktree off ${branch} with an AI-generated branch and session name.`
+          : `Creates a new worktree off ${branch} (e.g. ${fallbackBranch}).`
       : checkedOutBranches.has(branch)
         ? `Runs directly in the existing checkout of ${branch}.`
         : `Switches this checkout to ${branch} and runs there.`
@@ -278,10 +291,25 @@ export function StartAgentSessionBody({
             onChange={(event) => updateNewWorktree(event.target.checked)}
           />
         </label>
-        <div className="og-hint" data-testid="session-branch-hint">
-          {branchHint}
-        </div>
+        {(!hasBranches || !newWorktree) && (
+          <div className="og-hint" data-testid="session-branch-hint">
+            {branchHint}
+          </div>
+        )}
       </div>
+
+      {hasBranches && newWorktree && (
+        <TextField
+          label="New branch name"
+          aria-label="New branch name"
+          data-testid="session-new-branch"
+          placeholder={hasPromptOrFiles ? 'Optional — leave empty to auto-generate from prompt' : `Optional (e.g. ${fallbackBranch})`}
+          value={newBranch}
+          error={newBranchError}
+          hint={<span data-testid="session-branch-hint">{branchHint}</span>}
+          onChange={(event) => updateNewBranch(event.target.value)}
+        />
+      )}
     </div>
   )
 }

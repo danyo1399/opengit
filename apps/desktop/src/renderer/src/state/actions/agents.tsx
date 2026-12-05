@@ -17,6 +17,7 @@ import {
   taskSlug,
   type SessionAttachment,
 } from '@shared/agents'
+import { generateWorkspaceName } from '@shared/agentNames'
 import { agentStatusArgs, type AgentHooks } from '@shared/agentStatus'
 import {
   BUILTIN_TERMINAL,
@@ -36,6 +37,7 @@ import { toast } from '@renderer/state/uiStore'
 import { useUi } from '@renderer/state/uiStore'
 import { baseName, dirName } from '@renderer/util/format'
 import { joinPath, samePath } from '@renderer/util/paths'
+import { refNameError, refNameTaken } from '@renderer/util/refs'
 import { prompt } from '@renderer/ui/prompt'
 import { confirm } from '@renderer/ui/confirm'
 import { checkout } from './branch'
@@ -131,13 +133,17 @@ function runWhenReady(id: string, command: string): void {
   timer = window.setTimeout(finish, 3000)
 }
 
-/** A branch name nobody uses yet: `main-1`, `main-2`… */
-export function nextBranchName(taken: readonly string[], base: string): string {
-  const names = new Set(taken)
-  const stem = base || 'agent'
-  for (let attempt = 1; ; attempt++) {
-    if (!names.has(`${stem}-${attempt}`)) return `${stem}-${attempt}`
-  }
+/** A memorable Docker-style branch and worktree name nobody uses yet, e.g. `bold-hopper`. */
+export function nextBranchName(taken: readonly string[]): string {
+  return generateWorkspaceName(taken)
+}
+
+/** Local branch names and linked worktree folder names already in use, to avoid collisions. */
+function takenWorkspaceNames(state: RepoState): string[] {
+  return [
+    ...state.branches.filter((branch) => branch.isLocal).map((branch) => branch.name),
+    ...state.worktrees.filter((wt) => !wt.isMain && !wt.isBare).map((wt) => wt.name),
+  ]
 }
 
 /** What a new session's worktree branches from: `main`, or the branch checked out where there is no `main`. */
@@ -313,7 +319,7 @@ export async function quickAgentSession(store: StoreApi<RepoState>): Promise<voi
   }
   const local = state.branches.filter((branch) => branch.isLocal)
   const base = defaultBase(local)
-  const branch = nextBranchName(local.map((item) => item.name), base)
+  const branch = nextBranchName(takenWorkspaceNames(state))
   await launch(store, { task: '', agent: agent.id, command: '', setup: setupCommandsFor(state.path) }, branch, base)
 }
 
@@ -408,12 +414,14 @@ export async function startAgentSession(store: StoreApi<RepoState>, options: { a
   const checkedOutBranches = new Set(
     state.worktrees.filter((wt) => !wt.isBare && wt.branch).map((wt) => wt.branch!),
   )
+  const fallbackBranch = nextBranchName(takenWorkspaceNames(state))
   const draftRef: { current: SessionDialogDraft } = {
     current: {
       prompt: '',
       attachments: [],
       branch: base,
       newWorktree: local.length > 0,
+      newBranch: '',
     },
   }
 
@@ -422,6 +430,7 @@ export async function startAgentSession(store: StoreApi<RepoState>, options: { a
     attachments: SessionDialogDraft['attachments']
     branch: string
     newWorktree: boolean
+    customBranch: string
     agent: string
     command: string
     terminal: string
@@ -435,7 +444,7 @@ export async function startAgentSession(store: StoreApi<RepoState>, options: { a
         draftRef={draftRef}
         branches={localNames}
         checkedOutBranches={checkedOutBranches}
-        nextFallbackBranch={(selected) => nextBranchName(localNames, selected)}
+        fallbackBranch={fallbackBranch}
       />
     ),
     fields: [
@@ -496,27 +505,35 @@ export async function startAgentSession(store: StoreApi<RepoState>, options: { a
       if (terminalInfo && !terminalInfo.available) {
         return 'The selected terminal is not installed. Choose another terminal.'
       }
+      const customBranch = draftRef.current.newWorktree && local.length > 0 ? draftRef.current.newBranch.trim() : ''
+      if (customBranch) {
+        const branchError = refNameError(customBranch) ?? refNameTaken(customBranch, localNames)
+        if (branchError) return branchError
+      }
       return undefined
     },
     onSubmit: async (values) => {
-      const { prompt: promptText, attachments, branch, newWorktree } = draftRef.current
+      const { prompt: promptText, attachments, branch, newWorktree, newBranch } = draftRef.current
       const agent = String(values.agent)
       const command = String(values.command)
       const terminal = String(values.terminal ?? initialTerminal)
       const trimmedPrompt = promptText.trim()
       const attachmentNames = attachments.map((item) => item.name)
-      const meta: AgentSessionMeta =
+      const customBranch = newWorktree ? newBranch.trim() : ''
+      const needGeneratedBranch = newWorktree && !customBranch
+      let meta: AgentSessionMeta =
         trimmedPrompt || attachmentNames.length > 0
           ? await api.ai
               .agentSessionMeta({
                 prompt: trimmedPrompt,
                 attachmentNames,
                 existingBranches: localNames,
-                needBranch: newWorktree,
+                needBranch: needGeneratedBranch,
               })
-              .catch(() => fallbackMetaClient(trimmedPrompt, attachmentNames, localNames, newWorktree))
-          : { sessionName: '', ...(newWorktree ? { branchName: nextBranchName(localNames, branch) } : {}) }
-      return { promptText: trimmedPrompt, attachments, branch, newWorktree, agent, command, terminal, meta }
+              .catch(() => fallbackMetaClient(trimmedPrompt, attachmentNames, localNames, needGeneratedBranch))
+          : { sessionName: '', ...(needGeneratedBranch ? { branchName: fallbackBranch } : {}) }
+      if (customBranch) meta = { ...meta, branchName: customBranch }
+      return { promptText: trimmedPrompt, attachments, branch, newWorktree, customBranch, agent, command, terminal, meta }
     },
   })
 
@@ -528,22 +545,25 @@ export async function startAgentSession(store: StoreApi<RepoState>, options: { a
   let setup = ''
 
   if (submitted.newWorktree) {
-    const latestLocal = store
-      .getState()
-      .branches.filter((item) => item.isLocal)
-      .map((item) => item.name)
-    const taken = new Set(latestLocal.map((item) => item.toLowerCase()))
-    let newBranch = submitted.meta.branchName?.trim() || nextBranchName(latestLocal, submitted.branch)
-    if (taken.has(newBranch.toLowerCase())) {
-      for (let attempt = 2; ; attempt++) {
-        const candidate = `${newBranch}-${attempt}`
-        if (!taken.has(candidate.toLowerCase())) {
-          newBranch = candidate
-          break
+    const latestState = store.getState()
+    const latestTaken = takenWorkspaceNames(latestState)
+    const taken = new Set(latestTaken.map((item) => item.toLowerCase()))
+    const hasPromptOrFiles = Boolean(submitted.promptText || submitted.attachments.length > 0)
+    let newBranch = submitted.customBranch || submitted.meta.branchName?.trim() || nextBranchName(latestTaken)
+    if (!submitted.customBranch && taken.has(newBranch.toLowerCase())) {
+      if (!hasPromptOrFiles) {
+        newBranch = nextBranchName(latestTaken)
+      } else {
+        for (let attempt = 2; ; attempt++) {
+          const candidate = `${newBranch}-${attempt}`
+          if (!taken.has(candidate.toLowerCase())) {
+            newBranch = candidate
+            break
+          }
         }
       }
     }
-    const folder = worktreeFolder(mainCheckout(store.getState()), newBranch)
+    const folder = worktreeFolder(mainCheckout(latestState), newBranch)
     try {
       const created = await api.git.addWorktree(state.path, {
         path: folder,
