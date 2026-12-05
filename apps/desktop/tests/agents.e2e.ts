@@ -1659,3 +1659,71 @@ setInterval(() => {}, 1000)
     await expect.poll(() => app!.page.getByTestId('terminal-tab').first().innerText()).toContain('Claude Code · Resumed audit')
   })
 })
+
+describe('pinning worktrees in the Agents view', () => {
+  test('pins and unpins worktrees to the top, persists across worktree switches and restarts, and prunes removed worktrees', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+    })
+    const realRoot = await fs.realpath(fixture.root)
+    const mainPath = await fs.realpath(fixture.dir)
+    const wtA = path.join(realRoot, 'repo.worktrees', 'wt-a')
+    const wtB = path.join(realRoot, 'repo.worktrees', 'wt-b')
+    await fs.mkdir(path.dirname(wtA), { recursive: true })
+    fixture.git(['worktree', 'add', '-b', 'wt-a', wtA])
+    fixture.git(['worktree', 'add', '-b', 'wt-b', wtB])
+
+    const userDataDir = fixture.path('profile')
+    await fs.mkdir(userDataDir, { recursive: true })
+
+    const cardPaths = async (page: Page): Promise<string[]> =>
+      page.getByTestId('agent-card').evaluateAll((els) => els.map((el) => el.getAttribute('data-checkout') ?? ''))
+
+    app = await launchApp({ openPath: fixture.dir, userDataDir })
+    await app.page.getByTestId('repo-view').waitFor()
+    await app.page.getByTestId('graph-row').first().waitFor()
+    await showAgents(app.page)
+
+    await expect.poll(() => app!.page.getByTestId('agent-card').count()).toBe(3)
+    expect(await cardPaths(app.page)).toEqual([mainPath, wtA, wtB])
+
+    // Pin wt-b via its actions menu.
+    await cardOf(app.page, wtB).getByRole('button', { name: 'Worktree actions' }).click()
+    await app.page.getByRole('menuitem', { name: 'Pin to top' }).click()
+    await expect.poll(() => cardPaths(app!.page)).toEqual([wtB, mainPath, wtA])
+    expect(await cardOf(app.page, wtB).getAttribute('data-pinned')).toBe('true')
+    expect(await app.page.locator('[data-testid="agents-view"] [role="separator"]').count()).toBe(1)
+
+    // Pin wt-a via its card pin button; pinned order [wt-b, wt-a] is preserved.
+    await cardOf(app.page, wtA).hover()
+    await cardOf(app.page, wtA).getByTestId('agent-card-pin').click()
+    await expect.poll(() => cardPaths(app!.page)).toEqual([wtB, wtA, mainPath])
+    expect(await cardOf(app.page, wtA).getAttribute('data-pinned')).toBe('true')
+
+    // Switching the active checkout to wt-a preserves the pinned order across worktrees of the same repo.
+    await openFromCard(app.page, wtA)
+    await expect.poll(() => cardPaths(app!.page)).toEqual([wtB, wtA, mainPath])
+
+    // Restarting with the same userDataDir restores the pinned worktrees.
+    await app.close()
+    app = null
+    app = await launchApp({ openPath: fixture.dir, userDataDir })
+    await app.page.getByTestId('repo-view').waitFor()
+    await showAgents(app.page)
+    await expect.poll(() => cardPaths(app!.page)).toEqual([wtB, wtA, mainPath])
+
+    // Unpin wt-b via its card pin button; wt-a remains pinned at the top, followed by main and wt-b.
+    await cardOf(app.page, wtB).getByTestId('agent-card-pin').click()
+    await expect.poll(() => cardPaths(app!.page)).toEqual([wtA, mainPath, wtB])
+    expect(await cardOf(app.page, wtB).getAttribute('data-pinned')).toBeNull()
+
+    // Removing pinned wt-a cleans up its pinned entry and removes the separator.
+    await cardOf(app.page, wtA).getByRole('button', { name: 'Worktree actions' }).click()
+    await app.page.getByRole('menuitem', { name: 'Remove this worktree' }).click()
+    await app.page.getByRole('dialog').getByRole('button', { name: 'Remove worktree' }).click()
+    await waitFor(() => worktreeCount(fixture), (count) => count === 2, 'wt-a to be removed')
+    await expect.poll(() => cardPaths(app!.page)).toEqual([mainPath, wtB])
+    expect(await app.page.locator('[data-testid="agents-view"] [role="separator"]').count()).toBe(0)
+  })
+})
