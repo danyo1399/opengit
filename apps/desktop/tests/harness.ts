@@ -249,7 +249,7 @@ function anthropicSse(model: string, text: string): string {
  * checked is opengit's side of the exchange, not any model.
  */
 export async function standInAi(
-  answers: (prompt: string) => string,
+  answers: (prompt: string) => string | Promise<string>,
   form: AiForm = 'openai',
 ): Promise<{ url: string; asked: AiAsked[]; close: () => Promise<void>; violations: () => string[] }> {
   const asked: AiAsked[] = []
@@ -258,10 +258,11 @@ export async function standInAi(
     let body = ''
     request.on('data', (chunk) => (body += chunk))
     request.on('end', () => {
-      const reply = (status: number, data: unknown): void => {
-        response.writeHead(status, { 'content-type': 'application/json' })
-        response.end(JSON.stringify(data))
-      }
+      void (async () => {
+        const reply = (status: number, data: unknown): void => {
+          response.writeHead(status, { 'content-type': 'application/json' })
+          response.end(JSON.stringify(data))
+        }
       const parsed = JSON.parse(body) as {
         model?: string
         max_tokens?: number
@@ -288,7 +289,7 @@ export async function standInAi(
         if (parsed.messages?.length !== 1 || message?.role !== 'user' || !prompt) return fail('Not one user message')
         if (parsed.messages.some((item) => item.role === 'system')) return fail('The system prompt is among the messages, as in the other form')
         asked.push({ system, prompt, model: parsed.model })
-        const answer = answers(prompt)
+        const answer = await answers(prompt)
         if (parsed.stream) {
           response.writeHead(200, { 'content-type': 'text/event-stream' })
           response.end(anthropicSse(parsed.model, answer))
@@ -311,7 +312,7 @@ export async function standInAi(
       const system = textFromContent(parsed.messages?.find((message) => message.role === 'system' || message.role === 'developer')?.content)
       const prompt = textFromContent(parsed.messages?.find((message) => message.role === 'user')?.content)
       asked.push({ system, prompt, model: parsed.model })
-      const answer = answers(prompt)
+      const answer = await answers(prompt)
       if (parsed.stream) {
         response.writeHead(200, { 'content-type': 'text/event-stream' })
         response.end(
@@ -323,6 +324,7 @@ export async function standInAi(
         return
       }
       reply(200, { id: 'stand-in', choices: [{ message: { role: 'assistant', content: answer }, finish_reason: 'stop' }] })
+      })()
     })
   })
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))

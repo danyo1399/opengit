@@ -376,6 +376,10 @@
   color: var(--success);
 }
 
+.og-dialog__note--loading {
+  align-items: center;
+}
+
 .og-input,
 .og-textarea,
 .og-select {

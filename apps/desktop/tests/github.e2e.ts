@@ -330,10 +330,10 @@ describe('GitHub pull requests and issues, read through the gh CLI', () => {
         await page.getByRole('button', { name: 'Create pull request' }).click()
         const dialog = page.getByRole('dialog')
         await dialog.getByRole('heading', { name: 'Create a pull request' }).waitFor()
+        await expect.poll(() => dialog.getByLabel('Description').inputValue()).toBe(described)
         // Asked with the commits the branch has over its base, and with the latest change.
         expect(endpoint.asked[0].prompt).toContain('Commits:\n')
         expect(endpoint.asked[0].prompt).toContain('Latest change:')
-        await expect.poll(() => dialog.getByLabel('Description').inputValue()).toBe(described)
         // Created with it, as it stands.
         await dialog.getByLabel('Title', { exact: true }).fill('Answer the question properly')
         await dialog.getByRole('button', { name: 'Create pull request' }).click()
@@ -346,6 +346,86 @@ describe('GitHub pull requests and issues, read through the gh CLI', () => {
       }
     })
   }
+
+  test('shows a loading indicator in the pull request dialog while the AI drafts its description after pushing, and hides it once drafted', async () => {
+    const fixture = await repository()
+    fixture.git(['init', '--bare', '-q', fixture.path('pushed.git')])
+    fixture.git(['config', 'remote.origin.pushurl', fixture.path('pushed.git')])
+    fixture.git(['checkout', '-q', '-b', 'feature/answer'])
+    await fixture.write('answer.txt', '43\n')
+    fixture.commit('Answer it properly', '2026-11-03T10:00:00Z')
+    fixture.git(['checkout', '-q', 'main'])
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const described = '## Summary\n\n- Pushed the answer.\n\n## Testing\n\n- Verified.'
+    const endpoint = await standInAi(async () => {
+      await gate
+      return described
+    })
+    try {
+      app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin') })
+      const { page } = app
+      await page.getByTestId('repo-view').waitFor()
+      await page.getByTestId('pull-request-1').waitFor()
+      await configureAi(page, endpoint.url, 'stand-in', 'openai', AI_KEY)
+
+      await page.locator('[data-ref-kind="local"][data-ref-name="feature/answer"]').click({ button: 'right' })
+      await page.getByRole('menuitem', { name: 'Push feature/answer and start a pull request…' }).click()
+
+      const dialog = page.getByRole('dialog')
+      await dialog.getByRole('heading', { name: 'Create a pull request' }).waitFor()
+      const loading = dialog.getByTestId('pr-draft-loading')
+      await loading.waitFor()
+      expect(await loading.innerText()).toContain('Generating pull request description…')
+      expect(await dialog.getByLabel('Description').inputValue()).toBe('')
+
+      release()
+      await expect.poll(() => dialog.getByLabel('Description').inputValue()).toBe(described)
+      await loading.waitFor({ state: 'detached' })
+    } finally {
+      release()
+      await endpoint.close()
+    }
+  })
+
+  test('hides the loading indicator and preserves manual edits if the user edits the description while AI is drafting', async () => {
+    const fixture = await repository()
+    fixture.git(['checkout', '-b', 'feature/answer'])
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const endpoint = await standInAi(async () => {
+      await gate
+      return '## Summary\n\n- Should not overwrite user text.'
+    })
+    try {
+      app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin') })
+      const { page } = app
+      await page.getByTestId('repo-view').waitFor()
+      await page.getByTestId('pull-request-1').waitFor()
+      await configureAi(page, endpoint.url, 'stand-in', 'openai', AI_KEY)
+
+      await page.getByRole('button', { name: 'Create pull request' }).click()
+      const dialog = page.getByRole('dialog')
+      await dialog.getByRole('heading', { name: 'Create a pull request' }).waitFor()
+      const loading = dialog.getByTestId('pr-draft-loading')
+      await loading.waitFor()
+
+      await dialog.getByLabel('Description').fill('My custom description.')
+      await loading.waitFor({ state: 'detached' })
+
+      release()
+      await expect.poll(() => endpoint.asked.length).toBe(1)
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      expect(await dialog.getByLabel('Description').inputValue()).toBe('My custom description.')
+    } finally {
+      release()
+      await endpoint.close()
+    }
+  })
 
   test('checks out a pull request whose branch is not on the remote, from the ref GitHub keeps for it, as for one from a fork', async () => {
     const fixture = await repository({ address: 'http://github.com/octocat/demo.git' })
