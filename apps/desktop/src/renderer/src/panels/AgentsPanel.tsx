@@ -43,7 +43,7 @@ const WORKTREE_FILTER_KEY = 'opengit.worktree-filter'
 
 const FILTERS: readonly (readonly [Filter, string])[] = [
   ['all', 'All worktrees'],
-  ['sessions', 'With an agent running'],
+  ['sessions', 'With an agent session'],
   ['changes', 'With changes'],
   ['current', 'This checkout'],
 ]
@@ -628,7 +628,7 @@ export function AgentsPanel() {
 
   const wanted = (checkout: CheckoutSummary) => {
     if (filter === 'current') return isCurrent(checkout)
-    if (filter === 'sessions') return sessionsFor(checkout).some(({ tab }) => tab.exitCode === null)
+    if (filter === 'sessions') return sessionsFor(checkout).length > 0 || pausedFor(checkout).length > 0
     if (filter === 'changes') return checkout.changed + checkout.ahead + checkout.behind > 0
     return true
   }

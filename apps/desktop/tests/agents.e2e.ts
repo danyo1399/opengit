@@ -185,7 +185,7 @@ describe('agent sessions', () => {
       await page.getByTestId('agents-filter').click()
       await page.getByRole('menuitem', { name }).click()
     }
-    await filterTo('With an agent running')
+    await filterTo('With an agent session')
     await expect.poll(() => page.getByTestId('agent-card').count()).toBe(1)
     await filterTo('This checkout')
     await expect.poll(() => page.getByTestId('agent-card').count()).toBe(1)
@@ -1019,6 +1019,15 @@ describe('agent session persistence across restarts', () => {
     expect(await app.page.getByTestId('terminal-tab').count()).toBe(0)
     expect(await readInvocations()).toHaveLength(1)
 
+    // Filtering by "With an agent session" keeps worktrees with paused sessions visible.
+    await app.page.getByTestId('agents-filter').click()
+    await app.page.getByRole('menuitem', { name: 'With an agent session' }).click()
+    await expect.poll(() => app!.page.getByTestId('agent-card').count()).toBe(1)
+    expect(await app.page.getByTestId('agent-card').getAttribute('data-checkout')).toBe(worktree)
+    await app.page.getByTestId('agents-filter').click()
+    await app.page.getByRole('menuitem', { name: 'All worktrees' }).click()
+    await expect.poll(() => app!.page.getByTestId('agent-card').count()).toBe(2)
+
     // Clicking the paused session opens its worktree, lazily spawns a terminal, and passes `--resume claude-sess-42`.
     await pausedRow.click()
     await expect.poll(() => app!.page.getByTestId('toolbar-worktree').getAttribute('aria-label')).toBe(`worktree: ${branch}`)
@@ -1061,6 +1070,11 @@ describe('agent session persistence across restarts', () => {
     await expect.poll(() => dismissCard.getByTestId('agent-session-paused').count()).toBe(0)
     await waitFor(readSaved, (list) => list.length === 0, 'dismissed session to be removed from disk')
     expect(await readInvocations()).toHaveLength(2)
+
+    // Once dismissed, no worktree has an attached agent session.
+    await app.page.getByTestId('agents-filter').click()
+    await app.page.getByRole('menuitem', { name: 'With an agent session' }).click()
+    await expect.poll(() => app!.page.getByTestId('agent-card').count()).toBe(0)
   })
 
   test('starts a session with a prompt and attached file in a new worktree and shows the session name', async () => {
