@@ -7,7 +7,7 @@ import { reportError, runOperation } from '@renderer/state/run'
 import type { RepoState } from '@renderer/state/repoStore'
 import { baseName, dirName, shortSha } from '@renderer/util/format'
 import { samePath } from '@renderer/util/paths'
-import { refNameError, refNameTaken, spacesToDashes } from '@renderer/util/refs'
+import { linkedRemoteBranches, refNameError, refNameTaken, spacesToDashes, type LinkedRemoteBranch } from '@renderer/util/refs'
 import { confirm } from '@renderer/ui/confirm'
 import { prompt } from '@renderer/ui/prompt'
 import { closeTerminal } from './terminal'
@@ -237,12 +237,14 @@ export async function removeWorktree(store: StoreApi<RepoState>, worktree: Workt
   return true
 }
 
-/** Remove a linked worktree and delete the local branch checked out in it. */
+/** Remove a linked worktree and delete the local branch checked out in it, optionally deleting linked remote branches. */
 export async function removeWorktreeAndDeleteBranch(store: StoreApi<RepoState>, worktree: Worktree, branchName: string): Promise<boolean> {
   const state = store.getState()
   const targetRepo = mainRepoPath(state)
   const removingCurrent = samePath(worktree.path, state.path)
-  const branch = state.branches.find((item) => item.isLocal && item.name === branchName)
+  const branches = await api.git.branches(targetRepo).catch(() => state.branches)
+  const branch = branches.find((item) => item.isLocal && item.name === branchName)
+  const linkedRemotes = linkedRemoteBranches(branches, branchName, state.remotes)
   const head = state.status?.head
   const compareSha = removingCurrent
     ? state.worktrees.find((item) => item.isMain)?.sha
@@ -250,20 +252,35 @@ export async function removeWorktreeAndDeleteBranch(store: StoreApi<RepoState>, 
       ? head.sha
       : undefined
   const merged = branch && compareSha ? await api.git.isAncestor(targetRepo, branch.sha, compareSha).catch(() => false) : false
-  const choice = await prompt<boolean>({
+  const choice = await prompt<{ force: boolean; remotes: LinkedRemoteBranch[] }>({
     title: `Remove "${worktree.name}" and delete "${branchName}"?`,
     description: merged
       ? `Its folder and its checkout are deleted from this computer, and the local branch "${branchName}" is deleted.`
       : `Its folder and its checkout are deleted from this computer, and the local branch "${branchName}" has commits that are not merged. They will no longer be reachable from any branch.`,
-    fields: [{ name: 'force', type: 'checkbox', label: 'Remove it even if it has uncommitted or unpushed changes', value: false }],
+    fields: [
+      { name: 'force', type: 'checkbox', label: 'Remove it even if it has uncommitted or unpushed changes', value: false },
+      ...linkedRemotes.map((remote) => ({
+        name: `remote:${remote.name}`,
+        type: 'checkbox' as const,
+        label: `Also delete remote branch "${remote.name}"`,
+        hint:
+          linkedRemotes.length > 1 && remote.isUpstream
+            ? `Upstream · deletes the branch on ${remote.remote}. This cannot be undone.`
+            : `Deletes the branch on ${remote.remote}. This cannot be undone.`,
+        value: false,
+      })),
+    ],
     danger: true,
     submitLabel: 'Remove and delete branch',
-    onSubmit: (values) => Boolean(values.force),
+    onSubmit: (values) => ({
+      force: Boolean(values.force),
+      remotes: linkedRemotes.filter((remote) => Boolean(values[`remote:${remote.name}`])),
+    }),
   })
   if (choice === null) return false
   closeWorktreeTerminals(worktree.path)
   try {
-    await api.git.removeWorktree(targetRepo, worktree.path, { force: choice })
+    await api.git.removeWorktree(targetRepo, worktree.path, { force: choice.force })
   } catch (error) {
     reportError(error, 'Remove worktree')
     if (!removingCurrent) await store.getState().refresh('worktree')
@@ -276,8 +293,17 @@ export async function removeWorktreeAndDeleteBranch(store: StoreApi<RepoState>, 
     await settleRemovedWorktree(store, worktree.path, targetRepo)
     return false
   }
+  let remoteFailed = false
+  for (const remote of choice.remotes) {
+    try {
+      await api.git.deleteBranch(targetRepo, remote.branch, { remote: remote.remote })
+    } catch (error) {
+      remoteFailed = true
+      reportError(error, `Delete remote branch ${remote.name}`)
+    }
+  }
   await settleRemovedWorktree(store, worktree.path, targetRepo)
-  return true
+  return !remoteFailed
 }
 
 export async function pruneWorktrees(store: StoreApi<RepoState>): Promise<void> {
