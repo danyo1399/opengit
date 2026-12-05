@@ -6,10 +6,11 @@ import { cleanSessionTitle, findAgentByName } from '@shared/agents'
 import type { AgentHooks, AgentStatus } from '@shared/agentStatus'
 import { firstNonEmptyLine, shouldNotifyAgentExit, shouldNotifyAgentStatus } from '@shared/notifications'
 import { api, errorMessage } from '@renderer/api/client'
-import { syncSavedAgentSessions } from '@renderer/state/appStore'
+import { syncSavedAgentSessions, useApp } from '@renderer/state/appStore'
 import { repoContextLabel, useNotifications } from '@renderer/state/notificationsStore'
-import type { RepoState } from '@renderer/state/repoStore'
+import type { RepoState, TerminalTab } from '@renderer/state/repoStore'
 import { toast } from '@renderer/state/uiStore'
+import { samePath } from '@renderer/util/paths'
 import { releaseTerminal } from '@renderer/components/terminal/keptTerminals'
 
 /** Repositories whose view has gone: a shell that finishes starting for one is ended at once. */
@@ -275,4 +276,103 @@ export function closeTerminals(store: StoreApi<RepoState>): void {
     renameRevision.delete(tab.id)
   }
   store.setState({ terminals: [], activeTerminal: null, terminalOpen: false })
+}
+
+function findRepoStore(repoPath: string): StoreApi<RepoState> | undefined {
+  for (const [storePath, repoStore] of Object.entries(useApp.getState().repoStores)) {
+    if (samePath(storePath, repoPath)) return repoStore
+  }
+  return undefined
+}
+
+function findTerminalStore(terminalId: string): { repoPath: string; store: StoreApi<RepoState>; tab: TerminalTab } | null {
+  for (const [repoPath, repoStore] of Object.entries(useApp.getState().repoStores)) {
+    const tab = repoStore.getState().terminals.find((item) => item.id === terminalId)
+    if (tab) return { repoPath, store: repoStore, tab }
+  }
+  return null
+}
+
+/**
+ * Move a terminal tab between repository stores without closing its PTY or releasing its xterm view.
+ */
+export function moveTerminal(fromStore: StoreApi<RepoState>, toStore: StoreApi<RepoState>, terminalId: string): boolean {
+  if (fromStore === toStore) return toStore.getState().terminals.some((tab) => tab.id === terminalId)
+  const fromState = fromStore.getState()
+  const index = fromState.terminals.findIndex((item) => item.id === terminalId)
+  if (index < 0) return toStore.getState().terminals.some((tab) => tab.id === terminalId)
+  const tab = fromState.terminals[index]
+  const rest = fromState.terminals.filter((item) => item.id !== terminalId)
+  const before = rest[Math.max(0, index - 1)]
+  fromStore.setState({
+    terminals: rest,
+    activeTerminal: fromState.activeTerminal === terminalId ? (before?.id ?? null) : fromState.activeTerminal,
+    terminalOpen: rest.length > 0 ? fromState.terminalOpen : false,
+  })
+  const effectiveCwd = tab.cwd ?? fromState.path
+  const movedTab: TerminalTab = tab.cwd ? tab : samePath(effectiveCwd, toStore.getState().path) ? tab : { ...tab, cwd: effectiveCwd }
+  toStore.setState((state) => ({
+    terminals: state.terminals.some((item) => item.id === terminalId) ? state.terminals : [...state.terminals, movedTab],
+  }))
+  if (tab.agent?.sessionId) syncSavedAgentSessions()
+  return true
+}
+
+function adoptWorktreeTerminals(targetStore: StoreApi<RepoState>): void {
+  const targetPath = targetStore.getState().path
+  for (const [otherPath, otherStore] of Object.entries(useApp.getState().repoStores)) {
+    if (otherStore === targetStore) continue
+    const matchingIds = otherStore
+      .getState()
+      .terminals.filter((tab) => samePath(tab.cwd ?? otherPath, targetPath))
+      .map((tab) => tab.id)
+    for (const id of matchingIds) moveTerminal(otherStore, targetStore, id)
+  }
+}
+
+/**
+ * Open the checkout for `terminalId` (unless `skipOpenCwd` is set or opening fails) and focus its terminal there.
+ */
+export async function focusAgentTerminal(
+  terminalId: string,
+  options: { preferredCwd?: string; skipOpenCwd?: boolean } = {},
+): Promise<boolean> {
+  const found = findTerminalStore(terminalId)
+  if (!found) return false
+
+  const desiredPath = options.preferredCwd ?? found.tab.cwd ?? found.repoPath
+  const app = useApp.getState()
+  const activeTab = app.tabs.find((tab) => tab.id === app.activeTabId)
+  const activeRepoPath = activeTab?.kind === 'repo' ? activeTab.repoPath : null
+
+  let targetRepoPath: string | null = null
+  if (!options.skipOpenCwd) {
+    if (activeRepoPath && samePath(activeRepoPath, desiredPath)) {
+      targetRepoPath = activeRepoPath
+    } else {
+      const opened = await app.openRepo(desiredPath)
+      if (opened?.kind === 'repo') targetRepoPath = opened.repoPath
+    }
+  }
+  if (!targetRepoPath) {
+    if (activeRepoPath && samePath(activeRepoPath, found.repoPath)) {
+      targetRepoPath = activeRepoPath
+    } else {
+      const fallback = await app.openRepo(found.repoPath)
+      if (fallback?.kind === 'repo') targetRepoPath = fallback.repoPath
+    }
+  }
+  if (!targetRepoPath) return false
+
+  const targetStore = findRepoStore(targetRepoPath)
+  if (!targetStore) return false
+  const current = findTerminalStore(terminalId)
+  if (!current) return false
+
+  adoptWorktreeTerminals(targetStore)
+  const afterAdopt = findTerminalStore(terminalId)
+  if (afterAdopt && afterAdopt.store !== targetStore) moveTerminal(afterAdopt.store, targetStore, terminalId)
+
+  targetStore.setState({ activeTerminal: terminalId, terminalOpen: true })
+  return true
 }

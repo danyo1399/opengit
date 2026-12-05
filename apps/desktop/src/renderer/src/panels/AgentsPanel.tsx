@@ -11,7 +11,7 @@ import { api, errorMessage } from '@renderer/api/client'
 import { deleteBranch } from '@renderer/state/actions/branch'
 import { defaultAgent, quickAgentSession, renameAgentSession, renameSavedAgentSession, resumeAgentSession, startAgentIn, startAgentSession } from '@renderer/state/actions/agents'
 import { addWorktreeToChat } from '@renderer/state/actions/chatContext'
-import { closeTerminal } from '@renderer/state/actions/terminal'
+import { closeTerminal, focusAgentTerminal } from '@renderer/state/actions/terminal'
 import { openInTerminal } from '@renderer/state/actions/repository'
 import { removeWorktree } from '@renderer/state/actions/worktrees'
 import { useApp } from '@renderer/state/appStore'
@@ -73,7 +73,11 @@ export function useAgentSessions(): Record<string, AgentSession[]> {
       Object.keys(next).length === Object.keys(previous).length &&
       Object.entries(next).every(([cwd, sessions]) => {
         const before = previous[cwd]
-        return before !== undefined && before.length === sessions.length && sessions.every((session, index) => before[index].tab === session.tab)
+        return (
+          before !== undefined &&
+          before.length === sessions.length &&
+          sessions.every((session, index) => before[index].tab === session.tab && before[index].repoPath === session.repoPath)
+        )
       })
     if (unchanged) return previous
     last.current = next
@@ -446,18 +450,20 @@ export function AgentsPanel() {
     : undefined
   const isSelected = (checkout: CheckoutSummary) => (shownSession ? samePath(shownSession.cwd, checkout.path) : isCurrent(checkout))
 
-  /** Show a session's terminal, in the tab that holds it. */
-  const showSession = (session: AgentSession) => {
-    if (!samePath(session.repoPath, repoPath)) void useApp.getState().openRepo(session.repoPath)
-    useApp.getState().repoStores[session.repoPath]?.setState({ activeTerminal: session.tab.id, terminalOpen: true })
+  /** Open the session's worktree checkout and show its terminal there. */
+  const showSession = (session: AgentSession, missing = false) => {
+    void focusAgentTerminal(session.tab.id, { preferredCwd: session.cwd, skipOpenCwd: missing })
   }
-  /** Show the checkout's latest session where it runs; a checkout without one is shown as this tab's. */
+  /** Open the checkout and show its latest session, or switch to the checkout itself. */
   const select = (checkout: CheckoutSummary) => {
     const session = sessionsFor(checkout).at(-1)
-    if (session) showSession(session)
+    if (session) showSession(session, checkout.missing)
     else if (isCurrent(checkout)) store.setState({ terminalOpen: false })
+    else if (!checkout.missing) void useApp.getState().openRepo(checkout.path)
   }
   const remove = async (checkout: CheckoutSummary, deleteBranchToo: boolean) => {
+    const mainPath = store.getState().worktrees.find((item) => item.isMain)?.path ?? store.getState().info?.mainWorktreePath ?? repoPath
+    const removingCurrent = samePath(checkout.path, repoPath)
     // The agents at work there go first: their shells hold the folder.
     for (const { tab, repoPath: holder } of sessionsFor(checkout)) {
       const holderStore = useApp.getState().repoStores[holder]
@@ -477,9 +483,11 @@ export function AgentsPanel() {
     if (removed) {
       useApp.getState().dismissSavedAgentSessionsForCwd(checkout.path)
     }
-    const left = await api.git.worktrees(repoPath)
-    if (deleteBranchToo && checkout.branch && !left.some((worktree) => samePath(worktree.path, checkout.path))) await deleteBranch(store, checkout.branch)
-    await load()
+    const targetRepo = removingCurrent ? mainPath : repoPath
+    const targetStore = Object.entries(useApp.getState().repoStores).find(([storePath]) => samePath(storePath, targetRepo))?.[1] ?? store
+    const left = await api.git.worktrees(targetRepo)
+    if (deleteBranchToo && checkout.branch && !left.some((worktree) => samePath(worktree.path, checkout.path))) await deleteBranch(targetStore, checkout.branch)
+    if (!removingCurrent) await load()
   }
   const lock = async (checkout: CheckoutSummary, locked: boolean) => {
     try {
@@ -611,7 +619,7 @@ export function AgentsPanel() {
             isCurrent={isCurrent(checkout)}
             agents={agents}
             onSelect={() => select(checkout)}
-            onSelectSession={showSession}
+            onSelectSession={(session) => showSession(session, checkout.missing)}
             onRenameSession={(session) => {
               const holderStore = useApp.getState().repoStores[session.repoPath]
               if (holderStore) void renameAgentSession(holderStore, session.tab.id)
