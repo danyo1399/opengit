@@ -702,3 +702,43 @@ test('merge tool collapses and expands the Ours / Theirs section', async () => {
     await countIs(page.getByTestId('merge-theirs-pane'), 1)
   })
 })
+
+test('merge tool displays deleted lines in side panes and output', async () => {
+  await openGallery(async (app, page) => {
+    await page.getByRole('button', { name: 'deletions', exact: true }).click()
+    const output = page.getByTestId('merge-output')
+    await textIs(page.getByTestId('merge-counter'), '0 of 2 conflicts resolved')
+
+    // Theirs deleted `onClick={onPick ? onPickLine : undefined}` from Base while Ours added `onContextMenu`.
+    const theirsDeleted = page.locator('[data-testid="merge-theirs-pane"] [data-testid="merge-deleted-row"]')
+    await countIs(theirsDeleted, 1)
+    expect(await theirsDeleted.first().innerText()).toContain('onClick={onPick ? onPickLine : undefined}')
+    await countIs(page.locator('[data-testid="merge-theirs-pane"] .og-merge-row--phantom'), 1)
+
+    // Clicking a deleted row does not edit Output.
+    const beforeClick = await output.inputValue()
+    await theirsDeleted.first().click()
+    expect(await output.inputValue()).toBe(beforeClick)
+
+    // Ours deleted both lines in conflict 2 (`<span>{label}</span>` and `<span>ready</span>`).
+    const oursDeleted = page.locator('[data-testid="merge-ours-pane"] [data-testid="merge-deleted-row"]')
+    await countIs(oursDeleted, 2)
+    expect(await oursDeleted.nth(0).innerText()).toContain('<span>{label}</span>')
+    expect(await oursDeleted.nth(1).innerText()).toContain('<span>ready</span>')
+
+    // Output surfaces the deletions on the conflict headers and end divider preview.
+    expect(await page.locator('[data-testid="output-theirs-deleted"][data-conflict="0"]').innerText()).toContain('Deleted 1 line')
+    expect(await page.locator('[data-testid="output-theirs-deleted-preview"][data-conflict="0"]').innerText()).toContain(
+      'onClick={onPick ? onPickLine : undefined}',
+    )
+    expect(await page.locator('[data-testid="output-ours-deleted"][data-conflict="1"]').innerText()).toContain('Deleted 2 lines')
+
+    console.log(await app.screenshot('merge-gallery-deletions'))
+
+    // Taking Theirs on conflict 1 applies the deletion and marks it Removed.
+    await bar(page, 'take-theirs', 0).click()
+    await textIs(page.getByTestId('merge-counter'), '1 of 2 conflicts resolved')
+    expect(await page.locator('[data-testid="resolved-region"][data-conflict="0"]').innerText()).toContain('Theirs')
+    expect(await page.locator('[data-testid="resolved-region"][data-conflict="0"]').innerText()).toContain('Removed')
+  })
+})

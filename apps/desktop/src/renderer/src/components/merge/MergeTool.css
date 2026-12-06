@@ -801,6 +801,39 @@
   background: var(--bg-input);
 }
 
+.og-merge-row--deleted {
+  background: var(--del-bg);
+  box-shadow: inset 2px 0 0 color-mix(in srgb, var(--danger) 55%, transparent);
+  cursor: default;
+}
+
+.og-merge-row--deleted-active {
+  background: color-mix(in srgb, var(--danger) 20%, transparent);
+  box-shadow: inset 2px 0 0 var(--danger);
+}
+
+.og-merge-row__number--deleted {
+  height: 100%;
+  background: color-mix(in srgb, var(--danger) 14%, var(--bg-input));
+  box-shadow: inset 2px 0 0 color-mix(in srgb, var(--danger) 55%, transparent);
+  color: var(--del-fg);
+}
+
+.og-merge-row--deleted-active .og-merge-row__number--deleted {
+  background: color-mix(in srgb, var(--danger) 20%, var(--bg-input));
+  box-shadow: inset 2px 0 0 var(--danger);
+}
+
+.og-merge-row__del-sign {
+  font-weight: 700;
+}
+
+.og-merge-row__text--deleted {
+  opacity: 0.72;
+  text-decoration: line-through;
+  text-decoration-color: color-mix(in srgb, var(--del-fg) 65%, transparent);
+}
+
 .og-merge-token--italic {
   font-style: italic;
 }
@@ -1087,6 +1120,97 @@
 .og-merge-editor__divider--end {
   background: var(--bg-input);
   box-shadow: inset 2px 0 0 var(--border);
+}
+
+.og-merge-editor__deletion-badge {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  height: 15px;
+  padding: 0 5px;
+  border: 1px solid color-mix(in srgb, var(--danger) 40%, transparent);
+  border-radius: 3px;
+  background: var(--del-bg);
+  color: var(--del-fg);
+  font-family: var(--font-ui);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+  text-transform: none;
+  letter-spacing: 0;
+  white-space: nowrap;
+}
+
+.og-merge-editor__empty-badge {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  height: 15px;
+  padding: 0 5px;
+  border: 1px solid var(--border-soft);
+  border-radius: 3px;
+  background: var(--bg-raised);
+  color: var(--text-faint);
+  font-family: var(--font-ui);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1;
+  text-transform: none;
+  letter-spacing: 0;
+  white-space: nowrap;
+}
+
+.og-merge-editor__divider--deleted {
+  gap: 0;
+  padding: 0 12px 0 0;
+  background: color-mix(in srgb, var(--danger) 14%, var(--bg-input));
+  box-shadow:
+    inset 2px 0 0 var(--danger),
+    inset 0 -1px 0 var(--border);
+}
+
+.og-merge-editor__deleted-gutter {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: flex-end;
+  box-sizing: border-box;
+  width: var(--merge-gutter);
+  height: 100%;
+  padding: 0 10px 0 4px;
+  border-right: 1px solid var(--border-soft);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  font-weight: 700;
+  color: var(--del-fg);
+}
+
+.og-merge-editor__deleted-text {
+  flex: 0 1 auto;
+  min-width: 0;
+  padding-left: 8px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: pre;
+  font-family: var(--font-mono);
+  font-size: var(--font-size-mono);
+  color: var(--del-fg);
+  opacity: 0.82;
+  text-decoration: line-through;
+  text-decoration-color: color-mix(in srgb, var(--del-fg) 65%, transparent);
+}
+
+.og-merge-editor__deleted-more {
+  flex: none;
+  margin-left: 8px;
+  padding: 0 5px;
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--danger) 20%, transparent);
+  color: var(--del-fg);
+  font-family: var(--font-ui);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 15px;
 }
 
 .og-merge-editor__divider-label {

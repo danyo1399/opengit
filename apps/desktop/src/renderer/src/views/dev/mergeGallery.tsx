@@ -301,8 +301,69 @@ const AI_PROPOSAL: AiConflictProposal = {
   ],
 }
 
-type Fixture = 'text' | 'long' | 'lopsided' | 'ai' | 'image' | 'binary'
-const FIXTURES: Fixture[] = ['text', 'long', 'lopsided', 'ai', 'image', 'binary']
+type Fixture = 'text' | 'long' | 'lopsided' | 'deletions' | 'ai' | 'image' | 'binary'
+const FIXTURES: Fixture[] = ['text', 'long', 'lopsided', 'deletions', 'ai', 'image', 'binary']
+
+const DELETIONS_BASE = `export function MergeCodePane({ label, onScroll }: Props) {
+  return (
+    <div
+      aria-label={label}
+      onScroll={onScroll}
+      onClick={onPick ? onPickLine : undefined}
+    >
+      <span>{label}</span>
+      <span>ready</span>
+    </div>
+  )
+}
+`
+
+const DELETIONS_OURS = `export function MergeCodePane({ label, onScroll }: Props) {
+  return (
+    <div
+      aria-label={label}
+      onScroll={onScroll}
+      onClick={onPick ? onPickLine : undefined}
+      onContextMenu={onContextMenu}
+    >
+    </div>
+  )
+}
+`
+
+const DELETIONS_THEIRS = `export function MergeCodePane({ label, onScroll }: Props) {
+  return (
+    <div
+      aria-label={label}
+      onScroll={onScroll}
+    >
+      <span>{label}</span>
+      <span>done</span>
+    </div>
+  )
+}
+`
+
+const DELETIONS_RESULT = `export function MergeCodePane({ label, onScroll }: Props) {
+  return (
+    <div
+      aria-label={label}
+      onScroll={onScroll}
+<<<<<<< ${LABELS.ours}
+      onClick={onPick ? onPickLine : undefined}
+      onContextMenu={onContextMenu}
+=======
+>>>>>>> ${LABELS.theirs}
+    >
+<<<<<<< ${LABELS.ours}
+=======
+      <span>{label}</span>
+      <span>done</span>
+>>>>>>> ${LABELS.theirs}
+    </div>
+  )
+}
+`
 
 function fixture(kind: Fixture): MergeToolProps {
   if (kind === 'image' || kind === 'binary') {
@@ -327,6 +388,16 @@ function fixture(kind: Fixture): MergeToolProps {
     return {
       path: PATH,
       stages: { ...data, binary: false },
+      labels: LABELS,
+      images: { base: null, ours: null, theirs: null, load: async () => null },
+      onCancel: () => undefined,
+      onSave: async () => undefined,
+    }
+  }
+  if (kind === 'deletions') {
+    return {
+      path: 'apps/desktop/src/renderer/src/components/merge/CodePane.tsx',
+      stages: { base: DELETIONS_BASE, ours: DELETIONS_OURS, theirs: DELETIONS_THEIRS, result: DELETIONS_RESULT, binary: false },
       labels: LABELS,
       images: { base: null, ours: null, theirs: null, load: async () => null },
       onCancel: () => undefined,

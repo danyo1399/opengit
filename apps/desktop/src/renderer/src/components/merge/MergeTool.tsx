@@ -14,6 +14,7 @@ import { cx } from '@renderer/util/cx'
 import { AiResolutionReview, type AiReviewMode } from './AiResolutionReview'
 import { BinaryMerge } from './BinaryMerge'
 import { SidePane, type CodePaneHandle } from './CodePane'
+import { summarizeConflictDeletions } from './conflictDeletions'
 import { TreeConflictMerge } from './TreeConflictMerge'
 import { buildMergeChatSelection, findRelevantConflictBlock, type MergePane } from './mergeChatContext'
 import { initialState, mergeReducer, type PickedLine, type ResolutionOrigin } from './mergeState'
@@ -155,9 +156,16 @@ export function MergeTool({
   const oursLines = useMemo(() => toLines(stages.ours), [stages.ours])
   const theirsLines = useMemo(() => toLines(stages.theirs), [stages.theirs])
   const baseLines = useMemo(() => toLines(stages.base), [stages.base])
+  const sideAlignment = useMemo(() => alignSides(oursLines, theirsLines, baseLines), [oursLines, theirsLines, baseLines])
+  const hasDeletedBaseRows = useMemo(
+    () =>
+      sideAlignment.oursDeletedBaseLine.some((line) => line >= 0) ||
+      sideAlignment.theirsDeletedBaseLine.some((line) => line >= 0),
+    [sideAlignment],
+  )
   const oursTokens = useHighlight(language, oursLines ?? NO_LINES)
   const theirsTokens = useHighlight(language, theirsLines ?? NO_LINES)
-  const baseTokens = useHighlight(language, showBase ? (baseLines ?? NO_LINES) : NO_LINES)
+  const baseTokens = useHighlight(language, showBase || hasDeletedBaseRows ? (baseLines ?? NO_LINES) : NO_LINES)
   const oursRanges = useMemo(
     () => (oursLines ? locateSections(oursLines, lines, state.blocks, (block) => block.ours) : []),
     [oursLines, lines, state.blocks],
@@ -177,6 +185,17 @@ export function MergeTool({
   const baseOriginalRanges = useMemo(
     () => (baseLines ? locateBaseSections(baseLines, originalParse.lines, originalParse.conflicts) : []),
     [baseLines, originalParse],
+  )
+  const blockDeletions = useMemo(
+    () =>
+      state.blocks.map((block, i) => {
+        const slot = state.blockSlots[i]!
+        const baseRange = baseOriginalRanges[slot]
+        const baseSlice =
+          block.base ?? (baseLines && baseRange ? baseLines.slice(baseRange.start, baseRange.end) : null)
+        return summarizeConflictDeletions(block, baseSlice)
+      }),
+    [state.blocks, state.blockSlots, baseLines, baseOriginalRanges],
   )
   const oursActive =
     (currentBlock >= 0 ? oursRanges[currentBlock] : state.current >= 0 ? oursOriginalRanges[state.current] : null) ?? null
@@ -216,7 +235,6 @@ export function MergeTool({
   const basePane = useRef<CodePaneHandle>(null)
   const lastOutputLine = useRef<number | null>(null)
 
-  const sideAlignment = useMemo(() => alignSides(oursLines, theirsLines), [oursLines, theirsLines])
   const sideWordDiffs = useMemo(
     () => createSideWordDiffCache(oursLines, theirsLines, sideAlignment),
     [oursLines, theirsLines, sideAlignment],
@@ -912,7 +930,11 @@ export function MergeTool({
                 lines={oursLines}
                 tokens={oursTokens}
                 rowToLine={oursLines ? sideAlignment.oursRowToLine : undefined}
+                deletedBaseRowToLine={oursLines && baseLines ? sideAlignment.oursDeletedBaseLine : undefined}
+                baseLines={baseLines}
+                baseTokens={baseTokens}
                 active={oursActive}
+                activeBase={baseActive}
                 activePicks={activePicks}
                 onTogglePick={togglePickSide('ours')}
                 onScrollLine={(line) => syncFrom('ours', line)}
@@ -946,7 +968,11 @@ export function MergeTool({
                 lines={theirsLines}
                 tokens={theirsTokens}
                 rowToLine={theirsLines ? sideAlignment.theirsRowToLine : undefined}
+                deletedBaseRowToLine={theirsLines && baseLines ? sideAlignment.theirsDeletedBaseLine : undefined}
+                baseLines={baseLines}
+                baseTokens={baseTokens}
                 active={theirsActive}
+                activeBase={baseActive}
                 activePicks={activePicks}
                 onTogglePick={togglePickSide('theirs')}
                 onScrollLine={(line) => syncFrom('theirs', line)}
@@ -1127,6 +1153,7 @@ export function MergeTool({
               text={text}
               lines={lines}
               blocks={state.blocks}
+              blockDeletions={blockDeletions}
               blockSlots={state.blockSlots}
               current={state.current}
               marks={marks}

@@ -26,6 +26,7 @@ import {
 import { locateResolvedRegions } from '../src/renderer/src/components/merge/resolvedRegions'
 import { locateBaseSections, locateSections } from '../src/renderer/src/components/merge/sideRanges'
 import { buildMergeChatSelection, findRelevantConflictBlock } from '../src/renderer/src/components/merge/mergeChatContext'
+import { summarizeConflictDeletions } from '../src/renderer/src/components/merge/conflictDeletions'
 
 describe('sameStages', () => {
   const baseStage: MergeStages = {
@@ -471,5 +472,90 @@ describe('mergeChatContext', () => {
     })
     expect(baseSelection.selectedText).toBe(baseLines.join('\n'))
     expect(baseSelection.surroundingDiff).toContain('base (common ancestor) lines 1-3:')
+  })
+})
+
+describe('summarizeConflictDeletions', () => {
+  it('identifies empty-side deletions from diff3 base and external base slices', () => {
+    const diff3 = parseConflicts([
+      '<<<<<<< ours',
+      'onClick={onClick}',
+      'onContextMenu={onContextMenu}',
+      '||||||| base',
+      'onClick={onClick}',
+      '=======',
+      '>>>>>>> theirs',
+    ].join('\n'))
+    expect(summarizeConflictDeletions(diff3.conflicts[0]!, null)).toEqual({
+      ours: { empty: false, deletedLines: [] },
+      theirs: { empty: true, deletedLines: ['onClick={onClick}'] },
+    })
+
+    const twoWay = parseConflicts([
+      '<<<<<<< ours',
+      'onClick={onClick}',
+      'onContextMenu={onContextMenu}',
+      '=======',
+      '>>>>>>> theirs',
+    ].join('\n'))
+    expect(summarizeConflictDeletions(twoWay.conflicts[0]!, ['onClick={onClick}'])).toEqual({
+      ours: { empty: false, deletedLines: [] },
+      theirs: { empty: true, deletedLines: ['onClick={onClick}'] },
+    })
+  })
+
+  it('handles empty ours, pure additions, mutual modifications, partial deletions, and null base', () => {
+    const emptyOurs = parseConflicts([
+      '<<<<<<< ours',
+      '=======',
+      'theirs kept',
+      '>>>>>>> theirs',
+    ].join('\n'))
+    expect(summarizeConflictDeletions(emptyOurs.conflicts[0]!, ['base line'])).toEqual({
+      ours: { empty: true, deletedLines: ['base line'] },
+      theirs: { empty: false, deletedLines: [] },
+    })
+
+    const pureAddition = parseConflicts([
+      '<<<<<<< ours',
+      'added line',
+      '=======',
+      '>>>>>>> theirs',
+    ].join('\n'))
+    expect(summarizeConflictDeletions(pureAddition.conflicts[0]!, [])).toEqual({
+      ours: { empty: false, deletedLines: [] },
+      theirs: { empty: true, deletedLines: [] },
+    })
+
+    const bothModified = parseConflicts([
+      '<<<<<<< ours',
+      'ours val',
+      '=======',
+      'theirs val',
+      '>>>>>>> theirs',
+    ].join('\n'))
+    expect(summarizeConflictDeletions(bothModified.conflicts[0]!, ['base val'])).toEqual({
+      ours: { empty: false, deletedLines: [] },
+      theirs: { empty: false, deletedLines: [] },
+    })
+
+    const partialDeletion = parseConflicts([
+      '<<<<<<< ours',
+      'line A',
+      'line B',
+      'line C',
+      '=======',
+      'line B',
+      '>>>>>>> theirs',
+    ].join('\n'))
+    expect(summarizeConflictDeletions(partialDeletion.conflicts[0]!, ['line A', 'line B'])).toEqual({
+      ours: { empty: false, deletedLines: [] },
+      theirs: { empty: false, deletedLines: ['line A'] },
+    })
+
+    expect(summarizeConflictDeletions(bothModified.conflicts[0]!, null)).toEqual({
+      ours: { empty: false, deletedLines: [] },
+      theirs: { empty: false, deletedLines: [] },
+    })
   })
 })

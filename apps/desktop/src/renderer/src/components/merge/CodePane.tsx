@@ -10,7 +10,7 @@ import type { PickedLine } from './mergeState'
 import type { TokenLines } from './outputHighlight'
 import { scrollEcho, type ScrollLineHandle } from './scrollSync'
 import type { LineRange } from './sideRanges'
-import { TokenRow, type LineCheckState } from './TokenRow'
+import { TokenRow, renderTokens, type LineCheckState } from './TokenRow'
 import { useLineHeight } from './useLineHeight'
 import type { WordSpan } from './wordDiff'
 
@@ -26,10 +26,17 @@ interface CodePaneProps {
   side: 'ours' | 'theirs' | 'base'
   lines: string[]
   tokens: TokenLines
-  /** Aligned visual row index -> 0-based file line index, or -1 for phantom rows. */
+  /** Aligned visual row index -> 0-based file line index, or -1 for phantom/deleted rows. */
   rowToLine?: Int32Array
+  /** Aligned visual row index -> 0-based base line index deleted by this side, or -1. */
+  deletedBaseRowToLine?: Int32Array
+  /** Base file lines and tokens, used to display deleted base lines inline. */
+  baseLines?: readonly string[] | null
+  baseTokens?: TokenLines
   /** Lines of the conflict being looked at. */
   active: LineRange | null
+  /** Base lines of the conflict being looked at, to highlight active deletions. */
+  activeBase?: LineRange | null
   activePicks?: readonly PickedLine[]
   onTogglePick?: (indexInConflict: number, line: string) => void
   /** The (fractional) line at the top, each time the pane is scrolled other than by `setScrollLine`. */
@@ -86,7 +93,7 @@ function extractPaneSelection(
   }
 }
 
-export function CodePane({ ref, side, lines, tokens, rowToLine, active, activePicks, onTogglePick, onScrollLine, onScrollLeft, getWordSpans, label, testId, onAddToChat }: CodePaneProps) {
+export function CodePane({ ref, side, lines, tokens, rowToLine, deletedBaseRowToLine, baseLines, baseTokens, active, activeBase, activePicks, onTogglePick, onScrollLine, onScrollLeft, getWordSpans, label, testId, onAddToChat }: CodePaneProps) {
   const scroller = useRef<HTMLDivElement>(null)
   const [echoY] = useState(() => scrollEcho('scrollTop'))
   const [echoX] = useState(() => scrollEcho('scrollLeft'))
@@ -154,6 +161,28 @@ export function CodePane({ ref, side, lines, tokens, rowToLine, active, activePi
   for (let i = range.first; i < Math.min(range.last, totalRows); i++) {
     const lineIndex = rowToLine ? rowToLine[i]! : i
     if (lineIndex < 0) {
+      const deletedBaseIdx = deletedBaseRowToLine ? deletedBaseRowToLine[i]! : -1
+      if (deletedBaseIdx >= 0 && baseLines && deletedBaseIdx < baseLines.length) {
+        const inConflict = activeBase !== null && activeBase !== undefined && deletedBaseIdx >= activeBase.start && deletedBaseIdx < activeBase.end
+        const deletedText = baseLines[deletedBaseIdx]!
+        rows.push(
+          <div
+            key={i}
+            className={cx('og-merge-row', 'og-merge-row--deleted', inConflict && 'og-merge-row--deleted-active')}
+            data-testid="merge-deleted-row"
+            data-deleted-base-line={deletedBaseIdx}
+            title="Deleted from base"
+          >
+            <span className="og-merge-row__number og-merge-row__number--deleted" aria-hidden="true">
+              <span className="og-merge-row__del-sign">−</span>
+            </span>
+            <span className="og-merge-row__text og-merge-row__text--deleted">
+              {renderTokens(deletedText, baseTokens?.[deletedBaseIdx])}
+            </span>
+          </div>,
+        )
+        continue
+      }
       rows.push(
         <div key={i} className="og-merge-row og-merge-row--phantom" aria-hidden="true">
           <span className="og-merge-row__number" />
@@ -269,7 +298,11 @@ interface SidePaneProps {
   lines: string[] | null
   tokens: TokenLines
   rowToLine?: Int32Array
+  deletedBaseRowToLine?: Int32Array
+  baseLines?: readonly string[] | null
+  baseTokens?: TokenLines
   active: LineRange | null
+  activeBase?: LineRange | null
   activePicks?: readonly PickedLine[]
   onTogglePick?: (indexInConflict: number, line: string) => void
   headerAction?: ReactNode
@@ -277,7 +310,7 @@ interface SidePaneProps {
 }
 
 /** One side of the merge, with a title bar naming the branch it comes from. */
-export function SidePane({ side, label, paneRef, lines, tokens, rowToLine, active, activePicks, onTogglePick, onScrollLine, onScrollLeft, getWordSpans, headerAction, onAddToChat }: SidePaneProps) {
+export function SidePane({ side, label, paneRef, lines, tokens, rowToLine, deletedBaseRowToLine, baseLines, baseTokens, active, activeBase, activePicks, onTogglePick, onScrollLine, onScrollLeft, getWordSpans, headerAction, onAddToChat }: SidePaneProps) {
   const title = side === 'ours' ? 'Ours' : side === 'theirs' ? 'Theirs' : 'Base'
   const dot = <i className={cx('og-merge__dot', `og-merge__dot--${side}`)} />
   const canPick = Boolean(lines && onTogglePick && active && active.end > active.start && (side === 'ours' || side === 'theirs'))
@@ -291,7 +324,11 @@ export function SidePane({ side, label, paneRef, lines, tokens, rowToLine, activ
         lines={lines}
         tokens={tokens}
         rowToLine={rowToLine}
+        deletedBaseRowToLine={deletedBaseRowToLine}
+        baseLines={baseLines}
+        baseTokens={baseTokens}
         active={active}
+        activeBase={activeBase}
         activePicks={activePicks}
         onTogglePick={onTogglePick}
         onScrollLine={onScrollLine}

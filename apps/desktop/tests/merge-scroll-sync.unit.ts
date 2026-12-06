@@ -93,6 +93,82 @@ describe('alignSides', () => {
     expect(rangeToAlignedRows({ start: 0, end: 2 }, aligned.theirsLineToRow, aligned.rowCount)).toEqual({ start: 1, end: 3 })
     expect(rangeToAlignedRows({ start: 2, end: 2 }, aligned.theirsLineToRow, aligned.rowCount)).toEqual({ start: 3, end: 3 })
   })
+
+  it('tracks deleted base lines separately from pure additions in 3-way alignment', () => {
+    const base = ['<div', '  onScroll={onScroll}', '  onClick={onPick ? onPickLine : undefined}', '>']
+    const ours = ['<div', '  onScroll={onScroll}', '  onClick={onPick ? onPickLine : undefined}', '  onContextMenu={onContextMenu}', '>']
+    const theirs = ['<div', '  onScroll={onScroll}', '>']
+
+    const aligned = alignSides(ours, theirs, base)
+    expect(aligned.rowCount).toBe(5)
+    expect(Array.from(aligned.oursRowToLine)).toEqual([0, 1, 2, 3, 4])
+    expect(Array.from(aligned.theirsRowToLine)).toEqual([0, 1, -1, -1, 2])
+    // Row 2 is Base line 2 deleted by Theirs; Row 3 is an addition by Ours (phantom spacer in Theirs).
+    expect(Array.from(aligned.theirsDeletedBaseLine)).toEqual([-1, -1, 2, -1, -1])
+    expect(Array.from(aligned.oursDeletedBaseLine)).toEqual([-1, -1, -1, -1, -1])
+  })
+
+  it('marks deleted base lines when one side deletes lines the other side modified', () => {
+    const oneToOne = alignSides(['top', 'ours mod', 'bot'], ['top', 'bot'], ['top', 'base line', 'bot'])
+    expect(Array.from(oneToOne.oursRowToLine)).toEqual([0, 1, 2])
+    expect(Array.from(oneToOne.theirsRowToLine)).toEqual([0, -1, 1])
+    expect(Array.from(oneToOne.theirsDeletedBaseLine)).toEqual([-1, 1, -1])
+
+    const twoToOne = alignSides(['top', 'ours mod', 'bot'], ['top', 'bot'], ['top', 'base 1', 'base 2', 'bot'])
+    expect(twoToOne.rowCount).toBe(4)
+    expect(Array.from(twoToOne.oursRowToLine)).toEqual([0, 1, -1, 2])
+    expect(Array.from(twoToOne.theirsRowToLine)).toEqual([0, -1, -1, 1])
+    expect(Array.from(twoToOne.theirsDeletedBaseLine)).toEqual([-1, 1, 2, -1])
+    expect(Array.from(twoToOne.oursDeletedBaseLine)).toEqual([-1, -1, -1, -1])
+  })
+
+  it('handles symmetric deletions on ours, mutual modifications, mutual deletions, cross deletions, and pure additions', () => {
+    // Symmetric deletion on Ours.
+    const oursDel = alignSides(['top', 'bot'], ['top', 'kept', 'bot'], ['top', 'kept', 'bot'])
+    expect(Array.from(oursDel.oursRowToLine)).toEqual([0, -1, 1])
+    expect(Array.from(oursDel.theirsRowToLine)).toEqual([0, 1, 2])
+    expect(Array.from(oursDel.oursDeletedBaseLine)).toEqual([-1, 1, -1])
+    expect(Array.from(oursDel.theirsDeletedBaseLine)).toEqual([-1, -1, -1])
+
+    // Both sides modify the same base line differently: neither is a deletion.
+    const bothMod = alignSides(['top', 'ours v', 'bot'], ['top', 'theirs v', 'bot'], ['top', 'base v', 'bot'])
+    expect(Array.from(bothMod.oursRowToLine)).toEqual([0, 1, 2])
+    expect(Array.from(bothMod.theirsRowToLine)).toEqual([0, 1, 2])
+    expect(Array.from(bothMod.oursDeletedBaseLine)).toEqual([-1, -1, -1])
+    expect(Array.from(bothMod.theirsDeletedBaseLine)).toEqual([-1, -1, -1])
+
+    // Both sides delete the same base line identically: 0 rows emitted for the deleted line.
+    const bothDel = alignSides(['top', 'bot'], ['top', 'bot'], ['top', 'gone', 'bot'])
+    expect(bothDel.rowCount).toBe(2)
+    expect(Array.from(bothDel.oursRowToLine)).toEqual([0, 1])
+    expect(Array.from(bothDel.theirsRowToLine)).toEqual([0, 1])
+
+    // Cross deletions: Ours keeps B1 and deletes B2; Theirs deletes B1 and keeps B2.
+    const cross = alignSides(['top', 'B1', 'bot'], ['top', 'B2', 'bot'], ['top', 'B1', 'B2', 'bot'])
+    expect(cross.rowCount).toBe(4)
+    expect(Array.from(cross.oursRowToLine)).toEqual([0, 1, -1, 2])
+    expect(Array.from(cross.theirsRowToLine)).toEqual([0, -1, 1, 2])
+    expect(Array.from(cross.oursDeletedBaseLine)).toEqual([-1, -1, 2, -1])
+    expect(Array.from(cross.theirsDeletedBaseLine)).toEqual([-1, 1, -1, -1])
+
+    // Pure additions stay phantom rows (-1), never deleted.
+    const pureAdd = alignSides(['top', 'added', 'bot'], ['top', 'bot'], ['top', 'bot'])
+    expect(Array.from(pureAdd.theirsRowToLine)).toEqual([0, -1, 1])
+    expect(Array.from(pureAdd.theirsDeletedBaseLine)).toEqual([-1, -1, -1])
+
+    // LineToRow mappings stay strictly monotone for live lines.
+    for (const check of [
+      { aligned: cross, oursLen: 3, theirsLen: 3 },
+      { aligned: oursDel, oursLen: 2, theirsLen: 3 },
+    ]) {
+      for (let i = 1; i < check.oursLen; i++) {
+        expect(check.aligned.oursLineToRow[i]!).toBeGreaterThan(check.aligned.oursLineToRow[i - 1]!)
+      }
+      for (let i = 1; i < check.theirsLen; i++) {
+        expect(check.aligned.theirsLineToRow[i]!).toBeGreaterThan(check.aligned.theirsLineToRow[i - 1]!)
+      }
+    }
+  })
 })
 
 describe('anchorsForAlignedTop', () => {

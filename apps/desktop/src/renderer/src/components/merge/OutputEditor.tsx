@@ -23,6 +23,7 @@ import { copyText } from '@renderer/state/actions/repository'
 import { useUi, type MenuItem } from '@renderer/state/uiStore'
 import { cx } from '@renderer/util/cx'
 import { platform } from '@renderer/util/platform'
+import type { ConflictDeletionInfo, SideDeletionInfo } from './conflictDeletions'
 import { isBlockMarker } from './lineMarks'
 import type { Caret, ResolutionOrigin } from './mergeState'
 import { useOutputHighlight } from './outputHighlight'
@@ -56,6 +57,8 @@ interface OutputEditorProps {
   /** `text` split at line feeds. */
   lines: string[]
   blocks: readonly ConflictBlock[]
+  /** Deleted base-line summary per unresolved block (aligned with `blocks`). */
+  blockDeletions?: readonly ConflictDeletionInfo[]
   /** Conflict each block belongs to. */
   blockSlots: readonly number[]
   current: number
@@ -98,6 +101,43 @@ const MARK_CLASS = [
   'og-merge-row--resolved',
   'og-merge-row--resolved og-merge-row--resolved-current',
 ]
+
+function formatDeletedTooltip(lines: readonly string[]): string {
+  const maxLines = 5
+  const preview = lines.slice(0, maxLines).join('\n')
+  const rest = lines.length > maxLines ? `\n… (+${lines.length - maxLines} more)` : ''
+  return `Deleted from base:\n${preview}${rest}`
+}
+
+function renderSideDeletionBadge(
+  side: 'ours' | 'theirs',
+  slot: number,
+  del: SideDeletionInfo | undefined,
+  sideLineCount: number,
+) {
+  if (del && del.deletedLines.length > 0) {
+    const count = del.deletedLines.length
+    const text = del.empty ? `Deleted ${count} ${count === 1 ? 'line' : 'lines'}` : `−${count} deleted`
+    return (
+      <span
+        className="og-merge-editor__deletion-badge"
+        data-testid={`output-${side}-deleted`}
+        data-conflict={slot}
+        title={formatDeletedTooltip(del.deletedLines)}
+      >
+        {text}
+      </span>
+    )
+  }
+  if (sideLineCount === 0) {
+    return (
+      <span className="og-merge-editor__empty-badge" data-testid={`output-${side}-empty`} data-conflict={slot}>
+        No lines
+      </span>
+    )
+  }
+  return null
+}
 
 function originLabel(origin: ResolutionOrigin | null): string | null {
   switch (origin) {
@@ -163,6 +203,7 @@ export function OutputEditor({
   text,
   lines,
   blocks,
+  blockDeletions,
   blockSlots,
   current,
   marks,
@@ -508,6 +549,10 @@ export function OutputEditor({
             const act = (choice: ConflictChoice) => () => onResolve(i, choice)
             const baseLine = block.base !== null ? block.start + 1 + block.ours.length : null
             const sepLine = block.start + 1 + block.ours.length + (block.base !== null ? 1 + block.base.length : 0)
+            const del = blockDeletions?.[i]
+            const oursDel = del?.ours
+            const theirsDel = del?.theirs
+            const showTheirsDeletedPreview = Boolean(theirsDel?.empty && theirsDel.deletedLines.length > 0)
             return (
               <Fragment key={slot}>
                 <div
@@ -522,6 +567,7 @@ export function OutputEditor({
                     className="og-merge-action og-merge-action--ours"
                     data-testid="take-ours"
                     data-conflict={slot}
+                    data-tip={oursDel?.empty && oursDel.deletedLines.length > 0 ? 'Apply deletion from Ours (removes this block)' : undefined}
                     onClick={act('ours')}
                   >
                     Take ours
@@ -531,6 +577,7 @@ export function OutputEditor({
                     className="og-merge-action og-merge-action--theirs"
                     data-testid="take-theirs"
                     data-conflict={slot}
+                    data-tip={theirsDel?.empty && theirsDel.deletedLines.length > 0 ? 'Apply deletion from Theirs (removes this block)' : undefined}
                     onClick={act('theirs')}
                   >
                     Take theirs
@@ -584,6 +631,7 @@ export function OutputEditor({
                     <i className="og-merge__dot og-merge__dot--ours" />
                     <span className="og-merge-editor__divider-label">Ours</span>
                     <span className="og-merge-editor__divider-branch">{labels.ours}</span>
+                    {renderSideDeletionBadge('ours', slot, oursDel, block.ours.length)}
                   </span>
                 </div>
                 {baseLine !== null && (
@@ -604,14 +652,32 @@ export function OutputEditor({
                   <i className="og-merge__dot og-merge__dot--theirs" />
                   <span className="og-merge-editor__divider-label">Theirs</span>
                   <span className="og-merge-editor__divider-branch">{labels.theirs}</span>
+                  {renderSideDeletionBadge('theirs', slot, theirsDel, block.theirs.length)}
                   <span className="og-merge-editor__divider-rule" />
                 </div>
                 <div
-                  className="og-merge-editor__divider og-merge-editor__divider--end"
+                  className={cx(
+                    'og-merge-editor__divider',
+                    'og-merge-editor__divider--end',
+                    showTheirsDeletedPreview && 'og-merge-editor__divider--deleted',
+                  )}
+                  data-testid={showTheirsDeletedPreview ? 'output-theirs-deleted-preview' : undefined}
+                  data-conflict={showTheirsDeletedPreview ? slot : undefined}
+                  title={showTheirsDeletedPreview ? formatDeletedTooltip(theirsDel!.deletedLines) : undefined}
                   aria-hidden="true"
                   style={{ top: block.end * lineHeight }}
                 >
-                  <span className="og-merge-editor__divider-rule" />
+                  {showTheirsDeletedPreview ? (
+                    <>
+                      <span className="og-merge-editor__deleted-gutter">−</span>
+                      <span className="og-merge-editor__deleted-text">{theirsDel!.deletedLines[0]}</span>
+                      {theirsDel!.deletedLines.length > 1 && (
+                        <span className="og-merge-editor__deleted-more">+{theirsDel!.deletedLines.length - 1} more</span>
+                      )}
+                    </>
+                  ) : (
+                    <span className="og-merge-editor__divider-rule" />
+                  )}
                 </div>
               </Fragment>
             )
