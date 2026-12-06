@@ -256,6 +256,7 @@ export function GraphGallery() {
           }
           onContext={(sha, at) => setEvent(`context ${sha ?? 'none'} at ${Math.round(at.clientX)}, ${Math.round(at.clientY)}`)}
           onContextBranch={(name, sha) => setEvent(`branch context ${name} on ${sha}`)}
+          onDoubleClickBranch={(name, sha) => setEvent(`branch double-click ${name} on ${sha}`)}
           onDrop={(source, target) => setEvent(`drop ${describe(source)} onto ${describe(target)}`)}
           onLoadMore={() => {
             setEvent(`load more #${loads + 1}`)

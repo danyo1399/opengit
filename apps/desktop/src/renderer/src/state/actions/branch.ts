@@ -4,7 +4,7 @@ import type { StoreApi } from 'zustand'
 import { api } from '@renderer/api/client'
 import { useApp } from '@renderer/state/appStore'
 import { headRef, isOverwriteError, offerAutostash, reportError, reportStashConflicts, restoreSnapshot, runOperation, runTracked, snapshotRefs } from '@renderer/state/run'
-import type { RepoState } from '@renderer/state/repoStore'
+import { rebasingBranch, type RepoState } from '@renderer/state/repoStore'
 import { GitBranch } from 'lucide-react'
 import { notifyDone, toast } from '@renderer/state/uiStore'
 import { countLabel, shortSha } from '@renderer/util/format'
@@ -105,6 +105,25 @@ export async function checkout(
     await request(choice === 'force' ? { force: true } : { autostash: true })
   })
   return ok && finish()
+}
+
+/**
+ * Switch to a local branch from the graph: open its worktree directly when it is
+ * already checked out in another worktree, or check it out here otherwise.
+ */
+export async function switchToBranch(store: StoreApi<RepoState>, name: string): Promise<boolean> {
+  const state = store.getState()
+  const branch = state.branches.find((item) => item.isLocal && item.name === name)
+  if (!branch) return false
+  if (branch.isCurrent || branch.name === rebasingBranch(state)) return true
+
+  const worktree = state.worktrees.find((item) => !item.isBare && item.branch === branch.name)
+  if (worktree && !samePath(worktree.path, state.path)) {
+    openWorktree(worktree)
+    return true
+  }
+
+  return checkout(store, branch.name)
 }
 
 /** Create a branch, optionally starting at another commit and checking it out. */

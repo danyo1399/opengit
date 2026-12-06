@@ -1,4 +1,5 @@
 import { promises as fs } from 'node:fs'
+import path from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import { createFixture, cleanupFixtures } from './fixture'
 import { launchApp, waitFor, type LaunchedApp } from './harness'
@@ -125,5 +126,93 @@ describe('opening a linked worktree', () => {
       return result.ok ? result.value : []
     })
     expect(recents.map((item) => item.path)).toEqual([realMain])
+  })
+})
+
+describe('double-clicking labels in the commit graph', () => {
+  test('switches local branches, switches directly to linked/main worktrees, ignores remote-only labels, and switches via worktree WIP rows', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('Remote commit', '2026-11-01T10:00:00Z')
+      f.git(['remote', 'add', 'origin', 'https://example.invalid/demo.git'])
+      f.git(['update-ref', 'refs/remotes/origin/remote-only', 'HEAD'])
+
+      await f.write('topic.txt', 'topic\n')
+      f.commit('Topic commit', '2026-11-02T10:00:00Z')
+      f.git(['branch', 'topic'])
+
+      await f.write('feature.txt', 'feature\n')
+      f.commit('Feature commit', '2026-11-03T10:00:00Z')
+
+      await f.write('dirty.txt', 'dirty\n')
+      f.commit('Dirty worktree base', '2026-11-04T10:00:00Z')
+
+      await f.write('main.txt', 'main\n')
+      f.commit('Main commit', '2026-11-05T10:00:00Z')
+    })
+    const featurePath = fixture.path('repo.worktrees/feature')
+    const dirtyWtPath = fixture.path('repo.worktrees/dirty-wt')
+    fixture.git(['worktree', 'add', '-b', 'feature', featurePath, 'HEAD~2'])
+    fixture.git(['worktree', 'add', '-b', 'dirty-wt', dirtyWtPath, 'HEAD~1'])
+    await fs.writeFile(path.join(dirtyWtPath, 'README.md'), '# dirty worktree\n')
+
+    const realMain = await fs.realpath(fixture.dir)
+    const realFeature = await fs.realpath(featurePath)
+    const realDirtyWt = await fs.realpath(dirtyWtPath)
+
+    app = await launchApp({ openPath: fixture.dir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('graph-row').first().waitFor()
+
+    // Double-clicking a local branch label in the graph checks it out in place.
+    const topicLabel = page.locator('[data-ref-kind="local"][data-ref-name="topic"]')
+    await topicLabel.waitFor()
+    await topicLabel.dblclick()
+    await waitFor(() => fixture.git(['branch', '--show-current']).trim(), (current) => current === 'topic', 'topic to be checked out')
+    expect(await page.getByRole('dialog').count()).toBe(0)
+
+    // Double-clicking a remote-only branch label does not switch branches or open a dialog.
+    const remoteLabel = page.locator('[data-ref-kind="remote"][data-ref-name="origin/remote-only"]')
+    await remoteLabel.waitFor()
+    await remoteLabel.dblclick()
+    await page.waitForTimeout(150)
+    expect(fixture.git(['branch', '--show-current']).trim()).toBe('topic')
+    expect(await page.getByRole('dialog').count()).toBe(0)
+
+    // Double-clicking a linked worktree's branch label switches directly to that worktree with no dialog.
+    const featureLabel = page.locator('[data-ref-kind="local"][data-ref-name="feature"]')
+    await featureLabel.waitFor()
+    await featureLabel.dblclick()
+    const featureTab = page.locator(`[data-tab-id="repo:${realFeature}"]`)
+    await featureTab.waitFor()
+    await expect.poll(() => featureTab.getAttribute('aria-selected')).toBe('true')
+    expect(await page.locator('[data-tab-id^="repo:"]').count()).toBe(1)
+    expect(await page.getByRole('dialog').count()).toBe(0)
+    expect(fixture.git(['branch', '--show-current']).trim()).toBe('topic')
+
+    // From inside a linked worktree, double-clicking the branch checked out in the main worktree (topic) switches directly back to it.
+    await topicLabel.waitFor()
+    await topicLabel.dblclick()
+    const mainTab = page.locator(`[data-tab-id="repo:${realMain}"]`)
+    await mainTab.waitFor()
+    await expect.poll(() => mainTab.getAttribute('aria-selected')).toBe('true')
+    expect(await page.locator('[data-tab-id^="repo:"]').count()).toBe(1)
+    expect(await page.getByRole('dialog').count()).toBe(0)
+
+    // Switch the main worktree back to main by double-clicking main's label.
+    const mainLabel = page.locator('[data-ref-kind="local"][data-ref-name="main"]')
+    await mainLabel.waitFor()
+    await mainLabel.dblclick()
+    await waitFor(() => fixture.git(['branch', '--show-current']).trim(), (current) => current === 'main', 'main to be checked out')
+
+    // Double-clicking a worktree WIP row switches directly to that worktree.
+    const dirtyWipRow = page.locator(`[data-testid="graph-worktree-wip"][data-worktree="${realDirtyWt}"]`)
+    await dirtyWipRow.waitFor()
+    await dirtyWipRow.dblclick()
+    const dirtyTab = page.locator(`[data-tab-id="repo:${realDirtyWt}"]`)
+    await dirtyTab.waitFor()
+    await expect.poll(() => dirtyTab.getAttribute('aria-selected')).toBe('true')
+    expect(await page.locator('[data-tab-id^="repo:"]').count()).toBe(1)
   })
 })

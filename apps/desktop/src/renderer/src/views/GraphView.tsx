@@ -8,7 +8,7 @@ import type { DragSource, DragTarget, RefBadge, WorktreeWipRow } from '@renderer
 import { useWorktreeWip } from '@renderer/state/worktreeWip'
 import { useApp } from '@renderer/state/appStore'
 import { useBranchColors } from '@renderer/state/branchColors'
-import { createBranch, handleDrop, pull, push } from '@renderer/state/actions'
+import { createBranch, handleDrop, pull, push, switchToBranch } from '@renderer/state/actions'
 import { showAllRefs, toggleAutoMode } from '@renderer/state/actions/refVisibility'
 import { activeBranchForAuto, covers, resolveAutoRefs, stashRef } from '@renderer/state/refVisibility'
 import { fetch } from '@renderer/state/actions/remote'
@@ -417,6 +417,7 @@ export function GraphView() {
             const menu = branch.isRemote ? remoteBranchMenu(store, branch) : localBranchMenu(store, branch)
             void menu.then((branchItems) => useUi.getState().openMenu({ items: [...items, ...branchItems], x: event.clientX, y: event.clientY }))
           }}
+          onDoubleClickBranch={(name) => void switchToBranch(store, name)}
           onContextTag={(name, _sha, event) => {
             const tag = store.getState().tags.find((item) => item.name === name)
             if (!tag) return

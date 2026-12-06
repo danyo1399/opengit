@@ -146,6 +146,7 @@ export function RefLabel({ badge, dropped = false, cut = false }: RefLabelProps)
             data-pull-request={pr.number}
             data-pr-state={tone}
             data-tip={pullRequestTip(pr)}
+            onDoubleClick={(event) => event.stopPropagation()}
           >
             <Icon className="og-graph-ref__icon" aria-hidden />
             {checkTone && <span className={cx('og-graph-ref__pr-dot', `og-graph-ref__pr-dot--${checkTone}`)} aria-hidden />}

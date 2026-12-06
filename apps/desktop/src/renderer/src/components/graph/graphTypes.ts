@@ -115,6 +115,8 @@ export interface CommitGraphProps {
   onContext: (sha: Sha | null, event: { clientX: number; clientY: number }) => void
   /** Right click on a branch label. */
   onContextBranch?: (name: string, sha: Sha, event: { clientX: number; clientY: number }) => void
+  /** Double click on a local branch label. */
+  onDoubleClickBranch?: (name: string, sha: Sha) => void
   /** Right click on a tag label. */
   onContextTag?: (name: string, sha: Sha, event: { clientX: number; clientY: number }) => void
   /** Right click on a worktree WIP row. */

@@ -120,6 +120,7 @@ interface Hit {
   wip: boolean
   worktree: string | null
   branch: string | null
+  branchKind: 'local' | 'remote' | null
   tag: string | null
 }
 
@@ -127,11 +128,14 @@ function hit(target: EventTarget | null): Hit {
   const element = target instanceof Element ? target : null
   const row = element?.closest<HTMLElement>('[data-sha], [data-wip], [data-worktree]') ?? null
   const sha = row?.dataset.sha ?? null
+  const branchEl = sha ? (element?.closest<HTMLElement>(BRANCH_LABEL) ?? null) : null
+  const refKind = branchEl?.dataset.refKind
   return {
     sha,
     wip: row?.hasAttribute('data-wip') ?? false,
     worktree: row?.dataset.worktree ?? null,
-    branch: sha ? (element?.closest<HTMLElement>(BRANCH_LABEL)?.dataset.refName ?? null) : null,
+    branch: branchEl?.dataset.refName ?? null,
+    branchKind: refKind === 'local' || refKind === 'remote' ? refKind : null,
     tag: sha ? (element?.closest<HTMLElement>(TAG_LABEL)?.dataset.refName ?? null) : null,
   }
 }
@@ -258,6 +262,7 @@ export function CommitGraph({
   onContextHeader,
   onContext,
   onContextBranch,
+  onDoubleClickBranch,
   onContextTag,
   onContextWorktree,
   onDrop,
@@ -673,6 +678,18 @@ export function CommitGraph({
     else onContext(pressed.sha, event)
   }
 
+  function handleDoubleClick(event: ReactMouseEvent<HTMLDivElement>) {
+    if (event.shiftKey || event.metaKey || event.ctrlKey || event.altKey) return
+    if (event.target instanceof Element && event.target.closest('[data-pull-request], button')) return
+    hoverRef.current?.dismiss()
+    const pressed = hit(event.target)
+    if (pressed.sha && pressed.branch !== null && pressed.branchKind === 'local') {
+      onDoubleClickBranch?.(pressed.branch, pressed.sha)
+    } else if (pressed.worktree !== null) {
+      onSelectWorktree?.(pressed.worktree)
+    }
+  }
+
   function handlePointerDown(event: ReactPointerEvent<HTMLDivElement>) {
     hoverRef.current?.dismiss()
     pressRef.current = null
@@ -899,6 +916,7 @@ export function CommitGraph({
         onScroll={handleScroll}
         onKeyDown={handleKeyDown}
         onContextMenu={handleContextMenu}
+        onDoubleClick={handleDoubleClick}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
