@@ -411,6 +411,7 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
         {
           signal: AbortSignal.timeout(timeoutMs),
           maxRetries: 0,
+          ...(req.temperature !== undefined && !rawModel.reasoning ? { temperature: req.temperature } : {}),
         },
       )
     } catch (error) {
@@ -445,6 +446,7 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
     return {
       text,
       model: toModelInfo(rawModel, providerNames)!,
+      ...(assistant.stopReason === 'length' ? { truncated: true } : {}),
     }
   }
 

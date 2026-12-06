@@ -15,6 +15,7 @@ import type { AgentSessionMeta, AiApi } from '../shared/api'
 import { isAiConfigured } from '../shared/settings'
 import type { AiConfidence, AiConflictProposal, AiHunkProposal, AiModelRef, AiSettings, AppSettings } from '../shared/types'
 import type { AiBackend } from './aiBackend'
+import { attachDiff3Bases, computeDiff3Blocks, formatBaseContext, formatOperationContext, gatherMergeContext } from './mergeAi'
 
 /** Longest change fed to the model, in characters. */
 const MAX_DIFF_CHARS = 12_000
@@ -241,7 +242,7 @@ const EXPLAIN_BRANCH_SYSTEM =
 const RESOLVE_SYSTEM =
   'You resolve git merge conflicts. Reply with the complete resolved file content only: no markdown fences, no markers, no commentary. Keep both sides when they change different things and follow the style of the surrounding code.'
 const RESOLVE_STRUCTURED_SYSTEM =
-  'You resolve git merge conflicts. Reply with valid JSON only (no markdown fences, no prose outside JSON): {"summary":"one-sentence summary","hunks":[{"index":0,"confidence":"high"|"medium"|"low","explanation":"concise reason for this merge","resolution":"exact replacement lines for this conflict block without conflict markers"}]}. Include one entry per conflict index requested. Keep both sides when they change different things and preserve indentation and style.'
+  'You resolve git merge conflicts. Reply with valid JSON only (no markdown fences, no prose outside JSON): {"summary":"one-sentence summary","hunks":[{"index":0,"confidence":"high"|"medium"|"low","explanation":"concise reason for this merge","resolution":"exact replacement lines for this conflict block without conflict markers"}]}. Include one entry per conflict index requested. Keep both sides when they change different things and preserve indentation and style. When BASE (common ancestor) content is provided, compare each side against it to identify intentional edits and deletions: never resurrect code that BASE shows one side removed and the other left unchanged. Honor the semantics in the Operation & Git Context section, e.g. during a rebase OURS is the target branch and THEIRS is the commit being replayed, and during a revert the goal is to undo the reverted commit while preserving unrelated OURS work.'
 function normalizeConfidence(value: unknown): AiConfidence {
   return value === 'high' || value === 'low' ? value : 'medium'
 }
@@ -569,12 +570,30 @@ export function createAiApi(context: AiContext): AiApi {
         targetIndex !== undefined
           ? `Resolve this conflict (focus on conflict index ${targetIndex}, 0-based).`
           : `Resolve this conflict (${parse.conflicts.length} conflict ${parse.conflicts.length === 1 ? 'block' : 'blocks'}, 0-based indices 0..${Math.max(0, parse.conflicts.length - 1)}).`
-      const baseNote =
-        stages.base !== null && parse.conflicts.every((block) => block.base === null)
-          ? `\n\nCommon ancestor (base):\n${stages.base.slice(0, MAX_DIFF_CHARS)}`
-          : ''
-      const raw = await ask(RESOLVE_STRUCTURED_SYSTEM, `File: ${path}\n${scopeNote}\n\n${snippet}${baseNote}`, true)
-      return parseConflictProposal(raw, parse, stages.result, targetIndex)
+
+      const needsDiff3 =
+        parse.conflicts.some((block) => block.base === null) && stages.base !== null && stages.ours !== null && stages.theirs !== null
+      const targetIndices = targetIndex !== undefined ? [targetIndex] : parse.conflicts.map((_, index) => index)
+      const [diff3Blocks, mergeContext] = await Promise.all([
+        needsDiff3 ? computeDiff3Blocks(repo, stages.base!, stages.ours!, stages.theirs!) : Promise.resolve([]),
+        gatherMergeContext(repo, path),
+      ])
+      const enriched = attachDiff3Bases(parse.conflicts, diff3Blocks)
+      const baseNote = formatBaseContext(enriched, targetIndices, stages.base === null ? null : stages.base.slice(0, MAX_DIFF_CHARS))
+      const prompt = [`File: ${path}`, formatOperationContext(mergeContext, stages.base !== null), scopeNote, snippet, baseNote].join('\n\n')
+
+      const result = await context.backend.complete({
+        system: RESOLVE_STRUCTURED_SYSTEM,
+        prompt,
+        temperature: 0,
+        timeoutMs: TIMEOUT_MS,
+      })
+      if (result.truncated) {
+        throw new Error(
+          "The model's response was cut off before finishing. Try resolving one conflict at a time or raising the model's output token limit.",
+        )
+      }
+      return parseConflictProposal(result.text, parse, stages.result, targetIndex)
     },
 
     async agentSessionMeta(input) {

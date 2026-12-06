@@ -482,6 +482,11 @@ describe('parseConflictProposal and analyzeConflict', () => {
       { index: 0, confidence: 'high', explanation: 'Combined ours and theirs', lines: ['ours', 'theirs'] },
     ])
     expect(proposal.resolvedText).toBe('line1\nours\ntheirs\n')
-    expect(askedPrompts[0]).toContain('Common ancestor (base):')
+    // The prompt carries git operation context and a per-block diff3 base.
+    expect(askedPrompts[0]).toContain('Operation: merge')
+    expect(askedPrompts[0]).toContain('OURS: main')
+    expect(askedPrompts[0]).toContain('THEIRS: theirs')
+    expect(askedPrompts[0]).toContain('Common ancestor (BASE) for conflict #0')
+    expect(askedPrompts[0]).toContain('base')
   })
 })

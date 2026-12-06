@@ -18,6 +18,8 @@ export interface AiCompleteOptions {
   prompt: string
   /** Specific model to use; when omitted, uses the configured default model. */
   model?: AiModelRef
+  /** Sampling temperature; omitted by default so each model uses its own default. */
+  temperature?: number
   /** Optional request timeout in milliseconds. */
   timeoutMs?: number
 }
@@ -25,6 +27,8 @@ export interface AiCompleteOptions {
 export interface AiCompleteResult {
   text: string
   model: AgentModelInfo
+  /** True when the model stopped because it hit the output token limit. */
+  truncated?: boolean
 }
 
 /** Decision returned by the host before an agent tool runs. */
