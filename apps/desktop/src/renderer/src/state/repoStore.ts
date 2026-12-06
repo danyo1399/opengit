@@ -29,7 +29,18 @@ import type { AgentHooks, AgentStatus } from '@shared/agentStatus'
 import { gitContextKey, type AgentGitContext } from '@shared/agentChat'
 import { api, errorMessage } from '@renderer/api/client'
 import { loadPinnedRefs, prunePinnedRefs, readPinnedRefs, savePinnedRefs } from '@renderer/state/pinnedRefs'
-import { activeBranchForAuto, graphRevisions, loadRefVisibility, pruneRefVisibility, resolveAutoRefs, saveRefVisibility, type RefVisibility } from '@renderer/state/refVisibility'
+import {
+  activeBranchForAuto,
+  graphRevisions,
+  loadRefVisibility,
+  pruneRefVisibility,
+  readAutoMode,
+  resolveAutoRefs,
+  saveAutoMode,
+  saveRefVisibility,
+  withAutoMode,
+  type RefVisibility,
+} from '@renderer/state/refVisibility'
 import { pathKey } from '@renderer/util/paths'
 
 /** What the centre of the repository view is showing: the graph, or one view over it. */
@@ -296,6 +307,7 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
   }
 
   const pinnedStorageKey = (info: RepoInfo | null): string => pathKey(info?.commonDir ?? path)
+  const legacyAutoPaths = (info: RepoInfo | null): (string | undefined)[] => [path, info?.mainWorktreePath]
   const sameList = (a: readonly string[], b: readonly string[]): boolean => a.length === b.length && a.every((item, i) => item === b[i])
 
   const computeAutoRevisions = (
@@ -345,7 +357,7 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
     loadingCommits: false,
     graphFilter: '',
     graphResults: null,
-    refVisibility: loadRefVisibility(path),
+    refVisibility: loadRefVisibility(path, initialInfo?.commonDir, legacyAutoPaths(initialInfo)),
     branchBase: null,
     pinnedRefs: loadPinnedRefs(pinnedStorageKey(initialInfo), path),
     gitflow: null,
@@ -395,8 +407,17 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
           if (token !== refreshToken) return
           set(refs)
           // A rule for a ref that is gone, such as a branch deleted in a terminal, is dropped with the ref.
-          const visibility = pruneRefVisibility(get().refVisibility, refs.refs, refs.stashes)
-          if (visibility !== get().refVisibility) get().setRefVisibility(visibility)
+          const storedAuto = info?.commonDir ? readAutoMode(info.commonDir, legacyAutoPaths(info)) : null
+          const currentVisibility = get().refVisibility
+          const syncedVisibility =
+            storedAuto !== null && storedAuto !== currentVisibility.auto
+              ? withAutoMode(currentVisibility, storedAuto)
+              : currentVisibility
+          const visibility = pruneRefVisibility(syncedVisibility, refs.refs, refs.stashes)
+          if (visibility !== currentVisibility) {
+            saveRefVisibility(path, visibility)
+            set({ refVisibility: visibility })
+          }
           const storedPinned = readPinnedRefs(pinnedStorageKey(info), path)
           const currentPinned = storedPinned ?? get().pinnedRefs
           const pinned = prunePinnedRefs(currentPinned, refs.refs)
@@ -726,6 +747,8 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
 
     setRefVisibility: (next) => {
       saveRefVisibility(path, next)
+      const commonDir = get().info?.commonDir
+      if (commonDir) saveAutoMode(commonDir, next.auto)
       set({ refVisibility: next })
     },
 

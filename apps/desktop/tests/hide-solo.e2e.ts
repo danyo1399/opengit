@@ -204,7 +204,8 @@ describe('hide and solo', () => {
     fixture.git(['branch', '--set-upstream-to=origin/feature', 'feature'])
     fixture.git(['checkout', '-q', 'feature'])
 
-    const { page } = await open(fixture, profile)
+    const first = await open(fixture, profile)
+    const { page } = first
     const autoToggle = page.getByTestId('graph-auto-toggle')
     expect(await autoToggle.getAttribute('aria-pressed')).toBe('false')
     await commitRow(page, shas.release).waitFor()
@@ -256,7 +257,8 @@ describe('hide and solo', () => {
     await fs.mkdir(path.dirname(wtDir), { recursive: true })
     fixture.git(['worktree', 'add', '-q', '-b', 'wt-branch', wtDir, 'main'])
 
-    const { page } = await open(fixture, profile)
+    const first = await open(fixture, profile)
+    const { page } = first
     const autoToggle = page.getByTestId('graph-auto-toggle')
     await autoToggle.click()
     await waitFor(() => autoToggle.getAttribute('aria-pressed'), (value) => value === 'true', 'Auto mode to turn on')
@@ -282,10 +284,7 @@ describe('hide and solo', () => {
     await app.page.locator('[data-testid="graph-row"]').first().waitFor()
 
     const wtAutoToggle = app.page.getByTestId('graph-auto-toggle')
-    if ((await wtAutoToggle.getAttribute('aria-pressed')) !== 'true') {
-      await wtAutoToggle.click()
-      await waitFor(() => wtAutoToggle.getAttribute('aria-pressed'), (value) => value === 'true', 'Auto mode on worktree')
-    }
+    await waitFor(() => wtAutoToggle.getAttribute('aria-pressed'), (value) => value === 'true', 'Auto mode on worktree')
     await commitRow(app.page, shas.release).waitFor()
     await label(app.page, 'release').waitFor({ state: 'attached' })
     await branch(app.page, 'release').locator('[data-pinned="true"]').waitFor({ state: 'attached' })
@@ -294,5 +293,73 @@ describe('hide and solo', () => {
     await branch(app.page, 'release').locator('[data-pinned="true"]').click({ force: true })
     await branch(app.page, 'release').locator('[data-pinned="true"]').waitFor({ state: 'detached' })
     await commitRow(app.page, shas.release).waitFor({ state: 'detached' })
+  })
+
+  test('remembers Auto branch filter toggle on and off across worktrees of the same repository and restarts', async () => {
+    const { fixture, shas, profile } = await history()
+    const wtDir = path.join(fixture.root, 'repo.worktrees', 'wt-auto')
+    await fs.mkdir(path.dirname(wtDir), { recursive: true })
+    fixture.git(['worktree', 'add', '-q', '-b', 'wt-auto', wtDir, 'feature'])
+    const realMain = await fs.realpath(fixture.dir)
+    const realWt = await fs.realpath(wtDir)
+
+    const first = await open(fixture, profile)
+    const { page } = first
+    const autoToggle = page.getByTestId('graph-auto-toggle')
+    expect(await autoToggle.getAttribute('aria-pressed')).toBe('false')
+    await commitRow(page, shas.release).waitFor()
+
+    // 1. Turning Auto ON in main worktree and switching to linked worktree keeps Auto ON and filters to wt-auto.
+    await autoToggle.click()
+    await waitFor(() => autoToggle.getAttribute('aria-pressed'), (value) => value === 'true', 'Auto mode to turn on')
+    await commitRow(page, shas.release).waitFor({ state: 'detached' })
+
+    const worktreesSection = page.locator('[data-section="worktrees"]')
+    await worktreesSection.locator(`[data-worktree="${realWt}"]`).click()
+    await page.locator(`[data-tab-id="repo:${realWt}"][aria-selected="true"]`).waitFor()
+    await waitFor(() => autoToggle.getAttribute('aria-pressed'), (value) => value === 'true', 'Auto mode preserved on linked worktree')
+    await commitRow(page, shas.feature).waitFor()
+    await commitRow(page, shas.release).waitFor({ state: 'detached' })
+    await label(page, 'wt-auto').waitFor({ state: 'attached' })
+
+    // 2. Turning Auto OFF in the linked worktree and switching back to cached main worktree keeps Auto OFF and shows all branches.
+    await autoToggle.click()
+    await waitFor(() => autoToggle.getAttribute('aria-pressed'), (value) => value === 'false', 'Auto mode to turn off on linked worktree')
+    await commitRow(page, shas.release).waitFor()
+
+    await worktreesSection.locator(`[data-worktree="${realMain}"]`).click()
+    await page.locator(`[data-tab-id="repo:${realMain}"][aria-selected="true"]`).waitFor()
+    await waitFor(() => autoToggle.getAttribute('aria-pressed'), (value) => value === 'false', 'Auto mode synced OFF on main worktree')
+    await commitRow(page, shas.release).waitFor()
+    await commitRow(page, shas.feature).waitFor()
+
+    // 3. Restarting on the main worktree (and switching to the linked worktree) remembers Auto OFF.
+    await first.close()
+    app = null
+    const restartedOff = await open(fixture, profile)
+    const page2 = restartedOff.page
+    const autoToggle2 = page2.getByTestId('graph-auto-toggle')
+    expect(await autoToggle2.getAttribute('aria-pressed')).toBe('false')
+    await commitRow(page2, shas.release).waitFor()
+
+    await page2.locator(`[data-section="worktrees"] [data-worktree="${realWt}"]`).click()
+    await page2.locator(`[data-tab-id="repo:${realWt}"][aria-selected="true"]`).waitFor()
+    expect(await autoToggle2.getAttribute('aria-pressed')).toBe('false')
+    await commitRow(page2, shas.release).waitFor()
+
+    // 4. Turning Auto ON in the linked worktree, restarting, and opening the main worktree remembers Auto ON.
+    await autoToggle2.click()
+    await waitFor(() => autoToggle2.getAttribute('aria-pressed'), (value) => value === 'true', 'Auto mode to turn on in linked worktree')
+    await commitRow(page2, shas.release).waitFor({ state: 'detached' })
+
+    await restartedOff.close()
+    app = null
+    const restartedOn = await open(fixture, profile)
+    const page3 = restartedOn.page
+    const autoToggle3 = page3.getByTestId('graph-auto-toggle')
+    expect(await autoToggle3.getAttribute('aria-pressed')).toBe('true')
+    await commitRow(page3, shas.base).waitFor()
+    await commitRow(page3, shas.release).waitFor({ state: 'detached' })
+    await label(page3, 'main').waitFor({ state: 'attached' })
   })
 })

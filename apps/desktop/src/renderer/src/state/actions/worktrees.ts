@@ -4,6 +4,7 @@ import type { SavedAgentSession } from '@shared/types'
 import type { StoreApi } from 'zustand'
 import { api } from '@renderer/api/client'
 import { liveSessionsOf, useApp } from '@renderer/state/appStore'
+import { syncAutoModeAcrossRepo } from '@renderer/state/actions/refVisibility'
 import { activeBranchForAuto, resolveAutoRefs, visibilityIncludingRef } from '@renderer/state/refVisibility'
 import { reportError, runOperation } from '@renderer/state/run'
 import { rebasingBranch, type RepoState } from '@renderer/state/repoStore'
@@ -375,6 +376,9 @@ export async function findWorktreeInCommitGraph(store: StoreApi<RepoState>, targ
     const nextVisibility = coveredByAuto ? state.refVisibility : visibilityIncludingRef(state.refVisibility, refName)
     if (!coveredByAuto && nextVisibility !== state.refVisibility) {
       state.setRefVisibility(nextVisibility)
+      if (nextVisibility.auto !== state.refVisibility.auto) {
+        syncAutoModeAcrossRepo(store, nextVisibility.auto)
+      }
       await store.getState().refresh('refs')
     } else if (state.commitsExhausted) {
       await store.getState().refresh('refs')

@@ -1,5 +1,7 @@
-import { describe, expect, it } from 'vitest'
+import type { StoreApi } from 'zustand'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { Branch, Ref } from '@opengit/core'
+import type { RepoState } from '@renderer/state/repoStore'
 import {
   activeBranchForAuto,
   branchFolderRef,
@@ -8,11 +10,29 @@ import {
   loadRefVisibility,
   NO_VISIBILITY,
   pruneRefVisibility,
+  readAutoMode,
   resolveAutoRefs,
+  saveAutoMode,
   saveRefVisibility,
   stashRef,
   visibilityIncludingRef,
+  withAutoMode,
+  type RefVisibility,
 } from '@renderer/state/refVisibility'
+
+const mockedRepoStores = vi.hoisted(() => ({ current: {} as Record<string, StoreApi<RepoState>> }))
+vi.mock('@renderer/state/appStore', () => ({
+  useApp: {
+    getState: () => ({ repoStores: mockedRepoStores.current }),
+  },
+}))
+
+const { setAutoMode, toggleAutoMode } = await import('@renderer/state/actions/refVisibility')
+
+afterEach(() => {
+  mockedRepoStores.current = {}
+  vi.unstubAllGlobals()
+})
 
 const ref = (name: string): Ref => ({ name, shortName: name, type: name.startsWith('refs/heads/') ? 'head' : name.startsWith('refs/tags/') ? 'tag' : 'remote', sha: '0'.repeat(40) })
 const sha = (digit: string) => digit.repeat(40)
@@ -466,6 +486,153 @@ describe('loadRefVisibility and saveRefVisibility', () => {
     } finally {
       Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: originalStorage })
     }
+  })
+
+  it('persists auto mode on and off per commonDir, migrates legacy entries, and combines with per-worktree rules', () => {
+    const store = new Map<string, string>()
+    vi.stubGlobal('localStorage', {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        store.set(k, v)
+      },
+    })
+
+    // Unset returns null and falls back to NO_VISIBILITY.
+    expect(readAutoMode('/repo/.git')).toBeNull()
+    expect(loadRefVisibility('/repo.wt/feature', '/repo/.git', ['/repo.wt/feature', '/repo'])).toBe(NO_VISIBILITY)
+
+    // Persisting true and false works across normalized commonDir paths.
+    saveAutoMode('/repo/.git/', true)
+    expect(readAutoMode('C:\\repo\\.git')).toBeNull()
+    expect(readAutoMode('/repo/.git')).toBe(true)
+    expect(loadRefVisibility('/repo.wt/feature', '/repo/.git')).toEqual({ auto: true, hidden: [], solo: [] })
+
+    // Explicit false is written as 'false' and overrides stale legacy per-worktree auto: true.
+    store.set('opengit.ref-visibility:/repo.wt/feature', JSON.stringify({ auto: true, hidden: ['refs/tags'], solo: [] }))
+    saveAutoMode('/repo/.git', false)
+    expect(store.get('opengit.ref-visibility-auto:/repo/.git')).toBe('false')
+    expect(readAutoMode('/repo/.git', ['/repo.wt/feature'])).toBe(false)
+    expect(loadRefVisibility('/repo.wt/feature', '/repo/.git', ['/repo.wt/feature'])).toEqual({
+      auto: false,
+      hidden: ['refs/tags'],
+      solo: [],
+    })
+
+    // Enabling shared auto clears per-worktree solo rules to avoid stale solo badges.
+    store.set('opengit.ref-visibility:/repo.wt/other', JSON.stringify({ auto: false, hidden: ['refs/tags'], solo: ['refs/heads/main'] }))
+    saveAutoMode('/repo/.git', true)
+    expect(loadRefVisibility('/repo.wt/other', '/repo/.git', ['/repo.wt/other'])).toEqual({
+      auto: true,
+      hidden: ['refs/tags'],
+      solo: [],
+    })
+    expect(withAutoMode({ auto: true, hidden: [], solo: [] }, false)).toBe(NO_VISIBILITY)
+  })
+
+  it('migrates legacy per-worktree or mainWorktreePath auto mode into commonDir storage when unset', () => {
+    const store = new Map<string, string>()
+    vi.stubGlobal('localStorage', {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        store.set(k, v)
+      },
+    })
+
+    // Main worktree has legacy auto: true, linked worktree has nothing yet -> migrates to commonDir.
+    store.set('opengit.ref-visibility:/repo', JSON.stringify({ auto: true, hidden: [], solo: [] }))
+    expect(readAutoMode('/repo/.git', ['/repo.wt/feature', '/repo'])).toBe(true)
+    expect(store.get('opengit.ref-visibility-auto:/repo/.git')).toBe('true')
+    expect(loadRefVisibility('/repo.wt/feature', '/repo/.git', ['/repo.wt/feature', '/repo'])).toEqual({
+      auto: true,
+      hidden: [],
+      solo: [],
+    })
+  })
+
+  it('handles malformed JSON and throwing localStorage gracefully in readAutoMode and saveAutoMode', () => {
+    const store = new Map<string, string>([
+      ['opengit.ref-visibility-auto:/repo/.git', '{bad-json'],
+      ['opengit.ref-visibility:/repo', '{bad-json'],
+      ['opengit.ref-visibility:/repo.wt/a', JSON.stringify({ auto: true, hidden: [], solo: [] })],
+    ])
+    vi.stubGlobal('localStorage', {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: () => {
+        throw new Error('quota exceeded')
+      },
+    })
+
+    // Falls through malformed canonical + first legacy to valid second legacy, ignoring setItem throw.
+    expect(readAutoMode('/repo/.git', ['/repo', '/repo.wt/a'])).toBe(true)
+    expect(() => saveAutoMode('/repo/.git', false)).not.toThrow()
+
+    vi.stubGlobal('localStorage', {
+      getItem: () => {
+        throw new Error('security error')
+      },
+      setItem: () => {
+        throw new Error('security error')
+      },
+    })
+    expect(readAutoMode('/repo/.git', ['/repo'])).toBeNull()
+    expect(loadRefVisibility('/repo', '/repo/.git')).toBe(NO_VISIBILITY)
+  })
+})
+
+describe('syncAutoModeAcrossRepo', () => {
+  it('syncs auto mode on and off across sibling stores sharing commonDir without affecting other repos', () => {
+    const storage = new Map<string, string>()
+    vi.stubGlobal('localStorage', {
+      getItem: (k: string) => storage.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        storage.set(k, v)
+      },
+    })
+
+    const makeMockStore = (repoPath: string, commonDir: string, initial: RefVisibility) => {
+      let state = {
+        path: repoPath,
+        info: { commonDir },
+        refVisibility: initial,
+        setRefVisibility: vi.fn((next: RefVisibility) => {
+          saveRefVisibility(repoPath, next)
+          saveAutoMode(commonDir, next.auto)
+          state = { ...state, refVisibility: next }
+        }),
+        refresh: vi.fn(async () => {}),
+      }
+      const api = {
+        getState: () => state,
+        setState: (patch: Partial<typeof state>) => {
+          state = { ...state, ...patch }
+        },
+      } as unknown as StoreApi<RepoState>
+      return api
+    }
+
+    const mainStore = makeMockStore('/repo', '/repo/.git', NO_VISIBILITY)
+    const wtStore = makeMockStore('/repo.wt/feat', '/repo/.git/', { auto: false, hidden: ['refs/tags'], solo: ['refs/heads/feat'] })
+    const otherStore = makeMockStore('/other', '/other/.git', NO_VISIBILITY)
+    mockedRepoStores.current = {
+      '/repo': mainStore,
+      '/repo.wt/feat': wtStore,
+      '/other': otherStore,
+    }
+
+    toggleAutoMode(mainStore)
+    expect(mainStore.getState().refVisibility).toEqual({ auto: true, hidden: [], solo: [] })
+    expect(wtStore.getState().refVisibility).toEqual({ auto: true, hidden: ['refs/tags'], solo: [] })
+    expect(wtStore.getState().refresh).toHaveBeenCalledWith('refs')
+    expect(otherStore.getState().refVisibility).toBe(NO_VISIBILITY)
+    expect(otherStore.getState().refresh).not.toHaveBeenCalled()
+    expect(readAutoMode('/repo/.git')).toBe(true)
+
+    setAutoMode(wtStore, false)
+    expect(wtStore.getState().refVisibility).toEqual({ auto: false, hidden: ['refs/tags'], solo: [] })
+    expect(mainStore.getState().refVisibility).toBe(NO_VISIBILITY)
+    expect(mainStore.getState().refresh).toHaveBeenCalledWith('refs')
+    expect(otherStore.getState().refVisibility).toBe(NO_VISIBILITY)
+    expect(readAutoMode('/repo/.git')).toBe(false)
   })
 })
 

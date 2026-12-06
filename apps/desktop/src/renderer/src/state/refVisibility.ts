@@ -5,6 +5,7 @@
  * Neither changes the repository: the choice is kept per repository, and lasts until changed.
  */
 import type { Branch, Head, Ref, Stash } from '@opengit/core'
+import { pathKey } from '@renderer/util/paths'
 
 export interface RefVisibility {
   /** Follow the checked-out branch, its upstream, its base branch, and pinned branches. */
@@ -221,19 +222,88 @@ export function graphRevisions(
 }
 
 const key = (repoPath: string): string => `opengit.ref-visibility:${repoPath}`
+const autoKey = (repoKey: string): string => `opengit.ref-visibility-auto:${pathKey(repoKey)}`
+
+/** Return a visibility configuration with `auto` set, clearing `solo` when Auto mode turns on. */
+export function withAutoMode(visibility: RefVisibility, auto: boolean): RefVisibility {
+  const solo = auto && visibility.solo.length > 0 ? [] : visibility.solo
+  if (visibility.auto === auto && solo === visibility.solo) return visibility
+  return !auto && visibility.hidden.length === 0 && solo.length === 0 ? NO_VISIBILITY : { auto, hidden: visibility.hidden, solo }
+}
+
+/** Persist the Auto branch filter setting (`true` or `false`) for the repository across worktrees and restarts. */
+export function saveAutoMode(repoKey: string, auto: boolean): void {
+  try {
+    localStorage.setItem(autoKey(repoKey), JSON.stringify(auto))
+  } catch {
+    // Storage that is full or refused costs the choice its persistence, nothing else.
+  }
+}
+
+/**
+ * Read the repository's Auto branch filter setting from shared `commonDir` storage,
+ * migrating any legacy per-worktree `ref-visibility` entry when needed. Returns null when unset or unreadable.
+ */
+export function readAutoMode(repoKey: string, legacyPaths?: readonly (string | null | undefined)[]): boolean | null {
+  try {
+    const raw = localStorage.getItem(autoKey(repoKey))
+    if (raw !== null) {
+      try {
+        const parsed: unknown = JSON.parse(raw)
+        if (typeof parsed === 'boolean') return parsed
+      } catch {
+        // Ignore malformed canonical entry and fall back to legacy migration if available.
+      }
+    }
+    if (legacyPaths) {
+      const candidates = new Set<string>()
+      for (const legacyPath of legacyPaths) {
+        if (!legacyPath) continue
+        candidates.add(legacyPath)
+        candidates.add(pathKey(legacyPath))
+      }
+      for (const candidate of candidates) {
+        try {
+          const legacyRaw = localStorage.getItem(key(candidate))
+          if (legacyRaw === null) continue
+          const stored: unknown = JSON.parse(legacyRaw)
+          if (stored && typeof stored === 'object' && typeof (stored as Record<string, unknown>).auto === 'boolean') {
+            const auto = (stored as Record<string, unknown>).auto as boolean
+            saveAutoMode(repoKey, auto)
+            return auto
+          }
+        } catch {
+          // Ignore malformed legacy entry and continue checking remaining candidates.
+        }
+      }
+    }
+    return null
+  } catch {
+    return null
+  }
+}
 
 /** What was kept for the repository; nothing when nothing was, or what was there does not read back. */
-export function loadRefVisibility(repoPath: string): RefVisibility {
+export function loadRefVisibility(
+  repoPath: string,
+  repoKey?: string,
+  legacyAutoPaths?: readonly (string | null | undefined)[],
+): RefVisibility {
+  let visibility = NO_VISIBILITY
   try {
     const stored: unknown = JSON.parse(localStorage.getItem(key(repoPath)) ?? 'null')
-    if (!stored || typeof stored !== 'object') return NO_VISIBILITY
-    const { auto, hidden, solo } = stored as Record<string, unknown>
-    const list = (value: unknown): string[] => (Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [])
-    const visibility = { auto: auto === true, hidden: list(hidden), solo: list(solo) }
-    return !visibility.auto && visibility.hidden.length === 0 && visibility.solo.length === 0 ? NO_VISIBILITY : visibility
+    if (stored && typeof stored === 'object') {
+      const { auto, hidden, solo } = stored as Record<string, unknown>
+      const list = (value: unknown): string[] => (Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [])
+      const parsed = { auto: auto === true, hidden: list(hidden), solo: list(solo) }
+      visibility = !parsed.auto && parsed.hidden.length === 0 && parsed.solo.length === 0 ? NO_VISIBILITY : parsed
+    }
   } catch {
-    return NO_VISIBILITY
+    visibility = NO_VISIBILITY
   }
+  if (!repoKey) return visibility
+  const sharedAuto = readAutoMode(repoKey, legacyAutoPaths ?? [repoPath])
+  return sharedAuto === null ? visibility : withAutoMode(visibility, sharedAuto)
 }
 
 export function saveRefVisibility(repoPath: string, visibility: RefVisibility): void {
