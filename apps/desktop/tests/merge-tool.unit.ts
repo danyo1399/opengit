@@ -335,6 +335,14 @@ describe('mergeReducer checkbox picking and structured AI hunks', () => {
     expect(state.history[state.index]!.text).toContain('top\ntheirs 1a\nours 1b\nmid\n')
     expect(state.history[state.index]!.picks[0]).toHaveLength(2)
 
+    // Undo/redo on a picked conflict keeps focus on that conflict instead of jumping away.
+    state = mergeReducer(state, { type: 'undo' })
+    expect(state.current).toBe(0)
+    expect(state.history[state.index]!.picks[0]).toHaveLength(1)
+    state = mergeReducer(state, { type: 'redo' })
+    expect(state.current).toBe(0)
+    expect(state.history[state.index]!.picks[0]).toHaveLength(2)
+
     // Unchecking theirs leaves ours 1b.
     state = mergeReducer(state, { type: 'toggle-pick', slot: 0, side: 'theirs', index: 0, text: 'theirs 1a' })
     expect(state.history[state.index]!.text).toContain('top\nours 1b\nmid\n')
@@ -346,6 +354,7 @@ describe('mergeReducer checkbox picking and structured AI hunks', () => {
 
     // Undo brings back the 1-line picked resolution.
     state = mergeReducer(state, { type: 'undo' })
+    expect(state.current).toBe(0)
     expect(state.history[state.index]!.resolved).toEqual([true, false])
     expect(state.history[state.index]!.origins).toEqual(['picked', null])
   })

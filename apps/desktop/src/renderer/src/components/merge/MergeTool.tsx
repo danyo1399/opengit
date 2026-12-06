@@ -159,8 +159,6 @@ export function MergeTool({
   const theirsActive =
     (currentBlock >= 0 ? theirsRanges[currentBlock] : state.current >= 0 ? theirsOriginalRanges[state.current] : null) ?? null
   const baseActive = (state.current >= 0 ? baseOriginalRanges[state.current] : null) ?? null
-  // Clicking a side's line adds it below the conflict being looked at.
-  const pick = currentBlock < 0 ? null : (line: string) => dispatch({ type: 'insert', block: currentBlock, line })
   const canTogglePick = state.current >= 0 && (currentBlock >= 0 || snapshot.origins[state.current] === 'picked')
   const activePicks = canTogglePick ? (snapshot.picks[state.current] ?? NO_PICKS) : undefined
   const togglePickSide = (side: 'ours' | 'theirs') =>
@@ -787,7 +785,6 @@ export function MergeTool({
             active={oursActive}
             activePicks={activePicks}
             onTogglePick={togglePickSide('ours')}
-            onPick={pick}
             onScrollLine={(line) => syncFrom('ours', line)}
             onScrollLeft={(left) => syncHorizontal('ours', left)}
             getWordSpans={wordDiffEnabled ? sideWordDiffs.ours : undefined}
@@ -801,7 +798,6 @@ export function MergeTool({
               lines={baseLines}
               tokens={baseTokens}
               active={baseActive}
-              onPick={null}
               onScrollLine={(line) => syncFrom('base', line)}
               onAddToChat={onAddToChat ? handlePaneAddToChat : undefined}
               headerAction={
@@ -823,7 +819,6 @@ export function MergeTool({
             active={theirsActive}
             activePicks={activePicks}
             onTogglePick={togglePickSide('theirs')}
-            onPick={pick}
             onScrollLine={(line) => syncFrom('theirs', line)}
             onScrollLeft={(left) => syncHorizontal('theirs', left)}
             getWordSpans={wordDiffEnabled ? sideWordDiffs.theirs : undefined}

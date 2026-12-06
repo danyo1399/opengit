@@ -175,17 +175,39 @@ test('merge tool undoes edits and takes lines from the side panes', async () => 
     for (let i = 0; i < 3 && (await output.inputValue()) !== resolved; i++) await page.keyboard.press('ControlOrMeta+z')
     await valueIs(output, resolved)
 
-    // The second conflict is the one being looked at; picked lines go below it, in pick order.
-    const picked = '  await writeResolved(path, merged)\n'
+    // Clicking line text in side panes does not insert into output; only explicit checkboxes add lines.
     await page.locator('[data-testid="merge-ours-pane"] [data-line="9"]').click()
-    const once = resolved.replace(SECOND_BLOCK, SECOND_BLOCK + picked)
-    await valueIs(output, once)
-    await page.locator('[data-testid="merge-theirs-pane"] [data-line="10"]').click()
-    await valueIs(output, once.replace(SECOND_BLOCK + picked, `${SECOND_BLOCK}${picked}  stats.record(path)\n`))
+    await page.locator('[data-testid="merge-ours-pane"] [data-line="10"] .og-merge-row__text').click()
+    await valueIs(output, resolved)
     await textIs(counter, '1 of 3 conflicts resolved')
+
+    const oursRow10 = page.locator('[data-testid="merge-ours-pane"] [data-line="10"]')
+    const oursCheck10 = oursRow10.getByTestId('merge-line-check')
+    await oursCheck10.click()
+    const once = resolved.replace(SECOND_BLOCK, "  log.debug('resolved', path)\n")
+    await valueIs(output, once)
+    await textIs(counter, '2 of 3 conflicts resolved')
+    await textIs(oursCheck10, '1')
+    expect(await oursCheck10.getAttribute('aria-checked')).toBe('true')
+    expect(await oursRow10.getAttribute('class')).toContain('og-merge-row--picked')
+    await textIs(page.getByTestId('merge-ours-picked-count'), '1 added')
+
+    const theirsCheck10 = page.locator('[data-testid="merge-theirs-pane"] [data-line="10"] [data-testid="merge-line-check"]')
+    await theirsCheck10.click()
+    await valueIs(output, resolved.replace(SECOND_BLOCK, "  log.debug('resolved', path)\n  stats.record(path)\n"))
+    await textIs(theirsCheck10, '2')
+    expect(await theirsCheck10.getAttribute('aria-checked')).toBe('true')
+    await textIs(page.getByTestId('merge-theirs-picked-count'), '1 added')
+    console.log(await app.screenshot('merge-gallery-picked'))
+
     await page.keyboard.press('ControlOrMeta+z')
     await valueIs(output, once)
-    console.log(await app.screenshot('merge-gallery-picked'))
+    await countIs(page.getByTestId('merge-theirs-picked-count'), 0)
+
+    await oursCheck10.click()
+    await valueIs(output, resolved)
+    await textIs(counter, '1 of 3 conflicts resolved')
+    await countIs(page.getByTestId('merge-ours-picked-count'), 0)
   })
 })
 
