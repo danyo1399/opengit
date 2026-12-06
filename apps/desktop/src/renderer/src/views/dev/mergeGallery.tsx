@@ -1,5 +1,6 @@
 /** Fixture data for the merge tool in the development gallery. */
 import { useEffect, useState } from 'react'
+import type { AiConflictProposal } from '@shared/types'
 import { setHighlightTheme } from '@renderer/components/diff/highlight'
 import { MergeTool } from '@renderer/components/merge/MergeTool'
 import type { MergeToolProps } from '@renderer/components/merge/mergeTypes'
@@ -145,8 +146,163 @@ function lopsidedFixture(): { base: string; ours: string; theirs: string; result
   }
 }
 
-type Fixture = 'text' | 'long' | 'lopsided' | 'image' | 'binary'
-const FIXTURES: Fixture[] = ['text', 'long', 'lopsided', 'image', 'binary']
+const AI_OURS = `import { renderCard } from './renderCard'
+
+export function AgentSection({
+  attentionCollapsed,
+  attentionUnpinned,
+  settledCollapsed,
+  settledUnpinned,
+  setSettledCollapsed,
+  orderedUnpinned,
+}: Props) {
+  return (
+    <section>
+      {!attentionCollapsed && attentionUnpinned.map(renderCard)}
+      {settledUnpinned.length > 0 && (
+        <>
+          <button
+            type="button"
+            className="og-agents__group-header og-agents__group-header--settled"
+            aria-expanded={!settledCollapsed}
+            data-testid="agents-settled-group"
+            onClick={() => setSettledCollapsed(!settledCollapsed)}
+          >
+            <span>Settled ({settledUnpinned.length})</span>
+          </button>
+          {!settledCollapsed && settledUnpinned.map(renderCard)}
+        </>
+      )}
+      {orderedUnpinned.map(renderCard)}
+    </section>
+  )
+}
+`
+
+const AI_THEIRS = `export function AgentSection({
+  attentionCollapsed,
+  attentionUnpinned,
+  shown,
+  store,
+  worktrees,
+  branches,
+}: Props) {
+  return (
+    <section>
+      {!attentionCollapsed && attentionUnpinned.map((checkout) => (
+        <WorktreeCard
+          key={checkout.path}
+          canFindInGraph={resolveWorktreeSha({ worktrees, branches }, checkout) !== ''}
+          onFindInGraph={() => void findWorktreeInCommitGraph(store, checkout)}
+          onOpen={() => void useApp.getState().openRepo(checkout.path)}
+          onOpenTerminal={() => openInTerminal(targetPathOf(checkout))}
+        />
+      ))}
+    </section>
+  )
+}
+`
+
+const AI_RESULT = `import { renderCard } from './renderCard'
+
+export function AgentSection({
+<<<<<<< main
+  attentionCollapsed,
+  attentionUnpinned,
+  settledCollapsed,
+  settledUnpinned,
+  setSettledCollapsed,
+  orderedUnpinned,
+=======
+  attentionCollapsed,
+  attentionUnpinned,
+  shown,
+  store,
+  worktrees,
+  branches,
+>>>>>>> feature/find-commit-graph
+}: Props) {
+  return (
+    <section>
+<<<<<<< main
+      {!attentionCollapsed && attentionUnpinned.map(renderCard)}
+      {settledUnpinned.length > 0 && (
+        <>
+          <button
+            type="button"
+            className="og-agents__group-header og-agents__group-header--settled"
+            aria-expanded={!settledCollapsed}
+            data-testid="agents-settled-group"
+            onClick={() => setSettledCollapsed(!settledCollapsed)}
+          >
+            <span>Settled ({settledUnpinned.length})</span>
+          </button>
+          {!settledCollapsed && settledUnpinned.map(renderCard)}
+        </>
+      )}
+      {orderedUnpinned.map(renderCard)}
+=======
+      {!attentionCollapsed && attentionUnpinned.map((checkout) => (
+        <WorktreeCard
+          key={checkout.path}
+          canFindInGraph={resolveWorktreeSha({ worktrees, branches }, checkout) !== ''}
+          onFindInGraph={() => void findWorktreeInCommitGraph(store, checkout)}
+          onOpen={() => void useApp.getState().openRepo(checkout.path)}
+          onOpenTerminal={() => openInTerminal(targetPathOf(checkout))}
+        />
+      ))}
+>>>>>>> feature/find-commit-graph
+    </section>
+  )
+}
+`
+
+const AI_PROPOSAL: AiConflictProposal = {
+  summary: "Kept HEAD's pinned/smart-group card rendering, since the incoming 'Find in commit graph' props belong in renderCard.",
+  resolvedText: AI_OURS,
+  hunks: [
+    {
+      index: 0,
+      confidence: 'high',
+      explanation: 'Keep the refactored smart-group props needed by renderCard and drop the obsolete inline list props.',
+      lines: [
+        '  attentionCollapsed,',
+        '  attentionUnpinned,',
+        '  settledCollapsed,',
+        '  settledUnpinned,',
+        '  setSettledCollapsed,',
+        '  orderedUnpinned,',
+      ],
+    },
+    {
+      index: 1,
+      confidence: 'medium',
+      explanation:
+        'Both sides rewrite the same card-list region: HEAD refactored the inline map into renderCard with collapsible attention/settled groups, while incoming added graph navigation props handled by renderCard.',
+      lines: [
+        '      {!attentionCollapsed && attentionUnpinned.map(renderCard)}',
+        '      {settledUnpinned.length > 0 && (',
+        '        <>',
+        '          <button',
+        '            type="button"',
+        '            className="og-agents__group-header og-agents__group-header--settled"',
+        '            aria-expanded={!settledCollapsed}',
+        '            data-testid="agents-settled-group"',
+        '            onClick={() => setSettledCollapsed(!settledCollapsed)}',
+        '          >',
+        '            <span>Settled ({settledUnpinned.length})</span>',
+        '          </button>',
+        '          {!settledCollapsed && settledUnpinned.map(renderCard)}',
+        '        </>',
+        '      )}',
+        '      {orderedUnpinned.map(renderCard)}',
+      ],
+    },
+  ],
+}
+
+type Fixture = 'text' | 'long' | 'lopsided' | 'ai' | 'image' | 'binary'
+const FIXTURES: Fixture[] = ['text', 'long', 'lopsided', 'ai', 'image', 'binary']
 
 function fixture(kind: Fixture): MergeToolProps {
   if (kind === 'image' || kind === 'binary') {
@@ -177,6 +333,16 @@ function fixture(kind: Fixture): MergeToolProps {
       onSave: async () => undefined,
     }
   }
+  if (kind === 'ai') {
+    return {
+      path: 'apps/desktop/src/renderer/src/panels/AgentSection.tsx',
+      stages: { base: null, ours: AI_OURS, theirs: AI_THEIRS, result: AI_RESULT, binary: false },
+      labels: { ours: 'main', theirs: 'feature/find-commit-graph' },
+      images: { base: null, ours: null, theirs: null, load: async () => null },
+      onCancel: () => undefined,
+      onSave: async () => undefined,
+    }
+  }
   const pad = kind === 'long' ? withHelpers : (content: string) => content
   return {
     path: PATH,
@@ -190,6 +356,12 @@ function fixture(kind: Fixture): MergeToolProps {
 
 export function MergeGallery() {
   const [kind, setKind] = useState<Fixture>('text')
+  const [aiProposal, setAiProposal] = useState<AiConflictProposal | null>(AI_PROPOSAL)
+
+  const selectFixture = (name: Fixture) => {
+    setKind(name)
+    if (name === 'ai') setAiProposal(AI_PROPOSAL)
+  }
 
   // The gallery has no settings store: follow the theme attribute by hand.
   useEffect(() => {
@@ -200,6 +372,26 @@ export function MergeGallery() {
     observer.observe(root, { attributes: true, attributeFilter: ['data-theme'] })
     return () => observer.disconnect()
   }, [])
+
+  const aiProps: Partial<MergeToolProps> =
+    kind === 'ai'
+      ? {
+          aiProposal,
+          onApplyAiHunk: (hunk) =>
+            setAiProposal((prev) => {
+              if (!prev) return null
+              const remaining = prev.hunks.filter((h) => h.index !== hunk.index)
+              return remaining.length > 0 ? { ...prev, hunks: remaining } : null
+            }),
+          onApplyAllAi: () => setAiProposal(null),
+          onDismissAi: (slot) =>
+            setAiProposal((prev) => {
+              if (!prev || slot === undefined) return null
+              const remaining = prev.hunks.filter((h) => h.index !== slot)
+              return remaining.length > 0 ? { ...prev, hunks: remaining } : null
+            }),
+        }
+      : {}
 
   return (
     <div data-testid="gallery-ready" style={{ display: 'flex', flex: 1, minHeight: 0, flexDirection: 'column' }}>
@@ -213,13 +405,13 @@ export function MergeGallery() {
             type="button"
             className={`og-btn og-btn--sm ${name === kind ? 'og-btn--primary' : 'og-btn--ghost'}`}
             style={{ height: 20, fontSize: 10 }}
-            onClick={() => setKind(name)}
+            onClick={() => selectFixture(name)}
           >
             {name}
           </button>
         ))}
       </div>
-      <MergeTool key={kind} {...fixture(kind)} />
+      <MergeTool key={kind} {...fixture(kind)} {...aiProps} />
     </div>
   )
 }

@@ -11,7 +11,7 @@ import { useUi } from '@renderer/state/uiStore'
 import { Button, IconButton } from '@renderer/ui/Button'
 import { Spinner } from '@renderer/ui/Misc'
 import { cx } from '@renderer/util/cx'
-import { AiResolutionReview } from './AiResolutionReview'
+import { AiResolutionReview, type AiReviewMode } from './AiResolutionReview'
 import { BinaryMerge } from './BinaryMerge'
 import { SidePane, type CodePaneHandle } from './CodePane'
 import { TreeConflictMerge } from './TreeConflictMerge'
@@ -82,6 +82,11 @@ export function MergeTool({
   const [showBase, setShowBase] = useState(false)
   const [forceEditor, setForceEditor] = useState(false)
   const [forgettingRerere, setForgettingRerere] = useState(false)
+  const hasAiProposal = Boolean(aiProposal && aiProposal.hunks.length > 0)
+  const [aiPanelMode, setAiPanelMode] = useState<AiReviewMode>('docked')
+  useEffect(() => {
+    if (!hasAiProposal) setAiPanelMode('docked')
+  }, [hasAiProposal])
   useEffect(() => {
     if (!hasBaseStage) setShowBase(false)
   }, [hasBaseStage])
@@ -390,6 +395,7 @@ export function MergeTool({
   }, [searchKey, findOpen, matches, cursor.offset])
 
   const openFind = useCallback(() => {
+    if (aiPanelMode === 'expanded') setAiPanelMode('docked')
     setGotoOpen(false)
     setGotoError(false)
     const selection = output.current?.getSelection()
@@ -401,7 +407,7 @@ export function MergeTool({
       findInputRef.current?.focus()
       findInputRef.current?.select()
     })
-  }, [])
+  }, [aiPanelMode])
 
   const closeFind = useCallback(() => {
     setFindOpen(false)
@@ -426,11 +432,12 @@ export function MergeTool({
   )
 
   const openGoto = useCallback(() => {
+    if (aiPanelMode === 'expanded') setAiPanelMode('docked')
     setGotoOpen(true)
     setGotoInput('')
     setGotoError(false)
     requestAnimationFrame(() => gotoInputRef.current?.focus())
-  }, [])
+  }, [aiPanelMode])
 
   const closeGoto = useCallback(() => {
     setGotoOpen(false)
@@ -520,7 +527,11 @@ export function MergeTool({
         return
       }
       if (event.key === 'Escape') {
-        if (gotoOpen) {
+        if (aiPanelMode === 'expanded') {
+          event.preventDefault()
+          event.stopPropagation()
+          setAiPanelMode('docked')
+        } else if (gotoOpen) {
           event.preventDefault()
           event.stopPropagation()
           closeGoto()
@@ -533,7 +544,7 @@ export function MergeTool({
     }
     window.addEventListener('keydown', onWindowKeyDown, true)
     return () => window.removeEventListener('keydown', onWindowKeyDown, true)
-  }, [showEditor, canSave, total, currentBlock, findOpen, gotoOpen, matches.length, openFind, closeFind, openGoto, closeGoto, stepMatch])
+  }, [showEditor, canSave, total, currentBlock, aiPanelMode, findOpen, gotoOpen, matches.length, openFind, closeFind, openGoto, closeGoto, stepMatch])
 
   const handlePaneAddToChat = useCallback(
     (selection: { pane: MergePane; startLine: number; endLine: number; selectedText: string }) => {
@@ -765,7 +776,7 @@ export function MergeTool({
           onAddToChat={onAddToChat}
         />
       ) : (
-        <div className={cx('og-merge__panes', showBase && hasBaseStage && 'og-merge__panes--with-base')}>
+        <div className={cx('og-merge__panes', showBase && hasBaseStage && 'og-merge__panes--with-base', hasAiProposal && aiPanelMode === 'docked' && 'og-merge__panes--has-ai')}>
           <SidePane
             side="ours"
             label={labels.ours}
@@ -846,6 +857,8 @@ export function MergeTool({
               <AiResolutionReview
                 proposal={aiProposal}
                 conflictsBySlot={conflictsBySlot}
+                mode={aiPanelMode}
+                onModeChange={setAiPanelMode}
                 onFocusConflict={(slot) => go({ type: 'show', slot })}
                 onApplyHunk={(hunk) => {
                   dispatch({ type: 'apply-ai-hunks', hunks: [{ slot: hunk.index, lines: hunk.lines }] })

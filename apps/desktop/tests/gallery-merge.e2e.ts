@@ -513,3 +513,78 @@ test('merge tool finds text and jumps to lines in output', async () => {
     await textIs(page.getByTestId('merge-goto-line'), 'Ln 10, Col 1')
   })
 })
+
+test('merge tool AI suggestion panel is spacious, resizable, expandable, and collapsible', async () => {
+  await openGallery(async (app, page) => {
+    await page.getByRole('button', { name: 'ai', exact: true }).click()
+    const panel = page.getByTestId('ai-review-panel')
+    await panel.waitFor()
+
+    // Ensure any stale persisted height is cleared before measuring auto-sizing.
+    const resizer = page.getByTestId('ai-review-resizer')
+    await resizer.dblclick()
+
+    const initialBox = await panel.boundingBox()
+    expect(initialBox).not.toBeNull()
+    expect(initialBox!.height).toBeGreaterThan(280)
+
+    // Diff previews inside cards should not have their own cramped vertical scroll clip.
+    const secondDiffMetrics = await page.locator('.og-merge-ai__diff-lines').nth(1).evaluate((el) => ({
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+    }))
+    expect(secondDiffMetrics.clientHeight).toBeGreaterThan(200)
+    expect(secondDiffMetrics.scrollHeight).toBeLessThanOrEqual(secondDiffMetrics.clientHeight + 1)
+
+    console.log(await app.screenshot('merge-gallery-ai'))
+
+    // Drag the bottom edge upward to shrink the panel, then double-click to reset.
+    const resizerBox = await resizer.boundingBox()
+    expect(resizerBox).not.toBeNull()
+    const startX = resizerBox!.x + resizerBox!.width / 2
+    const startY = resizerBox!.y + resizerBox!.height / 2
+    await page.mouse.move(startX, startY)
+    await page.mouse.down()
+    await page.mouse.move(startX, startY - 100, { steps: 5 })
+    await page.mouse.up()
+
+    const resizedBox = await panel.boundingBox()
+    expect(resizedBox).not.toBeNull()
+    expect(resizedBox!.height).toBeLessThan(initialBox!.height - 60)
+
+    await resizer.dblclick()
+    await waitFor(
+      async () => (await panel.boundingBox())?.height ?? 0,
+      (h) => Math.abs(h - initialBox!.height) < 4,
+      'panel height to reset after double-clicking resizer',
+    )
+
+    // Expand over the merge panes, screenshot, and restore with Escape.
+    const panesBox = await page.locator('.og-merge__panes').boundingBox()
+    expect(panesBox).not.toBeNull()
+    await page.getByTestId('ai-review-expand').click()
+    await waitFor(
+      async () => (await panel.boundingBox())?.height ?? 0,
+      (h) => Math.abs(h - panesBox!.height) <= 2,
+      'panel to expand to full panes height',
+    )
+    console.log(await app.screenshot('merge-gallery-ai-expanded'))
+
+    await page.keyboard.press('Escape')
+    await waitFor(
+      async () => (await panel.boundingBox())?.height ?? 0,
+      (h) => h < panesBox!.height - 40,
+      'panel to restore to docked height on Escape',
+    )
+
+    // Collapse to header bar and re-open.
+    await page.getByTestId('ai-review-collapse').click()
+    await countIs(page.getByTestId('ai-hunk-card'), 0)
+    const collapsedBox = await panel.boundingBox()
+    expect(collapsedBox).not.toBeNull()
+    expect(collapsedBox!.height).toBeLessThan(60)
+
+    await page.getByTestId('ai-review-collapse').click()
+    await countIs(page.getByTestId('ai-hunk-card'), 2)
+  })
+})

@@ -261,6 +261,7 @@
 /* Panes */
 
 .og-merge__panes {
+  position: relative;
   display: grid;
   flex: 1;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
@@ -270,6 +271,10 @@
 
 .og-merge__panes--with-base {
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1fr);
+}
+
+.og-merge__panes--has-ai {
+  grid-template-rows: minmax(0, 0.85fr) minmax(0, 1.65fr);
 }
 
 /* The two (or three) sides next to each other, with the output under all. */
@@ -1043,16 +1048,82 @@
 /* AI resolution review */
 
 .og-merge-ai {
+  position: relative;
+  z-index: 4;
   display: flex;
   flex: none;
   flex-direction: column;
-  max-height: 220px;
+  min-height: 0;
+  max-height: 75%;
   border-bottom: 1px solid var(--border);
   background: var(--bg-panel);
 }
 
+.og-merge-ai--sized {
+  height: var(--og-merge-ai-height);
+  max-height: calc(100% - 72px);
+}
+
+.og-merge-ai--collapsed {
+  height: auto;
+  max-height: none;
+}
+
+.og-merge-ai--collapsed .og-merge-ai__header {
+  border-bottom: 0;
+}
+
+.og-merge-ai--expanded {
+  position: absolute;
+  inset: 0;
+  z-index: 10;
+  height: auto;
+  max-height: none;
+  border-bottom: 0;
+}
+
+.og-merge-ai--expanded .og-merge-ai__summary {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+}
+
+.og-merge-ai--dragging {
+  user-select: none;
+  cursor: row-resize;
+}
+
+.og-merge-ai__resizer {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -4px;
+  z-index: 5;
+  height: 8px;
+  cursor: row-resize;
+  outline: none;
+}
+
+.og-merge-ai__resizer::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 3px;
+  height: 2px;
+  background: transparent;
+  transition: background-color 120ms ease;
+}
+
+.og-merge-ai__resizer:hover::after,
+.og-merge-ai__resizer:focus-visible::after,
+.og-merge-ai--dragging .og-merge-ai__resizer::after {
+  background: var(--accent);
+}
+
 .og-merge-ai__header {
   display: flex;
+  flex: none;
   align-items: center;
   gap: 8px;
   padding: 6px 10px;
@@ -1089,14 +1160,17 @@
 
 .og-merge-ai__list {
   display: flex;
+  flex: 1;
   flex-direction: column;
   gap: 8px;
+  min-height: 0;
   padding: 8px 10px;
   overflow: auto;
 }
 
 .og-merge-ai__card {
   display: flex;
+  flex: none;
   flex-direction: column;
   gap: 6px;
   padding: 8px 10px;
@@ -1199,11 +1273,15 @@
 }
 
 .og-merge-ai__diff-lines {
-  max-height: 140px;
-  overflow: auto;
+  overflow-x: auto;
   font-family: var(--font-mono);
   font-size: var(--font-size-mono);
-  line-height: 18px;
+  line-height: var(--merge-line-height);
+}
+
+.og-merge-ai__diff-body {
+  width: max-content;
+  min-width: 100%;
 }
 
 .og-merge-ai__diff-row {
