@@ -45,6 +45,7 @@ import {
   placeRows,
   scrollTopForChange,
   segments,
+  spacerHeights,
   stepChangeIndex,
   visibleRange,
   wordMarks,
@@ -773,6 +774,7 @@ interface MarkersProps {
   markers: readonly ChangeMarker[]
   changes: readonly ChangeBlock[]
   totalHeight: number
+  viewportHeight: number
   activeBlock: ChangeBlock | null
   onSelectChange: (index: number) => void
   onScrollTo: (docY: number) => void
@@ -782,6 +784,7 @@ const DiffMarkers = memo(function DiffMarkers({
   markers,
   changes,
   totalHeight,
+  viewportHeight,
   activeBlock,
   onSelectChange,
   onScrollTo,
@@ -799,11 +802,14 @@ const DiffMarkers = memo(function DiffMarkers({
     return () => observer.disconnect()
   }, [])
 
+  // When `.og-diff` has a horizontal scrollbar, its vertical track is shorter than the full rail by the scrollbar height.
+  const effectiveTrackHeight = viewportHeight > 0 ? Math.min(trackHeight, viewportHeight) : trackHeight
+
   const rendered = useMemo(
-    () => coalesceMarkers(markers, totalHeight, trackHeight),
-    [markers, totalHeight, trackHeight],
+    () => coalesceMarkers(markers, totalHeight, effectiveTrackHeight),
+    [markers, totalHeight, effectiveTrackHeight],
   )
-  const activeBand = activeBlock ? markerBand(activeBlock.top, activeBlock.bottom, totalHeight, trackHeight) : null
+  const activeBand = activeBlock ? markerBand(activeBlock.top, activeBlock.bottom, totalHeight, effectiveTrackHeight) : null
 
   const onMouseDown = useCallback(
     (event: ReactMouseEvent<HTMLDivElement>) => {
@@ -812,22 +818,24 @@ const DiffMarkers = memo(function DiffMarkers({
       if (!rail) return
       event.preventDefault()
       const rect = rail.getBoundingClientRect()
-      if (rect.height <= 0) return
+      const usableHeight = viewportHeight > 0 ? Math.min(rect.height, viewportHeight) : rect.height
+      if (usableHeight <= 0) return
       const startClientY = event.clientY
-      const startY = Math.max(0, Math.min(rect.height, startClientY - rect.top))
-      const scaleHeight = Math.max(totalHeight, rect.height)
-      const hit = nearestChangeAt(changes, startY, totalHeight, rect.height)
+      const startY = Math.max(0, Math.min(usableHeight, startClientY - rect.top))
+      const scaleHeight = Math.max(totalHeight, usableHeight)
+      const hit = nearestChangeAt(changes, startY, totalHeight, usableHeight)
       if (hit >= 0) onSelectChange(hit)
-      else onScrollTo((startY / rect.height) * scaleHeight)
+      else onScrollTo((startY / usableHeight) * scaleHeight)
 
       let dragging = false
       const move = (moveEvent: MouseEvent) => {
         if (!dragging && Math.abs(moveEvent.clientY - startClientY) <= 3) return
         dragging = true
         const currentRect = rail.getBoundingClientRect()
-        if (currentRect.height <= 0) return
-        const y = Math.max(0, Math.min(currentRect.height, moveEvent.clientY - currentRect.top))
-        onScrollTo((y / currentRect.height) * Math.max(totalHeight, currentRect.height))
+        const usable = viewportHeight > 0 ? Math.min(currentRect.height, viewportHeight) : currentRect.height
+        if (usable <= 0) return
+        const y = Math.max(0, Math.min(usable, moveEvent.clientY - currentRect.top))
+        onScrollTo((y / usable) * Math.max(totalHeight, usable))
       }
       const up = () => {
         window.removeEventListener('mousemove', move)
@@ -836,7 +844,7 @@ const DiffMarkers = memo(function DiffMarkers({
       window.addEventListener('mousemove', move)
       window.addEventListener('mouseup', up)
     },
-    [changes, totalHeight, onSelectChange, onScrollTo],
+    [changes, totalHeight, viewportHeight, onSelectChange, onScrollTo],
   )
 
   return (
@@ -906,6 +914,11 @@ export function DiffView({
   const [activeChange, setActiveChange] = useState<number | null>(null)
   const [hovered, setHovered] = useState<HoveredLine | null>(null)
   const [contextTarget, setContextTarget] = useState<HoveredLine | null>(null)
+  const [scrollMetrics, setScrollMetrics] = useState<{ model: DiffModel; scrollHeight: number; viewportHeight: number }>({
+    model,
+    scrollHeight: 0,
+    viewportHeight: 0,
+  })
   const [, setHighlightTick] = useState(0)
   const rootRef = useRef<HTMLDivElement>(null)
   const contentRef = useRef<HTMLDivElement>(null)
@@ -963,6 +976,21 @@ export function DiffView({
         const next = visibleRange(model, element.scrollTop, element.clientHeight)
         return previous.first === next.first && previous.last === next.last ? previous : next
       })
+    },
+    [model],
+  )
+
+  const syncMetrics = useCallback(
+    (element: HTMLElement) => {
+      const scrollHeight = element.scrollHeight
+      const viewportHeight = element.clientHeight
+      setScrollMetrics((previous) =>
+        previous.model === model &&
+        previous.scrollHeight === scrollHeight &&
+        previous.viewportHeight === viewportHeight
+          ? previous
+          : { model, scrollHeight, viewportHeight },
+      )
     },
     [model],
   )
@@ -1031,13 +1059,15 @@ export function DiffView({
     }
     const sync = () => {
       measure(element)
+      syncMetrics(element)
       setWidth(element.clientWidth)
     }
     sync()
     const observer = new ResizeObserver(sync)
     observer.observe(element)
+    if (contentRef.current) observer.observe(contentRef.current)
     return () => observer.disconnect()
-  }, [file.path, measure])
+  }, [file.path, sides, file.truncated, wrap, measure, syncMetrics])
 
   // Wrapped rows are as tall as the lines they wrap into, which depends on the width of a character.
   useLayoutEffect(() => {
@@ -1407,8 +1437,11 @@ export function DiffView({
   const { tops, height } = model
   const activeBlock = activeChange !== null ? (changes[activeChange] ?? null) : null
   const last = tops.length - 1
-  const first = Math.min(range.first, last)
+  const first = Math.max(0, Math.min(range.first, last))
   const end = Math.min(range.last, last)
+  const spacers = spacerHeights(model, range)
+  const markerTotalHeight =
+    scrollMetrics.model === model && scrollMetrics.scrollHeight > 0 ? Math.max(height, scrollMetrics.scrollHeight) : height
   const items: ReactNode[] = []
   for (const hunk of model.hunks) {
     if (hunk.item > end || hunk.rowsAt + hunk.rows.length <= first) continue
@@ -1505,9 +1538,9 @@ export function DiffView({
           }
         >
           {/* Spacers above and below take the room of the rows that are not rendered. */}
-          <div className="og-diff__spacer" style={{ height: first <= end ? tops[first] : 0 }} />
+          <div className="og-diff__spacer" style={{ height: spacers.top }} />
           {items}
-          <div className="og-diff__spacer" style={{ height: height - (first <= end && end + 1 < tops.length ? tops[end + 1] : 0) }} />
+          <div className="og-diff__spacer" style={{ height: spacers.bottom }} />
         </div>
         {sides && (
           // A scrollbar under each side, as wide as that side's longest line.
@@ -1531,7 +1564,8 @@ export function DiffView({
       <DiffMarkers
         markers={markers}
         changes={changes}
-        totalHeight={height}
+        totalHeight={markerTotalHeight}
+        viewportHeight={scrollMetrics.viewportHeight}
         activeBlock={activeBlock}
         onSelectChange={jumpToChange}
         onScrollTo={scrollToPosition}

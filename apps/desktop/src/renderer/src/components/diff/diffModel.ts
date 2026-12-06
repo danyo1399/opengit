@@ -313,6 +313,20 @@ export function visibleRange(model: DiffModel, scrollTop: number, viewportHeight
   return { first: Math.max(0, upperBound(tops, top + 1) - 1), last: Math.min(tops.length - 1, upperBound(tops, bottom) - 1) }
 }
 
+/** Top and bottom spacer heights keeping `.og-diff__content` equal to `model.height` for a rendered window. */
+export function spacerHeights(model: DiffModel, range: ItemRange): { top: number; bottom: number } {
+  const { tops, height } = model
+  if (tops.length === 0) return { top: 0, bottom: 0 }
+  const last = tops.length - 1
+  const first = Math.max(0, Math.min(range.first, last))
+  const end = Math.min(range.last, last)
+  if (first > end) return { top: 0, bottom: height }
+  return {
+    top: tops[first],
+    bottom: end + 1 < tops.length ? height - tops[end + 1] : 0,
+  }
+}
+
 /** Number of items whose top lies above `value`. */
 function upperBound(tops: Uint32Array, value: number): number {
   let low = 0

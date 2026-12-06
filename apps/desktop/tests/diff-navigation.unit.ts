@@ -7,7 +7,9 @@ import {
   coalesceMarkers,
   MIN_MARKER_HEIGHT,
   nearestChangeAt,
+  NO_RANGE,
   scrollTopForChange,
+  spacerHeights,
   stepChangeIndex,
 } from '../src/renderer/src/components/diff/diffModel'
 
@@ -193,5 +195,21 @@ describe('diff change blocks and overview markers', () => {
     expect(nearestChangeAt(blocks, 45, 2000, 400)).toBe(0)
     expect(nearestChangeAt(blocks, 356, 2000, 400)).toBe(1)
     expect(nearestChangeAt(blocks, 200, 2000, 400)).toBe(-1)
+  })
+
+  it('keeps spacer heights consistent with model.height across all window positions', () => {
+    const model = buildModel(sample, 'split')
+    const last = model.tops.length - 1
+
+    expect(spacerHeights({ hunks: [], tops: new Uint32Array(0), height: 0, columns: { digits: 1, old: 0, new: 0 } }, NO_RANGE)).toEqual({
+      top: 0,
+      bottom: 0,
+    })
+    expect(spacerHeights(model, NO_RANGE)).toEqual({ top: 0, bottom: model.height })
+    expect(spacerHeights(model, { first: 0, last: 3 })).toEqual({ top: 0, bottom: model.height - model.tops[4] })
+    expect(spacerHeights(model, { first: 2, last: 5 })).toEqual({ top: model.tops[2], bottom: model.height - model.tops[6] })
+    expect(spacerHeights(model, { first: 4, last })).toEqual({ top: model.tops[4], bottom: 0 })
+    expect(spacerHeights(model, { first: 0, last })).toEqual({ top: 0, bottom: 0 })
+    expect(spacerHeights(model, { first: 500, last: 600 })).toEqual({ top: model.tops[last], bottom: 0 })
   })
 })

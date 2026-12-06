@@ -285,11 +285,36 @@ test('diff view gallery', async () => {
       element.scrollLeft = 0
     })
 
-    // Scrolling to the end renders the last lines, with the note about the missing newline.
+    // Scrolling to the end renders the last lines, with the note about the missing newline,
+    // without expanding scrollHeight or leaving a gap below the last line.
+    const scrollHeightAtTop = await split.evaluate((element) => element.scrollHeight)
     await split.evaluate((element) => {
       element.scrollTop = element.scrollHeight
     })
     await split.locator('.og-diff__eof').waitFor()
+    await page.waitForTimeout(100)
+    const scrollHeightAtBottom = await split.evaluate((element) => element.scrollHeight)
+    expect(Math.abs(scrollHeightAtBottom - scrollHeightAtTop)).toBeLessThanOrEqual(2)
+    const bottomLayout = await split.evaluate((element) => {
+      const codes = element.querySelectorAll('.og-diff__code')
+      const lastCode = codes[codes.length - 1]
+      const viewRect = element.getBoundingClientRect()
+      const lastRect = lastCode?.getBoundingClientRect()
+      return {
+        viewBottom: viewRect.bottom,
+        lastBottom: lastRect ? lastRect.bottom : 0,
+      }
+    })
+    expect(bottomLayout.viewBottom - bottomLayout.lastBottom).toBeLessThanOrEqual(60)
+    const markerAlignment = await page
+      .getByTestId('diff-markers')
+      .first()
+      .evaluate((rail) => {
+        const markers = [...rail.querySelectorAll<HTMLElement>('.og-diff__marker')]
+        const maxBottom = markers.reduce((max, el) => Math.max(max, el.offsetTop + el.offsetHeight), 0)
+        return { railHeight: rail.clientHeight, maxBottom }
+      })
+    expect(markerAlignment.maxBottom).toBeGreaterThan(markerAlignment.railHeight * 0.85)
     expect(await split.locator('.og-diff__eof').allInnerTexts()).toEqual(['No newline at end of file'])
     expect(await split.locator('[data-line-type="insert"]').last().innerText()).toMatch(/^\}[\s\S]*No newline at end of file$/)
     console.log(await app.screenshot('diff-gallery-end'))
