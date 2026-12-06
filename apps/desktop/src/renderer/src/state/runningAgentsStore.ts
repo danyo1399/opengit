@@ -1,0 +1,316 @@
+/**
+ * Global tracking of actively running coding agents (terminal sessions and
+ * built-in Agent Chat runs) across all repositories, worktrees, and workspaces.
+ */
+import { useCallback, useMemo, useRef, useSyncExternalStore } from 'react'
+import { create } from 'zustand'
+import type { StoreApi } from 'zustand'
+import type { AgentChatEvent, AgentSessionSummary } from '@shared/agentChat'
+import {
+  chatRunningDetailFromEvent,
+  isTerminalAgentRunning,
+  sortRunningAgents,
+  terminalAgentRunningDetail,
+  terminalAgentRunningState,
+  type RunningAgentItem,
+} from '@shared/runningAgents'
+import type { RepoInfo, Workspace } from '@shared/types'
+import { focusAgentTerminal } from '@renderer/state/actions/terminal'
+import { useApp } from '@renderer/state/appStore'
+import { repoContextLabel } from '@renderer/state/notificationsStore'
+import type { RepoState, TerminalTab } from '@renderer/state/repoStore'
+import { toast } from '@renderer/state/uiStore'
+import { samePath } from '@renderer/util/paths'
+
+export interface RunningChatEntry {
+  id: string
+  cwd: string
+  title: string
+  modelName?: string
+  waitingApproval: boolean
+  detail: string
+  updatedAt: number
+}
+
+export interface RunningChatsState {
+  sessions: Record<string, RunningChatEntry>
+  hydrate: (summaries: readonly AgentSessionSummary[]) => void
+  observeEvent: (cwd: string, sessionId: string, event: AgentChatEvent) => void
+  syncSessions: (cwd: string, summaries: readonly AgentSessionSummary[]) => void
+  clear: () => void
+}
+
+function sameChatEntry(a: RunningChatEntry | undefined, b: RunningChatEntry): boolean {
+  if (!a) return false
+  return (
+    a.id === b.id &&
+    a.cwd === b.cwd &&
+    a.title === b.title &&
+    a.modelName === b.modelName &&
+    a.waitingApproval === b.waitingApproval &&
+    a.detail === b.detail &&
+    a.updatedAt === b.updatedAt
+  )
+}
+
+export const useRunningChats = create<RunningChatsState>()((set, get) => ({
+  sessions: {},
+
+  hydrate: (summaries) => {
+    const busy = summaries.filter((item) => item.busy)
+    if (busy.length === 0) return
+    set((state) => {
+      const next = { ...state.sessions }
+      let changed = false
+      for (const summary of busy) {
+        const existing = next[summary.id]
+        const entry: RunningChatEntry = {
+          id: summary.id,
+          cwd: summary.cwd,
+          title: summary.title || existing?.title || 'Agent chat',
+          ...(summary.model?.name ? { modelName: summary.model.name } : existing?.modelName ? { modelName: existing.modelName } : {}),
+          waitingApproval: summary.waitingApproval,
+          detail: existing?.detail || (summary.waitingApproval ? 'Waiting for approval' : 'Working…'),
+          updatedAt: summary.updatedAt,
+        }
+        if (!sameChatEntry(existing, entry)) {
+          next[summary.id] = entry
+          changed = true
+        }
+      }
+      return changed ? { sessions: next } : state
+    })
+  },
+
+  observeEvent: (cwd, sessionId, event) => {
+    const sessions = get().sessions
+    if (event.type === 'settled') {
+      if (!(sessionId in sessions)) return
+      const next = { ...sessions }
+      delete next[sessionId]
+      set({ sessions: next })
+      return
+    }
+
+    const parsed = chatRunningDetailFromEvent(event)
+    if (!parsed) return
+
+    const existing = sessions[sessionId]
+    if (event.type === 'user') {
+      const nextEntry: RunningChatEntry = {
+        id: sessionId,
+        cwd,
+        title: existing?.title || 'Agent chat',
+        ...(existing?.modelName ? { modelName: existing.modelName } : {}),
+        waitingApproval: false,
+        detail: parsed.detail ?? 'Starting…',
+        updatedAt: event.at ?? Date.now(),
+      }
+      if (sameChatEntry(existing, nextEntry)) return
+      set({ sessions: { ...sessions, [sessionId]: nextEntry } })
+      return
+    }
+
+    if (!existing) return
+    const nextDetail = parsed.detail ?? existing.detail
+    const nextWaiting = parsed.waitingApproval ?? existing.waitingApproval
+    // Token deltas keep detail as "Responding…" / "Thinking…": skip store writes when nothing visible changed.
+    if (nextDetail === existing.detail && nextWaiting === existing.waitingApproval) return
+    set({
+      sessions: {
+        ...sessions,
+        [sessionId]: {
+          ...existing,
+          detail: nextDetail,
+          waitingApproval: nextWaiting,
+          updatedAt: event.at ?? existing.updatedAt,
+        },
+      },
+    })
+  },
+
+  syncSessions: (cwd, summaries) => {
+    const current = get().sessions
+    const next: Record<string, RunningChatEntry> = { ...current }
+    const busyIds = new Set<string>()
+    let changed = false
+
+    for (const summary of summaries) {
+      if (!summary.busy) continue
+      busyIds.add(summary.id)
+      const existing = next[summary.id]
+      const entry: RunningChatEntry = {
+        id: summary.id,
+        cwd: summary.cwd,
+        title: summary.title || existing?.title || 'Agent chat',
+        ...(summary.model?.name ? { modelName: summary.model.name } : {}),
+        waitingApproval: summary.waitingApproval,
+        detail: existing?.detail || (summary.waitingApproval ? 'Waiting for approval' : 'Working…'),
+        updatedAt: summary.updatedAt,
+      }
+      if (!sameChatEntry(existing, entry)) {
+        next[summary.id] = entry
+        changed = true
+      }
+    }
+
+    for (const [id, entry] of Object.entries(next)) {
+      if (samePath(entry.cwd, cwd) && !busyIds.has(id)) {
+        delete next[id]
+        changed = true
+      }
+    }
+
+    if (changed) set({ sessions: next })
+  },
+
+  clear: () => set({ sessions: {} }),
+}))
+
+interface TerminalSnapshotEntry {
+  tab: TerminalTab
+  repoPath: string
+  info: RepoInfo | null
+}
+
+function findWorkspaceName(workspaces: readonly Workspace[], candidates: readonly (string | undefined)[]): string | undefined {
+  const paths = candidates.filter((value): value is string => Boolean(value))
+  if (paths.length === 0) return undefined
+  return workspaces.find((ws) => ws.repoPaths.some((repoPath) => paths.some((candidate) => samePath(repoPath, candidate))))?.name
+}
+
+function findStoreForPath(
+  repoStores: Record<string, StoreApi<RepoState>>,
+  targetPath: string,
+): { repoPath: string; info: RepoInfo | null } | undefined {
+  for (const [storePath, store] of Object.entries(repoStores)) {
+    const state = store.getState()
+    if (samePath(storePath, targetPath) || state.worktrees.some((wt) => samePath(wt.path, targetPath))) {
+      return { repoPath: storePath, info: state.info }
+    }
+  }
+  return undefined
+}
+
+/**
+ * All currently running coding agents across every open repository tab and
+ * every active built-in Agent Chat session, sorted with active items first.
+ */
+export function useRunningAgents(): RunningAgentItem[] {
+  const repoStores = useApp((state) => state.repoStores)
+  const workspaces = useApp((state) => state.workspaces)
+  const chatSessions = useRunningChats((state) => state.sessions)
+
+  const last = useRef<TerminalSnapshotEntry[]>([])
+  const subscribe = useCallback(
+    (onChange: () => void) => {
+      const stop = Object.values(repoStores).map((store) => store.subscribe(onChange))
+      return () => stop.forEach((off) => off())
+    },
+    [repoStores],
+  )
+  const snapshot = useCallback((): TerminalSnapshotEntry[] => {
+    const next: TerminalSnapshotEntry[] = []
+    for (const [repoPath, store] of Object.entries(repoStores)) {
+      const state = store.getState()
+      for (const tab of state.terminals) {
+        if (!isTerminalAgentRunning(tab)) continue
+        next.push({ tab, repoPath, info: state.info })
+      }
+    }
+    const previous = last.current
+    if (
+      previous.length === next.length &&
+      next.every((entry, index) => {
+        const prev = previous[index]
+        return prev.tab === entry.tab && prev.repoPath === entry.repoPath && prev.info === entry.info
+      })
+    ) {
+      return previous
+    }
+    last.current = next
+    return next
+  }, [repoStores])
+
+  const runningTerminals = useSyncExternalStore(subscribe, snapshot, snapshot)
+
+  return useMemo(() => {
+    const items: RunningAgentItem[] = []
+    const seenTerminalIds = new Set<string>()
+
+    for (const { tab, repoPath, info } of runningTerminals) {
+      if (seenTerminalIds.has(tab.id) || !tab.agent) continue
+      seenTerminalIds.add(tab.id)
+      const cwd = tab.cwd ?? repoPath
+      const canonicalRepoPath = info?.mainWorktreePath ?? repoPath
+      const agentName = tab.agent.name || 'Agent'
+      const sessionName = tab.agent.sessionName
+      items.push({
+        id: `terminal:${tab.id}`,
+        source: { kind: 'agent-terminal', repoPath, terminalId: tab.id, cwd, agentName },
+        title: sessionName ? `${agentName} · ${sessionName}` : agentName,
+        agentName,
+        ...(sessionName ? { sessionName } : {}),
+        state: terminalAgentRunningState(tab.agent.status),
+        detail: terminalAgentRunningDetail(tab.agent.status, tab.agent.task),
+        cwd,
+        repoPath: canonicalRepoPath,
+        context: repoContextLabel(repoPath, cwd),
+        workspaceName: findWorkspaceName(workspaces, [info?.mainWorktreePath, repoPath, cwd]),
+        updatedAt: tab.agent.status?.at ?? tab.agent.savedAt ?? 0,
+      })
+    }
+
+    for (const entry of Object.values(chatSessions)) {
+      const matched = findStoreForPath(repoStores, entry.cwd)
+      const canonicalRepoPath = matched?.info?.mainWorktreePath ?? matched?.repoPath ?? entry.cwd
+      const title = entry.title && entry.title !== 'New session' ? entry.title : 'Agent chat'
+      items.push({
+        id: `chat:${entry.id}`,
+        source: { kind: 'agent-chat', repoPath: entry.cwd, sessionId: entry.id },
+        title,
+        agentName: entry.modelName ? `Agent Chat · ${entry.modelName}` : 'Agent Chat',
+        state: entry.waitingApproval ? 'waiting' : 'working',
+        detail: entry.detail,
+        cwd: entry.cwd,
+        repoPath: canonicalRepoPath,
+        context: repoContextLabel(matched?.repoPath ?? entry.cwd, entry.cwd),
+        workspaceName: findWorkspaceName(workspaces, [matched?.info?.mainWorktreePath, matched?.repoPath, entry.cwd]),
+        updatedAt: entry.updatedAt,
+      })
+    }
+
+    return sortRunningAgents(items)
+  }, [runningTerminals, chatSessions, workspaces, repoStores])
+}
+
+/** Open the repository tab and terminal/chat panel for a running agent item. */
+export async function navigateToRunningAgent(item: RunningAgentItem): Promise<void> {
+  const app = useApp.getState()
+  if (item.source.kind === 'agent-terminal') {
+    const shown = await focusAgentTerminal(item.source.terminalId, { preferredCwd: item.source.cwd })
+    if (!shown) {
+      const fallbackPath = item.source.cwd ?? item.source.repoPath
+      const existing = app.tabs.find((tab) => tab.kind === 'repo' && samePath(tab.repoPath, fallbackPath))
+      if (existing && existing.kind === 'repo') app.activateTab(existing.id)
+      else await app.openRepo(fallbackPath)
+      toast('info', 'Agent terminal was closed')
+    }
+    return
+  }
+
+  let targetRepoPath = item.source.repoPath
+  const existing = app.tabs.find((tab) => tab.kind === 'repo' && samePath(tab.repoPath, targetRepoPath))
+  if (existing && existing.kind === 'repo') {
+    targetRepoPath = existing.repoPath
+    app.activateTab(existing.id)
+  } else {
+    const opened = await app.openRepo(targetRepoPath)
+    if (!opened) return
+    if (opened.kind === 'repo') targetRepoPath = opened.repoPath
+  }
+
+  const store = Object.entries(useApp.getState().repoStores).find(([storePath]) => samePath(storePath, targetRepoPath))?.[1]
+  if (!store) return
+  store.getState().openChatSession(item.source.sessionId)
+}

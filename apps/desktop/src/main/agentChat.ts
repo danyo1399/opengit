@@ -654,6 +654,32 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
       }
     },
 
+    listRunning: async () => {
+      await ensureLoaded()
+      const running: AgentSessionSummary[] = []
+      for (const live of resolvedLive.values()) {
+        if (live.disposed || !live.transcript.busy) continue
+        running.push(
+          summaryOfRecord(
+            records.get(live.id) ?? {
+              id: live.id,
+              cwd: live.cwd,
+              title: live.title,
+              titleManual: live.titleManual,
+              createdAt: live.createdAt,
+              updatedAt: live.updatedAt,
+              archived: live.archived,
+              unread: live.unread,
+              model: live.handle.model,
+              messageCount: countUserMessages(live.transcript),
+            },
+          ),
+        )
+      }
+      running.sort((a, b) => b.updatedAt - a.updatedAt || b.createdAt - a.createdAt)
+      return running
+    },
+
     open: async (cwd, sessionId) => {
       const session = await resolveSession(cwd, sessionId, true)
       return info(session!)

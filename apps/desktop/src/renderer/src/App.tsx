@@ -4,6 +4,7 @@ import type { MenuAction } from '@shared/types'
 import { useAppEvent } from '@renderer/api/client'
 import { bootstrapApp, useApp, type AppState } from '@renderer/state/appStore'
 import { navigateToNotificationById, notifyAgentChatEvent } from '@renderer/state/notificationsStore'
+import { useRunningChats } from '@renderer/state/runningAgentsStore'
 import { commitStaged, createBranch, followLink, newFile, openInDiffTool, stageAll, stagePaths, unstageAll, unstagePaths } from '@renderer/state/actions'
 import { fetch } from '@renderer/state/actions/remote'
 import { startAgentSession } from '@renderer/state/actions/agents'
@@ -364,7 +365,11 @@ function App() {
   useAppEvent('agent:status', ({ id, status, agent, sessionId, prompt }) => {
     for (const store of terminalsOf(id)) agentStatusHeard(store, id, status, agent, sessionId, prompt)
   })
-  useAppEvent('chat:event', ({ cwd, sessionId, event }) => notifyAgentChatEvent(cwd, sessionId, event))
+  useAppEvent('chat:event', ({ cwd, sessionId, event }) => {
+    notifyAgentChatEvent(cwd, sessionId, event)
+    useRunningChats.getState().observeEvent(cwd, sessionId, event)
+  })
+  useAppEvent('chat:sessions', ({ cwd, sessions }) => useRunningChats.getState().syncSessions(cwd, sessions))
   useAppEvent('notification:clicked', ({ id }) => void navigateToNotificationById(id))
   useAppEvent('github:hosts', ({ hosts }) => useApp.getState().noteGitHubHosts(hosts.map((item) => item.host)))
   useAppEvent('settings:changed', (settings) => useApp.getState().receiveSettings(settings))

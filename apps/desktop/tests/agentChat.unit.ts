@@ -949,6 +949,76 @@ describe('createAgentChatApi multi-session manager and persistence', () => {
       await chat2.flush()
     }
   })
+
+  it('listRunning reports busy sessions across repositories with waitingApproval status and clears when settled or deleted', async () => {
+    const storageDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-chat-running-'))
+    let chat: ReturnType<typeof createAgentChatApi> | null = null
+    cleanups.push(async () => {
+      chat?.shutdown()
+      if (chat) await chat.flush()
+      await fs.rm(storageDir, { recursive: true, force: true })
+    })
+
+    let releaseFirst!: () => void
+    const firstHold = new Promise<void>((resolve) => {
+      releaseFirst = resolve
+    })
+    let releaseSecond!: () => void
+    const secondHold = new Promise<void>((resolve) => {
+      releaseSecond = resolve
+    })
+
+    const { backend } = createMockBackend({
+      onPrompt: async (_id, message, emit, beforeToolCall) => {
+        if (message.includes('repo-a')) {
+          emit({ type: 'tool_start', id: 'tc-a', name: 'write', summary: 'a.txt' })
+          await beforeToolCall?.({ toolCallId: 'tc-a', toolName: 'write', input: { path: 'a.txt' } })
+          emit({ type: 'tool_end', id: 'tc-a', isError: false, output: 'done' })
+          await firstHold
+        } else {
+          emit({ type: 'text', delta: 'Working in repo-b' })
+          await secondHold
+        }
+        emit({ type: 'message_end' })
+        emit({ type: 'settled', aborted: false })
+      },
+    })
+
+    chat = createAgentChatApi({ backend, initialAccess: 'ask', storageDir: () => storageDir, emitEvent: () => undefined })
+    expect(await chat.api.listRunning()).toEqual([])
+
+    const cwdA = '/tmp/repo-running-a'
+    const cwdB = '/tmp/repo-running-b'
+    const sessionA = await chat.api.create(cwdA)
+    const sessionB = await chat.api.create(cwdB)
+
+    await chat.api.prompt(cwdA, 'run in repo-a', [], sessionA.id)
+    await chat.api.prompt(cwdB, 'run in repo-b', [], sessionB.id)
+
+    const running = await viWaitFor(async () => {
+      const list = await chat!.api.listRunning()
+      return list.length === 2 && list.some((s) => s.id === sessionA.id && s.waitingApproval) ? list : undefined
+    })
+    expect(running.find((s) => s.id === sessionA.id)).toMatchObject({ cwd: cwdA, busy: true, waitingApproval: true })
+    expect(running.find((s) => s.id === sessionB.id)).toMatchObject({ cwd: cwdB, busy: true, waitingApproval: false })
+
+    // Allow approval on sessionA, then finish sessionB; only sessionA remains running.
+    const openA = await chat.api.open(cwdA, sessionA.id)
+    const pendingApproval = openA.transcript.items.find((item) => item.kind === 'tool' && item.approval?.answer === 'pending')
+    if (pendingApproval && pendingApproval.kind === 'tool' && pendingApproval.approval) {
+      await chat.api.answer(pendingApproval.approval.requestId, 'once')
+    }
+    releaseSecond()
+    await viWaitFor(async () => {
+      const list = await chat!.api.listRunning()
+      return list.length === 1 && list[0].id === sessionA.id && !list[0].waitingApproval ? list : undefined
+    })
+
+    // Deleting sessionA clears the remaining running entry; releasing firstHold is safe.
+    await chat.api.delete(cwdA, sessionA.id)
+    releaseFirst()
+    expect(await chat.api.listRunning()).toEqual([])
+  })
 })
 
 async function viWaitFor<T>(check: () => Promise<T | undefined> | T | undefined, timeoutMs = 3_000): Promise<T> {
