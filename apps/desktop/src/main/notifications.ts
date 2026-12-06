@@ -1,6 +1,7 @@
 import { app, BrowserWindow, Notification } from 'electron'
 import { promises as fs } from 'node:fs'
 import type { SystemNotificationInput } from '../shared/notifications'
+import { recordActivityError } from './activity'
 import { logger } from './log'
 import { broadcast } from './rpc'
 
@@ -53,6 +54,7 @@ export async function showSystemNotification(input: SystemNotificationInput): Pr
         ? 'macOS notifications require a signed app bundle and notification permission in System Settings -> Notifications.'
         : undefined
     log.warn('system notification failed', { id: input.id, error, ...(hint ? { hint } : {}) })
+    recordActivityError({ label: 'System notification', detail: input.title, error: hint ? `${error}\n${hint}` : error })
   })
   notification.on('click', () => {
     release()

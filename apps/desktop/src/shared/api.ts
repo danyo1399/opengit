@@ -132,6 +132,8 @@ export interface AppApi {
   findReposByUrl(url: string): Promise<string[]>
   /** The activity log so far: the application's own entries, or one repository's. The oldest first. */
   activityLog(scope: ActivityScope, repoPath?: string): Promise<ActivityEntry[]>
+  /** Repository paths that currently have recorded entries in the activity log. */
+  activityRepositories(): Promise<string[]>
   clearActivity(scope: ActivityScope, repoPath?: string): Promise<void>
   /** An image file as a data URL, to show next to text. Null when it is missing, is not an image, or is too large. */
   readImage(path: string): Promise<string | null>
@@ -300,7 +302,7 @@ export interface GitApi {
   skipCommit(repoPath: string): Promise<void>
 
   /** Options are the engine's, without `onProgress`: a callback cannot cross IPC. Progress comes as events. */
-  fetch(repoPath: string, options?: Omit<FetchOptions, 'onProgress'>): Promise<void>
+  fetch(repoPath: string, options?: Omit<FetchOptions, 'onProgress'> & { automatic?: boolean }): Promise<void>
   pull(repoPath: string, options?: Omit<PullOptions, 'onProgress'>): Promise<OperationOutcome>
   push(repoPath: string, options?: Omit<PushOptions, 'onProgress'>): Promise<void>
   addRemote(repoPath: string, name: string, url: string): Promise<void>

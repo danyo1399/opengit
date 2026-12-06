@@ -19,6 +19,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { onGitCommand, type GitCommandRecord } from '@opengit/core/git'
 import { formatLine, levelRank, parseLogLevel, RollingLog, type LogLevel } from './logFile'
+import { recordActivityError } from './activity'
 import { appVersion } from './version'
 
 export type { LogLevel }
@@ -133,11 +134,20 @@ function watchWebContents(contents: WebContents): void {
   })
   contents.on('did-start-loading', () => scope.debug('page loading', { url: contents.getURL() }))
   contents.on('did-finish-load', () => scope.info('page loaded', { url: contents.getURL() }))
-  contents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL, isMainFrame) =>
-    scope.error('page failed to load', { errorCode, errorDescription, url: validatedURL, isMainFrame }),
-  )
-  contents.on('preload-error', (_event, preloadPath, error) => scope.error('preload script failed', { preloadPath, error }))
-  contents.on('render-process-gone', (_event, details) => scope.error('renderer process gone', details))
+  contents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+    scope.error('page failed to load', { errorCode, errorDescription, url: validatedURL, isMainFrame })
+    if (isMainFrame) {
+      recordActivityError({ label: 'Page failed to load', detail: validatedURL, error: `${errorDescription} (${errorCode})` })
+    }
+  })
+  contents.on('preload-error', (_event, preloadPath, error) => {
+    scope.error('preload script failed', { preloadPath, error })
+    recordActivityError({ label: 'Preload error', detail: preloadPath, error })
+  })
+  contents.on('render-process-gone', (_event, details) => {
+    scope.error('renderer process gone', details)
+    recordActivityError({ label: 'Renderer process exited', error: `${details.reason} (exit ${details.exitCode})` })
+  })
   contents.on('unresponsive', () => scope.warn('page unresponsive'))
   contents.on('responsive', () => scope.info('page responsive again'))
   contents.on('destroyed', () => scope.debug('web contents destroyed'))
@@ -153,10 +163,12 @@ export function installProcessLogging(): void {
   // A monitor: logged, and the exception goes on to whatever handles it as before.
   process.on('uncaughtExceptionMonitor', (error, origin) => {
     writeLog('error', 'process', `uncaught exception (${origin})`, { error })
+    recordActivityError({ label: `Uncaught exception (${origin})`, error })
     flushLogs()
   })
   process.on('unhandledRejection', (reason) => {
     writeLog('error', 'process', 'unhandled promise rejection', { reason })
+    recordActivityError({ label: 'Unhandled promise rejection', error: reason })
   })
   process.on('warning', (warning) => writeLog('warn', 'process', `node warning: ${warning.name}`, { warning }))
   process.on('exit', (code) => {
@@ -174,7 +186,12 @@ export function installProcessLogging(): void {
   }
 
   app.on('web-contents-created', (_event, contents) => watchWebContents(contents))
-  app.on('child-process-gone', (_event, details) => writeLog(details.reason === 'clean-exit' ? 'info' : 'error', 'process', 'child process gone', details))
+  app.on('child-process-gone', (_event, details) => {
+    writeLog(details.reason === 'clean-exit' ? 'info' : 'error', 'process', 'child process gone', details)
+    if (details.reason !== 'clean-exit') {
+      recordActivityError({ label: 'Child process exited', detail: details.type, error: `${details.reason} (exit ${details.exitCode})` })
+    }
+  })
   app.on('ready', () => log.info('app ready'))
   app.on('second-instance', (_event, argv) => log.info('second instance started; handed over to this one', { argv }))
   app.on('open-url', (_event, url) => log.info('asked to open a link', { url }))

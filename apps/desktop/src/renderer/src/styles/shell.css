@@ -1125,3 +1125,19 @@
   border: 1px solid var(--border-soft);
   font-size: var(--font-size-xs);
 }
+
+.og-statusbar__activity {
+  position: relative;
+  display: inline-flex;
+}
+
+.og-statusbar__dot {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--danger);
+  pointer-events: none;
+}

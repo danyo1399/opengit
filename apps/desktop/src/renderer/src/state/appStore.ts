@@ -49,6 +49,8 @@ export interface AppState {
   preferencesSection: string
   /** Optional target repository path for repository-scoped preferences sections. */
   preferencesRepoPath: string | null
+  /** The repository path selected in the activity log view, if any. */
+  activityRepoPath: string | null
   /** The tab on screen; null is the welcome screen. */
   activeTabId: string | null
   /** Stores of the repositories open in tabs, by repository path. */
@@ -83,6 +85,7 @@ export interface AppState {
   /** Note the GitHub hosts `gh` is signed in to, once the main process has asked: repositories on them count as GitHub's. */
   noteGitHubHosts: (hosts: readonly string[]) => void
   showActivity: () => void
+  setActivityRepoPath: (repoPath: string | null) => void
   goHome: () => void
   refreshRecents: () => Promise<void>
   /** Add the repository to the favorites, or take it out. */
@@ -197,6 +200,7 @@ export const useApp = create<AppState>()((set, get) => ({
   activeTabId: null,
   preferencesSection: 'general',
   preferencesRepoPath: null,
+  activityRepoPath: null,
   repoStores: {},
   savedAgentSessions: [],
   busy: {},
@@ -502,10 +506,16 @@ export const useApp = create<AppState>()((set, get) => ({
   },
 
   showActivity: () =>
-    set((state) => ({
-      tabs: state.tabs.some((tab) => tab.id === ACTIVITY_TAB.id) ? state.tabs : [...state.tabs, ACTIVITY_TAB],
-      activeTabId: ACTIVITY_TAB.id,
-    })),
+    set((state) => {
+      const active = state.tabs.find((tab) => tab.id === state.activeTabId)
+      return {
+        tabs: state.tabs.some((tab) => tab.id === ACTIVITY_TAB.id) ? state.tabs : [...state.tabs, ACTIVITY_TAB],
+        activeTabId: ACTIVITY_TAB.id,
+        ...(active?.kind === 'repo' ? { activityRepoPath: active.repoPath } : {}),
+      }
+    }),
+
+  setActivityRepoPath: (activityRepoPath) => set({ activityRepoPath }),
 
   goHome: () => set({ activeTabId: null }),
 
@@ -543,7 +553,8 @@ export const useApp = create<AppState>()((set, get) => ({
   },
 
   repoChanged: (repoPath, reason) => {
-    const store = get().repoStores[repoPath]
+    const stores = get().repoStores
+    const store = stores[repoPath] ?? Object.entries(stores).find(([key]) => samePath(key, repoPath))?.[1]
     if (store) void store.getState().refresh(reason)
   },
 

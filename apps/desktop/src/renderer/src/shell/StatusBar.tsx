@@ -5,6 +5,7 @@ import { useStore, type StoreApi } from 'zustand'
 import type { Remote, WorkingTreeStatus } from '@opengit/core'
 import { ZOOM_LEVELS } from '@shared/settings'
 import { syncRepository } from '@renderer/state/actions/remote'
+import { useActivity } from '@renderer/state/activityStore'
 import { useApp } from '@renderer/state/appStore'
 import type { RepoState } from '@renderer/state/repoStore'
 import { openDropup } from '@renderer/state/uiStore'
@@ -106,13 +107,21 @@ export function StatusBar() {
   const activeTab = tabs.find((tab) => tab.id === activeId) ?? null
   const activeRepoPath = activeTab?.kind === 'repo' ? activeTab.repoPath : null
   const repoStore = useApp((state) => (activeRepoPath ? state.repoStores[activeRepoPath] : undefined))
+  const unseenErrors = useActivity((state) => state.unseenErrors)
   const os = platform()
+  const activityTip =
+    unseenErrors > 0
+      ? `Activity log: ${unseenErrors} new ${unseenErrors === 1 ? 'error' : 'errors'}`
+      : 'Activity log: what the app did, as it happened'
 
   return (
     <footer className="og-statusbar" data-testid="status-bar">
       {repoStore && activeRepoPath && <RepoSyncButton key={activeRepoPath} store={repoStore} />}
       <div className="og-statusbar__spacer" />
-      <IconButton icon={ScrollText} label="Activity log" tip="Activity log: what the app did, as it happened" size="sm" onClick={() => useApp.getState().showActivity()} />
+      <span className="og-statusbar__activity">
+        <IconButton icon={ScrollText} label="Activity log" tip={activityTip} size="sm" onClick={() => useApp.getState().showActivity()} />
+        {unseenErrors > 0 && <span className="og-statusbar__dot" data-testid="activity-error-dot" aria-hidden />}
+      </span>
       <IconButton icon={Keyboard} label="Keyboard shortcuts" tip={`Keyboard Shortcuts (${shortcutLabel('Mod+/', os)})`} size="sm" onClick={showShortcuts} />
       <button
         type="button"

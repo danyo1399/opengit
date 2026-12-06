@@ -16,7 +16,7 @@ import { readJson, writeJson } from './jsonStore'
 import type { RepoManager } from './repos'
 import { loadSettings, updateSettings } from './settings'
 import { createProfile, deleteProfile, listProfiles, openProfileWindow, switchProfile, updateProfile } from './profiles'
-import { activityLog, clearActivity } from './activity'
+import { activityLog, activityRepositories, clearActivity } from './activity'
 import type { ActivityEntry, ActivityScope } from '../shared/activity'
 import { listAgents, listEditors, listTerminals, openInEditor, openTerminal } from './tooling'
 import { agentPlugins, installAgentPlugin, uninstallAgentPlugin } from './agentPlugins'
@@ -318,6 +318,10 @@ export function createAppApi(context: AppApiContext): AppApi {
 
     async activityLog(scope: ActivityScope, repoPath?: string): Promise<ActivityEntry[]> {
       return activityLog(scope, repoPath)
+    },
+
+    async activityRepositories(): Promise<string[]> {
+      return activityRepositories()
     },
 
     async clearActivity(scope: ActivityScope, repoPath?: string): Promise<void> {

@@ -12,6 +12,7 @@ import { DEFAULT_AI_SETTINGS, isChatModelDisabled, isProviderUsable } from '../s
 import type { AiCatalogProvider, AiCustomModel, AiModelRef, AiSettings } from '../shared/types'
 import { readAttachments, type AttachmentImageTools } from './agentAttachments'
 import type { AgentChatSessionHandle, AiBackend, AiCompleteOptions, AiCompleteResult, AiReadOnlyTaskOptions, CreateChatSessionOptions } from './aiBackend'
+import { recordActivityError } from './activity'
 import { logger } from './log'
 import { createReadOnlyGitTool } from './readOnlyGitTool'
 
@@ -413,6 +414,7 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
     })
     syncQueue = task.catch((error) => {
       log.error('failed to sync AI settings', { error })
+      recordActivityError({ label: 'AI: Sync settings', error })
     })
     await task
   }

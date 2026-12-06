@@ -3,6 +3,7 @@ import path from 'node:path'
 import { clone, init, isLfsRepo, listWorktrees, openRepo, type Repo } from '@opengit/core/git'
 import type { GitProgress } from '@opengit/core'
 import type { RepoChangeReason, RepoInfo } from '../shared/types'
+import { recordActivityError } from './activity'
 import { logger } from './log'
 
 const log = logger('repos')
@@ -158,7 +159,10 @@ export class RepoManager {
             schedule(path.isAbsolute(name) ? path.relative(target, name) : name)
           })
           watcher.once('error', reject)
-          watcher.on('error', (error) => log.warn('file watcher failed', { repoPath: key, target, error }))
+          watcher.on('error', (error) => {
+            log.warn('file watcher failed', { repoPath: key, target, error })
+            recordActivityError({ scope: 'repository', repoPath: key, label: 'File watcher', detail: target, error })
+          })
           resolve(watcher)
         })
         // The repository may be deleted while open; the renderer unwatched it.
@@ -166,6 +170,7 @@ export class RepoManager {
       } catch (error) {
         /* Watching is best effort: focusing the window also refreshes. */
         log.warn('could not watch a folder of the repository; changes there are seen on focus only', { repoPath: key, target, error })
+        recordActivityError({ scope: 'repository', repoPath: key, label: 'File watcher', detail: target, error })
       }
     }
     log.debug('watching repository', { repoPath: key, targets, watching: watcher.handles.length })

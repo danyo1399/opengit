@@ -197,7 +197,7 @@ async function runFetch(repo: Repo, options: FetchOptions): Promise<void> {
   if (options.refspec) args.push(options.refspec)
   try {
     // Submodules are left to git's default, which fetches none.
-    await repo.run(args, { onStderr: trackProgress(options.onProgress) })
+    await repo.run(args, { onStderr: trackProgress(options.onProgress), timeoutMs: options.timeoutMs })
   } catch (error) {
     throw remoteFailure(error)
   }

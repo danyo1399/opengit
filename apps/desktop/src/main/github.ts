@@ -5,6 +5,7 @@
  * CLI, which brings its own login. Both are read in the shape `gh` prints.
  */
 import { execFile } from 'node:child_process'
+import { recordActivityError } from './activity'
 import { logProcess } from './log'
 import { promises as fs } from 'node:fs'
 import { join } from 'node:path'
@@ -388,6 +389,7 @@ async function refreshAccountOnce(host: string, failedToken?: string): Promise<R
   }
   const clientId = client.oauthClientId()
   if (!accountStore || !clientId) return { status: 'none' }
+  const started = Date.now()
   try {
     const grant = await client.refreshOAuthToken(clientId, account.refreshToken)
     const saved = await accountStore.save({
@@ -405,6 +407,7 @@ async function refreshAccountOnce(host: string, failedToken?: string): Promise<R
     await applyStoredCredentials(await accountsOf())
     return { status: 'refreshed', account: saved }
   } catch (error) {
+    recordActivityError({ label: 'GitHub: Refresh token', detail: host, durationMs: Date.now() - started, error })
     if (error instanceof client.GitHubRequestError && error.status === 401) {
       refuse({ host: account.host, token: account.token })
       return { status: 'refused' }

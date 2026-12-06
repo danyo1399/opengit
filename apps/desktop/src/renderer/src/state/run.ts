@@ -24,6 +24,9 @@ export function errorDetail(error: unknown): string | undefined {
 /** Report a failed operation as an error toast; `title` names the operation. */
 export function reportError(error: unknown, title: string): void {
   log.warn('operation', `${title} failed`, { error: plainError(error) })
+  if (!(error instanceof ApiError)) {
+    log.error('activity', `${title}: ${errorMessage(error)}`, { label: title, error: plainError(error) })
+  }
   const detail = errorDetail(error)
   // A one-line reason is the message itself: errorDetail leaves it out, but the toast still needs it.
   const multiLine = error instanceof Error && error.message.includes('\n') ? error.message : errorMessage(error) || undefined

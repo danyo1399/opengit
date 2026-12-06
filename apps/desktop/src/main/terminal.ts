@@ -5,6 +5,7 @@ import path from 'node:path'
 import { spawn as spawnPty, type IPty } from 'node-pty'
 import type { TerminalApi, TerminalHandle } from '../shared/api'
 import { closeAgentStatus, openAgentStatus } from './agentStatus'
+import { recordActivityError } from './activity'
 import { clipboardFilePaths } from './clipboardFiles'
 import { stageSessionFiles } from './sessionFiles'
 import { broadcast } from './rpc'
@@ -102,6 +103,7 @@ export function createTerminalApi(): { api: TerminalApi; shutdown: () => void } 
         // for want of a folder to keep it in: the shell runs without, an agent in it known only by its shell.
         const status = await openAgentStatus(id, agent?.hooks).catch((error: unknown) => {
           log.warn('agent status could not be set up; the shell runs without it', { id, error })
+          recordActivityError({ scope: 'repository', repoPath: cwd, label: 'Terminal: Agent status', error })
           return undefined
         })
         const agentStatus = status?.settings ? { settings: status.settings } : undefined

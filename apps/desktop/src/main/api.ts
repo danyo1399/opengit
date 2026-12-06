@@ -18,7 +18,7 @@ import { createTerminalApi } from './terminal'
 import { createAgentChatApi } from './agentChat'
 import { createPiBackend } from './piBackend'
 import { broadcast, registerApi } from './rpc'
-import { setExtendedActivityLog } from './activity'
+import { recordActivityError, setExtendedActivityLog } from './activity'
 import { applyWindowTheme, applyZoom, loadSettings, saveSettings } from './settings'
 import { activeProfileDataDir, applyActiveIdentity } from './profiles'
 import { detectGit, type GitInfo } from './tooling'
@@ -134,7 +134,10 @@ export async function startApi(): Promise<ApiHandle> {
 
   registerApi(api)
   // A token GitHub revoked while the app was closed is found out now, before a push or a pull runs into it.
-  void checkStoredTokens().catch((error: unknown) => log.warn('could not check the GitHub tokens', { error }))
+  void checkStoredTokens().catch((error: unknown) => {
+    log.warn('could not check the GitHub tokens', { error })
+    recordActivityError({ label: 'GitHub: Check tokens', error })
+  })
   return {
     repos,
     // Shells outlive nothing: ending them here ends the shells the panel started.

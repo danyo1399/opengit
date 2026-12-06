@@ -1,4 +1,5 @@
 import { promises as fs } from 'node:fs'
+import path from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import { createFixture, cleanupFixtures } from './fixture'
 import { launchApp, openChanges, waitFor, type LaunchedApp } from './harness'
@@ -32,7 +33,8 @@ describe('the activity log', () => {
     // Opened before anything has been logged for the repository: empty, without crashing.
     await page.getByRole('button', { name: 'Activity log', exact: true }).click()
     await page.getByTestId('activity-view').waitFor()
-    expect(await page.getByRole('radio', { name: 'Repository (repo)' }).getAttribute('aria-checked')).toBe('true')
+    expect(await page.getByRole('radio', { name: 'Repository', exact: true }).getAttribute('aria-checked')).toBe('true')
+    expect(await page.getByTestId('activity-repo-select').inputValue()).toBe(repoPath)
     await page.getByText('Nothing in the log yet').waitFor()
     await page.getByRole('button', { name: 'Close Activity log' }).click()
 
@@ -47,9 +49,9 @@ describe('the activity log', () => {
     await waitFor(() => fixture.git(['log', '--format=%s', '-1']).trim(), (subject) => subject === 'Add a', 'the commit to be made')
 
     // Opened from the status bar: the repository's log, named after it, newest last.
-    await page.getByRole('button', { name: 'Activity log' }).click()
+    await page.getByRole('button', { name: 'Activity log', exact: true }).click()
     await page.getByTestId('activity-view').waitFor()
-    expect(await page.getByRole('radio', { name: 'Repository (repo)' }).getAttribute('aria-checked')).toBe('true')
+    expect(await page.getByRole('radio', { name: 'Repository', exact: true }).getAttribute('aria-checked')).toBe('true')
     await expect.poll(() => lines(page).count()).toBeGreaterThan(1)
     const logged = (await lines(page).allInnerTexts()).join('\n')
     expect(logged).toContain('Staging')
@@ -106,7 +108,7 @@ describe('the activity log', () => {
     await page.getByRole('radio', { name: 'Application' }).click()
     await expect.poll(() => lines(page).filter({ hasText: 'Settings changed' }).count()).toBe(1)
     expect(await lines(page).filter({ hasText: 'Settings changed' }).innerText()).toContain('extendedActivityLog')
-    await page.getByRole('radio', { name: 'Repository (repo)' }).click()
+    await page.getByRole('radio', { name: 'Repository', exact: true }).click()
     // A call that only reads is listed now; so is any the app makes itself.
     await call('git.status', [repoPath])
     await expect.poll(() => lines(page).filter({ hasText: 'Status' }).count()).toBeGreaterThan(0)
@@ -114,7 +116,60 @@ describe('the activity log', () => {
     // The repository's log is where the work was; another view of it is the same log.
     await repoTab(page).click()
     await page.getByRole('tab', { name: 'Activity log' }).click()
-    expect(await page.getByRole('radio', { name: 'Repository (repo)' }).getAttribute('aria-checked')).toBe('true')
+    expect(await page.getByRole('radio', { name: 'Repository', exact: true }).getAttribute('aria-checked')).toBe('true')
     await expect.poll(() => lines(page).count()).toBeGreaterThan(0)
+  })
+
+  test('switches repositories, captures non-mutating and renderer errors, filters errors only, and expands details', async () => {
+    const first = await createFixture(async (f) => {
+      await f.write('README.md', '# alpha\n')
+      f.commit('Init alpha', '2026-11-01T10:00:00Z')
+    })
+    const second = await createFixture(async (f) => {
+      await f.write('README.md', '# beta\n')
+      f.commit('Init beta', '2026-11-01T10:00:00Z')
+    })
+    app = await launchApp({ openPath: [first.dir, second.dir].join(path.delimiter) })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('graph-row').first().waitFor()
+
+    const firstPath = await fs.realpath(first.dir)
+    const secondPath = await fs.realpath(second.dir)
+    const call = (method: string, args: unknown[]) => page.evaluate(([name, rest]) => window.opengit.invoke(name, rest), [method, args] as const)
+
+    // Record a mutating action in each repository and a non-mutating git error while Extended activity log is OFF.
+    await call('git.createTag', [firstPath, { name: 'alpha-tag', message: 'Alpha' }])
+    await call('git.createTag', [secondPath, { name: 'beta-tag', message: 'Beta' }])
+    await call('git.diffCommit', [firstPath, '0000000000000000000000000000000000000000'])
+
+    // An unseen error lights up the status bar dot until the Activity log is opened.
+    await page.getByTestId('activity-error-dot').waitFor()
+
+    await page.getByRole('button', { name: 'Activity log', exact: true }).click()
+    await page.getByTestId('activity-view').waitFor()
+    await waitFor(() => page.getByTestId('activity-error-dot').count(), (count) => count === 0, 'the error dot to clear while viewing')
+
+    // Switch between the two repositories from the dropdown.
+    const select = page.getByTestId('activity-repo-select')
+    expect(await select.inputValue()).toBe(secondPath)
+    await expect.poll(() => lines(page).filter({ hasText: 'beta-tag' }).count()).toBe(1)
+
+    await select.selectOption(firstPath)
+    await expect.poll(() => lines(page).filter({ hasText: 'alpha-tag' }).count()).toBe(1)
+    await expect.poll(() => page.locator('[data-testid="activity-entry"][data-ok="false"]').count()).toBe(1)
+
+    // Errors-only toggle shows only failed entries, and clicking an error expands full details.
+    await page.getByTestId('activity-errors-only').click()
+    await expect.poll(() => lines(page).count()).toBe(1)
+    await lines(page).first().click()
+    await page.getByTestId('activity-error-detail').waitFor()
+
+    // Unhandled promise rejection in the renderer is captured in the Application log.
+    await page.getByRole('radio', { name: 'Application' }).click()
+    await page.evaluate(() => {
+      void Promise.reject(new Error('boom-from-page'))
+    })
+    await expect.poll(() => lines(page).filter({ hasText: 'boom-from-page' }).count()).toBe(1)
   })
 })

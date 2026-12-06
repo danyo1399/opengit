@@ -5,7 +5,6 @@ import type { CenterView, RepoState } from '@renderer/state/repoStore'
 import { RepoContext, useRepo, useRepoStore } from '@renderer/state/repoStore'
 import { useApp } from '@renderer/state/appStore'
 import { useUi } from '@renderer/state/uiStore'
-import { useRepoLifecycle } from '@renderer/state/repoLifecycle'
 import { LeftPanel } from '@renderer/panels/LeftPanel'
 import { OperationBanner } from '@renderer/panels/OperationBanner'
 import { ConflictAlertBanner } from '@renderer/panels/ConflictAlertBanner'
@@ -181,7 +180,6 @@ export function RepoView({ store }: { store: StoreApi<RepoState> }) {
 
 function RepoLayout() {
   const store = useRepoStore()
-  useRepoLifecycle(store)
   const loaded = useRepo((state) => state.loaded)
   const loadError = useRepo((state) => state.loadError)
   const name = useRepo((state) => state.info?.name ?? 'repository')

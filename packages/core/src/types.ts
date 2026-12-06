@@ -591,6 +591,7 @@ export interface FetchOptions {
   tags?: boolean
   depth?: number
   force?: boolean
+  timeoutMs?: number
   onProgress?: ProgressCallback
 }
 

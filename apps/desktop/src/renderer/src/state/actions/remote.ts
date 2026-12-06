@@ -8,11 +8,13 @@ import { RepositoryPicker } from '@renderer/components/github/RepositoryPicker'
 import { ApiError, api } from '@renderer/api/client'
 import { useApp } from '@renderer/state/appStore'
 import { proposalsChanged } from '@renderer/state/graphGitHub'
+import { recordRepoFetched } from '@renderer/state/repoLifecycle'
 import { reportError, reportStashConflicts, runOperation, runTracked } from '@renderer/state/run'
 import type { RepoState } from '@renderer/state/repoStore'
 import { notifyDone, toast } from '@renderer/state/uiStore'
 import { refreshCheckouts } from '@renderer/state/worktreeWip'
 import { shortSha } from '@renderer/util/format'
+import { log, plainError } from '@renderer/util/log'
 import { samePath } from '@renderer/util/paths'
 import { confirm } from '@renderer/ui/confirm'
 import { prompt } from '@renderer/ui/prompt'
@@ -27,12 +29,31 @@ export function defaultRemote(store: StoreApi<RepoState>): string | undefined {
 
 type PushRequest = NonNullable<Parameters<GitApi['push']>[1]>
 
+const AUTO_FETCH_TIMEOUT_MS = 120_000
+
 /** Fetch from a remote, or from every remote. Undo restores the remote-tracking refs. */
 export async function fetch(store: StoreApi<RepoState>, options: { remote?: string; prune?: boolean; automatic?: boolean } = {}): Promise<boolean> {
+  const state = store.getState()
+  if (options.automatic) {
+    try {
+      await api.git.fetch(state.path, {
+        remote: options.remote,
+        prune: options.prune ?? useApp.getState().settings.pruneOnFetch,
+        automatic: true,
+        timeoutMs: AUTO_FETCH_TIMEOUT_MS,
+      })
+      await store.getState().refresh('refs')
+      await refreshRelated(store)
+      return true
+    } catch (error) {
+      log.warn('auto-fetch', 'Automatic fetch failed', { repoPath: state.path, error: plainError(error) })
+      return false
+    }
+  }
+
   const result = await runTracked(store, {
     title: options.remote ? `Fetch ${options.remote}` : 'Fetch',
-    // An automatic fetch runs on a timer: it would flood the undo history.
-    mode: options.automatic ? 'none' : 'refs',
+    mode: 'refs',
     describe: () => 'Move the remote-tracking refs back to where they were.',
     run: () =>
       api.git.fetch(store.getState().path, {
@@ -40,8 +61,8 @@ export async function fetch(store: StoreApi<RepoState>, options: { remote?: stri
         prune: options.prune ?? useApp.getState().settings.pruneOnFetch,
       }),
   })
-  // An automatic fetch runs on a timer, unasked: it would be noise.
-  if (result.ok && !options.automatic) {
+  if (result.ok) {
+    recordRepoFetched(store.getState().info?.commonDir ?? store.getState().path)
     const remotes = store.getState().remotes
     const message = options.remote
       ? `Fetched ${options.remote}`
@@ -157,9 +178,12 @@ export async function pull(store: StoreApi<RepoState>, options: { rebase?: boole
       return outcome
     },
   })
-  if (result.ok && !result.result.stashConflicts) {
-    if (result.result.detail === 'already-up-to-date') toast('info', 'Already up to date', `${branch} already has everything on ${upstream}.`)
-    else if (result.result.status === 'clean') notifyDone(`Pulled ${upstream}`, `${branch} is up to date with it.`, { system: true })
+  if (result.ok) {
+    recordRepoFetched(store.getState().info?.commonDir ?? store.getState().path)
+    if (!result.result.stashConflicts) {
+      if (result.result.detail === 'already-up-to-date') toast('info', 'Already up to date', `${branch} already has everything on ${upstream}.`)
+      else if (result.result.status === 'clean') notifyDone(`Pulled ${upstream}`, `${branch} is up to date with it.`, { system: true })
+    }
   }
   return result.ok
 }

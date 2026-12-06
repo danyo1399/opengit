@@ -3,6 +3,7 @@ import type { StoreApi } from 'zustand'
 import type { MenuAction } from '@shared/types'
 import { useAppEvent } from '@renderer/api/client'
 import { bootstrapApp, useApp, type AppState } from '@renderer/state/appStore'
+import { useReposLifecycle } from '@renderer/state/repoLifecycle'
 import { navigateToNotificationById, notifyAgentChatEvent } from '@renderer/state/notificationsStore'
 import { useRunningChats } from '@renderer/state/runningAgentsStore'
 import { commitStaged, createBranch, followLink, newFile, openInDiffTool, stageAll, stagePaths, unstageAll, unstagePaths } from '@renderer/state/actions'
@@ -349,6 +350,7 @@ function App() {
     trackPointer()
     bootstrapApp().catch((error: unknown) => setBootError(String(error)))
   }, [])
+  useReposLifecycle()
 
   // React to what the main process reports.
   useAppEvent('repo:changed', ({ repoPath, reason }) => useApp.getState().repoChanged(repoPath, reason))

@@ -1,9 +1,9 @@
 import { BrowserWindow, ipcMain } from 'electron'
 import { METHOD_LABELS, MUTATING_METHODS } from '../shared/api'
-import { describeCall } from '../shared/activity'
-import { isExtendedActivityLog, recordActivity } from './activity'
+import { describeCall, describeCallError, type ActivityScope } from '../shared/activity'
+import { isExtendedActivityLog, recordActivity, recordActivityError, setActivityBroadcaster } from './activity'
 import type { OpenGitApi } from '../shared/api'
-import { serializeError, type IpcResult } from '../shared/ipc'
+import { serializeError, type IpcError, type IpcResult } from '../shared/ipc'
 import type { AppEvents } from '../shared/types'
 import { logger, shouldLog, writeLog, type LogLevel } from './log'
 import { shapeOf } from './logFile'
@@ -41,6 +41,38 @@ function repoKeyOf(method: string, args: unknown[]): string | null {
   return typeof first === 'string' && first !== '' ? first : null
 }
 
+/** The repository path to file an activity entry under, when the entry belongs to a repository. */
+function activityRepoPath(method: string, args: unknown[], scope: ActivityScope): string | null {
+  if (scope !== 'repository') return null
+  if (
+    method.startsWith('git.') ||
+    method === 'repo.watch' ||
+    method === 'repo.unwatch' ||
+    method.startsWith('chat.') ||
+    method === 'terminal.open'
+  ) {
+    const first = args[0]
+    return typeof first === 'string' && first !== '' ? first : null
+  }
+  return null
+}
+
+/** Format a failed IPC error with stderr and hint when they add context beyond the message. */
+function formatFailureError(failure: IpcError): string {
+  const base = (failure.message || failure.name).trim()
+  const details = failure.details && typeof failure.details === 'object' ? (failure.details as { stderr?: unknown; hint?: unknown }) : null
+  const parts = [base]
+  if (details && typeof details.stderr === 'string') {
+    const stderr = details.stderr.trim()
+    if (stderr && !base.includes(stderr)) parts.push(stderr)
+  }
+  if (details && typeof details.hint === 'string') {
+    const hint = details.hint.trim()
+    if (hint && !base.includes(hint)) parts.push(hint)
+  }
+  return parts.join('\n')
+}
+
 /**
  * Handle `opengit:invoke` for every window. Results are wrapped so that
  * structured errors survive IPC.
@@ -48,11 +80,34 @@ function repoKeyOf(method: string, args: unknown[]): string | null {
 export function registerApi(api: OpenGitApi): void {
   const busy = new Map<string, number>()
   let nextCall = 1
+  setActivityBroadcaster((entry) => broadcast('activity:entry', { entry }))
 
   // Lines of the diagnostic log from the page: its errors, and what it told the user went wrong.
   ipcMain.on('opengit:log', (event, level: unknown, scope: unknown, message: unknown, context: unknown) => {
     const known: LogLevel = level === 'debug' || level === 'info' || level === 'warn' || level === 'error' ? level : 'info'
-    writeLog(known, `renderer:${event.sender.id}${typeof scope === 'string' && scope ? `:${scope}` : ''}`, String(message ?? ''), context)
+    const scopeName = typeof scope === 'string' ? scope : ''
+    const text = String(message ?? '')
+    writeLog(known, `renderer:${event.sender.id}${scopeName ? `:${scopeName}` : ''}`, text, context)
+    if (known === 'error' && (scopeName === 'page' || scopeName === 'react' || scopeName === 'activity')) {
+      const ctx = context && typeof context === 'object' ? (context as { label?: unknown; repoPath?: unknown; detail?: unknown }) : null
+      const repoPath = typeof ctx?.repoPath === 'string' && ctx.repoPath ? ctx.repoPath : null
+      const label =
+        scopeName === 'react'
+          ? 'UI render error'
+          : scopeName === 'page'
+            ? 'Renderer error'
+            : typeof ctx?.label === 'string' && ctx.label
+              ? ctx.label
+              : 'Error'
+      const detail = typeof ctx?.detail === 'string' ? ctx.detail : ''
+      recordActivityError({
+        scope: repoPath ? 'repository' : 'application',
+        repoPath,
+        label,
+        detail,
+        error: text,
+      })
+    }
   })
 
   ipcMain.handle('opengit:invoke', async (_event, method: string, args: unknown[]): Promise<IpcResult<unknown>> => {
@@ -61,6 +116,7 @@ export function registerApi(api: OpenGitApi): void {
     const logged = !UNLOGGED_METHODS.has(method)
     if (!resolved) {
       log.error(`unknown method ${method}`, { call })
+      recordActivityError({ scope: 'application', label: 'API error', detail: method, error: `Unknown API method: ${method}` })
       return { ok: false, error: { name: 'UnknownMethod', message: `Unknown API method: ${method}` } }
     }
     const repoPath = MUTATING_METHODS.has(method) ? repoKeyOf(method, args) : null
@@ -69,12 +125,14 @@ export function registerApi(api: OpenGitApi): void {
       broadcast('op:busy', { repoPath, busy: true, label: METHOD_LABELS[method] ?? 'Working' })
     }
     const started = Date.now()
-    const repoKey = method.startsWith('git.') ? repoKeyOf(method, args) : null
     const shown = describeCall(method, args, isExtendedActivityLog())
     if (logged && shouldLog('debug')) log.debug(`→ #${call} ${method}`, { args })
     try {
       const value = await resolved.fn.apply(resolved.target, args)
-      if (shown) recordActivity({ ...shown, repoPath: repoKey, at: started, durationMs: Date.now() - started, ok: true, error: '' })
+      if (shown) {
+        const entryRepo = activityRepoPath(method, args, shown.scope)
+        recordActivity({ ...shown, scope: entryRepo ? shown.scope : 'application', repoPath: entryRepo, at: started, durationMs: Date.now() - started, ok: true, error: '' })
+      }
       if (logged) {
         const durationMs = Date.now() - started
         if (durationMs >= SLOW_MS) log.info(`← #${call} ${method} ok (slow)`, { durationMs, result: shapeOf(value) })
@@ -83,7 +141,17 @@ export function registerApi(api: OpenGitApi): void {
       return { ok: true, value }
     } catch (error) {
       const failure = serializeError(error)
-      if (shown) recordActivity({ ...shown, repoPath: repoKey, at: started, durationMs: Date.now() - started, ok: false, error: failure.message })
+      const described = shown ?? describeCallError(method, args)
+      const entryRepo = activityRepoPath(method, args, described.scope)
+      recordActivity({
+        ...described,
+        scope: entryRepo ? described.scope : 'application',
+        repoPath: entryRepo,
+        at: started,
+        durationMs: Date.now() - started,
+        ok: false,
+        error: formatFailureError(failure),
+      })
       // The arguments again, so that the failure can be understood from its own line.
       log.warn(`← #${call} ${method} failed: ${failure.message.split('\n')[0]}`, { durationMs: Date.now() - started, args: logged ? args : undefined, error })
       return { ok: false, error: failure }

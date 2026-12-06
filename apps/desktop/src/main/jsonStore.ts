@@ -1,5 +1,6 @@
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
+import { recordActivityError } from './activity'
 import { logger } from './log'
 import { activeProfileDataDir } from './profiles'
 
@@ -10,7 +11,10 @@ export async function readJson<T>(name: string, fallback: T): Promise<T> {
   try {
     return JSON.parse(await fs.readFile(path.join(activeProfileDataDir(), name), 'utf8')) as T
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') log.error(`${name} unreadable; using the default`, { error })
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      log.error(`${name} unreadable; using the default`, { error })
+      recordActivityError({ label: name, error })
+    }
     return fallback
   }
 }

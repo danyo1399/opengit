@@ -56,6 +56,34 @@ function named(args: readonly unknown[], at: number): string {
   return Array.isArray(value) ? list(value) : ''
 }
 
+const NON_REPO_GIT_METHODS: ReadonlySet<string> = new Set(['git.sshKeys', 'git.generateSshKey', 'git.lfsInstalled'])
+
+const SERVICE_NAMES: Readonly<Record<string, string>> = {
+  github: 'GitHub',
+  gitlab: 'GitLab',
+  azure: 'Azure DevOps',
+  bitbucket: 'Bitbucket',
+  jira: 'Jira',
+  trello: 'Trello',
+  ai: 'AI',
+  chat: 'Agent chat',
+  terminal: 'Terminal',
+  repo: 'Repository',
+  app: 'App',
+}
+
+const PATH_FIRST_ARG_METHODS: ReadonlySet<string> = new Set([
+  'repo.inspect',
+  'app.readTextFile',
+  'app.writeTextFile',
+  'app.deleteFile',
+  'app.readImage',
+  'app.showItemInFolder',
+  'app.openPath',
+])
+
+const NO_DETAIL_METHODS: ReadonlySet<string> = new Set(['terminal.write', 'terminal.stageSessionFiles'])
+
 /**
  * How a call is shown in the log, or null when it is not logged at all.
  *
@@ -79,23 +107,31 @@ export function describeCall(method: string, args: readonly unknown[], extended:
           return list((args[1] as readonly string[]) ?? [])
         case 'ignore':
           return `${list((args[1] as readonly string[]) ?? [])} (${String(args[2] ?? 'file')})`
+        case 'fetch': {
+          const opts = args[1] as { remote?: string; automatic?: boolean } | undefined
+          const remote = typeof opts?.remote === 'string' ? opts.remote : ''
+          if (opts?.automatic) return remote ? `${remote} (automatic)` : 'automatic'
+          return remote
+        }
         default:
           return named(args, 1)
       }
     })()
-    return { scope: 'repository', label: METHOD_LABELS[method] ?? words(name), detail }
+    const hasRepo = !NON_REPO_GIT_METHODS.has(method) && typeof args[0] === 'string' && args[0] !== ''
+    return { scope: hasRepo ? 'repository' : 'application', label: METHOD_LABELS[method] ?? words(name), detail }
   }
-  // What is asked of GitHub, of GitLab, of Azure DevOps, of Bitbucket and of an AI is asked over the network, and is worth a line; reading
+  // What is asked of GitHub, of GitLab, of Azure DevOps, of Bitbucket, of Jira, of Trello and of an AI is asked over the network, and is worth a line; reading
   // whether any is available is not, as the interface does so whenever a branch changes.
   if (
     (domain === 'github' && name !== 'connection') ||
     (domain === 'gitlab' && name !== 'connection') ||
     (domain === 'azure' && name !== 'connection') ||
     (domain === 'bitbucket' && name !== 'connection') ||
+    (domain === 'jira' && name !== 'connection') ||
     (domain === 'trello' && name !== 'connection') ||
     (domain === 'ai' && name !== 'status' && name !== 'updateSettings')
   ) {
-    const service = domain === 'ai' ? 'AI' : domain === 'gitlab' ? 'GitLab' : domain === 'azure' ? 'Azure DevOps' : domain === 'bitbucket' ? 'Bitbucket' : domain === 'trello' ? 'Trello' : 'GitHub'
+    const service = SERVICE_NAMES[domain] ?? 'GitHub'
     return { scope: 'application', label: `${service}: ${words(name)}`, detail: named(args, 1) }
   }
   switch (method) {
@@ -134,12 +170,108 @@ export function describeCall(method: string, args: readonly unknown[], extended:
   }
 }
 
+/**
+ * Describe any IPC call when it fails so every error reaches the activity log,
+ * even when normal (successful) calls of that method are not logged.
+ */
+export function describeCallError(method: string, args: readonly unknown[]): { scope: ActivityScope; label: string; detail: string } {
+  const known = describeCall(method, args, true)
+  if (known) return known
+  const dot = method.indexOf('.')
+  if (dot < 0) return { scope: 'application', label: 'API error', detail: method }
+  const domain = method.slice(0, dot)
+  const name = method.slice(dot + 1)
+  const hasFirstRepo = typeof args[0] === 'string' && args[0] !== ''
+
+  if ((method === 'repo.watch' || method === 'repo.unwatch') && hasFirstRepo) {
+    return {
+      scope: 'repository',
+      label: name === 'watch' ? 'Watch repository' : 'Unwatch repository',
+      detail: nameOf(args[0]),
+    }
+  }
+  const service = SERVICE_NAMES[domain] ?? words(domain)
+  if ((domain === 'chat' || method === 'terminal.open') && hasFirstRepo) {
+    return {
+      scope: 'repository',
+      label: `${service}: ${words(name)}`,
+      detail: named(args, 1) || nameOf(args[0]),
+    }
+  }
+  if (NO_DETAIL_METHODS.has(method)) {
+    return { scope: 'application', label: `${service}: ${words(name)}`, detail: '' }
+  }
+  const detail = PATH_FIRST_ARG_METHODS.has(method) ? nameOf(args[0]) : named(args, 0)
+  return { scope: 'application', label: `${service}: ${words(name)}`, detail }
+}
+
+export interface ActivityRepoOption {
+  repoPath: string
+  label: string
+  open: boolean
+}
+
+const repoCompareKey = (file: string): string => {
+  const normalized = file.replace(/\\/g, '/').replace(/\/+$/, '') || '/'
+  return /^[A-Za-z]:/.test(normalized) ? normalized.toLowerCase() : normalized
+}
+
+const parentOf = (file: string): string => {
+  const parts = file.replace(/[\\/]+$/, '').split(/[\\/]/).filter(Boolean)
+  return parts.length >= 2 ? parts[parts.length - 2] : ''
+}
+
+/**
+ * Build the list of repositories selectable in the activity log: every open
+ * repository tab first, followed by any closed repository that still has entries.
+ */
+export function activityRepoOptions(
+  openTabs: readonly { repoPath: string; name: string; worktree?: string }[],
+  loggedRepoPaths: readonly string[],
+): ActivityRepoOption[] {
+  const options: ActivityRepoOption[] = []
+  const seen = new Set<string>()
+
+  for (const tab of openTabs) {
+    const key = repoCompareKey(tab.repoPath)
+    if (seen.has(key)) continue
+    seen.add(key)
+    options.push({
+      repoPath: tab.repoPath,
+      label: tab.worktree ? `${tab.name} (${tab.worktree})` : tab.name,
+      open: true,
+    })
+  }
+
+  for (const repoPath of loggedRepoPaths) {
+    if (!repoPath) continue
+    const key = repoCompareKey(repoPath)
+    if (seen.has(key)) continue
+    seen.add(key)
+    options.push({
+      repoPath,
+      label: nameOf(repoPath) || repoPath,
+      open: false,
+    })
+  }
+
+  const counts = new Map<string, number>()
+  for (const option of options) counts.set(option.label, (counts.get(option.label) ?? 0) + 1)
+
+  return options.map((option) => {
+    if ((counts.get(option.label) ?? 0) <= 1) return option
+    const parent = parentOf(option.repoPath)
+    return parent ? { ...option, label: `${option.label} (${parent})` } : option
+  })
+}
+
 /** The log as plain text, a line an entry, the oldest first. */
 export function activityText(entries: readonly ActivityEntry[]): string {
   return entries
     .map((entry) => {
       const time = new Date(entry.at).toLocaleTimeString('en-GB', { hour12: false })
-      return `${time}  ${entry.label}${entry.detail ? `  ${entry.detail}` : ''}  (${Math.round(entry.durationMs)} ms)${entry.ok ? '' : `  FAILED: ${entry.error}`}`
+      const errorText = entry.error.replace(/\r?\n+/g, ' | ').trim()
+      return `${time}  ${entry.label}${entry.detail ? `  ${entry.detail}` : ''}  (${Math.round(entry.durationMs)} ms)${entry.ok ? '' : `  FAILED: ${errorText}`}`
     })
     .join('\n')
 }

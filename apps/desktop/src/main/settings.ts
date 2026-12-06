@@ -17,6 +17,7 @@ import {
 } from '../shared/settings'
 import type { AiSettings, AppSettings, ThemeId } from '../shared/types'
 import { normalizeIgnoredArtifactPatterns } from '../shared/worktreeStatus'
+import { recordActivityError } from './activity'
 import { logger } from './log'
 import { activeProfileDataDir } from './profiles'
 
@@ -54,6 +55,7 @@ function decrypt(text: string): string {
     return safeStorage.decryptString(Buffer.from(text, 'base64'))
   } catch (error) {
     log.warn('a stored AI key could not be decrypted; it is left empty', { error })
+    recordActivityError({ label: 'Settings', detail: 'Decrypt AI key', error })
     return ''
   }
 }
@@ -75,7 +77,10 @@ export async function loadSettings(): Promise<AppSettings> {
   } catch (error) {
     /* First run, or an unreadable file: use the defaults. */
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') log.info('no settings file yet; using the defaults', { file: settingsFile() })
-    else log.error('settings file unreadable; using the defaults', { file: settingsFile(), error })
+    else {
+      log.error('settings file unreadable; using the defaults', { file: settingsFile(), error })
+      recordActivityError({ label: 'Settings', detail: 'Read settings file', error })
+    }
   }
   const { ai, agents, apiKeyEncrypted, providerKeysEncrypted, ...rest } = stored
   const decryptedKeys: Record<string, string> = {}

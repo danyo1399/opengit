@@ -1,45 +1,120 @@
 import { useEffect } from 'react'
 import type { StoreApi } from 'zustand'
-import { useApp } from '@renderer/state/appStore'
+import { useApp, type Tab } from '@renderer/state/appStore'
 import { fetch } from '@renderer/state/actions/remote'
+import { AutoFetchScheduler, type AutoFetchTarget } from '@renderer/state/autoFetchScheduler'
 import type { RepoState } from '@renderer/state/repoStore'
+import { pathKey } from '@renderer/util/paths'
+
+const TICK_MS = 30_000
+
+const scheduler = new AutoFetchScheduler()
+
+/** Record that a repository was just fetched or pulled manually so the auto-fetch interval resets. */
+export function recordRepoFetched(commonDirOrPath: string): void {
+  scheduler.markFetched(pathKey(commonDirOrPath), Date.now())
+}
+
+interface ScheduledTarget extends AutoFetchTarget {
+  store?: StoreApi<RepoState>
+}
+
+function collectTargets(): ScheduledTarget[] {
+  const { tabs, repoStores, busy } = useApp.getState()
+  const seen = new Set<string>()
+  const targets: ScheduledTarget[] = []
+  for (const tab of tabs) {
+    if (tab.kind !== 'repo') continue
+    const key = pathKey(tab.commonDir || tab.repoPath)
+    if (seen.has(key)) continue
+    seen.add(key)
+    const store = repoStores[tab.repoPath]
+    const state = store?.getState()
+    const canFetch = Boolean(
+      store &&
+        state &&
+        state.loaded &&
+        !state.operation &&
+        state.remotes.length > 0 &&
+        !busy[state.path],
+    )
+    targets.push({ key, repoPath: tab.repoPath, canFetch, store })
+  }
+  return targets
+}
+
+function refreshAllOpenRepos(): void {
+  const { tabs, repoStores } = useApp.getState()
+  const seen = new Set<string>()
+  for (const tab of tabs) {
+    if (tab.kind !== 'repo') continue
+    if (seen.has(tab.repoPath)) continue
+    seen.add(tab.repoPath)
+    const store = repoStores[tab.repoPath]
+    if (store) void store.getState().refresh('refs')
+  }
+}
 
 /**
- * Keeps a repository current while its tab is open: refresh when the window
- * regains focus (the user may have used a terminal meanwhile), and fetch
- * automatically on the interval chosen in preferences.
+ * Keeps every open repository current across tab switches and background windows:
+ * refreshes when the window regains focus, and fetches automatically on the
+ * interval chosen in preferences.
  */
-export function useRepoLifecycle(store: StoreApi<RepoState>): void {
+export function useReposLifecycle(): void {
   useEffect(() => {
-    const refresh = () => void store.getState().refresh('refs')
-    window.addEventListener('focus', refresh)
-
-    /** Fetch only when it is safe and useful: nothing else in progress, and the user is here. */
-    const autoFetch = () => {
-      const state = store.getState()
-      if (state.operation || state.remotes.length === 0 || useApp.getState().busy[state.path]) return
-      if (!document.hasFocus()) return
-      void fetch(store, { automatic: true })
+    const tick = () => {
+      const targets = collectTargets()
+      const { autoFetch: enabled, autoFetchInterval: intervalMinutes } = useApp.getState().settings
+      const due = scheduler.claimDue(targets, { enabled, intervalMinutes, now: Date.now() })
+      for (const target of due as ScheduledTarget[]) {
+        const store = target.store
+        if (!store) {
+          scheduler.finish(target.key, false, Date.now())
+          continue
+        }
+        void fetch(store, { automatic: true }).then(
+          (ok) => scheduler.finish(target.key, ok, Date.now()),
+          () => scheduler.finish(target.key, false, Date.now()),
+        )
+      }
     }
 
-    let timer: number | undefined
-    const schedule = () => {
-      window.clearInterval(timer)
-      const { autoFetch: enabled, autoFetchInterval } = useApp.getState().settings
-      if (enabled) timer = window.setInterval(autoFetch, Math.max(1, autoFetchInterval) * 60_000)
+    const onFocus = () => {
+      refreshAllOpenRepos()
+      tick()
     }
-    schedule()
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') tick()
+    }
+    const onOnline = () => {
+      scheduler.retryFailed()
+      tick()
+    }
+
+    tick()
+    const timer = window.setInterval(tick, TICK_MS)
+    window.addEventListener('focus', onFocus)
+    document.addEventListener('visibilitychange', onVisibility)
+    window.addEventListener('online', onOnline)
 
     const unsubscribe = useApp.subscribe((state, previous) => {
-      if (state.settings.autoFetch !== previous.settings.autoFetch || state.settings.autoFetchInterval !== previous.settings.autoFetchInterval) {
-        schedule()
+      if (
+        state.settings.autoFetch !== previous.settings.autoFetch ||
+        state.settings.autoFetchInterval !== previous.settings.autoFetchInterval ||
+        state.tabs !== previous.tabs
+      ) {
+        tick()
       }
     })
 
     return () => {
-      window.removeEventListener('focus', refresh)
       window.clearInterval(timer)
+      window.removeEventListener('focus', onFocus)
+      document.removeEventListener('visibilitychange', onVisibility)
+      window.removeEventListener('online', onOnline)
       unsubscribe()
     }
-  }, [store])
+  }, [])
 }
+
+export type { Tab }

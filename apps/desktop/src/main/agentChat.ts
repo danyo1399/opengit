@@ -26,6 +26,7 @@ import { isChatModelDisabled } from '../shared/settings'
 import type { AiModelRef, AiSettings, AppEvents } from '../shared/types'
 import { fallbackSessionMeta, parseAgentSessionMeta, SESSION_META_SYSTEM } from './ai'
 import type { AgentChatSessionHandle, AiBackend } from './aiBackend'
+import { recordActivityError } from './activity'
 import { logger } from './log'
 import { broadcast } from './rpc'
 
@@ -206,7 +207,10 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
         await task()
       })
       .catch((error: unknown) => {
-        if (!closed) log.warn('could not persist chat session data', { error })
+        if (!closed) {
+          log.warn('could not persist chat session data', { error })
+          recordActivityError({ label: 'Agent chat', detail: 'Persist session data', error })
+        }
       })
   }
 
@@ -546,6 +550,7 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
     })()
     pending.catch((error: unknown) => {
       log.error('session failed to hydrate', { sessionId: meta.id, cwd: meta.cwd, error })
+      recordActivityError({ scope: meta.cwd ? 'repository' : 'application', repoPath: meta.cwd || null, label: 'Agent chat', detail: 'Hydrate session', error })
       liveSessions.delete(meta.id)
       resolvedLive.delete(meta.id)
     })
@@ -571,6 +576,7 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
     })
     pending.catch((error: unknown) => {
       log.error('session failed to start', { cwd, sessionId: id, error })
+      recordActivityError({ scope: cwd ? 'repository' : 'application', repoPath: cwd || null, label: 'Agent chat', detail: 'Start session', error })
       liveSessions.delete(id)
       resolvedLive.delete(id)
     })
@@ -709,6 +715,7 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
       // The run is reported by its events; the call returns once it has started.
       session.handle.prompt(message, images).catch((error: unknown) => {
         log.error('prompt failed', { cwd: session.cwd, sessionId: session.id, model, error })
+        recordActivityError({ scope: session.cwd ? 'repository' : 'application', repoPath: session.cwd || null, label: 'Agent chat', detail: session.title || 'Prompt', error })
         emit(session, { type: 'notice', tone: 'error', text: error instanceof Error ? error.message : String(error) })
         emit(session, { type: 'settled', aborted: false })
       })

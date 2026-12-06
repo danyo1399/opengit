@@ -3,8 +3,9 @@
  * Kept in memory for as long as the app runs; the oldest first, and no more
  * than a screenful of screensful.
  */
+import path from 'node:path'
 import type { ActivityEntry, ActivityScope } from '../shared/activity'
-import { broadcast } from './rpc'
+import { redact } from './logFile'
 
 /** How many lines are kept of each log. */
 const MAX = 1000
@@ -13,6 +14,27 @@ const application: ActivityEntry[] = []
 const repositories = new Map<string, ActivityEntry[]>()
 let nextId = 1
 let extended = false
+let broadcaster: ((entry: ActivityEntry) => void) | null = null
+
+/** Connect a listener that forwards newly recorded entries to open windows. */
+export function setActivityBroadcaster(fn: ((entry: ActivityEntry) => void) | null): void {
+  broadcaster = fn
+}
+
+const normalizeRepo = (repoPath?: string | null): string | null => {
+  if (typeof repoPath !== 'string' || repoPath === '') return null
+  return path.normalize(repoPath)
+}
+
+const errorMessageOf = (error: unknown): string => {
+  if (error instanceof Error) return error.message || error.name
+  if (typeof error === 'string') return error
+  try {
+    return JSON.stringify(error) ?? String(error)
+  } catch {
+    return String(error)
+  }
+}
 
 /** Whether every git call is logged, or only the operations on a repository. */
 export function setExtendedActivityLog(value: boolean): void {
@@ -22,23 +44,66 @@ export function setExtendedActivityLog(value: boolean): void {
 export const isExtendedActivityLog = (): boolean => extended
 
 function push(entry: Omit<ActivityEntry, 'id'>): ActivityEntry {
-  const line = { ...entry, id: nextId++ }
-  const log = entry.scope === 'application' ? application : repositories.get(entry.repoPath ?? '') ?? []
+  const normalizedRepo = entry.scope === 'repository' ? normalizeRepo(entry.repoPath) : null
+  const scope: ActivityScope = normalizedRepo ? 'repository' : 'application'
+  const line: ActivityEntry = {
+    ...entry,
+    scope,
+    repoPath: normalizedRepo,
+    error: entry.error ? redact(entry.error) : '',
+    id: nextId++,
+  }
+  const log = scope === 'application' ? application : repositories.get(normalizedRepo!) ?? []
   log.push(line)
   if (log.length > MAX) log.splice(0, log.length - MAX)
-  if (entry.scope === 'repository') repositories.set(entry.repoPath ?? '', log)
-  broadcast('activity:entry', { entry: line })
+  if (scope === 'repository') repositories.set(normalizedRepo!, log)
+  broadcaster?.(line)
   return line
+}
+
+/** Record an error from background or system code into the activity log. */
+export function recordActivityError(input: {
+  scope?: ActivityScope
+  repoPath?: string | null
+  label: string
+  detail?: string
+  error: unknown
+  durationMs?: number
+  at?: number
+}): ActivityEntry {
+  const normalizedRepo = normalizeRepo(input.repoPath)
+  const scope: ActivityScope = normalizedRepo ? (input.scope ?? 'repository') : 'application'
+  return push({
+    scope,
+    repoPath: normalizedRepo,
+    at: input.at ?? Date.now(),
+    label: input.label,
+    detail: input.detail ?? '',
+    durationMs: input.durationMs ?? 0,
+    ok: false,
+    error: errorMessageOf(input.error),
+  })
 }
 
 /** The lines kept of one log, the oldest first. */
 export function activityLog(scope: ActivityScope, repoPath?: string): ActivityEntry[] {
-  return scope === 'application' ? [...application] : [...(repositories.get(repoPath ?? '') ?? [])]
+  if (scope === 'application') return [...application]
+  const normalizedRepo = normalizeRepo(repoPath)
+  return normalizedRepo ? [...(repositories.get(normalizedRepo) ?? [])] : []
+}
+
+/** Repository paths that currently have recorded entries in the activity log. */
+export function activityRepositories(): string[] {
+  return [...repositories.keys()]
 }
 
 export function clearActivity(scope: ActivityScope, repoPath?: string): void {
-  if (scope === 'application') application.splice(0)
-  else repositories.delete(repoPath ?? '')
+  if (scope === 'application') {
+    application.splice(0)
+    return
+  }
+  const normalizedRepo = normalizeRepo(repoPath)
+  if (normalizedRepo) repositories.delete(normalizedRepo)
 }
 
 export { push as recordActivity }
