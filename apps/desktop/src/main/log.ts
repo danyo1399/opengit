@@ -19,6 +19,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { onGitCommand, type GitCommandRecord } from '@opengit/core/git'
 import { formatLine, levelRank, parseLogLevel, RollingLog, type LogLevel } from './logFile'
+import { appVersion } from './version'
 
 export type { LogLevel }
 
@@ -92,7 +93,7 @@ export function startLogging(options: { dir: string; profileId: string; isDefaul
   file.prune()
   log.info('session started', {
     pid: process.pid,
-    version: app.getVersion(),
+    version: appVersion(),
     packaged: app.isPackaged,
     profile: options.profileId,
     electron: process.versions.electron,

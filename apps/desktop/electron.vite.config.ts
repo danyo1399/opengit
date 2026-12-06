@@ -1,4 +1,5 @@
 import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
 import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
 import { defineConfig, externalizeDepsPlugin } from 'electron-vite'
@@ -120,6 +121,31 @@ function runtimePackage(name: string): Plugin {
   }
 }
 
+/**
+ * What the app shows next to its version when the build is not a tagged release: the short
+ * commit it was built from, with `-dirty` appended when the working tree had changes. Empty
+ * on a clean release tag — a release build shows the plain version — and when git is not around.
+ */
+function buildIdentity(): string {
+  try {
+    const root = resolve(import.meta.dirname, '../..')
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: root, stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim()
+    const sha = git('rev-parse', '--short', 'HEAD')
+    try {
+      git('describe', '--tags', '--exact-match', '--match', 'v[0-9]*.[0-9]*.[0-9]*')
+      // Release builds in CI set version/maintainer fields in apps/desktop/package.json before building.
+      const dirty = git('status', '--porcelain', '--', '.', ':!apps/desktop/package.json') !== ''
+      return dirty ? `${sha}-dirty` : ''
+    } catch {
+      // not a release-tagged commit
+    }
+    const dirty = git('status', '--porcelain') === '' ? '' : '-dirty'
+    return `${sha}${dirty}`
+  } catch {
+    return ''
+  }
+}
+
 function alias(): { alias: Record<string, string> } {
   return {
     alias: {
@@ -133,6 +159,8 @@ export default defineConfig({
   main: {
     // The core is TypeScript source, so it must be bundled rather than externalized.
     plugins: [externalizeDepsPlugin({ exclude: ['@opengit/core'] }), runtimePackage('@earendil-works/pi-coding-agent'), nodePty()],
+    // Which commit the app was built from, shown next to the version unless the commit is tagged.
+    define: { 'process.env.OPENGIT_GIT_BUILD': JSON.stringify(buildIdentity()) },
     resolve: alias(),
   },
   preload: {

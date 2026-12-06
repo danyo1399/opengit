@@ -42,7 +42,8 @@ test.skipIf(!existsSync(packaged))('the packaged app starts and can use git', as
     if (!info.ok) throw new Error(info.error.message)
     expect(info.value.git).toMatch(/^git version \d+\.\d+\.\d+/)
     expect(info.value.gitPath).not.toBe('git')
-    expect(info.value.version).toBe('0.1.0')
+    // A build from an untagged commit, which local builds are, shows the commit next to the version.
+    expect(info.value.version).toMatch(/^0\.1\.0( \([0-9a-f]{7,}(-dirty)?\))?$/)
 
     // The built-in terminal needs native code, which is loaded from outside the app's archive.
     const folder = await mkdtemp(path.join(os.tmpdir(), 'opengit-e2e-packaged-terminal-'))

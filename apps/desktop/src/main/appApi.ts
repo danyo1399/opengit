@@ -22,6 +22,7 @@ import { listAgents, listEditors, listTerminals, openInEditor, openTerminal } fr
 import { agentPlugins, installAgentPlugin, uninstallAgentPlugin } from './agentPlugins'
 import { trustAgentWorkspace } from './agentTrust'
 import { showSystemNotification } from './notifications'
+import { appVersion } from './version'
 
 const MAX_RECENT_REPOS = 30
 const RECENT_FILE = 'recent-repos.json'
@@ -71,7 +72,7 @@ export function createAppApi(context: AppApiContext): AppApi {
   const api: AppApi = {
     async getInfo(): Promise<AppInfo> {
       return {
-        version: app.getVersion(),
+        version: appVersion(),
         electron: process.versions.electron ?? '',
         node: process.versions.node ?? '',
         chrome: process.versions.chrome ?? '',

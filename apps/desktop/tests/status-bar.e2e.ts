@@ -27,7 +27,8 @@ describe('the status bar', () => {
     const bar = page.getByTestId('status-bar')
 
     const version = await app.electron.evaluate(({ app: electronApp }) => electronApp.getVersion())
-    expect(await page.getByTestId('status-version').innerText()).toBe(version)
+    const escaped = version.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    expect(await page.getByTestId('status-version').innerText()).toMatch(new RegExp(`^${escaped}( \\([0-9a-f]{7,}(-dirty)?\\))?$`))
 
     await bar.getByRole('button', { name: 'Activity log' }).click()
     await page.getByTestId('activity-view').waitFor()
