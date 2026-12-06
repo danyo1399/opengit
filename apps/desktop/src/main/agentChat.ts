@@ -163,8 +163,10 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
   const resolvedLive = new Map<string, LiveSession>()
   const activeByCwd = new Map<string, string>()
   const approvals = new Map<string, PendingApproval>()
-  const dirtyTranscripts = new Set<string>()
-  let indexDirty = false
+  const dirtyTranscripts = new Map<string, number>()
+  let transcriptWriteSeq = 0
+  let indexDirtySeq = 0
+  let indexWriteSeq = 0
   let loadedPromise: Promise<void> | null = null
   let writeQueue: Promise<void> = Promise.resolve()
   let tempSeq = 0
@@ -211,27 +213,29 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
   function saveIndex(): void {
     const paths = storagePaths()
     if (!paths || closed) return
-    indexDirty = true
+    const seq = ++indexWriteSeq
+    indexDirtySeq = seq
     const snapshot = JSON.stringify([...records.values()], null, 2) + '\n'
     enqueueWrite(async () => {
       await writeAtomic(paths.indexFile, snapshot)
-      indexDirty = false
+      if (!closed && indexDirtySeq === seq) indexDirtySeq = 0
     })
   }
 
   function saveTranscript(session: LiveSession): void {
     const paths = storagePaths()
     if (!paths || !session.committed || closed) return
-    dirtyTranscripts.add(session.id)
+    const seq = ++transcriptWriteSeq
+    dirtyTranscripts.set(session.id, seq)
     const file = path.join(paths.transcriptsDir, `${session.id}.json`)
     const snapshot = JSON.stringify(session.transcript)
     enqueueWrite(async () => {
       if (!records.has(session.id)) {
-        dirtyTranscripts.delete(session.id)
+        if (dirtyTranscripts.get(session.id) === seq) dirtyTranscripts.delete(session.id)
         return
       }
       await writeAtomic(file, snapshot)
-      dirtyTranscripts.delete(session.id)
+      if (!closed && dirtyTranscripts.get(session.id) === seq) dirtyTranscripts.delete(session.id)
     })
   }
 
@@ -812,6 +816,7 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
       }
       const existing = records.get(sessionId)
       records.delete(sessionId)
+      dirtyTranscripts.delete(sessionId)
       if (activeByCwd.get(norm) === sessionId) activeByCwd.delete(norm)
       saveIndex()
 
@@ -871,7 +876,7 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
       const paths = storagePaths()
       const finalSnapshots: [string, string][] = []
       if (paths) {
-        if (indexDirty || records.size > 0) {
+        if (indexDirtySeq !== 0 || records.size > 0) {
           for (const session of resolvedLive.values()) {
             if (session.committed) syncRecord(session)
           }

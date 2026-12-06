@@ -798,6 +798,8 @@ describe('createAgentChatApi multi-session manager and persistence', () => {
         archived: true,
         unread: false,
       })
+      const reopened = await chat2.api.open(cwd, s1.id)
+      expect(reopened.transcript.items.some((i) => i.kind === 'assistant' && i.text.includes(`Reply to: prompt ${attempt}`))).toBe(true)
 
       await chat2.api.delete(cwd, s1.id)
       chat2.shutdown()
@@ -812,6 +814,54 @@ describe('createAgentChatApi multi-session manager and persistence', () => {
       expect((await chat3.api.list(cwd)).sessions).toHaveLength(0)
       chat3.shutdown()
       await chat3.flush()
+    }
+  })
+
+  it('persists latest transcript on shutdown even after an earlier queued transcript write completes', async () => {
+    const cwd = '/tmp/repo-transcript-seq-race'
+    for (let attempt = 0; attempt < 10; attempt++) {
+      const storageDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-chat-seq-'))
+      let chat1: ReturnType<typeof createAgentChatApi> | null = null
+      let chat2: ReturnType<typeof createAgentChatApi> | null = null
+      cleanups.push(async () => {
+        chat1?.shutdown()
+        chat2?.shutdown()
+        if (chat1) await chat1.flush()
+        if (chat2) await chat2.flush()
+        await fs.rm(storageDir, { recursive: true, force: true })
+      })
+
+      const { backend: b1 } = createMockBackend({
+        onPrompt: async (_id, _message, emit) => {
+          emit({ type: 'text', delta: 'Final assistant reply' })
+          emit({ type: 'message_end' })
+          emit({ type: 'settled', aborted: false })
+        },
+      })
+      chat1 = createAgentChatApi({ backend: b1, storageDir: () => storageDir, emitEvent: () => undefined })
+      const s1 = await chat1.api.create(cwd)
+      await chat1.api.prompt(cwd, `prompt ${attempt}`, [], s1.id)
+
+      const transcriptFile = path.join(storageDir, 'transcripts', `${s1.id}.json`)
+      await viWaitFor(async () => {
+        const info = await chat1!.api.open(cwd, s1.id)
+        if (info.transcript.busy) return undefined
+        const exists = await fs
+          .stat(transcriptFile)
+          .then(() => true)
+          .catch(() => false)
+        return exists ? true : undefined
+      })
+
+      chat1.shutdown()
+      await chat1.flush()
+
+      const { backend: b2 } = createMockBackend()
+      chat2 = createAgentChatApi({ backend: b2, storageDir: () => storageDir, emitEvent: () => undefined })
+      const reopened = await chat2.api.open(cwd, s1.id)
+      expect(reopened.transcript.items.some((i) => i.kind === 'assistant' && i.text.includes('Final assistant reply'))).toBe(true)
+      chat2.shutdown()
+      await chat2.flush()
     }
   })
 })
