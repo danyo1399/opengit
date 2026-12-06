@@ -96,6 +96,8 @@ export interface AiCatalogProvider {
 export interface AgentConfig {
   /** Start the agent with CLI arguments that allow all tool calls without prompting. */
   allowAllTools: boolean
+  /** Default model passed to the agent when starting a new session; omitted to use the agent's own default. */
+  defaultModel?: string
 }
 
 /** Agent sessions, as the Agents view starts and shows them. */

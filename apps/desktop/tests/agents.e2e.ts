@@ -1566,6 +1566,123 @@ describe('per-agent configuration', () => {
     expect(secondClaude).toContain('--settings')
     expect(secondClaude).toContain('--dangerously-skip-permissions')
   })
+
+  test('configures per-agent default models in Preferences and passes them when starting sessions', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First')
+      await fs.mkdir(f.path('bin'), { recursive: true })
+      const loggerScript = (logFile: string) =>
+        [
+          '#!/usr/bin/env node',
+          'const fs = require("node:fs")',
+          `fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ argv: process.argv.slice(2), opencodeConfig: process.env.OPENCODE_CONFIG_CONTENT ?? null }) + "\\n")`,
+          'setInterval(() => {}, 1000)',
+          '',
+        ].join('\n')
+      await fs.writeFile(path.join(f.path('bin'), 'claude'), loggerScript(f.path('claude-calls.jsonl')))
+      await fs.chmod(path.join(f.path('bin'), 'claude'), 0o755)
+      await fs.writeFile(path.join(f.path('bin'), 'opencode'), loggerScript(f.path('opencode-calls.jsonl')))
+      await fs.chmod(path.join(f.path('bin'), 'opencode'), 0o755)
+      await fs.mkdir(f.path('home'), { recursive: true })
+    })
+    type LoggedCall = { argv: string[]; opencodeConfig: string | null }
+    const readCalls = (file: string) =>
+      fs
+        .readFile(fixture.path(file), 'utf8')
+        .then((text) => text.trim().split('\n').filter(Boolean).map((line) => JSON.parse(line) as LoggedCall))
+        .catch(() => [] as LoggedCall[])
+
+    app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin'), home: fixture.path('home') })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('graph-row').first().waitFor()
+
+    const openAgentPrefs = async () => {
+      if (await page.getByRole('tab', { name: 'Preferences' }).count()) await page.getByRole('tab', { name: 'Preferences' }).click()
+      else await page.getByRole('tablist', { name: 'Open repositories' }).getByRole('button', { name: 'Preferences', exact: true }).click()
+      await page.getByRole('navigation', { name: 'Preferences sections' }).getByRole('button', { name: 'Agents', exact: true }).click()
+      await page.getByTestId('preferences-agents').waitFor()
+    }
+
+    const readConfigs = () =>
+      page.evaluate(async () => {
+        const result = await window.opengit.invoke<{ agents: { configs: Record<string, { allowAllTools: boolean; defaultModel?: string }> } }>('app.getSettings', [])
+        return result.ok ? result.value.agents.configs : {}
+      })
+
+    await openAgentPrefs()
+    const prefs = page.getByTestId('preferences-agents')
+    const claudeModelInput = prefs.getByTestId('agent-default-model-claude')
+    await claudeModelInput.fill('  claude-sonnet-4-5  ')
+    await claudeModelInput.press('Enter')
+
+    const opencodeModelInput = prefs.getByTestId('agent-default-model-opencode')
+    await opencodeModelInput.fill('anthropic/claude-sonnet-4-5')
+    await opencodeModelInput.press('Enter')
+
+    await expect
+      .poll(readConfigs)
+      .toEqual({
+        claude: { allowAllTools: false, defaultModel: 'claude-sonnet-4-5' },
+        opencode: { allowAllTools: false, defaultModel: 'anthropic/claude-sonnet-4-5' },
+      })
+
+    // Toggling allowAllTools preserves defaultModel.
+    await prefs.getByTestId('agent-allow-all-claude').click()
+    await expect
+      .poll(readConfigs)
+      .toEqual({
+        claude: { allowAllTools: true, defaultModel: 'claude-sonnet-4-5' },
+        opencode: { allowAllTools: false, defaultModel: 'anthropic/claude-sonnet-4-5' },
+      })
+
+    await page.locator('[data-tab-id^="repo:"]').first().click()
+    await showAgents(page)
+
+    const startAgentFromCard = async (menuLabel: string) => {
+      await page.getByTestId('agent-card').first().getByRole('button', { name: 'Worktree actions' }).click()
+      await page.getByRole('menuitem', { name: 'Start Agent Session' }).hover()
+      await page.getByRole('menuitem', { name: menuLabel }).click()
+    }
+
+    await startAgentFromCard('Claude Code')
+    await waitFor(() => readCalls('claude-calls.jsonl'), (calls) => calls.length === 1, 'claude to start with default model')
+    const claudeCall = (await readCalls('claude-calls.jsonl'))[0]
+    expect(claudeCall.argv).toContain('--settings')
+    expect(claudeCall.argv).toContain('--dangerously-skip-permissions')
+    const modelIdx = claudeCall.argv.indexOf('--model')
+    expect(modelIdx).toBeGreaterThan(-1)
+    expect(claudeCall.argv[modelIdx + 1]).toBe('claude-sonnet-4-5')
+
+    await startAgentFromCard('OpenCode')
+    await waitFor(() => readCalls('opencode-calls.jsonl'), (calls) => calls.length === 1, 'opencode to start with default model')
+    const opencodeCall = (await readCalls('opencode-calls.jsonl'))[0]
+    expect(opencodeCall.argv.filter((arg) => arg === '--standalone')).toHaveLength(1)
+    expect(opencodeCall.opencodeConfig).not.toBeNull()
+    expect(JSON.parse(opencodeCall.opencodeConfig!)).toEqual({
+      plugins: [expect.any(String)],
+      model: 'anthropic/claude-sonnet-4-5',
+    })
+
+    // Clearing defaultModel preserves allowAllTools, and disabling allowAllTools removes the entry.
+    await openAgentPrefs()
+    await claudeModelInput.fill('')
+    await claudeModelInput.press('Enter')
+    await expect
+      .poll(readConfigs)
+      .toEqual({
+        claude: { allowAllTools: true },
+        opencode: { allowAllTools: false, defaultModel: 'anthropic/claude-sonnet-4-5' },
+      })
+
+    await prefs.getByTestId('agent-allow-all-claude').click()
+    await expect
+      .poll(readConfigs)
+      .toEqual({
+        opencode: { allowAllTools: false, defaultModel: 'anthropic/claude-sonnet-4-5' },
+      })
+  })
 })
 
 describe('auto-naming and context-menu session rename', () => {

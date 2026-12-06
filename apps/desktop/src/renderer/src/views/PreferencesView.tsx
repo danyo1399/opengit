@@ -1,9 +1,9 @@
 import { useEffect, useState, type ReactNode } from 'react'
 import { RefreshCw } from 'lucide-react'
-import type { AgentInfo, AppInfo, CustomTerminalConfig, EditorInfo, GitHubAccount, GitHubAccounts, GitHubDeviceSignIn, TerminalInfo } from '@shared/types'
+import type { AgentConfig, AgentInfo, AppInfo, CustomTerminalConfig, EditorInfo, GitHubAccount, GitHubAccounts, GitHubDeviceSignIn, TerminalInfo } from '@shared/types'
 import { PREVIEW_FEATURES, visibleGraphColumnCount, type GraphColumnKey } from '@shared/settings'
 import { DEFAULT_IGNORED_ARTIFACT_PATTERNS, parseIgnoredArtifactPatternsText } from '@shared/worktreeStatus'
-import { AGENTS } from '@shared/agents'
+import { AGENTS, type AgentDef } from '@shared/agents'
 import { BUILTIN_TERMINAL, CUSTOM_TERMINAL, EXTERNAL_TERMINAL, SYSTEM_TERMINAL, customTerminalLabel } from '@shared/terminals'
 import { DEFAULT_PROFILE, profileIdentity } from '@shared/profiles'
 import { DEFAULT_GITFLOW, type DiffToolInfo, type GitflowConfig, type HookInfo, type SigningConfig, type SigningKey, type SshKey } from '@opengit/core'
@@ -1247,6 +1247,97 @@ function AiSection() {
   return <AiPreferences />
 }
 
+function AgentConfigCard({
+  agent,
+  info,
+  config,
+  onChange,
+}: {
+  agent: AgentDef
+  info?: AgentInfo
+  config?: AgentConfig
+  onChange: (patch: { allowAllTools?: boolean; defaultModel?: string }) => void
+}) {
+  const savedModel = config?.defaultModel ?? ''
+  const [model, setModel] = useState(savedModel)
+  useEffect(() => setModel(savedModel), [savedModel])
+
+  const saveModel = () => {
+    const trimmed = model.trim()
+    setModel(trimmed)
+    if (trimmed !== savedModel) onChange({ defaultModel: trimmed })
+  }
+
+  const hasArgs = Boolean(agent.allowAllToolsArgs?.length)
+  return (
+    <div className="og-agent-config" data-testid="agent-config" data-agent={agent.id}>
+      <div className="og-agent-config__head">
+        <span className="og-agent-config__name">{agent.name}</span>
+        {info && !info.available && <span className="og-muted">not installed</span>}
+      </div>
+      <div className="og-agent-config__body">
+        <div className="og-pref__row">
+          <div className="og-pref__label">
+            <div>Default model</div>
+            <div className="og-hint">
+              Leave empty for the agent’s default ·{' '}
+              {agent.modelFlag ? (
+                <>
+                  passes <span className="og-pref__mono">{agent.modelFlag} &lt;model&gt;</span>
+                </>
+              ) : (
+                <>
+                  sets <span className="og-pref__mono">model</span> in <span className="og-pref__mono">OPENCODE_CONFIG_CONTENT</span>
+                </>
+              )}
+            </div>
+          </div>
+          <div className="og-pref__control">
+            <TextField
+              mono
+              aria-label={`Default model for ${agent.name}`}
+              data-testid={`agent-default-model-${agent.id}`}
+              placeholder={agent.modelPlaceholder ?? 'Default'}
+              value={model}
+              onChange={(event) => setModel(event.target.value)}
+              onBlur={saveModel}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter') event.currentTarget.blur()
+              }}
+            />
+          </div>
+        </div>
+        <div className="og-pref__row">
+          <div className="og-pref__label">
+            <div>Allow all tool calls{agent.allowAllToolsLabel ? ` (${agent.allowAllToolsLabel})` : ''}</div>
+            <div className="og-hint">
+              {hasArgs ? (
+                <>
+                  Passes <span className="og-pref__mono">{agent.allowAllToolsArgs!.join(' ')}</span>
+                </>
+              ) : (
+                agent.allowAllToolsNote ?? 'No allow-all-tools flag available.'
+              )}
+            </div>
+          </div>
+          <div className="og-pref__control">
+            {hasArgs ? (
+              <Toggle
+                checked={Boolean(config?.allowAllTools)}
+                onChange={(allowAllTools) => onChange({ allowAllTools })}
+                label={`Allow all tool calls for ${agent.name}`}
+                testId={`agent-allow-all-${agent.id}`}
+              />
+            ) : (
+              <span className="og-hint">Always allowed</span>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  )
+}
+
 /** The profiles, each a set of preferences, repositories and open tabs of its own. Switching restarts the app. */
 /** Agent sessions: how the graph shows their worktrees, which agent starts, and what runs before it. */
 function AgentsSection({ repoPath }: { repoPath?: string }) {
@@ -1282,11 +1373,16 @@ function AgentsSection({ repoPath }: { repoPath?: string }) {
   const hasCustomIgnoredPatterns =
     savedIgnoredPatterns.length !== DEFAULT_IGNORED_ARTIFACT_PATTERNS.length ||
     savedIgnoredPatterns.some((item, index) => item !== DEFAULT_IGNORED_ARTIFACT_PATTERNS[index])
-  const setAgentAllowAllTools = (agentId: string, allowAllTools: boolean) => {
+  const updateAgentConfig = (agentId: string, patch: { allowAllTools?: boolean; defaultModel?: string }) => {
     const configs = { ...agents.configs }
-    const next = { ...(configs[agentId] ?? { allowAllTools: false }), allowAllTools }
-    if (!next.allowAllTools) delete configs[agentId]
-    else configs[agentId] = next
+    const current = configs[agentId] ?? { allowAllTools: false }
+    const allowAllTools = patch.allowAllTools ?? current.allowAllTools
+    const defaultModel = (patch.defaultModel ?? current.defaultModel ?? '').trim()
+    if (!allowAllTools && !defaultModel) {
+      delete configs[agentId]
+    } else {
+      configs[agentId] = { allowAllTools, ...(defaultModel ? { defaultModel } : {}) }
+    }
     void update({ agents: { configs } })
   }
   const customConfigured = Boolean(settings.customTerminal.command.trim())
@@ -1382,42 +1478,19 @@ function AgentsSection({ repoPath }: { repoPath?: string }) {
       </Group>
       <Group title="Per-agent configuration">
         <p className="og-hint">
-          Configure startup options for each coding agent. Allowing all tool calls starts and resumes sessions with the agent’s flag to skip permission prompts.
+          Configure startup options for each coding agent. Default model is passed when starting new sessions; allowing all tool calls starts and resumes sessions with the agent’s flag to skip permission prompts.
         </p>
-        {AGENTS.map((agent) => {
-          const info = installed.find((item) => item.id === agent.id)
-          const hasArgs = Boolean(agent.allowAllToolsArgs?.length)
-          return (
-            <div key={agent.id} className="og-pref__row" data-testid="agent-config" data-agent={agent.id}>
-              <div className="og-pref__label">
-                <div>
-                  {agent.name}
-                  {info && !info.available && <span className="og-muted"> · not installed</span>}
-                </div>
-                {hasArgs ? (
-                  <div className="og-hint">
-                    Allow all tool calls{agent.allowAllToolsLabel ? ` (${agent.allowAllToolsLabel})` : ''} · passes{' '}
-                    <span className="og-pref__mono">{agent.allowAllToolsArgs!.join(' ')}</span>
-                  </div>
-                ) : (
-                  <div className="og-hint">{agent.allowAllToolsNote ?? 'No allow-all-tools flag available.'}</div>
-                )}
-              </div>
-              <div className="og-pref__control">
-                {hasArgs ? (
-                  <Toggle
-                    checked={Boolean(agents.configs[agent.id]?.allowAllTools)}
-                    onChange={(next) => setAgentAllowAllTools(agent.id, next)}
-                    label={`Allow all tool calls for ${agent.name}`}
-                    testId={`agent-allow-all-${agent.id}`}
-                  />
-                ) : (
-                  <span className="og-hint">Always allowed</span>
-                )}
-              </div>
-            </div>
-          )
-        })}
+        <div className="og-agent-configs">
+          {AGENTS.map((agent) => (
+            <AgentConfigCard
+              key={agent.id}
+              agent={agent}
+              info={installed.find((item) => item.id === agent.id)}
+              config={agents.configs[agent.id]}
+              onChange={(patch) => updateAgentConfig(agent.id, patch)}
+            />
+          ))}
+        </div>
       </Group>
       <Group title="Agent plugins">
         <p className="og-hint">{PLUGINS_HINT}</p>

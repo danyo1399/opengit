@@ -74,11 +74,12 @@ const agentName = (session: Session): string => {
 export function sessionCommand(
   session: Session,
   settings?: string,
-  options?: { cwd?: string; platform?: string; allowAllTools?: boolean; trustPaths?: readonly string[] },
+  options?: { cwd?: string; platform?: string; allowAllTools?: boolean; trustPaths?: readonly string[]; model?: string },
 ): string {
   const task = session.task.trim()
   const agent = AGENTS.find((item) => item.id === session.agent)
-  const status = settings ? agentStatusArgs(agent?.hooks, settings) : { env: [], args: [] }
+  const model = options?.model?.trim() || undefined
+  const status = settings ? agentStatusArgs(agent?.hooks, settings, { model }) : { env: [], args: [] }
   const hasPromptOrFiles = Boolean(task || session.promptFile || session.attachments?.length)
   // Without a task or attachments the agent is started alone (still carrying `--name` when set), and waits for one in the terminal.
   const start = agent
@@ -90,6 +91,8 @@ export function sessionCommand(
         platform: options?.platform,
         allowAllTools: options?.allowAllTools,
         trustPaths: options?.trustPaths,
+        // OpenCode's model is already merged into OPENCODE_CONFIG_CONTENT by agentStatusArgs when status hooks are active.
+        model: agent.hooks === 'opencode' && settings ? undefined : model,
       })].join(' ')
     : hasPromptOrFiles
       ? customAgentCommand(session.command.trim(), task, { promptFile: session.promptFile, platform: options?.platform })
@@ -174,6 +177,10 @@ export const setupCommandsFor = (repoPath: string): string => useApp.getState().
 /** Whether the user configured `agentId` to allow all tool calls without prompting. */
 export const allowAllToolsFor = (agentId: string): boolean => Boolean(useApp.getState().settings.agents.configs[agentId]?.allowAllTools)
 
+/** The configured default model for `agentId`, or undefined when using the agent's own default. */
+export const defaultModelFor = (agentId: string): string | undefined =>
+  useApp.getState().settings.agents.configs[agentId]?.defaultModel?.trim() || undefined
+
 /** The agent the Start button starts: the one chosen last, if it is still installed; else the first installed. */
 export function defaultAgent(agents: readonly AgentInfo[]): AgentInfo | undefined {
   const chosen = useApp.getState().settings.agents.defaultAgent
@@ -225,6 +232,7 @@ async function run(store: StoreApi<RepoState>, session: Session, cwd: string, te
       platform,
       allowAllTools: allowAllToolsFor(session.agent),
       trustPaths,
+      model: defaultModelFor(session.agent),
     })
     await api.app
       .openTerminal(cwd, target.terminalId, { command })
@@ -256,6 +264,7 @@ async function run(store: StoreApi<RepoState>, session: Session, cwd: string, te
         platform,
         allowAllTools: allowAllToolsFor(session.agent),
         trustPaths,
+        model: defaultModelFor(session.agent),
       }),
     )
   }

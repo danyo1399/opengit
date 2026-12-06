@@ -16,12 +16,16 @@ export type SettingsPatch = Partial<Omit<AppSettings, 'graph' | 'ai' | 'agents' 
 export function mergeSettings(current: AppSettings, patch: SettingsPatch): AppSettings {
   const ai: AiSettings = { ...current.ai, ...(patch.ai ?? {}) }
   if (!ai.chatDisabledModels?.length) delete ai.chatDisabledModels
+  const agents: AgentSettings = { ...current.agents, ...(patch.agents ?? {}) }
+  if (patch.agents?.configs !== undefined) {
+    agents.configs = normalizeAgentConfigs(patch.agents.configs)
+  }
   return {
     ...current,
     ...patch,
     graph: { ...current.graph, ...(patch.graph ?? {}) },
     ai,
-    agents: { ...current.agents, ...(patch.agents ?? {}) },
+    agents,
     customTerminal: { ...current.customTerminal, ...(patch.customTerminal ?? {}) },
     previewFeatures: { ...current.previewFeatures, ...(patch.previewFeatures ?? {}) },
   }
@@ -336,8 +340,12 @@ export function normalizeAgentConfigs(raw: unknown): Record<string, AgentConfig>
   for (const [id, entry] of Object.entries(raw as Record<string, unknown>)) {
     const key = id.trim()
     if (!key || !entry || typeof entry !== 'object' || Array.isArray(entry)) continue
-    const allowAllTools = (entry as { allowAllTools?: unknown }).allowAllTools === true
-    if (allowAllTools) result[key] = { allowAllTools: true }
+    const obj = entry as { allowAllTools?: unknown; defaultModel?: unknown }
+    const allowAllTools = obj.allowAllTools === true
+    const defaultModel = typeof obj.defaultModel === 'string' ? obj.defaultModel.trim() : ''
+    if (allowAllTools || defaultModel) {
+      result[key] = { allowAllTools, ...(defaultModel ? { defaultModel } : {}) }
+    }
   }
   return result
 }

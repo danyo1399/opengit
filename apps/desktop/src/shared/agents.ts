@@ -20,6 +20,8 @@ export interface AgentLaunchOptions {
   allowAllTools?: boolean
   /** Resolved workspace paths to pre-trust via CLI flags where supported (e.g. Antigravity CLI, Codex). */
   trustPaths?: readonly string[]
+  /** Model identifier passed when starting a new session; omitted to use the agent's own default. */
+  model?: string
 }
 
 export interface AgentDef {
@@ -45,22 +47,26 @@ export interface AgentDef {
   allowAllToolsLabel?: string
   /** Explanation when the agent has no separate allow-all-tools flag. */
   allowAllToolsNote?: string
+  /** CLI flag to select the model on startup (e.g. `--model`). */
+  modelFlag?: string
+  /** Example placeholder shown for the default model input in Preferences. */
+  modelPlaceholder?: string
 }
 
 // Each line is how the agent's own command line takes a starting task, checked
 // against `--help` where the agent was at hand to run it. `hooks` is where the agent's own hooks reference
 // says it can be told to run a command at the moments of its session.
 export const AGENTS: readonly AgentDef[] = [
-  { id: 'claude', name: 'Claude Code', command: 'claude', resumeArgs: ['--resume'], hooks: 'claude', attachMode: 'prompt-paths', addDirFlag: '--add-dir', nameFlag: '--name', allowAllToolsArgs: ['--dangerously-skip-permissions'] },
-  { id: 'cursor', name: 'Cursor', command: 'cursor-agent', resumeArgs: ['--resume'], attachMode: 'prompt-paths', addDirFlag: '--add-dir', allowAllToolsArgs: ['--force'] },
-  { id: 'codex', name: 'Codex', command: 'codex', resumeArgs: ['resume'], attachMode: 'codex-image', allowAllToolsArgs: ['--dangerously-bypass-approvals-and-sandbox'] },
+  { id: 'claude', name: 'Claude Code', command: 'claude', resumeArgs: ['--resume'], hooks: 'claude', attachMode: 'prompt-paths', addDirFlag: '--add-dir', nameFlag: '--name', allowAllToolsArgs: ['--dangerously-skip-permissions'], modelFlag: '--model', modelPlaceholder: 'e.g. sonnet or claude-sonnet-4-5' },
+  { id: 'cursor', name: 'Cursor', command: 'cursor-agent', resumeArgs: ['--resume'], attachMode: 'prompt-paths', addDirFlag: '--add-dir', allowAllToolsArgs: ['--force'], modelFlag: '--model', modelPlaceholder: 'e.g. sonnet-4-thinking or gpt-5' },
+  { id: 'codex', name: 'Codex', command: 'codex', resumeArgs: ['resume'], attachMode: 'codex-image', allowAllToolsArgs: ['--dangerously-bypass-approvals-and-sandbox'], modelFlag: '--model', modelPlaceholder: 'e.g. gpt-5.3-codex' },
   // Antigravity CLI takes an initial interactive prompt with --prompt-interactive (`-p`/`--prompt` is headless).
-  { id: 'antigravity', name: 'Antigravity CLI', command: 'agy', options: ['--prompt-interactive'], resumeArgs: ['--conversation'], attachMode: 'prompt-paths', addDirFlag: '--add-dir', allowAllToolsArgs: ['--dangerously-skip-permissions'], allowAllToolsLabel: 'Turbo mode' },
+  { id: 'antigravity', name: 'Antigravity CLI', command: 'agy', options: ['--prompt-interactive'], resumeArgs: ['--conversation'], attachMode: 'prompt-paths', addDirFlag: '--add-dir', allowAllToolsArgs: ['--dangerously-skip-permissions'], allowAllToolsLabel: 'Turbo mode', modelFlag: '--model', modelPlaceholder: 'e.g. gemini-2.5-pro' },
   // pi's command line: `pi [options] [messages...]`, interactive unless `--print`.
-  { id: 'pi', name: 'pi', command: 'pi', resumeArgs: ['--session-id'], hooks: 'pi', attachMode: 'at-args', nameFlag: '--name', allowAllToolsNote: 'pi already executes all tool calls without prompting.' },
+  { id: 'pi', name: 'pi', command: 'pi', resumeArgs: ['--session-id'], hooks: 'pi', attachMode: 'at-args', nameFlag: '--name', allowAllToolsNote: 'pi already executes all tool calls without prompting.', modelFlag: '--model', modelPlaceholder: 'e.g. openai/gpt-4o or sonnet:high' },
   // The positional argument of the OpenCode CLI is a folder; the task goes in --prompt.
-  { id: 'opencode', name: 'OpenCode', command: 'opencode', options: ['--prompt'], resumeArgs: ['--session'], hooks: 'opencode', attachMode: 'prompt-paths', allowAllToolsArgs: ['--auto'] },
-  { id: 'copilot', name: 'GitHub Copilot', command: 'copilot', options: ['-i'], resumeArgs: ['--resume'], attachMode: 'prompt-paths', allowAllToolsArgs: ['--allow-all-tools'] },
+  { id: 'opencode', name: 'OpenCode', command: 'opencode', options: ['--prompt'], resumeArgs: ['--session'], hooks: 'opencode', attachMode: 'prompt-paths', allowAllToolsArgs: ['--auto'], modelPlaceholder: 'e.g. anthropic/claude-sonnet-4-5' },
+  { id: 'copilot', name: 'GitHub Copilot', command: 'copilot', options: ['-i'], resumeArgs: ['--resume'], attachMode: 'prompt-paths', allowAllToolsArgs: ['--allow-all-tools'], modelFlag: '--model', modelPlaceholder: 'e.g. claude-sonnet-4.5' },
 ]
 
 /** Look up a known agent by its display name (as reported by `agentOfNote`). */
@@ -146,6 +152,18 @@ export function agentTrustArgs(agentId: string, trustPaths: readonly string[], p
 export function agentCommand(agent: AgentDef, task: string, extra: readonly string[] = [], options: AgentLaunchOptions = {}): string {
   const trustArgs = options.trustPaths?.length ? agentTrustArgs(agent.id, options.trustPaths, options.platform) : []
   const permissionArgs = options.allowAllTools && agent.allowAllToolsArgs ? agent.allowAllToolsArgs : []
+  const trimmedModel = options.model?.trim() ?? ''
+  const modelEnv =
+    trimmedModel && agent.id === 'opencode'
+      ? [`OPENCODE_CONFIG_CONTENT=${shellQuote(JSON.stringify({ model: trimmedModel }))}`]
+      : []
+  const modelArgs = trimmedModel
+    ? agent.modelFlag
+      ? [agent.modelFlag, shellQuote(trimmedModel)]
+      : agent.id === 'opencode' && !extra.includes('--standalone')
+        ? ['--standalone']
+        : []
+    : []
   const nameArgs = options.sessionName?.trim() && agent.nameFlag ? [agent.nameFlag, shellQuote(options.sessionName.trim())] : []
   const attachments = options.attachments ?? []
   const addDirArgs: string[] = []
@@ -174,7 +192,7 @@ export function agentCommand(agent: AgentDef, task: string, extra: readonly stri
   }
 
   if (!hasPrompt && atArgs.length === 0) {
-    return [agent.command, ...extra, ...trustArgs, ...permissionArgs, ...nameArgs, ...addDirArgs].join(' ')
+    return [...modelEnv, agent.command, ...extra, ...trustArgs, ...permissionArgs, ...modelArgs, ...nameArgs, ...addDirArgs].join(' ')
   }
 
   const promptArg = hasPrompt ? promptShellArg(effectiveTask, options.promptFile, options.platform) : ''
@@ -186,10 +204,12 @@ export function agentCommand(agent: AgentDef, task: string, extra: readonly stri
       (hasPrompt && !options.promptFile && effectiveTask.trimStart().startsWith('-')))
 
   return [
+    ...modelEnv,
     agent.command,
     ...extra,
     ...trustArgs,
     ...permissionArgs,
+    ...modelArgs,
     ...nameArgs,
     ...addDirArgs,
     ...attachArgs,

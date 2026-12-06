@@ -380,3 +380,38 @@
   color: var(--text-muted);
   margin-bottom: 6px;
 }
+
+/* Per-agent configuration cards in Preferences › Agents. */
+.og-agent-configs {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.og-agent-config {
+  background: var(--bg-graph);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-lg);
+}
+
+.og-agent-config__head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.og-agent-config__name {
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.og-agent-config__body {
+  padding: 2px 12px;
+}
+
+.og-agent-config__body .og-pref__row:last-child {
+  border-bottom: 0;
+}

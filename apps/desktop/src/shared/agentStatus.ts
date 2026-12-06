@@ -29,7 +29,11 @@ const quote = (text: string): string => `'${text.replaceAll("'", `'\\''`)}'`
  * How `agent` is started to take the settings written for it, at `settings`: the variables set for it alone, and the
  * arguments that come straight after its command, before its own options. Both quoted for a POSIX shell.
  */
-export function agentStatusArgs(hooks: AgentHooks | undefined, settings: string): { env: string[]; args: string[] } {
+export function agentStatusArgs(
+  hooks: AgentHooks | undefined,
+  settings: string,
+  options?: { model?: string },
+): { env: string[]; args: string[] } {
   switch (hooks) {
     case undefined:
       return { env: [], args: [] }
@@ -37,8 +41,12 @@ export function agentStatusArgs(hooks: AgentHooks | undefined, settings: string)
     case 'pi':
       return { env: [], args: ['-e', quote(settings)] }
     // OpenCode: its plugin beside the user's, in a server of its own that runs where the terminal does.
-    case 'opencode':
-      return { env: [`OPENCODE_CONFIG_CONTENT=${quote(JSON.stringify({ plugins: [settings] }))}`], args: ['--standalone'] }
+    case 'opencode': {
+      const config: { plugins: string[]; model?: string } = { plugins: [settings] }
+      const model = options?.model?.trim()
+      if (model) config.model = model
+      return { env: [`OPENCODE_CONFIG_CONTENT=${quote(JSON.stringify(config))}`], args: ['--standalone'] }
+    }
     // Claude Code: more settings beside whatever it reads of the user's; its hooks merge with theirs.
     case 'claude':
       return { env: [], args: ['--settings', quote(settings)] }

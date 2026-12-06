@@ -762,3 +762,122 @@ describe('agentTrustArgs and CLI trust overrides', () => {
     }
   })
 })
+
+describe('per-agent defaultModel configuration', () => {
+  const byId = new Map(AGENTS.map((agent) => [agent.id, agent]))
+  const shellOutput = (args: string[]): string => {
+    const items = [String(args.length), ...args]
+    let out = ''
+    for (let i = 0; i < items.length; i += 3) {
+      out += `#${items[i] ?? ''}:${items[i + 1] ?? ''}:${items[i + 2] ?? ''}:`
+    }
+    return out
+  }
+
+  it('passes --model for flag-based agents with and without prompt, extra args, allowAllTools, and trustPaths', () => {
+    const flagAgents = AGENTS.filter((agent) => Boolean(agent.modelFlag))
+    expect(flagAgents.map((agent) => agent.id)).toEqual(['claude', 'cursor', 'codex', 'antigravity', 'pi', 'copilot'])
+    for (const agent of flagAgents) {
+      const options = agent.options ?? []
+      const model = "org/model's:high[1]"
+      expect(shell(agentCommand(agent, 'Fix it', [], { model })), `${agent.id} with prompt`).toBe(
+        shellOutput(['--model', model, ...options, 'Fix it']),
+      )
+      expect(shell(agentCommand(agent, '', [], { model })), `${agent.id} without prompt`).toBe(
+        shellOutput(['--model', model]),
+      )
+      expect(shell(agentCommand(agent, 'Fix it', ['--extra', 'val'], { model })), `${agent.id} with extra`).toBe(
+        shellOutput(['--extra', 'val', '--model', model, ...options, 'Fix it']),
+      )
+      const permissionArgs = agent.allowAllToolsArgs ?? []
+      expect(
+        shell(agentCommand(agent, 'Fix it', [], { allowAllTools: true, model: '  claude-sonnet-4-5  ' })),
+        `${agent.id} with allowAllTools`,
+      ).toBe(shellOutput([...permissionArgs, '--model', 'claude-sonnet-4-5', ...options, 'Fix it']))
+    }
+
+    const agy = byId.get('antigravity')!
+    const dir = '/tmp/worktree'
+    expect(shell(agentCommand(agy, 'Fix it', [], { allowAllTools: true, trustPaths: [dir], model: 'gemini-2.5-pro' }))).toBe(
+      shellOutput([
+        '--settings',
+        JSON.stringify({ trustedWorkspaces: [dir] }),
+        '--dangerously-skip-permissions',
+        '--model',
+        'gemini-2.5-pro',
+        '--prompt-interactive',
+        'Fix it',
+      ]),
+    )
+  })
+
+  it('passes OpenCode model via OPENCODE_CONFIG_CONTENT and --standalone without duplicating --standalone', () => {
+    const opencode = byId.get('opencode')!
+    expect(agentCommand(opencode, 'Fix it', [], { model: 'anthropic/claude-sonnet-4-5' })).toBe(
+      `OPENCODE_CONFIG_CONTENT='{"model":"anthropic/claude-sonnet-4-5"}' opencode --standalone --prompt 'Fix it'`,
+    )
+    expect(agentCommand(opencode, '', [], { model: 'anthropic/claude-sonnet-4-5' })).toBe(
+      `OPENCODE_CONFIG_CONTENT='{"model":"anthropic/claude-sonnet-4-5"}' opencode --standalone`,
+    )
+    expect(agentCommand(opencode, 'Fix it', ['--standalone'], { model: 'anthropic/claude-sonnet-4-5' })).toBe(
+      `OPENCODE_CONFIG_CONTENT='{"model":"anthropic/claude-sonnet-4-5"}' opencode --standalone --prompt 'Fix it'`,
+    )
+    expect(shell(agentCommand(opencode, 'Fix it', [], { allowAllTools: true, model: 'anthropic/claude-sonnet-4-5' }))).toBe(
+      shellOutput(['--auto', '--standalone', '--prompt', 'Fix it']),
+    )
+  })
+
+  it('merges OpenCode model into OPENCODE_CONFIG_CONTENT alongside status plugin in agentStatusArgs', () => {
+    const status = agentStatusArgs('opencode', '/Application Support/opencode-status', { model: 'anthropic/claude-sonnet-4-5' })
+    expect(status).toEqual({
+      env: [`OPENCODE_CONFIG_CONTENT='{"plugins":["/Application Support/opencode-status"],"model":"anthropic/claude-sonnet-4-5"}'`],
+      args: ['--standalone'],
+    })
+    const opencode = byId.get('opencode')!
+    expect([...status.env, agentCommand(opencode, 'Fix it', status.args)].join(' ')).toBe(
+      `OPENCODE_CONFIG_CONTENT='{"plugins":["/Application Support/opencode-status"],"model":"anthropic/claude-sonnet-4-5"}' opencode --standalone --prompt 'Fix it'`,
+    )
+    expect(agentStatusArgs('opencode', '/Application Support/opencode-status', { model: '   ' })).toEqual({
+      env: [`OPENCODE_CONFIG_CONTENT='{"plugins":["/Application Support/opencode-status"]}'`],
+      args: ['--standalone'],
+    })
+  })
+
+  it('omits model args when model is unset or whitespace, and never passes model to agentResumeCommand', () => {
+    for (const agent of AGENTS) {
+      expect(agentCommand(agent, 'Fix it', [], { model: undefined }), agent.id).toBe(agentCommand(agent, 'Fix it'))
+      expect(agentCommand(agent, 'Fix it', [], { model: '   ' }), agent.id).toBe(agentCommand(agent, 'Fix it'))
+      expect(agentCommand(agent, '', [], { model: '   ' }), `${agent.id} empty`).toBe(agent.command)
+      expect(agentResumeCommand(agent, 'sess-1'), `${agent.id} resume`).not.toContain('--model')
+    }
+  })
+
+  it('normalizes and merges per-agent configs with defaultModel', () => {
+    expect(
+      normalizeAgentConfigs({
+        '': { defaultModel: 'sonnet' },
+        claude: { allowAllTools: false, defaultModel: '  claude-sonnet-4-5  ' },
+        cursor: { allowAllTools: false, defaultModel: '   ' },
+        codex: { defaultModel: 123 },
+        opencode: { allowAllTools: true, defaultModel: 'anthropic/claude-sonnet-4-5' },
+        pi: { allowAllTools: true, defaultModel: '' },
+      }),
+    ).toEqual({
+      claude: { allowAllTools: false, defaultModel: 'claude-sonnet-4-5' },
+      opencode: { allowAllTools: true, defaultModel: 'anthropic/claude-sonnet-4-5' },
+      pi: { allowAllTools: true },
+    })
+
+    const merged = mergeSettings(DEFAULT_SETTINGS, {
+      agents: {
+        configs: {
+          claude: { allowAllTools: false, defaultModel: '  sonnet  ' },
+          cursor: { allowAllTools: false, defaultModel: '   ' },
+        },
+      },
+    })
+    expect(merged.agents.configs).toEqual({
+      claude: { allowAllTools: false, defaultModel: 'sonnet' },
+    })
+  })
+})
