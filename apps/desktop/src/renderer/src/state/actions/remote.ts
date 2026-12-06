@@ -7,9 +7,11 @@ import { githubSlug } from '@shared/github'
 import { RepositoryPicker } from '@renderer/components/github/RepositoryPicker'
 import { ApiError, api } from '@renderer/api/client'
 import { useApp } from '@renderer/state/appStore'
+import { proposalsChanged } from '@renderer/state/graphGitHub'
 import { reportError, reportStashConflicts, runOperation, runTracked } from '@renderer/state/run'
 import type { RepoState } from '@renderer/state/repoStore'
 import { notifyDone, toast } from '@renderer/state/uiStore'
+import { refreshCheckouts } from '@renderer/state/worktreeWip'
 import { shortSha } from '@renderer/util/format'
 import { samePath } from '@renderer/util/paths'
 import { confirm } from '@renderer/ui/confirm'
@@ -41,9 +43,57 @@ export async function fetch(store: StoreApi<RepoState>, options: { remote?: stri
   // An automatic fetch runs on a timer, unasked: it would be noise.
   if (result.ok && !options.automatic) {
     const remotes = store.getState().remotes
-    notifyDone(`Fetched ${options.remote ?? (remotes.length === 1 ? remotes[0].name : 'all remotes')}`, undefined, { system: true })
+    const message = options.remote
+      ? `Fetched ${options.remote}`
+      : remotes.length === 0
+        ? 'Repository updated'
+        : remotes.length === 1
+          ? `Fetched ${remotes[0].name}`
+          : 'Fetched all remotes'
+    notifyDone(message, undefined, { system: true })
   }
   return result.ok
+}
+
+const inFlightSyncs = new Set<string>()
+
+/** Refresh sibling open worktree stores, pull request caches, and checkout summaries for `store`. */
+async function refreshRelated(store: StoreApi<RepoState>): Promise<void> {
+  const state = store.getState()
+  const commonDir = state.info?.commonDir
+  const siblings = commonDir
+    ? Object.values(useApp.getState().repoStores).filter((other) => {
+        if (other === store) return false
+        const otherCommon = other.getState().info?.commonDir
+        return Boolean(otherCommon && samePath(otherCommon, commonDir))
+      })
+    : []
+  proposalsChanged(state.path)
+  refreshCheckouts(state.path)
+  await Promise.all(siblings.map((other) => other.getState().refresh('refs')))
+}
+
+/** Fetch all remotes (when configured) and refresh the repository state. */
+export async function syncRepository(store: StoreApi<RepoState>): Promise<boolean> {
+  const path = store.getState().path
+  if (inFlightSyncs.has(path)) return false
+  inFlightSyncs.add(path)
+  try {
+    if (store.getState().remotes.length === 0) {
+      await store.getState().refresh('refs')
+      if (store.getState().remotes.length === 0) {
+        await refreshRelated(store)
+        toast('info', 'Repository updated', 'No remotes configured.')
+        return true
+      }
+    }
+    const ok = await fetch(store)
+    if (!ok) await store.getState().refresh('refs')
+    await refreshRelated(store)
+    return ok
+  } finally {
+    inFlightSyncs.delete(path)
+  }
 }
 
 /**

@@ -1092,14 +1092,32 @@
   cursor: pointer;
 }
 
-.og-statusbar__item:hover {
+.og-statusbar__item:hover:not(:disabled) {
   background: var(--bg-hover);
   color: var(--text);
+}
+
+.og-statusbar__item:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .og-statusbar__item svg {
   width: 13px;
   height: 13px;
+}
+
+.og-statusbar__sync--spinning:disabled {
+  opacity: 1;
+  cursor: progress;
+}
+
+.og-statusbar__sync--spinning svg {
+  animation: og-spin 0.9s linear infinite;
+}
+
+.og-statusbar__counts {
+  font-size: var(--font-size-xs);
 }
 
 .og-statusbar__version {

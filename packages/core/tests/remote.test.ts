@@ -112,6 +112,36 @@ describe('fetch', () => {
     expect(await f.r.exists('remote.txt')).toBe(false)
   })
 
+  it('fetches every configured remote when no remote is named', async () => {
+    const f = await fixture()
+    const upstream = await createTempRepo({ bare: true })
+    await f.r.git(['remote', 'add', 'upstream', upstream.dir])
+    await f.r.git(['push', '-q', 'upstream', 'main'])
+
+    const otherOrigin = await secondClone(f)
+    await otherOrigin.write('origin-new.txt', 'origin\n')
+    const originMain = await otherOrigin.commit('origin advance')
+    await otherOrigin.git(['push', '-q', 'origin', 'main'])
+
+    const otherUpstream = await createTempRepo({ init: false })
+    await f.r.git(['clone', '-q', upstream.dir, otherUpstream.dir])
+    await otherUpstream.git(['checkout', '-q', '-b', 'upstream-branch'])
+    await otherUpstream.write('upstream-new.txt', 'upstream\n')
+    const upstreamBranch = await otherUpstream.commit('upstream advance')
+    await otherUpstream.git(['push', '-q', 'origin', 'upstream-branch'])
+
+    await fetch(f.r.repo)
+    expect(await out(f.r, ['rev-parse', 'origin/main'])).toBe(originMain)
+    expect(await out(f.r, ['rev-parse', 'upstream/upstream-branch'])).toBe(upstreamBranch)
+  })
+
+  it('succeeds cleanly when a repository has no remotes', async () => {
+    const r = await createTempRepo()
+    await r.write('a.txt', 'a\n')
+    await r.commit('init')
+    await expect(fetch(r.repo)).resolves.toBeUndefined()
+  })
+
   it('fetches only what the refspec names', async () => {
     const f = await fixture()
     const remote = await advanceRemote(f)

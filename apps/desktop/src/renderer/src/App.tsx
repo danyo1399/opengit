@@ -6,7 +6,7 @@ import { bootstrapApp, useApp, type AppState } from '@renderer/state/appStore'
 import { navigateToNotificationById, notifyAgentChatEvent } from '@renderer/state/notificationsStore'
 import { useRunningChats } from '@renderer/state/runningAgentsStore'
 import { commitStaged, createBranch, followLink, newFile, openInDiffTool, stageAll, stagePaths, unstageAll, unstagePaths } from '@renderer/state/actions'
-import { fetch } from '@renderer/state/actions/remote'
+import { syncRepository } from '@renderer/state/actions/remote'
 import { startAgentSession } from '@renderer/state/actions/agents'
 import { addTerminal, agentStatusHeard, closeTerminal, terminalExited } from '@renderer/state/actions/terminal'
 import { cloneRepository, initRepository, openInTerminal, openRepository, terminalCommand } from '@renderer/state/actions/repository'
@@ -259,7 +259,7 @@ function runKey(id: ShortcutId, digit: number | undefined, app: AppState, store:
       void createBranch(store)
       return true
     case 'fetch-all':
-      void fetch(store)
+      void syncRepository(store)
       return true
     case 'commit':
       void commitStaged(store)

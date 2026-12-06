@@ -2,7 +2,7 @@ import { promises as fs } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
-import { cleanupFixtures } from './fixture'
+import { cleanupFixtures, createFixture } from './fixture'
 import { launchApp, waitFor, type LaunchedApp } from './harness'
 
 let app: LaunchedApp | null = null
@@ -25,6 +25,7 @@ describe('the status bar', () => {
     const { page } = app
     await page.getByTestId('welcome-view').waitFor()
     const bar = page.getByTestId('status-bar')
+    expect(await page.getByTestId('status-sync').count()).toBe(0)
 
     const version = await app.electron.evaluate(({ app: electronApp }) => electronApp.getVersion())
     const escaped = version.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
@@ -92,5 +93,78 @@ describe('the status bar', () => {
     await app.close()
     app = null
     await fs.rm(userDataDir, { recursive: true, force: true })
+  })
+
+  test('syncs all remotes from the left side of the footer and updates the repository', async () => {
+    let originMainSha = ''
+    let upstreamBranchSha = ''
+    const fixture = await createFixture(async (f) => {
+      await f.write('a.txt', 'one\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+      f.gitIn(f.root, ['init', '--bare', '-q', '-b', 'main', 'origin.git'])
+      f.gitIn(f.root, ['init', '--bare', '-q', '-b', 'main', 'upstream.git'])
+      f.git(['remote', 'add', 'origin', f.path('origin.git')])
+      f.git(['remote', 'add', 'upstream', f.path('upstream.git')])
+      f.git(['push', '-q', '-u', 'origin', 'main'])
+      f.git(['push', '-q', 'upstream', 'main'])
+    })
+
+    app = await launchApp({ openPath: fixture.dir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    const syncButton = page.getByTestId('status-sync')
+    await syncButton.waitFor()
+
+    const syncBox = await syncButton.boundingBox()
+    const zoomBox = await page.getByTestId('status-zoom').boundingBox()
+    expect(syncBox!.x + syncBox!.width).toBeLessThan(zoomBox!.x)
+
+    // Advance both origin and upstream from separate clones outside the app.
+    const otherOrigin = fixture.path('other-origin')
+    fixture.gitIn(fixture.root, ['clone', '-q', fixture.path('origin.git'), otherOrigin])
+    await fs.writeFile(path.join(otherOrigin, 'origin.txt'), 'origin\n')
+    fixture.gitIn(otherOrigin, ['add', '-A'])
+    fixture.gitIn(otherOrigin, ['commit', '-q', '-m', 'Origin update'])
+    originMainSha = fixture.gitIn(otherOrigin, ['rev-parse', 'HEAD']).trim()
+    fixture.gitIn(otherOrigin, ['push', '-q', 'origin', 'main'])
+
+    const otherUpstream = fixture.path('other-upstream')
+    fixture.gitIn(fixture.root, ['clone', '-q', fixture.path('upstream.git'), otherUpstream])
+    fixture.gitIn(otherUpstream, ['checkout', '-q', '-b', 'upstream-branch'])
+    await fs.writeFile(path.join(otherUpstream, 'upstream.txt'), 'upstream\n')
+    fixture.gitIn(otherUpstream, ['add', '-A'])
+    fixture.gitIn(otherUpstream, ['commit', '-q', '-m', 'Upstream branch'])
+    upstreamBranchSha = fixture.gitIn(otherUpstream, ['rev-parse', 'HEAD']).trim()
+    fixture.gitIn(otherUpstream, ['push', '-q', 'origin', 'upstream-branch'])
+
+    await syncButton.click()
+    await page.locator('.og-toast', { hasText: 'Fetched all remotes' }).waitFor()
+
+    expect(fixture.git(['rev-parse', 'refs/remotes/origin/main']).trim()).toBe(originMainSha)
+    expect(fixture.git(['rev-parse', 'refs/remotes/upstream/upstream-branch']).trim()).toBe(upstreamBranchSha)
+    await expect.poll(() => syncButton.innerText()).toContain('↓1')
+    await expect.poll(() => page.locator('[data-branch="main"]').innerText()).toContain('↓1')
+    // Non-default remotes start collapsed in the sidebar; expand upstream to verify its fetched branch appears.
+    await page.locator('.og-remote__header', { hasText: 'upstream' }).click()
+    await page.locator('[data-branch="upstream/upstream-branch"]').waitFor()
+  })
+
+  test('refreshes repository state when syncing with no remotes configured', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('a.txt', 'one\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+    })
+
+    app = await launchApp({ openPath: fixture.dir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    const syncButton = page.getByTestId('status-sync')
+    await syncButton.waitFor()
+
+    fixture.git(['branch', 'external-branch'])
+    await syncButton.click()
+
+    await page.locator('.og-toast', { hasText: 'Repository updated' }).waitFor()
+    await page.locator('[data-branch="external-branch"]').waitFor()
   })
 })

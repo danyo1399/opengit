@@ -191,7 +191,9 @@ async function runFetch(repo: Repo, options: FetchOptions): Promise<void> {
   if (options.tags) args.push('--tags')
   if (options.depth !== undefined) args.push('--depth', String(options.depth))
   if (options.force) args.push('--force')
-  if (options.remote) args.push(options.remote)
+  const remote = options.remote?.trim() || undefined
+  if (remote) args.push(remote)
+  else if (!options.refspec) args.push('--all')
   if (options.refspec) args.push(options.refspec)
   try {
     // Submodules are left to git's default, which fetches none.

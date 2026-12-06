@@ -47,6 +47,12 @@ function refreshChannel(repoPath: string, channel: CheckoutChannel): void {
     })
 }
 
+/** Trigger an immediate checkout summary refresh for `repoPath` if any view is subscribed. */
+export function refreshCheckouts(repoPath: string): void {
+  const channel = channels.get(repoPath)
+  if (channel) refreshChannel(repoPath, channel)
+}
+
 /**
  * Every checkout of the repository with its dirty counts and ahead/behind status.
  * Multiple views of the same repository share one polling timer.
