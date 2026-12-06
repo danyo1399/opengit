@@ -643,6 +643,7 @@ describe('createAgentChatApi multi-session manager and persistence', () => {
         completeCount++
         return { text: JSON.stringify({ sessionName: opts.aiTitle ?? `AI Title ${completeCount}` }), model }
       },
+      runReadOnlyTask: async () => ({ text: '', model }),
       syncSettings: async () => undefined,
       shutdown: () => undefined,
       createChatSession: async (sessionOpts) => {

@@ -12,7 +12,7 @@ import type {
 } from '../shared/agentChat'
 import type { AiCatalogProvider, AiModelRef, AiSettings } from '../shared/types'
 
-/** A single-turn text completion request (commit messages, explanations, conflict resolution, connection test). */
+/** A single-turn text completion request (commit messages, stash messages, connection test, session naming). */
 export interface AiCompleteOptions {
   system: string
   prompt: string
@@ -22,6 +22,14 @@ export interface AiCompleteOptions {
   temperature?: number
   /** Optional request timeout in milliseconds. */
   timeoutMs?: number
+}
+
+/** A codebase-aware, read-only agent task rooted in `cwd`. */
+export interface AiReadOnlyTaskOptions extends AiCompleteOptions {
+  /** Repository or worktree root directory the read-only agent can inspect. */
+  cwd: string
+  /** Maximum number of tool calls allowed before instructing the model to emit its final answer. */
+  maxToolCalls?: number
 }
 
 export interface AiCompleteResult {
@@ -98,6 +106,8 @@ export interface AiBackend {
   resolveModel(preferred?: AiModelRef | null): Promise<AgentModelInfo | null>
   /** Complete a single-turn prompt using a configured model. */
   complete(options: AiCompleteOptions): Promise<AiCompleteResult>
+  /** Run a read-only agent session rooted in `cwd` with codebase and git inspection tools. */
+  runReadOnlyTask(options: AiReadOnlyTaskOptions): Promise<AiCompleteResult>
   /** Synchronize runtime providers and credentials with app settings. */
   syncSettings(ai: AiSettings): Promise<void>
   /** Create a new interactive agent chat session rooted in `cwd`. */

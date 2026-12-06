@@ -445,8 +445,10 @@ describe('parseConflictProposal and analyzeConflict', () => {
       hunks: [{ index: 0, confidence: 'high', explanation: 'Combined ours and theirs', resolution: 'ours\ntheirs' }],
     })
     const url = await startEndpoint((body) => {
-      const messages = body.messages as { content?: string }[] | undefined
-      askedPrompts.push(messages?.map((m) => m.content ?? '').join('\n') ?? '')
+      const messages = body.messages as { content?: string | Array<{ text?: string }> }[] | undefined
+      const textOf = (c: string | Array<{ text?: string }> | undefined) =>
+        typeof c === 'string' ? c : Array.isArray(c) ? c.map((p) => p.text ?? '').join('') : ''
+      askedPrompts.push(messages?.map((m) => textOf(m.content)).join('\n') ?? '')
       return {
         body: sseChunks([
           { choices: [{ index: 0, delta: { role: 'assistant', content: payload }, finish_reason: null }] },
@@ -605,5 +607,279 @@ describe('parseConflictProposal and analyzeConflict', () => {
     expect(thinkerResult.text).toBe('OK')
 
     expect(requestTemperatures).toEqual([0, undefined])
+  })
+
+  it('runs analyzeConflict inside a read-only pi agent session with codebase and git tools', async () => {
+    const repoDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-ai-agent-'))
+    cleanups.push(() => fs.rm(repoDir, { recursive: true, force: true }))
+    const runGit = (args: string[]) =>
+      new Promise<void>((resolve, reject) => {
+        execFile(
+          'git',
+          args,
+          {
+            cwd: repoDir,
+            env: {
+              ...process.env,
+              GIT_AUTHOR_NAME: 'Test',
+              GIT_AUTHOR_EMAIL: 'test@example.com',
+              GIT_COMMITTER_NAME: 'Test',
+              GIT_COMMITTER_EMAIL: 'test@example.com',
+            },
+          },
+          (err) => (err ? reject(err) : resolve()),
+        )
+      })
+    await runGit(['init', '-q', '-b', 'main'])
+    await fs.writeFile(path.join(repoDir, 'helper.ts'), 'export const MAGIC_TOKEN = "from-helper-ts"\n')
+    await fs.writeFile(path.join(repoDir, 'file.txt'), 'base\n')
+    await runGit(['add', 'helper.ts', 'file.txt'])
+    await runGit(['commit', '-q', '-m', 'base with helper'])
+    await runGit(['checkout', '-q', '-b', 'theirs'])
+    await fs.writeFile(path.join(repoDir, 'file.txt'), 'theirs\n')
+    await runGit(['commit', '-q', '-am', 'theirs change'])
+    await runGit(['checkout', '-q', 'main'])
+    await fs.writeFile(path.join(repoDir, 'file.txt'), 'ours\n')
+    await runGit(['commit', '-q', '-am', 'ours change'])
+    await runGit(['merge', 'theirs']).catch(() => {})
+
+    const requests: Array<{ tools: string[]; messages: Array<{ role?: string; content?: unknown }> }> = []
+    let turn = 0
+    const url = await startEndpoint((body) => {
+      turn++
+      const toolNames = Array.isArray(body.tools)
+        ? body.tools
+            .map((t) => (t as { function?: { name?: string } })?.function?.name)
+            .filter((n): n is string => typeof n === 'string')
+        : []
+      const messages = Array.isArray(body.messages) ? (body.messages as Array<{ role?: string; content?: unknown }>) : []
+      requests.push({ tools: toolNames, messages })
+
+      if (turn === 1) {
+        return {
+          body: sseChunks([
+            {
+              choices: [
+                {
+                  index: 0,
+                  delta: {
+                    role: 'assistant',
+                    tool_calls: [
+                      { index: 0, id: 'call_read', type: 'function', function: { name: 'read', arguments: JSON.stringify({ path: 'helper.ts' }) } },
+                      { index: 1, id: 'call_git', type: 'function', function: { name: 'git', arguments: JSON.stringify({ args: ['log', '--oneline'] }) } },
+                    ],
+                  },
+                  finish_reason: null,
+                },
+              ],
+            },
+            { choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] },
+          ]),
+        }
+      }
+
+      const finalJson = JSON.stringify({
+        summary: 'Combined changes after checking helper.ts',
+        hunks: [{ index: 0, confidence: 'high', explanation: 'Merged both sides', resolution: 'ours\ntheirs' }],
+      })
+      return {
+        body: sseChunks([
+          { choices: [{ index: 0, delta: { role: 'assistant', content: finalJson }, finish_reason: null }] },
+          { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] },
+        ]),
+      }
+    })
+
+    const ai: AiSettings = {
+      providers: [
+        {
+          id: 'local',
+          name: 'Local',
+          kind: 'custom',
+          enabled: true,
+          api: 'openai-completions',
+          baseUrl: url,
+          apiKey: '',
+          models: [{ id: 'stand-in', name: 'Stand-in', images: false }],
+        },
+      ],
+      defaultModel: { provider: 'local', id: 'stand-in' },
+      chatModel: null,
+    }
+    const backend = await makeBackend(ai)
+    const api = createAiApi({
+      backend,
+      loadSettings: async () => ({ ...DEFAULT_SETTINGS, ai }),
+      saveSettings: async () => {},
+    })
+
+    const proposal = await api.analyzeConflict(repoDir, 'file.txt', { conflictIndex: 0 })
+    expect(proposal.summary).toBe('Combined changes after checking helper.ts')
+    expect(proposal.hunks).toEqual([{ index: 0, confidence: 'high', explanation: 'Merged both sides', lines: ['ours', 'theirs'] }])
+
+    expect(requests).toHaveLength(2)
+    expect(requests[0]!.tools.sort()).toEqual(['find', 'git', 'grep', 'ls', 'read'])
+    expect(requests[0]!.tools).not.toContain('bash')
+    expect(requests[0]!.tools).not.toContain('edit')
+    expect(requests[0]!.tools).not.toContain('write')
+
+    const secondSerialized = JSON.stringify(requests[1]!.messages)
+    expect(secondSerialized).toContain('from-helper-ts')
+    expect(secondSerialized).toContain('base with helper')
+  })
+
+  it('enforces maxToolCalls budget in runReadOnlyTask', async () => {
+    const repoDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-ai-budget-'))
+    cleanups.push(() => fs.rm(repoDir, { recursive: true, force: true }))
+    await fs.writeFile(path.join(repoDir, 'a.txt'), 'alpha-content\n')
+    await fs.writeFile(path.join(repoDir, 'b.txt'), 'beta-content\n')
+
+    const messagesPerTurn: Array<string> = []
+    let turn = 0
+    const url = await startEndpoint((body) => {
+      turn++
+      messagesPerTurn.push(JSON.stringify(body.messages ?? []))
+      if (turn === 1) {
+        return {
+          body: sseChunks([
+            {
+              choices: [
+                {
+                  index: 0,
+                  delta: { role: 'assistant', tool_calls: [{ index: 0, id: 'c1', type: 'function', function: { name: 'read', arguments: JSON.stringify({ path: 'a.txt' }) } }] },
+                  finish_reason: null,
+                },
+              ],
+            },
+            { choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] },
+          ]),
+        }
+      }
+      if (turn === 2) {
+        return {
+          body: sseChunks([
+            {
+              choices: [
+                {
+                  index: 0,
+                  delta: { role: 'assistant', tool_calls: [{ index: 0, id: 'c2', type: 'function', function: { name: 'read', arguments: JSON.stringify({ path: 'b.txt' }) } }] },
+                  finish_reason: null,
+                },
+              ],
+            },
+            { choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] },
+          ]),
+        }
+      }
+      return {
+        body: sseChunks([
+          { choices: [{ index: 0, delta: { role: 'assistant', content: 'Done after limit' }, finish_reason: null }] },
+          { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] },
+        ]),
+      }
+    })
+
+    const ai: AiSettings = {
+      providers: [
+        {
+          id: 'local',
+          name: 'Local',
+          kind: 'custom',
+          enabled: true,
+          api: 'openai-completions',
+          baseUrl: url,
+          apiKey: '',
+          models: [{ id: 'stand-in', name: 'Stand-in', images: false }],
+        },
+      ],
+      defaultModel: { provider: 'local', id: 'stand-in' },
+      chatModel: null,
+    }
+    const backend = await makeBackend(ai)
+    const result = await backend.runReadOnlyTask({
+      cwd: repoDir,
+      system: 'Inspect and summarize.',
+      prompt: 'Read files',
+      maxToolCalls: 1,
+    })
+
+    expect(result.text).toBe('Done after limit')
+    expect(messagesPerTurn).toHaveLength(3)
+    expect(messagesPerTurn[1]).toContain('alpha-content')
+    expect(messagesPerTurn[2]).toContain('Tool call limit (1) reached')
+    expect(messagesPerTurn[2]).not.toContain('beta-content')
+  })
+
+  it('includes full base..head range diff in pullRequestDescription across multiple commits', async () => {
+    const repoDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-ai-pr-'))
+    cleanups.push(() => fs.rm(repoDir, { recursive: true, force: true }))
+    const runGit = (args: string[]) =>
+      new Promise<void>((resolve, reject) => {
+        execFile(
+          'git',
+          args,
+          {
+            cwd: repoDir,
+            env: {
+              ...process.env,
+              GIT_AUTHOR_NAME: 'Test',
+              GIT_AUTHOR_EMAIL: 'test@example.com',
+              GIT_COMMITTER_NAME: 'Test',
+              GIT_COMMITTER_EMAIL: 'test@example.com',
+            },
+          },
+          (err) => (err ? reject(err) : resolve()),
+        )
+      })
+    await runGit(['init', '-q', '-b', 'main'])
+    await fs.writeFile(path.join(repoDir, 'base.txt'), 'base\n')
+    await runGit(['add', 'base.txt'])
+    await runGit(['commit', '-q', '-m', 'base'])
+    await runGit(['checkout', '-q', '-b', 'feat'])
+    await fs.writeFile(path.join(repoDir, 'first.txt'), 'first-commit-marker\n')
+    await runGit(['add', 'first.txt'])
+    await runGit(['commit', '-q', '-m', 'first feat commit'])
+    await fs.writeFile(path.join(repoDir, 'second.txt'), 'second-commit-marker\n')
+    await runGit(['add', 'second.txt'])
+    await runGit(['commit', '-q', '-m', 'second feat commit'])
+
+    const prompts: string[] = []
+    const url = await startEndpoint((body) => {
+      prompts.push(JSON.stringify(body.messages ?? []))
+      return {
+        body: sseChunks([
+          { choices: [{ index: 0, delta: { role: 'assistant', content: '## Summary\n- Both commits\n\n## Testing\n- Run tests' }, finish_reason: null }] },
+          { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] },
+        ]),
+      }
+    })
+
+    const ai: AiSettings = {
+      providers: [
+        {
+          id: 'local',
+          name: 'Local',
+          kind: 'custom',
+          enabled: true,
+          api: 'openai-completions',
+          baseUrl: url,
+          apiKey: '',
+          models: [{ id: 'stand-in', name: 'Stand-in', images: false }],
+        },
+      ],
+      defaultModel: { provider: 'local', id: 'stand-in' },
+      chatModel: null,
+    }
+    const backend = await makeBackend(ai)
+    const api = createAiApi({
+      backend,
+      loadSettings: async () => ({ ...DEFAULT_SETTINGS, ai }),
+      saveSettings: async () => {},
+    })
+
+    const description = await api.pullRequestDescription(repoDir, 'main', 'feat')
+    expect(description).toContain('## Summary')
+    expect(prompts[0]).toContain('first-commit-marker')
+    expect(prompts[0]).toContain('second-commit-marker')
   })
 })

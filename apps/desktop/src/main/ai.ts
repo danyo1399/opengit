@@ -22,6 +22,7 @@ const MAX_DIFF_CHARS = 12_000
 const MAX_UNTRACKED_FILES = 20
 const MAX_UNTRACKED_FILE_BYTES = 4_000
 const TIMEOUT_MS = 90_000
+const TASK_TIMEOUT_MS = 180_000
 
 export interface AiContext {
   backend: AiBackend
@@ -233,16 +234,20 @@ export function matchEndOf(text: string, original: string): string {
   return original.endsWith('\n') ? (text.endsWith('\n') ? text : `${text}\n`) : text.replace(/\n+$/, '')
 }
 
+const READ_ONLY_TOOLS_NOTE =
+  'You have read-only codebase and git inspection tools (read, grep, find, ls, git) rooted in the repository. Use them whenever you need surrounding file context, callers, types, imports, tests, or commit history; if the provided context is already sufficient, answer directly.'
 const COMMIT_SYSTEM =
   'You write git commit messages. Reply with the commit message only: a summary line of at most 72 characters in conventional-commit form (type: subject), followed, when useful, by a blank line and a short body. No markdown, no quotes, no commentary.'
 const EXPLAIN_SYSTEM =
-  'You explain git commits to a developer. Reply in short markdown: one sentence on what the change does, then up to five bullets on the notable parts of the diff. No preamble.'
+  `You explain git commits to a developer. Reply in short markdown: one sentence on what the change does, then up to five bullets on the notable parts of the diff. No preamble. ${READ_ONLY_TOOLS_NOTE}`
 const EXPLAIN_BRANCH_SYSTEM =
-  "You explain a git branch's changes to a developer. Reply in short markdown: one sentence summarising the purpose of the branch, then up to six bullets on the notable changes. No preamble."
+  `You explain a git branch's changes to a developer. Reply in short markdown: one sentence summarising the purpose of the branch, then up to six bullets on the notable changes. No preamble. ${READ_ONLY_TOOLS_NOTE}`
+const PR_DESCRIPTION_SYSTEM =
+  `You write pull request descriptions. Reply in markdown with a "## Summary" section of up to five bullets and a "## Testing" section suggesting how to verify the change. No title, no commentary. ${READ_ONLY_TOOLS_NOTE}`
 const RESOLVE_SYSTEM =
-  'You resolve git merge conflicts. Reply with the complete resolved file content only: no markdown fences, no markers, no commentary. Keep both sides when they change different things and follow the style of the surrounding code.'
+  `You resolve git merge conflicts. ${READ_ONLY_TOOLS_NOTE} Reply with the complete resolved file content only: no markdown fences, no markers, no commentary. Keep both sides when they change different things and follow the style of the surrounding code.`
 const RESOLVE_STRUCTURED_SYSTEM =
-  'You resolve git merge conflicts. Reply with valid JSON only (no markdown fences, no prose outside JSON): {"summary":"one-sentence summary","hunks":[{"index":0,"confidence":"high"|"medium"|"low","explanation":"concise reason for this merge","resolution":"exact replacement lines for this conflict block without conflict markers"}]}. Include one entry per conflict index requested. Keep both sides when they change different things and preserve indentation and style. When BASE (common ancestor) content is provided, compare each side against it to identify intentional edits and deletions: never resurrect code that BASE shows one side removed and the other left unchanged. Honor the semantics in the Operation & Git Context section, e.g. during a rebase OURS is the target branch and THEIRS is the commit being replayed, and during a revert the goal is to undo the reverted commit while preserving unrelated OURS work.'
+  `You resolve git merge conflicts. ${READ_ONLY_TOOLS_NOTE} Reply with valid JSON only (no markdown fences, no prose outside JSON): {"summary":"one-sentence summary","hunks":[{"index":0,"confidence":"high"|"medium"|"low","explanation":"concise reason for this merge","resolution":"exact replacement lines for this conflict block without conflict markers"}]}. Include one entry per conflict index requested. Keep both sides when they change different things and preserve indentation and style. When BASE (common ancestor) content is provided, compare each side against it to identify intentional edits and deletions: never resurrect code that BASE shows one side removed and the other left unchanged. Honor the semantics in the Operation & Git Context section, e.g. during a rebase OURS is the target branch and THEIRS is the commit being replayed, and during a revert the goal is to undo the reverted commit while preserving unrelated OURS work.`
 const TRUNCATED_CONFLICT_ERROR =
   "The model's response was cut off before finishing. Try resolving one conflict at a time or raising the model's output token limit."
 function normalizeConfidence(value: unknown): AiConfidence {
@@ -415,6 +420,21 @@ export function createAiApi(context: AiContext): AiApi {
     return whole ? result.text : result.text.trim()
   }
 
+  const askWithRepo = async (
+    repo: core.Repo,
+    system: string,
+    prompt: string,
+    options?: { whole?: boolean; timeoutMs?: number },
+  ): Promise<string> => {
+    const result = await context.backend.runReadOnlyTask({
+      cwd: repo.rootDir,
+      system,
+      prompt,
+      timeoutMs: options?.timeoutMs ?? TASK_TIMEOUT_MS,
+    })
+    return options?.whole ? result.text : result.text.trim()
+  }
+
   const withProvider = async <T>(fallback: () => Promise<T>, run: () => Promise<T>): Promise<T> => {
     const ai = await aiOf()
     return isAiConfigured(ai) ? run() : fallback()
@@ -505,8 +525,9 @@ export function createAiApi(context: AiContext): AiApi {
     commitMessage,
 
     async explainCommit(repoPath, sha) {
-      const change = await changeSummary(await openRepository(repoPath), sha)
-      return ask(EXPLAIN_SYSTEM, `Explain this commit:\n\n${change}`)
+      const repo = await openRepository(repoPath)
+      const change = await changeSummary(repo, sha)
+      return askWithRepo(repo, EXPLAIN_SYSTEM, `Explain this commit:\n\n${change}`)
     },
 
     async explainBranch(repoPath, branch, base) {
@@ -524,7 +545,8 @@ export function createAiApi(context: AiContext): AiApi {
           repo.text(['diff', '--no-color', '--unified=1', baseSha, branch]).catch(() => ''),
         ])
         const diff = `${names}\n\n${stat}\n\n${patch}`.slice(0, MAX_DIFF_CHARS)
-        return ask(
+        return askWithRepo(
+          repo,
           EXPLAIN_BRANCH_SYSTEM,
           `Explain the changes on branch "${branch}" compared to "${base}":\n\nCommits:\n${log}\n\nDiff:\n${diff}`,
         )
@@ -533,7 +555,8 @@ export function createAiApi(context: AiContext): AiApi {
         repo.text(['log', '--oneline', '-n', '10', branch]).catch(() => ''),
         changeSummary(repo, branch).catch(() => ''),
       ])
-      return ask(
+      return askWithRepo(
+        repo,
         EXPLAIN_BRANCH_SYSTEM,
         `Explain the recent changes on branch "${branch}":\n\nRecent commits:\n${log}\n\nLatest commit diff:\n${change}`,
       )
@@ -543,13 +566,17 @@ export function createAiApi(context: AiContext): AiApi {
 
     async pullRequestDescription(repoPath, base, head) {
       const repo = await openRepository(repoPath)
-      const [log, change] = await Promise.all([
+      const mergeBase = (await repo.text(['merge-base', base, head]).catch(() => '')).trim()
+      const diffFrom = mergeBase || base
+      const [log, rangeDiff] = await Promise.all([
         repo.text(['log', '--oneline', `${base}..${head}`]).catch(() => ''),
-        changeSummary(repo, head).catch(() => ''),
+        diffSummary(repo, ['diff', '--no-color', '--no-ext-diff', '--no-textconv', diffFrom, head]).catch(() => ''),
       ])
-      return ask(
-        'You write pull request descriptions. Reply in markdown with a "## Summary" section of up to five bullets and a "## Testing" section suggesting how to verify the change. No title, no commentary.',
-        `Commits:\n${log}\n\nLatest change:\n${change}`,
+      const diff = (rangeDiff || (await changeSummary(repo, head).catch(() => ''))).slice(0, MAX_DIFF_CHARS)
+      return askWithRepo(
+        repo,
+        PR_DESCRIPTION_SYSTEM,
+        `Commits:\n${log}\n\nDiff (${diffFrom}..${head}):\n${diff}`,
       )
     },
 
@@ -557,11 +584,11 @@ export function createAiApi(context: AiContext): AiApi {
       const repo = await openRepository(repoPath)
       const stages = await core.getMergeStages(repo, path)
       if (stages.binary) throw new Error('This is a binary file; it cannot be merged as text.')
-      const result = await context.backend.complete({
+      const result = await context.backend.runReadOnlyTask({
+        cwd: repo.rootDir,
         system: RESOLVE_SYSTEM,
         prompt: `File: ${path}\nResolve this conflict. Return the whole file.\n\n${stages.result}`,
-        temperature: 0,
-        timeoutMs: TIMEOUT_MS,
+        timeoutMs: TASK_TIMEOUT_MS,
       })
       if (result.truncated) throw new Error(TRUNCATED_CONFLICT_ERROR)
       return matchEndOf(unfence(result.text), stages.result)
@@ -590,11 +617,11 @@ export function createAiApi(context: AiContext): AiApi {
       const baseNote = formatBaseContext(enriched, targetIndices, stages.base)
       const prompt = [`File: ${path}`, formatOperationContext(mergeContext), scopeNote, snippet, baseNote].filter(Boolean).join('\n\n')
 
-      const result = await context.backend.complete({
+      const result = await context.backend.runReadOnlyTask({
+        cwd: repo.rootDir,
         system: RESOLVE_STRUCTURED_SYSTEM,
         prompt,
-        temperature: 0,
-        timeoutMs: TIMEOUT_MS,
+        timeoutMs: TASK_TIMEOUT_MS,
       })
       if (result.truncated) throw new Error(TRUNCATED_CONFLICT_ERROR)
       return parseConflictProposal(result.text, parse, stages.result, targetIndex)

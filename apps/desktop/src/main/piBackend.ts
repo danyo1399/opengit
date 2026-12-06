@@ -11,14 +11,19 @@ import { toolOutput, toolSummary, type AgentChatEvent, type AgentModelInfo } fro
 import { DEFAULT_AI_SETTINGS, isChatModelDisabled, isProviderUsable } from '../shared/settings'
 import type { AiCatalogProvider, AiCustomModel, AiModelRef, AiSettings } from '../shared/types'
 import { readAttachments, type AttachmentImageTools } from './agentAttachments'
-import type { AgentChatSessionHandle, AiBackend, AiCompleteOptions, AiCompleteResult, CreateChatSessionOptions } from './aiBackend'
+import type { AgentChatSessionHandle, AiBackend, AiCompleteOptions, AiCompleteResult, AiReadOnlyTaskOptions, CreateChatSessionOptions } from './aiBackend'
 import { logger } from './log'
+import { createReadOnlyGitTool } from './readOnlyGitTool'
 
 const log = logger('ai-backend')
 
 type PiSdk = typeof import('@earendil-works/pi-coding-agent')
 
 const DEFAULT_TIMEOUT_MS = 90_000
+const DEFAULT_TASK_TIMEOUT_MS = 180_000
+const DEFAULT_MAX_TOOL_CALLS = 50
+const READ_ONLY_TASK_TOOLS = ['read', 'grep', 'find', 'ls', 'git'] as const
+const READ_ONLY_TASK_TOOL_SET: ReadonlySet<string> = new Set(READ_ONLY_TASK_TOOLS)
 
 /** Well-known providers listed first in the Preferences picker. */
 const FEATURED_PROVIDERS: readonly string[] = [
@@ -153,6 +158,55 @@ function formatCompletionError(error: unknown): Error {
     return error
   }
   return new Error(String(error))
+}
+
+interface AssistantMessageLike {
+  role?: string
+  stopReason?: string
+  errorMessage?: string
+  content: ReadonlyArray<{ type: string; text?: string; thinking?: string }>
+}
+
+function extractAssistantResult(
+  assistant: AssistantMessageLike,
+  rawModel: RawModelLike,
+  providerNames: ReadonlyMap<string, string>,
+  timedOut = false,
+): AiCompleteResult {
+  if (timedOut || assistant.stopReason === 'aborted') {
+    throw new Error(timedOut ? 'The AI request timed out before finishing.' : 'The AI request was aborted.')
+  }
+
+  if (assistant.stopReason === 'error') {
+    const detail = assistant.errorMessage?.trim() || 'The AI request failed.'
+    if (detail === 'fetch failed') throw new Error('The AI endpoint could not be reached.')
+    throw new Error(detail)
+  }
+
+  const text = assistant.content
+    .filter((part): part is { type: 'text'; text: string } => part.type === 'text' && typeof part.text === 'string')
+    .map((part) => part.text)
+    .join('')
+
+  if (!text.trim()) {
+    if (assistant.stopReason === 'length') {
+      const hadThinking = assistant.content.some(
+        (part) => part.type === 'thinking' && typeof part.thinking === 'string' && part.thinking.trim().length > 0,
+      )
+      throw new Error(
+        hadThinking
+          ? "The model reached the server's output limit while reasoning and never answered. Raise the limit on the server, or turn the model's reasoning down."
+          : "The model reached the server's output limit without answering. Raise the limit on the server.",
+      )
+    }
+    throw new Error('The model returned an empty answer.')
+  }
+
+  return {
+    text,
+    model: toModelInfo(rawModel, providerNames)!,
+    ...(assistant.stopReason === 'length' ? { truncated: true } : {}),
+  }
 }
 
 export interface CreatePiBackendOptions {
@@ -385,20 +439,25 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
     return toModelInfo(resolveRawModel(runtime, preferred), providerNames)
   }
 
-  async function complete(req: AiCompleteOptions): Promise<AiCompleteResult> {
-    const runtime = await ensureRuntime()
-    const rawModel = req.model
-      ? activeProviderIds.has(req.model.provider)
-        ? (runtime.getModel(req.model.provider, req.model.id) as unknown as RawModelLike | undefined)
+  function requireRawModel(runtime: ModelRuntime, model?: AiModelRef): RawModelLike {
+    const rawModel = model
+      ? activeProviderIds.has(model.provider)
+        ? (runtime.getModel(model.provider, model.id) as unknown as RawModelLike | undefined)
         : undefined
       : resolveRawModel(runtime)
     if (!rawModel) {
       throw new Error(
-        req.model
-          ? `The model ${req.model.provider}/${req.model.id} is not configured.`
+        model
+          ? `The model ${model.provider}/${model.id} is not configured.`
           : 'No AI model is configured. Add a provider and model in Preferences › AI.',
       )
     }
+    return rawModel
+  }
+
+  async function complete(req: AiCompleteOptions): Promise<AiCompleteResult> {
+    const runtime = await ensureRuntime()
+    const rawModel = requireRawModel(runtime, req.model)
     const timeoutMs = req.timeoutMs ?? DEFAULT_TIMEOUT_MS
     let assistant
     try {
@@ -418,35 +477,102 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
       throw formatCompletionError(error)
     }
 
-    if (assistant.stopReason === 'error') {
-      const detail = assistant.errorMessage?.trim() || 'The AI request failed.'
-      if (detail === 'fetch failed') throw new Error('The AI endpoint could not be reached.')
-      throw new Error(detail)
+    return extractAssistantResult(assistant as unknown as AssistantMessageLike, rawModel, providerNames)
+  }
+
+  async function runReadOnlyTask(req: AiReadOnlyTaskOptions): Promise<AiCompleteResult> {
+    const sdk = await loadSdk()
+    const runtime = await ensureRuntime()
+    const rawModel = requireRawModel(runtime, req.model)
+    const maxToolCalls = req.maxToolCalls ?? DEFAULT_MAX_TOOL_CALLS
+    const timeoutMs = req.timeoutMs ?? DEFAULT_TASK_TIMEOUT_MS
+
+    let toolCalls = 0
+    let timedOut = false
+
+    const guardExtension: ExtensionFactory = (agentExt) => {
+      agentExt.on('tool_call', async (event) => {
+        if (!READ_ONLY_TASK_TOOL_SET.has(event.toolName)) {
+          return { block: true, reason: `Tool "${event.toolName}" is not allowed in read-only mode.` }
+        }
+        if (toolCalls >= maxToolCalls) {
+          return {
+            block: true,
+            reason: `Tool call limit (${maxToolCalls}) reached. Stop calling tools and produce your final answer now using the context already gathered.`,
+          }
+        }
+        toolCalls++
+        return undefined
+      })
     }
 
-    const text = assistant.content
-      .filter((part): part is { type: 'text'; text: string } => part.type === 'text')
-      .map((part) => part.text)
-      .join('')
+    const settingsManager = sdk.SettingsManager.inMemory({
+      compaction: { enabled: false },
+      retry: { enabled: false, provider: { maxRetries: 0 } },
+    })
+    const resourceLoader = new sdk.DefaultResourceLoader({
+      cwd: req.cwd,
+      agentDir: options.agentDir(),
+      settingsManager,
+      extensionFactories: [{ name: 'opengit-readonly-guard', factory: guardExtension, hidden: true }],
+      disabledBuiltinExtensions: ['mcp'],
+      noExtensions: true,
+      noSkills: true,
+      noPromptTemplates: true,
+      noThemes: true,
+      noContextFiles: true,
+      systemPrompt: req.system,
+      packageCommandOutput: 'capture',
+    })
+    await resourceLoader.reload()
 
-    if (!text.trim()) {
-      if (assistant.stopReason === 'length') {
-        const hadThinking = assistant.content.some(
-          (part) => part.type === 'thinking' && typeof (part as { thinking?: unknown }).thinking === 'string' && ((part as { thinking: string }).thinking).trim().length > 0,
-        )
-        throw new Error(
-          hadThinking
-            ? "The model reached the server's output limit while reasoning and never answered. Raise the limit on the server, or turn the model's reasoning down."
-            : "The model reached the server's output limit without answering. Raise the limit on the server.",
-        )
+    const gitTool = createReadOnlyGitTool(req.cwd, sdk.truncateHead)
+    const { session: agent } = await sdk.createAgentSession({
+      cwd: req.cwd,
+      agentDir: options.agentDir(),
+      modelRuntime: runtime,
+      model: rawModel as never,
+      tools: [...READ_ONLY_TASK_TOOLS],
+      customTools: [gitTool],
+      settingsManager,
+      resourceLoader,
+      sessionManager: sdk.SessionManager.inMemory(req.cwd),
+    })
+
+    const timer = setTimeout(() => {
+      timedOut = true
+      void agent.abort()
+    }, timeoutMs)
+
+    try {
+      try {
+        await agent.prompt(req.prompt, { expandPromptTemplates: false })
+      } catch (error) {
+        if (timedOut) throw new Error('The AI request timed out before finishing.')
+        throw formatCompletionError(error)
       }
-      throw new Error('The model returned an empty answer.')
-    }
 
-    return {
-      text,
-      model: toModelInfo(rawModel, providerNames)!,
-      ...(assistant.stopReason === 'length' ? { truncated: true } : {}),
+      if (timedOut) {
+        throw new Error('The AI request timed out before finishing.')
+      }
+
+      let lastAssistant: AssistantMessageLike | null = null
+      for (let i = agent.messages.length - 1; i >= 0; i--) {
+        const msg = agent.messages[i] as unknown as AssistantMessageLike
+        if (msg?.role === 'assistant') {
+          lastAssistant = msg
+          break
+        }
+      }
+
+      if (!lastAssistant) {
+        throw new Error('The model returned an empty answer.')
+      }
+
+      return extractAssistantResult(lastAssistant, rawModel, providerNames, timedOut)
+    } finally {
+      clearTimeout(timer)
+      agent.dispose()
     }
   }
 
@@ -634,6 +760,7 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
     listChatModels,
     resolveModel,
     complete,
+    runReadOnlyTask,
     syncSettings,
     createChatSession,
     shutdown() {

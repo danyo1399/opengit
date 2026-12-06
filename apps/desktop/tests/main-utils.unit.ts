@@ -98,6 +98,9 @@ describe('changedFilesFromStatus', () => {
           complete: async () => {
             throw new Error('not expected')
           },
+          runReadOnlyTask: async () => {
+            throw new Error('not expected')
+          },
           syncSettings: async () => undefined,
           createChatSession: async () => {
             throw new Error('not expected')
@@ -622,6 +625,9 @@ describe('createAiApi commitMessage and stashMessage', () => {
             text: reply,
             model: { provider: 'test-custom', id: 'test-model', name: 'Test Model', images: false },
           }
+        },
+        runReadOnlyTask: async () => {
+          throw new Error('not expected')
         },
         syncSettings: async () => undefined,
         createChatSession: async () => {
