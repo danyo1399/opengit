@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from 'react'
 import { RefreshCw } from 'lucide-react'
 import type { AgentInfo, AppInfo, CustomTerminalConfig, EditorInfo, GitHubAccount, GitHubAccounts, GitHubDeviceSignIn, TerminalInfo } from '@shared/types'
-import { visibleGraphColumnCount, type GraphColumnKey } from '@shared/settings'
+import { PREVIEW_FEATURES, visibleGraphColumnCount, type GraphColumnKey } from '@shared/settings'
 import { AGENTS } from '@shared/agents'
 import { BUILTIN_TERMINAL, CUSTOM_TERMINAL, EXTERNAL_TERMINAL, SYSTEM_TERMINAL, customTerminalLabel } from '@shared/terminals'
 import { DEFAULT_PROFILE, profileIdentity } from '@shared/profiles'
@@ -24,7 +24,7 @@ import { AgentPluginList, PLUGINS_HINT } from '@renderer/panels/AgentPlugins'
 import { AiPreferences } from '@renderer/panels/AiPreferences'
 import '../styles/preferences.css'
 
-type SectionId = 'general' | 'profiles' | 'graph' | 'diffs' | 'git' | 'tools' | 'config' | 'hooks' | 'lfs' | 'gitflow' | 'signing' | 'github' | 'ssh' | 'ai' | 'agents' | 'workspaces' | 'about'
+type SectionId = 'general' | 'profiles' | 'graph' | 'diffs' | 'git' | 'tools' | 'config' | 'hooks' | 'lfs' | 'gitflow' | 'signing' | 'github' | 'ssh' | 'ai' | 'agents' | 'workspaces' | 'preview' | 'about'
 
 /** Sections marked `repo` act on the most recently opened repository. */
 const NAV: { id: SectionId; label: string; repo?: boolean }[] = [
@@ -44,6 +44,7 @@ const NAV: { id: SectionId; label: string; repo?: boolean }[] = [
   { id: 'ai', label: 'AI' },
   { id: 'agents', label: 'Agents' },
   { id: 'workspaces', label: 'Workspaces' },
+  { id: 'preview', label: 'Preview features' },
   { id: 'about', label: 'About' },
 ]
 
@@ -300,8 +301,8 @@ function GitSection({ repoPath }: { repoPath?: string }) {
       </Row>
       <SwitchRow label="Prune on fetch" hint="Deletes remote-tracking branches that no longer exist on the remote." value={settings.pruneOnFetch} onChange={(pruneOnFetch) => void update({ pruneOnFetch })} />
       <SwitchRow
-        label="Predict conflicts and overlaps"
-        hint="Check the current branch against its target branch, sibling worktrees, and active branches for potential conflicts."
+        label="Predict target-branch conflicts"
+        hint="Check the current branch against its target branch for potential merge conflicts."
         value={settings.predictTargetConflicts}
         onChange={(predictTargetConflicts) => void update({ predictTargetConflicts })}
       />
@@ -1506,6 +1507,29 @@ function WorkspacesSection() {
   )
 }
 
+/** Opt-in experimental feature toggles; all new experimental toggles live here and default to off. */
+function PreviewFeaturesSection() {
+  const previewFeatures = useApp((state) => state.settings.previewFeatures)
+  const update = useApp((state) => state.updateSettings)
+  const set = (patch: Partial<typeof previewFeatures>) => void update({ previewFeatures: patch })
+  return (
+    <Page title="Preview features">
+      <p className="og-muted">
+        Experimental features that are off by default. Turn them on to try them early; their behaviour may change.
+      </p>
+      {PREVIEW_FEATURES.map((feature) => (
+        <SwitchRow
+          key={feature.key}
+          label={feature.label}
+          hint={feature.hint}
+          value={previewFeatures[feature.key]}
+          onChange={(value) => set({ [feature.key]: value })}
+        />
+      ))}
+    </Page>
+  )
+}
+
 function AboutSection({ info }: { info: AppInfo | null }) {
   if (!info) return null
   const rows: [string, string][] = [
@@ -1597,6 +1621,9 @@ export function PreferencesView() {
         break
       case 'workspaces':
         content = <WorkspacesSection />
+        break
+      case 'preview':
+        content = <PreviewFeaturesSection />
         break
       case 'about':
         content = <AboutSection info={info} />

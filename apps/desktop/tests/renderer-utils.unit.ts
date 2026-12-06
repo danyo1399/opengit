@@ -30,7 +30,7 @@ import { fileTextOf, lineEndingOf, newPathError } from '../src/renderer/src/util
 import { orderCommitShas } from '../src/renderer/src/util/commits'
 import { initialValues } from '../src/renderer/src/ui/dialogs'
 import { changesPatchFileName } from '../src/renderer/src/util/patchFileName'
-import { DEFAULT_SETTINGS, ZOOM_LEVELS, stepZoom, validZoom } from '../src/shared/settings'
+import { DEFAULT_PREVIEW_FEATURES, DEFAULT_SETTINGS, PREVIEW_FEATURES, ZOOM_LEVELS, mergeSettings, normalizePreviewFeatures, stepZoom, validZoom } from '../src/shared/settings'
 import { parseOpenTabs, snapshotOpenTabs } from '../src/shared/openTabs'
 
 describe('relativeTime', () => {
@@ -704,5 +704,44 @@ describe('changesPatchFileName', () => {
     expect(changesPatchFileName('sr-agent-portal-mobile/.expo')).toBe('sr-agent-portal-mobile-.expo.patch')
     expect(changesPatchFileName('my docs/notes #1.md')).toBe('my-docs-notes-1.md.patch')
     expect(changesPatchFileName('///')).toBe('changes.patch')
+  })
+})
+
+describe('preview features settings', () => {
+  it('defaults all preview features to off', () => {
+    expect(DEFAULT_PREVIEW_FEATURES.overlappingLinesWarning).toBe(false)
+    expect(DEFAULT_SETTINGS.previewFeatures).toEqual(DEFAULT_PREVIEW_FEATURES)
+    expect(PREVIEW_FEATURES.length).toBeGreaterThan(0)
+    for (const feature of PREVIEW_FEATURES) {
+      expect(DEFAULT_PREVIEW_FEATURES[feature.key]).toBe(false)
+    }
+  })
+
+  it('normalizes preview feature flags from disk safely', () => {
+    expect(normalizePreviewFeatures(null)).toEqual({ overlappingLinesWarning: false })
+    expect(normalizePreviewFeatures(undefined)).toEqual({ overlappingLinesWarning: false })
+    expect(normalizePreviewFeatures([])).toEqual({ overlappingLinesWarning: false })
+    expect(normalizePreviewFeatures({ overlappingLinesWarning: 'true', extra: true })).toEqual({
+      overlappingLinesWarning: false,
+    })
+    expect(normalizePreviewFeatures({ overlappingLinesWarning: 1 })).toEqual({
+      overlappingLinesWarning: false,
+    })
+    expect(normalizePreviewFeatures({ overlappingLinesWarning: true, unknownFlag: true })).toEqual({
+      overlappingLinesWarning: true,
+    })
+  })
+
+  it('merges preview feature updates without changing unrelated settings', () => {
+    const enabled = mergeSettings(DEFAULT_SETTINGS, {
+      previewFeatures: { overlappingLinesWarning: true },
+    })
+    expect(enabled.previewFeatures.overlappingLinesWarning).toBe(true)
+    expect(enabled.predictTargetConflicts).toBe(DEFAULT_SETTINGS.predictTargetConflicts)
+
+    const disabled = mergeSettings(enabled, {
+      previewFeatures: { overlappingLinesWarning: false },
+    })
+    expect(disabled.previewFeatures.overlappingLinesWarning).toBe(false)
   })
 })

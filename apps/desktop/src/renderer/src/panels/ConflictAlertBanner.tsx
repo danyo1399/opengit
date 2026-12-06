@@ -22,7 +22,8 @@ function formatLineRanges(ranges: readonly { start: number; end: number }[]): st
 
 export function ConflictAlertBanner() {
   const store = useRepoStore()
-  const enabled = useApp((state) => state.settings.predictTargetConflicts)
+  const predictTargetConflicts = useApp((state) => state.settings.predictTargetConflicts)
+  const overlappingLinesWarning = useApp((state) => state.settings.previewFeatures.overlappingLinesWarning)
   const operation = useRepo((state) => state.operation)
   const targetConflicts = useRepo((state) => state.targetConflicts)
   const overlaps = useRepo((state) => state.overlaps)
@@ -33,16 +34,23 @@ export function ConflictAlertBanner() {
   const [conflictsExpanded, setConflictsExpanded] = useState(false)
   const [overlapsExpanded, setOverlapsExpanded] = useState(false)
 
-  if (!enabled || operation !== null) return null
+  if ((!predictTargetConflicts && !overlappingLinesWarning) || operation !== null) return null
 
   const conflictKey = targetConflicts ? `${targetConflicts.targetRef}\0${targetConflicts.conflicted.join('\0')}` : null
   const showConflict =
-    targetConflicts !== null && targetConflicts.conflicted.length > 0 && conflictKey !== dismissedConflictKey
+    predictTargetConflicts &&
+    targetConflicts !== null &&
+    targetConflicts.conflicted.length > 0 &&
+    conflictKey !== dismissedConflictKey
 
   const overlapKey = overlaps
     ? overlaps.overlaps.map((o) => `${o.refOrPath}:${o.files.map((f) => f.path).join(',')}`).join('\0')
     : null
-  const showOverlap = overlaps !== null && overlaps.overlaps.length > 0 && overlapKey !== dismissedOverlapKey
+  const showOverlap =
+    overlappingLinesWarning &&
+    overlaps !== null &&
+    overlaps.overlaps.length > 0 &&
+    overlapKey !== dismissedOverlapKey
 
   if (!showConflict && !showOverlap) return null
 

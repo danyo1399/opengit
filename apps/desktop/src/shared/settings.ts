@@ -1,11 +1,12 @@
-import type { AgentConfig, AgentSettings, AiApiProtocol, AiCustomModel, AiModelRef, AiProviderConfig, AiSettings, AppSettings, CustomTerminalConfig, GraphSettings, ThemeId } from './types'
+import type { AgentConfig, AgentSettings, AiApiProtocol, AiCustomModel, AiModelRef, AiProviderConfig, AiSettings, AppSettings, CustomTerminalConfig, GraphSettings, PreviewFeatureSettings, ThemeId } from './types'
 
 /** A settings update: every part is optional, including the nested groups. */
-export type SettingsPatch = Partial<Omit<AppSettings, 'graph' | 'ai' | 'agents' | 'customTerminal'>> & {
+export type SettingsPatch = Partial<Omit<AppSettings, 'graph' | 'ai' | 'agents' | 'customTerminal' | 'previewFeatures'>> & {
   graph?: Partial<GraphSettings>
   ai?: Partial<AiSettings>
   agents?: Partial<AgentSettings>
   customTerminal?: Partial<CustomTerminalConfig>
+  previewFeatures?: Partial<PreviewFeatureSettings>
 }
 
 /** `current` with `patch` on top, the nested groups merged key by key. */
@@ -19,8 +20,31 @@ export function mergeSettings(current: AppSettings, patch: SettingsPatch): AppSe
     ai,
     agents: { ...current.agents, ...(patch.agents ?? {}) },
     customTerminal: { ...current.customTerminal, ...(patch.customTerminal ?? {}) },
+    previewFeatures: { ...current.previewFeatures, ...(patch.previewFeatures ?? {}) },
   }
 }
+
+export type PreviewFeatureKey = keyof PreviewFeatureSettings
+
+export interface PreviewFeatureDescriptor {
+  key: PreviewFeatureKey
+  label: string
+  hint: string
+}
+
+/** Default state for all experimental preview features (every toggle off by default). */
+export const DEFAULT_PREVIEW_FEATURES: PreviewFeatureSettings = {
+  overlappingLinesWarning: false,
+}
+
+/** Registry of experimental preview feature toggles rendered on Preferences > Preview features. */
+export const PREVIEW_FEATURES: readonly PreviewFeatureDescriptor[] = [
+  {
+    key: 'overlappingLinesWarning',
+    label: 'Overlapping lines warning',
+    hint: 'Warn when sibling worktrees or active branches modify overlapping files or line ranges.',
+  },
+]
 
 export const DEFAULT_AI_SETTINGS: AiSettings = {
   providers: [],
@@ -115,6 +139,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   extendedActivityLog: false,
   systemNotifications: true,
   predictTargetConflicts: true,
+  previewFeatures: DEFAULT_PREVIEW_FEATURES,
   ai: DEFAULT_AI_SETTINGS,
   agents: {
     showWorktreeWip: true,
@@ -323,6 +348,17 @@ export function normalizeCustomTerminal(raw: unknown): CustomTerminalConfig {
     command: typeof item.command === 'string' ? item.command : '',
     args: typeof item.args === 'string' ? item.args : '',
     commandArgs: typeof item.commandArgs === 'string' ? item.commandArgs : '',
+  }
+}
+
+/** Normalize preview feature toggles from disk, defaulting missing or invalid flags to off. */
+export function normalizePreviewFeatures(raw: unknown): PreviewFeatureSettings {
+  const obj = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {}
+  return {
+    overlappingLinesWarning:
+      typeof obj.overlappingLinesWarning === 'boolean'
+        ? obj.overlappingLinesWarning
+        : DEFAULT_PREVIEW_FEATURES.overlappingLinesWarning,
   }
 }
 

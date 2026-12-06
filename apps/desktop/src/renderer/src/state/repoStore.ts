@@ -249,6 +249,7 @@ export interface RepoState {
   clearHistory: () => void
   dismissTargetConflicts: () => void
   dismissOverlaps: () => void
+  refreshConflictChecks: () => void
 }
 
 let nextUndoId = 1
@@ -773,29 +774,46 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
       const key = ov.overlaps.map((o) => `${o.refOrPath}:${o.files.map((f) => f.path).join(',')}`).join('\0')
       set({ dismissedOverlapKey: key })
     },
+
+    refreshConflictChecks: () => scheduleConflictChecks(true),
   }))
 
   function scheduleConflictChecks(includeTarget: boolean) {
     const token = ++conflictToken
     const state = store.getState()
-    if (state.operation !== null || !settings().predictTargetConflicts) {
+    const { predictTargetConflicts, previewFeatures } = settings()
+    const wantTarget = predictTargetConflicts
+    const wantOverlaps = previewFeatures.overlappingLinesWarning
+
+    if (state.operation !== null) {
       if (state.targetConflicts !== null || state.overlaps !== null) {
         store.setState({ targetConflicts: null, overlaps: null })
       }
       return
     }
+
+    const clearPatch: Partial<RepoState> = {}
+    if (!wantTarget && state.targetConflicts !== null) clearPatch.targetConflicts = null
+    if (!wantOverlaps && state.overlaps !== null) clearPatch.overlaps = null
+    if (Object.keys(clearPatch).length > 0) store.setState(clearPatch)
+
+    const runTarget = includeTarget && wantTarget
+    const runOverlaps = wantOverlaps
+    if (!runTarget && !runOverlaps) return
+
     void (async () => {
       try {
         const [targetConflicts, overlaps] = await Promise.all([
-          includeTarget ? api.git.checkTargetConflicts(path).catch(() => null) : Promise.resolve(store.getState().targetConflicts),
-          api.git.detectOverlaps(path).catch(() => null),
+          runTarget ? api.git.checkTargetConflicts(path).catch(() => null) : Promise.resolve(null),
+          runOverlaps ? api.git.detectOverlaps(path).catch(() => null) : Promise.resolve(null),
         ])
         if (token !== conflictToken) return
-        if (store.getState().operation !== null || !settings().predictTargetConflicts) return
-        store.setState({
-          ...(includeTarget ? { targetConflicts } : {}),
-          ...(overlaps !== null ? { overlaps } : {}),
-        })
+        if (store.getState().operation !== null) return
+        const current = settings()
+        const nextPatch: Partial<RepoState> = {}
+        if (runTarget) nextPatch.targetConflicts = current.predictTargetConflicts ? targetConflicts : null
+        if (runOverlaps) nextPatch.overlaps = current.previewFeatures.overlappingLinesWarning ? overlaps : null
+        if (Object.keys(nextPatch).length > 0) store.setState(nextPatch)
       } catch {
         // Background prediction never surfaces as a load error.
       }

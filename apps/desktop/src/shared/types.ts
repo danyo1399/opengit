@@ -138,6 +138,12 @@ export interface AiSettings {
   chatDisabledModels?: string[]
 }
 
+/** Opt-in experimental feature toggles; every toggle defaults to off. */
+export interface PreviewFeatureSettings {
+  /** Warn when sibling worktrees or active branches touch overlapping files or line ranges. */
+  overlappingLinesWarning: boolean
+}
+
 export interface AppSettings {
   theme: ThemeId
   uiScale: UiScale
@@ -178,8 +184,10 @@ export interface AppSettings {
   extendedActivityLog: boolean
   /** Send operating system notifications when an AI agent or agent chat completes. */
   systemNotifications: boolean
-  /** Check the current branch against its target branch, sibling worktrees, and active branches for conflicts and overlaps. */
+  /** Check the current branch against its target branch for potential merge conflicts. */
   predictTargetConflicts: boolean
+  /** Experimental feature toggles (all off by default). */
+  previewFeatures: PreviewFeatureSettings
   ai: AiSettings
   agents: AgentSettings
 }

@@ -8,6 +8,7 @@ import {
   normalizeAgentConfigs,
   normalizeAiSettings,
   normalizeCustomTerminal,
+  normalizePreviewFeatures,
   themeBackgroundColor,
   validZoom,
   visibleGraphColumnCount,
@@ -93,6 +94,7 @@ export async function loadSettings(): Promise<AppSettings> {
     zoom: validZoom(rest.zoom),
     systemNotifications: typeof rest.systemNotifications === 'boolean' ? rest.systemNotifications : base.systemNotifications,
     customTerminal: normalizeCustomTerminal(rest.customTerminal),
+    previewFeatures: normalizePreviewFeatures(rest.previewFeatures),
     graph,
     ai: normalizedAi,
     agents: {

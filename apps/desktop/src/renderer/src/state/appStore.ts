@@ -100,6 +100,19 @@ function applyTheme(settings: AppSettings): void {
   void setHighlightTheme(settings.theme)
 }
 
+/** Re-run or clear conflict/overlap checks across open repositories when prediction toggles change. */
+function syncConflictChecks(previous: AppSettings, next: AppSettings, repoStores: Record<string, StoreApi<RepoState>>): void {
+  if (
+    previous.predictTargetConflicts === next.predictTargetConflicts &&
+    previous.previewFeatures.overlappingLinesWarning === next.previewFeatures.overlappingLinesWarning
+  ) {
+    return
+  }
+  for (const store of Object.values(repoStores)) {
+    if (store.getState().loaded) store.getState().refreshConflictChecks()
+  }
+}
+
 /** The repositories open last time: the main process's record, else what an earlier version left in local storage (default profile only). */
 function savedOpenTabs(saved: OpenTabs | null, isDefaultProfile: boolean): OpenTabs {
   if (saved) {
@@ -238,9 +251,11 @@ export const useApp = create<AppState>()((set, get) => ({
   updateSettings: async (patch) => {
     // Applied at once, as an input bound to a setting has to show the key just typed in this render: one
     // that waits for the save is put back to its old value and then set from outside, and its caret jumps to the end.
-    const optimistic = mergeSettings(get().settings, patch)
+    const previous = get().settings
+    const optimistic = mergeSettings(previous, patch)
     applyTheme(optimistic)
     set({ settings: optimistic })
+    syncConflictChecks(previous, optimistic, get().repoStores)
     pendingSettingsSaves++
     // Saved one at a time and in order, as each keystroke is a save of its own.
     const saved = savingSettings.then(() => api.app.updateSettings(patch))
@@ -252,8 +267,10 @@ export const useApp = create<AppState>()((set, get) => ({
       const settings = await saved
       // Only the last save's answer is taken: an earlier one would undo what was typed since.
       if (savingSettings !== queued) return
+      const current = get().settings
       applyTheme(settings)
       set({ settings })
+      syncConflictChecks(current, settings, get().repoStores)
     } catch (error) {
       toast('error', 'Could not save settings', errorMessage(error))
     } finally {
@@ -263,8 +280,10 @@ export const useApp = create<AppState>()((set, get) => ({
 
   receiveSettings: (settings) => {
     if (pendingSettingsSaves > 0) return
+    const previous = get().settings
     applyTheme(settings)
     set({ settings })
+    syncConflictChecks(previous, settings, get().repoStores)
   },
 
   openRepo: async (target, options = {}) => {
