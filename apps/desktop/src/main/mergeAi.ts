@@ -28,6 +28,8 @@ export type EnrichedConflictBlock = ConflictBlock & {
 
 /** Longest single commit summary (subject + body) fed into the context section. */
 const MAX_COMMIT_SUMMARY_CHARS = 400
+/** Maximum combined character budget for the common-ancestor base section. */
+const MAX_BASE_CONTEXT_CHARS = 12_000
 
 function linesEqual(a: readonly string[], b: readonly string[]): boolean {
   if (a.length !== b.length) return false
@@ -39,33 +41,36 @@ function linesEqual(a: readonly string[], b: readonly string[]): boolean {
 
 /** Synthesize diff3 conflict blocks (with common ancestor lines) using `git merge-file --diff3 -p`. */
 export async function computeDiff3Blocks(repo: core.Repo, base: string, ours: string, theirs: string): Promise<ConflictBlock[]> {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-merge-ai-'))
+  let dir: string | null = null
   try {
+    dir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-merge-ai-'))
     const basePath = path.join(dir, 'base')
     const oursPath = path.join(dir, 'ours')
     const theirsPath = path.join(dir, 'theirs')
     await Promise.all([fs.writeFile(basePath, base), fs.writeFile(oursPath, ours), fs.writeFile(theirsPath, theirs)])
     const result = await repo.run(['merge-file', '--diff3', '-p', oursPath, basePath, theirsPath], { allowFailure: true })
-    if (result.exitCode < 0 || !result.stdout) return []
+    if (result.exitCode <= 0 || result.exitCode > 127 || !result.stdout) return []
     return parseConflicts(result.stdout).conflicts
   } catch {
     return []
   } finally {
-    await fs.rm(dir, { recursive: true, force: true }).catch(() => undefined)
+    if (dir) await fs.rm(dir, { recursive: true, force: true }).catch(() => undefined)
   }
 }
 
 /**
  * Attach common-ancestor (`base`) lines from `diff3Blocks` to 2-way conflict
  * blocks, preserving any `block.base` that is already present. Only confident
- * matches are attached: exact ours+theirs matches first (closest to the block),
- * then a positional one-side match when both lists have equal length.
+ * matches are attached: exact ours+theirs matches across all blocks first
+ * (closest to the block), then a positional one-side match when both lists have
+ * equal length.
  */
 export function attachDiff3Bases(
   blocks: readonly ConflictBlock[],
   diff3Blocks: readonly ConflictBlock[],
 ): EnrichedConflictBlock[] {
   const used = new Set<number>()
+  const resolved: (string[] | null)[] = blocks.map((block) => block.base)
 
   const pickClosest = (candidates: number[], targetIndex: number): number => {
     let best = candidates[0]!
@@ -81,11 +86,10 @@ export function attachDiff3Bases(
     return best
   }
 
-  return blocks.map((block, index) => {
-    if (block.base !== null) {
-      return { ...block, resolvedBase: block.base }
-    }
-
+  // Pass 1: claim all exact ours+theirs matches first so positional fallback never steals them.
+  for (let index = 0; index < blocks.length; index++) {
+    if (resolved[index] !== null) continue
+    const block = blocks[index]!
     const exactMatches: number[] = []
     for (let j = 0; j < diff3Blocks.length; j++) {
       if (used.has(j)) continue
@@ -98,10 +102,15 @@ export function attachDiff3Bases(
     if (exactMatches.length > 0) {
       const chosen = pickClosest(exactMatches, index)
       used.add(chosen)
-      return { ...block, resolvedBase: diff3Blocks[chosen]!.base }
+      resolved[index] = diff3Blocks[chosen]!.base
     }
+  }
 
-    if (blocks.length === diff3Blocks.length) {
+  // Pass 2: positional one-side fallback for remaining unmatched blocks when counts match.
+  if (blocks.length === diff3Blocks.length) {
+    for (let index = 0; index < blocks.length; index++) {
+      if (resolved[index] !== null) continue
+      const block = blocks[index]!
       const candidate = diff3Blocks[index]
       if (
         candidate &&
@@ -110,16 +119,20 @@ export function attachDiff3Bases(
         (linesEqual(block.ours, candidate.ours) || linesEqual(block.theirs, candidate.theirs))
       ) {
         used.add(index)
-        return { ...block, resolvedBase: candidate.base }
+        resolved[index] = candidate.base
       }
     }
+  }
 
-    return { ...block, resolvedBase: null }
-  })
+  return blocks.map((block, index) => ({ ...block, resolvedBase: resolved[index]! }))
+}
+
+function formatCommitBullet(summary: string): string {
+  return `  - ${summary.replace(/\r?\n/g, '\n    ')}`
 }
 
 /** Render the "Operation & Git Context" prompt section for the model. */
-export function formatOperationContext(context: MergeOperationContext, hasBaseStage: boolean): string {
+export function formatOperationContext(context: MergeOperationContext): string {
   const lines: string[] = [
     '=== Operation & Git Context ===',
     `Operation: ${context.kind}`,
@@ -127,36 +140,61 @@ export function formatOperationContext(context: MergeOperationContext, hasBaseSt
   ]
   if (context.oursCommits.length > 0) {
     lines.push('OURS recent commits:')
-    for (const c of context.oursCommits) lines.push(`  - ${c}`)
+    for (const c of context.oursCommits) lines.push(formatCommitBullet(c))
   }
   lines.push(`THEIRS: ${context.theirsLabel}`)
   if (context.theirsCommits.length > 0) {
     lines.push('THEIRS recent commits:')
-    for (const c of context.theirsCommits) lines.push(`  - ${c}`)
+    for (const c of context.theirsCommits) lines.push(formatCommitBullet(c))
   }
   if (context.note) {
     lines.push(`Note: ${context.note}`)
-  } else if (!hasBaseStage) {
-    lines.push('Note: No common ancestor (base) exists for this file (add/add or unrelated histories conflict).')
   }
   return lines.join('\n')
 }
 
 /**
  * Render the common-ancestor prompt section for the requested conflict blocks.
- * Prefers per-block diff3 bases; falls back to the whole-file base when no
- * block matched, and notes the absence of a base when there is none.
+ * Skips blocks that already carry inline diff3 base lines, enforces `maxChars`,
+ * falls back to the whole-file base when no block matched, and notes the absence
+ * of a base when there is none.
  */
-export function formatBaseContext(blocks: readonly EnrichedConflictBlock[], targetIndices: readonly number[], wholeBase: string | null): string {
+export function formatBaseContext(
+  blocks: readonly EnrichedConflictBlock[],
+  targetIndices: readonly number[],
+  wholeBase: string | null,
+  maxChars = MAX_BASE_CONTEXT_CHARS,
+): string {
+  const requested = targetIndices.map((index) => blocks[index]).filter((block): block is EnrichedConflictBlock => block !== undefined)
+  if (requested.length > 0 && requested.every((block) => block.base !== null)) {
+    return ''
+  }
+
   const sections: string[] = []
+  let totalChars = 0
   for (const index of targetIndices) {
     const block = blocks[index]
-    if (!block || block.resolvedBase === null) continue
+    if (!block || block.base !== null || block.resolvedBase === null) continue
+    const header = `--- Common ancestor (BASE) for conflict #${index} ---\n`
     const body = block.resolvedBase.length === 0 ? '(empty in the common ancestor)' : block.resolvedBase.join('\n')
-    sections.push(`--- Common ancestor (BASE) for conflict #${index} ---\n${body}`)
+    const section = `${header}${body}`
+    const separatorLen = sections.length > 0 ? 2 : 0
+    const remaining = maxChars - totalChars - separatorLen
+    if (remaining <= 0) break
+    if (section.length <= remaining) {
+      sections.push(section)
+      totalChars += separatorLen + section.length
+    } else {
+      if (remaining > header.length + 1) {
+        sections.push(`${section.slice(0, remaining - 1)}…`)
+      } else if (sections.length === 0) {
+        sections.push(remaining > 1 ? `${section.slice(0, remaining - 1)}…` : section.slice(0, remaining))
+      }
+      break
+    }
   }
   if (sections.length > 0) return sections.join('\n\n')
-  if (wholeBase !== null) return `Common ancestor (base):\n${wholeBase}`
+  if (wholeBase !== null) return `Common ancestor (base):\n${wholeBase.slice(0, maxChars)}`
   return 'Note: No common ancestor (base) exists for this file (add/add or unrelated histories conflict).'
 }
 
@@ -165,6 +203,19 @@ function splitNonEmptyLines(text: string): string[] {
     .split('\n')
     .map((line) => line.trim())
     .filter(Boolean)
+}
+
+async function resolveRefLabel(repo: core.Repo, sha: string): Promise<string> {
+  const out = await repo
+    .text(['for-each-ref', '--points-at', sha, '--format=%(refname:short)', 'refs/heads', 'refs/remotes'])
+    .catch(() => '')
+  const refs = splitNonEmptyLines(out).filter((name) => name !== 'HEAD' && !name.endsWith('/HEAD'))
+  return refs[0] ?? sha.slice(0, 7)
+}
+
+async function recentFileCommits(repo: core.Repo, filePath: string, range = 'HEAD'): Promise<string[]> {
+  const out = await repo.text(['log', '-n', '5', '--format=%h %s', range, '--', filePath]).catch(() => '')
+  return splitNonEmptyLines(out)
 }
 
 async function commitSummaryText(repo: core.Repo, ref: string): Promise<string> {
@@ -183,36 +234,36 @@ export async function gatherMergeContext(repo: core.Repo, filePath: string): Pro
   const headBranch = rawBranch.trim() || 'HEAD'
 
   if (!operation) {
-    return {
-      kind: 'stash',
-      oursLabel: headBranch,
-      theirsLabel: 'stashed changes',
-      oursCommits: [],
-      theirsCommits: [],
-    }
+    const hasStash = (await repo.run(['rev-parse', '--verify', '--quiet', 'refs/stash'], { allowFailure: true })).exitCode === 0
+    return hasStash
+      ? {
+          kind: 'stash',
+          oursLabel: headBranch,
+          theirsLabel: 'stashed changes',
+          oursCommits: [],
+          theirsCommits: [],
+        }
+      : {
+          kind: 'unknown',
+          oursLabel: headBranch,
+          theirsLabel: 'theirs',
+          oursCommits: [],
+          theirsCommits: [],
+        }
   }
 
   if (operation.type === 'merge') {
     const theirsHead = operation.heads[0]
     const mergeBase = theirsHead ? await repo.text(['merge-base', 'HEAD', theirsHead]).catch(() => '') : ''
-    const [oursRangeLog, theirsRangeLog, theirsBranch, headSubject, theirsSubject] = await Promise.all([
-      mergeBase
-        ? repo.text(['log', '-n', '5', '--format=%h %s', `${mergeBase.trim()}..HEAD`, '--', filePath]).catch(() => '')
-        : Promise.resolve(''),
-      mergeBase && theirsHead
-        ? repo.text(['log', '-n', '5', '--format=%h %s', `${mergeBase.trim()}..${theirsHead}`, '--', filePath]).catch(() => '')
-        : Promise.resolve(''),
-      theirsHead
-        ? repo.text(['name-rev', '--name-only', '--no-undefined', '--refs=refs/heads/*', theirsHead]).catch(() => '')
-        : Promise.resolve(''),
+    const [oursCommits, theirsCommits, theirsLabel, headSubject, theirsSubject] = await Promise.all([
+      mergeBase ? recentFileCommits(repo, filePath, `${mergeBase.trim()}..HEAD`) : Promise.resolve([]),
+      mergeBase && theirsHead ? recentFileCommits(repo, filePath, `${mergeBase.trim()}..${theirsHead}`) : Promise.resolve([]),
+      theirsHead ? resolveRefLabel(repo, theirsHead) : Promise.resolve('theirs'),
       repo.text(['show', '-s', '--format=%h %s', 'HEAD']).catch(() => ''),
       theirsHead ? repo.text(['show', '-s', '--format=%h %s', theirsHead]).catch(() => '') : Promise.resolve(''),
     ])
-    const oursCommits = splitNonEmptyLines(oursRangeLog)
     if (oursCommits.length === 0 && headSubject.trim()) oursCommits.push(headSubject.trim())
-    const theirsCommits = splitNonEmptyLines(theirsRangeLog)
     if (theirsCommits.length === 0 && theirsSubject.trim()) theirsCommits.push(theirsSubject.trim())
-    const theirsLabel = theirsBranch.trim() || (theirsHead ? theirsHead.slice(0, 7) : 'theirs')
     return {
       kind: 'merge',
       oursLabel: headBranch,
@@ -224,17 +275,22 @@ export async function gatherMergeContext(repo: core.Repo, filePath: string): Pro
   }
 
   if (operation.type === 'rebase') {
-    const [stoppedSummary, headFileLog] = await Promise.all([
+    const [ontoLabel, stoppedSummary, oursCommits, headSubject] = await Promise.all([
+      operation.onto ? resolveRefLabel(repo, operation.onto) : Promise.resolve(headBranch),
       operation.stoppedSha ? commitSummaryText(repo, operation.stoppedSha) : Promise.resolve(''),
-      repo.text(['log', '-n', '5', '--format=%h %s', 'HEAD', '--', filePath]).catch(() => ''),
+      recentFileCommits(repo, filePath, 'HEAD'),
+      repo.text(['show', '-s', '--format=%h %s', 'HEAD']).catch(() => ''),
     ])
-    const oursCommits = splitNonEmptyLines(headFileLog)
+    if (oursCommits.length === 0 && headSubject.trim()) oursCommits.push(headSubject.trim())
     const theirsCommits = stoppedSummary ? [stoppedSummary] : []
-    const targetLabel = operation.branch ? `${headBranch} (rebasing ${operation.branch})` : headBranch
-    const theirsLabel = operation.stoppedSha ? operation.stoppedSha.slice(0, 7) : 'replayed commit'
+    const sha7 = operation.stoppedSha ? operation.stoppedSha.slice(0, 7) : ''
+    const theirsLabel =
+      sha7 && operation.branch
+        ? `${sha7} (from ${operation.branch})`
+        : sha7 || operation.branch || 'replayed commit'
     return {
       kind: 'rebase',
-      oursLabel: targetLabel,
+      oursLabel: ontoLabel,
       theirsLabel,
       oursCommits,
       theirsCommits,
@@ -244,29 +300,33 @@ export async function gatherMergeContext(repo: core.Repo, filePath: string): Pro
 
   if (operation.type === 'cherry-pick') {
     const targetSha = operation.heads[0]
-    const [headSubject, pickSummary] = await Promise.all([
+    const [oursCommits, headSubject, pickSummary] = await Promise.all([
+      recentFileCommits(repo, filePath, 'HEAD'),
       repo.text(['show', '-s', '--format=%h %s', 'HEAD']).catch(() => ''),
       targetSha ? commitSummaryText(repo, targetSha) : Promise.resolve(''),
     ])
+    if (oursCommits.length === 0 && headSubject.trim()) oursCommits.push(headSubject.trim())
     return {
       kind: 'cherry-pick',
       oursLabel: headBranch,
       theirsLabel: targetSha ? targetSha.slice(0, 7) : 'cherry-picked commit',
-      oursCommits: headSubject.trim() ? [headSubject.trim()] : [],
+      oursCommits,
       theirsCommits: pickSummary ? [pickSummary] : [],
     }
   }
 
   const revertSha = operation.heads[0]
-  const [headSubject, revertSummary] = await Promise.all([
+  const [oursCommits, headSubject, revertSummary] = await Promise.all([
+    recentFileCommits(repo, filePath, 'HEAD'),
     repo.text(['show', '-s', '--format=%h %s', 'HEAD']).catch(() => ''),
     revertSha ? commitSummaryText(repo, revertSha) : Promise.resolve(''),
   ])
+  if (oursCommits.length === 0 && headSubject.trim()) oursCommits.push(headSubject.trim())
   return {
     kind: 'revert',
     oursLabel: headBranch,
     theirsLabel: revertSha ? `revert ${revertSha.slice(0, 7)}` : 'revert',
-    oursCommits: headSubject.trim() ? [headSubject.trim()] : [],
+    oursCommits,
     theirsCommits: revertSummary ? [revertSummary] : [],
     note: 'This is a revert: the goal is to undo the changes introduced by the reverted commit while preserving unrelated work in OURS.',
   }

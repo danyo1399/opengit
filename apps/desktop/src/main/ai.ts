@@ -243,6 +243,8 @@ const RESOLVE_SYSTEM =
   'You resolve git merge conflicts. Reply with the complete resolved file content only: no markdown fences, no markers, no commentary. Keep both sides when they change different things and follow the style of the surrounding code.'
 const RESOLVE_STRUCTURED_SYSTEM =
   'You resolve git merge conflicts. Reply with valid JSON only (no markdown fences, no prose outside JSON): {"summary":"one-sentence summary","hunks":[{"index":0,"confidence":"high"|"medium"|"low","explanation":"concise reason for this merge","resolution":"exact replacement lines for this conflict block without conflict markers"}]}. Include one entry per conflict index requested. Keep both sides when they change different things and preserve indentation and style. When BASE (common ancestor) content is provided, compare each side against it to identify intentional edits and deletions: never resurrect code that BASE shows one side removed and the other left unchanged. Honor the semantics in the Operation & Git Context section, e.g. during a rebase OURS is the target branch and THEIRS is the commit being replayed, and during a revert the goal is to undo the reverted commit while preserving unrelated OURS work.'
+const TRUNCATED_CONFLICT_ERROR =
+  "The model's response was cut off before finishing. Try resolving one conflict at a time or raising the model's output token limit."
 function normalizeConfidence(value: unknown): AiConfidence {
   return value === 'high' || value === 'low' ? value : 'medium'
 }
@@ -555,8 +557,14 @@ export function createAiApi(context: AiContext): AiApi {
       const repo = await openRepository(repoPath)
       const stages = await core.getMergeStages(repo, path)
       if (stages.binary) throw new Error('This is a binary file; it cannot be merged as text.')
-      const resolved = await ask(RESOLVE_SYSTEM, `File: ${path}\nResolve this conflict. Return the whole file.\n\n${stages.result}`, true)
-      return matchEndOf(unfence(resolved), stages.result)
+      const result = await context.backend.complete({
+        system: RESOLVE_SYSTEM,
+        prompt: `File: ${path}\nResolve this conflict. Return the whole file.\n\n${stages.result}`,
+        temperature: 0,
+        timeoutMs: TIMEOUT_MS,
+      })
+      if (result.truncated) throw new Error(TRUNCATED_CONFLICT_ERROR)
+      return matchEndOf(unfence(result.text), stages.result)
     },
 
     async analyzeConflict(repoPath, path, options) {
@@ -579,8 +587,8 @@ export function createAiApi(context: AiContext): AiApi {
         gatherMergeContext(repo, path),
       ])
       const enriched = attachDiff3Bases(parse.conflicts, diff3Blocks)
-      const baseNote = formatBaseContext(enriched, targetIndices, stages.base === null ? null : stages.base.slice(0, MAX_DIFF_CHARS))
-      const prompt = [`File: ${path}`, formatOperationContext(mergeContext, stages.base !== null), scopeNote, snippet, baseNote].join('\n\n')
+      const baseNote = formatBaseContext(enriched, targetIndices, stages.base)
+      const prompt = [`File: ${path}`, formatOperationContext(mergeContext), scopeNote, snippet, baseNote].filter(Boolean).join('\n\n')
 
       const result = await context.backend.complete({
         system: RESOLVE_STRUCTURED_SYSTEM,
@@ -588,11 +596,7 @@ export function createAiApi(context: AiContext): AiApi {
         temperature: 0,
         timeoutMs: TIMEOUT_MS,
       })
-      if (result.truncated) {
-        throw new Error(
-          "The model's response was cut off before finishing. Try resolving one conflict at a time or raising the model's output token limit.",
-        )
-      }
+      if (result.truncated) throw new Error(TRUNCATED_CONFLICT_ERROR)
       return parseConflictProposal(result.text, parse, stages.result, targetIndex)
     },
 

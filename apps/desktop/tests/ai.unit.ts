@@ -489,4 +489,121 @@ describe('parseConflictProposal and analyzeConflict', () => {
     expect(askedPrompts[0]).toContain('Common ancestor (BASE) for conflict #0')
     expect(askedPrompts[0]).toContain('base')
   })
+
+  it('throws on truncated responses in analyzeConflict and resolveConflict', async () => {
+    const repoDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-ai-truncated-'))
+    cleanups.push(() => fs.rm(repoDir, { recursive: true, force: true }))
+    const runGit = (args: string[]) =>
+      new Promise<void>((resolve, reject) => {
+        execFile(
+          'git',
+          args,
+          {
+            cwd: repoDir,
+            env: {
+              ...process.env,
+              GIT_AUTHOR_NAME: 'Test',
+              GIT_AUTHOR_EMAIL: 'test@example.com',
+              GIT_COMMITTER_NAME: 'Test',
+              GIT_COMMITTER_EMAIL: 'test@example.com',
+            },
+          },
+          (err) => (err ? reject(err) : resolve()),
+        )
+      })
+    await runGit(['init', '-q', '-b', 'main'])
+    await fs.writeFile(path.join(repoDir, 'file.txt'), 'base\n')
+    await runGit(['add', 'file.txt'])
+    await runGit(['commit', '-q', '-m', 'base'])
+    await runGit(['checkout', '-q', '-b', 'theirs'])
+    await fs.writeFile(path.join(repoDir, 'file.txt'), 'theirs\n')
+    await runGit(['commit', '-q', '-am', 'theirs'])
+    await runGit(['checkout', '-q', 'main'])
+    await fs.writeFile(path.join(repoDir, 'file.txt'), 'ours\n')
+    await runGit(['commit', '-q', '-am', 'ours'])
+    await runGit(['merge', 'theirs']).catch(() => {})
+
+    const url = await startEndpoint(() => ({
+      body: sseChunks([
+        { choices: [{ index: 0, delta: { role: 'assistant', content: 'partial output' }, finish_reason: null }] },
+        { choices: [{ index: 0, delta: {}, finish_reason: 'length' }] },
+      ]),
+    }))
+    const ai: AiSettings = {
+      providers: [
+        {
+          id: 'local',
+          name: 'Local',
+          kind: 'custom',
+          enabled: true,
+          api: 'openai-completions',
+          baseUrl: url,
+          apiKey: '',
+          models: [{ id: 'stand-in', name: 'Stand-in', images: false }],
+        },
+      ],
+      defaultModel: { provider: 'local', id: 'stand-in' },
+      chatModel: null,
+    }
+    const backend = await makeBackend(ai)
+    const api = createAiApi({
+      backend,
+      loadSettings: async () => ({ ...DEFAULT_SETTINGS, ai }),
+      saveSettings: async () => {},
+    })
+
+    await expect(api.analyzeConflict(repoDir, 'file.txt')).rejects.toThrow(/cut off before finishing/)
+    await expect(api.resolveConflict(repoDir, 'file.txt')).rejects.toThrow(/cut off before finishing/)
+  })
+
+  it('passes temperature: 0 for non-reasoning models and omits it for reasoning models', async () => {
+    const requestTemperatures: Array<unknown> = []
+    const url = await startEndpoint((body) => {
+      requestTemperatures.push(body.temperature)
+      return {
+        body: sseChunks([
+          { choices: [{ index: 0, delta: { role: 'assistant', content: 'OK' }, finish_reason: null }] },
+          { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] },
+        ]),
+      }
+    })
+    const ai: AiSettings = {
+      providers: [
+        {
+          id: 'local',
+          name: 'Local',
+          kind: 'custom',
+          enabled: true,
+          api: 'openai-completions',
+          baseUrl: url,
+          apiKey: '',
+          models: [
+            { id: 'standard', name: 'Standard', reasoning: false },
+            { id: 'thinker', name: 'Thinker', reasoning: true },
+          ],
+        },
+      ],
+      defaultModel: { provider: 'local', id: 'standard' },
+      chatModel: null,
+    }
+    const backend = await makeBackend(ai)
+
+    const standardResult = await backend.complete({
+      system: 'sys',
+      prompt: 'hi',
+      model: { provider: 'local', id: 'standard' },
+      temperature: 0,
+    })
+    expect(standardResult.text).toBe('OK')
+
+    const thinkerResult = await backend.complete({
+      system: 'sys',
+      prompt: 'hi',
+      model: { provider: 'local', id: 'thinker' },
+      temperature: 0,
+    })
+    expect(thinkerResult.text).toBe('OK')
+
+    expect(requestTemperatures).toEqual([0, undefined])
+  })
 })
