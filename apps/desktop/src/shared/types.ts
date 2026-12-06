@@ -672,6 +672,11 @@ export type MenuAction =
 // Events pushed from the main process to the renderer
 // ---------------------------------------------------------------------------
 
+export interface WorktreeEntry {
+  path: string
+  kind: 'file' | 'dir'
+}
+
 export type RepoChangeReason = 'refs' | 'head' | 'index' | 'worktree' | 'operation'
 
 export interface AppEvents {

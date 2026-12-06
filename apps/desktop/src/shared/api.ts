@@ -94,6 +94,7 @@ import type {
   Workspace,
   WorkflowRun,
   WorkflowRunDetails,
+  WorktreeEntry,
 } from './types'
 import type { RepoLink } from './links'
 import type { SessionAttachment } from './agents'
@@ -142,6 +143,16 @@ export interface AppApi {
   writeTextFile(path: string, content: string, encoding?: TextEncoding): Promise<void>
   /** Delete a file. A tracked file then shows as deleted; an untracked one is simply gone. */
   deleteFile(path: string): Promise<void>
+  /** Every non-ignored file and folder of the current working tree, sorted with POSIX separators. */
+  listWorktreeEntries(repoPath: string): Promise<WorktreeEntry[]>
+  /** Create a folder (and any missing parents) inside the working tree. */
+  createDirectory(repoPath: string, relativePath: string): Promise<void>
+  /** Rename or move a file or folder inside the working tree. */
+  renamePath(repoPath: string, fromPath: string, toPath: string): Promise<void>
+  /** Copy a file or folder inside the working tree, returning the created relative path. */
+  copyPath(repoPath: string, fromPath: string, toPath: string): Promise<string>
+  /** Delete a file or folder (recursively) inside the working tree. */
+  deletePath(repoPath: string, relativePath: string): Promise<void>
   /** Repository paths requested at launch, by command line argument or `OPENGIT_OPEN_PATH`. */
   getLaunchPaths(): Promise<string[]>
   pickDirectory(options?: { title?: string; defaultPath?: string }): Promise<string | null>

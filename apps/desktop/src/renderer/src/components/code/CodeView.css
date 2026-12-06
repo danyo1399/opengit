@@ -95,3 +95,14 @@
 .og-blame__sha--plain {
   color: var(--text-faint);
 }
+
+.og-code__match {
+  background: color-mix(in srgb, var(--warning) 35%, transparent);
+  color: inherit;
+  border-radius: 2px;
+}
+
+.og-code__match--current {
+  background: color-mix(in srgb, var(--accent) 42%, transparent);
+  box-shadow: 0 0 0 1px var(--accent);
+}

@@ -11,6 +11,7 @@ import { ConflictAlertBanner } from '@renderer/panels/ConflictAlertBanner'
 import { CommitPanel } from '@renderer/panels/CommitPanel'
 import { MultiCommitPanel } from '@renderer/panels/MultiCommitPanel'
 import { RightPanel } from '@renderer/panels/RightPanel'
+import { FileExplorerPanel } from '@renderer/panels/FileExplorerPanel'
 import { Toolbar } from '@renderer/shell/Toolbar'
 import { TerminalPanel } from '@renderer/components/terminal/TerminalPanel'
 import { Button, IconButton } from '@renderer/ui/Button'
@@ -36,10 +37,11 @@ const WIDTHS_KEY = 'opengit.panel-widths'
 const LEFT_COLLAPSED_KEY = 'opengit.left-collapsed'
 /** Views of a file or its changes: while one is open, the left panel folds away to give it the room. */
 const FILE_VIEWS: ReadonlySet<string> = new Set(['diff', 'file', 'blame', 'history', 'merge'])
-const DEFAULT_WIDTHS = { left: 260, right: 320, chat: 380 }
+const DEFAULT_WIDTHS = { left: 260, right: 320, explorer: 280, chat: 380 }
 const WIDTH_BOUNDS = {
   left: { min: 180, max: 640 },
   right: { min: 180, max: 640 },
+  explorer: { min: 200, max: 640 },
   chat: { min: 260, max: 1050 },
 } as const
 const MIN_CENTER_WIDTH = 160
@@ -57,6 +59,7 @@ function readWidths(): Record<PanelSide, number> {
     return {
       left: typeof saved?.left === 'number' ? clampWidth('left', saved.left) : DEFAULT_WIDTHS.left,
       right: typeof saved?.right === 'number' ? clampWidth('right', saved.right) : DEFAULT_WIDTHS.right,
+      explorer: typeof saved?.explorer === 'number' ? clampWidth('explorer', saved.explorer) : DEFAULT_WIDTHS.explorer,
       chat: typeof saved?.chat === 'number' ? clampWidth('chat', saved.chat) : DEFAULT_WIDTHS.chat,
     }
   } catch {
@@ -186,6 +189,7 @@ function RepoLayout() {
   const centerView = useRepo((state) => state.view)
   const inspected = useRepo((state) => state.inspected)
   const panelOpen = useRepo((state) => state.panelOpen)
+  const explorerOpen = useRepo((state) => state.explorerOpen)
   const chatOpen = useRepo((state) => state.chatOpen)
   const selected = useRepo((state) => state.selected)
   const terminals = useRepo((state) => state.terminals)
@@ -242,8 +246,9 @@ function RepoLayout() {
       const container = columnsRef.current?.clientWidth
       const otherLeft = side === 'left' ? 0 : leftCollapsed ? 38 : current.left
       const otherRight = side === 'right' || !panelOpen ? 0 : current.right
+      const otherExplorer = side === 'explorer' || !explorerOpen ? 0 : current.explorer
       const otherChat = side === 'chat' || !chatOpen ? 0 : current.chat
-      const max = container ? Math.min(WIDTH_BOUNDS[side].max, container - otherLeft - otherRight - otherChat - MIN_CENTER_WIDTH) : WIDTH_BOUNDS[side].max
+      const max = container ? Math.min(WIDTH_BOUNDS[side].max, container - otherLeft - otherRight - otherExplorer - otherChat - MIN_CENTER_WIDTH) : WIDTH_BOUNDS[side].max
       const next = { ...current, [side]: clampWidth(side, current[side] + delta, max) }
       try {
         localStorage.setItem(WIDTHS_KEY, JSON.stringify(next))
@@ -312,6 +317,15 @@ function RepoLayout() {
                 ) : (
                   <RightPanel />
                 )}
+              </div>
+            </>
+          )}
+          {/* File explorer panel, toggled from the top-right Files button. */}
+          {explorerOpen && (
+            <>
+              <Resizer side="right" label="Resize file explorer" testId="explorer-resizer" onResize={resize('explorer')} />
+              <div className="og-repo__pane og-repo__pane--explorer" style={{ width: widths.explorer }} data-testid="explorer-panel">
+                <FileExplorerPanel onClose={() => store.getState().toggleExplorer(false)} />
               </div>
             </>
           )}

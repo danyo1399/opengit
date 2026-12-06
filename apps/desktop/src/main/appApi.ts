@@ -5,7 +5,7 @@ import path from 'node:path'
 import type { AppApi } from '../shared/api'
 import { parseOpenTabs } from '../shared/openTabs'
 import { parseSavedAgentSessions } from '../shared/savedAgentSessions'
-import type { AppInfo, AppSettings, Gallery, OpenTabs, RecentRepo, SavedAgentSession, Workspace } from '../shared/types'
+import type { AppInfo, AppSettings, Gallery, OpenTabs, RecentRepo, SavedAgentSession, Workspace, WorktreeEntry } from '../shared/types'
 import { decodeText, detectEncoding, encodeText, type FileContent, type TextEncoding } from '@opengit/core'
 import { imageMimeType } from './git'
 import { listenForLinks } from './links'
@@ -23,6 +23,7 @@ import { agentPlugins, installAgentPlugin, uninstallAgentPlugin } from './agentP
 import { trustAgentWorkspace } from './agentTrust'
 import { showSystemNotification } from './notifications'
 import { appVersion } from './version'
+import { collectIgnoredPaths, copyPath, createDirectory, deletePath, listWorktreeEntries, renamePath } from './fileExplorer'
 
 const MAX_RECENT_REPOS = 30
 const RECENT_FILE = 'recent-repos.json'
@@ -132,6 +133,29 @@ export function createAppApi(context: AppApiContext): AppApi {
       const info = await fs.stat(file).catch(() => null)
       if (info?.isDirectory()) throw new Error(`"${file}" is a folder.`)
       await fs.rm(file, { force: true })
+    },
+
+    async listWorktreeEntries(repoPath: string): Promise<WorktreeEntry[]> {
+      const repo = await context.repos.get(repoPath).catch(() => null)
+      if (repo?.isBare) return []
+      const ignoredPaths = repo ? await collectIgnoredPaths(repo) : undefined
+      return listWorktreeEntries(repoPath, { ignoredPaths })
+    },
+
+    async createDirectory(repoPath: string, relativePath: string): Promise<void> {
+      await createDirectory(repoPath, relativePath)
+    },
+
+    async renamePath(repoPath: string, fromPath: string, toPath: string): Promise<void> {
+      await renamePath(repoPath, fromPath, toPath)
+    },
+
+    async copyPath(repoPath: string, fromPath: string, toPath: string): Promise<string> {
+      return copyPath(repoPath, fromPath, toPath)
+    },
+
+    async deletePath(repoPath: string, relativePath: string): Promise<void> {
+      await deletePath(repoPath, relativePath)
     },
 
     async getLaunchPaths(): Promise<string[]> {

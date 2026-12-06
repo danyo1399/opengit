@@ -1,31 +1,38 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { FileContent, TextEncoding } from '@opengit/core'
-import { Save } from 'lucide-react'
+import { MessageSquarePlus, Redo2, RefreshCw, Replace, Save, Search, Sparkles, Undo2, X } from 'lucide-react'
 import { api, errorMessage } from '@renderer/api/client'
 import { languageForPath } from '@renderer/components/diff/highlight'
 import { beginEditing, saveFile } from '@renderer/state/actions'
+import { addFileToChat, askAgentToEditFile } from '@renderer/state/actions/chatContext'
 import { useApp } from '@renderer/state/appStore'
-import { useUi } from '@renderer/state/uiStore'
+import { useUi, toast } from '@renderer/state/uiStore'
 import { useRepo, useRepoStore } from '@renderer/state/repoStore'
 import { joinPath } from '@renderer/util/paths'
-import { fileTextOf } from '@renderer/util/fileText'
-import { shortSha } from '@renderer/util/format'
-import { Button } from '@renderer/ui/Button'
-import { EmptyState } from '@renderer/ui/Misc'
+import { fileTextOf, isDraftDirty, normalizeEditorText } from '@renderer/util/fileText'
+import { countLabel, shortSha } from '@renderer/util/format'
+import { Button, IconButton } from '@renderer/ui/Button'
+import { EmptyState, SegmentedControl, shortcutLabel } from '@renderer/ui/Misc'
 import { prompt } from '@renderer/ui/prompt'
 import { ViewFrame } from './RepoView'
 import { DiffToolbar } from './DiffPage'
-import { CodeEditor } from '@renderer/components/code/CodeEditor'
+import { CodeEditor, type CodeEditorHandle, type CursorPosition } from '@renderer/components/code/CodeEditor'
 import { CodeView, splitLines } from '@renderer/components/code/CodeView'
+import { FileFindBar, FileGotoBar } from '@renderer/components/code/FileFindBar'
+import {
+  findEditorMatches,
+  matchesByLine,
+  nearestMatchIndex,
+  offsetForPosition,
+  parseLineTarget,
+  replaceAllMatches,
+  replaceMatch,
+} from '@renderer/components/code/editorSearch'
 import { isMarkdownPath, MarkdownView } from '@renderer/components/code/MarkdownView'
-import { SegmentedControl } from '@renderer/ui/Misc'
 
 /** Files larger than this are shown, but edited in an editor of the user's own. */
 const EDIT_MAX_LINES = 20_000
 const EDIT_MAX_BYTES = 2 * 1024 * 1024
-
-/** A file's text as the editor and the preview hold it: LF, and no byte-order mark. */
-const editorText = (text: string): string => text.replace(/^\ufeff/, '').replace(/\r\n|\r/g, '\n')
 
 /** The encodings a file is shown in and saved in, by their names. */
 const ENCODINGS: readonly (readonly [TextEncoding, string])[] = [
@@ -36,17 +43,26 @@ const ENCODINGS: readonly (readonly [TextEncoding, string])[] = [
   ['windows-1252', 'Windows-1252'],
 ]
 
+type ExternalChange = { kind: 'modified'; content: FileContent } | { kind: 'deleted' }
+
+function sameFileContent(a: FileContent | null, b: FileContent | null): boolean {
+  if (!a || !b) return a === b
+  return a.content === b.content && a.encoding === b.encoding && a.binary === b.binary && a.size === b.size && a.truncated === b.truncated
+}
+
 /** A file as it is in the working tree or at a commit. A file of the working tree can be edited in place. */
 export function FileView({ path, rev, line, editing }: { path: string; rev?: string; line?: number; editing?: boolean }) {
   const store = useRepoStore()
   const repoPath = useRepo((state) => state.path)
   const draft = useRepo((state) => (rev ? undefined : state.drafts[path]))
+  const worktreeChangeSeq = useRepo((state) => state.worktreeChangeSeq)
   const [content, setContent] = useState<FileContent | null>(null)
   // The file as of now, for the keyboard's save: its handler was made while the file might still be loading.
   const contentNow = useRef(content)
   contentNow.current = content
   const [missing, setMissing] = useState(false)
   const [error, setError] = useState('')
+  const [externalChange, setExternalChange] = useState<ExternalChange | null>(null)
   // A Markdown file opens rendered; its text is a switch away, and editing starts from the text.
   const [mode, setMode] = useState<'view' | 'edit' | 'preview'>(editing ? 'edit' : isMarkdownPath(path) ? 'preview' : 'view')
   // The encoding shown and saved, once the file's own is not the one wanted.
@@ -54,12 +70,41 @@ export function FileView({ path, rev, line, editing }: { path: string; rev?: str
   const encoding: TextEncoding = chosenEncoding ?? content?.encoding ?? 'utf-8'
   const platform = useApp((state) => state.info?.platform)
 
+  const viewRootRef = useRef<HTMLDivElement>(null)
+  const editorRef = useRef<CodeEditorHandle>(null)
+  const findInputRef = useRef<HTMLInputElement>(null)
+  const replaceInputRef = useRef<HTMLInputElement>(null)
+  const gotoInputRef = useRef<HTMLInputElement>(null)
+
+  const [cursor, setCursor] = useState<CursorPosition>({ line: 1, column: 1, offset: 0 })
+  const [findOpen, setFindOpen] = useState(false)
+  const [replaceOpen, setReplaceOpen] = useState(false)
+  const [findQuery, setFindQuery] = useState('')
+  const [replaceText, setReplaceText] = useState('')
+  const [caseSensitive, setCaseSensitive] = useState(false)
+  const [wholeWord, setWholeWord] = useState(false)
+  const [regex, setRegex] = useState(false)
+  const [activeMatchIndex, setActiveMatchIndex] = useState(-1)
+  const [viewFocusLine, setViewFocusLine] = useState<number | undefined>(line)
+  const [viewFocusNonce, setViewFocusNonce] = useState(0)
+  const [gotoOpen, setGotoOpen] = useState(false)
+  const [gotoInput, setGotoInput] = useState('')
+  const [gotoInvalid, setGotoInvalid] = useState(false)
+
+  const loadedSeqRef = useRef<number>(worktreeChangeSeq)
+
+  useEffect(() => {
+    setViewFocusLine(line)
+  }, [line, path, rev])
+
   useEffect(() => {
     let cancelled = false
     setContent(null)
     setMissing(false)
     setError('')
+    setExternalChange(null)
     setChosenEncoding(null)
+    loadedSeqRef.current = store.getState().worktreeChangeSeq
     const load = rev ? api.git.fileContent(repoPath, rev, path) : api.app.readTextFile(joinPath(repoPath, path))
     void load.then(
       (result) => {
@@ -74,7 +119,72 @@ export function FileView({ path, rev, line, editing }: { path: string; rev?: str
     return () => {
       cancelled = true
     }
-  }, [repoPath, path, rev])
+  }, [repoPath, path, rev, store])
+
+  // Live file sync: when the worktree refreshes (from fs watcher, AI chat tool edits,
+  // explorer actions, or branch checkout), update clean open files automatically and
+  // warn without overwriting when the user has unsaved local edits.
+  useEffect(() => {
+    if (rev) return
+    if (worktreeChangeSeq === loadedSeqRef.current) return
+    loadedSeqRef.current = worktreeChangeSeq
+    let cancelled = false
+
+    void api.app.readTextFile(joinPath(repoPath, path), chosenEncoding ? { encoding: chosenEncoding } : undefined).then(
+      (reread) => {
+        if (cancelled) return
+        const currentDraft = store.getState().drafts[path]
+        const dirty = isDraftDirty(currentDraft)
+
+        if (!reread) {
+          if (!dirty) {
+            setContent(null)
+            setMissing(true)
+            setExternalChange(null)
+            if (currentDraft) store.getState().editFile(path, null)
+          } else {
+            setExternalChange({ kind: 'deleted' })
+          }
+          return
+        }
+
+        if (sameFileContent(reread, contentNow.current) && !missing) {
+          setExternalChange(null)
+          return
+        }
+
+        if (!dirty) {
+          setContent(reread)
+          setMissing(false)
+          setExternalChange(null)
+          if (currentDraft) {
+            store.getState().editFile(path, {
+              text: normalizeEditorText(reread.content),
+              base: reread.content,
+              encoding: chosenEncoding ?? reread.encoding ?? 'utf-8',
+              readAs: reread.encoding ?? 'utf-8',
+            })
+          }
+          return
+        }
+
+        if (currentDraft && reread.content === fileTextOf(currentDraft)) {
+          setContent(reread)
+          setMissing(false)
+          setExternalChange(null)
+          store.getState().editFile(path, null)
+          return
+        }
+
+        setExternalChange({ kind: 'modified', content: reread })
+      },
+      () => undefined,
+    )
+
+    return () => {
+      cancelled = true
+    }
+  }, [worktreeChangeSeq, repoPath, path, rev, chosenEncoding, missing, store])
 
   const lines = useMemo(() => splitLines(content?.content ?? ''), [content])
   const language = languageForPath(path)
@@ -85,8 +195,8 @@ export function FileView({ path, rev, line, editing }: { path: string; rev?: str
     : content.binary
       ? 'This is a binary file.'
       : content.truncated || lines.length > EDIT_MAX_LINES || content.size > EDIT_MAX_BYTES
-          ? 'This file is too large to edit here.'
-          : ''
+        ? 'This file is too large to edit here.'
+        : ''
   const canEdit = !rev && content !== null && editProblem === ''
   const editingNow = mode === 'edit' && !rev
 
@@ -96,6 +206,147 @@ export function FileView({ path, rev, line, editing }: { path: string; rev?: str
     // Only when editing starts: later changes on disk must not replace the edits.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editingNow, canEdit, path])
+
+  const activeText = useMemo(
+    () => (editingNow ? (draft?.text ?? normalizeEditorText(content?.content ?? '')) : normalizeEditorText(content?.content ?? '')),
+    [editingNow, draft?.text, content?.content],
+  )
+  const searchLines = useMemo(() => activeText.split('\n'), [activeText])
+
+  const findResult = useMemo(
+    () => (findOpen ? findEditorMatches(activeText, findQuery, { caseSensitive, wholeWord, regex }) : { matches: [] }),
+    [findOpen, activeText, findQuery, caseSensitive, wholeWord, regex],
+  )
+  const matches = findResult.matches
+
+  // Keep the active match index aligned with searches and edits.
+  useEffect(() => {
+    if (!findOpen || matches.length === 0) {
+      setActiveMatchIndex(-1)
+      return
+    }
+    const caret = editingNow ? editorRef.current?.getSelection().start ?? 0 : 0
+    const nextIndex = nearestMatchIndex(matches, caret)
+    setActiveMatchIndex(nextIndex)
+    const match = matches[nextIndex]
+    if (match) {
+      if (editingNow) editorRef.current?.revealPosition(match.line, match.start)
+      else if (mode === 'view') {
+        setViewFocusLine(match.line)
+        setViewFocusNonce((n) => n + 1)
+      }
+    }
+    // Only jump to the nearest match when the query, options, or find visibility change.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [findOpen, findQuery, caseSensitive, wholeWord, regex])
+
+  const clampedActiveIndex = matches.length === 0 ? -1 : activeMatchIndex >= 0 && activeMatchIndex < matches.length ? activeMatchIndex : 0
+  const lineMatches = useMemo(() => (findOpen && matches.length > 0 ? matchesByLine(matches, clampedActiveIndex) : undefined), [findOpen, matches, clampedActiveIndex])
+
+  const focusMatchAt = useCallback(
+    (index: number) => {
+      const match = matches[index]
+      if (!match) return
+      if (editingNow) {
+        editorRef.current?.revealPosition(match.line, match.start)
+      } else if (mode === 'view') {
+        setViewFocusLine(match.line)
+        setViewFocusNonce((n) => n + 1)
+      }
+    },
+    [matches, editingNow, mode],
+  )
+
+  const stepMatch = useCallback(
+    (delta: 1 | -1) => {
+      if (matches.length === 0) return
+      const current = clampedActiveIndex >= 0 ? clampedActiveIndex : 0
+      const next = (current + delta + matches.length) % matches.length
+      setActiveMatchIndex(next)
+      focusMatchAt(next)
+    },
+    [matches.length, clampedActiveIndex, focusMatchAt],
+  )
+
+  const openFind = useCallback(
+    (withReplace = false) => {
+      if (withReplace && !canEdit) return
+      if (withReplace && !editingNow && canEdit) setMode('edit')
+      if (!findQuery && editingNow) {
+        const sel = editorRef.current?.getSelection().text ?? ''
+        if (sel && !sel.includes('\n')) setFindQuery(sel)
+      }
+      setGotoOpen(false)
+      setFindOpen(true)
+      setReplaceOpen(withReplace && canEdit)
+      requestAnimationFrame(() => {
+        const target = withReplace && findQuery ? replaceInputRef.current : findInputRef.current
+        target?.focus()
+        target?.select()
+      })
+    },
+    [canEdit, editingNow, findQuery],
+  )
+
+  const closeFind = useCallback(() => {
+    setFindOpen(false)
+    setReplaceOpen(false)
+    if (editingNow) editorRef.current?.focus()
+  }, [editingNow])
+
+  const openGoto = useCallback(() => {
+    setFindOpen(false)
+    setReplaceOpen(false)
+    setGotoInvalid(false)
+    setGotoInput(String(editingNow ? cursor.line : (viewFocusLine ?? 0) + 1))
+    setGotoOpen(true)
+    requestAnimationFrame(() => {
+      gotoInputRef.current?.focus()
+      gotoInputRef.current?.select()
+    })
+  }, [editingNow, cursor.line, viewFocusLine])
+
+  const closeGoto = useCallback(() => {
+    setGotoOpen(false)
+    setGotoInvalid(false)
+    if (editingNow) editorRef.current?.focus()
+  }, [editingNow])
+
+  const submitGoto = useCallback(() => {
+    const parsed = parseLineTarget(gotoInput, searchLines.length)
+    if (!parsed) {
+      setGotoInvalid(true)
+      return
+    }
+    setGotoOpen(false)
+    setGotoInvalid(false)
+    if (editingNow) {
+      const offset = offsetForPosition(searchLines, parsed.line, parsed.column)
+      editorRef.current?.focusRange(offset, offset)
+    } else {
+      if (mode === 'preview') setMode('view')
+      setViewFocusLine(parsed.line)
+      setViewFocusNonce((n) => n + 1)
+    }
+  }, [gotoInput, searchLines, editingNow, mode])
+
+  const handleReplaceOne = useCallback(() => {
+    if (!editingNow || matches.length === 0) return
+    const idx = clampedActiveIndex >= 0 ? clampedActiveIndex : 0
+    const match = matches[idx]
+    if (!match) return
+    const { inserted } = replaceMatch(activeText, match, replaceText, findQuery, { caseSensitive, wholeWord, regex })
+    editorRef.current?.replaceRange(match.offset, match.offset + match.length, inserted)
+    setActiveMatchIndex(idx)
+  }, [editingNow, matches, clampedActiveIndex, activeText, replaceText, findQuery, caseSensitive, wholeWord, regex])
+
+  const handleReplaceAll = useCallback(() => {
+    if (!editingNow || !findQuery) return
+    const res = replaceAllMatches(activeText, findQuery, replaceText, { caseSensitive, wholeWord, regex })
+    if (res.error || res.count === 0) return
+    editorRef.current?.replaceAllText(res.nextText)
+    toast('info', `Replaced ${countLabel(res.count, 'occurrence')}`)
+  }, [editingNow, findQuery, activeText, replaceText, caseSensitive, wholeWord, regex])
 
   const save = async () => {
     const draft = store.getState().drafts[path]
@@ -120,30 +371,31 @@ export function FileView({ path, rev, line, editing }: { path: string; rev?: str
     if (reread) setContent(reread)
   }
 
-  // Cmd/Ctrl+S saves, as in an editor. While there are unsaved edits, Escape leaves the way the
-  // Close button does, asking about them. It is taken here first, so that the app's own Escape
-  // does not simply go back.
-  useEffect(() => {
-    if (!editingNow) return
-    const onKey = (event: KeyboardEvent) => {
-      // A dialog or a menu handles the keys while it is open.
-      if (useUi.getState().dialog || useUi.getState().menu) return
-      if (event.key === 'Escape' && store.getState().drafts[path]) {
-        event.preventDefault()
-        event.stopImmediatePropagation()
-        void leave()
-        return
-      }
-      if (event.key.toLowerCase() !== 's' || event.altKey || event.shiftKey) return
-      const command = platform === 'darwin' ? event.metaKey : event.ctrlKey
-      if (!command) return
-      event.preventDefault()
-      void save()
+  const reloadFromDisk = () => {
+    if (!externalChange) return
+    if (externalChange.kind === 'deleted') {
+      store.getState().editFile(path, null)
+      setContent(null)
+      setMissing(true)
+      setExternalChange(null)
+      return
     }
-    window.addEventListener('keydown', onKey, true)
-    return () => window.removeEventListener('keydown', onKey, true)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [editingNow, path, platform])
+    const next = externalChange.content
+    setContent(next)
+    setMissing(false)
+    setExternalChange(null)
+    if (editingNow) {
+      const nextEncoding = chosenEncoding ?? next.encoding ?? 'utf-8'
+      store.getState().editFile(path, {
+        text: normalizeEditorText(next.content),
+        base: next.content,
+        encoding: nextEncoding,
+        readAs: next.encoding ?? 'utf-8',
+      })
+    } else {
+      store.getState().editFile(path, null)
+    }
+  }
 
   // Leaving with unsaved edits asks what to do with them. The edits are read when the file is
   // left, not when it was opened: this is called from a key handler made before any were made.
@@ -165,6 +417,93 @@ export function FileView({ path, rev, line, editing }: { path: string; rev?: str
     store.getState().closeView()
   }
 
+  // Cmd/Ctrl+S saves, Cmd/Ctrl+F searches, Replace/Goto/F3 operate within FileView,
+  // and Escape closes Goto/Find or prompts about unsaved edits before leaving.
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (useUi.getState().dialog || useUi.getState().menu) return
+
+      const activeEl = document.activeElement
+      const insideView = Boolean(
+        activeEl && (activeEl === document.body || viewRootRef.current?.contains(activeEl)),
+      )
+      const lower = event.key.toLowerCase()
+      const mod = platform === 'darwin' ? event.metaKey : event.ctrlKey
+
+      if (editingNow && event.key === 'Escape' && !gotoOpen && !findOpen && store.getState().drafts[path]) {
+        event.preventDefault()
+        event.stopImmediatePropagation()
+        void leave()
+        return
+      }
+
+      if (editingNow && lower === 's' && mod && !event.altKey && !event.shiftKey) {
+        event.preventDefault()
+        void save()
+        return
+      }
+
+      if (!insideView) return
+
+      if (event.key === 'Escape') {
+        if (gotoOpen) {
+          event.preventDefault()
+          event.stopImmediatePropagation()
+          closeGoto()
+          return
+        }
+        if (findOpen) {
+          event.preventDefault()
+          event.stopImmediatePropagation()
+          closeFind()
+          return
+        }
+      }
+
+      if (contentNow.current && !contentNow.current.binary) {
+        const isFind = mod && !event.altKey && !event.shiftKey && lower === 'f'
+        const isReplace =
+          canEdit &&
+          ((platform === 'darwin' && event.metaKey && event.altKey && !event.ctrlKey && !event.shiftKey && lower === 'f') ||
+            (platform !== 'darwin' && event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey && lower === 'h') ||
+            (mod && event.altKey && !event.shiftKey && lower === 'r'))
+        const isGoto = event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey && lower === 'g'
+        const isNextMatch =
+          findOpen &&
+          matches.length > 0 &&
+          (event.key === 'F3' || (platform === 'darwin' && event.metaKey && !event.ctrlKey && !event.altKey && lower === 'g'))
+
+        if (isReplace) {
+          event.preventDefault()
+          event.stopImmediatePropagation()
+          openFind(true)
+          return
+        }
+        if (isFind) {
+          event.preventDefault()
+          event.stopImmediatePropagation()
+          openFind(false)
+          return
+        }
+        if (isGoto) {
+          event.preventDefault()
+          event.stopImmediatePropagation()
+          openGoto()
+          return
+        }
+        if (isNextMatch) {
+          event.preventDefault()
+          event.stopImmediatePropagation()
+          stepMatch(event.shiftKey ? -1 : 1)
+          return
+        }
+      }
+    }
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editingNow, path, platform, gotoOpen, findOpen, canEdit, matches.length, openFind, closeFind, openGoto, closeGoto, stepMatch])
+
   let body
   if (error) {
     body = <EmptyState title="The file could not be read">{error}</EmptyState>
@@ -177,7 +516,8 @@ export function FileView({ path, rev, line, editing }: { path: string; rev?: str
   } else if (editingNow) {
     body = (
       <CodeEditor
-        value={draft?.text ?? editorText(content.content)}
+        ref={editorRef}
+        value={draft?.text ?? normalizeEditorText(content.content)}
         onChange={(text) =>
           store.getState().editFile(path, {
             text,
@@ -187,6 +527,12 @@ export function FileView({ path, rev, line, editing }: { path: string; rev?: str
           })
         }
         language={language}
+        lineMatches={lineMatches}
+        onCursorChange={setCursor}
+        onOpenFind={() => openFind(false)}
+        onOpenReplace={() => openFind(true)}
+        onAddToChat={() => addFileToChat(store, { path })}
+        onAskAiToEdit={(selection) => askAgentToEditFile(store, path, selection)}
         autoFocus
       />
     )
@@ -206,76 +552,212 @@ export function FileView({ path, rev, line, editing }: { path: string; rev?: str
         {mode === 'preview' ? (
           <MarkdownView
             // Edits not saved yet are shown as they stand, so the rendering can be read before saving.
-            source={draft?.text ?? editorText(content.content)}
+            source={draft?.text ?? normalizeEditorText(content.content)}
             path={path}
             repoPath={repoPath}
             onOpenFile={(file) => store.getState().openView({ kind: 'file', path: file, rev })}
           />
         ) : (
-          <CodeView lines={lines} language={language} focusLine={line} />
+          <CodeView
+            lines={lines}
+            language={language}
+            focusLine={viewFocusLine}
+            focusNonce={viewFocusNonce}
+            lineMatches={lineMatches}
+          />
         )}
       </>
     )
   }
 
   return (
-    <ViewFrame
-      className="og-fileview"
-      title={
-        <span className="mono og-truncate" data-testid="file-title">
-          {path}
-          {draft && <span className="og-unsaved-dot" data-testid="file-unsaved" data-tip="Unsaved changes" />}
-          <span className="og-faint"> at {rev ? shortSha(rev) : 'working tree'}</span>
-        </span>
-      }
-      onBack={() => void leave()}
-      actions={
-        <>
-          {editingNow && (
-            <Button size="sm" icon={Save} onClick={() => void save()} disabled={!draft} data-testid="file-save">
-              Save
-            </Button>
-          )}
-          {isMarkdownPath(path) && !editingNow && content !== null && !content.binary && (
-            <SegmentedControl
-              label="Markdown view"
-              className="og-fileview__markdown"
-              value={mode === 'preview' ? 'preview' : 'source'}
-              onChange={(value) => setMode(value === 'preview' ? 'preview' : 'view')}
-              options={[
-                { value: 'preview', label: 'Preview' },
-                { value: 'source', label: 'Source' },
-              ]}
+    <div ref={viewRootRef} className="og-fileview-host">
+      <ViewFrame
+        className="og-fileview"
+        title={
+          <span className="mono og-truncate" data-testid="file-title">
+            {path}
+            {draft && <span className="og-unsaved-dot" data-testid="file-unsaved" data-tip="Unsaved changes" />}
+            <span className="og-faint"> at {rev ? shortSha(rev) : 'working tree'}</span>
+          </span>
+        }
+        onBack={() => void leave()}
+        actions={
+          <>
+            {editingNow && (
+              <>
+                <button
+                  type="button"
+                  className="og-fileview__pos"
+                  data-testid="file-cursor-pos"
+                  data-tip="Go to line (Ctrl+G)"
+                  onClick={openGoto}
+                >
+                  Ln {cursor.line}, Col {cursor.column}
+                </button>
+                <IconButton
+                  icon={Undo2}
+                  label="Undo"
+                  tip={`Undo (${shortcutLabel('Mod+Z', platform ?? 'linux')})`}
+                  size="sm"
+                  onClick={() => editorRef.current?.undo()}
+                  data-testid="file-undo"
+                />
+                <IconButton
+                  icon={Redo2}
+                  label="Redo"
+                  tip={`Redo (${shortcutLabel('Mod+Shift+Z', platform ?? 'linux')})`}
+                  size="sm"
+                  onClick={() => editorRef.current?.redo()}
+                  data-testid="file-redo"
+                />
+                <Button size="sm" icon={Save} onClick={() => void save()} disabled={!draft} data-testid="file-save">
+                  Save
+                </Button>
+              </>
+            )}
+            {content !== null && !content.binary && (
+              <>
+                <IconButton
+                  icon={Search}
+                  label="Find in file"
+                  tip={`Find in file (${shortcutLabel('Mod+F', platform ?? 'linux')})`}
+                  size="sm"
+                  active={findOpen && !replaceOpen}
+                  onClick={() => (findOpen && !replaceOpen ? closeFind() : openFind(false))}
+                  data-testid="file-find-toggle"
+                />
+                {canEdit && (
+                  <IconButton
+                    icon={Replace}
+                    label="Find and replace"
+                    tip={platform === 'darwin' ? 'Find and replace (⌥⌘F)' : 'Find and replace (Ctrl+H)'}
+                    size="sm"
+                    active={findOpen && replaceOpen}
+                    onClick={() => (findOpen && replaceOpen ? closeFind() : openFind(true))}
+                    data-testid="file-find-replace-toggle"
+                  />
+                )}
+              </>
+            )}
+            {!rev && content !== null && (
+              <>
+                <IconButton
+                  icon={MessageSquarePlus}
+                  label="Add to chat"
+                  tip="Add file to AI chat"
+                  size="sm"
+                  onClick={() => addFileToChat(store, { path })}
+                  data-testid="file-add-to-chat"
+                />
+                {canEdit && (
+                  <Button
+                    size="sm"
+                    icon={Sparkles}
+                    onClick={() => askAgentToEditFile(store, path)}
+                    data-testid="file-ask-ai-edit"
+                  >
+                    Ask AI
+                  </Button>
+                )}
+              </>
+            )}
+            {isMarkdownPath(path) && !editingNow && content !== null && !content.binary && (
+              <SegmentedControl
+                label="Markdown view"
+                className="og-fileview__markdown"
+                value={mode === 'preview' ? 'preview' : 'source'}
+                onChange={(value) => setMode(value === 'preview' ? 'preview' : 'view')}
+                options={[
+                  { value: 'preview', label: 'Preview' },
+                  { value: 'source', label: 'Source' },
+                ]}
+              />
+            )}
+            {!rev && content !== null && !content.binary && (
+              <select
+                className="og-input og-fileview__encoding"
+                aria-label="Encoding"
+                data-testid="file-encoding"
+                value={encoding}
+                onChange={(event) => void changeEncoding(event.target.value as TextEncoding)}
+              >
+                {ENCODINGS.map(([value, label]) => (
+                  <option key={value} value={value}>
+                    {label}
+                  </option>
+                ))}
+              </select>
+            )}
+            <DiffToolbar
+              path={path}
+              rev={rev}
+              editing={editingNow || (content !== null && !canEdit)}
+              diffControls={false}
+              onEdit={canEdit ? () => setMode('edit') : undefined}
+              onOpen={(view) => store.getState().openView(view)}
             />
-          )}
-          {!rev && content !== null && !content.binary && (
-            <select
-              className="og-input og-fileview__encoding"
-              aria-label="Encoding"
-              data-testid="file-encoding"
-              value={encoding}
-              onChange={(event) => void changeEncoding(event.target.value as TextEncoding)}
-            >
-              {ENCODINGS.map(([value, label]) => (
-                <option key={value} value={value}>
-                  {label}
-                </option>
-              ))}
-            </select>
-          )}
-          <DiffToolbar
-            path={path}
-            rev={rev}
-            editing={editingNow || (content !== null && !canEdit)}
-            diffControls={false}
-            onEdit={canEdit ? () => setMode('edit') : undefined}
-            onOpen={(view) => store.getState().openView(view)}
+          </>
+        }
+      >
+        {externalChange && (
+          <div className="og-hint og-fileview__external" role="status" data-testid="file-external-change">
+            <span>
+              {externalChange.kind === 'deleted'
+                ? `"${path}" was removed on disk while you have unsaved edits.`
+                : `"${path}" changed on disk while you have unsaved edits.`}
+            </span>
+            <div className="og-fileview__external-actions">
+              <Button size="sm" icon={RefreshCw} onClick={reloadFromDisk} data-testid="file-reload-disk">
+                {externalChange.kind === 'deleted' ? 'Close content' : 'Reload'}
+              </Button>
+              <IconButton icon={X} label="Dismiss" size="sm" onClick={() => setExternalChange(null)} />
+            </div>
+          </div>
+        )}
+        {findOpen && content !== null && !content.binary && (
+          <FileFindBar
+            inputRef={findInputRef}
+            replaceInputRef={replaceInputRef}
+            query={findQuery}
+            onQueryChange={setFindQuery}
+            replacement={replaceText}
+            onReplacementChange={setReplaceText}
+            caseSensitive={caseSensitive}
+            onToggleCase={() => setCaseSensitive((v) => !v)}
+            wholeWord={wholeWord}
+            onToggleWord={() => setWholeWord((v) => !v)}
+            regex={regex}
+            onToggleRegex={() => setRegex((v) => !v)}
+            regexError={findResult.error}
+            matchCount={matches.length}
+            activeIndex={clampedActiveIndex}
+            replaceOpen={replaceOpen}
+            canReplace={editingNow}
+            onToggleReplace={() => setReplaceOpen((v) => !v)}
+            onStep={stepMatch}
+            onReplaceOne={handleReplaceOne}
+            onReplaceAll={handleReplaceAll}
+            onClose={closeFind}
           />
-        </>
-      }
-    >
-      {body}
-      {content?.truncated && <div className="og-hint og-fileview__truncated">Only the first part of this large file is shown.</div>}
-    </ViewFrame>
+        )}
+        {gotoOpen && content !== null && !content.binary && (
+          <FileGotoBar
+            inputRef={gotoInputRef}
+            value={gotoInput}
+            lineCount={searchLines.length}
+            invalid={gotoInvalid}
+            onChange={(value) => {
+              setGotoInput(value)
+              if (gotoInvalid) setGotoInvalid(false)
+            }}
+            onSubmit={submitGoto}
+            onClose={closeGoto}
+          />
+        )}
+        {body}
+        {content?.truncated && <div className="og-hint og-fileview__truncated">Only the first part of this large file is shown.</div>}
+      </ViewFrame>
+    </div>
   )
 }

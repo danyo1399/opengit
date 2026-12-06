@@ -91,6 +91,17 @@
   background: color-mix(in srgb, var(--accent) 32%, transparent);
 }
 
+.og-editor__match {
+  background: color-mix(in srgb, var(--warning) 35%, transparent);
+  color: inherit;
+  border-radius: 2px;
+}
+
+.og-editor__match--current {
+  background: color-mix(in srgb, var(--accent) 42%, transparent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
 /* An unsaved edit is marked with a blue dot, on the file and wherever the file is listed. */
 .og-unsaved-dot {
   display: inline-block;

@@ -1,0 +1,748 @@
+/**
+ * Working-tree file explorer panel on the right side of a repository view.
+ * Shows all non-ignored files and folders for the active worktree/branch,
+ * supports filtering, tree/path view, file creation, rename, move, copy/paste,
+ * drag-and-drop, deletion, and adding/handing off files to AI chat.
+ */
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type DragEvent,
+  type KeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
+  type ReactNode,
+} from 'react'
+import type { FileChange } from '@opengit/core'
+import {
+  ArrowDownAZ,
+  ArrowUpZA,
+  ChevronDown,
+  ChevronRight,
+  ChevronsDownUp,
+  ClipboardPaste,
+  Copy,
+  Ellipsis,
+  FilePlus,
+  FileText,
+  Folder,
+  FolderOpen,
+  FolderPlus,
+  List,
+  ListTree,
+  MessageSquarePlus,
+  RefreshCw,
+  Scissors,
+  Search,
+  Sparkles,
+  SquarePen,
+  Trash2,
+  TriangleAlert,
+  X,
+} from 'lucide-react'
+import type { WorktreeEntry } from '@shared/types'
+import { api, errorMessage } from '@renderer/api/client'
+import { StatusIcon } from '@renderer/panels/FileChangeRow'
+import {
+  copyText,
+  deleteEntry,
+  duplicateEntry,
+  moveEntry,
+  newFile,
+  newFolder,
+  openInTerminal,
+  pasteEntry,
+  renameEntry,
+  type ExplorerClipboard,
+} from '@renderer/state/actions'
+import { addFileToChat, askAgentToEditFile } from '@renderer/state/actions/chatContext'
+import { tidy } from '@renderer/state/actions/menus'
+import { useApp } from '@renderer/state/appStore'
+import { useBranchColors } from '@renderer/state/branchColors'
+import { rebasingBranch, useRepo, useRepoStore } from '@renderer/state/repoStore'
+import { openMenuAt, toast, type MenuItem } from '@renderer/state/uiStore'
+import { Button, IconButton } from '@renderer/ui/Button'
+import { EmptyState, SegmentedControl } from '@renderer/ui/Misc'
+import { cx } from '@renderer/util/cx'
+import { buildWorktreeTree, filterWorktreeEntries, type ExplorerTreeNode } from '@renderer/util/explorerTree'
+import { comparePaths } from '@renderer/util/fileTree'
+import { baseName, countLabel, dirName } from '@renderer/util/format'
+import { joinPath } from '@renderer/util/paths'
+import { platform } from '@renderer/util/platform'
+import { shortcutLabel } from '@renderer/ui/Misc'
+import './FileExplorerPanel.css'
+
+const VIEW_KEY = 'og.explorer.view'
+
+function readExplorerView(): 'tree' | 'path' {
+  try {
+    return localStorage.getItem(VIEW_KEY) === 'path' ? 'path' : 'tree'
+  } catch {
+    return 'tree'
+  }
+}
+
+function saveExplorerView(mode: 'tree' | 'path'): void {
+  try {
+    localStorage.setItem(VIEW_KEY, mode)
+  } catch {
+    // Preference persistence is optional.
+  }
+}
+
+function statusCodeOf(file: FileChange): string {
+  if (file.conflicted) return 'U'
+  if (file.worktreeStatus && file.worktreeStatus !== ' ') return file.worktreeStatus
+  if (file.indexStatus && file.indexStatus !== ' ') return file.indexStatus
+  return ' '
+}
+
+export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
+  const store = useRepoStore()
+  const repoPath = useRepo((state) => state.path)
+  const info = useRepo((state) => state.info)
+  const status = useRepo((state) => state.status)
+  const branches = useRepo((state) => state.branches)
+  const drafts = useRepo((state) => state.drafts)
+  const view = useRepo((state) => state.view)
+  const worktreeChangeSeq = useRepo((state) => state.worktreeChangeSeq)
+  const colorOf = useBranchColors()
+
+  const [entries, setEntries] = useState<WorktreeEntry[]>([])
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
+  const [filter, setFilter] = useState('')
+  const [viewMode, setViewMode] = useState<'tree' | 'path'>(readExplorerView)
+  const [descending, setDescending] = useState(false)
+  const [closed, setClosed] = useState<ReadonlySet<string>>(new Set())
+  const [selected, setSelected] = useState<{ path: string; kind: 'file' | 'dir' } | null>(null)
+  const [clipboard, setClipboard] = useState<ExplorerClipboard | null>(null)
+  const [dropTarget, setDropTarget] = useState<string | null>(null)
+  const draggedRef = useRef<{ path: string; kind: 'file' | 'dir' } | null>(null)
+  const loadSeqRef = useRef(0)
+
+  const loadEntries = useCallback(async () => {
+    const token = ++loadSeqRef.current
+    try {
+      const next = await api.app.listWorktreeEntries(repoPath)
+      if (token !== loadSeqRef.current) return
+      setEntries(next)
+      setError('')
+    } catch (cause) {
+      if (token !== loadSeqRef.current) return
+      setError(errorMessage(cause))
+    } finally {
+      if (token === loadSeqRef.current) setLoading(false)
+    }
+  }, [repoPath])
+
+  useEffect(() => {
+    setLoading(true)
+    void loadEntries()
+  }, [loadEntries, worktreeChangeSeq])
+
+  // Sync selection highlight when a file is opened in FileView from elsewhere.
+  const openFilePath = view?.kind === 'file' && !view.rev ? view.path : null
+  useEffect(() => {
+    if (openFilePath) setSelected({ path: openFilePath, kind: 'file' })
+  }, [openFilePath])
+
+  const rebasing = useRepo(rebasingBranch)
+  const branch = branches.find((item) => item.isLocal && (item.isCurrent || item.name === rebasing))
+  const detached = status?.head.type === 'detached' && !rebasing
+  const headName = status && (status.head.type === 'branch' || status.head.type === 'unborn') ? status.head.name : ''
+  const branchLabel = branch?.name ?? headName
+  const worktreeName = baseName(repoPath)
+
+  const statusByPath = useMemo(() => {
+    const map = new Map<string, FileChange>()
+    for (const file of status?.files ?? []) map.set(file.path, file)
+    return map
+  }, [status])
+
+  const filteredEntries = useMemo(() => filterWorktreeEntries(entries, filter), [entries, filter])
+  const filtering = filter.trim().length > 0
+  const totalFiles = useMemo(() => entries.filter((entry) => entry.kind === 'file').length, [entries])
+  const shownFiles = useMemo(() => filteredEntries.filter((entry) => entry.kind === 'file'), [filteredEntries])
+  const treeNodes = useMemo(
+    () => (viewMode === 'tree' ? buildWorktreeTree(filteredEntries, descending) : []),
+    [filteredEntries, viewMode, descending],
+  )
+  const sortedFiles = useMemo(
+    () => (viewMode === 'path' ? [...shownFiles].sort((a, b) => comparePaths(a.path, b.path, descending)) : []),
+    [shownFiles, viewMode, descending],
+  )
+
+  const targetFolderOfSelection = selected ? (selected.kind === 'dir' ? selected.path : dirName(selected.path)) : ''
+
+  const toggleFolder = (folderPath: string) => {
+    setClosed((current) => {
+      const next = new Set(current)
+      if (next.has(folderPath)) next.delete(folderPath)
+      else next.add(folderPath)
+      return next
+    })
+  }
+
+  const collapseAll = () => {
+    setClosed(new Set(entries.filter((entry) => entry.kind === 'dir').map((entry) => entry.path)))
+  }
+
+  const setView = (mode: 'tree' | 'path') => {
+    setViewMode(mode)
+    saveExplorerView(mode)
+  }
+
+  const handlePaste = async (targetFolder: string) => {
+    if (!clipboard) return
+    const result = await pasteEntry(store, clipboard, targetFolder)
+    if (result) {
+      if (result.clearClipboard) setClipboard(null)
+      setSelected({ path: result.pastedPath, kind: clipboard.kind })
+    }
+  }
+
+  const handleRename = async (entryPath: string, kind: 'file' | 'dir') => {
+    const nextPath = await renameEntry(store, entryPath, kind)
+    if (nextPath) setSelected({ path: nextPath, kind })
+  }
+
+  const handleMove = async (entryPath: string, kind: 'file' | 'dir', destinationFolder?: string) => {
+    const nextPath = await moveEntry(store, entryPath, kind, destinationFolder)
+    if (nextPath) setSelected({ path: nextPath, kind })
+  }
+
+  const handleDelete = async (entryPath: string, kind: 'file' | 'dir') => {
+    const deleted = await deleteEntry(store, entryPath, kind)
+    if (deleted && selected?.path === entryPath) setSelected(null)
+  }
+
+  const p = platform()
+
+  const buildFileMenu = (filePath: string): MenuItem[] => {
+    const absolute = joinPath(repoPath, filePath)
+    const parent = dirName(filePath)
+    return tidy([
+      { label: 'Open file', onSelect: () => store.getState().openView({ kind: 'file', path: filePath }) },
+      { label: 'Edit file', icon: <SquarePen />, onSelect: () => store.getState().openView({ kind: 'file', path: filePath, editing: true }) },
+      { type: 'separator' },
+      { label: 'Add to chat', icon: <MessageSquarePlus />, onSelect: () => addFileToChat(store, { path: filePath }) },
+      { label: 'Ask AI to edit…', icon: <Sparkles />, onSelect: () => askAgentToEditFile(store, filePath) },
+      { type: 'separator' },
+      { label: 'Rename…', shortcut: 'F2', onSelect: () => void handleRename(filePath, 'file') },
+      { label: 'Move to…', onSelect: () => void handleMove(filePath, 'file') },
+      {
+        label: 'Copy',
+        icon: <Copy />,
+        shortcut: shortcutLabel('Mod+C', p),
+        onSelect: () => setClipboard({ mode: 'copy', path: filePath, kind: 'file' }),
+      },
+      {
+        label: 'Cut',
+        icon: <Scissors />,
+        shortcut: shortcutLabel('Mod+X', p),
+        onSelect: () => setClipboard({ mode: 'cut', path: filePath, kind: 'file' }),
+      },
+      ...(clipboard
+        ? [
+            {
+              label: `Paste "${baseName(clipboard.path)}" here`,
+              icon: <ClipboardPaste />,
+              shortcut: shortcutLabel('Mod+V', p),
+              onSelect: () => void handlePaste(parent),
+            },
+          ]
+        : []),
+      { label: 'Duplicate', onSelect: () => void duplicateEntry(store, filePath) },
+      { type: 'separator' },
+      { label: 'File history', onSelect: () => store.getState().openView({ kind: 'history', path: filePath }) },
+      { label: 'Blame', onSelect: () => store.getState().openView({ kind: 'blame', path: filePath }) },
+      { label: 'Open in editor', onSelect: () => void api.app.openInEditor(repoPath, filePath, useApp.getState().settings.editor).catch(() => undefined) },
+      { label: 'Reveal in file manager', onSelect: () => void api.app.showItemInFolder(absolute) },
+      { label: 'Copy path', onSelect: () => void copyText(filePath, 'Path') },
+      { label: 'Copy absolute path', onSelect: () => void copyText(absolute, 'Path') },
+      { type: 'separator' },
+      { label: 'Delete file…', icon: <Trash2 />, danger: true, onSelect: () => void handleDelete(filePath, 'file') },
+    ])
+  }
+
+  const buildFolderMenu = (folderPath: string): MenuItem[] => {
+    const absolute = joinPath(repoPath, folderPath)
+    return tidy([
+      { label: 'New file…', icon: <FilePlus />, onSelect: () => void newFile(store, folderPath) },
+      { label: 'New folder…', icon: <FolderPlus />, onSelect: () => void newFolder(store, folderPath) },
+      ...(clipboard
+        ? [
+            {
+              label: `Paste "${baseName(clipboard.path)}" into folder`,
+              icon: <ClipboardPaste />,
+              shortcut: shortcutLabel('Mod+V', p),
+              onSelect: () => void handlePaste(folderPath),
+            },
+          ]
+        : []),
+      { type: 'separator' },
+      { label: 'Rename…', shortcut: 'F2', onSelect: () => void handleRename(folderPath, 'dir') },
+      { label: 'Move to…', onSelect: () => void handleMove(folderPath, 'dir') },
+      {
+        label: 'Copy',
+        icon: <Copy />,
+        shortcut: shortcutLabel('Mod+C', p),
+        onSelect: () => setClipboard({ mode: 'copy', path: folderPath, kind: 'dir' }),
+      },
+      {
+        label: 'Cut',
+        icon: <Scissors />,
+        shortcut: shortcutLabel('Mod+X', p),
+        onSelect: () => setClipboard({ mode: 'cut', path: folderPath, kind: 'dir' }),
+      },
+      { type: 'separator' },
+      { label: 'Open in terminal', onSelect: () => openInTerminal(absolute) },
+      { label: 'Open in editor', onSelect: () => void api.app.openInEditor(repoPath, folderPath, useApp.getState().settings.editor).catch(() => undefined) },
+      { label: 'Reveal in file manager', onSelect: () => void api.app.showItemInFolder(absolute) },
+      { label: 'Copy path', onSelect: () => void copyText(folderPath, 'Path') },
+      { label: 'Copy absolute path', onSelect: () => void copyText(absolute, 'Path') },
+      { type: 'separator' },
+      { label: 'Delete folder…', icon: <Trash2 />, danger: true, onSelect: () => void handleDelete(folderPath, 'dir') },
+    ])
+  }
+
+  const buildRootMenu = (): MenuItem[] =>
+    tidy([
+      { label: 'New file…', icon: <FilePlus />, onSelect: () => void newFile(store) },
+      { label: 'New folder…', icon: <FolderPlus />, onSelect: () => void newFolder(store) },
+      ...(clipboard
+        ? [
+            { type: 'separator' as const },
+            {
+              label: `Paste "${baseName(clipboard.path)}" at root`,
+              icon: <ClipboardPaste />,
+              shortcut: shortcutLabel('Mod+V', p),
+              onSelect: () => void handlePaste(''),
+            },
+          ]
+        : []),
+    ])
+
+  const openItemMenu = (items: MenuItem[], event: ReactMouseEvent<HTMLElement>, fromButton = false) => {
+    event.preventDefault()
+    event.stopPropagation()
+    if (fromButton) {
+      const rect = event.currentTarget.getBoundingClientRect()
+      openMenuAt(rect.left, rect.bottom + 2, items)
+    } else {
+      openMenuAt(event.clientX, event.clientY, items)
+    }
+  }
+
+  const startDrag = (entryPath: string, kind: 'file' | 'dir') => (event: DragEvent) => {
+    draggedRef.current = { path: entryPath, kind }
+    event.dataTransfer.effectAllowed = 'move'
+    event.dataTransfer.setData('application/x-opengit-explorer', JSON.stringify({ path: entryPath, kind }))
+    event.dataTransfer.setData('text/plain', entryPath)
+  }
+
+  const readDragged = (event: DragEvent): { path: string; kind: 'file' | 'dir' } | null => {
+    const raw = event.dataTransfer.getData('application/x-opengit-explorer')
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw) as { path?: unknown; kind?: unknown }
+        if (typeof parsed.path === 'string' && (parsed.kind === 'file' || parsed.kind === 'dir')) {
+          return { path: parsed.path, kind: parsed.kind }
+        }
+      } catch {
+        // Fall through to ref.
+      }
+    }
+    return draggedRef.current
+  }
+
+  const onDragOverFolder = (folderPath: string) => (event: DragEvent) => {
+    if (!readDragged(event)) return
+    event.preventDefault()
+    event.stopPropagation()
+    event.dataTransfer.dropEffect = 'move'
+    if (dropTarget !== folderPath) setDropTarget(folderPath)
+  }
+
+  const onDropIntoFolder = (folderPath: string) => (event: DragEvent) => {
+    const item = readDragged(event)
+    draggedRef.current = null
+    setDropTarget(null)
+    if (!item) return
+    event.preventDefault()
+    event.stopPropagation()
+    void handleMove(item.path, item.kind, folderPath)
+  }
+
+  const onPanelKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    const target = event.target as HTMLElement | null
+    if (target?.closest('input, textarea, select')) return
+    const mod = p === 'darwin' ? event.metaKey : event.ctrlKey
+    if (mod && event.key.toLowerCase() === 'c' && selected) {
+      event.preventDefault()
+      setClipboard({ mode: 'copy', path: selected.path, kind: selected.kind })
+      toast('info', `Copied "${baseName(selected.path)}"`)
+      return
+    }
+    if (mod && event.key.toLowerCase() === 'x' && selected) {
+      event.preventDefault()
+      setClipboard({ mode: 'cut', path: selected.path, kind: selected.kind })
+      toast('info', `Cut "${baseName(selected.path)}"`)
+      return
+    }
+    if (mod && event.key.toLowerCase() === 'v' && clipboard) {
+      event.preventDefault()
+      void handlePaste(targetFolderOfSelection)
+      return
+    }
+    if (event.key === 'F2' && selected) {
+      event.preventDefault()
+      void handleRename(selected.path, selected.kind)
+      return
+    }
+    if ((event.key === 'Delete' || (mod && event.key === 'Backspace')) && selected) {
+      event.preventDefault()
+      void handleDelete(selected.path, selected.kind)
+    }
+  }
+
+  const stop = (fn: () => void) => (event: ReactMouseEvent) => {
+    event.stopPropagation()
+    fn()
+  }
+
+  const renderFileRow = (filePath: string, depth?: number) => {
+    const change = statusByPath.get(filePath)
+    const unsaved = Boolean(drafts[filePath])
+    const isActive = openFilePath === filePath || selected?.path === filePath
+    const isCut = clipboard?.mode === 'cut' && clipboard.path === filePath
+    const folder = depth === undefined ? dirName(filePath) : ''
+    return (
+      <div
+        key={`file:${filePath}`}
+        className={cx('og-row og-file og-explorer__row', isActive && 'og-row--active', isCut && 'og-explorer__row--cut')}
+        style={depth === undefined ? undefined : { paddingLeft: 22 + depth * 14 }}
+        role="button"
+        tabIndex={0}
+        draggable
+        aria-current={isActive || undefined}
+        data-explorer-file={filePath}
+        data-kind="file"
+        onDragStart={startDrag(filePath, 'file')}
+        onDragEnd={() => {
+          draggedRef.current = null
+          setDropTarget(null)
+        }}
+        onClick={() => {
+          setSelected({ path: filePath, kind: 'file' })
+          store.getState().openView({ kind: 'file', path: filePath })
+        }}
+        onDoubleClick={() => {
+          setSelected({ path: filePath, kind: 'file' })
+          store.getState().openView({ kind: 'file', path: filePath, editing: true })
+        }}
+        onKeyDown={(event) => {
+          if (event.key === 'Enter') {
+            setSelected({ path: filePath, kind: 'file' })
+            store.getState().openView({ kind: 'file', path: filePath })
+          }
+        }}
+        onContextMenu={(event) => {
+          setSelected({ path: filePath, kind: 'file' })
+          openItemMenu(buildFileMenu(filePath), event)
+        }}
+      >
+        {change ? (
+          <StatusIcon code={statusCodeOf(change)} />
+        ) : (
+          <FileText className="og-status-icon og-status-icon--none" aria-hidden />
+        )}
+        <span className="og-file__text">
+          <span className="og-file__name">
+            {baseName(filePath)}
+            {unsaved && <span className="og-unsaved-dot" data-tip="Unsaved changes" data-testid="file-unsaved" />}
+          </span>
+          {folder && <span className="og-file__dir">{folder}</span>}
+        </span>
+        <span className="og-row-actions og-row-action">
+          <IconButton
+            icon={SquarePen}
+            label="Edit file"
+            size="sm"
+            onClick={stop(() => {
+              setSelected({ path: filePath, kind: 'file' })
+              store.getState().openView({ kind: 'file', path: filePath, editing: true })
+            })}
+          />
+          <IconButton
+            icon={MessageSquarePlus}
+            label="Add to chat"
+            size="sm"
+            onClick={stop(() => addFileToChat(store, { path: filePath }))}
+          />
+          <IconButton
+            icon={Ellipsis}
+            label="More file actions"
+            size="sm"
+            onClick={(event) => {
+              setSelected({ path: filePath, kind: 'file' })
+              openItemMenu(buildFileMenu(filePath), event, true)
+            }}
+          />
+        </span>
+      </div>
+    )
+  }
+
+  const renderNode = (node: ExplorerTreeNode, depth: number): ReactNode => {
+    if (node.kind === 'file') return renderFileRow(node.path, depth)
+    const open = filtering || !closed.has(node.path)
+    const Icon = open ? FolderOpen : Folder
+    const isActive = selected?.kind === 'dir' && selected.path === node.path
+    const isCut = clipboard?.mode === 'cut' && clipboard.path === node.path
+    const isDrop = dropTarget === node.path
+    return (
+      <div key={`folder:${node.path}`} role="group" aria-label={node.path}>
+        <div
+          className={cx(
+            'og-row og-file og-file--folder og-explorer__row',
+            isActive && 'og-row--active',
+            isCut && 'og-explorer__row--cut',
+            isDrop && 'og-explorer__row--drop-target',
+          )}
+          style={{ paddingLeft: 6 + depth * 14 }}
+          role="button"
+          tabIndex={0}
+          draggable
+          aria-expanded={open}
+          data-explorer-folder={node.path}
+          data-kind="dir"
+          onDragStart={startDrag(node.path, 'dir')}
+          onDragEnd={() => {
+            draggedRef.current = null
+            setDropTarget(null)
+          }}
+          onDragOver={onDragOverFolder(node.path)}
+          onDragLeave={() => {
+            if (dropTarget === node.path) setDropTarget(null)
+          }}
+          onDrop={onDropIntoFolder(node.path)}
+          onClick={() => {
+            setSelected({ path: node.path, kind: 'dir' })
+            toggleFolder(node.path)
+          }}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter') {
+              setSelected({ path: node.path, kind: 'dir' })
+              toggleFolder(node.path)
+            }
+          }}
+          onContextMenu={(event) => {
+            setSelected({ path: node.path, kind: 'dir' })
+            openItemMenu(buildFolderMenu(node.path), event)
+          }}
+        >
+          {open ? <ChevronDown className="og-file__caret" aria-hidden /> : <ChevronRight className="og-file__caret" aria-hidden />}
+          <Icon className="og-status-icon" aria-hidden />
+          <span className="og-file__text">
+            <span className="og-file__name">{node.name}</span>
+          </span>
+          <span className="og-row-actions og-row-action">
+            <IconButton
+              icon={FilePlus}
+              label="New file in folder"
+              size="sm"
+              onClick={stop(() => void newFile(store, node.path))}
+            />
+            <IconButton
+              icon={Ellipsis}
+              label="More folder actions"
+              size="sm"
+              onClick={(event) => {
+                setSelected({ path: node.path, kind: 'dir' })
+                openItemMenu(buildFolderMenu(node.path), event, true)
+              }}
+            />
+          </span>
+        </div>
+        {open && node.children.map((child) => renderNode(child, depth + 1))}
+      </div>
+    )
+  }
+
+  return (
+    <aside
+      className="og-side og-side--right og-explorer"
+      aria-label="File explorer"
+      data-testid="file-explorer-panel"
+      onKeyDown={onPanelKeyDown}
+    >
+      <header className="og-explorer__header">
+        <div className="og-explorer__title-group">
+          <span className="og-explorer__title">Files</span>
+          {detached ? (
+            <span className="og-commit__detached" data-tip="HEAD is not on a branch">
+              <TriangleAlert className="og-btn__icon" aria-hidden />
+              Detached
+            </span>
+          ) : branchLabel ? (
+            <span
+              className="og-commit__branch-name og-explorer__branch"
+              style={{ '--branch-color': `var(--branch-${branch ? colorOf(branch) : 0})` } as CSSProperties}
+              data-tip={info?.isLinkedWorktree ? `Worktree ${worktreeName} · ${branchLabel}` : branchLabel}
+              data-testid="explorer-branch"
+            >
+              {branchLabel}
+            </span>
+          ) : null}
+        </div>
+        <div className="og-explorer__header-actions">
+          <IconButton
+            icon={FilePlus}
+            label="New file"
+            tip={targetFolderOfSelection ? `New file in ${targetFolderOfSelection}/` : 'New file'}
+            size="sm"
+            onClick={() => void newFile(store, targetFolderOfSelection || undefined)}
+            data-testid="explorer-new-file"
+          />
+          <IconButton
+            icon={FolderPlus}
+            label="New folder"
+            tip={targetFolderOfSelection ? `New folder in ${targetFolderOfSelection}/` : 'New folder'}
+            size="sm"
+            onClick={() => void newFolder(store, targetFolderOfSelection || undefined)}
+            data-testid="explorer-new-folder"
+          />
+          {viewMode === 'tree' && (
+            <IconButton
+              icon={ChevronsDownUp}
+              label="Collapse all folders"
+              size="sm"
+              onClick={collapseAll}
+              data-testid="explorer-collapse-all"
+            />
+          )}
+          <IconButton
+            icon={RefreshCw}
+            label="Refresh files"
+            size="sm"
+            onClick={() => void loadEntries()}
+            data-testid="explorer-refresh"
+          />
+          <IconButton
+            icon={X}
+            label="Close file explorer"
+            size="sm"
+            onClick={onClose}
+            data-testid="close-explorer"
+          />
+        </div>
+      </header>
+
+      <div className="og-wip__toolbar">
+        <IconButton
+          icon={descending ? ArrowUpZA : ArrowDownAZ}
+          label={descending ? 'Sort files A to Z' : 'Sort files Z to A'}
+          size="sm"
+          onClick={() => setDescending((value) => !value)}
+          data-testid="explorer-sort"
+        />
+        <SegmentedControl
+          label="Show files"
+          className="og-wip__view"
+          value={viewMode}
+          onChange={setView}
+          options={[
+            { value: 'tree', label: 'Tree', icon: ListTree, tip: 'Group files under their folders' },
+            { value: 'path', label: 'Path', icon: List, tip: 'List files by their full path' },
+          ]}
+        />
+        <div className="og-wip__filter">
+          <Search className="og-wip__filter-icon" aria-hidden />
+          <input
+            className="og-input"
+            placeholder="Filter files…"
+            aria-label="Filter files"
+            data-testid="explorer-filter"
+            value={filter}
+            onChange={(event) => setFilter(event.target.value)}
+          />
+          {filter && (
+            <IconButton
+              icon={X}
+              label="Clear file filter"
+              size="sm"
+              className="og-wip__filter-clear"
+              data-testid="explorer-filter-clear"
+              onClick={() => setFilter('')}
+            />
+          )}
+        </div>
+      </div>
+
+      <div className="og-explorer__meta" data-testid="explorer-meta">
+        <span>{info?.isLinkedWorktree ? `${worktreeName} · ` : ''}{filtering ? `${shownFiles.length} of ${countLabel(totalFiles, 'file')}` : countLabel(totalFiles, 'file')}</span>
+        {selected && <span className="og-truncate og-explorer__selected" title={selected.path}>{selected.path}</span>}
+      </div>
+
+      {clipboard && (
+        <div className="og-explorer__clipboard" data-testid="explorer-clipboard">
+          <span className="og-truncate">
+            {clipboard.mode === 'cut' ? 'Cut: ' : 'Copied: '}
+            <strong className="mono">{baseName(clipboard.path)}</strong>
+          </span>
+          <div className="og-explorer__clipboard-actions">
+            <Button
+              size="sm"
+              icon={ClipboardPaste}
+              onClick={() => void handlePaste(targetFolderOfSelection)}
+              data-testid="explorer-paste"
+              data-tip={`Paste into ${targetFolderOfSelection || 'repository root'}`}
+            >
+              Paste{targetFolderOfSelection ? ` in ${baseName(targetFolderOfSelection)}` : ''}
+            </Button>
+            <IconButton
+              icon={X}
+              label="Clear clipboard"
+              size="sm"
+              onClick={() => setClipboard(null)}
+            />
+          </div>
+        </div>
+      )}
+
+      <div
+        className={cx('og-explorer__body', dropTarget === '' && 'og-explorer__body--drop-target')}
+        data-testid="explorer-entries"
+        onDragOver={onDragOverFolder('')}
+        onDragLeave={(event) => {
+          if (event.currentTarget === event.target && dropTarget === '') setDropTarget(null)
+        }}
+        onDrop={onDropIntoFolder('')}
+        onContextMenu={(event) => {
+          if (event.target === event.currentTarget) openItemMenu(buildRootMenu(), event)
+        }}
+      >
+        {error ? (
+          <EmptyState title="Could not read files">{error}</EmptyState>
+        ) : loading && entries.length === 0 ? (
+          <EmptyState title="Loading files…" />
+        ) : entries.length === 0 ? (
+          <EmptyState title="No files in worktree">Create a file or folder to get started.</EmptyState>
+        ) : filtering && filteredEntries.length === 0 ? (
+          <div className="og-side__note" role="status">
+            No files match “{filter.trim()}”.
+          </div>
+        ) : viewMode === 'tree' ? (
+          treeNodes.map((node) => renderNode(node, 0))
+        ) : (
+          sortedFiles.map((entry) => renderFileRow(entry.path))
+        )}
+      </div>
+    </aside>
+  )
+}

@@ -15,6 +15,7 @@ import { undoLast, redoLast } from '@renderer/state/actions/history'
 import { trackPointer } from '@renderer/state/actions/drop'
 import type { RepoState } from '@renderer/state/repoStore'
 import { requestGraphSearch, requestLeftFilter, requestLeftPanelToggle, useUi } from '@renderer/state/uiStore'
+import { samePath } from '@renderer/util/paths'
 import { TERMINAL_SHORTCUTS, ZOOM_SHORTCUTS, matchShortcut, type ShortcutId } from '@renderer/util/shortcuts'
 import { stepZoom } from '@shared/settings'
 import { TabBar } from '@renderer/shell/TabBar'
@@ -145,6 +146,7 @@ const WHILE_TYPING: ReadonlySet<ShortcutId> = new Set<ShortcutId>([
   'favorite-n',
   'toggle-left-panel',
   'toggle-details-panel',
+  'toggle-explorer',
   'toggle-terminal',
   'new-terminal',
   'close-terminal',
@@ -309,6 +311,9 @@ function runKey(id: ShortcutId, digit: number | undefined, app: AppState, store:
       if (state.panelOpen) state.closePanel()
       else state.inspect(state.selected[0] ?? null)
       return true
+    case 'toggle-explorer':
+      state.toggleExplorer()
+      return true
     case 'toggle-terminal':
       terminalCommand(store)
       return true
@@ -370,6 +375,10 @@ function App() {
   useAppEvent('chat:event', ({ cwd, sessionId, event }) => {
     notifyAgentChatEvent(cwd, sessionId, event)
     useRunningChats.getState().observeEvent(cwd, sessionId, event)
+    if ((event.type === 'tool_end' && !event.isError) || event.type === 'settled') {
+      const targetStore = Object.values(useApp.getState().repoStores).find((s) => samePath(s.getState().path, cwd))
+      if (targetStore) void targetStore.getState().refresh('worktree')
+    }
   })
   useAppEvent('chat:sessions', ({ cwd, sessions }) => useRunningChats.getState().syncSessions(cwd, sessions))
   useAppEvent('notification:clicked', ({ id }) => void navigateToNotificationById(id))

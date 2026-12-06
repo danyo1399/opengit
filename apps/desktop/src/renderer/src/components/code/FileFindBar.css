@@ -1,0 +1,124 @@
+/* Find, Find & Replace, and Go-to-Line bars in FileView */
+
+.og-filefind {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-panel);
+}
+
+.og-filefind__row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.og-filefind__spacer {
+  width: 24px;
+  flex: none;
+}
+
+.og-filefind__box {
+  display: flex;
+  flex: 1 1 220px;
+  align-items: center;
+  gap: 4px;
+  min-width: 180px;
+  max-width: 420px;
+  height: 26px;
+  padding: 0 4px 0 8px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius);
+  background: var(--bg-input);
+}
+
+.og-filefind__box:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.og-filefind__box--error,
+.og-filefind__box--error:focus-within {
+  border-color: var(--danger);
+}
+
+.og-filefind__icon {
+  width: 13px;
+  height: 13px;
+  flex: none;
+  color: var(--text-faint);
+}
+
+.og-filefind__input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-sm);
+}
+
+.og-filefind__toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 20px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.og-filefind__toggle:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.og-filefind__toggle--active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.og-filefind__toggle svg {
+  width: 13px;
+  height: 13px;
+}
+
+.og-filefind__count {
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.og-filefind__count--empty {
+  color: var(--danger);
+}
+
+.og-filefind__actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.og-filefind__label {
+  font-size: var(--font-size-sm);
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.og-filefind__goto-input {
+  width: 180px;
+  height: 26px;
+  font-family: var(--font-mono);
+  font-size: var(--font-size-sm);
+}

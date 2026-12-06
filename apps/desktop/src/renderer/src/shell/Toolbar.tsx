@@ -5,6 +5,7 @@ import {
   ChevronDown,
   ChevronRight,
   Command,
+  Files,
   FolderGit2,
   FolderTree,
   Download,
@@ -176,6 +177,7 @@ export function Toolbar() {
   const stashes = useRepo((state) => state.stashes)
   const remotes = useRepo((state) => state.remotes)
   const operation = useRepo((state) => state.operation)
+  const explorerOpen = useRepo((state) => state.explorerOpen)
   const chatOpen = useRepo((state) => state.chatOpen)
   const head = useRepo((state) => state.status?.head)
   const rebasing = useRepo(rebasingBranch)
@@ -424,6 +426,14 @@ export function Toolbar() {
             )}
           </div>
         )}
+        <Tool
+          icon={Files}
+          label="Files"
+          tip={explorerOpen ? `Close file explorer (${shortcutLabel('Mod+Shift+E', p)})` : `Open file explorer (${shortcutLabel('Mod+Shift+E', p)})`}
+          active={explorerOpen}
+          testId="toolbar-explorer"
+          onClick={() => store.getState().toggleExplorer()}
+        />
         <Tool
           icon={MessageSquare}
           label="Chat"

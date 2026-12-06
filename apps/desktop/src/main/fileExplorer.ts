@@ -1,0 +1,206 @@
+/**
+ * Working-tree file explorer filesystem operations: listing non-ignored files
+ * and folders, creating directories, renaming/moving, copying, and deleting.
+ * All paths are validated to remain strictly inside the repository worktree.
+ */
+import { promises as fs } from 'node:fs'
+import path from 'node:path'
+import type { Repo } from '@opengit/core/git'
+import type { WorktreeEntry } from '../shared/types'
+
+const MAX_LISTED_ENTRIES = 50_000
+
+export interface IgnoredPaths {
+  dirs: ReadonlySet<string>
+  files: ReadonlySet<string>
+}
+
+const EMPTY_IGNORED: IgnoredPaths = { dirs: new Set(), files: new Set() }
+
+/** Normalize a relative worktree path and ensure it stays strictly inside `repoPath` and outside `.git`. */
+export function resolveWorktreePath(repoPath: string, relativePath: string): { root: string; relative: string; target: string } {
+  if (relativePath.includes('\0')) throw new Error('Invalid path.')
+  const normalized = relativePath.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
+  if (!normalized) throw new Error('Enter a path inside the repository.')
+  const segments = normalized.split('/')
+  if (segments.some((seg) => !seg || seg === '.' || seg === '..')) {
+    throw new Error(`Invalid path "${relativePath}".`)
+  }
+  if (segments[0] === '.git') {
+    throw new Error('Cannot modify the .git directory.')
+  }
+  const root = path.resolve(repoPath)
+  const target = path.resolve(root, normalized)
+  const rel = path.relative(root, target)
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw new Error(`Path "${relativePath}" is outside the repository.`)
+  }
+  return { root, relative: normalized, target }
+}
+
+/** Collect ignored directories and files reported by git for this working tree. */
+export async function collectIgnoredPaths(repo: Repo): Promise<IgnoredPaths> {
+  if (repo.isBare) return EMPTY_IGNORED
+  try {
+    const out = await repo.run(['ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--directory'])
+    const dirs = new Set<string>()
+    const files = new Set<string>()
+    for (const raw of out.stdout.split('\0')) {
+      if (!raw) continue
+      const normalized = raw.replace(/\\/g, '/')
+      if (normalized.endsWith('/')) {
+        const clean = normalized.slice(0, -1)
+        if (clean) dirs.add(clean)
+      } else {
+        files.add(normalized)
+      }
+    }
+    return { dirs, files }
+  } catch {
+    return EMPTY_IGNORED
+  }
+}
+
+/** Walk the working tree, returning non-ignored files and directories (including empty directories). */
+export async function listWorktreeEntries(
+  repoPath: string,
+  options: { ignoredPaths?: IgnoredPaths; maxEntries?: number } = {},
+): Promise<WorktreeEntry[]> {
+  const root = path.resolve(repoPath)
+  const ignored = options.ignoredPaths ?? EMPTY_IGNORED
+  const maxEntries = options.maxEntries ?? MAX_LISTED_ENTRIES
+  const entries: WorktreeEntry[] = []
+
+  const walk = async (absDir: string, relDir: string): Promise<void> => {
+    if (entries.length >= maxEntries) return
+    const dirents = await fs.readdir(absDir, { withFileTypes: true }).catch(() => [])
+    dirents.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }))
+
+    for (const dirent of dirents) {
+      if (entries.length >= maxEntries) return
+      if (dirent.name === '.git') continue
+      const rel = relDir ? `${relDir}/${dirent.name}` : dirent.name
+      if (dirent.isDirectory()) {
+        if (ignored.dirs.has(rel)) continue
+        entries.push({ path: rel, kind: 'dir' })
+        await walk(path.join(absDir, dirent.name), rel)
+      } else if (!ignored.files.has(rel)) {
+        // Symlinks (including symlinked directories) and regular files are listed as file entries without recursing.
+        entries.push({ path: rel, kind: 'file' })
+      }
+    }
+  }
+
+  await walk(root, '')
+  return entries
+}
+
+async function existsLstat(target: string): Promise<boolean> {
+  return fs
+    .lstat(target)
+    .then(() => true)
+    .catch(() => false)
+}
+
+/** Create a directory inside the working tree. Fails if an entry already exists at that path. */
+export async function createDirectory(repoPath: string, relativePath: string): Promise<void> {
+  const { relative, target } = resolveWorktreePath(repoPath, relativePath)
+  if (await existsLstat(target)) {
+    throw new Error(`"${relative}" already exists.`)
+  }
+  await fs.mkdir(target, { recursive: true })
+}
+
+/** Rename or move a file or folder inside the working tree. */
+export async function renamePath(repoPath: string, fromPath: string, toPath: string): Promise<void> {
+  const from = resolveWorktreePath(repoPath, fromPath)
+  const to = resolveWorktreePath(repoPath, toPath)
+  if (from.relative === to.relative) return
+
+  const sourceStat = await fs.lstat(from.target).catch(() => null)
+  if (!sourceStat) {
+    throw new Error(`"${from.relative}" does not exist.`)
+  }
+  if (sourceStat.isDirectory() && to.relative.startsWith(`${from.relative}/`)) {
+    throw new Error(`Cannot move "${from.relative}" into itself.`)
+  }
+
+  const caseOnlyRename = from.relative.toLowerCase() === to.relative.toLowerCase()
+  if (caseOnlyRename) {
+    // Handle case-only renames on case-insensitive filesystems (macOS/Windows) via a temporary sibling path.
+    const parent = path.dirname(from.target)
+    let tempTarget = path.join(parent, `.opengit-rename-${process.pid}-${Date.now()}`)
+    let seq = 0
+    while (await existsLstat(tempTarget)) {
+      tempTarget = path.join(parent, `.opengit-rename-${process.pid}-${Date.now()}-${++seq}`)
+    }
+    await fs.rename(from.target, tempTarget)
+    try {
+      await fs.rename(tempTarget, to.target)
+    } catch (error) {
+      await fs.rename(tempTarget, from.target).catch(() => undefined)
+      throw error
+    }
+    return
+  }
+
+  if (await existsLstat(to.target)) {
+    throw new Error(`"${to.relative}" already exists.`)
+  }
+  await fs.mkdir(path.dirname(to.target), { recursive: true })
+  await fs.rename(from.target, to.target)
+}
+
+function splitCopyName(name: string, isDirectory: boolean): { stem: string; ext: string } {
+  if (isDirectory) return { stem: name, ext: '' }
+  const dot = name.lastIndexOf('.')
+  // Keep dotfiles like `.env` as extensionless when generating copy names.
+  if (dot <= 0) return { stem: name, ext: '' }
+  return { stem: name.slice(0, dot), ext: name.slice(dot) }
+}
+
+/** Copy a file or folder inside the working tree, generating a non-colliding `copy` suffix when needed. */
+export async function copyPath(repoPath: string, fromPath: string, toPath: string): Promise<string> {
+  const from = resolveWorktreePath(repoPath, fromPath)
+  const to = resolveWorktreePath(repoPath, toPath)
+
+  const sourceStat = await fs.lstat(from.target).catch(() => null)
+  if (!sourceStat) {
+    throw new Error(`"${from.relative}" does not exist.`)
+  }
+  if (sourceStat.isDirectory() && to.relative.startsWith(`${from.relative}/`)) {
+    throw new Error(`Cannot copy "${from.relative}" into itself.`)
+  }
+
+  const slash = to.relative.lastIndexOf('/')
+  const destDirRel = slash >= 0 ? to.relative.slice(0, slash) : ''
+  const base = slash >= 0 ? to.relative.slice(slash + 1) : to.relative
+
+  let candidateRel = to.relative
+  let candidateTarget = to.target
+  if (await existsLstat(candidateTarget)) {
+    const { stem, ext } = splitCopyName(base, sourceStat.isDirectory())
+    let index = 1
+    while (true) {
+      const nextName = index === 1 ? `${stem} copy${ext}` : `${stem} copy ${index}${ext}`
+      candidateRel = destDirRel ? `${destDirRel}/${nextName}` : nextName
+      candidateTarget = path.resolve(to.root, candidateRel)
+      if (!(await existsLstat(candidateTarget))) break
+      index++
+    }
+  }
+
+  await fs.mkdir(path.dirname(candidateTarget), { recursive: true })
+  await fs.cp(from.target, candidateTarget, { recursive: true, errorOnExist: true, force: false })
+  return candidateRel
+}
+
+/** Delete a file or folder recursively inside the working tree. */
+export async function deletePath(repoPath: string, relativePath: string): Promise<void> {
+  const { relative, target } = resolveWorktreePath(repoPath, relativePath)
+  const info = await fs.lstat(target).catch(() => null)
+  if (!info) {
+    throw new Error(`"${relative}" does not exist.`)
+  }
+  await fs.rm(target, { recursive: true, force: false })
+}

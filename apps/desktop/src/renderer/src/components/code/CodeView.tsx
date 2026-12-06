@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useReducer, useRef, useState, type ReactNode } from 'react'
 import { highlightLines, subscribeHighlighting, type SyntaxToken } from '@renderer/components/diff/highlight'
 import { cx } from '@renderer/util/cx'
+import type { LineSearchMatch } from './editorSearch'
 import './CodeView.css'
 
 export const CODE_LINE_HEIGHT = 20
@@ -26,6 +27,82 @@ export function renderTokens(text: string, tokens: readonly SyntaxToken[]): Reac
   return parts
 }
 
+/** Render syntax-coloured tokens overlaid with search match highlights. */
+export function renderHighlightedTokens(
+  text: string,
+  tokens: readonly SyntaxToken[],
+  matches?: readonly LineSearchMatch[],
+  matchClass = 'og-code__match',
+  activeClass = 'og-code__match--current',
+): ReactNode {
+  if (!matches?.length) return renderTokens(text, tokens)
+
+  const cuts = new Set<number>([0, text.length])
+  for (const token of tokens) {
+    const start = Math.max(0, Math.min(token.offset, text.length))
+    const end = Math.max(start, Math.min(token.offset + token.length, text.length))
+    cuts.add(start)
+    cuts.add(end)
+  }
+  for (const match of matches) {
+    const start = Math.max(0, Math.min(match.start, text.length))
+    const end = Math.max(start, Math.min(match.end, text.length))
+    cuts.add(start)
+    cuts.add(end)
+  }
+
+  const points = [...cuts].sort((a, b) => a - b)
+  const parts: ReactNode[] = []
+  let tokenIdx = 0
+  let matchIdx = 0
+
+  for (let p = 0; p < points.length - 1; p++) {
+    const start = points[p]!
+    const end = points[p + 1]!
+    if (end <= start) continue
+
+    while (tokenIdx < tokens.length && tokens[tokenIdx]!.offset + tokens[tokenIdx]!.length <= start) tokenIdx++
+    while (matchIdx < matches.length && matches[matchIdx]!.end <= start) matchIdx++
+
+    const token = tokens[tokenIdx]
+    const activeToken = token && token.offset <= start && token.offset + token.length >= end ? token : undefined
+    const match = matches[matchIdx]
+    const activeMatch = match && match.start <= start && match.end >= end ? match : undefined
+
+    const slice = text.slice(start, end)
+    let node: ReactNode = activeToken ? (
+      <span
+        key={`t-${p}`}
+        style={{
+          color: activeToken.color,
+          ...(activeToken.style
+            ? {
+                fontStyle: activeToken.style.includes('italic') ? 'italic' : undefined,
+                fontWeight: activeToken.style.includes('bold') ? 600 : undefined,
+              }
+            : {}),
+        }}
+      >
+        {slice}
+      </span>
+    ) : (
+      slice
+    )
+
+    if (activeMatch) {
+      node = (
+        <mark key={`m-${p}`} className={cx(matchClass, activeMatch.active && activeClass)}>
+          {node}
+        </mark>
+      )
+    }
+
+    parts.push(node)
+  }
+
+  return parts
+}
+
 interface CodeViewProps {
   /** The file, one entry per line. */
   lines: readonly string[]
@@ -36,6 +113,10 @@ interface CodeViewProps {
   lineClass?: (line: number) => string | undefined
   /** Zero-based line to scroll to and highlight. */
   focusLine?: number
+  /** Incremented to re-scroll to `focusLine` even when its line number did not change. */
+  focusNonce?: number
+  /** Search match highlights keyed by 0-based line index. */
+  lineMatches?: ReadonlyMap<number, readonly LineSearchMatch[]>
   /** Width of the gutter when it holds more than a line number, e.g. blame information. */
   gutterWidth?: string
   className?: string
@@ -45,7 +126,7 @@ interface CodeViewProps {
  * A fast, read-only view of a text file. Only the visible lines are rendered
  * and highlighted, so files with hundreds of thousands of lines stay smooth.
  */
-export function CodeView({ lines, language, gutter, lineClass, focusLine, gutterWidth, className }: CodeViewProps) {
+export function CodeView({ lines, language, gutter, lineClass, focusLine, focusNonce, lineMatches, gutterWidth, className }: CodeViewProps) {
   const ref = useRef<HTMLDivElement | null>(null)
   const [range, setRange] = useState({ start: 0, end: 100 })
   const [ready, invalidate] = useReducer((value: number) => value + 1, 0)
@@ -86,7 +167,7 @@ export function CodeView({ lines, language, gutter, lineClass, focusLine, gutter
     if (focusLine === undefined || !ref.current) return
     ref.current.scrollTop = Math.max(0, (focusLine - 5) * CODE_LINE_HEIGHT)
     measure()
-  }, [focusLine, lines])
+  }, [focusLine, focusNonce, lines])
 
   if (lines.length === 0) {
     return <div className={cx('og-code og-code--empty', className)}>Empty file</div>
@@ -108,7 +189,7 @@ export function CodeView({ lines, language, gutter, lineClass, focusLine, gutter
                   {gutter ? gutter(line) : line + 1}
                 </span>
                 <span className="og-code__text selectable">
-                  {renderTokens(text, tokens)}
+                  {renderHighlightedTokens(text, tokens, lineMatches?.get(line))}
                   {text === '' ? '\u200b' : null}
                 </span>
               </div>

@@ -673,3 +673,44 @@
   max-width: 176px;
   margin-right: 4px;
 }
+
+.og-fileview-host {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+}
+
+.og-fileview__pos {
+  padding: 2px 6px;
+  border: 1px solid transparent;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.og-fileview__pos:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.og-fileview__external {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.og-fileview__external-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}

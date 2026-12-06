@@ -4,19 +4,60 @@
  * follows. Only chunks whose text changed are coloured again, so that a keystroke
  * in a long file costs no more than in a short one.
  */
-import { memo, useEffect, useMemo, useReducer, useRef, type KeyboardEvent } from 'react'
+import {
+  memo,
+  useEffect,
+  useImperativeHandle,
+  useMemo,
+  useReducer,
+  useRef,
+  type KeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
+  type Ref,
+} from 'react'
+import { Copy, MessageSquarePlus, Replace, Search, Sparkles } from 'lucide-react'
 import { highlightLines, subscribeHighlighting, type SyntaxToken } from '@renderer/components/diff/highlight'
+import { copyText } from '@renderer/state/actions/repository'
+import { useUi, type MenuItem } from '@renderer/state/uiStore'
 import { cx } from '@renderer/util/cx'
-import { renderTokens } from './CodeView'
+import { platform } from '@renderer/util/platform'
+import { positionAtOffset, type LineSearchMatch } from './editorSearch'
+import { renderHighlightedTokens } from './CodeView'
 import './CodeEditor.css'
 
 const CHUNK = 100
+const LINE_HEIGHT = 20
 
-const Line = memo(function Line({ text, tokens }: { text: string; tokens: readonly SyntaxToken[] }) {
+export interface CursorPosition {
+  line: number
+  column: number
+  offset: number
+}
+
+export interface CodeEditorHandle {
+  focus(): void
+  focusRange(start: number, end?: number): void
+  revealPosition(line: number, column: number): void
+  getSelection(): { start: number; end: number; text: string }
+  replaceRange(start: number, end: number, replacement: string): void
+  replaceAllText(nextText: string): void
+  undo(): void
+  redo(): void
+}
+
+const Line = memo(function Line({
+  text,
+  tokens,
+  matches,
+}: {
+  text: string
+  tokens: readonly SyntaxToken[]
+  matches?: readonly LineSearchMatch[]
+}) {
   return (
     <div className="og-editor__line">
       {/* An empty line still needs its height. */}
-      {text === '' ? '\u200b' : renderTokens(text, tokens)}
+      {text === '' ? '\u200b' : renderHighlightedTokens(text, tokens, matches, 'og-editor__match', 'og-editor__match--current')}
     </div>
   )
 })
@@ -25,26 +66,51 @@ const Line = memo(function Line({ text, tokens }: { text: string; tokens: readon
 const indentUnit = (lines: readonly string[]) => (lines.some((line) => /^\t/.test(line)) ? '\t' : '  ')
 
 export function CodeEditor({
+  ref,
   value,
   onChange,
   language,
   readOnly,
   autoFocus,
+  lineMatches,
+  onCursorChange,
+  onOpenFind,
+  onOpenReplace,
+  onAddToChat,
+  onAskAiToEdit,
   className,
 }: {
+  ref?: Ref<CodeEditorHandle>
   value: string
   onChange: (value: string) => void
   language: string | null
   readOnly?: boolean
   autoFocus?: boolean
+  lineMatches?: ReadonlyMap<number, readonly LineSearchMatch[]>
+  onCursorChange?: (pos: CursorPosition) => void
+  onOpenFind?: () => void
+  onOpenReplace?: () => void
+  onAddToChat?: (selection: { startLine: number; endLine: number; selectedText: string }) => void
+  onAskAiToEdit?: (selection?: { startLine: number; endLine: number }) => void
   className?: string
 }) {
+  const scroller = useRef<HTMLDivElement>(null)
   const input = useRef<HTMLTextAreaElement>(null)
   // Counts theme changes, which recolour every line.
   const [theme, recolour] = useReducer((count: number) => count + 1, 0)
   useEffect(() => subscribeHighlighting(recolour), [])
 
   const lines = useMemo(() => value.split('\n'), [value])
+  const linesRef = useRef(lines)
+  linesRef.current = lines
+  const valueRef = useRef(value)
+  valueRef.current = value
+  const onChangeRef = useRef(onChange)
+  onChangeRef.current = onChange
+  const cursorCbRef = useRef(onCursorChange)
+  cursorCbRef.current = onCursorChange
+  const lastCursorRef = useRef<CursorPosition | null>(null)
+
   const gutterWidth = `${String(lines.length).length + 1}ch`
   const chunks = useRef(new Map<number, { text: string; theme: number; tokens: SyntaxToken[][] }>())
   const tokensFor = (line: number): readonly SyntaxToken[] => {
@@ -58,6 +124,114 @@ export function CodeEditor({
     return chunk.tokens[line - start] ?? []
   }
 
+  const reportCursor = (offset: number, currentLines: readonly string[] = linesRef.current) => {
+    const cb = cursorCbRef.current
+    if (!cb) return
+    const next = positionAtOffset(currentLines, offset)
+    const prev = lastCursorRef.current
+    if (prev && prev.line === next.line && prev.column === next.column && prev.offset === next.offset) return
+    lastCursorRef.current = next
+    cb(next)
+  }
+
+  const reveal = (line: number, column: number) => {
+    const container = scroller.current
+    if (!container) return
+    const y = line * LINE_HEIGHT
+    let top = container.scrollTop
+    if (y < container.scrollTop + LINE_HEIGHT || y + LINE_HEIGHT * 2 > container.scrollTop + container.clientHeight) {
+      top = Math.max(0, y - container.clientHeight / 3)
+    }
+    let left = container.scrollLeft
+    if (column === 0) {
+      left = 0
+    } else {
+      const fontSize = parseFloat(getComputedStyle(container).fontSize) || 12
+      const charWidth = fontSize * 0.6
+      const x = column * charWidth + 48
+      if (x < container.scrollLeft + 48 || x + 48 > container.scrollLeft + container.clientWidth) {
+        left = Math.max(0, x - container.clientWidth / 3)
+      }
+    }
+    container.scrollTo({ top, left })
+  }
+
+  const applyEditRange = (start: number, end: number, replacement: string) => {
+    const el = input.current
+    const current = el ? el.value : valueRef.current
+    const next = `${current.slice(0, start)}${replacement}${current.slice(end)}`
+    const caret = start + replacement.length
+    if (el) {
+      el.focus({ preventScroll: true })
+      el.setSelectionRange(start, end)
+      let applied = false
+      try {
+        applied = document.execCommand('insertText', false, replacement)
+      } catch {
+        applied = false
+      }
+      if (!applied || el.value !== next) {
+        onChangeRef.current(next)
+      }
+      requestAnimationFrame(() => {
+        const target = input.current
+        if (!target) return
+        target.setSelectionRange(caret, caret)
+        const pos = positionAtOffset(target.value.split('\n'), caret)
+        reveal(pos.line - 1, pos.column - 1)
+        reportCursor(caret, target.value.split('\n'))
+      })
+    } else {
+      onChangeRef.current(next)
+    }
+  }
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      focus() {
+        input.current?.focus()
+      },
+      focusRange(start, end = start) {
+        const el = input.current
+        if (!el) return
+        el.focus({ preventScroll: true })
+        el.setSelectionRange(start, end)
+        const pos = positionAtOffset(linesRef.current, start)
+        reveal(pos.line - 1, pos.column - 1)
+        reportCursor(start)
+      },
+      revealPosition(line, column) {
+        reveal(line, column)
+      },
+      getSelection() {
+        const el = input.current
+        if (!el) return { start: 0, end: 0, text: '' }
+        return {
+          start: el.selectionStart,
+          end: el.selectionEnd,
+          text: el.value.slice(el.selectionStart, el.selectionEnd),
+        }
+      },
+      replaceRange(start, end, replacement) {
+        applyEditRange(start, end, replacement)
+      },
+      replaceAllText(nextText) {
+        const current = input.current?.value ?? valueRef.current
+        applyEditRange(0, current.length, nextText)
+      },
+      undo() {
+        input.current?.focus()
+        document.execCommand('undo')
+      },
+      redo() {
+        input.current?.focus()
+        document.execCommand('redo')
+      },
+    }),
+    [],
+  )
+
   // Enter starts the new line as indented as the one above it; Tab inserts one level of indentation
   // and stays in the text, rather than moving the focus out of the editor. Both go through the
   // browser's own text insertion, so they can be undone with the rest of the typing.
@@ -65,14 +239,31 @@ export function CodeEditor({
     if (readOnly || event.nativeEvent.isComposing) return
     const unit = indentUnit(lines)
     const element = event.currentTarget
-    const before = element.value.slice(0, element.selectionStart)
-    if (event.key === 'Enter' && !event.shiftKey) {
+    const selStart = element.selectionStart
+    const selEnd = element.selectionEnd
+    const before = element.value.slice(0, selStart)
+    if (event.key === 'Enter' && !event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) {
       event.preventDefault()
       const indentation = (lines.slice(0, before.split('\n').length - 1).at(-1) ?? '').match(/^\s*/)?.[0] ?? ''
       document.execCommand('insertText', false, `\n${indentation}`)
     } else if (event.key === 'Tab') {
       event.preventDefault()
-      if (event.shiftKey) {
+      const selected = element.value.slice(selStart, selEnd)
+      if (selStart !== selEnd && selected.includes('\n')) {
+        // Multi-line selection: indent or outdent every touched line.
+        const blockStart = element.value.lastIndexOf('\n', selStart - 1) + 1
+        const nextNl = element.value.indexOf('\n', selEnd)
+        const blockEnd = nextNl < 0 ? element.value.length : nextNl
+        const block = element.value.slice(blockStart, blockEnd)
+        const blockLines = block.split('\n')
+        const updated = event.shiftKey
+          ? blockLines.map((line) => (line.startsWith(unit) ? line.slice(unit.length) : line.startsWith(' ') || line.startsWith('\t') ? line.slice(1) : line))
+          : blockLines.map((line) => `${unit}${line}`)
+        const replacement = updated.join('\n')
+        element.setSelectionRange(blockStart, blockEnd)
+        document.execCommand('insertText', false, replacement)
+        element.setSelectionRange(blockStart, blockStart + replacement.length)
+      } else if (event.shiftKey) {
         // Shift+Tab takes one level off the start of the line.
         const lineStart = before.lastIndexOf('\n') + 1
         const head = element.value.slice(lineStart)
@@ -82,8 +273,118 @@ export function CodeEditor({
           document.execCommand('delete')
           element.setSelectionRange(element.selectionStart, element.selectionStart)
         }
-      } else document.execCommand('insertText', false, unit)
+      } else {
+        document.execCommand('insertText', false, unit)
+      }
     }
+  }
+
+  const onContextMenu = (event: ReactMouseEvent<HTMLTextAreaElement>) => {
+    event.preventDefault()
+    const el = event.currentTarget
+    const selStart = el.selectionStart ?? 0
+    const selEnd = el.selectionEnd ?? 0
+    const hasSelection = selEnd > selStart
+    const selectedText = hasSelection ? el.value.slice(selStart, selEnd) : ''
+    const startLine = positionAtOffset(lines, selStart).line
+    const endLine = hasSelection ? positionAtOffset(lines, Math.max(selStart, selEnd - 1)).line : startLine
+    const lineCount = endLine - startLine + 1
+    const p = platform()
+
+    const items: MenuItem[] = [
+      ...(!readOnly
+        ? [
+            {
+              label: 'Cut',
+              disabled: !hasSelection,
+              shortcut: p === 'darwin' ? '⌘X' : 'Ctrl+X',
+              onSelect: () => {
+                void copyText(selectedText, lineCount > 1 ? `${lineCount} lines` : 'Selection')
+                applyEditRange(selStart, selEnd, '')
+              },
+            },
+          ]
+        : []),
+      {
+        label: 'Copy',
+        icon: <Copy />,
+        shortcut: p === 'darwin' ? '⌘C' : 'Ctrl+C',
+        disabled: !hasSelection,
+        onSelect: () => void copyText(selectedText, lineCount > 1 ? `${lineCount} lines` : 'Selection'),
+      },
+      ...(!readOnly
+        ? [
+            {
+              label: 'Paste',
+              shortcut: p === 'darwin' ? '⌘V' : 'Ctrl+V',
+              onSelect: () => {
+                void navigator.clipboard
+                  .readText()
+                  .then((pasted) => {
+                    if (pasted) applyEditRange(selStart, selEnd, pasted)
+                  })
+                  .catch(() => undefined)
+              },
+            },
+          ]
+        : []),
+      {
+        label: 'Select all',
+        shortcut: p === 'darwin' ? '⌘A' : 'Ctrl+A',
+        onSelect: () => {
+          const target = input.current
+          if (!target) return
+          target.focus()
+          target.setSelectionRange(0, target.value.length)
+        },
+      },
+      ...(onOpenFind || onOpenReplace ? [{ type: 'separator' as const }] : []),
+      ...(onOpenFind
+        ? [
+            {
+              label: 'Find…',
+              icon: <Search />,
+              shortcut: p === 'darwin' ? '⌘F' : 'Ctrl+F',
+              onSelect: onOpenFind,
+            },
+          ]
+        : []),
+      ...(onOpenReplace && !readOnly
+        ? [
+            {
+              label: 'Find and Replace…',
+              icon: <Replace />,
+              shortcut: p === 'darwin' ? '⌥⌘F' : 'Ctrl+H',
+              onSelect: onOpenReplace,
+            },
+          ]
+        : []),
+      ...(onAddToChat || onAskAiToEdit ? [{ type: 'separator' as const }] : []),
+      ...(onAddToChat
+        ? [
+            {
+              label: 'Add to chat',
+              icon: <MessageSquarePlus />,
+              onSelect: () =>
+                onAddToChat({
+                  startLine,
+                  endLine,
+                  selectedText: selectedText || (lines[startLine - 1] ?? ''),
+                }),
+            },
+          ]
+        : []),
+      ...(onAskAiToEdit
+        ? [
+            {
+              label: 'Ask AI to edit…',
+              icon: <Sparkles />,
+              onSelect: () => onAskAiToEdit(hasSelection ? { startLine, endLine } : undefined),
+            },
+          ]
+        : []),
+    ]
+    useUi.getState().openMenu({ items, x: event.clientX, y: event.clientY })
   }
 
   useEffect(() => {
@@ -91,7 +392,7 @@ export function CodeEditor({
   }, [autoFocus])
 
   return (
-    <div className={cx('og-editor', className)} data-testid="code-editor">
+    <div ref={scroller} className={cx('og-editor', className)} data-testid="code-editor">
       <div className="og-editor__stack">
         <div className="og-editor__gutter" style={{ width: gutterWidth }} aria-hidden>
           {lines.map((_, line) => (
@@ -101,7 +402,7 @@ export function CodeEditor({
         <div className="og-editor__page">
           <div className="og-editor__code" aria-hidden>
             {lines.map((text, line) => (
-              <Line key={line} text={text} tokens={tokensFor(line)} />
+              <Line key={line} text={text} tokens={tokensFor(line)} matches={lineMatches?.get(line)} />
             ))}
           </div>
           <textarea
@@ -109,8 +410,16 @@ export function CodeEditor({
             className="og-editor__input"
             aria-label="File content"
             value={value}
-            onChange={(event) => onChange(event.target.value)}
+            onChange={(event) => {
+              const el = event.currentTarget
+              onChange(el.value)
+              reportCursor(el.selectionStart, el.value.split('\n'))
+            }}
+            onSelect={(event) => reportCursor(event.currentTarget.selectionStart)}
+            onClick={(event) => reportCursor(event.currentTarget.selectionStart)}
+            onKeyUp={(event) => reportCursor(event.currentTarget.selectionStart)}
             onKeyDown={onKeyDown}
+            onContextMenu={onContextMenu}
             readOnly={readOnly}
             spellCheck={false}
             autoCapitalize="off"

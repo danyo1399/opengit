@@ -181,6 +181,10 @@ export interface RepoState {
    * clicked, and clicking that row again closes it.
    */
   panelOpen: boolean
+  /** Whether the file explorer panel is open on the right. */
+  explorerOpen: boolean
+  /** Incremented whenever a repository refresh completes so open files and the explorer stay in sync. */
+  worktreeChangeSeq: number
   /** Whether the agent chat panel is open on the right. */
   chatOpen: boolean
   /** Currently open agent chat session id, or null for the sessions list / new chat draft. */
@@ -217,6 +221,8 @@ export interface RepoState {
   inspect: (sha: Sha | null) => void
   /** Close the right panel, and clear the selection it was showing. */
   closePanel: () => void
+  /** Open, close, or toggle the file explorer panel. */
+  toggleExplorer: (open?: boolean) => void
   /** Open, close, or toggle the agent chat panel. */
   toggleChat: (open?: boolean) => void
   /** Switch the active agent chat session (saving and restoring per-session pinned git context). */
@@ -367,6 +373,8 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
     revealRequest: 0,
     view: null,
     panelOpen: false,
+    explorerOpen: false,
+    worktreeChangeSeq: 0,
     chatOpen: false,
     activeChatSessionId: null,
     chatContextBySession: {},
@@ -464,7 +472,7 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
           })
         }
         // Only now is there something to show: this avoids flashing an empty history.
-        set({ loaded: true, loadError: null })
+        set((state) => ({ loaded: true, loadError: null, worktreeChangeSeq: state.worktreeChangeSeq + 1 }))
         scheduleConflictChecks(heavy || first)
       } catch (error) {
         if (token !== refreshToken) return
@@ -506,6 +514,8 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
       set((state) => ({ panelOpen: true, inspected: sha, selected: sha === null ? [] : state.selected[0] !== sha ? [sha] : state.selected })),
 
     closePanel: () => set({ panelOpen: false, inspected: null, selected: [] }),
+
+    toggleExplorer: (open) => set((state) => ({ explorerOpen: open ?? !state.explorerOpen })),
 
     toggleChat: (open) => set((state) => ({ chatOpen: open ?? !state.chatOpen })),
 

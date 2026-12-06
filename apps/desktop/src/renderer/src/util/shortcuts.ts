@@ -52,6 +52,7 @@ export type ShortcutId =
   | 'favorite-n'
   | 'toggle-left-panel'
   | 'toggle-details-panel'
+  | 'toggle-explorer'
   | 'toggle-terminal'
   | 'new-terminal'
   | 'close-terminal'
@@ -106,6 +107,7 @@ export const SHORTCUTS: Shortcut[] = [
   { id: 'favorite-n', group: 'UI', label: 'Jump to a favorite repository', keys: ['Ctrl+Alt+Shift+1-9'], mac: ['Ctrl+Mod+1-9'] },
   { id: 'toggle-left-panel', group: 'UI', label: 'Toggle Left Panel', keys: ['Mod+J'] },
   { id: 'toggle-details-panel', group: 'UI', label: 'Toggle Commit Details Panel', keys: ['Mod+K'] },
+  { id: 'toggle-explorer', group: 'UI', label: 'Toggle File Explorer', keys: ['Mod+Shift+E'] },
   { id: 'toggle-terminal', group: 'UI', label: 'Toggle Terminal Panel', keys: ['Ctrl+`'] },
   { id: 'new-terminal', group: 'UI', label: 'New terminal tab', keys: ['Mod+Alt+N'] },
   { id: 'close-terminal', group: 'UI', label: 'Close terminal tab', keys: ['Mod+Alt+W'] },

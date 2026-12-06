@@ -19,6 +19,17 @@ export function fileTextOf(draft: FileDraft): string {
   return draft.text.replace(/\r\n|\r/g, '\n').replace(/\n/g, lineEndingOf(draft.base))
 }
 
+/** Normalize text the way `CodeEditor` holds it: no BOM and LF line endings. */
+export function normalizeEditorText(text: string): string {
+  return text.replace(/^\ufeff/, '').replace(/\r\n|\r/g, '\n')
+}
+
+/** True when a file's draft differs from the base content or encoding it started with. */
+export function isDraftDirty(draft: FileDraft | undefined): boolean {
+  if (!draft) return false
+  return draft.text !== normalizeEditorText(draft.base) || draft.encoding !== draft.readAs
+}
+
 /** Why a new file cannot be created at `path`, or undefined when it can. */
 export function newPathError(path: string): string | undefined {
   if (!path.trim()) return 'Enter a path.'
