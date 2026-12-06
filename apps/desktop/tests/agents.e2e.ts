@@ -2185,14 +2185,23 @@ describe('severity-aware badges and needs attention filter', () => {
       .poll(async () => allThreeCard.locator('[data-testid^="worktree-badge-"]').evaluateAll((els) => els.map((el) => el.textContent)))
       .toEqual(['↑1', '1 changed', '+1 untracked'])
 
-    // 2. Ignored-only worktree shows NO badge by default and is settled
+    // 2. Ignored-only worktree shows NO pending-change badge by default, is settled, and shows explicit merged/clean indicators
     const ignoredCard = cardOf(page, realIgnoredOnly)
+    const mainCard = cardOf(page, realMain)
+    const settledCard = cardOf(page, realSettled)
+    const unmergedCard = cardOf(page, realUnmerged)
     expect(await ignoredCard.getByTestId('agent-card-changes').count()).toBe(0)
     expect(await ignoredCard.getAttribute('data-settled')).toBe('true')
-    expect(await cardOf(page, realMain).getAttribute('data-settled')).toBe('true')
-    expect(await cardOf(page, realSettled).getAttribute('data-settled')).toBe('true')
+    expect(await mainCard.getAttribute('data-settled')).toBe('true')
+    expect(await settledCard.getAttribute('data-settled')).toBe('true')
     expect(await allThreeCard.getAttribute('data-settled')).toBeNull()
-    expect(await cardOf(page, realUnmerged).getAttribute('data-settled')).toBeNull()
+    expect(await unmergedCard.getAttribute('data-settled')).toBeNull()
+
+    expect(await settledCard.getByTestId('worktree-settled-merged').innerText()).toBe('Merged into main')
+    expect(await ignoredCard.getByTestId('worktree-settled-merged').innerText()).toBe('Merged into main')
+    expect(await mainCard.getByTestId('worktree-settled-clean').innerText()).toBe('Clean')
+    expect(await allThreeCard.locator('[data-testid^="worktree-settled-"]').count()).toBe(0)
+    expect(await unmergedCard.locator('[data-testid^="worktree-settled-"]').count()).toBe(0)
 
     // 3. Attention worktrees sort above settled worktrees with collapsible smart groups
     await expect
@@ -2257,6 +2266,7 @@ describe('severity-aware badges and needs attention filter', () => {
     await showAgents(page)
     // Now node_modules/ is no longer ignored (wt-ignored-only needs attention!), while notes.md in wt-all-three IS ignored
     await expect.poll(() => ignoredCard.getByTestId('worktree-badge-untracked').innerText(), { timeout: 15_000 }).toBe('+1 untracked')
+    await expect.poll(() => ignoredCard.getByTestId('worktree-settled-merged').count()).toBe(0)
     await expect.poll(() => allThreeCard.getByTestId('worktree-badge-untracked').count()).toBe(0)
     await expect.poll(() => attentionChip.innerText()).toBe('Needs attention (3)')
   })

@@ -5,7 +5,7 @@
  * folder, so the work goes on where it can be watched beside the graph.
  */
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type MouseEvent as ReactMouseEvent } from 'react'
-import { Bell, ChevronDown, ChevronRight, EllipsisVertical, Folder, GitBranch, House, ListFilter, Lock, MessageSquare, MessageSquarePlus, Pin, PinOff, Plug, Plus, Search, X, Zap } from 'lucide-react'
+import { Bell, Check, ChevronDown, ChevronRight, EllipsisVertical, Folder, GitBranch, GitMerge, House, ListFilter, Lock, MessageSquare, MessageSquarePlus, Pin, PinOff, Plug, Plus, Search, X, Zap } from 'lucide-react'
 import type { Worktree } from '@opengit/core'
 import type { AgentInfo, CheckoutSummary, PullRequest, SavedAgentSession } from '@shared/types'
 import { api, errorMessage } from '@renderer/api/client'
@@ -21,7 +21,7 @@ import { useRepoPullRequests } from '@renderer/state/graphGitHub'
 import { useRepo, useRepoStore, type TerminalTab } from '@renderer/state/repoStore'
 import { openMenuAt, toast, type MenuItem } from '@renderer/state/uiStore'
 import { baseName } from '@renderer/util/format'
-import { isRunningAgentSession, isSettled, needsAttention, visibleUntrackedCount, worktreeBadges, worktreeGroup } from '@shared/worktreeStatus'
+import { isRunningAgentSession, isSettled, needsAttention, visibleUntrackedCount, worktreeBadges, worktreeGroup, worktreeSettledIndicator } from '@shared/worktreeStatus'
 import {
   isWorktreePinned,
   loadPinnedWorktrees,
@@ -402,6 +402,7 @@ function WorktreeCard({
     openMenuAt(event.clientX, event.clientY, items)
   }
   const badges = worktreeBadges(checkout, { showIgnoredArtifacts })
+  const settledIndicator = settled ? worktreeSettledIndicator(checkout) : null
   return (
     <div
       className={cx('og-wtcard', selected && 'og-wtcard--selected', pinned && 'og-wtcard--pinned', settled && 'og-wtcard--settled')}
@@ -422,7 +423,11 @@ function WorktreeCard({
       <div className="og-wtcard__head">
         {checkout.isMain && <House className="og-wtcard__icon" aria-label="Main checkout" />}
         {waiting && <Bell className="og-wtcard__icon og-wtcard__icon--waiting" aria-label="Waiting for you" />}
-        <GitBranch className="og-wtcard__icon" aria-hidden />
+        {settledIndicator?.kind === 'merged' ? (
+          <GitMerge className="og-wtcard__icon og-wtcard__icon--merged" aria-hidden />
+        ) : (
+          <GitBranch className="og-wtcard__icon" aria-hidden />
+        )}
         <span className="og-wtcard__name og-truncate" data-tip={name}>
           {name}
         </span>
@@ -461,8 +466,22 @@ function WorktreeCard({
           {folder}
         </span>
       </div>
-      {badges.length > 0 && (
-        <div className="og-wtcard__badges" data-testid="agent-card-changes">
+      {(settledIndicator || badges.length > 0) && (
+        <div className="og-wtcard__badges" data-testid={badges.length > 0 ? 'agent-card-changes' : undefined}>
+          {settledIndicator && (
+            <span
+              className={cx('og-wtcard__badge', `og-wtcard__badge--${settledIndicator.kind}`)}
+              data-testid={`worktree-settled-${settledIndicator.kind}`}
+              data-tip={settledIndicator.tip}
+            >
+              {settledIndicator.kind === 'merged' ? (
+                <GitMerge className="og-wtcard__badge-icon" aria-hidden />
+              ) : (
+                <Check className="og-wtcard__badge-icon" aria-hidden />
+              )}
+              <span className="og-truncate">{settledIndicator.label}</span>
+            </span>
+          )}
           {badges.map((badge) => (
             <span
               key={badge.kind}

@@ -215,6 +215,7 @@ export function createGitApi(context: GitApiContext): GitApi {
             ignoredUntrackedCount: 0,
             unpushed: 0,
             mergedIntoDefault: true,
+            ...(defaultBranch ? { defaultBranch: defaultBranch.name } : {}),
             ahead: 0,
             behind: 0,
           }
@@ -266,6 +267,7 @@ export function createGitApi(context: GitApiContext): GitApi {
           ignoredUntrackedCount,
           unpushed,
           mergedIntoDefault,
+          ...(defaultBranch ? { defaultBranch: defaultBranch.name } : {}),
           changes,
           ahead: status.branch?.ahead ?? 0,
           behind: status.branch?.behind ?? 0,

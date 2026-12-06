@@ -1491,8 +1491,8 @@ body.og-resizing-row * {
 }
 
 .og-wtcard--settled {
-  background: color-mix(in srgb, var(--bg-raised) 55%, transparent);
-  border-color: color-mix(in srgb, var(--border-soft) 65%, transparent);
+  background: transparent;
+  border-color: color-mix(in srgb, var(--border-soft) 75%, transparent);
 }
 
 .og-wtcard--settled:hover {
@@ -1501,10 +1501,11 @@ body.og-resizing-row * {
 
 .og-wtcard--settled .og-wtcard__name {
   color: var(--text-muted);
-  font-weight: 600;
+  font-weight: 500;
 }
 
-.og-wtcard--settled .og-wtcard__folder {
+.og-wtcard--settled .og-wtcard__folder,
+.og-wtcard--settled .og-wtcard__folder .og-wtcard__icon {
   color: var(--text-faint);
 }
 
@@ -1535,6 +1536,10 @@ body.og-resizing-row * {
 
 .og-wtcard__icon--waiting {
   color: var(--warning);
+}
+
+.og-wtcard__icon--merged {
+  color: var(--pr-merged);
 }
 
 .og-wtcard__name {
@@ -1612,6 +1617,29 @@ body.og-resizing-row * {
   border-color: var(--border-soft);
   color: var(--text-muted);
   font-weight: 500;
+}
+
+.og-wtcard__badge-icon {
+  flex: none;
+  width: 11px;
+  height: 11px;
+}
+
+.og-wtcard__badge--merged {
+  gap: 4px;
+  max-width: 100%;
+  background: var(--pr-merged-soft);
+  border-color: color-mix(in srgb, var(--pr-merged) 45%, transparent);
+  color: var(--pr-merged);
+  font-weight: 600;
+}
+
+.og-wtcard__badge--clean {
+  gap: 4px;
+  background: var(--success-soft);
+  border-color: color-mix(in srgb, var(--success) 40%, transparent);
+  color: var(--success);
+  font-weight: 600;
 }
 
 .og-wtcard__pr {

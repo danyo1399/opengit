@@ -290,6 +290,8 @@ export interface CheckoutSummary {
   unpushed: number
   /** True when the checkout's branch/HEAD is fully merged into (or is) the repo's default branch. */
   mergedIntoDefault: boolean
+  /** Name of the repository's resolved default branch when known. */
+  defaultBranch?: string
   /** Breakdown of `changed` by kind, for WIP rows and tooltips. */
   changes?: ChangeCounts
   ahead: number

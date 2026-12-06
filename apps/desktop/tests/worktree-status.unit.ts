@@ -19,6 +19,7 @@ import {
   visibleUntrackedCount,
   worktreeBadges,
   worktreeGroup,
+  worktreeSettledIndicator,
 } from '../src/shared/worktreeStatus'
 
 const tempDirs: string[] = []
@@ -155,6 +156,58 @@ describe('needsAttention and isSettled', () => {
   })
 })
 
+describe('worktreeSettledIndicator', () => {
+  const base = {
+    trackedChanged: 0,
+    untrackedChanged: 0,
+    unpushed: 0,
+    mergedIntoDefault: true,
+    missing: false,
+    branch: 'feat/demo',
+    defaultBranch: 'main',
+  }
+
+  it('returns merged indicator for settled non-default branches and detached HEAD when defaultBranch is known', () => {
+    expect(worktreeSettledIndicator(base)).toEqual({
+      kind: 'merged',
+      label: 'Merged into main',
+      tip: 'Merged into main with no pending changes',
+    })
+    expect(worktreeSettledIndicator({ ...base, defaultBranch: 'master' })).toEqual({
+      kind: 'merged',
+      label: 'Merged into master',
+      tip: 'Merged into master with no pending changes',
+    })
+    expect(worktreeSettledIndicator({ ...base, branch: undefined })).toEqual({
+      kind: 'merged',
+      label: 'Merged into main',
+      tip: 'Merged into main with no pending changes',
+    })
+  })
+
+  it('returns clean indicator for settled default branch or when defaultBranch is unknown', () => {
+    expect(worktreeSettledIndicator({ ...base, branch: 'main' })).toEqual({
+      kind: 'clean',
+      label: 'Clean',
+      tip: 'No pending changes or unpushed commits',
+    })
+    expect(worktreeSettledIndicator({ ...base, defaultBranch: undefined })).toEqual({
+      kind: 'clean',
+      label: 'Clean',
+      tip: 'No pending changes or unpushed commits',
+    })
+  })
+
+  it('returns null when missing or needing attention', () => {
+    expect(worktreeSettledIndicator({ ...base, missing: true })).toBeNull()
+    expect(worktreeSettledIndicator({ ...base, trackedChanged: 1 })).toBeNull()
+    expect(worktreeSettledIndicator({ ...base, untrackedChanged: 1 })).toBeNull()
+    expect(worktreeSettledIndicator({ ...base, unpushed: 1 })).toBeNull()
+    expect(worktreeSettledIndicator({ ...base, mergedIntoDefault: false })).toBeNull()
+    expect(worktreeSettledIndicator(base, { hasRunningAgent: true })).toBeNull()
+  })
+})
+
 describe('worktreeBadges and visibleUntrackedCount', () => {
   it('orders badges by severity (unpushed, tracked, untracked) and respects showIgnoredArtifacts', () => {
     const summary = {
@@ -284,6 +337,7 @@ describe('checkouts summary computation against a real git repository', () => {
       ignoredUntrackedCount: 0,
       unpushed: 0,
       mergedIntoDefault: true,
+      defaultBranch: 'main',
     })
 
     expect(byBranch.get('feat-dirty')).toMatchObject({
@@ -292,6 +346,7 @@ describe('checkouts summary computation against a real git repository', () => {
       ignoredUntrackedCount: 2,
       unpushed: 1,
       mergedIntoDefault: false,
+      defaultBranch: 'main',
     })
 
     const ignoredSummary = byBranch.get('feat-ignored')!
@@ -301,6 +356,7 @@ describe('checkouts summary computation against a real git repository', () => {
       ignoredUntrackedCount: 2,
       unpushed: 0,
       mergedIntoDefault: true,
+      defaultBranch: 'main',
     })
     expect(isSettled(ignoredSummary)).toBe(true)
 
@@ -311,6 +367,7 @@ describe('checkouts summary computation against a real git repository', () => {
       ignoredUntrackedCount: 0,
       unpushed: 0,
       mergedIntoDefault: false,
+      defaultBranch: 'main',
     })
     expect(needsAttention(unmergedSummary)).toBe(true)
 
@@ -335,6 +392,7 @@ describe('checkouts summary computation against a real git repository', () => {
     const afterMerge = await gitApi.checkouts(mainDir)
     const mergedSummary = afterMerge.find((item) => item.branch === 'feat-unmerged')!
     expect(mergedSummary.mergedIntoDefault).toBe(true)
+    expect(mergedSummary.defaultBranch).toBe('main')
     expect(isSettled(mergedSummary)).toBe(true)
 
     repos.close()

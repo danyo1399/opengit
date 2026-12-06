@@ -253,6 +253,35 @@ export function worktreeGroup(
   return 'settled'
 }
 
+export interface WorktreeSettledIndicator {
+  kind: 'merged' | 'clean'
+  label: string
+  tip: string
+}
+
+/** Explicit indicator badge for a settled worktree: merged into default branch, or clean on default/unknown branch. */
+export function worktreeSettledIndicator(
+  checkout: Pick<
+    CheckoutSummary,
+    'trackedChanged' | 'untrackedChanged' | 'unpushed' | 'mergedIntoDefault' | 'missing' | 'branch' | 'defaultBranch'
+  >,
+  context: WorktreeStatusContext = {},
+): WorktreeSettledIndicator | null {
+  if (checkout.missing || !isSettled(checkout, context)) return null
+  if (checkout.defaultBranch && checkout.branch !== checkout.defaultBranch) {
+    return {
+      kind: 'merged',
+      label: `Merged into ${checkout.defaultBranch}`,
+      tip: `Merged into ${checkout.defaultBranch} with no pending changes`,
+    }
+  }
+  return {
+    kind: 'clean',
+    label: 'Clean',
+    tip: 'No pending changes or unpushed commits',
+  }
+}
+
 /**
  * Severity-ordered change badges for a worktree card:
  * highest visual weight first — unpushed commits, tracked changes, untracked files.
