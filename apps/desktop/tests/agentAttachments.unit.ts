@@ -253,4 +253,192 @@ describe('git context attachments to agent chat', () => {
       await fs.rm(fileRepo, { recursive: true, force: true })
     }
   })
+
+  it('prepares rich diff context for commits, pending changes, stashes, deletions, and conflicts', async () => {
+    const diffRepo = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-chat-diff-ctx-'))
+    try {
+      git(diffRepo, ['init', '-b', 'main'])
+      const initialLines = Array.from({ length: 30 }, (_, i) => `const line${i + 1} = ${i + 1}`)
+      await fs.writeFile(path.join(diffRepo, 'service.ts'), `${initialLines.join('\n')}\n`)
+      git(diffRepo, ['add', 'service.ts'])
+      git(diffRepo, ['commit', '-m', 'Initial service'])
+      const baseSha = git(diffRepo, ['rev-parse', 'HEAD'])
+
+      git(diffRepo, ['checkout', '-b', 'feat/diff-ctx'])
+      const commitLines = [...initialLines]
+      commitLines[14] = 'const line15 = "updated in commit"'
+      await fs.writeFile(path.join(diffRepo, 'service.ts'), `${commitLines.join('\n')}\n`)
+      git(diffRepo, ['add', 'service.ts'])
+      git(diffRepo, ['commit', '-m', 'Update line 15 in service'])
+      const commitSha = git(diffRepo, ['rev-parse', 'HEAD'])
+
+      // 1. Historical commit diff snippet (enriches commit header + surrounding code from commit revision).
+      const commitRead = await readAttachments(
+        sdk,
+        [
+          {
+            kind: 'diff',
+            path: 'service.ts',
+            source: { kind: 'commit', sha: commitSha.slice(0, 7) },
+            side: 'new',
+            newStartLine: 15,
+            newEndLine: 15,
+            selectedText: 'const line15 = "updated in commit"',
+            surroundingDiff: '@@ -12,7 +12,7 @@\n> 15 15 |+const line15 = "updated in commit"',
+            workspace: { name: 'diff-repo', path: diffRepo },
+            branch: 'feat/diff-ctx',
+          },
+        ],
+        diffRepo,
+      )
+      expect(commitRead.text).toContain(`<git-context kind="diff" path="service.ts" source="commit" sha="${commitSha}" branch="feat/diff-ctx" lines="15" side="new">`)
+      expect(commitRead.text).toContain(`Commit: ${commitSha}`)
+      expect(commitRead.text).toContain('Subject: Update line 15 in service')
+      expect(commitRead.text).toContain('Workspace: diff-repo')
+      expect(commitRead.text).toContain('Branch: feat/diff-ctx')
+      expect(commitRead.text).toContain('Highlighted text:\nconst line15 = "updated in commit"')
+      expect(commitRead.text).toContain(`Surrounding file code (${commitSha.slice(0, 7)}, lines 1-30):`)
+      expect(commitRead.text).toContain('> 15 | const line15 = "updated in commit"')
+      expect(commitRead.shown[0]).toMatchObject({
+        name: `service.ts:15 @${commitSha.slice(0, 7)}`,
+        kind: 'diff',
+        path: path.resolve(diffRepo, 'service.ts'),
+      })
+
+      // 2. Old-side deleted line from commit (fetches parent revision ^1).
+      const oldRead = await readAttachments(
+        sdk,
+        [
+          {
+            kind: 'diff',
+            path: 'service.ts',
+            source: { kind: 'commit', sha: commitSha, parent: 0 },
+            side: 'old',
+            oldStartLine: 15,
+            oldEndLine: 15,
+            selectedText: 'const line15 = 15',
+          },
+        ],
+        diffRepo,
+      )
+      expect(oldRead.text).toContain(`Surrounding file code (${commitSha.slice(0, 7)}^1, lines 1-30):`)
+      expect(oldRead.text).toContain('> 15 | const line15 = 15')
+
+      // 3. Staged and unstaged pending changes.
+      const stagedLines = [...commitLines]
+      stagedLines[4] = 'const line5 = "staged edit"'
+      await fs.writeFile(path.join(diffRepo, 'service.ts'), `${stagedLines.join('\n')}\n`)
+      git(diffRepo, ['add', 'service.ts'])
+      const unstagedLines = [...stagedLines]
+      unstagedLines[24] = 'const line25 = "unstaged edit"'
+      await fs.writeFile(path.join(diffRepo, 'service.ts'), `${unstagedLines.join('\n')}\n`)
+
+      const stagedRead = await readAttachments(
+        sdk,
+        [
+          {
+            kind: 'diff',
+            path: 'service.ts',
+            source: { kind: 'staged' },
+            side: 'new',
+            newStartLine: 5,
+            newEndLine: 5,
+            selectedText: 'const line5 = "staged edit"',
+          },
+        ],
+        diffRepo,
+      )
+      expect(stagedRead.text).toContain('Surrounding file code (staged index, lines 1-25):')
+      expect(stagedRead.text).toContain('>  5 | const line5 = "staged edit"')
+      expect(stagedRead.text).toContain('Working tree status: MM service.ts')
+
+      const unstagedRead = await readAttachments(
+        sdk,
+        [
+          {
+            kind: 'diff',
+            path: 'service.ts',
+            source: { kind: 'unstaged' },
+            side: 'new',
+            newStartLine: 25,
+            newEndLine: 25,
+            selectedText: 'const line25 = "unstaged edit"',
+          },
+        ],
+        diffRepo,
+      )
+      expect(unstagedRead.text).toContain('Surrounding file code (working tree, lines 5-30):')
+      expect(unstagedRead.text).toContain('> 25 | const line25 = "unstaged edit"')
+
+      // 4. Stash diff context.
+      git(diffRepo, ['stash', 'push', '-m', 'WIP stash'])
+      const stashSha = git(diffRepo, ['rev-parse', 'stash@{0}'])
+      const stashRead = await readAttachments(
+        sdk,
+        [
+          {
+            kind: 'diff',
+            path: 'service.ts',
+            source: { kind: 'stash', index: 0, sha: stashSha, baseSha: commitSha, branch: 'feat/diff-ctx', message: 'WIP stash' },
+            side: 'new',
+            newStartLine: 25,
+            newEndLine: 25,
+            selectedText: 'const line25 = "unstaged edit"',
+          },
+        ],
+        diffRepo,
+      )
+      expect(stashRead.text).toContain(`source="stash" sha="${stashSha}"`)
+      expect(stashRead.text).toContain('stash@{0} (on feat/diff-ctx: WIP stash)')
+      expect(stashRead.text).toContain('Surrounding file code (stash@{0}, lines 5-30):')
+
+      // 5. Rebase conflict diff context + graceful fallback when commit SHA does not exist.
+      const conflictRead = await readAttachments(
+        sdk,
+        [
+          {
+            kind: 'diff',
+            path: 'service.ts',
+            source: {
+              kind: 'conflict',
+              operation: 'rebase',
+              pane: 'theirs',
+              oursLabel: 'main',
+              theirsLabel: 'feat/diff-ctx',
+              theirsSha: commitSha,
+              ontoSha: baseSha,
+              origHeadSha: commitSha,
+              rebasedBranch: 'feat/diff-ctx',
+              step: 1,
+              total: 2,
+              lastAction: `pick ${commitSha.slice(0, 7)}`,
+            },
+            side: 'theirs',
+            newStartLine: 15,
+            newEndLine: 15,
+            selectedText: 'const line15 = "updated in commit"',
+            surroundingDiff: 'theirs (feat/diff-ctx) lines 14-16:\n> 15 | const line15 = "updated in commit"',
+          },
+          {
+            kind: 'diff',
+            path: 'missing-commit.ts',
+            source: { kind: 'commit', sha: '0000000000000000000000000000000000000000' },
+            side: 'new',
+            newStartLine: 3,
+            newEndLine: 3,
+            selectedText: 'fallback snippet',
+          },
+        ],
+        diffRepo,
+      )
+      expect(conflictRead.text).toContain('Diff source: rebase conflict (theirs pane; ours: main, theirs: feat/diff-ctx)')
+      expect(conflictRead.text).toContain(`Incoming commit: ${commitSha} (Update line 15 in service)`)
+      expect(conflictRead.text).toContain(`Onto commit: ${baseSha}`)
+      expect(conflictRead.text).toContain('Rebase step: 1/2')
+      expect(conflictRead.text).toContain('Surrounding conflict context (lines marked with \'>\' are highlighted):')
+      expect(conflictRead.text).toContain('Highlighted text:\nfallback snippet')
+    } finally {
+      await fs.rm(diffRepo, { recursive: true, force: true })
+    }
+  })
 })

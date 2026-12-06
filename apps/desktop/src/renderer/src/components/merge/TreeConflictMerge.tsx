@@ -7,6 +7,7 @@ import { FileWarning, Trash2 } from 'lucide-react'
 import { languageForPath } from '@renderer/components/diff/highlight'
 import { Button } from '@renderer/ui/Button'
 import { CodePane } from './CodePane'
+import { buildMergeChatSelection } from './mergeChatContext'
 import { useHighlight } from './outputHighlight'
 import type { MergeToolProps } from './mergeTypes'
 
@@ -21,6 +22,7 @@ export function TreeConflictMerge({
   onTakeSide,
   onDeleteFile,
   onEditManually,
+  onAddToChat,
 }: {
   path: string
   stages: MergeToolProps['stages']
@@ -28,6 +30,7 @@ export function TreeConflictMerge({
   onTakeSide?: MergeToolProps['onTakeSide']
   onDeleteFile?: MergeToolProps['onDeleteFile']
   onEditManually: () => void
+  onAddToChat?: MergeToolProps['onAddToChat']
 }) {
   const [busy, setBusy] = useState<'ours' | 'theirs' | 'base' | 'delete' | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -136,6 +139,22 @@ export function TreeConflictMerge({
             onPick={null}
             label={`Preview of ${path}`}
             testId="tree-conflict-preview"
+            onAddToChat={
+              onAddToChat
+                ? (selection) =>
+                    onAddToChat(
+                      buildMergeChatSelection({
+                        pane: selection.pane,
+                        label: previewSide === 'ours' ? labels.ours : previewSide === 'theirs' ? labels.theirs : 'common ancestor',
+                        lines: previewLines,
+                        startLine: selection.startLine,
+                        endLine: selection.endLine,
+                        selectedText: selection.selectedText,
+                        labels,
+                      }),
+                    )
+                : undefined
+            }
           />
         </div>
       )}

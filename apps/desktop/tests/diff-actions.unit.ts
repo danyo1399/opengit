@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest'
 import type { DiffLine, FileDiff } from '@opengit/core'
 import {
+  buildDiffChatSelection,
   hoveredLineAt,
   resolveContextTarget,
+  resolveRowChatTarget,
   sameSelection,
   selectedLinesText,
   selectionToLineSelections,
@@ -186,5 +188,74 @@ describe('diffActions helpers', () => {
     expect(sameSelection(a, b)).toBe(true)
     expect(sameSelection(a, c)).toBe(false)
     expect(sameSelection(a, new Map())).toBe(false)
+  })
+
+  it('builds diff chat selections for single lines, multi-line mixed selections, split sides, and multi-hunk selections', () => {
+    const sectioned = makeFile([
+      {
+        oldStart: 1,
+        oldLines: 4,
+        newStart: 1,
+        newLines: 5,
+        section: 'function demo()',
+        lines: [
+          line('context', 'ctx1', 1, 1),
+          line('delete', 'oldA', 2, null),
+          line('insert', 'newA', null, 2),
+          line('insert', 'newB', null, 3),
+          line('context', 'ctx2', 3, 4),
+        ],
+      },
+      {
+        oldStart: 20,
+        oldLines: 2,
+        newStart: 21,
+        newLines: 2,
+        lines: [line('context', 'ctx20', 20, 21), line('delete', 'old21', 21, null), line('insert', 'new21', null, 22)],
+      },
+    ])
+
+    const splitModel = buildModel(sectioned, 'split')
+    const inlineModel = buildModel(sectioned, 'inline')
+
+    // Split row 1 old side -> single delete line
+    const oldTarget = resolveRowChatTarget(splitModel.hunks[0]!, 1, 'old', 'split')
+    expect(buildDiffChatSelection(splitModel, oldTarget.touched, oldTarget.selectedText, oldTarget.sideFilter)).toEqual({
+      selectedText: 'oldA',
+      side: 'old',
+      oldStartLine: 2,
+      oldEndLine: 2,
+      surroundingDiff: [
+        '@@ -1,4 +1,5 @@ function demo()',
+        '   1  1 | ctx1',
+        '>  2    |-oldA',
+        '      2 |+newA',
+        '      3 |+newB',
+        '   3  4 | ctx2',
+      ].join('\n'),
+      section: 'function demo()',
+    })
+
+    // Split vacant old cell on row 2 falls back to the populated new side
+    const vacantFallback = resolveRowChatTarget(splitModel.hunks[0]!, 2, 'old', 'split')
+    expect(vacantFallback.selectedText).toBe('newB')
+    expect(vacantFallback.sideFilter).toBe('new')
+
+    // Multi-line mixed context + insert + delete across both hunks
+    const touched = new Map<number, Set<number>>([
+      [0, new Set([0, 2, 3])],
+      [1, new Set([1, 2])],
+    ])
+    const multi = buildDiffChatSelection(inlineModel, touched, 'ctx1\nnewA\nnewB\nold21\nnew21', null)
+    expect(multi).not.toBeNull()
+    expect(multi!.side).toBe('both')
+    expect(multi!.oldStartLine).toBe(1)
+    expect(multi!.oldEndLine).toBe(21)
+    expect(multi!.newStartLine).toBe(1)
+    expect(multi!.newEndLine).toBe(22)
+    expect(multi!.section).toBe('function demo()')
+    expect(multi!.surroundingDiff).toContain('>  1  1 | ctx1')
+    expect(multi!.surroundingDiff).toContain('...')
+    expect(multi!.surroundingDiff).toContain('>    22 |+new21')
   })
 })

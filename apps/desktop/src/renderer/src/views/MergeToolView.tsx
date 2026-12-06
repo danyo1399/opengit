@@ -6,7 +6,7 @@ import type { AiConflictProposal, AiHunkProposal } from '@shared/types'
 import { api, errorMessage } from '@renderer/api/client'
 import { MergeTool } from '@renderer/components/merge/MergeTool'
 import { sameStages } from '@renderer/components/merge/mergeState'
-import { handoffConflictsToAgent } from '@renderer/state/actions/chatContext'
+import { addConflictSelectionToChat, handoffConflictsToAgent } from '@renderer/state/actions/chatContext'
 import { openInDiffTool } from '@renderer/state/actions/diffTool'
 import { abortOperation } from '@renderer/state/actions/operations'
 import { useApp } from '@renderer/state/appStore'
@@ -373,6 +373,13 @@ export function MergeToolView({ path }: { path?: string }) {
         onSave={pendingSave}
         onTakeSide={(side) => takeSide(side)}
         onDeleteFile={() => deleteFile()}
+        onAddToChat={(selection) =>
+          addConflictSelectionToChat(store, {
+            path: current,
+            labels: { ours: currentBranch(store) ?? 'ours', theirs },
+            selection,
+          })
+        }
       />
     )
   }

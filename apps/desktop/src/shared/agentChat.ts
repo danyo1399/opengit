@@ -83,28 +83,147 @@ export interface AgentModelInfo {
   reasoning?: boolean
 }
 
+/** Where a diff snippet attached to chat came from. */
+export type AgentDiffSource =
+  | { kind: 'unstaged' }
+  | { kind: 'staged' }
+  | { kind: 'worktree' }
+  | { kind: 'commit'; sha: string; summary?: string; parent?: number }
+  | { kind: 'range'; from: string; to: string; title?: string }
+  | { kind: 'againstWorktree'; sha: string }
+  | { kind: 'stash'; index: number; sha?: string; baseSha?: string; branch?: string; message?: string }
+  | {
+      kind: 'conflict'
+      operation: 'merge' | 'rebase' | 'cherry-pick' | 'revert' | 'stash'
+      pane: 'ours' | 'theirs' | 'base' | 'output'
+      oursLabel?: string
+      theirsLabel?: string
+      theirsSha?: string
+      ontoSha?: string
+      origHeadSha?: string
+      rebasedBranch?: string
+      step?: number
+      total?: number
+      lastAction?: string
+    }
+
+/** Highlighted lines and surrounding context from any diff or conflict view. */
+export interface AgentDiffContext {
+  kind: 'diff'
+  path: string
+  originalPath?: string
+  status?: string
+  source: AgentDiffSource
+  side?: 'old' | 'new' | 'both' | 'ours' | 'theirs' | 'base' | 'output'
+  oldStartLine?: number
+  oldEndLine?: number
+  newStartLine?: number
+  newEndLine?: number
+  selectedText: string
+  surroundingDiff?: string
+  section?: string
+  workspace?: {
+    name: string
+    path: string
+    isLinkedWorktree?: boolean
+    mainWorktreePath?: string
+    workspaceGroup?: string
+  }
+  branch?: string
+  headSha?: string
+}
+
 /**
  * A git item explicitly attached by the user as context for an agent chat message:
- * a commit, a branch (local or remote), a worktree checkout, or a changed file.
+ * a commit, a branch (local or remote), a worktree checkout, a changed file, or a diff snippet.
  */
 export type AgentGitContext =
   | { kind: 'commit'; sha: string; summary?: string }
   | { kind: 'branch'; name: string; sha?: string; isRemote?: boolean }
   | { kind: 'worktree'; path: string; name: string; branch?: string; sha?: string; isMain?: boolean }
   | { kind: 'file'; path: string; originalPath?: string }
+  | AgentDiffContext
 
 export type AgentGitContextKind = AgentGitContext['kind']
 
 /**
  * Something the user sends with a message: a file by its path, an image that
  * has no file of its own (one pasted, or dragged from a web page), as base64,
- * or a git context item (commit, branch, worktree, or changed file).
+ * or a git context item (commit, branch, worktree, changed file, or diff snippet).
  */
 export type AgentAttachment = { path: string } | { name: string; mimeType: string; data: string } | AgentGitContext
 
-/** Type guard for git context attachments (commit, branch, worktree, or changed file). */
+/** Type guard for git context attachments (commit, branch, worktree, changed file, or diff snippet). */
 export function isGitContextAttachment(attachment: AgentAttachment): attachment is AgentGitContext {
   return 'kind' in attachment
+}
+
+/** Format a 1-based inclusive line range as `124` or `124-138`. */
+export function formatLineRange(start?: number, end?: number): string | undefined {
+  if (start === undefined) return undefined
+  return end !== undefined && end !== start ? `${start}-${end}` : `${start}`
+}
+
+/** Deterministic FNV-1a 32-bit hex digest used for deduplicating diff snippet keys. */
+function hashText(text: string): string {
+  let hash = 0x811c9dc5
+  for (let i = 0; i < text.length; i++) {
+    hash ^= text.charCodeAt(i)
+    hash = Math.imul(hash, 0x01000193)
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0')
+}
+
+function diffSourceKey(source: AgentDiffSource): string {
+  switch (source.kind) {
+    case 'unstaged':
+    case 'staged':
+    case 'worktree':
+      return source.kind
+    case 'commit':
+      return source.parent !== undefined ? `commit:${source.sha}:p${source.parent}` : `commit:${source.sha}`
+    case 'range':
+      return `range:${source.from}..${source.to}`
+    case 'againstWorktree':
+      return `againstWorktree:${source.sha}`
+    case 'stash':
+      return `stash:${source.index}`
+    case 'conflict':
+      return `conflict:${source.operation}:${source.pane}`
+  }
+}
+
+/** Human-readable description of where a diff snippet originated. */
+export function describeDiffSource(source: AgentDiffSource): string {
+  switch (source.kind) {
+    case 'unstaged':
+      return 'Unstaged working tree changes'
+    case 'staged':
+      return 'Staged changes (index)'
+    case 'worktree':
+      return 'All uncommitted working tree changes'
+    case 'commit':
+      return source.summary ? `Commit ${source.sha} (${source.summary})` : `Commit ${source.sha}`
+    case 'range':
+      return source.title ? `${source.title} (${source.from}..${source.to})` : `Commit range ${source.from}..${source.to}`
+    case 'againstWorktree':
+      return `Commit ${source.sha} compared with working tree`
+    case 'stash': {
+      const details = [source.branch ? `on ${source.branch}` : '', source.message ?? ''].filter(Boolean).join(': ')
+      return details ? `stash@{${source.index}} (${details})` : `stash@{${source.index}}`
+    }
+    case 'conflict': {
+      const op = source.operation === 'stash' ? 'stash conflict' : `${source.operation} conflict`
+      const sides = [source.oursLabel ? `ours: ${source.oursLabel}` : '', source.theirsLabel ? `theirs: ${source.theirsLabel}` : '']
+        .filter(Boolean)
+        .join(', ')
+      return sides ? `${op} (${source.pane} pane; ${sides})` : `${op} (${source.pane} pane)`
+    }
+  }
+}
+
+function diffPrimaryRange(context: AgentDiffContext): string | undefined {
+  return formatLineRange(context.newStartLine, context.newEndLine) ?? formatLineRange(context.oldStartLine, context.oldEndLine)
 }
 
 /** Stable key identifying a git context item, used for deduplication and React keys. */
@@ -118,6 +237,11 @@ export function gitContextKey(context: AgentGitContext): string {
       return `worktree:${context.path}`
     case 'file':
       return `file:${context.path}`
+    case 'diff': {
+      const oldRange = formatLineRange(context.oldStartLine, context.oldEndLine) ?? ''
+      const newRange = formatLineRange(context.newStartLine, context.newEndLine) ?? ''
+      return `diff:${diffSourceKey(context.source)}:${context.path}:${context.side ?? ''}:${oldRange}:${newRange}:${hashText(context.selectedText)}`
+    }
   }
 }
 
@@ -135,6 +259,31 @@ export function gitContextLabel(context: AgentGitContext): string {
     case 'file': {
       const slash = Math.max(context.path.lastIndexOf('/'), context.path.lastIndexOf('\\'))
       return slash >= 0 ? context.path.slice(slash + 1) : context.path
+    }
+    case 'diff': {
+      const slash = Math.max(context.path.lastIndexOf('/'), context.path.lastIndexOf('\\'))
+      const name = slash >= 0 ? context.path.slice(slash + 1) : context.path
+      const range = diffPrimaryRange(context)
+      const head = range ? `${name}:${range}` : name
+      const { source } = context
+      switch (source.kind) {
+        case 'commit':
+          return `${head} @${source.sha.slice(0, 7)}`
+        case 'stash':
+          return `${head} (stash@{${source.index}})`
+        case 'conflict':
+          return `${head} (${source.operation} ${source.pane})`
+        case 'staged':
+          return `${head} (staged)`
+        case 'unstaged':
+          return `${head} (unstaged)`
+        case 'worktree':
+          return range ? head : `${head} (working tree)`
+        case 'range':
+          return `${head} (${source.title || `${source.from.slice(0, 7)}..${source.to.slice(0, 7)}`})`
+        case 'againstWorktree':
+          return `${head} (@${source.sha.slice(0, 7)}..wt)`
+      }
     }
   }
 }
@@ -155,6 +304,20 @@ export function gitContextDetail(context: AgentGitContext): string {
     }
     case 'file':
       return context.originalPath ? `Changed file ${context.path}\nRenamed from: ${context.originalPath}` : `Changed file ${context.path}`
+    case 'diff': {
+      const oldRange = formatLineRange(context.oldStartLine, context.oldEndLine)
+      const newRange = formatLineRange(context.newStartLine, context.newEndLine)
+      const lineParts: string[] = []
+      if (newRange) lineParts.push(oldRange ? `new ${newRange}` : `L${newRange}`)
+      if (oldRange) lineParts.push(newRange ? `old ${oldRange}` : `L${oldRange} (old)`)
+      const header = lineParts.length > 0 ? `Diff snippet: ${context.path} (${lineParts.join(', ')})` : `Diff snippet: ${context.path}`
+      const lines = [header]
+      if (context.originalPath) lines.push(`Renamed from: ${context.originalPath}`)
+      lines.push(`Source: ${describeDiffSource(context.source)}`)
+      if (context.branch) lines.push(`Branch: ${context.branch}`)
+      if (context.workspace) lines.push(`Workspace: ${context.workspace.name} (${context.workspace.path})`)
+      return lines.join('\n')
+    }
   }
 }
 

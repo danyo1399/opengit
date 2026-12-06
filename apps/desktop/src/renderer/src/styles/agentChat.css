@@ -555,6 +555,9 @@
 .og-chat__chip--file {
   --og-chip-color: var(--branch-1);
 }
+.og-chat__chip--diff {
+  --og-chip-color: var(--branch-5);
+}
 .og-chat__chip-thumb {
   width: 22px;
   height: 22px;

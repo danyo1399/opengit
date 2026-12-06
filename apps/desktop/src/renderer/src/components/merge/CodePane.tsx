@@ -1,8 +1,11 @@
 /** The read-only, virtualised code panes that show each side of the merge. */
-import { useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactElement, type ReactNode, type Ref, type RefObject, type UIEvent } from 'react'
-import { FileQuestion } from 'lucide-react'
+import { useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactElement, type ReactNode, type Ref, type RefObject, type UIEvent } from 'react'
+import { Copy, FileQuestion, MessageSquarePlus } from 'lucide-react'
+import { copyText } from '@renderer/state/actions/repository'
+import { useUi, type MenuItem } from '@renderer/state/uiStore'
 import { EmptyState } from '@renderer/ui/Misc'
 import { cx } from '@renderer/util/cx'
+import { platform } from '@renderer/util/platform'
 import type { PickedLine } from './mergeState'
 import type { TokenLines } from './outputHighlight'
 import { scrollEcho, type ScrollLineHandle } from './scrollSync'
@@ -40,12 +43,52 @@ interface CodePaneProps {
   /** Accessible name. */
   label: string
   testId?: string
+  onAddToChat?: (selection: { pane: 'ours' | 'theirs' | 'base'; startLine: number; endLine: number; selectedText: string }) => void
 }
 
 const OVERSCAN = 12
 const CONTEXT_LINES = 3
 
-export function CodePane({ ref, side, lines, tokens, rowToLine, active, activePicks, onTogglePick, onPick, onScrollLine, onScrollLeft, getWordSpans, label, testId }: CodePaneProps) {
+function clampedRowTextRange(textEl: Element, range: Range): Range | null {
+  if (range.collapsed || !range.intersectsNode(textEl)) return null
+  const startsInside = textEl.contains(range.startContainer)
+  const endsInside = textEl.contains(range.endContainer)
+  const sub = textEl.ownerDocument.createRange()
+  if (startsInside) sub.setStart(range.startContainer, range.startOffset)
+  else sub.setStart(textEl, 0)
+  if (endsInside) sub.setEnd(range.endContainer, range.endOffset)
+  else sub.setEnd(textEl, textEl.childNodes.length)
+  if (!startsInside && !endsInside) return sub
+  if (startsInside && endsInside) return sub.collapsed ? null : sub
+  if (startsInside) return !sub.collapsed || (textEl.textContent?.length ?? 0) === 0 ? sub : null
+  return !sub.collapsed ? sub : null
+}
+
+function extractPaneSelection(
+  container: Element,
+  range: Range,
+): { startLine: number; endLine: number; selectedText: string } | null {
+  const pickedLines: number[] = []
+  const textParts: string[] = []
+  for (const rowEl of container.querySelectorAll<HTMLElement>('.og-merge-row[data-line]')) {
+    const textEl = rowEl.querySelector('.og-merge-row__text')
+    if (!textEl) continue
+    const sub = clampedRowTextRange(textEl, range)
+    if (!sub) continue
+    const lineIdx = Number(rowEl.dataset.line)
+    if (Number.isNaN(lineIdx) || lineIdx < 0) continue
+    pickedLines.push(lineIdx + 1)
+    textParts.push(sub.toString())
+  }
+  if (pickedLines.length === 0) return null
+  return {
+    startLine: pickedLines[0]!,
+    endLine: pickedLines[pickedLines.length - 1]!,
+    selectedText: textParts.join('\n'),
+  }
+}
+
+export function CodePane({ ref, side, lines, tokens, rowToLine, active, activePicks, onTogglePick, onPick, onScrollLine, onScrollLeft, getWordSpans, label, testId, onAddToChat }: CodePaneProps) {
   const scroller = useRef<HTMLDivElement>(null)
   const [echoY] = useState(() => scrollEcho('scrollTop'))
   const [echoX] = useState(() => scrollEcho('scrollLeft'))
@@ -150,9 +193,59 @@ export function CodePane({ ref, side, lines, tokens, rowToLine, active, activePi
 
   // One handler for every row, so the rows themselves stay memoised.
   const onPickLine = (event: UIEvent<HTMLDivElement>) => {
+    const sel = window.getSelection()
+    if (sel && !sel.isCollapsed) return
     if ((event.target as HTMLElement).closest('[data-testid="merge-line-check"]')) return
     const row = (event.target as HTMLElement).closest<HTMLElement>('[data-line]')
     if (onPick && row && event.currentTarget.contains(row)) onPick(lines[Number(row.dataset.line)]!)
+  }
+
+  const onContextMenu = (event: ReactMouseEvent<HTMLDivElement>) => {
+    const container = scroller.current
+    if (!container) return
+    const domSel = window.getSelection()
+    const domRange = domSel && !domSel.isCollapsed && domSel.rangeCount > 0 ? domSel.getRangeAt(0) : null
+    const clickedTextEl = (event.target as Element).closest('.og-merge-row__text')
+    const hasPaneSelection = Boolean(domRange && domRange.intersectsNode(container))
+    const inDomSelection = Boolean(
+      hasPaneSelection && domRange && (!clickedTextEl || clampedRowTextRange(clickedTextEl, domRange) !== null),
+    )
+
+    let targetSelection: { startLine: number; endLine: number; selectedText: string } | null = null
+    if (inDomSelection && domRange) {
+      targetSelection = extractPaneSelection(container, domRange)
+    }
+    if (!targetSelection) {
+      const row = (event.target as Element).closest<HTMLElement>('.og-merge-row[data-line]')
+      if (row && container.contains(row)) {
+        const lineIdx = Number(row.dataset.line)
+        if (!Number.isNaN(lineIdx) && lineIdx >= 0 && lineIdx < lines.length) {
+          targetSelection = { startLine: lineIdx + 1, endLine: lineIdx + 1, selectedText: lines[lineIdx] ?? '' }
+        }
+      }
+    }
+    if (!targetSelection) return
+
+    event.preventDefault()
+    const lineCount = targetSelection.endLine - targetSelection.startLine + 1
+    const items: MenuItem[] = [
+      {
+        label: 'Copy',
+        icon: <Copy />,
+        shortcut: platform() === 'darwin' ? '⌘C' : 'Ctrl+C',
+        disabled: targetSelection.selectedText.length === 0,
+        onSelect: () => void copyText(targetSelection.selectedText, lineCount > 1 ? `${lineCount} lines` : 'Line'),
+      },
+    ]
+    if (onAddToChat) {
+      const picked = targetSelection
+      items.push({
+        label: 'Add to chat',
+        icon: <MessageSquarePlus />,
+        onSelect: () => onAddToChat({ pane: side, ...picked }),
+      })
+    }
+    useUi.getState().openMenu({ items, x: event.clientX, y: event.clientY })
   }
 
   return (
@@ -165,6 +258,7 @@ export function CodePane({ ref, side, lines, tokens, rowToLine, active, activePi
       aria-label={label}
       onScroll={onScroll}
       onClick={onPick ? onPickLine : undefined}
+      onContextMenu={onContextMenu}
     >
       <div
         className="og-merge-pane__body"
@@ -192,10 +286,11 @@ interface SidePaneProps {
   onTogglePick?: (indexInConflict: number, line: string) => void
   onPick: ((line: string) => void) | null
   headerAction?: ReactNode
+  onAddToChat?: (selection: { pane: 'ours' | 'theirs' | 'base'; startLine: number; endLine: number; selectedText: string }) => void
 }
 
 /** One side of the merge, with a title bar naming the branch it comes from. */
-export function SidePane({ side, label, paneRef, lines, tokens, rowToLine, active, activePicks, onTogglePick, onPick, onScrollLine, onScrollLeft, getWordSpans, headerAction }: SidePaneProps) {
+export function SidePane({ side, label, paneRef, lines, tokens, rowToLine, active, activePicks, onTogglePick, onPick, onScrollLine, onScrollLeft, getWordSpans, headerAction, onAddToChat }: SidePaneProps) {
   const title = side === 'ours' ? 'Ours' : side === 'theirs' ? 'Theirs' : 'Base'
   const dot = <i className={cx('og-merge__dot', `og-merge__dot--${side}`)} />
   let content: ReactElement
@@ -216,6 +311,7 @@ export function SidePane({ side, label, paneRef, lines, tokens, rowToLine, activ
         getWordSpans={getWordSpans}
         label={`${title}: ${label}`}
         testId={`merge-${side}-pane`}
+        onAddToChat={onAddToChat}
       />
     )
   } else {

@@ -1,8 +1,13 @@
-/** Actions that attach commits, branches, worktrees, or changed files to the repository's AI chat. */
-import type { Branch, FileChange, Sha, Worktree } from '@opengit/core'
+/** Actions that attach commits, branches, worktrees, changed files, or diff snippets to the repository's AI chat. */
+import type { Branch, FileChange, FileDiff, Sha, Worktree } from '@opengit/core'
 import type { StoreApi } from 'zustand'
-import type { AgentGitContext } from '@shared/agentChat'
-import type { RepoState } from '@renderer/state/repoStore'
+import type { AgentDiffContext, AgentDiffSource, AgentGitContext } from '@shared/agentChat'
+import type { DiffChatSelection } from '@renderer/components/diff/diffActions'
+import type { MergeChatSelection } from '@renderer/components/merge/mergeChatContext'
+import { useApp } from '@renderer/state/appStore'
+import type { DiffTarget, RepoState } from '@renderer/state/repoStore'
+import { baseName } from '@renderer/util/format'
+import { samePath } from '@renderer/util/paths'
 
 /** Attach one or more commits to the agent chat and open the chat panel. */
 export function addCommitsToChat(store: StoreApi<RepoState>, shas: readonly Sha[]): void {
@@ -69,4 +74,146 @@ export function handoffConflictsToAgent(store: StoreApi<RepoState>, paths?: read
     'Inspect the surrounding callers and types, combine both sides cleanly without leaving any conflict markers, stage the resolved files, and run relevant typechecks/tests to verify.',
   ].join('\n')
   state.prefillChatDraft(prompt)
+}
+
+function resolveRepoMetadata(state: RepoState): {
+  workspace: NonNullable<AgentDiffContext['workspace']>
+  branch?: string
+  headSha?: string
+} {
+  const matchingWorkspaceGroup = useApp
+    .getState()
+    .workspaces.find((ws) => ws.repoPaths.some((repoPath) => samePath(repoPath, state.path)))
+  const workspace: NonNullable<AgentDiffContext['workspace']> = {
+    name: state.info?.name ?? baseName(state.path),
+    path: state.path,
+    ...(state.info?.isLinkedWorktree
+      ? { isLinkedWorktree: true, ...(state.info.mainWorktreePath ? { mainWorktreePath: state.info.mainWorktreePath } : {}) }
+      : {}),
+    ...(matchingWorkspaceGroup ? { workspaceGroup: matchingWorkspaceGroup.name } : {}),
+  }
+  const head = state.status?.head
+  const branch = head && (head.type === 'branch' || head.type === 'unborn') ? head.name : undefined
+  const headSha = head && (head.type === 'branch' || head.type === 'detached') ? head.sha : undefined
+  return { workspace, branch, headSha }
+}
+
+function toDiffSource(state: RepoState, target: DiffTarget): AgentDiffSource {
+  switch (target.kind) {
+    case 'unstaged':
+    case 'staged':
+    case 'worktree':
+      return { kind: target.kind }
+    case 'commit': {
+      const summary = (state.graphResults ?? state.commits).find((commit) => commit.sha === target.sha)?.summary
+      return {
+        kind: 'commit',
+        sha: target.sha,
+        ...(summary ? { summary } : {}),
+        ...(target.parent !== undefined ? { parent: target.parent } : {}),
+      }
+    }
+    case 'range':
+      return { kind: 'range', from: target.from, to: target.to, ...(target.title ? { title: target.title } : {}) }
+    case 'againstWorktree':
+      return { kind: 'againstWorktree', sha: target.sha }
+    case 'stash': {
+      const stash = state.stashes.find((item) => item.index === target.index)
+      return {
+        kind: 'stash',
+        index: target.index,
+        ...(stash?.sha ? { sha: stash.sha } : {}),
+        ...(stash?.baseSha ? { baseSha: stash.baseSha } : {}),
+        ...(stash?.branch ? { branch: stash.branch } : {}),
+        ...(stash?.message ? { message: stash.message } : {}),
+      }
+    }
+  }
+}
+
+/** Attach highlighted lines and surrounding context from a diff view to the agent chat. */
+export function addDiffSelectionToChat(
+  store: StoreApi<RepoState>,
+  { file, target, selection }: { file: FileDiff; target: DiffTarget; selection: DiffChatSelection },
+): void {
+  const state = store.getState()
+  const { workspace, branch, headSha } = resolveRepoMetadata(state)
+  const item: AgentDiffContext = {
+    kind: 'diff',
+    path: file.path,
+    ...(file.oldPath && file.oldPath !== file.path ? { originalPath: file.oldPath } : {}),
+    status: file.status,
+    source: toDiffSource(state, target),
+    side: selection.side,
+    ...(selection.oldStartLine !== undefined ? { oldStartLine: selection.oldStartLine } : {}),
+    ...(selection.oldEndLine !== undefined ? { oldEndLine: selection.oldEndLine } : {}),
+    ...(selection.newStartLine !== undefined ? { newStartLine: selection.newStartLine } : {}),
+    ...(selection.newEndLine !== undefined ? { newEndLine: selection.newEndLine } : {}),
+    selectedText: selection.selectedText,
+    ...(selection.surroundingDiff ? { surroundingDiff: selection.surroundingDiff } : {}),
+    ...(selection.section ? { section: selection.section } : {}),
+    workspace,
+    ...(branch ? { branch } : {}),
+    ...(headSha ? { headSha } : {}),
+  }
+  state.addChatContext(item)
+}
+
+/** Attach highlighted lines and surrounding conflict context from `MergeTool` to the agent chat. */
+export function addConflictSelectionToChat(
+  store: StoreApi<RepoState>,
+  { path, labels, selection }: { path: string; labels: { ours: string; theirs: string }; selection: MergeChatSelection },
+): void {
+  const state = store.getState()
+  const { workspace, branch, headSha } = resolveRepoMetadata(state)
+  const op = state.operation
+  const source: Extract<AgentDiffSource, { kind: 'conflict' }> =
+    op?.type === 'rebase'
+      ? {
+          kind: 'conflict',
+          operation: 'rebase',
+          pane: selection.pane,
+          oursLabel: labels.ours,
+          theirsLabel: labels.theirs,
+          ...(op.stoppedSha ? { theirsSha: op.stoppedSha } : {}),
+          ontoSha: op.onto,
+          origHeadSha: op.origHead,
+          ...(op.branch ? { rebasedBranch: op.branch } : {}),
+          step: op.step,
+          total: op.total,
+          ...(op.lastAction ? { lastAction: op.lastAction } : {}),
+        }
+      : op
+        ? {
+            kind: 'conflict',
+            operation: op.type,
+            pane: selection.pane,
+            oursLabel: labels.ours,
+            theirsLabel: labels.theirs,
+            ...(op.heads[0] ? { theirsSha: op.heads[0] } : {}),
+            ...(op.origHead ? { origHeadSha: op.origHead } : {}),
+          }
+        : {
+            kind: 'conflict',
+            operation: 'stash',
+            pane: selection.pane,
+            oursLabel: labels.ours,
+            theirsLabel: labels.theirs,
+          }
+
+  const item: AgentDiffContext = {
+    kind: 'diff',
+    path,
+    status: 'unmerged',
+    source,
+    side: selection.pane,
+    newStartLine: selection.startLine,
+    newEndLine: selection.endLine,
+    selectedText: selection.selectedText,
+    ...(selection.surroundingDiff ? { surroundingDiff: selection.surroundingDiff } : {}),
+    workspace,
+    ...(branch ? { branch } : {}),
+    ...(headSha ? { headSha } : {}),
+  }
+  state.addChatContext(item)
 }

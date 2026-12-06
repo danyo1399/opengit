@@ -12,6 +12,7 @@ import {
   CircleAlert,
   CircleHelp,
   Copy,
+  FileCode,
   FileDiff,
   FileText,
   FolderTree,
@@ -120,6 +121,8 @@ function gitContextIcon(kind: AgentGitContextKind) {
       return FolderTree
     case 'file':
       return FileDiff
+    case 'diff':
+      return FileCode
   }
 }
 

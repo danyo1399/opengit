@@ -1,5 +1,5 @@
 import type { DiffLine, LineSelection } from '@opengit/core'
-import type { DiffModel, HunkModel, Side } from './diffModel'
+import { formatRange, type DiffModel, type HunkModel, type Side } from './diffModel'
 import type { DiffLayout } from './diffTypes'
 
 /** A changed line targeted by pointer hover or right-click; `hunk` is `HunkModel.index`. */
@@ -220,12 +220,16 @@ export function cellIntersectsRange(cell: Element, range: Range): boolean {
   return clampedCellRange(cell, range) !== null
 }
 
-/** Changed lines (keyed by `HunkModel.index` -> `lineIndex`) touched by `range` inside `contentEl`. */
-export function extractDomSelection(contentEl: Element, range: Range, selectSide: Side | null): Map<number, Set<number>> {
+function extractDomLines(
+  contentEl: Element,
+  range: Range,
+  selectSide: Side | null,
+  includeContext: boolean,
+): Map<number, Set<number>> {
   const out = new Map<number, Set<number>>()
   if (range.collapsed) return out
   for (const cell of contentEl.querySelectorAll('.og-diff__code[data-hunk][data-line]')) {
-    if (cell.getAttribute('data-line-type') === 'context') continue
+    if (!includeContext && cell.getAttribute('data-line-type') === 'context') continue
     if (selectSide !== null && cell.getAttribute('data-side') !== selectSide) continue
     if (!cellIntersectsRange(cell, range)) continue
     const hunk = Number(cell.getAttribute('data-hunk'))
@@ -241,6 +245,16 @@ export function extractDomSelection(contentEl: Element, range: Range, selectSide
   return out
 }
 
+/** Changed lines (keyed by `HunkModel.index` -> `lineIndex`) touched by `range` inside `contentEl`. */
+export function extractDomSelection(contentEl: Element, range: Range, selectSide: Side | null): Map<number, Set<number>> {
+  return extractDomLines(contentEl, range, selectSide, false)
+}
+
+/** All lines including context (keyed by `HunkModel.index` -> `lineIndex`) touched by `range` inside `contentEl`. */
+export function extractDomTouchedLines(contentEl: Element, range: Range, selectSide: Side | null): Map<number, Set<number>> {
+  return extractDomLines(contentEl, range, selectSide, true)
+}
+
 /** Pure code text covered by `range` inside `contentEl`, excluding gutters, hunk headers, and opposite split side. */
 export function extractDomSelectedText(contentEl: Element, range: Range, selectSide: Side | null): string {
   if (range.collapsed) return ''
@@ -252,4 +266,142 @@ export function extractDomSelectedText(contentEl: Element, range: Range, selectS
     lines.push(sub.toString())
   }
   return lines.join('\n')
+}
+
+/** Structured highlight + surrounding context extracted from a `DiffView` for agent chat. */
+export interface DiffChatSelection {
+  selectedText: string
+  side: 'old' | 'new' | 'both'
+  oldStartLine?: number
+  oldEndLine?: number
+  newStartLine?: number
+  newEndLine?: number
+  surroundingDiff: string
+  section?: string
+}
+
+const DIFF_CHAT_CONTEXT_RADIUS = 12
+
+/** Build a `DiffChatSelection` from touched lines across one or more hunks. */
+export function buildDiffChatSelection(
+  model: DiffModel,
+  touched: ReadonlyMap<number, ReadonlySet<number>>,
+  selectedText: string,
+  sideFilter: Side | null,
+): DiffChatSelection | null {
+  let oldStartLine: number | undefined
+  let oldEndLine: number | undefined
+  let newStartLine: number | undefined
+  let newEndLine: number | undefined
+  let section: string | undefined
+  let sawDelete = false
+  let sawInsert = false
+  let sawContext = false
+  const fallbackTexts: string[] = []
+  const hunkBlocks: string[] = []
+  const numWidth = Math.max(2, model.columns.digits)
+
+  for (const hunk of model.hunks) {
+    const picked = touched.get(hunk.index)
+    if (!picked || picked.size === 0) continue
+    const sorted = [...picked].filter((idx) => idx >= 0 && idx < hunk.hunk.lines.length).sort((a, b) => a - b)
+    if (sorted.length === 0) continue
+
+    if (!section && hunk.hunk.section) section = hunk.hunk.section
+
+    for (const idx of sorted) {
+      const line = hunk.hunk.lines[idx]!
+      fallbackTexts.push(line.text)
+      if (line.type === 'delete') sawDelete = true
+      else if (line.type === 'insert') sawInsert = true
+      else sawContext = true
+
+      if (sideFilter !== 'new' && line.oldLineNumber !== null) {
+        oldStartLine = oldStartLine === undefined ? line.oldLineNumber : Math.min(oldStartLine, line.oldLineNumber)
+        oldEndLine = oldEndLine === undefined ? line.oldLineNumber : Math.max(oldEndLine, line.oldLineNumber)
+      }
+      if (sideFilter !== 'old' && line.newLineNumber !== null) {
+        newStartLine = newStartLine === undefined ? line.newLineNumber : Math.min(newStartLine, line.newLineNumber)
+        newEndLine = newEndLine === undefined ? line.newLineNumber : Math.max(newEndLine, line.newLineNumber)
+      }
+    }
+
+    const minIdx = Math.max(0, sorted[0]! - DIFF_CHAT_CONTEXT_RADIUS)
+    const maxIdx = Math.min(hunk.hunk.lines.length - 1, sorted[sorted.length - 1]! + DIFF_CHAT_CONTEXT_RADIUS)
+    const blockLines: string[] = []
+    if (hunk.source >= 0) {
+      const header = `@@ -${formatRange(hunk.hunk.oldStart, hunk.hunk.oldLines)} +${formatRange(hunk.hunk.newStart, hunk.hunk.newLines)} @@`
+      blockLines.push(hunk.hunk.section ? `${header} ${hunk.hunk.section}` : header)
+    }
+    for (let idx = minIdx; idx <= maxIdx; idx++) {
+      const line = hunk.hunk.lines[idx]!
+      const oldNum = line.oldLineNumber !== null ? String(line.oldLineNumber).padStart(numWidth) : ' '.repeat(numWidth)
+      const newNum = line.newLineNumber !== null ? String(line.newLineNumber).padStart(numWidth) : ' '.repeat(numWidth)
+      const prefix = line.type === 'insert' ? '+' : line.type === 'delete' ? '-' : ' '
+      const marker = picked.has(idx) ? '>' : ' '
+      blockLines.push(`${marker} ${oldNum} ${newNum} |${prefix}${line.text}`)
+    }
+    hunkBlocks.push(blockLines.join('\n'))
+  }
+
+  if (hunkBlocks.length === 0) return null
+
+  const text = selectedText || fallbackTexts.join('\n')
+  const side: DiffChatSelection['side'] =
+    sideFilter === 'old' || sideFilter === 'new'
+      ? sideFilter
+      : sawDelete && !sawInsert && !sawContext
+        ? 'old'
+        : sawInsert && !sawDelete && !sawContext
+          ? 'new'
+          : oldStartLine !== undefined && newStartLine !== undefined
+            ? 'both'
+            : oldStartLine !== undefined
+              ? 'old'
+              : 'new'
+
+  return {
+    selectedText: text,
+    side,
+    ...(oldStartLine !== undefined ? { oldStartLine, oldEndLine } : {}),
+    ...(newStartLine !== undefined ? { newStartLine, newEndLine } : {}),
+    surroundingDiff: hunkBlocks.join('\n...\n'),
+    ...(section ? { section } : {}),
+  }
+}
+
+/** Resolve a single row under the pointer into touched lines for "Add to chat". */
+export function resolveRowChatTarget(
+  hunk: HunkModel,
+  row: number,
+  side: Side | null,
+  layout: DiffLayout,
+): { touched: Map<number, Set<number>>; selectedText: string; sideFilter: Side | null } {
+  const rowModel = hunk.rows[row]
+  const touched = new Map<number, Set<number>>()
+  if (!rowModel) return { touched, selectedText: '', sideFilter: null }
+
+  let lineIndex = -1
+  let sideFilter: Side | null = null
+  if (layout === 'split') {
+    if (side === 'old' && rowModel.old >= 0) {
+      lineIndex = rowModel.old
+      sideFilter = 'old'
+    } else if (side === 'new' && rowModel.new >= 0) {
+      lineIndex = rowModel.new
+      sideFilter = 'new'
+    } else if (rowModel.old >= 0) {
+      lineIndex = rowModel.old
+      sideFilter = 'old'
+    } else if (rowModel.new >= 0) {
+      lineIndex = rowModel.new
+      sideFilter = 'new'
+    }
+  } else {
+    lineIndex = rowModel.old >= 0 ? rowModel.old : rowModel.new
+  }
+
+  if (lineIndex < 0) return { touched, selectedText: '', sideFilter }
+  touched.set(hunk.index, new Set([lineIndex]))
+  return { touched, selectedText: hunk.hunk.lines[lineIndex]?.text ?? '', sideFilter }
 }

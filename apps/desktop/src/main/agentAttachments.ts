@@ -9,7 +9,9 @@ import { readFile, stat } from 'node:fs/promises'
 import path from 'node:path'
 import * as core from '@opengit/core/git'
 import {
+  describeDiffSource,
   fileBlock,
+  formatLineRange,
   gitContextBlock,
   gitContextDetail,
   gitContextLabel,
@@ -18,6 +20,7 @@ import {
   MAX_INLINE_FILE_BYTES,
   MODEL_IMAGE_TYPES,
   type AgentAttachment,
+  type AgentDiffContext,
   type AgentGitContext,
 } from '../shared/agentChat'
 import type { PreparedAttachments } from './aiBackend'
@@ -315,6 +318,334 @@ async function prepareFileContext(cwd: string, attachment: Extract<AgentGitConte
   }
 }
 
+const SURROUNDING_CODE_RADIUS = 20
+
+async function readDiskText(absolutePath: string): Promise<string | null> {
+  const fileInfo = await stat(absolutePath).catch(() => null)
+  if (!fileInfo || fileInfo.isDirectory() || fileInfo.size === 0 || fileInfo.size > MAX_INLINE_FILE_BYTES) {
+    return null
+  }
+  const bytes = await readFile(absolutePath).catch(() => null)
+  if (!bytes || looksBinary(bytes)) return null
+  return bytes.toString('utf8').replace(/^\uFEFF/, '')
+}
+
+async function readIndexText(repo: core.Repo, filePath: string): Promise<string | null> {
+  const blob = await core.readBlob(repo, `:0:${filePath}`, { maxBytes: MAX_INLINE_FILE_BYTES }).catch(() => null)
+  if (!blob || blob.truncated || blob.bytes.includes(0)) return null
+  return new TextDecoder().decode(blob.bytes).replace(/^\uFEFF/, '')
+}
+
+async function readRevText(repo: core.Repo, rev: string, filePath: string): Promise<string | null> {
+  const content = await core.getFileContent(repo, rev, filePath, { maxBytes: MAX_INLINE_FILE_BYTES }).catch(() => null)
+  if (!content || content.binary || content.truncated) return null
+  return content.content.replace(/^\uFEFF/, '')
+}
+
+function formatSurroundingCode(
+  content: string,
+  startLine: number,
+  endLine: number,
+): { formatted: string; winStart: number; winEnd: number } | null {
+  const rawLines = content.split(/\r?\n/)
+  if (rawLines.length > 1 && rawLines[rawLines.length - 1] === '') rawLines.pop()
+  if (rawLines.length === 0) return null
+  const clampedStart = Math.max(1, Math.min(startLine, rawLines.length))
+  const clampedEnd = Math.max(clampedStart, Math.min(endLine, rawLines.length))
+  const winStart = Math.max(1, clampedStart - SURROUNDING_CODE_RADIUS)
+  const winEnd = Math.min(rawLines.length, clampedEnd + SURROUNDING_CODE_RADIUS)
+  const width = String(winEnd).length
+  const out: string[] = []
+  for (let lineNo = winStart; lineNo <= winEnd; lineNo++) {
+    const marker = lineNo >= clampedStart && lineNo <= clampedEnd ? '>' : ' '
+    out.push(`${marker} ${String(lineNo).padStart(width)} | ${rawLines[lineNo - 1] ?? ''}`)
+  }
+  return { formatted: out.join('\n'), winStart, winEnd }
+}
+
+async function loadSurroundingCode(
+  repo: core.Repo | null,
+  attachment: AgentDiffContext,
+  relativePath: string,
+  oldFile: string,
+  safeAbsPath: string | null,
+  resolvedCommitSha?: string,
+): Promise<{ revLabel: string; winStart: number; winEnd: number; formatted: string } | null> {
+  const { source } = attachment
+  if (source.kind === 'conflict') return null
+
+  const useOld = attachment.newStartLine === undefined && attachment.oldStartLine !== undefined
+  const startLine = useOld ? attachment.oldStartLine : attachment.newStartLine
+  if (startLine === undefined) return null
+  const endLine = (useOld ? attachment.oldEndLine : attachment.newEndLine) ?? startLine
+
+  let revLabel = ''
+  let content: string | null = null
+
+  if (!useOld) {
+    switch (source.kind) {
+      case 'unstaged':
+      case 'worktree':
+      case 'againstWorktree':
+        if (safeAbsPath) {
+          revLabel = 'working tree'
+          content = await readDiskText(safeAbsPath)
+        }
+        break
+      case 'staged':
+        if (repo) {
+          revLabel = 'staged index'
+          content = await readIndexText(repo, relativePath)
+        }
+        break
+      case 'commit':
+        if (repo) {
+          const rev = resolvedCommitSha || source.sha
+          revLabel = rev.slice(0, 7)
+          content = await readRevText(repo, rev, relativePath)
+        }
+        break
+      case 'range':
+        if (repo) {
+          revLabel = source.to.slice(0, 12)
+          content = await readRevText(repo, source.to, relativePath)
+        }
+        break
+      case 'stash':
+        if (repo) {
+          const rev = source.sha ?? `stash@{${source.index}}`
+          revLabel = `stash@{${source.index}}`
+          content = await readRevText(repo, rev, relativePath)
+        }
+        break
+    }
+  } else if (repo) {
+    switch (source.kind) {
+      case 'unstaged':
+        revLabel = 'staged index'
+        content = await readIndexText(repo, oldFile)
+        if (content === null) {
+          revLabel = 'HEAD'
+          content = await readRevText(repo, 'HEAD', oldFile)
+        }
+        break
+      case 'staged':
+      case 'worktree':
+        revLabel = 'HEAD'
+        content = await readRevText(repo, 'HEAD', oldFile)
+        break
+      case 'againstWorktree': {
+        const rev = resolvedCommitSha || source.sha
+        revLabel = rev.slice(0, 7)
+        content = await readRevText(repo, rev, oldFile)
+        break
+      }
+      case 'commit': {
+        const base = resolvedCommitSha || source.sha
+        const rev = `${base}^${(source.parent ?? 0) + 1}`
+        revLabel = `${base.slice(0, 7)}^${(source.parent ?? 0) + 1}`
+        content = await readRevText(repo, rev, oldFile)
+        break
+      }
+      case 'range':
+        revLabel = source.from.slice(0, 12)
+        content = await readRevText(repo, source.from, oldFile)
+        break
+      case 'stash': {
+        const rev = source.baseSha ?? `stash@{${source.index}}^1`
+        revLabel = source.baseSha ? source.baseSha.slice(0, 7) : `stash@{${source.index}}^1`
+        content = await readRevText(repo, rev, oldFile)
+        break
+      }
+    }
+  }
+
+  if (content === null) return null
+  const slice = formatSurroundingCode(content, startLine, endLine)
+  if (!slice) return null
+  return { revLabel, ...slice }
+}
+
+async function prepareDiffContext(
+  cwd: string,
+  attachment: Extract<AgentGitContext, { kind: 'diff' }>,
+): Promise<{ text: string; shown: PreparedAttachments['shown'][number] }> {
+  const relativePath = attachment.path.replace(/\\/g, '/').replace(/^\.\//, '')
+  const originalPath = attachment.originalPath?.replace(/\\/g, '/').replace(/^\.\//, '')
+  const oldFile = originalPath || relativePath
+  const repoRoot = path.resolve(cwd)
+  const candidatePath = path.resolve(repoRoot, relativePath)
+  const rel = path.relative(repoRoot, candidatePath)
+  const safeAbsPath = relativePath && !rel.startsWith('..') && !path.isAbsolute(rel) ? candidatePath : null
+
+  const repo = await core.openRepo(cwd).catch(() => null)
+  const [repoBranch, repoHeadSha] = repo
+    ? await Promise.all([
+        attachment.branch ? Promise.resolve('') : repo.text(['symbolic-ref', '--short', 'HEAD']).catch(() => ''),
+        attachment.headSha ? Promise.resolve('') : repo.text(['rev-parse', 'HEAD']).catch(() => ''),
+      ])
+    : ['', '']
+  const effectiveBranch = attachment.branch || repoBranch || undefined
+  const effectiveHeadSha = attachment.headSha || repoHeadSha || undefined
+
+  let resolvedCommitSha: string | undefined
+  let commitHeader = ''
+  let commitSubject = ''
+  let statusOut = ''
+  let rangeFromSha = ''
+  let rangeToSha = ''
+  let conflictTheirsSubject = ''
+
+  if (repo) {
+    const { source } = attachment
+    if (source.kind === 'commit' || source.kind === 'againstWorktree') {
+      resolvedCommitSha = (await repo.text(['rev-parse', '--verify', `${source.sha}^{commit}`]).catch(() => '')) || source.sha
+      const [hdr, subj] = await Promise.all([
+        repo.text(['show', '-s', '--format=Commit: %H%nAuthor: %an <%ae>%nDate: %aI%nParents: %P%nSubject: %s', resolvedCommitSha]).catch(() => ''),
+        repo.text(['show', '-s', '--format=%s', resolvedCommitSha]).catch(() => ''),
+      ])
+      commitHeader = hdr.trim()
+      commitSubject = subj.trim()
+    } else if (source.kind === 'range') {
+      const [fromSha, toSha] = await Promise.all([
+        repo.text(['rev-parse', '--verify', `${source.from}^{commit}`]).catch(() => ''),
+        repo.text(['rev-parse', '--verify', `${source.to}^{commit}`]).catch(() => ''),
+      ])
+      rangeFromSha = fromSha
+      rangeToSha = toSha
+    } else if (source.kind === 'unstaged' || source.kind === 'staged' || source.kind === 'worktree') {
+      const literalPath = `:(literal)${relativePath}`
+      const pathspecs = originalPath ? [`:(literal)${originalPath}`, literalPath] : [literalPath]
+      statusOut = await repo
+        .run(['status', '--short', '--', ...pathspecs])
+        .then((res) => res.stdout.trimEnd())
+        .catch(() => '')
+    } else if (source.kind === 'conflict' && source.theirsSha) {
+      conflictTheirsSubject = await repo.text(['show', '-s', '--format=%s', source.theirsSha]).catch(() => '')
+    }
+  }
+
+  const resolvedSource =
+    attachment.source.kind === 'commit'
+      ? {
+          ...attachment.source,
+          sha: resolvedCommitSha || attachment.source.sha,
+          ...(attachment.source.summary || commitSubject ? { summary: attachment.source.summary || commitSubject } : {}),
+        }
+      : attachment.source.kind === 'againstWorktree'
+        ? { ...attachment.source, sha: resolvedCommitSha || attachment.source.sha }
+        : attachment.source
+
+  const resolved: AgentDiffContext = {
+    ...attachment,
+    path: relativePath,
+    ...(originalPath ? { originalPath } : {}),
+    source: resolvedSource,
+    ...(effectiveBranch ? { branch: effectiveBranch } : {}),
+    ...(effectiveHeadSha ? { headSha: effectiveHeadSha } : {}),
+  }
+
+  const surroundingCode = await loadSurroundingCode(repo, resolved, relativePath, oldFile, safeAbsPath, resolvedCommitSha)
+
+  const workspaceMeta = attachment.workspace
+    ? [
+        `Workspace: ${attachment.workspace.name} (${attachment.workspace.path})`,
+        attachment.workspace.isLinkedWorktree
+          ? `Worktree role: linked worktree${attachment.workspace.mainWorktreePath ? ` (main: ${attachment.workspace.mainWorktreePath})` : ''}`
+          : '',
+        attachment.workspace.workspaceGroup ? `Workspace group: ${attachment.workspace.workspaceGroup}` : '',
+      ].filter(Boolean)
+    : [`Workspace: ${path.basename(repoRoot)} (${repoRoot})`]
+
+  const oldLineLabel = formatLineRange(attachment.oldStartLine, attachment.oldEndLine)
+  const newLineLabel = formatLineRange(attachment.newStartLine, attachment.newEndLine)
+
+  const sourceDetails: string[] = [`Diff source: ${describeDiffSource(resolvedSource)}`]
+  if (commitHeader) sourceDetails.push(commitHeader)
+  if (resolvedSource.kind === 'range' && (rangeFromSha || rangeToSha)) {
+    sourceDetails.push(`Range commits: ${rangeFromSha || resolvedSource.from}..${rangeToSha || resolvedSource.to}`)
+  }
+  if (resolvedSource.kind === 'stash') {
+    if (resolvedSource.sha) sourceDetails.push(`Stash commit: ${resolvedSource.sha}`)
+    if (resolvedSource.baseSha) sourceDetails.push(`Stash base commit: ${resolvedSource.baseSha}`)
+  }
+  if (resolvedSource.kind === 'conflict') {
+    if (resolvedSource.theirsSha) {
+      sourceDetails.push(`Incoming commit: ${resolvedSource.theirsSha}${conflictTheirsSubject ? ` (${conflictTheirsSubject})` : ''}`)
+    }
+    if (resolvedSource.ontoSha) sourceDetails.push(`Onto commit: ${resolvedSource.ontoSha}`)
+    if (resolvedSource.origHeadSha) sourceDetails.push(`Original HEAD: ${resolvedSource.origHeadSha}`)
+    if (resolvedSource.rebasedBranch) sourceDetails.push(`Rebased branch: ${resolvedSource.rebasedBranch}`)
+    if (resolvedSource.step !== undefined && resolvedSource.total !== undefined) {
+      sourceDetails.push(`Rebase step: ${resolvedSource.step}/${resolvedSource.total}`)
+    }
+    if (resolvedSource.lastAction) sourceDetails.push(`Last rebase action: ${resolvedSource.lastAction}`)
+  }
+
+  const meta = [
+    `File: ${relativePath}`,
+    safeAbsPath ? `Path: ${safeAbsPath}` : '',
+    originalPath ? `Renamed from: ${originalPath}` : '',
+    attachment.status ? `Diff status: ${attachment.status}` : '',
+    statusOut.trim() ? `Working tree status: ${statusOut.trim()}` : '',
+    ...workspaceMeta,
+    effectiveBranch ? `Branch: ${effectiveBranch}` : effectiveHeadSha ? `HEAD: detached at ${effectiveHeadSha.slice(0, 7)}` : '',
+    effectiveHeadSha ? `HEAD commit: ${effectiveHeadSha}` : '',
+    ...sourceDetails,
+    attachment.side ? `Side: ${attachment.side}` : '',
+    oldLineLabel ? `Old line numbers: ${oldLineLabel}` : '',
+    newLineLabel ? `New line numbers: ${newLineLabel}` : '',
+    attachment.section ? `Enclosing section: ${attachment.section}` : '',
+  ].filter(Boolean)
+
+  const isConflict = resolvedSource.kind === 'conflict'
+  const sections = [
+    meta.join('\n'),
+    attachment.selectedText ? `Highlighted text:\n${attachment.selectedText}` : '',
+    attachment.surroundingDiff
+      ? `${isConflict ? 'Surrounding conflict context' : 'Diff context'} (lines marked with '>' are highlighted):\n${attachment.surroundingDiff}`
+      : '',
+    surroundingCode
+      ? `Surrounding file code (${surroundingCode.revLabel}, lines ${surroundingCode.winStart}-${surroundingCode.winEnd}):\n${surroundingCode.formatted}`
+      : '',
+  ].filter(Boolean)
+
+  const blockSha =
+    resolvedSource.kind === 'commit' || resolvedSource.kind === 'againstWorktree'
+      ? resolvedSource.sha
+      : resolvedSource.kind === 'stash'
+        ? resolvedSource.sha
+        : resolvedSource.kind === 'range'
+          ? `${resolvedSource.from}..${resolvedSource.to}`
+          : resolvedSource.kind === 'conflict'
+            ? (resolvedSource.theirsSha ?? effectiveHeadSha)
+            : effectiveHeadSha
+
+  const lineAttr = newLineLabel ?? oldLineLabel
+  const body = trimGitContext(sections.join('\n\n'), `inspect ${relativePath} with your tools for the rest`)
+  return {
+    text: gitContextBlock(
+      'diff',
+      {
+        path: relativePath,
+        originalPath,
+        source: resolvedSource.kind,
+        sha: blockSha,
+        branch: effectiveBranch,
+        lines: lineAttr,
+        side: attachment.side,
+      },
+      body,
+    ),
+    shown: {
+      name: gitContextLabel(resolved),
+      ...(safeAbsPath ? { path: safeAbsPath } : {}),
+      kind: 'diff',
+      detail: gitContextDetail(resolved),
+    },
+  }
+}
+
 export async function readAttachments(tools: AttachmentImageTools, attachments: AgentAttachment[], cwd?: string): Promise<PreparedAttachments> {
   if (attachments.length > MAX_ATTACHMENTS) throw new Error(`A message can take at most ${MAX_ATTACHMENTS} files.`)
   const read: PreparedAttachments = { text: '', images: [], shown: [] }
@@ -357,7 +688,9 @@ export async function readAttachments(tools: AttachmentImageTools, attachments: 
           ? await prepareCommitContext(cwd, attachment)
           : attachment.kind === 'branch'
             ? await prepareBranchContext(cwd, attachment)
-            : await prepareFileContext(cwd, attachment)
+            : attachment.kind === 'diff'
+              ? await prepareDiffContext(cwd, attachment)
+              : await prepareFileContext(cwd, attachment)
       read.text += prepared.text
       read.shown.push(prepared.shown)
       continue

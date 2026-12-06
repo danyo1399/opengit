@@ -1,4 +1,4 @@
-import { Binary, Copy, FileDiff as FileDiffIcon, ImageOff, Minus, Plus, RotateCcw } from 'lucide-react'
+import { Binary, Copy, FileDiff as FileDiffIcon, ImageOff, MessageSquarePlus, Minus, Plus, RotateCcw } from 'lucide-react'
 import { memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type {
   ClipboardEvent as ReactClipboardEvent,
@@ -16,11 +16,14 @@ import { cx } from '@renderer/util/cx'
 import { sameDiff } from '@renderer/util/diff'
 import { platform } from '@renderer/util/platform'
 import {
+  buildDiffChatSelection,
   cellIntersectsRange,
   extractDomSelectedText,
   extractDomSelection,
+  extractDomTouchedLines,
   hoveredLineAt,
   resolveContextTarget,
+  resolveRowChatTarget,
   sameSelection,
   selectedLinesText,
   selectionToLineSelections,
@@ -873,6 +876,7 @@ export function DiffView({
   hunkActions,
   loadImage,
   onChangeCount,
+  onAddToChat,
   className,
 }: DiffViewProps) {
   // A file shown whole has bars over its hunks only to carry the hunk actions.
@@ -1288,6 +1292,22 @@ export function DiffView({
           disabled: selectedText.length === 0,
           onSelect: () => void copyText(selectedText, lineCount > 1 ? `${lineCount} lines` : 'Selection'),
         })
+        if (onAddToChat) {
+          const touchedAll = extractDomTouchedLines(content, domRange, sideFilter)
+          const chatSelection =
+            buildDiffChatSelection(model, touchedAll, selectedText, sideFilter) ??
+            (() => {
+              const fallback = resolveRowChatTarget(hunk, row, side, layout)
+              return buildDiffChatSelection(model, fallback.touched, selectedText || fallback.selectedText, fallback.sideFilter)
+            })()
+          if (chatSelection) {
+            items.push({
+              label: 'Add to chat',
+              icon: <MessageSquarePlus />,
+              onSelect: () => onAddToChat(chatSelection),
+            })
+          }
+        }
         useUi.getState().openMenu({ items, x: event.clientX, y: event.clientY })
         return
       }
@@ -1296,10 +1316,11 @@ export function DiffView({
       const items = hunkActions
         ? buildActionMenuItems(hunkActions, target.lineSelections, target.lineCount, target.hunkSource)
         : []
-      const fallbackCopy =
-        domRange && content && domRange.intersectsNode(content)
-          ? extractDomSelectedText(content, domRange, layout === 'split' ? selectSideRef.current : null)
-          : target.copyText
+      const hasDomSelection = Boolean(domRange && content && domRange.intersectsNode(content))
+      const domSideFilter = layout === 'split' ? selectSideRef.current : null
+      const fallbackCopy = hasDomSelection && domRange && content
+        ? extractDomSelectedText(content, domRange, domSideFilter)
+        : target.copyText
       if (items.length > 0) items.push({ type: 'separator' })
       items.push({
         label: 'Copy',
@@ -1308,6 +1329,26 @@ export function DiffView({
         disabled: fallbackCopy.length === 0,
         onSelect: () => void copyText(fallbackCopy, target.lineCount > 1 ? `${target.lineCount} lines` : 'Line'),
       })
+      if (onAddToChat) {
+        let chatSelection = null
+        if (target.kind === 'selection') {
+          chatSelection = buildDiffChatSelection(model, latestGutter.current, target.copyText, null)
+        } else if (!clickedCode && hasDomSelection && domRange && content) {
+          const touchedAll = extractDomTouchedLines(content, domRange, domSideFilter)
+          chatSelection = buildDiffChatSelection(model, touchedAll, fallbackCopy, domSideFilter)
+        }
+        if (!chatSelection) {
+          const rowTarget = resolveRowChatTarget(hunk, row, side, layout)
+          chatSelection = buildDiffChatSelection(model, rowTarget.touched, rowTarget.selectedText, rowTarget.sideFilter)
+        }
+        if (chatSelection) {
+          items.push({
+            label: 'Add to chat',
+            icon: <MessageSquarePlus />,
+            onSelect: () => onAddToChat(chatSelection),
+          })
+        }
+      }
 
       setContextTarget(hunkActions ? target.highlightLine : null)
       useUi.getState().openMenu({
@@ -1317,7 +1358,7 @@ export function DiffView({
         onClose: () => setContextTarget(null),
       })
     },
-    [hunkActions, model, layout],
+    [hunkActions, model, layout, onAddToChat],
   )
 
   useEffect(() => {

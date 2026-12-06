@@ -7,6 +7,7 @@ import { DiffView } from '@renderer/components/diff/DiffView'
 import type { DiffViewHandle, HunkActions } from '@renderer/components/diff/diffTypes'
 import { useApp } from '@renderer/state/appStore'
 import { applyPatch, discardPaths, stagePaths, unstagePaths } from '@renderer/state/actions'
+import { addDiffSelectionToChat } from '@renderer/state/actions/chatContext'
 import { fileMenu } from '@renderer/state/actions/fileMenus'
 import { useRepo, useRepoStore, type CenterView, type DiffTarget } from '@renderer/state/repoStore'
 import { openMenuAt } from '@renderer/state/uiStore'
@@ -361,6 +362,7 @@ export function DiffPage({ target, path, oldPath, title }: { target: DiffTarget;
         hunkActions={hunkActions}
         loadImage={(blob) => api.git.imageDataUrl(repoPath, blob)}
         onChangeCount={setChangeCount}
+        onAddToChat={(selection) => addDiffSelectionToChat(store, { file, target, selection })}
       />
     )
   }

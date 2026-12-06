@@ -1,5 +1,8 @@
 import type { MergeStages } from '@opengit/core'
 import type { AiConflictProposal, AiHunkProposal } from '@shared/types'
+import type { MergeChatSelection } from './mergeChatContext'
+
+export type { MergeChatSelection }
 
 export interface MergeToolProps {
   path: string
@@ -47,5 +50,7 @@ export interface MergeToolProps {
   /** Ask for such a proposal; absent where there is none to ask. */
   onSuggest?: () => void
   suggesting?: boolean
+  /** Attach highlighted lines and surrounding conflict context to Agent chat. */
+  onAddToChat?: (selection: MergeChatSelection) => void
   className?: string
 }

@@ -13,12 +13,16 @@ import {
   useState,
   type ChangeEvent,
   type KeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
   type Ref,
   type UIEvent,
 } from 'react'
 import type { ConflictBlock, ConflictChoice } from '@opengit/core'
-import { Check, Sparkles } from 'lucide-react'
+import { Check, Copy, MessageSquarePlus, Sparkles } from 'lucide-react'
+import { copyText } from '@renderer/state/actions/repository'
+import { useUi, type MenuItem } from '@renderer/state/uiStore'
 import { cx } from '@renderer/util/cx'
+import { platform } from '@renderer/util/platform'
 import { isBlockMarker } from './lineMarks'
 import type { Caret, ResolutionOrigin } from './mergeState'
 import { useOutputHighlight } from './outputHighlight'
@@ -74,6 +78,7 @@ interface OutputEditorProps {
   /** The (fractional) line at the top, each time the editor is scrolled other than by `setScrollLine`. */
   onScrollLine?: (line: number) => void
   onCursorChange?: (pos: CursorPosition) => void
+  onAddToChat?: (selection: { pane: 'output'; startLine: number; endLine: number; selectedText: string }) => void
 }
 
 const OVERSCAN = 12
@@ -176,6 +181,7 @@ export function OutputEditor({
   onHistory,
   onScrollLine,
   onCursorChange,
+  onAddToChat,
 }: OutputEditorProps) {
   const textarea = useRef<HTMLTextAreaElement>(null)
   const codeLayer = useRef<HTMLDivElement>(null)
@@ -354,6 +360,86 @@ export function OutputEditor({
     document.execCommand('insertText', false, indent)
   }
 
+  const onContextMenu = (event: ReactMouseEvent<HTMLTextAreaElement>) => {
+    event.preventDefault()
+    const el = event.currentTarget
+    const selStart = el.selectionStart ?? 0
+    const selEnd = el.selectionEnd ?? 0
+    const hasSelection = selEnd > selStart
+    let startLine: number
+    let endLine: number
+    let selectedText: string
+    if (hasSelection) {
+      selectedText = el.value.slice(selStart, selEnd)
+      startLine = lineAt(lines, selStart) + 1
+      endLine = lineAt(lines, Math.max(selStart, selEnd - 1)) + 1
+    } else {
+      const rect = el.getBoundingClientRect()
+      const clickedIdx = Math.max(0, Math.min(lines.length - 1, Math.floor((event.clientY - rect.top + el.scrollTop) / lineHeight)))
+      startLine = clickedIdx + 1
+      endLine = clickedIdx + 1
+      selectedText = lines[clickedIdx] ?? ''
+    }
+    const lineCount = endLine - startLine + 1
+    const items: MenuItem[] = [
+      {
+        label: 'Cut',
+        disabled: !hasSelection,
+        onSelect: () => {
+          void copyText(selectedText, lineCount > 1 ? `${lineCount} lines` : 'Selection')
+          const currentEl = textarea.current
+          const base = currentEl?.value ?? text
+          onChange(base.slice(0, selStart) + base.slice(selEnd), { start: selStart, end: selStart })
+          requestAnimationFrame(() => {
+            const target = textarea.current
+            if (!target) return
+            target.focus()
+            target.setSelectionRange(selStart, selStart)
+          })
+        },
+      },
+      {
+        label: 'Copy',
+        icon: <Copy />,
+        shortcut: platform() === 'darwin' ? '⌘C' : 'Ctrl+C',
+        disabled: selectedText.length === 0,
+        onSelect: () => void copyText(selectedText, lineCount > 1 ? `${lineCount} lines` : 'Line'),
+      },
+      {
+        label: 'Paste',
+        onSelect: () => {
+          void navigator.clipboard
+            .readText()
+            .then((pasted) => {
+              if (!pasted) return
+              const currentEl = textarea.current
+              const base = currentEl?.value ?? text
+              const caret = selStart + pasted.length
+              onChange(base.slice(0, selStart) + pasted + base.slice(selEnd), { start: caret, end: caret })
+              requestAnimationFrame(() => {
+                const target = textarea.current
+                if (!target) return
+                target.focus()
+                target.setSelectionRange(caret, caret)
+              })
+            })
+            .catch(() => undefined)
+        },
+      },
+    ]
+    if (onAddToChat) {
+      items.push(
+        { type: 'separator' },
+        {
+          label: 'Add to chat',
+          icon: <MessageSquarePlus />,
+          onSelect: () => onAddToChat({ pane: 'output', startLine, endLine, selectedText }),
+        },
+      )
+    }
+    useUi.getState().openMenu({ items, x: event.clientX, y: event.clientY })
+  }
+
   const rows = []
   const last = Math.min(range.last, lines.length)
   for (let i = range.first; i < last; i++) {
@@ -401,6 +487,7 @@ export function OutputEditor({
         onKeyUp={syncCursor}
         onScroll={onScroll}
         onKeyDown={onKeyDown}
+        onContextMenu={onContextMenu}
       />
       <div ref={barsLayer} className="og-merge-editor__bars" onScroll={onLayerScroll}>
         <div className="og-merge-editor__body" style={{ height }}>

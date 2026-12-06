@@ -1256,4 +1256,173 @@ describe('agent chat', () => {
       expect(serialized).toContain('Another joke')
     }
   })
+
+  test('adds highlighted diff lines with full context to chat from commit, unstaged, stash, and conflict views', async () => {
+    const model = await standInAgentModel({ streamText: async (emit) => emit('Reviewed.') })
+    cleanups.push(model.close)
+
+    let commitSha = ''
+    const fixture = await createFixture(async (f) => {
+      await f.write(
+        'app/csrf.py',
+        [
+          'from urllib.parse import urlparse',
+          '',
+          'def check():',
+          '    return False',
+          '',
+        ].join('\n'),
+      )
+      f.commit('Initial csrf module', '2026-11-01T09:00:00Z')
+
+      await f.write(
+        'app/csrf.py',
+        [
+          'from urllib.parse import urlparse',
+          '',
+          'def _origin_is_trusted(origin: str) -> bool:',
+          '    expected = "https://example.com"',
+          '    return origin == expected',
+          '',
+          'def check():',
+          '    return True',
+          '',
+        ].join('\n'),
+      )
+      commitSha = f.commit('Add origin trust check', '2026-11-01T10:00:00Z')
+
+      // Create a stash with a separate change.
+      await f.write('app/csrf.py', 'from urllib.parse import urlparse\n# stashed change\n')
+      f.git(['stash', 'push', '-m', 'WIP csrf stash'])
+
+      // Create a branch conflict for MergeToolView.
+      f.git(['checkout', '-b', 'topic/conflict'])
+      await f.write('conflict.txt', 'from topic branch\n')
+      f.git(['add', 'conflict.txt'])
+      f.commit('Topic conflict change', '2026-11-01T11:00:00Z')
+
+      f.git(['checkout', 'main'])
+      await f.write('conflict.txt', 'from main branch\n')
+      f.git(['add', 'conflict.txt'])
+      f.commit('Main conflict change', '2026-11-01T12:00:00Z')
+
+      // Leave an unstaged change in app/csrf.py before opening.
+      await f.write(
+        'app/csrf.py',
+        [
+          'from urllib.parse import urlparse',
+          '',
+          'def _origin_is_trusted(origin: str) -> bool:',
+          '    expected = "https://example.com"',
+          '    return origin == expected',
+          '',
+          'def check():',
+          '    return False # unstaged edit',
+          '',
+        ].join('\n'),
+      )
+    })
+
+    app = await launchApp({ openPath: fixture.dir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await configureAi(page, model.url, 'stand-in', 'openai', 'stand-in-key')
+
+    // 1. Commit diff: click commit row, open app/csrf.py diff, highlight lines, right-click -> Add to chat.
+    await page.getByTestId('graph-row').filter({ hasText: 'Add origin trust check' }).click()
+    await page.getByTestId('commit-details').waitFor()
+    await page.getByTestId('commit-details').locator('[data-file="app/csrf.py"]').click()
+    await page.getByTestId('close-commit').click()
+    const diff = page.getByTestId('diff-view')
+    await diff.waitFor()
+
+    const lineStart = diff.locator('.og-diff__code', { hasText: 'def _origin_is_trusted' })
+    const lineEnd = diff.locator('.og-diff__code', { hasText: 'return origin == expected' })
+    const startBox = await lineStart.boundingBox()
+    const endBox = await lineEnd.boundingBox()
+    if (!startBox || !endBox) throw new Error('expected commit diff lines')
+    await page.mouse.move(startBox.x + 12, startBox.y + startBox.height / 2)
+    await page.mouse.down()
+    await page.mouse.move(endBox.x + 160, endBox.y + endBox.height / 2, { steps: 6 })
+    await page.mouse.up()
+    await page.mouse.click(endBox.x + 80, endBox.y + endBox.height / 2, { button: 'right' })
+    await page.getByRole('menuitem', { name: 'Add to chat', exact: true }).click()
+
+    await page.getByTestId('chat-panel').waitFor()
+    const contextSection = page.getByTestId('chat-context')
+    const commitChip = contextSection.locator('[data-context-kind="diff"]').first()
+    await commitChip.waitFor()
+    expect(await commitChip.textContent()).toContain(`csrf.py:3-5 @${commitSha.slice(0, 7)}`)
+
+    // Send prompt and verify full commit diff context arrives at the model.
+    await page.getByTestId('chat-input').fill('Review this highlighted diff')
+    await page.getByTestId('chat-input').press('Enter')
+    await expect.poll(() => model.requests.length).toBe(1)
+    await page.getByTestId('chat-stop').waitFor({ state: 'detached' })
+    const commitPayload = JSON.stringify(model.requests[0])
+    expect(commitPayload).toContain('<git-context kind=\\"diff\\"')
+    expect(commitPayload).toContain('path=\\"app/csrf.py\\"')
+    expect(commitPayload).toContain(`Commit: ${commitSha}`)
+    expect(commitPayload).toContain('Branch: main')
+    expect(commitPayload).toContain('Workspace:')
+    expect(commitPayload).toContain('return origin == expected')
+    expect(commitPayload).toContain('Surrounding file code')
+
+    // Close diff view back to graph.
+    await page.getByTestId('close-view').click()
+
+    // 2. Unstaged diff: click WIP -> unstaged app/csrf.py -> right-click line -> Add to chat.
+    await page.getByTestId('graph-wip').click()
+    await page.locator('[data-testid="unstaged-files"] [data-file="app/csrf.py"]').click()
+    await page.getByRole('button', { name: 'Close changes' }).click()
+    await diff.waitFor()
+    await diff.locator('.og-diff__code[data-line-type="insert"]', { hasText: 'unstaged edit' }).click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Add to chat', exact: true }).click()
+    await expect.poll(() => contextSection.locator('[data-context-kind="diff"]').filter({ hasText: '(unstaged)' }).count()).toBe(1)
+    await page.getByTestId('close-view').click()
+
+    // 3. Stash diff: click stash@{0} -> right-click line -> Add to chat.
+    await page.locator('[data-stash="0"]').click()
+    await diff.waitFor()
+    await diff.locator('.og-diff__code', { hasText: 'stashed change' }).click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Add to chat', exact: true }).click()
+    await expect.poll(() => contextSection.locator('[data-context-kind="diff"]').filter({ hasText: '(stash@{0})' }).count()).toBe(1)
+    await page.getByTestId('close-view').click()
+
+    // Discard unstaged edit so merge can proceed cleanly.
+    fixture.git(['checkout', '--', 'app/csrf.py'])
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+    await expect.poll(() => page.getByTestId('unstaged-files').count()).toBe(0)
+
+    // 4. Merge conflict in MergeToolView: merge topic/conflict -> open conflict -> right-click in Theirs pane -> Add to chat.
+    await page.locator('[data-branch="topic/conflict"]').click({ button: 'right' })
+    await page.getByRole('menuitem', { name: /Merge topic\/conflict into main/ }).click()
+    await page.getByRole('dialog').getByRole('button', { name: 'Merge', exact: true }).click()
+    await page.getByTestId('operation-banner').waitFor()
+    if ((await page.getByTestId('commit-panel').count()) === 0) await page.getByTestId('graph-wip').click()
+    const conflicted = page.locator('[data-testid="conflicted-files"] [data-file="conflict.txt"]')
+    await conflicted.waitFor()
+    await conflicted.click()
+    await page.getByRole('button', { name: 'Close changes' }).click()
+    await page.getByTestId('merge-tool').waitFor()
+
+    await page.locator('[data-testid="merge-theirs-pane"] [data-line="0"]').click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Add to chat', exact: true }).click()
+    await expect.poll(() => contextSection.locator('[data-context-kind="diff"]').filter({ hasText: '(merge theirs)' }).count()).toBe(1)
+
+    await page.locator('[data-testid="merge-output"]').click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Add to chat', exact: true }).click()
+    await expect.poll(() => contextSection.locator('[data-context-kind="diff"]').filter({ hasText: '(merge output)' }).count()).toBe(1)
+
+    const beforeConflictReq = model.requests.length
+    await page.getByTestId('chat-input').fill('Help resolve this conflict')
+    await page.getByTestId('chat-input').press('Enter')
+    await expect.poll(() => model.requests.length).toBe(beforeConflictReq + 1)
+    await page.getByTestId('chat-stop').waitFor({ state: 'detached' })
+    const conflictPayload = JSON.stringify(model.requests[beforeConflictReq])
+    expect(conflictPayload).toContain('path=\\"conflict.txt\\"')
+    expect(conflictPayload).toContain('merge conflict (theirs pane')
+    expect(conflictPayload).toContain('from topic branch')
+    expect(conflictPayload).toContain('Conflict comparison:')
+  })
 })

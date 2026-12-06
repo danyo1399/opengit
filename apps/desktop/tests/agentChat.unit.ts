@@ -339,6 +339,90 @@ describe('tool calls of agent chat', () => {
     const transcript = fold([{ type: 'user', text: 'review these', attachments }])
     expect(transcript.items).toEqual([{ kind: 'user', text: 'review these', attachments }])
   })
+
+  it('keys, labels, and details diff context items across commit, working tree, stash, range, and conflicts', () => {
+    const commitDiff: AgentGitContext = {
+      kind: 'diff',
+      path: 'app/csrf.py',
+      source: { kind: 'commit', sha: '0812e17deadbeef', summary: 'Validate origin' },
+      side: 'new',
+      newStartLine: 124,
+      newEndLine: 138,
+      selectedText: 'def _origin_is_trusted(request: Request) -> bool:',
+      branch: 'feat/csrf',
+      workspace: { name: 'opengit', path: '/repo' },
+    }
+    const commitDiffCopy: AgentGitContext = { ...commitDiff }
+    const commitDiffOtherLines: AgentGitContext = { ...commitDiff, newStartLine: 140, newEndLine: 142, selectedText: 'return True' }
+
+    expect(isGitContextAttachment(commitDiff)).toBe(true)
+    expect(gitContextKey(commitDiff)).toBe(gitContextKey(commitDiffCopy))
+    expect(gitContextKey(commitDiff)).not.toBe(gitContextKey(commitDiffOtherLines))
+    expect(gitContextLabel(commitDiff)).toBe('csrf.py:124-138 @0812e17')
+    expect(gitContextDetail(commitDiff)).toContain('Diff snippet: app/csrf.py (L124-138)')
+    expect(gitContextDetail(commitDiff)).toContain('Commit 0812e17deadbeef (Validate origin)')
+    expect(gitContextDetail(commitDiff)).toContain('Branch: feat/csrf')
+    expect(gitContextDetail(commitDiff)).toContain('Workspace: opengit (/repo)')
+
+    const stagedDiff: AgentGitContext = {
+      kind: 'diff',
+      path: 'src/index.ts',
+      source: { kind: 'staged' },
+      side: 'new',
+      newStartLine: 10,
+      newEndLine: 10,
+      selectedText: 'const x = 1',
+    }
+    const unstagedDiff: AgentGitContext = { ...stagedDiff, source: { kind: 'unstaged' } }
+    const worktreeDiff: AgentGitContext = { ...stagedDiff, source: { kind: 'worktree' } }
+    const worktreeNoLines: AgentGitContext = { kind: 'diff', path: 'src/index.ts', source: { kind: 'worktree' }, selectedText: 'const x = 1' }
+    const rangeDiff: AgentGitContext = {
+      kind: 'diff',
+      path: 'src/index.ts',
+      source: { kind: 'range', from: '1111111aaaa', to: '2222222bbbb', title: 'main..feat' },
+      oldStartLine: 5,
+      oldEndLine: 7,
+      selectedText: 'old',
+    }
+    const againstWtDiff: AgentGitContext = {
+      kind: 'diff',
+      path: 'src/index.ts',
+      source: { kind: 'againstWorktree', sha: '3333333cccc' },
+      newStartLine: 12,
+      newEndLine: 14,
+      selectedText: 'new',
+    }
+    const stashDiff: AgentGitContext = {
+      kind: 'diff',
+      path: 'src/index.ts',
+      source: { kind: 'stash', index: 0, message: 'WIP' },
+      newStartLine: 20,
+      newEndLine: 25,
+      selectedText: 'stashed',
+    }
+    const rebaseConflict: AgentGitContext = {
+      kind: 'diff',
+      path: 'src/conflict.ts',
+      originalPath: 'src/old-conflict.ts',
+      source: { kind: 'conflict', operation: 'rebase', pane: 'theirs', oursLabel: 'main', theirsLabel: 'feat' },
+      side: 'theirs',
+      newStartLine: 40,
+      newEndLine: 45,
+      selectedText: 'theirs code',
+    }
+
+    expect(gitContextLabel(stagedDiff)).toBe('index.ts:10 (staged)')
+    expect(gitContextLabel(unstagedDiff)).toBe('index.ts:10 (unstaged)')
+    expect(gitContextLabel(worktreeDiff)).toBe('index.ts:10')
+    expect(gitContextLabel(worktreeNoLines)).toBe('index.ts (working tree)')
+    expect(gitContextLabel(rangeDiff)).toBe('index.ts:5-7 (main..feat)')
+    expect(gitContextLabel(againstWtDiff)).toBe('index.ts:12-14 (@3333333..wt)')
+    expect(gitContextLabel(stashDiff)).toBe('index.ts:20-25 (stash@{0})')
+    expect(gitContextLabel(rebaseConflict)).toBe('conflict.ts:40-45 (rebase theirs)')
+    expect(gitContextDetail(rangeDiff)).toContain('(L5-7 (old))')
+    expect(gitContextDetail(rebaseConflict)).toContain('Renamed from: src/old-conflict.ts')
+    expect(gitContextDetail(rebaseConflict)).toContain('rebase conflict (theirs pane; ours: main, theirs: feat)')
+  })
 })
 
 describe('AI settings normalization and migration', () => {

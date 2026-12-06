@@ -24,7 +24,8 @@ import {
   parseLineTarget,
 } from '../src/renderer/src/components/merge/outputSearch'
 import { locateResolvedRegions } from '../src/renderer/src/components/merge/resolvedRegions'
-import { locateBaseSections } from '../src/renderer/src/components/merge/sideRanges'
+import { locateBaseSections, locateSections } from '../src/renderer/src/components/merge/sideRanges'
+import { buildMergeChatSelection, findRelevantConflictBlock } from '../src/renderer/src/components/merge/mergeChatContext'
 
 describe('sameStages', () => {
   const baseStage: MergeStages = {
@@ -389,5 +390,77 @@ describe('mergeReducer checkbox picking and structured AI hunks', () => {
     expect(sameStages(img, { ...img, stageShas: { base: '111', ours: '222', theirs: '333' } })).toBe(true)
     expect(sameStages(img, { ...img, isImage: false })).toBe(false)
     expect(sameStages(img, { ...img, stageShas: { base: '111', ours: '999', theirs: '333' } })).toBe(false)
+  })
+})
+
+describe('mergeChatContext', () => {
+  it('extracts surrounding pane lines and matching conflict block for ours, theirs, base, and output', () => {
+    const resultLines = [
+      'const header = 1',
+      '<<<<<<< HEAD',
+      'const value = "ours"',
+      '||||||| base',
+      'const value = "base"',
+      '=======',
+      'const value = "theirs"',
+      '>>>>>>> feat/branch',
+      'const footer = 2',
+    ]
+    const parsed = parseConflicts(resultLines.join('\n'))
+    const oursLines = ['const header = 1', 'const value = "ours"', 'const footer = 2']
+    const theirsLines = ['const header = 1', 'const value = "theirs"', 'const footer = 2']
+    const baseLines = ['const header = 1', 'const value = "base"', 'const footer = 2']
+    const oursRanges = locateSections(oursLines, resultLines, parsed.conflicts, (b) => b.ours)
+    const theirsRanges = locateSections(theirsLines, resultLines, parsed.conflicts, (b) => b.theirs)
+    const baseRanges = locateBaseSections(baseLines, resultLines, parsed.conflicts)
+
+    const theirsConflict = findRelevantConflictBlock({
+      pane: 'theirs',
+      startLine: 2,
+      endLine: 2,
+      blocks: parsed.conflicts,
+      oursRanges,
+      theirsRanges,
+      baseRanges,
+    })
+    expect(theirsConflict).toBeDefined()
+
+    const theirsSelection = buildMergeChatSelection({
+      pane: 'theirs',
+      label: 'feat/branch',
+      lines: theirsLines,
+      startLine: 2,
+      endLine: 2,
+      selectedText: 'value = "theirs"',
+      conflictBlock: theirsConflict,
+      labels: { ours: 'main', theirs: 'feat/branch' },
+    })
+    expect(theirsSelection.pane).toBe('theirs')
+    expect(theirsSelection.selectedText).toBe('value = "theirs"')
+    expect(theirsSelection.surroundingDiff).toContain('theirs (feat/branch) lines 1-3:')
+    expect(theirsSelection.surroundingDiff).toContain('> 2 | const value = "theirs"')
+    expect(theirsSelection.surroundingDiff).toContain('Conflict comparison:')
+    expect(theirsSelection.surroundingDiff).toContain('Ours (main):\nconst value = "ours"')
+    expect(theirsSelection.surroundingDiff).toContain('Base:\nconst value = "base"')
+    expect(theirsSelection.surroundingDiff).toContain('Theirs (feat/branch):\nconst value = "theirs"')
+
+    const outputConflict = findRelevantConflictBlock({
+      pane: 'output',
+      startLine: 3,
+      endLine: 7,
+      blocks: parsed.conflicts,
+    })
+    expect(outputConflict).toBe(parsed.conflicts[0])
+
+    const baseSelection = buildMergeChatSelection({
+      pane: 'base',
+      label: 'common ancestor',
+      lines: baseLines,
+      startLine: 1,
+      endLine: 3,
+      selectedText: '',
+    })
+    expect(baseSelection.selectedText).toBe(baseLines.join('\n'))
+    expect(baseSelection.surroundingDiff).toContain('base (common ancestor) lines 1-3:')
   })
 })

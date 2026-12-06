@@ -15,6 +15,7 @@ import { AiResolutionReview } from './AiResolutionReview'
 import { BinaryMerge } from './BinaryMerge'
 import { SidePane, type CodePaneHandle } from './CodePane'
 import { TreeConflictMerge } from './TreeConflictMerge'
+import { buildMergeChatSelection, findRelevantConflictBlock, type MergePane } from './mergeChatContext'
 import { initialState, mergeReducer, type PickedLine, type ResolutionOrigin } from './mergeState'
 import type { MergeToolProps } from './mergeTypes'
 import { useHighlight } from './outputHighlight'
@@ -72,6 +73,7 @@ export function MergeTool({
   askingHunk = null,
   onSuggest,
   suggesting = false,
+  onAddToChat,
   className,
 }: MergeToolProps) {
   const source = useMemo(() => toEditor(stages.result), [stages.result])
@@ -533,6 +535,50 @@ export function MergeTool({
     return () => window.removeEventListener('keydown', onWindowKeyDown, true)
   }, [showEditor, canSave, total, currentBlock, findOpen, gotoOpen, matches.length, openFind, closeFind, openGoto, closeGoto, stepMatch])
 
+  const handlePaneAddToChat = useCallback(
+    (selection: { pane: MergePane; startLine: number; endLine: number; selectedText: string }) => {
+      if (!onAddToChat) return
+      const paneLines =
+        selection.pane === 'ours'
+          ? (oursLines ?? NO_LINES)
+          : selection.pane === 'theirs'
+            ? (theirsLines ?? NO_LINES)
+            : selection.pane === 'base'
+              ? (baseLines ?? NO_LINES)
+              : lines
+      const paneLabel =
+        selection.pane === 'ours'
+          ? labels.ours
+          : selection.pane === 'theirs'
+            ? labels.theirs
+            : selection.pane === 'base'
+              ? 'common ancestor'
+              : 'output'
+      const conflictBlock = findRelevantConflictBlock({
+        pane: selection.pane,
+        startLine: selection.startLine,
+        endLine: selection.endLine,
+        blocks: state.blocks,
+        oursRanges,
+        theirsRanges,
+        baseRanges: baseOriginalRanges,
+      })
+      onAddToChat(
+        buildMergeChatSelection({
+          pane: selection.pane,
+          label: paneLabel,
+          lines: paneLines,
+          startLine: selection.startLine,
+          endLine: selection.endLine,
+          selectedText: selection.selectedText,
+          conflictBlock,
+          labels,
+        }),
+      )
+    },
+    [onAddToChat, oursLines, theirsLines, baseLines, lines, labels, state.blocks, oursRanges, theirsRanges, baseOriginalRanges],
+  )
+
   return (
     <div ref={mergeRootRef} className={cx('og-merge', className)} data-testid="merge-tool" onKeyDown={onKeyDown}>
       <header className="og-merge__header">
@@ -716,6 +762,7 @@ export function MergeTool({
           onTakeSide={onTakeSide}
           onDeleteFile={onDeleteFile}
           onEditManually={() => setForceEditor(true)}
+          onAddToChat={onAddToChat}
         />
       ) : (
         <div className={cx('og-merge__panes', showBase && hasBaseStage && 'og-merge__panes--with-base')}>
@@ -733,6 +780,7 @@ export function MergeTool({
             onScrollLine={(line) => syncFrom('ours', line)}
             onScrollLeft={(left) => syncHorizontal('ours', left)}
             getWordSpans={wordDiffEnabled ? sideWordDiffs.ours : undefined}
+            onAddToChat={onAddToChat ? handlePaneAddToChat : undefined}
           />
           {showBase && hasBaseStage && (
             <SidePane
@@ -744,6 +792,7 @@ export function MergeTool({
               active={baseActive}
               onPick={null}
               onScrollLine={(line) => syncFrom('base', line)}
+              onAddToChat={onAddToChat ? handlePaneAddToChat : undefined}
               headerAction={
                 useBaseForCurrent && (
                   <Button size="sm" data-testid="merge-use-base" onClick={useBaseForCurrent}>
@@ -767,6 +816,7 @@ export function MergeTool({
             onScrollLine={(line) => syncFrom('theirs', line)}
             onScrollLeft={(left) => syncHorizontal('theirs', left)}
             getWordSpans={wordDiffEnabled ? sideWordDiffs.theirs : undefined}
+            onAddToChat={onAddToChat ? handlePaneAddToChat : undefined}
           />
           <section className="og-merge-pane og-merge-pane--output">
             <div className="og-merge-pane__header">
@@ -945,6 +995,7 @@ export function MergeTool({
               onHistory={onHistory}
               onScrollLine={(line) => syncFrom('output', line)}
               onCursorChange={setCursor}
+              onAddToChat={onAddToChat ? handlePaneAddToChat : undefined}
             />
           </section>
         </div>

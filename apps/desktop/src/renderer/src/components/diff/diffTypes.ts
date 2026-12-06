@@ -1,5 +1,8 @@
 import type { Ref } from 'react'
 import type { FileDiff, LineSelection } from '@opengit/core'
+import type { DiffChatSelection } from './diffActions'
+
+export type { DiffChatSelection }
 
 export type DiffLayout = 'split' | 'inline'
 
@@ -43,5 +46,7 @@ export interface DiffViewProps {
   loadImage?: (blob: string) => Promise<string | null>
   /** Reports how many navigable change blocks the current diff has. */
   onChangeCount?: (count: number) => void
+  /** Attach the highlighted diff lines and surrounding context to Agent chat. */
+  onAddToChat?: (selection: DiffChatSelection) => void
   className?: string
 }
