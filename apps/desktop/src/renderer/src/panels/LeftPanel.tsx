@@ -67,9 +67,11 @@ import {
 } from '@renderer/util/branchTree'
 import {
   computeSectionHeights,
+  loadExpandedRemotes,
   loadSectionHeights,
   loadSectionOpen,
   MIN_OPEN_BODY_HEIGHT,
+  saveExpandedRemotes,
   saveSectionHeights,
   saveSectionOpen,
   type SidebarSectionInput,
@@ -685,6 +687,12 @@ interface SectionDescriptor {
 export function LeftPanel({ onCollapse }: { onCollapse?: () => void } = {}) {
   const store = useRepoStore()
   const repoPath = useRepo((state) => state.path)
+  const info = useRepo((state) => state.info)
+  const repoKey = pathKey(info?.commonDir ?? repoPath)
+  const legacyPaths = useMemo(
+    () => (info?.commonDir ? [repoPath, info.mainWorktreePath] : [repoPath]),
+    [info?.commonDir, info?.mainWorktreePath, repoPath],
+  )
   const branches = useRepo((state) => state.branches)
   const remotes = useRepo((state) => state.remotes)
   const stashes = useRepo((state) => state.stashes)
@@ -693,14 +701,14 @@ export function LeftPanel({ onCollapse }: { onCollapse?: () => void } = {}) {
   const worktrees = useRepo((state) => state.worktrees)
   const filter = useRepo((state) => state.leftFilter)
   const colorOf = useBranchColors()
-  const [expandedRemotes, setExpandedRemotes] = useState<Record<string, boolean>>({})
+  const [expandedRemotes, setExpandedRemotes] = useState<Record<string, boolean>>(() => loadExpandedRemotes(repoKey))
   // The Gitflow section's actions, shown while asked for.
   const [gitflowActions, setGitflowActions] = useState(false)
   const gitflow = useRepo((state) => state.gitflow)
 
-  const [folderState, setFolderState] = useState<Record<string, boolean>>(() => loadBranchFolders(repoPath))
-  const [sectionOpen, setSectionOpen] = useState<Record<string, boolean>>(() => loadSectionOpen(repoPath))
-  const [sectionHeights, setSectionHeights] = useState<Record<string, number>>(() => loadSectionHeights(repoPath))
+  const [folderState, setFolderState] = useState<Record<string, boolean>>(() => loadBranchFolders(repoKey, legacyPaths))
+  const [sectionOpen, setSectionOpen] = useState<Record<string, boolean>>(() => loadSectionOpen(repoKey, legacyPaths))
+  const [sectionHeights, setSectionHeights] = useState<Record<string, number>>(() => loadSectionHeights(repoKey, legacyPaths))
   const [maximized, setMaximized] = useState<{ id: string; restore: Record<string, boolean> } | null>(null)
   const [draggingSplitter, setDraggingSplitter] = useState<string | null>(null)
   const [refreshCounts, setRefreshCounts] = useState<Record<string, number>>({})
@@ -710,21 +718,22 @@ export function LeftPanel({ onCollapse }: { onCollapse?: () => void } = {}) {
       if (maximized !== null && maximized.id !== id) setMaximized(null)
       setSectionOpen((current) => {
         const next = { ...current, [id]: true }
-        saveSectionOpen(repoPath, next)
+        saveSectionOpen(repoKey, next)
         return next
       })
     }
   }
 
-  const mountedRepo = useRef(repoPath)
+  const mountedRepo = useRef(repoKey)
   useEffect(() => {
-    if (mountedRepo.current === repoPath) return
-    mountedRepo.current = repoPath
-    setFolderState(loadBranchFolders(repoPath))
-    setSectionOpen(loadSectionOpen(repoPath))
-    setSectionHeights(loadSectionHeights(repoPath))
+    if (mountedRepo.current === repoKey) return
+    mountedRepo.current = repoKey
+    setExpandedRemotes(loadExpandedRemotes(repoKey))
+    setFolderState(loadBranchFolders(repoKey, legacyPaths))
+    setSectionOpen(loadSectionOpen(repoKey, legacyPaths))
+    setSectionHeights(loadSectionHeights(repoKey, legacyPaths))
     setMaximized(null)
-  }, [repoPath])
+  }, [repoKey, legacyPaths])
 
   // The left panel shows the refs, or the checkouts with their agents. The choice is kept across tabs and restarts.
   const agentSessions = useAgentSessions()
@@ -762,11 +771,11 @@ export function LeftPanel({ onCollapse }: { onCollapse?: () => void } = {}) {
     (updater: (current: Record<string, boolean>) => Record<string, boolean>) => {
       setFolderState((current) => {
         const next = updater(current)
-        saveBranchFolders(repoPath, next)
+        saveBranchFolders(repoKey, next)
         return next
       })
     },
-    [repoPath],
+    [repoKey],
   )
 
   const toggleFolder = useCallback(
@@ -985,7 +994,13 @@ export function LeftPanel({ onCollapse }: { onCollapse?: () => void } = {}) {
               key={remote.name}
               remote={remote}
               expanded={expandedRemotes[remote.name] ?? remote.isDefault}
-              onToggle={() => setExpandedRemotes((state) => ({ ...state, [remote.name]: !(state[remote.name] ?? remote.isDefault) }))}
+              onToggle={() =>
+                setExpandedRemotes((current) => {
+                  const next = { ...current, [remote.name]: !(current[remote.name] ?? remote.isDefault) }
+                  saveExpandedRemotes(repoKey, next)
+                  return next
+                })
+              }
               folderState={folderState}
               onToggleFolder={toggleFolder}
               onSetRemoteFolders={(remoteName, paths, open) => setScopeFolders('remote', paths, open, remoteName)}
@@ -1256,11 +1271,11 @@ export function LeftPanel({ onCollapse }: { onCollapse?: () => void } = {}) {
   const isSectionOpen = (descriptor: SectionDescriptor): boolean => sectionOpen[descriptor.id] ?? !descriptor.defaultCollapsed
 
   const toggleSection = (descriptor: SectionDescriptor) => {
-    const currentlyOpen = isSectionOpen(descriptor)
     if (maximized !== null && maximized.id !== descriptor.id) setMaximized(null)
     setSectionOpen((current) => {
+      const currentlyOpen = current[descriptor.id] ?? !descriptor.defaultCollapsed
       const next = { ...current, [descriptor.id]: !currentlyOpen }
-      saveSectionOpen(repoPath, next)
+      saveSectionOpen(repoKey, next)
       return next
     })
   }
@@ -1269,7 +1284,7 @@ export function LeftPanel({ onCollapse }: { onCollapse?: () => void } = {}) {
     if (maximized?.id === id) {
       const restored = maximized.restore
       setSectionOpen(restored)
-      saveSectionOpen(repoPath, restored)
+      saveSectionOpen(repoKey, restored)
       setMaximized(null)
       return
     }
@@ -1277,7 +1292,7 @@ export function LeftPanel({ onCollapse }: { onCollapse?: () => void } = {}) {
     const next: Record<string, boolean> = {}
     for (const descriptor of descriptors) next[descriptor.id] = descriptor.id === id
     setSectionOpen(next)
-    saveSectionOpen(repoPath, next)
+    saveSectionOpen(repoKey, next)
     setMaximized({ id, restore })
   }
 
@@ -1332,7 +1347,7 @@ export function LeftPanel({ onCollapse }: { onCollapse?: () => void } = {}) {
       window.removeEventListener('mouseup', onUp)
       document.body.classList.remove('og-resizing-row')
       setDraggingSplitter(null)
-      saveSectionHeights(repoPath, latest)
+      saveSectionHeights(repoKey, latest)
     }
 
     window.addEventListener('mousemove', onMove)
@@ -1341,7 +1356,7 @@ export function LeftPanel({ onCollapse }: { onCollapse?: () => void } = {}) {
 
   const resetSectionHeights = () => {
     setSectionHeights({})
-    saveSectionHeights(repoPath, {})
+    saveSectionHeights(repoKey, {})
   }
 
   return (

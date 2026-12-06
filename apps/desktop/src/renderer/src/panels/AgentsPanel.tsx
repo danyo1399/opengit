@@ -32,6 +32,11 @@ import {
   withPinnedWorktree,
 } from '@renderer/state/pinnedWorktrees'
 import { pathKey, samePath } from '@renderer/util/paths'
+import {
+  loadAgentsGroupCollapsed,
+  saveAgentsGroupCollapsed,
+  type AgentsGroupCollapsed,
+} from '@renderer/util/sidebarLayout'
 import { agentStatusText } from '@shared/agentStatus'
 import { cx } from '@renderer/util/cx'
 import { Button, IconButton } from '@renderer/ui/Button'
@@ -547,8 +552,14 @@ export function AgentsPanel() {
     saveShowIgnoredArtifacts(next)
     chooseShowIgnoredArtifacts(next)
   }
-  const [attentionCollapsed, setAttentionCollapsed] = useState(false)
-  const [settledCollapsed, setSettledCollapsed] = useState(false)
+  const [collapsedGroups, setCollapsedGroups] = useState<AgentsGroupCollapsed>(() => loadAgentsGroupCollapsed(repoKey))
+  const toggleCollapsedGroup = (group: keyof AgentsGroupCollapsed) => {
+    setCollapsedGroups((current) => {
+      const next = { ...current, [group]: !current[group] }
+      saveAgentsGroupCollapsed(repoKey, next)
+      return next
+    })
+  }
   const [searching, setSearching] = useState(false)
   const [plugins, setPlugins] = useState(false)
   const [query, setQuery] = useState('')
@@ -581,6 +592,7 @@ export function AgentsPanel() {
   }, [])
   useEffect(() => {
     setPinnedWorktrees(loadPinnedWorktrees(repoKey))
+    setCollapsedGroups(loadAgentsGroupCollapsed(repoKey))
   }, [repoKey])
   useEffect(() => {
     if (!checkouts) return
@@ -895,33 +907,33 @@ export function AgentsPanel() {
             <button
               type="button"
               className="og-agents__group-header og-agents__group-header--attention"
-              aria-expanded={!attentionCollapsed}
+              aria-expanded={!collapsedGroups.attention}
               data-testid="agents-attention-group"
-              onClick={() => setAttentionCollapsed(!attentionCollapsed)}
+              onClick={() => toggleCollapsedGroup('attention')}
             >
-              {attentionCollapsed ? (
+              {collapsedGroups.attention ? (
                 <ChevronRight className="og-agents__group-chevron" aria-hidden />
               ) : (
                 <ChevronDown className="og-agents__group-chevron" aria-hidden />
               )}
               <span>Needs attention ({attentionUnpinned.length})</span>
             </button>
-            {!attentionCollapsed && attentionUnpinned.map(renderCard)}
+            {!collapsedGroups.attention && attentionUnpinned.map(renderCard)}
             <button
               type="button"
               className="og-agents__group-header og-agents__group-header--settled"
-              aria-expanded={!settledCollapsed}
+              aria-expanded={!collapsedGroups.settled}
               data-testid="agents-settled-group"
-              onClick={() => setSettledCollapsed(!settledCollapsed)}
+              onClick={() => toggleCollapsedGroup('settled')}
             >
-              {settledCollapsed ? (
+              {collapsedGroups.settled ? (
                 <ChevronRight className="og-agents__group-chevron" aria-hidden />
               ) : (
                 <ChevronDown className="og-agents__group-chevron" aria-hidden />
               )}
               <span>Settled ({settledUnpinned.length})</span>
             </button>
-            {!settledCollapsed && settledUnpinned.map(renderCard)}
+            {!collapsedGroups.settled && settledUnpinned.map(renderCard)}
           </>
         ) : (
           orderedUnpinned.map(renderCard)

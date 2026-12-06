@@ -1,4 +1,5 @@
 /** Sticky split-pane height allocator and persistence for the left panel sections. */
+import { pathKey } from '@renderer/util/paths'
 
 export const SECTION_HEADER_HEIGHT = 27
 export const MIN_OPEN_BODY_HEIGHT = 48
@@ -143,51 +144,147 @@ export function computeSectionHeights(sections: readonly SidebarSectionInput[], 
   return { heights, overflow: false }
 }
 
-const openKey = (repoPath: string): string => `opengit.left-sections:${repoPath}`
-const heightKey = (repoPath: string): string => `opengit.left-section-heights:${repoPath}`
+const OPEN_PREFIX = 'opengit.left-sections:'
+const HEIGHT_PREFIX = 'opengit.left-section-heights:'
+const REMOTES_PREFIX = 'opengit.left-remotes:'
+const AGENTS_GROUPS_PREFIX = 'opengit.agents-groups:'
 
-export function loadSectionOpen(repoPath: string): Record<string, boolean> {
+function keyFor(prefix: string, repoKey: string): string {
+  return `${prefix}${pathKey(repoKey)}`
+}
+
+function parseBooleanRecord(raw: unknown): Record<string, boolean> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  const out: Record<string, boolean> = {}
+  for (const [k, v] of Object.entries(raw)) {
+    if (typeof v === 'boolean') out[k] = v
+  }
+  return out
+}
+
+function parseHeightRecord(raw: unknown): Record<string, number> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  const out: Record<string, number> = {}
+  for (const [k, v] of Object.entries(raw)) {
+    if (typeof v === 'number' && Number.isFinite(v) && v >= MIN_OPEN_BODY_HEIGHT) out[k] = Math.round(v)
+  }
+  return out
+}
+
+function loadRecordWithMigration<T extends Record<string, unknown>>(
+  prefix: string,
+  repoKey: string,
+  parse: (raw: unknown) => T,
+  legacyPaths?: readonly (string | null | undefined)[],
+): T {
+  const empty = {} as T
   try {
-    const raw: unknown = JSON.parse(localStorage.getItem(openKey(repoPath)) ?? 'null')
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
-    const out: Record<string, boolean> = {}
-    for (const [k, v] of Object.entries(raw)) {
-      if (typeof v === 'boolean') out[k] = v
+    const canonicalKey = keyFor(prefix, repoKey)
+    const canonicalRaw = localStorage.getItem(canonicalKey)
+    if (canonicalRaw !== null) {
+      try {
+        return parse(JSON.parse(canonicalRaw))
+      } catch {
+        return empty
+      }
     }
-    return out
+
+    if (legacyPaths && legacyPaths.length > 0) {
+      const candidates: string[] = []
+      const seen = new Set<string>([canonicalKey])
+      for (const legacyPath of legacyPaths) {
+        if (!legacyPath) continue
+        for (const candidate of [`${prefix}${legacyPath}`, keyFor(prefix, legacyPath)]) {
+          if (seen.has(candidate)) continue
+          seen.add(candidate)
+          candidates.push(candidate)
+        }
+      }
+
+      let migrated: T | null = null
+      for (const candidateKey of candidates) {
+        const legacyRaw = localStorage.getItem(candidateKey)
+        if (legacyRaw === null) continue
+        localStorage.removeItem(candidateKey)
+        if (migrated !== null) continue
+        try {
+          const parsed = parse(JSON.parse(legacyRaw))
+          if (Object.keys(parsed).length > 0) migrated = parsed
+        } catch {
+          // Ignore malformed legacy payload, still remove the stale key.
+        }
+      }
+      if (migrated !== null) {
+        localStorage.setItem(canonicalKey, JSON.stringify(migrated))
+        return migrated
+      }
+    }
+
+    return empty
   } catch {
-    return {}
+    return empty
   }
 }
 
-export function saveSectionOpen(repoPath: string, state: Record<string, boolean>): void {
+function saveRecord(prefix: string, repoKey: string, state: Record<string, unknown>): void {
   try {
-    if (Object.keys(state).length === 0) localStorage.removeItem(openKey(repoPath))
-    else localStorage.setItem(openKey(repoPath), JSON.stringify(state))
+    const storageKey = keyFor(prefix, repoKey)
+    if (Object.keys(state).length === 0) localStorage.removeItem(storageKey)
+    else localStorage.setItem(storageKey, JSON.stringify(state))
   } catch {
     // Storage that is full or refused costs section state persistence, nothing else.
   }
 }
 
-export function loadSectionHeights(repoPath: string): Record<string, number> {
+export function loadSectionOpen(repoKey: string, legacyPaths?: readonly (string | null | undefined)[]): Record<string, boolean> {
+  return loadRecordWithMigration(OPEN_PREFIX, repoKey, parseBooleanRecord, legacyPaths)
+}
+
+export function saveSectionOpen(repoKey: string, state: Record<string, boolean>): void {
+  saveRecord(OPEN_PREFIX, repoKey, state)
+}
+
+export function loadSectionHeights(repoKey: string, legacyPaths?: readonly (string | null | undefined)[]): Record<string, number> {
+  return loadRecordWithMigration(HEIGHT_PREFIX, repoKey, parseHeightRecord, legacyPaths)
+}
+
+export function saveSectionHeights(repoKey: string, heights: Record<string, number>): void {
+  saveRecord(HEIGHT_PREFIX, repoKey, heights)
+}
+
+export function loadExpandedRemotes(repoKey: string): Record<string, boolean> {
+  return loadRecordWithMigration(REMOTES_PREFIX, repoKey, parseBooleanRecord)
+}
+
+export function saveExpandedRemotes(repoKey: string, state: Record<string, boolean>): void {
+  saveRecord(REMOTES_PREFIX, repoKey, state)
+}
+
+export interface AgentsGroupCollapsed {
+  attention: boolean
+  settled: boolean
+}
+
+export function loadAgentsGroupCollapsed(repoKey: string): AgentsGroupCollapsed {
   try {
-    const raw: unknown = JSON.parse(localStorage.getItem(heightKey(repoPath)) ?? 'null')
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
-    const out: Record<string, number> = {}
-    for (const [k, v] of Object.entries(raw)) {
-      if (typeof v === 'number' && Number.isFinite(v) && v >= MIN_OPEN_BODY_HEIGHT) out[k] = Math.round(v)
+    const raw: unknown = JSON.parse(localStorage.getItem(keyFor(AGENTS_GROUPS_PREFIX, repoKey)) ?? 'null')
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { attention: false, settled: false }
+    const obj = raw as Record<string, unknown>
+    return {
+      attention: obj.attention === true,
+      settled: obj.settled === true,
     }
-    return out
   } catch {
-    return {}
+    return { attention: false, settled: false }
   }
 }
 
-export function saveSectionHeights(repoPath: string, heights: Record<string, number>): void {
+export function saveAgentsGroupCollapsed(repoKey: string, state: AgentsGroupCollapsed): void {
   try {
-    if (Object.keys(heights).length === 0) localStorage.removeItem(heightKey(repoPath))
-    else localStorage.setItem(heightKey(repoPath), JSON.stringify(heights))
+    const storageKey = keyFor(AGENTS_GROUPS_PREFIX, repoKey)
+    if (!state.attention && !state.settled) localStorage.removeItem(storageKey)
+    else localStorage.setItem(storageKey, JSON.stringify(state))
   } catch {
-    // Storage that is full or refused costs height persistence, nothing else.
+    // Storage that is full or refused costs group collapse persistence, nothing else.
   }
 }

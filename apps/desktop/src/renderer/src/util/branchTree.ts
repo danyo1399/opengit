@@ -1,5 +1,6 @@
 /** Branches grouped into slash-delimited folders for the left panel. */
 import type { Branch } from '@opengit/core'
+import { pathKey } from '@renderer/util/paths'
 
 export const FOLDER_COLLAPSE_THRESHOLD = 20
 
@@ -148,26 +149,71 @@ export function folderStorageKey(scope: 'local' | 'remote', path: string, remote
   return scope === 'local' ? `local:${path}` : `remote:${remote ?? ''}:${path}`
 }
 
-const storageKey = (repoPath: string): string => `opengit.branch-folders:${repoPath}`
+const FOLDER_PREFIX = 'opengit.branch-folders:'
+const storageKey = (repoKey: string): string => `${FOLDER_PREFIX}${pathKey(repoKey)}`
 
-export function loadBranchFolders(repoPath: string): Record<string, boolean> {
+function parseFolderState(raw: unknown): Record<string, boolean> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  const out: Record<string, boolean> = {}
+  for (const [k, v] of Object.entries(raw)) {
+    if (typeof v === 'boolean') out[k] = v
+  }
+  return out
+}
+
+export function loadBranchFolders(repoKey: string, legacyPaths?: readonly (string | null | undefined)[]): Record<string, boolean> {
   try {
-    const raw: unknown = JSON.parse(localStorage.getItem(storageKey(repoPath)) ?? 'null')
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
-    const out: Record<string, boolean> = {}
-    for (const [k, v] of Object.entries(raw)) {
-      if (typeof v === 'boolean') out[k] = v
+    const canonicalKey = storageKey(repoKey)
+    const canonicalRaw = localStorage.getItem(canonicalKey)
+    if (canonicalRaw !== null) {
+      try {
+        return parseFolderState(JSON.parse(canonicalRaw))
+      } catch {
+        return {}
+      }
     }
-    return out
+
+    if (legacyPaths && legacyPaths.length > 0) {
+      const candidates: string[] = []
+      const seen = new Set<string>([canonicalKey])
+      for (const legacyPath of legacyPaths) {
+        if (!legacyPath) continue
+        for (const candidate of [`${FOLDER_PREFIX}${legacyPath}`, storageKey(legacyPath)]) {
+          if (seen.has(candidate)) continue
+          seen.add(candidate)
+          candidates.push(candidate)
+        }
+      }
+
+      let migrated: Record<string, boolean> | null = null
+      for (const candidateKey of candidates) {
+        const legacyRaw = localStorage.getItem(candidateKey)
+        if (legacyRaw === null) continue
+        localStorage.removeItem(candidateKey)
+        if (migrated !== null) continue
+        try {
+          const parsed = parseFolderState(JSON.parse(legacyRaw))
+          if (Object.keys(parsed).length > 0) migrated = parsed
+        } catch {
+          // Ignore malformed legacy payload, still remove the stale key.
+        }
+      }
+      if (migrated !== null) {
+        localStorage.setItem(canonicalKey, JSON.stringify(migrated))
+        return migrated
+      }
+    }
+
+    return {}
   } catch {
     return {}
   }
 }
 
-export function saveBranchFolders(repoPath: string, state: Record<string, boolean>): void {
+export function saveBranchFolders(repoKey: string, state: Record<string, boolean>): void {
   try {
-    if (Object.keys(state).length === 0) localStorage.removeItem(storageKey(repoPath))
-    else localStorage.setItem(storageKey(repoPath), JSON.stringify(state))
+    if (Object.keys(state).length === 0) localStorage.removeItem(storageKey(repoKey))
+    else localStorage.setItem(storageKey(repoKey), JSON.stringify(state))
   } catch {
     // Storage that is full or refused costs folder state persistence, nothing else.
   }

@@ -1,9 +1,13 @@
 import { describe, expect, it } from 'vitest'
 import {
   computeSectionHeights,
+  loadAgentsGroupCollapsed,
+  loadExpandedRemotes,
   loadSectionHeights,
   loadSectionOpen,
   MIN_OPEN_BODY_HEIGHT,
+  saveAgentsGroupCollapsed,
+  saveExpandedRemotes,
   saveSectionHeights,
   saveSectionOpen,
   SECTION_HEADER_HEIGHT,
@@ -132,6 +136,65 @@ describe('sidebar section persistence', () => {
       expect(loadSectionHeights('/repo')).toEqual({ ok: 100 })
       saveSectionHeights('/repo', {})
       expect(loadSectionHeights('/repo')).toEqual({})
+
+      // Normalizes trailing slashes via pathKey so different forms share storage.
+      saveSectionOpen('/repo/.git/', { local: true, stash: false })
+      expect(loadSectionOpen('/repo/.git')).toEqual({ local: true, stash: false })
+      saveSectionHeights('/repo/.git/', { local: 210 })
+      expect(loadSectionHeights('/repo/.git')).toEqual({ local: 210 })
+
+      // Migrates legacy per-worktree section open and height states into canonical commonDir,
+      // preferring repoPath over mainWorktreePath and removing migrated legacy keys.
+      store.set('opengit.left-sections:/repo', JSON.stringify({ remote: false }))
+      store.set('opengit.left-sections:/repo.worktrees/wt-1', JSON.stringify({ 'pull-requests': false, stash: false }))
+      expect(loadSectionOpen('/repo/.git/worktrees-shared', ['/repo.worktrees/wt-1', '/repo'])).toEqual({
+        'pull-requests': false,
+        stash: false,
+      })
+      expect(store.has('opengit.left-sections:/repo.worktrees/wt-1')).toBe(false)
+      expect(store.has('opengit.left-sections:/repo')).toBe(false)
+      expect(store.get('opengit.left-sections:/repo/.git/worktrees-shared')).toBe(
+        JSON.stringify({ 'pull-requests': false, stash: false }),
+      )
+
+      // Legacy keys do not overwrite an already-present canonical entry.
+      store.set('opengit.left-sections:/repo.worktrees/wt-2', JSON.stringify({ local: false }))
+      expect(loadSectionOpen('/repo/.git/worktrees-shared', ['/repo.worktrees/wt-2'])).toEqual({
+        'pull-requests': false,
+        stash: false,
+      })
+
+      // Migrates legacy heights from mainWorktreePath when opened via a linked worktree.
+      store.set('opengit.left-section-heights:/repo-main', JSON.stringify({ local: 240, remote: 120 }))
+      expect(loadSectionHeights('/repo-main/.git', ['/repo-main.worktrees/wt-1', '/repo-main'])).toEqual({
+        local: 240,
+        remote: 120,
+      })
+      expect(store.has('opengit.left-section-heights:/repo-main')).toBe(false)
+      expect(store.get('opengit.left-section-heights:/repo-main/.git')).toBe(JSON.stringify({ local: 240, remote: 120 }))
+
+      // Malformed canonical JSON returns empty without throwing.
+      store.set('opengit.left-sections:/broken/.git', '{bad json')
+      expect(loadSectionOpen('/broken/.git')).toEqual({})
+
+      // Remote-group expanded/collapsed state round-trips, filters bad values, and deletes when empty.
+      saveExpandedRemotes('/repo/.git/', { origin: false, upstream: true })
+      expect(loadExpandedRemotes('/repo/.git')).toEqual({ origin: false, upstream: true })
+      store.set('opengit.left-remotes:/repo/.git', JSON.stringify({ origin: false, bad: 'yes' }))
+      expect(loadExpandedRemotes('/repo/.git')).toEqual({ origin: false })
+      store.set('opengit.left-remotes:/repo/.git', '{bad')
+      expect(loadExpandedRemotes('/repo/.git')).toEqual({})
+      saveExpandedRemotes('/repo/.git', {})
+      expect(store.has('opengit.left-remotes:/repo/.git')).toBe(false)
+
+      // Agents-panel group collapsed state defaults, round-trips, deletes when both false, and handles malformed data.
+      expect(loadAgentsGroupCollapsed('/repo/.git')).toEqual({ attention: false, settled: false })
+      saveAgentsGroupCollapsed('/repo/.git/', { attention: false, settled: true })
+      expect(loadAgentsGroupCollapsed('/repo/.git')).toEqual({ attention: false, settled: true })
+      saveAgentsGroupCollapsed('/repo/.git', { attention: false, settled: false })
+      expect(store.has('opengit.agents-groups:/repo/.git')).toBe(false)
+      store.set('opengit.agents-groups:/repo/.git', '{bad')
+      expect(loadAgentsGroupCollapsed('/repo/.git')).toEqual({ attention: false, settled: false })
     } finally {
       Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: originalStorage })
     }

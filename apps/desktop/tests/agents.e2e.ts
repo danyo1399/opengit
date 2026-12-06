@@ -2201,9 +2201,24 @@ describe('severity-aware badges and needs attention filter', () => {
     expect(await page.getByTestId('agents-attention-group').innerText()).toBe('Needs attention (2)')
     expect(await page.getByTestId('agents-settled-group').innerText()).toBe('Settled (3)')
 
-    // Collapsing the Settled group hides settled cards without hiding attention cards
+    // Collapsing the Settled group hides settled cards without hiding attention cards,
+    // and persists across List <-> Agents switches and across worktrees of the same repository.
     await page.getByTestId('agents-settled-group').click()
     await expect.poll(() => page.getByTestId('agent-card').count()).toBe(2)
+    expect(await page.getByTestId('agents-settled-group').getAttribute('aria-expanded')).toBe('false')
+
+    await page.getByRole('radio', { name: 'List' }).click()
+    await page.locator('[data-section="local"]').waitFor()
+    await showAgents(page)
+    await expect.poll(() => page.getByTestId('agent-card').count()).toBe(2)
+    expect(await page.getByTestId('agents-settled-group').getAttribute('aria-expanded')).toBe('false')
+
+    await cardOf(page, realUnmerged).dblclick()
+    await page.locator(`[data-tab-id="repo:${realUnmerged}"][aria-selected="true"]`).waitFor()
+    await page.getByTestId('agents-settled-group').waitFor()
+    await expect.poll(() => page.getByTestId('agent-card').count()).toBe(2)
+    expect(await page.getByTestId('agents-settled-group').getAttribute('aria-expanded')).toBe('false')
+
     await page.getByTestId('agents-settled-group').click()
     await expect.poll(() => page.getByTestId('agent-card').count()).toBe(5)
 

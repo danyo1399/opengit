@@ -1,4 +1,5 @@
 import { promises as fs } from 'node:fs'
+import path from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import { createFixture, cleanupFixtures, type Fixture } from './fixture'
 import { launchApp, waitFor, type LaunchedApp } from './harness'
@@ -220,5 +221,126 @@ describe('branch overload handling', () => {
     expect(await page.locator('[data-section="local"] [data-branch]').count()).toBe(0)
     await page.getByRole('button', { name: 'Clear filter', exact: true }).click()
     await expect.poll(() => filterInput.inputValue()).toBe('')
+  })
+
+  test('persists section, remote group, and branch folder collapse states across views, worktrees, and restarts', async () => {
+    const { fixture, profile } = await overloadedRepo()
+    const wtDir = path.join(fixture.root, 'repo.worktrees', 'wt-collapse')
+    await fs.mkdir(path.dirname(wtDir), { recursive: true })
+    fixture.git(['worktree', 'add', '-q', '-b', 'wt-collapse', wtDir, 'main'])
+    await fixture.write('README.md', '# overload demo\ndirty\n')
+
+    const realMain = await fs.realpath(fixture.dir)
+    const realWt = await fs.realpath(wtDir)
+
+    const first = await open(fixture, profile)
+    const { page } = first
+
+    const prToggle = page.locator('[data-section="pull requests"] > header .og-side__toggle')
+    const remoteToggle = page.locator('[data-section="remote"] > header .og-side__toggle')
+    const stashToggle = page.locator('[data-section="stash"] > header .og-side__toggle')
+    const originHeader = page.locator('.og-remote__header', { hasText: 'origin' })
+    const depFolder = page.locator('[data-section="local"] [data-branch-folder="dependabot/npm_and_yarn"]')
+
+    await prToggle.waitFor()
+    await originHeader.waitFor()
+    await depFolder.waitFor()
+
+    expect(await prToggle.getAttribute('aria-expanded')).toBe('true')
+    expect(await stashToggle.getAttribute('aria-expanded')).toBe('true')
+    expect(await originHeader.getAttribute('aria-expanded')).toBe('true')
+    expect(await depFolder.getAttribute('aria-expanded')).toBe('false')
+
+    // 1. Collapse sections and the origin remote group, and expand a branch folder.
+    await prToggle.click()
+    await stashToggle.click()
+    await originHeader.click()
+    await depFolder.click()
+
+    await expect.poll(() => prToggle.getAttribute('aria-expanded')).toBe('false')
+    await expect.poll(() => stashToggle.getAttribute('aria-expanded')).toBe('false')
+    await expect.poll(() => originHeader.getAttribute('aria-expanded')).toBe('false')
+    await expect.poll(() => depFolder.getAttribute('aria-expanded')).toBe('true')
+
+    // 2. Switching List -> Agents -> List preserves all collapse/expand states.
+    await page.getByRole('radio', { name: 'Agents' }).click()
+    await page.getByTestId('agents-view').waitFor()
+    await page.getByRole('radio', { name: 'List' }).click()
+    await prToggle.waitFor()
+
+    expect(await prToggle.getAttribute('aria-expanded')).toBe('false')
+    expect(await stashToggle.getAttribute('aria-expanded')).toBe('false')
+    expect(await originHeader.getAttribute('aria-expanded')).toBe('false')
+    expect(await depFolder.getAttribute('aria-expanded')).toBe('true')
+
+    // 3. Opening a diff (which folds LeftPanel into LeftRail) and closing it preserves states.
+    await page.getByTestId('graph-wip').click()
+    await page.locator('[data-testid="unstaged-files"] [data-file="README.md"]').click()
+    await page.getByTestId('diff-view').waitFor()
+    await page.getByTestId('left-rail').waitFor()
+    await page.keyboard.press('Escape')
+    await page.getByTestId('diff-view').waitFor({ state: 'detached' })
+    await prToggle.waitFor()
+
+    expect(await prToggle.getAttribute('aria-expanded')).toBe('false')
+    expect(await stashToggle.getAttribute('aria-expanded')).toBe('false')
+    expect(await originHeader.getAttribute('aria-expanded')).toBe('false')
+    expect(await depFolder.getAttribute('aria-expanded')).toBe('true')
+
+    // 4. Switching to Launchpad tab and back preserves states.
+    await page.getByRole('tab', { name: 'Launchpad' }).click()
+    await page.locator(`[data-tab-id="repo:${realMain}"]`).click()
+    await prToggle.waitFor()
+
+    expect(await prToggle.getAttribute('aria-expanded')).toBe('false')
+    expect(await stashToggle.getAttribute('aria-expanded')).toBe('false')
+    expect(await originHeader.getAttribute('aria-expanded')).toBe('false')
+    expect(await depFolder.getAttribute('aria-expanded')).toBe('true')
+
+    // 5. Switching to the linked worktree remembers all collapse/expand states.
+    await page.locator(`[data-section="worktrees"] [data-worktree="${realWt}"]`).click()
+    await page.locator(`[data-tab-id="repo:${realWt}"][aria-selected="true"]`).waitFor()
+    await prToggle.waitFor()
+
+    expect(await prToggle.getAttribute('aria-expanded')).toBe('false')
+    expect(await stashToggle.getAttribute('aria-expanded')).toBe('false')
+    expect(await originHeader.getAttribute('aria-expanded')).toBe('false')
+    expect(await depFolder.getAttribute('aria-expanded')).toBe('true')
+
+    // 6. Changing collapse states in the linked worktree syncs back to the main worktree.
+    await prToggle.click()
+    await remoteToggle.click()
+    await expect.poll(() => prToggle.getAttribute('aria-expanded')).toBe('true')
+    await expect.poll(() => remoteToggle.getAttribute('aria-expanded')).toBe('false')
+
+    await page.locator(`[data-section="worktrees"] [data-worktree="${realMain}"]`).click()
+    await page.locator(`[data-tab-id="repo:${realMain}"][aria-selected="true"]`).waitFor()
+    await prToggle.waitFor()
+
+    expect(await prToggle.getAttribute('aria-expanded')).toBe('true')
+    expect(await remoteToggle.getAttribute('aria-expanded')).toBe('false')
+    expect(await stashToggle.getAttribute('aria-expanded')).toBe('false')
+    expect(await depFolder.getAttribute('aria-expanded')).toBe('true')
+
+    // 7. Restarting the app preserves section, remote group, and branch folder states.
+    await first.close()
+    app = null
+    const again = await open(fixture, profile)
+    const page2 = again.page
+    const prToggle2 = page2.locator('[data-section="pull requests"] > header .og-side__toggle')
+    const remoteToggle2 = page2.locator('[data-section="remote"] > header .og-side__toggle')
+    const stashToggle2 = page2.locator('[data-section="stash"] > header .og-side__toggle')
+    const originHeader2 = page2.locator('.og-remote__header', { hasText: 'origin' })
+    const depFolder2 = page2.locator('[data-section="local"] [data-branch-folder="dependabot/npm_and_yarn"]')
+
+    await prToggle2.waitFor()
+    expect(await prToggle2.getAttribute('aria-expanded')).toBe('true')
+    expect(await remoteToggle2.getAttribute('aria-expanded')).toBe('false')
+    expect(await stashToggle2.getAttribute('aria-expanded')).toBe('false')
+    expect(await depFolder2.getAttribute('aria-expanded')).toBe('true')
+
+    await remoteToggle2.click()
+    await originHeader2.waitFor()
+    expect(await originHeader2.getAttribute('aria-expanded')).toBe('false')
   })
 })

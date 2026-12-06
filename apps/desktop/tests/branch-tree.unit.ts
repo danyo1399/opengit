@@ -151,6 +151,24 @@ describe('folderStorageKey and branch folder persistence', () => {
 
       store.set('opengit.branch-folders:/repo', JSON.stringify({ ok: true, bad: 'str', num: 1 }))
       expect(loadBranchFolders('/repo')).toEqual({ ok: true })
+
+      // Normalizes trailing slashes via pathKey so different forms share storage.
+      saveBranchFolders('/repo/.git/', { 'local:feature': true })
+      expect(loadBranchFolders('/repo/.git')).toEqual({ 'local:feature': true })
+
+      // Migrates legacy per-worktree branch folder states into canonical commonDir,
+      // preferring repoPath over mainWorktreePath and preserving canonical precedence.
+      store.set('opengit.branch-folders:/shared-repo', JSON.stringify({ 'local:main-only': true }))
+      store.set('opengit.branch-folders:/shared-repo.worktrees/wt-1', JSON.stringify({ 'local:feature': true }))
+      expect(loadBranchFolders('/shared-repo/.git', ['/shared-repo.worktrees/wt-1', '/shared-repo'])).toEqual({
+        'local:feature': true,
+      })
+      expect(store.has('opengit.branch-folders:/shared-repo.worktrees/wt-1')).toBe(false)
+      expect(store.has('opengit.branch-folders:/shared-repo')).toBe(false)
+      expect(store.get('opengit.branch-folders:/shared-repo/.git')).toBe(JSON.stringify({ 'local:feature': true }))
+
+      store.set('opengit.branch-folders:/shared-repo.worktrees/wt-2', JSON.stringify({ 'local:other': false }))
+      expect(loadBranchFolders('/shared-repo/.git', ['/shared-repo.worktrees/wt-2'])).toEqual({ 'local:feature': true })
     } finally {
       Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: originalStorage })
     }
