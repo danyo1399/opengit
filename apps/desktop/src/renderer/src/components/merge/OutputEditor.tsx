@@ -255,6 +255,18 @@ export function OutputEditor({
     }
   }, [lines.length, lineHeight])
 
+  // A taller editor (e.g. when the top side panes collapse) draws more rows.
+  useEffect(() => {
+    const el = textarea.current
+    if (!el) return
+    const observer = new ResizeObserver(() => {
+      follow(el)
+      updateRange()
+    })
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [lines.length, lineHeight])
+
   useEffect(() => {
     history.current = onHistory
   })

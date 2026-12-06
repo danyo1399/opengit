@@ -610,3 +610,95 @@ test('merge tool AI suggestion panel is spacious, resizable, expandable, and col
     await countIs(page.getByTestId('ai-hunk-card'), 2)
   })
 })
+
+test('merge tool collapses and expands the Ours / Theirs section', async () => {
+  await openGallery(async (app, page) => {
+    const output = page.getByTestId('merge-output')
+    const sidesToggle = page.getByTestId('merge-toggle-sides')
+    const baseToggle = page.getByTestId('merge-toggle-base')
+
+    await countIs(page.getByTestId('merge-ours-pane'), 1)
+    await countIs(page.getByTestId('merge-theirs-pane'), 1)
+    expect(await sidesToggle.getAttribute('aria-pressed')).toBe('true')
+    await page.getByTestId('merge-collapse-sides').waitFor()
+
+    const initialOutputBox = await output.boundingBox()
+    expect(initialOutputBox).not.toBeNull()
+
+    // Collapsing from the Theirs header gives Output full vertical height.
+    await page.getByTestId('merge-collapse-sides').click()
+    await countIs(page.getByTestId('merge-ours-pane'), 0)
+    await countIs(page.getByTestId('merge-theirs-pane'), 0)
+    const collapsedBar = page.getByTestId('merge-sides-collapsed')
+    await collapsedBar.waitFor()
+    expect(await collapsedBar.getAttribute('aria-expanded')).toBe('false')
+    expect(await sidesToggle.getAttribute('aria-pressed')).toBe('false')
+
+    await waitFor(
+      async () => ((await output.boundingBox())?.height ?? 0) - initialOutputBox!.height,
+      (delta) => delta > 100,
+      'output height to grow after collapsing sides',
+    )
+    console.log(await app.screenshot('merge-gallery-sides-collapsed'))
+
+    // Switching to a long file keeps the collapsed state, fills the taller viewport, and syncs on re-expand.
+    await page.getByRole('button', { name: 'long', exact: true }).click()
+    await textIs(page.getByTestId('merge-counter'), '0 of 3 conflicts resolved')
+    await waitFor(async () => (await output.inputValue()).split('\n').length, (length) => length > 1500, 'the long fixture')
+    await collapsedBar.waitFor()
+    await waitFor(
+      () => page.locator('.og-merge-editor__code .og-merge-row').count(),
+      (count) => count > 20,
+      'output rows to render for taller viewport',
+    )
+
+    await page.getByRole('button', { name: 'Next conflict' }).click()
+    await waitFor(() => page.getByTestId('merge-chip').nth(1).getAttribute('aria-current'), (value) => value === 'true', 'chip 2 current')
+    await waitFor(
+      () => output.evaluate((el: HTMLTextAreaElement) => el.scrollTop),
+      (top) => top > 2000,
+      'output to scroll to distant conflict while collapsed',
+    )
+
+    await collapsedBar.click()
+    await countIs(page.getByTestId('merge-ours-pane'), 1)
+    await countIs(page.getByTestId('merge-theirs-pane'), 1)
+    expect(await sidesToggle.getAttribute('aria-pressed')).toBe('true')
+    await waitFor(
+      () => page.locator('[data-testid="merge-ours-pane"]').evaluate((el) => el.scrollTop),
+      (top) => top > 2000,
+      'ours pane to sync to scrolled conflict on re-expand',
+    )
+    await waitFor(
+      () => page.locator('[data-testid="merge-theirs-pane"]').evaluate((el) => el.scrollTop),
+      (top) => top > 2000,
+      'theirs pane to sync to scrolled conflict on re-expand',
+    )
+
+    // Collapsing via the toolbar button and clicking Base re-expands with Base visible.
+    await sidesToggle.click()
+    await collapsedBar.waitFor()
+    await baseToggle.click()
+    await countIs(page.getByTestId('merge-ours-pane'), 1)
+    await countIs(page.getByTestId('merge-base-pane'), 1)
+    await countIs(page.getByTestId('merge-theirs-pane'), 1)
+    expect(await sidesToggle.getAttribute('aria-pressed')).toBe('true')
+    expect(await baseToggle.getAttribute('aria-pressed')).toBe('true')
+
+    // Collapsed state persists across page reload.
+    await sidesToggle.click()
+    await collapsedBar.waitFor()
+    expect(await page.evaluate(() => localStorage.getItem('opengit.merge-sides-collapsed'))).toBe('true')
+
+    await page.reload()
+    await page.getByTestId('gallery-ready').waitFor()
+    await page.getByTestId('merge-sides-collapsed').waitFor()
+    await countIs(page.getByTestId('merge-ours-pane'), 0)
+    await countIs(page.getByTestId('merge-theirs-pane'), 0)
+
+    // Restore default expanded state so localStorage stays clean.
+    await page.getByTestId('merge-sides-collapsed').click()
+    await countIs(page.getByTestId('merge-ours-pane'), 1)
+    await countIs(page.getByTestId('merge-theirs-pane'), 1)
+  })
+})

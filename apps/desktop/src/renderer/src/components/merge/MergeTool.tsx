@@ -5,7 +5,7 @@
  */
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState, type KeyboardEvent } from 'react'
 import { parseConflicts } from '@opengit/core'
-import { CaseSensitive, Check, ChevronDown, ChevronUp, Columns3, GitMerge, History, Link2, Redo2, RotateCcw, Save, Search, Sparkles, TriangleAlert, Undo2, Unlink2, WholeWord, X } from 'lucide-react'
+import { CaseSensitive, Check, ChevronDown, ChevronRight, ChevronUp, Columns2, Columns3, GitMerge, History, Link2, Redo2, RotateCcw, Save, Search, Sparkles, TriangleAlert, Undo2, Unlink2, WholeWord, X } from 'lucide-react'
 import { languageForPath } from '@renderer/components/diff/highlight'
 import { useUi } from '@renderer/state/uiStore'
 import { Button, IconButton } from '@renderer/ui/Button'
@@ -42,6 +42,16 @@ const ORIGIN_TIP: Record<ResolutionOrigin, string> = {
 
 const NO_LINES: string[] = []
 const NO_PICKS: PickedLine[] = []
+const SIDES_COLLAPSED_KEY = 'opengit.merge-sides-collapsed'
+
+function readSidesCollapsed(): boolean {
+  try {
+    return localStorage.getItem(SIDES_COLLAPSED_KEY) === 'true'
+  } catch {
+    return false
+  }
+}
+
 /** The editor works in line feeds; the file's own ending goes back on save. */
 const toEditor = (content: string) => content.replace(/\r\n?/g, '\n')
 const toLines = (content: string | null) => (content === null ? null : toEditor(content).split('\n'))
@@ -80,6 +90,19 @@ export function MergeTool({
   const [state, dispatch] = useReducer(mergeReducer, source, initialState)
   const hasBaseStage = stages.base !== null
   const [showBase, setShowBase] = useState(false)
+  const [sidesCollapsed, setSidesCollapsedState] = useState(readSidesCollapsed)
+  const setSidesCollapsed = useCallback((next: boolean | ((prev: boolean) => boolean)) => {
+    setSidesCollapsedState((prev) => {
+      const value = typeof next === 'function' ? next(prev) : next
+      try {
+        localStorage.setItem(SIDES_COLLAPSED_KEY, String(value))
+      } catch {
+        // Ignore storage quota / availability failures.
+      }
+      return value
+    })
+  }, [])
+  const toggleSidesCollapsed = useCallback(() => setSidesCollapsed((prev) => !prev), [setSidesCollapsed])
   const [forceEditor, setForceEditor] = useState(false)
   const [forgettingRerere, setForgettingRerere] = useState(false)
   const hasAiProposal = Boolean(aiProposal && aiProposal.hunks.length > 0)
@@ -95,6 +118,7 @@ export function MergeTool({
   useEffect(() => {
     if (opened.current === source) return
     opened.current = source
+    lastOutputLine.current = null
     setForceEditor(false)
     dispatch({ type: 'reset', text: source })
   }, [source])
@@ -190,6 +214,7 @@ export function MergeTool({
   const oursPane = useRef<CodePaneHandle>(null)
   const theirsPane = useRef<CodePaneHandle>(null)
   const basePane = useRef<CodePaneHandle>(null)
+  const lastOutputLine = useRef<number | null>(null)
 
   const sideAlignment = useMemo(() => alignSides(oursLines, theirsLines), [oursLines, theirsLines])
   const sideWordDiffs = useMemo(
@@ -259,6 +284,7 @@ export function MergeTool({
     return anchorsForSpans(spans, side, lines.length, baseLines.length)
   }, [showBase, allSpans, baseLines, baseOriginalRanges, lines.length])
   const syncFrom = (source: 'output' | 'ours' | 'theirs' | 'base', line: number) => {
+    if (source === 'output') lastOutputLine.current = line
     if (!syncScroll) return
     if (source === 'output') {
       if (topAnchors) {
@@ -288,6 +314,42 @@ export function MergeTool({
       if (baseAnchors) basePane.current?.setScrollLine(mapLine(baseAnchors, outputLine, 0))
     }
   }
+  const wasSidesCollapsed = useRef(sidesCollapsed)
+  useEffect(() => {
+    const wasCollapsed = wasSidesCollapsed.current
+    wasSidesCollapsed.current = sidesCollapsed
+    if (!wasCollapsed || sidesCollapsed) return
+
+    if (syncScroll && lastOutputLine.current !== null) {
+      const line = lastOutputLine.current
+      if (topAnchors) {
+        const topRow = mapLine(topAnchors, line, 0)
+        oursPane.current?.setScrollLine(topRow)
+        theirsPane.current?.setScrollLine(topRow)
+      }
+      if (showBase && baseAnchors) basePane.current?.setScrollLine(mapLine(baseAnchors, line, 0))
+      return
+    }
+
+    const targetLine =
+      currentBlock >= 0 ? state.blocks[currentBlock]!.start : (resolvedBySlot.get(state.current)?.start ?? null)
+    const oursRow = oursActive
+      ? rangeToAlignedRows(oursActive, sideAlignment.oursLineToRow, sideAlignment.rowCount).start
+      : topAnchors && targetLine !== null
+        ? mapLine(topAnchors, targetLine, 0)
+        : null
+    const theirsRow = theirsActive
+      ? rangeToAlignedRows(theirsActive, sideAlignment.theirsLineToRow, sideAlignment.rowCount).start
+      : topAnchors && targetLine !== null
+        ? mapLine(topAnchors, targetLine, 0)
+        : null
+    if (oursRow !== null) oursPane.current?.scrollToLine(oursRow, 'auto')
+    if (theirsRow !== null) theirsPane.current?.scrollToLine(theirsRow, 'auto')
+    if (showBase) {
+      const baseLine = baseActive ? baseActive.start : baseAnchors && targetLine !== null ? mapLine(baseAnchors, targetLine, 0) : null
+      if (baseLine !== null) basePane.current?.scrollToLine(baseLine, 'auto')
+    }
+  }, [sidesCollapsed])
   const syncHorizontal = (source: 'ours' | 'theirs', left: number) => {
     if (!syncScroll) return
     if (source !== 'ours') oursPane.current?.setScrollLeft(left)
@@ -724,20 +786,40 @@ export function MergeTool({
                   onClick={() => setSyncScroll((value) => !value)}
                 />
               </div>
-              <div className="og-merge__history">
+              <div className="og-merge__views">
+                <button
+                  type="button"
+                  className={cx('og-chip', !sidesCollapsed && 'og-chip--active')}
+                  data-testid="merge-toggle-sides"
+                  aria-pressed={!sidesCollapsed}
+                  data-tip={sidesCollapsed ? 'Show Ours / Theirs panes' : 'Collapse Ours / Theirs panes'}
+                  onClick={toggleSidesCollapsed}
+                >
+                  <Columns2 className="og-btn__icon" aria-hidden />
+                  Sides
+                </button>
                 {hasBaseStage && (
                   <button
                     type="button"
-                    className={cx('og-chip', showBase && 'og-chip--active')}
+                    className={cx('og-chip', showBase && !sidesCollapsed && 'og-chip--active')}
                     data-testid="merge-toggle-base"
-                    aria-pressed={showBase}
+                    aria-pressed={showBase && !sidesCollapsed}
                     data-tip="Show common ancestor (Base) pane"
-                    onClick={() => setShowBase((value) => !value)}
+                    onClick={() => {
+                      if (sidesCollapsed) {
+                        setShowBase(true)
+                        setSidesCollapsed(false)
+                      } else {
+                        setShowBase((value) => !value)
+                      }
+                    }}
                   >
                     <Columns3 className="og-btn__icon" aria-hidden />
                     Base
                   </button>
                 )}
+              </div>
+              <div className="og-merge__history">
                 <IconButton icon={Undo2} label="Undo" disabled={state.index === 0} onClick={undo} />
                 <IconButton icon={Redo2} label="Redo" disabled={state.index === state.history.length - 1} onClick={redo} />
                 {state.index > 0 && (
@@ -774,56 +856,116 @@ export function MergeTool({
           onAddToChat={onAddToChat}
         />
       ) : (
-        <div className={cx('og-merge__panes', showBase && hasBaseStage && 'og-merge__panes--with-base', hasAiProposal && aiPanelMode === 'docked' && 'og-merge__panes--has-ai')}>
-          <SidePane
-            side="ours"
-            label={labels.ours}
-            paneRef={oursPane}
-            lines={oursLines}
-            tokens={oursTokens}
-            rowToLine={oursLines ? sideAlignment.oursRowToLine : undefined}
-            active={oursActive}
-            activePicks={activePicks}
-            onTogglePick={togglePickSide('ours')}
-            onScrollLine={(line) => syncFrom('ours', line)}
-            onScrollLeft={(left) => syncHorizontal('ours', left)}
-            getWordSpans={wordDiffEnabled ? sideWordDiffs.ours : undefined}
-            onAddToChat={onAddToChat ? handlePaneAddToChat : undefined}
-          />
-          {showBase && hasBaseStage && (
-            <SidePane
-              side="base"
-              label="common ancestor"
-              paneRef={basePane}
-              lines={baseLines}
-              tokens={baseTokens}
-              active={baseActive}
-              onScrollLine={(line) => syncFrom('base', line)}
-              onAddToChat={onAddToChat ? handlePaneAddToChat : undefined}
-              headerAction={
-                useBaseForCurrent && (
-                  <Button size="sm" data-testid="merge-use-base" onClick={useBaseForCurrent}>
-                    Use base
-                  </Button>
-                )
-              }
-            />
+        <div
+          className={cx(
+            'og-merge__panes',
+            !sidesCollapsed && showBase && hasBaseStage && 'og-merge__panes--with-base',
+            hasAiProposal && aiPanelMode === 'docked' && 'og-merge__panes--has-ai',
+            sidesCollapsed && 'og-merge__panes--sides-collapsed',
           )}
-          <SidePane
-            side="theirs"
-            label={labels.theirs}
-            paneRef={theirsPane}
-            lines={theirsLines}
-            tokens={theirsTokens}
-            rowToLine={theirsLines ? sideAlignment.theirsRowToLine : undefined}
-            active={theirsActive}
-            activePicks={activePicks}
-            onTogglePick={togglePickSide('theirs')}
-            onScrollLine={(line) => syncFrom('theirs', line)}
-            onScrollLeft={(left) => syncHorizontal('theirs', left)}
-            getWordSpans={wordDiffEnabled ? sideWordDiffs.theirs : undefined}
-            onAddToChat={onAddToChat ? handlePaneAddToChat : undefined}
-          />
+        >
+          {sidesCollapsed ? (
+            <button
+              type="button"
+              className="og-merge-sides-collapsed"
+              data-testid="merge-sides-collapsed"
+              aria-expanded={false}
+              aria-label="Expand Ours and Theirs panes"
+              onClick={() => setSidesCollapsed(false)}
+            >
+              <ChevronRight className="og-merge-sides-collapsed__caret" aria-hidden />
+              <span className="og-merge-sides-collapsed__side">
+                <i className="og-merge__dot og-merge__dot--ours" aria-hidden />
+                <span className="og-merge-sides-collapsed__title">Ours</span>
+                <span className="og-merge-pane__label">{labels.ours}</span>
+              </span>
+              {showBase && hasBaseStage && (
+                <>
+                  <span className="og-merge-sides-collapsed__sep" aria-hidden>
+                    /
+                  </span>
+                  <span className="og-merge-sides-collapsed__side">
+                    <i className="og-merge__dot og-merge__dot--base" aria-hidden />
+                    <span className="og-merge-sides-collapsed__title">Base</span>
+                  </span>
+                </>
+              )}
+              <span className="og-merge-sides-collapsed__sep" aria-hidden>
+                /
+              </span>
+              <span className="og-merge-sides-collapsed__side">
+                <i className="og-merge__dot og-merge__dot--theirs" aria-hidden />
+                <span className="og-merge-sides-collapsed__title">Theirs</span>
+                <span className="og-merge-pane__label">{labels.theirs}</span>
+              </span>
+              <span className="og-merge-sides-collapsed__action">
+                <span>Show panes</span>
+                <ChevronDown aria-hidden />
+              </span>
+            </button>
+          ) : (
+            <>
+              <SidePane
+                side="ours"
+                label={labels.ours}
+                paneRef={oursPane}
+                lines={oursLines}
+                tokens={oursTokens}
+                rowToLine={oursLines ? sideAlignment.oursRowToLine : undefined}
+                active={oursActive}
+                activePicks={activePicks}
+                onTogglePick={togglePickSide('ours')}
+                onScrollLine={(line) => syncFrom('ours', line)}
+                onScrollLeft={(left) => syncHorizontal('ours', left)}
+                getWordSpans={wordDiffEnabled ? sideWordDiffs.ours : undefined}
+                onAddToChat={onAddToChat ? handlePaneAddToChat : undefined}
+              />
+              {showBase && hasBaseStage && (
+                <SidePane
+                  side="base"
+                  label="common ancestor"
+                  paneRef={basePane}
+                  lines={baseLines}
+                  tokens={baseTokens}
+                  active={baseActive}
+                  onScrollLine={(line) => syncFrom('base', line)}
+                  onAddToChat={onAddToChat ? handlePaneAddToChat : undefined}
+                  headerAction={
+                    useBaseForCurrent && (
+                      <Button size="sm" data-testid="merge-use-base" onClick={useBaseForCurrent}>
+                        Use base
+                      </Button>
+                    )
+                  }
+                />
+              )}
+              <SidePane
+                side="theirs"
+                label={labels.theirs}
+                paneRef={theirsPane}
+                lines={theirsLines}
+                tokens={theirsTokens}
+                rowToLine={theirsLines ? sideAlignment.theirsRowToLine : undefined}
+                active={theirsActive}
+                activePicks={activePicks}
+                onTogglePick={togglePickSide('theirs')}
+                onScrollLine={(line) => syncFrom('theirs', line)}
+                onScrollLeft={(left) => syncHorizontal('theirs', left)}
+                getWordSpans={wordDiffEnabled ? sideWordDiffs.theirs : undefined}
+                onAddToChat={onAddToChat ? handlePaneAddToChat : undefined}
+                headerAction={
+                  <IconButton
+                    icon={ChevronUp}
+                    size="sm"
+                    label="Collapse Ours / Theirs panes"
+                    data-testid="merge-collapse-sides"
+                    aria-expanded={true}
+                    onClick={toggleSidesCollapsed}
+                  />
+                }
+              />
+            </>
+          )}
           <section className="og-merge-pane og-merge-pane--output">
             <div className="og-merge-pane__header">
               <h2 className="og-merge-pane__title">Output</h2>

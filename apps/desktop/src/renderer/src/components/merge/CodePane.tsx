@@ -317,18 +317,20 @@ export function SidePane({ side, label, paneRef, lines, tokens, rowToLine, activ
         {dot}
         {title}
         <span className="og-merge-pane__label">{label}</span>
-        {canPick && !headerAction && <span className="og-merge-pane__hint">Check lines to add</span>}
-        {!headerAction && pickedCount > 0 && (
+        {canPick && <span className="og-merge-pane__hint">Check lines to add</span>}
+        {(pickedCount > 0 || headerAction) && (
           <span className="og-merge-pane__tools">
-            <span
-              className={cx('og-merge-pane__picked-badge', `og-merge-pane__picked-badge--${side}`)}
-              data-testid={`merge-${side}-picked-count`}
-            >
-              {pickedCount} added
-            </span>
+            {pickedCount > 0 && (
+              <span
+                className={cx('og-merge-pane__picked-badge', `og-merge-pane__picked-badge--${side}`)}
+                data-testid={`merge-${side}-picked-count`}
+              >
+                {pickedCount} added
+              </span>
+            )}
+            {headerAction}
           </span>
         )}
-        {headerAction && <span className="og-merge-pane__tools">{headerAction}</span>}
       </h2>
       {content}
     </section>
