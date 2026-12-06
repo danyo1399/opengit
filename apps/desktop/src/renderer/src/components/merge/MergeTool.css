@@ -355,6 +355,30 @@
   text-transform: none;
 }
 
+.og-merge-pane__picked-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 7px;
+  border-radius: 9px;
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.og-merge-pane__picked-badge--ours {
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.og-merge-pane__picked-badge--theirs {
+  border: 1px solid color-mix(in srgb, var(--warning) 45%, transparent);
+  background: color-mix(in srgb, var(--warning) 16%, transparent);
+  color: var(--warning);
+}
+
 .og-merge-pane__pos {
   height: 20px;
   padding: 0 6px;
@@ -544,22 +568,6 @@
   box-shadow: inset 2px 0 0 var(--warning);
 }
 
-.og-merge-row--pickable {
-  cursor: pointer;
-}
-
-.og-merge-row--pickable:hover {
-  background: var(--bg-hover);
-}
-
-.og-merge-pane--ours .og-merge-row--pickable.og-merge-row--active:hover {
-  background: color-mix(in srgb, var(--accent) 26%, transparent);
-}
-
-.og-merge-pane--theirs .og-merge-row--pickable.og-merge-row--active:hover {
-  background: color-mix(in srgb, var(--warning) 26%, transparent);
-}
-
 /* Rows, shared by the three panes */
 
 .og-merge-row {
@@ -602,7 +610,7 @@
   height: 15px;
   padding: 0;
   flex: none;
-  border: 1px solid var(--border);
+  border: 1px solid color-mix(in srgb, var(--text-muted) 45%, transparent);
   border-radius: 3px;
   background: var(--bg-panel);
   color: var(--text-faint);
@@ -613,9 +621,23 @@
   cursor: pointer;
 }
 
-.og-merge-row__check:hover {
+.og-merge-row__check:not(.og-merge-row__check--on):hover {
   border-color: var(--text-muted);
   background: var(--bg-hover);
+}
+
+.og-merge-row__check--ours:not(.og-merge-row__check--on):hover {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.og-merge-row__check--theirs:not(.og-merge-row__check--on):hover {
+  border-color: var(--warning);
+  background: color-mix(in srgb, var(--warning) 20%, transparent);
+}
+
+.og-merge-row__check--on:hover {
+  filter: brightness(1.1);
 }
 
 .og-merge-row__check--ours.og-merge-row__check--on {
@@ -630,8 +652,28 @@
   color: var(--bg-app);
 }
 
-.og-merge-row--picked .og-merge-row__text {
-  text-decoration: none;
+.og-merge-pane--ours .og-merge-row--picked {
+  background: color-mix(in srgb, var(--accent) 24%, transparent);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+.og-merge-pane--ours .og-merge-row--picked .og-merge-row__number {
+  background: color-mix(in srgb, var(--accent) 16%, var(--bg-input));
+  box-shadow: inset 3px 0 0 var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.og-merge-pane--theirs .og-merge-row--picked {
+  background: color-mix(in srgb, var(--warning) 24%, transparent);
+  box-shadow: inset 3px 0 0 var(--warning);
+}
+
+.og-merge-pane--theirs .og-merge-row--picked .og-merge-row__number {
+  background: color-mix(in srgb, var(--warning) 18%, var(--bg-input));
+  box-shadow: inset 3px 0 0 var(--warning);
+  color: var(--warning);
+  font-weight: 600;
 }
 
 .og-merge-word {

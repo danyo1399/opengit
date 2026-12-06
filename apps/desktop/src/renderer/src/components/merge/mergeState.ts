@@ -68,8 +68,6 @@ export interface MergeState {
   blockSlots: number[]
   /** Conflict being looked at (open or resolved), or -1 when the file has no conflicts. */
   current: number
-  /** Line after which the next line picked from a side pane goes, so picks keep their order. */
-  tail: { slot: number; line: number } | null
   /** Selection after the latest change. `restore` asks the editor to put the caret there. */
   caret: (Caret & { restore: boolean }) | null
   lastEditAt: number
@@ -83,7 +81,6 @@ export type MergeAction =
   | { type: 'resolve-all'; choice: 'ours' | 'theirs' }
   | { type: 'apply-ai-hunks'; hunks: readonly { slot: number; lines: string[] }[] }
   | { type: 'toggle-pick'; slot: number; side: 'ours' | 'theirs'; index: number; text: string }
-  | { type: 'insert'; block: number; line: string }
   | { type: 'undo' }
   | { type: 'redo' }
   | { type: 'show'; slot: number }
@@ -192,7 +189,6 @@ export function initialState(text: string): MergeState {
     blocks,
     blockSlots: placed.blockSlots,
     current: pickCurrent(placed.resolved, 0),
-    tail: null,
     caret: null,
     lastEditAt: 0,
   }
@@ -223,16 +219,15 @@ export function mergeReducer(state: MergeState, action: MergeAction): MergeState
       blocks,
       blockSlots: placed.blockSlots,
       current: pickCurrent(placed.resolved, 0),
-      tail: null,
       caret: { start: 0, end: 0, restore: false },
       lastEditAt: 0,
     }
   }
 
-  if (action.type === 'show') return state.current === action.slot ? state : { ...state, current: action.slot, tail: null }
+  if (action.type === 'show') return state.current === action.slot ? state : { ...state, current: action.slot }
   if (action.type === 'step') {
     const slot = stepSlot(before.resolved, state.current, action.delta)
-    return slot < 0 || slot === state.current ? state : { ...state, current: slot, tail: null }
+    return slot < 0 || slot === state.current ? state : { ...state, current: slot }
   }
 
   if (action.type === 'undo' || action.type === 'redo') {
@@ -241,15 +236,18 @@ export function mergeReducer(state: MergeState, action: MergeAction): MergeState
     if (!target) return state
     const { blocks, parse } = view(target.text)
     const placed = place(target.resolved, target.signatures, parse)
-    // Look at the conflict that came back, if any.
-    const current = placed.resolved.findIndex((done, slot) => !done && before.resolved[slot])
+    // Look at the conflict that came back or whose picks changed, if any.
+    const reopened = placed.resolved.findIndex((done, slot) => !done && before.resolved[slot])
+    const picked =
+      reopened >= 0
+        ? -1
+        : placed.resolved.findIndex((done, slot) => done && target.origins[slot] === 'picked' && before.picks[slot] !== target.picks[slot])
     return {
       ...state,
       index,
       blocks,
       blockSlots: placed.blockSlots,
-      current: current >= 0 ? current : pickCurrent(placed.resolved, state.current),
-      tail: null,
+      current: reopened >= 0 ? reopened : picked >= 0 ? picked : pickCurrent(placed.resolved, state.current),
       caret: { ...target.caret, restore: true },
       lastEditAt: 0,
     }
@@ -260,7 +258,6 @@ export function mergeReducer(state: MergeState, action: MergeAction): MergeState
   let signatures = before.signatures
   let picks = before.picks
   let caret: Caret
-  let tail: MergeState['tail'] = null
   let resolvedSlot: number | null = null
   let resolvedOrigin: ResolutionOrigin | null = null
   let keepCurrentSlot: number | null = null
@@ -362,7 +359,6 @@ export function mergeReducer(state: MergeState, action: MergeAction): MergeState
       blocks,
       blockSlots: placed.blockSlots,
       current: pickCurrent(placed.resolved, state.current),
-      tail: null,
       caret: { start: 0, end: 0, restore: false },
       lastEditAt: 0,
     }
@@ -415,7 +411,6 @@ export function mergeReducer(state: MergeState, action: MergeAction): MergeState
       blocks,
       blockSlots: placed.blockSlots,
       current: pickCurrent(placed.resolved, state.current),
-      tail: null,
       caret: { start: 0, end: 0, restore: false },
       lastEditAt: 0,
     }
@@ -424,33 +419,23 @@ export function mergeReducer(state: MergeState, action: MergeAction): MergeState
     if (!block) return state
     const slot = state.blockSlots[action.block]
     const parse = parseConflicts(before.text)
-    if (action.type === 'resolve') {
-      // Every other conflict is chosen as itself, markers included.
-      const choices = parse.conflicts.map((other, i) =>
-        i === action.block ? action.choice : { lines: parse.lines.slice(other.start, other.end + 1) },
-      )
-      text = resolveConflicts(parse, choices)
-      resolved = [...before.resolved]
-      resolved[slot] = true
-      signatures = [...before.signatures]
-      signatures[slot] = signature(parse.lines, block)
-      if (picks[slot]) {
-        picks = { ...picks }
-        delete picks[slot]
-      }
-      resolvedSlot = slot
-      resolvedOrigin = action.origin ?? (typeof action.choice === 'string' ? action.choice : 'manual')
-      const start = offsetOf(parse.lines, block.start)
-      caret = { start, end: start }
-    } else {
-      const at = state.tail?.slot === slot ? state.tail.line + 1 : block.end + 1
-      const lines = [...parse.lines]
-      lines.splice(at, 0, action.line)
-      text = lines.join('\n') + (parse.endsWithNewline ? '\n' : '')
-      tail = { slot, line: at }
-      const end = offsetOf(lines, at) + action.line.length
-      caret = { start: end, end }
+    // Every other conflict is chosen as itself, markers included.
+    const choices = parse.conflicts.map((other, i) =>
+      i === action.block ? action.choice : { lines: parse.lines.slice(other.start, other.end + 1) },
+    )
+    text = resolveConflicts(parse, choices)
+    resolved = [...before.resolved]
+    resolved[slot] = true
+    signatures = [...before.signatures]
+    signatures[slot] = signature(parse.lines, block)
+    if (picks[slot]) {
+      picks = { ...picks }
+      delete picks[slot]
     }
+    resolvedSlot = slot
+    resolvedOrigin = action.origin ?? (typeof action.choice === 'string' ? action.choice : 'manual')
+    const start = offsetOf(parse.lines, block.start)
+    caret = { start, end: start }
   }
 
   const { blocks, parse } = view(text)
@@ -477,7 +462,6 @@ export function mergeReducer(state: MergeState, action: MergeAction): MergeState
     blocks,
     blockSlots: placed.blockSlots,
     current: keepCurrentSlot ?? pickCurrent(placed.resolved, state.current),
-    tail,
     caret: { ...caret, restore: !burst },
     lastEditAt: burst ? action.now : 0,
   }

@@ -136,7 +136,6 @@ export function TreeConflictMerge({
             lines={previewLines}
             tokens={tokens}
             active={null}
-            onPick={null}
             label={`Preview of ${path}`}
             testId="tree-conflict-preview"
             onAddToChat={

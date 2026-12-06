@@ -1,5 +1,5 @@
 /** The read-only, virtualised code panes that show each side of the merge. */
-import { useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactElement, type ReactNode, type Ref, type RefObject, type UIEvent } from 'react'
+import { useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactElement, type ReactNode, type Ref, type RefObject } from 'react'
 import { Copy, FileQuestion, MessageSquarePlus } from 'lucide-react'
 import { copyText } from '@renderer/state/actions/repository'
 import { useUi, type MenuItem } from '@renderer/state/uiStore'
@@ -32,8 +32,6 @@ interface CodePaneProps {
   active: LineRange | null
   activePicks?: readonly PickedLine[]
   onTogglePick?: (indexInConflict: number, line: string) => void
-  /** Adds a line to the output; absent while picking would do nothing. */
-  onPick: ((line: string) => void) | null
   /** The (fractional) line at the top, each time the pane is scrolled other than by `setScrollLine`. */
   onScrollLine?: (line: number) => void
   /** Horizontal scroll offset in pixels, each time the pane is scrolled other than by `setScrollLeft`. */
@@ -88,7 +86,7 @@ function extractPaneSelection(
   }
 }
 
-export function CodePane({ ref, side, lines, tokens, rowToLine, active, activePicks, onTogglePick, onPick, onScrollLine, onScrollLeft, getWordSpans, label, testId, onAddToChat }: CodePaneProps) {
+export function CodePane({ ref, side, lines, tokens, rowToLine, active, activePicks, onTogglePick, onScrollLine, onScrollLeft, getWordSpans, label, testId, onAddToChat }: CodePaneProps) {
   const scroller = useRef<HTMLDivElement>(null)
   const [echoY] = useState(() => scrollEcho('scrollTop'))
   const [echoX] = useState(() => scrollEcho('scrollLeft'))
@@ -186,18 +184,9 @@ export function CodePane({ ref, side, lines, tokens, rowToLine, active, activePi
         wordSpans={getWordSpans?.(i)}
         check={check}
         number={lineIndex + 1}
-        className={cx(onPick && 'og-merge-row--pickable', inConflict && 'og-merge-row--active', check?.checked && 'og-merge-row--picked')}
+        className={cx(inConflict && 'og-merge-row--active', check?.checked && 'og-merge-row--picked')}
       />,
     )
-  }
-
-  // One handler for every row, so the rows themselves stay memoised.
-  const onPickLine = (event: UIEvent<HTMLDivElement>) => {
-    const sel = window.getSelection()
-    if (sel && !sel.isCollapsed) return
-    if ((event.target as HTMLElement).closest('[data-testid="merge-line-check"]')) return
-    const row = (event.target as HTMLElement).closest<HTMLElement>('[data-line]')
-    if (onPick && row && event.currentTarget.contains(row)) onPick(lines[Number(row.dataset.line)]!)
   }
 
   const onContextMenu = (event: ReactMouseEvent<HTMLDivElement>) => {
@@ -257,7 +246,6 @@ export function CodePane({ ref, side, lines, tokens, rowToLine, active, activePi
       role="region"
       aria-label={label}
       onScroll={onScroll}
-      onClick={onPick ? onPickLine : undefined}
       onContextMenu={onContextMenu}
     >
       <div
@@ -284,15 +272,16 @@ interface SidePaneProps {
   active: LineRange | null
   activePicks?: readonly PickedLine[]
   onTogglePick?: (indexInConflict: number, line: string) => void
-  onPick: ((line: string) => void) | null
   headerAction?: ReactNode
   onAddToChat?: (selection: { pane: 'ours' | 'theirs' | 'base'; startLine: number; endLine: number; selectedText: string }) => void
 }
 
 /** One side of the merge, with a title bar naming the branch it comes from. */
-export function SidePane({ side, label, paneRef, lines, tokens, rowToLine, active, activePicks, onTogglePick, onPick, onScrollLine, onScrollLeft, getWordSpans, headerAction, onAddToChat }: SidePaneProps) {
+export function SidePane({ side, label, paneRef, lines, tokens, rowToLine, active, activePicks, onTogglePick, onScrollLine, onScrollLeft, getWordSpans, headerAction, onAddToChat }: SidePaneProps) {
   const title = side === 'ours' ? 'Ours' : side === 'theirs' ? 'Theirs' : 'Base'
   const dot = <i className={cx('og-merge__dot', `og-merge__dot--${side}`)} />
+  const canPick = Boolean(lines && onTogglePick && active && active.end > active.start && (side === 'ours' || side === 'theirs'))
+  const pickedCount = activePicks && (side === 'ours' || side === 'theirs') ? activePicks.filter((item) => item.side === side).length : 0
   let content: ReactElement
   if (lines) {
     content = (
@@ -305,7 +294,6 @@ export function SidePane({ side, label, paneRef, lines, tokens, rowToLine, activ
         active={active}
         activePicks={activePicks}
         onTogglePick={onTogglePick}
-        onPick={onPick}
         onScrollLine={onScrollLine}
         onScrollLeft={onScrollLeft}
         getWordSpans={getWordSpans}
@@ -329,7 +317,17 @@ export function SidePane({ side, label, paneRef, lines, tokens, rowToLine, activ
         {dot}
         {title}
         <span className="og-merge-pane__label">{label}</span>
-        {onPick && !headerAction && <span className="og-merge-pane__hint">Click a line to add it</span>}
+        {canPick && !headerAction && <span className="og-merge-pane__hint">Check lines to add</span>}
+        {!headerAction && pickedCount > 0 && (
+          <span className="og-merge-pane__tools">
+            <span
+              className={cx('og-merge-pane__picked-badge', `og-merge-pane__picked-badge--${side}`)}
+              data-testid={`merge-${side}-picked-count`}
+            >
+              {pickedCount} added
+            </span>
+          </span>
+        )}
         {headerAction && <span className="og-merge-pane__tools">{headerAction}</span>}
       </h2>
       {content}
