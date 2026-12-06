@@ -2,6 +2,7 @@
  * Pure classification, badge, and attention helpers for worktrees.
  * Must stay free of Node and DOM APIs.
  */
+import type { AgentActivity } from './agentStatus'
 import type { CheckoutSummary } from './types'
 
 export const DEFAULT_IGNORED_ARTIFACT_PATTERNS: readonly string[] = [
@@ -209,11 +210,47 @@ export function needsAttention(
   )
 }
 
-/** Clean, merged, and nothing unpushed (ignored regenerable artifacts do not prevent settling). */
+export type WorktreeGroup = 'attention' | 'running' | 'settled'
+
+export interface WorktreeStatusContext {
+  /** True when at least one live AI agent session is currently running in this checkout. */
+  hasRunningAgent?: boolean
+}
+
+export interface AgentSessionStatusLike {
+  exitCode: number | null
+  agent?: { status?: { activity?: AgentActivity } }
+}
+
+/**
+ * True when an agent terminal session is still live: its shell has not exited
+ * and the agent itself has not reported `SessionEnd` (`ended`).
+ */
+export function isRunningAgentSession(tab: AgentSessionStatusLike): boolean {
+  return Boolean(tab.agent) && tab.exitCode === null && tab.agent?.status?.activity !== 'ended'
+}
+
+/** Clean, merged, nothing unpushed, and no running AI agent (ignored regenerable artifacts do not prevent settling). */
 export function isSettled(
   checkout: Pick<CheckoutSummary, 'trackedChanged' | 'untrackedChanged' | 'unpushed' | 'mergedIntoDefault'>,
+  context: WorktreeStatusContext = {},
 ): boolean {
-  return !needsAttention(checkout)
+  return !needsAttention(checkout) && !context.hasRunningAgent
+}
+
+/**
+ * Classify a worktree into its Agents panel group:
+ * - `attention`: uncommitted changes, unpushed commits, or branch not merged into default.
+ * - `running`: clean/merged so far, but an AI agent is actively running (neither attention nor settled).
+ * - `settled`: clean, merged, nothing unpushed, and no running agent.
+ */
+export function worktreeGroup(
+  checkout: Pick<CheckoutSummary, 'trackedChanged' | 'untrackedChanged' | 'unpushed' | 'mergedIntoDefault'>,
+  context: WorktreeStatusContext = {},
+): WorktreeGroup {
+  if (needsAttention(checkout)) return 'attention'
+  if (context.hasRunningAgent) return 'running'
+  return 'settled'
 }
 
 /**

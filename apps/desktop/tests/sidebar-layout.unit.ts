@@ -187,14 +187,14 @@ describe('sidebar section persistence', () => {
       saveExpandedRemotes('/repo/.git', {})
       expect(store.has('opengit.left-remotes:/repo/.git')).toBe(false)
 
-      // Agents-panel group collapsed state defaults, round-trips, deletes when both false, and handles malformed data.
-      expect(loadAgentsGroupCollapsed('/repo/.git')).toEqual({ attention: false, settled: false })
-      saveAgentsGroupCollapsed('/repo/.git/', { attention: false, settled: true })
-      expect(loadAgentsGroupCollapsed('/repo/.git')).toEqual({ attention: false, settled: true })
-      saveAgentsGroupCollapsed('/repo/.git', { attention: false, settled: false })
+      // Agents-panel group collapsed state defaults, round-trips, deletes when all false, and handles malformed data.
+      expect(loadAgentsGroupCollapsed('/repo/.git')).toEqual({ attention: false, running: false, settled: false })
+      saveAgentsGroupCollapsed('/repo/.git/', { attention: false, running: true, settled: true })
+      expect(loadAgentsGroupCollapsed('/repo/.git')).toEqual({ attention: false, running: true, settled: true })
+      saveAgentsGroupCollapsed('/repo/.git', { attention: false, running: false, settled: false })
       expect(store.has('opengit.agents-groups:/repo/.git')).toBe(false)
       store.set('opengit.agents-groups:/repo/.git', '{bad')
-      expect(loadAgentsGroupCollapsed('/repo/.git')).toEqual({ attention: false, settled: false })
+      expect(loadAgentsGroupCollapsed('/repo/.git')).toEqual({ attention: false, running: false, settled: false })
     } finally {
       Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: originalStorage })
     }

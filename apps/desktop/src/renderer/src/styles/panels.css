@@ -1439,6 +1439,11 @@ body.og-resizing-row * {
   color: var(--text);
 }
 
+.og-agents__group-header--attention + .og-agents__group-header--running,
+.og-wtcard + .og-agents__group-header--running {
+  margin-top: 2px;
+}
+
 .og-agents__group-header--settled {
   color: var(--text-faint);
   margin-top: 2px;

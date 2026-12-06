@@ -21,7 +21,7 @@ import { useRepoPullRequests } from '@renderer/state/graphGitHub'
 import { useRepo, useRepoStore, type TerminalTab } from '@renderer/state/repoStore'
 import { openMenuAt, toast, type MenuItem } from '@renderer/state/uiStore'
 import { baseName } from '@renderer/util/format'
-import { isSettled, needsAttention, visibleUntrackedCount, worktreeBadges } from '@shared/worktreeStatus'
+import { isRunningAgentSession, isSettled, needsAttention, visibleUntrackedCount, worktreeBadges, worktreeGroup } from '@shared/worktreeStatus'
 import {
   isWorktreePinned,
   loadPinnedWorktrees,
@@ -607,6 +607,7 @@ export function AgentsPanel() {
   // This tab's own checkout is addressed by the path the tab opened with, which matches `tab.cwd` when omitted.
   const targetPathOf = (checkout: CheckoutSummary) => (isCurrent(checkout) ? repoPath : checkout.path)
   const sessionsFor = (checkout: CheckoutSummary) => sessions[pathKey(checkout.path)] ?? []
+  const hasRunningAgent = (checkout: CheckoutSummary) => sessionsFor(checkout).some(({ tab }) => isRunningAgentSession(tab))
   const pausedFor = (checkout: CheckoutSummary): SavedAgentSession[] => {
     if (checkout.missing) return []
     const live = sessionsFor(checkout)
@@ -711,10 +712,14 @@ export function AgentsPanel() {
   )
   const pinnedShown = shown.filter((checkout) => isWorktreePinned(pinnedWorktrees, checkout.path))
   const unpinnedShown = shown.filter((checkout) => !isWorktreePinned(pinnedWorktrees, checkout.path))
-  const attentionUnpinned = unpinnedShown.filter((checkout) => needsAttention(checkout))
-  const settledUnpinned = unpinnedShown.filter((checkout) => isSettled(checkout))
-  const orderedUnpinned = filter === 'attention' ? unpinnedShown : [...attentionUnpinned, ...settledUnpinned]
-  const showSmartGroups = filter !== 'attention' && attentionUnpinned.length > 0 && settledUnpinned.length > 0
+  const groupOf = (checkout: CheckoutSummary) => worktreeGroup(checkout, { hasRunningAgent: hasRunningAgent(checkout) })
+  const attentionUnpinned = unpinnedShown.filter((checkout) => groupOf(checkout) === 'attention')
+  const runningUnpinned = unpinnedShown.filter((checkout) => groupOf(checkout) === 'running')
+  const settledUnpinned = unpinnedShown.filter((checkout) => groupOf(checkout) === 'settled')
+  const orderedUnpinned = filter === 'attention' ? unpinnedShown : [...attentionUnpinned, ...runningUnpinned, ...settledUnpinned]
+  const visibleGroupCount =
+    (attentionUnpinned.length > 0 ? 1 : 0) + (runningUnpinned.length > 0 ? 1 : 0) + (settledUnpinned.length > 0 ? 1 : 0)
+  const showSmartGroups = filter !== 'attention' && visibleGroupCount > 1
 
   const renderCard = (checkout: CheckoutSummary) => (
     <WorktreeCard
@@ -726,7 +731,7 @@ export function AgentsPanel() {
       forge={forge}
       selected={isSelected(checkout)}
       pinned={isWorktreePinned(pinnedWorktrees, checkout.path)}
-      settled={isSettled(checkout)}
+      settled={isSettled(checkout, { hasRunningAgent: hasRunningAgent(checkout) })}
       showIgnoredArtifacts={showIgnoredArtifacts}
       isCurrent={isCurrent(checkout)}
       agents={agents}
@@ -904,36 +909,63 @@ export function AgentsPanel() {
         {pinnedShown.length > 0 && unpinnedShown.length > 0 && <div className="og-agents__pin-divider" role="separator" />}
         {showSmartGroups ? (
           <>
-            <button
-              type="button"
-              className="og-agents__group-header og-agents__group-header--attention"
-              aria-expanded={!collapsedGroups.attention}
-              data-testid="agents-attention-group"
-              onClick={() => toggleCollapsedGroup('attention')}
-            >
-              {collapsedGroups.attention ? (
-                <ChevronRight className="og-agents__group-chevron" aria-hidden />
-              ) : (
-                <ChevronDown className="og-agents__group-chevron" aria-hidden />
-              )}
-              <span>Needs attention ({attentionUnpinned.length})</span>
-            </button>
-            {!collapsedGroups.attention && attentionUnpinned.map(renderCard)}
-            <button
-              type="button"
-              className="og-agents__group-header og-agents__group-header--settled"
-              aria-expanded={!collapsedGroups.settled}
-              data-testid="agents-settled-group"
-              onClick={() => toggleCollapsedGroup('settled')}
-            >
-              {collapsedGroups.settled ? (
-                <ChevronRight className="og-agents__group-chevron" aria-hidden />
-              ) : (
-                <ChevronDown className="og-agents__group-chevron" aria-hidden />
-              )}
-              <span>Settled ({settledUnpinned.length})</span>
-            </button>
-            {!collapsedGroups.settled && settledUnpinned.map(renderCard)}
+            {attentionUnpinned.length > 0 && (
+              <>
+                <button
+                  type="button"
+                  className="og-agents__group-header og-agents__group-header--attention"
+                  aria-expanded={!collapsedGroups.attention}
+                  data-testid="agents-attention-group"
+                  onClick={() => toggleCollapsedGroup('attention')}
+                >
+                  {collapsedGroups.attention ? (
+                    <ChevronRight className="og-agents__group-chevron" aria-hidden />
+                  ) : (
+                    <ChevronDown className="og-agents__group-chevron" aria-hidden />
+                  )}
+                  <span>Needs attention ({attentionUnpinned.length})</span>
+                </button>
+                {!collapsedGroups.attention && attentionUnpinned.map(renderCard)}
+              </>
+            )}
+            {runningUnpinned.length > 0 && (
+              <>
+                <button
+                  type="button"
+                  className="og-agents__group-header og-agents__group-header--running"
+                  aria-expanded={!collapsedGroups.running}
+                  data-testid="agents-running-group"
+                  onClick={() => toggleCollapsedGroup('running')}
+                >
+                  {collapsedGroups.running ? (
+                    <ChevronRight className="og-agents__group-chevron" aria-hidden />
+                  ) : (
+                    <ChevronDown className="og-agents__group-chevron" aria-hidden />
+                  )}
+                  <span>Running ({runningUnpinned.length})</span>
+                </button>
+                {!collapsedGroups.running && runningUnpinned.map(renderCard)}
+              </>
+            )}
+            {settledUnpinned.length > 0 && (
+              <>
+                <button
+                  type="button"
+                  className="og-agents__group-header og-agents__group-header--settled"
+                  aria-expanded={!collapsedGroups.settled}
+                  data-testid="agents-settled-group"
+                  onClick={() => toggleCollapsedGroup('settled')}
+                >
+                  {collapsedGroups.settled ? (
+                    <ChevronRight className="og-agents__group-chevron" aria-hidden />
+                  ) : (
+                    <ChevronDown className="og-agents__group-chevron" aria-hidden />
+                  )}
+                  <span>Settled ({settledUnpinned.length})</span>
+                </button>
+                {!collapsedGroups.settled && settledUnpinned.map(renderCard)}
+              </>
+            )}
           </>
         ) : (
           orderedUnpinned.map(renderCard)

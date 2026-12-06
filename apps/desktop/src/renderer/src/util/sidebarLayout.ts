@@ -262,27 +262,29 @@ export function saveExpandedRemotes(repoKey: string, state: Record<string, boole
 
 export interface AgentsGroupCollapsed {
   attention: boolean
+  running: boolean
   settled: boolean
 }
 
 export function loadAgentsGroupCollapsed(repoKey: string): AgentsGroupCollapsed {
   try {
     const raw: unknown = JSON.parse(localStorage.getItem(keyFor(AGENTS_GROUPS_PREFIX, repoKey)) ?? 'null')
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { attention: false, settled: false }
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { attention: false, running: false, settled: false }
     const obj = raw as Record<string, unknown>
     return {
       attention: obj.attention === true,
+      running: obj.running === true,
       settled: obj.settled === true,
     }
   } catch {
-    return { attention: false, settled: false }
+    return { attention: false, running: false, settled: false }
   }
 }
 
 export function saveAgentsGroupCollapsed(repoKey: string, state: AgentsGroupCollapsed): void {
   try {
     const storageKey = keyFor(AGENTS_GROUPS_PREFIX, repoKey)
-    if (!state.attention && !state.settled) localStorage.removeItem(storageKey)
+    if (!state.attention && !state.running && !state.settled) localStorage.removeItem(storageKey)
     else localStorage.setItem(storageKey, JSON.stringify(state))
   } catch {
     // Storage that is full or refused costs group collapse persistence, nothing else.

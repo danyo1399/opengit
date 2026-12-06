@@ -10,6 +10,7 @@ import {
   classifyWorktreeFiles,
   DEFAULT_IGNORED_ARTIFACT_PATTERNS,
   isIgnoredArtifactPath,
+  isRunningAgentSession,
   isSettled,
   matchesArtifactPattern,
   needsAttention,
@@ -17,6 +18,7 @@ import {
   parseIgnoredArtifactPatternsText,
   visibleUntrackedCount,
   worktreeBadges,
+  worktreeGroup,
 } from '../src/shared/worktreeStatus'
 
 const tempDirs: string[] = []
@@ -118,6 +120,38 @@ describe('needsAttention and isSettled', () => {
     expect(isSettled({ ...clean, untrackedChanged: 1 })).toBe(false)
     expect(isSettled({ ...clean, unpushed: 1 })).toBe(false)
     expect(isSettled({ ...clean, mergedIntoDefault: false })).toBe(false)
+  })
+
+  it('classifies clean worktrees with a running agent as running (neither attention nor settled)', () => {
+    expect(needsAttention(clean)).toBe(false)
+    expect(isSettled(clean, { hasRunningAgent: true })).toBe(false)
+    expect(worktreeGroup(clean)).toBe('settled')
+    expect(worktreeGroup(clean, { hasRunningAgent: false })).toBe('settled')
+    expect(worktreeGroup(clean, { hasRunningAgent: true })).toBe('running')
+
+    for (const dirty of [
+      { ...clean, trackedChanged: 1 },
+      { ...clean, untrackedChanged: 1 },
+      { ...clean, unpushed: 1 },
+      { ...clean, mergedIntoDefault: false },
+    ]) {
+      expect(needsAttention(dirty)).toBe(true)
+      expect(isSettled(dirty, { hasRunningAgent: true })).toBe(false)
+      expect(worktreeGroup(dirty, { hasRunningAgent: false })).toBe('attention')
+      expect(worktreeGroup(dirty, { hasRunningAgent: true })).toBe('attention')
+    }
+  })
+
+  it('identifies live running agent sessions vs exited, ended, or plain shells', () => {
+    expect(isRunningAgentSession({ exitCode: null })).toBe(false)
+    expect(isRunningAgentSession({ exitCode: 0, agent: {} })).toBe(false)
+    expect(isRunningAgentSession({ exitCode: 1, agent: { status: { activity: 'working' } } })).toBe(false)
+    expect(isRunningAgentSession({ exitCode: null, agent: { status: { activity: 'ended' } } })).toBe(false)
+
+    expect(isRunningAgentSession({ exitCode: null, agent: {} })).toBe(true)
+    for (const activity of ['ready', 'working', 'waiting', 'done', 'failed'] as const) {
+      expect(isRunningAgentSession({ exitCode: null, agent: { status: { activity } } }), activity).toBe(true)
+    }
   })
 })
 

@@ -2,6 +2,7 @@
 import type { Branch, Worktree } from '@opengit/core'
 import type { SavedAgentSession } from '@shared/types'
 import type { StoreApi } from 'zustand'
+import { isRunningAgentSession } from '@shared/worktreeStatus'
 import { api } from '@renderer/api/client'
 import { liveSessionsOf, useApp } from '@renderer/state/appStore'
 import { syncAutoModeAcrossRepo } from '@renderer/state/actions/refVisibility'
@@ -18,6 +19,24 @@ import { closeTerminal } from './terminal'
 /** The main checkout's path, so git commands survive even when removing the worktree currently open. */
 function mainRepoPath(state: RepoState): string {
   return state.worktrees.find((item) => item.isMain)?.path ?? state.info?.mainWorktreePath ?? state.path
+}
+
+/** Count live AI agent sessions currently running in `worktreePath`. */
+function runningAgentsInWorktree(worktreePath: string): number {
+  let count = 0
+  for (const [repoPath, repoStore] of Object.entries(useApp.getState().repoStores)) {
+    for (const tab of repoStore.getState().terminals) {
+      if (!samePath(tab.cwd ?? repoPath, worktreePath)) continue
+      if (isRunningAgentSession(tab)) count++
+    }
+  }
+  return count
+}
+
+function runningAgentWarning(count: number): string {
+  if (count === 1) return ' An AI agent session is currently running in this worktree and will be closed.'
+  if (count > 1) return ` ${count} AI agent sessions are currently running in this worktree and will be closed.`
+  return ''
 }
 
 /** Close any terminal shells whose working directory is inside `worktreePath`, returning resumable sessions that were running there. */
@@ -222,9 +241,10 @@ export async function addWorktreeFromBranch(store: StoreApi<RepoState>, branch: 
 }
 
 export async function removeWorktree(store: StoreApi<RepoState>, worktree: Worktree): Promise<boolean> {
+  const runningAgents = runningAgentsInWorktree(worktree.path)
   const choice = await prompt<boolean>({
     title: `Remove the worktree "${worktree.name}"?`,
-    description: 'Its folder and its checkout are deleted from this computer. The branch and its commits are kept.',
+    description: `Its folder and its checkout are deleted from this computer. The branch and its commits are kept.${runningAgentWarning(runningAgents)}`,
     fields: [{ name: 'force', type: 'checkbox', label: 'Remove it even if it has uncommitted or unpushed changes', value: false }],
     danger: true,
     submitLabel: 'Remove worktree',
@@ -262,11 +282,13 @@ export async function removeWorktreeAndDeleteBranch(store: StoreApi<RepoState>, 
       ? head.sha
       : undefined
   const merged = branch && compareSha ? await api.git.isAncestor(targetRepo, branch.sha, compareSha).catch(() => false) : false
+  const runningAgents = runningAgentsInWorktree(worktree.path)
+  const warning = runningAgentWarning(runningAgents)
   const choice = await prompt<{ force: boolean; remotes: LinkedRemoteBranch[] }>({
     title: `Remove "${worktree.name}" and delete "${branchName}"?`,
     description: merged
-      ? `Its folder and its checkout are deleted from this computer, and the local branch "${branchName}" is deleted.`
-      : `Its folder and its checkout are deleted from this computer, and the local branch "${branchName}" has commits that are not merged. They will no longer be reachable from any branch.`,
+      ? `Its folder and its checkout are deleted from this computer, and the local branch "${branchName}" is deleted.${warning}`
+      : `Its folder and its checkout are deleted from this computer, and the local branch "${branchName}" has commits that are not merged. They will no longer be reachable from any branch.${warning}`,
     fields: [
       { name: 'force', type: 'checkbox', label: 'Remove it even if it has uncommitted or unpushed changes', value: false },
       ...linkedRemotes.map((remote) => ({

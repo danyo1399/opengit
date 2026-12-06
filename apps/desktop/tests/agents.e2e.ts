@@ -2260,4 +2260,103 @@ describe('severity-aware badges and needs attention filter', () => {
     await expect.poll(() => allThreeCard.getByTestId('worktree-badge-untracked').count()).toBe(0)
     await expect.poll(() => attentionChip.innerText()).toBe('Needs attention (3)')
   })
+
+  test('places a clean worktree with a running agent in a Running group rather than Settled or Needs attention', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+    })
+    const startedFile = fixture.path('agent-started')
+    const stopFile = fixture.path('stop-agent')
+    const agent = fixture.path('clean-running-agent')
+    await fs.writeFile(
+      agent,
+      [
+        '#!/bin/sh',
+        `printf started > ${JSON.stringify(startedFile)}`,
+        `while [ ! -f ${JSON.stringify(stopFile)} ]; do sleep 0.05; done`,
+        '',
+      ].join('\n'),
+    )
+    await fs.chmod(agent, 0o755)
+
+    const wtOther = fixture.path('repo.worktrees/wt-other')
+    fixture.git(['worktree', 'add', '-b', 'feat-other', wtOther])
+    const realMain = await fs.realpath(fixture.dir)
+    const realOther = await fs.realpath(wtOther)
+
+    app = await launchApp({ openPath: fixture.dir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('graph-row').first().waitFor()
+
+    // Start the clean running agent in a new worktree (no files created inside the worktree).
+    const dialog = await askForAgent(page, `${agent}; exit`)
+    await dialog.getByTestId('session-new-branch').fill('wt-running')
+    await dialog.getByRole('button', { name: 'Start an Agent Session' }).click()
+
+    const wtRunning = await worktreeOf(fixture, 'wt-running')
+    await waitFor(() => exists(startedFile), (ready) => ready, 'the clean running agent to start')
+
+    const runningCard = cardOf(page, wtRunning)
+    const mainCard = cardOf(page, realMain)
+    const otherCard = cardOf(page, realOther)
+    await runningCard.waitFor()
+
+    // 1. Running with 0 changed files: neither settled nor needs attention.
+    await expect.poll(() => page.getByTestId('agents-running-group').innerText()).toBe('Running (1)')
+    expect(await page.getByTestId('agents-settled-group').innerText()).toBe('Settled (2)')
+    expect(await page.getByTestId('agents-attention-group').count()).toBe(0)
+    expect(await runningCard.getAttribute('data-settled')).toBeNull()
+    expect(await mainCard.getAttribute('data-settled')).toBe('true')
+    expect(await otherCard.getAttribute('data-settled')).toBe('true')
+
+    await expect
+      .poll(async () => page.getByTestId('agent-card').evaluateAll((els) => els.map((el) => el.getAttribute('data-checkout'))))
+      .toEqual([wtRunning, realMain, realOther])
+
+    const attentionChip = page.getByTestId('agents-attention-filter')
+    expect(await attentionChip.innerText()).toBe('Needs attention (0)')
+    await attentionChip.click()
+    await expect.poll(() => page.getByTestId('agent-card').count()).toBe(0)
+    await attentionChip.click()
+    await expect.poll(() => page.getByTestId('agent-card').count()).toBe(3)
+
+    // Collapsing Settled keeps the running worktree visible.
+    await page.getByTestId('agents-settled-group').click()
+    await expect.poll(() => page.getByTestId('agent-card').count()).toBe(1)
+    expect(await runningCard.isVisible()).toBe(true)
+    await page.getByTestId('agents-settled-group').click()
+    await expect.poll(() => page.getByTestId('agent-card').count()).toBe(3)
+
+    // Worktree removal warns that a running AI agent session will be closed.
+    await runningCard.getByRole('button', { name: 'Worktree actions' }).click()
+    await page.getByRole('menuitem', { name: 'Remove this worktree' }).click()
+    const removeDialog = page.getByRole('dialog')
+    await expect.poll(() => removeDialog.innerText()).toContain('An AI agent session is currently running in this worktree and will be closed.')
+    await removeDialog.getByRole('button', { name: 'Cancel' }).click()
+
+    // 2. Dirtying wt-other populates all three groups: Needs attention -> Running -> Settled.
+    await fs.writeFile(path.join(wtOther, 'wip.txt'), 'wip\n')
+    await expect.poll(() => page.getByTestId('agents-attention-group').innerText(), { timeout: 15_000 }).toBe('Needs attention (1)')
+    expect(await page.getByTestId('agents-running-group').innerText()).toBe('Running (1)')
+    expect(await page.getByTestId('agents-settled-group').innerText()).toBe('Settled (1)')
+    await expect
+      .poll(async () => page.getByTestId('agent-card').evaluateAll((els) => els.map((el) => el.getAttribute('data-checkout'))))
+      .toEqual([realOther, wtRunning, realMain])
+
+    await page.getByTestId('agents-running-group').click()
+    await expect.poll(() => page.getByTestId('agent-card').count()).toBe(2)
+    await page.getByTestId('agents-running-group').click()
+    await expect.poll(() => page.getByTestId('agent-card').count()).toBe(3)
+
+    // 3. Once the agent exits with 0 changed files, the worktree settles into Settled.
+    await fs.writeFile(stopFile, '')
+    await expect.poll(() => page.getByTestId('agents-running-group').count(), { timeout: 15_000 }).toBe(0)
+    await expect.poll(() => page.getByTestId('agents-settled-group').innerText()).toBe('Settled (2)')
+    expect(await runningCard.getAttribute('data-settled')).toBe('true')
+    await expect
+      .poll(async () => page.getByTestId('agent-card').evaluateAll((els) => els.map((el) => el.getAttribute('data-checkout'))))
+      .toEqual([realOther, realMain, wtRunning])
+  })
 })
