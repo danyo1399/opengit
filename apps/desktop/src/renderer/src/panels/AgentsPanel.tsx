@@ -5,7 +5,7 @@
  * folder, so the work goes on where it can be watched beside the graph.
  */
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type MouseEvent as ReactMouseEvent } from 'react'
-import { Bell, EllipsisVertical, Folder, GitBranch, House, ListFilter, Lock, MessageSquare, MessageSquarePlus, Pin, PinOff, Plug, Plus, Search, X, Zap } from 'lucide-react'
+import { Bell, ChevronDown, ChevronRight, EllipsisVertical, Folder, GitBranch, House, ListFilter, Lock, MessageSquare, MessageSquarePlus, Pin, PinOff, Plug, Plus, Search, X, Zap } from 'lucide-react'
 import type { Worktree } from '@opengit/core'
 import type { AgentInfo, CheckoutSummary, PullRequest, SavedAgentSession } from '@shared/types'
 import { api, errorMessage } from '@renderer/api/client'
@@ -20,7 +20,8 @@ import { useForge, type Proposals } from '@renderer/state/forge'
 import { useRepoPullRequests } from '@renderer/state/graphGitHub'
 import { useRepo, useRepoStore, type TerminalTab } from '@renderer/state/repoStore'
 import { openMenuAt, toast, type MenuItem } from '@renderer/state/uiStore'
-import { aheadBehind, baseName } from '@renderer/util/format'
+import { baseName } from '@renderer/util/format'
+import { isSettled, needsAttention, visibleUntrackedCount, worktreeBadges } from '@shared/worktreeStatus'
 import {
   isWorktreePinned,
   loadPinnedWorktrees,
@@ -37,12 +38,14 @@ import { Button, IconButton } from '@renderer/ui/Button'
 import { PullRequestPill } from '@renderer/ui/PullRequestPill'
 import { AgentPluginsPopover } from './AgentPlugins'
 
-type Filter = 'all' | 'sessions' | 'changes' | 'current'
+type Filter = 'all' | 'attention' | 'sessions' | 'changes' | 'current'
 
 const WORKTREE_FILTER_KEY = 'opengit.worktree-filter'
+const SHOW_IGNORED_ARTIFACTS_KEY = 'opengit.worktree-show-ignored-artifacts'
 
 const FILTERS: readonly (readonly [Filter, string])[] = [
   ['all', 'All worktrees'],
+  ['attention', 'Needs attention'],
   ['sessions', 'With an agent session'],
   ['changes', 'With changes'],
   ['current', 'This checkout'],
@@ -62,6 +65,22 @@ function saveWorktreeFilter(filter: Filter): void {
     localStorage.setItem(WORKTREE_FILTER_KEY, filter)
   } catch {
     // Remembering the filter is a convenience only.
+  }
+}
+
+function loadShowIgnoredArtifacts(): boolean {
+  try {
+    return localStorage.getItem(SHOW_IGNORED_ARTIFACTS_KEY) === 'true'
+  } catch {
+    return false
+  }
+}
+
+function saveShowIgnoredArtifacts(show: boolean): void {
+  try {
+    localStorage.setItem(SHOW_IGNORED_ARTIFACTS_KEY, String(show))
+  } catch {
+    // Remembering the toggle is a convenience only.
   }
 }
 
@@ -276,6 +295,8 @@ function WorktreeCard({
   forge,
   selected,
   pinned,
+  settled,
+  showIgnoredArtifacts,
   isCurrent,
   agents,
   onSelect,
@@ -302,6 +323,8 @@ function WorktreeCard({
   forge?: Proposals | null
   selected: boolean
   pinned: boolean
+  settled: boolean
+  showIgnoredArtifacts: boolean
   isCurrent: boolean
   agents: readonly AgentInfo[]
   onSelect: () => void
@@ -368,13 +391,14 @@ function WorktreeCard({
     event.stopPropagation()
     openMenuAt(event.clientX, event.clientY, items)
   }
-  const changes = [checkout.changed > 0 ? `${checkout.changed} changed` : '', aheadBehind(checkout.ahead, checkout.behind)].filter(Boolean).join(' · ')
+  const badges = worktreeBadges(checkout, { showIgnoredArtifacts })
   return (
     <div
-      className={cx('og-wtcard', selected && 'og-wtcard--selected', pinned && 'og-wtcard--pinned')}
+      className={cx('og-wtcard', selected && 'og-wtcard--selected', pinned && 'og-wtcard--pinned', settled && 'og-wtcard--settled')}
       data-testid="agent-card"
       data-checkout={checkout.path}
       data-pinned={pinned ? 'true' : undefined}
+      data-settled={settled ? 'true' : undefined}
       role="button"
       tabIndex={0}
       aria-pressed={selected}
@@ -426,12 +450,21 @@ function WorktreeCard({
         <span className="og-truncate" data-tip={checkout.path}>
           {folder}
         </span>
-        {changes && (
-          <span className="og-wtcard__changes" data-testid="agent-card-changes">
-            {changes}
-          </span>
-        )}
       </div>
+      {badges.length > 0 && (
+        <div className="og-wtcard__badges" data-testid="agent-card-changes">
+          {badges.map((badge) => (
+            <span
+              key={badge.kind}
+              className={cx('og-wtcard__badge', `og-wtcard__badge--${badge.kind}`)}
+              data-testid={`worktree-badge-${badge.kind}`}
+              data-tip={badge.tip}
+            >
+              {badge.label}
+            </span>
+          ))}
+        </div>
+      )}
       {pullRequest && (
         <div
           className="og-wtcard__pr"
@@ -502,6 +535,13 @@ export function AgentsPanel() {
     saveWorktreeFilter(next)
     chooseFilter(next)
   }
+  const [showIgnoredArtifacts, chooseShowIgnoredArtifacts] = useState<boolean>(loadShowIgnoredArtifacts)
+  const setShowIgnoredArtifacts = (next: boolean) => {
+    saveShowIgnoredArtifacts(next)
+    chooseShowIgnoredArtifacts(next)
+  }
+  const [attentionCollapsed, setAttentionCollapsed] = useState(false)
+  const [settledCollapsed, setSettledCollapsed] = useState(false)
   const [searching, setSearching] = useState(false)
   const [plugins, setPlugins] = useState(false)
   const [query, setQuery] = useState('')
@@ -512,6 +552,7 @@ export function AgentsPanel() {
   const forge = useForge(repoPath)
   // The default agent follows the settings: a session started with another makes that one the default.
   const settingsAgent = useApp((state) => state.settings.agents.defaultAgent)
+  const ignoredArtifactPatterns = useApp((state) => state.settings.agents.ignoredArtifactPatterns)
 
   const load = useCallback(async () => {
     try {
@@ -521,7 +562,7 @@ export function AgentsPanel() {
       setError(errorMessage(cause))
     }
   }, [repoPath])
-  useEffect(() => void load(), [load, status, head, tabs, sessions])
+  useEffect(() => void load(), [load, status, head, tabs, sessions, ignoredArtifactPatterns])
   // A worktree reports nothing by itself: look again from time to time, and more often while an agent works in one.
   const working = Object.values(sessions).some((list) => list.some(({ tab }) => tab.exitCode === null))
   useEffect(() => {
@@ -626,10 +667,16 @@ export function AgentsPanel() {
     setPinnedWorktrees(next)
   }
 
+  const attentionCount = (checkouts ?? []).filter((checkout) => needsAttention(checkout)).length
+  const totalIgnored = (checkouts ?? []).reduce((sum, checkout) => sum + checkout.ignoredUntrackedCount, 0)
+
   const wanted = (checkout: CheckoutSummary) => {
     if (filter === 'current') return isCurrent(checkout)
+    if (filter === 'attention') return needsAttention(checkout)
     if (filter === 'sessions') return sessionsFor(checkout).length > 0 || pausedFor(checkout).length > 0
-    if (filter === 'changes') return checkout.changed + checkout.ahead + checkout.behind > 0
+    if (filter === 'changes') {
+      return checkout.trackedChanged + visibleUntrackedCount(checkout, showIgnoredArtifacts) + checkout.unpushed + checkout.ahead + checkout.behind > 0
+    }
     return true
   }
   const text = query.trim().toLowerCase()
@@ -645,6 +692,11 @@ export function AgentsPanel() {
   )
   const pinnedShown = shown.filter((checkout) => isWorktreePinned(pinnedWorktrees, checkout.path))
   const unpinnedShown = shown.filter((checkout) => !isWorktreePinned(pinnedWorktrees, checkout.path))
+  const attentionUnpinned = unpinnedShown.filter((checkout) => needsAttention(checkout))
+  const settledUnpinned = unpinnedShown.filter((checkout) => isSettled(checkout))
+  const orderedUnpinned = filter === 'attention' ? unpinnedShown : [...attentionUnpinned, ...settledUnpinned]
+  const showSmartGroups = filter !== 'attention' && attentionUnpinned.length > 0 && settledUnpinned.length > 0
+
   const renderCard = (checkout: CheckoutSummary) => (
     <WorktreeCard
       key={checkout.path}
@@ -655,6 +707,8 @@ export function AgentsPanel() {
       forge={forge}
       selected={isSelected(checkout)}
       pinned={isWorktreePinned(pinnedWorktrees, checkout.path)}
+      settled={isSettled(checkout)}
+      showIgnoredArtifacts={showIgnoredArtifacts}
       isCurrent={isCurrent(checkout)}
       agents={agents}
       onSelect={() => select(checkout)}
@@ -735,16 +789,28 @@ export function AgentsPanel() {
         <IconButton
           icon={ListFilter}
           label="Filter worktrees"
-          tip={FILTERS.find(([value]) => value === filter)?.[1]}
+          tip={filter === 'attention' ? `Needs attention (${attentionCount})` : FILTERS.find(([value]) => value === filter)?.[1]}
           size="sm"
           className={cx(filter !== 'all' && 'og-btn--on')}
           onClick={(event) => {
             const rect = event.currentTarget.getBoundingClientRect()
-            openMenuAt(
-              rect.left,
-              rect.bottom + 2,
-              FILTERS.map(([value, label]) => ({ label, checked: filter === value, onSelect: () => setFilter(value) })),
-            )
+            openMenuAt(rect.left, rect.bottom + 2, [
+              ...FILTERS.map(([value, label]) => ({
+                label: value === 'attention' ? `${label} (${attentionCount})` : label,
+                checked: filter === value,
+                onSelect: () => setFilter(value),
+              })),
+              { type: 'separator' },
+              {
+                label: 'Show ignored artifacts',
+                checked: showIgnoredArtifacts,
+                onSelect: () => setShowIgnoredArtifacts(!showIgnoredArtifacts),
+              },
+              {
+                label: 'Configure ignored patterns…',
+                onSelect: () => useApp.getState().showPreferences('agents'),
+              },
+            ])
           }}
           data-testid="agents-filter"
         />
@@ -782,13 +848,75 @@ export function AgentsPanel() {
           data-testid="quick-agent-session"
         />
       </div>
+      <div className="og-agents__filterbar">
+        <button
+          type="button"
+          className={cx(
+            'og-agents__chip',
+            filter === 'attention' && 'og-agents__chip--active',
+            attentionCount > 0 && 'og-agents__chip--has-items',
+          )}
+          aria-pressed={filter === 'attention'}
+          data-testid="agents-attention-filter"
+          onClick={() => setFilter(filter === 'attention' ? 'all' : 'attention')}
+        >
+          Needs attention ({attentionCount})
+        </button>
+        {(totalIgnored > 0 || showIgnoredArtifacts) && (
+          <button
+            type="button"
+            className={cx('og-agents__chip og-agents__chip--muted', showIgnoredArtifacts && 'og-agents__chip--active')}
+            aria-pressed={showIgnoredArtifacts}
+            data-testid="agents-show-ignored"
+            data-tip="Include ignored artifact directories in untracked file counts"
+            onClick={() => setShowIgnoredArtifacts(!showIgnoredArtifacts)}
+          >
+            Show ignored artifacts
+          </button>
+        )}
+      </div>
       <div className="og-agents__cards">
         {error && <div className="og-side__note">{error}</div>}
         {!error && !checkouts && <div className="og-side__note">Looking at the worktrees…</div>}
         {checkouts && shown.length === 0 && <div className="og-side__note">No worktree matches.</div>}
         {pinnedShown.map(renderCard)}
         {pinnedShown.length > 0 && unpinnedShown.length > 0 && <div className="og-agents__pin-divider" role="separator" />}
-        {unpinnedShown.map(renderCard)}
+        {showSmartGroups ? (
+          <>
+            <button
+              type="button"
+              className="og-agents__group-header og-agents__group-header--attention"
+              aria-expanded={!attentionCollapsed}
+              data-testid="agents-attention-group"
+              onClick={() => setAttentionCollapsed(!attentionCollapsed)}
+            >
+              {attentionCollapsed ? (
+                <ChevronRight className="og-agents__group-chevron" aria-hidden />
+              ) : (
+                <ChevronDown className="og-agents__group-chevron" aria-hidden />
+              )}
+              <span>Needs attention ({attentionUnpinned.length})</span>
+            </button>
+            {!attentionCollapsed && attentionUnpinned.map(renderCard)}
+            <button
+              type="button"
+              className="og-agents__group-header og-agents__group-header--settled"
+              aria-expanded={!settledCollapsed}
+              data-testid="agents-settled-group"
+              onClick={() => setSettledCollapsed(!settledCollapsed)}
+            >
+              {settledCollapsed ? (
+                <ChevronRight className="og-agents__group-chevron" aria-hidden />
+              ) : (
+                <ChevronDown className="og-agents__group-chevron" aria-hidden />
+              )}
+              <span>Settled ({settledUnpinned.length})</span>
+            </button>
+            {!settledCollapsed && settledUnpinned.map(renderCard)}
+          </>
+        ) : (
+          orderedUnpinned.map(renderCard)
+        )}
       </div>
     </div>
   )

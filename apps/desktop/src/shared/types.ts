@@ -114,6 +114,8 @@ export interface AgentSettings {
   chatMinimalView: boolean
   /** Show the sessions list beside the active conversation in agent chat. */
   chatSessionsSidebar?: boolean
+  /** Untracked directory or glob patterns excluded from worktree change counts by default. */
+  ignoredArtifactPatterns: string[]
   /** Per-agent configuration settings, keyed by known agent id. */
   configs: Record<string, AgentConfig>
 }
@@ -266,6 +268,16 @@ export interface CheckoutSummary {
   missing: boolean
   /** Files changed there, staged or not, and untracked ones. */
   changed: number
+  /** Tracked files changed (modified, staged, added, deleted, renamed, conflicted). */
+  trackedChanged: number
+  /** Non-ignored untracked files (excluding configured regenerable artifact patterns). */
+  untrackedChanged: number
+  /** Untracked files excluded by the configured ignored-artifact patterns. */
+  ignoredUntrackedCount: number
+  /** Commits not present on the branch's upstream (or on the repo's default branch when there is no upstream). */
+  unpushed: number
+  /** True when the checkout's branch/HEAD is fully merged into (or is) the repo's default branch. */
+  mergedIntoDefault: boolean
   /** Breakdown of `changed` by kind, for WIP rows and tooltips. */
   changes?: ChangeCounts
   ahead: number

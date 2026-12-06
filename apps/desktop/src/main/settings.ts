@@ -15,6 +15,7 @@ import {
   type SettingsPatch,
 } from '../shared/settings'
 import type { AiSettings, AppSettings, ThemeId } from '../shared/types'
+import { normalizeIgnoredArtifactPatterns } from '../shared/worktreeStatus'
 import { logger } from './log'
 import { activeProfileDataDir } from './profiles'
 
@@ -104,6 +105,7 @@ export async function loadSettings(): Promise<AppSettings> {
       chatAccess: validAgentAccess(rawAccess),
       chatMinimalView: typeof cleanAgents.chatMinimalView === 'boolean' ? cleanAgents.chatMinimalView : base.agents.chatMinimalView,
       chatSessionsSidebar: typeof cleanAgents.chatSessionsSidebar === 'boolean' ? cleanAgents.chatSessionsSidebar : base.agents.chatSessionsSidebar,
+      ignoredArtifactPatterns: normalizeIgnoredArtifactPatterns(cleanAgents.ignoredArtifactPatterns),
       configs: normalizeAgentConfigs(cleanAgents.configs),
     },
   }

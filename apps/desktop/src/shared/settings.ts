@@ -1,4 +1,7 @@
 import type { AgentConfig, AgentSettings, AiApiProtocol, AiCustomModel, AiModelRef, AiProviderConfig, AiSettings, AppSettings, CustomTerminalConfig, GraphSettings, PreviewFeatureSettings, ThemeId } from './types'
+import { DEFAULT_IGNORED_ARTIFACT_PATTERNS, normalizeIgnoredArtifactPatterns } from './worktreeStatus'
+
+export { DEFAULT_IGNORED_ARTIFACT_PATTERNS, normalizeIgnoredArtifactPatterns }
 
 /** A settings update: every part is optional, including the nested groups. */
 export type SettingsPatch = Partial<Omit<AppSettings, 'graph' | 'ai' | 'agents' | 'customTerminal' | 'previewFeatures'>> & {
@@ -149,6 +152,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     chatAccess: 'ask',
     chatMinimalView: false,
     chatSessionsSidebar: false,
+    ignoredArtifactPatterns: [...DEFAULT_IGNORED_ARTIFACT_PATTERNS],
     configs: {},
   },
 }

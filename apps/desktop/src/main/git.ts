@@ -1,6 +1,7 @@
 import * as core from '@opengit/core/git'
-import type { GitProgress, ProgressCallback } from '@opengit/core'
+import type { GitProgress, ProgressCallback, Worktree } from '@opengit/core'
 import type { CheckoutSummary } from '../shared/types'
+import { classifyWorktreeFiles, DEFAULT_IGNORED_ARTIFACT_PATTERNS } from '../shared/worktreeStatus'
 import type { GitApi } from '../shared/api'
 import type { RepoManager } from './repos'
 
@@ -29,6 +30,8 @@ export interface GitApiContext {
   onProgress: (repoPath: string, progress: GitProgress) => void
   /** Told when git could not sign in to a remote; see `retryingSignIn`. */
   signIn?: SignInRecovery
+  /** Configured untracked artifact patterns to ignore by default in checkout summaries. */
+  getIgnoredArtifactPatterns?: () => Promise<readonly string[]>
 }
 
 /** What can be done when git could not sign in to a remote with a token opengit gave it. */
@@ -73,6 +76,93 @@ export async function retryingSignIn<T>(recovery: SignInRecovery | undefined, ru
   }
 }
 
+interface ResolvedDefaultBranch {
+  name: string
+  remoteRef: string | null
+  localRef: string | null
+  shas: Set<string>
+  refShas: Map<string, string>
+}
+
+/** Resolve the repository's default branch (remote tracking ref and/or local branch) for unpushed and merged checks. */
+async function resolveDefaultBranch(repo: core.Repo, worktrees: readonly Worktree[]): Promise<ResolvedDefaultBranch | null> {
+  const remoteList = await repo.run(['remote'], { allowFailure: true })
+  const remotes = remoteList.exitCode === 0 ? remoteList.stdout.split('\n').map((line) => line.trim()).filter(Boolean) : []
+  const defaultRemote = remotes.includes('origin') ? 'origin' : remotes[0]
+
+  let name: string | null = null
+  let remoteRef: string | null = null
+  const shas = new Set<string>()
+  const refShas = new Map<string, string>()
+
+  const remember = (ref: string, sha: string | null): boolean => {
+    if (!sha) return false
+    shas.add(sha)
+    refShas.set(ref, sha)
+    return true
+  }
+
+  if (defaultRemote) {
+    const symbolic = await core.getDefaultBranch(repo, defaultRemote)
+    if (symbolic) {
+      const candidateRef = `refs/remotes/${defaultRemote}/${symbolic}`
+      if (remember(candidateRef, await core.revParse(repo, candidateRef))) {
+        name = symbolic
+        remoteRef = candidateRef
+      }
+    }
+    if (!remoteRef) {
+      for (const candidate of ['main', 'master']) {
+        const candidateRef = `refs/remotes/${defaultRemote}/${candidate}`
+        if (remember(candidateRef, await core.revParse(repo, candidateRef))) {
+          name = candidate
+          remoteRef = candidateRef
+          break
+        }
+      }
+    }
+  }
+
+  let localRef: string | null = null
+  const localCandidates = name ? [name] : ['main', 'master']
+  for (const candidate of localCandidates) {
+    const candidateRef = `refs/heads/${candidate}`
+    if (remember(candidateRef, await core.revParse(repo, candidateRef))) {
+      if (!name) name = candidate
+      localRef = candidateRef
+      break
+    }
+  }
+
+  if (!name) {
+    const mainBranch = worktrees.find((worktree) => worktree.isMain)?.branch
+    if (mainBranch) {
+      const candidateRef = `refs/heads/${mainBranch}`
+      if (remember(candidateRef, await core.revParse(repo, candidateRef))) {
+        name = mainBranch
+        localRef = candidateRef
+      }
+    }
+  }
+
+  if (!name || (!remoteRef && !localRef)) return null
+  return { name, remoteRef, localRef, shas, refShas }
+}
+
+/** Count commits reachable from `sha` that are not reachable from `baseRef`. */
+async function countUnpushed(
+  repo: core.Repo,
+  baseRef: string,
+  sha: string,
+  refShas: ReadonlyMap<string, string>,
+): Promise<number> {
+  if (refShas.get(baseRef) === sha) return 0
+  const out = await repo.run(['rev-list', '--count', '--end-of-options', `${baseRef}..${sha}`], { allowFailure: true })
+  if (out.exitCode !== 0) return 0
+  const count = Number.parseInt(out.stdout.trim(), 10)
+  return Number.isFinite(count) && count >= 0 ? count : 0
+}
+
 export function createGitApi(context: GitApiContext): GitApi {
   const repo = (repoPath: string) => context.repos.get(repoPath)
   /** Forward `--progress` output of a repository's network operations. */
@@ -92,10 +182,43 @@ export function createGitApi(context: GitApiContext): GitApi {
     worktrees: async (p) => core.listWorktrees(await repo(p)),
     checkouts: async (p) => {
       const current = await repo(p)
+      const list = (await core.listWorktrees(current)).filter((worktree) => !worktree.isBare)
+      const [defaultBranch, ignoredPatterns] = await Promise.all([
+        resolveDefaultBranch(current, list),
+        context.getIgnoredArtifactPatterns
+          ? context.getIgnoredArtifactPatterns()
+          : Promise.resolve(DEFAULT_IGNORED_ARTIFACT_PATTERNS),
+      ])
+
+      const uniqueTargets = defaultBranch
+        ? [defaultBranch.remoteRef, defaultBranch.localRef].filter((ref, index, refs): ref is string => {
+            if (!ref) return false
+            const sha = defaultBranch.refShas.get(ref)
+            return refs.findIndex((other) => other && defaultBranch.refShas.get(other) === sha) === index
+          })
+        : []
+
       // What goes on in a checkout is only known by looking at it, so each is opened for itself.
       const summarise = async (wtPath: string, name: string, isMain: boolean, locked = false): Promise<CheckoutSummary> => {
         const own = await core.openRepo(wtPath)
-        if (!own) return { path: wtPath, name, sha: '', isMain, locked, missing: true, changed: 0, ahead: 0, behind: 0 }
+        if (!own) {
+          return {
+            path: wtPath,
+            name,
+            sha: '',
+            isMain,
+            locked,
+            missing: true,
+            changed: 0,
+            trackedChanged: 0,
+            untrackedChanged: 0,
+            ignoredUntrackedCount: 0,
+            unpushed: 0,
+            mergedIntoDefault: true,
+            ahead: 0,
+            behind: 0,
+          }
+        }
         const status = await core.getStatus(own)
         const changes = { modified: 0, added: 0, deleted: 0, conflicted: 0 }
         for (const file of status.files) {
@@ -104,21 +227,50 @@ export function createGitApi(context: GitApiContext): GitApi {
           else if (file.kind === 'deleted') changes.deleted++
           else changes.modified++
         }
+        const { trackedChanged, untrackedChanged, ignoredUntrackedCount } = classifyWorktreeFiles(status.files, ignoredPatterns)
+        const branch = status.head.type === 'branch' || status.head.type === 'unborn' ? status.head.name : undefined
+        const sha = status.head.type === 'unborn' ? '' : status.head.sha
+
+        let unpushed = 0
+        if (sha) {
+          if (status.branch?.upstream && !status.branch.gone) {
+            unpushed = status.branch.ahead
+          } else if (defaultBranch) {
+            const compareRef = branch === defaultBranch.name ? defaultBranch.remoteRef : (defaultBranch.remoteRef ?? defaultBranch.localRef)
+            if (compareRef) unpushed = await countUnpushed(current, compareRef, sha, defaultBranch.refShas)
+          }
+        }
+
+        let mergedIntoDefault = true
+        if (sha && defaultBranch && branch !== defaultBranch.name && !defaultBranch.shas.has(sha)) {
+          mergedIntoDefault = false
+          for (const targetRef of uniqueTargets) {
+            if (await core.isAncestor(current, sha, targetRef).catch(() => false)) {
+              mergedIntoDefault = true
+              break
+            }
+          }
+        }
+
         return {
           path: wtPath,
           name,
-          branch: status.head.type === 'branch' || status.head.type === 'unborn' ? status.head.name : undefined,
-          sha: status.head.type === 'unborn' ? '' : status.head.sha,
+          branch,
+          sha,
           isMain,
           locked,
           missing: false,
           changed: status.files.length,
+          trackedChanged,
+          untrackedChanged,
+          ignoredUntrackedCount,
+          unpushed,
+          mergedIntoDefault,
           changes,
           ahead: status.branch?.ahead ?? 0,
           behind: status.branch?.behind ?? 0,
         }
       }
-      const list = (await core.listWorktrees(current)).filter((worktree) => !worktree.isBare)
       return Promise.all(list.map((worktree) => summarise(worktree.path, worktree.name, worktree.isMain, worktree.locked)))
     },
     log: async (p, options) => core.getLog(await repo(p), options),

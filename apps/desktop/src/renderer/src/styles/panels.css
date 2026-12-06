@@ -1376,6 +1376,88 @@ body.og-resizing-row * {
   background: var(--bg-raised);
 }
 
+.og-agents__filterbar {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 0 10px 6px;
+}
+
+.og-agents__chip {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid var(--border-soft);
+  border-radius: 11px;
+  background: var(--bg-raised);
+  color: var(--text-muted);
+  font-size: var(--font-size-xs);
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background 0.12s var(--ease),
+    border-color 0.12s var(--ease),
+    color 0.12s var(--ease);
+}
+
+.og-agents__chip:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.og-agents__chip--has-items {
+  color: var(--text);
+}
+
+.og-agents__chip--muted {
+  color: var(--text-faint);
+}
+
+.og-agents__chip--active,
+.og-agents__chip--active:hover {
+  border-color: color-mix(in srgb, var(--accent) 50%, transparent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.og-agents__group-header {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  padding: 4px 2px 2px;
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  text-align: left;
+  cursor: pointer;
+}
+
+.og-agents__group-header:hover {
+  color: var(--text);
+}
+
+.og-agents__group-header--settled {
+  color: var(--text-faint);
+  margin-top: 2px;
+}
+
+.og-agents__group-chevron {
+  width: 12px;
+  height: 12px;
+  flex: none;
+}
+
 .og-agents__cards {
   display: flex;
   flex: 1;
@@ -1413,6 +1495,24 @@ body.og-resizing-row * {
 
 .og-wtcard--selected {
   border-color: var(--accent);
+}
+
+.og-wtcard--settled {
+  background: color-mix(in srgb, var(--bg-raised) 55%, transparent);
+  border-color: color-mix(in srgb, var(--border-soft) 65%, transparent);
+}
+
+.og-wtcard--settled:hover {
+  background: var(--bg-hover);
+}
+
+.og-wtcard--settled .og-wtcard__name {
+  color: var(--text-muted);
+  font-weight: 600;
+}
+
+.og-wtcard--settled .og-wtcard__folder {
+  color: var(--text-faint);
 }
 
 .og-wtcard:focus-visible {
@@ -1474,12 +1574,46 @@ body.og-resizing-row * {
   font-size: var(--font-size-sm);
 }
 
-.og-wtcard__changes {
-  flex: none;
-  margin-left: auto;
-  padding-right: 4px;
-  color: var(--text-faint);
+.og-wtcard__badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  padding-top: 1px;
+}
+
+.og-wtcard__badge {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border: 1px solid transparent;
+  border-radius: 9px;
   font-size: var(--font-size-xs);
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.og-wtcard__badge--unpushed {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-weight: 700;
+}
+
+.og-wtcard__badge--tracked {
+  background: color-mix(in srgb, var(--warning) 18%, transparent);
+  border-color: color-mix(in srgb, var(--warning) 42%, transparent);
+  color: var(--warning);
+  font-weight: 600;
+}
+
+.og-wtcard__badge--untracked {
+  background: var(--bg-active);
+  border-color: var(--border-soft);
+  color: var(--text-muted);
+  font-weight: 500;
 }
 
 .og-wtcard__pr {

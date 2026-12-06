@@ -115,7 +115,12 @@ export async function startApi(): Promise<ApiHandle> {
       },
     },
     repo,
-    git: createGitApi({ repos, signIn, onProgress: (repoPath, progress) => broadcast('git:progress', { repoPath, progress }) }),
+    git: createGitApi({
+      repos,
+      signIn,
+      onProgress: (repoPath, progress) => broadcast('git:progress', { repoPath, progress }),
+      getIgnoredArtifactPatterns: async () => (await loadSettings()).agents.ignoredArtifactPatterns,
+    }),
     github: createGitHubApi({ onHosts: (hosts) => broadcast('github:hosts', { hosts }), accounts: githubAccounts }),
     gitlab: createGitLabApi(),
     azure: createAzureApi(),

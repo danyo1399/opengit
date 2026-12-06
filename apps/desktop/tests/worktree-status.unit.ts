@@ -1,0 +1,308 @@
+import { execFileSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import { createGitApi } from '../src/main/git'
+import { RepoManager } from '../src/main/repos'
+import { DEFAULT_SETTINGS, mergeSettings } from '../src/shared/settings'
+import {
+  classifyWorktreeFiles,
+  DEFAULT_IGNORED_ARTIFACT_PATTERNS,
+  isIgnoredArtifactPath,
+  isSettled,
+  matchesArtifactPattern,
+  needsAttention,
+  normalizeIgnoredArtifactPatterns,
+  parseIgnoredArtifactPatternsText,
+  visibleUntrackedCount,
+  worktreeBadges,
+} from '../src/shared/worktreeStatus'
+
+const tempDirs: string[] = []
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+function makeTempDir(prefix: string): string {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix)))
+  tempDirs.push(dir)
+  return dir
+}
+
+function runGit(cwd: string, ...args: string[]): string {
+  return execFileSync('git', args, {
+    cwd,
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'Ada',
+      GIT_AUTHOR_EMAIL: 'ada@example.com',
+      GIT_COMMITTER_NAME: 'Ada',
+      GIT_COMMITTER_EMAIL: 'ada@example.com',
+    },
+  }).trim()
+}
+
+describe('matchesArtifactPattern and isIgnoredArtifactPath', () => {
+  it('matches all default artifact directories at root and nested paths without matching lookalikes', () => {
+    for (const dir of ['.venv', 'venv', 'node_modules', '__pycache__', 'dist', 'target']) {
+      expect(isIgnoredArtifactPath(`${dir}/file.txt`, DEFAULT_IGNORED_ARTIFACT_PATTERNS), dir).toBe(true)
+      expect(isIgnoredArtifactPath(`packages/app/${dir}/nested/file.txt`, DEFAULT_IGNORED_ARTIFACT_PATTERNS), `nested ${dir}`).toBe(true)
+    }
+
+    expect(isIgnoredArtifactPath('prevent/app.py', DEFAULT_IGNORED_ARTIFACT_PATTERNS)).toBe(false)
+    expect(isIgnoredArtifactPath('distribute/bundle.js', DEFAULT_IGNORED_ARTIFACT_PATTERNS)).toBe(false)
+    expect(isIgnoredArtifactPath('.venv-backup/lib.py', DEFAULT_IGNORED_ARTIFACT_PATTERNS)).toBe(false)
+    expect(isIgnoredArtifactPath('src/index.ts', DEFAULT_IGNORED_ARTIFACT_PATTERNS)).toBe(false)
+  })
+
+  it('supports glob patterns, root-anchored paths, and skips comments/blank entries', () => {
+    const patterns = ['# comment', '', '*.pyc', 'build/**', '/dist/', 'apps/web/out/']
+
+    expect(isIgnoredArtifactPath('foo.pyc', patterns)).toBe(true)
+    expect(isIgnoredArtifactPath('pkg/sub/foo.pyc', patterns)).toBe(true)
+    expect(isIgnoredArtifactPath('pkg/foo.py', patterns)).toBe(false)
+
+    expect(isIgnoredArtifactPath('build/out.js', patterns)).toBe(true)
+    expect(isIgnoredArtifactPath('packages/a/build/out.js', patterns)).toBe(true)
+
+    expect(isIgnoredArtifactPath('dist/index.js', patterns)).toBe(true)
+    expect(isIgnoredArtifactPath('apps/web/dist/index.js', patterns)).toBe(false)
+
+    expect(isIgnoredArtifactPath('apps/web/out/chunk.js', patterns)).toBe(true)
+    expect(isIgnoredArtifactPath('apps/api/out/chunk.js', patterns)).toBe(false)
+
+    expect(matchesArtifactPattern('src/main.ts', '# ignored comment')).toBe(false)
+    expect(matchesArtifactPattern('src/main.ts', '   ')).toBe(false)
+  })
+})
+
+describe('classifyWorktreeFiles', () => {
+  it('separates tracked changes from visible untracked files and ignored untracked artifacts', () => {
+    const counts = classifyWorktreeFiles([
+      { path: 'src/modified.ts', untracked: false },
+      { path: 'src/deleted.ts', untracked: false },
+      { path: 'src/renamed.ts', untracked: false },
+      { path: 'notes.md', untracked: true },
+      { path: '.venv/bin/python', untracked: true },
+      { path: 'apps/web/node_modules/pkg/index.js', untracked: true },
+      { path: 'dist/bundle.js', untracked: true },
+    ])
+
+    expect(counts).toEqual({
+      trackedChanged: 3,
+      untrackedChanged: 1,
+      ignoredUntrackedCount: 3,
+    })
+  })
+})
+
+describe('needsAttention and isSettled', () => {
+  const clean = { trackedChanged: 0, untrackedChanged: 0, unpushed: 0, mergedIntoDefault: true }
+
+  it('requires attention when any of the 4 criteria matches', () => {
+    expect(needsAttention(clean)).toBe(false)
+    expect(isSettled(clean)).toBe(true)
+
+    expect(needsAttention({ ...clean, trackedChanged: 1 })).toBe(true)
+    expect(needsAttention({ ...clean, untrackedChanged: 2 })).toBe(true)
+    expect(needsAttention({ ...clean, unpushed: 1 })).toBe(true)
+    expect(needsAttention({ ...clean, mergedIntoDefault: false })).toBe(true)
+
+    expect(isSettled({ ...clean, trackedChanged: 1 })).toBe(false)
+    expect(isSettled({ ...clean, untrackedChanged: 1 })).toBe(false)
+    expect(isSettled({ ...clean, unpushed: 1 })).toBe(false)
+    expect(isSettled({ ...clean, mergedIntoDefault: false })).toBe(false)
+  })
+})
+
+describe('worktreeBadges and visibleUntrackedCount', () => {
+  it('orders badges by severity (unpushed, tracked, untracked) and respects showIgnoredArtifacts', () => {
+    const summary = {
+      trackedChanged: 5,
+      untrackedChanged: 3,
+      ignoredUntrackedCount: 4,
+      unpushed: 2,
+    }
+
+    expect(visibleUntrackedCount(summary, false)).toBe(3)
+    expect(visibleUntrackedCount(summary, true)).toBe(7)
+
+    expect(worktreeBadges(summary)).toEqual([
+      { kind: 'unpushed', label: '↑2', count: 2, tip: '2 unpushed commits' },
+      { kind: 'tracked', label: '5 changed', count: 5, tip: '5 tracked files changed' },
+      { kind: 'untracked', label: '+3 untracked', count: 3, tip: '3 untracked files' },
+    ])
+
+    expect(worktreeBadges(summary, { showIgnoredArtifacts: true })).toEqual([
+      { kind: 'unpushed', label: '↑2', count: 2, tip: '2 unpushed commits' },
+      { kind: 'tracked', label: '5 changed', count: 5, tip: '5 tracked files changed' },
+      { kind: 'untracked', label: '+7 untracked', count: 7, tip: '7 untracked files (including 4 ignored)' },
+    ])
+  })
+
+  it('emits no badge when only ignored artifacts exist', () => {
+    const onlyIgnored = {
+      trackedChanged: 0,
+      untrackedChanged: 0,
+      ignoredUntrackedCount: 12,
+      unpushed: 0,
+    }
+    expect(worktreeBadges(onlyIgnored)).toEqual([])
+    expect(worktreeBadges(onlyIgnored, { showIgnoredArtifacts: true })).toEqual([
+      { kind: 'untracked', label: '+12 untracked', count: 12, tip: '12 untracked files (including 12 ignored)' },
+    ])
+  })
+})
+
+describe('ignored artifact settings helpers', () => {
+  it('normalizes, parses, defaults, and merges ignoredArtifactPatterns', () => {
+    expect(DEFAULT_SETTINGS.agents.ignoredArtifactPatterns).toEqual([...DEFAULT_IGNORED_ARTIFACT_PATTERNS])
+    expect(normalizeIgnoredArtifactPatterns(undefined)).toEqual([...DEFAULT_IGNORED_ARTIFACT_PATTERNS])
+    expect(normalizeIgnoredArtifactPatterns('invalid')).toEqual([...DEFAULT_IGNORED_ARTIFACT_PATTERNS])
+    expect(normalizeIgnoredArtifactPatterns(['  dist/  ', '# comment', '', 'dist/', '*.log', 42])).toEqual(['dist/', '*.log'])
+    expect(normalizeIgnoredArtifactPatterns([])).toEqual([])
+
+    expect(parseIgnoredArtifactPatternsText('# ignore\n\n  .cache/ \n*.tmp\n.cache/\n')).toEqual(['.cache/', '*.tmp'])
+
+    const merged = mergeSettings(DEFAULT_SETTINGS, { agents: { ignoredArtifactPatterns: ['custom/'] } })
+    expect(merged.agents.ignoredArtifactPatterns).toEqual(['custom/'])
+  })
+})
+
+describe('checkouts summary computation against a real git repository', () => {
+  it('computes tracked, untracked, ignored, unpushed (with and without upstream), and mergedIntoDefault', async () => {
+    const root = makeTempDir('opengit-wt-status-')
+    const remoteDir = join(root, 'remote.git')
+    const mainDir = join(root, 'repo')
+    const wtDirty = join(root, 'wt-dirty')
+    const wtIgnored = join(root, 'wt-ignored')
+    const wtUnmerged = join(root, 'wt-unmerged')
+    const wtSettled = join(root, 'wt-settled')
+
+    mkdirSync(remoteDir, { recursive: true })
+    runGit(remoteDir, 'init', '--bare', '-b', 'main')
+
+    runGit(root, 'clone', remoteDir, mainDir)
+    runGit(mainDir, 'checkout', '-b', 'main')
+    writeFileSync(join(mainDir, 'README.md'), 'hello\n')
+    writeFileSync(join(mainDir, 'old.txt'), 'old\n')
+    writeFileSync(join(mainDir, 'keep.txt'), 'keep\n')
+    runGit(mainDir, 'add', '-A')
+    runGit(mainDir, 'commit', '-m', 'Initial commit')
+    runGit(mainDir, 'push', '-u', 'origin', 'main')
+    runGit(remoteDir, 'symbolic-ref', 'HEAD', 'refs/heads/main')
+    runGit(mainDir, 'fetch', 'origin')
+    runGit(mainDir, 'remote', 'set-head', 'origin', 'main')
+
+    // 1. wt-dirty: 4 tracked changes (modified, staged, deleted, renamed), 1 visible untracked, 2 ignored artifacts, 1 unpushed (no upstream, ahead of main)
+    runGit(mainDir, 'worktree', 'add', '-b', 'feat-dirty', wtDirty)
+    writeFileSync(join(wtDirty, 'committed.txt'), 'c\n')
+    runGit(wtDirty, 'add', 'committed.txt')
+    runGit(wtDirty, 'commit', '-m', 'Unpushed local commit')
+    writeFileSync(join(wtDirty, 'README.md'), 'modified\n')
+    writeFileSync(join(wtDirty, 'staged.txt'), 'staged\n')
+    runGit(wtDirty, 'add', 'staged.txt')
+    runGit(wtDirty, 'rm', '-q', 'old.txt')
+    runGit(wtDirty, 'mv', 'keep.txt', 'moved.txt')
+    writeFileSync(join(wtDirty, 'notes.txt'), 'note\n')
+    mkdirSync(join(wtDirty, '.venv', 'lib'), { recursive: true })
+    writeFileSync(join(wtDirty, '.venv', 'lib', 'site.py'), '# venv\n')
+    mkdirSync(join(wtDirty, 'node_modules', 'pkg'), { recursive: true })
+    writeFileSync(join(wtDirty, 'node_modules', 'pkg', 'index.js'), 'module.exports = {}\n')
+
+    // 2. wt-ignored: only ignored artifacts, merged into main, no unpushed commits -> settled
+    runGit(mainDir, 'worktree', 'add', '-b', 'feat-ignored', wtIgnored)
+    mkdirSync(join(wtIgnored, 'dist'), { recursive: true })
+    writeFileSync(join(wtIgnored, 'dist', 'app.js'), '// built\n')
+    mkdirSync(join(wtIgnored, '__pycache__'), { recursive: true })
+    writeFileSync(join(wtIgnored, '__pycache__', 'mod.pyc'), 'pyc\n')
+
+    // 3. wt-unmerged: pushed to origin/feat-unmerged (unpushed = 0), clean tree, but not merged into main
+    runGit(mainDir, 'worktree', 'add', '-b', 'feat-unmerged', wtUnmerged)
+    writeFileSync(join(wtUnmerged, 'feature.txt'), 'feature\n')
+    runGit(wtUnmerged, 'add', 'feature.txt')
+    runGit(wtUnmerged, 'commit', '-m', 'Pushed feature commit')
+    runGit(wtUnmerged, 'push', '-u', 'origin', 'feat-unmerged')
+
+    // 4. wt-settled: clean branch at main tip
+    runGit(mainDir, 'worktree', 'add', '-b', 'feat-settled', wtSettled)
+
+    let patterns = [...DEFAULT_IGNORED_ARTIFACT_PATTERNS]
+    const repos = new RepoManager(() => undefined)
+    const gitApi = createGitApi({
+      repos,
+      onProgress: () => undefined,
+      getIgnoredArtifactPatterns: async () => patterns,
+    })
+
+    const initial = await gitApi.checkouts(mainDir)
+    const byBranch = new Map(initial.map((item) => [item.branch, item]))
+
+    expect(byBranch.get('main')).toMatchObject({
+      trackedChanged: 0,
+      untrackedChanged: 0,
+      ignoredUntrackedCount: 0,
+      unpushed: 0,
+      mergedIntoDefault: true,
+    })
+
+    expect(byBranch.get('feat-dirty')).toMatchObject({
+      trackedChanged: 4,
+      untrackedChanged: 1,
+      ignoredUntrackedCount: 2,
+      unpushed: 1,
+      mergedIntoDefault: false,
+    })
+
+    const ignoredSummary = byBranch.get('feat-ignored')!
+    expect(ignoredSummary).toMatchObject({
+      trackedChanged: 0,
+      untrackedChanged: 0,
+      ignoredUntrackedCount: 2,
+      unpushed: 0,
+      mergedIntoDefault: true,
+    })
+    expect(isSettled(ignoredSummary)).toBe(true)
+
+    const unmergedSummary = byBranch.get('feat-unmerged')!
+    expect(unmergedSummary).toMatchObject({
+      trackedChanged: 0,
+      untrackedChanged: 0,
+      ignoredUntrackedCount: 0,
+      unpushed: 0,
+      mergedIntoDefault: false,
+    })
+    expect(needsAttention(unmergedSummary)).toBe(true)
+
+    expect(isSettled(byBranch.get('feat-settled')!)).toBe(true)
+
+    // Custom pattern list: stop ignoring dist/, add *.txt
+    patterns = ['*.txt']
+    const custom = await gitApi.checkouts(mainDir)
+    const customByBranch = new Map(custom.map((item) => [item.branch, item]))
+    expect(customByBranch.get('feat-ignored')).toMatchObject({
+      untrackedChanged: 2,
+      ignoredUntrackedCount: 0,
+    })
+    expect(customByBranch.get('feat-dirty')).toMatchObject({
+      trackedChanged: 4,
+      untrackedChanged: 2,
+      ignoredUntrackedCount: 1,
+    })
+
+    // Merging feat-unmerged into main marks it settled
+    runGit(mainDir, 'merge', '--no-ff', 'feat-unmerged', '-m', 'Merge feat-unmerged')
+    const afterMerge = await gitApi.checkouts(mainDir)
+    const mergedSummary = afterMerge.find((item) => item.branch === 'feat-unmerged')!
+    expect(mergedSummary.mergedIntoDefault).toBe(true)
+    expect(isSettled(mergedSummary)).toBe(true)
+
+    repos.close()
+  })
+})

@@ -1,0 +1,264 @@
+/**
+ * Pure classification, badge, and attention helpers for worktrees.
+ * Must stay free of Node and DOM APIs.
+ */
+import type { CheckoutSummary } from './types'
+
+export const DEFAULT_IGNORED_ARTIFACT_PATTERNS: readonly string[] = [
+  '.venv/',
+  'venv/',
+  'node_modules/',
+  '__pycache__/',
+  'dist/',
+  'target/',
+]
+
+export interface WorktreeFileCounts {
+  trackedChanged: number
+  untrackedChanged: number
+  ignoredUntrackedCount: number
+}
+
+export type WorktreeBadgeKind = 'unpushed' | 'tracked' | 'untracked'
+
+export interface WorktreeBadge {
+  kind: WorktreeBadgeKind
+  label: string
+  count: number
+  tip: string
+}
+
+/** Normalize persisted ignored-artifact patterns, falling back to defaults when unset or invalid. */
+export function normalizeIgnoredArtifactPatterns(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [...DEFAULT_IGNORED_ARTIFACT_PATTERNS]
+  const result: string[] = []
+  const seen = new Set<string>()
+  for (const entry of raw) {
+    if (typeof entry !== 'string') continue
+    const trimmed = entry.trim()
+    if (!trimmed || trimmed.startsWith('#') || seen.has(trimmed)) continue
+    seen.add(trimmed)
+    result.push(trimmed)
+  }
+  return result
+}
+
+/** Parse newline-separated ignored-artifact patterns from a Preferences text area. */
+export function parseIgnoredArtifactPatternsText(text: string): string[] {
+  const result: string[] = []
+  const seen = new Set<string>()
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (!trimmed || trimmed.startsWith('#') || seen.has(trimmed)) continue
+    seen.add(trimmed)
+    result.push(trimmed)
+  }
+  return result
+}
+
+function globToRegexSource(glob: string): string {
+  let source = ''
+  for (let i = 0; i < glob.length; i++) {
+    const ch = glob[i]
+    if (ch === '*') {
+      if (glob[i + 1] === '*') {
+        if (glob[i + 2] === '/') {
+          source += '(?:.*/)?'
+          i += 2
+        } else {
+          source += '.*'
+          i += 1
+        }
+      } else {
+        source += '[^/]*'
+      }
+    } else if (ch === '?') {
+      source += '[^/]'
+    } else {
+      source += ch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    }
+  }
+  return source
+}
+
+function normalizePath(value: string): string {
+  return value.replace(/\\/g, '/').replace(/^(?:\.\/|\/)+/, '')
+}
+
+/** True when `filePath` matches a single gitignore-style artifact pattern. */
+export function matchesArtifactPattern(filePath: string, pattern: string): boolean {
+  const trimmed = pattern.trim()
+  if (!trimmed || trimmed.startsWith('#')) return false
+
+  let pat = trimmed.replace(/\\/g, '/')
+  const anchored = pat.startsWith('/')
+  if (anchored) {
+    pat = pat.replace(/^\/+/, '')
+  } else {
+    pat = pat.replace(/^\.\//, '')
+  }
+  if (!pat) return false
+
+  const normalizedFile = normalizePath(filePath)
+  if (!normalizedFile) return false
+  const segments = normalizedFile.split('/')
+
+  if (pat.endsWith('/')) {
+    const dir = pat.replace(/\/+$/, '')
+    if (!dir) return false
+    if (dir.includes('*') || dir.includes('?')) {
+      const globSource = globToRegexSource(dir)
+      if (!anchored && !dir.includes('/')) {
+        const segmentRegex = new RegExp(`^${globSource}$`)
+        return segments.some((segment) => segmentRegex.test(segment))
+      }
+      const prefix = anchored ? '^' : '^(?:.*/)?'
+      const dirRegex = new RegExp(`${prefix}${globSource}(?:/|$)`)
+      return dirRegex.test(normalizedFile)
+    }
+    if (!anchored && !dir.includes('/')) {
+      return segments.includes(dir)
+    }
+    if (anchored) {
+      return normalizedFile === dir || normalizedFile.startsWith(`${dir}/`)
+    }
+    return (
+      normalizedFile === dir ||
+      normalizedFile.startsWith(`${dir}/`) ||
+      normalizedFile.includes(`/${dir}/`) ||
+      normalizedFile.endsWith(`/${dir}`)
+    )
+  }
+
+  if (pat.includes('*') || pat.includes('?')) {
+    const globSource = globToRegexSource(pat)
+    if (!anchored && !pat.includes('/')) {
+      const segmentRegex = new RegExp(`^${globSource}$`)
+      return segments.some((segment) => segmentRegex.test(segment))
+    }
+    const regex = new RegExp(anchored ? `^${globSource}$` : `^(?:.*/)?${globSource}$`)
+    return regex.test(normalizedFile)
+  }
+
+  if (anchored) {
+    return normalizedFile === pat || normalizedFile.startsWith(`${pat}/`)
+  }
+  if (!pat.includes('/')) {
+    return segments.includes(pat)
+  }
+  return (
+    normalizedFile === pat ||
+    normalizedFile.startsWith(`${pat}/`) ||
+    normalizedFile.includes(`/${pat}/`) ||
+    normalizedFile.endsWith(`/${pat}`)
+  )
+}
+
+/** True when `filePath` matches any configured ignored-artifact pattern. */
+export function isIgnoredArtifactPath(filePath: string, patterns: readonly string[]): boolean {
+  return patterns.some((pattern) => matchesArtifactPattern(filePath, pattern))
+}
+
+/** Split status files into tracked changes, visible untracked files, and ignored untracked artifacts. */
+export function classifyWorktreeFiles(
+  files: readonly { path: string; untracked: boolean }[],
+  ignoredPatterns: readonly string[] = DEFAULT_IGNORED_ARTIFACT_PATTERNS,
+): WorktreeFileCounts {
+  let trackedChanged = 0
+  let untrackedChanged = 0
+  let ignoredUntrackedCount = 0
+
+  for (const file of files) {
+    if (!file.untracked) {
+      trackedChanged++
+    } else if (isIgnoredArtifactPath(file.path, ignoredPatterns)) {
+      ignoredUntrackedCount++
+    } else {
+      untrackedChanged++
+    }
+  }
+
+  return { trackedChanged, untrackedChanged, ignoredUntrackedCount }
+}
+
+/** Number of untracked files displayed for a checkout given the "Show ignored artifacts" toggle. */
+export function visibleUntrackedCount(
+  checkout: Pick<CheckoutSummary, 'untrackedChanged' | 'ignoredUntrackedCount'>,
+  showIgnoredArtifacts: boolean,
+): number {
+  return showIgnoredArtifacts
+    ? checkout.untrackedChanged + checkout.ignoredUntrackedCount
+    : checkout.untrackedChanged
+}
+
+/**
+ * True when a worktree needs user attention:
+ * - uncommitted tracked-file changes, or
+ * - unpushed commits, or
+ * - non-ignored untracked files, or
+ * - branch not fully merged into the repo's default branch.
+ */
+export function needsAttention(
+  checkout: Pick<CheckoutSummary, 'trackedChanged' | 'untrackedChanged' | 'unpushed' | 'mergedIntoDefault'>,
+): boolean {
+  return (
+    checkout.trackedChanged > 0 ||
+    checkout.unpushed > 0 ||
+    checkout.untrackedChanged > 0 ||
+    !checkout.mergedIntoDefault
+  )
+}
+
+/** Clean, merged, and nothing unpushed (ignored regenerable artifacts do not prevent settling). */
+export function isSettled(
+  checkout: Pick<CheckoutSummary, 'trackedChanged' | 'untrackedChanged' | 'unpushed' | 'mergedIntoDefault'>,
+): boolean {
+  return !needsAttention(checkout)
+}
+
+/**
+ * Severity-ordered change badges for a worktree card:
+ * highest visual weight first — unpushed commits, tracked changes, untracked files.
+ */
+export function worktreeBadges(
+  checkout: Pick<CheckoutSummary, 'trackedChanged' | 'untrackedChanged' | 'ignoredUntrackedCount' | 'unpushed'>,
+  options: { showIgnoredArtifacts?: boolean } = {},
+): WorktreeBadge[] {
+  const badges: WorktreeBadge[] = []
+
+  if (checkout.unpushed > 0) {
+    badges.push({
+      kind: 'unpushed',
+      label: `↑${checkout.unpushed}`,
+      count: checkout.unpushed,
+      tip: `${checkout.unpushed} unpushed ${checkout.unpushed === 1 ? 'commit' : 'commits'}`,
+    })
+  }
+
+  if (checkout.trackedChanged > 0) {
+    badges.push({
+      kind: 'tracked',
+      label: `${checkout.trackedChanged} changed`,
+      count: checkout.trackedChanged,
+      tip: `${checkout.trackedChanged} tracked ${checkout.trackedChanged === 1 ? 'file' : 'files'} changed`,
+    })
+  }
+
+  const showIgnored = Boolean(options.showIgnoredArtifacts)
+  const untracked = visibleUntrackedCount(checkout, showIgnored)
+  if (untracked > 0) {
+    const noun = untracked === 1 ? 'file' : 'files'
+    const tip =
+      showIgnored && checkout.ignoredUntrackedCount > 0
+        ? `${untracked} untracked ${noun} (including ${checkout.ignoredUntrackedCount} ignored)`
+        : `${untracked} untracked ${noun}`
+    badges.push({
+      kind: 'untracked',
+      label: `+${untracked} untracked`,
+      count: untracked,
+      tip,
+    })
+  }
+
+  return badges
+}

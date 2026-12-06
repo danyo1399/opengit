@@ -166,14 +166,16 @@ describe('agent sessions', () => {
     await card.waitFor()
     // The card shows the branch, the folder, the files its agent left, and the agent at work; it is the one on show.
     await expect.poll(() => card.innerText()).toContain(branch)
-    await expect.poll(() => card.getByTestId('agent-card-changes').innerText(), { timeout: 15_000 }).toContain('2 changed')
+    await expect.poll(() => card.getByTestId('worktree-badge-untracked').innerText(), { timeout: 15_000 }).toBe('+2 untracked')
+    expect(await card.getByTestId('worktree-badge-tracked').count()).toBe(0)
+    expect(await card.getByTestId('worktree-badge-unpushed').count()).toBe(0)
     expect(await card.getByTestId('agent-session').innerText()).toContain('Running')
     expect(await card.getAttribute('aria-pressed')).toBe('true')
     expect(await page.getByTestId('agent-card-count').innerText()).toBe('2')
     await screenshot('agents-view')
 
     // A click on this checkout's card hides the agent's terminal; one on the worktree's opens that worktree and shows its terminal.
-    await page.getByTestId('agent-card').first().click()
+    await cardOf(page, await fs.realpath(fixture.dir)).click()
     await expect.poll(() => card.getAttribute('aria-pressed')).toBe('false')
     await card.click()
     await expect.poll(() => page.getByTestId('toolbar-worktree').getAttribute('aria-label')).toBe(`worktree: ${branch}`)
@@ -347,15 +349,19 @@ describe('agent sessions', () => {
     await waitFor(() => exists(path.join(alphaWorktree, 'agent-done.txt')), (done) => done, 'the alpha agent to finish')
     await cardOf(page, alphaWorktree).waitFor()
 
-    const expectedOrder = [realMain, zetaWorktree, alphaWorktree]
+    // Settled main sorts below worktrees needing attention in Agents view; List view preserves git creation order.
+    const expectedAgentsOrder = [zetaWorktree, alphaWorktree, realMain]
+    const expectedListOrder = [realMain, zetaWorktree, alphaWorktree]
     await expect
-      .poll(async () => page.getByTestId('agent-card').evaluateAll((els) => els.map((el) => el.getAttribute('data-checkout'))))
-      .toEqual(expectedOrder)
+      .poll(async () => page.getByTestId('agent-card').evaluateAll((els) => els.map((el) => el.getAttribute('data-checkout'))), {
+        timeout: 15_000,
+      })
+      .toEqual(expectedAgentsOrder)
 
     await page.getByRole('radio', { name: 'List' }).click()
     const sidebarWorktrees = page.locator('[data-section="worktrees"] [data-worktree]')
     await expect.poll(() => sidebarWorktrees.count()).toBe(3)
-    expect(await sidebarWorktrees.evaluateAll((els) => els.map((el) => el.getAttribute('data-worktree')))).toEqual(expectedOrder)
+    expect(await sidebarWorktrees.evaluateAll((els) => els.map((el) => el.getAttribute('data-worktree')))).toEqual(expectedListOrder)
   })
 })
 
@@ -569,8 +575,9 @@ describe('the work an agent leaves behind', () => {
     await finishedWorktree(worktree)
     const card = cardOf(page, worktree)
     await card.waitFor()
-    // The file it changed, the one it added, and the marker it leaves when done.
-    await expect.poll(() => card.getByTestId('agent-card-changes').innerText(), { timeout: 15_000 }).toContain('3 changed')
+    // The file it changed (tracked) and the two untracked files it created.
+    await expect.poll(() => card.getByTestId('worktree-badge-tracked').innerText(), { timeout: 15_000 }).toBe('1 changed')
+    await expect.poll(() => card.getByTestId('worktree-badge-untracked').innerText(), { timeout: 15_000 }).toBe('+2 untracked')
     // The work at hand is as it was.
     expect(await fixture.read('README.md')).toBe('# demo\n')
     expect(await fs.readdir(fixture.dir)).not.toContain('greeting.txt')
@@ -618,8 +625,10 @@ describe('the work an agent leaves behind', () => {
     await waitFor(() => subjects(fixture, worktree, '-3'), (log) => log === 'Add a second file,Add a greeting,First', 'the agent to commit')
     const card = cardOf(page, worktree)
     await card.waitFor()
-    // Committed, so only its marker is a change.
-    await expect.poll(() => card.getByTestId('agent-card-changes').innerText(), { timeout: 15_000 }).toContain('1 changed')
+    // Two unpushed commits ahead of main, plus its untracked marker file.
+    await expect.poll(() => card.getByTestId('worktree-badge-unpushed').innerText(), { timeout: 15_000 }).toBe('↑2')
+    await expect.poll(() => card.getByTestId('worktree-badge-untracked').innerText(), { timeout: 15_000 }).toBe('+1 untracked')
+    expect(await card.getByTestId('worktree-badge-tracked').count()).toBe(0)
     await openFromCard(page, worktree)
 
     // Tidied into one commit before it goes anywhere: the two at the tip, squashed from their menu.
@@ -1991,5 +2000,132 @@ describe('worktree filter persistence', () => {
     await expect.poll(() => page.getByTestId('agent-card').count()).toBe(1)
     expect(await page.getByTestId('agent-card').getAttribute('data-checkout')).toBe(realMain)
     expect(await filterBtn.getAttribute('data-tip')).toBe('This checkout')
+  })
+})
+
+describe('severity-aware badges and needs attention filter', () => {
+  test('orders badges by severity, hides ignored artifacts unless toggled, configures patterns, and sorts/filters settled worktrees', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+    })
+
+    const wtAllThree = fixture.path('repo.worktrees/wt-all-three')
+    const wtIgnoredOnly = fixture.path('repo.worktrees/wt-ignored-only')
+    const wtUnmerged = fixture.path('repo.worktrees/wt-unmerged')
+    const wtSettled = fixture.path('repo.worktrees/wt-settled')
+
+    fixture.git(['worktree', 'add', '-b', 'feat-all-three', wtAllThree])
+    fixture.git(['worktree', 'add', '-b', 'feat-ignored-only', wtIgnoredOnly])
+    fixture.git(['worktree', 'add', '-b', 'feat-unmerged', wtUnmerged])
+    fixture.git(['worktree', 'add', '-b', 'feat-settled', wtSettled])
+
+    // wt-all-three: 1 unpushed commit, 1 tracked change, 1 non-ignored untracked, and 1 ignored artifact
+    await fs.writeFile(path.join(wtAllThree, 'committed.txt'), 'committed\n')
+    fixture.gitIn(wtAllThree, ['add', 'committed.txt'])
+    fixture.gitIn(wtAllThree, ['commit', '-m', 'Local commit'])
+    await fs.writeFile(path.join(wtAllThree, 'README.md'), '# modified\n')
+    await fs.writeFile(path.join(wtAllThree, 'notes.md'), 'note\n')
+    await fs.mkdir(path.join(wtAllThree, '.venv', 'bin'), { recursive: true })
+    await fs.writeFile(path.join(wtAllThree, '.venv', 'bin', 'python'), '#!/bin/sh\n')
+
+    // wt-ignored-only: only node_modules/ untracked files -> settled and no badge by default
+    await fs.mkdir(path.join(wtIgnoredOnly, 'node_modules', 'pkg'), { recursive: true })
+    await fs.writeFile(path.join(wtIgnoredOnly, 'node_modules', 'pkg', 'index.js'), 'export {}\n')
+
+    // wt-unmerged: committed work pushed to a local bare remote so unpushed=0, clean tree, but unmerged into main
+    const remoteDir = fixture.path('remote.git')
+    await fs.mkdir(remoteDir, { recursive: true })
+    fixture.gitIn(remoteDir, ['init', '--bare', '-b', 'main'])
+    fixture.git(['remote', 'add', 'origin', remoteDir])
+    fixture.git(['push', '-u', 'origin', 'main'])
+    fixture.gitIn(remoteDir, ['symbolic-ref', 'HEAD', 'refs/heads/main'])
+    fixture.git(['fetch', 'origin'])
+    fixture.git(['remote', 'set-head', 'origin', 'main'])
+
+    await fs.writeFile(path.join(wtUnmerged, 'unmerged.txt'), 'branch work\n')
+    fixture.gitIn(wtUnmerged, ['add', 'unmerged.txt'])
+    fixture.gitIn(wtUnmerged, ['commit', '-m', 'Pushed branch commit'])
+    fixture.gitIn(wtUnmerged, ['push', '-u', 'origin', 'feat-unmerged'])
+
+    const realMain = await fs.realpath(fixture.dir)
+    const realAllThree = await fs.realpath(wtAllThree)
+    const realIgnoredOnly = await fs.realpath(wtIgnoredOnly)
+    const realUnmerged = await fs.realpath(wtUnmerged)
+    const realSettled = await fs.realpath(wtSettled)
+
+    app = await launchApp({ openPath: fixture.dir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('graph-row').first().waitFor()
+    await showAgents(page)
+
+    await expect.poll(() => page.getByTestId('agent-card').count()).toBe(5)
+
+    // 1. Severity badge ordering on wt-all-three: unpushed -> tracked -> untracked
+    const allThreeCard = cardOf(page, realAllThree)
+    await expect
+      .poll(async () => allThreeCard.locator('[data-testid^="worktree-badge-"]').evaluateAll((els) => els.map((el) => el.textContent)))
+      .toEqual(['↑1', '1 changed', '+1 untracked'])
+
+    // 2. Ignored-only worktree shows NO badge by default and is settled
+    const ignoredCard = cardOf(page, realIgnoredOnly)
+    expect(await ignoredCard.getByTestId('agent-card-changes').count()).toBe(0)
+    expect(await ignoredCard.getAttribute('data-settled')).toBe('true')
+    expect(await cardOf(page, realMain).getAttribute('data-settled')).toBe('true')
+    expect(await cardOf(page, realSettled).getAttribute('data-settled')).toBe('true')
+    expect(await allThreeCard.getAttribute('data-settled')).toBeNull()
+    expect(await cardOf(page, realUnmerged).getAttribute('data-settled')).toBeNull()
+
+    // 3. Attention worktrees sort above settled worktrees with collapsible smart groups
+    await expect
+      .poll(async () => page.getByTestId('agent-card').evaluateAll((els) => els.map((el) => el.getAttribute('data-checkout'))))
+      .toEqual([realAllThree, realUnmerged, realMain, realIgnoredOnly, realSettled])
+    expect(await page.getByTestId('agents-attention-group').innerText()).toBe('Needs attention (2)')
+    expect(await page.getByTestId('agents-settled-group').innerText()).toBe('Settled (3)')
+
+    // Collapsing the Settled group hides settled cards without hiding attention cards
+    await page.getByTestId('agents-settled-group').click()
+    await expect.poll(() => page.getByTestId('agent-card').count()).toBe(2)
+    await page.getByTestId('agents-settled-group').click()
+    await expect.poll(() => page.getByTestId('agent-card').count()).toBe(5)
+
+    // 4. "Needs attention (2)" filter pill filters to only worktrees needing attention
+    const attentionChip = page.getByTestId('agents-attention-filter')
+    expect(await attentionChip.innerText()).toBe('Needs attention (2)')
+    await attentionChip.click()
+    await expect.poll(() => page.getByTestId('agent-card').count()).toBe(2)
+    expect(await page.getByTestId('agent-card-count').innerText()).toBe('2/5')
+    await expect
+      .poll(async () => page.getByTestId('agent-card').evaluateAll((els) => els.map((el) => el.getAttribute('data-checkout'))))
+      .toEqual([realAllThree, realUnmerged])
+    // Click again to clear filter
+    await attentionChip.click()
+    await expect.poll(() => page.getByTestId('agent-card').count()).toBe(5)
+
+    // 5. "Show ignored artifacts" toggle reveals ignored files in untracked badges
+    const showIgnoredBtn = page.getByTestId('agents-show-ignored')
+    await showIgnoredBtn.click()
+    await expect.poll(() => ignoredCard.getByTestId('worktree-badge-untracked').innerText()).toBe('+1 untracked')
+    await expect.poll(() => allThreeCard.getByTestId('worktree-badge-untracked').innerText()).toBe('+2 untracked')
+    await showIgnoredBtn.click()
+    await expect.poll(() => ignoredCard.getByTestId('agent-card-changes').count()).toBe(0)
+    await expect.poll(() => allThreeCard.getByTestId('worktree-badge-untracked').innerText()).toBe('+1 untracked')
+
+    // 6. Configurable ignored patterns in Preferences
+    await page.getByTestId('agents-filter').click()
+    await page.getByRole('menuitem', { name: 'Configure ignored patterns…' }).click()
+    const patternsInput = page.getByTestId('agent-ignored-artifacts')
+    await patternsInput.waitFor()
+    await patternsInput.fill('.venv/\n*.md')
+    await page.getByRole('heading', { name: 'Agents' }).click()
+    await page.getByTestId('agent-ignored-artifacts-reset').waitFor()
+
+    await page.locator('[data-tab-id^="repo:"]').first().click()
+    await showAgents(page)
+    // Now node_modules/ is no longer ignored (wt-ignored-only needs attention!), while notes.md in wt-all-three IS ignored
+    await expect.poll(() => ignoredCard.getByTestId('worktree-badge-untracked').innerText(), { timeout: 15_000 }).toBe('+1 untracked')
+    await expect.poll(() => allThreeCard.getByTestId('worktree-badge-untracked').count()).toBe(0)
+    await expect.poll(() => attentionChip.innerText()).toBe('Needs attention (3)')
   })
 })

@@ -2,6 +2,7 @@ import { useEffect, useState, type ReactNode } from 'react'
 import { RefreshCw } from 'lucide-react'
 import type { AgentInfo, AppInfo, CustomTerminalConfig, EditorInfo, GitHubAccount, GitHubAccounts, GitHubDeviceSignIn, TerminalInfo } from '@shared/types'
 import { PREVIEW_FEATURES, visibleGraphColumnCount, type GraphColumnKey } from '@shared/settings'
+import { DEFAULT_IGNORED_ARTIFACT_PATTERNS, parseIgnoredArtifactPatternsText } from '@shared/worktreeStatus'
 import { AGENTS } from '@shared/agents'
 import { BUILTIN_TERMINAL, CUSTOM_TERMINAL, EXTERNAL_TERMINAL, SYSTEM_TERMINAL, customTerminalLabel } from '@shared/terminals'
 import { DEFAULT_PROFILE, profileIdentity } from '@shared/profiles'
@@ -1269,6 +1270,18 @@ function AgentsSection({ repoPath }: { repoPath?: string }) {
     if (!setup.trim()) delete setupCommands[repoPath]
     void update({ agents: { setupCommands } })
   }
+  const savedIgnoredPatterns = agents.ignoredArtifactPatterns ?? [...DEFAULT_IGNORED_ARTIFACT_PATTERNS]
+  const savedIgnoredText = savedIgnoredPatterns.join('\n')
+  const [ignoredPatternsText, setIgnoredPatternsText] = useState(savedIgnoredText)
+  useEffect(() => setIgnoredPatternsText(savedIgnoredText), [savedIgnoredText])
+  const saveIgnoredPatterns = () => {
+    const parsed = parseIgnoredArtifactPatternsText(ignoredPatternsText)
+    if (parsed.length === savedIgnoredPatterns.length && parsed.every((item, index) => item === savedIgnoredPatterns[index])) return
+    void update({ agents: { ignoredArtifactPatterns: parsed } })
+  }
+  const hasCustomIgnoredPatterns =
+    savedIgnoredPatterns.length !== DEFAULT_IGNORED_ARTIFACT_PATTERNS.length ||
+    savedIgnoredPatterns.some((item, index) => item !== DEFAULT_IGNORED_ARTIFACT_PATTERNS[index])
   const setAgentAllowAllTools = (agentId: string, allowAllTools: boolean) => {
     const configs = { ...agents.configs }
     const next = { ...(configs[agentId] ?? { allowAllTools: false }), allowAllTools }
@@ -1409,6 +1422,30 @@ function AgentsSection({ repoPath }: { repoPath?: string }) {
       <Group title="Agent plugins">
         <p className="og-hint">{PLUGINS_HINT}</p>
         <AgentPluginList />
+      </Group>
+      <Group title="Ignored untracked artifacts">
+        <TextArea
+          aria-label="Ignored artifact patterns"
+          data-testid="agent-ignored-artifacts"
+          mono
+          rows={6}
+          value={ignoredPatternsText}
+          placeholder={DEFAULT_IGNORED_ARTIFACT_PATTERNS.join('\n')}
+          hint="One pattern per line. Untracked files matching these directories or globs are hidden from worktree change badges by default unless “Show ignored artifacts” is enabled."
+          onChange={(event) => setIgnoredPatternsText(event.target.value)}
+          onBlur={saveIgnoredPatterns}
+        />
+        {hasCustomIgnoredPatterns && (
+          <div className="og-pref__inline">
+            <Button
+              size="sm"
+              data-testid="agent-ignored-artifacts-reset"
+              onClick={() => void update({ agents: { ignoredArtifactPatterns: [...DEFAULT_IGNORED_ARTIFACT_PATTERNS] } })}
+            >
+              Reset to defaults
+            </Button>
+          </div>
+        )}
       </Group>
       <Group title={repoPath ? `Setup commands for ${baseName(repoPath)}` : 'Setup commands'}>
         {repoPath ? (
