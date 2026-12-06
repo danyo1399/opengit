@@ -139,7 +139,12 @@ function buildIdentity(): string {
     } catch {
       // not a release-tagged commit
     }
-    const dirty = git('status', '--porcelain') === '' ? '' : '-dirty'
+    // While this config is being compiled, Vite leaves a temporary copy beside it; that is no change.
+    const status = git('status', '--porcelain')
+      .split('\n')
+      .filter((line) => !/^\?\? .*electron\.vite\.config\.ts\.\d+-[0-9a-f]+\.mjs$/.test(line))
+      .join('\n')
+    const dirty = status === '' ? '' : '-dirty'
     return `${sha}${dirty}`
   } catch {
     return ''
