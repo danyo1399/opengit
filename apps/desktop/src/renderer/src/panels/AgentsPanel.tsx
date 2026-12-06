@@ -4,7 +4,7 @@
  * start a session. A session runs in this tab's terminal panel, in its worktree's
  * folder, so the work goes on where it can be watched beside the graph.
  */
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type MouseEvent as ReactMouseEvent } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type MouseEvent as ReactMouseEvent } from 'react'
 import { Bell, ChevronDown, ChevronRight, EllipsisVertical, Folder, GitBranch, House, ListFilter, Lock, MessageSquare, MessageSquarePlus, Pin, PinOff, Plug, Plus, Search, X, Zap } from 'lucide-react'
 import type { Worktree } from '@opengit/core'
 import type { AgentInfo, CheckoutSummary, PullRequest, SavedAgentSession } from '@shared/types'
@@ -523,6 +523,19 @@ function WorktreeCard({
   )
 }
 
+/** Target `scrollTop` that reveals `card` inside `container` when it is outside the visible bounds; `null` if already visible. */
+function scrollTopForCard(
+  container: { top: number; bottom: number; clientHeight: number; scrollTop: number; scrollHeight: number },
+  card: { top: number; bottom: number; height: number },
+): number | null {
+  if (container.clientHeight <= 0) return null
+  if (card.top >= container.top && card.bottom <= container.bottom) return null
+  const cardTopInScroll = card.top - container.top + container.scrollTop
+  const offset = card.height < container.clientHeight ? (container.clientHeight - card.height) / 2 : 0
+  const maxScroll = Math.max(0, container.scrollHeight - container.clientHeight)
+  return Math.max(0, Math.min(cardTopInScroll - offset, maxScroll))
+}
+
 /** `query` filters the cards by branch and folder name. */
 export function AgentsPanel() {
   const store = useRepoStore()
@@ -564,6 +577,10 @@ export function AgentsPanel() {
   const [plugins, setPlugins] = useState(false)
   const [query, setQuery] = useState('')
   const [pinnedWorktrees, setPinnedWorktrees] = useState<string[]>(() => loadPinnedWorktrees(repoKey))
+  const cardsRef = useRef<HTMLDivElement>(null)
+  const prevSelectedKey = useRef<string | null>(null)
+  const userScrolled = useRef(false)
+  const expectedScrollTop = useRef(0)
   const sessions = useAgentSessions()
   const savedAgentSessions = useApp((state) => state.savedAgentSessions)
   const { byBranch: pullRequests } = useRepoPullRequests({ alwaysMerged: true })
@@ -627,6 +644,8 @@ export function AgentsPanel() {
         .find(({ tab, repoPath: holder }) => samePath(holder, repoPath) && tab.id === activeTerminal)
     : undefined
   const isSelected = (checkout: CheckoutSummary) => (shownSession ? samePath(shownSession.cwd, checkout.path) : isCurrent(checkout))
+  const selectedPath = shownSession ? shownSession.cwd : repoPath
+  const selectedKey = pathKey(selectedPath)
 
   /** Open the session's worktree checkout and show its terminal there. */
   const showSession = (session: AgentSession, missing = false) => {
@@ -720,6 +739,52 @@ export function AgentsPanel() {
   const visibleGroupCount =
     (attentionUnpinned.length > 0 ? 1 : 0) + (runningUnpinned.length > 0 ? 1 : 0) + (settledUnpinned.length > 0 ? 1 : 0)
   const showSmartGroups = filter !== 'attention' && visibleGroupCount > 1
+
+  const selectedCheckout = checkouts?.find((checkout) => samePath(checkout.path, selectedPath))
+  const selectedGroup: keyof AgentsGroupCollapsed | null =
+    selectedCheckout !== undefined && !isWorktreePinned(pinnedWorktrees, selectedCheckout.path) ? groupOf(selectedCheckout) : null
+
+  useLayoutEffect(() => {
+    if (prevSelectedKey.current !== selectedKey) {
+      const changed = prevSelectedKey.current !== null
+      prevSelectedKey.current = selectedKey
+      userScrolled.current = false
+      if (changed && selectedGroup && collapsedGroups[selectedGroup]) {
+        setCollapsedGroups((current) => {
+          if (!current[selectedGroup]) return current
+          const next = { ...current, [selectedGroup]: false }
+          saveAgentsGroupCollapsed(repoKey, next)
+          return next
+        })
+        return
+      }
+    }
+    if (userScrolled.current) return
+    const container = cardsRef.current
+    if (!container || container.clientHeight === 0) return
+    const card = container.querySelector<HTMLElement>('.og-wtcard--selected')
+    if (!card) return
+    const containerRect = container.getBoundingClientRect()
+    const cardRect = card.getBoundingClientRect()
+    const nextTop = scrollTopForCard(
+      {
+        top: containerRect.top,
+        bottom: containerRect.bottom,
+        clientHeight: container.clientHeight,
+        scrollTop: container.scrollTop,
+        scrollHeight: container.scrollHeight,
+      },
+      {
+        top: cardRect.top,
+        bottom: cardRect.bottom,
+        height: cardRect.height,
+      },
+    )
+    if (nextTop !== null) {
+      container.scrollTop = nextTop
+    }
+    expectedScrollTop.current = container.scrollTop
+  }, [selectedKey, checkouts, pullRequests, filter, query, collapsedGroups, pinnedWorktrees, selectedGroup, repoKey])
 
   const renderCard = (checkout: CheckoutSummary) => (
     <WorktreeCard
@@ -901,7 +966,16 @@ export function AgentsPanel() {
           </button>
         )}
       </div>
-      <div className="og-agents__cards">
+      <div
+        ref={cardsRef}
+        className="og-agents__cards"
+        data-testid="agents-cards"
+        onScroll={(event) => {
+          if (Math.abs(event.currentTarget.scrollTop - expectedScrollTop.current) > 1) {
+            userScrolled.current = true
+          }
+        }}
+      >
         {error && <div className="og-side__note">{error}</div>}
         {!error && !checkouts && <div className="og-side__note">Looking at the worktrees…</div>}
         {checkouts && shown.length === 0 && <div className="og-side__note">No worktree matches.</div>}

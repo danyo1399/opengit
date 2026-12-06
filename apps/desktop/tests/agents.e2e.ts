@@ -2359,4 +2359,95 @@ describe('severity-aware badges and needs attention filter', () => {
       .poll(async () => page.getByTestId('agent-card').evaluateAll((els) => els.map((el) => el.getAttribute('data-checkout'))))
       .toEqual([realOther, realMain, wtRunning])
   })
+
+  test('highlights opened settled workspaces with the accent border and autoscrolls to the opened card without fighting manual scroll', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('Initial', '2026-11-01T10:00:00Z')
+    })
+
+    const wtAttention = fixture.path('wt-attention')
+    fixture.git(['worktree', 'add', '-b', 'feat-attention', wtAttention])
+    await fs.writeFile(path.join(wtAttention, 'dirty.txt'), 'needs attention\n')
+
+    const settledPaths: string[] = []
+    for (let i = 1; i <= 16; i++) {
+      const name = `wt-settled-${String(i).padStart(2, '0')}`
+      const wtPath = fixture.path(name)
+      fixture.git(['worktree', 'add', '-b', `feat-settled-${i}`, wtPath])
+      settledPaths.push(wtPath)
+    }
+
+    const realMain = await fs.realpath(fixture.dir)
+    const realLastSettled = await fs.realpath(settledPaths[settledPaths.length - 1])
+
+    app = await launchApp({ openPath: fixture.dir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('graph-row').first().waitFor()
+    await showAgents(page)
+
+    await expect.poll(() => page.getByTestId('agent-card').count()).toBe(18)
+
+    const accentColor = await page.evaluate(() => {
+      const probe = document.createElement('div')
+      probe.style.borderColor = 'var(--accent)'
+      document.body.appendChild(probe)
+      const resolved = getComputedStyle(probe).borderTopColor
+      probe.remove()
+      return resolved
+    })
+
+    // The initially opened main checkout is settled and must still show the accent border.
+    const mainCard = cardOf(page, realMain)
+    expect(await mainCard.getAttribute('data-settled')).toBe('true')
+    expect(await mainCard.getAttribute('aria-pressed')).toBe('true')
+    const mainBorder = await mainCard.evaluate((el) => getComputedStyle(el).borderTopColor)
+    expect(mainBorder).toBe(accentColor)
+
+    // Scroll to the bottom of the workspace list and open the last settled workspace.
+    const cardsContainer = page.getByTestId('agents-cards')
+    const canScroll = await cardsContainer.evaluate((el) => el.scrollHeight > el.clientHeight)
+    expect(canScroll).toBe(true)
+
+    await cardsContainer.evaluate((el) => {
+      el.scrollTop = el.scrollHeight
+    })
+    const lastSettledCard = cardOf(page, realLastSettled)
+    await lastSettledCard.click()
+
+    await expect.poll(() => lastSettledCard.getAttribute('aria-pressed'), { timeout: 15_000 }).toBe('true')
+    expect(await lastSettledCard.getAttribute('data-settled')).toBe('true')
+
+    const lastSettledBorder = await lastSettledCard.evaluate((el) => getComputedStyle(el).borderTopColor)
+    expect(lastSettledBorder).toBe(accentColor)
+
+    // After switching worktrees, the list must autoscroll so the opened workspace is visible (not stuck at scrollTop = 0).
+    await expect
+      .poll(async () => {
+        return page.evaluate((checkout) => {
+          const container = document.querySelector('[data-testid="agents-cards"]')
+          const card = document.querySelector(`[data-testid="agent-card"][data-checkout="${CSS.escape(checkout)}"]`)
+          if (!container || !card) return { scrollTop: 0, visible: false }
+          const containerRect = container.getBoundingClientRect()
+          const cardRect = card.getBoundingClientRect()
+          return {
+            scrollTop: container.scrollTop,
+            visible: cardRect.top >= containerRect.top - 1 && cardRect.bottom <= containerRect.bottom + 1,
+          }
+        }, realLastSettled)
+      })
+      .toEqual({ scrollTop: expect.any(Number), visible: true })
+
+    const scrolledTop = await cardsContainer.evaluate((el) => el.scrollTop)
+    expect(scrolledTop).toBeGreaterThan(0)
+
+    // Scrolling manually back to the top must stay there even after a background checkout refresh.
+    await cardsContainer.evaluate((el) => {
+      el.scrollTop = 0
+    })
+    await page.waitForTimeout(2500)
+    const manualScrollTop = await cardsContainer.evaluate((el) => el.scrollTop)
+    expect(manualScrollTop).toBe(0)
+  })
 })

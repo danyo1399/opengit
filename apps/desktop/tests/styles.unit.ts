@@ -115,3 +115,17 @@ describe('diff view styles', () => {
     expect(diffCss).toContain('background-color: var(--bg-input)')
   })
 })
+
+describe('worktree card styles', () => {
+  const panelsCss = readFileSync(join(import.meta.dirname, '..', 'src', 'renderer', 'src', 'styles', 'panels.css'), 'utf8')
+
+  it('keeps the accent border on selected settled cards after settled border rules', () => {
+    const settledRule = panelsCss.indexOf('.og-wtcard--settled {')
+    const selectedRule = panelsCss.indexOf('.og-wtcard--selected,')
+    expect(settledRule).toBeGreaterThan(-1)
+    expect(selectedRule).toBeGreaterThan(settledRule)
+    const selectedBlock = panelsCss.slice(selectedRule, panelsCss.indexOf('}', selectedRule) + 1)
+    expect(selectedBlock).toContain('.og-wtcard--settled.og-wtcard--selected')
+    expect(selectedBlock).toContain('border-color: var(--accent)')
+  })
+})

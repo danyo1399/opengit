@@ -1490,10 +1490,6 @@ body.og-resizing-row * {
   background: var(--bg-hover);
 }
 
-.og-wtcard--selected {
-  border-color: var(--accent);
-}
-
 .og-wtcard--settled {
   background: color-mix(in srgb, var(--bg-raised) 55%, transparent);
   border-color: color-mix(in srgb, var(--border-soft) 65%, transparent);
@@ -1510,6 +1506,11 @@ body.og-resizing-row * {
 
 .og-wtcard--settled .og-wtcard__folder {
   color: var(--text-faint);
+}
+
+.og-wtcard--selected,
+.og-wtcard--settled.og-wtcard--selected {
+  border-color: var(--accent);
 }
 
 .og-wtcard:focus-visible {
