@@ -722,10 +722,22 @@ export interface DiffToolRequest {
   to?: string
 }
 
+/** Options for proactive target-branch conflict detection. */
+export interface TargetConflictCheckOptions {
+  /** Explicit git ref to check against (overrides auto-detection and base-branch patterns). */
+  targetRef?: string
+  /** Target branch name of an open pull request for the current branch (prioritized, overrides `baseBranchPatterns`). */
+  prBaseBranch?: string
+  /** Glob patterns (1 per entry, `!` prefix excludes) limiting candidate base branches. Defaults to `['**']`. */
+  baseBranchPatterns?: readonly string[]
+}
+
 /** Proactive check predicting whether merging a target branch into HEAD will conflict. */
 export interface TargetConflictCheck {
   targetRef: string
   targetName: string
+  /** Remote name when `targetRef` is a remote-tracking branch (e.g. `origin`). */
+  targetRemote?: string
   behind: number
   conflicted: string[]
 }

@@ -148,6 +148,14 @@ export interface PreviewFeatureSettings {
   overlappingLinesWarning: boolean
 }
 
+/** Per-repository configuration for proactive target-branch conflict detection. */
+export interface ConflictPreventionRepoSettings {
+  /** Whether proactive conflict detection is enabled for this repository (default true). */
+  enabled: boolean
+  /** Glob patterns (1 per line, `!` prefix excludes) limiting candidate base branches (default `['**']`). */
+  baseBranches: string[]
+}
+
 export interface AppSettings {
   theme: ThemeId
   uiScale: UiScale
@@ -190,6 +198,8 @@ export interface AppSettings {
   systemNotifications: boolean
   /** Check the current branch against its target branch for potential merge conflicts. */
   predictTargetConflicts: boolean
+  /** Per-repository Conflict Prevention overrides (enabled toggle and base-branch glob patterns). */
+  conflictPrevention: Record<string, ConflictPreventionRepoSettings>
   /** Experimental feature toggles (all off by default). */
   previewFeatures: PreviewFeatureSettings
   ai: AiSettings

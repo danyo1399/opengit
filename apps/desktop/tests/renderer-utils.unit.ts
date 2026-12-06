@@ -30,7 +30,21 @@ import { fileTextOf, lineEndingOf, newPathError } from '../src/renderer/src/util
 import { orderCommitShas } from '../src/renderer/src/util/commits'
 import { initialValues } from '../src/renderer/src/ui/dialogs'
 import { changesPatchFileName } from '../src/renderer/src/util/patchFileName'
-import { DEFAULT_PREVIEW_FEATURES, DEFAULT_SETTINGS, PREVIEW_FEATURES, ZOOM_LEVELS, mergeSettings, normalizePreviewFeatures, stepZoom, validZoom } from '../src/shared/settings'
+import {
+  DEFAULT_CONFLICT_PREVENTION_REPO,
+  DEFAULT_PREVIEW_FEATURES,
+  DEFAULT_SETTINGS,
+  PREVIEW_FEATURES,
+  ZOOM_LEVELS,
+  addConflictExclusionPattern,
+  conflictPreventionFor,
+  mergeSettings,
+  normalizeConflictPrevention,
+  normalizePreviewFeatures,
+  parseBaseBranchPatternsText,
+  stepZoom,
+  validZoom,
+} from '../src/shared/settings'
 import { parseOpenTabs, snapshotOpenTabs } from '../src/shared/openTabs'
 
 describe('relativeTime', () => {
@@ -743,5 +757,39 @@ describe('preview features settings', () => {
       previewFeatures: { overlappingLinesWarning: false },
     })
     expect(disabled.previewFeatures.overlappingLinesWarning).toBe(false)
+  })
+})
+
+describe('conflictPrevention settings helpers', () => {
+  it('parses newline-separated base branch patterns and preserves explicit empty lists', () => {
+    expect(parseBaseBranchPatternsText('  origin/main \r\n\n !origin/abc \n')).toEqual(['origin/main', '!origin/abc'])
+    expect(parseBaseBranchPatternsText('  \n\t ')).toEqual([])
+  })
+
+  it('normalizes conflict prevention settings, omits defaults, and preserves explicit empty baseBranches', () => {
+    expect(normalizeConflictPrevention(null)).toEqual({})
+    expect(
+      normalizeConflictPrevention({
+        '/repos/default/': { enabled: true, baseBranches: ['**'] },
+        '/repos/disabled\\': { enabled: false, baseBranches: ['**'] },
+        '/repos/empty/': { enabled: true, baseBranches: [] },
+        '/repos/custom': { enabled: 'yes', baseBranches: [' origin/** ', '', 42] },
+      }),
+    ).toEqual({
+      '/repos/disabled': { enabled: false, baseBranches: ['**'] },
+      '/repos/empty': { enabled: true, baseBranches: [] },
+      '/repos/custom': { enabled: true, baseBranches: ['origin/**'] },
+    })
+  })
+
+  it('looks up effective per-repo settings and appends exclusion patterns without duplicates', () => {
+    expect(conflictPreventionFor(DEFAULT_SETTINGS, '/repos/one')).toEqual(DEFAULT_CONFLICT_PREVENTION_REPO)
+
+    const updated = addConflictExclusionPattern(DEFAULT_SETTINGS, '/repos/one/', '!origin/**')
+    expect(updated['/repos/one']).toEqual({ enabled: true, baseBranches: ['**', '!origin/**'] })
+
+    const merged = mergeSettings(DEFAULT_SETTINGS, { conflictPrevention: updated })
+    const deduped = addConflictExclusionPattern(merged, '/repos/one', '!origin/**')
+    expect(deduped['/repos/one']).toEqual({ enabled: true, baseBranches: ['**', '!origin/**'] })
   })
 })

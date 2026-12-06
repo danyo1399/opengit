@@ -53,6 +53,7 @@ import type {
   SshKey,
   Tag,
   TargetConflictCheck,
+  TargetConflictCheckOptions,
   TextEncoding,
   TextSearchMatch,
   TextSearchOptions,
@@ -288,7 +289,7 @@ export interface GitApi {
 
   merge(repoPath: string, options: MergeOptions): Promise<MergeOutcome>
   previewMerge(repoPath: string, ref: string): Promise<{ clean: boolean; conflicted: string[] }>
-  checkTargetConflicts(repoPath: string, targetRef?: string): Promise<TargetConflictCheck | null>
+  checkTargetConflicts(repoPath: string, targetOrOptions?: string | TargetConflictCheckOptions): Promise<TargetConflictCheck | null>
   detectOverlaps(repoPath: string): Promise<OverlapReport>
   interactiveRebase(repoPath: string, options: InteractiveRebaseOptions): Promise<OperationOutcome>
   cherryPick(repoPath: string, shas: string[], options?: CherryPickOptions): Promise<OperationOutcome>

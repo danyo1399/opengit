@@ -95,14 +95,6 @@
   height: 12px;
 }
 
-.og-conflict-alert__files {
-  margin: 0;
-  padding-left: 18px;
-  font-size: var(--font-size-xs);
-  max-height: 110px;
-  overflow: auto;
-}
-
 .og-conflict-alert__overlaps {
   display: flex;
   flex-direction: column;

@@ -38,6 +38,7 @@ import { rebasingBranch, useRepo, useRepoStore } from '@renderer/state/repoStore
 import { openDropdown, requestGraphSearch, type MenuItem } from '@renderer/state/uiStore'
 import { Spinner, shortcutLabel } from '@renderer/ui/Misc'
 import { PullRequestPill } from '@renderer/ui/PullRequestPill'
+import { TargetConflictIndicator } from './TargetConflictIndicator'
 import { cx } from '@renderer/util/cx'
 import { baseName } from '@renderer/util/format'
 import { samePath } from '@renderer/util/paths'
@@ -200,9 +201,13 @@ export function Toolbar() {
   const locked = Boolean(operation)
   const latest = stashes[0]
   const branchName = rebasing ?? (head?.type === 'detached' ? head.sha.slice(0, 7) : (head?.name ?? ''))
-  const { byBranch: pullRequests } = useRepoPullRequests()
+  const { open: openPullRequests, byBranch: pullRequests } = useRepoPullRequests()
   const forge = useForge(repoPath)
+  const activeOpenPr = !detached && branchName ? openPullRequests.get(branchName) : undefined
   const activePullRequest = !detached && branchName ? pullRequests.get(branchName) : undefined
+  useEffect(() => {
+    store.getState().setPullRequestBaseBranch(activeOpenPr?.base.ref ?? null)
+  }, [store, activeOpenPr?.base.ref])
   const isLinkedWorktree = Boolean(info?.isLinkedWorktree)
   const mainRepoPath = info?.mainWorktreePath ?? repoPath
   const repoName = info?.name ?? baseName(mainRepoPath)
@@ -350,6 +355,7 @@ export function Toolbar() {
             <Picker caption="branch" value={branchName} tip="Check out another branch" items={checkoutItems} testId="toolbar-branch" />
           </>
         )}
+        <TargetConflictIndicator currentBranch={detached ? '' : branchName} locked={locked} />
         {activePullRequest && (
           <PullRequestPill
             pullRequest={activePullRequest}

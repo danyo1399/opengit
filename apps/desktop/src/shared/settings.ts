@@ -1,4 +1,18 @@
-import type { AgentConfig, AgentSettings, AiApiProtocol, AiCustomModel, AiModelRef, AiProviderConfig, AiSettings, AppSettings, CustomTerminalConfig, GraphSettings, PreviewFeatureSettings, ThemeId } from './types'
+import type {
+  AgentConfig,
+  AgentSettings,
+  AiApiProtocol,
+  AiCustomModel,
+  AiModelRef,
+  AiProviderConfig,
+  AiSettings,
+  AppSettings,
+  ConflictPreventionRepoSettings,
+  CustomTerminalConfig,
+  GraphSettings,
+  PreviewFeatureSettings,
+  ThemeId,
+} from './types'
 import { DEFAULT_IGNORED_ARTIFACT_PATTERNS, normalizeIgnoredArtifactPatterns } from './worktreeStatus'
 
 export { DEFAULT_IGNORED_ARTIFACT_PATTERNS, normalizeIgnoredArtifactPatterns }
@@ -20,12 +34,15 @@ export function mergeSettings(current: AppSettings, patch: SettingsPatch): AppSe
   if (patch.agents?.configs !== undefined) {
     agents.configs = normalizeAgentConfigs(patch.agents.configs)
   }
+  const conflictPrevention =
+    patch.conflictPrevention !== undefined ? normalizeConflictPrevention(patch.conflictPrevention) : current.conflictPrevention
   return {
     ...current,
     ...patch,
     graph: { ...current.graph, ...(patch.graph ?? {}) },
     ai,
     agents,
+    conflictPrevention,
     customTerminal: { ...current.customTerminal, ...(patch.customTerminal ?? {}) },
     previewFeatures: { ...current.previewFeatures, ...(patch.previewFeatures ?? {}) },
   }
@@ -146,6 +163,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   extendedActivityLog: false,
   systemNotifications: true,
   predictTargetConflicts: true,
+  conflictPrevention: {},
   previewFeatures: DEFAULT_PREVIEW_FEATURES,
   ai: DEFAULT_AI_SETTINGS,
   agents: {
@@ -361,6 +379,83 @@ export function normalizeCustomTerminal(raw: unknown): CustomTerminalConfig {
     args: typeof item.args === 'string' ? item.args : '',
     commandArgs: typeof item.commandArgs === 'string' ? item.commandArgs : '',
   }
+}
+
+/** Default base-branch glob patterns for Conflict Prevention. */
+export const DEFAULT_CONFLICT_BASE_BRANCHES: readonly string[] = ['**']
+
+/** Default per-repository Conflict Prevention configuration. */
+export const DEFAULT_CONFLICT_PREVENTION_REPO: ConflictPreventionRepoSettings = {
+  enabled: true,
+  baseBranches: ['**'],
+}
+
+/** Canonical string key for a repository path or commonDir in Conflict Prevention settings. */
+export function normalizeConflictRepoKey(repoPath: string): string {
+  return repoPath.replace(/\\/g, '/').replace(/\/+$/, '') || '/'
+}
+
+/** Parse newline-separated base-branch glob patterns from the Preferences textarea. */
+export function parseBaseBranchPatternsText(text: string): string[] {
+  return text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+}
+
+function isDefaultBaseBranches(patterns: readonly string[]): boolean {
+  return patterns.length === 1 && patterns[0] === '**'
+}
+
+/** Normalize per-repository Conflict Prevention settings from disk, dropping default-only entries. */
+export function normalizeConflictPrevention(raw: unknown): Record<string, ConflictPreventionRepoSettings> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  const result: Record<string, ConflictPreventionRepoSettings> = {}
+  for (const [rawKey, entry] of Object.entries(raw as Record<string, unknown>)) {
+    const trimmedKey = rawKey.trim()
+    if (!trimmedKey || !entry || typeof entry !== 'object' || Array.isArray(entry)) continue
+    const key = normalizeConflictRepoKey(trimmedKey)
+    const obj = entry as { enabled?: unknown; baseBranches?: unknown }
+    const enabled = typeof obj.enabled === 'boolean' ? obj.enabled : true
+    const baseBranches = Array.isArray(obj.baseBranches)
+      ? obj.baseBranches
+          .filter((item): item is string => typeof item === 'string')
+          .map((item) => item.trim())
+          .filter((item) => item.length > 0)
+      : [...DEFAULT_CONFLICT_BASE_BRANCHES]
+    if (enabled && isDefaultBaseBranches(baseBranches)) continue
+    result[key] = { enabled, baseBranches }
+  }
+  return result
+}
+
+/** Read effective Conflict Prevention settings for a repository, falling back to defaults. */
+export function conflictPreventionFor(
+  settings: Pick<AppSettings, 'conflictPrevention'>,
+  repoKey: string,
+): ConflictPreventionRepoSettings {
+  const key = normalizeConflictRepoKey(repoKey)
+  const stored = settings.conflictPrevention?.[key]
+  if (!stored) return { enabled: true, baseBranches: [...DEFAULT_CONFLICT_BASE_BRANCHES] }
+  return { enabled: stored.enabled, baseBranches: [...stored.baseBranches] }
+}
+
+/** Return an updated `conflictPrevention` map with `pattern` appended as an exclusion rule for `repoKey`. */
+export function addConflictExclusionPattern(
+  settings: Pick<AppSettings, 'conflictPrevention'>,
+  repoKey: string,
+  pattern: string,
+): Record<string, ConflictPreventionRepoSettings> {
+  const key = normalizeConflictRepoKey(repoKey)
+  const trimmed = pattern.trim()
+  const current = conflictPreventionFor(settings, key)
+  const nextBranches = trimmed
+    ? [...current.baseBranches.filter((item) => item !== trimmed), trimmed]
+    : [...current.baseBranches]
+  return normalizeConflictPrevention({
+    ...settings.conflictPrevention,
+    [key]: { enabled: current.enabled, baseBranches: nextBranches },
+  })
 }
 
 /** Normalize preview feature toggles from disk, defaulting missing or invalid flags to off. */

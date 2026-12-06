@@ -1,7 +1,15 @@
-import { useEffect, useState, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { RefreshCw } from 'lucide-react'
 import type { AgentConfig, AgentInfo, AppInfo, CustomTerminalConfig, EditorInfo, GitHubAccount, GitHubAccounts, GitHubDeviceSignIn, TerminalInfo } from '@shared/types'
-import { PREVIEW_FEATURES, visibleGraphColumnCount, type GraphColumnKey } from '@shared/settings'
+import {
+  conflictPreventionFor,
+  normalizeConflictPrevention,
+  normalizeConflictRepoKey,
+  parseBaseBranchPatternsText,
+  PREVIEW_FEATURES,
+  visibleGraphColumnCount,
+  type GraphColumnKey,
+} from '@shared/settings'
 import { DEFAULT_IGNORED_ARTIFACT_PATTERNS, parseIgnoredArtifactPatternsText } from '@shared/worktreeStatus'
 import { AGENTS, type AgentDef } from '@shared/agents'
 import { BUILTIN_TERMINAL, CUSTOM_TERMINAL, EXTERNAL_TERMINAL, SYSTEM_TERMINAL, customTerminalLabel } from '@shared/terminals'
@@ -17,6 +25,7 @@ import { prompt } from '@renderer/ui/prompt'
 import { confirm } from '@renderer/ui/confirm'
 import { baseName } from '@renderer/util/format'
 import { cx } from '@renderer/util/cx'
+import { samePath } from '@renderer/util/paths'
 import { copyText } from '@renderer/state/actions/repository'
 import { refNameError } from '@renderer/util/refs'
 import { platform } from '@renderer/util/platform'
@@ -25,9 +34,9 @@ import { AgentPluginList, PLUGINS_HINT } from '@renderer/panels/AgentPlugins'
 import { AiPreferences } from '@renderer/panels/AiPreferences'
 import '../styles/preferences.css'
 
-type SectionId = 'general' | 'profiles' | 'graph' | 'diffs' | 'git' | 'tools' | 'config' | 'hooks' | 'lfs' | 'gitflow' | 'signing' | 'github' | 'ssh' | 'ai' | 'agents' | 'workspaces' | 'preview' | 'about'
+type SectionId = 'general' | 'profiles' | 'graph' | 'diffs' | 'git' | 'tools' | 'config' | 'hooks' | 'lfs' | 'gitflow' | 'conflict-prevention' | 'signing' | 'github' | 'ssh' | 'ai' | 'agents' | 'workspaces' | 'preview' | 'about'
 
-/** Sections marked `repo` act on the most recently opened repository. */
+/** Sections marked `repo` act on the selected or most recently opened repository. */
 const NAV: { id: SectionId; label: string; repo?: boolean }[] = [
   { id: 'general', label: 'General' },
   { id: 'profiles', label: 'Profiles' },
@@ -39,6 +48,7 @@ const NAV: { id: SectionId; label: string; repo?: boolean }[] = [
   { id: 'hooks', label: 'Git hooks', repo: true },
   { id: 'lfs', label: 'Git LFS', repo: true },
   { id: 'gitflow', label: 'Gitflow', repo: true },
+  { id: 'conflict-prevention', label: 'Conflict Prevention', repo: true },
   { id: 'signing', label: 'Commit signing', repo: true },
   { id: 'github', label: 'GitHub' },
   { id: 'ssh', label: 'SSH' },
@@ -302,8 +312,8 @@ function GitSection({ repoPath }: { repoPath?: string }) {
       </Row>
       <SwitchRow label="Prune on fetch" hint="Deletes remote-tracking branches that no longer exist on the remote." value={settings.pruneOnFetch} onChange={(pruneOnFetch) => void update({ pruneOnFetch })} />
       <SwitchRow
-        label="Predict target-branch conflicts"
-        hint="Check the current branch against its target branch for potential merge conflicts."
+        label="Enable proactive conflict detection with target branch"
+        hint="Check the active branch against its target branch for potential merge conflicts across all repositories."
         value={settings.predictTargetConflicts}
         onChange={(predictTargetConflicts) => void update({ predictTargetConflicts })}
       />
@@ -1667,16 +1677,195 @@ function AboutSection({ info }: { info: AppInfo | null }) {
   )
 }
 
+function ConflictPreventionSection({
+  repoPath,
+  repoCommonDir,
+  repoName,
+}: {
+  repoPath: string
+  repoCommonDir?: string
+  repoName: string
+}) {
+  const settings = useApp((state) => state.settings)
+  const update = useApp((state) => state.updateSettings)
+  const showPreferences = useApp((state) => state.showPreferences)
+  const repoKey = normalizeConflictRepoKey(repoCommonDir ?? repoPath)
+  const repoConfig = conflictPreventionFor(settings, repoKey)
+  const savedText = repoConfig.baseBranches.join('\n')
+
+  const [text, setText] = useState(savedText)
+  const latestRef = useRef({ repoKey, text, dirty: false })
+  latestRef.current.repoKey = repoKey
+  latestRef.current.text = text
+
+  useEffect(() => {
+    setText(savedText)
+    latestRef.current.dirty = false
+  }, [savedText, repoKey])
+
+  const saveText = (targetRepoKey: string, value: string) => {
+    const parsed = parseBaseBranchPatternsText(value)
+    const latestSettings = useApp.getState().settings
+    const currentConfig = conflictPreventionFor(latestSettings, targetRepoKey)
+    if (
+      parsed.length === currentConfig.baseBranches.length &&
+      parsed.every((item, index) => item === currentConfig.baseBranches[index])
+    ) {
+      return
+    }
+    const nextMap = normalizeConflictPrevention({
+      ...latestSettings.conflictPrevention,
+      [targetRepoKey]: { enabled: currentConfig.enabled, baseBranches: parsed },
+    })
+    void update({ conflictPrevention: nextMap })
+  }
+
+  useEffect(() => {
+    if (!latestRef.current.dirty) return
+    const timer = window.setTimeout(() => {
+      latestRef.current.dirty = false
+      saveText(repoKey, text)
+    }, 250)
+    return () => window.clearTimeout(timer)
+  }, [text, repoKey])
+
+  useEffect(() => {
+    const capturedKey = repoKey
+    return () => {
+      if (latestRef.current.dirty && latestRef.current.repoKey === capturedKey) {
+        latestRef.current.dirty = false
+        saveText(capturedKey, latestRef.current.text)
+      }
+    }
+  }, [repoKey])
+
+  const toggleEnabled = (enabled: boolean) => {
+    const nextMap = normalizeConflictPrevention({
+      ...settings.conflictPrevention,
+      [repoKey]: { enabled, baseBranches: repoConfig.baseBranches },
+    })
+    void update({ conflictPrevention: nextMap })
+  }
+
+  return (
+    <Page title="Conflict Prevention">
+      <div className="og-conflict-pref">
+        <div className="og-conflict-pref__row">
+          <div className="og-conflict-pref__label">Enable proactive conflict detection with target branch</div>
+          <div className="og-conflict-pref__field">
+            <Toggle
+              checked={repoConfig.enabled}
+              onChange={toggleEnabled}
+              label="Enable proactive conflict detection with target branch"
+            />
+            <div className="og-hint">
+              Turning this off will disable proactive conflict detection only for {repoName}.
+              <br />
+              {settings.predictTargetConflicts ? (
+                <>
+                  To disable it globally, go to{' '}
+                  <button type="button" className="og-pref__link" onClick={() => showPreferences('git')}>
+                    Preferences &gt; Git
+                  </button>
+                  .
+                </>
+              ) : (
+                <>
+                  Proactive conflict detection is currently disabled globally in{' '}
+                  <button type="button" className="og-pref__link" onClick={() => showPreferences('git')}>
+                    Preferences &gt; Git
+                  </button>
+                  .
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+
+        <div className="og-conflict-pref__row">
+          <div className="og-conflict-pref__label">Base branches</div>
+          <div className="og-conflict-pref__field">
+            <TextArea
+              mono
+              rows={7}
+              aria-label="Base branches"
+              data-testid="conflict-base-branches"
+              value={text}
+              onChange={(event) => {
+                latestRef.current.dirty = true
+                setText(event.target.value)
+              }}
+              onBlur={() => {
+                if (latestRef.current.dirty) {
+                  latestRef.current.dirty = false
+                  saveText(repoKey, text)
+                }
+              }}
+            />
+            <div className="og-hint">(1 per line)</div>
+            <p className="og-conflict-pref__desc">
+              When looking for conflicts, opengit will try to determine which &quot;base branch&quot; your active branch started from. You can improve its accuracy by limiting which branches are considered as a possible base branch.
+            </p>
+            <p className="og-conflict-pref__desc">
+              If your current branch is associated with a pull request, opengit prioritizes checking the pull request&apos;s target branch, overriding branch filtering rules to ensure the most relevant conflicts are detected.
+            </p>
+            <div className="og-conflict-pref__examples">
+              <div className="og-conflict-pref__example">
+                <span className="og-conflict-pref__ex-pattern">
+                  <code className="og-conflict-pref__code">origin/main</code>
+                </span>
+                <span className="og-conflict-pref__ex-desc">
+                  include a single branch (<code className="og-conflict-pref__code">main</code>) on{' '}
+                  <code className="og-conflict-pref__code">origin</code>
+                </span>
+              </div>
+              <div className="og-conflict-pref__example">
+                <span className="og-conflict-pref__ex-pattern">
+                  <code className="og-conflict-pref__code">origin/**</code>
+                </span>
+                <span className="og-conflict-pref__ex-desc">
+                  include all branches on <code className="og-conflict-pref__code">origin</code>
+                </span>
+              </div>
+              <div className="og-conflict-pref__example">
+                <span className="og-conflict-pref__ex-pattern">
+                  <code className="og-conflict-pref__code">origin/feature/**</code>
+                </span>
+                <span className="og-conflict-pref__ex-desc">
+                  include branches on <code className="og-conflict-pref__code">origin</code> which begin with{' '}
+                  <code className="og-conflict-pref__code">feature/</code>
+                </span>
+              </div>
+              <div className="og-conflict-pref__example">
+                <span className="og-conflict-pref__ex-pattern">
+                  <code className="og-conflict-pref__code">!origin/abc</code>
+                </span>
+                <span className="og-conflict-pref__ex-desc">
+                  exclude a single branch (<code className="og-conflict-pref__code">abc</code>) on{' '}
+                  <code className="og-conflict-pref__code">origin</code>
+                </span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </Page>
+  )
+}
+
 /** Application preferences. */
 export function PreferencesView() {
   const tabs = useApp((state) => state.tabs)
   const requested = useApp((state) => state.preferencesSection)
+  const preferencesRepoPath = useApp((state) => state.preferencesRepoPath)
   const showPreferences = useApp((state) => state.showPreferences)
   const info = useApp((state) => state.info)
-  // Repository-level sections act on the most recently opened repository tab.
-  const repoPath = [...tabs]
-    .reverse()
-    .find((tab): tab is Extract<Tab, { kind: 'repo' }> => tab.kind === 'repo')?.repoPath
+  // Repository-level sections act on the selected repository tab, or the most recently opened one.
+  const repoTab =
+    (preferencesRepoPath
+      ? tabs.find((tab): tab is Extract<Tab, { kind: 'repo' }> => tab.kind === 'repo' && samePath(tab.repoPath, preferencesRepoPath))
+      : undefined) ?? [...tabs].reverse().find((tab): tab is Extract<Tab, { kind: 'repo' }> => tab.kind === 'repo')
+  const repoPath = repoTab?.repoPath
   const current = NAV.find((item) => item.id === requested) ?? NAV[0]
 
   let content: ReactNode
@@ -1713,6 +1902,15 @@ export function PreferencesView() {
         break
       case 'gitflow':
         content = <GitflowSection repoPath={repoPath!} />
+        break
+      case 'conflict-prevention':
+        content = (
+          <ConflictPreventionSection
+            repoPath={repoPath!}
+            repoCommonDir={repoTab?.commonDir}
+            repoName={repoTab?.worktree ?? repoTab?.name ?? baseName(repoPath!)}
+          />
+        )
         break
       case 'signing':
         content = <SigningSection repoPath={repoPath!} />

@@ -3,6 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { onTestFinished } from 'vitest'
 import { describe, expect, it, vi } from 'vitest'
+import { matchesBaseBranchPatterns } from '../src/git/conflictPatterns'
 import { abortOperation, checkTargetConflicts, cherryPick, continueOperation, getOperation, interactiveRebase, merge, previewMerge, reset, revert, skipCommit, unmerged } from '../src/git/integration'
 import { GitError } from '../src/git/repo'
 import { createTempRepo, type TestRepo } from './helpers'
@@ -356,6 +357,102 @@ describe('checkTargetConflicts', () => {
     await f.r.git(['checkout', '-q', 'onto'])
     await merge(f.r.repo, { ref: 'main' })
     expect(await checkTargetConflicts(f.r.repo, 'refs/heads/main')).toBeNull()
+  })
+
+  it('evaluates base-branch glob patterns and exclusion precedence', () => {
+    expect(matchesBaseBranchPatterns('origin/main', ['**'])).toBe(true)
+    expect(matchesBaseBranchPatterns('origin/feature/abc', ['**'])).toBe(true)
+    expect(matchesBaseBranchPatterns('origin/main', ['origin/main'])).toBe(true)
+    expect(matchesBaseBranchPatterns('origin/other', ['origin/main'])).toBe(false)
+    expect(matchesBaseBranchPatterns('origin/feature/foo', ['origin/**'])).toBe(true)
+    expect(matchesBaseBranchPatterns('upstream/main', ['origin/**'])).toBe(false)
+    expect(matchesBaseBranchPatterns('origin/feature/foo', ['origin/feature/**'])).toBe(true)
+    expect(matchesBaseBranchPatterns('origin/fix/foo', ['origin/feature/**'])).toBe(false)
+    expect(matchesBaseBranchPatterns('origin/abc', ['!origin/abc'])).toBe(false)
+    expect(matchesBaseBranchPatterns('origin/main', ['!origin/abc'])).toBe(true)
+    expect(matchesBaseBranchPatterns('origin/abc', ['origin/**', '!origin/abc'])).toBe(false)
+    expect(matchesBaseBranchPatterns('origin/abc', ['!origin/abc', 'origin/**'])).toBe(true)
+    expect(matchesBaseBranchPatterns('origin/main', ['!origin/**'])).toBe(false)
+    expect(matchesBaseBranchPatterns('origin/main', [])).toBe(false)
+  })
+
+  it('supports remote exclusion, multi-remote fallback, explicit positive patterns, and PR target override', async () => {
+    const originBare = await createTempRepo({ bare: true })
+    const upstreamBare = await createTempRepo({ bare: true })
+    const r = await createTempRepo()
+
+    await r.git(['remote', 'add', 'origin', originBare.dir])
+    await r.git(['remote', 'add', 'upstream', upstreamBare.dir])
+
+    await r.write('shared.txt', 'base\n')
+    await r.commit('base', '2026-11-01T10:00:00Z')
+    await r.git(['push', '-u', 'origin', 'main'])
+    await r.git(['push', 'upstream', 'main'])
+
+    // Branch off origin/main into feat/conflict and modify shared.txt.
+    await r.git(['checkout', '-q', '-b', 'feat/conflict', 'origin/main'])
+    await r.write('shared.txt', 'feat-change\n')
+    await r.commit('feat change', '2026-11-02T10:00:00Z')
+
+    // Advance origin/main with a conflicting change (and a separate develop branch on origin).
+    await r.git(['checkout', '-q', 'main'])
+    await r.write('shared.txt', 'origin-main-change\n')
+    await r.commit('origin main change', '2026-11-03T10:00:00Z')
+    await r.git(['push', 'origin', 'main'])
+
+    await r.git(['checkout', '-q', '-b', 'release/v1', 'HEAD~1'])
+    await r.write('shared.txt', 'release-v1-change\n')
+    await r.commit('release v1 change', '2026-11-03T12:00:00Z')
+    await r.git(['push', 'origin', 'release/v1'])
+
+    // Advance upstream/main with a conflicting change too.
+    await r.git(['checkout', '-q', '-b', 'upstream-main-tmp', 'HEAD~1'])
+    await r.write('shared.txt', 'upstream-main-change\n')
+    await r.commit('upstream main change', '2026-11-04T10:00:00Z')
+    await r.git(['push', 'upstream', 'upstream-main-tmp:main'])
+    await r.git(['fetch', 'origin'])
+    await r.git(['fetch', 'upstream'])
+
+    await r.git(['checkout', '-q', 'feat/conflict'])
+
+    // Default pattern selects origin/main and populates targetRemote.
+    expect(await checkTargetConflicts(r.repo, { baseBranchPatterns: ['**'] })).toEqual({
+      targetRef: 'refs/remotes/origin/main',
+      targetName: 'origin/main',
+      targetRemote: 'origin',
+      behind: 1,
+      conflicted: ['shared.txt'],
+    })
+
+    // Excluding origin falls back to upstream/main, skipping local main because it tracks excluded origin/main.
+    expect(await checkTargetConflicts(r.repo, { baseBranchPatterns: ['**', '!origin/**'] })).toEqual({
+      targetRef: 'refs/remotes/upstream/main',
+      targetName: 'upstream/main',
+      targetRemote: 'upstream',
+      behind: 1,
+      conflicted: ['shared.txt'],
+    })
+
+    // Excluding both remotes returns null rather than falling back to local main tracking origin/main.
+    expect(await checkTargetConflicts(r.repo, { baseBranchPatterns: ['**', '!origin/**', '!upstream/**'] })).toBeNull()
+
+    // Explicit positive pattern selects matching branch.
+    expect(await checkTargetConflicts(r.repo, { baseBranchPatterns: ['origin/release/**'] })).toEqual({
+      targetRef: 'refs/remotes/origin/release/v1',
+      targetName: 'origin/release/v1',
+      targetRemote: 'origin',
+      behind: 1,
+      conflicted: ['shared.txt'],
+    })
+
+    // Pull request target branch overrides filtering rules even when excluded by baseBranchPatterns.
+    expect(await checkTargetConflicts(r.repo, { baseBranchPatterns: ['!origin/**'], prBaseBranch: 'main' })).toEqual({
+      targetRef: 'refs/remotes/origin/main',
+      targetName: 'origin/main',
+      targetRemote: 'origin',
+      behind: 1,
+      conflicted: ['shared.txt'],
+    })
   })
 })
 

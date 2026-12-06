@@ -46,6 +46,8 @@ export interface AppState {
   tabs: Tab[]
   /** The page shown in the preferences tab, by the id of its section. */
   preferencesSection: string
+  /** Optional target repository path for repository-scoped preferences sections. */
+  preferencesRepoPath: string | null
   /** The tab on screen; null is the welcome screen. */
   activeTabId: string | null
   /** Stores of the repositories open in tabs, by repository path. */
@@ -75,7 +77,7 @@ export interface AppState {
   forgetRepoStore: (repoPath: string) => void
   activateTab: (id: string | null) => void
   showLaunchpad: () => void
-  showPreferences: (section?: string) => void
+  showPreferences: (section?: string, repoPath?: string) => void
   refreshProfiles: () => Promise<void>
   /** Note the GitHub hosts `gh` is signed in to, once the main process has asked: repositories on them count as GitHub's. */
   noteGitHubHosts: (hosts: readonly string[]) => void
@@ -100,11 +102,12 @@ function applyTheme(settings: AppSettings): void {
   void setHighlightTheme(settings.theme)
 }
 
-/** Re-run or clear conflict/overlap checks across open repositories when prediction toggles change. */
+/** Re-run or clear conflict/overlap checks across open repositories when prediction toggles or rules change. */
 function syncConflictChecks(previous: AppSettings, next: AppSettings, repoStores: Record<string, StoreApi<RepoState>>): void {
   if (
     previous.predictTargetConflicts === next.predictTargetConflicts &&
-    previous.previewFeatures.overlappingLinesWarning === next.previewFeatures.overlappingLinesWarning
+    previous.previewFeatures.overlappingLinesWarning === next.previewFeatures.overlappingLinesWarning &&
+    JSON.stringify(previous.conflictPrevention) === JSON.stringify(next.conflictPrevention)
   ) {
     return
   }
@@ -192,6 +195,7 @@ export const useApp = create<AppState>()((set, get) => ({
   tabs: [],
   activeTabId: null,
   preferencesSection: 'general',
+  preferencesRepoPath: null,
   repoStores: {},
   savedAgentSessions: [],
   busy: {},
@@ -469,12 +473,16 @@ export const useApp = create<AppState>()((set, get) => ({
       activeTabId: LAUNCHPAD_TAB.id,
     })),
 
-  showPreferences: (section = 'general') =>
-    set((state) => ({
-      tabs: state.tabs.some((tab) => tab.id === PREFERENCES_TAB.id) ? state.tabs : [...state.tabs, PREFERENCES_TAB],
-      activeTabId: PREFERENCES_TAB.id,
-      preferencesSection: section,
-    })),
+  showPreferences: (section = 'general', repoPath) =>
+    set((state) => {
+      const activeRepoTab = state.tabs.find((tab): tab is Extract<Tab, { kind: 'repo' }> => tab.kind === 'repo' && tab.id === state.activeTabId)
+      return {
+        tabs: state.tabs.some((tab) => tab.id === PREFERENCES_TAB.id) ? state.tabs : [...state.tabs, PREFERENCES_TAB],
+        activeTabId: PREFERENCES_TAB.id,
+        preferencesSection: section,
+        preferencesRepoPath: repoPath ?? activeRepoTab?.repoPath ?? state.preferencesRepoPath,
+      }
+    }),
 
   noteGitHubHosts: (hosts) => {
     setGitHubHosts(hosts)

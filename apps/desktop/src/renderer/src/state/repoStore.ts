@@ -27,6 +27,7 @@ import type {
 import type { AppSettings, RepoChangeReason, RepoInfo, WorkflowRun } from '@shared/types'
 import type { AgentHooks, AgentStatus } from '@shared/agentStatus'
 import { gitContextKey, type AgentGitContext } from '@shared/agentChat'
+import { conflictPreventionFor, normalizeConflictRepoKey } from '@shared/settings'
 import { api, errorMessage } from '@renderer/api/client'
 import { loadPinnedRefs, prunePinnedRefs, readPinnedRefs, savePinnedRefs } from '@renderer/state/pinnedRefs'
 import {
@@ -145,7 +146,8 @@ export interface RepoState {
   operation: InProgressOperation | null
   targetConflicts: TargetConflictCheck | null
   overlaps: OverlapReport | null
-  dismissedConflictKey: string | null
+  /** Target branch name of an open pull request for the checked-out branch, if any. */
+  prBaseBranch: string | null
   dismissedOverlapKey: string | null
 
   /** Newest first; grows as the user scrolls or asks for more. */
@@ -258,7 +260,7 @@ export interface RepoState {
   pushRedo: (entry: UndoEntry) => void
   popRedo: () => UndoEntry | undefined
   clearHistory: () => void
-  dismissTargetConflicts: () => void
+  setPullRequestBaseBranch: (baseBranch: string | null) => void
   dismissOverlaps: () => void
   refreshConflictChecks: () => void
 }
@@ -350,7 +352,7 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
     operation: null,
     targetConflicts: null,
     overlaps: null,
-    dismissedConflictKey: null,
+    prBaseBranch: null,
     dismissedOverlapKey: null,
     commits: [],
     commitsExhausted: false,
@@ -785,10 +787,11 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
 
     clearHistory: () => set({ undoStack: [], redoStack: [] }),
 
-    dismissTargetConflicts: () => {
-      const tc = get().targetConflicts
-      if (!tc) return
-      set({ dismissedConflictKey: `${tc.targetRef}\0${tc.conflicted.join('\0')}` })
+    setPullRequestBaseBranch: (baseBranch) => {
+      const next = baseBranch?.trim() || null
+      if (get().prBaseBranch === next) return
+      set({ prBaseBranch: next })
+      if (get().loaded) scheduleConflictChecks(true)
     },
 
     dismissOverlaps: () => {
@@ -804,9 +807,11 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
   function scheduleConflictChecks(includeTarget: boolean) {
     const token = ++conflictToken
     const state = store.getState()
-    const { predictTargetConflicts, previewFeatures } = settings()
-    const wantTarget = predictTargetConflicts
-    const wantOverlaps = previewFeatures.overlappingLinesWarning
+    const currentSettings = settings()
+    const repoKey = normalizeConflictRepoKey(state.info?.commonDir ?? path)
+    const repoConfig = conflictPreventionFor(currentSettings, repoKey)
+    const wantTarget = currentSettings.predictTargetConflicts && repoConfig.enabled
+    const wantOverlaps = currentSettings.previewFeatures.overlappingLinesWarning
 
     if (state.operation !== null) {
       if (state.targetConflicts !== null || state.overlaps !== null) {
@@ -824,17 +829,23 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
     const runOverlaps = wantOverlaps
     if (!runTarget && !runOverlaps) return
 
+    const targetOptions = {
+      baseBranchPatterns: repoConfig.baseBranches,
+      ...(state.prBaseBranch ? { prBaseBranch: state.prBaseBranch } : {}),
+    }
+
     void (async () => {
       try {
         const [targetConflicts, overlaps] = await Promise.all([
-          runTarget ? api.git.checkTargetConflicts(path).catch(() => null) : Promise.resolve(null),
+          runTarget ? api.git.checkTargetConflicts(path, targetOptions).catch(() => null) : Promise.resolve(null),
           runOverlaps ? api.git.detectOverlaps(path).catch(() => null) : Promise.resolve(null),
         ])
         if (token !== conflictToken) return
         if (store.getState().operation !== null) return
         const current = settings()
+        const latestRepoConfig = conflictPreventionFor(current, repoKey)
         const nextPatch: Partial<RepoState> = {}
-        if (runTarget) nextPatch.targetConflicts = current.predictTargetConflicts ? targetConflicts : null
+        if (runTarget) nextPatch.targetConflicts = current.predictTargetConflicts && latestRepoConfig.enabled ? targetConflicts : null
         if (runOverlaps) nextPatch.overlaps = current.previewFeatures.overlappingLinesWarning ? overlaps : null
         if (Object.keys(nextPatch).length > 0) store.setState(nextPatch)
       } catch {

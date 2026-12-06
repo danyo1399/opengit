@@ -12,9 +12,11 @@ import type {
   RevertOptions,
   Sha,
   TargetConflictCheck,
+  TargetConflictCheckOptions,
 } from '../types'
-import { getBranchBase } from './branch'
+import { getBranchBase, getDefaultBranch } from './branch'
 import { getConfig } from './config'
+import { globMatchBranch, hasExplicitPositivePattern, matchesBaseBranchPatterns } from './conflictPatterns'
 import type { Repo, RunResult } from './repo'
 import { GitError } from './repo'
 
@@ -105,6 +107,21 @@ function shortRefName(fullRef: string): string {
   return fullRef
 }
 
+/** Extract the remote name from a `refs/remotes/<remote>/<branch>` ref, supporting remote names with slashes. */
+function remoteForRef(fullRef: string, remotesLongestFirst: readonly string[]): string | undefined {
+  if (!fullRef.startsWith('refs/remotes/')) return undefined
+  const rest = fullRef.slice('refs/remotes/'.length)
+  const matched = remotesLongestFirst.find((remote) => rest.startsWith(`${remote}/`))
+  if (matched) return matched
+  const slash = rest.indexOf('/')
+  return slash > 0 ? rest.slice(0, slash) : undefined
+}
+
+async function refExists(repo: Repo, fullRef: string): Promise<boolean> {
+  const result = await repo.run(['rev-parse', '--verify', '--quiet', '--end-of-options', fullRef], { allowFailure: true })
+  return result.exitCode === 0
+}
+
 /** Count commits reachable from `to` and not from `from`. Returns 0 on failure (e.g. unborn). */
 async function revCount(repo: Repo, from: string, to: string): Promise<number> {
   const result = await repo.run(['rev-list', '--count', `${from}..${to}`], { allowFailure: true })
@@ -113,13 +130,64 @@ async function revCount(repo: Repo, from: string, to: string): Promise<number> {
   return Number.isFinite(count) ? count : 0
 }
 
+function defaultBranchPriority(fullRef: string, remotesLongestFirst: readonly string[]): number {
+  const short = shortRefName(fullRef)
+  const remote = remoteForRef(fullRef, remotesLongestFirst)
+  const leaf = remote ? short.slice(remote.length + 1) : short
+  if (leaf === 'main') return 0
+  if (leaf === 'master') return 1
+  if (leaf === 'develop') return 2
+  return 3
+}
+
+async function resolvePrBaseRef(
+  repo: Repo,
+  prBaseBranch: string,
+  currentBranch: string,
+  currentRemote: string | null,
+  remotes: readonly string[],
+): Promise<string | null> {
+  const trimmed = prBaseBranch.trim()
+  if (!trimmed) return null
+  if (trimmed.startsWith('refs/heads/') || trimmed.startsWith('refs/remotes/')) {
+    return (await refExists(repo, trimmed)) ? trimmed : null
+  }
+  const candidates: string[] = []
+  if (currentRemote && currentRemote !== '.') {
+    candidates.push(`refs/remotes/${currentRemote}/${trimmed}`)
+  }
+  if (remotes.includes('origin')) {
+    candidates.push(`refs/remotes/origin/${trimmed}`)
+  }
+  for (const remote of remotes) {
+    candidates.push(`refs/remotes/${remote}/${trimmed}`)
+  }
+  const localCandidate = `refs/heads/${trimmed}`
+  if (localCandidate !== `refs/heads/${currentBranch}`) {
+    candidates.push(localCandidate)
+  }
+  const seen = new Set<string>()
+  for (const candidate of candidates) {
+    if (seen.has(candidate)) continue
+    seen.add(candidate)
+    if (await refExists(repo, candidate)) return candidate
+  }
+  return null
+}
+
 /**
  * Check whether the current branch diverges from its target branch and would
  * conflict if merged/rebased right now. Returns null when detached, unborn,
- * in an operation, or when no target branch is known.
+ * in an operation, or when no target branch is known or allowed.
  */
-export async function checkTargetConflicts(repo: Repo, targetRef?: string): Promise<TargetConflictCheck | null> {
+export async function checkTargetConflicts(
+  repo: Repo,
+  targetOrOptions?: string | TargetConflictCheckOptions,
+): Promise<TargetConflictCheck | null> {
   if ((await getOperation(repo)) !== null) return null
+
+  const options: TargetConflictCheckOptions =
+    typeof targetOrOptions === 'string' ? { targetRef: targetOrOptions } : (targetOrOptions ?? {})
 
   const headRefRes = await repo.run(['symbolic-ref', '--short', 'HEAD'], { allowFailure: true })
   if (headRefRes.exitCode !== 0) return null
@@ -129,34 +197,160 @@ export async function checkTargetConflicts(repo: Repo, targetRef?: string): Prom
   const headExists = await repo.run(['rev-parse', '--verify', '--quiet', 'HEAD'], { allowFailure: true })
   if (headExists.exitCode !== 0) return null
 
-  let target = targetRef ?? (await getBranchBase(repo, currentBranch))
+  const [remoteList, currentRemote, currentMerge] = await Promise.all([
+    repo.run(['remote'], { allowFailure: true }),
+    getConfig(repo, `branch.${currentBranch}.remote`),
+    getConfig(repo, `branch.${currentBranch}.merge`),
+  ])
+  const remotes =
+    remoteList.exitCode === 0
+      ? remoteList.stdout
+          .split('\n')
+          .map((line) => line.trim())
+          .filter(Boolean)
+      : []
+  const remotesLongestFirst = [...remotes].sort((a, b) => b.length - a.length)
+  const selfRef = `refs/heads/${currentBranch}`
+
+  let target: string | null = options.targetRef ?? null
+
+  if (!target && options.prBaseBranch) {
+    target = await resolvePrBaseRef(repo, options.prBaseBranch, currentBranch, currentRemote, remotes)
+  }
+
   if (!target) {
-    // Also check configured upstream tracking branch if no base branch was inferred.
-    const [remote, merge] = await Promise.all([
-      getConfig(repo, `branch.${currentBranch}.remote`),
-      getConfig(repo, `branch.${currentBranch}.merge`),
-    ])
-    if (remote && remote !== '.' && merge) {
-      const upstream = `refs/remotes/${remote}/${merge.replace(/^refs\/heads\//, '')}`
-      const exists = await repo.run(['rev-parse', '--verify', '--quiet', '--end-of-options', upstream], { allowFailure: true })
-      if (exists.exitCode === 0) target = upstream
+    const patterns = options.baseBranchPatterns !== undefined ? options.baseBranchPatterns : ['**']
+    const allowed = (fullRef: string): boolean => matchesBaseBranchPatterns(shortRefName(fullRef), patterns)
+    const inferred = await getBranchBase(repo, currentBranch)
+
+    if (inferred && allowed(inferred)) {
+      target = inferred
+    } else {
+      const refsRes = await repo.run(['for-each-ref', '--format=%(refname)%09%(upstream)', 'refs/heads', 'refs/remotes'], {
+        allowFailure: true,
+      })
+      const existingRefs = new Set<string>()
+      const upstreamByLocalRef = new Map<string, string>()
+      if (refsRes.exitCode === 0) {
+        for (const line of refsRes.stdout.split('\n')) {
+          if (!line) continue
+          const [refName, upstream = ''] = line.split('\t')
+          if (!refName || refName === selfRef || /^refs\/remotes\/[^/]+\/HEAD$/.test(refName)) continue
+          existingRefs.add(refName)
+          if (upstream) upstreamByLocalRef.set(refName, upstream)
+        }
+      }
+
+      const isBackedByExcludedRemote = (fullRef: string): boolean => {
+        if (!fullRef.startsWith('refs/heads/')) return false
+        const upstream = upstreamByLocalRef.get(fullRef)
+        if (!upstream || !upstream.startsWith('refs/remotes/') || !existingRefs.has(upstream)) return false
+        return !allowed(upstream)
+      }
+
+      if (hasExplicitPositivePattern(patterns)) {
+        const cleanedPatterns = patterns.map((entry) => entry.trim()).filter(Boolean)
+        const explicitlyPositiveMatches = (shortName: string): boolean =>
+          cleanedPatterns.some((entry) => !entry.startsWith('!') && entry !== '**' && globMatchBranch(shortName, entry))
+        const explicitlyNamesExact = (shortName: string): boolean =>
+          cleanedPatterns.some((entry) => !entry.startsWith('!') && !entry.includes('*') && !entry.includes('?') && entry === shortName)
+
+        const currentUpstreamBranch = currentMerge ? currentMerge.replace(/^refs\/heads\//, '') : ''
+        const currentUpstreamRef =
+          currentRemote && currentRemote !== '.' && currentUpstreamBranch
+            ? `refs/remotes/${currentRemote}/${currentUpstreamBranch}`
+            : null
+
+        const candidates = [...existingRefs]
+          .filter((ref) => {
+            if (!allowed(ref)) return false
+            const shortName = shortRefName(ref)
+            if (isBackedByExcludedRemote(ref) && !explicitlyPositiveMatches(shortName)) return false
+            if (currentUpstreamRef && ref === currentUpstreamRef && currentUpstreamBranch === currentBranch && !explicitlyNamesExact(shortName)) {
+              return false
+            }
+            return true
+          })
+          .sort((a, b) => {
+            const prioDiff = defaultBranchPriority(a, remotesLongestFirst) - defaultBranchPriority(b, remotesLongestFirst)
+            if (prioDiff !== 0) return prioDiff
+            const aRemote = a.startsWith('refs/remotes/') ? 0 : 1
+            const bRemote = b.startsWith('refs/remotes/') ? 0 : 1
+            if (aRemote !== bRemote) return aRemote - bRemote
+            return a.localeCompare(b)
+          })
+          .slice(0, 40)
+
+        const ranked: { ref: string; ahead: number; behind: number }[] = []
+        for (const candidate of candidates) {
+          const mb = await repo.run(['merge-base', 'HEAD', candidate], { allowFailure: true })
+          if (mb.exitCode !== 0) continue
+          const [ahead, behind] = await Promise.all([revCount(repo, candidate, 'HEAD'), revCount(repo, 'HEAD', candidate)])
+          ranked.push({ ref: candidate, ahead, behind })
+        }
+
+        ranked.sort((a, b) => {
+          if (a.ahead !== b.ahead) return a.ahead - b.ahead
+          const prioDiff = defaultBranchPriority(a.ref, remotesLongestFirst) - defaultBranchPriority(b.ref, remotesLongestFirst)
+          if (prioDiff !== 0) return prioDiff
+          const aRemote = a.ref.startsWith('refs/remotes/') ? 0 : 1
+          const bRemote = b.ref.startsWith('refs/remotes/') ? 0 : 1
+          if (aRemote !== bRemote) return aRemote - bRemote
+          return a.behind - b.behind
+        })
+        target = ranked[0]?.ref ?? null
+      } else {
+        const orderedRemotes = remotes.includes('origin') ? ['origin', ...remotes.filter((r) => r !== 'origin')] : remotes
+        for (const remote of orderedRemotes) {
+          const symbolic = await getDefaultBranch(repo, remote)
+          const remoteCandidates = [
+            ...(symbolic ? [`refs/remotes/${remote}/${symbolic}`] : []),
+            `refs/remotes/${remote}/main`,
+            `refs/remotes/${remote}/master`,
+          ]
+          for (const candidate of remoteCandidates) {
+            if (existingRefs.has(candidate) && allowed(candidate)) {
+              target = candidate
+              break
+            }
+          }
+          if (target) break
+        }
+
+        if (!target) {
+          for (const candidate of ['refs/heads/main', 'refs/heads/master']) {
+            if (candidate !== selfRef && existingRefs.has(candidate) && allowed(candidate) && !isBackedByExcludedRemote(candidate)) {
+              target = candidate
+              break
+            }
+          }
+        }
+
+        if (!target && inferred === null && currentRemote && currentRemote !== '.' && currentMerge) {
+          const upstream = `refs/remotes/${currentRemote}/${currentMerge.replace(/^refs\/heads\//, '')}`
+          if (existingRefs.has(upstream) && allowed(upstream)) {
+            target = upstream
+          }
+        }
+      }
     }
   }
   if (!target) return null
 
-  const targetVerify = await repo.run(['rev-parse', '--verify', '--quiet', '--end-of-options', target], { allowFailure: true })
-  if (targetVerify.exitCode !== 0) return null
+  if (!(await refExists(repo, target))) return null
 
   const targetName = shortRefName(target)
+  const targetRemote = remoteForRef(target, remotesLongestFirst)
   const [behind, ahead] = await Promise.all([revCount(repo, 'HEAD', target), revCount(repo, target, 'HEAD')])
   if (behind === 0 || ahead === 0) {
-    return { targetRef: target, targetName, behind, conflicted: [] }
+    return { targetRef: target, targetName, ...(targetRemote ? { targetRemote } : {}), behind, conflicted: [] }
   }
 
   const preview = await previewMerge(repo, target)
   return {
     targetRef: target,
     targetName,
+    ...(targetRemote ? { targetRemote } : {}),
     behind,
     conflicted: preview.clean ? [] : preview.conflicted,
   }
