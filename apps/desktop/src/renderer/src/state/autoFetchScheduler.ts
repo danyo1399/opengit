@@ -15,6 +15,7 @@ export interface ClaimOptions {
   enabled: boolean
   intervalMinutes: number
   now: number
+  onSkip?: (target: AutoFetchTarget) => void
 }
 
 export class AutoFetchScheduler {
@@ -58,12 +59,15 @@ export class AutoFetchScheduler {
     const intervalMs = Math.max(1, options.intervalMinutes) * 60_000
     const due: AutoFetchTarget[] = []
     for (const target of targets) {
-      if (!target.canFetch || this.inFlight.has(target.key)) continue
+      if (this.inFlight.has(target.key)) continue
       const last = this.lastAttemptAt.get(target.key) ?? options.now
-      if (options.now - last >= intervalMs) {
-        this.inFlight.add(target.key)
-        due.push(target)
+      if (options.now - last < intervalMs) continue
+      if (!target.canFetch) {
+        options.onSkip?.(target)
+        continue
       }
+      this.inFlight.add(target.key)
+      due.push(target)
     }
     return due
   }

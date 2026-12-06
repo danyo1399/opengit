@@ -4,6 +4,7 @@ import { useApp, type Tab } from '@renderer/state/appStore'
 import { fetch } from '@renderer/state/actions/remote'
 import { AutoFetchScheduler, type AutoFetchTarget } from '@renderer/state/autoFetchScheduler'
 import type { RepoState } from '@renderer/state/repoStore'
+import { log } from '@renderer/util/log'
 import { pathKey } from '@renderer/util/paths'
 
 const TICK_MS = 30_000
@@ -15,8 +16,23 @@ export function recordRepoFetched(commonDirOrPath: string): void {
   scheduler.markFetched(pathKey(commonDirOrPath), Date.now())
 }
 
+type SkipReason = 'not-loaded' | 'operation' | 'no-remotes' | 'busy'
+
 interface ScheduledTarget extends AutoFetchTarget {
   store?: StoreApi<RepoState>
+  skipReason?: SkipReason
+}
+
+function skipReasonFor(
+  store: StoreApi<RepoState> | undefined,
+  state: RepoState | undefined,
+  busy: Record<string, string | undefined>,
+): SkipReason | undefined {
+  if (!store || !state || !state.loaded) return 'not-loaded'
+  if (state.operation) return 'operation'
+  if (state.remotes.length === 0) return 'no-remotes'
+  if (busy[state.path]) return 'busy'
+  return undefined
 }
 
 function collectTargets(): ScheduledTarget[] {
@@ -30,15 +46,8 @@ function collectTargets(): ScheduledTarget[] {
     seen.add(key)
     const store = repoStores[tab.repoPath]
     const state = store?.getState()
-    const canFetch = Boolean(
-      store &&
-        state &&
-        state.loaded &&
-        !state.operation &&
-        state.remotes.length > 0 &&
-        !busy[state.path],
-    )
-    targets.push({ key, repoPath: tab.repoPath, canFetch, store })
+    const skipReason = skipReasonFor(store, state, busy)
+    targets.push({ key, repoPath: tab.repoPath, canFetch: skipReason === undefined, store, skipReason })
   }
   return targets
 }
@@ -65,13 +74,23 @@ export function useReposLifecycle(): void {
     const tick = () => {
       const targets = collectTargets()
       const { autoFetch: enabled, autoFetchInterval: intervalMinutes } = useApp.getState().settings
-      const due = scheduler.claimDue(targets, { enabled, intervalMinutes, now: Date.now() })
+      const due = scheduler.claimDue(targets, {
+        enabled,
+        intervalMinutes,
+        now: Date.now(),
+        onSkip: (target) => {
+          const scheduled = target as ScheduledTarget
+          log.debug('autofetch', 'skipped', { repo: scheduled.repoPath, reason: scheduled.skipReason ?? 'ineligible' })
+        },
+      })
       for (const target of due as ScheduledTarget[]) {
         const store = target.store
         if (!store) {
+          log.debug('autofetch', 'skipped', { repo: target.repoPath, reason: 'not-loaded' })
           scheduler.finish(target.key, false, Date.now())
           continue
         }
+        log.debug('autofetch', 'started', { repo: target.repoPath })
         void fetch(store, { automatic: true }).then(
           (ok) => scheduler.finish(target.key, ok, Date.now()),
           () => scheduler.finish(target.key, false, Date.now()),
