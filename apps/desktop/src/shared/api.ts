@@ -625,6 +625,8 @@ export interface TerminalApi {
 export interface AgentChatApi {
   /** All committed sessions for `cwd` along with available models. */
   list(cwd: string): Promise<AgentSessionListInfo>
+  /** All currently running (busy) agent chat sessions across every repository and workspace. */
+  listRunning(): Promise<AgentSessionSummary[]>
   /** Open an existing session (or the active/draft session when `sessionId` is omitted). */
   open(cwd: string, sessionId?: string): Promise<AgentSessionInfo>
   /** Create a new draft chat session in `cwd`. */

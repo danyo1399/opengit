@@ -10,6 +10,7 @@ import { cloneRepository, copyText, initRepository, openInTerminal, openReposito
 import { newProfile, openProfileWindow, switchProfile } from '@renderer/state/actions/profiles'
 import { showAbout, showShortcuts } from './help'
 import { NotificationBell } from './NotificationBell'
+import { RunningAgentsIndicator } from './RunningAgentsIndicator'
 import { IconButton } from '@renderer/ui/Button'
 
 type ClosableTab = Extract<Tab, { kind: 'repo' } | { kind: 'preferences' } | { kind: 'activity' }>
@@ -194,6 +195,7 @@ export function TabBar() {
       </button>
       <span className="og-tabs__spacer" />
       <div className="og-tabs__actions">
+        <RunningAgentsIndicator />
         <NotificationBell />
         <ProfileButton />
         <IconButton icon={Settings} label="Preferences" tip={`Preferences (${shortcutLabel('Mod+,', platform())})`} onClick={() => useApp.getState().showPreferences()} />
