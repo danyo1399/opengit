@@ -7,6 +7,14 @@ import './CodeView.css'
 export const CODE_LINE_HEIGHT = 20
 const CHUNK = 200
 const OVERSCAN = 20
+/** Horizontal padding (14px + 10px) and 1px right border of `.og-code__gutter` / `.og-editor__gutter`, plus 1px for subpixel rounding. */
+const GUTTER_CHROME_PX = 26
+
+/** Border-box width for a line-number gutter holding `lineCount` lines. */
+export function lineNumberGutterWidth(lineCount: number): string {
+  const digits = Math.max(2, String(Math.max(1, lineCount)).length)
+  return `calc(${digits}ch + ${GUTTER_CHROME_PX}px)`
+}
 
 /** Turn a line's text into coloured spans. */
 export function renderTokens(text: string, tokens: readonly SyntaxToken[]): ReactNode {
@@ -173,7 +181,7 @@ export function CodeView({ lines, language, gutter, lineClass, focusLine, focusN
     return <div className={cx('og-code og-code--empty', className)}>Empty file</div>
   }
 
-  const width = gutterWidth ?? `${String(lines.length).length + 1}ch`
+  const width = gutterWidth ?? lineNumberGutterWidth(lines.length)
   const visible = lines.slice(range.start, range.end)
 
   return (

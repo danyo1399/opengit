@@ -340,4 +340,50 @@ describe('editing files', () => {
     await waitFor(() => fixture.exists('notes.txt'), (exists) => exists, 'the file to come back')
     expect(await fixture.read('notes.txt')).toBe('first line\nsecond line\n')
   })
+
+  test('fits multi-digit line numbers inside the editor gutter without overflowing onto code', async () => {
+    const fixture = await fixture_()
+    const { page } = await open(fixture)
+    const content = Array.from({ length: 120 }, (_, index) => `line ${index + 1}`).join('\n')
+    await changeOnDisk(page, fixture, 'long.txt', content)
+
+    await startEditing(page, 'long.txt')
+    await expect.poll(() => page.locator('.og-editor__gutter > div').count()).toBe(120)
+
+    const measurements = await page.locator('.og-editor__gutter').evaluate((gutter) => {
+      const style = getComputedStyle(gutter)
+      const rect = gutter.getBoundingClientRect()
+      const paddingLeft = parseFloat(style.paddingLeft)
+      const paddingRight = parseFloat(style.paddingRight)
+      const borderRight = parseFloat(style.borderRightWidth)
+      const contentLeft = rect.left + paddingLeft
+      const contentRight = rect.right - borderRight - paddingRight
+      const rows = Array.from(gutter.children).map((row) => {
+        const range = document.createRange()
+        range.selectNodeContents(row)
+        const textRect = range.getBoundingClientRect()
+        return {
+          text: row.textContent ?? '',
+          textLeft: textRect.left,
+          textRight: textRect.right,
+          contentLeft,
+          contentRight,
+        }
+      })
+      return {
+        scrollWidth: gutter.scrollWidth,
+        clientWidth: gutter.clientWidth,
+        sample20: rows[19],
+        sample120: rows[119],
+      }
+    })
+
+    expect(measurements.scrollWidth).toBeLessThanOrEqual(measurements.clientWidth)
+    for (const sample of [measurements.sample20, measurements.sample120]) {
+      expect(sample.textLeft).toBeGreaterThanOrEqual(sample.contentLeft - 0.5)
+      expect(sample.textRight).toBeLessThanOrEqual(sample.contentRight + 0.5)
+    }
+    expect(measurements.sample20.text).toBe('20')
+    expect(measurements.sample120.text).toBe('120')
+  })
 })

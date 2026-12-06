@@ -616,6 +616,68 @@ describe('understanding changes', () => {
     await expect.poll(() => page.locator('.og-code__line--focus').innerText()).toContain('export const answer = 42')
   })
 
+  test('renders multi-digit line numbers in file view without truncating them', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('long.txt', Array.from({ length: 120 }, (_, index) => `line ${index + 1}`).join('\n') + '\n')
+      f.commit('Add 120-line file', '2026-11-01T10:00:00Z')
+    })
+    const { page } = await open(fixture)
+    const sha = fixture.git(['rev-parse', 'HEAD']).trim()
+
+    await row(page, sha).click()
+    await page.getByTestId('commit-title').waitFor()
+    await page.getByTestId('diff-file-list').locator('[data-file="long.txt"]').click()
+    await page.getByTestId('diff-view').waitFor()
+
+    await page.getByRole('button', { name: 'View file', exact: true }).click()
+    await page.getByTestId('file-title').waitFor()
+    await page.locator('.og-code__gutter').first().waitFor()
+
+    const measureVisibleGutters = async () =>
+      page.locator('.og-code__gutter').evaluateAll((gutters) =>
+        gutters.map((gutter) => {
+          const style = getComputedStyle(gutter)
+          const rect = gutter.getBoundingClientRect()
+          const range = document.createRange()
+          range.selectNodeContents(gutter)
+          const textRect = range.getBoundingClientRect()
+          const paddingLeft = parseFloat(style.paddingLeft)
+          const paddingRight = parseFloat(style.paddingRight)
+          const borderRight = parseFloat(style.borderRightWidth)
+          return {
+            text: gutter.textContent ?? '',
+            scrollWidth: gutter.scrollWidth,
+            clientWidth: gutter.clientWidth,
+            textLeft: textRect.left,
+            textRight: textRect.right,
+            contentLeft: rect.left + paddingLeft,
+            contentRight: rect.right - borderRight - paddingRight,
+          }
+        }),
+      )
+
+    const topGutters = await measureVisibleGutters()
+    expect(topGutters.some((item) => item.text === '20')).toBe(true)
+    for (const item of topGutters) {
+      expect(item.scrollWidth).toBeLessThanOrEqual(item.clientWidth)
+      expect(item.textLeft).toBeGreaterThanOrEqual(item.contentLeft - 0.5)
+      expect(item.textRight).toBeLessThanOrEqual(item.contentRight + 0.5)
+    }
+
+    await page.locator('.og-code').evaluate((element) => {
+      element.scrollTop = element.scrollHeight
+    })
+    await page.locator('.og-code__gutter', { hasText: /^120$/ }).waitFor()
+
+    const bottomGutters = await measureVisibleGutters()
+    expect(bottomGutters.some((item) => item.text === '120')).toBe(true)
+    for (const item of bottomGutters) {
+      expect(item.scrollWidth).toBeLessThanOrEqual(item.clientWidth)
+      expect(item.textLeft).toBeGreaterThanOrEqual(item.contentLeft - 0.5)
+      expect(item.textRight).toBeLessThanOrEqual(item.contentRight + 0.5)
+    }
+  })
+
   test("offers hunk, inline and split views, and stages by hunk in each", async () => {
     const fixture = await hunkFixture()
     const { page } = await open(fixture)

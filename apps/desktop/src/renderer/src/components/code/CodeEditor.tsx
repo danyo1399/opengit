@@ -22,7 +22,7 @@ import { useUi, type MenuItem } from '@renderer/state/uiStore'
 import { cx } from '@renderer/util/cx'
 import { platform } from '@renderer/util/platform'
 import { positionAtOffset, type LineSearchMatch } from './editorSearch'
-import { renderHighlightedTokens } from './CodeView'
+import { lineNumberGutterWidth, renderHighlightedTokens } from './CodeView'
 import './CodeEditor.css'
 
 const CHUNK = 100
@@ -111,7 +111,7 @@ export function CodeEditor({
   cursorCbRef.current = onCursorChange
   const lastCursorRef = useRef<CursorPosition | null>(null)
 
-  const gutterWidth = `${String(lines.length).length + 1}ch`
+  const gutterWidth = lineNumberGutterWidth(lines.length)
   const chunks = useRef(new Map<number, { text: string; theme: number; tokens: SyntaxToken[][] }>())
   const tokensFor = (line: number): readonly SyntaxToken[] => {
     const start = Math.floor(line / CHUNK) * CHUNK
