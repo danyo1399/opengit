@@ -286,6 +286,68 @@ describe('GitHub pull requests and issues, read through the gh CLI', () => {
     )
   })
 
+  test('scrolls a long pull request description inside the textarea without adding an outer dialog scrollbar', async () => {
+    const fixture = await repository()
+    fixture.git(['checkout', '-b', 'feature/long-pr'])
+    app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin') })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('pull-request-1').waitFor()
+    await page.getByRole('button', { name: 'Create pull request' }).click()
+    const form = page.getByRole('dialog')
+    await form.getByRole('heading', { name: 'Create a pull request' }).waitFor()
+
+    const description = form.getByLabel('Description')
+    const draftCheckbox = form.getByRole('checkbox', { name: 'Create as a draft' })
+
+    const longDescription = Array.from({ length: 50 }, (_, index) => `- Change item ${index + 1}: details about the update`).join('\n')
+    await description.fill(longDescription)
+
+    const longMetrics = await form.evaluate((dialog) => {
+      const dialogBody = dialog.querySelector('.og-dialog__body') as HTMLElement
+      const textareaField = dialogBody.querySelector('.og-field--textarea') as HTMLElement
+      const textareaLabel = textareaField.querySelector('.og-field__label') as HTMLElement
+      const textarea = dialogBody.querySelector('textarea') as HTMLTextAreaElement
+      const checkbox = dialogBody.querySelector('input[type="checkbox"]') as HTMLInputElement
+      const minFieldHeight = parseFloat(getComputedStyle(textareaField).getPropertyValue('--og-textarea-field-min-height'))
+      const nextField = textareaField.nextElementSibling as HTMLElement | null
+      return {
+        bodyScrollHeight: dialogBody.scrollHeight,
+        bodyClientHeight: dialogBody.clientHeight,
+        textareaScrollHeight: textarea.scrollHeight,
+        textareaClientHeight: textarea.clientHeight,
+        bodyBottom: dialogBody.getBoundingClientRect().bottom,
+        draftBottom: checkbox.getBoundingClientRect().bottom,
+        labelHeight: textareaLabel.getBoundingClientRect().height,
+        minFieldHeight,
+        fieldBottom: textareaField.getBoundingClientRect().bottom,
+        nextFieldTop: nextField ? nextField.getBoundingClientRect().top : Number.POSITIVE_INFINITY,
+      }
+    })
+    expect(longMetrics.bodyScrollHeight).toBeLessThanOrEqual(longMetrics.bodyClientHeight)
+    expect(longMetrics.textareaScrollHeight).toBeGreaterThan(longMetrics.textareaClientHeight)
+    expect(longMetrics.textareaClientHeight).toBeGreaterThanOrEqual(56)
+    expect(longMetrics.minFieldHeight).toBeGreaterThanOrEqual(longMetrics.labelHeight + 56)
+    expect(longMetrics.fieldBottom).toBeLessThanOrEqual(longMetrics.nextFieldTop)
+    expect(longMetrics.draftBottom).toBeLessThanOrEqual(longMetrics.bodyBottom)
+    expect(await draftCheckbox.isVisible()).toBe(true)
+
+    await description.fill('Short summary.\nSecond line.')
+
+    const shortMetrics = await form.evaluate((dialog) => {
+      const dialogBody = dialog.querySelector('.og-dialog__body') as HTMLElement
+      const textarea = dialogBody.querySelector('textarea') as HTMLTextAreaElement
+      return {
+        bodyScrollHeight: dialogBody.scrollHeight,
+        bodyClientHeight: dialogBody.clientHeight,
+        textareaScrollHeight: textarea.scrollHeight,
+        textareaClientHeight: textarea.clientHeight,
+      }
+    })
+    expect(shortMetrics.bodyScrollHeight).toBeLessThanOrEqual(shortMetrics.bodyClientHeight)
+    expect(shortMetrics.textareaScrollHeight).toBeLessThanOrEqual(shortMetrics.textareaClientHeight)
+  })
+
   test('pushes a branch from its label in the graph and starts a pull request of it', async () => {
     const fixture = await repository()
     // Pushes go to a folder here, while the address the repository is known by on GitHub stays as it is.

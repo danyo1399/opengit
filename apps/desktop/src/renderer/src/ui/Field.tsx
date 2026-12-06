@@ -1,4 +1,5 @@
 import {
+  useEffect,
   useId,
   useLayoutEffect,
   useRef,
@@ -73,21 +74,77 @@ interface TextAreaProps extends TextareaHTMLAttributes<HTMLTextAreaElement> {
   mono?: boolean
 }
 
+/** Resize a textarea to fit its content while keeping border-box height and scroll position. */
+function fitTextAreaHeight(element: HTMLTextAreaElement) {
+  if (element.offsetWidth === 0) {
+    element.style.removeProperty('height')
+    return
+  }
+
+  const scrollTop = element.scrollTop
+  const style = getComputedStyle(element)
+  const border = Math.ceil((parseFloat(style.borderTopWidth) || 0) + (parseFloat(style.borderBottomWidth) || 0))
+  element.style.height = 'auto'
+  const scrollHeight = element.scrollHeight
+  if (scrollHeight > 0) {
+    element.style.height = `${scrollHeight + border}px`
+  } else {
+    element.style.removeProperty('height')
+  }
+  element.scrollTop = scrollTop
+
+  const field = element.parentElement
+  if (field?.classList.contains('og-field--textarea')) {
+    const fieldStyle = getComputedStyle(field)
+    const gap = parseFloat(fieldStyle.rowGap) || 0
+    const fieldBox =
+      (parseFloat(fieldStyle.paddingTop) || 0) +
+      (parseFloat(fieldStyle.paddingBottom) || 0) +
+      (parseFloat(fieldStyle.borderTopWidth) || 0) +
+      (parseFloat(fieldStyle.borderBottomWidth) || 0)
+    const minTextareaHeight = parseFloat(style.minHeight) || 0
+    let chromeHeight = 0
+    let chromeCount = 0
+    for (const child of field.children) {
+      if (child === element) continue
+      chromeHeight += child.getBoundingClientRect().height
+      chromeCount++
+    }
+    const minFieldHeight = Math.ceil(minTextareaHeight + chromeHeight + gap * chromeCount + fieldBox)
+    if (minFieldHeight > 0) {
+      field.style.setProperty('--og-textarea-field-min-height', `${minFieldHeight}px`)
+    }
+  }
+}
+
 /** A labelled multi-line input that grows with its content. */
-export function TextArea({ label, hint, mono, className, id, rows, ...rest }: TextAreaProps) {
+export function TextArea({ label, hint, mono, className, id, rows, onInput, ...rest }: TextAreaProps) {
   const autoId = useId()
   const ref = useRef<HTMLTextAreaElement | null>(null)
 
-  // Fit the content after every render, so the box grows as the user types.
+  // Fit the content on mount and whenever value, rows, label, or hint changes.
   useLayoutEffect(() => {
     const element = ref.current
     if (!element) return
-    element.style.height = 'auto'
-    element.style.height = `${element.scrollHeight}px`
-  })
+    fitTextAreaHeight(element)
+  }, [rest.value, rows, label, hint])
+
+  useEffect(() => {
+    const element = ref.current
+    if (!element || typeof ResizeObserver === 'undefined') return
+    let lastWidth = element.offsetWidth
+    const observer = new ResizeObserver(() => {
+      const width = element.offsetWidth
+      if (width === lastWidth) return
+      lastWidth = width
+      if (width > 0) fitTextAreaHeight(element)
+    })
+    observer.observe(element)
+    return () => observer.disconnect()
+  }, [])
 
   return (
-    <div className={cx('og-field', className)}>
+    <div className={cx('og-field', 'og-field--textarea', className)}>
       {label && (
         <label className="og-field__label" htmlFor={id ?? autoId}>
           {label}
@@ -98,6 +155,10 @@ export function TextArea({ label, hint, mono, className, id, rows, ...rest }: Te
         id={id ?? autoId}
         className={cx('og-textarea', mono && 'og-textarea--mono')}
         rows={rows}
+        onInput={(event) => {
+          if (rest.value === undefined) fitTextAreaHeight(event.currentTarget)
+          onInput?.(event)
+        }}
         {...rest}
       />
       {hint && <div className="og-hint">{hint}</div>}

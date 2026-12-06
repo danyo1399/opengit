@@ -180,4 +180,67 @@ describe('AI assistance', () => {
       expect(reloaded.value.ai.providers.find((provider) => provider.id === 'standin')?.apiKey).toBe(AI_KEY)
     }
   })
+
+  test('auto-sizes a TextArea that mounts inside a closed details section once opened', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+    })
+    app = await launchApp({ openPath: fixture.dir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+
+    const saved = await page.evaluate(() =>
+      window.opengit.invoke('app.updateSettings', [
+        {
+          ai: {
+            providers: [
+              {
+                id: 'standin',
+                name: 'Stand-in',
+                kind: 'custom',
+                enabled: true,
+                api: 'openai-completions',
+                baseUrl: 'http://localhost:11434/v1',
+                apiKey: '',
+                headers: {
+                  'X-Header-1': 'one',
+                  'X-Header-2': 'two',
+                  'X-Header-3': 'three',
+                  'X-Header-4': 'four',
+                  'X-Header-5': 'five',
+                  'X-Header-6': 'six',
+                },
+                models: [{ id: 'llama', name: 'llama', images: true }],
+              },
+            ],
+            defaultModel: { provider: 'standin', id: 'llama' },
+            chatModel: null,
+          },
+        },
+      ]),
+    )
+    expect(saved).toMatchObject({ ok: true })
+
+    await page.getByRole('tablist', { name: 'Open repositories' }).getByRole('button', { name: 'Preferences', exact: true }).click()
+    await page.getByTestId('preferences').waitFor()
+    await page.locator('.og-pref__nav').getByRole('button', { name: 'AI', exact: true }).click()
+    await page.getByTestId('preferences-ai').waitFor()
+
+    await page.getByText('Custom HTTP headers (optional)').click()
+    const headers = page.getByLabel('Custom HTTP headers')
+    await headers.waitFor()
+
+    await expect
+      .poll(() =>
+        headers.evaluate((element: HTMLTextAreaElement) => ({
+          fits: element.scrollHeight <= element.clientHeight,
+          clientHeight: element.clientHeight,
+        })),
+      )
+      .toMatchObject({ fits: true })
+
+    const clientHeight = await headers.evaluate((element: HTMLTextAreaElement) => element.clientHeight)
+    expect(clientHeight).toBeGreaterThan(80)
+  })
 })

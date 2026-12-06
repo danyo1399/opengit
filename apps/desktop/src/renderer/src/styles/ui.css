@@ -627,6 +627,7 @@
 
 .og-dialog__header {
   display: flex;
+  flex: none;
   align-items: flex-start;
   gap: 14px;
   padding: 20px 20px 0;
@@ -695,14 +696,36 @@
 
 .og-dialog__body {
   display: flex;
+  flex: 0 1 auto;
   flex-direction: column;
   gap: 12px;
+  min-height: 0;
   padding: 14px 20px;
   overflow: auto;
 }
 
+.og-dialog__body > * {
+  flex-shrink: 0;
+}
+
+.og-dialog__body > .og-field--textarea {
+  flex: 0 1 auto;
+  min-height: var(--og-textarea-field-min-height, 84px);
+}
+
+.og-dialog__body > .og-field--textarea > .og-field__label,
+.og-dialog__body > .og-field--textarea > .og-hint {
+  flex: none;
+}
+
+.og-dialog__body > .og-field--textarea > .og-textarea {
+  flex: 0 1 auto;
+  min-height: 56px;
+}
+
 .og-dialog__footer {
   display: flex;
+  flex: none;
   align-items: center;
   gap: 12px;
   padding: 14px 20px 16px;
