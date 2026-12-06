@@ -129,8 +129,24 @@ const SWATCHES: Record<string, string> = {
   [IMAGE_THEIRS]: swatch('#e8b64c', 'Theirs'),
 }
 
-type Fixture = 'text' | 'long' | 'image' | 'binary'
-const FIXTURES: Fixture[] = ['text', 'long', 'image', 'binary']
+function lopsidedFixture(): { base: string; ours: string; theirs: string; result: string } {
+  const prefix = Array.from({ length: 40 }, (_, i) => `const shared${i} = ${i}`).join('\n')
+  const longOurs =
+    "import { addTerminal, checkout, createBranch, openInEditor, openInTerminal, pull, push, startAgentSession, stashApply, stashDrop, stashSave, openProposal } from '@renderer/state/actions/github'"
+  const longTheirs =
+    "import { addTerminal, checkout, createBranch, openInEditor, openInTerminal, pull, push, startAgentSession, stashApply, stashDrop, stashSave, terminalCommand } from '@renderer/state/actions'"
+  const oursBlock = [longOurs, ...Array.from({ length: 299 }, (_, i) => `const oursOnly${i} = ${i}`)].join('\n')
+  const theirsBlock = [longTheirs, 'const theirsOnly1 = 1'].join('\n')
+  return {
+    base: `${prefix}\n`,
+    ours: `${prefix}\n${oursBlock}\n`,
+    theirs: `${prefix}\n${theirsBlock}\n`,
+    result: `${prefix}\n<<<<<<< ${LABELS.ours}\n${oursBlock}\n=======\n${theirsBlock}\n>>>>>>> ${LABELS.theirs}\n`,
+  }
+}
+
+type Fixture = 'text' | 'long' | 'lopsided' | 'image' | 'binary'
+const FIXTURES: Fixture[] = ['text', 'long', 'lopsided', 'image', 'binary']
 
 function fixture(kind: Fixture): MergeToolProps {
   if (kind === 'image' || kind === 'binary') {
@@ -148,6 +164,17 @@ function fixture(kind: Fixture): MergeToolProps {
       onCancel: () => undefined,
       onSave: async () => undefined,
       onTakeSide: async () => undefined,
+    }
+  }
+  if (kind === 'lopsided') {
+    const data = lopsidedFixture()
+    return {
+      path: PATH,
+      stages: { ...data, binary: false },
+      labels: LABELS,
+      images: { base: null, ours: null, theirs: null, load: async () => null },
+      onCancel: () => undefined,
+      onSave: async () => undefined,
     }
   }
   const pad = kind === 'long' ? withHelpers : (content: string) => content

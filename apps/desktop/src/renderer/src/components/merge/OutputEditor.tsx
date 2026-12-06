@@ -21,13 +21,13 @@ import { Check, Sparkles } from 'lucide-react'
 import { cx } from '@renderer/util/cx'
 import { isBlockMarker } from './lineMarks'
 import type { Caret, ResolutionOrigin } from './mergeState'
-import type { WordSpan } from './mergeWordDiff'
 import { useOutputHighlight } from './outputHighlight'
 import type { LineMatch } from './outputSearch'
 import type { ResolvedRegion } from './resolvedRegions'
 import { scrollEcho, type ScrollLineHandle } from './scrollSync'
 import { TokenRow } from './TokenRow'
 import { useLineHeight } from './useLineHeight'
+import type { WordSpan } from './wordDiff'
 
 export interface OutputEditorHandle extends ScrollLineHandle {
   /** Scroll so that `line` sits under a couple of lines of context. */

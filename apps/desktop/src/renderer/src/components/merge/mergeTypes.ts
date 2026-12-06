@@ -6,8 +6,9 @@ export interface MergeToolProps {
   /** The three sides of the conflicted file and the working tree's marked-up content. */
   stages: MergeStages
   labels: { ours: string; theirs: string }
-  /** Highlight differing words within conflicting lines; defaults to true. */
+  /** Highlight changed words across Ours, Theirs, and unresolved conflicts; defaults to true. */
   wordDiff?: boolean
+  onWordDiffChange?: (enabled: boolean) => void
   /** For image conflicts: blob ids of each side and a way to load them as data URLs. */
   images?: {
     base: string | null

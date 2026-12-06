@@ -42,6 +42,7 @@ export function MergeToolView({ path }: { path?: string }) {
   // A resolution proposed by the configured AI model, where one is configured: in the result for the user to read, edit and save.
   const aiConfigured = useApp((state) => isAiConfigured(state.settings.ai))
   const wordDiff = useApp((state) => state.settings.wordDiff)
+  const updateSettings = useApp((state) => state.updateSettings)
   const [suggestion, setSuggestion] = useState<{ text: string; nonce: number } | null>(null)
   const [proposals, setProposals] = useState<Record<string, AiConflictProposal>>({})
   const [suggesting, setSuggesting] = useState(false)
@@ -351,6 +352,7 @@ export function MergeToolView({ path }: { path?: string }) {
       <MergeTool
         key={current}
         wordDiff={wordDiff}
+        onWordDiffChange={(next) => void updateSettings({ wordDiff: next })}
         images={images}
         rerereApplied={rerereApplied}
         onForgetRerere={() => forgetRerere()}

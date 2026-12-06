@@ -290,6 +290,145 @@ test('merge tool scrolls long files to their conflicts', async () => {
   })
 })
 
+test('merge tool aligns lopsided sides with phantom rows and toggles scroll sync', async () => {
+  await openGallery(async (_app, page) => {
+    await page.getByRole('button', { name: 'lopsided', exact: true }).click()
+    const output = page.getByTestId('merge-output')
+    await textIs(page.getByTestId('merge-counter'), '0 of 1 conflicts resolved')
+    await waitFor(async () => (await output.inputValue()).split('\n').length, (length) => length > 300, 'the lopsided fixture')
+
+    // Word diff highlights appear across Ours, Theirs, and Output and can be toggled off/on.
+    const wordToggle = page.getByTestId('merge-word-diff')
+    expect(await wordToggle.getAttribute('aria-pressed')).toBe('true')
+    await waitFor(() => page.locator('[data-testid="merge-ours-pane"] .og-merge-word--ours').count(), (c) => c > 0, 'ours word highlights')
+    await waitFor(() => page.locator('[data-testid="merge-theirs-pane"] .og-merge-word--theirs').count(), (c) => c > 0, 'theirs word highlights')
+    await waitFor(() => page.locator('.og-merge-editor__code .og-merge-word').count(), (c) => c > 0, 'output word highlights')
+
+    await wordToggle.click()
+    expect(await wordToggle.getAttribute('aria-pressed')).toBe('false')
+    await countIs(page.locator('.og-merge-word'), 0)
+
+    await wordToggle.click()
+    expect(await wordToggle.getAttribute('aria-pressed')).toBe('true')
+    await waitFor(() => page.locator('[data-testid="merge-ours-pane"] .og-merge-word--ours').count(), (c) => c > 0, 'restored word highlights')
+
+    // Horizontal scrolling stays synced between Ours and Theirs (while Output stays independent).
+    const syncToggle = page.getByTestId('merge-sync-scroll')
+    await page.evaluate(() => {
+      document.querySelector<HTMLElement>('[data-testid="merge-ours-pane"]')!.scrollLeft = 240
+    })
+    await page.waitForTimeout(200)
+    const hSynced = await page.evaluate(() => ({
+      ours: document.querySelector<HTMLElement>('[data-testid="merge-ours-pane"]')?.scrollLeft ?? 0,
+      theirs: document.querySelector<HTMLElement>('[data-testid="merge-theirs-pane"]')?.scrollLeft ?? 0,
+      output: document.querySelector<HTMLTextAreaElement>('[data-testid="merge-output"]')?.scrollLeft ?? 0,
+    }))
+    expect(hSynced.ours).toBeGreaterThan(200)
+    expect(Math.abs(hSynced.theirs - hSynced.ours)).toBeLessThan(2)
+    expect(hSynced.output).toBe(0)
+
+    // Unlinking stops horizontal sync between Ours and Theirs until re-linked.
+    await syncToggle.click()
+    expect(await syncToggle.getAttribute('aria-pressed')).toBe('false')
+    await page.evaluate(() => {
+      document.querySelector<HTMLElement>('[data-testid="merge-ours-pane"]')!.scrollLeft = 80
+    })
+    await page.waitForTimeout(200)
+    const hUnlinked = await page.evaluate(() => ({
+      ours: document.querySelector<HTMLElement>('[data-testid="merge-ours-pane"]')?.scrollLeft ?? 0,
+      theirs: document.querySelector<HTMLElement>('[data-testid="merge-theirs-pane"]')?.scrollLeft ?? 0,
+    }))
+    expect(Math.abs(hUnlinked.ours - 80)).toBeLessThan(2)
+    expect(Math.abs(hUnlinked.theirs - hSynced.theirs)).toBeLessThan(2)
+
+    await syncToggle.click()
+    expect(await syncToggle.getAttribute('aria-pressed')).toBe('true')
+    await page.evaluate(() => {
+      document.querySelector<HTMLElement>('[data-testid="merge-ours-pane"]')!.scrollLeft = 0
+    })
+    await page.waitForTimeout(200)
+    expect(await page.evaluate(() => document.querySelector<HTMLElement>('[data-testid="merge-theirs-pane"]')?.scrollLeft ?? -1)).toBe(0)
+
+    // Theirs is padded with phantom rows so both top panes share the exact same scrollHeight.
+    const heights = await page.evaluate(() => ({
+      ours: document.querySelector<HTMLElement>('[data-testid="merge-ours-pane"]')?.scrollHeight ?? 0,
+      theirs: document.querySelector<HTMLElement>('[data-testid="merge-theirs-pane"]')?.scrollHeight ?? 0,
+    }))
+    expect(heights.ours).toBeGreaterThan(6000)
+    expect(heights.theirs).toBe(heights.ours)
+
+    // Scroll into the lopsided tail: Theirs renders phantom rows and clicking one does not edit Output.
+    await page.evaluate(() => {
+      document.querySelector<HTMLElement>('[data-testid="merge-ours-pane"]')!.scrollTop = 1200
+    })
+    await waitFor(
+      () => page.locator('[data-testid="merge-theirs-pane"] .og-merge-row--phantom').count(),
+      (count) => count > 0,
+      'phantom rows in Theirs',
+    )
+    const beforePick = await output.inputValue()
+    await page.locator('[data-testid="merge-theirs-pane"] .og-merge-row--phantom').first().click()
+    expect(await output.inputValue()).toBe(beforePick)
+
+    // Resolving with Ours and trimming to the first 80 lines keeps matching lines 1:1 in Output and Ours.
+    await bar(page, 'take-ours', 0).click()
+    await textIs(page.getByTestId('merge-counter'), '1 of 1 conflicts resolved')
+    await output.evaluate((el: HTMLTextAreaElement) => {
+      const kept = el.value.split('\n').slice(0, 120).join('\n') + '\n'
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!
+      setter.call(el, kept)
+      el.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await waitFor(async () => (await output.inputValue()).split('\n').length, (length) => length === 121, 'trimmed output')
+
+    const lineHeight = await output.evaluate((el: HTMLTextAreaElement) => parseFloat(getComputedStyle(el).lineHeight) || 20)
+    await output.evaluate((el: HTMLTextAreaElement, top: number) => {
+      el.scrollTop = top
+    }, 60 * lineHeight)
+    await page.waitForTimeout(200)
+    const afterTrimSync = await page.evaluate(() => ({
+      output: document.querySelector<HTMLTextAreaElement>('[data-testid="merge-output"]')?.scrollTop ?? 0,
+      ours: document.querySelector<HTMLElement>('[data-testid="merge-ours-pane"]')?.scrollTop ?? 0,
+      theirs: document.querySelector<HTMLElement>('[data-testid="merge-theirs-pane"]')?.scrollTop ?? 0,
+    }))
+    expect(Math.abs(afterTrimSync.ours - afterTrimSync.output)).toBeLessThan(2)
+    expect(Math.abs(afterTrimSync.theirs - afterTrimSync.ours)).toBeLessThan(2)
+
+    // Unlinking scroll sync lets Ours scroll independently; re-linking restores sync.
+    expect(await syncToggle.getAttribute('aria-pressed')).toBe('true')
+    await syncToggle.click()
+    expect(await syncToggle.getAttribute('aria-pressed')).toBe('false')
+
+    const beforeUnlinked = await page.evaluate(() => ({
+      output: document.querySelector<HTMLTextAreaElement>('[data-testid="merge-output"]')?.scrollTop ?? 0,
+      theirs: document.querySelector<HTMLElement>('[data-testid="merge-theirs-pane"]')?.scrollTop ?? 0,
+    }))
+    await page.evaluate(() => {
+      document.querySelector<HTMLElement>('[data-testid="merge-ours-pane"]')!.scrollTop = 200
+    })
+    await page.waitForTimeout(200)
+    const afterUnlinked = await page.evaluate(() => ({
+      output: document.querySelector<HTMLTextAreaElement>('[data-testid="merge-output"]')?.scrollTop ?? 0,
+      theirs: document.querySelector<HTMLElement>('[data-testid="merge-theirs-pane"]')?.scrollTop ?? 0,
+    }))
+    expect(Math.abs(afterUnlinked.output - beforeUnlinked.output)).toBeLessThan(2)
+    expect(Math.abs(afterUnlinked.theirs - beforeUnlinked.theirs)).toBeLessThan(2)
+
+    await syncToggle.click()
+    expect(await syncToggle.getAttribute('aria-pressed')).toBe('true')
+    await page.evaluate(() => {
+      document.querySelector<HTMLElement>('[data-testid="merge-ours-pane"]')!.scrollTop = 300
+    })
+    await page.waitForTimeout(200)
+    const relinked = await page.evaluate(() => ({
+      output: document.querySelector<HTMLTextAreaElement>('[data-testid="merge-output"]')?.scrollTop ?? 0,
+      theirs: document.querySelector<HTMLElement>('[data-testid="merge-theirs-pane"]')?.scrollTop ?? 0,
+    }))
+    expect(Math.abs(relinked.output - 300)).toBeLessThan(2)
+    expect(Math.abs(relinked.theirs - 300)).toBeLessThan(2)
+  })
+})
+
 test('merge tool picks a side for binary files', async () => {
   await openGallery(async (app, page) => {
     await page.getByRole('button', { name: 'binary', exact: true }).click()

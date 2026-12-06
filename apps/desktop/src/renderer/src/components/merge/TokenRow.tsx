@@ -2,8 +2,8 @@
 import { memo, type ReactNode } from 'react'
 import type { SyntaxToken } from '@renderer/components/diff/highlight'
 import { cx } from '@renderer/util/cx'
-import type { WordSpan } from './mergeWordDiff'
 import type { LineMatch } from './outputSearch'
+import type { WordSpan } from './wordDiff'
 
 function renderPlainTokens(line: string, tokens: readonly SyntaxToken[] | undefined): ReactNode {
   if (!tokens?.length) return line
@@ -92,11 +92,11 @@ export function renderTokens(
     const activeToken = token && token.offset <= start && token.offset + token.length >= end ? token : undefined
     const match = matches?.[matchIdx]
     const activeMatch = match && match.start <= start && match.end >= end ? match : undefined
-    const word = wordSpans?.[wordIdx]
-    const activeWord = word && word.start <= start && word.end >= end ? word : undefined
+    const wordSpan = wordSpans?.[wordIdx]
+    const activeWord = wordSpan && wordSpan.start <= start && wordSpan.end >= end ? wordSpan : undefined
 
     const slice = line.slice(start, end)
-    let content: ReactNode = activeToken ? (
+    let node: ReactNode = activeToken ? (
       <span
         key={`t-${p}`}
         className={activeToken.style && `og-merge-token--${activeToken.style}`}
@@ -109,22 +109,22 @@ export function renderTokens(
     )
 
     if (activeWord) {
-      content = (
-        <span key={`w-${p}`} className={cx('og-merge-word', `og-merge-word--${activeWord.kind}`)}>
-          {content}
+      node = (
+        <span key={`w-${p}`} className={cx('og-merge-word', `og-merge-word--${activeWord.side}`)}>
+          {node}
         </span>
       )
     }
 
     if (activeMatch) {
-      parts.push(
+      node = (
         <mark key={`m-${p}`} className={cx('og-merge-match', activeMatch.active && 'og-merge-match--current')}>
-          {content}
-        </mark>,
+          {node}
+        </mark>
       )
-    } else {
-      parts.push(content)
     }
+
+    parts.push(node)
   }
 
   return parts

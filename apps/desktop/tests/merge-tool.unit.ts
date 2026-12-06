@@ -16,7 +16,6 @@ import {
   markLines,
 } from '../src/renderer/src/components/merge/lineMarks'
 import { initialState, mergeReducer, sameStages } from '../src/renderer/src/components/merge/mergeState'
-import { computeConflictWordSpans } from '../src/renderer/src/components/merge/mergeWordDiff'
 import {
   findMatches,
   matchesByLine,
@@ -274,30 +273,6 @@ describe('outputSearch', () => {
     expect(offsetForPosition(lines, 0, 0)).toBe(0)
     expect(offsetForPosition(lines, 1, 7)).toBe(13)
     expect(offsetForPosition(lines, 10, 99)).toBe(23)
-  })
-})
-
-describe('computeConflictWordSpans', () => {
-  it('marks differing tokens on paired ours/theirs lines across output and side panes', () => {
-    const text = [
-      'header',
-      '<<<<<<< main',
-      'const timeout = 1000',
-      '||||||| base',
-      'const timeout = 500',
-      '=======',
-      'const timeout = 2500',
-      '>>>>>>> topic',
-      'footer',
-      '',
-    ].join('\n')
-    const blocks = parseConflicts(text).conflicts
-    const spans = computeConflictWordSpans(blocks, [{ start: 1, end: 2 }], [{ start: 1, end: 2 }])
-
-    expect(spans.output.get(2)).toEqual([{ start: 16, end: 20, kind: 'ours' }])
-    expect(spans.output.get(6)).toEqual([{ start: 16, end: 20, kind: 'theirs' }])
-    expect(spans.ours.get(1)).toEqual([{ start: 16, end: 20, kind: 'ours' }])
-    expect(spans.theirs.get(1)).toEqual([{ start: 16, end: 20, kind: 'theirs' }])
   })
 })
 

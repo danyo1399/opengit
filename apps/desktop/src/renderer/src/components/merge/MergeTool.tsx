@@ -5,7 +5,7 @@
  */
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState, type KeyboardEvent } from 'react'
 import { parseConflicts } from '@opengit/core'
-import { CaseSensitive, Check, ChevronDown, ChevronUp, Columns3, GitMerge, History, Redo2, RotateCcw, Save, Search, Sparkles, TriangleAlert, Undo2, WholeWord, X } from 'lucide-react'
+import { CaseSensitive, Check, ChevronDown, ChevronUp, Columns3, GitMerge, History, Link2, Redo2, RotateCcw, Save, Search, Sparkles, TriangleAlert, Undo2, Unlink2, WholeWord, X } from 'lucide-react'
 import { languageForPath } from '@renderer/components/diff/highlight'
 import { useUi } from '@renderer/state/uiStore'
 import { Button, IconButton } from '@renderer/ui/Button'
@@ -17,14 +17,15 @@ import { SidePane, type CodePaneHandle } from './CodePane'
 import { TreeConflictMerge } from './TreeConflictMerge'
 import { initialState, mergeReducer, type PickedLine, type ResolutionOrigin } from './mergeState'
 import type { MergeToolProps } from './mergeTypes'
-import { computeConflictWordSpans } from './mergeWordDiff'
 import { useHighlight } from './outputHighlight'
 import { countStray, markLines } from './lineMarks'
 import { OutputEditor, type CursorPosition, type OutputEditorHandle } from './OutputEditor'
 import { findMatches, matchesByLine, nearestMatchIndex, offsetForPosition, parseLineTarget } from './outputSearch'
 import { locateResolvedRegions } from './resolvedRegions'
-import { anchorsForSpans, mapLine } from './scrollSync'
+import { anchorsForAlignedTop, anchorsForSpans, mapLine } from './scrollSync'
+import { alignSides, rangeToAlignedRows } from './sideAlignment'
 import { locateBaseSections, locateSections, type LineRange } from './sideRanges'
+import { computeConflictWordSpans, createSideWordDiffCache } from './wordDiff'
 import './MergeTool.css'
 
 const ORIGIN_TIP: Record<ResolutionOrigin, string> = {
@@ -52,7 +53,8 @@ export function MergeTool({
   path,
   stages,
   labels,
-  wordDiff = true,
+  wordDiff,
+  onWordDiffChange,
   images,
   onCancel,
   cancelLabel = 'Abort',
@@ -74,8 +76,6 @@ export function MergeTool({
 }: MergeToolProps) {
   const source = useMemo(() => toEditor(stages.result), [stages.result])
   const [state, dispatch] = useReducer(mergeReducer, source, initialState)
-  const [showWordDiff, setShowWordDiff] = useState(wordDiff)
-  useEffect(() => setShowWordDiff(wordDiff), [wordDiff])
   const hasBaseStage = stages.base !== null
   const [showBase, setShowBase] = useState(false)
   const [forceEditor, setForceEditor] = useState(false)
@@ -147,10 +147,6 @@ export function MergeTool({
     () => (baseLines ? locateBaseSections(baseLines, originalParse.lines, originalParse.conflicts) : []),
     [baseLines, originalParse],
   )
-  const wordDiffSpans = useMemo(
-    () => (showWordDiff ? computeConflictWordSpans(state.blocks, oursRanges, theirsRanges) : null),
-    [showWordDiff, state.blocks, oursRanges, theirsRanges],
-  )
   const oursActive =
     (currentBlock >= 0 ? oursRanges[currentBlock] : state.current >= 0 ? oursOriginalRanges[state.current] : null) ?? null
   const theirsActive =
@@ -177,22 +173,64 @@ export function MergeTool({
 
   // Show the conflict being looked at in all panes; straight away on opening.
   const [trip, setTrip] = useState(0)
+  const [syncScroll, setSyncScroll] = useState(true)
+  const [localWordDiff, setLocalWordDiff] = useState(true)
+  const wordDiffEnabled = wordDiff ?? localWordDiff
+  const toggleWordDiff = () => {
+    const next = !wordDiffEnabled
+    if (onWordDiffChange) onWordDiffChange(next)
+    else setLocalWordDiff(next)
+  }
   const output = useRef<OutputEditorHandle>(null)
   const oursPane = useRef<CodePaneHandle>(null)
   const theirsPane = useRef<CodePaneHandle>(null)
   const basePane = useRef<CodePaneHandle>(null)
-  // Only the output is scrolled there; the sides follow it.
+
+  const sideAlignment = useMemo(() => alignSides(oursLines, theirsLines), [oursLines, theirsLines])
+  const sideWordDiffs = useMemo(
+    () => createSideWordDiffCache(oursLines, theirsLines, sideAlignment),
+    [oursLines, theirsLines, sideAlignment],
+  )
+  const outputWordDiffs = useMemo(
+    () => (wordDiffEnabled ? computeConflictWordSpans(state.blocks) : undefined),
+    [wordDiffEnabled, state.blocks],
+  )
+  const topAnchors = useMemo(
+    () =>
+      oursLines || theirsLines
+        ? anchorsForAlignedTop(lines, sideAlignment, oursLines, theirsLines, state.blocks, oursRanges, theirsRanges)
+        : null,
+    [lines, sideAlignment, oursLines, theirsLines, state.blocks, oursRanges, theirsRanges],
+  )
+
+  // Only the output is scrolled there when synced; when unlinked, side panes jump explicitly.
   useEffect(() => {
     const behavior = trip === 0 ? 'auto' : 'smooth'
-    if (currentBlock >= 0) {
-      output.current?.scrollToLine(state.blocks[currentBlock]!.start, behavior)
-    } else {
-      const region = resolvedBySlot.get(state.current)
-      if (region) output.current?.scrollToLine(region.start, behavior)
+    const targetLine =
+      currentBlock >= 0 ? state.blocks[currentBlock]!.start : (resolvedBySlot.get(state.current)?.start ?? null)
+    if (targetLine === null) return
+    output.current?.scrollToLine(targetLine, behavior)
+    if (!syncScroll) {
+      const oursRow = oursActive
+        ? rangeToAlignedRows(oursActive, sideAlignment.oursLineToRow, sideAlignment.rowCount).start
+        : topAnchors
+          ? mapLine(topAnchors, targetLine, 0)
+          : null
+      const theirsRow = theirsActive
+        ? rangeToAlignedRows(theirsActive, sideAlignment.theirsLineToRow, sideAlignment.rowCount).start
+        : topAnchors
+          ? mapLine(topAnchors, targetLine, 0)
+          : null
+      if (oursRow !== null) oursPane.current?.scrollToLine(oursRow, behavior)
+      if (theirsRow !== null) theirsPane.current?.scrollToLine(theirsRow, behavior)
+      if (showBase) {
+        const baseLine = baseActive ? baseActive.start : baseAnchors ? mapLine(baseAnchors, targetLine, 0) : null
+        if (baseLine !== null) basePane.current?.scrollToLine(baseLine, behavior)
+      }
     }
   }, [trip])
 
-  // Scrolling any pane scrolls the other two to the matching lines.
+  // Scrolling any pane scrolls the other two (and optional Base) to the matching lines.
   const allSpans = useMemo(() => {
     const entries: Array<{ slot: number; start: number; end: number; liveIndex?: number }> = []
     state.blocks.forEach((block, i) => {
@@ -203,30 +241,6 @@ export function MergeTool({
     }
     return entries.sort((a, b) => a.start - b.start)
   }, [state.blocks, state.blockSlots, resolvedRegions])
-  const oursAnchors = useMemo(() => {
-    if (!oursLines) return null
-    const spans: LineRange[] = []
-    const side: LineRange[] = []
-    for (const entry of allSpans) {
-      const range = entry.liveIndex !== undefined ? oursRanges[entry.liveIndex] : oursOriginalRanges[entry.slot]
-      if (!range) continue
-      spans.push({ start: entry.start, end: entry.end })
-      side.push(range)
-    }
-    return anchorsForSpans(spans, side, lines.length, oursLines.length)
-  }, [allSpans, oursLines, oursRanges, oursOriginalRanges, lines.length])
-  const theirsAnchors = useMemo(() => {
-    if (!theirsLines) return null
-    const spans: LineRange[] = []
-    const side: LineRange[] = []
-    for (const entry of allSpans) {
-      const range = entry.liveIndex !== undefined ? theirsRanges[entry.liveIndex] : theirsOriginalRanges[entry.slot]
-      if (!range) continue
-      spans.push({ start: entry.start, end: entry.end })
-      side.push(range)
-    }
-    return anchorsForSpans(spans, side, lines.length, theirsLines.length)
-  }, [allSpans, theirsLines, theirsRanges, theirsOriginalRanges, lines.length])
   const baseAnchors = useMemo(() => {
     if (!showBase || !baseLines) return null
     const spans: LineRange[] = []
@@ -240,13 +254,39 @@ export function MergeTool({
     return anchorsForSpans(spans, side, lines.length, baseLines.length)
   }, [showBase, allSpans, baseLines, baseOriginalRanges, lines.length])
   const syncFrom = (source: 'output' | 'ours' | 'theirs' | 'base', line: number) => {
-    const anchor =
-      source === 'ours' ? oursAnchors : source === 'theirs' ? theirsAnchors : source === 'base' ? baseAnchors : null
-    const at = source === 'output' ? line : mapLine(anchor ?? [], line, 1)
-    if (source !== 'output') output.current?.setScrollLine(at)
-    if (source !== 'ours' && oursAnchors) oursPane.current?.setScrollLine(mapLine(oursAnchors, at, 0))
-    if (source !== 'theirs' && theirsAnchors) theirsPane.current?.setScrollLine(mapLine(theirsAnchors, at, 0))
-    if (source !== 'base' && baseAnchors) basePane.current?.setScrollLine(mapLine(baseAnchors, at, 0))
+    if (!syncScroll) return
+    if (source === 'output') {
+      if (topAnchors) {
+        const topRow = mapLine(topAnchors, line, 0)
+        oursPane.current?.setScrollLine(topRow)
+        theirsPane.current?.setScrollLine(topRow)
+      }
+      if (baseAnchors) basePane.current?.setScrollLine(mapLine(baseAnchors, line, 0))
+      return
+    }
+    if (source === 'base') {
+      if (!baseAnchors) return
+      const outputLine = mapLine(baseAnchors, line, 1)
+      output.current?.setScrollLine(outputLine)
+      if (topAnchors) {
+        const topRow = mapLine(topAnchors, outputLine, 0)
+        oursPane.current?.setScrollLine(topRow)
+        theirsPane.current?.setScrollLine(topRow)
+      }
+      return
+    }
+    if (source !== 'ours') oursPane.current?.setScrollLine(line)
+    if (source !== 'theirs') theirsPane.current?.setScrollLine(line)
+    if (topAnchors) {
+      const outputLine = mapLine(topAnchors, line, 1)
+      output.current?.setScrollLine(outputLine)
+      if (baseAnchors) basePane.current?.setScrollLine(mapLine(baseAnchors, outputLine, 0))
+    }
+  }
+  const syncHorizontal = (source: 'ours' | 'theirs', left: number) => {
+    if (!syncScroll) return
+    if (source !== 'ours') oursPane.current?.setScrollLeft(left)
+    if (source !== 'theirs') theirsPane.current?.setScrollLeft(left)
   }
 
   const [saving, setSaving] = useState(false)
@@ -608,6 +648,27 @@ export function MergeTool({
                   })}
                 </div>
               </div>
+              <div className="og-merge__sync">
+                <button
+                  type="button"
+                  className={cx('og-chip', wordDiffEnabled && 'og-chip--active')}
+                  aria-pressed={wordDiffEnabled}
+                  data-testid="merge-word-diff"
+                  data-tip="Highlight the words that changed within a line"
+                  onClick={toggleWordDiff}
+                >
+                  Word diff
+                </button>
+                <IconButton
+                  icon={syncScroll ? Link2 : Unlink2}
+                  active={syncScroll}
+                  aria-pressed={syncScroll}
+                  data-testid="merge-sync-scroll"
+                  label={syncScroll ? 'Synchronized scrolling on' : 'Synchronized scrolling off'}
+                  tip={syncScroll ? 'Synced scrolling (click to unlink)' : 'Independent scrolling (click to sync)'}
+                  onClick={() => setSyncScroll((value) => !value)}
+                />
+              </div>
               <div className="og-merge__history">
                 {hasBaseStage && (
                   <button
@@ -664,12 +725,14 @@ export function MergeTool({
             paneRef={oursPane}
             lines={oursLines}
             tokens={oursTokens}
-            wordSpans={wordDiffSpans?.ours}
+            rowToLine={oursLines ? sideAlignment.oursRowToLine : undefined}
             active={oursActive}
             activePicks={activePicks}
             onTogglePick={togglePickSide('ours')}
             onPick={pick}
             onScrollLine={(line) => syncFrom('ours', line)}
+            onScrollLeft={(left) => syncHorizontal('ours', left)}
+            getWordSpans={wordDiffEnabled ? sideWordDiffs.ours : undefined}
           />
           {showBase && hasBaseStage && (
             <SidePane
@@ -696,28 +759,20 @@ export function MergeTool({
             paneRef={theirsPane}
             lines={theirsLines}
             tokens={theirsTokens}
-            wordSpans={wordDiffSpans?.theirs}
+            rowToLine={theirsLines ? sideAlignment.theirsRowToLine : undefined}
             active={theirsActive}
             activePicks={activePicks}
             onTogglePick={togglePickSide('theirs')}
             onPick={pick}
             onScrollLine={(line) => syncFrom('theirs', line)}
+            onScrollLeft={(left) => syncHorizontal('theirs', left)}
+            getWordSpans={wordDiffEnabled ? sideWordDiffs.theirs : undefined}
           />
           <section className="og-merge-pane og-merge-pane--output">
             <div className="og-merge-pane__header">
               <h2 className="og-merge-pane__title">Output</h2>
               <span className="og-merge-pane__hint">Editable</span>
               <div className="og-merge-pane__tools">
-                <button
-                  type="button"
-                  className={cx('og-chip', showWordDiff && 'og-chip--active')}
-                  data-testid="merge-word-diff-toggle"
-                  aria-pressed={showWordDiff}
-                  data-tip="Highlight word-level differences inside conflicts"
-                  onClick={() => setShowWordDiff((value) => !value)}
-                >
-                  Word diff
-                </button>
                 <button
                   type="button"
                   className="og-merge-pane__pos"
@@ -881,7 +936,7 @@ export function MergeTool({
               labels={labels}
               language={language}
               lineMatches={lineMatches}
-              wordSpans={wordDiffSpans?.output}
+              wordSpans={outputWordDiffs}
               onChange={(next, caret) => dispatch({ type: 'edit', text: next, caret, now: Date.now() })}
               onResolve={(block, choice) => dispatch({ type: 'resolve', block, choice })}
               onAskAiHunk={onAskAiHunk ? (_block, slot) => onAskAiHunk(slot) : undefined}
