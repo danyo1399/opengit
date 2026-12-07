@@ -10,8 +10,10 @@ import {
   classifyWorktreeFiles,
   DEFAULT_IGNORED_ARTIFACT_PATTERNS,
   isIgnoredArtifactPath,
+  isMergedIntoDefaultBranch,
   isRunningAgentSession,
   isSettled,
+  isStoppedAgentSession,
   matchesArtifactPattern,
   needsAttention,
   normalizeIgnoredArtifactPatterns,
@@ -162,18 +164,93 @@ describe('needsAttention and isSettled', () => {
       untrackedChanged: 0,
       unpushed: 0,
       mergedIntoDefault: true,
+      hasMergedCommits: true,
       missing: false,
       branch: 'feat/demo',
       defaultBranch: 'main',
     }
-    const doneRunning = isRunningAgentSession({ exitCode: null, agent: { status: { activity: 'done' } } })
+    const doneTab = { exitCode: null, agent: { status: { activity: 'done' as const } } }
+    const doneRunning = isRunningAgentSession(doneTab)
+    const doneStopped = isStoppedAgentSession(doneTab)
     expect(doneRunning).toBe(false)
-    expect(worktreeGroup(cleanMerged, { hasRunningAgent: doneRunning })).toBe('settled')
-    expect(isSettled(cleanMerged, { hasRunningAgent: doneRunning })).toBe(true)
-    expect(worktreeSettledIndicator(cleanMerged, { hasRunningAgent: doneRunning })).toEqual({
+    expect(doneStopped).toBe(true)
+    expect(worktreeGroup(cleanMerged, { hasRunningAgent: doneRunning, hasStoppedAgent: doneStopped })).toBe('settled')
+    expect(isSettled(cleanMerged, { hasRunningAgent: doneRunning, hasStoppedAgent: doneStopped })).toBe(true)
+    expect(worktreeSettledIndicator(cleanMerged, { hasRunningAgent: doneRunning, hasStoppedAgent: doneStopped })).toEqual({
       kind: 'merged',
       label: 'Merged into main',
       tip: 'Merged into main with no pending changes',
+    })
+  })
+
+  it('identifies stopped agent sessions and requires attention when stopped on unmerged/unchanged checkouts', () => {
+    expect(isStoppedAgentSession({ exitCode: null })).toBe(false)
+    expect(isStoppedAgentSession({ exitCode: 0, agent: { status: { activity: 'done' } } })).toBe(false)
+    expect(isStoppedAgentSession({ exitCode: 1, agent: { status: { activity: 'failed' } } })).toBe(false)
+    expect(isStoppedAgentSession({ exitCode: null, agent: {} })).toBe(false)
+    for (const activity of ['ready', 'working', 'waiting', 'ended'] as const) {
+      expect(isStoppedAgentSession({ exitCode: null, agent: { status: { activity } } }), activity).toBe(false)
+    }
+    for (const activity of ['done', 'failed'] as const) {
+      expect(isStoppedAgentSession({ exitCode: null, agent: { status: { activity } } }), activity).toBe(true)
+    }
+
+    const unchanged = {
+      trackedChanged: 0,
+      untrackedChanged: 0,
+      unpushed: 0,
+      mergedIntoDefault: true,
+      hasMergedCommits: false,
+      missing: false,
+      branch: 'feat/unchanged',
+      defaultBranch: 'main',
+    }
+
+    // Open Done or Failed session on an unchanged branch needs attention.
+    for (const activity of ['done', 'failed'] as const) {
+      const ctx = {
+        hasRunningAgent: isRunningAgentSession({ exitCode: null, agent: { status: { activity } } }),
+        hasStoppedAgent: isStoppedAgentSession({ exitCode: null, agent: { status: { activity } } }),
+      }
+      expect(needsAttention(unchanged, ctx), activity).toBe(true)
+      expect(isSettled(unchanged, ctx), activity).toBe(false)
+      expect(worktreeGroup(unchanged, ctx), activity).toBe('attention')
+      expect(worktreeSettledIndicator(unchanged, ctx), activity).toBeNull()
+    }
+
+    // Once ended or closed, the unchanged branch settles with "No changes".
+    const endedCtx = {
+      hasRunningAgent: isRunningAgentSession({ exitCode: null, agent: { status: { activity: 'ended' } } }),
+      hasStoppedAgent: isStoppedAgentSession({ exitCode: null, agent: { status: { activity: 'ended' } } }),
+    }
+    expect(needsAttention(unchanged, endedCtx)).toBe(false)
+    expect(isSettled(unchanged, endedCtx)).toBe(true)
+    expect(worktreeGroup(unchanged, endedCtx)).toBe('settled')
+    expect(worktreeSettledIndicator(unchanged, endedCtx)).toEqual({
+      kind: 'unchanged',
+      label: 'No changes',
+      tip: 'No commits or pending changes beyond main',
+    })
+
+    // A merged PR settles even if git reflog/ancestry did not record local commits (e.g. squash merge).
+    expect(isMergedIntoDefaultBranch(unchanged, { hasMergedPullRequest: true })).toBe(true)
+    expect(needsAttention(unchanged, { hasStoppedAgent: true, hasMergedPullRequest: true })).toBe(false)
+    expect(worktreeGroup(unchanged, { hasStoppedAgent: true, hasMergedPullRequest: true })).toBe('settled')
+    expect(worktreeSettledIndicator(unchanged, { hasStoppedAgent: true, hasMergedPullRequest: true })).toEqual({
+      kind: 'merged',
+      label: 'Merged into main',
+      tip: 'Merged into main with no pending changes',
+    })
+
+    // Default branch itself is never "merged into main"; a stopped session keeps it in attention until closed.
+    const onMain = { ...unchanged, branch: 'main' }
+    expect(needsAttention(onMain, { hasStoppedAgent: true })).toBe(true)
+    expect(worktreeGroup(onMain, { hasStoppedAgent: true })).toBe('attention')
+    expect(worktreeGroup(onMain, endedCtx)).toBe('settled')
+    expect(worktreeSettledIndicator(onMain, endedCtx)).toEqual({
+      kind: 'clean',
+      label: 'Clean',
+      tip: 'No pending changes or unpushed commits',
     })
   })
 })
@@ -184,12 +261,13 @@ describe('worktreeSettledIndicator', () => {
     untrackedChanged: 0,
     unpushed: 0,
     mergedIntoDefault: true,
+    hasMergedCommits: true,
     missing: false,
     branch: 'feat/demo',
     defaultBranch: 'main',
   }
 
-  it('returns merged indicator for settled non-default branches and detached HEAD when defaultBranch is known', () => {
+  it('returns merged indicator for settled non-default branches and detached HEAD with merged commits when defaultBranch is known', () => {
     expect(worktreeSettledIndicator(base)).toEqual({
       kind: 'merged',
       label: 'Merged into main',
@@ -204,6 +282,24 @@ describe('worktreeSettledIndicator', () => {
       kind: 'merged',
       label: 'Merged into main',
       tip: 'Merged into main with no pending changes',
+    })
+    expect(worktreeSettledIndicator({ ...base, hasMergedCommits: false }, { hasMergedPullRequest: true })).toEqual({
+      kind: 'merged',
+      label: 'Merged into main',
+      tip: 'Merged into main with no pending changes',
+    })
+  })
+
+  it('returns unchanged indicator for settled non-default branches and detached HEAD with no merged commits', () => {
+    expect(worktreeSettledIndicator({ ...base, hasMergedCommits: false })).toEqual({
+      kind: 'unchanged',
+      label: 'No changes',
+      tip: 'No commits or pending changes beyond main',
+    })
+    expect(worktreeSettledIndicator({ ...base, branch: undefined, hasMergedCommits: false })).toEqual({
+      kind: 'unchanged',
+      label: 'No changes',
+      tip: 'No commits or pending changes beyond main',
     })
   })
 
@@ -227,6 +323,12 @@ describe('worktreeSettledIndicator', () => {
     expect(worktreeSettledIndicator({ ...base, unpushed: 1 })).toBeNull()
     expect(worktreeSettledIndicator({ ...base, mergedIntoDefault: false })).toBeNull()
     expect(worktreeSettledIndicator(base, { hasRunningAgent: true })).toBeNull()
+    expect(worktreeSettledIndicator({ ...base, hasMergedCommits: false }, { hasStoppedAgent: true })).toBeNull()
+    expect(worktreeSettledIndicator(base, { hasStoppedAgent: true })).toEqual({
+      kind: 'merged',
+      label: 'Merged into main',
+      tip: 'Merged into main with no pending changes',
+    })
   })
 })
 
@@ -359,6 +461,7 @@ describe('checkouts summary computation against a real git repository', () => {
       ignoredUntrackedCount: 0,
       unpushed: 0,
       mergedIntoDefault: true,
+      hasMergedCommits: false,
       defaultBranch: 'main',
     })
 
@@ -368,6 +471,7 @@ describe('checkouts summary computation against a real git repository', () => {
       ignoredUntrackedCount: 2,
       unpushed: 1,
       mergedIntoDefault: false,
+      hasMergedCommits: false,
       defaultBranch: 'main',
     })
 
@@ -378,6 +482,7 @@ describe('checkouts summary computation against a real git repository', () => {
       ignoredUntrackedCount: 2,
       unpushed: 0,
       mergedIntoDefault: true,
+      hasMergedCommits: false,
       defaultBranch: 'main',
     })
     expect(isSettled(ignoredSummary)).toBe(true)
@@ -389,11 +494,15 @@ describe('checkouts summary computation against a real git repository', () => {
       ignoredUntrackedCount: 0,
       unpushed: 0,
       mergedIntoDefault: false,
+      hasMergedCommits: false,
       defaultBranch: 'main',
     })
     expect(needsAttention(unmergedSummary)).toBe(true)
 
-    expect(isSettled(byBranch.get('feat-settled')!)).toBe(true)
+    const settledFresh = byBranch.get('feat-settled')!
+    expect(settledFresh.hasMergedCommits).toBe(false)
+    expect(isSettled(settledFresh)).toBe(true)
+    expect(worktreeSettledIndicator(settledFresh)?.kind).toBe('unchanged')
 
     // Custom pattern list: stop ignoring dist/, add *.txt
     patterns = ['*.txt']
@@ -409,13 +518,55 @@ describe('checkouts summary computation against a real git repository', () => {
       ignoredUntrackedCount: 1,
     })
 
-    // Merging feat-unmerged into main marks it settled
+    // Merging feat-unmerged into main marks it settled with merged commits
     runGit(mainDir, 'merge', '--no-ff', 'feat-unmerged', '-m', 'Merge feat-unmerged')
     const afterMerge = await gitApi.checkouts(mainDir)
     const mergedSummary = afterMerge.find((item) => item.branch === 'feat-unmerged')!
     expect(mergedSummary.mergedIntoDefault).toBe(true)
+    expect(mergedSummary.hasMergedCommits).toBe(true)
     expect(mergedSummary.defaultBranch).toBe('main')
     expect(isSettled(mergedSummary)).toBe(true)
+
+    // Fast-forward merge, rebase + fast-forward, 0-commit rebase, and reset back to main
+    const wtFf = join(root, 'wt-ff')
+    const wtRebased = join(root, 'wt-rebased')
+    const wtEmptyRebased = join(root, 'wt-empty-rebased')
+    const wtReset = join(root, 'wt-reset')
+
+    runGit(mainDir, 'worktree', 'add', '-b', 'feat-ff', wtFf)
+    writeFileSync(join(wtFf, 'ff.txt'), 'ff\n')
+    runGit(wtFf, 'add', 'ff.txt')
+    runGit(wtFf, 'commit', '-m', 'FF commit')
+    runGit(mainDir, 'merge', '--ff-only', 'feat-ff')
+
+    runGit(mainDir, 'worktree', 'add', '-b', 'feat-rebased', wtRebased)
+    runGit(mainDir, 'worktree', 'add', '-b', 'feat-empty-rebased', wtEmptyRebased)
+    writeFileSync(join(wtRebased, 'rebased.txt'), 'rebased\n')
+    runGit(wtRebased, 'add', 'rebased.txt')
+    runGit(wtRebased, 'commit', '-m', 'Rebased commit')
+
+    // Advance main so rebasing onto main creates a new commit for feat-rebased,
+    // while 0-commit feat-empty-rebased simply moves its tip onto main.
+    writeFileSync(join(mainDir, 'upstream.txt'), 'upstream\n')
+    runGit(mainDir, 'add', 'upstream.txt')
+    runGit(mainDir, 'commit', '-m', 'Advance main')
+
+    runGit(wtRebased, 'rebase', 'main')
+    runGit(mainDir, 'merge', '--ff-only', 'feat-rebased')
+
+    runGit(wtEmptyRebased, 'rebase', 'main')
+
+    runGit(mainDir, 'worktree', 'add', '-b', 'feat-reset', wtReset)
+    writeFileSync(join(wtReset, 'reset.txt'), 'temp\n')
+    runGit(wtReset, 'add', 'reset.txt')
+    runGit(wtReset, 'commit', '-m', 'Discarded commit')
+    runGit(wtReset, 'reset', '--hard', 'main')
+
+    const topology = new Map((await gitApi.checkouts(mainDir)).map((item) => [item.branch, item]))
+    expect(topology.get('feat-ff')).toMatchObject({ mergedIntoDefault: true, hasMergedCommits: true })
+    expect(topology.get('feat-rebased')).toMatchObject({ mergedIntoDefault: true, hasMergedCommits: true })
+    expect(topology.get('feat-empty-rebased')).toMatchObject({ mergedIntoDefault: true, hasMergedCommits: false })
+    expect(topology.get('feat-reset')).toMatchObject({ mergedIntoDefault: true, hasMergedCommits: false })
 
     repos.close()
   })

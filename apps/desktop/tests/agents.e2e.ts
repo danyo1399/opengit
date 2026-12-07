@@ -2290,9 +2290,15 @@ describe('severity-aware badges and needs attention filter', () => {
     await fs.mkdir(path.join(wtAllThree, '.venv', 'bin'), { recursive: true })
     await fs.writeFile(path.join(wtAllThree, '.venv', 'bin', 'python'), '#!/bin/sh\n')
 
-    // wt-ignored-only: only node_modules/ untracked files -> settled and no badge by default
+    // wt-ignored-only: only node_modules/ untracked files -> settled (No changes) and no badge by default
     await fs.mkdir(path.join(wtIgnoredOnly, 'node_modules', 'pkg'), { recursive: true })
     await fs.writeFile(path.join(wtIgnoredOnly, 'node_modules', 'pkg', 'index.js'), 'export {}\n')
+
+    // wt-settled: committed work genuinely merged into main before pushing main -> settled (Merged into main)
+    await fs.writeFile(path.join(wtSettled, 'settled.txt'), 'settled work\n')
+    fixture.gitIn(wtSettled, ['add', 'settled.txt'])
+    fixture.gitIn(wtSettled, ['commit', '-m', 'Merged feature commit'])
+    fixture.git(['merge', '--no-ff', 'feat-settled', '-m', 'Merge feat-settled'])
 
     // wt-unmerged: committed work pushed to a local bare remote so unpushed=0, clean tree, but unmerged into main
     const remoteDir = fixture.path('remote.git')
@@ -2342,7 +2348,8 @@ describe('severity-aware badges and needs attention filter', () => {
     expect(await unmergedCard.getAttribute('data-settled')).toBeNull()
 
     expect(await settledCard.getByTestId('worktree-settled-merged').innerText()).toBe('Merged into main')
-    expect(await ignoredCard.getByTestId('worktree-settled-merged').innerText()).toBe('Merged into main')
+    expect(await ignoredCard.getByTestId('worktree-settled-unchanged').innerText()).toBe('No changes')
+    expect(await ignoredCard.getByTestId('worktree-settled-merged').count()).toBe(0)
     expect(await mainCard.getByTestId('worktree-settled-clean').innerText()).toBe('Clean')
     expect(await allThreeCard.locator('[data-testid^="worktree-settled-"]').count()).toBe(0)
     expect(await unmergedCard.locator('[data-testid^="worktree-settled-"]').count()).toBe(0)
@@ -2410,6 +2417,7 @@ describe('severity-aware badges and needs attention filter', () => {
     await showAgents(page)
     // Now node_modules/ is no longer ignored (wt-ignored-only needs attention!), while notes.md in wt-all-three IS ignored
     await expect.poll(() => ignoredCard.getByTestId('worktree-badge-untracked').innerText(), { timeout: 15_000 }).toBe('+1 untracked')
+    await expect.poll(() => ignoredCard.getByTestId('worktree-settled-unchanged').count()).toBe(0)
     await expect.poll(() => ignoredCard.getByTestId('worktree-settled-merged').count()).toBe(0)
     await expect.poll(() => allThreeCard.getByTestId('worktree-badge-untracked').count()).toBe(0)
     await expect.poll(() => attentionChip.innerText()).toBe('Needs attention (3)')
@@ -2561,6 +2569,10 @@ setInterval(() => {
     const wtDone = fixture.path('repo.worktrees/wt-done')
     fixture.git(['worktree', 'add', '-b', 'feat-attention', wtAttention])
     fixture.git(['worktree', 'add', '-b', 'feat-done', wtDone])
+    await fs.writeFile(path.join(wtDone, 'done.txt'), 'done work\n')
+    fixture.gitIn(wtDone, ['add', 'done.txt'])
+    fixture.gitIn(wtDone, ['commit', '-m', 'Feature done work'])
+    fixture.git(['merge', '--no-ff', 'feat-done', '-m', 'Merge feat-done'])
     await fs.writeFile(path.join(wtAttention, 'wip.txt'), 'wip\n')
 
     const realMain = await fs.realpath(fixture.dir)
@@ -2623,6 +2635,113 @@ setInterval(() => {
     await expect.poll(() => page.getByTestId('agents-running-group').innerText()).toBe('Running (1)')
     await expect.poll(() => page.getByTestId('agents-settled-group').innerText()).toBe('Settled (1)')
     expect(await doneCard.getAttribute('data-settled')).toBeNull()
+  })
+
+  test('keeps an unchanged worktree with a Done agent session in Needs attention until closed, then labels it No changes', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+      await fs.mkdir(f.path('home'), { recursive: true })
+      await fs.mkdir(f.path('bin'), { recursive: true })
+    })
+
+    const workingFile = fixture.path('go-working')
+    const doneFile = fixture.path('go-done')
+    const endFile = fixture.path('go-end')
+    const standInClaude = `#!/usr/bin/env node
+const fs = require('node:fs')
+const { spawnSync } = require('node:child_process')
+const args = process.argv.slice(2)
+const settingsIndex = args.indexOf('--settings')
+const settings = settingsIndex >= 0 ? JSON.parse(fs.readFileSync(args[settingsIndex + 1], 'utf8')) : { hooks: {} }
+const tell = (event, fields) => {
+  for (const entry of settings.hooks?.[event] ?? []) for (const hook of entry.hooks ?? []) {
+    spawnSync(hook.command, hook.args ?? [], {
+      input: JSON.stringify({ hook_event_name: event, session_id: 'claude-unchanged-1', cwd: process.cwd(), ...fields }),
+      encoding: 'utf8',
+    })
+  }
+}
+tell('SessionStart', { source: 'startup' })
+let step = 0
+setInterval(() => {
+  if (step === 0 && fs.existsSync(${JSON.stringify(workingFile)})) {
+    step = 1
+    tell('UserPromptSubmit', { prompt: 'Investigate failed release action' })
+  } else if (step === 1 && fs.existsSync(${JSON.stringify(doneFile)})) {
+    step = 2
+    tell('Stop', { last_assistant_message: 'Proposed a solution. Shall I apply it?' })
+  } else if (step === 2 && fs.existsSync(${JSON.stringify(endFile)})) {
+    step = 3
+    tell('SessionEnd', { reason: 'logout' })
+    process.exit(0)
+  }
+}, 50)
+`
+    await fs.writeFile(path.join(fixture.path('bin'), 'claude'), standInClaude)
+    await fs.chmod(path.join(fixture.path('bin'), 'claude'), 0o755)
+
+    const wtUnchanged = fixture.path('repo.worktrees/wt-unchanged')
+    fixture.git(['worktree', 'add', '-b', 'feat-unchanged', wtUnchanged])
+
+    const realMain = await fs.realpath(fixture.dir)
+    const realUnchanged = await fs.realpath(wtUnchanged)
+
+    app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin'), home: fixture.path('home') })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('graph-row').first().waitFor()
+    await showAgents(page)
+
+    const unchangedCard = cardOf(page, realUnchanged)
+    await unchangedCard.waitFor()
+    await unchangedCard.getByRole('button', { name: 'Worktree actions' }).click()
+    await page.getByRole('menuitem', { name: 'Start Agent Session' }).hover()
+    await page.getByRole('menuitem', { name: 'Claude Code' }).click()
+
+    const sessionRow = unchangedCard.getByTestId('agent-session')
+    const activity = (): Promise<string | null> => sessionRow.getAttribute('data-activity')
+    const sessionText = (): Promise<string> => sessionRow.getByTestId('agent-session-state').innerText()
+
+    // 1. Ready and working stay in Running.
+    await expect.poll(activity, { timeout: 20_000 }).toBe('ready')
+    await expect.poll(() => page.getByTestId('agents-running-group').innerText()).toBe('Running (1)')
+    await expect.poll(() => page.getByTestId('agents-settled-group').innerText()).toBe('Settled (1)')
+
+    await fs.writeFile(workingFile, '')
+    await expect.poll(activity, { timeout: 15_000 }).toBe('working')
+    await expect.poll(() => page.getByTestId('agents-running-group').innerText()).toBe('Running (1)')
+    expect(await unchangedCard.getAttribute('data-settled')).toBeNull()
+
+    // 2. Stopping as Done on an unchanged branch moves the card to Needs attention, NOT Settled or Merged into main.
+    await fs.writeFile(doneFile, '')
+    await expect.poll(sessionText, { timeout: 15_000 }).toBe('Done')
+    expect(await activity()).toBe('done')
+    await expect.poll(() => page.getByTestId('agents-running-group').count()).toBe(0)
+    await expect.poll(() => page.getByTestId('agents-attention-group').innerText()).toBe('Needs attention (1)')
+    await expect.poll(() => page.getByTestId('agents-settled-group').innerText()).toBe('Settled (1)')
+    expect(await page.getByTestId('agents-attention-filter').innerText()).toBe('Needs attention (1)')
+    expect(await unchangedCard.getAttribute('data-settled')).toBeNull()
+    expect(await unchangedCard.locator('[data-testid^="worktree-settled-"]').count()).toBe(0)
+    await expect
+      .poll(async () => page.getByTestId('agent-card').evaluateAll((els) => els.map((el) => el.getAttribute('data-checkout'))))
+      .toEqual([realUnchanged, realMain])
+
+    // Removing a worktree with a Done session still does not warn that an agent is currently running.
+    await unchangedCard.getByRole('button', { name: 'Worktree actions' }).click()
+    await page.getByRole('menuitem', { name: 'Remove this worktree' }).click()
+    const removeDialog = page.getByRole('dialog')
+    await removeDialog.waitFor()
+    expect(await removeDialog.innerText()).not.toContain('currently running')
+    await removeDialog.getByRole('button', { name: 'Cancel' }).click()
+
+    // 3. Once the session ends, the unchanged worktree settles with "No changes" instead of "Merged into main".
+    await fs.writeFile(endFile, '')
+    await expect.poll(() => page.getByTestId('agents-attention-group').count(), { timeout: 15_000 }).toBe(0)
+    expect(await page.getByTestId('agents-attention-filter').innerText()).toBe('Needs attention (0)')
+    await expect.poll(() => unchangedCard.getAttribute('data-settled')).toBe('true')
+    expect(await unchangedCard.getByTestId('worktree-settled-unchanged').innerText()).toBe('No changes')
+    expect(await unchangedCard.getByTestId('worktree-settled-merged').count()).toBe(0)
   })
 
   test('highlights opened settled workspaces with the accent border and autoscrolls to the opened card without fighting manual scroll', async () => {

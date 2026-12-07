@@ -80,6 +80,7 @@ export async function retryingSignIn<T>(recovery: SignInRecovery | undefined, ru
 
 interface ResolvedDefaultBranch {
   name: string
+  remoteName: string | null
   remoteRef: string | null
   localRef: string | null
   shas: Set<string>
@@ -148,7 +149,80 @@ async function resolveDefaultBranch(repo: core.Repo, worktrees: readonly Worktre
   }
 
   if (!name || (!remoteRef && !localRef)) return null
-  return { name, remoteRef, localRef, shas, refShas }
+  return { name, remoteName: defaultRemote ?? null, remoteRef, localRef, shas, refShas }
+}
+
+interface ReflogEntry {
+  sha: string
+  subject: string
+}
+
+/** Read recent reflog entries for `ref`, newest first. */
+async function readReflog(repo: core.Repo, ref: string, limit = 200): Promise<ReflogEntry[]> {
+  const out = await repo.run(['log', '-g', '-n', String(limit), '--format=%H%x00%gs', '--end-of-options', ref], { allowFailure: true })
+  if (out.exitCode !== 0 || !out.stdout) return []
+  const entries: ReflogEntry[] = []
+  for (const line of out.stdout.split('\n')) {
+    if (!line) continue
+    const sep = line.indexOf('\0')
+    if (sep <= 0) continue
+    entries.push({ sha: line.slice(0, sep), subject: line.slice(sep + 1) })
+  }
+  return entries
+}
+
+/**
+ * True when `sha` lies directly on `targetRef`'s first-parent history.
+ * When `sha` is an ancestor of `targetRef` but not on its first-parent chain,
+ * `sha` was merged into `targetRef` as a side branch via a merge commit.
+ */
+async function isOnFirstParent(repo: core.Repo, sha: string, targetRef: string, targetSha: string | undefined): Promise<boolean> {
+  if (targetSha === sha) return true
+  const out = await repo.run(['rev-list', '--first-parent', '--ancestry-path', '--parents', '--end-of-options', `${sha}..${targetRef}`], {
+    allowFailure: true,
+  })
+  if (out.exitCode !== 0) return true
+  const lines = out.stdout.split('\n').filter(Boolean)
+  if (lines.length === 0) return false
+  const parts = lines[lines.length - 1].split(' ')
+  return parts[1] === sha
+}
+
+/** True when `defaultRef`'s reflog shows `sha` landed there via merging `branch`. */
+function defaultReflogMergedBranch(
+  entries: readonly ReflogEntry[],
+  sha: string,
+  branch: string,
+  defaultRemote: string | null,
+): boolean {
+  for (const entry of entries) {
+    if (entry.sha !== sha || !entry.subject.startsWith('merge ')) continue
+    const colon = entry.subject.indexOf(': ')
+    if (colon <= 6) continue
+    const mergedRef = entry.subject.slice(6, colon)
+    if (mergedRef === branch || mergedRef === `refs/heads/${branch}`) return true
+    if (defaultRemote !== null && (mergedRef === `${defaultRemote}/${branch}` || mergedRef === `refs/remotes/${defaultRemote}/${branch}`)) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * True when `branch`'s reflog shows `sha` was produced on that branch via a commit,
+ * cherry-pick, revert, merge, or non-empty rebase (rather than created from or reset to another branch).
+ */
+function branchReflogProducedCommit(entries: readonly ReflogEntry[], sha: string): boolean {
+  if (entries.length === 0 || entries[0].sha !== sha) return false
+  let i = 0
+  while (i + 1 < entries.length && entries[i + 1].sha === sha) i++
+  const subject = entries[i].subject
+  if (/^(?:commit|am)(?:\s*\([^)]*\))?:/.test(subject)) return true
+  if (/^(?:cherry-pick|revert):/.test(subject)) return true
+  if (/^merge\b.*:\s*Merge made by\b/.test(subject)) return true
+  const rebaseFinish = /^rebase(?:\s+-\w+)*\s*(?:\(finish\)|finished):.*?\bonto\s+([0-9a-f]{7,64})\b/.exec(subject)
+  if (rebaseFinish) return !sha.startsWith(rebaseFinish[1])
+  return false
 }
 
 /** Count commits reachable from `sha` that are not reachable from `baseRef`. */
@@ -200,6 +274,13 @@ export function createGitApi(context: GitApiContext): GitApi {
           })
         : []
 
+      let defaultReflogPromise: Promise<ReflogEntry[]> | null = null
+      const getDefaultReflog = (): Promise<ReflogEntry[]> => {
+        if (!defaultBranch?.localRef) return Promise.resolve([])
+        defaultReflogPromise ??= readReflog(current, defaultBranch.localRef)
+        return defaultReflogPromise
+      }
+
       // What goes on in a checkout is only known by looking at it, so each is opened for itself.
       const summarise = async (wtPath: string, name: string, isMain: boolean, locked = false): Promise<CheckoutSummary> => {
         const own = await core.openRepo(wtPath)
@@ -217,6 +298,7 @@ export function createGitApi(context: GitApiContext): GitApi {
             ignoredUntrackedCount: 0,
             unpushed: 0,
             mergedIntoDefault: true,
+            hasMergedCommits: false,
             ...(defaultBranch ? { defaultBranch: defaultBranch.name } : {}),
             ahead: 0,
             behind: 0,
@@ -245,12 +327,32 @@ export function createGitApi(context: GitApiContext): GitApi {
         }
 
         let mergedIntoDefault = true
-        if (sha && defaultBranch && branch !== defaultBranch.name && !defaultBranch.shas.has(sha)) {
-          mergedIntoDefault = false
+        let hasMergedCommits = false
+        if (sha && defaultBranch && branch !== defaultBranch.name) {
+          const matchedTargets: string[] = []
           for (const targetRef of uniqueTargets) {
-            if (await core.isAncestor(current, sha, targetRef).catch(() => false)) {
-              mergedIntoDefault = true
-              break
+            if (defaultBranch.refShas.get(targetRef) === sha || (await core.isAncestor(current, sha, targetRef).catch(() => false))) {
+              matchedTargets.push(targetRef)
+            }
+          }
+          mergedIntoDefault = matchedTargets.length > 0
+          if (mergedIntoDefault) {
+            for (const targetRef of matchedTargets) {
+              if (!(await isOnFirstParent(current, sha, targetRef, defaultBranch.refShas.get(targetRef)))) {
+                hasMergedCommits = true
+                break
+              }
+            }
+            if (!hasMergedCommits && branch) {
+              const defaultReflog = await getDefaultReflog()
+              if (defaultReflogMergedBranch(defaultReflog, sha, branch, defaultBranch.remoteName)) {
+                hasMergedCommits = true
+              } else {
+                const branchReflog = await readReflog(current, `refs/heads/${branch}`)
+                if (branchReflogProducedCommit(branchReflog, sha)) {
+                  hasMergedCommits = true
+                }
+              }
             }
           }
         }
@@ -269,6 +371,7 @@ export function createGitApi(context: GitApiContext): GitApi {
           ignoredUntrackedCount,
           unpushed,
           mergedIntoDefault,
+          hasMergedCommits,
           ...(defaultBranch ? { defaultBranch: defaultBranch.name } : {}),
           changes,
           ahead: status.branch?.ahead ?? 0,

@@ -1720,6 +1720,14 @@ body.og-resizing-row * {
   font-weight: 600;
 }
 
+.og-wtcard__badge--unchanged {
+  gap: 4px;
+  background: var(--bg-active);
+  border-color: var(--border-soft);
+  color: var(--text-muted);
+  font-weight: 500;
+}
+
 .og-wtcard__pr {
   display: flex;
   align-items: center;

@@ -22,7 +22,7 @@ import { useRepo, useRepoStore, type TerminalTab } from '@renderer/state/repoSto
 import { useRunningChats } from '@renderer/state/runningAgentsStore'
 import { openMenuAt, toast, type MenuItem } from '@renderer/state/uiStore'
 import { baseName } from '@renderer/util/format'
-import { isRunningAgentSession, isSettled, needsAttention, visibleUntrackedCount, worktreeBadges, worktreeGroup, worktreeSettledIndicator } from '@shared/worktreeStatus'
+import { isRunningAgentSession, isSettled, isStoppedAgentSession, needsAttention, visibleUntrackedCount, worktreeBadges, worktreeGroup, worktreeSettledIndicator, type WorktreeSettledIndicator, type WorktreeStatusContext } from '@shared/worktreeStatus'
 import {
   isWorktreePinned,
   loadPinnedWorktrees,
@@ -303,6 +303,7 @@ function WorktreeCard({
   selected,
   pinned,
   settled,
+  settledIndicator,
   showIgnoredArtifacts,
   isCurrent,
   agents,
@@ -333,6 +334,7 @@ function WorktreeCard({
   selected: boolean
   pinned: boolean
   settled: boolean
+  settledIndicator: WorktreeSettledIndicator | null
   showIgnoredArtifacts: boolean
   isCurrent: boolean
   agents: readonly AgentInfo[]
@@ -404,7 +406,6 @@ function WorktreeCard({
     openMenuAt(event.clientX, event.clientY, items)
   }
   const badges = worktreeBadges(checkout, { showIgnoredArtifacts })
-  const settledIndicator = settled ? worktreeSettledIndicator(checkout) : null
   return (
     <div
       className={cx('og-wtcard', selected && 'og-wtcard--selected', pinned && 'og-wtcard--pinned', settled && 'og-wtcard--settled')}
@@ -478,6 +479,8 @@ function WorktreeCard({
             >
               {settledIndicator.kind === 'merged' ? (
                 <GitMerge className="og-wtcard__badge-icon" aria-hidden />
+              ) : settledIndicator.kind === 'unchanged' ? (
+                <GitBranch className="og-wtcard__badge-icon" aria-hidden />
               ) : (
                 <Check className="og-wtcard__badge-icon" aria-hidden />
               )}
@@ -650,6 +653,12 @@ export function AgentsPanel() {
   const hasRunningAgent = (checkout: CheckoutSummary) =>
     sessionsFor(checkout).some(({ tab }) => isRunningAgentSession(tab)) ||
     Object.values(runningChats).some((chat) => isSameOrSubpath(chat.cwd, checkout.path))
+  const hasStoppedAgent = (checkout: CheckoutSummary) => sessionsFor(checkout).some(({ tab }) => isStoppedAgentSession(tab))
+  const statusContext = (checkout: CheckoutSummary): WorktreeStatusContext => ({
+    hasRunningAgent: hasRunningAgent(checkout),
+    hasStoppedAgent: hasStoppedAgent(checkout),
+    hasMergedPullRequest: (checkout.branch ? pullRequests.get(checkout.branch)?.state : undefined) === 'merged',
+  })
   const pausedFor = (checkout: CheckoutSummary): SavedAgentSession[] => {
     if (checkout.missing) return []
     const live = sessionsFor(checkout)
@@ -733,12 +742,12 @@ export function AgentsPanel() {
     setPinnedWorktrees(next)
   }
 
-  const attentionCount = (checkouts ?? []).filter((checkout) => needsAttention(checkout)).length
+  const attentionCount = (checkouts ?? []).filter((checkout) => needsAttention(checkout, statusContext(checkout))).length
   const totalIgnored = (checkouts ?? []).reduce((sum, checkout) => sum + checkout.ignoredUntrackedCount, 0)
 
   const wanted = (checkout: CheckoutSummary) => {
     if (filter === 'current') return isCurrent(checkout)
-    if (filter === 'attention') return needsAttention(checkout)
+    if (filter === 'attention') return needsAttention(checkout, statusContext(checkout))
     if (filter === 'sessions') return sessionsFor(checkout).length > 0 || pausedFor(checkout).length > 0
     if (filter === 'changes') {
       return checkout.trackedChanged + visibleUntrackedCount(checkout, showIgnoredArtifacts) + checkout.unpushed + checkout.ahead + checkout.behind > 0
@@ -760,7 +769,7 @@ export function AgentsPanel() {
   )
   const pinnedShown = shown.filter((checkout) => isWorktreePinned(pinnedWorktrees, checkout.path))
   const unpinnedShown = shown.filter((checkout) => !isWorktreePinned(pinnedWorktrees, checkout.path))
-  const groupOf = (checkout: CheckoutSummary) => worktreeGroup(checkout, { hasRunningAgent: hasRunningAgent(checkout) })
+  const groupOf = (checkout: CheckoutSummary) => worktreeGroup(checkout, statusContext(checkout))
   const attentionUnpinned = unpinnedShown.filter((checkout) => groupOf(checkout) === 'attention')
   const runningUnpinned = unpinnedShown.filter((checkout) => groupOf(checkout) === 'running')
   const settledUnpinned = unpinnedShown.filter((checkout) => groupOf(checkout) === 'settled')
@@ -815,17 +824,20 @@ export function AgentsPanel() {
     expectedScrollTop.current = container.scrollTop
   }, [selectedKey, checkouts, pullRequests, filter, query, collapsedGroups, pinnedWorktrees, selectedGroup, repoKey])
 
-  const renderCard = (checkout: CheckoutSummary) => (
-    <WorktreeCard
-      key={checkout.path}
-      checkout={checkout}
-      sessions={sessionsFor(checkout)}
-      paused={pausedFor(checkout)}
-      pullRequest={checkout.branch ? pullRequests.get(checkout.branch) : undefined}
-      forge={forge}
-      selected={isSelected(checkout)}
-      pinned={isWorktreePinned(pinnedWorktrees, checkout.path)}
-      settled={isSettled(checkout, { hasRunningAgent: hasRunningAgent(checkout) })}
+  const renderCard = (checkout: CheckoutSummary) => {
+    const context = statusContext(checkout)
+    return (
+      <WorktreeCard
+        key={checkout.path}
+        checkout={checkout}
+        sessions={sessionsFor(checkout)}
+        paused={pausedFor(checkout)}
+        pullRequest={checkout.branch ? pullRequests.get(checkout.branch) : undefined}
+        forge={forge}
+        selected={isSelected(checkout)}
+        pinned={isWorktreePinned(pinnedWorktrees, checkout.path)}
+        settled={isSettled(checkout, context)}
+        settledIndicator={worktreeSettledIndicator(checkout, context)}
       showIgnoredArtifacts={showIgnoredArtifacts}
       isCurrent={isCurrent(checkout)}
       agents={agents}
@@ -864,7 +876,8 @@ export function AgentsPanel() {
       onRemove={(also) => void remove(checkout, also)}
       onLock={(locked) => void lock(checkout, locked)}
     />
-  )
+    )
+  }
 
   return (
     <div className="og-agents" data-testid="agents-view">

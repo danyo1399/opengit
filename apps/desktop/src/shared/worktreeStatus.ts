@@ -192,29 +192,21 @@ export function visibleUntrackedCount(
     : checkout.untrackedChanged
 }
 
-/**
- * True when a worktree needs user attention:
- * - uncommitted tracked-file changes, or
- * - unpushed commits, or
- * - non-ignored untracked files, or
- * - branch not fully merged into the repo's default branch.
- */
-export function needsAttention(
-  checkout: Pick<CheckoutSummary, 'trackedChanged' | 'untrackedChanged' | 'unpushed' | 'mergedIntoDefault'>,
-): boolean {
-  return (
-    checkout.trackedChanged > 0 ||
-    checkout.unpushed > 0 ||
-    checkout.untrackedChanged > 0 ||
-    !checkout.mergedIntoDefault
-  )
-}
+export type WorktreeStatusCheckout = Pick<
+  CheckoutSummary,
+  'trackedChanged' | 'untrackedChanged' | 'unpushed' | 'mergedIntoDefault'
+> &
+  Partial<Pick<CheckoutSummary, 'branch' | 'defaultBranch' | 'hasMergedCommits'>>
 
 export type WorktreeGroup = 'attention' | 'running' | 'settled'
 
 export interface WorktreeStatusContext {
   /** True when at least one live AI agent session is currently running in this checkout. */
   hasRunningAgent?: boolean
+  /** True when at least one open AI agent terminal session in this checkout stopped at `done` or `failed`. */
+  hasStoppedAgent?: boolean
+  /** True when a linked pull request / merge request for this checkout's branch is merged. */
+  hasMergedPullRequest?: boolean
 }
 
 export interface AgentSessionStatusLike {
@@ -234,6 +226,53 @@ export function isRunningAgentSession(tab: AgentSessionStatusLike): boolean {
   if (!tab.agent || tab.exitCode !== null) return false
   const activity = tab.agent.status?.activity
   return activity !== 'done' && activity !== 'failed' && activity !== 'ended'
+}
+
+/**
+ * True when an open agent terminal session has stopped at `done` or `failed`
+ * while its shell remains open.
+ */
+export function isStoppedAgentSession(tab: AgentSessionStatusLike): boolean {
+  if (!tab.agent || tab.exitCode !== null) return false
+  const activity = tab.agent.status?.activity
+  return activity === 'done' || activity === 'failed'
+}
+
+/**
+ * True when a non-default checkout actually has commits of its own that were merged
+ * into the default branch (either detected in git history/reflogs or via a merged PR).
+ */
+export function isMergedIntoDefaultBranch(
+  checkout: Pick<CheckoutSummary, 'mergedIntoDefault'> &
+    Partial<Pick<CheckoutSummary, 'branch' | 'defaultBranch' | 'hasMergedCommits'>>,
+  context: Pick<WorktreeStatusContext, 'hasMergedPullRequest'> = {},
+): boolean {
+  if (!checkout.mergedIntoDefault) return false
+  if (!checkout.defaultBranch || checkout.branch === checkout.defaultBranch) return false
+  return Boolean(checkout.hasMergedCommits || context.hasMergedPullRequest)
+}
+
+/**
+ * True when a worktree needs user attention:
+ * - uncommitted tracked-file changes, or
+ * - unpushed commits, or
+ * - non-ignored untracked files, or
+ * - branch not fully merged into the repo's default branch, or
+ * - an open agent terminal session stopped (`done` / `failed`) on a checkout not merged into default.
+ */
+export function needsAttention(
+  checkout: WorktreeStatusCheckout,
+  context: WorktreeStatusContext = {},
+): boolean {
+  if (
+    checkout.trackedChanged > 0 ||
+    checkout.unpushed > 0 ||
+    checkout.untrackedChanged > 0 ||
+    !checkout.mergedIntoDefault
+  ) {
+    return true
+  }
+  return Boolean(context.hasStoppedAgent && !isMergedIntoDefaultBranch(checkout, context))
 }
 
 export interface RunningWorktreeAgents {
@@ -260,49 +299,57 @@ export function runningWorktreeAgentsWarning(counts: RunningWorktreeAgents): str
   return `${chats} and ${sessions} are currently running in this worktree and will be stopped and removed.`
 }
 
-/** Clean, merged, nothing unpushed, and no running AI agent (ignored regenerable artifacts do not prevent settling). */
+/** Clean, merged/unchanged, nothing unpushed, no unmerged stopped agent, and no running AI agent (ignored regenerable artifacts do not prevent settling). */
 export function isSettled(
-  checkout: Pick<CheckoutSummary, 'trackedChanged' | 'untrackedChanged' | 'unpushed' | 'mergedIntoDefault'>,
+  checkout: WorktreeStatusCheckout,
   context: WorktreeStatusContext = {},
 ): boolean {
-  return !needsAttention(checkout) && !context.hasRunningAgent
+  return !needsAttention(checkout, context) && !context.hasRunningAgent
 }
 
 /**
  * Classify a worktree into its Agents panel group:
- * - `attention`: uncommitted changes, unpushed commits, or branch not merged into default.
+ * - `attention`: uncommitted changes, unpushed commits, branch not merged into default, or an open stopped agent on an unmerged branch.
  * - `running`: clean/merged so far, but an AI agent is actively running (neither attention nor settled).
- * - `settled`: clean, merged, nothing unpushed, and no running agent.
+ * - `settled`: clean, merged or unchanged with no stopped unmerged agent, nothing unpushed, and no running agent.
  */
 export function worktreeGroup(
-  checkout: Pick<CheckoutSummary, 'trackedChanged' | 'untrackedChanged' | 'unpushed' | 'mergedIntoDefault'>,
+  checkout: WorktreeStatusCheckout,
   context: WorktreeStatusContext = {},
 ): WorktreeGroup {
-  if (needsAttention(checkout)) return 'attention'
+  if (needsAttention(checkout, context)) return 'attention'
   if (context.hasRunningAgent) return 'running'
   return 'settled'
 }
 
 export interface WorktreeSettledIndicator {
-  kind: 'merged' | 'clean'
+  kind: 'merged' | 'unchanged' | 'clean'
   label: string
   tip: string
 }
 
-/** Explicit indicator badge for a settled worktree: merged into default branch, or clean on default/unknown branch. */
+/** Explicit indicator badge for a settled worktree: merged into default branch, unchanged beyond default branch, or clean on default/unknown branch. */
 export function worktreeSettledIndicator(
   checkout: Pick<
     CheckoutSummary,
     'trackedChanged' | 'untrackedChanged' | 'unpushed' | 'mergedIntoDefault' | 'missing' | 'branch' | 'defaultBranch'
-  >,
+  > &
+    Partial<Pick<CheckoutSummary, 'hasMergedCommits'>>,
   context: WorktreeStatusContext = {},
 ): WorktreeSettledIndicator | null {
   if (checkout.missing || !isSettled(checkout, context)) return null
-  if (checkout.defaultBranch && checkout.branch !== checkout.defaultBranch) {
+  if (isMergedIntoDefaultBranch(checkout, context)) {
     return {
       kind: 'merged',
       label: `Merged into ${checkout.defaultBranch}`,
       tip: `Merged into ${checkout.defaultBranch} with no pending changes`,
+    }
+  }
+  if (checkout.defaultBranch && checkout.branch !== checkout.defaultBranch) {
+    return {
+      kind: 'unchanged',
+      label: 'No changes',
+      tip: `No commits or pending changes beyond ${checkout.defaultBranch}`,
     }
   }
   return {
