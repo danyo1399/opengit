@@ -3,7 +3,7 @@
  * file explorer panel.
  */
 import type { WorktreeEntry } from '@shared/types'
-import { matchesFileFilter } from './fileFilter'
+import { compileFilterExpression, type CompiledFilter, type FilterExpressionOptions } from './fileFilter'
 
 export interface ExplorerTreeFolder {
   kind: 'folder'
@@ -77,12 +77,18 @@ export function buildWorktreeTree(entries: readonly WorktreeEntry[], descending 
 }
 
 /**
- * Filter worktree entries using the multi-word path matcher, keeping matching
+ * Filter worktree entries using the search filter expression, keeping matching
  * files, matching folders, and all ancestor directories needed to reach them.
  */
-export function filterWorktreeEntries(entries: readonly WorktreeEntry[], filter: string): WorktreeEntry[] {
-  if (!filter.trim()) return [...entries]
-  const matched = entries.filter((entry) => matchesFileFilter({ path: entry.path }, filter))
+export function filterWorktreeEntries(
+  entries: readonly WorktreeEntry[],
+  filter: string | CompiledFilter,
+  options?: FilterExpressionOptions,
+): WorktreeEntry[] {
+  const compiled = typeof filter === 'string' ? compileFilterExpression(filter, options) : filter
+  if (!compiled.active) return [...entries]
+  if (compiled.error) return []
+  const matched = entries.filter((entry) => compiled.matches(entry.path))
   const keepPaths = new Set<string>()
   for (const entry of matched) {
     keepPaths.add(entry.path)

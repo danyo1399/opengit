@@ -28,6 +28,7 @@ import {
   Pin,
   Plus,
   RefreshCw,
+  Regex,
   Search,
   Tag,
   Trash2,
@@ -53,6 +54,7 @@ import { SegmentedControl } from '@renderer/ui/Misc'
 import { AgentsPanel, useAgentSessions, type AgentSession } from './AgentsPanel'
 import { aheadBehind, countLabel, shortSha } from '@renderer/util/format'
 import { cx } from '@renderer/util/cx'
+import { compileFilterExpression, type CompiledFilter } from '@renderer/util/fileFilter'
 import { joinPath, pathKey, samePath } from '@renderer/util/paths'
 import {
   allFolderPaths,
@@ -496,6 +498,7 @@ function RemoteGroup({
   onSetRemoteFolders,
   pullRequests,
   forge,
+  compiledFilter,
 }: {
   remote: Remote
   expanded: boolean
@@ -505,22 +508,21 @@ function RemoteGroup({
   onSetRemoteFolders: (remoteName: string, paths: readonly string[], open: boolean) => void
   pullRequests: ReadonlyMap<string, PullRequest>
   forge?: Proposals | null
+  compiledFilter: CompiledFilter
 }) {
   const store = useRepoStore()
   const branches = useRepo((state) => state.branches)
-  const filter = useRepo((state) => state.leftFilter)
   const colorOf = useBranchColors()
-  const query = filter.trim().toLowerCase()
-  const filtering = query !== ''
+  const filtering = compiledFilter.active
   const rows = useMemo(
     () =>
       branches.filter(
         (branch) =>
           branch.isRemote &&
           branch.remote === remote.name &&
-          (!query || branch.name.toLowerCase().includes(query) || branch.shortName.toLowerCase().includes(query)),
+          (!compiledFilter.active || compiledFilter.matches(branch.name, branch.shortName)),
       ),
-    [branches, remote.name, query],
+    [branches, remote.name, compiledFilter],
   )
   const tree = useMemo(() => buildBranchTree(rows, { pathOf: (branch) => branch.shortName }), [rows])
   const folderPaths = useMemo(() => allFolderPaths(tree), [tree])
@@ -797,9 +799,10 @@ export function LeftPanel({ onCollapse }: { onCollapse?: () => void } = {}) {
     [updateFolders],
   )
 
-  const query = filter.trim().toLowerCase()
-  const filtering = query !== ''
-  const matches = useCallback((name: string) => query === '' || name.toLowerCase().includes(query), [query])
+  const [regexMode, setRegexMode] = useState(false)
+  const compiledFilter = useMemo(() => compileFilterExpression(filter, { regex: regexMode }), [filter, regexMode])
+  const filtering = compiledFilter.active
+  const matches = useCallback((...names: readonly (string | undefined)[]) => !compiledFilter.active || compiledFilter.matches(...names), [compiledFilter])
   // With Gitflow initialised, the branches of its kinds are listed in its section, not among the local ones.
   const gitflowBranches = useMemo(
     () => branches.filter((branch) => branch.isLocal && gitflow !== null && gitflowKindOf(gitflow, branch.name) !== null),
@@ -855,7 +858,7 @@ export function LeftPanel({ onCollapse }: { onCollapse?: () => void } = {}) {
   const visibleWorktrees =
     linkedWorktrees.length === 0
       ? []
-      : worktrees.filter((worktree) => !worktree.isBare && (matches(worktree.name) || (worktree.branch ? matches(worktree.branch) : false)))
+      : worktrees.filter((worktree) => !worktree.isBare && matches(worktree.name, worktree.branch ?? undefined))
   const headSha = useRepo((state) => (state.status && state.status.head.type !== 'unborn' ? state.status.head.sha : ''))
   const statusFileCount = useRepo((state) => state.status?.files.length ?? 0)
   const checkouts = useCheckouts(repoPath, linkedWorktrees.length > 0, `${headSha}:${statusFileCount}`)
@@ -1006,6 +1009,7 @@ export function LeftPanel({ onCollapse }: { onCollapse?: () => void } = {}) {
               onSetRemoteFolders={(remoteName, paths, open) => setScopeFolders('remote', paths, open, remoteName)}
               pullRequests={pullRequests}
               forge={forge}
+              compiledFilter={compiledFilter}
             />
           ))}
         </>
@@ -1369,13 +1373,14 @@ export function LeftPanel({ onCollapse }: { onCollapse?: () => void } = {}) {
     >
       {/* The Agents view has a search of its own, behind its header's button. */}
       {panelView === 'list' && (
-        <div className={cx('og-side__search', filter && 'og-side__search--clearable')}>
+        <div className={cx('og-side__search', 'og-side__search--regex', filter && 'og-side__search--clearable')}>
           <Search className="og-side__search-icon" aria-hidden />
           <input
             ref={filterInputRef}
-            className="og-input"
-            placeholder="Filter branches, tags…"
+            className={cx('og-input', compiledFilter.error && 'og-input--invalid')}
+            placeholder={regexMode ? 'Regex filter…' : 'Filter branches, tags…'}
             aria-label="Filter branches and tags"
+            aria-invalid={Boolean(compiledFilter.error) || undefined}
             data-testid="left-filter"
             value={filter}
             onChange={(event) => setLeftFilter(event.target.value)}
@@ -1386,14 +1391,24 @@ export function LeftPanel({ onCollapse }: { onCollapse?: () => void } = {}) {
               }
             }}
           />
-          {filter && (
-            <IconButton
-              icon={X}
-              label="Clear filter"
-              size="sm"
-              className="og-side__search-clear"
-              onClick={() => setLeftFilter('')}
-            />
+          <div className="og-side__search-actions">
+            {filter && <IconButton icon={X} label="Clear filter" size="sm" onClick={() => setLeftFilter('')} />}
+            <button
+              type="button"
+              className={cx('og-wip__filter-toggle', regexMode && 'og-wip__filter-toggle--active')}
+              data-testid="left-filter-regex"
+              aria-label="Use regular expression"
+              aria-pressed={regexMode}
+              data-tip="Use regular expression (glob like feat/* and /regex/i also work)"
+              onClick={() => setRegexMode((value) => !value)}
+            >
+              <Regex aria-hidden />
+            </button>
+          </div>
+          {compiledFilter.error && (
+            <div className="og-side__search-error" role="status" data-testid="left-filter-error">
+              Invalid regular expression: {compiledFilter.error}
+            </div>
           )}
         </div>
       )}

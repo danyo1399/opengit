@@ -36,6 +36,7 @@ import {
   ListTree,
   MessageSquarePlus,
   RefreshCw,
+  Regex,
   Scissors,
   Search,
   Sparkles,
@@ -69,6 +70,7 @@ import { Button, IconButton } from '@renderer/ui/Button'
 import { EmptyState, SegmentedControl } from '@renderer/ui/Misc'
 import { cx } from '@renderer/util/cx'
 import { buildWorktreeTree, filterWorktreeEntries, type ExplorerTreeNode } from '@renderer/util/explorerTree'
+import { compileFilterExpression } from '@renderer/util/fileFilter'
 import { comparePaths } from '@renderer/util/fileTree'
 import { baseName, countLabel, dirName } from '@renderer/util/format'
 import { joinPath } from '@renderer/util/paths'
@@ -117,6 +119,7 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [filter, setFilter] = useState('')
+  const [regexMode, setRegexMode] = useState(false)
   const [viewMode, setViewMode] = useState<'tree' | 'path'>(readExplorerView)
   const [descending, setDescending] = useState(false)
   const [closed, setClosed] = useState<ReadonlySet<string>>(new Set())
@@ -165,8 +168,9 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
     return map
   }, [status])
 
-  const filteredEntries = useMemo(() => filterWorktreeEntries(entries, filter), [entries, filter])
-  const filtering = filter.trim().length > 0
+  const compiledFilter = useMemo(() => compileFilterExpression(filter, { regex: regexMode }), [filter, regexMode])
+  const filteredEntries = useMemo(() => filterWorktreeEntries(entries, compiledFilter), [entries, compiledFilter])
+  const filtering = compiledFilter.active
   const totalFiles = useMemo(() => entries.filter((entry) => entry.kind === 'file').length, [entries])
   const shownFiles = useMemo(() => filteredEntries.filter((entry) => entry.kind === 'file'), [filteredEntries])
   const treeNodes = useMemo(
@@ -667,26 +671,45 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
             { value: 'path', label: 'Path', icon: List, tip: 'List files by their full path' },
           ]}
         />
-        <div className="og-wip__filter">
+        <div className={cx('og-wip__filter', filter && 'og-wip__filter--clearable')}>
           <Search className="og-wip__filter-icon" aria-hidden />
           <input
-            className="og-input"
-            placeholder="Filter files…"
+            className={cx('og-input', compiledFilter.error && 'og-input--invalid')}
+            placeholder={regexMode ? 'Regex filter…' : 'Filter files…'}
             aria-label="Filter files"
+            aria-invalid={Boolean(compiledFilter.error) || undefined}
             data-testid="explorer-filter"
             value={filter}
             onChange={(event) => setFilter(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === 'Escape' && filter !== '') {
+                event.stopPropagation()
+                setFilter('')
+              }
+            }}
           />
-          {filter && (
-            <IconButton
-              icon={X}
-              label="Clear file filter"
-              size="sm"
-              className="og-wip__filter-clear"
-              data-testid="explorer-filter-clear"
-              onClick={() => setFilter('')}
-            />
-          )}
+          <div className="og-wip__filter-actions">
+            {filter && (
+              <IconButton
+                icon={X}
+                label="Clear file filter"
+                size="sm"
+                data-testid="explorer-filter-clear"
+                onClick={() => setFilter('')}
+              />
+            )}
+            <button
+              type="button"
+              className={cx('og-wip__filter-toggle', regexMode && 'og-wip__filter-toggle--active')}
+              data-testid="explorer-filter-regex"
+              aria-label="Use regular expression"
+              aria-pressed={regexMode}
+              data-tip="Use regular expression (glob like *.ts and /regex/i also work)"
+              onClick={() => setRegexMode((value) => !value)}
+            >
+              <Regex aria-hidden />
+            </button>
+          </div>
         </div>
       </div>
 
@@ -739,6 +762,10 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
           <EmptyState title="Loading files…" />
         ) : entries.length === 0 ? (
           <EmptyState title="No files in worktree">Create a file or folder to get started.</EmptyState>
+        ) : compiledFilter.error ? (
+          <div className="og-side__note og-side__note--danger" role="status" data-testid="explorer-filter-error">
+            Invalid regular expression: {compiledFilter.error}
+          </div>
         ) : filtering && filteredEntries.length === 0 ? (
           <div className="og-side__note" role="status">
             No files match “{filter.trim()}”.

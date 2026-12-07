@@ -91,4 +91,39 @@ describe('filtering the file lists', () => {
     expect(await page.getByTestId('unstage-all').count()).toBe(0)
     expect(await page.locator('[data-file]').count()).toBe(0)
   })
+
+  test('supports glob expressions and regex mode with error feedback in Changes', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      await f.write('src/app.ts', 'export const a = 1\n')
+      await f.write('docs/guide.md', '# Guide\n')
+      f.commit('Base')
+      await f.write('docs/guide.md', '# Guide, improved\n')
+      await f.write('src/app.ts', 'export const a = 2\n')
+      await f.write('src/app.test.ts', 'test\n')
+    })
+    app = await launchApp({ openPath: fixture.dir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('graph-row').first().waitFor()
+    await openChanges(page)
+    const filter = page.getByTestId('file-filter')
+    await filter.waitFor()
+
+    // Glob with negation narrows unstaged files to `src/app.ts` and bulk-stages only it.
+    await filter.fill('*.ts !*.test.ts')
+    await expect.poll(() => listed(page, 'unstaged')).toEqual(['src/app.ts'])
+    await page.getByTestId('stage-all').click()
+    await waitFor(() => names(fixture, ['diff', '--cached', '--name-only']), (files) => files.join() === 'src/app.ts', 'only src/app.ts to be staged')
+
+    // Toggle regex mode, match with raw regex, and show error on invalid regex.
+    await page.getByTestId('file-filter-regex').click()
+    await filter.fill('guide\\.md$')
+    await expect.poll(() => listed(page, 'unstaged')).toEqual(['docs/guide.md'])
+
+    await filter.fill('[unclosed')
+    await page.getByTestId('file-filter-error').waitFor()
+    expect(await page.getByTestId('file-filter-error').innerText()).toContain('Invalid regular expression')
+    expect(await page.locator('[data-file]').count()).toBe(0)
+  })
 })

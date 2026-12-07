@@ -13,6 +13,7 @@ import {
   List,
   ListTree,
   Loader2,
+  Regex,
   RotateCcw,
   Search,
   Sparkles,
@@ -34,7 +35,7 @@ import { Checkbox } from '@renderer/ui/Field'
 import { EmptyState, SegmentedControl } from '@renderer/ui/Misc'
 import { aheadBehind, countLabel } from '@renderer/util/format'
 import { cx } from '@renderer/util/cx'
-import { matchesFileFilter } from '@renderer/util/fileFilter'
+import { compileFilterExpression } from '@renderer/util/fileFilter'
 import { buildFileTree, comparePaths, itemsUnder, joinCommitMessage, splitCommitMessage, type FileTreeNode } from '@renderer/util/fileTree'
 import { FileChangeRow, type ChangeSide } from './FileChangeRow'
 import '../styles/panels.css'
@@ -210,6 +211,7 @@ export function RightPanel() {
 
   // The filter narrows the file lists, and the lists' bulk actions with them.
   const [fileFilter, setFileFilter] = useState('')
+  const [regexMode, setRegexMode] = useState(false)
   const [descending, setDescending] = useState(false)
   const [collapsed, setCollapsed] = useState<Record<ChangeSide, boolean>>({ conflicted: false, unstaged: false, staged: false })
   // While the AI writes a message, the button spins and the message box waits for it.
@@ -230,8 +232,12 @@ export function RightPanel() {
   const unstaged = useMemo(() => files.filter((file) => file.unstaged || file.untracked), [files])
   const staged = useMemo(() => files.filter((file) => file.staged), [files])
   const conflicted = useMemo(() => files.filter((file) => file.conflicted), [files])
-  const underFilter = useMemo(() => files.filter((file) => matchesFileFilter(file, fileFilter)), [files, fileFilter])
-  const filtering = underFilter.length !== files.length
+  const compiledFilter = useMemo(() => compileFilterExpression(fileFilter, { regex: regexMode }), [fileFilter, regexMode])
+  const underFilter = useMemo(
+    () => (compiledFilter.active ? files.filter((file) => compiledFilter.matches(file.path, file.originalPath)) : files),
+    [files, compiledFilter],
+  )
+  const filtering = compiledFilter.active && underFilter.length !== files.length
   const shown = (list: readonly FileChange[]): FileChange[] => (filtering ? list.filter((file) => underFilter.includes(file)) : [...list])
   const shownUnstaged = useMemo(() => shown(unstaged), [unstaged, underFilter, filtering])
   const shownStaged = useMemo(() => shown(staged), [staged, underFilter, filtering])
@@ -483,26 +489,53 @@ export function RightPanel() {
               { value: 'tree', label: 'Tree', icon: ListTree, tip: 'Group files under their folders' },
             ]}
           />
-          <div className="og-wip__filter">
+          <div className={cx('og-wip__filter', fileFilter && 'og-wip__filter--clearable')}>
             <Search className="og-wip__filter-icon" aria-hidden />
             <input
-              className="og-input"
-              placeholder="Filter"
+              className={cx('og-input', compiledFilter.error && 'og-input--invalid')}
+              placeholder={regexMode ? 'Regex filter…' : 'Filter'}
               aria-label="Filter files"
+              aria-invalid={Boolean(compiledFilter.error) || undefined}
               data-testid="file-filter"
               value={fileFilter}
               onChange={(event) => setFileFilter(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === 'Escape' && fileFilter !== '') {
+                  event.stopPropagation()
+                  setFileFilter('')
+                }
+              }}
             />
-            {fileFilter && <IconButton icon={X} label="Clear the file filter" size="sm" className="og-wip__filter-clear" onClick={() => setFileFilter('')} />}
+            <div className="og-wip__filter-actions">
+              {fileFilter && <IconButton icon={X} label="Clear the file filter" size="sm" onClick={() => setFileFilter('')} />}
+              <button
+                type="button"
+                className={cx('og-wip__filter-toggle', regexMode && 'og-wip__filter-toggle--active')}
+                data-testid="file-filter-regex"
+                aria-label="Use regular expression"
+                aria-pressed={regexMode}
+                data-tip="Use regular expression (glob like *.ts and /regex/i also work)"
+                onClick={() => setRegexMode((value) => !value)}
+              >
+                <Regex aria-hidden />
+              </button>
+            </div>
           </div>
         </div>
       )}
 
       <div className="og-wip__files">
-        {filtering && underFilter.length === 0 && (
-          <div className="og-side__note" role="status">
-            No files match “{fileFilter.trim()}”.
+        {compiledFilter.error ? (
+          <div className="og-side__note og-side__note--danger" role="status" data-testid="file-filter-error">
+            Invalid regular expression: {compiledFilter.error}
           </div>
+        ) : (
+          filtering &&
+          underFilter.length === 0 && (
+            <div className="og-side__note" role="status">
+              No files match “{fileFilter.trim()}”.
+            </div>
+          )
         )}
         {unborn && files.length === 0 && <EmptyState title="Nothing here yet">Add files, stage them, then write a summary and make the first commit.</EmptyState>}
         {status?.clean && !unborn && (

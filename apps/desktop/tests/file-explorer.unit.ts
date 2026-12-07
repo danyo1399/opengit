@@ -135,6 +135,28 @@ describe('explorerTree & fileText helpers', () => {
       { path: 'src', kind: 'dir' },
       { path: 'src/empty-match', kind: 'dir' },
     ])
+    expect(filterWorktreeEntries(entries, '*.ts')).toEqual([
+      { path: 'src', kind: 'dir' },
+      { path: 'src/utils', kind: 'dir' },
+      { path: 'src/utils/date.ts', kind: 'file' },
+    ])
+    expect(filterWorktreeEntries(entries, 'src/**/*.ts')).toEqual([
+      { path: 'src', kind: 'dir' },
+      { path: 'src/utils', kind: 'dir' },
+      { path: 'src/utils/date.ts', kind: 'file' },
+    ])
+    expect(filterWorktreeEntries(entries, '!src/**')).toEqual([
+      { path: 'README.md', kind: 'file' },
+    ])
+    expect(filterWorktreeEntries(entries, '/\\.ts$/')).toEqual([
+      { path: 'src', kind: 'dir' },
+      { path: 'src/utils', kind: 'dir' },
+      { path: 'src/utils/date.ts', kind: 'file' },
+    ])
+    expect(filterWorktreeEntries(entries, '^README', { regex: true })).toEqual([
+      { path: 'README.md', kind: 'file' },
+    ])
+    expect(filterWorktreeEntries(entries, '[unclosed', { regex: true })).toEqual([])
   })
 
   it('rebases paths across file and folder renames', () => {

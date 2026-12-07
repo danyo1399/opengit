@@ -49,11 +49,36 @@ describe('file explorer panel and editor tools', () => {
     expect(await page.locator('[data-explorer-file="ignored.log"]').count()).toBe(0)
     expect(await page.locator('[data-explorer-file="dist/bundle.js"]').count()).toBe(0)
 
-    // Search filter narrows the file list and clears cleanly.
+    // Search filter narrows the file list with plain text, globs, inline regex, and regex mode.
     const filter = page.getByTestId('explorer-filter')
     await filter.fill('utils')
     await expect.poll(() => page.locator('[data-explorer-file="src/utils.ts"]').count()).toBe(1)
     await expect.poll(() => page.locator('[data-explorer-file="README.md"]').count()).toBe(0)
+
+    await filter.fill('*.ts')
+    await expect.poll(() => page.locator('[data-explorer-file="src/app.ts"]').count()).toBe(1)
+    await expect.poll(() => page.locator('[data-explorer-file="src/utils.ts"]').count()).toBe(1)
+    await expect.poll(() => page.locator('[data-explorer-file="README.md"]').count()).toBe(0)
+
+    await filter.fill('*.ts !*utils*')
+    await expect.poll(() => page.locator('[data-explorer-file="src/app.ts"]').count()).toBe(1)
+    await expect.poll(() => page.locator('[data-explorer-file="src/utils.ts"]').count()).toBe(0)
+
+    await filter.fill('/utils\\.ts$/')
+    await expect.poll(() => page.locator('[data-explorer-file="src/utils.ts"]').count()).toBe(1)
+    await expect.poll(() => page.locator('[data-explorer-file="src/app.ts"]').count()).toBe(0)
+
+    await page.getByTestId('explorer-filter-regex').click()
+    await filter.fill('^src/.*\\.ts$')
+    await expect.poll(() => page.locator('[data-explorer-file="src/app.ts"]').count()).toBe(1)
+    await expect.poll(() => page.locator('[data-explorer-file="src/utils.ts"]').count()).toBe(1)
+    await expect.poll(() => page.locator('[data-explorer-file="README.md"]').count()).toBe(0)
+
+    await filter.fill('[unclosed')
+    await page.getByTestId('explorer-filter-error').waitFor()
+    expect(await page.getByTestId('explorer-filter-error').innerText()).toContain('Invalid regular expression')
+
+    await page.getByTestId('explorer-filter-regex').click()
     await page.getByTestId('explorer-filter-clear').click()
     await page.locator('[data-explorer-file="README.md"]').waitFor()
 

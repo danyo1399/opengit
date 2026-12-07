@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { matchesFileFilter } from '@renderer/util/fileFilter'
+import { compileFilterExpression, matchesFileFilter } from '@renderer/util/fileFilter'
 import { normalisePath } from '@renderer/util/paths'
 import { refNameError } from '@renderer/util/refs'
 import { branchForIssue, issueQuery, pullRequestQuery } from '@shared/github'
@@ -26,6 +26,119 @@ describe('matchesFileFilter', () => {
   it('finds a moved file by the path it was moved from as well', () => {
     expect(matchesFileFilter(file, 'repository')).toBe(true)
     expect(matchesFileFilter({ path: 'a.txt' }, 'original')).toBe(false)
+  })
+
+  it('matches basename globs case-insensitively across path segments', () => {
+    expect(matchesFileFilter(file, '*.ts')).toBe(true)
+    expect(matchesFileFilter(file, '*.TS')).toBe(true)
+    expect(matchesFileFilter({ path: 'src/app1.ts' }, 'app?.ts')).toBe(true)
+    expect(matchesFileFilter({ path: 'src/app.ts' }, 'app?.ts')).toBe(false)
+    expect(matchesFileFilter({ path: 'src/apps.ts' }, 'app?.ts')).toBe(true)
+    expect(matchesFileFilter({ path: 'src/Button.tsx' }, '*.{ts,tsx}')).toBe(true)
+    expect(matchesFileFilter({ path: 'README.md' }, '{*.ts,*.md}')).toBe(true)
+    expect(matchesFileFilter(file, '*repo*')).toBe(true)
+    expect(matchesFileFilter({ path: 'src/app.ts' }, '*.js')).toBe(false)
+  })
+
+  it('matches path globs, globstars, anchors, and nested brace groups', () => {
+    expect(matchesFileFilter(file, 'packages/core/src/git/*.ts')).toBe(true)
+    expect(matchesFileFilter(file, 'packages/**/*.ts')).toBe(true)
+    expect(matchesFileFilter(file, '**/git/*.ts')).toBe(true)
+    expect(matchesFileFilter({ path: 'app.ts' }, '/*.ts')).toBe(true)
+    expect(matchesFileFilter({ path: 'src/app.ts' }, '/*.ts')).toBe(false)
+    expect(matchesFileFilter({ path: 'app.ts' }, './*.ts')).toBe(true)
+    expect(matchesFileFilter({ path: 'src/a/b.ts' }, 'src/**')).toBe(true)
+    expect(matchesFileFilter({ path: 'src' }, 'src/**')).toBe(true)
+    expect(matchesFileFilter({ path: 'src2/a.ts' }, 'src/**')).toBe(false)
+    expect(matchesFileFilter({ path: 'docs/guide.md' }, '{*.ts,docs/*.md}')).toBe(true)
+    expect(matchesFileFilter({ path: 'other/guide.md' }, '{*.ts,docs/*.md}')).toBe(false)
+    expect(matchesFileFilter({ path: 'src/b/index.ts' }, 'src/{a,{b,c}}/*.ts')).toBe(true)
+    expect(matchesFileFilter({ path: 'src/app.test.ts' }, '**/*test*')).toBe(true)
+    expect(matchesFileFilter(file, 'packages/**/**/**/*.ts')).toBe(true)
+  })
+
+  it('supports character classes and Next.js dynamic route bracket paths', () => {
+    expect(matchesFileFilter({ path: 'src/file2.ts' }, 'file[1-3].ts')).toBe(true)
+    expect(matchesFileFilter({ path: 'src/file9.ts' }, 'file[1-3].ts')).toBe(false)
+    expect(matchesFileFilter({ path: 'src/a.ts' }, '[!0-9].ts')).toBe(true)
+    expect(matchesFileFilter({ path: 'src/5.ts' }, '[!0-9].ts')).toBe(false)
+    expect(matchesFileFilter({ path: 'src/a.ts' }, '[^0-9].ts')).toBe(true)
+    expect(matchesFileFilter({ path: 'src/5.ts' }, '[^0-9].ts')).toBe(false)
+    expect(matchesFileFilter({ path: 'app/users/[id]/page.tsx' }, '[id]')).toBe(true)
+    expect(matchesFileFilter({ path: 'app/docs/[...slug]/page.tsx' }, '[...slug]')).toBe(true)
+    // Unclosed '[' and invalid character ranges degrade safely to literal substrings.
+    expect(matchesFileFilter({ path: 'src/[draft.ts' }, '[draft')).toBe(true)
+    expect(matchesFileFilter({ path: 'src/file[z-a].ts' }, 'file[z-a].ts')).toBe(true)
+  })
+
+  it('supports negation with !, bare !, and escaped \\!', () => {
+    expect(matchesFileFilter({ path: 'src/app.ts' }, '!*.test.ts')).toBe(true)
+    expect(matchesFileFilter({ path: 'src/app.test.ts' }, '!*.test.ts')).toBe(false)
+    expect(matchesFileFilter({ path: 'src/app.ts' }, '*.ts !*.test.ts')).toBe(true)
+    expect(matchesFileFilter({ path: 'src/app.test.ts' }, '*.ts !*.test.ts')).toBe(false)
+    expect(matchesFileFilter({ path: 'src/a.ts' }, '!src/**')).toBe(false)
+    expect(matchesFileFilter({ path: 'src' }, '!src/**')).toBe(false)
+    expect(matchesFileFilter({ path: 'docs/a.md' }, '!src/**')).toBe(true)
+    expect(matchesFileFilter({ path: 'src/app.ts' }, '!/\\.test\\./')).toBe(true)
+    expect(matchesFileFilter({ path: 'src/app.test.ts' }, '!/\\.test\\./')).toBe(false)
+    expect(matchesFileFilter({ path: 'src/!important.ts' }, '!')).toBe(true)
+    expect(matchesFileFilter({ path: 'src/!important.ts' }, '\\!important')).toBe(true)
+    expect(matchesFileFilter({ path: 'src/important.ts' }, '\\!important')).toBe(false)
+  })
+
+  it('supports inline /regex/flags literals without breaking paths', () => {
+    expect(matchesFileFilter({ path: 'src/Button.tsx' }, '/\\.tsx?$/')).toBe(true)
+    expect(matchesFileFilter({ path: 'src/Button.css' }, '/\\.tsx?$/')).toBe(false)
+    // Case-sensitive unless `i` flag is given.
+    expect(matchesFileFilter({ path: file.path }, '/Repo/')).toBe(true)
+    expect(matchesFileFilter({ path: file.path }, '/repo/')).toBe(false)
+    expect(matchesFileFilter({ path: file.path }, '/repo/i')).toBe(true)
+    expect(matchesFileFilter(file, '/^packages\\/.*\\.ts$/')).toBe(true)
+    expect(matchesFileFilter({ path: 'docs/my guide.md' }, '/my guide/i')).toBe(true)
+    expect(matchesFileFilter({ path: 'apps/desktop/a.ts' }, '/[a-z/]+/')).toBe(true)
+    // `g` flag must not cause stateful alternation across consecutive calls.
+    const compiledG = compileFilterExpression('/\\.ts$/g')
+    expect(compiledG.matches('a.ts')).toBe(true)
+    expect(compiledG.matches('b.ts')).toBe(true)
+    expect(compiledG.matches('c.ts')).toBe(true)
+    expect(matchesFileFilter({ path: 'packages/core/a.ts' }, 'packages/** !/\\.test\\.ts$/')).toBe(true)
+    expect(matchesFileFilter({ path: 'packages/core/a.test.ts' }, 'packages/** !/\\.test\\.ts$/')).toBe(false)
+    // Ordinary paths with multiple slashes are not misparsed as regex literals.
+    expect(matchesFileFilter({ path: 'apps/desktop/src/main.ts' }, '/apps/desktop/')).toBe(false)
+    expect(matchesFileFilter({ path: 'apps/desktop/src/main.ts' }, '/apps/desktop/**')).toBe(true)
+
+    const unclosedClass = compileFilterExpression('/[unclosed/')
+    expect(unclosedClass.active).toBe(true)
+    expect(unclosedClass.error).toBeTruthy()
+    expect(unclosedClass.matches('anything.ts')).toBe(false)
+
+    const unclosedGroup = compileFilterExpression('/foo(/')
+    expect(unclosedGroup.active).toBe(true)
+    expect(unclosedGroup.error).toBeTruthy()
+    expect(unclosedGroup.matches('foo(')).toBe(false)
+  })
+
+  it('supports explicit regex mode and reports invalid patterns cleanly', () => {
+    const compiled = compileFilterExpression('^packages/.+\\.ts$', { regex: true })
+    expect(compiled.active).toBe(true)
+    expect(compiled.error).toBeUndefined()
+    expect(compiled.matches(file.path)).toBe(true)
+    expect(compiled.matches('packages/core/README.md')).toBe(false)
+
+    const invalid = compileFilterExpression('[unclosed', { regex: true })
+    expect(invalid.active).toBe(true)
+    expect(invalid.error).toBeTruthy()
+    expect(invalid.error).not.toMatch(/^Invalid regular expression:/i)
+    expect(invalid.matches('anything')).toBe(false)
+  })
+
+  it('evaluates moved files cleanly across globs, regexes, and negations', () => {
+    expect(matchesFileFilter(file, '*.ts')).toBe(true)
+    expect(matchesFileFilter(file, '/repository\\.ts$/')).toBe(true)
+    // !X is the exact complement of X across path and originalPath.
+    expect(matchesFileFilter(file, '!repository')).toBe(false)
+    expect(matchesFileFilter(file, '!*Repo*')).toBe(false)
+    expect(matchesFileFilter(file, '!*.md')).toBe(true)
   })
 })
 

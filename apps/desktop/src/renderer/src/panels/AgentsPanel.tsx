@@ -4,8 +4,8 @@
  * start a session. A session runs in this tab's terminal panel, in its worktree's
  * folder, so the work goes on where it can be watched beside the graph.
  */
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type MouseEvent as ReactMouseEvent } from 'react'
-import { Bell, Check, ChevronDown, ChevronRight, EllipsisVertical, Folder, GitBranch, GitMerge, House, ListFilter, Lock, MessageSquare, MessageSquarePlus, Pin, PinOff, Plug, Plus, Search, X, Zap } from 'lucide-react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type MouseEvent as ReactMouseEvent } from 'react'
+import { Bell, Check, ChevronDown, ChevronRight, EllipsisVertical, Folder, GitBranch, GitMerge, House, ListFilter, Lock, MessageSquare, MessageSquarePlus, Pin, PinOff, Plug, Plus, Regex, Search, X, Zap } from 'lucide-react'
 import type { Worktree } from '@opengit/core'
 import type { AgentInfo, CheckoutSummary, PullRequest, SavedAgentSession } from '@shared/types'
 import { api, errorMessage } from '@renderer/api/client'
@@ -40,6 +40,7 @@ import {
 } from '@renderer/util/sidebarLayout'
 import { agentStatusText } from '@shared/agentStatus'
 import { cx } from '@renderer/util/cx'
+import { compileFilterExpression } from '@renderer/util/fileFilter'
 import { Button, IconButton } from '@renderer/ui/Button'
 import { PullRequestPill } from '@renderer/ui/PullRequestPill'
 import { AgentPluginsPopover } from './AgentPlugins'
@@ -596,6 +597,7 @@ export function AgentsPanel() {
   const [searching, setSearching] = useState(false)
   const [plugins, setPlugins] = useState(false)
   const [query, setQuery] = useState('')
+  const [regexMode, setRegexMode] = useState(false)
   const [pinnedWorktrees, setPinnedWorktrees] = useState<string[]>(() => loadPinnedWorktrees(repoKey))
   const cardsRef = useRef<HTMLDivElement>(null)
   const prevSelectedKey = useRef<string | null>(null)
@@ -743,16 +745,18 @@ export function AgentsPanel() {
     }
     return true
   }
-  const text = query.trim().toLowerCase()
+  const compiledFilter = useMemo(() => compileFilterExpression(query, { regex: regexMode }), [query, regexMode])
   const ordered = orderPinnedWorktrees(checkouts ?? [], pinnedWorktrees)
   const shown = ordered.filter(
     (checkout) =>
       wanted(checkout) &&
-      (!text ||
-        checkout.branch?.toLowerCase().includes(text) ||
-        baseName(checkout.path).toLowerCase().includes(text) ||
-        sessionsFor(checkout).some(({ tab }) => tab.agent?.sessionName?.toLowerCase().includes(text)) ||
-        pausedFor(checkout).some((saved) => saved.sessionName?.toLowerCase().includes(text))),
+      (!compiledFilter.active ||
+        compiledFilter.matches(
+          checkout.branch ?? undefined,
+          baseName(checkout.path),
+          ...sessionsFor(checkout).map(({ tab }) => tab.agent?.sessionName),
+          ...pausedFor(checkout).map((saved) => saved.sessionName),
+        )),
   )
   const pinnedShown = shown.filter((checkout) => isWorktreePinned(pinnedWorktrees, checkout.path))
   const unpinnedShown = shown.filter((checkout) => !isWorktreePinned(pinnedWorktrees, checkout.path))
@@ -933,23 +937,42 @@ export function AgentsPanel() {
       </div>
       {plugins && <AgentPluginsPopover onClose={() => setPlugins(false)} />}
       {searching && (
-        <div className="og-agents__search">
-          <input
-            className="og-input"
-            autoFocus
-            placeholder="Filter worktrees…"
-            aria-label="Worktree name"
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === 'Escape') {
-                setQuery('')
-                setSearching(false)
-              }
-            }}
-          />
-          {query && <IconButton icon={X} label="Clear" size="sm" onClick={() => setQuery('')} />}
-        </div>
+        <>
+          <div className="og-agents__search">
+            <input
+              className={cx('og-input', compiledFilter.error && 'og-input--invalid')}
+              autoFocus
+              placeholder={regexMode ? 'Regex filter…' : 'Filter worktrees…'}
+              aria-label="Worktree name"
+              aria-invalid={Boolean(compiledFilter.error) || undefined}
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === 'Escape') {
+                  setQuery('')
+                  setSearching(false)
+                }
+              }}
+            />
+            {query && <IconButton icon={X} label="Clear" size="sm" onClick={() => setQuery('')} />}
+            <button
+              type="button"
+              className={cx('og-wip__filter-toggle', regexMode && 'og-wip__filter-toggle--active')}
+              data-testid="agents-filter-regex"
+              aria-label="Use regular expression"
+              aria-pressed={regexMode}
+              data-tip="Use regular expression (glob like feat/* and /regex/i also work)"
+              onClick={() => setRegexMode((value) => !value)}
+            >
+              <Regex aria-hidden />
+            </button>
+          </div>
+          {compiledFilter.error && (
+            <div className="og-agents__search-error" role="status" data-testid="agents-filter-error">
+              Invalid regular expression: {compiledFilter.error}
+            </div>
+          )}
+        </>
       )}
       <div className="og-agents__start">
         <Button className="og-agents__start-button" icon={Plus} onClick={() => void startAgentSession(store)} data-testid="start-agent-session">
