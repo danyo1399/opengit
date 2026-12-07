@@ -3,10 +3,11 @@
  * repository's service, by its number; or of Jira or Trello, by what each calls it.
  */
 import { useCallback, useEffect, useState } from 'react'
-import { ExternalLink, GitBranch, Link2 } from 'lucide-react'
+import { Bot, ExternalLink, GitBranch, Link2, RefreshCw } from 'lucide-react'
 import type { IssueDetails } from '@shared/types'
 import { api, errorMessage } from '@renderer/api/client'
 import { MarkdownView } from '@renderer/components/code/MarkdownView'
+import { triageIssueWithAgent } from '@renderer/state/actions/agents'
 import { copyText } from '@renderer/state/actions/repository'
 import { createBranchForIssue } from '@renderer/state/actions/github'
 import { useRepo, useRepoStore } from '@renderer/state/repoStore'
@@ -35,6 +36,7 @@ export function IssueView({ number, issueKey: key, tracker }: { number: number; 
   const [error, setError] = useState('')
   const [comment, setComment] = useState('')
   const [busy, setBusy] = useState(false)
+  const [refreshing, setRefreshing] = useState(false)
 
   const load = useCallback(async (): Promise<void> => {
     if (!source) return
@@ -45,6 +47,16 @@ export function IssueView({ number, issueKey: key, tracker }: { number: number; 
       setError(errorMessage(cause))
     }
   }, [ref, source])
+
+  const refresh = useCallback(async (): Promise<void> => {
+    if (!source) return
+    setRefreshing(true)
+    try {
+      await load()
+    } finally {
+      setRefreshing(false)
+    }
+  }, [load, source])
 
   useEffect(() => {
     void load()
@@ -82,6 +94,23 @@ export function IssueView({ number, issueKey: key, tracker }: { number: number; 
       actions={
         issue && (
           <>
+            <IconButton
+              icon={RefreshCw}
+              label={`Refresh ${source?.one ?? 'issue'}`}
+              busy={refreshing}
+              disabled={busy}
+              onClick={() => void refresh()}
+              data-testid="issue-refresh"
+            />
+            <Button
+              size="sm"
+              icon={Bot}
+              disabled={!source}
+              onClick={() => source && void triageIssueWithAgent(store, { issue, details: issue, provider: source.kind })}
+              data-testid="issue-triage-agent"
+            >
+              Triage with agent
+            </Button>
             <Button size="sm" icon={GitBranch} onClick={() => void createBranchForIssue(store, issue)} data-testid="issue-branch">
               Create a branch for this issue
             </Button>

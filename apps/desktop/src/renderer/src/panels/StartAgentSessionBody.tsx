@@ -75,6 +75,9 @@ export interface StartAgentSessionBodyProps {
   branches: readonly string[]
   checkedOutBranches: ReadonlySet<string>
   fallbackBranch: string
+  issueContext?: { ref: string; title: string; provider: string }
+  contextNotice?: string
+  promptPlaceholder?: string
 }
 
 /**
@@ -87,6 +90,9 @@ export function StartAgentSessionBody({
   branches,
   checkedOutBranches,
   fallbackBranch,
+  issueContext,
+  contextNotice,
+  promptPlaceholder,
 }: StartAgentSessionBodyProps) {
   const [prompt, setPrompt] = useState(draftRef.current.prompt)
   const [attachments, setAttachments] = useState<PendingSessionAttachment[]>(draftRef.current.attachments)
@@ -195,7 +201,7 @@ export function StartAgentSessionBody({
 
   useLayoutEffect(() => {
     if (promptRef.current) syncDialogTextAreaHeight(promptRef.current)
-  }, [prompt, attachments, branch, newWorktree, newBranch, newBranchError, hasBranches, form.values.agent, form.values.terminal])
+  }, [prompt, attachments, branch, newWorktree, newBranch, newBranchError, hasBranches, issueContext, contextNotice, form.values.agent, form.values.terminal])
 
   useEffect(() => {
     const textarea = promptRef.current
@@ -233,6 +239,20 @@ export function StartAgentSessionBody({
 
   return (
     <div className="og-session-dialog">
+      {issueContext && (
+        <div className="og-session-issue" data-testid="session-issue-context">
+          <span className="og-badge og-badge--accent">{issueContext.provider}</span>
+          <span className="og-session-issue__ref">{issueContext.ref}</span>
+          <span className="og-session-issue__title og-truncate" title={issueContext.title}>
+            {issueContext.title}
+          </span>
+        </div>
+      )}
+      {contextNotice && (
+        <div className="og-session-notice" data-testid="session-auth-hint">
+          {contextNotice}
+        </div>
+      )}
       <div className="og-field">
         <label className="og-field__label" htmlFor={promptId}>
           Prompt
@@ -314,7 +334,7 @@ export function StartAgentSessionBody({
             data-testid="session-prompt"
             autoFocus
             rows={4}
-            placeholder="Describe what the agent should do (optional — paste or drop files/images)"
+            placeholder={promptPlaceholder ?? 'Describe what the agent should do (optional — paste or drop files/images)'}
             value={prompt}
             onChange={(event) => updatePrompt(event.target.value)}
             onPaste={handlePaste}

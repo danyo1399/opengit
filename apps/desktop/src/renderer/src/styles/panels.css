@@ -1912,6 +1912,40 @@ body.og-resizing-row * {
   gap: 12px;
 }
 
+.og-session-issue {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius);
+  background: var(--bg-input);
+  font-size: var(--font-size-sm);
+}
+
+.og-session-issue__ref {
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  flex: none;
+}
+
+.og-session-issue__title {
+  color: var(--text-strong);
+  font-weight: 500;
+  min-width: 0;
+  flex: 1;
+}
+
+.og-session-notice {
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--border-soft));
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+  color: var(--text-muted);
+  font-size: var(--font-size-xs);
+  line-height: 1.45;
+}
+
 .og-session-composer {
   display: flex;
   flex-direction: column;

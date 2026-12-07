@@ -3,8 +3,9 @@ import { useEffect, useState } from 'react'
 import { Plus, Search } from 'lucide-react'
 import type { Issue } from '@shared/types'
 import { errorMessage } from '@renderer/api/client'
+import { triageIssueWithAgent } from '@renderer/state/actions/agents'
 import { createBranchForIssue, createIssueDialog, openOnGitHub } from '@renderer/state/actions/github'
-import { hasIssues, listWords, useForge, type ForgeApi } from '@renderer/state/forge'
+import { forgeKind, hasIssues, listWords, useForge, type ForgeApi } from '@renderer/state/forge'
 import { useRepo, useRepoStore } from '@renderer/state/repoStore'
 import { openContextMenu, type MenuItem } from '@renderer/state/uiStore'
 import { IconButton } from '@renderer/ui/Button'
@@ -62,11 +63,17 @@ export function IssuesSection({ refreshKey = 0 }: { refreshKey?: number } = {}) 
   }, [path, headSha, paused, mine, refreshKey, forge])
 
   const show = (issue: Issue): void => store.getState().openView({ kind: 'issue', number: issue.number })
-  const menu = (issue: Issue): MenuItem[] => [
-    { label: 'Create a branch for this issue', onSelect: () => void createBranchForIssue(store, issue) },
-    { label: 'Open in browser', onSelect: () => openOnGitHub(issue.url) },
-    { label: 'Copy link', onSelect: () => void navigator.clipboard.writeText(issue.url) },
-  ]
+  const menu = (issue: Issue, slug: string): MenuItem[] => {
+    const provider = forgeKind(forge)
+    return [
+      ...(provider && provider !== 'bitbucket'
+        ? [{ label: 'Triage with agent…', onSelect: () => void triageIssueWithAgent(store, { issue, provider, repoSlug: slug || undefined }) }]
+        : []),
+      { label: 'Create a branch for this issue', onSelect: () => void createBranchForIssue(store, issue) },
+      { label: 'Open in browser', onSelect: () => openOnGitHub(issue.url) },
+      { label: 'Copy link', onSelect: () => void navigator.clipboard.writeText(issue.url) },
+    ]
+  }
 
   return (
     <div data-testid="issues-section">
@@ -123,7 +130,7 @@ export function IssuesSection({ refreshKey = 0 }: { refreshKey?: number } = {}) 
             }}
             onContextMenu={(event) => {
               event.preventDefault()
-              openContextMenu(event, menu(issue))
+              openContextMenu(event, menu(issue, load.slug))
             }}
           >
             <span className="og-pr__number">#{issue.number}</span>

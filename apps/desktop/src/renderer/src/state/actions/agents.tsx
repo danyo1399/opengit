@@ -28,10 +28,23 @@ import {
   customTerminalLabel,
   resolveAgentTerminal,
 } from '@shared/terminals'
+import { azureOrgName, sameAzureOrganization } from '@shared/azure'
+import { hostOf } from '@shared/github'
+import {
+  buildIssueTriagePrompt,
+  issueRefLabel,
+  preferencesAuthHint,
+  providerDisplayName,
+  triageBranchForIssue,
+  triageSessionName,
+  uniqueBranchName,
+  type IssueProviderKind,
+} from '@shared/issueTriage'
 import type { AgentSessionMeta, StagedSessionFiles } from '@shared/api'
-import type { AgentInfo, SavedAgentSession } from '@shared/types'
+import type { AgentInfo, Issue, IssueDetails, SavedAgentSession } from '@shared/types'
 import { api, errorMessage } from '@renderer/api/client'
 import { StartAgentSessionBody, type SessionDialogDraft } from '@renderer/panels/StartAgentSessionBody'
+import { forgeInfoOf } from '@renderer/state/forge'
 import { syncSavedAgentSessions, useApp } from '@renderer/state/appStore'
 import type { RepoState } from '@renderer/state/repoStore'
 import { toast } from '@renderer/state/uiStore'
@@ -433,8 +446,21 @@ function fallbackMetaClient(promptText: string, attachmentNames: readonly string
   return { sessionName, branchName }
 }
 
+export interface StartAgentSessionOptions {
+  agent?: string
+  title?: string
+  submitLabel?: string
+  initialPrompt?: string
+  initialSessionName?: string
+  initialBranch?: string
+  initialNewWorktree?: boolean
+  initialNewBranch?: string
+  issueContext?: { ref: string; title: string; provider: string }
+  contextNotice?: string
+}
+
 /** Ask for an optional prompt/attachments, branch, worktree choice, agent, and terminal; then start it. */
-export async function startAgentSession(store: StoreApi<RepoState>, options: { agent?: string } = {}): Promise<void> {
+export async function startAgentSession(store: StoreApi<RepoState>, options: StartAgentSessionOptions = {}): Promise<void> {
   const state = store.getState()
   const repoPath = state.path
   const [agents, terminals] = await Promise.all([
@@ -465,14 +491,18 @@ export async function startAgentSession(store: StoreApi<RepoState>, options: { a
   const checkedOutBranches = new Set(
     state.worktrees.filter((wt) => !wt.isBare && wt.branch).map((wt) => wt.branch!),
   )
-  const fallbackBranch = nextBranchName(takenWorkspaceNames(state))
+  const taken = takenWorkspaceNames(state)
+  const fallbackBranch = nextBranchName(taken)
+  const initialBranch = options.initialBranch && localNames.includes(options.initialBranch) ? options.initialBranch : base
+  const initialNewWorktree = local.length > 0 ? (options.initialNewWorktree ?? true) : false
+  const initialNewBranch = options.initialNewBranch?.trim() ? uniqueBranchName(options.initialNewBranch.trim(), taken) : ''
   const draftRef: { current: SessionDialogDraft } = {
     current: {
-      prompt: '',
+      prompt: options.initialPrompt ?? '',
       attachments: [],
-      branch: base,
-      newWorktree: local.length > 0,
-      newBranch: '',
+      branch: initialBranch,
+      newWorktree: initialNewWorktree,
+      newBranch: initialNewBranch,
     },
   }
 
@@ -487,7 +517,7 @@ export async function startAgentSession(store: StoreApi<RepoState>, options: { a
     terminal: string
     meta: AgentSessionMeta
   }>({
-    title: 'Start an Agent Session',
+    title: options.title ?? 'Start an Agent Session',
     width: 'md',
     body: (form) => (
       <StartAgentSessionBody
@@ -496,6 +526,8 @@ export async function startAgentSession(store: StoreApi<RepoState>, options: { a
         branches={localNames}
         checkedOutBranches={checkedOutBranches}
         fallbackBranch={fallbackBranch}
+        issueContext={options.issueContext}
+        contextNotice={options.contextNotice}
       />
     ),
     fields: [
@@ -543,7 +575,7 @@ export async function startAgentSession(store: StoreApi<RepoState>, options: { a
         Configure setup commands
       </button>
     ),
-    submitLabel: 'Start an Agent Session',
+    submitLabel: options.submitLabel ?? 'Start an Agent Session',
     validate: (values) => {
       if (values.agent === CUSTOM_AGENT && !String(values.command).trim()) {
         return 'Enter the command that starts the agent.'
@@ -572,17 +604,21 @@ export async function startAgentSession(store: StoreApi<RepoState>, options: { a
       const attachmentNames = attachments.map((item) => item.name)
       const customBranch = newWorktree ? newBranch.trim() : ''
       const needGeneratedBranch = newWorktree && !customBranch
+      const presetSessionName = options.initialSessionName?.trim()
       let meta: AgentSessionMeta =
-        trimmedPrompt || attachmentNames.length > 0
-          ? await api.ai
-              .agentSessionMeta({
-                prompt: trimmedPrompt,
-                attachmentNames,
-                existingBranches: localNames,
-                needBranch: needGeneratedBranch,
-              })
-              .catch(() => fallbackMetaClient(trimmedPrompt, attachmentNames, localNames, needGeneratedBranch))
-          : { sessionName: '', ...(needGeneratedBranch ? { branchName: fallbackBranch } : {}) }
+        presetSessionName && !needGeneratedBranch
+          ? { sessionName: presetSessionName }
+          : trimmedPrompt || attachmentNames.length > 0
+            ? await api.ai
+                .agentSessionMeta({
+                  prompt: trimmedPrompt,
+                  attachmentNames,
+                  existingBranches: localNames,
+                  needBranch: needGeneratedBranch,
+                })
+                .catch(() => fallbackMetaClient(trimmedPrompt, attachmentNames, localNames, needGeneratedBranch))
+            : { sessionName: '', ...(needGeneratedBranch ? { branchName: fallbackBranch } : {}) }
+      if (presetSessionName && !meta.sessionName) meta = { ...meta, sessionName: presetSessionName }
       if (customBranch) meta = { ...meta, branchName: customBranch }
       return { promptText: trimmedPrompt, attachments, branch, newWorktree, customBranch, agent, command, terminal, meta }
     },
@@ -667,4 +703,68 @@ export async function startAgentSession(store: StoreApi<RepoState>, options: { a
     targetCwd,
     submitted.terminal,
   )
+}
+
+export interface TriageIssueOptions {
+  issue: Issue
+  provider: IssueProviderKind
+  repoSlug?: string
+  details?: IssueDetails
+}
+
+/** Check whether `provider` currently relies on a Preferences token (not exposed to terminal PTYs). */
+async function usesPreferencesAuth(provider: IssueProviderKind, repoSlug?: string, issueUrl?: string): Promise<boolean> {
+  if (provider === 'jira') {
+    const account = await api.jira.account().catch(() => null)
+    return Boolean(account && !account.refused)
+  }
+  if (provider === 'github') {
+    const accounts = await api.github.accounts().catch(() => null)
+    if (!accounts) return false
+    const host = (repoSlug ? hostOf(repoSlug) : 'github.com').toLowerCase()
+    return accounts.accounts.some((account) => !account.refused && account.host.toLowerCase() === host)
+  }
+  if (provider === 'azure') {
+    const accounts = await api.azure.accounts().catch(() => null)
+    if (!accounts) return false
+    const org = (repoSlug ? azureOrgName(repoSlug) : null) ?? (issueUrl ? azureOrgName(issueUrl) : null)
+    return accounts.accounts.some(
+      (account) => !account.refused && (!org || sameAzureOrganization(account.organization, org)),
+    )
+  }
+  return false
+}
+
+/** Open the agent session dialog pre-filled to triage and refine `options.issue`. */
+export async function triageIssueWithAgent(store: StoreApi<RepoState>, options: TriageIssueOptions): Promise<void> {
+  let repoSlug = options.repoSlug?.trim() || undefined
+  if (!repoSlug && (options.provider === 'github' || options.provider === 'gitlab' || options.provider === 'azure')) {
+    const info = await forgeInfoOf(store.getState().path).catch(() => null)
+    repoSlug = info?.slug || undefined
+  }
+  const hasPrefsToken = await usesPreferencesAuth(options.provider, repoSlug, options.issue.url)
+  const ref = issueRefLabel(options.issue)
+  const initialPrompt = buildIssueTriagePrompt({
+    issue: options.issue,
+    details: options.details,
+    provider: options.provider,
+    repoSlug,
+  })
+  const initialNewBranch = triageBranchForIssue(options.issue)
+  const initialSessionName = triageSessionName(options.issue)
+  const contextNotice = preferencesAuthHint(options.provider, hasPrefsToken)
+
+  await startAgentSession(store, {
+    title: `Triage ${ref}`,
+    submitLabel: 'Start Triage Session',
+    initialPrompt,
+    initialSessionName,
+    initialNewBranch,
+    issueContext: {
+      ref,
+      title: options.issue.title,
+      provider: providerDisplayName(options.provider),
+    },
+    contextNotice,
+  })
 }

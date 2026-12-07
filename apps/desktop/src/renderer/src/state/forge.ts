@@ -9,6 +9,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { api } from '@renderer/api/client'
 import type { CreatePullRequestInput, ForgeConnection, Issue, IssueDetails, PullRequest } from '@shared/types'
 import { githubPage, issueQuery, pullRequestQuery } from '@shared/github'
+import type { IssueProviderKind } from '@shared/issueTriage'
 import { gitlabPage, mergeRequestQuery } from '@shared/gitlab'
 import { pullRequestQuery as azurePullRequestQuery } from '@shared/azure'
 
@@ -266,6 +267,8 @@ export function hasIssues(forge: Proposals | null | undefined): forge is ForgeAp
  * is its number or, where the service names it so, its key.
  */
 export interface IssueSource {
+  /** Which provider backs this issue source. */
+  kind: IssueProviderKind
   /** Where the rest are. */
   on: string
   /** What one of its issues is called, as the view's messages name it. */
@@ -280,7 +283,9 @@ export interface IssueSource {
 
 /** A service of the repository's, as its issues are asked of. */
 export function issueSource(forge: ForgeApi, path: string): IssueSource {
+  const kind = (forgeKind(forge) ?? 'github') as 'github' | 'gitlab' | 'azure'
   const source: IssueSource = {
+    kind,
     on: forge.words.on,
     one: forge.words.issueOne ?? 'issue',
     viewIssue: (ref) => forge.viewIssue(path, Number(ref)),
@@ -292,6 +297,7 @@ export function issueSource(forge: ForgeApi, path: string): IssueSource {
 
 /** Jira, through a stored PAT/API token or Atlassian's command-line tool. */
 const JIRA: IssueSource = {
+  kind: 'jira',
   on: 'Jira',
   one: 'work item',
   viewIssue: (ref) => api.jira.viewWorkItem(ref),
@@ -301,6 +307,7 @@ const JIRA: IssueSource = {
 
 /** Trello, as its API answers for it. */
 const TRELLO: IssueSource = {
+  kind: 'trello',
   on: 'Trello',
   one: 'card',
   viewIssue: (ref) => api.trello.viewCard(ref),

@@ -4,10 +4,11 @@
  */
 import type { Branch } from '@opengit/core'
 import { branchForIssue, hostOf } from '@shared/github'
+import type { IssueProviderKind } from '@shared/issueTriage'
 import type { Issue, RecentRepo } from '@shared/types'
 import type { ForgeKind } from '@renderer/state/forge'
 
-export type IssueProviderKind = 'github' | 'gitlab' | 'azure' | 'jira' | 'trello'
+export type { IssueProviderKind }
 export type IssueScope = 'mine' | 'created' | 'all' | 'closed'
 export type IssueSortField = 'updatedAt' | 'state' | 'title' | 'author' | 'repo'
 export type SortDirection = 'asc' | 'desc'

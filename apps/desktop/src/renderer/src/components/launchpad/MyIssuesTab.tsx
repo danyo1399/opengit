@@ -16,6 +16,7 @@ import {
 } from 'lucide-react'
 import type { RecentRepo } from '@shared/types'
 import { checkout } from '@renderer/state/actions/branch'
+import { triageIssueWithAgent } from '@renderer/state/actions/agents'
 import { createBranchForIssue, openOnGitHub } from '@renderer/state/actions/github'
 import { copyText } from '@renderer/state/actions/repository'
 import { useApp } from '@renderer/state/appStore'
@@ -25,6 +26,7 @@ import { EmptyState, Spinner } from '@renderer/ui/Misc'
 import { cx } from '@renderer/util/cx'
 import { fullDateTime, hueFor, initials } from '@renderer/util/format'
 import {
+  extractIssueRepo,
   filterAndSortIssues,
   issueAge,
   type IssueProviderInfo,
@@ -180,6 +182,13 @@ export function MyIssuesTab({
     if (store) await createBranchForIssue(store, item.issue)
   }
 
+  const triageInRepo = async (item: LaunchpadIssueItem, repoPath: string) => {
+    const store = await openRepoStore(repoPath)
+    if (!store) return
+    const repoSlug = item.provider.tracker ? undefined : extractIssueRepo(item.issue, item.provider.kind).slug || undefined
+    await triageIssueWithAgent(store, { issue: item.issue, provider: item.provider.kind, repoSlug })
+  }
+
   const checkoutMatchedBranch = async (item: LaunchpadIssueItem) => {
     if (!item.localRepo || !item.matchedBranch) return
     const store = await openRepoStore(item.localRepo.path)
@@ -227,6 +236,24 @@ export function MyIssuesTab({
             },
           }
 
+    const triageItem: MenuItem =
+      !item.localRepo && recentRepos.length > 1
+        ? {
+            label: 'Triage with agent…',
+            submenu: recentRepos.map((repo) => ({
+              label: repo.name,
+              onSelect: () => void triageInRepo(item, repo.path),
+            })),
+          }
+        : {
+            label: 'Triage with agent…',
+            disabled: !canBranch,
+            onSelect: () => {
+              const target = item.localRepo?.path ?? recentRepos[0]?.path
+              if (target) void triageInRepo(item, target)
+            },
+          }
+
     const menu: MenuItem[] = [
       {
         label: 'View in OpenGit',
@@ -243,6 +270,7 @@ export function MyIssuesTab({
     }
 
     menu.push(
+      triageItem,
       createBranchItem,
       { type: 'separator' },
       {
