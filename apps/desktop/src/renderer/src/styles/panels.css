@@ -728,10 +728,14 @@
   display: flex;
   flex: none;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   height: 38px;
   padding: 0 8px;
   border-bottom: 1px solid var(--border);
+}
+
+.og-wip__explain {
+  flex: none;
 }
 
 .og-wip__discard {
@@ -748,6 +752,7 @@
   display: flex;
   flex: 1;
   min-width: 0;
+  overflow: hidden;
   align-items: center;
   justify-content: center;
   gap: 6px;

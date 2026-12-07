@@ -6,7 +6,7 @@ import type { DiffChatSelection } from '@renderer/components/diff/diffActions'
 import type { MergeChatSelection } from '@renderer/components/merge/mergeChatContext'
 import { useApp } from '@renderer/state/appStore'
 import type { DiffTarget, RepoState } from '@renderer/state/repoStore'
-import { baseName } from '@renderer/util/format'
+import { baseName, shortSha } from '@renderer/util/format'
 import { samePath } from '@renderer/util/paths'
 
 /** Attach one or more commits to the agent chat and open the chat panel. */
@@ -102,6 +102,67 @@ export function handoffConflictsToAgent(store: StoreApi<RepoState>, paths?: read
     'Inspect the surrounding callers and types, combine both sides cleanly without leaving any conflict markers, stage the resolved files, and run relevant typechecks/tests to verify.',
   ].join('\n')
   state.prefillChatDraft(prompt)
+}
+
+/** Choose a sensible base branch to compare `branch` against, when one exists. */
+function defaultBaseFor(state: RepoState, branch: Branch): string | undefined {
+  const names = new Set(state.branches.map((item) => item.name))
+  for (const candidate of ['main', 'master', 'develop']) {
+    if (candidate !== branch.name && names.has(candidate)) return candidate
+  }
+  const current = state.branches.find((item) => item.isLocal && item.isCurrent)?.name
+  if (current && current !== branch.name) return current
+  return undefined
+}
+
+/** Open a new Agent chat session and auto-send an explanation request for `sha`. */
+export function explainCommit(store: StoreApi<RepoState>, sha: Sha, summary?: string): void {
+  const state = store.getState()
+  const resolvedSummary = summary ?? (state.graphResults ?? state.commits).find((commit) => commit.sha === sha)?.summary
+  const commitContext: AgentGitContext = {
+    kind: 'commit',
+    sha,
+    ...(resolvedSummary ? { summary: resolvedSummary } : {}),
+  }
+  const ref = resolvedSummary ? `commit \`${shortSha(sha)}\` ("${resolvedSummary}")` : `commit \`${shortSha(sha)}\``
+  const text = `Explain ${ref}. Summarize what changed, why it was made, and highlight any notable details or risks.`
+  state.startAgentChat({ text, context: [commitContext], autoSend: true })
+}
+
+/** Open a new Agent chat session and auto-send an explanation request for `branch`. */
+export function explainBranchChanges(store: StoreApi<RepoState>, branch: Branch): void {
+  const state = store.getState()
+  const base = defaultBaseFor(state, branch)
+  const branchContext: AgentGitContext = {
+    kind: 'branch',
+    name: branch.name,
+    ...(branch.sha ? { sha: branch.sha } : {}),
+    ...(branch.isRemote ? { isRemote: true } : {}),
+  }
+  const text = base
+    ? `Explain the changes on branch \`${branch.name}\` compared to \`${base}\`. Summarize the purpose of the branch, key commits, and notable changes.`
+    : `Explain the recent changes on branch \`${branch.name}\`. Summarize the purpose of the branch, key commits, and notable changes.`
+  state.startAgentChat({ text, context: [branchContext], autoSend: true })
+}
+
+/** Open a new Agent chat session and auto-send an explanation request for pending working tree changes. */
+export function explainPendingChanges(store: StoreApi<RepoState>): void {
+  const state = store.getState()
+  const currentWorktree = state.worktrees.find((wt) => !wt.isBare && samePath(wt.path, state.path))
+  const head = state.status?.head
+  const branch = currentWorktree?.branch ?? (head && (head.type === 'branch' || head.type === 'unborn') ? head.name : undefined)
+  const sha = currentWorktree?.sha ?? (head && (head.type === 'branch' || head.type === 'detached') ? head.sha : undefined)
+  const worktreeContext: AgentGitContext = {
+    kind: 'worktree',
+    path: state.path,
+    name: currentWorktree?.name ?? state.info?.name ?? baseName(state.path),
+    ...(branch ? { branch } : {}),
+    ...(sha ? { sha } : {}),
+    ...(currentWorktree ? { isMain: currentWorktree.isMain } : state.info ? { isMain: !state.info.isLinkedWorktree } : {}),
+  }
+  const scope = branch ? `on \`${branch}\`` : 'in this checkout'
+  const text = `Explain the pending uncommitted changes ${scope}. Summarize what changed across staged and unstaged files (including any untracked files), the likely intent, and any notable details or potential issues.`
+  state.startAgentChat({ text, context: [worktreeContext], autoSend: true })
 }
 
 function resolveRepoMetadata(state: RepoState): {

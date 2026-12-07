@@ -44,6 +44,13 @@ import {
 } from '@renderer/state/refVisibility'
 import { pathKey } from '@renderer/util/paths'
 
+export interface AgentChatLaunchRequest {
+  text: string
+  context: AgentGitContext[]
+  autoSend: boolean
+  nonce: number
+}
+
 /** What the centre of the repository view is showing: the graph, or one view over it. */
 export type CenterView =
   | { kind: 'graph' }
@@ -199,6 +206,8 @@ export interface RepoState {
   chatFocusRequests: number
   /** Pre-filled draft text requested by another view (e.g. "Resolve with Agent"). */
   chatDraftPrefill: { text: string; nonce: number } | null
+  /** One-shot request to open a brand-new Agent chat session with pre-populated prompt and context. */
+  chatLaunchRequest: AgentChatLaunchRequest | null
   /** The commit the right panel shows, or null for the working tree's changes and the commit box. */
   inspected: Sha | null
   leftFilter: string
@@ -247,6 +256,10 @@ export interface RepoState {
   setSentChatContextKeys: (keys: readonly string[]) => void
   /** Populate the agent chat composer draft and open/focus the chat panel. */
   prefillChatDraft: (text: string) => void
+  /** Open a new agent chat session with pre-populated prompt and optional context, optionally auto-sending. */
+  startAgentChat: (options: { text: string; context?: readonly AgentGitContext[]; autoSend?: boolean }) => void
+  /** Clear a consumed agent chat launch request (optionally matching its nonce). */
+  clearChatLaunchRequest: (nonce?: number) => void
   /** Go to a commit: the graph, with the commit selected and shown in the right panel. */
   showCommit: (sha: Sha) => void
   /** Set a file's unsaved edits, or clear them with null. */
@@ -382,6 +395,7 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
     sentChatContextKeys: [],
     chatFocusRequests: 0,
     chatDraftPrefill: null,
+    chatLaunchRequest: null,
     inspected: null,
     leftFilter: '',
     commitMessage: '',
@@ -688,6 +702,46 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
         chatDraftPrefill: { text, nonce: Date.now() + Math.random() },
         chatFocusRequests: state.chatFocusRequests + 1,
       })),
+
+    startAgentChat: ({ text, context = [], autoSend = false }) =>
+      set((state) => {
+        const seen = new Set<string>()
+        const nextContext: AgentGitContext[] = []
+        for (const item of context) {
+          const key = gitContextKey(item)
+          if (seen.has(key)) continue
+          seen.add(key)
+          nextContext.push(item)
+        }
+        const nextMap = state.activeChatSessionId
+          ? {
+              ...state.chatContextBySession,
+              [state.activeChatSessionId]: { items: state.chatContext, sentKeys: state.sentChatContextKeys },
+            }
+          : { ...state.chatContextBySession }
+        nextMap.__draft__ = { items: nextContext, sentKeys: [] }
+        return {
+          chatOpen: true,
+          activeChatSessionId: null,
+          chatContextBySession: nextMap,
+          chatContext: nextContext,
+          sentChatContextKeys: [],
+          chatLaunchRequest: {
+            text,
+            context: nextContext,
+            autoSend: Boolean(autoSend),
+            nonce: Date.now() + Math.random(),
+          },
+          chatFocusRequests: state.chatFocusRequests + 1,
+        }
+      }),
+
+    clearChatLaunchRequest: (nonce) =>
+      set((state) => {
+        if (!state.chatLaunchRequest) return state
+        if (nonce !== undefined && state.chatLaunchRequest.nonce !== nonce) return state
+        return { chatLaunchRequest: null }
+      }),
 
     showCommit: (sha) => {
       const state = get()

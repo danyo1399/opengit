@@ -27,7 +27,11 @@ describe('AI assistance', () => {
       })
       // A stand-in for the endpoint: it answers as a model would to the two things asked of it here.
       const endpoint = await standInAi(
-        (prompt) => (prompt.includes('Explain this commit') ? 'This commit adds `answer.txt`, which holds the answer to everything.' : 'feat: add the answer file'),
+        (prompt) => {
+          if (prompt.includes('Generate sessionName')) return JSON.stringify({ sessionName: 'Explain commit' })
+          if (prompt.includes('Explain commit')) return 'This commit adds `answer.txt`, which holds the answer to everything.'
+          return 'feat: add the answer file'
+        },
         form,
       )
       try {
@@ -52,14 +56,19 @@ describe('AI assistance', () => {
         expect(endpoint.asked[0].prompt).toContain('answer.txt')
         expect(endpoint.asked[0].system.length).toBeGreaterThan(10)
 
-        // Committed with it, and then explained.
+        // Committed with it, and then explained in a new Agent chat.
         await page.getByTestId('commit-button').click()
         await waitFor(() => fixture.git(['log', '--format=%s', '-1']).trim(), (subject) => subject === 'feat: add the answer file', 'the commit to be made')
         await page.getByTestId('graph-row').first().click()
         await page.getByTestId('explain-commit').click()
-        const explanation = page.getByTestId('commit-explanation')
-        await explanation.getByText('This commit adds `answer.txt`, which holds the answer to everything.').waitFor()
-        expect(endpoint.asked[1].prompt).toContain('Explain this commit')
+        await page.getByTestId('chat-panel').waitFor()
+        const userMessage = page.getByTestId('chat-user').last()
+        await userMessage.locator('[data-context-kind="commit"]').waitFor()
+        expect(await userMessage.textContent()).toContain('Explain commit')
+        await page.getByTestId('chat-assistant').last().getByText(/which holds the answer to everything\./).waitFor()
+        const explainRequest = endpoint.asked.find((item) => item.prompt.includes('Explain commit') && !item.prompt.includes('Generate sessionName'))
+        expect(explainRequest).toBeDefined()
+        expect(explainRequest!.prompt).toContain('<git-context kind="commit"')
         // Each request was in the form the endpoint has: nothing was asked of it in the other one's shape.
         expect(endpoint.violations()).toEqual([])
       } finally {

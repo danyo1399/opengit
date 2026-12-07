@@ -1719,4 +1719,76 @@ describe('agent chat', () => {
     expect(JSON.stringify(model.requests[1])).toContain('Steer me now')
     expect(JSON.stringify(model.requests[2])).toContain('Wait for later')
   })
+
+  test('explains pending changes and commits in new auto-sent agent chats', async () => {
+    const model = await standInAgentModel({
+      streamText: async (emit, request) => {
+        const lastUser = [...request.messages].reverse().find((m) => m.role === 'user')
+        const content = typeof lastUser?.content === 'string' ? lastUser.content : JSON.stringify(lastUser?.content ?? '')
+        if (content.includes('pending uncommitted changes')) {
+          emit('Pending changes update `notes.txt` with WIP notes.')
+        } else if (content.includes('Explain commit')) {
+          emit('This commit creates `README.md` for the repository.')
+        } else {
+          emit('Done.')
+        }
+      },
+    })
+    cleanups.push(model.close)
+
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('Initial commit', '2026-11-01T10:00:00Z')
+    })
+
+    app = await launchApp({ openPath: fixture.dir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await configureAi(page, model.url, 'stand-in', 'openai', 'stand-in-key')
+
+    // 1. When working directory is clean, Explain button on pending changes panel is disabled.
+    await page.keyboard.press('ControlOrMeta+k')
+    await page.getByTestId('commit-panel').waitFor()
+    const explainChangesBtn = page.getByTestId('explain-changes')
+    await explainChangesBtn.waitFor()
+    expect(await explainChangesBtn.isDisabled()).toBe(true)
+
+    // 2. Make an uncommitted change -> Explain button enables and opens a new auto-sent chat with worktree context.
+    await fixture.write('notes.txt', 'hello pending change\n')
+    await expect.poll(() => explainChangesBtn.isDisabled()).toBe(false)
+
+    await explainChangesBtn.click()
+    await page.getByTestId('chat-panel').waitFor()
+    await page.getByTestId('chat-user').locator('[data-context-kind="worktree"]').waitFor()
+    expect(await page.getByTestId('chat-user').first().textContent()).toContain('Explain the pending uncommitted changes')
+    await page.getByTestId('chat-assistant').getByText(/Pending changes update/).waitFor()
+    await page.getByTestId('chat-stop').waitFor({ state: 'detached' })
+
+    expect(model.requests.length).toBe(1)
+    const pendingReq = JSON.stringify(model.requests[0])
+    expect(pendingReq).toContain('<git-context kind=\\"worktree\\"')
+    expect(pendingReq).toContain('notes.txt')
+
+    // 3. While that chat is still open, clicking Explain on a commit starts a brand-new chat session.
+    await page.getByTestId('graph-row').first().click()
+    await page.getByTestId('commit-details').waitFor()
+    await page.getByTestId('explain-commit').click()
+
+    await page.getByTestId('chat-user').locator('[data-context-kind="commit"]').waitFor()
+    await page.getByTestId('chat-assistant').getByText(/This commit creates/).waitFor()
+    await page.getByTestId('chat-stop').waitFor({ state: 'detached' })
+
+    // The new session has only the commit explain turn, not the previous pending-changes turn.
+    expect(await page.getByTestId('chat-user').count()).toBe(1)
+    expect(await page.getByTestId('chat-user').textContent()).toContain('Explain commit')
+    expect(model.requests.length).toBe(2)
+
+    // 4. Closing and reopening chat does not re-send the explain prompt.
+    await page.getByTestId('chat-close').click()
+    await page.getByTestId('chat-panel').waitFor({ state: 'detached' })
+    await page.getByTestId('toolbar-chat').click()
+    await page.getByTestId('chat-panel').waitFor()
+    await page.getByTestId('chat-assistant').getByText(/This commit creates/).waitFor()
+    expect(model.requests.length).toBe(2)
+  })
 })

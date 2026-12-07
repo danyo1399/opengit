@@ -6,12 +6,11 @@ import type { Branch, Remote, Sha, Stash, Tag } from '@opengit/core'
 import type { StoreApi } from 'zustand'
 import { Cherry, GitBranch, GitPullRequest, MessageSquarePlus, Pin, PinOff, RotateCcw, Sparkles, Undo2 } from 'lucide-react'
 import type { RepoState } from '@renderer/state/repoStore'
-import { addBranchToChat, addCommitsToChat } from '@renderer/state/actions/chatContext'
+import { addBranchToChat, addCommitsToChat, explainBranchChanges } from '@renderer/state/actions/chatContext'
 import { addRemote, defaultRemote, editRemote, fetch, pullBranch, pullWorktreeBranch, removeRemote } from '@renderer/state/actions/remote'
 import { hideRef, showRef, soloRef, unsoloRef } from '@renderer/state/actions/refVisibility'
 import { pinRef, unpinRef } from '@renderer/state/actions/pinnedRefs'
 import { isPinned } from '@renderer/state/pinnedRefs'
-import { explainBranchChanges } from '@renderer/state/actions/explainBranch'
 import { covers, stashRef } from '@renderer/state/refVisibility'
 import { githubSlug } from '@shared/github'
 import { branchPage, commitPage } from '@shared/remotePages'
@@ -361,7 +360,7 @@ export async function localBranchMenu(store: StoreApi<RepoState>, branch: Branch
     ...commitActions(store, branch.sha, { includeRebase: !current, worktreeFromBranch: !worktree ? branch : undefined }),
     { type: 'separator' },
     { label: 'Add to chat', icon: <MessageSquarePlus />, onSelect: () => addBranchToChat(store, branch) },
-    { label: 'Explain branch changes…', icon: <Sparkles />, onSelect: () => void explainBranchChanges(store, branch) },
+    { label: 'Explain branch changes…', icon: <Sparkles />, onSelect: () => explainBranchChanges(store, branch) },
     ...pullRequest,
     { type: 'separator' },
     { label: 'Apply patch…', onSelect: () => void applyPatchFile(store) },
@@ -408,7 +407,7 @@ export async function remoteBranchMenu(store: StoreApi<RepoState>, branch: Branc
     ...commitActions(store, branch.sha, { includeRebase: !current, worktreeFromBranch: branch }),
     { type: 'separator' },
     { label: 'Add to chat', icon: <MessageSquarePlus />, onSelect: () => addBranchToChat(store, branch) },
-    { label: 'Explain branch changes…', icon: <Sparkles />, onSelect: () => void explainBranchChanges(store, branch) },
+    { label: 'Explain branch changes…', icon: <Sparkles />, onSelect: () => explainBranchChanges(store, branch) },
     { type: 'separator' },
     { label: 'Delete on remote…', danger: true, onSelect: () => void deleteBranch(store, branch.name) },
     { type: 'separator' },

@@ -5,6 +5,7 @@ import { api, errorMessage } from '@renderer/api/client'
 import { DiffFileList } from '@renderer/components/diff/DiffFileList'
 import { useApp } from '@renderer/state/appStore'
 import { checkout, createBranch, createTag } from '@renderer/state/actions'
+import { explainCommit } from '@renderer/state/actions/chatContext'
 import { openProposal } from '@renderer/state/actions/github'
 import { commitFileMenu, commitFolderMenu } from '@renderer/state/actions/fileMenus'
 import { openCommitMenu } from '@renderer/state/actions/menus'
@@ -77,7 +78,6 @@ export function CommitPanel({ sha }: { sha: string }) {
   const [viewAll, setViewAll] = useState(false)
   const [allFiles, setAllFiles] = useState<{ sha: string; paths: string[] } | null>(null)
   const [allFilesError, setAllFilesError] = useState('')
-  const [explanation, setExplanation] = useState<{ status: 'idle' | 'loading' | 'ready' | 'error'; text: string }>({ status: 'idle', text: '' })
   const [signature, setSignature] = useState<CommitSignature | null>(null)
 
   // Asked of git when the commit is looked at, as checking a signature runs the signing program.
@@ -147,15 +147,6 @@ export function CommitPanel({ sha }: { sha: string }) {
       cancelled = true
     }
   }, [repoPath, sha, viewAll, allFiles?.sha])
-
-  const explain = async () => {
-    setExplanation({ status: 'loading', text: '' })
-    try {
-      setExplanation({ status: 'ready', text: await api.ai.explainCommit(repoPath, sha) })
-    } catch (cause) {
-      setExplanation({ status: 'error', text: errorMessage(cause) })
-    }
-  }
 
   const commit = loaded ?? fetched
   const here = branches.filter((branch) => branch.sha === sha)
@@ -243,8 +234,8 @@ export function CommitPanel({ sha }: { sha: string }) {
           <Tag className="og-btn__icon" aria-hidden />
           Tag
         </Button>
-        <Button size="sm" icon={Sparkles} onClick={() => void explain()} disabled={explanation.status === 'loading'} data-testid="explain-commit">
-          {explanation.status === 'loading' ? 'Explaining…' : 'Explain'}
+        <Button size="sm" icon={Sparkles} data-tip="Explain this commit in a new Agent chat" onClick={() => explainCommit(store, sha, commit?.summary)} data-testid="explain-commit">
+          Explain
         </Button>
         {/* Revert, cherry-pick, rebase and the rest are in this menu. */}
         <Button size="sm" icon={Ellipsis} aria-label="More commit actions" onClick={more} data-testid="commit-more" />
@@ -290,18 +281,6 @@ export function CommitPanel({ sha }: { sha: string }) {
               </span>
             )}
           </div>
-        </section>
-      )}
-
-      {explanation.status !== 'idle' && (
-        <section className="og-explain og-commitpanel__explain" data-testid="commit-explanation">
-          {explanation.status === 'loading' ? (
-            <span className="og-muted">Explaining this commit…</span>
-          ) : explanation.status === 'error' ? (
-            <span className="og-danger">{explanation.text}</span>
-          ) : (
-            <span className="selectable og-explain__text">{explanation.text}</span>
-          )}
         </section>
       )}
 

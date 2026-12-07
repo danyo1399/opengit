@@ -445,40 +445,6 @@
   color: var(--text-muted);
 }
 
-/* AI explanation of a commit or branch */
-.og-explain {
-  flex: none;
-  max-height: 30%;
-  overflow-y: auto;
-  padding: 10px 16px;
-  border-bottom: 1px solid var(--border);
-  border-left: 3px solid var(--accent);
-  background: var(--bg-panel);
-  font-size: var(--font-size-sm);
-  line-height: 1.5;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-
-.og-explain--dialog {
-  max-height: 55vh;
-  border: 1px solid var(--border);
-  border-left: 3px solid var(--accent);
-  border-radius: var(--radius);
-}
-
-.og-explain__loading {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.og-explain__actions {
-  display: flex;
-  justify-content: flex-end;
-  margin-top: 10px;
-}
-
 /* File history */
 .og-history {
   display: flex;

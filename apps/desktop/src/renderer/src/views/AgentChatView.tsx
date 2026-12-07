@@ -376,6 +376,8 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
   const activeChatSessionId = useRepo((state) => state.activeChatSessionId)
   const chatFocusRequests = useRepo((state) => state.chatFocusRequests)
   const chatDraftPrefill = useRepo((state) => state.chatDraftPrefill)
+  const chatLaunchRequest = useRepo((state) => state.chatLaunchRequest)
+  const clearChatLaunchRequest = useRepo((state) => state.clearChatLaunchRequest)
   const setActiveChatSession = useRepo((state) => state.setActiveChatSession)
   const promoteDraftChatContext = useRepo((state) => state.promoteDraftChatContext)
   const dropChatSessionContext = useRepo((state) => state.dropChatSessionContext)
@@ -416,6 +418,9 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
   const activeSessionIdRef = useRef<string | null>(activeChatSessionId)
   const justCreatedIdRef = useRef<string | null>(null)
   const prevAiKeyRef = useRef(aiSettingsKey)
+  const prefilledLaunchNonceRef = useRef<number | null>(null)
+  const handledLaunchNonceRef = useRef<number | null>(null)
+  const launchTokenRef = useRef(0)
   // What is still attached when the view goes is let go of with it.
   const attachedNow = useRef(attached)
   attachedNow.current = attached
@@ -557,6 +562,64 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
     setDraft(chatDraftPrefill.text)
     requestAnimationFrame(() => input.current?.focus())
   }, [chatDraftPrefill])
+
+  useEffect(() => {
+    if (!chatLaunchRequest) return
+    if (prefilledLaunchNonceRef.current !== chatLaunchRequest.nonce) {
+      prefilledLaunchNonceRef.current = chatLaunchRequest.nonce
+      setError(null)
+      setAttached((before) => {
+        release(before)
+        return []
+      })
+      setDraft(chatLaunchRequest.text)
+    }
+    if (!listLoaded || handledLaunchNonceRef.current === chatLaunchRequest.nonce) return
+    handledLaunchNonceRef.current = chatLaunchRequest.nonce
+    clearChatLaunchRequest(chatLaunchRequest.nonce)
+
+    const launchModel = draftModel ?? defaultModel
+    if (!chatLaunchRequest.autoSend || !launchModel) {
+      requestAnimationFrame(() => input.current?.focus())
+      return
+    }
+
+    const token = ++launchTokenRef.current
+    const text = chatLaunchRequest.text.trim()
+    const sendingContext = chatLaunchRequest.context
+    const sendingKeys = sendingContext.map(gitContextKey)
+    if (!text && sendingContext.length === 0) return
+
+    activeSessionIdRef.current = null
+    justCreatedIdRef.current = null
+    setSession(null)
+    setTranscript(null)
+    setLoadingSession(false)
+    setError(null)
+    setDraft('')
+    if (sendingKeys.length > 0) markChatContextSent(sendingKeys)
+    scrollToBottom()
+
+    void (async () => {
+      try {
+        const created = await api.chat.create(repoPath, { provider: launchModel.provider, id: launchModel.id })
+        if (launchTokenRef.current !== token) return
+        justCreatedIdRef.current = created.id
+        activeSessionIdRef.current = created.id
+        adopt(created, false)
+        promoteDraftChatContext(created.id)
+        await api.chat.prompt(repoPath, text, sendingContext, created.id)
+      } catch (cause) {
+        if (launchTokenRef.current !== token) return
+        setDraft(text)
+        if (sendingKeys.length > 0) {
+          const rollback = new Set(sendingKeys)
+          setSentChatContextKeys(store.getState().sentChatContextKeys.filter((key) => !rollback.has(key)))
+        }
+        toast('error', 'The agent could not start', errorMessage(cause))
+      }
+    })()
+  }, [chatLaunchRequest, listLoaded, repoPath, draftModel, defaultModel])
 
   // Keep the newest part in view as it is written, unless the user scrolled up to read earlier messages.
   useLayoutEffect(() => {
@@ -894,6 +957,7 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
   }
 
   const startNewSession = () => {
+    launchTokenRef.current++
     setError(null)
     activeSessionIdRef.current = null
     setActiveChatSession(null)
@@ -907,6 +971,7 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
   }
 
   const selectSession = (sessionId: string) => {
+    launchTokenRef.current++
     setError(null)
     setActiveChatSession(sessionId)
   }

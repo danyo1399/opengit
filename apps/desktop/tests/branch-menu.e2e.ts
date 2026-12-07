@@ -290,7 +290,10 @@ describe('the menu of a branch label in the graph', () => {
     fixture.git(['update-ref', 'refs/remotes/github/main', baseSha])
 
     const endpoint = await standInAi(
-      (prompt) => (prompt.includes('Explain') ? 'This branch adds files a, b, and c on top of Base.' : 'ok'),
+      (prompt) => {
+        if (prompt.includes('Generate sessionName')) return JSON.stringify({ sessionName: 'Explain main' })
+        return prompt.includes('Explain') ? 'This branch adds files a, b, and c on top of Base.' : 'ok'
+      },
       'openai',
     )
     try {
@@ -364,12 +367,15 @@ describe('the menu of a branch label in the graph', () => {
       await expect.poll(() => tipRow.getAttribute('data-lane')).toBe('0')
       await expect.poll(() => remoteLabel.getAttribute('data-ref-pinned')).toBeNull()
 
-      // Explain branch changes opens a dialog with the AI explanation.
+      // Explain branch changes opens a new agent chat with branch context and auto-sends.
       await page.locator('[data-ref-kind="local"][data-ref-name="main"]').click({ button: 'right' })
       await page.getByRole('menuitem', { name: 'Explain branch changes…', exact: true }).click()
-      const explanation = page.getByTestId('branch-explanation')
-      await explanation.getByText('This branch adds files a, b, and c on top of Base.').waitFor()
-      await page.getByRole('dialog').getByRole('button', { name: 'Close', exact: true }).click()
+      await page.getByTestId('chat-panel').waitFor()
+      await page.getByTestId('chat-user').locator('[data-context-kind="branch"]').waitFor()
+      expect(await page.getByTestId('chat-user').last().textContent()).toContain('Explain')
+      await page.getByTestId('chat-assistant').last().getByText('This branch adds files a, b, and c on top of Base.').waitFor()
+      await page.getByTestId('chat-close').click()
+      await page.getByTestId('chat-panel').waitFor({ state: 'detached' })
 
       // Create worktree from github/main creates a linked worktree on a new branch at github/main.
       const wtPath = fixture.path('repo.worktrees/from-remote')

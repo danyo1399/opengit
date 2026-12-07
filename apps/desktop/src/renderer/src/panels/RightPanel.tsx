@@ -25,6 +25,7 @@ import { api, errorMessage } from '@renderer/api/client'
 import { useApp } from '@renderer/state/appStore'
 import { useBranchColors } from '@renderer/state/branchColors'
 import { commitStaged, discardAll, discardPaths, runOperation, stageAll, stagePaths, unstageAll, unstagePaths } from '@renderer/state/actions'
+import { explainPendingChanges } from '@renderer/state/actions/chatContext'
 import { stashChanges } from '@renderer/state/actions/stash'
 import { fileMenu, folderMenu } from '@renderer/state/actions/fileMenus'
 import { push } from '@renderer/state/actions/remote'
@@ -460,6 +461,17 @@ export function RightPanel() {
             </>
           )}
         </div>
+        <Button
+          size="sm"
+          icon={Sparkles}
+          className="og-wip__explain"
+          disabled={!hasPendingChanges}
+          data-tip={hasPendingChanges ? 'Explain pending changes in a new Agent chat' : 'No pending changes to explain'}
+          onClick={() => explainPendingChanges(store)}
+          data-testid="explain-changes"
+        >
+          Explain
+        </Button>
         <IconButton
           icon={X}
           label="Close changes"
