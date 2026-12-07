@@ -560,6 +560,59 @@ describe('AI settings normalization and migration', () => {
     expect(clearedUndefined.ai.chatDisabledModels).toBeUndefined()
     expect('chatDisabledModels' in clearedUndefined.ai).toBe(false)
   })
+
+  it('normalizes and merges ai.promptOverrides while dropping blank or unknown entries', () => {
+    const normalized = normalizeAiSettings({
+      providers: [],
+      defaultModel: null,
+      chatModel: null,
+      promptOverrides: {
+        global: '  Keep responses concise  ',
+        commitMessage: '   ',
+        explainChanges: 'Use bullet points\n',
+        agentChat: 'Prefer minimal diffs',
+        unknownFeature: 'should be dropped',
+        stashMessage: 42,
+      },
+    })
+    expect(normalized.promptOverrides).toEqual({
+      global: 'Keep responses concise',
+      explainChanges: 'Use bullet points',
+      agentChat: 'Prefer minimal diffs',
+    })
+
+    const emptyNormalized = normalizeAiSettings({
+      providers: [],
+      defaultModel: null,
+      chatModel: null,
+      promptOverrides: { global: '   ', commitMessage: '' },
+    })
+    expect(emptyNormalized.promptOverrides).toBeUndefined()
+
+    const withOverrides = mergeSettings(DEFAULT_SETTINGS, {
+      ai: { promptOverrides: { global: '  Technical tone  ', commitMessage: '50 character limit' } },
+    })
+    expect(withOverrides.ai.promptOverrides).toEqual({
+      global: 'Technical tone',
+      commitMessage: '50 character limit',
+    })
+
+    const unrelatedPatch = mergeSettings(withOverrides, {
+      ai: { chatModel: { provider: 'local', id: 'beta' } },
+    })
+    expect(unrelatedPatch.ai.promptOverrides).toEqual({
+      global: 'Technical tone',
+      commitMessage: '50 character limit',
+    })
+
+    const cleared = mergeSettings(unrelatedPatch, { ai: { promptOverrides: {} } })
+    expect(cleared.ai.promptOverrides).toBeUndefined()
+    expect('promptOverrides' in cleared.ai).toBe(false)
+
+    const clearedUndefined = mergeSettings(unrelatedPatch, { ai: { promptOverrides: undefined } })
+    expect(clearedUndefined.ai.promptOverrides).toBeUndefined()
+    expect('promptOverrides' in clearedUndefined.ai).toBe(false)
+  })
 })
 
 describe('multi-session helpers', () => {

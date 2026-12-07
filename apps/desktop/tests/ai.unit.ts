@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { parseConflicts } from '@opengit/core'
 import { createAiApi, fallbackSessionMeta, matchEndOf, parseAgentSessionMeta, parseConflictProposal, sanitizeBranchName, unfence } from '../src/main/ai'
 import { createPiBackend } from '../src/main/piBackend'
+import { applyAiPromptOverrides, formatAiCustomInstructions, hasPromptPreset, togglePromptPreset } from '../src/shared/aiPrompts'
 import { DEFAULT_SETTINGS } from '../src/shared/settings'
 import type { AiSettings } from '../src/shared/types'
 
@@ -1047,5 +1048,194 @@ describe('parseConflictProposal and analyzeConflict', () => {
     expect(description).toContain('## Summary')
     expect(prompts[0]).toContain('first-commit-marker')
     expect(prompts[0]).toContain('second-commit-marker')
+  })
+})
+
+describe('AI prompt overrides', () => {
+  it('formats global and feature instructions and toggles preset chips cleanly', () => {
+    expect(formatAiCustomInstructions(undefined, 'commitMessage')).toBe('')
+    expect(formatAiCustomInstructions({ global: '  ', commitMessage: '' }, 'commitMessage')).toBe('')
+
+    const globalOnly = formatAiCustomInstructions({ global: 'Respond in Spanish' }, 'commitMessage')
+    expect(globalOnly).toContain('Respond in Spanish')
+    expect(globalOnly).not.toContain('Feature-specific instructions')
+
+    const both = formatAiCustomInstructions(
+      { global: 'Respond in Spanish', commitMessage: '50 character limit' },
+      'commitMessage',
+    )
+    expect(both).toContain('Global instructions:\nRespond in Spanish')
+    expect(both).toContain('Feature-specific instructions')
+    expect(both).toContain('50 character limit')
+
+    const combined = applyAiPromptOverrides('Base system.', { commitMessage: 'No body descriptions' }, 'commitMessage')
+    expect(combined.startsWith('Base system.\n\n')).toBe(true)
+    expect(combined).toContain('No body descriptions')
+    expect(applyAiPromptOverrides('Base system.', undefined, 'commitMessage')).toBe('Base system.')
+
+    const placeholderInsert = togglePromptPreset('', 'Respond in <language>')
+    expect(placeholderInsert).toEqual({
+      value: 'Respond in <language>',
+      added: true,
+      selection: [11, 21],
+    })
+    expect(hasPromptPreset('respond in <language>\nKeep concise', 'Respond in <language>')).toBe(true)
+
+    const appended = togglePromptPreset('Keep responses concise', '50 character limit')
+    expect(appended).toEqual({
+      value: 'Keep responses concise\n50 character limit',
+      added: true,
+    })
+
+    const removed = togglePromptPreset('Keep responses concise\n50 character limit', 'keep responses concise')
+    expect(removed).toEqual({
+      value: '50 character limit',
+      added: false,
+    })
+  })
+
+  it('appends configured global and per-feature overrides to all user-facing AI tasks and chat sessions', async () => {
+    const repoDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-ai-overrides-'))
+    cleanups.push(() => fs.rm(repoDir, { recursive: true, force: true }))
+    const runGit = (args: string[]) =>
+      new Promise<void>((resolve, reject) => {
+        execFile(
+          'git',
+          args,
+          {
+            cwd: repoDir,
+            env: {
+              ...process.env,
+              GIT_AUTHOR_NAME: 'Test',
+              GIT_AUTHOR_EMAIL: 'test@example.com',
+              GIT_COMMITTER_NAME: 'Test',
+              GIT_COMMITTER_EMAIL: 'test@example.com',
+            },
+          },
+          (err) => (err ? reject(err) : resolve()),
+        )
+      })
+
+    await runGit(['init', '-q', '-b', 'main'])
+    await fs.writeFile(path.join(repoDir, 'file.txt'), 'base\n')
+    await runGit(['add', 'file.txt'])
+    await runGit(['commit', '-q', '-m', 'base'])
+    await runGit(['checkout', '-q', '-b', 'theirs'])
+    await fs.writeFile(path.join(repoDir, 'file.txt'), 'theirs\n')
+    await runGit(['commit', '-q', '-am', 'theirs change'])
+    await runGit(['checkout', '-q', 'main'])
+    await fs.writeFile(path.join(repoDir, 'file.txt'), 'ours\n')
+    await runGit(['commit', '-q', '-am', 'ours change'])
+
+    const systemPrompts: string[] = []
+    let nextContent = 'feat: commit summary'
+    const url = await startEndpoint((body) => {
+      const messages = Array.isArray(body.messages) ? (body.messages as Array<{ role?: string; content?: unknown }>) : []
+      const sysMsg = messages.find((m) => m.role === 'system')
+      const sysText =
+        typeof sysMsg?.content === 'string'
+          ? sysMsg.content
+          : Array.isArray(sysMsg?.content)
+            ? (sysMsg.content as Array<{ text?: string }>).map((p) => p.text ?? '').join('')
+            : ''
+      systemPrompts.push(sysText)
+      return {
+        body: sseChunks([
+          { choices: [{ index: 0, delta: { role: 'assistant', content: nextContent }, finish_reason: null }] },
+          { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] },
+        ]),
+      }
+    })
+
+    const ai: AiSettings = {
+      providers: [
+        {
+          id: 'local',
+          name: 'Local',
+          kind: 'custom',
+          enabled: true,
+          api: 'openai-completions',
+          baseUrl: url,
+          apiKey: '',
+          models: [{ id: 'stand-in', name: 'Stand-in', images: false }],
+        },
+      ],
+      defaultModel: { provider: 'local', id: 'stand-in' },
+      chatModel: null,
+      promptOverrides: {
+        global: 'GLOBAL_MARKER_RULE',
+        commitMessage: 'COMMIT_MARKER_RULE',
+        stashMessage: 'STASH_MARKER_RULE',
+        explainChanges: 'EXPLAIN_MARKER_RULE',
+        pullRequest: 'PR_MARKER_RULE',
+        conflictResolution: 'CONFLICT_MARKER_RULE',
+        agentChat: 'CHAT_MARKER_RULE',
+      },
+    }
+    const backend = await makeBackend(ai)
+    const api = createAiApi({
+      backend,
+      loadSettings: async () => ({ ...DEFAULT_SETTINGS, ai }),
+      saveSettings: async () => {},
+    })
+
+    // Working change for commitMessage and stashMessage
+    await fs.writeFile(path.join(repoDir, 'wip.txt'), 'wip content\n')
+    await api.commitMessage(repoDir)
+    nextContent = 'WIP: wip content'
+    await api.stashMessage(repoDir)
+    await fs.rm(path.join(repoDir, 'wip.txt'))
+
+    nextContent = 'Summary sentence.'
+    await api.explainCommit(repoDir, 'HEAD')
+    await api.explainBranch(repoDir, 'theirs', 'main')
+    nextContent = '## Summary\n- Change\n\n## Testing\n- Run tests'
+    await api.pullRequestDescription(repoDir, 'main', 'theirs')
+
+    // Conflict for resolveConflict & analyzeConflict
+    await runGit(['merge', 'theirs']).catch(() => {})
+    nextContent = 'ours\ntheirs\n'
+    await api.resolveConflict(repoDir, 'file.txt')
+    nextContent = JSON.stringify({
+      summary: 'Merged',
+      hunks: [{ index: 0, confidence: 'high', explanation: 'Kept both', resolution: 'ours\ntheirs' }],
+    })
+    await api.analyzeConflict(repoDir, 'file.txt')
+
+    // Connection test and session meta naming stay clean without user overrides
+    nextContent = 'OK'
+    await api.test()
+    nextContent = '{"sessionName":"Fix bug","branchName":"fix/bug"}'
+    await api.agentSessionMeta({ prompt: 'Fix the bug', needBranch: true })
+
+    // Chat session with appendSystemPrompt
+    const chatSession = await backend.createChatSession({
+      cwd: repoDir,
+      appendSystemPrompt: formatAiCustomInstructions(ai.promptOverrides, 'agentChat'),
+      beforeToolCall: async () => undefined,
+    })
+    cleanups.push(async () => chatSession.dispose())
+    nextContent = 'Hello from chat'
+    await chatSession.prompt('Hi')
+
+    expect(systemPrompts).toHaveLength(10)
+    expect(systemPrompts[0]).toContain('GLOBAL_MARKER_RULE')
+    expect(systemPrompts[0]).toContain('COMMIT_MARKER_RULE')
+    expect(systemPrompts[1]).toContain('GLOBAL_MARKER_RULE')
+    expect(systemPrompts[1]).toContain('STASH_MARKER_RULE')
+    expect(systemPrompts[2]).toContain('GLOBAL_MARKER_RULE')
+    expect(systemPrompts[2]).toContain('EXPLAIN_MARKER_RULE')
+    expect(systemPrompts[3]).toContain('GLOBAL_MARKER_RULE')
+    expect(systemPrompts[3]).toContain('EXPLAIN_MARKER_RULE')
+    expect(systemPrompts[4]).toContain('GLOBAL_MARKER_RULE')
+    expect(systemPrompts[4]).toContain('PR_MARKER_RULE')
+    expect(systemPrompts[5]).toContain('GLOBAL_MARKER_RULE')
+    expect(systemPrompts[5]).toContain('CONFLICT_MARKER_RULE')
+    expect(systemPrompts[6]).toContain('GLOBAL_MARKER_RULE')
+    expect(systemPrompts[6]).toContain('CONFLICT_MARKER_RULE')
+    expect(systemPrompts[7]).not.toContain('GLOBAL_MARKER_RULE')
+    expect(systemPrompts[8]).not.toContain('GLOBAL_MARKER_RULE')
+    expect(systemPrompts[9]).toContain('GLOBAL_MARKER_RULE')
+    expect(systemPrompts[9]).toContain('CHAT_MARKER_RULE')
   })
 })

@@ -10,8 +10,9 @@ import { useEffect, useMemo, useState } from 'react'
 import { ChevronRight, Plus, Trash2 } from 'lucide-react'
 import type { AgentModelInfo } from '@shared/agentChat'
 import { isChatModelDisabled, isProviderUsable, modelRefKey, parseModelRefKey, slugifyProviderId } from '@shared/settings'
-import type { AiApiProtocol, AiCatalogProvider, AiCustomModel, AiModelRef, AiProviderConfig } from '@shared/types'
+import type { AiApiProtocol, AiCatalogProvider, AiCustomModel, AiModelRef, AiPromptOverrideKey, AiPromptOverrides, AiProviderConfig } from '@shared/types'
 import { api, errorMessage } from '@renderer/api/client'
+import { AiPromptOverridesSection } from '@renderer/panels/AiPromptOverrides'
 import { useApp } from '@renderer/state/appStore'
 import { Button, IconButton } from '@renderer/ui/Button'
 import { Checkbox, Select, TextArea, TextField, Toggle } from '@renderer/ui/Field'
@@ -398,6 +399,15 @@ export function AiPreferences() {
 
   const saveAi = (patch: Partial<typeof ai>) => void update({ ai: patch })
 
+  const savePromptOverride = (key: AiPromptOverrideKey, value: string) => {
+    const latest = useApp.getState().settings.ai.promptOverrides ?? {}
+    const trimmed = value.trim()
+    const next: AiPromptOverrides = { ...latest }
+    if (trimmed) next[key] = trimmed
+    else delete next[key]
+    saveAi({ promptOverrides: Object.keys(next).length > 0 ? next : undefined })
+  }
+
   const toggleExpand = (id: string) => {
     setExpandedIds((before) => {
       const next = new Set(before)
@@ -747,6 +757,8 @@ export function AiPreferences() {
           </Button>
         </div>
       </section>
+
+      <AiPromptOverridesSection overrides={ai.promptOverrides} onSave={savePromptOverride} />
     </div>
   )
 }

@@ -11,6 +11,7 @@ import * as core from '@opengit/core/git'
 import { parseConflicts, resolveConflicts, type ConflictChoice, type ConflictParse } from '@opengit/core'
 import { cleanSessionTitle, taskSlug } from '../shared/agents'
 import { generateWorkspaceName } from '../shared/agentNames'
+import { applyAiPromptOverrides } from '../shared/aiPrompts'
 import type { AgentSessionMeta, AiApi } from '../shared/api'
 import { isAiConfigured } from '../shared/settings'
 import type { AiConfidence, AiConflictProposal, AiHunkProposal, AiModelRef, AiSettings, AppSettings } from '../shared/types'
@@ -238,6 +239,8 @@ const READ_ONLY_TOOLS_NOTE =
   'You have read-only codebase and git inspection tools (read, grep, find, ls, git) rooted in the repository. Use them whenever you need surrounding file context, callers, types, imports, tests, or commit history; if the provided context is already sufficient, answer directly.'
 const COMMIT_SYSTEM =
   'You write git commit messages. Reply with the commit message only: a summary line of at most 72 characters in conventional-commit form (type: subject), followed, when useful, by a blank line and a short body. No markdown, no quotes, no commentary.'
+const STASH_SYSTEM =
+  'You write git stash messages. Reply with a single concise one-line stash message (at most 72 characters) describing the uncommitted work in progress. No markdown, no quotes, no commentary.'
 const EXPLAIN_SYSTEM =
   `You explain git commits to a developer. Reply in short markdown: one sentence on what the change does, then up to five bullets on the notable parts of the diff. No preamble. ${READ_ONLY_TOOLS_NOTE}`
 const EXPLAIN_BRANCH_SYSTEM =
@@ -435,9 +438,9 @@ export function createAiApi(context: AiContext): AiApi {
     return options?.whole ? result.text : result.text.trim()
   }
 
-  const withProvider = async <T>(fallback: () => Promise<T>, run: () => Promise<T>): Promise<T> => {
+  const withProvider = async <T>(fallback: () => Promise<T>, run: (ai: AiSettings) => Promise<T>): Promise<T> => {
     const ai = await aiOf()
-    return isAiConfigured(ai) ? run() : fallback()
+    return isAiConfigured(ai) ? run(ai) : fallback()
   }
 
   /** Draft a commit message for staged changes (falling back to all pending changes), or for a commit when `sha` is given. */
@@ -446,9 +449,11 @@ export function createAiApi(context: AiContext): AiApi {
     if (sha) {
       return withProvider(
         async () => suggestCommitMessage(await commitNameStatus(repo, sha)),
-        async () => {
+        async (ai) => {
           const change = await changeSummary(repo, sha)
-          return change ? ask(COMMIT_SYSTEM, `Write a commit message for this change:\n\n${change}`) : ''
+          return change
+            ? ask(applyAiPromptOverrides(COMMIT_SYSTEM, ai.promptOverrides, 'commitMessage'), `Write a commit message for this change:\n\n${change}`)
+            : ''
         },
       )
     }
@@ -457,12 +462,13 @@ export function createAiApi(context: AiContext): AiApi {
         const staged = await stagedNameStatus(repo)
         return suggestCommitMessage(staged.length > 0 ? staged : await workingNameStatus(repo))
       },
-      async () => {
+      async (ai) => {
+        const system = applyAiPromptOverrides(COMMIT_SYSTEM, ai.promptOverrides, 'commitMessage')
         const staged = await changeSummary(repo)
-        if (staged) return ask(COMMIT_SYSTEM, `Write a commit message for these staged changes:\n\n${staged}`)
+        if (staged) return ask(system, `Write a commit message for these staged changes:\n\n${staged}`)
         const pending = await pendingSummary(repo)
         if (!pending) return ''
-        return ask(COMMIT_SYSTEM, `Write a commit message for these uncommitted changes:\n\n${pending}`)
+        return ask(system, `Write a commit message for these uncommitted changes:\n\n${pending}`)
       },
     )
   }
@@ -475,11 +481,14 @@ export function createAiApi(context: AiContext): AiApi {
         const staged = await stagedNameStatus(repo)
         return suggestStashMessage(staged.length > 0 ? staged : await workingNameStatus(repo))
       },
-      async () => {
+      async (ai) => {
         const [staged, pending] = await Promise.all([changeSummary(repo), pendingSummary(repo)])
         const combined = [staged, pending].filter(Boolean).join('\n\n').slice(0, MAX_DIFF_CHARS)
         if (!combined) return ''
-        return ask(COMMIT_SYSTEM, `Write a short message describing the current uncommitted changes:\n\n${combined}`)
+        return ask(
+          applyAiPromptOverrides(STASH_SYSTEM, ai.promptOverrides, 'stashMessage'),
+          `Write a short message describing the current uncommitted changes:\n\n${combined}`,
+        )
       },
     )
   }
@@ -525,13 +534,18 @@ export function createAiApi(context: AiContext): AiApi {
     commitMessage,
 
     async explainCommit(repoPath, sha) {
-      const repo = await openRepository(repoPath)
+      const [repo, ai] = await Promise.all([openRepository(repoPath), aiOf()])
       const change = await changeSummary(repo, sha)
-      return askWithRepo(repo, EXPLAIN_SYSTEM, `Explain this commit:\n\n${change}`)
+      return askWithRepo(
+        repo,
+        applyAiPromptOverrides(EXPLAIN_SYSTEM, ai.promptOverrides, 'explainChanges'),
+        `Explain this commit:\n\n${change}`,
+      )
     },
 
     async explainBranch(repoPath, branch, base) {
-      const repo = await openRepository(repoPath)
+      const [repo, ai] = await Promise.all([openRepository(repoPath), aiOf()])
+      const system = applyAiPromptOverrides(EXPLAIN_BRANCH_SYSTEM, ai.promptOverrides, 'explainChanges')
       const [branchSha, baseSha] = await Promise.all([
         repo.text(['rev-parse', '--verify', `${branch}^{commit}`]).catch(() => ''),
         base && base !== branch ? repo.text(['merge-base', base, branch]).catch(() => '') : Promise.resolve(''),
@@ -547,7 +561,7 @@ export function createAiApi(context: AiContext): AiApi {
         const diff = `${names}\n\n${stat}\n\n${patch}`.slice(0, MAX_DIFF_CHARS)
         return askWithRepo(
           repo,
-          EXPLAIN_BRANCH_SYSTEM,
+          system,
           `Explain the changes on branch "${branch}" compared to "${base}":\n\nCommits:\n${log}\n\nDiff:\n${diff}`,
         )
       }
@@ -557,7 +571,7 @@ export function createAiApi(context: AiContext): AiApi {
       ])
       return askWithRepo(
         repo,
-        EXPLAIN_BRANCH_SYSTEM,
+        system,
         `Explain the recent changes on branch "${branch}":\n\nRecent commits:\n${log}\n\nLatest commit diff:\n${change}`,
       )
     },
@@ -565,7 +579,7 @@ export function createAiApi(context: AiContext): AiApi {
     stashMessage,
 
     async pullRequestDescription(repoPath, base, head) {
-      const repo = await openRepository(repoPath)
+      const [repo, ai] = await Promise.all([openRepository(repoPath), aiOf()])
       const mergeBase = (await repo.text(['merge-base', base, head]).catch(() => '')).trim()
       const diffFrom = mergeBase || base
       const [log, rangeDiff] = await Promise.all([
@@ -575,18 +589,18 @@ export function createAiApi(context: AiContext): AiApi {
       const diff = (rangeDiff || (await changeSummary(repo, head).catch(() => ''))).slice(0, MAX_DIFF_CHARS)
       return askWithRepo(
         repo,
-        PR_DESCRIPTION_SYSTEM,
+        applyAiPromptOverrides(PR_DESCRIPTION_SYSTEM, ai.promptOverrides, 'pullRequest'),
         `Commits:\n${log}\n\nDiff (${diffFrom}..${head}):\n${diff}`,
       )
     },
 
     async resolveConflict(repoPath, path) {
-      const repo = await openRepository(repoPath)
+      const [repo, ai] = await Promise.all([openRepository(repoPath), aiOf()])
       const stages = await core.getMergeStages(repo, path)
       if (stages.binary) throw new Error('This is a binary file; it cannot be merged as text.')
       const result = await context.backend.runReadOnlyTask({
         cwd: repo.rootDir,
-        system: RESOLVE_SYSTEM,
+        system: applyAiPromptOverrides(RESOLVE_SYSTEM, ai.promptOverrides, 'conflictResolution'),
         prompt: `File: ${path}\nResolve this conflict. Return the whole file.\n\n${stages.result}`,
         temperature: 0,
         timeoutMs: TASK_TIMEOUT_MS,
@@ -596,7 +610,7 @@ export function createAiApi(context: AiContext): AiApi {
     },
 
     async analyzeConflict(repoPath, path, options) {
-      const repo = await openRepository(repoPath)
+      const [repo, ai] = await Promise.all([openRepository(repoPath), aiOf()])
       const stages = await core.getMergeStages(repo, path)
       if (stages.binary) throw new Error('This is a binary file; it cannot be merged as text.')
       const parse = parseConflicts(stages.result)
@@ -620,7 +634,7 @@ export function createAiApi(context: AiContext): AiApi {
 
       const result = await context.backend.runReadOnlyTask({
         cwd: repo.rootDir,
-        system: RESOLVE_STRUCTURED_SYSTEM,
+        system: applyAiPromptOverrides(RESOLVE_STRUCTURED_SYSTEM, ai.promptOverrides, 'conflictResolution'),
         prompt,
         temperature: 0,
         timeoutMs: TASK_TIMEOUT_MS,

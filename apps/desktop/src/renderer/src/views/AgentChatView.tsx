@@ -602,7 +602,11 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
 
     void (async () => {
       try {
-        const created = await api.chat.create(repoPath, { provider: launchModel.provider, id: launchModel.id })
+        const created = await api.chat.create(
+          repoPath,
+          { provider: launchModel.provider, id: launchModel.id },
+          chatLaunchRequest.promptFeature ? { promptFeature: chatLaunchRequest.promptFeature } : undefined,
+        )
         if (launchTokenRef.current !== token) return
         justCreatedIdRef.current = created.id
         activeSessionIdRef.current = created.id

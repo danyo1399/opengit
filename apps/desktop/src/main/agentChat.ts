@@ -23,8 +23,9 @@ import {
   type AgentTranscript,
 } from '../shared/agentChat'
 import type { AgentChatApi } from '../shared/api'
+import { AI_PROMPT_OVERRIDE_KEYS, formatAiCustomInstructions } from '../shared/aiPrompts'
 import { isChatModelDisabled } from '../shared/settings'
-import type { AiModelRef, AiSettings, AppEvents } from '../shared/types'
+import type { AiModelRef, AiPromptFeatureKey, AiSettings, AppEvents } from '../shared/types'
 import { fallbackSessionMeta, parseAgentSessionMeta, SESSION_META_SYSTEM } from './ai'
 import type { AgentChatSessionEvent, AgentChatSessionHandle, AiBackend, PreparedAttachments } from './aiBackend'
 import { recordActivityError } from './activity'
@@ -44,6 +45,7 @@ interface StoredSessionMeta {
   unread: boolean
   model: AgentModelInfo | null
   piSessionFile?: string
+  promptFeature?: AiPromptFeatureKey
   messageCount: number
 }
 
@@ -79,6 +81,7 @@ interface LiveSession {
   unsubscribe: () => void
   firstPromptText: string
   firstAttachmentNames: string[]
+  promptFeature?: AiPromptFeatureKey
   aiTitleAttempted: boolean
   disposed: boolean
 }
@@ -151,6 +154,12 @@ function parseStoredModel(raw: unknown): AgentModelInfo | null {
   }
 }
 
+const VALID_PROMPT_FEATURES: ReadonlySet<string> = new Set(AI_PROMPT_OVERRIDE_KEYS.filter((key) => key !== 'global'))
+
+function parsePromptFeature(raw: unknown): AiPromptFeatureKey | undefined {
+  return typeof raw === 'string' && VALID_PROMPT_FEATURES.has(raw) ? (raw as AiPromptFeatureKey) : undefined
+}
+
 function parseStoredIndex(raw: unknown): StoredSessionMeta[] {
   if (!Array.isArray(raw)) return []
   const seen = new Set<string>()
@@ -175,6 +184,9 @@ function parseStoredIndex(raw: unknown): StoredSessionMeta[] {
       unread: Boolean(item.unread),
       model: parseStoredModel(item.model),
       ...(typeof item.piSessionFile === 'string' && item.piSessionFile.trim() ? { piSessionFile: item.piSessionFile.trim() } : {}),
+      ...(parsePromptFeature(item.promptFeature) && parsePromptFeature(item.promptFeature) !== 'agentChat'
+        ? { promptFeature: parsePromptFeature(item.promptFeature) }
+        : {}),
       messageCount: typeof item.messageCount === 'number' && Number.isFinite(item.messageCount) ? Math.max(0, Math.floor(item.messageCount)) : 0,
     })
   }
@@ -325,6 +337,7 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
       unread: session.unread,
       model: session.handle.model ?? existing?.model ?? null,
       ...(piSessionFile ? { piSessionFile } : {}),
+      ...(session.promptFeature && session.promptFeature !== 'agentChat' ? { promptFeature: session.promptFeature } : {}),
       messageCount: countUserMessages(session.transcript),
     })
   }
@@ -559,14 +572,18 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
     transcript: AgentTranscript
     preferredModel?: AiModelRef | null
     piSessionFile?: string
+    promptFeature?: AiPromptFeatureKey
   }): Promise<LiveSession> {
     const paths = storagePaths()
     const resolvedPiFile = paths && params.piSessionFile ? path.join(paths.piDir, params.piSessionFile) : undefined
+    const promptFeature = params.promptFeature
+    const appendSystemPrompt = formatAiCustomInstructions(aiSettings?.promptOverrides, promptFeature ?? 'agentChat')
     log.info('starting session', { cwd: params.cwd, sessionId: params.id, committed: params.committed })
     let session: LiveSession | null = null
     const handle = await options.backend.createChatSession({
       cwd: params.cwd,
       preferredModel: params.preferredModel ?? aiSettings?.chatModel ?? aiSettings?.defaultModel ?? null,
+      ...(appendSystemPrompt ? { appendSystemPrompt } : {}),
       ...(paths ? { sessionDir: paths.piDir, sessionId: params.id } : {}),
       ...(resolvedPiFile && existsSync(resolvedPiFile) ? { sessionFile: resolvedPiFile } : {}),
       beforeToolCall: async (call) => {
@@ -597,6 +614,7 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
       unsubscribe: () => undefined,
       firstPromptText: '',
       firstAttachmentNames: [],
+      ...(promptFeature && promptFeature !== 'agentChat' ? { promptFeature } : {}),
       aiTitleAttempted: params.committed,
       disposed: false,
     }
@@ -639,6 +657,7 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
         transcript,
         preferredModel: meta.model ? { provider: meta.model.provider, id: meta.model.id } : null,
         piSessionFile: meta.piSessionFile,
+        promptFeature: meta.promptFeature,
       })
     })()
     pending.catch((error: unknown) => {
@@ -653,7 +672,7 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
     return pending
   }
 
-  function createDraft(cwd: string, model?: AiModelRef | null): Promise<LiveSession> {
+  function createDraft(cwd: string, model?: AiModelRef | null, promptFeature?: AiPromptFeatureKey): Promise<LiveSession> {
     const id = randomUUID()
     const now = Date.now()
     const pending = startLiveSession({
@@ -668,6 +687,7 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
       unread: false,
       transcript: EMPTY_TRANSCRIPT,
       preferredModel: model,
+      promptFeature,
     })
     pending.catch((error: unknown) => {
       log.error('session failed to start', { cwd, sessionId: id, error })
@@ -858,9 +878,9 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
       return info(session!)
     },
 
-    create: async (cwd, model) => {
+    create: async (cwd, model, createOptions) => {
       await ensureLoaded()
-      const created = await createDraft(cwd, model)
+      const created = await createDraft(cwd, model, createOptions?.promptFeature)
       return info(created)
     },
 

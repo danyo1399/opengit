@@ -14,9 +14,10 @@ import type {
   PreviewFeatureSettings,
   ThemeId,
 } from './types'
+import { normalizeAiPromptOverrides } from './aiPrompts'
 import { DEFAULT_IGNORED_ARTIFACT_PATTERNS, normalizeIgnoredArtifactPatterns } from './worktreeStatus'
 
-export { DEFAULT_IGNORED_ARTIFACT_PATTERNS, normalizeIgnoredArtifactPatterns }
+export { DEFAULT_IGNORED_ARTIFACT_PATTERNS, normalizeAiPromptOverrides, normalizeIgnoredArtifactPatterns }
 
 /** A settings update: every part is optional, including the nested groups. */
 export type SettingsPatch = Partial<Omit<AppSettings, 'graph' | 'ai' | 'agents' | 'customTerminal' | 'previewFeatures' | 'leftPanel'>> & {
@@ -32,6 +33,9 @@ export type SettingsPatch = Partial<Omit<AppSettings, 'graph' | 'ai' | 'agents' 
 export function mergeSettings(current: AppSettings, patch: SettingsPatch): AppSettings {
   const ai: AiSettings = { ...current.ai, ...(patch.ai ?? {}) }
   if (!ai.chatDisabledModels?.length) delete ai.chatDisabledModels
+  const promptOverrides = normalizeAiPromptOverrides(ai.promptOverrides)
+  if (promptOverrides) ai.promptOverrides = promptOverrides
+  else delete ai.promptOverrides
   const agents: AgentSettings = { ...current.agents, ...(patch.agents ?? {}) }
   if (patch.agents?.configs !== undefined) {
     agents.configs = normalizeAgentConfigs(patch.agents.configs)
@@ -291,11 +295,13 @@ export function normalizeAiSettings(raw: unknown, options: { decryptedKeys?: Rec
       .map((entry) => normalizeProvider(entry, options.decryptedKeys))
       .filter((entry): entry is AiProviderConfig => entry !== null)
     const chatDisabledModels = normalizeModelRefKeys(obj.chatDisabledModels)
+    const promptOverrides = normalizeAiPromptOverrides(obj.promptOverrides)
     return {
       providers,
       defaultModel: validModelRef(obj.defaultModel),
       chatModel: validModelRef(obj.chatModel),
       ...(chatDisabledModels ? { chatDisabledModels } : {}),
+      ...(promptOverrides ? { promptOverrides } : {}),
     }
   }
   // Legacy single-provider migration.

@@ -65,6 +65,7 @@ import type {
   AiCatalogProvider,
   AiConflictProposal,
   AiModelRef,
+  AiPromptFeatureKey,
   AiSettings,
   AiStatus,
   AppInfo,
@@ -678,7 +679,7 @@ export interface AgentChatApi {
   /** Open an existing session (or the active/draft session when `sessionId` is omitted). */
   open(cwd: string, sessionId?: string): Promise<AgentSessionInfo>
   /** Create a new draft chat session in `cwd`. */
-  create(cwd: string, model?: AiModelRef | null): Promise<AgentSessionInfo>
+  create(cwd: string, model?: AiModelRef | null, options?: { promptFeature?: AiPromptFeatureKey }): Promise<AgentSessionInfo>
   /** Give the agent a task, with any files and images. It returns once the run has started; the run is told by `chat:event`. */
   prompt(cwd: string, text: string, attachments?: AgentAttachment[], sessionId?: string): Promise<void>
   /** Promote a queued message to steer the active run after the current step. */

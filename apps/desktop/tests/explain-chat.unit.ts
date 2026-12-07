@@ -92,6 +92,7 @@ describe('explain chat actions', () => {
       text: expect.stringContaining(`commit \`${commitSha.slice(0, 7)}\` ("feat: add explain button")`),
       context: [{ kind: 'commit', sha: commitSha, summary: 'feat: add explain button' }],
       autoSend: true,
+      promptFeature: 'explainChanges',
     })
   })
 
@@ -105,6 +106,7 @@ describe('explain chat actions', () => {
       text: expect.stringContaining(`commit \`${commitSha.slice(0, 7)}\``),
       context: [{ kind: 'commit', sha: commitSha }],
       autoSend: true,
+      promptFeature: 'explainChanges',
     })
   })
 
@@ -122,6 +124,7 @@ describe('explain chat actions', () => {
       text: expect.stringContaining('compared to `main`'),
       context: [{ kind: 'branch', name: 'feat/ui', sha: sha('2') }],
       autoSend: true,
+      promptFeature: 'explainChanges',
     })
 
     explainBranchChanges(store, remoteTopic)
@@ -129,6 +132,7 @@ describe('explain chat actions', () => {
       text: expect.stringContaining('`origin/topic` compared to `main`'),
       context: [{ kind: 'branch', name: 'origin/topic', sha: sha('3'), isRemote: true }],
       autoSend: true,
+      promptFeature: 'explainChanges',
     })
   })
 
@@ -141,6 +145,7 @@ describe('explain chat actions', () => {
       text: expect.stringContaining('recent changes on branch `main`'),
       context: [{ kind: 'branch', name: 'main', sha: sha('1') }],
       autoSend: true,
+      promptFeature: 'explainChanges',
     })
   })
 
@@ -155,6 +160,7 @@ describe('explain chat actions', () => {
       text: expect.stringContaining('pending uncommitted changes on `feat/chat`'),
       context: [{ kind: 'worktree', path: '/repo', name: 'repo', branch: 'feat/chat', sha: sha('4'), isMain: true }],
       autoSend: true,
+      promptFeature: 'explainChanges',
     })
 
     const detachedRun = makeMockStore({
@@ -168,6 +174,7 @@ describe('explain chat actions', () => {
       text: expect.stringContaining('pending uncommitted changes in this checkout'),
       context: [{ kind: 'worktree', path: '/repo/wt-detached', name: 'wt-detached', sha: sha('5'), isMain: false }],
       autoSend: true,
+      promptFeature: 'explainChanges',
     })
   })
 })

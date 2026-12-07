@@ -134,6 +134,22 @@ export interface CustomTerminalConfig {
   commandArgs: string
 }
 
+/** Feature keys that accept custom AI system prompt instructions in Preferences › AI. */
+export type AiPromptOverrideKey =
+  | 'global'
+  | 'commitMessage'
+  | 'explainChanges'
+  | 'stashMessage'
+  | 'pullRequest'
+  | 'conflictResolution'
+  | 'agentChat'
+
+/** Per-feature AI prompt override keys (all keys except `global`). */
+export type AiPromptFeatureKey = Exclude<AiPromptOverrideKey, 'global'>
+
+/** Custom system prompt instructions configured globally and per AI feature. */
+export type AiPromptOverrides = Partial<Record<AiPromptOverrideKey, string>>
+
 export interface AiSettings {
   providers: AiProviderConfig[]
   /** Default model for AI tasks (commit messages, explanations, conflict resolution) and chat fallback. */
@@ -142,6 +158,8 @@ export interface AiSettings {
   chatModel: AiModelRef | null
   /** Models turned off for agent chat, as `provider/modelId` keys. They stay usable for other AI tasks. */
   chatDisabledModels?: string[]
+  /** Optional global and per-feature custom instructions appended to AI system prompts. */
+  promptOverrides?: AiPromptOverrides
 }
 
 /** Opt-in experimental feature toggles; every toggle defaults to off. */

@@ -252,4 +252,95 @@ describe('AI assistance', () => {
     const clientHeight = await headers.evaluate((element: HTMLTextAreaElement) => element.clientHeight)
     expect(clientHeight).toBeGreaterThan(80)
   })
+
+  test('configures custom AI prompt instructions in Preferences and applies them to commit messages and Explain Changes', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+    })
+    const endpoint = await standInAi((prompt) => {
+      if (prompt.includes('Generate sessionName')) return JSON.stringify({ sessionName: 'Explain commit' })
+      if (prompt.includes('Explain commit')) return 'Explained with custom instructions.'
+      return 'feat: add override test'
+    }, 'openai')
+    try {
+      app = await launchApp({ openPath: fixture.dir })
+      const { page } = app
+      await page.getByTestId('repo-view').waitFor()
+      await page.getByTestId('graph-row').first().waitFor()
+      await configureAi(page, endpoint.url, 'stand-in', 'openai', AI_KEY)
+
+      await page.getByRole('tablist', { name: 'Open repositories' }).getByRole('button', { name: 'Preferences', exact: true }).click()
+      await page.getByTestId('preferences').waitFor()
+      await page.locator('.og-pref__nav').getByRole('button', { name: 'AI', exact: true }).click()
+      await page.getByTestId('preferences-ai').waitFor()
+
+      await page.getByTestId('ai-prompt-overrides').waitFor()
+      for (const key of ['global', 'commitMessage', 'explainChanges', 'stashMessage', 'pullRequest', 'conflictResolution', 'agentChat']) {
+        await page.getByTestId(`ai-prompt-${key}`).waitFor()
+      }
+
+      // Toggle a preset chip on and off in Commit Message Generation.
+      const commitBlock = page.getByTestId('ai-prompt-commitMessage')
+      const commitChip = commitBlock.getByRole('button', { name: '50 character limit', exact: true })
+      const commitInput = page.getByTestId('ai-prompt-input-commitMessage')
+      await commitChip.click()
+      await expect.poll(() => commitInput.inputValue()).toBe('50 character limit')
+      await expect.poll(() => commitChip.getAttribute('aria-pressed')).toBe('true')
+      await commitChip.click()
+      await expect.poll(() => commitInput.inputValue()).toBe('')
+      await expect.poll(() => commitChip.getAttribute('aria-pressed')).toBe('false')
+
+      // Enter custom instructions for Global, Commit Message Generation, and Explain Changes.
+      await page.getByTestId('ai-prompt-input-global').fill('Always respond concisely.')
+      await page.getByTestId('ai-prompt-input-global').blur()
+      await commitInput.fill('Use scope in commit subject.')
+      await commitInput.blur()
+      const explainInput = page.getByTestId('ai-prompt-input-explainChanges')
+      await explainInput.fill('Explain business impact clearly.')
+      await explainInput.blur()
+
+      await waitFor(
+        () => page.evaluate(() => window.opengit.invoke('app.getSettings', []) as Promise<unknown>),
+        (saved) => {
+          const text = JSON.stringify(saved)
+          return (
+            text.includes('Always respond concisely.') &&
+            text.includes('Use scope in commit subject.') &&
+            text.includes('Explain business impact clearly.')
+          )
+        },
+        'prompt overrides to be persisted in settings',
+      )
+
+      // Return to repo and generate a commit message: system prompt includes Global + Commit Message overrides.
+      await page.locator('[data-tab-id^="repo:"]').first().click()
+      await fixture.write('notes.txt', 'hello\n')
+      await openChanges(page)
+      await page.locator('[data-testid="unstaged-files"] [data-file="notes.txt"]').waitFor()
+      await page.getByTestId('stage-all').click()
+      await page.getByRole('button', { name: 'Generate commit message' }).click()
+      const summary = page.getByRole('textbox', { name: 'Commit summary' })
+      await waitFor(() => summary.inputValue(), (text) => text === 'feat: add override test', 'generated commit message')
+
+      const commitRequest = endpoint.asked.find((item) => item.prompt.includes('notes.txt'))
+      expect(commitRequest).toBeDefined()
+      expect(commitRequest!.system).toContain('Always respond concisely.')
+      expect(commitRequest!.system).toContain('Use scope in commit subject.')
+
+      // Explain commit in Agent chat: system prompt includes Global + Explain Changes overrides.
+      await page.getByTestId('graph-row').first().click()
+      await page.getByTestId('explain-commit').click()
+      await page.getByTestId('chat-panel').waitFor()
+      await page.getByTestId('chat-assistant').last().getByText('Explained with custom instructions.').waitFor()
+
+      const explainRequest = endpoint.asked.find((item) => item.prompt.includes('Explain commit') && !item.prompt.includes('Generate sessionName'))
+      expect(explainRequest).toBeDefined()
+      expect(explainRequest!.system).toContain('Always respond concisely.')
+      expect(explainRequest!.system).toContain('Explain business impact clearly.')
+      expect(endpoint.violations()).toEqual([])
+    } finally {
+      await endpoint.close()
+    }
+  })
 })

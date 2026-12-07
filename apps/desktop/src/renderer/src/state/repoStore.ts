@@ -24,7 +24,7 @@ import type {
   WorkingTreeStatus,
   Worktree,
 } from '@opengit/core'
-import type { AppSettings, RepoChangeReason, RepoInfo, WorkflowRun } from '@shared/types'
+import type { AiPromptFeatureKey, AppSettings, RepoChangeReason, RepoInfo, WorkflowRun } from '@shared/types'
 import type { AgentHooks, AgentStatus } from '@shared/agentStatus'
 import { gitContextKey, type AgentGitContext } from '@shared/agentChat'
 import { conflictPreventionFor, normalizeConflictRepoKey } from '@shared/settings'
@@ -48,6 +48,7 @@ export interface AgentChatLaunchRequest {
   text: string
   context: AgentGitContext[]
   autoSend: boolean
+  promptFeature?: AiPromptFeatureKey
   nonce: number
 }
 
@@ -257,7 +258,7 @@ export interface RepoState {
   /** Populate the agent chat composer draft and open/focus the chat panel. */
   prefillChatDraft: (text: string) => void
   /** Open a new agent chat session with pre-populated prompt and optional context, optionally auto-sending. */
-  startAgentChat: (options: { text: string; context?: readonly AgentGitContext[]; autoSend?: boolean }) => void
+  startAgentChat: (options: { text: string; context?: readonly AgentGitContext[]; autoSend?: boolean; promptFeature?: AiPromptFeatureKey }) => void
   /** Clear a consumed agent chat launch request (optionally matching its nonce). */
   clearChatLaunchRequest: (nonce?: number) => void
   /** Go to a commit: the graph, with the commit selected and shown in the right panel. */
@@ -703,7 +704,7 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
         chatFocusRequests: state.chatFocusRequests + 1,
       })),
 
-    startAgentChat: ({ text, context = [], autoSend = false }) =>
+    startAgentChat: ({ text, context = [], autoSend = false, promptFeature }) =>
       set((state) => {
         const seen = new Set<string>()
         const nextContext: AgentGitContext[] = []
@@ -730,6 +731,7 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
             text,
             context: nextContext,
             autoSend: Boolean(autoSend),
+            ...(promptFeature ? { promptFeature } : {}),
             nonce: Date.now() + Math.random(),
           },
           chatFocusRequests: state.chatFocusRequests + 1,

@@ -91,6 +91,8 @@ export interface CreateChatSessionOptions {
   cwd: string
   preferredModel?: AiModelRef | null
   beforeToolCall: AgentToolApprovalHook
+  /** Optional custom instructions appended to the chat agent's default system prompt. */
+  appendSystemPrompt?: string
   /** Directory where pi session files are stored when disk persistence is enabled. */
   sessionDir?: string
   /** Existing pi session file to resume. */

@@ -126,7 +126,7 @@ export function explainCommit(store: StoreApi<RepoState>, sha: Sha, summary?: st
   }
   const ref = resolvedSummary ? `commit \`${shortSha(sha)}\` ("${resolvedSummary}")` : `commit \`${shortSha(sha)}\``
   const text = `Explain ${ref}. Summarize what changed, why it was made, and highlight any notable details or risks.`
-  state.startAgentChat({ text, context: [commitContext], autoSend: true })
+  state.startAgentChat({ text, context: [commitContext], autoSend: true, promptFeature: 'explainChanges' })
 }
 
 /** Open a new Agent chat session and auto-send an explanation request for `branch`. */
@@ -142,7 +142,7 @@ export function explainBranchChanges(store: StoreApi<RepoState>, branch: Branch)
   const text = base
     ? `Explain the changes on branch \`${branch.name}\` compared to \`${base}\`. Summarize the purpose of the branch, key commits, and notable changes.`
     : `Explain the recent changes on branch \`${branch.name}\`. Summarize the purpose of the branch, key commits, and notable changes.`
-  state.startAgentChat({ text, context: [branchContext], autoSend: true })
+  state.startAgentChat({ text, context: [branchContext], autoSend: true, promptFeature: 'explainChanges' })
 }
 
 /** Open a new Agent chat session and auto-send an explanation request for pending working tree changes. */
@@ -162,7 +162,7 @@ export function explainPendingChanges(store: StoreApi<RepoState>): void {
   }
   const scope = branch ? `on \`${branch}\`` : 'in this checkout'
   const text = `Explain the pending uncommitted changes ${scope}. Summarize what changed across staged and unstaged files (including any untracked files), the likely intent, and any notable details or potential issues.`
-  state.startAgentChat({ text, context: [worktreeContext], autoSend: true })
+  state.startAgentChat({ text, context: [worktreeContext], autoSend: true, promptFeature: 'explainChanges' })
 }
 
 function resolveRepoMetadata(state: RepoState): {

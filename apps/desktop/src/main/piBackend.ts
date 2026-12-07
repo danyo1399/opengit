@@ -642,6 +642,7 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
     }
 
     const settingsManager = sdk.SettingsManager.inMemory({})
+    const customAppendPrompt = sessionOptions.appendSystemPrompt?.trim()
     const resourceLoader = new sdk.DefaultResourceLoader({
       cwd: sessionOptions.cwd,
       agentDir,
@@ -652,6 +653,7 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
       noSkills: true,
       noPromptTemplates: true,
       noThemes: true,
+      ...(customAppendPrompt ? { appendSystemPromptOverride: (base: string[]) => [...base, customAppendPrompt] } : {}),
       packageCommandOutput: 'capture',
     })
     await resourceLoader.reload()
