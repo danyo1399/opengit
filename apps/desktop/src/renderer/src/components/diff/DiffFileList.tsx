@@ -1,4 +1,4 @@
-import { useMemo, useState, type ReactNode } from 'react'
+import { useMemo, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react'
 import {
   ArrowDownAZ,
   ArrowUpZA,
@@ -24,7 +24,7 @@ import { IconButton } from '@renderer/ui/Button'
 import { EmptyState, SegmentedControl } from '@renderer/ui/Misc'
 import { baseName, dirName } from '@renderer/util/format'
 import { cx } from '@renderer/util/cx'
-import { buildFileTree, comparePaths, mergeDiffFiles, type DiffListEntry, type FileTreeNode } from '@renderer/util/fileTree'
+import { buildFileTree, comparePaths, itemsUnder, mergeDiffFiles, type DiffListEntry, type FileTreeNode } from '@renderer/util/fileTree'
 
 const SPECS: Record<FileDiffType['status'], { icon: LucideIcon; tone: string; label: string }> = {
   added: { icon: FilePlus, tone: 'added', label: 'Added' },
@@ -47,6 +47,8 @@ export function DiffFileList({
   files,
   selected,
   onSelect,
+  onFileContextMenu,
+  onFolderContextMenu,
   viewAll = false,
   onViewAllChange,
   allFiles,
@@ -57,6 +59,8 @@ export function DiffFileList({
   files: readonly FileDiffType[]
   selected: string | null
   onSelect: (path: string) => void
+  onFileContextMenu?: (entry: DiffListEntry<FileDiffType>, event: ReactMouseEvent) => void
+  onFolderContextMenu?: (folderPath: string, entries: DiffListEntry<FileDiffType>[], event: ReactMouseEvent) => void
   /** Show every file in the commit's tree, not only the ones in `files`. */
   viewAll?: boolean
   /** When set, offers the "View all files" toggle in the toolbar. */
@@ -109,6 +113,7 @@ export function DiffFileList({
         data-changed={entry.diff ? 'true' : 'false'}
         data-status={entry.diff ? entry.diff.status : 'unchanged'}
         onClick={() => (entry.diff ? onSelect(entry.path) : (onSelectUnchanged ?? onSelect)(entry.path))}
+        onContextMenu={onFileContextMenu ? (event) => onFileContextMenu(entry, event) : undefined}
       >
         {entry.diff ? <DiffStatusIcon status={entry.diff.status} /> : <FileText className="og-status-icon og-status-icon--none" aria-label="Unchanged" />}
         <span className="og-file__text">
@@ -129,6 +134,7 @@ export function DiffFileList({
     if (node.kind === 'file') return renderRow(node.item, depth)
     const open = !closed.has(node.path)
     const Icon = open ? FolderOpen : Folder
+    const under = itemsUnder(node)
     return (
       <div key={`folder:${node.path}/`} role="group" aria-label={node.path}>
         <button
@@ -138,6 +144,7 @@ export function DiffFileList({
           data-folder={node.path}
           aria-expanded={open}
           onClick={() => toggle(node.path)}
+          onContextMenu={onFolderContextMenu ? (event) => onFolderContextMenu(node.path, under, event) : undefined}
         >
           {open ? <ChevronDown className="og-file__caret" aria-hidden /> : <ChevronRight className="og-file__caret" aria-hidden />}
           <Icon className="og-status-icon" aria-hidden />

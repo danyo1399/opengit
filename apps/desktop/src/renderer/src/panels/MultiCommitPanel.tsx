@@ -3,10 +3,12 @@ import type { Commit, FileDiff } from '@opengit/core'
 import { Copy, X } from 'lucide-react'
 import { api, errorMessage } from '@renderer/api/client'
 import { DiffFileList } from '@renderer/components/diff/DiffFileList'
+import { commitFileMenu, commitFolderMenu } from '@renderer/state/actions/fileMenus'
 import { copyText } from '@renderer/state/actions/repository'
 import { useApp } from '@renderer/state/appStore'
 import { useAuthorAvatars } from '@renderer/state/graphGitHub'
 import { useRepo, useRepoStore, type DiffTarget } from '@renderer/state/repoStore'
+import { openContextMenu } from '@renderer/state/uiStore'
 import { IconButton } from '@renderer/ui/Button'
 import { EmptyState } from '@renderer/ui/Misc'
 import { orderCommitShas } from '@renderer/util/commits'
@@ -97,7 +99,15 @@ export function MultiCommitPanel({ shas }: { shas: readonly string[] }) {
   } else if (files.length === 0) {
     changes = <EmptyState title="These commits changed no files" />
   } else {
-    changes = <DiffFileList files={files} selected={openFile} onSelect={openDiff} />
+    changes = (
+      <DiffFileList
+        files={files}
+        selected={openFile}
+        onSelect={openDiff}
+        onFileContextMenu={(entry, event) => openContextMenu(event, commitFileMenu(store, entry))}
+        onFolderContextMenu={(folderPath, entries, event) => openContextMenu(event, commitFolderMenu(store, folderPath, entries))}
+      />
+    )
   }
 
   const orderedShas = useMemo(() => orderCommitShas(history, shas), [history, shas])

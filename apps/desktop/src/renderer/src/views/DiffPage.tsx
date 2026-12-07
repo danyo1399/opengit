@@ -8,9 +8,9 @@ import type { DiffViewHandle, HunkActions } from '@renderer/components/diff/diff
 import { useApp } from '@renderer/state/appStore'
 import { applyPatch, discardPaths, stagePaths, unstagePaths } from '@renderer/state/actions'
 import { addDiffSelectionToChat } from '@renderer/state/actions/chatContext'
-import { fileMenu } from '@renderer/state/actions/fileMenus'
+import { commitFileMenu, commitFolderMenu, fileMenu } from '@renderer/state/actions/fileMenus'
 import { useRepo, useRepoStore, type CenterView, type DiffTarget } from '@renderer/state/repoStore'
-import { openMenuAt } from '@renderer/state/uiStore'
+import { openContextMenu, openMenuAt } from '@renderer/state/uiStore'
 import { Button, IconButton } from '@renderer/ui/Button'
 import { EmptyState, SegmentedControl } from '@renderer/ui/Misc'
 import { ViewFrame } from './RepoView'
@@ -413,7 +413,17 @@ export function DiffPage({ target, path, oldPath, title }: { target: DiffTarget;
           onOpen={(view) => store.getState().openView(view)}
         />
       }
-      aside={!path && files && files.length > 1 ? <DiffFileList files={files} selected={selectedPath} onSelect={setSelectedPath} /> : undefined}
+      aside={
+        !path && files && files.length > 1 ? (
+          <DiffFileList
+            files={files}
+            selected={selectedPath}
+            onSelect={setSelectedPath}
+            onFileContextMenu={(entry, event) => openContextMenu(event, commitFileMenu(store, entry))}
+            onFolderContextMenu={(folderPath, entries, event) => openContextMenu(event, commitFolderMenu(store, folderPath, entries))}
+          />
+        ) : undefined
+      }
     >
       {main}
     </ViewFrame>

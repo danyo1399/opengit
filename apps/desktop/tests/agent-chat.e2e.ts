@@ -544,7 +544,7 @@ describe('agent chat', () => {
     // Also verify Agents panel worktree cards expose "Add to chat" and removing a chip works.
     await page.getByRole('radio', { name: 'Agents' }).click()
     await page.getByTestId('agents-view').waitFor()
-    const mainCard = page.getByTestId('agent-card').first()
+    const mainCard = page.getByTestId('agent-card').filter({ has: page.getByLabel('Main checkout') })
     await mainCard.click({ button: 'right' })
     await page.getByRole('menuitem', { name: 'Add to chat', exact: true }).click()
     expect(await pending.locator('[data-context-kind="worktree"]').count()).toBe(2)
@@ -1056,6 +1056,146 @@ describe('agent chat', () => {
     expect(sent).toContain('+export const v = 2')
     expect(sent).toContain('<git-context kind=\\"file\\" path=\\"pages/[[...slug]].ts\\"')
     expect(sent).toContain('-export const slug = \\"initial\\"')
+    await page.getByTestId('chat-deny').click()
+  })
+
+  test('adds folders from staged/unstaged lists and files/folders from commit views to agent chat', async () => {
+    const model = await standInAgentModel({ command: 'echo ok' })
+    cleanups.push(model.close)
+
+    const fixture = await createFixture(async (f) => {
+      await f.write('src/alpha.ts', 'export const alpha = 1\n')
+      await f.write('src/nested/beta.ts', 'export const beta = 1\n')
+      await f.write('docs/guide.md', '# Guide\n')
+      await f.write('src/staged-a.ts', 'export const stagedA = 1\n')
+      await f.write('src/staged-b.ts', 'export const stagedB = 1\n')
+      f.commit('Base', '2026-11-01T09:00:00Z')
+
+      await f.write('src/alpha.ts', 'export const alpha = 2\n')
+      await f.write('src/nested/gamma.ts', 'export const gamma = 1\n')
+      await f.write('docs/guide.md', '# Guide v2\n')
+      f.commit('Update src files', '2026-11-01T10:00:00Z')
+
+      await f.write('lib/util.ts', 'export const util = () => true\n')
+      f.commit('Add lib util', '2026-11-01T11:00:00Z')
+
+      // Unstaged edits + staged edits in the working tree.
+      await f.write('src/alpha.ts', 'export const alpha = 3\n')
+      await f.write('src/nested/beta.ts', 'export const beta = 2\n')
+      await f.write('docs/guide.md', '# Guide draft\n')
+      await f.write('src/staged-a.ts', 'export const stagedA = 2\n')
+      await f.write('src/staged-b.ts', 'export const stagedB = 2\n')
+      f.git(['add', 'src/staged-a.ts', 'src/staged-b.ts'])
+    })
+
+    app = await launchApp({ openPath: fixture.dir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await configureAi(page, model.url, 'stand-in', 'openai', 'stand-in-key')
+
+    // 1. Staged & unstaged folders (Tree view).
+    await page.getByTestId('graph-wip').click()
+    const commitPanel = page.getByTestId('commit-panel')
+    await commitPanel.waitFor()
+    await commitPanel.getByRole('radio', { name: 'Tree' }).click()
+    expect(await page.getByTestId('chat-panel').count()).toBe(0)
+
+    await page.locator('[data-testid="unstaged-files"] [data-folder="src"]').click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Add to chat', exact: true }).click()
+    await page.getByTestId('chat-panel').waitFor()
+
+    const contextSection = page.getByTestId('chat-context')
+    await contextSection.locator('[data-context-kind="file"]').first().waitFor()
+    expect(await contextSection.locator('[data-context-kind="file"]').count()).toBe(2)
+    expect(await contextSection.textContent()).toContain('alpha.ts')
+    expect(await contextSection.textContent()).toContain('beta.ts')
+
+    // Nested folder under the same tree deduplicates already-attached files.
+    await page.locator('[data-testid="unstaged-files"] [data-folder="src/nested"]').click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Add to chat', exact: true }).click()
+    expect(await contextSection.locator('[data-context-kind="file"]').count()).toBe(2)
+
+    // Staged folder attaches staged files under it.
+    await page.locator('[data-testid="staged-files"] [data-folder="src"]').click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Add to chat', exact: true }).click()
+    expect(await contextSection.locator('[data-context-kind="file"]').count()).toBe(4)
+    expect(await contextSection.textContent()).toContain('staged-a.ts')
+    expect(await contextSection.textContent()).toContain('staged-b.ts')
+
+    // Clear and close chat to verify CommitPanel re-opens it.
+    await page.getByTestId('chat-context-clear').click()
+    await page.getByTestId('chat-close').click()
+    await page.getByTestId('chat-panel').waitFor({ state: 'detached' })
+
+    // 2. CommitPanel files & folders.
+    await page.getByTestId('graph-row').filter({ hasText: 'Update src files' }).click()
+    const commitDetails = page.getByTestId('commit-details')
+    await commitDetails.waitFor()
+    await commitDetails.getByRole('radio', { name: 'Path' }).click()
+
+    const guideRow = commitDetails.locator('[data-file="docs/guide.md"]')
+    await guideRow.click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Add to chat', exact: true }).click()
+    await page.getByTestId('chat-panel').waitFor()
+
+    const firstChip = contextSection.locator('[data-context-kind="file"]').first()
+    await firstChip.waitFor()
+    expect(await contextSection.locator('[data-context-kind="file"]').count()).toBe(1)
+    expect(await firstChip.textContent()).toContain('guide.md')
+    const chipBg = await firstChip.evaluate((el) => getComputedStyle(el).backgroundColor)
+    expect(chipBg).not.toBe('')
+
+    // Repeat add on commit file deduplicates.
+    await guideRow.click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Add to chat', exact: true }).click()
+    expect(await contextSection.locator('[data-context-kind="file"]').count()).toBe(1)
+
+    // Switch to Tree view and add folders within the commit.
+    await commitDetails.getByRole('radio', { name: 'Tree' }).click()
+    await commitDetails.locator('[data-folder="src"]').click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Add to chat', exact: true }).click()
+    expect(await contextSection.locator('[data-context-kind="file"]').count()).toBe(3)
+    expect(await contextSection.textContent()).toContain('alpha.ts')
+    expect(await contextSection.textContent()).toContain('gamma.ts')
+
+    await commitDetails.locator('[data-folder="src/nested"]').click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Add to chat', exact: true }).click()
+    expect(await contextSection.locator('[data-context-kind="file"]').count()).toBe(3)
+
+    // 3. MultiCommitPanel files & folders.
+    await page.getByTestId('chat-context-clear').click()
+    await page.getByTestId('chat-close').click()
+    await page.getByTestId('chat-panel').waitFor({ state: 'detached' })
+
+    const toggle = process.platform === 'darwin' ? 'Meta' : 'Control'
+    await page.getByTestId('graph-row').filter({ hasText: 'Add lib util' }).click({ modifiers: [toggle] })
+    const multiDetails = page.getByTestId('multi-commit-details')
+    await multiDetails.waitFor()
+
+    await multiDetails.locator('[data-folder="lib"]').click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Add to chat', exact: true }).click()
+    await page.getByTestId('chat-panel').waitFor()
+    expect(await contextSection.locator('[data-context-kind="file"]').count()).toBe(1)
+    expect(await contextSection.textContent()).toContain('util.ts')
+
+    await multiDetails.locator('[data-file="docs/guide.md"]').click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Add to chat', exact: true }).click()
+    expect(await contextSection.locator('[data-context-kind="file"]').count()).toBe(2)
+
+    await multiDetails.locator('[data-folder="src"]').click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Add to chat', exact: true }).click()
+    expect(await contextSection.locator('[data-context-kind="file"]').count()).toBe(4)
+    expect(await contextSection.textContent()).toContain('alpha.ts')
+    expect(await contextSection.textContent()).toContain('gamma.ts')
+
+    await page.getByTestId('chat-input').fill('Summarize these selected files')
+    await page.getByTestId('chat-input').press('Enter')
+    await page.getByTestId('chat-approval').waitFor()
+    const sent = JSON.stringify(model.requests[0])
+    expect(sent).toContain('<git-context kind=\\"file\\" path=\\"lib/util.ts\\"')
+    expect(sent).toContain('<git-context kind=\\"file\\" path=\\"docs/guide.md\\"')
+    expect(sent).toContain('<git-context kind=\\"file\\" path=\\"src/alpha.ts\\"')
+    expect(sent).toContain('<git-context kind=\\"file\\" path=\\"src/nested/gamma.ts\\"')
     await page.getByTestId('chat-deny').click()
   })
 

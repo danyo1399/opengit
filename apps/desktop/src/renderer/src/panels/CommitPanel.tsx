@@ -6,10 +6,12 @@ import { DiffFileList } from '@renderer/components/diff/DiffFileList'
 import { useApp } from '@renderer/state/appStore'
 import { checkout, createBranch, createTag } from '@renderer/state/actions'
 import { openProposal } from '@renderer/state/actions/github'
+import { commitFileMenu, commitFolderMenu } from '@renderer/state/actions/fileMenus'
 import { openCommitMenu } from '@renderer/state/actions/menus'
 import { useForge } from '@renderer/state/forge'
 import { useRepoPullRequests } from '@renderer/state/graphGitHub'
 import { useRepo, useRepoStore, type CenterView } from '@renderer/state/repoStore'
+import { openContextMenu } from '@renderer/state/uiStore'
 import { Button, IconButton } from '@renderer/ui/Button'
 import { EmptyState, SegmentedControl } from '@renderer/ui/Misc'
 import { PullRequestPill } from '@renderer/ui/PullRequestPill'
@@ -199,6 +201,8 @@ export function CommitPanel({ sha }: { sha: string }) {
         files={files}
         selected={openFile}
         onSelect={openDiff}
+        onFileContextMenu={(entry, event) => openContextMenu(event, commitFileMenu(store, entry))}
+        onFolderContextMenu={(folderPath, entries, event) => openContextMenu(event, commitFolderMenu(store, folderPath, entries))}
         viewAll={viewAll}
         onViewAllChange={setViewAll}
         allFiles={allFiles?.sha === sha ? allFiles.paths : null}

@@ -55,6 +55,20 @@ export function addFileToChat(store: StoreApi<RepoState>, file: Pick<FileChange,
   })
 }
 
+/** Attach one or more files to the agent chat and open the chat panel. */
+export function addFilesToChat(
+  store: StoreApi<RepoState>,
+  files: readonly Pick<FileChange, 'path' | 'originalPath'>[],
+): void {
+  if (files.length === 0) return
+  const items: AgentGitContext[] = files.map((file) => ({
+    kind: 'file',
+    path: file.path,
+    ...(file.originalPath ? { originalPath: file.originalPath } : {}),
+  }))
+  store.getState().addChatContext(items)
+}
+
 /** Attach a file to the agent chat and prefill a prompt asking the AI chat agent to edit it. */
 export function askAgentToEditFile(
   store: StoreApi<RepoState>,

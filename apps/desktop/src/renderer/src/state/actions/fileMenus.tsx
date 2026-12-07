@@ -1,5 +1,5 @@
 /** Context menus for changed files, submodules and worktrees. */
-import type { FileChange, IgnoreScope, Submodule, Worktree } from '@opengit/core'
+import type { FileChange, FileDiff, IgnoreScope, Submodule, Worktree } from '@opengit/core'
 import type { StoreApi } from 'zustand'
 import { MessageSquarePlus } from 'lucide-react'
 import type { PullRequest } from '@shared/types'
@@ -20,7 +20,7 @@ import {
   stashPaths,
   unstagePaths,
 } from '@renderer/state/actions'
-import { addFileToChat, addWorktreeToChat } from '@renderer/state/actions/chatContext'
+import { addFilesToChat, addFileToChat, addWorktreeToChat } from '@renderer/state/actions/chatContext'
 import { openProposal } from '@renderer/state/actions/github'
 import { tidy } from '@renderer/state/actions/menus'
 import { findWorktreeInCommitGraph, removeWorktree, removeWorktreeAndDeleteBranch, resolveWorktreeSha } from '@renderer/state/actions/worktrees'
@@ -28,6 +28,7 @@ import type { ChangeSide } from '@renderer/panels/FileChangeRow'
 import type { RepoState } from '@renderer/state/repoStore'
 import type { MenuItem } from '@renderer/state/uiStore'
 import { baseName, dirName } from '@renderer/util/format'
+import type { DiffListEntry } from '@renderer/util/fileTree'
 import { newPathError } from '@renderer/util/fileText'
 import { joinPath, samePath } from '@renderer/util/paths'
 import { prompt } from '@renderer/ui/prompt'
@@ -129,6 +130,9 @@ export function folderMenu(
       : side === 'staged'
         ? [{ label: 'Unstage folder', onSelect: () => void unstagePaths(store, paths) }]
         : []),
+    { type: 'separator' },
+    { label: 'Add to chat', icon: <MessageSquarePlus />, disabled: files.length === 0, onSelect: () => addFilesToChat(store, files) },
+    { type: 'separator' },
     { label: `Ignore all files in “${folderPath}/”`, onSelect: () => void ignoreFolder(store, folderPath) },
     ...(side === 'unstaged' || side === 'staged'
       ? [
@@ -150,6 +154,47 @@ export function folderMenu(
     { label: 'Open in editor', onSelect: open(() => api.app.openInEditor(state.path, folderPath, useApp.getState().settings.editor)) },
     { label: 'Open in terminal', onSelect: () => openInTerminal(absolute) },
     { label: 'Create a file in this folder…', onSelect: () => void newFile(store, folderPath) },
+    { type: 'separator' },
+    { label: 'Copy path', onSelect: () => void copyText(folderPath, 'Path') },
+    { label: 'Copy absolute path', onSelect: () => void copyText(absolute, 'Path') },
+  ])
+}
+
+function diffEntryFile(entry: DiffListEntry<FileDiff>): Pick<FileChange, 'path' | 'originalPath'> {
+  const oldPath = entry.diff?.oldPath
+  return {
+    path: entry.path,
+    ...(oldPath && oldPath !== entry.path ? { originalPath: oldPath } : {}),
+  }
+}
+
+/** Menu for a file row in a commit or multi-commit diff file list. */
+export function commitFileMenu(store: StoreApi<RepoState>, entry: DiffListEntry<FileDiff>): MenuItem[] {
+  const state = store.getState()
+  const absolute = joinPath(state.path, entry.path)
+  return tidy([
+    { label: 'Add to chat', icon: <MessageSquarePlus />, onSelect: () => addFileToChat(store, diffEntryFile(entry)) },
+    { type: 'separator' },
+    { label: 'Copy path', onSelect: () => void copyText(entry.path, 'Path') },
+    { label: 'Copy absolute path', onSelect: () => void copyText(absolute, 'Path') },
+  ])
+}
+
+/** Menu for a folder row in a commit or multi-commit diff file tree. */
+export function commitFolderMenu(
+  store: StoreApi<RepoState>,
+  folderPath: string,
+  entries: readonly DiffListEntry<FileDiff>[],
+): MenuItem[] {
+  const state = store.getState()
+  const absolute = joinPath(state.path, folderPath)
+  return tidy([
+    {
+      label: 'Add to chat',
+      icon: <MessageSquarePlus />,
+      disabled: entries.length === 0,
+      onSelect: () => addFilesToChat(store, entries.map(diffEntryFile)),
+    },
     { type: 'separator' },
     { label: 'Copy path', onSelect: () => void copyText(folderPath, 'Path') },
     { label: 'Copy absolute path', onSelect: () => void copyText(absolute, 'Path') },
