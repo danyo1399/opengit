@@ -244,22 +244,22 @@ jobs:
             fi
           done
 
-          pty_node="$(find "$unpacked/resources/app.asar.unpacked/out/node_modules/node-pty" -name 'pty.node' | head -n 1)"
+          pty_node="$(find "$unpacked/resources/app.asar.unpacked/out/node_modules/node-pty" -name 'pty.node' -print -quit)"
           if [[ -z "$pty_node" ]]; then
             echo "::error::Expected unpacked pty.node under $unpacked/resources/app.asar.unpacked/out/node_modules/node-pty"
             exit 1
           fi
 
-          dpkg-deb -c "$deb" | grep -q 'app\.asar\.unpacked/out/node_modules/node-pty/.*pty\.node$'
+          dpkg-deb -c "$deb" | grep 'app\.asar\.unpacked/out/node_modules/node-pty/.*pty\.node$'
 
           abs_appimage="$(cd "$(dirname "$appimage")" && pwd)/$(basename "$appimage")"
           appimage_dir="$(mktemp -d "${RUNNER_TEMP}/appimage-verify.XXXXXX")"
           trap 'rm -rf "$appimage_dir"' EXIT
           chmod +x "$abs_appimage"
           (cd "$appimage_dir" && "$abs_appimage" --appimage-extract >/dev/null)
-          find "$appimage_dir/squashfs-root/resources/app.asar.unpacked/out/node_modules/node-pty" -name 'pty.node' | grep -q 'pty\.node$'
+          find "$appimage_dir/squashfs-root/resources/app.asar.unpacked/out/node_modules/node-pty" -name 'pty.node' | grep 'pty\.node$'
 
-          node -e "require(process.argv[1])" "$pty_node"
+          node -e "require(require('node:path').resolve(process.argv[1]))" "$pty_node"
 
           node --input-type=commonjs - "$unpacked/resources/app.asar.unpacked" <<'EOF'
           const { execFileSync } = require('node:child_process')
@@ -286,9 +286,9 @@ jobs:
             return addons
           }
 
-          const addons = collectAddons(process.argv[1])
+          const addons = collectAddons(process.argv[2])
           if (addons.length === 0) {
-            throw new Error(`No .node addons found under ${process.argv[1]}`)
+            throw new Error(`No .node addons found under ${process.argv[2]}`)
           }
 
           for (const addon of addons) {
@@ -425,7 +425,7 @@ jobs:
           test -x "$RUNNER_TEMP/flatpak-build/files/bin/git"
           test -x "$RUNNER_TEMP/flatpak-build/files/lib/opengit/opengit"
           test -f "$RUNNER_TEMP/flatpak-build/files/lib/opengit/resources/app.asar"
-          find "$RUNNER_TEMP/flatpak-build/files/lib/opengit/resources/app.asar.unpacked" -name '*.node' | grep -q 'pty\.node'
+          find "$RUNNER_TEMP/flatpak-build/files/lib/opengit/resources/app.asar.unpacked" -name '*.node' | grep 'pty\.node'
           grep -q 'MimeType=x-scheme-handler/opengit;' "$RUNNER_TEMP/flatpak-build/files/share/applications/ai.opengit.desktop.desktop"
           flatpak-builder --run "$RUNNER_TEMP/flatpak-build" flatpak/ai.opengit.desktop.yml git --version
 
