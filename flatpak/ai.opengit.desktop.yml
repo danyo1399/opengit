@@ -1,0 +1,97 @@
+id: ai.opengit.desktop
+runtime: org.freedesktop.Platform
+runtime-version: '26.08'
+sdk: org.freedesktop.Sdk
+base: org.electronjs.Electron2.BaseApp
+base-version: '26.08'
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.node24
+command: opengit
+separate-locales: false
+
+finish-args:
+  - --share=ipc
+  - --socket=fallback-x11
+  - --socket=wayland
+  - --device=dri
+  - --share=network
+  - --socket=ssh-auth
+  - --filesystem=home
+  - --talk-name=org.freedesktop.Notifications
+  - --talk-name=org.freedesktop.secrets
+  - --talk-name=org.kde.kwalletd5
+  - --talk-name=org.kde.kwalletd6
+  - --talk-name=org.kde.StatusNotifierWatcher
+  - --env=ELECTRON_OZONE_PLATFORM_HINT=auto
+
+modules:
+  # org.freedesktop.Platform does not include git (only the SDK does), while
+  # curl, openssl, expat, zlib, ca-certificates, openssh, and gnupg are in the Platform.
+  - name: git
+    buildsystem: simple
+    build-commands:
+      - make -j${FLATPAK_BUILDER_N_JOBS} prefix=/app NO_TCLTK=YesPlease NO_PERL=YesPlease NO_GETTEXT=YesPlease NO_RUST=YesPlease INSTALL_SYMLINKS=1
+      - make prefix=/app NO_TCLTK=YesPlease NO_PERL=YesPlease NO_GETTEXT=YesPlease NO_RUST=YesPlease INSTALL_SYMLINKS=1 install
+    sources:
+      - type: archive
+        url: https://mirrors.edge.kernel.org/pub/software/scm/git/git-2.56.1.tar.xz
+        sha256: f0b0bf89264b9bd2e1c640363e7529643989da76281600473c50745cd34a607f
+
+  - name: opengit
+    buildsystem: simple
+    build-options:
+      append-path: /usr/lib/sdk/node24/bin
+      build-args:
+        - --share=network
+      env:
+        npm_config_nodedir: /usr/lib/sdk/node24
+        CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+    build-commands:
+      - |
+        set -euo pipefail
+        export XDG_CACHE_HOME="$PWD/.flatpak-cache"
+        export XDG_DATA_HOME="$PWD/.flatpak-data"
+        export npm_config_cache="$PWD/.flatpak-cache/npm"
+        export PNPM_HOME="$PWD/.flatpak-pnpm-home"
+        mkdir -p "$PWD/.flatpak-bin"
+        cat > "$PWD/.flatpak-bin/pnpm" <<EOF
+        #!/bin/sh
+        exec node "$PWD/.flatpak-pnpm/bin/pnpm.cjs" "\$@"
+        EOF
+        chmod +x "$PWD/.flatpak-bin/pnpm"
+        export PATH="$PWD/.flatpak-bin:$PATH"
+
+        pnpm --version
+        pnpm install --frozen-lockfile
+        npm --prefix apps/desktop pkg set desktopName="ai.opengit.desktop.desktop"
+        pnpm --filter opengit exec electron-vite build
+        node scripts/prepare-install.mjs
+        pnpm --filter opengit exec electron-builder --linux dir --publish never
+
+        unpacked_dir="$(ls -d apps/desktop/release/linux*-unpacked | head -n 1)"
+        test -n "$unpacked_dir"
+        install -dm755 /app/lib/opengit
+        cp -a "$unpacked_dir"/. /app/lib/opengit/
+
+        install -Dm755 flatpak/opengit.sh /app/bin/opengit
+        install -Dm644 flatpak/ai.opengit.desktop.desktop /app/share/applications/ai.opengit.desktop.desktop
+        install -Dm644 flatpak/ai.opengit.desktop.metainfo.xml /app/share/metainfo/ai.opengit.desktop.metainfo.xml
+
+        install -dm755 /app/share/icons/hicolor/512x512/apps
+        ffmpeg -y -v error -i apps/desktop/build/icon.png -vf scale=512:512 /app/share/icons/hicolor/512x512/apps/ai.opengit.desktop.png
+    sources:
+      - type: dir
+        path: ..
+        skip:
+          - .git
+          - .flatpak-builder
+          - node_modules
+          - apps/desktop/node_modules
+          - apps/desktop/out
+          - apps/desktop/release
+          - packages/core/node_modules
+          - flatpak-release
+      - type: archive
+        url: https://registry.npmjs.org/pnpm/-/pnpm-10.25.0.tgz
+        sha256: 0f3726654b0b5e52e5800904de168afc3c667e2abf84bdb06d9ac1386104bd90
+        dest: .flatpak-pnpm

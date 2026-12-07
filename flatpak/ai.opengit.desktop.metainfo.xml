@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>ai.opengit.desktop</id>
+  <name>opengit</name>
+  <summary>Cross-platform Git GUI client</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <developer id="ai.opengit">
+    <name>opengit contributors</name>
+  </developer>
+  <description>
+    <p>
+      opengit is an open source Git client with a graphical interface featuring an interactive
+      commit graph, hunk and line staging, a three-way merge tool, interactive rebase, undo,
+      a fuzzy finder, a built-in terminal, and pull request and issue integration.
+    </p>
+  </description>
+  <launchable type="desktop-id">ai.opengit.desktop.desktop</launchable>
+  <url type="homepage">https://github.com/danyo1399/opengit</url>
+  <url type="bugtracker">https://github.com/danyo1399/opengit/issues</url>
+  <url type="vcs-browser">https://github.com/danyo1399/opengit</url>
+  <categories>
+    <category>Development</category>
+    <category>RevisionControl</category>
+  </categories>
+  <provides>
+    <binary>opengit</binary>
+  </provides>
+  <content_rating type="oars-1.1" />
+  <releases>
+    <release version="0.1.0" date="2026-12-07" />
+  </releases>
+</component>

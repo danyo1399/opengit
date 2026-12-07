@@ -1,0 +1,12 @@
+[Desktop Entry]
+Name=opengit
+GenericName=Git Client
+Comment=A cross-platform Git GUI client
+Exec=opengit %U
+Terminal=false
+Type=Application
+Icon=ai.opengit.desktop
+StartupWMClass=opengit
+Categories=Development;RevisionControl;
+Keywords=git;vcs;diff;merge;commit;
+MimeType=x-scheme-handler/opengit;

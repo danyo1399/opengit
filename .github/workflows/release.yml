@@ -286,9 +286,77 @@ jobs:
             apps/desktop/release/*.AppImage
             apps/desktop/release/*.deb
 
+  build-flatpak:
+    name: Build (Linux x64 Flatpak)
+    needs: [verify, test]
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.verify.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Flatpak and runtimes
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y flatpak flatpak-builder
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user -y --noninteractive flathub \
+            org.freedesktop.Platform//26.08 \
+            org.freedesktop.Sdk//26.08 \
+            org.electronjs.Electron2.BaseApp//26.08 \
+            org.freedesktop.Sdk.Extension.node24//26.08
+
+      - name: Set the version from the tag
+        shell: bash
+        run: |
+          npm --prefix apps/desktop pkg set "version=$VERSION"
+          release_date="$(date -u +%Y-%m-%d)"
+          sed -i -E "s|<release version=\"[^\"]+\" date=\"[^\"]+\" />|<release version=\"${VERSION}\" date=\"${release_date}\" />|" flatpak/ai.opengit.desktop.metainfo.xml
+
+      - name: Build Flatpak bundle
+        shell: bash
+        run: |
+          flatpak-builder \
+            --user \
+            --force-clean \
+            --state-dir="$RUNNER_TEMP/flatpak-state" \
+            --repo="$RUNNER_TEMP/flatpak-repo" \
+            "$RUNNER_TEMP/flatpak-build" \
+            flatpak/ai.opengit.desktop.yml
+
+          mkdir -p flatpak-release
+          flatpak build-bundle \
+            "$RUNNER_TEMP/flatpak-repo" \
+            "flatpak-release/opengit-${VERSION}-x86_64.flatpak" \
+            ai.opengit.desktop \
+            --runtime-repo=https://flathub.org/repo/flathub.flatpakrepo
+
+      - name: Verify Flatpak bundle
+        shell: bash
+        run: |
+          bundle="flatpak-release/opengit-${VERSION}-x86_64.flatpak"
+          if [[ ! -s "$bundle" ]]; then
+            echo "::error::Expected Flatpak bundle at $bundle"
+            exit 1
+          fi
+          test -x "$RUNNER_TEMP/flatpak-build/files/bin/opengit"
+          test -x "$RUNNER_TEMP/flatpak-build/files/bin/git"
+          test -x "$RUNNER_TEMP/flatpak-build/files/lib/opengit/opengit"
+          test -f "$RUNNER_TEMP/flatpak-build/files/lib/opengit/resources/app.asar"
+          find "$RUNNER_TEMP/flatpak-build/files/lib/opengit/resources/app.asar.unpacked" -name '*.node' | grep -q 'pty\.node'
+          grep -q 'MimeType=x-scheme-handler/opengit;' "$RUNNER_TEMP/flatpak-build/files/share/applications/ai.opengit.desktop.desktop"
+          flatpak-builder --run "$RUNNER_TEMP/flatpak-build" flatpak/ai.opengit.desktop.yml git --version
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: opengit-${{ env.VERSION }}-Linux-Flatpak
+          if-no-files-found: error
+          path: flatpak-release/*.flatpak
+
   publish:
     name: Publish release
-    needs: [verify, build]
+    needs: [verify, build, build-flatpak]
     runs-on: ubuntu-latest
     permissions:
       contents: write
