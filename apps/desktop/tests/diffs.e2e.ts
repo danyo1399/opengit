@@ -664,6 +664,24 @@ describe('understanding changes', () => {
       expect(item.textRight).toBeLessThanOrEqual(item.contentRight + 0.5)
     }
 
+    const codePadding = await page
+      .locator('.og-code__line')
+      .first()
+      .evaluate((line) => {
+        const gutter = line.querySelector('.og-code__gutter')!
+        const textEl = line.querySelector('.og-code__text')!
+        const range = document.createRange()
+        range.selectNodeContents(textEl)
+        const textRect = range.getBoundingClientRect()
+        const gutterRect = gutter.getBoundingClientRect()
+        return {
+          paddingLeft: parseFloat(getComputedStyle(textEl).paddingLeft),
+          gapFromGutter: textRect.left - gutterRect.right,
+        }
+      })
+    expect(codePadding.paddingLeft).toBe(14)
+    expect(codePadding.gapFromGutter).toBeGreaterThanOrEqual(13.5)
+
     await page.locator('.og-code').evaluate((element) => {
       element.scrollTop = element.scrollHeight
     })

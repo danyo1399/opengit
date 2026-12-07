@@ -385,5 +385,32 @@ describe('editing files', () => {
     }
     expect(measurements.sample20.text).toBe('20')
     expect(measurements.sample120.text).toBe('120')
+
+    const editorPadding = await page.locator('.og-editor').evaluate((editor) => {
+      const gutter = editor.querySelector('.og-editor__gutter')!
+      const line = editor.querySelector('.og-editor__line')!
+      const input = editor.querySelector('.og-editor__input')!
+      const gutterRect = gutter.getBoundingClientRect()
+      const lineStyle = getComputedStyle(line)
+      const inputRect = input.getBoundingClientRect()
+      const inputStyle = getComputedStyle(input)
+      const range = document.createRange()
+      range.selectNodeContents(line)
+      const textRect = range.getBoundingClientRect()
+      return {
+        linePaddingLeft: parseFloat(lineStyle.paddingLeft),
+        inputPaddingLeft: parseFloat(inputStyle.paddingLeft),
+        inputPaddingRight: parseFloat(inputStyle.paddingRight),
+        textLeft: textRect.left,
+        gutterRight: gutterRect.right,
+        inputContentLeft: inputRect.left + parseFloat(inputStyle.paddingLeft),
+      }
+    })
+    expect(editorPadding.linePaddingLeft).toBe(14)
+    expect(editorPadding.inputPaddingLeft).toBe(14)
+    expect(editorPadding.inputPaddingRight).toBe(0)
+    expect(editorPadding.textLeft - editorPadding.gutterRight).toBeCloseTo(14, 0)
+    expect(Math.abs(editorPadding.textLeft - editorPadding.gutterRight - 14)).toBeLessThanOrEqual(0.5)
+    expect(Math.abs(editorPadding.textLeft - editorPadding.inputContentLeft)).toBeLessThanOrEqual(0.5)
   })
 })

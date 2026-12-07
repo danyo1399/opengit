@@ -43,7 +43,7 @@
 }
 
 .og-code__text {
-  padding-right: 24px;
+  padding: 0 24px 0 14px;
   tab-size: 4;
 }
 
