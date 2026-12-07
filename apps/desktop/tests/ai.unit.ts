@@ -609,6 +609,77 @@ describe('parseConflictProposal and analyzeConflict', () => {
     expect(requestTemperatures).toEqual([0, undefined])
   })
 
+  it('applies temperature in runReadOnlyTask for non-reasoning models, omits when unspecified, and skips reasoning models', async () => {
+    const repoDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-ai-task-temp-'))
+    cleanups.push(() => fs.rm(repoDir, { recursive: true, force: true }))
+
+    const recordedTemperatures: Array<{ hasKey: boolean; value: unknown }> = []
+    const url = await startEndpoint((body) => {
+      recordedTemperatures.push({ hasKey: 'temperature' in body, value: body.temperature })
+      return {
+        body: sseChunks([
+          { choices: [{ index: 0, delta: { role: 'assistant', content: 'OK' }, finish_reason: null }] },
+          { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] },
+        ]),
+      }
+    })
+    const ai: AiSettings = {
+      providers: [
+        {
+          id: 'local',
+          name: 'Local',
+          kind: 'custom',
+          enabled: true,
+          api: 'openai-completions',
+          baseUrl: url,
+          apiKey: '',
+          models: [
+            { id: 'standard', name: 'Standard', reasoning: false },
+            { id: 'thinker', name: 'Thinker', reasoning: true },
+          ],
+        },
+      ],
+      defaultModel: { provider: 'local', id: 'standard' },
+      chatModel: null,
+    }
+    const backend = await makeBackend(ai)
+
+    await backend.runReadOnlyTask({
+      cwd: repoDir,
+      system: 'sys',
+      prompt: 'hi',
+      model: { provider: 'local', id: 'standard' },
+      temperature: 0,
+    })
+    await backend.runReadOnlyTask({
+      cwd: repoDir,
+      system: 'sys',
+      prompt: 'hi',
+      model: { provider: 'local', id: 'standard' },
+      temperature: 0.25,
+    })
+    await backend.runReadOnlyTask({
+      cwd: repoDir,
+      system: 'sys',
+      prompt: 'hi',
+      model: { provider: 'local', id: 'thinker' },
+      temperature: 0,
+    })
+    await backend.runReadOnlyTask({
+      cwd: repoDir,
+      system: 'sys',
+      prompt: 'hi',
+      model: { provider: 'local', id: 'standard' },
+    })
+
+    expect(recordedTemperatures).toEqual([
+      { hasKey: true, value: 0 },
+      { hasKey: true, value: 0.25 },
+      { hasKey: false, value: undefined },
+      { hasKey: false, value: undefined },
+    ])
+  })
+
   it('runs analyzeConflict inside a read-only pi agent session with codebase and git tools', async () => {
     const repoDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-ai-agent-'))
     cleanups.push(() => fs.rm(repoDir, { recursive: true, force: true }))
@@ -643,7 +714,7 @@ describe('parseConflictProposal and analyzeConflict', () => {
     await runGit(['commit', '-q', '-am', 'ours change'])
     await runGit(['merge', 'theirs']).catch(() => {})
 
-    const requests: Array<{ tools: string[]; messages: Array<{ role?: string; content?: unknown }> }> = []
+    const requests: Array<{ tools: string[]; messages: Array<{ role?: string; content?: unknown }>; temperature: unknown }> = []
     let turn = 0
     const url = await startEndpoint((body) => {
       turn++
@@ -653,7 +724,7 @@ describe('parseConflictProposal and analyzeConflict', () => {
             .filter((n): n is string => typeof n === 'string')
         : []
       const messages = Array.isArray(body.messages) ? (body.messages as Array<{ role?: string; content?: unknown }>) : []
-      requests.push({ tools: toolNames, messages })
+      requests.push({ tools: toolNames, messages, temperature: body.temperature })
 
       if (turn === 1) {
         return {
@@ -718,6 +789,7 @@ describe('parseConflictProposal and analyzeConflict', () => {
     expect(proposal.hunks).toEqual([{ index: 0, confidence: 'high', explanation: 'Merged both sides', lines: ['ours', 'theirs'] }])
 
     expect(requests).toHaveLength(2)
+    expect(requests.map((r) => r.temperature)).toEqual([0, 0])
     expect(requests[0]!.tools.sort()).toEqual(['find', 'git', 'grep', 'ls', 'read'])
     expect(requests[0]!.tools).not.toContain('bash')
     expect(requests[0]!.tools).not.toContain('edit')
@@ -726,6 +798,100 @@ describe('parseConflictProposal and analyzeConflict', () => {
     const secondSerialized = JSON.stringify(requests[1]!.messages)
     expect(secondSerialized).toContain('from-helper-ts')
     expect(secondSerialized).toContain('base with helper')
+  })
+
+  it('requests temperature 0 in analyzeConflict and resolveConflict for non-reasoning models, omits for reasoning models, and leaves pullRequestDescription at default', async () => {
+    const repoDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-ai-conflict-temp-'))
+    cleanups.push(() => fs.rm(repoDir, { recursive: true, force: true }))
+    const runGit = (args: string[]) =>
+      new Promise<void>((resolve, reject) => {
+        execFile(
+          'git',
+          args,
+          {
+            cwd: repoDir,
+            env: {
+              ...process.env,
+              GIT_AUTHOR_NAME: 'Test',
+              GIT_AUTHOR_EMAIL: 'test@example.com',
+              GIT_COMMITTER_NAME: 'Test',
+              GIT_COMMITTER_EMAIL: 'test@example.com',
+            },
+          },
+          (err) => (err ? reject(err) : resolve()),
+        )
+      })
+    await runGit(['init', '-q', '-b', 'main'])
+    await fs.writeFile(path.join(repoDir, 'file.txt'), 'base\n')
+    await runGit(['add', 'file.txt'])
+    await runGit(['commit', '-q', '-m', 'base'])
+    await runGit(['checkout', '-q', '-b', 'theirs'])
+    await fs.writeFile(path.join(repoDir, 'file.txt'), 'theirs\n')
+    await runGit(['commit', '-q', '-am', 'theirs'])
+    await runGit(['checkout', '-q', 'main'])
+    await fs.writeFile(path.join(repoDir, 'file.txt'), 'ours\n')
+    await runGit(['commit', '-q', '-am', 'ours'])
+    await runGit(['merge', 'theirs']).catch(() => {})
+
+    const recordedTemperatures: Array<{ hasKey: boolean; value: unknown }> = []
+    let nextContent = JSON.stringify({
+      summary: 'Merged',
+      hunks: [{ index: 0, confidence: 'high', explanation: 'Kept both', resolution: 'ours\ntheirs' }],
+    })
+    const url = await startEndpoint((body) => {
+      recordedTemperatures.push({ hasKey: 'temperature' in body, value: body.temperature })
+      return {
+        body: sseChunks([
+          { choices: [{ index: 0, delta: { role: 'assistant', content: nextContent }, finish_reason: null }] },
+          { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] },
+        ]),
+      }
+    })
+    const ai: AiSettings = {
+      providers: [
+        {
+          id: 'local',
+          name: 'Local',
+          kind: 'custom',
+          enabled: true,
+          api: 'openai-completions',
+          baseUrl: url,
+          apiKey: '',
+          models: [
+            { id: 'standard', name: 'Standard', reasoning: false },
+            { id: 'thinker', name: 'Thinker', reasoning: true },
+          ],
+        },
+      ],
+      defaultModel: { provider: 'local', id: 'standard' },
+      chatModel: null,
+    }
+    const backend = await makeBackend(ai)
+    const api = createAiApi({
+      backend,
+      loadSettings: async () => ({ ...DEFAULT_SETTINGS, ai }),
+      saveSettings: async () => {},
+    })
+
+    await api.analyzeConflict(repoDir, 'file.txt')
+    nextContent = 'ours\ntheirs\n'
+    await api.resolveConflict(repoDir, 'file.txt')
+    nextContent = '## Summary\n- Change\n\n## Testing\n- Tests'
+    await api.pullRequestDescription(repoDir, 'main', 'theirs')
+
+    await backend.syncSettings({ ...ai, defaultModel: { provider: 'local', id: 'thinker' } })
+    nextContent = JSON.stringify({
+      summary: 'Merged',
+      hunks: [{ index: 0, confidence: 'high', explanation: 'Kept both', resolution: 'ours\ntheirs' }],
+    })
+    await api.analyzeConflict(repoDir, 'file.txt')
+
+    expect(recordedTemperatures).toEqual([
+      { hasKey: true, value: 0 },
+      { hasKey: true, value: 0 },
+      { hasKey: false, value: undefined },
+      { hasKey: false, value: undefined },
+    ])
   })
 
   it('enforces maxToolCalls budget in runReadOnlyTask', async () => {

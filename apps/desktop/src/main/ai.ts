@@ -588,6 +588,7 @@ export function createAiApi(context: AiContext): AiApi {
         cwd: repo.rootDir,
         system: RESOLVE_SYSTEM,
         prompt: `File: ${path}\nResolve this conflict. Return the whole file.\n\n${stages.result}`,
+        temperature: 0,
         timeoutMs: TASK_TIMEOUT_MS,
       })
       if (result.truncated) throw new Error(TRUNCATED_CONFLICT_ERROR)
@@ -621,6 +622,7 @@ export function createAiApi(context: AiContext): AiApi {
         cwd: repo.rootDir,
         system: RESOLVE_STRUCTURED_SYSTEM,
         prompt,
+        temperature: 0,
         timeoutMs: TASK_TIMEOUT_MS,
       })
       if (result.truncated) throw new Error(TRUNCATED_CONFLICT_ERROR)

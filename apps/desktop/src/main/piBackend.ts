@@ -541,6 +541,13 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
       sessionManager: sdk.SessionManager.inMemory(req.cwd),
     })
 
+    const temperature = req.temperature
+    if (temperature !== undefined && !rawModel.reasoning) {
+      const baseStreamFn = agent.agent.streamFunction
+      agent.agent.streamFunction = (model, context, streamOptions) =>
+        baseStreamFn(model, context, { ...streamOptions, temperature })
+    }
+
     const timer = setTimeout(() => {
       timedOut = true
       void agent.abort()
