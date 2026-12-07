@@ -7,13 +7,17 @@ import { api, errorMessage } from '@renderer/api/client'
 import { useApp } from '@renderer/state/appStore'
 import {
   copyText,
+  deleteEntry,
   deleteFile,
   discardPaths,
+  duplicateEntry,
   ignoreFile,
   ignoreFolder,
+  moveEntry,
   newFile,
   openFileInDiffTool,
   openInTerminal,
+  renameEntry,
   runOperation,
   saveWorkingTreePatch,
   stagePaths,
@@ -34,7 +38,7 @@ import { joinPath, samePath } from '@renderer/util/paths'
 import { prompt } from '@renderer/ui/prompt'
 
 /** The rules a file can be ignored by: itself, every file with its extension, or everything in its folder. */
-export function ignoreMenu(store: StoreApi<RepoState>, file: FileChange): MenuItem[] {
+export function ignoreMenu(store: StoreApi<RepoState>, file: Pick<FileChange, 'path'>): MenuItem[] {
   const ignore = (scope: IgnoreScope): Pick<MenuItem, 'onSelect'> => ({ onSelect: () => void ignoreFile(store, file, scope) })
   const slash = file.path.lastIndexOf('/')
   const dot = file.path.lastIndexOf('.')
@@ -104,6 +108,46 @@ export function fileMenu(store: StoreApi<RepoState>, file: FileChange, side: 'st
     { label: 'Edit file', onSelect: () => state.openView({ kind: 'file', path: file.path, editing: true }) },
     { label: 'Delete file…', danger: true, onSelect: () => void deleteFile(store, file.path) },
   ])
+}
+
+/** Menu for a clean working-tree file opened in a toolbar view (file or blame). */
+export function workingTreeFileMenu(store: StoreApi<RepoState>, filePath: string): MenuItem[] {
+  const state = store.getState()
+  const absolute = joinPath(state.path, filePath)
+  const open = (service: () => Promise<void>) => () => void service().catch(() => undefined)
+
+  return tidy([
+    { label: 'Add to chat', icon: <MessageSquarePlus />, onSelect: () => addFileToChat(store, { path: filePath }) },
+    { type: 'separator' },
+    { label: 'Ignore', submenu: ignoreMenu(store, { path: filePath }) },
+    { type: 'separator' },
+    { label: 'File history', onSelect: () => state.openView({ kind: 'history', path: filePath }) },
+    { label: 'Blame', onSelect: () => state.openView({ kind: 'blame', path: filePath }) },
+    { type: 'separator' },
+    { label: 'Open in editor', onSelect: open(() => api.app.openInEditor(state.path, filePath, useApp.getState().settings.editor)) },
+    { label: 'Open in default app', onSelect: open(() => api.app.openPath(absolute)) },
+    { label: 'Reveal in file manager', onSelect: () => void api.app.showItemInFolder(absolute) },
+    { type: 'separator' },
+    { label: 'Copy path', onSelect: () => void copyText(filePath, 'Path') },
+    { label: 'Copy absolute path', onSelect: () => void copyText(absolute, 'Path') },
+    { type: 'separator' },
+    { label: 'Rename…', onSelect: () => void renameEntry(store, filePath, 'file') },
+    { label: 'Move to…', onSelect: () => void moveEntry(store, filePath, 'file') },
+    { label: 'Duplicate', onSelect: () => void duplicateEntry(store, filePath) },
+    { type: 'separator' },
+    { label: 'Edit file', onSelect: () => state.openView({ kind: 'file', path: filePath, editing: true }) },
+    { label: 'Delete file…', danger: true, onSelect: () => void deleteEntry(store, filePath, 'file') },
+  ])
+}
+
+/** Menu for the "More file actions" button in `DiffToolbar`: uses `fileMenu` for changed files and `workingTreeFileMenu` otherwise. */
+export function toolbarFileMenu(store: StoreApi<RepoState>, filePath: string, side?: 'staged' | 'unstaged'): MenuItem[] {
+  const file = store.getState().status?.files.find((item) => item.path === filePath)
+  if (file) {
+    const effectiveSide = side ?? (file.staged && !file.unstaged && !file.untracked ? 'staged' : 'unstaged')
+    return fileMenu(store, file, effectiveSide)
+  }
+  return workingTreeFileMenu(store, filePath)
 }
 
 /** Menu for a folder row in the pending changes tree. `files` are the changed files currently shown under it. */

@@ -175,9 +175,18 @@ describe('file explorer panel and editor tools', () => {
     await page.getByTestId('chat-panel').waitFor()
     await page.getByTestId('chat-panel').getByText('utils.ts').waitFor()
 
-    // Open `src/app.ts` and click "Ask AI" to prefill an edit request.
+    // Open `src/app.ts` and check that the toolbar "More file actions" button opens a menu for a clean file.
     await page.locator('[data-explorer-file="src/app.ts"]').click()
     await page.getByTestId('file-title').waitFor()
+    await page.locator('.og-fileview').getByRole('button', { name: 'More file actions' }).click()
+    await page.getByRole('menuitem', { name: 'Copy path' }).waitFor()
+    await page.getByRole('menuitem', { name: 'Reveal in file manager' }).waitFor()
+    await page.getByRole('menuitem', { name: 'Rename…' }).waitFor()
+    await page.getByRole('menuitem', { name: 'Delete file…' }).waitFor()
+    await page.keyboard.press('Escape')
+    await page.getByRole('menuitem', { name: 'Copy path' }).waitFor({ state: 'detached' })
+
+    // Click "Ask AI" to prefill an edit request.
     await page.getByTestId('file-ask-ai-edit').click()
     const chatInput = page.getByTestId('chat-input')
     await expect.poll(() => chatInput.inputValue()).toContain('Edit `src/app.ts`:')

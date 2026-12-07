@@ -8,7 +8,7 @@ import type { DiffViewHandle, HunkActions } from '@renderer/components/diff/diff
 import { useApp } from '@renderer/state/appStore'
 import { applyPatch, discardPaths, stagePaths, unstagePaths } from '@renderer/state/actions'
 import { addDiffSelectionToChat } from '@renderer/state/actions/chatContext'
-import { commitFileMenu, commitFolderMenu, fileMenu } from '@renderer/state/actions/fileMenus'
+import { commitFileMenu, commitFolderMenu, toolbarFileMenu } from '@renderer/state/actions/fileMenus'
 import { useRepo, useRepoStore, type CenterView, type DiffTarget } from '@renderer/state/repoStore'
 import { openContextMenu, openMenuAt } from '@renderer/state/uiStore'
 import { Button, IconButton } from '@renderer/ui/Button'
@@ -78,8 +78,7 @@ export function DiffToolbar({
   const more = (event: ReactMouseEvent<HTMLElement>) => {
     if (!path) return
     const rect = event.currentTarget.getBoundingClientRect()
-    const file = store.getState().status?.files.find((item) => item.path === path)
-    if (file) openMenuAt(rect.left, rect.bottom + 2, fileMenu(store, file, side ?? 'unstaged'))
+    openMenuAt(rect.left, rect.bottom + 2, toolbarFileMenu(store, path, side))
   }
   return (
     <>

@@ -8,13 +8,17 @@ vi.mock('@renderer/api/client', () => ({ api: {}, errorMessage: (error: Error) =
 vi.mock('@renderer/state/appStore', () => ({ useApp: { getState: () => ({ settings: { editor: '' } }) } }))
 vi.mock('@renderer/state/actions', () => ({
   copyText: vi.fn(),
+  deleteEntry: vi.fn(),
   deleteFile: vi.fn(),
   discardPaths: vi.fn(),
+  duplicateEntry: vi.fn(),
   ignoreFile: vi.fn(),
   ignoreFolder: vi.fn(),
+  moveEntry: vi.fn(),
   newFile: vi.fn(),
   openFileInDiffTool: vi.fn(),
   openInTerminal: vi.fn(),
+  renameEntry: vi.fn(),
   runOperation: vi.fn(),
   saveWorkingTreePatch: vi.fn(),
   stagePaths: vi.fn(),
@@ -31,16 +35,18 @@ vi.mock('@renderer/state/actions/worktrees', () => ({
 vi.mock('@renderer/ui/prompt', () => ({ prompt: vi.fn(async () => null) }))
 
 const { addFilesToChat } = await import('@renderer/state/actions/chatContext')
-const { commitFileMenu, commitFolderMenu, folderMenu } = await import('@renderer/state/actions/fileMenus')
+const { commitFileMenu, commitFolderMenu, folderMenu, toolbarFileMenu, workingTreeFileMenu } = await import(
+  '@renderer/state/actions/fileMenus'
+)
 
-function makeStore() {
+function makeStore(files: FileChange[] = []) {
   const addChatContext = vi.fn()
   const state = {
     path: '/repo',
     status: {
       head: { type: 'branch', name: 'main', sha: '1'.repeat(40) },
-      clean: false,
-      files: [],
+      clean: files.length === 0,
+      files,
     },
     addChatContext,
   } as unknown as RepoState
@@ -169,5 +175,69 @@ describe('commitFolderMenu', () => {
     const { store } = makeStore()
     const addItem = commitFolderMenu(store, 'src', []).find((item) => item.label === 'Add to chat')
     expect(addItem?.disabled).toBe(true)
+  })
+})
+
+describe('workingTreeFileMenu and toolbarFileMenu', () => {
+  it('returns working-tree actions for a clean file not in status.files', () => {
+    const { store, addChatContext } = makeStore()
+    const items = toolbarFileMenu(store, 'src/clean.ts')
+    const labels = items.map((item) => item.label).filter((label): label is string => Boolean(label))
+
+    expect(labels).toEqual(
+      expect.arrayContaining([
+        'Add to chat',
+        'Ignore',
+        'File history',
+        'Blame',
+        'Open in editor',
+        'Reveal in file manager',
+        'Copy path',
+        'Copy absolute path',
+        'Rename…',
+        'Move to…',
+        'Duplicate',
+        'Edit file',
+        'Delete file…',
+      ]),
+    )
+    expect(labels).not.toContain('Stage file')
+    expect(labels).not.toContain('Unstage file')
+    expect(labels).not.toContain('Discard changes…')
+
+    const directItems = workingTreeFileMenu(store, 'src/clean.ts')
+    directItems.find((item) => item.label === 'Add to chat')?.onSelect?.()
+    expect(addChatContext).toHaveBeenCalledWith({ kind: 'file', path: 'src/clean.ts' })
+  })
+
+  it('uses fileMenu with unstaged actions for an unstaged file in status.files', () => {
+    const { store } = makeStore([makeChange('src/dirty.ts')])
+    const labels = toolbarFileMenu(store, 'src/dirty.ts')
+      .map((item) => item.label)
+      .filter((label): label is string => Boolean(label))
+
+    expect(labels).toContain('Stage file')
+    expect(labels).toContain('Discard changes…')
+    expect(labels).not.toContain('Unstage file')
+  })
+
+  it('defaults side to staged for a staged-only file when side is omitted', () => {
+    const stagedOnly: FileChange = {
+      path: 'src/staged.ts',
+      indexStatus: 'M',
+      worktreeStatus: ' ',
+      kind: 'modified',
+      staged: true,
+      unstaged: false,
+      untracked: false,
+      conflicted: false,
+    }
+    const { store } = makeStore([stagedOnly])
+    const labels = toolbarFileMenu(store, 'src/staged.ts')
+      .map((item) => item.label)
+      .filter((label): label is string => Boolean(label))
+
+    expect(labels).toContain('Unstage file')
+    expect(labels).not.toContain('Stage file')
   })
 })

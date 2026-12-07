@@ -107,7 +107,7 @@ async function ignoreTarget(store: StoreApi<RepoState>, target: string, scope: I
 }
 
 /** Add an ignore rule for a file to the root `.gitignore`. */
-export async function ignoreFile(store: StoreApi<RepoState>, file: FileChange, scope: IgnoreScope): Promise<void> {
+export async function ignoreFile(store: StoreApi<RepoState>, file: Pick<FileChange, 'path'>, scope: IgnoreScope): Promise<void> {
   await ignoreTarget(store, file.path, scope, file.path)
 }
 
