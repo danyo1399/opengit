@@ -499,7 +499,8 @@ const PR_DETAIL_FIELDS = `body ${PR_BASE_FIELDS}
   labels(first: 30) { nodes { name } }
   commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { nodes { __typename ... on CheckRun { name status conclusion detailsUrl } ... on StatusContext { context state targetUrl } } } } } } }`
 
-const ISSUE_FIELDS = 'number title state stateReason author { login avatarUrl } url createdAt updatedAt labels(first: 20) { nodes { name } } assignees(first: 20) { nodes { login } }'
+const ISSUE_FIELDS =
+  'number title state stateReason author { login avatarUrl } url createdAt updatedAt labels(first: 20) { nodes { name } } assignees(first: 20) { nodes { login } } commentCount: comments { totalCount } thumbsUp: reactions(content: THUMBS_UP) { totalCount }'
 
 const ISSUE_VIEW_FIELDS = `body comments(first: 100) { nodes { author { login } body createdAt url isMinimized } } ${ISSUE_FIELDS}`
 
@@ -516,12 +517,17 @@ export function toGhPullRequest(node: Record<string, unknown>): GhPullRequest {
 /** An issue as GraphQL answers for it, put in the shape `gh` prints: the connections flattened to lists. Pure. */
 export function toGhIssue(node: Record<string, unknown>): GhIssue {
   const listOf = <T>(value: unknown): T[] => ((value as { nodes?: T[] } | null)?.nodes ?? []).filter(Boolean)
+  const commentCount = (node.commentCount as { totalCount?: unknown } | null)?.totalCount
+  const reactionCount = (node.thumbsUp as { totalCount?: unknown } | null)?.totalCount
+  const { commentCount: _c, thumbsUp: _t, ...rest } = node
   return {
-    ...(node as unknown as GhIssue),
+    ...(rest as unknown as GhIssue),
     stateReason: typeof node.stateReason === 'string' ? node.stateReason : '',
     labels: listOf<{ name: string }>(node.labels),
     assignees: listOf<{ login: string }>(node.assignees),
     ...(node.comments !== undefined ? { comments: listOf<NonNullable<GhIssue['comments']>[number]>(node.comments) } : {}),
+    ...(typeof commentCount === 'number' ? { commentCount } : {}),
+    ...(typeof reactionCount === 'number' ? { reactionCount } : {}),
   }
 }
 

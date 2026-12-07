@@ -475,6 +475,10 @@ export interface Issue {
   updatedAt: number
   labels: string[]
   assignees: string[]
+  /** Number of comments on the issue, when the service reports it in list responses. */
+  commentCount?: number
+  /** Number of positive reactions / upvotes on the issue, when the service reports it in list responses. */
+  reactionCount?: number
 }
 
 /** A comment made on an issue. */

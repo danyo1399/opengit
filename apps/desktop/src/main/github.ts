@@ -259,6 +259,8 @@ export interface GhIssue {
   updatedAt: string
   labels: { name: string }[]
   assignees: { login: string }[]
+  commentCount?: number
+  reactionCount?: number
   body?: string
   comments?: { author: { login: string } | null; body: string; createdAt: string; url: string; isMinimized?: boolean }[] | null
 }
@@ -276,6 +278,8 @@ function toIssue(issue: GhIssue): Issue {
     updatedAt: Date.parse(issue.updatedAt),
     labels: (issue.labels ?? []).map((label) => label.name),
     assignees: (issue.assignees ?? []).map((assignee) => assignee.login),
+    ...(typeof issue.commentCount === 'number' ? { commentCount: issue.commentCount } : {}),
+    ...(typeof issue.reactionCount === 'number' ? { reactionCount: issue.reactionCount } : {}),
   }
 }
 

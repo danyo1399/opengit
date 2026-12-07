@@ -124,6 +124,17 @@ export function isGitHub(forge: Proposals | null | undefined): boolean {
   return forge === GITHUB
 }
 
+export type ForgeKind = 'github' | 'gitlab' | 'azure' | 'bitbucket'
+
+/** Which hosting service `forge` represents, or null when unknown. */
+export function forgeKind(forge: Proposals | null | undefined): ForgeKind | null {
+  if (forge === GITHUB) return 'github'
+  if (forge === GITLAB) return 'gitlab'
+  if (forge === AZURE) return 'azure'
+  if (forge === BITBUCKET) return 'bitbucket'
+  return null
+}
+
 const GITLAB: ForgeApi = {
   words: {
     plural: 'Merge requests',

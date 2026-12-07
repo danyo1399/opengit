@@ -43,6 +43,7 @@ export interface TrelloCard {
   board?: { name?: string } | null
   list?: { name?: string } | null
   members?: TrelloMember[] | null
+  badges?: { comments?: number } | null
 }
 
 /** A comment: an action of type `commentCard`, as the API lists a card's actions. */
@@ -74,6 +75,7 @@ export function toIssue(card: TrelloCard): Issue {
     updatedAt: when(card.dateLastActivity),
     labels: (card.labels ?? []).map((label) => label.name ?? '').filter(Boolean),
     assignees: (card.members ?? []).map((member) => member.fullName ?? member.username ?? '').filter(Boolean),
+    ...(typeof card.badges?.comments === 'number' ? { commentCount: card.badges.comments } : {}),
   }
 }
 

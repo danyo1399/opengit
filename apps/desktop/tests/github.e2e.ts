@@ -527,6 +527,72 @@ describe('GitHub pull requests and issues, read through the gh CLI', () => {
     // The issue assigned to the user.
     expect(await section(page, 'Issues assigned to you').innerText()).toContain('Nothing works')
   })
+
+  test('the Launchpad My issues tab lists, filters, scopes, branches, and opens issues', async () => {
+    const fixture = await repository()
+    app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin') })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByRole('tab', { name: 'Launchpad' }).click()
+    await page.getByTestId('launchpad').waitFor()
+    await page.getByTestId('launchpad-repo-repo').waitFor()
+
+    const myIssuesTab = page.getByTestId('launchpad-tab-issues')
+    await myIssuesTab.waitFor()
+    await expect.poll(() => myIssuesTab.innerText()).toContain('1')
+    await myIssuesTab.click()
+
+    const table = page.getByTestId('launchpad-issues-table')
+    await table.waitFor()
+    const row7 = page.getByTestId('launchpad-issue-7')
+    await row7.waitFor()
+    expect(await row7.innerText()).toContain('Nothing works')
+    expect(await row7.innerText()).toContain('#7')
+    expect(await row7.innerText()).toContain('octocat/demo')
+    expect(await row7.innerText()).toContain('Create a branch')
+    expect(await row7.innerText()).toContain('Open in GitHub')
+    expect(await row7.locator('[aria-label="linus"]').count()).toBe(1)
+    expect(await row7.locator('[aria-label="ada"]').count()).toBe(1)
+
+    // Search filters rows live and can be cleared.
+    const search = page.getByTestId('launchpad-issues-search')
+    await search.fill('nonexistent')
+    expect(await page.getByTestId('launchpad-issue-7').count()).toBe(0)
+    expect(await page.getByTestId('launchpad-my-issues').innerText()).toContain('No issues match your filters.')
+    await search.fill('')
+    await row7.waitFor()
+
+    // Scope dropdown switches between Mine, All open, and Closed.
+    await page.getByTestId('launchpad-issues-scope').click()
+    await page.getByRole('menuitem', { name: 'All open' }).click()
+    await page.getByTestId('launchpad-issue-12').waitFor()
+    expect(await page.getByTestId('launchpad-issue-12').innerText()).toContain('Add a dark theme')
+    expect(await page.getByTestId('launchpad-issue-7').count()).toBe(1)
+
+    await page.getByTestId('launchpad-issues-scope').click()
+    await page.getByRole('menuitem', { name: 'Closed' }).click()
+    await page.getByTestId('launchpad-issue-3').waitFor()
+    expect(await page.getByTestId('launchpad-issue-3').innerText()).toContain('The button is grey')
+
+    await page.getByTestId('launchpad-issues-scope').click()
+    await page.getByRole('menuitem', { name: 'Mine' }).click()
+    await row7.waitFor()
+
+    // Create a branch opens the repo tab and prefills the branch name from the issue.
+    await page.getByTestId('launchpad-issue-create-branch-7').click()
+    const branchInput = page.getByRole('dialog').getByLabel('Name')
+    await branchInput.waitFor()
+    expect(await branchInput.inputValue()).toBe('7-nothing-works')
+    await page.getByRole('dialog').getByRole('button', { name: 'Cancel' }).click()
+
+    // Returning to Launchpad -> My issues -> View in OpenGit opens the issue view.
+    await page.getByRole('tab', { name: 'Launchpad' }).click()
+    await page.getByTestId('launchpad-tab-issues').click()
+    await page.getByTestId('launchpad-issue-actions-7').click()
+    await page.getByRole('menuitem', { name: 'View in OpenGit' }).click()
+    await page.getByTestId('issue-view').waitFor()
+    expect(await page.getByTestId('issue-title').innerText()).toContain('Nothing works')
+  })
 })
 
 describe('GitHub issues, read and worked on through the gh CLI', () => {

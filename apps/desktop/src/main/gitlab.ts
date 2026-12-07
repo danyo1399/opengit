@@ -57,6 +57,8 @@ interface GitLabIssue {
   updated_at: string
   closed_at?: string | null
   web_url: string
+  user_notes_count?: number
+  upvotes?: number
   Notes?: GitLabNote[] | null
   notes?: GitLabNote[] | null
 }
@@ -131,6 +133,8 @@ export function toIssue(issue: GitLabIssue): Issue {
     updatedAt: when(issue.updated_at),
     labels: labelNames(issue.labels),
     assignees: usernames(issue.assignees),
+    ...(typeof issue.user_notes_count === 'number' ? { commentCount: issue.user_notes_count } : {}),
+    ...(typeof issue.upvotes === 'number' ? { reactionCount: issue.upvotes } : {}),
   }
 }
 
