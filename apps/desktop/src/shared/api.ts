@@ -72,6 +72,10 @@ import type {
   CreatePullRequestInput,
   AgentInfo,
   AgentPluginInfo,
+  AzureAccount,
+  AzureAccounts,
+  AzureDeviceSignIn,
+  AzureOrganization,
   EditorInfo,
   GitHubAccount,
   GitHubAccounts,
@@ -495,9 +499,9 @@ export interface GitLabApi {
   listIssuesAcross(repoPaths: string[]): Promise<Issue[]>
 }
 
-/** Azure DevOps through the user's own `az` CLI and its Azure DevOps extension; opengit never handles a token there either. */
+/** Azure DevOps through a signed-in account in Preferences (direct REST API), or else the user's own `az` CLI. */
 export interface AzureApi {
-  /** Whether the repository is on Azure DevOps and `az` can be used for it: `slug` names where it is. */
+  /** Whether the repository is on Azure DevOps and signed in (in Preferences or via `az`): `slug` names where it is. */
   connection(repoPath: string): Promise<ForgeConnection>
   /** The repository's pull requests, narrowed as its web list is. */
   listPullRequests(repoPath: string, query: AzurePullRequestQuery): Promise<PullRequest[]>
@@ -516,6 +520,26 @@ export interface AzureApi {
   listPullRequestsAcross(repoPaths: string[]): Promise<PullRequest[]>
   /** The work items assigned to the signed-in user across several repositories. */
   listIssuesAcross(repoPaths: string[]): Promise<Issue[]>
+
+  /** The accounts signed in to in Preferences. Where an organization has none, `az` is used for it. */
+  accounts(): Promise<AzureAccounts>
+  /** Organizations reachable through the signed-in accounts, for listing repositories to clone. */
+  organizations(): Promise<AzureOrganization[]>
+  /** Git repositories across all projects in `organization`, for cloning. */
+  listRepositories(organization: string): Promise<GitHubRepository[]>
+  /**
+   * Sign in with a personal access token for an organization.
+   * Checked with Azure DevOps before it is kept. Takes one object, so that the token is never the detail of the activity log.
+   */
+  signInWithToken(input: { organization: string; token: string }): Promise<AzureAccount>
+  /** Start signing in with Microsoft through the browser: the code to enter at Microsoft's address. */
+  startDeviceSignIn(): Promise<AzureDeviceSignIn>
+  /** Wait until the user has approved the code in the browser, then keep the token. */
+  finishDeviceSignIn(): Promise<AzureAccount>
+  /** Stop waiting for the sign-in under way. */
+  cancelDeviceSignIn(): Promise<void>
+  /** Forget the account identified by `id`. */
+  signOut(id: string): Promise<void>
 }
 
 /** Bitbucket Cloud through its REST API, with the API token git keeps for pushing to it; opengit keeps nothing itself. */

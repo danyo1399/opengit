@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { RefreshCw } from 'lucide-react'
-import type { AgentConfig, AgentInfo, AppInfo, CustomTerminalConfig, EditorInfo, GitHubAccount, GitHubAccounts, GitHubDeviceSignIn, TerminalInfo } from '@shared/types'
+import type { AgentConfig, AgentInfo, AppInfo, AzureAccount, AzureAccounts, AzureDeviceSignIn, CustomTerminalConfig, EditorInfo, GitHubAccount, GitHubAccounts, GitHubDeviceSignIn, TerminalInfo } from '@shared/types'
 import {
   conflictPreventionFor,
   normalizeConflictPrevention,
@@ -34,7 +34,7 @@ import { AgentPluginList, PLUGINS_HINT } from '@renderer/panels/AgentPlugins'
 import { AiPreferences } from '@renderer/panels/AiPreferences'
 import '../styles/preferences.css'
 
-type SectionId = 'general' | 'profiles' | 'graph' | 'diffs' | 'git' | 'tools' | 'config' | 'hooks' | 'lfs' | 'gitflow' | 'conflict-prevention' | 'signing' | 'github' | 'ssh' | 'ai' | 'agents' | 'workspaces' | 'preview' | 'about'
+type SectionId = 'general' | 'profiles' | 'graph' | 'diffs' | 'git' | 'tools' | 'config' | 'hooks' | 'lfs' | 'gitflow' | 'conflict-prevention' | 'signing' | 'github' | 'azure' | 'ssh' | 'ai' | 'agents' | 'workspaces' | 'preview' | 'about'
 
 /** Sections marked `repo` act on the selected or most recently opened repository. */
 const NAV: { id: SectionId; label: string; repo?: boolean }[] = [
@@ -51,6 +51,7 @@ const NAV: { id: SectionId; label: string; repo?: boolean }[] = [
   { id: 'conflict-prevention', label: 'Conflict Prevention', repo: true },
   { id: 'signing', label: 'Commit signing', repo: true },
   { id: 'github', label: 'GitHub' },
+  { id: 'azure', label: 'Azure DevOps' },
   { id: 'ssh', label: 'SSH' },
   { id: 'ai', label: 'AI' },
   { id: 'agents', label: 'Agents' },
@@ -1154,6 +1155,161 @@ function GitHubSection() {
   )
 }
 
+function azureScopeLabel(account: AzureAccount): string {
+  if (account.organization) return account.organization.replace(/^https?:\/\//i, '')
+  if (account.organizations.length > 0) return account.organizations.map((org) => org.replace(/^https?:\/\//i, '')).join(', ')
+  return 'dev.azure.com'
+}
+
+/** How an Azure DevOps account's token was obtained and how it is stored. */
+function azureAccountHint(account: AzureAccount): string {
+  const scope = azureScopeLabel(account)
+  if (account.refused) return `${scope} · Azure DevOps no longer accepts this token, so your az login and your own git credentials are used until you sign in again`
+  return [
+    scope,
+    account.method === 'oauth' ? 'signed in through the browser' : 'signed in with a token',
+    account.encrypted ? 'token encrypted with the OS keychain' : 'token stored in plain text: no OS keychain could be used',
+  ].join(' · ')
+}
+
+/** Signing in to Azure DevOps, through Microsoft in the browser or with a pasted PAT, and out again. */
+function AzureDevOpsSection() {
+  const [state, setState] = useState<AzureAccounts | null>(null)
+  const [error, setError] = useState('')
+  const [device, setDevice] = useState<AzureDeviceSignIn | null>(null)
+  const load = async () => {
+    try {
+      setState(await api.azure.accounts())
+      setError('')
+    } catch (cause) {
+      setError(errorMessage(cause))
+    }
+  }
+  useEffect(() => {
+    void load()
+    return () => void api.azure.cancelDeviceSignIn()
+  }, [])
+
+  const signInThroughBrowser = async () => {
+    try {
+      const started = await api.azure.startDeviceSignIn()
+      setDevice(started)
+      await navigator.clipboard.writeText(started.userCode).catch(() => undefined)
+      await api.app.openExternal(started.verificationUri)
+      const account = await api.azure.finishDeviceSignIn()
+      toast('success', `Signed in to Azure DevOps as ${account.login}`)
+      await load()
+    } catch (cause) {
+      const message = errorMessage(cause)
+      if (!/cancelled/.test(message)) toast('error', 'Could not sign in to Azure DevOps', message)
+    } finally {
+      setDevice(null)
+    }
+  }
+
+  const signInWithToken = async () => {
+    const account = await prompt<AzureAccount>({
+      title: 'Sign in with a token',
+      description:
+        'Paste a personal access token (PAT) created in Azure DevOps User Settings › Personal access tokens with Code (Read & write) and Work Items (Read & write) scopes.',
+      fields: [
+        {
+          name: 'organization',
+          type: 'text',
+          label: 'Organization',
+          placeholder: 'my-org or https://dev.azure.com/my-org',
+          autoFocus: true,
+          hint: 'Your Azure DevOps organization name or URL.',
+        },
+        { name: 'token', type: 'password', label: 'Personal access token' },
+      ],
+      submitLabel: 'Sign in',
+      onSubmit: (values) => api.azure.signInWithToken({ organization: String(values.organization), token: String(values.token) }),
+    })
+    if (!account) return
+    toast('success', `Signed in to ${azureScopeLabel(account)} as ${account.login}`)
+    await load()
+  }
+
+  const signOut = async (account: AzureAccount) => {
+    const label = azureScopeLabel(account)
+    const sure = await confirm({
+      title: `Sign out of ${label}?`,
+      description: 'opengit forgets the token. A PAT stays valid on Azure DevOps until you revoke it there. Where you are signed in with the az CLI, opengit uses that again.',
+      confirmLabel: 'Sign out',
+      danger: true,
+    })
+    if (!sure) return
+    try {
+      await api.azure.signOut(account.id)
+      toast('success', `Signed out of ${label}`)
+      await load()
+    } catch (cause) {
+      toast('error', 'Could not sign out', errorMessage(cause))
+    }
+  }
+
+  const hasBrowserOAuth = state?.accounts.some((account) => account.method === 'oauth' && !account.refused) ?? false
+  return (
+    <Page title="Azure DevOps">
+      <p className="og-muted">
+        Signed in here, opengit shows pull requests and work items, lists repositories to clone, and pushes and pulls over HTTPS, without the Azure CLI. The token is given to
+        opengit&apos;s own git commands for HTTPS remotes on your organizations: your git configuration and keychain are not changed, and git in a terminal is not affected. Where no
+        account is signed in here, opengit uses your az login.
+      </p>
+      {error && <div className="og-error-text">{error}</div>}
+      {!error && !state && <EmptyState title="Loading…" />}
+      {state && state.accounts.length === 0 && <EmptyState title="Not signed in" />}
+      {state?.accounts.map((account) => (
+        <Row key={account.id} label={account.login} hint={azureAccountHint(account)}>
+          <div className="og-pref__inline" data-testid={`azure-account-${account.id}`}>
+            {account.refused && (
+              <span
+                className="og-badge og-badge--danger"
+                title="Azure DevOps no longer accepts this token: it was revoked, or expired. Until you sign in again, opengit uses your az login and your own git credentials."
+              >
+                Sign in again
+              </span>
+            )}
+            <Button size="sm" onClick={() => void signOut(account)}>
+              Sign out
+            </Button>
+          </div>
+        </Row>
+      ))}
+      {device && (
+        <Group title="Waiting for Microsoft">
+          <div data-testid="azure-device-code">
+            <p className="og-muted">
+              Enter this code at <span className="og-pref__mono">{device.verificationUri}</span>, which has opened in your browser. It is on your clipboard too.
+            </p>
+            <p className="og-pref__device-code">{device.userCode}</p>
+          </div>
+          <div className="og-pref__toolbar">
+            <Button onClick={() => void api.app.openExternal(device.verificationUri)}>Open Microsoft again</Button>
+            <Button onClick={() => void api.azure.cancelDeviceSignIn()}>Cancel</Button>
+          </div>
+        </Group>
+      )}
+      {state && !device && (
+        <div className="og-pref__toolbar">
+          {!hasBrowserOAuth && (
+            <Button
+              variant="primary"
+              disabled={!state.deviceFlow}
+              title={state.deviceFlow ? undefined : 'This build has no Entra ID client ID: sign in with a token instead.'}
+              onClick={() => void signInThroughBrowser()}
+            >
+              Sign in with Microsoft…
+            </Button>
+          )}
+          <Button onClick={() => void signInWithToken()}>Sign in with a token…</Button>
+        </div>
+      )}
+    </Page>
+  )
+}
+
 function SshSection() {
   const [keys, setKeys] = useState<SshKey[] | null>(null)
   const [error, setError] = useState('')
@@ -1917,6 +2073,9 @@ export function PreferencesView() {
         break
       case 'github':
         content = <GitHubSection />
+        break
+      case 'azure':
+        content = <AzureDevOpsSection />
         break
       case 'ssh':
         content = <SshSection />

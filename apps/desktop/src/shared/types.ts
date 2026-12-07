@@ -584,6 +584,48 @@ export interface GitHubRepository {
 /** Whether a repository is hosted on a service, and whether its command-line tool can be used for it. The same for GitLab, where `slug` is the repository's full address. */
 export type ForgeConnection = GitHubConnection
 
+/**
+ * An Azure DevOps account opengit holds a token for, signed in from Preferences.
+ * A Microsoft OAuth account is keyed as `'dev.azure.com'` and covers its organizations;
+ * a personal access token is scoped to one organization. The token itself never leaves the main process.
+ */
+export interface AzureAccount {
+  /** Unique key: `'dev.azure.com'` for a Microsoft OAuth account, or `'https://dev.azure.com/{org}'` (lowercased) for an org-scoped account. */
+  id: string
+  /** Organization URL for an org-scoped account (e.g. `'https://dev.azure.com/acme'`), or empty for a Microsoft account spanning multiple organizations. */
+  organization: string
+  /** Organizations accessible to this account (canonical `'https://dev.azure.com/{org}'` URLs). */
+  organizations: string[]
+  login: string
+  /** How the token was got: approved in the browser (Entra ID device flow), or pasted as a PAT. */
+  method: 'oauth' | 'token'
+  /** The token is encrypted with the OS keychain; else it is kept in plain text, as no keychain could be used. */
+  encrypted: boolean
+  /** Azure DevOps refused the token (revoked, or no longer valid): until a new sign-in, `az` and the user's own git credentials are used instead. */
+  refused?: boolean
+}
+
+/** The Azure DevOps accounts opengit is signed in to, and whether signing in through the browser can be offered. */
+export interface AzureAccounts {
+  accounts: AzureAccount[]
+  deviceFlow: boolean
+}
+
+/** A Microsoft sign-in through the browser under way: the code the user enters at the address. */
+export interface AzureDeviceSignIn {
+  userCode: string
+  verificationUri: string
+  /** Epoch milliseconds when the code stops working. */
+  expiresAt: number
+}
+
+/** An Azure DevOps organization reachable by a signed-in account, for listing repositories. */
+export interface AzureOrganization {
+  organization: string
+  name: string
+  login: string
+}
+
 export interface CreatePullRequestInput {
   base: string
   head: string

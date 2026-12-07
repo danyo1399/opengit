@@ -44,7 +44,7 @@ function saveCloneFolder(folder: string): void {
 export async function cloneRepository(url = ''): Promise<void> {
   await prompt({
     title: 'Clone a repository',
-    description: 'Choose one of your GitHub repositories, or paste a URL, and choose where to put it.',
+    description: 'Choose one of your GitHub or Azure DevOps repositories, or paste a URL, and choose where to put it.',
     width: 'lg',
     body: (form) => createElement(RepositoryPicker, { url: String(form.values.url ?? ''), onPick: (picked) => form.setValue('url', picked), onSubmit: form.submit }),
     fields: [

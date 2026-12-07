@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import { Archive, GitFork, Lock, RefreshCw, Search } from 'lucide-react'
-import type { GitHubHost, GitHubRepository } from '@shared/types'
+import type { GitHubRepository } from '@shared/types'
 import { api, errorMessage } from '@renderer/api/client'
 import { useApp } from '@renderer/state/appStore'
 import { useUi } from '@renderer/state/uiStore'
@@ -15,23 +15,32 @@ import './RepositoryPicker.css'
 /** How many rows are drawn at once; a narrower search shows the rest. */
 const SHOWN = 200
 
-/** The repositories listed per host, and the forks per repository, kept while the app runs so that a dialog opens again at once. */
+/** The repositories listed per account, and the forks per repository, kept while the app runs so that a dialog opens again at once. */
 const listed = new Map<string, GitHubRepository[]>()
 
 type Source = 'mine' | 'forks'
 
+interface PickerAccount {
+  id: string
+  provider: 'github' | 'azure'
+  target: string
+  login: string
+  label: string
+  hostLabel: string
+}
+
 /**
- * The repositories of the GitHub accounts signed in to, to pick one to clone
- * or add as a remote: picking one hands its address on, double-clicking one
- * submits the dialog. With `forksOf`, a repository's path, the forks of its
- * GitHub repository can be listed instead.
+ * The repositories of the GitHub and Azure DevOps accounts signed in to, to
+ * pick one to clone or add as a remote: picking one hands its address on,
+ * double-clicking one submits the dialog. With `forksOf`, a repository's path,
+ * the forks of its GitHub repository can be listed instead.
  */
 export function RepositoryPicker({
   url,
   onPick,
   onSubmit,
   forksOf,
-  signInHint = 'Sign in to GitHub to choose from your repositories, or paste a URL below.',
+  signInHint = 'Sign in to GitHub to choose from your repositories, or connect Azure DevOps, or paste a URL below.',
 }: {
   url: string
   onPick: (url: string, repo: GitHubRepository) => void
@@ -40,8 +49,8 @@ export function RepositoryPicker({
   signInHint?: string
 }) {
   const [source, setSource] = useState<Source>(forksOf ? 'forks' : 'mine')
-  const [hosts, setHosts] = useState<GitHubHost[] | null>(null)
-  const [host, setHost] = useState('')
+  const [accounts, setAccounts] = useState<PickerAccount[] | null>(null)
+  const [accountId, setAccountId] = useState('')
   const [repositories, setRepositories] = useState<GitHubRepository[] | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
@@ -50,26 +59,49 @@ export function RepositoryPicker({
   const [highlight, setHighlight] = useState(0)
   const listRef = useRef<HTMLDivElement>(null)
 
-  // The hosts with an account, in Preferences or through `gh`.
   useEffect(() => {
     let live = true
-    api.github
-      .hosts()
-      .then((found) => {
+    Promise.all([api.github.hosts().catch(() => []), api.azure.organizations().catch(() => [])])
+      .then(([ghHosts, azOrgs]) => {
         if (!live) return
-        const signedIn = found.filter((item) => item.login)
-        setHosts(signedIn)
-        setHost((current) => current || signedIn[0]?.host || '')
+        const found: PickerAccount[] = [
+          ...ghHosts.flatMap((item) =>
+            item.login
+              ? [
+                  {
+                    id: `github:${item.host}`,
+                    provider: 'github' as const,
+                    target: item.host,
+                    login: item.login,
+                    label: `${item.login} · ${item.host}`,
+                    hostLabel: item.host,
+                  },
+                ]
+              : [],
+          ),
+          ...azOrgs.map((item) => ({
+            id: `azure:${item.organization}`,
+            provider: 'azure' as const,
+            target: item.organization,
+            login: item.login,
+            label: `${item.login} · dev.azure.com/${item.name}`,
+            hostLabel: `dev.azure.com/${item.name}`,
+          })),
+        ]
+        setAccounts(found)
+        setAccountId((current) => (found.some((item) => item.id === current) ? current : (found[0]?.id ?? '')))
       })
-      .catch(() => live && setHosts([]))
+      .catch(() => live && setAccounts([]))
     return () => {
       live = false
     }
   }, [])
 
-  const load = (name: string, fresh: boolean): (() => void) => {
+  const activeAccount = accounts?.find((item) => item.id === accountId) ?? accounts?.[0] ?? null
+
+  const load = (account: PickerAccount, fresh: boolean): (() => void) => {
     let live = true
-    const key = source === 'forks' && forksOf ? `forks:${forksOf}` : name
+    const key = source === 'forks' && forksOf ? `forks:${forksOf}` : account.id
     const cached = listed.get(key)
     if (cached && !fresh) {
       setRepositories(cached)
@@ -79,7 +111,12 @@ export function RepositoryPicker({
     setLoading(true)
     setError('')
     if (!cached) setRepositories(null)
-    ;(source === 'forks' && forksOf ? api.github.listForks(forksOf) : api.github.listRepositories(name))
+    ;(source === 'forks' && forksOf
+      ? api.github.listForks(forksOf)
+      : account.provider === 'azure'
+        ? api.azure.listRepositories(account.target)
+        : api.github.listRepositories(account.target)
+    )
       .then((found) => {
         listed.set(key, found)
         if (live) setRepositories(found)
@@ -91,12 +128,12 @@ export function RepositoryPicker({
     }
   }
 
-  useEffect(() => (host ? load(host, false) : undefined), [host, source])
+  useEffect(() => (activeAccount ? load(activeAccount, false) : undefined), [activeAccount?.id, source])
 
   const shown = useMemo(() => filterRepositories(repositories ?? [], query), [repositories, query])
   const selected = (repositories ?? []).find((repo) => repo.httpsUrl === url.trim() || repo.sshUrl === url.trim())
 
-  useEffect(() => setHighlight(0), [query, host, source])
+  useEffect(() => setHighlight(0), [query, accountId, source])
   useEffect(() => {
     listRef.current?.querySelector(`[data-index="${highlight}"]`)?.scrollIntoView({ block: 'nearest' })
   }, [highlight])
@@ -120,27 +157,32 @@ export function RepositoryPicker({
     }
   }
 
-  if (hosts === null) {
+  if (accounts === null) {
     return (
       <div className="og-repo-picker__state">
-        <Spinner /> Looking for GitHub accounts…
+        <Spinner /> Looking for accounts…
       </div>
     )
   }
 
-  if (hosts.length === 0) {
+  if (accounts.length === 0) {
+    const openPreferences = (section: 'github' | 'azure') => {
+      useUi.getState().closeDialog(null)
+      useApp.getState().showPreferences(section)
+    }
     return (
       <Banner
         actions={
-          <Button
-            size="sm"
-            onClick={() => {
-              useUi.getState().closeDialog(null)
-              useApp.getState().showPreferences('github')
-            }}
-          >
-            Sign in…
-          </Button>
+          <div style={{ display: 'flex', gap: 6 }}>
+            <Button size="sm" onClick={() => openPreferences('github')}>
+              GitHub…
+            </Button>
+            {!forksOf && (
+              <Button size="sm" onClick={() => openPreferences('azure')}>
+                Azure DevOps…
+              </Button>
+            )}
+          </div>
         }
       >
         {signInHint}
@@ -162,20 +204,26 @@ export function RepositoryPicker({
             onChange={setSource}
           />
         )}
-        {hosts.length > 1 && source === 'mine' && (
+        {accounts.length > 1 && source === 'mine' && activeAccount && (
           <Select
-            aria-label="GitHub account"
+            aria-label="Account"
             className="og-repo-picker__account"
-            value={host}
-            options={hosts.map((item) => ({ value: item.host, label: `${item.login} · ${item.host}` }))}
-            onChange={(event) => setHost(event.target.value)}
+            value={activeAccount.id}
+            options={accounts.map((item) => ({ value: item.id, label: item.label }))}
+            onChange={(event) => setAccountId(event.target.value)}
           />
         )}
         <div className="og-repo-picker__search">
           <Search className="og-repo-picker__search-icon" aria-hidden />
           <input
             className="og-input"
-            placeholder={source === 'forks' ? 'Search forks' : hosts.length > 1 ? 'Search repositories' : `Search ${hosts[0].login}'s repositories on ${hosts[0].host}`}
+            placeholder={
+              source === 'forks'
+                ? 'Search forks'
+                : accounts.length > 1 || !activeAccount
+                  ? 'Search repositories'
+                  : `Search ${activeAccount.login}'s repositories on ${activeAccount.hostLabel}`
+            }
             aria-label="Search repositories"
             autoFocus={!url}
             value={query}
@@ -196,12 +244,19 @@ export function RepositoryPicker({
             if (selected) onPick(cloneUrlOf(selected, next), selected)
           }}
         />
-        <button type="button" className="og-icon-btn" data-tip="List again" aria-label="List repositories again" disabled={loading} onClick={() => load(host, true)}>
+        <button
+          type="button"
+          className="og-icon-btn"
+          data-tip="List again"
+          aria-label="List repositories again"
+          disabled={loading || !activeAccount}
+          onClick={() => activeAccount && load(activeAccount, true)}
+        >
           <RefreshCw className={cx('og-btn__icon', loading && 'og-repo-picker__spin')} aria-hidden />
         </button>
       </div>
 
-      <div className="og-repo-picker__list" ref={listRef} role="listbox" aria-label="GitHub repositories">
+      <div className="og-repo-picker__list" ref={listRef} role="listbox" aria-label="Repositories">
         {error ? (
           <div className="og-repo-picker__state og-error-text" role="alert">
             {error}

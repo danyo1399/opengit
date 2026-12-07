@@ -9,7 +9,15 @@ import { createGitApi, retryingSignIn, type SignInRecovery } from './git'
 import { applyStoredCredentials, checkStoredTokens, createGitHubApi, refusedSignInHint, repositoryAccessHint, stopTokenRefreshTimer } from './github'
 import { createGitHubAccountStore } from './githubAccounts'
 import { createGitLabApi } from './gitlab'
-import { createAzureApi } from './azure'
+import {
+  applyStoredAzureCredentials,
+  azureRepositoryAccessHint,
+  checkStoredAzureTokens,
+  createAzureApi,
+  refusedAzureSignInHint,
+  stopAzureTokenRefreshTimer,
+} from './azure'
+import { createAzureAccountStore } from './azureAccounts'
 import { createBitbucketApi } from './bitbucket'
 import { createJiraApi } from './jira'
 import { createTrelloApi } from './trello'
@@ -57,9 +65,11 @@ export async function startApi(): Promise<ApiHandle> {
   // and the global .gitconfig too where the profile says to.
   await applyActiveIdentity()
 
-  // The tokens of the GitHub accounts signed in to in Preferences reach git before anything fetches.
+  // The tokens of the GitHub and Azure DevOps accounts signed in to in Preferences reach git before anything fetches.
   const githubAccounts = createGitHubAccountStore()
   await applyStoredCredentials(await githubAccounts.list())
+  const azureAccounts = createAzureAccountStore()
+  await applyStoredAzureCredentials(await azureAccounts.list())
 
   // Whether every git call reaches the activity log follows the settings, from the first call on.
   setExtendedActivityLog(initialSettings.extendedActivityLog)
@@ -88,8 +98,15 @@ export async function startApi(): Promise<ApiHandle> {
     },
   })
 
-  // A token GitHub has since refused is set aside, and git tries again with the user's own credentials.
-  const signIn: SignInRecovery = { recover: checkStoredTokens, hint: refusedSignInHint, accessHint: repositoryAccessHint }
+  // A token a provider has since refused is set aside, and git tries again with the user's own credentials.
+  const signIn: SignInRecovery = {
+    recover: async () => {
+      const [gh, az] = await Promise.all([checkStoredTokens(), checkStoredAzureTokens()])
+      return gh || az
+    },
+    hint: async (output) => (await refusedSignInHint(output)) ?? (await refusedAzureSignInHint(output)),
+    accessHint: async (output) => (await repositoryAccessHint(output)) ?? (await azureRepositoryAccessHint(output)),
+  }
 
   const repo: RepoApi = {
     inspect: (dir) => repos.inspect(dir),
@@ -123,7 +140,7 @@ export async function startApi(): Promise<ApiHandle> {
     }),
     github: createGitHubApi({ onHosts: (hosts) => broadcast('github:hosts', { hosts }), accounts: githubAccounts }),
     gitlab: createGitLabApi(),
-    azure: createAzureApi(),
+    azure: createAzureApi({ accounts: azureAccounts }),
     bitbucket: createBitbucketApi({ gitPath: () => git.path }),
     jira: createJiraApi(),
     trello: createTrelloApi(),
@@ -133,16 +150,21 @@ export async function startApi(): Promise<ApiHandle> {
   }
 
   registerApi(api)
-  // A token GitHub revoked while the app was closed is found out now, before a push or a pull runs into it.
+  // A token revoked while the app was closed is found out now, before a push or a pull runs into it.
   void checkStoredTokens().catch((error: unknown) => {
     log.warn('could not check the GitHub tokens', { error })
     recordActivityError({ label: 'GitHub: Check tokens', error })
+  })
+  void checkStoredAzureTokens().catch((error: unknown) => {
+    log.warn('could not check the Azure DevOps tokens', { error })
+    recordActivityError({ label: 'Azure DevOps: Check tokens', error })
   })
   return {
     repos,
     // Shells outlive nothing: ending them here ends the shells the panel started.
     shutdown: () => {
       stopTokenRefreshTimer()
+      stopAzureTokenRefreshTimer()
       terminal.shutdown()
       chat.shutdown()
       aiBackend.shutdown()

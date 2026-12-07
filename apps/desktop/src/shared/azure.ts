@@ -6,11 +6,59 @@
  * repos pr list` takes, as its web list does by its filters. Its work items
  * are asked for in WIQL, the query language of Azure Boards.
  */
+/** The organization, project and repository read from an Azure DevOps remote address. */
 export interface AzureRepo {
   /** The organization as `az` names it: `https://dev.azure.com/{organization}`. */
   organization: string
   project: string
   repository: string
+}
+
+const ORG_NAME = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/i
+
+/**
+ * The Azure DevOps organization name read from a bare name (`acme`), an address
+ * on `dev.azure.com` (`https://dev.azure.com/acme/...`, `dev.azure.com/acme`),
+ * or an older `visualstudio.com` host (`https://acme.visualstudio.com/...`);
+ * null when none is named. Pure.
+ */
+export function azureOrgName(input: string): string | null {
+  const trimmed = input.trim()
+  if (!trimmed) return null
+  if (!/[:/]/.test(trimmed) && !trimmed.includes('.')) {
+    return ORG_NAME.test(trimmed) ? trimmed : null
+  }
+  const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`
+  let parsed: URL
+  try {
+    parsed = new URL(withScheme)
+  } catch {
+    return null
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null
+  const host = parsed.hostname.toLowerCase()
+  if (host === 'dev.azure.com') {
+    const first = parsed.pathname.split('/').filter(Boolean)[0]
+    return first && ORG_NAME.test(first) ? first : null
+  }
+  if (host.endsWith('.visualstudio.com')) {
+    const org = host.slice(0, -'.visualstudio.com'.length)
+    return ORG_NAME.test(org) ? org : null
+  }
+  return null
+}
+
+/** Canonical organization URL (`https://dev.azure.com/{org}`), or null when `input` is not an Azure DevOps organization. */
+export function normalizeAzureOrganization(input: string): string | null {
+  const org = azureOrgName(input)
+  return org ? `https://dev.azure.com/${org}` : null
+}
+
+/** Whether two organization names or URLs refer to the same Azure DevOps organization. */
+export function sameAzureOrganization(a: string, b: string): boolean {
+  const orgA = azureOrgName(a)
+  const orgB = azureOrgName(b)
+  return Boolean(orgA && orgB && orgA.toLowerCase() === orgB.toLowerCase())
 }
 
 /** A project or a repository as it is written in an address: spaces and the like are escaped there. */
@@ -165,6 +213,9 @@ export const WORK_ITEM_COLUMNS = [
   '[System.ChangedDate]',
   '[System.Tags]',
 ]
+
+/** Work item field reference names without WIQL brackets, for REST batch reads. */
+export const WORK_ITEM_FIELD_NAMES: readonly string[] = WORK_ITEM_COLUMNS.map((col) => col.replace(/^\[|\]$/g, ''))
 
 /** The states in which a work item is over, named as the processes of Azure Boards name them. */
 const DONE = ['Closed', 'Done', 'Removed', 'Completed']

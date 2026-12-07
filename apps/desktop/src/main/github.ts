@@ -16,7 +16,7 @@ import { pooled } from './concurrency'
 import { findExecutable } from './tooling'
 import { githubPage, githubSlug, hostOf, isEnterpriseHost, setGitHubHosts, type IssueState } from '../shared/github'
 import * as client from './githubClient'
-import { applyGitCredentials, withdrawGitCredential } from './gitCredentials'
+import { setGitCredentialSource, withdrawGitCredential } from './gitCredentials'
 import type { GitHubAccountStore, StoredGitHubAccount } from './githubAccounts'
 
 /**
@@ -615,7 +615,8 @@ async function credentialFor(host: string): Promise<(client.Credential & { login
 
 /** Give opengit's own git commands the tokens of the accounts, for HTTPS to their hosts; a refused token is left out. */
 export async function applyStoredCredentials(accounts: readonly StoredGitHubAccount[]): Promise<void> {
-  applyGitCredentials(
+  setGitCredentialSource(
+    'github',
     accounts.filter((account) => !isRefused(account)).map((account) => ({ url: client.gitCredentialUrl(account.host), username: account.login, token: account.token })),
     core.setGitEnv,
   )

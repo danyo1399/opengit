@@ -12,11 +12,15 @@
  * reads, so that it is not part of the command line `ps` shows.
  */
 
-/** A token to give git for every HTTPS address under `url`, e.g. `https://github.com`. */
+/** A token to give git for every HTTPS address under `url`, e.g. `https://github.com` or `https://dev.azure.com/acme`. */
 export interface CredentialGrant {
   url: string
   username: string
   token: string
+  /** `'basic'` (default) uses a credential helper; `'bearer'` sends `http.<url>.extraHeader` with `Authorization: Bearer`. */
+  auth?: 'basic' | 'bearer'
+  /** Emit `credential.<origin>.useHttpPath = true` when matching path-scoped URLs such as `https://dev.azure.com/{org}`. */
+  useHttpPath?: boolean
 }
 
 /** Names of the variables that carry the `n`th grant's username and token to its helper. */
@@ -49,8 +53,29 @@ export function gitCredentialEnv(grants: readonly CredentialGrant[], inherited: 
     env[`GIT_CONFIG_VALUE_${index}`] = value
     index += 1
   }
+  const pathOrigins = new Set<string>()
+  for (const grant of grants) {
+    try {
+      const parsed = new URL(grant.url)
+      if (grant.useHttpPath === true || parsed.pathname.replace(/\/+$/, '') !== '') {
+        pathOrigins.add(`${parsed.protocol}//${parsed.host}`)
+      }
+    } catch {
+      // Ignore malformed URLs; they cannot match origin-level useHttpPath.
+    }
+  }
+  for (const origin of pathOrigins) {
+    add(`credential.${origin}.useHttpPath`, 'true')
+  }
   grants.forEach((grant, n) => {
-    const key = `credential.${grant.url.replace(/\/+$/, '')}.helper`
+    const normalized = grant.url.replace(/\/+$/, '')
+    const key = `credential.${normalized}.helper`
+    if ((grant.auth ?? 'basic') === 'bearer') {
+      // Empty the helper list for this URL while the bearer grant is active so a revoked token fails instead of silently falling back before retryingSignIn runs.
+      add(key, '')
+      add(`http.${normalized}.extraHeader`, `Authorization: Bearer ${grant.token}`)
+      return
+    }
     // An empty helper empties the list git has gathered so far for the address.
     add(key, '')
     add(key, helperCommand(n))
@@ -67,6 +92,9 @@ let applied = new Set<string>()
 /** What was last given, so that one grant can be taken back alone. */
 let given: { grants: readonly CredentialGrant[]; setEnv: (env: Record<string, string | undefined>) => void; inherited: Record<string, string | undefined> } | null = null
 
+/** Grants registered per provider (`'github'`, `'azure'`, …) so updating one provider keeps the others' grants intact. */
+const sources = new Map<string, readonly CredentialGrant[]>()
+
 /**
  * Give `setEnv` (the engine's `setGitEnv`) what the grants come to, removing
  * what an earlier call set and this one does not.
@@ -80,6 +108,21 @@ export function applyGitCredentials(grants: readonly CredentialGrant[], setEnv: 
 }
 
 /**
+ * Replace the credential grants for `source` and reapply the combined grants
+ * of all registered providers.
+ */
+export function setGitCredentialSource(
+  source: string,
+  grants: readonly CredentialGrant[],
+  setEnv: (env: Record<string, string | undefined>) => void,
+  inherited: Record<string, string | undefined> = process.env,
+): void {
+  if (grants.length > 0) sources.set(source, [...grants])
+  else sources.delete(source)
+  applyGitCredentials([...sources.values()].flat(), setEnv, inherited)
+}
+
+/**
  * Stop giving git `token`, which the host has refused: git then asks the
  * user's own credential helpers for that host, as where no account is signed
  * in. Says whether the token was being given.
@@ -88,6 +131,11 @@ export function withdrawGitCredential(token: string): boolean {
   if (!given) return false
   const grants = given.grants.filter((grant) => grant.token !== token)
   if (grants.length === given.grants.length) return false
+  for (const [source, list] of sources) {
+    const filtered = list.filter((grant) => grant.token !== token)
+    if (filtered.length > 0) sources.set(source, filtered)
+    else sources.delete(source)
+  }
   applyGitCredentials(grants, given.setEnv, given.inherited)
   return true
 }
