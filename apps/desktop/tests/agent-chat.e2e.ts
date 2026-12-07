@@ -1425,4 +1425,158 @@ describe('agent chat', () => {
     expect(conflictPayload).toContain('from topic branch')
     expect(conflictPayload).toContain('Conflict comparison:')
   })
+
+  test('queues messages pinned to the bottom of the chat so earlier items move up, and supports removing them', async () => {
+    let releaseFirst!: () => void
+    const firstHold = new Promise<void>((resolve) => {
+      releaseFirst = resolve
+    })
+    const model = await standInAgentModel({
+      streamText: async (emit, { index, messages }) => {
+        if (index === 0) {
+          emit('Working on the first task…')
+          await firstHold
+          emit(' First task done.')
+          return
+        }
+        const lastUser = messages.filter((m) => m.role === 'user').at(-1)
+        const content = lastUser?.content
+        const text =
+          typeof content === 'string'
+            ? content
+            : Array.isArray(content)
+              ? content
+                  .filter((part): part is { type?: string; text?: string } => Boolean(part && typeof part === 'object'))
+                  .filter((part) => part.type === 'text' && typeof part.text === 'string')
+                  .map((part) => part.text!)
+                  .join('')
+              : JSON.stringify(content ?? '')
+        emit(`Handled queued: ${text}`)
+      },
+    })
+    cleanups.push(model.close)
+
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+    })
+
+    app = await launchApp({ openPath: fixture.dir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await configureAi(page, model.url, 'stand-in', 'openai', 'stand-in-key')
+    await page.getByTestId('toolbar-chat').click()
+    await expect.poll(() => page.getByTestId('chat-model').inputValue()).toBe('standin/stand-in')
+
+    // Start the first turn and hold it open.
+    await page.getByTestId('chat-input').fill('First task')
+    await page.getByTestId('chat-input').press('Enter')
+    await page.getByText('Working on the first task…').waitFor()
+    await expect.poll(() => page.getByTestId('chat-send').textContent()).toBe('Queue')
+
+    // Queue the first follow-up: dock appears pinned between transcript and composer with a nearby Steer button.
+    await page.getByTestId('chat-input').fill('Follow-up one')
+    await page.getByTestId('chat-input').press('Enter')
+
+    const queuedDock = page.getByTestId('chat-queued')
+    await queuedDock.waitFor()
+    const queuedItems = queuedDock.getByTestId('chat-queued-item')
+    await expect.poll(() => queuedItems.count()).toBe(1)
+
+    const transcriptBox = await page.getByTestId('chat-transcript').boundingBox()
+    const dockBox1 = await queuedDock.boundingBox()
+    const composerBox = await page.getByTestId('chat-composer').boundingBox()
+    const firstItemBox1 = await queuedItems.nth(0).boundingBox()
+    const steerBtnBox = await queuedItems.nth(0).getByTestId('chat-queued-steer').boundingBox()
+    expect(transcriptBox).not.toBeNull()
+    expect(dockBox1).not.toBeNull()
+    expect(composerBox).not.toBeNull()
+    expect(firstItemBox1).not.toBeNull()
+    expect(steerBtnBox).not.toBeNull()
+    expect(dockBox1!.y).toBeGreaterThanOrEqual(transcriptBox!.y + transcriptBox!.height - 2)
+    expect(dockBox1!.y + dockBox1!.height).toBeLessThanOrEqual(composerBox!.y + 2)
+    expect(steerBtnBox!.x).toBeGreaterThan(firstItemBox1!.x)
+
+    // Queue a second follow-up: the dock stays pinned at the bottom while "Follow-up one" moves up the page.
+    await page.getByTestId('chat-input').fill('Follow-up two')
+    await page.getByTestId('chat-input').press('Enter')
+    await expect.poll(() => queuedItems.count()).toBe(2)
+
+    const firstItemBox2 = await queuedItems.nth(0).boundingBox()
+    const secondItemBox = await queuedItems.nth(1).boundingBox()
+    expect(firstItemBox2).not.toBeNull()
+    expect(secondItemBox).not.toBeNull()
+    expect(firstItemBox2!.y).toBeLessThan(firstItemBox1!.y)
+    expect(secondItemBox!.y).toBeGreaterThan(firstItemBox2!.y)
+    await app.screenshot('agent-chat-queued-messages')
+
+    // Remove the second queued message before it runs.
+    await queuedItems.nth(1).getByTestId('chat-queued-remove').click()
+    await expect.poll(() => queuedItems.count()).toBe(1)
+
+    // Releasing the first turn automatically runs "Follow-up one" and clears the queued dock.
+    releaseFirst()
+    await page.getByText('Handled queued: Follow-up one').waitFor()
+    await page.getByTestId('chat-stop').waitFor({ state: 'detached' })
+    await queuedDock.waitFor({ state: 'detached' })
+    expect(model.requests.length).toBe(2)
+    const userTexts = await page.getByTestId('chat-user').allTextContents()
+    expect(userTexts.some((t) => t.includes('Follow-up one'))).toBe(true)
+    expect(userTexts.some((t) => t.includes('Follow-up two'))).toBe(false)
+  })
+
+  test('steers an active run with a queued message via its Steer button', async () => {
+    const model = await standInAgentModel()
+    cleanups.push(model.close)
+
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+    })
+
+    app = await launchApp({ openPath: fixture.dir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await configureAi(page, model.url, 'stand-in', 'openai', 'stand-in-key')
+    await page.getByTestId('toolbar-chat').click()
+    await expect.poll(() => page.getByTestId('chat-model').inputValue()).toBe('standin/stand-in')
+
+    // Start a tool-calling turn that pauses on approval.
+    await page.getByTestId('chat-input').fill('What does echo print?')
+    await page.getByTestId('chat-input').press('Enter')
+    await page.getByTestId('chat-approval').waitFor()
+
+    // Queue two follow-up messages while waiting for approval.
+    await page.getByTestId('chat-input').fill('Wait for later')
+    await page.getByTestId('chat-input').press('Enter')
+    await page.getByTestId('chat-input').fill('Steer me now')
+    await page.getByTestId('chat-input').press('Enter')
+
+    const queuedItems = page.getByTestId('chat-queued-item')
+    await expect.poll(() => queuedItems.count()).toBe(2)
+
+    // Steer the second queued message immediately.
+    const steerTarget = queuedItems.filter({ hasText: 'Steer me now' })
+    await steerTarget.getByTestId('chat-queued-steer').click()
+    await expect.poll(() => steerTarget.getAttribute('data-steering')).toBe('true')
+    expect(await steerTarget.getByTestId('chat-queued-steer').textContent()).toContain('Steering…')
+    await app.screenshot('agent-chat-queued-steering')
+
+    // Allowing the waiting tool finishes the step and delivers the steered message right away, before "Wait for later".
+    await page.getByTestId('chat-allow').click()
+    await page.getByTestId('chat-stop').waitFor({ state: 'detached' })
+    await page.getByTestId('chat-queued').waitFor({ state: 'detached' })
+
+    const userTexts = await page.getByTestId('chat-user').allTextContents()
+    expect(userTexts.length).toBeGreaterThanOrEqual(3)
+    const steerIdx = userTexts.findIndex((t) => t.includes('Steer me now'))
+    const laterIdx = userTexts.findIndex((t) => t.includes('Wait for later'))
+    expect(steerIdx).toBeGreaterThan(0)
+    expect(laterIdx).toBeGreaterThan(steerIdx)
+
+    // Confirm the steered message was included in the model request immediately following the tool execution.
+    expect(model.requests.length).toBeGreaterThanOrEqual(3)
+    expect(JSON.stringify(model.requests[1])).toContain('Steer me now')
+    expect(JSON.stringify(model.requests[2])).toContain('Wait for later')
+  })
 })

@@ -3,7 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { createAgentChatApi } from '../src/main/agentChat'
-import type { AgentChatSessionHandle, AiBackend, CreateChatSessionOptions } from '../src/main/aiBackend'
+import type { AgentChatSessionEvent, AgentChatSessionHandle, AiBackend, CreateChatSessionOptions } from '../src/main/aiBackend'
 import {
   applyAgentChatEvent,
   EMPTY_TRANSCRIPT,
@@ -245,6 +245,57 @@ describe('agent chat transcript', () => {
       [9, 'tool', false],
       [10, 'assistant', true],
     ])
+  })
+
+  it('tracks queued messages, steering promotion, removal, and preserves remaining queue when a user turn starts', () => {
+    let transcript = fold([
+      { type: 'user', text: 'first', at: 1_000 },
+      { type: 'text', delta: 'working', at: 1_100 },
+      { type: 'queued', id: 'q1', text: 'follow up 1', at: 1_200 },
+      { type: 'queued', id: 'q2', text: 'follow up 2', attachments: [{ name: 'a.txt', path: '/a.txt' }], at: 1_300 },
+    ])
+    expect(transcript.queued).toEqual([
+      { id: 'q1', text: 'follow up 1' },
+      { id: 'q2', text: 'follow up 2', attachments: [{ name: 'a.txt', path: '/a.txt' }] },
+    ])
+
+    transcript = applyAgentChatEvent(transcript, { type: 'queued_steering', id: 'q2', at: 1_400 })
+    expect(transcript.queued).toEqual([
+      { id: 'q1', text: 'follow up 1' },
+      { id: 'q2', text: 'follow up 2', attachments: [{ name: 'a.txt', path: '/a.txt' }], steering: true },
+    ])
+
+    // Delivering steered q2 removes q2 and starts its user item while keeping q1 queued.
+    transcript = fold(
+      [
+        { type: 'queued_removed', id: 'q2', at: 1_500 },
+        { type: 'user', text: 'follow up 2', attachments: [{ name: 'a.txt', path: '/a.txt' }], at: 1_500 },
+      ],
+      transcript,
+    )
+    expect(transcript.queued).toEqual([{ id: 'q1', text: 'follow up 1' }])
+    expect(transcript.busy).toBe(true)
+    expect(transcript.activityStartedAt).toBe(1_500)
+    expect(transcript.items.at(-2)).toMatchObject({ kind: 'assistant', text: 'working', streaming: false })
+    expect(transcript.items.at(-1)).toEqual({ kind: 'user', text: 'follow up 2', attachments: [{ name: 'a.txt', path: '/a.txt' }] })
+
+    // Removing the last queued message omits `queued` from transcript.
+    transcript = applyAgentChatEvent(transcript, { type: 'queued_removed', id: 'q1', at: 1_600 })
+    expect(transcript.queued).toBeUndefined()
+    expect('queued' in transcript).toBe(false)
+
+    // Settling clears queued messages as well.
+    const withQueued = fold([
+      { type: 'user', text: 'hi', at: 1_000 },
+      { type: 'queued', id: 'q3', text: 'later', at: 1_100 },
+    ])
+    const settled = applyAgentChatEvent(withQueued, { type: 'settled', aborted: false, at: 1_200 })
+    expect(settled.queued).toBeUndefined()
+    expect(settled.busy).toBe(false)
+
+    const sanitized = sanitizePersistedTranscript(withQueued)
+    expect(sanitized.queued).toBeUndefined()
+    expect(sanitized.busy).toBe(false)
   })
 })
 
@@ -628,10 +679,12 @@ describe('createAgentChatApi multi-session manager and persistence', () => {
 
   function createMockBackend(opts: {
     aiTitle?: string
-    onPrompt?: (sessionId: string, message: string, emit: (event: AgentChatEvent) => void, beforeToolCall: CreateChatSessionOptions['beforeToolCall']) => Promise<void>
+    onPrompt?: (sessionId: string, message: string, emit: (event: AgentChatSessionEvent) => void, beforeToolCall: CreateChatSessionOptions['beforeToolCall']) => Promise<void>
+    onSteer?: (sessionId: string, message: string, emit: (event: AgentChatSessionEvent) => void) => Promise<void> | void
   } = {}) {
     const model: AgentModelInfo = { provider: 'mock', providerName: 'Mock', id: 'm1', name: 'Mock Model', images: true }
     const createdOptions: CreateChatSessionOptions[] = []
+    const steerCalls: Array<{ sessionId: string; message: string }> = []
     let completeCount = 0
 
     const backend: AiBackend = {
@@ -648,12 +701,13 @@ describe('createAgentChatApi multi-session manager and persistence', () => {
       shutdown: () => undefined,
       createChatSession: async (sessionOpts) => {
         createdOptions.push(sessionOpts)
-        const listeners = new Set<(event: AgentChatEvent) => void>()
-        const emit = (event: AgentChatEvent) => {
+        const listeners = new Set<(event: AgentChatSessionEvent) => void>()
+        const emit = (event: AgentChatSessionEvent) => {
           for (const listener of listeners) listener(event)
         }
         const sessionFile = sessionOpts.sessionFile ?? (sessionOpts.sessionDir ? path.join(sessionOpts.sessionDir, `${sessionOpts.sessionId ?? 's'}.jsonl`) : undefined)
         let streaming = false
+        let queuedSteerCount = 0
         const handle: AgentChatSessionHandle = {
           model,
           get isStreaming() {
@@ -683,8 +737,16 @@ describe('createAgentChatApi multi-session manager and persistence', () => {
               streaming = false
             }
           },
-          steer: async () => undefined,
+          steer: async (message) => {
+            queuedSteerCount++
+            steerCalls.push({ sessionId: sessionOpts.sessionId ?? '', message })
+            await opts.onSteer?.(sessionOpts.sessionId ?? '', message, emit)
+          },
+          clearQueue: () => {
+            queuedSteerCount = 0
+          },
           abort: async () => {
+            queuedSteerCount = 0
             streaming = false
             emit({ type: 'settled', aborted: true })
           },
@@ -692,10 +754,11 @@ describe('createAgentChatApi multi-session manager and persistence', () => {
           syncModel: async () => undefined,
           dispose: () => undefined,
         }
+        void queuedSteerCount
         return handle
       },
     }
-    return { backend, createdOptions }
+    return { backend, createdOptions, steerCalls }
   }
 
   it('keeps drafts hidden until prompted, runs concurrent sessions, and auto-titles', async () => {
@@ -1018,6 +1081,154 @@ describe('createAgentChatApi multi-session manager and persistence', () => {
     await chat.api.delete(cwdA, sessionA.id)
     releaseFirst()
     expect(await chat.api.listRunning()).toEqual([])
+  })
+
+  it('queues messages while busy, drains them in order, and supports steering and removal', async () => {
+    const storageDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-chat-queue-'))
+    let chat: ReturnType<typeof createAgentChatApi> | null = null
+    cleanups.push(async () => {
+      chat?.shutdown()
+      if (chat) await chat.flush()
+      await fs.rm(storageDir, { recursive: true, force: true })
+    })
+
+    let releaseFirst!: () => void
+    const firstHold = new Promise<void>((resolve) => {
+      releaseFirst = resolve
+    })
+    const promptedOrder: string[] = []
+    const events: AgentChatEvent[] = []
+    let emitActive: ((event: AgentChatSessionEvent) => void) | null = null
+
+    const { backend, steerCalls } = createMockBackend({
+      onPrompt: async (_id, message, emit) => {
+        emitActive = emit
+        promptedOrder.push(message)
+        if (message === 'first') {
+          emit({ type: 'text', delta: 'Working on first' })
+          await firstHold
+        } else {
+          emit({ type: 'text', delta: `Done: ${message}` })
+        }
+        emit({ type: 'message_end' })
+        emit({ type: 'settled', aborted: false })
+      },
+      onSteer: async (_id, _message, emit) => {
+        emitActive = emit
+      },
+    })
+
+    chat = createAgentChatApi({
+      backend,
+      storageDir: () => storageDir,
+      emitEvent: (name, payload) => {
+        if (name === 'chat:event') {
+          events.push((payload as { event: AgentChatEvent }).event)
+        }
+      },
+    })
+
+    const cwd = '/tmp/repo-queue'
+    const session = await chat.api.create(cwd)
+
+    // Start first turn and hold it open.
+    await chat.api.prompt(cwd, 'first', [], session.id)
+    await viWaitFor(() => (promptedOrder.includes('first') ? true : undefined))
+
+    // Queue three follow-up messages; none should call handle.prompt or steer yet.
+    await chat.api.prompt(cwd, 'q1', [], session.id)
+    await chat.api.prompt(cwd, 'q2', [], session.id)
+    await chat.api.prompt(cwd, 'q3', [], session.id)
+    expect(steerCalls).toEqual([])
+    expect(promptedOrder).toEqual(['first'])
+
+    const queuedState = await chat.api.open(cwd, session.id)
+    expect(queuedState.transcript.queued?.map((q) => q.text)).toEqual(['q1', 'q2', 'q3'])
+
+    // Remove q3 before it runs.
+    const q3Id = queuedState.transcript.queued![2].id
+    await chat.api.removeQueued(cwd, q3Id, session.id)
+    expect((await chat.api.open(cwd, session.id)).transcript.queued?.map((q) => q.text)).toEqual(['q1', 'q2'])
+
+    // Promote q2 via steerQueued: it enters steering state immediately without calling prompt.
+    const q2Id = queuedState.transcript.queued![1].id
+    await chat.api.steerQueued(cwd, q2Id, session.id)
+    expect(steerCalls).toEqual([{ sessionId: session.id, message: 'q2' }])
+    expect((await chat.api.open(cwd, session.id)).transcript.queued).toEqual([
+      { id: queuedState.transcript.queued![0].id, text: 'q1' },
+      { id: q2Id, text: 'q2', steering: true },
+    ])
+
+    // When the backend delivers the steer, q2 leaves the queued dock and enters transcript.items.
+    emitActive!({ type: 'steer_delivered' })
+    const afterSteer = await chat.api.open(cwd, session.id)
+    expect(afterSteer.transcript.queued?.map((q) => q.text)).toEqual(['q1'])
+    expect(afterSteer.transcript.items.filter((i) => i.kind === 'user').map((i) => i.text)).toEqual(['first', 'q2'])
+
+    // Release the first turn: q1 drains automatically without any settled event in between.
+    releaseFirst()
+    await viWaitFor(async () => {
+      const info = await chat!.api.open(cwd, session.id)
+      return !info.transcript.busy ? info : undefined
+    })
+
+    expect(promptedOrder).toEqual(['first', 'q1'])
+    const settledEvents = events.filter((e) => e.type === 'settled')
+    expect(settledEvents).toHaveLength(1)
+    const finalTranscript = (await chat.api.open(cwd, session.id)).transcript
+    expect(finalTranscript.queued).toBeUndefined()
+    expect(finalTranscript.items.filter((i) => i.kind === 'user').map((i) => i.text)).toEqual(['first', 'q2', 'q1'])
+    expect(finalTranscript.items.some((i) => i.kind === 'assistant' && i.text === 'Done: q1')).toBe(true)
+  })
+
+  it('clears queued and steering messages on abort', async () => {
+    const storageDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-chat-queue-abort-'))
+    let chat: ReturnType<typeof createAgentChatApi> | null = null
+    cleanups.push(async () => {
+      chat?.shutdown()
+      if (chat) await chat.flush()
+      await fs.rm(storageDir, { recursive: true, force: true })
+    })
+
+    let releaseFirst!: () => void
+    const firstHold = new Promise<void>((resolve) => {
+      releaseFirst = resolve
+    })
+    const promptedOrder: string[] = []
+
+    const { backend } = createMockBackend({
+      onPrompt: async (_id, message, emit) => {
+        promptedOrder.push(message)
+        emit({ type: 'text', delta: `Start ${message}` })
+        if (message === 'first') {
+          await firstHold
+        }
+        emit({ type: 'message_end' })
+        emit({ type: 'settled', aborted: false })
+      },
+    })
+
+    chat = createAgentChatApi({ backend, storageDir: () => storageDir, emitEvent: () => undefined })
+    const cwd = '/tmp/repo-queue-abort'
+    const session = await chat.api.create(cwd)
+
+    await chat.api.prompt(cwd, 'first', [], session.id)
+    await viWaitFor(() => (promptedOrder.includes('first') ? true : undefined))
+    await chat.api.prompt(cwd, 'queued-1', [], session.id)
+    await chat.api.prompt(cwd, 'queued-2', [], session.id)
+    const q1Id = (await chat.api.open(cwd, session.id)).transcript.queued![0].id
+    await chat.api.steerQueued(cwd, q1Id, session.id)
+
+    await chat.api.abort(cwd, session.id)
+    releaseFirst()
+    await viWaitFor(async () => {
+      const info = await chat!.api.open(cwd, session.id)
+      return !info.transcript.busy ? info : undefined
+    })
+
+    const info = await chat.api.open(cwd, session.id)
+    expect(info.transcript.queued).toBeUndefined()
+    expect(promptedOrder).toEqual(['first'])
   })
 })
 

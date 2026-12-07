@@ -646,6 +646,10 @@ export interface AgentChatApi {
   create(cwd: string, model?: AiModelRef | null): Promise<AgentSessionInfo>
   /** Give the agent a task, with any files and images. It returns once the run has started; the run is told by `chat:event`. */
   prompt(cwd: string, text: string, attachments?: AgentAttachment[], sessionId?: string): Promise<void>
+  /** Promote a queued message to steer the active run after the current step. */
+  steerQueued(cwd: string, queueId: string, sessionId?: string): Promise<void>
+  /** Remove a queued message before it runs. */
+  removeQueued(cwd: string, queueId: string, sessionId?: string): Promise<void>
   /** Stop what the agent is doing. */
   abort(cwd: string, sessionId?: string): Promise<void>
   /** Start a fresh draft session in `cwd` (leaving existing committed sessions intact). */

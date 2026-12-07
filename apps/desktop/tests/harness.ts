@@ -412,7 +412,7 @@ export interface StandInAgentModelOptions {
   /** Pause before sending the post-tool reply so tests can inspect the between-turn waiting indicator. */
   replyHold?: Promise<void>
   /** Stream custom assistant text chunks directly instead of calling a tool. */
-  streamText?: (emit: (delta: string) => void) => Promise<void>
+  streamText?: (emit: (delta: string) => void, request: { index: number; messages: { role: string; content?: unknown }[] }) => Promise<void>
 }
 
 /**
@@ -449,15 +449,19 @@ export async function standInAgentModel(options: StandInAgentModelOptions = {}):
         return
       }
       requests.push(parsed)
+      const requestIndex = requests.length - 1
       const toolResult = parsed.messages?.find((message) => message.role === 'tool')
       response.writeHead(200, { 'content-type': 'text/event-stream' })
       void (async () => {
         if (options.streamText) {
           let sentRole = false
-          await options.streamText((delta) => {
-            response.write(chunkLine({ choices: [{ index: 0, delta: sentRole ? { content: delta } : { role: 'assistant', content: delta }, finish_reason: null }] }))
-            sentRole = true
-          })
+          await options.streamText(
+            (delta) => {
+              response.write(chunkLine({ choices: [{ index: 0, delta: sentRole ? { content: delta } : { role: 'assistant', content: delta }, finish_reason: null }] }))
+              sentRole = true
+            },
+            { index: requestIndex, messages: parsed.messages ?? [] },
+          )
           response.end(stream([{ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] }]))
           return
         }

@@ -56,6 +56,9 @@ export interface PreparedAttachments {
   shown: AgentAttachmentInfo[]
 }
 
+/** Normalized events emitted by an `AgentChatSessionHandle` to the chat session manager. */
+export type AgentChatSessionEvent = AgentChatEvent | { type: 'steer_delivered' }
+
 /** Live handle to one interactive agent chat session. */
 export interface AgentChatSessionHandle {
   /** Currently active model for this session, or null when none is configured. */
@@ -65,13 +68,15 @@ export interface AgentChatSessionHandle {
   /** Path to the persisted pi session file, if file-backed persistence is enabled. */
   readonly sessionFile?: string
   /** Subscribe to normalized chat events emitted during turns. */
-  subscribe(listener: (event: AgentChatEvent) => void): () => void
+  subscribe(listener: (event: AgentChatSessionEvent) => void): () => void
   /** Prepare file/image attachments for a prompt. */
   prepareAttachments(attachments: AgentAttachment[]): Promise<PreparedAttachments>
   /** Send a new user message (or steer an active run). */
   prompt(message: string, images?: PreparedAttachments['images']): Promise<void>
   /** Steer an in-progress run with additional input. */
   steer(message: string, images?: PreparedAttachments['images']): Promise<void>
+  /** Clear any pending steered messages queued inside the backend session. */
+  clearQueue?(): void
   /** Abort the current run. */
   abort(): Promise<void>
   /** Switch the session's model to a configured model. */

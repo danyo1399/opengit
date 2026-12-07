@@ -15,6 +15,7 @@ import {
   toolSummary,
   type AgentAccessMode,
   type AgentApproval,
+  type AgentAttachmentInfo,
   type AgentChatEvent,
   type AgentModelInfo,
   type AgentSessionInfo,
@@ -25,7 +26,7 @@ import type { AgentChatApi } from '../shared/api'
 import { isChatModelDisabled } from '../shared/settings'
 import type { AiModelRef, AiSettings, AppEvents } from '../shared/types'
 import { fallbackSessionMeta, parseAgentSessionMeta, SESSION_META_SYSTEM } from './ai'
-import type { AgentChatSessionHandle, AiBackend } from './aiBackend'
+import type { AgentChatSessionEvent, AgentChatSessionHandle, AiBackend, PreparedAttachments } from './aiBackend'
 import { recordActivityError } from './activity'
 import { logger } from './log'
 import { broadcast } from './rpc'
@@ -46,6 +47,14 @@ interface StoredSessionMeta {
   messageCount: number
 }
 
+interface QueuedMessageEntry {
+  id: string
+  text: string
+  attachments?: AgentAttachmentInfo[]
+  message: string
+  images?: PreparedAttachments['images']
+}
+
 interface LiveSession {
   id: string
   cwd: string
@@ -59,6 +68,12 @@ interface LiveSession {
   unread: boolean
   handle: AgentChatSessionHandle
   transcript: AgentTranscript
+  /** Messages queued to run sequentially once the active turn finishes. */
+  queue: QueuedMessageEntry[]
+  /** Queued messages promoted via Steer and awaiting backend delivery. */
+  pendingSteers: QueuedMessageEntry[]
+  /** Monotonically incremented on abort/dispose/error to cancel scheduled queue drains. */
+  runToken: number
   /** Tools the user allowed for the rest of the session. */
   alwaysAllowed: Set<string>
   unsubscribe: () => void
@@ -428,6 +443,56 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
     }
   }
 
+  function dispatchPrompt(session: LiveSession, entry: QueuedMessageEntry): void {
+    const model = session.handle.model
+    session.handle.prompt(entry.message, entry.images).catch((error: unknown) => {
+      if (session.disposed) return
+      log.error('prompt failed', { cwd: session.cwd, sessionId: session.id, model, error })
+      recordActivityError({ scope: session.cwd ? 'repository' : 'application', repoPath: session.cwd || null, label: 'Agent chat', detail: session.title || 'Prompt', error })
+      session.runToken++
+      session.queue.length = 0
+      session.pendingSteers.length = 0
+      emit(session, { type: 'notice', tone: 'error', text: error instanceof Error ? error.message : String(error) })
+      emit(session, { type: 'settled', aborted: false })
+    })
+  }
+
+  function handleBackendEvent(session: LiveSession, event: AgentChatSessionEvent): void {
+    if (session.disposed) return
+    if (event.type === 'steer_delivered') {
+      const delivered = session.pendingSteers.shift()
+      if (!delivered) return
+      emit(session, { type: 'queued_removed', id: delivered.id })
+      emit(session, { type: 'user', text: delivered.text, attachments: delivered.attachments })
+      return
+    }
+    if (event.type === 'settled') {
+      if (event.aborted) {
+        session.runToken++
+        session.queue.length = 0
+        session.pendingSteers.length = 0
+        emit(session, event)
+        return
+      }
+      if (session.pendingSteers.length > 0) {
+        session.queue.unshift(...session.pendingSteers.splice(0))
+        session.handle.clearQueue?.()
+      }
+      if (session.queue.length > 0) {
+        const next = session.queue.shift()!
+        emit(session, { type: 'queued_removed', id: next.id })
+        emit(session, { type: 'user', text: next.text, attachments: next.attachments })
+        const token = session.runToken
+        queueMicrotask(() => {
+          if (session.disposed || session.runToken !== token) return
+          dispatchPrompt(session, next)
+        })
+        return
+      }
+    }
+    emit(session, event)
+  }
+
   /** Ask the user about a tool call, and wait for the answer. */
   function askUser(session: LiveSession, toolCallId: string, tool: string, summary: string): Promise<AgentApproval> {
     const requestId = randomUUID()
@@ -500,6 +565,9 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
       unread: params.unread,
       handle,
       transcript: params.transcript,
+      queue: [],
+      pendingSteers: [],
+      runToken: 0,
       alwaysAllowed: new Set(),
       unsubscribe: () => undefined,
       firstPromptText: '',
@@ -507,7 +575,7 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
       aiTitleAttempted: params.committed,
       disposed: false,
     }
-    created.unsubscribe = handle.subscribe((event) => emit(created, event))
+    created.unsubscribe = handle.subscribe((event) => handleBackendEvent(created, event))
     session = created
     resolvedLive.set(created.id, created)
     log.info('session started', { cwd: params.cwd, sessionId: created.id, model: handle.model })
@@ -634,6 +702,9 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
   function disposeSession(session: LiveSession): void {
     if (session.disposed) return
     session.disposed = true
+    session.runToken++
+    session.queue.length = 0
+    session.pendingSteers.length = 0
     denyPending(session.id)
     session.unsubscribe()
     session.handle.dispose()
@@ -706,26 +777,82 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
       const images = read?.images.length ? read.images : undefined
       if (images && !model.images) throw new Error(`${model.name} cannot be given images. Pick a model that can, or take the images off.`)
       const message = read ? `${read.text}${text}` : text
-      emit(session, { type: 'user', text, attachments: read?.shown })
-      // While it works, what is written comes in after the current step.
-      if (session.handle.isStreaming) {
-        await session.handle.steer(message, images)
+      const entry: QueuedMessageEntry = {
+        id: randomUUID(),
+        text,
+        attachments: read?.shown,
+        message,
+        images,
+      }
+      if (session.handle.isStreaming || session.transcript.busy) {
+        session.queue.push(entry)
+        emit(session, { type: 'queued', id: entry.id, text: entry.text, attachments: entry.attachments })
         return
       }
+      emit(session, { type: 'user', text: entry.text, attachments: entry.attachments })
       // The run is reported by its events; the call returns once it has started.
-      session.handle.prompt(message, images).catch((error: unknown) => {
-        log.error('prompt failed', { cwd: session.cwd, sessionId: session.id, model, error })
-        recordActivityError({ scope: session.cwd ? 'repository' : 'application', repoPath: session.cwd || null, label: 'Agent chat', detail: session.title || 'Prompt', error })
-        emit(session, { type: 'notice', tone: 'error', text: error instanceof Error ? error.message : String(error) })
-        emit(session, { type: 'settled', aborted: false })
-      })
+      dispatchPrompt(session, entry)
+    },
+
+    steerQueued: async (cwd, queueId, sessionId) => {
+      const session = await resolveSession(cwd, sessionId, false)
+      if (!session || session.disposed) return
+      const idx = session.queue.findIndex((item) => item.id === queueId)
+      if (idx < 0) return
+      const [entry] = session.queue.splice(idx, 1)
+      if (session.handle.isStreaming) {
+        session.pendingSteers.push(entry)
+        emit(session, { type: 'queued_steering', id: entry.id })
+        try {
+          await session.handle.steer(entry.message, entry.images)
+        } catch (error) {
+          const pendingIdx = session.pendingSteers.indexOf(entry)
+          if (pendingIdx >= 0) {
+            session.pendingSteers.splice(pendingIdx, 1)
+            session.queue.splice(Math.min(idx, session.queue.length), 0, entry)
+            emit(session, { type: 'queued_removed', id: entry.id })
+            emit(session, { type: 'queued', id: entry.id, text: entry.text, attachments: entry.attachments })
+          }
+          throw error
+        }
+        // Race guard: if the run settled while `steer()` was awaiting, `steer_delivered` may never fire.
+        if (!session.handle.isStreaming && session.pendingSteers.includes(entry) && !session.disposed) {
+          const pendingIdx = session.pendingSteers.indexOf(entry)
+          if (pendingIdx >= 0) session.pendingSteers.splice(pendingIdx, 1)
+          session.handle.clearQueue?.()
+          emit(session, { type: 'queued_removed', id: entry.id })
+          emit(session, { type: 'user', text: entry.text, attachments: entry.attachments })
+          dispatchPrompt(session, entry)
+        }
+        return
+      }
+      emit(session, { type: 'queued_removed', id: entry.id })
+      emit(session, { type: 'user', text: entry.text, attachments: entry.attachments })
+      dispatchPrompt(session, entry)
+    },
+
+    removeQueued: async (cwd, queueId, sessionId) => {
+      const session = await resolveSession(cwd, sessionId, false)
+      if (!session || session.disposed) return
+      const idx = session.queue.findIndex((item) => item.id === queueId)
+      if (idx < 0) return
+      session.queue.splice(idx, 1)
+      emit(session, { type: 'queued_removed', id: queueId })
     },
 
     abort: async (cwd, sessionId) => {
       const session = await resolveSession(cwd, sessionId, false)
       if (!session) return
+      session.runToken++
+      const hadQueued = session.queue.length > 0 || session.pendingSteers.length > 0
+      session.queue.length = 0
+      session.pendingSteers.length = 0
       denyPending(session.id)
-      await session.handle.abort()
+      if (session.handle.isStreaming) {
+        await session.handle.abort()
+      } else if (session.transcript.busy || hadQueued) {
+        emit(session, { type: 'settled', aborted: true })
+      }
     },
 
     reset: async (cwd, sessionId) => {

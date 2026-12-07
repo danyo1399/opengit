@@ -372,6 +372,151 @@
   margin-right: auto;
   color: var(--text-muted);
 }
+/* Queued messages dock, pinned above context and composer so earlier items move up as new ones arrive. */
+.og-chat__queued {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 6px;
+  padding: 7px var(--space-3) 8px;
+  background: var(--bg-panel);
+  border-top: 1px solid var(--border);
+}
+.og-chat__queued + .og-chat__context,
+.og-chat__queued + .og-chat__composer {
+  border-top-color: var(--border-soft);
+}
+.og-chat__queued-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.og-chat__queued-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+.og-chat__queued-icon {
+  width: 11px;
+  height: 11px;
+  flex: none;
+  color: var(--text-faint);
+}
+.og-chat__queued-count {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  font-weight: 500;
+  letter-spacing: 0;
+  color: var(--text-faint);
+}
+.og-chat__queued-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 180px;
+  overflow-y: auto;
+}
+.og-chat__queued-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 6px 8px 6px 10px;
+  background: color-mix(in srgb, var(--accent-soft) 55%, var(--bg-panel));
+  border: 1px dashed color-mix(in srgb, var(--accent) 45%, var(--border-soft));
+  border-radius: var(--radius-lg);
+}
+.og-chat__queued-item--steering {
+  border-style: solid;
+  border-color: var(--accent);
+}
+.og-chat__queued-content {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.og-chat__queued-text {
+  max-height: 72px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--text-strong);
+  user-select: text;
+}
+.og-chat__queued-actions {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+}
+.og-chat__steer-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 7px;
+  font: inherit;
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+  color: var(--text-strong);
+  background: var(--bg-raised);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius);
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background 0.12s var(--ease),
+    border-color 0.12s var(--ease),
+    color 0.12s var(--ease);
+}
+.og-chat__steer-btn:hover:not(:disabled) {
+  color: var(--accent-fg);
+  background: var(--accent);
+  border-color: var(--accent);
+}
+.og-chat__steer-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.og-chat__steer-btn--active,
+.og-chat__steer-btn:disabled {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 50%, var(--border-soft));
+  cursor: default;
+}
+.og-chat__steer-btn .og-btn__icon {
+  width: 12px;
+  height: 12px;
+}
+.og-chat__queued-remove {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  color: var(--text-muted);
+  background: none;
+  border: 0;
+  border-radius: var(--radius);
+  cursor: pointer;
+}
+.og-chat__queued-remove:hover {
+  color: var(--text-strong);
+  background: var(--bg-hover);
+}
+.og-chat__queued-remove svg {
+  width: 12px;
+  height: 12px;
+}
 .og-chat__context {
   display: flex;
   flex: none;

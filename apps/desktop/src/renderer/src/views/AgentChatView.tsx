@@ -11,7 +11,9 @@ import {
   ChevronRight,
   CircleAlert,
   CircleHelp,
+  Clock,
   Copy,
+  CornerDownRight,
   FileCode,
   FileDiff,
   FileText,
@@ -406,6 +408,7 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
   const [dropping, setDropping] = useState(false)
   const [pinned, setPinned] = useState(true)
   const scroller = useRef<HTMLDivElement>(null)
+  const queuedListRef = useRef<HTMLDivElement>(null)
   const pinnedRef = useRef(true)
   const lastScrollTop = useRef(0)
   const input = useRef<HTMLTextAreaElement>(null)
@@ -589,7 +592,13 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
   }
 
   const busy = transcript?.busy ?? false
+  const queuedMessages = transcript?.queued ?? []
   const hasModel = !!activeModel
+
+  useLayoutEffect(() => {
+    const el = queuedListRef.current
+    if (el) el.scrollTop = el.scrollHeight
+  }, [queuedMessages.length])
 
   useLayoutEffect(() => {
     syncInputHeight()
@@ -694,7 +703,21 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
         const rollback = new Set(sendingKeys)
         setSentChatContextKeys(store.getState().sentChatContextKeys.filter((key) => !rollback.has(key)))
       }
-      toast('error', 'The agent could not start', errorMessage(cause))
+      toast('error', busy ? 'The message could not be queued' : 'The agent could not start', errorMessage(cause))
+    }
+  }
+  const steerQueuedMessage = async (queueId: string) => {
+    try {
+      await api.chat.steerQueued(repoPath, queueId, activeSessionIdRef.current ?? undefined)
+    } catch (cause) {
+      toast('error', 'Could not steer the agent', errorMessage(cause))
+    }
+  }
+  const removeQueuedMessage = async (queueId: string) => {
+    try {
+      await api.chat.removeQueued(repoPath, queueId, activeSessionIdRef.current ?? undefined)
+    } catch (cause) {
+      toast('error', 'Could not remove queued message', errorMessage(cause))
     }
   }
   const openGitContextMenu = (anchor: HTMLElement) => {
@@ -1145,6 +1168,61 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
                 )}
               </div>
             )}
+            {!showHomeSessionsList && queuedMessages.length > 0 && (
+              <section className="og-chat__queued" aria-label="Queued messages" data-testid="chat-queued">
+                <div className="og-chat__queued-head">
+                  <span className="og-chat__queued-label">
+                    <Clock className="og-chat__queued-icon" aria-hidden />
+                    Queued
+                    <span className="og-chat__queued-count">{queuedMessages.length}</span>
+                  </span>
+                </div>
+                <div ref={queuedListRef} className="og-chat__queued-list">
+                  {queuedMessages.map((item) => (
+                    <div
+                      key={item.id}
+                      className={cx('og-chat__queued-item', item.steering && 'og-chat__queued-item--steering')}
+                      data-testid="chat-queued-item"
+                      data-steering={item.steering ? 'true' : 'false'}
+                    >
+                      <div className="og-chat__queued-content">
+                        {item.attachments?.length ? <Attachments items={item.attachments} /> : null}
+                        {item.text && <div className="og-chat__queued-text selectable">{item.text}</div>}
+                      </div>
+                      <div className="og-chat__queued-actions">
+                        <button
+                          type="button"
+                          className={cx('og-chat__steer-btn', item.steering && 'og-chat__steer-btn--active')}
+                          disabled={item.steering}
+                          data-tip={item.steering ? 'Will steer the agent after the current step' : 'Steer the agent with this message now'}
+                          data-testid="chat-queued-steer"
+                          onClick={() => void steerQueuedMessage(item.id)}
+                        >
+                          {item.steering ? (
+                            <LoaderCircle className="og-btn__icon og-chat__spin" aria-hidden />
+                          ) : (
+                            <CornerDownRight className="og-btn__icon" aria-hidden />
+                          )}
+                          <span>{item.steering ? 'Steering…' : 'Steer'}</span>
+                        </button>
+                        {!item.steering && (
+                          <button
+                            type="button"
+                            className="og-chat__queued-remove"
+                            aria-label="Remove queued message"
+                            data-tip="Remove queued message"
+                            data-testid="chat-queued-remove"
+                            onClick={() => void removeQueuedMessage(item.id)}
+                          >
+                            <X aria-hidden />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </section>
+            )}
             {gitContext.length > 0 && (
               <section className="og-chat__context" aria-label="Chat context" data-testid="chat-context">
                 <div className="og-chat__context-head">
@@ -1233,7 +1311,7 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
                   !activeModel
                     ? 'Configure an AI provider in Preferences to send messages…'
                     : busy
-                      ? 'Steer the agent while it works…'
+                      ? 'Queue a follow-up message while the agent works…'
                       : 'Ask the agent to do something (Enter sends, Shift+Enter for a new line; paste or drop files to attach them)'
                 }
                 aria-label="Message to the agent"
@@ -1285,7 +1363,7 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
                   </Button>
                 )}
                 <Button type="submit" size="sm" variant="primary" icon={Send} disabled={!canSend} data-testid="chat-send">
-                  Send
+                  {busy ? 'Queue' : 'Send'}
                 </Button>
               </div>
             </form>

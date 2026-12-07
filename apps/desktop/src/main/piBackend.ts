@@ -11,7 +11,7 @@ import { toolOutput, toolSummary, type AgentChatEvent, type AgentModelInfo } fro
 import { DEFAULT_AI_SETTINGS, isChatModelDisabled, isProviderUsable } from '../shared/settings'
 import type { AiCatalogProvider, AiCustomModel, AiModelRef, AiSettings } from '../shared/types'
 import { readAttachments, type AttachmentImageTools } from './agentAttachments'
-import type { AgentChatSessionHandle, AiBackend, AiCompleteOptions, AiCompleteResult, AiReadOnlyTaskOptions, CreateChatSessionOptions } from './aiBackend'
+import type { AgentChatSessionEvent, AgentChatSessionHandle, AiBackend, AiCompleteOptions, AiCompleteResult, AiReadOnlyTaskOptions, CreateChatSessionOptions } from './aiBackend'
 import { recordActivityError } from './activity'
 import { logger } from './log'
 import { createReadOnlyGitTool } from './readOnlyGitTool'
@@ -692,6 +692,9 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
       formatDimensionNote: sdk.formatDimensionNote,
     }
 
+    let clearingQueue = false
+    let lastSteeringCount = 0
+
     const handle: AgentChatSessionHandle = {
       get model() {
         return activeModel()
@@ -702,8 +705,20 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
       get sessionFile() {
         return sessionManager.getSessionFile()
       },
-      subscribe(listener) {
-        return agent.subscribe((event) => forwardEvent(event, listener))
+      subscribe(listener: (event: AgentChatSessionEvent) => void) {
+        return agent.subscribe((event) => {
+          if (event.type === 'queue_update') {
+            if (!clearingQueue && event.steering.length < lastSteeringCount) {
+              const deliveredCount = lastSteeringCount - event.steering.length
+              for (let i = 0; i < deliveredCount; i++) {
+                listener({ type: 'steer_delivered' })
+              }
+            }
+            lastSteeringCount = event.steering.length
+            return
+          }
+          forwardEvent(event, listener)
+        })
       },
       prepareAttachments(attachments) {
         return readAttachments(imageTools, attachments, sessionOptions.cwd)
@@ -720,7 +735,17 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
         }
         await agent.steer(message, images)
       },
+      clearQueue() {
+        clearingQueue = true
+        try {
+          agent.clearQueue()
+          lastSteeringCount = 0
+        } finally {
+          clearingQueue = false
+        }
+      },
       async abort() {
+        handle.clearQueue?.()
         await agent.abort()
       },
       async setModel(provider, id) {

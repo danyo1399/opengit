@@ -6,6 +6,9 @@
 /** What the main process tells the chat view about a session as it works. */
 export type AgentChatEvent =
   | { type: 'user'; text: string; attachments?: AgentAttachmentInfo[]; at?: number }
+  | { type: 'queued'; id: string; text: string; attachments?: AgentAttachmentInfo[]; at?: number }
+  | { type: 'queued_steering'; id: string; at?: number }
+  | { type: 'queued_removed'; id: string; at?: number }
   | { type: 'text'; delta: string; at?: number }
   | { type: 'thinking_start'; at?: number }
   | { type: 'thinking'; delta: string; at?: number }
@@ -60,8 +63,18 @@ export type AgentTranscriptItem =
   | { kind: 'approval'; requestId: string; tool: string; summary: string; answer: AgentApprovalState }
   | { kind: 'notice'; text: string; tone: 'info' | 'error' }
 
+export interface AgentQueuedMessage {
+  id: string
+  text: string
+  attachments?: AgentAttachmentInfo[]
+  /** True once promoted via Steer and awaiting delivery after the current step. */
+  steering?: boolean
+}
+
 export interface AgentTranscript {
   items: AgentTranscriptItem[]
+  /** Messages queued to run after the current turn, or promoted to steer the active step. */
+  queued?: AgentQueuedMessage[]
   /** A run is in progress. */
   busy: boolean
   /** Epoch ms when the current working step began, for the live timer while waiting on the model. */
@@ -617,9 +630,33 @@ export function applyAgentChatEvent(transcript: AgentTranscript, event: AgentCha
   switch (event.type) {
     case 'user': {
       const userItem: AgentTranscriptItem = event.attachments?.length ? { kind: 'user', text: event.text, attachments: event.attachments } : { kind: 'user', text: event.text }
-      // Steering while already busy keeps the current working timer; a fresh run starts one now.
-      const activityStartedAt = transcript.busy ? (transcript.activityStartedAt ?? event.at) : event.at
-      return withActivity({ items: [...items, userItem], busy: true }, activityStartedAt)
+      const baseItems = streaming
+        ? replaceLast({ ...clearPreparingTool(closeThinking(streaming, event.at)), streaming: false })
+        : items
+      const activityStartedAt = event.at ?? (transcript.busy ? transcript.activityStartedAt : undefined)
+      return withActivity({ ...transcript, items: [...baseItems, userItem], busy: true }, activityStartedAt)
+    }
+    case 'queued': {
+      const nextQueued: AgentQueuedMessage = {
+        id: event.id,
+        text: event.text,
+        ...(event.attachments?.length ? { attachments: event.attachments } : {}),
+      }
+      return { ...transcript, queued: [...(transcript.queued ?? []), nextQueued] }
+    }
+    case 'queued_steering': {
+      if (!transcript.queued?.length) return transcript
+      return {
+        ...transcript,
+        queued: transcript.queued.map((item) => (item.id === event.id ? { ...item, steering: true } : item)),
+      }
+    }
+    case 'queued_removed': {
+      if (!transcript.queued?.length) return transcript
+      const remaining = transcript.queued.filter((item) => item.id !== event.id)
+      if (remaining.length > 0) return { ...transcript, queued: remaining }
+      const { queued: _q, ...rest } = transcript
+      return rest
     }
     case 'thinking_start':
     case 'thinking': {
