@@ -220,4 +220,44 @@ describe('repoStore startAgentChat and clearChatLaunchRequest', () => {
     store.getState().clearChatLaunchRequest(nonce)
     expect(store.getState().chatLaunchRequest).toBeNull()
   })
+
+  it('tracks chatFocusRequests when toggling, opening sessions, and clearing matching requests', () => {
+    const store = createRepoStore('/repo', () => ({ graph: { pageSize: 100 } }) as AppSettings)
+
+    expect(store.getState().chatOpen).toBe(false)
+    expect(store.getState().chatFocusRequests).toBe(0)
+
+    store.getState().toggleChat()
+    expect(store.getState().chatOpen).toBe(true)
+    expect(store.getState().chatFocusRequests).toBe(1)
+
+    // toggleChat(true) while already open increments chatFocusRequests again.
+    store.getState().toggleChat(true)
+    expect(store.getState().chatOpen).toBe(true)
+    expect(store.getState().chatFocusRequests).toBe(2)
+
+    // clearChatFocusRequest only clears when the request matches or is omitted.
+    store.getState().clearChatFocusRequest(1)
+    expect(store.getState().chatFocusRequests).toBe(2)
+    store.getState().clearChatFocusRequest(2)
+    expect(store.getState().chatFocusRequests).toBe(0)
+
+    // openChatSession increments for both a new session and the already-active session.
+    store.getState().openChatSession('session-1')
+    expect(store.getState().chatOpen).toBe(true)
+    expect(store.getState().activeChatSessionId).toBe('session-1')
+    expect(store.getState().chatFocusRequests).toBe(1)
+
+    store.getState().clearChatFocusRequest()
+    expect(store.getState().chatFocusRequests).toBe(0)
+
+    store.getState().openChatSession('session-1')
+    expect(store.getState().chatOpen).toBe(true)
+    expect(store.getState().chatFocusRequests).toBe(1)
+
+    // Closing resets any pending focus request.
+    store.getState().toggleChat(false)
+    expect(store.getState().chatOpen).toBe(false)
+    expect(store.getState().chatFocusRequests).toBe(0)
+  })
 })

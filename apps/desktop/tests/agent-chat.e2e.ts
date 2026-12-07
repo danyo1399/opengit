@@ -139,6 +139,46 @@ describe('agent chat', () => {
     expect(await details.isVisible()).toBe(true)
   })
 
+  test('auto-focuses the prompt input whenever agent chat is opened', async () => {
+    const model = await standInAgentModel()
+    cleanups.push(model.close)
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First commit', '2026-11-01T10:00:00Z')
+    })
+    app = await launchApp({ openPath: fixture.dir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await configureAi(page, model.url, 'stand-in', 'openai', 'stand-in-key')
+
+    const activeTestId = () => page.evaluate(() => document.activeElement?.getAttribute('data-testid'))
+
+    // Opening from the toolbar button focuses the prompt textarea once ready.
+    await page.getByTestId('toolbar-chat').click()
+    await page.getByTestId('agent-chat').waitFor()
+    await expect.poll(activeTestId).toBe('chat-input')
+
+    // User can type straight into the prompt box without clicking it first.
+    await page.keyboard.type('Hello from auto-focus')
+    expect(await page.getByTestId('chat-input').inputValue()).toBe('Hello from auto-focus')
+
+    // Closing and reopening via the toolbar button focuses the prompt textarea again.
+    await page.getByTestId('chat-close').click()
+    await page.getByTestId('chat-panel').waitFor({ state: 'detached' })
+    await page.getByTestId('toolbar-chat').click()
+    await page.getByTestId('agent-chat').waitFor()
+    await expect.poll(activeTestId).toBe('chat-input')
+
+    // Closing and opening from the Agents panel also focuses the prompt textarea.
+    await page.getByTestId('chat-close').click()
+    await page.getByTestId('chat-panel').waitFor({ state: 'detached' })
+    await page.getByRole('radio', { name: 'Agents' }).click()
+    await page.getByTestId('agents-view').waitFor()
+    await page.getByTestId('open-agent-chat').click()
+    await page.getByTestId('agent-chat').waitFor()
+    await expect.poll(activeTestId).toBe('chat-input')
+  })
+
   test('runs commands without prompting in full access mode', async () => {
     const model = await standInAgentModel()
     cleanups.push(model.close)

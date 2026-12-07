@@ -203,7 +203,7 @@ export interface RepoState {
   chatContext: AgentGitContext[]
   /** Keys of pinned git context items already delivered to the current agent chat session. */
   sentChatContextKeys: string[]
-  /** Incremented when git context is added to chat so the composer input can take focus. */
+  /** Incremented when opening or focusing agent chat so the composer input can take focus, and cleared once consumed. */
   chatFocusRequests: number
   /** Pre-filled draft text requested by another view (e.g. "Resolve with Agent"). */
   chatDraftPrefill: { text: string; nonce: number } | null
@@ -261,6 +261,8 @@ export interface RepoState {
   startAgentChat: (options: { text: string; context?: readonly AgentGitContext[]; autoSend?: boolean; promptFeature?: AiPromptFeatureKey }) => void
   /** Clear a consumed agent chat launch request (optionally matching its nonce). */
   clearChatLaunchRequest: (nonce?: number) => void
+  /** Clear a consumed agent chat focus request (optionally matching its request counter). */
+  clearChatFocusRequest: (request?: number) => void
   /** Go to a commit: the graph, with the commit selected and shown in the right panel. */
   showCommit: (sha: Sha) => void
   /** Set a file's unsaved edits, or clear them with null. */
@@ -532,7 +534,13 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
 
     toggleExplorer: (open) => set((state) => ({ explorerOpen: open ?? !state.explorerOpen })),
 
-    toggleChat: (open) => set((state) => ({ chatOpen: open ?? !state.chatOpen })),
+    toggleChat: (open) =>
+      set((state) => {
+        const next = open ?? !state.chatOpen
+        return next
+          ? { chatOpen: true, chatFocusRequests: state.chatFocusRequests + 1 }
+          : { chatOpen: false, chatFocusRequests: 0 }
+      }),
 
     setActiveChatSession: (sessionId) =>
       set((state) => {
@@ -554,7 +562,9 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
 
     openChatSession: (sessionId) =>
       set((state) => {
-        if (state.activeChatSessionId === sessionId) return state.chatOpen ? state : { chatOpen: true }
+        if (state.activeChatSessionId === sessionId) {
+          return { chatOpen: true, chatFocusRequests: state.chatFocusRequests + 1 }
+        }
         const prevKey = state.activeChatSessionId ?? '__draft__'
         const nextMap = {
           ...state.chatContextBySession,
@@ -567,6 +577,7 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
           chatContextBySession: nextMap,
           chatContext: restored.items,
           sentChatContextKeys: restored.sentKeys,
+          chatFocusRequests: state.chatFocusRequests + 1,
         }
       }),
 
@@ -743,6 +754,13 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
         if (!state.chatLaunchRequest) return state
         if (nonce !== undefined && state.chatLaunchRequest.nonce !== nonce) return state
         return { chatLaunchRequest: null }
+      }),
+
+    clearChatFocusRequest: (request) =>
+      set((state) => {
+        if (state.chatFocusRequests === 0) return state
+        if (request !== undefined && state.chatFocusRequests !== request) return state
+        return { chatFocusRequests: 0 }
       }),
 
     showCommit: (sha) => {

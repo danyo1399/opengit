@@ -375,6 +375,7 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
   const sentChatContextKeys = useRepo((state) => state.sentChatContextKeys)
   const activeChatSessionId = useRepo((state) => state.activeChatSessionId)
   const chatFocusRequests = useRepo((state) => state.chatFocusRequests)
+  const clearChatFocusRequest = useRepo((state) => state.clearChatFocusRequest)
   const chatDraftPrefill = useRepo((state) => state.chatDraftPrefill)
   const chatLaunchRequest = useRepo((state) => state.chatLaunchRequest)
   const clearChatLaunchRequest = useRepo((state) => state.clearChatLaunchRequest)
@@ -546,14 +547,25 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
 
   const activeModel = session ? session.model : (draftModel ?? defaultModel)
   const availableModels = session ? session.models : models
+  const inputEnabled = listLoaded && !!activeModel
 
-  // Focus the composer input when the user adds git context to the chat.
-  const seenFocusRequests = useRef(chatFocusRequests)
+  // Focus the composer input when agent chat is opened or a focus request arrives.
   useEffect(() => {
-    if (chatFocusRequests === seenFocusRequests.current) return
-    seenFocusRequests.current = chatFocusRequests
-    if (activeModel) input.current?.focus()
-  }, [chatFocusRequests, activeModel])
+    if (chatFocusRequests === 0) return
+    if (!inputEnabled) {
+      if (listLoaded && !loadingSession && (!activeChatSessionId || session?.id === activeChatSessionId || error)) {
+        clearChatFocusRequest(chatFocusRequests)
+      }
+      return
+    }
+    const request = chatFocusRequests
+    const frame = requestAnimationFrame(() => {
+      const el = input.current
+      if (el && !el.disabled) el.focus()
+      clearChatFocusRequest(request)
+    })
+    return () => cancelAnimationFrame(frame)
+  }, [chatFocusRequests, inputEnabled, listLoaded, loadingSession, activeChatSessionId, session?.id, error, clearChatFocusRequest])
 
   const seenPrefillNonce = useRef<number | null>(null)
   useEffect(() => {
