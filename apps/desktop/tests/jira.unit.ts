@@ -1,7 +1,21 @@
-import { describe, expect, it } from 'vitest'
-import { adfToMarkdown } from '../src/shared/adf'
-import { OWN_OPEN_WORK_ITEMS, commentCreateArgs, commentListArgs, createArgs, numberOf, searchArgs, viewArgs, workItemQuery } from '../src/shared/jira'
-import { createdKey, failure, isWorkItemKey, parseComments, parseItems, siteOf, toIssue, toIssueDetails } from '../src/main/jira'
+import { createServer, type IncomingMessage, type Server } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import { afterEach, describe, expect, it } from 'vitest'
+import { adfToMarkdown, textToAdf } from '../src/shared/adf'
+import {
+  OWN_OPEN_WORK_ITEMS,
+  commentCreateArgs,
+  commentListArgs,
+  createArgs,
+  normalizeJiraBaseUrl,
+  numberOf,
+  searchArgs,
+  viewArgs,
+  workItemQuery,
+} from '../src/shared/jira'
+import type { JiraAccountStore, StoredJiraAccount } from '../src/main/jiraAccounts'
+import { createJiraApi, createdKey, failure, isWorkItemKey, parseComments, parseItems, siteOf, toIssue, toIssueDetails } from '../src/main/jira'
+import type { JiraAccount } from '../src/shared/types'
 
 describe('workItemQuery', () => {
   it('asks for the signed-in user’s own open work items when nothing is typed', () => {
@@ -191,11 +205,350 @@ describe('what acli answers', () => {
     expect(() => createdKey('Nothing recognizable')).toThrow('The work item was made, but its key could not be read from what acli wrote.')
   })
 
-  it('names the site from a work item’s own address, and why the tool could not do as asked from its first lines', () => {
+  it('names the site from a work item’s own address, preserving context paths, and why the tool could not do as asked from its first lines', () => {
     expect(siteOf(work.self)).toBe(SITE)
+    expect(siteOf('https://company.com/jira/rest/api/2/issue/1001')).toBe('https://company.com/jira')
     expect(siteOf('not an address')).toBe('')
     expect(siteOf(undefined)).toBe('')
     expect(failure('You are not logged in.\nRun: acli jira auth login\nThird line\nFourth line\n')).toBe('You are not logged in.\nRun: acli jira auth login\nThird line')
     expect(failure('')).toBe('acli failed.')
+  })
+
+  it('uses fallbackSite and extracts comment counts when present', () => {
+    const serverItem = {
+      key: 'PROJ-42',
+      fields: {
+        summary: 'With comments',
+        status: { name: 'Open' },
+        comment: { total: 3 },
+      },
+    }
+    expect(toIssue(serverItem, 'https://company.com/jira')).toMatchObject({
+      key: 'PROJ-42',
+      url: 'https://company.com/jira/browse/PROJ-42',
+      commentCount: 3,
+    })
+  })
+
+  it('matches author and assignee and includes transitions in toIssueDetails when options are given', () => {
+    const detailed = {
+      ...work,
+      fields: {
+        ...work.fields,
+        creator: { accountId: 'acc-1', displayName: 'Linus T' },
+        assignee: { accountId: 'acc-2', displayName: 'Ada Lovelace' },
+      },
+    }
+    expect(toIssueDetails(detailed, null, SITE, { accountId: 'acc-2', displayName: 'Ada Lovelace', states: ['Done', 'Review'] })).toMatchObject({
+      isAuthor: false,
+      isAssignee: true,
+      states: ['Done', 'Review'],
+    })
+    expect(toIssueDetails(detailed, null, SITE, { accountId: 'acc-1', displayName: 'Linus T' })).toMatchObject({
+      isAuthor: true,
+      isAssignee: false,
+    })
+  })
+})
+
+describe('normalizeJiraBaseUrl', () => {
+  it('normalizes schemes, trailing slashes, API paths, and preserves context paths', () => {
+    expect(normalizeJiraBaseUrl('acme.atlassian.net')).toBe('https://acme.atlassian.net')
+    expect(normalizeJiraBaseUrl('https://acme.atlassian.net/')).toBe('https://acme.atlassian.net')
+    expect(normalizeJiraBaseUrl('https://company.com/jira/')).toBe('https://company.com/jira')
+    expect(normalizeJiraBaseUrl('https://company.com/jira/rest/api/2/myself')).toBe('https://company.com/jira')
+    expect(normalizeJiraBaseUrl('http://127.0.0.1:8080/')).toBe('http://127.0.0.1:8080')
+  })
+
+  it('rejects empty URLs, unsupported schemes, and embedded credentials', () => {
+    expect(() => normalizeJiraBaseUrl('')).toThrow()
+    expect(() => normalizeJiraBaseUrl('ftp://acme.atlassian.net')).toThrow()
+    expect(() => normalizeJiraBaseUrl('https://user:pass@acme.atlassian.net')).toThrow()
+  })
+})
+
+describe('textToAdf', () => {
+  it('converts plain text paragraphs and line breaks into ADF and round-trips through adfToMarkdown', () => {
+    expect(textToAdf('')).toEqual({ type: 'doc', version: 1, content: [] })
+    expect(textToAdf('   \n  ')).toEqual({ type: 'doc', version: 1, content: [] })
+    const single = textToAdf('Hello Jira')
+    expect(single).toEqual({
+      type: 'doc',
+      version: 1,
+      content: [{ type: 'paragraph', content: [{ type: 'text', text: 'Hello Jira' }] }],
+    })
+    const multi = textToAdf('Line one\r\nLine two\n\nSecond paragraph')
+    expect(multi).toEqual({
+      type: 'doc',
+      version: 1,
+      content: [
+        {
+          type: 'paragraph',
+          content: [{ type: 'text', text: 'Line one' }, { type: 'hardBreak' }, { type: 'text', text: 'Line two' }],
+        },
+        {
+          type: 'paragraph',
+          content: [{ type: 'text', text: 'Second paragraph' }],
+        },
+      ],
+    })
+    expect(adfToMarkdown(multi)).toBe('Line one\nLine two\n\nSecond paragraph')
+  })
+})
+
+describe('Jira REST client via PAT / API token', () => {
+  const closers: (() => Promise<void>)[] = []
+  afterEach(async () => {
+    await Promise.all(closers.splice(0).map((close) => close()))
+  })
+
+  const bodyOf = async (req: IncomingMessage): Promise<string> => {
+    const chunks: Buffer[] = []
+    for await (const chunk of req) chunks.push(chunk as Buffer)
+    return Buffer.concat(chunks).toString('utf8')
+  }
+
+  const startServer = async (
+    handler: (req: { method: string; url: string; auth: string; body: unknown }, res: { json: (status: number, data: unknown) => void }) => void,
+  ): Promise<string> => {
+    const server: Server = createServer((req, res) => {
+      void bodyOf(req).then((raw) => {
+        const parsed = raw.trim() ? JSON.parse(raw) : null
+        handler(
+          { method: req.method ?? 'GET', url: req.url ?? '', auth: String(req.headers.authorization ?? ''), body: parsed },
+          {
+            json: (status, data) => {
+              res.writeHead(status, { 'Content-Type': 'application/json' })
+              res.end(JSON.stringify(data))
+            },
+          },
+        )
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    closers.push(
+      () =>
+        new Promise<void>((resolve) => {
+          server.closeAllConnections()
+          server.close(() => resolve())
+        }),
+    )
+    return `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+  }
+
+  const memoryStore = (): JiraAccountStore => {
+    let current: StoredJiraAccount | null = null
+    return {
+      async get() {
+        return current
+      },
+      async save(account) {
+        current = { ...account, encrypted: true }
+        return current
+      },
+      async remove() {
+        current = null
+      },
+    }
+  }
+
+  it('supports Jira Cloud v3 with Basic auth (email + API token) and ADF payloads', async () => {
+    const requests: { method: string; url: string; auth: string; body: unknown }[] = []
+    const comments = [{ id: '1', author: { displayName: 'Linus T' }, body: textToAdf('Initial note'), created: '2026-11-02T10:00:00.000+0000' }]
+    let statusName = 'In Progress'
+    let created = false
+
+    const baseUrl = await startServer((req, res) => {
+      requests.push(req)
+      const expectedAuth = `Basic ${Buffer.from('ada@acme.com:cloud-api-token').toString('base64')}`
+      if (req.auth !== expectedAuth) return res.json(401, { errorMessages: ['Unauthorized'] })
+      if (req.url === '/rest/api/3/myself') {
+        return res.json(200, { accountId: 'acc-ada', displayName: 'Ada Lovelace', emailAddress: 'ada@acme.com' })
+      }
+      if (req.url === '/rest/api/3/search/jql' && req.method === 'POST') {
+        return res.json(200, {
+          issues: [
+            {
+              key: 'TEAM-7',
+              self: `${baseUrl}/rest/api/3/issue/1007`,
+              fields: {
+                summary: 'Cloud issue',
+                status: { name: statusName, statusCategory: { key: 'indeterminate' } },
+                creator: { accountId: 'acc-ada', displayName: 'Ada Lovelace' },
+                assignee: { accountId: 'acc-ada', displayName: 'Ada Lovelace' },
+                labels: ['cloud'],
+                comment: { total: comments.length },
+              },
+            },
+          ],
+        })
+      }
+      if (req.url === '/rest/api/3/issue/TEAM-7' && req.method === 'GET') {
+        return res.json(200, {
+          key: 'TEAM-7',
+          self: `${baseUrl}/rest/api/3/issue/1007`,
+          fields: {
+            summary: 'Cloud issue',
+            status: { name: statusName, statusCategory: { key: statusName === 'Done' ? 'done' : 'indeterminate' } },
+            creator: { accountId: 'acc-ada', displayName: 'Ada Lovelace' },
+            assignee: { accountId: 'acc-ada', displayName: 'Ada Lovelace' },
+            description: textToAdf('Cloud description'),
+          },
+        })
+      }
+      if (req.url === '/rest/api/3/issue/TEAM-7/comment?maxResults=200' && req.method === 'GET') {
+        return res.json(200, { comments })
+      }
+      if (req.url === '/rest/api/3/issue/TEAM-7/comment' && req.method === 'POST') {
+        const body = (req.body as { body: unknown }).body
+        comments.push({ id: '2', author: { displayName: 'Ada Lovelace' }, body: body as Record<string, unknown>, created: '2026-11-03T10:00:00.000+0000' })
+        return res.json(201, { id: '2' })
+      }
+      if (req.url === '/rest/api/3/issue/TEAM-7/transitions' && req.method === 'GET') {
+        return res.json(200, {
+          transitions: [
+            { id: '11', name: 'In Progress', to: { name: 'In Progress' } },
+            { id: '21', name: 'Done', to: { name: 'Done' } },
+          ],
+        })
+      }
+      if (req.url === '/rest/api/3/issue/TEAM-7/transitions' && req.method === 'POST') {
+        if ((req.body as { transition: { id: string } }).transition.id === '21') statusName = 'Done'
+        return res.json(204, {})
+      }
+      if (req.url === '/rest/api/3/issue' && req.method === 'POST') {
+        created = true
+        return res.json(201, { key: 'TEAM-9' })
+      }
+      if (req.url === '/rest/api/3/issue/TEAM-9' && req.method === 'GET') {
+        return res.json(200, {
+          key: 'TEAM-9',
+          self: `${baseUrl}/rest/api/3/issue/1009`,
+          fields: { summary: 'Created via REST', status: { name: 'To Do' }, description: textToAdf('Hello') },
+        })
+      }
+      if (req.url.startsWith('/rest/api/3/issue/TEAM-9/')) {
+        return req.url.includes('comment') ? res.json(200, { comments: [] }) : res.json(200, { transitions: [] })
+      }
+      return res.json(404, { errorMessages: ['Not found'] })
+    })
+
+    const events: (JiraAccount | null)[] = []
+    const api = createJiraApi({ accounts: memoryStore(), onAccountChanged: (acc) => events.push(acc) })
+
+    const account = await api.signInWithToken({ baseUrl, email: 'ada@acme.com', token: 'cloud-api-token' })
+    expect(account).toEqual({
+      baseUrl,
+      displayName: 'Ada Lovelace',
+      email: 'ada@acme.com',
+      authType: 'basic',
+      apiVersion: 3,
+      encrypted: true,
+    })
+    expect('token' in account).toBe(false)
+    expect(await api.connection()).toEqual({ ready: true, reason: '', site: baseUrl, displayName: 'Ada Lovelace' })
+
+    const listed = await api.listWorkItems('assignee = currentUser()')
+    expect(listed).toHaveLength(1)
+    expect(listed[0]).toMatchObject({ key: 'TEAM-7', title: 'Cloud issue', commentCount: 1 })
+    const searchReq = requests.find((r) => r.url === '/rest/api/3/search/jql')
+    expect((searchReq?.body as { fields: string[] }).fields).toContain('summary')
+
+    const viewed = await api.viewWorkItem('TEAM-7')
+    expect(viewed).toMatchObject({ isAuthor: true, isAssignee: true, body: 'Cloud description', states: ['Done'] })
+
+    const commented = await api.commentOnWorkItem('TEAM-7', 'Adding ADF note')
+    expect(commented.comments).toHaveLength(2)
+    const commentPost = requests.find((r) => r.url === '/rest/api/3/issue/TEAM-7/comment' && r.method === 'POST')
+    expect((commentPost?.body as { body: { type: string } }).body.type).toBe('doc')
+
+    const moved = await api.transitionWorkItem('TEAM-7', 'Done')
+    expect(moved.state).toBe('closed')
+
+    const made = await api.createWorkItem({ project: 'TEAM', type: 'Task', title: 'Created via REST', body: 'Hello' })
+    expect(created).toBe(true)
+    expect(made.key).toBe('TEAM-9')
+    const createPost = requests.find((r) => r.url === '/rest/api/3/issue' && r.method === 'POST')
+    expect((createPost?.body as { fields: { description: { type: string } } }).fields.description.type).toBe('doc')
+    expect(events).toHaveLength(1)
+  })
+
+  it('supports Jira Data Center / Server v2 with Bearer PAT, plain text bodies, 401 refusal handling, and signOut', async () => {
+    const requests: { method: string; url: string; auth: string; body: unknown }[] = []
+    let revoked = false
+
+    const rootUrl = await startServer((req, res) => {
+      requests.push(req)
+      if (req.auth !== 'Bearer pat-secret' || revoked) return res.json(401, { message: 'Invalid PAT' })
+      // Data Center / Server does not have /rest/api/3
+      if (req.url.startsWith('/jira/rest/api/3/')) return res.json(404, { message: 'Not found' })
+      if (req.url === '/jira/rest/api/2/myself') {
+        return res.json(200, { name: 'ada', key: 'ada', displayName: 'Ada Server' })
+      }
+      if (req.url === '/jira/rest/api/2/search' && req.method === 'POST') {
+        return res.json(200, {
+          issues: [
+            {
+              key: 'OPS-5',
+              self: `${rootUrl}/jira/rest/api/2/issue/500`,
+              fields: { summary: 'Server task', status: { name: 'Open' } },
+            },
+          ],
+        })
+      }
+      if (req.url === '/jira/rest/api/2/issue/OPS-5' && req.method === 'GET') {
+        return res.json(200, {
+          key: 'OPS-5',
+          self: `${rootUrl}/jira/rest/api/2/issue/500`,
+          fields: { summary: 'Server task', status: { name: 'Open' }, description: 'Plain text description' },
+        })
+      }
+      if (req.url === '/jira/rest/api/2/issue/OPS-5/comment?maxResults=200') return res.json(200, { comments: [] })
+      if (req.url === '/jira/rest/api/2/issue/OPS-5/transitions') return res.json(200, { transitions: [] })
+      if (req.url === '/jira/rest/api/2/issue/OPS-5/comment' && req.method === 'POST') return res.json(201, { id: '10' })
+      if (req.url === '/jira/rest/api/2/issue' && req.method === 'POST') return res.json(201, { key: 'OPS-6' })
+      if (req.url.startsWith('/jira/rest/api/2/issue/OPS-6')) {
+        return req.url.includes('comment')
+          ? res.json(200, { comments: [] })
+          : req.url.includes('transitions')
+            ? res.json(200, { transitions: [] })
+            : res.json(200, { key: 'OPS-6', fields: { summary: 'New', status: { name: 'Open' } } })
+      }
+      return res.json(404, {})
+    })
+
+    const baseUrl = `${rootUrl}/jira`
+    const events: (JiraAccount | null)[] = []
+    const api = createJiraApi({ accounts: memoryStore(), onAccountChanged: (acc) => events.push(acc) })
+
+    const account = await api.signInWithToken({ baseUrl, token: 'pat-secret' })
+    expect(account).toMatchObject({
+      baseUrl,
+      displayName: 'Ada Server',
+      email: '',
+      authType: 'bearer',
+      apiVersion: 2,
+    })
+
+    const listed = await api.listWorkItems('project = OPS')
+    expect(listed[0]).toMatchObject({ key: 'OPS-5', url: `${baseUrl}/browse/OPS-5` })
+
+    await api.commentOnWorkItem('OPS-5', 'Plain comment')
+    const commentPost = requests.find((r) => r.url === '/jira/rest/api/2/issue/OPS-5/comment' && r.method === 'POST')
+    expect((commentPost?.body as { body: unknown }).body).toBe('Plain comment')
+
+    await api.createWorkItem({ project: 'OPS', type: 'Task', title: 'New', body: 'Plain desc' })
+    const createPost = requests.find((r) => r.url === '/jira/rest/api/2/issue' && r.method === 'POST')
+    expect((createPost?.body as { fields: { description: unknown } }).fields.description).toBe('Plain desc')
+
+    // Token revoked -> 401 marks account refused and emits change event
+    revoked = true
+    await expect(api.listWorkItems('project = OPS')).rejects.toThrow('Jira refused your token.')
+    expect(events.at(-1)).toMatchObject({ refused: true, baseUrl })
+    expect(await api.account()).toMatchObject({ refused: true })
+
+    await api.signOut()
+    expect(await api.account()).toBeNull()
+    expect(events.at(-1)).toBeNull()
   })
 })

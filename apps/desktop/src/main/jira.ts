@@ -1,29 +1,30 @@
 /**
- * Jira through Atlassian's own command-line tool (`acli`), which the user
- * signs in to themselves: opengit never handles a token. What the tool prints
- * with `--json` is read as the REST API's work item, an object with a `key`
- * and its `fields`, the shape the tool's guide shows `view --json` passing
- * through. The reference does not show what a list prints: it is read wherever
- * in its answer the items are, and said so where they are not, as a list that
- * is merely unread must not pass for an empty one.
+ * Jira through a stored Personal Access Token / API token via its REST API,
+ * or Atlassian's own command-line tool (`acli`) when no token is saved. What
+ * both answer is read as the REST API's work item, an object with a `key` and
+ * its `fields`.
  */
 import { execFile } from 'node:child_process'
 import { logProcess } from './log'
 import { adfToMarkdown } from '../shared/adf'
 import type { JiraApi } from '../shared/api'
-import { commentCreateArgs, commentListArgs, createArgs, numberOf, searchArgs, viewArgs } from '../shared/jira'
-import type { Issue, IssueComment, IssueDetails } from '../shared/types'
+import { commentCreateArgs, commentListArgs, createArgs, normalizeJiraBaseUrl, numberOf, searchArgs, viewArgs } from '../shared/jira'
+import type { Issue, IssueComment, IssueDetails, JiraAccount } from '../shared/types'
+import type { JiraAccountStore, StoredJiraAccount } from './jiraAccounts'
+import * as jiraClient from './jiraClient'
 import { findExecutable } from './tooling'
 
 /** A person as Jira tells of one. */
-interface JiraIdentity {
+export interface JiraIdentity {
+  accountId?: string
+  key?: string
   displayName?: string
   name?: string
   avatarUrls?: Record<string, string> | null
 }
 
 /** A work item as the REST API has it. */
-interface JiraItem {
+export interface JiraItem {
   key?: string
   id?: string
   /** The item's own address on the service, which tells of the site. */
@@ -41,23 +42,29 @@ interface JiraComment {
 
 const NOT_INSTALLED =
   'Install Atlassian’s command-line tool (acli) from developer.atlassian.com/cloud/acli, then run "acli jira auth login" in a terminal.'
+const NOT_CONFIGURED =
+  'Sign in to Jira with a personal access token or API token in Preferences › Jira, or install Atlassian’s command-line tool (acli).'
 const UNREAD_LIST = 'acli answered, but not with work items as the REST API has them: the list could not be read.'
 
 const when = (time: unknown): number => (typeof time === 'string' ? Date.parse(time) : 0)
 const text = (value: unknown): string => (typeof value === 'string' ? value : '')
 const identity = (value: unknown): JiraIdentity | null => (value && typeof value === 'object' ? (value as JiraIdentity) : null)
 const names = (value: unknown): string[] => (Array.isArray(value) ? value.filter((name): name is string => typeof name === 'string') : [])
-/** The site a work item's own address is on; none where it is not an address. */
+/** The site a work item's own address is on, preserving any server context path; none where it is not an address. */
 export const siteOf = (self: unknown): string => {
+  if (typeof self !== 'string') return ''
   try {
-    return typeof self === 'string' ? new URL(self).origin : ''
+    const parsed = new URL(self)
+    const restIndex = parsed.pathname.indexOf('/rest/api/')
+    if (restIndex >= 0) return `${parsed.origin}${parsed.pathname.slice(0, restIndex)}`
+    return parsed.origin
   } catch {
     return ''
   }
 }
 
 /** An issue as the app shows one. Its number is the one in its key, where there is one. */
-export function toIssue(item: JiraItem): Issue {
+export function toIssue(item: JiraItem, fallbackSite = ''): Issue {
   const fields = item.fields ?? {}
   // A status is told by its name and by the category it is in, as the REST API has it.
   const status = (identity(fields.status) ?? {}) as { name?: string; displayName?: string; statusCategory?: { key?: unknown } }
@@ -65,6 +72,8 @@ export function toIssue(item: JiraItem): Issue {
   const creator = identity(fields.creator) ?? identity(fields.reporter)
   const assignee = identity(fields.assignee)?.displayName
   const key = item.key ?? ''
+  const itemSite = siteOf(item.self) || fallbackSite
+  const commentTotal = (fields.comment as { total?: unknown } | null)?.total
   return {
     number: numberOf(key),
     key,
@@ -73,11 +82,12 @@ export function toIssue(item: JiraItem): Issue {
     stateReason: closed ? 'completed' : null,
     author: creator?.displayName ?? 'unknown',
     authorAvatarUrl: creator?.avatarUrls?.['48x48'] ?? '',
-    url: siteOf(item.self) ? `${siteOf(item.self)}/browse/${key}` : '',
+    url: itemSite ? `${itemSite}/browse/${key}` : '',
     createdAt: when(fields.created),
     updatedAt: when(fields.updated),
     labels: names(fields.labels),
     assignees: assignee ? [assignee] : [],
+    ...(typeof commentTotal === 'number' ? { commentCount: commentTotal } : {}),
   }
 }
 
@@ -116,18 +126,35 @@ export function parseComments(json: string, page: string): IssueComment[] {
   }))
 }
 
+function matchesUser(person: JiraIdentity | null, accountId?: string, displayName?: string): boolean {
+  if (!person) return false
+  if (accountId && (person.accountId === accountId || person.key === accountId || person.name === accountId)) return true
+  if (!person.accountId && !person.key && !person.name && displayName && person.displayName) {
+    return person.displayName.toLowerCase() === displayName.toLowerCase()
+  }
+  return !accountId && Boolean(displayName && person.displayName?.toLowerCase() === displayName.toLowerCase())
+}
+
 /** A work item with what it says and what was said about it. Its description is Atlassian Document Format, or text. */
-export function toIssueDetails(item: JiraItem, comments: unknown, site: string): IssueDetails {
-  const issue = toIssue(item)
+export function toIssueDetails(
+  item: JiraItem,
+  comments: unknown,
+  site: string,
+  options?: { accountId?: string; displayName?: string; states?: string[] },
+): IssueDetails {
+  const issue = toIssue(item, site)
   const page = issue.url || (site ? `${site}/browse/${issue.key}` : '')
+  const fields = item.fields ?? {}
+  const creator = identity(fields.creator) ?? identity(fields.reporter)
+  const assignee = identity(fields.assignee)
   return {
     ...issue,
     url: page,
     body: adfToMarkdown(item.fields?.description),
     comments: parseComments(JSON.stringify(comments ?? null), page),
-    // Who is signed in is said by the tool as text alone, and is not known here.
-    isAuthor: false,
-    isAssignee: false,
+    isAuthor: options ? matchesUser(creator, options.accountId, options.displayName) : false,
+    isAssignee: options ? matchesUser(assignee, options.accountId, options.displayName) : false,
+    ...(options?.states && options.states.length > 0 ? { states: options.states } : {}),
   }
 }
 
@@ -181,12 +208,54 @@ function jsonOf(output: string): unknown {
   }
 }
 
-export function createJiraApi(): JiraApi {
+export function createJiraApi(options?: {
+  accounts?: JiraAccountStore
+  onAccountChanged?: (account: JiraAccount | null) => void
+}): JiraApi {
   /** The site last heard of from a work item, for the addresses of those that do not say. */
   let site = ''
+  /** Set when Jira refuses the stored token with 401 until the user signs in again or signs out. */
+  let refused = false
 
-  /** One work item read by its key, as the REST API has it. */
-  const read = async (key: string): Promise<JiraItem> => {
+  const publicAccount = (stored: StoredJiraAccount): JiraAccount => ({
+    baseUrl: stored.baseUrl,
+    displayName: stored.displayName,
+    email: stored.email,
+    authType: stored.authType,
+    apiVersion: stored.apiVersion,
+    encrypted: stored.encrypted,
+    ...(refused ? { refused: true } : {}),
+  })
+
+  const activeAccount = async (): Promise<StoredJiraAccount | null> => {
+    const stored = (await options?.accounts?.get()) ?? null
+    return stored && !refused ? stored : null
+  }
+
+  const toCredential = (stored: StoredJiraAccount): jiraClient.JiraCredential => ({
+    baseUrl: stored.baseUrl,
+    email: stored.email,
+    token: stored.token,
+    authType: stored.authType,
+    apiVersion: stored.apiVersion,
+    accountId: stored.accountId,
+  })
+
+  const runWithToken = async <T>(stored: StoredJiraAccount, fn: (cred: jiraClient.JiraCredential) => Promise<T>): Promise<T> => {
+    try {
+      return await fn(toCredential(stored))
+    } catch (error) {
+      if (error instanceof jiraClient.JiraAuthError && error.status === 401) {
+        refused = true
+        options?.onAccountChanged?.(publicAccount(stored))
+        throw new Error('Jira refused your token. Sign in again in Preferences › Jira.')
+      }
+      throw error
+    }
+  }
+
+  /** One work item read by its key via acli, as the REST API has it. */
+  const readCli = async (key: string): Promise<JiraItem> => {
     if (!isWorkItemKey(key)) throw new Error(`"${key}" is not the key of a work item.`)
     const item = (await acli(viewArgs(key))).stdout
     const parsed = jsonOf(item) as JiraItem | null
@@ -194,8 +263,29 @@ export function createJiraApi(): JiraApi {
     site = siteOf(parsed.self) || site
     return parsed
   }
+
   const view = async (key: string): Promise<IssueDetails> => {
-    const item = await read(key)
+    if (!isWorkItemKey(key)) throw new Error(`"${key}" is not the key of a work item.`)
+    const stored = await activeAccount()
+    if (stored) {
+      const item = await runWithToken(stored, (cred) => jiraClient.getWorkItem(cred, key))
+      const [said, transitions] = await Promise.all([
+        jiraClient.listComments(toCredential(stored), key).then(
+          (comments) => ({ comments, failure: '' }),
+          (error: Error) => ({ comments: null, failure: error.message }),
+        ),
+        jiraClient.listTransitions(toCredential(stored), key).catch(() => []),
+      ])
+      const currentStatus = text((item.fields?.status as { name?: unknown } | null)?.name).trim().toLowerCase()
+      const states = [...new Set(transitions.map((t) => t.name).filter((name) => name && name.toLowerCase() !== currentStatus))]
+      const details = toIssueDetails(item, said.comments, stored.baseUrl, {
+        accountId: stored.accountId,
+        displayName: stored.displayName,
+        states,
+      })
+      return said.failure ? { ...details, commentsUnavailable: said.failure } : details
+    }
+    const item = await readCli(key)
     // What was said about it; where that could not be read, said so, as the item still reads.
     const said = await acli(commentListArgs(key)).then(
       (output) => ({ comments: jsonOf(output.stdout), failure: '' }),
@@ -206,26 +296,93 @@ export function createJiraApi(): JiraApi {
   }
 
   return {
-    /** Whether the tool is there. Whether it is signed in is learned by asking it, as its status is text alone. */
+    /** Whether Jira is configured via a stored token or `acli`. */
     async connection() {
-      return (await findExecutable('acli')) ? { ready: true, reason: '' } : { ready: false, reason: NOT_INSTALLED }
+      const stored = await activeAccount()
+      if (stored) {
+        return { ready: true, reason: '', site: stored.baseUrl, displayName: stored.displayName }
+      }
+      if (await findExecutable('acli')) {
+        return { ready: true, reason: '' }
+      }
+      return { ready: false, reason: NOT_CONFIGURED }
+    },
+
+    async account() {
+      const stored = (await options?.accounts?.get()) ?? null
+      return stored ? publicAccount(stored) : null
+    },
+
+    async signInWithToken(input) {
+      if (!options?.accounts) throw new Error('Jira account storage is unavailable.')
+      const baseUrl = normalizeJiraBaseUrl(input.baseUrl)
+      const token = input.token.trim()
+      if (!token) throw new Error('Paste a token to sign in with.')
+      const verified = await jiraClient.verifyCredentials({
+        baseUrl,
+        email: (input.email ?? '').trim(),
+        token,
+      })
+      const stored = await options.accounts.save({
+        baseUrl,
+        displayName: verified.displayName,
+        email: verified.email,
+        authType: verified.authType,
+        apiVersion: verified.apiVersion,
+        token,
+        ...(verified.accountId ? { accountId: verified.accountId } : {}),
+      })
+      refused = false
+      site = baseUrl
+      const account = publicAccount(stored)
+      options.onAccountChanged?.(account)
+      return account
+    },
+
+    async signOut() {
+      refused = false
+      await options?.accounts?.remove()
+      options?.onAccountChanged?.(null)
     },
 
     async listWorkItems(jql) {
+      const stored = await activeAccount()
+      if (stored) {
+        const items = await runWithToken(stored, (cred) => jiraClient.searchWorkItems(cred, jql))
+        return items.map((item) => toIssue(item, stored.baseUrl))
+      }
       const items = parseItems((await acli(searchArgs(jql))).stdout)
       items.slice(0, 1).forEach((item) => (site = siteOf(item.self) || site))
-      return items.map(toIssue)
+      return items.map((item) => toIssue(item))
     },
 
     viewWorkItem: view,
 
     async commentOnWorkItem(key, body) {
       if (!isWorkItemKey(key)) throw new Error(`"${key}" is not the key of a work item.`)
+      const stored = await activeAccount()
+      if (stored) {
+        await runWithToken(stored, (cred) => jiraClient.addComment(cred, key, body))
+        return view(key)
+      }
       await acli(commentCreateArgs(key, body))
       return view(key)
     },
 
+    async transitionWorkItem(key, transitionName) {
+      if (!isWorkItemKey(key)) throw new Error(`"${key}" is not the key of a work item.`)
+      const stored = await activeAccount()
+      if (!stored) throw new Error('Moving work items requires signing in to Jira with a token in Preferences › Jira.')
+      await runWithToken(stored, (cred) => jiraClient.transitionWorkItem(cred, key, transitionName))
+      return view(key)
+    },
+
     async createWorkItem(input) {
+      const stored = await activeAccount()
+      if (stored) {
+        const key = await runWithToken(stored, (cred) => jiraClient.createWorkItem(cred, input))
+        return view(key)
+      }
       const output = await acli(createArgs(input))
       return view(createdKey(`${output.stdout}\n${output.stderr}`))
     },

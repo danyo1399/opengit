@@ -557,6 +557,28 @@ export interface GitHubAccounts {
   deviceFlow: boolean
 }
 
+/**
+ * A Jira account opengit holds a token for, signed in from Preferences. The
+ * token itself never leaves the main process.
+ */
+export interface JiraAccount {
+  baseUrl: string
+  displayName: string
+  email: string
+  authType: 'basic' | 'bearer'
+  apiVersion: 2 | 3
+  /** The token is encrypted with the OS keychain; else it is kept in plain text, as no keychain could be used. */
+  encrypted: boolean
+  /** Jira refused the token (revoked, or no longer valid): until a new sign-in, `acli` is used if present. */
+  refused?: boolean
+}
+
+export interface JiraSignInInput {
+  baseUrl: string
+  email?: string
+  token: string
+}
+
 /** A sign-in through the browser under way: the code the user enters at the address. */
 export interface GitHubDeviceSignIn {
   userCode: string
@@ -768,4 +790,6 @@ export interface AppEvents {
   'notification:clicked': { id: string }
   /** Which GitHub hosts count was asked of `gh`, and answered. */
   'github:hosts': { hosts: GitHubHost[] }
+  /** The Jira PAT account changed (signed in, signed out, or token refused). */
+  'jira:account': { account: JiraAccount | null }
 }

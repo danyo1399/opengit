@@ -89,6 +89,8 @@ import type {
   GitHubHost,
   Issue,
   IssueDetails,
+  JiraAccount,
+  JiraSignInInput,
   OpenTabs,
   PullRequest,
   RecentRepo,
@@ -555,17 +557,26 @@ export interface BitbucketApi {
 }
 
 /**
- * Jira through Atlassian's own command-line tool (`acli`); opengit never handles a token there
- * either. Not tied to where a repository is hosted: a work item is named by its key.
+ * Jira through a stored Personal Access Token / API token via its REST API, or
+ * Atlassian's own command-line tool (`acli`) when no token is saved. Not tied
+ * to where a repository is hosted: a work item is named by its key.
  */
 export interface JiraApi {
-  /** Whether the tool is installed; whether it is signed in is learned by asking it, as its status is text alone. */
-  connection(): Promise<{ ready: boolean; reason: string }>
+  /** Whether Jira is configured via a stored token or `acli`. */
+  connection(): Promise<{ ready: boolean; reason: string; site?: string; displayName?: string }>
+  /** The stored Jira PAT/API-token account, if one is signed in; never includes the token itself. */
+  account(): Promise<JiraAccount | null>
+  /** Verify a Jira site URL and token (and optional email for Jira Cloud) and save them. */
+  signInWithToken(input: JiraSignInInput): Promise<JiraAccount>
+  /** Forget the stored Jira token. */
+  signOut(): Promise<void>
   /** The work items a query in JQL brings. */
   listWorkItems(jql: string): Promise<Issue[]>
   /** A work item with what it says and what was said about it. */
   viewWorkItem(key: string): Promise<IssueDetails>
   commentOnWorkItem(key: string, body: string): Promise<IssueDetails>
+  /** Move a work item to another status via one of its available workflow transitions. */
+  transitionWorkItem(key: string, transitionName: string): Promise<IssueDetails>
   /** A new work item, in a project and of a type. */
   createWorkItem(input: { project: string; type: string; title: string; body: string }): Promise<IssueDetails>
 }

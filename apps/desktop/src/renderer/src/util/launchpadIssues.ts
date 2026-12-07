@@ -116,13 +116,18 @@ export function providerInfoForForge(
 }
 
 /** Describe a standalone issue tracker (Jira / Trello) as an issue provider. */
-export function providerInfoForTracker(kind: 'jira' | 'trello'): IssueProviderInfo {
+export function providerInfoForTracker(
+  kind: 'jira' | 'trello',
+  meta?: { host?: string; login?: string },
+): IssueProviderInfo {
   if (kind === 'jira') {
     return {
       id: 'jira',
       kind,
       label: 'Jira',
       actionLabel: 'Open in Jira',
+      ...(meta?.host ? { host: meta.host } : {}),
+      ...(meta?.login ? { login: meta.login } : {}),
       repoPaths: [],
       tracker: 'jira',
     }
@@ -132,6 +137,8 @@ export function providerInfoForTracker(kind: 'jira' | 'trello'): IssueProviderIn
     kind,
     label: 'Trello',
     actionLabel: 'Open in Trello',
+    ...(meta?.host ? { host: meta.host } : {}),
+    ...(meta?.login ? { login: meta.login } : {}),
     repoPaths: [],
     tracker: 'trello',
   }

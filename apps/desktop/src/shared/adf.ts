@@ -172,3 +172,25 @@ export function adfToMarkdown(document: unknown): string {
   if (root.type !== 'doc') return text(root.text ?? root.content)
   return blocks(nodes(root.content), 0).join('\n\n').replace(/\n{3,}/g, '\n\n').trim()
 }
+
+/**
+ * Convert plain text into a minimal Atlassian Document Format document so
+ * Jira Cloud REST API v3 requests can send descriptions and comments.
+ */
+export function textToAdf(input: string): Record<string, unknown> {
+  const normalized = input.replace(/\r\n/g, '\n').trim()
+  if (!normalized) return { type: 'doc', version: 1, content: [] }
+  const paragraphs = normalized
+    .split(/\n{2,}/)
+    .map((block) => block.split('\n'))
+    .filter((lines) => lines.some((line) => line.length > 0))
+    .map((lines) => {
+      const content: Record<string, unknown>[] = []
+      lines.forEach((line, index) => {
+        if (index > 0) content.push({ type: 'hardBreak' })
+        if (line.length > 0) content.push({ type: 'text', text: line })
+      })
+      return { type: 'paragraph', content }
+    })
+  return { type: 'doc', version: 1, content: paragraphs }
+}

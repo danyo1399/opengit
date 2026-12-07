@@ -56,3 +56,28 @@ export const numberOf = (key: string): number => {
   const number = Number(/-(\d+)$/.exec(key)?.[1])
   return Number.isInteger(number) && number > 0 ? number : 0
 }
+
+/**
+ * Normalize a Jira site URL entered by the user (Cloud or Data Center/Server
+ * with an optional context path), rejecting unsupported schemes and embedded
+ * credentials.
+ */
+export function normalizeJiraBaseUrl(raw: string): string {
+  const trimmed = raw.trim()
+  if (!trimmed) throw new Error('Enter the URL of your Jira site, e.g. https://your-site.atlassian.net.')
+  const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`
+  let parsed: URL
+  try {
+    parsed = new URL(withScheme)
+  } catch {
+    throw new Error('Enter a valid Jira site URL, e.g. https://your-site.atlassian.net.')
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('Jira site URL must start with https:// or http://.')
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('Do not include a username or password in the Jira site URL.')
+  }
+  const cleanPath = parsed.pathname.replace(/\/rest\/api\/.*$/i, '').replace(/\/+$/, '')
+  return `${parsed.origin}${cleanPath}`
+}

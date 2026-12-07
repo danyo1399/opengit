@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { RefreshCw } from 'lucide-react'
-import type { AgentConfig, AgentInfo, AppInfo, AzureAccount, AzureAccounts, AzureDeviceSignIn, CustomTerminalConfig, EditorInfo, GitHubAccount, GitHubAccounts, GitHubDeviceSignIn, TerminalInfo } from '@shared/types'
+import type { AgentConfig, AgentInfo, AppInfo, AzureAccount, AzureAccounts, AzureDeviceSignIn, CustomTerminalConfig, EditorInfo, GitHubAccount, GitHubAccounts, GitHubDeviceSignIn, JiraAccount, TerminalInfo } from '@shared/types'
+import { normalizeJiraBaseUrl } from '@shared/jira'
 import {
   conflictPreventionFor,
   normalizeConflictPrevention,
@@ -34,7 +35,7 @@ import { AgentPluginList, PLUGINS_HINT } from '@renderer/panels/AgentPlugins'
 import { AiPreferences } from '@renderer/panels/AiPreferences'
 import '../styles/preferences.css'
 
-type SectionId = 'general' | 'profiles' | 'graph' | 'diffs' | 'git' | 'tools' | 'config' | 'hooks' | 'lfs' | 'gitflow' | 'conflict-prevention' | 'signing' | 'github' | 'azure' | 'ssh' | 'ai' | 'agents' | 'workspaces' | 'preview' | 'about'
+type SectionId = 'general' | 'profiles' | 'graph' | 'diffs' | 'git' | 'tools' | 'config' | 'hooks' | 'lfs' | 'gitflow' | 'conflict-prevention' | 'signing' | 'github' | 'azure' | 'jira' | 'ssh' | 'ai' | 'agents' | 'workspaces' | 'preview' | 'about'
 
 /** Sections marked `repo` act on the selected or most recently opened repository. */
 const NAV: { id: SectionId; label: string; repo?: boolean }[] = [
@@ -52,6 +53,7 @@ const NAV: { id: SectionId; label: string; repo?: boolean }[] = [
   { id: 'signing', label: 'Commit signing', repo: true },
   { id: 'github', label: 'GitHub' },
   { id: 'azure', label: 'Azure DevOps' },
+  { id: 'jira', label: 'Jira' },
   { id: 'ssh', label: 'SSH' },
   { id: 'ai', label: 'AI' },
   { id: 'agents', label: 'Agents' },
@@ -1310,6 +1312,143 @@ function AzureDevOpsSection() {
   )
 }
 
+function jiraAccountHint(account: JiraAccount): string {
+  if (account.refused) {
+    return `${account.baseUrl} · Jira no longer accepts this token; sign in again to continue using Jira.`
+  }
+  return [
+    account.baseUrl,
+    account.authType === 'basic' ? `API token (${account.email})` : 'Personal access token',
+    `REST API v${account.apiVersion}`,
+    account.encrypted ? 'token encrypted with the OS keychain' : 'token stored in plain text: no OS keychain could be used',
+  ].join(' · ')
+}
+
+/** Signing in to Jira with a personal access token (Data Center / Server) or API token (Cloud), and out again. */
+function JiraSection() {
+  const jiraRevision = useApp((state) => state.jiraRevision)
+  const [account, setAccount] = useState<JiraAccount | null | undefined>(undefined)
+  const [error, setError] = useState('')
+
+  const load = async () => {
+    try {
+      setAccount(await api.jira.account())
+      setError('')
+    } catch (cause) {
+      setError(errorMessage(cause))
+    }
+  }
+
+  useEffect(() => {
+    void load()
+  }, [jiraRevision])
+
+  const signInWithToken = async () => {
+    const signedIn = await prompt<JiraAccount>({
+      title: 'Sign in to Jira with a token',
+      description:
+        'Connect to Jira Cloud with an Atlassian API token and your account email, or to Jira Data Center / Server with a personal access token (leave email empty).',
+      fields: [
+        {
+          name: 'baseUrl',
+          type: 'text',
+          label: 'Site URL',
+          value: account?.baseUrl ?? '',
+          placeholder: 'https://your-site.atlassian.net',
+          autoFocus: true,
+          validate: (value) => {
+            try {
+              normalizeJiraBaseUrl(value)
+              return undefined
+            } catch (cause) {
+              return errorMessage(cause)
+            }
+          },
+        },
+        {
+          name: 'email',
+          type: 'text',
+          label: 'Email',
+          value: account?.email ?? '',
+          placeholder: 'you@example.com',
+          hint: 'Required for Jira Cloud API tokens. Leave empty when using a Jira Data Center or Server personal access token.',
+        },
+        {
+          name: 'token',
+          type: 'password',
+          label: 'Token',
+          validate: (value) => (!value.trim() ? 'Paste a token to sign in with.' : undefined),
+        },
+      ],
+      submitLabel: 'Sign in',
+      onSubmit: (values) =>
+        api.jira.signInWithToken({
+          baseUrl: String(values.baseUrl),
+          email: String(values.email),
+          token: String(values.token),
+        }),
+    })
+    if (!signedIn) return
+    toast('success', `Signed in to Jira as ${signedIn.displayName}`)
+    await load()
+  }
+
+  const signOut = async () => {
+    if (!account) return
+    const sure = await confirm({
+      title: `Sign out of ${account.baseUrl}?`,
+      description:
+        'opengit forgets the token. It stays valid in Jira until you revoke it there. Where you are signed in with the acli CLI, opengit uses that again.',
+      confirmLabel: 'Sign out',
+      danger: true,
+    })
+    if (!sure) return
+    try {
+      await api.jira.signOut()
+      toast('success', 'Signed out of Jira')
+      await load()
+    } catch (cause) {
+      toast('error', 'Could not sign out', errorMessage(cause))
+    }
+  }
+
+  return (
+    <Page title="Jira">
+      <p className="og-muted">
+        Signed in here, opengit lists your Jira work items, views descriptions and comments, adds comments, transitions statuses, and creates work items using Jira&apos;s REST API.
+        Where no token is saved here, opengit uses your <span className="og-pref__mono">acli</span> CLI login if installed.
+      </p>
+      {error && <div className="og-error-text">{error}</div>}
+      {!error && account === undefined && <EmptyState title="Loading…" />}
+      {!error && account === null && <EmptyState title="Not signed in" />}
+      {account && (
+        <Row label={account.displayName} hint={jiraAccountHint(account)}>
+          <div className="og-pref__inline" data-testid="jira-account">
+            {account.refused && (
+              <span
+                className="og-badge og-badge--danger"
+                title="Jira no longer accepts this token: it was revoked, or is no longer valid. Sign in again to reconnect."
+              >
+                Sign in again
+              </span>
+            )}
+            <Button size="sm" onClick={() => void signOut()}>
+              Sign out
+            </Button>
+          </div>
+        </Row>
+      )}
+      {account !== undefined && (
+        <div className="og-pref__toolbar">
+          <Button variant="primary" data-testid="jira-sign-in-token" onClick={() => void signInWithToken()}>
+            {account ? 'Update token…' : 'Sign in with a token…'}
+          </Button>
+        </div>
+      )}
+    </Page>
+  )
+}
+
 function SshSection() {
   const [keys, setKeys] = useState<SshKey[] | null>(null)
   const [error, setError] = useState('')
@@ -2076,6 +2215,9 @@ export function PreferencesView() {
         break
       case 'azure':
         content = <AzureDevOpsSection />
+        break
+      case 'jira':
+        content = <JiraSection />
         break
       case 'ssh':
         content = <SshSection />

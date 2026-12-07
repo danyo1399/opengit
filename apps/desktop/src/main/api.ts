@@ -20,6 +20,7 @@ import {
 import { createAzureAccountStore } from './azureAccounts'
 import { createBitbucketApi } from './bitbucket'
 import { createJiraApi } from './jira'
+import { createJiraAccountStore } from './jiraAccounts'
 import { createTrelloApi } from './trello'
 import { RepoManager } from './repos'
 import { createTerminalApi } from './terminal'
@@ -70,6 +71,7 @@ export async function startApi(): Promise<ApiHandle> {
   await applyStoredCredentials(await githubAccounts.list())
   const azureAccounts = createAzureAccountStore()
   await applyStoredAzureCredentials(await azureAccounts.list())
+  const jiraAccounts = createJiraAccountStore()
 
   // Whether every git call reaches the activity log follows the settings, from the first call on.
   setExtendedActivityLog(initialSettings.extendedActivityLog)
@@ -142,7 +144,10 @@ export async function startApi(): Promise<ApiHandle> {
     gitlab: createGitLabApi(),
     azure: createAzureApi({ accounts: azureAccounts }),
     bitbucket: createBitbucketApi({ gitPath: () => git.path }),
-    jira: createJiraApi(),
+    jira: createJiraApi({
+      accounts: jiraAccounts,
+      onAccountChanged: (account) => broadcast('jira:account', { account }),
+    }),
     trello: createTrelloApi(),
     ai: createAiApi({ backend: aiBackend, loadSettings, saveSettings }),
     terminal: terminal.api,

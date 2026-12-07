@@ -262,7 +262,7 @@ export async function createIssueDialog(store: StoreApi<RepoState>): Promise<voi
 export async function createWorkItemDialog(store: StoreApi<RepoState>): Promise<void> {
   await prompt({
     title: 'Create a work item',
-    description: 'In Jira, through your own acli login.',
+    description: 'Create a new work item in Jira.',
     width: 'lg',
     fields: [
       { name: 'project', type: 'text', label: 'Project key', autoFocus: true, validate: (value) => (!value.trim() ? 'Enter the key of the project, as TEAM.' : undefined) },

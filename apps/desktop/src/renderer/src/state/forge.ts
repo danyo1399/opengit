@@ -290,12 +290,13 @@ export function issueSource(forge: ForgeApi, path: string): IssueSource {
   return forge.moveIssueTo ? { ...source, moveIssueTo: (ref, name) => forge.moveIssueTo!(path, Number(ref), name) } : source
 }
 
-/** Jira, as Atlassian's command-line tool answers for it. */
+/** Jira, through a stored PAT/API token or Atlassian's command-line tool. */
 const JIRA: IssueSource = {
   on: 'Jira',
   one: 'work item',
   viewIssue: (ref) => api.jira.viewWorkItem(ref),
   commentOnIssue: (ref, body) => api.jira.commentOnWorkItem(ref, body),
+  moveIssueTo: (ref, state) => api.jira.transitionWorkItem(ref, state),
 }
 
 /** Trello, as its API answers for it. */
@@ -321,10 +322,27 @@ function sourceOf(service: 'jira' | 'trello'): Promise<IssueSource | null> {
   return found
 }
 const sources = new Map<'jira' | 'trello', Promise<IssueSource | null>>()
+const trackerListeners = new Set<() => void>()
+let trackerRevision = 0
+
+/** Clear cached tracker readiness (e.g. after Jira sign-in/out) and notify active hooks. */
+export function invalidateTracker(service: 'jira' | 'trello'): void {
+  sources.delete(service)
+  trackerRevision += 1
+  for (const listener of trackerListeners) listener()
+}
 
 /** A service that tracks work, once it is known whether it can be asked: `undefined` until then, null where it cannot. */
 export function useTracker(service: 'jira' | 'trello'): IssueSource | null | undefined {
   const [source, setSource] = useState<IssueSource | null | undefined>(undefined)
+  const [rev, setRev] = useState(trackerRevision)
+  useEffect(() => {
+    const onChange = () => setRev(trackerRevision)
+    trackerListeners.add(onChange)
+    return () => {
+      trackerListeners.delete(onChange)
+    }
+  }, [])
   useEffect(() => {
     let live = true
     void sourceOf(service).then(
@@ -338,7 +356,7 @@ export function useTracker(service: 'jira' | 'trello'): IssueSource | null | und
     return () => {
       live = false
     }
-  }, [service])
+  }, [service, rev])
   return source
 }
 

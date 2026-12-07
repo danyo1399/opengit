@@ -127,7 +127,7 @@ export function describeCall(method: string, args: readonly unknown[], extended:
     (domain === 'gitlab' && name !== 'connection') ||
     (domain === 'azure' && name !== 'connection') ||
     (domain === 'bitbucket' && name !== 'connection') ||
-    (domain === 'jira' && name !== 'connection') ||
+    (domain === 'jira' && name !== 'connection' && name !== 'account') ||
     (domain === 'trello' && name !== 'connection') ||
     (domain === 'ai' && name !== 'status' && name !== 'updateSettings')
   ) {

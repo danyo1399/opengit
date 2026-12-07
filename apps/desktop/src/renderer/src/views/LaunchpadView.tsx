@@ -213,12 +213,13 @@ function scopeQueryForForge(kind: 'github' | 'gitlab' | 'azure', scope: Exclude<
 function scopeJqlForJira(scope: Exclude<IssueScope, 'mine'>): string {
   if (scope === 'created') return 'reporter = currentUser() AND resolution = Unresolved ORDER BY updated DESC'
   if (scope === 'closed') return 'assignee = currentUser() AND resolution != Unresolved ORDER BY updated DESC'
-  return 'resolution = Unresolved ORDER BY updated DESC'
+  return 'resolution = Unresolved AND updated >= -365d ORDER BY updated DESC'
 }
 
 /** The Launchpad: work in progress and pull requests across the user's repositories. */
 export function LaunchpadView() {
   const recentRepos = useApp((state) => state.recentRepos)
+  const jiraRevision = useApp((state) => state.jiraRevision)
   const openRepo = useApp((state) => state.openRepo)
   const [cards, setCards] = useState<RepoCard[] | null>(null)
   const [pullRequests, setPullRequests] = useState<PullRequest[] | null>(null)
@@ -341,7 +342,6 @@ export function LaunchpadView() {
     const repoCards = await Promise.all(repos.map(inspectRepo))
     if (seq !== loadSeqRef.current) return
     setCards(repoCards)
-    if (repos.length === 0) return
 
     try {
       const byService = new Map<Proposals, RepoCard[]>()
@@ -442,6 +442,25 @@ export function LaunchpadView() {
             if (!source) return null
             const listed = await tracker.list('').catch(() => null)
             if (!listed) return null
+            if (tracker.kind === 'jira') {
+              const conn = await api.jira.connection().catch(() => null)
+              let host: string | undefined
+              if (conn?.site) {
+                try {
+                  host = new URL(conn.site).host
+                } catch {
+                  host = undefined
+                }
+              }
+              return {
+                provider: providerInfoForTracker('jira', {
+                  ...(host ? { host } : {}),
+                  ...(conn?.displayName ? { login: conn.displayName } : {}),
+                }),
+                tracker,
+                issues: listed,
+              }
+            }
             return { provider: providerInfoForTracker(tracker.kind), tracker, issues: listed }
           }),
         ),
@@ -486,7 +505,7 @@ export function LaunchpadView() {
 
   useEffect(() => {
     void load()
-  }, [load, attempt])
+  }, [load, attempt, jiraRevision])
 
   const show = (section: Filter) => filter === 'all' || filter === section
   const reviews = (pullRequests ?? []).filter((pullRequest) => pullRequest.isReviewer)

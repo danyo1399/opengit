@@ -9,6 +9,7 @@ import { Plus, Search } from 'lucide-react'
 import type { Issue } from '@shared/types'
 import { errorMessage } from '@renderer/api/client'
 import { createBranchForIssue, openOnGitHub } from '@renderer/state/actions/github'
+import { useApp } from '@renderer/state/appStore'
 import { useTracker } from '@renderer/state/forge'
 import { useRepoStore } from '@renderer/state/repoStore'
 import { openContextMenu } from '@renderer/state/uiStore'
@@ -25,6 +26,7 @@ export function TrackerSection({ tracker, refreshKey = 0 }: { tracker: Tracker; 
   const store = useRepoStore()
   const source = useTracker(tracker.kind)
   const kind = tracker.kind
+  const jiraRevision = useApp((state) => (kind === 'jira' ? state.jiraRevision : 0))
   const [load, setLoad] = useState<Load>({ status: 'loading' })
   // The filter, in whatever the service takes; asked of it once typing pauses.
   const [filter, setFilter] = useState('')
@@ -50,7 +52,7 @@ export function TrackerSection({ tracker, refreshKey = 0 }: { tracker: Tracker; 
     return () => {
       cancelled = true
     }
-  }, [paused, refreshKey, source, tracker])
+  }, [paused, refreshKey, source, tracker, jiraRevision])
 
   // Opened by what the service calls it: its id, where that is not its name.
   const show = (issue: Issue): void => store.getState().openView({ kind: 'issue', number: issue.number, key: issue.id ?? issue.key, tracker: kind })

@@ -76,6 +76,13 @@ function ProviderMark({ kind }: { kind: IssueProviderKind | 'all' }) {
       </svg>
     )
   }
+  if (kind === 'jira') {
+    return (
+      <svg className="og-myissues__provider-icon" viewBox="0 0 16 16" fill="currentColor" aria-hidden>
+        <path d="M14.9 7.6 8.4 1.1 8 .7 3.1 5.6 1 7.7a.5.5 0 0 0 0 .7l4.4 4.4L8 15.4l4.9-4.9.1-.1 1.9-1.9a.5.5 0 0 0 0-.9ZM8 9.9 6.1 8 8 6.1 9.9 8 8 9.9Z" />
+      </svg>
+    )
+  }
   return <CircleDot className="og-myissues__provider-icon" aria-hidden />
 }
 
@@ -430,9 +437,14 @@ export function MyIssuesTab({
             icon={CircleDot}
             title="No issue providers connected"
             actions={
-              <Button size="sm" onClick={() => useApp.getState().showPreferences('github')}>
-                GitHub settings…
-              </Button>
+              <>
+                <Button size="sm" onClick={() => useApp.getState().showPreferences('github')}>
+                  GitHub settings…
+                </Button>
+                <Button size="sm" onClick={() => useApp.getState().showPreferences('jira')}>
+                  Jira settings…
+                </Button>
+              </>
             }
           >
             {serviceReason || 'Open a repository hosted on GitHub, GitLab, or Azure DevOps, or connect Jira or Trello to see your issues here.'}

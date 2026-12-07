@@ -383,6 +383,7 @@ function App() {
   useAppEvent('chat:sessions', ({ cwd, sessions }) => useRunningChats.getState().syncSessions(cwd, sessions))
   useAppEvent('notification:clicked', ({ id }) => void navigateToNotificationById(id))
   useAppEvent('github:hosts', ({ hosts }) => useApp.getState().noteGitHubHosts(hosts.map((item) => item.host)))
+  useAppEvent('jira:account', () => useApp.getState().noteJiraAccountChanged())
   useAppEvent('settings:changed', (settings) => useApp.getState().receiveSettings(settings))
   useAppEvent('menu:action', ({ action }) => runShortcut(action, useApp.getState(), activeRepoStore(useApp.getState()), isEditing()))
 

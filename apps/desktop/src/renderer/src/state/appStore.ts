@@ -13,6 +13,7 @@ import { DEFAULT_PROFILE, type ProfileList } from '@shared/profiles'
 import { setGitHubHosts } from '@shared/github'
 import { api, errorMessage } from '@renderer/api/client'
 import { setHighlightTheme } from '@renderer/components/diff/highlight'
+import { invalidateTracker } from '@renderer/state/forge'
 import { createRepoStore, type RepoState } from '@renderer/state/repoStore'
 import { adoptWorktreeTerminals, closeTerminals, moveTerminal } from '@renderer/state/actions/terminal'
 import { followLink } from '@renderer/state/actions/links'
@@ -44,6 +45,8 @@ export interface AppState {
   profiles: ProfileList
   /** The GitHub Enterprise Server hosts `gh` is signed in to, which count as GitHub beside github.com. */
   githubHosts: string[]
+  /** Incremented whenever the Jira PAT account changes so panels and Launchpad refresh. */
+  jiraRevision: number
   tabs: Tab[]
   /** The page shown in the preferences tab, by the id of its section. */
   preferencesSection: string
@@ -84,6 +87,8 @@ export interface AppState {
   refreshProfiles: () => Promise<void>
   /** Note the GitHub hosts `gh` is signed in to, once the main process has asked: repositories on them count as GitHub's. */
   noteGitHubHosts: (hosts: readonly string[]) => void
+  /** Invalidate cached Jira readiness and trigger subscribers to refresh after sign-in/out. */
+  noteJiraAccountChanged: () => void
   showActivity: () => void
   setActivityRepoPath: (repoPath: string | null) => void
   goHome: () => void
@@ -196,6 +201,7 @@ export const useApp = create<AppState>()((set, get) => ({
   favorites: [],
   profiles: { current: DEFAULT_PROFILE.id, profiles: [] },
   githubHosts: [],
+  jiraRevision: 0,
   tabs: [],
   activeTabId: null,
   preferencesSection: 'general',
@@ -495,6 +501,11 @@ export const useApp = create<AppState>()((set, get) => ({
     setGitHubHosts(hosts)
     // Kept in the state too, so that what depends on it is drawn again.
     set({ githubHosts: [...hosts] })
+  },
+
+  noteJiraAccountChanged: () => {
+    invalidateTracker('jira')
+    set((state) => ({ jiraRevision: state.jiraRevision + 1 }))
   },
 
   refreshProfiles: async () => {

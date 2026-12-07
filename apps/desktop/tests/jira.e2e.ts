@@ -1,14 +1,18 @@
 import { promises as fs } from 'node:fs'
+import { createServer, type IncomingMessage, type Server } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import path from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import { createFixture, cleanupFixtures, type Fixture } from './fixture'
 import { launchApp, waitFor, type LaunchedApp } from './harness'
 
 let app: LaunchedApp | null = null
+const closers: (() => Promise<void>)[] = []
 
 afterEach(async () => {
   await app?.close()
   app = null
+  await Promise.all(closers.splice(0).map((close) => close()))
   await cleanupFixtures()
 })
 
@@ -195,7 +199,7 @@ describe('Jira work items, through the acli CLI', () => {
     app = await launchApp({ openPath: signedOut.dir, path: signedOut.path('bin') })
     await app.page.getByTestId('repo-view').waitFor()
     // Not asked until a repository is open: the tool is there, so its word for it is shown.
-    await expect.poll(() => section(app!.page, 'jira').innerText()).toContain('You are not logged in to any Jira site.')
+    await expect.poll(() => section(app!.page, 'jira').innerText(), { timeout: 15_000 }).toContain('You are not logged in to any Jira site.')
     await app.close()
     app = null
 
@@ -206,5 +210,201 @@ describe('Jira work items, through the acli CLI', () => {
     await expect.poll(() => section(app!.page, 'pull requests').innerText(), { timeout: 15_000 }).toContain('Available for repositories')
     await new Promise((resolve) => setTimeout(resolve, 750))
     expect(await app.page.locator('[data-section="jira"]').count()).toBe(0)
+  })
+})
+
+const readRequestBody = async (request: IncomingMessage): Promise<string> => {
+  const chunks: Buffer[] = []
+  for await (const chunk of request) chunks.push(chunk as Buffer)
+  return Buffer.concat(chunks).toString('utf8')
+}
+
+async function standInJiraServer(token: string) {
+  let baseUrl = ''
+  const comments: Record<string, unknown>[] = [
+    { id: '100', body: 'Initial server note', author: linus, created: ago(3000) },
+  ]
+  let statusName = 'In Progress'
+  let statusCategoryKey = 'indeterminate'
+  const items = new Map<string, Record<string, unknown>>()
+
+  const team7 = () => ({
+    key: 'TEAM-7',
+    id: '1007',
+    self: `${baseUrl}/rest/api/2/issue/1007`,
+    fields: {
+      summary: 'Nothing works',
+      status: { name: statusName, statusCategory: { key: statusCategoryKey, name: statusName } },
+      creator: linus,
+      assignee: { displayName: 'Ada Lovelace', name: 'ada' },
+      labels: ['bug'],
+      created: ago(4000),
+      updated: ago(50),
+      description: 'It does not work at all.',
+      comment: { total: comments.length },
+    },
+  })
+
+  const server: Server = createServer((req, res) => {
+    void readRequestBody(req).then((raw) => {
+      const json = (status: number, data: unknown) => {
+        res.writeHead(status, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify(data))
+      }
+      const url = req.url ?? ''
+      const method = req.method ?? 'GET'
+      if (req.headers.authorization !== `Bearer ${token}`) return json(401, { message: 'Unauthorized' })
+      // Simulate Jira Data Center / Server (REST API v2 only)
+      if (url.startsWith('/rest/api/3/')) return json(404, { message: 'Not Found' })
+      if (url === '/rest/api/2/myself') return json(200, { name: 'ada', key: 'ada', displayName: 'Ada Lovelace' })
+      if (url === '/rest/api/2/search' && method === 'POST') {
+        return json(200, { issues: [team7(), ...items.values()] })
+      }
+      if (url === '/rest/api/2/issue/TEAM-7' && method === 'GET') return json(200, team7())
+      if (url === '/rest/api/2/issue/TEAM-7/comment?maxResults=200' && method === 'GET') return json(200, { comments })
+      if (url === '/rest/api/2/issue/TEAM-7/comment' && method === 'POST') {
+        const parsed = JSON.parse(raw) as { body: string }
+        comments.push({ id: String(100 + comments.length), body: parsed.body, author: { displayName: 'Ada Lovelace' }, created: new Date().toISOString() })
+        return json(201, { id: String(100 + comments.length) })
+      }
+      if (url === '/rest/api/2/issue/TEAM-7/transitions' && method === 'GET') {
+        return json(200, {
+          transitions: [
+            { id: '11', name: 'In Progress', to: { name: 'In Progress' } },
+            { id: '21', name: 'Done', to: { name: 'Done' } },
+          ],
+        })
+      }
+      if (url === '/rest/api/2/issue/TEAM-7/transitions' && method === 'POST') {
+        const parsed = JSON.parse(raw) as { transition: { id: string } }
+        if (parsed.transition.id === '21') {
+          statusName = 'Done'
+          statusCategoryKey = 'done'
+        }
+        return json(204, {})
+      }
+      if (url === '/rest/api/2/issue' && method === 'POST') {
+        const parsed = JSON.parse(raw) as { fields: { summary: string; description?: string } }
+        const createdItem = {
+          key: 'TEAM-8',
+          id: '1008',
+          self: `${baseUrl}/rest/api/2/issue/1008`,
+          fields: {
+            summary: parsed.fields.summary,
+            status: { name: 'To Do', statusCategory: { key: 'new', name: 'To Do' } },
+            creator: { displayName: 'Ada Lovelace', name: 'ada' },
+            assignee: { displayName: 'Ada Lovelace', name: 'ada' },
+            labels: [],
+            created: new Date().toISOString(),
+            updated: new Date().toISOString(),
+            description: parsed.fields.description ?? '',
+          },
+        }
+        items.set('TEAM-8', createdItem)
+        return json(201, { key: 'TEAM-8' })
+      }
+      if (url === '/rest/api/2/issue/TEAM-8' && method === 'GET') return json(200, items.get('TEAM-8'))
+      if (url === '/rest/api/2/issue/TEAM-8/comment?maxResults=200' && method === 'GET') return json(200, { comments: [] })
+      if (url === '/rest/api/2/issue/TEAM-8/transitions' && method === 'GET') return json(200, { transitions: [] })
+      return json(404, { message: 'Not Found' })
+    })
+  })
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+  closers.push(
+    () =>
+      new Promise<void>((resolve) => {
+        server.closeAllConnections()
+        server.close(() => resolve())
+      }),
+  )
+  return { baseUrl }
+}
+
+const openJiraPreferences = async (page: Page): Promise<void> => {
+  await page.getByRole('tablist', { name: 'Open repositories' }).getByRole('button', { name: 'Preferences', exact: true }).click()
+  await page.getByTestId('preferences').waitFor()
+  await page.locator('.og-pref__nav').getByRole('button', { name: 'Jira', exact: true }).click()
+  await page.getByTestId('preferences-jira').waitFor()
+}
+
+describe('Jira work items, through a PAT token', () => {
+  test('signs in with a PAT in Preferences, loads Jira in the sidebar, IssueView, and Launchpad My issues, and signs out', async () => {
+    const PAT = 'jira-pat-e2e-secret'
+    const jira = await standInJiraServer(PAT)
+    const fixture = await repository()
+    app = await launchApp({ openPath: fixture.dir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+
+    // Initially no acli and no PAT: no Jira section.
+    await expect.poll(() => section(page, 'pull requests').innerText(), { timeout: 15_000 }).toContain('Available for repositories')
+    expect(await page.locator('[data-section="jira"]').count()).toBe(0)
+
+    // Sign in via Preferences > Jira using the PAT.
+    await openJiraPreferences(page)
+    await page.getByTestId('preferences-jira').getByText('Not signed in').waitFor()
+    await page.getByTestId('jira-sign-in-token').click()
+    const dialog = page.getByRole('dialog')
+    await dialog.getByLabel('Site URL').fill(jira.baseUrl)
+    await dialog.getByLabel('Token').fill(PAT)
+    await dialog.getByRole('button', { name: 'Sign in' }).click()
+
+    await page.getByTestId('jira-account').waitFor()
+    expect(await page.getByTestId('preferences-jira').innerText()).toContain('Ada Lovelace')
+    expect(await page.getByTestId('preferences-jira').innerText()).toContain(jira.baseUrl)
+
+    // Token is never left in settings.json; stored in jira-accounts.json.
+    const stored = await fs.readFile(path.join(app.userDataDir, 'jira-accounts.json'), 'utf8')
+    expect(stored.includes(PAT)).toBe(!stored.includes('tokenEncrypted'))
+    expect(await fs.readFile(path.join(app.userDataDir, 'settings.json'), 'utf8').catch(() => '')).not.toContain(PAT)
+
+    // Switch back to the repository: Jira section appears automatically and lists TEAM-7.
+    await page.getByRole('tab', { name: 'repo' }).click()
+    const own = page.getByTestId('jira-TEAM-7')
+    await own.waitFor()
+    expect(await own.innerText()).toContain('Nothing works')
+
+    // Open TEAM-7 in IssueView, add a comment, and transition its status.
+    await own.click()
+    const view = page.getByTestId('issue-view')
+    await view.waitFor()
+    expect(await page.getByTestId('issue-title').innerText()).toBe('TEAM-7 Nothing works')
+    expect(await view.innerText()).toContain('It does not work at all.')
+    await page.getByLabel('Write a comment').fill('Verified via PAT')
+    await page.getByTestId('issue-comment-send').click()
+    await waitFor(() => page.getByTestId('issue-comment').count(), (count) => count === 2, 'the PAT comment to appear')
+
+    await page.getByTestId('issue-move-to').selectOption('Done')
+    await expect.poll(() => page.getByTestId('issue-state').innerText()).toBe('Closed')
+
+    // Create a new work item.
+    await page.getByTestId('close-view').click()
+    await page.getByRole('button', { name: 'Create work item' }).click()
+    const createDialog = page.getByRole('dialog')
+    await createDialog.getByLabel('Project key', { exact: true }).fill('TEAM')
+    await createDialog.getByLabel('Summary', { exact: true }).fill('Add PAT support')
+    await createDialog.getByLabel('Description').fill('Created from E2E test')
+    await createDialog.getByRole('button', { name: 'Create work item' }).click()
+    await expect.poll(() => page.getByTestId('issue-title').innerText()).toBe('TEAM-8 Add PAT support')
+
+    // Check Launchpad > My issues tab lists Jira issues.
+    await page.getByRole('tab', { name: 'Launchpad' }).click()
+    await page.getByTestId('launchpad').waitFor()
+    await page.getByTestId('launchpad-tab-issues').click()
+    await page.getByTestId('launchpad-my-issues').waitFor()
+    await page.getByTestId('launchpad-issues-provider').waitFor()
+    expect(await page.getByTestId('launchpad-issues-provider').innerText()).toContain('Jira')
+    await page.getByTestId('launchpad-issues-table').getByText('TEAM-7').waitFor()
+
+    // Sign out in Preferences > Jira: Jira section disappears from the repository sidebar.
+    await openJiraPreferences(page)
+    await page.getByTestId('jira-account').getByRole('button', { name: 'Sign out' }).click()
+    await page.getByRole('dialog').getByRole('button', { name: 'Sign out' }).click()
+    await page.getByTestId('preferences-jira').getByText('Not signed in').waitFor()
+
+    await page.getByRole('tab', { name: 'repo' }).click()
+    await waitFor(() => page.locator('[data-section="jira"]').count(), (count) => count === 0, 'Jira section to disappear after sign-out')
   })
 })
