@@ -1791,4 +1791,118 @@ describe('agent chat', () => {
     await page.getByTestId('chat-assistant').getByText(/This commit creates/).waitFor()
     expect(model.requests.length).toBe(2)
   })
+
+  test('restricts tools in read-only mode, denies pending calls, and persists per profile', async () => {
+    const model = await standInAgentModel({
+      streamText: async (emit, request) => {
+        if (request.index === 0) {
+          emit('Read-only answer.')
+        } else {
+          emit('Answered after switching mode.')
+        }
+      },
+    })
+    cleanups.push(model.close)
+
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+    })
+    const profileDir = fixture.path('profile-data')
+    const otherProfileDir = fixture.path('other-profile-data')
+    await fs.mkdir(profileDir, { recursive: true })
+    await fs.mkdir(otherProfileDir, { recursive: true })
+
+    app = await launchApp({ openPath: fixture.dir, userDataDir: profileDir })
+    let { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await configureAi(page, model.url, 'stand-in', 'openai', 'stand-in-key')
+    await page.getByTestId('toolbar-chat').click()
+    await expect.poll(() => page.getByTestId('chat-model').inputValue()).toBe('standin/stand-in')
+
+    // 1. Select Read-only mode: only read-only tools are sent in the model request.
+    await page.getByRole('radio', { name: 'Read-only' }).click()
+    expect(await page.getByRole('radio', { name: 'Read-only' }).getAttribute('aria-checked')).toBe('true')
+    await page.getByText(/Read-only mode is on/).waitFor()
+
+    await page.getByTestId('chat-input').fill('Explain the README')
+    await page.getByTestId('chat-input').press('Enter')
+    await page.getByText('Read-only answer.').waitFor()
+    await page.getByTestId('chat-stop').waitFor({ state: 'detached' })
+
+    const req1 = model.requests[0] as {
+      messages?: Array<{ role: string; content?: unknown }>
+      tools?: Array<{ function?: { name?: string }; name?: string }>
+    }
+    const req1ToolNames = (req1.tools ?? []).map((t) => t.function?.name ?? t.name).sort()
+    expect(req1ToolNames).toEqual(['find', 'git', 'grep', 'ls', 'read'])
+    expect(req1ToolNames).not.toContain('bash')
+    expect(req1ToolNames).not.toContain('edit')
+    expect(req1ToolNames).not.toContain('write')
+    expect(JSON.stringify(req1.messages?.[0])).toContain('Read-only mode is active')
+
+    // 2. Switch to Full access on the same session: write/shell tools are restored on the next turn.
+    await page.getByRole('radio', { name: 'Full access' }).click()
+    await page.getByTestId('chat-input').fill('Now coding tools are back')
+    await page.getByTestId('chat-input').press('Enter')
+    await page.getByText('Answered after switching mode.').waitFor()
+    await page.getByTestId('chat-stop').waitFor({ state: 'detached' })
+
+    const req2 = model.requests[1] as {
+      tools?: Array<{ function?: { name?: string }; name?: string }>
+    }
+    const req2ToolNames = (req2.tools ?? []).map((t) => t.function?.name ?? t.name).sort()
+    expect(req2ToolNames).toEqual(['bash', 'edit', 'read', 'write'])
+
+    // 3. Switching to Read-only while an Ask approval is pending denies it immediately.
+    const approvalModel = await standInAgentModel()
+    cleanups.push(approvalModel.close)
+    await configureAi(page, approvalModel.url, 'stand-in', 'openai', 'stand-in-key')
+    await page.getByRole('radio', { name: 'Ask' }).click()
+    await page.getByTestId('chat-new').click()
+    await page.getByTestId('chat-input').fill('Try running bash')
+    await page.getByTestId('chat-input').press('Enter')
+    await page.getByTestId('chat-approval').waitFor()
+
+    await page.getByRole('radio', { name: 'Read-only' }).click()
+    await page.getByTestId('chat-approval').waitFor({ state: 'detached' })
+    await page.getByTestId('chat-stop').waitFor({ state: 'detached' })
+    expect(await page.getByTestId('chat-tool').textContent()).toContain('denied')
+
+    // 4. Setting is reflected in Preferences > Agents and persisted in this profile's settings.json.
+    await page.getByRole('tablist', { name: 'Open repositories' }).getByRole('button', { name: 'Preferences', exact: true }).click()
+    await page.getByTestId('preferences').waitFor()
+    await page.locator('.og-pref__nav').getByRole('button', { name: 'Agents', exact: true }).click()
+    const prefGroup = page.getByRole('radiogroup', { name: 'Agent chat tool access' })
+    expect(await prefGroup.getByRole('radio', { name: 'Read-only' }).getAttribute('aria-checked')).toBe('true')
+
+    const persistedSettings = JSON.parse(await fs.readFile(path.join(profileDir, 'settings.json'), 'utf8')) as {
+      agents?: { chatAccess?: string }
+    }
+    expect(persistedSettings.agents?.chatAccess).toBe('readonly')
+
+    // 5. Relaunching in the same profile keeps Read-only active; another profile defaults to Ask.
+    await app.close()
+    app = null
+    await releaseDataFolder(profileDir)
+
+    app = await launchApp({ openPath: fixture.dir, userDataDir: profileDir })
+    page = app.page
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('toolbar-chat').click()
+    await page.getByTestId('agent-chat').waitFor()
+    expect(await page.getByRole('radio', { name: 'Read-only' }).getAttribute('aria-checked')).toBe('true')
+
+    await app.close()
+    app = null
+    await releaseDataFolder(profileDir)
+
+    app = await launchApp({ openPath: fixture.dir, userDataDir: otherProfileDir })
+    page = app.page
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('toolbar-chat').click()
+    await page.getByTestId('agent-chat').waitFor()
+    expect(await page.getByRole('radio', { name: 'Ask' }).getAttribute('aria-checked')).toBe('true')
+    expect(await page.getByRole('radio', { name: 'Read-only' }).getAttribute('aria-checked')).toBe('false')
+  })
 })

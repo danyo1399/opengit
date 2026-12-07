@@ -110,7 +110,7 @@ export interface AgentSettings {
   defaultAgent: string
   /** Terminal used for AI agent sessions: empty follows the Terminal setting, `builtin`, `external`, `system`, `custom`, or a terminal id. */
   terminal: string
-  /** Whether agent chat asks before commands and edits, or runs with full access. */
+  /** Whether agent chat is read-only, asks before commands and edits, or runs with full access. */
   chatAccess: AgentAccessMode
   /** Hide completed thinking blocks and tool calls in agent chat, showing only the currently active step. */
   chatMinimalView: boolean

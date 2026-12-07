@@ -1762,13 +1762,14 @@ function AgentsSection({ repoPath }: { repoPath?: string }) {
         </Row>
         <Row
           label="Agent chat tool access"
-          hint="Full access runs commands and edits without asking."
+          hint="Read-only disables edits and shell commands; Full access runs commands and edits without asking."
         >
           <SegmentedControl
             label="Agent chat tool access"
             value={agents.chatAccess}
             onChange={(chatAccess) => void update({ agents: { chatAccess } })}
             options={[
+              { value: 'readonly', label: 'Read-only', tip: 'Only read-only inspection tools; no edits or shell commands' },
               { value: 'ask', label: 'Ask', tip: 'Read-only tools run at once; commands and edits ask first' },
               { value: 'full', label: 'Full access', tip: 'Run all tools without asking' },
             ]}

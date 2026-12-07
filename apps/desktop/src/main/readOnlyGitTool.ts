@@ -124,6 +124,7 @@ export function createReadOnlyGitTool(cwd: string, truncateHead: TruncateHeadFn)
   return {
     name: 'git',
     label: 'Git (read-only)',
+    promptSnippet: 'Run read-only git inspection commands (log, show, diff, status, blame, etc.)',
     description:
       'Run read-only git inspection commands in the repository (log, show, diff, status, blame, merge-base, rev-parse, rev-list, ls-files, ls-tree, cat-file, shortlog, describe, name-rev, grep). Pass args as an array starting with the subcommand, e.g. ["show", "abc1234"], ["diff", "main..HEAD", "--", "src/foo.ts"], or ["log", "-n", "10", "--oneline", "--", "src/foo.ts"].',
     parameters: GIT_PARAMETERS,

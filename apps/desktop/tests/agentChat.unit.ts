@@ -18,8 +18,11 @@ import {
   gitContextLabel,
   hasPendingApproval,
   isGitContextAttachment,
+  isReadOnlyTool,
+  isToolBlocked,
   looksBinary,
   needsApproval,
+  READ_ONLY_TOOLS,
   requiresApproval,
   sanitizePersistedTranscript,
   toolOutput,
@@ -301,17 +304,29 @@ describe('agent chat transcript', () => {
 
 describe('tool calls of agent chat', () => {
   it('runs the tools that only look without asking', () => {
-    expect(['read', 'grep', 'find', 'ls'].map(needsApproval)).toEqual([false, false, false, false])
-    expect(['bash', 'edit', 'write', 'mcp__github__merge'].map(needsApproval)).toEqual([true, true, true, true])
+    expect([...READ_ONLY_TOOLS]).toEqual(['read', 'grep', 'find', 'ls', 'git'])
+    expect(['read', 'grep', 'find', 'ls', 'git'].map(needsApproval)).toEqual([false, false, false, false, false])
+    expect(['read', 'grep', 'find', 'ls', 'git'].map(isReadOnlyTool)).toEqual([true, true, true, true, true])
+    expect(['bash', 'edit', 'write', 'powershell', 'mcp__github__merge'].map(needsApproval)).toEqual([true, true, true, true, true])
+    expect(['bash', 'edit', 'write', 'powershell', 'mcp__github__merge'].map(isReadOnlyTool)).toEqual([false, false, false, false, false])
   })
 
-  it('runs every tool without asking in full access mode', () => {
-    for (const tool of ['read', 'grep', 'find', 'ls', 'bash', 'edit', 'write', 'mcp__github__merge']) {
+  it('enforces read-only, ask, and full access rules per tool', () => {
+    for (const tool of ['read', 'grep', 'find', 'ls', 'git', 'bash', 'edit', 'write', 'mcp__github__merge']) {
       expect(requiresApproval(tool, 'full')).toBe(false)
+      expect(requiresApproval(tool, 'readonly')).toBe(false)
+      expect(isToolBlocked(tool, 'full')).toBe(false)
+      expect(isToolBlocked(tool, 'ask')).toBe(false)
     }
-    expect(requiresApproval('read', 'ask')).toBe(false)
-    expect(requiresApproval('bash', 'ask')).toBe(true)
-    expect(requiresApproval('edit', 'ask')).toBe(true)
+    for (const tool of ['read', 'grep', 'find', 'ls', 'git']) {
+      expect(requiresApproval(tool, 'ask')).toBe(false)
+      expect(isToolBlocked(tool, 'readonly')).toBe(false)
+    }
+    for (const tool of ['bash', 'edit', 'write', 'powershell', 'mcp__github__merge']) {
+      expect(requiresApproval(tool, 'ask')).toBe(true)
+      expect(isToolBlocked(tool, 'readonly')).toBe(true)
+    }
+    expect(validAgentAccess('readonly')).toBe('readonly')
     expect(validAgentAccess('full')).toBe('full')
     expect(validAgentAccess('ask')).toBe('ask')
     expect(validAgentAccess(undefined)).toBe('ask')
@@ -323,6 +338,7 @@ describe('tool calls of agent chat', () => {
     expect(toolSummary('edit', { path: 'src/a.ts', oldText: 'x', newText: 'y' })).toBe('src/a.ts')
     expect(toolSummary('grep', { pattern: 'TODO', path: 'src' })).toBe('TODO in src')
     expect(toolSummary('ls', {})).toBe('.')
+    expect(toolSummary('git', { args: ['log', '-n', '5', '--oneline'] })).toBe('log -n 5 --oneline')
     expect(toolSummary('custom', { a: 1 })).toBe('{"a":1}')
   })
 
@@ -738,6 +754,7 @@ describe('createAgentChatApi multi-session manager and persistence', () => {
     const model: AgentModelInfo = { provider: 'mock', providerName: 'Mock', id: 'm1', name: 'Mock Model', images: true }
     const createdOptions: CreateChatSessionOptions[] = []
     const steerCalls: Array<{ sessionId: string; message: string }> = []
+    const readOnlyCalls: Array<{ sessionId: string; readOnly: boolean }> = []
     let completeCount = 0
 
     const backend: AiBackend = {
@@ -805,13 +822,16 @@ describe('createAgentChatApi multi-session manager and persistence', () => {
           },
           setModel: async () => model,
           syncModel: async () => undefined,
+          setReadOnly: (readOnly) => {
+            readOnlyCalls.push({ sessionId: sessionOpts.sessionId ?? '', readOnly })
+          },
           dispose: () => undefined,
         }
         void queuedSteerCount
         return handle
       },
     }
-    return { backend, createdOptions, steerCalls }
+    return { backend, createdOptions, steerCalls, readOnlyCalls }
   }
 
   it('keeps drafts hidden until prompted, runs concurrent sessions, and auto-titles', async () => {
@@ -1457,6 +1477,115 @@ describe('createAgentChatApi multi-session manager and persistence', () => {
     releaseWorktree()
     releaseSibling()
     await viWaitFor(async () => ((await chat!.api.listRunning()).length === 0 ? true : undefined))
+  })
+
+  it('blocks write tools in read-only mode, denies pending approvals, and updates live sessions on mode toggle', async () => {
+    const storageDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-chat-readonly-'))
+    let chat: ReturnType<typeof createAgentChatApi> | null = null
+    cleanups.push(async () => {
+      chat?.shutdown()
+      if (chat) await chat.flush()
+      await fs.rm(storageDir, { recursive: true, force: true })
+    })
+
+    const decisions: Array<{ tool: string; result: Awaited<ReturnType<CreateChatSessionOptions['beforeToolCall']>> }> = []
+    const events: Array<{ sessionId: string; event: AgentChatEvent }> = []
+
+    const { backend, createdOptions, readOnlyCalls } = createMockBackend({
+      onPrompt: async (_id, message, emit, beforeToolCall) => {
+        if (message.includes('inspect-only')) {
+          for (const [idx, call] of [
+            { toolCallId: 'c1', toolName: 'read', input: { path: 'README.md' } },
+            { toolCallId: 'c2', toolName: 'git', input: { args: ['status'] } },
+            { toolCallId: 'c3', toolName: 'bash', input: { command: 'rm -rf .' } },
+            { toolCallId: 'c4', toolName: 'edit', input: { path: 'README.md' } },
+            { toolCallId: 'c5', toolName: 'write', input: { path: 'new.txt' } },
+          ].entries()) {
+            const result = await beforeToolCall(call)
+            decisions.push({ tool: call.toolName, result })
+            void idx
+          }
+        } else if (message.includes('always-bash')) {
+          const first = await beforeToolCall({ toolCallId: 'b1', toolName: 'bash', input: { command: 'echo 1' } })
+          decisions.push({ tool: 'bash-first', result: first })
+          const second = await beforeToolCall({ toolCallId: 'b2', toolName: 'bash', input: { command: 'echo 2' } })
+          decisions.push({ tool: 'bash-second', result: second })
+        } else if (message.includes('pending-wait')) {
+          const pending = await beforeToolCall({ toolCallId: 'p1', toolName: 'write', input: { path: 'x.txt' } })
+          decisions.push({ tool: 'write-pending', result: pending })
+        }
+        emit({ type: 'text', delta: `Handled: ${message}` })
+        emit({ type: 'message_end' })
+        emit({ type: 'settled', aborted: false })
+      },
+    })
+
+    chat = createAgentChatApi({
+      backend,
+      initialAccess: 'readonly',
+      storageDir: () => storageDir,
+      emitEvent: (name, payload) => {
+        if (name === 'chat:event') {
+          const p = payload as { sessionId: string; event: AgentChatEvent }
+          events.push({ sessionId: p.sessionId, event: p.event })
+        }
+      },
+    })
+
+    const cwd = '/tmp/repo-ro'
+    const roSession = await chat.api.create(cwd)
+    expect(createdOptions[0]?.readOnly).toBe(true)
+
+    await chat.api.prompt(cwd, 'inspect-only', [], roSession.id)
+    await viWaitFor(() => (events.some((e) => e.sessionId === roSession.id && e.event.type === 'settled') ? true : undefined))
+
+    expect(decisions).toEqual([
+      { tool: 'read', result: undefined },
+      { tool: 'git', result: undefined },
+      { tool: 'bash', result: { block: true, reason: 'Tool "bash" is not available in read-only mode.' } },
+      { tool: 'edit', result: { block: true, reason: 'Tool "edit" is not available in read-only mode.' } },
+      { tool: 'write', result: { block: true, reason: 'Tool "write" is not available in read-only mode.' } },
+    ])
+    expect(events.some((e) => e.sessionId === roSession.id && e.event.type === 'approval')).toBe(false)
+
+    // Switch live session to ask mode, mark bash always-allowed, then switch back to readonly.
+    chat.setAccess('ask')
+    expect(readOnlyCalls).toEqual([{ sessionId: roSession.id, readOnly: false }])
+
+    decisions.length = 0
+    await chat.api.prompt(cwd, 'always-bash', [], roSession.id)
+    const firstApproval = await viWaitFor(() =>
+      events.find((e) => e.sessionId === roSession.id && e.event.type === 'approval')?.event as Extract<AgentChatEvent, { type: 'approval' }> | undefined,
+    )
+    await chat.api.answer(firstApproval.requestId, 'always')
+    await viWaitFor(() => (decisions.length === 2 ? true : undefined))
+    expect(decisions).toEqual([
+      { tool: 'bash-first', result: undefined },
+      { tool: 'bash-second', result: undefined },
+    ])
+
+    // Switch to readonly while a write approval is waiting: pending approval is denied immediately,
+    // and previously always-allowed tools are still blocked in readonly mode.
+    decisions.length = 0
+    events.length = 0
+    await chat.api.prompt(cwd, 'pending-wait', [], roSession.id)
+    const pendingApproval = await viWaitFor(() =>
+      events.find((e) => e.sessionId === roSession.id && e.event.type === 'approval')?.event as Extract<AgentChatEvent, { type: 'approval' }> | undefined,
+    )
+    chat.setAccess('readonly')
+    await viWaitFor(() => (events.some((e) => e.sessionId === roSession.id && e.event.type === 'settled') ? true : undefined))
+    expect(readOnlyCalls.at(-1)).toEqual({ sessionId: roSession.id, readOnly: true })
+    expect(decisions).toEqual([{ tool: 'write-pending', result: { block: true, reason: 'The user did not allow this.' } }])
+    expect(events.some((e) => e.event.type === 'approval_done' && e.event.requestId === pendingApproval.requestId && !e.event.allowed)).toBe(true)
+
+    decisions.length = 0
+    events.length = 0
+    await chat.api.prompt(cwd, 'always-bash', [], roSession.id)
+    await viWaitFor(() => (events.some((e) => e.sessionId === roSession.id && e.event.type === 'settled') ? true : undefined))
+    expect(decisions).toEqual([
+      { tool: 'bash-first', result: { block: true, reason: 'Tool "bash" is not available in read-only mode.' } },
+      { tool: 'bash-second', result: { block: true, reason: 'Tool "bash" is not available in read-only mode.' } },
+    ])
   })
 })
 

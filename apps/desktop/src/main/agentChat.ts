@@ -10,6 +10,7 @@ import {
   applyAgentChatEvent,
   EMPTY_TRANSCRIPT,
   hasPendingApproval,
+  isToolBlocked,
   requiresApproval,
   sanitizePersistedTranscript,
   toolSummary,
@@ -559,6 +560,11 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
     for (const pending of [...approvals.values()]) pending.resolve('once')
   }
 
+  /** Deny every tool call currently waiting, as when switching to read-only mode. */
+  function denyAllPending(): void {
+    for (const pending of [...approvals.values()]) pending.resolve('deny')
+  }
+
   async function startLiveSession(params: {
     id: string
     cwd: string
@@ -586,8 +592,13 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
       ...(appendSystemPrompt ? { appendSystemPrompt } : {}),
       ...(paths ? { sessionDir: paths.piDir, sessionId: params.id } : {}),
       ...(resolvedPiFile && existsSync(resolvedPiFile) ? { sessionFile: resolvedPiFile } : {}),
+      readOnly: accessMode === 'readonly',
       beforeToolCall: async (call) => {
-        if (!session || session.disposed || !requiresApproval(call.toolName, accessMode) || session.alwaysAllowed.has(call.toolName)) return undefined
+        if (!session || session.disposed) return undefined
+        if (isToolBlocked(call.toolName, accessMode)) {
+          return { block: true, reason: `Tool "${call.toolName}" is not available in read-only mode.` }
+        }
+        if (!requiresApproval(call.toolName, accessMode) || session.alwaysAllowed.has(call.toolName)) return undefined
         const answer = await askUser(session, call.toolCallId, call.toolName, toolSummary(call.toolName, call.input))
         if (answer === 'always') session.alwaysAllowed.add(call.toolName)
         return answer === 'deny' ? { block: true, reason: 'The user did not allow this.' } : undefined
@@ -1160,7 +1171,21 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
     api,
     setAccess: (mode) => {
       accessMode = mode
+      const readOnly = mode === 'readonly'
       if (mode === 'full') allowPending()
+      else if (readOnly) denyAllPending()
+      for (const session of resolvedLive.values()) {
+        if (!session.disposed) session.handle.setReadOnly?.(readOnly)
+      }
+      for (const [id, pending] of liveSessions.entries()) {
+        if (resolvedLive.has(id)) continue
+        void pending.then(
+          (session) => {
+            if (!session.disposed) session.handle.setReadOnly?.(accessMode === 'readonly')
+          },
+          () => undefined,
+        )
+      }
     },
     syncSettings: async (ai) => {
       aiSettings = ai

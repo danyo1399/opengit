@@ -83,6 +83,8 @@ export interface AgentChatSessionHandle {
   setModel(provider: string, id: string): Promise<AgentModelInfo>
   /** Re-validate or adopt a model after app AI settings change. */
   syncModel(preferred: AiModelRef | null): Promise<void>
+  /** Toggle read-only mode on a live session so active tools and system instructions update for subsequent turns. */
+  setReadOnly?(readOnly: boolean): void
   /** Release resources held by this session. */
   dispose(): void
 }
@@ -99,6 +101,8 @@ export interface CreateChatSessionOptions {
   sessionFile?: string
   /** Optional explicit session id for newly created persisted sessions. */
   sessionId?: string
+  /** When true, only read-only inspection tools are exposed and write tools are disabled. */
+  readOnly?: boolean
 }
 
 /** Black-box AI and agent chat engine. */

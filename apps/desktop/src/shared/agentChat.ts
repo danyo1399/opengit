@@ -507,23 +507,33 @@ export function filterChatSessions(
 /** How the user answers a tool call that waits: once, for every call of that tool this session, or not. */
 export type AgentApproval = 'once' | 'always' | 'deny'
 
-/** Whether agent chat asks before commands and edits, or runs everything without asking. */
-export type AgentAccessMode = 'ask' | 'full'
+/** Whether agent chat is read-only, asks before commands and edits, or runs everything without asking. */
+export type AgentAccessMode = 'readonly' | 'ask' | 'full'
 
 export function validAgentAccess(value: unknown): AgentAccessMode {
-  return value === 'full' ? 'full' : 'ask'
+  if (value === 'full' || value === 'readonly') return value
+  return 'ask'
 }
 
-/** Tools that only look, and run without asking. Anything else waits for the user. */
-const READ_ONLY_TOOLS: ReadonlySet<string> = new Set(['read', 'grep', 'find', 'ls'])
+/** Tools that only look, and run without asking. Anything else is blocked in read-only mode and waits for the user in ask mode. */
+export const READ_ONLY_TOOLS: ReadonlySet<string> = new Set(['read', 'grep', 'find', 'ls', 'git'])
+
+export function isReadOnlyTool(tool: string): boolean {
+  return READ_ONLY_TOOLS.has(tool)
+}
 
 export function needsApproval(tool: string): boolean {
   return !READ_ONLY_TOOLS.has(tool)
 }
 
+/** Whether a tool call is blocked outright under the chosen access mode. */
+export function isToolBlocked(tool: string, access: AgentAccessMode): boolean {
+  return access === 'readonly' && !READ_ONLY_TOOLS.has(tool)
+}
+
 /** Whether a tool call must wait for the user under the chosen access mode. */
 export function requiresApproval(tool: string, access: AgentAccessMode): boolean {
-  return access !== 'full' && needsApproval(tool)
+  return access === 'ask' && needsApproval(tool)
 }
 
 const MAX_OUTPUT_CHARS = 4_000
@@ -546,6 +556,10 @@ export function toolSummary(tool: string, args: unknown): string {
       return [text('pattern'), text('path')].filter(Boolean).join(' in ')
     case 'ls':
       return text('path') || '.'
+    case 'git':
+      return Array.isArray(input.args)
+        ? input.args.filter((item): item is string => typeof item === 'string').join(' ')
+        : ''
     default: {
       const json = JSON.stringify(input)
       return json === '{}' ? '' : json.slice(0, 200)

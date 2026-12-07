@@ -64,6 +64,9 @@
 .og-chat__access--full .og-segmented__item--active {
   color: var(--warning);
 }
+.og-chat__access--readonly .og-segmented__item--active {
+  color: var(--accent);
+}
 .og-chat__body {
   display: flex;
   flex: 1;

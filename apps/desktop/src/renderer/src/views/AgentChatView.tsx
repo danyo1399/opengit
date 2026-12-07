@@ -1146,10 +1146,15 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
             )}
             <SegmentedControl
               label="Tool access"
-              className={cx('og-chat__access', chatAccess === 'full' && 'og-chat__access--full')}
+              className={cx(
+                'og-chat__access',
+                chatAccess === 'full' && 'og-chat__access--full',
+                chatAccess === 'readonly' && 'og-chat__access--readonly',
+              )}
               value={chatAccess}
               onChange={(next) => void updateSettings({ agents: { chatAccess: next } })}
               options={[
+                { value: 'readonly', label: 'Read-only', tip: 'Only read files, search, and inspect git; no edits or shell commands' },
                 { value: 'ask', label: 'Ask', tip: 'Ask before running commands or editing files' },
                 { value: 'full', label: 'Full access', tip: 'Run commands and edits without asking' },
               ]}
@@ -1206,9 +1211,11 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
                   )}
                   {!error && listLoaded && !loadingSession && (!activeChatSessionId || transcript?.items.length === 0) && activeModel && (
                     <EmptyState title="Ask the agent about this checkout">
-                      {chatAccess === 'full'
-                        ? `It works in ${repoPath}. Full access is on: commands and edits run without asking.`
-                        : `It works in ${repoPath}. Reading runs at once; commands and edits wait for you to allow them.`}
+                      {chatAccess === 'readonly'
+                        ? `It works in ${repoPath}. Read-only mode is on: it can inspect files and git history, with no edits or shell commands.`
+                        : chatAccess === 'full'
+                          ? `It works in ${repoPath}. Full access is on: commands and edits run without asking.`
+                          : `It works in ${repoPath}. Reading runs at once; commands and edits wait for you to allow them.`}
                     </EmptyState>
                   )}
                   {transcript &&
@@ -1381,7 +1388,9 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
                     ? 'Configure an AI provider in Preferences to send messages…'
                     : busy
                       ? 'Queue a follow-up message while the agent works…'
-                      : 'Ask the agent to do something (Enter sends, Shift+Enter for a new line; paste or drop files to attach them)'
+                      : chatAccess === 'readonly'
+                        ? 'Ask a question about this checkout — read-only mode (Enter sends, Shift+Enter for a new line)'
+                        : 'Ask the agent to do something (Enter sends, Shift+Enter for a new line; paste or drop files to attach them)'
                 }
                 aria-label="Message to the agent"
                 data-testid="chat-input"
