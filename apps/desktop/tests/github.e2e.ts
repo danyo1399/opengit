@@ -593,6 +593,130 @@ describe('GitHub pull requests and issues, read through the gh CLI', () => {
     await page.getByTestId('issue-view').waitFor()
     expect(await page.getByTestId('issue-title').innerText()).toContain('Nothing works')
   })
+
+  test('the Launchpad My pull requests view groups authored PRs, shows metadata, and supports pinning, filtering, collapsing, and menus', async () => {
+    const fixture = await repository()
+    const authoredPrs = [
+      {
+        ...PULL_REQUESTS[0],
+        number: 1745,
+        title: 'Add custom CSS to theme system',
+        headRefName: 'unhide-download',
+        reviewDecision: 'APPROVED',
+        mergeable: 'MERGEABLE',
+        statusCheckRollup: [{ conclusion: 'SUCCESS' }],
+        additions: 102,
+        deletions: 0,
+        changedFiles: 4,
+        labels: [
+          { name: 'good first issue', color: '7057ff' },
+          { name: 'question', color: 'd876e3' },
+        ],
+        milestone: { title: 'Milestone 0' },
+        reviewRequests: [],
+        latestReviews: [{ author: { login: 'linus', avatarUrl: '' }, state: 'APPROVED' }],
+        updatedAt: ago(21),
+        url: address('pull', 1745),
+      },
+      {
+        ...PULL_REQUESTS[0],
+        number: 8198,
+        title: 'Clean up other old code',
+        headRefName: 'clean-up-other',
+        reviewDecision: 'REVIEW_REQUIRED',
+        mergeable: 'CONFLICTING',
+        statusCheckRollup: [{ conclusion: 'SUCCESS' }],
+        additions: 201,
+        deletions: 58,
+        changedFiles: 7,
+        labels: [],
+        milestone: null,
+        reviewRequests: [],
+        latestReviews: [],
+        updatedAt: ago(240),
+        url: address('pull', 8198),
+      },
+      {
+        ...PULL_REQUESTS[0],
+        number: 8228,
+        title: 'Clean up old code',
+        headRefName: 'clean-up-old',
+        reviewDecision: 'REVIEW_REQUIRED',
+        mergeable: 'MERGEABLE',
+        statusCheckRollup: [{ conclusion: 'FAILURE' }],
+        additions: 201,
+        deletions: 58,
+        changedFiles: 5,
+        labels: [{ name: 'dependencies', color: '0366d6' }],
+        milestone: null,
+        reviewRequests: [{ __typename: 'User', login: 'grace', avatarUrl: '' }],
+        latestReviews: [],
+        updatedAt: ago(240),
+        url: address('pull', 8228),
+      },
+      PULL_REQUESTS[1],
+    ]
+    await fs.writeFile(fixture.path('pull-requests.json'), JSON.stringify(authoredPrs))
+
+    app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin') })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByRole('tab', { name: 'Launchpad' }).click()
+    await page.getByTestId('launchpad').waitFor()
+
+    await page.getByTestId('launchpad-tab-mine').click()
+    await page.getByTestId('launchpad-my-pull-requests').waitFor()
+
+    // Grouped sections appear for authored PRs; linus's PR #2 is excluded.
+    const readyGroup = page.getByTestId('launchpad-mypr-group-ready')
+    const unassignedGroup = page.getByTestId('launchpad-mypr-group-unassigned')
+    const ciFailingGroup = page.getByTestId('launchpad-mypr-group-ciFailing')
+    await readyGroup.waitFor()
+    await unassignedGroup.waitFor()
+    await ciFailingGroup.waitFor()
+    expect(await page.getByTestId('launchpad-mypr-row-2').count()).toBe(0)
+
+    const readyText = await readyGroup.innerText()
+    expect(readyText).toContain('READY TO MERGE')
+    expect(readyText).toContain('#1745')
+    expect(readyText).toContain('+102')
+    expect(readyText).toContain('good first issue')
+    expect(readyText).toContain('Milestone 0')
+    expect(readyText).toContain('unhide-download')
+    expect(readyText).toContain('Merge')
+
+    expect(await unassignedGroup.innerText()).toContain('View Conflict')
+    expect(await ciFailingGroup.innerText()).toContain('View CI Errors')
+
+    // Pinning adds a PINNED section at the top while keeping the PR in its status section.
+    await readyGroup.getByTestId('launchpad-mypr-pin-1745').click()
+    const pinnedGroup = page.getByTestId('launchpad-mypr-group-pinned')
+    await pinnedGroup.waitFor()
+    expect(await pinnedGroup.getByTestId('launchpad-mypr-row-1745').count()).toBe(1)
+    expect(await readyGroup.getByTestId('launchpad-mypr-row-1745').count()).toBe(1)
+
+    // Unpinning removes the PINNED section.
+    await pinnedGroup.getByTestId('launchpad-mypr-pin-1745').click()
+    expect(await page.getByTestId('launchpad-mypr-group-pinned').count()).toBe(0)
+
+    // Collapsing and expanding a group hides and restores its rows.
+    await readyGroup.getByRole('button', { name: /READY TO MERGE/i }).click()
+    expect(await readyGroup.getByTestId('launchpad-mypr-row-1745').count()).toBe(0)
+    await readyGroup.getByRole('button', { name: /READY TO MERGE/i }).click()
+    expect(await readyGroup.getByTestId('launchpad-mypr-row-1745').count()).toBe(1)
+
+    // Filtering narrows visible groups and rows.
+    await page.getByTestId('launchpad-mypr-search').fill('Milestone 0')
+    expect(await page.getByTestId('launchpad-mypr-row-1745').count()).toBe(1)
+    expect(await page.getByTestId('launchpad-mypr-row-8228').count()).toBe(0)
+    await page.getByTestId('launchpad-mypr-search').fill('')
+    await ciFailingGroup.getByTestId('launchpad-mypr-row-8228').waitFor()
+
+    // Split button dropdown opens with PR actions.
+    await readyGroup.getByTestId('launchpad-mypr-menu-1745').click()
+    await page.getByRole('menuitem', { name: 'Merge pull request…' }).waitFor()
+    await page.getByRole('menuitem', { name: 'Copy branch name' }).waitFor()
+  })
 })
 
 describe('GitHub issues, read and worked on through the gh CLI', () => {

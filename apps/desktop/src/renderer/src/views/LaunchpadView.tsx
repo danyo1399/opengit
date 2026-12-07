@@ -4,10 +4,11 @@ import { AlertTriangle, ArrowDownToLine, ArrowUpToLine, CircleDot, FolderGit2, G
 import type { Issue, PullRequest, RecentRepo } from '@shared/types'
 import { api, errorMessage } from '@renderer/api/client'
 import { MyIssuesTab } from '@renderer/components/launchpad/MyIssuesTab'
+import { MyPullRequestsView } from '@renderer/components/launchpad/MyPullRequestsView'
 import { checkoutPullRequest, createBranchForIssue, openOnGitHub } from '@renderer/state/actions/github'
 import { copyText, openRepository } from '@renderer/state/actions/repository'
 import { useApp } from '@renderer/state/appStore'
-import { forgeKind, forgeOf, hasIssues, type ForgeApi, type Proposals } from '@renderer/state/forge'
+import { forgeInfoOf, forgeKind, hasIssues, type ForgeApi, type Proposals } from '@renderer/state/forge'
 import { TRACKERS, type Tracker } from '@renderer/state/trackers'
 import { openContextMenu, type MenuItem } from '@renderer/state/uiStore'
 import { Button, IconButton } from '@renderer/ui/Button'
@@ -231,6 +232,7 @@ export function LaunchpadView() {
   const [serviceReason, setServiceReason] = useState('')
   const [askable, setAskable] = useState(0)
   const [issuesAskable, setIssuesAskable] = useState(false)
+  const [repoMetaByPath, setRepoMetaByPath] = useState<ReadonlyMap<string, { forge: Proposals; slug: string }>>(() => new Map())
   const [filter, setFilter] = useState<Filter>('all')
   const [attempt, setAttempt] = useState(0)
 
@@ -334,19 +336,25 @@ export function LaunchpadView() {
     setServiceReason('')
     setAskable(0)
     setIssuesAskable(false)
+    setRepoMetaByPath(new Map())
 
     const repoCards = await Promise.all(repos.map(inspectRepo))
     if (seq !== loadSeqRef.current) return
     setCards(repoCards)
+    if (repos.length === 0) return
 
     try {
       const byService = new Map<Proposals, RepoCard[]>()
+      const byPath = new Map<string, { forge: Proposals; slug: string }>()
       for (const card of repoCards) {
-        const forge = await forgeOf(card.repo.path).catch(() => null)
-        if (forge) byService.set(forge, [...(byService.get(forge) ?? []), card])
+        const info = await forgeInfoOf(card.repo.path).catch(() => null)
+        if (info) {
+          byService.set(info.forge, [...(byService.get(info.forge) ?? []), card])
+          byPath.set(card.repo.path, info)
+        }
       }
       if (seq !== loadSeqRef.current) return
-
+      setRepoMetaByPath(byPath)
       const services = [...byService]
       const serviceChecks = await Promise.all(
         services.map(async ([forge, serviceCards]) => {
@@ -483,11 +491,12 @@ export function LaunchpadView() {
   const show = (section: Filter) => filter === 'all' || filter === section
   const reviews = (pullRequests ?? []).filter((pullRequest) => pullRequest.isReviewer)
   const mine = (pullRequests ?? []).filter((pullRequest) => pullRequest.isAuthor && !pullRequest.isReviewer)
+  const myPullRequests = (pullRequests ?? []).filter((pullRequest) => pullRequest.isAuthor)
 
   const badgeCount = (tab: Filter): number | null => {
     if (tab === 'repos') return cards ? cards.length : null
     if (tab === 'reviews') return pullRequests ? reviews.length : null
-    if (tab === 'mine') return pullRequests ? mine.length : null
+    if (tab === 'mine') return pullRequests ? myPullRequests.length : null
     if (tab === 'issues') return mineIssueItems ? mineIssueItems.length : null
     return null
   }
@@ -637,10 +646,23 @@ export function LaunchpadView() {
             </Section>
           )}
 
-          {show('mine') && (
+          {filter === 'all' && show('mine') && (
             <Section icon={<GitPullRequest className="og-launchpad__icon" aria-hidden />} title="Your pull requests" count={mine.length}>
               {prSection(mine, 'You have no open pull requests.')}
             </Section>
+          )}
+
+          {filter === 'mine' && askable > 0 && (
+            pullRequests === null ? (
+              <Spinner />
+            ) : (
+              <MyPullRequestsView
+                pullRequests={myPullRequests}
+                repos={recentRepos}
+                repoMetaByPath={repoMetaByPath}
+                onRefresh={() => setAttempt((value) => value + 1)}
+              />
+            )
           )}
 
           {show('issues') && issuesAskable && (

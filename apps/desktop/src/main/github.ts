@@ -11,7 +11,7 @@ import { promises as fs } from 'node:fs'
 import { join } from 'node:path'
 import * as core from '@opengit/core/git'
 import type { GitHubApi } from '../shared/api'
-import type { CreatePullRequestInput, GitHubAccount, GitHubAccounts, GitHubConnection, GitHubHost, GitHubOwner, GitHubRepository, Issue, IssueComment, IssueDetails, PullRequest, PullRequestDetails, WorkflowJob, WorkflowRun, WorkflowRunDetails, WorkflowStep } from '../shared/types'
+import type { CreatePullRequestInput, GitHubAccount, GitHubAccounts, GitHubConnection, GitHubHost, GitHubOwner, GitHubRepository, Issue, IssueComment, IssueDetails, PullRequest, PullRequestCollaborator, PullRequestDetails, WorkflowJob, WorkflowRun, WorkflowRunDetails, WorkflowStep } from '../shared/types'
 import { pooled } from './concurrency'
 import { findExecutable } from './tooling'
 import { githubPage, githubSlug, hostOf, isEnterpriseHost, setGitHubHosts, type IssueState } from '../shared/github'
@@ -49,6 +49,11 @@ const PR_FIELDS = [
   'createdAt',
   'updatedAt',
   'url',
+  'labels',
+  'milestone',
+  'assignees',
+  'reviewRequests',
+  'latestReviews',
 ].join(',')
 
 /** What a single pull request is read with: the list fields plus the body. */
@@ -244,6 +249,11 @@ export interface GhPullRequest {
   createdAt: string
   updatedAt: string
   url: string
+  labels?: ({ name?: string; color?: string } | null)[] | null
+  milestone?: { title?: string } | null
+  assignees?: ({ login?: string; avatarUrl?: string } | null)[] | null
+  reviewRequests?: ({ __typename?: string; login?: string; name?: string; avatarUrl?: string } | null)[] | null
+  latestReviews?: ({ author?: { login?: string; avatarUrl?: string } | null; state?: string } | null)[] | null
 }
 
 /** Shape of the JSON `gh` returns for an issue; only the parts that are read. `body` and `comments` come with one issue, not with a list. */
@@ -838,15 +848,68 @@ function checksOf(pullRequest: GhPullRequest): PullRequest['checks'] {
   return 'PENDING'
 }
 
+function mergeCollaborator(
+  map: Map<string, PullRequestCollaborator>,
+  authorLower: string,
+  login: string | undefined,
+  avatarUrl: string | undefined,
+): void {
+  const clean = login?.trim()
+  if (!clean) return
+  const key = clean.toLowerCase()
+  if (key === authorLower) return
+  const existing = map.get(key)
+  const avatar = avatarUrl?.trim() ?? ''
+  if (!existing) map.set(key, { login: clean, avatarUrl: avatar })
+  else if (!existing.avatarUrl && avatar) existing.avatarUrl = avatar
+}
+
 function toPullRequest(pr: GhPullRequest, slug: string, login: string, reviewers: ReadonlySet<number>): PullRequest {
   const headRepo = pr.headRepositoryOwner?.login && pr.headRepository ? `${pr.headRepositoryOwner.login}/${pr.headRepository.name}` : slug
+  const author = pr.author?.login ?? 'unknown'
+  const authorLower = author.toLowerCase()
+
+  const labels: string[] = []
+  const labelColors: Record<string, string> = {}
+  for (const label of pr.labels ?? []) {
+    const name = label?.name?.trim()
+    if (!name) continue
+    labels.push(name)
+    const color = label?.color?.trim().replace(/^#/, '')
+    if (color && /^[0-9a-fA-F]{6}$/.test(color)) labelColors[name] = color
+  }
+
+  const milestone = pr.milestone?.title?.trim() || undefined
+  const assignees = (pr.assignees ?? []).map((item) => item?.login?.trim() ?? '').filter(Boolean)
+
+  const collaboratorsMap = new Map<string, PullRequestCollaborator>()
+  let reviewerCount = 0
+  for (const review of pr.latestReviews ?? []) {
+    const who = review?.author?.login?.trim()
+    if (!who) continue
+    if (who.toLowerCase() !== authorLower) reviewerCount++
+    mergeCollaborator(collaboratorsMap, authorLower, who, review?.author?.avatarUrl)
+  }
+  for (const req of pr.reviewRequests ?? []) {
+    const who = req?.login?.trim() || req?.name?.trim()
+    if (!who) continue
+    if (who.toLowerCase() !== authorLower) reviewerCount++
+    mergeCollaborator(collaboratorsMap, authorLower, who, req?.avatarUrl)
+  }
+  for (const assignee of pr.assignees ?? []) {
+    mergeCollaborator(collaboratorsMap, authorLower, assignee?.login, assignee?.avatarUrl)
+  }
+
+  const hasReviewerFields = pr.reviewRequests !== undefined || pr.latestReviews !== undefined
+  const hasReviewers = hasReviewerFields ? reviewerCount > 0 || reviewers.has(pr.number) : undefined
+
   return {
     number: pr.number,
     title: pr.title,
     body: pr.body ?? '',
     state: pr.state === 'OPEN' ? 'open' : pr.state === 'MERGED' ? 'merged' : 'closed',
     draft: pr.isDraft,
-    author: pr.author?.login ?? 'unknown',
+    author,
     authorAvatarUrl: pr.author?.avatarUrl ?? '',
     head: {
       label: pr.isCrossRepository && pr.headRepositoryOwner ? `${pr.headRepositoryOwner.login}:${pr.headRefName}` : pr.headRefName,
@@ -866,6 +929,12 @@ function toPullRequest(pr: GhPullRequest, slug: string, login: string, reviewers
     additions: pr.additions,
     deletions: pr.deletions,
     changedFiles: pr.changedFiles,
+    ...(labels.length > 0 ? { labels } : {}),
+    ...(Object.keys(labelColors).length > 0 ? { labelColors } : {}),
+    ...(milestone ? { milestone } : {}),
+    ...(assignees.length > 0 ? { assignees } : {}),
+    ...(collaboratorsMap.size > 0 ? { collaborators: [...collaboratorsMap.values()] } : {}),
+    ...(hasReviewers !== undefined ? { hasReviewers } : {}),
   }
 }
 

@@ -378,6 +378,11 @@ export interface PullRequestRef {
   repo: string
 }
 
+export interface PullRequestCollaborator {
+  login: string
+  avatarUrl: string
+}
+
 export interface PullRequest {
   number: number
   title: string
@@ -400,6 +405,15 @@ export interface PullRequest {
   additions: number
   deletions: number
   changedFiles: number
+  labels?: string[]
+  /** 6-digit hex colors without `#`, keyed by label name, when provided by the forge. */
+  labelColors?: Record<string, string>
+  milestone?: string
+  assignees?: string[]
+  /** Reviewers, requested reviewers, and assignees, excluding the author. */
+  collaborators?: PullRequestCollaborator[]
+  /** True when any reviewer or review request exists; false when known to have none. */
+  hasReviewers?: boolean
 }
 
 /** A run of a GitHub Actions workflow, as `gh run list` reports it. */

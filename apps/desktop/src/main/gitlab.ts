@@ -9,7 +9,7 @@ import { execFile } from 'node:child_process'
 import { logProcess } from './log'
 import * as core from '@opengit/core/git'
 import type { GitLabApi } from '../shared/api'
-import type { ForgeConnection, Issue, IssueDetails, PullRequest } from '../shared/types'
+import type { ForgeConnection, Issue, IssueDetails, PullRequest, PullRequestCollaborator } from '../shared/types'
 import { gitlabHostOf, gitlabRepo, mergeRequestListArgs, type GitLabQuery } from '../shared/gitlab'
 import { findExecutable } from './tooling'
 import { gathered } from './concurrency'
@@ -32,6 +32,7 @@ interface GitLabMergeRequest {
   assignees?: GitLabUser[] | null
   reviewers?: GitLabUser[] | null
   labels?: unknown
+  milestone?: { title?: string } | null
   source_branch: string
   target_branch: string
   sha?: string
@@ -91,13 +92,28 @@ const projectOf = (request: GitLabMergeRequest): string => /^https?:\/\/[^/]+\/(
 export function toPullRequest(request: GitLabMergeRequest, login: string): PullRequest {
   const project = projectOf(request)
   const mergeable = request.has_conflicts ? 'CONFLICTING' : request.detailed_merge_status === 'mergeable' ? 'MERGEABLE' : 'UNKNOWN'
+  const author = request.author?.username ?? 'unknown'
+  const authorLower = author.toLowerCase()
+  const labels = labelNames(request.labels)
+  const milestone = request.milestone?.title?.trim() || undefined
+  const assignees = usernames(request.assignees)
+  const collaboratorsMap = new Map<string, PullRequestCollaborator>()
+  for (const user of [...(request.reviewers ?? []), ...(request.assignees ?? [])]) {
+    const name = user.username?.trim()
+    if (!name || name.toLowerCase() === authorLower) continue
+    const existing = collaboratorsMap.get(name.toLowerCase())
+    const avatarUrl = user.avatar_url?.trim() ?? ''
+    if (!existing) collaboratorsMap.set(name.toLowerCase(), { login: name, avatarUrl })
+    else if (!existing.avatarUrl && avatarUrl) existing.avatarUrl = avatarUrl
+  }
+  const hasReviewers = (request.reviewers ?? []).length > 0
   return {
     number: request.iid,
     title: request.title,
     body: request.description ?? '',
     state: request.state === 'opened' ? 'open' : request.state === 'merged' ? 'merged' : 'closed',
     draft: request.draft === true,
-    author: request.author?.username ?? 'unknown',
+    author,
     authorAvatarUrl: request.author?.avatar_url ?? '',
     head: { label: request.source_branch, ref: request.source_branch, sha: request.sha ?? '', repo: project },
     base: { label: request.target_branch, ref: request.target_branch, sha: '', repo: project },
@@ -112,6 +128,11 @@ export function toPullRequest(request: GitLabMergeRequest, login: string): PullR
     additions: 0,
     deletions: 0,
     changedFiles: 0,
+    ...(labels.length > 0 ? { labels } : {}),
+    ...(milestone ? { milestone } : {}),
+    ...(assignees.length > 0 ? { assignees } : {}),
+    ...(collaboratorsMap.size > 0 ? { collaborators: [...collaboratorsMap.values()] } : {}),
+    hasReviewers,
   }
 }
 

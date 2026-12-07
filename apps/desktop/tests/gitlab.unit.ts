@@ -195,6 +195,9 @@ describe('what glab answers', () => {
       additions: 0,
       deletions: 0,
       changedFiles: 0,
+      labels: ['bug'],
+      collaborators: [{ login: 'ada', avatarUrl: 'https://gitlab.com/uploads/ada.png' }],
+      hasReviewers: true,
     })
   })
 

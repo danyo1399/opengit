@@ -222,6 +222,8 @@ describe('what az answers', () => {
       additions: 0,
       deletions: 0,
       changedFiles: 0,
+      collaborators: [{ login: 'Linus T', avatarUrl: '' }],
+      hasReviewers: true,
     })
   })
 

@@ -114,6 +114,8 @@ describe('what the API answers', () => {
       additions: 0,
       deletions: 0,
       changedFiles: 0,
+      collaborators: [{ login: 'Ada Lovelace', avatarUrl: 'https://bitbucket.org/account/ada/avatar/32/' }],
+      hasReviewers: true,
     })
   })
 

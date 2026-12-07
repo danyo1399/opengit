@@ -730,6 +730,20 @@ describe('the GitHub API, asked with a token', () => {
     expect(issue.assignees).toEqual([{ login: 'ada' }])
     expect(issue.comments).toEqual([{ body: 'Hi', author: null }])
     expect(toGhPullRequest({ number: 1 }).statusCheckRollup).toEqual([])
+
+    const pr = toGhPullRequest({
+      number: 12,
+      labels: { nodes: [{ name: 'enhancement', color: 'a2eeef' }] },
+      milestone: { title: 'v1.0' },
+      assignees: { nodes: [{ login: 'ada', avatarUrl: 'https://avatars/ada' }] },
+      reviewRequests: { nodes: [{ requestedReviewer: { __typename: 'User', login: 'linus', avatarUrl: 'https://avatars/linus' } }] },
+      latestReviews: { nodes: [{ author: { login: 'grace', avatarUrl: 'https://avatars/grace' }, state: 'APPROVED' }] },
+    })
+    expect(pr.labels).toEqual([{ name: 'enhancement', color: 'a2eeef' }])
+    expect(pr.milestone).toEqual({ title: 'v1.0' })
+    expect(pr.assignees).toEqual([{ login: 'ada', avatarUrl: 'https://avatars/ada' }])
+    expect(pr.reviewRequests).toEqual([{ __typename: 'User', login: 'linus', avatarUrl: 'https://avatars/linus' }])
+    expect(pr.latestReviews).toEqual([{ author: { login: 'grace', avatarUrl: 'https://avatars/grace' }, state: 'APPROVED' }])
   })
 
   it('signs in through the device flow: waits while the code is pending, slows down when told to, and keeps the token', async () => {

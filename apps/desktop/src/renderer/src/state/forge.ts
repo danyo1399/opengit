@@ -362,10 +362,10 @@ export function useIssueSource(path: string, key: string | undefined, tracker?: 
   return service
 }
 
-/** The service a repository is hosted on, by what its address says; settled once, as an address does not change. */
-const known = new Map<string, Promise<Proposals | null>>()
+/** The service a repository is hosted on and its remote slug; settled once, as an address does not change. */
+const known = new Map<string, Promise<{ forge: Proposals; slug: string } | null>>()
 
-export function forgeOf(path: string): Promise<Proposals | null> {
+export function forgeInfoOf(path: string): Promise<{ forge: Proposals; slug: string } | null> {
   let found = known.get(path)
   if (!found) {
     // Asked of each: every one says so itself when the address is not its service's.
@@ -374,10 +374,20 @@ export function forgeOf(path: string): Promise<Proposals | null> {
       GITLAB.connection(path).catch(() => null),
       AZURE.connection(path).catch(() => null),
       BITBUCKET.connection(path).catch(() => null),
-    ]).then(([github, gitlab, azure, bitbucket]) => (github?.slug ? GITHUB : gitlab?.slug ? GITLAB : azure?.slug ? AZURE : bitbucket?.slug ? BITBUCKET : null))
+    ]).then(([github, gitlab, azure, bitbucket]) => {
+      if (github?.slug) return { forge: GITHUB, slug: github.slug }
+      if (gitlab?.slug) return { forge: GITLAB, slug: gitlab.slug }
+      if (azure?.slug) return { forge: AZURE, slug: azure.slug }
+      if (bitbucket?.slug) return { forge: BITBUCKET, slug: bitbucket.slug }
+      return null
+    })
     known.set(path, found)
   }
   return found
+}
+
+export function forgeOf(path: string): Promise<Proposals | null> {
+  return forgeInfoOf(path).then((info) => info?.forge ?? null)
 }
 
 /**

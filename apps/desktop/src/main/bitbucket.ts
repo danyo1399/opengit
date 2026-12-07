@@ -10,7 +10,7 @@ import { logProcess } from './log'
 import * as core from '@opengit/core/git'
 import type { BitbucketApi } from '../shared/api'
 import { bitbucketRepo, bitbucketSlug, pullRequestListPath, pullRequestQuery, type BitbucketRepo } from '../shared/bitbucket'
-import type { ForgeConnection, PullRequest } from '../shared/types'
+import type { ForgeConnection, PullRequest, PullRequestCollaborator } from '../shared/types'
 import { gathered } from './concurrency'
 
 /** Where the API is answered: the service's own address, unless set otherwise, as the tests do for a stand-in. */
@@ -66,6 +66,21 @@ export function toPullRequest(request: BitbucketPullRequest, me: string): PullRe
   // The list of reviewers is had on a pull request's own address alone; who reviews is in its participants everywhere.
   const reviewers = (request.participants ?? []).filter((participant) => participant.role === 'REVIEWER')
   const votes = reviewers.map((reviewer) => reviewer.state || (reviewer.approved ? 'approved' : ''))
+  const authorUuid = request.author?.uuid
+  const authorNameLower = (request.author?.display_name ?? '').toLowerCase()
+  const collaboratorsMap = new Map<string, PullRequestCollaborator>()
+  for (const participant of reviewers) {
+    const user = participant.user
+    if (!user) continue
+    if (authorUuid && user.uuid === authorUuid) continue
+    const login = user.display_name?.trim()
+    if (!login || (!authorUuid && login.toLowerCase() === authorNameLower)) continue
+    const key = user.uuid || login.toLowerCase()
+    const avatarUrl = user.links?.avatar?.href?.trim() ?? ''
+    const existing = collaboratorsMap.get(key)
+    if (!existing) collaboratorsMap.set(key, { login, avatarUrl })
+    else if (!existing.avatarUrl && avatarUrl) existing.avatarUrl = avatarUrl
+  }
   return {
     number: request.id,
     title: request.title ?? '',
@@ -95,6 +110,8 @@ export function toPullRequest(request: BitbucketPullRequest, me: string): PullRe
     additions: 0,
     deletions: 0,
     changedFiles: 0,
+    ...(collaboratorsMap.size > 0 ? { collaborators: [...collaboratorsMap.values()] } : {}),
+    hasReviewers: reviewers.length > 0,
   }
 }
 

@@ -23,7 +23,7 @@ import {
   type AzureRepo,
 } from '../shared/azure'
 import { htmlToMarkdown } from '../shared/html'
-import type { ForgeConnection, Issue, IssueComment, IssueDetails, PullRequest } from '../shared/types'
+import type { ForgeConnection, Issue, IssueComment, IssueDetails, PullRequest, PullRequestCollaborator } from '../shared/types'
 import { findExecutable } from './tooling'
 import { gathered } from './concurrency'
 
@@ -51,6 +51,7 @@ interface AzurePullRequest {
   closedDate?: string
   mergeStatus?: string
   reviewers?: AzureIdentity[] | null
+  labels?: { name?: string }[] | null
   repository?: { name?: string; project?: { name?: string } } | null
   lastMergeSourceCommit?: { commitId?: string } | null
 }
@@ -91,6 +92,20 @@ function decision(reviewers: AzureIdentity[]): PullRequest['reviewDecision'] {
 export function toPullRequest(request: AzurePullRequest, repo: AzureRepo, me: string): PullRequest {
   const reviewers = request.reviewers ?? []
   const mergeable = request.mergeStatus === 'succeeded' ? 'MERGEABLE' : request.mergeStatus === 'conflicts' ? 'CONFLICTING' : 'UNKNOWN'
+  const authorId = request.createdBy?.id
+  const authorNameLower = nameOf(request.createdBy).toLowerCase()
+  const labels = (request.labels ?? []).map((label) => label?.name?.trim() ?? '').filter(Boolean)
+  const collaboratorsMap = new Map<string, PullRequestCollaborator>()
+  for (const reviewer of reviewers) {
+    if (authorId && reviewer.id === authorId) continue
+    const login = reviewer.displayName?.trim()
+    if (!login || (!authorId && login.toLowerCase() === authorNameLower)) continue
+    const key = reviewer.id || login.toLowerCase()
+    const avatarUrl = reviewer.imageUrl?.trim() ?? ''
+    const existing = collaboratorsMap.get(key)
+    if (!existing) collaboratorsMap.set(key, { login, avatarUrl })
+    else if (!existing.avatarUrl && avatarUrl) existing.avatarUrl = avatarUrl
+  }
   return {
     number: request.pullRequestId,
     title: request.title ?? '',
@@ -116,6 +131,9 @@ export function toPullRequest(request: AzurePullRequest, repo: AzureRepo, me: st
     additions: 0,
     deletions: 0,
     changedFiles: 0,
+    ...(labels.length > 0 ? { labels } : {}),
+    ...(collaboratorsMap.size > 0 ? { collaborators: [...collaboratorsMap.values()] } : {}),
+    hasReviewers: reviewers.length > 0,
   }
 }
 

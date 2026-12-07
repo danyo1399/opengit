@@ -9,7 +9,7 @@
  * stand-in: `OPENGIT_GITHUB_API_URL` for github.com's API,
  * `OPENGIT_GITHUB_LOGIN_URL` for its sign-in pages.
  */
-import type { CreatePullRequestInput, GitHubOwner, PullRequest, GitHubRepository, MergeMethod, PullRequestCheck, PullRequestDetails, PullRequestReview } from '../shared/types'
+import type { CreatePullRequestInput, GitHubOwner, GitHubRepository, MergeMethod, PullRequestCheck, PullRequestDetails, PullRequestReview } from '../shared/types'
 import type { IssueState } from '../shared/github'
 import type { GhIssue, GhPullRequest } from './github'
 
@@ -487,8 +487,12 @@ const CHECKS = 'commits(last: 1) { nodes { commit { statusCheckRollup { contexts
 /** What a pull request is, without its checks. */
 const PR_BASE_FIELDS = 'number title state isDraft author { login avatarUrl } headRefName headRefOid headRepository { name } headRepositoryOwner { login } isCrossRepository baseRefName reviewDecision mergeable additions deletions changedFiles createdAt updatedAt url'
 
+/** Extra metadata fetched for pull request lists (kept out of `PR_BASE_FIELDS` so `PR_DETAIL_FIELDS` does not duplicate selections). */
+const PR_LIST_META =
+  'labels(first: 10) { nodes { name color } } milestone { title } assignees(first: 10) { nodes { login avatarUrl } } reviewRequests(first: 10) { nodes { requestedReviewer { __typename ... on User { login avatarUrl } ... on Team { name avatarUrl } } } } latestReviews(first: 10) { nodes { author { login avatarUrl } state } }'
+
 /** What a pull request is listed with; the body is left out of lists, as `gh` leaves it. */
-const PR_FIELDS = `${PR_BASE_FIELDS} ${CHECKS}`
+const PR_FIELDS = `${PR_BASE_FIELDS} ${PR_LIST_META} ${CHECKS}`
 
 /** What a pull request is read with on its own: its text, its conversation, its reviews, and each check of its last commit by name. */
 const PR_DETAIL_FIELDS = `body ${PR_BASE_FIELDS}
@@ -507,11 +511,35 @@ const ISSUE_VIEW_FIELDS = `body comments(first: 100) { nodes { author { login } 
 /** How many are listed, as with `gh`. */
 const PAGE = 50
 
-/** A pull request as GraphQL answers for it, put in the shape `gh` prints: the checks of its last commit flattened. Pure. */
+function unwrapConnection<T>(value: unknown): T[] | undefined {
+  if (Array.isArray(value)) return value.filter((item): item is T => item !== null && item !== undefined)
+  if (value && typeof value === 'object' && Array.isArray((value as { nodes?: unknown[] }).nodes)) {
+    return (value as { nodes: unknown[] }).nodes.filter((item): item is T => item !== null && item !== undefined)
+  }
+  return undefined
+}
+
+/** A pull request as GraphQL answers for it, put in the shape `gh` prints: the checks and list metadata flattened. Pure. */
 export function toGhPullRequest(node: Record<string, unknown>): GhPullRequest {
-  const { commits, ...rest } = node as Record<string, unknown> & { commits?: { nodes?: { commit?: { statusCheckRollup?: { contexts?: { nodes?: unknown[] } } | null } }[] } }
+  const { commits, labels, milestone, assignees, reviewRequests, latestReviews, ...rest } = node as Record<string, unknown> & {
+    commits?: { nodes?: { commit?: { statusCheckRollup?: { contexts?: { nodes?: unknown[] } } | null } }[] }
+  }
   const rollup = commits?.nodes?.[0]?.commit?.statusCheckRollup?.contexts?.nodes ?? []
-  return { ...(rest as unknown as GhPullRequest), body: typeof rest.body === 'string' ? rest.body : '', statusCheckRollup: rollup as GhPullRequest['statusCheckRollup'] }
+  const flatLabels = unwrapConnection<{ name?: string; color?: string }>(labels)
+  const flatAssignees = unwrapConnection<{ login?: string; avatarUrl?: string }>(assignees)
+  const rawRequests = unwrapConnection<{ requestedReviewer?: Record<string, unknown> | null } & Record<string, unknown>>(reviewRequests)
+  const flatRequests = rawRequests?.map((item) => item.requestedReviewer ?? item).filter(Boolean)
+  const flatReviews = unwrapConnection<{ author?: { login?: string; avatarUrl?: string } | null; state?: string }>(latestReviews)
+  return {
+    ...(rest as unknown as GhPullRequest),
+    body: typeof rest.body === 'string' ? rest.body : '',
+    statusCheckRollup: rollup as GhPullRequest['statusCheckRollup'],
+    ...(flatLabels !== undefined ? { labels: flatLabels } : {}),
+    ...(milestone !== undefined ? { milestone: milestone as GhPullRequest['milestone'] } : {}),
+    ...(flatAssignees !== undefined ? { assignees: flatAssignees } : {}),
+    ...(flatRequests !== undefined ? { reviewRequests: flatRequests as GhPullRequest['reviewRequests'] } : {}),
+    ...(flatReviews !== undefined ? { latestReviews: flatReviews } : {}),
+  }
 }
 
 /** An issue as GraphQL answers for it, put in the shape `gh` prints: the connections flattened to lists. Pure. */
@@ -859,7 +887,9 @@ export function checkOf(node: Record<string, unknown>): PullRequestCheck | null 
 }
 
 /** What is read of a pull request beyond what it is listed with: put in the shape the interface reads. Pure. */
-export function pullRequestParts(node: Record<string, unknown>): Omit<PullRequestDetails, keyof PullRequest | 'mergeMethods'> {
+export function pullRequestParts(
+  node: Record<string, unknown>,
+): Pick<PullRequestDetails, 'comments' | 'reviews' | 'checkRuns' | 'requestedReviewers' | 'assignees' | 'labels'> {
   const nodes = <T>(value: unknown): T[] => ((value as { nodes?: (T | null)[] } | null)?.nodes ?? []).filter((item): item is T => item !== null && item !== undefined)
   const text = (value: unknown): string => (typeof value === 'string' ? value : '')
   const time = (value: unknown): number => Date.parse(text(value)) || 0
