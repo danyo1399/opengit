@@ -63,15 +63,17 @@ export async function dropActions(store: StoreApi<RepoState>, source: DragSource
       items.push({ label: `Merge ${source.name} into ${target.name}`, icon: <GitMerge />, onSelect: () => void mergeDialog(store, source.name) })
       items.push({ label: `Rebase ${target.name} onto ${source.name}…`, icon: <GitBranch />, onSelect: () => void startRebase(store, source.sha) })
     } else {
+      // The target may be a remote branch: check it out as a local branch, never detached, so the
+      // merge or rebase lands on a branch. When a local branch of that name exists, it is the one checked out.
       items.push({
         label: `Check out ${target.name} and merge ${source.name}`,
         icon: <GitMerge />,
-        onSelect: () => void checkout(store, target.name).then((ok) => (ok ? mergeDialog(store, source.name) : undefined)),
+        onSelect: () => void checkout(store, target.name, { createLocal: true }).then((ok) => (ok ? mergeDialog(store, source.name) : undefined)),
       })
       items.push({
         label: `Check out ${target.name} and rebase onto ${source.name}`,
         icon: <GitBranch />,
-        onSelect: () => void checkout(store, target.name).then((ok) => (ok ? startRebase(store, source.sha) : undefined)),
+        onSelect: () => void checkout(store, target.name, { createLocal: true }).then((ok) => (ok ? startRebase(store, source.sha) : undefined)),
       })
     }
     // On the service the repository is hosted on, a pull request of one branch into the other: named there as on the remote.
@@ -95,7 +97,7 @@ export async function dropActions(store: StoreApi<RepoState>, source: DragSource
         : {
             label: `Check out ${target.name} and cherry-pick ${sourceLabel}`,
             icon: <Cherry />,
-            onSelect: () => void checkout(store, target.name).then((ok) => (ok ? cherryPick(store, [source.sha]) : undefined)),
+            onSelect: () => void checkout(store, target.name, { createLocal: true }).then((ok) => (ok ? cherryPick(store, [source.sha]) : undefined)),
           },
     )
     items.push({ label: `Move ${target.name} to ${sourceLabel}`, icon: <Milestone />, onSelect: () => void moveBranchTo(store, target.name, source.sha) })
