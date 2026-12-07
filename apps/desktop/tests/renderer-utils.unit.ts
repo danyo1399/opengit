@@ -30,6 +30,7 @@ import { fileTextOf, lineEndingOf, newPathError } from '../src/renderer/src/util
 import { orderCommitShas } from '../src/renderer/src/util/commits'
 import { initialValues } from '../src/renderer/src/ui/dialogs'
 import { changesPatchFileName } from '../src/renderer/src/util/patchFileName'
+import { computeAutoGrowHeight } from '../src/renderer/src/util/textarea'
 import {
   DEFAULT_CONFLICT_PREVENTION_REPO,
   DEFAULT_PREVIEW_FEATURES,
@@ -791,5 +792,46 @@ describe('conflictPrevention settings helpers', () => {
     const merged = mergeSettings(DEFAULT_SETTINGS, { conflictPrevention: updated })
     const deduped = addConflictExclusionPattern(merged, '/repos/one', '!origin/**')
     expect(deduped['/repos/one']).toEqual({ enabled: true, baseBranches: ['**', '!origin/**'] })
+  })
+})
+
+describe('computeAutoGrowHeight', () => {
+  it('clamps short content to minHeight without overflow', () => {
+    expect(computeAutoGrowHeight({ contentHeight: 40, minHeight: 80, maxHeight: 320 })).toEqual({
+      height: 80,
+      overflows: false,
+    })
+  })
+
+  it('grows to fit content between minHeight and maxHeight without overflow', () => {
+    expect(computeAutoGrowHeight({ contentHeight: 196.4, minHeight: 80, maxHeight: 320 })).toEqual({
+      height: 197,
+      overflows: false,
+    })
+  })
+
+  it('caps at maxHeight and enables internal overflow when content exceeds available space', () => {
+    expect(computeAutoGrowHeight({ contentHeight: 480, minHeight: 80, maxHeight: 320.8 })).toEqual({
+      height: 320,
+      overflows: true,
+    })
+  })
+
+  it('respects the minHeight floor even when maxHeight is smaller', () => {
+    expect(computeAutoGrowHeight({ contentHeight: 120, minHeight: 80, maxHeight: 48 })).toEqual({
+      height: 80,
+      overflows: true,
+    })
+  })
+
+  it('allows a 1px tolerance before reporting overflow', () => {
+    expect(computeAutoGrowHeight({ contentHeight: 321, minHeight: 80, maxHeight: 320 })).toEqual({
+      height: 320,
+      overflows: false,
+    })
+    expect(computeAutoGrowHeight({ contentHeight: 322, minHeight: 80, maxHeight: 320 })).toEqual({
+      height: 320,
+      overflows: true,
+    })
   })
 })

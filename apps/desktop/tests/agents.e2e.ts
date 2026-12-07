@@ -322,6 +322,112 @@ describe('agent sessions', () => {
     await sessionDialog.getByRole('button', { name: 'Cancel' }).click()
   })
 
+  test('auto-grows the session prompt on typing and pasting up to available dialog space before scrolling', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First')
+    })
+
+    app = await launchApp({ openPath: fixture.dir })
+    const { page, electron } = app
+    const previousClipboard = await electron.evaluate(({ clipboard }) => clipboard.readText())
+    try {
+      await page.getByTestId('repo-view').waitFor()
+      await page.getByTestId('graph-row').first().waitFor()
+
+      await showAgents(page)
+      await page.getByTestId('start-agent-session').click()
+      const sessionDialog = page.getByRole('dialog', { name: 'Start an Agent Session' })
+      await sessionDialog.waitFor()
+
+      const prompt = sessionDialog.getByTestId('session-prompt')
+      const metrics = () =>
+        sessionDialog.evaluate((dialog) => {
+          const dialogBody = dialog.querySelector('.og-dialog__body') as HTMLElement
+          const textarea = dialog.querySelector('[data-testid="session-prompt"]') as HTMLTextAreaElement
+          const configure = dialog.querySelector('[data-testid="configure-setup-commands"]') as HTMLElement
+          return {
+            clientHeight: textarea.clientHeight,
+            scrollHeight: textarea.scrollHeight,
+            overflowY: getComputedStyle(textarea).overflowY,
+            bodyClientHeight: dialogBody.clientHeight,
+            bodyScrollHeight: dialogBody.scrollHeight,
+            bodyBottom: dialogBody.getBoundingClientRect().bottom,
+            configureBottom: configure.getBoundingClientRect().bottom,
+          }
+        })
+
+      // 1. Initial empty state: >= 80px, no internal scrollbar, no outer dialog scrollbar.
+      const initial = await metrics()
+      expect(initial.clientHeight).toBeGreaterThanOrEqual(80)
+      expect(initial.overflowY).toBe('hidden')
+      expect(initial.scrollHeight).toBeLessThanOrEqual(initial.clientHeight)
+      expect(initial.bodyScrollHeight).toBeLessThanOrEqual(initial.bodyClientHeight)
+
+      // 2. Typing multi-line content grows the textarea without scrolling.
+      await prompt.click()
+      for (let i = 1; i <= 5; i++) {
+        await page.keyboard.type(`Typed line ${i}`)
+        if (i < 5) await page.keyboard.press('Enter')
+      }
+      const afterType = await metrics()
+      expect(afterType.clientHeight).toBeGreaterThan(initial.clientHeight)
+      expect(afterType.overflowY).toBe('hidden')
+      expect(afterType.scrollHeight).toBeLessThanOrEqual(afterType.clientHeight)
+      expect(afterType.bodyScrollHeight).toBeLessThanOrEqual(afterType.bodyClientHeight)
+
+      // 3. Pasting medium content grows the textarea further without scrolling.
+      const mediumPaste = Array.from({ length: 5 }, (_, idx) => `Pasted line ${idx + 1}`).join('\n')
+      await electron.evaluate(({ clipboard }, text) => clipboard.writeText(`\n${text}`), mediumPaste)
+      await page.keyboard.press(process.platform === 'darwin' ? 'Meta+V' : 'Control+V')
+      await expect.poll(() => prompt.inputValue()).toContain('Pasted line 5')
+
+      const afterMediumPaste = await metrics()
+      expect(afterMediumPaste.clientHeight).toBeGreaterThan(afterType.clientHeight)
+      expect(afterMediumPaste.overflowY).toBe('hidden')
+      expect(afterMediumPaste.scrollHeight).toBeLessThanOrEqual(afterMediumPaste.clientHeight)
+      expect(afterMediumPaste.bodyScrollHeight).toBeLessThanOrEqual(afterMediumPaste.bodyClientHeight)
+
+      // 4. Pasting very long content grows past the old 180px cap up to available dialog space, then scrolls internally.
+      const longPaste = Array.from({ length: 45 }, (_, idx) => `Long pasted paragraph line ${idx + 1} with extra detail`).join('\n')
+      await electron.evaluate(({ clipboard }, text) => clipboard.writeText(`\n${text}`), longPaste)
+      await page.keyboard.press(process.platform === 'darwin' ? 'Meta+V' : 'Control+V')
+      await expect.poll(() => prompt.inputValue()).toContain('Long pasted paragraph line 45')
+
+      const afterLongPaste = await metrics()
+      expect(afterLongPaste.clientHeight).toBeGreaterThan(200)
+      expect(afterLongPaste.overflowY).toBe('auto')
+      expect(afterLongPaste.scrollHeight).toBeGreaterThan(afterLongPaste.clientHeight)
+      expect(afterLongPaste.bodyScrollHeight).toBeLessThanOrEqual(afterLongPaste.bodyClientHeight)
+      expect(afterLongPaste.configureBottom).toBeLessThanOrEqual(afterLongPaste.bodyBottom + 1)
+      expect(await sessionDialog.getByTestId('configure-setup-commands').isVisible()).toBe(true)
+
+      // 5. Freeing vertical space by unchecking "Work in a New Worktree" lets the textarea grow taller, and re-checking shrinks it back.
+      const worktreeToggle = sessionDialog.getByTestId('session-new-worktree')
+      await worktreeToggle.uncheck()
+      await expect.poll(async () => (await metrics()).clientHeight).toBeGreaterThan(afterLongPaste.clientHeight)
+      const afterUncheck = await metrics()
+      expect(afterUncheck.bodyScrollHeight).toBeLessThanOrEqual(afterUncheck.bodyClientHeight)
+
+      await worktreeToggle.check()
+      await expect.poll(async () => (await metrics()).clientHeight).toBeLessThan(afterUncheck.clientHeight)
+      const afterRecheck = await metrics()
+      expect(afterRecheck.bodyScrollHeight).toBeLessThanOrEqual(afterRecheck.bodyClientHeight)
+
+      // 6. Replacing with short text shrinks the textarea back to its initial height.
+      await prompt.fill('Short prompt')
+      await expect.poll(async () => (await metrics()).clientHeight).toBe(initial.clientHeight)
+      const afterShrink = await metrics()
+      expect(afterShrink.overflowY).toBe('hidden')
+      expect(afterShrink.scrollHeight).toBeLessThanOrEqual(afterShrink.clientHeight)
+      expect(afterShrink.bodyScrollHeight).toBeLessThanOrEqual(afterShrink.bodyClientHeight)
+
+      await sessionDialog.getByRole('button', { name: 'Cancel' }).click()
+    } finally {
+      await electron.evaluate(({ clipboard }, text) => clipboard.writeText(text), previousClipboard).catch(() => undefined)
+    }
+  })
+
   test('appends new agent session worktrees to the end of the worktree list in creation order', async () => {
     const fixture = await createFixture(async (f) => {
       await f.write('README.md', '# demo\n')

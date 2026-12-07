@@ -1853,10 +1853,11 @@ body.og-resizing-row * {
 }
 
 .og-session-composer__input {
+  display: block;
   width: 100%;
-  min-height: 60px;
-  max-height: 180px;
-  resize: vertical;
+  min-height: 80px;
+  resize: none;
+  overflow-y: hidden;
   padding: 0;
   border: none;
   background: transparent;

@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type ClipboardEvent } from 'react'
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ClipboardEvent } from 'react'
 import { FileText, GitFork, Paperclip, X } from 'lucide-react'
 import type { StagedAttachmentInput } from '@shared/api'
 import { IconButton } from '@renderer/ui/Button'
@@ -8,6 +8,7 @@ import { ImagePreviewModal, type ImagePreviewItem } from '@renderer/ui/ImagePrev
 import { toast } from '@renderer/state/uiStore'
 import { cx } from '@renderer/util/cx'
 import { refNameError, refNameTaken, spacesToDashes } from '@renderer/util/refs'
+import { syncDialogTextAreaHeight } from '@renderer/util/textarea'
 
 export interface PendingSessionAttachment {
   key: number
@@ -97,6 +98,7 @@ export function StartAgentSessionBody({
   const promptId = useId()
   const worktreeId = useId()
   const pickerRef = useRef<HTMLInputElement>(null)
+  const promptRef = useRef<HTMLTextAreaElement>(null)
   const attachmentsRef = useRef(attachments)
   attachmentsRef.current = attachments
 
@@ -187,9 +189,47 @@ export function StartAgentSessionBody({
         : hasPromptOrFiles
           ? `Creates a new worktree off ${branch} with an AI-generated branch and session name.`
           : `Creates a new worktree off ${branch} (e.g. ${fallbackBranch}).`
-      : checkedOutBranches.has(branch)
-        ? `Runs directly in the existing checkout of ${branch}.`
-        : `Switches this checkout to ${branch} and runs there.`
+    : checkedOutBranches.has(branch)
+      ? `Runs directly in the existing checkout of ${branch}.`
+      : `Switches this checkout to ${branch} and runs there.`
+
+  useLayoutEffect(() => {
+    if (promptRef.current) syncDialogTextAreaHeight(promptRef.current)
+  }, [prompt, attachments, branch, newWorktree, newBranch, newBranchError, hasBranches, form.values.agent, form.values.terminal])
+
+  useEffect(() => {
+    const textarea = promptRef.current
+    if (!textarea) return
+    const sync = () => syncDialogTextAreaHeight(textarea)
+    window.addEventListener('resize', sync)
+
+    let observer: ResizeObserver | undefined
+    if (typeof ResizeObserver !== 'undefined') {
+      let lastWidth = textarea.offsetWidth
+      observer = new ResizeObserver((entries) => {
+        for (const entry of entries) {
+          if (entry.target === textarea) {
+            const width = textarea.offsetWidth
+            if (width === lastWidth) continue
+            lastWidth = width
+          }
+          sync()
+          break
+        }
+      })
+      observer.observe(textarea)
+      const dialog = textarea.closest('.og-dialog')
+      const header = dialog?.querySelector('.og-dialog__header')
+      const footer = dialog?.querySelector('.og-dialog__footer')
+      if (header) observer.observe(header)
+      if (footer) observer.observe(footer)
+    }
+
+    return () => {
+      window.removeEventListener('resize', sync)
+      observer?.disconnect()
+    }
+  }, [])
 
   return (
     <div className="og-session-dialog">
@@ -267,12 +307,13 @@ export function StartAgentSessionBody({
             </div>
           )}
           <textarea
+            ref={promptRef}
             id={promptId}
             className="og-session-composer__input"
             aria-label="Prompt"
             data-testid="session-prompt"
             autoFocus
-            rows={3}
+            rows={4}
             placeholder="Describe what the agent should do (optional — paste or drop files/images)"
             value={prompt}
             onChange={(event) => updatePrompt(event.target.value)}
