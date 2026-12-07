@@ -143,16 +143,37 @@ describe('needsAttention and isSettled', () => {
     }
   })
 
-  it('identifies live running agent sessions vs exited, ended, or plain shells', () => {
+  it('identifies active running agent sessions vs exited, done, failed, ended, or plain shells', () => {
     expect(isRunningAgentSession({ exitCode: null })).toBe(false)
     expect(isRunningAgentSession({ exitCode: 0, agent: {} })).toBe(false)
     expect(isRunningAgentSession({ exitCode: 1, agent: { status: { activity: 'working' } } })).toBe(false)
-    expect(isRunningAgentSession({ exitCode: null, agent: { status: { activity: 'ended' } } })).toBe(false)
+    for (const activity of ['done', 'failed', 'ended'] as const) {
+      expect(isRunningAgentSession({ exitCode: null, agent: { status: { activity } } }), activity).toBe(false)
+    }
 
     expect(isRunningAgentSession({ exitCode: null, agent: {} })).toBe(true)
-    for (const activity of ['ready', 'working', 'waiting', 'done', 'failed'] as const) {
+    for (const activity of ['ready', 'working', 'waiting'] as const) {
       expect(isRunningAgentSession({ exitCode: null, agent: { status: { activity } } }), activity).toBe(true)
     }
+
+    const cleanMerged = {
+      trackedChanged: 0,
+      untrackedChanged: 0,
+      unpushed: 0,
+      mergedIntoDefault: true,
+      missing: false,
+      branch: 'feat/demo',
+      defaultBranch: 'main',
+    }
+    const doneRunning = isRunningAgentSession({ exitCode: null, agent: { status: { activity: 'done' } } })
+    expect(doneRunning).toBe(false)
+    expect(worktreeGroup(cleanMerged, { hasRunningAgent: doneRunning })).toBe('settled')
+    expect(isSettled(cleanMerged, { hasRunningAgent: doneRunning })).toBe(true)
+    expect(worktreeSettledIndicator(cleanMerged, { hasRunningAgent: doneRunning })).toEqual({
+      kind: 'merged',
+      label: 'Merged into main',
+      tip: 'Merged into main with no pending changes',
+    })
   })
 })
 

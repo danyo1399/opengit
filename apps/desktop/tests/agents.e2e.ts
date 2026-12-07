@@ -2370,6 +2370,117 @@ describe('severity-aware badges and needs attention filter', () => {
       .toEqual([realOther, realMain, wtRunning])
   })
 
+  test('moves a clean merged worktree from Running to Settled once its open agent session is Done', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+      await fs.mkdir(f.path('home'), { recursive: true })
+      await fs.mkdir(f.path('bin'), { recursive: true })
+    })
+
+    const workingFile = fixture.path('go-working')
+    const doneFile = fixture.path('go-done')
+    const workingAgainFile = fixture.path('go-working-again')
+    const standInClaude = `#!/usr/bin/env node
+const fs = require('node:fs')
+const { spawnSync } = require('node:child_process')
+const args = process.argv.slice(2)
+const settingsIndex = args.indexOf('--settings')
+const settings = settingsIndex >= 0 ? JSON.parse(fs.readFileSync(args[settingsIndex + 1], 'utf8')) : { hooks: {} }
+const tell = (event, fields) => {
+  for (const entry of settings.hooks?.[event] ?? []) for (const hook of entry.hooks ?? []) {
+    spawnSync(hook.command, hook.args ?? [], {
+      input: JSON.stringify({ hook_event_name: event, session_id: 'claude-done-settled-1', cwd: process.cwd(), ...fields }),
+      encoding: 'utf8',
+    })
+  }
+}
+tell('SessionStart', { source: 'startup' })
+let step = 0
+setInterval(() => {
+  if (step === 0 && fs.existsSync(${JSON.stringify(workingFile)})) {
+    step = 1
+    tell('UserPromptSubmit', { prompt: 'Check settled grouping' })
+  } else if (step === 1 && fs.existsSync(${JSON.stringify(doneFile)})) {
+    step = 2
+    tell('Stop', { last_assistant_message: 'All done.' })
+  } else if (step === 2 && fs.existsSync(${JSON.stringify(workingAgainFile)})) {
+    step = 3
+    tell('UserPromptSubmit', { prompt: 'Follow-up task' })
+  }
+}, 50)
+`
+    await fs.writeFile(path.join(fixture.path('bin'), 'claude'), standInClaude)
+    await fs.chmod(path.join(fixture.path('bin'), 'claude'), 0o755)
+
+    const wtAttention = fixture.path('repo.worktrees/wt-attention')
+    const wtDone = fixture.path('repo.worktrees/wt-done')
+    fixture.git(['worktree', 'add', '-b', 'feat-attention', wtAttention])
+    fixture.git(['worktree', 'add', '-b', 'feat-done', wtDone])
+    await fs.writeFile(path.join(wtAttention, 'wip.txt'), 'wip\n')
+
+    const realMain = await fs.realpath(fixture.dir)
+    const realAttention = await fs.realpath(wtAttention)
+    const realDone = await fs.realpath(wtDone)
+
+    app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin'), home: fixture.path('home') })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('graph-row').first().waitFor()
+    await showAgents(page)
+
+    const doneCard = cardOf(page, realDone)
+    await doneCard.waitFor()
+    await doneCard.getByRole('button', { name: 'Worktree actions' }).click()
+    await page.getByRole('menuitem', { name: 'Start Agent Session' }).hover()
+    await page.getByRole('menuitem', { name: 'Claude Code' }).click()
+
+    const sessionRow = doneCard.getByTestId('agent-session')
+    const activity = (): Promise<string | null> => sessionRow.getAttribute('data-activity')
+    const sessionText = (): Promise<string> => sessionRow.getByTestId('agent-session-state').innerText()
+
+    // 1. Freshly started (`ready`) stays in Running.
+    await expect.poll(activity, { timeout: 20_000 }).toBe('ready')
+    await expect.poll(() => page.getByTestId('agents-attention-group').innerText()).toBe('Needs attention (1)')
+    await expect.poll(() => page.getByTestId('agents-running-group').innerText()).toBe('Running (1)')
+    await expect.poll(() => page.getByTestId('agents-settled-group').innerText()).toBe('Settled (1)')
+    expect(await doneCard.getAttribute('data-settled')).toBeNull()
+    expect(await doneCard.getByTestId('worktree-settled-merged').count()).toBe(0)
+
+    // 2. Actively working stays in Running.
+    await fs.writeFile(workingFile, '')
+    await expect.poll(activity, { timeout: 15_000 }).toBe('working')
+    await expect.poll(() => page.getByTestId('agents-running-group').innerText()).toBe('Running (1)')
+    expect(await doneCard.getAttribute('data-settled')).toBeNull()
+
+    // 3. Finishing its turn (`Done`) while keeping its shell open moves the clean merged worktree to Settled.
+    await fs.writeFile(doneFile, '')
+    await expect.poll(sessionText, { timeout: 15_000 }).toBe('Done')
+    expect(await activity()).toBe('done')
+    await expect.poll(() => page.getByTestId('agents-running-group').count()).toBe(0)
+    await expect.poll(() => page.getByTestId('agents-settled-group').innerText()).toBe('Settled (2)')
+    expect(await doneCard.getAttribute('data-settled')).toBe('true')
+    expect(await doneCard.getByTestId('worktree-settled-merged').innerText()).toBe('Merged into main')
+    await expect
+      .poll(async () => page.getByTestId('agent-card').evaluateAll((els) => els.map((el) => el.getAttribute('data-checkout'))))
+      .toEqual([realAttention, realMain, realDone])
+
+    // Removing a settled worktree with a Done session does not warn that an agent is currently running.
+    await doneCard.getByRole('button', { name: 'Worktree actions' }).click()
+    await page.getByRole('menuitem', { name: 'Remove this worktree' }).click()
+    const removeDialog = page.getByRole('dialog')
+    await removeDialog.waitFor()
+    expect(await removeDialog.innerText()).not.toContain('currently running')
+    await removeDialog.getByRole('button', { name: 'Cancel' }).click()
+
+    // 4. Starting another prompt moves the worktree back to Running.
+    await fs.writeFile(workingAgainFile, '')
+    await expect.poll(activity, { timeout: 15_000 }).toBe('working')
+    await expect.poll(() => page.getByTestId('agents-running-group').innerText()).toBe('Running (1)')
+    await expect.poll(() => page.getByTestId('agents-settled-group').innerText()).toBe('Settled (1)')
+    expect(await doneCard.getAttribute('data-settled')).toBeNull()
+  })
+
   test('highlights opened settled workspaces with the accent border and autoscrolls to the opened card without fighting manual scroll', async () => {
     const fixture = await createFixture(async (f) => {
       await f.write('README.md', '# demo\n')

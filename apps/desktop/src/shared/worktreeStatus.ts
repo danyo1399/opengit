@@ -223,11 +223,17 @@ export interface AgentSessionStatusLike {
 }
 
 /**
- * True when an agent terminal session is still live: its shell has not exited
- * and the agent itself has not reported `SessionEnd` (`ended`).
+ * True when an agent terminal session is still active and should keep its
+ * worktree out of `Settled`: its shell has not exited and the agent has not
+ * finished (`done`), failed (`failed`), or ended (`ended`).
+ *
+ * Hookless/starting (`undefined`), freshly started/resumed (`ready`),
+ * `working`, and `waiting` sessions remain running.
  */
 export function isRunningAgentSession(tab: AgentSessionStatusLike): boolean {
-  return Boolean(tab.agent) && tab.exitCode === null && tab.agent?.status?.activity !== 'ended'
+  if (!tab.agent || tab.exitCode !== null) return false
+  const activity = tab.agent.status?.activity
+  return activity !== 'done' && activity !== 'failed' && activity !== 'ended'
 }
 
 /** Clean, merged, nothing unpushed, and no running AI agent (ignored regenerable artifacts do not prevent settling). */
