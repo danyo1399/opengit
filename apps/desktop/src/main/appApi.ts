@@ -32,7 +32,7 @@ const FAVORITE_FILE = 'favorites.json'
 const OPEN_TABS_FILE = 'open-tabs.json'
 const SAVED_AGENT_SESSIONS_FILE = 'saved-agent-sessions.json'
 /** Largest image sent to the interface as a data URL to show next to text. */
-const MAX_PREVIEW_IMAGE_BYTES = 16 * 1024 * 1024
+const MAX_PREVIEW_IMAGE_BYTES = 32 * 1024 * 1024
 
 export interface AppApiContext {
   repos: RepoManager
@@ -100,7 +100,7 @@ export function createAppApi(context: AppApiContext): AppApi {
         const binary = content.slice(0, 8000).includes('\0')
         return {
           path: file,
-          content,
+          content: binary ? '' : content,
           binary,
           size: bytes.length,
           truncated: bytes.length > maxBytes,
@@ -115,6 +115,8 @@ export function createAppApi(context: AppApiContext): AppApi {
 
     async readImage(file: string): Promise<string | null> {
       try {
+        const info = await fs.stat(file)
+        if (!info.isFile() || info.size > MAX_PREVIEW_IMAGE_BYTES) return null
         const bytes = await fs.readFile(file)
         if (bytes.length > MAX_PREVIEW_IMAGE_BYTES) return null
         const mime = imageMimeType(new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength))

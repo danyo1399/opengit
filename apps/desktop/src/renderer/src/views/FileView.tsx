@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { FileContent, TextEncoding } from '@opengit/core'
-import { MessageSquarePlus, Redo2, RefreshCw, Replace, Save, Search, Sparkles, Undo2, X } from 'lucide-react'
+import { ExternalLink, ImageOff, MessageSquarePlus, Redo2, RefreshCw, Replace, Save, Search, Sparkles, Undo2, X } from 'lucide-react'
 import { api, errorMessage } from '@renderer/api/client'
 import { languageForPath } from '@renderer/components/diff/highlight'
 import { beginEditing, saveFile } from '@renderer/state/actions'
@@ -10,7 +10,7 @@ import { useUi, toast } from '@renderer/state/uiStore'
 import { useRepo, useRepoStore } from '@renderer/state/repoStore'
 import { joinPath } from '@renderer/util/paths'
 import { fileTextOf, isDraftDirty, normalizeEditorText } from '@renderer/util/fileText'
-import { countLabel, shortSha } from '@renderer/util/format'
+import { countLabel, fileSize, shortSha } from '@renderer/util/format'
 import { Button, IconButton } from '@renderer/ui/Button'
 import { EmptyState, SegmentedControl, shortcutLabel } from '@renderer/ui/Misc'
 import { prompt } from '@renderer/ui/prompt'
@@ -29,6 +29,8 @@ import {
   replaceMatch,
 } from '@renderer/components/code/editorSearch'
 import { isMarkdownPath, MarkdownView } from '@renderer/components/code/MarkdownView'
+import { ImageView } from '@renderer/components/code/ImageView'
+import { dataUrlMeta, isRasterImagePath, isSvgPath, MAX_IMAGE_VIEW_BYTES, svgToDataUrl } from '@renderer/components/code/imageUtils'
 
 /** Files larger than this are shown, but edited in an editor of the user's own. */
 const EDIT_MAX_LINES = 20_000
@@ -56,15 +58,21 @@ export function FileView({ path, rev, line, editing }: { path: string; rev?: str
   const repoPath = useRepo((state) => state.path)
   const draft = useRepo((state) => (rev ? undefined : state.drafts[path]))
   const worktreeChangeSeq = useRepo((state) => state.worktreeChangeSeq)
+  const isRasterImage = isRasterImagePath(path)
+  const isSvg = isSvgPath(path)
+  const isMarkdown = isMarkdownPath(path)
   const [content, setContent] = useState<FileContent | null>(null)
+  const [imageUrl, setImageUrl] = useState<string | null>(null)
   // The file as of now, for the keyboard's save: its handler was made while the file might still be loading.
   const contentNow = useRef(content)
   contentNow.current = content
+  const imageUrlNow = useRef(imageUrl)
+  imageUrlNow.current = imageUrl
   const [missing, setMissing] = useState(false)
   const [error, setError] = useState('')
   const [externalChange, setExternalChange] = useState<ExternalChange | null>(null)
-  // A Markdown file opens rendered; its text is a switch away, and editing starts from the text.
-  const [mode, setMode] = useState<'view' | 'edit' | 'preview'>(editing ? 'edit' : isMarkdownPath(path) ? 'preview' : 'view')
+  // A Markdown or SVG file opens rendered; its text is a switch away, and editing starts from the text.
+  const [mode, setMode] = useState<'view' | 'edit' | 'preview'>(editing && !isRasterImage ? 'edit' : isMarkdown || isSvg ? 'preview' : 'view')
   // The encoding shown and saved, once the file's own is not the one wanted.
   const [chosenEncoding, setChosenEncoding] = useState<TextEncoding | null>(null)
   const encoding: TextEncoding = chosenEncoding ?? content?.encoding ?? 'utf-8'
@@ -100,26 +108,37 @@ export function FileView({ path, rev, line, editing }: { path: string; rev?: str
   useEffect(() => {
     let cancelled = false
     setContent(null)
+    setImageUrl(null)
     setMissing(false)
     setError('')
     setExternalChange(null)
     setChosenEncoding(null)
     loadedSeqRef.current = store.getState().worktreeChangeSeq
-    const load = rev ? api.git.fileContent(repoPath, rev, path) : api.app.readTextFile(joinPath(repoPath, path))
-    void load.then(
-      (result) => {
+
+    const load = async () => {
+      if (isRasterImage) {
+        const dataUrl = rev
+          ? await api.git.imageDataUrl(repoPath, `${rev}:${path}`)
+          : await api.app.readImage(joinPath(repoPath, path))
         if (cancelled) return
-        if (result) setContent(result)
-        else setMissing(true)
-      },
-      (cause: unknown) => {
-        if (!cancelled) setError(errorMessage(cause))
-      },
-    )
+        if (dataUrl) {
+          setImageUrl(dataUrl)
+          return
+        }
+      }
+      const result = rev ? await api.git.fileContent(repoPath, rev, path) : await api.app.readTextFile(joinPath(repoPath, path))
+      if (cancelled) return
+      if (result) setContent(result)
+      else setMissing(true)
+    }
+
+    void load().catch((cause: unknown) => {
+      if (!cancelled) setError(errorMessage(cause))
+    })
     return () => {
       cancelled = true
     }
-  }, [repoPath, path, rev, store])
+  }, [repoPath, path, rev, isRasterImage, store])
 
   // Live file sync: when the worktree refreshes (from fs watcher, AI chat tool edits,
   // explorer actions, or branch checkout), update clean open files automatically and
@@ -130,61 +149,86 @@ export function FileView({ path, rev, line, editing }: { path: string; rev?: str
     loadedSeqRef.current = worktreeChangeSeq
     let cancelled = false
 
-    void api.app.readTextFile(joinPath(repoPath, path), chosenEncoding ? { encoding: chosenEncoding } : undefined).then(
-      (reread) => {
+    const sync = async () => {
+      if (isRasterImage && !store.getState().drafts[path]) {
+        const rereadImage = await api.app.readImage(joinPath(repoPath, path))
         if (cancelled) return
-        const currentDraft = store.getState().drafts[path]
-        const dirty = isDraftDirty(currentDraft)
-
-        if (!reread) {
-          if (!dirty) {
+        if (rereadImage) {
+          if (rereadImage !== imageUrlNow.current || missing) {
+            setImageUrl(rereadImage)
             setContent(null)
-            setMissing(true)
+            setMissing(false)
             setExternalChange(null)
-            if (currentDraft) store.getState().editFile(path, null)
-          } else {
-            setExternalChange({ kind: 'deleted' })
           }
           return
         }
+      }
 
-        if (sameFileContent(reread, contentNow.current) && !missing) {
-          setExternalChange(null)
-          return
-        }
+      const reread = await api.app.readTextFile(joinPath(repoPath, path), chosenEncoding ? { encoding: chosenEncoding } : undefined)
+      if (cancelled) return
+      const currentDraft = store.getState().drafts[path]
+      const dirty = isDraftDirty(currentDraft)
 
+      if (!reread) {
         if (!dirty) {
-          setContent(reread)
-          setMissing(false)
+          setImageUrl(null)
+          setContent(null)
+          setMissing(true)
           setExternalChange(null)
-          if (currentDraft) {
-            store.getState().editFile(path, {
-              text: normalizeEditorText(reread.content),
-              base: reread.content,
-              encoding: chosenEncoding ?? reread.encoding ?? 'utf-8',
-              readAs: reread.encoding ?? 'utf-8',
-            })
-          }
-          return
+          if (currentDraft) store.getState().editFile(path, null)
+        } else {
+          setExternalChange({ kind: 'deleted' })
         }
+        return
+      }
 
-        if (currentDraft && reread.content === fileTextOf(currentDraft)) {
-          setContent(reread)
-          setMissing(false)
-          setExternalChange(null)
-          store.getState().editFile(path, null)
-          return
+      if (!imageUrlNow.current && sameFileContent(reread, contentNow.current) && !missing) {
+        setExternalChange(null)
+        return
+      }
+
+      if (!dirty) {
+        setImageUrl(null)
+        setContent(reread)
+        setMissing(false)
+        setExternalChange(null)
+        if (currentDraft) {
+          store.getState().editFile(path, {
+            text: normalizeEditorText(reread.content),
+            base: reread.content,
+            encoding: chosenEncoding ?? reread.encoding ?? 'utf-8',
+            readAs: reread.encoding ?? 'utf-8',
+          })
         }
+        return
+      }
 
-        setExternalChange({ kind: 'modified', content: reread })
-      },
-      () => undefined,
-    )
+      if (currentDraft && reread.content === fileTextOf(currentDraft)) {
+        setImageUrl(null)
+        setContent(reread)
+        setMissing(false)
+        setExternalChange(null)
+        store.getState().editFile(path, null)
+        return
+      }
+
+      setExternalChange({ kind: 'modified', content: reread })
+    }
+
+    void sync().catch(() => undefined)
 
     return () => {
       cancelled = true
     }
-  }, [worktreeChangeSeq, repoPath, path, rev, chosenEncoding, missing, store])
+  }, [worktreeChangeSeq, repoPath, path, rev, isRasterImage, chosenEncoding, missing, store])
+
+  const imageMeta = useMemo(() => (imageUrl ? dataUrlMeta(imageUrl) : null), [imageUrl])
+  const svgSource = isSvg && content && !content.binary && !content.truncated ? (draft?.text ?? normalizeEditorText(content.content)) : null
+  const svgUrl = useMemo(() => (svgSource !== null ? svgToDataUrl(svgSource) : null), [svgSource])
+  const svgByteSize = useMemo(
+    () => (svgSource !== null ? (draft ? new TextEncoder().encode(draft.text).byteLength : content?.size) : undefined),
+    [svgSource, draft, content?.size],
+  )
 
   const lines = useMemo(() => splitLines(content?.content ?? ''), [content])
   const language = languageForPath(path)
@@ -509,6 +553,8 @@ export function FileView({ path, rev, line, editing }: { path: string; rev?: str
     body = <EmptyState title="The file could not be read">{error}</EmptyState>
   } else if (missing) {
     body = <EmptyState title="File not found">"{path}" does not exist {rev ? `in ${shortSha(rev)}` : 'in the working tree'}.</EmptyState>
+  } else if (imageUrl) {
+    body = <ImageView src={imageUrl} path={path} mimeType={imageMeta?.mimeType} byteSize={imageMeta?.byteSize} />
   } else if (!content) {
     body = <EmptyState title="Loading…" />
   } else if (editingNow && editProblem) {
@@ -537,7 +583,24 @@ export function FileView({ path, rev, line, editing }: { path: string; rev?: str
       />
     )
   } else if (content.binary) {
-    body = <EmptyState title="Binary file">This file is not shown as text.</EmptyState>
+    body =
+      isRasterImage && content.size > MAX_IMAGE_VIEW_BYTES ? (
+        <EmptyState
+          icon={ImageOff}
+          title="Image is too large to display"
+          actions={
+            !rev ? (
+              <Button size="sm" icon={ExternalLink} onClick={() => void api.app.openPath(joinPath(repoPath, path))}>
+                Open in default app
+              </Button>
+            ) : undefined
+          }
+        >
+          {`${fileSize(content.size)} exceeds the ${fileSize(MAX_IMAGE_VIEW_BYTES)} preview limit.`}
+        </EmptyState>
+      ) : (
+        <EmptyState title="Binary file">This file is not shown as text.</EmptyState>
+      )
   } else {
     body = (
       <>
@@ -550,13 +613,23 @@ export function FileView({ path, rev, line, editing }: { path: string; rev?: str
           </div>
         )}
         {mode === 'preview' ? (
-          <MarkdownView
-            // Edits not saved yet are shown as they stand, so the rendering can be read before saving.
-            source={draft?.text ?? normalizeEditorText(content.content)}
-            path={path}
-            repoPath={repoPath}
-            onOpenFile={(file) => store.getState().openView({ kind: 'file', path: file, rev })}
-          />
+          isSvg ? (
+            svgUrl ? (
+              <ImageView src={svgUrl} path={path} mimeType="image/svg+xml" byteSize={svgByteSize} />
+            ) : (
+              <EmptyState icon={ImageOff} title="This SVG is too large to preview">
+                Switch to Source to inspect the beginning of the file.
+              </EmptyState>
+            )
+          ) : (
+            <MarkdownView
+              // Edits not saved yet are shown as they stand, so the rendering can be read before saving.
+              source={draft?.text ?? normalizeEditorText(content.content)}
+              path={path}
+              repoPath={repoPath}
+              onOpenFile={(file) => store.getState().openView({ kind: 'file', path: file, rev })}
+            />
+          )
         ) : (
           <CodeView
             lines={lines}
@@ -640,7 +713,7 @@ export function FileView({ path, rev, line, editing }: { path: string; rev?: str
                 )}
               </>
             )}
-            {!rev && content !== null && (
+            {!rev && (content !== null || imageUrl !== null) && (
               <>
                 <IconButton
                   icon={MessageSquarePlus}
@@ -662,9 +735,9 @@ export function FileView({ path, rev, line, editing }: { path: string; rev?: str
                 )}
               </>
             )}
-            {isMarkdownPath(path) && !editingNow && content !== null && !content.binary && (
+            {(isMarkdown || isSvg) && !editingNow && content !== null && !content.binary && (
               <SegmentedControl
-                label="Markdown view"
+                label={isSvg ? 'SVG view' : 'Markdown view'}
                 className="og-fileview__markdown"
                 value={mode === 'preview' ? 'preview' : 'source'}
                 onChange={(value) => setMode(value === 'preview' ? 'preview' : 'view')}
@@ -692,7 +765,7 @@ export function FileView({ path, rev, line, editing }: { path: string; rev?: str
             <DiffToolbar
               path={path}
               rev={rev}
-              editing={editingNow || (content !== null && !canEdit)}
+              editing={editingNow || imageUrl !== null || (content !== null && !canEdit) || (isRasterImage && content === null)}
               diffControls={false}
               onEdit={canEdit ? () => setMode('edit') : undefined}
               onOpen={(view) => store.getState().openView(view)}

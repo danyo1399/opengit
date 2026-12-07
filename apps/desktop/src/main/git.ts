@@ -19,7 +19,9 @@ export function imageMimeType(bytes: Uint8Array): string | null {
   if (bytes.length >= 2 && ascii(0, 2) === 'BM') return 'image/bmp'
   if (bytes.length >= 6 && ascii(0, 4) === '\0\0\u0001\0') return 'image/x-icon'
   if (bytes.length >= 12 && ascii(4, 8) === 'ftypavif') return 'image/avif'
-  const head = ascii(0, Math.min(bytes.length, 512)).trimStart()
+  const head = ascii(0, Math.min(bytes.length, 512))
+    .replace(/^\u00ef\u00bb\u00bf/, '')
+    .trimStart()
   if (head.startsWith('<svg') || (head.startsWith('<?xml') && head.includes('<svg'))) return 'image/svg+xml'
   return null
 }
@@ -298,7 +300,7 @@ export function createGitApi(context: GitApiContext): GitApi {
     fileContent: async (p, rev, path, options) => core.getFileContent(await repo(p), rev, path, options),
     imageDataUrl: async (p, blob) => {
       const content = await core.readBlob(await repo(p), blob, { maxBytes: MAX_IMAGE_BYTES })
-      if (!content) return null
+      if (!content || content.truncated) return null
       const mime = imageMimeType(content.bytes)
       return mime ? `data:${mime};base64,${Buffer.from(content.bytes).toString('base64')}` : null
     },

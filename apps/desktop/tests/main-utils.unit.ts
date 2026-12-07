@@ -328,6 +328,9 @@ describe('imageMimeType', () => {
   it('recognises SVG documents', () => {
     expect(imageMimeType(bytes('<svg xmlns="http://www.w3.org/2000/svg">'))).toBe('image/svg+xml')
     expect(imageMimeType(bytes('<?xml version="1.0"?>\n<svg>'))).toBe('image/svg+xml')
+    expect(imageMimeType(new Uint8Array([0xef, 0xbb, 0xbf, ...bytes('<svg xmlns="http://www.w3.org/2000/svg">')]))).toBe(
+      'image/svg+xml',
+    )
   })
 
   it('returns null for text and unknown data', () => {

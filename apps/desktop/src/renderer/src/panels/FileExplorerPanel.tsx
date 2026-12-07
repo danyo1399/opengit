@@ -26,6 +26,7 @@ import {
   ClipboardPaste,
   Copy,
   Ellipsis,
+  FileImage,
   FilePlus,
   FileText,
   Folder,
@@ -73,6 +74,7 @@ import { baseName, countLabel, dirName } from '@renderer/util/format'
 import { joinPath } from '@renderer/util/paths'
 import { platform } from '@renderer/util/platform'
 import { shortcutLabel } from '@renderer/ui/Misc'
+import { isImagePath, isRasterImagePath } from '@renderer/components/code/imageUtils'
 import './FileExplorerPanel.css'
 
 const VIEW_KEY = 'og.explorer.view'
@@ -443,7 +445,7 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
         }}
         onDoubleClick={() => {
           setSelected({ path: filePath, kind: 'file' })
-          store.getState().openView({ kind: 'file', path: filePath, editing: true })
+          store.getState().openView(isRasterImagePath(filePath) ? { kind: 'file', path: filePath } : { kind: 'file', path: filePath, editing: true })
         }}
         onKeyDown={(event) => {
           if (event.key === 'Enter') {
@@ -458,6 +460,8 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
       >
         {change ? (
           <StatusIcon code={statusCodeOf(change)} />
+        ) : isImagePath(filePath) ? (
+          <FileImage className="og-status-icon og-status-icon--none" aria-hidden />
         ) : (
           <FileText className="og-status-icon og-status-icon--none" aria-hidden />
         )}
@@ -469,15 +473,17 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
           {folder && <span className="og-file__dir">{folder}</span>}
         </span>
         <span className="og-row-actions og-row-action">
-          <IconButton
-            icon={SquarePen}
-            label="Edit file"
-            size="sm"
-            onClick={stop(() => {
-              setSelected({ path: filePath, kind: 'file' })
-              store.getState().openView({ kind: 'file', path: filePath, editing: true })
-            })}
-          />
+          {!isRasterImagePath(filePath) && (
+            <IconButton
+              icon={SquarePen}
+              label="Edit file"
+              size="sm"
+              onClick={stop(() => {
+                setSelected({ path: filePath, kind: 'file' })
+                store.getState().openView({ kind: 'file', path: filePath, editing: true })
+              })}
+            />
+          )}
           <IconButton
             icon={MessageSquarePlus}
             label="Add to chat"

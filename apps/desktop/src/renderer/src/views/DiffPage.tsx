@@ -16,6 +16,7 @@ import { EmptyState, SegmentedControl } from '@renderer/ui/Misc'
 import { ViewFrame } from './RepoView'
 import { baseName, dirName, shortSha } from '@renderer/util/format'
 import { cx } from '@renderer/util/cx'
+import { joinPath } from '@renderer/util/paths'
 
 /** Name shown above a diff. */
 export function describeTarget(target: DiffTarget): string {
@@ -359,7 +360,17 @@ export function DiffPage({ target, path, oldPath, title }: { target: DiffTarget;
         wholeFileContext={wholeFile ? contextLines : undefined}
         wrap={diffWordWrap}
         hunkActions={hunkActions}
-        loadImage={(blob) => api.git.imageDataUrl(repoPath, blob)}
+        loadImage={async (blob) => {
+          const fromGit = await api.git.imageDataUrl(repoPath, blob)
+          if (fromGit) return fromGit
+          if (
+            (target.kind === 'unstaged' || target.kind === 'worktree' || target.kind === 'againstWorktree') &&
+            blob === file.newSha
+          ) {
+            return api.app.readImage(joinPath(repoPath, file.path))
+          }
+          return null
+        }}
         onChangeCount={setChangeCount}
         onAddToChat={(selection) => addDiffSelectionToChat(store, { file, target, selection })}
       />
