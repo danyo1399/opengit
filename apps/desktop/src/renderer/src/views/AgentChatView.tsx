@@ -512,7 +512,7 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
   useAppEvent('chat:event', ({ cwd, sessionId, event }) => {
     if (!samePath(cwd, repoPath) || sessionId !== activeSessionIdRef.current) return
     setTranscript((before) => (before ? applyAgentChatEvent(before, event) : before))
-    if (event.type === 'settled') {
+    if (event.type === 'settled' && !event.aborted) {
       void api.chat.setUnread(repoPath, sessionId, false).catch(() => undefined)
     }
   })

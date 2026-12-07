@@ -100,9 +100,33 @@ export interface CreateAgentChatOptions {
   emitEvent?: <K extends 'chat:event' | 'chat:sessions'>(event: K, payload: AppEvents[K]) => void
 }
 
+const ABORT_TIMEOUT_MS = 5_000
+
 function normalizeCwd(cwd: string): string {
   const cleaned = cwd.replace(/\\/g, '/').replace(/\/+$/, '')
   return cleaned || '/'
+}
+
+function isSameOrSubpath(candidate: string, root: string): boolean {
+  const normCandidate = normalizeCwd(candidate)
+  const normRoot = normalizeCwd(root)
+  if (normCandidate === normRoot) return true
+  if (normRoot === '/') return normCandidate.startsWith('/')
+  return normCandidate.startsWith(`${normRoot}/`)
+}
+
+async function abortHandle(handle: AgentChatSessionHandle): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    await Promise.race([
+      handle.abort().catch(() => undefined),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, ABORT_TIMEOUT_MS)
+      }),
+    ])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
 }
 
 function countUserMessages(transcript: AgentTranscript): number {
@@ -176,6 +200,7 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
 
   const records = new Map<string, StoredSessionMeta>()
   const liveSessions = new Map<string, Promise<LiveSession>>()
+  const liveSessionCwds = new Map<string, string>()
   const resolvedLive = new Map<string, LiveSession>()
   const activeByCwd = new Map<string, string>()
   const approvals = new Map<string, PendingApproval>()
@@ -620,9 +645,11 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
       log.error('session failed to hydrate', { sessionId: meta.id, cwd: meta.cwd, error })
       recordActivityError({ scope: meta.cwd ? 'repository' : 'application', repoPath: meta.cwd || null, label: 'Agent chat', detail: 'Hydrate session', error })
       liveSessions.delete(meta.id)
+      liveSessionCwds.delete(meta.id)
       resolvedLive.delete(meta.id)
     })
     liveSessions.set(meta.id, pending)
+    liveSessionCwds.set(meta.id, meta.cwd)
     return pending
   }
 
@@ -646,9 +673,11 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
       log.error('session failed to start', { cwd, sessionId: id, error })
       recordActivityError({ scope: cwd ? 'repository' : 'application', repoPath: cwd || null, label: 'Agent chat', detail: 'Start session', error })
       liveSessions.delete(id)
+      liveSessionCwds.delete(id)
       resolvedLive.delete(id)
     })
     liveSessions.set(id, pending)
+    liveSessionCwds.set(id, cwd)
     activeByCwd.set(normalizeCwd(cwd), id)
     return pending
   }
@@ -708,7 +737,74 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
     denyPending(session.id)
     session.unsubscribe()
     session.handle.dispose()
+    liveSessionCwds.delete(session.id)
     resolvedLive.delete(session.id)
+  }
+
+  /** Abort any in-flight turn/tool approval and dispose `session` cleanly. */
+  async function stopLiveSession(session: LiveSession, emitSettled: boolean): Promise<void> {
+    if (session.disposed) return
+    session.runToken++
+    const wasBusy =
+      session.transcript.busy ||
+      session.handle.isStreaming ||
+      session.queue.length > 0 ||
+      session.pendingSteers.length > 0
+    session.queue.length = 0
+    session.pendingSteers.length = 0
+    // Deny pending tool approvals before aborting so a waiting tool_call hook cannot deadlock handle.abort().
+    denyPending(session.id)
+    if (session.handle.isStreaming) {
+      await abortHandle(session.handle)
+    }
+    if (!session.disposed && emitSettled && wasBusy && session.transcript.busy) {
+      emit(session, { type: 'settled', aborted: true })
+    }
+    disposeSession(session)
+    liveSessions.delete(session.id)
+    liveSessionCwds.delete(session.id)
+    if (activeByCwd.get(session.normCwd) === session.id) activeByCwd.delete(session.normCwd)
+  }
+
+  function collectMatchingSessionIds(cwd: string): { ids: Set<string>; affectedCwds: Map<string, string> } {
+    const ids = new Set<string>()
+    const affectedCwds = new Map<string, string>([[normalizeCwd(cwd), cwd]])
+    for (const live of resolvedLive.values()) {
+      if (!isSameOrSubpath(live.cwd, cwd)) continue
+      ids.add(live.id)
+      affectedCwds.set(live.normCwd, live.cwd)
+    }
+    for (const [id, sessionCwd] of liveSessionCwds.entries()) {
+      if (!isSameOrSubpath(sessionCwd, cwd)) continue
+      ids.add(id)
+      affectedCwds.set(normalizeCwd(sessionCwd), sessionCwd)
+    }
+    return { ids, affectedCwds }
+  }
+
+  async function stopMatchingLiveSessions(cwd: string): Promise<Map<string, string>> {
+    const { ids, affectedCwds } = collectMatchingSessionIds(cwd)
+    const pendingStops: Promise<void>[] = []
+    for (const id of ids) {
+      const livePromise = liveSessions.get(id)
+      const resolved = resolvedLive.get(id)
+      liveSessions.delete(id)
+      liveSessionCwds.delete(id)
+      if (livePromise) {
+        pendingStops.push(
+          livePromise
+            .then((live) => stopLiveSession(live, true))
+            .catch(() => undefined),
+        )
+      } else if (resolved) {
+        pendingStops.push(stopLiveSession(resolved, true))
+      }
+    }
+    for (const [normCwd, activeId] of [...activeByCwd.entries()]) {
+      if (isSameOrSubpath(normCwd, cwd) || ids.has(activeId)) activeByCwd.delete(normCwd)
+    }
+    await Promise.all(pendingStops)
+    return affectedCwds
   }
 
   async function defaultChatModel(): Promise<AgentModelInfo | null> {
@@ -865,6 +961,7 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
           const loaded = await old.catch(() => null)
           if (loaded && !loaded.committed) {
             liveSessions.delete(targetId)
+            liveSessionCwds.delete(targetId)
             disposeSession(loaded)
           }
         }
@@ -966,13 +1063,14 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
       await ensureLoaded()
       const norm = normalizeCwd(cwd)
       const livePromise = liveSessions.get(sessionId)
+      const resolved = resolvedLive.get(sessionId)
       liveSessions.delete(sessionId)
+      liveSessionCwds.delete(sessionId)
       if (livePromise) {
         const live = await livePromise.catch(() => null)
-        if (live) {
-          if (live.handle.isStreaming) await live.handle.abort().catch(() => undefined)
-          disposeSession(live)
-        }
+        if (live) await stopLiveSession(live, true)
+      } else if (resolved) {
+        await stopLiveSession(resolved, true)
       }
       const existing = records.get(sessionId)
       records.delete(sessionId)
@@ -991,6 +1089,46 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
         await writeQueue
       }
       broadcastSessions(existing?.cwd || cwd)
+    },
+
+    stopForCwd: async (cwd) => {
+      await ensureLoaded()
+      const affectedCwds = await stopMatchingLiveSessions(cwd)
+      for (const meta of records.values()) {
+        if (isSameOrSubpath(meta.cwd, cwd)) affectedCwds.set(normalizeCwd(meta.cwd), meta.cwd)
+      }
+      for (const targetCwd of affectedCwds.values()) broadcastSessions(targetCwd)
+    },
+
+    deleteForCwd: async (cwd) => {
+      await ensureLoaded()
+      const affectedCwds = await stopMatchingLiveSessions(cwd)
+      const removed: StoredSessionMeta[] = []
+      for (const [id, meta] of [...records.entries()]) {
+        if (!isSameOrSubpath(meta.cwd, cwd)) continue
+        affectedCwds.set(normalizeCwd(meta.cwd), meta.cwd)
+        records.delete(id)
+        dirtyTranscripts.delete(id)
+        removed.push(meta)
+      }
+      if (removed.length > 0) {
+        saveIndex()
+        const paths = storagePaths()
+        if (paths) {
+          enqueueWrite(async () => {
+            await Promise.all(
+              removed.flatMap((meta) => [
+                fs.rm(path.join(paths.transcriptsDir, `${meta.id}.json`), { force: true }).catch(() => undefined),
+                ...(meta.piSessionFile
+                  ? [fs.rm(path.join(paths.piDir, meta.piSessionFile), { force: true }).catch(() => undefined)]
+                  : []),
+              ]),
+            )
+          })
+          await writeQueue
+        }
+      }
+      for (const targetCwd of affectedCwds.values()) broadcastSessions(targetCwd)
     },
 
     answer: async (requestId, answer) => {
@@ -1070,6 +1208,7 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
       for (const session of [...resolvedLive.values()]) disposeSession(session)
       for (const session of liveSessions.values()) void session.then(disposeSession, () => undefined)
       liveSessions.clear()
+      liveSessionCwds.clear()
       resolvedLive.clear()
     },
   }

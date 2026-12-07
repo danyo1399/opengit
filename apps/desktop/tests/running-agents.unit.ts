@@ -1,4 +1,5 @@
-import { describe, expect, test } from 'vitest'
+import { describe, expect, test, vi } from 'vitest'
+import { isSameOrSubpath } from '../src/renderer/src/util/paths'
 import {
   chatRunningDetailFromEvent,
   isTerminalAgentRunning,
@@ -10,6 +11,14 @@ import {
   terminalAgentRunningState,
   type RunningAgentItem,
 } from '../src/shared/runningAgents'
+
+vi.mock('@renderer/api/client', () => ({ api: {}, errorMessage: (error: Error) => error.message }))
+vi.mock('@renderer/state/appStore', () => ({ useApp: { getState: () => ({ repoStores: {}, tabs: [], workspaces: [] }) } }))
+vi.mock('@renderer/state/actions/terminal', () => ({ focusAgentTerminal: vi.fn() }))
+vi.mock('@renderer/state/notificationsStore', () => ({ repoContextLabel: (p: string) => p }))
+vi.mock('@renderer/state/uiStore', () => ({ toast: vi.fn() }))
+
+const { useRunningChats } = await import('../src/renderer/src/state/runningAgentsStore')
 
 function makeItem(overrides: Partial<RunningAgentItem> = {}): RunningAgentItem {
   return {
@@ -113,5 +122,27 @@ describe('runningAgents helpers', () => {
       makeItem({ id: 'work-new', state: 'working', updatedAt: 4000 }),
     ])
     expect(sorted.map((item) => item.id)).toEqual(['work-new', 'work-old', 'run-mid', 'wait-new'])
+  })
+
+  test('isSameOrSubpath matches exact paths, trailing separators, and nested folders without matching sibling prefixes', () => {
+    expect(isSameOrSubpath('/repos/wt-a', '/repos/wt-a')).toBe(true)
+    expect(isSameOrSubpath('/repos/wt-a/', '/repos/wt-a')).toBe(true)
+    expect(isSameOrSubpath('/repos/wt-a/packages/app', '/repos/wt-a')).toBe(true)
+    expect(isSameOrSubpath('/repos/wt-a-2', '/repos/wt-a')).toBe(false)
+    expect(isSameOrSubpath('C:\\repos\\wt-a\\sub', 'C:/repos/wt-a/')).toBe(true)
+    expect(isSameOrSubpath('C:\\repos\\wt-ab', 'C:/repos/wt-a')).toBe(false)
+  })
+
+  test('useRunningChats.clearForCwd removes matching worktree and subpath entries while keeping sibling prefixes', () => {
+    const store = useRunningChats.getState()
+    store.clear()
+    store.observeEvent('/repos/wt-a', 'c1', { type: 'user', text: 'Work in wt-a', at: 100 })
+    store.observeEvent('/repos/wt-a/sub', 'c2', { type: 'user', text: 'Work in subpath', at: 200 })
+    store.observeEvent('/repos/wt-a-2', 'c3', { type: 'user', text: 'Work in sibling', at: 300 })
+
+    expect(Object.keys(useRunningChats.getState().sessions)).toEqual(['c1', 'c2', 'c3'])
+    useRunningChats.getState().clearForCwd('/repos/wt-a/')
+    expect(Object.keys(useRunningChats.getState().sessions)).toEqual(['c3'])
+    useRunningChats.getState().clear()
   })
 })

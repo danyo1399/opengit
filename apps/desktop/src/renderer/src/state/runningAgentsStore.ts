@@ -20,7 +20,7 @@ import { useApp } from '@renderer/state/appStore'
 import { repoContextLabel } from '@renderer/state/notificationsStore'
 import type { RepoState, TerminalTab } from '@renderer/state/repoStore'
 import { toast } from '@renderer/state/uiStore'
-import { samePath } from '@renderer/util/paths'
+import { isSameOrSubpath, samePath } from '@renderer/util/paths'
 
 export interface RunningChatEntry {
   id: string
@@ -37,6 +37,7 @@ export interface RunningChatsState {
   hydrate: (summaries: readonly AgentSessionSummary[]) => void
   observeEvent: (cwd: string, sessionId: string, event: AgentChatEvent) => void
   syncSessions: (cwd: string, summaries: readonly AgentSessionSummary[]) => void
+  clearForCwd: (cwd: string) => void
   clear: () => void
 }
 
@@ -161,6 +162,20 @@ export const useRunningChats = create<RunningChatsState>()((set, get) => ({
       }
     }
 
+    if (changed) set({ sessions: next })
+  },
+
+  clearForCwd: (cwd) => {
+    const current = get().sessions
+    let changed = false
+    const next: Record<string, RunningChatEntry> = {}
+    for (const [id, entry] of Object.entries(current)) {
+      if (isSameOrSubpath(entry.cwd, cwd)) {
+        changed = true
+        continue
+      }
+      next[id] = entry
+    }
     if (changed) set({ sessions: next })
   },
 

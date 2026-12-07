@@ -16,6 +16,7 @@ import {
   needsAttention,
   normalizeIgnoredArtifactPatterns,
   parseIgnoredArtifactPatternsText,
+  runningWorktreeAgentsWarning,
   visibleUntrackedCount,
   worktreeBadges,
   worktreeGroup,
@@ -417,5 +418,29 @@ describe('checkouts summary computation against a real git repository', () => {
     expect(isSettled(mergedSummary)).toBe(true)
 
     repos.close()
+  })
+})
+
+describe('runningWorktreeAgentsWarning', () => {
+  it('formats singular, plural, and combined agent session and chat warnings', () => {
+    expect(runningWorktreeAgentsWarning({ agentSessions: 0, agentChats: 0 })).toBe('')
+    expect(runningWorktreeAgentsWarning({ agentSessions: 1, agentChats: 0 })).toBe(
+      'An AI agent session is currently running in this worktree and will be closed.',
+    )
+    expect(runningWorktreeAgentsWarning({ agentSessions: 2, agentChats: 0 })).toBe(
+      '2 AI agent sessions are currently running in this worktree and will be closed.',
+    )
+    expect(runningWorktreeAgentsWarning({ agentSessions: 0, agentChats: 1 })).toBe(
+      'An AI agent chat is currently running in this worktree and will be stopped and removed.',
+    )
+    expect(runningWorktreeAgentsWarning({ agentSessions: 0, agentChats: 2 })).toBe(
+      '2 AI agent chats are currently running in this worktree and will be stopped and removed.',
+    )
+    expect(runningWorktreeAgentsWarning({ agentSessions: 1, agentChats: 1 })).toBe(
+      '1 AI agent chat and 1 AI agent session are currently running in this worktree and will be stopped and removed.',
+    )
+    expect(runningWorktreeAgentsWarning({ agentSessions: 3, agentChats: 2 })).toBe(
+      '2 AI agent chats and 3 AI agent sessions are currently running in this worktree and will be stopped and removed.',
+    )
   })
 })

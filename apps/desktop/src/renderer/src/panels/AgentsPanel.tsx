@@ -19,6 +19,7 @@ import { useApp } from '@renderer/state/appStore'
 import { useForge, type Proposals } from '@renderer/state/forge'
 import { useRepoPullRequests } from '@renderer/state/graphGitHub'
 import { useRepo, useRepoStore, type TerminalTab } from '@renderer/state/repoStore'
+import { useRunningChats } from '@renderer/state/runningAgentsStore'
 import { openMenuAt, toast, type MenuItem } from '@renderer/state/uiStore'
 import { baseName } from '@renderer/util/format'
 import { isRunningAgentSession, isSettled, needsAttention, visibleUntrackedCount, worktreeBadges, worktreeGroup, worktreeSettledIndicator } from '@shared/worktreeStatus'
@@ -31,7 +32,7 @@ import {
   withoutPinnedWorktree,
   withPinnedWorktree,
 } from '@renderer/state/pinnedWorktrees'
-import { pathKey, samePath } from '@renderer/util/paths'
+import { isSameOrSubpath, pathKey, samePath } from '@renderer/util/paths'
 import {
   loadAgentsGroupCollapsed,
   saveAgentsGroupCollapsed,
@@ -601,6 +602,7 @@ export function AgentsPanel() {
   const userScrolled = useRef(false)
   const expectedScrollTop = useRef(0)
   const sessions = useAgentSessions()
+  const runningChats = useRunningChats((state) => state.sessions)
   const savedAgentSessions = useApp((state) => state.savedAgentSessions)
   const { byBranch: pullRequests } = useRepoPullRequests({ alwaysMerged: true })
   const forge = useForge(repoPath)
@@ -643,7 +645,9 @@ export function AgentsPanel() {
   // This tab's own checkout is addressed by the path the tab opened with, which matches `tab.cwd` when omitted.
   const targetPathOf = (checkout: CheckoutSummary) => (isCurrent(checkout) ? repoPath : checkout.path)
   const sessionsFor = (checkout: CheckoutSummary) => sessions[pathKey(checkout.path)] ?? []
-  const hasRunningAgent = (checkout: CheckoutSummary) => sessionsFor(checkout).some(({ tab }) => isRunningAgentSession(tab))
+  const hasRunningAgent = (checkout: CheckoutSummary) =>
+    sessionsFor(checkout).some(({ tab }) => isRunningAgentSession(tab)) ||
+    Object.values(runningChats).some((chat) => isSameOrSubpath(chat.cwd, checkout.path))
   const pausedFor = (checkout: CheckoutSummary): SavedAgentSession[] => {
     if (checkout.missing) return []
     const live = sessionsFor(checkout)
@@ -700,6 +704,8 @@ export function AgentsPanel() {
     const gone = removed || !left.some((item) => samePath(item.path, checkout.path))
     if (gone) {
       useApp.getState().dismissSavedAgentSessionsForCwd(checkout.path)
+      void api.chat.deleteForCwd(checkout.path).catch(() => undefined)
+      useRunningChats.getState().clearForCwd(checkout.path)
       if (isWorktreePinned(pinnedWorktrees, checkout.path)) {
         const next = withoutPinnedWorktree(pinnedWorktrees, checkout.path)
         savePinnedWorktrees(repoKey, next)

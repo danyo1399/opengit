@@ -236,6 +236,30 @@ export function isRunningAgentSession(tab: AgentSessionStatusLike): boolean {
   return activity !== 'done' && activity !== 'failed' && activity !== 'ended'
 }
 
+export interface RunningWorktreeAgents {
+  /** Live terminal/workspace agent sessions running in this worktree. */
+  agentSessions: number
+  /** Built-in AI agent chat sessions currently running in this worktree. */
+  agentChats: number
+}
+
+/** Warning message describing any running AI agent chats or workspace agent sessions that will be stopped on worktree removal. */
+export function runningWorktreeAgentsWarning(counts: RunningWorktreeAgents): string {
+  const { agentSessions, agentChats } = counts
+  if (agentSessions <= 0 && agentChats <= 0) return ''
+  if (agentSessions > 0 && agentChats <= 0) {
+    if (agentSessions === 1) return 'An AI agent session is currently running in this worktree and will be closed.'
+    return `${agentSessions} AI agent sessions are currently running in this worktree and will be closed.`
+  }
+  if (agentChats > 0 && agentSessions <= 0) {
+    if (agentChats === 1) return 'An AI agent chat is currently running in this worktree and will be stopped and removed.'
+    return `${agentChats} AI agent chats are currently running in this worktree and will be stopped and removed.`
+  }
+  const chats = agentChats === 1 ? '1 AI agent chat' : `${agentChats} AI agent chats`
+  const sessions = agentSessions === 1 ? '1 AI agent session' : `${agentSessions} AI agent sessions`
+  return `${chats} and ${sessions} are currently running in this worktree and will be stopped and removed.`
+}
+
 /** Clean, merged, nothing unpushed, and no running AI agent (ignored regenerable artifacts do not prevent settling). */
 export function isSettled(
   checkout: Pick<CheckoutSummary, 'trackedChanged' | 'untrackedChanged' | 'unpushed' | 'mergedIntoDefault'>,

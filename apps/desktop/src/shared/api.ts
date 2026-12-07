@@ -663,6 +663,10 @@ export interface AgentChatApi {
   setUnread(cwd: string, sessionId: string, unread: boolean): Promise<AgentSessionSummary>
   /** Permanently delete a session and its persisted history. */
   delete(cwd: string, sessionId: string): Promise<void>
+  /** Abort and dispose all live chat sessions running in or under `cwd`, without deleting persisted history. */
+  stopForCwd(cwd: string): Promise<void>
+  /** Stop, dispose, and permanently delete all live and persisted chat sessions in or under `cwd`. */
+  deleteForCwd(cwd: string): Promise<void>
   /** Answer a tool call that waits for the user. */
   answer(requestId: string, answer: AgentApproval): Promise<void>
 }

@@ -47,3 +47,12 @@ export function pathKey(file: string): string {
 export function samePath(a: string, b: string): boolean {
   return pathKey(a) === pathKey(b)
 }
+
+/** Whether `candidate` equals `root` or lies strictly underneath `root`. */
+export function isSameOrSubpath(candidate: string, root: string): boolean {
+  const a = pathKey(candidate)
+  const b = pathKey(root)
+  if (a === b) return true
+  if (b === '/') return a.startsWith('/')
+  return a.startsWith(`${b}/`)
+}

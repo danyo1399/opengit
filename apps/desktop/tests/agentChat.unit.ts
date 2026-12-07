@@ -1230,6 +1230,181 @@ describe('createAgentChatApi multi-session manager and persistence', () => {
     expect(info.transcript.queued).toBeUndefined()
     expect(promptedOrder).toEqual(['first'])
   })
+
+  it('stopForCwd aborts busy sessions including pending tool approvals and subpaths while keeping persisted history and sibling cwds intact', async () => {
+    const storageDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-chat-stop-cwd-'))
+    let chat: ReturnType<typeof createAgentChatApi> | null = null
+    cleanups.push(async () => {
+      chat?.shutdown()
+      if (chat) await chat.flush()
+      await fs.rm(storageDir, { recursive: true, force: true })
+    })
+
+    let releaseWorktree!: () => void
+    const worktreeHold = new Promise<void>((resolve) => {
+      releaseWorktree = resolve
+    })
+    let releaseSibling!: () => void
+    const siblingHold = new Promise<void>((resolve) => {
+      releaseSibling = resolve
+    })
+    const events: Array<{ cwd: string; sessionId: string; event: AgentChatEvent }> = []
+
+    const { backend } = createMockBackend({
+      onPrompt: async (_id, message, emit, beforeToolCall) => {
+        if (message.includes('approval')) {
+          emit({ type: 'tool_start', id: 'tc-1', name: 'bash', summary: 'echo hi' })
+          await beforeToolCall({ toolCallId: 'tc-1', toolName: 'bash', input: { command: 'echo hi' } })
+          emit({ type: 'tool_end', id: 'tc-1', isError: false, output: 'hi' })
+        } else if (message.includes('sibling')) {
+          emit({ type: 'text', delta: 'Sibling working' })
+          await siblingHold
+        } else {
+          emit({ type: 'text', delta: 'Worktree working' })
+          await worktreeHold
+        }
+        emit({ type: 'message_end' })
+        emit({ type: 'settled', aborted: false })
+      },
+    })
+
+    chat = createAgentChatApi({
+      backend,
+      initialAccess: 'ask',
+      storageDir: () => storageDir,
+      emitEvent: (name, payload) => {
+        if (name === 'chat:event') {
+          events.push(payload as { cwd: string; sessionId: string; event: AgentChatEvent })
+        }
+      },
+    })
+
+    const wt = '/tmp/repo/wt-a'
+    const wtSub = '/tmp/repo/wt-a/packages/sub'
+    const siblingLookalike = '/tmp/repo/wt-a-2'
+
+    const sApproval = await chat.api.create(wt)
+    const sSub = await chat.api.create(wtSub)
+    const sSibling = await chat.api.create(siblingLookalike)
+
+    await chat.api.prompt(wt, 'needs approval', [], sApproval.id)
+    await chat.api.prompt(wtSub, 'subpath work', [], sSub.id)
+    await chat.api.prompt(siblingLookalike, 'sibling work', [], sSibling.id)
+
+    await viWaitFor(async () => {
+      const running = await chat!.api.listRunning()
+      return running.length === 3 && running.some((s) => s.id === sApproval.id && s.waitingApproval) ? running : undefined
+    })
+
+    await chat.api.stopForCwd(wt)
+
+    const remaining = await chat.api.listRunning()
+    expect(remaining.map((s) => s.id)).toEqual([sSibling.id])
+
+    expect(events.some((e) => e.sessionId === sApproval.id && e.event.type === 'settled' && e.event.aborted)).toBe(true)
+    expect(events.some((e) => e.sessionId === sSub.id && e.event.type === 'settled' && e.event.aborted)).toBe(true)
+
+    // Persisted records remain intact after stopForCwd.
+    expect((await chat.api.list(wt)).sessions.map((s) => s.id)).toEqual([sApproval.id])
+    expect((await chat.api.list(wtSub)).sessions.map((s) => s.id)).toEqual([sSub.id])
+
+    releaseWorktree()
+    releaseSibling()
+    await viWaitFor(async () => ((await chat!.api.listRunning()).length === 0 ? true : undefined))
+  })
+
+  it('deleteForCwd stops busy sessions, deletes records and files on disk, broadcasts empty sessions, and leaves sibling cwds intact', async () => {
+    const storageDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-chat-delete-cwd-'))
+    let chat: ReturnType<typeof createAgentChatApi> | null = null
+    cleanups.push(async () => {
+      chat?.shutdown()
+      if (chat) await chat.flush()
+      await fs.rm(storageDir, { recursive: true, force: true })
+    })
+
+    let releaseWorktree!: () => void
+    const worktreeHold = new Promise<void>((resolve) => {
+      releaseWorktree = resolve
+    })
+    let releaseSibling!: () => void
+    const siblingHold = new Promise<void>((resolve) => {
+      releaseSibling = resolve
+    })
+    const sessionBroadcasts: Array<{ cwd: string; count: number }> = []
+
+    const { backend } = createMockBackend({
+      onPrompt: async (_id, message, emit, beforeToolCall) => {
+        if (message.includes('approval')) {
+          emit({ type: 'tool_start', id: 'tc-1', name: 'write', summary: 'a.txt' })
+          await beforeToolCall({ toolCallId: 'tc-1', toolName: 'write', input: { path: 'a.txt' } })
+          emit({ type: 'tool_end', id: 'tc-1', isError: false, output: 'done' })
+        } else if (message.includes('sibling')) {
+          emit({ type: 'text', delta: 'Sibling working' })
+          await siblingHold
+        } else {
+          emit({ type: 'text', delta: 'Worktree working' })
+          await worktreeHold
+        }
+        emit({ type: 'message_end' })
+        emit({ type: 'settled', aborted: false })
+      },
+    })
+
+    chat = createAgentChatApi({
+      backend,
+      initialAccess: 'ask',
+      storageDir: () => storageDir,
+      emitEvent: (name, payload) => {
+        if (name === 'chat:sessions') {
+          const p = payload as { cwd: string; sessions: AgentSessionSummary[] }
+          sessionBroadcasts.push({ cwd: p.cwd, count: p.sessions.length })
+        }
+      },
+    })
+
+    const wt = '/tmp/repo/wt-del'
+    const wtSub = '/tmp/repo/wt-del/nested'
+    const siblingLookalike = '/tmp/repo/wt-del-2'
+
+    const sApproval = await chat.api.create(wt)
+    const sWorking = await chat.api.create(wtSub)
+    const sSibling = await chat.api.create(siblingLookalike)
+
+    await chat.api.prompt(wt, 'needs approval', [], sApproval.id)
+    await chat.api.prompt(wtSub, 'nested work', [], sWorking.id)
+    await chat.api.prompt(siblingLookalike, 'sibling work', [], sSibling.id)
+
+    await viWaitFor(async () => {
+      const running = await chat!.api.listRunning()
+      return running.length === 3 && running.some((s) => s.id === sApproval.id && s.waitingApproval) ? running : undefined
+    })
+
+    // Deleting a single session awaiting tool approval must also resolve without deadlocking.
+    const sSingle = await chat.api.create(wt)
+    await chat.api.prompt(wt, 'single approval', [], sSingle.id)
+    await viWaitFor(async () => {
+      const running = await chat!.api.listRunning()
+      return running.some((s) => s.id === sSingle.id && s.waitingApproval) ? running : undefined
+    })
+    await chat.api.delete(wt, sSingle.id)
+    expect((await chat.api.listRunning()).some((s) => s.id === sSingle.id)).toBe(false)
+
+    await chat.api.deleteForCwd(wt)
+
+    expect((await chat.api.listRunning()).map((s) => s.id)).toEqual([sSibling.id])
+    expect((await chat.api.list(wt)).sessions).toEqual([])
+    expect((await chat.api.list(wtSub)).sessions).toEqual([])
+    expect((await chat.api.list(siblingLookalike)).sessions.map((s) => s.id)).toEqual([sSibling.id])
+    expect(sessionBroadcasts.some((b) => b.cwd === wt && b.count === 0)).toBe(true)
+    expect(sessionBroadcasts.some((b) => b.cwd === wtSub && b.count === 0)).toBe(true)
+
+    await expect(fs.stat(path.join(storageDir, 'transcripts', `${sApproval.id}.json`))).rejects.toThrow()
+    await expect(fs.stat(path.join(storageDir, 'transcripts', `${sWorking.id}.json`))).rejects.toThrow()
+
+    releaseWorktree()
+    releaseSibling()
+    await viWaitFor(async () => ((await chat!.api.listRunning()).length === 0 ? true : undefined))
+  })
 })
 
 async function viWaitFor<T>(check: () => Promise<T | undefined> | T | undefined, timeoutMs = 3_000): Promise<T> {

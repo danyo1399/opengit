@@ -2,16 +2,18 @@
 import type { Branch, Worktree } from '@opengit/core'
 import type { SavedAgentSession } from '@shared/types'
 import type { StoreApi } from 'zustand'
-import { isRunningAgentSession } from '@shared/worktreeStatus'
+import { isRunningAgentSession, runningWorktreeAgentsWarning, type RunningWorktreeAgents } from '@shared/worktreeStatus'
 import { api } from '@renderer/api/client'
 import { liveSessionsOf, useApp } from '@renderer/state/appStore'
 import { syncAutoModeAcrossRepo } from '@renderer/state/actions/refVisibility'
 import { activeBranchForAuto, resolveAutoRefs, visibilityIncludingRef } from '@renderer/state/refVisibility'
 import { reportError, runOperation } from '@renderer/state/run'
 import { rebasingBranch, type RepoState } from '@renderer/state/repoStore'
+import { useRunningChats } from '@renderer/state/runningAgentsStore'
 import { baseName, dirName, shortSha } from '@renderer/util/format'
-import { samePath } from '@renderer/util/paths'
+import { isSameOrSubpath, samePath } from '@renderer/util/paths'
 import { linkedRemoteBranches, refNameError, refNameTaken, spacesToDashes, type LinkedRemoteBranch } from '@renderer/util/refs'
+import { worktreeRunningAgentsWarningBody } from '@renderer/ui/BranchCard'
 import { confirm } from '@renderer/ui/confirm'
 import { prompt } from '@renderer/ui/prompt'
 import { closeTerminal } from './terminal'
@@ -21,22 +23,35 @@ function mainRepoPath(state: RepoState): string {
   return state.worktrees.find((item) => item.isMain)?.path ?? state.info?.mainWorktreePath ?? state.path
 }
 
-/** Count live AI agent sessions currently running in `worktreePath`. */
-function runningAgentsInWorktree(worktreePath: string): number {
-  let count = 0
+/** Count live AI agent sessions and running built-in agent chats in `worktreePath`. */
+async function runningAgentsInWorktree(worktreePath: string): Promise<RunningWorktreeAgents> {
+  const seenTabIds = new Set<string>()
   for (const [repoPath, repoStore] of Object.entries(useApp.getState().repoStores)) {
     for (const tab of repoStore.getState().terminals) {
-      if (!samePath(tab.cwd ?? repoPath, worktreePath)) continue
-      if (isRunningAgentSession(tab)) count++
+      if (seenTabIds.has(tab.id)) continue
+      if (!isSameOrSubpath(tab.cwd ?? repoPath, worktreePath)) continue
+      if (isRunningAgentSession(tab)) seenTabIds.add(tab.id)
     }
   }
-  return count
-}
 
-function runningAgentWarning(count: number): string {
-  if (count === 1) return ' An AI agent session is currently running in this worktree and will be closed.'
-  if (count > 1) return ` ${count} AI agent sessions are currently running in this worktree and will be closed.`
-  return ''
+  let agentChats = 0
+  const runningChats = await api.chat.listRunning().catch(() => null)
+  if (runningChats !== null) {
+    const seenChatIds = new Set<string>()
+    for (const session of runningChats) {
+      if (!session.busy || seenChatIds.has(session.id)) continue
+      if (isSameOrSubpath(session.cwd, worktreePath)) {
+        seenChatIds.add(session.id)
+        agentChats++
+      }
+    }
+  } else {
+    for (const entry of Object.values(useRunningChats.getState().sessions)) {
+      if (isSameOrSubpath(entry.cwd, worktreePath)) agentChats++
+    }
+  }
+
+  return { agentSessions: seenTabIds.size, agentChats }
 }
 
 /** Close any terminal shells whose working directory is inside `worktreePath`, returning resumable sessions that were running there. */
@@ -45,7 +60,7 @@ function closeWorktreeTerminals(worktreePath: string): SavedAgentSession[] {
   for (const [repoPath, repoStore] of Object.entries(useApp.getState().repoStores)) {
     const liveById = new Map(liveSessionsOf(repoPath, repoStore).map((session) => [session.id, session]))
     for (const tab of repoStore.getState().terminals) {
-      if (!samePath(tab.cwd ?? repoPath, worktreePath)) continue
+      if (!isSameOrSubpath(tab.cwd ?? repoPath, worktreePath)) continue
       const saved = liveById.get(tab.id)
       if (saved) closed.push(saved)
       closeTerminal(repoStore, tab.id)
@@ -54,12 +69,20 @@ function closeWorktreeTerminals(worktreePath: string): SavedAgentSession[] {
   return closed
 }
 
+/** Stop any live built-in Agent Chat runs in `worktreePath` and clear them from the global running-agents store. */
+async function stopWorktreeAgentChats(worktreePath: string): Promise<void> {
+  await api.chat.stopForCwd(worktreePath).catch(() => undefined)
+  useRunningChats.getState().clearForCwd(worktreePath)
+}
+
 /** Switch the tab back to the main checkout if the removed worktree was active, drop its store, and refresh surviving stores. */
 async function settleRemovedWorktree(store: StoreApi<RepoState>, worktreePath: string, mainPath: string): Promise<void> {
   const removingCurrent = samePath(worktreePath, store.getState().path)
   if (removingCurrent && !samePath(mainPath, worktreePath)) {
     await useApp.getState().openRepo(mainPath)
   }
+  await api.chat.deleteForCwd(worktreePath).catch(() => undefined)
+  useRunningChats.getState().clearForCwd(worktreePath)
   const tab = useApp.getState().tabs.find((item) => item.kind === 'repo' && samePath(item.repoPath, worktreePath))
   if (tab) useApp.getState().closeTab(tab.id)
   useApp.getState().forgetRepoStore(worktreePath)
@@ -241,10 +264,12 @@ export async function addWorktreeFromBranch(store: StoreApi<RepoState>, branch: 
 }
 
 export async function removeWorktree(store: StoreApi<RepoState>, worktree: Worktree): Promise<boolean> {
-  const runningAgents = runningAgentsInWorktree(worktree.path)
+  const runningAgents = await runningAgentsInWorktree(worktree.path)
+  const warning = runningWorktreeAgentsWarning(runningAgents)
   const choice = await prompt<boolean>({
     title: `Remove the worktree "${worktree.name}"?`,
-    description: `Its folder and its checkout are deleted from this computer. The branch and its commits are kept.${runningAgentWarning(runningAgents)}`,
+    description: 'Its folder and its checkout are deleted from this computer. The branch and its commits are kept.',
+    ...(warning ? { body: worktreeRunningAgentsWarningBody(warning) } : {}),
     fields: [{ name: 'force', type: 'checkbox', label: 'Remove it even if it has uncommitted or unpushed changes', value: false }],
     danger: true,
     submitLabel: 'Remove worktree',
@@ -255,6 +280,7 @@ export async function removeWorktree(store: StoreApi<RepoState>, worktree: Workt
   const targetRepo = mainRepoPath(state)
   const removingCurrent = samePath(worktree.path, state.path)
   const closedSessions = closeWorktreeTerminals(worktree.path)
+  await stopWorktreeAgentChats(worktree.path)
   try {
     await api.git.removeWorktree(targetRepo, worktree.path, { force: choice })
   } catch (error) {
@@ -282,13 +308,14 @@ export async function removeWorktreeAndDeleteBranch(store: StoreApi<RepoState>, 
       ? head.sha
       : undefined
   const merged = branch && compareSha ? await api.git.isAncestor(targetRepo, branch.sha, compareSha).catch(() => false) : false
-  const runningAgents = runningAgentsInWorktree(worktree.path)
-  const warning = runningAgentWarning(runningAgents)
+  const runningAgents = await runningAgentsInWorktree(worktree.path)
+  const warning = runningWorktreeAgentsWarning(runningAgents)
   const choice = await prompt<{ force: boolean; remotes: LinkedRemoteBranch[] }>({
     title: `Remove "${worktree.name}" and delete "${branchName}"?`,
     description: merged
-      ? `Its folder and its checkout are deleted from this computer, and the local branch "${branchName}" is deleted.${warning}`
-      : `Its folder and its checkout are deleted from this computer, and the local branch "${branchName}" has commits that are not merged. They will no longer be reachable from any branch.${warning}`,
+      ? `Its folder and its checkout are deleted from this computer, and the local branch "${branchName}" is deleted.`
+      : `Its folder and its checkout are deleted from this computer, and the local branch "${branchName}" has commits that are not merged. They will no longer be reachable from any branch.`,
+    ...(warning ? { body: worktreeRunningAgentsWarningBody(warning) } : {}),
     fields: [
       { name: 'force', type: 'checkbox', label: 'Remove it even if it has uncommitted or unpushed changes', value: false },
       ...linkedRemotes.map((remote) => ({
@@ -311,6 +338,7 @@ export async function removeWorktreeAndDeleteBranch(store: StoreApi<RepoState>, 
   })
   if (choice === null) return false
   const closedSessions = closeWorktreeTerminals(worktree.path)
+  await stopWorktreeAgentChats(worktree.path)
   try {
     await api.git.removeWorktree(targetRepo, worktree.path, { force: choice.force })
   } catch (error) {

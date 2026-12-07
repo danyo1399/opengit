@@ -24,13 +24,32 @@ export function BranchCard({ name, sha, kind, remote }: { name: string; sha: str
 }
 
 /** A strip under the card, e.g. what deleting the branch will lose. */
-export function DialogNote({ tone, icon, children }: { tone: 'danger' | 'success' | 'info'; icon?: LucideIcon; children: ReactNode }) {
+export function DialogNote({
+  tone,
+  icon,
+  testId,
+  children,
+}: {
+  tone: 'danger' | 'success' | 'info'
+  icon?: LucideIcon
+  testId?: string
+  children: ReactNode
+}) {
   const Icon = icon ?? (tone === 'danger' ? TriangleAlert : tone === 'success' ? CheckCircle2 : Info)
   return (
-    <div className={cx('og-dialog__note', `og-dialog__note--${tone}`)}>
+    <div className={cx('og-dialog__note', `og-dialog__note--${tone}`)} data-testid={testId}>
       <Icon aria-hidden />
       <div>{children}</div>
     </div>
+  )
+}
+
+/** Warning strip displayed in worktree removal dialogs when AI agent chats or sessions are running. */
+export function worktreeRunningAgentsWarningBody(warning: string): ReactNode {
+  return (
+    <DialogNote tone="danger" testId="worktree-running-agents-warning">
+      {warning}
+    </DialogNote>
   )
 }
 

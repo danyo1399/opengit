@@ -162,4 +162,114 @@ describe('global running agents indicator', () => {
     await popover.waitFor()
     await popover.getByTestId('running-agents-safe').waitFor()
   })
+
+  test('warns when removing a worktree with running agent chat and session, and stops and removes them on delete', async () => {
+    let releaseReply!: () => void
+    const replyHold = new Promise<void>((resolve) => {
+      releaseReply = resolve
+    })
+    const model = await standInAgentModel({ replyHold })
+    cleanups.push(model.close)
+
+    const fixture = await createFixture(
+      async (f) => {
+        await f.write('README.md', '# main repo\n')
+        f.commit('Initial', '2026-11-01T10:00:00Z')
+        await fs.mkdir(f.path('bin'), { recursive: true })
+        await fs.writeFile(path.join(f.path('bin'), 'claude'), STAND_IN_CLAUDE)
+        await fs.chmod(path.join(f.path('bin'), 'claude'), 0o755)
+        await fs.mkdir(f.path('home'), { recursive: true })
+      },
+    )
+
+    const wtPath = fixture.path('repo.worktrees/feat-chat-wt')
+    fixture.git(['worktree', 'add', '-b', 'feat-chat-wt', wtPath])
+    const realWtPath = await fs.realpath(wtPath)
+
+    app = await launchApp({
+      openPath: fixture.dir,
+      path: fixture.path('bin'),
+      home: fixture.path('home'),
+    })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('graph-row').first().waitFor()
+    await configureAi(page, model.url, 'stand-in', 'openai', 'stand-in-key')
+
+    const indicator = page.getByTestId('running-agents-indicator')
+    const count = page.getByTestId('running-agents-count')
+
+    // 1. Open the linked worktree and start a terminal agent session there.
+    await page.getByRole('radio', { name: 'Agents' }).click()
+    await page.getByTestId('agents-view').waitFor()
+    const wtCard = page.locator(`[data-testid="agent-card"][data-checkout="${realWtPath}"]`)
+    await wtCard.waitFor()
+    await wtCard.getByRole('button', { name: 'Worktree actions' }).click()
+    await page.getByRole('menuitem', { name: 'Open worktree' }).click()
+    await expect.poll(() => page.locator(`[data-tab-id="repo:${realWtPath}"]`).getAttribute('aria-selected'), { timeout: 15_000 }).toBe('true')
+
+    await wtCard.getByRole('button', { name: 'Worktree actions' }).click()
+    await page.getByRole('menuitem', { name: 'Start Agent Session' }).hover()
+    await page.getByRole('menuitem', { name: 'Claude Code' }).click()
+
+    await expect.poll(() => wtCard.getByTestId('agent-session').getAttribute('data-activity'), { timeout: 20_000 }).toBe('working')
+    await expect.poll(() => count.innerText()).toBe('1')
+
+    // 2. Also start a built-in Agent Chat run in the same worktree -> count becomes 2.
+    await page.getByTestId('toolbar-chat').click()
+    await page.getByTestId('agent-chat').waitFor()
+    await expect.poll(() => page.getByTestId('chat-model').inputValue()).toBe('standin/stand-in')
+    await page.getByRole('radio', { name: 'Full access' }).click()
+    await page.getByTestId('chat-input').fill('Work inside linked worktree')
+    await page.getByTestId('chat-input').press('Enter')
+
+    await waitFor(() => model.requests.length, (n) => n >= 2, 'chat model request in worktree')
+    await expect.poll(() => count.innerText(), { timeout: 15_000 }).toBe('2')
+
+    // 3. Trigger Remove this worktree -> warning mentions both the running AI agent chat and session; Cancel leaves both running.
+    await wtCard.getByRole('button', { name: 'Worktree actions' }).click()
+    await page.getByRole('menuitem', { name: 'Remove this worktree' }).click()
+    const dialog = page.getByRole('dialog')
+    await dialog.waitFor()
+    const warning = dialog.getByTestId('worktree-running-agents-warning')
+    await warning.waitFor()
+    const warningText = await warning.innerText()
+    expect(warningText).toContain('1 AI agent chat and 1 AI agent session are currently running in this worktree and will be stopped and removed.')
+
+    await dialog.getByRole('button', { name: 'Cancel' }).click()
+    await dialog.waitFor({ state: 'detached' })
+    expect(await count.innerText()).toBe('2')
+
+    // 4. Confirm removal -> worktree is deleted, running agents count drops to 0, and releasing reply does not resurrect an orphan.
+    await wtCard.getByRole('button', { name: 'Worktree actions' }).click()
+    await page.getByRole('menuitem', { name: 'Remove this worktree' }).click()
+    await dialog.waitFor()
+    await dialog.getByTestId('worktree-running-agents-warning').waitFor()
+    await dialog.getByRole('button', { name: 'Remove worktree', exact: true }).click()
+    await dialog.waitFor({ state: 'detached' })
+
+    await waitFor(
+      async () =>
+        fs
+          .stat(realWtPath)
+          .then(() => true)
+          .catch(() => false),
+      (exists) => !exists,
+      'worktree directory to be removed',
+    )
+
+    await expect.poll(() => count.innerText(), { timeout: 15_000 }).toBe('0')
+    expect(await indicator.getAttribute('data-running')).toBe('false')
+
+    releaseReply()
+    await new Promise((resolve) => setTimeout(resolve, 250))
+    expect(await count.innerText()).toBe('0')
+    expect(await indicator.getAttribute('data-running')).toBe('false')
+
+    await indicator.click()
+    const popover = page.getByTestId('running-agents-popover')
+    await popover.waitFor()
+    await popover.getByTestId('running-agents-safe').waitFor()
+    await popover.getByText('No agents running').waitFor()
+  })
 })
