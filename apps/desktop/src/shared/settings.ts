@@ -34,6 +34,9 @@ export function mergeSettings(current: AppSettings, patch: SettingsPatch): AppSe
   if (patch.agents?.configs !== undefined) {
     agents.configs = normalizeAgentConfigs(patch.agents.configs)
   }
+  if (patch.agents?.autoInstalledPlugins !== undefined) {
+    agents.autoInstalledPlugins = normalizeAutoInstalledPlugins(patch.agents.autoInstalledPlugins)
+  }
   const conflictPrevention =
     patch.conflictPrevention !== undefined ? normalizeConflictPrevention(patch.conflictPrevention) : current.conflictPrevention
   return {
@@ -176,6 +179,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     chatSessionsSidebar: false,
     ignoredArtifactPatterns: [...DEFAULT_IGNORED_ARTIFACT_PATTERNS],
     configs: {},
+    autoInstalledPlugins: [],
   },
 }
 
@@ -364,6 +368,21 @@ export function normalizeAgentConfigs(raw: unknown): Record<string, AgentConfig>
     if (allowAllTools || defaultModel) {
       result[key] = { allowAllTools, ...(defaultModel ? { defaultModel } : {}) }
     }
+  }
+  return result
+}
+
+/** Normalize handled agent plugin ids from disk, trimming and deduplicating entries. */
+export function normalizeAutoInstalledPlugins(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return []
+  const seen = new Set<string>()
+  const result: string[] = []
+  for (const item of raw) {
+    if (typeof item !== 'string') continue
+    const id = item.trim()
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    result.push(id)
   }
   return result
 }

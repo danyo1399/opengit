@@ -5,7 +5,10 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { PLUGIN_COMMAND, agentPlugins, antigravityHookCommand, installAgentPlugin, uninstallAgentPlugin, withPlugin, withoutPlugin } from '../src/main/agentPlugins'
 import { agentOfNote } from '../src/main/agentStatus'
+import { autoInstallAgentPlugin, type AutoInstallPluginResult } from '../src/shared/agentPluginAutoInstall'
 import { agentStatusText, statusFromHook } from '../src/shared/agentStatus'
+import { DEFAULT_SETTINGS, mergeSettings, normalizeAutoInstalledPlugins } from '../src/shared/settings'
+import type { AgentPluginInfo } from '../src/shared/types'
 import { PI_EXTENSION_FILE, PI_STATUS_EXTENSION } from '../src/shared/piStatusExtension'
 import { OPENCODE_STATUS_PLUGIN } from '../src/shared/opencodeStatusPlugin'
 
@@ -389,6 +392,179 @@ describe('agent plugins', () => {
     expect(await says('session.execution.failed', { ...session, error: { message: 'Rate limited' } })).toEqual(['failed', 'Failed: Rate limited'])
     expect(await says('location.shutdown', {})).toEqual(['ended', 'Ended'])
     await stop()
+  })
+})
+
+describe('autoInstallAgentPlugin and settings persistence', () => {
+  it('normalizes and merges autoInstalledPlugins cleanly', () => {
+    expect(DEFAULT_SETTINGS.agents.autoInstalledPlugins).toEqual([])
+    expect(normalizeAutoInstalledPlugins(null)).toEqual([])
+    expect(normalizeAutoInstalledPlugins('claude')).toEqual([])
+    expect(normalizeAutoInstalledPlugins([' claude ', '', 123, 'cursor', 'claude', '  '])).toEqual(['claude', 'cursor'])
+
+    const merged = mergeSettings(DEFAULT_SETTINGS, {
+      agents: { autoInstalledPlugins: [' claude ', 'claude', 'pi'] },
+    })
+    expect(merged.agents.autoInstalledPlugins).toEqual(['claude', 'pi'])
+    expect(merged.agents.configs).toEqual({})
+  })
+
+  const makePlugin = (overrides: Partial<AgentPluginInfo> = {}): AgentPluginInfo => ({
+    id: 'cursor',
+    name: 'Cursor',
+    supported: true,
+    installed: false,
+    agentInstalled: true,
+    file: '/home/.cursor/hooks.json',
+    note: '',
+    ...overrides,
+  })
+
+  it('installs on first start when supported and not installed, marks handled, and skips subsequent starts even if uninstalled', async () => {
+    const handled: string[] = []
+    let installedCount = 0
+    let isInstalled = false
+    const deps = {
+      getHandled: () => handled,
+      markHandled: (id: string) => {
+        if (!handled.includes(id)) handled.push(id)
+      },
+      listPlugins: async () => [makePlugin({ installed: isInstalled })],
+      installPlugin: async () => {
+        installedCount++
+        isInstalled = true
+      },
+      attemptedThisSession: new Set<string>(),
+      inFlight: new Map<string, Promise<AutoInstallPluginResult>>(),
+    }
+
+    const first = await autoInstallAgentPlugin('cursor', deps)
+    expect(first).toMatchObject({ status: 'installed', plugin: { id: 'cursor' } })
+    expect(installedCount).toBe(1)
+    expect(handled).toEqual(['cursor'])
+
+    // Even if the user later uninstalls the plugin, starting again respects the uninstall.
+    isInstalled = false
+    const second = await autoInstallAgentPlugin('cursor', deps)
+    expect(second).toEqual({ status: 'already-handled' })
+    expect(installedCount).toBe(1)
+  })
+
+  it('marks already-installed plugins handled without reinstalling', async () => {
+    const handled: string[] = []
+    let installedCount = 0
+    const result = await autoInstallAgentPlugin('claude', {
+      getHandled: () => handled,
+      markHandled: (id) => handled.push(id),
+      listPlugins: async () => [makePlugin({ id: 'claude', name: 'Claude Code', installed: true })],
+      installPlugin: async () => {
+        installedCount++
+      },
+      attemptedThisSession: new Set<string>(),
+      inFlight: new Map<string, Promise<AutoInstallPluginResult>>(),
+    })
+
+    expect(result).toMatchObject({ status: 'already-installed', plugin: { id: 'claude' } })
+    expect(installedCount).toBe(0)
+    expect(handled).toEqual(['claude'])
+  })
+
+  it('skips unsupported plugins such as opencode without marking handled', async () => {
+    const handled: string[] = []
+    let installedCount = 0
+    const result = await autoInstallAgentPlugin('opencode', {
+      getHandled: () => handled,
+      markHandled: (id) => handled.push(id),
+      listPlugins: async () => [makePlugin({ id: 'opencode', name: 'OpenCode', supported: false, note: 'Not needed' })],
+      installPlugin: async () => {
+        installedCount++
+      },
+      attemptedThisSession: new Set<string>(),
+      inFlight: new Map<string, Promise<AutoInstallPluginResult>>(),
+    })
+
+    expect(result).toEqual({ status: 'unsupported' })
+    expect(installedCount).toBe(0)
+    expect(handled).toEqual([])
+  })
+
+  it('skips plugins with a config note error without persisting handled, and avoids retrying in the same session', async () => {
+    const handled: string[] = []
+    let installedCount = 0
+    const deps = {
+      getHandled: () => handled,
+      markHandled: (id: string) => handled.push(id),
+      listPlugins: async () => [makePlugin({ id: 'claude', name: 'Claude Code', installed: false, note: 'settings.json is not a JSON object' })],
+      installPlugin: async () => {
+        installedCount++
+      },
+      attemptedThisSession: new Set<string>(),
+      inFlight: new Map<string, Promise<AutoInstallPluginResult>>(),
+    }
+
+    const first = await autoInstallAgentPlugin('claude', deps)
+    expect(first).toMatchObject({ status: 'skipped-error', plugin: { id: 'claude' } })
+    expect(installedCount).toBe(0)
+    expect(handled).toEqual([])
+
+    const second = await autoInstallAgentPlugin('claude', deps)
+    expect(second).toEqual({ status: 'already-handled' })
+  })
+
+  it('catches install failures without persisting handled, and skips retries in the same session', async () => {
+    const handled: string[] = []
+    let installedCount = 0
+    const deps = {
+      getHandled: () => handled,
+      markHandled: (id: string) => handled.push(id),
+      listPlugins: async () => [makePlugin({ id: 'codex', name: 'Codex', installed: false })],
+      installPlugin: async () => {
+        installedCount++
+        throw new Error('disk full')
+      },
+      attemptedThisSession: new Set<string>(),
+      inFlight: new Map<string, Promise<AutoInstallPluginResult>>(),
+    }
+
+    const first = await autoInstallAgentPlugin('codex', deps)
+    expect(first).toMatchObject({ status: 'failed', plugin: { id: 'codex' } })
+    expect(installedCount).toBe(1)
+    expect(handled).toEqual([])
+
+    const second = await autoInstallAgentPlugin('codex', deps)
+    expect(second).toEqual({ status: 'already-handled' })
+    expect(installedCount).toBe(1)
+  })
+
+  it('deduplicates concurrent auto-install calls for the same agent id', async () => {
+    const handled: string[] = []
+    let installedCount = 0
+    let releaseInstall!: () => void
+    const gate = new Promise<void>((resolve) => {
+      releaseInstall = resolve
+    })
+    const deps = {
+      getHandled: () => handled,
+      markHandled: (id: string) => {
+        if (!handled.includes(id)) handled.push(id)
+      },
+      listPlugins: async () => [makePlugin({ id: 'pi', name: 'pi', installed: false })],
+      installPlugin: async () => {
+        installedCount++
+        await gate
+      },
+      attemptedThisSession: new Set<string>(),
+      inFlight: new Map<string, Promise<AutoInstallPluginResult>>(),
+    }
+
+    const p1 = autoInstallAgentPlugin('pi', deps)
+    const p2 = autoInstallAgentPlugin('pi', deps)
+    releaseInstall()
+    const [r1, r2] = await Promise.all([p1, p2])
+    expect(r1).toMatchObject({ status: 'installed', plugin: { id: 'pi' } })
+    expect(r2).toMatchObject({ status: 'installed', plugin: { id: 'pi' } })
+    expect(installedCount).toBe(1)
+    expect(handled).toEqual(['pi'])
   })
 })
 

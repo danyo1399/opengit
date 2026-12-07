@@ -18,6 +18,7 @@ import {
   type SessionAttachment,
 } from '@shared/agents'
 import { generateWorkspaceName } from '@shared/agentNames'
+import { autoInstallAgentPlugin, type AutoInstallPluginResult } from '@shared/agentPluginAutoInstall'
 import { agentStatusArgs, resumedAgentStatus, type AgentHooks } from '@shared/agentStatus'
 import {
   BUILTIN_TERMINAL,
@@ -39,7 +40,6 @@ import { baseName, dirName } from '@renderer/util/format'
 import { joinPath, samePath } from '@renderer/util/paths'
 import { refNameError, refNameTaken } from '@renderer/util/refs'
 import { prompt } from '@renderer/ui/prompt'
-import { confirm } from '@renderer/ui/confirm'
 import { checkout } from './branch'
 import { addTerminal, setAgentSessionName } from './terminal'
 
@@ -187,30 +187,40 @@ export function defaultAgent(agents: readonly AgentInfo[]): AgentInfo | undefine
   return agents.find((agent) => agent.id === chosen && agent.available) ?? agents.find((agent) => agent.available)
 }
 
-/** The agents asked about their plugin since the app started: a no is not asked again until it restarts. */
-const askedForPlugin = new Set<string>()
+/** In-flight and session-attempted plugin auto-install tracking, keyed by agent id. */
+const pluginInFlight = new Map<string, Promise<AutoInstallPluginResult>>()
+const pluginAttemptedThisSession = new Set<string>()
+
+function markPluginAutoInstallHandled(agentId: string): void {
+  const handled = useApp.getState().settings.agents.autoInstalledPlugins ?? []
+  if (handled.includes(agentId)) return
+  void useApp.getState().updateSettings({ agents: { autoInstalledPlugins: [...handled, agentId] } })
+}
 
 /**
- * An agent that cannot be told how to report by how it is started reports only through its plugin: offer to install
- * it, once, when it is not there. Whatever the answer, the session starts.
+ * Automatically install `agentId`'s status plugin the first time it is started or resumed
+ * in the built-in terminal if supported and not yet installed. Explicit uninstalls are
+ * remembered via `autoInstalledPlugins`, and failures never block starting the session.
  */
-async function offerPlugin(agentId: string): Promise<void> {
-  if (askedForPlugin.has(agentId) || AGENTS.find((agent) => agent.id === agentId)?.hooks) return
-  const plugin = (await api.app.agentPlugins().catch(() => [])).find((item) => item.id === agentId)
-  if (!plugin || !plugin.supported || plugin.installed || plugin.note) return
-  askedForPlugin.add(agentId)
-  const install = await confirm({
-    title: `Install the ${plugin.name} plugin?`,
-    description: `Without it, opengit can only say that ${plugin.name} is running, not what it is doing or whether it waits for you. The plugin adds a hook to ${plugin.file}; outside opengit it does nothing. You can remove it from Agent plugins at any time.`,
-    confirmLabel: 'Install and start',
-    cancelLabel: 'Start without it',
+async function ensureAgentPlugin(agentId: string): Promise<void> {
+  const result = await autoInstallAgentPlugin(agentId, {
+    getHandled: () => useApp.getState().settings.agents.autoInstalledPlugins ?? [],
+    markHandled: markPluginAutoInstallHandled,
+    listPlugins: () => api.app.agentPlugins(),
+    installPlugin: (id) => api.app.installAgentPlugin(id),
+    attemptedThisSession: pluginAttemptedThisSession,
+    inFlight: pluginInFlight,
   })
-  if (!install) return
-  try {
-    await api.app.installAgentPlugin(agentId)
-    toast('success', `${plugin.name} plugin installed`, agentId === 'codex' ? 'Codex asks you to trust new hooks once: run /hooks in Codex.' : undefined)
-  } catch (cause) {
-    toast('error', `The ${plugin.name} plugin could not be installed`, errorMessage(cause))
+  if (result.status === 'installed') {
+    toast(
+      'success',
+      `${result.plugin.name} plugin installed`,
+      agentId === 'codex'
+        ? 'Codex asks you to trust new hooks once: run /hooks in Codex.'
+        : 'You can manage or uninstall it from Agent plugins.',
+    )
+  } else if (result.status === 'failed') {
+    toast('error', `The ${result.plugin.name} plugin could not be installed`, errorMessage(result.error))
   }
 }
 
@@ -239,7 +249,7 @@ async function run(store: StoreApi<RepoState>, session: Session, cwd: string, te
       .catch((cause: unknown) => toast('error', 'Could not open a terminal', errorMessage(cause)))
     return
   }
-  if (session.agent !== CUSTOM_AGENT) await offerPlugin(session.agent)
+  if (session.agent !== CUSTOM_AGENT) await ensureAgentPlugin(session.agent)
   // Always a shell of its own, even when the panel has one open already.
   const known = AGENTS.find((item) => item.id === session.agent)
   const hooks: AgentHooks | undefined = known?.hooks
@@ -303,6 +313,7 @@ export async function resumeAgentSession(store: StoreApi<RepoState>, saved: Save
         .catch((cause: unknown) => toast('error', 'Could not open a terminal', errorMessage(cause)))
       return
     }
+    await ensureAgentPlugin(agent.id)
     const terminalId = await addTerminal(
       targetStore,
       {

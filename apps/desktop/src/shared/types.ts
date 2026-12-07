@@ -120,6 +120,8 @@ export interface AgentSettings {
   ignoredArtifactPatterns: string[]
   /** Per-agent configuration settings, keyed by known agent id. */
   configs: Record<string, AgentConfig>
+  /** Agent ids whose plugin opengit has already handled for first-start auto-install, so uninstalling one keeps it uninstalled. */
+  autoInstalledPlugins: string[]
 }
 
 /** User-defined terminal emulator executable and argument templates. */

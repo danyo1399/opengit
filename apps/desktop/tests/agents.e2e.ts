@@ -894,44 +894,79 @@ describe('agent plugins', () => {
 })
 
 describe('starting an agent whose plugin is not installed', () => {
-  test('offers to install it once, and starts the agent either way', async () => {
+  test('automatically installs the plugin on first start, respects later uninstall, and works for Claude Code too', async () => {
     const fixture = await createFixture(async (f) => {
       await f.write('README.md', '# demo\n')
       f.commit('First')
-      // Cursor's command line, standing in: it waits, as an agent waits for its task.
+      // Cursor's command line and Claude Code stand-ins: they wait, as an agent waits for its task.
       await fs.mkdir(f.path('bin'), { recursive: true })
       await fs.writeFile(path.join(f.path('bin'), 'cursor-agent'), ['#!/bin/sh', 'echo cursor ready', 'sleep 60', ''].join('\n'))
       await fs.chmod(path.join(f.path('bin'), 'cursor-agent'), 0o755)
+      await fs.writeFile(path.join(f.path('bin'), 'claude'), ['#!/bin/sh', 'echo claude ready', 'sleep 60', ''].join('\n'))
+      await fs.chmod(path.join(f.path('bin'), 'claude'), 0o755)
       await fs.mkdir(f.path('home'), { recursive: true })
     })
-    const hooksFile = path.join(fixture.path('home'), '.cursor', 'hooks.json')
-    app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin'), home: fixture.path('home') })
+    const cursorHooksFile = path.join(fixture.path('home'), '.cursor', 'hooks.json')
+    const claudeSettingsFile = path.join(fixture.path('home'), '.claude', 'settings.json')
+    const data = fixture.path('data')
+    await fs.mkdir(data, { recursive: true })
+    app = await launchApp({ userDataDir: data, openPath: fixture.dir, path: fixture.path('bin'), home: fixture.path('home') })
     const { page } = app
     await page.getByTestId('repo-view').waitFor()
     await page.getByTestId('graph-row').first().waitFor()
     await showAgents(page)
-    const startCursor = async () => {
+    const startAgent = async (label: string) => {
       await page.getByTestId('agent-card').first().getByRole('button', { name: 'Worktree actions' }).click()
       await page.getByRole('menuitem', { name: 'Start Agent Session' }).hover()
-      await page.getByRole('menuitem', { name: 'Cursor' }).click()
+      await page.getByRole('menuitem', { name: label }).click()
     }
 
-    await startCursor()
-    const offer = page.getByRole('dialog', { name: 'Install the Cursor plugin?' })
-    await offer.waitFor()
-    await offer.getByRole('button', { name: 'Install and start' }).click()
+    // First start of Cursor: auto-installs plugin without a confirmation dialog.
+    await startAgent('Cursor')
     await page.getByText('Cursor plugin installed').waitFor()
-    const hooks = JSON.parse(await fs.readFile(hooksFile, 'utf8')) as { version: number; hooks: Record<string, { command: string }[]> }
+    expect(await page.getByRole('dialog', { name: 'Install the Cursor plugin?' }).count()).toBe(0)
+    const hooks = JSON.parse(await fs.readFile(cursorHooksFile, 'utf8')) as { version: number; hooks: Record<string, { command: string }[]> }
     expect(hooks.hooks.stop[0].command).toContain('OPENGIT_AGENT_HOOK')
-    // The session starts, and its row says which agent it is.
     const rows = page.getByTestId('agent-card').first().getByTestId('agent-session')
     await expect.poll(() => rows.count()).toBe(1)
     expect(await rows.first().innerText()).toContain('Cursor')
 
-    // Installed, it is not offered again: a second Cursor starts beside the first, each with a row of its own.
-    await startCursor()
+    // Popover shows Cursor installed, and settings persisted the handled plugin id.
+    await page.getByTestId('agent-plugins').click()
+    const popover = page.getByTestId('agent-plugins-popover')
+    await expect.poll(() => popover.locator('[data-plugin="cursor"]').getAttribute('data-installed')).toBe('true')
+    await page.keyboard.press('Escape')
+    await expect
+      .poll(() =>
+        page.evaluate(async () => {
+          const result = await window.opengit.invoke<{ agents: { autoInstalledPlugins: string[] } }>('app.getSettings', [])
+          return result.ok ? result.value.agents.autoInstalledPlugins : []
+        }),
+      )
+      .toContain('cursor')
+
+    // Starting Cursor a second time starts cleanly with no dialog.
+    await startAgent('Cursor')
     await expect.poll(() => rows.count()).toBe(2)
     expect(await page.getByRole('dialog', { name: 'Install the Cursor plugin?' }).count()).toBe(0)
+
+    // Uninstalling the plugin via Agent plugins is respected on subsequent starts.
+    await page.getByTestId('agent-plugins').click()
+    await popover.locator('[data-plugin="cursor"]').getByRole('button', { name: 'Uninstall' }).click()
+    await expect.poll(() => popover.locator('[data-plugin="cursor"]').getAttribute('data-installed')).toBe('false')
+    await page.keyboard.press('Escape')
+
+    await startAgent('Cursor')
+    await expect.poll(() => rows.count()).toBe(3)
+    const hooksAfterUninstall = JSON.parse(await fs.readFile(cursorHooksFile, 'utf8')) as { hooks?: Record<string, { command: string }[]> }
+    expect(hooksAfterUninstall.hooks?.stop).toBeUndefined()
+
+    // First start of Claude Code: auto-installs its global plugin in ~/.claude/settings.json as well.
+    await startAgent('Claude Code')
+    await page.getByText('Claude Code plugin installed').waitFor()
+    await expect.poll(() => rows.count()).toBe(4)
+    const claudeSettings = JSON.parse(await fs.readFile(claudeSettingsFile, 'utf8')) as { hooks?: Record<string, { hooks: { command: string }[] }[]> }
+    expect(claudeSettings.hooks?.Stop?.[0]?.hooks?.[0]?.command).toContain('OPENGIT_AGENT_HOOK')
   })
 })
 
@@ -967,6 +1002,7 @@ describe('agent session persistence across restarts', () => {
       await fs.mkdir(f.path('bin'), { recursive: true })
       await fs.writeFile(path.join(f.path('bin'), 'claude'), RESUMABLE_CLAUDE)
       await fs.chmod(path.join(f.path('bin'), 'claude'), 0o755)
+      await fs.mkdir(f.path('home'), { recursive: true })
     })
     const data = fixture.path('data')
     await fs.mkdir(data, { recursive: true })
@@ -977,7 +1013,7 @@ describe('agent session persistence across restarts', () => {
         .then((text) => JSON.parse(text) as { agentId: string; sessionId: string; cwd: string }[])
         .catch(() => [])
 
-    app = await launchApp({ userDataDir: data, openPath: fixture.dir, path: fixture.path('bin') })
+    app = await launchApp({ userDataDir: data, openPath: fixture.dir, path: fixture.path('bin'), home: fixture.path('home') })
     await app.page.getByTestId('repo-view').waitFor()
     await app.page.getByTestId('graph-row').first().waitFor()
     await showAgents(app.page)
@@ -1014,7 +1050,7 @@ describe('agent session persistence across restarts', () => {
     app = null
 
     // Relaunch with the same profile data: repo tab reopens, session is shown as Paused, no terminal auto-spawned.
-    app = await launchApp({ userDataDir: data, path: fixture.path('bin') })
+    app = await launchApp({ userDataDir: data, path: fixture.path('bin'), home: fixture.path('home') })
     await app.page.getByTestId('repo-view').waitFor()
     await app.page.getByTestId('graph-row').first().waitFor()
     await showAgents(app.page)
@@ -1070,7 +1106,7 @@ describe('agent session persistence across restarts', () => {
         },
       ]),
     )
-    app = await launchApp({ userDataDir: data, path: fixture.path('bin') })
+    app = await launchApp({ userDataDir: data, path: fixture.path('bin'), home: fixture.path('home') })
     await app.page.getByTestId('repo-view').waitFor()
     await showAgents(app.page)
     const dismissCard = cardOf(app.page, worktree)
@@ -1094,6 +1130,7 @@ describe('agent session persistence across restarts', () => {
     const repoPath = await fs.realpath(fixture.dir)
     const invocationsFile = path.join(repoPath, 'agy-invocations.jsonl')
     await fs.mkdir(fixture.path('bin'), { recursive: true })
+    await fs.mkdir(fixture.path('home'), { recursive: true })
     await fs.writeFile(
       path.join(fixture.path('bin'), 'agy'),
       [
@@ -1129,7 +1166,7 @@ describe('agent session persistence across restarts', () => {
         .then((text) => text.trim().split('\n').filter(Boolean).map((line) => JSON.parse(line) as string[]))
         .catch(() => [] as string[][])
 
-    app = await launchApp({ userDataDir: data, openPath: fixture.dir, path: fixture.path('bin') })
+    app = await launchApp({ userDataDir: data, openPath: fixture.dir, path: fixture.path('bin'), home: fixture.path('home') })
     await app.page.getByTestId('repo-view').waitFor()
     await app.page.getByTestId('graph-row').first().waitFor()
     await showAgents(app.page)
@@ -1525,10 +1562,9 @@ describe('per-agent configuration', () => {
     }
 
     await startAgentFromCard('Antigravity CLI')
-    const pluginOffer = page.getByRole('dialog', { name: 'Install the Antigravity CLI plugin?' })
-    await pluginOffer.waitFor()
-    await pluginOffer.getByRole('button', { name: 'Start without it' }).click()
     await waitFor(() => readArgs('agy-args.jsonl'), (calls) => calls.length === 1, 'agy to start')
+    const agyHooks = JSON.parse(await fs.readFile(path.join(fixture.path('home'), '.gemini', 'config', 'hooks.json'), 'utf8')) as Record<string, unknown>
+    expect(agyHooks.opengit).toBeDefined()
     const canonicalDir = await fs.realpath(fixture.dir)
     const agyArgs = (await readArgs('agy-args.jsonl'))[0]
     expect(agyArgs[0]).toBe('--settings')
@@ -1790,6 +1826,7 @@ setInterval(() => {}, 1000)
       await fs.mkdir(f.path('bin'), { recursive: true })
       await fs.writeFile(path.join(f.path('bin'), 'claude'), promptGatedClaude)
       await fs.chmod(path.join(f.path('bin'), 'claude'), 0o755)
+      await fs.mkdir(f.path('home'), { recursive: true })
     })
     const data = fixture.path('data')
     await fs.mkdir(data, { recursive: true })
@@ -1800,7 +1837,7 @@ setInterval(() => {}, 1000)
         .then((text) => JSON.parse(text) as { agentId: string; sessionId: string; sessionName?: string }[])
         .catch(() => [])
 
-    app = await launchApp({ userDataDir: data, openPath: fixture.dir, path: fixture.path('bin') })
+    app = await launchApp({ userDataDir: data, openPath: fixture.dir, path: fixture.path('bin'), home: fixture.path('home') })
     await app.page.getByTestId('repo-view').waitFor()
     await app.page.getByTestId('graph-row').first().waitFor()
     await showAgents(app.page)
@@ -1847,7 +1884,7 @@ setInterval(() => {}, 1000)
     await new Promise((resolve) => app!.electron.process().once('exit', resolve))
     app = null
 
-    app = await launchApp({ userDataDir: data, path: fixture.path('bin') })
+    app = await launchApp({ userDataDir: data, path: fixture.path('bin'), home: fixture.path('home') })
     await app.page.getByTestId('repo-view').waitFor()
     await showAgents(app.page)
 
@@ -1895,6 +1932,7 @@ setInterval(() => {}, 1000)
       await fs.mkdir(f.path('bin'), { recursive: true })
       await fs.writeFile(path.join(f.path('bin'), 'claude'), perWorktreeClaude)
       await fs.chmod(path.join(f.path('bin'), 'claude'), 0o755)
+      await fs.mkdir(f.path('home'), { recursive: true })
     })
     const data = fixture.path('data')
     await fs.mkdir(data, { recursive: true })
@@ -1905,7 +1943,7 @@ setInterval(() => {}, 1000)
         .then((text) => JSON.parse(text) as { agentId: string; sessionId: string; cwd: string }[])
         .catch(() => [])
 
-    app = await launchApp({ userDataDir: data, openPath: fixture.dir, path: fixture.path('bin') })
+    app = await launchApp({ userDataDir: data, openPath: fixture.dir, path: fixture.path('bin'), home: fixture.path('home') })
     const { page } = app
     await page.getByTestId('repo-view').waitFor()
     await page.getByTestId('graph-row').first().waitFor()

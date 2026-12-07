@@ -29,6 +29,7 @@ export const antigravityHookCommand = (reply: string): string =>
   `[ -n "$OPENGIT_AGENT_HOOK" ] && [ -n "$OPENGIT_AGENT_NOTE" ] && "$OPENGIT_AGENT_HOOK" "$OPENGIT_AGENT_NOTE" 2>/dev/null; printf '%s\\n' '${reply}'; exit 0`
 /** How a hook of opengit's is known again, to say it is there and to take it away. */
 const MARK = 'OPENGIT_AGENT_HOOK'
+let tempSeq = 0
 
 /**
  * How an agent's hooks file holds a hook: Claude Code's and Codex's as `{ hooks: [{ type, command }] }` under each
@@ -118,12 +119,21 @@ async function readSettings(file: string): Promise<HookSettings> {
   throw new Error(`${file} is not a JSON object, so opengit leaves it alone.`)
 }
 
-async function writeSettings(file: string, settings: HookSettings): Promise<void> {
+async function writeFileAtomic(file: string, content: string): Promise<void> {
   await fs.mkdir(path.dirname(file), { recursive: true })
   // Written aside and moved into place, so that the agent never reads half a file.
-  const temporary = `${file}.opengit-${process.pid}`
-  await fs.writeFile(temporary, `${JSON.stringify(settings, null, 2)}\n`)
-  await fs.rename(temporary, file)
+  const temporary = `${file}.opengit-${process.pid}-${++tempSeq}`
+  try {
+    await fs.writeFile(temporary, content)
+    await fs.rename(temporary, file)
+  } catch (error) {
+    await fs.rm(temporary, { force: true }).catch(() => undefined)
+    throw error
+  }
+}
+
+async function writeSettings(file: string, settings: HookSettings): Promise<void> {
+  await writeFileAtomic(file, `${JSON.stringify(settings, null, 2)}\n`)
 }
 
 const antigravityGroupHasOurs = (group: unknown): boolean =>
@@ -217,10 +227,7 @@ export async function installAgentPlugin(id: string): Promise<void> {
   const agent = find(id)
   const file = agent.file!()
   if (agent.source) {
-    await fs.mkdir(path.dirname(file), { recursive: true })
-    const temporary = `${file}.opengit-${process.pid}`
-    await fs.writeFile(temporary, agent.source)
-    await fs.rename(temporary, file)
+    await writeFileAtomic(file, agent.source)
     return
   }
   await writeSettings(file, withPlugin(await readSettings(file), agent.events!, agent.shape))

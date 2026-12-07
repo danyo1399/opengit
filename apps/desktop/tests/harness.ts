@@ -78,7 +78,13 @@ export async function launchApp(options: LaunchOptions = {}): Promise<LaunchedAp
   if (options.gallery) env.OPENGIT_GALLERY = options.gallery
   if (options.picks) env.OPENGIT_PICK_PATH = options.picks.join(path.delimiter)
   if (options.link) env.OPENGIT_OPEN_LINK = options.link
-  if (options.home) env.HOME = options.home
+  if (options.home) {
+    env.HOME = options.home
+    delete env.CLAUDE_CONFIG_DIR
+    delete env.CODEX_HOME
+    delete env.COPILOT_HOME
+    delete env.PI_CODING_AGENT_DIR
+  }
   if (options.path) env.PATH = `${options.path}${path.delimiter}${env.PATH ?? ''}`
   // Nothing a test opens reaches the system: the address is written down instead, for the test to read.
   env.OPENGIT_OPENED_LINKS = path.join(userDataDir, 'opened-links.txt')

@@ -7,6 +7,7 @@ import {
   mergeSettings,
   normalizeAgentConfigs,
   normalizeAiSettings,
+  normalizeAutoInstalledPlugins,
   normalizeConflictPrevention,
   normalizeCustomTerminal,
   normalizePreviewFeatures,
@@ -114,6 +115,7 @@ export async function loadSettings(): Promise<AppSettings> {
       chatSessionsSidebar: typeof cleanAgents.chatSessionsSidebar === 'boolean' ? cleanAgents.chatSessionsSidebar : base.agents.chatSessionsSidebar,
       ignoredArtifactPatterns: normalizeIgnoredArtifactPatterns(cleanAgents.ignoredArtifactPatterns),
       configs: normalizeAgentConfigs(cleanAgents.configs),
+      autoInstalledPlugins: normalizeAutoInstalledPlugins(cleanAgents.autoInstalledPlugins),
     },
   }
   return cache

@@ -36,6 +36,10 @@ export function AgentPluginList() {
     try {
       if (plugin.installed) {
         await api.app.uninstallAgentPlugin(plugin.id)
+        const handled = useApp.getState().settings.agents.autoInstalledPlugins ?? []
+        if (!handled.includes(plugin.id)) {
+          void useApp.getState().updateSettings({ agents: { autoInstalledPlugins: [...handled, plugin.id] } })
+        }
         toast('success', `${plugin.name} plugin removed`)
       } else {
         await api.app.installAgentPlugin(plugin.id)
