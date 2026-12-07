@@ -1,3 +1,6 @@
+import { promises as fs } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import { createFixture, cleanupFixtures, type Fixture } from './fixture'
 import { launchApp, type LaunchedApp } from './harness'
@@ -166,5 +169,161 @@ describe('the side panels', () => {
     await page.getByTestId('diff-view').waitFor({ state: 'detached' })
     await left.waitFor()
     expect(await rail.count()).toBe(0)
+  })
+
+  test('customizes left side panel sections via context menu, drag-to-reorder, collapse, and heights globally across repos and restarts', async () => {
+    const tallSidebarFixture = (): Promise<Fixture> =>
+      createFixture(async (fixture) => {
+        await fixture.write('a.txt', 'one\n')
+        fixture.commit('First', '2026-11-01T10:00:00Z')
+        for (let i = 1; i <= 25; i++) {
+          const n = String(i).padStart(2, '0')
+          fixture.git(['branch', `topic-${n}`])
+          fixture.git(['tag', `v1.0.${n}`])
+        }
+        await fixture.write('a.txt', 'two\n')
+      })
+
+    const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-left-panel-'))
+    try {
+      const fixture1 = await tallSidebarFixture()
+      app = await launchApp({ openPath: fixture1.dir, userDataDir })
+      await app.page.getByTestId('repo-view').waitFor()
+      await app.page.getByTestId('graph-wip').waitFor()
+
+      const sectionIds = (page: LaunchedApp['page']) =>
+        page.locator('.og-side__sections [data-section-id]').evaluateAll((els) => els.map((el) => el.getAttribute('data-section-id')))
+
+      const remoteHeader = app.page.locator('[data-section="remote"] > header')
+      const remoteToggle = remoteHeader.locator('.og-side__toggle')
+      const prToggle = app.page.locator('[data-section="pull requests"] > header .og-side__toggle')
+      await remoteHeader.click({ button: 'right' })
+
+      const menu = app.page.locator('.og-menu')
+      await menu.waitFor()
+      for (const title of ['Local', 'Remote', 'Pull requests', 'Stash', 'Tags', 'Submodules', 'Worktrees']) {
+        const item = menu.getByRole('menuitem', { name: title, exact: true })
+        await item.waitFor()
+        expect(await item.locator('.og-menu__check').count()).toBe(1)
+      }
+
+      // Hide Submodules and Stash via the context menu.
+      await menu.getByRole('menuitem', { name: 'Submodules', exact: true }).click()
+      await app.page.locator('[data-section="submodules"]').waitFor({ state: 'detached' })
+
+      await remoteHeader.click({ button: 'right' })
+      await app.page.getByRole('menuitem', { name: 'Stash', exact: true }).click()
+      await app.page.locator('[data-section="stash"]').waitFor({ state: 'detached' })
+
+      // Collapsed LeftRail respects hidden sections.
+      await app.page.getByTestId('graph-wip').click()
+      await app.page.locator('[data-testid="unstaged-files"] [data-file="a.txt"]').click()
+      await app.page.getByTestId('diff-view').waitFor()
+      const rail = app.page.getByTestId('left-rail')
+      await rail.waitFor()
+      expect(await rail.locator('[data-rail-section="stashes"]').count()).toBe(0)
+      expect(await rail.locator('[data-rail-section="local"]').count()).toBe(1)
+      await app.page.keyboard.press('Escape')
+      await app.page.getByTestId('diff-view').waitFor({ state: 'detached' })
+      await app.page.getByTestId('graph-wip').click()
+
+      // Collapse Remote and Pull requests.
+      await remoteToggle.click()
+      await prToggle.click()
+      await expect.poll(() => remoteToggle.getAttribute('aria-expanded')).toBe('false')
+      await expect.poll(() => prToggle.getAttribute('aria-expanded')).toBe('false')
+
+      // Drag Worktrees header onto the top edge of Remote without toggling Worktrees' collapse state.
+      const worktreesHeader = app.page.locator('[data-section="worktrees"] > header')
+      const worktreesToggle = worktreesHeader.locator('.og-side__toggle')
+      const expandedBefore = await worktreesToggle.getAttribute('aria-expanded')
+      const fromBox = (await worktreesHeader.boundingBox())!
+      const toBox = (await remoteHeader.boundingBox())!
+
+      await app.page.mouse.move(fromBox.x + fromBox.width / 2, fromBox.y + fromBox.height / 2)
+      await app.page.mouse.down()
+      await app.page.mouse.move(toBox.x + toBox.width / 2, toBox.y + 4, { steps: 6 })
+      await app.page.mouse.up()
+
+      await expect.poll(() => sectionIds(app!.page)).toEqual(['local', 'worktrees', 'remote', 'pull-requests', 'tags'])
+      expect(await worktreesToggle.getAttribute('aria-expanded')).toBe(expandedBefore)
+
+      // Drag the splitter between Local and Tags to resize both bodies.
+      const splitter = app.page.getByTestId('section-splitter-local-tags')
+      const localBody = app.page.locator('[data-section="local"] .og-side__items')
+      const tagsBody = app.page.locator('[data-section="tags"] .og-side__items')
+      await splitter.waitFor()
+      const beforeLocal = (await localBody.boundingBox())!.height
+      const splitterBox = (await splitter.boundingBox())!
+      const sx = splitterBox.x + splitterBox.width / 2
+      const sy = splitterBox.y + splitterBox.height / 2
+
+      await app.page.mouse.move(sx, sy)
+      await app.page.mouse.down()
+      await app.page.mouse.move(sx, sy + 120, { steps: 6 })
+      await app.page.mouse.up()
+
+      await expect.poll(async () => (await localBody.boundingBox())!.height).toBeGreaterThanOrEqual(beforeLocal + 80)
+      const localHeight = (await localBody.boundingBox())!.height
+      const tagsHeight = (await tagsBody.boundingBox())!.height
+      expect(localHeight).toBeGreaterThan(tagsHeight + 120)
+
+      // Relaunch with the same profile on a second fresh repository: visibility, order, collapse states, and heights persist globally.
+      await app.close()
+      app = null
+
+      const fixture2 = await tallSidebarFixture()
+      app = await launchApp({ openPath: fixture2.dir, userDataDir })
+      await app.page.getByTestId('repo-view').waitFor()
+      await app.page.getByTestId('graph-wip').waitFor()
+
+      await expect.poll(() => sectionIds(app!.page)).toEqual(['local', 'worktrees', 'remote', 'pull-requests', 'tags'])
+      expect(await app.page.locator('[data-section="submodules"]').count()).toBe(0)
+      expect(await app.page.locator('[data-section="stash"]').count()).toBe(0)
+      expect(await app.page.locator('[data-section="remote"] > header .og-side__toggle').getAttribute('aria-expanded')).toBe('false')
+      expect(await app.page.locator('[data-section="pull requests"] > header .og-side__toggle').getAttribute('aria-expanded')).toBe('false')
+
+      const localBody2 = app.page.locator('[data-section="local"] .og-side__items')
+      const tagsBody2 = app.page.locator('[data-section="tags"] .og-side__items')
+      await expect.poll(async () => (await localBody2.boundingBox())!.height).toBeGreaterThan((await tagsBody2.boundingBox())!.height + 120)
+      const localHeight2 = (await localBody2.boundingBox())!.height
+      expect(Math.abs(localHeight2 - localHeight)).toBeLessThanOrEqual(10)
+
+      // Hide all remaining sections except Local, then verify the last visible section cannot be hidden.
+      for (const title of ['Worktrees', 'Remote', 'Pull requests', 'Tags']) {
+        await app.page.locator('[data-section="local"] > header').click({ button: 'right' })
+        await app.page.getByRole('menuitem', { name: title, exact: true }).click()
+      }
+      await expect.poll(() => sectionIds(app!.page)).toEqual(['local'])
+
+      await app.page.locator('[data-section="local"] > header').click({ button: 'right' })
+      const lastItem = app.page.getByRole('menuitem', { name: 'Local', exact: true })
+      expect(await lastItem.getAttribute('aria-disabled')).toBe('true')
+
+      // Reset restores all sections in their default order, open states, and auto-balanced heights.
+      await app.page.getByRole('menuitem', { name: 'Reset side panel layout', exact: true }).click()
+      await expect.poll(() => sectionIds(app!.page)).toEqual([
+        'local',
+        'remote',
+        'pull-requests',
+        'stash',
+        'tags',
+        'submodules',
+        'worktrees',
+      ])
+      expect(await app.page.locator('[data-section="remote"] > header .og-side__toggle').getAttribute('aria-expanded')).toBe('true')
+      expect(await app.page.locator('[data-section="pull requests"] > header .og-side__toggle').getAttribute('aria-expanded')).toBe('true')
+      await expect
+        .poll(async () => {
+          const l = (await localBody2.boundingBox())!.height
+          const t = (await tagsBody2.boundingBox())!.height
+          return Math.abs(l - t)
+        })
+        .toBeLessThanOrEqual(10)
+    } finally {
+      await app?.close()
+      app = null
+      await fs.rm(userDataDir, { recursive: true, force: true })
+    }
   })
 })

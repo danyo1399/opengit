@@ -150,6 +150,18 @@ export interface PreviewFeatureSettings {
   overlappingLinesWarning: boolean
 }
 
+/** Customization of the left side panel's sections (visibility, order, collapse states, and heights). */
+export interface LeftPanelSettings {
+  /** Section ids hidden by the user (e.g. `'submodules'`, `'tags'`). */
+  hiddenSections: string[]
+  /** Preferred ordering of section ids; sections not listed follow in their default order. */
+  sectionOrder: string[]
+  /** Explicit open/collapsed state per section id (absent falls back to the section's default). */
+  sectionOpen: Record<string, boolean>
+  /** Preferred body height in pixels per section id, from dragging section splitters. */
+  sectionHeights: Record<string, number>
+}
+
 /** Per-repository configuration for proactive target-branch conflict detection. */
 export interface ConflictPreventionRepoSettings {
   /** Whether proactive conflict detection is enabled for this repository (default true). */
@@ -204,6 +216,8 @@ export interface AppSettings {
   conflictPrevention: Record<string, ConflictPreventionRepoSettings>
   /** Experimental feature toggles (all off by default). */
   previewFeatures: PreviewFeatureSettings
+  /** Customization of the left side panel's section visibility and order. */
+  leftPanel: LeftPanelSettings
   ai: AiSettings
   agents: AgentSettings
 }

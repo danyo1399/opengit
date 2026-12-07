@@ -70,12 +70,12 @@ import {
 import {
   computeSectionHeights,
   loadExpandedRemotes,
-  loadSectionHeights,
-  loadSectionOpen,
   MIN_OPEN_BODY_HEIGHT,
+  orderSections,
+  reorderSectionOrder,
   saveExpandedRemotes,
-  saveSectionHeights,
-  saveSectionOpen,
+  toggleHiddenSection,
+  visibleSections,
   type SidebarSectionInput,
 } from '@renderer/util/sidebarLayout'
 import { useApp } from '@renderer/state/appStore'
@@ -100,8 +100,11 @@ interface SectionProps {
   action?: ReactNode
   open: boolean
   bodyHeight?: number
+  dragging?: boolean
+  dropIndicator?: 'before' | 'after' | null
   onToggle: () => void
   onMaximize?: () => void
+  onHeaderMouseDown?: (event: ReactMouseEvent) => void
   /** Opens a menu for the group as a whole, as a right-click on its header. */
   onContextMenu?: (event: ReactMouseEvent) => void
   onBodyNode?: (id: string, element: HTMLDivElement | null) => void
@@ -117,8 +120,11 @@ export function Section({
   action,
   open,
   bodyHeight,
+  dragging,
+  dropIndicator,
   onToggle,
   onMaximize,
+  onHeaderMouseDown,
   onContextMenu,
   onBodyNode,
   onMeasureNode,
@@ -127,8 +133,18 @@ export function Section({
   const bodyRef = useCallback((el: HTMLDivElement | null) => onBodyNode?.(id, el), [id, onBodyNode])
   const measureRef = useCallback((el: HTMLDivElement | null) => onMeasureNode?.(id, el), [id, onMeasureNode])
   return (
-    <section className={cx('og-side__section', open && 'og-side__section--open')} data-section={title.toLowerCase()}>
-      <header className="og-side__header" onContextMenu={onContextMenu}>
+    <section
+      className={cx(
+        'og-side__section',
+        open && 'og-side__section--open',
+        dragging && 'og-side__section--dragging',
+        dropIndicator === 'before' && 'og-side__section--drop-before',
+        dropIndicator === 'after' && 'og-side__section--drop-after',
+      )}
+      data-section={title.toLowerCase()}
+      data-section-id={id}
+    >
+      <header className="og-side__header" onContextMenu={onContextMenu} onMouseDown={onHeaderMouseDown}>
         {/* The toggle is a button in its own right, so the action button is not nested inside it. */}
         <button
           type="button"
@@ -708,21 +724,22 @@ export function LeftPanel({ onCollapse }: { onCollapse?: () => void } = {}) {
   const [gitflowActions, setGitflowActions] = useState(false)
   const gitflow = useRepo((state) => state.gitflow)
 
+  const leftPanel = useApp((state) => state.settings.leftPanel)
+  const updateSettings = useApp((state) => state.updateSettings)
+  const sectionOpen = leftPanel.sectionOpen
+  const [draftSectionHeights, setDraftSectionHeights] = useState<Record<string, number> | null>(null)
+  const sectionHeights = draftSectionHeights ?? leftPanel.sectionHeights
+
   const [folderState, setFolderState] = useState<Record<string, boolean>>(() => loadBranchFolders(repoKey, legacyPaths))
-  const [sectionOpen, setSectionOpen] = useState<Record<string, boolean>>(() => loadSectionOpen(repoKey, legacyPaths))
-  const [sectionHeights, setSectionHeights] = useState<Record<string, number>>(() => loadSectionHeights(repoKey, legacyPaths))
   const [maximized, setMaximized] = useState<{ id: string; restore: Record<string, boolean> } | null>(null)
   const [draggingSplitter, setDraggingSplitter] = useState<string | null>(null)
   const [refreshCounts, setRefreshCounts] = useState<Record<string, number>>({})
   const refreshSection = (id: string) => {
     setRefreshCounts((current) => ({ ...current, [id]: (current[id] ?? 0) + 1 }))
-    if (sectionOpen[id] === false) {
+    const currentOpen = useApp.getState().settings.leftPanel.sectionOpen
+    if (currentOpen[id] === false) {
       if (maximized !== null && maximized.id !== id) setMaximized(null)
-      setSectionOpen((current) => {
-        const next = { ...current, [id]: true }
-        saveSectionOpen(repoKey, next)
-        return next
-      })
+      void updateSettings({ leftPanel: { sectionOpen: { ...currentOpen, [id]: true } } })
     }
   }
 
@@ -732,8 +749,7 @@ export function LeftPanel({ onCollapse }: { onCollapse?: () => void } = {}) {
     mountedRepo.current = repoKey
     setExpandedRemotes(loadExpandedRemotes(repoKey))
     setFolderState(loadBranchFolders(repoKey, legacyPaths))
-    setSectionOpen(loadSectionOpen(repoKey, legacyPaths))
-    setSectionHeights(loadSectionHeights(repoKey, legacyPaths))
+    setDraftSectionHeights(null)
     setMaximized(null)
   }, [repoKey, legacyPaths])
 
@@ -1206,6 +1222,16 @@ export function LeftPanel({ onCollapse }: { onCollapse?: () => void } = {}) {
   const bodyNodesRef = useRef<Map<string, HTMLDivElement>>(new Map())
   const [containerHeight, setContainerHeight] = useState(0)
   const [contentHeights, setContentHeights] = useState<Record<string, number>>({})
+  const [sectionDrag, setSectionDrag] = useState<{ id: string; targetId: string | null; position: 'before' | 'after' } | null>(null)
+  const suppressNextToggleRef = useRef(false)
+  const dragCleanupRef = useRef<(() => void) | null>(null)
+  useEffect(() => () => dragCleanupRef.current?.(), [])
+
+  const allOrderedDescriptors = orderSections(descriptors, leftPanel.sectionOrder)
+  const visibleDescriptors = visibleSections(allOrderedDescriptors, leftPanel.hiddenSections)
+  const visibleIdSet = new Set(visibleDescriptors.map((descriptor) => descriptor.id))
+  const visibleIds = visibleDescriptors.map((descriptor) => descriptor.id)
+  const allOrderedIds = allOrderedDescriptors.map((descriptor) => descriptor.id)
 
   useEffect(() => {
     if (panelView !== 'list') {
@@ -1276,31 +1302,25 @@ export function LeftPanel({ onCollapse }: { onCollapse?: () => void } = {}) {
 
   const toggleSection = (descriptor: SectionDescriptor) => {
     if (maximized !== null && maximized.id !== descriptor.id) setMaximized(null)
-    setSectionOpen((current) => {
-      const currentlyOpen = current[descriptor.id] ?? !descriptor.defaultCollapsed
-      const next = { ...current, [descriptor.id]: !currentlyOpen }
-      saveSectionOpen(repoKey, next)
-      return next
-    })
+    const currentOpen = useApp.getState().settings.leftPanel.sectionOpen
+    const currentlyOpen = currentOpen[descriptor.id] ?? !descriptor.defaultCollapsed
+    void updateSettings({ leftPanel: { sectionOpen: { ...currentOpen, [descriptor.id]: !currentlyOpen } } })
   }
 
   const maximizeSection = (id: string) => {
     if (maximized?.id === id) {
-      const restored = maximized.restore
-      setSectionOpen(restored)
-      saveSectionOpen(repoKey, restored)
+      void updateSettings({ leftPanel: { sectionOpen: maximized.restore } })
       setMaximized(null)
       return
     }
-    const restore = maximized ? maximized.restore : { ...sectionOpen }
-    const next: Record<string, boolean> = {}
-    for (const descriptor of descriptors) next[descriptor.id] = descriptor.id === id
-    setSectionOpen(next)
-    saveSectionOpen(repoKey, next)
+    const restore = maximized ? maximized.restore : { ...useApp.getState().settings.leftPanel.sectionOpen }
+    const next: Record<string, boolean> = { ...restore }
+    for (const descriptor of visibleDescriptors) next[descriptor.id] = descriptor.id === id
+    void updateSettings({ leftPanel: { sectionOpen: next } })
     setMaximized({ id, restore })
   }
 
-  const sectionInputs: SidebarSectionInput[] = descriptors.map((descriptor) => ({
+  const sectionInputs: SidebarSectionInput[] = visibleDescriptors.map((descriptor) => ({
     id: descriptor.id,
     open: isSectionOpen(descriptor),
     contentHeight: contentHeights[descriptor.id] ?? 0,
@@ -1310,10 +1330,10 @@ export function LeftPanel({ onCollapse }: { onCollapse?: () => void } = {}) {
   const layout = useMemo(
     () => computeSectionHeights(sectionInputs, containerHeight),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [containerHeight, contentHeights, sectionOpen, sectionHeights, descriptors.map((d) => `${d.id}:${Boolean(d.defaultCollapsed)}`).join('|')],
+    [containerHeight, contentHeights, sectionOpen, sectionHeights, visibleDescriptors.map((d) => `${d.id}:${Boolean(d.defaultCollapsed)}`).join('|')],
   )
 
-  const openDescriptors = descriptors.filter((descriptor) => isSectionOpen(descriptor))
+  const openDescriptors = visibleDescriptors.filter((descriptor) => isSectionOpen(descriptor))
   const nextOpenAfter = new Map<string, SectionDescriptor>()
   for (let i = 0; i < openDescriptors.length - 1; i++) {
     nextOpenAfter.set(openDescriptors[i].id, openDescriptors[i + 1])
@@ -1332,7 +1352,8 @@ export function LeftPanel({ onCollapse }: { onCollapse?: () => void } = {}) {
     const nextMin = Math.min(contentHeights[nextId] ?? startNext, MIN_OPEN_BODY_HEIGHT)
     const prevMax = Math.max(prevMin, total - nextMin)
     const splitterKey = `${prevId}-${nextId}`
-    let latest = sectionHeights
+    let latest = useApp.getState().settings.leftPanel.sectionHeights
+    let changed = false
     setDraggingSplitter(splitterKey)
     document.body.classList.add('og-resizing-row')
 
@@ -1340,10 +1361,9 @@ export function LeftPanel({ onCollapse }: { onCollapse?: () => void } = {}) {
       const delta = moved.clientY - startY
       const newPrev = Math.round(Math.min(prevMax, Math.max(prevMin, startPrev + delta)))
       const newNext = total - newPrev
-      setSectionHeights((current) => {
-        latest = { ...current, [prevId]: newPrev, [nextId]: newNext }
-        return latest
-      })
+      changed = true
+      latest = { ...latest, [prevId]: newPrev, [nextId]: newNext }
+      setDraftSectionHeights(latest)
     }
 
     const onUp = () => {
@@ -1351,7 +1371,8 @@ export function LeftPanel({ onCollapse }: { onCollapse?: () => void } = {}) {
       window.removeEventListener('mouseup', onUp)
       document.body.classList.remove('og-resizing-row')
       setDraggingSplitter(null)
-      saveSectionHeights(repoKey, latest)
+      if (changed) void updateSettings({ leftPanel: { sectionHeights: latest } })
+      setDraftSectionHeights(null)
     }
 
     window.addEventListener('mousemove', onMove)
@@ -1359,8 +1380,163 @@ export function LeftPanel({ onCollapse }: { onCollapse?: () => void } = {}) {
   }
 
   const resetSectionHeights = () => {
-    setSectionHeights({})
-    saveSectionHeights(repoKey, {})
+    setDraftSectionHeights(null)
+    void updateSettings({ leftPanel: { sectionHeights: {} } })
+  }
+
+  const toggleSectionVisible = (id: string) => {
+    const currentHidden = useApp.getState().settings.leftPanel.hiddenSections
+    const nextHidden = toggleHiddenSection(currentHidden, id, visibleIds)
+    if (
+      nextHidden.length === currentHidden.length &&
+      nextHidden.every((item, index) => item === currentHidden[index])
+    ) {
+      return
+    }
+    if (maximized?.id === id) {
+      void updateSettings({ leftPanel: { hiddenSections: nextHidden, sectionOpen: maximized.restore } })
+      setMaximized(null)
+    } else {
+      if (maximized !== null) setMaximized(null)
+      void updateSettings({ leftPanel: { hiddenSections: nextHidden } })
+    }
+  }
+
+  const hasCustomLayout =
+    leftPanel.hiddenSections.length > 0 ||
+    leftPanel.sectionOrder.length > 0 ||
+    Object.keys(leftPanel.sectionOpen).length > 0 ||
+    Object.keys(leftPanel.sectionHeights).length > 0
+
+  const resetLeftPanelLayout = () => {
+    setDraftSectionHeights(null)
+    void updateSettings({ leftPanel: { hiddenSections: [], sectionOrder: [], sectionOpen: {}, sectionHeights: {} } })
+    setMaximized(null)
+  }
+
+  const sectionVisibilityMenu: MenuItem[] = [
+    ...allOrderedDescriptors.map((item) => {
+      const shown = visibleIdSet.has(item.id)
+      return {
+        label: item.title,
+        checked: shown,
+        disabled: shown && visibleDescriptors.length <= 1,
+        onSelect: () => toggleSectionVisible(item.id),
+      }
+    }),
+    { type: 'separator' },
+    {
+      label: 'Reset side panel layout',
+      disabled: !hasCustomLayout,
+      onSelect: resetLeftPanelLayout,
+    },
+  ]
+
+  const startSectionDrag = (fromId: string, event: ReactMouseEvent) => {
+    if (event.button !== 0 || visibleDescriptors.length <= 1) return
+    if ((event.target as Element).closest('.og-side__header-action')) return
+    dragCleanupRef.current?.()
+    const startX = event.clientX
+    const startY = event.clientY
+    let active = false
+    let latestTarget: { targetId: string; position: 'before' | 'after' } | null = null
+
+    const onMove = (moved: MouseEvent) => {
+      if (!active) {
+        if (Math.hypot(moved.clientX - startX, moved.clientY - startY) < 6) return
+        active = true
+        document.body.classList.add('og-dragging-section')
+      }
+      const container = sectionsRef.current
+      const elements = container ? Array.from(container.querySelectorAll<HTMLElement>('[data-section-id]')) : []
+      const items = elements
+        .map((el) => ({ id: el.dataset.sectionId ?? '', rect: el.getBoundingClientRect() }))
+        .filter((item) => item.id !== '')
+      let candidate: { targetId: string; position: 'before' | 'after' } | null = null
+      if (items.length > 0) {
+        if (moved.clientY <= items[0].rect.top) {
+          candidate = { targetId: items[0].id, position: 'before' }
+        } else if (moved.clientY >= items[items.length - 1].rect.bottom) {
+          candidate = { targetId: items[items.length - 1].id, position: 'after' }
+        } else {
+          let matched = items.find((item) => moved.clientY >= item.rect.top && moved.clientY <= item.rect.bottom)
+          if (!matched) {
+            let bestDist = Infinity
+            for (const item of items) {
+              const mid = item.rect.top + item.rect.height / 2
+              const dist = Math.abs(moved.clientY - mid)
+              if (dist < bestDist) {
+                bestDist = dist
+                matched = item
+              }
+            }
+          }
+          if (matched) {
+            const mid = matched.rect.top + matched.rect.height / 2
+            candidate = { targetId: matched.id, position: moved.clientY < mid ? 'before' : 'after' }
+          }
+        }
+      }
+      if (
+        candidate &&
+        reorderSectionOrder(
+          useApp.getState().settings.leftPanel.sectionOrder,
+          allOrderedIds,
+          visibleIds,
+          fromId,
+          candidate.targetId,
+          candidate.position,
+        ) !== null
+      ) {
+        latestTarget = candidate
+      } else {
+        latestTarget = null
+      }
+      setSectionDrag({ id: fromId, targetId: latestTarget?.targetId ?? null, position: latestTarget?.position ?? 'before' })
+    }
+
+    const cleanup = () => {
+      window.removeEventListener('mousemove', onMove)
+      window.removeEventListener('mouseup', onUp)
+      window.removeEventListener('keydown', onKeyDown, true)
+      document.body.classList.remove('og-dragging-section')
+      setSectionDrag(null)
+      dragCleanupRef.current = null
+    }
+
+    const onKeyDown = (keyEvent: KeyboardEvent) => {
+      if (keyEvent.key === 'Escape') {
+        keyEvent.preventDefault()
+        keyEvent.stopPropagation()
+        cleanup()
+      }
+    }
+
+    const onUp = () => {
+      cleanup()
+      if (active) {
+        suppressNextToggleRef.current = true
+        setTimeout(() => {
+          suppressNextToggleRef.current = false
+        }, 0)
+        if (latestTarget) {
+          const nextOrder = reorderSectionOrder(
+            useApp.getState().settings.leftPanel.sectionOrder,
+            allOrderedIds,
+            visibleIds,
+            fromId,
+            latestTarget.targetId,
+            latestTarget.position,
+          )
+          if (nextOrder) void updateSettings({ leftPanel: { sectionOrder: nextOrder } })
+        }
+      }
+    }
+
+    dragCleanupRef.current = cleanup
+    window.addEventListener('mousemove', onMove)
+    window.addEventListener('mouseup', onUp)
+    window.addEventListener('keydown', onKeyDown, true)
   }
 
   return (
@@ -1430,8 +1606,16 @@ export function LeftPanel({ onCollapse }: { onCollapse?: () => void } = {}) {
       {panelView === 'agents' ? (
         <AgentsPanel />
       ) : (
-        <div ref={sectionsRef} className={cx('og-side__sections', layout.overflow && 'og-side__sections--overflow')}>
-          {descriptors.map((descriptor) => {
+        <div
+          ref={sectionsRef}
+          className={cx('og-side__sections', layout.overflow && 'og-side__sections--overflow')}
+          onContextMenu={(event) => {
+            if ((event.target as Element).closest('.og-side__section')) return
+            event.preventDefault()
+            openContextMenu(event, tidy(sectionVisibilityMenu))
+          }}
+        >
+          {visibleDescriptors.map((descriptor) => {
             const open = isSectionOpen(descriptor)
             const nextOpen = open ? nextOpenAfter.get(descriptor.id) : undefined
             const splitterKey = nextOpen ? `${descriptor.id}-${nextOpen.id}` : null
@@ -1442,6 +1626,8 @@ export function LeftPanel({ onCollapse }: { onCollapse?: () => void } = {}) {
                 label: maximized?.id === descriptor.id ? 'Restore sections' : 'Maximize section',
                 onSelect: () => maximizeSection(descriptor.id),
               },
+              { type: 'separator' as const },
+              ...sectionVisibilityMenu,
             ])
             return (
               <Fragment key={descriptor.id}>
@@ -1452,8 +1638,17 @@ export function LeftPanel({ onCollapse }: { onCollapse?: () => void } = {}) {
                   action={descriptor.action}
                   open={open}
                   bodyHeight={layout.heights[descriptor.id]}
-                  onToggle={() => toggleSection(descriptor)}
+                  dragging={sectionDrag?.id === descriptor.id}
+                  dropIndicator={sectionDrag?.targetId === descriptor.id ? sectionDrag.position : null}
+                  onToggle={() => {
+                    if (suppressNextToggleRef.current) {
+                      suppressNextToggleRef.current = false
+                      return
+                    }
+                    toggleSection(descriptor)
+                  }}
                   onMaximize={() => maximizeSection(descriptor.id)}
+                  onHeaderMouseDown={(event) => startSectionDrag(descriptor.id, event)}
                   onContextMenu={(event) => {
                     event.preventDefault()
                     openContextMenu(event, headerMenu)

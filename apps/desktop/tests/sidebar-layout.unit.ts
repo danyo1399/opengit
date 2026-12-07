@@ -3,14 +3,14 @@ import {
   computeSectionHeights,
   loadAgentsGroupCollapsed,
   loadExpandedRemotes,
-  loadSectionHeights,
-  loadSectionOpen,
   MIN_OPEN_BODY_HEIGHT,
+  orderSections,
+  reorderSectionOrder,
   saveAgentsGroupCollapsed,
   saveExpandedRemotes,
-  saveSectionHeights,
-  saveSectionOpen,
   SECTION_HEADER_HEIGHT,
+  toggleHiddenSection,
+  visibleSections,
 } from '@renderer/util/sidebarLayout'
 
 describe('computeSectionHeights', () => {
@@ -125,58 +125,6 @@ describe('sidebar section persistence', () => {
       },
     })
     try {
-      saveSectionOpen('/repo', { local: true, remote: false })
-      expect(loadSectionOpen('/repo')).toEqual({ local: true, remote: false })
-      saveSectionOpen('/repo', {})
-      expect(loadSectionOpen('/repo')).toEqual({})
-
-      saveSectionHeights('/repo', { local: 180, remote: 140 })
-      expect(loadSectionHeights('/repo')).toEqual({ local: 180, remote: 140 })
-      store.set('opengit.left-section-heights:/repo', JSON.stringify({ local: 20, remote: 'bad', ok: 100 }))
-      expect(loadSectionHeights('/repo')).toEqual({ ok: 100 })
-      saveSectionHeights('/repo', {})
-      expect(loadSectionHeights('/repo')).toEqual({})
-
-      // Normalizes trailing slashes via pathKey so different forms share storage.
-      saveSectionOpen('/repo/.git/', { local: true, stash: false })
-      expect(loadSectionOpen('/repo/.git')).toEqual({ local: true, stash: false })
-      saveSectionHeights('/repo/.git/', { local: 210 })
-      expect(loadSectionHeights('/repo/.git')).toEqual({ local: 210 })
-
-      // Migrates legacy per-worktree section open and height states into canonical commonDir,
-      // preferring repoPath over mainWorktreePath and removing migrated legacy keys.
-      store.set('opengit.left-sections:/repo', JSON.stringify({ remote: false }))
-      store.set('opengit.left-sections:/repo.worktrees/wt-1', JSON.stringify({ 'pull-requests': false, stash: false }))
-      expect(loadSectionOpen('/repo/.git/worktrees-shared', ['/repo.worktrees/wt-1', '/repo'])).toEqual({
-        'pull-requests': false,
-        stash: false,
-      })
-      expect(store.has('opengit.left-sections:/repo.worktrees/wt-1')).toBe(false)
-      expect(store.has('opengit.left-sections:/repo')).toBe(false)
-      expect(store.get('opengit.left-sections:/repo/.git/worktrees-shared')).toBe(
-        JSON.stringify({ 'pull-requests': false, stash: false }),
-      )
-
-      // Legacy keys do not overwrite an already-present canonical entry.
-      store.set('opengit.left-sections:/repo.worktrees/wt-2', JSON.stringify({ local: false }))
-      expect(loadSectionOpen('/repo/.git/worktrees-shared', ['/repo.worktrees/wt-2'])).toEqual({
-        'pull-requests': false,
-        stash: false,
-      })
-
-      // Migrates legacy heights from mainWorktreePath when opened via a linked worktree.
-      store.set('opengit.left-section-heights:/repo-main', JSON.stringify({ local: 240, remote: 120 }))
-      expect(loadSectionHeights('/repo-main/.git', ['/repo-main.worktrees/wt-1', '/repo-main'])).toEqual({
-        local: 240,
-        remote: 120,
-      })
-      expect(store.has('opengit.left-section-heights:/repo-main')).toBe(false)
-      expect(store.get('opengit.left-section-heights:/repo-main/.git')).toBe(JSON.stringify({ local: 240, remote: 120 }))
-
-      // Malformed canonical JSON returns empty without throwing.
-      store.set('opengit.left-sections:/broken/.git', '{bad json')
-      expect(loadSectionOpen('/broken/.git')).toEqual({})
-
       // Remote-group expanded/collapsed state round-trips, filters bad values, and deletes when empty.
       saveExpandedRemotes('/repo/.git/', { origin: false, upstream: true })
       expect(loadExpandedRemotes('/repo/.git')).toEqual({ origin: false, upstream: true })
@@ -198,5 +146,74 @@ describe('sidebar section persistence', () => {
     } finally {
       Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: originalStorage })
     }
+  })
+})
+
+describe('left panel section customization helpers', () => {
+  const sample = [{ id: 'local' }, { id: 'remote' }, { id: 'stash' }, { id: 'tags' }, { id: 'worktrees' }]
+
+  it('orders sections by savedOrder while skipping unknown ids and appending new sections', () => {
+    expect(orderSections(sample, []).map((s) => s.id)).toEqual(['local', 'remote', 'stash', 'tags', 'worktrees'])
+    expect(orderSections(sample, ['worktrees', 'unknown', 'tags', 'worktrees', 'local']).map((s) => s.id)).toEqual([
+      'worktrees',
+      'tags',
+      'local',
+      'remote',
+      'stash',
+    ])
+  })
+
+  it('filters hidden sections while keeping at least one section visible', () => {
+    expect(visibleSections(sample, ['stash', 'tags']).map((s) => s.id)).toEqual(['local', 'remote', 'worktrees'])
+    // Hiding every section falls back to 'local' (or first section when 'local' is absent).
+    expect(visibleSections(sample, ['local', 'remote', 'stash', 'tags', 'worktrees']).map((s) => s.id)).toEqual(['local'])
+    expect(visibleSections([{ id: 'remote' }, { id: 'tags' }], ['remote', 'tags']).map((s) => s.id)).toEqual(['remote'])
+  })
+
+  it('toggles visibility and refuses to hide the last remaining visible section', () => {
+    expect(toggleHiddenSection([], 'tags', ['local', 'remote', 'tags'])).toEqual(['tags'])
+    expect(toggleHiddenSection(['tags'], 'tags', ['local', 'remote'])).toEqual([])
+    expect(toggleHiddenSection(['remote', 'tags'], 'local', ['local'])).toEqual(['remote', 'tags'])
+  })
+
+  it('reorders sections while preserving absent section positions and ignoring visual no-ops', () => {
+    // Move worktrees before remote.
+    expect(
+      reorderSectionOrder(
+        [],
+        ['local', 'remote', 'stash', 'tags', 'worktrees'],
+        ['local', 'remote', 'stash', 'tags', 'worktrees'],
+        'worktrees',
+        'remote',
+        'before',
+      ),
+    ).toEqual(['local', 'worktrees', 'remote', 'stash', 'tags'])
+
+    // Preserves saved positions of repo-conditional sections absent in the current repo (e.g. 'issues').
+    expect(
+      reorderSectionOrder(
+        ['local', 'issues', 'remote', 'tags'],
+        ['local', 'remote', 'tags', 'worktrees'],
+        ['local', 'remote', 'tags', 'worktrees'],
+        'worktrees',
+        'remote',
+        'before',
+      ),
+    ).toEqual(['local', 'issues', 'worktrees', 'remote', 'tags'])
+
+    // Returns null for self-drops or visual no-ops (even across hidden sections).
+    expect(reorderSectionOrder([], ['local', 'remote', 'tags'], ['local', 'remote', 'tags'], 'local', 'local', 'before')).toBeNull()
+    expect(reorderSectionOrder([], ['local', 'remote', 'tags'], ['local', 'remote', 'tags'], 'local', 'remote', 'before')).toBeNull()
+    expect(reorderSectionOrder([], ['local', 'remote', 'tags'], ['local', 'remote', 'tags'], 'remote', 'local', 'after')).toBeNull()
+    expect(
+      reorderSectionOrder(
+        ['local', 'hidden-sec', 'remote', 'tags'],
+        ['local', 'hidden-sec', 'remote', 'tags'],
+        ['local', 'remote', 'tags'],
+        'local',
+        'remote',
+        'before',
+      ),
+    ).toBeNull()
   })
 })

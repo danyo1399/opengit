@@ -10,6 +10,7 @@ import type {
   ConflictPreventionRepoSettings,
   CustomTerminalConfig,
   GraphSettings,
+  LeftPanelSettings,
   PreviewFeatureSettings,
   ThemeId,
 } from './types'
@@ -18,12 +19,13 @@ import { DEFAULT_IGNORED_ARTIFACT_PATTERNS, normalizeIgnoredArtifactPatterns } f
 export { DEFAULT_IGNORED_ARTIFACT_PATTERNS, normalizeIgnoredArtifactPatterns }
 
 /** A settings update: every part is optional, including the nested groups. */
-export type SettingsPatch = Partial<Omit<AppSettings, 'graph' | 'ai' | 'agents' | 'customTerminal' | 'previewFeatures'>> & {
+export type SettingsPatch = Partial<Omit<AppSettings, 'graph' | 'ai' | 'agents' | 'customTerminal' | 'previewFeatures' | 'leftPanel'>> & {
   graph?: Partial<GraphSettings>
   ai?: Partial<AiSettings>
   agents?: Partial<AgentSettings>
   customTerminal?: Partial<CustomTerminalConfig>
   previewFeatures?: Partial<PreviewFeatureSettings>
+  leftPanel?: Partial<LeftPanelSettings>
 }
 
 /** `current` with `patch` on top, the nested groups merged key by key. */
@@ -39,6 +41,10 @@ export function mergeSettings(current: AppSettings, patch: SettingsPatch): AppSe
   }
   const conflictPrevention =
     patch.conflictPrevention !== undefined ? normalizeConflictPrevention(patch.conflictPrevention) : current.conflictPrevention
+  const leftPanel = normalizeLeftPanelSettings({
+    ...current.leftPanel,
+    ...(patch.leftPanel ?? {}),
+  })
   return {
     ...current,
     ...patch,
@@ -48,6 +54,7 @@ export function mergeSettings(current: AppSettings, patch: SettingsPatch): AppSe
     conflictPrevention,
     customTerminal: { ...current.customTerminal, ...(patch.customTerminal ?? {}) },
     previewFeatures: { ...current.previewFeatures, ...(patch.previewFeatures ?? {}) },
+    leftPanel,
   }
 }
 
@@ -62,6 +69,17 @@ export interface PreviewFeatureDescriptor {
 /** Default state for all experimental preview features (every toggle off by default). */
 export const DEFAULT_PREVIEW_FEATURES: PreviewFeatureSettings = {
   overlappingLinesWarning: false,
+}
+
+/** Minimum body height in pixels for an expanded left panel section. */
+export const MIN_LEFT_PANEL_SECTION_HEIGHT = 48
+
+/** Default left side panel customization (all sections shown in default order). */
+export const DEFAULT_LEFT_PANEL_SETTINGS: LeftPanelSettings = {
+  hiddenSections: [],
+  sectionOrder: [],
+  sectionOpen: {},
+  sectionHeights: {},
 }
 
 /** Registry of experimental preview feature toggles rendered on Preferences > Preview features. */
@@ -168,6 +186,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   predictTargetConflicts: true,
   conflictPrevention: {},
   previewFeatures: DEFAULT_PREVIEW_FEATURES,
+  leftPanel: DEFAULT_LEFT_PANEL_SETTINGS,
   ai: DEFAULT_AI_SETTINGS,
   agents: {
     showWorktreeWip: true,
@@ -485,6 +504,56 @@ export function normalizePreviewFeatures(raw: unknown): PreviewFeatureSettings {
       typeof obj.overlappingLinesWarning === 'boolean'
         ? obj.overlappingLinesWarning
         : DEFAULT_PREVIEW_FEATURES.overlappingLinesWarning,
+  }
+}
+
+function normalizeStringIdList(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return []
+  const seen = new Set<string>()
+  const result: string[] = []
+  for (const item of raw) {
+    if (typeof item !== 'string') continue
+    const id = item.trim()
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    result.push(id)
+  }
+  return result
+}
+
+function normalizeSectionOpen(raw: unknown): Record<string, boolean> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  const result: Record<string, boolean> = {}
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    const key = k.trim()
+    if (key && typeof v === 'boolean') result[key] = v
+  }
+  return result
+}
+
+function normalizeSectionHeights(raw: unknown): Record<string, number> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  const result: Record<string, number> = {}
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    const key = k.trim()
+    if (key && typeof v === 'number' && Number.isFinite(v) && v >= MIN_LEFT_PANEL_SECTION_HEIGHT) {
+      result[key] = Math.round(v)
+    }
+  }
+  return result
+}
+
+/** Normalize left side panel visibility, ordering, collapse, and height settings from disk. */
+export function normalizeLeftPanelSettings(raw: unknown): LeftPanelSettings {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { hiddenSections: [], sectionOrder: [], sectionOpen: {}, sectionHeights: {} }
+  }
+  const obj = raw as Record<string, unknown>
+  return {
+    hiddenSections: normalizeStringIdList(obj.hiddenSections),
+    sectionOrder: normalizeStringIdList(obj.sectionOrder),
+    sectionOpen: normalizeSectionOpen(obj.sectionOpen),
+    sectionHeights: normalizeSectionHeights(obj.sectionHeights),
   }
 }
 

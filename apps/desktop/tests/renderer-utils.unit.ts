@@ -33,6 +33,7 @@ import { changesPatchFileName } from '../src/renderer/src/util/patchFileName'
 import { computeAutoGrowHeight } from '../src/renderer/src/util/textarea'
 import {
   DEFAULT_CONFLICT_PREVENTION_REPO,
+  DEFAULT_LEFT_PANEL_SETTINGS,
   DEFAULT_PREVIEW_FEATURES,
   DEFAULT_SETTINGS,
   PREVIEW_FEATURES,
@@ -41,6 +42,7 @@ import {
   conflictPreventionFor,
   mergeSettings,
   normalizeConflictPrevention,
+  normalizeLeftPanelSettings,
   normalizePreviewFeatures,
   parseBaseBranchPatternsText,
   stepZoom,
@@ -758,6 +760,99 @@ describe('preview features settings', () => {
       previewFeatures: { overlappingLinesWarning: false },
     })
     expect(disabled.previewFeatures.overlappingLinesWarning).toBe(false)
+  })
+})
+
+describe('leftPanel settings helpers', () => {
+  it('defaults to empty hiddenSections, sectionOrder, sectionOpen, and sectionHeights', () => {
+    expect(DEFAULT_LEFT_PANEL_SETTINGS).toEqual({
+      hiddenSections: [],
+      sectionOrder: [],
+      sectionOpen: {},
+      sectionHeights: {},
+    })
+    expect(DEFAULT_SETTINGS.leftPanel).toEqual({
+      hiddenSections: [],
+      sectionOrder: [],
+      sectionOpen: {},
+      sectionHeights: {},
+    })
+  })
+
+  it('normalizes malformed inputs, trims whitespace, validates collapse/heights, and deduplicates ids', () => {
+    expect(normalizeLeftPanelSettings(null)).toEqual({
+      hiddenSections: [],
+      sectionOrder: [],
+      sectionOpen: {},
+      sectionHeights: {},
+    })
+    expect(normalizeLeftPanelSettings(undefined)).toEqual({
+      hiddenSections: [],
+      sectionOrder: [],
+      sectionOpen: {},
+      sectionHeights: {},
+    })
+    expect(normalizeLeftPanelSettings([])).toEqual({
+      hiddenSections: [],
+      sectionOrder: [],
+      sectionOpen: {},
+      sectionHeights: {},
+    })
+    expect(
+      normalizeLeftPanelSettings({
+        hiddenSections: [' tags ', '', 123, 'tags', 'submodules'],
+        sectionOrder: ['worktrees', '  ', null, 'local', 'worktrees'],
+        sectionOpen: { ' remote ': false, local: true, bad: 'yes', '': false },
+        sectionHeights: { ' local ': 180.6, tags: 20, remote: Number.NaN, stash: Infinity, bad: '100', '': 120 },
+      }),
+    ).toEqual({
+      hiddenSections: ['tags', 'submodules'],
+      sectionOrder: ['worktrees', 'local'],
+      sectionOpen: { remote: false, local: true },
+      sectionHeights: { local: 181 },
+    })
+  })
+
+  it('merges partial leftPanel updates without clobbering sibling fields', () => {
+    const withHidden = mergeSettings(DEFAULT_SETTINGS, {
+      leftPanel: { hiddenSections: ['tags', 'submodules'] },
+    })
+    expect(withHidden.leftPanel).toEqual({
+      hiddenSections: ['tags', 'submodules'],
+      sectionOrder: [],
+      sectionOpen: {},
+      sectionHeights: {},
+    })
+
+    const withOrder = mergeSettings(withHidden, {
+      leftPanel: { sectionOrder: ['worktrees', 'local'] },
+    })
+    expect(withOrder.leftPanel).toEqual({
+      hiddenSections: ['tags', 'submodules'],
+      sectionOrder: ['worktrees', 'local'],
+      sectionOpen: {},
+      sectionHeights: {},
+    })
+
+    const withOpenAndHeights = mergeSettings(withOrder, {
+      leftPanel: { sectionOpen: { remote: false }, sectionHeights: { local: 220, tags: 110 } },
+    })
+    expect(withOpenAndHeights.leftPanel).toEqual({
+      hiddenSections: ['tags', 'submodules'],
+      sectionOrder: ['worktrees', 'local'],
+      sectionOpen: { remote: false },
+      sectionHeights: { local: 220, tags: 110 },
+    })
+
+    const resetHeights = mergeSettings(withOpenAndHeights, {
+      leftPanel: { sectionHeights: {} },
+    })
+    expect(resetHeights.leftPanel).toEqual({
+      hiddenSections: ['tags', 'submodules'],
+      sectionOrder: ['worktrees', 'local'],
+      sectionOpen: { remote: false },
+      sectionHeights: {},
+    })
   })
 })
 

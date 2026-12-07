@@ -10,6 +10,7 @@ import {
   normalizeAutoInstalledPlugins,
   normalizeConflictPrevention,
   normalizeCustomTerminal,
+  normalizeLeftPanelSettings,
   normalizePreviewFeatures,
   themeBackgroundColor,
   validZoom,
@@ -104,6 +105,7 @@ export async function loadSettings(): Promise<AppSettings> {
     customTerminal: normalizeCustomTerminal(rest.customTerminal),
     conflictPrevention: normalizeConflictPrevention(rest.conflictPrevention),
     previewFeatures: normalizePreviewFeatures(rest.previewFeatures),
+    leftPanel: normalizeLeftPanelSettings(rest.leftPanel),
     graph,
     ai: normalizedAi,
     agents: {

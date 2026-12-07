@@ -256,6 +256,7 @@
 }
 
 .og-side__section {
+  position: relative;
   flex: 0 0 auto;
   display: flex;
   flex-direction: column;
@@ -269,6 +270,37 @@
 
 .og-side__section--open {
   overflow: hidden;
+}
+
+.og-side__section--dragging {
+  opacity: 0.45;
+}
+
+.og-side__section--drop-before::before,
+.og-side__section--drop-after::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: var(--accent);
+  border-radius: 1px;
+  pointer-events: none;
+  z-index: 4;
+}
+
+.og-side__section--drop-before::before {
+  top: 0;
+}
+
+.og-side__section--drop-after::after {
+  bottom: 0;
+}
+
+body.og-dragging-section,
+body.og-dragging-section * {
+  cursor: grabbing !important;
+  user-select: none !important;
 }
 
 .og-side__header {

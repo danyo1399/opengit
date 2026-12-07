@@ -1,8 +1,9 @@
 /** Sticky split-pane height allocator and persistence for the left panel sections. */
+import { MIN_LEFT_PANEL_SECTION_HEIGHT } from '@shared/settings'
 import { pathKey } from '@renderer/util/paths'
 
 export const SECTION_HEADER_HEIGHT = 27
-export const MIN_OPEN_BODY_HEIGHT = 48
+export const MIN_OPEN_BODY_HEIGHT = MIN_LEFT_PANEL_SECTION_HEIGHT
 
 export interface SidebarSectionInput {
   id: string
@@ -144,8 +145,6 @@ export function computeSectionHeights(sections: readonly SidebarSectionInput[], 
   return { heights, overflow: false }
 }
 
-const OPEN_PREFIX = 'opengit.left-sections:'
-const HEIGHT_PREFIX = 'opengit.left-section-heights:'
 const REMOTES_PREFIX = 'opengit.left-remotes:'
 const AGENTS_GROUPS_PREFIX = 'opengit.agents-groups:'
 
@@ -162,67 +161,13 @@ function parseBooleanRecord(raw: unknown): Record<string, boolean> {
   return out
 }
 
-function parseHeightRecord(raw: unknown): Record<string, number> {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
-  const out: Record<string, number> = {}
-  for (const [k, v] of Object.entries(raw)) {
-    if (typeof v === 'number' && Number.isFinite(v) && v >= MIN_OPEN_BODY_HEIGHT) out[k] = Math.round(v)
-  }
-  return out
-}
-
-function loadRecordWithMigration<T extends Record<string, unknown>>(
-  prefix: string,
-  repoKey: string,
-  parse: (raw: unknown) => T,
-  legacyPaths?: readonly (string | null | undefined)[],
-): T {
-  const empty = {} as T
+function loadBooleanRecord(prefix: string, repoKey: string): Record<string, boolean> {
   try {
-    const canonicalKey = keyFor(prefix, repoKey)
-    const canonicalRaw = localStorage.getItem(canonicalKey)
-    if (canonicalRaw !== null) {
-      try {
-        return parse(JSON.parse(canonicalRaw))
-      } catch {
-        return empty
-      }
-    }
-
-    if (legacyPaths && legacyPaths.length > 0) {
-      const candidates: string[] = []
-      const seen = new Set<string>([canonicalKey])
-      for (const legacyPath of legacyPaths) {
-        if (!legacyPath) continue
-        for (const candidate of [`${prefix}${legacyPath}`, keyFor(prefix, legacyPath)]) {
-          if (seen.has(candidate)) continue
-          seen.add(candidate)
-          candidates.push(candidate)
-        }
-      }
-
-      let migrated: T | null = null
-      for (const candidateKey of candidates) {
-        const legacyRaw = localStorage.getItem(candidateKey)
-        if (legacyRaw === null) continue
-        localStorage.removeItem(candidateKey)
-        if (migrated !== null) continue
-        try {
-          const parsed = parse(JSON.parse(legacyRaw))
-          if (Object.keys(parsed).length > 0) migrated = parsed
-        } catch {
-          // Ignore malformed legacy payload, still remove the stale key.
-        }
-      }
-      if (migrated !== null) {
-        localStorage.setItem(canonicalKey, JSON.stringify(migrated))
-        return migrated
-      }
-    }
-
-    return empty
+    const raw = localStorage.getItem(keyFor(prefix, repoKey))
+    if (raw === null) return {}
+    return parseBooleanRecord(JSON.parse(raw))
   } catch {
-    return empty
+    return {}
   }
 }
 
@@ -236,24 +181,8 @@ function saveRecord(prefix: string, repoKey: string, state: Record<string, unkno
   }
 }
 
-export function loadSectionOpen(repoKey: string, legacyPaths?: readonly (string | null | undefined)[]): Record<string, boolean> {
-  return loadRecordWithMigration(OPEN_PREFIX, repoKey, parseBooleanRecord, legacyPaths)
-}
-
-export function saveSectionOpen(repoKey: string, state: Record<string, boolean>): void {
-  saveRecord(OPEN_PREFIX, repoKey, state)
-}
-
-export function loadSectionHeights(repoKey: string, legacyPaths?: readonly (string | null | undefined)[]): Record<string, number> {
-  return loadRecordWithMigration(HEIGHT_PREFIX, repoKey, parseHeightRecord, legacyPaths)
-}
-
-export function saveSectionHeights(repoKey: string, heights: Record<string, number>): void {
-  saveRecord(HEIGHT_PREFIX, repoKey, heights)
-}
-
 export function loadExpandedRemotes(repoKey: string): Record<string, boolean> {
-  return loadRecordWithMigration(REMOTES_PREFIX, repoKey, parseBooleanRecord)
+  return loadBooleanRecord(REMOTES_PREFIX, repoKey)
 }
 
 export function saveExpandedRemotes(repoKey: string, state: Record<string, boolean>): void {
@@ -289,4 +218,89 @@ export function saveAgentsGroupCollapsed(repoKey: string, state: AgentsGroupColl
   } catch {
     // Storage that is full or refused costs group collapse persistence, nothing else.
   }
+}
+
+/** Order `sections` according to `savedOrder`, appending any new or unlisted sections in their original order. */
+export function orderSections<T extends { id: string }>(sections: readonly T[], savedOrder: readonly string[]): T[] {
+  if (savedOrder.length === 0) return [...sections]
+  const byId = new Map<string, T>()
+  for (const section of sections) byId.set(section.id, section)
+  const seen = new Set<string>()
+  const ordered: T[] = []
+  for (const id of savedOrder) {
+    if (seen.has(id)) continue
+    const section = byId.get(id)
+    if (!section) continue
+    seen.add(id)
+    ordered.push(section)
+  }
+  for (const section of sections) {
+    if (!seen.has(section.id)) ordered.push(section)
+  }
+  return ordered
+}
+
+/** Filter out `hiddenSections` while guaranteeing at least one section remains visible when `orderedSections` is non-empty. */
+export function visibleSections<T extends { id: string }>(orderedSections: readonly T[], hiddenSections: readonly string[]): T[] {
+  if (hiddenSections.length === 0) return [...orderedSections]
+  const hidden = new Set(hiddenSections)
+  const visible = orderedSections.filter((section) => !hidden.has(section.id))
+  if (visible.length === 0 && orderedSections.length > 0) {
+    return [orderedSections.find((section) => section.id === 'local') ?? orderedSections[0]]
+  }
+  return visible
+}
+
+/** Toggle `id` in `hiddenSections`, refusing to hide the last visible section. */
+export function toggleHiddenSection(hiddenSections: readonly string[], id: string, visibleIds: readonly string[]): string[] {
+  if (hiddenSections.includes(id)) {
+    return hiddenSections.filter((item) => item !== id)
+  }
+  if (visibleIds.length <= 1 && visibleIds.includes(id)) {
+    return [...hiddenSections]
+  }
+  return [...hiddenSections, id]
+}
+
+/**
+ * Move `fromId` before or after `toId` within the saved section ordering while preserving
+ * positions of sections absent in the current repository. Returns `null` when the move is
+ * invalid or a visual no-op.
+ */
+export function reorderSectionOrder(
+  savedOrder: readonly string[],
+  allOrderedIds: readonly string[],
+  visibleIds: readonly string[],
+  fromId: string,
+  toId: string,
+  position: 'before' | 'after',
+): string[] | null {
+  if (fromId === toId) return null
+  const seen = new Set<string>()
+  const base: string[] = []
+  for (const id of savedOrder) {
+    if (!seen.has(id)) {
+      seen.add(id)
+      base.push(id)
+    }
+  }
+  for (const id of allOrderedIds) {
+    if (!seen.has(id)) {
+      seen.add(id)
+      base.push(id)
+    }
+  }
+  if (!base.includes(fromId) || !base.includes(toId)) return null
+
+  const withoutFrom = base.filter((id) => id !== fromId)
+  const targetIndex = withoutFrom.indexOf(toId)
+  const insertAt = position === 'before' ? targetIndex : targetIndex + 1
+  const next = [...withoutFrom.slice(0, insertAt), fromId, ...withoutFrom.slice(insertAt)]
+
+  const nextIndex = new Map<string, number>()
+  next.forEach((id, idx) => nextIndex.set(id, idx))
+  const afterVisible = [...visibleIds].sort((a, b) => (nextIndex.get(a) ?? 0) - (nextIndex.get(b) ?? 0))
+  if (afterVisible.every((id, idx) => id === visibleIds[idx])) return null
+
+  return next
 }
