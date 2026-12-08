@@ -2673,14 +2673,17 @@ setInterval(() => {
       const activity = (): Promise<string | null> => sessionRow.getAttribute('data-activity')
       const sessionText = (): Promise<string> => sessionRow.getByTestId('agent-session-state').innerText()
 
-      // 1. Ready and working stay in Running.
+      // 1. Freshly started (`ready`) stays in Needs attention until a prompt is submitted (`working`).
       await expect.poll(activity, { timeout: 20_000 }).toBe('ready')
-      await expect.poll(() => page.getByTestId('agents-running-group').innerText()).toBe('Running (1)')
+      await expect.poll(() => page.getByTestId('agents-attention-group').innerText()).toBe('Needs attention (1)')
+      await expect.poll(() => page.getByTestId('agents-running-group').count()).toBe(0)
       await expect.poll(() => page.getByTestId('agents-settled-group').innerText()).toBe('Settled (1)')
 
       await fs.writeFile(workingFile, '')
       await expect.poll(activity, { timeout: 15_000 }).toBe('working')
+      await expect.poll(() => page.getByTestId('agents-attention-group').count()).toBe(0)
       await expect.poll(() => page.getByTestId('agents-running-group').innerText()).toBe('Running (1)')
+      await expect.poll(() => page.getByTestId('agents-settled-group').innerText()).toBe('Settled (1)')
       expect(await unchangedCard.getAttribute('data-settled')).toBeNull()
 
       // 2. Stopping as Done on an unchanged branch moves the card to Needs attention, NOT Settled or Merged into main.
@@ -2751,18 +2754,20 @@ setInterval(() => {
       const activity = (): Promise<string | null> => sessionRow.getAttribute('data-activity')
       const sessionText = (): Promise<string> => sessionRow.getByTestId('agent-session-state').innerText()
 
-      // 1. Freshly started (`ready`) stays in Running.
+      // 1. Freshly started (`ready`) needs user input to begin, so it stays in Needs attention.
       await expect.poll(activity, { timeout: 20_000 }).toBe('ready')
-      await expect.poll(() => page.getByTestId('agents-attention-group').innerText()).toBe('Needs attention (1)')
-      await expect.poll(() => page.getByTestId('agents-running-group').innerText()).toBe('Running (1)')
+      await expect.poll(() => page.getByTestId('agents-attention-group').innerText()).toBe('Needs attention (2)')
+      await expect.poll(() => page.getByTestId('agents-running-group').count()).toBe(0)
       await expect.poll(() => page.getByTestId('agents-settled-group').innerText()).toBe('Settled (1)')
       expect(await doneCard.getAttribute('data-settled')).toBeNull()
       expect(await doneCard.getByTestId('worktree-settled-merged').count()).toBe(0)
 
-      // 2. Actively working stays in Running.
+      // 2. Actively working moves it into Running.
       await fs.writeFile(workingFile, '')
       await expect.poll(activity, { timeout: 15_000 }).toBe('working')
+      await expect.poll(() => page.getByTestId('agents-attention-group').innerText()).toBe('Needs attention (1)')
       await expect.poll(() => page.getByTestId('agents-running-group').innerText()).toBe('Running (1)')
+      await expect.poll(() => page.getByTestId('agents-settled-group').innerText()).toBe('Settled (1)')
       expect(await doneCard.getAttribute('data-settled')).toBeNull()
 
       // 3. Finishing its turn (`Done`) while keeping its shell open moves the clean merged worktree to Settled.
@@ -2794,6 +2799,120 @@ setInterval(() => {
 
       await fs.writeFile(endFile, '')
     })
+  })
+
+  test('moves a dirty worktree between Needs attention and Running as its agent transitions across ready, working, waiting, and done', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+      await fs.mkdir(f.path('home'), { recursive: true })
+      await fs.mkdir(f.path('bin'), { recursive: true })
+    })
+
+    const workingFile = fixture.path('go-working')
+    const waitingFile = fixture.path('go-waiting')
+    const toolFile = fixture.path('go-tool')
+    const doneFile = fixture.path('go-done')
+    const endFile = fixture.path('go-end')
+    const standInClaude = `#!/usr/bin/env node
+const fs = require('node:fs')
+const { spawnSync } = require('node:child_process')
+const args = process.argv.slice(2)
+const settingsIndex = args.indexOf('--settings')
+const settings = settingsIndex >= 0 ? JSON.parse(fs.readFileSync(args[settingsIndex + 1], 'utf8')) : { hooks: {} }
+const tell = (event, fields) => {
+  for (const entry of settings.hooks?.[event] ?? []) for (const hook of entry.hooks ?? []) {
+    spawnSync(hook.command, hook.args ?? [], {
+      input: JSON.stringify({ hook_event_name: event, session_id: 'claude-dirty-grouping-1', cwd: process.cwd(), ...fields }),
+      encoding: 'utf8',
+    })
+  }
+}
+tell('SessionStart', { source: 'startup' })
+let step = 0
+setInterval(() => {
+  if (step === 0 && fs.existsSync(${JSON.stringify(workingFile)})) {
+    step = 1
+    tell('UserPromptSubmit', { prompt: 'Edit README while running' })
+  } else if (step === 1 && fs.existsSync(${JSON.stringify(waitingFile)})) {
+    step = 2
+    tell('PermissionRequest', { tool_name: 'Bash', tool_input: { command: 'pnpm test' } })
+  } else if (step === 2 && fs.existsSync(${JSON.stringify(toolFile)})) {
+    step = 3
+    tell('PreToolUse', { tool_name: 'Bash', tool_input: { command: 'pnpm test' } })
+  } else if (step === 3 && fs.existsSync(${JSON.stringify(doneFile)})) {
+    step = 4
+    tell('Stop', { last_assistant_message: 'Finished editing.' })
+  } else if (fs.existsSync(${JSON.stringify(endFile)})) {
+    process.exit(0)
+  }
+}, 50)
+`
+    await fs.writeFile(path.join(fixture.path('bin'), 'claude'), standInClaude)
+    await fs.chmod(path.join(fixture.path('bin'), 'claude'), 0o755)
+
+    const wtDirty = fixture.path('repo.worktrees/wt-dirty')
+    fixture.git(['worktree', 'add', '-b', 'feat-dirty', wtDirty])
+    await fs.writeFile(path.join(wtDirty, 'README.md'), '# dirty\n')
+
+    const realMain = await fs.realpath(fixture.dir)
+    const realDirty = await fs.realpath(wtDirty)
+
+    app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin'), home: fixture.path('home') })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('graph-row').first().waitFor()
+    await showAgents(page)
+
+    const dirtyCard = cardOf(page, realDirty)
+    await dirtyCard.waitFor()
+    await dirtyCard.getByRole('button', { name: 'Worktree actions' }).click()
+    await page.getByRole('menuitem', { name: 'Start Agent Session' }).hover()
+    await page.getByRole('menuitem', { name: 'Claude Code' }).click()
+
+    const sessionRow = dirtyCard.getByTestId('agent-session')
+    const activity = (): Promise<string | null> => sessionRow.getAttribute('data-activity')
+
+    // 1. Freshly started (`ready`) on a dirty worktree stays in Needs attention.
+    await expect.poll(activity, { timeout: 20_000 }).toBe('ready')
+    await expect.poll(() => page.getByTestId('agents-attention-group').innerText()).toBe('Needs attention (1)')
+    await expect.poll(() => page.getByTestId('agents-running-group').count()).toBe(0)
+    await expect.poll(() => page.getByTestId('agents-settled-group').innerText()).toBe('Settled (1)')
+    expect(await page.getByTestId('agents-attention-filter').innerText()).toBe('Needs attention (1)')
+
+    // 2. Actively working (`working`) moves the dirty worktree into Running (and out of Needs attention).
+    await fs.writeFile(workingFile, '')
+    await expect.poll(activity, { timeout: 15_000 }).toBe('working')
+    await expect.poll(() => page.getByTestId('agents-running-group').innerText()).toBe('Running (1)')
+    await expect.poll(() => page.getByTestId('agents-attention-group').count()).toBe(0)
+    await expect.poll(() => page.getByTestId('agents-settled-group').innerText()).toBe('Settled (1)')
+    expect(await page.getByTestId('agents-attention-filter').innerText()).toBe('Needs attention (0)')
+    await expect
+      .poll(async () => page.getByTestId('agent-card').evaluateAll((els) => els.map((el) => el.getAttribute('data-checkout'))))
+      .toEqual([realDirty, realMain])
+
+    // 3. Waiting for user approval (`waiting`) moves the worktree to Needs attention.
+    await fs.writeFile(waitingFile, '')
+    await expect.poll(activity, { timeout: 15_000 }).toBe('waiting')
+    await expect.poll(() => page.getByTestId('agents-attention-group').innerText()).toBe('Needs attention (1)')
+    await expect.poll(() => page.getByTestId('agents-running-group').count()).toBe(0)
+    expect(await page.getByTestId('agents-attention-filter').innerText()).toBe('Needs attention (1)')
+
+    // 4. Resuming tool execution (`working`) moves the worktree back to Running.
+    await fs.writeFile(toolFile, '')
+    await expect.poll(activity, { timeout: 15_000 }).toBe('working')
+    await expect.poll(() => page.getByTestId('agents-running-group').innerText()).toBe('Running (1)')
+    await expect.poll(() => page.getByTestId('agents-attention-group').count()).toBe(0)
+    expect(await page.getByTestId('agents-attention-filter').innerText()).toBe('Needs attention (0)')
+
+    // 5. Stopping (`done`) on a dirty worktree moves it back to Needs attention.
+    await fs.writeFile(doneFile, '')
+    await expect.poll(activity, { timeout: 15_000 }).toBe('done')
+    await expect.poll(() => page.getByTestId('agents-attention-group').innerText()).toBe('Needs attention (1)')
+    await expect.poll(() => page.getByTestId('agents-running-group').count()).toBe(0)
+    expect(await page.getByTestId('agents-attention-filter').innerText()).toBe('Needs attention (1)')
+
+    await fs.writeFile(endFile, '')
   })
 
   test('highlights opened settled workspaces with the accent border and autoscrolls to the opened card without fighting manual scroll', async () => {

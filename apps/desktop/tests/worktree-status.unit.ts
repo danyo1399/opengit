@@ -9,6 +9,7 @@ import { DEFAULT_SETTINGS, mergeSettings } from '../src/shared/settings'
 import {
   classifyWorktreeFiles,
   DEFAULT_IGNORED_ARTIFACT_PATTERNS,
+  isAttentionAgentSession,
   isIgnoredArtifactPath,
   isMergedIntoDefaultBranch,
   isRunningAgentSession,
@@ -126,7 +127,7 @@ describe('needsAttention and isSettled', () => {
     expect(isSettled({ ...clean, mergedIntoDefault: false })).toBe(false)
   })
 
-  it('classifies clean worktrees with a running agent as running (neither attention nor settled)', () => {
+  it('classifies clean and dirty worktrees with an actively running agent as running (neither attention nor settled)', () => {
     expect(needsAttention(clean)).toBe(false)
     expect(isSettled(clean, { hasRunningAgent: true })).toBe(false)
     expect(worktreeGroup(clean)).toBe('settled')
@@ -140,23 +141,34 @@ describe('needsAttention and isSettled', () => {
       { ...clean, mergedIntoDefault: false },
     ]) {
       expect(needsAttention(dirty)).toBe(true)
+      expect(needsAttention(dirty, { hasRunningAgent: true })).toBe(false)
       expect(isSettled(dirty, { hasRunningAgent: true })).toBe(false)
       expect(worktreeGroup(dirty, { hasRunningAgent: false })).toBe('attention')
-      expect(worktreeGroup(dirty, { hasRunningAgent: true })).toBe('attention')
+      expect(worktreeGroup(dirty, { hasRunningAgent: true })).toBe('running')
+      expect(worktreeGroup(dirty, { hasRunningAgent: true, hasAttentionAgent: true })).toBe('attention')
     }
   })
 
-  it('identifies active running agent sessions vs exited, done, failed, ended, or plain shells', () => {
+  it('identifies actively running vs attention-needing agent sessions vs exited, done, failed, ended, or plain shells', () => {
     expect(isRunningAgentSession({ exitCode: null })).toBe(false)
     expect(isRunningAgentSession({ exitCode: 0, agent: {} })).toBe(false)
     expect(isRunningAgentSession({ exitCode: 1, agent: { status: { activity: 'working' } } })).toBe(false)
-    for (const activity of ['done', 'failed', 'ended'] as const) {
+    for (const activity of ['ready', 'waiting', 'done', 'failed', 'ended'] as const) {
       expect(isRunningAgentSession({ exitCode: null, agent: { status: { activity } } }), activity).toBe(false)
     }
 
     expect(isRunningAgentSession({ exitCode: null, agent: {} })).toBe(true)
-    for (const activity of ['ready', 'working', 'waiting'] as const) {
-      expect(isRunningAgentSession({ exitCode: null, agent: { status: { activity } } }), activity).toBe(true)
+    expect(isRunningAgentSession({ exitCode: null, agent: { status: { activity: 'working' } } })).toBe(true)
+
+    expect(isAttentionAgentSession({ exitCode: null })).toBe(false)
+    expect(isAttentionAgentSession({ exitCode: 0, agent: { status: { activity: 'ready' } } })).toBe(false)
+    expect(isAttentionAgentSession({ exitCode: 1, agent: { status: { activity: 'waiting' } } })).toBe(false)
+    expect(isAttentionAgentSession({ exitCode: null, agent: {} })).toBe(false)
+    for (const activity of ['working', 'done', 'failed', 'ended'] as const) {
+      expect(isAttentionAgentSession({ exitCode: null, agent: { status: { activity } } }), activity).toBe(false)
+    }
+    for (const activity of ['ready', 'waiting'] as const) {
+      expect(isAttentionAgentSession({ exitCode: null, agent: { status: { activity } } }), activity).toBe(true)
     }
 
     const cleanMerged = {
@@ -181,9 +193,23 @@ describe('needsAttention and isSettled', () => {
       label: 'Merged into main',
       tip: 'Merged into main with no pending changes',
     })
+
+    for (const activity of ['ready', 'waiting'] as const) {
+      const ctx = {
+        hasRunningAgent: isRunningAgentSession({ exitCode: null, agent: { status: { activity } } }),
+        hasAttentionAgent: isAttentionAgentSession({ exitCode: null, agent: { status: { activity } } }),
+      }
+      expect(needsAttention(cleanMerged, ctx), activity).toBe(true)
+      expect(isSettled(cleanMerged, ctx), activity).toBe(false)
+      expect(worktreeGroup(cleanMerged, ctx), activity).toBe('attention')
+      expect(worktreeSettledIndicator(cleanMerged, ctx), activity).toBeNull()
+      // Attention still wins even if another session in the same worktree is actively working.
+      expect(needsAttention(cleanMerged, { ...ctx, hasRunningAgent: true }), `${activity}+running`).toBe(true)
+      expect(worktreeGroup(cleanMerged, { ...ctx, hasRunningAgent: true }), `${activity}+running`).toBe('attention')
+    }
   })
 
-  it('identifies stopped agent sessions and requires attention when stopped on unmerged/unchanged checkouts', () => {
+  it('identifies stopped agent sessions and requires attention when stopped on unmerged/unchanged checkouts unless another session is running', () => {
     expect(isStoppedAgentSession({ exitCode: null })).toBe(false)
     expect(isStoppedAgentSession({ exitCode: 0, agent: { status: { activity: 'done' } } })).toBe(false)
     expect(isStoppedAgentSession({ exitCode: 1, agent: { status: { activity: 'failed' } } })).toBe(false)
@@ -218,6 +244,12 @@ describe('needsAttention and isSettled', () => {
       expect(worktreeSettledIndicator(unchanged, ctx), activity).toBeNull()
     }
 
+    // An actively running session on an unchanged or dirty worktree puts it in Running even alongside a stopped session.
+    expect(needsAttention(unchanged, { hasRunningAgent: true, hasStoppedAgent: true })).toBe(false)
+    expect(worktreeGroup(unchanged, { hasRunningAgent: true, hasStoppedAgent: true })).toBe('running')
+    expect(needsAttention({ ...unchanged, trackedChanged: 1 }, { hasRunningAgent: true, hasStoppedAgent: true })).toBe(false)
+    expect(worktreeGroup({ ...unchanged, trackedChanged: 1 }, { hasRunningAgent: true, hasStoppedAgent: true })).toBe('running')
+
     // Once ended or closed, the unchanged branch settles with "No changes".
     const endedCtx = {
       hasRunningAgent: isRunningAgentSession({ exitCode: null, agent: { status: { activity: 'ended' } } }),
@@ -242,8 +274,10 @@ describe('needsAttention and isSettled', () => {
       tip: 'Merged into main with no pending changes',
     })
 
-    // Default branch itself is never "merged into main"; a stopped session keeps it in attention until closed.
+    // Default branch itself is never "merged into main"; ready/waiting/stopped sessions keep it in attention until closed.
     const onMain = { ...unchanged, branch: 'main' }
+    expect(needsAttention(onMain, { hasAttentionAgent: true })).toBe(true)
+    expect(worktreeGroup(onMain, { hasAttentionAgent: true })).toBe('attention')
     expect(needsAttention(onMain, { hasStoppedAgent: true })).toBe(true)
     expect(worktreeGroup(onMain, { hasStoppedAgent: true })).toBe('attention')
     expect(worktreeGroup(onMain, endedCtx)).toBe('settled')
@@ -323,6 +357,7 @@ describe('worktreeSettledIndicator', () => {
     expect(worktreeSettledIndicator({ ...base, unpushed: 1 })).toBeNull()
     expect(worktreeSettledIndicator({ ...base, mergedIntoDefault: false })).toBeNull()
     expect(worktreeSettledIndicator(base, { hasRunningAgent: true })).toBeNull()
+    expect(worktreeSettledIndicator(base, { hasAttentionAgent: true })).toBeNull()
     expect(worktreeSettledIndicator({ ...base, hasMergedCommits: false }, { hasStoppedAgent: true })).toBeNull()
     expect(worktreeSettledIndicator(base, { hasStoppedAgent: true })).toEqual({
       kind: 'merged',

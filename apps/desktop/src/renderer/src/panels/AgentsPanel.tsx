@@ -22,7 +22,7 @@ import { useRepo, useRepoStore, type TerminalTab } from '@renderer/state/repoSto
 import { useRunningChats } from '@renderer/state/runningAgentsStore'
 import { openMenuAt, toast, type MenuItem } from '@renderer/state/uiStore'
 import { baseName } from '@renderer/util/format'
-import { isRunningAgentSession, isSettled, isStoppedAgentSession, needsAttention, visibleUntrackedCount, worktreeBadges, worktreeGroup, worktreeSettledIndicator, type WorktreeSettledIndicator, type WorktreeStatusContext } from '@shared/worktreeStatus'
+import { isAttentionAgentSession, isRunningAgentSession, isSettled, isStoppedAgentSession, needsAttention, visibleUntrackedCount, worktreeBadges, worktreeGroup, worktreeSettledIndicator, type WorktreeSettledIndicator, type WorktreeStatusContext } from '@shared/worktreeStatus'
 import {
   isWorktreePinned,
   loadPinnedWorktrees,
@@ -652,10 +652,14 @@ export function AgentsPanel() {
   const sessionsFor = (checkout: CheckoutSummary) => sessions[pathKey(checkout.path)] ?? []
   const hasRunningAgent = (checkout: CheckoutSummary) =>
     sessionsFor(checkout).some(({ tab }) => isRunningAgentSession(tab)) ||
-    Object.values(runningChats).some((chat) => isSameOrSubpath(chat.cwd, checkout.path))
+    Object.values(runningChats).some((chat) => isSameOrSubpath(chat.cwd, checkout.path) && !chat.waitingApproval)
+  const hasAttentionAgent = (checkout: CheckoutSummary) =>
+    sessionsFor(checkout).some(({ tab }) => isAttentionAgentSession(tab)) ||
+    Object.values(runningChats).some((chat) => isSameOrSubpath(chat.cwd, checkout.path) && chat.waitingApproval)
   const hasStoppedAgent = (checkout: CheckoutSummary) => sessionsFor(checkout).some(({ tab }) => isStoppedAgentSession(tab))
   const statusContext = (checkout: CheckoutSummary): WorktreeStatusContext => ({
     hasRunningAgent: hasRunningAgent(checkout),
+    hasAttentionAgent: hasAttentionAgent(checkout),
     hasStoppedAgent: hasStoppedAgent(checkout),
     hasMergedPullRequest: (checkout.branch ? pullRequests.get(checkout.branch)?.state : undefined) === 'merged',
   })

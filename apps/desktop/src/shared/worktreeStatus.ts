@@ -201,8 +201,10 @@ export type WorktreeStatusCheckout = Pick<
 export type WorktreeGroup = 'attention' | 'running' | 'settled'
 
 export interface WorktreeStatusContext {
-  /** True when at least one live AI agent session is currently running in this checkout. */
+  /** True when at least one live AI agent session or built-in agent chat is actively busy (no user action required). */
   hasRunningAgent?: boolean
+  /** True when at least one live AI agent session or built-in agent chat needs user input (`waiting`, `ready`, or pending chat approval). */
+  hasAttentionAgent?: boolean
   /** True when at least one open AI agent terminal session in this checkout stopped at `done` or `failed`. */
   hasStoppedAgent?: boolean
   /** True when a linked pull request / merge request for this checkout's branch is merged. */
@@ -215,17 +217,24 @@ export interface AgentSessionStatusLike {
 }
 
 /**
- * True when an agent terminal session is still active and should keep its
- * worktree out of `Settled`: its shell has not exited and the agent has not
- * finished (`done`), failed (`failed`), or ended (`ended`).
- *
- * Hookless/starting (`undefined`), freshly started/resumed (`ready`),
- * `working`, and `waiting` sessions remain running.
+ * True when an agent terminal session is actively busy with no user action
+ * required: its shell has not exited and the agent is either hookless/starting
+ * (`undefined`) or `working`.
  */
 export function isRunningAgentSession(tab: AgentSessionStatusLike): boolean {
   if (!tab.agent || tab.exitCode !== null) return false
   const activity = tab.agent.status?.activity
-  return activity !== 'done' && activity !== 'failed' && activity !== 'ended'
+  return activity === undefined || activity === 'working'
+}
+
+/**
+ * True when an open agent terminal session needs user action to continue:
+ * waiting on input/permission (`waiting`) or idle at its prompt (`ready`).
+ */
+export function isAttentionAgentSession(tab: AgentSessionStatusLike): boolean {
+  if (!tab.agent || tab.exitCode !== null) return false
+  const activity = tab.agent.status?.activity
+  return activity === 'waiting' || activity === 'ready'
 }
 
 /**
@@ -254,16 +263,18 @@ export function isMergedIntoDefaultBranch(
 
 /**
  * True when a worktree needs user attention:
- * - uncommitted tracked-file changes, or
- * - unpushed commits, or
- * - non-ignored untracked files, or
- * - branch not fully merged into the repo's default branch, or
- * - an open agent terminal session stopped (`done` / `failed`) on a checkout not merged into default.
+ * - an open agent needs user input (`waiting`, `ready`, or pending approval), or
+ * - no agent is actively running and the worktree has uncommitted tracked changes,
+ *   unpushed commits, non-ignored untracked files, a branch not fully merged into
+ *   the repo's default branch, or an open stopped (`done`/`failed`) session on an
+ *   unmerged checkout.
  */
 export function needsAttention(
   checkout: WorktreeStatusCheckout,
   context: WorktreeStatusContext = {},
 ): boolean {
+  if (context.hasAttentionAgent) return true
+  if (context.hasRunningAgent) return false
   if (
     checkout.trackedChanged > 0 ||
     checkout.unpushed > 0 ||
@@ -299,7 +310,7 @@ export function runningWorktreeAgentsWarning(counts: RunningWorktreeAgents): str
   return `${chats} and ${sessions} are currently running in this worktree and will be stopped and removed.`
 }
 
-/** Clean, merged/unchanged, nothing unpushed, no unmerged stopped agent, and no running AI agent (ignored regenerable artifacts do not prevent settling). */
+/** Clean, merged/unchanged, nothing unpushed, no unmerged stopped agent, and no running or attention-needing AI agent (ignored regenerable artifacts do not prevent settling). */
 export function isSettled(
   checkout: WorktreeStatusCheckout,
   context: WorktreeStatusContext = {},
@@ -309,9 +320,9 @@ export function isSettled(
 
 /**
  * Classify a worktree into its Agents panel group:
- * - `attention`: uncommitted changes, unpushed commits, branch not merged into default, or an open stopped agent on an unmerged branch.
- * - `running`: clean/merged so far, but an AI agent is actively running (neither attention nor settled).
- * - `settled`: clean, merged or unchanged with no stopped unmerged agent, nothing unpushed, and no running agent.
+ * - `attention`: user action is needed (an agent is waiting/ready, or no agent is actively busy and the worktree has uncommitted/unpushed/unmerged changes or a stopped unmerged agent).
+ * - `running`: an AI agent session or chat is actively busy and needs no user action.
+ * - `settled`: clean, merged or unchanged with no stopped unmerged agent, nothing unpushed, and no running or attention-needing agent.
  */
 export function worktreeGroup(
   checkout: WorktreeStatusCheckout,

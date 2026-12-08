@@ -2,7 +2,8 @@
 import type { Branch, Worktree } from '@opengit/core'
 import type { SavedAgentSession } from '@shared/types'
 import type { StoreApi } from 'zustand'
-import { isRunningAgentSession, runningWorktreeAgentsWarning, type RunningWorktreeAgents } from '@shared/worktreeStatus'
+import { isTerminalAgentRunning } from '@shared/runningAgents'
+import { runningWorktreeAgentsWarning, type RunningWorktreeAgents } from '@shared/worktreeStatus'
 import { api } from '@renderer/api/client'
 import { liveSessionsOf, useApp } from '@renderer/state/appStore'
 import { syncAutoModeAcrossRepo } from '@renderer/state/actions/refVisibility'
@@ -30,7 +31,7 @@ async function runningAgentsInWorktree(worktreePath: string): Promise<RunningWor
     for (const tab of repoStore.getState().terminals) {
       if (seenTabIds.has(tab.id)) continue
       if (!isSameOrSubpath(tab.cwd ?? repoPath, worktreePath)) continue
-      if (isRunningAgentSession(tab)) seenTabIds.add(tab.id)
+      if (isTerminalAgentRunning(tab)) seenTabIds.add(tab.id)
     }
   }
 
