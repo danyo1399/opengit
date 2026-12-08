@@ -44,3 +44,18 @@ export function branchPage(remoteUrl: string, branch: string): string | null {
   if (gitlab) return `${gitlab}/-/tree/${encodeBranchPath(branch)}`
   return null
 }
+
+/**
+ * The page of a tag on the service a remote is on, or null where the address names none.
+ */
+export function tagPage(remoteUrl: string, tag: string): string | null {
+  const github = githubSlug(remoteUrl)
+  if (github) return githubPage(github, `releases/tag/${encodeBranchPath(tag)}`)
+  const bitbucket = bitbucketRepo(remoteUrl)
+  if (bitbucket) return `https://${bitbucketSlug(bitbucket)}/src/${encodeBranchPath(tag)}`
+  const azure = azureRepo(remoteUrl)
+  if (azure) return `${azure.organization}/${encodeURIComponent(azure.project)}/_git/${encodeURIComponent(azure.repository)}?version=GT${encodeURIComponent(tag)}`
+  const gitlab = gitlabRepo(remoteUrl)
+  if (gitlab) return `${gitlab}/-/tags/${encodeURIComponent(tag)}`
+  return null
+}

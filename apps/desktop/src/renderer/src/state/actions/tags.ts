@@ -1,9 +1,10 @@
-/** Tags: creating, deleting and pushing. */
-import type { Tag } from '@opengit/core'
+/** Tags: creating, fast-forwarding, deleting and pushing. */
+import type { Sha, Tag } from '@opengit/core'
 import type { StoreApi } from 'zustand'
 import { api } from '@renderer/api/client'
 import { runOperation, runTracked } from '@renderer/state/run'
 import type { RepoState } from '@renderer/state/repoStore'
+import { toast } from '@renderer/state/uiStore'
 import { shortSha } from '@renderer/util/format'
 import { prompt } from '@renderer/ui/prompt'
 import { refNameError, refNameTaken } from '@renderer/util/refs'
@@ -107,6 +108,36 @@ export async function pushTags(store: StoreApi<RepoState>, names: readonly strin
   const remote = defaultRemote(store)
   if (!remote) return
   await runOperation(store, 'Push tags', () => api.git.pushTags(store.getState().path, [...names], { remote }))
+}
+
+/**
+ * Fast-forward `tag` to `to` when `tag` is an ancestor of `to`.
+ * Preserves whether the tag is annotated (and its message) and records an undo entry.
+ */
+export async function fastForwardTag(store: StoreApi<RepoState>, tag: Tag, to: Sha, targetLabel?: string): Promise<boolean> {
+  const path = store.getState().path
+  const canMove = await api.git.canFastForward(path, tag.sha, to).catch(() => false)
+  if (!canMove) {
+    toast('warning', `${tag.name} could not be fast-forwarded`, 'The tag has diverged from the target commit.')
+    return false
+  }
+  const result = await runTracked(store, {
+    title: `Fast-forward ${tag.name}`,
+    mode: 'refs',
+    describe: () => `Move tag "${tag.name}" back to ${shortSha(tag.sha)}.`,
+    run: async () => {
+      await api.git.createTag(store.getState().path, {
+        name: tag.name,
+        sha: to,
+        ...(tag.annotated ? { message: tag.message ?? '' } : {}),
+        force: true,
+      })
+    },
+  })
+  if (result.ok) {
+    toast('success', `Fast-forwarded ${tag.name}`, `Moved to ${targetLabel ?? shortSha(to)}.`)
+  }
+  return result.ok
 }
 
 /**

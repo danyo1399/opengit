@@ -6,14 +6,14 @@ import type { Branch, Remote, Sha, Stash, Tag } from '@opengit/core'
 import type { StoreApi } from 'zustand'
 import { Cherry, GitBranch, GitPullRequest, MessageSquarePlus, Pin, PinOff, RotateCcw, Sparkles, Undo2 } from 'lucide-react'
 import type { RepoState } from '@renderer/state/repoStore'
-import { addBranchToChat, addCommitsToChat, explainBranchChanges } from '@renderer/state/actions/chatContext'
+import { addBranchToChat, addCommitsToChat, addTagToChat, explainBranchChanges, explainTagChanges } from '@renderer/state/actions/chatContext'
 import { addRemote, defaultRemote, editRemote, fetch, pullBranch, pullWorktreeBranch, removeRemote } from '@renderer/state/actions/remote'
 import { hideRef, showRef, soloRef, unsoloRef } from '@renderer/state/actions/refVisibility'
 import { pinRef, unpinRef } from '@renderer/state/actions/pinnedRefs'
 import { isPinned } from '@renderer/state/pinnedRefs'
 import { covers, stashRef } from '@renderer/state/refVisibility'
 import { githubSlug } from '@shared/github'
-import { branchPage, commitPage } from '@shared/remotePages'
+import { branchPage, commitPage, tagPage } from '@shared/remotePages'
 import { addWorktreeAt, addWorktreeFromBranch, openWorktree, removeWorktree, removeWorktreeAndDeleteBranch } from '@renderer/state/actions/worktrees'
 import { samePath } from '@renderer/util/paths'
 import { forkOnGitHub, publishToGitHub, pushAndCreatePullRequest } from '@renderer/state/actions/github'
@@ -38,6 +38,7 @@ import {
   deleteBranch,
   deleteTag,
   fastForward,
+  fastForwardTag,
   forcePush,
   forcePushBranch,
   mergeDialog,
@@ -45,6 +46,7 @@ import {
   push,
   pushBranch,
   pushTags,
+  rebaseOnto,
   renameBranch,
   resetTo,
   revertCommits,
@@ -428,23 +430,41 @@ export async function tagMenu(store: StoreApi<RepoState>, tag: Tag): Promise<Men
   const current = currentBranch(store)
   const branch = current ?? 'HEAD'
   const remote = defaultRemote(store)
+  const remoteObj = remote ? state.remotes.find((item) => item.name === remote) : undefined
+  const remoteUrl = remoteObj ? (remoteObj.fetchUrl ?? remoteObj.pushUrl ?? '') : ''
+  const remoteTagUrl = remoteUrl ? tagPage(remoteUrl, tag.name) : null
+  const remoteCommitUrl = remoteUrl ? commitPage(remoteUrl, tag.sha) : null
   const head = state.status?.head
   const isHead = head !== undefined && head.type !== 'unborn' && head.sha === tag.sha
   const currentBranchState = state.branches.find((item) => item.isLocal && item.isCurrent)
-  const currentCanMove = current && currentBranchState && currentBranchState.sha !== tag.sha ? await canFastForward(store, current, tag.sha) : false
-  return [
+  const canCheckFastForward = Boolean(current && currentBranchState && currentBranchState.sha !== tag.sha)
+  const [currentCanMove, tagCanMoveToCurrent] = await Promise.all([
+    canCheckFastForward ? canFastForward(store, current!, tag.sha) : false,
+    canCheckFastForward ? canFastForward(store, tag.sha, currentBranchState!.sha) : false,
+  ])
+  const fastForwardItems: MenuItem[] =
+    current && currentCanMove
+      ? [{ label: `Fast-forward ${current} to ${tag.name}`, onSelect: () => void fastForward(store, current, tag.sha) }]
+      : current && currentBranchState && tagCanMoveToCurrent
+        ? [{ label: `Fast-forward ${tag.name} to ${current}`, onSelect: () => void fastForwardTag(store, tag, currentBranchState.sha, current) }]
+        : []
+  return tidy([
     ...(remote ? [{ label: `Push ${tag.name} to ${remote}`, onSelect: () => void pushTags(store, [tag.name]) }, { type: 'separator' as const }] : []),
-    ...(current && currentCanMove ? [{ label: `Fast-forward ${current} to ${tag.name}`, onSelect: () => void fastForward(store, current, tag.sha) }] : []),
+    ...fastForwardItems,
     ...(current && !isHead
       ? [
           { label: `Merge ${tag.name} into ${current}…`, onSelect: () => void mergeDialog(store, tag.name) },
-          { label: `Rebase ${current} onto ${tag.name}…`, onSelect: () => void startRebase(store, tag.sha) },
+          { label: `Rebase ${current} onto ${tag.name}`, onSelect: () => void rebaseOnto(store, tag.sha) },
+          { label: `Interactive rebase ${current} onto ${tag.name}…`, onSelect: () => void startRebase(store, tag.sha) },
           { type: 'separator' as const },
         ]
       : []),
     { label: 'View commit', onSelect: () => void viewCommit(store, tag.sha) },
     { label: 'Checkout tag (detached HEAD)', onSelect: () => void checkout(store, tag.name) },
     { label: 'Create worktree from this tag…', onSelect: () => void addWorktreeAt(store, tag.sha) },
+    { type: 'separator' },
+    { label: 'Add to chat', icon: <MessageSquarePlus />, onSelect: () => addTagToChat(store, tag) },
+    { label: 'Explain tag changes…', icon: <Sparkles />, onSelect: () => explainTagChanges(store, tag) },
     { type: 'separator' },
     { label: 'Create branch here…', icon: <GitBranch />, onSelect: () => void createBranch(store, { sha: tag.sha }) },
     ...(isHead ? [] : [{ label: 'Cherry-pick commit', icon: <Cherry />, onSelect: () => void cherryPick(store, [tag.sha]) }, resetItem(store, tag.sha, branch)]),
@@ -455,9 +475,14 @@ export async function tagMenu(store: StoreApi<RepoState>, tag: Tag): Promise<Men
     { type: 'separator' },
     { label: 'Copy tag name', onSelect: () => void copyText(tag.name, 'Tag name') },
     { label: 'Copy commit sha', onSelect: () => void copyText(tag.sha, 'Commit sha') },
+    ...(remoteObj && remoteTagUrl ? [{ label: `Copy link to tag on remote: ${remoteObj.name}`, onSelect: () => void copyText(remoteTagUrl, 'Link to the tag') }] : []),
+    ...(remoteObj && remoteCommitUrl
+      ? [{ label: `Copy link to this commit on remote: ${remoteObj.name}`, onSelect: () => void copyText(remoteCommitUrl, 'Link to the commit') }]
+      : []),
     ...linkItems(store, { tag: tag.name }, 'tag'),
+    { label: 'Create patch from commit…', onSelect: () => void savePatch(store, tag.sha) },
     ...visibilityMenu(store, `refs/tags/${tag.name}`),
-  ]
+  ])
 }
 
 /** Menu for a stash entry. */

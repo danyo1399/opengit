@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { branchPage, commitPage } from '../src/shared/remotePages'
+import { branchPage, commitPage, tagPage } from '../src/shared/remotePages'
 
 const SHA = 'a'.repeat(40)
 
@@ -39,5 +39,26 @@ describe('branchPage', () => {
 
   it('has no page for a repository on this computer', () => {
     expect(branchPage('/repos/demo.git', 'main')).toBeNull()
+  })
+})
+
+describe('tagPage', () => {
+  it('links a tag on GitHub, preserving slashes and encoding special characters', () => {
+    for (const url of ['git@github.com:octocat/demo.git', 'https://github.com/octocat/demo', 'ssh://git@github.com/octocat/demo.git']) {
+      expect(tagPage(url, 'v1.0.0'), url).toBe('https://github.com/octocat/demo/releases/tag/v1.0.0')
+    }
+    expect(tagPage('https://github.com/octocat/demo.git', 'release/v1.0#1')).toBe('https://github.com/octocat/demo/releases/tag/release/v1.0%231')
+  })
+
+  it('links a tag on GitLab, Bitbucket and Azure DevOps', () => {
+    expect(tagPage('git@gitlab.com:group/sub/repo.git', 'release/v1.0.0')).toBe('https://gitlab.com/group/sub/repo/-/tags/release%2Fv1.0.0')
+    expect(tagPage('git@bitbucket.org:team/repo.git', 'release/v1.0.0')).toBe('https://bitbucket.org/team/repo/src/release/v1.0.0')
+    expect(tagPage('https://dev.azure.com/org/My%20Project/_git/repo', 'v1.0.0')).toBe(
+      'https://dev.azure.com/org/My%20Project/_git/repo?version=GTv1.0.0',
+    )
+  })
+
+  it('has no page for a repository on this computer', () => {
+    expect(tagPage('/repos/demo.git', 'v1.0.0')).toBeNull()
   })
 })

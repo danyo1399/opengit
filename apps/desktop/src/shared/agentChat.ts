@@ -153,6 +153,7 @@ export interface AgentDiffContext {
 export type AgentGitContext =
   | { kind: 'commit'; sha: string; summary?: string }
   | { kind: 'branch'; name: string; sha?: string; isRemote?: boolean }
+  | { kind: 'tag'; name: string; sha?: string; annotated?: boolean; message?: string }
   | { kind: 'worktree'; path: string; name: string; branch?: string; sha?: string; isMain?: boolean }
   | { kind: 'file'; path: string; originalPath?: string }
   | AgentDiffContext
@@ -246,6 +247,8 @@ export function gitContextKey(context: AgentGitContext): string {
       return `commit:${context.sha}`
     case 'branch':
       return `branch:${context.name}`
+    case 'tag':
+      return `tag:${context.name}`
     case 'worktree':
       return `worktree:${context.path}`
     case 'file':
@@ -266,6 +269,8 @@ export function gitContextLabel(context: AgentGitContext): string {
       return context.summary ? `${short} ${context.summary}` : short
     }
     case 'branch':
+      return context.name
+    case 'tag':
       return context.name
     case 'worktree':
       return context.branch && context.branch !== context.name ? `${context.name} (${context.branch})` : context.name
@@ -309,6 +314,11 @@ export function gitContextDetail(context: AgentGitContext): string {
     case 'branch': {
       const prefix = context.isRemote ? 'Remote branch' : 'Branch'
       return context.sha ? `${prefix} ${context.name} (${context.sha.slice(0, 7)})` : `${prefix} ${context.name}`
+    }
+    case 'tag': {
+      const prefix = context.annotated ? 'Annotated tag' : 'Tag'
+      const head = context.sha ? `${prefix} ${context.name} (${context.sha.slice(0, 7)})` : `${prefix} ${context.name}`
+      return context.message ? `${head}\n${context.message}` : head
     }
     case 'worktree': {
       const lines = [`Worktree ${context.name}`, context.path]

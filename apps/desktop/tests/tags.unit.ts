@@ -14,6 +14,8 @@ const state = vi.hoisted(() => ({
   promptResult: false as boolean | null,
   toasts: [] as unknown[][],
   deleteTag: vi.fn<(repoPath: string, name: string, options?: { remote?: string }) => Promise<void>>(),
+  createTag: vi.fn<(repoPath: string, options: { name: string; sha?: string; message?: string; sign?: boolean; force?: boolean }) => Promise<Tag>>(),
+  canFastForward: vi.fn<(repoPath: string, branch: string, to: string) => Promise<boolean>>(),
   snapshot: vi.fn<() => Promise<RefSnapshot>>(),
   restoreRefs: vi.fn<() => Promise<void>>(),
 }))
@@ -37,6 +39,8 @@ vi.mock('@renderer/api/client', () => {
       git: {
         snapshot: () => state.snapshot(),
         deleteTag: (...args: [string, string, { remote?: string }?]) => state.deleteTag(...args),
+        createTag: (...args: [string, { name: string; sha?: string; message?: string; sign?: boolean; force?: boolean }]) => state.createTag(...args),
+        canFastForward: (...args: [string, string, string]) => state.canFastForward(...args),
         restoreRefs: () => state.restoreRefs(),
       },
     },
@@ -44,7 +48,7 @@ vi.mock('@renderer/api/client', () => {
   }
 })
 
-const { deleteTag } = await import('@renderer/state/actions/tags')
+const { deleteTag, fastForwardTag } = await import('@renderer/state/actions/tags')
 
 function makeStore() {
   const undoEntries: Omit<UndoEntry, 'id'>[] = []
@@ -75,6 +79,14 @@ beforeEach(() => {
   state.promptResult = false
   state.toasts.length = 0
   state.deleteTag.mockReset().mockResolvedValue(undefined)
+  state.createTag.mockReset().mockImplementation(async (_repo, options) => ({
+    name: options.name,
+    sha: options.sha ?? sampleTag.sha,
+    refSha: options.sha ?? sampleTag.sha,
+    annotated: options.message !== undefined,
+    ...(options.message ? { message: options.message } : {}),
+  }))
+  state.canFastForward.mockReset().mockResolvedValue(true)
   state.snapshot.mockReset().mockResolvedValue(snapshot)
   state.restoreRefs.mockReset().mockResolvedValue(undefined)
 })
@@ -120,5 +132,70 @@ describe('deleteTag', () => {
     expect(state.deleteTag).not.toHaveBeenCalled()
     expect(refresh).not.toHaveBeenCalled()
     expect(undoEntries).toHaveLength(0)
+  })
+})
+
+describe('fastForwardTag', () => {
+  const targetSha = '2222222222222222222222222222222222222222'
+
+  it('fast-forwards a lightweight tag and records an undo entry', async () => {
+    const { store, refresh, undoEntries } = makeStore()
+
+    const moved = await fastForwardTag(store, sampleTag, targetSha, 'main')
+
+    expect(moved).toBe(true)
+    expect(state.canFastForward).toHaveBeenCalledWith(repoPath, sampleTag.sha, targetSha)
+    expect(state.createTag).toHaveBeenCalledWith(repoPath, {
+      name: 'v0.5.0',
+      sha: targetSha,
+      force: true,
+    })
+    expect(refresh).toHaveBeenCalledWith('refs')
+    expect(undoEntries).toHaveLength(1)
+    expect(state.toasts).toEqual([['success', 'Fast-forwarded v0.5.0', 'Moved to main.']])
+  })
+
+  it('preserves annotation and message when fast-forwarding an annotated tag', async () => {
+    const annotatedTag: Tag = {
+      ...sampleTag,
+      refSha: '9999999999999999999999999999999999999999',
+      annotated: true,
+      message: 'Release notes',
+    }
+    const emptyMessageTag: Tag = {
+      ...sampleTag,
+      refSha: '8888888888888888888888888888888888888888',
+      annotated: true,
+    }
+    const { store } = makeStore()
+
+    await fastForwardTag(store, annotatedTag, targetSha, 'main')
+    expect(state.createTag).toHaveBeenNthCalledWith(1, repoPath, {
+      name: 'v0.5.0',
+      sha: targetSha,
+      message: 'Release notes',
+      force: true,
+    })
+
+    await fastForwardTag(store, emptyMessageTag, targetSha)
+    expect(state.createTag).toHaveBeenNthCalledWith(2, repoPath, {
+      name: 'v0.5.0',
+      sha: targetSha,
+      message: '',
+      force: true,
+    })
+  })
+
+  it('warns without mutating or pushing undo when the tag has diverged', async () => {
+    state.canFastForward.mockResolvedValue(false)
+    const { store, refresh, undoEntries } = makeStore()
+
+    const moved = await fastForwardTag(store, sampleTag, targetSha, 'main')
+
+    expect(moved).toBe(false)
+    expect(state.createTag).not.toHaveBeenCalled()
+    expect(refresh).not.toHaveBeenCalled()
+    expect(undoEntries).toHaveLength(0)
+    expect(state.toasts).toEqual([['warning', 'v0.5.0 could not be fast-forwarded', 'The tag has diverged from the target commit.']])
   })
 })

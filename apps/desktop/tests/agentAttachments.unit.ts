@@ -172,7 +172,63 @@ describe('git context attachments to agent chat', () => {
   it('rejects missing commits, branches, or worktrees', async () => {
     await expect(readAttachments(sdk, [{ kind: 'commit', sha: 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeef' }], repoDir)).rejects.toThrow('could not be found')
     await expect(readAttachments(sdk, [{ kind: 'branch', name: 'no-such-branch' }], repoDir)).rejects.toThrow('could not be found')
+    await expect(readAttachments(sdk, [{ kind: 'tag', name: 'no-such-tag' }], repoDir)).rejects.toThrow('could not be found')
     await expect(readAttachments(sdk, [{ kind: 'worktree', path: path.join(repoDir, 'missing-wt'), name: 'missing-wt' }], repoDir)).rejects.toThrow('could not be found')
+  })
+
+  it('includes tag metadata, commits, and diff for lightweight and annotated tags', async () => {
+    const tagRepo = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-chat-tag-ctx-'))
+    try {
+      git(tagRepo, ['init', '-b', 'main'])
+      await fs.writeFile(path.join(tagRepo, 'a.txt'), 'one\n')
+      git(tagRepo, ['add', 'a.txt'])
+      git(tagRepo, ['commit', '-m', 'First commit'])
+      const firstSha = git(tagRepo, ['rev-parse', 'HEAD'])
+      git(tagRepo, ['tag', 'v0.1.0'])
+
+      await fs.writeFile(path.join(tagRepo, 'b.txt'), 'two\n')
+      git(tagRepo, ['add', 'b.txt'])
+      git(tagRepo, ['commit', '-m', 'Second commit'])
+      const secondSha = git(tagRepo, ['rev-parse', 'HEAD'])
+      git(tagRepo, ['tag', '-a', 'v0.2.0', '-m', 'Second release'])
+
+      git(tagRepo, ['checkout', '-b', 'topic', firstSha])
+      await fs.writeFile(path.join(tagRepo, 'c.txt'), 'three\n')
+      git(tagRepo, ['add', 'c.txt'])
+      git(tagRepo, ['commit', '-m', 'Topic commit'])
+      const topicSha = git(tagRepo, ['rev-parse', 'HEAD'])
+      git(tagRepo, ['tag', 'v0.2.0-topic'])
+      git(tagRepo, ['checkout', 'main'])
+
+      const annotatedRead = await readAttachments(sdk, [{ kind: 'tag', name: 'v0.2.0' }], tagRepo)
+      expect(annotatedRead.text).toContain(`<git-context kind="tag" name="v0.2.0" sha="${secondSha}" annotated="true">`)
+      expect(annotatedRead.text).toContain('Type: annotated')
+      expect(annotatedRead.text).toContain('Message:\nSecond release')
+      expect(annotatedRead.text).toContain('Commits since v0.1.0:')
+      expect(annotatedRead.text).toContain('Diff since v0.1.0:')
+      expect(annotatedRead.shown).toEqual([
+        {
+          name: 'v0.2.0',
+          kind: 'tag',
+          detail: `Annotated tag v0.2.0 (${secondSha.slice(0, 7)})\nSecond release`,
+        },
+      ])
+
+      const topicRead = await readAttachments(sdk, [{ kind: 'tag', name: 'v0.2.0-topic' }], tagRepo)
+      expect(topicRead.text).toContain(`<git-context kind="tag" name="v0.2.0-topic" sha="${topicSha}">`)
+      expect(topicRead.text).toContain('Type: lightweight')
+      expect(topicRead.text).toContain('Commits ahead of main')
+      expect(topicRead.text).toContain('Topic commit')
+      expect(topicRead.shown).toEqual([
+        {
+          name: 'v0.2.0-topic',
+          kind: 'tag',
+          detail: `Tag v0.2.0-topic (${topicSha.slice(0, 7)})`,
+        },
+      ])
+    } finally {
+      await fs.rm(tagRepo, { recursive: true, force: true })
+    }
   })
 
   it('includes staged diff, unstaged diff, status, and content for changed files', async () => {

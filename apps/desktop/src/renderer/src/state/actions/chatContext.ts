@@ -1,5 +1,5 @@
-/** Actions that attach commits, branches, worktrees, changed files, or diff snippets to the repository's AI chat. */
-import type { Branch, FileChange, FileDiff, Sha, Worktree } from '@opengit/core'
+/** Actions that attach commits, branches, tags, worktrees, changed files, or diff snippets to the repository's AI chat. */
+import type { Branch, FileChange, FileDiff, Sha, Tag, Worktree } from '@opengit/core'
 import type { StoreApi } from 'zustand'
 import type { AgentDiffContext, AgentDiffSource, AgentGitContext } from '@shared/agentChat'
 import type { DiffChatSelection } from '@renderer/components/diff/diffActions'
@@ -28,6 +28,17 @@ export function addBranchToChat(store: StoreApi<RepoState>, branch: Branch): voi
     name: branch.name,
     ...(branch.sha ? { sha: branch.sha } : {}),
     ...(branch.isRemote ? { isRemote: true } : {}),
+  })
+}
+
+/** Attach a tag to the agent chat and open the chat panel. */
+export function addTagToChat(store: StoreApi<RepoState>, tag: Tag): void {
+  store.getState().addChatContext({
+    kind: 'tag',
+    name: tag.name,
+    ...(tag.sha ? { sha: tag.sha } : {}),
+    ...(tag.annotated ? { annotated: true } : {}),
+    ...(tag.message ? { message: tag.message } : {}),
   })
 }
 
@@ -101,6 +112,18 @@ function defaultBaseFor(state: RepoState, branch: Branch): string | undefined {
   return undefined
 }
 
+/** Choose a sensible base branch to compare `tag` against, when one points at another commit. */
+function defaultBaseForTag(state: RepoState, tag: Tag): string | undefined {
+  const byName = new Map(state.branches.map((item) => [item.name, item]))
+  for (const candidate of ['main', 'master', 'develop']) {
+    const branch = byName.get(candidate)
+    if (branch && branch.name !== tag.name && branch.sha !== tag.sha) return branch.name
+  }
+  const current = state.branches.find((item) => item.isLocal && item.isCurrent)
+  if (current && current.name !== tag.name && current.sha !== tag.sha) return current.name
+  return undefined
+}
+
 /** Open a new Agent chat session and auto-send an explanation request for `sha`. */
 export function explainCommit(store: StoreApi<RepoState>, sha: Sha, summary?: string): void {
   const state = store.getState()
@@ -129,6 +152,23 @@ export function explainBranchChanges(store: StoreApi<RepoState>, branch: Branch)
     ? `Explain the changes on branch \`${branch.name}\` compared to \`${base}\`. Summarize the purpose of the branch, key commits, and notable changes.`
     : `Explain the recent changes on branch \`${branch.name}\`. Summarize the purpose of the branch, key commits, and notable changes.`
   state.startAgentChat({ text, context: [branchContext], autoSend: true, promptFeature: 'explainChanges' })
+}
+
+/** Open a new Agent chat session and auto-send an explanation request for `tag`. */
+export function explainTagChanges(store: StoreApi<RepoState>, tag: Tag): void {
+  const state = store.getState()
+  const base = defaultBaseForTag(state, tag)
+  const tagContext: AgentGitContext = {
+    kind: 'tag',
+    name: tag.name,
+    ...(tag.sha ? { sha: tag.sha } : {}),
+    ...(tag.annotated ? { annotated: true } : {}),
+    ...(tag.message ? { message: tag.message } : {}),
+  }
+  const text = base
+    ? `Explain the changes at tag \`${tag.name}\` compared to \`${base}\`. Summarize the purpose of the release or changes, key commits, and notable changes.`
+    : `Explain the changes at tag \`${tag.name}\`. Summarize the tagged commit, recent changes, and any notable details.`
+  state.startAgentChat({ text, context: [tagContext], autoSend: true, promptFeature: 'explainChanges' })
 }
 
 /** Open a new Agent chat session and auto-send an explanation request for pending working tree changes. */

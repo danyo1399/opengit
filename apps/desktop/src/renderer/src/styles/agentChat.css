@@ -767,6 +767,9 @@
 .og-chat__chip--branch {
   --og-chip-color: var(--branch-0);
 }
+.og-chat__chip--tag {
+  --og-chip-color: var(--branch-4);
+}
 .og-chat__chip--worktree {
   --og-chip-color: var(--branch-2);
 }

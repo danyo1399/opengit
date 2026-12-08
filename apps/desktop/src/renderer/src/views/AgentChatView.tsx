@@ -29,6 +29,7 @@ import {
   Settings,
   Square,
   SquarePen,
+  Tag,
   Wrench,
   X,
 } from 'lucide-react'
@@ -128,6 +129,8 @@ function gitContextIcon(kind: AgentGitContextKind) {
       return GitCommitHorizontal
     case 'branch':
       return GitBranch
+    case 'tag':
+      return Tag
     case 'worktree':
       return FolderTree
     case 'file':
@@ -438,6 +441,7 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
   const markChatContextSent = useRepo((state) => state.markChatContextSent)
   const setSentChatContextKeys = useRepo((state) => state.setSentChatContextKeys)
   const branches = useRepo((state) => state.branches)
+  const tags = useRepo((state) => state.tags)
   const commits = useRepo((state) => state.commits)
   const worktrees = useRepo((state) => state.worktrees)
   const status = useRepo((state) => state.status)
@@ -952,6 +956,25 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
           ...(localBranches.length > 0 && remoteBranches.length > 0 ? [{ type: 'separator' as const }] : []),
           ...remoteBranches.map(branchItem),
         ],
+      },
+      {
+        label: 'Tags',
+        icon: <Tag />,
+        disabled: tags.length === 0,
+        submenu: tags.map((tag) => {
+          const context: AgentGitContext = {
+            kind: 'tag',
+            name: tag.name,
+            ...(tag.sha ? { sha: tag.sha } : {}),
+            ...(tag.annotated ? { annotated: true } : {}),
+            ...(tag.message ? { message: tag.message } : {}),
+          }
+          return {
+            label: tag.name,
+            checked: attachedKeys.has(gitContextKey(context)),
+            onSelect: () => toggleContext(context),
+          }
+        }),
       },
       {
         label: 'Worktrees',

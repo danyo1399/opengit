@@ -1,4 +1,4 @@
-import type { Branch, Commit, Worktree } from '@opengit/core'
+import type { Branch, Commit, Tag, Worktree } from '@opengit/core'
 import type { StoreApi } from 'zustand'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { AppSettings } from '@shared/types'
@@ -10,7 +10,7 @@ vi.mock('@renderer/state/appStore', () => ({
 }))
 
 const { createRepoStore } = await import('@renderer/state/repoStore')
-const { explainBranchChanges, explainCommit, explainPendingChanges } = await import('@renderer/state/actions/chatContext')
+const { addTagToChat, explainBranchChanges, explainCommit, explainPendingChanges, explainTagChanges } = await import('@renderer/state/actions/chatContext')
 
 afterEach(() => {
   vi.unstubAllGlobals()
@@ -61,6 +61,7 @@ function makeStatus(head: RepoState['status'] extends infer S ? (S extends { hea
 
 function makeMockStore(overrides: Partial<RepoState> = {}) {
   const startAgentChat = vi.fn()
+  const addChatContext = vi.fn()
   const state = {
     path: '/repo',
     info: { name: 'repo', isLinkedWorktree: false },
@@ -70,11 +71,13 @@ function makeMockStore(overrides: Partial<RepoState> = {}) {
     graphResults: null,
     worktrees: [],
     startAgentChat,
+    addChatContext,
     ...overrides,
   } as unknown as RepoState
   return {
     store: { getState: () => state } as StoreApi<RepoState>,
     startAgentChat,
+    addChatContext,
   }
 }
 
@@ -173,6 +176,50 @@ describe('explain chat actions', () => {
     expect(detachedRun.startAgentChat).toHaveBeenCalledWith({
       text: expect.stringContaining('pending uncommitted changes in this checkout'),
       context: [{ kind: 'worktree', path: '/repo/wt-detached', name: 'wt-detached', sha: sha('5'), isMain: false }],
+      autoSend: true,
+      promptFeature: 'explainChanges',
+    })
+  })
+
+  it('addTagToChat and explainTagChanges attach tag context with optional base branch comparison', () => {
+    const main = makeBranch('main', { isCurrent: true, sha: sha('2') })
+    const lightweightTag: Tag = {
+      name: 'v0.9.0',
+      sha: sha('1'),
+      refSha: sha('1'),
+      annotated: false,
+    }
+    const annotatedAtMain: Tag = {
+      name: 'v1.0.0',
+      sha: sha('2'),
+      refSha: sha('9'),
+      annotated: true,
+      message: 'First major release',
+    }
+
+    const { store, addChatContext, startAgentChat } = makeMockStore({ branches: [main] })
+
+    addTagToChat(store, annotatedAtMain)
+    expect(addChatContext).toHaveBeenCalledWith({
+      kind: 'tag',
+      name: 'v1.0.0',
+      sha: sha('2'),
+      annotated: true,
+      message: 'First major release',
+    })
+
+    explainTagChanges(store, lightweightTag)
+    expect(startAgentChat).toHaveBeenLastCalledWith({
+      text: expect.stringContaining('tag `v0.9.0` compared to `main`'),
+      context: [{ kind: 'tag', name: 'v0.9.0', sha: sha('1') }],
+      autoSend: true,
+      promptFeature: 'explainChanges',
+    })
+
+    explainTagChanges(store, annotatedAtMain)
+    expect(startAgentChat).toHaveBeenLastCalledWith({
+      text: expect.stringContaining('changes at tag `v1.0.0`.'),
+      context: [{ kind: 'tag', name: 'v1.0.0', sha: sha('2'), annotated: true, message: 'First major release' }],
       autoSend: true,
       promptFeature: 'explainChanges',
     })

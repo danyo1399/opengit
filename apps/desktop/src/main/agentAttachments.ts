@@ -185,6 +185,78 @@ async function prepareBranchContext(cwd: string, attachment: Extract<AgentGitCon
   }
 }
 
+async function prepareTagContext(cwd: string, attachment: Extract<AgentGitContext, { kind: 'tag' }>): Promise<{ text: string; shown: PreparedAttachments['shown'][number] }> {
+  const repo = await openGitRepo(cwd, `Tag "${attachment.name}"`)
+  const ref = `refs/tags/${attachment.name}`
+  const tipSha = await repo.text(['rev-parse', '--verify', `${ref}^{commit}`]).catch(() => '')
+  if (!tipSha) throw new Error(`Tag "${attachment.name}" could not be found.`)
+
+  const [tags, base, previousTag] = await Promise.all([
+    core.listTags(repo).catch(() => []),
+    findBaseBranch(repo, attachment.name, ref),
+    repo.text(['describe', '--tags', '--abbrev=0', `${tipSha}^`]).catch(() => ''),
+  ])
+  const tagInfo = tags.find((item) => item.name === attachment.name)
+  const annotated = tagInfo?.annotated ?? attachment.annotated ?? false
+  const message = tagInfo?.message ?? attachment.message
+
+  const meta = [
+    `Tag: ${attachment.name}`,
+    `Type: ${annotated ? 'annotated' : 'lightweight'}`,
+    `Commit: ${tipSha}`,
+    tagInfo?.tagger ? `Tagger: ${tagInfo.tagger.name}${tagInfo.tagger.email ? ` <${tagInfo.tagger.email}>` : ''}` : '',
+    message ? `Message:\n${message}` : '',
+  ].filter(Boolean)
+
+  const sections = [meta.join('\n')]
+  if (base && base.mergeBase !== tipSha) {
+    const range = `${base.mergeBase}..${ref}`
+    const [log, statText, patch] = await Promise.all([
+      repo.text(['log', '--oneline', '-n', '30', range]).catch(() => ''),
+      repo.text(['diff', '--no-color', '--stat', base.mergeBase, ref]).catch(() => ''),
+      repo.text(['diff', '--no-color', '--unified=2', base.mergeBase, ref]).catch(() => ''),
+    ])
+    if (log.trim()) sections.push(`Commits ahead of ${base.name} (base ${base.mergeBase.slice(0, 7)}):\n${log.trim()}`)
+    if (statText.trim()) sections.push(`Diff stat vs ${base.name}:\n${statText.trim()}`)
+    if (patch.trim()) sections.push(`Diff vs ${base.name}:\n${patch.trim()}`)
+  } else if (previousTag.trim()) {
+    const prev = previousTag.trim()
+    const range = `${prev}..${ref}`
+    const [log, statText, patch] = await Promise.all([
+      repo.text(['log', '--oneline', '-n', '30', range]).catch(() => ''),
+      repo.text(['diff', '--no-color', '--stat', prev, ref]).catch(() => ''),
+      repo.text(['diff', '--no-color', '--unified=2', prev, ref]).catch(() => ''),
+    ])
+    if (log.trim()) sections.push(`Commits since ${prev}:\n${log.trim()}`)
+    if (statText.trim()) sections.push(`Diff stat since ${prev}:\n${statText.trim()}`)
+    if (patch.trim()) sections.push(`Diff since ${prev}:\n${patch.trim()}`)
+  } else {
+    const [log, latestStat] = await Promise.all([
+      repo.text(['log', '--oneline', '-n', '20', ref]).catch(() => ''),
+      repo.text(['show', '--format=', '--no-color', '--stat', tipSha]).catch(() => ''),
+    ])
+    if (log.trim()) sections.push(`Recent commits:\n${log.trim()}`)
+    if (latestStat.trim()) sections.push(`Tagged commit files:\n${latestStat.trim()}`)
+  }
+
+  const resolved: Extract<AgentGitContext, { kind: 'tag' }> = {
+    kind: 'tag',
+    name: attachment.name,
+    sha: tipSha,
+    ...(annotated ? { annotated: true } : {}),
+    ...(message ? { message } : {}),
+  }
+  const body = trimGitContext(sections.join('\n\n'), `run \`git show ${attachment.name}\` to inspect the rest`)
+  return {
+    text: gitContextBlock('tag', { name: attachment.name, sha: tipSha, annotated: annotated ? 'true' : undefined }, body),
+    shown: {
+      name: gitContextLabel(resolved),
+      kind: 'tag',
+      detail: gitContextDetail(resolved),
+    },
+  }
+}
+
 async function prepareWorktreeContext(attachment: Extract<AgentGitContext, { kind: 'worktree' }>): Promise<{ text: string; shown: PreparedAttachments['shown'][number] }> {
   const wtPath = path.resolve(attachment.path)
   const info = await stat(wtPath).catch(() => null)
@@ -688,9 +760,11 @@ export async function readAttachments(tools: AttachmentImageTools, attachments: 
           ? await prepareCommitContext(cwd, attachment)
           : attachment.kind === 'branch'
             ? await prepareBranchContext(cwd, attachment)
-            : attachment.kind === 'diff'
-              ? await prepareDiffContext(cwd, attachment)
-              : await prepareFileContext(cwd, attachment)
+            : attachment.kind === 'tag'
+              ? await prepareTagContext(cwd, attachment)
+              : attachment.kind === 'diff'
+                ? await prepareDiffContext(cwd, attachment)
+                : await prepareFileContext(cwd, attachment)
       read.text += prepared.text
       read.shown.push(prepared.shown)
       continue
