@@ -1,5 +1,5 @@
 import type { OpenDialogOptions, SaveDialogOptions } from 'electron'
-import { app, BrowserWindow, dialog, shell } from 'electron'
+import { app, BrowserWindow, clipboard, dialog, shell } from 'electron'
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import type { AppApi } from '../shared/api'
@@ -160,6 +160,12 @@ export function createAppApi(context: AppApiContext): AppApi {
 
     async deletePath(repoPath: string, relativePath: string): Promise<void> {
       await deletePath(repoPath, relativePath)
+    },
+
+    readClipboardText: async () => clipboard.readText(),
+
+    writeClipboardText: async (text: string) => {
+      clipboard.writeText(text)
     },
 
     async getLaunchPaths(): Promise<string[]> {

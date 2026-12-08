@@ -41,6 +41,8 @@ export function BlameView({ path, rev }: { path: string; rev?: string }) {
     return blame?.map((line, index) => (index === 0 || blame[index - 1].sha !== line.sha ? ++group : group))
   }, [blame])
 
+  const blameLines = useMemo(() => blame?.map((line) => line.text) ?? [], [blame])
+
   let body
   if (error) {
     body = <EmptyState title="Blame is not available">{error}</EmptyState>
@@ -51,7 +53,7 @@ export function BlameView({ path, rev }: { path: string; rev?: string }) {
   } else {
     body = (
       <CodeView
-        lines={blame.map((line) => line.text)}
+        lines={blameLines}
         language={languageForPath(path)}
         gutterWidth="42ch"
         lineClass={(index) => (groupAt?.[index] ?? 0) % 2 === 1 ? 'og-code__line--alt' : undefined}

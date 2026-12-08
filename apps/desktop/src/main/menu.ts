@@ -79,7 +79,7 @@ export function menuTemplate(mac: boolean, options: { updateReady?: boolean } = 
         { role: 'paste' },
         ...pasteItems,
         { role: 'delete' },
-        { role: 'selectAll' },
+        shortcut('Select All', 'CmdOrCtrl+A', 'select-all'),
       ],
     },
     {

@@ -211,10 +211,9 @@ describe('file explorer panel and editor tools', () => {
     await page.keyboard.press('Escape')
     await page.getByRole('menuitem', { name: 'Copy path' }).waitFor({ state: 'detached' })
 
-    // Click "Ask AI" to prefill an edit request.
-    await page.getByTestId('file-ask-ai-edit').click()
-    const chatInput = page.getByTestId('chat-input')
-    await expect.poll(() => chatInput.inputValue()).toContain('Edit `src/app.ts`:')
+    // Click "Add to chat" in FileView toolbar and verify only Add to chat is shown (no Ask AI button).
+    expect(await page.getByTestId('file-ask-ai-edit').count()).toBe(0)
+    await page.getByTestId('file-add-to-chat').click()
     await page.getByTestId('chat-context').getByText('app.ts').waitFor()
 
     // Live sync in View mode: update `src/app.ts` on disk and confirm FileView updates automatically.

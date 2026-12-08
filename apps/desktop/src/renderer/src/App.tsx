@@ -117,6 +117,18 @@ export function runShortcut(action: MenuAction, app: AppState = useApp.getState(
       if (typing) document.execCommand('redo')
       else if (store) void redoLast(store)
       break
+    case 'select-all': {
+      const active = document.activeElement
+      if (active instanceof Element && active.closest('.og-terminal')) break
+      if (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement) {
+        active.select()
+        break
+      }
+      const ev = new CustomEvent('opengit:select-all', { cancelable: true })
+      window.dispatchEvent(ev)
+      if (!ev.defaultPrevented) document.execCommand('selectAll')
+      break
+    }
     case 'zoom-in':
     case 'zoom-out':
     case 'zoom-reset': {

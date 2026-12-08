@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { FileContent, TextEncoding } from '@opengit/core'
-import { ExternalLink, ImageOff, MessageSquarePlus, Redo2, RefreshCw, Replace, Save, Search, Sparkles, Undo2, X } from 'lucide-react'
+import { ExternalLink, ImageOff, MessageSquarePlus, Redo2, RefreshCw, Replace, Save, Search, Undo2, WrapText, X } from 'lucide-react'
 import { api, errorMessage } from '@renderer/api/client'
 import { languageForPath } from '@renderer/components/diff/highlight'
 import { beginEditing, saveFile } from '@renderer/state/actions'
-import { addFileToChat, askAgentToEditFile } from '@renderer/state/actions/chatContext'
+import { addFileToChat } from '@renderer/state/actions/chatContext'
 import { useApp } from '@renderer/state/appStore'
 import { useUi, toast } from '@renderer/state/uiStore'
 import { useRepo, useRepoStore } from '@renderer/state/repoStore'
@@ -17,7 +17,8 @@ import { prompt } from '@renderer/ui/prompt'
 import { ViewFrame } from './RepoView'
 import { DiffToolbar } from './DiffPage'
 import { CodeEditor, type CodeEditorHandle, type CursorPosition } from '@renderer/components/code/CodeEditor'
-import { CodeView, splitLines } from '@renderer/components/code/CodeView'
+import { CodeView, splitLines, type CodeViewHandle } from '@renderer/components/code/CodeView'
+import { isPlatformModKey } from '@renderer/components/code/codeSelection'
 import { FileFindBar, FileGotoBar } from '@renderer/components/code/FileFindBar'
 import {
   findEditorMatches,
@@ -77,9 +78,12 @@ export function FileView({ path, rev, line, editing }: { path: string; rev?: str
   const [chosenEncoding, setChosenEncoding] = useState<TextEncoding | null>(null)
   const encoding: TextEncoding = chosenEncoding ?? content?.encoding ?? 'utf-8'
   const platform = useApp((state) => state.info?.platform)
+  const editorWordWrap = useApp((state) => state.settings.editorWordWrap)
+  const updateSettings = useApp((state) => state.updateSettings)
 
   const viewRootRef = useRef<HTMLDivElement>(null)
   const editorRef = useRef<CodeEditorHandle>(null)
+  const codeViewRef = useRef<CodeViewHandle>(null)
   const findInputRef = useRef<HTMLInputElement>(null)
   const replaceInputRef = useRef<HTMLInputElement>(null)
   const gotoInputRef = useRef<HTMLInputElement>(null)
@@ -104,6 +108,10 @@ export function FileView({ path, rev, line, editing }: { path: string; rev?: str
   useEffect(() => {
     setViewFocusLine(line)
   }, [line, path, rev])
+
+  useEffect(() => {
+    if (editing && !isRasterImage) setMode('edit')
+  }, [editing, isRasterImage])
 
   useEffect(() => {
     let cancelled = false
@@ -505,6 +513,21 @@ export function FileView({ path, rev, line, editing }: { path: string; rev?: str
       }
 
       if (contentNow.current && !contentNow.current.binary) {
+        const inField = activeEl instanceof Element && activeEl.closest('input, textarea, select, [contenteditable="true"]') !== null
+        if (!inField && isPlatformModKey(event, platform ?? 'linux') && lower === 'a') {
+          if (editingNow) {
+            event.preventDefault()
+            event.stopImmediatePropagation()
+            editorRef.current?.selectAll()
+            return
+          }
+          if (mode === 'view') {
+            event.preventDefault()
+            event.stopImmediatePropagation()
+            codeViewRef.current?.selectAll()
+            return
+          }
+        }
         const isFind = mod && !event.altKey && !event.shiftKey && lower === 'f'
         const isReplace =
           canEdit &&
@@ -546,7 +569,28 @@ export function FileView({ path, rev, line, editing }: { path: string; rev?: str
     window.addEventListener('keydown', onKey, true)
     return () => window.removeEventListener('keydown', onKey, true)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [editingNow, path, platform, gotoOpen, findOpen, canEdit, matches.length, openFind, closeFind, openGoto, closeGoto, stepMatch])
+  }, [editingNow, mode, path, platform, gotoOpen, findOpen, canEdit, matches.length, openFind, closeFind, openGoto, closeGoto, stepMatch])
+
+  useEffect(() => {
+    const onSelectAll = (event: Event) => {
+      if (event.defaultPrevented || useUi.getState().dialog || useUi.getState().menu) return
+      const activeEl = document.activeElement
+      if (activeEl instanceof Element && activeEl.closest('input, textarea, select, [contenteditable="true"]')) return
+      const insideView = Boolean(
+        activeEl && (activeEl === document.body || viewRootRef.current?.contains(activeEl)),
+      )
+      if (!insideView || !contentNow.current || contentNow.current.binary) return
+      if (editingNow) {
+        event.preventDefault()
+        editorRef.current?.selectAll()
+      } else if (mode === 'view') {
+        event.preventDefault()
+        codeViewRef.current?.selectAll()
+      }
+    }
+    window.addEventListener('opengit:select-all', onSelectAll)
+    return () => window.removeEventListener('opengit:select-all', onSelectAll)
+  }, [editingNow, mode])
 
   let body
   if (error) {
@@ -573,12 +617,12 @@ export function FileView({ path, rev, line, editing }: { path: string; rev?: str
           })
         }
         language={language}
+        wordWrap={editorWordWrap}
         lineMatches={lineMatches}
         onCursorChange={setCursor}
         onOpenFind={() => openFind(false)}
         onOpenReplace={() => openFind(true)}
         onAddToChat={() => addFileToChat(store, { path })}
-        onAskAiToEdit={(selection) => askAgentToEditFile(store, path, selection)}
         autoFocus
       />
     )
@@ -632,11 +676,16 @@ export function FileView({ path, rev, line, editing }: { path: string; rev?: str
           )
         ) : (
           <CodeView
+            ref={codeViewRef}
             lines={lines}
             language={language}
+            wordWrap={editorWordWrap}
             focusLine={viewFocusLine}
             focusNonce={viewFocusNonce}
             lineMatches={lineMatches}
+            onEdit={canEdit ? () => setMode('edit') : undefined}
+            onOpenFind={() => openFind(false)}
+            onAddToChat={!rev ? () => addFileToChat(store, { path }) : undefined}
           />
         )}
       </>
@@ -691,6 +740,18 @@ export function FileView({ path, rev, line, editing }: { path: string; rev?: str
             )}
             {content !== null && !content.binary && (
               <>
+                {(editingNow || mode === 'view') && (
+                  <IconButton
+                    icon={WrapText}
+                    label="Word wrap"
+                    tip="Wrap long lines instead of scrolling sideways"
+                    size="sm"
+                    active={editorWordWrap}
+                    aria-pressed={editorWordWrap}
+                    onClick={() => void updateSettings({ editorWordWrap: !editorWordWrap })}
+                    data-testid="file-word-wrap-toggle"
+                  />
+                )}
                 <IconButton
                   icon={Search}
                   label="Find in file"
@@ -714,26 +775,14 @@ export function FileView({ path, rev, line, editing }: { path: string; rev?: str
               </>
             )}
             {!rev && (content !== null || imageUrl !== null) && (
-              <>
-                <IconButton
-                  icon={MessageSquarePlus}
-                  label="Add to chat"
-                  tip="Add file to AI chat"
-                  size="sm"
-                  onClick={() => addFileToChat(store, { path })}
-                  data-testid="file-add-to-chat"
-                />
-                {canEdit && (
-                  <Button
-                    size="sm"
-                    icon={Sparkles}
-                    onClick={() => askAgentToEditFile(store, path)}
-                    data-testid="file-ask-ai-edit"
-                  >
-                    Ask AI
-                  </Button>
-                )}
-              </>
+              <IconButton
+                icon={MessageSquarePlus}
+                label="Add to chat"
+                tip="Add file to AI chat"
+                size="sm"
+                onClick={() => addFileToChat(store, { path })}
+                data-testid="file-add-to-chat"
+              />
             )}
             {(isMarkdown || isSvg) && !editingNow && content !== null && !content.binary && (
               <SegmentedControl

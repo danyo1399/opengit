@@ -163,6 +163,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   wordDiff: true,
   ignoreWhitespace: false,
   diffWordWrap: false,
+  editorWordWrap: false,
   contextLines: 3,
   defaultPull: 'merge',
   autoFetch: true,

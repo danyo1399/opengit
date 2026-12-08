@@ -10,8 +10,13 @@ import { shapeOf } from './logFile'
 
 const log = logger('rpc')
 
-/** Calls not logged: keystrokes in a terminal (which may be a password) and its every resize. */
-const UNLOGGED_METHODS: ReadonlySet<string> = new Set(['terminal.write', 'terminal.resize'])
+/** Calls not logged: keystrokes in a terminal (which may be a password), its every resize, and clipboard text. */
+const UNLOGGED_METHODS: ReadonlySet<string> = new Set([
+  'terminal.write',
+  'terminal.resize',
+  'app.readClipboardText',
+  'app.writeClipboardText',
+])
 
 /** Events not logged, for there being a great many of them, or their being logged elsewhere. */
 const UNLOGGED_EVENTS: ReadonlySet<string> = new Set(['terminal:data', 'git:progress', 'activity:entry', 'chat:event', 'chat:sessions', 'chat:defaultModel'])

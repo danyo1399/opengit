@@ -69,20 +69,6 @@ export function addFilesToChat(
   store.getState().addChatContext(items)
 }
 
-/** Attach a file to the agent chat and prefill a prompt asking the AI chat agent to edit it. */
-export function askAgentToEditFile(
-  store: StoreApi<RepoState>,
-  path: string,
-  selection?: { startLine: number; endLine: number },
-): void {
-  const state = store.getState()
-  state.addChatContext({ kind: 'file', path })
-  const linePart = selection
-    ? ` (lines ${selection.startLine}${selection.endLine !== selection.startLine ? `-${selection.endLine}` : ''})`
-    : ''
-  state.prefillChatDraft(`Edit \`${path}\`${linePart}: `)
-}
-
 /** Hand off one or all conflicted files to Agent chat with a pre-filled verification prompt. */
 export function handoffConflictsToAgent(store: StoreApi<RepoState>, paths?: readonly string[]): void {
   const state = store.getState()

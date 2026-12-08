@@ -231,6 +231,10 @@ export interface AppApi {
   downloadUpdate(): Promise<UpdateState>
   /** Apply a downloaded update (`quitAndInstall`) or open the GitHub Releases page in manual-only mode. */
   installUpdate(): Promise<void>
+  /** Read plain text from the OS clipboard. */
+  readClipboardText(): Promise<string>
+  /** Write plain text to the OS clipboard. */
+  writeClipboardText(text: string): Promise<void>
 }
 
 export interface RepoApi {

@@ -39,7 +39,6 @@ import {
   Regex,
   Scissors,
   Search,
-  Sparkles,
   SquarePen,
   Trash2,
   TriangleAlert,
@@ -60,7 +59,7 @@ import {
   renameEntry,
   type ExplorerClipboard,
 } from '@renderer/state/actions'
-import { addFileToChat, askAgentToEditFile } from '@renderer/state/actions/chatContext'
+import { addFileToChat } from '@renderer/state/actions/chatContext'
 import { tidy } from '@renderer/state/actions/menus'
 import { useApp } from '@renderer/state/appStore'
 import { useBranchColors } from '@renderer/state/branchColors'
@@ -236,7 +235,6 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
       { label: 'Edit file', icon: <SquarePen />, onSelect: () => store.getState().openView({ kind: 'file', path: filePath, editing: true }) },
       { type: 'separator' },
       { label: 'Add to chat', icon: <MessageSquarePlus />, onSelect: () => addFileToChat(store, { path: filePath }) },
-      { label: 'Ask AI to edit…', icon: <Sparkles />, onSelect: () => askAgentToEditFile(store, filePath) },
       { type: 'separator' },
       { label: 'Rename…', shortcut: 'F2', onSelect: () => void handleRename(filePath, 'file') },
       { label: 'Move to…', onSelect: () => void handleMove(filePath, 'file') },

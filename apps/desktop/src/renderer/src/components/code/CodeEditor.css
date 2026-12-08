@@ -20,7 +20,7 @@
 
 .og-editor__stack {
   display: flex;
-  align-items: flex-start;
+  align-items: stretch;
   min-width: max-content;
   min-height: 100%;
 }
@@ -91,6 +91,27 @@
 
 .og-editor__input::selection {
   background: color-mix(in srgb, var(--accent) 32%, transparent);
+}
+
+.og-editor--wrap {
+  overflow-x: hidden;
+}
+
+.og-editor--wrap .og-editor__stack {
+  min-width: 0;
+  width: 100%;
+}
+
+.og-editor--wrap .og-editor__code {
+  width: 100%;
+}
+
+.og-editor--wrap .og-editor__line,
+.og-editor--wrap .og-editor__input {
+  padding: 0 var(--editor-pad-left);
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  word-break: normal;
 }
 
 .og-editor__match {

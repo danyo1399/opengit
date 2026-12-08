@@ -45,6 +45,30 @@
 .og-code__text {
   padding: 0 24px 0 14px;
   tab-size: 4;
+  cursor: text;
+  user-select: none;
+}
+
+.og-code__selection {
+  background: color-mix(in srgb, var(--accent) 32%, transparent);
+}
+
+.og-code__selection--eol {
+  display: inline-block;
+  min-width: 0.6ch;
+}
+
+.og-code--wrap {
+  overflow-x: hidden;
+}
+
+.og-code--wrap .og-code__text {
+  flex: 1;
+  min-width: 0;
+  padding: 0 14px;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  word-break: normal;
 }
 
 /* Blame gutter */

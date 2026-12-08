@@ -8,6 +8,7 @@ import {
   memo,
   useEffect,
   useImperativeHandle,
+  useLayoutEffect,
   useMemo,
   useReducer,
   useRef,
@@ -15,12 +16,14 @@ import {
   type MouseEvent as ReactMouseEvent,
   type Ref,
 } from 'react'
-import { Copy, MessageSquarePlus, Replace, Search, Sparkles } from 'lucide-react'
+import { ClipboardPaste, Copy, MessageSquarePlus, Replace, Scissors, Search } from 'lucide-react'
 import { highlightLines, subscribeHighlighting, type SyntaxToken } from '@renderer/components/diff/highlight'
 import { copyText } from '@renderer/state/actions/repository'
 import { useUi, type MenuItem } from '@renderer/state/uiStore'
+import { readClipboardText, writeClipboardText } from '@renderer/util/clipboard'
 import { cx } from '@renderer/util/cx'
 import { platform } from '@renderer/util/platform'
+import { isPlatformModKey } from './codeSelection'
 import { positionAtOffset, type LineSearchMatch } from './editorSearch'
 import { lineNumberGutterWidth, renderHighlightedTokens } from './CodeView'
 import './CodeEditor.css'
@@ -36,6 +39,7 @@ export interface CursorPosition {
 
 export interface CodeEditorHandle {
   focus(): void
+  selectAll(): void
   focusRange(start: number, end?: number): void
   revealPosition(line: number, column: number): void
   getSelection(): { start: number; end: number; text: string }
@@ -72,12 +76,12 @@ export function CodeEditor({
   language,
   readOnly,
   autoFocus,
+  wordWrap,
   lineMatches,
   onCursorChange,
   onOpenFind,
   onOpenReplace,
   onAddToChat,
-  onAskAiToEdit,
   className,
 }: {
   ref?: Ref<CodeEditorHandle>
@@ -86,16 +90,21 @@ export function CodeEditor({
   language: string | null
   readOnly?: boolean
   autoFocus?: boolean
+  wordWrap?: boolean
   lineMatches?: ReadonlyMap<number, readonly LineSearchMatch[]>
   onCursorChange?: (pos: CursorPosition) => void
   onOpenFind?: () => void
   onOpenReplace?: () => void
   onAddToChat?: (selection: { startLine: number; endLine: number; selectedText: string }) => void
-  onAskAiToEdit?: (selection?: { startLine: number; endLine: number }) => void
   className?: string
 }) {
   const scroller = useRef<HTMLDivElement>(null)
+  const gutterRef = useRef<HTMLDivElement>(null)
+  const codeRef = useRef<HTMLDivElement>(null)
   const input = useRef<HTMLTextAreaElement>(null)
+  const wordWrapRef = useRef(Boolean(wordWrap))
+  wordWrapRef.current = Boolean(wordWrap)
+  const rightClickSelRef = useRef<{ start: number; end: number; time: number } | null>(null)
   // Counts theme changes, which recolour every line.
   const [theme, recolour] = useReducer((count: number) => count + 1, 0)
   useEffect(() => subscribeHighlighting(recolour), [])
@@ -137,13 +146,15 @@ export function CodeEditor({
   const reveal = (line: number, column: number) => {
     const container = scroller.current
     if (!container) return
-    const y = line * LINE_HEIGHT
+    const lineEl = wordWrapRef.current ? (codeRef.current?.children[line] as HTMLElement | undefined) : undefined
+    const y = lineEl ? lineEl.offsetTop : line * LINE_HEIGHT
+    const lineH = lineEl ? lineEl.getBoundingClientRect().height || LINE_HEIGHT : LINE_HEIGHT
     let top = container.scrollTop
-    if (y < container.scrollTop + LINE_HEIGHT || y + LINE_HEIGHT * 2 > container.scrollTop + container.clientHeight) {
+    if (y < container.scrollTop + LINE_HEIGHT || y + lineH + LINE_HEIGHT > container.scrollTop + container.clientHeight) {
       top = Math.max(0, y - container.clientHeight / 3)
     }
     let left = container.scrollLeft
-    if (column === 0) {
+    if (wordWrapRef.current || column === 0) {
       left = 0
     } else {
       const fontSize = parseFloat(getComputedStyle(container).fontSize) || 12
@@ -157,6 +168,7 @@ export function CodeEditor({
   }
 
   const applyEditRange = (start: number, end: number, replacement: string) => {
+    if (start === end && replacement === '') return
     const el = input.current
     const current = el ? el.value : valueRef.current
     const next = `${current.slice(0, start)}${replacement}${current.slice(end)}`
@@ -166,7 +178,7 @@ export function CodeEditor({
       el.setSelectionRange(start, end)
       let applied = false
       try {
-        applied = document.execCommand('insertText', false, replacement)
+        applied = replacement === '' ? document.execCommand('delete') : document.execCommand('insertText', false, replacement)
       } catch {
         applied = false
       }
@@ -186,11 +198,22 @@ export function CodeEditor({
     }
   }
 
+  const selectAll = () => {
+    const el = input.current
+    if (!el) return
+    el.focus({ preventScroll: true })
+    el.setSelectionRange(0, el.value.length)
+    reportCursor(0, el.value.split('\n'))
+  }
+
   useImperativeHandle(
     ref,
     () => ({
       focus() {
         input.current?.focus()
+      },
+      selectAll() {
+        selectAll()
       },
       focusRange(start, end = start) {
         const el = input.current
@@ -236,11 +259,48 @@ export function CodeEditor({
   // and stays in the text, rather than moving the focus out of the editor. Both go through the
   // browser's own text insertion, so they can be undone with the rest of the typing.
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (readOnly || event.nativeEvent.isComposing) return
-    const unit = indentUnit(lines)
+    if (event.nativeEvent.isComposing) return
     const element = event.currentTarget
+    const os = platform()
     const selStart = element.selectionStart
     const selEnd = element.selectionEnd
+    if (isPlatformModKey(event, os)) {
+      const lower = event.key.toLowerCase()
+      if (lower === 'a') {
+        event.preventDefault()
+        element.setSelectionRange(0, element.value.length)
+        reportCursor(0, element.value.split('\n'))
+        return
+      }
+      if (os === 'darwin') {
+        if (lower === 'c') {
+          if (selEnd > selStart) {
+            event.preventDefault()
+            void writeClipboardText(element.value.slice(selStart, selEnd))
+          }
+          return
+        }
+        if (lower === 'x') {
+          if (!readOnly && selEnd > selStart) {
+            event.preventDefault()
+            void writeClipboardText(element.value.slice(selStart, selEnd))
+            applyEditRange(selStart, selEnd, '')
+          }
+          return
+        }
+        if (lower === 'v') {
+          if (!readOnly) {
+            event.preventDefault()
+            void readClipboardText().then((pasted) => {
+              if (pasted) applyEditRange(selStart, selEnd, pasted)
+            })
+          }
+          return
+        }
+      }
+    }
+    if (readOnly) return
+    const unit = indentUnit(lines)
     const before = element.value.slice(0, selStart)
     if (event.key === 'Enter' && !event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) {
       event.preventDefault()
@@ -279,11 +339,98 @@ export function CodeEditor({
     }
   }
 
-  const onContextMenu = (event: ReactMouseEvent<HTMLTextAreaElement>) => {
-    event.preventDefault()
+  const dragCleanupRef = useRef<(() => void) | null>(null)
+
+  useEffect(() => {
+    return () => dragCleanupRef.current?.()
+  }, [])
+
+  const onMouseDown = (event: ReactMouseEvent<HTMLTextAreaElement>) => {
     const el = event.currentTarget
-    const selStart = el.selectionStart ?? 0
-    const selEnd = el.selectionEnd ?? 0
+    if (event.button === 2) {
+      if (el.selectionEnd > el.selectionStart) {
+        rightClickSelRef.current = { start: el.selectionStart, end: el.selectionEnd, time: Date.now() }
+        event.preventDefault()
+      } else {
+        rightClickSelRef.current = null
+      }
+      return
+    }
+    if (event.button !== 0) return
+    rightClickSelRef.current = null
+
+    dragCleanupRef.current?.()
+    let lastPointer: { x: number; y: number } | null = null
+    let rafId: number | null = null
+    let active = true
+
+    const stepAutoScroll = () => {
+      if (!active || !lastPointer || !scroller.current) {
+        rafId = null
+        return
+      }
+      const container = scroller.current
+      const rect = container.getBoundingClientRect()
+      const { x, y } = lastPointer
+      const edge = 8
+      let dy = 0
+      let dx = 0
+      if (y < rect.top + edge) dy = -Math.max(4, Math.min(28, (rect.top + edge - y) * 0.45))
+      else if (y > rect.bottom - edge) dy = Math.max(4, Math.min(28, (y - (rect.bottom - edge)) * 0.45))
+      if (x < rect.left + edge) dx = -Math.max(4, Math.min(28, (rect.left + edge - x) * 0.45))
+      else if (x > rect.right - edge) dx = Math.max(4, Math.min(28, (x - (rect.right - edge)) * 0.45))
+      if (dy !== 0 || dx !== 0) {
+        if (dy !== 0) container.scrollTop += dy
+        if (dx !== 0) container.scrollLeft += dx
+        rafId = requestAnimationFrame(stepAutoScroll)
+      } else {
+        rafId = null
+      }
+    }
+
+    const onMouseMove = (moveEvent: MouseEvent) => {
+      if (!active) return
+      lastPointer = { x: moveEvent.clientX, y: moveEvent.clientY }
+      const container = scroller.current
+      if (!container) return
+      const rect = container.getBoundingClientRect()
+      const outside =
+        moveEvent.clientY < rect.top + 8 ||
+        moveEvent.clientY > rect.bottom - 8 ||
+        moveEvent.clientX < rect.left + 8 ||
+        moveEvent.clientX > rect.right - 8
+      if (outside && rafId === null) {
+        rafId = requestAnimationFrame(stepAutoScroll)
+      }
+    }
+
+    const cleanup = () => {
+      if (!active) return
+      active = false
+      if (rafId !== null) cancelAnimationFrame(rafId)
+      window.removeEventListener('mousemove', onMouseMove)
+      window.removeEventListener('mouseup', cleanup)
+      dragCleanupRef.current = null
+    }
+
+    dragCleanupRef.current = cleanup
+    window.addEventListener('mousemove', onMouseMove)
+    window.addEventListener('mouseup', cleanup)
+  }
+
+  const onContextMenu = (event: ReactMouseEvent<HTMLDivElement>) => {
+    event.preventDefault()
+    const el = input.current
+    if (!el) return
+    let selStart = el.selectionStart ?? 0
+    let selEnd = el.selectionEnd ?? 0
+    const preserved = rightClickSelRef.current
+    rightClickSelRef.current = null
+    if (selEnd <= selStart && preserved && Date.now() - preserved.time < 500) {
+      selStart = Math.min(preserved.start, el.value.length)
+      selEnd = Math.min(preserved.end, el.value.length)
+      if (selEnd > selStart) el.setSelectionRange(selStart, selEnd)
+    }
     const hasSelection = selEnd > selStart
     const selectedText = hasSelection ? el.value.slice(selStart, selEnd) : ''
     const startLine = positionAtOffset(lines, selStart).line
@@ -296,6 +443,7 @@ export function CodeEditor({
         ? [
             {
               label: 'Cut',
+              icon: <Scissors />,
               disabled: !hasSelection,
               shortcut: p === 'darwin' ? '⌘X' : 'Ctrl+X',
               onSelect: () => {
@@ -310,20 +458,24 @@ export function CodeEditor({
         icon: <Copy />,
         shortcut: p === 'darwin' ? '⌘C' : 'Ctrl+C',
         disabled: !hasSelection,
-        onSelect: () => void copyText(selectedText, lineCount > 1 ? `${lineCount} lines` : 'Selection'),
+        onSelect: () => {
+          void copyText(selectedText, lineCount > 1 ? `${lineCount} lines` : 'Selection')
+          const target = input.current
+          if (!target) return
+          target.focus({ preventScroll: true })
+          target.setSelectionRange(selStart, selEnd)
+        },
       },
       ...(!readOnly
         ? [
             {
               label: 'Paste',
+              icon: <ClipboardPaste />,
               shortcut: p === 'darwin' ? '⌘V' : 'Ctrl+V',
               onSelect: () => {
-                void navigator.clipboard
-                  .readText()
-                  .then((pasted) => {
-                    if (pasted) applyEditRange(selStart, selEnd, pasted)
-                  })
-                  .catch(() => undefined)
+                void readClipboardText().then((pasted) => {
+                  if (pasted) applyEditRange(selStart, selEnd, pasted)
+                })
               },
             },
           ]
@@ -331,12 +483,7 @@ export function CodeEditor({
       {
         label: 'Select all',
         shortcut: p === 'darwin' ? '⌘A' : 'Ctrl+A',
-        onSelect: () => {
-          const target = input.current
-          if (!target) return
-          target.focus()
-          target.setSelectionRange(0, target.value.length)
-        },
+        onSelect: selectAll,
       },
       ...(onOpenFind || onOpenReplace ? [{ type: 'separator' as const }] : []),
       ...(onOpenFind
@@ -359,7 +506,7 @@ export function CodeEditor({
             },
           ]
         : []),
-      ...(onAddToChat || onAskAiToEdit ? [{ type: 'separator' as const }] : []),
+      ...(onAddToChat ? [{ type: 'separator' as const }] : []),
       ...(onAddToChat
         ? [
             {
@@ -374,33 +521,52 @@ export function CodeEditor({
             },
           ]
         : []),
-      ...(onAskAiToEdit
-        ? [
-            {
-              label: 'Ask AI to edit…',
-              icon: <Sparkles />,
-              onSelect: () => onAskAiToEdit(hasSelection ? { startLine, endLine } : undefined),
-            },
-          ]
-        : []),
     ]
     useUi.getState().openMenu({ items, x: event.clientX, y: event.clientY })
   }
+
+  useLayoutEffect(() => {
+    const gutterEl = gutterRef.current
+    const codeEl = codeRef.current
+    if (!gutterEl || !codeEl) return
+
+    const syncHeights = () => {
+      const count = Math.min(gutterEl.children.length, codeEl.children.length)
+      if (!wordWrap) {
+        for (let i = 0; i < count; i++) {
+          const g = gutterEl.children[i] as HTMLElement
+          if (g.style.height) g.style.height = ''
+        }
+        return
+      }
+      for (let i = 0; i < count; i++) {
+        const h = (codeEl.children[i] as HTMLElement).getBoundingClientRect().height
+        const g = gutterEl.children[i] as HTMLElement
+        g.style.height = h > 0 ? `${h}px` : ''
+      }
+    }
+
+    syncHeights()
+    if (!wordWrap) return
+    const observer = new ResizeObserver(syncHeights)
+    observer.observe(codeEl)
+    return () => observer.disconnect()
+  }, [wordWrap, lines])
 
   useEffect(() => {
     if (autoFocus) input.current?.focus()
   }, [autoFocus])
 
   return (
-    <div ref={scroller} className={cx('og-editor', className)} data-testid="code-editor">
+    <div ref={scroller} className={cx('og-editor', wordWrap && 'og-editor--wrap', className)} data-testid="code-editor" onContextMenu={onContextMenu}>
       <div className="og-editor__stack">
-        <div className="og-editor__gutter" style={{ width: gutterWidth }} aria-hidden>
+        <div ref={gutterRef} className="og-editor__gutter" style={{ width: gutterWidth }} aria-hidden>
           {lines.map((_, line) => (
             <div key={line}>{line + 1}</div>
           ))}
         </div>
         <div className="og-editor__page">
-          <div className="og-editor__code" aria-hidden>
+          <div ref={codeRef} className="og-editor__code" aria-hidden>
             {lines.map((text, line) => (
               <Line key={line} text={text} tokens={tokensFor(line)} matches={lineMatches?.get(line)} />
             ))}
@@ -418,13 +584,13 @@ export function CodeEditor({
             onSelect={(event) => reportCursor(event.currentTarget.selectionStart)}
             onClick={(event) => reportCursor(event.currentTarget.selectionStart)}
             onKeyUp={(event) => reportCursor(event.currentTarget.selectionStart)}
+            onMouseDown={onMouseDown}
             onKeyDown={onKeyDown}
-            onContextMenu={onContextMenu}
             readOnly={readOnly}
             spellCheck={false}
             autoCapitalize="off"
             autoCorrect="off"
-            wrap="off"
+            wrap={wordWrap ? 'soft' : 'off'}
           />
         </div>
       </div>

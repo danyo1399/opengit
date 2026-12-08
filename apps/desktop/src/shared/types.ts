@@ -203,6 +203,8 @@ export interface AppSettings {
   ignoreWhitespace: boolean
   /** Wrap long lines of a diff instead of scrolling sideways. */
   diffWordWrap: boolean
+  /** Wrap long lines in the file viewer and editor instead of scrolling sideways. */
+  editorWordWrap: boolean
   contextLines: number
   defaultPull: 'merge' | 'rebase'
   autoFetch: boolean
@@ -788,6 +790,7 @@ export type MenuAction =
   | 'about'
   | 'undo'
   | 'redo'
+  | 'select-all'
   | 'fuzzy'
   | 'terminal'
   | 'agent-session'

@@ -413,4 +413,213 @@ describe('editing files', () => {
     expect(Math.abs(editorPadding.textLeft - editorPadding.gutterRight - 14)).toBeLessThanOrEqual(0.5)
     expect(Math.abs(editorPadding.textLeft - editorPadding.inputContentLeft)).toBeLessThanOrEqual(0.5)
   })
+
+  test('supports right-click cut/copy/paste/select-all and OS shortcuts in the file editor', async () => {
+    const fixture = await fixture_()
+    const { page, electron } = await open(fixture)
+    await changeOnDisk(page, fixture, 'notes.txt', 'alpha line\nbeta line\n')
+
+    // Single-click opens in view mode; double-clicking in File Explorer switches into edit mode.
+    await page.getByTestId('toolbar-explorer').click()
+    await page.getByTestId('file-explorer-panel').waitFor()
+    const explorerRow = page.locator('[data-explorer-file="notes.txt"]')
+    await explorerRow.click()
+    await page.locator('.og-code').waitFor()
+    await explorerRow.dblclick()
+    await editor(page).waitFor()
+
+    const mod = MAC ? 'Meta' : 'Control'
+    const modSymbol = MAC ? '⌘' : 'Ctrl+'
+
+    // Right-click in the empty space below the last line still opens the editor context menu.
+    const editorBox = await page.locator('.og-editor').boundingBox()
+    expect(editorBox).not.toBeNull()
+    await page.mouse.click(editorBox!.x + editorBox!.width / 2, editorBox!.y + editorBox!.height - 16, { button: 'right' })
+    const menu = page.getByRole('menu')
+    await menu.waitFor()
+    await expect.poll(() => menu.getByRole('menuitem', { name: 'Cut' }).getAttribute('aria-disabled')).toBe('true')
+    await expect.poll(() => menu.getByRole('menuitem', { name: 'Copy' }).getAttribute('aria-disabled')).toBe('true')
+    expect(await menu.getByRole('menuitem', { name: 'Cut' }).innerText()).toContain(`${modSymbol}X`)
+    expect(await menu.getByRole('menuitem', { name: 'Copy' }).innerText()).toContain(`${modSymbol}C`)
+    expect(await menu.getByRole('menuitem', { name: 'Paste' }).innerText()).toContain(`${modSymbol}V`)
+    expect(await menu.getByRole('menuitem', { name: 'Select all' }).innerText()).toContain(`${modSymbol}A`)
+
+    // Context menu Select all selects the whole file, then right-click Copy copies it.
+    await menu.getByRole('menuitem', { name: 'Select all' }).click()
+    await expect.poll(() => editor(page).evaluate((el: HTMLTextAreaElement) => [el.selectionStart, el.selectionEnd])).toEqual([0, 21])
+
+    await page.mouse.click(editorBox!.x + 120, editorBox!.y + 12, { button: 'right' })
+    await page.getByRole('menu').waitFor()
+    await page.getByRole('menuitem', { name: 'Copy' }).click()
+    await waitFor(
+      () => electron.evaluate(({ clipboard }) => clipboard.readText()),
+      (text) => text === 'alpha line\nbeta line\n',
+      'copied file text on clipboard',
+    )
+
+    // Context menu Cut removes the selection and updates clipboard; Mod+Z restores it.
+    await page.mouse.click(editorBox!.x + 120, editorBox!.y + 12, { button: 'right' })
+    await page.getByRole('menu').waitFor()
+    await page.getByRole('menuitem', { name: 'Cut' }).click()
+    await expect.poll(() => editor(page).inputValue()).toBe('')
+    await page.keyboard.press(`${mod}+z`)
+    await expect.poll(() => editor(page).inputValue()).toBe('alpha line\nbeta line\n')
+
+    // Context menu Paste replaces selection with clipboard text.
+    await electron.evaluate(({ clipboard }) => clipboard.writeText('pasted content\n'))
+    await page.keyboard.press(`${mod}+a`)
+    await expect.poll(() => editor(page).evaluate((el: HTMLTextAreaElement) => [el.selectionStart, el.selectionEnd])).toEqual([0, 21])
+    await page.mouse.click(editorBox!.x + 120, editorBox!.y + 12, { button: 'right' })
+    await page.getByRole('menu').waitFor()
+    await page.getByRole('menuitem', { name: 'Paste' }).click()
+    await expect.poll(() => editor(page).inputValue()).toBe('pasted content\n')
+
+    // OS keyboard shortcuts Mod+A, Mod+C, Mod+X, Mod+V work inside the editor.
+    await editor(page).focus()
+    await page.keyboard.press(`${mod}+a`)
+    await page.keyboard.press(`${mod}+c`)
+    await waitFor(
+      () => electron.evaluate(({ clipboard }) => clipboard.readText()),
+      (text) => text === 'pasted content\n',
+      'Mod+C clipboard text',
+    )
+    await page.keyboard.press(`${mod}+x`)
+    await expect.poll(() => editor(page).inputValue()).toBe('')
+    await page.keyboard.press(`${mod}+v`)
+    await expect.poll(() => editor(page).inputValue()).toBe('pasted content\n')
+  })
+
+  test('preserves drag selection across virtual scroll and supports Mod+A / Edit -> Select All in file view', async () => {
+    const content = Array.from({ length: 150 }, (_, index) => `line ${index + 1} content`).join('\n')
+    const fixture = await createFixture(async (f) => {
+      await f.write('long.txt', content)
+      f.commit('Initial', '2026-11-01T10:00:00Z')
+    })
+    const { page, electron } = await open(fixture)
+
+    await page.getByTestId('toolbar-explorer').click()
+    await page.getByTestId('file-explorer-panel').waitFor()
+    await page.locator('[data-explorer-file="long.txt"]').click()
+    const codeView = page.locator('.og-code')
+    await codeView.waitFor()
+
+    // Drag from line 1, scroll far past OVERSCAN=20 so line 1 unmounts, and finish drag on line 140.
+    const line1Text = codeView.locator('.og-code__line[data-line="0"] .og-code__text')
+    await line1Text.waitFor()
+    const line1Box = await line1Text.boundingBox()
+    expect(line1Box).not.toBeNull()
+
+    await page.mouse.move(line1Box!.x + 16, line1Box!.y + line1Box!.height / 2)
+    await page.mouse.down()
+
+    // Scroll to around line 140 while holding the mouse button down.
+    await codeView.evaluate((el) => {
+      el.scrollTop = 132 * 20
+    })
+    const line140Text = codeView.locator('.og-code__line[data-line="139"] .og-code__text')
+    await line140Text.waitFor()
+    // Confirm line 1 has been unmounted by virtual scrolling.
+    expect(await codeView.locator('.og-code__line[data-line="0"]').count()).toBe(0)
+
+    const line140Box = await line140Text.boundingBox()
+    expect(line140Box).not.toBeNull()
+    await page.mouse.move(line140Box!.x + line140Box!.width - 24, line140Box!.y + line140Box!.height / 2)
+    await page.mouse.up()
+
+    // Right-click Copy must still copy from line 1 through line 140.
+    await page.mouse.click(line140Box!.x + 40, line140Box!.y + line140Box!.height / 2, { button: 'right' })
+    const menu = page.getByRole('menu')
+    await menu.waitFor()
+    await menu.getByRole('menuitem', { name: 'Copy' }).click()
+    await waitFor(
+      () => electron.evaluate(({ clipboard }) => clipboard.readText()),
+      (text) => text.startsWith('line 1 content\n') && text.includes('line 140 content'),
+      'virtual-scroll drag selection copied from line 1 to 140',
+    )
+
+    // Mod+A selects all 150 lines, and Mod+C copies all of them.
+    const mod = MAC ? 'Meta' : 'Control'
+    await electron.evaluate(({ clipboard }) => clipboard.writeText('cleared'))
+    await codeView.focus()
+    await page.keyboard.press(`${mod}+a`)
+    await page.keyboard.press(`${mod}+c`)
+    await waitFor(
+      () => electron.evaluate(({ clipboard }) => clipboard.readText()),
+      (text) => text === content,
+      'Mod+A + Mod+C copies entire 150-line file',
+    )
+
+    // Application Edit -> Select All menu item also selects the whole file in CodeView.
+    await electron.evaluate(({ clipboard }) => clipboard.writeText('cleared-again'))
+    await codeView.click()
+    await electron.evaluate(({ BrowserWindow, Menu }) => {
+      const edit = Menu.getApplicationMenu()!.getMenuItemById('edit')!
+      const selectAll = edit.submenu!.items.find((item) => item.label === 'Select All')!
+      selectAll.click(undefined as never, BrowserWindow.getAllWindows()[0], BrowserWindow.getAllWindows()[0].webContents)
+    })
+    await page.mouse.click(line140Box!.x + 40, line140Box!.y + line140Box!.height / 2, { button: 'right' })
+    await page.getByRole('menu').waitFor()
+    await page.getByRole('menuitem', { name: 'Copy' }).click()
+    await waitFor(
+      () => electron.evaluate(({ clipboard }) => clipboard.readText()),
+      (text) => text === content,
+      'Edit -> Select All selects entire 150-line file',
+    )
+  })
+
+  test('toggles word wrap in file viewer and editor and removes duplicate Ask AI button', async () => {
+    const longLine = Array.from({ length: 40 }, (_, i) => `segment_${i}`).join(' ')
+    const fixture = await createFixture(async (f) => {
+      await f.write('wide.txt', `${longLine}\nsecond line\n`)
+      f.commit('Initial', '2026-11-01T10:00:00Z')
+    })
+    const { page } = await open(fixture)
+
+    await page.getByTestId('toolbar-explorer').click()
+    await page.getByTestId('file-explorer-panel').waitFor()
+    await page.locator('[data-explorer-file="wide.txt"]').click()
+    const codeView = page.locator('.og-code')
+    await codeView.waitFor()
+
+    // Only "Add to chat" is present (no duplicate "Ask AI" button).
+    await page.getByTestId('file-add-to-chat').waitFor()
+    expect(await page.getByTestId('file-ask-ai-edit').count()).toBe(0)
+
+    // Initially word wrap is off and the viewer overflows horizontally.
+    const wrapToggle = page.getByTestId('file-word-wrap-toggle')
+    await wrapToggle.waitFor()
+    expect(await wrapToggle.getAttribute('aria-pressed')).toBe('false')
+    await expect
+      .poll(() => codeView.evaluate((el) => el.scrollWidth > el.clientWidth))
+      .toBe(true)
+
+    // Toggling word wrap on wraps lines in view mode.
+    await wrapToggle.click()
+    expect(await wrapToggle.getAttribute('aria-pressed')).toBe('true')
+    await expect
+      .poll(() => codeView.evaluate((el) => el.scrollWidth <= el.clientWidth))
+      .toBe(true)
+
+    // Switch to edit mode: word wrap persists, lines wrap without horizontal overflow, and gutter row height matches wrapped line height.
+    await page.getByRole('button', { name: 'Edit this file' }).click()
+    await editor(page).waitFor()
+    expect(await wrapToggle.getAttribute('aria-pressed')).toBe('true')
+    await expect
+      .poll(() => page.locator('.og-editor').evaluate((el) => el.scrollWidth <= el.clientWidth))
+      .toBe(true)
+    const wrappedMetrics = await page.locator('.og-editor').evaluate((el) => {
+      const line1 = el.querySelector('.og-editor__line')!.getBoundingClientRect().height
+      const gutter1 = el.querySelector('.og-editor__gutter > div')!.getBoundingClientRect().height
+      return { line1, gutter1 }
+    })
+    expect(wrappedMetrics.line1).toBeGreaterThan(20)
+    expect(Math.abs(wrappedMetrics.line1 - wrappedMetrics.gutter1)).toBeLessThanOrEqual(1)
+
+    // Toggle word wrap back off in edit mode: horizontal overflow returns and line height returns to 20px.
+    await wrapToggle.click()
+    expect(await wrapToggle.getAttribute('aria-pressed')).toBe('false')
+    await expect
+      .poll(() => page.locator('.og-editor').evaluate((el) => el.scrollWidth > el.clientWidth))
+      .toBe(true)
+  })
 })

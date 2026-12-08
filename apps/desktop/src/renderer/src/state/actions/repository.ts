@@ -9,6 +9,7 @@ import { errorDetail, reportError } from '@renderer/state/run'
 import { toast, useUi } from '@renderer/state/uiStore'
 import { prompt } from '@renderer/ui/prompt'
 import { joinPath, repositoryName } from '@renderer/util/paths'
+import { writeClipboardText } from '@renderer/util/clipboard'
 import { toggleTerminal } from './terminal'
 
 /** Pick a folder and open it as a repository. */
@@ -151,6 +152,6 @@ export function openInEditor(repoPath: string, editorId?: string, filePath?: str
 
 /** Copy text to the clipboard, confirming with a brief notification. */
 export async function copyText(text: string, what: string): Promise<void> {
-  await navigator.clipboard.writeText(text)
+  await writeClipboardText(text)
   toast('success', `${what} copied`)
 }
