@@ -7,14 +7,17 @@
  * Safe HTML <img> tags (such as GitHub screenshots) are rendered; all other HTML
  * a file holds is shown as text.
  */
-import { useEffect, useMemo, useState, type ComponentProps } from 'react'
+import { createContext, useContext, useEffect, useMemo, useRef, useState, type ComponentProps } from 'react'
+import { Check, Copy } from 'lucide-react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { highlightLines, languageForPath, subscribeHighlighting } from '@renderer/components/diff/highlight'
 import { renderTokens } from '@renderer/components/code/CodeView'
-import { api } from '@renderer/api/client'
+import { api, errorMessage } from '@renderer/api/client'
+import { toast } from '@renderer/state/uiStore'
 import { cx } from '@renderer/util/cx'
 import { dirName } from '@renderer/util/format'
+import { extractCodeBlockText, findCodeChild, hastClassName, isFencedCodeBlock, type HastNode } from '@renderer/util/markdownCode'
 import { remarkHtmlImages } from '@renderer/util/markdownImages'
 import { joinPath, normalisePath } from '@renderer/util/paths'
 import './MarkdownView.css'
@@ -22,12 +25,17 @@ import './MarkdownView.css'
 /** True for the files that are Markdown, which are shown rendered. */
 export const isMarkdownPath = (file: string): boolean => /\.(md|markdown|mdown|mkd)$/i.test(file)
 
-/** The code of a fenced block, one line after the other, with the colours of its language. */
-function CodeBlock({ className, children }: ComponentProps<'code'>) {
+const MarkdownBlockContext = createContext<{ source: string; copyCodeBlocks: boolean }>({
+  source: '',
+  copyCodeBlocks: false,
+})
+
+/** The code of a fenced or indented block, one line after the other, with the colours of its language. */
+function CodeBlock({ className, text }: { className?: string; text: string }) {
   const named = /language-([\w#+.-]+)/.exec(className ?? '')?.[1].toLowerCase()
   // A language named as a file would name it, or as the fence wrote it.
   const language = named ? (languageForPath(`snippet.${named}`) ?? named) : null
-  const lines = useMemo(() => String(children ?? '').replace(/\n$/, '').split('\n'), [children])
+  const lines = useMemo(() => text.split('\n'), [text])
   // The colours follow once the highlighter is ready, which can be after the first render.
   const [ready, setReady] = useState(0)
   useEffect(() => subscribeHighlighting(() => setReady((value) => value + 1)), [])
@@ -44,6 +52,64 @@ function CodeBlock({ className, children }: ComponentProps<'code'>) {
   )
 }
 
+/** Copies the raw content of a fenced code block to the clipboard, confirming with a check for a moment. */
+function CodeCopyButton({ text }: { text: string }) {
+  const [copied, setCopied] = useState(false)
+  const timer = useRef<number | null>(null)
+  useEffect(() => () => {
+    if (timer.current !== null) window.clearTimeout(timer.current)
+  }, [])
+  const copy = () => {
+    void navigator.clipboard.writeText(text).then(
+      () => {
+        setCopied(true)
+        if (timer.current !== null) window.clearTimeout(timer.current)
+        timer.current = window.setTimeout(() => setCopied(false), 1500)
+      },
+      (cause) => toast('error', 'The code could not be copied', errorMessage(cause)),
+    )
+  }
+  return (
+    <button
+      type="button"
+      className={cx('og-markdown__code-copy', copied && 'og-markdown__code-copy--done')}
+      aria-label={copied ? 'Copied' : 'Copy code'}
+      data-tip={copied ? 'Copied' : 'Copy code'}
+      data-testid="markdown-code-copy"
+      onClick={(event) => {
+        event.stopPropagation()
+        copy()
+      }}
+    >
+      {copied ? <Check className="og-btn__icon" aria-hidden /> : <Copy className="og-btn__icon" aria-hidden />}
+    </button>
+  )
+}
+
+/** Renders `<pre>` blocks and attaches a copy button to fenced blocks when enabled. */
+function MarkdownPre({ node, children }: ComponentProps<'pre'> & { node?: HastNode }) {
+  const { source, copyCodeBlocks } = useContext(MarkdownBlockContext)
+  const codeNode = findCodeChild(node)
+  if (!codeNode) return <pre>{children}</pre>
+  const className = hastClassName(codeNode)
+  const text = extractCodeBlockText(codeNode)
+  const fenced = isFencedCodeBlock(source, node?.position?.start?.offset ?? codeNode.position?.start?.offset)
+  const pre = (
+    <pre>
+      <CodeBlock className={className} text={text} />
+    </pre>
+  )
+  if (copyCodeBlocks && fenced && text.trim()) {
+    return (
+      <div className="og-markdown__code-block" data-testid="markdown-code-block">
+        {pre}
+        <CodeCopyButton text={text} />
+      </div>
+    )
+  }
+  return pre
+}
+
 interface MarkdownViewProps {
   /** The Markdown text. */
   source: string
@@ -52,6 +118,8 @@ interface MarkdownViewProps {
   repoPath: string
   /** Opens another file of the repository where this one is shown. */
   onOpenFile: (path: string) => void
+  /** Show a copy-to-clipboard button on fenced code blocks. */
+  copyCodeBlocks?: boolean
 }
 
 /** Where a link or an image of the file points: the web, or a file of the repository by its path in it. */
@@ -117,10 +185,12 @@ function MarkdownImage({ src, alt, title, width, file, repoPath }: ComponentProp
   )
 }
 
-export function MarkdownView({ source, path, repoPath, onOpenFile }: MarkdownViewProps) {
+export function MarkdownView({ source, path, repoPath, onOpenFile, copyCodeBlocks = false }: MarkdownViewProps) {
+  const blockContext = useMemo(() => ({ source, copyCodeBlocks }), [source, copyCodeBlocks])
   const components = useMemo(
     () => ({
-      code: (props: ComponentProps<'code'>) => (/language-/.test(props.className ?? '') ? <CodeBlock {...props} /> : <code className="og-markdown__inline">{props.children}</code>),
+      pre: MarkdownPre,
+      code: (props: ComponentProps<'code'>) => <code className="og-markdown__inline">{props.children}</code>,
       img: (props: ComponentProps<'img'>) => <MarkdownImage {...props} file={path} repoPath={repoPath} />,
       a: ({ href, children }: ComponentProps<'a'>) => {
         const target = targetOf(href, path, repoPath)
@@ -154,10 +224,12 @@ export function MarkdownView({ source, path, repoPath, onOpenFile }: MarkdownVie
     [path, repoPath, onOpenFile],
   )
   return (
-    <div className="og-markdown" data-testid="markdown-view">
-      <ReactMarkdown remarkPlugins={[remarkGfm, remarkHtmlImages]} components={components}>
-        {source}
-      </ReactMarkdown>
-    </div>
+    <MarkdownBlockContext.Provider value={blockContext}>
+      <div className="og-markdown" data-testid="markdown-view">
+        <ReactMarkdown remarkPlugins={[remarkGfm, remarkHtmlImages]} components={components}>
+          {source}
+        </ReactMarkdown>
+      </div>
+    </MarkdownBlockContext.Provider>
   )
 }

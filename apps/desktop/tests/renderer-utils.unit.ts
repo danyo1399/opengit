@@ -41,6 +41,17 @@ import {
   stableSnapshot,
 } from '../src/renderer/src/util/issues'
 import {
+  extractCodeBlockText,
+  findCodeChild,
+  hastClassName,
+  isFencedCodeBlock,
+  type HastNode,
+} from '../src/renderer/src/util/markdownCode'
+import { createElement, type ComponentProps } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import ReactMarkdown from 'react-markdown'
+import remarkGfm from 'remark-gfm'
+import {
   isSafeImageSrc,
   parseHtmlImgTag,
   remarkHtmlImages,
@@ -1131,5 +1142,151 @@ describe('issue sync helpers', () => {
     expect(updated.items[0].title).toBe('New title')
     expect(updated.items[0].labels).toEqual(['enhancement', 'draft'])
     expect(updated.items[0].updatedAt).toBe(300)
+  })
+})
+
+describe('markdownCode', () => {
+  it('distinguishes fenced code blocks from indented code blocks and invalid offsets', () => {
+    const source = [
+      '```ts',
+      'const a = 1',
+      '```',
+      '',
+      '   ~~~bash',
+      'echo hi',
+      '~~~',
+      '',
+      '````markdown',
+      '```js',
+      'nested',
+      '```',
+      '````',
+      '',
+      '- item',
+      '',
+      '  ```py',
+      '  print(1)',
+      '  ```',
+      '',
+      '> ```rb',
+      '> puts 1',
+      '> ```',
+      '',
+      '    indented code',
+      '',
+      '\t```',
+      '\ttabbed indented',
+    ].join('\n')
+
+    expect(isFencedCodeBlock(source, 0)).toBe(true)
+    expect(isFencedCodeBlock(source, source.indexOf('   ~~~bash'))).toBe(true)
+    expect(isFencedCodeBlock(source, source.indexOf('````markdown'))).toBe(true)
+    expect(isFencedCodeBlock(source, source.indexOf('```py'))).toBe(true)
+    expect(isFencedCodeBlock(source, source.indexOf('```rb'))).toBe(true)
+    expect(isFencedCodeBlock(source, source.indexOf('    indented code'))).toBe(false)
+    expect(isFencedCodeBlock(source, source.indexOf('\t```'))).toBe(false)
+    expect(isFencedCodeBlock(source, undefined)).toBe(false)
+    expect(isFencedCodeBlock(source, -1)).toBe(false)
+    expect(isFencedCodeBlock(source, source.length)).toBe(false)
+  })
+
+  it('finds code children, normalizes className, and extracts raw block text', () => {
+    const codeNode: HastNode = {
+      type: 'element',
+      tagName: 'code',
+      properties: { className: ['language-ts', 'extra'] },
+      children: [
+        { type: 'text', value: 'const a = 1\n' },
+        { type: 'text', value: '\n' },
+      ],
+    }
+    const preNode: HastNode = {
+      type: 'element',
+      tagName: 'pre',
+      children: [{ type: 'text', value: '\n' }, codeNode],
+    }
+
+    expect(findCodeChild(preNode)).toBe(codeNode)
+    expect(findCodeChild({ type: 'element', tagName: 'pre', children: [{ type: 'element', tagName: 'span' }] })).toBeNull()
+    expect(findCodeChild(undefined)).toBeNull()
+
+    expect(hastClassName(codeNode)).toBe('language-ts extra')
+    expect(hastClassName({ type: 'element', properties: { className: 'language-js' } })).toBe('language-js')
+    expect(hastClassName({ type: 'element', properties: {} })).toBeUndefined()
+    expect(hastClassName(undefined)).toBeUndefined()
+
+    expect(extractCodeBlockText(codeNode)).toBe('const a = 1\n')
+    expect(extractCodeBlockText({ type: 'element', tagName: 'code', children: [{ type: 'text', value: 'single\n' }] })).toBe('single')
+    expect(extractCodeBlockText({ type: 'element', tagName: 'code', children: [] })).toBe('')
+  })
+
+  it('classifies real remark-parse AST positions across all markdown code forms', () => {
+    const source = [
+      'Inline `snippet` here.',
+      '',
+      '```ts',
+      'const x = 1',
+      '```',
+      '',
+      '```',
+      'plain fenced',
+      '```',
+      '',
+      '~~~sh',
+      'echo tilde',
+      '~~~',
+      '',
+      '````md',
+      '```js',
+      'nested()',
+      '```',
+      '````',
+      '',
+      '- item',
+      '',
+      '  ```py',
+      '  print(1)',
+      '  ```',
+      '',
+      '> ```rb',
+      '> puts 1',
+      '> ```',
+      '',
+      '    indented code',
+    ].join('\n')
+
+    const observed: { fenced: boolean; className: string | undefined; text: string }[] = []
+    renderToStaticMarkup(
+      createElement(
+        ReactMarkdown,
+        {
+          remarkPlugins: [remarkGfm],
+          components: {
+            pre: ({ node, children }: ComponentProps<'pre'> & { node?: HastNode }) => {
+              const codeNode = findCodeChild(node)
+              if (codeNode) {
+                observed.push({
+                  fenced: isFencedCodeBlock(source, node?.position?.start?.offset ?? codeNode.position?.start?.offset),
+                  className: hastClassName(codeNode),
+                  text: extractCodeBlockText(codeNode),
+                })
+              }
+              return createElement('pre', null, children)
+            },
+          },
+        },
+        source,
+      ),
+    )
+
+    expect(observed).toEqual([
+      { fenced: true, className: 'language-ts', text: 'const x = 1' },
+      { fenced: true, className: undefined, text: 'plain fenced' },
+      { fenced: true, className: 'language-sh', text: 'echo tilde' },
+      { fenced: true, className: 'language-md', text: '```js\nnested()\n```' },
+      { fenced: true, className: 'language-py', text: 'print(1)' },
+      { fenced: true, className: 'language-rb', text: 'puts 1' },
+      { fenced: false, className: undefined, text: 'indented code' },
+    ])
   })
 })

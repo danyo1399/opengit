@@ -929,6 +929,103 @@ describe('agent chat', () => {
     await expect.poll(() => electron.evaluate(({ clipboard }) => clipboard.readText())).toBe('Say something')
   })
 
+  test('copies only the fenced code block content from an assistant response', async () => {
+    const tsBlock = [
+      'const greeting = "hello world"',
+      'const longLine = "01234567890123456789012345678901234567890123456789012345678901234567890123456789"',
+    ].join('\n')
+    const plainBlock = ['first plain line', 'second plain line'].join('\n')
+    const fullReply = [
+      'Here is `inlineSnippet` before the first block.',
+      '',
+      '```ts',
+      tsBlock,
+      '```',
+      '',
+      'Middle prose that should not be copied.',
+      '',
+      '```',
+      plainBlock,
+      '```',
+      '',
+      '    indentedLine()',
+      '',
+      'Trailing prose.',
+    ].join('\n')
+
+    const model = await standInAgentModel({
+      streamText: async (emit) => {
+        emit(fullReply)
+      },
+    })
+    cleanups.push(model.close)
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+    })
+
+    app = await launchApp({ openPath: fixture.dir })
+    const { page, electron } = app
+    const previousClipboard = await electron.evaluate(({ clipboard }) => clipboard.readText())
+    cleanups.push(() => electron.evaluate(({ clipboard }, text) => clipboard.writeText(text), previousClipboard).catch(() => undefined))
+
+    await page.getByTestId('repo-view').waitFor()
+    await configureAi(page, model.url, 'stand-in', 'openai', 'stand-in-key')
+    await page.getByTestId('toolbar-chat').click()
+
+    await page.getByTestId('chat-input').fill('```\nuser text\n```')
+    await page.getByTestId('chat-input').press('Enter')
+    await page.getByText('Trailing prose.').waitFor()
+    await page.getByTestId('chat-stop').waitFor({ state: 'detached' })
+
+    const userMsg = page.getByTestId('chat-user')
+    expect(await userMsg.getByTestId('markdown-code-copy').count()).toBe(0)
+
+    const assistantMsg = page.getByTestId('chat-assistant')
+    const codeBlocks = assistantMsg.getByTestId('markdown-code-block')
+    const codeCopyButtons = assistantMsg.getByTestId('markdown-code-copy')
+    expect(await codeBlocks.count()).toBe(2)
+    expect(await codeCopyButtons.count()).toBe(2)
+
+    // Scrolling the wide <pre> horizontally leaves its copy button pinned in the visible top-right corner of the wrapper.
+    const firstBlock = codeBlocks.nth(0)
+    const firstPre = firstBlock.locator('pre')
+    const firstButton = codeCopyButtons.nth(0)
+    const beforeBox = (await firstButton.boundingBox())!
+    const blockBox = (await firstBlock.boundingBox())!
+    expect(beforeBox.x + beforeBox.width).toBeLessThanOrEqual(blockBox.x + blockBox.width)
+    await firstPre.evaluate((el) => {
+      el.scrollLeft = 80
+    })
+    const afterScrollBox = (await firstButton.boundingBox())!
+    expect(Math.abs(afterScrollBox.x - beforeBox.x)).toBeLessThanOrEqual(1)
+
+    // Clicking the first fenced block's copy button copies only its content and confirms on that button alone.
+    await electron.evaluate(({ clipboard }) => clipboard.writeText(''))
+    await firstButton.click()
+    await expect.poll(() => electron.evaluate(({ clipboard }) => clipboard.readText())).toBe(tsBlock)
+    await expect.poll(() => firstButton.getAttribute('data-tip')).toBe('Copied')
+    expect(await firstButton.getAttribute('aria-label')).toBe('Copied')
+    expect(await codeCopyButtons.nth(1).getAttribute('data-tip')).toBe('Copy code')
+    await expect.poll(() => firstButton.getAttribute('data-tip'), { timeout: 3000 }).toBe('Copy code')
+
+    // Clicking the language-less fenced block's copy button copies only that block's raw text.
+    await electron.evaluate(({ clipboard }) => clipboard.writeText(''))
+    await codeCopyButtons.nth(1).click()
+    await expect.poll(() => electron.evaluate(({ clipboard }) => clipboard.readText())).toBe(plainBlock)
+
+    // The message-level copy button still copies the full assistant markdown response.
+    await electron.evaluate(({ clipboard }) => clipboard.writeText(''))
+    const assistantCopy = assistantMsg.getByTestId('chat-copy')
+    const msgBox = (await assistantMsg.boundingBox())!
+    const copyBox = (await assistantCopy.boundingBox())!
+    await page.mouse.move(copyBox.x + copyBox.width / 2, msgBox.y + msgBox.height - 1)
+    await page.mouse.move(copyBox.x + copyBox.width / 2, copyBox.y + copyBox.height / 2, { steps: 10 })
+    await page.mouse.down()
+    await page.mouse.up()
+    await expect.poll(() => electron.evaluate(({ clipboard }) => clipboard.readText())).toBe(fullReply)
+  })
+
   test('toggles minimal view to hide previous thinking and tool calls while showing the active step', async () => {
     let releaseThinking!: () => void
     const thinkingHold = new Promise<void>((resolve) => {

@@ -128,6 +128,60 @@
   line-height: 1.55;
 }
 
+.og-markdown__code-block {
+  position: relative;
+  margin: 0 0 1em;
+}
+
+.og-markdown .og-markdown__code-block > pre {
+  margin: 0;
+  padding-right: 40px;
+}
+
+.og-markdown__code-copy {
+  position: absolute;
+  z-index: 1;
+  top: 8px;
+  right: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  color: var(--text-muted);
+  background: var(--bg-raised);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius);
+  opacity: 0.75;
+  cursor: pointer;
+  transition:
+    opacity 0.12s var(--ease),
+    color 0.12s var(--ease),
+    border-color 0.12s var(--ease);
+}
+
+.og-markdown__code-block:hover > .og-markdown__code-copy,
+.og-markdown__code-copy:focus-visible {
+  opacity: 1;
+}
+
+.og-markdown__code-copy:hover {
+  color: var(--text-strong);
+  border-color: var(--border);
+}
+
+.og-markdown__code-copy:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.og-markdown__code-copy--done,
+.og-markdown__code-copy--done:hover {
+  color: var(--success);
+  opacity: 1;
+}
+
 .og-markdown pre .og-markdown__code {
   font: inherit;
   background: none;

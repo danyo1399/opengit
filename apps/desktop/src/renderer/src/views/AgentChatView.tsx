@@ -352,7 +352,7 @@ function Item({
               {item.thinking && <div className="selectable">{item.thinking}</div>}
             </details>
           )}
-          {item.text && <MarkdownView source={item.text} path="" repoPath={repoPath} onOpenFile={openFile} />}
+          {item.text && <MarkdownView source={item.text} path="" repoPath={repoPath} onOpenFile={openFile} copyCodeBlocks />}
           {item.error && <div className="og-chat__error selectable">{item.error}</div>}
           {/* The button waits for the reply to finish: mid-stream there is only partial text, and it would sit on the activity line. */}
           {!item.streaming && item.text.trim() && <CopyButton text={item.text} />}
