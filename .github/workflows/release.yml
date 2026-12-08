@@ -450,6 +450,7 @@ jobs:
           test -x "$RUNNER_TEMP/flatpak-build/files/bin/git"
           test -x "$RUNNER_TEMP/flatpak-build/files/lib/opengit/opengit"
           test -f "$RUNNER_TEMP/flatpak-build/files/lib/opengit/resources/app.asar"
+          test ! -e "$RUNNER_TEMP/flatpak-build/files/lib/opengit/resources/app-update.yml"
           find "$RUNNER_TEMP/flatpak-build/files/lib/opengit/resources/app.asar.unpacked" -name '*.node' | grep 'pty\.node'
           grep -q 'MimeType=x-scheme-handler/opengit;' "$RUNNER_TEMP/flatpak-build/files/share/applications/ai.opengit.desktop.desktop"
           flatpak-builder --run "$RUNNER_TEMP/flatpak-build" flatpak/ai.opengit.desktop.yml git --version

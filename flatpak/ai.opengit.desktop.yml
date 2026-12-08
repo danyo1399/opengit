@@ -64,9 +64,10 @@ modules:
         pnpm --version
         pnpm install --frozen-lockfile
         npm --prefix apps/desktop pkg set desktopName="ai.opengit.desktop.desktop"
+        npm --prefix apps/desktop pkg set build.publish=null --json
         pnpm --filter opengit exec electron-vite build
         node scripts/prepare-install.mjs
-        pnpm --filter opengit exec electron-builder --linux dir --publish never -c.publish=null
+        pnpm --filter opengit exec electron-builder --linux dir --publish never
 
         unpacked_dir="$(ls -d apps/desktop/release/linux*-unpacked | head -n 1)"
         test -n "$unpacked_dir"
