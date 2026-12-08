@@ -187,4 +187,69 @@ describe('worktree WIP rows in the graph', () => {
     const mainRow = page.locator(`[data-testid="graph-row"][data-sha="${mainHeadSha}"]`)
     await expect.poll(() => mainRow.getAttribute('aria-selected')).toBe('true')
   })
+
+  test('hides worktree WIP rows for clean worktrees even with a running agent session, and shows them once changes appear', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('Initial commit', '2026-11-01T10:00:00Z')
+      await f.write('app.txt', 'one\n')
+      f.commit('Second commit', '2026-11-02T10:00:00Z')
+    })
+
+    const startedFile = fixture.path('agent-started')
+    const stopFile = fixture.path('stop-agent')
+    const agent = fixture.path('clean-running-agent')
+    await fs.writeFile(
+      agent,
+      [
+        '#!/bin/sh',
+        `printf started > ${JSON.stringify(startedFile)}`,
+        `while [ ! -f ${JSON.stringify(stopFile)} ]; do sleep 0.05; done`,
+        '',
+      ].join('\n'),
+    )
+    await fs.chmod(agent, 0o755)
+
+    try {
+      app = await launchApp({ openPath: fixture.dir })
+      const { page } = app
+      await page.getByTestId('repo-view').waitFor()
+      await page.getByTestId('graph-row').first().waitFor()
+
+      await page.getByRole('radio', { name: 'Agents' }).click()
+      await page.getByTestId('agents-view').waitFor()
+      await page.getByTestId('start-agent-session').click()
+      const dialog = page.getByRole('dialog')
+      await dialog.getByLabel('Coding agent', { exact: true }).selectOption('custom')
+      await dialog.getByLabel('Command', { exact: true }).fill(`${agent}; exit`)
+      await dialog.getByTestId('session-new-branch').fill('clean-agent-wt')
+      await dialog.getByRole('button', { name: 'Start an Agent Session' }).click()
+
+      await waitFor(
+        () => fs.access(startedFile).then(() => true, () => false),
+        (ready) => ready,
+        'the clean running agent to start',
+      )
+      await expect.poll(() => page.getByTestId('agents-running-group').innerText()).toBe('Running (1)')
+
+      // A clean worktree with an active agent session must not show a // WIP row in the graph.
+      expect(await page.getByTestId('graph-worktree-wip').count()).toBe(0)
+
+      const wtDir = path.join(await fs.realpath(fixture.root), 'repo.worktrees', 'clean-agent-wt')
+      const wtRow = page.locator(`[data-testid="graph-worktree-wip"][data-worktree="${wtDir}"]`)
+
+      // Once pending changes exist in the worktree, its // WIP row appears.
+      const draftFile = path.join(wtDir, 'draft.txt')
+      await fs.writeFile(draftFile, 'pending work\n')
+      await waitFor(() => wtRow.count(), (count) => count === 1, 'worktree WIP row to appear with pending changes', 15_000)
+      expect(await wtRow.textContent()).toContain('// WIP')
+      expect(await wtRow.getByLabel('1 added').count()).toBe(1)
+
+      // Once pending changes are removed, the // WIP row hides again even while the agent session is still running.
+      await fs.unlink(draftFile)
+      await waitFor(() => wtRow.count(), (count) => count === 0, 'worktree WIP row to hide once clean again', 15_000)
+    } finally {
+      await fs.writeFile(stopFile, 'stop').catch(() => undefined)
+    }
+  })
 })

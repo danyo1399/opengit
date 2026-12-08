@@ -51,7 +51,7 @@ export interface WipRow {
   changes?: ChangeCounts
 }
 
-/** Another worktree with uncommitted changes or an agent at work, drawn inline above the commit it sits on. */
+/** Another worktree with uncommitted changes, drawn inline above the commit it sits on. */
 export interface WorktreeWipRow {
   /** The worktree's folder, which names the row. */
   path: string

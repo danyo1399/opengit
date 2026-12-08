@@ -405,3 +405,20 @@ export function worktreeBadges(
 
   return badges
 }
+
+/**
+ * Filter checkouts to the linked worktrees that should get WIP rows in the commit graph.
+ * Only non-current, non-missing worktrees with pending changes are included; clean worktrees
+ * (even with an active or finished agent session) are omitted.
+ */
+export function selectWorktreeWip<TSession>(
+  checkouts: readonly CheckoutSummary[],
+  repoPath: string,
+  sessions: ReadonlyMap<string, TSession>,
+  pathKeyOf: (file: string) => string,
+): { checkout: CheckoutSummary; session?: TSession }[] {
+  const currentKey = pathKeyOf(repoPath)
+  return checkouts
+    .filter((checkout) => !checkout.missing && checkout.changed > 0 && pathKeyOf(checkout.path) !== currentKey)
+    .map((checkout) => ({ checkout, session: sessions.get(pathKeyOf(checkout.path)) }))
+}

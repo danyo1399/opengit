@@ -274,7 +274,7 @@ export function GraphView() {
     }
   }, [graphResults, status, headSha, headName, layout, branches, colorOf, colorByLane, rebasing, wipSelected])
 
-  // Other checkouts with uncommitted changes or an agent at work, placed directly above their base commit.
+  // Other checkouts with uncommitted changes, placed directly above their base commit.
   const showWorktreeWip = useApp((state) => state.settings.agents?.showWorktreeWip ?? true)
   const worktreeWip = useWorktreeWip(path, showWorktreeWip && !graphResults, `${headSha}:${status?.files.length ?? 0}`)
   const worktreeRows = useMemo<WorktreeWipRow[]>(

@@ -1,18 +1,18 @@
 /**
  * What the graph shows of the repository's linked worktrees: each one with
- * uncommitted changes, or with a coding agent at work in it, gets a WIP row of
- * its own. The checkouts are looked at again when this one's
- * changes or HEAD change, and every few seconds, as another checkout reports
- * nothing by itself.
+ * uncommitted changes gets a WIP row of its own (along with any active agent
+ * status). The checkouts are looked at again when this one's changes or HEAD
+ * change, and every few seconds, as another checkout reports nothing by itself.
  */
 import { useEffect, useMemo, useState } from 'react'
 import type { StoreApi } from 'zustand'
 import type { CheckoutSummary } from '@shared/types'
 import { agentStatusText } from '@shared/agentStatus'
+import { selectWorktreeWip } from '@shared/worktreeStatus'
 import { api } from '@renderer/api/client'
 import { useApp } from '@renderer/state/appStore'
 import type { RepoState } from '@renderer/state/repoStore'
-import { pathKey, samePath } from '@renderer/util/paths'
+import { pathKey } from '@renderer/util/paths'
 
 const REFRESH_MS = 5000
 
@@ -154,13 +154,7 @@ export function useWorktreeWip(repoPath: string, enabled: boolean, changeKey: un
   }, [repoStores, enabled])
 
   return useMemo(
-    () =>
-      enabled
-        ? checkouts
-            .filter((checkout) => !samePath(checkout.path, repoPath) && !checkout.missing)
-            .map((checkout) => ({ checkout, session: sessions.get(pathKey(checkout.path)) }))
-            .filter((item) => item.checkout.changed > 0 || item.session)
-        : [],
+    () => (enabled ? selectWorktreeWip(checkouts, repoPath, sessions, pathKey) : []),
     [enabled, checkouts, repoPath, sessions],
   )
 }

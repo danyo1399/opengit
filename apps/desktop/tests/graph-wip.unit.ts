@@ -1,7 +1,10 @@
 import { layoutGraph, type GraphCommit } from '@opengit/core'
 import { describe, expect, it } from 'vitest'
 import { laneAreaWidth, laneCenter, nodeRadius, planGraphRows, wipLane } from '@renderer/components/graph/graphDraw'
+import { pathKey } from '@renderer/util/paths'
 import { COMPACT_GRAPH_LAYOUT, DEFAULT_GRAPH_LAYOUT, DEFAULT_SETTINGS, mergeSettings, visibleGraphColumnCount } from '../src/shared/settings'
+import type { CheckoutSummary } from '../src/shared/types'
+import { selectWorktreeWip } from '../src/shared/worktreeStatus'
 
 const commit = (sha: string, ...parents: string[]): GraphCommit => ({ sha, parents })
 
@@ -161,5 +164,61 @@ describe('compact graph geometry and settings', () => {
         showSha: false,
       }),
     ).toBe(0)
+  })
+})
+
+const makeCheckout = (overrides: Partial<CheckoutSummary> & { path: string; name: string }): CheckoutSummary => ({
+  sha: 'abc1234',
+  isMain: false,
+  locked: false,
+  missing: false,
+  changed: 0,
+  trackedChanged: 0,
+  untrackedChanged: 0,
+  ignoredUntrackedCount: 0,
+  unpushed: 0,
+  mergedIntoDefault: false,
+  hasMergedCommits: false,
+  ahead: 0,
+  behind: 0,
+  ...overrides,
+})
+
+describe('selectWorktreeWip', () => {
+  it('excludes clean linked worktrees even when an active, waiting, or done agent session exists', () => {
+    const repoPath = '/repo'
+    const cleanWorking = makeCheckout({ path: '/repo.worktrees/clean-working', name: 'clean-working', branch: 'feat/a', changed: 0 })
+    const cleanWaiting = makeCheckout({ path: '/repo.worktrees/clean-waiting', name: 'clean-waiting', branch: 'feat/b', changed: 0 })
+    const cleanDone = makeCheckout({ path: '/repo.worktrees/clean-done', name: 'clean-done', branch: 'feat/c', changed: 0 })
+    const sessions = new Map([
+      [pathKey(cleanWorking.path), { status: 'On a task', waiting: false }],
+      [pathKey(cleanWaiting.path), { status: 'Needs your input', waiting: true }],
+      [pathKey(cleanDone.path), { status: 'Done', waiting: false }],
+    ])
+
+    expect(selectWorktreeWip([cleanWorking, cleanWaiting, cleanDone], repoPath, sessions, pathKey)).toEqual([])
+  })
+
+  it('includes dirty linked worktrees with or without an agent session and preserves attached session metadata', () => {
+    const repoPath = '/repo'
+    const dirtyNoSession = makeCheckout({ path: '/repo.worktrees/dirty-only', name: 'dirty-only', branch: 'feat/dirty', changed: 2 })
+    const dirtyWithSession = makeCheckout({ path: '/repo.worktrees/dirty-agent', name: 'dirty-agent', branch: 'feat/agent', changed: 1 })
+    const session = { status: 'Edit app.ts', waiting: false }
+    const sessions = new Map([[pathKey(dirtyWithSession.path), session]])
+
+    expect(selectWorktreeWip([dirtyNoSession, dirtyWithSession], repoPath, sessions, pathKey)).toEqual([
+      { checkout: dirtyNoSession, session: undefined },
+      { checkout: dirtyWithSession, session },
+    ])
+  })
+
+  it('excludes the current repository checkout and missing checkouts even when dirty', () => {
+    const current = makeCheckout({ path: '/repo/', name: 'repo', branch: 'main', isMain: true, changed: 3 })
+    const missing = makeCheckout({ path: '/repo.worktrees/gone', name: 'gone', branch: 'feat/gone', missing: true, changed: 4 })
+    const linked = makeCheckout({ path: '/repo.worktrees/active', name: 'active', branch: 'feat/active', changed: 1 })
+
+    expect(selectWorktreeWip([current, missing, linked], '/repo', new Map(), pathKey)).toEqual([
+      { checkout: linked, session: undefined },
+    ])
   })
 })

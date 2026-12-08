@@ -1792,7 +1792,7 @@ function AgentsSection({ repoPath }: { repoPath?: string }) {
       <Group>
         <SwitchRow
           label="Show worktree WIP nodes in the graph"
-          hint="The graph shows a WIP row for every worktree with uncommitted changes or an agent session at work, with what the agent is doing."
+          hint="The graph shows a WIP row for every worktree with uncommitted changes, along with any active agent status."
           value={agents.showWorktreeWip}
           onChange={(showWorktreeWip) => void update({ agents: { showWorktreeWip } })}
         />

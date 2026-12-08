@@ -104,7 +104,7 @@ export interface AgentConfig {
 
 /** Agent sessions, as the Agents view starts and shows them. */
 export interface AgentSettings {
-  /** The graph shows a WIP row for each worktree with uncommitted changes or an agent at work there. */
+  /** The graph shows a WIP row for each worktree with uncommitted changes. */
   showWorktreeWip: boolean
   /** Commands run one after another in a new session's worktree before its agent starts, one per line; by repository path. */
   setupCommands: Record<string, string>
