@@ -5,7 +5,7 @@ import path from 'node:path'
 import type { AppApi } from '../shared/api'
 import { parseOpenTabs } from '../shared/openTabs'
 import { parseSavedAgentSessions } from '../shared/savedAgentSessions'
-import type { AppInfo, AppSettings, Gallery, OpenTabs, RecentRepo, SavedAgentSession, Workspace, WorktreeEntry } from '../shared/types'
+import type { AppInfo, AppSettings, Gallery, OpenTabs, RecentRepo, SavedAgentSession, UpdateState, Workspace, WorktreeEntry } from '../shared/types'
 import { decodeText, detectEncoding, encodeText, type FileContent, type TextEncoding } from '@opengit/core'
 import { imageMimeType } from './git'
 import { listenForLinks } from './links'
@@ -23,6 +23,7 @@ import { agentPlugins, installAgentPlugin, uninstallAgentPlugin } from './agentP
 import { trustAgentWorkspace } from './agentTrust'
 import { showSystemNotification } from './notifications'
 import { appVersion } from './version'
+import type { UpdaterHandle } from './updater'
 import { collectIgnoredPaths, copyPath, createDirectory, deletePath, listWorktreeEntries, renamePath } from './fileExplorer'
 
 const MAX_RECENT_REPOS = 30
@@ -40,6 +41,7 @@ export interface AppApiContext {
   /** The window a dialog should attach to. */
   parentWindow: () => BrowserWindow | null
   onSettingsChanged: (settings: AppSettings) => void
+  updater?: Pick<UpdaterHandle, 'getState' | 'setAutoUpdate' | 'checkForUpdates' | 'downloadUpdate' | 'installUpdate'>
 }
 
 /** The recent repositories still being written down. */
@@ -359,6 +361,22 @@ export function createAppApi(context: AppApiContext): AppApi {
     },
 
     showNotification: (input) => showSystemNotification(input),
+
+    getUpdateState: async (): Promise<UpdateState> =>
+      context.updater ? context.updater.getState() : { status: 'disabled', autoUpdate: true },
+
+    setAutoUpdate: async (enabled: boolean): Promise<UpdateState> =>
+      context.updater ? context.updater.setAutoUpdate(enabled) : { status: 'disabled', autoUpdate: enabled },
+
+    checkForUpdates: async (): Promise<UpdateState> =>
+      context.updater ? context.updater.checkForUpdates(true) : { status: 'disabled', autoUpdate: true, userInitiated: true },
+
+    downloadUpdate: async (): Promise<UpdateState> =>
+      context.updater ? context.updater.downloadUpdate(true) : { status: 'disabled', autoUpdate: true, userInitiated: true },
+
+    installUpdate: async (): Promise<void> => {
+      if (context.updater) await context.updater.installUpdate()
+    },
   }
 
   return api

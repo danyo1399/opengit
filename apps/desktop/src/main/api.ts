@@ -31,6 +31,8 @@ import { recordActivityError, setExtendedActivityLog } from './activity'
 import { applyWindowTheme, applyZoom, loadSettings, saveSettings } from './settings'
 import { activeProfileDataDir, applyActiveIdentity } from './profiles'
 import { detectGit, type GitInfo } from './tooling'
+import { installMenu } from './menu'
+import { createDefaultUpdater, type UpdaterHandle } from './updater'
 import { logger } from './log'
 
 const log = logger('app')
@@ -87,6 +89,7 @@ export async function startApi(): Promise<ApiHandle> {
     storageDir: () => path.join(activeProfileDataDir(), 'chat-sessions'),
     emitEvent: broadcast,
   })
+  let updaterRef: UpdaterHandle | null = null
   const app = createAppApi({
     repos,
     git,
@@ -98,6 +101,18 @@ export async function startApi(): Promise<ApiHandle> {
       chat.setAccess(settings.agents.chatAccess)
       broadcast('settings:changed', settings)
     },
+    updater: {
+      getState: () => updaterRef!.getState(),
+      setAutoUpdate: (enabled) => updaterRef!.setAutoUpdate(enabled),
+      checkForUpdates: (userInitiated) => updaterRef!.checkForUpdates(userInitiated),
+      downloadUpdate: (userInitiated) => updaterRef!.downloadUpdate(userInitiated),
+      installUpdate: () => updaterRef!.installUpdate(),
+    },
+  })
+  updaterRef = createDefaultUpdater({
+    broadcast: (state) => broadcast('update:state', state),
+    onDownloadedChanged: (updateReady) => installMenu({ updateReady }),
+    openExternal: (url) => app.openExternal(url),
   })
 
   // A token a provider has since refused is set aside, and git tries again with the user's own credentials.
@@ -155,6 +170,7 @@ export async function startApi(): Promise<ApiHandle> {
   }
 
   registerApi(api)
+  updaterRef.start()
   // A token revoked while the app was closed is found out now, before a push or a pull runs into it.
   void checkStoredTokens().catch((error: unknown) => {
     log.warn('could not check the GitHub tokens', { error })
@@ -168,6 +184,7 @@ export async function startApi(): Promise<ApiHandle> {
     repos,
     // Shells outlive nothing: ending them here ends the shells the panel started.
     shutdown: () => {
+      updaterRef?.stop()
       stopTokenRefreshTimer()
       stopAzureTokenRefreshTimer()
       terminal.shutdown()

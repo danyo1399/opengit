@@ -41,20 +41,24 @@ function nodePty(): Plugin {
 }
 
 /**
- * The built-in agent runs the pi SDK, which cannot be bundled: it finds its own
- * files from where its package is, loads WebAssembly from beside its code and
- * loads extensions at run time. Copy it to `out/node_modules`, with every package
- * it needs to run, laid out as Node looks for them: each package at the top,
- * unless another version of it is there already, in which case it goes in the
- * `node_modules` of the package that needs it.
+ * Packages that cannot be bundled (such as the pi SDK, which resolves assets and
+ * extensions relative to its package folder, and electron-updater, which loads
+ * platform updaters dynamically via CommonJS). Copy them to `out/node_modules`,
+ * with every package they need to run, laid out as Node looks for them: each
+ * package at the top, unless another version of it is there already, in which
+ * case it goes in the `node_modules` of the package that needs it.
+ *
+ * A single `placed` map is shared across all root packages so shared transitive
+ * dependencies (e.g. `semver`, `debug`) are deduplicated cleanly without
+ * clobbering each other.
  *
  * Left out: source maps and type declarations, pi's own prebundled command line,
  * and the native code of other platforms.
  */
-function runtimePackage(name: string): Plugin {
+function runtimePackages(names: readonly string[]): Plugin {
   let outDir = ''
   return {
-    name: `opengit:runtime-package:${name}`,
+    name: 'opengit:runtime-packages',
     apply: 'build',
     configResolved(config) {
       outDir = resolve(config.root, config.build.outDir)
@@ -92,11 +96,14 @@ function runtimePackage(name: string): Plugin {
         return !native || native[1] === process.platform
       }
 
-      // Found by its folder: a package's `exports` can keep its package.json from `require.resolve`.
-      const root = locate(import.meta.dirname, name)
-      if (!root) throw new Error(`${name} is not installed`)
-      // Breadth first, so that the packages needed nearest the top get the places at the top.
-      const queue: { installed: string; at: string }[] = [{ installed: root, at: join(top, name) }]
+      // Breadth first across all roots, so that the packages needed nearest the top get the places at the top.
+      const queue: { installed: string; at: string }[] = []
+      for (const name of names) {
+        // Found by its folder: a package's `exports` can keep its package.json from `require.resolve`.
+        const root = locate(import.meta.dirname, name)
+        if (!root) throw new Error(`${name} is not installed`)
+        queue.push({ installed: root, at: join(top, name) })
+      }
       for (let next = queue.shift(); next; next = queue.shift()) {
         const { installed, at } = next
         if (placed.has(at)) continue
@@ -163,7 +170,7 @@ function alias(): { alias: Record<string, string> } {
 export default defineConfig({
   main: {
     // The core is TypeScript source, so it must be bundled rather than externalized.
-    plugins: [externalizeDepsPlugin({ exclude: ['@opengit/core'] }), runtimePackage('@earendil-works/pi-coding-agent'), nodePty()],
+    plugins: [externalizeDepsPlugin({ exclude: ['@opengit/core'] }), runtimePackages(['@earendil-works/pi-coding-agent', 'electron-updater']), nodePty()],
     // Which commit the app was built from, shown next to the version unless the commit is tagged.
     define: { 'process.env.OPENGIT_GIT_BUILD': JSON.stringify(buildIdentity()) },
     resolve: alias(),

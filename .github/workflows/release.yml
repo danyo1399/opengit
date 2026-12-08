@@ -261,6 +261,32 @@ jobs:
 
           node -e "require(require('node:path').resolve(process.argv[1]))" "$pty_node"
 
+          latest_linux="apps/desktop/release/latest-linux.yml"
+          if [[ ! -s "$latest_linux" ]]; then
+            echo "::error::Expected Linux update metadata at $latest_linux"
+            exit 1
+          fi
+          node --input-type=commonjs - "$latest_linux" apps/desktop/release <<'EOF'
+          const { existsSync, readFileSync } = require('node:fs')
+          const path = require('node:path')
+          const ymlPath = process.argv[2]
+          const releaseDir = process.argv[3]
+          const content = readFileSync(ymlPath, 'utf8')
+          const refs = [...content.matchAll(/^\s*(?:-\s*)?(?:url|path):\s*(.+?)\s*$/gm)].map((m) =>
+            m[1].replace(/^['"]|['"]$/g, ''),
+          )
+          if (refs.length === 0) throw new Error(`${ymlPath} has no url/path entries`)
+          for (const ref of refs) {
+            if (/\s/.test(ref)) throw new Error(`${ymlPath} references filename with spaces: ${ref}`)
+            if (ref.endsWith('.deb')) throw new Error(`${ymlPath} must not reference .deb: ${ref}`)
+            const target = path.join(releaseDir, ref)
+            if (!existsSync(target)) throw new Error(`${ymlPath} references missing file: ${target}`)
+          }
+          if (!refs.some((ref) => ref.endsWith('.AppImage'))) {
+            throw new Error(`${ymlPath} must reference an .AppImage`)
+          }
+          EOF
+
           node --input-type=commonjs - "$unpacked/resources/app.asar.unpacked" <<'EOF'
           const { execFileSync } = require('node:child_process')
           const { readdirSync } = require('node:fs')
@@ -344,6 +370,68 @@ jobs:
           spctl --assess --type execute --verbose=4 "$zip_dir/opengit.app"
           xcrun stapler validate "$zip_dir/opengit.app"
 
+          latest_mac="apps/desktop/release/latest-mac.yml"
+          zip_blockmap="apps/desktop/release/opengit-${VERSION}-arm64-mac.zip.blockmap"
+          for target in "$latest_mac" "$zip_blockmap"; do
+            if [[ ! -s "$target" ]]; then
+              echo "::error::Expected macOS update metadata at $target"
+              exit 1
+            fi
+          done
+          node --input-type=commonjs - "$latest_mac" apps/desktop/release <<'EOF'
+          const { existsSync, readFileSync } = require('node:fs')
+          const path = require('node:path')
+          const ymlPath = process.argv[2]
+          const releaseDir = process.argv[3]
+          const content = readFileSync(ymlPath, 'utf8')
+          const refs = [...content.matchAll(/^\s*(?:-\s*)?(?:url|path):\s*(.+?)\s*$/gm)].map((m) =>
+            m[1].replace(/^['"]|['"]$/g, ''),
+          )
+          if (refs.length === 0) throw new Error(`${ymlPath} has no url/path entries`)
+          for (const ref of refs) {
+            if (/\s/.test(ref)) throw new Error(`${ymlPath} references filename with spaces: ${ref}`)
+            if (ref.endsWith('.dmg')) throw new Error(`${ymlPath} must not reference .dmg: ${ref}`)
+            const target = path.join(releaseDir, ref)
+            if (!existsSync(target)) throw new Error(`${ymlPath} references missing file: ${target}`)
+          }
+          if (!refs.some((ref) => ref.endsWith('.zip'))) {
+            throw new Error(`${ymlPath} must reference a .zip`)
+          }
+          EOF
+
+      - name: Verify Windows installers and update metadata
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          exe="apps/desktop/release/opengit-setup-${VERSION}.exe"
+          blockmap="apps/desktop/release/opengit-setup-${VERSION}.exe.blockmap"
+          latest_win="apps/desktop/release/latest.yml"
+          for target in "$exe" "$blockmap" "$latest_win"; do
+            if [[ ! -s "$target" ]]; then
+              echo "::error::Expected Windows release artifact at $target"
+              exit 1
+            fi
+          done
+          node --input-type=commonjs - "$latest_win" apps/desktop/release "opengit-setup-${VERSION}.exe" <<'EOF'
+          const { existsSync, readFileSync } = require('node:fs')
+          const path = require('node:path')
+          const [ymlPath, releaseDir, expectedExe] = process.argv.slice(2)
+          const content = readFileSync(ymlPath, 'utf8')
+          const refs = [...content.matchAll(/^\s*(?:-\s*)?(?:url|path):\s*(.+?)\s*$/gm)].map((m) =>
+            m[1].replace(/^['"]|['"]$/g, ''),
+          )
+          if (refs.length === 0) throw new Error(`${ymlPath} has no url/path entries`)
+          for (const ref of refs) {
+            if (/\s/.test(ref)) throw new Error(`${ymlPath} references filename with spaces: ${ref}`)
+            if (ref.endsWith('.zip')) throw new Error(`${ymlPath} must not reference .zip: ${ref}`)
+            const target = path.join(releaseDir, ref)
+            if (!existsSync(target)) throw new Error(`${ymlPath} references missing file: ${target}`)
+          }
+          if (!refs.includes(expectedExe)) {
+            throw new Error(`${ymlPath} must reference ${expectedExe}`)
+          }
+          EOF
+
       - name: Clean up temporary macOS signing files
         if: always() && runner.os == 'macOS'
         shell: bash
@@ -366,6 +454,8 @@ jobs:
             apps/desktop/release/*.exe
             apps/desktop/release/*.AppImage
             apps/desktop/release/*.deb
+            apps/desktop/release/latest*.yml
+            apps/desktop/release/*.blockmap
 
   build-flatpak:
     name: Build (Linux x64 Flatpak)

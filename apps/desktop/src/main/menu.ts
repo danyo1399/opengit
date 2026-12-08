@@ -21,7 +21,8 @@ function shortcut(label: string, accelerator: string, action: MenuAction): Item 
 const separator: Item = { type: 'separator' }
 
 /** The menu bar. `mac` adds the application menu and moves some items into it. */
-export function menuTemplate(mac: boolean): Item[] {
+export function menuTemplate(mac: boolean, options: { updateReady?: boolean } = {}): Item[] {
+  const updateLabel = options.updateReady ? 'Restart to Update…' : 'Check for Updates…'
   const file: Item[] = [
     shortcut('New tab', 'CmdOrCtrl+T', 'new-tab'),
     shortcut('Open Repository…', 'CmdOrCtrl+O', 'open-repo'),
@@ -42,6 +43,7 @@ export function menuTemplate(mac: boolean): Item[] {
           role: 'appMenu',
           submenu: [
             { label: 'About opengit', click: send('about') },
+            { label: updateLabel, click: send('check-updates') },
             separator,
             { label: 'Preferences…', accelerator: 'CmdOrCtrl+,', click: send('preferences') },
             separator,
@@ -104,10 +106,16 @@ export function menuTemplate(mac: boolean): Item[] {
       ],
     },
     { label: 'Window', role: 'window', submenu: [{ role: 'minimize' }, { role: 'zoom' }, ...windowItems] },
-    { role: 'help', submenu: [shortcut('Keyboard Shortcuts', 'CmdOrCtrl+/', 'shortcuts')] },
+    {
+      role: 'help',
+      submenu: [
+        shortcut('Keyboard Shortcuts', 'CmdOrCtrl+/', 'shortcuts'),
+        ...(mac ? [] : [separator, { label: updateLabel, click: send('check-updates') }]),
+      ],
+    },
   ]
 }
 
-export function installMenu(): void {
-  Menu.setApplicationMenu(Menu.buildFromTemplate(menuTemplate(process.platform === 'darwin')))
+export function installMenu(options: { updateReady?: boolean } = {}): void {
+  Menu.setApplicationMenu(Menu.buildFromTemplate(menuTemplate(process.platform === 'darwin', options)))
 }

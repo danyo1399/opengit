@@ -161,6 +161,14 @@ export function describeCall(method: string, args: readonly unknown[], extended:
       return { scope: 'application', label: 'Opened profile in a new window', detail: named(args, 0) }
     case 'app.switchProfile':
       return { scope: 'application', label: 'Switched profile', detail: `${named(args, 0)} (opengit restarts)` }
+    case 'app.setAutoUpdate':
+      return { scope: 'application', label: 'Automatic updates', detail: args[0] ? 'Enabled' : 'Disabled' }
+    case 'app.checkForUpdates':
+      return { scope: 'application', label: 'Checked for updates', detail: '' }
+    case 'app.downloadUpdate':
+      return { scope: 'application', label: 'Downloaded update', detail: '' }
+    case 'app.installUpdate':
+      return { scope: 'application', label: 'Install update', detail: '' }
     case 'repo.init':
       return { scope: 'application', label: 'Created repository', detail: nameOf(args[0]) }
     case 'repo.clone':

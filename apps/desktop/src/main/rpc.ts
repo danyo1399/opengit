@@ -129,7 +129,10 @@ export function registerApi(api: OpenGitApi): void {
     if (logged && shouldLog('debug')) log.debug(`→ #${call} ${method}`, { args })
     try {
       const value = await resolved.fn.apply(resolved.target, args)
-      if (shown) {
+      const updaterReturnedError =
+        (method === 'app.checkForUpdates' || method === 'app.downloadUpdate') &&
+        Boolean(value && typeof value === 'object' && (value as { status?: unknown }).status === 'error')
+      if (shown && !updaterReturnedError) {
         const entryRepo = activityRepoPath(method, args, shown.scope)
         recordActivity({ ...shown, scope: entryRepo ? shown.scope : 'application', repoPath: entryRepo, at: started, durationMs: Date.now() - started, ok: true, error: '' })
       }

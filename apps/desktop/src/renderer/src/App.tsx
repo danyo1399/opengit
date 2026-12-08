@@ -12,6 +12,7 @@ import { startAgentSession } from '@renderer/state/actions/agents'
 import { addTerminal, agentStatusHeard, closeTerminal, terminalExited } from '@renderer/state/actions/terminal'
 import { cloneRepository, initRepository, openInTerminal, openRepository, terminalCommand } from '@renderer/state/actions/repository'
 import { undoLast, redoLast } from '@renderer/state/actions/history'
+import { handleUpdateState, triggerUpdateAction } from '@renderer/state/actions/updater'
 import { trackPointer } from '@renderer/state/actions/drop'
 import type { RepoState } from '@renderer/state/repoStore'
 import { requestGraphSearch, requestLeftFilter, requestLeftPanelToggle, useUi } from '@renderer/state/uiStore'
@@ -90,6 +91,9 @@ export function runShortcut(action: MenuAction, app: AppState = useApp.getState(
       break
     case 'about':
       if (app.info) showAbout(app.info)
+      break
+    case 'check-updates':
+      triggerUpdateAction()
       break
     case 'fuzzy':
       openFuzzy()
@@ -385,6 +389,7 @@ function App() {
   useAppEvent('github:hosts', ({ hosts }) => useApp.getState().noteGitHubHosts(hosts.map((item) => item.host)))
   useAppEvent('jira:account', () => useApp.getState().noteJiraAccountChanged())
   useAppEvent('settings:changed', (settings) => useApp.getState().receiveSettings(settings))
+  useAppEvent('update:state', handleUpdateState)
   useAppEvent('menu:action', ({ action }) => runShortcut(action, useApp.getState(), activeRepoStore(useApp.getState()), isEditing()))
 
   const onKey = useCallback((event: KeyboardEvent) => {

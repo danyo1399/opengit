@@ -57,13 +57,18 @@ describe('describeCall', () => {
       detail: 'theme, graph',
     })
     expect(describeCall('app.setFavorite', [{ name: 'demo', path: '/repos/demo' }, true], false)).toEqual({ scope: 'application', label: 'Favorite added', detail: 'demo' })
+    expect(describeCall('app.setAutoUpdate', [false], false)).toEqual({ scope: 'application', label: 'Automatic updates', detail: 'Disabled' })
+    expect(describeCall('app.setAutoUpdate', [true], false)).toEqual({ scope: 'application', label: 'Automatic updates', detail: 'Enabled' })
+    expect(describeCall('app.checkForUpdates', [], false)).toEqual({ scope: 'application', label: 'Checked for updates', detail: '' })
+    expect(describeCall('app.downloadUpdate', [], false)).toEqual({ scope: 'application', label: 'Downloaded update', detail: '' })
+    expect(describeCall('app.installUpdate', [], false)).toEqual({ scope: 'application', label: 'Install update', detail: '' })
     expect(describeCall('github.listPullRequests', [repo, 'open'], false)).toEqual({ scope: 'application', label: 'GitHub: List pull requests', detail: 'open' })
     expect(describeCall('jira.listWorkItems', ['project = ENG'], false)).toEqual({ scope: 'application', label: 'Jira: List work items', detail: '' })
     expect(describeCall('ai.explainCommit', [repo, 'abc123'], false)).toEqual({ scope: 'application', label: 'AI: Explain commit', detail: 'abc123' })
   })
 
   it('logs nothing of the calls that only ask, open a dialog, or run a shell', () => {
-    for (const method of ['app.getInfo', 'app.getSettings', 'app.pickFile', 'app.showItemInFolder', 'app.activityLog', 'terminal.create', 'repo.watch', 'ai.status', 'ai.updateSettings', 'github.connection']) {
+    for (const method of ['app.getInfo', 'app.getSettings', 'app.getUpdateState', 'app.pickFile', 'app.showItemInFolder', 'app.activityLog', 'terminal.create', 'repo.watch', 'ai.status', 'ai.updateSettings', 'github.connection']) {
       expect(describeCall(method, [repo], true), method).toBeNull()
     }
   })

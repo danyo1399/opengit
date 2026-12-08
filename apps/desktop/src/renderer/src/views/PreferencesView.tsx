@@ -31,6 +31,7 @@ import { copyText } from '@renderer/state/actions/repository'
 import { refNameError } from '@renderer/util/refs'
 import { platform } from '@renderer/util/platform'
 import { editProfile, newProfile, openProfileWindow, removeProfile, switchProfile } from '@renderer/state/actions/profiles'
+import { checkForUpdatesNow, promptUpdateAction, setAutoUpdateEnabled } from '@renderer/state/actions/updater'
 import { AgentPluginList, PLUGINS_HINT } from '@renderer/panels/AgentPlugins'
 import { AiPreferences } from '@renderer/panels/AiPreferences'
 import '../styles/preferences.css'
@@ -116,6 +117,36 @@ function SwitchRow({
 function GeneralSection() {
   const settings = useApp((state) => state.settings)
   const update = useApp((state) => state.updateSettings)
+  const updateState = useApp((state) => state.updateState)
+
+  const autoUpdateDisabled = updateState.status === 'disabled' || Boolean(updateState.manualOnly)
+  const autoUpdateHint =
+    updateState.status === 'disabled'
+      ? 'Automatic updates are disabled in development builds.'
+      : updateState.manualOnly
+        ? 'This install format checks for updates automatically and opens the releases page when you choose to update.'
+        : 'Downloads new versions quietly in the background across all profiles. Installing always waits for you to click Update and confirm.'
+
+  const updateStatusLabel = (() => {
+    switch (updateState.status) {
+      case 'disabled':
+        return 'Updates disabled in development builds'
+      case 'checking':
+        return 'Checking for updates…'
+      case 'downloading':
+        return `Downloading ${updateState.version ? `opengit ${updateState.version}` : 'update'}… ${updateState.percent ?? 0}%`
+      case 'downloaded':
+        return `${updateState.version ? `opengit ${updateState.version}` : 'Update'} is ready to install`
+      case 'available':
+        return updateState.version ? `Update ${updateState.version} available` : 'Update available'
+      case 'up-to-date':
+        return "You're up to date"
+      case 'error':
+        return updateState.error ? `Update check failed: ${updateState.error}` : 'Update check failed'
+      default:
+        return 'Checks GitHub Releases automatically for new versions.'
+    }
+  })()
   return (
     <Page title="General">
       <Row label="Theme" hint="Applies to the whole interface.">
@@ -162,6 +193,36 @@ function GeneralSection() {
           value={settings.extendedActivityLog}
           onChange={(extendedActivityLog) => void update({ extendedActivityLog })}
         />
+      </Group>
+      <Group title="Updates">
+        <SwitchRow
+          label="Download updates automatically"
+          hint={autoUpdateHint}
+          value={updateState.autoUpdate}
+          disabled={autoUpdateDisabled}
+          onChange={(enabled) => void setAutoUpdateEnabled(enabled)}
+        />
+        <Row label="Application updates" hint={updateStatusLabel}>
+          <div className="og-pref__inline">
+            {updateState.status === 'downloaded' && (
+              <Button variant="primary" size="sm" onClick={() => void promptUpdateAction()}>
+                Restart now
+              </Button>
+            )}
+            {updateState.status === 'available' && (
+              <Button variant="primary" size="sm" onClick={() => void promptUpdateAction()}>
+                {updateState.manualOnly ? 'Open releases page' : 'Update now'}
+              </Button>
+            )}
+            <Button
+              size="sm"
+              disabled={updateState.status === 'checking' || updateState.status === 'downloading'}
+              onClick={checkForUpdatesNow}
+            >
+              Check for updates now
+            </Button>
+          </div>
+        </Row>
       </Group>
     </Page>
   )

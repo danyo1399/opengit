@@ -5,7 +5,7 @@
 import { create } from 'zustand'
 import type { StoreApi } from 'zustand'
 import type { GitProgress } from '@opengit/core'
-import type { AppInfo, AppSettings, OpenTabs, RecentRepo, RepoChangeReason, RepoInfo, SavedActiveTab, SavedAgentSession, Workspace } from '@shared/types'
+import type { AppInfo, AppSettings, OpenTabs, RecentRepo, RepoChangeReason, RepoInfo, SavedActiveTab, SavedAgentSession, UpdateState, Workspace } from '@shared/types'
 import { parseOpenTabs, snapshotOpenTabs } from '@shared/openTabs'
 import { mergeSavedAgentSessions, pickSurvivingRepoStore, sameSessionPath } from '@shared/savedAgentSessions'
 import { DEFAULT_SETTINGS, mergeSettings, type SettingsPatch } from '@shared/settings'
@@ -60,11 +60,14 @@ export interface AppState {
   repoStores: Record<string, StoreApi<RepoState>>
   /** Paused agent sessions remembered from earlier runs, awaiting lazy resume or dismissal. */
   savedAgentSessions: SavedAgentSession[]
+  /** Auto-updater status, progress, and app-wide preference. */
+  updateState: UpdateState
   /** Label of the operation in progress, by repository path. */
   busy: Record<string, string | undefined>
   progress: Record<string, GitProgress | undefined>
 
   bootstrap: () => Promise<void>
+  setUpdateState: (updateState: UpdateState) => void
   /** Forget one paused saved agent session and update disk. */
   dismissSavedAgentSession: (id: string) => void
   /** Rename one paused saved agent session and update disk. */
@@ -209,11 +212,14 @@ export const useApp = create<AppState>()((set, get) => ({
   activityRepoPath: null,
   repoStores: {},
   savedAgentSessions: [],
+  updateState: { status: 'idle', autoUpdate: true },
   busy: {},
   progress: {},
 
+  setUpdateState: (updateState) => set({ updateState }),
+
   bootstrap: async () => {
-    const [info, settings, recentRepos, workspaces, favorites, profiles, launchPaths, openTabs, savedAgentSessions, runningChats] = await Promise.all([
+    const [info, settings, recentRepos, workspaces, favorites, profiles, launchPaths, openTabs, savedAgentSessions, runningChats, updateState] = await Promise.all([
       api.app.getInfo(),
       api.app.getSettings(),
       api.app.getRecentRepos(),
@@ -224,11 +230,12 @@ export const useApp = create<AppState>()((set, get) => ({
       api.app.getOpenTabs().catch(() => null),
       api.app.getSavedAgentSessions().catch(() => [] as SavedAgentSession[]),
       api.chat.listRunning().catch(() => []),
+      api.app.getUpdateState().catch((): UpdateState => ({ status: 'disabled', autoUpdate: true })),
     ])
     applyTheme(settings)
     agentSessionsBootstrapped = true
     useRunningChats.getState().hydrate(runningChats)
-    set({ info, settings, recentRepos, workspaces, favorites, profiles, savedAgentSessions })
+    set({ info, settings, recentRepos, workspaces, favorites, profiles, savedAgentSessions, updateState })
 
     // Repositories named on the command line win over the ones reopened from last time.
     const saved = savedOpenTabs(openTabs, profiles.current === DEFAULT_PROFILE.id)

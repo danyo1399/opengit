@@ -1,0 +1,191 @@
+import { Download } from 'lucide-react'
+import type { UpdateState } from '@shared/types'
+import { api, errorMessage } from '@renderer/api/client'
+import { useApp } from '@renderer/state/appStore'
+import { useRunningChats } from '@renderer/state/runningAgentsStore'
+import { toast, useUi } from '@renderer/state/uiStore'
+
+let progressToastId: number | null = null
+let downloadToastCreatedForRun = false
+let cancelDeferredPrompt: (() => void) | null = null
+
+function dismissProgressToast(): void {
+  if (progressToastId !== null) {
+    useUi.getState().dismissToast(progressToastId)
+  }
+  progressToastId = null
+  downloadToastCreatedForRun = false
+}
+
+function activeWorkloadSummary(): string | null {
+  const { repoStores } = useApp.getState()
+  const activeChats = Object.keys(useRunningChats.getState().sessions).length
+  const openTerminals = Object.values(repoStores).reduce(
+    (count, store) => count + store.getState().terminals.filter((tab) => tab.exitCode === null).length,
+    0,
+  )
+  const parts = [
+    activeChats > 0 ? `${activeChats} active agent ${activeChats === 1 ? 'chat' : 'chats'}` : '',
+    openTerminals > 0 ? `${openTerminals} open ${openTerminals === 1 ? 'terminal' : 'terminals'}` : '',
+  ].filter(Boolean)
+  if (parts.length === 0) return null
+  return `Restarting now will stop ${parts.join(' and ')}.`
+}
+
+function schedulePromptUpdateAction(): void {
+  cancelDeferredPrompt?.()
+  cancelDeferredPrompt = null
+
+  if (useUi.getState().dialog === null) {
+    void promptUpdateAction()
+    return
+  }
+
+  const unsub = useUi.subscribe((uiState) => {
+    if (uiState.dialog !== null) return
+    unsub()
+    if (cancelDeferredPrompt === unsub) cancelDeferredPrompt = null
+    const latest = useApp.getState().updateState
+    if (latest.status === 'downloaded' || (latest.status === 'available' && (!latest.autoUpdate || latest.manualOnly))) {
+      void promptUpdateAction()
+    }
+  })
+  cancelDeferredPrompt = unsub
+}
+
+/** Open the review & confirmation dialog for a pending update. */
+export async function promptUpdateAction(): Promise<void> {
+  const update = useApp.getState().updateState
+  const versionLabel = update.version ? `opengit ${update.version}` : 'the new version'
+  const notesBody = (
+    <>
+      {update.releaseNotes && <div className="og-update-dialog__notes selectable">{update.releaseNotes}</div>}
+    </>
+  )
+
+  if (update.status === 'downloaded') {
+    const warning = activeWorkloadSummary()
+    await useUi.getState().showDialog({
+      title: `Restart to update to ${versionLabel}?`,
+      icon: Download,
+      width: 'md',
+      description: 'The update is downloaded and ready to install.',
+      body: (
+        <>
+          {warning && (
+            <div className="og-update-dialog__warning" role="note">
+              {warning}
+            </div>
+          )}
+          {notesBody}
+        </>
+      ),
+      submitLabel: 'Restart now',
+      cancelLabel: 'Later',
+      onSubmit: () => {
+        void api.app.installUpdate()
+      },
+    })
+    return
+  }
+
+  if (update.status === 'available') {
+    if (update.manualOnly) {
+      await useUi.getState().showDialog({
+        title: `${versionLabel} is available`,
+        icon: Download,
+        width: 'md',
+        description: 'Open the GitHub Releases page to download and install the latest version.',
+        body: update.releaseNotes ? notesBody : undefined,
+        submitLabel: 'Open releases page',
+        cancelLabel: 'Later',
+        onSubmit: async () => {
+          await api.app.installUpdate()
+        },
+      })
+      return
+    }
+
+    await useUi.getState().showDialog({
+      title: `${versionLabel} is available`,
+      icon: Download,
+      width: 'md',
+      description: 'Download this update in the background? You will be asked before restarting.',
+      body: update.releaseNotes ? notesBody : undefined,
+      submitLabel: 'Download & update',
+      cancelLabel: 'Later',
+      onSubmit: () => {
+        // Fire-and-forget so the dialog closes right away while progress toasts track the download.
+        void api.app.downloadUpdate()
+      },
+    })
+  }
+}
+
+/**
+ * Centralized handler for `update:state` events broadcast from the main process.
+ * Owns all updater toasts and confirmation prompts so no UI surface double-toasts.
+ */
+export function handleUpdateState(next: UpdateState): void {
+  useApp.getState().setUpdateState(next)
+
+  if (next.status !== 'downloading') {
+    dismissProgressToast()
+  }
+
+  if (!next.userInitiated) return
+
+  switch (next.status) {
+    case 'downloading': {
+      const target = next.version ? `opengit ${next.version}` : 'update'
+      const message = `Downloading ${target}… ${next.percent ?? 0}%`
+      if (!downloadToastCreatedForRun) {
+        downloadToastCreatedForRun = true
+        progressToastId = useUi.getState().pushToast({ kind: 'info', message, sticky: true })
+      } else if (progressToastId !== null && useUi.getState().toasts.some((item) => item.id === progressToastId)) {
+        useUi.getState().updateToast(progressToastId, { message })
+      }
+      break
+    }
+    case 'downloaded':
+      schedulePromptUpdateAction()
+      break
+    case 'available':
+      if (!next.autoUpdate || next.manualOnly) schedulePromptUpdateAction()
+      break
+    case 'up-to-date':
+      toast('info', "You're up to date")
+      break
+    case 'disabled':
+      toast('info', 'Updates are disabled in development builds')
+      break
+    case 'error':
+      toast('error', next.version ? 'Update failed' : 'Update check failed', next.error)
+      break
+  }
+}
+
+/** Trigger an update check, or open the confirmation dialog if an update is already pending. */
+export function triggerUpdateAction(): void {
+  const { status } = useApp.getState().updateState
+  if (status === 'downloaded' || status === 'available') {
+    void promptUpdateAction()
+    return
+  }
+  checkForUpdatesNow()
+}
+
+/** Run an explicit user-initiated update check. Feedback comes via `handleUpdateState`. */
+export function checkForUpdatesNow(): void {
+  void api.app.checkForUpdates().catch(() => undefined)
+}
+
+/** Persist the app-wide automatic background download toggle. */
+export async function setAutoUpdateEnabled(enabled: boolean): Promise<void> {
+  try {
+    const next = await api.app.setAutoUpdate(enabled)
+    useApp.getState().setUpdateState(next)
+  } catch (error) {
+    toast('error', 'Could not update setting', errorMessage(error))
+  }
+}

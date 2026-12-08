@@ -790,6 +790,33 @@ export type MenuAction =
   | 'zoom-in'
   | 'zoom-out'
   | 'zoom-reset'
+  | 'check-updates'
+
+// ---------------------------------------------------------------------------
+// Auto-update
+// ---------------------------------------------------------------------------
+
+export type UpdateStatus =
+  | 'idle'
+  | 'checking'
+  | 'available'
+  | 'up-to-date'
+  | 'downloading'
+  | 'downloaded'
+  | 'error'
+  | 'disabled'
+
+export interface UpdateState {
+  status: UpdateStatus
+  autoUpdate: boolean
+  version?: string
+  releaseNotes?: string
+  releaseUrl?: string
+  percent?: number
+  error?: string
+  manualOnly?: boolean
+  userInitiated?: boolean
+}
 
 // ---------------------------------------------------------------------------
 // Events pushed from the main process to the renderer
@@ -829,4 +856,6 @@ export interface AppEvents {
   'github:hosts': { hosts: GitHubHost[] }
   /** The Jira PAT account changed (signed in, signed out, or token refused). */
   'jira:account': { account: JiraAccount | null }
+  /** Auto-updater status, progress, or availability changed. */
+  'update:state': UpdateState
 }

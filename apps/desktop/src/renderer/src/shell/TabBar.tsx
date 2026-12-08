@@ -11,6 +11,8 @@ import { newProfile, openProfileWindow, switchProfile } from '@renderer/state/ac
 import { showAbout, showShortcuts } from './help'
 import { NotificationBell } from './NotificationBell'
 import { RunningAgentsIndicator } from './RunningAgentsIndicator'
+import { UpdateButton } from './UpdateButton'
+import { triggerUpdateAction } from '@renderer/state/actions/updater'
 import { IconButton } from '@renderer/ui/Button'
 
 type ClosableTab = Extract<Tab, { kind: 'repo' } | { kind: 'preferences' } | { kind: 'activity' }>
@@ -159,6 +161,7 @@ export function TabBar() {
         onSelect: () => void app.updateSettings({ theme: dark ? 'light' : 'dark' }),
       },
       { label: 'Keyboard shortcuts', onSelect: showShortcuts },
+      { label: app.updateState.status === 'downloaded' ? 'Restart to update…' : 'Check for updates…', onSelect: triggerUpdateAction },
       ...(app.info ? [{ label: 'About opengit', onSelect: () => showAbout(app.info!) }] : []),
     ]
     openDropdown(anchor, items)
@@ -195,6 +198,7 @@ export function TabBar() {
       </button>
       <span className="og-tabs__spacer" />
       <div className="og-tabs__actions">
+        <UpdateButton />
         <RunningAgentsIndicator />
         <NotificationBell />
         <ProfileButton />

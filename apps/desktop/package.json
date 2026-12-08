@@ -17,7 +17,7 @@
     "package": "electron-vite build && node ../../scripts/prepare-install.mjs && electron-builder --dir",
     "dist": "electron-vite build && node ../../scripts/prepare-install.mjs && electron-builder"
   },
-  "//": "Every package is a dev dependency: the build bundles all of them, so the packaged app needs only Electron.",
+  "//": "Bundled packages live in devDependencies; dependencies are externalized and copied into out/node_modules.",
   "devDependencies": {
     "@opengit/core": "workspace:*",
     "@shikijs/langs": "^4.6.0",
@@ -54,7 +54,14 @@
       "out/node_modules/node-pty/build/**",
       "out/node_modules/**/*.node"
     ],
-    "protocols": [{ "name": "opengit link", "schemes": ["opengit"] }],
+    "protocols": [
+      {
+        "name": "opengit link",
+        "schemes": [
+          "opengit"
+        ]
+      }
+    ],
     "directories": {
       "output": "release",
       "buildResources": "build"
@@ -63,6 +70,11 @@
       "out/**/*",
       "!node_modules/**"
     ],
+    "publish": {
+      "provider": "github",
+      "owner": "danyo1399",
+      "repo": "opengit"
+    },
     "mac": {
       "category": "public.app-category.developer-tools",
       "icon": "build/icon.png",
@@ -79,6 +91,7 @@
       ]
     },
     "dmg": {
+      "writeUpdateInfo": false,
       "contents": [
         {
           "x": 130,
@@ -100,6 +113,9 @@
         "deb"
       ]
     },
+    "deb": {
+      "publish": null
+    },
     "win": {
       "icon": "build/icon.png",
       "target": [
@@ -109,11 +125,13 @@
     },
     "nsis": {
       "oneClick": false,
-      "allowToChangeInstallationDirectory": true
+      "allowToChangeInstallationDirectory": true,
+      "artifactName": "${name}-setup-${version}.${ext}"
     }
   },
   "dependencies": {
     "@earendil-works/pi-coding-agent": "1.7.0",
+    "electron-updater": "^6.8.11",
     "node-pty": "1.1.0"
   }
 }

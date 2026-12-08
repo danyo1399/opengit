@@ -66,7 +66,7 @@ modules:
         npm --prefix apps/desktop pkg set desktopName="ai.opengit.desktop.desktop"
         pnpm --filter opengit exec electron-vite build
         node scripts/prepare-install.mjs
-        pnpm --filter opengit exec electron-builder --linux dir --publish never
+        pnpm --filter opengit exec electron-builder --linux dir --publish never -c.publish=null
 
         unpacked_dir="$(ls -d apps/desktop/release/linux*-unpacked | head -n 1)"
         test -n "$unpacked_dir"

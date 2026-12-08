@@ -98,6 +98,7 @@ import type {
   RepoInfo,
   SavedAgentSession,
   TerminalInfo,
+  UpdateState,
   Workspace,
   WorkflowRun,
   WorkflowRunDetails,
@@ -220,6 +221,16 @@ export interface AppApi {
   openProfileWindow(id: string): Promise<void>
   /** Post an operating system notification. */
   showNotification(input: SystemNotificationInput): Promise<void>
+  /** Current auto-update state (including app-wide `autoUpdate` preference) without hitting the network. */
+  getUpdateState(): Promise<UpdateState>
+  /** Persist the app-wide automatic download setting; starts downloading immediately if an update is already available. */
+  setAutoUpdate(enabled: boolean): Promise<UpdateState>
+  /** Trigger a user-initiated update check; state transitions broadcast via `update:state`. */
+  checkForUpdates(): Promise<UpdateState>
+  /** Download an available update; resolves when downloaded or failed. */
+  downloadUpdate(): Promise<UpdateState>
+  /** Apply a downloaded update (`quitAndInstall`) or open the GitHub Releases page in manual-only mode. */
+  installUpdate(): Promise<void>
 }
 
 export interface RepoApi {

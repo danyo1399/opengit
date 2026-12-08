@@ -5,7 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { _electron } from 'playwright-core'
 import { promisify } from 'node:util'
-import type { AppInfo } from '../src/shared/types'
+import type { AppInfo, UpdateState } from '../src/shared/types'
 import { expect, test } from 'vitest'
 import { releaseDataFolder, standInAgentModel, waitFor } from './harness'
 
@@ -44,6 +44,9 @@ test.skipIf(!existsSync(packaged))('the packaged app starts and can use git', as
     expect(info.value.gitPath).not.toBe('git')
     // A build from an untagged commit, which local builds are, shows the commit next to the version.
     expect(info.value.version).toMatch(/^0\.1\.0( \([0-9a-f]{7,}(-dirty)?\))?$/)
+
+    const updateState = await page.evaluate(() => window.opengit.invoke<UpdateState>('app.getUpdateState', []))
+    expect(updateState).toEqual({ ok: true, value: { status: 'disabled', autoUpdate: true } })
 
     // The built-in terminal needs native code, which is loaded from outside the app's archive.
     const folder = await mkdtemp(path.join(os.tmpdir(), 'opengit-e2e-packaged-terminal-'))

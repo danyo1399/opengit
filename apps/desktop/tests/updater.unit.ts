@@ -1,0 +1,572 @@
+import { EventEmitter } from 'node:events'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+
+vi.mock('electron', () => ({
+  app: {
+    isPackaged: false,
+    getVersion: () => '0.1.0',
+    getPath: () => '',
+  },
+  Menu: {
+    buildFromTemplate: (template: unknown) => template,
+    setApplicationMenu: vi.fn(),
+  },
+}))
+
+import { formatLine } from '../src/main/logFile'
+import { menuTemplate } from '../src/main/menu'
+import {
+  compareSemver,
+  createUpdaterController,
+  createUpdaterLogger,
+  detectUpdateCapability,
+  flattenReleaseNotes,
+  isNewerVersion,
+  isPrerelease,
+  parseSemver,
+  readUpdaterConfig,
+  RELEASES_URL,
+  UPDATER_CONFIG_FILE,
+  validateReleaseUrl,
+  writeUpdaterConfig,
+  type AutoUpdaterLike,
+} from '../src/main/updater'
+import type { UpdateState } from '../src/shared/types'
+
+class MockAutoUpdater extends EventEmitter implements AutoUpdaterLike {
+  logger: AutoUpdaterLike['logger'] = null
+  autoDownload = true
+  autoInstallOnAppQuit = true
+  allowPrerelease = false
+  allowDowngrade = false
+
+  checkImpl: () => Promise<{ updateInfo?: { version?: string; releaseNotes?: unknown } } | null> = async () => null
+  downloadImpl: () => Promise<unknown> = async () => undefined
+  quitAndInstall = vi.fn()
+
+  checkForUpdates() {
+    return this.checkImpl()
+  }
+
+  downloadUpdate() {
+    return this.downloadImpl()
+  }
+}
+
+const tempDirs: string[] = []
+function makeTempDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'opengit-updater-test-'))
+  tempDirs.push(dir)
+  return dir
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+describe('semver comparison and prerelease gating', () => {
+  it('parses v-prefixed tags, prereleases, and rejects non-semver strings', () => {
+    expect(parseSemver('v1.2.3')?.normalized).toBe('1.2.3')
+    expect(parseSemver('V0.2.0-beta.1+build.5')?.normalized).toBe('0.2.0-beta.1')
+    expect(parseSemver('release-2026')).toBeNull()
+    expect(parseSemver('1.2')).toBeNull()
+    expect(parseSemver('1.2.3-')).toBeNull()
+  })
+
+  it('compares stable and prerelease versions according to SemVer 2.0.0', () => {
+    expect(isPrerelease('0.2.0')).toBe(false)
+    expect(isPrerelease('0.2.0-beta.1')).toBe(true)
+
+    expect(compareSemver('v0.2.0', '0.1.9')).toBe(1)
+    expect(compareSemver('0.2.0-beta.2', '0.2.0-beta.1')).toBe(1)
+    expect(compareSemver('0.2.0-rc.1', '0.2.0-beta.9')).toBe(1)
+    expect(compareSemver('0.2.0', '0.2.0-rc.1')).toBe(1)
+    expect(compareSemver('0.2.0-alpha.1', '0.2.0-alpha')).toBe(1)
+
+    expect(isNewerVersion('v0.2.0', '0.1.6')).toBe(true)
+    expect(isNewerVersion('0.2.0-beta.1', '0.2.0')).toBe(false)
+    expect(isNewerVersion('0.2.0', '0.2.0-beta.1')).toBe(true)
+    expect(isNewerVersion('nightly-build', '0.1.6')).toBe(false)
+  })
+})
+
+describe('flattenReleaseNotes', () => {
+  it('flattens HTML, Markdown, arrays, and caps long output', () => {
+    expect(flattenReleaseNotes(null)).toBeUndefined()
+    expect(flattenReleaseNotes('   ')).toBeUndefined()
+
+    const html = '<h2>What&apos;s New</h2><p>Fixed <strong>auto-update</strong> &amp; UI.</p><ul><li>Item 1</li><li>Item 2</li></ul>'
+    expect(flattenReleaseNotes(html)).toBe("What's New\nFixed auto-update & UI.\n\n• Item 1\n• Item 2")
+
+    const md = '### Highlights\n- Added [update button](https://github.com/danyo1399/opengit)\n- **Faster** graph with `git`'
+    expect(flattenReleaseNotes(md)).toBe('Highlights\n• Added update button\n• Faster graph with git')
+
+    const arr = [
+      { version: '0.2.0', note: '<p>Main release</p>' },
+      { version: '0.1.9', note: '' },
+      { version: 'v0.1.8', note: '<p>Previous fix</p>' },
+    ]
+    expect(flattenReleaseNotes(arr)).toBe('v0.2.0\nMain release\n\nv0.1.8\nPrevious fix')
+
+    const long = 'a'.repeat(50)
+    expect(flattenReleaseNotes(long, 20)).toBe(`${'a'.repeat(19)}…`)
+  })
+})
+
+describe('createUpdaterLogger', () => {
+  it('coerces strings, Errors, objects, and undefined so formatLine never throws', () => {
+    const captured: { level: string; message: string; context?: unknown }[] = []
+    const logger = createUpdaterLogger({
+      debug: (message, context) => captured.push({ level: 'debug', message, context }),
+      info: (message, context) => captured.push({ level: 'info', message, context }),
+      warn: (message, context) => captured.push({ level: 'warn', message, context }),
+      error: (message, context) => captured.push({ level: 'error', message, context }),
+    })
+
+    logger.info('Checking for update')
+    logger.error(new Error('Network failed'))
+    logger.warn({ code: 'ETIMEDOUT', token: 'ghp_123456789012345678901234' })
+    logger.debug(undefined)
+
+    expect(captured.map((item) => typeof item.message)).toEqual(['string', 'string', 'string', 'string'])
+    expect(captured[1]).toMatchObject({ level: 'error', message: 'Network failed' })
+    expect(captured[3]).toMatchObject({ level: 'debug', message: '' })
+
+    for (const entry of captured) {
+      expect(() => formatLine(new Date(), 'info', 'updater', entry.message, entry.context)).not.toThrow()
+    }
+  })
+})
+
+describe('updater.json persistence', () => {
+  it('defaults to autoUpdate: true on missing or corrupt files and persists atomically', async () => {
+    const dir = makeTempDir()
+    expect(readUpdaterConfig(dir)).toEqual({ autoUpdate: true })
+
+    writeFileSync(join(dir, UPDATER_CONFIG_FILE), '{broken json', 'utf8')
+    expect(readUpdaterConfig(dir)).toEqual({ autoUpdate: true })
+
+    writeFileSync(join(dir, UPDATER_CONFIG_FILE), JSON.stringify({ autoUpdate: 'yes' }), 'utf8')
+    expect(readUpdaterConfig(dir)).toEqual({ autoUpdate: true })
+
+    await writeUpdaterConfig(dir, { autoUpdate: false })
+    expect(readUpdaterConfig(dir)).toEqual({ autoUpdate: false })
+    expect(JSON.parse(readFileSync(join(dir, UPDATER_CONFIG_FILE), 'utf8'))).toEqual({ autoUpdate: false })
+  })
+})
+
+describe('detectUpdateCapability', () => {
+  it('handles dev/test env guards across platforms', () => {
+    const base = {
+      isPackaged: true,
+      platform: 'darwin' as const,
+      env: {},
+      resourcesPath: '/Applications/opengit.app/Contents/Resources',
+      execPath: '/Applications/opengit.app/Contents/MacOS/opengit',
+      fileExists: () => true,
+    }
+    expect(detectUpdateCapability({ ...base, isPackaged: false })).toBe('disabled')
+    expect(detectUpdateCapability({ ...base, env: { OPENGIT_DISABLE_UPDATES: '1' } })).toBe('disabled')
+    expect(detectUpdateCapability({ ...base, env: { OPENGIT_HIDDEN_WINDOW: '1' } })).toBe('disabled')
+    expect(detectUpdateCapability({ ...base, env: { OPENGIT_MOCK_KEYCHAIN: '1' } })).toBe('disabled')
+    expect(detectUpdateCapability({ ...base, env: { OPENGIT_GALLERY: 'graph' } })).toBe('disabled')
+  })
+
+  it('detects macOS app-update.yml, Windows NSIS vs zip, and Linux AppImage vs deb vs Flatpak', () => {
+    expect(
+      detectUpdateCapability({
+        isPackaged: true,
+        platform: 'darwin',
+        env: {},
+        resourcesPath: '/App/Resources',
+        execPath: '/App/MacOS/opengit',
+        fileExists: (p) => p === '/App/Resources/app-update.yml',
+      }),
+    ).toBe('full')
+
+    expect(
+      detectUpdateCapability({
+        isPackaged: true,
+        platform: 'darwin',
+        env: {},
+        resourcesPath: '/App/Resources',
+        execPath: '/App/MacOS/opengit',
+        fileExists: () => false,
+      }),
+    ).toBe('manual')
+
+    expect(
+      detectUpdateCapability({
+        isPackaged: true,
+        platform: 'win32',
+        env: {},
+        resourcesPath: 'C:\\Program Files\\opengit\\resources',
+        execPath: 'C:\\Program Files\\opengit\\opengit.exe',
+        fileExists: (p) =>
+          p === 'C:\\Program Files\\opengit\\resources\\app-update.yml' ||
+          p === 'C:\\Program Files\\opengit\\Uninstall opengit.exe',
+      }),
+    ).toBe('full')
+
+    expect(
+      detectUpdateCapability({
+        isPackaged: true,
+        platform: 'win32',
+        env: {},
+        resourcesPath: 'C:\\Portable\\opengit\\resources',
+        execPath: 'C:\\Portable\\opengit\\opengit.exe',
+        fileExists: (p) => p === 'C:\\Portable\\opengit\\resources\\app-update.yml',
+      }),
+    ).toBe('manual')
+
+    expect(
+      detectUpdateCapability({
+        isPackaged: true,
+        platform: 'linux',
+        env: { APPIMAGE: '/home/user/opengit.AppImage' },
+        resourcesPath: '/tmp/.mount_opengit/resources',
+        execPath: '/tmp/.mount_opengit/opengit',
+        fileExists: (p) => p === '/tmp/.mount_opengit/resources/app-update.yml',
+      }),
+    ).toBe('full')
+
+    expect(
+      detectUpdateCapability({
+        isPackaged: true,
+        platform: 'linux',
+        env: { APPIMAGE: '/app/opengit.AppImage', FLATPAK_ID: 'ai.opengit.desktop' },
+        resourcesPath: '/app/resources',
+        execPath: '/app/opengit',
+        fileExists: () => true,
+      }),
+    ).toBe('manual')
+
+    expect(
+      detectUpdateCapability({
+        isPackaged: true,
+        platform: 'linux',
+        env: {},
+        resourcesPath: '/opt/opengit/resources',
+        execPath: '/opt/opengit/opengit',
+        fileExists: (p) => p === '/opt/opengit/resources/app-update.yml',
+      }),
+    ).toBe('manual')
+  })
+})
+
+describe('validateReleaseUrl', () => {
+  it('accepts repository URLs on github.com and falls back on anything else', () => {
+    expect(validateReleaseUrl('https://github.com/danyo1399/opengit/releases/tag/v0.2.0')).toBe(
+      'https://github.com/danyo1399/opengit/releases/tag/v0.2.0',
+    )
+    expect(validateReleaseUrl('https://evil.example/danyo1399/opengit/releases')).toBe(RELEASES_URL)
+    expect(validateReleaseUrl('http://github.com/danyo1399/opengit/releases')).toBe(RELEASES_URL)
+    expect(validateReleaseUrl('https://github.com/other/repo/releases')).toBe(RELEASES_URL)
+    expect(validateReleaseUrl('javascript:alert(1)')).toBe(RELEASES_URL)
+    expect(validateReleaseUrl(undefined)).toBe(RELEASES_URL)
+  })
+})
+
+describe('createUpdaterController full mode', () => {
+  it('auto-downloads in background when autoUpdate is true and flips menu state on downloaded', async () => {
+    const dir = makeTempDir()
+    const updater = new MockAutoUpdater()
+    const events: UpdateState[] = []
+    const menuSyncs: boolean[] = []
+    const errors: unknown[] = []
+
+    let resolveDownload!: () => void
+    updater.checkImpl = async () => {
+      updater.emit('update-available', { version: '0.2.0', releaseNotes: '<p>Release 0.2.0</p>' })
+      return { updateInfo: { version: '0.2.0', releaseNotes: '<p>Release 0.2.0</p>' } }
+    }
+    updater.downloadImpl = () =>
+      new Promise<void>((resolve) => {
+        resolveDownload = () => {
+          updater.emit('download-progress', { percent: 42 })
+          updater.emit('update-downloaded', { version: '0.2.0', releaseNotes: '<p>Release 0.2.0</p>' })
+          resolve()
+        }
+      })
+
+    const controller = createUpdaterController({
+      mode: 'full',
+      currentVersion: '0.1.6',
+      configDir: dir,
+      broadcast: (state) => events.push(state),
+      onDownloadedChanged: (ready) => menuSyncs.push(ready),
+      openExternal: vi.fn(async () => undefined),
+      recordError: (err) => errors.push(err),
+      loadAutoUpdater: () => updater,
+    })
+
+    const checkResult = await controller.checkForUpdates(false)
+    expect(updater.autoDownload).toBe(false)
+    expect(updater.autoInstallOnAppQuit).toBe(false)
+    expect(updater.allowPrerelease).toBe(false)
+    expect(updater.allowDowngrade).toBe(false)
+    expect(checkResult).toMatchObject({ status: 'downloading', version: '0.2.0', userInitiated: false })
+
+    resolveDownload()
+    await vi.waitFor(() => expect(controller.getState().status).toBe('downloaded'))
+
+    expect(controller.getState()).toMatchObject({
+      status: 'downloaded',
+      version: '0.2.0',
+      releaseNotes: 'Release 0.2.0',
+      percent: 100,
+      userInitiated: false,
+    })
+    expect(menuSyncs).toEqual([true])
+    expect(errors).toHaveLength(0)
+
+    await controller.installUpdate()
+    expect(updater.quitAndInstall).toHaveBeenCalledWith(true, true)
+  })
+
+  it('preserves userInitiated when auto-download starts after a manual check and coalesces concurrent checks', async () => {
+    const dir = makeTempDir()
+    const updater = new MockAutoUpdater()
+    const events: UpdateState[] = []
+
+    let releaseCheck!: () => void
+    let checkCount = 0
+    updater.checkImpl = () =>
+      new Promise((resolve) => {
+        checkCount++
+        releaseCheck = () => {
+          updater.emit('update-available', { version: '0.3.0', releaseNotes: 'Notes' })
+          resolve({ updateInfo: { version: '0.3.0', releaseNotes: 'Notes' } })
+        }
+      })
+    updater.downloadImpl = async () => {
+      updater.emit('update-downloaded', { version: '0.3.0', releaseNotes: 'Notes' })
+    }
+
+    const controller = createUpdaterController({
+      mode: 'full',
+      currentVersion: '0.1.6',
+      configDir: dir,
+      broadcast: (state) => events.push(state),
+      openExternal: vi.fn(async () => undefined),
+      loadAutoUpdater: () => updater,
+    })
+
+    const bgCheck = controller.checkForUpdates(false)
+    const manualCheck = controller.checkForUpdates(true)
+    expect(checkCount).toBe(1)
+
+    releaseCheck()
+    const [r1, r2] = await Promise.all([bgCheck, manualCheck])
+    expect(r1.status).toBe('downloading')
+    expect(r2.userInitiated).toBe(true)
+    await vi.waitFor(() => expect(controller.getState().status).toBe('downloaded'))
+    expect(controller.getState().userInitiated).toBe(true)
+  })
+
+  it('handles autoUpdate: false, starts download when toggled on while available, and keeps mid-download running when toggled off', async () => {
+    const dir = makeTempDir()
+    await writeUpdaterConfig(dir, { autoUpdate: false })
+    const updater = new MockAutoUpdater()
+    const events: UpdateState[] = []
+
+    updater.checkImpl = async () => {
+      updater.emit('update-available', { version: '0.4.0' })
+      return { updateInfo: { version: '0.4.0' } }
+    }
+    let finishDownload!: () => void
+    updater.downloadImpl = () =>
+      new Promise<void>((resolve) => {
+        finishDownload = () => {
+          updater.emit('update-downloaded', { version: '0.4.0' })
+          resolve()
+        }
+      })
+
+    const controller = createUpdaterController({
+      mode: 'full',
+      currentVersion: '0.1.6',
+      configDir: dir,
+      broadcast: (state) => events.push(state),
+      openExternal: vi.fn(async () => undefined),
+      loadAutoUpdater: () => updater,
+    })
+
+    const checked = await controller.checkForUpdates(true)
+    expect(checked).toMatchObject({ status: 'available', autoUpdate: false, version: '0.4.0', userInitiated: true })
+
+    // Toggling autoUpdate on while available starts background download immediately.
+    const toggledOn = await controller.setAutoUpdate(true)
+    expect(toggledOn).toMatchObject({ status: 'downloading', autoUpdate: true, version: '0.4.0' })
+
+    // Toggling off mid-download lets the download complete cleanly.
+    const toggledOff = await controller.setAutoUpdate(false)
+    expect(toggledOff).toMatchObject({ status: 'downloading', autoUpdate: false })
+
+    finishDownload()
+    await vi.waitFor(() => expect(controller.getState().status).toBe('downloaded'))
+    expect(controller.getState().autoUpdate).toBe(false)
+  })
+
+  it('silently resets background failures to idle and records user-initiated errors', async () => {
+    const dir = makeTempDir()
+    const updater = new MockAutoUpdater()
+    const errors: { label: string; error: unknown }[] = []
+
+    updater.checkImpl = async () => {
+      throw new Error('ECONNREFUSED')
+    }
+
+    const controller = createUpdaterController({
+      mode: 'full',
+      currentVersion: '0.1.6',
+      configDir: dir,
+      broadcast: () => undefined,
+      recordError: (entry) => errors.push(entry),
+      openExternal: vi.fn(async () => undefined),
+      loadAutoUpdater: () => updater,
+    })
+
+    const bg = await controller.checkForUpdates(false)
+    expect(bg.status).toBe('idle')
+    expect(errors).toHaveLength(0)
+
+    const manual = await controller.checkForUpdates(true)
+    expect(manual).toMatchObject({ status: 'error', error: 'ECONNREFUSED', userInitiated: true })
+    expect(errors).toHaveLength(1)
+    expect(errors[0].label).toBe('Check for updates')
+  })
+})
+
+describe('createUpdaterController manual (detect-only) mode', () => {
+  it('handles 404 as up-to-date, 304 ETag caching, 403/429 rate limits, prerelease feeds, and releaseUrl openExternal', async () => {
+    const dir = makeTempDir()
+    const opened: string[] = []
+    let modeResponse: '404' | '200' | '304' | '429' = '404'
+    let lastIfNoneMatch: string | null = null
+
+    const fetchFn = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      const headers = (init?.headers ?? {}) as Record<string, string>
+      lastIfNoneMatch = headers['If-None-Match'] ?? null
+      if (modeResponse === '404') {
+        return new Response('Not Found', { status: 404 })
+      }
+      if (modeResponse === '429') {
+        return new Response('rate limit', { status: 429 })
+      }
+      if (modeResponse === '304') {
+        return new Response(null, { status: 304 })
+      }
+      return new Response(
+        JSON.stringify({
+          tag_name: 'v0.2.0',
+          draft: false,
+          prerelease: false,
+          body: '## Changes\n- Better updates',
+          html_url: 'https://github.com/danyo1399/opengit/releases/tag/v0.2.0',
+        }),
+        { status: 200, headers: { 'content-type': 'application/json', etag: '"etag-1"' } },
+      )
+    }) as unknown as typeof fetch
+
+    const controller = createUpdaterController({
+      mode: 'manual',
+      currentVersion: '0.1.6',
+      configDir: dir,
+      broadcast: () => undefined,
+      openExternal: async (url) => {
+        opened.push(url)
+      },
+      fetchFn,
+    })
+
+    expect((await controller.checkForUpdates(true)).status).toBe('up-to-date')
+
+    modeResponse = '200'
+    const found = await controller.checkForUpdates(true)
+    expect(found).toMatchObject({
+      status: 'available',
+      manualOnly: true,
+      version: '0.2.0',
+      releaseNotes: 'Changes\n• Better updates',
+      releaseUrl: 'https://github.com/danyo1399/opengit/releases/tag/v0.2.0',
+    })
+
+    modeResponse = '304'
+    const cached = await controller.checkForUpdates(false)
+    expect(lastIfNoneMatch).toBe('"etag-1"')
+    expect(cached).toMatchObject({ status: 'available', version: '0.2.0' })
+
+    await controller.installUpdate()
+    expect(opened).toEqual(['https://github.com/danyo1399/opengit/releases/tag/v0.2.0'])
+
+    modeResponse = '429'
+    const rateLimited = await controller.checkForUpdates(true)
+    expect(rateLimited).toMatchObject({
+      status: 'error',
+      error: 'GitHub API rate limit exceeded. Please try again later.',
+      userInitiated: true,
+    })
+  })
+
+  it('queries /releases for prerelease clients and skips drafts / older tags', async () => {
+    const dir = makeTempDir()
+    let requestedUrl = ''
+    const fetchFn = vi.fn(async (url: string | URL | Request) => {
+      requestedUrl = String(url)
+      return new Response(
+        JSON.stringify([
+          { tag_name: 'v0.3.0-draft', draft: true, body: 'Draft', html_url: 'https://github.com/danyo1399/opengit/releases/tag/v0.3.0-draft' },
+          { tag_name: 'not-semver', draft: false, body: 'Ignore' },
+          { tag_name: 'v0.2.0-beta.2', draft: false, prerelease: true, body: 'Beta 2', html_url: 'https://github.com/danyo1399/opengit/releases/tag/v0.2.0-beta.2' },
+          { tag_name: 'v0.2.0-beta.3', draft: false, prerelease: true, body: 'Beta 3', html_url: 'https://github.com/danyo1399/opengit/releases/tag/v0.2.0-beta.3' },
+        ]),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )
+    }) as unknown as typeof fetch
+
+    const controller = createUpdaterController({
+      mode: 'manual',
+      currentVersion: '0.2.0-beta.1',
+      configDir: dir,
+      broadcast: () => undefined,
+      openExternal: async () => undefined,
+      fetchFn,
+    })
+
+    const result = await controller.checkForUpdates(true)
+    expect(requestedUrl).toContain('/releases?per_page=20')
+    expect(result).toMatchObject({
+      status: 'available',
+      version: '0.2.0-beta.3',
+      releaseNotes: 'Beta 3',
+    })
+  })
+})
+
+describe('menuTemplate update label', () => {
+  it('switches between Check for Updates… and Restart to Update… on macOS and Windows/Linux', () => {
+    const macIdle = menuTemplate(true, { updateReady: false })
+    const macAppMenu = macIdle[0].submenu as { label?: string }[]
+    expect(macAppMenu[0].label).toBe('About opengit')
+    expect(macAppMenu[1].label).toBe('Check for Updates…')
+
+    const macReady = menuTemplate(true, { updateReady: true })
+    const macReadySub = macReady[0].submenu as { label?: string }[]
+    expect(macReadySub[1].label).toBe('Restart to Update…')
+
+    const linuxIdle = menuTemplate(false, { updateReady: false })
+    const linuxHelp = linuxIdle.find((item) => item.role === 'help')?.submenu as { label?: string }[]
+    expect(linuxHelp.some((item) => item.label === 'Check for Updates…')).toBe(true)
+
+    const linuxReady = menuTemplate(false, { updateReady: true })
+    const linuxReadyHelp = linuxReady.find((item) => item.role === 'help')?.submenu as { label?: string }[]
+    expect(linuxReadyHelp.some((item) => item.label === 'Restart to Update…')).toBe(true)
+  })
+})
