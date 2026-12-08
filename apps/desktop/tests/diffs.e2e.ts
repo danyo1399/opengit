@@ -729,35 +729,85 @@ describe('understanding changes', () => {
     await waitFor(() => fixture.git(['diff', '--cached']), (text) => text.includes('+25 changed') && !text.includes('+5 changed'), 'only the second change to be staged')
   })
 
-  test('scrolls each side of the split view sideways on its own', async () => {
-    const long = `${'word '.repeat(120)}end`
+  test('synchronises split-view horizontal scrolling and shifts all lines at the same rate', async () => {
+    const shortLine = 'short_line'
+    const mediumLine = `medium_line_${'m'.repeat(43)}`
+    const longLine = `long_line_${'l'.repeat(70)}`
+    const veryLongLine = `very_long_${'word '.repeat(118)}end`
     const fixture = await createFixture(async (f) => {
-      await f.write('a.txt', `one\n${long}\n`)
+      await f.write('a.txt', `${shortLine}\n${mediumLine}\n${longLine}\n${veryLongLine}\n`)
       f.commit('First')
     })
     const { page } = await open(fixture)
-    await changeOnDisk(page, fixture, 'a.txt', `one\n${long} more\n`)
+    await changeOnDisk(page, fixture, 'a.txt', `${shortLine}\n${mediumLine}\n${longLine}\n${veryLongLine} more\n`)
     await unstagedFile(page, 'a.txt').click()
     const diff = page.getByTestId('diff-view')
     await diff.waitFor()
     await page.getByRole('radio', { name: 'Split view' }).click()
-    const newLine = diff.locator('.og-diff__code[data-side="new"]', { hasText: 'more' })
-    await newLine.waitFor()
+    const newVeryLong = diff.locator('.og-diff__code[data-side="new"]', { hasText: 'more' })
+    await newVeryLong.waitFor()
 
-    // However long the lines, both sides are in view, and the view itself does not scroll sideways.
+    // However long the lines, both sides fit inside the view and the view itself does not scroll sideways.
     const view = await diff.boundingBox()
-    const right = await newLine.boundingBox()
+    const right = await newVeryLong.boundingBox()
     expect(right && view && right.x + right.width).toBeLessThanOrEqual((view?.x ?? 0) + (view?.width ?? 0))
     expect(await diff.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true)
 
-    // Scrolling sideways over the new side moves the new side only.
+    const measureLefts = () =>
+      diff.evaluate((root) => {
+        const prefixes = ['short_line', 'medium_line_', 'long_line_', 'very_long_']
+        const readSide = (side: 'old' | 'new') =>
+          prefixes.map((prefix) => {
+            const cell = [...root.querySelectorAll(`.og-diff__code[data-side="${side}"]`)].find((el) =>
+              el.textContent?.startsWith(prefix),
+            )
+            const inner = cell?.querySelector('.og-diff__code-inner')
+            if (!inner) return null
+            const walker = document.createTreeWalker(inner, NodeFilter.SHOW_TEXT)
+            let node: Node | null = walker.nextNode()
+            while (node && (node.textContent?.length ?? 0) === 0) node = walker.nextNode()
+            if (!node) return null
+            const range = document.createRange()
+            range.setStart(node, 0)
+            range.setEnd(node, 1)
+            return range.getBoundingClientRect().left
+          })
+        return { old: readSide('old'), new: readSide('new') }
+      })
+
+    const initialLefts = await measureLefts()
+    expect(initialLefts.old.every((v) => v !== null)).toBe(true)
+    expect(initialLefts.new.every((v) => v !== null)).toBe(true)
+
+    // Scrolling sideways over the new side moves both scrollbars together and shifts every line uniformly.
     const scrolled = (side: 'old' | 'new') => page.getByTestId(`diff-scroll-${side}`).evaluate((element) => element.scrollLeft)
-    await newLine.hover()
-    await page.mouse.wheel(400, 0)
+    await newVeryLong.hover()
+    await page.mouse.wheel(200, 0)
     await expect.poll(() => scrolled('new')).toBeGreaterThan(0)
-    expect(await scrolled('old')).toBe(0)
-    expect(await newLine.evaluate((element) => getComputedStyle(element).textIndent)).not.toBe('0px')
-    expect(await diff.locator('.og-diff__code[data-side="old"]', { hasText: 'word' }).first().evaluate((element) => getComputedStyle(element).textIndent)).toBe('0px')
+    const afterWheelNew = await scrolled('new')
+    expect(Math.abs((await scrolled('old')) - afterWheelNew)).toBeLessThanOrEqual(1)
+
+    const afterWheelLefts = await measureLefts()
+    for (const side of ['old', 'new'] as const) {
+      for (let i = 0; i < initialLefts[side].length; i++) {
+        const shift = initialLefts[side][i]! - afterWheelLefts[side][i]!
+        expect(Math.abs(shift - afterWheelNew)).toBeLessThanOrEqual(1.5)
+      }
+    }
+
+    // Scrolling the old scrollbar programmatically updates the new scrollbar and both sides' line positions.
+    await page.getByTestId('diff-scroll-old').evaluate((element) => {
+      element.scrollLeft = 80
+    })
+    await expect.poll(async () => Math.abs((await scrolled('new')) - 80)).toBeLessThanOrEqual(1)
+
+    const afterOldBarLefts = await measureLefts()
+    for (const side of ['old', 'new'] as const) {
+      for (let i = 0; i < initialLefts[side].length; i++) {
+        const shift = initialLefts[side][i]! - afterOldBarLefts[side][i]!
+        expect(Math.abs(shift - 80)).toBeLessThanOrEqual(1.5)
+      }
+    }
   })
 
   test('ignores whitespace and wraps long lines when asked', async () => {

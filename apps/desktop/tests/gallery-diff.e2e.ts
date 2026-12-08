@@ -269,21 +269,33 @@ test('diff view gallery', async () => {
     expect(action.x + action.width).toBeLessThanOrEqual(viewport.x + viewport.width)
     console.log(await app.screenshot('diff-gallery'))
 
-    // Scrolling one side sideways moves its text only: the headings of the hunks and the other side stay put.
+    // Scrolling one side sideways moves both sides in lockstep: the headings of the hunks stay put.
     await split.getByTestId('diff-scroll-new').evaluate((element) => {
       element.scrollLeft = 400
     })
-    await page.waitForTimeout(200)
-    const indent = (side: 'old' | 'new') =>
-      split.locator(`.og-diff__code[data-side="${side}"]`).first().evaluate((element) => getComputedStyle(element).textIndent)
-    expect(await indent('new')).not.toBe('0px')
-    expect(await indent('old')).toBe('0px')
+    await expect
+      .poll(() => split.getByTestId('diff-scroll-old').evaluate((element) => element.scrollLeft))
+      .toBeGreaterThan(0)
+    const newScrollLeft = await split.getByTestId('diff-scroll-new').evaluate((element) => element.scrollLeft)
+    const oldScrollLeft = await split.getByTestId('diff-scroll-old').evaluate((element) => element.scrollLeft)
+    expect(Math.abs(oldScrollLeft - newScrollLeft)).toBeLessThanOrEqual(1)
+    const transforms = (side: 'old' | 'new') =>
+      split.locator(`.og-diff__code[data-side="${side}"] .og-diff__code-inner`).evaluateAll((elements) =>
+        elements.slice(0, 6).map((el) => new DOMMatrix(getComputedStyle(el).transform).m41),
+      )
+    for (const tx of [...(await transforms('old')), ...(await transforms('new'))]) {
+      expect(Math.abs(tx + newScrollLeft)).toBeLessThanOrEqual(1.5)
+    }
     const heading = await bars.first().locator('.og-diff__hunk-text').evaluate((element) => Math.round(element.getBoundingClientRect().left))
     expect(heading).toBeLessThan(40)
     console.log(await app.screenshot('diff-gallery-scrolled'))
     await split.getByTestId('diff-scroll-new').evaluate((element) => {
       element.scrollLeft = 0
     })
+    await expect.poll(() => split.getByTestId('diff-scroll-old').evaluate((element) => element.scrollLeft)).toBe(0)
+    for (const tx of [...(await transforms('old')), ...(await transforms('new'))]) {
+      expect(tx).toBe(0)
+    }
 
     // Scrolling to the end renders the last lines, with the note about the missing newline,
     // without expanding scrollHeight or leaving a gap below the last line.

@@ -522,20 +522,22 @@ const Code = memo(function Code({ line, side, hunkIndex, lineIndex, tokens, mark
       data-hunk={hunkIndex}
       data-line={lineIndex}
     >
-      {parts.map((part, index) =>
-        part.color === undefined && part.style === undefined && part.mark === undefined ? (
-          part.text
-        ) : (
-          <span
-            key={index}
-            className={cx(part.mark && `og-diff__word--${part.mark}`, part.style && `og-diff__token--${part.style}`)}
-            style={part.color === undefined ? undefined : { color: part.color }}
-          >
-            {part.text}
-          </span>
-        ),
-      )}
-      {line.noNewline && <span className="og-diff__eof">No newline at end of file</span>}
+      <span className="og-diff__code-inner">
+        {parts.map((part, index) =>
+          part.color === undefined && part.style === undefined && part.mark === undefined ? (
+            part.text
+          ) : (
+            <span
+              key={index}
+              className={cx(part.mark && `og-diff__word--${part.mark}`, part.style && `og-diff__token--${part.style}`)}
+              style={part.color === undefined ? undefined : { color: part.color }}
+            >
+              {part.text}
+            </span>
+          ),
+        )}
+        {line.noNewline && <span className="og-diff__eof">No newline at end of file</span>}
+      </span>
     </span>
   )
 })
@@ -932,10 +934,13 @@ export function DiffView({
   const activeChangeRef = useRef<number | null>(null)
   const navScrollTop = useRef<number | null>(null)
   const quickMode = selectable ? hunkActions.mode : undefined
-  // Unwrapped side by side, each side scrolls sideways on its own, so a long line on one does not push the other out of view.
+  // Unwrapped side by side, both sides stay aligned and scroll sideways in lockstep.
   const sides = layout === 'split' && !wrap
   const oldBar = useRef<HTMLDivElement>(null)
   const newBar = useRef<HTMLDivElement>(null)
+  const scrollXRef = useRef(0)
+  const echoOldRef = useRef<number | null>(null)
+  const echoNewRef = useRef<number | null>(null)
 
   const hasOld = file.status !== 'added' && Boolean(file.oldSha)
   const hasNew = file.status !== 'deleted' && Boolean(file.newSha)
@@ -1049,6 +1054,53 @@ export function DiffView({
 
   useImperativeHandle(ref, () => ({ stepChange }), [stepChange])
 
+  const setBarScroll = (bar: HTMLDivElement | null, echoRef: { current: number | null }, value: number) => {
+    if (!bar) return
+    const before = bar.scrollLeft
+    bar.scrollLeft = value
+    // Reading back captures the clamped scrollLeft so the async scroll event is recognized as an echo.
+    if (bar.scrollLeft !== before) echoRef.current = bar.scrollLeft
+  }
+
+  /** Applies a shared horizontal scroll offset to the split view and mirrors it to any non-source scrollbar. */
+  const applyHorizontalScroll = useCallback((x: number, source?: Side) => {
+    const next = Math.max(0, x)
+    scrollXRef.current = next
+    rootRef.current?.style.setProperty('--og-diff-x', `${next}px`)
+    if (source !== 'old') setBarScroll(oldBar.current, echoOldRef, next)
+    if (source !== 'new') setBarScroll(newBar.current, echoNewRef, next)
+  }, [])
+
+  /** Syncs the shared horizontal scroll when either split scrollbar is scrolled by the user or script. */
+  const handleBarScroll = useCallback(
+    (side: Side) => {
+      const bar = side === 'old' ? oldBar.current : newBar.current
+      const echoRef = side === 'old' ? echoOldRef : echoNewRef
+      if (!bar) return
+      if (echoRef.current !== null && Math.abs(bar.scrollLeft - echoRef.current) < 1) {
+        echoRef.current = null
+        return
+      }
+      echoRef.current = null
+      applyHorizontalScroll(bar.scrollLeft, side)
+    },
+    [applyHorizontalScroll],
+  )
+
+  /** Clamps the shared horizontal scroll offset to the current scrollable range (or resets when leaving split mode). */
+  const clampHorizontalScroll = useCallback(() => {
+    const bars = [oldBar.current, newBar.current].filter((bar): bar is HTMLDivElement => bar !== null)
+    if (!sides || bars.length === 0) {
+      scrollXRef.current = 0
+      echoOldRef.current = null
+      echoNewRef.current = null
+      rootRef.current?.style.setProperty('--og-diff-x', '0px')
+      return
+    }
+    const maxScroll = Math.max(...bars.map((bar) => Math.max(0, bar.scrollWidth - bar.clientWidth)))
+    applyHorizontalScroll(Math.max(0, Math.min(scrollXRef.current, maxScroll)))
+  }, [sides, applyHorizontalScroll])
+
   useLayoutEffect(() => {
     const element = rootRef.current
     if (!element) return
@@ -1061,13 +1113,14 @@ export function DiffView({
       measure(element)
       syncMetrics(element)
       setWidth(element.clientWidth)
+      clampHorizontalScroll()
     }
     sync()
     const observer = new ResizeObserver(sync)
     observer.observe(element)
     if (contentRef.current) observer.observe(contentRef.current)
     return () => observer.disconnect()
-  }, [file.path, sides, file.truncated, wrap, measure, syncMetrics])
+  }, [file.path, sides, file.truncated, wrap, measure, syncMetrics, clampHorizontalScroll])
 
   // Wrapped rows are as tall as the lines they wrap into, which depends on the width of a character.
   useLayoutEffect(() => {
@@ -1076,33 +1129,32 @@ export function DiffView({
 
   useEffect(() => subscribeHighlighting(() => setHighlightTick((tick) => tick + 1)), [])
 
-  /** Moves the text of a side to where its scrollbar is. */
-  const syncScroll = useCallback(() => {
-    const root = rootRef.current
-    if (!root) return
-    root.style.setProperty('--og-diff-x-old', `${oldBar.current?.scrollLeft ?? 0}px`)
-    root.style.setProperty('--og-diff-x-new', `${newBar.current?.scrollLeft ?? 0}px`)
-  }, [])
-
   // Another file starts at the left edge.
   useLayoutEffect(() => {
-    for (const bar of [oldBar.current, newBar.current]) if (bar) bar.scrollLeft = 0
-    syncScroll()
-  }, [file.path, syncScroll])
+    echoOldRef.current = null
+    echoNewRef.current = null
+    applyHorizontalScroll(0)
+  }, [file.path, applyHorizontalScroll])
 
   // Narrower lines leave a scrollbar less room, and it may have moved back.
-  useLayoutEffect(syncScroll, [model, sides, syncScroll])
+  useLayoutEffect(clampHorizontalScroll, [model, sides, clampHorizontalScroll])
 
-  /** Sideways scrolling over a side, from a trackpad or a wheel turned with Shift, moves that side only. */
+  /** Sideways scrolling anywhere in the split diff moves both sides together. */
   const wheel = useCallback(
     (event: ReactWheelEvent<HTMLDivElement>) => {
       if (!sides) return
-      const delta = event.deltaX !== 0 ? event.deltaX : event.shiftKey ? event.deltaY : 0
-      if (delta === 0 || Math.abs(event.deltaX) < Math.abs(event.deltaY) && !event.shiftKey) return
-      const bar = sideOf(event) === 'old' ? oldBar.current : sideOf(event) === 'new' ? newBar.current : null
-      if (bar) bar.scrollLeft += delta
+      if ((event.target as Element).closest('.og-diff__hscroll-bar') !== null) return
+      const rawDelta = event.deltaX !== 0 ? event.deltaX : event.shiftKey ? event.deltaY : 0
+      if (rawDelta === 0 || (Math.abs(event.deltaX) < Math.abs(event.deltaY) && !event.shiftKey)) return
+      const scale = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? (rootRef.current?.clientWidth ?? 400) : 1
+      const delta = rawDelta * scale
+      const bar = (sideOf(event) === 'old' ? oldBar.current : newBar.current) ?? oldBar.current ?? newBar.current
+      if (!bar) return
+      const maxScroll = Math.max(0, bar.scrollWidth - bar.clientWidth)
+      if (maxScroll <= 0) return
+      applyHorizontalScroll(Math.max(0, Math.min(scrollXRef.current + delta, maxScroll)))
     },
-    [sides],
+    [sides, applyHorizontalScroll],
   )
 
   // Nothing picked in one diff carries over to the next.
@@ -1543,15 +1595,15 @@ export function DiffView({
           <div className="og-diff__spacer" style={{ height: spacers.bottom }} />
         </div>
         {sides && (
-          // A scrollbar under each side, as wide as that side's longest line.
+          // Synchronised scrollbars under both sides, sized to the wider side so their range and thumb match.
           <div className="og-diff__hscroll" style={{ '--og-diff-num': `calc(${model.columns.digits}ch + ${gutterPadding}px)` } as CSSProperties}>
             <span />
-            <div ref={oldBar} className="og-diff__hscroll-bar" data-testid="diff-scroll-old" onScroll={syncScroll}>
-              <div style={{ width: columnWidth(model.columns.old) }} />
+            <div ref={oldBar} className="og-diff__hscroll-bar" data-testid="diff-scroll-old" onScroll={() => handleBarScroll('old')}>
+              <div style={{ width: columnWidth(Math.max(model.columns.old, model.columns.new)) }} />
             </div>
             <span />
-            <div ref={newBar} className="og-diff__hscroll-bar" data-testid="diff-scroll-new" onScroll={syncScroll}>
-              <div style={{ width: columnWidth(model.columns.new) }} />
+            <div ref={newBar} className="og-diff__hscroll-bar" data-testid="diff-scroll-new" onScroll={() => handleBarScroll('new')}>
+              <div style={{ width: columnWidth(Math.max(model.columns.old, model.columns.new)) }} />
             </div>
           </div>
         )}

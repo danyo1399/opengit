@@ -58,18 +58,22 @@
   overflow-wrap: anywhere;
 }
 
-/* Unwrapped side by side, each side is as wide as half the view and scrolls sideways on its own:
-   its text is shifted by the scrollbar under it, which DiffView keeps in --og-diff-x-old and -new. */
+/* Unwrapped side by side, each side is half the view and both scroll sideways in sync:
+   the inner line wrapper is translated by the shared --og-diff-x offset and clipped by the cell. */
 .og-diff--sides .og-diff__content {
   grid-template-columns: var(--og-diff-num) minmax(0, 1fr) var(--og-diff-num) minmax(0, 1fr);
 }
 
-.og-diff--sides .og-diff__code[data-side='old'] {
-  text-indent: calc(-1 * var(--og-diff-x-old, 0px));
+.og-diff--sides .og-diff__code {
+  overflow: clip;
+  min-width: 0;
 }
 
-.og-diff--sides .og-diff__code[data-side='new'] {
-  text-indent: calc(-1 * var(--og-diff-x-new, 0px));
+.og-diff--sides .og-diff__code-inner {
+  display: block;
+  width: max-content;
+  min-width: 100%;
+  transform: translateX(calc(-1 * var(--og-diff-x, 0px)));
 }
 
 .og-diff__hscroll {
@@ -85,6 +89,7 @@
 .og-diff__hscroll-bar {
   overflow-x: auto;
   overflow-y: hidden;
+  border-left: 1px solid var(--border-soft);
 }
 
 .og-diff__hscroll-bar > div {

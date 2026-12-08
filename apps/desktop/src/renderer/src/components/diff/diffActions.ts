@@ -184,34 +184,39 @@ function isInsideEofNote(node: Node): boolean {
   return el?.closest('.og-diff__eof') !== null
 }
 
+function codeContentRoot(cell: Element): Element {
+  return cell.firstElementChild?.classList.contains('og-diff__code-inner') ? cell.firstElementChild : cell
+}
+
 /**
  * Clamps `range` to the code content of `cell` (excluding any trailing `.og-diff__eof` badge),
  * returning `null` when `range` does not meaningfully intersect `cell`'s characters.
  */
 function clampedCellRange(cell: Element, range: Range): Range | null {
-  if (range.collapsed || !range.intersectsNode(cell)) return null
-  const endChild = contentNodeCount(cell)
-  const startsInside = cell.contains(range.startContainer)
-  const endsInside = cell.contains(range.endContainer)
-  const sub = cell.ownerDocument.createRange()
+  const target = codeContentRoot(cell)
+  if (range.collapsed || !range.intersectsNode(target)) return null
+  const endChild = contentNodeCount(target)
+  const startsInside = target.contains(range.startContainer)
+  const endsInside = target.contains(range.endContainer)
+  const sub = target.ownerDocument.createRange()
 
   if (startsInside) {
-    if (isInsideEofNote(range.startContainer)) sub.setStart(cell, endChild)
+    if (isInsideEofNote(range.startContainer)) sub.setStart(target, endChild)
     else sub.setStart(range.startContainer, range.startOffset)
   } else {
-    sub.setStart(cell, 0)
+    sub.setStart(target, 0)
   }
 
   if (endsInside) {
-    if (isInsideEofNote(range.endContainer)) sub.setEnd(cell, endChild)
+    if (isInsideEofNote(range.endContainer)) sub.setEnd(target, endChild)
     else sub.setEnd(range.endContainer, range.endOffset)
   } else {
-    sub.setEnd(cell, endChild)
+    sub.setEnd(target, endChild)
   }
 
   if (!startsInside && !endsInside) return sub
   if (startsInside && endsInside) return sub.collapsed ? null : sub
-  if (startsInside) return !sub.collapsed || cellTextLength(cell, endChild) === 0 ? sub : null
+  if (startsInside) return !sub.collapsed || cellTextLength(target, endChild) === 0 ? sub : null
   return !sub.collapsed ? sub : null
 }
 
