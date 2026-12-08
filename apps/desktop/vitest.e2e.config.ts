@@ -1,13 +1,17 @@
 import { defineConfig } from 'vitest/config'
 
-// End-to-end tests drive the built app through Electron, one at a time.
+// End-to-end tests drive the built app through Electron with bounded file parallelism.
 export default defineConfig({
   test: {
     include: ['tests/**/*.e2e.ts'],
     environment: 'node',
-    testTimeout: 120_000,
-    hookTimeout: 120_000,
-    fileParallelism: false,
+    testTimeout: 45_000,
+    hookTimeout: 45_000,
+    expect: {
+      poll: { timeout: 10_000 },
+    },
+    fileParallelism: true,
+    maxWorkers: Number(process.env.OPENGIT_E2E_WORKERS) || 2,
     env: {
       OPENGIT_MOCK_KEYCHAIN: '1',
       GCM_INTERACTIVE: 'never',

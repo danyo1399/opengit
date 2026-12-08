@@ -1,22 +1,33 @@
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { GitError } from '../src/git/repo'
 import { diffUntracked } from '../src/git/diff'
 import { applyPatch, discard, discardAll, stage, stageAll, unstage, unstageAll } from '../src/git/staging'
 import { buildHunkPatch } from '../src/diff/patch'
-import { createTempRepo, type TestRepo } from './helpers'
+import { createRepoTemplate, createTempRepo, type RepoTemplate, type TestRepo } from './helpers'
 
 /** Sorted `git status --porcelain` entries, straight from git (`-z`: no quoting). */
 const status = async (r: TestRepo): Promise<string[]> =>
   (await r.git(['status', '--porcelain=v1', '--untracked-files=all', '-z'])).split('\0').filter(Boolean).sort()
 
+let seededTemplate: RepoTemplate | null = null
+
+beforeAll(async () => {
+  seededTemplate = await createRepoTemplate(async (r) => {
+    await r.write('a.txt', 'one\n')
+    await r.write('dir/d.txt', 'deep\n')
+    await r.commit('first')
+  })
+})
+
+afterAll(async () => {
+  await seededTemplate?.cleanup()
+  seededTemplate = null
+})
+
 async function seeded(): Promise<TestRepo> {
-  const r = await createTempRepo()
-  await r.write('a.txt', 'one\n')
-  await r.write('dir/d.txt', 'deep\n')
-  await r.commit('first')
-  return r
+  return seededTemplate!.clone()
 }
 
 /** Stop the repository in a conflicted merge: `both.txt` has three stages, `deleted.txt` two. */

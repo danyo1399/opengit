@@ -94,7 +94,7 @@ async function workInProgress(f: Fixture): Promise<void> {
   await f.write('src/fuzzy.ts', '/** A score for how well `candidate` matches `query`, from 0 to 1. */\nexport function fuzzy(candidate: string, query: string): number {\n  const hits = [...query].filter((letter) => candidate.includes(letter)).length\n  return query.length === 0 ? 1 : hits / query.length\n}\n')
 }
 
-test.skipIf(!process.env.OPENGIT_SCREENSHOTS)('the README screenshots', async () => {
+test.skipIf(!process.env.OPENGIT_SCREENSHOTS)('the README screenshots', { timeout: 120_000 }, async () => {
   const fixture = await project()
   const app = await launchApp({ openPath: fixture.dir })
   try {

@@ -71,6 +71,8 @@ describe('squashing commits', () => {
     await page.getByTestId('commit-button').click()
     await waitFor(() => tipMessage(fixture), (text) => text === 'Add b and c', 'the message to be amended')
     expect(subjects(fixture)).toEqual(['Add b and c', 'Add a', 'Base'])
+    await page.locator('[data-testid="graph-row"]', { hasText: 'Add b and c' }).waitFor()
+    await expect.poll(() => message.inputValue()).toBe('')
 
     // Undone in turn: the amended message, then the squash itself.
     const undo = async () => {

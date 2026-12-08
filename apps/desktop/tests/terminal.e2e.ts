@@ -60,7 +60,7 @@ describe('the terminal panel', () => {
     await toolbar(page).getByRole('button', { name: 'Terminal', exact: true }).click()
     await page.getByTestId('terminal-panel').waitFor()
     // What this shell printed before is still there, and it is still this shell.
-    expect(await output(page)).toContain('opengit-42 in repo')
+    expect(await output(page)).toContain('appended')
     await shell(page, 'echo the-same-shell', 'the-same-shell')
 
     // Keys belong to the shell while it has them: Escape does not close the commit view above it.

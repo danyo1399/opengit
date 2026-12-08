@@ -1,14 +1,17 @@
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
-import { afterEach, describe, expect, test } from 'vitest'
+import { afterAll, afterEach, beforeAll, describe, expect, test } from 'vitest'
 import { createFixture, cleanupFixtures, type Fixture } from './fixture'
-import { AI_KEY, configureAi, launchApp, standInAi, waitFor, type LaunchedApp } from './harness'
+import { AI_KEY, configureAi, crashApp, launchApp, standInAi, waitFor, type LaunchedApp } from './harness'
 
 let app: LaunchedApp | null = null
 
 afterEach(async () => {
   await app?.close()
   app = null
+})
+
+afterAll(async () => {
   await cleanupFixtures()
 })
 
@@ -55,286 +58,378 @@ async function previewedBranch(dialog: ReturnType<Page['getByRole']>): Promise<s
 }
 
 describe('agent sessions', () => {
-  test('starts an agent in a worktree of its own, in this tab’s terminal, after the setup commands', async () => {
-    const fixture = await createFixture(async (f) => {
-      await f.write('README.md', '# demo\n')
-      f.commit('First', '2026-11-01T10:00:00Z')
-      // Work in progress that the agent must not touch.
-      await f.write('work.txt', 'half done\n')
-    })
-    const agent = await fakeAgent(fixture)
-    app = await launchApp({ openPath: fixture.dir })
-    const { page, screenshot } = app
-    await page.getByTestId('repo-view').waitFor()
-    await page.getByTestId('graph-row').first().waitFor()
+  describe('worktree creation and card management', () => {
+    let fixture!: Fixture
+    let sharedApp: LaunchedApp | null = null
+    let agent!: string
 
-    // The setup commands are the repository's, set in Preferences, where the dialog's link goes.
-    let dialog = await askForAgent(page, agent)
-    await dialog.getByTestId('configure-setup-commands').click()
-    const setup = page.getByTestId('agent-setup-commands')
-    await setup.fill('echo "set up in $PWD" > setup.txt\necho second >> setup.txt')
-    await page.getByRole('heading', { name: 'Agents' }).click()
-    // Saved once the field is left.
-    const saved = () =>
-      page.evaluate(async () => {
-        const result = await window.opengit.invoke<{ agents: { setupCommands: Record<string, string> } }>('app.getSettings', [])
-        return result.ok ? Object.values(result.value.agents.setupCommands).join() : ''
+    beforeAll(async () => {
+      fixture = await createFixture(async (f) => {
+        await f.write('README.md', '# demo\n')
+        f.commit('First', '2026-11-01T10:00:00Z')
       })
-    await expect.poll(saved).toContain('set up in')
-    await page.locator('[data-tab-id^="repo:"]').first().click()
-
-    // The dialog offers main as the branch, checked to create a new worktree, and the agent chosen.
-    dialog = await askForAgent(page, agent)
-    expect(await dialog.getByLabel('Branch', { exact: true }).inputValue()).toBe('main')
-    expect(await dialog.getByTestId('session-new-worktree').isChecked()).toBe(true)
-    const branch = await previewedBranch(dialog)
-    await screenshot('agent-session')
-    await dialog.getByRole('button', { name: 'Start an Agent Session' }).click()
-
-    // The worktree goes beside the repository, on its branch; no tab opens for it.
-    const worktree = await worktreeOf(fixture, branch)
-    await waitFor(() => exists(path.join(worktree, 'agent-done.txt')), (done) => done, 'the agent to finish')
-    expect(fixture.git(['rev-parse', '--abbrev-ref', branch]).trim()).toBe(branch)
-    expect(await page.locator('[data-tab-id^="repo:"]').count()).toBe(1)
-    // The agent ran there, after the setup commands, in turn.
-    expect(await fs.readFile(path.join(worktree, 'agent-ran.txt'), 'utf8')).toBe(`ran in ${worktree}\n`)
-    expect(await fs.readFile(path.join(worktree, 'setup.txt'), 'utf8')).toBe(`set up in ${worktree}\nsecond\n`)
-    // In this tab's terminal panel, named for the agent and its worktree.
-    await expect.poll(() => page.getByTestId('terminal-tab').first().innerText()).toContain(`fake-agent · ${branch}`)
-
-    // The work at hand is as it was.
-    expect(await fixture.read('work.txt')).toBe('half done\n')
-    expect(await fixture.exists('agent-ran.txt')).toBe(false)
-    expect(await fixture.exists('setup.txt')).toBe(false)
-
-    // The next blank session gets a fresh Docker-style branch.
-    dialog = await askForAgent(page, agent)
-    const nextBranch = await previewedBranch(dialog)
-    expect(nextBranch).not.toBe(branch)
-    await dialog.getByRole('button', { name: 'Cancel' }).click()
-  })
-
-  test('branches off main by default, whichever branch is checked out', async () => {
-    const fixture = await createFixture(async (f) => {
-      await f.write('README.md', '# demo\n')
-      f.commit('First', '2026-11-01T10:00:00Z')
-      f.git(['checkout', '-b', 'feature'])
-      await f.write('feature.txt', 'feature\n')
-      f.commit('Feature', '2026-11-02T10:00:00Z')
-    })
-    const agent = await fakeAgent(fixture)
-    app = await launchApp({ openPath: fixture.dir })
-    const { page } = app
-    await page.getByTestId('repo-view').waitFor()
-    await page.getByTestId('graph-row').first().waitFor()
-
-    const dialog = await askForAgent(page, agent)
-    expect(await dialog.getByLabel('Branch', { exact: true }).inputValue()).toBe('main')
-    expect(await dialog.getByTestId('session-new-worktree').isChecked()).toBe(true)
-    const branch = await previewedBranch(dialog)
-    await dialog.getByRole('button', { name: 'Start an Agent Session' }).click()
-
-    const worktree = await worktreeOf(fixture, branch)
-    await waitFor(() => exists(path.join(worktree, 'agent-done.txt')), (done) => done, 'the agent to finish')
-    expect(fixture.git(['rev-parse', branch]).trim()).toBe(fixture.git(['rev-parse', 'main']).trim())
-    expect(await exists(path.join(worktree, 'feature.txt'))).toBe(false)
-  })
-
-  test('shows every worktree as a card, with its agent, and manages it from there', async () => {
-    const fixture = await createFixture(async (f) => {
-      await f.write('README.md', '# demo\n')
-      f.commit('First')
-    })
-    const agent = await fakeAgent(fixture)
-    app = await launchApp({ openPath: fixture.dir })
-    const { page, screenshot } = app
-    await page.getByTestId('repo-view').waitFor()
-    await page.getByTestId('graph-row').first().waitFor()
-    await showAgents(page)
-
-    // Just this checkout so far.
-    await expect.poll(() => page.getByTestId('agent-card').count()).toBe(1)
-    expect(await page.getByTestId('agent-card-count').innerText()).toBe('1')
-    expect(await page.getByTestId('agent-card').first().getAttribute('aria-pressed')).toBe('true')
-
-    const dialog = await askForAgent(page, agent)
-    const branch = await previewedBranch(dialog)
-    await dialog.getByRole('button', { name: 'Start an Agent Session' }).click()
-    const worktree = await worktreeOf(fixture, branch)
-    await waitFor(() => exists(path.join(worktree, 'agent-done.txt')), (done) => done, 'the agent to finish')
-    const card = cardOf(page, worktree)
-    await card.waitFor()
-    // The card shows the branch, the folder, the files its agent left, and the agent at work; it is the one on show.
-    await expect.poll(() => card.innerText()).toContain(branch)
-    await expect.poll(() => card.getByTestId('worktree-badge-untracked').innerText(), { timeout: 15_000 }).toBe('+2 untracked')
-    expect(await card.getByTestId('worktree-badge-tracked').count()).toBe(0)
-    expect(await card.getByTestId('worktree-badge-unpushed').count()).toBe(0)
-    expect(await card.getByTestId('agent-session').innerText()).toContain('Running')
-    expect(await card.getAttribute('aria-pressed')).toBe('true')
-    expect(await page.getByTestId('agent-card-count').innerText()).toBe('2')
-    await screenshot('agents-view')
-
-    // A click on this checkout's card hides the agent's terminal; one on the worktree's opens that worktree and shows its terminal.
-    await cardOf(page, await fs.realpath(fixture.dir)).click()
-    await expect.poll(() => card.getAttribute('aria-pressed')).toBe('false')
-    await card.click()
-    await expect.poll(() => page.getByTestId('toolbar-worktree').getAttribute('aria-label')).toBe(`worktree: ${branch}`)
-    await expect.poll(() => card.getAttribute('aria-pressed')).toBe('true')
-    await expect.poll(() => page.getByTestId('terminal-tab').first().innerText()).toContain(`fake-agent · ${branch}`)
-
-    // The filters narrow the cards to what is going on.
-    const filterTo = async (name: string) => {
-      await page.getByTestId('agents-filter').click()
-      await page.getByRole('menuitem', { name }).click()
-    }
-    await filterTo('With an agent session')
-    await expect.poll(() => page.getByTestId('agent-card').count()).toBe(1)
-    await filterTo('This checkout')
-    await expect.poll(() => page.getByTestId('agent-card').count()).toBe(1)
-    expect(await page.getByTestId('agent-card').getAttribute('data-checkout')).toBe(worktree)
-    await filterTo('All worktrees')
-    await expect.poll(() => page.getByTestId('agent-card').count()).toBe(2)
-    // And the search, by branch or folder.
-    await page.getByTestId('agents-search').click()
-    await page.getByLabel('Worktree name').fill(branch)
-    await expect.poll(() => page.getByTestId('agent-card').count()).toBe(1)
-    await page.getByTestId('agents-search').click()
-    await expect.poll(() => page.getByTestId('agent-card').count()).toBe(2)
-
-    // Locked and unlocked from its menu.
-    await card.getByRole('button', { name: 'Worktree actions' }).click()
-    await page.getByRole('menuitem', { name: 'Lock this worktree' }).click()
-    await waitFor(() => fixture.git(['worktree', 'list', '--porcelain']), (list) => /\nlocked/.test(list), 'the worktree to be locked')
-    await card.getByLabel('Locked').waitFor()
-    await card.getByRole('button', { name: 'Worktree actions' }).click()
-    await page.getByRole('menuitem', { name: 'Unlock this worktree' }).click()
-    await waitFor(() => fixture.git(['worktree', 'list', '--porcelain']), (list) => !/\nlocked/.test(list), 'the worktree to be unlocked')
-
-    // Removed with its branch: the agent's shell there ends with it.
-    await card.getByRole('button', { name: 'Worktree actions' }).click()
-    await page.getByRole('menuitem', { name: 'Remove worktree and delete branch' }).click()
-    const remove = page.getByRole('dialog')
-    await remove.getByLabel('Remove it even if it has uncommitted or unpushed changes').check()
-    await remove.getByRole('button', { name: 'Remove and delete branch' }).click()
-    await waitFor(() => worktreeCount(fixture), (count) => count === 1, 'the worktree to be removed')
-    await waitFor(() => fixture.git(['branch', '--list', branch]).trim(), (list) => list === '', 'the branch to be deleted')
-    await expect.poll(() => page.getByTestId('agent-card').count()).toBe(1)
-    await expect.poll(() => page.getByTestId('terminal-tab').count()).toBe(0)
-  })
-
-  test('needs a command for an agent of the user’s own', async () => {
-    const fixture = await createFixture(async (f) => {
-      await f.write('README.md', '# demo\n')
-      f.commit('First')
-    })
-    app = await launchApp({ openPath: fixture.dir })
-    const { page } = app
-    await page.getByTestId('repo-view').waitFor()
-    await page.getByTestId('graph-row').first().waitFor()
-
-    const dialog = await askForAgent(page, '')
-    await dialog.getByRole('button', { name: 'Start an Agent Session' }).click()
-    await expect.poll(() => dialog.getByText('Enter the command that starts the agent.').first().isVisible()).toBe(true)
-    // Nothing has started.
-    expect(worktreeCount(fixture)).toBe(1)
-    await dialog.getByRole('button', { name: 'Cancel' }).click()
-  })
-
-  test('previews attached screenshots in the start agent session dialog', async () => {
-    // 2x2 valid PNG bytes.
-    const png = Buffer.from(
-      'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGP4z8AARAwQCgAf7gP9i18U1AAAAABJRU5ErkJggg==',
-      'base64',
-    )
-    const fixture = await createFixture(async (f) => {
-      await f.write('README.md', '# demo\n')
-      f.commit('First')
-    })
-    const firstShot = fixture.path('OpenSnap Screenshot first.png')
-    const secondShot = fixture.path('OpenSnap Screenshot second.png')
-    const notesFile = fixture.path('notes.txt')
-    await fs.writeFile(firstShot, png)
-    await fs.writeFile(secondShot, png)
-    await fs.writeFile(notesFile, 'some notes\n', 'utf8')
-
-    app = await launchApp({ openPath: fixture.dir })
-    const { page } = app
-    await page.getByTestId('repo-view').waitFor()
-    await page.getByTestId('graph-row').first().waitFor()
-
-    await showAgents(page)
-    await page.getByTestId('start-agent-session').click()
-    const sessionDialog = page.getByRole('dialog', { name: 'Start an Agent Session' })
-    await sessionDialog.waitFor()
-    await sessionDialog.getByTestId('session-prompt').fill('Inspect these screenshots')
-    await sessionDialog.getByTestId('session-file-input').setInputFiles([firstShot, secondShot, notesFile])
-
-    await expect.poll(() => sessionDialog.getByTestId('session-attachment-chip').count()).toBe(3)
-    expect(await sessionDialog.getByTestId('session-attachment-preview').count()).toBe(2)
-
-    // Clicking the first screenshot chip opens the preview lightbox.
-    await sessionDialog.getByTestId('session-attachment-preview').first().click()
-    const preview = page.getByTestId('image-preview-modal')
-    await preview.waitFor()
-    expect(await preview.getByTestId('image-preview-name').innerText()).toBe('OpenSnap Screenshot first.png')
-    expect(await preview.getByTestId('image-preview-detail').innerText()).toBe(firstShot)
-    expect(await preview.getByTestId('image-preview-counter').innerText()).toBe('1 / 2')
-    const img = preview.getByTestId('image-preview-img')
-    await expect.poll(() => img.getAttribute('src')).toMatch(/^blob:/)
-    await expect.poll(() => img.evaluate((el: HTMLImageElement) => el.complete && el.naturalWidth > 0)).toBe(true)
-
-    // Keyboard and button navigation move between attached screenshots.
-    await page.keyboard.press('ArrowRight')
-    await expect.poll(() => preview.getByTestId('image-preview-counter').innerText()).toBe('2 / 2')
-    expect(await preview.getByTestId('image-preview-name').innerText()).toBe('OpenSnap Screenshot second.png')
-    await preview.getByTestId('image-preview-prev').click()
-    await expect.poll(() => preview.getByTestId('image-preview-counter').innerText()).toBe('1 / 2')
-    expect(await preview.getByTestId('image-preview-name').innerText()).toBe('OpenSnap Screenshot first.png')
-
-    // Escape closes only the preview modal, leaving the session dialog and its prompt/attachments intact.
-    await page.keyboard.press('Escape')
-    await preview.waitFor({ state: 'detached' })
-    expect(await sessionDialog.isVisible()).toBe(true)
-    expect(await sessionDialog.getByTestId('session-prompt').inputValue()).toBe('Inspect these screenshots')
-    expect(await sessionDialog.getByTestId('session-attachment-chip').count()).toBe(3)
-
-    // Clicking the backdrop outside the frame closes the preview without closing the session dialog.
-    await sessionDialog.getByTestId('session-attachment-preview').first().click()
-    await preview.waitFor()
-    await preview.click({ position: { x: 8, y: 8 } })
-    await preview.waitFor({ state: 'detached' })
-    expect(await sessionDialog.isVisible()).toBe(true)
-
-    // Removing attachments from inside the preview advances to the remaining screenshot and closes when none remain.
-    await sessionDialog.getByTestId('session-attachment-preview').first().click()
-    await preview.waitFor()
-    await preview.getByTestId('image-preview-remove').click()
-    await expect.poll(() => preview.getByTestId('image-preview-name').innerText()).toBe('OpenSnap Screenshot second.png')
-    expect(await preview.getByTestId('image-preview-counter').count()).toBe(0)
-    expect(await sessionDialog.getByTestId('session-attachment-chip').count()).toBe(2)
-
-    await preview.getByTestId('image-preview-remove').click()
-    await preview.waitFor({ state: 'detached' })
-    expect(await sessionDialog.isVisible()).toBe(true)
-    expect(await sessionDialog.getByTestId('session-attachment-chip').count()).toBe(1)
-    expect(await sessionDialog.getByTestId('session-attachment-preview').count()).toBe(0)
-
-    await sessionDialog.getByRole('button', { name: 'Cancel' }).click()
-  })
-
-  test('auto-grows the session prompt on typing and pasting up to available dialog space before scrolling', async () => {
-    const fixture = await createFixture(async (f) => {
-      await f.write('README.md', '# demo\n')
-      f.commit('First')
+      agent = await fakeAgent(fixture)
+      sharedApp = await launchApp({ openPath: fixture.dir })
+      await sharedApp.page.getByTestId('repo-view').waitFor()
+      await sharedApp.page.getByTestId('graph-row').first().waitFor()
     })
 
-    app = await launchApp({ openPath: fixture.dir })
-    const { page, electron } = app
-    const previousClipboard = await electron.evaluate(({ clipboard }) => clipboard.readText())
-    try {
-      await page.getByTestId('repo-view').waitFor()
-      await page.getByTestId('graph-row').first().waitFor()
+    afterAll(async () => {
+      await sharedApp?.close()
+      sharedApp = null
+    })
 
+    test('shows every worktree as a card, with its agent, and manages it from there', async () => {
+      const { page, screenshot } = sharedApp!
+      await showAgents(page)
+
+      // Just this checkout so far.
+      await expect.poll(() => page.getByTestId('agent-card').count()).toBe(1)
+      expect(await page.getByTestId('agent-card-count').innerText()).toBe('1')
+      expect(await page.getByTestId('agent-card').first().getAttribute('aria-pressed')).toBe('true')
+
+      const dialog = await askForAgent(page, agent)
+      const branch = await previewedBranch(dialog)
+      await dialog.getByRole('button', { name: 'Start an Agent Session' }).click()
+      const worktree = await worktreeOf(fixture, branch)
+      await waitFor(() => exists(path.join(worktree, 'agent-done.txt')), (done) => done, 'the agent to finish')
+      const card = cardOf(page, worktree)
+      await card.waitFor()
+      // The card shows the branch, the folder, the files its agent left, and the agent at work; it is the one on show.
+      await expect.poll(() => card.innerText()).toContain(branch)
+      await expect.poll(() => card.getByTestId('worktree-badge-untracked').innerText(), { timeout: 15_000 }).toBe('+2 untracked')
+      expect(await card.getByTestId('worktree-badge-tracked').count()).toBe(0)
+      expect(await card.getByTestId('worktree-badge-unpushed').count()).toBe(0)
+      expect(await card.getByTestId('agent-session').innerText()).toContain('Running')
+      expect(await card.getAttribute('aria-pressed')).toBe('true')
+      expect(await page.getByTestId('agent-card-count').innerText()).toBe('2')
+      await screenshot('agents-view')
+
+      // A click on this checkout's card hides the agent's terminal; one on the worktree's opens that worktree and shows its terminal.
+      await cardOf(page, await fs.realpath(fixture.dir)).click()
+      await expect.poll(() => card.getAttribute('aria-pressed')).toBe('false')
+      await card.click()
+      await expect.poll(() => page.getByTestId('toolbar-worktree').getAttribute('aria-label')).toBe(`worktree: ${branch}`)
+      await expect.poll(() => card.getAttribute('aria-pressed')).toBe('true')
+      await expect.poll(() => page.getByTestId('terminal-tab').first().innerText()).toContain(`fake-agent · ${branch}`)
+
+      // The filters narrow the cards to what is going on.
+      const filterTo = async (name: string) => {
+        await page.getByTestId('agents-filter').click()
+        await page.getByRole('menuitem', { name }).click()
+      }
+      await filterTo('With an agent session')
+      await expect.poll(() => page.getByTestId('agent-card').count()).toBe(1)
+      await filterTo('This checkout')
+      await expect.poll(() => page.getByTestId('agent-card').count()).toBe(1)
+      expect(await page.getByTestId('agent-card').getAttribute('data-checkout')).toBe(worktree)
+      await filterTo('All worktrees')
+      await expect.poll(() => page.getByTestId('agent-card').count()).toBe(2)
+      // And the search, by branch or folder.
+      await page.getByTestId('agents-search').click()
+      await page.getByLabel('Worktree name').fill(branch)
+      await expect.poll(() => page.getByTestId('agent-card').count()).toBe(1)
+      await page.getByTestId('agents-search').click()
+      await expect.poll(() => page.getByTestId('agent-card').count()).toBe(2)
+
+      // Locked and unlocked from its menu.
+      await card.getByRole('button', { name: 'Worktree actions' }).click()
+      await page.getByRole('menuitem', { name: 'Lock this worktree' }).click()
+      await waitFor(() => fixture.git(['worktree', 'list', '--porcelain']), (list) => /\nlocked/.test(list), 'the worktree to be locked')
+      await card.getByLabel('Locked').waitFor()
+      await card.getByRole('button', { name: 'Worktree actions' }).click()
+      await page.getByRole('menuitem', { name: 'Unlock this worktree' }).click()
+      await waitFor(() => fixture.git(['worktree', 'list', '--porcelain']), (list) => !/\nlocked/.test(list), 'the worktree to be unlocked')
+
+      // Removed with its branch: the agent's shell there ends with it.
+      await card.getByRole('button', { name: 'Worktree actions' }).click()
+      await page.getByRole('menuitem', { name: 'Remove worktree and delete branch' }).click()
+      const remove = page.getByRole('dialog')
+      await remove.getByLabel('Remove it even if it has uncommitted or unpushed changes').check()
+      await remove.getByRole('button', { name: 'Remove and delete branch' }).click()
+      await waitFor(() => worktreeCount(fixture), (count) => count === 1, 'the worktree to be removed')
+      await waitFor(() => fixture.git(['branch', '--list', branch]).trim(), (list) => list === '', 'the branch to be deleted')
+      await expect.poll(() => page.getByTestId('agent-card').count()).toBe(1)
+      await expect.poll(() => page.getByTestId('terminal-tab').count()).toBe(0)
+    })
+
+    test('starts a session with a prompt and attached file in a new worktree and shows the session name', async () => {
+      const { page } = sharedApp!
+      const note = fixture.path('bug-notes.txt')
+      await fs.writeFile(note, 'Login redirect fails\n', 'utf8')
+      const promptAgent = fixture.path('prompt-agent')
+      await fs.writeFile(
+        promptAgent,
+        ['#!/bin/sh', 'printf "%s" "$1" > received-prompt.txt', 'echo done > agent-done.txt', ''].join('\n'),
+      )
+      await fs.chmod(promptAgent, 0o755)
+
+      const dialog = await askForAgent(page, promptAgent)
+      await dialog.getByTestId('session-prompt').fill('Fix login redirect bug')
+      await dialog.getByTestId('session-file-input').setInputFiles([note])
+      await dialog.getByTestId('session-attachment-chip').waitFor()
+      await dialog.getByRole('button', { name: 'Start an Agent Session' }).click()
+
+      const worktree = await worktreeOf(fixture, 'fix-login-redirect-bug')
+      await waitFor(() => exists(path.join(worktree, 'agent-done.txt')), (done) => done, 'the agent to finish')
+      expect(fixture.git(['rev-parse', '--abbrev-ref', 'fix-login-redirect-bug']).trim()).toBe('fix-login-redirect-bug')
+
+      const received = await fs.readFile(path.join(worktree, 'received-prompt.txt'), 'utf8')
+      expect(received).toContain('Fix login redirect bug')
+      expect(received).toContain(note)
+
+      const card = cardOf(page, worktree)
+      await card.waitFor()
+      await expect.poll(() => card.getByTestId('agent-session-name').innerText()).toBe('Fix login redirect bug')
+      const namedRow = card.getByTestId('agent-session')
+      const namedAgentBox = await namedRow.locator('.og-wtcard__agent').boundingBox()
+      const namedStateBox = await namedRow.getByTestId('agent-session-state').boundingBox()
+      expect(namedAgentBox).not.toBeNull()
+      expect(namedStateBox).not.toBeNull()
+      expect(namedStateBox!.y).toBeGreaterThanOrEqual(namedAgentBox!.y + namedAgentBox!.height - 1)
+      await expect.poll(() => page.getByTestId('terminal-tab').first().innerText()).toContain('prompt-agent · Fix login redirect bug')
+
+      // Close this terminal tab so the next test sees only its own terminal tab first.
+      await page.getByTestId('terminal-tab-close').first().click()
+      await expect.poll(() => page.getByTestId('terminal-tab').count()).toBe(0)
+    })
+
+    test('starts an agent in a worktree of its own, in this tab’s terminal, after the setup commands', async () => {
+      const { page, screenshot } = sharedApp!
+      // Work in progress that the agent must not touch.
+      await fixture.write('work.txt', 'half done\n')
+
+      // The setup commands are the repository's, set in Preferences, where the dialog's link goes.
+      let dialog = await askForAgent(page, agent)
+      await dialog.getByTestId('configure-setup-commands').click()
+      const setup = page.getByTestId('agent-setup-commands')
+      await setup.fill('echo "set up in $PWD" > setup.txt\necho second >> setup.txt')
+      await page.getByRole('heading', { name: 'Agents' }).click()
+      // Saved once the field is left.
+      const saved = () =>
+        page.evaluate(async () => {
+          const result = await window.opengit.invoke<{ agents: { setupCommands: Record<string, string> } }>('app.getSettings', [])
+          return result.ok ? Object.values(result.value.agents.setupCommands).join() : ''
+        })
+      await expect.poll(saved).toContain('set up in')
+      await page.locator('[data-tab-id^="repo:"]').first().click()
+
+      // The dialog offers main as the branch, checked to create a new worktree, and the agent chosen.
+      dialog = await askForAgent(page, agent)
+      expect(await dialog.getByLabel('Branch', { exact: true }).inputValue()).toBe('main')
+      expect(await dialog.getByTestId('session-new-worktree').isChecked()).toBe(true)
+      const branch = await previewedBranch(dialog)
+      await screenshot('agent-session')
+      await dialog.getByRole('button', { name: 'Start an Agent Session' }).click()
+
+      // The worktree goes beside the repository, on its branch; no tab opens for it.
+      const worktree = await worktreeOf(fixture, branch)
+      await waitFor(() => exists(path.join(worktree, 'agent-done.txt')), (done) => done, 'the agent to finish')
+      expect(fixture.git(['rev-parse', '--abbrev-ref', branch]).trim()).toBe(branch)
+      expect(await page.locator('[data-tab-id^="repo:"]').count()).toBe(1)
+      // The agent ran there, after the setup commands, in turn.
+      expect(await fs.readFile(path.join(worktree, 'agent-ran.txt'), 'utf8')).toBe(`ran in ${worktree}\n`)
+      expect(await fs.readFile(path.join(worktree, 'setup.txt'), 'utf8')).toBe(`set up in ${worktree}\nsecond\n`)
+      // In this tab's terminal panel, named for the agent and its worktree.
+      await expect.poll(() => page.getByTestId('terminal-tab').first().innerText()).toContain(`fake-agent · ${branch}`)
+
+      // The work at hand is as it was.
+      expect(await fixture.read('work.txt')).toBe('half done\n')
+      expect(await fixture.exists('agent-ran.txt')).toBe(false)
+      expect(await fixture.exists('setup.txt')).toBe(false)
+
+      // The next blank session gets a fresh Docker-style branch.
+      dialog = await askForAgent(page, agent)
+      const nextBranch = await previewedBranch(dialog)
+      expect(nextBranch).not.toBe(branch)
+      await dialog.getByRole('button', { name: 'Cancel' }).click()
+    })
+  })
+
+  describe('branching off main and existing branch checkout', () => {
+    let fixture!: Fixture
+    let sharedApp: LaunchedApp | null = null
+    let agent!: string
+
+    beforeAll(async () => {
+      fixture = await createFixture(async (f) => {
+        await f.write('README.md', '# demo\n')
+        f.commit('First', '2026-11-01T10:00:00Z')
+        f.git(['branch', 'audit-target'])
+        f.git(['checkout', '-b', 'feature'])
+        await f.write('feature.txt', 'feature\n')
+        f.commit('Feature', '2026-11-02T10:00:00Z')
+      })
+      agent = await fakeAgent(fixture)
+      sharedApp = await launchApp({ openPath: fixture.dir })
+      await sharedApp.page.getByTestId('repo-view').waitFor()
+      await sharedApp.page.getByTestId('graph-row').first().waitFor()
+    })
+
+    afterAll(async () => {
+      await sharedApp?.close()
+      sharedApp = null
+    })
+
+    test('branches off main by default, whichever branch is checked out', async () => {
+      const { page } = sharedApp!
+      const dialog = await askForAgent(page, agent)
+      expect(await dialog.getByLabel('Branch', { exact: true }).inputValue()).toBe('main')
+      expect(await dialog.getByTestId('session-new-worktree').isChecked()).toBe(true)
+      const branch = await previewedBranch(dialog)
+      await dialog.getByRole('button', { name: 'Start an Agent Session' }).click()
+
+      const worktree = await worktreeOf(fixture, branch)
+      await waitFor(() => exists(path.join(worktree, 'agent-done.txt')), (done) => done, 'the agent to finish')
+      expect(fixture.git(['rev-parse', branch]).trim()).toBe(fixture.git(['rev-parse', 'main']).trim())
+      expect(await exists(path.join(worktree, 'feature.txt'))).toBe(false)
+    })
+
+    test('runs on a chosen existing branch without creating a worktree', async () => {
+      const { page } = sharedApp!
+      const branchAgent = fixture.path('branch-agent')
+      await fs.writeFile(
+        branchAgent,
+        ['#!/bin/sh', 'printf "%s" "$1" > received-prompt.txt', 'echo done > agent-done.txt', ''].join('\n'),
+      )
+      await fs.chmod(branchAgent, 0o755)
+      const beforeWorktrees = worktreeCount(fixture)
+
+      const dialog = await askForAgent(page, branchAgent)
+      await dialog.getByTestId('session-prompt').fill('Audit feature branch')
+      await dialog.getByLabel('Branch', { exact: true }).selectOption('audit-target')
+      await dialog.getByTestId('session-new-worktree').uncheck()
+      await expect.poll(() => dialog.getByTestId('session-branch-hint').innerText()).toContain('Switches this checkout to audit-target')
+      await dialog.getByRole('button', { name: 'Start an Agent Session' }).click()
+
+      await waitFor(() => fixture.exists('agent-done.txt'), (done) => done, 'the agent to finish in checkout')
+      expect(worktreeCount(fixture)).toBe(beforeWorktrees)
+      expect(fixture.git(['rev-parse', '--abbrev-ref', 'HEAD']).trim()).toBe('audit-target')
+      expect(await fixture.read('received-prompt.txt')).toBe('Audit feature branch')
+
+      const mainCard = cardOf(page, await fs.realpath(fixture.dir))
+      await expect.poll(() => mainCard.getByTestId('agent-session-name').innerText()).toBe('Audit feature branch')
+    })
+  })
+
+  describe('start agent session dialog UI', () => {
+    let fixture!: Fixture
+    let sharedApp: LaunchedApp | null = null
+
+    beforeAll(async () => {
+      fixture = await createFixture(async (f) => {
+        await f.write('README.md', '# demo\n')
+        f.commit('First')
+      })
+      sharedApp = await launchApp({ openPath: fixture.dir })
+      await sharedApp.page.getByTestId('repo-view').waitFor()
+      await sharedApp.page.getByTestId('graph-row').first().waitFor()
+    })
+
+    afterEach(async () => {
+      const page = sharedApp?.page
+      if (!page) return
+      const preview = page.getByTestId('image-preview-modal')
+      if (await preview.count()) await page.keyboard.press('Escape').catch(() => undefined)
+      const dialog = page.getByRole('dialog')
+      if (await dialog.count()) {
+        const cancel = dialog.getByRole('button', { name: 'Cancel' })
+        if (await cancel.count()) await cancel.click().catch(() => undefined)
+        else await page.keyboard.press('Escape').catch(() => undefined)
+      }
+    })
+
+    afterAll(async () => {
+      await sharedApp?.close()
+      sharedApp = null
+    })
+
+    test('needs a command for an agent of the user’s own', async () => {
+      const { page } = sharedApp!
+      const dialog = await askForAgent(page, '')
+      await dialog.getByRole('button', { name: 'Start an Agent Session' }).click()
+      await expect.poll(() => dialog.getByText('Enter the command that starts the agent.').first().isVisible()).toBe(true)
+      // Nothing has started.
+      expect(worktreeCount(fixture)).toBe(1)
+      await dialog.getByRole('button', { name: 'Cancel' }).click()
+    })
+
+    test('previews attached screenshots in the start agent session dialog', async () => {
+      // 2x2 valid PNG bytes.
+      const png = Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGP4z8AARAwQCgAf7gP9i18U1AAAAABJRU5ErkJggg==',
+        'base64',
+      )
+      const firstShot = fixture.path('OpenSnap Screenshot first.png')
+      const secondShot = fixture.path('OpenSnap Screenshot second.png')
+      const notesFile = fixture.path('notes.txt')
+      await fs.writeFile(firstShot, png)
+      await fs.writeFile(secondShot, png)
+      await fs.writeFile(notesFile, 'some notes\n', 'utf8')
+
+      const { page } = sharedApp!
+      await showAgents(page)
+      await page.getByTestId('start-agent-session').click()
+      const sessionDialog = page.getByRole('dialog', { name: 'Start an Agent Session' })
+      await sessionDialog.waitFor()
+      await sessionDialog.getByTestId('session-prompt').fill('Inspect these screenshots')
+      await sessionDialog.getByTestId('session-file-input').setInputFiles([firstShot, secondShot, notesFile])
+
+      await expect.poll(() => sessionDialog.getByTestId('session-attachment-chip').count()).toBe(3)
+      expect(await sessionDialog.getByTestId('session-attachment-preview').count()).toBe(2)
+
+      // Clicking the first screenshot chip opens the preview lightbox.
+      await sessionDialog.getByTestId('session-attachment-preview').first().click()
+      const preview = page.getByTestId('image-preview-modal')
+      await preview.waitFor()
+      expect(await preview.getByTestId('image-preview-name').innerText()).toBe('OpenSnap Screenshot first.png')
+      expect(await preview.getByTestId('image-preview-detail').innerText()).toBe(firstShot)
+      expect(await preview.getByTestId('image-preview-counter').innerText()).toBe('1 / 2')
+      const img = preview.getByTestId('image-preview-img')
+      await expect.poll(() => img.getAttribute('src')).toMatch(/^blob:/)
+      await expect.poll(() => img.evaluate((el: HTMLImageElement) => el.complete && el.naturalWidth > 0)).toBe(true)
+
+      // Keyboard and button navigation move between attached screenshots.
+      await page.keyboard.press('ArrowRight')
+      await expect.poll(() => preview.getByTestId('image-preview-counter').innerText()).toBe('2 / 2')
+      expect(await preview.getByTestId('image-preview-name').innerText()).toBe('OpenSnap Screenshot second.png')
+      await preview.getByTestId('image-preview-prev').click()
+      await expect.poll(() => preview.getByTestId('image-preview-counter').innerText()).toBe('1 / 2')
+      expect(await preview.getByTestId('image-preview-name').innerText()).toBe('OpenSnap Screenshot first.png')
+
+      // Escape closes only the preview modal, leaving the session dialog and its prompt/attachments intact.
+      await page.keyboard.press('Escape')
+      await preview.waitFor({ state: 'detached' })
+      expect(await sessionDialog.isVisible()).toBe(true)
+      expect(await sessionDialog.getByTestId('session-prompt').inputValue()).toBe('Inspect these screenshots')
+      expect(await sessionDialog.getByTestId('session-attachment-chip').count()).toBe(3)
+
+      // Clicking the backdrop outside the frame closes the preview without closing the session dialog.
+      await sessionDialog.getByTestId('session-attachment-preview').first().click()
+      await preview.waitFor()
+      await preview.click({ position: { x: 8, y: 8 } })
+      await preview.waitFor({ state: 'detached' })
+      expect(await sessionDialog.isVisible()).toBe(true)
+
+      // Removing attachments from inside the preview advances to the remaining screenshot and closes when none remain.
+      await sessionDialog.getByTestId('session-attachment-preview').first().click()
+      await preview.waitFor()
+      await preview.getByTestId('image-preview-remove').click()
+      await expect.poll(() => preview.getByTestId('image-preview-name').innerText()).toBe('OpenSnap Screenshot second.png')
+      expect(await preview.getByTestId('image-preview-counter').count()).toBe(0)
+      expect(await sessionDialog.getByTestId('session-attachment-chip').count()).toBe(2)
+
+      await preview.getByTestId('image-preview-remove').click()
+      await preview.waitFor({ state: 'detached' })
+      expect(await sessionDialog.isVisible()).toBe(true)
+      expect(await sessionDialog.getByTestId('session-attachment-chip').count()).toBe(1)
+      expect(await sessionDialog.getByTestId('session-attachment-preview').count()).toBe(0)
+
+      await sessionDialog.getByRole('button', { name: 'Cancel' }).click()
+    })
+
+    test('auto-grows the session prompt on typing and pasting up to available dialog space before scrolling', async () => {
+      const { page } = sharedApp!
       await showAgents(page)
       await page.getByTestId('start-agent-session').click()
       const sessionDialog = page.getByRole('dialog', { name: 'Start an Agent Session' })
@@ -357,6 +452,18 @@ describe('agent sessions', () => {
           }
         })
 
+      // Exercise the textarea's onPaste handler with plain text without touching the OS clipboard, then insert the pasted text.
+      const pasteText = async (text: string) => {
+        const prevented = await prompt.evaluate((el, value) => {
+          const dt = new DataTransfer()
+          dt.setData('text/plain', value)
+          const event = new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt })
+          return !el.dispatchEvent(event)
+        }, text)
+        expect(prevented).toBe(false)
+        await page.keyboard.insertText(text)
+      }
+
       // 1. Initial empty state: >= 80px, no internal scrollbar, no outer dialog scrollbar.
       const initial = await metrics()
       expect(initial.clientHeight).toBeGreaterThanOrEqual(80)
@@ -378,8 +485,7 @@ describe('agent sessions', () => {
 
       // 3. Pasting medium content grows the textarea further without scrolling.
       const mediumPaste = Array.from({ length: 5 }, (_, idx) => `Pasted line ${idx + 1}`).join('\n')
-      await electron.evaluate(({ clipboard }, text) => clipboard.writeText(`\n${text}`), mediumPaste)
-      await page.keyboard.press(process.platform === 'darwin' ? 'Meta+V' : 'Control+V')
+      await pasteText(`\n${mediumPaste}`)
       await expect.poll(() => prompt.inputValue()).toContain('Pasted line 5')
 
       const afterMediumPaste = await metrics()
@@ -390,8 +496,7 @@ describe('agent sessions', () => {
 
       // 4. Pasting very long content grows past the old 180px cap up to available dialog space, then scrolls internally.
       const longPaste = Array.from({ length: 45 }, (_, idx) => `Long pasted paragraph line ${idx + 1} with extra detail`).join('\n')
-      await electron.evaluate(({ clipboard }, text) => clipboard.writeText(`\n${text}`), longPaste)
-      await page.keyboard.press(process.platform === 'darwin' ? 'Meta+V' : 'Control+V')
+      await pasteText(`\n${longPaste}`)
       await expect.poll(() => prompt.inputValue()).toContain('Long pasted paragraph line 45')
 
       const afterLongPaste = await metrics()
@@ -423,9 +528,7 @@ describe('agent sessions', () => {
       expect(afterShrink.bodyScrollHeight).toBeLessThanOrEqual(afterShrink.bodyClientHeight)
 
       await sessionDialog.getByRole('button', { name: 'Cancel' }).click()
-    } finally {
-      await electron.evaluate(({ clipboard }, text) => clipboard.writeText(text), previousClipboard).catch(() => undefined)
-    }
+    })
   })
 
   test('appends new agent session worktrees to the end of the worktree list in creation order', async () => {
@@ -662,16 +765,27 @@ describe('what the Agents view says of a session', () => {
 })
 
 describe('the work an agent leaves behind', () => {
-  test('its changes are looked over where it made them, thrown away and brought back, and kept with a commit', async () => {
-    const fixture = await createFixture(async (f) => {
+  let fixture!: Fixture
+  let sharedApp: LaunchedApp | null = null
+
+  beforeAll(async () => {
+    fixture = await createFixture(async (f) => {
       await f.write('README.md', '# demo\n')
       f.commit('First', '2026-11-01T10:00:00Z')
     })
+    sharedApp = await launchApp({ openPath: fixture.dir })
+    await sharedApp.page.getByTestId('repo-view').waitFor()
+    await sharedApp.page.getByTestId('graph-row').first().waitFor()
+  })
+
+  afterAll(async () => {
+    await sharedApp?.close()
+    sharedApp = null
+  })
+
+  test('its changes are looked over where it made them, thrown away and brought back, and kept with a commit', async () => {
     const agent = await writingAgent(fixture)
-    app = await launchApp({ openPath: fixture.dir })
-    const { page } = app
-    await page.getByTestId('repo-view').waitFor()
-    await page.getByTestId('graph-row').first().waitFor()
+    const { page } = sharedApp!
 
     // The agent runs in a worktree of its own and leaves changes behind, uncommitted.
     const dialog = await askForAgent(page, agent)
@@ -710,18 +824,15 @@ describe('the work an agent leaves behind', () => {
     await page.getByTestId('commit-button').click()
     await waitFor(() => subjects(fixture, worktree, '-1'), (subject) => subject === 'Keep the greeting', 'the commit to be made')
     expect((await fs.readFile(path.join(worktree, 'README.md'), 'utf8')).includes('hello from the agent')).toBe(true)
+
+    // Return to the main checkout so the next test starts from clean main.
+    await page.getByTestId('toolbar-worktree-close').click()
+    await page.getByTestId('toolbar-worktree-close').waitFor({ state: 'detached' })
   })
 
   test('the commits it made are squashed into one from its checkout, and the work is brought into the main branch', async () => {
-    const fixture = await createFixture(async (f) => {
-      await f.write('README.md', '# demo\n')
-      f.commit('First', '2026-11-01T10:00:00Z')
-    })
     const agent = await writingAgent(fixture, { commit: true })
-    app = await launchApp({ openPath: fixture.dir })
-    const { page } = app
-    await page.getByTestId('repo-view').waitFor()
-    await page.getByTestId('graph-row').first().waitFor()
+    const { page } = sharedApp!
 
     // This time the agent commits as it goes.
     const dialog = await askForAgent(page, agent)
@@ -787,7 +898,7 @@ const tell = (event, fields) => {
 tell('SessionStart', { source: 'startup' })
 tell('UserPromptSubmit', { prompt: 'Tidy the readme' })
 tell('PermissionRequest', { tool_name: 'Bash', tool_input: { command: 'rm notes.txt', description: 'Remove the notes' } })
-while (!fs.existsSync('go')) spawnSync('sleep', ['0.1'])
+while (!fs.existsSync('go-claude')) spawnSync('sleep', ['0.1'])
 tell('Stop', { last_assistant_message: 'Tidied.' })
 `
 
@@ -812,7 +923,7 @@ const tell = (event, fields) => {
 tell('sessionStart', { session_id: 's-1', is_background_agent: false, composer_mode: 'agent' })
 tell('beforeSubmitPrompt', { prompt: 'Tidy the readme', attachments: [] })
 tell('postToolUse', { tool_name: 'Edit', tool_input: { file_path: path.join(process.cwd(), 'README.md') }, tool_output: '{}', cwd: process.cwd() })
-while (!fs.existsSync('go')) spawnSync('sleep', ['0.1'])
+while (!fs.existsSync('go-cursor')) spawnSync('sleep', ['0.1'])
 tell('stop', { status: 'completed', loop_count: 0 })
 `
 
@@ -851,34 +962,81 @@ const tell = (event, fields) => {
 tell('SessionStart', {})
 tell('PreInvocation', { invocationNum: 0, initialNumSteps: 1, lastUserInput: 'Tidy the readme' })
 tell('PreToolUse', { stepIdx: 1, toolCall: { id: 'tc-1', name: 'replace_file_content', args: { TargetFile: path.join(process.cwd(), 'README.md') } } })
-while (!fs.existsSync('go')) spawnSync('sleep', ['0.1'])
+while (!fs.existsSync('go-agy')) spawnSync('sleep', ['0.1'])
 tell('Stop', { executionNum: 1, terminationReason: 'model_stop', error: '', fullyIdle: true })
 `
 
 describe('agent plugins', () => {
-  test('installed from the Agents view, they make an agent started by hand in opengit’s terminal tell what it is doing', async () => {
-    const fixture = await createFixture(async (f) => {
+  let fixture!: Fixture
+  let sharedApp: LaunchedApp | null = null
+
+  beforeAll(async () => {
+    fixture = await createFixture(async (f) => {
       await f.write('README.md', '# demo\n')
       f.commit('First')
       await fs.mkdir(f.path('bin'), { recursive: true })
       await fs.writeFile(path.join(f.path('bin'), 'claude'), GLOBAL_CLAUDE)
       await fs.chmod(path.join(f.path('bin'), 'claude'), 0o755)
+      await fs.writeFile(path.join(f.path('bin'), 'cursor-agent'), CURSOR_AGENT)
+      await fs.chmod(path.join(f.path('bin'), 'cursor-agent'), 0o755)
+      await fs.writeFile(path.join(f.path('bin'), 'agy'), AGY_AGENT)
+      await fs.chmod(path.join(f.path('bin'), 'agy'), 0o755)
       await fs.mkdir(f.path('home'), { recursive: true })
-      // The user's own settings, which the plugin must leave as they are.
+      // The user's own settings, which each plugin must leave as they are.
       await fs.mkdir(f.path('claude-config'), { recursive: true })
       await fs.writeFile(path.join(f.path('claude-config'), 'settings.json'), JSON.stringify({ model: 'opus', hooks: { Stop: [{ hooks: [{ type: 'command', command: 'true' }] }] } }))
+      await fs.mkdir(path.join(f.path('home'), '.cursor'), { recursive: true })
+      await fs.writeFile(path.join(f.path('home'), '.cursor', 'hooks.json'), JSON.stringify({ version: 1, hooks: { stop: [{ command: 'true' }] } }))
+      await fs.mkdir(path.join(f.path('home'), '.gemini', 'config'), { recursive: true })
+      await fs.writeFile(
+        path.join(f.path('home'), '.gemini', 'config', 'hooks.json'),
+        JSON.stringify({ 'my-hook': { PostToolUse: [{ matcher: 'run_command', hooks: [{ type: 'command', command: 'printf "{}\\n"' }] }] } }),
+      )
     })
-    const settingsFile = path.join(fixture.path('claude-config'), 'settings.json')
-    app = await launchApp({
+    sharedApp = await launchApp({
       openPath: fixture.dir,
       path: fixture.path('bin'),
       home: fixture.path('home'),
       env: { CLAUDE_CONFIG_DIR: fixture.path('claude-config'), CODEX_HOME: fixture.path('codex-home') },
     })
-    const { page, screenshot } = app
-    await page.getByTestId('repo-view').waitFor()
-    await page.getByTestId('graph-row').first().waitFor()
-    await showAgents(page)
+    await sharedApp.page.getByTestId('repo-view').waitFor()
+    await sharedApp.page.getByTestId('graph-row').first().waitFor()
+    await showAgents(sharedApp.page)
+  })
+
+  afterEach(async () => {
+    const page = sharedApp?.page
+    if (!page) return
+    const popover = page.getByTestId('agent-plugins-popover')
+    if (await popover.count()) await page.keyboard.press('Escape').catch(() => undefined)
+    const repoTab = page.locator('[data-tab-id^="repo:"]').first()
+    if (await repoTab.count()) {
+      await repoTab.click().catch(() => undefined)
+      await showAgents(page).catch(() => undefined)
+    }
+    const tabs = page.getByTestId('terminal-tab-close')
+    if ((await tabs.count()) > 0) {
+      const panel = page.getByTestId('terminal-panel')
+      if (!(await panel.isVisible().catch(() => false))) {
+        await page.getByRole('toolbar', { name: 'Repository actions' }).getByRole('button', { name: 'Terminal', exact: true }).click()
+        await panel.waitFor()
+      }
+      while ((await tabs.count()) > 0) {
+        await tabs.first().click()
+        await page.waitForTimeout(50)
+      }
+      await expect.poll(() => page.getByTestId('agent-session').count()).toBe(0)
+    }
+  })
+
+  afterAll(async () => {
+    await sharedApp?.close()
+    sharedApp = null
+  })
+
+  test('installed from the Agents view, they make an agent started by hand in opengit’s terminal tell what it is doing', async () => {
+    const settingsFile = path.join(fixture.path('claude-config'), 'settings.json')
+    const { page, screenshot } = sharedApp!
 
     // The plug button lists the agents' plugins; Claude Code's is installed from there.
     await page.getByTestId('agent-plugins').click()
@@ -905,7 +1063,7 @@ describe('agent plugins', () => {
     await expect.poll(() => status.innerText().catch(() => ''), { timeout: 20_000 }).toContain('Needs your permission: Bash: Remove the notes')
     expect(await card.getByLabel('Waiting for you').count()).toBe(1)
     await expect.poll(() => page.getByTestId('terminal-tab').first().innerText()).toContain('Claude Code')
-    await fs.writeFile(path.join(fixture.dir, 'go'), '')
+    await fs.writeFile(path.join(fixture.dir, 'go-claude'), '')
     await expect.poll(() => status.innerText()).toContain('Done')
     expect(await status.getAttribute('data-tip')).toContain('Tidied.')
 
@@ -917,22 +1075,8 @@ describe('agent plugins', () => {
   })
 
   test('Cursor’s, installed from the popover, make its command line tell what it is doing', async () => {
-    const fixture = await createFixture(async (f) => {
-      await f.write('README.md', '# demo\n')
-      f.commit('First')
-      await fs.mkdir(f.path('bin'), { recursive: true })
-      await fs.writeFile(path.join(f.path('bin'), 'cursor-agent'), CURSOR_AGENT)
-      await fs.chmod(path.join(f.path('bin'), 'cursor-agent'), 0o755)
-      // Cursor keeps its hooks in the home folder; the user has one of their own there.
-      await fs.mkdir(path.join(f.path('home'), '.cursor'), { recursive: true })
-      await fs.writeFile(path.join(f.path('home'), '.cursor', 'hooks.json'), JSON.stringify({ version: 1, hooks: { stop: [{ command: 'true' }] } }))
-    })
     const hooksFile = path.join(fixture.path('home'), '.cursor', 'hooks.json')
-    app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin'), home: fixture.path('home') })
-    const { page } = app
-    await page.getByTestId('repo-view').waitFor()
-    await page.getByTestId('graph-row').first().waitFor()
-    await showAgents(page)
+    const { page } = sharedApp!
 
     await page.getByTestId('agent-plugins').click()
     const row = page.getByTestId('agent-plugins-popover').locator('[data-plugin="cursor"]')
@@ -953,29 +1097,13 @@ describe('agent plugins', () => {
     // On its task, at the last tool it used, while it waits to be told to go on.
     await expect.poll(() => status.innerText().catch(() => ''), { timeout: 20_000 }).toContain('Edit README.md')
     await expect.poll(() => page.getByTestId('terminal-tab').first().innerText()).toContain('Cursor')
-    await fs.writeFile(path.join(fixture.dir, 'go'), '')
+    await fs.writeFile(path.join(fixture.dir, 'go-cursor'), '')
     await expect.poll(() => status.innerText()).toContain('Done')
   })
 
   test('Antigravity CLI’s, installed from the popover, make agy tell what it is doing', async () => {
-    const fixture = await createFixture(async (f) => {
-      await f.write('README.md', '# demo\n')
-      f.commit('First')
-      await fs.mkdir(f.path('bin'), { recursive: true })
-      await fs.writeFile(path.join(f.path('bin'), 'agy'), AGY_AGENT)
-      await fs.chmod(path.join(f.path('bin'), 'agy'), 0o755)
-      await fs.mkdir(path.join(f.path('home'), '.gemini', 'config'), { recursive: true })
-      await fs.writeFile(
-        path.join(f.path('home'), '.gemini', 'config', 'hooks.json'),
-        JSON.stringify({ 'my-hook': { PostToolUse: [{ matcher: 'run_command', hooks: [{ type: 'command', command: 'printf "{}\\n"' }] }] } }),
-      )
-    })
     const hooksFile = path.join(fixture.path('home'), '.gemini', 'config', 'hooks.json')
-    app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin'), home: fixture.path('home') })
-    const { page } = app
-    await page.getByTestId('repo-view').waitFor()
-    await page.getByTestId('graph-row').first().waitFor()
-    await showAgents(page)
+    const { page } = sharedApp!
 
     await page.getByTestId('agent-plugins').click()
     const row = page.getByTestId('agent-plugins-popover').locator('[data-plugin="antigravity"]')
@@ -994,7 +1122,7 @@ describe('agent plugins', () => {
     const status = page.getByTestId('agent-card').first().getByTestId('agent-session')
     await expect.poll(() => status.innerText().catch(() => ''), { timeout: 20_000 }).toContain('Edit README.md')
     await expect.poll(() => page.getByTestId('terminal-tab').first().innerText()).toContain('Antigravity CLI')
-    await fs.writeFile(path.join(fixture.dir, 'go'), '')
+    await fs.writeFile(path.join(fixture.dir, 'go-agy'), '')
     await expect.poll(() => status.innerText()).toContain('Done')
   })
 })
@@ -1006,9 +1134,9 @@ describe('starting an agent whose plugin is not installed', () => {
       f.commit('First')
       // Cursor's command line and Claude Code stand-ins: they wait, as an agent waits for its task.
       await fs.mkdir(f.path('bin'), { recursive: true })
-      await fs.writeFile(path.join(f.path('bin'), 'cursor-agent'), ['#!/bin/sh', 'echo cursor ready', 'sleep 60', ''].join('\n'))
+      await fs.writeFile(path.join(f.path('bin'), 'cursor-agent'), ['#!/bin/sh', 'echo cursor ready', 'exec sleep 60', ''].join('\n'))
       await fs.chmod(path.join(f.path('bin'), 'cursor-agent'), 0o755)
-      await fs.writeFile(path.join(f.path('bin'), 'claude'), ['#!/bin/sh', 'echo claude ready', 'sleep 60', ''].join('\n'))
+      await fs.writeFile(path.join(f.path('bin'), 'claude'), ['#!/bin/sh', 'echo claude ready', 'exec sleep 60', ''].join('\n'))
       await fs.chmod(path.join(f.path('bin'), 'claude'), 0o755)
       await fs.mkdir(f.path('home'), { recursive: true })
     })
@@ -1101,7 +1229,7 @@ setInterval(() => {}, 1000)
 `
 
 describe('agent session persistence across restarts', () => {
-  test('remembers the session id, shows paused sessions on restart, lazily resumes on click, and clears on close or dismiss', async () => {
+  test('remembers the session id, shows paused sessions on restart, lazily resumes on click, and clears on close or dismiss', { timeout: 90_000 }, async () => {
     const fixture = await createFixture(async (f) => {
       await f.write('README.md', '# demo\n')
       f.commit('First')
@@ -1151,8 +1279,7 @@ describe('agent session persistence across restarts', () => {
     expect(await readInvocations()).toHaveLength(1)
 
     // Simulate a hard restart.
-    app.electron.process().kill('SIGKILL')
-    await new Promise((resolve) => app!.electron.process().once('exit', resolve))
+    await crashApp(app)
     app = null
 
     // Relaunch with the same profile data: repo tab reopens, session is shown as Paused, no terminal auto-spawned.
@@ -1284,7 +1411,14 @@ describe('agent session persistence across restarts', () => {
     await pausedRow.click()
 
     await waitFor(readInvocations, (calls) => calls.length === 1, 'agy to be resumed')
-    expect((await readInvocations())[0]).toEqual(['--conversation', 'agy-conv-1'])
+    const agyArgs = (await readInvocations())[0]
+    if (process.platform === 'win32') {
+      expect(agyArgs).toEqual(['--conversation', 'agy-conv-1'])
+    } else {
+      expect(agyArgs[0]).toBe('--settings')
+      expect(JSON.parse(agyArgs[1])).toEqual({ trustedWorkspaces: expect.arrayContaining([repoPath]) })
+      expect(agyArgs.slice(2)).toEqual(['--conversation', 'agy-conv-1'])
+    }
 
     const liveRow = card.getByTestId('agent-session')
     await liveRow.waitFor()
@@ -1292,98 +1426,37 @@ describe('agent session persistence across restarts', () => {
     await expect.poll(() => liveRow.getByTestId('agent-session-state').innerText()).toBe('Ready')
   })
 
-  test('starts a session with a prompt and attached file in a new worktree and shows the session name', async () => {
-    const fixture = await createFixture(async (f) => {
-      await f.write('README.md', '# demo\n')
-      f.commit('First', '2026-11-01T10:00:00Z')
-    })
-    const note = fixture.path('bug-notes.txt')
-    await fs.writeFile(note, 'Login redirect fails\n', 'utf8')
-    const agent = fixture.path('prompt-agent')
-    await fs.writeFile(
-      agent,
-      ['#!/bin/sh', 'printf "%s" "$1" > received-prompt.txt', 'echo done > agent-done.txt', ''].join('\n'),
-    )
-    await fs.chmod(agent, 0o755)
+  describe('AI-generated and custom branch naming', () => {
+    let fixture!: Fixture
+    let sharedApp: LaunchedApp | null = null
+    let agent!: string
+    let endpoint!: Awaited<ReturnType<typeof standInAi>>
+    let nextAiResponse = ''
 
-    app = await launchApp({ openPath: fixture.dir })
-    const { page } = app
-    await page.getByTestId('repo-view').waitFor()
-    await page.getByTestId('graph-row').first().waitFor()
-
-    const dialog = await askForAgent(page, agent)
-    await dialog.getByTestId('session-prompt').fill('Fix login redirect bug')
-    await dialog.getByTestId('session-file-input').setInputFiles([note])
-    await dialog.getByTestId('session-attachment-chip').waitFor()
-    await dialog.getByRole('button', { name: 'Start an Agent Session' }).click()
-
-    const worktree = await worktreeOf(fixture, 'fix-login-redirect-bug')
-    await waitFor(() => exists(path.join(worktree, 'agent-done.txt')), (done) => done, 'the agent to finish')
-    expect(fixture.git(['rev-parse', '--abbrev-ref', 'fix-login-redirect-bug']).trim()).toBe('fix-login-redirect-bug')
-
-    const received = await fs.readFile(path.join(worktree, 'received-prompt.txt'), 'utf8')
-    expect(received).toContain('Fix login redirect bug')
-    expect(received).toContain(note)
-
-    const card = cardOf(page, worktree)
-    await card.waitFor()
-    await expect.poll(() => card.getByTestId('agent-session-name').innerText()).toBe('Fix login redirect bug')
-    const namedRow = card.getByTestId('agent-session')
-    const namedAgentBox = await namedRow.locator('.og-wtcard__agent').boundingBox()
-    const namedStateBox = await namedRow.getByTestId('agent-session-state').boundingBox()
-    expect(namedAgentBox).not.toBeNull()
-    expect(namedStateBox).not.toBeNull()
-    expect(namedStateBox!.y).toBeGreaterThanOrEqual(namedAgentBox!.y + namedAgentBox!.height - 1)
-    await expect.poll(() => page.getByTestId('terminal-tab').first().innerText()).toContain('prompt-agent · Fix login redirect bug')
-  })
-
-  test('runs on a chosen existing branch without creating a worktree', async () => {
-    const fixture = await createFixture(async (f) => {
-      await f.write('README.md', '# demo\n')
-      f.commit('First', '2026-11-01T10:00:00Z')
-      f.git(['branch', 'feature'])
-    })
-    const agent = fixture.path('branch-agent')
-    await fs.writeFile(
-      agent,
-      ['#!/bin/sh', 'printf "%s" "$1" > received-prompt.txt', 'echo done > agent-done.txt', ''].join('\n'),
-    )
-    await fs.chmod(agent, 0o755)
-
-    app = await launchApp({ openPath: fixture.dir })
-    const { page } = app
-    await page.getByTestId('repo-view').waitFor()
-    await page.getByTestId('graph-row').first().waitFor()
-
-    const dialog = await askForAgent(page, agent)
-    await dialog.getByTestId('session-prompt').fill('Audit feature branch')
-    await dialog.getByLabel('Branch', { exact: true }).selectOption('feature')
-    await dialog.getByTestId('session-new-worktree').uncheck()
-    await expect.poll(() => dialog.getByTestId('session-branch-hint').innerText()).toContain('Switches this checkout to feature')
-    await dialog.getByRole('button', { name: 'Start an Agent Session' }).click()
-
-    await waitFor(() => fixture.exists('agent-done.txt'), (done) => done, 'the agent to finish in checkout')
-    expect(worktreeCount(fixture)).toBe(1)
-    expect(fixture.git(['rev-parse', '--abbrev-ref', 'HEAD']).trim()).toBe('feature')
-    expect(await fixture.read('received-prompt.txt')).toBe('Audit feature branch')
-
-    const mainCard = page.getByTestId('agent-card').first()
-    await expect.poll(() => mainCard.getByTestId('agent-session-name').innerText()).toBe('Audit feature branch')
-  })
-
-  test('uses AI to generate the branch name and session name when creating a new worktree', async () => {
-    const fixture = await createFixture(async (f) => {
-      await f.write('README.md', '# demo\n')
-      f.commit('First', '2026-11-01T10:00:00Z')
-    })
-    const agent = await fakeAgent(fixture)
-    const endpoint = await standInAi(() => '{"sessionName":"Refine sidebar layout","branchName":"feat/refine-sidebar"}', 'openai')
-    try {
-      app = await launchApp({ openPath: fixture.dir })
-      const { page } = app
+    beforeAll(async () => {
+      fixture = await createFixture(async (f) => {
+        await f.write('README.md', '# demo\n')
+        f.commit('First', '2026-11-01T10:00:00Z')
+      })
+      agent = await fakeAgent(fixture)
+      endpoint = await standInAi(() => nextAiResponse, 'openai')
+      sharedApp = await launchApp({ openPath: fixture.dir })
+      const { page } = sharedApp
       await page.getByTestId('repo-view').waitFor()
       await page.getByTestId('graph-row').first().waitFor()
       await configureAi(page, endpoint.url, 'stand-in', 'openai', AI_KEY)
+    })
+
+    afterAll(async () => {
+      await sharedApp?.close()
+      sharedApp = null
+      await endpoint?.close()
+    })
+
+    test('uses AI to generate the branch name and session name when creating a new worktree', async () => {
+      nextAiResponse = '{"sessionName":"Refine sidebar layout","branchName":"feat/refine-sidebar"}'
+      endpoint.asked.length = 0
+      const { page } = sharedApp!
 
       const dialog = await askForAgent(page, agent)
       await dialog.getByTestId('session-prompt').fill('Please clean up the sidebar card spacing and typography')
@@ -1397,24 +1470,13 @@ describe('agent session persistence across restarts', () => {
       await card.waitFor()
       await expect.poll(() => card.getByTestId('agent-session-name').innerText()).toBe('Refine sidebar layout')
       expect(endpoint.asked[0]?.prompt).toContain('clean up the sidebar card spacing')
-    } finally {
-      await endpoint.close()
-    }
-  })
-
-  test('uses an optional custom branch name instead of AI branch generation when provided', async () => {
-    const fixture = await createFixture(async (f) => {
-      await f.write('README.md', '# demo\n')
-      f.commit('First', '2026-11-01T10:00:00Z')
     })
-    const agent = await fakeAgent(fixture)
-    const endpoint = await standInAi(() => '{"sessionName":"Explore login flow","branchName":"ai-should-not-be-used"}', 'openai')
-    try {
-      app = await launchApp({ openPath: fixture.dir })
-      const { page } = app
-      await page.getByTestId('repo-view').waitFor()
-      await page.getByTestId('graph-row').first().waitFor()
-      await configureAi(page, endpoint.url, 'stand-in', 'openai', AI_KEY)
+
+    test('uses an optional custom branch name instead of AI branch generation when provided', async () => {
+      nextAiResponse = '{"sessionName":"Explore login flow","branchName":"ai-should-not-be-used"}'
+      endpoint.asked.length = 0
+      const { page } = sharedApp!
+      const beforeWorktrees = worktreeCount(fixture)
 
       const dialog = await askForAgent(page, agent)
       const branchInput = dialog.getByTestId('session-new-branch')
@@ -1430,7 +1492,7 @@ describe('agent session persistence across restarts', () => {
       await branchInput.fill('main')
       await dialog.getByRole('button', { name: 'Start an Agent Session' }).click()
       await expect.poll(() => dialog.getByText('"main" already exists.').first().isVisible()).toBe(true)
-      expect(worktreeCount(fixture)).toBe(1)
+      expect(worktreeCount(fixture)).toBe(beforeWorktrees)
 
       // Providing a probing prompt and an explicit branch uses the explicit branch while still letting AI name the session.
       await dialog.getByTestId('session-prompt').fill('How does the login flow work right now?')
@@ -1449,9 +1511,7 @@ describe('agent session persistence across restarts', () => {
       await card.waitFor()
       await expect.poll(() => card.getByTestId('agent-session-name').innerText()).toBe('Explore login flow')
       expect(endpoint.asked[0]?.prompt).toContain('Generate sessionName only')
-    } finally {
-      await endpoint.close()
-    }
+    })
   })
 
   test('keeps agent sessions scoped to their own worktree when a linked worktree is open at the same commit as main', async () => {
@@ -1602,132 +1662,42 @@ describe('agent session persistence across restarts', () => {
 })
 
 describe('per-agent configuration', () => {
-  test('toggles allow all tool calls per agent in Preferences and passes the flag only to configured agents', async () => {
-    const fixture = await createFixture(async (f) => {
+  let fixture!: Fixture
+  let sharedApp: LaunchedApp | null = null
+
+  beforeAll(async () => {
+    fixture = await createFixture(async (f) => {
       await f.write('README.md', '# demo\n')
       f.commit('First')
       await fs.mkdir(f.path('bin'), { recursive: true })
-      const loggerScript = (logFile: string) =>
+      const loggerScript = (logFile: string, includeOpencodeEnv = false) =>
         [
           '#!/usr/bin/env node',
           'const fs = require("node:fs")',
-          `fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(process.argv.slice(2)) + "\\n")`,
-          'setInterval(() => {}, 1000)',
+          includeOpencodeEnv
+            ? `fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ argv: process.argv.slice(2), opencodeConfig: process.env.OPENCODE_CONFIG_CONTENT ?? null }) + "\\n")`
+            : `fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(process.argv.slice(2)) + "\\n")`,
           '',
         ].join('\n')
       await fs.writeFile(path.join(f.path('bin'), 'agy'), loggerScript(f.path('agy-args.jsonl')))
       await fs.chmod(path.join(f.path('bin'), 'agy'), 0o755)
-      await fs.writeFile(path.join(f.path('bin'), 'claude'), loggerScript(f.path('claude-args.jsonl')))
+      await fs.writeFile(path.join(f.path('bin'), 'claude'), loggerScript(f.path('claude-calls.jsonl'), true))
       await fs.chmod(path.join(f.path('bin'), 'claude'), 0o755)
-      await fs.mkdir(f.path('home'), { recursive: true })
-    })
-    const readArgs = (file: string) =>
-      fs
-        .readFile(fixture.path(file), 'utf8')
-        .then((text) => text.trim().split('\n').filter(Boolean).map((line) => JSON.parse(line) as string[]))
-        .catch(() => [] as string[][])
-
-    app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin'), home: fixture.path('home') })
-    const { page } = app
-    await page.getByTestId('repo-view').waitFor()
-    await page.getByTestId('graph-row').first().waitFor()
-
-    const openAgentPrefs = async () => {
-      if (await page.getByRole('tab', { name: 'Preferences' }).count()) await page.getByRole('tab', { name: 'Preferences' }).click()
-      else await page.getByRole('tablist', { name: 'Open repositories' }).getByRole('button', { name: 'Preferences', exact: true }).click()
-      await page.getByRole('navigation', { name: 'Preferences sections' }).getByRole('button', { name: 'Agents', exact: true }).click()
-      await page.getByTestId('preferences-agents').waitFor()
-    }
-
-    await openAgentPrefs()
-    const prefs = page.getByTestId('preferences-agents')
-    const agyRow = prefs.locator('[data-testid="agent-config"][data-agent="antigravity"]')
-    await agyRow.waitFor()
-    expect(await agyRow.innerText()).toContain('Turbo mode')
-    expect(await agyRow.innerText()).toContain('--dangerously-skip-permissions')
-    const piRow = prefs.locator('[data-testid="agent-config"][data-agent="pi"]')
-    expect(await piRow.innerText()).toContain('Always allowed')
-
-    await prefs.getByTestId('agent-allow-all-antigravity').click()
-    await expect
-      .poll(() =>
-        page.evaluate(async () => {
-          const result = await window.opengit.invoke<{ agents: { configs: Record<string, { allowAllTools: boolean }> } }>('app.getSettings', [])
-          return result.ok ? result.value.agents.configs : {}
-        }),
-      )
-      .toEqual({ antigravity: { allowAllTools: true } })
-
-    await page.locator('[data-tab-id^="repo:"]').first().click()
-    await showAgents(page)
-
-    const startAgentFromCard = async (menuLabel: string) => {
-      await page.getByTestId('agent-card').first().getByRole('button', { name: 'Worktree actions' }).click()
-      await page.getByRole('menuitem', { name: 'Start Agent Session' }).hover()
-      await page.getByRole('menuitem', { name: menuLabel }).click()
-    }
-
-    await startAgentFromCard('Antigravity CLI')
-    await waitFor(() => readArgs('agy-args.jsonl'), (calls) => calls.length === 1, 'agy to start')
-    const agyHooks = JSON.parse(await fs.readFile(path.join(fixture.path('home'), '.gemini', 'config', 'hooks.json'), 'utf8')) as Record<string, unknown>
-    expect(agyHooks.opengit).toBeDefined()
-    const canonicalDir = await fs.realpath(fixture.dir)
-    const agyArgs = (await readArgs('agy-args.jsonl'))[0]
-    expect(agyArgs[0]).toBe('--settings')
-    expect(JSON.parse(agyArgs[1])).toEqual({ trustedWorkspaces: expect.arrayContaining([canonicalDir]) })
-    expect(agyArgs.slice(2)).toEqual(['--dangerously-skip-permissions'])
-
-    // Claude Code still has allow-all-tools disabled: started without --dangerously-skip-permissions.
-    await startAgentFromCard('Claude Code')
-    await waitFor(() => readArgs('claude-args.jsonl'), (calls) => calls.length === 1, 'claude to start without skip-permissions')
-    const firstClaude = (await readArgs('claude-args.jsonl'))[0]
-    expect(firstClaude).toContain('--settings')
-    expect(firstClaude).not.toContain('--dangerously-skip-permissions')
-    const claudeConfig = JSON.parse(await fs.readFile(path.join(fixture.path('home'), '.claude.json'), 'utf8')) as {
-      projects?: Record<string, { hasTrustDialogAccepted?: boolean }>
-    }
-    expect(claudeConfig.projects?.[canonicalDir]?.hasTrustDialogAccepted).toBe(true)
-
-    // Enable allow-all-tools for Claude Code and verify the next session receives --dangerously-skip-permissions.
-    await openAgentPrefs()
-    await prefs.getByTestId('agent-allow-all-claude').click()
-    await expect
-      .poll(() =>
-        page.evaluate(async () => {
-          const result = await window.opengit.invoke<{ agents: { configs: Record<string, { allowAllTools: boolean }> } }>('app.getSettings', [])
-          return result.ok ? result.value.agents.configs : {}
-        }),
-      )
-      .toEqual({ antigravity: { allowAllTools: true }, claude: { allowAllTools: true } })
-
-    await page.locator('[data-tab-id^="repo:"]').first().click()
-    await showAgents(page)
-    await startAgentFromCard('Claude Code')
-    await waitFor(() => readArgs('claude-args.jsonl'), (calls) => calls.length === 2, 'claude to start with skip-permissions')
-    const secondClaude = (await readArgs('claude-args.jsonl'))[1]
-    expect(secondClaude).toContain('--settings')
-    expect(secondClaude).toContain('--dangerously-skip-permissions')
-  })
-
-  test('configures per-agent default models in Preferences and passes them when starting sessions', async () => {
-    const fixture = await createFixture(async (f) => {
-      await f.write('README.md', '# demo\n')
-      f.commit('First')
-      await fs.mkdir(f.path('bin'), { recursive: true })
-      const loggerScript = (logFile: string) =>
-        [
-          '#!/usr/bin/env node',
-          'const fs = require("node:fs")',
-          `fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ argv: process.argv.slice(2), opencodeConfig: process.env.OPENCODE_CONFIG_CONTENT ?? null }) + "\\n")`,
-          'setInterval(() => {}, 1000)',
-          '',
-        ].join('\n')
-      await fs.writeFile(path.join(f.path('bin'), 'claude'), loggerScript(f.path('claude-calls.jsonl')))
-      await fs.chmod(path.join(f.path('bin'), 'claude'), 0o755)
-      await fs.writeFile(path.join(f.path('bin'), 'opencode'), loggerScript(f.path('opencode-calls.jsonl')))
+      await fs.writeFile(path.join(f.path('bin'), 'opencode'), loggerScript(f.path('opencode-calls.jsonl'), true))
       await fs.chmod(path.join(f.path('bin'), 'opencode'), 0o755)
       await fs.mkdir(f.path('home'), { recursive: true })
     })
+    sharedApp = await launchApp({ openPath: fixture.dir, path: fixture.path('bin'), home: fixture.path('home') })
+    await sharedApp.page.getByTestId('repo-view').waitFor()
+    await sharedApp.page.getByTestId('graph-row').first().waitFor()
+  })
+
+  afterAll(async () => {
+    await sharedApp?.close()
+    sharedApp = null
+  })
+
+  test('configures per-agent default models in Preferences and passes them when starting sessions', async () => {
     type LoggedCall = { argv: string[]; opencodeConfig: string | null }
     const readCalls = (file: string) =>
       fs
@@ -1735,11 +1705,7 @@ describe('per-agent configuration', () => {
         .then((text) => text.trim().split('\n').filter(Boolean).map((line) => JSON.parse(line) as LoggedCall))
         .catch(() => [] as LoggedCall[])
 
-    app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin'), home: fixture.path('home') })
-    const { page } = app
-    await page.getByTestId('repo-view').waitFor()
-    await page.getByTestId('graph-row').first().waitFor()
-
+    const { page } = sharedApp!
     const openAgentPrefs = async () => {
       if (await page.getByRole('tab', { name: 'Preferences' }).count()) await page.getByRole('tab', { name: 'Preferences' }).click()
       else await page.getByRole('tablist', { name: 'Open repositories' }).getByRole('button', { name: 'Preferences', exact: true }).click()
@@ -1824,6 +1790,99 @@ describe('per-agent configuration', () => {
       .toEqual({
         opencode: { allowAllTools: false, defaultModel: 'anthropic/claude-sonnet-4-5' },
       })
+
+    // Reset configs and claude call log cleanly before the next test.
+    await opencodeModelInput.fill('')
+    await opencodeModelInput.press('Enter')
+    await expect.poll(readConfigs).toEqual({})
+    await fs.rm(fixture.path('claude-calls.jsonl'), { force: true })
+    await page.locator('[data-tab-id^="repo:"]').first().click()
+  })
+
+  test('toggles allow all tool calls per agent in Preferences and passes the flag only to configured agents', async () => {
+    const readArgs = (file: string) =>
+      fs
+        .readFile(fixture.path(file), 'utf8')
+        .then((text) => text.trim().split('\n').filter(Boolean).map((line) => (JSON.parse(line) as string[] | { argv: string[] })))
+        .then((items) => items.map((item) => (Array.isArray(item) ? item : item.argv)))
+        .catch(() => [] as string[][])
+
+    const { page } = sharedApp!
+    const openAgentPrefs = async () => {
+      if (await page.getByRole('tab', { name: 'Preferences' }).count()) await page.getByRole('tab', { name: 'Preferences' }).click()
+      else await page.getByRole('tablist', { name: 'Open repositories' }).getByRole('button', { name: 'Preferences', exact: true }).click()
+      await page.getByRole('navigation', { name: 'Preferences sections' }).getByRole('button', { name: 'Agents', exact: true }).click()
+      await page.getByTestId('preferences-agents').waitFor()
+    }
+
+    await openAgentPrefs()
+    const prefs = page.getByTestId('preferences-agents')
+    const agyRow = prefs.locator('[data-testid="agent-config"][data-agent="antigravity"]')
+    await agyRow.waitFor()
+    expect(await agyRow.innerText()).toContain('Turbo mode')
+    expect(await agyRow.innerText()).toContain('--dangerously-skip-permissions')
+    const piRow = prefs.locator('[data-testid="agent-config"][data-agent="pi"]')
+    expect(await piRow.innerText()).toContain('Always allowed')
+
+    await prefs.getByTestId('agent-allow-all-antigravity').click()
+    await expect
+      .poll(() =>
+        page.evaluate(async () => {
+          const result = await window.opengit.invoke<{ agents: { configs: Record<string, { allowAllTools: boolean }> } }>('app.getSettings', [])
+          return result.ok ? result.value.agents.configs : {}
+        }),
+      )
+      .toEqual({ antigravity: { allowAllTools: true } })
+
+    await page.locator('[data-tab-id^="repo:"]').first().click()
+    await showAgents(page)
+
+    const startAgentFromCard = async (menuLabel: string) => {
+      await page.getByTestId('agent-card').first().getByRole('button', { name: 'Worktree actions' }).click()
+      await page.getByRole('menuitem', { name: 'Start Agent Session' }).hover()
+      await page.getByRole('menuitem', { name: menuLabel }).click()
+    }
+
+    await startAgentFromCard('Antigravity CLI')
+    await waitFor(() => readArgs('agy-args.jsonl'), (calls) => calls.length === 1, 'agy to start')
+    const agyHooks = JSON.parse(await fs.readFile(path.join(fixture.path('home'), '.gemini', 'config', 'hooks.json'), 'utf8')) as Record<string, unknown>
+    expect(agyHooks.opengit).toBeDefined()
+    const canonicalDir = await fs.realpath(fixture.dir)
+    const agyArgs = (await readArgs('agy-args.jsonl'))[0]
+    expect(agyArgs[0]).toBe('--settings')
+    expect(JSON.parse(agyArgs[1])).toEqual({ trustedWorkspaces: expect.arrayContaining([canonicalDir]) })
+    expect(agyArgs.slice(2)).toEqual(['--dangerously-skip-permissions'])
+
+    // Claude Code still has allow-all-tools disabled: started without --dangerously-skip-permissions.
+    await startAgentFromCard('Claude Code')
+    await waitFor(() => readArgs('claude-calls.jsonl'), (calls) => calls.length === 1, 'claude to start without skip-permissions')
+    const firstClaude = (await readArgs('claude-calls.jsonl'))[0]
+    expect(firstClaude).toContain('--settings')
+    expect(firstClaude).not.toContain('--dangerously-skip-permissions')
+    const claudeConfig = JSON.parse(await fs.readFile(path.join(fixture.path('home'), '.claude.json'), 'utf8')) as {
+      projects?: Record<string, { hasTrustDialogAccepted?: boolean }>
+    }
+    expect(claudeConfig.projects?.[canonicalDir]?.hasTrustDialogAccepted).toBe(true)
+
+    // Enable allow-all-tools for Claude Code and verify the next session receives --dangerously-skip-permissions.
+    await openAgentPrefs()
+    await prefs.getByTestId('agent-allow-all-claude').click()
+    await expect
+      .poll(() =>
+        page.evaluate(async () => {
+          const result = await window.opengit.invoke<{ agents: { configs: Record<string, { allowAllTools: boolean }> } }>('app.getSettings', [])
+          return result.ok ? result.value.agents.configs : {}
+        }),
+      )
+      .toEqual({ antigravity: { allowAllTools: true }, claude: { allowAllTools: true } })
+
+    await page.locator('[data-tab-id^="repo:"]').first().click()
+    await showAgents(page)
+    await startAgentFromCard('Claude Code')
+    await waitFor(() => readArgs('claude-calls.jsonl'), (calls) => calls.length === 2, 'claude to start with skip-permissions')
+    const secondClaude = (await readArgs('claude-calls.jsonl'))[1]
+    expect(secondClaude).toContain('--settings')
+    expect(secondClaude).toContain('--dangerously-skip-permissions')
   })
 })
 
@@ -1986,8 +2045,7 @@ setInterval(() => {}, 1000)
     expect(await row.getByTestId('agent-session-name').count()).toBe(0)
 
     // Hard restart so the session becomes a paused saved session.
-    app.electron.process().kill('SIGKILL')
-    await new Promise((resolve) => app!.electron.process().once('exit', resolve))
+    await crashApp(app)
     app = null
 
     app = await launchApp({ userDataDir: data, path: fixture.path('bin'), home: fixture.path('home') })
@@ -2522,226 +2580,220 @@ describe('severity-aware badges and needs attention filter', () => {
       .toEqual([realOther, realMain, wtRunning])
   })
 
-  test('moves a clean merged worktree from Running to Settled once its open agent session is Done', async () => {
-    const fixture = await createFixture(async (f) => {
-      await f.write('README.md', '# demo\n')
-      f.commit('First', '2026-11-01T10:00:00Z')
-      await fs.mkdir(f.path('home'), { recursive: true })
-      await fs.mkdir(f.path('bin'), { recursive: true })
-    })
+  describe('clean worktree Done/Settled smart grouping', () => {
+    let fixture!: Fixture
+    let sharedApp: LaunchedApp | null = null
+    let realMain!: string
+    let realUnchanged!: string
+    let realAttention!: string
+    let realDone!: string
+    let wtUnchanged!: string
 
-    const workingFile = fixture.path('go-working')
-    const doneFile = fixture.path('go-done')
-    const workingAgainFile = fixture.path('go-working-again')
-    const standInClaude = `#!/usr/bin/env node
+    beforeAll(async () => {
+      fixture = await createFixture(async (f) => {
+        await f.write('README.md', '# demo\n')
+        f.commit('First', '2026-11-01T10:00:00Z')
+        await fs.mkdir(f.path('home'), { recursive: true })
+        await fs.mkdir(f.path('bin'), { recursive: true })
+      })
+
+      const triggerRoot = fixture.root
+      const standInClaude = `#!/usr/bin/env node
 const fs = require('node:fs')
+const path = require('node:path')
 const { spawnSync } = require('node:child_process')
 const args = process.argv.slice(2)
 const settingsIndex = args.indexOf('--settings')
 const settings = settingsIndex >= 0 ? JSON.parse(fs.readFileSync(args[settingsIndex + 1], 'utf8')) : { hooks: {} }
+const tag = path.basename(process.cwd())
+const sessionId = 'claude-' + tag
 const tell = (event, fields) => {
   for (const entry of settings.hooks?.[event] ?? []) for (const hook of entry.hooks ?? []) {
     spawnSync(hook.command, hook.args ?? [], {
-      input: JSON.stringify({ hook_event_name: event, session_id: 'claude-done-settled-1', cwd: process.cwd(), ...fields }),
+      input: JSON.stringify({ hook_event_name: event, session_id: sessionId, cwd: process.cwd(), ...fields }),
       encoding: 'utf8',
     })
   }
 }
 tell('SessionStart', { source: 'startup' })
+const workingFile = path.join(${JSON.stringify(triggerRoot)}, 'go-' + tag + '-working')
+const doneFile = path.join(${JSON.stringify(triggerRoot)}, 'go-' + tag + '-done')
+const workingAgainFile = path.join(${JSON.stringify(triggerRoot)}, 'go-' + tag + '-working-again')
+const endFile = path.join(${JSON.stringify(triggerRoot)}, 'go-' + tag + '-end')
 let step = 0
 setInterval(() => {
-  if (step === 0 && fs.existsSync(${JSON.stringify(workingFile)})) {
+  if (step === 0 && fs.existsSync(workingFile)) {
     step = 1
-    tell('UserPromptSubmit', { prompt: 'Check settled grouping' })
-  } else if (step === 1 && fs.existsSync(${JSON.stringify(doneFile)})) {
+    tell('UserPromptSubmit', { prompt: tag === 'wt-unchanged' ? 'Investigate failed release action' : 'Check settled grouping' })
+  } else if (step === 1 && fs.existsSync(doneFile)) {
     step = 2
-    tell('Stop', { last_assistant_message: 'All done.' })
-  } else if (step === 2 && fs.existsSync(${JSON.stringify(workingAgainFile)})) {
+    tell('Stop', { last_assistant_message: tag === 'wt-unchanged' ? 'Proposed a solution. Shall I apply it?' : 'All done.' })
+  } else if (step === 2 && fs.existsSync(workingAgainFile)) {
     step = 3
     tell('UserPromptSubmit', { prompt: 'Follow-up task' })
-  }
-}, 50)
-`
-    await fs.writeFile(path.join(fixture.path('bin'), 'claude'), standInClaude)
-    await fs.chmod(path.join(fixture.path('bin'), 'claude'), 0o755)
-
-    const wtAttention = fixture.path('repo.worktrees/wt-attention')
-    const wtDone = fixture.path('repo.worktrees/wt-done')
-    fixture.git(['worktree', 'add', '-b', 'feat-attention', wtAttention])
-    fixture.git(['worktree', 'add', '-b', 'feat-done', wtDone])
-    await fs.writeFile(path.join(wtDone, 'done.txt'), 'done work\n')
-    fixture.gitIn(wtDone, ['add', 'done.txt'])
-    fixture.gitIn(wtDone, ['commit', '-m', 'Feature done work'])
-    fixture.git(['merge', '--no-ff', 'feat-done', '-m', 'Merge feat-done'])
-    await fs.writeFile(path.join(wtAttention, 'wip.txt'), 'wip\n')
-
-    const realMain = await fs.realpath(fixture.dir)
-    const realAttention = await fs.realpath(wtAttention)
-    const realDone = await fs.realpath(wtDone)
-
-    app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin'), home: fixture.path('home') })
-    const { page } = app
-    await page.getByTestId('repo-view').waitFor()
-    await page.getByTestId('graph-row').first().waitFor()
-    await showAgents(page)
-
-    const doneCard = cardOf(page, realDone)
-    await doneCard.waitFor()
-    await doneCard.getByRole('button', { name: 'Worktree actions' }).click()
-    await page.getByRole('menuitem', { name: 'Start Agent Session' }).hover()
-    await page.getByRole('menuitem', { name: 'Claude Code' }).click()
-
-    const sessionRow = doneCard.getByTestId('agent-session')
-    const activity = (): Promise<string | null> => sessionRow.getAttribute('data-activity')
-    const sessionText = (): Promise<string> => sessionRow.getByTestId('agent-session-state').innerText()
-
-    // 1. Freshly started (`ready`) stays in Running.
-    await expect.poll(activity, { timeout: 20_000 }).toBe('ready')
-    await expect.poll(() => page.getByTestId('agents-attention-group').innerText()).toBe('Needs attention (1)')
-    await expect.poll(() => page.getByTestId('agents-running-group').innerText()).toBe('Running (1)')
-    await expect.poll(() => page.getByTestId('agents-settled-group').innerText()).toBe('Settled (1)')
-    expect(await doneCard.getAttribute('data-settled')).toBeNull()
-    expect(await doneCard.getByTestId('worktree-settled-merged').count()).toBe(0)
-
-    // 2. Actively working stays in Running.
-    await fs.writeFile(workingFile, '')
-    await expect.poll(activity, { timeout: 15_000 }).toBe('working')
-    await expect.poll(() => page.getByTestId('agents-running-group').innerText()).toBe('Running (1)')
-    expect(await doneCard.getAttribute('data-settled')).toBeNull()
-
-    // 3. Finishing its turn (`Done`) while keeping its shell open moves the clean merged worktree to Settled.
-    await fs.writeFile(doneFile, '')
-    await expect.poll(sessionText, { timeout: 15_000 }).toBe('Done')
-    expect(await activity()).toBe('done')
-    await expect.poll(() => page.getByTestId('agents-running-group').count()).toBe(0)
-    await expect.poll(() => page.getByTestId('agents-settled-group').innerText()).toBe('Settled (2)')
-    expect(await doneCard.getAttribute('data-settled')).toBe('true')
-    expect(await doneCard.getByTestId('worktree-settled-merged').innerText()).toBe('Merged into main')
-    await expect
-      .poll(async () => page.getByTestId('agent-card').evaluateAll((els) => els.map((el) => el.getAttribute('data-checkout'))))
-      .toEqual([realAttention, realMain, realDone])
-
-    // Removing a settled worktree with a Done session does not warn that an agent is currently running.
-    await doneCard.getByRole('button', { name: 'Worktree actions' }).click()
-    await page.getByRole('menuitem', { name: 'Remove this worktree' }).click()
-    const removeDialog = page.getByRole('dialog')
-    await removeDialog.waitFor()
-    expect(await removeDialog.innerText()).not.toContain('currently running')
-    await removeDialog.getByRole('button', { name: 'Cancel' }).click()
-
-    // 4. Starting another prompt moves the worktree back to Running.
-    await fs.writeFile(workingAgainFile, '')
-    await expect.poll(activity, { timeout: 15_000 }).toBe('working')
-    await expect.poll(() => page.getByTestId('agents-running-group').innerText()).toBe('Running (1)')
-    await expect.poll(() => page.getByTestId('agents-settled-group').innerText()).toBe('Settled (1)')
-    expect(await doneCard.getAttribute('data-settled')).toBeNull()
-  })
-
-  test('keeps an unchanged worktree with a Done agent session in Needs attention until closed, then labels it No changes', async () => {
-    const fixture = await createFixture(async (f) => {
-      await f.write('README.md', '# demo\n')
-      f.commit('First', '2026-11-01T10:00:00Z')
-      await fs.mkdir(f.path('home'), { recursive: true })
-      await fs.mkdir(f.path('bin'), { recursive: true })
-    })
-
-    const workingFile = fixture.path('go-working')
-    const doneFile = fixture.path('go-done')
-    const endFile = fixture.path('go-end')
-    const standInClaude = `#!/usr/bin/env node
-const fs = require('node:fs')
-const { spawnSync } = require('node:child_process')
-const args = process.argv.slice(2)
-const settingsIndex = args.indexOf('--settings')
-const settings = settingsIndex >= 0 ? JSON.parse(fs.readFileSync(args[settingsIndex + 1], 'utf8')) : { hooks: {} }
-const tell = (event, fields) => {
-  for (const entry of settings.hooks?.[event] ?? []) for (const hook of entry.hooks ?? []) {
-    spawnSync(hook.command, hook.args ?? [], {
-      input: JSON.stringify({ hook_event_name: event, session_id: 'claude-unchanged-1', cwd: process.cwd(), ...fields }),
-      encoding: 'utf8',
-    })
-  }
-}
-tell('SessionStart', { source: 'startup' })
-let step = 0
-setInterval(() => {
-  if (step === 0 && fs.existsSync(${JSON.stringify(workingFile)})) {
-    step = 1
-    tell('UserPromptSubmit', { prompt: 'Investigate failed release action' })
-  } else if (step === 1 && fs.existsSync(${JSON.stringify(doneFile)})) {
-    step = 2
-    tell('Stop', { last_assistant_message: 'Proposed a solution. Shall I apply it?' })
-  } else if (step === 2 && fs.existsSync(${JSON.stringify(endFile)})) {
-    step = 3
+  } else if (fs.existsSync(endFile)) {
     tell('SessionEnd', { reason: 'logout' })
     process.exit(0)
   }
 }, 50)
 `
-    await fs.writeFile(path.join(fixture.path('bin'), 'claude'), standInClaude)
-    await fs.chmod(path.join(fixture.path('bin'), 'claude'), 0o755)
+      await fs.writeFile(path.join(fixture.path('bin'), 'claude'), standInClaude)
+      await fs.chmod(path.join(fixture.path('bin'), 'claude'), 0o755)
 
-    const wtUnchanged = fixture.path('repo.worktrees/wt-unchanged')
-    fixture.git(['worktree', 'add', '-b', 'feat-unchanged', wtUnchanged])
+      wtUnchanged = fixture.path('repo.worktrees/wt-unchanged')
+      fixture.git(['worktree', 'add', '-b', 'feat-unchanged', wtUnchanged])
 
-    const realMain = await fs.realpath(fixture.dir)
-    const realUnchanged = await fs.realpath(wtUnchanged)
+      realMain = await fs.realpath(fixture.dir)
+      realUnchanged = await fs.realpath(wtUnchanged)
 
-    app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin'), home: fixture.path('home') })
-    const { page } = app
-    await page.getByTestId('repo-view').waitFor()
-    await page.getByTestId('graph-row').first().waitFor()
-    await showAgents(page)
+      sharedApp = await launchApp({ openPath: fixture.dir, path: fixture.path('bin'), home: fixture.path('home') })
+      await sharedApp.page.getByTestId('repo-view').waitFor()
+      await sharedApp.page.getByTestId('graph-row').first().waitFor()
+      await showAgents(sharedApp.page)
+    })
 
-    const unchangedCard = cardOf(page, realUnchanged)
-    await unchangedCard.waitFor()
-    await unchangedCard.getByRole('button', { name: 'Worktree actions' }).click()
-    await page.getByRole('menuitem', { name: 'Start Agent Session' }).hover()
-    await page.getByRole('menuitem', { name: 'Claude Code' }).click()
+    afterAll(async () => {
+      await sharedApp?.close()
+      sharedApp = null
+    })
 
-    const sessionRow = unchangedCard.getByTestId('agent-session')
-    const activity = (): Promise<string | null> => sessionRow.getAttribute('data-activity')
-    const sessionText = (): Promise<string> => sessionRow.getByTestId('agent-session-state').innerText()
+    test('keeps an unchanged worktree with a Done agent session in Needs attention until closed, then labels it No changes', async () => {
+      const { page } = sharedApp!
+      const workingFile = fixture.path('go-wt-unchanged-working')
+      const doneFile = fixture.path('go-wt-unchanged-done')
+      const endFile = fixture.path('go-wt-unchanged-end')
 
-    // 1. Ready and working stay in Running.
-    await expect.poll(activity, { timeout: 20_000 }).toBe('ready')
-    await expect.poll(() => page.getByTestId('agents-running-group').innerText()).toBe('Running (1)')
-    await expect.poll(() => page.getByTestId('agents-settled-group').innerText()).toBe('Settled (1)')
+      const unchangedCard = cardOf(page, realUnchanged)
+      await unchangedCard.waitFor()
+      await unchangedCard.getByRole('button', { name: 'Worktree actions' }).click()
+      await page.getByRole('menuitem', { name: 'Start Agent Session' }).hover()
+      await page.getByRole('menuitem', { name: 'Claude Code' }).click()
 
-    await fs.writeFile(workingFile, '')
-    await expect.poll(activity, { timeout: 15_000 }).toBe('working')
-    await expect.poll(() => page.getByTestId('agents-running-group').innerText()).toBe('Running (1)')
-    expect(await unchangedCard.getAttribute('data-settled')).toBeNull()
+      const sessionRow = unchangedCard.getByTestId('agent-session')
+      const activity = (): Promise<string | null> => sessionRow.getAttribute('data-activity')
+      const sessionText = (): Promise<string> => sessionRow.getByTestId('agent-session-state').innerText()
 
-    // 2. Stopping as Done on an unchanged branch moves the card to Needs attention, NOT Settled or Merged into main.
-    await fs.writeFile(doneFile, '')
-    await expect.poll(sessionText, { timeout: 15_000 }).toBe('Done')
-    expect(await activity()).toBe('done')
-    await expect.poll(() => page.getByTestId('agents-running-group').count()).toBe(0)
-    await expect.poll(() => page.getByTestId('agents-attention-group').innerText()).toBe('Needs attention (1)')
-    await expect.poll(() => page.getByTestId('agents-settled-group').innerText()).toBe('Settled (1)')
-    expect(await page.getByTestId('agents-attention-filter').innerText()).toBe('Needs attention (1)')
-    expect(await unchangedCard.getAttribute('data-settled')).toBeNull()
-    expect(await unchangedCard.locator('[data-testid^="worktree-settled-"]').count()).toBe(0)
-    await expect
-      .poll(async () => page.getByTestId('agent-card').evaluateAll((els) => els.map((el) => el.getAttribute('data-checkout'))))
-      .toEqual([realUnchanged, realMain])
+      // 1. Ready and working stay in Running.
+      await expect.poll(activity, { timeout: 20_000 }).toBe('ready')
+      await expect.poll(() => page.getByTestId('agents-running-group').innerText()).toBe('Running (1)')
+      await expect.poll(() => page.getByTestId('agents-settled-group').innerText()).toBe('Settled (1)')
 
-    // Removing a worktree with a Done session still does not warn that an agent is currently running.
-    await unchangedCard.getByRole('button', { name: 'Worktree actions' }).click()
-    await page.getByRole('menuitem', { name: 'Remove this worktree' }).click()
-    const removeDialog = page.getByRole('dialog')
-    await removeDialog.waitFor()
-    expect(await removeDialog.innerText()).not.toContain('currently running')
-    await removeDialog.getByRole('button', { name: 'Cancel' }).click()
+      await fs.writeFile(workingFile, '')
+      await expect.poll(activity, { timeout: 15_000 }).toBe('working')
+      await expect.poll(() => page.getByTestId('agents-running-group').innerText()).toBe('Running (1)')
+      expect(await unchangedCard.getAttribute('data-settled')).toBeNull()
 
-    // 3. Once the session ends, the unchanged worktree settles with "No changes" instead of "Merged into main".
-    await fs.writeFile(endFile, '')
-    await expect.poll(() => page.getByTestId('agents-attention-group').count(), { timeout: 15_000 }).toBe(0)
-    expect(await page.getByTestId('agents-attention-filter').innerText()).toBe('Needs attention (0)')
-    await expect.poll(() => unchangedCard.getAttribute('data-settled')).toBe('true')
-    expect(await unchangedCard.getByTestId('worktree-settled-unchanged').innerText()).toBe('No changes')
-    expect(await unchangedCard.getByTestId('worktree-settled-merged').count()).toBe(0)
+      // 2. Stopping as Done on an unchanged branch moves the card to Needs attention, NOT Settled or Merged into main.
+      await fs.writeFile(doneFile, '')
+      await expect.poll(sessionText, { timeout: 15_000 }).toBe('Done')
+      expect(await activity()).toBe('done')
+      await expect.poll(() => page.getByTestId('agents-running-group').count()).toBe(0)
+      await expect.poll(() => page.getByTestId('agents-attention-group').innerText()).toBe('Needs attention (1)')
+      await expect.poll(() => page.getByTestId('agents-settled-group').innerText()).toBe('Settled (1)')
+      expect(await page.getByTestId('agents-attention-filter').innerText()).toBe('Needs attention (1)')
+      expect(await unchangedCard.getAttribute('data-settled')).toBeNull()
+      expect(await unchangedCard.locator('[data-testid^="worktree-settled-"]').count()).toBe(0)
+      await expect
+        .poll(async () => page.getByTestId('agent-card').evaluateAll((els) => els.map((el) => el.getAttribute('data-checkout'))))
+        .toEqual([realUnchanged, realMain])
+
+      // Removing a worktree with a Done session still does not warn that an agent is currently running.
+      await unchangedCard.getByRole('button', { name: 'Worktree actions' }).click()
+      await page.getByRole('menuitem', { name: 'Remove this worktree' }).click()
+      const removeDialog = page.getByRole('dialog')
+      await removeDialog.waitFor()
+      expect(await removeDialog.innerText()).not.toContain('currently running')
+      await removeDialog.getByRole('button', { name: 'Cancel' }).click()
+
+      // 3. Once the session ends, the unchanged worktree settles with "No changes" instead of "Merged into main".
+      await fs.writeFile(endFile, '')
+      await expect.poll(() => page.getByTestId('agents-attention-group').count(), { timeout: 15_000 }).toBe(0)
+      expect(await page.getByTestId('agents-attention-filter').innerText()).toBe('Needs attention (0)')
+      await expect.poll(() => unchangedCard.getAttribute('data-settled')).toBe('true')
+      expect(await unchangedCard.getByTestId('worktree-settled-unchanged').innerText()).toBe('No changes')
+      expect(await unchangedCard.getByTestId('worktree-settled-merged').count()).toBe(0)
+
+      // Clean up wt-unchanged and its terminal tab so the next test sees only its own worktrees.
+      await unchangedCard.getByRole('button', { name: 'Worktree actions' }).click()
+      await page.getByRole('menuitem', { name: 'Remove worktree and delete branch' }).click()
+      await page.getByRole('dialog').getByRole('button', { name: 'Remove and delete branch' }).click()
+      await unchangedCard.waitFor({ state: 'detached' })
+      await expect.poll(() => page.getByTestId('terminal-tab').count()).toBe(0)
+    })
+
+    test('moves a clean merged worktree from Running to Settled once its open agent session is Done', async () => {
+      const { page } = sharedApp!
+      const workingFile = fixture.path('go-wt-done-working')
+      const doneFile = fixture.path('go-wt-done-done')
+      const workingAgainFile = fixture.path('go-wt-done-working-again')
+      const endFile = fixture.path('go-wt-done-end')
+
+      const wtAttention = fixture.path('repo.worktrees/wt-attention')
+      const wtDone = fixture.path('repo.worktrees/wt-done')
+      fixture.git(['worktree', 'add', '-b', 'feat-attention', wtAttention])
+      fixture.git(['worktree', 'add', '-b', 'feat-done', wtDone])
+      await fs.writeFile(path.join(wtDone, 'done.txt'), 'done work\n')
+      fixture.gitIn(wtDone, ['add', 'done.txt'])
+      fixture.gitIn(wtDone, ['commit', '-m', 'Feature done work'])
+      fixture.git(['merge', '--no-ff', 'feat-done', '-m', 'Merge feat-done'])
+      await fs.writeFile(path.join(wtAttention, 'wip.txt'), 'wip\n')
+
+      realAttention = await fs.realpath(wtAttention)
+      realDone = await fs.realpath(wtDone)
+
+      const doneCard = cardOf(page, realDone)
+      await doneCard.waitFor()
+      await doneCard.getByRole('button', { name: 'Worktree actions' }).click()
+      await page.getByRole('menuitem', { name: 'Start Agent Session' }).hover()
+      await page.getByRole('menuitem', { name: 'Claude Code' }).click()
+
+      const sessionRow = doneCard.getByTestId('agent-session')
+      const activity = (): Promise<string | null> => sessionRow.getAttribute('data-activity')
+      const sessionText = (): Promise<string> => sessionRow.getByTestId('agent-session-state').innerText()
+
+      // 1. Freshly started (`ready`) stays in Running.
+      await expect.poll(activity, { timeout: 20_000 }).toBe('ready')
+      await expect.poll(() => page.getByTestId('agents-attention-group').innerText()).toBe('Needs attention (1)')
+      await expect.poll(() => page.getByTestId('agents-running-group').innerText()).toBe('Running (1)')
+      await expect.poll(() => page.getByTestId('agents-settled-group').innerText()).toBe('Settled (1)')
+      expect(await doneCard.getAttribute('data-settled')).toBeNull()
+      expect(await doneCard.getByTestId('worktree-settled-merged').count()).toBe(0)
+
+      // 2. Actively working stays in Running.
+      await fs.writeFile(workingFile, '')
+      await expect.poll(activity, { timeout: 15_000 }).toBe('working')
+      await expect.poll(() => page.getByTestId('agents-running-group').innerText()).toBe('Running (1)')
+      expect(await doneCard.getAttribute('data-settled')).toBeNull()
+
+      // 3. Finishing its turn (`Done`) while keeping its shell open moves the clean merged worktree to Settled.
+      await fs.writeFile(doneFile, '')
+      await expect.poll(sessionText, { timeout: 15_000 }).toBe('Done')
+      expect(await activity()).toBe('done')
+      await expect.poll(() => page.getByTestId('agents-running-group').count()).toBe(0)
+      await expect.poll(() => page.getByTestId('agents-settled-group').innerText()).toBe('Settled (2)')
+      expect(await doneCard.getAttribute('data-settled')).toBe('true')
+      expect(await doneCard.getByTestId('worktree-settled-merged').innerText()).toBe('Merged into main')
+      await expect
+        .poll(async () => page.getByTestId('agent-card').evaluateAll((els) => els.map((el) => el.getAttribute('data-checkout'))))
+        .toEqual([realAttention, realMain, realDone])
+
+      // Removing a settled worktree with a Done session does not warn that an agent is currently running.
+      await doneCard.getByRole('button', { name: 'Worktree actions' }).click()
+      await page.getByRole('menuitem', { name: 'Remove this worktree' }).click()
+      const removeDialog = page.getByRole('dialog')
+      await removeDialog.waitFor()
+      expect(await removeDialog.innerText()).not.toContain('currently running')
+      await removeDialog.getByRole('button', { name: 'Cancel' }).click()
+
+      // 4. Starting another prompt moves the worktree back to Running.
+      await fs.writeFile(workingAgainFile, '')
+      await expect.poll(activity, { timeout: 15_000 }).toBe('working')
+      await expect.poll(() => page.getByTestId('agents-running-group').innerText()).toBe('Running (1)')
+      await expect.poll(() => page.getByTestId('agents-settled-group').innerText()).toBe('Settled (1)')
+      expect(await doneCard.getAttribute('data-settled')).toBeNull()
+
+      await fs.writeFile(endFile, '')
+    })
   })
 
   test('highlights opened settled workspaces with the accent border and autoscrolls to the opened card without fighting manual scroll', async () => {

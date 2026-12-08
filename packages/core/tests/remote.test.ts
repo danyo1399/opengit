@@ -2,13 +2,12 @@ import { promises as fs } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { onTestFinished } from 'vitest'
-import { describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, onTestFinished } from 'vitest'
 import type { GitProgress } from '../src/types'
 import { abortOperation, getOperation } from '../src/git/integration'
 import { addRemote, AuthError, clone, fetch, lsRemote, pull, push, PushRejectedError, remoteFailure, removeRemote, setRemoteUrl } from '../src/git/remote'
 import { GitError, openRepo, setGitEnv } from '../src/git/repo'
-import { createTempRepo, type TestRepo } from './helpers'
+import { createRepoTemplate, createTempRepo, type RepoTemplate, type TestRepo } from './helpers'
 
 /** Trimmed git output, for comparisons. */
 const out = (r: TestRepo, args: string[]): Promise<string> => r.git(args).then((text) => text.trimEnd())
@@ -37,25 +36,50 @@ interface Fixture {
   feature: string
 }
 
+let remoteTemplates: {
+  r: RepoTemplate<{ base: string; one: string; feature: string }>
+  bare: RepoTemplate
+} | null = null
+
+beforeAll(async () => {
+  const bare = await createRepoTemplate(() => undefined, { bare: true })
+  const r = await createRepoTemplate(async (repo) => {
+    await repo.write('f.txt', 'line1\nline2\nline3\n')
+    await repo.write('base.txt', 'base\n')
+    const base = await repo.commit('base')
+    await repo.write('one.txt', 'one\n')
+    const one = await repo.commit('one')
+    await repo.git(['checkout', '-q', '-b', 'feature'])
+    await repo.write('feat.txt', 'feat\n')
+    const feature = await repo.commit('feature work')
+    await repo.git(['checkout', '-q', 'main'])
+    await repo.git(['remote', 'add', 'origin', bare.template.dir])
+    await repo.git(['push', '-q', '-u', 'origin', 'main', 'feature'])
+    return { base, one, feature }
+  })
+  remoteTemplates = { r, bare }
+})
+
+afterAll(async () => {
+  await Promise.all([remoteTemplates?.r.cleanup(), remoteTemplates?.bare.cleanup()])
+  remoteTemplates = null
+})
+
+async function pointOriginTo(repo: TestRepo, oldBareDir: string, newBareDir: string): Promise<void> {
+  const configFile = path.join(repo.dir, '.git', 'config')
+  const config = await fs.readFile(configFile, 'utf8')
+  await fs.writeFile(configFile, config.replaceAll(oldBareDir, newBareDir))
+}
+
 /**
  * A repository whose `origin` is a bare repository on the local filesystem, so
  * every test goes through git's real remote machinery without any network.
  */
 async function fixture(): Promise<Fixture> {
-  const r = await createTempRepo()
-  await r.write('f.txt', 'line1\nline2\nline3\n')
-  await r.write('base.txt', 'base\n')
-  const base = await r.commit('base')
-  await r.write('one.txt', 'one\n')
-  const one = await r.commit('one')
-  await r.git(['checkout', '-q', '-b', 'feature'])
-  await r.write('feat.txt', 'feat\n')
-  const feature = await r.commit('feature work')
-  await r.git(['checkout', '-q', 'main'])
-  const bare = await createTempRepo({ bare: true })
-  await r.git(['remote', 'add', 'origin', bare.dir])
-  await r.git(['push', '-q', '-u', 'origin', 'main', 'feature'])
-  return { r, bare, url: bare.dir, base, one, feature }
+  const templates = remoteTemplates!
+  const [r, bare] = await Promise.all([templates.r.clone(), templates.bare.clone()])
+  await pointOriginTo(r, templates.bare.template.dir, bare.dir)
+  return { r, bare, url: bare.dir, ...templates.r.data }
 }
 
 /** A second clone of the remote, to make the remote move on behind `r`'s back. */

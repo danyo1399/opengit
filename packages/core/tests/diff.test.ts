@@ -1,12 +1,12 @@
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import type { BlobContent, FileDiff, Hunk } from '../src/types'
 import { blame, diffAgainstWorkingTree, diffBetween, diffCommit, diffUntracked, diffWorkingTree, getFileContent, getFileHistory, mergeStageShas, readBlob, searchText, workingTreePatch } from '../src/git/diff'
 import { applyPatch } from '../src/git/staging'
 import { getStatus } from '../src/git/status'
 import { GitError, Repo } from '../src/git/repo'
-import { createTempRepo, type TestRepo } from './helpers'
+import { createRepoTemplate, createTempRepo, type RepoTemplate, type TestRepo } from './helpers'
 
 const NO_SHA = '0'.repeat(40)
 
@@ -32,21 +32,34 @@ async function blob(t: TestRepo, object: string): Promise<string> {
   return id.slice(0, 7)
 }
 
+let diffRepoTemplate: RepoTemplate<{ base: string }> | null = null
+
+beforeAll(async () => {
+  diffRepoTemplate = await createRepoTemplate(async (t) => {
+    await t.write('mod.txt', 'l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\n')
+    await t.write('del.txt', 'bye\n')
+    await t.write('keep.txt', 'same\n')
+    await t.write('dir with space/ünï file.txt', 'one\ntwo\n')
+    await t.write('old name.txt', 'to be renamed\nsecond line\nthird line\nfourth line\n')
+    await t.write('nonl.txt', 'no newline at end')
+    await t.write('crlf.txt', 'a\r\nb\r\nc\r\n')
+    await t.write('blank.txt', 'one\n\n\nfour\n')
+    await t.write('img.png', '\u0089PNG\r\n\u001a\n\u0000\u0001image')
+    await t.write('logo.svg', '<svg>text</svg>\n')
+    const base = await t.commit('base', '2024-01-01 10:00:00 +0000')
+    return { base }
+  })
+})
+
+afterAll(async () => {
+  await diffRepoTemplate?.cleanup()
+  diffRepoTemplate = null
+})
+
 /** A repository with one commit and the files the diff tests change. */
 async function diffRepo() {
-  const t = await createTempRepo()
-  await t.write('mod.txt', 'l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\n')
-  await t.write('del.txt', 'bye\n')
-  await t.write('keep.txt', 'same\n')
-  await t.write('dir with space/ünï file.txt', 'one\ntwo\n')
-  await t.write('old name.txt', 'to be renamed\nsecond line\nthird line\nfourth line\n')
-  await t.write('nonl.txt', 'no newline at end')
-  await t.write('crlf.txt', 'a\r\nb\r\nc\r\n')
-  await t.write('blank.txt', 'one\n\n\nfour\n')
-  await t.write('img.png', '\u0089PNG\r\n\u001a\n\u0000\u0001image')
-  await t.write('logo.svg', '<svg>text</svg>\n')
-  const base = await t.commit('base', '2024-01-01 10:00:00 +0000')
-  return { t, base }
+  const t = await diffRepoTemplate!.clone()
+  return { t, base: diffRepoTemplate!.data.base }
 }
 
 describe('diffWorkingTree', () => {
@@ -703,9 +716,10 @@ describe('diffWorkingTree', () => {
   })
 
   describe('unmerged paths', () => {
-    /** A repository in a merge with a conflicted file, a cleanly merged file and an untracked one. */
-    async function conflictedRepo() {
-      const t = await createTempRepo()
+    let shared: { t: TestRepo; base: string } | null = null
+
+    beforeAll(async () => {
+      const t = await createTempRepo({ autoCleanup: false })
       await t.write('conflict.txt', 'base\nline two\n')
       await t.write('theirs.txt', 'base\n')
       const base = await t.commit('base')
@@ -719,7 +733,17 @@ describe('diffWorkingTree', () => {
       const merge = await t.repo.run(['merge', 'feature'], { allowFailure: true })
       expect(merge.exitCode).toBe(1)
       await t.write('untracked.txt', 'x\n')
-      return { t, base }
+      shared = { t, base }
+    })
+
+    afterAll(async () => {
+      await shared?.t.cleanup()
+      shared = null
+    })
+
+    /** A repository in a merge with a conflicted file, a cleanly merged file and an untracked one. */
+    async function conflictedRepo() {
+      return shared!
     }
 
     it('lists an unmerged path without hunks in the unstaged diff, which is a combined diff', async () => {
@@ -764,17 +788,39 @@ describe('diffWorkingTree', () => {
 })
 
 describe('diffCommit', () => {
+  let historyTemplate: RepoTemplate<{ first: string; second: string }> | null = null
+  let mergedShared: { t: TestRepo; merge: string } | null = null
+
+  beforeAll(async () => {
+    historyTemplate = await createRepoTemplate(async (t) => {
+      await t.write('a.txt', 'one\n')
+      await t.write('gone.txt', 'gone\n')
+      const first = await t.commit('first', '2024-01-01 10:00:00 +0000')
+      await t.write('a.txt', 'one\ntwo\n')
+      await t.remove('gone.txt')
+      await t.write('b.txt', 'b\n')
+      const second = await t.commit('second', '2024-01-02 10:00:00 +0000')
+      await t.git(['tag', '-a', 'v1', '-m', 'v1', second])
+      return { first, second }
+    })
+    const mRepo = await historyTemplate.clone(false)
+    await mRepo.git(['checkout', '-q', '-b', 'feature', historyTemplate.data.first])
+    await mRepo.write('feature.txt', 'feature\n')
+    await mRepo.commit('feature work', '2024-01-03 10:00:00 +0000')
+    await mRepo.git(['checkout', '-q', 'main'])
+    await mRepo.git(['merge', '--no-ff', '-q', 'feature', '-m', 'merge'])
+    mergedShared = { t: mRepo, merge: (await mRepo.git(['rev-parse', 'HEAD'])).trim() }
+  })
+
+  afterAll(async () => {
+    await Promise.all([historyTemplate?.cleanup(), mergedShared?.t.cleanup()])
+    historyTemplate = null
+    mergedShared = null
+  })
+
   /** `first` adds two files; `second` changes one, deletes one and adds one. */
   async function history() {
-    const t = await createTempRepo()
-    await t.write('a.txt', 'one\n')
-    await t.write('gone.txt', 'gone\n')
-    const first = await t.commit('first', '2024-01-01 10:00:00 +0000')
-    await t.write('a.txt', 'one\ntwo\n')
-    await t.remove('gone.txt')
-    await t.write('b.txt', 'b\n')
-    const second = await t.commit('second', '2024-01-02 10:00:00 +0000')
-    return { t, first, second }
+    return { t: historyTemplate!.template, ...historyTemplate!.data }
   }
 
   it('shows the first commit as adding every file', async () => {
@@ -815,7 +861,6 @@ describe('diffCommit', () => {
 
   it('accepts a ref, a tag and an abbreviated sha for the commit', async () => {
     const { t, first, second } = await history()
-    await t.git(['tag', '-a', 'v1', '-m', 'v1', second])
     const paths = (await diffCommit(t.repo, second)).map((entry) => entry.path)
     expect(paths).toEqual(['a.txt', 'b.txt', 'gone.txt'])
     expect((await diffCommit(t.repo, 'main')).map((entry) => entry.path)).toEqual(paths)
@@ -827,13 +872,7 @@ describe('diffCommit', () => {
 
   /** `main` merges `feature`, which branched off the first commit: a merge with two parents. */
   async function merged() {
-    const { t, first } = await history()
-    await t.git(['checkout', '-q', '-b', 'feature', first])
-    await t.write('feature.txt', 'feature\n')
-    await t.commit('feature work', '2024-01-03 10:00:00 +0000')
-    await t.git(['checkout', '-q', 'main'])
-    await t.git(['merge', '--no-ff', '-q', 'feature', '-m', 'merge'])
-    return { t, merge: (await t.git(['rev-parse', 'HEAD'])).trim() }
+    return mergedShared!
   }
 
   it('diffs a merge against its first parent by default', async () => {
@@ -900,17 +939,29 @@ describe('diffAgainstWorkingTree', () => {
 })
 
 describe('diffBetween', () => {
+  let historyTemplate: RepoTemplate<{ first: string; second: string }> | null = null
+
+  beforeAll(async () => {
+    historyTemplate = await createRepoTemplate(async (t) => {
+      await t.write('a.txt', 'one\n')
+      await t.write('gone.txt', 'gone\n')
+      const first = await t.commit('first', '2024-01-01 10:00:00 +0000')
+      await t.write('a.txt', 'one\ntwo\n')
+      await t.remove('gone.txt')
+      await t.write('b.txt', 'b\n')
+      const second = await t.commit('second', '2024-01-02 10:00:00 +0000')
+      return { first, second }
+    })
+  })
+
+  afterAll(async () => {
+    await historyTemplate?.cleanup()
+    historyTemplate = null
+  })
+
   /** `second` changes `a.txt`, adds `b.txt` and deletes `gone.txt` on top of `first`. */
   async function history() {
-    const t = await createTempRepo()
-    await t.write('a.txt', 'one\n')
-    await t.write('gone.txt', 'gone\n')
-    const first = await t.commit('first', '2024-01-01 10:00:00 +0000')
-    await t.write('a.txt', 'one\ntwo\n')
-    await t.remove('gone.txt')
-    await t.write('b.txt', 'b\n')
-    const second = await t.commit('second', '2024-01-02 10:00:00 +0000')
-    return { t, first, second }
+    return { t: historyTemplate!.template, ...historyTemplate!.data }
   }
 
   it('shows the changes from one revision to another', async () => {
@@ -942,7 +993,7 @@ describe('diffBetween', () => {
   })
 
   it('is not confused by a file named like a revision', async () => {
-    const { t } = await history()
+    const t = await historyTemplate!.clone()
     await t.write('main', 'a file\n')
     const added = await t.commit('add a file called main')
     const before = (await t.git(['rev-parse', 'HEAD~1'])).trim()
@@ -1103,9 +1154,10 @@ describe('diffUntracked', () => {
 })
 
 describe('getFileContent', () => {
-  /** A commit with a text file, an empty one, a binary one and ones with awkward line endings. */
-  async function contentRepo() {
-    const t = await createTempRepo()
+  let contentShared: { t: TestRepo; sha: string; text: string } | null = null
+
+  beforeAll(async () => {
+    const t = await createTempRepo({ autoCleanup: false })
     const text = 'héllo wörld\nsecond line\n'
     await t.write('text.txt', text)
     await t.write('empty.txt', '')
@@ -1116,7 +1168,17 @@ describe('getFileContent', () => {
     await t.write('emoji.txt', 'a🎉b')
     const sha = await t.commit('files')
     await t.write('text.txt', 'changed since\n')
-    return { t, sha, text }
+    contentShared = { t, sha, text }
+  })
+
+  afterAll(async () => {
+    await contentShared?.t.cleanup()
+    contentShared = null
+  })
+
+  /** A commit with a text file, an empty one, a binary one and ones with awkward line endings. */
+  async function contentRepo() {
+    return contentShared!
   }
 
   it('reads a file at a revision, whatever the working tree holds now', async () => {
@@ -1205,14 +1267,25 @@ describe('getFileContent', () => {
 })
 
 describe('readBlob', () => {
-  /** A commit with a text file and a binary one. */
-  async function blobRepo() {
-    const t = await createTempRepo()
+  let blobShared: TestRepo | null = null
+
+  beforeAll(async () => {
+    const t = await createTempRepo({ autoCleanup: false })
     await t.write('text.txt', 'héllo\n')
     await fs.writeFile(path.join(t.dir, 'bin.dat'), Buffer.from([0, 1, 2, 0xff, 0x0a]))
     await t.write('empty.txt', '')
     await t.commit('blobs')
-    return t
+    blobShared = t
+  })
+
+  afterAll(async () => {
+    await blobShared?.cleanup()
+    blobShared = null
+  })
+
+  /** A commit with a text file and a binary one. */
+  async function blobRepo() {
+    return blobShared!
   }
 
   const bytes = (content: BlobContent) => Buffer.from(content.bytes)
@@ -1251,27 +1324,40 @@ describe('readBlob', () => {
 })
 
 describe('blame', () => {
+  let blameTemplate: RepoTemplate<{ first: string; second: string }> | null = null
+
+  beforeAll(async () => {
+    blameTemplate = await createRepoTemplate(async (t) => {
+      await t.write('f.txt', 'line one\nline two\nline three\n')
+      const first = await t.commit('first commit', '2024-01-01 10:00:00 +0000')
+      await t.write('f.txt', 'line one\nline two changed\nline three\n')
+      await t.repo.run(['add', '-A'])
+      const february = '2024-02-02 10:00:00 +0000'
+      await t.repo.run(['commit', '-q', '--author=Bob Author <bob@example.com>', '-m', 'second commit'], {
+        env: { GIT_AUTHOR_DATE: february, GIT_COMMITTER_DATE: february },
+      })
+      const second = (await t.git(['rev-parse', 'HEAD'])).trim()
+      await t.write('f.txt', 'line one\nline two changed\nline three edited\n')
+      return { first, second }
+    })
+  })
+
+  afterAll(async () => {
+    await blameTemplate?.cleanup()
+    blameTemplate = null
+  })
+
   /** Three lines: the first commit wrote them all, a second one by another author changed the second, and the third is edited but not committed. */
   async function blameRepo() {
-    const t = await createTempRepo()
-    await t.write('f.txt', 'line one\nline two\nline three\n')
-    const first = await t.commit('first commit', '2024-01-01 10:00:00 +0000')
-    await t.write('f.txt', 'line one\nline two changed\nline three\n')
-    await t.repo.run(['add', '-A'])
-    const february = '2024-02-02 10:00:00 +0000'
-    await t.repo.run(['commit', '-q', '--author=Bob Author <bob@example.com>', '-m', 'second commit'], {
-      env: { GIT_AUTHOR_DATE: february, GIT_COMMITTER_DATE: february },
-    })
-    const second = (await t.git(['rev-parse', 'HEAD'])).trim()
-    await t.write('f.txt', 'line one\nline two changed\nline three edited\n')
-    return { t, first, second }
+    return { t: blameTemplate!.template, ...blameTemplate!.data }
   }
 
   const ada = { name: 'Ada Author', email: 'ada@example.com' }
   const bob = { name: 'Bob Author', email: 'bob@example.com' }
 
   it('attributes each line to the commit and author that last wrote it', async () => {
-    const { t, first, second } = await blameRepo()
+    const t = await blameTemplate!.clone()
+    const { first, second } = blameTemplate!.data
     // The uncommitted line has no sha, and the time is now.
     const uncommitted = { sha: NO_SHA, line: 3, author: { name: 'Not Committed Yet', email: 'not.committed.yet' }, authorDate: expect.any(Number), summary: expect.any(String), text: 'line three edited' }
     expect(await blame(t.repo, 'f.txt')).toEqual([
@@ -1330,9 +1416,10 @@ describe('blame', () => {
 })
 
 describe('getFileHistory', () => {
-  /** A file is created, edited, renamed and edited again; an unrelated commit follows. */
-  async function renameRepo() {
-    const t = await createTempRepo()
+  let renameShared: { t: TestRepo; commits: { created: string; edited: string; renamed: string; again: string; unrelated: string } } | null = null
+
+  beforeAll(async () => {
+    const t = await createTempRepo({ autoCleanup: false })
     await t.write('old.txt', 'one\n')
     const created = await t.commit('create', '2024-01-01 10:00:00 +0000')
     await t.write('old.txt', 'one\ntwo\n')
@@ -1343,7 +1430,17 @@ describe('getFileHistory', () => {
     const again = await t.commit('edit again', '2024-01-04 10:00:00 +0000')
     await t.write('unrelated.txt', 'x\n')
     const unrelated = await t.commit('unrelated', '2024-01-05 10:00:00 +0000')
-    return { t, commits: { created, edited, renamed, again, unrelated } }
+    renameShared = { t, commits: { created, edited, renamed, again, unrelated } }
+  })
+
+  afterAll(async () => {
+    await renameShared?.t.cleanup()
+    renameShared = null
+  })
+
+  /** A file is created, edited, renamed and edited again; an unrelated commit follows. */
+  async function renameRepo() {
+    return renameShared!
   }
 
   const shas = (commits: { sha: string }[]) => commits.map((commit) => commit.sha)
@@ -1398,9 +1495,10 @@ describe('getFileHistory', () => {
 })
 
 describe('searchText', () => {
-  /** Committed files with `foo` in awkward places, plus files that exist in the working tree only. */
-  async function searchRepo() {
-    const t = await createTempRepo()
+  let searchShared: TestRepo | null = null
+
+  beforeAll(async () => {
+    const t = await createTempRepo({ autoCleanup: false })
     await t.write('dir with space/a b.txt', 'foo here\nnothing\nFoo again here\n')
     await t.write('sub/colon:name.txt', 'a: colon: here\nfoo\n')
     await t.write('ünï.txt', 'ünï foo content\n')
@@ -1413,7 +1511,17 @@ describe('searchText', () => {
     await t.write('untracked.txt', 'foo untracked\n')
     await t.write('added later.txt', 'foo added later\n')
     await t.git(['add', 'added later.txt'])
-    return t
+    searchShared = t
+  })
+
+  afterAll(async () => {
+    await searchShared?.cleanup()
+    searchShared = null
+  })
+
+  /** Committed files with `foo` in awkward places, plus files that exist in the working tree only. */
+  async function searchRepo() {
+    return searchShared!
   }
 
   const match = (path: string, line: number, column: number, text: string) => ({ path, line, column, text })
@@ -1534,9 +1642,10 @@ describe('searchText', () => {
 })
 
 describe('mergeStageShas', () => {
-  /** A merge that conflicts on a file both sides changed and on a file both sides added. */
-  async function conflictedRepo() {
-    const t = await createTempRepo()
+  let stageShared: { t: TestRepo; base: string } | null = null
+
+  beforeAll(async () => {
+    const t = await createTempRepo({ autoCleanup: false })
     await t.write('both.txt', 'base\n')
     const base = await t.commit('base')
     await t.git(['checkout', '-q', '-b', 'feature'])
@@ -1549,7 +1658,17 @@ describe('mergeStageShas', () => {
     await t.commit('ours')
     const merge = await t.repo.run(['merge', 'feature'], { allowFailure: true })
     expect(merge.exitCode).toBe(1)
-    return { t, base }
+    stageShared = { t, base }
+  })
+
+  afterAll(async () => {
+    await stageShared?.t.cleanup()
+    stageShared = null
+  })
+
+  /** A merge that conflicts on a file both sides changed and on a file both sides added. */
+  async function conflictedRepo() {
+    return stageShared!
   }
 
   it('gives the blob ids of the base, ours and theirs stages', async () => {

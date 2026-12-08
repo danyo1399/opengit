@@ -14,7 +14,7 @@ const run = promisify(execFile)
 // The packaged app, as `pnpm --filter opengit package` builds it on this machine.
 const packaged = path.resolve(import.meta.dirname, '../release/mac-arm64/opengit.app/Contents/MacOS/opengit')
 
-test.skipIf(!existsSync(packaged))('the packaged app starts and can use git', async () => {
+test.skipIf(!existsSync(packaged))('the packaged app starts and can use git', { timeout: 120_000 }, async () => {
   const userDataDir = await mkdtemp(path.join(os.tmpdir(), 'opengit-e2e-packaged-'))
   const env: Record<string, string> = {
     ...process.env,
@@ -27,6 +27,7 @@ test.skipIf(!existsSync(packaged))('the packaged app starts and can use git', as
     GIT_ASKPASS: '',
     SSH_ASKPASS: '',
   }
+  if (process.env.OPENGIT_E2E_SHOW !== '1') env.OPENGIT_HIDDEN_WINDOW = '1'
   delete env.ELECTRON_RUN_AS_NODE
   delete env.OPENGIT_ORIGINAL_GIT_CONFIG_GLOBAL
   delete env.GIT_CONFIG_SYSTEM
@@ -77,7 +78,7 @@ test.skipIf(!existsSync(packaged))('the packaged app starts and can use git', as
   }
 })
 
-test.skipIf(!existsSync(packaged))('agent chat runs in the packaged app with app-managed config', async () => {
+test.skipIf(!existsSync(packaged))('agent chat runs in the packaged app with app-managed config', { timeout: 120_000 }, async () => {
   const model = await standInAgentModel()
   const userDataDir = await mkdtemp(path.join(os.tmpdir(), 'opengit-e2e-packaged-'))
   const folder = await mkdtemp(path.join(os.tmpdir(), 'opengit-e2e-packaged-chat-'))
@@ -92,6 +93,7 @@ test.skipIf(!existsSync(packaged))('agent chat runs in the packaged app with app
     GIT_ASKPASS: '',
     SSH_ASKPASS: '',
   }
+  if (process.env.OPENGIT_E2E_SHOW !== '1') env.OPENGIT_HIDDEN_WINDOW = '1'
   delete env.ELECTRON_RUN_AS_NODE
   delete env.OPENGIT_ORIGINAL_GIT_CONFIG_GLOBAL
   delete env.GIT_CONFIG_SYSTEM
@@ -167,7 +169,7 @@ async function restartedIn(profile: string): Promise<number[]> {
     .map((found) => Number(found[1]))
 }
 
-test.skipIf(!existsSync(packaged))('switching profiles restarts the packaged app in the other profile', async () => {
+test.skipIf(!existsSync(packaged))('switching profiles restarts the packaged app in the other profile', { timeout: 120_000 }, async () => {
   const userDataDir = await mkdtemp(path.join(os.tmpdir(), 'opengit-e2e-packaged-'))
   // A home and a global configuration of the test's own: the profile is about to say who git commits as.
   const home = await mkdtemp(path.join(os.tmpdir(), 'opengit-e2e-packaged-home-'))
@@ -184,6 +186,7 @@ test.skipIf(!existsSync(packaged))('switching profiles restarts the packaged app
     GIT_ASKPASS: '',
     SSH_ASKPASS: '',
   }
+  if (process.env.OPENGIT_E2E_SHOW !== '1') env.OPENGIT_HIDDEN_WINDOW = '1'
   delete env.ELECTRON_RUN_AS_NODE
   delete env.OPENGIT_ORIGINAL_GIT_CONFIG_GLOBAL
   delete env.GIT_CONFIG_SYSTEM

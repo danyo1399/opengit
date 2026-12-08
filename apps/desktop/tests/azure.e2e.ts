@@ -243,6 +243,7 @@ describe('Azure DevOps pull requests and work items, through the az CLI', () => 
     await own.click({ button: 'right' })
     await page.getByRole('menuitem', { name: 'Check out user/gardener/audit' }).click()
     await waitFor(() => fixture.git(['branch', '--show-current']).trim(), (name) => name === 'user/gardener/audit', 'the branch of the pull request to be checked out')
+    await expect.poll(() => page.getByTestId('toolbar-branch').getAttribute('aria-label')).toBe('branch: user/gardener/audit')
 
     // A new one from the branch: every input given as an option, and answered with the pull request itself.
     await page.getByRole('button', { name: 'Create pull request' }).click()

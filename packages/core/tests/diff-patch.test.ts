@@ -714,12 +714,16 @@ function expectStages(
     expect(repo.git(['diff', '--cached', '--name-only']), label).toBe('')
     return
   }
-  repo.git(['apply', '--cached', '--check'], patch)
-  repo.git(['apply', '--cached', '--recount'], patch)
+  repo.git(['apply', '--cached'], patch)
   const expected = applied(original, file, hunks, picked)
-  const present = repo.git(['ls-files', '--', path]).trim() !== ''
-  if (expected === '' && original !== '') expect(present, label).toBe(false)
-  else expect(present ? repo.git(['show', `:${path}`]) : null, label).toBe(expected)
+  let indexContent: string | null
+  try {
+    indexContent = repo.git(['show', `:${path}`])
+  } catch {
+    indexContent = null
+  }
+  if (expected === '' && original !== '') expect(indexContent, label).toBeNull()
+  else expect(indexContent, label).toBe(expected)
   expect(
     repo
       .git(['diff', '--cached', '--name-only'])
@@ -804,9 +808,16 @@ describe('buildHunkPatch in a real repository', () => {
     repo.write(file, changed)
     repo.git(['add', '-A'])
     const [diff] = parseDiff(repo.git(['diff', '--cached']))
+    const indexShow = (): string | null => {
+      try {
+        return repo.git(['show', `:${file}`])
+      } catch {
+        return null
+      }
+    }
     const left = () =>
       where === 'index'
-        ? (repo.git(['ls-files', '--', file]).trim() ? repo.git(['show', `:${file}`]) : null)
+        ? indexShow()
         : fs.existsSync(path.join(repo.dir, file))
           ? fs.readFileSync(path.join(repo.dir, file), 'utf8')
           : null
@@ -817,15 +828,14 @@ describe('buildHunkPatch in a real repository', () => {
     for (const [index, { hunks, picked }] of selectionCases(diff).entries()) {
       const label = `${where} case ${index}: hunks ${hunks} lines ${JSON.stringify(picked)}`
       repo.write(file, changed)
-      repo.git(['add', '-A'])
+      if (where === 'index') repo.git(['add', '-A'])
       const patch = buildHunkPatch(diff, hunks, picked, { mirror: true })
       if (!patch) {
         expect(left(), label).toBe(changed)
         continue
       }
-      // Checked as it stands first, which tries the line counts, then applied for real.
-      repo.git(['apply', ...(where === 'index' ? ['--cached'] : []), '--reverse', '--check'], patch)
-      repo.git(['apply', ...(where === 'index' ? ['--cached'] : []), '--reverse', '--recount'], patch)
+      // Applies without --recount so git validates exact hunk line counts as it applies.
+      repo.git(['apply', ...(where === 'index' ? ['--cached'] : []), '--reverse'], patch)
       expect(left(), label).toBe(applied(original, diff, diff.hunks.map((_, h) => h), remaining(diff, hunks, picked)))
       expect(untouched(), label).toBe(changed)
     }

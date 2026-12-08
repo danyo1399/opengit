@@ -1,12 +1,11 @@
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
-import { onTestFinished } from 'vitest'
-import { describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, onTestFinished } from 'vitest'
 import { commit } from '../src/git/commit'
 import { deleteConflictedFile, forgetRerere, getMergeStages, getRerereStatus, resolveConflict, takeConflictSide } from '../src/git/conflict'
 import { setConfig } from '../src/git/config'
 import { GitError } from '../src/git/repo'
-import { createTempRepo, type TestRepo } from './helpers'
+import { createRepoTemplate, createTempRepo, type RepoTemplate, type TestRepo } from './helpers'
 
 /** Trimmed git output, for comparisons. */
 const out = (r: TestRepo, args: string[]): Promise<string> => r.git(args).then((text) => text.trimEnd())
@@ -19,38 +18,49 @@ const stagedBlob = async (r: TestRepo, file: string): Promise<string> => (await 
  * `both.txt` (content, in three stages), `added.txt` (added on both sides, no
  * base), `binary.bin`, `dir/nested.txt`, and `gone.txt` (deleted there, changed here).
  */
+let conflictedTemplate: RepoTemplate | null = null
+
+beforeAll(async () => {
+  conflictedTemplate = await createRepoTemplate(async (r) => {
+    await r.write('both.txt', 'line1\nbase\nline3\n')
+    await r.write('dir/nested.txt', 'base\n')
+    await r.write('binary.bin', 'bin\0base\n')
+    await r.write('gone.txt', 'base\n')
+    await r.write('clean.txt', 'untouched\n')
+    await r.commit('base')
+
+    await r.git(['checkout', '-q', '-b', 'theirs'])
+    await r.write('both.txt', 'line1\ntheirs\nline3\n')
+    await r.write('added.txt', 'from theirs\n')
+    await r.write('dir/nested.txt', 'theirs\n')
+    await r.write('binary.bin', 'bin\0theirs\n')
+    await r.remove('gone.txt')
+    await r.commit('theirs')
+
+    await r.git(['checkout', '-q', 'main'])
+    await r.write('both.txt', 'line1\nours\nline3\n')
+    await r.write('added.txt', 'from ours\n')
+    await r.write('dir/nested.txt', 'ours\n')
+    await r.write('binary.bin', 'bin\0ours\n')
+    await r.write('gone.txt', 'changed here\n')
+    await r.commit('ours')
+    await r.git(['merge', 'theirs']).catch(() => '')
+    expect(await out(r, ['diff', '--name-only', '--diff-filter=U'])).toBe('added.txt\nbinary.bin\nboth.txt\ndir/nested.txt\ngone.txt')
+  })
+})
+
+afterAll(async () => {
+  await conflictedTemplate?.cleanup()
+  conflictedTemplate = null
+})
+
 async function conflicted(): Promise<TestRepo> {
-  const r = await createTempRepo()
-  await r.write('both.txt', 'line1\nbase\nline3\n')
-  await r.write('dir/nested.txt', 'base\n')
-  await r.write('binary.bin', 'bin\0base\n')
-  await r.write('gone.txt', 'base\n')
-  await r.write('clean.txt', 'untouched\n')
-  await r.commit('base')
-
-  await r.git(['checkout', '-q', '-b', 'theirs'])
-  await r.write('both.txt', 'line1\ntheirs\nline3\n')
-  await r.write('added.txt', 'from theirs\n')
-  await r.write('dir/nested.txt', 'theirs\n')
-  await r.write('binary.bin', 'bin\0theirs\n')
-  await r.remove('gone.txt')
-  await r.commit('theirs')
-
-  await r.git(['checkout', '-q', 'main'])
-  await r.write('both.txt', 'line1\nours\nline3\n')
-  await r.write('added.txt', 'from ours\n')
-  await r.write('dir/nested.txt', 'ours\n')
-  await r.write('binary.bin', 'bin\0ours\n')
-  await r.write('gone.txt', 'changed here\n')
-  await r.commit('ours')
-  await r.git(['merge', 'theirs']).catch(() => '')
-  expect(await out(r, ['diff', '--name-only', '--diff-filter=U'])).toBe('added.txt\nbinary.bin\nboth.txt\ndir/nested.txt\ngone.txt')
-  return r
+  return conflictedTemplate!.clone()
 }
 
 describe('getMergeStages', () => {
   it('returns the three sides and the marked-up working tree file', async () => {
-    const r = await conflicted()
+    const r = conflictedTemplate!.template
     const stages = await getMergeStages(r.repo, 'both.txt')
     expect(stages).toEqual({
       base: 'line1\nbase\nline3\n',
@@ -63,23 +73,23 @@ describe('getMergeStages', () => {
   })
 
   it('returns null for a side the index does not have', async () => {
-    const r = await conflicted()
+    const r = conflictedTemplate!.template
     expect(await getMergeStages(r.repo, 'added.txt')).toMatchObject({ base: null, ours: 'from ours\n', theirs: 'from theirs\n', binary: false })
   })
 
   it('reads the side that is missing when a file was deleted', async () => {
-    const r = await conflicted()
+    const r = conflictedTemplate!.template
     // Deleted on the other branch: there is a base and ours, but no theirs.
     expect(await getMergeStages(r.repo, 'gone.txt')).toMatchObject({ base: 'base\n', ours: 'changed here\n', theirs: null })
   })
 
   it('works for a file in a directory', async () => {
-    const r = await conflicted()
+    const r = conflictedTemplate!.template
     expect(await getMergeStages(r.repo, 'dir/nested.txt')).toMatchObject({ base: 'base\n', ours: 'ours\n', theirs: 'theirs\n' })
   })
 
   it('flags a binary file', async () => {
-    const r = await conflicted()
+    const r = conflictedTemplate!.template
     const stages = await getMergeStages(r.repo, 'binary.bin')
     expect(stages.binary).toBe(true)
     expect(stages.base).toContain('\0')
@@ -97,13 +107,13 @@ describe('getMergeStages', () => {
   })
 
   it('returns no sides for a path that is not in conflict', async () => {
-    const r = await conflicted()
+    const r = conflictedTemplate!.template
     expect(await getMergeStages(r.repo, 'clean.txt')).toEqual({ base: null, ours: null, theirs: null, result: 'untouched\n', binary: false })
     expect(await getMergeStages(r.repo, 'never-existed.txt')).toEqual({ base: null, ours: null, theirs: null, result: '', binary: false })
   })
 
   it('limits every side to maxBytes', async () => {
-    const r = await conflicted()
+    const r = conflictedTemplate!.template
     const whole = 'line1\nours\nline3\n'
     expect(await getMergeStages(r.repo, 'both.txt', { maxBytes: 6 })).toMatchObject({
       base: 'line1\n',

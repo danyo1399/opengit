@@ -51,7 +51,7 @@ async function clipboard(page: Page): Promise<() => Promise<string | undefined>>
 }
 
 describe('deep links', () => {
-  test('copies the link to a commit, a branch and a tag, and a link opens the repository on what it names', async () => {
+  test('copies the link to a commit, a branch and a tag, and a link opens the repository on what it names', { timeout: 90_000 }, async () => {
     const { fixture, base, tip } = await repository()
     const profile = fixture.path('profile')
     await fs.mkdir(profile, { recursive: true })

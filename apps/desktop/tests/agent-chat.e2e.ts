@@ -1929,7 +1929,7 @@ describe('agent chat', () => {
     expect(model.requests.length).toBe(2)
   })
 
-  test('restricts tools in read-only mode, denies pending calls, and persists per profile', async () => {
+  test('restricts tools in read-only mode, denies pending calls, and persists per profile', { timeout: 90_000 }, async () => {
     const model = await standInAgentModel({
       streamText: async (emit, request) => {
         if (request.index === 0) {

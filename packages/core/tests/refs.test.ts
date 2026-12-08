@@ -1,10 +1,29 @@
 import path from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { GitError, Repo } from '../src/git/repo'
 import { getHead, getRefs, listBranches, listRemotes, listStashes, listSubmodules, listTags } from '../src/git/refs'
-import { createTempRepo, type TestRepo } from './helpers'
+import { createRepoTemplate, createTempRepo, type RepoTemplate, type TestRepo } from './helpers'
+
+let commitTemplate: RepoTemplate<{ sha: string }> | null = null
+
+beforeAll(async () => {
+  commitTemplate = await createRepoTemplate(async (t) => {
+    await t.write('a.txt', 'first\n')
+    const sha = await t.commit('first')
+    return { sha }
+  })
+})
+
+afterAll(async () => {
+  await commitTemplate?.cleanup()
+  commitTemplate = null
+})
 
 async function repoWithCommit(message = 'first') {
+  if (message === 'first') {
+    const t = await commitTemplate!.clone()
+    return { t, sha: commitTemplate!.data.sha }
+  }
   const t = await createTempRepo()
   await t.write('a.txt', `${message}\n`)
   const sha = await t.commit(message)
@@ -394,13 +413,25 @@ describe('listStashes', () => {
 })
 
 describe('listSubmodules', () => {
-  /** A repository with a submodule that is a clone of `source`, committed at its recorded commit. */
-  async function repoWithSubmodule(submodulePath = 'sub', branch?: string) {
-    const source = await createTempRepo()
+  let sharedSource: TestRepo | null = null
+
+  beforeAll(async () => {
+    const source = await createTempRepo({ autoCleanup: false })
     await source.write('a.txt', 'one\n')
     await source.commit('sub one')
     await source.write('a.txt', 'two\n')
     await source.commit('sub two')
+    sharedSource = source
+  })
+
+  afterAll(async () => {
+    await sharedSource?.cleanup()
+    sharedSource = null
+  })
+
+  /** A repository with a submodule that is a clone of `source`, committed at its recorded commit. */
+  async function repoWithSubmodule(submodulePath = 'sub', branch?: string) {
+    const source = sharedSource!
     const t = await createTempRepo()
     await t.write('a.txt', 'super\n')
     await t.commit('first')

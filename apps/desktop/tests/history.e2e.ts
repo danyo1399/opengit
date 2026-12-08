@@ -37,6 +37,9 @@ describe('undo and redo', () => {
     await page.getByTestId('repo-view').waitFor()
     await page.getByTestId('graph-row').first().waitFor()
 
+    const undoBtn = page.getByRole('button', { name: 'Undo', exact: true }).first()
+    const redoBtn = page.getByRole('button', { name: 'Redo', exact: true }).first()
+
     // Two actions in a row: a commit, then a tag on it.
     // The change is staged from the panel the graph's WIP row opens.
     await fixture.write('a.txt', 'a\n')
@@ -53,12 +56,14 @@ describe('undo and redo', () => {
     await createTag.getByLabel('Tag name').fill('v1.0.0')
     await createTag.getByRole('button', { name: 'Create tag' }).click()
     await waitFor(() => tag(fixture), (tags) => tags === 'v1.0.0', 'the tag to be made')
+    await expect.poll(() => undoBtn.getAttribute('data-tip')).toContain('tag')
 
     // Undo takes the tag off first, and the commit stays.
     const first = await undo(page)
     expect(first).toContain('tag')
     await waitFor(() => tag(fixture), (tags) => tags === '', 'the tag to be gone')
     expect(subjects(fixture)).toBe('Add a,Base')
+    await expect.poll(() => redoBtn.getAttribute('data-tip')).toContain('tag')
 
     // Then the commit, leaving its change staged as it was before it: the one before was not
     // dropped from the history, and the one just undone is not left on it.
@@ -66,13 +71,15 @@ describe('undo and redo', () => {
     expect(second).not.toContain('tag')
     await waitFor(() => subjects(fixture), (log) => log === 'Base', 'the commit to be undone')
     expect(fixture.git(['status', '--porcelain']).trim()).toBe('A  a.txt')
+    await expect.poll(() => redoBtn.getAttribute('data-tip')).toMatch(/^Redo: (?!.*tag)/i)
 
     // Nothing is left to undo, and redoing goes forward through both in order.
-    expect(await page.getByRole('button', { name: 'Undo', exact: true }).first().isDisabled()).toBe(true)
-    await page.getByRole('button', { name: 'Redo', exact: true }).first().click()
+    expect(await undoBtn.isDisabled()).toBe(true)
+    await redoBtn.click()
     await waitFor(() => subjects(fixture), (log) => log === 'Add a,Base', 'the commit to come back')
     expect(tag(fixture)).toBe('')
-    await page.getByRole('button', { name: 'Redo', exact: true }).first().click()
+    await expect.poll(() => undoBtn.isEnabled()).toBe(true)
+    await redoBtn.click()
     await waitFor(() => tag(fixture), (tags) => tags === 'v1.0.0', 'the tag to come back')
   })
 })

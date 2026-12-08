@@ -616,8 +616,10 @@ describe('merging and rebasing', () => {
 
         // Saved as the resolution, and the merge concluded with it.
         await page.getByTestId('merge-save').click()
+        await page.getByTestId('merge-tool').waitFor({ state: 'detached' })
         expect(await fixture.read('shared.txt')).toBe('our line\ntheir line\n')
         await page.getByRole('textbox', { name: 'Commit summary' }).fill('Merge the feature branch')
+        await expect.poll(() => page.getByTestId('commit-button').isDisabled()).toBe(false)
         await page.getByTestId('commit-button').click()
         await expect.poll(() => page.getByTestId('operation-banner').count()).toBe(0)
         expect(await fixture.read('shared.txt')).toBe('our line\ntheir line\n')
@@ -819,8 +821,12 @@ describe('stashes, tags and worktrees', () => {
 
     await waitFor(() => fixture.git(['worktree', 'list']).split('\n').filter(Boolean).length, (count) => count === 2, 'the worktree to be created')
     expect(fixture.git(['worktree', 'list'])).toContain('feature/work-tree')
-    // The worktree opens in a tab of its own.
-    await page.locator('[data-tab-id^="repo:"]').nth(1).waitFor()
+    // The worktree replaces the repository tab in place.
+    const realWt = await fs.realpath(fixture.path('wt'))
+    await page.locator(`[data-tab-id="repo:${realWt}"]`).waitFor()
+    await expect.poll(() => page.getByTestId('toolbar-worktree').getAttribute('aria-label')).toBe('worktree: wt')
+    await expect.poll(() => page.getByTestId('toolbar-branch').getAttribute('aria-label')).toBe('branch: feature/work-tree')
+    expect(await page.locator('[data-tab-id^="repo:"]').count()).toBe(1)
   })
 })
 

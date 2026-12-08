@@ -151,7 +151,7 @@ test.skipIf(!process.env.OPENGIT_LIVE_GITHUB)('offers to open a pull request fro
 })
 
 /** In the app itself: pull requests in the panel and on the Launchpad, through the same `gh` login. */
-test.skipIf(!process.env.OPENGIT_LIVE_GITHUB)('lists a GitHub repository\'s pull requests in the app', async () => {
+test.skipIf(!process.env.OPENGIT_LIVE_GITHUB)('lists a GitHub repository\'s pull requests in the app', { timeout: 120_000 }, async () => {
   const fixture = await createFixture(async (f) => {
     await f.write('README.md', '# live check\n')
     f.commit('Initial commit')
@@ -186,7 +186,7 @@ test.skipIf(!process.env.OPENGIT_LIVE_GITHUB)('lists a GitHub repository\'s pull
 })
 
 /** In the app itself: a repository's issues in the panel, and one of them opened in the app. */
-test.skipIf(!process.env.OPENGIT_LIVE_GITHUB)("lists a GitHub repository's issues in the app, and opens one there", async () => {
+test.skipIf(!process.env.OPENGIT_LIVE_GITHUB)("lists a GitHub repository's issues in the app, and opens one there", { timeout: 120_000 }, async () => {
   const fixture = await createFixture(async (f) => {
     await f.write('README.md', '# live check\n')
     f.commit('Initial commit')

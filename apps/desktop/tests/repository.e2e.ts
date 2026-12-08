@@ -316,7 +316,7 @@ describe('the repositories open last time', () => {
     expect(await tabs(app.page).nth(1).getAttribute('aria-selected')).toBe('false')
   })
 
-  test('remembers the selected tab across restarts, including the Launchpad, and reads legacy tab lists', async () => {
+  test('remembers the selected tab across restarts, including the Launchpad, and reads legacy tab lists', { timeout: 90_000 }, async () => {
     const first = await createFixture(async (f) => {
       await f.write('README.md', '# first\n')
       f.commit('First', '2026-11-01T10:00:00Z')

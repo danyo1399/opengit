@@ -73,14 +73,22 @@ function queue(id: string, session: Session, data: string): void {
 
 /** The terminal API, and a way to end every shell, e.g. when the app quits. */
 export function createTerminalApi(): { api: TerminalApi; shutdown: () => void } {
-  const end = (id: string): void => {
+  const end = (id: string, force = false): void => {
     const session = sessions.get(id)
     if (!session) return
     sessions.delete(id)
     flush(id, session)
     // Taken off the list first, the shell's exit is not reported: so what is kept for it goes here.
     closeAgentStatus(id)
-    log.debug('terminal closed', { id, pid: session.pty.pid })
+    const pid = session.pty.pid
+    log.debug('terminal closed', { id, pid })
+    if (process.platform !== 'win32' && pid > 0) {
+      try {
+        process.kill(-pid, force ? 'SIGKILL' : 'SIGTERM')
+      } catch {
+        // Process group already gone.
+      }
+    }
     try {
       session.pty.kill()
     } catch (error) {
@@ -147,7 +155,7 @@ export function createTerminalApi(): { api: TerminalApi; shutdown: () => void } 
       stageSessionFiles: (input) => stageSessionFiles(input),
     },
     shutdown: () => {
-      for (const id of [...sessions.keys()]) end(id)
+      for (const id of [...sessions.keys()]) end(id, true)
     },
   }
 }

@@ -148,7 +148,7 @@ async function start(data: string, options: { profile?: string; openPath?: strin
 }
 
 describe('profiles', () => {
-  test('a new profile starts empty, keeps preferences and repositories of its own, and switching restarts the app in it', async () => {
+  test('a new profile starts empty, keeps preferences and repositories of its own, and switching restarts the app in it', { timeout: 90_000 }, async () => {
     const fixture = await repository()
     const other = await repository()
     const data = await dataFolder(fixture)
@@ -220,7 +220,7 @@ describe('profiles', () => {
     expect(await recentsOf(data)).toEqual([here])
   })
 
-  test('a profile is changed from its page, and removed with what it kept; the one in use and the default one stay', async () => {
+  test('a profile is changed from its page, and removed with what it kept; the one in use and the default one stay', { timeout: 90_000 }, async () => {
     const fixture = await repository()
     const data = await dataFolder(fixture)
     app = await start(data, { openPath: await real(fixture.dir) })
@@ -422,7 +422,7 @@ describe('profiles', () => {
     await stop(started, work)
   })
 
-  test('isolates recent repositories, favorites, workspaces, open tabs, and session storage across profiles', async () => {
+  test('isolates recent repositories, favorites, workspaces, open tabs, and session storage across profiles', { timeout: 90_000 }, async () => {
     const first = await repository()
     const second = await repository()
     const data = await dataFolder(first)

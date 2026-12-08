@@ -1,9 +1,9 @@
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
-import { describe, expect, it, onTestFinished } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, onTestFinished } from 'vitest'
 import { formatPatch, getCommit, getLog, isAncestor, listRevRange, mergeBase, revParse, searchCommits } from '../src/git/log'
 import { GitError, openRepo, Repo } from '../src/git/repo'
-import { createTempRepo, type TestRepo } from './helpers'
+import { createRepoTemplate, createTempRepo, type RepoTemplate, type TestRepo } from './helpers'
 
 /** `git commit` with a message that has to be kept verbatim. */
 async function commitVerbatim(t: TestRepo, message: string): Promise<string> {
@@ -23,21 +23,47 @@ async function commitVerbatim(t: TestRepo, message: string): Promise<string> {
  *    \|
  *     a (newest)
  */
-async function skewedHistory() {
-  const t = await createTempRepo()
-  await t.write('a.txt', 'a\n')
-  const a = await t.commit('a', '2024-01-05 10:00:00 +0000')
-  await t.git(['checkout', '-q', '-b', 'feature'])
-  await t.write('c.txt', 'c\n')
-  const c = await t.commit('c', '2024-01-02 10:00:00 +0000')
-  await t.git(['checkout', '-q', 'main'])
-  await t.write('b.txt', 'b\n')
-  const b = await t.commit('b', '2024-01-03 10:00:00 +0000')
-  const tree = (await t.git(['rev-parse', 'main^{tree}'])).trim()
+let skewedShared: { t: TestRepo; a: string; b: string; c: string; m: string } | null = null
+let searchableShared: { t: TestRepo; alpha: string; beta: string; brackets: string } | null = null
+
+beforeAll(async () => {
+  const skewedRepo = await createTempRepo({ autoCleanup: false })
+  await skewedRepo.write('a.txt', 'a\n')
+  const a = await skewedRepo.commit('a', '2024-01-05 10:00:00 +0000')
+  await skewedRepo.git(['checkout', '-q', '-b', 'feature'])
+  await skewedRepo.write('c.txt', 'c\n')
+  const c = await skewedRepo.commit('c', '2024-01-02 10:00:00 +0000')
+  await skewedRepo.git(['checkout', '-q', 'main'])
+  await skewedRepo.write('b.txt', 'b\n')
+  const b = await skewedRepo.commit('b', '2024-01-03 10:00:00 +0000')
+  const tree = (await skewedRepo.git(['rev-parse', 'main^{tree}'])).trim()
   const date = '2024-01-01 10:00:00 +0000'
-  const m = (await t.repo.run(['commit-tree', tree, '-p', b, '-p', c, '-m', 'm'], { env: { GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date } })).stdout.trim()
-  await t.git(['update-ref', 'refs/heads/main', m])
-  return { t, a, b, c, m }
+  const m = (await skewedRepo.repo.run(['commit-tree', tree, '-p', b, '-p', c, '-m', 'm'], { env: { GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date } })).stdout.trim()
+  await skewedRepo.git(['update-ref', 'refs/heads/main', m])
+  skewedShared = { t: skewedRepo, a, b, c, m }
+
+  const searchRepo = await createTempRepo({ autoCleanup: false })
+  await searchRepo.write('a.txt', 'a\n')
+  const alpha = await searchRepo.commit('Add alpha module', '2024-01-01 10:00:00 +0000')
+  await searchRepo.write('b.txt', 'b\n')
+  await searchRepo.git(['add', '-A'])
+  await searchRepo.git(['commit', '-q', '--author=Bob Builder <bob@example.com>', '-m', 'Add beta FEATURE'])
+  const beta = (await searchRepo.git(['rev-parse', 'HEAD'])).trim()
+  await searchRepo.git(['checkout', '-q', '-b', 'topic'])
+  await searchRepo.write('c.txt', 'c\n')
+  const brackets = await searchRepo.commit('Fix [wiki] links (again)', '2024-06-01 10:00:00 +0000')
+  await searchRepo.git(['tag', '-a', 'v1', '-m', 'release'])
+  searchableShared = { t: searchRepo, alpha, beta, brackets }
+})
+
+afterAll(async () => {
+  await Promise.all([skewedShared?.t.cleanup(), searchableShared?.t.cleanup()])
+  skewedShared = null
+  searchableShared = null
+})
+
+async function skewedHistory() {
+  return skewedShared!
 }
 
 describe('getLog', () => {
@@ -490,18 +516,7 @@ describe('listRevRange', () => {
 
 /** Three commits by two authors with messages that suit a text search. */
 async function searchable() {
-  const t = await createTempRepo()
-  await t.write('a.txt', 'a\n')
-  const alpha = await t.commit('Add alpha module', '2024-01-01 10:00:00 +0000')
-  await t.write('b.txt', 'b\n')
-  await t.git(['add', '-A'])
-  await t.git(['commit', '-q', '--author=Bob Builder <bob@example.com>', '-m', 'Add beta FEATURE'])
-  const beta = (await t.git(['rev-parse', 'HEAD'])).trim()
-  await t.git(['checkout', '-q', '-b', 'topic'])
-  await t.write('c.txt', 'c\n')
-  const brackets = await t.commit('Fix [wiki] links (again)', '2024-06-01 10:00:00 +0000')
-  await t.git(['tag', '-a', 'v1', '-m', 'release'])
-  return { t, alpha, beta, brackets }
+  return searchableShared!
 }
 
 /**
@@ -663,24 +678,41 @@ describe('searchCommits', () => {
 })
 
 describe('getLog with refs hidden from a selector', () => {
+  let branchesTemplate: RepoTemplate<{ base: string; feature: string; release: string }> | null = null
+
+  beforeAll(async () => {
+    branchesTemplate = await createRepoTemplate(async (t) => {
+      await t.write('base.txt', 'base\n')
+      const base = await t.commit('base')
+      await t.git(['tag', 'v1'])
+      await t.git(['checkout', '-q', '-b', 'feature'])
+      await t.write('feature.txt', 'feature\n')
+      const feature = await t.commit('feature')
+      await t.git(['checkout', '-q', '-b', 'release', 'main'])
+      await t.write('release.txt', 'release\n')
+      const release = await t.commit('release')
+      await t.git(['checkout', '-q', 'main'])
+      return { base, feature, release }
+    })
+  })
+
+  afterAll(async () => {
+    await branchesTemplate?.cleanup()
+    branchesTemplate = null
+  })
+
   // A branch, a tag and a branch of another name on a shared base, as a graph with something to hide.
+  function sharedBranches() {
+    return { t: branchesTemplate!.template, ...branchesTemplate!.data }
+  }
+
   async function branches() {
-    const t = await createTempRepo()
-    await t.write('base.txt', 'base\n')
-    const base = await t.commit('base')
-    await t.git(['tag', 'v1'])
-    await t.git(['checkout', '-q', '-b', 'feature'])
-    await t.write('feature.txt', 'feature\n')
-    const feature = await t.commit('feature')
-    await t.git(['checkout', '-q', '-b', 'release', 'main'])
-    await t.write('release.txt', 'release\n')
-    const release = await t.commit('release')
-    await t.git(['checkout', '-q', 'main'])
-    return { t, base, feature, release }
+    const t = await branchesTemplate!.clone()
+    return { t, ...branchesTemplate!.data }
   }
 
   it('leaves a branch out of --branches without taking the history it shares', async () => {
-    const { t, base, feature, release } = await branches()
+    const { t, base, feature, release } = sharedBranches()
     const subjects = async (refs: string[]) => (await getLog(t.repo, { refs })).map((commit) => commit.sha)
     // Excluding the ref the obvious way takes every commit reachable from it, the base included.
     expect(await subjects(['--branches', '--tags', 'HEAD', '^refs/heads/feature'])).toEqual([release])
@@ -689,7 +721,7 @@ describe('getLog with refs hidden from a selector', () => {
   })
 
   it('leaves every branch out when the pattern covers the kind, and the checked-out history stays', async () => {
-    const { t, base } = await branches()
+    const { t, base } = sharedBranches()
     const subjects = async (refs: string[]) => (await getLog(t.repo, { refs })).map((commit) => commit.sha)
     // With the tag gone too, only what HEAD reaches is walked.
     expect((await subjects(['--exclude=*', '--branches', '--exclude=*', '--tags'])).length).toBe(0)

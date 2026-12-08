@@ -1,7 +1,7 @@
-import { describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { stashApply, stashDrop, stashPop, stashPush, stashShow } from '../src/git/stash'
 import { GitError } from '../src/git/repo'
-import { createTempRepo, type TestRepo } from './helpers'
+import { createRepoTemplate, type RepoTemplate, type TestRepo } from './helpers'
 
 /** Trimmed git output, for comparisons. */
 const out = (r: TestRepo, args: string[]): Promise<string> => r.git(args).then((text) => text.trimEnd())
@@ -13,12 +13,23 @@ const stashList = (r: TestRepo): Promise<string> => out(r, ['stash', 'list'])
 /** Lines that differ from HEAD, staged ones first (`git status --porcelain`). */
 const changes = (r: TestRepo): Promise<string> => out(r, ['status', '--porcelain', '--untracked-files=all'])
 
+let fixtureTemplate: RepoTemplate | null = null
+
+beforeAll(async () => {
+  fixtureTemplate = await createRepoTemplate(async (r) => {
+    await r.write('a.txt', 'line1\nline2\nline3\n')
+    await r.write('b.txt', 'b\n')
+    await r.commit('first')
+  })
+})
+
+afterAll(async () => {
+  await fixtureTemplate?.cleanup()
+  fixtureTemplate = null
+})
+
 async function fixture(): Promise<TestRepo> {
-  const r = await createTempRepo()
-  await r.write('a.txt', 'line1\nline2\nline3\n')
-  await r.write('b.txt', 'b\n')
-  await r.commit('first')
-  return r
+  return fixtureTemplate!.clone()
 }
 
 /** Leave a change to `a.txt` in the stash and move the branch on, so applying it conflicts. */

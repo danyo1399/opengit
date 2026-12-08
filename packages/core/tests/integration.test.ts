@@ -1,12 +1,11 @@
 import { promises as fs } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { onTestFinished } from 'vitest'
-import { describe, expect, it, vi } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { matchesBaseBranchPatterns } from '../src/git/conflictPatterns'
 import { abortOperation, checkTargetConflicts, cherryPick, continueOperation, getOperation, interactiveRebase, merge, previewMerge, reset, revert, skipCommit, unmerged } from '../src/git/integration'
 import { GitError } from '../src/git/repo'
-import { createTempRepo, type TestRepo } from './helpers'
+import { createRepoTemplate, createTempRepo, type RepoTemplate, type TestRepo } from './helpers'
 
 /** Trimmed git output, for comparisons. */
 const out = (r: TestRepo, args: string[]): Promise<string> => r.git(args).then((text) => text.trimEnd())
@@ -50,31 +49,44 @@ interface Fixture {
  * `f.txt` is never committed, so a local change there is separated from the
  * others by an unchanged line and can be merged back without a conflict.
  */
+let fixtureTemplate: RepoTemplate<Omit<Fixture, 'r'>> | null = null
+
+beforeAll(async () => {
+  fixtureTemplate = await createRepoTemplate(async (r) => {
+    await r.write('base.txt', 'base\n')
+    await r.write('f.txt', 'line1\nline2\nline3\n')
+    const base = await r.commit('base')
+    await r.write('f.txt', 'one\nline2\nline3\n')
+    await r.write('a.txt', 'a\n')
+    const one = await r.commit('one')
+    await r.write('b.txt', 'b\n')
+    const two = await r.commit('two')
+    await r.write('c.txt', 'c\n')
+    const three = await r.commit('three')
+    await r.write('d.txt', 'd\n')
+    const four = await r.commit('four')
+    await r.git(['checkout', '-q', '-b', 'onto', base])
+    await r.write('f.txt', 'ONTO\nline2\nline3\n')
+    const onto = await r.commit('ontowork')
+    await r.git(['checkout', '-q', '-b', 'side', base])
+    await r.write('s.txt', 's\n')
+    const side = await r.commit('side work')
+    await r.git(['checkout', '-q', '-b', 'feature', four])
+    await r.write('feat.txt', 'feat\n')
+    const feature = await r.commit('feature work')
+    await r.git(['checkout', '-q', 'main'])
+    return { base, one, two, three, four, onto, feature, side }
+  })
+})
+
+afterAll(async () => {
+  await fixtureTemplate?.cleanup()
+  fixtureTemplate = null
+})
+
 async function fixture(): Promise<Fixture> {
-  const r = await createTempRepo()
-  await r.write('base.txt', 'base\n')
-  await r.write('f.txt', 'line1\nline2\nline3\n')
-  const base = await r.commit('base')
-  await r.write('f.txt', 'one\nline2\nline3\n')
-  await r.write('a.txt', 'a\n')
-  const one = await r.commit('one')
-  await r.write('b.txt', 'b\n')
-  const two = await r.commit('two')
-  await r.write('c.txt', 'c\n')
-  const three = await r.commit('three')
-  await r.write('d.txt', 'd\n')
-  const four = await r.commit('four')
-  await r.git(['checkout', '-q', '-b', 'onto', base])
-  await r.write('f.txt', 'ONTO\nline2\nline3\n')
-  const onto = await r.commit('ontowork')
-  await r.git(['checkout', '-q', '-b', 'side', base])
-  await r.write('s.txt', 's\n')
-  const side = await r.commit('side work')
-  await r.git(['checkout', '-q', '-b', 'feature', four])
-  await r.write('feat.txt', 'feat\n')
-  const feature = await r.commit('feature work')
-  await r.git(['checkout', '-q', 'main'])
-  return { r, base, one, two, three, four, onto, feature, side }
+  const r = await fixtureTemplate!.clone()
+  return { r, ...fixtureTemplate!.data }
 }
 
 describe('merge', () => {

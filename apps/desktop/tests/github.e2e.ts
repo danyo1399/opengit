@@ -401,9 +401,9 @@ describe('GitHub pull requests and issues, read through the gh CLI', () => {
         const dialog = page.getByRole('dialog')
         await dialog.getByRole('heading', { name: 'Create a pull request' }).waitFor()
         await expect.poll(() => dialog.getByLabel('Description').inputValue()).toBe(described)
-        // Asked with the commits the branch has over its base, and with the latest change.
+        // Asked with the commits the branch has over its base, and with the branch diff.
         expect(endpoint.asked[0].prompt).toContain('Commits:\n')
-        expect(endpoint.asked[0].prompt).toContain('Latest change:')
+        expect(endpoint.asked[0].prompt).toContain('Diff (')
         // Created with it, as it stands.
         await dialog.getByLabel('Title', { exact: true }).fill('Answer the question properly')
         await dialog.getByRole('button', { name: 'Create pull request' }).click()

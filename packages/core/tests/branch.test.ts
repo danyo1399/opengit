@@ -1,10 +1,9 @@
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
-import { onTestFinished } from 'vitest'
-import { describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, onTestFinished } from 'vitest'
 import { CheckoutConflictError, canFastForward, checkout, createBranch, deleteBranch, fastForward, getBranchBase, getDefaultBranch, moveBranch, renameBranch, setUpstream } from '../src/git/branch'
 import { GitError } from '../src/git/repo'
-import { createTempRepo, type TestRepo } from './helpers'
+import { createRepoTemplate, type RepoTemplate, type TestRepo } from './helpers'
 
 /** Trimmed git output, for comparisons. */
 const out = (r: TestRepo, args: string[]): Promise<string> => r.git(args).then((text) => text.trimEnd())
@@ -17,20 +16,31 @@ const currentBranch = (r: TestRepo): Promise<string> => out(r, ['symbolic-ref', 
  * `main` and `feature` both moved away from the first commit, and they changed
  * `a.txt` differently, so merging or switching with a dirty `a.txt` conflicts.
  */
+let fixtureTemplate: RepoTemplate | null = null
+
+beforeAll(async () => {
+  fixtureTemplate = await createRepoTemplate(async (r) => {
+    await r.write('a.txt', 'line1\nline2\nline3\n')
+    await r.write('keep.txt', 'keep\n')
+    await r.commit('first')
+    await r.git(['checkout', '-q', '-b', 'feature'])
+    await r.write('a.txt', 'feature change\n')
+    await r.write('b.txt', 'feature only\n')
+    await r.commit('feature work')
+    await r.git(['checkout', '-q', 'main'])
+    await r.write('a.txt', 'main change\n')
+    await r.commit('main work')
+    await r.git(['branch', 'behind', 'main~1'])
+  })
+})
+
+afterAll(async () => {
+  await fixtureTemplate?.cleanup()
+  fixtureTemplate = null
+})
+
 async function fixture(): Promise<TestRepo> {
-  const r = await createTempRepo()
-  await r.write('a.txt', 'line1\nline2\nline3\n')
-  await r.write('keep.txt', 'keep\n')
-  await r.commit('first')
-  await r.git(['checkout', '-q', '-b', 'feature'])
-  await r.write('a.txt', 'feature change\n')
-  await r.write('b.txt', 'feature only\n')
-  await r.commit('feature work')
-  await r.git(['checkout', '-q', 'main'])
-  await r.write('a.txt', 'main change\n')
-  await r.commit('main work')
-  await r.git(['branch', 'behind', 'main~1'])
-  return r
+  return fixtureTemplate!.clone()
 }
 
 const firstCommit = (r: TestRepo): Promise<string> => out(r, ['rev-parse', 'main~1'])

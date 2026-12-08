@@ -364,22 +364,49 @@ export async function openRepo(
       child.stdin?.end()
     })
 
-  const gitDirResult = await probe(['rev-parse', '--absolute-git-dir'])
-  if (gitDirResult.code !== 0 || !gitDirResult.out) return null
-  const gitDir = await realPath(gitDirResult.out)
-
-  const bare = (await probe(['rev-parse', '--is-bare-repository'])).out === 'true'
-  if (bare) {
-    return new Repo({ rootDir: gitDir, gitDir, commonDir: gitDir, isBare: true, isLinkedWorktree: false, env: options.env })
+  const full = await probe(['rev-parse', '--path-format=absolute', '--git-dir', '--is-bare-repository', '--git-common-dir', '--show-toplevel'])
+  if (full.code === 0 && full.out) {
+    const [rawGitDir, isBareStr, rawCommon, rawTopLevel] = full.out.split(/\r?\n/)
+    if (!rawGitDir) return null
+    const isBare = isBareStr === 'true'
+    const [gitDir, commonDir, topLevel] = await Promise.all([
+      realPath(rawGitDir),
+      !isBare && rawCommon ? realPath(rawCommon) : Promise.resolve(''),
+      !isBare && rawTopLevel ? realPath(rawTopLevel) : Promise.resolve(''),
+    ])
+    if (isBare) {
+      return new Repo({ rootDir: gitDir, gitDir, commonDir: gitDir, isBare: true, isLinkedWorktree: false, env: options.env })
+    }
+    const resolvedCommon = commonDir || gitDir
+    const rootDir = topLevel || path.dirname(gitDir)
+    return new Repo({
+      rootDir,
+      gitDir,
+      commonDir: resolvedCommon,
+      isBare: false,
+      isLinkedWorktree: resolvedCommon !== gitDir,
+      env: options.env,
+    })
   }
 
-  const topLevel = (await probe(['rev-parse', '--show-toplevel'])).out
-  const common = (await probe(['rev-parse', '--path-format=absolute', '--git-common-dir'])).out
-  const commonDir = common ? await realPath(common) : gitDir
-  const rootDir = topLevel ? await realPath(topLevel) : path.dirname(gitDir)
-  const isLinkedWorktree = commonDir !== gitDir
-
-  return new Repo({ rootDir, gitDir, commonDir, isBare: false, isLinkedWorktree, env: options.env })
+  const fallback = await probe(['rev-parse', '--path-format=absolute', '--git-dir', '--is-bare-repository', '--git-common-dir'])
+  if (fallback.code !== 0 || !fallback.out) return null
+  const [rawGitDir, isBareStr, rawCommon] = fallback.out.split(/\r?\n/)
+  if (!rawGitDir) return null
+  const isBare = isBareStr === 'true'
+  const gitDir = await realPath(rawGitDir)
+  if (isBare) {
+    return new Repo({ rootDir: gitDir, gitDir, commonDir: gitDir, isBare: true, isLinkedWorktree: false, env: options.env })
+  }
+  const commonDir = rawCommon ? await realPath(rawCommon) : gitDir
+  return new Repo({
+    rootDir: path.dirname(gitDir),
+    gitDir,
+    commonDir,
+    isBare: false,
+    isLinkedWorktree: commonDir !== gitDir,
+    env: options.env,
+  })
 }
 
 async function realPath(file: string): Promise<string> {

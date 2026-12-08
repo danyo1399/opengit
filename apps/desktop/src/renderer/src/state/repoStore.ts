@@ -299,8 +299,9 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
   let refreshToken = 0
   // Only the latest navigation request may keep loading older commits to find its target.
   let revealToken = 0
-  // Only the latest background conflict/overlap check may write state.
-  let conflictToken = 0
+  // Only the latest background target-conflict or overlap check may write its respective state.
+  let targetConflictToken = 0
+  let overlapToken = 0
 
   const loadRefs = async () => {
     const [refs, branches, tags, remotes, stashes, worktrees, submodules, gitflow] = await Promise.all([
@@ -889,7 +890,6 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
   }))
 
   function scheduleConflictChecks(includeTarget: boolean) {
-    const token = ++conflictToken
     const state = store.getState()
     const currentSettings = settings()
     const repoKey = normalizeConflictRepoKey(state.info?.commonDir ?? path)
@@ -898,6 +898,8 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
     const wantOverlaps = currentSettings.previewFeatures.overlappingLinesWarning
 
     if (state.operation !== null) {
+      ++targetConflictToken
+      ++overlapToken
       if (state.targetConflicts !== null || state.overlaps !== null) {
         store.setState({ targetConflicts: null, overlaps: null })
       }
@@ -905,37 +907,58 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
     }
 
     const clearPatch: Partial<RepoState> = {}
-    if (!wantTarget && state.targetConflicts !== null) clearPatch.targetConflicts = null
-    if (!wantOverlaps && state.overlaps !== null) clearPatch.overlaps = null
+    if (!wantTarget) {
+      ++targetConflictToken
+      if (state.targetConflicts !== null) clearPatch.targetConflicts = null
+    }
+    if (!wantOverlaps) {
+      ++overlapToken
+      if (state.overlaps !== null) clearPatch.overlaps = null
+    }
     if (Object.keys(clearPatch).length > 0) store.setState(clearPatch)
 
     const runTarget = includeTarget && wantTarget
     const runOverlaps = wantOverlaps
     if (!runTarget && !runOverlaps) return
 
-    const targetOptions = {
-      baseBranchPatterns: repoConfig.baseBranches,
-      ...(state.prBaseBranch ? { prBaseBranch: state.prBaseBranch } : {}),
+    if (runTarget) {
+      const token = ++targetConflictToken
+      const targetOptions = {
+        baseBranchPatterns: repoConfig.baseBranches,
+        ...(state.prBaseBranch ? { prBaseBranch: state.prBaseBranch } : {}),
+      }
+      void (async () => {
+        try {
+          const targetConflicts = await api.git.checkTargetConflicts(path, targetOptions).catch(() => null)
+          if (token !== targetConflictToken) return
+          if (store.getState().operation !== null) return
+          const current = settings()
+          const latestRepoConfig = conflictPreventionFor(current, repoKey)
+          store.setState({
+            targetConflicts: current.predictTargetConflicts && latestRepoConfig.enabled ? targetConflicts : null,
+          })
+        } catch {
+          // Background prediction never surfaces as a load error.
+        }
+      })()
     }
 
-    void (async () => {
-      try {
-        const [targetConflicts, overlaps] = await Promise.all([
-          runTarget ? api.git.checkTargetConflicts(path, targetOptions).catch(() => null) : Promise.resolve(null),
-          runOverlaps ? api.git.detectOverlaps(path).catch(() => null) : Promise.resolve(null),
-        ])
-        if (token !== conflictToken) return
-        if (store.getState().operation !== null) return
-        const current = settings()
-        const latestRepoConfig = conflictPreventionFor(current, repoKey)
-        const nextPatch: Partial<RepoState> = {}
-        if (runTarget) nextPatch.targetConflicts = current.predictTargetConflicts && latestRepoConfig.enabled ? targetConflicts : null
-        if (runOverlaps) nextPatch.overlaps = current.previewFeatures.overlappingLinesWarning ? overlaps : null
-        if (Object.keys(nextPatch).length > 0) store.setState(nextPatch)
-      } catch {
-        // Background prediction never surfaces as a load error.
-      }
-    })()
+    if (runOverlaps) {
+      const token = ++overlapToken
+      void (async () => {
+        try {
+          const overlaps = await api.git.detectOverlaps(path).catch(() => null)
+          if (token !== overlapToken) return
+          if (store.getState().operation !== null) return
+          const current = settings()
+          store.setState({
+            overlaps: current.previewFeatures.overlappingLinesWarning ? overlaps : null,
+          })
+        } catch {
+          // Background prediction never surfaces as a load error.
+        }
+      })()
+    }
   }
 
   return store

@@ -1,11 +1,10 @@
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
-import { onTestFinished } from 'vitest'
-import { describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, onTestFinished } from 'vitest'
 import type { GitProgress } from '../src/types'
 import { createTag, deleteTag, pushTags } from '../src/git/tag'
 import { GitError } from '../src/git/repo'
-import { createTempRepo, type TestRepo } from './helpers'
+import { createRepoTemplate, type RepoTemplate, type TestRepo } from './helpers'
 
 /** Trimmed git output, for comparisons. */
 const out = (r: TestRepo, args: string[]): Promise<string> => r.git(args).then((text) => text.trimEnd())
@@ -14,13 +13,24 @@ const head = (r: TestRepo): Promise<string> => out(r, ['rev-parse', 'HEAD'])
 
 const tags = (r: TestRepo): Promise<string[]> => out(r, ['tag', '-l']).then((text) => text.split('\n').filter(Boolean))
 
+let fixtureTemplate: RepoTemplate | null = null
+
+beforeAll(async () => {
+  fixtureTemplate = await createRepoTemplate(async (r) => {
+    await r.write('a.txt', 'one\n')
+    await r.commit('first')
+    await r.write('a.txt', 'two\n')
+    await r.commit('second')
+  })
+})
+
+afterAll(async () => {
+  await fixtureTemplate?.cleanup()
+  fixtureTemplate = null
+})
+
 async function fixture(): Promise<TestRepo> {
-  const r = await createTempRepo()
-  await r.write('a.txt', 'one\n')
-  await r.commit('first')
-  await r.write('a.txt', 'two\n')
-  await r.commit('second')
-  return r
+  return fixtureTemplate!.clone()
 }
 
 /** A bare sibling repository added as a remote. No network involved. */

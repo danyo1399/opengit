@@ -98,6 +98,9 @@ export async function launchApp(options: LaunchOptions = {}): Promise<LaunchedAp
     cwd: projectDir,
     env,
   })
+  const mainPid = app.process().pid
+  const screenshotDir = path.join(projectDir, 'tests/.screenshots')
+  const close = makeCloser(app, mainPid, userDataDir, !options.userDataDir)
   try {
     const page = await app.firstWindow()
     if (!page) throw new Error('opengit opened no window')
@@ -107,7 +110,6 @@ export async function launchApp(options: LaunchOptions = {}): Promise<LaunchedAp
     })
     await page.waitForLoadState('domcontentloaded')
 
-    const screenshotDir = path.join(projectDir, 'tests/.screenshots')
     return {
       page,
       electron: app,
@@ -118,14 +120,10 @@ export async function launchApp(options: LaunchOptions = {}): Promise<LaunchedAp
         await page.screenshot({ path: file })
         return file
       },
-      async close() {
-        await app.close()
-        // A profile the test supplied is the test's to remove, e.g. with its fixture.
-        if (!options.userDataDir) await fs.rm(userDataDir, { recursive: true, force: true })
-      },
+      close,
     }
   } catch (error) {
-    await app.close().catch(() => undefined)
+    await close().catch(() => undefined)
     throw error
   }
 }
@@ -142,6 +140,110 @@ export const isAlive = (pid: number): boolean => {
   }
 }
 
+/** Collect all descendant PIDs of `rootPid` on POSIX systems. */
+async function descendantPids(rootPid: number | undefined): Promise<number[]> {
+  if (process.platform === 'win32' || !rootPid || rootPid <= 0) return []
+  try {
+    const { stdout } = await run('ps', ['-axo', 'pid=,ppid='])
+    const childrenByParent = new Map<number, number[]>()
+    for (const line of stdout.split('\n')) {
+      const match = /^\s*(\d+)\s+(\d+)\s*$/.exec(line)
+      if (!match) continue
+      const pid = Number(match[1])
+      const ppid = Number(match[2])
+      if (pid <= 0 || pid === process.pid) continue
+      let list = childrenByParent.get(ppid)
+      if (!list) {
+        list = []
+        childrenByParent.set(ppid, list)
+      }
+      list.push(pid)
+    }
+    const result: number[] = []
+    const seen = new Set<number>([rootPid])
+    const queue = [rootPid]
+    while (queue.length > 0) {
+      const current = queue.shift()!
+      for (const child of childrenByParent.get(current) ?? []) {
+        if (seen.has(child)) continue
+        seen.add(child)
+        result.push(child)
+        queue.push(child)
+      }
+    }
+    return result
+  } catch {
+    return []
+  }
+}
+
+function killQuietly(pid: number, signal: NodeJS.Signals): void {
+  try {
+    process.kill(pid, signal)
+  } catch {
+    /* already gone */
+  }
+}
+
+async function raceTimeout<T>(promise: Promise<T>, ms: number): Promise<{ timedOut: boolean; value?: T }> {
+  let timer: NodeJS.Timeout | undefined
+  try {
+    return await Promise.race([
+      promise.then((value) => ({ timedOut: false, value })),
+      new Promise<{ timedOut: true }>((resolve) => {
+        timer = setTimeout(() => resolve({ timedOut: true }), ms)
+      }),
+    ])
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+}
+
+function makeCloser(
+  app: ElectronApplication,
+  mainPid: number | undefined,
+  userDataDir: string,
+  removeUserDataDir: boolean,
+): () => Promise<void> {
+  let closed = false
+  return async () => {
+    if (closed) return
+    closed = true
+    try {
+      const outcome = await raceTimeout(
+        app.close().then(
+          () => true,
+          () => false,
+        ),
+        8_000,
+      )
+      if (outcome.timedOut || outcome.value === false) {
+        for (const pid of await descendantPids(mainPid)) killQuietly(pid, 'SIGKILL')
+        if (mainPid) killQuietly(mainPid, 'SIGKILL')
+        await raceTimeout(app.close().catch(() => undefined), 2_000)
+      }
+      await releaseDataFolder(userDataDir).catch(() => undefined)
+    } finally {
+      if (removeUserDataDir) await fs.rm(userDataDir, { recursive: true, force: true })
+    }
+  }
+}
+
+/**
+ * Simulate an abrupt Electron crash (`SIGKILL`) while reaping any descendants
+ * (such as `node-pty` child scripts) and waiting for the profile lock to clear.
+ */
+export async function crashApp(launched: LaunchedApp): Promise<void> {
+  const mainPid = launched.electron.process().pid
+  const descendants = await descendantPids(mainPid)
+  if (mainPid) killQuietly(mainPid, 'SIGKILL')
+  for (const pid of descendants) killQuietly(pid, 'SIGKILL')
+  if (mainPid) {
+    await waitFor(() => !isAlive(mainPid), (dead) => dead, 'the crashed app process to exit', 5_000).catch(() => undefined)
+  }
+  await releaseDataFolder(launched.userDataDir).catch(() => undefined)
+}
+
 /**
  * Wait until nothing uses `folder` as its data folder, as the next app to run
  * there needs its lock back: a copy started while the last one's helpers are
@@ -151,6 +253,7 @@ export const isAlive = (pid: number): boolean => {
  * macOS and Linux only: it reads the processes' command lines.
  */
 export async function releaseDataFolder(folder: string): Promise<void> {
+  if (process.platform === 'win32') return
   const using = async (): Promise<number[]> => {
     const { stdout } = await run('ps', ['-axo', 'pid=,command='])
     return stdout

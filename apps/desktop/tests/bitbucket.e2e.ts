@@ -171,6 +171,7 @@ describe('Bitbucket pull requests, through the REST API', () => {
     await own.click({ button: 'right' })
     await page.getByRole('menuitem', { name: 'Check out feature/answer' }).click()
     await waitFor(() => fixture.git(['branch', '--show-current']).trim(), (name) => name === 'feature/answer', 'the branch of the pull request to be checked out')
+    await expect.poll(() => page.getByTestId('toolbar-branch').getAttribute('aria-label')).toBe('branch: feature/answer')
 
     // A new one from the branch, made by the API as its definition takes it.
     await page.getByRole('button', { name: 'Create pull request' }).click()

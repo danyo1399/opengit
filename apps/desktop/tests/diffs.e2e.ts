@@ -178,6 +178,7 @@ describe('staging and discarding parts of files', () => {
     expect(await quickBtn.getAttribute('aria-label')).toBe('Stage this line')
     await quickBtn.click()
     await waitFor(() => fixture.git(['show', ':big.txt']), (text) => text.includes('new A') && !text.includes('new B'), 'new A to be staged')
+    await expect.poll(() => added(page, 'new A').count()).toBe(0)
 
     // Switch to Split view and quick-stage the remaining line ('new B').
     await page.getByRole('radio', { name: 'Split view' }).click()
@@ -899,7 +900,7 @@ describe('acting on commits and branches', () => {
     expect(fixture.git(['rev-parse', 'heavy^{commit}']).trim()).toBe(first)
 
     // A worktree on a new branch made at the commit.
-    const folder = fixture.path('../commit-worktree')
+    const folder = fixture.path('commit-worktree')
     await menu('Create worktree from this commit…')
     dialog = page.getByRole('dialog')
     await dialog.getByRole('textbox', { name: 'Folder' }).fill(folder)

@@ -87,12 +87,15 @@ describe('the menu of a branch label in the graph', () => {
     await form.getByRole('button', { name: 'Save message' }).click()
     await waitFor(async () => subjects(fixture), (list) => list[0] === 'Add c, properly', 'the reworded commit')
     expect(subjects(fixture)).toEqual(['Add c, properly', 'Add b', 'Add a', 'Base'])
+    await page.locator('[data-testid="graph-row"]', { hasText: 'Add c, properly' }).waitFor()
 
     const b = fixture.git(['rev-parse', 'HEAD~1']).trim()
     await page.locator(`[data-testid="graph-row"][data-sha="${b}"]`).click({ button: 'right' })
     await page.getByRole('menuitem', { name: 'Move commit down' }).click()
     await waitFor(async () => subjects(fixture), (list) => list[1] === 'Add a', 'the commit moved down')
     expect(subjects(fixture)).toEqual(['Add c, properly', 'Add a', 'Add b', 'Base'])
+    const movedTip = fixture.git(['rev-parse', 'HEAD']).trim()
+    await page.locator(`[data-testid="graph-row"][data-sha="${movedTip}"]`).waitFor()
 
     await label.click({ button: 'right' })
     await page.getByRole('menuitem', { name: 'Drop commit…' }).click()

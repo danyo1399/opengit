@@ -1,11 +1,10 @@
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
-import { onTestFinished } from 'vitest'
-import { describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, onTestFinished } from 'vitest'
 import type { Worktree } from '../src/types'
 import { addWorktree, listWorktrees, pruneWorktrees, removeWorktree } from '../src/git/worktree'
 import { GitError } from '../src/git/repo'
-import { createTempRepo, type TestRepo } from './helpers'
+import { createRepoTemplate, createTempRepo, type RepoTemplate, type TestRepo } from './helpers'
 
 /** Trimmed git output, for comparisons. */
 const out = (r: TestRepo, args: string[], cwd?: string): Promise<string> =>
@@ -13,14 +12,25 @@ const out = (r: TestRepo, args: string[], cwd?: string): Promise<string> =>
 
 const head = (r: TestRepo): Promise<string> => out(r, ['rev-parse', 'HEAD'])
 
+let fixtureTemplate: RepoTemplate | null = null
+
+beforeAll(async () => {
+  fixtureTemplate = await createRepoTemplate(async (r) => {
+    await r.write('a.txt', 'one\n')
+    await r.commit('first')
+    await r.write('a.txt', 'two\n')
+    await r.commit('second')
+    await r.git(['branch', 'feature', 'HEAD~1'])
+  })
+})
+
+afterAll(async () => {
+  await fixtureTemplate?.cleanup()
+  fixtureTemplate = null
+})
+
 async function fixture(): Promise<TestRepo> {
-  const r = await createTempRepo()
-  await r.write('a.txt', 'one\n')
-  await r.commit('first')
-  await r.write('a.txt', 'two\n')
-  await r.commit('second')
-  await r.git(['branch', 'feature', 'HEAD~1'])
-  return r
+  return fixtureTemplate!.clone()
 }
 
 /** A sibling directory for a worktree, removed when the test ends. */

@@ -160,6 +160,10 @@ export async function openAgentStatus(id: string, hooks?: AgentHooks): Promise<{
 /** Stop reading a session's notes, and take them and its settings away. */
 export function closeAgentStatus(id: string): void {
   watching.delete(id)
+  if (watching.size === 0 && folderWatcher) {
+    folderWatcher.close()
+    folderWatcher = null
+  }
   void fs.rm(noteOf(id), { force: true })
   void fs.rm(settingsOf(id), { force: true })
 }
