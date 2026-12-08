@@ -419,6 +419,8 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
   const activeSessionIdRef = useRef<string | null>(activeChatSessionId)
   const justCreatedIdRef = useRef<string | null>(null)
   const prevAiKeyRef = useRef(aiSettingsKey)
+  const prevRepoPathRef = useRef(repoPath)
+  const prevChatModelPrefRef = useRef(JSON.stringify(aiSettings.chatModel))
   const prefilledLaunchNonceRef = useRef<number | null>(null)
   const handledLaunchNonceRef = useRef<number | null>(null)
   const launchTokenRef = useRef(0)
@@ -454,6 +456,11 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
   useEffect(() => {
     let current = true
     setError(null)
+    const repoChanged = prevRepoPathRef.current !== repoPath
+    const chatModelPrefKey = JSON.stringify(aiSettings.chatModel)
+    const chatModelPrefChanged = prevChatModelPrefRef.current !== chatModelPrefKey
+    prevRepoPathRef.current = repoPath
+    prevChatModelPrefRef.current = chatModelPrefKey
     api.chat.list(repoPath).then(
       (list) => {
         if (!current) return
@@ -461,8 +468,9 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
         setModels(list.models)
         setDefaultModel(list.defaultModel)
         setDraftModel((prev) => {
+          if (repoChanged || chatModelPrefChanged) return null
           if (prev && list.models.some((m) => m.provider === prev.provider && m.id === prev.id)) return prev
-          return list.defaultModel
+          return null
         })
         setListLoaded(true)
       },
@@ -476,6 +484,10 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
       current = false
     }
   }, [repoPath, aiSettingsKey])
+
+  useEffect(() => {
+    setDraftModel(null)
+  }, [activeChatSessionId])
 
   useEffect(() => {
     const aiChanged = prevAiKeyRef.current !== aiSettingsKey
@@ -514,6 +526,10 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
       current = false
     }
   }, [repoPath, activeChatSessionId, aiSettingsKey])
+
+  useAppEvent('chat:defaultModel', ({ model }) => {
+    setDefaultModel(model)
+  })
 
   useAppEvent('chat:event', ({ cwd, sessionId, event }) => {
     if (!samePath(cwd, repoPath) || sessionId !== activeSessionIdRef.current) return
@@ -620,6 +636,7 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
           chatLaunchRequest.promptFeature ? { promptFeature: chatLaunchRequest.promptFeature } : undefined,
         )
         if (launchTokenRef.current !== token) return
+        setDraftModel(null)
         justCreatedIdRef.current = created.id
         activeSessionIdRef.current = created.id
         adopt(created, false)
@@ -766,6 +783,7 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
       let targetId = activeSessionIdRef.current
       if (!targetId) {
         const created = await api.chat.create(repoPath, activeModel ? { provider: activeModel.provider, id: activeModel.id } : null)
+        setDraftModel(null)
         justCreatedIdRef.current = created.id
         activeSessionIdRef.current = created.id
         adopt(created, false)
@@ -975,6 +993,7 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
   const startNewSession = () => {
     launchTokenRef.current++
     setError(null)
+    setDraftModel(null)
     activeSessionIdRef.current = null
     setActiveChatSession(null)
     clearChatContext()

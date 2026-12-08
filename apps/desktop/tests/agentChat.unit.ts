@@ -35,7 +35,18 @@ import {
   type AgentSessionSummary,
   type AgentTranscript,
 } from '../src/shared/agentChat'
-import { DEFAULT_SETTINGS, isAiConfigured, isChatModelDisabled, isProviderUsable, mergeSettings, normalizeAiSettings, slugifyProviderId } from '../src/shared/settings'
+import {
+  CHAT_MODEL_LAST_USED,
+  DEFAULT_SETTINGS,
+  isAiConfigured,
+  isChatModelDisabled,
+  isExplicitModelRef,
+  isProviderUsable,
+  mergeSettings,
+  normalizeAiSettings,
+  slugifyProviderId,
+} from '../src/shared/settings'
+import type { AiSettings } from '../src/shared/types'
 
 const fold = (events: AgentChatEvent[], start: AgentTranscript = EMPTY_TRANSCRIPT) => events.reduce(applyAgentChatEvent, start)
 
@@ -628,6 +639,28 @@ describe('AI settings normalization and migration', () => {
     const clearedUndefined = mergeSettings(unrelatedPatch, { ai: { promptOverrides: undefined } })
     expect(clearedUndefined.ai.promptOverrides).toBeUndefined()
     expect('promptOverrides' in clearedUndefined.ai).toBe(false)
+  })
+
+  it('normalizes, merges, and classifies chatModel="last"', () => {
+    const normalized = normalizeAiSettings({
+      providers: [],
+      defaultModel: { provider: 'local', id: 'alpha' },
+      chatModel: CHAT_MODEL_LAST_USED,
+    })
+    expect(normalized.chatModel).toBe('last')
+    expect(isExplicitModelRef(normalized.chatModel)).toBe(false)
+    expect(isExplicitModelRef({ provider: 'local', id: 'alpha' })).toBe(true)
+    expect(isExplicitModelRef(null)).toBe(false)
+
+    const invalid = normalizeAiSettings({
+      providers: [],
+      defaultModel: null,
+      chatModel: 'something-invalid',
+    })
+    expect(invalid.chatModel).toBeNull()
+
+    const merged = mergeSettings(DEFAULT_SETTINGS, { ai: { chatModel: 'last' } })
+    expect(merged.ai.chatModel).toBe('last')
   })
 })
 
@@ -1586,6 +1619,262 @@ describe('createAgentChatApi multi-session manager and persistence', () => {
       { tool: 'bash-first', result: { block: true, reason: 'Tool "bash" is not available in read-only mode.' } },
       { tool: 'bash-second', result: { block: true, reason: 'Tool "bash" is not available in read-only mode.' } },
     ])
+  })
+
+  function createMultiModelMockBackend(initialAi: AiSettings) {
+    let settings = initialAi
+    const allModels: AgentModelInfo[] = [
+      { provider: 'local', providerName: 'Local', id: 'alpha', name: 'Alpha', images: true },
+      { provider: 'local', providerName: 'Local', id: 'beta', name: 'Beta', images: true },
+      { provider: 'local', providerName: 'Local', id: 'gamma', name: 'Gamma', images: true },
+    ]
+    const enabledChatModels = () => allModels.filter((m) => !isChatModelDisabled(settings, m))
+    const resolveForChat = (preferred?: { provider: string; id: string } | null): AgentModelInfo | null => {
+      const enabled = enabledChatModels()
+      const candidates = [preferred, settings.defaultModel]
+      for (const ref of candidates) {
+        if (!ref) continue
+        const match = enabled.find((m) => m.provider === ref.provider && m.id === ref.id)
+        if (match) return match
+      }
+      return enabled[0] ?? null
+    }
+
+    const backend: AiBackend = {
+      listCatalogProviders: async () => [],
+      listAvailableModels: async () => allModels,
+      listChatModels: async () => enabledChatModels(),
+      resolveModel: async (preferred) => {
+        const candidates = [preferred, settings.defaultModel]
+        for (const ref of candidates) {
+          if (!ref) continue
+          const match = allModels.find((m) => m.provider === ref.provider && m.id === ref.id)
+          if (match) return match
+        }
+        return allModels[0] ?? null
+      },
+      complete: async () => ({ text: JSON.stringify({ sessionName: 'Mock Chat' }), model: allModels[0] }),
+      runReadOnlyTask: async () => ({ text: '', model: allModels[0] }),
+      syncSettings: async (next) => {
+        settings = next
+      },
+      shutdown: () => undefined,
+      createChatSession: async (sessionOpts) => {
+        let currentModel = resolveForChat(sessionOpts.preferredModel)
+        const listeners = new Set<(event: AgentChatSessionEvent) => void>()
+        const emit = (event: AgentChatSessionEvent) => {
+          for (const listener of listeners) listener(event)
+        }
+        return {
+          get model() {
+            return currentModel
+          },
+          get isStreaming() {
+            return false
+          },
+          subscribe: (listener) => {
+            listeners.add(listener)
+            return () => listeners.delete(listener)
+          },
+          prepareAttachments: async () => ({ text: '', images: [], shown: [] }),
+          prompt: async (message) => {
+            emit({ type: 'text', delta: `Reply: ${message}` })
+            emit({ type: 'message_end' })
+            emit({ type: 'settled', aborted: false })
+          },
+          steer: async () => undefined,
+          abort: async () => undefined,
+          setModel: async (provider, id) => {
+            const found = enabledChatModels().find((m) => m.provider === provider && m.id === id)
+            if (!found) throw new Error(`Model unavailable: ${provider}/${id}`)
+            currentModel = found
+            return found
+          },
+          syncModel: async (preferred) => {
+            if (currentModel && !isChatModelDisabled(settings, currentModel)) return
+            currentModel = resolveForChat(preferred)
+          },
+          dispose: () => undefined,
+        }
+      },
+    }
+    return {
+      backend,
+      models: allModels,
+      updateAi: (next: AiSettings) => {
+        settings = next
+      },
+    }
+  }
+
+  it('tracks, resolves, and persists the last model used across sessions, cwds, and restarts', async () => {
+    const storageDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-chat-last-model-'))
+    const chats: ReturnType<typeof createAgentChatApi>[] = []
+    cleanups.push(async () => {
+      for (const c of chats) {
+        c.shutdown()
+        await c.flush()
+      }
+      await fs.rm(storageDir, { recursive: true, force: true })
+    })
+
+    const initialAi: AiSettings = {
+      providers: [],
+      defaultModel: { provider: 'local', id: 'alpha' },
+      chatModel: 'last',
+    }
+    const mock = createMultiModelMockBackend(initialAi)
+    const defaultModelEvents: Array<AgentModelInfo | null> = []
+
+    const chat1 = createAgentChatApi({
+      backend: mock.backend,
+      initialSettings: initialAi,
+      storageDir: () => storageDir,
+      emitEvent: (name, payload) => {
+        if (name === 'chat:defaultModel') {
+          defaultModelEvents.push((payload as { model: AgentModelInfo | null }).model)
+        }
+      },
+    })
+    chats.push(chat1)
+
+    const cwdA = '/tmp/repo-last-a'
+    const cwdB = '/tmp/repo-last-b'
+
+    // 1. With no prior usage, chatModel: 'last' falls back to defaultModel (alpha).
+    const initialList = await chat1.api.list(cwdA)
+    expect(initialList.defaultModel?.id).toBe('alpha')
+    const draft1 = await chat1.api.create(cwdA)
+    expect(draft1.model?.id).toBe('alpha')
+
+    // 2. Prompting with beta records beta, emits chat:defaultModel, and carries across list/create/reset and another cwd.
+    const betaSession = await chat1.api.create(cwdA, { provider: 'local', id: 'beta' })
+    expect(betaSession.model?.id).toBe('beta')
+    await chat1.api.prompt(cwdA, 'hello with beta', [], betaSession.id)
+    expect(defaultModelEvents.at(-1)?.id).toBe('beta')
+
+    expect((await chat1.api.list(cwdB)).defaultModel?.id).toBe('beta')
+    expect((await chat1.api.create(cwdB)).model?.id).toBe('beta')
+    expect((await chat1.api.reset(cwdA)).model?.id).toBe('beta')
+
+    // 3. setModel updates last-used model to gamma and emits chat:defaultModel.
+    await chat1.api.setModel(cwdA, 'local', 'gamma', betaSession.id)
+    expect(defaultModelEvents.at(-1)?.id).toBe('gamma')
+    expect((await chat1.api.list(cwdA)).defaultModel?.id).toBe('gamma')
+    expect((await chat1.api.create(cwdA)).model?.id).toBe('gamma')
+
+    // 4. Persists across restart even after deleting prior sessions.
+    await chat1.api.delete(cwdA, betaSession.id)
+    chat1.shutdown()
+    await chat1.flush()
+
+    const chat2 = createAgentChatApi({
+      backend: mock.backend,
+      initialSettings: initialAi,
+      storageDir: () => storageDir,
+      emitEvent: () => undefined,
+    })
+    chats.push(chat2)
+    expect((await chat2.api.list(cwdA)).defaultModel?.id).toBe('gamma')
+    expect((await chat2.api.create(cwdA)).model?.id).toBe('gamma')
+
+    // 5. Fallback when last-used model (gamma) is disabled: falls back to defaultModel (alpha), not models[0] (unless alpha is disabled too -> beta).
+    const gammaDisabled: AiSettings = { ...initialAi, defaultModel: { provider: 'local', id: 'beta' }, chatDisabledModels: ['local/gamma'] }
+    mock.updateAi(gammaDisabled)
+    await chat2.syncSettings(gammaDisabled)
+    expect((await chat2.api.list(cwdA)).defaultModel?.id).toBe('beta')
+
+    const gammaAndBetaDisabled: AiSettings = { ...gammaDisabled, chatDisabledModels: ['local/gamma', 'local/beta'] }
+    mock.updateAi(gammaAndBetaDisabled)
+    await chat2.syncSettings(gammaAndBetaDisabled)
+    expect((await chat2.api.list(cwdA)).defaultModel?.id).toBe('alpha')
+  })
+
+  it('seeds last-used model from existing session history when state.json is absent, and tracks usage while on default', async () => {
+    const storageDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-chat-last-seed-'))
+    const chats: ReturnType<typeof createAgentChatApi>[] = []
+    cleanups.push(async () => {
+      for (const c of chats) {
+        c.shutdown()
+        await c.flush()
+      }
+      await fs.rm(storageDir, { recursive: true, force: true })
+    })
+
+    // Seed index.json without state.json (simulating upgrade from earlier version).
+    await fs.writeFile(
+      path.join(storageDir, 'index.json'),
+      JSON.stringify([
+        {
+          id: 'old-session',
+          cwd: '/tmp/repo-seed',
+          title: 'Old',
+          titleManual: false,
+          createdAt: 100,
+          updatedAt: 100,
+          archived: false,
+          unread: false,
+          model: { provider: 'local', providerName: 'Local', id: 'alpha', name: 'Alpha', images: true },
+          messageCount: 1,
+        },
+        {
+          id: 'newer-session',
+          cwd: '/tmp/repo-seed',
+          title: 'Newer',
+          titleManual: false,
+          createdAt: 200,
+          updatedAt: 200,
+          archived: false,
+          unread: false,
+          model: { provider: 'local', providerName: 'Local', id: 'beta', name: 'Beta', images: true },
+          messageCount: 1,
+        },
+      ]),
+      'utf8',
+    )
+
+    const aiLast: AiSettings = {
+      providers: [],
+      defaultModel: { provider: 'local', id: 'alpha' },
+      chatModel: 'last',
+    }
+    const mock1 = createMultiModelMockBackend(aiLast)
+    const chat1 = createAgentChatApi({
+      backend: mock1.backend,
+      initialSettings: aiLast,
+      storageDir: () => storageDir,
+      emitEvent: () => undefined,
+    })
+    chats.push(chat1)
+    expect((await chat1.api.list('/tmp/repo-seed')).defaultModel?.id).toBe('beta')
+    chat1.shutdown()
+    await chat1.flush()
+
+    // Tracking while chatModel is null ("Same as default"): switching to 'last' uses the recently used model.
+    const storageDir2 = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-chat-last-track-'))
+    cleanups.push(async () => fs.rm(storageDir2, { recursive: true, force: true }))
+    const aiDefault: AiSettings = {
+      providers: [],
+      defaultModel: { provider: 'local', id: 'alpha' },
+      chatModel: null,
+    }
+    const mock2 = createMultiModelMockBackend(aiDefault)
+    const chat2 = createAgentChatApi({
+      backend: mock2.backend,
+      initialSettings: aiDefault,
+      storageDir: () => storageDir2,
+      emitEvent: () => undefined,
+    })
+    chats.push(chat2)
+
+    const s = await chat2.api.create('/tmp/repo-track', { provider: 'local', id: 'gamma' })
+    await chat2.api.prompt('/tmp/repo-track', 'prompt while on default', [], s.id)
+    expect((await chat2.api.list('/tmp/repo-track')).defaultModel?.id).toBe('alpha')
+
+    const switchedToLast: AiSettings = { ...aiDefault, chatModel: 'last' }
+    mock2.updateAi(switchedToLast)
+    await chat2.syncSettings(switchedToLast)
+    expect((await chat2.api.list('/tmp/repo-track')).defaultModel?.id).toBe('gamma')
   })
 })
 

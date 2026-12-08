@@ -150,12 +150,15 @@ export type AiPromptFeatureKey = Exclude<AiPromptOverrideKey, 'global'>
 /** Custom system prompt instructions configured globally and per AI feature. */
 export type AiPromptOverrides = Partial<Record<AiPromptOverrideKey, string>>
 
+/** Default model preference for Agent chat: an explicit model, `'last'` (last model used), or `null` (same as default). */
+export type AiChatModelSetting = AiModelRef | 'last' | null
+
 export interface AiSettings {
   providers: AiProviderConfig[]
   /** Default model for AI tasks (commit messages, explanations, conflict resolution) and chat fallback. */
   defaultModel: AiModelRef | null
-  /** Optional default model specifically for agent chat; falls back to `defaultModel`. */
-  chatModel: AiModelRef | null
+  /** Optional default model specifically for agent chat (`AiModelRef`), `'last'` for last model used, or `null` to fall back to `defaultModel`. */
+  chatModel: AiChatModelSetting
   /** Models turned off for agent chat, as `provider/modelId` keys. They stay usable for other AI tasks. */
   chatDisabledModels?: string[]
   /** Optional global and per-feature custom instructions appended to AI system prompts. */
@@ -853,6 +856,8 @@ export interface AppEvents {
   'chat:event': { cwd: string; sessionId: string; event: AgentChatEvent }
   /** Committed agent chat sessions for the checkout at `cwd` changed. */
   'chat:sessions': { cwd: string; sessions: AgentSessionSummary[] }
+  /** Effective default Agent chat model changed (e.g. when `chatModel` is `'last'`). */
+  'chat:defaultModel': { model: AgentModelInfo | null }
   /** An operating system notification was clicked; navigate to its source. */
   'notification:clicked': { id: string }
   /** Which GitHub hosts count was asked of `gh`, and answered. */

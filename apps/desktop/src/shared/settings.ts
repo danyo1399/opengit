@@ -2,6 +2,7 @@ import type {
   AgentConfig,
   AgentSettings,
   AiApiProtocol,
+  AiChatModelSetting,
   AiCustomModel,
   AiModelRef,
   AiProviderConfig,
@@ -99,6 +100,14 @@ export const DEFAULT_AI_SETTINGS: AiSettings = {
   providers: [],
   defaultModel: null,
   chatModel: null,
+}
+
+/** Sentinel value for `AiSettings.chatModel` meaning "reuse the last model used in Agent chat". */
+export const CHAT_MODEL_LAST_USED = 'last' as const
+
+/** Whether an `AiChatModelSetting` is an explicit `AiModelRef` (as opposed to `null` or `'last'`). */
+export function isExplicitModelRef(value: AiChatModelSetting | undefined): value is AiModelRef {
+  return value !== null && value !== undefined && typeof value === 'object'
 }
 
 export type GraphColumnKey = 'showRefs' | 'showGraph' | 'showMessage' | 'showAuthor' | 'showDate' | 'showSha'
@@ -219,6 +228,11 @@ function validModelRef(value: unknown): AiModelRef | null {
   return { provider: provider.trim(), id: id.trim() }
 }
 
+function validChatModelSetting(value: unknown): AiChatModelSetting {
+  if (value === CHAT_MODEL_LAST_USED) return CHAT_MODEL_LAST_USED
+  return validModelRef(value)
+}
+
 function normalizeCustomModel(raw: unknown): AiCustomModel | null {
   if (!raw || typeof raw !== 'object') return null
   const item = raw as Record<string, unknown>
@@ -299,7 +313,7 @@ export function normalizeAiSettings(raw: unknown, options: { decryptedKeys?: Rec
     return {
       providers,
       defaultModel: validModelRef(obj.defaultModel),
-      chatModel: validModelRef(obj.chatModel),
+      chatModel: validChatModelSetting(obj.chatModel),
       ...(chatDisabledModels ? { chatDisabledModels } : {}),
       ...(promptOverrides ? { promptOverrides } : {}),
     }

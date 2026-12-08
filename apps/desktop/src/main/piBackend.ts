@@ -8,7 +8,7 @@
 import { existsSync, promises as fs } from 'node:fs'
 import type { AgentSessionEvent, ExtensionFactory, ModelRuntime, ProviderConfig } from '@earendil-works/pi-coding-agent'
 import { toolOutput, toolSummary, type AgentChatEvent, type AgentModelInfo } from '../shared/agentChat'
-import { DEFAULT_AI_SETTINGS, isChatModelDisabled, isProviderUsable } from '../shared/settings'
+import { DEFAULT_AI_SETTINGS, isChatModelDisabled, isExplicitModelRef, isProviderUsable } from '../shared/settings'
 import type { AiCatalogProvider, AiCustomModel, AiModelRef, AiSettings } from '../shared/types'
 import { readAttachments, type AttachmentImageTools } from './agentAttachments'
 import type { AgentChatSessionEvent, AgentChatSessionHandle, AiBackend, AiCompleteOptions, AiCompleteResult, AiReadOnlyTaskOptions, CreateChatSessionOptions } from './aiBackend'
@@ -396,6 +396,9 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
     return models
   }
 
+  const configuredChatModel = (): AiModelRef | null =>
+    isExplicitModelRef(currentSettings.chatModel) ? currentSettings.chatModel : null
+
   function resolveRawModel(runtime: ModelRuntime, preferred?: AiModelRef | null, skipChatDisabled = false): RawModelLike | null {
     const candidates: Array<AiModelRef | null | undefined> = [preferred, currentSettings.defaultModel]
     for (const ref of candidates) {
@@ -690,7 +693,7 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
     }
 
     const gitTool = createReadOnlyGitTool(sessionOptions.cwd, sdk.truncateHead)
-    const initialModel = resolveRawModel(runtime, sessionOptions.preferredModel ?? currentSettings.chatModel, true)
+    const initialModel = resolveRawModel(runtime, sessionOptions.preferredModel ?? configuredChatModel(), true)
     const { session: agent } = await sdk.createAgentSession({
       cwd: sessionOptions.cwd,
       agentDir,
@@ -802,7 +805,7 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
             return
           }
         }
-        const next = resolveRawModel(runtime, preferred ?? currentSettings.chatModel, true)
+        const next = resolveRawModel(runtime, preferred ?? configuredChatModel(), true)
         if (next) await agent.setModel(next as never)
       },
       setReadOnly(nextReadOnly) {

@@ -343,4 +343,96 @@ describe('AI assistance', () => {
       await endpoint.close()
     }
   })
+
+  test('supports "Last model used" for Agent chat across new chats and app restarts', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+      await fs.mkdir(f.path('user-data'), { recursive: true })
+    })
+    const userDataDir = fixture.path('user-data')
+    const endpoint = await standInAi((prompt) => {
+      if (prompt.includes('Generate sessionName')) return JSON.stringify({ sessionName: 'Model test' })
+      return 'Reply from stand-in.'
+    }, 'openai')
+    try {
+      app = await launchApp({ openPath: fixture.dir, userDataDir })
+      const { page } = app
+      await page.getByTestId('repo-view').waitFor()
+
+      const saved = await page.evaluate(
+        (baseUrl) =>
+          window.opengit.invoke('app.updateSettings', [
+            {
+              ai: {
+                providers: [
+                  {
+                    id: 'standin',
+                    name: 'Stand-in',
+                    kind: 'custom',
+                    enabled: true,
+                    api: 'openai-completions',
+                    baseUrl,
+                    apiKey: '',
+                    models: [
+                      { id: 'alpha', name: 'Alpha', images: true },
+                      { id: 'beta', name: 'Beta', images: true },
+                    ],
+                  },
+                ],
+                defaultModel: { provider: 'standin', id: 'alpha' },
+                chatModel: null,
+              },
+            },
+          ]),
+        endpoint.url,
+      )
+      expect(saved).toMatchObject({ ok: true })
+
+      // Select "Last model used" in Preferences › AI › Agent chat model.
+      await page.getByRole('tablist', { name: 'Open repositories' }).getByRole('button', { name: 'Preferences', exact: true }).click()
+      await page.getByTestId('preferences').waitFor()
+      await page.locator('.og-pref__nav').getByRole('button', { name: 'AI', exact: true }).click()
+      await page.getByTestId('preferences-ai').waitFor()
+
+      const chatModelSelect = page.getByTestId('ai-chat-model')
+      await chatModelSelect.locator('option[value="last"]').waitFor({ state: 'attached' })
+      await expect.poll(() => chatModelSelect.locator('option[value="last"]').textContent()).toBe('Last model used')
+      await chatModelSelect.selectOption('last')
+      await expect.poll(() => chatModelSelect.inputValue()).toBe('last')
+      await waitFor(
+        () => page.evaluate(() => window.opengit.invoke<{ ai: { chatModel: unknown } }>('app.getSettings', [])),
+        (res) => res.ok && res.value.ai.chatModel === 'last',
+        'chatModel="last" to be persisted',
+      )
+
+      // Open Agent chat, switch from default (alpha) to beta, and send a prompt.
+      await page.locator('[data-tab-id^="repo:"]').first().click()
+      await page.getByTestId('toolbar-chat').click()
+      await page.getByTestId('chat-panel').waitFor()
+      const modelPicker = page.getByTestId('chat-model')
+      await expect.poll(() => modelPicker.inputValue()).toBe('standin/alpha')
+      await modelPicker.selectOption('standin/beta')
+      await expect.poll(() => modelPicker.inputValue()).toBe('standin/beta')
+
+      await page.getByTestId('chat-input').fill('Hello beta')
+      await page.getByTestId('chat-send').click()
+      await page.getByTestId('chat-assistant').last().getByText('Reply from stand-in.').waitFor()
+
+      // Starting a new chat automatically defaults to the last model used (standin/beta).
+      await page.getByTestId('chat-new').click()
+      await expect.poll(() => modelPicker.inputValue()).toBe('standin/beta')
+
+      // Persists across app restart with the same profile directory.
+      await app.close()
+      app = null
+      app = await launchApp({ openPath: fixture.dir, userDataDir })
+      await app.page.getByTestId('repo-view').waitFor()
+      await app.page.getByTestId('toolbar-chat').click()
+      await app.page.getByTestId('chat-panel').waitFor()
+      await expect.poll(() => app!.page.getByTestId('chat-model').inputValue()).toBe('standin/beta')
+    } finally {
+      await endpoint.close()
+    }
+  })
 })

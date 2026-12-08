@@ -9,7 +9,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { ChevronRight, Plus, Trash2 } from 'lucide-react'
 import type { AgentModelInfo } from '@shared/agentChat'
-import { isChatModelDisabled, isProviderUsable, modelRefKey, parseModelRefKey, slugifyProviderId } from '@shared/settings'
+import { CHAT_MODEL_LAST_USED, isChatModelDisabled, isExplicitModelRef, isProviderUsable, modelRefKey, parseModelRefKey, slugifyProviderId } from '@shared/settings'
 import type { AiApiProtocol, AiCatalogProvider, AiCustomModel, AiModelRef, AiPromptOverrideKey, AiPromptOverrides, AiProviderConfig } from '@shared/types'
 import { api, errorMessage } from '@renderer/api/client'
 import { AiPromptOverridesSection } from '@renderer/panels/AiPromptOverrides'
@@ -58,6 +58,7 @@ function ModelPicker({
   models,
   allowInherit,
   inheritLabel,
+  extraOptions,
   onChange,
   testId,
 }: {
@@ -66,7 +67,8 @@ function ModelPicker({
   models: AgentModelInfo[]
   allowInherit?: boolean
   inheritLabel?: string
-  onChange: (ref: AiModelRef | null) => void
+  extraOptions?: readonly { value: string; label: string }[]
+  onChange: (value: string) => void
   testId?: string
 }) {
   const groups = useMemo(() => {
@@ -86,9 +88,14 @@ function ModelPicker({
       data-testid={testId}
       value={value}
       disabled={models.length === 0}
-      onChange={(event) => onChange(parseModelRefKey(event.target.value))}
+      onChange={(event) => onChange(event.target.value)}
     >
       {allowInherit && <option value="">{inheritLabel ?? 'Same as default'}</option>}
+      {extraOptions?.map((opt) => (
+        <option key={opt.value} value={opt.value}>
+          {opt.label}
+        </option>
+      ))}
       {!allowInherit && !value && <option value="">Automatic (first available)</option>}
       {groups.map(([providerId, group]) => (
         <optgroup key={providerId} label={group.label}>
@@ -432,7 +439,7 @@ export function AiPreferences() {
     if (!ok) return
     const providers = ai.providers.filter((item) => item.id !== provider.id)
     const defaultModel = ai.defaultModel?.provider === provider.id ? null : ai.defaultModel
-    const chatModel = ai.chatModel?.provider === provider.id ? null : ai.chatModel
+    const chatModel = isExplicitModelRef(ai.chatModel) && ai.chatModel.provider === provider.id ? null : ai.chatModel
     const chatDisabledModels = (ai.chatDisabledModels ?? []).filter((key) => parseModelRefKey(key)?.provider !== provider.id)
     saveAi({ providers, defaultModel, chatModel, chatDisabledModels })
   }
@@ -563,7 +570,12 @@ export function AiPreferences() {
   }
 
   const defaultModelKey = ai.defaultModel ? modelRefKey(ai.defaultModel) : ''
-  const chatModelKey = ai.chatModel ? modelRefKey(ai.chatModel) : ''
+  const chatModelKey =
+    ai.chatModel === CHAT_MODEL_LAST_USED
+      ? CHAT_MODEL_LAST_USED
+      : ai.chatModel
+        ? modelRefKey(ai.chatModel)
+        : ''
 
   const chatModels = useMemo(() => models.filter((model) => !isChatModelDisabled(ai, model)), [models, ai.chatDisabledModels])
 
@@ -593,7 +605,7 @@ export function AiPreferences() {
     const key = modelRefKey(model)
     const keys = (ai.chatDisabledModels ?? []).filter((item) => item !== key)
     if (!enabled) keys.push(key)
-    const chatModel = !enabled && ai.chatModel && modelRefKey(ai.chatModel) === key ? null : ai.chatModel
+    const chatModel = !enabled && isExplicitModelRef(ai.chatModel) && modelRefKey(ai.chatModel) === key ? null : ai.chatModel
     saveAi({ chatDisabledModels: keys, chatModel })
   }
 
@@ -601,7 +613,7 @@ export function AiPreferences() {
     const targetKeys = new Set(providerModels.map(modelRefKey))
     const remaining = (ai.chatDisabledModels ?? []).filter((item) => !targetKeys.has(item))
     const chatDisabledModels = enabled ? remaining : [...remaining, ...targetKeys]
-    const chatModel = !enabled && ai.chatModel && targetKeys.has(modelRefKey(ai.chatModel)) ? null : ai.chatModel
+    const chatModel = !enabled && isExplicitModelRef(ai.chatModel) && targetKeys.has(modelRefKey(ai.chatModel)) ? null : ai.chatModel
     saveAi({ chatDisabledModels, chatModel })
   }
 
@@ -626,7 +638,7 @@ export function AiPreferences() {
               testId="ai-default-model"
               value={models.some((m) => modelRefKey(m) === defaultModelKey) ? defaultModelKey : ''}
               models={models}
-              onChange={(defaultModel) => saveAi({ defaultModel })}
+              onChange={(raw) => saveAi({ defaultModel: parseModelRefKey(raw) })}
             />
           </div>
         </div>
@@ -639,11 +651,12 @@ export function AiPreferences() {
             <ModelPicker
               label="Agent chat model"
               testId="ai-chat-model"
-              value={chatModels.some((m) => modelRefKey(m) === chatModelKey) ? chatModelKey : ''}
+              value={chatModelKey === CHAT_MODEL_LAST_USED || chatModels.some((m) => modelRefKey(m) === chatModelKey) ? chatModelKey : ''}
               models={chatModels}
               allowInherit
               inheritLabel="Same as default"
-              onChange={(chatModel) => saveAi({ chatModel })}
+              extraOptions={[{ value: CHAT_MODEL_LAST_USED, label: 'Last model used' }]}
+              onChange={(raw) => saveAi({ chatModel: raw === CHAT_MODEL_LAST_USED ? CHAT_MODEL_LAST_USED : parseModelRefKey(raw) })}
             />
           </div>
         </div>

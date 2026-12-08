@@ -25,7 +25,7 @@ import {
 } from '../shared/agentChat'
 import type { AgentChatApi } from '../shared/api'
 import { AI_PROMPT_OVERRIDE_KEYS, formatAiCustomInstructions } from '../shared/aiPrompts'
-import { isChatModelDisabled } from '../shared/settings'
+import { CHAT_MODEL_LAST_USED, isChatModelDisabled } from '../shared/settings'
 import type { AiModelRef, AiPromptFeatureKey, AiSettings, AppEvents } from '../shared/types'
 import { fallbackSessionMeta, parseAgentSessionMeta, SESSION_META_SYSTEM } from './ai'
 import type { AgentChatSessionEvent, AgentChatSessionHandle, AiBackend, PreparedAttachments } from './aiBackend'
@@ -101,7 +101,7 @@ export interface CreateAgentChatOptions {
   /** Directory under the active profile where session metadata and transcripts are persisted. */
   storageDir?: () => string
   /** Optional event broadcaster override (useful in unit tests outside Electron). */
-  emitEvent?: <K extends 'chat:event' | 'chat:sessions'>(event: K, payload: AppEvents[K]) => void
+  emitEvent?: <K extends 'chat:event' | 'chat:sessions' | 'chat:defaultModel'>(event: K, payload: AppEvents[K]) => void
 }
 
 const ABORT_TIMEOUT_MS = 5_000
@@ -200,6 +200,18 @@ function parseStoredTranscript(raw: unknown): AgentTranscript {
   return sanitizePersistedTranscript({ items, busy: false })
 }
 
+function parseStoredState(raw: unknown): { lastModel: AiModelRef | null } {
+  if (!raw || typeof raw !== 'object') return { lastModel: null }
+  const candidate = (raw as { lastModel?: unknown }).lastModel
+  if (!candidate || typeof candidate !== 'object') return { lastModel: null }
+  const { provider, id } = candidate as { provider?: unknown; id?: unknown }
+  const cleanProvider = typeof provider === 'string' ? provider.trim() : ''
+  const cleanId = typeof id === 'string' ? id.trim() : ''
+  return {
+    lastModel: cleanProvider && cleanId ? { provider: cleanProvider, id: cleanId } : null,
+  }
+}
+
 export function createAgentChatApi(options: CreateAgentChatOptions): {
   api: AgentChatApi
   setAccess: (mode: AgentAccessMode) => void
@@ -221,17 +233,21 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
   let transcriptWriteSeq = 0
   let indexDirtySeq = 0
   let indexWriteSeq = 0
+  let lastUsedModel: AiModelRef | null = null
+  let stateDirtySeq = 0
+  let stateWriteSeq = 0
   let loadedPromise: Promise<void> | null = null
   let writeQueue: Promise<void> = Promise.resolve()
   let tempSeq = 0
   let closed = false
 
-  function storagePaths(): { root: string; indexFile: string; transcriptsDir: string; piDir: string } | null {
+  function storagePaths(): { root: string; indexFile: string; stateFile: string; transcriptsDir: string; piDir: string } | null {
     const root = options.storageDir?.()
     if (!root) return null
     return {
       root,
       indexFile: path.join(root, 'index.json'),
+      stateFile: path.join(root, 'state.json'),
       transcriptsDir: path.join(root, 'transcripts'),
       piDir: path.join(root, 'pi'),
     }
@@ -296,6 +312,37 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
     })
   }
 
+  function saveState(): void {
+    const paths = storagePaths()
+    if (!paths || closed) return
+    const seq = ++stateWriteSeq
+    stateDirtySeq = seq
+    const snapshot = `${JSON.stringify({ lastModel: lastUsedModel }, null, 2)}\n`
+    enqueueWrite(async () => {
+      await writeAtomic(paths.stateFile, snapshot)
+      if (!closed && stateDirtySeq === seq) stateDirtySeq = 0
+    })
+  }
+
+  function preferredChatModelRef(ai: AiSettings | undefined = aiSettings): AiModelRef | null {
+    if (!ai) return null
+    if (ai.chatModel === CHAT_MODEL_LAST_USED) {
+      return lastUsedModel ?? ai.defaultModel ?? null
+    }
+    return ai.chatModel ?? ai.defaultModel ?? null
+  }
+
+  function rememberLastModel(model: AgentModelInfo | null): void {
+    if (!model) return
+    const next: AiModelRef = { provider: model.provider, id: model.id }
+    if (lastUsedModel && lastUsedModel.provider === next.provider && lastUsedModel.id === next.id) return
+    lastUsedModel = next
+    saveState()
+    if (aiSettings?.chatModel === CHAT_MODEL_LAST_USED) {
+      emitAppEvent('chat:defaultModel', { model })
+    }
+  }
+
   async function ensureLoaded(): Promise<void> {
     if (!loadedPromise) {
       loadedPromise = (async () => {
@@ -309,6 +356,27 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
             log.warn('chat session index unreadable; starting fresh', { error })
+          }
+        }
+        try {
+          const rawState = JSON.parse(await fs.readFile(paths.stateFile, 'utf8')) as unknown
+          const parsed = parseStoredState(rawState)
+          if (!lastUsedModel && parsed.lastModel) lastUsedModel = parsed.lastModel
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+            log.warn('chat state unreadable; starting fresh', { error })
+          }
+        }
+        if (!lastUsedModel && records.size > 0) {
+          let latest: StoredSessionMeta | null = null
+          for (const meta of records.values()) {
+            if (!meta.model) continue
+            if (!latest || meta.updatedAt > latest.updatedAt || (meta.updatedAt === latest.updatedAt && meta.createdAt > latest.createdAt)) {
+              latest = meta
+            }
+          }
+          if (latest?.model) {
+            lastUsedModel = { provider: latest.model.provider, id: latest.model.id }
           }
         }
       })()
@@ -588,7 +656,7 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
     let session: LiveSession | null = null
     const handle = await options.backend.createChatSession({
       cwd: params.cwd,
-      preferredModel: params.preferredModel ?? aiSettings?.chatModel ?? aiSettings?.defaultModel ?? null,
+      preferredModel: params.preferredModel ?? preferredChatModelRef(),
       ...(appendSystemPrompt ? { appendSystemPrompt } : {}),
       ...(paths ? { sessionDir: paths.piDir, sessionId: params.id } : {}),
       ...(resolvedPiFile && existsSync(resolvedPiFile) ? { sessionFile: resolvedPiFile } : {}),
@@ -838,18 +906,23 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
     return affectedCwds
   }
 
-  async function defaultChatModel(): Promise<AgentModelInfo | null> {
-    const preferred = aiSettings?.chatModel ?? aiSettings?.defaultModel ?? null
-    const resolved = await options.backend.resolveModel(preferred)
-    if (resolved && (!aiSettings || !isChatModelDisabled(aiSettings, resolved))) return resolved
-    const chatModels = await options.backend.listChatModels()
-    return chatModels[0] ?? null
+  async function defaultChatModel(chatModels?: AgentModelInfo[]): Promise<AgentModelInfo | null> {
+    const models = chatModels ?? (await options.backend.listChatModels())
+    const candidates: Array<AiModelRef | null | undefined> = [preferredChatModelRef(), aiSettings?.defaultModel]
+    for (const ref of candidates) {
+      if (!ref) continue
+      if (aiSettings && isChatModelDisabled(aiSettings, ref)) continue
+      const match = models.find((model) => model.provider === ref.provider && model.id === ref.id)
+      if (match) return match
+    }
+    return models[0] ?? null
   }
 
   const api: AgentChatApi = {
     list: async (cwd) => {
       await ensureLoaded()
-      const [models, defaultModel] = await Promise.all([options.backend.listChatModels(), defaultChatModel()])
+      const models = await options.backend.listChatModels()
+      const defaultModel = await defaultChatModel(models)
       return {
         cwd,
         sessions: summariesForCwd(cwd),
@@ -903,6 +976,7 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
       const read = attachments.length ? await session.handle.prepareAttachments(attachments) : null
       const images = read?.images.length ? read.images : undefined
       if (images && !model.images) throw new Error(`${model.name} cannot be given images. Pick a model that can, or take the images off.`)
+      rememberLastModel(model)
       const message = read ? `${read.text}${text}` : text
       const entry: QueuedMessageEntry = {
         id: randomUUID(),
@@ -1003,7 +1077,8 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
 
     setModel: async (cwd, provider, id, sessionId) => {
       const session = (await resolveSession(cwd, sessionId, true))!
-      await session.handle.setModel(provider, id)
+      const updated = await session.handle.setModel(provider, id)
+      rememberLastModel(updated)
       if (session.committed) {
         syncRecord(session)
         saveIndex()
@@ -1188,8 +1263,9 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
       }
     },
     syncSettings: async (ai) => {
+      await ensureLoaded()
       aiSettings = ai
-      const preferred = ai.chatModel ?? ai.defaultModel ?? null
+      const preferred = preferredChatModelRef(ai)
       const touchedCwds = new Set<string>()
       await Promise.all(
         [...liveSessions.values()].map(async (entry) => {
@@ -1224,6 +1300,9 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
             if (session.committed) syncRecord(session)
           }
           finalSnapshots.push([paths.indexFile, `${JSON.stringify([...records.values()], null, 2)}\n`])
+        }
+        if (stateDirtySeq !== 0) {
+          finalSnapshots.push([paths.stateFile, `${JSON.stringify({ lastModel: lastUsedModel }, null, 2)}\n`])
         }
         if (dirtyTranscripts.size > 0 || resolvedLive.size > 0) {
           for (const session of resolvedLive.values()) {
