@@ -806,9 +806,12 @@ export type UpdateStatus =
   | 'error'
   | 'disabled'
 
+export type UpdateDisabledReason = 'dev' | 'env'
+
 export interface UpdateState {
   status: UpdateStatus
   autoUpdate: boolean
+  disabledReason?: UpdateDisabledReason
   version?: string
   releaseNotes?: string
   releaseUrl?: string

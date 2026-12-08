@@ -120,9 +120,12 @@ function GeneralSection() {
   const updateState = useApp((state) => state.updateState)
 
   const autoUpdateDisabled = updateState.status === 'disabled' || Boolean(updateState.manualOnly)
+  const disabledByEnv = updateState.disabledReason === 'env'
   const autoUpdateHint =
     updateState.status === 'disabled'
-      ? 'Automatic updates are disabled in development builds.'
+      ? disabledByEnv
+        ? 'Automatic updates are disabled by environment configuration.'
+        : 'Automatic updates are disabled in development builds.'
       : updateState.manualOnly
         ? 'This install format checks for updates automatically and opens the releases page when you choose to update.'
         : 'Downloads new versions quietly in the background across all profiles. Installing always waits for you to click Update and confirm.'
@@ -130,7 +133,7 @@ function GeneralSection() {
   const updateStatusLabel = (() => {
     switch (updateState.status) {
       case 'disabled':
-        return 'Updates disabled in development builds'
+        return disabledByEnv ? 'Updates disabled by environment configuration' : 'Updates disabled in development builds'
       case 'checking':
         return 'Checking for updates…'
       case 'downloading':

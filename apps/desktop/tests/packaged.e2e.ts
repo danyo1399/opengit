@@ -46,7 +46,7 @@ test.skipIf(!existsSync(packaged))('the packaged app starts and can use git', as
     expect(info.value.version).toMatch(/^0\.1\.0( \([0-9a-f]{7,}(-dirty)?\))?$/)
 
     const updateState = await page.evaluate(() => window.opengit.invoke<UpdateState>('app.getUpdateState', []))
-    expect(updateState).toEqual({ ok: true, value: { status: 'disabled', autoUpdate: true } })
+    expect(updateState).toEqual({ ok: true, value: { status: 'disabled', autoUpdate: true, disabledReason: 'env' } })
 
     // The built-in terminal needs native code, which is loaded from outside the app's archive.
     const folder = await mkdtemp(path.join(os.tmpdir(), 'opengit-e2e-packaged-terminal-'))

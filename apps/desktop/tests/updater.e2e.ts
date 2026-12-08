@@ -21,7 +21,7 @@ describe('auto-updater shell and preferences', () => {
       await page.getByTestId('welcome-view').waitFor()
 
       const initialState = await page.evaluate(() => window.opengit.invoke<UpdateState>('app.getUpdateState', []))
-      expect(initialState).toEqual({ ok: true, value: { status: 'disabled', autoUpdate: true } })
+      expect(initialState).toEqual({ ok: true, value: { status: 'disabled', autoUpdate: true, disabledReason: 'dev' } })
 
       // Top-bar Update button is hidden while disabled/idle.
       expect(await page.getByTestId('update-button').count()).toBe(0)
@@ -40,7 +40,7 @@ describe('auto-updater shell and preferences', () => {
       await page.keyboard.press('Escape')
 
       // Command Palette includes Check for updates even with no repository open.
-      await page.keyboard.press('Meta+p')
+      await page.keyboard.press('ControlOrMeta+p')
       const search = page.locator('.og-fuzzy__input')
       await search.waitFor()
       await search.fill('Check for updates')
@@ -66,7 +66,7 @@ describe('auto-updater shell and preferences', () => {
       expect(createdProfile).toMatchObject({ ok: true })
 
       const updated = await page.evaluate(() => window.opengit.invoke<UpdateState>('app.setAutoUpdate', [false]))
-      expect(updated).toEqual({ ok: true, value: { status: 'disabled', autoUpdate: false } })
+      expect(updated).toEqual({ ok: true, value: { status: 'disabled', autoUpdate: false, disabledReason: 'dev' } })
 
       const persisted = JSON.parse(await fs.readFile(path.join(userDataDir, 'updater.json'), 'utf8'))
       expect(persisted).toEqual({ autoUpdate: false })
@@ -75,7 +75,7 @@ describe('auto-updater shell and preferences', () => {
       app = await launchApp({ userDataDir, profile: 'work' })
       await app.page.getByTestId('welcome-view').waitFor()
       const workState = await app.page.evaluate(() => window.opengit.invoke<UpdateState>('app.getUpdateState', []))
-      expect(workState).toEqual({ ok: true, value: { status: 'disabled', autoUpdate: false } })
+      expect(workState).toEqual({ ok: true, value: { status: 'disabled', autoUpdate: false, disabledReason: 'dev' } })
     } finally {
       await app?.close()
       app = null

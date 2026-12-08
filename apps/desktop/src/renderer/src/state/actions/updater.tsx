@@ -157,7 +157,12 @@ export function handleUpdateState(next: UpdateState): void {
       toast('info', "You're up to date")
       break
     case 'disabled':
-      toast('info', 'Updates are disabled in development builds')
+      toast(
+        'info',
+        next.disabledReason === 'env'
+          ? 'Updates are disabled by environment configuration'
+          : 'Updates are disabled in development builds',
+      )
       break
     case 'error':
       toast('error', next.version ? 'Update failed' : 'Update check failed', next.error)

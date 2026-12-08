@@ -130,7 +130,7 @@ function highlight(text: string, matches: number[] | null): ReactNode {
   return parts
 }
 
-function commands(store: StoreApi<RepoState> | null, editors: EditorInfo[], terminals: TerminalInfo[]): Candidate[] {
+function commands(store: StoreApi<RepoState> | null, editors: EditorInfo[], terminals: TerminalInfo[], updateReadyVersion: string | null): Candidate[] {
   const app = useApp.getState()
   const head = store?.getState().status?.head
   const branchHint = head?.type === 'branch' ? head.name : head?.type === 'detached' ? head.sha.slice(0, 7) : undefined
@@ -232,9 +232,9 @@ function commands(store: StoreApi<RepoState> | null, editors: EditorInfo[], term
       key: 'check-updates',
       group: 'Commands',
       label:
-        app.updateState.status === 'downloaded'
-          ? app.updateState.version
-            ? `Restart to update to opengit ${app.updateState.version}`
+        updateReadyVersion !== null
+          ? updateReadyVersion
+            ? `Restart to update to opengit ${updateReadyVersion}`
             : 'Restart to update'
           : 'Check for updates',
       keywords: 'update upgrade version release',
@@ -372,7 +372,7 @@ export function FuzzyFinder() {
   // Selected unconditionally: the number of hooks must not depend on which tab is open.
   const activeRepoPath = activeTab?.kind === 'repo' ? activeTab.repoPath : null
   const repoStore = useApp((state) => (activeRepoPath ? state.repoStores[activeRepoPath] : undefined))
-  const updateState = useApp((state) => state.updateState)
+  const updateReadyVersion = useApp((state) => (state.updateState.status === 'downloaded' ? (state.updateState.version ?? '') : null))
   const [query, setQuery] = useState('')
   const [commits, setCommits] = useState<Commit[]>([])
   const [files, setFiles] = useState<string[]>([])
@@ -419,8 +419,8 @@ export function FuzzyFinder() {
     if (mode === 'repos') return repoListCandidates()
     if (mode === 'tabs') return tabCandidates()
     if (mode === 'files') return store ? fileCandidates(store, files) : []
-    return [...commands(store, editors, terminals), ...(store ? repoCandidates(store) : [])]
-  }, [store, open, mode, files, editors, terminals, updateState])
+    return [...commands(store, editors, terminals, updateReadyVersion), ...(store ? repoCandidates(store) : [])]
+  }, [store, open, mode, files, editors, terminals, updateReadyVersion])
 
   // The files of the repository are read each time their list is asked for.
   useEffect(() => {

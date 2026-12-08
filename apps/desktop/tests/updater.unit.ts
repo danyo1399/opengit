@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -23,6 +24,7 @@ import {
   createUpdaterController,
   createUpdaterLogger,
   detectUpdateCapability,
+  detectUpdateDisabledReason,
   flattenReleaseNotes,
   isNewerVersion,
   isPrerelease,
@@ -31,6 +33,7 @@ import {
   RELEASES_URL,
   UPDATER_CONFIG_FILE,
   validateReleaseUrl,
+  WINDOWS_UNINSTALLER_FILENAME,
   writeUpdaterConfig,
   type AutoUpdaterLike,
 } from '../src/main/updater'
@@ -176,6 +179,18 @@ describe('detectUpdateCapability', () => {
     expect(detectUpdateCapability({ ...base, env: { OPENGIT_HIDDEN_WINDOW: '1' } })).toBe('disabled')
     expect(detectUpdateCapability({ ...base, env: { OPENGIT_MOCK_KEYCHAIN: '1' } })).toBe('disabled')
     expect(detectUpdateCapability({ ...base, env: { OPENGIT_GALLERY: 'graph' } })).toBe('disabled')
+
+    expect(detectUpdateDisabledReason({ isPackaged: false, env: {} })).toBe('dev')
+    expect(detectUpdateDisabledReason({ isPackaged: true, env: { OPENGIT_DISABLE_UPDATES: '1' } })).toBe('env')
+    expect(detectUpdateDisabledReason({ isPackaged: true, env: { OPENGIT_MOCK_KEYCHAIN: '1' } })).toBe('env')
+    expect(detectUpdateDisabledReason({ isPackaged: true, env: {} })).toBeUndefined()
+  })
+
+  it('pins the Windows NSIS uninstaller filename to build.productName', () => {
+    const pkg = JSON.parse(readFileSync(join(import.meta.dirname, '..', 'package.json'), 'utf8')) as {
+      build: { productName: string }
+    }
+    expect(WINDOWS_UNINSTALLER_FILENAME).toBe(`Uninstall ${pkg.build.productName}.exe`)
   })
 
   it('detects macOS app-update.yml, Windows NSIS vs zip, and Linux AppImage vs deb vs Flatpak', () => {
@@ -568,5 +583,57 @@ describe('menuTemplate update label', () => {
     const linuxReady = menuTemplate(false, { updateReady: true })
     const linuxReadyHelp = linuxReady.find((item) => item.role === 'help')?.submenu as { label?: string }[]
     expect(linuxReadyHelp.some((item) => item.label === 'Restart to Update…')).toBe(true)
+  })
+})
+
+describe('disabledReason propagation', () => {
+  it('propagates disabledReason ("dev" vs "env") across getState, setAutoUpdate, and checkForUpdates', async () => {
+    const dir = makeTempDir()
+    const events: UpdateState[] = []
+    const controller = createUpdaterController({
+      mode: 'disabled',
+      disabledReason: 'env',
+      currentVersion: '0.1.6',
+      configDir: dir,
+      broadcast: (state) => events.push(state),
+      openExternal: async () => undefined,
+    })
+
+    expect(controller.getState()).toEqual({ status: 'disabled', autoUpdate: true, disabledReason: 'env' })
+    expect(await controller.setAutoUpdate(false)).toEqual({ status: 'disabled', autoUpdate: false, disabledReason: 'env' })
+    expect(await controller.checkForUpdates(true)).toEqual({
+      status: 'disabled',
+      autoUpdate: false,
+      disabledReason: 'env',
+      userInitiated: true,
+    })
+    expect(events).toEqual([{ status: 'disabled', autoUpdate: false, disabledReason: 'env', userInitiated: true }])
+  })
+})
+
+describe('verify-update-yml.mjs', () => {
+  const scriptPath = join(import.meta.dirname, '..', '..', '..', 'scripts', 'verify-update-yml.mjs')
+  const runVerifier = (...args: string[]) => execFileSync(process.execPath, [scriptPath, ...args], { encoding: 'utf8', stdio: 'pipe' })
+
+  it('validates referenced artifacts and rejects spaces, missing files, and forbidden extensions', () => {
+    const dir = makeTempDir()
+    writeFileSync(join(dir, 'opengit-setup-0.2.0.exe'), 'exe')
+    writeFileSync(join(dir, 'opengit-0.2.0-arm64.dmg'), 'dmg')
+    const winYml = join(dir, 'latest.yml')
+    writeFileSync(winYml, 'version: 0.2.0\nfiles:\n  - url: opengit-setup-0.2.0.exe\npath: opengit-setup-0.2.0.exe\n')
+
+    expect(() => runVerifier(winYml, dir, '--require', 'opengit-setup-0.2.0.exe', '--exact', '--forbid', '.zip')).not.toThrow()
+
+    const badSpaceYml = join(dir, 'space.yml')
+    writeFileSync(badSpaceYml, 'path: opengit Setup 0.2.0.exe\n')
+    expect(() => runVerifier(badSpaceYml, dir, '--require', '.exe')).toThrow()
+
+    const badForbidYml = join(dir, 'forbid.yml')
+    writeFileSync(badForbidYml, 'path: opengit-0.2.0-arm64.dmg\n')
+    expect(() => runVerifier(badForbidYml, dir, '--require', '.zip', '--forbid', '.dmg')).toThrow()
+
+    const missingFileYml = join(dir, 'missing.yml')
+    writeFileSync(missingFileYml, 'path: opengit-0.2.0.AppImage\n')
+    expect(() => runVerifier(missingFileYml, dir, '--require', '.AppImage')).toThrow()
   })
 })

@@ -7,7 +7,7 @@ import { app } from 'electron'
 import { existsSync, promises as fs, readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import path from 'node:path'
-import type { UpdateState } from '../shared/types'
+import type { UpdateDisabledReason, UpdateState } from '../shared/types'
 import { recordActivityError } from './activity'
 import { logger, type Logger } from './log'
 import { baseDataDir } from './profiles'
@@ -18,6 +18,8 @@ export const GITHUB_OWNER = 'danyo1399'
 export const GITHUB_REPO = 'opengit'
 export const RELEASES_URL = `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}/releases/latest`
 export const UPDATER_CONFIG_FILE = 'updater.json'
+/** Matches electron-builder's NSIS `UNINSTALL_FILENAME` (`Uninstall ${productName}.exe` from `apps/desktop/package.json`). */
+export const WINDOWS_UNINSTALLER_FILENAME = 'Uninstall opengit.exe'
 
 const INITIAL_CHECK_DELAY_MS = 30_000
 const CHECK_INTERVAL_MS = 4 * 60 * 60 * 1000
@@ -319,17 +321,23 @@ export interface UpdateCapabilityInput {
   fileExists: (filePath: string) => boolean
 }
 
-/** Determine whether the current build supports full auto-update, detect-only checks, or is disabled. */
-export function detectUpdateCapability(input: UpdateCapabilityInput): UpdateMode {
-  if (!input.isPackaged) return 'disabled'
+/** Distinguish un-packaged dev runs from packaged builds disabled by an environment guard. */
+export function detectUpdateDisabledReason(input: Pick<UpdateCapabilityInput, 'isPackaged' | 'env'>): UpdateDisabledReason | undefined {
+  if (!input.isPackaged) return 'dev'
   if (
     input.env.OPENGIT_DISABLE_UPDATES === '1' ||
     input.env.OPENGIT_HIDDEN_WINDOW === '1' ||
     input.env.OPENGIT_MOCK_KEYCHAIN === '1' ||
     Boolean(input.env.OPENGIT_GALLERY)
   ) {
-    return 'disabled'
+    return 'env'
   }
+  return undefined
+}
+
+/** Determine whether the current build supports full auto-update, detect-only checks, or is disabled. */
+export function detectUpdateCapability(input: UpdateCapabilityInput): UpdateMode {
+  if (detectUpdateDisabledReason(input)) return 'disabled'
 
   const p = input.platform === 'win32' ? path.win32 : path.posix
   const hasAppUpdateYml = input.fileExists(p.join(input.resourcesPath, 'app-update.yml'))
@@ -338,7 +346,7 @@ export function detectUpdateCapability(input: UpdateCapabilityInput): UpdateMode
     return hasAppUpdateYml ? 'full' : 'manual'
   }
   if (input.platform === 'win32') {
-    const hasUninstaller = input.fileExists(p.join(p.dirname(input.execPath), 'Uninstall opengit.exe'))
+    const hasUninstaller = input.fileExists(p.join(p.dirname(input.execPath), WINDOWS_UNINSTALLER_FILENAME))
     return hasAppUpdateYml && hasUninstaller ? 'full' : 'manual'
   }
   if (Boolean(input.env.FLATPAK_ID) || input.fileExists('/.flatpak-info')) {
@@ -379,6 +387,7 @@ function parseReleaseCandidate(payload: unknown): { version: string; releaseNote
 
 export interface UpdaterControllerDeps {
   mode: UpdateMode
+  disabledReason?: UpdateDisabledReason
   currentVersion: string
   configDir: string
   broadcast: (state: UpdateState) => void
@@ -420,12 +429,23 @@ export function createUpdaterController(deps: UpdaterControllerDeps): UpdaterHan
     })
 
   const readAutoUpdate = (): boolean => readUpdaterConfig(deps.configDir).autoUpdate
+  const disabledReason: UpdateDisabledReason | undefined =
+    deps.mode === 'disabled' ? (deps.disabledReason ?? 'dev') : undefined
+  const disabledState = (autoUpdate: boolean, userInitiated?: boolean): UpdateState => ({
+    status: 'disabled',
+    autoUpdate,
+    ...(disabledReason ? { disabledReason } : {}),
+    ...(userInitiated ? { userInitiated: true } : {}),
+  })
 
-  let state: UpdateState = {
-    status: deps.mode === 'disabled' ? 'disabled' : 'idle',
-    autoUpdate: readAutoUpdate(),
-    ...(deps.mode === 'manual' ? { manualOnly: true } : {}),
-  }
+  let state: UpdateState =
+    deps.mode === 'disabled'
+      ? disabledState(readAutoUpdate())
+      : {
+          status: 'idle',
+          autoUpdate: readAutoUpdate(),
+          ...(deps.mode === 'manual' ? { manualOnly: true } : {}),
+        }
 
   let autoUpdater: AutoUpdaterLike | null = null
   let initializedUpdater = false
@@ -489,7 +509,7 @@ export function createUpdaterController(deps: UpdaterControllerDeps): UpdaterHan
       setState({
         ...state,
         status: 'downloading',
-        autoUpdate: readAutoUpdate(),
+        autoUpdate: state.autoUpdate,
         percent,
         userInitiated: downloadUserInitiated,
       })
@@ -551,6 +571,7 @@ export function createUpdaterController(deps: UpdaterControllerDeps): UpdaterHan
       return cached.release
     }
     if (response.status === 404 && !prerelease) {
+      etagCache.delete(url)
       return null
     }
     if (response.status === 403 || response.status === 429) {
@@ -580,6 +601,7 @@ export function createUpdaterController(deps: UpdaterControllerDeps): UpdaterHan
 
     const etag = response.headers.get('etag')
     if (etag) etagCache.set(url, { etag, release: best })
+    else etagCache.delete(url)
     return best
   }
 
@@ -694,14 +716,7 @@ export function createUpdaterController(deps: UpdaterControllerDeps): UpdaterHan
 
   const checkForUpdates = (userInitiated = true): Promise<UpdateState> => {
     if (deps.mode === 'disabled') {
-      const current = setState(
-        {
-          status: 'disabled',
-          autoUpdate: readAutoUpdate(),
-          ...(userInitiated ? { userInitiated: true } : {}),
-        },
-        userInitiated,
-      )
+      const current = setState(disabledState(readAutoUpdate(), userInitiated), userInitiated)
       return Promise.resolve(current)
     }
 
@@ -884,7 +899,7 @@ export function createUpdaterController(deps: UpdaterControllerDeps): UpdaterHan
 
     getState(): UpdateState {
       const autoUpdate = readAutoUpdate()
-      if (deps.mode === 'disabled') return { status: 'disabled', autoUpdate }
+      if (deps.mode === 'disabled') return disabledState(autoUpdate)
       return { ...state, autoUpdate }
     },
 
@@ -892,7 +907,7 @@ export function createUpdaterController(deps: UpdaterControllerDeps): UpdaterHan
       const previous = state.autoUpdate
       await writeUpdaterConfig(deps.configDir, { autoUpdate: enabled })
       if (deps.mode === 'disabled') {
-        state = { status: 'disabled', autoUpdate: enabled }
+        state = disabledState(enabled)
         return state
       }
       if (!previous && enabled && state.status === 'available' && !state.manualOnly) {
@@ -916,6 +931,7 @@ export function createUpdaterController(deps: UpdaterControllerDeps): UpdaterHan
         return
       }
       if (deps.mode === 'manual') {
+        // Falls back to the repository's latest releases page if releaseUrl was not populated (e.g. direct trigger).
         await deps.openExternal(validateReleaseUrl(state.releaseUrl))
       }
     },
@@ -928,16 +944,19 @@ export function createDefaultUpdater(options: {
   onDownloadedChanged: (downloaded: boolean) => void
   openExternal: (url: string) => Promise<void>
 }): UpdaterHandle {
-  const mode = detectUpdateCapability({
+  const capabilityInput = {
     isPackaged: app.isPackaged,
     platform: process.platform,
     env: process.env,
     resourcesPath: process.resourcesPath,
     execPath: process.execPath,
-    fileExists: (filePath) => existsSync(filePath),
-  })
+    fileExists: (filePath: string) => existsSync(filePath),
+  }
+  const mode = detectUpdateCapability(capabilityInput)
+  const disabledReason = detectUpdateDisabledReason(capabilityInput)
   return createUpdaterController({
     mode,
+    disabledReason,
     currentVersion: app.getVersion(),
     configDir: baseDataDir(),
     broadcast: options.broadcast,
