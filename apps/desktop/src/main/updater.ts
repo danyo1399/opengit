@@ -11,6 +11,7 @@ import type { UpdateDisabledReason, UpdateState } from '../shared/types'
 import { recordActivityError } from './activity'
 import { logger, type Logger } from './log'
 import { baseDataDir } from './profiles'
+import { createUpdateRollbackManager, type PendingInstallContext, type UpdateRollbackManager } from './updateRollback'
 
 const log = logger('updater')
 
@@ -59,6 +60,7 @@ export interface AutoUpdaterLike {
   on(event: 'update-not-available', listener: (info: AutoUpdaterInfo) => void): unknown
   on(event: 'download-progress', listener: (progress: AutoUpdaterProgress) => void): unknown
   on(event: 'update-downloaded', listener: (info: AutoUpdaterInfo) => void): unknown
+  on(event: 'appimage-filename-updated', listener: (newPath: string) => void): unknown
   on(event: 'error', listener: (error: Error) => void): unknown
   checkForUpdates(): Promise<{ updateInfo?: AutoUpdaterInfo } | null | undefined>
   downloadUpdate(): Promise<unknown>
@@ -73,6 +75,8 @@ export interface UpdaterHandle {
   checkForUpdates(userInitiated?: boolean): Promise<UpdateState>
   downloadUpdate(userInitiated?: boolean): Promise<UpdateState>
   installUpdate(): Promise<void>
+  confirmStartup(): Promise<void>
+  reportStartupFailure(reason: string): Promise<void>
 }
 
 interface ParsedSemver {
@@ -394,6 +398,7 @@ export interface UpdaterControllerDeps {
   onDownloadedChanged?: (downloaded: boolean) => void
   openExternal: (url: string) => Promise<void>
   recordError?: (input: { label: string; error: unknown; detail?: string }) => void
+  rollback?: UpdateRollbackManager
   loadAutoUpdater?: () => AutoUpdaterLike
   fetchFn?: typeof fetch
   log?: Logger
@@ -438,6 +443,11 @@ export function createUpdaterController(deps: UpdaterControllerDeps): UpdaterHan
     ...(userInitiated ? { userInitiated: true } : {}),
   })
 
+  let suppressedVersion: string | null = null
+  let installInProgress = false
+  let activeInstallContext: PendingInstallContext | null = null
+  let activeInstallVersion: string | undefined = undefined
+
   let state: UpdateState =
     deps.mode === 'disabled'
       ? disabledState(readAutoUpdate())
@@ -446,6 +456,48 @@ export function createUpdaterController(deps: UpdaterControllerDeps): UpdaterHan
           autoUpdate: readAutoUpdate(),
           ...(deps.mode === 'manual' ? { manualOnly: true } : {}),
         }
+
+  if (deps.mode !== 'disabled' && deps.rollback) {
+    const reconciled = deps.rollback.reconcileOnStartup(deps.currentVersion)
+    if (reconciled.kind === 'rolled-back') {
+      suppressedVersion = reconciled.failedVersion
+      const reason =
+        reconciled.reason ??
+        `Update to ${reconciled.failedVersion} failed — rolled back to ${reconciled.previousVersion}.`
+      recordError({
+        label: 'Auto-update rolled back',
+        detail: `${reconciled.failedVersion} → ${reconciled.previousVersion}`,
+        error: new Error(reason),
+      })
+      state = {
+        status: 'rolled-back',
+        autoUpdate: readAutoUpdate(),
+        previousVersion: reconciled.previousVersion,
+        failedVersion: reconciled.failedVersion,
+        error: reason,
+        userInitiated: true,
+      }
+    } else if (reconciled.kind === 'rollback-failed') {
+      suppressedVersion = reconciled.failedVersion
+      const reason =
+        reconciled.reason ??
+        `Update to ${reconciled.failedVersion} failed and automatic rollback could not restore ${reconciled.previousVersion}.`
+      recordError({
+        label: 'Auto-update rollback failed',
+        detail: `${reconciled.failedVersion} → ${reconciled.previousVersion}`,
+        error: new Error(reason),
+      })
+      state = {
+        status: 'error',
+        autoUpdate: readAutoUpdate(),
+        version: reconciled.failedVersion,
+        error: reason,
+        userInitiated: true,
+      }
+    } else if (reconciled.kind === 'suppressed') {
+      suppressedVersion = reconciled.failedVersion
+    }
+  }
 
   let autoUpdater: AutoUpdaterLike | null = null
   let initializedUpdater = false
@@ -480,6 +532,51 @@ export function createUpdaterController(deps: UpdaterControllerDeps): UpdaterHan
     return state
   }
 
+  const handleInstallFailure = async (error: unknown): Promise<void> => {
+    if (!installInProgress) return
+    installInProgress = false
+    const pending = activeInstallContext
+    const targetVersion = activeInstallVersion
+    activeInstallContext = null
+    activeInstallVersion = undefined
+
+    const message = errorMessageOf(error)
+    logTarget.warn('failed to install update', { error, targetVersion })
+
+    let restored = true
+    let finalMessage = message
+    if (pending && deps.rollback) {
+      const outcome = await deps.rollback.handleInstallFailure(pending, message)
+      restored = outcome.restored
+      if (!outcome.restored && outcome.restoreError) {
+        finalMessage = `${message} (rollback restore also failed: ${outcome.restoreError})`
+      }
+      suppressedVersion = targetVersion ?? pending.targetVersion
+    } else if (targetVersion) {
+      suppressedVersion = targetVersion
+    }
+
+    recordError({ label: 'Install update', detail: targetVersion, error })
+    if (!restored) {
+      setState({
+        status: 'error',
+        autoUpdate: readAutoUpdate(),
+        ...(targetVersion ? { version: targetVersion } : {}),
+        error: finalMessage,
+        userInitiated: true,
+      })
+      return
+    }
+    setState({
+      status: 'rolled-back',
+      autoUpdate: readAutoUpdate(),
+      previousVersion: deps.currentVersion,
+      ...(targetVersion ? { failedVersion: targetVersion } : {}),
+      error: finalMessage,
+      userInitiated: true,
+    })
+  }
+
   const ensureAutoUpdater = (): AutoUpdaterLike => {
     if (autoUpdater && initializedUpdater) return autoUpdater
     autoUpdater = (deps.loadAutoUpdater ?? loadDefaultAutoUpdater)()
@@ -494,6 +591,11 @@ export function createUpdaterController(deps: UpdaterControllerDeps): UpdaterHan
     })
     autoUpdater.on('update-not-available', () => {
       activeCheckResolveNotAvailable?.()
+    })
+    autoUpdater.on('appimage-filename-updated', (newPath) => {
+      if (installInProgress && activeInstallContext && deps.rollback) {
+        deps.rollback.noteUpdatedInstallPath(activeInstallContext, newPath)
+      }
     })
     autoUpdater.on('download-progress', (progress) => {
       if (state.status !== 'downloading') return
@@ -538,6 +640,8 @@ export function createUpdaterController(deps: UpdaterControllerDeps): UpdaterHan
         activeDownloadReject(err)
       } else if (activeCheckReject) {
         activeCheckReject(err)
+      } else if (installInProgress) {
+        void handleInstallFailure(err)
       } else {
         logTarget.error('autoUpdater error', { error: err })
       }
@@ -720,7 +824,7 @@ export function createUpdaterController(deps: UpdaterControllerDeps): UpdaterHan
       return Promise.resolve(current)
     }
 
-    if (state.status === 'downloading' || state.status === 'downloaded') {
+    if (state.status === 'downloading' || state.status === 'downloaded' || state.status === 'installing') {
       return Promise.resolve({ ...state, autoUpdate: readAutoUpdate() })
     }
 
@@ -824,6 +928,27 @@ export function createUpdaterController(deps: UpdaterControllerDeps): UpdaterHan
 
         const version = outcome.info.version.replace(/^[vV]/, '')
         const releaseNotes = flattenReleaseNotes(outcome.info.releaseNotes)
+        const isSuppressed = Boolean(suppressedVersion && compareSemver(version, suppressedVersion) === 0)
+        if (isSuppressed) {
+          if (!checkUserInitiated) {
+            return setState(
+              {
+                status: 'idle',
+                autoUpdate,
+                userInitiated: false,
+              },
+              false,
+            )
+          }
+          return setState({
+            status: 'available',
+            autoUpdate,
+            version,
+            ...(releaseNotes ? { releaseNotes } : {}),
+            userInitiated: true,
+          })
+        }
+
         const availableState = setState(
           {
             status: 'available',
@@ -910,7 +1035,10 @@ export function createUpdaterController(deps: UpdaterControllerDeps): UpdaterHan
         state = disabledState(enabled)
         return state
       }
-      if (!previous && enabled && state.status === 'available' && !state.manualOnly) {
+      const isSuppressed = Boolean(
+        state.version && suppressedVersion && compareSemver(state.version, suppressedVersion) === 0,
+      )
+      if (!previous && enabled && state.status === 'available' && !state.manualOnly && !isSuppressed) {
         void downloadUpdateInternal(false)
         return { ...state }
       }
@@ -926,13 +1054,67 @@ export function createUpdaterController(deps: UpdaterControllerDeps): UpdaterHan
     },
 
     async installUpdate(): Promise<void> {
+      if (installInProgress) return
       if (deps.mode === 'full' && state.status === 'downloaded') {
-        ensureAutoUpdater().quitAndInstall(true, true)
+        const targetVersion = state.version ?? 'unknown'
+        const releaseNotes = state.releaseNotes
+        installInProgress = true
+        activeInstallVersion = state.version
+        setState({
+          status: 'installing',
+          autoUpdate: readAutoUpdate(),
+          ...(state.version ? { version: state.version } : {}),
+          ...(releaseNotes ? { releaseNotes } : {}),
+          userInitiated: true,
+        })
+
+        if (deps.rollback) {
+          try {
+            activeInstallContext = await deps.rollback.prepareInstall({
+              previousVersion: deps.currentVersion,
+              targetVersion,
+            })
+          } catch (error) {
+            installInProgress = false
+            activeInstallVersion = undefined
+            activeInstallContext = null
+            const message = errorMessageOf(error)
+            logTarget.warn('failed to prepare rollback backup before installing update', { error, targetVersion })
+            recordError({ label: 'Install update', detail: state.version, error })
+            setState({
+              status: 'error',
+              autoUpdate: readAutoUpdate(),
+              ...(state.version ? { version: state.version } : {}),
+              ...(releaseNotes ? { releaseNotes } : {}),
+              error: `Could not back up current version before updating: ${message}`,
+              userInitiated: true,
+            })
+            return
+          }
+        }
+
+        try {
+          ensureAutoUpdater().quitAndInstall(true, true)
+        } catch (error) {
+          await handleInstallFailure(error)
+        }
         return
       }
       if (deps.mode === 'manual') {
         // Falls back to the repository's latest releases page if releaseUrl was not populated (e.g. direct trigger).
         await deps.openExternal(validateReleaseUrl(state.releaseUrl))
+      }
+    },
+
+    async confirmStartup(): Promise<void> {
+      if (deps.rollback) {
+        await deps.rollback.confirmHealthyStartup(deps.currentVersion)
+      }
+    },
+
+    async reportStartupFailure(reason: string): Promise<void> {
+      if (deps.rollback) {
+        deps.rollback.triggerStartupRollback(deps.currentVersion, reason)
       }
     },
   }
@@ -954,13 +1136,23 @@ export function createDefaultUpdater(options: {
   }
   const mode = detectUpdateCapability(capabilityInput)
   const disabledReason = detectUpdateDisabledReason(capabilityInput)
+  const configDir = baseDataDir()
   return createUpdaterController({
     mode,
     disabledReason,
     currentVersion: app.getVersion(),
-    configDir: baseDataDir(),
+    configDir,
     broadcast: options.broadcast,
     onDownloadedChanged: options.onDownloadedChanged,
     openExternal: options.openExternal,
+    rollback:
+      mode === 'full'
+        ? createUpdateRollbackManager({
+            configDir,
+            platform: process.platform,
+            execPath: process.execPath,
+            env: process.env,
+          })
+        : undefined,
   })
 }

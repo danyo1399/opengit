@@ -231,6 +231,10 @@ export interface AppApi {
   downloadUpdate(): Promise<UpdateState>
   /** Apply a downloaded update (`quitAndInstall`) or open the GitHub Releases page in manual-only mode. */
   installUpdate(): Promise<void>
+  /** Confirm that the newly launched app booted cleanly so any pending update rollback backup can be cleared. */
+  confirmUpdateStartup(): Promise<void>
+  /** Report a fatal startup error during renderer bootstrap so a pending update can roll back immediately. */
+  reportStartupFailure(reason: string): Promise<void>
   /** Read plain text from the OS clipboard. */
   readClipboardText(): Promise<string>
   /** Write plain text to the OS clipboard. */

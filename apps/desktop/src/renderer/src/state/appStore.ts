@@ -17,6 +17,7 @@ import { invalidateTracker } from '@renderer/state/forge'
 import { createRepoStore, type RepoState } from '@renderer/state/repoStore'
 import { adoptWorktreeTerminals, closeTerminals, moveTerminal } from '@renderer/state/actions/terminal'
 import { followLink } from '@renderer/state/actions/links'
+import { notifyInitialUpdateState } from '@renderer/state/actions/updater'
 import { useRunningChats } from '@renderer/state/runningAgentsStore'
 import { toast } from '@renderer/state/uiStore'
 import { baseName } from '@renderer/util/format'
@@ -241,6 +242,8 @@ export const useApp = create<AppState>()((set, get) => ({
     agentSessionsBootstrapped = true
     useRunningChats.getState().hydrate(runningChats)
     set({ info, settings, recentRepos, workspaces, favorites, profiles, savedAgentSessions, updateState })
+    void api.app.confirmUpdateStartup().catch(() => undefined)
+    notifyInitialUpdateState(updateState)
 
     // Repositories named on the command line win over the ones reopened from last time.
     const saved = savedOpenTabs(openTabs, profiles.current === DEFAULT_PROFILE.id)

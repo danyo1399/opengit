@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import type { StoreApi } from 'zustand'
 import type { MenuAction } from '@shared/types'
-import { useAppEvent } from '@renderer/api/client'
+import { api, useAppEvent } from '@renderer/api/client'
 import { bootstrapApp, useApp, type AppState } from '@renderer/state/appStore'
 import { useReposLifecycle } from '@renderer/state/repoLifecycle'
 import { navigateToNotificationById, notifyAgentChatEvent } from '@renderer/state/notificationsStore'
@@ -378,7 +378,11 @@ function App() {
 
   useEffect(() => {
     trackPointer()
-    bootstrapApp().catch((error: unknown) => setBootError(String(error)))
+    bootstrapApp().catch((error: unknown) => {
+      const reason = String(error)
+      setBootError(reason)
+      void api.app.reportStartupFailure(reason).catch(() => undefined)
+    })
   }, [])
   useReposLifecycle()
 

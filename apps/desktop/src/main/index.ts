@@ -9,6 +9,7 @@ import { activeProfile, baseDataDir, currentWindowTitle, locateProfiles, markRun
 import { watchLinks } from './links'
 import { flushLogs, installFetchLogging, installGitLogging, installProcessLogging, logger, logsFolderUnder, startLogging } from './log'
 import { DEFAULT_PROFILE } from '../shared/profiles'
+import { hasPendingUpdateRollback, triggerStartupRollback } from './updateRollback'
 
 const log = logger('app')
 
@@ -28,6 +29,55 @@ if (process.env.OPENGIT_MOCK_KEYCHAIN === '1') {
 }
 
 let handle: ApiHandle | null = null
+let startupConfirmed = false
+let pendingStartupRollback = false
+const guardCleanupFns: (() => void)[] = []
+
+function disarmStartupGuards(): void {
+  while (guardCleanupFns.length > 0) {
+    try {
+      guardCleanupFns.pop()?.()
+    } catch {
+      // Ignore teardown errors during shutdown or window close.
+    }
+  }
+}
+
+function triggerFatalRollback(reason: unknown): void {
+  if (startupConfirmed) return
+  const dir = baseDataDir()
+  if (!dir) return
+  if (triggerStartupRollback(dir, app.getVersion(), reason)) {
+    log.error('triggering auto-update rollback after startup failure', { reason })
+    flushLogs()
+    app.exit(1)
+  }
+}
+
+function attachWindowStartupGuard(window: BrowserWindow): () => void {
+  const contents = window.webContents
+  const onFailLoad = (_event: Electron.Event, errorCode: number, errorDescription: string, validatedURL: string, isMainFrame: boolean) => {
+    if (startupConfirmed || !isMainFrame || errorCode === -3) return
+    triggerFatalRollback(`Main window failed to load (${errorCode}): ${errorDescription} ${validatedURL}`)
+  }
+  const onRenderGone = (_event: Electron.Event, details: Electron.RenderProcessGoneDetails) => {
+    if (startupConfirmed || details.reason === 'clean-exit') return
+    triggerFatalRollback(`Renderer process exited during startup: ${details.reason} (exit ${details.exitCode})`)
+  }
+  const onPreloadError = (_event: Electron.Event, preloadPath: string, error: Error) => {
+    if (startupConfirmed) return
+    triggerFatalRollback(error instanceof Error ? error : new Error(`Preload error (${preloadPath}): ${String(error)}`))
+  }
+  contents.on('did-fail-load', onFailLoad)
+  contents.on('render-process-gone', onRenderGone)
+  contents.on('preload-error', onPreloadError)
+  return () => {
+    if (contents.isDestroyed()) return
+    contents.removeListener('did-fail-load', onFailLoad)
+    contents.removeListener('render-process-gone', onRenderGone)
+    contents.removeListener('preload-error', onPreloadError)
+  }
+}
 
 /**
  * Tests run the app with its window never shown, so that they can run while the machine is in use:
@@ -67,6 +117,9 @@ function createWindow(backgroundColor: string): BrowserWindow {
     if (/^https?:/i.test(url)) void shell.openExternal(url)
     return { action: 'deny' }
   })
+  if (pendingStartupRollback && !startupConfirmed) {
+    guardCleanupFns.push(attachWindowStartupGuard(window))
+  }
   if (process.env.ELECTRON_RENDERER_URL) {
     void window.loadURL(process.env.ELECTRON_RENDERER_URL)
   } else {
@@ -97,6 +150,14 @@ async function main(): Promise<void> {
   }
   markRunning()
   watchLinks()
+  if (hasPendingUpdateRollback(baseDataDir(), app.getVersion())) {
+    pendingStartupRollback = true
+    const onUncaught = (error: Error) => {
+      triggerFatalRollback(error)
+    }
+    process.once('uncaughtException', onUncaught)
+    guardCleanupFns.push(() => process.removeListener('uncaughtException', onUncaught))
+  }
   // Started again in this profile (a profile opened in a new window, say), the copy already running comes to the front.
   app.on('second-instance', () => {
     const window = BrowserWindow.getAllWindows()[0]
@@ -108,7 +169,20 @@ async function main(): Promise<void> {
   await app.whenReady()
   if (hidden) app.dock?.hide()
   if (process.platform === 'win32') app.setAppUserModelId('ai.opengit.desktop')
-  handle = await startApi()
+  handle = await startApi({
+    onStartupConfirmed: () => {
+      startupConfirmed = true
+      pendingStartupRollback = false
+      disarmStartupGuards()
+    },
+    onStartupFailure: (reason) => {
+      if (!startupConfirmed && hasPendingUpdateRollback(baseDataDir(), app.getVersion())) {
+        log.error('renderer reported fatal startup failure; exiting for rollback', { reason })
+        flushLogs()
+        app.exit(1)
+      }
+    },
+  })
   installMenu()
   const initialSettings = await loadSettings()
   createWindow(themeBackgroundColor(initialSettings.theme))
@@ -134,6 +208,9 @@ app.on('window-all-closed', () => {
 
 main().catch((error: unknown) => {
   console.error('opengit failed to start:', error)
+  if (!startupConfirmed && baseDataDir()) {
+    triggerStartupRollback(baseDataDir(), app.getVersion(), error)
+  }
   flushLogs()
   app.exit(1)
 })

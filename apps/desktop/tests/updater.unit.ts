@@ -37,6 +37,7 @@ import {
   writeUpdaterConfig,
   type AutoUpdaterLike,
 } from '../src/main/updater'
+import type { PendingInstallContext, StartupReconcileResult, UpdateRollbackManager } from '../src/main/updateRollback'
 import type { UpdateState } from '../src/shared/types'
 
 class MockAutoUpdater extends EventEmitter implements AutoUpdaterLike {
@@ -635,5 +636,317 @@ describe('verify-update-yml.mjs', () => {
     const missingFileYml = join(dir, 'missing.yml')
     writeFileSync(missingFileYml, 'path: opengit-0.2.0.AppImage\n')
     expect(() => runVerifier(missingFileYml, dir, '--require', '.AppImage')).toThrow()
+  })
+})
+
+function makeMockRollback(overrides: Partial<UpdateRollbackManager> = {}): UpdateRollbackManager & {
+  prepareInstall: ReturnType<typeof vi.fn>
+  noteUpdatedInstallPath: ReturnType<typeof vi.fn>
+  handleInstallFailure: ReturnType<typeof vi.fn>
+  reconcileOnStartup: ReturnType<typeof vi.fn>
+  confirmHealthyStartup: ReturnType<typeof vi.fn>
+  triggerStartupRollback: ReturnType<typeof vi.fn>
+} {
+  const ctx: PendingInstallContext = {
+    manifest: {
+      version: 1,
+      status: 'pending',
+      kind: 'mac-app',
+      previousVersion: '0.1.6',
+      targetVersion: '0.2.0',
+      installPath: '/Applications/opengit.app',
+      launchPath: '/Applications/opengit.app',
+      backupPath: '/tmp/backup/opengit.app',
+      startedAt: 1,
+      watchdogPid: 99999,
+    },
+    rollbackDir: '/tmp/rollback',
+    cancelPath: '/tmp/rollback/cancel',
+    updatedPathFile: '/tmp/rollback/updated-path.txt',
+    installPath: '/Applications/opengit.app',
+    backupPath: '/tmp/backup/opengit.app',
+    launchPath: '/Applications/opengit.app',
+    kind: 'mac-app',
+    targetVersion: '0.2.0',
+    previousVersion: '0.1.6',
+  }
+  return {
+    prepareInstall: vi.fn(async () => ctx),
+    noteUpdatedInstallPath: vi.fn(),
+    handleInstallFailure: vi.fn(async () => ({ restored: true })),
+    reconcileOnStartup: vi.fn((): StartupReconcileResult => ({ kind: 'none' })),
+    confirmHealthyStartup: vi.fn(async () => undefined),
+    triggerStartupRollback: vi.fn(() => true),
+    ...overrides,
+  } as UpdateRollbackManager & {
+    prepareInstall: ReturnType<typeof vi.fn>
+    noteUpdatedInstallPath: ReturnType<typeof vi.fn>
+    handleInstallFailure: ReturnType<typeof vi.fn>
+    reconcileOnStartup: ReturnType<typeof vi.fn>
+    confirmHealthyStartup: ReturnType<typeof vi.fn>
+    triggerStartupRollback: ReturnType<typeof vi.fn>
+  }
+}
+
+async function prepareDownloadedController(options: {
+  dir: string
+  updater: MockAutoUpdater
+  rollback: UpdateRollbackManager
+  version?: string
+  menuSyncs?: boolean[]
+  errors?: { label: string; detail?: string; error: unknown }[]
+  broadcast?: (state: UpdateState) => void
+}) {
+  const version = options.version ?? '0.2.0'
+  options.updater.checkImpl = async () => {
+    options.updater.emit('update-available', { version })
+    return { updateInfo: { version } }
+  }
+  options.updater.downloadImpl = async () => {
+    options.updater.emit('update-downloaded', { version })
+  }
+  const controller = createUpdaterController({
+    mode: 'full',
+    currentVersion: '0.1.6',
+    configDir: options.dir,
+    broadcast: options.broadcast ?? (() => undefined),
+    onDownloadedChanged: (ready) => options.menuSyncs?.push(ready),
+    openExternal: vi.fn(async () => undefined),
+    recordError: (err) => options.errors?.push(err),
+    rollback: options.rollback,
+    loadAutoUpdater: () => options.updater,
+  })
+  await controller.checkForUpdates(true)
+  await vi.waitFor(() => expect(controller.getState().status).toBe('downloaded'))
+  return controller
+}
+
+describe('createUpdaterController rollback integration', () => {
+  it('prepares rollback backup before quitAndInstall, forwards appimage-filename-updated, and ignores duplicate install calls', async () => {
+    const dir = makeTempDir()
+    const updater = new MockAutoUpdater()
+    const rollback = makeMockRollback()
+    const events: UpdateState[] = []
+
+    const controller = await prepareDownloadedController({
+      dir,
+      updater,
+      rollback,
+      broadcast: (state) => events.push(state),
+    })
+
+    await controller.installUpdate()
+    await controller.installUpdate()
+
+    expect(rollback.prepareInstall).toHaveBeenCalledTimes(1)
+    expect(rollback.prepareInstall).toHaveBeenCalledWith({ previousVersion: '0.1.6', targetVersion: '0.2.0' })
+    expect(updater.quitAndInstall).toHaveBeenCalledTimes(1)
+    expect(updater.quitAndInstall).toHaveBeenCalledWith(true, true)
+    expect(controller.getState().status).toBe('installing')
+    expect(events.some((e) => e.status === 'installing' && e.version === '0.2.0')).toBe(true)
+
+    updater.emit('appimage-filename-updated', '/home/user/opengit-0.2.0.AppImage')
+    expect(rollback.noteUpdatedInstallPath).toHaveBeenCalledWith(expect.anything(), '/home/user/opengit-0.2.0.AppImage')
+  })
+
+  it('rolls back and emits rolled-back when quitAndInstall throws synchronously', async () => {
+    const dir = makeTempDir()
+    const updater = new MockAutoUpdater()
+    updater.quitAndInstall = vi.fn(() => {
+      throw new Error('mv exited with code 1')
+    })
+    const rollback = makeMockRollback()
+    const menuSyncs: boolean[] = []
+    const errors: { label: string; detail?: string; error: unknown }[] = []
+
+    const controller = await prepareDownloadedController({
+      dir,
+      updater,
+      rollback,
+      menuSyncs,
+      errors,
+    })
+
+    await controller.installUpdate()
+
+    expect(rollback.handleInstallFailure).toHaveBeenCalledWith(expect.anything(), 'mv exited with code 1')
+    expect(controller.getState()).toMatchObject({
+      status: 'rolled-back',
+      previousVersion: '0.1.6',
+      failedVersion: '0.2.0',
+      error: 'mv exited with code 1',
+      userInitiated: true,
+    })
+    expect(menuSyncs).toEqual([true, false])
+    expect(errors).toHaveLength(1)
+    expect(errors[0].label).toBe('Install update')
+  })
+
+  it('rolls back when autoUpdater emits an asynchronous error during install', async () => {
+    const dir = makeTempDir()
+    const updater = new MockAutoUpdater()
+    const rollback = makeMockRollback()
+    const menuSyncs: boolean[] = []
+    const errors: { label: string; detail?: string; error: unknown }[] = []
+
+    const controller = await prepareDownloadedController({
+      dir,
+      updater,
+      rollback,
+      menuSyncs,
+      errors,
+    })
+
+    await controller.installUpdate()
+    expect(controller.getState().status).toBe('installing')
+
+    updater.emit('error', new Error('Squirrel could not validate code signature'))
+    await vi.waitFor(() => expect(controller.getState().status).toBe('rolled-back'))
+
+    expect(rollback.handleInstallFailure).toHaveBeenCalledWith(expect.anything(), 'Squirrel could not validate code signature')
+    expect(controller.getState()).toMatchObject({
+      status: 'rolled-back',
+      previousVersion: '0.1.6',
+      failedVersion: '0.2.0',
+      error: 'Squirrel could not validate code signature',
+      userInitiated: true,
+    })
+    expect(menuSyncs).toEqual([true, false])
+    expect(errors).toHaveLength(1)
+  })
+
+  it('aborts install cleanly before quitAndInstall if prepareInstall backup fails', async () => {
+    const dir = makeTempDir()
+    const updater = new MockAutoUpdater()
+    const rollback = makeMockRollback({
+      prepareInstall: vi.fn(async () => {
+        throw new Error('ENOSPC: no space left on device')
+      }),
+    })
+    const errors: { label: string; detail?: string; error: unknown }[] = []
+
+    const controller = await prepareDownloadedController({
+      dir,
+      updater,
+      rollback,
+      errors,
+    })
+
+    await controller.installUpdate()
+
+    expect(updater.quitAndInstall).not.toHaveBeenCalled()
+    expect(controller.getState()).toMatchObject({
+      status: 'error',
+      version: '0.2.0',
+      error: 'Could not back up current version before updating: ENOSPC: no space left on device',
+      userInitiated: true,
+    })
+    expect(errors).toHaveLength(1)
+  })
+
+  it('surfaces rolled-back state once on startup and suppresses auto-download of failedVersion while allowing newer versions', async () => {
+    const dir = makeTempDir()
+    const updater = new MockAutoUpdater()
+    let availableVersion = '0.2.0'
+    let downloadCount = 0
+    updater.checkImpl = async () => {
+      updater.emit('update-available', { version: availableVersion, releaseNotes: 'Notes' })
+      return { updateInfo: { version: availableVersion, releaseNotes: 'Notes' } }
+    }
+    updater.downloadImpl = async () => {
+      downloadCount++
+      updater.emit('update-downloaded', { version: availableVersion })
+    }
+
+    const errors: { label: string; detail?: string; error: unknown }[] = []
+    const rollback = makeMockRollback({
+      reconcileOnStartup: vi.fn((): StartupReconcileResult => ({
+        kind: 'rolled-back',
+        previousVersion: '0.1.6',
+        failedVersion: '0.2.0',
+        reason: 'Renderer crashed on boot',
+        notify: true,
+      })),
+    })
+
+    const controller = createUpdaterController({
+      mode: 'full',
+      currentVersion: '0.1.6',
+      configDir: dir,
+      broadcast: () => undefined,
+      openExternal: vi.fn(async () => undefined),
+      recordError: (err) => errors.push(err),
+      rollback,
+      loadAutoUpdater: () => updater,
+    })
+
+    expect(controller.getState()).toMatchObject({
+      status: 'rolled-back',
+      previousVersion: '0.1.6',
+      failedVersion: '0.2.0',
+      error: 'Renderer crashed on boot',
+      userInitiated: true,
+    })
+    expect(errors).toHaveLength(1)
+    expect(errors[0].label).toBe('Auto-update rolled back')
+
+    // Background check for the failed version stays idle and does not auto-download.
+    const bgSame = await controller.checkForUpdates(false)
+    expect(bgSame.status).toBe('idle')
+    expect(downloadCount).toBe(0)
+
+    // Explicit manual check shows 'available' without auto-downloading.
+    const manualSame = await controller.checkForUpdates(true)
+    expect(manualSame).toMatchObject({ status: 'available', version: '0.2.0', userInitiated: true })
+    expect(downloadCount).toBe(0)
+
+    // Subsequent launch with notified: true starts idle and still suppresses failedVersion.
+    const suppressedRollback = makeMockRollback({
+      reconcileOnStartup: vi.fn((): StartupReconcileResult => ({
+        kind: 'suppressed',
+        failedVersion: '0.2.0',
+      })),
+    })
+    const secondLaunch = createUpdaterController({
+      mode: 'full',
+      currentVersion: '0.1.6',
+      configDir: dir,
+      broadcast: () => undefined,
+      openExternal: vi.fn(async () => undefined),
+      rollback: suppressedRollback,
+      loadAutoUpdater: () => updater,
+    })
+    expect(secondLaunch.getState().status).toBe('idle')
+    expect((await secondLaunch.checkForUpdates(false)).status).toBe('idle')
+    expect(downloadCount).toBe(0)
+
+    // A newer version (0.2.1) still auto-downloads normally.
+    availableVersion = '0.2.1'
+    const newer = await secondLaunch.checkForUpdates(false)
+    expect(newer).toMatchObject({ status: 'downloading', version: '0.2.1' })
+    await vi.waitFor(() => expect(secondLaunch.getState().status).toBe('downloaded'))
+    expect(downloadCount).toBe(1)
+  })
+
+  it('forwards confirmStartup and reportStartupFailure to the rollback manager', async () => {
+    const dir = makeTempDir()
+    const updater = new MockAutoUpdater()
+    const rollback = makeMockRollback()
+
+    const controller = createUpdaterController({
+      mode: 'full',
+      currentVersion: '0.2.0',
+      configDir: dir,
+      broadcast: () => undefined,
+      openExternal: vi.fn(async () => undefined),
+      rollback,
+      loadAutoUpdater: () => updater,
+    })
+
+    await controller.confirmStartup()
+    expect(rollback.confirmHealthyStartup).toHaveBeenCalledWith('0.2.0')
+
+    await controller.reportStartupFailure('bootstrap failed')
+    expect(rollback.triggerStartupRollback).toHaveBeenCalledWith('0.2.0', 'bootstrap failed')
   })
 })

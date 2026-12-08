@@ -140,12 +140,25 @@ function GeneralSection() {
         return `Downloading ${updateState.version ? `opengit ${updateState.version}` : 'update'}… ${updateState.percent ?? 0}%`
       case 'downloaded':
         return `${updateState.version ? `opengit ${updateState.version}` : 'Update'} is ready to install`
+      case 'installing':
+        return updateState.version ? `Installing opengit ${updateState.version}…` : 'Installing update…'
       case 'available':
         return updateState.version ? `Update ${updateState.version} available` : 'Update available'
       case 'up-to-date':
         return "You're up to date"
-      case 'error':
-        return updateState.error ? `Update check failed: ${updateState.error}` : 'Update check failed'
+      case 'rolled-back': {
+        const prefix =
+          updateState.failedVersion && updateState.previousVersion
+            ? `Update to ${updateState.failedVersion} failed; rolled back to ${updateState.previousVersion}`
+            : updateState.previousVersion
+              ? `Update failed; rolled back to ${updateState.previousVersion}`
+              : 'Update failed; rolled back to previous version'
+        return updateState.error ? `${prefix}: ${updateState.error}` : prefix
+      }
+      case 'error': {
+        const label = updateState.version ? 'Update failed' : 'Update check failed'
+        return updateState.error ? `${label}: ${updateState.error}` : label
+      }
       default:
         return 'Checks GitHub Releases automatically for new versions.'
     }
@@ -219,7 +232,7 @@ function GeneralSection() {
             )}
             <Button
               size="sm"
-              disabled={updateState.status === 'checking' || updateState.status === 'downloading'}
+              disabled={updateState.status === 'checking' || updateState.status === 'downloading' || updateState.status === 'installing'}
               onClick={checkForUpdatesNow}
             >
               Check for updates now

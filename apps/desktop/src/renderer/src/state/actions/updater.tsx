@@ -122,6 +122,32 @@ export async function promptUpdateAction(): Promise<void> {
   }
 }
 
+export function formatRollbackToast(state: UpdateState): { title: string; detail?: string } {
+  const title =
+    state.failedVersion && state.previousVersion
+      ? `Update to ${state.failedVersion} failed — rolled back to ${state.previousVersion}`
+      : state.previousVersion
+        ? `Update failed — rolled back to ${state.previousVersion}`
+        : 'Update failed — rolled back to previous version'
+  return state.error ? { title, detail: state.error } : { title }
+}
+
+let initialNotificationHandled = false
+
+/** Surface any pending rollback or user-initiated update error reported at startup. */
+export function notifyInitialUpdateState(initial: UpdateState): void {
+  if (initialNotificationHandled) return
+  initialNotificationHandled = true
+  if (initial.status === 'rolled-back') {
+    const { title, detail } = formatRollbackToast(initial)
+    toast('error', title, detail)
+    return
+  }
+  if (initial.status === 'error' && initial.userInitiated) {
+    toast('error', initial.version ? 'Update failed' : 'Update check failed', initial.error)
+  }
+}
+
 /**
  * Centralized handler for `update:state` events broadcast from the main process.
  * Owns all updater toasts and confirmation prompts so no UI surface double-toasts.
@@ -164,6 +190,11 @@ export function handleUpdateState(next: UpdateState): void {
           : 'Updates are disabled in development builds',
       )
       break
+    case 'rolled-back': {
+      const { title, detail } = formatRollbackToast(next)
+      toast('error', title, detail)
+      break
+    }
     case 'error':
       toast('error', next.version ? 'Update failed' : 'Update check failed', next.error)
       break

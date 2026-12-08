@@ -812,6 +812,8 @@ export type UpdateStatus =
   | 'up-to-date'
   | 'downloading'
   | 'downloaded'
+  | 'installing'
+  | 'rolled-back'
   | 'error'
   | 'disabled'
 
@@ -822,6 +824,10 @@ export interface UpdateState {
   autoUpdate: boolean
   disabledReason?: UpdateDisabledReason
   version?: string
+  /** Previous installed version restored after a failed auto-update. */
+  previousVersion?: string
+  /** Update version that failed to install or start and was rolled back from. */
+  failedVersion?: string
   releaseNotes?: string
   releaseUrl?: string
   percent?: number

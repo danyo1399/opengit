@@ -41,7 +41,10 @@ export interface AppApiContext {
   /** The window a dialog should attach to. */
   parentWindow: () => BrowserWindow | null
   onSettingsChanged: (settings: AppSettings) => void
-  updater?: Pick<UpdaterHandle, 'getState' | 'setAutoUpdate' | 'checkForUpdates' | 'downloadUpdate' | 'installUpdate'>
+  updater?: Pick<
+    UpdaterHandle,
+    'getState' | 'setAutoUpdate' | 'checkForUpdates' | 'downloadUpdate' | 'installUpdate' | 'confirmStartup' | 'reportStartupFailure'
+  >
 }
 
 /** The recent repositories still being written down. */
@@ -382,6 +385,14 @@ export function createAppApi(context: AppApiContext): AppApi {
 
     installUpdate: async (): Promise<void> => {
       if (context.updater) await context.updater.installUpdate()
+    },
+
+    confirmUpdateStartup: async (): Promise<void> => {
+      if (context.updater) await context.updater.confirmStartup()
+    },
+
+    reportStartupFailure: async (reason: string): Promise<void> => {
+      if (context.updater) await context.updater.reportStartupFailure(reason)
     },
   }
 

@@ -43,11 +43,16 @@ export interface ApiHandle {
   shutdown: () => void
 }
 
+export interface StartApiOptions {
+  onStartupConfirmed?: () => void
+  onStartupFailure?: (reason: string) => void
+}
+
 /**
  * Wire the typed API to the engine, the file system and the network, and
  * start answering the renderer's calls.
  */
-export async function startApi(): Promise<ApiHandle> {
+export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle> {
   const repos = new RepoManager((repoPath, reason) => broadcast('repo:changed', { repoPath, reason }))
   const git: GitInfo = { path: '', version: '' }
 
@@ -107,6 +112,14 @@ export async function startApi(): Promise<ApiHandle> {
       checkForUpdates: (userInitiated) => updaterRef!.checkForUpdates(userInitiated),
       downloadUpdate: (userInitiated) => updaterRef!.downloadUpdate(userInitiated),
       installUpdate: () => updaterRef!.installUpdate(),
+      confirmStartup: async () => {
+        options.onStartupConfirmed?.()
+        await updaterRef!.confirmStartup()
+      },
+      reportStartupFailure: async (reason) => {
+        await updaterRef!.reportStartupFailure(reason)
+        options.onStartupFailure?.(reason)
+      },
     },
   })
   updaterRef = createDefaultUpdater({
