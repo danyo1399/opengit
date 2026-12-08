@@ -21,6 +21,7 @@ import {
   GitBranch,
   GitCommitHorizontal,
   LoaderCircle,
+  Maximize2,
   PanelLeft,
   Paperclip,
   Pin,
@@ -36,6 +37,7 @@ import { useApp } from '@renderer/state/appStore'
 import { useRepo, useRepoStore } from '@renderer/state/repoStore'
 import { openContextMenu, openDropup, toast, type MenuItem } from '@renderer/state/uiStore'
 import { Button, IconButton } from '@renderer/ui/Button'
+import { ImagePreviewModal, type ImagePreviewItem } from '@renderer/ui/ImagePreviewModal'
 import { EmptyState, SegmentedControl } from '@renderer/ui/Misc'
 import { MarkdownView } from '@renderer/components/code/MarkdownView'
 import { ChatSessionsList } from '@renderer/components/chat/ChatSessionsList'
@@ -72,9 +74,13 @@ interface Pending {
   attachment: AgentAttachment
   /** It is an image. */
   image: boolean
-  /** An object URL to show the image by, where there is one. */
+  /** An object URL or data URL to show the image by, where there is one. */
   preview?: string
 }
+
+type ChatImagePreview =
+  | { kind: 'pending'; key: number }
+  | { kind: 'message'; items: ImagePreviewItem[]; index: number }
 
 const IMAGE_FILE = /\.(png|jpe?g|gif|webp|bmp|tiff?|heic|heif|avif)$/i
 const baseName = (file: string) => file.split(/[\\/]/).pop() || file
@@ -111,7 +117,10 @@ function base64(file: Blob): Promise<string> {
   })
 }
 
-const release = (items: Pending[]) => items.forEach((item) => item.preview && URL.revokeObjectURL(item.preview))
+const release = (items: Pending[]) =>
+  items.forEach((item) => {
+    if (item.preview?.startsWith('blob:')) URL.revokeObjectURL(item.preview)
+  })
 
 function gitContextIcon(kind: AgentGitContextKind) {
   switch (kind) {
@@ -129,7 +138,27 @@ function gitContextIcon(kind: AgentGitContextKind) {
 }
 
 /** The files, images, and git context labels a message was sent with. */
-function Attachments({ items }: { items: AgentAttachmentInfo[] }) {
+function Attachments({
+  items,
+  onPreviewImage,
+}: {
+  items: AgentAttachmentInfo[]
+  onPreviewImage?: (items: ImagePreviewItem[], activeIndex: number) => void
+}) {
+  const previewItems: ImagePreviewItem[] = []
+  const previewIndexByItemIndex = new Map<number, number>()
+  items.forEach((item, index) => {
+    if (!item.kind && item.image) {
+      previewIndexByItemIndex.set(index, previewItems.length)
+      previewItems.push({
+        key: `${index}:${item.name}`,
+        name: item.name,
+        src: item.image,
+        detail: item.path ?? item.detail,
+      })
+    }
+  })
+
   return (
     <div className="og-chat__attachments">
       {items.map((item, index) => {
@@ -148,9 +177,29 @@ function Attachments({ items }: { items: AgentAttachmentInfo[] }) {
             </span>
           )
         }
-        return item.image ? (
-          <img key={index} className="og-chat__attachment-image" src={item.image} alt={item.name} title={item.path ?? item.name} />
-        ) : (
+        if (item.image) {
+          const previewIndex = previewIndexByItemIndex.get(index)
+          if (onPreviewImage && previewIndex !== undefined) {
+            return (
+              <button
+                key={index}
+                type="button"
+                className="og-chat__attachment-image-btn"
+                aria-label={`Preview ${item.name}`}
+                data-tip={`Preview ${item.name}`}
+                data-testid="chat-message-image-preview"
+                onClick={() => onPreviewImage(previewItems, previewIndex)}
+              >
+                <img className="og-chat__attachment-image" src={item.image} alt={item.name} />
+                <span className="og-chat__attachment-image-badge" aria-hidden>
+                  <Maximize2 className="og-btn__icon" />
+                </span>
+              </button>
+            )
+          }
+          return <img key={index} className="og-chat__attachment-image" src={item.image} alt={item.name} title={item.path ?? item.name} />
+        }
+        return (
           <span key={index} className="og-chat__chip" title={item.path ?? item.name}>
             <FileText className="og-btn__icon" aria-hidden />
             <span className="og-chat__chip-name">{item.name}</span>
@@ -315,17 +364,19 @@ function Item({
   showThinking,
   repoPath,
   openFile,
+  onPreviewImage,
 }: {
   item: AgentTranscriptItem
   showThinking: boolean
   repoPath: string
   openFile: (path: string) => void
+  onPreviewImage: (items: ImagePreviewItem[], activeIndex: number) => void
 }) {
   switch (item.kind) {
     case 'user':
       return (
         <div className="og-chat__user selectable" data-testid="chat-user">
-          {item.attachments?.length ? <Attachments items={item.attachments} /> : null}
+          {item.attachments?.length ? <Attachments items={item.attachments} onPreviewImage={onPreviewImage} /> : null}
           {item.text}
           {item.text.trim() && <CopyButton text={item.text} />}
         </div>
@@ -408,6 +459,7 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
   const [error, setError] = useState<string | null>(null)
   const [draft, setDraft] = useState('')
   const [attached, setAttached] = useState<Pending[]>([])
+  const [imagePreview, setImagePreview] = useState<ChatImagePreview | null>(null)
   const [dropping, setDropping] = useState(false)
   const [pinned, setPinned] = useState(true)
   const scroller = useRef<HTMLDivElement>(null)
@@ -487,7 +539,8 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
 
   useEffect(() => {
     setDraftModel(null)
-  }, [activeChatSessionId])
+    setImagePreview((prev) => (prev?.kind === 'message' ? null : prev))
+  }, [repoPath, activeChatSessionId])
 
   useEffect(() => {
     const aiChanged = prevAiKeyRef.current !== aiSettingsKey
@@ -600,6 +653,7 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
         release(before)
         return []
       })
+      setImagePreview((prev) => (prev?.kind === 'pending' ? null : prev))
       setDraft(chatLaunchRequest.text)
     }
     if (!listLoaded || handledLaunchNonceRef.current === chatLaunchRequest.nonce) return
@@ -737,12 +791,34 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
   }
 
   const activity = activeStatus(transcript)
+  const openMessageImagePreview = (items: ImagePreviewItem[], index: number) => setImagePreview({ kind: 'message', items, index })
+  const pendingPreviewItems: ImagePreviewItem[] = attached
+    .filter((item): item is Pending & { preview: string } => Boolean(item.preview))
+    .map((item) => ({
+      key: item.key,
+      name: item.name,
+      src: item.preview,
+      detail: 'path' in item.attachment ? item.attachment.path : 'Pasted image',
+    }))
+  const activePendingPreviewIndex =
+    imagePreview?.kind === 'pending' ? pendingPreviewItems.findIndex((item) => Number(item.key) === imagePreview.key) : -1
+
   const attach = (items: Pending[]) => items.length && setAttached((before) => [...before, ...items])
-  const detach = (key: number) =>
-    setAttached((before) => {
-      release(before.filter((item) => item.key === key))
-      return before.filter((item) => item.key !== key)
-    })
+  const detach = (key: number) => {
+    const current = attachedNow.current
+    const removed = current.filter((item) => item.key === key)
+    const next = current.filter((item) => item.key !== key)
+    if (imagePreview?.kind === 'pending' && imagePreview.key === key) {
+      const currentPreviewable = current.filter((item) => Boolean(item.preview))
+      const removedIndex = currentPreviewable.findIndex((item) => item.key === key)
+      const nextPreviewable = next.filter((item) => Boolean(item.preview))
+      const replacement = nextPreviewable[removedIndex] ?? nextPreviewable[removedIndex - 1] ?? null
+      setImagePreview(replacement ? { kind: 'pending', key: replacement.key } : null)
+    }
+    release(removed)
+    attachedNow.current = next
+    setAttached(next)
+  }
   const attachFiles = (files: File[]) => void pendingFiles(files).then(attach, (cause) => toast('error', 'The files could not be attached', errorMessage(cause)))
   /** A paste of files attaches them; a paste of text is left to the box. */
   const paste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
@@ -753,7 +829,16 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
     void (async () => {
       // Files copied in the Finder or Explorer come as their icons: the files themselves are what was meant.
       const copied = await api.terminal.clipboardFiles(false).catch(() => [])
-      if (copied.length) return attach(copied.map((path) => ({ key: nextKey++, name: baseName(path), attachment: { path }, image: IMAGE_FILE.test(path) })))
+      if (copied.length) {
+        const items = await Promise.all(
+          copied.map(async (path) => {
+            const image = IMAGE_FILE.test(path)
+            const preview = image ? ((await api.app.readImage(path).catch(() => null)) ?? undefined) : undefined
+            return { key: nextKey++, name: baseName(path), attachment: { path }, image, preview }
+          }),
+        )
+        return attach(items)
+      }
       // An image that comes with text, as a cell copied from a spreadsheet does, is only another form of the text.
       if (text) {
         input.current?.focus()
@@ -777,6 +862,7 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
     if (!canSend) return
     setDraft('')
     setAttached([])
+    setImagePreview((prev) => (prev?.kind === 'pending' ? null : prev))
     if (sendingKeys.length > 0) markChatContextSent(sendingKeys)
     scrollToBottom()
     try {
@@ -994,6 +1080,7 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
     launchTokenRef.current++
     setError(null)
     setDraftModel(null)
+    setImagePreview(null)
     activeSessionIdRef.current = null
     setActiveChatSession(null)
     clearChatContext()
@@ -1008,6 +1095,7 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
   const selectSession = (sessionId: string) => {
     launchTokenRef.current++
     setError(null)
+    setImagePreview(null)
     setActiveChatSession(sessionId)
   }
 
@@ -1251,7 +1339,7 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
                   )}
                   {transcript &&
                     visibleTranscriptItems(transcript.items, chatMinimalView).map(({ item, index, showThinking }) => (
-                      <Item key={index} item={item} showThinking={showThinking} repoPath={repoPath} openFile={openFile} />
+                      <Item key={index} item={item} showThinking={showThinking} repoPath={repoPath} openFile={openFile} onPreviewImage={openMessageImagePreview} />
                     ))}
                   {activity && (
                     <div className="og-chat__activity" role="status" data-testid="chat-activity">
@@ -1293,7 +1381,7 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
                       data-steering={item.steering ? 'true' : 'false'}
                     >
                       <div className="og-chat__queued-content">
-                        {item.attachments?.length ? <Attachments items={item.attachments} /> : null}
+                        {item.attachments?.length ? <Attachments items={item.attachments} onPreviewImage={openMessageImagePreview} /> : null}
                         {item.text && <div className="og-chat__queued-text selectable">{item.text}</div>}
                       </div>
                       <div className="og-chat__queued-actions">
@@ -1393,15 +1481,38 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
             >
               {attached.length > 0 && (
                 <div className="og-chat__attachments og-chat__attachments--pending" data-testid="chat-attachments">
-                  {attached.map((item) => (
-                    <span key={item.key} className={cx('og-chat__chip', item.preview && 'og-chat__chip--image')} title={'path' in item.attachment ? item.attachment.path : item.name}>
-                      {item.preview ? <img className="og-chat__chip-thumb" src={item.preview} alt="" /> : <FileText className="og-btn__icon" aria-hidden />}
-                      <span className="og-chat__chip-name">{item.name}</span>
-                      <button type="button" className="og-chat__chip-remove" aria-label={`Take off ${item.name}`} onClick={() => detach(item.key)}>
-                        <X aria-hidden />
-                      </button>
-                    </span>
-                  ))}
+                  {attached.map((item) =>
+                    item.preview ? (
+                      <span
+                        key={item.key}
+                        className="og-chat__chip og-chat__chip--image og-chat__chip--previewable"
+                        title={'path' in item.attachment ? item.attachment.path : item.name}
+                      >
+                        <button
+                          type="button"
+                          className="og-chat__chip-preview"
+                          aria-label={`Preview ${item.name}`}
+                          data-tip={`Preview ${item.name}`}
+                          data-testid="chat-attachment-preview"
+                          onClick={() => setImagePreview({ kind: 'pending', key: item.key })}
+                        >
+                          <img className="og-chat__chip-thumb" src={item.preview} alt="" />
+                          <span className="og-chat__chip-name">{item.name}</span>
+                        </button>
+                        <button type="button" className="og-chat__chip-remove" aria-label={`Take off ${item.name}`} onClick={() => detach(item.key)}>
+                          <X aria-hidden />
+                        </button>
+                      </span>
+                    ) : (
+                      <span key={item.key} className="og-chat__chip" title={'path' in item.attachment ? item.attachment.path : item.name}>
+                        <FileText className="og-btn__icon" aria-hidden />
+                        <span className="og-chat__chip-name">{item.name}</span>
+                        <button type="button" className="og-chat__chip-remove" aria-label={`Take off ${item.name}`} onClick={() => detach(item.key)}>
+                          <X aria-hidden />
+                        </button>
+                      </span>
+                    ),
+                  )}
                 </div>
               )}
               {imagesUnsupported && activeModel && (
@@ -1479,6 +1590,26 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
           </div>
         </div>
       </div>
+      {imagePreview?.kind === 'pending' && activePendingPreviewIndex >= 0 && (
+        <ImagePreviewModal
+          items={pendingPreviewItems}
+          activeIndex={activePendingPreviewIndex}
+          onSelect={(index) => {
+            const next = pendingPreviewItems[index]
+            if (next) setImagePreview({ kind: 'pending', key: Number(next.key) })
+          }}
+          onClose={() => setImagePreview(null)}
+          onRemove={(item) => detach(Number(item.key))}
+        />
+      )}
+      {imagePreview?.kind === 'message' && (
+        <ImagePreviewModal
+          items={imagePreview.items}
+          activeIndex={imagePreview.index}
+          onSelect={(index) => setImagePreview((prev) => (prev?.kind === 'message' ? { ...prev, index } : prev))}
+          onClose={() => setImagePreview(null)}
+        />
+      )}
     </div>
   )
 }

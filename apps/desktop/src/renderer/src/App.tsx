@@ -406,8 +406,8 @@ function App() {
       event.preventDefault()
       return
     }
-    // Dialogs and menus handle their own keys.
-    if (ui.dialog || ui.menu) return
+    // Dialogs, menus, and escape layers (such as image preview lightboxes) handle their own keys.
+    if (ui.dialog || ui.menu || document.querySelector('[data-escape-layer]')) return
     // The terminal has every key of its own: Escape, Ctrl+P and the rest mean something to the
     // shell. The ones it lets through work the terminal panel and the tabs.
     const inTerminal = event.target instanceof Element && event.target.closest('.og-terminal') !== null

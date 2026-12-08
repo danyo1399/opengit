@@ -1,12 +1,56 @@
 import { promises as fs } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import zlib from 'node:zlib'
 import { afterEach, describe, expect, test } from 'vitest'
 import { createFixture, cleanupFixtures } from './fixture'
 import { configureAi, launchApp, releaseDataFolder, standInAgentModel, type LaunchedApp } from './harness'
 
 let app: LaunchedApp | null = null
 const cleanups: (() => Promise<void>)[] = []
+
+function crc32(bytes: Uint8Array): number {
+  let crc = 0xffffffff
+  for (const byte of bytes) {
+    crc ^= byte
+    for (let bit = 0; bit < 8; bit++) {
+      crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0)
+    }
+  }
+  return (crc ^ 0xffffffff) >>> 0
+}
+
+function pngChunk(type: string, data: Uint8Array): Buffer {
+  const typeBytes = Buffer.from(type, 'ascii')
+  const len = Buffer.alloc(4)
+  len.writeUInt32BE(data.length, 0)
+  const crc = Buffer.alloc(4)
+  crc.writeUInt32BE(crc32(Buffer.concat([typeBytes, data])), 0)
+  return Buffer.concat([len, typeBytes, data, crc])
+}
+
+function makePng(width: number, height: number, rgba: readonly [number, number, number, number] = [77, 136, 235, 255]): Buffer {
+  const signature = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+  const ihdr = Buffer.alloc(13)
+  ihdr.writeUInt32BE(width, 0)
+  ihdr.writeUInt32BE(height, 4)
+  ihdr[8] = 8
+  ihdr[9] = 6
+  const rowSize = 1 + width * 4
+  const raw = Buffer.alloc(rowSize * height)
+  for (let y = 0; y < height; y++) {
+    const rowStart = y * rowSize
+    raw[rowStart] = 0
+    for (let x = 0; x < width; x++) {
+      const px = rowStart + 1 + x * 4
+      raw[px] = rgba[0]
+      raw[px + 1] = rgba[1]
+      raw[px + 2] = rgba[2]
+      raw[px + 3] = rgba[3]
+    }
+  }
+  return Buffer.concat([signature, pngChunk('IHDR', ihdr), pngChunk('IDAT', zlib.deflateSync(raw)), pngChunk('IEND', Buffer.alloc(0))])
+}
 
 afterEach(async () => {
   await app?.close()
@@ -2041,5 +2085,131 @@ describe('agent chat', () => {
     await page.getByTestId('agent-chat').waitFor()
     expect(await page.getByRole('radio', { name: 'Ask' }).getAttribute('aria-checked')).toBe('true')
     expect(await page.getByRole('radio', { name: 'Read-only' }).getAttribute('aria-checked')).toBe('false')
+  })
+
+  test('opens a full-size preview for pending, queued, and sent chat images with zoom and navigation', async () => {
+    const model = await standInAgentModel()
+    cleanups.push(model.close)
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+    })
+
+    const outside = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-chat-preview-'))
+    cleanups.push(() => fs.rm(outside, { recursive: true, force: true }))
+    const tallShot = path.join(outside, 'tall-screenshot.png')
+    const wideShot = path.join(outside, 'wide-screenshot.png')
+    const notesFile = path.join(outside, 'notes.txt')
+    await fs.writeFile(tallShot, makePng(360, 1400, [48, 128, 224, 255]))
+    await fs.writeFile(wideShot, makePng(800, 500, [224, 112, 64, 255]))
+    await fs.writeFile(notesFile, 'notes\n', 'utf8')
+
+    app = await launchApp({ openPath: fixture.dir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await configureAi(page, model.url, 'stand-in', 'openai', 'stand-in-key', { images: true })
+    await page.getByTestId('toolbar-chat').click()
+    await page.getByTestId('agent-chat').waitFor()
+    await expect.poll(() => page.getByTestId('chat-model').inputValue()).toBe('standin/stand-in')
+
+    // 1. Pending attachments in the composer open in the lightbox with navigation, removal, and Escape handling.
+    await page.getByTestId('chat-file-input').setInputFiles([tallShot, wideShot, notesFile])
+    const pendingAttachments = page.getByTestId('chat-attachments')
+    await expect.poll(() => pendingAttachments.locator('.og-chat__chip').count()).toBe(3)
+    expect(await pendingAttachments.getByTestId('chat-attachment-preview').count()).toBe(2)
+
+    await pendingAttachments.getByTestId('chat-attachment-preview').first().click()
+    const preview = page.getByTestId('image-preview-modal')
+    await preview.waitFor()
+    expect(await preview.getByTestId('image-preview-name').innerText()).toBe('tall-screenshot.png')
+    expect(await preview.getByTestId('image-preview-detail').innerText()).toBe(tallShot)
+    expect(await preview.getByTestId('image-preview-counter').innerText()).toBe('1 / 2')
+    await expect.poll(() => preview.getByTestId('image-preview-img').getAttribute('src')).toMatch(/^blob:/)
+    await expect.poll(() => preview.getByTestId('image-preview-dimensions').innerText()).toBe('360 × 1400')
+
+    await page.keyboard.press('ArrowRight')
+    await expect.poll(() => preview.getByTestId('image-preview-counter').innerText()).toBe('2 / 2')
+    expect(await preview.getByTestId('image-preview-name').innerText()).toBe('wide-screenshot.png')
+    await preview.getByTestId('image-preview-prev').click()
+    await expect.poll(() => preview.getByTestId('image-preview-counter').innerText()).toBe('1 / 2')
+    expect(await preview.getByTestId('image-preview-name').innerText()).toBe('tall-screenshot.png')
+
+    // Removing a pending image advances the preview and updates the composer chips.
+    await preview.getByTestId('image-preview-remove').click()
+    await expect.poll(() => preview.getByTestId('image-preview-name').innerText()).toBe('wide-screenshot.png')
+    expect(await preview.getByTestId('image-preview-counter').count()).toBe(0)
+    expect(await pendingAttachments.locator('.og-chat__chip').count()).toBe(2)
+    expect(await pendingAttachments.getByTestId('chat-attachment-preview').count()).toBe(1)
+
+    // Escape closes only the preview modal, leaving the chat panel and remaining attachments intact.
+    await page.keyboard.press('Escape')
+    await preview.waitFor({ state: 'detached' })
+    expect(await page.getByTestId('agent-chat').isVisible()).toBe(true)
+
+    // Re-attach the tall screenshot alongside the wide one and send the message.
+    await page.getByRole('button', { name: 'Take off wide-screenshot.png' }).click()
+    await page.getByTestId('chat-file-input').setInputFiles([tallShot, wideShot])
+    await expect.poll(() => pendingAttachments.getByTestId('chat-attachment-preview').count()).toBe(2)
+    await page.getByTestId('chat-input').fill('Compare these screenshots')
+    await page.getByTestId('chat-input').press('Enter')
+
+    // 2. Sent user message images open full-size with 100% zoom and scrolling.
+    const sentUser = page.getByTestId('chat-user').first()
+    await sentUser.getByTestId('chat-message-image-preview').first().waitFor()
+    expect(await sentUser.getByTestId('chat-message-image-preview').count()).toBe(2)
+
+    await sentUser.getByTestId('chat-message-image-preview').first().click()
+    await preview.waitFor()
+    expect(await preview.getByTestId('image-preview-name').innerText()).toBe('tall-screenshot.png')
+    expect(await preview.getByTestId('image-preview-counter').innerText()).toBe('1 / 2')
+    expect(await preview.getByTestId('image-preview-remove').count()).toBe(0)
+    await expect.poll(() => preview.getByTestId('image-preview-dimensions').innerText()).toBe('360 × 1400')
+    await expect.poll(() => preview.getByTestId('image-preview-zoom-readout').innerText()).toMatch(/^Fit \(\d+%\)$/)
+
+    // Switching to 100% renders the full 360x1400 screenshot and makes the stage scrollable.
+    await preview.getByTestId('image-preview-zoom-actual').click()
+    await expect.poll(() => preview.getByTestId('image-preview-zoom-readout').innerText()).toBe('100%')
+    const imgBox = await preview.getByTestId('image-preview-img').boundingBox()
+    expect(imgBox).not.toBeNull()
+    expect(Math.round(imgBox!.width)).toBe(360)
+    expect(Math.round(imgBox!.height)).toBe(1400)
+    await expect
+      .poll(() => preview.getByTestId('image-preview-stage').evaluate((el: HTMLElement) => el.scrollHeight > el.clientHeight))
+      .toBe(true)
+
+    // Returning to Fit and toggling via clicking the image, then navigating to the second image resets zoom to Fit.
+    await preview.getByTestId('image-preview-zoom-fit').click()
+    await expect.poll(() => preview.getByTestId('image-preview-zoom-readout').innerText()).toMatch(/^Fit \(\d+%\)$/)
+    await preview.getByTestId('image-preview-img').click()
+    await expect.poll(() => preview.getByTestId('image-preview-zoom-readout').innerText()).toBe('100%')
+
+    await page.keyboard.press('ArrowRight')
+    await expect.poll(() => preview.getByTestId('image-preview-counter').innerText()).toBe('2 / 2')
+    expect(await preview.getByTestId('image-preview-name').innerText()).toBe('wide-screenshot.png')
+    await expect.poll(() => preview.getByTestId('image-preview-dimensions').innerText()).toBe('800 × 500')
+
+    // 3. Backdrop click closes only the preview modal.
+    await preview.click({ position: { x: 8, y: 8 } })
+    await preview.waitFor({ state: 'detached' })
+    expect(await page.getByTestId('agent-chat').isVisible()).toBe(true)
+
+    // 4. Queued message images can also be previewed before the queued turn executes.
+    await page.getByTestId('chat-approval').waitFor()
+    await page.getByTestId('chat-file-input').setInputFiles([wideShot])
+    await pendingAttachments.getByTestId('chat-attachment-preview').waitFor()
+    await page.getByTestId('chat-input').fill('Check queued screenshot')
+    await page.getByTestId('chat-input').press('Enter')
+
+    const queuedDock = page.getByTestId('chat-queued')
+    await queuedDock.waitFor()
+    await queuedDock.getByTestId('chat-message-image-preview').click()
+    await preview.waitFor()
+    expect(await preview.getByTestId('image-preview-name').innerText()).toBe('wide-screenshot.png')
+    await expect.poll(() => preview.getByTestId('image-preview-dimensions').innerText()).toBe('800 × 500')
+    await page.keyboard.press('Escape')
+    await preview.waitFor({ state: 'detached' })
+
+    await page.getByTestId('chat-deny').click()
+    await page.getByTestId('chat-stop').waitFor({ state: 'detached' })
   })
 })
