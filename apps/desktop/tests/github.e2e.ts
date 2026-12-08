@@ -1,4 +1,5 @@
 import { promises as fs } from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import { createFixture, cleanupFixtures, serveRemote, type Fixture } from './fixture'
@@ -804,6 +805,61 @@ describe('GitHub issues, read and worked on through the gh CLI', () => {
     expect(log).toContain('gh issue list --repo octocat/demo --state=closed --limit 50 --json')
     expect(log).not.toContain('is:closed')
     expect(log).toContain('gh issue view 7 --repo octocat/demo --json body,comments,number,title,state,stateReason')
+  })
+
+  test('persists the issues scope selection across tab switches and restarts within the active profile', async () => {
+    const fixture = await repository()
+    const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-issues-scope-'))
+    try {
+      app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin'), userDataDir })
+      await app.page.getByTestId('repo-view').waitFor()
+
+      const mineRadio = (page: Page) => issues(page).getByRole('radio', { name: 'Assigned to me', exact: true })
+      const allRadio = (page: Page) => issues(page).getByRole('radio', { name: 'All', exact: true })
+
+      // Starts on Assigned to me.
+      await app.page.getByTestId('issue-7').waitFor()
+      expect(await mineRadio(app.page).getAttribute('aria-checked')).toBe('true')
+      expect(await app.page.getByTestId('issue-12').count()).toBe(0)
+
+      // Switch to All and verify all issues load.
+      await allRadio(app.page).click()
+      await app.page.getByTestId('issue-12').waitFor()
+      expect(await allRadio(app.page).getAttribute('aria-checked')).toBe('true')
+
+      // Switch to Launchpad and back to the repository tab: All remains selected.
+      await app.page.getByRole('tab', { name: 'Launchpad' }).click()
+      await app.page.getByTestId('launchpad').waitFor()
+      await app.page.getByRole('tab', { name: /repo/ }).click()
+      await app.page.getByTestId('repo-view').waitFor()
+      await app.page.getByTestId('issue-12').waitFor()
+      expect(await allRadio(app.page).getAttribute('aria-checked')).toBe('true')
+
+      // Restart the app in the same profile: All remains selected.
+      await app.close()
+      app = null
+      app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin'), userDataDir })
+      await app.page.getByTestId('repo-view').waitFor()
+      await app.page.getByTestId('issue-12').waitFor()
+      expect(await allRadio(app.page).getAttribute('aria-checked')).toBe('true')
+
+      // Switch back to Assigned to me and restart: Assigned to me persists.
+      await mineRadio(app.page).click()
+      await expect.poll(() => app!.page.getByTestId('issue-12').count()).toBe(0)
+      expect(await mineRadio(app.page).getAttribute('aria-checked')).toBe('true')
+
+      await app.close()
+      app = null
+      app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin'), userDataDir })
+      await app.page.getByTestId('repo-view').waitFor()
+      await app.page.getByTestId('issue-7').waitFor()
+      expect(await mineRadio(app.page).getAttribute('aria-checked')).toBe('true')
+      expect(await app.page.getByTestId('issue-12').count()).toBe(0)
+    } finally {
+      await app?.close()
+      app = null
+      await fs.rm(userDataDir, { recursive: true, force: true })
+    }
   })
 
   test('a comment is added to an issue, it is closed and reopened, and a new one is made, each asked of the CLI as gh takes it', async () => {

@@ -5,6 +5,7 @@ import type { Issue } from '@shared/types'
 import { errorMessage } from '@renderer/api/client'
 import { triageIssueWithAgent } from '@renderer/state/actions/agents'
 import { createBranchForIssue, createIssueDialog, openOnGitHub } from '@renderer/state/actions/github'
+import { useApp } from '@renderer/state/appStore'
 import { forgeKind, hasIssues, listWords, useForge, type ForgeApi } from '@renderer/state/forge'
 import { issueScopeKey, onIssueObserved, onIssuesChanged } from '@renderer/state/issueSync'
 import { useRepo, useRepoStore } from '@renderer/state/repoStore'
@@ -36,7 +37,9 @@ export function IssuesSection({ refreshKey = 0 }: { refreshKey?: number } = {}) 
   const [filter, setFilter] = useState('')
   const [paused, setPaused] = useState('')
   // The two lists to start from: the issues assigned to the signed-in user, or every one of them.
-  const [mine, setMine] = useState(true)
+  const issuesScope = useApp((state) => state.settings.issuesScope)
+  const updateSettings = useApp((state) => state.updateSettings)
+  const mine = issuesScope === 'mine'
   useEffect(() => {
     const timer = setTimeout(() => setPaused(filter), 300)
     return () => clearTimeout(timer)
@@ -141,8 +144,10 @@ export function IssuesSection({ refreshKey = 0 }: { refreshKey?: number } = {}) 
       <SegmentedControl
         label="Issues to show"
         className="og-issues__scope"
-        value={mine ? 'mine' : 'all'}
-        onChange={(value) => setMine(value === 'mine')}
+        value={issuesScope}
+        onChange={(value) => {
+          if (value !== issuesScope) void updateSettings({ issuesScope: value })
+        }}
         options={[
           { value: 'mine', label: 'Assigned to me' },
           { value: 'all', label: 'All' },

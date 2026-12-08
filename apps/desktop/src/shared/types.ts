@@ -22,6 +22,9 @@ export type UiScale = 'sm' | 'md' | 'lg'
  */
 export type DiffLayout = 'hunk' | 'inline' | 'split'
 
+/** Whether the left-panel Issues section lists only issues assigned to the user or all issues. */
+export type IssuesFilterScope = 'mine' | 'all'
+
 export interface GraphSettings {
   showRemoteBranches: boolean
   showTags: boolean
@@ -227,6 +230,8 @@ export interface AppSettings {
   confirmForcePush: boolean
   /** How the file lists show changed files: by full path, or as a tree of folders. */
   changesView: 'path' | 'tree'
+  /** Scope selected in the left-panel Issues section (`mine` for Assigned to me, `all` for All). */
+  issuesScope: IssuesFilterScope
   /** Push the branch after each commit made from the commit panel. */
   pushAfterCommit: boolean
   startInLaunchpad: boolean

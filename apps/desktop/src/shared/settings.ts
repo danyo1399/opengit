@@ -11,6 +11,7 @@ import type {
   ConflictPreventionRepoSettings,
   CustomTerminalConfig,
   GraphSettings,
+  IssuesFilterScope,
   LeftPanelSettings,
   PreviewFeatureSettings,
   ThemeId,
@@ -53,6 +54,7 @@ export function mergeSettings(current: AppSettings, patch: SettingsPatch): AppSe
   return {
     ...current,
     ...patch,
+    issuesScope: patch.issuesScope !== undefined ? validIssuesScope(patch.issuesScope) : current.issuesScope,
     graph: { ...current.graph, ...(patch.graph ?? {}) },
     ai,
     agents,
@@ -193,6 +195,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   confirmDiscardAll: true,
   confirmForcePush: true,
   changesView: 'path',
+  issuesScope: 'mine',
   pushAfterCommit: false,
   startInLaunchpad: false,
   reopenLastTabs: true,
@@ -577,6 +580,11 @@ export function normalizeLeftPanelSettings(raw: unknown): LeftPanelSettings {
     sectionOpen: normalizeSectionOpen(obj.sectionOpen),
     sectionHeights: normalizeSectionHeights(obj.sectionHeights),
   }
+}
+
+/** Valid issues filter scope (`'mine'` or `'all'`), falling back to `'mine'` for missing or unknown values. */
+export function validIssuesScope(value: unknown): IssuesFilterScope {
+  return value === 'all' ? 'all' : 'mine'
 }
 
 /** A zoom fit to apply: a stored one that is not a number, or is out of range, is the default. */

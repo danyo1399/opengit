@@ -73,6 +73,7 @@ import {
   normalizePreviewFeatures,
   parseBaseBranchPatternsText,
   stepZoom,
+  validIssuesScope,
   validZoom,
 } from '../src/shared/settings'
 import { parseOpenTabs, snapshotOpenTabs } from '../src/shared/openTabs'
@@ -1288,5 +1289,30 @@ describe('markdownCode', () => {
       { fenced: true, className: 'language-rb', text: 'puts 1' },
       { fenced: false, className: undefined, text: 'indented code' },
     ])
+  })
+})
+
+describe('issuesScope settings helpers', () => {
+  it('defaults to mine and normalizes valid and invalid values', () => {
+    expect(DEFAULT_SETTINGS.issuesScope).toBe('mine')
+    expect(validIssuesScope('all')).toBe('all')
+    expect(validIssuesScope('mine')).toBe('mine')
+    expect(validIssuesScope(undefined)).toBe('mine')
+    expect(validIssuesScope(null)).toBe('mine')
+    expect(validIssuesScope('')).toBe('mine')
+    expect(validIssuesScope('other')).toBe('mine')
+    expect(validIssuesScope(123)).toBe('mine')
+  })
+
+  it('merges partial issuesScope updates and falls back on malformed values', () => {
+    const withAll = mergeSettings(DEFAULT_SETTINGS, { issuesScope: 'all' })
+    expect(withAll.issuesScope).toBe('all')
+    expect(withAll.changesView).toBe(DEFAULT_SETTINGS.changesView)
+
+    const backToMine = mergeSettings(withAll, { issuesScope: 'mine' })
+    expect(backToMine.issuesScope).toBe('mine')
+
+    const malformed = mergeSettings(withAll, { issuesScope: 'invalid' as 'mine' })
+    expect(malformed.issuesScope).toBe('mine')
   })
 })
