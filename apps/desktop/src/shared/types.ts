@@ -27,6 +27,8 @@ export interface GraphSettings {
   showTags: boolean
   showStashes: boolean
   showHeadRefs: boolean
+  /** Colour graph lanes, branches and tags by lane index with tip/follower shades instead of by branch name. */
+  colorByLane: boolean
   showRefs: boolean
   showGraph: boolean
   showMessage: boolean

@@ -447,6 +447,7 @@
 
 .og-graph-ref {
   --og-ref-color: var(--text-muted);
+  --og-ref-color-dark: var(--text-muted);
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -491,8 +492,18 @@
   background: color-mix(in srgb, var(--og-ref-color) 42%, var(--bg-graph));
 }
 
-/* The checked-out branch stands out with a brighter fill. */
-.og-graph-ref--current {
+/* Branches and tags sitting behind a lane's tip take the lane's darker shade. */
+.og-graph-ref--follower {
+  background: color-mix(in srgb, var(--og-ref-color-dark) 26%, var(--bg-graph));
+  color: var(--text);
+}
+
+.og-graph-ref--local.og-graph-ref--follower {
+  background: color-mix(in srgb, var(--og-ref-color-dark) 42%, var(--bg-graph));
+}
+
+/* The checked-out branch stands out with a brighter fill and is never darkened. */
+.og-graph-ref.og-graph-ref--current {
   background: color-mix(in srgb, var(--og-ref-color) 70%, var(--bg-graph));
   color: #fff;
 }
@@ -505,13 +516,18 @@
   background: color-mix(in srgb, var(--og-ref-color) 34%, var(--bg-graph));
 }
 
-[data-theme='light'] .og-graph-ref--current {
-  background: color-mix(in srgb, var(--og-ref-color) 80%, var(--text-strong));
-  color: #fff;
+[data-theme='light'] .og-graph-ref--follower {
+  background: color-mix(in srgb, var(--og-ref-color-dark) 22%, var(--bg-graph));
+  color: var(--text);
 }
 
-.og-graph-ref--tag {
-  --og-ref-color: var(--warning);
+[data-theme='light'] .og-graph-ref--local.og-graph-ref--follower {
+  background: color-mix(in srgb, var(--og-ref-color-dark) 34%, var(--bg-graph));
+}
+
+[data-theme='light'] .og-graph-ref.og-graph-ref--current {
+  background: color-mix(in srgb, var(--og-ref-color) 80%, var(--text-strong));
+  color: #fff;
 }
 
 .og-graph-ref--stash {

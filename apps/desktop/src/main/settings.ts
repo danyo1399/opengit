@@ -96,6 +96,7 @@ export async function loadSettings(): Promise<AppSettings> {
   const rawAccess = agents?.chatAccess ?? agents?.piAccess
   const { piAccess: _legacyPiAccess, ...cleanAgents } = agents ?? {}
   const graph = { ...base.graph, ...(rest.graph ?? {}) }
+  if (typeof graph.colorByLane !== 'boolean') graph.colorByLane = base.graph.colorByLane
   if (visibleGraphColumnCount(graph) === 0) graph.showMessage = true
   cache = {
     ...base,

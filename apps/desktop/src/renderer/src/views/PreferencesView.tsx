@@ -252,6 +252,12 @@ function GraphSection() {
         <SwitchRow label="Show tags" value={graph.showTags} onChange={(showTags) => set({ showTags })} />
         <SwitchRow label="Show stashes" value={graph.showStashes} onChange={(showStashes) => set({ showStashes })} />
         <SwitchRow label="Show HEAD refs" hint="Labels such as origin/HEAD." value={graph.showHeadRefs} onChange={(showHeadRefs) => set({ showHeadRefs })} />
+        <SwitchRow
+          label="Colour branches by lane"
+          hint="Use each lane's colour with darker shades for older branches and tags on the same lane. Turn off for stable per-branch colours."
+          value={graph.colorByLane}
+          onChange={(colorByLane) => set({ colorByLane })}
+        />
       </Group>
       <Group title="Columns">
         {GRAPH_COLUMN_SWITCHES.map(({ key, label }) => (

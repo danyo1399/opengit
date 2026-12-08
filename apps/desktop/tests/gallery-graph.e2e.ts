@@ -491,3 +491,44 @@ test('commit message popover appears after dwelling without moving', async () =>
     expect(await popover.count()).toBe(0)
   })
 })
+
+test('lane-coloured graph shows tip and follower shades', async () => {
+  await withGraph(async (app) => {
+    const { page } = app
+
+    // Lane 0: s07 (feature/search) is the lane tip; m20 (main) and m17 (tag v1.0.0) are followers.
+    const searchLabel = label(page, 's07', 'feature/search')
+    expect(await searchLabel.getAttribute('style')).toContain('--og-ref-color: var(--branch-0)')
+    expect(await searchLabel.getAttribute('style')).toContain('--og-ref-color-dark: var(--branch-0-dark)')
+    expect(await searchLabel.getAttribute('class')).not.toContain('og-graph-ref--follower')
+
+    const mainLabel = label(page, 'm20', 'main')
+    expect(await mainLabel.getAttribute('style')).toContain('--og-ref-color: var(--branch-0)')
+    expect(await mainLabel.getAttribute('style')).toContain('--og-ref-color-dark: var(--branch-0-dark)')
+    expect(await mainLabel.getAttribute('class')).toContain('og-graph-ref--follower')
+
+    const tagLabel = label(page, 'm17', 'v1.0.0')
+    expect(await tagLabel.getAttribute('style')).toContain('--og-ref-color: var(--branch-0)')
+    expect(await tagLabel.getAttribute('style')).toContain('--og-ref-color-dark: var(--branch-0-dark)')
+    expect(await tagLabel.getAttribute('class')).toContain('og-graph-ref--follower')
+
+    // Lane 1: h01 (HEAD) starts lane 1 as tip; x03 (experiment/abandoned) follows behind it.
+    const headLabel = label(page, 'h01', 'HEAD')
+    expect(await headLabel.getAttribute('style')).toContain('--og-ref-color: var(--branch-1)')
+    expect(await headLabel.getAttribute('style')).toContain('--og-ref-color-dark: var(--branch-1-dark)')
+    expect(await headLabel.getAttribute('class')).not.toContain('og-graph-ref--follower')
+
+    const abandonedLabel = label(page, 'x03', 'experiment/abandoned')
+    expect(await abandonedLabel.getAttribute('style')).toContain('--og-ref-color: var(--branch-1)')
+    expect(await abandonedLabel.getAttribute('style')).toContain('--og-ref-color-dark: var(--branch-1-dark)')
+    expect(await abandonedLabel.getAttribute('class')).toContain('og-graph-ref--follower')
+
+    // Stash labels keep their accent style and never become followers.
+    const stashLabel = label(page, 's05', 'stash@{0}')
+    expect(await stashLabel.getAttribute('style')).toBeNull()
+    expect(await stashLabel.getAttribute('class')).not.toContain('og-graph-ref--follower')
+
+    await page.waitForTimeout(200)
+    console.log(await app.screenshot('graph-gallery-lane-shades'))
+  })
+})

@@ -1,4 +1,9 @@
-import { BRANCH_PALETTE, type GraphLayout } from '@opengit/core'
+import { BRANCH_PALETTE, BRANCH_PALETTE_DARK, type GraphLayout } from '@opengit/core'
+
+/** Hex colour for a lane index: primary shade on the tip branch, darker shade on followers. */
+export function colourOf(color: number, tip = true): string {
+  return tip ? BRANCH_PALETTE[color] : BRANCH_PALETTE_DARK[color]
+}
 
 /** Height of one commit row. Hosts use it to turn row indexes into pixel positions. */
 export const GRAPH_ROW_HEIGHT = 30
@@ -235,7 +240,7 @@ export function drawGraph(ctx: CanvasRenderingContext2D, scene: GraphScene): voi
   ctx.lineCap = 'butt'
   ctx.lineWidth = lineWidth
 
-  const line = (fromLane: number, fromY: number, toLane: number, toY: number, color: number) => {
+  const line = (fromLane: number, fromY: number, toLane: number, toY: number, color: number, tip = true) => {
     const fromX = x(fromLane)
     const toX = x(toLane)
     // Set each time: drawing a node changes it.
@@ -249,7 +254,7 @@ export function drawGraph(ctx: CanvasRenderingContext2D, scene: GraphScene): voi
       const middle = (fromY + toY) / 2
       ctx.bezierCurveTo(fromX, middle, toX, middle, toX, toY)
     }
-    ctx.strokeStyle = BRANCH_PALETTE[color]
+    ctx.strokeStyle = colourOf(color, tip)
     ctx.stroke()
   }
 
@@ -325,7 +330,7 @@ export function drawGraph(ctx: CanvasRenderingContext2D, scene: GraphScene): voi
       // Commit branch lines passing through this inserted row stay uninterrupted.
       if (entry.baseCommit >= 0) {
         layout.boundaries[entry.baseCommit]?.forEach((laneEntry, laneIndex) => {
-          if (laneEntry.sha !== null) line(laneIndex, top, laneIndex, bottom, laneEntry.color)
+          if (laneEntry.sha !== null) line(laneIndex, top, laneIndex, bottom, laneEntry.color, laneEntry.tip)
         })
       }
       // If the main working directory's dashed line passes through this row on its way to HEAD, keep it unbroken.
@@ -387,10 +392,10 @@ export function drawGraph(ctx: CanvasRenderingContext2D, scene: GraphScene): voi
       // Lines coming down from above: they pass the row by, or end at its node.
       layout.boundaries[commit].forEach((laneEntry, indexAbove) => {
         if (laneEntry.sha === null) return
-        if (laneEntry.sha === row.sha) line(indexAbove, top, row.lane, centre, laneEntry.color)
-        else line(indexAbove, top, indexAbove, bottom, laneEntry.color)
+        if (laneEntry.sha === row.sha) line(indexAbove, top, row.lane, centre, laneEntry.color, laneEntry.tip)
+        else line(indexAbove, top, indexAbove, bottom, laneEntry.color, laneEntry.tip)
       })
-      for (const edge of row.outgoing) line(edge.from, centre, edge.to, bottom, edge.color)
+      for (const edge of row.outgoing) line(edge.from, centre, edge.to, bottom, edge.color, edge.tip)
       if (compact || row.outgoing.length > 1) drawDotNode(ctx, x(row.lane), centre, color)
       else drawAvatarNode(ctx, x(row.lane), centre, color, face(commit), initialsFont)
     }

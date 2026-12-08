@@ -39,6 +39,8 @@ export interface GraphLane {
   sha: Sha | null
   /** Index into `BRANCH_PALETTE`. */
   color: number
+  /** True while this lane belongs to the tip branch that started it (before any follower branch). */
+  tip: boolean
 }
 
 /** A line leaving a commit's node towards one of its parents. */
@@ -49,6 +51,8 @@ export interface GraphEdge {
   to: number
   /** Index into `BRANCH_PALETTE`. */
   color: number
+  /** True while this line belongs to the tip branch that started its lane. */
+  tip: boolean
   parent: Sha
 }
 
@@ -56,9 +60,19 @@ export interface GraphRow {
   sha: Sha
   /** Lane the node is drawn in. */
   lane: number
+  /** True when this commit is the tip that started its lane. */
+  tip: boolean
   /** Other lanes entering the node from above: lines from other children of this commit. */
   incoming: number[]
   outgoing: GraphEdge[]
+}
+
+export interface GraphLayoutOptions {
+  /**
+   * Colour lanes and edges by column index (`lane % BRANCH_PALETTE.length`) with tip/follower shades.
+   * When false, lanes inherit branch-name colours from `preferred`. Defaults to `true`.
+   */
+  colorByLane?: boolean
 }
 
 export interface GraphLayout {
@@ -70,7 +84,7 @@ export interface GraphLayout {
   laneCount: number
 }
 
-/** A stable palette index for a name, so a branch keeps its colour across reloads. */
+/** A stable palette index for a name, used by ref chips and the optional name-hashed graph mode. */
 export function colorIndexFor(name: string): number {
   // FNV-1a over the UTF-16 code units.
   let hash = 0x811c9dc5
@@ -80,7 +94,7 @@ export function colorIndexFor(name: string): number {
   return (hash >>> 0) % BRANCH_PALETTE.length
 }
 
-/** Distinct colour per name: the hashed colour, or the next free one on a collision. */
+/** Distinct colour per name for ref chips (left panel, WIP row, right panel) and optional name-hashed graph mode. */
 export function assignBranchColors(names: readonly string[]): Record<string, number> {
   const colors: Record<string, number> = {}
   const used = new Set<number>()
@@ -100,10 +114,12 @@ export function assignBranchColors(names: readonly string[]): Record<string, num
 
 /**
  * Assign commits to lanes so the graph can be drawn row by row. `commits` must
- * be in display order with every child before its parents. `preferred` maps a
- * commit sha to the colour its node should use (e.g. its branch colour).
- * `pinned` lists tip commits whose first-parent lineages are reserved the
- * leftmost lanes in order, so pinned branches stay on the left edge of the graph.
+ * be in display order with every child before its parents. `preferred` maps
+ * branch-head commit shas (and optionally their colour indices when
+ * `options.colorByLane` is false) so the layout knows which commits are branch
+ * heads for tip/follower shading. `pinned` lists tip commits whose first-parent
+ * lineages are reserved the leftmost lanes in order, so pinned branches stay on
+ * the left edge of the graph.
  *
  * A line to a commit's first parent carries straight on down the node's own
  * lane, and every lane leading to a commit converges on its node when it gets
@@ -116,7 +132,12 @@ export function layoutGraph(
   commits: readonly GraphCommit[],
   preferred: Readonly<Record<string, number>>,
   pinned: readonly Sha[] = [],
+  options: GraphLayoutOptions = {},
 ): GraphLayout {
+  const colorByLane = options.colorByLane ?? true
+  const laneColor = (index: number) => index % BRANCH_PALETTE.length
+  const emptyLane = (index: number): GraphLane => ({ sha: null, color: colorByLane ? laneColor(index) : 0, tip: false })
+
   const bySha = pinned.length > 0 ? new Map(commits.map((commit) => [commit.sha, commit])) : null
   const pinnedLane = new Map<Sha, number>()
   const pinnedTipLane = new Map<Sha, number>()
@@ -137,6 +158,8 @@ export function layoutGraph(
   const lanes: GraphLane[] = []
   const rows: GraphRow[] = []
   const boundaries: GraphLane[][] = []
+  // Lanes opened by an extra-parent merge edge whose first commit node has not been visited yet.
+  const freshlyOpened = new Set<number>()
 
   for (const commit of commits) {
     boundaries.push([...lanes])
@@ -150,50 +173,67 @@ export function layoutGraph(
     let lane: number
     if (targetPinned !== undefined) {
       lane = targetPinned
-      while (lanes.length <= lane) lanes.push({ sha: null, color: 0 })
+      while (lanes.length <= lane) lanes.push(emptyLane(lanes.length))
     } else {
-      lane = arriving.length > 0 ? arriving[0] : freeLane(lanes, reserved)
+      lane = arriving.length > 0 ? arriving[0] : freeLane(lanes, reserved, colorByLane)
     }
-    const wanted = preference(preferred, commit.sha)
+
+    const arrivedOnLane = lanes[lane]?.sha === commit.sha
+    const wasFresh = arrivedOnLane && freshlyOpened.has(lane)
+    if (wasFresh) freshlyOpened.delete(lane)
+    const rowTip = colorByLane ? !arrivedOnLane || wasFresh : true
+    const arrivalTip = arrivedOnLane ? lanes[lane].tip : true
+
+    const wanted = colorByLane ? undefined : preference(preferred, commit.sha)
     const arrivalColor =
       lanes[lane]?.sha === commit.sha
         ? lanes[lane].color
         : arriving.length > 0
           ? lanes[arriving[0]].color
           : undefined
-    const color = wanted ?? arrivalColor ?? unusedColor(lanes)
+    const color = colorByLane ? laneColor(lane) : (wanted ?? arrivalColor ?? unusedColor(lanes))
+
     // Lanes are snapshotted in `boundaries`, so they are replaced rather than edited.
     for (const i of arriving) {
-      if (i !== lane) lanes[i] = { sha: null, color: lanes[i].color }
+      if (i !== lane) {
+        lanes[i] = { sha: null, color: colorByLane ? laneColor(i) : lanes[i].color, tip: false }
+        freshlyOpened.delete(i)
+      }
     }
-    lanes[lane] = { sha: null, color }
+    lanes[lane] = { sha: null, color, tip: false }
+
+    const firstParentTip = !colorByLane ? true : rowTip ? true : Object.hasOwn(preferred, commit.sha) ? false : arrivalTip
 
     const outgoing: GraphEdge[] = []
     commit.parents.forEach((parent, index) => {
       const first = index === 0
       let to = first ? -1 : lanes.findIndex((candidate) => candidate.sha === parent)
       let edgeColor: number
+      let edgeTip: boolean
       if (to >= 0) {
-        // Joining a line that is already on its way to the same parent: keep its colour.
-        edgeColor = lanes[to].color
+        // Joining a line that is already on its way to the same parent: keep its colour and shade.
+        edgeColor = colorByLane ? laneColor(to) : lanes[to].color
+        edgeTip = colorByLane ? lanes[to].tip : true
       } else {
         if (first) {
           to = lane
         } else {
           const tipLane = pinnedTipLane.get(parent)
           if (tipLane !== undefined && (lanes[tipLane] === undefined || lanes[tipLane].sha === null)) {
-            while (lanes.length <= tipLane) lanes.push({ sha: null, color: 0 })
+            while (lanes.length <= tipLane) lanes.push(emptyLane(lanes.length))
             to = tipLane
           } else {
-            to = freeLane(lanes, reserved)
+            to = freeLane(lanes, reserved, colorByLane)
           }
         }
-        edgeColor = first ? color : (preference(preferred, parent) ?? unusedColor(lanes))
-        lanes[to] = { sha: parent, color: edgeColor }
+        edgeColor = colorByLane ? laneColor(to) : first ? color : (preference(preferred, parent) ?? unusedColor(lanes))
+        edgeTip = colorByLane ? (first ? firstParentTip : true) : true
+        if (colorByLane && !first) freshlyOpened.add(to)
+        lanes[to] = { sha: parent, color: edgeColor, tip: edgeTip }
       }
-      outgoing.push({ from: lane, to, color: edgeColor, parent })
+      outgoing.push({ from: lane, to, color: edgeColor, tip: edgeTip, parent })
     })
-    rows.push({ sha: commit.sha, lane, incoming: arriving.filter((i) => i !== lane), outgoing })
+    rows.push({ sha: commit.sha, lane, tip: rowTip, incoming: arriving.filter((i) => i !== lane), outgoing })
   }
 
   boundaries.push([...lanes])
@@ -202,13 +242,18 @@ export function layoutGraph(
 }
 
 /** Index of the first lane at or after `from` without a commit, appending one when they are all taken. */
-function freeLane(lanes: GraphLane[], from = 0): number {
-  while (lanes.length < from) lanes.push({ sha: null, color: 0 })
+function freeLane(lanes: GraphLane[], from = 0, colorByLane = true): number {
+  const emptyAt = (index: number): GraphLane => ({
+    sha: null,
+    color: colorByLane ? index % BRANCH_PALETTE.length : 0,
+    tip: false,
+  })
+  while (lanes.length < from) lanes.push(emptyAt(lanes.length))
   for (let index = from; index < lanes.length; index++) {
     if (lanes[index].sha === null) return index
   }
   const index = lanes.length
-  lanes.push({ sha: null, color: 0 })
+  lanes.push(emptyAt(index))
   return index
 }
 

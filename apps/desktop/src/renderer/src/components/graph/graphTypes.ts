@@ -8,6 +8,8 @@ export interface RefBadge {
   /** Index into the branch colour palette. */
   color: number
   kind: 'local' | 'remote' | 'tag' | 'stash' | 'head'
+  /** True when the ref sits on the tip commit that started its lane; false for followers on that lane. */
+  tip?: boolean
   /** The checked-out branch. */
   current?: boolean
   /** Pinned to the leftmost lane of the commit graph. */

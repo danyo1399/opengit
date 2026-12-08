@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react'
-import { assignBranchColors, layoutGraph, type Commit, type Identity, type Sha } from '@opengit/core'
+import { BRANCH_PALETTE, assignBranchColors, layoutGraph, type Commit, type Identity, type Sha } from '@opengit/core'
 import { DEFAULT_GRAPH_LAYOUT, type GraphLayoutPreset } from '@shared/settings'
 import { CommitGraph, graphHeaderMenuItems } from '@renderer/components/graph/CommitGraph'
 import type { DragSource, DragTarget, RefBadge } from '@renderer/components/graph/graphTypes'
@@ -191,6 +191,23 @@ export function GraphGallery() {
   const [loads, setLoads] = useState(0)
   const commits = long ? LONG_HISTORY : HISTORY
   const layout = useMemo(() => layoutGraph(commits, long ? { [LONG_TIP.sha]: COLORS.main } : PREFERRED), [commits, long])
+  const refsBySha = useMemo(() => {
+    const base = long ? LONG_REFS : REFS
+    const rowBySha = new Map(layout.rows.map((row) => [row.sha, row]))
+    const mapped = new Map<Sha, readonly RefBadge[]>()
+    for (const [sha, badges] of base) {
+      const row = rowBySha.get(sha)
+      mapped.set(
+        sha,
+        badges.map((badge) =>
+          badge.kind === 'stash' || !row
+            ? badge
+            : { ...badge, color: row.lane % BRANCH_PALETTE.length, tip: row.tip },
+        ),
+      )
+    }
+    return mapped
+  }, [layout, long])
   const primary = selected.length > 0 ? commits.find((entry) => entry.sha === selected[0]) : undefined
 
   return (
@@ -231,8 +248,8 @@ export function GraphGallery() {
         <CommitGraph
           commits={commits}
           layout={layout}
-          refsBySha={long ? LONG_REFS : REFS}
-          wip={{ label: 'feature/search', color: COLORS['feature/search'], lane: layout.rows[0].lane, changes: { modified: 2, added: 1, deleted: 1, conflicted: 0 } }}
+          refsBySha={refsBySha}
+          wip={{ label: 'feature/search', color: layout.rows[0].lane % BRANCH_PALETTE.length, lane: layout.rows[0].lane, changes: { modified: 2, added: 1, deleted: 1, conflicted: 0 } }}
           selected={selected}
           showRefs={columns.showRefs}
           showGraph={columns.showGraph}

@@ -1047,7 +1047,10 @@ export function CommitGraph({
             <span
               ref={ghostRef}
               className="og-graph-ref og-graph-ref--local og-graph-ref--floating"
-              style={{ '--og-ref-color': `var(--branch-${ghost.color})` } as CSSProperties}
+              style={{
+                '--og-ref-color': `var(--branch-${ghost.color})`,
+                '--og-ref-color-dark': `var(--branch-${ghost.color}-dark)`,
+              } as CSSProperties}
               aria-hidden
             >
               <span className="og-graph-ref__text">{ghost.text}</span>

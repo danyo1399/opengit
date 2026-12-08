@@ -19,7 +19,7 @@ let measurer: CanvasRenderingContext2D | null | undefined
 
 function textWidth(text: string): number {
   if (measurer === undefined) {
-    const context = document.createElement('canvas').getContext('2d')
+    const context = typeof document !== 'undefined' ? document.createElement('canvas').getContext('2d') : null
     if (context) context.font = `600 ${FONT_SIZE}px ${getComputedStyle(document.documentElement).getPropertyValue('--font-ui')}`
     measurer = context
   }
@@ -90,15 +90,24 @@ export function RefLabel({ badge, dropped = false, cut = false }: RefLabelProps)
     badge.tracking ? trackTip(badge.tracking) : '',
   ].filter(Boolean)
   const tip = notes.length > 0 ? [badge.name, ...notes].join('\n') : cut || labelWidth(badge) === MAX_WIDTH ? badge.name : undefined
+  const follower = badge.kind !== 'stash' && badge.tip === false && !badge.current
   return (
     <span
       className={cx(
         'og-graph-ref',
         `og-graph-ref--${badge.kind}`,
+        follower && 'og-graph-ref--follower',
         badge.current && 'og-graph-ref--current',
         dropped && 'og-graph-ref--drop',
       )}
-      style={badge.kind === 'local' || badge.kind === 'remote' ? ({ '--og-ref-color': `var(--branch-${badge.color})` } as CSSProperties) : undefined}
+      style={
+        badge.kind !== 'stash'
+          ? ({
+              '--og-ref-color': `var(--branch-${badge.color})`,
+              '--og-ref-color-dark': `var(--branch-${badge.color}-dark)`,
+            } as CSSProperties)
+          : undefined
+      }
       data-ref-kind={badge.kind}
       data-ref-name={badge.name}
       data-ref-remotes={remotes.length > 0 ? remotes.join(' ') : undefined}

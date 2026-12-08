@@ -173,6 +173,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     showTags: true,
     showStashes: true,
     showHeadRefs: true,
+    colorByLane: true,
     ...DEFAULT_GRAPH_LAYOUT,
     useAuthorDate: false,
     relativeDates: true,

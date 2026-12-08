@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { colorIndexFor, layoutGraph, type Commit, type Sha } from '@opengit/core'
+import { BRANCH_PALETTE, colorIndexFor, layoutGraph, type Commit, type Sha } from '@opengit/core'
 import type { StoreApi } from 'zustand'
 import { GitBranch, GitCommitHorizontal, Search, X } from 'lucide-react'
 import { CommitGraph, graphHeaderMenuItems } from '@renderer/components/graph/CommitGraph'
@@ -92,16 +92,23 @@ export function GraphView() {
   const searchBox = useRef<HTMLInputElement | null>(null)
   const now = useNow()
 
-  // The heads whose colour should carry down through the graph.
+  const colorByLane = graphSettings.colorByLane
+
+  // Branch heads whose colour should carry down when colouring by branch name, and which mark
+  // follower heads when colouring by lane.
   const preferred = useMemo(() => {
     const colors: Record<string, number> = {}
     for (const branch of branches) {
+      if (!branch.isLocal && !graphSettings.showRemoteBranches) continue
       // A remote branch takes the colour of the branch of the same name.
       const name = branch.isLocal ? branch.name : branch.shortName
       colors[branch.sha] ??= colorOf({ name, shortName: branch.shortName, isRemote: false })
     }
+    if (status?.head.type === 'detached') {
+      colors[status.head.sha] ??= 0
+    }
     return colors
-  }, [branches, colorOf])
+  }, [branches, colorOf, graphSettings.showRemoteBranches, status])
 
   // A stash entry is drawn as a single node on its base commit; the internal commits that hold
   // its saved index and untracked files are hidden.
@@ -127,7 +134,8 @@ export function GraphView() {
     return pinnedRefs.map((name) => refSha.get(name)).filter((sha): sha is Sha => sha !== undefined)
   }, [pinnedRefs, branches])
 
-  const layout = useMemo(() => layoutGraph(topology, preferred, pinnedTips), [topology, preferred, pinnedTips])
+  const layout = useMemo(() => layoutGraph(topology, preferred, pinnedTips, { colorByLane }), [topology, preferred, pinnedTips, colorByLane])
+  const rowBySha = useMemo(() => new Map(layout.rows.map((row) => [row.sha, row])), [layout])
 
   const autoRefs = useMemo(() => {
     if (!visibility.auto) return null
@@ -145,6 +153,16 @@ export function GraphView() {
     const soloing = visibility.solo.length > 0
     const shown = (name: string) => (autoSet ? autoSet.has(name) : soloing ? covers(visibility.solo, name) : !covers(visibility.hidden, name))
     const pinnedSet = new Set(pinnedRefs)
+    const laneColorFor = (sha: Sha, fallback: number): number => {
+      if (!colorByLane) return fallback
+      const row = rowBySha.get(sha)
+      return row ? row.lane % BRANCH_PALETTE.length : fallback
+    }
+    const tipFor = (sha: Sha): boolean | undefined => {
+      if (!colorByLane) return undefined
+      const row = rowBySha.get(sha)
+      return row ? row.tip : undefined
+    }
     // Local branches checked out in a linked worktree carry its icon on their label.
     const worktreeByBranch = new Map(worktrees.filter((worktree) => !worktree.isMain && worktree.branch).map((worktree) => [worktree.branch!, worktree.name]))
     // A local branch and a remote copy of it at the same commit share one label.
@@ -166,8 +184,9 @@ export function GraphView() {
       if (branch.isLocal && shown(`refs/heads/${branch.name}`)) {
         const badge: RefBadge = {
           name: branch.name,
-          color: colorOf(branch),
+          color: laneColorFor(branch.sha, colorOf(branch)),
           kind: 'local',
+          tip: tipFor(branch.sha),
           current: branch.isCurrent || branch.name === rebasing,
           pinned: pinnedSet.has(`refs/heads/${branch.name}`),
           worktree: worktreeByBranch.get(branch.name),
@@ -202,19 +221,19 @@ export function GraphView() {
               isReviewer: opened.isReviewer,
             }
           : undefined
-        add(branch.sha, { name: branch.name, color: colorOf(branch), kind: 'remote', pinned: remotePinned, pullRequest })
+        add(branch.sha, { name: branch.name, color: laneColorFor(branch.sha, colorOf(branch)), kind: 'remote', tip: tipFor(branch.sha), pinned: remotePinned, pullRequest })
       }
     }
-    if (graphSettings.showTags) for (const tag of tags) if (shown(`refs/tags/${tag.name}`)) add(tag.sha, { name: tag.name, color: colorIndexFor(tag.name), kind: 'tag' })
+    if (graphSettings.showTags) for (const tag of tags) if (shown(`refs/tags/${tag.name}`)) add(tag.sha, { name: tag.name, color: laneColorFor(tag.sha, colorIndexFor(tag.name)), kind: 'tag', tip: tipFor(tag.sha) })
     if (graphSettings.showStashes) for (const stash of stashes) if (shown(stashRef(stash))) add(stash.sha, { name: `stash@{${stash.index}}`, color: 8, kind: 'stash' })
-    if (head?.type === 'detached') add(head.sha, { name: 'HEAD', color: 0, kind: 'head' })
+    if (head?.type === 'detached') add(head.sha, { name: 'HEAD', color: laneColorFor(head.sha, 0), kind: 'head', tip: tipFor(head.sha) })
     // A remote's HEAD points at its default branch. It is a ref rather than a branch, so it comes from the ref list,
-    // and takes the colour of the branch it points at.
+    // and takes the lane colour or the colour of the branch it points at.
     if (graphSettings.showHeadRefs && graphSettings.showRemoteBranches && !autoSet && !soloing) {
       for (const ref of refs) {
         if (ref.type !== 'remote' || ref.remoteBranch !== 'HEAD') continue
         const target = branches.find((branch) => branch.isRemote && branch.remote === ref.remote && branch.sha === ref.sha)
-        add(ref.sha, { name: ref.shortName, color: colorOf({ name: ref.shortName, shortName: target?.shortName ?? 'HEAD', isRemote: true }), kind: 'head' })
+        add(ref.sha, { name: ref.shortName, color: laneColorFor(ref.sha, colorOf({ name: ref.shortName, shortName: target?.shortName ?? 'HEAD', isRemote: true })), kind: 'head', tip: tipFor(ref.sha) })
       }
     }
     // The checked-out branch leads, followed by pinned branches, so they are never folded into "+N".
@@ -227,7 +246,7 @@ export function GraphView() {
       )
     }
     return map
-  }, [branches, tags, stashes, worktrees, status, graphSettings, colorOf, refs, rebasing, visibility, autoRefs, pinnedRefs, pullRequests])
+  }, [branches, tags, stashes, worktrees, status, graphSettings, colorOf, refs, rebasing, visibility, autoRefs, pinnedRefs, pullRequests, rowBySha, colorByLane])
 
   // Uncommitted changes get their own row at the top, joined by a dashed line to the current branch's tip.
   const headSha = status && status.head.type !== 'unborn' ? status.head.sha : null
@@ -246,14 +265,14 @@ export function GraphView() {
     }
     return {
       label: (rebasing ?? headName) || 'DETACHED',
-      color: current ? colorOf(current) : 0,
+      color: colorByLane && headRow >= 0 ? layout.rows[headRow].lane % BRANCH_PALETTE.length : (current ? colorOf(current) : 0),
       // Its dashed line runs down to HEAD, past any newer commits of other branches.
       lane: wipLane(layout, headRow),
       headRow,
       selected: wipSelected,
       changes,
     }
-  }, [graphResults, status, headSha, headName, layout, branches, colorOf, rebasing, wipSelected])
+  }, [graphResults, status, headSha, headName, layout, branches, colorOf, colorByLane, rebasing, wipSelected])
 
   // Other checkouts with uncommitted changes or an agent at work, placed directly above their base commit.
   const showWorktreeWip = useApp((state) => state.settings.agents?.showWorktreeWip ?? true)
@@ -266,7 +285,7 @@ export function GraphView() {
         return {
           path: checkout.path,
           label,
-          color: colorOf({ name: label, shortName: label, isRemote: false }),
+          color: colorByLane && baseRow >= 0 ? layout.rows[baseRow].lane % BRANCH_PALETTE.length : colorOf({ name: label, shortName: label, isRemote: false }),
           baseRow,
           changed: checkout.changed,
           changes: checkout.changed > 0 ? checkout.changes : undefined,
@@ -274,7 +293,7 @@ export function GraphView() {
           waiting: session?.waiting,
         }
       }),
-    [worktreeWip, layout, colorOf],
+    [worktreeWip, layout, colorOf, colorByLane],
   )
 
   useEffect(() => {

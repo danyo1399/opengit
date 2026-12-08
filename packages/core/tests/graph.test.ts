@@ -25,7 +25,7 @@ function nodeColor(layout: GraphLayout, index: number): number {
   return row.outgoing[0]?.color ?? layout.boundaries[index + 1][row.lane].color
 }
 
-function expectWellFormed(commits: readonly GraphCommit[], layout: GraphLayout): void {
+function expectWellFormed(commits: readonly GraphCommit[], layout: GraphLayout, colorByLane = true): void {
   const { rows, boundaries, laneCount } = layout
   const problems: string[] = []
   const check = (ok: boolean, what: string) => {
@@ -43,6 +43,7 @@ function expectWellFormed(commits: readonly GraphCommit[], layout: GraphLayout):
       check(index < laneCount, `boundary ${i} fits in laneCount`)
       if (lane.sha === null) return
       check(BRANCH_PALETTE[lane.color] !== undefined, `boundary ${i} lane ${index} has a palette colour`)
+      if (colorByLane) check(lane.color === index % BRANCH_PALETTE.length, `boundary ${i} lane ${index} takes its lane colour`)
       // A line below a row either passed through it or was started by one of its edges.
       const passed = i > 0 && boundaries[i - 1][index]?.sha === lane.sha
       const started = row?.outgoing.some((edge) => edge.to === index) === true
@@ -73,13 +74,17 @@ function expectWellFormed(commits: readonly GraphCommit[], layout: GraphLayout):
     check(row.outgoing.every((edge) => edge.from === row.lane), `${row.sha}: edges leave the node's lane`)
     if (row.outgoing.length > 0) check(row.outgoing[0].to === row.lane, `${row.sha}: the first parent carries on down the node's lane`)
     for (const edge of row.outgoing) {
-      check(JSON.stringify(below[edge.to]) === JSON.stringify({ sha: edge.parent, color: edge.color }), `${row.sha}: edge to ${edge.parent} lands in boundary ${i + 1}`)
+      if (colorByLane) check(edge.color === edge.to % BRANCH_PALETTE.length, `${row.sha}: edge to ${edge.parent} takes lane ${edge.to}'s colour`)
+      check(JSON.stringify(below[edge.to]) === JSON.stringify({ sha: edge.parent, color: edge.color, tip: edge.tip }), `${row.sha}: edge to ${edge.parent} lands in boundary ${i + 1}`)
     }
     above.forEach((lane, index) => {
       if (lane.sha === null) return
       // A line above a row either passes through it or ends at its node.
       check(below[index]?.sha === lane.sha || lane.sha === row.sha, `${row.sha}: lane ${index} (${lane.sha}) continues or arrives`)
-      if (lane.sha !== row.sha) check(below[index]?.color === lane.color, `${row.sha}: lane ${index} keeps its colour`)
+      if (lane.sha !== row.sha) {
+        check(below[index]?.color === lane.color, `${row.sha}: lane ${index} keeps its colour`)
+        check(below[index]?.tip === lane.tip, `${row.sha}: lane ${index} keeps its tip shade`)
+      }
     })
   })
   expect(problems).toEqual([])
@@ -109,10 +114,11 @@ describe('layoutGraph', () => {
     expect(layout.rows.map((row) => row.lane)).toEqual([0, 0, 0])
     expect(layout.rows.map((row) => row.incoming)).toEqual([[], [], []])
     expect(layout.rows.map((row) => row.outgoing)).toEqual([
-      [{ from: 0, to: 0, color: 0, parent: 'b' }],
-      [{ from: 0, to: 0, color: 0, parent: 'a' }],
+      [{ from: 0, to: 0, color: 0, tip: true, parent: 'b' }],
+      [{ from: 0, to: 0, color: 0, tip: true, parent: 'a' }],
       [],
     ])
+    expect(layout.rows.map((row) => row.tip)).toEqual([true, false, false])
     expect(layout.laneCount).toBe(1)
     expectWellFormed([c('c', 'b'), c('b', 'a'), c('a')], layout)
   })
@@ -123,16 +129,20 @@ describe('layoutGraph', () => {
     expect(layout.laneCount).toBe(2)
     const [merge, tip] = layout.rows
     expect(merge.outgoing).toEqual([
-      { from: 0, to: 0, color: 0, parent: 'A' },
-      { from: 0, to: 1, color: 1, parent: 'F2' },
+      { from: 0, to: 0, color: 0, tip: true, parent: 'A' },
+      { from: 0, to: 1, color: 1, tip: true, parent: 'F2' },
     ])
     expect(merge.incoming).toEqual([])
+    expect(merge.tip).toBe(true)
     // The feature line stays in its own lane until the fork point, where both lines meet.
-    expect(tip.outgoing).toEqual([{ from: 1, to: 1, color: 1, parent: 'F1' }])
-    expect(layout.rows[2]).toEqual({ sha: 'F1', lane: 1, incoming: [], outgoing: [{ from: 1, to: 1, color: 1, parent: 'B' }] })
+    expect(tip.tip).toBe(true)
+    expect(tip.outgoing).toEqual([{ from: 1, to: 1, color: 1, tip: true, parent: 'F1' }])
+    // `F1` is in `forkColors` (`preferred`), so its outgoing edge transitions to follower shade (`tip: false`).
+    expect(layout.rows[2]).toEqual({ sha: 'F1', lane: 1, tip: false, incoming: [], outgoing: [{ from: 1, to: 1, color: 1, tip: false, parent: 'B' }] })
     expect(layout.rows[4]).toEqual({
       sha: 'B',
       lane: 0,
+      tip: false,
       incoming: [1],
       outgoing: [],
     })
@@ -143,23 +153,22 @@ describe('layoutGraph', () => {
     expectWellFormed(fork, layout)
   })
 
-  it('gives the merge row two outgoing edges even when only the tips have a preferred colour', () => {
+  it('gives a fork two distinct lane hues regardless of preferred colours', () => {
     const layout = layoutGraph(fork, { M: 3, F2: 7 })
     expect(layout.rows[0].outgoing).toEqual([
-      { from: 0, to: 0, color: 3, parent: 'A' },
-      { from: 0, to: 1, color: 7, parent: 'F2' },
+      { from: 0, to: 0, color: 0, tip: true, parent: 'A' },
+      { from: 0, to: 1, color: 1, tip: true, parent: 'F2' },
     ])
-    // Colours flow down a branch from its tip.
-    expect(layout.rows.map((_, index) => nodeColor(layout, index))).toEqual([3, 7, 7, 3, 3])
+    expect(layout.rows.map((_, index) => nodeColor(layout, index))).toEqual([0, 1, 1, 0, 0])
   })
 
   it('lays out an octopus merge with one lane per extra parent', () => {
     const history = [c('O', 'P', 'Q', 'R'), c('Q', 'Base'), c('R', 'Base'), c('P', 'Base'), c('Base')]
     const layout = layoutGraph(history, { O: 0, Q: 4, R: 6 })
     expect(layout.rows[0].outgoing).toEqual([
-      { from: 0, to: 0, color: 0, parent: 'P' },
-      { from: 0, to: 1, color: 4, parent: 'Q' },
-      { from: 0, to: 2, color: 6, parent: 'R' },
+      { from: 0, to: 0, color: 0, tip: true, parent: 'P' },
+      { from: 0, to: 1, color: 1, tip: true, parent: 'Q' },
+      { from: 0, to: 2, color: 2, tip: true, parent: 'R' },
     ])
     expect(layout.rows.map((row) => row.lane)).toEqual([0, 1, 2, 0, 0])
     expect(layout.laneCount).toBe(3)
@@ -172,7 +181,7 @@ describe('layoutGraph', () => {
     const history = [c('X', 'P'), c('Y', 'P'), c('P', 'Root'), c('Root')]
     const layout = layoutGraph(history, noColors)
     expect(layout.rows.map((row) => row.lane)).toEqual([0, 1, 0, 0])
-    expect(layout.rows[1].outgoing).toEqual([{ from: 1, to: 1, color: 1, parent: 'P' }])
+    expect(layout.rows[1].outgoing).toEqual([{ from: 1, to: 1, color: 1, tip: true, parent: 'P' }])
     expect(layout.rows[2].incoming).toEqual([1])
     expect(layout.boundaries[2].map((lane) => lane.sha)).toEqual(['P', 'P'])
     // The siblings are drawn in different colours, and so are their lines.
@@ -182,8 +191,8 @@ describe('layoutGraph', () => {
 
   it('places a root commit in the first lane and leaves it free', () => {
     const layout = layoutGraph([c('A')], noColors)
-    expect(layout.rows).toEqual([{ sha: 'A', lane: 0, incoming: [], outgoing: [] }])
-    expect(layout.boundaries).toEqual([[], [{ sha: null, color: 0 }]])
+    expect(layout.rows).toEqual([{ sha: 'A', lane: 0, tip: true, incoming: [], outgoing: [] }])
+    expect(layout.boundaries).toEqual([[], [{ sha: null, color: 0, tip: false }]])
     expect(layout.laneCount).toBe(1)
     expect(nodeColor(layout, 0)).toBe(0)
     expectWellFormed([c('A')], layout)
@@ -213,33 +222,55 @@ describe('layoutGraph', () => {
     expect(reused.laneCount).toBe(1)
   })
 
-  it('prefers the colour the host gives a commit, then the colour of the lane that reaches it', () => {
-    const layout = layoutGraph(fork, { B: 9 })
-    expect(nodeColor(layout, 4)).toBe(9)
-    // Without a preference the fork point takes the colour of the first lane leading to it...
-    const plain = layoutGraph(fork, noColors)
-    expect(nodeColor(plain, 4)).toBe(0)
-    // ...which is main's line, not the feature line that also reaches it.
-    expect(plain.boundaries[4].map((lane) => lane.color)).toEqual([0, 1])
+  it('colours every edge and lane by lane index modulo palette length', () => {
+    const width = BRANCH_PALETTE.length + 2
+    const tips = Array.from({ length: width }, (_, i) => c(`t${i}`, 'root'))
+    const history = [...tips, c('root')]
+    const layout = layoutGraph(history, noColors)
+    expect(layout.laneCount).toBe(width)
+    for (let i = 0; i < width; i++) {
+      expect(layout.rows[i].lane).toBe(i)
+      expect(layout.rows[i].tip).toBe(true)
+      expect(layout.rows[i].outgoing).toEqual([{ from: i, to: i, color: i % BRANCH_PALETTE.length, tip: true, parent: 'root' }])
+    }
+    expect(layout.rows[width].tip).toBe(false)
+    expectWellFormed(history, layout)
   })
 
-  it('colours an extra parent by preference, otherwise with a colour no lane is using', () => {
-    const layout = layoutGraph([c('O', 'P', 'Q', 'R'), c('Q', 'Base'), c('R', 'Base'), c('P', 'Base'), c('Base')], noColors)
-    expect(layout.rows[0].outgoing.map((edge) => edge.color)).toEqual([0, 1, 2])
-    const preferred = layoutGraph([c('O', 'P', 'Q', 'R')], { O: 5, Q: 8 })
-    expect(preferred.rows[0].outgoing.map((edge) => edge.color)).toEqual([5, 8, 0])
+  it('sets tip on the lane-creating commit and switches to follower shade below a follower head', () => {
+    // feature (f2 -> f1 -> m2 -> m1 -> root), with follower branch main pointing at m2.
+    const history = [c('f2', 'f1'), c('f1', 'm2'), c('m2', 'm1'), c('m1', 'root'), c('root')]
+    const layout = layoutGraph(history, { f2: 0, m2: 1 })
+    expect(layout.rows.map((row) => ({ sha: row.sha, lane: row.lane, tip: row.tip }))).toEqual([
+      { sha: 'f2', lane: 0, tip: true },
+      { sha: 'f1', lane: 0, tip: false },
+      { sha: 'm2', lane: 0, tip: false },
+      { sha: 'm1', lane: 0, tip: false },
+      { sha: 'root', lane: 0, tip: false },
+    ])
+    // Tip branch edges stay primary (tip: true) down to follower m2; below m2 edges take follower shade (tip: false).
+    expect(layout.rows.slice(0, 4).map((row) => row.outgoing[0].tip)).toEqual([true, true, false, false])
+    expectWellFormed(history, layout)
   })
 
-  it('keeps the colour of a lane that an extra parent joins', () => {
+  it('keeps the colour and shade of a lane that an extra parent joins', () => {
     // X already leads to P when the merge looks for it, so the merge's edge joins X's line.
     const history = [c('X', 'P'), c('M', 'A', 'P'), c('A', 'P'), c('P')]
     const layout = layoutGraph(history, { M: 4, P: 9 })
     expect(layout.rows[1].outgoing).toEqual([
-      { from: 1, to: 1, color: 4, parent: 'A' },
-      { from: 1, to: 0, color: 0, parent: 'P' },
+      { from: 1, to: 1, color: 1, tip: true, parent: 'A' },
+      { from: 1, to: 0, color: 0, tip: true, parent: 'P' },
     ])
     expect(layout.rows[3].incoming).toEqual([1])
     expectWellFormed(history, layout)
+  })
+
+  it('supports legacy branch-name colour inheritance when colorByLane is false', () => {
+    const layout = layoutGraph(fork, { M: 3, F2: 7 }, [], { colorByLane: false })
+    expect(layout.rows.map((_, index) => nodeColor(layout, index))).toEqual([3, 7, 7, 3, 3])
+    expect(layout.rows.every((row) => row.tip)).toBe(true)
+    expect(layout.rows.every((row) => row.outgoing.every((edge) => edge.tip))).toBe(true)
+    expectWellFormed(fork, layout, false)
   })
 
   it('records the lane state at every row boundary', () => {
@@ -262,7 +293,7 @@ describe('layoutGraph', () => {
     const layout = layoutGraph(history, noColors)
     layout.rows.forEach((row, i) => {
       for (const edge of row.outgoing) {
-        expect(layout.boundaries[i + 1][edge.to]).toEqual({ sha: edge.parent, color: edge.color })
+        expect(layout.boundaries[i + 1][edge.to]).toEqual({ sha: edge.parent, color: edge.color, tip: edge.tip })
       }
     })
     expectWellFormed(history, layout)
@@ -329,6 +360,9 @@ describe('layoutGraph', () => {
       ['A', 0],
       ['B', 0],
     ])
+    expect(pinned.rows[2].tip).toBe(true)
+    expect(pinned.rows[2].outgoing[0].color).toBe(0)
+    expect(pinned.rows[0].outgoing[0].color).toBe(1)
     expect(pinned.rows[4].incoming).toEqual([1])
     expect(pinned.laneCount).toBe(2)
   })
@@ -342,8 +376,9 @@ describe('layoutGraph', () => {
       ['B', 0],
     ])
     // M's line from lane 1 arrives at A in lane 0 as an incoming edge.
+    expect(layout.rows[1].tip).toBe(true)
     expect(layout.rows[1].incoming).toEqual([1])
-    expect(layout.rows[1].outgoing).toEqual([{ from: 0, to: 0, color: layout.rows[1].outgoing[0].color, parent: 'B' }])
+    expect(layout.rows[1].outgoing).toEqual([{ from: 0, to: 0, color: 0, tip: true, parent: 'B' }])
   })
 
   it('pins multiple branches in order to consecutive leftmost lanes and ignores missing tips', () => {
@@ -378,7 +413,7 @@ describe('layoutGraph', () => {
       // Every outgoing edge lands in the boundary directly below its row.
       layout.rows.forEach((row, i) => {
         for (const edge of row.outgoing) {
-          expect(layout.boundaries[i + 1][edge.to]).toEqual({ sha: edge.parent, color: edge.color })
+          expect(layout.boundaries[i + 1][edge.to]).toEqual({ sha: edge.parent, color: edge.color, tip: edge.tip })
         }
       })
     }
