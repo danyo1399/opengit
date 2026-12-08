@@ -462,6 +462,10 @@ export interface LogOptions {
 }
 
 export interface CommitSearchQuery {
+  /** Free-form expression matching message, author/committer name & email, and commit hash (supports glob and regex). */
+  query?: string
+  /** Interpret `query` as a case-insensitive regular expression. */
+  regex?: boolean
   text?: string
   author?: string
   /** Full or abbreviated sha. */

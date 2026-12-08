@@ -1,3 +1,4 @@
+import { compileCommitSearch } from '../commitSearch'
 import type { Commit, CommitSearchQuery, LogOptions, Sha } from '../types'
 import { GitError, type Repo } from './repo'
 
@@ -98,6 +99,36 @@ async function resolvable(repo: Repo, refs: readonly string[]): Promise<string[]
   return refs.filter((_, index) => checks[index])
 }
 
+/** Parse a single NUL-delimited record emitted by `git log -z --format=<COMMIT_FORMAT>`. */
+function parseCommitRecord(record: string): Commit | null {
+  if (record === '') return null
+  // The message follows the eighth separator; anything after it is message too.
+  const fields: string[] = []
+  let at = 0
+  while (fields.length < 8) {
+    const separator = record.indexOf('\x01', at)
+    if (separator < 0) break
+    fields.push(record.slice(at, separator))
+    at = separator + 1
+  }
+  const [sha = '', parents = '', authorName = '', authorEmail = '', authorTime = '', committerName = '', committerEmail = '', committerTime = ''] = fields
+  if (fields.length < 8 || !FULL_SHA.test(sha)) return null
+  const message = record.slice(at).trim()
+  const newline = message.indexOf('\n')
+  return {
+    sha,
+    parents: parents === '' ? [] : parents.split(' '),
+    author: { name: authorName, email: authorEmail },
+    authorDate: Number(authorTime) * 1000,
+    committer: { name: committerName, email: committerEmail },
+    commitDate: Number(committerTime) * 1000,
+    message,
+    // A message with CRLF line endings leaves its carriage return at the end of the first line.
+    summary: (newline < 0 ? message : message.slice(0, newline)).replace(/\r$/, ''),
+    body: newline < 0 ? '' : message.slice(newline + 1).trim(),
+  }
+}
+
 /**
  * Parse the output of `git log -z --format=<COMMIT_FORMAT>`. Messages are
  * verbatim, so they may end without a newline or with blank lines.
@@ -105,32 +136,8 @@ async function resolvable(repo: Repo, refs: readonly string[]): Promise<string[]
 function parseCommits(out: string): Commit[] {
   const commits: Commit[] = []
   for (const record of out.split('\0')) {
-    if (record === '') continue
-    // The message follows the eighth separator; anything after it is message too.
-    const fields: string[] = []
-    let at = 0
-    while (fields.length < 8) {
-      const separator = record.indexOf('\x01', at)
-      if (separator < 0) break
-      fields.push(record.slice(at, separator))
-      at = separator + 1
-    }
-    const [sha = '', parents = '', authorName = '', authorEmail = '', authorTime = '', committerName = '', committerEmail = '', committerTime = ''] = fields
-    if (fields.length < 8 || !FULL_SHA.test(sha)) continue
-    const message = record.slice(at).trim()
-    const newline = message.indexOf('\n')
-    commits.push({
-      sha,
-      parents: parents === '' ? [] : parents.split(' '),
-      author: { name: authorName, email: authorEmail },
-      authorDate: Number(authorTime) * 1000,
-      committer: { name: committerName, email: committerEmail },
-      commitDate: Number(committerTime) * 1000,
-      message,
-      // A message with CRLF line endings leaves its carriage return at the end of the first line.
-      summary: (newline < 0 ? message : message.slice(0, newline)).replace(/\r$/, ''),
-      body: newline < 0 ? '' : message.slice(newline + 1).trim(),
-    })
+    const commit = parseCommitRecord(record)
+    if (commit) commits.push(commit)
   }
   return commits
 }
@@ -185,9 +192,46 @@ export async function listRevRange(repo: Repo, range: string, options: { noMerge
   return out.stdout.split('\n').filter((sha) => sha !== '')
 }
 
-/** Search commit messages, authors and shas; most recent first. */
+/** Search commit messages, authors, emails and shas; most recent first. */
 export async function searchCommits(repo: Repo, query: CommitSearchQuery): Promise<Commit[]> {
+  const expr = query.query?.trim() ?? ''
   const commits = new Map<Sha, Commit>()
+
+  if (expr !== '') {
+    const compiled = compileCommitSearch(expr, { regex: query.regex })
+    if (compiled.error) {
+      throw new Error(`Invalid regular expression: ${compiled.error}`)
+    }
+    const structured = filterArgs({
+      author: query.author,
+      message: query.text,
+      since: query.since,
+      until: query.until,
+    })
+    const out = await repo.run([
+      'log',
+      '-z',
+      '--date-order',
+      '--all',
+      ...(query.author || query.text ? ['--regexp-ignore-case', '--fixed-strings'] : []),
+      `--format=${COMMIT_FORMAT}`,
+      ...structured,
+    ])
+    let at = 0
+    while (at < out.stdout.length) {
+      const end = out.stdout.indexOf('\0', at)
+      const record = end < 0 ? out.stdout.slice(at) : out.stdout.slice(at, end)
+      at = end < 0 ? out.stdout.length : end + 1
+      const commit = parseCommitRecord(record)
+      if (commit && compiled.matches(commit)) commits.set(commit.sha, commit)
+    }
+    if (!query.regex && !query.text && !query.author && !query.since && !query.until && /^[0-9a-f]{4,64}$/i.test(expr)) {
+      for (const commit of await commitsWithPrefix(repo, expr)) commits.set(commit.sha, commit)
+    }
+    for (const commit of await commitsWithPrefix(repo, query.sha)) commits.set(commit.sha, commit)
+    return [...commits.values()].sort((a, b) => b.commitDate - a.commitDate).slice(0, query.limit ?? Infinity)
+  }
+
   if (query.text || query.author || query.since || query.until) {
     const out = await repo.run([
       'log',

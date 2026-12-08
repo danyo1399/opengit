@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { BRANCH_PALETTE, colorIndexFor, layoutGraph, type Commit, type Sha } from '@opengit/core'
 import type { StoreApi } from 'zustand'
-import { GitBranch, GitCommitHorizontal, Search, X } from 'lucide-react'
+import { GitBranch, GitCommitHorizontal, Regex, Search, X } from 'lucide-react'
 import { CommitGraph, graphHeaderMenuItems } from '@renderer/components/graph/CommitGraph'
 import { wipLane } from '@renderer/components/graph/graphDraw'
 import type { DragSource, DragTarget, RefBadge, WorktreeWipRow } from '@renderer/components/graph/graphTypes'
@@ -69,6 +69,8 @@ export function GraphView() {
   const commits = useRepo((state) => state.graphResults ?? state.commits)
   const graphResults = useRepo((state) => state.graphResults)
   const graphFilter = useRepo((state) => state.graphFilter)
+  const graphFilterRegex = useRepo((state) => state.graphFilterRegex)
+  const graphFilterError = useRepo((state) => state.graphFilterError)
   const commitsExhausted = useRepo((state) => state.commitsExhausted)
   const loadingCommits = useRepo((state) => state.loadingCommits)
   const selected = useRepo((state) => state.selected)
@@ -81,6 +83,7 @@ export function GraphView() {
   const refs = useRepo((state) => state.refs)
   const rebasing = useRepo(rebasingBranch)
   const setGraphFilter = useRepo((state) => state.setGraphFilter)
+  const setGraphFilterRegex = useRepo((state) => state.setGraphFilterRegex)
   const visibility = useRepo((state) => state.refVisibility)
   const branchBase = useRepo((state) => state.branchBase)
   const pinnedRefs = useRepo((state) => state.pinnedRefs)
@@ -317,19 +320,37 @@ export function GraphView() {
   return (
     <div className="og-graph">
       <div className="og-graph__bar">
-        <div className="og-graph__search-wrap">
+        <div className={cx('og-graph__search-wrap', graphFilter && 'og-graph__search-wrap--clearable')}>
           <Search className="og-graph__search-icon" aria-hidden />
           <input
             ref={searchBox}
-            className="og-input og-graph__search"
-            placeholder="Search commits…"
+            className={cx('og-input og-graph__search', graphFilterError && 'og-input--invalid')}
+            placeholder={graphFilterRegex ? 'Regex search commits…' : 'Search commits…'}
             aria-label="Search commits"
+            aria-invalid={Boolean(graphFilterError) || undefined}
             value={graphFilter}
-            onChange={(event) => setGraphFilter(event.target.value)}
+            onChange={(event) => void setGraphFilter(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === 'Escape' && graphFilter !== '') {
+                event.stopPropagation()
+                void setGraphFilter('')
+              }
+            }}
           />
-          {graphFilter && (
-            <IconButton icon={X} label="Clear search" size="sm" className="og-graph__clear" onClick={() => setGraphFilter('')} />
-          )}
+          <div className="og-graph__search-actions">
+            {graphFilter && <IconButton icon={X} label="Clear search" size="sm" onClick={() => void setGraphFilter('')} />}
+            <button
+              type="button"
+              className={cx('og-wip__filter-toggle', graphFilterRegex && 'og-wip__filter-toggle--active')}
+              data-testid="graph-search-regex"
+              aria-label="Use regular expression"
+              aria-pressed={graphFilterRegex}
+              data-tip="Use regular expression (glob like feat*, *@domain.com and /regex/i also work)"
+              onClick={() => void setGraphFilterRegex(!graphFilterRegex)}
+            >
+              <Regex aria-hidden />
+            </button>
+          </div>
         </div>
         <button
           type="button"
@@ -351,10 +372,16 @@ export function GraphView() {
             {visibility.solo.length > 0 ? 'Solo mode' : 'Some refs hidden'} · Show all
           </button>
         )}
-        {graphResults && (
-          <span className="og-graph__results" data-testid="search-summary">
-            {graphResults.length === 0 ? 'No matching commits' : countLabel(graphResults.length, 'matching commit')}
+        {graphFilterError ? (
+          <span className="og-graph__results og-graph__results--error" role="status" data-testid="graph-search-error">
+            Invalid regular expression: {graphFilterError}
           </span>
+        ) : (
+          graphResults && (
+            <span className="og-graph__results" data-testid="search-summary">
+              {graphResults.length === 0 ? 'No matching commits' : countLabel(graphResults.length, 'matching commit')}
+            </span>
+          )
         )}
         {loadingCommits && <span className="og-graph__results">Loading…</span>}
         {!graphResults && !commitsExhausted && !loadingCommits && <span className="og-graph__results og-faint">Scroll for more</span>}
@@ -450,11 +477,17 @@ export function GraphView() {
           }}
           onDrop={(source: DragSource, target: DragTarget) => void handleDrop(store, source, target)}
           onLoadMore={() => void store.getState().loadMoreCommits()}
-          scrollResetKey={graphFilter.trim()}
+          scrollResetKey={`${graphFilterRegex ? 're:' : ''}${graphFilter.trim()}`}
           emptyState={
-            <EmptyState icon={GitCommitHorizontal} title={graphFilter ? `No commits match "${graphFilter.trim()}"` : 'No commits yet'}>
-              {!graphFilter && 'Stage files and make the first commit to start the history.'}
-            </EmptyState>
+            graphFilterError ? (
+              <EmptyState icon={GitCommitHorizontal} title="Invalid regular expression">
+                {graphFilterError}
+              </EmptyState>
+            ) : (
+              <EmptyState icon={GitCommitHorizontal} title={graphFilter ? `No commits match "${graphFilter.trim()}"` : 'No commits yet'}>
+                {!graphFilter && 'Stage files and make the first commit to start the history.'}
+              </EmptyState>
+            )
           }
         />
       </div>

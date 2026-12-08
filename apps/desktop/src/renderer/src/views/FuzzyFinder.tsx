@@ -359,7 +359,8 @@ function commitCandidates(store: StoreApi<RepoState>, commits: Commit[]): Candid
     key: `commit:${commit.sha}`,
     group: 'Commits',
     label: commit.summary,
-    hint: `${shortSha(commit.sha)} · ${commit.author.name}`,
+    hint: `${shortSha(commit.sha)} · ${commit.author.name}${commit.author.email ? ` <${commit.author.email}>` : ''}`,
+    keywords: [commit.sha, commit.author.name, commit.author.email, commit.committer.name, commit.committer.email, commit.body].filter(Boolean).join(' '),
     icon: GitCommitHorizontal,
     run: () => {
       store.getState().showCommit(commit.sha)
@@ -444,13 +445,17 @@ export function FuzzyFinder() {
   useEffect(() => {
     setCommits([])
     if (!store || mode !== 'all' || query.trim().length < 2) return
+    let current = true
     const timer = setTimeout(() => {
       void api.git
-        .searchCommits(store.getState().path, { text: query.trim(), limit: 12 })
-        .then((found) => setCommits(found))
+        .searchCommits(store.getState().path, { query: query.trim(), limit: 12 })
+        .then((found) => current && setCommits(found))
         .catch(() => undefined)
     }, 180)
-    return () => clearTimeout(timer)
+    return () => {
+      current = false
+      clearTimeout(timer)
+    }
   }, [query, store, mode])
 
   const candidates = useMemo(() => (store ? [...base, ...commitCandidates(store, commits)] : base), [base, commits, store])
@@ -466,6 +471,9 @@ export function FuzzyFinder() {
           const combined = `${candidate.label} ${candidate.keywords}`
           const keywordMatches = fuzzyMatch(trimmed, combined)
           if (keywordMatches) return { candidate, matches: [] as number[], score: fuzzyScore(combined, keywordMatches) - 20 }
+        }
+        if (candidate.group === 'Commits') {
+          return { candidate, matches: [] as number[], score: -50 }
         }
         return null
       })

@@ -5,6 +5,7 @@
  */
 import { createContext, useContext } from 'react'
 import { createStore, useStore, type StoreApi } from 'zustand'
+import { compileCommitSearch } from '@opengit/core'
 import type {
   Branch,
   Commit,
@@ -164,6 +165,10 @@ export interface RepoState {
   loadingCommits: boolean
   /** Text filter applied to the graph; empty shows the normal history. */
   graphFilter: string
+  /** Whether `graphFilter` is evaluated as a raw regular expression. */
+  graphFilterRegex: boolean
+  /** Error message when `graphFilter` has an invalid regular expression. */
+  graphFilterError: string | null
   /** Result of the graph filter, replacing `commits` when set. */
   graphResults: Commit[] | null
   /** The refs hidden from the graph, and the ones soloed in it. */
@@ -267,7 +272,8 @@ export interface RepoState {
   showCommit: (sha: Sha) => void
   /** Set a file's unsaved edits, or clear them with null. */
   editFile: (path: string, draft: FileDraft | null) => void
-  setGraphFilter: (text: string) => void
+  setGraphFilter: (text: string) => Promise<void>
+  setGraphFilterRegex: (regex: boolean) => Promise<void>
   setLeftFilter: (text: string) => void
   /** Keep what the graph hides or solos for the repository. The caller refreshes for the graph to follow. */
   setRefVisibility: (next: RefVisibility) => void
@@ -302,6 +308,8 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
   // Only the latest background target-conflict or overlap check may write its respective state.
   let targetConflictToken = 0
   let overlapToken = 0
+  // Only the latest commit search request may write `graphResults` or `graphFilterError`.
+  let searchToken = 0
 
   const loadRefs = async () => {
     const [refs, branches, tags, remotes, stashes, worktrees, submodules, gitflow] = await Promise.all([
@@ -381,6 +389,8 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
     commitsExhausted: false,
     loadingCommits: false,
     graphFilter: '',
+    graphFilterRegex: false,
+    graphFilterError: null,
     graphResults: null,
     refVisibility: loadRefVisibility(path, initialInfo?.commonDir, legacyAutoPaths(initialInfo)),
     branchBase: null,
@@ -477,15 +487,21 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
           const commits = await loadCommits(get().commits.length, refs.refs, refs.stashes, visibility, autoRevisions)
           if (token !== refreshToken) return
           const activeFilter = get().graphFilter.trim()
-          const graphResults = activeFilter
-            ? await api.git.searchCommits(path, { text: activeFilter, sha: activeFilter, limit: 500 })
-            : null
+          const activeRegex = get().graphFilterRegex
+          const compiledFilter = activeFilter ? compileCommitSearch(activeFilter, { regex: activeRegex }) : null
+          const graphResults =
+            activeFilter && compiledFilter && !compiledFilter.error
+              ? await api.git.searchCommits(path, { query: activeFilter, regex: activeRegex, limit: 500 })
+              : activeFilter
+                ? []
+                : null
           if (token !== refreshToken) return
-          const sameFilter = activeFilter !== '' && get().graphFilter.trim() === activeFilter
+          const sameFilter =
+            activeFilter !== '' && get().graphFilter.trim() === activeFilter && get().graphFilterRegex === activeRegex
           set({
             commits: commits.commits,
             commitsExhausted: commits.commitsExhausted,
-            ...(sameFilter ? { graphResults } : {}),
+            ...(sameFilter ? { graphResults, graphFilterError: compiledFilter?.error ?? null } : {}),
             selected: pruneSelection(sameFilter && graphResults ? graphResults : commits.commits, get().selected),
           })
         }
@@ -774,7 +790,7 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
         panelOpen: true,
         inspected: sha,
         revealRequest: nextRequest,
-        ...(clearFilter ? { graphFilter: '', graphResults: null } : {}),
+        ...(clearFilter ? { graphFilter: '', graphResults: null, graphFilterError: null } : {}),
       })
       const token = ++revealToken
       const visible = clearFilter ? state.commits : (state.graphResults ?? state.commits)
@@ -818,17 +834,9 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
       }),
 
 
-    setGraphFilter: async (text) => {
-      const trimmed = text.trim()
-      set((state) => ({ graphFilter: text, graphResults: trimmed ? (state.graphResults ?? []) : null }))
-      if (!trimmed) return
-      try {
-        const results = await api.git.searchCommits(path, { text: trimmed, sha: trimmed, limit: 500 })
-        if (get().graphFilter.trim() === trimmed) set({ graphResults: results })
-      } catch (error) {
-        set({ graphFilter: '', graphResults: null, loadError: errorMessage(error) })
-      }
-    },
+    setGraphFilter: (text) => runGraphSearch(text, get().graphFilterRegex),
+
+    setGraphFilterRegex: (regex) => runGraphSearch(get().graphFilter, regex),
 
     setLeftFilter: (text) => set({ leftFilter: text }),
 
@@ -888,6 +896,38 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
 
     refreshConflictChecks: () => scheduleConflictChecks(true),
   }))
+
+  async function runGraphSearch(text: string, regex: boolean): Promise<void> {
+    const token = ++searchToken
+    const trimmed = text.trim()
+    if (!trimmed) {
+      store.setState({ graphFilter: text, graphFilterRegex: regex, graphResults: null, graphFilterError: null })
+      return
+    }
+    const compiled = compileCommitSearch(trimmed, { regex })
+    if (compiled.error) {
+      store.setState({ graphFilter: text, graphFilterRegex: regex, graphResults: [], graphFilterError: compiled.error })
+      return
+    }
+    store.setState((state) => ({
+      graphFilter: text,
+      graphFilterRegex: regex,
+      graphFilterError: null,
+      graphResults: state.graphResults ?? [],
+    }))
+    try {
+      const results = await api.git.searchCommits(path, { query: trimmed, regex, limit: 500 })
+      const current = store.getState()
+      if (token === searchToken && current.graphFilter.trim() === trimmed && current.graphFilterRegex === regex) {
+        store.setState({ graphResults: results, graphFilterError: null })
+      }
+    } catch (error) {
+      const current = store.getState()
+      if (token === searchToken && current.graphFilter.trim() === trimmed && current.graphFilterRegex === regex) {
+        store.setState({ graphResults: [], graphFilterError: errorMessage(error) })
+      }
+    }
+  }
 
   function scheduleConflictChecks(includeTarget: boolean) {
     const state = store.getState()

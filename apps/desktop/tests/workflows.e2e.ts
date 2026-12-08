@@ -989,6 +989,73 @@ describe('committing and pushing, searching, and a tag on the remote', () => {
     await expect.poll(() => page.getByTestId('graph-wip').count()).toBe(1)
   })
 
+  test('searches commits by username, email, and commit hash with glob and regex expressions', async () => {
+    let secondSha = ''
+    const fixture = await createFixture(async (f) => {
+      await f.write('a.txt', 'one\n')
+      f.commit('Add the first file', '2026-11-01T10:00:00Z', ['Ada Lovelace', 'ada@analytical.org'])
+      await f.write('b.txt', 'two\n')
+      secondSha = f.commit('Add the second file', '2026-11-01T11:00:00Z', ['Bob Builder', 'bob@builders.dev'])
+      await f.write('c.txt', 'three\n')
+      f.commit('Fix the third file', '2026-11-01T12:00:00Z', ['Grace Hopper', 'grace@navy.mil'])
+    })
+    const { page } = await open(fixture)
+    const search = page.getByRole('textbox', { name: 'Search commits' })
+    const rows = page.getByTestId('graph-row')
+    const summary = page.getByTestId('search-summary')
+    expect(await rows.count()).toBe(3)
+
+    // Username search
+    await search.fill('Bob Builder')
+    await expect.poll(() => rows.count()).toBe(1)
+    await expect.poll(() => rows.first().innerText()).toContain('Add the second file')
+
+    // Email search
+    await search.fill('grace@navy.mil')
+    await expect.poll(() => rows.count()).toBe(1)
+    await expect.poll(() => rows.first().innerText()).toContain('Fix the third file')
+
+    // Commit hash substring and glob prefix
+    await search.fill(secondSha.slice(0, 7))
+    await expect.poll(() => rows.count()).toBe(1)
+    await expect.poll(() => rows.first().innerText()).toContain('Add the second file')
+
+    await search.fill(`${secondSha.slice(0, 5)}*`)
+    await expect.poll(() => rows.count()).toBe(1)
+    await expect.poll(() => rows.first().innerText()).toContain('Add the second file')
+
+    // Glob expression with negation
+    await search.fill('Add* !bob')
+    await expect.poll(() => rows.count()).toBe(1)
+    await expect.poll(() => rows.first().innerText()).toContain('Add the first file')
+
+    // Glob matching email domain
+    await search.fill('*@navy.mil')
+    await expect.poll(() => rows.count()).toBe(1)
+    await expect.poll(() => rows.first().innerText()).toContain('Fix the third file')
+
+    // Inline regex literal
+    await search.fill('/second|third/i')
+    await expect.poll(() => rows.count()).toBe(2)
+    expect(await summary.innerText()).toBe('2 matching commits')
+
+    // Explicit regex mode toggle & invalid regex error feedback
+    await page.getByTestId('graph-search-regex').click()
+    await search.fill('^(Add|Fix).*file$')
+    await expect.poll(() => rows.count()).toBe(3)
+
+    await search.fill('[unclosed')
+    await page.getByTestId('graph-search-error').waitFor()
+    expect(await page.getByTestId('graph-search-error').innerText()).toContain('Invalid regular expression')
+    expect(await search.inputValue()).toBe('[unclosed')
+    expect(await rows.count()).toBe(0)
+
+    // Recover when cleared
+    await page.getByRole('button', { name: 'Clear search' }).click()
+    await expect.poll(() => rows.count()).toBe(3)
+    expect(await page.getByTestId('graph-search-error').count()).toBe(0)
+  })
+
   test('gives a remote branch label in the graph the remote branch menu', async () => {
     const fixture = await publishedFixture()
     // A commit ahead of origin/main puts origin/main on a label of its own.

@@ -675,6 +675,50 @@ describe('searchCommits', () => {
     expect(fromMain).toEqual([branchSha, detachedSha].sort())
     expect(fromLinked).toEqual([branchSha, detachedSha].sort())
   })
+
+  it('searches across username, email, commit hash, and message using query expressions', async () => {
+    const { t, alpha, beta, brackets } = await searchable()
+    const shas = async (query: string, regex?: boolean) =>
+      (await searchCommits(t.repo, { query, regex })).map((commit) => commit.sha)
+
+    // Author name & email
+    expect(await shas('Bob Builder')).toEqual([beta])
+    expect(await shas('bob@example.com')).toEqual([beta])
+    expect(await shas('ada@example.com')).toEqual([brackets, alpha])
+
+    // Committer name/email when distinct from author
+    expect(await shas('Cal Committer')).toEqual([beta, brackets, alpha])
+    expect(await shas('cal@example.com')).toEqual([beta, brackets, alpha])
+
+    // Full and abbreviated SHA
+    expect(await shas(beta)).toEqual([beta])
+    expect(await shas(beta.slice(0, 7))).toEqual([beta])
+    expect(await shas(alpha.slice(0, 4).toUpperCase())).toEqual([alpha])
+
+    // Glob expressions
+    expect(await shas('*@example.com')).toEqual([beta, brackets, alpha])
+    expect(await shas('bob*')).toEqual([beta])
+    expect(await shas('{Add,Fix}*')).toEqual([beta, brackets, alpha])
+    expect(await shas(`${beta.slice(0, 5)}*`)).toEqual([beta])
+    expect(await shas('ada !fix')).toEqual([alpha])
+
+    // Inline /regex/flags and explicit regex mode
+    expect(await shas('/^Add (alpha|beta)/i')).toEqual([beta, alpha])
+    expect(await shas('/FEATURE/')).toEqual([beta])
+    expect(await shas('/feature/')).toEqual([])
+    expect(await shas('^(Add|Fix).*', true)).toEqual([beta, brackets, alpha])
+    expect(await shas('bob@example\\.com$', true)).toEqual([beta])
+
+    // Invalid regex rejects cleanly with descriptive error
+    await expect(searchCommits(t.repo, { query: '[unclosed', regex: true })).rejects.toThrow(/Invalid regular expression/)
+    await expect(searchCommits(t.repo, { query: '/[unclosed/' })).rejects.toThrow(/Invalid regular expression/)
+
+    // Respects limit and returns [] on empty query or unborn repo
+    expect(await searchCommits(t.repo, { query: 'add', limit: 1 })).toMatchObject([{ sha: beta }])
+    expect(await searchCommits(t.repo, { query: '   ' })).toEqual([])
+    const empty = await createTempRepo()
+    expect(await searchCommits(empty.repo, { query: 'ada@example.com' })).toEqual([])
+  })
 })
 
 describe('getLog with refs hidden from a selector', () => {
