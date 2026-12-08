@@ -84,6 +84,19 @@
   color: var(--text-faint);
 }
 
+.og-tab--icon-only {
+  padding: 0 10px;
+}
+
+.og-tab--icon-only .og-tab__icon {
+  width: 15px;
+  height: 15px;
+}
+
+.og-tab--active .og-tab__icon {
+  color: var(--text-strong);
+}
+
 .og-tab__dot {
   width: 7px;
   height: 7px;

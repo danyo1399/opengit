@@ -93,6 +93,7 @@ export function menuTemplate(mac: boolean, options: { updateReady?: boolean } = 
         shortcut('Terminal', 'Ctrl+`', 'terminal'),
         { label: 'Activity log', click: send('activity') },
         { label: 'Toggle light/dark theme', click: send('toggle-theme') },
+        { label: 'Repository Management', click: send('repo-management') },
         separator,
         // The interface zooms, to the steps the status bar offers, and keeps the zoom in the settings.
         shortcut('Actual Size', 'CmdOrCtrl+0', 'zoom-reset'),

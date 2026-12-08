@@ -12,6 +12,7 @@ import {
   FilePen,
   FilePlus,
   FileText,
+  Folder,
   FolderGit2,
   FolderTree,
   History,
@@ -219,6 +220,7 @@ function commands(store: StoreApi<RepoState> | null, editors: EditorInfo[], term
     { key: 'init', group: 'Commands', label: 'Create a repository…', icon: FolderGit2, run: () => void initRepository() },
     { key: 'workspace', group: 'Commands', label: 'Create a workspace…', icon: FolderGit2, run: () => void createWorkspaceDialog() },
     { key: 'launchpad', group: 'Commands', label: 'Open the Launchpad', icon: Rocket, run: () => app.showLaunchpad() },
+    { key: 'repo-management', group: 'Commands', label: 'Open Repository Management', keywords: 'repos workspaces favorites', icon: Folder, run: () => app.showRepoManagement() },
     { key: 'preferences', group: 'Commands', label: 'Open Preferences', icon: Settings, run: () => app.showPreferences() },
     {
       key: 'theme',
@@ -341,9 +343,11 @@ function tabCandidates(): Candidate[] {
           : tab.name
         : tab.kind === 'launchpad'
           ? 'Launchpad'
-          : tab.kind === 'preferences'
-            ? 'Preferences'
-            : 'Activity',
+          : tab.kind === 'repo-management'
+            ? 'Repo Management'
+            : tab.kind === 'preferences'
+              ? 'Preferences'
+              : 'Activity',
     hint: tab.kind === 'repo' ? tab.repoPath : undefined,
     icon: tab.kind === 'repo' ? (tab.worktree ? FolderTree : FolderGit2) : PanelTop,
     run: () => app.activateTab(tab.id),

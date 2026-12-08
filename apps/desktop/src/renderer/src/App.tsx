@@ -25,6 +25,7 @@ import { showAbout, showShortcuts } from '@renderer/shell/help'
 import { UiHost } from '@renderer/ui/UiHost'
 import { FuzzyFinder, openFuzzy } from '@renderer/views/FuzzyFinder'
 import { LaunchpadView } from '@renderer/views/LaunchpadView'
+import { RepoManagementView } from '@renderer/views/RepoManagementView'
 import { ActivityView } from '@renderer/views/ActivityView'
 import { useActivity } from '@renderer/state/activityStore'
 import { PreferencesView } from '@renderer/views/PreferencesView'
@@ -82,6 +83,9 @@ export function runShortcut(action: MenuAction, app: AppState = useApp.getState(
       break
     case 'launchpad':
       app.showLaunchpad()
+      break
+    case 'repo-management':
+      app.showRepoManagement()
       break
     case 'toggle-theme':
       void app.updateSettings({ theme: app.settings.theme === 'dark' ? 'light' : 'dark' })
@@ -175,13 +179,18 @@ const WHILE_TYPING: ReadonlySet<ShortcutId> = new Set<ShortcutId>([
   'shortcuts',
 ])
 
-/** The tabs in the tab bar's order: the Launchpad first, then the others as opened. */
+/** The tabs in the tab bar's order: Repo Management and Launchpad first, then the others as opened. */
 function tabOrder(app: AppState): string[] {
-  return ['launchpad', ...app.tabs.filter((tab) => tab.kind !== 'launchpad').map((tab) => tab.id)]
+  return [
+    'repo-management',
+    'launchpad',
+    ...app.tabs.filter((tab) => tab.kind !== 'launchpad' && tab.kind !== 'repo-management').map((tab) => tab.id),
+  ]
 }
 
 function activateTab(app: AppState, id: string): void {
-  if (id === 'launchpad') app.showLaunchpad()
+  if (id === 'repo-management') app.showRepoManagement()
+  else if (id === 'launchpad') app.showLaunchpad()
   else app.activateTab(id)
 }
 
@@ -448,6 +457,8 @@ function App() {
     content = <WelcomeView />
   } else if (activeTab.kind === 'launchpad') {
     content = <LaunchpadView />
+  } else if (activeTab.kind === 'repo-management') {
+    content = <RepoManagementView />
   } else if (activeTab.kind === 'preferences') {
     content = <PreferencesView />
   } else if (activeTab.kind === 'activity') {

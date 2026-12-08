@@ -25,10 +25,12 @@ import { samePath } from '@renderer/util/paths'
 export type Tab =
   | { id: string; kind: 'repo'; repoPath: string; commonDir: string; name: string; worktree?: string }
   | { id: string; kind: 'launchpad' }
+  | { id: string; kind: 'repo-management' }
   | { id: string; kind: 'preferences' }
   | { id: string; kind: 'activity' }
 
 const LAUNCHPAD_TAB: Tab = { id: 'launchpad', kind: 'launchpad' }
+const REPO_MANAGEMENT_TAB: Tab = { id: 'repo-management', kind: 'repo-management' }
 const PREFERENCES_TAB: Tab = { id: 'preferences', kind: 'preferences' }
 const ACTIVITY_TAB: Tab = { id: 'activity', kind: 'activity' }
 /** Where earlier versions kept the open tabs; read once, when the main process has none written down yet. */
@@ -82,10 +84,13 @@ export interface AppState {
   openRepo: (target: string, options?: { activate?: boolean }) => Promise<Tab | null>
   openWorkspace: (workspace: Workspace) => Promise<void>
   closeTab: (id: string) => void
+  /** Close every open repository tab, unwatching and cleaning up their stores. */
+  closeAllRepoTabs: () => void
   /** Unwatch and discard a cached repository store, e.g. after a linked worktree is removed. */
   forgetRepoStore: (repoPath: string) => void
   activateTab: (id: string | null) => void
   showLaunchpad: () => void
+  showRepoManagement: () => void
   showPreferences: (section?: string, repoPath?: string) => void
   refreshProfiles: () => Promise<void>
   /** Note the GitHub hosts `gh` is signed in to, once the main process has asked: repositories on them count as GitHub's. */
@@ -262,6 +267,8 @@ export const useApp = create<AppState>()((set, get) => ({
         if (settings.startInLaunchpad) set({ tabs: [LAUNCHPAD_TAB], activeTabId: LAUNCHPAD_TAB.id })
       } else if (wantedActive?.kind === 'launchpad') {
         get().showLaunchpad()
+      } else if (wantedActive?.kind === 'repo-management') {
+        get().showRepoManagement()
       } else {
         const repoTabs = get().tabs.filter((tab) => tab.kind === 'repo')
         const active = matchedActive && repoTabs.some((tab) => tab.id === matchedActive.id) ? matchedActive : repoTabs.at(-1)
@@ -436,6 +443,11 @@ export const useApp = create<AppState>()((set, get) => ({
     }
   },
 
+  closeAllRepoTabs: () => {
+    const repoTabs = get().tabs.filter((tab) => tab.kind === 'repo')
+    for (const tab of repoTabs) get().closeTab(tab.id)
+  },
+
   forgetRepoStore: (repoPath) => {
     const current = get()
     const repoStores = { ...current.repoStores }
@@ -491,6 +503,12 @@ export const useApp = create<AppState>()((set, get) => ({
     set((state) => ({
       tabs: state.tabs.some((tab) => tab.id === LAUNCHPAD_TAB.id) ? state.tabs : [...state.tabs, LAUNCHPAD_TAB],
       activeTabId: LAUNCHPAD_TAB.id,
+    })),
+
+  showRepoManagement: () =>
+    set((state) => ({
+      tabs: state.tabs.some((tab) => tab.id === REPO_MANAGEMENT_TAB.id) ? state.tabs : [...state.tabs, REPO_MANAGEMENT_TAB],
+      activeTabId: REPO_MANAGEMENT_TAB.id,
     })),
 
   showPreferences: (section = 'general', repoPath) =>

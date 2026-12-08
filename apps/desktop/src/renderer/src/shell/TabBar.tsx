@@ -1,5 +1,5 @@
 import type { MouseEvent } from 'react'
-import { FolderTree, Menu, Plus, Rocket, Settings, X } from 'lucide-react'
+import { Folder, FolderTree, Menu, Plus, Rocket, Settings, X } from 'lucide-react'
 import { useApp, type Tab } from '@renderer/state/appStore'
 import { DEFAULT_PROFILE, profileInitials, profileLabel } from '@shared/profiles'
 import { openContextMenu, openDropdown, type MenuItem } from '@renderer/state/uiStore'
@@ -142,7 +142,7 @@ export function TabBar() {
   const tabs = useApp((state) => state.tabs)
   const activeId = useApp((state) => state.activeTabId)
   const busy = useApp((state) => state.busy)
-  const { goHome, showLaunchpad } = useApp.getState()
+  const { goHome, showLaunchpad, showRepoManagement } = useApp.getState()
 
   const appMenu = (anchor: HTMLElement) => {
     const app = useApp.getState()
@@ -153,6 +153,7 @@ export function TabBar() {
       { label: 'Clone repository…', onSelect: () => void cloneRepository() },
       { label: 'Create repository…', onSelect: () => void initRepository() },
       { type: 'separator' },
+      { label: 'Repository Management', onSelect: showRepoManagement },
       { label: 'Launchpad', shortcut: shortcutLabel('Mod+Shift+L', platform()), onSelect: showLaunchpad },
       { label: 'Preferences…', shortcut: shortcutLabel('Mod+,', platform()), onSelect: () => app.showPreferences() },
       { type: 'separator' },
@@ -171,6 +172,18 @@ export function TabBar() {
     <div className="og-tabs" role="tablist" aria-label="Open repositories">
       <button type="button" className="og-tabs__menu" aria-label="Application menu" data-tip="Menu" onClick={(event) => appMenu(event.currentTarget)}>
         <Menu className="og-btn__icon" aria-hidden />
+      </button>
+      <button
+        type="button"
+        role="tab"
+        aria-label="Repo Management"
+        aria-selected={activeId === 'repo-management'}
+        data-testid="tab-repo-management"
+        data-tip="Repo Management"
+        className={cx('og-tab og-tab--fixed og-tab--icon-only', activeId === 'repo-management' && 'og-tab--active')}
+        onClick={showRepoManagement}
+      >
+        <Folder className="og-tab__icon" aria-hidden />
       </button>
       <button
         type="button"
