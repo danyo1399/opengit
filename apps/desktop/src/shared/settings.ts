@@ -210,7 +210,6 @@ export const DEFAULT_SETTINGS: AppSettings = {
     showWorktreeWip: true,
     setupCommands: {},
     defaultAgent: '',
-    terminal: '',
     chatAccess: 'ask',
     chatMinimalView: false,
     chatSessionsSidebar: false,

@@ -201,7 +201,7 @@ export function StartAgentSessionBody({
 
   useLayoutEffect(() => {
     if (promptRef.current) syncDialogTextAreaHeight(promptRef.current)
-  }, [prompt, attachments, branch, newWorktree, newBranch, newBranchError, hasBranches, issueContext, contextNotice, form.values.agent, form.values.terminal])
+  }, [prompt, attachments, branch, newWorktree, newBranch, newBranchError, hasBranches, issueContext, contextNotice, form.values.agent])
 
   useEffect(() => {
     const textarea = promptRef.current

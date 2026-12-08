@@ -31,7 +31,7 @@ export { DEFAULT_SETTINGS }
 /** What is written to disk: provider API keys are encrypted when the OS provides a keychain. */
 type StoredSettings = Omit<AppSettings, 'ai' | 'agents'> & {
   ai?: unknown
-  agents?: Partial<AppSettings['agents']> & { piAccess?: unknown }
+  agents?: Partial<AppSettings['agents']> & { piAccess?: unknown; terminal?: unknown }
   /** Encrypted API keys by provider id. */
   providerKeysEncrypted?: Record<string, string>
   /** Legacy single encrypted API key (migrated on load). */
@@ -95,7 +95,7 @@ export async function loadSettings(): Promise<AppSettings> {
   const legacyApiKey = apiKeyEncrypted ? decrypt(apiKeyEncrypted) : undefined
   const normalizedAi = normalizeAiSettings(ai, { decryptedKeys, legacyApiKey })
   const rawAccess = agents?.chatAccess ?? agents?.piAccess
-  const { piAccess: _legacyPiAccess, ...cleanAgents } = agents ?? {}
+  const { piAccess: _legacyPiAccess, terminal: _legacyAgentTerminal, ...cleanAgents } = agents ?? {}
   const graph = { ...base.graph, ...(rest.graph ?? {}) }
   if (typeof graph.colorByLane !== 'boolean') graph.colorByLane = base.graph.colorByLane
   if (visibleGraphColumnCount(graph) === 0) graph.showMessage = true
@@ -114,7 +114,6 @@ export async function loadSettings(): Promise<AppSettings> {
     agents: {
       ...base.agents,
       ...cleanAgents,
-      terminal: typeof cleanAgents.terminal === 'string' ? cleanAgents.terminal : base.agents.terminal,
       chatAccess: validAgentAccess(rawAccess),
       chatMinimalView: typeof cleanAgents.chatMinimalView === 'boolean' ? cleanAgents.chatMinimalView : base.agents.chatMinimalView,
       chatSessionsSidebar: typeof cleanAgents.chatSessionsSidebar === 'boolean' ? cleanAgents.chatSessionsSidebar : base.agents.chatSessionsSidebar,

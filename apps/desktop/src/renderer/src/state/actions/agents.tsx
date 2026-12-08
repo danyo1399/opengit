@@ -20,14 +20,6 @@ import {
 import { generateWorkspaceName } from '@shared/agentNames'
 import { autoInstallAgentPlugin, type AutoInstallPluginResult } from '@shared/agentPluginAutoInstall'
 import { agentStatusArgs, resumedAgentStatus, type AgentHooks } from '@shared/agentStatus'
-import {
-  BUILTIN_TERMINAL,
-  CUSTOM_TERMINAL,
-  SYSTEM_TERMINAL,
-  agentTerminalChoiceForDialog,
-  customTerminalLabel,
-  resolveAgentTerminal,
-} from '@shared/terminals'
 import { azureOrgName, sameAzureOrganization } from '@shared/azure'
 import { hostOf } from '@shared/github'
 import {
@@ -240,28 +232,13 @@ async function ensureAgentPlugin(agentId: string): Promise<void> {
 /** Saved sessions currently being resumed, so rapid clicks cannot open two shells for one session. */
 const resumingSaved = new Set<string>()
 
-/** Start the session's agent in the configured terminal (built-in panel or external terminal emulator), in `cwd`. */
-async function run(store: StoreApi<RepoState>, session: Session, cwd: string, terminalOverride?: string): Promise<void> {
-  const settings = useApp.getState().settings
+/** Start the session's agent in the built-in terminal, in `cwd`. */
+async function run(store: StoreApi<RepoState>, session: Session, cwd: string): Promise<void> {
   const platform = useApp.getState().info?.platform
   const trustPaths =
     session.agent !== CUSTOM_AGENT
       ? (await api.app.trustAgentWorkspace(session.agent, cwd).catch(() => ({ paths: [cwd] }))).paths
       : undefined
-  const target = resolveAgentTerminal(settings, terminalOverride)
-  if (target.kind === 'external') {
-    const command = sessionCommand(session, undefined, {
-      cwd,
-      platform,
-      allowAllTools: allowAllToolsFor(session.agent),
-      trustPaths,
-      model: defaultModelFor(session.agent),
-    })
-    await api.app
-      .openTerminal(cwd, target.terminalId, { command })
-      .catch((cause: unknown) => toast('error', 'Could not open a terminal', errorMessage(cause)))
-    return
-  }
   if (session.agent !== CUSTOM_AGENT) await ensureAgentPlugin(session.agent)
   // Always a shell of its own, even when the panel has one open already.
   const known = AGENTS.find((item) => item.id === session.agent)
@@ -313,19 +290,6 @@ export async function resumeAgentSession(store: StoreApi<RepoState>, saved: Save
     }
     const platform = useApp.getState().info?.platform
     const trustPaths = (await api.app.trustAgentWorkspace(agent.id, saved.cwd).catch(() => ({ paths: [saved.cwd] }))).paths
-    const target = resolveAgentTerminal(useApp.getState().settings)
-    if (target.kind === 'external') {
-      const command = resumeSessionCommand(agent.id, saved.sessionId, undefined, {
-        allowAllTools: allowAllToolsFor(agent.id),
-        trustPaths,
-        platform,
-      })
-      if (!command) return
-      await api.app
-        .openTerminal(saved.cwd, target.terminalId, { command })
-        .catch((cause: unknown) => toast('error', 'Could not open a terminal', errorMessage(cause)))
-      return
-    }
     await ensureAgentPlugin(agent.id)
     const terminalId = await addTerminal(
       targetStore,
@@ -459,31 +423,11 @@ export interface StartAgentSessionOptions {
   contextNotice?: string
 }
 
-/** Ask for an optional prompt/attachments, branch, worktree choice, agent, and terminal; then start it. */
+/** Ask for an optional prompt/attachments, branch, worktree choice, and agent; then start it. */
 export async function startAgentSession(store: StoreApi<RepoState>, options: StartAgentSessionOptions = {}): Promise<void> {
   const state = store.getState()
   const repoPath = state.path
-  const [agents, terminals] = await Promise.all([
-    api.app.listAgents().catch(() => []),
-    api.app.listTerminals().catch(() => []),
-  ])
-  const settings = useApp.getState().settings
-  const initialTerminal = agentTerminalChoiceForDialog(settings)
-  const customConfigured = Boolean(settings.customTerminal.command.trim())
-  const terminalOptions = [
-    { value: BUILTIN_TERMINAL, label: 'Built-in terminal' },
-    ...terminals
-      .filter((terminal) => terminal.id !== '')
-      .map((terminal) => ({
-        value: terminal.id,
-        label: terminal.available ? terminal.name : `${terminal.name} (not installed)`,
-        disabled: !terminal.available && terminal.id !== initialTerminal,
-      })),
-    { value: SYSTEM_TERMINAL, label: 'System default terminal' },
-    ...(customConfigured || initialTerminal === CUSTOM_TERMINAL
-      ? [{ value: CUSTOM_TERMINAL, label: customTerminalLabel(settings.customTerminal) }]
-      : []),
-  ]
+  const agents = await api.app.listAgents().catch(() => [])
   const local = state.branches.filter((branch) => branch.isLocal)
   const localNames = local.map((branch) => branch.name)
   const base = defaultBase(local)
@@ -514,7 +458,6 @@ export async function startAgentSession(store: StoreApi<RepoState>, options: Sta
     customBranch: string
     agent: string
     command: string
-    terminal: string
     meta: AgentSessionMeta
   }>({
     title: options.title ?? 'Start an Agent Session',
@@ -553,13 +496,6 @@ export async function startAgentSession(store: StoreApi<RepoState>, options: Sta
         placeholder: 'my-agent --fast',
         shown: (values) => values.agent === CUSTOM_AGENT,
       },
-      {
-        name: 'terminal',
-        type: 'select',
-        label: 'Terminal',
-        value: initialTerminal,
-        options: terminalOptions,
-      },
     ],
     after: (
       <button
@@ -580,14 +516,6 @@ export async function startAgentSession(store: StoreApi<RepoState>, options: Sta
       if (values.agent === CUSTOM_AGENT && !String(values.command).trim()) {
         return 'Enter the command that starts the agent.'
       }
-      const chosenTerminal = String(values.terminal ?? '')
-      if (chosenTerminal === CUSTOM_TERMINAL && !settings.customTerminal.command.trim()) {
-        return 'Configure a custom terminal command in Preferences › Terminal and editor first.'
-      }
-      const terminalInfo = terminals.find((item) => item.id === chosenTerminal)
-      if (terminalInfo && !terminalInfo.available) {
-        return 'The selected terminal is not installed. Choose another terminal.'
-      }
       const customBranch = draftRef.current.newWorktree && local.length > 0 ? draftRef.current.newBranch.trim() : ''
       if (customBranch) {
         const branchError = refNameError(customBranch) ?? refNameTaken(customBranch, localNames)
@@ -599,7 +527,6 @@ export async function startAgentSession(store: StoreApi<RepoState>, options: Sta
       const { prompt: promptText, attachments, branch, newWorktree, newBranch } = draftRef.current
       const agent = String(values.agent)
       const command = String(values.command)
-      const terminal = String(values.terminal ?? initialTerminal)
       const trimmedPrompt = promptText.trim()
       const attachmentNames = attachments.map((item) => item.name)
       const customBranch = newWorktree ? newBranch.trim() : ''
@@ -620,13 +547,12 @@ export async function startAgentSession(store: StoreApi<RepoState>, options: Sta
             : { sessionName: '', ...(needGeneratedBranch ? { branchName: fallbackBranch } : {}) }
       if (presetSessionName && !meta.sessionName) meta = { ...meta, sessionName: presetSessionName }
       if (customBranch) meta = { ...meta, branchName: customBranch }
-      return { promptText: trimmedPrompt, attachments, branch, newWorktree, customBranch, agent, command, terminal, meta }
+      return { promptText: trimmedPrompt, attachments, branch, newWorktree, customBranch, agent, command, meta }
     },
   })
 
   if (!submitted) return
   if (submitted.agent !== CUSTOM_AGENT) void useApp.getState().updateSettings({ agents: { defaultAgent: submitted.agent } })
-  if (submitted.terminal !== initialTerminal) void useApp.getState().updateSettings({ agents: { terminal: submitted.terminal } })
 
   let targetCwd = state.path
   let setup = ''
@@ -701,7 +627,6 @@ export async function startAgentSession(store: StoreApi<RepoState>, options: Sta
       promptFile: staged.promptFile,
     },
     targetCwd,
-    submitted.terminal,
   )
 }
 

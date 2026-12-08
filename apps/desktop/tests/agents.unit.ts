@@ -22,15 +22,7 @@ import { CLAUDE_HOOK_EVENTS, agentStatusArgs, agentStatusText, claudeHookSetting
 import { shouldNotifyAgentExit } from '../src/shared/notifications'
 import { mergeSavedAgentSessions, parseSavedAgentSessions, pickSurvivingRepoStore } from '../src/shared/savedAgentSessions'
 import { DEFAULT_SETTINGS, mergeSettings, normalizeAgentConfigs, normalizeCustomTerminal } from '../src/shared/settings'
-import {
-  BUILTIN_TERMINAL,
-  CUSTOM_TERMINAL,
-  EXTERNAL_TERMINAL,
-  SYSTEM_TERMINAL,
-  agentTerminalChoiceForDialog,
-  customTerminalLabel,
-  resolveAgentTerminal,
-} from '../src/shared/terminals'
+import { customTerminalLabel } from '../src/shared/terminals'
 import { stageSessionFiles } from '../src/main/sessionFiles'
 
 /**
@@ -640,41 +632,9 @@ describe('per-agent allowAllTools configuration', () => {
     expect(merged.agents.showWorktreeWip).toBe(true)
   })
 
-  it('resolves agent terminal settings and normalizes custom terminal config', () => {
-    expect(DEFAULT_SETTINGS.agents.terminal).toBe('')
+  it('normalizes custom terminal config and does not include an agent terminal setting', () => {
+    expect('terminal' in DEFAULT_SETTINGS.agents).toBe(false)
     expect(DEFAULT_SETTINGS.customTerminal).toEqual({ command: '', args: '', commandArgs: '' })
-
-    expect(
-      resolveAgentTerminal({ terminalInApp: true, terminal: 'kitty', agents: { terminal: '' } }),
-    ).toEqual({ kind: 'builtin' })
-    expect(
-      resolveAgentTerminal({ terminalInApp: false, terminal: 'kitty', agents: { terminal: '' } }),
-    ).toEqual({ kind: 'external', terminalId: 'kitty' })
-    expect(
-      resolveAgentTerminal({ terminalInApp: true, terminal: 'iterm', agents: { terminal: EXTERNAL_TERMINAL } }),
-    ).toEqual({ kind: 'external', terminalId: 'iterm' })
-    expect(
-      resolveAgentTerminal({ terminalInApp: true, terminal: 'iterm', agents: { terminal: SYSTEM_TERMINAL } }),
-    ).toEqual({ kind: 'external', terminalId: '' })
-    expect(
-      resolveAgentTerminal({ terminalInApp: false, terminal: 'kitty', agents: { terminal: BUILTIN_TERMINAL } }),
-    ).toEqual({ kind: 'builtin' })
-    expect(
-      resolveAgentTerminal({ terminalInApp: true, terminal: '', agents: { terminal: 'ghostty' } }),
-    ).toEqual({ kind: 'external', terminalId: 'ghostty' })
-    expect(
-      resolveAgentTerminal({ terminalInApp: true, terminal: '', agents: { terminal: '' } }, CUSTOM_TERMINAL),
-    ).toEqual({ kind: 'external', terminalId: CUSTOM_TERMINAL })
-
-    expect(
-      agentTerminalChoiceForDialog({ terminalInApp: true, terminal: 'kitty', agents: { terminal: '' } }),
-    ).toBe(BUILTIN_TERMINAL)
-    expect(
-      agentTerminalChoiceForDialog({ terminalInApp: false, terminal: '', agents: { terminal: '' } }),
-    ).toBe(SYSTEM_TERMINAL)
-    expect(
-      agentTerminalChoiceForDialog({ terminalInApp: true, terminal: 'kitty', agents: { terminal: EXTERNAL_TERMINAL } }),
-    ).toBe('kitty')
 
     expect(customTerminalLabel({ command: '', args: '', commandArgs: '' })).toBe('Custom terminal')
     expect(customTerminalLabel({ command: '/Applications/kitty.app', args: '', commandArgs: '' })).toBe('Custom (kitty)')

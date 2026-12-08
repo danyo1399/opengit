@@ -2,16 +2,9 @@
  * Terminal emulator helpers shared between main and renderer processes.
  * This module must stay free of Node and DOM APIs.
  */
-import type { AgentSettings, AppSettings, CustomTerminalConfig } from './types'
+import type { CustomTerminalConfig } from './types'
 
-export const BUILTIN_TERMINAL = 'builtin'
-export const EXTERNAL_TERMINAL = 'external'
-export const SYSTEM_TERMINAL = 'system'
 export const CUSTOM_TERMINAL = 'custom'
-
-export type ResolvedTerminalTarget =
-  | { kind: 'builtin' }
-  | { kind: 'external'; terminalId: string }
 
 /**
  * Split a command-line argument string into argv tokens, honoring single quotes,
@@ -86,33 +79,4 @@ export function customTerminalLabel(config: CustomTerminalConfig): string {
   const base = raw.replace(/[\\/]+$/, '').split(/[\\/]/).pop() ?? raw
   const name = base.replace(/\.(app|exe)$/i, '') || base
   return `Custom (${name})`
-}
-
-/**
- * Resolve which terminal an AI agent session should open in, given app settings
- * and an optional per-launch override from the Start an Agent Session dialog.
- */
-export function resolveAgentTerminal(
-  settings: Pick<AppSettings, 'terminal' | 'terminalInApp'> & { agents: Pick<AgentSettings, 'terminal'> },
-  override?: string,
-): ResolvedTerminalTarget {
-  const choice = override !== undefined ? override : settings.agents.terminal
-  if (choice === BUILTIN_TERMINAL) return { kind: 'builtin' }
-  if (choice === EXTERNAL_TERMINAL) return { kind: 'external', terminalId: settings.terminal }
-  if (choice === SYSTEM_TERMINAL) return { kind: 'external', terminalId: '' }
-  if (choice === '') {
-    return settings.terminalInApp
-      ? { kind: 'builtin' }
-      : { kind: 'external', terminalId: settings.terminal }
-  }
-  return { kind: 'external', terminalId: choice }
-}
-
-/** Initial value for the Terminal picker in the Start an Agent Session dialog. */
-export function agentTerminalChoiceForDialog(
-  settings: Pick<AppSettings, 'terminal' | 'terminalInApp'> & { agents: Pick<AgentSettings, 'terminal'> },
-): string {
-  const resolved = resolveAgentTerminal(settings)
-  if (resolved.kind === 'builtin') return BUILTIN_TERMINAL
-  return resolved.terminalId === '' ? SYSTEM_TERMINAL : resolved.terminalId
 }

@@ -146,7 +146,7 @@ describe('configurable external terminal emulators', () => {
     )
   })
 
-  test('supports a custom terminal emulator for both opening terminals and launching AI agent sessions', async () => {
+  test('supports a custom external terminal for repository terminals while CLI agents always run in the built-in terminal', async () => {
     const fixture = await createFixture(async (f) => {
       await f.write('README.md', '# Demo\n')
       f.commit('Initial commit')
@@ -164,8 +164,9 @@ describe('configurable external terminal emulators', () => {
     await page.getByTestId('repo-view').waitFor()
     await page.getByTestId('graph-row').first().waitFor()
 
-    // Configure Custom terminal in Preferences › Terminal and editor.
+    // Configure Custom terminal in Preferences › Terminal and editor, and switch default terminal to external.
     await openPreferencesTools(page)
+    await page.getByRole('switch', { name: 'Use the built-in terminal' }).click()
     await page.getByLabel('Terminal', { exact: true }).selectOption('custom')
     const cmdInput = page.getByTestId('custom-terminal-command')
     await cmdInput.fill(script)
@@ -177,7 +178,7 @@ describe('configurable external terminal emulators', () => {
     await cmdArgsInput.fill('--dir {cwd} --run {command}')
     await cmdArgsInput.press('Enter')
 
-    // Verify settings persisted before returning to repo.
+    // Verify settings persisted before checking Preferences › Agents and returning to repo.
     await expect
       .poll(async () => {
         const res = await page.evaluate(() => window.opengit.invoke<{ customTerminal: { command: string; args: string; commandArgs: string } }>('app.getSettings', []))
@@ -185,16 +186,35 @@ describe('configurable external terminal emulators', () => {
       })
       .toEqual({ command: script, args: '--dir {cwd}', commandArgs: '--dir {cwd} --run {command}' })
 
+    // Preferences › Agents should no longer expose an Agent terminal picker.
+    await page.locator('.og-pref__nav').getByRole('button', { name: 'Agents', exact: true }).click()
+    await page.getByTestId('preferences-agents').waitFor()
+    expect(await page.getByTestId('agent-terminal-select').count()).toBe(0)
+    expect(await page.getByLabel('Agent terminal', { exact: true }).count()).toBe(0)
+
     await page.locator('[data-tab-id^="repo:"]').first().click()
 
-    // Start an AI agent session and choose Custom terminal in the dialog.
+    // Regular Toolbar Terminal opens the configured custom external terminal.
+    await page.getByRole('toolbar', { name: 'Repository actions' }).getByRole('button', { name: 'Terminal', exact: true }).click()
+    const realRepo = await fs.realpath(fixture.dir)
+    await waitFor(
+      () => fs.readFile(log, 'utf8').catch(() => ''),
+      (text) => text.includes(`${realRepo}|--dir ${realRepo}`),
+      'custom terminal to open in repository',
+    )
+    expect(await page.getByTestId('terminal-panel').count()).toBe(0)
+
+    // Clear log before starting a CLI agent session.
+    await fs.writeFile(log, '')
+
+    // Start an AI agent session: no Terminal picker should be present, and the agent runs in the built-in terminal.
     await page.getByRole('radio', { name: 'Agents' }).click()
     await page.getByTestId('agents-view').waitFor()
     await page.getByTestId('start-agent-session').click()
     const dialog = page.getByRole('dialog')
+    expect(await dialog.getByLabel('Terminal', { exact: true }).count()).toBe(0)
     await dialog.getByLabel('Coding agent', { exact: true }).selectOption('custom')
     await dialog.getByLabel('Command', { exact: true }).fill(fakeAgent)
-    await dialog.getByLabel('Terminal', { exact: true }).selectOption('custom')
     const hint = await dialog.getByTestId('session-branch-hint').innerText()
     const match = /\(e\.g\. ([a-z]+-[a-z]+)\)/.exec(hint)
     expect(match, `expected Docker-style branch hint, got: ${hint}`).not.toBeNull()
@@ -206,17 +226,11 @@ describe('configurable external terminal emulators', () => {
     await waitFor(
       () => fs.access(path.join(worktree, 'agent-done.txt')).then(() => true, () => false),
       (done) => done,
-      'external terminal to run the agent inside the new worktree',
+      'built-in terminal to run the agent inside the new worktree',
     )
 
     expect(await fs.readFile(path.join(worktree, 'agent-ran.txt'), 'utf8')).toBe(`ran in ${worktree}\n`)
-    expect(await page.getByTestId('terminal-panel').count()).toBe(0)
-    const logText = await fs.readFile(log, 'utf8')
-    expect(logText).toContain(`${worktree}|--dir ${worktree} --run `)
-
-    // The dialog remembers the chosen terminal on next open.
-    await page.getByTestId('start-agent-session').click()
-    expect(await page.getByRole('dialog').getByLabel('Terminal', { exact: true }).inputValue()).toBe('custom')
-    await page.getByRole('dialog').getByRole('button', { name: 'Cancel' }).click()
+    await page.getByTestId('terminal-panel').waitFor()
+    expect(await fs.readFile(log, 'utf8')).toBe('')
   })
 })

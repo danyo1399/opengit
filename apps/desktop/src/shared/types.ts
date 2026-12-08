@@ -113,8 +113,6 @@ export interface AgentSettings {
   setupCommands: Record<string, string>
   /** The agent the Start button starts, by id; empty for the first one installed. */
   defaultAgent: string
-  /** Terminal used for AI agent sessions: empty follows the Terminal setting, `builtin`, `external`, `system`, `custom`, or a terminal id. */
-  terminal: string
   /** Whether agent chat is read-only, asks before commands and edits, or runs with full access. */
   chatAccess: AgentAccessMode
   /** Hide completed thinking blocks and tool calls in agent chat, showing only the currently active step. */
@@ -135,7 +133,7 @@ export interface CustomTerminalConfig {
   command: string
   /** Argument template when opening a folder; supports `{cwd}`. */
   args: string
-  /** Argument template when launching a command (e.g. an AI agent); supports `{cwd}` and `{command}`. */
+  /** Argument template when launching a command; supports `{cwd}` and `{command}`. */
   commandArgs: string
 }
 

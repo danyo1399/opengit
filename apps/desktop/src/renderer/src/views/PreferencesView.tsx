@@ -13,7 +13,7 @@ import {
 } from '@shared/settings'
 import { DEFAULT_IGNORED_ARTIFACT_PATTERNS, parseIgnoredArtifactPatternsText } from '@shared/worktreeStatus'
 import { AGENTS, type AgentDef } from '@shared/agents'
-import { BUILTIN_TERMINAL, CUSTOM_TERMINAL, EXTERNAL_TERMINAL, SYSTEM_TERMINAL, customTerminalLabel } from '@shared/terminals'
+import { CUSTOM_TERMINAL } from '@shared/terminals'
 import { DEFAULT_PROFILE, profileIdentity } from '@shared/profiles'
 import { DEFAULT_GITFLOW, type DiffToolInfo, type GitflowConfig, type HookInfo, type SigningConfig, type SigningKey, type SshKey } from '@opengit/core'
 import { api, errorMessage } from '@renderer/api/client'
@@ -494,7 +494,7 @@ function ToolsSection({ repoPath }: { repoPath?: string }) {
       : []),
     { value: CUSTOM_TERMINAL, label: 'Custom…' },
   ]
-  const showCustomTerminal = settings.terminal === CUSTOM_TERMINAL || settings.agents.terminal === CUSTOM_TERMINAL
+  const showCustomTerminal = settings.terminal === CUSTOM_TERMINAL
   // A tool chosen before stays listed, even where git does not know it.
   const toolOptions = [
     { value: '', label: 'The one git’s config names (diff.tool, merge.tool)' },
@@ -555,7 +555,7 @@ function ToolsSection({ repoPath }: { repoPath?: string }) {
               }}
             />
           </Row>
-          <Row label="Command arguments" hint="Used when running an AI agent or command. Supports {cwd} and {command}.">
+          <Row label="Command arguments" hint="Used when running a command. Supports {cwd} and {command}.">
             <TextField
               mono
               aria-label="Custom terminal command arguments"
@@ -1729,15 +1729,11 @@ function AgentConfigCard({
 /** The profiles, each a set of preferences, repositories and open tabs of its own. Switching restarts the app. */
 /** Agent sessions: how the graph shows their worktrees, which agent starts, and what runs before it. */
 function AgentsSection({ repoPath }: { repoPath?: string }) {
-  const settings = useApp((state) => state.settings)
-  const agents = settings.agents
+  const agents = useApp((state) => state.settings.agents)
   const update = useApp((state) => state.updateSettings)
-  const showPreferences = useApp((state) => state.showPreferences)
   const [installed, setInstalled] = useState<AgentInfo[]>([])
-  const [terminals, setTerminals] = useState<TerminalInfo[]>([])
   useEffect(() => {
     void api.app.listAgents().then(setInstalled, () => setInstalled([]))
-    void api.app.listTerminals().then(setTerminals, () => setTerminals([]))
   }, [])
   // Kept as typed and saved when the field is left, so that every key typed is not a write.
   const saved = repoPath ? (agents.setupCommands[repoPath] ?? '') : ''
@@ -1773,33 +1769,6 @@ function AgentsSection({ repoPath }: { repoPath?: string }) {
     }
     void update({ agents: { configs } })
   }
-  const customConfigured = Boolean(settings.customTerminal.command.trim())
-  const configuredExternalLabel =
-    settings.terminal === CUSTOM_TERMINAL
-      ? customTerminalLabel(settings.customTerminal)
-      : terminals.find((item) => item.id === settings.terminal)?.name ?? (settings.terminal || 'System default')
-  const followLabel = settings.terminalInApp ? 'Built-in terminal' : configuredExternalLabel
-  const agentTerminalOptions = [
-    { value: '', label: `Follow Terminal setting (${followLabel})` },
-    { value: BUILTIN_TERMINAL, label: 'Built-in terminal' },
-    ...(settings.terminalInApp || agents.terminal === EXTERNAL_TERMINAL
-      ? [{ value: EXTERNAL_TERMINAL, label: `External terminal (${configuredExternalLabel})` }]
-      : []),
-    { value: SYSTEM_TERMINAL, label: 'System default terminal' },
-    ...terminals
-      .filter((terminal) => terminal.id !== '')
-      .map((terminal) => ({
-        value: terminal.id,
-        label: terminal.available ? terminal.name : `${terminal.name} (not installed)`,
-        disabled: !terminal.available && terminal.id !== agents.terminal,
-      })),
-    ...(agents.terminal &&
-    !['', BUILTIN_TERMINAL, EXTERNAL_TERMINAL, SYSTEM_TERMINAL, CUSTOM_TERMINAL].includes(agents.terminal) &&
-    !terminals.some((terminal) => terminal.id === agents.terminal)
-      ? [{ value: agents.terminal, label: agents.terminal }]
-      : []),
-    { value: CUSTOM_TERMINAL, label: customConfigured ? customTerminalLabel(settings.customTerminal) : 'Custom…' },
-  ]
   return (
     <Page title="Agents">
       <Group>
@@ -1819,29 +1788,6 @@ function AgentsSection({ repoPath }: { repoPath?: string }) {
               ...installed.map((agent) => ({ value: agent.id, label: agent.available ? agent.name : `${agent.name} (not installed)`, disabled: !agent.available })),
             ]}
           />
-        </Row>
-        <Row
-          label="Agent terminal"
-          hint={
-            agents.terminal === CUSTOM_TERMINAL && !customConfigured
-              ? 'Custom terminal command is not configured yet.'
-              : 'Where AI agent sessions open. Choose an external terminal emulator to launch agents outside opengit.'
-          }
-        >
-          <div className="og-pref__inline">
-            <Select
-              aria-label="Agent terminal"
-              data-testid="agent-terminal-select"
-              value={agents.terminal}
-              onChange={(event) => void update({ agents: { terminal: event.target.value } })}
-              options={agentTerminalOptions}
-            />
-            {agents.terminal === CUSTOM_TERMINAL && !customConfigured && (
-              <Button size="sm" onClick={() => showPreferences('tools')}>
-                Configure…
-              </Button>
-            )}
-          </div>
         </Row>
         <Row
           label="Agent chat tool access"
