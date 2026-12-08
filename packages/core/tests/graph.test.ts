@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   BRANCH_PALETTE,
+  BRANCH_PALETTE_DARK,
   assignBranchColors,
   colorIndexFor,
   layoutGraph,
@@ -422,5 +423,17 @@ describe('branch colours', () => {
     expect(used.size).toBe(BRANCH_PALETTE.length)
     expect(Math.max(...Object.values(colors))).toBeLessThan(BRANCH_PALETTE.length)
     expect(colors).toEqual(assignBranchColors(names))
+  })
+
+  it('provides a darker sibling palette matching BRANCH_PALETTE in length and format', () => {
+    expect(BRANCH_PALETTE_DARK).toHaveLength(BRANCH_PALETTE.length)
+    const channelSum = (hex: string) =>
+      parseInt(hex.slice(1, 3), 16) + parseInt(hex.slice(3, 5), 16) + parseInt(hex.slice(5, 7), 16)
+    BRANCH_PALETTE_DARK.forEach((dark, index) => {
+      const primary = BRANCH_PALETTE[index]
+      expect(dark).toMatch(/^#[0-9a-f]{6}$/i)
+      expect(dark.toLowerCase()).not.toBe(primary.toLowerCase())
+      expect(channelSum(dark)).toBeLessThan(channelSum(primary))
+    })
   })
 })

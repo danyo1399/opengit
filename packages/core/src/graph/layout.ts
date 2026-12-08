@@ -14,6 +14,20 @@ export const BRANCH_PALETTE: readonly string[] = [
   '#7f95e8',
 ]
 
+/** Darker variant of `BRANCH_PALETTE`, for follower branches and lines behind a lane's tip. */
+export const BRANCH_PALETTE_DARK: readonly string[] = [
+  '#38723a',
+  '#947424',
+  '#714d94',
+  '#2f689e',
+  '#9c3530',
+  '#2a7a75',
+  '#944e76',
+  '#5e8030',
+  '#875a38',
+  '#5162a3',
+]
+
 /** The topology of one commit, in the order rows are displayed. */
 export interface GraphCommit {
   sha: Sha

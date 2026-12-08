@@ -1,6 +1,7 @@
 import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
+import { BRANCH_PALETTE, BRANCH_PALETTE_DARK } from '@opengit/core'
 import { themeBackgroundColor } from '../src/shared/settings'
 
 /** Every stylesheet of the interface, recursively. */
@@ -98,6 +99,25 @@ describe('the themes', () => {
     expect(lightBg).toMatch(/^#[0-9a-f]{6}$/i)
     expect(darkBg.toLowerCase()).toBe(darkTokens['--bg-graph'].toLowerCase())
     expect(lightBg.toLowerCase()).toBe(lightTokens['--bg-panel'].toLowerCase())
+  })
+
+  it('keeps --branch-N and --branch-N-dark tokens in step with core palettes', () => {
+    const primary: Record<number, string> = {}
+    const dark: Record<number, string> = {}
+    for (const match of baseCss.matchAll(/--branch-(\d+)\s*:\s*([^;]+);/g)) {
+      primary[Number(match[1])] = match[2].trim()
+    }
+    for (const match of baseCss.matchAll(/--branch-(\d+)-dark\s*:\s*([^;]+);/g)) {
+      dark[Number(match[1])] = match[2].trim()
+    }
+    expect(Object.keys(primary)).toHaveLength(BRANCH_PALETTE.length)
+    expect(Object.keys(dark)).toHaveLength(BRANCH_PALETTE_DARK.length)
+    for (let i = 0; i < BRANCH_PALETTE.length; i++) {
+      expect(primary[i]).toMatch(/^#[0-9a-f]{6}$/i)
+      expect(dark[i]).toMatch(/^#[0-9a-f]{6}$/i)
+      expect(primary[i].toLowerCase()).toBe(BRANCH_PALETTE[i].toLowerCase())
+      expect(dark[i].toLowerCase()).toBe(BRANCH_PALETTE_DARK[i].toLowerCase())
+    }
   })
 })
 
