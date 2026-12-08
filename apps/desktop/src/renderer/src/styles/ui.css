@@ -1213,6 +1213,7 @@
   font-size: var(--font-size-sm);
   line-height: 1.45;
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
   border-radius: var(--radius);
   box-shadow: var(--shadow);
   pointer-events: none;

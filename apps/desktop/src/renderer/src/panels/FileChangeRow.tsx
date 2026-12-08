@@ -3,6 +3,7 @@ import { ArrowRight, Copy, FileText, Minus, Pencil, Plus, TriangleAlert, type Lu
 import type { FileChange } from '@opengit/core'
 import { baseName, dirName } from '@renderer/util/format'
 import { cx } from '@renderer/util/cx'
+import { filePathTip } from '@renderer/util/fileTree'
 
 interface StatusSpec {
   icon: LucideIcon
@@ -72,6 +73,7 @@ export function FileChangeRow({
       data-file={file.path}
       data-side={side}
       data-status={code.trim() || 'none'}
+      data-tip={filePathTip(file.path, file.originalPath)}
       role="button"
       tabIndex={0}
       onClick={onClick}

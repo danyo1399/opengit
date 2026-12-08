@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from 'vitest'
 import { createFixture, cleanupFixtures, type Fixture } from './fixture'
-import { launchApp, type LaunchedApp } from './harness'
+import { launchApp, openChanges, type LaunchedApp } from './harness'
 
 let app: LaunchedApp | null = null
 
@@ -110,5 +110,79 @@ describe('commit details file views', () => {
     await list.getByTestId('view-all-files').check()
     await expect.poll(listedFiles).toEqual(['docs/guide.md', 'README.md', 'src/app.ts', 'src/utils/format.ts', 'src/utils/math.ts'])
     expect(await list.getByTestId('diff-file-count').innerText()).toBe('5 files (0 changed)')
+  })
+
+  test('shows the git full file path tooltip when hovering unstaged, staged, and commit files', async () => {
+    const shas: Record<string, string> = {}
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# Demo\n')
+      await f.write('src/utils/math.ts', 'export const add = (a: number, b: number) => a + b\n')
+      await f.write('src/legacy/old.ts', 'export const legacy = true\n')
+      shas.base = f.commit('Base', '2026-11-01T10:00:00Z')
+
+      await f.write('src/utils/math.ts', 'export const add = (a: number, b: number) => a + b + 0\n')
+      await f.write('src/app.ts', 'export const version = 1\n')
+      shas.update = f.commit('Update files', '2026-11-02T10:00:00Z')
+
+      // Staged modification and staged rename
+      await f.write('src/utils/math.ts', 'export const add = (a: number, b: number) => a + b + 1\n')
+      f.git(['add', 'src/utils/math.ts'])
+      await f.mkdir('src/modern')
+      f.git(['mv', 'src/legacy/old.ts', 'src/modern/renamed.ts'])
+
+      // Unstaged modification and untracked nested file
+      await f.write('src/app.ts', 'export const version = 2\n')
+      await f.write('docs/guide.md', 'Guide contents\n')
+    })
+
+    const { page } = await open(fixture)
+    const tooltip = page.locator('.og-tooltip')
+    const tooltipText = async () => ((await tooltip.count()) > 0 ? tooltip.innerText() : '')
+    const hoverRow = async (rowLocator: ReturnType<typeof page.locator>) => {
+      await rowLocator.locator('.og-file__text').hover()
+    }
+
+    await openChanges(page)
+    const commitPanel = page.getByTestId('commit-panel')
+    const unstaged = commitPanel.getByTestId('unstaged-files')
+    const staged = commitPanel.getByTestId('staged-files')
+    await unstaged.locator('[data-file="src/app.ts"]').waitFor()
+    await staged.locator('[data-file="src/modern/renamed.ts"]').waitFor()
+
+    // Unstaged files in Path view, including moving directly between adjacent rows.
+    await hoverRow(unstaged.locator('[data-file="src/app.ts"]'))
+    await expect.poll(tooltipText).toBe('src/app.ts')
+    await hoverRow(unstaged.locator('[data-file="docs/guide.md"]'))
+    await expect.poll(tooltipText).toBe('docs/guide.md')
+
+    // Switch to Tree view: rows only display the file name, so hovering still shows the full git path.
+    await commitPanel.getByRole('radio', { name: 'Tree' }).click()
+    await unstaged.locator('[data-file="src/app.ts"]').waitFor()
+    await hoverRow(unstaged.locator('[data-file="src/app.ts"]'))
+    await expect.poll(tooltipText).toBe('src/app.ts')
+
+    // Staged files, including a renamed file showing old -> new.
+    await hoverRow(staged.locator('[data-file="src/utils/math.ts"]'))
+    await expect.poll(tooltipText).toBe('src/utils/math.ts')
+    await hoverRow(staged.locator('[data-file="src/modern/renamed.ts"]'))
+    await expect.poll(tooltipText).toBe('src/legacy/old.ts → src/modern/renamed.ts')
+
+    // Commit files in Tree view, Path view, and "View all files" unchanged files.
+    await graphRow(page, shas.update).click()
+    const list = page.getByTestId('diff-file-list')
+    await list.locator('[data-file="src/utils/math.ts"]').waitFor()
+    await hoverRow(list.locator('[data-file="src/utils/math.ts"]'))
+    await expect.poll(tooltipText).toBe('src/utils/math.ts')
+
+    await list.getByRole('radio', { name: 'Path' }).click()
+    await hoverRow(list.locator('[data-file="src/app.ts"]'))
+    await expect.poll(tooltipText).toBe('src/app.ts')
+    await hoverRow(list.locator('[data-file="src/utils/math.ts"]'))
+    await expect.poll(tooltipText).toBe('src/utils/math.ts')
+
+    await list.getByTestId('view-all-files').check()
+    await list.locator('[data-file="src/legacy/old.ts"]').waitFor()
+    await hoverRow(list.locator('[data-file="src/legacy/old.ts"]'))
+    await expect.poll(tooltipText).toBe('src/legacy/old.ts')
   })
 })

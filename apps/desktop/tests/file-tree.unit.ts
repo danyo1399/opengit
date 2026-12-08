@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { buildFileTree, comparePaths, itemsUnder, joinCommitMessage, mergeDiffFiles, splitCommitMessage, type FileTreeNode } from '@renderer/util/fileTree'
+import { buildFileTree, comparePaths, filePathTip, itemsUnder, joinCommitMessage, mergeDiffFiles, splitCommitMessage, type FileTreeNode } from '@renderer/util/fileTree'
 
 /** The tree as indented lines: folders end in a slash. */
 function outline(nodes: FileTreeNode<string>[], depth = 0): string[] {
@@ -46,6 +46,18 @@ describe('buildFileTree', () => {
 
   it('compares paths ignoring case, numbers by value', () => {
     expect(['b.txt', 'A.txt', 'file10', 'file2'].sort((a, b) => comparePaths(a, b))).toEqual(['A.txt', 'b.txt', 'file2', 'file10'])
+  })
+})
+
+describe('filePathTip', () => {
+  it('returns the full git path for plain and nested files', () => {
+    expect(filePathTip('README.md')).toBe('README.md')
+    expect(filePathTip('src/utils/format.ts')).toBe('src/utils/format.ts')
+  })
+
+  it('includes the previous path for renames and copies when it differs', () => {
+    expect(filePathTip('src/new.ts', 'src/old.ts')).toBe('src/old.ts → src/new.ts')
+    expect(filePathTip('src/a.ts', 'src/a.ts')).toBe('src/a.ts')
   })
 })
 

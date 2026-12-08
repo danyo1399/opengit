@@ -92,6 +92,11 @@ export function comparePaths(a: string, b: string, descending = false): number {
   return descending ? -order : order
 }
 
+/** Tooltip text for a file row: its full git path, or `old → new` for renames and copies. */
+export function filePathTip(path: string, oldPath?: string): string {
+  return oldPath && oldPath !== path ? `${oldPath} → ${path}` : path
+}
+
 /** The summary of a commit message (its first line) and the description after it. */
 export function splitCommitMessage(message: string): { summary: string; description: string } {
   const newline = message.indexOf('\n')

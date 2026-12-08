@@ -24,7 +24,7 @@ import { IconButton } from '@renderer/ui/Button'
 import { EmptyState, SegmentedControl } from '@renderer/ui/Misc'
 import { baseName, dirName } from '@renderer/util/format'
 import { cx } from '@renderer/util/cx'
-import { buildFileTree, comparePaths, itemsUnder, mergeDiffFiles, type DiffListEntry, type FileTreeNode } from '@renderer/util/fileTree'
+import { buildFileTree, comparePaths, filePathTip, itemsUnder, mergeDiffFiles, type DiffListEntry, type FileTreeNode } from '@renderer/util/fileTree'
 
 const SPECS: Record<FileDiffType['status'], { icon: LucideIcon; tone: string; label: string }> = {
   added: { icon: FilePlus, tone: 'added', label: 'Added' },
@@ -112,6 +112,7 @@ export function DiffFileList({
         data-file={entry.path}
         data-changed={entry.diff ? 'true' : 'false'}
         data-status={entry.diff ? entry.diff.status : 'unchanged'}
+        data-tip={filePathTip(entry.path, entry.diff?.oldPath)}
         onClick={() => (entry.diff ? onSelect(entry.path) : (onSelectUnchanged ?? onSelect)(entry.path))}
         onContextMenu={onFileContextMenu ? (event) => onFileContextMenu(entry, event) : undefined}
       >

@@ -29,15 +29,16 @@ export function TooltipHost() {
       const target = (event.target as Element | null)?.closest?.('[data-tip]') ?? null
       if (target === current) return
       cancel()
+      show(null)
       current = target
-      if (!target) {
-        show(null)
-        return
-      }
+      if (!target) return
       const delay = Number(target.getAttribute('data-tip-delay') ?? 350)
       timer = window.setTimeout(() => {
+        if (!target.isConnected) return
+        const text = target.getAttribute('data-tip') ?? ''
+        if (!text) return
         const rect = target.getBoundingClientRect()
-        show({ text: target.getAttribute('data-tip') ?? '', x: rect.left + rect.width / 2, top: rect.top, bottom: rect.bottom })
+        show({ text, x: rect.left + rect.width / 2, top: rect.top, bottom: rect.bottom })
       }, Number.isFinite(delay) ? delay : 350)
     }
 
