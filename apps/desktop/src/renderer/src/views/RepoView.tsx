@@ -163,7 +163,8 @@ function Center({ view }: { view: CenterView }) {
     case 'search':
       return <SearchView query={view} />
     case 'issue':
-      return <IssueView number={view.number} issueKey={view.key} tracker={view.tracker} />
+      // Keyed by source and reference: another issue starts with nothing of this one.
+      return <IssueView key={`${view.tracker ?? 'forge'}:${view.key ?? view.number}`} number={view.number} issueKey={view.key} tracker={view.tracker} />
     case 'pullRequest':
       // Keyed by number: another pull request starts with nothing of this one.
       return <PullRequestView key={view.number} number={view.number} />

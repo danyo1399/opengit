@@ -43,6 +43,8 @@ import {
   toRepository,
   tokenOwner,
   repositoryAccessError,
+  hasGitHubAttachmentUrl,
+  resolveGitHubAttachmentUrls,
 } from '../src/main/githubClient'
 import { checkStoredTokens, createGitHubApi, findGitHubAccessHint, findPullRequestTemplate, findRefusedAccessHint, findRefusedSignInHint, ghRestArgs, parseRepositoryLines, pullRequestCreateArgs, readWorkflowRuns, repositoryListArgs, stopTokenRefreshTimer, toWorkflowRunDetails } from '../src/main/github'
 import { mkdirSync } from 'node:fs'
@@ -744,6 +746,93 @@ describe('the GitHub API, asked with a token', () => {
     expect(pr.assignees).toEqual([{ login: 'ada', avatarUrl: 'https://avatars/ada' }])
     expect(pr.reviewRequests).toEqual([{ __typename: 'User', login: 'linus', avatarUrl: 'https://avatars/linus' }])
     expect(pr.latestReviews).toEqual([{ author: { login: 'grace', avatarUrl: 'https://avatars/grace' }, state: 'APPROVED' }])
+  })
+
+  it('resolves private GitHub attachment URLs from bodyHTML in issue/PR bodies, comments, and reviews', () => {
+    const uuid1 = '2f6aa922-cae2-48d3-9192-5ba4281b68ab'
+    const uuid2 = '7f08a61d-a0db-4488-b5ff-7d1452d7484d'
+    const uuid3 = '4f807507-a73d-468e-aa0e-c35f3f7068cc'
+    const asset1 = `https://github.com/user-attachments/assets/${uuid1}`
+    const asset2 = `https://github.com/octocat/demo/assets/45319227/${uuid2}`
+    const asset3 = `https://github.com/user-attachments/assets/${uuid3}`
+    const signed1 = `https://private-user-images.githubusercontent.com/45319227/733063624-${uuid1}.png?jwt=tok1&sig=1`
+    const signed2 = `https://private-user-images.githubusercontent.com/45319227/733063909-${uuid2}.png?jwt=tok2`
+    const signed3 = `https://private-user-images.githubusercontent.com/45319227/733064218-${uuid3}.png?jwt=tok3`
+
+    expect(hasGitHubAttachmentUrl(asset1)).toBe(true)
+    expect(hasGitHubAttachmentUrl(asset2)).toBe(true)
+    expect(hasGitHubAttachmentUrl('https://example.com/image.png')).toBe(false)
+
+    const body = `<img width="1393" height="505" alt="Shot 1" src="${asset1}" />\n\n![Shot 2](${asset2})`
+    const bodyHTML = `<p><img src="${signed1.replace(/&/g, '&amp;')}" alt="Shot 1" /></p><p><img data-canonical-src="${asset2}" src="${signed2}" alt="Shot 2" /></p>`
+    const resolved = resolveGitHubAttachmentUrls(body, bodyHTML)
+    expect(resolved).toContain(`src="${signed1}"`)
+    expect(resolved).toContain(`![Shot 2](${signed2})`)
+    expect(resolveGitHubAttachmentUrls(body, null)).toBe(body)
+    expect(resolveGitHubAttachmentUrls('No attachments', bodyHTML)).toBe('No attachments')
+
+    const issue = toGhIssue({
+      number: 21,
+      title: 'Screenshots',
+      state: 'OPEN',
+      stateReason: null,
+      body: `<img src="${asset1}" alt="Issue shot" />`,
+      bodyHTML: `<p><img src="${signed1}" /></p>`,
+      labels: { nodes: [] },
+      assignees: { nodes: [] },
+      comments: {
+        nodes: [
+          {
+            author: { login: 'ada' },
+            body: `![Comment shot](${asset3})`,
+            bodyHTML: `<p><img src="${signed3}" /></p>`,
+            createdAt: '2026-12-08T00:00:00Z',
+            url: 'https://github.com/octocat/demo/issues/21#issuecomment-1',
+          },
+        ],
+      },
+    })
+    expect(issue.body).toBe(`<img src="${signed1}" alt="Issue shot" />`)
+    expect(issue.comments?.[0].body).toBe(`![Comment shot](${signed3})`)
+    expect(issue).not.toHaveProperty('bodyHTML')
+    expect(issue.comments?.[0]).not.toHaveProperty('bodyHTML')
+
+    const pr = toGhPullRequest({
+      number: 9,
+      body: `<img src="${asset1}" />`,
+      bodyHTML: `<p><img src="${signed1}" /></p>`,
+    })
+    expect(pr.body).toBe(`<img src="${signed1}" />`)
+    expect(pr).not.toHaveProperty('bodyHTML')
+
+    const parts = pullRequestParts({
+      comments: {
+        nodes: [
+          {
+            author: { login: 'ada', avatarUrl: '' },
+            body: `<img src="${asset2}" />`,
+            bodyHTML: `<p><img src="${signed2}" /></p>`,
+            createdAt: '2026-12-08T00:00:00Z',
+            url: 'u',
+            isMinimized: false,
+          },
+        ],
+      },
+      reviews: {
+        nodes: [
+          {
+            author: { login: 'linus', avatarUrl: '' },
+            state: 'COMMENTED',
+            body: `![Review shot](${asset3})`,
+            bodyHTML: `<p><img src="${signed3}" /></p>`,
+            submittedAt: '2026-12-08T00:00:00Z',
+            url: 'r',
+          },
+        ],
+      },
+    })
+    expect(parts.comments[0].body).toBe(`<img src="${signed2}" />`)
+    expect(parts.reviews[0].body).toBe(`![Review shot](${signed3})`)
   })
 
   it('signs in through the device flow: waits while the code is pending, slows down when told to, and keeps the token', async () => {

@@ -175,4 +175,38 @@ describe('Markdown preview', () => {
     await page.getByRole('button', { name: 'View file' }).click()
     await page.getByTestId('markdown-view').getByRole('heading', { level: 2, name: 'Added from the app' }).waitFor()
   })
+
+  test('renders safe HTML img tags while keeping other HTML and fenced img tags as text', async () => {
+    const fixture = await project()
+    await fixture.write(
+      'docs/screenshots.md',
+      [
+        '# Screenshots',
+        '',
+        '<img width="100" height="50" alt="Local HTML diagram" src="../img/diagram.png" />',
+        '',
+        'Inline <img alt="Inline diagram" src="/img/diagram.png" /> and raw <b>html</b> stays as text.',
+        '',
+        '```html',
+        '<img src="../img/diagram.png" alt="In code block" />',
+        '```',
+        '',
+      ].join('\n'),
+    )
+    fixture.commit('Add HTML image examples', '2026-11-01T12:00:00Z')
+    const { page } = await open(fixture)
+    await showFile(page, 'docs/screenshots.md')
+    const view = page.getByTestId('markdown-view')
+    await view.waitFor()
+
+    const htmlImage = view.getByRole('img', { name: 'Local HTML diagram' })
+    await expect.poll(() => htmlImage.evaluate((element: HTMLImageElement) => [element.naturalWidth, element.getAttribute('width'), element.src.slice(0, 22)])).toEqual([1, '100', 'data:image/png;base64,'])
+
+    const inlineImage = view.getByRole('img', { name: 'Inline diagram' })
+    await expect.poll(() => inlineImage.evaluate((element: HTMLImageElement) => element.naturalWidth)).toBe(1)
+
+    expect(await view.locator('b').count()).toBe(0)
+    expect(await view.innerText()).toContain('raw <b>html</b> stays as text.')
+    expect(await view.locator('pre .og-markdown__code').innerText()).toContain('<img src="../img/diagram.png" alt="In code block" />')
+  })
 })

@@ -2,7 +2,7 @@
  * An issue read in the app: what it says, what was said about it, and a branch made for it. One of the
  * repository's service, by its number; or of Jira or Trello, by what each calls it.
  */
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Bot, ExternalLink, GitBranch, Link2, RefreshCw } from 'lucide-react'
 import type { IssueDetails } from '@shared/types'
 import { api, errorMessage } from '@renderer/api/client'
@@ -12,11 +12,14 @@ import { copyText } from '@renderer/state/actions/repository'
 import { createBranchForIssue } from '@renderer/state/actions/github'
 import { useRepo, useRepoStore } from '@renderer/state/repoStore'
 import { useIssueSource, type IssueSource } from '@renderer/state/forge'
+import { issueObserved, issuesChanged, issueScopeKey } from '@renderer/state/issueSync'
 import { toast } from '@renderer/state/uiStore'
 import { Button, IconButton } from '@renderer/ui/Button'
 import { EmptyState } from '@renderer/ui/Misc'
 import { relativeTime } from '@renderer/util/format'
 import { cx } from '@renderer/util/cx'
+import { ISSUE_REFRESH_FOCUS_STALE_MS, issueRefreshInterval, issueSummaryChanged, stableSnapshot } from '@renderer/util/issues'
+import { shouldRefreshOnFocus } from '@renderer/util/pullRequests'
 import { ViewFrame } from './RepoView'
 import '../styles/issues.css'
 
@@ -31,6 +34,7 @@ export function IssueView({ number, issueKey: key, tracker }: { number: number; 
   const repoPath = useRepo((state) => state.path)
   // Where the issue is asked of: the tracker it was opened from, the repository's service otherwise.
   const source = useIssueSource(repoPath, key, tracker)
+  const scope = issueScopeKey(repoPath, tracker)
   const ref = key ?? String(number)
   const [issue, setIssue] = useState<IssueDetails | null>(null)
   const [error, setError] = useState('')
@@ -38,44 +42,147 @@ export function IssueView({ number, issueKey: key, tracker }: { number: number; 
   const [busy, setBusy] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
 
-  const load = useCallback(async (): Promise<void> => {
-    if (!source) return
-    try {
-      setIssue(await source.viewIssue(ref))
-      setError('')
-    } catch (cause) {
-      setError(errorMessage(cause))
-    }
-  }, [ref, source])
+  const mountedRef = useRef(true)
+  const requestIdRef = useRef(0)
+  const activeLoadsRef = useRef<Set<number>>(new Set())
+  const busyRef = useRef(false)
+  const issueRef = useRef<IssueDetails | null>(null)
+  const snapshotRef = useRef('')
+  const lastLoadedAtRef = useRef(0)
+  const failuresRef = useRef(0)
+  const timerRef = useRef<number | undefined>(undefined)
+  const loadRef = useRef<(mode: 'initial' | 'manual' | 'background') => Promise<void>>(async () => undefined)
 
-  const refresh = useCallback(async (): Promise<void> => {
-    if (!source) return
-    setRefreshing(true)
-    try {
-      await load()
-    } finally {
-      setRefreshing(false)
+  const clearTimer = useCallback(() => {
+    if (timerRef.current !== undefined) {
+      window.clearTimeout(timerRef.current)
+      timerRef.current = undefined
     }
-  }, [load, source])
+  }, [])
+
+  const scheduleNext = useCallback(
+    (current: IssueDetails | null) => {
+      clearTimer()
+      if (!mountedRef.current) return
+      const delay = issueRefreshInterval(current, failuresRef.current)
+      if (delay === null) return
+      timerRef.current = window.setTimeout(() => {
+        timerRef.current = undefined
+        void loadRef.current('background')
+      }, delay)
+    },
+    [clearTimer],
+  )
+
+  const load = useCallback(
+    async (mode: 'initial' | 'manual' | 'background'): Promise<void> => {
+      if (!source) return
+      if (mode === 'background' && (activeLoadsRef.current.has(requestIdRef.current) || busyRef.current)) {
+        scheduleNext(issueRef.current)
+        return
+      }
+      clearTimer()
+      const id = ++requestIdRef.current
+      activeLoadsRef.current.add(id)
+      if (mode === 'manual') setRefreshing(true)
+      try {
+        const read = await source.viewIssue(ref)
+        if (!mountedRef.current || id !== requestIdRef.current) return
+        failuresRef.current = 0
+        lastLoadedAtRef.current = Date.now()
+        const nextSnapshot = stableSnapshot(read)
+        if (nextSnapshot !== snapshotRef.current || mode === 'manual') {
+          const previous = issueRef.current
+          snapshotRef.current = nextSnapshot
+          issueRef.current = read
+          setIssue(read)
+          issueObserved(scope, read)
+          if (previous && issueSummaryChanged(previous, read)) issuesChanged(scope)
+        }
+        setError('')
+        scheduleNext(issueRef.current)
+      } catch (cause) {
+        if (!mountedRef.current || id !== requestIdRef.current) return
+        if (mode === 'initial' || (mode === 'manual' && !issueRef.current)) {
+          setError(errorMessage(cause))
+        } else if (mode === 'manual') {
+          toast('error', `Could not refresh ${source.one}`, errorMessage(cause))
+          scheduleNext(issueRef.current)
+        } else {
+          failuresRef.current += 1
+          scheduleNext(issueRef.current)
+        }
+      } finally {
+        activeLoadsRef.current.delete(id)
+        if (mode === 'manual' && mountedRef.current) setRefreshing(false)
+      }
+    },
+    [ref, source, scope, clearTimer, scheduleNext],
+  )
+  loadRef.current = load
 
   useEffect(() => {
-    void load()
+    mountedRef.current = true
+    requestIdRef.current += 1
+    clearTimer()
+    failuresRef.current = 0
+    lastLoadedAtRef.current = 0
+    snapshotRef.current = ''
+    issueRef.current = null
+    setIssue(null)
+    setError('')
+    setRefreshing(false)
+    if (source) void load('initial')
+    return () => {
+      mountedRef.current = false
+      requestIdRef.current += 1
+      clearTimer()
+    }
+  }, [load, clearTimer, source])
+
+  useEffect(() => {
+    const onFocus = () => {
+      if (issueRef.current && shouldRefreshOnFocus(lastLoadedAtRef.current, Date.now(), ISSUE_REFRESH_FOCUS_STALE_MS)) {
+        void load('background')
+      }
+    }
+    window.addEventListener('focus', onFocus)
+    return () => window.removeEventListener('focus', onFocus)
   }, [load])
 
-  /** Do something to the issue, then read it again, as it stands afterwards. */
-  const act = async (doing: string, done: string, run: (service: IssueSource) => Promise<unknown>): Promise<void> => {
-    if (!source) return
+  /** Do something to the issue; what the service answers is the issue as it stands afterwards. */
+  const act = async (doing: string, done: string, run: (service: IssueSource) => Promise<IssueDetails>): Promise<boolean> => {
+    if (!source) return false
+    busyRef.current = true
     setBusy(true)
+    clearTimer()
     try {
-      await run(source)
-      await load()
-      toast('success', done)
+      const next = await run(source)
+      if (mountedRef.current) {
+        requestIdRef.current += 1
+        failuresRef.current = 0
+        lastLoadedAtRef.current = Date.now()
+        snapshotRef.current = stableSnapshot(next)
+        issueRef.current = next
+        setIssue(next)
+        issueObserved(scope, next)
+        issuesChanged(scope)
+        toast('success', done)
+      }
+      return true
     } catch (cause) {
       toast('error', `Could not ${doing}`, errorMessage(cause))
+      return false
     } finally {
-      setBusy(false)
+      busyRef.current = false
+      if (mountedRef.current) {
+        setBusy(false)
+        scheduleNext(issueRef.current)
+      }
     }
   }
+
+  const openFile = useCallback((file: string) => store.getState().openView({ kind: 'file', path: file }), [store])
 
   const state = issue ? stateOf(issue) : null
   return (
@@ -99,7 +206,7 @@ export function IssueView({ number, issueKey: key, tracker }: { number: number; 
               label={`Refresh ${source?.one ?? 'issue'}`}
               busy={refreshing}
               disabled={busy}
-              onClick={() => void refresh()}
+              onClick={() => void load('manual')}
               data-testid="issue-refresh"
             />
             <Button
@@ -122,7 +229,7 @@ export function IssueView({ number, issueKey: key, tracker }: { number: number; 
     >
       {!issue && !error && <EmptyState title="Loading…" />}
       {error && !issue && (
-        <EmptyState title={`Issue ${key ?? `#${number}`} could not be read`} actions={<Button onClick={() => void load()}>Try again</Button>}>
+        <EmptyState title={`Issue ${key ?? `#${number}`} could not be read`} actions={<Button onClick={() => void load('initial')}>Try again</Button>}>
           {error}
         </EmptyState>
       )}
@@ -150,7 +257,7 @@ export function IssueView({ number, issueKey: key, tracker }: { number: number; 
                 // Links to files of the repository open them where this is; the rest goes to the browser.
                 path=""
                 repoPath={repoPath}
-                onOpenFile={(file) => store.getState().openView({ kind: 'file', path: file })}
+                onOpenFile={openFile}
               />
             </div>
           ) : (
@@ -175,7 +282,7 @@ export function IssueView({ number, issueKey: key, tracker }: { number: number; 
                     <span className="og-issue__author">{entry.author}</span>
                     <span className="og-issue__when">{relativeTime(entry.createdAt)}</span>
                   </div>
-                  <MarkdownView source={entry.body} path="" repoPath={repoPath} onOpenFile={(file) => store.getState().openView({ kind: 'file', path: file })} />
+                  <MarkdownView source={entry.body} path="" repoPath={repoPath} onOpenFile={openFile} />
                 </div>
               ))}
             </section>
@@ -239,10 +346,7 @@ export function IssueView({ number, issueKey: key, tracker }: { number: number; 
                 disabled={busy || !comment.trim()}
                 data-testid="issue-comment-send"
                 onClick={() =>
-                  void act('add the comment', 'Comment added', async (service) => {
-                    await service.commentOnIssue(ref, comment.trim())
-                    setComment('')
-                  })
+                  void act('add the comment', 'Comment added', (service) => service.commentOnIssue(ref, comment.trim())).then((ok) => ok && setComment(''))
                 }
               >
                 Comment

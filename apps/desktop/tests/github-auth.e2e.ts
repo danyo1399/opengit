@@ -89,6 +89,35 @@ async function standInGitHub() {
   const repositories: Record<string, unknown>[] = []
   /** What is made with `POST /user/repos`: its address to clone, by name. */
   const created = new Map<string, string>()
+  /** What has been done to issues, by number, as GitHub would keep it. */
+  const issueMap = new Map<
+    number,
+    { title: string; body: string; bodyHTML: string; state: string; comments: Record<string, unknown>[] }
+  >()
+  const issueOf = (number: number) => {
+    if (!issueMap.has(number)) {
+      issueMap.set(number, {
+        title: ISSUE.title,
+        body: 'Initial issue body.',
+        bodyHTML: '<p>Initial issue body.</p>',
+        state: 'OPEN',
+        comments: [],
+      })
+    }
+    return issueMap.get(number)!
+  }
+  const issueDetails = (number: number) => {
+    const current = issueOf(number)
+    return {
+      ...ISSUE,
+      number,
+      title: current.title,
+      state: current.state,
+      body: current.body,
+      bodyHTML: current.bodyHTML,
+      comments: { nodes: current.comments },
+    }
+  }
   /** What has been done to the pull requests, by number, as GitHub would keep it. */
   const said = new Map<number, { title?: string; comments: Record<string, unknown>[]; reviews: Record<string, unknown>[]; state: string; checks: Record<string, unknown>[] }>()
   const of = (number: number) => {
@@ -160,6 +189,14 @@ async function standInGitHub() {
       }
       if (url !== '/graphql') return json(404, { message: 'Not Found' })
       const query = parsed.query ?? ''
+      if (query.includes('issue(number')) {
+        if (failNextDetails) {
+          failNextDetails = false
+          return json(500, { message: 'Temporary failure' })
+        }
+        const number = Number(parsed.variables?.number)
+        return json(200, { data: { repository: { issue: issueDetails(number) } } })
+      }
       if (query.includes('pullRequest(number')) {
         if (failNextDetails) {
           failNextDetails = false
@@ -174,12 +211,12 @@ async function standInGitHub() {
         const q = String(parsed.variables?.q ?? '')
         return json(200, { data: { search: { nodes: q.includes('review-requested:@me') ? [{ number: 2 }] : [] } } })
       }
-      if (query.includes('issues(')) return json(200, { data: { repository: { issues: { nodes: [ISSUE] } } } })
+      if (query.includes('issues(')) return json(200, { data: { repository: { issues: { nodes: [{ ...ISSUE, title: issueOf(7).title, state: issueOf(7).state }] } } } })
       return json(200, { data: { repository: null } })
     })
   })
   const url = await listen(server)
-  return { url, asked, repositories, created, revoked, approve: () => void (approved = true), pullRequest: of, failNextDetails: () => void (failNextDetails = true) }
+  return { url, asked, repositories, created, revoked, approve: () => void (approved = true), pullRequest: of, issue: issueOf, failNextDetails: () => void (failNextDetails = true) }
 }
 
 /**
@@ -735,5 +772,129 @@ describe('signing in to GitHub in Preferences, instead of with the gh CLI', () =
     await page.clock.fastForward(6_000)
     await page.evaluate(() => window.dispatchEvent(new Event('focus')))
     await expect.poll(() => view.innerText()).toContain('Updated while away')
+  })
+
+  test('renders GitHub issue screenshots via bodyHTML and refreshes issues manually, automatically, and on focus while syncing the sidebar', async () => {
+    const github = await standInGitHub()
+    const uuidBody = '2f6aa922-cae2-48d3-9192-5ba4281b68ab'
+    const uuidComment = '7f08a61d-a0db-4488-b5ff-7d1452d7484d'
+    const assetBody = `https://github.com/user-attachments/assets/${uuidBody}`
+    const assetComment = `https://github.com/user-attachments/assets/${uuidComment}`
+    const signedBody = `https://private-user-images.githubusercontent.com/45319227/733063624-${uuidBody}.png?jwt=tok-body`
+    const signedComment = `https://private-user-images.githubusercontent.com/45319227/733063909-${uuidComment}.png?jwt=tok-comment`
+
+    github.issue(7).body = `Reference:\n\n<img width="1393" height="505" alt="Issue Screenshot" src="${assetBody}" />`
+    github.issue(7).bodyHTML = `<p>Reference:</p><p><img src="${signedBody}" alt="Issue Screenshot" /></p>`
+    github.issue(7).comments.push({
+      author: { login: 'grace' },
+      body: `<img width="488" height="154" alt="Comment Screenshot" src="${assetComment}" />`,
+      bodyHTML: `<p><img src="${signedComment}" alt="Comment Screenshot" /></p>`,
+      createdAt: ago(10),
+      url: 'https://github.com/octocat/demo/issues/7#issuecomment-1',
+      isMinimized: false,
+    })
+
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+      f.git(['remote', 'add', 'origin', 'https://github.com/octocat/demo.git'])
+    })
+    app = await launchApp({ openPath: fixture.dir, path: await signedOutGh(fixture), env: { OPENGIT_GITHUB_API_URL: github.url } })
+    const { page } = app
+    const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64')
+    await page.route('https://private-user-images.githubusercontent.com/**', (route) =>
+      route.fulfill({ status: 200, contentType: 'image/png', body: png }),
+    )
+    await page.getByTestId('repo-view').waitFor()
+    expect(await invoke(page, 'github.signInWithToken', [{ host: 'github.com', token: PASTED_TOKEN }])).toMatchObject({ ok: true })
+    await page.locator('[data-section="issues"]').getByRole('button', { name: 'Refresh issues' }).click()
+    await page.getByTestId('issue-7').waitFor()
+
+    await page.clock.install()
+    await page.getByTestId('issue-7').click()
+    const view = page.getByTestId('issue-view')
+    await view.waitFor()
+
+    // Screenshots in both the issue body and comment render as <img> elements with signed URLs, not raw HTML text.
+    const bodyImg = view.locator('img.og-markdown__image[alt="Issue Screenshot"]')
+    await bodyImg.waitFor({ state: 'attached' })
+    expect(await bodyImg.getAttribute('src')).toBe(signedBody)
+    expect(await bodyImg.getAttribute('width')).toBe('1393')
+    await expect.poll(() => bodyImg.evaluate((element: HTMLImageElement) => element.naturalWidth)).toBe(1)
+
+    const commentImg = view.locator('img.og-markdown__image[alt="Comment Screenshot"]')
+    await commentImg.waitFor({ state: 'attached' })
+    expect(await commentImg.getAttribute('src')).toBe(signedComment)
+    expect(await commentImg.getAttribute('width')).toBe('488')
+    await expect.poll(() => commentImg.evaluate((element: HTMLImageElement) => element.naturalWidth)).toBe(1)
+    expect(await view.innerText()).not.toContain('<img')
+
+    // Manual refresh picks up a renamed title and new comment while preserving an unsent comment draft, and updates the sidebar.
+    const composer = view.getByRole('textbox', { name: 'Write a comment' })
+    await composer.fill('Draft still being written')
+    github.issue(7).title = 'Title edited on GitHub'
+    github.issue(7).comments.push({
+      author: { login: 'ada' },
+      body: 'Manual refresh comment',
+      bodyHTML: '<p>Manual refresh comment</p>',
+      createdAt: ago(1),
+      url: 'https://github.com/octocat/demo/issues/7#issuecomment-2',
+      isMinimized: false,
+    })
+    const refreshButton = page.getByTestId('issue-refresh')
+    expect(await refreshButton.getAttribute('aria-label')).toBe('Refresh issue')
+    await refreshButton.click()
+    await expect.poll(() => page.getByTestId('issue-title').innerText()).toContain('#7 Title edited on GitHub')
+    await expect.poll(() => page.getByTestId('issue-7').innerText()).toContain('Title edited on GitHub')
+    await expect.poll(() => view.innerText()).toContain('Manual refresh comment')
+    expect(await composer.inputValue()).toBe('Draft still being written')
+
+    // Manual refresh failure shows an error toast without clearing the open issue view.
+    github.failNextDetails()
+    await refreshButton.click()
+    await page.locator('.og-toast--error', { hasText: 'Could not refresh issue' }).waitFor()
+    expect(await view.innerText()).toContain('Manual refresh comment')
+
+    // Background auto-refresh picks up updates after the open-issue poll interval (30s).
+    github.issue(7).title = 'Title synced in background'
+    github.issue(7).comments.push({
+      author: { login: 'linus' },
+      body: 'Arrived in background',
+      bodyHTML: '<p>Arrived in background</p>',
+      createdAt: ago(0),
+      url: 'https://github.com/octocat/demo/issues/7#issuecomment-3',
+      isMinimized: false,
+    })
+    await page.clock.fastForward(31_000)
+    await expect.poll(() => page.getByTestId('issue-title').innerText()).toContain('#7 Title synced in background')
+    await expect.poll(() => page.getByTestId('issue-7').innerText()).toContain('Title synced in background')
+    await expect.poll(() => view.innerText()).toContain('Arrived in background')
+
+    // Background refresh failure stays silent and recovers on the backed-off 60s retry.
+    const toastsBefore = await page.locator('.og-toast--error').count()
+    const issueQueriesBefore = github.asked.filter((item) => item.query.includes('issue(number')).length
+    github.failNextDetails()
+    await page.clock.fastForward(31_000)
+    await expect.poll(() => github.asked.filter((item) => item.query.includes('issue(number')).length).toBe(issueQueriesBefore + 1)
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    expect(await page.locator('.og-toast--error').count()).toBe(toastsBefore)
+
+    github.issue(7).comments.push({
+      author: { login: 'grace' },
+      body: 'Recovered after blip',
+      bodyHTML: '<p>Recovered after blip</p>',
+      createdAt: ago(0),
+      url: 'https://github.com/octocat/demo/issues/7#issuecomment-4',
+      isMinimized: false,
+    })
+    await page.clock.fastForward(61_000)
+    await expect.poll(() => view.innerText()).toContain('Recovered after blip')
+
+    // Window focus refreshes immediately once the loaded snapshot is stale.
+    github.issue(7).title = 'Title updated while away'
+    await page.clock.fastForward(6_000)
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+    await expect.poll(() => page.getByTestId('issue-title').innerText()).toContain('#7 Title updated while away')
+    await expect.poll(() => page.getByTestId('issue-7').innerText()).toContain('Title updated while away')
   })
 })

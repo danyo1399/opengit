@@ -133,12 +133,20 @@ issue() {
   fi
   title='Nothing works'
   [ -f "$D/title-$1.txt" ] && title="$(cat "$D/title-$1.txt")"
+  body='It does not work at all.\n\n- [ ] reproduce\n- [ ] then **fix** it.'
+  [ -f "$D/body-$1.txt" ] && body="$(cat "$D/body-$1.txt")"
   cat <<EOF
-{"number":$1,"title":"$title","state":"$state","stateReason":"$reason","author":{"login":"linus"},"url":"https://github.com/octocat/demo/issues/$1","createdAt":"2026-11-01T09:00:00Z","updatedAt":"2026-11-20T10:00:00Z","labels":[{"name":"bug"}],"assignees":[{"login":"ada"}],"body":"It does not work at all.\n\n- [ ] reproduce\n- [ ] then **fix** it.","comments":[$comments]}
+{"number":$1,"title":"$title","state":"$state","stateReason":"$reason","author":{"login":"linus"},"url":"https://github.com/octocat/demo/issues/$1","createdAt":"2026-11-01T09:00:00Z","updatedAt":"2026-11-20T10:00:00Z","labels":[{"name":"bug"}],"assignees":[{"login":"ada"}],"body":"$body","comments":[$comments]}
 EOF
 }
 case "$1 $2" in
   'api user') case "$*" in *ghe.example.com*) echo ada-at-work ;; *) echo ada ;; esac ;;
+  'api graphql')
+    if [ -f "$D/graphql-issue.json" ]; then
+      cat "$D/graphql-issue.json"
+    else
+      echo '{"data":{"repository":{"issue":{"bodyHTML":"","comments":{"nodes":[]}}}}}'
+    fi ;;
   'auth status') cat "$D/hosts.json" 2>/dev/null || echo '{"hosts":{"github.com":[{"state":"success","active":true,"host":"github.com","login":"ada"}]}}' ;;
   'pr list') case "$*" in *review-requested*) echo '[{"number":2}]' ;; *--state=merged*) cat "$D/merged.json" ;; *--search*) cat "$D/matching.json" ;; *) cat "$D/pull-requests.json" ;; esac ;;
   'pr create') echo 'https://github.com/octocat/demo/pull/9' ;;
@@ -839,6 +847,55 @@ describe('GitHub issues, read and worked on through the gh CLI', () => {
     expect(log).toContain('gh issue reopen 7 --repo octocat/demo')
     expect(log).toContain('gh issue create --repo octocat/demo --title Add a dark theme --body Preferably **blue**.')
     expect((await fs.readFile(fixture.path('title-8.txt'), 'utf8')).trim()).toBe('Add a dark theme')
+  })
+
+  test('renders GitHub screenshot img tags in issues and syncs title changes on refresh', async () => {
+    const fixture = await repository()
+    const uuid = '2f6aa922-cae2-48d3-9192-5ba4281b68ab'
+    const assetUrl = `https://github.com/user-attachments/assets/${uuid}`
+    const signedUrl = `https://private-user-images.githubusercontent.com/45319227/733063624-${uuid}.png?jwt=signed-token`
+    await fs.writeFile(
+      fixture.path('body-7.txt'),
+      `See screenshot:\\n\\n<img width=\\"1393\\" height=\\"505\\" alt=\\"OpenSnap Screenshot\\" src=\\"${assetUrl}\\" />`,
+    )
+    await fs.writeFile(
+      fixture.path('graphql-issue.json'),
+      JSON.stringify({
+        data: {
+          repository: {
+            issue: {
+              bodyHTML: `<p><img src="${signedUrl}" alt="OpenSnap Screenshot" /></p>`,
+              comments: { nodes: [] },
+            },
+          },
+        },
+      }),
+    )
+
+    app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin') })
+    const { page } = app
+    const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64')
+    await page.route('https://private-user-images.githubusercontent.com/**', (route) =>
+      route.fulfill({ status: 200, contentType: 'image/png', body: png }),
+    )
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('issue-7').click()
+
+    const view = page.getByTestId('issue-view')
+    await view.waitFor()
+    const img = view.locator('img.og-markdown__image')
+    await img.waitFor({ state: 'attached' })
+    expect(await img.getAttribute('src')).toBe(signedUrl)
+    expect(await img.getAttribute('alt')).toBe('OpenSnap Screenshot')
+    expect(await img.getAttribute('width')).toBe('1393')
+    await expect.poll(() => img.evaluate((element: HTMLImageElement) => element.naturalWidth)).toBe(1)
+    expect(await view.innerText()).not.toContain('<img')
+
+    // When the issue title changes on GitHub and the issue is refreshed, both IssueView and sidebar update.
+    await fs.writeFile(fixture.path('title-7.txt'), 'Renamed on GitHub')
+    await page.getByTestId('issue-refresh').click()
+    await expect.poll(() => page.getByTestId('issue-title').innerText()).toContain('#7 Renamed on GitHub')
+    await expect.poll(() => page.getByTestId('issue-7').innerText()).toContain('Renamed on GitHub')
   })
 })
 

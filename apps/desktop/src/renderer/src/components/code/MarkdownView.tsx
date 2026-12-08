@@ -4,7 +4,8 @@
  * Links to other files of the repository open them in the app; links to the
  * web open in the browser; images next to the file are shown.
  *
- * The text is never taken as HTML: whatever HTML a file holds is shown as text.
+ * Safe HTML <img> tags (such as GitHub screenshots) are rendered; all other HTML
+ * a file holds is shown as text.
  */
 import { useEffect, useMemo, useState, type ComponentProps } from 'react'
 import ReactMarkdown from 'react-markdown'
@@ -14,6 +15,7 @@ import { renderTokens } from '@renderer/components/code/CodeView'
 import { api } from '@renderer/api/client'
 import { cx } from '@renderer/util/cx'
 import { dirName } from '@renderer/util/format'
+import { remarkHtmlImages } from '@renderer/util/markdownImages'
 import { joinPath, normalisePath } from '@renderer/util/paths'
 import './MarkdownView.css'
 
@@ -65,7 +67,7 @@ function targetOf(address: string | undefined, file: string, repoPath: string): 
 }
 
 /** An image of the file: fetched through the app when it is a file of the repository. */
-function MarkdownImage({ src, alt, file, repoPath }: ComponentProps<'img'> & { file: string; repoPath: string }) {
+function MarkdownImage({ src, alt, title, width, file, repoPath }: ComponentProps<'img'> & { file: string; repoPath: string }) {
   const target = useMemo(() => targetOf(src, file, repoPath), [src, file, repoPath])
   const local = target !== null && target.file !== ''
   const [state, setState] = useState<{ status: 'loading' } | { status: 'missing' } | { status: 'ready'; url: string }>({ status: 'loading' })
@@ -77,6 +79,10 @@ function MarkdownImage({ src, alt, file, repoPath }: ComponentProps<'img'> & { f
       return
     }
     if (!local) {
+      if (!/^https?:/i.test(target.url)) {
+        setState({ status: 'missing' })
+        return
+      }
       setState({ status: 'ready', url: target.url })
       return
     }
@@ -98,7 +104,17 @@ function MarkdownImage({ src, alt, file, repoPath }: ComponentProps<'img'> & { f
     )
   }
   if (state.status === 'loading') return <span className="og-markdown__image og-markdown__image--loading" role="img" aria-label={name} />
-  return <img className="og-markdown__image" src={state.url} alt={alt ?? ''} loading="lazy" />
+  return (
+    <img
+      className="og-markdown__image"
+      src={state.url}
+      alt={alt ?? ''}
+      title={title}
+      width={width}
+      loading="lazy"
+      onError={() => setState({ status: 'missing' })}
+    />
+  )
 }
 
 export function MarkdownView({ source, path, repoPath, onOpenFile }: MarkdownViewProps) {
@@ -139,7 +155,7 @@ export function MarkdownView({ source, path, repoPath, onOpenFile }: MarkdownVie
   )
   return (
     <div className="og-markdown" data-testid="markdown-view">
-      <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>
+      <ReactMarkdown remarkPlugins={[remarkGfm, remarkHtmlImages]} components={components}>
         {source}
       </ReactMarkdown>
     </div>

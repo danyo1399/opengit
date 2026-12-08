@@ -4,7 +4,7 @@
  * items, or what a filter brings. Written once for both, from what each says
  * of itself.
  */
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Plus, Search } from 'lucide-react'
 import type { Issue } from '@shared/types'
 import { errorMessage } from '@renderer/api/client'
@@ -12,11 +12,14 @@ import { triageIssueWithAgent } from '@renderer/state/actions/agents'
 import { createBranchForIssue, openOnGitHub } from '@renderer/state/actions/github'
 import { useApp } from '@renderer/state/appStore'
 import { useTracker } from '@renderer/state/forge'
+import { issueScopeKey, onIssueObserved, onIssuesChanged } from '@renderer/state/issueSync'
 import { useRepoStore } from '@renderer/state/repoStore'
 import { openContextMenu } from '@renderer/state/uiStore'
 import type { Tracker } from '@renderer/state/trackers'
 import { IconButton } from '@renderer/ui/Button'
 import { Spinner } from '@renderer/ui/Misc'
+import { ISSUE_LIST_FOCUS_STALE_MS, mergeObservedIssue } from '@renderer/util/issues'
+import { shouldRefreshOnFocus } from '@renderer/util/pullRequests'
 
 type Load = { status: 'loading' } | { status: 'unavailable'; reason: string } | { status: 'ready'; items: Issue[] }
 
@@ -37,23 +40,70 @@ export function TrackerSection({ tracker, refreshKey = 0 }: { tracker: Tracker; 
     return () => clearTimeout(timer)
   }, [filter])
 
-  useEffect(() => {
-    // Until it is known whether the service can be asked, there is nothing to ask.
-    if (!source) return
-    let cancelled = false
-    setLoad({ status: 'loading' })
-    void (async () => {
+  const mountedRef = useRef(true)
+  const requestSeqRef = useRef(0)
+  const lastLoadedAtRef = useRef(0)
+  const readyRef = useRef(false)
+  readyRef.current = load.status === 'ready'
+  const loadRef = useRef<(silent?: boolean) => Promise<void>>(async () => undefined)
+
+  const fetchItems = useCallback(
+    async (silent = false): Promise<void> => {
+      // Until it is known whether the service can be asked, there is nothing to ask.
+      if (!source) return
+      const seq = ++requestSeqRef.current
+      if (!silent) setLoad({ status: 'loading' })
       try {
         const items = await tracker.list(paused)
-        if (!cancelled) setLoad({ status: 'ready', items })
+        if (!mountedRef.current || seq !== requestSeqRef.current) return
+        lastLoadedAtRef.current = Date.now()
+        setLoad({ status: 'ready', items })
       } catch (error) {
-        if (!cancelled) setLoad({ status: 'unavailable', reason: errorMessage(error) })
+        if (!mountedRef.current || seq !== requestSeqRef.current) return
+        if (!silent) setLoad({ status: 'unavailable', reason: errorMessage(error) })
       }
-    })()
+    },
+    [paused, source, tracker],
+  )
+  loadRef.current = fetchItems
+
+  useEffect(() => {
+    mountedRef.current = true
+    void fetchItems(false)
     return () => {
-      cancelled = true
+      mountedRef.current = false
+      requestSeqRef.current += 1
     }
-  }, [paused, refreshKey, source, tracker, jiraRevision])
+  }, [fetchItems, refreshKey, jiraRevision])
+
+  useEffect(() => {
+    const scope = issueScopeKey('', kind)
+    const stopObserved = onIssueObserved((changedScope, observed) => {
+      if (changedScope !== scope) return
+      setLoad((current) => {
+        if (current.status !== 'ready') return current
+        const merged = mergeObservedIssue(current.items, observed)
+        return merged.changed ? { ...current, items: merged.items } : current
+      })
+    })
+    const stopChanged = onIssuesChanged((changedScope) => {
+      if (changedScope === scope) void loadRef.current(true)
+    })
+    return () => {
+      stopObserved()
+      stopChanged()
+    }
+  }, [kind])
+
+  useEffect(() => {
+    const onFocus = () => {
+      if (readyRef.current && shouldRefreshOnFocus(lastLoadedAtRef.current, Date.now(), ISSUE_LIST_FOCUS_STALE_MS)) {
+        void loadRef.current(true)
+      }
+    }
+    window.addEventListener('focus', onFocus)
+    return () => window.removeEventListener('focus', onFocus)
+  }, [])
 
   // Opened by what the service calls it: its id, where that is not its name.
   const show = (issue: Issue): void => store.getState().openView({ kind: 'issue', number: issue.number, key: issue.id ?? issue.key, tracker: kind })

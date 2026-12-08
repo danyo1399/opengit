@@ -32,6 +32,22 @@ import { initialValues } from '../src/renderer/src/ui/dialogs'
 import { changesPatchFileName } from '../src/renderer/src/util/patchFileName'
 import { computeAutoGrowHeight } from '../src/renderer/src/util/textarea'
 import {
+  ISSUE_REFRESH_CLOSED_MS,
+  ISSUE_REFRESH_MAX_BACKOFF_MS,
+  ISSUE_REFRESH_OPEN_MS,
+  issueRefreshInterval,
+  issueSummaryChanged,
+  mergeObservedIssue,
+  stableSnapshot,
+} from '../src/renderer/src/util/issues'
+import {
+  isSafeImageSrc,
+  parseHtmlImgTag,
+  remarkHtmlImages,
+  splitHtmlImages,
+  type MdastNode,
+} from '../src/renderer/src/util/markdownImages'
+import {
   DEFAULT_CONFLICT_PREVENTION_REPO,
   DEFAULT_LEFT_PANEL_SETTINGS,
   DEFAULT_PREVIEW_FEATURES,
@@ -928,5 +944,192 @@ describe('computeAutoGrowHeight', () => {
       height: 320,
       overflows: true,
     })
+  })
+})
+
+describe('markdownImages', () => {
+  it('parses valid HTML img tags including GitHub screenshots and quoted attributes', () => {
+    expect(
+      parseHtmlImgTag(
+        '<img width="1393" height="505" alt="OpenSnap Screenshot &quot;1&quot;" src="https://github.com/user-attachments/assets/2f6aa922-cae2-48d3-9192-5ba4281b68ab?a=1&amp;b=2" />',
+      ),
+    ).toEqual({
+      src: 'https://github.com/user-attachments/assets/2f6aa922-cae2-48d3-9192-5ba4281b68ab?a=1&b=2',
+      alt: 'OpenSnap Screenshot "1"',
+      width: 1393,
+      height: 505,
+    })
+
+    expect(parseHtmlImgTag("<IMG SRC='img/diagram.png' alt='a > b' title='Shot' width=400px>")).toEqual({
+      src: 'img/diagram.png',
+      alt: 'a > b',
+      title: 'Shot',
+      width: 400,
+    })
+  })
+
+  it('rejects unsafe image src schemes while allowing http, https, and relative paths', () => {
+    expect(isSafeImageSrc('https://example.com/a.png')).toBe(true)
+    expect(isSafeImageSrc('http://example.com/a.png')).toBe(true)
+    expect(isSafeImageSrc('img/diagram.png')).toBe(true)
+    expect(isSafeImageSrc('/docs/shot.png')).toBe(true)
+    expect(isSafeImageSrc('javascript:alert(1)')).toBe(false)
+    expect(isSafeImageSrc('vbscript:msgbox(1)')).toBe(false)
+    expect(isSafeImageSrc('data:text/html,<script>alert(1)</script>')).toBe(false)
+    expect(isSafeImageSrc('file:///etc/passwd')).toBe(false)
+    expect(isSafeImageSrc('   ')).toBe(false)
+
+    expect(parseHtmlImgTag('<img src="javascript:alert(1)" alt="xss" />')).toBeNull()
+    expect(parseHtmlImgTag('<img src="file:///etc/passwd" />')).toBeNull()
+    expect(parseHtmlImgTag('<img alt="no src" />')).toBeNull()
+  })
+
+  it('splits multiple inline and multi-line img tags while preserving surrounding text and non-img HTML', () => {
+    const split = splitHtmlImages(
+      '<img width="100" src="https://example.com/1.png" alt="One" /> <img src="https://example.com/2.png" alt="Two" />\n<b>keep text</b>',
+    )
+    expect(split).toEqual([
+      {
+        type: 'image',
+        url: 'https://example.com/1.png',
+        alt: 'One',
+        title: null,
+        data: { hProperties: { width: 100 } },
+      },
+      { type: 'text', value: ' ' },
+      {
+        type: 'image',
+        url: 'https://example.com/2.png',
+        alt: 'Two',
+        title: null,
+      },
+      { type: 'text', value: '\n<b>keep text</b>' },
+    ])
+  })
+
+  it('transforms HTML img nodes in flow and phrasing containers without touching code or other HTML', () => {
+    const tree: MdastNode = {
+      type: 'root',
+      children: [
+        {
+          type: 'html',
+          value: '<img width="1393" height="505" alt="Shot" src="https://github.com/user-attachments/assets/2f6aa922-cae2-48d3-9192-5ba4281b68ab" />\n',
+        },
+        {
+          type: 'paragraph',
+          children: [
+            { type: 'text', value: 'Before ' },
+            { type: 'html', value: '<img src="https://example.com/inline.png" alt="Inline" />' },
+            { type: 'text', value: ' and ' },
+            { type: 'html', value: '<b>' },
+            { type: 'text', value: 'raw' },
+            { type: 'html', value: '</b>' },
+          ],
+        },
+        {
+          type: 'code',
+          value: '<img src="https://example.com/code.png" />',
+        },
+        {
+          type: 'paragraph',
+          children: [{ type: 'inlineCode', value: '<img src="https://example.com/inline-code.png" />' }],
+        },
+      ],
+    }
+
+    remarkHtmlImages()(tree)
+
+    expect(tree.children?.[0]).toEqual({
+      type: 'paragraph',
+      children: [
+        {
+          type: 'image',
+          url: 'https://github.com/user-attachments/assets/2f6aa922-cae2-48d3-9192-5ba4281b68ab',
+          alt: 'Shot',
+          title: null,
+          data: { hProperties: { width: 1393, height: 505 } },
+        },
+      ],
+    })
+    expect(tree.children?.[1].children).toEqual([
+      { type: 'text', value: 'Before ' },
+      { type: 'image', url: 'https://example.com/inline.png', alt: 'Inline', title: null },
+      { type: 'text', value: ' and ' },
+      { type: 'html', value: '<b>' },
+      { type: 'text', value: 'raw' },
+      { type: 'html', value: '</b>' },
+    ])
+    expect(tree.children?.[2]).toEqual({ type: 'code', value: '<img src="https://example.com/code.png" />' })
+    expect(tree.children?.[3]).toEqual({
+      type: 'paragraph',
+      children: [{ type: 'inlineCode', value: '<img src="https://example.com/inline-code.png" />' }],
+    })
+  })
+})
+
+describe('issue sync helpers', () => {
+  it('chooses issue refresh interval by state and failure backoff', () => {
+    expect(issueRefreshInterval(null)).toBeNull()
+    expect(issueRefreshInterval({ state: 'open' })).toBe(ISSUE_REFRESH_OPEN_MS)
+    expect(issueRefreshInterval({ state: 'closed' })).toBe(ISSUE_REFRESH_CLOSED_MS)
+    expect(issueRefreshInterval({ state: 'open' }, 1)).toBe(ISSUE_REFRESH_OPEN_MS * 2)
+    expect(issueRefreshInterval({ state: 'open' }, 10)).toBe(ISSUE_REFRESH_MAX_BACKOFF_MS)
+  })
+
+  it('detects issue summary changes', () => {
+    const base = {
+      title: 'Original',
+      state: 'open' as const,
+      stateReason: null,
+      labels: ['bug'],
+      assignees: ['ada'],
+    }
+    expect(issueSummaryChanged(base, { ...base, labels: ['bug'], assignees: ['ada'] })).toBe(false)
+    expect(issueSummaryChanged(base, { ...base, title: 'Updated' })).toBe(true)
+    expect(issueSummaryChanged(base, { ...base, state: 'closed' })).toBe(true)
+    expect(issueSummaryChanged(base, { ...base, stateReason: 'not planned' })).toBe(true)
+    expect(issueSummaryChanged(base, { ...base, labels: ['bug', 'draft'] })).toBe(true)
+    expect(issueSummaryChanged(base, { ...base, assignees: ['linus'] })).toBe(true)
+  })
+
+  it('normalizes volatile private-user-images JWT query params in snapshots', () => {
+    const a = {
+      title: 'T',
+      body: '<img src="https://private-user-images.githubusercontent.com/45319227/123-abc.png?jwt=token1" />',
+    }
+    const b = {
+      title: 'T',
+      body: '<img src="https://private-user-images.githubusercontent.com/45319227/123-abc.png?jwt=token2" />',
+    }
+    expect(stableSnapshot(a)).toBe(stableSnapshot(b))
+  })
+
+  it('merges observed issue updates into an existing list without mutating unchanged lists', () => {
+    const baseIssue = {
+      number: 21,
+      title: 'Old title',
+      state: 'open' as const,
+      stateReason: null,
+      author: 'ada',
+      authorAvatarUrl: '',
+      url: 'https://github.com/octocat/demo/issues/21',
+      createdAt: 100,
+      updatedAt: 200,
+      labels: ['bug'],
+      assignees: ['ada'],
+    }
+    const unchanged = mergeObservedIssue([baseIssue], { ...baseIssue })
+    expect(unchanged.changed).toBe(false)
+
+    const updated = mergeObservedIssue([baseIssue], {
+      ...baseIssue,
+      title: 'New title',
+      labels: ['enhancement', 'draft'],
+      updatedAt: 300,
+    })
+    expect(updated.changed).toBe(true)
+    expect(updated.items[0].title).toBe('New title')
+    expect(updated.items[0].labels).toEqual(['enhancement', 'draft'])
+    expect(updated.items[0].updatedAt).toBe(300)
   })
 })

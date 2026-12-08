@@ -18,6 +18,7 @@ import { confirm } from '@renderer/ui/confirm'
 import { EmptyState } from '@renderer/ui/Misc'
 import { cx } from '@renderer/util/cx'
 import { relativeTime } from '@renderer/util/format'
+import { stableSnapshot } from '@renderer/util/issues'
 import { pullRequestRefreshInterval, pullRequestSummaryChanged, reviewerStates, shouldRefreshOnFocus } from '@renderer/util/pullRequests'
 import { ViewFrame } from './RepoView'
 import '../styles/issues.css'
@@ -109,8 +110,8 @@ export function PullRequestView({ number }: { number: number }) {
         if (!mountedRef.current || id !== requestIdRef.current) return
         failuresRef.current = 0
         lastLoadedAtRef.current = Date.now()
-        const nextSnapshot = JSON.stringify(read)
-        if (nextSnapshot !== snapshotRef.current) {
+        const nextSnapshot = stableSnapshot(read)
+        if (nextSnapshot !== snapshotRef.current || mode === 'manual') {
           const previous = pullRequestRef.current
           snapshotRef.current = nextSnapshot
           pullRequestRef.current = read
@@ -180,7 +181,7 @@ export function PullRequestView({ number }: { number: number }) {
         requestIdRef.current += 1
         failuresRef.current = 0
         lastLoadedAtRef.current = Date.now()
-        snapshotRef.current = JSON.stringify(next)
+        snapshotRef.current = stableSnapshot(next)
         pullRequestRef.current = next
         setPullRequest(next)
         setMethod((current) => (next.mergeMethods.includes(current) ? current : (next.mergeMethods[0] ?? 'merge')))

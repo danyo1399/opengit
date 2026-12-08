@@ -10,6 +10,7 @@
  * `OPENGIT_GITHUB_LOGIN_URL` for its sign-in pages.
  */
 import type { CreatePullRequestInput, GitHubOwner, GitHubRepository, MergeMethod, PullRequestCheck, PullRequestDetails, PullRequestReview } from '../shared/types'
+import { decodeEntities } from '../shared/html'
 import type { IssueState } from '../shared/github'
 import type { GhIssue, GhPullRequest } from './github'
 
@@ -495,9 +496,9 @@ const PR_LIST_META =
 const PR_FIELDS = `${PR_BASE_FIELDS} ${PR_LIST_META} ${CHECKS}`
 
 /** What a pull request is read with on its own: its text, its conversation, its reviews, and each check of its last commit by name. */
-const PR_DETAIL_FIELDS = `body ${PR_BASE_FIELDS}
-  comments(first: 100) { nodes { author { login avatarUrl } body createdAt url isMinimized } }
-  reviews(last: 50) { nodes { author { login avatarUrl } state body submittedAt url } }
+const PR_DETAIL_FIELDS = `body bodyHTML ${PR_BASE_FIELDS}
+  comments(first: 100) { nodes { author { login avatarUrl } body bodyHTML createdAt url isMinimized } }
+  reviews(last: 50) { nodes { author { login avatarUrl } state body bodyHTML submittedAt url } }
   reviewRequests(first: 30) { nodes { requestedReviewer { __typename ... on User { login } ... on Team { name } } } }
   assignees(first: 20) { nodes { login } }
   labels(first: 30) { nodes { name } }
@@ -506,7 +507,121 @@ const PR_DETAIL_FIELDS = `body ${PR_BASE_FIELDS}
 const ISSUE_FIELDS =
   'number title state stateReason author { login avatarUrl } url createdAt updatedAt labels(first: 20) { nodes { name } } assignees(first: 20) { nodes { login } } commentCount: comments { totalCount } thumbsUp: reactions(content: THUMBS_UP) { totalCount }'
 
-const ISSUE_VIEW_FIELDS = `body comments(first: 100) { nodes { author { login } body createdAt url isMinimized } } ${ISSUE_FIELDS}`
+const ISSUE_VIEW_FIELDS = `body bodyHTML comments(first: 100) { nodes { author { login } body bodyHTML createdAt url isMinimized } } ${ISSUE_FIELDS}`
+
+const ATTACHMENT_URL_TEST_RE =
+  /https?:\/\/[^\s"'<>)\]]+\/(?:user-attachments\/assets|assets\/\d+)\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i
+const ATTACHMENT_URL_MATCH_RE =
+  /https?:\/\/[^\s"'<>)\]]+\/(?:user-attachments\/assets|assets\/\d+)\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\.[a-z0-9]+)?/gi
+const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i
+
+/** True when `text` contains a GitHub attachment asset URL that may require a signed URL from `bodyHTML`. */
+export function hasGitHubAttachmentUrl(text: string): boolean {
+  return ATTACHMENT_URL_TEST_RE.test(text)
+}
+
+function isSignedAttachmentUrl(url: string): boolean {
+  return /private-user-images\.githubusercontent\.com|[?&]jwt=/i.test(url)
+}
+
+function recordAttachmentUrl(map: Map<string, string>, key: string, src: string): void {
+  const existing = map.get(key)
+  if (!existing || (isSignedAttachmentUrl(src) && !isSignedAttachmentUrl(existing))) {
+    map.set(key, src)
+  }
+}
+
+function extractImgAttributes(tag: string): Record<string, string> {
+  const attrs: Record<string, string> = {}
+  let i = 4
+  const end = tag.length - 1
+  while (i < end) {
+    while (i < end && (/\s/.test(tag[i]) || tag[i] === '/')) i++
+    if (i >= end) break
+    const nameStart = i
+    while (i < end && !/\s/.test(tag[i]) && tag[i] !== '=' && tag[i] !== '/') i++
+    const name = tag.slice(nameStart, i).toLowerCase()
+    if (!name) break
+    while (i < end && /\s/.test(tag[i])) i++
+    let value = ''
+    if (i < end && tag[i] === '=') {
+      i++
+      while (i < end && /\s/.test(tag[i])) i++
+      if (i < end && (tag[i] === '"' || tag[i] === "'")) {
+        const quote = tag[i++]
+        const valStart = i
+        while (i < end && tag[i] !== quote) i++
+        value = tag.slice(valStart, i)
+        if (i < end && tag[i] === quote) i++
+      } else {
+        const valStart = i
+        while (i < end && !/\s/.test(tag[i])) i++
+        value = tag.slice(valStart, i)
+      }
+    }
+    if (!(name in attrs)) attrs[name] = decodeEntities(value)
+  }
+  return attrs
+}
+
+/**
+ * Replace private-repo GitHub attachment URLs (`github.com/user-attachments/assets/<uuid>`)
+ * in Markdown `body` with the signed `private-user-images.githubusercontent.com` URLs from `bodyHTML`.
+ */
+export function resolveGitHubAttachmentUrls(body: string, bodyHTML?: string | null): string {
+  if (!body || !bodyHTML || !hasGitHubAttachmentUrl(body)) return body
+  const byCanonical = new Map<string, string>()
+  const byUuid = new Map<string, string>()
+
+  let i = 0
+  while (i < bodyHTML.length) {
+    const lt = bodyHTML.indexOf('<', i)
+    if (lt === -1) break
+    if (bodyHTML.slice(lt + 1, lt + 4).toLowerCase() === 'img') {
+      const next = bodyHTML[lt + 4]
+      if (next === '>' || next === '/' || (next !== undefined && /\s/.test(next))) {
+        let quote: '"' | "'" | null = null
+        let gt = -1
+        for (let j = lt + 1; j < bodyHTML.length; j++) {
+          const ch = bodyHTML[j]
+          if (quote) {
+            if (ch === quote) quote = null
+          } else if (ch === '"' || ch === "'") {
+            quote = ch
+          } else if (ch === '>') {
+            gt = j
+            break
+          }
+        }
+        if (gt !== -1) {
+          const attrs = extractImgAttributes(bodyHTML.slice(lt, gt + 1))
+          const src = attrs.src?.trim()
+          if (src && /^https?:/i.test(src)) {
+            const canonical = attrs['data-canonical-src']?.trim()
+            if (canonical) recordAttachmentUrl(byCanonical, canonical, src)
+            let pathname = src
+            try {
+              pathname = new URL(src).pathname
+            } catch {
+              // Fall back to raw src when URL parsing fails.
+            }
+            const uuidMatch = UUID_RE.exec(pathname)
+            if (uuidMatch) recordAttachmentUrl(byUuid, uuidMatch[0].toLowerCase(), src)
+          }
+          i = gt + 1
+          continue
+        }
+      }
+    }
+    i = lt + 1
+  }
+
+  if (byCanonical.size === 0 && byUuid.size === 0) return body
+  return body.replace(ATTACHMENT_URL_MATCH_RE, (match, uuid: string) => {
+    const resolved = byCanonical.get(match) ?? byUuid.get(uuid.toLowerCase())
+    return resolved ? resolved.replace(/\)/g, '%29').replace(/"/g, '%22') : match
+  })
+}
 
 /** How many are listed, as with `gh`. */
 const PAGE = 50
@@ -521,8 +636,9 @@ function unwrapConnection<T>(value: unknown): T[] | undefined {
 
 /** A pull request as GraphQL answers for it, put in the shape `gh` prints: the checks and list metadata flattened. Pure. */
 export function toGhPullRequest(node: Record<string, unknown>): GhPullRequest {
-  const { commits, labels, milestone, assignees, reviewRequests, latestReviews, ...rest } = node as Record<string, unknown> & {
+  const { commits, labels, milestone, assignees, reviewRequests, latestReviews, bodyHTML, ...rest } = node as Record<string, unknown> & {
     commits?: { nodes?: { commit?: { statusCheckRollup?: { contexts?: { nodes?: unknown[] } } | null } }[] }
+    bodyHTML?: unknown
   }
   const rollup = commits?.nodes?.[0]?.commit?.statusCheckRollup?.contexts?.nodes ?? []
   const flatLabels = unwrapConnection<{ name?: string; color?: string }>(labels)
@@ -530,9 +646,10 @@ export function toGhPullRequest(node: Record<string, unknown>): GhPullRequest {
   const rawRequests = unwrapConnection<{ requestedReviewer?: Record<string, unknown> | null } & Record<string, unknown>>(reviewRequests)
   const flatRequests = rawRequests?.map((item) => item.requestedReviewer ?? item).filter(Boolean)
   const flatReviews = unwrapConnection<{ author?: { login?: string; avatarUrl?: string } | null; state?: string }>(latestReviews)
+  const rawBody = typeof rest.body === 'string' ? rest.body : ''
   return {
     ...(rest as unknown as GhPullRequest),
-    body: typeof rest.body === 'string' ? rest.body : '',
+    body: resolveGitHubAttachmentUrls(rawBody, typeof bodyHTML === 'string' ? bodyHTML : undefined),
     statusCheckRollup: rollup as GhPullRequest['statusCheckRollup'],
     ...(flatLabels !== undefined ? { labels: flatLabels } : {}),
     ...(milestone !== undefined ? { milestone: milestone as GhPullRequest['milestone'] } : {}),
@@ -547,13 +664,24 @@ export function toGhIssue(node: Record<string, unknown>): GhIssue {
   const listOf = <T>(value: unknown): T[] => ((value as { nodes?: T[] } | null)?.nodes ?? []).filter(Boolean)
   const commentCount = (node.commentCount as { totalCount?: unknown } | null)?.totalCount
   const reactionCount = (node.thumbsUp as { totalCount?: unknown } | null)?.totalCount
-  const { commentCount: _c, thumbsUp: _t, ...rest } = node
+  const { commentCount: _c, thumbsUp: _t, bodyHTML, ...rest } = node
+  const html = typeof bodyHTML === 'string' ? bodyHTML : undefined
+  const rawComments =
+    node.comments !== undefined
+      ? listOf<{ author: { login: string } | null; body: string; bodyHTML?: unknown; createdAt: string; url: string; isMinimized?: boolean }>(node.comments).map(
+          ({ bodyHTML: commentHtml, ...comment }) => ({
+            ...comment,
+            body: typeof comment.body === 'string' ? resolveGitHubAttachmentUrls(comment.body, typeof commentHtml === 'string' ? commentHtml : undefined) : comment.body,
+          }),
+        )
+      : undefined
   return {
     ...(rest as unknown as GhIssue),
+    ...(typeof rest.body === 'string' ? { body: resolveGitHubAttachmentUrls(rest.body, html) } : {}),
     stateReason: typeof node.stateReason === 'string' ? node.stateReason : '',
     labels: listOf<{ name: string }>(node.labels),
     assignees: listOf<{ login: string }>(node.assignees),
-    ...(node.comments !== undefined ? { comments: listOf<NonNullable<GhIssue['comments']>[number]>(node.comments) } : {}),
+    ...(rawComments !== undefined ? { comments: rawComments } : {}),
     ...(typeof commentCount === 'number' ? { commentCount } : {}),
     ...(typeof reactionCount === 'number' ? { reactionCount } : {}),
   }
@@ -609,7 +737,7 @@ export async function reviewRequested(credential: Credential, slug: string): Pro
 export async function viewPullRequest(credential: Credential, slug: string, number: number): Promise<GhPullRequest> {
   const data = await graphql<{ repository: { pullRequest: Record<string, unknown> | null } }>(
     credential,
-    `query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { body ${PR_FIELDS} } } }`,
+    `query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { body bodyHTML ${PR_FIELDS} } } }`,
     { ...ownerAndName(slug), number },
   )
   if (!data.repository.pullRequest) throw new GitHubRequestError(`There is no pull request #${number} on ${slug}.`, 404)
@@ -648,6 +776,34 @@ export async function viewIssue(credential: Credential, slug: string, number: nu
   )
   if (!data.repository.issue) throw new GitHubRequestError(`There is no issue #${number} on ${slug}.`, 404)
   return toGhIssue(data.repository.issue)
+}
+
+/** Fetch rendered `bodyHTML` for an issue and its comments so private attachment URLs can be resolved. */
+export async function viewIssueBodyHtml(
+  requester: Requester,
+  slug: string,
+  number: number,
+): Promise<{ bodyHTML: string; comments: { url: string; bodyHTML: string }[] } | null> {
+  const data = await requester.graphql<{
+    repository: {
+      issue: {
+        bodyHTML?: string | null
+        comments?: { nodes?: ({ url?: string | null; bodyHTML?: string | null } | null)[] } | null
+      } | null
+    } | null
+  }>(
+    `query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { issue(number: $number) { bodyHTML comments(first: 100) { nodes { url bodyHTML } } } } }`,
+    { ...ownerAndName(slug), number },
+  )
+  const issue = data.repository?.issue
+  if (!issue) return null
+  const comments = (issue.comments?.nodes ?? [])
+    .filter((item): item is { url?: string | null; bodyHTML?: string | null } => item !== null)
+    .map((item) => ({ url: typeof item.url === 'string' ? item.url : '', bodyHTML: typeof item.bodyHTML === 'string' ? item.bodyHTML : '' }))
+  return {
+    bodyHTML: typeof issue.bodyHTML === 'string' ? issue.bodyHTML : '',
+    comments,
+  }
 }
 
 /** Open an issue; resolves with its number. */
@@ -894,17 +1050,23 @@ export function pullRequestParts(
   const text = (value: unknown): string => (typeof value === 'string' ? value : '')
   const time = (value: unknown): number => Date.parse(text(value)) || 0
   type Who = { login?: string; avatarUrl?: string } | null
-  const comments = nodes<{ author: Who; body?: string; createdAt?: string; url?: string; isMinimized?: boolean }>(node.comments)
+  const comments = nodes<{ author: Who; body?: string; bodyHTML?: string; createdAt?: string; url?: string; isMinimized?: boolean }>(node.comments)
     .filter((comment) => !comment.isMinimized)
-    .map((comment) => ({ author: comment.author?.login ?? 'ghost', authorAvatarUrl: comment.author?.avatarUrl ?? '', body: text(comment.body), createdAt: time(comment.createdAt), url: text(comment.url) }))
+    .map((comment) => ({
+      author: comment.author?.login ?? 'ghost',
+      authorAvatarUrl: comment.author?.avatarUrl ?? '',
+      body: resolveGitHubAttachmentUrls(text(comment.body), text(comment.bodyHTML)),
+      createdAt: time(comment.createdAt),
+      url: text(comment.url),
+    }))
   const STATES = ['APPROVED', 'CHANGES_REQUESTED', 'COMMENTED', 'DISMISSED', 'PENDING']
-  const reviews: PullRequestReview[] = nodes<{ author: Who; state?: string; body?: string; submittedAt?: string; url?: string }>(node.reviews)
+  const reviews: PullRequestReview[] = nodes<{ author: Who; state?: string; body?: string; bodyHTML?: string; submittedAt?: string; url?: string }>(node.reviews)
     .filter((review) => STATES.includes(text(review.state)))
     .map((review) => ({
       author: review.author?.login ?? 'ghost',
       authorAvatarUrl: review.author?.avatarUrl ?? '',
       state: review.state as PullRequestReview['state'],
-      body: text(review.body),
+      body: resolveGitHubAttachmentUrls(text(review.body), text(review.bodyHTML)),
       submittedAt: time(review.submittedAt),
       url: text(review.url),
     }))

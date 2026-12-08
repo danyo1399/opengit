@@ -244,6 +244,7 @@ export function LaunchpadView() {
   const issueScopeRef = useRef<IssueScope>('mine')
   const loadSeqRef = useRef(0)
   const scopeSeqRef = useRef(0)
+  const lastLoadedAtRef = useRef(0)
 
   useEffect(() => {
     issueScopeRef.current = issueScope
@@ -254,9 +255,10 @@ export function LaunchpadView() {
       targetScope: Exclude<IssueScope, 'mine'>,
       sources: readonly IssueProviderSource[],
       entries: readonly RepoForgeEntry[],
+      silent = false,
     ) => {
       const seq = ++scopeSeqRef.current
-      setScopeLoading(true)
+      if (!silent) setScopeLoading(true)
       try {
         const groups = await Promise.all(
           sources.map(async ({ provider, forge, tracker }) => {
@@ -308,7 +310,7 @@ export function LaunchpadView() {
         if (seq !== scopeSeqRef.current) return
         setScopeItems(groups.flat().sort((a, b) => b.issue.updatedAt - a.issue.updatedAt))
       } finally {
-        if (seq === scopeSeqRef.current) setScopeLoading(false)
+        if (!silent && seq === scopeSeqRef.current) setScopeLoading(false)
       }
     },
     [],
@@ -328,18 +330,20 @@ export function LaunchpadView() {
     [fetchScopeIssues],
   )
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (silent = false) => {
     const seq = ++loadSeqRef.current
     const repos = recentRepos.slice(0, 12)
-    setCards(null)
-    setPullRequests(null)
-    setIssues(null)
-    setMineIssueItems(null)
-    setIssueProviders([])
-    setServiceReason('')
-    setAskable(0)
-    setIssuesAskable(false)
-    setRepoMetaByPath(new Map())
+    if (!silent) {
+      setCards(null)
+      setPullRequests(null)
+      setIssues(null)
+      setMineIssueItems(null)
+      setIssueProviders([])
+      setServiceReason('')
+      setAskable(0)
+      setIssuesAskable(false)
+      setRepoMetaByPath(new Map())
+    }
 
     const repoCards = await Promise.all(repos.map(inspectRepo))
     if (seq !== loadSeqRef.current) return
@@ -486,13 +490,14 @@ export function LaunchpadView() {
       setPullRequests(foundPrs)
       setIssues(mineItems.map((item) => item.issue))
       setMineIssueItems(mineItems)
+      lastLoadedAtRef.current = Date.now()
 
       const activeScope = issueScopeRef.current
       if (activeScope !== 'mine') {
-        void fetchScopeIssues(activeScope, sources, entries)
+        void fetchScopeIssues(activeScope, sources, entries, silent)
       }
     } catch (error) {
-      if (seq !== loadSeqRef.current) return
+      if (seq !== loadSeqRef.current || silent) return
       setServiceReason(errorMessage(error))
       setAskable(0)
       setIssuesAskable(false)
@@ -508,6 +513,16 @@ export function LaunchpadView() {
   useEffect(() => {
     void load()
   }, [load, attempt, jiraRevision])
+
+  useEffect(() => {
+    const onFocus = () => {
+      if (lastLoadedAtRef.current > 0 && Date.now() - lastLoadedAtRef.current >= 15_000) {
+        void load(true)
+      }
+    }
+    window.addEventListener('focus', onFocus)
+    return () => window.removeEventListener('focus', onFocus)
+  }, [load])
 
   const show = (section: Filter) => filter === 'all' || filter === section
   const reviews = (pullRequests ?? []).filter((pullRequest) => pullRequest.isReviewer)

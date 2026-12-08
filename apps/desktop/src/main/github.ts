@@ -319,13 +319,32 @@ export function toIssueDetails(issue: GhIssue, login: string): IssueDetails {
 /** Read one issue with its text. `number` is checked before it is put on a command line. */
 async function viewForSlug(slug: string, number: number): Promise<IssueDetails> {
   if (!Number.isInteger(number) || number <= 0) throw new Error(`"${number}" is not the number of an issue.`)
-  const credential = await credentialFor(hostOf(slug))
+  const host = hostOf(slug)
+  const credential = await credentialFor(host)
   const [issue, login] = await Promise.all([
     credential
       ? client.viewIssue(credential, slug, number)
       : gh(['issue', 'view', String(number), '--repo', slug, '--json', ISSUE_VIEW_FIELDS]).then((text) => JSON.parse(text) as GhIssue),
-    loginName(hostOf(slug)),
+    loginName(host),
   ])
+  if (
+    !credential &&
+    (client.hasGitHubAttachmentUrl(issue.body ?? '') || (issue.comments ?? []).some((comment) => client.hasGitHubAttachmentUrl(comment.body)))
+  ) {
+    const html = await client.viewIssueBodyHtml(ghRequester(host), slug, number).catch(() => null)
+    if (html) {
+      if (typeof issue.body === 'string') {
+        issue.body = client.resolveGitHubAttachmentUrls(issue.body, html.bodyHTML)
+      }
+      if (Array.isArray(issue.comments)) {
+        const byUrl = new Map(html.comments.filter((item) => item.url).map((item) => [item.url, item.bodyHTML]))
+        issue.comments = issue.comments.map((comment, index) => {
+          const commentHtml = (comment.url ? byUrl.get(comment.url) : undefined) ?? html.comments[index]?.bodyHTML
+          return commentHtml ? { ...comment, body: client.resolveGitHubAttachmentUrls(comment.body, commentHtml) } : comment
+        })
+      }
+    }
+  }
   return toIssueDetails(issue, login ?? '')
 }
 

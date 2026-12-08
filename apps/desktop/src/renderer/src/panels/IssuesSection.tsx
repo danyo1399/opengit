@@ -1,15 +1,18 @@
 /** The open repository's issues on the service it is hosted on, GitHub or GitLab, listed in the left panel: those assigned to the signed-in user, or all of them. */
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Plus, Search } from 'lucide-react'
 import type { Issue } from '@shared/types'
 import { errorMessage } from '@renderer/api/client'
 import { triageIssueWithAgent } from '@renderer/state/actions/agents'
 import { createBranchForIssue, createIssueDialog, openOnGitHub } from '@renderer/state/actions/github'
 import { forgeKind, hasIssues, listWords, useForge, type ForgeApi } from '@renderer/state/forge'
+import { issueScopeKey, onIssueObserved, onIssuesChanged } from '@renderer/state/issueSync'
 import { useRepo, useRepoStore } from '@renderer/state/repoStore'
 import { openContextMenu, type MenuItem } from '@renderer/state/uiStore'
 import { IconButton } from '@renderer/ui/Button'
 import { SegmentedControl, Spinner } from '@renderer/ui/Misc'
+import { ISSUE_LIST_FOCUS_STALE_MS, mergeObservedIssue } from '@renderer/util/issues'
+import { shouldRefreshOnFocus } from '@renderer/util/pullRequests'
 
 type Load =
   | { status: 'loading' }
@@ -39,28 +42,75 @@ export function IssuesSection({ refreshKey = 0 }: { refreshKey?: number } = {}) 
     return () => clearTimeout(timer)
   }, [filter])
 
-  useEffect(() => {
-    if (!forge) return
-    let cancelled = false
-    setLoad({ status: 'loading' })
-    void (async () => {
+  const mountedRef = useRef(true)
+  const requestSeqRef = useRef(0)
+  const lastLoadedAtRef = useRef(0)
+  const readyRef = useRef(false)
+  readyRef.current = load.status === 'ready'
+  const loadRef = useRef<(silent?: boolean) => Promise<void>>(async () => undefined)
+
+  const fetchIssues = useCallback(
+    async (silent = false): Promise<void> => {
+      if (!forge) return
+      const seq = ++requestSeqRef.current
+      if (!silent) setLoad({ status: 'loading' })
       try {
         const connection = await forge.connection(path)
-        if (cancelled) return
+        if (!mountedRef.current || seq !== requestSeqRef.current) return
         if (!connection.ready) {
-          setLoad({ status: 'unavailable', reason: connection.reason })
+          if (!silent) setLoad({ status: 'unavailable', reason: connection.reason })
           return
         }
         const listed = await forge.listIssues(path, paused, mine)
-        if (!cancelled) setLoad({ status: 'ready', forge, issues: listed.items, slug: connection.slug ?? '', summary: listed.summary, unsupported: listed.unsupported })
+        if (!mountedRef.current || seq !== requestSeqRef.current) return
+        lastLoadedAtRef.current = Date.now()
+        setLoad({ status: 'ready', forge, issues: listed.items, slug: connection.slug ?? '', summary: listed.summary, unsupported: listed.unsupported })
       } catch (error) {
-        if (!cancelled) setLoad({ status: 'unavailable', reason: errorMessage(error) })
+        if (!mountedRef.current || seq !== requestSeqRef.current) return
+        if (!silent) setLoad({ status: 'unavailable', reason: errorMessage(error) })
       }
-    })()
+    },
+    [forge, path, paused, mine],
+  )
+  loadRef.current = fetchIssues
+
+  useEffect(() => {
+    mountedRef.current = true
+    void fetchIssues(false)
     return () => {
-      cancelled = true
+      mountedRef.current = false
+      requestSeqRef.current += 1
     }
-  }, [path, headSha, paused, mine, refreshKey, forge])
+  }, [fetchIssues, headSha, refreshKey])
+
+  useEffect(() => {
+    const scope = issueScopeKey(path)
+    const stopObserved = onIssueObserved((changedScope, observed) => {
+      if (changedScope !== scope) return
+      setLoad((current) => {
+        if (current.status !== 'ready') return current
+        const merged = mergeObservedIssue(current.issues, observed)
+        return merged.changed ? { ...current, issues: merged.items } : current
+      })
+    })
+    const stopChanged = onIssuesChanged((changedScope) => {
+      if (changedScope === scope) void loadRef.current(true)
+    })
+    return () => {
+      stopObserved()
+      stopChanged()
+    }
+  }, [path])
+
+  useEffect(() => {
+    const onFocus = () => {
+      if (readyRef.current && shouldRefreshOnFocus(lastLoadedAtRef.current, Date.now(), ISSUE_LIST_FOCUS_STALE_MS)) {
+        void loadRef.current(true)
+      }
+    }
+    window.addEventListener('focus', onFocus)
+    return () => window.removeEventListener('focus', onFocus)
+  }, [])
 
   const show = (issue: Issue): void => store.getState().openView({ kind: 'issue', number: issue.number })
   const menu = (issue: Issue, slug: string): MenuItem[] => {

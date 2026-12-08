@@ -10,6 +10,7 @@ import { isAiConfigured } from '@shared/settings'
 import { PullRequestDraftLoader } from '@renderer/components/github/PullRequestDraftLoader'
 import { forgeOf, hasIssues, isGitHub, type Proposals } from '@renderer/state/forge'
 import { proposalsChanged } from '@renderer/state/graphGitHub'
+import { issuesChanged, issueScopeKey } from '@renderer/state/issueSync'
 import type { Issue, PullRequest } from '@shared/types'
 import { api } from '@renderer/api/client'
 import { runTracked } from '@renderer/state/run'
@@ -249,6 +250,7 @@ export async function createIssueDialog(store: StoreApi<RepoState>): Promise<voi
     submitLabel: 'Create issue',
     onSubmit: async (values) => {
       const issue = await forge.createIssue(state.path, { title: String(values.title).trim(), body: String(values.body) })
+      issuesChanged(issueScopeKey(state.path))
       toast('success', `Issue #${issue.number} created`)
       store.getState().openView({ kind: 'issue', number: issue.number })
     },
@@ -285,6 +287,7 @@ export async function createWorkItemDialog(store: StoreApi<RepoState>): Promise<
         title: String(values.title).trim(),
         body: String(values.body),
       })
+      issuesChanged(issueScopeKey('', 'jira'))
       toast('success', `Work item ${issue.key ?? ''} created`)
       store.getState().openView({ kind: 'issue', number: issue.number, key: issue.key, tracker: 'jira' })
     },
@@ -305,6 +308,7 @@ export async function createCardDialog(store: StoreApi<RepoState>): Promise<void
     submitLabel: 'Create card',
     onSubmit: async (values) => {
       const issue = await api.trello.createCard({ board: String(values.board).trim(), title: String(values.title).trim(), body: String(values.body) })
+      issuesChanged(issueScopeKey('', 'trello'))
       toast('success', `Card ${issue.key ?? ''} created`)
       store.getState().openView({ kind: 'issue', number: issue.number, key: issue.id, tracker: 'trello' })
     },
