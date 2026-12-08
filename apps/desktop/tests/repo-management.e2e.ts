@@ -184,12 +184,51 @@ describe('repository management page', () => {
     await page.getByRole('menuitem', { name: 'Show Favorites' }).click()
     await page.getByTestId('repo-section-favorites').waitFor()
 
-    // Open repository details drawer and verify README rendering.
+    // Open repository details drawer and verify README rendering and drag resizing.
     await alphaOpenRow.getByRole('button', { name: /Open repository details/ }).click()
     const drawer = page.getByTestId('repo-details-drawer')
+    const resizer = page.getByTestId('repo-details-resizer')
     await drawer.waitFor()
+    await resizer.waitFor()
     await drawer.getByText('Alpha Project').waitFor()
     await drawer.getByText('Alpha README details.').waitFor()
+
+    const initialDrawerBox = await drawer.boundingBox()
+    const resizerBox = await resizer.boundingBox()
+    expect(initialDrawerBox).not.toBeNull()
+    expect(resizerBox).not.toBeNull()
+
+    const startX = resizerBox!.x + resizerBox!.width / 2
+    const startY = resizerBox!.y + resizerBox!.height / 2
+    await page.mouse.move(startX, startY)
+    await page.mouse.down()
+    await page.mouse.move(startX - 120, startY, { steps: 5 })
+    await page.mouse.up()
+
+    const widenedBox = await drawer.boundingBox()
+    expect(widenedBox).not.toBeNull()
+    expect(widenedBox!.width).toBeGreaterThan(initialDrawerBox!.width + 80)
+
+    // Resized width persists across closing and reopening the drawer.
+    await drawer.getByRole('button', { name: 'Close repository details' }).click()
+    await expect.poll(() => page.getByTestId('repo-details-drawer').count()).toBe(0)
+    await expect.poll(() => page.getByTestId('repo-details-resizer').count()).toBe(0)
+
+    await alphaOpenRow.getByRole('button', { name: /Open repository details/ }).click()
+    await drawer.waitFor()
+    const reopenedBox = await drawer.boundingBox()
+    expect(reopenedBox).not.toBeNull()
+    expect(Math.abs(reopenedBox!.width - widenedBox!.width)).toBeLessThanOrEqual(2)
+
+    // Double-clicking the drag bar resets the drawer width to the default.
+    await resizer.dblclick()
+    await expect
+      .poll(async () => {
+        const box = await drawer.boundingBox()
+        return box ? Math.abs(box.width - initialDrawerBox!.width) : Number.POSITIVE_INFINITY
+      })
+      .toBeLessThanOrEqual(4)
+
     await drawer.getByRole('button', { name: 'Close repository details' }).click()
     await expect.poll(() => page.getByTestId('repo-details-drawer').count()).toBe(0)
 

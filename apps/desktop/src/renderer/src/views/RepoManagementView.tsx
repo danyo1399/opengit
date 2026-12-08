@@ -1,4 +1,13 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type PointerEvent as ReactPointerEvent,
+} from 'react'
 import {
   ArrowDown,
   ArrowDownToLine,
@@ -39,9 +48,13 @@ import { cx } from '@renderer/util/cx'
 import { countLabel } from '@renderer/util/format'
 import { joinPath, pathKey, samePath } from '@renderer/util/paths'
 import {
+  DRAWER_DEFAULT_WIDTH,
+  DRAWER_MAX_WIDTH,
+  DRAWER_MIN_WIDTH,
   README_CANDIDATES,
   SECTION_COLORS,
   buildAllRepositories,
+  clampDrawerWidth,
   loadRepoMgmtPrefs,
   matchesRepoFilter,
   parseRemoteMeta,
@@ -62,6 +75,9 @@ interface SectionDef {
 }
 
 type SectionBusy = 'fetch' | 'pull'
+
+const DRAWER_KEYBOARD_STEP = 24
+const DRAWER_KEYBOARD_STEP_LARGE = 64
 
 /** Run async work over `items` with a bounded concurrency limit. */
 async function runPool<T>(items: readonly T[], limit: number, worker: (item: T) => Promise<void>): Promise<void> {
@@ -135,7 +151,12 @@ export function RepoManagementView() {
     filename: '',
     content: '',
   })
+  const [dragDrawerWidth, setDragDrawerWidth] = useState<number | null>(null)
+  const [isResizingDrawer, setIsResizingDrawer] = useState(false)
 
+  const containerRef = useRef<HTMLDivElement>(null)
+  const drawerRef = useRef<HTMLElement>(null)
+  const resizeDragRef = useRef<{ startX: number; startWidth: number; latestWidth: number | null } | null>(null)
   const inspectSeqRef = useRef(0)
   const lastFocusedAtRef = useRef(0)
   const inspectionsRef = useRef(inspections)
@@ -277,6 +298,9 @@ export function RepoManagementView() {
   // Load README for the repository details drawer.
   useEffect(() => {
     if (!detailPath) {
+      resizeDragRef.current = null
+      setIsResizingDrawer(false)
+      setDragDrawerWidth(null)
       setReadmeState({ status: 'idle', filename: '', content: '' })
       return
     }
@@ -314,6 +338,54 @@ export function RepoManagementView() {
   )
   const detailInspection = detailRepo ? inspections[pathKey(detailRepo.path)] : undefined
   const detailIsFavorite = detailRepo ? favorites.some((item) => samePath(item.path, detailRepo.path)) : false
+  const effectiveDrawerWidth = dragDrawerWidth ?? prefs.drawerWidth
+
+  const handleDrawerResizeStart = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0) return
+    event.preventDefault()
+    const startWidth = drawerRef.current?.getBoundingClientRect().width ?? prefs.drawerWidth ?? DRAWER_DEFAULT_WIDTH
+    resizeDragRef.current = { startX: event.clientX, startWidth, latestWidth: null }
+    setIsResizingDrawer(true)
+    event.currentTarget.setPointerCapture(event.pointerId)
+  }
+
+  const handleDrawerResizeMove = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = resizeDragRef.current
+    if (!drag) return
+    const next = clampDrawerWidth(drag.startWidth + (drag.startX - event.clientX), containerRef.current?.clientWidth)
+    drag.latestWidth = next
+    setDragDrawerWidth(next)
+  }
+
+  const stopDrawerResize = () => {
+    const drag = resizeDragRef.current
+    if (!drag) return
+    const width = drag.latestWidth
+    resizeDragRef.current = null
+    setIsResizingDrawer(false)
+    setDragDrawerWidth(null)
+    if (width !== null) {
+      updatePrefs((prev) => ({ ...prev, drawerWidth: width }))
+    }
+  }
+
+  const resetDrawerWidth = () => {
+    updatePrefs((prev) => ({ ...prev, drawerWidth: null }))
+  }
+
+  const handleDrawerResizeKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+      event.preventDefault()
+      const step = event.shiftKey ? DRAWER_KEYBOARD_STEP_LARGE : DRAWER_KEYBOARD_STEP
+      const delta = event.key === 'ArrowLeft' ? step : -step
+      const current = drawerRef.current?.getBoundingClientRect().width ?? prefs.drawerWidth ?? DRAWER_DEFAULT_WIDTH
+      const next = clampDrawerWidth(current + delta, containerRef.current?.clientWidth)
+      updatePrefs((prev) => ({ ...prev, drawerWidth: next }))
+    } else if (event.key === 'Enter' || event.key === 'Home') {
+      event.preventDefault()
+      resetDrawerWidth()
+    }
+  }
 
   const toggleSectionCollapsed = (sectionId: string) => {
     updatePrefs((prev) => {
@@ -562,7 +634,7 @@ export function RepoManagementView() {
   }
 
   return (
-    <div className="og-repomgmt" data-testid="repo-management">
+    <div ref={containerRef} className={cx('og-repomgmt', isResizingDrawer && 'og-repomgmt--resizing')} data-testid="repo-management">
       <div className="og-repomgmt__main">
         <header className="og-repomgmt__header">
           <div className="og-repomgmt__top">
@@ -952,7 +1024,32 @@ export function RepoManagementView() {
       </div>
 
       {detailRepo && (
-        <aside className="og-repomgmt__drawer" data-testid="repo-details-drawer" aria-label="Repository details">
+        <>
+          <div
+            className={cx('og-repomgmt__resizer', isResizingDrawer && 'og-repomgmt__resizer--dragging')}
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="Resize repository details panel"
+            aria-valuemin={DRAWER_MIN_WIDTH}
+            aria-valuemax={DRAWER_MAX_WIDTH}
+            aria-valuenow={effectiveDrawerWidth ?? undefined}
+            title="Drag to resize (double-click to reset)"
+            data-testid="repo-details-resizer"
+            tabIndex={0}
+            onPointerDown={handleDrawerResizeStart}
+            onPointerMove={handleDrawerResizeMove}
+            onPointerUp={stopDrawerResize}
+            onPointerCancel={stopDrawerResize}
+            onDoubleClick={resetDrawerWidth}
+            onKeyDown={handleDrawerResizeKeyDown}
+          />
+          <aside
+            ref={drawerRef}
+            className="og-repomgmt__drawer"
+            style={effectiveDrawerWidth !== null ? { width: effectiveDrawerWidth } : undefined}
+            data-testid="repo-details-drawer"
+            aria-label="Repository details"
+          >
           <div className="og-repomgmt__drawer-head">
             <div className="og-repomgmt__drawer-titles">
               <h2 className="og-truncate">{detailInspection?.fullName || detailRepo.name}</h2>
@@ -1017,6 +1114,7 @@ export function RepoManagementView() {
             )}
           </div>
         </aside>
+        </>
       )}
     </div>
   )

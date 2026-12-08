@@ -1,7 +1,19 @@
 import { describe, expect, it } from 'vitest'
 import type { Remote, WorkingTreeStatus } from '@opengit/core'
 import { parseOpenTabs, snapshotOpenTabs } from '../src/shared/openTabs'
-import { buildAllRepositories, matchesRepoFilter, parseRemoteMeta, summarizeWip } from '../src/renderer/src/util/repoManagement'
+import {
+  DRAWER_DEFAULT_WIDTH,
+  DRAWER_MAX_WIDTH,
+  DRAWER_MIN_MAIN_WIDTH,
+  DRAWER_MIN_WIDTH,
+  buildAllRepositories,
+  clampDrawerWidth,
+  loadRepoMgmtPrefs,
+  matchesRepoFilter,
+  parseRemoteMeta,
+  saveRepoMgmtPrefs,
+  summarizeWip,
+} from '../src/renderer/src/util/repoManagement'
 
 describe('parseRemoteMeta', () => {
   it('parses GitHub HTTPS and SSH remotes', () => {
@@ -133,5 +145,63 @@ describe('openTabs repo-management persistence', () => {
 
     // When no repo tabs remain, repo-management is not stored as activeTab.
     expect(snapshotOpenTabs([repoMgmt], repoMgmt.id, snap.activeTab)).toEqual({ repoPaths: [], activeTab: null })
+  })
+})
+
+describe('drawer width clamping and prefs persistence', () => {
+  it('clamps drawer width within bounds and available container width', () => {
+    expect(clampDrawerWidth(540)).toBe(540)
+    expect(clampDrawerWidth(480.6)).toBe(481)
+    expect(clampDrawerWidth(120)).toBe(DRAWER_MIN_WIDTH)
+    expect(clampDrawerWidth(5000)).toBe(DRAWER_MAX_WIDTH)
+    expect(clampDrawerWidth(900, 1000)).toBe(1000 - DRAWER_MIN_MAIN_WIDTH)
+    expect(clampDrawerWidth(500, 400)).toBe(DRAWER_MIN_WIDTH)
+    expect(clampDrawerWidth(Number.NaN)).toBe(DRAWER_DEFAULT_WIDTH)
+    expect(clampDrawerWidth(Number.POSITIVE_INFINITY)).toBe(DRAWER_DEFAULT_WIDTH)
+  })
+
+  it('persists and validates drawerWidth in localStorage preferences', () => {
+    const original = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+    const store = new Map<string, string>()
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: {
+        getItem: (key: string) => store.get(key) ?? null,
+        setItem: (key: string, value: string) => {
+          store.set(key, value)
+        },
+        removeItem: (key: string) => {
+          store.delete(key)
+        },
+      },
+    })
+
+    try {
+      expect(loadRepoMgmtPrefs().drawerWidth).toBeNull()
+
+      saveRepoMgmtPrefs({
+        showWipSummary: true,
+        collapsedSections: [],
+        hiddenSections: [],
+        sectionColors: {},
+        drawerWidth: 680,
+      })
+      expect(loadRepoMgmtPrefs().drawerWidth).toBe(680)
+
+      store.set(
+        'opengit.repo-management.prefs',
+        JSON.stringify({ drawerWidth: 100 }),
+      )
+      expect(loadRepoMgmtPrefs().drawerWidth).toBe(DRAWER_MIN_WIDTH)
+
+      store.set(
+        'opengit.repo-management.prefs',
+        JSON.stringify({ drawerWidth: 'wide' }),
+      )
+      expect(loadRepoMgmtPrefs().drawerWidth).toBeNull()
+    } finally {
+      if (original) Object.defineProperty(globalThis, 'localStorage', original)
+      else Reflect.deleteProperty(globalThis, 'localStorage')
+    }
   })
 })

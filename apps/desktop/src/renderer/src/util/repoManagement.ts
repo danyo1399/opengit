@@ -52,6 +52,7 @@ export interface RepoMgmtPrefs {
   collapsedSections: string[]
   hiddenSections: string[]
   sectionColors: Record<string, string>
+  drawerWidth: number | null
 }
 
 export interface SectionColorOption {
@@ -81,6 +82,11 @@ export const README_CANDIDATES: readonly string[] = [
   'README',
 ]
 
+export const DRAWER_DEFAULT_WIDTH = 540
+export const DRAWER_MIN_WIDTH = 320
+export const DRAWER_MAX_WIDTH = 1200
+export const DRAWER_MIN_MAIN_WIDTH = 280
+
 const PREFS_STORAGE_KEY = 'opengit.repo-management.prefs'
 
 const DEFAULT_PREFS: RepoMgmtPrefs = {
@@ -88,6 +94,18 @@ const DEFAULT_PREFS: RepoMgmtPrefs = {
   collapsedSections: [],
   hiddenSections: [],
   sectionColors: {},
+  drawerWidth: null,
+}
+
+/** Clamp the repository details drawer width within safe bounds and available container width. */
+export function clampDrawerWidth(width: number, containerWidth?: number): number {
+  const containerMax =
+    typeof containerWidth === 'number' && Number.isFinite(containerWidth) && containerWidth > 0
+      ? Math.max(DRAWER_MIN_WIDTH, containerWidth - DRAWER_MIN_MAIN_WIDTH)
+      : DRAWER_MAX_WIDTH
+  const max = Math.max(DRAWER_MIN_WIDTH, Math.min(DRAWER_MAX_WIDTH, containerMax))
+  const safe = Number.isFinite(width) ? Math.round(width) : DRAWER_DEFAULT_WIDTH
+  return Math.min(max, Math.max(DRAWER_MIN_WIDTH, safe))
 }
 
 /** Extract owner, `owner/repo` full name, and web URL from a repository's remotes. */
@@ -254,6 +272,10 @@ export function loadRepoMgmtPrefs(): RepoMgmtPrefs {
               ),
             )
           : {},
+      drawerWidth:
+        typeof parsed.drawerWidth === 'number' && Number.isFinite(parsed.drawerWidth)
+          ? clampDrawerWidth(parsed.drawerWidth)
+          : null,
     }
   } catch {
     return { ...DEFAULT_PREFS }
