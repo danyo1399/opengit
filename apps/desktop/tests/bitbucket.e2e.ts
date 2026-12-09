@@ -4,7 +4,7 @@ import type { AddressInfo } from 'node:net'
 import path from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import { createFixture, cleanupFixtures, type Fixture } from './fixture'
-import { launchApp, waitFor, type LaunchedApp } from './harness'
+import { ensureSectionOpen, launchApp, waitFor, type LaunchedApp } from './harness'
 
 let app: LaunchedApp | null = null
 /** The API stand-ins of a test, closed with its fixtures. */
@@ -154,6 +154,7 @@ describe('Bitbucket pull requests, through the REST API', () => {
     const { page } = app
     await page.getByTestId('repo-view').waitFor()
     await page.getByTestId('graph-row').first().waitFor()
+    await ensureSectionOpen(page, 'pull-requests')
 
     const panel = section(page, 'pull requests')
     const own = page.getByTestId('pull-request-1')
@@ -221,6 +222,7 @@ describe('Bitbucket pull requests, through the REST API', () => {
     app = await launch(fixture, api)
     const { page } = app
     await page.getByTestId('repo-view').waitFor()
+    await ensureSectionOpen(page, 'pull-requests')
     // Once the panel has asked for its own list.
     await page.getByTestId('pull-request-1').waitFor()
     await page.getByRole('tab', { name: 'Launchpad' }).click()
@@ -250,6 +252,7 @@ describe('Bitbucket pull requests, through the REST API', () => {
       const fixture = await repository(credentials)
       app = await launch(fixture, api)
       await app.page.getByTestId('repo-view').waitFor()
+      await ensureSectionOpen(app.page, 'pull-requests')
       // Not known to be Bitbucket's until git and the API have answered for it.
       await expect.poll(() => section(app!.page, 'pull requests').innerText(), { timeout: 15_000 }).toContain(expected)
       await app.close()

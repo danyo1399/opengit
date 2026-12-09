@@ -5,7 +5,7 @@ import type { AddressInfo } from 'node:net'
 import path from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import { cleanupFixtures, createFixture, type Fixture } from './fixture'
-import { launchApp, waitFor, type LaunchedApp } from './harness'
+import { ensureSectionOpen, launchApp, waitFor, type LaunchedApp } from './harness'
 
 let app: LaunchedApp | null = null
 const closers: (() => Promise<void>)[] = []
@@ -299,6 +299,7 @@ describe('signing in to Azure DevOps in Preferences, instead of with the az CLI'
     })
     const { page } = app
     await page.getByTestId('repo-view').waitFor()
+    await ensureSectionOpen(page, 'pull-requests')
     await page.locator('[data-section="pull requests"]').getByText(/Sign in to Azure DevOps/).waitFor()
 
     await openAzurePreferences(page)
@@ -327,6 +328,8 @@ describe('signing in to Azure DevOps in Preferences, instead of with the az CLI'
     // Back in the repository, pull requests and work items load through the REST API without calling `az` for data.
     const azCallsBeforeRepo = (await fs.readFile(fixture.path('az.log'), 'utf8').catch(() => '')).split('\n').filter(Boolean).length
     await page.getByRole('tab', { name: 'repo' }).click()
+    await ensureSectionOpen(page, 'pull-requests')
+    await ensureSectionOpen(page, 'issues')
     await page.getByTestId('pull-request-1').waitFor()
     expect(await page.getByTestId('pull-request-2').innerText()).toContain('Rewrite everything')
     await page.getByTestId('pull-request-2').getByRole('img', { name: 'Waiting for your review' }).waitFor()

@@ -831,7 +831,7 @@ describe('leftPanel settings helpers', () => {
         hiddenSections: [' tags ', '', 123, 'tags', 'submodules'],
         sectionOrder: ['worktrees', '  ', null, 'local', 'worktrees'],
         sectionOpen: { ' remote ': false, local: true, bad: 'yes', '': false },
-        sectionHeights: { ' local ': 180.6, tags: 20, remote: Number.NaN, stash: Infinity, bad: '100', '': 120 },
+        sectionHeights: { ' local ': 180.6, tags: 20, issues: 60, remote: Number.NaN, stash: Infinity, bad: '100', '': 120 },
       }),
     ).toEqual({
       hiddenSections: ['tags', 'submodules'],

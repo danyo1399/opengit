@@ -2,7 +2,7 @@ import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import { createFixture, cleanupFixtures, type Fixture } from './fixture'
-import { launchApp, waitFor, type LaunchedApp } from './harness'
+import { ensureSectionOpen, launchApp, waitFor, type LaunchedApp } from './harness'
 
 let app: LaunchedApp | null = null
 
@@ -181,6 +181,7 @@ describe('GitHub Actions', () => {
 
     const bin = await standInGh(fixture, [ciMain, releaseTag, ciOlder], [ciMain, ciOlder], [featureRun])
     const { page } = await open(fixture, { path: bin })
+    await ensureSectionOpen(page, 'actions')
     const section = page.locator('[data-section="actions"]')
     await section.waitFor()
 
@@ -280,6 +281,7 @@ describe('GitHub Actions', () => {
     await fs.writeFile(path.join(bin, 'gh'), '#!/bin/sh\nexit 1\n')
     await fs.chmod(path.join(bin, 'gh'), 0o755)
     const { page } = await open(fixture, { path: bin })
+    await ensureSectionOpen(page, 'actions')
     const section = page.locator('[data-section="actions"]')
     await section.waitFor()
     await section.getByText('Sign in to GitHub in Preferences › GitHub, or run "gh auth login" in a terminal.').waitFor()

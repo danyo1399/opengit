@@ -2,7 +2,7 @@ import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import { createFixture, cleanupFixtures, serveRemote, type Fixture } from './fixture'
-import { launchApp, waitFor, type LaunchedApp } from './harness'
+import { ensureSectionOpen, launchApp, waitFor, type LaunchedApp } from './harness'
 
 let app: LaunchedApp | null = null
 
@@ -179,6 +179,7 @@ describe('GitLab merge requests, through the glab CLI', () => {
     const { page } = app
     await page.getByTestId('repo-view').waitFor()
     await page.getByTestId('graph-row').first().waitFor()
+    await ensureSectionOpen(page, 'pull-requests')
 
     // Called merge requests there, and listed with what stands out about each.
     const panel = section(page, 'merge requests')
@@ -253,6 +254,7 @@ describe('GitLab merge requests, through the glab CLI', () => {
     app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin') })
     const { page } = app
     await page.getByTestId('repo-view').waitFor()
+    await ensureSectionOpen(page, 'pull-requests')
     await page.getByTestId('pull-request-3').click({ button: 'right' })
     await page.getByRole('menuitem', { name: 'Check out feature/forked' }).click()
     await waitFor(() => fixture.git(['branch', '--show-current']).trim(), (name) => name === 'feature/forked', 'the merge request to be checked out')
@@ -264,6 +266,8 @@ describe('GitLab merge requests, through the glab CLI', () => {
     app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin') })
     const { page } = app
     await page.getByTestId('repo-view').waitFor()
+    await ensureSectionOpen(page, 'pull-requests')
+    await ensureSectionOpen(page, 'issues')
     // Once the panel has asked for its own list.
     await page.getByTestId('pull-request-1').waitFor()
     await page.getByRole('tab', { name: 'Launchpad' }).click()
@@ -290,6 +294,7 @@ describe('GitLab merge requests, through the glab CLI', () => {
     app = await launchApp({ openPath: there.dir, path: there.path('bin') })
     const { page } = app
     await page.getByTestId('repo-view').waitFor()
+    await ensureSectionOpen(page, 'pull-requests')
     await page.getByTestId('pull-request-1').waitFor()
     expect(await page.getByTestId('pull-request-summary').innerText()).toContain('https://gitlab.example.com/acme/widget')
     expect(await asked(there)).toContain('glab mr list --repo https://gitlab.example.com/acme/widget --output json --per-page 50')
@@ -302,6 +307,7 @@ describe('GitLab merge requests, through the glab CLI', () => {
     })
     app = await launchApp({ openPath: elsewhere.dir, path: elsewhere.path('bin') })
     await app.page.getByTestId('repo-view').waitFor()
+    await ensureSectionOpen(app.page, 'pull-requests')
     // Not GitLab to the app: the panel keeps its default title. Once both tools have said the address is not theirs; GitHub's takes a moment for a server it does not know.
     await expect.poll(() => section(app!.page, 'pull requests').innerText(), { timeout: 15_000 }).toContain('Available for repositories on GitHub, GitLab, Azure DevOps or Bitbucket.')
     expect(await app.page.locator('[data-section="issues"]').count()).toBe(0)
@@ -314,6 +320,7 @@ describe('GitLab merge requests, through the glab CLI', () => {
     app = await launchApp({ openPath: signedOut.dir, path: signedOut.path('bin') })
     const { page } = app
     await page.getByTestId('repo-view').waitFor()
+    await ensureSectionOpen(page, 'pull-requests')
     await expect.poll(() => section(page, 'merge requests').innerText(), { timeout: 15_000 }).toContain('Sign in to GitLab: run "glab auth login" in a terminal.')
     await app.close()
     app = null
@@ -321,6 +328,7 @@ describe('GitLab merge requests, through the glab CLI', () => {
     const missing = await repository('gitlab.com', async () => {})
     app = await launchApp({ openPath: missing.dir })
     await app.page.getByTestId('repo-view').waitFor()
+    await ensureSectionOpen(app.page, 'pull-requests')
     await expect.poll(() => section(app!.page, 'merge requests').innerText(), { timeout: 15_000 }).toContain('Install the GitLab CLI (glab)')
   })
 })
@@ -333,6 +341,7 @@ describe('GitLab issues, through the glab CLI', () => {
     app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin') })
     const { page } = app
     await page.getByTestId('repo-view').waitFor()
+    await ensureSectionOpen(page, 'issues')
 
     // Those assigned to the signed-in user to start with.
     const own = page.getByTestId('issue-7')
@@ -406,6 +415,7 @@ describe('GitLab issues, through the glab CLI', () => {
     app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin') })
     const { page } = app
     await page.getByTestId('repo-view').waitFor()
+    await ensureSectionOpen(page, 'issues')
     await page.getByTestId('issue-7').click()
     await page.getByTestId('issue-view').waitFor()
     await page.getByTestId('issue-branch').click()

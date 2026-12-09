@@ -78,18 +78,20 @@ export function ActionsSection({ refreshKey = 0 }: { refreshKey?: number } = {})
   ]
 
   return (
-    <div data-testid="actions-section">
+    <div className="og-side__section-content" data-testid="actions-section">
       {branch && load.status !== 'unavailable' && (
-        <SegmentedControl
-          label="Workflow runs to show"
-          className="og-actions__scope"
-          value={scope}
-          onChange={setScope}
-          options={[
-            { value: 'all', label: 'All' },
-            { value: 'branch', label: 'This branch', tip: `Only runs on ${branch}` },
-          ]}
-        />
+        <div className="og-side__controls">
+          <SegmentedControl
+            label="Workflow runs to show"
+            className="og-actions__scope"
+            value={scope}
+            onChange={setScope}
+            options={[
+              { value: 'all', label: 'All' },
+              { value: 'branch', label: 'This branch', tip: `Only runs on ${branch}` },
+            ]}
+          />
+        </div>
       )}
       {load.status === 'loading' && (
         <div className="og-side__note">

@@ -2,7 +2,7 @@ import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import { createFixture, cleanupFixtures, type Fixture } from './fixture'
-import { launchApp, openChanges, releaseDataFolder, waitFor, type LaunchedApp } from './harness'
+import { ensureSectionOpen, launchApp, openChanges, releaseDataFolder, waitFor, type LaunchedApp } from './harness'
 
 let app: LaunchedApp | null = null
 
@@ -189,6 +189,7 @@ describe('stashes', () => {
 
     // The same line changes again, uncommitted.
     await editOnDisk(page, fixture, 'shared.txt', 'the newer line\nsecond line\n')
+    await ensureSectionOpen(page, 'stash')
     await page.locator('[data-stash="0"]').hover()
     await page.locator('[data-stash="0"]').getByRole('button', { name: 'Pop stash' }).click()
 
@@ -218,6 +219,7 @@ describe('stashes', () => {
     await page.getByTestId('commit-button').click()
     await waitFor(() => fixture.git(['log', '--format=%s', '-1']).trim(), (subject) => subject === 'Change the line', 'the newer change to be committed')
 
+    await ensureSectionOpen(page, 'stash')
     await page.locator('[data-stash="0"]').hover()
     await page.locator('[data-stash="0"]').getByRole('button', { name: 'Pop stash' }).click()
 

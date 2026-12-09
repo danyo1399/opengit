@@ -2,7 +2,7 @@ import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import { afterAll, afterEach, beforeAll, describe, expect, test } from 'vitest'
 import { createFixture, cleanupFixtures, type Fixture } from './fixture'
-import { AI_KEY, configureAi, crashApp, launchApp, standInAi, waitFor, type LaunchedApp } from './harness'
+import { AI_KEY, configureAi, crashApp, ensureSectionOpen, launchApp, standInAi, waitFor, type LaunchedApp } from './harness'
 
 let app: LaunchedApp | null = null
 
@@ -568,6 +568,7 @@ describe('agent sessions', () => {
       .toEqual(expectedAgentsOrder)
 
     await page.getByRole('radio', { name: 'List' }).click()
+    await ensureSectionOpen(page, 'worktrees')
     const sidebarWorktrees = page.locator('[data-section="worktrees"] [data-worktree]')
     await expect.poll(() => sidebarWorktrees.count()).toBe(3)
     expect(await sidebarWorktrees.evaluateAll((els) => els.map((el) => el.getAttribute('data-worktree')))).toEqual(expectedListOrder)
@@ -1564,6 +1565,7 @@ describe('agent session persistence across restarts', () => {
 
     // In List view, the running agent badge appears only on the linked worktree row, not on main.
     await page.getByRole('radio', { name: 'List' }).click()
+    await ensureSectionOpen(page, 'worktrees')
     const worktreesSection = page.locator('[data-section="worktrees"]')
     await expect.poll(() => worktreesSection.locator(`[data-worktree="${realFeature}"] [data-testid="agent-running"]`).count()).toBe(1)
     expect(await worktreesSection.locator(`[data-worktree="${realMain}"] [data-testid="agent-running"]`).count()).toBe(0)

@@ -3,7 +3,7 @@ import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import { createFixture, cleanupFixtures, type Fixture } from './fixture'
-import { launchApp, openChanges, waitFor, type LaunchedApp, type LaunchOptions } from './harness'
+import { ensureSectionOpen, launchApp, openChanges, waitFor, type LaunchedApp, type LaunchOptions } from './harness'
 
 let app: LaunchedApp | null = null
 
@@ -238,6 +238,7 @@ describe('submodules', () => {
     run(['submodule', 'deinit', '-q', '-f', 'vendor/lib'])
 
     const { page } = await open(fixture)
+    await ensureSectionOpen(page, 'submodules')
     const row = page.locator('[data-submodule="vendor/lib"]')
     await row.waitFor()
     expect(await row.innerText()).toContain('vendor/lib')
@@ -323,6 +324,7 @@ describe('submodules added and updated in the app', () => {
     // git clones from a path on this computer as a submodule only when the user's own configuration says so.
     await fs.appendFile(path.join(profile, 'gitconfig'), '\n[protocol "file"]\n\tallow = always\n')
     const library = fixture.path('library')
+    await ensureSectionOpen(page, 'submodules')
     const row = page.locator('[data-submodule="vendor/lib"]')
 
     // Added from its address and path: declared, cloned, and staged for a commit.

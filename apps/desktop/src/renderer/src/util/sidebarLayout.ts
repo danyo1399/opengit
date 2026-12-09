@@ -4,12 +4,17 @@ import { pathKey } from '@renderer/util/paths'
 
 export const SECTION_HEADER_HEIGHT = 27
 export const MIN_OPEN_BODY_HEIGHT = MIN_LEFT_PANEL_SECTION_HEIGHT
+export const MIN_FILTER_SECTION_HEIGHT = 116
+export const MIN_ISSUES_SECTION_HEIGHT = 148
+export const MIN_ACTIONS_SECTION_HEIGHT = 132
 
 export interface SidebarSectionInput {
   id: string
   open: boolean
   /** Measured natural height of the section's inner items container. */
   contentHeight: number
+  /** Per-section minimum body height (defaults to `MIN_OPEN_BODY_HEIGHT`). */
+  minHeight?: number
   /** User-dragged body height preference, if any. */
   preferredHeight?: number
 }
@@ -61,7 +66,8 @@ export function computeSectionHeights(sections: readonly SidebarSectionInput[], 
   const available = Math.max(0, Math.floor(containerHeight) - sections.length * SECTION_HEADER_HEIGHT)
   const measured = open.map((section) => {
     const natural = Math.max(0, Math.ceil(section.contentHeight))
-    const min = Math.min(natural, MIN_OPEN_BODY_HEIGHT)
+    const sectionMin = Math.max(0, Math.round(section.minHeight ?? MIN_OPEN_BODY_HEIGHT))
+    const min = Math.min(natural, sectionMin)
     return { ...section, natural, min }
   })
 

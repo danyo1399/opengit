@@ -4,7 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { createGitHubApi } from '../src/main/github'
 import { createFixture, cleanupFixtures } from './fixture'
-import { launchApp } from './harness'
+import { ensureSectionOpen, launchApp } from './harness'
 import { expect, test } from 'vitest'
 
 /**
@@ -161,6 +161,7 @@ test.skipIf(!process.env.OPENGIT_LIVE_GITHUB)('lists a GitHub repository\'s pull
   try {
     const { page } = app
     await page.getByTestId('repo-view').waitFor()
+    await ensureSectionOpen(page, 'pull-requests')
 
     // The panel lists the repository's open pull requests.
     const pullRequests = page.locator('[data-section="pull requests"] [data-testid^="pull-request-"]')
@@ -196,6 +197,7 @@ test.skipIf(!process.env.OPENGIT_LIVE_GITHUB)("lists a GitHub repository's issue
   try {
     const { page } = app
     await page.getByTestId('repo-view').waitFor()
+    await ensureSectionOpen(page, 'issues')
     const panel = page.locator('[data-section="issues"]')
     const rows = panel.locator('.og-row[data-testid^="issue-"]')
 

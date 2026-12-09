@@ -2,7 +2,7 @@ import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import { createFixture, cleanupFixtures } from './fixture'
-import { launchApp, waitFor, type LaunchedApp } from './harness'
+import { ensureSectionOpen, launchApp, waitFor, type LaunchedApp } from './harness'
 
 let app: LaunchedApp | null = null
 
@@ -72,6 +72,7 @@ describe('worktree WIP rows in the graph', () => {
     expect(baseTop - wtTwoTop).toBe(30)
 
     // Sidebar marks dirty worktrees with a pending-changes dot.
+    await ensureSectionOpen(page, 'worktrees')
     const sidebar = page.locator('[data-section="worktrees"]')
     await expect.poll(() => sidebar.locator(`[data-worktree="${realWtOne}"] [data-testid="worktree-dirty"]`).count()).toBe(1)
     await expect.poll(() => sidebar.locator(`[data-worktree="${realWtTwo}"] [data-testid="worktree-dirty"]`).count()).toBe(1)
@@ -179,6 +180,7 @@ describe('worktree WIP rows in the graph', () => {
 
     // Switch back to the List sidebar and use "Find in commit graph" from the Worktrees section context menu.
     await page.getByRole('radio', { name: 'List' }).click()
+    await ensureSectionOpen(page, 'worktrees')
     const mainWorktreeRow = page.locator(`[data-section="worktrees"] [data-worktree="${realMain}"]`)
     await mainWorktreeRow.waitFor()
     await mainWorktreeRow.click({ button: 'right' })
