@@ -90,16 +90,18 @@ export function PullRequestsSection({ refreshKey = 0 }: { refreshKey?: number } 
 
   return (
     <>
-      <div className="og-side__search og-prfilter">
-        <Search className="og-side__search-icon" aria-hidden />
-        <input
-          className="og-input"
-          placeholder={words?.filter ?? 'Filter…'}
-          aria-label={`Filter ${words?.one ?? 'pull request'}s`}
-          data-testid="pull-request-filter"
-          value={filter}
-          onChange={(event) => setFilter(event.target.value)}
-        />
+      <div className="og-side__controls">
+        <div className="og-side__search og-prfilter">
+          <Search className="og-side__search-icon" aria-hidden />
+          <input
+            className="og-input"
+            placeholder={words?.filter ?? 'Filter…'}
+            aria-label={`Filter ${words?.one ?? 'pull request'}s`}
+            data-testid="pull-request-filter"
+            value={filter}
+            onChange={(event) => setFilter(event.target.value)}
+          />
+        </div>
       </div>
       {load.status === 'loading' && (
         <div className="og-side__note">

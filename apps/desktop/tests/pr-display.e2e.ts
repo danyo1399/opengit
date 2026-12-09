@@ -2,7 +2,7 @@ import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import { createFixture, cleanupFixtures, type Fixture } from './fixture'
-import { launchApp, waitFor, type LaunchedApp } from './harness'
+import { ensureSectionOpen, launchApp, waitFor, type LaunchedApp } from './harness'
 
 let app: LaunchedApp | null = null
 
@@ -193,7 +193,13 @@ describe('pull request status pills across branches, worktrees, toolbar, graph, 
     await page.getByTestId('repo-view').waitFor()
     await page.getByTestId('graph-row').first().waitFor()
 
-    // 1. PullRequestsSection shows reviewDecision and checks status indicators.
+    // 0. Pull requests section starts collapsed by default with open PR count badge, while branch/graph/toolbar pills still load.
+    const prToggle = page.locator('[data-section="pull requests"] > header .og-side__toggle')
+    expect(await prToggle.getAttribute('aria-expanded')).toBe('false')
+    await expect.poll(() => page.locator('[data-section="pull requests"] > header .og-side__count').innerText()).toBe('2')
+
+    // 1. PullRequestsSection shows reviewDecision and checks status indicators once expanded.
+    await ensureSectionOpen(page, 'pull-requests')
     const pr1Row = page.getByTestId('pull-request-1')
     await pr1Row.waitFor()
     await pr1Row.getByRole('img', { name: 'Approved' }).waitFor()
@@ -221,6 +227,7 @@ describe('pull request status pills across branches, worktrees, toolbar, graph, 
     expect(await shippedBranch.getByTestId('branch-pr-5').innerText()).toContain('Merged')
 
     // 3. Left Panel Worktrees section displays draft and merged PR pills on linked worktree rows.
+    await ensureSectionOpen(page, 'worktrees')
     const worktreesSection = page.locator('[data-section="worktrees"]')
     await worktreesSection.getByTestId('worktree-row-pr-2').waitFor()
     expect(await worktreesSection.getByTestId('worktree-row-pr-2').getAttribute('data-pr-state')).toBe('draft')

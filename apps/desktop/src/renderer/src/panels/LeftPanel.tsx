@@ -70,6 +70,9 @@ import {
 import {
   computeSectionHeights,
   loadExpandedRemotes,
+  MIN_ACTIONS_SECTION_HEIGHT,
+  MIN_FILTER_SECTION_HEIGHT,
+  MIN_ISSUES_SECTION_HEIGHT,
   MIN_OPEN_BODY_HEIGHT,
   orderSections,
   reorderSectionOrder,
@@ -696,6 +699,7 @@ interface SectionDescriptor {
   title: string
   count?: number
   defaultCollapsed?: boolean
+  minHeight?: number
   action?: ReactNode
   contextItems?: MenuItem[]
   render: () => ReactNode
@@ -734,10 +738,11 @@ export function LeftPanel({ onCollapse }: { onCollapse?: () => void } = {}) {
   const [maximized, setMaximized] = useState<{ id: string; restore: Record<string, boolean> } | null>(null)
   const [draggingSplitter, setDraggingSplitter] = useState<string | null>(null)
   const [refreshCounts, setRefreshCounts] = useState<Record<string, number>>({})
-  const refreshSection = (id: string) => {
+  const refreshSection = (id: string, defaultCollapsed = false) => {
     setRefreshCounts((current) => ({ ...current, [id]: (current[id] ?? 0) + 1 }))
     const currentOpen = useApp.getState().settings.leftPanel.sectionOpen
-    if (currentOpen[id] === false) {
+    const currentlyOpen = currentOpen[id] ?? !defaultCollapsed
+    if (!currentlyOpen) {
       if (maximized !== null && maximized.id !== id) setMaximized(null)
       void updateSettings({ leftPanel: { sectionOpen: { ...currentOpen, [id]: true } } })
     }
@@ -884,7 +889,7 @@ export function LeftPanel({ onCollapse }: { onCollapse?: () => void } = {}) {
   const onGitHub = remotes.some((remote) => remote.fetchUrl !== undefined && githubSlug(remote.fetchUrl) !== null)
   // Issues are listed for GitLab too; and a repository there calls its proposed changes merge requests.
   const forge = useForge(repoPath)
-  const { byBranch: pullRequests } = useRepoPullRequests()
+  const { open: openPullRequests, byBranch: pullRequests } = useRepoPullRequests()
   // Jira and Trello are tied to no host: each is listed where it can be asked.
   const askable = new Map<TrackerKind, boolean>([
     ['jira', Boolean(useJira())],
@@ -1034,7 +1039,10 @@ export function LeftPanel({ onCollapse }: { onCollapse?: () => void } = {}) {
     {
       id: 'pull-requests',
       title: forge?.words.plural ?? 'Pull requests',
-      action: forge ? <IconButton icon={RefreshCw} label={forge.words.refresh} size="sm" onClick={() => refreshSection('pull-requests')} /> : undefined,
+      count: openPullRequests.size,
+      defaultCollapsed: true,
+      minHeight: MIN_FILTER_SECTION_HEIGHT,
+      action: forge ? <IconButton icon={RefreshCw} label={forge.words.refresh} size="sm" onClick={() => refreshSection('pull-requests', true)} /> : undefined,
       render: () => <PullRequestsSection refreshKey={refreshCounts['pull-requests'] ?? 0} />,
     },
     ...(hasIssues(forge)
@@ -1042,7 +1050,9 @@ export function LeftPanel({ onCollapse }: { onCollapse?: () => void } = {}) {
           {
             id: 'issues',
             title: 'Issues',
-            action: <IconButton icon={RefreshCw} label="Refresh issues" size="sm" onClick={() => refreshSection('issues')} />,
+            defaultCollapsed: true,
+            minHeight: MIN_ISSUES_SECTION_HEIGHT,
+            action: <IconButton icon={RefreshCw} label="Refresh issues" size="sm" onClick={() => refreshSection('issues', true)} />,
             render: () => <IssuesSection refreshKey={refreshCounts.issues ?? 0} />,
           },
         ]
@@ -1052,7 +1062,9 @@ export function LeftPanel({ onCollapse }: { onCollapse?: () => void } = {}) {
       return {
         id,
         title: tracker.name,
-        action: <IconButton icon={RefreshCw} label={`Refresh ${tracker.items}`} size="sm" onClick={() => refreshSection(id)} />,
+        defaultCollapsed: true,
+        minHeight: MIN_FILTER_SECTION_HEIGHT,
+        action: <IconButton icon={RefreshCw} label={`Refresh ${tracker.items}`} size="sm" onClick={() => refreshSection(id, true)} />,
         render: () => <TrackerSection tracker={tracker} refreshKey={refreshCounts[id] ?? 0} />,
       }
     }),
@@ -1061,7 +1073,9 @@ export function LeftPanel({ onCollapse }: { onCollapse?: () => void } = {}) {
           {
             id: 'actions',
             title: 'Actions',
-            action: <IconButton icon={RefreshCw} label="Refresh workflow runs" size="sm" onClick={() => refreshSection('actions')} />,
+            defaultCollapsed: true,
+            minHeight: MIN_ACTIONS_SECTION_HEIGHT,
+            action: <IconButton icon={RefreshCw} label="Refresh workflow runs" size="sm" onClick={() => refreshSection('actions', true)} />,
             render: () => <ActionsSection refreshKey={refreshCounts.actions ?? 0} />,
           },
         ]
@@ -1070,7 +1084,7 @@ export function LeftPanel({ onCollapse }: { onCollapse?: () => void } = {}) {
       id: 'stash',
       title: 'Stash',
       count: stashes.length,
-      defaultCollapsed: stashes.length === 0 && !filtering,
+      defaultCollapsed: !(filtering && visibleStashes.length > 0),
       action: <IconButton icon={Archive} label="Stash changes" size="sm" onClick={() => void stashSave(store)} />,
       contextItems: kindItems('stash', 'stashes'),
       render: () => (
@@ -1086,7 +1100,7 @@ export function LeftPanel({ onCollapse }: { onCollapse?: () => void } = {}) {
       id: 'tags',
       title: 'Tags',
       count: tags.length,
-      defaultCollapsed: tags.length === 0 && !filtering,
+      defaultCollapsed: !(filtering && visibleTags.length > 0),
       contextItems: kindItems('tags', 'tags'),
       render: () => (
         <>
@@ -1120,7 +1134,7 @@ export function LeftPanel({ onCollapse }: { onCollapse?: () => void } = {}) {
       id: 'submodules',
       title: 'Submodules',
       count: submodules.length,
-      defaultCollapsed: submodules.length === 0 && !filtering,
+      defaultCollapsed: true,
       action: <IconButton icon={Plus} label="Add submodule" size="sm" onClick={() => void addSubmoduleDialog(store)} />,
       render: () => (
         <>
@@ -1156,7 +1170,7 @@ export function LeftPanel({ onCollapse }: { onCollapse?: () => void } = {}) {
       id: 'worktrees',
       title: 'Worktrees',
       count: linkedWorktrees.length > 0 ? worktrees.filter((worktree) => !worktree.isBare).length : 0,
-      defaultCollapsed: linkedWorktrees.length === 0 && !filtering,
+      defaultCollapsed: !(filtering && visibleWorktrees.length > 0),
       action: <IconButton icon={Plus} label="Add worktree" size="sm" onClick={() => void addWorktree(store)} />,
       render: () => (
         <>
@@ -1324,13 +1338,20 @@ export function LeftPanel({ onCollapse }: { onCollapse?: () => void } = {}) {
     id: descriptor.id,
     open: isSectionOpen(descriptor),
     contentHeight: contentHeights[descriptor.id] ?? 0,
+    minHeight: descriptor.minHeight,
     preferredHeight: sectionHeights[descriptor.id],
   }))
 
   const layout = useMemo(
     () => computeSectionHeights(sectionInputs, containerHeight),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [containerHeight, contentHeights, sectionOpen, sectionHeights, visibleDescriptors.map((d) => `${d.id}:${Boolean(d.defaultCollapsed)}`).join('|')],
+    [
+      containerHeight,
+      contentHeights,
+      sectionOpen,
+      sectionHeights,
+      visibleDescriptors.map((d) => `${d.id}:${Boolean(d.defaultCollapsed)}:${d.minHeight ?? ''}`).join('|'),
+    ],
   )
 
   const openDescriptors = visibleDescriptors.filter((descriptor) => isSectionOpen(descriptor))
@@ -1348,8 +1369,10 @@ export function LeftPanel({ onCollapse }: { onCollapse?: () => void } = {}) {
     const startPrev = Math.round(prevEl.getBoundingClientRect().height)
     const startNext = Math.round(nextEl.getBoundingClientRect().height)
     const total = startPrev + startNext
-    const prevMin = Math.min(contentHeights[prevId] ?? startPrev, MIN_OPEN_BODY_HEIGHT)
-    const nextMin = Math.min(contentHeights[nextId] ?? startNext, MIN_OPEN_BODY_HEIGHT)
+    const minHeightOf = (id: string): number =>
+      visibleDescriptors.find((descriptor) => descriptor.id === id)?.minHeight ?? MIN_OPEN_BODY_HEIGHT
+    const prevMin = Math.min(contentHeights[prevId] ?? startPrev, minHeightOf(prevId))
+    const nextMin = Math.min(contentHeights[nextId] ?? startNext, minHeightOf(nextId))
     const prevMax = Math.max(prevMin, total - nextMin)
     const splitterKey = `${prevId}-${nextId}`
     let latest = useApp.getState().settings.leftPanel.sectionHeights

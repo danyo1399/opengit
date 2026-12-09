@@ -4,7 +4,7 @@ import type { AddressInfo } from 'node:net'
 import path from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import { createFixture, cleanupFixtures, type Fixture } from './fixture'
-import { launchApp, waitFor, type LaunchedApp } from './harness'
+import { ensureSectionOpen, launchApp, waitFor, type LaunchedApp } from './harness'
 
 let app: LaunchedApp | null = null
 const closers: (() => Promise<void>)[] = []
@@ -127,6 +127,7 @@ describe('Jira work items, through the acli CLI', () => {
     app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin') })
     const { page } = app
     await page.getByTestId('repo-view').waitFor()
+    await ensureSectionOpen(page, 'tracker:jira')
 
     // Not tied to the repository's host: it is listed for any repository, beside the sections on that host.
     const own = page.getByTestId('jira-TEAM-7')
@@ -198,6 +199,7 @@ describe('Jira work items, through the acli CLI', () => {
     const signedOut = await repository(async (f) => void (await standIn(f, refusal)))
     app = await launchApp({ openPath: signedOut.dir, path: signedOut.path('bin') })
     await app.page.getByTestId('repo-view').waitFor()
+    await ensureSectionOpen(app.page, 'tracker:jira')
     // Not asked until a repository is open: the tool is there, so its word for it is shown.
     await expect.poll(() => section(app!.page, 'jira').innerText(), { timeout: 15_000 }).toContain('You are not logged in to any Jira site.')
     await app.close()
@@ -206,6 +208,7 @@ describe('Jira work items, through the acli CLI', () => {
     const none = await repository()
     app = await launchApp({ openPath: none.dir })
     await app.page.getByTestId('repo-view').waitFor()
+    await ensureSectionOpen(app.page, 'pull-requests')
     // Once everything else about the repository has settled, no section of Jira's has appeared.
     await expect.poll(() => section(app!.page, 'pull requests').innerText(), { timeout: 15_000 }).toContain('Available for repositories')
     await new Promise((resolve) => setTimeout(resolve, 750))
@@ -339,6 +342,7 @@ describe('Jira work items, through a PAT token', () => {
     await page.getByTestId('repo-view').waitFor()
 
     // Initially no acli and no PAT: no Jira section.
+    await ensureSectionOpen(page, 'pull-requests')
     await expect.poll(() => section(page, 'pull requests').innerText(), { timeout: 15_000 }).toContain('Available for repositories')
     expect(await page.locator('[data-section="jira"]').count()).toBe(0)
 
@@ -362,6 +366,7 @@ describe('Jira work items, through a PAT token', () => {
 
     // Switch back to the repository: Jira section appears automatically and lists TEAM-7.
     await page.getByRole('tab', { name: 'repo' }).click()
+    await ensureSectionOpen(page, 'tracker:jira')
     const own = page.getByTestId('jira-TEAM-7')
     await own.waitFor()
     expect(await own.innerText()).toContain('Nothing works')

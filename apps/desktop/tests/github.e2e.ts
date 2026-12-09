@@ -3,7 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import { createFixture, cleanupFixtures, serveRemote, type Fixture } from './fixture'
-import { AI_KEY, configureAi, launchApp, standInAi, waitFor, type AiForm, type LaunchedApp } from './harness'
+import { AI_KEY, configureAi, ensureSectionOpen, launchApp, standInAi, waitFor, type AiForm, type LaunchedApp } from './harness'
 
 let app: LaunchedApp | null = null
 
@@ -217,6 +217,9 @@ describe('GitHub pull requests and issues, read through the gh CLI', () => {
     app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin') })
     const { page } = app
     await page.getByTestId('repo-view').waitFor()
+    // Pull requests starts collapsed by default with its open count badge visible on the header.
+    await expect.poll(() => page.locator('[data-section="pull requests"] > header .og-side__count').innerText()).toBe('2')
+    await ensureSectionOpen(page, 'pull-requests')
     const mine = page.getByTestId('pull-request-1')
     await mine.waitFor()
     expect(await mine.innerText()).toContain('Answer the question')
@@ -273,6 +276,7 @@ describe('GitHub pull requests and issues, read through the gh CLI', () => {
     app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin') })
     const { page } = app
     await page.getByTestId('repo-view').waitFor()
+    await ensureSectionOpen(page, 'pull-requests')
     await page.getByTestId('pull-request-1').waitFor()
     await page.getByRole('button', { name: 'Create pull request' }).click()
     const form = page.getByRole('dialog')
@@ -301,6 +305,7 @@ describe('GitHub pull requests and issues, read through the gh CLI', () => {
     app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin') })
     const { page } = app
     await page.getByTestId('repo-view').waitFor()
+    await ensureSectionOpen(page, 'pull-requests')
     await page.getByTestId('pull-request-1').waitFor()
     await page.getByRole('button', { name: 'Create pull request' }).click()
     const form = page.getByRole('dialog')
@@ -369,6 +374,7 @@ describe('GitHub pull requests and issues, read through the gh CLI', () => {
     app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin') })
     const { page } = app
     await page.getByTestId('repo-view').waitFor()
+    await ensureSectionOpen(page, 'pull-requests')
     await page.getByTestId('pull-request-1').waitFor()
 
     await page.locator('[data-ref-kind="local"][data-ref-name="feature/answer"]').click({ button: 'right' })
@@ -396,6 +402,7 @@ describe('GitHub pull requests and issues, read through the gh CLI', () => {
         app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin') })
         const { page } = app
         await page.getByTestId('repo-view').waitFor()
+        await ensureSectionOpen(page, 'pull-requests')
         await page.getByTestId('pull-request-1').waitFor()
         await configureAi(page, endpoint.url, 'stand-in', form, AI_KEY)
         await page.getByRole('button', { name: 'Create pull request' }).click()
@@ -439,6 +446,7 @@ describe('GitHub pull requests and issues, read through the gh CLI', () => {
       app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin') })
       const { page } = app
       await page.getByTestId('repo-view').waitFor()
+      await ensureSectionOpen(page, 'pull-requests')
       await page.getByTestId('pull-request-1').waitFor()
       await configureAi(page, endpoint.url, 'stand-in', 'openai', AI_KEY)
 
@@ -476,6 +484,7 @@ describe('GitHub pull requests and issues, read through the gh CLI', () => {
       app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin') })
       const { page } = app
       await page.getByTestId('repo-view').waitFor()
+      await ensureSectionOpen(page, 'pull-requests')
       await page.getByTestId('pull-request-1').waitFor()
       await configureAi(page, endpoint.url, 'stand-in', 'openai', AI_KEY)
 
@@ -506,6 +515,7 @@ describe('GitHub pull requests and issues, read through the gh CLI', () => {
     app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin') })
     const { page } = app
     await page.getByTestId('repo-view').waitFor()
+    await ensureSectionOpen(page, 'pull-requests')
     await page.getByTestId('pull-request-2').click({ button: 'right' })
     await page.getByRole('menuitem', { name: 'Check out rewrite' }).click()
     await waitFor(() => fixture.git(['branch', '--show-current']).trim(), (name) => name === 'rewrite', 'the pull request to be checked out')
@@ -737,6 +747,7 @@ describe('GitHub issues, read and worked on through the gh CLI', () => {
     app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin') })
     const { page } = app
     await page.getByTestId('repo-view').waitFor()
+    await ensureSectionOpen(page, 'issues')
 
     // To start with, the issues assigned to the signed-in user: the bug, with its label on the row.
     const own = page.getByTestId('issue-7')
@@ -813,6 +824,7 @@ describe('GitHub issues, read and worked on through the gh CLI', () => {
     try {
       app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin'), userDataDir })
       await app.page.getByTestId('repo-view').waitFor()
+      await ensureSectionOpen(app.page, 'issues')
 
       const mineRadio = (page: Page) => issues(page).getByRole('radio', { name: 'Assigned to me', exact: true })
       const allRadio = (page: Page) => issues(page).getByRole('radio', { name: 'All', exact: true })
@@ -867,6 +879,7 @@ describe('GitHub issues, read and worked on through the gh CLI', () => {
     app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin') })
     const { page } = app
     await page.getByTestId('repo-view').waitFor()
+    await ensureSectionOpen(page, 'issues')
     await page.getByTestId('issue-7').click()
     const view = page.getByTestId('issue-view')
     await view.waitFor()
@@ -935,6 +948,7 @@ describe('GitHub issues, read and worked on through the gh CLI', () => {
       route.fulfill({ status: 200, contentType: 'image/png', body: png }),
     )
     await page.getByTestId('repo-view').waitFor()
+    await ensureSectionOpen(page, 'issues')
     await page.getByTestId('issue-7').click()
 
     const view = page.getByTestId('issue-view')
@@ -965,6 +979,8 @@ describe('a repository on GitHub Enterprise Server', () => {
     app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin') })
     const { page } = app
     await page.getByTestId('repo-view').waitFor()
+    await ensureSectionOpen(page, 'pull-requests')
+    await ensureSectionOpen(page, 'issues')
 
     // The sections are there, as for any repository on GitHub, with what they list.
     await page.getByTestId('pull-request-1').waitFor()
@@ -991,6 +1007,7 @@ describe('a repository on GitHub Enterprise Server', () => {
     await page.getByTestId('repo-view').waitFor()
     // Once gh has answered about its hosts, and the panel has been drawn again for it.
     await waitFor(() => asked(fixture), (log) => log.includes('gh auth status --json hosts'), 'the hosts to be asked of the CLI')
+    await ensureSectionOpen(page, 'pull-requests')
     await expect.poll(() => page.locator('[data-section="pull requests"]').innerText()).toContain('Available for repositories on GitHub, GitLab, Azure DevOps or Bitbucket.')
     expect(await page.locator('[data-section="issues"]').count()).toBe(0)
     await page.locator('.og-remote__header', { hasText: 'origin' }).click({ button: 'right' })

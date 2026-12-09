@@ -79,7 +79,7 @@ export const DEFAULT_PREVIEW_FEATURES: PreviewFeatureSettings = {
 }
 
 /** Minimum body height in pixels for an expanded left panel section. */
-export const MIN_LEFT_PANEL_SECTION_HEIGHT = 48
+export const MIN_LEFT_PANEL_SECTION_HEIGHT = 80
 
 /** Default left side panel customization (all sections shown in default order). */
 export const DEFAULT_LEFT_PANEL_SETTINGS: LeftPanelSettings = {

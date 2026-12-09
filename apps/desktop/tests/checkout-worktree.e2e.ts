@@ -2,7 +2,7 @@ import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import { createFixture, cleanupFixtures } from './fixture'
-import { launchApp, waitFor, type LaunchedApp } from './harness'
+import { ensureSectionOpen, launchApp, waitFor, type LaunchedApp } from './harness'
 
 let app: LaunchedApp | null = null
 
@@ -81,6 +81,7 @@ describe('opening a linked worktree', () => {
     await expect.poll(() => page.getByTestId('toolbar-branch').getAttribute('aria-label')).toBe('branch: main')
 
     // Sidebar lists all worktrees including the main checkout, with the current one highlighted.
+    await ensureSectionOpen(page, 'worktrees')
     const worktreesSection = page.locator('[data-section="worktrees"]')
     await worktreesSection.locator(`[data-worktree="${realFooter}"]`).waitFor()
     expect(await worktreesSection.locator(`[data-worktree="${realMain}"]`).getAttribute('class')).toContain('og-ref--current')

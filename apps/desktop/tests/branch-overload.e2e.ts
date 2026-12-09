@@ -2,7 +2,7 @@ import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import { createFixture, cleanupFixtures, type Fixture } from './fixture'
-import { launchApp, waitFor, type LaunchedApp } from './harness'
+import { ensureSectionOpen, launchApp, waitFor, type LaunchedApp } from './harness'
 
 let app: LaunchedApp | null = null
 
@@ -170,6 +170,7 @@ describe('branch overload handling', () => {
     const prToggle = page.locator('[data-section="pull requests"] > header .og-side__toggle')
 
     expect(await remoteToggle.getAttribute('aria-expanded')).toBe('true')
+    expect(await prToggle.getAttribute('aria-expanded')).toBe('false')
     await localToggle.dblclick()
     await expect.poll(() => localToggle.getAttribute('aria-expanded')).toBe('true')
     await expect.poll(() => remoteToggle.getAttribute('aria-expanded')).toBe('false')
@@ -177,12 +178,22 @@ describe('branch overload handling', () => {
 
     await localToggle.dblclick()
     await expect.poll(() => remoteToggle.getAttribute('aria-expanded')).toBe('true')
-    await expect.poll(() => prToggle.getAttribute('aria-expanded')).toBe('true')
+    await expect.poll(() => prToggle.getAttribute('aria-expanded')).toBe('false')
+
+    // Expand branch folders so Local overflows its balanced share and the splitter can redistribute space.
+    const depFolder = page.locator('[data-section="local"] [data-branch-folder="dependabot/npm_and_yarn"]')
+    const featureFolder = page.locator('[data-section="local"] [data-branch-folder="feature"]')
+    await depFolder.click()
+    await featureFolder.click()
+    await expect.poll(() => depFolder.getAttribute('aria-expanded')).toBe('true')
+    await expect.poll(() => featureFolder.getAttribute('aria-expanded')).toBe('true')
 
     // Drag the splitter between Local and Remote to resize both bodies.
     const splitter = page.getByTestId('section-splitter-local-remote')
     const localBody = page.locator('[data-section="local"] .og-side__items')
     const remoteBody = page.locator('[data-section="remote"] .og-side__items')
+    await expect.poll(() => localBody.evaluate((el) => el.scrollHeight > el.clientHeight)).toBe(true)
+    await expect.poll(async () => (await remoteBody.boundingBox())?.height ?? 0).toBeGreaterThanOrEqual(160)
     const beforeLocal = (await localBody.boundingBox())!.height
     const beforeRemote = (await remoteBody.boundingBox())!.height
     const splitterBox = (await splitter.boundingBox())!
@@ -198,8 +209,12 @@ describe('branch overload handling', () => {
     const afterRemote = (await remoteBody.boundingBox())!.height
     expect(afterRemote).toBeLessThan(beforeRemote - 35)
 
-    // Double-clicking the splitter resets custom heights.
+    // Double-clicking the splitter resets custom heights, then collapse the folders back for the filter test.
     await splitter.dblclick()
+    await depFolder.click()
+    await featureFolder.click()
+    await expect.poll(() => depFolder.getAttribute('aria-expanded')).toBe('false')
+    await expect.poll(() => featureFolder.getAttribute('aria-expanded')).toBe('false')
 
     // Mod+Alt+F focuses the left filter, auto-expands matching local and remote folders, and clears on Escape.
     await page.locator('body').click({ position: { x: 1, y: 1 } })
@@ -246,18 +261,18 @@ describe('branch overload handling', () => {
     await originHeader.waitFor()
     await depFolder.waitFor()
 
-    expect(await prToggle.getAttribute('aria-expanded')).toBe('true')
-    expect(await stashToggle.getAttribute('aria-expanded')).toBe('true')
+    expect(await prToggle.getAttribute('aria-expanded')).toBe('false')
+    expect(await stashToggle.getAttribute('aria-expanded')).toBe('false')
     expect(await originHeader.getAttribute('aria-expanded')).toBe('true')
     expect(await depFolder.getAttribute('aria-expanded')).toBe('false')
 
-    // 1. Collapse sections and the origin remote group, and expand a branch folder.
+    // 1. Expand Pull requests and Worktrees, collapse the origin remote group, and expand a branch folder.
     await prToggle.click()
-    await stashToggle.click()
+    await ensureSectionOpen(page, 'worktrees')
     await originHeader.click()
     await depFolder.click()
 
-    await expect.poll(() => prToggle.getAttribute('aria-expanded')).toBe('false')
+    await expect.poll(() => prToggle.getAttribute('aria-expanded')).toBe('true')
     await expect.poll(() => stashToggle.getAttribute('aria-expanded')).toBe('false')
     await expect.poll(() => originHeader.getAttribute('aria-expanded')).toBe('false')
     await expect.poll(() => depFolder.getAttribute('aria-expanded')).toBe('true')
@@ -268,9 +283,9 @@ describe('branch overload handling', () => {
     await page.getByRole('radio', { name: 'List' }).click()
     await prToggle.waitFor()
 
-    expect(await prToggle.getAttribute('aria-expanded')).toBe('false')
+    expect(await prToggle.getAttribute('aria-expanded')).toBe('true')
     expect(await stashToggle.getAttribute('aria-expanded')).toBe('false')
-    expect(await originHeader.getAttribute('aria-expanded')).toBe('false')
+    await expect.poll(() => originHeader.getAttribute('aria-expanded')).toBe('false')
     expect(await depFolder.getAttribute('aria-expanded')).toBe('true')
 
     // 3. Opening a diff (which folds LeftPanel into LeftRail) and closing it preserves states.
@@ -282,7 +297,7 @@ describe('branch overload handling', () => {
     await page.getByTestId('diff-view').waitFor({ state: 'detached' })
     await prToggle.waitFor()
 
-    expect(await prToggle.getAttribute('aria-expanded')).toBe('false')
+    expect(await prToggle.getAttribute('aria-expanded')).toBe('true')
     expect(await stashToggle.getAttribute('aria-expanded')).toBe('false')
     expect(await originHeader.getAttribute('aria-expanded')).toBe('false')
     expect(await depFolder.getAttribute('aria-expanded')).toBe('true')
@@ -292,7 +307,7 @@ describe('branch overload handling', () => {
     await page.locator(`[data-tab-id="repo:${realMain}"]`).click()
     await prToggle.waitFor()
 
-    expect(await prToggle.getAttribute('aria-expanded')).toBe('false')
+    expect(await prToggle.getAttribute('aria-expanded')).toBe('true')
     expect(await stashToggle.getAttribute('aria-expanded')).toBe('false')
     expect(await originHeader.getAttribute('aria-expanded')).toBe('false')
     expect(await depFolder.getAttribute('aria-expanded')).toBe('true')
@@ -302,7 +317,7 @@ describe('branch overload handling', () => {
     await page.locator(`[data-tab-id="repo:${realWt}"][aria-selected="true"]`).waitFor()
     await prToggle.waitFor()
 
-    expect(await prToggle.getAttribute('aria-expanded')).toBe('false')
+    expect(await prToggle.getAttribute('aria-expanded')).toBe('true')
     expect(await stashToggle.getAttribute('aria-expanded')).toBe('false')
     expect(await originHeader.getAttribute('aria-expanded')).toBe('false')
     expect(await depFolder.getAttribute('aria-expanded')).toBe('true')
@@ -310,14 +325,14 @@ describe('branch overload handling', () => {
     // 6. Changing collapse states in the linked worktree syncs back to the main worktree.
     await prToggle.click()
     await remoteToggle.click()
-    await expect.poll(() => prToggle.getAttribute('aria-expanded')).toBe('true')
+    await expect.poll(() => prToggle.getAttribute('aria-expanded')).toBe('false')
     await expect.poll(() => remoteToggle.getAttribute('aria-expanded')).toBe('false')
 
     await page.locator(`[data-section="worktrees"] [data-worktree="${realMain}"]`).click()
     await page.locator(`[data-tab-id="repo:${realMain}"][aria-selected="true"]`).waitFor()
     await prToggle.waitFor()
 
-    expect(await prToggle.getAttribute('aria-expanded')).toBe('true')
+    expect(await prToggle.getAttribute('aria-expanded')).toBe('false')
     expect(await remoteToggle.getAttribute('aria-expanded')).toBe('false')
     expect(await stashToggle.getAttribute('aria-expanded')).toBe('false')
     expect(await depFolder.getAttribute('aria-expanded')).toBe('true')
@@ -334,7 +349,7 @@ describe('branch overload handling', () => {
     const depFolder2 = page2.locator('[data-section="local"] [data-branch-folder="dependabot/npm_and_yarn"]')
 
     await prToggle2.waitFor()
-    expect(await prToggle2.getAttribute('aria-expanded')).toBe('true')
+    expect(await prToggle2.getAttribute('aria-expanded')).toBe('false')
     expect(await remoteToggle2.getAttribute('aria-expanded')).toBe('false')
     expect(await stashToggle2.getAttribute('aria-expanded')).toBe('false')
     expect(await depFolder2.getAttribute('aria-expanded')).toBe('true')

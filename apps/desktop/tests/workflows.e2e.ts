@@ -2,7 +2,7 @@ import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import { createFixture, cleanupFixtures, type Fixture } from './fixture'
-import { AI_KEY, configureAi, launchApp, openChanges, standInAi, waitFor, type AiForm, type LaunchedApp } from './harness'
+import { AI_KEY, configureAi, ensureSectionOpen, launchApp, openChanges, standInAi, waitFor, type AiForm, type LaunchedApp } from './harness'
 
 let app: LaunchedApp | null = null
 
@@ -754,6 +754,7 @@ describe('stashes, tags and worktrees', () => {
 
     await expect.poll(() => page.getByTestId('unstaged-files').count()).toBe(0)
     expect(await fixture.read('a.txt')).toBe('one\n')
+    await ensureSectionOpen(page, 'stash')
     const stash = page.locator('[data-stash="0"]')
     await stash.waitFor()
 
@@ -779,6 +780,7 @@ describe('stashes, tags and worktrees', () => {
     await dialog.getByLabel('Message').fill('First release')
     await dialog.getByRole('button', { name: 'Create tag' }).click()
 
+    await ensureSectionOpen(page, 'tags')
     await page.locator('[data-tag="v1.0.0"]').waitFor()
     // A message makes it an annotated tag.
     expect(fixture.git(['cat-file', '-t', 'v1.0.0']).trim()).toBe('tag')
@@ -1080,6 +1082,7 @@ describe('committing and pushing, searching, and a tag on the remote', () => {
     await page.getByRole('menuitem', { name: 'Copy tag name' }).waitFor()
     await page.keyboard.press('Escape')
 
+    await ensureSectionOpen(page, 'tags')
     await tag.click({ button: 'right' })
     await page.getByRole('menuitem', { name: 'Push v1.0.0 to origin' }).click()
     await waitFor(onRemote, (tags) => tags === 'v1.0.0', 'the tag to reach the remote')

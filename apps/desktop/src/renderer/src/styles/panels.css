@@ -397,6 +397,25 @@ body.og-dragging-section * {
   padding-bottom: 4px;
 }
 
+.og-side__section-content {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.og-side__controls {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-panel);
+}
+
+.og-side__controls > .og-segmented {
+  align-self: flex-start;
+}
+
 .og-side__splitter {
   height: 5px;
   margin: -2px 0 -3px;

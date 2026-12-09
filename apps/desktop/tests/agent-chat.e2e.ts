@@ -4,7 +4,7 @@ import path from 'node:path'
 import zlib from 'node:zlib'
 import { afterEach, describe, expect, test } from 'vitest'
 import { createFixture, cleanupFixtures } from './fixture'
-import { configureAi, launchApp, releaseDataFolder, standInAgentModel, type LaunchedApp } from './harness'
+import { configureAi, ensureSectionOpen, launchApp, releaseDataFolder, standInAgentModel, type LaunchedApp } from './harness'
 
 let app: LaunchedApp | null = null
 const cleanups: (() => Promise<void>)[] = []
@@ -605,6 +605,7 @@ describe('agent chat', () => {
     expect(await pending.locator('[data-context-kind="branch"]').count()).toBe(1)
 
     // 3. Right-click a worktree in the left panel -> "Add to chat" adds a colored worktree label.
+    await ensureSectionOpen(page, 'worktrees')
     const wtRow = page.locator('[data-section="worktrees"] [data-worktree]').filter({ hasText: 'wt-feature' })
     await wtRow.click({ button: 'right' })
     await page.getByRole('menuitem', { name: 'Add to chat', exact: true }).click()
@@ -1716,6 +1717,7 @@ describe('agent chat', () => {
     await page.getByTestId('close-view').click()
 
     // 3. Stash diff: click stash@{0} -> right-click line -> Add to chat.
+    await ensureSectionOpen(page, 'stash')
     await page.locator('[data-stash="0"]').click()
     await diff.waitFor()
     await diff.locator('.og-diff__code', { hasText: 'stashed change' }).click({ button: 'right' })

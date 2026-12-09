@@ -116,17 +116,19 @@ export function TrackerSection({ tracker, refreshKey = 0 }: { tracker: Tracker; 
   const more = load.status === 'ready' ? tracker.more(paused, load.items) : null
 
   return (
-    <div data-testid={`${kind}-section`}>
-      <div className="og-side__search og-prfilter">
-        <Search className="og-side__search-icon" aria-hidden />
-        <input
-          className="og-input"
-          placeholder={`Filter: ${tracker.filter}…`}
-          aria-label={`Filter ${tracker.items}`}
-          data-testid={`${kind}-filter`}
-          value={filter}
-          onChange={(event) => setFilter(event.target.value)}
-        />
+    <div className="og-side__section-content" data-testid={`${kind}-section`}>
+      <div className="og-side__controls">
+        <div className="og-side__search og-prfilter">
+          <Search className="og-side__search-icon" aria-hidden />
+          <input
+            className="og-input"
+            placeholder={`Filter: ${tracker.filter}…`}
+            aria-label={`Filter ${tracker.items}`}
+            data-testid={`${kind}-filter`}
+            value={filter}
+            onChange={(event) => setFilter(event.target.value)}
+          />
+        </div>
       </div>
       {load.status === 'loading' && (
         <div className="og-side__note">

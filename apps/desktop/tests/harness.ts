@@ -503,6 +503,23 @@ export async function expandLeftPanel(page: Page): Promise<void> {
   await page.locator('.og-side--left').waitFor()
 }
 
+/** Expand a left-sidebar section (matched by `data-section-id` or `data-section`) if it is currently collapsed. */
+export async function ensureSectionOpen(page: Page, section: string): Promise<void> {
+  const toggle = page
+    .locator(`[data-section-id="${section}"] > header .og-side__toggle, [data-section="${section}"] > header .og-side__toggle`)
+    .first()
+  await toggle.waitFor()
+  if ((await toggle.getAttribute('aria-expanded')) !== 'true') {
+    await toggle.click()
+    await page
+      .locator(
+        `[data-section-id="${section}"] > header .og-side__toggle[aria-expanded="true"], [data-section="${section}"] > header .og-side__toggle[aria-expanded="true"]`,
+      )
+      .first()
+      .waitFor()
+  }
+}
+
 /** One SSE chunk for a streamed chat completion. */
 function chunkLine(chunk: unknown): string {
   return `data: ${JSON.stringify({ id: 'stand-in', object: 'chat.completion.chunk', created: 0, model: 'stand-in', ...(chunk as object) })}\n\n`

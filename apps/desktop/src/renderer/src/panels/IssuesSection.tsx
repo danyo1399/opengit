@@ -129,30 +129,32 @@ export function IssuesSection({ refreshKey = 0 }: { refreshKey?: number } = {}) 
   }
 
   return (
-    <div data-testid="issues-section">
-      <div className="og-side__search og-prfilter">
-        <Search className="og-side__search-icon" aria-hidden />
-        <input
-          className="og-input"
-          placeholder={forge?.words.issueFilter ?? 'Filter…'}
-          aria-label="Filter issues"
-          data-testid="issue-filter"
-          value={filter}
-          onChange={(event) => setFilter(event.target.value)}
+    <div className="og-side__section-content" data-testid="issues-section">
+      <div className="og-side__controls">
+        <div className="og-side__search og-prfilter">
+          <Search className="og-side__search-icon" aria-hidden />
+          <input
+            className="og-input"
+            placeholder={forge?.words.issueFilter ?? 'Filter…'}
+            aria-label="Filter issues"
+            data-testid="issue-filter"
+            value={filter}
+            onChange={(event) => setFilter(event.target.value)}
+          />
+        </div>
+        <SegmentedControl
+          label="Issues to show"
+          className="og-issues__scope"
+          value={issuesScope}
+          onChange={(value) => {
+            if (value !== issuesScope) void updateSettings({ issuesScope: value })
+          }}
+          options={[
+            { value: 'mine', label: 'Assigned to me' },
+            { value: 'all', label: 'All' },
+          ]}
         />
       </div>
-      <SegmentedControl
-        label="Issues to show"
-        className="og-issues__scope"
-        value={issuesScope}
-        onChange={(value) => {
-          if (value !== issuesScope) void updateSettings({ issuesScope: value })
-        }}
-        options={[
-          { value: 'mine', label: 'Assigned to me' },
-          { value: 'all', label: 'All' },
-        ]}
-      />
       {load.status === 'loading' && (
         <div className="og-side__note">
           <Spinner />

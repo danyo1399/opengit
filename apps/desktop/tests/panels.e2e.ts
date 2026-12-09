@@ -3,7 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import { createFixture, cleanupFixtures, type Fixture } from './fixture'
-import { launchApp, type LaunchedApp } from './harness'
+import { ensureSectionOpen, launchApp, type LaunchedApp } from './harness'
 
 /** Two commits on main, then an uncommitted edit, so the graph has a WIP row above them. */
 async function editedFixture(): Promise<Fixture> {
@@ -227,11 +227,13 @@ describe('the side panels', () => {
       await app.page.getByTestId('diff-view').waitFor({ state: 'detached' })
       await app.page.getByTestId('graph-wip').click()
 
-      // Collapse Remote and Pull requests.
+      // Collapse Remote and expand Tags (Pull requests starts collapsed by default).
+      expect(await remoteToggle.getAttribute('aria-expanded')).toBe('true')
+      expect(await prToggle.getAttribute('aria-expanded')).toBe('false')
       await remoteToggle.click()
-      await prToggle.click()
+      await ensureSectionOpen(app.page, 'tags')
       await expect.poll(() => remoteToggle.getAttribute('aria-expanded')).toBe('false')
-      await expect.poll(() => prToggle.getAttribute('aria-expanded')).toBe('false')
+      await expect.poll(() => app!.page.locator('[data-section="tags"] > header .og-side__toggle').getAttribute('aria-expanded')).toBe('true')
 
       // Drag Worktrees header onto the top edge of Remote without toggling Worktrees' collapse state.
       const worktreesHeader = app.page.locator('[data-section="worktrees"] > header')
@@ -311,19 +313,203 @@ describe('the side panels', () => {
         'submodules',
         'worktrees',
       ])
+      expect(await app.page.locator('[data-section="local"] > header .og-side__toggle').getAttribute('aria-expanded')).toBe('true')
       expect(await app.page.locator('[data-section="remote"] > header .og-side__toggle').getAttribute('aria-expanded')).toBe('true')
-      expect(await app.page.locator('[data-section="pull requests"] > header .og-side__toggle').getAttribute('aria-expanded')).toBe('true')
-      await expect
-        .poll(async () => {
-          const l = (await localBody2.boundingBox())!.height
-          const t = (await tagsBody2.boundingBox())!.height
-          return Math.abs(l - t)
-        })
-        .toBeLessThanOrEqual(10)
+      expect(await app.page.locator('[data-section="pull requests"] > header .og-side__toggle').getAttribute('aria-expanded')).toBe('false')
+      expect(await app.page.locator('[data-section="tags"] > header .og-side__toggle').getAttribute('aria-expanded')).toBe('false')
+      expect(await app.page.locator('[data-section="stash"] > header .og-side__toggle').getAttribute('aria-expanded')).toBe('false')
+      expect(await app.page.locator('[data-section="submodules"] > header .og-side__toggle').getAttribute('aria-expanded')).toBe('false')
+      expect(await app.page.locator('[data-section="worktrees"] > header .og-side__toggle').getAttribute('aria-expanded')).toBe('false')
     } finally {
       await app?.close()
       app = null
       await fs.rm(userDataDir, { recursive: true, force: true })
     }
+  })
+
+  test('defaults only core Git sections open, auto-expands matching refs on filter, pins controls, and enforces per-section minimums with outer overflow', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('a.txt', 'one\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+      for (let i = 1; i <= 15; i++) {
+        f.git(['branch', `topic-${String(i).padStart(2, '0')}`])
+        f.git(['tag', `v1.0.${String(i).padStart(2, '0')}`])
+      }
+      f.git(['remote', 'add', 'origin', 'https://github.com/octocat/demo.git'])
+      f.git(['update-ref', 'refs/remotes/origin/main', 'HEAD'])
+      for (let i = 1; i <= 12; i++) {
+        f.git(['update-ref', `refs/remotes/origin/remote-${String(i).padStart(2, '0')}`, 'HEAD'])
+      }
+      await f.write('a.txt', 'stashed\n')
+      f.git(['stash', 'push', '-m', 'WIP match-stash'])
+    })
+    const wtDir = fixture.path('repo.worktrees/wt-match')
+    await fs.mkdir(path.dirname(wtDir), { recursive: true })
+    fixture.git(['worktree', 'add', '-q', '-b', 'wt-match-branch', wtDir, 'main'])
+
+    const bin = fixture.path('bin')
+    await fs.mkdir(bin, { recursive: true })
+    const prsJson = JSON.stringify(
+      Array.from({ length: 10 }, (_, idx) => ({
+        number: idx + 1,
+        title: `Pull request item ${idx + 1}`,
+        state: 'OPEN',
+        isDraft: false,
+        author: { login: 'ada' },
+        headRefName: `pr-${idx + 1}`,
+        headRefOid: 'deadbeef',
+        headRepository: { name: 'demo' },
+        headRepositoryOwner: { login: 'octocat' },
+        isCrossRepository: false,
+        baseRefName: 'main',
+        reviewDecision: '',
+        mergeable: 'MERGEABLE',
+        statusCheckRollup: [],
+        url: `https://github.com/octocat/demo/pull/${idx + 1}`,
+      })),
+    )
+    const issuesJson = JSON.stringify(
+      Array.from({ length: 10 }, (_, idx) => ({
+        number: idx + 101,
+        title: `Issue item ${idx + 1}`,
+        state: 'OPEN',
+        stateReason: '',
+        author: { login: 'ada' },
+        url: `https://github.com/octocat/demo/issues/${idx + 101}`,
+        createdAt: '2026-11-01T10:00:00Z',
+        updatedAt: '2026-11-01T10:00:00Z',
+        labels: [],
+        assignees: [{ login: 'ada' }],
+      })),
+    )
+    const runsJson = JSON.stringify(
+      Array.from({ length: 8 }, (_, idx) => ({
+        databaseId: idx + 1,
+        number: idx + 1,
+        attempt: 1,
+        workflowName: 'CI',
+        displayTitle: `Workflow run ${idx + 1}`,
+        status: 'completed',
+        conclusion: 'success',
+        event: 'push',
+        headBranch: 'main',
+        headSha: 'abcdef123456',
+        startedAt: '2026-11-01T10:00:00Z',
+        createdAt: '2026-11-01T10:00:00Z',
+        updatedAt: '2026-11-01T10:00:00Z',
+        url: `https://github.com/octocat/demo/actions/runs/${idx + 1}`,
+      })),
+    )
+    await fs.writeFile(fixture.path('prs.json'), prsJson)
+    await fs.writeFile(fixture.path('issues.json'), issuesJson)
+    await fs.writeFile(fixture.path('runs.json'), runsJson)
+    await fs.writeFile(
+      path.join(bin, 'gh'),
+      [
+        '#!/bin/sh',
+        `D=${JSON.stringify(fixture.root)}`,
+        'case "$1 $2" in',
+        '  "auth status") echo \'{"hosts":{"github.com":[{"state":"success","active":true,"login":"ada"}]}}\' ;;',
+        '  "api user") echo "ada" ;;',
+        '  "pr list")',
+        '    case "$*" in *review-requested*) echo "[]" ;; *) cat "$D/prs.json" ;; esac ;;',
+        '  "issue list") cat "$D/issues.json" ;;',
+        '  "run list") cat "$D/runs.json" ;;',
+        '  *) echo "[]" ;;',
+        'esac',
+        '',
+      ].join('\n'),
+      { mode: 0o755 },
+    )
+
+    app = await launchApp({ openPath: fixture.dir, path: bin })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('graph-row').first().waitFor()
+
+    // 1. Only Local and Remote start expanded; remaining sections start collapsed with counts where available.
+    const expandedOf = (sec: string) => page.locator(`[data-section-id="${sec}"] > header .og-side__toggle`).getAttribute('aria-expanded')
+    expect(await expandedOf('local')).toBe('true')
+    expect(await expandedOf('remote')).toBe('true')
+    for (const sec of ['pull-requests', 'issues', 'actions', 'stash', 'tags', 'submodules', 'worktrees']) {
+      expect(await expandedOf(sec), sec).toBe('false')
+    }
+    expect(await page.locator('[data-section-id="stash"] > header .og-side__count').innerText()).toBe('1')
+    expect(await page.locator('[data-section-id="tags"] > header .og-side__count').innerText()).toBe('15')
+    expect(await page.locator('[data-section-id="worktrees"] > header .og-side__count').innerText()).toBe('2')
+    await expect.poll(() => page.locator('[data-section-id="pull-requests"] > header .og-side__count').innerText()).toBe('10')
+
+    // 2. Filtering in the top filter input auto-expands default-collapsed ref sections with matches and restores collapse when cleared.
+    const topFilter = page.getByTestId('left-filter')
+    await topFilter.fill('v1.0.05')
+    await expect.poll(() => expandedOf('tags')).toBe('true')
+    await page.locator('[data-tag="v1.0.05"]').waitFor()
+    expect(await expandedOf('stash')).toBe('false')
+
+    await topFilter.fill('match-stash')
+    await expect.poll(() => expandedOf('stash')).toBe('true')
+    await page.locator('[data-stash="0"]').waitFor()
+
+    await topFilter.fill('wt-match')
+    await expect.poll(() => expandedOf('worktrees')).toBe('true')
+    await page.locator('[data-section-id="worktrees"] [data-worktree]').first().waitFor()
+
+    await topFilter.fill('')
+    await expect.poll(() => expandedOf('tags')).toBe('false')
+    await expect.poll(() => expandedOf('stash')).toBe('false')
+    await expect.poll(() => expandedOf('worktrees')).toBe('false')
+
+    // 3. Clicking the header refresh button on a default-collapsed section expands it and loads its data.
+    await page.locator('[data-section-id="issues"] > header').getByRole('button', { name: 'Refresh issues' }).click()
+    await expect.poll(() => expandedOf('issues')).toBe('true')
+    await page.getByTestId('issue-101').waitFor()
+
+    // 4. Expand Pull requests and Actions as well so 5 large sections are multi-open simultaneously.
+    await ensureSectionOpen(page, 'pull-requests')
+    await page.getByTestId('pull-request-1').waitFor()
+    await ensureSectionOpen(page, 'actions')
+    await page.getByTestId('workflow-run-1').waitFor()
+
+    // Every open section maintains at least its per-section minimum body height, with pinned controls and unclipped rows.
+    const checkSection = async (id: string, minH: number, firstRowSel: string) => {
+      const body = page.locator(`[data-section-id="${id}"] .og-side__items`)
+      const bodyBox = (await body.boundingBox())!
+      expect(bodyBox.height, `${id} body height`).toBeGreaterThanOrEqual(minH)
+      const controls = page.locator(`[data-section-id="${id}"] .og-side__controls`)
+      const controlsBox = (await controls.boundingBox())!
+      const rowBox = (await page.locator(`[data-section-id="${id}"] ${firstRowSel}`).boundingBox())!
+      expect(rowBox.y, `${id} first row below controls`).toBeGreaterThanOrEqual(controlsBox.y + controlsBox.height - 1)
+      expect(rowBox.y + rowBox.height, `${id} first row unclipped`).toBeLessThanOrEqual(bodyBox.y + bodyBox.height + 1)
+    }
+    await checkSection('pull-requests', 116, '[data-testid="pull-request-1"]')
+    await checkSection('issues', 148, '[data-testid="issue-101"]')
+    await checkSection('actions', 132, '[data-testid="workflow-run-1"]')
+
+    // 5. Scrolling inside a section body keeps its controls pinned at the top of the body.
+    const issuesBody = page.locator('[data-section-id="issues"] .og-side__items')
+    const issuesControls = page.locator('[data-section-id="issues"] .og-side__controls')
+    const controlsTopBefore = (await issuesControls.boundingBox())!.y
+    await issuesBody.evaluate((el) => {
+      el.scrollTop = 100
+    })
+    await expect.poll(async () => Math.abs((await issuesControls.boundingBox())!.y - controlsTopBefore)).toBeLessThanOrEqual(2)
+
+    // 6. Dragging a splitter upwards cannot crush Pull requests below its 116px minimum.
+    const prBody = page.locator('[data-section-id="pull-requests"] .og-side__items')
+    const splitter = page.getByTestId('section-splitter-remote-pull-requests')
+    const sBox = (await splitter.boundingBox())!
+    await page.mouse.move(sBox.x + sBox.width / 2, sBox.y + sBox.height / 2)
+    await page.mouse.down()
+    await page.mouse.move(sBox.x + sBox.width / 2, sBox.y + 300, { steps: 6 })
+    await page.mouse.up()
+    expect((await prBody.boundingBox())!.height).toBeGreaterThanOrEqual(116)
+
+    // 7. Expanding remaining sections triggers clean outer sidebar scrolling without crushing open bodies.
+    await ensureSectionOpen(page, 'tags')
+    await expect.poll(() => page.locator('.og-side__sections--overflow').count()).toBe(1)
+    expect((await expandedOf('local'))).toBe('true')
+    expect((await expandedOf('issues'))).toBe('true')
+    expect((await expandedOf('actions'))).toBe('true')
+    expect((await issuesBody.boundingBox())!.height).toBeGreaterThanOrEqual(148)
   })
 })

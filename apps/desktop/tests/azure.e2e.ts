@@ -2,7 +2,7 @@ import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import { createFixture, cleanupFixtures, type Fixture } from './fixture'
-import { launchApp, waitFor, type LaunchedApp } from './harness'
+import { ensureSectionOpen, launchApp, waitFor, type LaunchedApp } from './harness'
 
 let app: LaunchedApp | null = null
 
@@ -226,6 +226,7 @@ describe('Azure DevOps pull requests and work items, through the az CLI', () => 
     const { page } = app
     await page.getByTestId('repo-view').waitFor()
     await page.getByTestId('graph-row').first().waitFor()
+    await ensureSectionOpen(page, 'pull-requests')
 
     const panel = section(page, 'pull requests')
     const own = page.getByTestId('pull-request-1')
@@ -286,6 +287,7 @@ describe('Azure DevOps pull requests and work items, through the az CLI', () => 
     app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin') })
     const { page } = app
     await page.getByTestId('repo-view').waitFor()
+    await ensureSectionOpen(page, 'issues')
 
     // Those assigned to the signed-in user to start with.
     const own = page.getByTestId('issue-7')
@@ -362,6 +364,7 @@ describe('Azure DevOps pull requests and work items, through the az CLI', () => 
     app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin') })
     const { page } = app
     await page.getByTestId('repo-view').waitFor()
+    await ensureSectionOpen(page, 'issues')
     await page.getByTestId('issue-7').click()
     await page.getByTestId('issue-view').waitFor()
 
@@ -390,6 +393,8 @@ describe('Azure DevOps pull requests and work items, through the az CLI', () => 
     app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin') })
     const { page } = app
     await page.getByTestId('repo-view').waitFor()
+    await ensureSectionOpen(page, 'pull-requests')
+    await ensureSectionOpen(page, 'issues')
     // Once the panel has asked for its own list.
     await page.getByTestId('pull-request-1').waitFor()
     await page.getByRole('tab', { name: 'Launchpad' }).click()
@@ -410,6 +415,7 @@ describe('Azure DevOps pull requests and work items, through the az CLI', () => 
     app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin') })
     const { page } = app
     await page.getByTestId('repo-view').waitFor()
+    await ensureSectionOpen(page, 'issues')
     await page.getByTestId('issue-7').click()
     await page.getByTestId('issue-view').waitFor()
     await page.getByTestId('issue-comments-unavailable').waitFor()
@@ -421,6 +427,7 @@ describe('Azure DevOps pull requests and work items, through the az CLI', () => 
     const signedOut = await repository(async (f) => void (await standIn(f, { text: SIGNED_OUT, code: 1 })))
     app = await launchApp({ openPath: signedOut.dir, path: signedOut.path('bin') })
     await app.page.getByTestId('repo-view').waitFor()
+    await ensureSectionOpen(app.page, 'pull-requests')
     // It is not known to be Azure DevOps's until the tool has answered for it.
     await expect.poll(() => section(app!.page, 'pull requests').innerText(), { timeout: 15_000 }).toContain('Sign in to Azure DevOps: run "az devops login" in a terminal.')
     await app.close()
@@ -429,6 +436,7 @@ describe('Azure DevOps pull requests and work items, through the az CLI', () => 
     const noExtension = await repository(async (f) => void (await standIn(f, { text: "ERROR: 'devops' is misspelled or not recognized by the system.", code: 2 })))
     app = await launchApp({ openPath: noExtension.dir, path: noExtension.path('bin') })
     await app.page.getByTestId('repo-view').waitFor()
+    await ensureSectionOpen(app.page, 'pull-requests')
     await expect.poll(() => section(app!.page, 'pull requests').innerText(), { timeout: 15_000 }).toContain(
       'Add the Azure DevOps extension to the Azure CLI: run "az extension add --name azure-devops" in a terminal.',
     )

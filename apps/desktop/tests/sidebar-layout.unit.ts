@@ -3,6 +3,9 @@ import {
   computeSectionHeights,
   loadAgentsGroupCollapsed,
   loadExpandedRemotes,
+  MIN_ACTIONS_SECTION_HEIGHT,
+  MIN_FILTER_SECTION_HEIGHT,
+  MIN_ISSUES_SECTION_HEIGHT,
   MIN_OPEN_BODY_HEIGHT,
   orderSections,
   reorderSectionOrder,
@@ -71,11 +74,11 @@ describe('computeSectionHeights', () => {
         { id: 'remote', open: true, contentHeight: 800 },
         { id: 'stash', open: false, contentHeight: 0 },
       ],
-      3 * SECTION_HEADER_HEIGHT + 120,
+      3 * SECTION_HEADER_HEIGHT + 200,
     )
     expect(shrunk.overflow).toBe(false)
     expect(shrunk.heights.remote).toBe(MIN_OPEN_BODY_HEIGHT)
-    expect(shrunk.heights.local).toBe(120 - MIN_OPEN_BODY_HEIGHT)
+    expect(shrunk.heights.local).toBe(200 - MIN_OPEN_BODY_HEIGHT)
 
     // When all open sections were pinned but another section collapsed leaving spare space, spare is distributed.
     const redistributed = computeSectionHeights(
@@ -104,6 +107,48 @@ describe('computeSectionHeights', () => {
       local: MIN_OPEN_BODY_HEIGHT,
       remote: MIN_OPEN_BODY_HEIGHT,
       'pull requests': MIN_OPEN_BODY_HEIGHT,
+    })
+  })
+
+  it('respects per-section minHeight, clamps short sections to natural height, and enforces minHeight on preferredHeight', () => {
+    // 5 sections -> 135px headers; 560px container -> 425px available body height.
+    // Total mins: 80 (local) + 116 (pull-requests) + 148 (issues) + 52 (short actions) = 396 <= 425.
+    const cramped = computeSectionHeights(
+      [
+        { id: 'local', open: true, contentHeight: 500, minHeight: MIN_OPEN_BODY_HEIGHT, preferredHeight: 40 },
+        { id: 'pull-requests', open: true, contentHeight: 500, minHeight: MIN_FILTER_SECTION_HEIGHT },
+        { id: 'issues', open: true, contentHeight: 500, minHeight: MIN_ISSUES_SECTION_HEIGHT },
+        { id: 'actions', open: true, contentHeight: 52, minHeight: MIN_ACTIONS_SECTION_HEIGHT },
+        { id: 'tags', open: false, contentHeight: 0 },
+      ],
+      5 * SECTION_HEADER_HEIGHT + 425,
+    )
+    expect(cramped.overflow).toBe(false)
+    // Pinned preferredHeight (40) is clamped up to local's minHeight (80).
+    expect(cramped.heights.local).toBe(MIN_OPEN_BODY_HEIGHT)
+    // Short section only claims its natural height (52), never inflating to minHeight (132).
+    expect(cramped.heights.actions).toBe(52)
+    // Remaining 425 - 80 - 52 = 293 goes to pull-requests (min 116) and issues (min 148), leaving >= each section's minHeight.
+    expect(cramped.heights['pull-requests']).toBeGreaterThanOrEqual(MIN_FILTER_SECTION_HEIGHT)
+    expect(cramped.heights.issues).toBeGreaterThanOrEqual(MIN_ISSUES_SECTION_HEIGHT)
+    expect(cramped.heights['pull-requests']! + cramped.heights.issues!).toBe(293)
+
+    // Overflow fallback with heterogeneous per-section minimums + natural clamping.
+    const overflowed = computeSectionHeights(
+      [
+        { id: 'local', open: true, contentHeight: 300, minHeight: MIN_OPEN_BODY_HEIGHT },
+        { id: 'pull-requests', open: true, contentHeight: 300, minHeight: MIN_FILTER_SECTION_HEIGHT },
+        { id: 'issues', open: true, contentHeight: 300, minHeight: MIN_ISSUES_SECTION_HEIGHT },
+        { id: 'actions', open: true, contentHeight: 60, minHeight: MIN_ACTIONS_SECTION_HEIGHT },
+      ],
+      4 * SECTION_HEADER_HEIGHT + 250,
+    )
+    expect(overflowed.overflow).toBe(true)
+    expect(overflowed.heights).toEqual({
+      local: MIN_OPEN_BODY_HEIGHT,
+      'pull-requests': MIN_FILTER_SECTION_HEIGHT,
+      issues: MIN_ISSUES_SECTION_HEIGHT,
+      actions: 60,
     })
   })
 })

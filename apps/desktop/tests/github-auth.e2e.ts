@@ -5,7 +5,7 @@ import type { AddressInfo } from 'node:net'
 import path from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import { cleanupFixtures, createFixture, type Fixture } from './fixture'
-import { launchApp, waitFor, type LaunchedApp } from './harness'
+import { ensureSectionOpen, launchApp, waitFor, type LaunchedApp } from './harness'
 
 let app: LaunchedApp | null = null
 const closers: (() => Promise<void>)[] = []
@@ -325,7 +325,8 @@ describe('signing in to GitHub in Preferences, instead of with the gh CLI', () =
     })
     const { page } = app
     await page.getByTestId('repo-view').waitFor()
-    // Neither signed in here nor with gh: the panel says where to sign in.
+    // Neither signed in here nor with gh: the panel says where to sign in once expanded.
+    await ensureSectionOpen(page, 'pull-requests')
     await page.locator('[data-section="pull requests"]').getByText(/Sign in to GitHub in Preferences › GitHub/).waitFor()
 
     await openGitHubPreferences(page)
@@ -354,6 +355,8 @@ describe('signing in to GitHub in Preferences, instead of with the gh CLI', () =
 
     // Back in the repository, the pull requests and the issue come from the API, asked with the token.
     await page.getByRole('tab', { name: 'repo' }).click()
+    await ensureSectionOpen(page, 'pull-requests')
+    await ensureSectionOpen(page, 'issues')
     await page.getByTestId('pull-request-1').waitFor()
     expect(await page.getByTestId('pull-request-2').innerText()).toContain('Rewrite everything')
     await page.getByTestId('pull-request-2').getByRole('img', { name: 'Waiting for your review' }).waitFor()

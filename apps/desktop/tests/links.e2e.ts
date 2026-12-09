@@ -1,7 +1,7 @@
 import { promises as fs } from 'node:fs'
 import { afterEach, describe, expect, test } from 'vitest'
 import { createFixture, cleanupFixtures, type Fixture } from './fixture'
-import { launchApp, type LaunchedApp } from './harness'
+import { ensureSectionOpen, launchApp, type LaunchedApp } from './harness'
 
 let app: LaunchedApp | null = null
 
@@ -71,6 +71,7 @@ describe('deep links', () => {
     await page.getByRole('menuitem', { name: 'Copy link to the branch' }).click()
     expect(await copied()).toBe(`${LINK}&branch=feature%2Flogin`)
     await page.keyboard.press('Escape')
+    await ensureSectionOpen(page, 'tags')
     await page.locator('[data-tag="v1.0.0"]').click({ button: 'right' })
     await page.getByRole('menuitem', { name: 'Copy link to the tag' }).click()
     expect(await copied()).toBe(`${LINK}&tag=v1.0.0`)

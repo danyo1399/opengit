@@ -2,7 +2,7 @@ import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import { createFixture, cleanupFixtures, type Fixture } from './fixture'
-import { launchApp, waitFor, type LaunchedApp } from './harness'
+import { ensureSectionOpen, launchApp, waitFor, type LaunchedApp } from './harness'
 
 let app: LaunchedApp | null = null
 
@@ -134,6 +134,7 @@ describe('send issue to agent to triage and refine', () => {
     app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin') })
     const { page } = app
     await page.getByTestId('repo-view').waitFor()
+    await ensureSectionOpen(page, 'issues')
 
     // 1. Sidebar context menu opens the pre-populated triage dialog.
     const row = page.getByTestId('issue-7')
@@ -213,6 +214,7 @@ describe('send issue to agent to triage and refine', () => {
     app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin') })
     const { page } = app
     await page.getByTestId('repo-view').waitFor()
+    await ensureSectionOpen(page, 'tracker:jira')
 
     // 1. TrackerSection right-click menu opens triage dialog for TEAM-7.
     const row = page.getByTestId('jira-TEAM-7')

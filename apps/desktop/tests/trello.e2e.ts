@@ -2,7 +2,7 @@ import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { afterEach, describe, expect, test } from 'vitest'
 import { createFixture, cleanupFixtures, type Fixture } from './fixture'
-import { launchApp, waitFor, type LaunchedApp } from './harness'
+import { ensureSectionOpen, launchApp, waitFor, type LaunchedApp } from './harness'
 
 let app: LaunchedApp | null = null
 const servers: Server[] = []
@@ -144,6 +144,7 @@ describe('Trello cards, through the REST API', () => {
     app = await launch(fixture, api)
     const { page } = app
     await page.getByTestId('repo-view').waitFor()
+    await ensureSectionOpen(page, 'tracker:trello')
 
     // The open cards the user is on, by their short links; the archived one is not among them.
     const own = page.getByTestId('trello-AbCdEfG')
@@ -222,6 +223,7 @@ describe('Trello cards, through the REST API', () => {
     const none = await repository()
     app = await launchApp({ openPath: none.dir })
     await app.page.getByTestId('repo-view').waitFor()
+    await ensureSectionOpen(app.page, 'pull-requests')
     await expect.poll(() => section(app!.page, 'pull requests').innerText(), { timeout: 15_000 }).toContain('Available for repositories')
     await new Promise((resolve) => setTimeout(resolve, 750))
     expect(await app.page.locator('[data-section="trello"]').count()).toBe(0)
@@ -232,6 +234,7 @@ describe('Trello cards, through the REST API', () => {
     const refused = await repository()
     app = await launch(refused, api, 'not-the-token')
     await app.page.getByTestId('repo-view').waitFor()
+    await ensureSectionOpen(app.page, 'tracker:trello')
     await expect.poll(() => section(app!.page, 'trello').innerText(), { timeout: 15_000 }).toContain('It refused what was given: invalid token')
   })
 })

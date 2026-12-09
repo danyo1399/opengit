@@ -2,7 +2,7 @@ import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import { createFixture, cleanupFixtures, type Fixture } from './fixture'
-import { launchApp, waitFor, type LaunchedApp } from './harness'
+import { ensureSectionOpen, launchApp, waitFor, type LaunchedApp } from './harness'
 
 let app: LaunchedApp | null = null
 
@@ -314,6 +314,7 @@ describe('hide and solo', () => {
     await waitFor(() => autoToggle.getAttribute('aria-pressed'), (value) => value === 'true', 'Auto mode to turn on')
     await commitRow(page, shas.release).waitFor({ state: 'detached' })
 
+    await ensureSectionOpen(page, 'worktrees')
     const worktreesSection = page.locator('[data-section="worktrees"]')
     await worktreesSection.locator(`[data-worktree="${realWt}"]`).click()
     await page.locator(`[data-tab-id="repo:${realWt}"][aria-selected="true"]`).waitFor()
@@ -342,6 +343,7 @@ describe('hide and solo', () => {
     expect(await autoToggle2.getAttribute('aria-pressed')).toBe('false')
     await commitRow(page2, shas.release).waitFor()
 
+    await ensureSectionOpen(page2, 'worktrees')
     await page2.locator(`[data-section="worktrees"] [data-worktree="${realWt}"]`).click()
     await page2.locator(`[data-tab-id="repo:${realWt}"][aria-selected="true"]`).waitFor()
     expect(await autoToggle2.getAttribute('aria-pressed')).toBe('false')
