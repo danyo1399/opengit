@@ -8,6 +8,7 @@ import { Terminal, type ITheme } from '@xterm/xterm'
 import { ChevronDown, Maximize2, Minimize2, Plus, X } from 'lucide-react'
 import { api } from '@renderer/api/client'
 import { renameAgentSession } from '@renderer/state/actions/agents'
+import { addTerminalSelectionToChat } from '@renderer/state/actions/chatContext'
 import { addTerminal, closeTerminal, hideTerminal, toggleTerminalMaximized } from '@renderer/state/actions/terminal'
 import { useApp } from '@renderer/state/appStore'
 import { TERMINAL_SHORTCUTS, ZOOM_SHORTCUTS, matchShortcut } from '@renderer/util/shortcuts'
@@ -231,6 +232,7 @@ function TerminalView({ tab, onShow }: { tab: TerminalTab; onShow: boolean }) {
     if (!terminal) return
     const hasSelection = terminal.hasSelection()
     const selection = hasSelection ? terminal.getSelection() : ''
+    const hasSelectedText = selection.trim().length > 0
     const maximized = store.getState().terminalMaximized
     openMenuAt(
       event.clientX,
@@ -251,6 +253,12 @@ function TerminalView({ tab, onShow }: { tab: TerminalTab; onShow: boolean }) {
           terminal.selectAll()
           terminal.focus()
         },
+        onAddToChat: hasSelectedText
+          ? () => {
+              const text = terminal.getSelection() || selection
+              addTerminalSelectionToChat(store, { title: tab.title, cwd: tab.cwd, selectedText: text })
+            }
+          : undefined,
         onDeleteLine: () => {
           api.terminal.write(tab.id, '\x15')
           terminal.focus()

@@ -718,6 +718,36 @@ async function prepareDiffContext(
   }
 }
 
+function prepareTerminalContext(
+  attachment: Extract<AgentGitContext, { kind: 'terminal' }>,
+  cwd?: string,
+): { text: string; shown: PreparedAttachments['shown'][number] } {
+  const title = attachment.title.trim() || 'Terminal'
+  const effectiveCwd = attachment.cwd || cwd
+  const meta = [
+    `Terminal: ${title}`,
+    effectiveCwd ? `Directory: ${effectiveCwd}` : '',
+  ].filter(Boolean)
+  const sections = [
+    meta.join('\n'),
+    attachment.selectedText ? `Selected output:\n${attachment.selectedText}` : '',
+  ].filter(Boolean)
+  const resolved: Extract<AgentGitContext, { kind: 'terminal' }> = {
+    ...attachment,
+    title,
+    ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
+  }
+  const body = trimGitContext(sections.join('\n\n'), 'output was truncated to fit context limits')
+  return {
+    text: gitContextBlock('terminal', { title, cwd: effectiveCwd }, body),
+    shown: {
+      name: gitContextLabel(resolved),
+      kind: 'terminal',
+      detail: gitContextDetail(resolved),
+    },
+  }
+}
+
 export async function readAttachments(tools: AttachmentImageTools, attachments: AgentAttachment[], cwd?: string): Promise<PreparedAttachments> {
   if (attachments.length > MAX_ATTACHMENTS) throw new Error(`A message can take at most ${MAX_ATTACHMENTS} files.`)
   const read: PreparedAttachments = { text: '', images: [], shown: [] }
@@ -750,6 +780,12 @@ export async function readAttachments(tools: AttachmentImageTools, attachments: 
     if (isGitContextAttachment(attachment)) {
       if (attachment.kind === 'worktree') {
         const prepared = await prepareWorktreeContext(attachment)
+        read.text += prepared.text
+        read.shown.push(prepared.shown)
+        continue
+      }
+      if (attachment.kind === 'terminal') {
+        const prepared = prepareTerminalContext(attachment, cwd)
         read.text += prepared.text
         read.shown.push(prepared.shown)
         continue

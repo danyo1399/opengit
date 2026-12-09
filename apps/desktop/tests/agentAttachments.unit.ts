@@ -497,4 +497,28 @@ describe('git context attachments to agent chat', () => {
       await fs.rm(diffRepo, { recursive: true, force: true })
     }
   })
+
+  it('prepares selected terminal output as a terminal git-context block', async () => {
+    const read = await readAttachments(sdk, [
+      {
+        kind: 'terminal',
+        title: 'zsh',
+        cwd: '/tmp/repo',
+        selectedText: 'error: boom\nat line 42',
+        lineCount: 2,
+      },
+    ])
+
+    expect(read.images).toEqual([])
+    expect(read.text).toContain('<git-context kind="terminal" title="zsh" cwd="/tmp/repo">')
+    expect(read.text).toContain('Terminal: zsh\nDirectory: /tmp/repo')
+    expect(read.text).toContain('Selected output:\nerror: boom\nat line 42')
+    expect(read.shown).toEqual([
+      {
+        name: 'zsh (2 lines)',
+        kind: 'terminal',
+        detail: expect.stringContaining('error: boom'),
+      },
+    ])
+  })
 })

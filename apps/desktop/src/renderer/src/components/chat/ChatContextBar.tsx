@@ -7,6 +7,7 @@ import {
   GitCommitHorizontal,
   Paperclip,
   Tag,
+  Terminal,
   X,
 } from 'lucide-react'
 import { cx } from '@renderer/util/cx'
@@ -34,6 +35,8 @@ export function gitContextIcon(kind: AgentGitContextKind) {
       return FileDiff
     case 'diff':
       return FileCode
+    case 'terminal':
+      return Terminal
   }
 }
 

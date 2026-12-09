@@ -332,3 +332,21 @@ export function addConflictSelectionToChat(
   }
   state.addChatContext(item)
 }
+
+/** Attach highlighted text from a built-in terminal to the agent chat and open the chat panel. */
+export function addTerminalSelectionToChat(
+  store: StoreApi<RepoState>,
+  { title, cwd, selectedText }: { title: string; cwd?: string; selectedText: string },
+): void {
+  const normalized = selectedText.replace(/\r\n/g, '\n').replace(/\s+$/, '')
+  if (!normalized.trim()) return
+  const lineCount = normalized.split('\n').length
+  const state = store.getState()
+  state.addChatContext({
+    kind: 'terminal',
+    title: title || 'Terminal',
+    cwd: cwd ?? state.path,
+    selectedText: normalized,
+    lineCount,
+  })
+}

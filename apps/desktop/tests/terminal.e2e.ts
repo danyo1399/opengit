@@ -255,32 +255,44 @@ describe('the terminal panel', () => {
 
     await shell(page, 'echo context-menu-sentinel', 'context-menu-sentinel')
 
-    // With no selection, Copy is disabled and all expected items appear.
+    // With no selection, Copy is disabled, Add to chat is hidden, and all expected items appear.
     await openTerminalMenu()
     for (const label of ['Copy', 'Paste', 'Select All', 'Delete Line', 'Clear', 'Maximize Terminal', 'Kill Terminal', 'Hide Terminal']) {
       expect(await menuItem(label).isVisible()).toBe(true)
     }
     expect(await menuItem('Copy').getAttribute('aria-disabled')).toBe('true')
+    expect(await menuItem('Add to chat').count()).toBe(0)
 
-    // Select All enables Copy and copies the terminal output.
+    // Select All enables Copy, reveals Add to chat, and copies the terminal output.
     await menuItem('Select All').click()
     await openTerminalMenu()
     expect(await menuItem('Copy').getAttribute('aria-disabled')).toBeNull()
+    expect(await menuItem('Add to chat').isVisible()).toBe(true)
     await menuItem('Copy').click()
     await expect.poll(() => electron.evaluate(({ clipboard }) => clipboard.readText())).toContain('context-menu-sentinel')
+
+    // Add to chat attaches the selected terminal output to Agent chat.
+    await openTerminalMenu()
+    await menuItem('Select All').click()
+    await openTerminalMenu()
+    await menuItem('Add to chat').click()
+    await page.getByTestId('chat-panel').waitFor()
+    const terminalChip = page.locator('[data-testid="chat-context"] [data-testid="chat-context-chip"][data-context-kind="terminal"]')
+    await terminalChip.waitFor()
+    expect(await terminalChip.getAttribute('title')).toContain('context-menu-sentinel')
 
     // Paste writes clipboard text into the shell.
     await electron.evaluate(({ clipboard }) => clipboard.writeText('echo pasted-from-menu'))
     await openTerminalMenu()
     await menuItem('Paste').click()
-    await expect.poll(() => output(page), { timeout: 20_000 }).toContain('echo pasted-from-menu')
+    await expect.poll(async () => (await output(page)).replace(/\n/g, ''), { timeout: 20_000 }).toContain('echo pasted-from-menu')
     await page.keyboard.press('Enter')
     await expect.poll(() => output(page), { timeout: 20_000 }).toContain('pasted-from-menu')
 
     // Delete Line clears the current unsubmitted input line (^U).
     await view.click()
     await page.keyboard.type('echo should-be-deleted')
-    await expect.poll(() => output(page), { timeout: 20_000 }).toContain('should-be-deleted')
+    await expect.poll(async () => (await output(page)).replace(/\n/g, ''), { timeout: 20_000 }).toContain('should-be-deleted')
     await openTerminalMenu()
     await menuItem('Delete Line').click()
     await page.keyboard.type('echo after-delete-line')

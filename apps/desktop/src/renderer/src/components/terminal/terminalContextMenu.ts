@@ -8,6 +8,7 @@ export interface TerminalContextMenuOptions {
   onCopy: () => void
   onPaste: () => void
   onSelectAll: () => void
+  onAddToChat?: () => void
   onDeleteLine: () => void
   onClear: () => void
   onToggleMaximize: () => void
@@ -34,6 +35,14 @@ export function buildTerminalContextMenu(options: TerminalContextMenuOptions): M
       label: 'Select All',
       onSelect: options.onSelectAll,
     },
+    ...(options.hasSelection && options.onAddToChat
+      ? [
+          {
+            label: 'Add to chat',
+            onSelect: options.onAddToChat,
+          },
+        ]
+      : []),
     { type: 'separator' },
     {
       label: 'Delete Line',

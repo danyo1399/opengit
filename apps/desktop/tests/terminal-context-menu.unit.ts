@@ -68,6 +68,34 @@ describe('buildTerminalContextMenu', () => {
     expect(maximizedItems.find((item) => item.label === 'Maximize Terminal')).toBeUndefined()
   })
 
+  it('shows Add to chat right after Select All only when text is selected and onAddToChat is provided', () => {
+    const noSelection = buildTerminalContextMenu(makeOptions({ hasSelection: false, onAddToChat: vi.fn() }))
+    expect(noSelection.find((item) => item.label === 'Add to chat')).toBeUndefined()
+
+    const noHandler = buildTerminalContextMenu(makeOptions({ hasSelection: true }))
+    expect(noHandler.find((item) => item.label === 'Add to chat')).toBeUndefined()
+
+    const onAddToChat = vi.fn()
+    const withSelection = buildTerminalContextMenu(makeOptions({ hasSelection: true, onAddToChat }))
+    const labels = withSelection.map((item) => (item.type === 'separator' ? '---' : item.label))
+    expect(labels).toEqual([
+      'Copy',
+      'Paste',
+      'Select All',
+      'Add to chat',
+      '---',
+      'Delete Line',
+      'Clear',
+      '---',
+      'Maximize Terminal',
+      'Kill Terminal',
+      'Hide Terminal',
+    ])
+
+    withSelection.find((item) => item.label === 'Add to chat')?.onSelect?.()
+    expect(onAddToChat).toHaveBeenCalledTimes(1)
+  })
+
   it('invokes the corresponding handler when each item is selected', () => {
     const options = makeOptions({ hasSelection: true })
     const items = buildTerminalContextMenu(options)

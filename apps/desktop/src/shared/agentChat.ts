@@ -146,9 +146,22 @@ export interface AgentDiffContext {
   headSha?: string
 }
 
+/** Highlighted output snippet selected from the built-in terminal panel. */
+export interface AgentTerminalContext {
+  kind: 'terminal'
+  /** Display title of the terminal tab (e.g. `zsh`, `zsh 2`). */
+  title: string
+  /** Working directory of the terminal when known. */
+  cwd?: string
+  /** Selected terminal text (line endings normalized, trailing whitespace trimmed). */
+  selectedText: string
+  /** 1-based line count of the selected snippet, for concise labels. */
+  lineCount?: number
+}
+
 /**
  * A git item explicitly attached by the user as context for an agent chat message:
- * a commit, a branch (local or remote), a worktree checkout, a changed file, or a diff snippet.
+ * a commit, a branch (local or remote), a worktree checkout, a changed file, a diff snippet, or a terminal selection.
  */
 export type AgentGitContext =
   | { kind: 'commit'; sha: string; summary?: string }
@@ -157,6 +170,7 @@ export type AgentGitContext =
   | { kind: 'worktree'; path: string; name: string; branch?: string; sha?: string; isMain?: boolean }
   | { kind: 'file'; path: string; originalPath?: string }
   | AgentDiffContext
+  | AgentTerminalContext
 
 export type AgentGitContextKind = AgentGitContext['kind']
 
@@ -258,6 +272,8 @@ export function gitContextKey(context: AgentGitContext): string {
       const newRange = formatLineRange(context.newStartLine, context.newEndLine) ?? ''
       return `diff:${diffSourceKey(context.source)}:${context.path}:${context.side ?? ''}:${oldRange}:${newRange}:${hashText(context.selectedText)}`
     }
+    case 'terminal':
+      return `terminal:${context.title}:${context.cwd ?? ''}:${hashText(context.selectedText)}`
   }
 }
 
@@ -303,6 +319,11 @@ export function gitContextLabel(context: AgentGitContext): string {
           return `${head} (@${source.sha.slice(0, 7)}..wt)`
       }
     }
+    case 'terminal': {
+      const lines = context.lineCount ?? (context.selectedText ? context.selectedText.split(/\r?\n/).length : 0)
+      const count = lines > 1 ? ` (${lines} lines)` : lines === 1 ? ' (1 line)' : ''
+      return `${context.title || 'Terminal'}${count}`
+    }
   }
 }
 
@@ -339,6 +360,16 @@ export function gitContextDetail(context: AgentGitContext): string {
       lines.push(`Source: ${describeDiffSource(context.source)}`)
       if (context.branch) lines.push(`Branch: ${context.branch}`)
       if (context.workspace) lines.push(`Workspace: ${context.workspace.name} (${context.workspace.path})`)
+      return lines.join('\n')
+    }
+    case 'terminal': {
+      const lines = [`Terminal: ${context.title || 'Terminal'}`]
+      if (context.cwd) lines.push(`Directory: ${context.cwd}`)
+      const preview = context.selectedText.trim()
+      if (preview) {
+        const snippet = preview.length > 240 ? `${preview.slice(0, 240)}…` : preview
+        lines.push('', snippet)
+      }
       return lines.join('\n')
     }
   }
