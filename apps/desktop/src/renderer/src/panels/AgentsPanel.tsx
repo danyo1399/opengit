@@ -777,10 +777,7 @@ export function AgentsPanel() {
   const attentionUnpinned = unpinnedShown.filter((checkout) => groupOf(checkout) === 'attention')
   const runningUnpinned = unpinnedShown.filter((checkout) => groupOf(checkout) === 'running')
   const settledUnpinned = unpinnedShown.filter((checkout) => groupOf(checkout) === 'settled')
-  const orderedUnpinned = filter === 'attention' ? unpinnedShown : [...attentionUnpinned, ...runningUnpinned, ...settledUnpinned]
-  const visibleGroupCount =
-    (attentionUnpinned.length > 0 ? 1 : 0) + (runningUnpinned.length > 0 ? 1 : 0) + (settledUnpinned.length > 0 ? 1 : 0)
-  const showSmartGroups = filter !== 'attention' && visibleGroupCount > 1
+  const showSmartGroups = filter !== 'attention' && unpinnedShown.length > 0
 
   const selectedCheckout = checkouts?.find((checkout) => samePath(checkout.path, selectedPath))
   const selectedGroup: keyof AgentsGroupCollapsed | null =
@@ -1107,7 +1104,7 @@ export function AgentsPanel() {
             )}
           </>
         ) : (
-          orderedUnpinned.map(renderCard)
+          unpinnedShown.map(renderCard)
         )}
       </div>
     </div>

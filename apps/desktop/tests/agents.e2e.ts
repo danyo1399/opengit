@@ -2481,6 +2481,66 @@ describe('severity-aware badges and needs attention filter', () => {
     await expect.poll(() => attentionChip.innerText()).toBe('Needs attention (3)')
   })
 
+  test('shows the Settled group even when all unpinned worktrees are settled and another checkout is pinned', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+    })
+
+    const wtMergedOne = fixture.path('repo.worktrees/wt-merged-one')
+    const wtMergedTwo = fixture.path('repo.worktrees/wt-merged-two')
+    fixture.git(['worktree', 'add', '-b', 'feat-merged-one', wtMergedOne])
+    fixture.git(['worktree', 'add', '-b', 'feat-merged-two', wtMergedTwo])
+
+    await fs.writeFile(path.join(wtMergedOne, 'one.txt'), 'one\n')
+    fixture.gitIn(wtMergedOne, ['add', 'one.txt'])
+    fixture.gitIn(wtMergedOne, ['commit', '-m', 'Merged work one'])
+    fixture.git(['merge', '--no-ff', 'feat-merged-one', '-m', 'Merge feat-merged-one'])
+
+    await fs.writeFile(path.join(wtMergedTwo, 'two.txt'), 'two\n')
+    fixture.gitIn(wtMergedTwo, ['add', 'two.txt'])
+    fixture.gitIn(wtMergedTwo, ['commit', '-m', 'Merged work two'])
+    fixture.git(['merge', '--no-ff', 'feat-merged-two', '-m', 'Merge feat-merged-two'])
+
+    const realMain = await fs.realpath(fixture.dir)
+    const realMergedOne = await fs.realpath(wtMergedOne)
+    const realMergedTwo = await fs.realpath(wtMergedTwo)
+
+    app = await launchApp({ openPath: fixture.dir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('graph-row').first().waitFor()
+    await showAgents(page)
+
+    await expect.poll(() => page.getByTestId('agent-card').count()).toBe(3)
+    await expect.poll(() => page.getByTestId('agents-settled-group').innerText()).toBe('Settled (3)')
+    expect(await page.getByTestId('agents-attention-group').count()).toBe(0)
+    expect(await page.getByTestId('agents-running-group').count()).toBe(0)
+
+    // Pin main to the top; the two unpinned merged worktrees stay inside Settled (2).
+    await cardOf(page, realMain).getByRole('button', { name: 'Worktree actions' }).click()
+    await page.getByRole('menuitem', { name: 'Pin to top' }).click()
+
+    await expect.poll(() => page.getByTestId('agents-attention-filter').innerText()).toBe('Needs attention (0)')
+    await expect.poll(() => page.getByTestId('agents-settled-group').innerText()).toBe('Settled (2)')
+    expect(await page.getByTestId('agents-attention-group').count()).toBe(0)
+    expect(await page.getByTestId('agents-running-group').count()).toBe(0)
+    await expect
+      .poll(async () => page.getByTestId('agent-card').evaluateAll((els) => els.map((el) => el.getAttribute('data-checkout'))))
+      .toEqual([realMain, realMergedOne, realMergedTwo])
+
+    // Collapsing Settled hides the two settled cards while keeping the pinned main card visible.
+    await page.getByTestId('agents-settled-group').click()
+    expect(await page.getByTestId('agents-settled-group').getAttribute('aria-expanded')).toBe('false')
+    await expect.poll(() => page.getByTestId('agent-card').count()).toBe(1)
+    expect(await cardOf(page, realMain).isVisible()).toBe(true)
+
+    // Expanding Settled reveals all three cards again.
+    await page.getByTestId('agents-settled-group').click()
+    expect(await page.getByTestId('agents-settled-group').getAttribute('aria-expanded')).toBe('true')
+    await expect.poll(() => page.getByTestId('agent-card').count()).toBe(3)
+  })
+
   test('places a clean worktree with a running agent in a Running group rather than Settled or Needs attention', async () => {
     const fixture = await createFixture(async (f) => {
       await f.write('README.md', '# demo\n')
@@ -2711,6 +2771,7 @@ setInterval(() => {
       // 3. Once the session ends, the unchanged worktree settles with "No changes" instead of "Merged into main".
       await fs.writeFile(endFile, '')
       await expect.poll(() => page.getByTestId('agents-attention-group').count(), { timeout: 15_000 }).toBe(0)
+      await expect.poll(() => page.getByTestId('agents-settled-group').innerText()).toBe('Settled (2)')
       expect(await page.getByTestId('agents-attention-filter').innerText()).toBe('Needs attention (0)')
       await expect.poll(() => unchangedCard.getAttribute('data-settled')).toBe('true')
       expect(await unchangedCard.getByTestId('worktree-settled-unchanged').innerText()).toBe('No changes')
