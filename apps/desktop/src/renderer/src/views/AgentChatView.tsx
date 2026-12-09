@@ -14,7 +14,6 @@ import {
   Clock,
   Copy,
   CornerDownRight,
-  FileCode,
   FileDiff,
   FileText,
   FolderTree,
@@ -24,7 +23,6 @@ import {
   Maximize2,
   PanelLeft,
   Paperclip,
-  Pin,
   Send,
   Settings,
   Square,
@@ -41,6 +39,13 @@ import { Button, IconButton } from '@renderer/ui/Button'
 import { ImagePreviewModal, type ImagePreviewItem } from '@renderer/ui/ImagePreviewModal'
 import { EmptyState, SegmentedControl } from '@renderer/ui/Misc'
 import { MarkdownView } from '@renderer/components/code/MarkdownView'
+import { ChatContextBar, gitContextIcon } from '@renderer/components/chat/ChatContextBar'
+import {
+  clearDeliveredContextIfEmpty,
+  sendLaunchChatRequest,
+  sendManualChatMessage,
+  unsentChatContext,
+} from '@renderer/components/chat/chatContextDelivery'
 import { ChatSessionsList } from '@renderer/components/chat/ChatSessionsList'
 import { ChatSessionSwitcher } from '@renderer/components/chat/ChatSessionSwitcher'
 import { cx } from '@renderer/util/cx'
@@ -48,9 +53,7 @@ import { samePath } from '@renderer/util/paths'
 import {
   applyAgentChatEvent,
   formatElapsed,
-  gitContextDetail,
   gitContextKey,
-  gitContextLabel,
   hasPendingApproval,
   visibleTranscriptItems,
   type AgentApproval,
@@ -58,7 +61,6 @@ import {
   type AgentAttachment,
   type AgentAttachmentInfo,
   type AgentGitContext,
-  type AgentGitContextKind,
   type AgentModelInfo,
   type AgentSessionInfo,
   type AgentSessionSummary,
@@ -122,23 +124,6 @@ const release = (items: Pending[]) =>
   items.forEach((item) => {
     if (item.preview?.startsWith('blob:')) URL.revokeObjectURL(item.preview)
   })
-
-function gitContextIcon(kind: AgentGitContextKind) {
-  switch (kind) {
-    case 'commit':
-      return GitCommitHorizontal
-    case 'branch':
-      return GitBranch
-    case 'tag':
-      return Tag
-    case 'worktree':
-      return FolderTree
-    case 'file':
-      return FileDiff
-    case 'diff':
-      return FileCode
-  }
-}
 
 /** The files, images, and git context labels a message was sent with. */
 function Attachments({
@@ -438,8 +423,7 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
   const dropChatSessionContext = useRepo((state) => state.dropChatSessionContext)
   const removeChatContext = useRepo((state) => state.removeChatContext)
   const clearChatContext = useRepo((state) => state.clearChatContext)
-  const markChatContextSent = useRepo((state) => state.markChatContextSent)
-  const setSentChatContextKeys = useRepo((state) => state.setSentChatContextKeys)
+  const clearUnsentChatContext = useRepo((state) => state.clearUnsentChatContext)
   const branches = useRepo((state) => state.branches)
   const tags = useRepo((state) => state.tags)
   const commits = useRepo((state) => state.commits)
@@ -500,9 +484,7 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
   }
 
   const adopt = (info: AgentSessionInfo, clearEmptySent = true) => {
-    if (clearEmptySent && info.transcript.items.length === 0 && store.getState().sentChatContextKeys.length > 0) {
-      setSentChatContextKeys([])
-    }
+    clearDeliveredContextIfEmpty(store, info.transcript.items.length, clearEmptySent)
     updatePinned(true)
     setModels(info.models)
     setSession(info)
@@ -621,6 +603,7 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
   const activeModel = session ? session.model : (draftModel ?? defaultModel)
   const availableModels = session ? session.models : models
   const inputEnabled = listLoaded && !!activeModel
+  const unsentGitContext = unsentChatContext(gitContext, sentChatContextKeys)
 
   // Focus the composer input when agent chat is opened or a focus request arrives.
   useEffect(() => {
@@ -672,44 +655,35 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
 
     const token = ++launchTokenRef.current
     const text = chatLaunchRequest.text.trim()
-    const sendingContext = chatLaunchRequest.context
-    const sendingKeys = sendingContext.map(gitContextKey)
-    if (!text && sendingContext.length === 0) return
-
-    activeSessionIdRef.current = null
-    justCreatedIdRef.current = null
-    setSession(null)
-    setTranscript(null)
-    setLoadingSession(false)
-    setError(null)
-    setDraft('')
-    if (sendingKeys.length > 0) markChatContextSent(sendingKeys)
-    scrollToBottom()
-
-    void (async () => {
-      try {
-        const created = await api.chat.create(
-          repoPath,
-          { provider: launchModel.provider, id: launchModel.id },
-          chatLaunchRequest.promptFeature ? { promptFeature: chatLaunchRequest.promptFeature } : undefined,
-        )
-        if (launchTokenRef.current !== token) return
+    void sendLaunchChatRequest({
+      store,
+      chatApi: api.chat,
+      repoPath,
+      text,
+      context: chatLaunchRequest.context,
+      model: { provider: launchModel.provider, id: launchModel.id },
+      promptFeature: chatLaunchRequest.promptFeature,
+      isStale: () => launchTokenRef.current !== token,
+      onBeforeSend: () => {
+        activeSessionIdRef.current = null
+        justCreatedIdRef.current = null
+        setSession(null)
+        setTranscript(null)
+        setLoadingSession(false)
+        setError(null)
+        setDraft('')
+        scrollToBottom()
+      },
+      onSessionCreated: (created) => {
         setDraftModel(null)
         justCreatedIdRef.current = created.id
         activeSessionIdRef.current = created.id
         adopt(created, false)
         promoteDraftChatContext(created.id)
-        await api.chat.prompt(repoPath, text, sendingContext, created.id)
-      } catch (cause) {
-        if (launchTokenRef.current !== token) return
-        setDraft(text)
-        if (sendingKeys.length > 0) {
-          const rollback = new Set(sendingKeys)
-          setSentChatContextKeys(store.getState().sentChatContextKeys.filter((key) => !rollback.has(key)))
-        }
-        toast('error', 'The agent could not start', errorMessage(cause))
-      }
-    })()
+      },
+      onRestore: (restoredText) => setDraft(restoredText),
+      onError: (cause) => toast('error', 'The agent could not start', errorMessage(cause)),
+    })
   }, [chatLaunchRequest, listLoaded, repoPath, draftModel, defaultModel])
 
   // Keep the newest part in view as it is written, unless the user scrolled up to read earlier messages.
@@ -725,7 +699,7 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
       updatePinned(true)
       lastScrollTop.current = el.scrollTop
     }
-  }, [transcript, gitContext.length, chatMinimalView])
+  }, [transcript, unsentGitContext.length, chatMinimalView])
 
   const syncInputHeight = () => {
     const el = input.current
@@ -852,46 +826,42 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
       attachFiles(files)
     })()
   }
-  const sentContextKeys = new Set(sentChatContextKeys)
-  const unsentGitContext = gitContext.filter((item) => !sentContextKeys.has(gitContextKey(item)))
   const hasModels = availableModels.length > 0
   const imagesUnsupported = !!activeModel && !activeModel.images && attached.some((item) => item.image)
   const hasPendingAttachments = attached.length > 0 || unsentGitContext.length > 0
   const canSend = listLoaded && !!activeModel && (!!draft.trim() || hasPendingAttachments) && !imagesUnsupported
   const send = async () => {
+    if (!canSend) return
     const text = draft.trim()
     const sendingFiles = attached
-    const sendingContext = unsentGitContext
-    const sendingKeys = sendingContext.map(gitContextKey)
-    if (!canSend) return
-    setDraft('')
-    setAttached([])
-    setImagePreview((prev) => (prev?.kind === 'pending' ? null : prev))
-    if (sendingKeys.length > 0) markChatContextSent(sendingKeys)
-    scrollToBottom()
-    try {
-      let targetId = activeSessionIdRef.current
-      if (!targetId) {
-        const created = await api.chat.create(repoPath, activeModel ? { provider: activeModel.provider, id: activeModel.id } : null)
+    await sendManualChatMessage({
+      store,
+      chatApi: api.chat,
+      repoPath,
+      text,
+      fileAttachments: sendingFiles.map((item) => item.attachment),
+      targetSessionId: activeSessionIdRef.current,
+      model: activeModel ? { provider: activeModel.provider, id: activeModel.id } : null,
+      onBeforeSend: () => {
+        setDraft('')
+        setAttached([])
+        setImagePreview((prev) => (prev?.kind === 'pending' ? null : prev))
+        scrollToBottom()
+      },
+      onSessionCreated: (created) => {
         setDraftModel(null)
         justCreatedIdRef.current = created.id
         activeSessionIdRef.current = created.id
         adopt(created, false)
         promoteDraftChatContext(created.id)
-        targetId = created.id
-      }
-      const payload: AgentAttachment[] = [...sendingContext, ...sendingFiles.map((item) => item.attachment)]
-      await api.chat.prompt(repoPath, text, payload, targetId)
-      release(sendingFiles)
-    } catch (cause) {
-      setDraft(text)
-      setAttached(sendingFiles)
-      if (sendingKeys.length > 0) {
-        const rollback = new Set(sendingKeys)
-        setSentChatContextKeys(store.getState().sentChatContextKeys.filter((key) => !rollback.has(key)))
-      }
-      toast('error', busy ? 'The message could not be queued' : 'The agent could not start', errorMessage(cause))
-    }
+      },
+      onSuccess: () => release(sendingFiles),
+      onRestore: (restoredText) => {
+        setDraft(restoredText)
+        setAttached(sendingFiles)
+      },
+      onError: (cause) => toast('error', busy ? 'The message could not be queued' : 'The agent could not start', errorMessage(cause)),
+    })
   }
   const steerQueuedMessage = async (queueId: string) => {
     try {
@@ -1441,44 +1411,12 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
                 </div>
               </section>
             )}
-            {gitContext.length > 0 && (
-              <section className="og-chat__context" aria-label="Chat context" data-testid="chat-context">
-                <div className="og-chat__context-head">
-                  <span className="og-chat__context-label">
-                    <Pin className="og-chat__context-pin" aria-hidden />
-                    Context
-                    <span className="og-chat__context-count">{gitContext.length}</span>
-                  </span>
-                  {gitContext.length > 1 && (
-                    <button type="button" className="og-chat__context-clear" onClick={clearChatContext} data-testid="chat-context-clear">
-                      Clear
-                    </button>
-                  )}
-                </div>
-                <div className="og-chat__context-list">
-                  {gitContext.map((item) => {
-                    const key = gitContextKey(item)
-                    const label = gitContextLabel(item)
-                    const Icon = gitContextIcon(item.kind)
-                    return (
-                      <span
-                        key={key}
-                        className={cx('og-chat__chip', 'og-chat__chip--git', `og-chat__chip--${item.kind}`)}
-                        data-testid="chat-context-chip"
-                        data-context-kind={item.kind}
-                        title={gitContextDetail(item)}
-                      >
-                        <Icon className="og-btn__icon" aria-hidden />
-                        <span className="og-chat__chip-name">{label}</span>
-                        <button type="button" className="og-chat__chip-remove" aria-label={`Remove ${label}`} onClick={() => removeChatContext(key)}>
-                          <X aria-hidden />
-                        </button>
-                      </span>
-                    )
-                  })}
-                </div>
-              </section>
-            )}
+            <ChatContextBar
+              items={gitContext}
+              sentKeys={sentChatContextKeys}
+              onRemove={removeChatContext}
+              onClear={clearUnsentChatContext}
+            />
             <form
               className={cx('og-chat__composer', dropping && 'og-chat__composer--dropping')}
               data-testid="chat-composer"

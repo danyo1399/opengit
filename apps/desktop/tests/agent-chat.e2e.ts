@@ -637,7 +637,7 @@ describe('agent chat', () => {
     await mainWorktreeChip.locator('button').click()
     expect(await pending.locator('[data-context-kind="worktree"]').count()).toBe(1)
 
-    // 4. Send a message: all 3 attached git items are automatically included as context and stay pinned above the composer.
+    // 4. Send a message: all 3 attached git items are sent with the message and disappear from the Attachments bar.
     await page.getByTestId('chat-input').fill('Compare these changes')
     await page.getByTestId('chat-input').press('Enter')
 
@@ -645,9 +645,7 @@ describe('agent chat', () => {
     expect(await page.getByTestId('chat-user').locator('[data-context-kind="branch"]').count()).toBe(1)
     expect(await page.getByTestId('chat-user').locator('[data-context-kind="worktree"]').count()).toBe(1)
     expect(await page.getByTestId('chat-attachments').count()).toBe(0)
-    expect(await pending.locator('[data-context-kind="commit"]').count()).toBe(1)
-    expect(await pending.locator('[data-context-kind="branch"]').count()).toBe(1)
-    expect(await pending.locator('[data-context-kind="worktree"]').count()).toBe(1)
+    await expect.poll(() => page.getByTestId('chat-context').count()).toBe(0)
     expect(await page.getByTestId('chat-send').isDisabled()).toBe(true)
 
     await page.getByTestId('chat-approval').waitFor()
@@ -661,7 +659,7 @@ describe('agent chat', () => {
     await page.getByTestId('chat-deny').click()
   })
 
-  test('keeps pinned context visible above the composer as the conversation scrolls and does not re-send delivered context', async () => {
+  test('treats pinned context as one-shot attachments that disappear after sending and do not re-send', async () => {
     let replyCount = 0
     const lines = (prefix: string, count: number) =>
       Array.from({ length: count }, (_, i) => `${prefix} line ${i + 1}: details about the repository state.\n\n`).join('')
@@ -690,7 +688,7 @@ describe('agent chat', () => {
     await page.getByTestId('graph-row').first().waitFor()
     await configureAi(page, model.url, 'stand-in', 'openai', 'stand-in-key')
 
-    // Pin a commit and a branch to chat context.
+    // Pin a commit and a branch to chat attachments.
     await page.getByTestId('graph-row').filter({ hasText: 'Add login flow' }).click({ button: 'right' })
     await page.getByRole('menuitem', { name: 'Add to chat', exact: true }).click()
     await page.locator('[data-branch="feature/login"]').click({ button: 'right' })
@@ -699,27 +697,32 @@ describe('agent chat', () => {
     const contextSection = page.getByTestId('chat-context')
     await contextSection.locator('[data-context-kind="commit"]').waitFor()
     await contextSection.locator('[data-context-kind="branch"]').waitFor()
+    expect(await contextSection.locator('.og-chat__context-label').textContent()).toContain('Attachments')
+    expect(await contextSection.locator('.og-chat__context-count').textContent()).toBe('2')
 
-    // Send first message and let a long reply scroll the original user bubble off the top.
+    const beforeTranscriptBox = await page.getByTestId('chat-transcript').boundingBox()
+    const beforeContextBox = await contextSection.boundingBox()
+    const beforeComposerBox = await page.getByTestId('chat-composer').boundingBox()
+    expect(beforeTranscriptBox).not.toBeNull()
+    expect(beforeContextBox).not.toBeNull()
+    expect(beforeComposerBox).not.toBeNull()
+    expect(beforeContextBox!.y).toBeGreaterThanOrEqual(beforeTranscriptBox!.y + beforeTranscriptBox!.height - 2)
+    expect(beforeContextBox!.y + beforeContextBox!.height).toBeLessThanOrEqual(beforeComposerBox!.y + 2)
+
+    // Send first message: bar empties and hides, while the user message displays the delivered chips.
     await page.getByTestId('chat-input').fill('Summarize these changes')
     await page.getByTestId('chat-input').press('Enter')
+    await expect.poll(() => page.getByTestId('chat-context').count()).toBe(0)
     await page.getByText('Reply 1 line 45:').waitFor()
     await page.getByTestId('chat-stop').waitFor({ state: 'detached' })
 
     const transcriptBox = await page.getByTestId('chat-transcript').boundingBox()
     const firstUserBox = await page.getByTestId('chat-user').first().boundingBox()
-    const contextBox = await contextSection.boundingBox()
-    const composerBox = await page.getByTestId('chat-composer').boundingBox()
     expect(transcriptBox).not.toBeNull()
     expect(firstUserBox).not.toBeNull()
-    expect(contextBox).not.toBeNull()
-    expect(composerBox).not.toBeNull()
-    // The first user message has scrolled above the transcript viewport, while pinned context stays visible above the composer.
     expect(firstUserBox!.y + firstUserBox!.height).toBeLessThanOrEqual(transcriptBox!.y + 2)
-    expect(contextBox!.y).toBeGreaterThanOrEqual(transcriptBox!.y + transcriptBox!.height - 2)
-    expect(contextBox!.y + contextBox!.height).toBeLessThanOrEqual(composerBox!.y + 2)
-    expect(await contextSection.locator('[data-testid="chat-context-chip"]').count()).toBe(2)
-    await app.screenshot('agent-chat-pinned-context-scrolled')
+    expect(await page.getByTestId('chat-user').first().locator('[data-testid="chat-context-chip"]').count()).toBe(2)
+    expect(await page.getByTestId('chat-context').count()).toBe(0)
 
     // Sending a follow-up message does not repeat already-delivered context blocks or user chips.
     await page.getByTestId('chat-input').fill('Follow up question')
@@ -731,12 +734,12 @@ describe('agent chat', () => {
     const req2LastUser = req2.messages?.filter((m) => m.role === 'user').at(-1)
     expect(JSON.stringify(req2LastUser)).not.toContain('<git-context')
 
-    // Closing and reopening chat keeps pinned context visible and still avoids re-sending it.
+    // Closing and reopening chat keeps delivered items hidden and still avoids re-sending them.
     await page.getByTestId('chat-close').click()
     await page.getByTestId('chat-panel').waitFor({ state: 'detached' })
     await page.getByTestId('toolbar-chat').click()
-    await contextSection.waitFor()
-    expect(await contextSection.locator('[data-testid="chat-context-chip"]').count()).toBe(2)
+    await page.getByText('Reply 2 line 4:').waitFor()
+    expect(await page.getByTestId('chat-context').count()).toBe(0)
 
     await page.getByTestId('chat-input').fill('After reopen')
     await page.getByTestId('chat-input').press('Enter')
@@ -746,9 +749,19 @@ describe('agent chat', () => {
     const req3LastUser = req3.messages?.filter((m) => m.role === 'user').at(-1)
     expect(JSON.stringify(req3LastUser)).not.toContain('<git-context')
 
-    // Individual removal, Clear button, and New chat each clear pinned context as expected.
+    // Pinning 2 new items shows the Attachments bar with count 2 and Clear; individual removal, Clear, and New chat act on undelivered items only.
+    await page.getByTestId('graph-row').filter({ hasText: 'Add readme' }).click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Add to chat', exact: true }).click()
+    await page.locator('[data-branch="main"]').click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Add to chat', exact: true }).click()
+    await contextSection.waitFor()
+    expect(await contextSection.locator('.og-chat__context-count').textContent()).toBe('2')
+    expect(await contextSection.locator('[data-testid="chat-context-chip"]').count()).toBe(2)
+
     await contextSection.locator('[data-context-kind="commit"] button').click()
     expect(await contextSection.locator('[data-testid="chat-context-chip"]').count()).toBe(1)
+    expect(await contextSection.locator('.og-chat__context-count').textContent()).toBe('1')
+    expect(await page.getByTestId('chat-context-clear').count()).toBe(0)
 
     await page.getByTestId('graph-row').filter({ hasText: 'Add readme' }).click({ button: 'right' })
     await page.getByRole('menuitem', { name: 'Add to chat', exact: true }).click()
@@ -756,7 +769,7 @@ describe('agent chat', () => {
     await page.getByTestId('chat-context-clear').click()
     expect(await page.getByTestId('chat-context').count()).toBe(0)
 
-    await page.locator('[data-branch="feature/login"]').click({ button: 'right' })
+    await page.locator('[data-branch="main"]').click({ button: 'right' })
     await page.getByRole('menuitem', { name: 'Add to chat', exact: true }).click()
     expect(await contextSection.locator('[data-testid="chat-context-chip"]').count()).toBe(1)
     await page.getByTestId('chat-new').click()
@@ -2211,5 +2224,71 @@ describe('agent chat', () => {
 
     await page.getByTestId('chat-deny').click()
     await page.getByTestId('chat-stop').waitFor({ state: 'detached' })
+  })
+
+  test('pins a diff snippet as a one-shot attachment, empties the bar on send, and renders the chip on the message', async () => {
+    const model = await standInAgentModel({ streamText: async (emit) => emit('Checked the snippet.') })
+    cleanups.push(model.close)
+
+    let commitSha = ''
+    const fixture = await createFixture(async (f) => {
+      await f.write(
+        'app/auth.ts',
+        [
+          'export function verifyToken(token: string) {',
+          '  return false',
+          '}',
+          '',
+        ].join('\n'),
+      )
+      f.commit('Initial auth', '2026-11-01T09:00:00Z')
+
+      await f.write(
+        'app/auth.ts',
+        [
+          'export function verifyToken(token: string) {',
+          '  return token.startsWith("ok_")',
+          '}',
+          '',
+        ].join('\n'),
+      )
+      commitSha = f.commit('Check token prefix', '2026-11-01T10:00:00Z')
+    })
+
+    app = await launchApp({ openPath: fixture.dir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await configureAi(page, model.url, 'stand-in', 'openai', 'stand-in-key')
+
+    await page.getByTestId('graph-row').filter({ hasText: 'Check token prefix' }).click()
+    await page.getByTestId('commit-details').waitFor()
+    await page.getByTestId('commit-details').locator('[data-file="app/auth.ts"]').click()
+    await page.getByTestId('close-commit').click()
+    const diff = page.getByTestId('diff-view')
+    await diff.waitFor()
+
+    await diff.locator('.og-diff__code[data-line-type="insert"]', { hasText: 'token.startsWith' }).click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Add to chat', exact: true }).click()
+
+    await page.getByTestId('chat-panel').waitFor()
+    const contextSection = page.getByTestId('chat-context')
+    await contextSection.waitFor()
+    expect(await contextSection.locator('.og-chat__context-label').textContent()).toContain('Attachments')
+    expect(await contextSection.locator('.og-chat__context-count').textContent()).toBe('1')
+    const pendingChip = contextSection.locator('[data-context-kind="diff"]')
+    await pendingChip.waitFor()
+    expect(await pendingChip.textContent()).toContain(`auth.ts:2 @${commitSha.slice(0, 7)}`)
+
+    await page.getByTestId('chat-input').fill('Review this diff snippet')
+    await page.getByTestId('chat-input').press('Enter')
+
+    await expect.poll(() => page.getByTestId('chat-context').count()).toBe(0)
+    const messageChip = page.getByTestId('chat-user').first().locator('[data-context-kind="diff"]')
+    await messageChip.waitFor()
+    expect(await messageChip.textContent()).toContain(`auth.ts:2 @${commitSha.slice(0, 7)}`)
+
+    await expect.poll(() => model.requests.length).toBe(1)
+    await page.getByTestId('chat-stop').waitFor({ state: 'detached' })
+    expect(JSON.stringify(model.requests[0])).toContain('<git-context kind=\\"diff\\"')
   })
 })

@@ -254,6 +254,8 @@ export interface RepoState {
   removeChatContext: (key: string) => void
   /** Clear all pinned git context items from the agent chat. */
   clearChatContext: () => void
+  /** Clear undelivered pinned git context items from the active chat session, preserving delivered items and sent marks. */
+  clearUnsentChatContext: () => void
   /** Replace all pinned git context items (e.g. restoring them after a failed send). */
   setChatContext: (items: readonly AgentGitContext[]) => void
   /** Mark git context item keys as delivered to the current agent chat session. */
@@ -671,6 +673,21 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
           chatContextBySession: {
             ...state.chatContextBySession,
             [activeKey]: { items: [], sentKeys: [] },
+          },
+        }
+      }),
+
+    clearUnsentChatContext: () =>
+      set((state) => {
+        const sent = new Set(state.sentChatContextKeys)
+        const nextItems = state.chatContext.filter((item) => sent.has(gitContextKey(item)))
+        if (nextItems.length === state.chatContext.length) return state
+        const activeKey = state.activeChatSessionId ?? '__draft__'
+        return {
+          chatContext: nextItems,
+          chatContextBySession: {
+            ...state.chatContextBySession,
+            [activeKey]: { items: nextItems, sentKeys: state.sentChatContextKeys },
           },
         }
       }),
