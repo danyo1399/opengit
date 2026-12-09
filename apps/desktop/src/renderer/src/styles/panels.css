@@ -1324,6 +1324,55 @@ body.og-resizing-row * {
 .og-file {
   height: 28px;
   padding-left: 6px;
+  gap: 5px;
+}
+
+.og-file-icon {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  display: block;
+  color: var(--file-icon-muted);
+}
+
+.og-file-icon--blue {
+  color: var(--file-icon-blue);
+}
+
+.og-file-icon--cyan {
+  color: var(--file-icon-cyan);
+}
+
+.og-file-icon--yellow {
+  color: var(--file-icon-yellow);
+}
+
+.og-file-icon--orange {
+  color: var(--file-icon-orange);
+}
+
+.og-file-icon--red {
+  color: var(--file-icon-red);
+}
+
+.og-file-icon--pink {
+  color: var(--file-icon-pink);
+}
+
+.og-file-icon--purple {
+  color: var(--file-icon-purple);
+}
+
+.og-file-icon--green {
+  color: var(--file-icon-green);
+}
+
+.og-file-icon--teal {
+  color: var(--file-icon-teal);
+}
+
+.og-file-icon--muted {
+  color: var(--file-icon-muted);
 }
 
 .og-status-icon {

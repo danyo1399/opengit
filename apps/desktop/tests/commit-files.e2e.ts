@@ -185,4 +185,78 @@ describe('commit details file views', () => {
     await hoverRow(list.locator('[data-file="src/legacy/old.ts"]'))
     await expect.poll(tooltipText).toBe('src/legacy/old.ts')
   })
+
+  test('renders VS Code-style file type icons alongside status icons for unstaged and staged files', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('src/app.ts', 'export const v = 1\n')
+      await f.write('README.md', '# Demo\n')
+      f.commit('Initial', '2026-11-01T10:00:00Z')
+
+      // Staged changes of diverse file types
+      await f.write('src/Button.tsx', 'export const Button = () => null\n')
+      await f.write('package.json', '{"name":"demo"}\n')
+      await f.write('README.md', '# Demo updated\n')
+      f.git(['add', 'src/Button.tsx', 'package.json', 'README.md'])
+
+      // Unstaged changes of diverse file types
+      await f.write('src/app.ts', 'export const v = 2\n')
+      await f.write('src/styles/app.css', '.app { color: red; }\n')
+      await f.write('notes.unknown', 'hello\n')
+    })
+
+    const { page } = await open(fixture)
+    await openChanges(page)
+
+    const commitPanel = page.getByTestId('commit-panel')
+    const unstaged = commitPanel.getByTestId('unstaged-files')
+    const staged = commitPanel.getByTestId('staged-files')
+    await unstaged.locator('[data-file="src/app.ts"]').waitFor()
+    await staged.locator('[data-file="src/Button.tsx"]').waitFor()
+
+    const expectedUnstaged: Array<[string, string]> = [
+      ['src/app.ts', 'typescript'],
+      ['src/styles/app.css', 'css'],
+      ['notes.unknown', 'default'],
+    ]
+    const expectedStaged: Array<[string, string]> = [
+      ['src/Button.tsx', 'react-ts'],
+      ['package.json', 'npm'],
+      ['README.md', 'readme'],
+    ]
+
+    const verifyIcons = async () => {
+      for (const [file, iconKind] of expectedUnstaged) {
+        const row = unstaged.locator(`[data-file="${file}"]`)
+        await row.waitFor()
+        expect(await row.locator('.og-status-icon').count()).toBe(1)
+        const fileIcon = row.locator('.og-file-icon')
+        expect(await fileIcon.count()).toBe(1)
+        expect(await fileIcon.getAttribute('data-file-icon')).toBe(iconKind)
+        const box = await fileIcon.boundingBox()
+        expect(box).not.toBeNull()
+        expect(box!.width).toBeGreaterThan(0)
+        expect(box!.height).toBeGreaterThan(0)
+      }
+
+      for (const [file, iconKind] of expectedStaged) {
+        const row = staged.locator(`[data-file="${file}"]`)
+        await row.waitFor()
+        expect(await row.locator('.og-status-icon').count()).toBe(1)
+        const fileIcon = row.locator('.og-file-icon')
+        expect(await fileIcon.count()).toBe(1)
+        expect(await fileIcon.getAttribute('data-file-icon')).toBe(iconKind)
+        const box = await fileIcon.boundingBox()
+        expect(box).not.toBeNull()
+        expect(box!.width).toBeGreaterThan(0)
+        expect(box!.height).toBeGreaterThan(0)
+      }
+    }
+
+    // Path view
+    await verifyIcons()
+
+    // Tree view
+    await commitPanel.getByRole('radio', { name: 'Tree' }).click()
+    await verifyIcons()
+  })
 })

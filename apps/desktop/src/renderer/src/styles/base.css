@@ -89,6 +89,16 @@
   --term-bright-cyan: #7fd4e0;
   --pr-merged: #b48eff;
   --pr-merged-soft: rgba(180, 142, 255, 0.18);
+  --file-icon-blue: #519aba;
+  --file-icon-cyan: #61dafb;
+  --file-icon-yellow: #e5c07b;
+  --file-icon-orange: #e37933;
+  --file-icon-red: #e05d56;
+  --file-icon-pink: #f55385;
+  --file-icon-purple: #a878d6;
+  --file-icon-green: #8dc149;
+  --file-icon-teal: #43b8b0;
+  --file-icon-muted: #8b929e;
 }
 
 [data-theme='light'] {
@@ -139,6 +149,16 @@
   --term-bright-cyan: #0891b2;
   --pr-merged: #6d3fd1;
   --pr-merged-soft: rgba(109, 63, 209, 0.12);
+  --file-icon-blue: #256fa8;
+  --file-icon-cyan: #0b85a8;
+  --file-icon-yellow: #b38600;
+  --file-icon-orange: #c95d18;
+  --file-icon-red: #c93b34;
+  --file-icon-pink: #cc2e63;
+  --file-icon-purple: #7d4cb8;
+  --file-icon-green: #468822;
+  --file-icon-teal: #1d857e;
+  --file-icon-muted: #636b78;
 }
 
 /* Monospace size preference for diffs, file views and the graph's hashes. */

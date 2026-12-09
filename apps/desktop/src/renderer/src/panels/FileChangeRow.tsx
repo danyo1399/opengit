@@ -4,6 +4,7 @@ import type { FileChange } from '@opengit/core'
 import { baseName, dirName } from '@renderer/util/format'
 import { cx } from '@renderer/util/cx'
 import { filePathTip } from '@renderer/util/fileTree'
+import { FileTypeIcon } from '@renderer/ui/FileTypeIcon'
 
 interface StatusSpec {
   icon: LucideIcon
@@ -83,6 +84,7 @@ export function FileChangeRow({
       onContextMenu={onContextMenu}
     >
       <StatusIcon code={code} />
+      <FileTypeIcon path={file.path} />
       <span className="og-file__text">
         <span className="og-file__name">
           {baseName(file.path)}
