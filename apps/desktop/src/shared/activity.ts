@@ -123,7 +123,7 @@ export function describeCall(method: string, args: readonly unknown[], extended:
   // What is asked of GitHub, of GitLab, of Azure DevOps, of Bitbucket, of Jira, of Trello and of an AI is asked over the network, and is worth a line; reading
   // whether any is available is not, as the interface does so whenever a branch changes.
   if (
-    (domain === 'github' && name !== 'connection') ||
+    (domain === 'github' && name !== 'connection' && name !== 'listIssueFilters') ||
     (domain === 'gitlab' && name !== 'connection') ||
     (domain === 'azure' && name !== 'connection') ||
     (domain === 'bitbucket' && name !== 'connection') ||

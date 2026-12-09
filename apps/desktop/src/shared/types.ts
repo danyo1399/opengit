@@ -7,6 +7,9 @@ import type { AgentStatus } from './agentStatus'
 import type { ActivityEntry } from './activity'
 import type { RepoLink } from './links'
 import type { AgentAccessMode, AgentChatEvent, AgentModelInfo, AgentSessionSummary } from './agentChat'
+import type { GitHubIssueFilter, GitHubIssueFilterInput } from './githubIssueFilters'
+
+export type { GitHubIssueFilter, GitHubIssueFilterInput }
 
 // ---------------------------------------------------------------------------
 // Settings
@@ -918,6 +921,8 @@ export interface AppEvents {
   'notification:clicked': { id: string }
   /** Which GitHub hosts count was asked of `gh`, and answered. */
   'github:hosts': { hosts: GitHubHost[] }
+  /** Saved GitHub issue filters for `repoKey` changed. */
+  'github:issueFilters': { repoKey: string; filters: GitHubIssueFilter[] }
   /** The Jira PAT account changed (signed in, signed out, or token refused). */
   'jira:account': { account: JiraAccount | null }
   /** Auto-updater status, progress, or availability changed. */

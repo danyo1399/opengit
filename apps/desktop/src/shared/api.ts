@@ -82,6 +82,8 @@ import type {
   GitHubAccounts,
   GitHubConnection,
   GitHubDeviceSignIn,
+  GitHubIssueFilter,
+  GitHubIssueFilterInput,
   GitHubRepository,
   GitHubOwner,
   MergeMethod,
@@ -457,6 +459,14 @@ export interface GitHubApi {
   updateIssue(repoPath: string, number: number, input: UpdateIssueInput): Promise<IssueDetails>
   /** Available labels and assignees for editing an issue. */
   issueEditOptions(repoPath: string, number: number): Promise<IssueEditOptions>
+  /** Saved issue filters scoped to the GitHub repository (shared across worktrees and profiles). */
+  listIssueFilters(repoPath: string): Promise<GitHubIssueFilter[]>
+  /** Create or update a saved GitHub issue filter for the repository. */
+  saveIssueFilter(repoPath: string, input: GitHubIssueFilterInput): Promise<GitHubIssueFilter[]>
+  /** Remove a saved GitHub issue filter from the repository. */
+  deleteIssueFilter(repoPath: string, filterId: string): Promise<GitHubIssueFilter[]>
+  /** Reorder saved GitHub issue filters for the repository. */
+  reorderIssueFilters(repoPath: string, filterIds: string[]): Promise<GitHubIssueFilter[]>
   createPullRequest(repoPath: string, input: CreatePullRequestInput): Promise<PullRequest>
   /** Fork the repository on GitHub under the signed-in user's account; the fork becomes `origin`, the remote before it `upstream`. */
   forkRepository(repoPath: string): Promise<{ slug: string; url: string }>

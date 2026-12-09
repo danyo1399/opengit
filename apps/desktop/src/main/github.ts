@@ -11,13 +11,15 @@ import { promises as fs } from 'node:fs'
 import { join } from 'node:path'
 import * as core from '@opengit/core/git'
 import type { GitHubApi } from '../shared/api'
-import type { CreatePullRequestInput, GitHubAccount, GitHubAccounts, GitHubConnection, GitHubHost, GitHubOwner, GitHubRepository, Issue, IssueComment, IssueDetails, PullRequest, PullRequestCollaborator, PullRequestDetails, WorkflowJob, WorkflowRun, WorkflowRunDetails, WorkflowStep } from '../shared/types'
+import type { CreatePullRequestInput, GitHubAccount, GitHubAccounts, GitHubConnection, GitHubHost, GitHubIssueFilter, GitHubOwner, GitHubRepository, Issue, IssueComment, IssueDetails, PullRequest, PullRequestCollaborator, PullRequestDetails, WorkflowJob, WorkflowRun, WorkflowRunDetails, WorkflowStep } from '../shared/types'
 import { pooled } from './concurrency'
 import { findExecutable } from './tooling'
 import { githubPage, githubSlug, hostOf, isEnterpriseHost, setGitHubHosts, type IssueState } from '../shared/github'
+import { normalizeGitHubFilterRepoKey } from '../shared/githubIssueFilters'
 import * as client from './githubClient'
 import { setGitCredentialSource, withdrawGitCredential } from './gitCredentials'
 import type { GitHubAccountStore, StoredGitHubAccount } from './githubAccounts'
+import type { GitHubIssueFilterStore } from './githubIssueFilters'
 
 /**
  * How many pull requests are listed per repository. GitHub's API answers 502
@@ -1031,6 +1033,10 @@ export interface GitHubContext {
   onHosts?: (hosts: GitHubHost[]) => void
   /** The accounts signed in to in Preferences. Without it, `gh` alone is used. */
   accounts?: GitHubAccountStore
+  /** Saved issue filters store, scoped per repository and shared across profiles. */
+  issueFilters?: GitHubIssueFilterStore
+  /** Told when saved issue filters change for a repository key. */
+  onIssueFiltersChanged?: (repoKey: string, filters: GitHubIssueFilter[]) => void
 }
 
 /** A sign-in through the browser under way, which `finishDeviceSignIn` waits for. */
@@ -1187,6 +1193,43 @@ export function createGitHubApi(context: GitHubContext = {}): GitHubApi {
       const slug = await repoSlug(repoPath)
       if (!slug) throw new Error('This repository is not hosted on GitHub.')
       return client.listIssueEditOptions(await requesterFor(hostOf(slug)), slug)
+    },
+
+    async listIssueFilters(repoPath) {
+      if (!context.issueFilters) return []
+      const slug = await repoSlug(repoPath)
+      if (!slug) return []
+      return context.issueFilters.list(normalizeGitHubFilterRepoKey(slug))
+    },
+
+    async saveIssueFilter(repoPath, input) {
+      if (!context.issueFilters) throw new Error('Issue filters cannot be saved here.')
+      const slug = await repoSlug(repoPath)
+      if (!slug) throw new Error('This repository is not hosted on GitHub.')
+      const repoKey = normalizeGitHubFilterRepoKey(slug)
+      const { filters } = await context.issueFilters.save(repoKey, input)
+      context.onIssueFiltersChanged?.(repoKey, filters)
+      return filters
+    },
+
+    async deleteIssueFilter(repoPath, filterId) {
+      if (!context.issueFilters) throw new Error('Issue filters cannot be saved here.')
+      const slug = await repoSlug(repoPath)
+      if (!slug) throw new Error('This repository is not hosted on GitHub.')
+      const repoKey = normalizeGitHubFilterRepoKey(slug)
+      const filters = await context.issueFilters.remove(repoKey, filterId)
+      context.onIssueFiltersChanged?.(repoKey, filters)
+      return filters
+    },
+
+    async reorderIssueFilters(repoPath, filterIds) {
+      if (!context.issueFilters) throw new Error('Issue filters cannot be saved here.')
+      const slug = await repoSlug(repoPath)
+      if (!slug) throw new Error('This repository is not hosted on GitHub.')
+      const repoKey = normalizeGitHubFilterRepoKey(slug)
+      const filters = await context.issueFilters.reorder(repoKey, filterIds)
+      context.onIssueFiltersChanged?.(repoKey, filters)
+      return filters
     },
 
     async listWorkflowRuns(repoPath, branch) {

@@ -1,4 +1,4 @@
-import { BrowserWindow } from 'electron'
+import { app as electronApp, BrowserWindow } from 'electron'
 import path from 'node:path'
 import * as core from '@opengit/core/git'
 import type { OpenGitApi, RepoApi } from '../shared/api'
@@ -8,6 +8,7 @@ import { createAppApi } from './appApi'
 import { createGitApi, retryingSignIn, type SignInRecovery } from './git'
 import { applyStoredCredentials, checkStoredTokens, createGitHubApi, refusedSignInHint, repositoryAccessHint, stopTokenRefreshTimer } from './github'
 import { createGitHubAccountStore } from './githubAccounts'
+import { createGitHubIssueFilterStore } from './githubIssueFilters'
 import { createGitLabApi } from './gitlab'
 import {
   applyStoredAzureCredentials,
@@ -29,7 +30,7 @@ import { createPiBackend } from './piBackend'
 import { broadcast, registerApi } from './rpc'
 import { recordActivityError, setExtendedActivityLog } from './activity'
 import { applyWindowTheme, applyZoom, loadSettings, saveSettings } from './settings'
-import { activeProfileDataDir, applyActiveIdentity } from './profiles'
+import { activeProfileDataDir, applyActiveIdentity, baseDataDir } from './profiles'
 import { detectGit, type GitInfo } from './tooling'
 import { installMenu } from './menu'
 import { createDefaultUpdater, type UpdaterHandle } from './updater'
@@ -76,6 +77,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
   // The tokens of the GitHub and Azure DevOps accounts signed in to in Preferences reach git before anything fetches.
   const githubAccounts = createGitHubAccountStore()
   await applyStoredCredentials(await githubAccounts.list())
+  const githubIssueFilters = createGitHubIssueFilterStore(() => baseDataDir() || electronApp.getPath('userData'))
   const azureAccounts = createAzureAccountStore()
   await applyStoredAzureCredentials(await azureAccounts.list())
   const jiraAccounts = createJiraAccountStore()
@@ -168,7 +170,12 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
       onProgress: (repoPath, progress) => broadcast('git:progress', { repoPath, progress }),
       getIgnoredArtifactPatterns: async () => (await loadSettings()).agents.ignoredArtifactPatterns,
     }),
-    github: createGitHubApi({ onHosts: (hosts) => broadcast('github:hosts', { hosts }), accounts: githubAccounts }),
+    github: createGitHubApi({
+      onHosts: (hosts) => broadcast('github:hosts', { hosts }),
+      accounts: githubAccounts,
+      issueFilters: githubIssueFilters,
+      onIssueFiltersChanged: (repoKey, filters) => broadcast('github:issueFilters', { repoKey, filters }),
+    }),
     gitlab: createGitLabApi(),
     azure: createAzureApi({ accounts: azureAccounts }),
     bitbucket: createBitbucketApi({ gitPath: () => git.path }),

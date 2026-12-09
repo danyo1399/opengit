@@ -2,6 +2,7 @@
  * What is known about GitHub without asking it, shared by the main process
  * and the interface.
  */
+import { splitUnquotedCommas, tokenizeGitHubFilterQuery } from './githubIssueFilters'
 import { slug } from './slug'
 
 /**
@@ -90,27 +91,105 @@ export function pullRequestQuery(filter: string): { state: PullRequestState; sea
 /** The states a list of issues can be asked for, as `gh issue list --state` takes them. */
 export type IssueState = 'open' | 'closed' | 'all'
 
+const BARE_SORT_RE = /^sort:(created|updated|comments|interactions|reactions(?:-(?:\+1|-1|smile|tada|thinking_face|heart|rocket|eyes))?)$/i
+
+function formatLabelValue(raw: string): string {
+  const unquoted = raw.length >= 2 && raw.startsWith('"') && raw.endsWith('"') ? raw.slice(1, -1) : raw
+  const trimmed = unquoted.trim()
+  if (!trimmed) return ''
+  return /\s/.test(trimmed) ? `"${trimmed}"` : trimmed
+}
+
 /**
  * What a filter typed into the issues panel comes to: the state of the issues
- * to list, and the search to hand GitHub for the rest. The search is GitHub's
- * own syntax (`label:`, `assignee:`, `author:`, `milestone:`, free words, `-`
- * to leave out), which `gh` passes on as it is. Of that syntax only `is:open`,
- * `is:closed` and `is:all` are taken out here, as they say which issues to
- * list at all; the last of them wins.
+ * to list, and the search to hand GitHub for the rest. Supports GitHub's own
+ * search syntax (`label:`, `assignee:`, `author:`, `milestone:`, free words,
+ * `-` to leave out) as well as saved-filter syntax aliases (`state:`, `creator:`,
+ * `mentioned:`, `assignee:none`, `labels:a,b`, `since:`, `sort:` + `direction:`).
  */
 export function issueQuery(filter: string): { state: IssueState; search: string } {
   let state: IssueState = 'open'
-  const search = filter
-    .trim()
-    .split(/\s+/)
-    .filter((word) => {
-      const kind = /^is:(open|closed|all)$/i.exec(word)
-      if (!kind) return true
-      state = kind[1].toLowerCase() as IssueState
-      return false
-    })
-    .join(' ')
-  return { state, search }
+  let sortField: string | null = null
+  let direction: 'asc' | 'desc' | null = null
+
+  const tokenized = tokenizeGitHubFilterQuery(filter)
+  const words = tokenized.error ? filter.trim().split(/\s+/).filter(Boolean) : tokenized.tokens
+  const searchTokens: string[] = []
+
+  for (const word of words) {
+    const stateMatch = /^(?:is|state):(open|closed|all)$/i.exec(word)
+    if (stateMatch) {
+      state = stateMatch[1].toLowerCase() as IssueState
+      continue
+    }
+
+    const creatorMatch = /^(-?)creator:(.+)$/i.exec(word)
+    if (creatorMatch) {
+      searchTokens.push(`${creatorMatch[1]}author:${creatorMatch[2]}`)
+      continue
+    }
+
+    const mentionedMatch = /^(-?)mentioned:(.+)$/i.exec(word)
+    if (mentionedMatch) {
+      searchTokens.push(`${mentionedMatch[1]}mentions:${mentionedMatch[2]}`)
+      continue
+    }
+
+    if (/^assignee:none$/i.test(word)) {
+      searchTokens.push('no:assignee')
+      continue
+    }
+
+    if (/^milestone:none$/i.test(word)) {
+      searchTokens.push('no:milestone')
+      continue
+    }
+
+    const labelsMatch = /^(-?)labels:(.+)$/i.exec(word)
+    if (labelsMatch) {
+      const neg = labelsMatch[1]
+      for (const segment of splitUnquotedCommas(labelsMatch[2])) {
+        const formatted = formatLabelValue(segment)
+        if (formatted) searchTokens.push(`${neg}label:${formatted}`)
+      }
+      continue
+    }
+
+    const sinceMatch = /^since:(.+)$/i.exec(word)
+    if (sinceMatch) {
+      searchTokens.push(`updated:>=${sinceMatch[1]}`)
+      continue
+    }
+
+    const sortMatch = BARE_SORT_RE.exec(word)
+    if (sortMatch) {
+      sortField = sortMatch[1].toLowerCase()
+      continue
+    }
+
+    const dirMatch = /^direction:(asc|desc)$/i.exec(word)
+    if (dirMatch) {
+      direction = dirMatch[1].toLowerCase() as 'asc' | 'desc'
+      continue
+    }
+
+    searchTokens.push(word)
+  }
+
+  if (sortField !== null || direction !== null) {
+    searchTokens.push(`sort:${sortField ?? 'created'}-${direction ?? 'desc'}`)
+  }
+
+  return { state, search: searchTokens.join(' ') }
+}
+
+/** GitHub web URL for the issues list with the given filter query pre-applied. */
+export function githubFilteredIssuesPage(slug: string, filter: string): string {
+  const { state, search } = issueQuery(filter)
+  const base = githubPage(slug, 'issues')
+  if (state === 'open' && !search) return base
+  const query = ['is:issue', state === 'all' ? '' : `is:${state}`, search].filter(Boolean).join(' ')
+  return `${base}?q=${encodeURIComponent(query)}`
 }
 
 /**

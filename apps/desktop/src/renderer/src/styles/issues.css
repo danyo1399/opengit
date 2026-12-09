@@ -588,3 +588,254 @@
     border-top: 1px solid var(--border-soft);
   }
 }
+
+
+/* Saved GitHub issue filters in the sidebar and modal dialogs. */
+
+.og-issues__search-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 8px 10px 6px;
+}
+
+.og-issues__search-row > .og-side__search {
+  --search-pad-top: 0px;
+  --search-pad-x: 0px;
+  --search-pad-bottom: 0px;
+  flex: 1;
+  min-width: 0;
+}
+
+.og-issues__filter-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+
+.og-issue-filter-group {
+  display: flex;
+  flex-direction: column;
+}
+
+.og-issue-filter__header {
+  padding-left: 6px;
+  font-weight: 500;
+  color: var(--text-strong);
+  cursor: pointer;
+}
+
+.og-issue-filter__header .og-side__count {
+  flex: none;
+  margin-left: 4px;
+}
+
+.og-issue-filter__items {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding-left: 10px;
+}
+
+.og-issue-filter-overlay {
+  z-index: 95;
+}
+
+.og-issue-filter-dialog {
+  width: 680px;
+  max-width: calc(100vw - 48px);
+}
+
+.og-issue-filter-dialog__header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 18px 20px 14px;
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.og-issue-filter-dialog__title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.og-issue-filter-dialog__icon {
+  width: 18px;
+  height: 18px;
+  flex: none;
+  color: var(--text-muted);
+}
+
+.og-issue-filter-dialog__body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-height: 0;
+  padding: 16px 20px 20px;
+  overflow: auto;
+}
+
+.og-issue-filter__query-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.og-issue-filter__query-wrap .og-input {
+  padding-left: 30px;
+}
+
+.og-issue-filter__query-icon {
+  position: absolute;
+  left: 9px;
+  width: 15px;
+  height: 15px;
+  pointer-events: none;
+}
+
+.og-issue-filter__query-icon--valid {
+  color: var(--success);
+}
+
+.og-issue-filter__query-icon--invalid {
+  color: var(--danger);
+}
+
+.og-issue-filter-dialog__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.og-issue-filter-dialog__submit {
+  min-width: 140px;
+}
+
+.og-issue-filter__syntax {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-soft);
+}
+
+.og-issue-filter__syntax-title {
+  font-size: var(--font-size-ui);
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.og-issue-filter__syntax-heading {
+  margin-top: 2px;
+  font-size: var(--font-size-sm);
+  font-weight: 500;
+  color: var(--text);
+}
+
+.og-issue-filter__syntax-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.og-filter-syntax__row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--font-size-sm);
+  color: var(--text-muted);
+  line-height: 1.5;
+}
+
+.og-filter-syntax__label {
+  color: var(--text);
+  font-weight: 500;
+}
+
+.og-filter-syntax__item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.og-filter-syntax__or {
+  font-style: italic;
+  color: var(--text-faint);
+}
+
+.og-filter-syntax__chip {
+  padding: 1px 6px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius);
+  background: var(--bg-raised);
+  color: var(--accent-hover);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-mono);
+  cursor: pointer;
+  transition:
+    background 0.12s var(--ease),
+    border-color 0.12s var(--ease);
+}
+
+.og-filter-syntax__chip:hover {
+  background: var(--bg-hover);
+  border-color: var(--accent);
+}
+
+.og-manage-filters__empty {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px 0;
+}
+
+.og-manage-filters__list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.og-manage-filters__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius);
+  background: var(--bg-input);
+}
+
+.og-manage-filters__meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.og-manage-filters__name {
+  font-size: var(--font-size-ui);
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.og-manage-filters__query {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+}
+
+.og-manage-filters__actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
