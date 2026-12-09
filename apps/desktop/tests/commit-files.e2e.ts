@@ -139,7 +139,7 @@ describe('commit details file views', () => {
     const tooltip = page.locator('.og-tooltip')
     const tooltipText = async () => ((await tooltip.count()) > 0 ? tooltip.innerText() : '')
     const hoverRow = async (rowLocator: ReturnType<typeof page.locator>) => {
-      await rowLocator.locator('.og-file__text').hover()
+      await rowLocator.locator('.og-file__name').hover()
     }
 
     await openChanges(page)
@@ -258,5 +258,89 @@ describe('commit details file views', () => {
     // Tree view
     await commitPanel.getByRole('radio', { name: 'Tree' }).click()
     await verifyIcons()
+  })
+
+  test('only reserves action button width on the hovered unstaged or staged file row', async () => {
+    const unstagedOnePath = 'apps/desktop/src/renderer/src/components/panels/AlphaView.tsx'
+    const unstagedTwoPath = 'apps/desktop/src/renderer/src/components/panels/BetaView.tsx'
+    const stagedOnePath = 'apps/desktop/src/renderer/src/state/actions/stagedOne.ts'
+    const stagedTwoPath = 'apps/desktop/src/renderer/src/state/actions/stagedTwo.ts'
+
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# Demo\n')
+      f.commit('Base', '2026-11-01T10:00:00Z')
+
+      await f.write(stagedOnePath, 'export const stagedOne = 1\n')
+      await f.write(stagedTwoPath, 'export const stagedTwo = 2\n')
+      f.git(['add', stagedOnePath, stagedTwoPath])
+
+      await f.write(unstagedOnePath, 'export const alpha = 1\n')
+      await f.write(unstagedTwoPath, 'export const beta = 2\n')
+    })
+
+    const { page } = await open(fixture)
+    await openChanges(page)
+
+    const commitPanel = page.getByTestId('commit-panel')
+    const unstaged = commitPanel.getByTestId('unstaged-files')
+    const staged = commitPanel.getByTestId('staged-files')
+    const unstagedOne = unstaged.locator(`[data-file="${unstagedOnePath}"]`)
+    const unstagedTwo = unstaged.locator(`[data-file="${unstagedTwoPath}"]`)
+    const stagedOne = staged.locator(`[data-file="${stagedOnePath}"]`)
+    const stagedTwo = staged.locator(`[data-file="${stagedTwoPath}"]`)
+
+    await unstagedOne.waitFor()
+    await stagedOne.waitFor()
+
+    const actionsDisplay = (row: ReturnType<typeof page.locator>) =>
+      row.locator('.og-row-actions').evaluate((el) => getComputedStyle(el).display)
+    const textWidth = async (row: ReturnType<typeof page.locator>) => {
+      const box = await row.locator('.og-file__text').boundingBox()
+      expect(box).not.toBeNull()
+      return box!.width
+    }
+
+    await page.mouse.move(0, 0)
+
+    for (const row of [unstagedOne, unstagedTwo, stagedOne, stagedTwo]) {
+      await expect.poll(() => actionsDisplay(row)).toBe('none')
+    }
+
+    const baseUnstagedOneWidth = await textWidth(unstagedOne)
+    const baseUnstagedTwoWidth = await textWidth(unstagedTwo)
+    const baseStagedOneWidth = await textWidth(stagedOne)
+    const baseStagedTwoWidth = await textWidth(stagedTwo)
+    expect(Math.abs(baseUnstagedOneWidth - baseUnstagedTwoWidth)).toBeLessThan(1)
+    expect(Math.abs(baseStagedOneWidth - baseStagedTwoWidth)).toBeLessThan(1)
+
+    // Hovering the first unstaged file reveals only its actions and narrows only its path area.
+    await unstagedOne.hover()
+    await expect.poll(() => unstagedOne.getByRole('button', { name: 'Stage file' }).isVisible()).toBe(true)
+    await expect.poll(() => actionsDisplay(unstagedOne)).toBe('flex')
+    await expect.poll(() => actionsDisplay(unstagedTwo)).toBe('none')
+
+    const hoveredUnstagedOneWidth = await textWidth(unstagedOne)
+    const unhoveredUnstagedTwoWidth = await textWidth(unstagedTwo)
+    expect(baseUnstagedOneWidth - hoveredUnstagedOneWidth).toBeGreaterThan(60)
+    expect(unhoveredUnstagedTwoWidth - hoveredUnstagedOneWidth).toBeGreaterThan(60)
+    expect(Math.abs(unhoveredUnstagedTwoWidth - baseUnstagedTwoWidth)).toBeLessThan(1)
+
+    // Hovering the first staged file reveals only its actions and narrows only its path area.
+    await stagedOne.hover()
+    await expect.poll(() => stagedOne.getByRole('button', { name: 'Unstage file' }).isVisible()).toBe(true)
+    await expect.poll(() => actionsDisplay(stagedOne)).toBe('flex')
+    await expect.poll(() => actionsDisplay(stagedTwo)).toBe('none')
+
+    const hoveredStagedOneWidth = await textWidth(stagedOne)
+    const unhoveredStagedTwoWidth = await textWidth(stagedTwo)
+    expect(baseStagedOneWidth - hoveredStagedOneWidth).toBeGreaterThan(60)
+    expect(unhoveredStagedTwoWidth - hoveredStagedOneWidth).toBeGreaterThan(60)
+    expect(Math.abs(unhoveredStagedTwoWidth - baseStagedTwoWidth)).toBeLessThan(1)
+
+    // Moving the pointer away restores full width on the previously hovered row.
+    await page.mouse.move(0, 0)
+    await expect.poll(() => actionsDisplay(stagedOne)).toBe('none')
+    const restoredStagedOneWidth = await textWidth(stagedOne)
+    expect(Math.abs(restoredStagedOneWidth - baseStagedOneWidth)).toBeLessThan(1)
   })
 })

@@ -1454,6 +1454,17 @@ body.og-resizing-row * {
   flex: none;
 }
 
+/* Collapse hidden row actions out of flex layout so file paths only truncate on the revealed row. */
+.og-row-actions.og-row-action {
+  display: none;
+}
+
+.og-row:hover .og-row-actions.og-row-action,
+.og-row:focus-within .og-row-actions.og-row-action,
+.og-row--active .og-row-actions.og-row-action {
+  display: inline-flex;
+}
+
 /* A coding agent is running in this checkout. */
 .og-agent-badge {
   display: inline-flex;
