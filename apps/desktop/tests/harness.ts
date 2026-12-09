@@ -6,7 +6,7 @@ import { createServer } from 'node:http'
 import path from 'node:path'
 import { promisify } from 'node:util'
 import { _electron, type ElectronApplication, type Page } from 'playwright-core'
-import type { Gallery } from '../src/shared/types'
+import type { AiChatReasoningEffortSetting, AiReasoningEffort, Gallery } from '../src/shared/types'
 
 const require = createRequire(import.meta.url)
 const projectDir = path.resolve(import.meta.dirname, '..')
@@ -450,12 +450,31 @@ export async function configureAi(
   model = 'stand-in',
   form: AiForm = 'openai',
   apiKey = '',
-  options: { providerId?: string; images?: boolean } = {},
+  options: {
+    providerId?: string
+    images?: boolean
+    reasoning?: boolean
+    reasoningEffort?: AiReasoningEffort
+    chatReasoningEffort?: AiChatReasoningEffortSetting
+  } = {},
 ): Promise<void> {
   const providerId = options.providerId ?? 'standin'
   const images = options.images ?? true
+  const reasoning = options.reasoning
+  const reasoningEffort = options.reasoningEffort
+  const chatReasoningEffort = options.chatReasoningEffort
   const saved = await page.evaluate(
-    (cfg: { providerId: string; url: string; model: string; form: AiForm; apiKey: string; images: boolean }) =>
+    (cfg: {
+      providerId: string
+      url: string
+      model: string
+      form: AiForm
+      apiKey: string
+      images: boolean
+      reasoning?: boolean
+      reasoningEffort?: AiReasoningEffort
+      chatReasoningEffort?: AiChatReasoningEffortSetting
+    }) =>
       window.opengit.invoke('app.updateSettings', [
         {
           ai: {
@@ -468,15 +487,17 @@ export async function configureAi(
                 api: cfg.form === 'anthropic' ? 'anthropic-messages' : 'openai-completions',
                 baseUrl: cfg.url,
                 apiKey: cfg.apiKey,
-                models: [{ id: cfg.model, name: cfg.model, images: cfg.images }],
+                models: [{ id: cfg.model, name: cfg.model, images: cfg.images, ...(cfg.reasoning !== undefined ? { reasoning: cfg.reasoning } : {}) }],
               },
             ],
             defaultModel: { provider: cfg.providerId, id: cfg.model },
             chatModel: null,
+            ...(cfg.reasoningEffort !== undefined ? { reasoningEffort: cfg.reasoningEffort } : {}),
+            ...(cfg.chatReasoningEffort !== undefined ? { chatReasoningEffort: cfg.chatReasoningEffort } : {}),
           },
         },
       ]) as Promise<unknown>,
-    { providerId, url, model, form, apiKey, images },
+    { providerId, url, model, form, apiKey, images, reasoning, reasoningEffort, chatReasoningEffort },
   )
   if (!saved || typeof saved !== 'object' || (saved as { ok?: boolean }).ok !== true) throw new Error(`The AI settings were not saved: ${JSON.stringify(saved)}`)
 }

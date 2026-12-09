@@ -1275,3 +1275,157 @@ describe('AI prompt overrides', () => {
     expect(systemPrompts[9]).toContain('CHAT_MARKER_RULE')
   })
 })
+
+describe('reasoning effort configuration for AI tasks', () => {
+  it('sends reasoning_effort matching ai.reasoningEffort for reasoning models, omits for off and non-reasoning models, and lets agentSessionMeta force off', async () => {
+    const recorded: Array<{ model: unknown; reasoningEffort: unknown }> = []
+    const url = await startEndpoint((body) => {
+      recorded.push({ model: body.model, reasoningEffort: body.reasoning_effort })
+      const messages = Array.isArray(body.messages) ? (body.messages as Array<{ role?: string; content?: unknown }>) : []
+      const userText = String(messages.find((m) => m.role === 'user')?.content ?? '')
+      const text = userText.includes('sessionName') ? '{"sessionName":"Quick Title"}' : 'OK'
+      return {
+        body: sseChunks([
+          { choices: [{ index: 0, delta: { role: 'assistant', content: text }, finish_reason: null }] },
+          { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] },
+        ]),
+      }
+    })
+    const ai: AiSettings = {
+      providers: [
+        {
+          id: 'local',
+          name: 'Local',
+          kind: 'custom',
+          enabled: true,
+          api: 'openai-completions',
+          baseUrl: url,
+          apiKey: '',
+          models: [
+            { id: 'thinker', name: 'Thinker', reasoning: true },
+            { id: 'standard', name: 'Standard', reasoning: false },
+          ],
+        },
+      ],
+      defaultModel: { provider: 'local', id: 'thinker' },
+      chatModel: null,
+      reasoningEffort: 'high',
+    }
+    const backend = await makeBackend(ai)
+    const api = createAiApi({
+      backend,
+      loadSettings: async () => ({ ...DEFAULT_SETTINGS, ai }),
+      saveSettings: async () => {},
+    })
+
+    // Default configured effort ('high') is sent for reasoning models.
+    await backend.complete({ system: 'sys', prompt: 'hi' })
+    // agentSessionMeta forces reasoningEffort: 'off' even when default is 'high'.
+    await api.agentSessionMeta({ prompt: 'Refactor auth', needBranch: false })
+    // Explicit override works too.
+    await backend.complete({ system: 'sys', prompt: 'hi', reasoningEffort: 'low' })
+    // Non-reasoning model omits reasoning_effort even when configured effort is 'high'.
+    await backend.complete({ system: 'sys', prompt: 'hi', model: { provider: 'local', id: 'standard' } })
+
+    // syncSettings updates subsequent complete() calls live.
+    ai.reasoningEffort = 'minimal'
+    await backend.syncSettings({ ...ai, reasoningEffort: 'minimal' })
+    await backend.complete({ system: 'sys', prompt: 'hi' })
+
+    // 'off' omits reasoning_effort.
+    await backend.syncSettings({ ...ai, reasoningEffort: 'off' })
+    await backend.complete({ system: 'sys', prompt: 'hi' })
+
+    expect(recorded).toEqual([
+      { model: 'thinker', reasoningEffort: 'high' },
+      { model: 'thinker', reasoningEffort: undefined },
+      { model: 'thinker', reasoningEffort: 'low' },
+      { model: 'standard', reasoningEffort: undefined },
+      { model: 'thinker', reasoningEffort: 'minimal' },
+      { model: 'thinker', reasoningEffort: undefined },
+    ])
+  })
+
+  it('applies configured reasoning effort in runReadOnlyTask and updates on syncSettings', async () => {
+    const repoDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-ai-task-effort-'))
+    cleanups.push(() => fs.rm(repoDir, { recursive: true, force: true }))
+
+    const recorded: Array<{ model: unknown; reasoningEffort: unknown }> = []
+    const url = await startEndpoint((body) => {
+      recorded.push({ model: body.model, reasoningEffort: body.reasoning_effort })
+      return {
+        body: sseChunks([
+          { choices: [{ index: 0, delta: { role: 'assistant', content: 'Explained.' }, finish_reason: null }] },
+          { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] },
+        ]),
+      }
+    })
+    const ai: AiSettings = {
+      providers: [
+        {
+          id: 'local',
+          name: 'Local',
+          kind: 'custom',
+          enabled: true,
+          api: 'openai-completions',
+          baseUrl: url,
+          apiKey: '',
+          models: [
+            { id: 'thinker', name: 'Thinker', reasoning: true },
+            { id: 'standard', name: 'Standard', reasoning: false },
+          ],
+        },
+      ],
+      defaultModel: { provider: 'local', id: 'thinker' },
+      chatModel: null,
+      reasoningEffort: 'high',
+    }
+    const backend = await makeBackend(ai)
+
+    await backend.runReadOnlyTask({ cwd: repoDir, system: 'sys', prompt: 'explain' })
+    await backend.syncSettings({ ...ai, reasoningEffort: 'low' })
+    await backend.runReadOnlyTask({ cwd: repoDir, system: 'sys', prompt: 'explain' })
+    await backend.runReadOnlyTask({ cwd: repoDir, system: 'sys', prompt: 'explain', model: { provider: 'local', id: 'standard' } })
+    await backend.syncSettings({ ...ai, reasoningEffort: 'off' })
+    await backend.runReadOnlyTask({ cwd: repoDir, system: 'sys', prompt: 'explain' })
+
+    expect(recorded).toEqual([
+      { model: 'thinker', reasoningEffort: 'high' },
+      { model: 'thinker', reasoningEffort: 'low' },
+      { model: 'standard', reasoningEffort: undefined },
+      { model: 'thinker', reasoningEffort: undefined },
+    ])
+  })
+
+  it('exposes reasoningLevels on reasoning models and preserves thinkingLevelMap when built-in providers are customized', async () => {
+    const ai: AiSettings = {
+      providers: [
+        {
+          id: 'openai',
+          name: 'OpenAI',
+          kind: 'builtin',
+          enabled: true,
+          apiKey: 'sk-test',
+          baseUrl: 'https://example.invalid/v1',
+          models: [{ id: 'custom-thinker', name: 'Custom Thinker', reasoning: true }],
+        },
+      ],
+      defaultModel: { provider: 'openai', id: 'gpt-5' },
+      chatModel: null,
+    }
+    const backend = await makeBackend(ai)
+    const models = await backend.listAvailableModels()
+    const gpt5 = models.find((m) => m.provider === 'openai' && m.id === 'gpt-5')
+    expect(gpt5?.reasoning).toBe(true)
+    // gpt-5's built-in thinkingLevelMap omits 'off', 'xhigh', 'max'
+    expect(gpt5?.reasoningLevels).toEqual(['minimal', 'low', 'medium', 'high'])
+
+    const gpt5Pro = models.find((m) => m.provider === 'openai' && m.id === 'gpt-5-pro')
+    expect(gpt5Pro?.reasoning).toBe(true)
+    expect(gpt5Pro?.reasoningLevels).toEqual(['high'])
+
+    const customThinker = models.find((m) => m.provider === 'openai' && m.id === 'custom-thinker')
+    expect(customThinker?.reasoning).toBe(true)
+    expect(customThinker?.reasoningLevels).toEqual(['off', 'minimal', 'low', 'medium', 'high'])
+  })
+})

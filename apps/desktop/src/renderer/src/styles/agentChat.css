@@ -57,6 +57,17 @@
   border: 1px solid var(--border-soft);
   border-radius: var(--radius);
 }
+.og-chat__reasoning {
+  flex: none;
+  height: 28px;
+  padding: 0 6px;
+  font: inherit;
+  font-size: var(--font-size-sm);
+  color: var(--text);
+  background: var(--bg-input);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius);
+}
 .og-chat__access {
   flex: none;
   margin-left: auto;

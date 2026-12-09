@@ -9,7 +9,22 @@
 import { useEffect, useMemo, useState } from 'react'
 import { ChevronRight, Plus, Trash2 } from 'lucide-react'
 import type { AgentModelInfo } from '@shared/agentChat'
-import { CHAT_MODEL_LAST_USED, isChatModelDisabled, isExplicitModelRef, isProviderUsable, modelRefKey, parseModelRefKey, slugifyProviderId } from '@shared/settings'
+import {
+  AI_REASONING_EFFORTS,
+  AI_REASONING_EFFORT_LABELS,
+  CHAT_MODEL_LAST_USED,
+  CHAT_REASONING_EFFORT_LAST_USED,
+  DEFAULT_AI_REASONING_EFFORT,
+  effectiveAiReasoningEffort,
+  isChatModelDisabled,
+  isExplicitModelRef,
+  isProviderUsable,
+  modelRefKey,
+  parseModelRefKey,
+  slugifyProviderId,
+  validChatReasoningEffortSetting,
+  validReasoningEffort,
+} from '@shared/settings'
 import type { AiApiProtocol, AiCatalogProvider, AiCustomModel, AiModelRef, AiPromptOverrideKey, AiPromptOverrides, AiProviderConfig } from '@shared/types'
 import { api, errorMessage } from '@renderer/api/client'
 import { AiPromptOverridesSection } from '@renderer/panels/AiPromptOverrides'
@@ -576,6 +591,10 @@ export function AiPreferences() {
       : ai.chatModel
         ? modelRefKey(ai.chatModel)
         : ''
+  const chatReasoningEffortKey =
+    ai.chatReasoningEffort === CHAT_REASONING_EFFORT_LAST_USED
+      ? CHAT_REASONING_EFFORT_LAST_USED
+      : (validReasoningEffort(ai.chatReasoningEffort) ?? '')
 
   const chatModels = useMemo(() => models.filter((model) => !isChatModelDisabled(ai, model)), [models, ai.chatDisabledModels])
 
@@ -644,6 +663,30 @@ export function AiPreferences() {
         </div>
         <div className="og-pref__row">
           <div className="og-pref__label">
+            <div>Default reasoning effort</div>
+            <div className="og-hint">
+              Thinking depth for reasoning-capable models (commit messages, explanations, pull requests, conflict resolution, and Agent chat). Models use their
+              closest supported level.
+            </div>
+          </div>
+          <div className="og-pref__control">
+            <Select
+              aria-label="Default reasoning effort"
+              data-testid="ai-reasoning-effort"
+              value={effectiveAiReasoningEffort(ai)}
+              onChange={(event) => {
+                const next = validReasoningEffort(event.target.value)
+                if (next) saveAi({ reasoningEffort: next })
+              }}
+              options={AI_REASONING_EFFORTS.map((level) => ({
+                value: level,
+                label: level === DEFAULT_AI_REASONING_EFFORT ? `${AI_REASONING_EFFORT_LABELS[level]} (default)` : AI_REASONING_EFFORT_LABELS[level],
+              }))}
+            />
+          </div>
+        </div>
+        <div className="og-pref__row">
+          <div className="og-pref__label">
             <div>Agent chat model</div>
             <div className="og-hint">Optional separate default model for Agent chat sessions.</div>
           </div>
@@ -657,6 +700,25 @@ export function AiPreferences() {
               inheritLabel="Same as default"
               extraOptions={[{ value: CHAT_MODEL_LAST_USED, label: 'Last model used' }]}
               onChange={(raw) => saveAi({ chatModel: raw === CHAT_MODEL_LAST_USED ? CHAT_MODEL_LAST_USED : parseModelRefKey(raw) })}
+            />
+          </div>
+        </div>
+        <div className="og-pref__row">
+          <div className="og-pref__label">
+            <div>Agent chat reasoning effort</div>
+            <div className="og-hint">Optional separate default reasoning effort for new Agent chat sessions.</div>
+          </div>
+          <div className="og-pref__control">
+            <Select
+              aria-label="Agent chat reasoning effort"
+              data-testid="ai-chat-reasoning-effort"
+              value={chatReasoningEffortKey}
+              onChange={(event) => saveAi({ chatReasoningEffort: validChatReasoningEffortSetting(event.target.value) })}
+              options={[
+                { value: '', label: 'Same as default' },
+                { value: CHAT_REASONING_EFFORT_LAST_USED, label: 'Last effort used' },
+                ...AI_REASONING_EFFORTS.map((level) => ({ value: level, label: AI_REASONING_EFFORT_LABELS[level] })),
+              ]}
             />
           </div>
         </div>

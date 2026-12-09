@@ -19,7 +19,7 @@ const UNLOGGED_METHODS: ReadonlySet<string> = new Set([
 ])
 
 /** Events not logged, for there being a great many of them, or their being logged elsewhere. */
-const UNLOGGED_EVENTS: ReadonlySet<string> = new Set(['terminal:data', 'git:progress', 'activity:entry', 'chat:event', 'chat:sessions', 'chat:defaultModel'])
+const UNLOGGED_EVENTS: ReadonlySet<string> = new Set(['terminal:data', 'git:progress', 'activity:entry', 'chat:event', 'chat:sessions', 'chat:defaultModel', 'chat:defaultReasoningEffort'])
 
 /** A call that takes longer than this is logged as slow. */
 const SLOW_MS = 5000

@@ -66,6 +66,7 @@ import type {
   AiConflictProposal,
   AiModelRef,
   AiPromptFeatureKey,
+  AiReasoningEffort,
   AiSettings,
   AiStatus,
   AppInfo,
@@ -733,7 +734,11 @@ export interface AgentChatApi {
   /** Open an existing session (or the active/draft session when `sessionId` is omitted). */
   open(cwd: string, sessionId?: string): Promise<AgentSessionInfo>
   /** Create a new draft chat session in `cwd`. */
-  create(cwd: string, model?: AiModelRef | null, options?: { promptFeature?: AiPromptFeatureKey }): Promise<AgentSessionInfo>
+  create(
+    cwd: string,
+    model?: AiModelRef | null,
+    options?: { promptFeature?: AiPromptFeatureKey; reasoningEffort?: AiReasoningEffort | null },
+  ): Promise<AgentSessionInfo>
   /** Give the agent a task, with any files and images. It returns once the run has started; the run is told by `chat:event`. */
   prompt(cwd: string, text: string, attachments?: AgentAttachment[], sessionId?: string): Promise<void>
   /** Promote a queued message to steer the active run after the current step. */
@@ -745,6 +750,8 @@ export interface AgentChatApi {
   /** Start a fresh draft session in `cwd` (leaving existing committed sessions intact). */
   reset(cwd: string, sessionId?: string): Promise<AgentSessionInfo>
   setModel(cwd: string, provider: string, id: string, sessionId?: string): Promise<AgentSessionInfo>
+  /** Change the reasoning effort level for a chat session. */
+  setReasoningEffort(cwd: string, effort: AiReasoningEffort, sessionId?: string): Promise<AgentSessionInfo>
   /** Rename a session manually. */
   rename(cwd: string, sessionId: string, title: string): Promise<AgentSessionSummary>
   /** Archive or unarchive a session. */

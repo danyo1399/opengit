@@ -8,8 +8,17 @@
 import { existsSync, promises as fs } from 'node:fs'
 import type { AgentSessionEvent, ExtensionFactory, ModelRuntime, ProviderConfig } from '@earendil-works/pi-coding-agent'
 import { toolOutput, toolSummary, type AgentChatEvent, type AgentModelInfo } from '../shared/agentChat'
-import { DEFAULT_AI_SETTINGS, isChatModelDisabled, isExplicitModelRef, isProviderUsable } from '../shared/settings'
-import type { AiCatalogProvider, AiCustomModel, AiModelRef, AiSettings } from '../shared/types'
+import {
+  clampReasoningEffort,
+  DEFAULT_AI_SETTINGS,
+  effectiveAiReasoningEffort,
+  isChatModelDisabled,
+  isExplicitModelRef,
+  isExplicitReasoningEffort,
+  isProviderUsable,
+  supportedReasoningLevels,
+} from '../shared/settings'
+import type { AiCatalogProvider, AiCustomModel, AiModelRef, AiReasoningEffort, AiSettings } from '../shared/types'
 import { readAttachments, type AttachmentImageTools } from './agentAttachments'
 import type { AgentChatSessionEvent, AgentChatSessionHandle, AiBackend, AiCompleteOptions, AiCompleteResult, AiReadOnlyTaskOptions, CreateChatSessionOptions } from './aiBackend'
 import { recordActivityError } from './activity'
@@ -103,6 +112,8 @@ interface RawModelLike {
   name?: string
   input?: readonly string[]
   reasoning?: boolean
+  thinkingLevelMap?: Partial<Record<AiReasoningEffort, string | null>>
+  compat?: unknown
   api?: string
   baseUrl?: string
   contextWindow?: number
@@ -112,13 +123,15 @@ interface RawModelLike {
 
 function toModelInfo(model: RawModelLike | undefined | null, providerNames: ReadonlyMap<string, string>): AgentModelInfo | null {
   if (!model) return null
+  const reasoning = Boolean(model.reasoning)
   return {
     provider: model.provider,
     providerName: providerNames.get(model.provider) ?? model.provider,
     id: model.id,
     name: model.name || model.id,
     images: model.input?.includes('image') ?? false,
-    reasoning: Boolean(model.reasoning),
+    reasoning,
+    ...(reasoning ? { reasoningLevels: supportedReasoningLevels(model) } : {}),
   }
 }
 
@@ -147,6 +160,8 @@ function builtinModelToConfig(model: RawModelLike, baseUrl?: string): NonNullabl
     baseUrl: baseUrl ?? model.baseUrl,
     input: (model.input?.includes('image') ? ['text', 'image'] : ['text']) as ('text' | 'image')[],
     reasoning: Boolean(model.reasoning),
+    ...(model.thinkingLevelMap ? { thinkingLevelMap: model.thinkingLevelMap } : {}),
+    ...(model.compat ? { compat: model.compat as never } : {}),
     contextWindow: model.contextWindow ?? 128_000,
     maxTokens: model.maxTokens ?? 16_384,
     cost: model.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
@@ -399,6 +414,18 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
   const configuredChatModel = (): AiModelRef | null =>
     isExplicitModelRef(currentSettings.chatModel) ? currentSettings.chatModel : null
 
+  const configuredDefaultReasoningEffort = (): AiReasoningEffort =>
+    effectiveAiReasoningEffort(currentSettings)
+
+  const configuredChatReasoningEffort = (): AiReasoningEffort =>
+    isExplicitReasoningEffort(currentSettings.chatReasoningEffort)
+      ? currentSettings.chatReasoningEffort
+      : configuredDefaultReasoningEffort()
+
+  function resolveReasoningForModel(rawModel: RawModelLike, requested?: AiReasoningEffort | null): AiReasoningEffort {
+    return clampReasoningEffort(requested ?? configuredDefaultReasoningEffort(), supportedReasoningLevels(rawModel))
+  }
+
   function resolveRawModel(runtime: ModelRuntime, preferred?: AiModelRef | null, skipChatDisabled = false): RawModelLike | null {
     const candidates: Array<AiModelRef | null | undefined> = [preferred, currentSettings.defaultModel]
     for (const ref of candidates) {
@@ -467,6 +494,8 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
     const runtime = await ensureRuntime()
     const rawModel = requireRawModel(runtime, req.model)
     const timeoutMs = req.timeoutMs ?? DEFAULT_TIMEOUT_MS
+    const effectiveReasoning = resolveReasoningForModel(rawModel, req.reasoningEffort)
+    const reasoning = effectiveReasoning === 'off' ? undefined : effectiveReasoning
     let assistant
     try {
       assistant = await runtime.completeSimple(
@@ -478,6 +507,7 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
         {
           signal: AbortSignal.timeout(timeoutMs),
           maxRetries: 0,
+          ...(reasoning ? { reasoning } : {}),
           ...(req.temperature !== undefined && !rawModel.reasoning ? { temperature: req.temperature } : {}),
         },
       )
@@ -535,11 +565,13 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
     await resourceLoader.reload()
 
     const gitTool = createReadOnlyGitTool(req.cwd, sdk.truncateHead)
+    const thinkingLevel = resolveReasoningForModel(rawModel, req.reasoningEffort)
     const { session: agent } = await sdk.createAgentSession({
       cwd: req.cwd,
       agentDir: options.agentDir(),
       modelRuntime: runtime,
       model: rawModel as never,
+      thinkingLevel,
       tools: [...READ_ONLY_TASK_TOOLS],
       customTools: [gitTool],
       settingsManager,
@@ -677,10 +709,11 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
     await resourceLoader.reload()
 
     let sessionManager
+    const hasExistingSessionFile = Boolean(sessionOptions.sessionDir && sessionOptions.sessionFile && existsSync(sessionOptions.sessionFile))
     if (sessionOptions.sessionDir) {
       await fs.mkdir(sessionOptions.sessionDir, { recursive: true })
-      if (sessionOptions.sessionFile && existsSync(sessionOptions.sessionFile)) {
-        sessionManager = sdk.SessionManager.open(sessionOptions.sessionFile, sessionOptions.sessionDir, sessionOptions.cwd)
+      if (hasExistingSessionFile) {
+        sessionManager = sdk.SessionManager.open(sessionOptions.sessionFile!, sessionOptions.sessionDir, sessionOptions.cwd)
       } else {
         sessionManager = sdk.SessionManager.create(
           sessionOptions.cwd,
@@ -694,6 +727,11 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
 
     const gitTool = createReadOnlyGitTool(sessionOptions.cwd, sdk.truncateHead)
     const initialModel = resolveRawModel(runtime, sessionOptions.preferredModel ?? configuredChatModel(), true)
+    let desiredReasoningEffort: AiReasoningEffort = sessionOptions.reasoningEffort ?? configuredChatReasoningEffort()
+    const explicitInitialThinking =
+      sessionOptions.reasoningEffort || !hasExistingSessionFile
+        ? (initialModel ? clampReasoningEffort(desiredReasoningEffort, supportedReasoningLevels(initialModel)) : ('off' as const))
+        : undefined
     const { session: agent } = await sdk.createAgentSession({
       cwd: sessionOptions.cwd,
       agentDir,
@@ -702,8 +740,13 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
       settingsManager,
       resourceLoader,
       ...(initialModel ? { model: initialModel as never } : {}),
+      ...(explicitInitialThinking !== undefined ? { thinkingLevel: explicitInitialThinking } : {}),
       sessionManager,
     })
+
+    if (!sessionOptions.reasoningEffort && hasExistingSessionFile && initialModel?.reasoning && agent.thinkingLevel) {
+      desiredReasoningEffort = agent.thinkingLevel as AiReasoningEffort
+    }
 
     const applyToolMode = (nextReadOnly: boolean): void => {
       readOnly = nextReadOnly
@@ -720,6 +763,18 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
       return toModelInfo(latest, providerNames)
     }
 
+    const activeReasoningEffort = (): AiReasoningEffort => {
+      const m = agent.model as unknown as RawModelLike | undefined
+      if (!m || !activeProviderIds.has(m.provider) || isChatModelDisabled(currentSettings, m)) return 'off'
+      const latest = (runtime.getModel(m.provider, m.id) as unknown as RawModelLike | undefined) ?? m
+      return clampReasoningEffort(agent.thinkingLevel as AiReasoningEffort, supportedReasoningLevels(latest))
+    }
+
+    const applyDesiredReasoning = (modelLike: RawModelLike | undefined): void => {
+      const next = modelLike ? clampReasoningEffort(desiredReasoningEffort, supportedReasoningLevels(modelLike)) : 'off'
+      agent.setThinkingLevel(next)
+    }
+
     const imageTools: AttachmentImageTools = {
       detectSupportedImageMimeTypeFromFile: sdk.detectSupportedImageMimeTypeFromFile,
       convertToPng: sdk.convertToPng,
@@ -733,6 +788,9 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
     const handle: AgentChatSessionHandle = {
       get model() {
         return activeModel()
+      },
+      get reasoningEffort() {
+        return activeReasoningEffort()
       },
       get isStreaming() {
         return agent.isStreaming
@@ -793,6 +851,7 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
         const model = runtime.getModel(provider, id)
         if (!model) throw new Error(`The model ${provider}/${id} is not available.`)
         await agent.setModel(model)
+        applyDesiredReasoning(model as unknown as RawModelLike)
         return toModelInfo(model as unknown as RawModelLike, providerNames)!
       },
       async syncModel(preferred) {
@@ -802,11 +861,24 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
           const refreshed = runtime.getModel(current.provider, current.id)
           if (refreshed) {
             await agent.setModel(refreshed)
+            applyDesiredReasoning(refreshed as unknown as RawModelLike)
             return
           }
         }
         const next = resolveRawModel(runtime, preferred ?? configuredChatModel(), true)
-        if (next) await agent.setModel(next as never)
+        if (next) {
+          await agent.setModel(next as never)
+          applyDesiredReasoning(next)
+        }
+      },
+      setReasoningEffort(effort) {
+        desiredReasoningEffort = effort
+        applyDesiredReasoning(agent.model as unknown as RawModelLike | undefined)
+        return activeReasoningEffort()
+      },
+      syncReasoningEffort(preferred) {
+        desiredReasoningEffort = preferred
+        applyDesiredReasoning(agent.model as unknown as RawModelLike | undefined)
       },
       setReadOnly(nextReadOnly) {
         if (readOnly === nextReadOnly) return

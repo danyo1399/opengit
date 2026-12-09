@@ -10,7 +10,7 @@ import type {
   AgentChatEvent,
   AgentModelInfo,
 } from '../shared/agentChat'
-import type { AiCatalogProvider, AiModelRef, AiSettings } from '../shared/types'
+import type { AiCatalogProvider, AiModelRef, AiReasoningEffort, AiSettings } from '../shared/types'
 
 /** A single-turn text completion request (commit messages, stash messages, connection test, session naming). */
 export interface AiCompleteOptions {
@@ -18,6 +18,8 @@ export interface AiCompleteOptions {
   prompt: string
   /** Specific model to use; when omitted, uses the configured default model. */
   model?: AiModelRef
+  /** Reasoning effort override for reasoning-capable models; omitted uses configured default. */
+  reasoningEffort?: AiReasoningEffort
   /** Sampling temperature; omitted by default so each model uses its own default. */
   temperature?: number
   /** Optional request timeout in milliseconds. */
@@ -63,6 +65,8 @@ export type AgentChatSessionEvent = AgentChatEvent | { type: 'steer_delivered' }
 export interface AgentChatSessionHandle {
   /** Currently active model for this session, or null when none is configured. */
   readonly model: AgentModelInfo | null
+  /** Currently active reasoning effort for this session. */
+  readonly reasoningEffort?: AiReasoningEffort
   /** Whether the agent is currently streaming a turn. */
   readonly isStreaming: boolean
   /** Path to the persisted pi session file, if file-backed persistence is enabled. */
@@ -83,6 +87,10 @@ export interface AgentChatSessionHandle {
   setModel(provider: string, id: string): Promise<AgentModelInfo>
   /** Re-validate or adopt a model after app AI settings change. */
   syncModel(preferred: AiModelRef | null): Promise<void>
+  /** Set the session's reasoning effort level, returning the effective clamped effort. */
+  setReasoningEffort?(effort: AiReasoningEffort): AiReasoningEffort
+  /** Sync an uncommitted draft session's reasoning effort when app AI settings change. */
+  syncReasoningEffort?(preferred: AiReasoningEffort): void
   /** Toggle read-only mode on a live session so active tools and system instructions update for subsequent turns. */
   setReadOnly?(readOnly: boolean): void
   /** Release resources held by this session. */
@@ -92,6 +100,7 @@ export interface AgentChatSessionHandle {
 export interface CreateChatSessionOptions {
   cwd: string
   preferredModel?: AiModelRef | null
+  reasoningEffort?: AiReasoningEffort | null
   beforeToolCall: AgentToolApprovalHook
   /** Optional custom instructions appended to the chat agent's default system prompt. */
   appendSystemPrompt?: string

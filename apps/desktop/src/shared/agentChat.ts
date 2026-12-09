@@ -2,6 +2,7 @@
  * Built-in agent chat types and transcript reducer, shared between the main
  * process and the renderer. Independent of any specific agent harness.
  */
+import type { AiReasoningEffort } from './types'
 
 /** What the main process tells the chat view about a session as it works. */
 export type AgentChatEvent =
@@ -94,6 +95,8 @@ export interface AgentModelInfo {
   images: boolean
   /** It supports extended thinking / reasoning. */
   reasoning?: boolean
+  /** Supported reasoning effort levels for this model when `reasoning` is true. */
+  reasoningLevels?: AiReasoningEffort[]
 }
 
 /** Where a diff snippet attached to chat came from. */
@@ -427,6 +430,7 @@ export interface AgentSessionSummary {
   busy: boolean
   waitingApproval: boolean
   model: AgentModelInfo | null
+  reasoningEffort?: AiReasoningEffort
   messageCount: number
 }
 
@@ -435,6 +439,7 @@ export interface AgentSessionListInfo {
   cwd: string
   sessions: AgentSessionSummary[]
   defaultModel: AgentModelInfo | null
+  defaultReasoningEffort?: AiReasoningEffort
   models: AgentModelInfo[]
 }
 
@@ -451,6 +456,7 @@ export interface AgentSessionInfo {
   transcript: AgentTranscript
   /** The model in use, or null when no model is configured. */
   model: AgentModelInfo | null
+  reasoningEffort?: AiReasoningEffort
   models: AgentModelInfo[]
 }
 

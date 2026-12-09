@@ -435,4 +435,46 @@ describe('AI assistance', () => {
       await endpoint.close()
     }
   })
+
+  test('lets the user configure default and Agent chat reasoning effort in Preferences › AI and persists across restarts', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+      await fs.mkdir(f.path('user-data'), { recursive: true })
+    })
+    const userDataDir = fixture.path('user-data')
+    app = await launchApp({ openPath: fixture.dir, userDataDir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+
+    await page.getByRole('tablist', { name: 'Open repositories' }).getByRole('button', { name: 'Preferences', exact: true }).click()
+    await page.getByTestId('preferences').waitFor()
+    await page.locator('.og-pref__nav').getByRole('button', { name: 'AI', exact: true }).click()
+    await page.getByTestId('preferences-ai').waitFor()
+
+    const defaultReasoning = page.getByTestId('ai-reasoning-effort')
+    const chatReasoning = page.getByTestId('ai-chat-reasoning-effort')
+    await expect.poll(() => defaultReasoning.inputValue()).toBe('medium')
+    await expect.poll(() => chatReasoning.inputValue()).toBe('')
+
+    await defaultReasoning.selectOption('high')
+    await chatReasoning.selectOption('last')
+    await waitFor(
+      () => page.evaluate(() => window.opengit.invoke<{ ai: { reasoningEffort?: string; chatReasoningEffort?: unknown } }>('app.getSettings', [])),
+      (res) => res.ok && res.value.ai.reasoningEffort === 'high' && res.value.ai.chatReasoningEffort === 'last',
+      'reasoning effort preferences to be persisted',
+    )
+
+    // Persists across app restart with the same profile directory.
+    await app.close()
+    app = null
+    app = await launchApp({ openPath: fixture.dir, userDataDir })
+    await app.page.getByTestId('repo-view').waitFor()
+    await app.page.getByRole('tablist', { name: 'Open repositories' }).getByRole('button', { name: 'Preferences', exact: true }).click()
+    await app.page.getByTestId('preferences').waitFor()
+    await app.page.locator('.og-pref__nav').getByRole('button', { name: 'AI', exact: true }).click()
+    await app.page.getByTestId('preferences-ai').waitFor()
+    await expect.poll(() => app!.page.getByTestId('ai-reasoning-effort').inputValue()).toBe('high')
+    await expect.poll(() => app!.page.getByTestId('ai-chat-reasoning-effort').inputValue()).toBe('last')
+  })
 })

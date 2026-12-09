@@ -3,9 +3,11 @@ import type {
   AgentSettings,
   AiApiProtocol,
   AiChatModelSetting,
+  AiChatReasoningEffortSetting,
   AiCustomModel,
   AiModelRef,
   AiProviderConfig,
+  AiReasoningEffort,
   AiSettings,
   AppSettings,
   ConflictPreventionRepoSettings,
@@ -38,6 +40,12 @@ export function mergeSettings(current: AppSettings, patch: SettingsPatch): AppSe
   const promptOverrides = normalizeAiPromptOverrides(ai.promptOverrides)
   if (promptOverrides) ai.promptOverrides = promptOverrides
   else delete ai.promptOverrides
+  const reasoningEffort = validReasoningEffort(ai.reasoningEffort)
+  if (reasoningEffort) ai.reasoningEffort = reasoningEffort
+  else delete ai.reasoningEffort
+  const chatReasoningEffort = validChatReasoningEffortSetting(ai.chatReasoningEffort)
+  if (chatReasoningEffort) ai.chatReasoningEffort = chatReasoningEffort
+  else delete ai.chatReasoningEffort
   const agents: AgentSettings = { ...current.agents, ...(patch.agents ?? {}) }
   if (patch.agents?.configs !== undefined) {
     agents.configs = normalizeAgentConfigs(patch.agents.configs)
@@ -106,6 +114,91 @@ export const DEFAULT_AI_SETTINGS: AiSettings = {
 
 /** Sentinel value for `AiSettings.chatModel` meaning "reuse the last model used in Agent chat". */
 export const CHAT_MODEL_LAST_USED = 'last' as const
+
+/** Ordered reasoning / thinking effort levels supported by AI models. */
+export const AI_REASONING_EFFORTS: readonly AiReasoningEffort[] = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
+
+/** Default reasoning effort used when none is configured. */
+export const DEFAULT_AI_REASONING_EFFORT: AiReasoningEffort = 'medium'
+
+/** Sentinel value for `AiSettings.chatReasoningEffort` meaning "reuse the last reasoning effort used in Agent chat". */
+export const CHAT_REASONING_EFFORT_LAST_USED = 'last' as const
+
+/** Human-readable labels for each reasoning effort level. */
+export const AI_REASONING_EFFORT_LABELS: Readonly<Record<AiReasoningEffort, string>> = {
+  off: 'Off',
+  minimal: 'Minimal',
+  low: 'Low',
+  medium: 'Medium',
+  high: 'High',
+  xhigh: 'Extra high',
+  max: 'Max',
+}
+
+const VALID_REASONING_EFFORTS: ReadonlySet<string> = new Set(AI_REASONING_EFFORTS)
+
+/** Return a validated reasoning effort level, or undefined for missing/invalid values. */
+export function validReasoningEffort(value: unknown): AiReasoningEffort | undefined {
+  return typeof value === 'string' && VALID_REASONING_EFFORTS.has(value) ? (value as AiReasoningEffort) : undefined
+}
+
+/** Normalize the `chatReasoningEffort` preference (`'last'`, a valid effort level, or `null`). */
+export function validChatReasoningEffortSetting(value: unknown): AiChatReasoningEffortSetting {
+  if (value === CHAT_REASONING_EFFORT_LAST_USED) return CHAT_REASONING_EFFORT_LAST_USED
+  return validReasoningEffort(value) ?? null
+}
+
+/** Whether an `AiChatReasoningEffortSetting` is an explicit `AiReasoningEffort` (as opposed to `null`, `undefined`, or `'last'`). */
+export function isExplicitReasoningEffort(value: AiChatReasoningEffortSetting | undefined): value is AiReasoningEffort {
+  return typeof value === 'string' && value !== CHAT_REASONING_EFFORT_LAST_USED && VALID_REASONING_EFFORTS.has(value)
+}
+
+/** Effective default reasoning effort from AI settings, falling back to `'medium'`. */
+export function effectiveAiReasoningEffort(ai: Pick<AiSettings, 'reasoningEffort'> | undefined): AiReasoningEffort {
+  return validReasoningEffort(ai?.reasoningEffort) ?? DEFAULT_AI_REASONING_EFFORT
+}
+
+/** Supported reasoning effort levels for a raw backend model (matching pi-ai's `getSupportedThinkingLevels`). */
+export function supportedReasoningLevels(
+  model: { reasoning?: boolean; thinkingLevelMap?: Partial<Record<AiReasoningEffort, string | null>> } | null | undefined,
+): AiReasoningEffort[] {
+  if (!model?.reasoning) return ['off']
+  return AI_REASONING_EFFORTS.filter((level) => {
+    const mapped = model.thinkingLevelMap?.[level]
+    if (mapped === null) return false
+    if (level === 'xhigh' || level === 'max') return mapped !== undefined
+    return true
+  })
+}
+
+/** Supported reasoning effort levels for an `AgentModelInfo` exposed to the renderer / chat manager. */
+export function modelReasoningLevels(
+  model: { reasoning?: boolean; reasoningLevels?: readonly AiReasoningEffort[] } | null | undefined,
+): AiReasoningEffort[] {
+  if (!model?.reasoning) return ['off']
+  if (Array.isArray(model.reasoningLevels)) {
+    const valid = new Set(model.reasoningLevels.map((item) => validReasoningEffort(item)).filter((item): item is AiReasoningEffort => Boolean(item)))
+    const ordered = AI_REASONING_EFFORTS.filter((level) => valid.has(level))
+    if (ordered.length > 0) return ordered
+  }
+  return ['off', 'minimal', 'low', 'medium', 'high']
+}
+
+/** Clamp `effort` to the closest level in `supported` (matching pi-ai's `clampThinkingLevel`). */
+export function clampReasoningEffort(effort: AiReasoningEffort, supported: readonly AiReasoningEffort[]): AiReasoningEffort {
+  if (supported.includes(effort)) return effort
+  const requestedIndex = AI_REASONING_EFFORTS.indexOf(effort)
+  if (requestedIndex === -1) return supported[0] ?? 'off'
+  for (let i = requestedIndex; i < AI_REASONING_EFFORTS.length; i++) {
+    const candidate = AI_REASONING_EFFORTS[i]
+    if (supported.includes(candidate)) return candidate
+  }
+  for (let i = requestedIndex - 1; i >= 0; i--) {
+    const candidate = AI_REASONING_EFFORTS[i]
+    if (supported.includes(candidate)) return candidate
+  }
+  return supported[0] ?? 'off'
+}
 
 /** Whether an `AiChatModelSetting` is an explicit `AiModelRef` (as opposed to `null` or `'last'`). */
 export function isExplicitModelRef(value: AiChatModelSetting | undefined): value is AiModelRef {
@@ -314,10 +407,14 @@ export function normalizeAiSettings(raw: unknown, options: { decryptedKeys?: Rec
       .filter((entry): entry is AiProviderConfig => entry !== null)
     const chatDisabledModels = normalizeModelRefKeys(obj.chatDisabledModels)
     const promptOverrides = normalizeAiPromptOverrides(obj.promptOverrides)
+    const reasoningEffort = validReasoningEffort(obj.reasoningEffort)
+    const chatReasoningEffort = validChatReasoningEffortSetting(obj.chatReasoningEffort)
     return {
       providers,
       defaultModel: validModelRef(obj.defaultModel),
       chatModel: validChatModelSetting(obj.chatModel),
+      ...(reasoningEffort ? { reasoningEffort } : {}),
+      ...(chatReasoningEffort ? { chatReasoningEffort } : {}),
       ...(chatDisabledModels ? { chatDisabledModels } : {}),
       ...(promptOverrides ? { promptOverrides } : {}),
     }

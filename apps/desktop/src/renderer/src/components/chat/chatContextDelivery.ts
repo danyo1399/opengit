@@ -6,7 +6,7 @@ import {
   type AgentGitContext,
   type AgentSessionInfo,
 } from '@shared/agentChat'
-import type { AiPromptFeatureKey } from '@shared/types'
+import type { AiPromptFeatureKey, AiReasoningEffort } from '@shared/types'
 import type { RepoState } from '@renderer/state/repoStore'
 
 /** Minimal chat API surface needed to create sessions and deliver prompts. */
@@ -14,7 +14,7 @@ export interface ChatDeliveryApi {
   create: (
     repoPath: string,
     model: { provider: string; id: string } | null,
-    options?: { promptFeature?: AiPromptFeatureKey },
+    options?: { promptFeature?: AiPromptFeatureKey; reasoningEffort?: AiReasoningEffort | null },
   ) => Promise<AgentSessionInfo>
   prompt: (repoPath: string, text: string, attachments: AgentAttachment[], sessionId: string) => Promise<unknown>
 }
@@ -52,6 +52,7 @@ export interface SendManualChatMessageParams {
   fileAttachments: readonly AgentAttachment[]
   targetSessionId: string | null
   model: { provider: string; id: string } | null
+  reasoningEffort?: AiReasoningEffort | null
   onBeforeSend: () => void
   onSessionCreated: (created: AgentSessionInfo) => void
   onSuccess?: () => void
@@ -68,6 +69,7 @@ export async function sendManualChatMessage({
   fileAttachments,
   targetSessionId,
   model,
+  reasoningEffort,
   onBeforeSend,
   onSessionCreated,
   onSuccess,
@@ -84,7 +86,7 @@ export async function sendManualChatMessage({
   try {
     let targetId = targetSessionId
     if (!targetId) {
-      const created = await chatApi.create(repoPath, model)
+      const created = reasoningEffort ? await chatApi.create(repoPath, model, { reasoningEffort }) : await chatApi.create(repoPath, model)
       onSessionCreated(created)
       targetId = created.id
     }
@@ -108,6 +110,7 @@ export interface SendLaunchChatRequestParams {
   context: readonly AgentGitContext[]
   model: { provider: string; id: string }
   promptFeature?: AiPromptFeatureKey
+  reasoningEffort?: AiReasoningEffort | null
   isStale?: () => boolean
   onBeforeSend: () => void
   onSessionCreated: (created: AgentSessionInfo) => void
@@ -124,6 +127,7 @@ export async function sendLaunchChatRequest({
   context,
   model,
   promptFeature,
+  reasoningEffort,
   isStale,
   onBeforeSend,
   onSessionCreated,
@@ -138,10 +142,13 @@ export async function sendLaunchChatRequest({
   if (sendingKeys.length > 0) store.getState().markChatContextSent(sendingKeys)
 
   try {
+    const createOptions: { promptFeature?: AiPromptFeatureKey; reasoningEffort?: AiReasoningEffort } = {}
+    if (promptFeature) createOptions.promptFeature = promptFeature
+    if (reasoningEffort) createOptions.reasoningEffort = reasoningEffort
     const created = await chatApi.create(
       repoPath,
       model,
-      promptFeature ? { promptFeature } : undefined,
+      Object.keys(createOptions).length > 0 ? createOptions : undefined,
     )
     if (isStale?.()) return false
     onSessionCreated(created)

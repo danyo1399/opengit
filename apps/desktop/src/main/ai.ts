@@ -660,6 +660,7 @@ export function createAiApi(context: AiContext): AiApi {
             const result = await context.backend.complete({
               system: SESSION_META_SYSTEM,
               prompt: parts.join('\n\n'),
+              reasoningEffort: 'off',
               timeoutMs: 15_000,
             })
             return parseAgentSessionMeta(result.text, fallback, existing, input.needBranch)
