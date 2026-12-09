@@ -312,7 +312,8 @@ describe('Azure DevOps pull requests and work items, through the az CLI', () => 
     await own.click()
     const view = page.getByTestId('issue-view')
     await view.waitFor()
-    expect(await page.getByTestId('issue-title').innerText()).toContain('#7 Nothing works')
+    expect(await page.getByTestId('issue-key').innerText()).toBe('#7')
+    expect(await page.getByTestId('issue-title').innerText()).toBe('Nothing works')
     expect(await page.getByTestId('issue-state').innerText()).toBe('Open')
     expect(await view.innerText()).toContain('Linus T opened this')
     const body = view.locator('.og-markdown').first()
@@ -339,7 +340,8 @@ describe('Azure DevOps pull requests and work items, through the az CLI', () => 
     await form.getByLabel('Title', { exact: true }).fill('Add a dark theme')
     await form.getByLabel('Description').fill('Preferably **blue**.')
     await form.getByRole('button', { name: 'Create issue' }).click()
-    await expect.poll(() => page.getByTestId('issue-title').innerText()).toContain('#8 Add a dark theme')
+    await expect.poll(() => page.getByTestId('issue-key').innerText()).toBe('#8')
+    await expect.poll(() => page.getByTestId('issue-title').innerText()).toBe('Add a dark theme')
 
     const columns =
       'SELECT [System.Id], [System.Title], [System.State], [System.WorkItemType], [System.AssignedTo], [System.CreatedBy], [System.CreatedDate], [System.ChangedDate], [System.Tags] FROM WorkItems'
@@ -420,7 +422,8 @@ describe('Azure DevOps pull requests and work items, through the az CLI', () => 
     await page.getByTestId('issue-view').waitFor()
     await page.getByTestId('issue-comments-unavailable').waitFor()
     expect(await page.getByTestId('issue-comments-unavailable').innerText()).toBe('The comments could not be read: ERROR: The resource cannot be found.')
-    expect(await page.getByTestId('issue-title').innerText()).toContain('#7 Nothing works')
+    expect(await page.getByTestId('issue-key').innerText()).toBe('#7')
+    expect(await page.getByTestId('issue-title').innerText()).toBe('Nothing works')
   })
 
   test('says to sign in when the tool is not, and to add its extension when it is not there, in each case from what the tool wrote', async () => {

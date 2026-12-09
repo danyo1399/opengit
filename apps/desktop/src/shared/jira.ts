@@ -1,3 +1,5 @@
+import type { UpdateIssueInput } from './types'
+
 /**
  * Jira through Atlassian's own command-line tool (`acli`), as its reference
  * documents it. Work items are asked for by a query in JQL, Jira's own query
@@ -50,6 +52,35 @@ export const createArgs = (input: { project: string; type: string; title: string
   input.body,
   '--json',
 ]
+
+/** Build `acli jira workitem edit` arguments for `input`. Pure. */
+export function editArgs(key: string, input: UpdateIssueInput): string[] {
+  if (input.title !== undefined && !input.title.trim()) {
+    throw new Error('Work item summary cannot be empty.')
+  }
+  const args: string[] = ['jira', 'workitem', 'edit', '--key', key, '--yes']
+  let changed = false
+  if (input.title !== undefined) {
+    args.push('--summary', input.title.trim())
+    changed = true
+  }
+  if (input.body !== undefined) {
+    args.push('--description', input.body)
+    changed = true
+  }
+  if (input.labels !== undefined) {
+    const labels = [...new Set(input.labels.map((item) => item.trim()).filter(Boolean))]
+    args.push('--labels', labels.join(','))
+    changed = true
+  }
+  if (input.assignees !== undefined) {
+    const first = input.assignees[0]?.trim()
+    if (first) args.push('--assignee', first)
+    else args.push('--remove-assignee')
+    changed = true
+  }
+  return changed ? args : []
+}
 
 /** The part of a key that is a number, as none where it is not: `TEAM-123` is 123. */
 export const numberOf = (key: string): number => {

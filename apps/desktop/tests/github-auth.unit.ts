@@ -45,6 +45,8 @@ import {
   repositoryAccessError,
   hasGitHubAttachmentUrl,
   resolveGitHubAttachmentUrls,
+  updateIssue,
+  listIssueEditOptions,
 } from '../src/main/githubClient'
 import { checkStoredTokens, createGitHubApi, findGitHubAccessHint, findPullRequestTemplate, findRefusedAccessHint, findRefusedSignInHint, ghRestArgs, parseRepositoryLines, pullRequestCreateArgs, readWorkflowRuns, repositoryListArgs, stopTokenRefreshTimer, toWorkflowRunDetails } from '../src/main/github'
 import { mkdirSync } from 'node:fs'
@@ -733,6 +735,14 @@ describe('the GitHub API, asked with a token', () => {
     expect(issue.comments).toEqual([{ body: 'Hi', author: null }])
     expect(toGhPullRequest({ number: 1 }).statusCheckRollup).toEqual([])
 
+    const coloredIssue = toGhIssue({
+      number: 4,
+      labels: { nodes: [{ name: 'bug', color: 'd73a4a' }] },
+      assignees: { nodes: [{ login: 'ada', avatarUrl: 'https://avatars/ada' }] },
+    })
+    expect(coloredIssue.labels).toEqual([{ name: 'bug', color: 'd73a4a' }])
+    expect(coloredIssue.assignees).toEqual([{ login: 'ada', avatarUrl: 'https://avatars/ada' }])
+
     const pr = toGhPullRequest({
       number: 12,
       labels: { nodes: [{ name: 'enhancement', color: 'a2eeef' }] },
@@ -833,6 +843,56 @@ describe('the GitHub API, asked with a token', () => {
     })
     expect(parts.comments[0].body).toBe(`<img src="${signed2}" />`)
     expect(parts.reviews[0].body).toBe(`![Review shot](${signed3})`)
+  })
+
+  it('updates issue fields via PATCH and lists available labels and assignees sorted', async () => {
+    await expect(updateIssue(tokenRequester(credential), 'octocat/demo', 7, { title: '   ' })).rejects.toThrow('Issue title cannot be empty.')
+    expect(asked).toHaveLength(0)
+
+    answers.set('PATCH /repos/octocat/demo/issues/7', () => ({ json: { number: 7 } }))
+    await updateIssue(tokenRequester(credential), 'octocat/demo', 7, {
+      title: '  Updated title  ',
+      body: 'Updated body',
+      labels: ['bug', 'ui'],
+      assignees: ['ada'],
+    })
+    expect(asked).toHaveLength(1)
+    expect(asked[0]).toMatchObject({
+      method: 'PATCH',
+      path: '/repos/octocat/demo/issues/7',
+      body: { title: 'Updated title', body: 'Updated body', labels: ['bug', 'ui'], assignees: ['ada'] },
+    })
+
+    // Empty patch makes no network call.
+    await updateIssue(tokenRequester(credential), 'octocat/demo', 7, {})
+    expect(asked).toHaveLength(1)
+
+    answers.set('GET /repos/octocat/demo/labels', () => ({
+      json: [
+        { name: 'enhancement', color: '#a2eeef', description: 'New feature' },
+        { name: 'bug', color: 'd73a4a', description: '' },
+      ],
+    }))
+    answers.set('GET /repos/octocat/demo/assignees', () => ({
+      json: [
+        { login: 'linus', avatar_url: 'https://avatars/linus' },
+        { login: 'ada', avatar_url: 'https://avatars/ada' },
+      ],
+    }))
+    const options = await listIssueEditOptions(tokenRequester(credential), 'octocat/demo')
+    expect(options).toEqual({
+      labels: [
+        { name: 'bug', color: 'd73a4a' },
+        { name: 'enhancement', color: 'a2eeef', description: 'New feature' },
+      ],
+      assignees: [
+        { id: 'ada', label: 'ada', avatarUrl: 'https://avatars/ada' },
+        { id: 'linus', label: 'linus', avatarUrl: 'https://avatars/linus' },
+      ],
+      singleAssignee: false,
+      allowCustomLabels: false,
+      allowCustomAssignees: false,
+    })
   })
 
   it('signs in through the device flow: waits while the code is pending, slows down when told to, and keeps the token', async () => {

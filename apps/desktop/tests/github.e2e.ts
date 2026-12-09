@@ -787,10 +787,11 @@ describe('GitHub issues, read and worked on through the gh CLI', () => {
     await own.click()
     const view = page.getByTestId('issue-view')
     await view.waitFor()
-    expect(await page.getByTestId('issue-title').innerText()).toContain('#7 Nothing works')
+    expect(await page.getByTestId('issue-key').innerText()).toBe('#7')
+    expect(await page.getByTestId('issue-title').innerText()).toBe('Nothing works')
     expect(await page.getByTestId('issue-state').innerText()).toBe('Open')
     expect(await view.innerText()).toContain('linus opened this')
-    expect(await view.innerText()).toContain('assigned to ada')
+    expect(await page.getByTestId('issue-assignees').innerText()).toContain('ada')
     const body = view.locator('.og-markdown').first()
     expect(await body.locator('input[type="checkbox"]').count()).toBe(2)
     expect(await body.locator('strong').innerText()).toBe('fix')
@@ -906,7 +907,8 @@ describe('GitHub issues, read and worked on through the gh CLI', () => {
     await form.getByLabel('Title', { exact: true }).fill('Add a dark theme')
     await form.getByLabel('Description').fill('Preferably **blue**.')
     await form.getByRole('button', { name: 'Create issue' }).click()
-    await expect.poll(() => page.getByTestId('issue-title').innerText()).toContain('#8 Add a dark theme')
+    await expect.poll(() => page.getByTestId('issue-key').innerText()).toBe('#8')
+    await expect.poll(() => page.getByTestId('issue-title').innerText()).toBe('Add a dark theme')
     expect(await page.getByTestId('issue-state').innerText()).toBe('Open')
 
     // Asked of the CLI, in the repository, with what was written.
@@ -964,7 +966,7 @@ describe('GitHub issues, read and worked on through the gh CLI', () => {
     // When the issue title changes on GitHub and the issue is refreshed, both IssueView and sidebar update.
     await fs.writeFile(fixture.path('title-7.txt'), 'Renamed on GitHub')
     await page.getByTestId('issue-refresh').click()
-    await expect.poll(() => page.getByTestId('issue-title').innerText()).toContain('#7 Renamed on GitHub')
+    await expect.poll(() => page.getByTestId('issue-title').innerText()).toBe('Renamed on GitHub')
     await expect.poll(() => page.getByTestId('issue-7').innerText()).toContain('Renamed on GitHub')
   })
 

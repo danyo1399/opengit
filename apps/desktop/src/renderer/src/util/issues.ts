@@ -1,5 +1,10 @@
 /** Helpers for keeping issue views and lists synchronized with the remote service. */
+import type { CSSProperties } from 'react'
+import type { Branch } from '@opengit/core'
+import type { IssueProviderKind } from '@shared/issueTriage'
+import { slug } from '@shared/slug'
 import type { Issue, IssueDetails } from '@shared/types'
+import { sanitizedLabelColor } from './launchpadPullRequests'
 
 export const ISSUE_REFRESH_OPEN_MS = 30_000
 export const ISSUE_REFRESH_CLOSED_MS = 60_000
@@ -61,7 +66,8 @@ export function mergeObservedIssue<T extends Issue>(items: readonly T[], observe
   const changed =
     issueSummaryChanged(existing, observed) ||
     existing.updatedAt !== observed.updatedAt ||
-    existing.url !== observed.url
+    existing.url !== observed.url ||
+    JSON.stringify(existing.labelColors ?? null) !== JSON.stringify(observed.labelColors ?? null)
   if (!changed) return { items: items as T[], changed: false }
   const next = items.slice()
   next[index] = {
@@ -70,9 +76,64 @@ export function mergeObservedIssue<T extends Issue>(items: readonly T[], observe
     state: observed.state,
     stateReason: observed.stateReason,
     labels: observed.labels,
+    ...(observed.labelColors ? { labelColors: observed.labelColors } : { labelColors: undefined }),
     assignees: observed.assignees,
+    ...(observed.assigneeAvatars ? { assigneeAvatars: observed.assigneeAvatars } : { assigneeAvatars: undefined }),
     updatedAt: observed.updatedAt,
     url: observed.url,
   }
   return { items: next, changed: true }
+}
+
+/** Provider-specific view header title for `IssueView`. */
+export function issueProviderHeading(kind: IssueProviderKind): string {
+  switch (kind) {
+    case 'github':
+      return 'GitHub Issue'
+    case 'gitlab':
+      return 'GitLab Issue'
+    case 'azure':
+      return 'Azure DevOps Work Item'
+    case 'jira':
+      return 'Jira Work Item'
+    case 'trello':
+      return 'Trello Card'
+  }
+}
+
+/** Subtle tinted badge styling derived from a service label hex color. */
+export function labelBadgeStyle(colorHex: string | undefined): CSSProperties | undefined {
+  const clean = sanitizedLabelColor(colorHex)
+  if (!clean) return undefined
+  const hex = `#${clean}`
+  return {
+    backgroundColor: `color-mix(in srgb, ${hex} 20%, transparent)`,
+    borderColor: `color-mix(in srgb, ${hex} 45%, transparent)`,
+    color: `color-mix(in srgb, ${hex} 75%, var(--text-strong))`,
+  }
+}
+
+/** Case-insensitive set equality for comparing label/assignee selections against saved values. */
+export function sameStringSet(a: readonly string[], b: readonly string[]): boolean {
+  const setA = new Set(a.map((item) => item.trim().toLowerCase()).filter(Boolean))
+  const setB = new Set(b.map((item) => item.trim().toLowerCase()).filter(Boolean))
+  if (setA.size !== setB.size) return false
+  for (const item of setA) {
+    if (!setB.has(item)) return false
+  }
+  return true
+}
+
+/** Local branches whose name references `issue`'s key or number. */
+export function matchingIssueBranches(branches: readonly Branch[], issue: Pick<Issue, 'number' | 'key'>): Branch[] {
+  const key = issue.key?.trim()
+  const keySlug = key ? slug(key) : ''
+  const escape = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const pattern = keySlug
+    ? new RegExp(`(?:^|[/_-])${escape(keySlug)}(?:$|[/_-])`, 'i')
+    : issue.number > 0
+      ? new RegExp(`(?:^|[/_-])${issue.number}(?:$|[/_-])`)
+      : null
+  if (!pattern) return []
+  return branches.filter((branch) => branch.isLocal && pattern.test(branch.name))
 }

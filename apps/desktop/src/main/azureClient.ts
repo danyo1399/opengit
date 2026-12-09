@@ -9,7 +9,7 @@
  * `OPENGIT_AZURE_LOGIN_URL`, `OPENGIT_AZURE_GIT_URL`.
  */
 import { AZURE_LIST_LIMIT, WORK_ITEM_FIELD_NAMES, azureOrgName, type AzurePullRequestQuery, type AzureRepo } from '../shared/azure'
-import type { CreatePullRequestInput, GitHubRepository } from '../shared/types'
+import type { CreatePullRequestInput, GitHubRepository, IssueLabelOption, UpdateIssueInput } from '../shared/types'
 import { pooled } from './concurrency'
 import type { AzureIdentity, AzurePullRequest, AzureWorkItem } from './azure'
 
@@ -519,6 +519,42 @@ export async function updateWorkItemState(credential: AzureCredential, repo: Azu
     contentType: 'application/json-patch+json',
     body: [{ op: 'add', path: '/fields/System.State', value: state }],
   })
+}
+
+/** Update a work item's title, description, tags, or assignee via Azure DevOps REST JSON Patch. */
+export async function updateWorkItem(credential: AzureCredential, repo: AzureRepo, id: number, input: UpdateIssueInput): Promise<void> {
+  if (input.title !== undefined && !input.title.trim()) {
+    throw new Error('Work item title cannot be empty.')
+  }
+  const patch: { op: string; path: string; value: unknown }[] = []
+  if (input.title !== undefined) patch.push({ op: 'add', path: '/fields/System.Title', value: input.title.trim() })
+  if (input.body !== undefined) patch.push({ op: 'add', path: '/fields/System.Description', value: input.body })
+  if (input.labels !== undefined) {
+    const tags = [...new Set(input.labels.map((item) => item.trim()).filter(Boolean))].join('; ')
+    patch.push({ op: 'add', path: '/fields/System.Tags', value: tags })
+  }
+  if (input.assignees !== undefined) {
+    patch.push({ op: 'add', path: '/fields/System.AssignedTo', value: input.assignees[0]?.trim() ?? '' })
+  }
+  if (patch.length === 0) return
+  await rest(credential, orgRoot(repo.organization), `/${enc(repo.project)}/_apis/wit/workitems/${id}?api-version=7.1`, {
+    method: 'PATCH',
+    contentType: 'application/json-patch+json',
+    body: patch,
+  })
+}
+
+/** List tags defined in the Azure DevOps project for suggesting work item tags. */
+export async function listWorkItemTags(credential: AzureCredential, repo: AzureRepo): Promise<IssueLabelOption[]> {
+  const payload = await rest<{ value?: { name?: unknown }[] }>(
+    credential,
+    orgRoot(repo.organization),
+    `/${enc(repo.project)}/_apis/wit/tags?api-version=7.1-preview.1`,
+  )
+  return (payload?.value ?? [])
+    .filter((item): item is { name: string } => typeof item?.name === 'string' && item.name.trim().length > 0)
+    .map((item) => ({ name: item.name.trim() }))
+    .sort((a, b) => a.name.localeCompare(b.name))
 }
 
 /** An Azure DevOps Git repository as returned by `/_apis/git/repositories`. */

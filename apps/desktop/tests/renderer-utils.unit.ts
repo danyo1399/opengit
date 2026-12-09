@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { DiffLine, FileDiff } from '@opengit/core'
+import type { Issue } from '../src/shared/types'
 import { highlightLines, languageForPath, setHighlightTheme } from '../src/renderer/src/components/diff/highlight'
 import { relativeTime } from '../src/renderer/src/util/format'
 import { fuzzyMatch, fuzzyScore } from '../src/renderer/src/util/fuzzy'
@@ -35,9 +36,13 @@ import {
   ISSUE_REFRESH_CLOSED_MS,
   ISSUE_REFRESH_MAX_BACKOFF_MS,
   ISSUE_REFRESH_OPEN_MS,
+  issueProviderHeading,
   issueRefreshInterval,
   issueSummaryChanged,
+  labelBadgeStyle,
+  matchingIssueBranches,
   mergeObservedIssue,
+  sameStringSet,
   stableSnapshot,
 } from '../src/renderer/src/util/issues'
 import {
@@ -1314,5 +1319,78 @@ describe('issuesScope settings helpers', () => {
 
     const malformed = mergeSettings(withAll, { issuesScope: 'invalid' as 'mine' })
     expect(malformed.issuesScope).toBe('mine')
+  })
+})
+
+describe('issue view helpers', () => {
+  it('formats provider headings and label badge styles', () => {
+    expect(issueProviderHeading('github')).toBe('GitHub Issue')
+    expect(issueProviderHeading('gitlab')).toBe('GitLab Issue')
+    expect(issueProviderHeading('azure')).toBe('Azure DevOps Work Item')
+    expect(issueProviderHeading('jira')).toBe('Jira Work Item')
+    expect(issueProviderHeading('trello')).toBe('Trello Card')
+
+    expect(labelBadgeStyle('d73a4a')).toMatchObject({
+      backgroundColor: 'color-mix(in srgb, #d73a4a 20%, transparent)',
+    })
+    expect(labelBadgeStyle('not-a-color')).toBeUndefined()
+  })
+
+  it('compares string sets case-insensitively and matches local branches for an issue', () => {
+    expect(sameStringSet(['Bug', 'UI'], ['ui', 'bug'])).toBe(true)
+    expect(sameStringSet(['Bug'], ['Bug', 'UI'])).toBe(false)
+
+    const branch = (name: string, isLocal = true, isCurrent = false) => ({
+      name,
+      shortName: name,
+      sha: 'abc',
+      isLocal,
+      isRemote: !isLocal,
+      isCurrent,
+      ahead: 0,
+      behind: 0,
+      gone: false,
+    })
+    const branches = [
+      branch('main', true, true),
+      branch('7-nothing-works'),
+      branch('feat/7-fix'),
+      branch('70-other-issue'),
+      branch('origin/7-nothing-works', false),
+      branch('team-7-fix'),
+    ]
+    expect(matchingIssueBranches(branches, { number: 7 }).map((b) => b.name)).toEqual([
+      '7-nothing-works',
+      'feat/7-fix',
+      'team-7-fix',
+    ])
+    expect(matchingIssueBranches(branches, { number: 7, key: 'TEAM-7' }).map((b) => b.name)).toEqual(['team-7-fix'])
+  })
+
+  it('propagates labelColors in mergeObservedIssue', () => {
+    const existing: Issue[] = [
+      {
+        number: 7,
+        title: 'Old',
+        state: 'open',
+        stateReason: null,
+        author: 'ada',
+        authorAvatarUrl: '',
+        url: 'u',
+        createdAt: 1,
+        updatedAt: 2,
+        labels: ['bug'],
+        assignees: [],
+      },
+    ]
+    const observed = {
+      ...existing[0],
+      labelColors: { bug: 'd73a4a' },
+      assigneeAvatars: { ada: 'https://avatars/ada' },
+    }
+    const merged = mergeObservedIssue(existing, observed)
+    expect(merged.changed).toBe(true)
+    expect(merged.items[0].labelColors).toEqual({ bug: 'd73a4a' })
+    expect(merged.items[0].assigneeAvatars).toEqual({ ada: 'https://avatars/ada' })
   })
 })

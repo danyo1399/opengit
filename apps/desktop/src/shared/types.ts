@@ -535,7 +535,11 @@ export interface Issue {
   createdAt: number
   updatedAt: number
   labels: string[]
+  /** 6-digit hex color (without `#`) keyed by label name, when provided by the service. */
+  labelColors?: Record<string, string>
   assignees: string[]
+  /** Avatar URLs keyed by assignee login/display name, when provided by the service. */
+  assigneeAvatars?: Record<string, string>
   /** Number of comments on the issue, when the service reports it in list responses. */
   commentCount?: number
   /** Number of positive reactions / upvotes on the issue, when the service reports it in list responses. */
@@ -560,8 +564,45 @@ export interface IssueDetails extends Issue {
   isAssignee: boolean
   /** Why the comments could not be read, when the rest of it could; unset when they were. */
   commentsUnavailable?: string
+  /** Service-specific status or list name (e.g. "In Progress", "Doing") when distinct from generic open/closed. */
+  statusName?: string
   /** The other states it may be moved to, where the service tells of them for its type; unset where it does not. */
   states?: string[]
+}
+
+/** Fields that can be updated on an issue or work item. Only defined fields are applied. */
+export interface UpdateIssueInput {
+  title?: string
+  body?: string
+  labels?: string[]
+  assignees?: string[]
+}
+
+/** One label option offered when editing an issue's labels. */
+export interface IssueLabelOption {
+  name: string
+  color?: string
+  description?: string
+}
+
+/** One assignee option offered when editing an issue's assignees. */
+export interface IssueAssigneeOption {
+  id: string
+  label: string
+  secondary?: string
+  avatarUrl?: string
+}
+
+/** Available labels and assignees for editing an issue, plus provider-specific constraints. */
+export interface IssueEditOptions {
+  labels: IssueLabelOption[]
+  assignees: IssueAssigneeOption[]
+  /** True when the service allows at most one assignee (e.g. Jira, Azure DevOps). */
+  singleAssignee?: boolean
+  /** True when users can type new label names not yet in `labels`. */
+  allowCustomLabels?: boolean
+  /** True when users can enter an assignee string manually if not listed. */
+  allowCustomAssignees?: boolean
 }
 
 /** One GitHub host that may be used, and the account in use there: null where `gh` is signed out, or unsure. */

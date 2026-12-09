@@ -8,7 +8,7 @@ import { execFile } from 'node:child_process'
 import { logProcess } from './log'
 import { adfToMarkdown } from '../shared/adf'
 import type { JiraApi } from '../shared/api'
-import { commentCreateArgs, commentListArgs, createArgs, normalizeJiraBaseUrl, numberOf, searchArgs, viewArgs } from '../shared/jira'
+import { commentCreateArgs, commentListArgs, createArgs, editArgs, normalizeJiraBaseUrl, numberOf, searchArgs, viewArgs } from '../shared/jira'
 import type { Issue, IssueComment, IssueDetails, JiraAccount } from '../shared/types'
 import type { JiraAccountStore, StoredJiraAccount } from './jiraAccounts'
 import * as jiraClient from './jiraClient'
@@ -70,7 +70,9 @@ export function toIssue(item: JiraItem, fallbackSite = ''): Issue {
   const status = (identity(fields.status) ?? {}) as { name?: string; displayName?: string; statusCategory?: { key?: unknown } }
   const closed = status.statusCategory?.key === 'done' || /^(?:done|closed|resolved|complete[d]?|finished)$/i.test(status.name ?? status.displayName ?? '')
   const creator = identity(fields.creator) ?? identity(fields.reporter)
-  const assignee = identity(fields.assignee)?.displayName
+  const assignee = identity(fields.assignee)
+  const assigneeName = assignee?.displayName
+  const assigneeAvatar = assignee?.avatarUrls?.['48x48'] ?? ''
   const key = item.key ?? ''
   const itemSite = siteOf(item.self) || fallbackSite
   const commentTotal = (fields.comment as { total?: unknown } | null)?.total
@@ -86,7 +88,8 @@ export function toIssue(item: JiraItem, fallbackSite = ''): Issue {
     createdAt: when(fields.created),
     updatedAt: when(fields.updated),
     labels: names(fields.labels),
-    assignees: assignee ? [assignee] : [],
+    assignees: assigneeName ? [assigneeName] : [],
+    ...(assigneeName && assigneeAvatar ? { assigneeAvatars: { [assigneeName]: assigneeAvatar } } : {}),
     ...(typeof commentTotal === 'number' ? { commentCount: commentTotal } : {}),
   }
 }
@@ -147,6 +150,8 @@ export function toIssueDetails(
   const fields = item.fields ?? {}
   const creator = identity(fields.creator) ?? identity(fields.reporter)
   const assignee = identity(fields.assignee)
+  const status = (identity(fields.status) ?? {}) as { name?: string; displayName?: string }
+  const statusName = text(status.name) || text(status.displayName)
   return {
     ...issue,
     url: page,
@@ -154,6 +159,7 @@ export function toIssueDetails(
     comments: parseComments(JSON.stringify(comments ?? null), page),
     isAuthor: options ? matchesUser(creator, options.accountId, options.displayName) : false,
     isAssignee: options ? matchesUser(assignee, options.accountId, options.displayName) : false,
+    ...(statusName ? { statusName } : {}),
     ...(options?.states && options.states.length > 0 ? { states: options.states } : {}),
   }
 }
@@ -385,6 +391,43 @@ export function createJiraApi(options?: {
       }
       const output = await acli(createArgs(input))
       return view(createdKey(`${output.stdout}\n${output.stderr}`))
+    },
+
+    async updateWorkItem(key, input) {
+      if (!isWorkItemKey(key)) throw new Error(`"${key}" is not the key of a work item.`)
+      const stored = await activeAccount()
+      if (stored) {
+        await runWithToken(stored, (cred) => jiraClient.updateWorkItem(cred, key, input))
+        return view(key)
+      }
+      const args = editArgs(key, input)
+      if (args.length > 0) await acli(args)
+      return view(key)
+    },
+
+    async workItemEditOptions(key) {
+      if (!isWorkItemKey(key)) throw new Error(`"${key}" is not the key of a work item.`)
+      const stored = await activeAccount()
+      if (!stored) {
+        return {
+          labels: [],
+          assignees: [],
+          singleAssignee: true,
+          allowCustomLabels: true,
+          allowCustomAssignees: true,
+        }
+      }
+      const [labels, assignees] = await Promise.all([
+        runWithToken(stored, (cred) => jiraClient.listLabels(cred)).catch(() => []),
+        runWithToken(stored, (cred) => jiraClient.listAssignableUsers(cred, key)).catch(() => []),
+      ])
+      return {
+        labels,
+        assignees,
+        singleAssignee: true,
+        allowCustomLabels: true,
+        allowCustomAssignees: false,
+      }
     },
   }
 }

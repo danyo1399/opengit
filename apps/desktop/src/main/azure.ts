@@ -36,6 +36,7 @@ import type {
   IssueDetails,
   PullRequest,
   PullRequestCollaborator,
+  UpdateIssueInput,
 } from '../shared/types'
 import { findExecutable } from './tooling'
 import { gathered } from './concurrency'
@@ -161,7 +162,8 @@ export function toIssue(item: AzureWorkItem, repo: AzureRepo): Issue {
   const state = text(field(item, 'System.State'))
   const closed = isWorkItemClosed(state)
   // Assigned to one person at most.
-  const assignee = identity(field(item, 'System.AssignedTo'))?.displayName
+  const assignee = identity(field(item, 'System.AssignedTo'))
+  const assigneeName = assignee?.displayName
   return {
     number: item.id,
     title: text(field(item, 'System.Title')),
@@ -177,7 +179,8 @@ export function toIssue(item: AzureWorkItem, repo: AzureRepo): Issue {
       .split(';')
       .map((label) => label.trim())
       .filter(Boolean),
-    assignees: assignee ? [assignee] : [],
+    assignees: assigneeName ? [assigneeName] : [],
+    ...(assigneeName && assignee?.imageUrl ? { assigneeAvatars: { [assigneeName]: assignee.imageUrl } } : {}),
   }
 }
 
@@ -246,8 +249,38 @@ export function toIssueDetails(item: AzureWorkItem, comments: unknown, repo: Azu
     comments: commentsOf(comments, azureWorkItemPage(repo, item.id)),
     isAuthor: identity(field(item, 'System.CreatedBy'))?.id === me,
     isAssignee: identity(field(item, 'System.AssignedTo'))?.id === me,
+    ...(current ? { statusName: current } : {}),
     ...(states.length > 0 ? { states: statesToMoveTo(type, states, current) } : {}),
   }
+}
+
+/** Build the `az boards work-item update` CLI arguments for `input`. Pure. */
+export function workItemUpdateArgs(org: string, number: number, input: UpdateIssueInput): string[] {
+  if (input.title !== undefined && !input.title.trim()) {
+    throw new Error('Work item title cannot be empty.')
+  }
+  const args: string[] = ['boards', 'work-item', 'update', '--id', String(number)]
+  let changed = false
+  if (input.title !== undefined) {
+    args.push('--title', input.title.trim())
+    changed = true
+  }
+  if (input.body !== undefined) {
+    args.push('--description', input.body)
+    changed = true
+  }
+  if (input.assignees !== undefined) {
+    args.push('--assigned', input.assignees[0]?.trim() ?? '')
+    changed = true
+  }
+  if (input.labels !== undefined) {
+    const tags = [...new Set(input.labels.map((item) => item.trim()).filter(Boolean))].join('; ')
+    args.push('--fields', `System.Tags=${tags}`)
+    changed = true
+  }
+  if (!changed) return []
+  args.push('--org', org, '--output', 'none')
+  return args
 }
 
 /** Who is signed in, from what the service says of the connection. Nobody, where it says nobody does. Pure. */
@@ -856,6 +889,31 @@ export function createAzureApi(context: AzureContext = {}): AzureApi {
       if (credential) await azureClient.updateWorkItemState(credential, repo, number, state)
       else await az(['boards', 'work-item', 'update', '--id', String(number), '--state', state, '--org', repo.organization, '--output', 'none'])
       return view(repoPath, number)
+    },
+
+    async updateIssue(repoPath, number, input) {
+      if (!Number.isInteger(number) || number <= 0) throw new Error(`"${number}" is not the number of a work item.`)
+      const { repo, credential } = await connected(repoPath)
+      if (credential) {
+        await azureClient.updateWorkItem(credential, repo, number, input)
+      } else {
+        const args = workItemUpdateArgs(repo.organization, number, input)
+        if (args.length > 0) await az(args)
+      }
+      return view(repoPath, number)
+    },
+
+    async issueEditOptions(repoPath, number) {
+      if (!Number.isInteger(number) || number <= 0) throw new Error(`"${number}" is not the number of a work item.`)
+      const { repo, credential } = await connected(repoPath)
+      const labels = credential ? await azureClient.listWorkItemTags(credential, repo).catch(() => []) : []
+      return {
+        labels,
+        assignees: [],
+        singleAssignee: true,
+        allowCustomLabels: true,
+        allowCustomAssignees: true,
+      }
     },
 
     /** The active pull requests of several repositories, for the Launchpad. */

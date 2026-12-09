@@ -151,7 +151,8 @@ describe('Jira work items, through the acli CLI', () => {
     await page.getByTestId('jira-TEAM-7').click()
     const view = page.getByTestId('issue-view')
     await view.waitFor()
-    expect(await page.getByTestId('issue-title').innerText()).toBe('TEAM-7 Nothing works')
+    expect(await page.getByTestId('issue-key').innerText()).toBe('TEAM-7')
+    expect(await page.getByTestId('issue-title').innerText()).toBe('Nothing works')
     expect(await page.getByTestId('issue-state').innerText()).toBe('Open')
     expect(await view.innerText()).toContain('Linus T opened this')
     const body = view.locator('.og-markdown').first()
@@ -181,7 +182,8 @@ describe('Jira work items, through the acli CLI', () => {
     await form.getByLabel('Summary', { exact: true }).fill('Add a dark theme')
     await form.getByLabel('Description').fill('Preferably **blue**.')
     await form.getByRole('button', { name: 'Create work item' }).click()
-    await expect.poll(() => page.getByTestId('issue-title').innerText()).toBe('TEAM-8 Add a dark theme')
+    await expect.poll(() => page.getByTestId('issue-key').innerText()).toBe('TEAM-8')
+    await expect.poll(() => page.getByTestId('issue-title').innerText()).toBe('Add a dark theme')
 
     // Asked of the tool as its reference documents it.
     const log = await asked(fixture)
@@ -375,7 +377,8 @@ describe('Jira work items, through a PAT token', () => {
     await own.click()
     const view = page.getByTestId('issue-view')
     await view.waitFor()
-    expect(await page.getByTestId('issue-title').innerText()).toBe('TEAM-7 Nothing works')
+    expect(await page.getByTestId('issue-key').innerText()).toBe('TEAM-7')
+    expect(await page.getByTestId('issue-title').innerText()).toBe('Nothing works')
     expect(await view.innerText()).toContain('It does not work at all.')
     await page.getByLabel('Write a comment').fill('Verified via PAT')
     await page.getByTestId('issue-comment-send').click()
@@ -392,7 +395,8 @@ describe('Jira work items, through a PAT token', () => {
     await createDialog.getByLabel('Summary', { exact: true }).fill('Add PAT support')
     await createDialog.getByLabel('Description').fill('Created from E2E test')
     await createDialog.getByRole('button', { name: 'Create work item' }).click()
-    await expect.poll(() => page.getByTestId('issue-title').innerText()).toBe('TEAM-8 Add PAT support')
+    await expect.poll(() => page.getByTestId('issue-key').innerText()).toBe('TEAM-8')
+    await expect.poll(() => page.getByTestId('issue-title').innerText()).toBe('Add PAT support')
 
     // Check Launchpad > My issues tab lists Jira issues.
     await page.getByRole('tab', { name: 'Launchpad' }).click()

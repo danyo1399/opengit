@@ -5,7 +5,7 @@
  */
 import type { TrelloApi } from '../shared/api'
 import { cardPage, isCardId, searchPath } from '../shared/trello'
-import type { Issue, IssueComment, IssueDetails } from '../shared/types'
+import type { Issue, IssueAssigneeOption, IssueComment, IssueDetails, IssueLabelOption } from '../shared/types'
 
 /** Where the API is answered: the service's own address, unless set otherwise, as the tests do for a stand-in. */
 const API = process.env.TRELLO_API_URL ?? 'https://api.trello.com/1'
@@ -15,9 +15,34 @@ const NOT_SET =
 
 /** A member as the API tells of one. */
 interface TrelloMember {
+  id?: string
   username?: string
   fullName?: string
   avatarUrl?: string
+}
+
+const TRELLO_LABEL_COLORS: Record<string, string> = {
+  green: '4bce97',
+  yellow: 'f5cd47',
+  orange: 'fea362',
+  red: 'f87168',
+  purple: '9f8fef',
+  blue: '579dff',
+  sky: '6cc3e0',
+  lime: '94c748',
+  pink: 'e774bb',
+  black: '8590a2',
+}
+
+function trelloLabelHex(color: string | null | undefined): string | undefined {
+  if (!color) return undefined
+  const base = color.trim().toLowerCase().replace(/_(?:dark|light)$/, '')
+  return TRELLO_LABEL_COLORS[base]
+}
+
+function trelloMemberAvatar(avatarUrl: string | undefined): string {
+  if (!avatarUrl || !/^https?:\/\//i.test(avatarUrl)) return ''
+  return /\.(?:png|jpe?g|gif|webp)(?:\?.*)?$/i.test(avatarUrl) ? avatarUrl : `${avatarUrl.replace(/\/+$/, '')}/50.png`
 }
 
 /** A label as the API's definition has it; shown by its name, where it has one. */
@@ -60,6 +85,24 @@ const when = (time: string | undefined): number => (time ? Date.parse(time) : 0)
 /** An issue as the app shows one. A card's name to the app is its short link, as Trello names it; its id is kept for what is asked of the API. */
 export function toIssue(card: TrelloCard): Issue {
   const key = (cardPage(card).split('/').pop() ?? '') || card.id
+  const labelColors: Record<string, string> = {}
+  const labels: string[] = []
+  for (const label of card.labels ?? []) {
+    const name = label.name ?? ''
+    if (!name) continue
+    labels.push(name)
+    const hex = trelloLabelHex(label.color)
+    if (hex) labelColors[name] = hex
+  }
+  const assigneeAvatars: Record<string, string> = {}
+  const assignees: string[] = []
+  for (const member of card.members ?? []) {
+    const name = member.fullName ?? member.username ?? ''
+    if (!name) continue
+    assignees.push(name)
+    const avatar = trelloMemberAvatar(member.avatarUrl)
+    if (avatar) assigneeAvatars[name] = avatar
+  }
   return {
     number: 0,
     key,
@@ -73,8 +116,10 @@ export function toIssue(card: TrelloCard): Issue {
     url: cardPage(card),
     createdAt: 0,
     updatedAt: when(card.dateLastActivity),
-    labels: (card.labels ?? []).map((label) => label.name ?? '').filter(Boolean),
-    assignees: (card.members ?? []).map((member) => member.fullName ?? member.username ?? '').filter(Boolean),
+    labels,
+    ...(Object.keys(labelColors).length > 0 ? { labelColors } : {}),
+    assignees,
+    ...(Object.keys(assigneeAvatars).length > 0 ? { assigneeAvatars } : {}),
     ...(typeof card.badges?.comments === 'number' ? { commentCount: card.badges.comments } : {}),
   }
 }
@@ -95,7 +140,15 @@ export function commentsOf(actions: unknown, page: string): IssueComment[] {
 
 /** A card with what it says and what was said about it. */
 export function toIssueDetails(card: TrelloCard, actions: unknown): IssueDetails {
-  return { ...toIssue(card), body: card.desc ?? '', comments: commentsOf(actions, cardPage(card)), isAuthor: false, isAssignee: false }
+  const statusName = card.list?.name?.trim() || undefined
+  return {
+    ...toIssue(card),
+    body: card.desc ?? '',
+    comments: commentsOf(actions, cardPage(card)),
+    isAuthor: false,
+    isAssignee: false,
+    ...(statusName ? { statusName } : {}),
+  }
 }
 
 /** The cards in what a search answered: in an object of `cards`, as the API answers, or in a list, as its definition says. Pure. */
@@ -198,6 +251,91 @@ export function createTrelloApi(): TrelloApi {
       const params = new URLSearchParams({ name: input.title, desc: input.body, idList: to.id, pos: 'bottom' })
       const made = (await call(`/cards?${params}`, { method: 'POST' })) as TrelloCard
       return view(made.id)
+    },
+
+    async updateCard(id, input) {
+      const cardId = await card(id)
+      if (input.title !== undefined && !input.title.trim()) {
+        throw new Error('Card name cannot be empty.')
+      }
+      const params = new URLSearchParams()
+      if (input.title !== undefined) params.set('name', input.title.trim())
+      if (input.body !== undefined) params.set('desc', input.body)
+      if (input.labels !== undefined || input.assignees !== undefined) {
+        const found = (await call(`/cards/${cardId}?fields=idBoard`)) as TrelloCard
+        const [boardLabels, boardMembers] = await Promise.all([
+          input.labels !== undefined && found.idBoard
+            ? (call(`/boards/${found.idBoard}/labels?limit=100`) as Promise<TrelloLabel[]>)
+            : Promise.resolve([]),
+          input.assignees !== undefined && found.idBoard
+            ? (call(`/boards/${found.idBoard}/members?fields=id,username,fullName,avatarUrl`) as Promise<TrelloMember[]>)
+            : Promise.resolve([]),
+        ])
+        if (input.labels !== undefined) {
+          const wanted = new Set(input.labels.map((item) => item.trim().toLowerCase()).filter(Boolean))
+          const labelIds = boardLabels
+            .filter((item) => item.id && item.name && wanted.has(item.name.trim().toLowerCase()))
+            .map((item) => item.id!)
+          params.set('idLabels', labelIds.join(','))
+        }
+        if (input.assignees !== undefined) {
+          const wanted = new Set(input.assignees.map((item) => item.trim().toLowerCase()).filter(Boolean))
+          const memberIds = boardMembers
+            .filter(
+              (member) =>
+                member.id &&
+                (wanted.has(member.id.toLowerCase()) ||
+                  (member.fullName && wanted.has(member.fullName.toLowerCase())) ||
+                  (member.username && wanted.has(member.username.toLowerCase()))),
+            )
+            .map((member) => member.id!)
+          params.set('idMembers', memberIds.join(','))
+        }
+      }
+      if ([...params.keys()].length > 0) {
+        await call(`/cards/${cardId}?${params}`, { method: 'PUT' })
+      }
+      return view(cardId)
+    },
+
+    async cardEditOptions(id) {
+      const cardId = await card(id)
+      const found = (await call(`/cards/${cardId}?fields=idBoard`)) as TrelloCard
+      if (!found.idBoard) {
+        return { labels: [], assignees: [], singleAssignee: false, allowCustomLabels: false, allowCustomAssignees: false }
+      }
+      const [boardLabels, boardMembers] = await Promise.all([
+        call(`/boards/${found.idBoard}/labels?limit=100`).catch(() => []) as Promise<TrelloLabel[]>,
+        call(`/boards/${found.idBoard}/members?fields=id,username,fullName,avatarUrl`).catch(() => []) as Promise<TrelloMember[]>,
+      ])
+      const labels: IssueLabelOption[] = (Array.isArray(boardLabels) ? boardLabels : [])
+        .filter((item): item is TrelloLabel & { name: string } => typeof item?.name === 'string' && item.name.trim().length > 0)
+        .map((item) => {
+          const hex = trelloLabelHex(item.color)
+          return { name: item.name.trim(), ...(hex ? { color: hex } : {}) }
+        })
+        .sort((a, b) => a.name.localeCompare(b.name))
+      const assignees: IssueAssigneeOption[] = (Array.isArray(boardMembers) ? boardMembers : [])
+        .filter((member): member is TrelloMember & { id: string } => typeof member?.id === 'string' && member.id.length > 0)
+        .map((member) => {
+          const label = member.fullName?.trim() || member.username?.trim() || member.id
+          const secondary = member.username && member.username !== label ? `@${member.username}` : undefined
+          const avatarUrl = trelloMemberAvatar(member.avatarUrl)
+          return {
+            id: member.id,
+            label,
+            ...(secondary ? { secondary } : {}),
+            ...(avatarUrl ? { avatarUrl } : {}),
+          }
+        })
+        .sort((a, b) => a.label.localeCompare(b.label))
+      return {
+        labels,
+        assignees,
+        singleAssignee: false,
+        allowCustomLabels: false,
+        allowCustomAssignees: false,
+      }
     },
   }
 }

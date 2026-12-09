@@ -267,8 +267,8 @@ export interface GhIssue {
   url: string
   createdAt: string
   updatedAt: string
-  labels: { name: string }[]
-  assignees: { login: string }[]
+  labels: { name: string; color?: string }[]
+  assignees: { login: string; avatarUrl?: string }[]
   commentCount?: number
   reactionCount?: number
   body?: string
@@ -276,6 +276,21 @@ export interface GhIssue {
 }
 
 function toIssue(issue: GhIssue): Issue {
+  const labelColors: Record<string, string> = {}
+  const labels: string[] = []
+  for (const label of issue.labels ?? []) {
+    if (!label?.name) continue
+    labels.push(label.name)
+    const cleanColor = typeof label.color === 'string' ? label.color.trim().replace(/^#/, '') : ''
+    if (/^[0-9a-fA-F]{6}$/.test(cleanColor)) labelColors[label.name] = cleanColor.toLowerCase()
+  }
+  const assigneeAvatars: Record<string, string> = {}
+  const assignees: string[] = []
+  for (const assignee of issue.assignees ?? []) {
+    if (!assignee?.login) continue
+    assignees.push(assignee.login)
+    if (typeof assignee.avatarUrl === 'string' && assignee.avatarUrl) assigneeAvatars[assignee.login] = assignee.avatarUrl
+  }
   return {
     number: issue.number,
     title: issue.title,
@@ -286,8 +301,10 @@ function toIssue(issue: GhIssue): Issue {
     url: issue.url,
     createdAt: Date.parse(issue.createdAt),
     updatedAt: Date.parse(issue.updatedAt),
-    labels: (issue.labels ?? []).map((label) => label.name),
-    assignees: (issue.assignees ?? []).map((assignee) => assignee.login),
+    labels,
+    ...(Object.keys(labelColors).length > 0 ? { labelColors } : {}),
+    assignees,
+    ...(Object.keys(assigneeAvatars).length > 0 ? { assigneeAvatars } : {}),
     ...(typeof issue.commentCount === 'number' ? { commentCount: issue.commentCount } : {}),
     ...(typeof issue.reactionCount === 'number' ? { reactionCount: issue.reactionCount } : {}),
   }
@@ -1155,6 +1172,21 @@ export function createGitHubApi(context: GitHubContext = {}): GitHubApi {
       if (credential) await client.setIssueState(credential, slug, number, state)
       else await gh(['issue', state === 'closed' ? 'close' : 'reopen', String(number), '--repo', slug])
       return viewForSlug(slug, number)
+    },
+
+    async updateIssue(repoPath, number, input) {
+      if (!Number.isInteger(number) || number <= 0) throw new Error(`"${number}" is not the number of an issue.`)
+      const slug = await repoSlug(repoPath)
+      if (!slug) throw new Error('This repository is not hosted on GitHub.')
+      await client.updateIssue(await requesterFor(hostOf(slug)), slug, number, input)
+      return viewForSlug(slug, number)
+    },
+
+    async issueEditOptions(repoPath, number) {
+      if (!Number.isInteger(number) || number <= 0) throw new Error(`"${number}" is not the number of an issue.`)
+      const slug = await repoSlug(repoPath)
+      if (!slug) throw new Error('This repository is not hosted on GitHub.')
+      return client.listIssueEditOptions(await requesterFor(hostOf(slug)), slug)
     },
 
     async listWorkflowRuns(repoPath, branch) {

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { gitlabHostOf, gitlabPage, gitlabRepo, mergeRequestListArgs, mergeRequestQuery, type GitLabQuery } from '../src/shared/gitlab'
-import { parseGlabHosts, toIssue, toIssueDetails, toPullRequest } from '../src/main/gitlab'
+import { issueUpdateCalls, parseGlabHosts, toIssue, toIssueDetails, toPullRequest } from '../src/main/gitlab'
 
 describe('gitlabRepo', () => {
   it('names a repository anywhere on GitLab by its full address, from the HTTPS, SSH or git form of it', () => {
@@ -270,5 +270,54 @@ describe('what glab answers', () => {
     expect(toIssue({ ...issue, state: 'closed', closed_at: '2026-11-21T10:00:00Z' }).state).toBe('closed')
     // Without its notes asked for, none.
     expect(toIssueDetails({ ...issue, Notes: undefined }, 'ada').comments).toEqual([])
+  })
+
+  it('builds glab issue update invocations for title, description, labels, and assignees', () => {
+    expect(() => issueUpdateCalls('https://gitlab.com/acme/widget', 7, { title: '  ' }, { labels: [], assignees: [] })).toThrow(
+      'Issue title cannot be empty.',
+    )
+
+    expect(
+      issueUpdateCalls(
+        'https://gitlab.com/acme/widget',
+        7,
+        { title: 'Renamed', body: 'New body', labels: ['ui', 'bug'], assignees: ['ada', 'grace'] },
+        { labels: ['bug', 'stale'], assignees: ['ada'] },
+      ),
+    ).toEqual([
+      [
+        'issue',
+        'update',
+        '7',
+        '--repo',
+        'https://gitlab.com/acme/widget',
+        '--title',
+        'Renamed',
+        '--description',
+        'New body',
+        '--label',
+        'ui',
+        '--unlabel',
+        'stale',
+        '--assignee',
+        'grace',
+      ],
+    ])
+
+    // Replacing assignees when one is removed emits --unassign first, then assigns the target list.
+    expect(
+      issueUpdateCalls('https://gitlab.com/acme/widget', 7, { assignees: ['grace'] }, { labels: [], assignees: ['ada', 'linus'] }),
+    ).toEqual([
+      ['issue', 'update', '7', '--repo', 'https://gitlab.com/acme/widget', '--unassign'],
+      ['issue', 'update', '7', '--repo', 'https://gitlab.com/acme/widget', '--assignee', 'grace'],
+    ])
+
+    // Clearing all assignees emits --unassign once.
+    expect(
+      issueUpdateCalls('https://gitlab.com/acme/widget', 7, { assignees: [] }, { labels: [], assignees: ['ada'] }),
+    ).toEqual([['issue', 'update', '7', '--repo', 'https://gitlab.com/acme/widget', '--unassign']])
+
+    // No-op when nothing changed.
+    expect(issueUpdateCalls('https://gitlab.com/acme/widget', 7, { labels: ['bug'] }, { labels: ['bug'], assignees: [] })).toEqual([])
   })
 })

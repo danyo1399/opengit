@@ -7,6 +7,7 @@ import {
   commentCreateArgs,
   commentListArgs,
   createArgs,
+  editArgs,
   normalizeJiraBaseUrl,
   numberOf,
   searchArgs,
@@ -396,6 +397,18 @@ describe('Jira REST client via PAT / API token', () => {
           },
         })
       }
+      if (req.url === '/rest/api/3/issue/TEAM-7' && req.method === 'PUT') {
+        return res.json(204, {})
+      }
+      if (req.url === '/rest/api/3/user/assignable/search?issueKey=TEAM-7&maxResults=50' && req.method === 'GET') {
+        return res.json(200, [
+          { accountId: 'acc-ada', displayName: 'Ada Lovelace', emailAddress: 'ada@acme.com', avatarUrls: { '48x48': 'https://avatars/ada' } },
+          { accountId: 'acc-linus', displayName: 'Linus T' },
+        ])
+      }
+      if (req.url === '/rest/api/3/label?maxResults=100' && req.method === 'GET') {
+        return res.json(200, { values: ['backend', 'frontend'] })
+      }
       if (req.url === '/rest/api/3/issue/TEAM-7/comment?maxResults=200' && req.method === 'GET') {
         return res.json(200, { comments })
       }
@@ -455,7 +468,30 @@ describe('Jira REST client via PAT / API token', () => {
     expect((searchReq?.body as { fields: string[] }).fields).toContain('summary')
 
     const viewed = await api.viewWorkItem('TEAM-7')
-    expect(viewed).toMatchObject({ isAuthor: true, isAssignee: true, body: 'Cloud description', states: ['Done'] })
+    expect(viewed).toMatchObject({ isAuthor: true, isAssignee: true, body: 'Cloud description', statusName: 'In Progress', states: ['Done'] })
+
+    const editOpts = await api.workItemEditOptions('TEAM-7')
+    expect(editOpts).toEqual({
+      labels: [{ name: 'backend' }, { name: 'frontend' }],
+      assignees: [
+        { id: 'acc-ada', label: 'Ada Lovelace', secondary: 'ada@acme.com', avatarUrl: 'https://avatars/ada' },
+        { id: 'acc-linus', label: 'Linus T' },
+      ],
+      singleAssignee: true,
+      allowCustomLabels: true,
+      allowCustomAssignees: false,
+    })
+
+    await api.updateWorkItem('TEAM-7', { title: 'Updated cloud issue', body: 'Updated body', labels: ['backend'], assignees: ['acc-linus'] })
+    const putReq = requests.find((r) => r.url === '/rest/api/3/issue/TEAM-7' && r.method === 'PUT')
+    expect(putReq?.body).toEqual({
+      fields: {
+        summary: 'Updated cloud issue',
+        description: textToAdf('Updated body'),
+        labels: ['backend'],
+        assignee: { accountId: 'acc-linus' },
+      },
+    })
 
     const commented = await api.commentOnWorkItem('TEAM-7', 'Adding ADF note')
     expect(commented.comments).toHaveLength(2)
@@ -503,6 +539,12 @@ describe('Jira REST client via PAT / API token', () => {
           fields: { summary: 'Server task', status: { name: 'Open' }, description: 'Plain text description' },
         })
       }
+      if (req.url === '/jira/rest/api/2/issue/OPS-5' && req.method === 'PUT') {
+        return res.json(204, {})
+      }
+      if (req.url === '/jira/rest/api/2/user/assignable/search?issueKey=OPS-5&maxResults=50' && req.method === 'GET') {
+        return res.json(200, [{ name: 'ada', displayName: 'Ada Server' }])
+      }
       if (req.url === '/jira/rest/api/2/issue/OPS-5/comment?maxResults=200') return res.json(200, { comments: [] })
       if (req.url === '/jira/rest/api/2/issue/OPS-5/transitions') return res.json(200, { transitions: [] })
       if (req.url === '/jira/rest/api/2/issue/OPS-5/comment' && req.method === 'POST') return res.json(201, { id: '10' })
@@ -540,6 +582,33 @@ describe('Jira REST client via PAT / API token', () => {
     await api.createWorkItem({ project: 'OPS', type: 'Task', title: 'New', body: 'Plain desc' })
     const createPost = requests.find((r) => r.url === '/jira/rest/api/2/issue' && r.method === 'POST')
     expect((createPost?.body as { fields: { description: unknown } }).fields.description).toBe('Plain desc')
+
+    await api.updateWorkItem('OPS-5', { title: 'Updated server task', body: 'Plain updated', assignees: [] })
+    const v2Put = requests.find((r) => r.url === '/jira/rest/api/2/issue/OPS-5' && r.method === 'PUT')
+    expect(v2Put?.body).toEqual({
+      fields: {
+        summary: 'Updated server task',
+        description: 'Plain updated',
+        assignee: null,
+      },
+    })
+    expect(editArgs('TEAM-7', { title: 'New summary', body: 'Desc', labels: ['bug'], assignees: ['ada'] })).toEqual([
+      'jira',
+      'workitem',
+      'edit',
+      '--key',
+      'TEAM-7',
+      '--yes',
+      '--summary',
+      'New summary',
+      '--description',
+      'Desc',
+      '--labels',
+      'bug',
+      '--assignee',
+      'ada',
+    ])
+    expect(editArgs('TEAM-7', { assignees: [] })).toEqual(['jira', 'workitem', 'edit', '--key', 'TEAM-7', '--yes', '--remove-assignee'])
 
     // Token revoked -> 401 marks account refused and emits change event
     revoked = true

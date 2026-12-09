@@ -92,8 +92,21 @@ async function standInGitHub() {
   /** What has been done to issues, by number, as GitHub would keep it. */
   const issueMap = new Map<
     number,
-    { title: string; body: string; bodyHTML: string; state: string; comments: Record<string, unknown>[] }
+    {
+      title: string
+      body: string
+      bodyHTML: string
+      state: string
+      labels: { name: string; color?: string }[]
+      assignees: { login: string; avatarUrl?: string }[]
+      comments: Record<string, unknown>[]
+    }
   >()
+  const labelCatalog = [
+    { name: 'bug', color: 'd73a4a', description: 'Something is broken' },
+    { name: 'enhancement', color: 'a2eeef', description: 'New feature' },
+    { name: 'ui', color: '0e8a16', description: 'User interface' },
+  ]
   const issueOf = (number: number) => {
     if (!issueMap.has(number)) {
       issueMap.set(number, {
@@ -101,6 +114,8 @@ async function standInGitHub() {
         body: 'Initial issue body.',
         bodyHTML: '<p>Initial issue body.</p>',
         state: 'OPEN',
+        labels: [{ name: 'bug', color: 'd73a4a' }],
+        assignees: [{ login: 'ada', avatarUrl: '' }],
         comments: [],
       })
     }
@@ -115,6 +130,8 @@ async function standInGitHub() {
       state: current.state,
       body: current.body,
       bodyHTML: current.bodyHTML,
+      labels: { nodes: current.labels },
+      assignees: { nodes: current.assignees },
       comments: { nodes: current.comments },
     }
   }
@@ -178,9 +195,41 @@ async function standInGitHub() {
         return json(201, { full_name: `${owner}/${name}`, name, owner: { login: owner }, private: parsed.private, clone_url: created.get(name) ?? `https://github.com/${owner}/${name}.git`, ssh_url: `git@github.com:${owner}/${name}.git` })
       }
       if (url.startsWith('/repos/octocat/demo/forks')) return json(200, [{ full_name: 'linus/demo', name: 'demo', owner: { login: 'linus' }, clone_url: 'https://github.com/linus/demo.git', ssh_url: 'git@github.com:linus/demo.git' }])
+      if (url.startsWith('/repos/octocat/demo/labels') && method === 'GET') return json(200, labelCatalog)
+      if (url.startsWith('/repos/octocat/demo/assignees') && method === 'GET') {
+        return json(200, [
+          { login: 'ada', avatar_url: '' },
+          { login: 'grace', avatar_url: '' },
+          { login: 'linus', avatar_url: '' },
+        ])
+      }
       const acting = /^\/repos\/octocat\/demo\/(issues|pulls)\/(\d+)(\/\w+)?$/.exec(url)
       if (acting && method !== 'GET') {
-        const pr = of(Number(acting[2]))
+        const number = Number(acting[2])
+        if (acting[1] === 'issues' && method === 'PATCH' && !acting[3]) {
+          const item = issueOf(number)
+          if (typeof parsed.title === 'string') item.title = parsed.title
+          if (typeof parsed.body === 'string') {
+            item.body = parsed.body
+            item.bodyHTML = `<p>${parsed.body}</p>`
+          }
+          if (Array.isArray(parsed.labels)) {
+            item.labels = parsed.labels
+              .filter((name): name is string => typeof name === 'string')
+              .map((name) => {
+                const found = labelCatalog.find((entry) => entry.name === name)
+                return found ? { name: found.name, color: found.color } : { name }
+              })
+          }
+          if (Array.isArray(parsed.assignees)) {
+            item.assignees = parsed.assignees
+              .filter((login): login is string => typeof login === 'string')
+              .map((login) => ({ login, avatarUrl: '' }))
+          }
+          if (parsed.state) item.state = parsed.state === 'closed' ? 'CLOSED' : 'OPEN'
+          return json(200, {})
+        }
+        const pr = of(number)
         if (acting[3] === '/comments') pr.comments.push({ author: { login: 'ada', avatarUrl: '' }, body: parsed.body, createdAt: new Date().toISOString(), url: 'u', isMinimized: false })
         if (acting[3] === '/reviews') pr.reviews.push({ author: { login: 'ada', avatarUrl: '' }, state: parsed.event === 'APPROVE' ? 'APPROVED' : parsed.event === 'REQUEST_CHANGES' ? 'CHANGES_REQUESTED' : 'COMMENTED', body: parsed.body ?? '', submittedAt: new Date().toISOString(), url: 'r' })
         if (acting[3] === '/merge') pr.state = 'MERGED'
@@ -211,7 +260,26 @@ async function standInGitHub() {
         const q = String(parsed.variables?.q ?? '')
         return json(200, { data: { search: { nodes: q.includes('review-requested:@me') ? [{ number: 2 }] : [] } } })
       }
-      if (query.includes('issues(')) return json(200, { data: { repository: { issues: { nodes: [{ ...ISSUE, title: issueOf(7).title, state: issueOf(7).state }] } } } })
+      if (query.includes('issues(')) {
+        const current = issueOf(7)
+        return json(200, {
+          data: {
+            repository: {
+              issues: {
+                nodes: [
+                  {
+                    ...ISSUE,
+                    title: current.title,
+                    state: current.state,
+                    labels: { nodes: current.labels },
+                    assignees: { nodes: current.assignees },
+                  },
+                ],
+              },
+            },
+          },
+        })
+      }
       return json(200, { data: { repository: null } })
     })
   })
@@ -847,7 +915,8 @@ describe('signing in to GitHub in Preferences, instead of with the gh CLI', () =
     const refreshButton = page.getByTestId('issue-refresh')
     expect(await refreshButton.getAttribute('aria-label')).toBe('Refresh issue')
     await refreshButton.click()
-    await expect.poll(() => page.getByTestId('issue-title').innerText()).toContain('#7 Title edited on GitHub')
+    expect(await page.getByTestId('issue-key').innerText()).toBe('#7')
+    await expect.poll(() => page.getByTestId('issue-title').innerText()).toBe('Title edited on GitHub')
     await expect.poll(() => page.getByTestId('issue-7').innerText()).toContain('Title edited on GitHub')
     await expect.poll(() => view.innerText()).toContain('Manual refresh comment')
     expect(await composer.inputValue()).toBe('Draft still being written')
@@ -869,7 +938,7 @@ describe('signing in to GitHub in Preferences, instead of with the gh CLI', () =
       isMinimized: false,
     })
     await page.clock.fastForward(31_000)
-    await expect.poll(() => page.getByTestId('issue-title').innerText()).toContain('#7 Title synced in background')
+    await expect.poll(() => page.getByTestId('issue-title').innerText()).toBe('Title synced in background')
     await expect.poll(() => page.getByTestId('issue-7').innerText()).toContain('Title synced in background')
     await expect.poll(() => view.innerText()).toContain('Arrived in background')
 
@@ -897,7 +966,73 @@ describe('signing in to GitHub in Preferences, instead of with the gh CLI', () =
     github.issue(7).title = 'Title updated while away'
     await page.clock.fastForward(6_000)
     await page.evaluate(() => window.dispatchEvent(new Event('focus')))
-    await expect.poll(() => page.getByTestId('issue-title').innerText()).toContain('#7 Title updated while away')
+    await expect.poll(() => page.getByTestId('issue-title').innerText()).toBe('Title updated while away')
     await expect.poll(() => page.getByTestId('issue-7').innerText()).toContain('Title updated while away')
+  })
+
+  test('edits issue title, description, labels, and assignees inline while protecting drafts on Escape and background refresh', async () => {
+    const github = await standInGitHub()
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+      f.git(['remote', 'add', 'origin', 'https://github.com/octocat/demo.git'])
+    })
+    app = await launchApp({ openPath: fixture.dir, path: await signedOutGh(fixture), env: { OPENGIT_GITHUB_API_URL: github.url } })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    expect(await invoke(page, 'github.signInWithToken', [{ host: 'github.com', token: PASTED_TOKEN }])).toMatchObject({ ok: true })
+    await page.locator('[data-section="issues"]').getByRole('button', { name: 'Refresh issues' }).click()
+    await page.getByTestId('issue-7').waitFor()
+
+    await page.clock.install()
+    await page.getByTestId('issue-7').click()
+    const view = page.getByTestId('issue-view')
+    await view.waitFor()
+
+    // Pressing Escape while editing title cancels the inline edit without closing IssueView.
+    await page.getByTestId('issue-edit-title').click()
+    const titleInput = page.getByTestId('issue-title-input')
+    await titleInput.fill('Unsaved draft title')
+    await page.keyboard.press('Escape')
+    await titleInput.waitFor({ state: 'detached' })
+    await view.waitFor()
+    expect(await page.getByTestId('issue-title').innerText()).toBe('Nothing works')
+
+    // Editing title and saving updates IssueView and the sidebar.
+    await page.getByTestId('issue-edit-title').click()
+    await page.getByTestId('issue-title-input').fill('Everything works now')
+    await page.getByTestId('issue-title-save').click()
+    await expect.poll(() => page.getByTestId('issue-title').innerText()).toBe('Everything works now')
+    await expect.poll(() => page.getByTestId('issue-7').innerText()).toContain('Everything works now')
+
+    // Background refresh while editing description does not overwrite the in-progress draft.
+    await page.getByTestId('issue-edit-body').click()
+    const bodyInput = page.getByTestId('issue-body-input')
+    await bodyInput.fill('Updated **markdown** description')
+    github.issue(7).body = 'Remote change while editing'
+    await page.clock.fastForward(31_000)
+    expect(await bodyInput.inputValue()).toBe('Updated **markdown** description')
+
+    // Preview tab renders markdown before saving; saving updates the rendered description.
+    await view.getByRole('radio', { name: 'Preview', exact: true }).click()
+    expect(await page.getByTestId('issue-body-preview').locator('strong').innerText()).toBe('markdown')
+    await page.getByTestId('issue-body-save').click()
+    await expect.poll(() => view.locator('.og-issue__description strong').innerText()).toBe('markdown')
+
+    // Edit labels via sidebar picker.
+    await page.getByTestId('issue-edit-labels').click()
+    const labelsPicker = page.getByTestId('issue-labels-picker')
+    await labelsPicker.getByRole('option', { name: 'ui' }).click()
+    await page.getByTestId('issue-labels-save').click()
+    await expect.poll(() => page.getByTestId('issue-labels').innerText()).toContain('ui')
+    expect(await page.getByTestId('issue-labels').innerText()).toContain('bug')
+
+    // Edit assignees via sidebar picker.
+    await page.getByTestId('issue-edit-assignees').click()
+    const assigneesPicker = page.getByTestId('issue-assignees-picker')
+    await assigneesPicker.getByRole('option', { name: 'grace' }).click()
+    await page.getByTestId('issue-assignees-save').click()
+    await expect.poll(() => page.getByTestId('issue-assignees').innerText()).toContain('grace')
+    expect(await page.getByTestId('issue-assignees').innerText()).toContain('ada')
   })
 })

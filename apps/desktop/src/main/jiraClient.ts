@@ -5,6 +5,7 @@
  */
 import { textToAdf } from '../shared/adf'
 import { WORK_ITEM_LIMIT } from '../shared/jira'
+import type { IssueAssigneeOption, IssueLabelOption, UpdateIssueInput } from '../shared/types'
 import type { JiraItem } from './jira'
 
 export interface JiraCredential {
@@ -302,4 +303,92 @@ export async function createWorkItem(
     throw new Error('The work item was made, but Jira did not return its key.')
   }
   return key
+}
+
+/** Update a Jira work item's summary, description, labels, or assignee via REST API. */
+export async function updateWorkItem(credential: JiraCredential, key: string, input: UpdateIssueInput): Promise<void> {
+  if (input.title !== undefined && !input.title.trim()) {
+    throw new Error('Work item summary cannot be empty.')
+  }
+  const fields: Record<string, unknown> = {}
+  if (input.title !== undefined) fields.summary = input.title.trim()
+  if (input.body !== undefined) {
+    fields.description = credential.apiVersion === 3 ? textToAdf(input.body) : input.body
+  }
+  if (input.labels !== undefined) {
+    fields.labels = [...new Set(input.labels.map((item) => item.trim()).filter(Boolean))]
+  }
+  if (input.assignees !== undefined) {
+    const first = input.assignees[0]?.trim()
+    if (!first) fields.assignee = null
+    else if (credential.apiVersion === 3) fields.assignee = { accountId: first }
+    else fields.assignee = { name: first }
+  }
+  if (Object.keys(fields).length === 0) return
+  const auth = authHeader(credential)
+  const res = await request(credential.baseUrl, auth, `/rest/api/${credential.apiVersion}/issue/${encodeURIComponent(key)}`, {
+    method: 'PUT',
+    body: JSON.stringify({ fields }),
+  })
+  assertOk(res)
+}
+
+/** List users assignable to `key`. */
+export async function listAssignableUsers(credential: JiraCredential, key: string): Promise<IssueAssigneeOption[]> {
+  const auth = authHeader(credential)
+  const res = await request(
+    credential.baseUrl,
+    auth,
+    `/rest/api/${credential.apiVersion}/user/assignable/search?issueKey=${encodeURIComponent(key)}&maxResults=50`,
+  )
+  assertOk(res)
+  if (!Array.isArray(res.body)) return []
+  const options: IssueAssigneeOption[] = []
+  for (const entry of res.body) {
+    if (!entry || typeof entry !== 'object') continue
+    const user = entry as {
+      accountId?: unknown
+      name?: unknown
+      key?: unknown
+      displayName?: unknown
+      emailAddress?: unknown
+      avatarUrls?: Record<string, unknown> | null
+    }
+    const id =
+      (typeof user.accountId === 'string' && user.accountId) ||
+      (typeof user.name === 'string' && user.name) ||
+      (typeof user.key === 'string' && user.key) ||
+      ''
+    const label =
+      (typeof user.displayName === 'string' && user.displayName) ||
+      (typeof user.name === 'string' && user.name) ||
+      id
+    if (!id || !label) continue
+    const avatarUrl = typeof user.avatarUrls?.['48x48'] === 'string' ? user.avatarUrls['48x48'] : ''
+    const secondary =
+      typeof user.emailAddress === 'string' && user.emailAddress && user.emailAddress !== label
+        ? user.emailAddress
+        : undefined
+    options.push({
+      id,
+      label,
+      ...(secondary ? { secondary } : {}),
+      ...(avatarUrl ? { avatarUrl } : {}),
+    })
+  }
+  return options.sort((a, b) => a.label.localeCompare(b.label))
+}
+
+/** List labels from Jira Cloud v3 `/rest/api/3/label`; returns `[]` on v2. */
+export async function listLabels(credential: JiraCredential): Promise<IssueLabelOption[]> {
+  if (credential.apiVersion !== 3) return []
+  const auth = authHeader(credential)
+  const res = await request(credential.baseUrl, auth, '/rest/api/3/label?maxResults=100')
+  assertOk(res)
+  const values = (res.body as { values?: unknown } | null)?.values
+  if (!Array.isArray(values)) return []
+  return values
+    .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+    .map((name) => ({ name: name.trim() }))
+    .sort((a, b) => a.name.localeCompare(b.name))
 }

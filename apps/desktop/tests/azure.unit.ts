@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { azurePullRequestPage, azureRepo, azureSlug, azureWorkItemPage, pullRequestListArgs, pullRequestQuery, workItemQuery } from '../src/shared/azure'
 import { decodeEntities, htmlToMarkdown } from '../src/shared/html'
-import { parseSignedIn, parseWorkItemComments, statesOf, statesToMoveTo, toIssue, toIssueDetails, toPullRequest, azureFailure } from '../src/main/azure'
+import { parseSignedIn, parseWorkItemComments, statesOf, statesToMoveTo, toIssue, toIssueDetails, toPullRequest, azureFailure, workItemUpdateArgs } from '../src/main/azure'
 
 describe('azureRepo', () => {
   it('names a repository by its organization, its project and its name, from each of the forms it is cloned by', () => {
@@ -281,6 +281,7 @@ describe('what az answers', () => {
       updatedAt: Date.parse('2017-10-04T23:32:02.18Z'),
       labels: ['client', 'sample', 'teamservices'],
       assignees: ['Ada Lovelace'],
+      assigneeAvatars: { 'Ada Lovelace': ada.imageUrl },
     })
     expect(toIssue({ ...item, fields: { ...item.fields, 'System.State': 'Done', 'System.Tags': undefined, 'System.AssignedTo': null } }, repo)).toMatchObject({
       state: 'closed',
@@ -321,6 +322,7 @@ describe('what az answers', () => {
       updatedAt: 0,
       labels: [],
       assignees: ['Ada Lovelace'],
+      assigneeAvatars: { 'Ada Lovelace': ada.imageUrl },
       body: 'Body',
       comments: [
         { author: 'Ada Lovelace', createdAt: Date.parse('2019-01-21T20:12:14.683Z'), body: 'Johnnie is going to take this work over.', url: 'https://dev.azure.com/acme/Fabrikam/_workitems/edit/299#discussionComment_45' },
@@ -328,6 +330,7 @@ describe('what az answers', () => {
       ],
       isAuthor: false,
       isAssignee: true,
+      statusName: 'Active',
     })
   })
 
@@ -356,7 +359,7 @@ describe('what az answers', () => {
     expect(statesToMoveTo({}, states, 'In Progress')).toEqual(['Backlog', 'Tracking (blocked)', 'Done'])
     // Over by the category the state is in, where that is known: "Tracking (blocked)" is not done, whatever it sounds.
     const item = { id: 1, fields: { 'System.Title': 'T', 'System.State': 'Tracking (blocked)' } }
-    expect(toIssueDetails(item, [], repo, '', states, type)).toMatchObject({ state: 'open', stateReason: null, states: ['Backlog', 'In Progress', 'Done'] })
+    expect(toIssueDetails(item, [], repo, '', states, type)).toMatchObject({ state: 'open', stateReason: null, statusName: 'Tracking (blocked)', states: ['Backlog', 'In Progress', 'Done'] })
     const done = { ...item, fields: { ...item.fields, 'System.State': 'Done' } }
     expect(toIssueDetails(done, [], repo, '', states, type)).toMatchObject({ state: 'closed', stateReason: 'completed' })
     // Where the type is not known, no state is offered to move to.
@@ -376,5 +379,36 @@ describe('what az answers', () => {
     // Anything else is the tool’s own word, its first lines.
     expect(azureFailure('ERROR: The resource cannot be found.\n   at a place')).toBe('ERROR: The resource cannot be found.')
     expect(azureFailure('')).toBe('az failed.')
+  })
+
+  it('builds az boards work-item update CLI arguments for editing work item fields', () => {
+    expect(() => workItemUpdateArgs('https://dev.azure.com/acme', 7, { title: '  ' })).toThrow('Work item title cannot be empty.')
+    expect(workItemUpdateArgs('https://dev.azure.com/acme', 7, {})).toEqual([])
+    expect(
+      workItemUpdateArgs('https://dev.azure.com/acme', 7, {
+        title: 'New title',
+        body: 'Updated details',
+        assignees: ['Ada Lovelace'],
+        labels: ['ui', 'bug', 'ui'],
+      }),
+    ).toEqual([
+      'boards',
+      'work-item',
+      'update',
+      '--id',
+      '7',
+      '--title',
+      'New title',
+      '--description',
+      'Updated details',
+      '--assigned',
+      'Ada Lovelace',
+      '--fields',
+      'System.Tags=ui; bug',
+      '--org',
+      'https://dev.azure.com/acme',
+      '--output',
+      'none',
+    ])
   })
 })

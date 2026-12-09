@@ -54,11 +54,15 @@ describe('what the API answers', () => {
       createdAt: 0,
       updatedAt: Date.parse('2026-11-20T10:00:00.000Z'),
       labels: ['bug'],
+      labelColors: { bug: 'f87168' },
       assignees: [],
     })
     // Archived, which the service calls closed; and with its members, where they are asked for.
     expect(toIssue(card({ closed: true }))).toMatchObject({ state: 'closed', stateReason: 'completed' })
-    expect(toIssue(card({ members: [ada, linus] })).assignees).toEqual(['Ada Lovelace', 'Linus T'])
+    const withMembers = toIssue(card({ members: [ada, linus] }))
+    expect(withMembers.assignees).toEqual(['Ada Lovelace', 'Linus T'])
+    expect(withMembers.assigneeAvatars).toEqual({ 'Ada Lovelace': 'https://trello.com/members/ada/avatar/30.png' })
+    expect(toIssueDetails(card({ list: { name: 'Doing' } }), []).statusName).toBe('Doing')
   })
 
   it('reads the comments among a card’s actions, each by who made it and when', () => {

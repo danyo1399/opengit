@@ -7,7 +7,7 @@
  */
 import { useEffect, useMemo, useState } from 'react'
 import { api } from '@renderer/api/client'
-import type { CreatePullRequestInput, ForgeConnection, Issue, IssueDetails, PullRequest } from '@shared/types'
+import type { CreatePullRequestInput, ForgeConnection, Issue, IssueDetails, IssueEditOptions, PullRequest, UpdateIssueInput } from '@shared/types'
 import { githubPage, issueQuery, pullRequestQuery } from '@shared/github'
 import type { IssueProviderKind } from '@shared/issueTriage'
 import { gitlabPage, mergeRequestQuery } from '@shared/gitlab'
@@ -79,6 +79,10 @@ export interface ForgeApi extends Proposals {
   setIssueState?(path: string, number: number, state: 'open' | 'closed'): Promise<IssueDetails>
   /** Move it to one of the other states its type allows, by name; where the service names its states per project. */
   moveIssueTo?(path: string, number: number, state: string): Promise<IssueDetails>
+  /** Update an issue's title, description, labels, or assignees. */
+  updateIssue?(path: string, number: number, input: UpdateIssueInput): Promise<IssueDetails>
+  /** Available labels and assignees for editing an issue. */
+  issueEditOptions?(path: string, number: number): Promise<IssueEditOptions>
   createIssue(path: string, input: { title: string; body: string }): Promise<IssueDetails>
 }
 
@@ -117,6 +121,8 @@ const GITHUB: ForgeApi = {
   viewIssue: (path, number) => api.github.viewIssue(path, number),
   commentOnIssue: (path, number, body) => api.github.commentOnIssue(path, number, body),
   setIssueState: (path, number, state) => api.github.setIssueState(path, number, state),
+  updateIssue: (path, number, input) => api.github.updateIssue(path, number, input),
+  issueEditOptions: (path, number) => api.github.issueEditOptions(path, number),
   createIssue: (path, input) => api.github.createIssue(path, input),
 }
 
@@ -172,6 +178,8 @@ const GITLAB: ForgeApi = {
   commentOnIssue: (path, number, body) => api.gitlab.commentOnIssue(path, number, body),
   // GitLab says "opened" for what the app, and GitHub, call open.
   setIssueState: (path, number, state) => api.gitlab.setIssueState(path, number, state === 'open' ? 'opened' : 'closed'),
+  updateIssue: (path, number, input) => api.gitlab.updateIssue(path, number, input),
+  issueEditOptions: (path, number) => api.gitlab.issueEditOptions(path, number),
   createIssue: (path, input) => api.gitlab.createIssue(path, input),
 }
 
@@ -212,6 +220,8 @@ const AZURE: ForgeApi = {
   commentOnIssue: (path, number, body) => api.azure.commentOnIssue(path, number, body),
   // Where each project names its own states, a work item is moved to one of them rather than closed or reopened.
   moveIssueTo: (path, number, state) => api.azure.moveWorkItem(path, number, state),
+  updateIssue: (path, number, input) => api.azure.updateIssue(path, number, input),
+  issueEditOptions: (path, number) => api.azure.issueEditOptions(path, number),
   createIssue: (path, input) => api.azure.createIssue(path, input),
 }
 
@@ -279,20 +289,26 @@ export interface IssueSource {
   setIssueState?(ref: string, state: 'open' | 'closed'): Promise<IssueDetails>
   /** Move it to another of its states or lists, by name; where the service names those per project or board. */
   moveIssueTo?(ref: string, name: string): Promise<IssueDetails>
+  /** Update the issue's title, description, labels, or assignees. */
+  updateIssue?(ref: string, input: UpdateIssueInput): Promise<IssueDetails>
+  /** Available labels and assignees for editing the issue. */
+  issueEditOptions?(ref: string): Promise<IssueEditOptions>
 }
 
 /** A service of the repository's, as its issues are asked of. */
 export function issueSource(forge: ForgeApi, path: string): IssueSource {
   const kind = (forgeKind(forge) ?? 'github') as 'github' | 'gitlab' | 'azure'
-  const source: IssueSource = {
+  return {
     kind,
     on: forge.words.on,
     one: forge.words.issueOne ?? 'issue',
     viewIssue: (ref) => forge.viewIssue(path, Number(ref)),
     commentOnIssue: (ref, body) => forge.commentOnIssue(path, Number(ref), body),
+    ...(forge.setIssueState ? { setIssueState: (ref, state) => forge.setIssueState!(path, Number(ref), state) } : {}),
+    ...(forge.moveIssueTo ? { moveIssueTo: (ref, name) => forge.moveIssueTo!(path, Number(ref), name) } : {}),
+    ...(forge.updateIssue ? { updateIssue: (ref, input) => forge.updateIssue!(path, Number(ref), input) } : {}),
+    ...(forge.issueEditOptions ? { issueEditOptions: (ref) => forge.issueEditOptions!(path, Number(ref)) } : {}),
   }
-  if (forge.setIssueState) return { ...source, setIssueState: (ref, state) => forge.setIssueState!(path, Number(ref), state) }
-  return forge.moveIssueTo ? { ...source, moveIssueTo: (ref, name) => forge.moveIssueTo!(path, Number(ref), name) } : source
 }
 
 /** Jira, through a stored PAT/API token or Atlassian's command-line tool. */
@@ -303,6 +319,8 @@ const JIRA: IssueSource = {
   viewIssue: (ref) => api.jira.viewWorkItem(ref),
   commentOnIssue: (ref, body) => api.jira.commentOnWorkItem(ref, body),
   moveIssueTo: (ref, state) => api.jira.transitionWorkItem(ref, state),
+  updateIssue: (ref, input) => api.jira.updateWorkItem(ref, input),
+  issueEditOptions: (ref) => api.jira.workItemEditOptions(ref),
 }
 
 /** Trello, as its API answers for it. */
@@ -315,6 +333,8 @@ const TRELLO: IssueSource = {
   // Trello's own terms: a card is archived, which the service calls closing it.
   setIssueState: (ref, state) => api.trello.setCardState(ref, state),
   moveIssueTo: (ref, list) => api.trello.moveCard(ref, list),
+  updateIssue: (ref, input) => api.trello.updateCard(ref, input),
+  issueEditOptions: (ref) => api.trello.cardEditOptions(ref),
 }
 
 /** Whether the service can be asked, asked once; if it can, what its issues are asked through. */

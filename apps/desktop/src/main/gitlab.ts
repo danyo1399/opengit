@@ -9,7 +9,7 @@ import { execFile } from 'node:child_process'
 import { logProcess } from './log'
 import * as core from '@opengit/core/git'
 import type { GitLabApi } from '../shared/api'
-import type { ForgeConnection, Issue, IssueDetails, PullRequest, PullRequestCollaborator } from '../shared/types'
+import type { ForgeConnection, Issue, IssueAssigneeOption, IssueDetails, IssueLabelOption, PullRequest, PullRequestCollaborator, UpdateIssueInput } from '../shared/types'
 import { gitlabHostOf, gitlabRepo, mergeRequestListArgs, type GitLabQuery } from '../shared/gitlab'
 import { findExecutable } from './tooling'
 import { gathered } from './concurrency'
@@ -140,8 +140,34 @@ export function toPullRequest(request: GitLabMergeRequest, login: string): PullR
 const labelNames = (labels: unknown): string[] =>
   Array.isArray(labels) ? labels.map((label) => (typeof label === 'string' ? label : typeof (label as { name?: unknown })?.name === 'string' ? (label as { name: string }).name : '')).filter(Boolean) : []
 
+/** Label colors keyed by label name, when GitLab returned label objects with a hex color. */
+function labelColorsOf(labels: unknown): Record<string, string> {
+  const colors: Record<string, string> = {}
+  if (!Array.isArray(labels)) return colors
+  for (const label of labels) {
+    if (!label || typeof label !== 'object') continue
+    const name = (label as { name?: unknown }).name
+    const color = (label as { color?: unknown }).color
+    if (typeof name !== 'string' || !name || typeof color !== 'string') continue
+    const clean = color.trim().replace(/^#/, '')
+    if (/^[0-9a-fA-F]{6}$/.test(clean)) colors[name] = clean.toLowerCase()
+  }
+  return colors
+}
+
+/** Assignee avatar URLs keyed by username, when present on `users`. */
+function assigneeAvatarsOf(users: GitLabUser[] | null | undefined): Record<string, string> {
+  const avatars: Record<string, string> = {}
+  for (const user of users ?? []) {
+    if (user?.username && user.avatar_url) avatars[user.username] = user.avatar_url
+  }
+  return avatars
+}
+
 /** An issue as the app shows one. */
 export function toIssue(issue: GitLabIssue): Issue {
+  const labelColors = labelColorsOf(issue.labels)
+  const assigneeAvatars = assigneeAvatarsOf(issue.assignees)
   return {
     number: issue.iid,
     title: issue.title,
@@ -153,10 +179,76 @@ export function toIssue(issue: GitLabIssue): Issue {
     createdAt: when(issue.created_at),
     updatedAt: when(issue.updated_at),
     labels: labelNames(issue.labels),
+    ...(Object.keys(labelColors).length > 0 ? { labelColors } : {}),
     assignees: usernames(issue.assignees),
+    ...(Object.keys(assigneeAvatars).length > 0 ? { assigneeAvatars } : {}),
     ...(typeof issue.user_notes_count === 'number' ? { commentCount: issue.user_notes_count } : {}),
     ...(typeof issue.upvotes === 'number' ? { reactionCount: issue.upvotes } : {}),
   }
+}
+
+/**
+ * Build the `glab issue update` CLI invocations needed to apply `input` relative to `current`.
+ * Pure so unit tests can verify flag construction across title, description, labels, and assignees.
+ */
+export function issueUpdateCalls(
+  repo: string,
+  number: number,
+  input: UpdateIssueInput,
+  current: Pick<IssueDetails, 'labels' | 'assignees'>,
+): string[][] {
+  if (input.title !== undefined && !input.title.trim()) {
+    throw new Error('Issue title cannot be empty.')
+  }
+  const calls: string[][] = []
+  const args: string[] = ['issue', 'update', String(number), '--repo', repo]
+  let hasMainChange = false
+
+  if (input.title !== undefined) {
+    args.push('--title', input.title.trim())
+    hasMainChange = true
+  }
+  if (input.body !== undefined) {
+    args.push('--description', input.body)
+    hasMainChange = true
+  }
+  if (input.labels !== undefined) {
+    const nextLabels = [...new Set(input.labels.map((item) => item.trim()).filter(Boolean))]
+    const nextLower = new Set(nextLabels.map((item) => item.toLowerCase()))
+    const curLower = new Set(current.labels.map((item) => item.toLowerCase()))
+    const added = nextLabels.filter((item) => !curLower.has(item.toLowerCase()))
+    const removed = current.labels.filter((item) => !nextLower.has(item.toLowerCase()))
+    if (added.length > 0) {
+      args.push('--label', added.join(','))
+      hasMainChange = true
+    }
+    if (removed.length > 0) {
+      args.push('--unlabel', removed.join(','))
+      hasMainChange = true
+    }
+  }
+  if (input.assignees !== undefined) {
+    const nextAssignees = [...new Set(input.assignees.map((item) => item.trim()).filter(Boolean))]
+    const nextLower = new Set(nextAssignees.map((item) => item.toLowerCase()))
+    const curLower = new Set(current.assignees.map((item) => item.toLowerCase()))
+    const added = nextAssignees.filter((item) => !curLower.has(item.toLowerCase()))
+    const removed = current.assignees.filter((item) => !nextLower.has(item.toLowerCase()))
+    if (nextAssignees.length === 0) {
+      if (current.assignees.length > 0) {
+        args.push('--unassign')
+        hasMainChange = true
+      }
+    } else if (removed.length > 0) {
+      calls.push(['issue', 'update', String(number), '--repo', repo, '--unassign'])
+      args.push('--assignee', nextAssignees.join(','))
+      hasMainChange = true
+    } else if (added.length > 0) {
+      args.push('--assignee', added.join(','))
+      hasMainChange = true
+    }
+  }
+  if (hasMainChange) calls.push(args)
+  return calls
 }
 
 /** An issue with what it says and what was said about it, for `login`. GitLab's own bookkeeping notes are left out, as they are in the discussion. */
@@ -343,6 +435,65 @@ export function createGitLabApi(): GitLabApi {
       await view(repoPath, number)
       await glab(['issue', state === 'closed' ? 'close' : 'reopen', String(number), '--repo', repo])
       return view(repoPath, number)
+    },
+
+    async updateIssue(repoPath, number, input) {
+      if (!Number.isInteger(number) || number <= 0) throw new Error(`"${number}" is not the number of an issue.`)
+      const { repo } = await connected(repoPath)
+      const current = await view(repoPath, number)
+      for (const args of issueUpdateCalls(repo, number, input, current)) {
+        await glab(args)
+      }
+      return view(repoPath, number)
+    },
+
+    async issueEditOptions(repoPath, number) {
+      if (!Number.isInteger(number) || number <= 0) throw new Error(`"${number}" is not the number of an issue.`)
+      const { repo } = await connected(repoPath)
+      const host = gitlabHostOf(repo)
+      const projectPath = repo.replace(/^https?:\/\/[^/]+\//, '')
+      const [rawLabels, rawMembers] = await Promise.all([
+        glab(['label', 'list', '--repo', repo, '--output', 'json'])
+          .then((output) => JSON.parse(output.stdout) as unknown)
+          .catch(() => []),
+        glab([
+          'api',
+          ...(host && host !== 'gitlab.com' ? ['--hostname', host] : []),
+          `projects/${encodeURIComponent(projectPath)}/members/all?per_page=100`,
+        ])
+          .then((output) => JSON.parse(output.stdout) as unknown)
+          .catch(() => []),
+      ])
+      const labels: IssueLabelOption[] = (Array.isArray(rawLabels) ? rawLabels : [])
+        .filter((item): item is { name?: unknown; color?: unknown; description?: unknown } => Boolean(item) && typeof item === 'object')
+        .filter((item): item is { name: string; color?: unknown; description?: unknown } => typeof item.name === 'string' && item.name.length > 0)
+        .map((item) => {
+          const clean = typeof item.color === 'string' ? item.color.trim().replace(/^#/, '') : ''
+          const description = typeof item.description === 'string' ? item.description.trim() : ''
+          return {
+            name: item.name,
+            ...(/^[0-9a-fA-F]{6}$/.test(clean) ? { color: clean.toLowerCase() } : {}),
+            ...(description ? { description } : {}),
+          }
+        })
+        .sort((a, b) => a.name.localeCompare(b.name))
+      const assignees: IssueAssigneeOption[] = (Array.isArray(rawMembers) ? rawMembers : [])
+        .filter((item): item is { username?: unknown; name?: unknown; avatar_url?: unknown } => Boolean(item) && typeof item === 'object')
+        .filter((item): item is { username: string; name?: unknown; avatar_url?: unknown } => typeof item.username === 'string' && item.username.length > 0)
+        .map((item) => ({
+          id: item.username,
+          label: item.username,
+          ...(typeof item.name === 'string' && item.name.trim() && item.name.trim() !== item.username ? { secondary: item.name.trim() } : {}),
+          ...(typeof item.avatar_url === 'string' && item.avatar_url ? { avatarUrl: item.avatar_url } : {}),
+        }))
+        .sort((a, b) => a.label.localeCompare(b.label))
+      return {
+        labels,
+        assignees,
+        singleAssignee: false,
+        allowCustomLabels: true,
+        allowCustomAssignees: true,
+      }
     },
 
     /** The open merge requests of several repositories, for the Launchpad. */

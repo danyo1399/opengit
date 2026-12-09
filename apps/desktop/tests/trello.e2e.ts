@@ -167,7 +167,8 @@ describe('Trello cards, through the REST API', () => {
     await own.click()
     const view = page.getByTestId('issue-view')
     await view.waitFor()
-    expect(await page.getByTestId('issue-title').innerText()).toBe('AbCdEfG Nothing works')
+    expect(await page.getByTestId('issue-key').innerText()).toBe('AbCdEfG')
+    expect(await page.getByTestId('issue-title').innerText()).toBe('Nothing works')
     expect(await page.getByTestId('issue-state').innerText()).toBe('Open')
     expect(await view.locator('.og-markdown').first().locator('li').innerText()).toBe('reproduce it')
     expect(await view.innerText()).toContain('Linus T')
@@ -203,7 +204,8 @@ describe('Trello cards, through the REST API', () => {
     await form.getByLabel('Name', { exact: true }).fill('Add a dark theme')
     await form.getByLabel('Description').fill('Preferably **blue**.')
     await form.getByRole('button', { name: 'Create card' }).click()
-    await expect.poll(() => page.getByTestId('issue-title').innerText()).toBe('NnNnNn1 Add a dark theme')
+    await expect.poll(() => page.getByTestId('issue-key').innerText()).toBe('NnNnNn1')
+    await expect.poll(() => page.getByTestId('issue-title').innerText()).toBe('Add a dark theme')
 
     // Every request carried the key and the token, as the service's guide has them; and each was asked as its definition says.
     const asked = api.asked()

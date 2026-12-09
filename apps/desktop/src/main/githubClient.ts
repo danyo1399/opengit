@@ -9,7 +9,7 @@
  * stand-in: `OPENGIT_GITHUB_API_URL` for github.com's API,
  * `OPENGIT_GITHUB_LOGIN_URL` for its sign-in pages.
  */
-import type { CreatePullRequestInput, GitHubOwner, GitHubRepository, MergeMethod, PullRequestCheck, PullRequestDetails, PullRequestReview } from '../shared/types'
+import type { CreatePullRequestInput, GitHubOwner, GitHubRepository, IssueAssigneeOption, IssueEditOptions, IssueLabelOption, MergeMethod, PullRequestCheck, PullRequestDetails, PullRequestReview, UpdateIssueInput } from '../shared/types'
 import { decodeEntities } from '../shared/html'
 import type { IssueState } from '../shared/github'
 import type { GhIssue, GhPullRequest } from './github'
@@ -505,7 +505,7 @@ const PR_DETAIL_FIELDS = `body bodyHTML ${PR_BASE_FIELDS}
   commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { nodes { __typename ... on CheckRun { name status conclusion detailsUrl } ... on StatusContext { context state targetUrl } } } } } } }`
 
 const ISSUE_FIELDS =
-  'number title state stateReason author { login avatarUrl } url createdAt updatedAt labels(first: 20) { nodes { name } } assignees(first: 20) { nodes { login } } commentCount: comments { totalCount } thumbsUp: reactions(content: THUMBS_UP) { totalCount }'
+  'number title state stateReason author { login avatarUrl } url createdAt updatedAt labels(first: 20) { nodes { name color } } assignees(first: 20) { nodes { login avatarUrl } } commentCount: comments { totalCount } thumbsUp: reactions(content: THUMBS_UP) { totalCount }'
 
 const ISSUE_VIEW_FIELDS = `body bodyHTML comments(first: 100) { nodes { author { login } body bodyHTML createdAt url isMinimized } } ${ISSUE_FIELDS}`
 
@@ -679,8 +679,8 @@ export function toGhIssue(node: Record<string, unknown>): GhIssue {
     ...(rest as unknown as GhIssue),
     ...(typeof rest.body === 'string' ? { body: resolveGitHubAttachmentUrls(rest.body, html) } : {}),
     stateReason: typeof node.stateReason === 'string' ? node.stateReason : '',
-    labels: listOf<{ name: string }>(node.labels),
-    assignees: listOf<{ login: string }>(node.assignees),
+    labels: listOf<{ name: string; color?: string }>(node.labels),
+    assignees: listOf<{ login: string; avatarUrl?: string }>(node.assignees),
     ...(rawComments !== undefined ? { comments: rawComments } : {}),
     ...(typeof commentCount === 'number' ? { commentCount } : {}),
     ...(typeof reactionCount === 'number' ? { reactionCount } : {}),
@@ -818,6 +818,55 @@ export async function commentOnIssue(credential: Credential, slug: string, numbe
 
 export async function setIssueState(credential: Credential, slug: string, number: number, state: 'open' | 'closed'): Promise<void> {
   await rest(credential, 'PATCH', `${repoPath(slug)}/issues/${number}`, { state })
+}
+
+/** Update an issue's title, body, labels, or assignees via GitHub's REST API. */
+export async function updateIssue(requester: Requester, slug: string, number: number, input: UpdateIssueInput): Promise<void> {
+  if (input.title !== undefined && !input.title.trim()) {
+    throw new Error('Issue title cannot be empty.')
+  }
+  const payload: Record<string, unknown> = {}
+  if (input.title !== undefined) payload.title = input.title.trim()
+  if (input.body !== undefined) payload.body = input.body
+  if (input.labels !== undefined) payload.labels = input.labels
+  if (input.assignees !== undefined) payload.assignees = input.assignees
+  if (Object.keys(payload).length === 0) return
+  await requester.rest('PATCH', `${repoPath(slug)}/issues/${number}`, payload)
+}
+
+/** List labels and assignable users available on `slug` for editing an issue. */
+export async function listIssueEditOptions(requester: Requester, slug: string): Promise<IssueEditOptions> {
+  const [rawLabels, rawAssignees] = await Promise.all([
+    requester.rest<{ name?: unknown; color?: unknown; description?: unknown }[] | null>('GET', `${repoPath(slug)}/labels?per_page=100`).catch(() => []),
+    requester.rest<{ login?: unknown; avatar_url?: unknown }[] | null>('GET', `${repoPath(slug)}/assignees?per_page=100`).catch(() => []),
+  ])
+  const labels: IssueLabelOption[] = (Array.isArray(rawLabels) ? rawLabels : [])
+    .filter((item): item is { name: string; color?: unknown; description?: unknown } => typeof item?.name === 'string' && item.name.length > 0)
+    .map((item) => {
+      const color = typeof item.color === 'string' ? item.color.trim().replace(/^#/, '') : ''
+      const description = typeof item.description === 'string' ? item.description.trim() : ''
+      return {
+        name: item.name,
+        ...(color ? { color } : {}),
+        ...(description ? { description } : {}),
+      }
+    })
+    .sort((a, b) => a.name.localeCompare(b.name))
+  const assignees: IssueAssigneeOption[] = (Array.isArray(rawAssignees) ? rawAssignees : [])
+    .filter((item): item is { login: string; avatar_url?: unknown } => typeof item?.login === 'string' && item.login.length > 0)
+    .map((item) => ({
+      id: item.login,
+      label: item.login,
+      ...(typeof item.avatar_url === 'string' && item.avatar_url ? { avatarUrl: item.avatar_url } : {}),
+    }))
+    .sort((a, b) => a.label.localeCompare(b.label))
+  return {
+    labels,
+    assignees,
+    singleAssignee: false,
+    allowCustomLabels: false,
+    allowCustomAssignees: false,
+  }
 }
 
 /** A run as the REST API answers for it. */

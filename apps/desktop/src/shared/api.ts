@@ -90,6 +90,7 @@ import type {
   GitHubHost,
   Issue,
   IssueDetails,
+  IssueEditOptions,
   JiraAccount,
   JiraSignInInput,
   OpenTabs,
@@ -98,6 +99,7 @@ import type {
   RepoInfo,
   SavedAgentSession,
   TerminalInfo,
+  UpdateIssueInput,
   UpdateState,
   Workspace,
   WorkflowRun,
@@ -451,6 +453,10 @@ export interface GitHubApi {
   commentOnIssue(repoPath: string, number: number, body: string): Promise<IssueDetails>
   /** Close an open issue, or reopen a closed one. Resolves with the issue as it stands afterwards. */
   setIssueState(repoPath: string, number: number, state: 'open' | 'closed'): Promise<IssueDetails>
+  /** Update an issue's title, description, labels, or assignees. Resolves with the issue as it stands afterwards. */
+  updateIssue(repoPath: string, number: number, input: UpdateIssueInput): Promise<IssueDetails>
+  /** Available labels and assignees for editing an issue. */
+  issueEditOptions(repoPath: string, number: number): Promise<IssueEditOptions>
   createPullRequest(repoPath: string, input: CreatePullRequestInput): Promise<PullRequest>
   /** Fork the repository on GitHub under the signed-in user's account; the fork becomes `origin`, the remote before it `upstream`. */
   forkRepository(repoPath: string): Promise<{ slug: string; url: string }>
@@ -515,6 +521,10 @@ export interface GitLabApi {
   commentOnIssue(repoPath: string, number: number, body: string): Promise<IssueDetails>
   /** Close an open issue, or reopen a closed one. */
   setIssueState(repoPath: string, number: number, state: 'opened' | 'closed'): Promise<IssueDetails>
+  /** Update an issue's title, description, labels, or assignees. */
+  updateIssue(repoPath: string, number: number, input: UpdateIssueInput): Promise<IssueDetails>
+  /** Available labels and assignees for editing an issue. */
+  issueEditOptions(repoPath: string, number: number): Promise<IssueEditOptions>
   /** The open merge requests of several repositories, each asked of on its own; for the Launchpad. */
   listMergeRequestsAcross(repoPaths: string[]): Promise<PullRequest[]>
   /** The open issues assigned to the signed-in user across several repositories. */
@@ -538,6 +548,10 @@ export interface AzureApi {
   commentOnIssue(repoPath: string, number: number, body: string): Promise<IssueDetails>
   /** Move a work item to one of the other states its type allows. */
   moveWorkItem(repoPath: string, number: number, state: string): Promise<IssueDetails>
+  /** Update a work item's title, description, tags, or assignee. */
+  updateIssue(repoPath: string, number: number, input: UpdateIssueInput): Promise<IssueDetails>
+  /** Available tags and assignee options for editing a work item. */
+  issueEditOptions(repoPath: string, number: number): Promise<IssueEditOptions>
   /** The active pull requests of several repositories, each asked of on its own; for the Launchpad. */
   listPullRequestsAcross(repoPaths: string[]): Promise<PullRequest[]>
   /** The work items assigned to the signed-in user across several repositories. */
@@ -599,6 +613,10 @@ export interface JiraApi {
   transitionWorkItem(key: string, transitionName: string): Promise<IssueDetails>
   /** A new work item, in a project and of a type. */
   createWorkItem(input: { project: string; type: string; title: string; body: string }): Promise<IssueDetails>
+  /** Update a work item's summary, description, labels, or assignee. */
+  updateWorkItem(key: string, input: UpdateIssueInput): Promise<IssueDetails>
+  /** Available labels and assignable users for editing a work item. */
+  workItemEditOptions(key: string): Promise<IssueEditOptions>
 }
 
 /**
@@ -618,6 +636,10 @@ export interface TrelloApi {
   moveCard(id: string, list: string): Promise<IssueDetails>
   /** A new card, in a board by its name, in that board's first open list. */
   createCard(input: { board: string; title: string; body: string }): Promise<IssueDetails>
+  /** Update a card's title, description, labels, or members. */
+  updateCard(id: string, input: UpdateIssueInput): Promise<IssueDetails>
+  /** Available labels and board members for editing a card. */
+  cardEditOptions(id: string): Promise<IssueEditOptions>
 }
 
 export interface AgentSessionMeta {
