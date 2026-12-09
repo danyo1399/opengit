@@ -1,9 +1,10 @@
-/** The status bar along the bottom of the window: the repository sync button, the activity log, the shortcuts, the zoom and the version. */
+/** The status bar along the bottom of the window: the repository sync button, the activity log, the shortcuts, the GitHub link, the zoom and the version. */
 import { useState } from 'react'
 import { Keyboard, RefreshCw, ScrollText, ZoomIn } from 'lucide-react'
 import { useStore, type StoreApi } from 'zustand'
 import type { Remote, WorkingTreeStatus } from '@opengit/core'
 import { ZOOM_LEVELS } from '@shared/settings'
+import { api } from '@renderer/api/client'
 import { syncRepository } from '@renderer/state/actions/remote'
 import { useActivity } from '@renderer/state/activityStore'
 import { useApp } from '@renderer/state/appStore'
@@ -15,6 +16,17 @@ import { cx } from '@renderer/util/cx'
 import { aheadBehind } from '@renderer/util/format'
 import { platform } from '@renderer/util/platform'
 import { showAbout, showShortcuts } from './help'
+
+export const OPENGIT_GITHUB_URL = 'https://github.com/danyo1399/opengit'
+
+/** GitHub Octocat mark sized to match `.og-icon-btn--sm` icons. */
+function GitHubMark() {
+  return (
+    <svg className="og-btn__icon" viewBox="0 0 16 16" fill="currentColor" aria-hidden>
+      <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z" />
+    </svg>
+  )
+}
 
 /** Tooltip text for the footer repository sync button. */
 export function syncTooltip({
@@ -123,6 +135,22 @@ export function StatusBar() {
         {unseenErrors > 0 && <span className="og-statusbar__dot" data-testid="activity-error-dot" aria-hidden />}
       </span>
       <IconButton icon={Keyboard} label="Keyboard shortcuts" tip={`Keyboard Shortcuts (${shortcutLabel('Mod+/', os)})`} size="sm" onClick={showShortcuts} />
+      <a
+        href={OPENGIT_GITHUB_URL}
+        target="_blank"
+        rel="noreferrer"
+        draggable={false}
+        className="og-icon-btn og-icon-btn--sm"
+        aria-label="GitHub repository"
+        data-tip="GitHub repository"
+        data-testid="status-github"
+        onClick={(event) => {
+          event.preventDefault()
+          void api.app.openExternal(OPENGIT_GITHUB_URL)
+        }}
+      >
+        <GitHubMark />
+      </a>
       <button
         type="button"
         className="og-statusbar__item"

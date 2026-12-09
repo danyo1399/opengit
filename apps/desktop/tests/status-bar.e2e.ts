@@ -43,6 +43,26 @@ describe('the status bar', () => {
     await page.getByRole('dialog').getByRole('heading', { name: 'About opengit' }).waitFor()
   })
 
+  test('opens the GitHub repository from the footer link', async () => {
+    app = await launchApp()
+    const { page } = app
+    await page.getByTestId('welcome-view').waitFor()
+    const bar = page.getByTestId('status-bar')
+
+    const githubLink = bar.getByRole('link', { name: 'GitHub repository' })
+    await githubLink.waitFor()
+    expect(await page.getByTestId('status-github').getAttribute('href')).toBe('https://github.com/danyo1399/opengit')
+    expect(await githubLink.locator('svg').count()).toBe(1)
+
+    await githubLink.click()
+    const openedLinksPath = path.join(app.userDataDir, 'opened-links.txt')
+    await waitFor(
+      () => fs.readFile(openedLinksPath, 'utf8').catch(() => ''),
+      (content) => content === 'https://github.com/danyo1399/opengit\n',
+      'GitHub repository URL to open externally',
+    )
+  })
+
   test('zooms the window from its menu, the keys and the application menu, and keeps the zoom', async () => {
     const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-e2e-profile-'))
     app = await launchApp({ userDataDir })
