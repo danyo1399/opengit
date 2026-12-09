@@ -558,8 +558,8 @@ describe('agent sessions', () => {
     await waitFor(() => exists(path.join(alphaWorktree, 'agent-done.txt')), (done) => done, 'the alpha agent to finish')
     await cardOf(page, alphaWorktree).waitFor()
 
-    // Settled main sorts below worktrees needing attention in Agents view; List view preserves git creation order.
-    const expectedAgentsOrder = [zetaWorktree, alphaWorktree, realMain]
+    // Main is always pinned at the top of Agents view, followed by worktrees needing attention; List view preserves git creation order.
+    const expectedAgentsOrder = [realMain, zetaWorktree, alphaWorktree]
     const expectedListOrder = [realMain, zetaWorktree, alphaWorktree]
     await expect
       .poll(async () => page.getByTestId('agent-card').evaluateAll((els) => els.map((el) => el.getAttribute('data-checkout'))), {
@@ -2214,22 +2214,34 @@ describe('pinning worktrees in the Agents view', () => {
     await expect.poll(() => app!.page.getByTestId('agent-card').count()).toBe(3)
     expect(await cardPaths(app.page)).toEqual([mainPath, wtA, wtB])
 
-    // Pin wt-b via its actions menu.
+    // Main is always pinned to the top and cannot be unpinned via card button or actions menu.
+    expect(await cardOf(app.page, mainPath).getAttribute('data-pinned')).toBe('true')
+    expect(await cardOf(app.page, mainPath).getByTestId('agent-card-pin-fixed').count()).toBe(1)
+    expect(await cardOf(app.page, mainPath).getByTestId('agent-card-pin').count()).toBe(0)
+    expect(await app.page.locator('[data-testid="agents-view"] [role="separator"]').count()).toBe(1)
+    await cardOf(app.page, mainPath).getByRole('button', { name: 'Worktree actions' }).click()
+    await app.page.getByRole('menuitem', { name: 'Add to chat' }).waitFor()
+    expect(await app.page.getByRole('menuitem', { name: 'Pin to top' }).count()).toBe(0)
+    expect(await app.page.getByRole('menuitem', { name: 'Unpin from top' }).count()).toBe(0)
+    await app.page.keyboard.press('Escape')
+
+    // Pin wt-b via its actions menu; main stays pinned first.
     await cardOf(app.page, wtB).getByRole('button', { name: 'Worktree actions' }).click()
     await app.page.getByRole('menuitem', { name: 'Pin to top' }).click()
-    await expect.poll(() => cardPaths(app!.page)).toEqual([wtB, mainPath, wtA])
+    await expect.poll(() => cardPaths(app!.page)).toEqual([mainPath, wtB, wtA])
     expect(await cardOf(app.page, wtB).getAttribute('data-pinned')).toBe('true')
     expect(await app.page.locator('[data-testid="agents-view"] [role="separator"]').count()).toBe(1)
 
-    // Pin wt-a via its card pin button; pinned order [wt-b, wt-a] is preserved.
+    // Pin wt-a via its card pin button; all cards are pinned so separator hides, and order [main, wt-b, wt-a] is preserved.
     await cardOf(app.page, wtA).hover()
     await cardOf(app.page, wtA).getByTestId('agent-card-pin').click()
-    await expect.poll(() => cardPaths(app!.page)).toEqual([wtB, wtA, mainPath])
+    await expect.poll(() => cardPaths(app!.page)).toEqual([mainPath, wtB, wtA])
     expect(await cardOf(app.page, wtA).getAttribute('data-pinned')).toBe('true')
+    expect(await app.page.locator('[data-testid="agents-view"] [role="separator"]').count()).toBe(0)
 
     // Switching the active checkout to wt-a preserves the pinned order across worktrees of the same repo.
     await openFromCard(app.page, wtA)
-    await expect.poll(() => cardPaths(app!.page)).toEqual([wtB, wtA, mainPath])
+    await expect.poll(() => cardPaths(app!.page)).toEqual([mainPath, wtB, wtA])
 
     // Restarting with the same userDataDir restores the pinned worktrees.
     await app.close()
@@ -2237,20 +2249,21 @@ describe('pinning worktrees in the Agents view', () => {
     app = await launchApp({ openPath: fixture.dir, userDataDir })
     await app.page.getByTestId('repo-view').waitFor()
     await showAgents(app.page)
-    await expect.poll(() => cardPaths(app!.page)).toEqual([wtB, wtA, mainPath])
+    await expect.poll(() => cardPaths(app!.page)).toEqual([mainPath, wtB, wtA])
 
-    // Unpin wt-b via its card pin button; wt-a remains pinned at the top, followed by main and wt-b.
+    // Unpin wt-b via its card pin button; main and wt-a remain pinned above wt-b.
     await cardOf(app.page, wtB).getByTestId('agent-card-pin').click()
-    await expect.poll(() => cardPaths(app!.page)).toEqual([wtA, mainPath, wtB])
+    await expect.poll(() => cardPaths(app!.page)).toEqual([mainPath, wtA, wtB])
     expect(await cardOf(app.page, wtB).getAttribute('data-pinned')).toBeNull()
+    expect(await app.page.locator('[data-testid="agents-view"] [role="separator"]').count()).toBe(1)
 
-    // Removing pinned wt-a cleans up its pinned entry and removes the separator.
+    // Removing pinned wt-a cleans up its pinned entry while keeping main pinned above wt-b.
     await cardOf(app.page, wtA).getByRole('button', { name: 'Worktree actions' }).click()
     await app.page.getByRole('menuitem', { name: 'Remove this worktree' }).click()
     await app.page.getByRole('dialog').getByRole('button', { name: 'Remove worktree' }).click()
     await waitFor(() => worktreeCount(fixture), (count) => count === 2, 'wt-a to be removed')
     await expect.poll(() => cardPaths(app!.page)).toEqual([mainPath, wtB])
-    expect(await app.page.locator('[data-testid="agents-view"] [role="separator"]').count()).toBe(0)
+    expect(await app.page.locator('[data-testid="agents-view"] [role="separator"]').count()).toBe(1)
   })
 })
 
@@ -2414,29 +2427,29 @@ describe('severity-aware badges and needs attention filter', () => {
     expect(await allThreeCard.locator('[data-testid^="worktree-settled-"]').count()).toBe(0)
     expect(await unmergedCard.locator('[data-testid^="worktree-settled-"]').count()).toBe(0)
 
-    // 3. Attention worktrees sort above settled worktrees with collapsible smart groups
+    // 3. Main stays pinned at the top; attention worktrees sort above settled worktrees with collapsible smart groups
     await expect
       .poll(async () => page.getByTestId('agent-card').evaluateAll((els) => els.map((el) => el.getAttribute('data-checkout'))))
-      .toEqual([realAllThree, realUnmerged, realMain, realIgnoredOnly, realSettled])
+      .toEqual([realMain, realAllThree, realUnmerged, realIgnoredOnly, realSettled])
     expect(await page.getByTestId('agents-attention-group').innerText()).toBe('Needs attention (2)')
-    expect(await page.getByTestId('agents-settled-group').innerText()).toBe('Settled (3)')
+    expect(await page.getByTestId('agents-settled-group').innerText()).toBe('Settled (2)')
 
-    // Collapsing the Settled group hides settled cards without hiding attention cards,
+    // Collapsing the Settled group hides settled cards without hiding pinned main or attention cards,
     // and persists across List <-> Agents switches and across worktrees of the same repository.
     await page.getByTestId('agents-settled-group').click()
-    await expect.poll(() => page.getByTestId('agent-card').count()).toBe(2)
+    await expect.poll(() => page.getByTestId('agent-card').count()).toBe(3)
     expect(await page.getByTestId('agents-settled-group').getAttribute('aria-expanded')).toBe('false')
 
     await page.getByRole('radio', { name: 'List' }).click()
     await page.locator('[data-section="local"]').waitFor()
     await showAgents(page)
-    await expect.poll(() => page.getByTestId('agent-card').count()).toBe(2)
+    await expect.poll(() => page.getByTestId('agent-card').count()).toBe(3)
     expect(await page.getByTestId('agents-settled-group').getAttribute('aria-expanded')).toBe('false')
 
     await cardOf(page, realUnmerged).dblclick()
     await page.locator(`[data-tab-id="repo:${realUnmerged}"][aria-selected="true"]`).waitFor()
     await page.getByTestId('agents-settled-group').waitFor()
-    await expect.poll(() => page.getByTestId('agent-card').count()).toBe(2)
+    await expect.poll(() => page.getByTestId('agent-card').count()).toBe(3)
     expect(await page.getByTestId('agents-settled-group').getAttribute('aria-expanded')).toBe('false')
 
     await page.getByTestId('agents-settled-group').click()
@@ -2515,14 +2528,7 @@ describe('severity-aware badges and needs attention filter', () => {
     await showAgents(page)
 
     await expect.poll(() => page.getByTestId('agent-card').count()).toBe(3)
-    await expect.poll(() => page.getByTestId('agents-settled-group').innerText()).toBe('Settled (3)')
-    expect(await page.getByTestId('agents-attention-group').count()).toBe(0)
-    expect(await page.getByTestId('agents-running-group').count()).toBe(0)
-
-    // Pin main to the top; the two unpinned merged worktrees stay inside Settled (2).
-    await cardOf(page, realMain).getByRole('button', { name: 'Worktree actions' }).click()
-    await page.getByRole('menuitem', { name: 'Pin to top' }).click()
-
+    expect(await cardOf(page, realMain).getAttribute('data-pinned')).toBe('true')
     await expect.poll(() => page.getByTestId('agents-attention-filter').innerText()).toBe('Needs attention (0)')
     await expect.poll(() => page.getByTestId('agents-settled-group').innerText()).toBe('Settled (2)')
     expect(await page.getByTestId('agents-attention-group').count()).toBe(0)
@@ -2587,7 +2593,7 @@ describe('severity-aware badges and needs attention filter', () => {
 
     // 1. Running with 0 changed files: neither settled nor needs attention.
     await expect.poll(() => page.getByTestId('agents-running-group').innerText()).toBe('Running (1)')
-    expect(await page.getByTestId('agents-settled-group').innerText()).toBe('Settled (2)')
+    expect(await page.getByTestId('agents-settled-group').innerText()).toBe('Settled (1)')
     expect(await page.getByTestId('agents-attention-group').count()).toBe(0)
     expect(await runningCard.getAttribute('data-settled')).toBeNull()
     expect(await mainCard.getAttribute('data-settled')).toBe('true')
@@ -2595,7 +2601,7 @@ describe('severity-aware badges and needs attention filter', () => {
 
     await expect
       .poll(async () => page.getByTestId('agent-card').evaluateAll((els) => els.map((el) => el.getAttribute('data-checkout'))))
-      .toEqual([wtRunning, realMain, realOther])
+      .toEqual([realMain, wtRunning, realOther])
 
     const attentionChip = page.getByTestId('agents-attention-filter')
     expect(await attentionChip.innerText()).toBe('Needs attention (0)')
@@ -2604,9 +2610,9 @@ describe('severity-aware badges and needs attention filter', () => {
     await attentionChip.click()
     await expect.poll(() => page.getByTestId('agent-card').count()).toBe(3)
 
-    // Collapsing Settled keeps the running worktree visible.
+    // Collapsing Settled keeps pinned main and the running worktree visible.
     await page.getByTestId('agents-settled-group').click()
-    await expect.poll(() => page.getByTestId('agent-card').count()).toBe(1)
+    await expect.poll(() => page.getByTestId('agent-card').count()).toBe(2)
     expect(await runningCard.isVisible()).toBe(true)
     await page.getByTestId('agents-settled-group').click()
     await expect.poll(() => page.getByTestId('agent-card').count()).toBe(3)
@@ -2618,14 +2624,14 @@ describe('severity-aware badges and needs attention filter', () => {
     await expect.poll(() => removeDialog.innerText()).toContain('An AI agent session is currently running in this worktree and will be closed.')
     await removeDialog.getByRole('button', { name: 'Cancel' }).click()
 
-    // 2. Dirtying wt-other populates all three groups: Needs attention -> Running -> Settled.
+    // 2. Dirtying wt-other populates Needs attention -> Running (main remains pinned at top).
     await fs.writeFile(path.join(wtOther, 'wip.txt'), 'wip\n')
     await expect.poll(() => page.getByTestId('agents-attention-group').innerText(), { timeout: 15_000 }).toBe('Needs attention (1)')
     expect(await page.getByTestId('agents-running-group').innerText()).toBe('Running (1)')
-    expect(await page.getByTestId('agents-settled-group').innerText()).toBe('Settled (1)')
+    expect(await page.getByTestId('agents-settled-group').count()).toBe(0)
     await expect
       .poll(async () => page.getByTestId('agent-card').evaluateAll((els) => els.map((el) => el.getAttribute('data-checkout'))))
-      .toEqual([realOther, wtRunning, realMain])
+      .toEqual([realMain, realOther, wtRunning])
 
     await page.getByTestId('agents-running-group').click()
     await expect.poll(() => page.getByTestId('agent-card').count()).toBe(2)
@@ -2635,11 +2641,11 @@ describe('severity-aware badges and needs attention filter', () => {
     // 3. Once the agent exits with 0 changed files, the worktree settles into Settled.
     await fs.writeFile(stopFile, '')
     await expect.poll(() => page.getByTestId('agents-running-group').count(), { timeout: 15_000 }).toBe(0)
-    await expect.poll(() => page.getByTestId('agents-settled-group').innerText()).toBe('Settled (2)')
+    await expect.poll(() => page.getByTestId('agents-settled-group').innerText()).toBe('Settled (1)')
     expect(await runningCard.getAttribute('data-settled')).toBe('true')
     await expect
       .poll(async () => page.getByTestId('agent-card').evaluateAll((els) => els.map((el) => el.getAttribute('data-checkout'))))
-      .toEqual([realOther, realMain, wtRunning])
+      .toEqual([realMain, realOther, wtRunning])
   })
 
   describe('clean worktree Done/Settled smart grouping', () => {
@@ -2739,13 +2745,13 @@ setInterval(() => {
       await expect.poll(activity, { timeout: 20_000 }).toBe('ready')
       await expect.poll(() => page.getByTestId('agents-attention-group').innerText()).toBe('Needs attention (1)')
       await expect.poll(() => page.getByTestId('agents-running-group').count()).toBe(0)
-      await expect.poll(() => page.getByTestId('agents-settled-group').innerText()).toBe('Settled (1)')
+      await expect.poll(() => page.getByTestId('agents-settled-group').count()).toBe(0)
 
       await fs.writeFile(workingFile, '')
       await expect.poll(activity, { timeout: 15_000 }).toBe('working')
       await expect.poll(() => page.getByTestId('agents-attention-group').count()).toBe(0)
       await expect.poll(() => page.getByTestId('agents-running-group').innerText()).toBe('Running (1)')
-      await expect.poll(() => page.getByTestId('agents-settled-group').innerText()).toBe('Settled (1)')
+      await expect.poll(() => page.getByTestId('agents-settled-group').count()).toBe(0)
       expect(await unchangedCard.getAttribute('data-settled')).toBeNull()
 
       // 2. Stopping as Done on an unchanged branch moves the card to Needs attention, NOT Settled or Merged into main.
@@ -2754,13 +2760,13 @@ setInterval(() => {
       expect(await activity()).toBe('done')
       await expect.poll(() => page.getByTestId('agents-running-group').count()).toBe(0)
       await expect.poll(() => page.getByTestId('agents-attention-group').innerText()).toBe('Needs attention (1)')
-      await expect.poll(() => page.getByTestId('agents-settled-group').innerText()).toBe('Settled (1)')
+      await expect.poll(() => page.getByTestId('agents-settled-group').count()).toBe(0)
       expect(await page.getByTestId('agents-attention-filter').innerText()).toBe('Needs attention (1)')
       expect(await unchangedCard.getAttribute('data-settled')).toBeNull()
       expect(await unchangedCard.locator('[data-testid^="worktree-settled-"]').count()).toBe(0)
       await expect
         .poll(async () => page.getByTestId('agent-card').evaluateAll((els) => els.map((el) => el.getAttribute('data-checkout'))))
-        .toEqual([realUnchanged, realMain])
+        .toEqual([realMain, realUnchanged])
 
       // Removing a worktree with a Done session still does not warn that an agent is currently running.
       await unchangedCard.getByRole('button', { name: 'Worktree actions' }).click()
@@ -2773,7 +2779,7 @@ setInterval(() => {
       // 3. Once the session ends, the unchanged worktree settles with "No changes" instead of "Merged into main".
       await fs.writeFile(endFile, '')
       await expect.poll(() => page.getByTestId('agents-attention-group').count(), { timeout: 15_000 }).toBe(0)
-      await expect.poll(() => page.getByTestId('agents-settled-group').innerText()).toBe('Settled (2)')
+      await expect.poll(() => page.getByTestId('agents-settled-group').innerText()).toBe('Settled (1)')
       expect(await page.getByTestId('agents-attention-filter').innerText()).toBe('Needs attention (0)')
       await expect.poll(() => unchangedCard.getAttribute('data-settled')).toBe('true')
       expect(await unchangedCard.getByTestId('worktree-settled-unchanged').innerText()).toBe('No changes')
@@ -2821,7 +2827,7 @@ setInterval(() => {
       await expect.poll(activity, { timeout: 20_000 }).toBe('ready')
       await expect.poll(() => page.getByTestId('agents-attention-group').innerText()).toBe('Needs attention (2)')
       await expect.poll(() => page.getByTestId('agents-running-group').count()).toBe(0)
-      await expect.poll(() => page.getByTestId('agents-settled-group').innerText()).toBe('Settled (1)')
+      await expect.poll(() => page.getByTestId('agents-settled-group').count()).toBe(0)
       expect(await doneCard.getAttribute('data-settled')).toBeNull()
       expect(await doneCard.getByTestId('worktree-settled-merged').count()).toBe(0)
 
@@ -2830,7 +2836,7 @@ setInterval(() => {
       await expect.poll(activity, { timeout: 15_000 }).toBe('working')
       await expect.poll(() => page.getByTestId('agents-attention-group').innerText()).toBe('Needs attention (1)')
       await expect.poll(() => page.getByTestId('agents-running-group').innerText()).toBe('Running (1)')
-      await expect.poll(() => page.getByTestId('agents-settled-group').innerText()).toBe('Settled (1)')
+      await expect.poll(() => page.getByTestId('agents-settled-group').count()).toBe(0)
       expect(await doneCard.getAttribute('data-settled')).toBeNull()
 
       // 3. Finishing its turn (`Done`) while keeping its shell open moves the clean merged worktree to Settled.
@@ -2838,12 +2844,12 @@ setInterval(() => {
       await expect.poll(sessionText, { timeout: 15_000 }).toBe('Done')
       expect(await activity()).toBe('done')
       await expect.poll(() => page.getByTestId('agents-running-group').count()).toBe(0)
-      await expect.poll(() => page.getByTestId('agents-settled-group').innerText()).toBe('Settled (2)')
+      await expect.poll(() => page.getByTestId('agents-settled-group').innerText()).toBe('Settled (1)')
       expect(await doneCard.getAttribute('data-settled')).toBe('true')
       expect(await doneCard.getByTestId('worktree-settled-merged').innerText()).toBe('Merged into main')
       await expect
         .poll(async () => page.getByTestId('agent-card').evaluateAll((els) => els.map((el) => el.getAttribute('data-checkout'))))
-        .toEqual([realAttention, realMain, realDone])
+        .toEqual([realMain, realAttention, realDone])
 
       // Removing a settled worktree with a Done session does not warn that an agent is currently running.
       await doneCard.getByRole('button', { name: 'Worktree actions' }).click()
@@ -2857,7 +2863,7 @@ setInterval(() => {
       await fs.writeFile(workingAgainFile, '')
       await expect.poll(activity, { timeout: 15_000 }).toBe('working')
       await expect.poll(() => page.getByTestId('agents-running-group').innerText()).toBe('Running (1)')
-      await expect.poll(() => page.getByTestId('agents-settled-group').innerText()).toBe('Settled (1)')
+      await expect.poll(() => page.getByTestId('agents-settled-group').count()).toBe(0)
       expect(await doneCard.getAttribute('data-settled')).toBeNull()
 
       await fs.writeFile(endFile, '')
@@ -2940,7 +2946,7 @@ setInterval(() => {
     await expect.poll(activity, { timeout: 20_000 }).toBe('ready')
     await expect.poll(() => page.getByTestId('agents-attention-group').innerText()).toBe('Needs attention (1)')
     await expect.poll(() => page.getByTestId('agents-running-group').count()).toBe(0)
-    await expect.poll(() => page.getByTestId('agents-settled-group').innerText()).toBe('Settled (1)')
+    await expect.poll(() => page.getByTestId('agents-settled-group').count()).toBe(0)
     expect(await page.getByTestId('agents-attention-filter').innerText()).toBe('Needs attention (1)')
 
     // 2. Actively working (`working`) moves the dirty worktree into Running (and out of Needs attention).
@@ -2948,11 +2954,11 @@ setInterval(() => {
     await expect.poll(activity, { timeout: 15_000 }).toBe('working')
     await expect.poll(() => page.getByTestId('agents-running-group').innerText()).toBe('Running (1)')
     await expect.poll(() => page.getByTestId('agents-attention-group').count()).toBe(0)
-    await expect.poll(() => page.getByTestId('agents-settled-group').innerText()).toBe('Settled (1)')
+    await expect.poll(() => page.getByTestId('agents-settled-group').count()).toBe(0)
     expect(await page.getByTestId('agents-attention-filter').innerText()).toBe('Needs attention (0)')
     await expect
       .poll(async () => page.getByTestId('agent-card').evaluateAll((els) => els.map((el) => el.getAttribute('data-checkout'))))
-      .toEqual([realDirty, realMain])
+      .toEqual([realMain, realDirty])
 
     // 3. Waiting for user approval (`waiting`) moves the worktree to Needs attention.
     await fs.writeFile(waitingFile, '')

@@ -1774,6 +1774,20 @@ body.og-resizing-row * {
   color: var(--accent);
 }
 
+.og-wtcard__pin--fixed {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  cursor: default;
+}
+
+.og-wtcard__pin-icon {
+  width: 14px;
+  height: 14px;
+}
+
 .og-wtcard__menu {
   flex: none;
   margin: -4px 0;

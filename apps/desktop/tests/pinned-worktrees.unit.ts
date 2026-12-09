@@ -63,6 +63,24 @@ describe('pinnedWorktrees', () => {
     expect(prunePinnedWorktrees([], checkouts)).toEqual([])
   })
 
+  it('always treats the main checkout as pinned, orders it first, and prunes legacy main entries', () => {
+    const main = { path: '/repo', isMain: true }
+    const wtA = { path: '/repo.wt/a', isMain: false }
+    const wtB = { path: '/repo.wt/b', isMain: false }
+
+    expect(isWorktreePinned([], main)).toBe(true)
+    expect(isWorktreePinned([], wtA)).toBe(false)
+    expect(isWorktreePinned(['/repo.wt/a'], wtA)).toBe(true)
+
+    expect(orderPinnedWorktrees([wtA, main, wtB], [])).toEqual([main, wtA, wtB])
+    expect(orderPinnedWorktrees([wtA, main, wtB], ['/repo.wt/b'])).toEqual([main, wtB, wtA])
+    expect(orderPinnedWorktrees([wtA, main, wtB], ['/repo.wt/b', '/repo'])).toEqual([main, wtB, wtA])
+
+    const kept = ['/repo.wt/a']
+    expect(prunePinnedWorktrees(kept, [main, wtA])).toBe(kept)
+    expect(prunePinnedWorktrees(['/repo', '/repo.wt/a'], [main, wtA])).toEqual(['/repo.wt/a'])
+  })
+
   it('persists and loads pinned worktrees by normalized repository key', () => {
     const store = new Map<string, string>()
     vi.stubGlobal('localStorage', {

@@ -383,11 +383,15 @@ function WorktreeCard({
     { label: 'Find in commit graph', disabled: !canFindInGraph, onSelect: onFindInGraph },
     { label: 'Open in terminal', onSelect: onOpenTerminal },
     { type: 'separator' as const },
-    {
-      label: pinned ? 'Unpin from top' : 'Pin to top',
-      icon: pinned ? <PinOff /> : <Pin />,
-      onSelect: onTogglePin,
-    },
+    ...(checkout.isMain
+      ? []
+      : [
+          {
+            label: pinned ? 'Unpin from top' : 'Pin to top',
+            icon: pinned ? <PinOff /> : <Pin />,
+            onSelect: onTogglePin,
+          },
+        ]),
     { label: 'Add to chat', icon: <MessageSquarePlus />, onSelect: onAddToChat },
     ...(checkout.isMain
       ? []
@@ -436,21 +440,32 @@ function WorktreeCard({
         </span>
         {checkout.locked && <Lock className="og-wtcard__icon og-faint" aria-label="Locked" />}
         {checkout.missing && <span className="og-badge og-badge--warning">Folder missing</span>}
-        <IconButton
-          icon={Pin}
-          label={pinned ? 'Unpin from top' : 'Pin to top'}
-          size="sm"
-          className={cx('og-wtcard__pin', pinned && 'og-wtcard__pin--pinned')}
-          data-testid="agent-card-pin"
-          onClick={(event) => {
-            event.stopPropagation()
-            onTogglePin()
-          }}
-          onDoubleClick={(event) => event.stopPropagation()}
-          onKeyDown={(event) => {
-            if (event.key === 'Enter') event.stopPropagation()
-          }}
-        />
+        {checkout.isMain ? (
+          <span
+            className="og-wtcard__pin og-wtcard__pin--pinned og-wtcard__pin--fixed"
+            data-tip="Main repository is always pinned"
+            aria-label="Pinned to top"
+            data-testid="agent-card-pin-fixed"
+          >
+            <Pin className="og-wtcard__pin-icon" aria-hidden />
+          </span>
+        ) : (
+          <IconButton
+            icon={Pin}
+            label={pinned ? 'Unpin from top' : 'Pin to top'}
+            size="sm"
+            className={cx('og-wtcard__pin', pinned && 'og-wtcard__pin--pinned')}
+            data-testid="agent-card-pin"
+            onClick={(event) => {
+              event.stopPropagation()
+              onTogglePin()
+            }}
+            onDoubleClick={(event) => event.stopPropagation()}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter') event.stopPropagation()
+            }}
+          />
+        )}
         <IconButton
           icon={EllipsisVertical}
           label="Worktree actions"
@@ -739,6 +754,7 @@ export function AgentsPanel() {
   }
 
   const togglePin = (checkout: CheckoutSummary) => {
+    if (checkout.isMain) return
     const next = isWorktreePinned(pinnedWorktrees, checkout.path)
       ? withoutPinnedWorktree(pinnedWorktrees, checkout.path)
       : withPinnedWorktree(pinnedWorktrees, checkout.path)
@@ -771,8 +787,8 @@ export function AgentsPanel() {
           ...pausedFor(checkout).map((saved) => saved.sessionName),
         )),
   )
-  const pinnedShown = shown.filter((checkout) => isWorktreePinned(pinnedWorktrees, checkout.path))
-  const unpinnedShown = shown.filter((checkout) => !isWorktreePinned(pinnedWorktrees, checkout.path))
+  const pinnedShown = shown.filter((checkout) => isWorktreePinned(pinnedWorktrees, checkout))
+  const unpinnedShown = shown.filter((checkout) => !isWorktreePinned(pinnedWorktrees, checkout))
   const groupOf = (checkout: CheckoutSummary) => worktreeGroup(checkout, statusContext(checkout))
   const attentionUnpinned = unpinnedShown.filter((checkout) => groupOf(checkout) === 'attention')
   const runningUnpinned = unpinnedShown.filter((checkout) => groupOf(checkout) === 'running')
@@ -781,7 +797,7 @@ export function AgentsPanel() {
 
   const selectedCheckout = checkouts?.find((checkout) => samePath(checkout.path, selectedPath))
   const selectedGroup: keyof AgentsGroupCollapsed | null =
-    selectedCheckout !== undefined && !isWorktreePinned(pinnedWorktrees, selectedCheckout.path) ? groupOf(selectedCheckout) : null
+    selectedCheckout !== undefined && !isWorktreePinned(pinnedWorktrees, selectedCheckout) ? groupOf(selectedCheckout) : null
 
   useLayoutEffect(() => {
     if (prevSelectedKey.current !== selectedKey) {
@@ -836,7 +852,7 @@ export function AgentsPanel() {
         pullRequest={checkout.branch ? pullRequests.get(checkout.branch) : undefined}
         forge={forge}
         selected={isSelected(checkout)}
-        pinned={isWorktreePinned(pinnedWorktrees, checkout.path)}
+        pinned={isWorktreePinned(pinnedWorktrees, checkout)}
         settled={isSettled(checkout, context)}
         settledIndicator={worktreeSettledIndicator(checkout, context)}
       showIgnoredArtifacts={showIgnoredArtifacts}
