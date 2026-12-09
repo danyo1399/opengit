@@ -18,6 +18,7 @@ import { openContextMenu } from '@renderer/state/uiStore'
 import type { Tracker } from '@renderer/state/trackers'
 import { IconButton } from '@renderer/ui/Button'
 import { Spinner } from '@renderer/ui/Misc'
+import { serializeTooltipPills } from '@renderer/ui/Tooltip'
 import { ISSUE_LIST_FOCUS_STALE_MS, mergeObservedIssue } from '@renderer/util/issues'
 import { shouldRefreshOnFocus } from '@renderer/util/pullRequests'
 
@@ -146,7 +147,8 @@ export function TrackerSection({ tracker, refreshKey = 0 }: { tracker: Tracker; 
             role="button"
             tabIndex={0}
             data-testid={`${kind}-${issue.key ?? issue.number}`}
-            data-tip={[issue.title, issue.labels.join(', ')].filter(Boolean).join('\n')}
+            data-tip={issue.title}
+            data-tip-pills={serializeTooltipPills(issue.labels)}
             onClick={() => show(issue)}
             onKeyDown={(event) => {
               if (event.key === 'Enter') show(issue)

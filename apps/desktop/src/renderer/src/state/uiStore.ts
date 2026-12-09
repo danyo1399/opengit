@@ -49,6 +49,8 @@ export interface Toast {
 
 export interface TooltipState {
   text: string
+  /** Optional pill badges rendered beneath `text` inside the tooltip (e.g. issue labels). */
+  pills?: string[]
   /** Horizontal centre of the anchor. */
   x: number
   /** Top and bottom edges of the anchor, to place the tooltip above or below it. */

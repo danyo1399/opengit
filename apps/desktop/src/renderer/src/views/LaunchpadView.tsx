@@ -14,6 +14,7 @@ import { TRACKERS, type Tracker } from '@renderer/state/trackers'
 import { openContextMenu, type MenuItem } from '@renderer/state/uiStore'
 import { Button, IconButton } from '@renderer/ui/Button'
 import { EmptyState, Spinner } from '@renderer/ui/Misc'
+import { serializeTooltipPills } from '@renderer/ui/Tooltip'
 import { cx } from '@renderer/util/cx'
 import { countLabel } from '@renderer/util/format'
 import {
@@ -742,7 +743,7 @@ export function LaunchpadView() {
                     >
                       <CircleDot className="og-prcard__icon" aria-hidden />
                       <span className="og-card__text">
-                        <span className="og-truncate" data-tip={item.issue.title}>
+                        <span className="og-truncate" data-tip={item.issue.title} data-tip-pills={serializeTooltipPills(item.issue.labels)}>
                           <span className="og-prcard__number">{item.issue.key ?? `#${item.issue.number}`}</span> {item.issue.title}
                         </span>
                         <span className="og-card__meta">

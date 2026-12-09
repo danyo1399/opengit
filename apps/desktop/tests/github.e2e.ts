@@ -967,6 +967,46 @@ describe('GitHub issues, read and worked on through the gh CLI', () => {
     await expect.poll(() => page.getByTestId('issue-title').innerText()).toContain('#7 Renamed on GitHub')
     await expect.poll(() => page.getByTestId('issue-7').innerText()).toContain('Renamed on GitHub')
   })
+
+  test('shows issue label pills in the hover tooltip', async () => {
+    const fixture = await repository()
+    await fs.writeFile(
+      fixture.path('issues.json'),
+      JSON.stringify([
+        {
+          ...ISSUES[0],
+          labels: [{ name: 'bug' }, { name: 'enhancement' }, { name: 'needs triage' }],
+        },
+        {
+          ...ISSUES[0],
+          number: 8,
+          title: 'Second issue without labels',
+          url: address('issues', 8),
+          labels: [],
+        },
+      ]),
+    )
+
+    app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin') })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await ensureSectionOpen(page, 'issues')
+
+    const issue7 = page.getByTestId('issue-7')
+    await issue7.waitFor()
+    await issue7.hover()
+
+    const tooltip = page.locator('.og-tooltip')
+    await tooltip.waitFor()
+    expect(await tooltip.locator('.og-tooltip__text').innerText()).toBe('Nothing works')
+    expect(await tooltip.locator('.og-tooltip__pill').allInnerTexts()).toEqual(['bug', 'enhancement', 'needs triage'])
+
+    const issue8 = page.getByTestId('issue-8')
+    await issue8.waitFor()
+    await issue8.hover()
+    await expect.poll(() => tooltip.locator('.og-tooltip__text').innerText()).toBe('Second issue without labels')
+    expect(await page.locator('.og-tooltip .og-tooltip__pill').count()).toBe(0)
+  })
 })
 
 describe('a repository on GitHub Enterprise Server', () => {

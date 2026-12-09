@@ -23,6 +23,7 @@ import { useApp } from '@renderer/state/appStore'
 import { openContextMenu, openDropdown, type MenuItem } from '@renderer/state/uiStore'
 import { Button, IconButton } from '@renderer/ui/Button'
 import { EmptyState, Spinner } from '@renderer/ui/Misc'
+import { serializeTooltipPills } from '@renderer/ui/Tooltip'
 import { cx } from '@renderer/util/cx'
 import { fullDateTime, hueFor, initials } from '@renderer/util/format'
 import {
@@ -597,6 +598,7 @@ export function MyIssuesTab({
                         type="button"
                         className="og-issues-table__title-btn"
                         data-tip={item.issue.title}
+                        data-tip-pills={serializeTooltipPills(item.issue.labels)}
                         onClick={() => void openIssueInApp(item)}
                       >
                         <span className="og-issues-table__title">{item.issue.title}</span>{' '}
@@ -622,7 +624,7 @@ export function MyIssuesTab({
                             </span>
                           ))}
                           {extraLabels.length > 0 && (
-                            <span className="og-issues-table__label" data-tip={extraLabels.join(', ')}>
+                            <span className="og-issues-table__label" data-tip-pills={serializeTooltipPills(extraLabels)}>
                               +{extraLabels.length}
                             </span>
                           )}

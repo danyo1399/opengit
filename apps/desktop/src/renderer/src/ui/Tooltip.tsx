@@ -1,10 +1,50 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useUi, type TooltipState } from '@renderer/state/uiStore'
+import { cx } from '@renderer/util/cx'
 
 const HIDE_KEYS = new Set(['Escape', 'Enter', ' ', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Tab'])
 
+/** Serialize a list of pill labels into a `data-tip-pills` attribute value. */
+export function serializeTooltipPills(pills: readonly string[]): string | undefined {
+  const cleaned = pills.map((pill) => pill.trim()).filter(Boolean)
+  return cleaned.length > 0 ? JSON.stringify(cleaned) : undefined
+}
+
+/** Parse a `data-tip-pills` attribute value into a list of non-empty pill labels. */
+export function parseTooltipPills(raw: string | null): string[] {
+  if (!raw) return []
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return []
+    return parsed
+      .filter((item): item is string => typeof item === 'string')
+      .map((item) => item.trim())
+      .filter(Boolean)
+  } catch {
+    return []
+  }
+}
+
+/** Presentational body of a tooltip: optional text and optional label pills. */
+export function TooltipContent({ text, pills }: Pick<TooltipState, 'text' | 'pills'>) {
+  return (
+    <>
+      {text && <div className="og-tooltip__text">{text}</div>}
+      {pills && pills.length > 0 && (
+        <div className="og-tooltip__pills" data-testid="tooltip-pills">
+          {pills.map((pill, index) => (
+            <span key={`${pill}-${index}`} className="og-badge og-tooltip__pill">
+              {pill}
+            </span>
+          ))}
+        </div>
+      )}
+    </>
+  )
+}
+
 /**
- * Shows tooltips for any element carrying a `data-tip` attribute.
+ * Shows tooltips for any element carrying a `data-tip` or `data-tip-pills` attribute.
  * `data-tip-delay` overrides the hover delay in milliseconds.
  */
 export function TooltipHost() {
@@ -26,7 +66,7 @@ export function TooltipHost() {
     }
 
     const onOver = (event: MouseEvent) => {
-      const target = (event.target as Element | null)?.closest?.('[data-tip]') ?? null
+      const target = (event.target as Element | null)?.closest?.('[data-tip], [data-tip-pills]') ?? null
       if (target === current) return
       cancel()
       show(null)
@@ -36,9 +76,16 @@ export function TooltipHost() {
       timer = window.setTimeout(() => {
         if (!target.isConnected) return
         const text = target.getAttribute('data-tip') ?? ''
-        if (!text) return
+        const pills = parseTooltipPills(target.getAttribute('data-tip-pills'))
+        if (!text && pills.length === 0) return
         const rect = target.getBoundingClientRect()
-        show({ text, x: rect.left + rect.width / 2, top: rect.top, bottom: rect.bottom })
+        show({
+          text,
+          ...(pills.length > 0 ? { pills } : {}),
+          x: rect.left + rect.width / 2,
+          top: rect.top,
+          bottom: rect.bottom,
+        })
       }, Number.isFinite(delay) ? delay : 350)
     }
 
@@ -65,25 +112,26 @@ export function TooltipHost() {
   return <TooltipView {...tooltip} />
 }
 
-function TooltipView({ text, x, top, bottom }: TooltipState) {
+function TooltipView({ text, pills, x, top, bottom }: TooltipState) {
   const ref = useRef<HTMLDivElement>(null)
   const [position, setPosition] = useState({ left: x, above: true })
+  const pillsKey = pills?.join('\0') ?? ''
 
   // Centre above the anchor when it fits, otherwise below it; never leave the window.
   useLayoutEffect(() => {
     const { width, height } = ref.current?.getBoundingClientRect() ?? { width: 0, height: 0 }
     const left = Math.min(Math.max(8 + width / 2, x), window.innerWidth - 8 - width / 2)
     setPosition({ left, above: top - 8 - height >= 8 })
-  }, [x, top, bottom, text])
+  }, [x, top, bottom, text, pillsKey])
 
   return (
     <div
       ref={ref}
-      className="og-tooltip"
+      className={cx('og-tooltip', pills && pills.length > 0 && 'og-tooltip--pills')}
       role="tooltip"
       style={{ left: position.left, top: position.above ? top - 8 : bottom + 8, transform: position.above ? 'translate(-50%, -100%)' : 'translate(-50%, 0)' }}
     >
-      {text}
+      <TooltipContent text={text} pills={pills} />
     </div>
   )
 }

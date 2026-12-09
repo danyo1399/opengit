@@ -1221,6 +1221,33 @@
   animation: og-fade-in 0.08s;
 }
 
+.og-tooltip--pills {
+  padding: 5px 8px 6px;
+}
+
+.og-tooltip__pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  white-space: normal;
+}
+
+.og-tooltip__text + .og-tooltip__pills {
+  margin-top: 5px;
+}
+
+.og-tooltip .og-tooltip__pill {
+  height: auto;
+  min-height: 16px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(77, 136, 235, 0.22);
+  color: #79aef8;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
 /* Toasts */
 .og-toasts {
   position: fixed;
