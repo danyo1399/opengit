@@ -381,7 +381,21 @@ body.og-dragging-section * {
 
 .og-side__header-action {
   display: inline-flex;
+  align-items: center;
+  gap: 3px;
   margin-left: auto;
+}
+
+.og-side__create-issue {
+  background: color-mix(in srgb, var(--success) 22%, transparent);
+  border-color: color-mix(in srgb, var(--success) 50%, transparent);
+  color: var(--success);
+}
+
+.og-side__create-issue:hover {
+  background: var(--success);
+  border-color: var(--success);
+  color: var(--success-fg);
 }
 
 .og-side__items {

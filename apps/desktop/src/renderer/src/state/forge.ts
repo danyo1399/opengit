@@ -7,7 +7,7 @@
  */
 import { useEffect, useMemo, useState } from 'react'
 import { api } from '@renderer/api/client'
-import type { CreatePullRequestInput, ForgeConnection, Issue, IssueDetails, IssueEditOptions, PullRequest, UpdateIssueInput } from '@shared/types'
+import type { CreateIssueInput, CreatePullRequestInput, ForgeConnection, Issue, IssueDetails, IssueEditOptions, PullRequest, UpdateIssueInput } from '@shared/types'
 import { githubPage, issueQuery, pullRequestQuery } from '@shared/github'
 import type { IssueProviderKind } from '@shared/issueTriage'
 import { gitlabPage, mergeRequestQuery } from '@shared/gitlab'
@@ -83,7 +83,13 @@ export interface ForgeApi extends Proposals {
   updateIssue?(path: string, number: number, input: UpdateIssueInput): Promise<IssueDetails>
   /** Available labels and assignees for editing an issue. */
   issueEditOptions?(path: string, number: number): Promise<IssueEditOptions>
-  createIssue(path: string, input: { title: string; body: string }): Promise<IssueDetails>
+  createIssue(path: string, input: CreateIssueInput): Promise<IssueDetails>
+  /** Available labels and assignees for new issues, when the forge exposes them. */
+  issueMetadata?(path: string): Promise<IssueEditOptions>
+  /** Whether new issues accept label names on creation. */
+  supportsIssueLabels?: boolean
+  /** Whether new issues accept assignee logins on creation. */
+  supportsIssueAssignees?: boolean
 }
 
 const GITHUB: ForgeApi = {
@@ -124,6 +130,9 @@ const GITHUB: ForgeApi = {
   updateIssue: (path, number, input) => api.github.updateIssue(path, number, input),
   issueEditOptions: (path, number) => api.github.issueEditOptions(path, number),
   createIssue: (path, input) => api.github.createIssue(path, input),
+  issueMetadata: (path) => api.github.issueMetadata(path),
+  supportsIssueLabels: true,
+  supportsIssueAssignees: true,
 }
 
 /** Whether the service is GitHub, where pull requests are read and acted on in the app. */
@@ -181,6 +190,8 @@ const GITLAB: ForgeApi = {
   updateIssue: (path, number, input) => api.gitlab.updateIssue(path, number, input),
   issueEditOptions: (path, number) => api.gitlab.issueEditOptions(path, number),
   createIssue: (path, input) => api.gitlab.createIssue(path, input),
+  supportsIssueLabels: true,
+  supportsIssueAssignees: true,
 }
 
 const AZURE: ForgeApi = {

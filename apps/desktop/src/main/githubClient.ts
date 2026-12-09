@@ -9,7 +9,7 @@
  * stand-in: `OPENGIT_GITHUB_API_URL` for github.com's API,
  * `OPENGIT_GITHUB_LOGIN_URL` for its sign-in pages.
  */
-import type { CreatePullRequestInput, GitHubOwner, GitHubRepository, IssueAssigneeOption, IssueEditOptions, IssueLabelOption, MergeMethod, PullRequestCheck, PullRequestDetails, PullRequestReview, UpdateIssueInput } from '../shared/types'
+import type { CreateIssueInput, CreatePullRequestInput, GitHubOwner, GitHubRepository, IssueAssigneeOption, IssueEditOptions, IssueLabelOption, MergeMethod, PullRequestCheck, PullRequestDetails, PullRequestReview, UpdateIssueInput } from '../shared/types'
 import { decodeEntities } from '../shared/html'
 import type { IssueState } from '../shared/github'
 import type { GhIssue, GhPullRequest } from './github'
@@ -807,8 +807,11 @@ export async function viewIssueBodyHtml(
 }
 
 /** Open an issue; resolves with its number. */
-export async function createIssue(credential: Credential, slug: string, input: { title: string; body: string }): Promise<number> {
-  const { value } = await rest<{ number: number }>(credential, 'POST', `${repoPath(slug)}/issues`, { title: input.title, body: input.body })
+export async function createIssue(credential: Credential, slug: string, input: CreateIssueInput): Promise<number> {
+  const payload: Record<string, unknown> = { title: input.title, body: input.body }
+  if (input.labels?.length) payload.labels = input.labels
+  if (input.assignees?.length) payload.assignees = input.assignees
+  const { value } = await rest<{ number: number }>(credential, 'POST', `${repoPath(slug)}/issues`, payload)
   return value.number
 }
 

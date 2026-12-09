@@ -8,22 +8,22 @@ import type { StoreApi } from 'zustand'
 import { branchForIssue, githubSlug } from '@shared/github'
 import { isAiConfigured } from '@shared/settings'
 import { PullRequestDraftLoader } from '@renderer/components/github/PullRequestDraftLoader'
-import { forgeOf, hasIssues, isGitHub, type Proposals } from '@renderer/state/forge'
+import { forgeOf, type Proposals, isGitHub } from '@renderer/state/forge'
 import { proposalsChanged } from '@renderer/state/graphGitHub'
 import { issuesChanged, issueScopeKey } from '@renderer/state/issueSync'
 import type { Issue, PullRequest } from '@shared/types'
 import { api } from '@renderer/api/client'
-import { runTracked } from '@renderer/state/run'
+import { headRef, restoreSnapshot, runOperation, runTracked, snapshotRefs } from '@renderer/state/run'
 import { confirm } from '@renderer/ui/confirm'
 import type { RepoState } from '@renderer/state/repoStore'
 import { toast } from '@renderer/state/uiStore'
 import { prompt } from '@renderer/ui/prompt'
 import { checkout, createBranch, currentBranch } from './branch'
 import { push, pushBranch } from './remote'
-import { runOperation } from '@renderer/state/run'
 import { useApp } from '@renderer/state/appStore'
 import { repositoryName } from '@renderer/util/paths'
 import { listOf } from '@renderer/util/pullRequests'
+import { refNameError, refNameTaken } from '@renderer/util/refs'
 import { cloneUrlOf, savedCloneProtocol, type CloneProtocol } from '@renderer/util/repositories'
 import type { GitHubOwner, GitHubRepository } from '@shared/types'
 
@@ -229,32 +229,9 @@ export async function forkOnGitHub(store: StoreApi<RepoState>, remote: Remote): 
   if (result.ok) toast('success', `Forked as ${result.result.url}`, 'Pushes go to the fork now; "upstream" is the repository it came from.')
 }
 
-/** Ask for a title and a description, then open an issue of the repository, and show it as it stands. */
-export async function createIssueDialog(store: StoreApi<RepoState>): Promise<void> {
-  const state = store.getState()
-  const service = await forgeOf(state.path)
-  const forge = hasIssues(service) ? service : null
-  const connection = service ? await service.connection(state.path).catch(() => null) : null
-  if (!forge || !connection?.ready || !connection.slug) {
-    toast('error', `${service?.words.on ?? 'That service'} is not connected for this repository`, connection?.reason ?? 'Check where its remote is.')
-    return
-  }
-  await prompt({
-    title: 'Create an issue',
-    description: `On ${connection.slug}.`,
-    width: 'lg',
-    fields: [
-      { name: 'title', type: 'text', label: 'Title', autoFocus: true, validate: (value) => (!value.trim() ? 'Enter a title.' : undefined) },
-      { name: 'body', type: 'textarea', label: 'Description', rows: 6 },
-    ],
-    submitLabel: 'Create issue',
-    onSubmit: async (values) => {
-      const issue = await forge.createIssue(state.path, { title: String(values.title).trim(), body: String(values.body) })
-      issuesChanged(issueScopeKey(state.path))
-      toast('success', `Issue #${issue.number} created`)
-      store.getState().openView({ kind: 'issue', number: issue.number })
-    },
-  })
+/** Open the center view to create a new issue for the repository. */
+export function openCreateIssueView(store: StoreApi<RepoState>): void {
+  store.getState().openView({ kind: 'createIssue' })
 }
 
 /**
@@ -318,6 +295,39 @@ export async function createCardDialog(store: StoreApi<RepoState>): Promise<void
 /** Make a branch for `issue`, its name offered from the issue's number and title. */
 export function createBranchForIssue(store: StoreApi<RepoState>, issue: Issue): Promise<void> {
   return createBranch(store, { name: branchForIssue(issue), checkout: true })
+}
+
+/**
+ * Create and check out the suggested branch for `issue` without prompting,
+ * falling back to the interactive dialog if the generated name is invalid or taken.
+ */
+export async function createBranchForIssueDirect(store: StoreApi<RepoState>, issue: Issue): Promise<boolean> {
+  const name = branchForIssue(issue)
+  const state = store.getState()
+  const localNames = state.branches.filter((branch) => branch.isLocal).map((branch) => branch.name)
+  if (refNameError(name) || refNameTaken(name, localNames)) {
+    await createBranchForIssue(store, issue)
+    return false
+  }
+  const previous = state.status?.head
+  const snapshot = await snapshotRefs(store)
+  const create = async () => {
+    await api.git.createBranch(state.path, name, { checkout: true })
+    await store.getState().refresh('refs')
+  }
+  const ok = await runOperation(store, `Create branch ${name}`, create)
+  if (ok) {
+    store.getState().pushUndo({
+      label: `Create branch ${name}`,
+      description: previous ? `Check out ${headRef(previous)} again, then delete the branch.` : `Delete the branch "${name}".`,
+      undo: async () => {
+        if (previous) await api.git.checkout(state.path, { ref: headRef(previous), autostash: true })
+        await restoreSnapshot(store, snapshot, 'refs')
+      },
+      redo: create,
+    })
+  }
+  return ok
 }
 
 /**

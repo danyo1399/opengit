@@ -70,6 +70,7 @@ import type {
   AiStatus,
   AppInfo,
   AppSettings,
+  CreateIssueInput,
   CreatePullRequestInput,
   AgentInfo,
   AgentPluginInfo,
@@ -450,7 +451,9 @@ export interface GitHubApi {
   listIssuesAcross(repoPaths: string[]): Promise<Issue[]>
   /** An issue with its text: the body and the comments. */
   viewIssue(repoPath: string, number: number): Promise<IssueDetails>
-  createIssue(repoPath: string, input: { title: string; body: string }): Promise<IssueDetails>
+  createIssue(repoPath: string, input: CreateIssueInput): Promise<IssueDetails>
+  /** Labels and assignees available for new issues in the repository. */
+  issueMetadata(repoPath: string): Promise<IssueEditOptions>
   /** Say something about an issue. Resolves with the issue as it stands afterwards. */
   commentOnIssue(repoPath: string, number: number, body: string): Promise<IssueDetails>
   /** Close an open issue, or reopen a closed one. Resolves with the issue as it stands afterwards. */
@@ -527,7 +530,7 @@ export interface GitLabApi {
   listIssues(repoPath: string, query: GitLabQuery): Promise<Issue[]>
   /** An issue with its text: the description and the comments. */
   viewIssue(repoPath: string, number: number): Promise<IssueDetails>
-  createIssue(repoPath: string, input: { title: string; body: string }): Promise<IssueDetails>
+  createIssue(repoPath: string, input: CreateIssueInput): Promise<IssueDetails>
   commentOnIssue(repoPath: string, number: number, body: string): Promise<IssueDetails>
   /** Close an open issue, or reopen a closed one. */
   setIssueState(repoPath: string, number: number, state: 'opened' | 'closed'): Promise<IssueDetails>
@@ -554,7 +557,7 @@ export interface AzureApi {
   /** A work item with its text: the description and the comments. */
   viewIssue(repoPath: string, number: number): Promise<IssueDetails>
   /** A new work item, of the Task type every process of Azure Boards has. */
-  createIssue(repoPath: string, input: { title: string; body: string }): Promise<IssueDetails>
+  createIssue(repoPath: string, input: CreateIssueInput): Promise<IssueDetails>
   commentOnIssue(repoPath: string, number: number, body: string): Promise<IssueDetails>
   /** Move a work item to one of the other states its type allows. */
   moveWorkItem(repoPath: string, number: number, state: string): Promise<IssueDetails>

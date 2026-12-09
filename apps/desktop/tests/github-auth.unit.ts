@@ -18,6 +18,7 @@ import {
   listRepositories,
   listForks,
   listOwners,
+  createIssue,
   createPullRequest,
   createRepository,
   addSshKey,
@@ -48,7 +49,7 @@ import {
   updateIssue,
   listIssueEditOptions,
 } from '../src/main/githubClient'
-import { checkStoredTokens, createGitHubApi, findGitHubAccessHint, findPullRequestTemplate, findRefusedAccessHint, findRefusedSignInHint, ghRestArgs, parseRepositoryLines, pullRequestCreateArgs, readWorkflowRuns, repositoryListArgs, stopTokenRefreshTimer, toWorkflowRunDetails } from '../src/main/github'
+import { checkStoredTokens, createGitHubApi, findGitHubAccessHint, findPullRequestTemplate, findRefusedAccessHint, findRefusedSignInHint, ghRestArgs, issueCreateArgs, parseRepositoryLines, pullRequestCreateArgs, readWorkflowRuns, repositoryListArgs, stopTokenRefreshTimer, toWorkflowRunDetails } from '../src/main/github'
 import { mkdirSync } from 'node:fs'
 
 const grant = { url: 'https://github.com', username: 'ada', token: 'gho_secret' }
@@ -893,6 +894,36 @@ describe('the GitHub API, asked with a token', () => {
       allowCustomLabels: false,
       allowCustomAssignees: false,
     })
+
+    // Partial failure: assignees forbidden, labels still returned.
+    answers.set('GET /repos/octocat/demo/assignees', () => ({ status: 403, json: { message: 'Forbidden' } }))
+    expect(await listIssueEditOptions(tokenRequester(credential), 'octocat/demo')).toEqual({
+      labels: [
+        { name: 'bug', color: 'd73a4a' },
+        { name: 'enhancement', color: 'a2eeef', description: 'New feature' },
+      ],
+      assignees: [],
+      singleAssignee: false,
+      allowCustomLabels: false,
+      allowCustomAssignees: false,
+    })
+  })
+
+  it('creates an issue with optional labels and assignees and omits empty arrays', async () => {
+    answers.set('POST /repos/octocat/demo/issues', () => ({ json: { number: 42 } }))
+
+    expect(await createIssue(credential, 'octocat/demo', { title: 'Plain', body: 'Details' })).toBe(42)
+    expect(asked[0].body).toEqual({ title: 'Plain', body: 'Details' })
+
+    expect(
+      await createIssue(credential, 'octocat/demo', {
+        title: 'With meta',
+        body: 'Body',
+        labels: ['bug', 'ui'],
+        assignees: ['ada'],
+      }),
+    ).toBe(42)
+    expect(asked[1].body).toEqual({ title: 'With meta', body: 'Body', labels: ['bug', 'ui'], assignees: ['ada'] })
   })
 
   it('signs in through the device flow: waits while the code is pending, slows down when told to, and keeps the token', async () => {
@@ -1069,6 +1100,26 @@ describe('pull requests through gh, and the template', () => {
   it('gives gh the reviewers, assignees and labels of a new pull request', () => {
     const args = pullRequestCreateArgs('o/r', { base: 'main', head: 'feature', title: 'T', body: 'B', draft: true, reviewers: ['grace', 'acme/core'], assignees: ['ada'], labels: ['bug'] })
     expect(args.slice(-9)).toEqual(['--draft', '--reviewer', 'grace', '--reviewer', 'acme/core', '--assignee', 'ada', '--label', 'bug'])
+  })
+
+  it('gives gh the labels and assignees of a new issue only when provided', () => {
+    expect(issueCreateArgs('o/r', { title: 'Bug', body: 'Details' })).toEqual(['issue', 'create', '--repo', 'o/r', '--title', 'Bug', '--body', 'Details'])
+    expect(issueCreateArgs('o/r', { title: 'Bug', body: 'Details', labels: ['bug', 'ui'], assignees: ['ada'] })).toEqual([
+      'issue',
+      'create',
+      '--repo',
+      'o/r',
+      '--title',
+      'Bug',
+      '--body',
+      'Details',
+      '--label',
+      'bug',
+      '--label',
+      'ui',
+      '--assignee',
+      'ada',
+    ])
   })
 
   it('finds the template where GitHub looks, whatever the case of its name, and none where there is none', async () => {

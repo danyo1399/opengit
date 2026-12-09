@@ -11,7 +11,7 @@ import { promises as fs } from 'node:fs'
 import { join } from 'node:path'
 import * as core from '@opengit/core/git'
 import type { GitHubApi } from '../shared/api'
-import type { CreatePullRequestInput, GitHubAccount, GitHubAccounts, GitHubConnection, GitHubHost, GitHubIssueFilter, GitHubOwner, GitHubRepository, Issue, IssueComment, IssueDetails, PullRequest, PullRequestCollaborator, PullRequestDetails, WorkflowJob, WorkflowRun, WorkflowRunDetails, WorkflowStep } from '../shared/types'
+import type { CreateIssueInput, CreatePullRequestInput, GitHubAccount, GitHubAccounts, GitHubConnection, GitHubHost, GitHubIssueFilter, GitHubOwner, GitHubRepository, Issue, IssueComment, IssueDetails, PullRequest, PullRequestCollaborator, PullRequestDetails, WorkflowJob, WorkflowRun, WorkflowRunDetails, WorkflowStep } from '../shared/types'
 import { pooled } from './concurrency'
 import { findExecutable } from './tooling'
 import { githubPage, githubSlug, hostOf, isEnterpriseHost, setGitHubHosts, type IssueState } from '../shared/github'
@@ -1007,6 +1007,14 @@ async function issuesForSlug(slug: string): Promise<Issue[]> {
   return issuesOf(slug, { state: 'open', search: '', mine: true })
 }
 
+/** The `gh` arguments that open an issue with optional labels and assignees. */
+export function issueCreateArgs(slug: string, input: CreateIssueInput): string[] {
+  const args = ['issue', 'create', '--repo', slug, '--title', input.title, '--body', input.body]
+  for (const label of input.labels ?? []) args.push('--label', label)
+  for (const assignee of input.assignees ?? []) args.push('--assignee', assignee)
+  return args
+}
+
 /** The `gh` arguments that open a pull request from `head` into `base`. */
 export function pullRequestCreateArgs(slug: string, input: CreatePullRequestInput): string[] {
   const args = ['pr', 'create', '--repo', slug, '--base', input.base, '--head', input.head, '--title', input.title, '--body', input.body]
@@ -1153,10 +1161,16 @@ export function createGitHubApi(context: GitHubContext = {}): GitHubApi {
       const credential = await credentialFor(hostOf(slug))
       if (credential) return viewForSlug(slug, await client.createIssue(credential, slug, input))
       // gh prints the new issue's address.
-      const url = (await gh(['issue', 'create', '--repo', slug, '--title', input.title, '--body', input.body])).trim().split('\n').pop() ?? ''
+      const url = (await gh(issueCreateArgs(slug, input))).trim().split('\n').pop() ?? ''
       const number = Number(/\/issues\/(\d+)/.exec(url)?.[1] ?? Number.NaN)
       if (!Number.isInteger(number)) throw new Error(`The issue was created, but its number could not be read from: ${url}`)
       return viewForSlug(slug, number)
+    },
+
+    async issueMetadata(repoPath) {
+      const slug = await repoSlug(repoPath)
+      if (!slug) throw new Error('This repository is not hosted on GitHub.')
+      return client.listIssueEditOptions(await requesterFor(hostOf(slug)), slug)
     },
 
     async commentOnIssue(repoPath, number, body) {

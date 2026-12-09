@@ -581,14 +581,24 @@ export interface UpdateIssueInput {
   assignees?: string[]
 }
 
-/** One label option offered when editing an issue's labels. */
+export interface CreateIssueInput {
+  title: string
+  body: string
+  /** Label names to apply to the new issue; supported on GitHub and GitLab. */
+  labels?: string[]
+  /** User logins to assign to the new issue; supported on GitHub and GitLab. */
+  assignees?: string[]
+}
+
+/** One label option offered when creating or editing an issue's labels. */
 export interface IssueLabelOption {
   name: string
+  /** 6-digit hex color without `#`, when provided by the forge. */
   color?: string
   description?: string
 }
 
-/** One assignee option offered when editing an issue's assignees. */
+/** One assignee option offered when creating or editing an issue's assignees. */
 export interface IssueAssigneeOption {
   id: string
   label: string
@@ -596,7 +606,7 @@ export interface IssueAssigneeOption {
   avatarUrl?: string
 }
 
-/** Available labels and assignees for editing an issue, plus provider-specific constraints. */
+/** Available labels and assignees for creating or editing an issue, plus provider-specific constraints. */
 export interface IssueEditOptions {
   labels: IssueLabelOption[]
   assignees: IssueAssigneeOption[]

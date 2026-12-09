@@ -38,7 +38,7 @@ import { gitflowKindOf, type Branch, type GitflowKind, type Remote, type Stash }
 import { useBranchColors } from '@renderer/state/branchColors'
 import { checkout, createBranch, push, startGitflow, stashApply, stashDrop, stashSave, viewStash } from '@renderer/state/actions'
 import { addRemote, fetch, pull } from '@renderer/state/actions/remote'
-import { openProposal, publishToGitHub } from '@renderer/state/actions/github'
+import { openCreateIssueView, openProposal, publishToGitHub } from '@renderer/state/actions/github'
 import { addWorktree } from '@renderer/state/actions/worktrees'
 import { unpinRef } from '@renderer/state/actions/pinnedRefs'
 import { isPinned } from '@renderer/state/pinnedRefs'
@@ -1052,7 +1052,19 @@ export function LeftPanel({ onCollapse }: { onCollapse?: () => void } = {}) {
             title: 'Issues',
             defaultCollapsed: true,
             minHeight: MIN_ISSUES_SECTION_HEIGHT,
-            action: <IconButton icon={RefreshCw} label="Refresh issues" size="sm" onClick={() => refreshSection('issues', true)} />,
+            action: (
+              <>
+                <IconButton icon={RefreshCw} label="Refresh issues" size="sm" onClick={() => refreshSection('issues', true)} />
+                <IconButton
+                  icon={Plus}
+                  label="Create issue"
+                  size="sm"
+                  className="og-side__create-issue"
+                  data-testid="create-issue-button"
+                  onClick={() => openCreateIssueView(store)}
+                />
+              </>
+            ),
             render: () => <IssuesSection refreshKey={refreshCounts.issues ?? 0} />,
           },
         ]

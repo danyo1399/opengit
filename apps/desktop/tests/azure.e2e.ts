@@ -335,8 +335,8 @@ describe('Azure DevOps pull requests and work items, through the az CLI', () => 
 
     // And one made new, of the type every process has, shown as it stands.
     await page.getByTestId('close-view').click()
-    await page.getByRole('button', { name: 'Create issue' }).click()
-    const form = page.getByRole('dialog')
+    await page.getByTestId('create-issue-button').click()
+    const form = page.getByTestId('create-issue-view')
     await form.getByLabel('Title', { exact: true }).fill('Add a dark theme')
     await form.getByLabel('Description').fill('Preferably **blue**.')
     await form.getByRole('button', { name: 'Create issue' }).click()

@@ -148,6 +148,12 @@ case "$1 $2" in
     else
       echo '{"data":{"repository":{"issue":{"bodyHTML":"","comments":{"nodes":[]}}}}}'
     fi ;;
+  'api --method')
+    case "$*" in
+      *labels*) echo '[{"name":"bug","color":"d73a4a","description":"Something is broken"},{"name":"enhancement","color":"a2eeef","description":"New feature"}]' ;;
+      *assignees*) echo '[{"login":"ada","avatar_url":""},{"login":"linus","avatar_url":""}]' ;;
+      *) echo '[]' ;;
+    esac ;;
   'auth status') cat "$D/hosts.json" 2>/dev/null || echo '{"hosts":{"github.com":[{"state":"success","active":true,"host":"github.com","login":"ada"}]}}' ;;
   'pr list') case "$*" in *review-requested*) echo '[{"number":2}]' ;; *--state=merged*) cat "$D/merged.json" ;; *--search*) cat "$D/matching.json" ;; *) cat "$D/pull-requests.json" ;; esac ;;
   'pr create') echo 'https://github.com/octocat/demo/pull/9' ;;
@@ -900,23 +906,35 @@ describe('GitHub issues, read and worked on through the gh CLI', () => {
     await page.getByRole('button', { name: 'Reopen issue' }).click()
     await expect.poll(() => page.getByTestId('issue-state').innerText()).toBe('Open')
 
-    // A new issue, with a title and a description: shown as it stands once made.
+    // A new issue, opened from the top header button in the Create New Issue view, with labels, assignees, and branch creation.
     await page.getByTestId('close-view').click()
-    await page.getByRole('button', { name: 'Create issue' }).click()
-    const form = page.getByRole('dialog')
+    const issuesHeader = page.locator('[data-section-id="issues"] header')
+    const issuesFooter = page.getByTestId('issues-section').locator('.og-side__foot')
+    expect(await issuesHeader.getByRole('button', { name: 'Create issue' }).count()).toBe(1)
+    expect(await issuesFooter.getByRole('button', { name: 'Create issue' }).count()).toBe(0)
+    await page.getByTestId('create-issue-button').click()
+    const form = page.getByTestId('create-issue-view')
+    await form.waitFor()
+    expect(await form.getByTestId('create-issue-submit').isDisabled()).toBe(true)
     await form.getByLabel('Title', { exact: true }).fill('Add a dark theme')
     await form.getByLabel('Description').fill('Preferably **blue**.')
-    await form.getByRole('button', { name: 'Create issue' }).click()
+    await form.getByTestId('create-issue-labels-input').click()
+    await form.getByTestId('create-issue-labels-option-enhancement').click()
+    await form.getByTestId('create-issue-assignees-input').click()
+    await form.getByTestId('create-issue-assignees-option-ada').click()
+    await form.getByTestId('create-issue-branch-checkbox').check()
+    await form.getByTestId('create-issue-submit').click()
     await expect.poll(() => page.getByTestId('issue-key').innerText()).toBe('#8')
     await expect.poll(() => page.getByTestId('issue-title').innerText()).toBe('Add a dark theme')
     expect(await page.getByTestId('issue-state').innerText()).toBe('Open')
+    await waitFor(() => fixture.git(['branch', '--show-current']).trim(), (name) => name === '8-add-a-dark-theme', 'the branch made for the created issue')
 
     // Asked of the CLI, in the repository, with what was written.
     const log = await fs.readFile(fixture.path('gh.log'), 'utf8')
     expect(log).toContain('gh issue comment 7 --repo octocat/demo --body Same here, on macOS 15.')
     expect(log).toContain('gh issue close 7 --repo octocat/demo')
     expect(log).toContain('gh issue reopen 7 --repo octocat/demo')
-    expect(log).toContain('gh issue create --repo octocat/demo --title Add a dark theme --body Preferably **blue**.')
+    expect(log).toContain('gh issue create --repo octocat/demo --title Add a dark theme --body Preferably **blue**. --label enhancement --assignee ada')
     expect((await fs.readFile(fixture.path('title-8.txt'), 'utf8')).trim()).toBe('Add a dark theme')
   })
 

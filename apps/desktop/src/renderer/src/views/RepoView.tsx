@@ -18,6 +18,7 @@ import { Button, IconButton } from '@renderer/ui/Button'
 import { Spinner } from '@renderer/ui/Misc'
 import { cx } from '@renderer/util/cx'
 import { BlameView } from './BlameView'
+import { CreateIssueView } from './CreateIssueView'
 import { DiffPage } from './DiffPage'
 import { IssueView } from './IssueView'
 import { PullRequestView } from './PullRequestView'
@@ -165,6 +166,8 @@ function Center({ view }: { view: CenterView }) {
     case 'issue':
       // Keyed by source and reference: another issue starts with nothing of this one.
       return <IssueView key={`${view.tracker ?? 'forge'}:${view.key ?? view.number}`} number={view.number} issueKey={view.key} tracker={view.tracker} />
+    case 'createIssue':
+      return <CreateIssueView />
     case 'pullRequest':
       // Keyed by number: another pull request starts with nothing of this one.
       return <PullRequestView key={view.number} number={view.number} />

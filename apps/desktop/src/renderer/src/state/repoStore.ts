@@ -65,6 +65,8 @@ export type CenterView =
   | { kind: 'search'; text: string; regex: boolean; caseSensitive: boolean; wholeWord: boolean }
   /** An issue of the repository's service by its number; or of a service that tracks work apart from repositories, by its own name for it. */
   | { kind: 'issue'; number: number; key?: string; tracker?: 'jira' | 'trello' }
+  /** Form to create a new issue on the repository's hosting service. */
+  | { kind: 'createIssue' }
   /** A pull request of the repository on GitHub, by its number. */
   | { kind: 'pullRequest'; number: number }
   /** A run of a GitHub Actions workflow, by its database ID. */

@@ -1,6 +1,6 @@
 /** The open repository's issues on the service it is hosted on, GitHub or GitLab, listed in the left panel: those assigned to the signed-in user, or all of them. */
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { ChevronRight, FunnelPlus, Pencil, Plus, Search, SlidersHorizontal, Trash2 } from 'lucide-react'
+import { ChevronRight, FunnelPlus, Pencil, Search, SlidersHorizontal, Trash2 } from 'lucide-react'
 import type { GitHubIssueFilter, GitHubIssueFilterInput, Issue } from '@shared/types'
 import { githubFilteredIssuesPage, issueQuery } from '@shared/github'
 import { nextDuplicateFilterName, normalizeGitHubFilterRepoKey } from '@shared/githubIssueFilters'
@@ -8,7 +8,7 @@ import { api, errorMessage, useAppEvent } from '@renderer/api/client'
 import { GitHubIssueFilterDialog } from '@renderer/components/github/GitHubIssueFilterDialog'
 import { ManageGitHubIssueFiltersDialog } from '@renderer/components/github/ManageGitHubIssueFiltersDialog'
 import { triageIssueWithAgent } from '@renderer/state/actions/agents'
-import { createBranchForIssue, createIssueDialog, openOnGitHub } from '@renderer/state/actions/github'
+import { createBranchForIssue, openOnGitHub } from '@renderer/state/actions/github'
 import { useApp } from '@renderer/state/appStore'
 import { forgeKind, hasIssues, isGitHub, listWords, useForge, type ForgeApi } from '@renderer/state/forge'
 import { issueScopeKey, onIssueObserved, onIssuesChanged } from '@renderer/state/issueSync'
@@ -648,7 +648,6 @@ export function IssuesSection({ refreshKey = 0 }: { refreshKey?: number } = {}) 
             {load.slug}
             {load.summary ? ` · ${load.summary}` : ''}
           </span>
-          <IconButton icon={Plus} label="Create issue" size="sm" onClick={() => void createIssueDialog(store)} />
         </div>
       )}
       {filterModal && (filterModal.kind === 'create' || filterModal.kind === 'edit') && (

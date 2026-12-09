@@ -419,7 +419,19 @@ export function createGitLabApi(): GitLabApi {
 
     async createIssue(repoPath, input) {
       const { repo } = await connected(repoPath)
-      const output = await glab(['issue', 'create', '--repo', repo, '--title', input.title, '--description', input.body, '--yes'])
+      const output = await glab([
+        'issue',
+        'create',
+        '--repo',
+        repo,
+        '--title',
+        input.title,
+        '--description',
+        input.body,
+        ...(input.labels?.length ? ['--label', input.labels.join(',')] : []),
+        ...(input.assignees?.length ? ['--assignee', input.assignees.join(',')] : []),
+        '--yes',
+      ])
       return view(repoPath, madeNumber(output, 'issues', 'issue'))
     },
 
