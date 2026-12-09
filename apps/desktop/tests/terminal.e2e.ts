@@ -1,4 +1,5 @@
 import { readFile } from 'node:fs/promises'
+import path from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import { createFixture, cleanupFixtures } from './fixture'
 import { launchApp, openChanges, type LaunchedApp } from './harness'
@@ -336,5 +337,86 @@ describe('the terminal panel', () => {
     await openTerminalMenu()
     await menuItem('Kill Terminal').click()
     await expect.poll(() => panel.count()).toBe(0)
+  })
+
+  test('opens OSC 8 and plain-text terminal links externally without a browser confirm dialog', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('a.txt', 'one\n')
+      f.commit('First')
+    })
+    app = await launchApp({ openPath: fixture.dir })
+    const { page } = app
+
+    let confirmDialogs = 0
+    page.on('dialog', async (dialog) => {
+      confirmDialogs++
+      await dialog.dismiss()
+    })
+
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('graph-row').first().waitFor()
+    await toolbar(page).getByRole('button', { name: 'Terminal', exact: true }).click()
+    await page.getByTestId('terminal-panel').waitFor()
+
+    const oscUrl = 'https://github.com/google-antigravity/antigravity-cli/issues/new'
+    const plainUrl = 'https://example.com/terminal-plain-link'
+    await shell(
+      page,
+      `printf '\\033]8;;${oscUrl}\\033\\\\Open issue\\033]8;;\\033\\\\\\n' && echo 'Visit ${plainUrl}.' && echo "links-$((1 + 1))"`,
+      'links-2',
+    )
+
+    const pointForText = async (needle: string): Promise<{ x: number; y: number }> => {
+      const point = await page.locator('[data-testid="terminal-view"]:not(.og-terminal__view--off) .xterm-rows').evaluate((rows, target) => {
+        const walker = document.createTreeWalker(rows, NodeFilter.SHOW_TEXT)
+        let lastMatch: { x: number; y: number } | null = null
+        let node: Node | null
+        while ((node = walker.nextNode()) !== null) {
+          const text = (node.textContent ?? '').replace(/\u00a0/g, ' ')
+          const index = text.indexOf(target)
+          if (index === -1) continue
+          const range = document.createRange()
+          const offset = Math.min(index + 1, Math.max(0, text.length - 1))
+          range.setStart(node, offset)
+          range.setEnd(node, Math.min(offset + 1, text.length))
+          const rect = range.getBoundingClientRect()
+          if (rect.width > 0 && rect.height > 0) {
+            lastMatch = { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }
+          }
+        }
+        return lastMatch
+      }, needle)
+      if (!point) throw new Error(`Could not locate terminal text "${needle}"`)
+      return point
+    }
+
+    const openedLinksPath = path.join(app.userDataDir, 'opened-links.txt')
+    const readOpenedLinks = () => readFile(openedLinksPath, 'utf8').catch(() => '')
+
+    // Hovering an OSC 8 link shows the custom tooltip; right-clicking opens the context menu without navigating.
+    const oscPoint = await pointForText('Open issue')
+    await page.mouse.move(oscPoint.x, oscPoint.y)
+    await expect.poll(async () => (await page.locator('.og-tooltip').allTextContents()).join('')).toContain(oscUrl)
+
+    await page.mouse.click(oscPoint.x, oscPoint.y, { button: 'right' })
+    await page.locator('.og-menu').waitFor()
+    expect(await readOpenedLinks()).toBe('')
+    await page.keyboard.press('Escape')
+    await expect.poll(() => page.locator('.og-menu').count()).toBe(0)
+
+    // Primary-clicking the OSC 8 link opens the URL externally with no native confirm dialog.
+    await page.mouse.move(oscPoint.x + 200, oscPoint.y)
+    await page.mouse.move(oscPoint.x, oscPoint.y)
+    await expect.poll(async () => (await page.locator('.og-tooltip').allTextContents()).join('')).toContain(oscUrl)
+    await page.mouse.click(oscPoint.x, oscPoint.y)
+    await expect.poll(readOpenedLinks).toBe(`${oscUrl}\n`)
+
+    // Hovering and primary-clicking a plain-text URL opens it without trailing sentence punctuation.
+    const plainPoint = await pointForText('terminal-plain-link')
+    await page.mouse.move(plainPoint.x, plainPoint.y)
+    await expect.poll(async () => (await page.locator('.og-tooltip').allTextContents()).join('')).toContain(plainUrl)
+    await page.mouse.click(plainPoint.x, plainPoint.y)
+    await expect.poll(readOpenedLinks).toBe(`${oscUrl}\n${plainUrl}\n`)
+    expect(confirmDialogs).toBe(0)
   })
 })

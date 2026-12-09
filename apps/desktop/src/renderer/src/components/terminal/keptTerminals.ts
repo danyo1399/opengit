@@ -16,6 +16,8 @@ export interface KeptTerminal {
   fit: FitAddon
   /** What xterm draws into, moved from view to view. */
   element: HTMLDivElement
+  /** Clear any hover tooltip currently owned by this terminal's link handler. */
+  clearLinkTooltip: () => void
   /** Stop listening to the shell and let the xterm go. */
   dispose: () => void
 }

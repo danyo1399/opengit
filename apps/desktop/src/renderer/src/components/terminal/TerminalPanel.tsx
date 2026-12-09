@@ -13,12 +13,14 @@ import { addTerminal, closeTerminal, hideTerminal, toggleTerminalMaximized } fro
 import { useApp } from '@renderer/state/appStore'
 import { TERMINAL_SHORTCUTS, ZOOM_SHORTCUTS, matchShortcut } from '@renderer/util/shortcuts'
 import { useRepo, useRepoStore, type TerminalTab } from '@renderer/state/repoStore'
-import { openMenuAt } from '@renderer/state/uiStore'
+import { openMenuAt, useUi } from '@renderer/state/uiStore'
 import { readClipboardText, writeClipboardText } from '@renderer/util/clipboard'
 import { cx } from '@renderer/util/cx'
+import { log } from '@renderer/util/log'
 import { platform } from '@renderer/util/platform'
 import { keptTerminal, type KeptTerminal } from './keptTerminals'
 import { buildTerminalContextMenu } from './terminalContextMenu'
+import { createTerminalLinks } from './terminalLinks'
 import { shellPath } from '@renderer/util/paths'
 import { IconButton } from '@renderer/ui/Button'
 import '@xterm/xterm/css/xterm.css'
@@ -95,9 +97,28 @@ async function pasteClipboard(terminal: Terminal, text?: string): Promise<void> 
  */
 function makeTerminal(id: string, host: HTMLElement): KeptTerminal {
   const { theme: colors, fontFamily, fontSize } = appearance()
-  const terminal = new Terminal({ cursorBlink: true, scrollback: 10_000, lineHeight: 1.3, fontFamily, fontSize, theme: colors, rightClickSelectsWord: false })
+  let terminal!: Terminal
+  const links = createTerminalLinks({
+    hasSelection: () => terminal.hasSelection(),
+    openExternal: (url) => {
+      void api.app.openExternal(url).catch((error) => log.warn('terminal', 'failed to open link', { url, error }))
+    },
+    showTooltip: (tooltip) => useUi.getState().showTooltip(tooltip),
+    getTooltip: () => useUi.getState().tooltip,
+  })
+  terminal = new Terminal({
+    cursorBlink: true,
+    scrollback: 10_000,
+    lineHeight: 1.3,
+    fontFamily,
+    fontSize,
+    theme: colors,
+    rightClickSelectsWord: false,
+    linkHandler: links.linkHandler,
+  })
   const fitter = new FitAddon()
   terminal.loadAddon(fitter)
+  const webLinks = terminal.registerLinkProvider(links.createWebLinkProvider(() => terminal.buffer.active))
   const element = document.createElement('div')
   element.className = 'og-terminal__screen'
   host.appendChild(element)
@@ -149,7 +170,10 @@ function makeTerminal(id: string, host: HTMLElement): KeptTerminal {
     terminal,
     fit: fitter,
     element,
+    clearLinkTooltip: links.clearTooltip,
     dispose: () => {
+      links.clearTooltip()
+      webLinks.dispose()
       element.removeEventListener('paste', paste, true)
       input.dispose()
       for (const off of stop) off()
@@ -164,6 +188,7 @@ function TerminalView({ tab, onShow }: { tab: TerminalTab; onShow: boolean }) {
   const host = useRef<HTMLDivElement>(null)
   const term = useRef<Terminal | null>(null)
   const fit = useRef<FitAddon | null>(null)
+  const clearLinkTooltip = useRef<(() => void) | null>(null)
   const theme = useApp((state) => state.settings.theme)
   const uiScale = useApp((state) => state.settings.uiScale)
   // Read when the space changes, long after the render that set the observer up.
@@ -186,6 +211,7 @@ function TerminalView({ tab, onShow }: { tab: TerminalTab; onShow: boolean }) {
     if (kept.element.parentElement !== place) place.appendChild(kept.element)
     term.current = kept.terminal
     fit.current = kept.fit
+    clearLinkTooltip.current = kept.clearLinkTooltip
     const observer = new ResizeObserver(resize)
     observer.observe(place)
     requestAnimationFrame(() => {
@@ -195,10 +221,12 @@ function TerminalView({ tab, onShow }: { tab: TerminalTab; onShow: boolean }) {
     })
     return () => {
       observer.disconnect()
+      kept.clearLinkTooltip()
       // Kept for when the view comes back; it is let go when the tab is closed.
       kept.element.remove()
       term.current = null
       fit.current = null
+      clearLinkTooltip.current = null
     }
     // The shell is bound to the tab, not to how the panel looks.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -218,7 +246,10 @@ function TerminalView({ tab, onShow }: { tab: TerminalTab; onShow: boolean }) {
 
   // Coming on show: fit again, since the space may have changed, and take the keys.
   useEffect(() => {
-    if (!onShow) return
+    if (!onShow) {
+      clearLinkTooltip.current?.()
+      return
+    }
     requestAnimationFrame(() => {
       resize()
       term.current?.focus()
