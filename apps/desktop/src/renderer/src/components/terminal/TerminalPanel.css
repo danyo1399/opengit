@@ -15,6 +15,12 @@
   outline: none;
 }
 
+.og-terminal--maximized {
+  flex: 1;
+  height: auto;
+  border-top: 0;
+}
+
 .og-terminal--hidden {
   display: none;
 }

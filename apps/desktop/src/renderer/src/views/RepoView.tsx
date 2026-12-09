@@ -195,6 +195,8 @@ function RepoLayout() {
   const selected = useRepo((state) => state.selected)
   const terminals = useRepo((state) => state.terminals)
   const terminalOpen = useRepo((state) => state.terminalOpen)
+  const terminalMaximized = useRepo((state) => state.terminalMaximized)
+  const terminalIsMaximized = terminals.length > 0 && terminalOpen && terminalMaximized
   const [widths, setWidths] = useState(readWidths)
   const columnsRef = useRef<HTMLDivElement>(null)
   // Over the graph the left panel is open unless folded by hand, a choice that is kept. Over a file or
@@ -299,7 +301,7 @@ function RepoLayout() {
               <Resizer side="left" label="Resize left panel" onResize={resize('left')} />
             </>
           )}
-          <main className="og-repo__center">
+          <main className={cx('og-repo__center', terminalIsMaximized && 'og-repo__center--terminal-max')}>
             <Center view={view} />
             {/* It stays in place while hidden, so that a shell's output is not lost. */}
             {terminals.length > 0 && <TerminalPanel hidden={!terminalOpen} />}

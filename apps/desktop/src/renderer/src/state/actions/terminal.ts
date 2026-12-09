@@ -46,6 +46,11 @@ export function hideTerminal(store: StoreApi<RepoState>): void {
   store.setState({ terminalOpen: false })
 }
 
+/** Maximize the terminal panel to fill the centre pane, or restore its previous height. */
+export function toggleTerminalMaximized(store: StoreApi<RepoState>): void {
+  store.setState((state) => ({ terminalMaximized: !state.terminalMaximized }))
+}
+
 /**
  * Start another shell and show it: in the repository, or in `cwd`, as an agent's worktree is.
  * `agent` names a coding agent it was started for.
@@ -59,7 +64,7 @@ export async function addTerminal(
     .open(cwd ?? store.getState().path, { cols: 80, rows: 24 }, agent?.hooks ? { hooks: agent.hooks } : undefined)
     .catch((cause: unknown) => {
       // With no shell to show, the panel would be an empty box.
-      if (store.getState().terminals.length === 0) store.setState({ terminalOpen: false })
+      if (store.getState().terminals.length === 0) store.setState({ terminalOpen: false, terminalMaximized: false })
       toast('error', 'The terminal could not start', errorMessage(cause))
       return null
     })
@@ -104,13 +109,14 @@ export function closeTerminal(store: StoreApi<RepoState>, id: string): void {
   releaseTerminal(id)
   autoNameAttempted.delete(id)
   renameRevision.delete(id)
-  const { terminals, activeTerminal } = store.getState()
+  const { terminals, activeTerminal, terminalMaximized } = store.getState()
   const rest = terminals.filter((tab) => tab.id !== id)
   const before = rest[Math.max(0, terminals.findIndex((tab) => tab.id === id) - 1)]
   store.setState({
     terminals: rest,
     activeTerminal: activeTerminal === id ? (before?.id ?? null) : activeTerminal,
     terminalOpen: rest.length > 0,
+    terminalMaximized: rest.length > 0 ? terminalMaximized : false,
   })
   syncSavedAgentSessions()
 }
@@ -276,7 +282,7 @@ export function closeTerminals(store: StoreApi<RepoState>): void {
     autoNameAttempted.delete(tab.id)
     renameRevision.delete(tab.id)
   }
-  store.setState({ terminals: [], activeTerminal: null, terminalOpen: false })
+  store.setState({ terminals: [], activeTerminal: null, terminalOpen: false, terminalMaximized: false })
 }
 
 function findRepoStore(repoPath: string): StoreApi<RepoState> | undefined {
@@ -309,6 +315,7 @@ export function moveTerminal(fromStore: StoreApi<RepoState>, toStore: StoreApi<R
     terminals: rest,
     activeTerminal: fromState.activeTerminal === terminalId ? (before?.id ?? null) : fromState.activeTerminal,
     terminalOpen: rest.length > 0 ? fromState.terminalOpen : false,
+    terminalMaximized: rest.length > 0 ? fromState.terminalMaximized : false,
   })
   const effectiveCwd = tab.cwd ?? fromState.path
   const movedTab: TerminalTab = tab.cwd ? tab : samePath(effectiveCwd, toStore.getState().path) ? tab : { ...tab, cwd: effectiveCwd }

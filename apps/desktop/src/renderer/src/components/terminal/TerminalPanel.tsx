@@ -5,16 +5,19 @@
 import { useEffect, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent } from 'react'
 import { FitAddon } from '@xterm/addon-fit'
 import { Terminal, type ITheme } from '@xterm/xterm'
-import { ChevronDown, Plus, X } from 'lucide-react'
+import { ChevronDown, Maximize2, Minimize2, Plus, X } from 'lucide-react'
 import { api } from '@renderer/api/client'
 import { renameAgentSession } from '@renderer/state/actions/agents'
-import { addTerminal, closeTerminal, hideTerminal } from '@renderer/state/actions/terminal'
+import { addTerminal, closeTerminal, hideTerminal, toggleTerminalMaximized } from '@renderer/state/actions/terminal'
 import { useApp } from '@renderer/state/appStore'
 import { TERMINAL_SHORTCUTS, ZOOM_SHORTCUTS, matchShortcut } from '@renderer/util/shortcuts'
 import { useRepo, useRepoStore, type TerminalTab } from '@renderer/state/repoStore'
 import { openMenuAt } from '@renderer/state/uiStore'
+import { readClipboardText, writeClipboardText } from '@renderer/util/clipboard'
 import { cx } from '@renderer/util/cx'
+import { platform } from '@renderer/util/platform'
 import { keptTerminal, type KeptTerminal } from './keptTerminals'
+import { buildTerminalContextMenu } from './terminalContextMenu'
 import { shellPath } from '@renderer/util/paths'
 import { IconButton } from '@renderer/ui/Button'
 import '@xterm/xterm/css/xterm.css'
@@ -79,7 +82,7 @@ function appearance(): { theme: ITheme; fontFamily: string; fontSize: number } {
  */
 async function pasteClipboard(terminal: Terminal, text?: string): Promise<void> {
   const windows = useApp.getState().info?.platform === 'win32'
-  const plain = text ?? (await navigator.clipboard.readText().catch(() => ''))
+  const plain = text ?? (await readClipboardText())
   const files = await api.terminal.clipboardFiles(!plain).catch(() => [])
   const pasted = files.length ? files.map((file) => shellPath(file, windows)).join(' ') : plain
   if (pasted) terminal.paste(pasted)
@@ -108,7 +111,7 @@ function makeTerminal(id: string, host: HTMLElement): KeptTerminal {
     // Outside macOS the browser does not copy and paste for a terminal; Ctrl+Shift+C and V do.
     if (mac || !event.ctrlKey || !event.shiftKey) return true
     if (event.code === 'KeyC' && terminal.hasSelection()) {
-      void navigator.clipboard.writeText(terminal.getSelection())
+      void writeClipboardText(terminal.getSelection())
       return false
     }
     if (event.code === 'KeyV') {
@@ -156,6 +159,7 @@ function makeTerminal(id: string, host: HTMLElement): KeptTerminal {
 
 /** One shell. It keeps drawing, and so keeps its output, while another tab is on show, or another app tab. */
 function TerminalView({ tab, onShow }: { tab: TerminalTab; onShow: boolean }) {
+  const store = useRepoStore()
   const host = useRef<HTMLDivElement>(null)
   const term = useRef<Terminal | null>(null)
   const fit = useRef<FitAddon | null>(null)
@@ -225,25 +229,44 @@ function TerminalView({ tab, onShow }: { tab: TerminalTab; onShow: boolean }) {
     event.preventDefault()
     const terminal = term.current
     if (!terminal) return
-    openMenuAt(event.clientX, event.clientY, [
-        {
-          label: 'Copy',
-          disabled: !terminal.hasSelection(),
-          onSelect: () => void navigator.clipboard.writeText(terminal.getSelection()),
+    const hasSelection = terminal.hasSelection()
+    const selection = hasSelection ? terminal.getSelection() : ''
+    const maximized = store.getState().terminalMaximized
+    openMenuAt(
+      event.clientX,
+      event.clientY,
+      buildTerminalContextMenu({
+        hasSelection,
+        maximized,
+        platform: platform(),
+        onCopy: () => {
+          const text = terminal.getSelection() || selection
+          if (text) void writeClipboardText(text)
+          terminal.focus()
         },
-        {
-          label: 'Paste',
-          onSelect: () => void pasteClipboard(terminal),
+        onPaste: () => {
+          void pasteClipboard(terminal).finally(() => terminal.focus())
         },
-        { type: 'separator' },
-        {
-          label: 'Clear',
-          onSelect: () => {
-            terminal.clear()
-            terminal.focus()
-          },
+        onSelectAll: () => {
+          terminal.selectAll()
+          terminal.focus()
         },
-      ])
+        onDeleteLine: () => {
+          api.terminal.write(tab.id, '\x15')
+          terminal.focus()
+        },
+        onClear: () => {
+          terminal.clear()
+          terminal.focus()
+        },
+        onToggleMaximize: () => {
+          toggleTerminalMaximized(store)
+          terminal.focus()
+        },
+        onKill: () => closeTerminal(store, tab.id),
+        onHide: () => hideTerminal(store),
+      }),
+    )
   }
 
   return <div ref={host} className={cx('og-terminal__view', !onShow && 'og-terminal__view--off')} data-testid="terminal-view" data-terminal={tab.id} onContextMenu={menu} />
@@ -254,6 +277,7 @@ export function TerminalPanel({ hidden }: { hidden: boolean }) {
   const store = useRepoStore()
   const tabs = useRepo((state) => state.terminals)
   const active = useRepo((state) => state.activeTerminal)
+  const maximized = useRepo((state) => state.terminalMaximized)
   const [height, setHeight] = useState(readHeight)
   const lastY = useRef(0)
   const [dragging, setDragging] = useState(false)
@@ -269,13 +293,13 @@ export function TerminalPanel({ hidden }: { hidden: boolean }) {
 
   return (
     <section
-      className={cx('og-terminal', hidden && 'og-terminal--hidden', dragging && 'og-terminal--dragging')}
+      className={cx('og-terminal', hidden && 'og-terminal--hidden', !hidden && maximized && 'og-terminal--maximized', dragging && 'og-terminal--dragging')}
       style={{ '--og-terminal-height': `${height}px` } as CSSProperties}
       data-testid="terminal-panel"
       aria-label="Terminal"
       aria-hidden={hidden}
     >
-      {!hidden && (
+      {!hidden && !maximized && (
         <div
           className="og-terminal__edge"
           role="separator"
@@ -335,6 +359,14 @@ export function TerminalPanel({ hidden }: { hidden: boolean }) {
         ))}
         <IconButton icon={Plus} label="New terminal" size="sm" onClick={() => void addTerminal(store)} data-testid="terminal-new" />
         <span className="og-terminal__spacer" />
+        <IconButton
+          icon={maximized ? Minimize2 : Maximize2}
+          label={maximized ? 'Minimize terminal' : 'Maximize terminal'}
+          tip={maximized ? 'Restore terminal size' : 'Maximize terminal'}
+          size="sm"
+          onClick={() => toggleTerminalMaximized(store)}
+          data-testid="terminal-maximize"
+        />
         <IconButton
           icon={ChevronDown}
           label="Hide terminal"

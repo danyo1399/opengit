@@ -30,6 +30,10 @@
   display: none;
 }
 
+.og-repo__center--terminal-max > :not(.og-terminal) {
+  display: none;
+}
+
 .og-resizer {
   width: 5px;
   margin: 0 -2px;

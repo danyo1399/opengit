@@ -232,4 +232,97 @@ describe('the terminal panel', () => {
     expect(saved).toMatch(/opengit-clipboard-[\w-]+\.png$/)
     expect(await readFile(saved, 'utf8')).toBe('not-really-a-png')
   })
+
+  test('provides a context menu for clipboard, line/screen clearing, maximize/minimize, kill, and hide', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('a.txt', 'one\n')
+      f.commit('First')
+    })
+    app = await launchApp({ openPath: fixture.dir })
+    const { page, electron } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('graph-row').first().waitFor()
+    await toolbar(page).getByRole('button', { name: 'Terminal', exact: true }).click()
+    const panel = page.getByTestId('terminal-panel')
+    await panel.waitFor()
+
+    const view = page.locator('[data-testid="terminal-view"]:not(.og-terminal__view--off)')
+    const menuItem = (label: string) => page.locator('.og-menu__items [role="menuitem"]', { hasText: label })
+    const openTerminalMenu = async () => {
+      await view.click({ button: 'right' })
+      await page.locator('.og-menu').waitFor()
+    }
+
+    await shell(page, 'echo context-menu-sentinel', 'context-menu-sentinel')
+
+    // With no selection, Copy is disabled and all expected items appear.
+    await openTerminalMenu()
+    for (const label of ['Copy', 'Paste', 'Select All', 'Delete Line', 'Clear', 'Maximize Terminal', 'Kill Terminal', 'Hide Terminal']) {
+      expect(await menuItem(label).isVisible()).toBe(true)
+    }
+    expect(await menuItem('Copy').getAttribute('aria-disabled')).toBe('true')
+
+    // Select All enables Copy and copies the terminal output.
+    await menuItem('Select All').click()
+    await openTerminalMenu()
+    expect(await menuItem('Copy').getAttribute('aria-disabled')).toBeNull()
+    await menuItem('Copy').click()
+    await expect.poll(() => electron.evaluate(({ clipboard }) => clipboard.readText())).toContain('context-menu-sentinel')
+
+    // Paste writes clipboard text into the shell.
+    await electron.evaluate(({ clipboard }) => clipboard.writeText('echo pasted-from-menu'))
+    await openTerminalMenu()
+    await menuItem('Paste').click()
+    await expect.poll(() => output(page), { timeout: 20_000 }).toContain('echo pasted-from-menu')
+    await page.keyboard.press('Enter')
+    await expect.poll(() => output(page), { timeout: 20_000 }).toContain('pasted-from-menu')
+
+    // Delete Line clears the current unsubmitted input line (^U).
+    await view.click()
+    await page.keyboard.type('echo should-be-deleted')
+    await expect.poll(() => output(page), { timeout: 20_000 }).toContain('should-be-deleted')
+    await openTerminalMenu()
+    await menuItem('Delete Line').click()
+    await page.keyboard.type('echo after-delete-line')
+    await page.keyboard.press('Enter')
+    await expect.poll(() => output(page), { timeout: 20_000 }).toContain('after-delete-line')
+    expect(await output(page)).not.toContain('should-be-deleted')
+
+    // Clear wipes previous terminal output above the current prompt.
+    await openTerminalMenu()
+    await menuItem('Clear').click()
+    await expect.poll(() => output(page)).not.toContain('after-delete-line')
+
+    // Maximize Terminal expands to fill the centre pane; Minimize Terminal restores the previous height.
+    const initialHeight = (await panel.boundingBox())!.height
+    const centerHeight = (await page.locator('.og-repo__center').boundingBox())!.height
+    await openTerminalMenu()
+    await menuItem('Maximize Terminal').click()
+    await expect.poll(async () => (await panel.boundingBox())!.height).toBeGreaterThan(centerHeight - 10)
+    await expect.poll(() => page.getByTestId('graph-row').first().isVisible()).toBe(false)
+
+    await openTerminalMenu()
+    expect(await menuItem('Minimize Terminal').isVisible()).toBe(true)
+    await menuItem('Minimize Terminal').click()
+    await expect.poll(async () => (await panel.boundingBox())!.height).toBeLessThan(initialHeight + 20)
+    await expect.poll(() => page.getByTestId('graph-row').first().isVisible()).toBe(true)
+
+    // Header maximize/minimize button toggles the same state.
+    await page.getByTestId('terminal-maximize').click()
+    await expect.poll(async () => (await panel.boundingBox())!.height).toBeGreaterThan(centerHeight - 10)
+    await page.getByTestId('terminal-maximize').click()
+    await expect.poll(async () => (await panel.boundingBox())!.height).toBeLessThan(initialHeight + 20)
+
+    // Hide Terminal hides the panel while keeping the shell alive.
+    await openTerminalMenu()
+    await menuItem('Hide Terminal').click()
+    await expect.poll(() => panel.isVisible()).toBe(false)
+    await toolbar(page).getByRole('button', { name: 'Terminal', exact: true }).click()
+    await panel.waitFor()
+
+    // Kill Terminal closes the shell and removes the panel when it was the last tab.
+    await openTerminalMenu()
+    await menuItem('Kill Terminal').click()
+    await expect.poll(() => panel.count()).toBe(0)
+  })
 })

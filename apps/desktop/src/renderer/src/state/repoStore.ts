@@ -141,6 +141,7 @@ export interface RepoState {
   terminals: TerminalTab[]
   activeTerminal: string | null
   terminalOpen: boolean
+  terminalMaximized: boolean
   /** Unsaved edits by file path, so that leaving a file does not lose them. */
   drafts: Record<string, FileDraft>
 
@@ -373,6 +374,7 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
     terminals: [],
     activeTerminal: null,
     terminalOpen: false,
+    terminalMaximized: false,
     drafts: {},
     status: null,
     refs: [],
