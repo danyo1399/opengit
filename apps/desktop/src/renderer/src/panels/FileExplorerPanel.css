@@ -101,3 +101,57 @@
   background: var(--accent-soft);
   box-shadow: inset 0 0 0 1px var(--accent);
 }
+
+.og-explorer__row--ignored .og-file__name,
+.og-explorer__row--ignored .og-file__dir {
+  color: var(--text-faint);
+  font-weight: 400;
+}
+
+.og-explorer__row--ignored .og-file-icon,
+.og-explorer__row--ignored .og-status-icon,
+.og-explorer__row--ignored .og-file__caret {
+  opacity: 0.6;
+}
+
+.og-explorer__row--ignored:hover .og-file__name,
+.og-explorer__row--ignored.og-row--active .og-file__name {
+  color: var(--text-muted);
+}
+
+.og-explorer__row--ignored:hover .og-file-icon,
+.og-explorer__row--ignored:hover .og-status-icon,
+.og-explorer__row--ignored:hover .og-file__caret,
+.og-explorer__row--ignored.og-row--active .og-file-icon,
+.og-explorer__row--ignored.og-row--active .og-status-icon,
+.og-explorer__row--ignored.og-row--active .og-file__caret {
+  opacity: 0.8;
+}
+
+.og-explorer__ignored-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  color: var(--text-faint);
+  opacity: 0.8;
+}
+
+.og-explorer__ignored-icon svg {
+  width: 13px;
+  height: 13px;
+}
+
+.og-explorer__status-icon {
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+
+.og-explorer__loading-row {
+  display: flex;
+  align-items: center;
+  height: 24px;
+  font-size: var(--font-size-xs);
+  color: var(--text-faint);
+}

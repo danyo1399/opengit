@@ -1,8 +1,9 @@
 /**
  * Working-tree file explorer panel on the right side of a repository view.
- * Shows all non-ignored files and folders for the active worktree/branch,
- * supports filtering, tree/path view, file creation, rename, move, copy/paste,
- * drag-and-drop, deletion, and adding/handing off files to AI chat.
+ * Shows files and folders (including git-ignored files and lazily expanded
+ * ignored directories) for the active worktree/branch, supports filtering,
+ * tree/path view, file creation, rename, move, copy/paste, drag-and-drop,
+ * deletion, and adding/handing off files to AI chat.
  */
 import {
   useCallback,
@@ -23,12 +24,13 @@ import {
   ChevronDown,
   ChevronRight,
   ChevronsDownUp,
+  ChevronsUpDown,
   ClipboardPaste,
   Copy,
   Ellipsis,
-  FileImage,
+  Eye,
+  EyeOff,
   FilePlus,
-  FileText,
   Folder,
   FolderOpen,
   FolderPlus,
@@ -66,19 +68,21 @@ import { useBranchColors } from '@renderer/state/branchColors'
 import { rebasingBranch, useRepo, useRepoStore } from '@renderer/state/repoStore'
 import { openMenuAt, toast, type MenuItem } from '@renderer/state/uiStore'
 import { Button, IconButton } from '@renderer/ui/Button'
-import { EmptyState, SegmentedControl } from '@renderer/ui/Misc'
+import { FileTypeIcon } from '@renderer/ui/FileTypeIcon'
+import { EmptyState, SegmentedControl, Spinner } from '@renderer/ui/Misc'
 import { cx } from '@renderer/util/cx'
-import { buildWorktreeTree, filterWorktreeEntries, type ExplorerTreeNode } from '@renderer/util/explorerTree'
+import { buildWorktreeTree, filterWorktreeEntries, type ExplorerTreeFolder, type ExplorerTreeNode } from '@renderer/util/explorerTree'
 import { compileFilterExpression } from '@renderer/util/fileFilter'
 import { comparePaths } from '@renderer/util/fileTree'
 import { baseName, countLabel, dirName } from '@renderer/util/format'
 import { joinPath } from '@renderer/util/paths'
 import { platform } from '@renderer/util/platform'
 import { shortcutLabel } from '@renderer/ui/Misc'
-import { isImagePath, isRasterImagePath } from '@renderer/components/code/imageUtils'
+import { isRasterImagePath } from '@renderer/components/code/imageUtils'
 import './FileExplorerPanel.css'
 
 const VIEW_KEY = 'og.explorer.view'
+const SHOW_IGNORED_KEY = 'og.explorer.showIgnored'
 
 function readExplorerView(): 'tree' | 'path' {
   try {
@@ -91,6 +95,22 @@ function readExplorerView(): 'tree' | 'path' {
 function saveExplorerView(mode: 'tree' | 'path'): void {
   try {
     localStorage.setItem(VIEW_KEY, mode)
+  } catch {
+    // Preference persistence is optional.
+  }
+}
+
+function readShowIgnored(): boolean {
+  try {
+    return localStorage.getItem(SHOW_IGNORED_KEY) !== 'false'
+  } catch {
+    return true
+  }
+}
+
+function saveShowIgnored(show: boolean): void {
+  try {
+    localStorage.setItem(SHOW_IGNORED_KEY, show ? 'true' : 'false')
   } catch {
     // Preference persistence is optional.
   }
@@ -114,12 +134,16 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
   const worktreeChangeSeq = useRepo((state) => state.worktreeChangeSeq)
   const colorOf = useBranchColors()
 
-  const [entries, setEntries] = useState<WorktreeEntry[]>([])
+  const [rootEntries, setRootEntries] = useState<WorktreeEntry[]>([])
+  const [lazyChildrenByDir, setLazyChildrenByDir] = useState<Readonly<Record<string, WorktreeEntry[]>>>({})
+  const [loadingLazyDirs, setLoadingLazyDirs] = useState<ReadonlySet<string>>(new Set())
+  const [openedLazy, setOpenedLazy] = useState<ReadonlySet<string>>(new Set())
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [filter, setFilter] = useState('')
   const [regexMode, setRegexMode] = useState(false)
   const [viewMode, setViewMode] = useState<'tree' | 'path'>(readExplorerView)
+  const [showIgnored, setShowIgnored] = useState<boolean>(readShowIgnored)
   const [descending, setDescending] = useState(false)
   const [closed, setClosed] = useState<ReadonlySet<string>>(new Set())
   const [selected, setSelected] = useState<{ path: string; kind: 'file' | 'dir' } | null>(null)
@@ -127,13 +151,57 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
   const [dropTarget, setDropTarget] = useState<string | null>(null)
   const draggedRef = useRef<{ path: string; kind: 'file' | 'dir' } | null>(null)
   const loadSeqRef = useRef(0)
+  const openedLazyRef = useRef<ReadonlySet<string>>(new Set())
+  const prevRepoPathRef = useRef(repoPath)
+
+  const updateOpenedLazy = useCallback((updater: (current: ReadonlySet<string>) => ReadonlySet<string>) => {
+    const next = updater(openedLazyRef.current)
+    openedLazyRef.current = next
+    setOpenedLazy(next)
+  }, [])
 
   const loadEntries = useCallback(async () => {
     const token = ++loadSeqRef.current
     try {
-      const next = await api.app.listWorktreeEntries(repoPath)
+      const nextRoot = await api.app.listWorktreeEntries(repoPath)
       if (token !== loadSeqRef.current) return
-      setEntries(next)
+
+      const liveLazyDirs = new Set(nextRoot.filter((entry) => entry.kind === 'dir' && entry.lazy).map((entry) => entry.path))
+      const nextLazyChildren: Record<string, WorktreeEntry[]> = {}
+
+      const byDepth = new Map<number, string[]>()
+      for (const dir of openedLazyRef.current) {
+        const depth = dir.split('/').length
+        const list = byDepth.get(depth)
+        if (list) list.push(dir)
+        else byDepth.set(depth, [dir])
+      }
+      const depths = Array.from(byDepth.keys()).sort((a, b) => a - b)
+      for (const depth of depths) {
+        const dirs = (byDepth.get(depth) ?? []).filter((dir) => liveLazyDirs.has(dir))
+        if (dirs.length === 0) continue
+        const fetched = await Promise.all(
+          dirs.map(async (dir) => [dir, await api.app.listWorktreeDirectory(repoPath, dir)] as const),
+        )
+        if (token !== loadSeqRef.current) return
+        for (const [dir, children] of fetched) {
+          nextLazyChildren[dir] = children
+          for (const child of children) {
+            if (child.kind === 'dir' && child.lazy) liveLazyDirs.add(child.path)
+          }
+        }
+      }
+
+      setRootEntries(nextRoot)
+      setLazyChildrenByDir(nextLazyChildren)
+      setLoadingLazyDirs(new Set())
+      updateOpenedLazy((current) => {
+        const pruned = new Set<string>()
+        for (const dir of current) {
+          if (liveLazyDirs.has(dir)) pruned.add(dir)
+        }
+        return pruned
+      })
       setError('')
     } catch (cause) {
       if (token !== loadSeqRef.current) return
@@ -141,12 +209,21 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
     } finally {
       if (token === loadSeqRef.current) setLoading(false)
     }
-  }, [repoPath])
+  }, [repoPath, updateOpenedLazy])
 
   useEffect(() => {
+    if (prevRepoPathRef.current !== repoPath) {
+      prevRepoPathRef.current = repoPath
+      setRootEntries([])
+      setLazyChildrenByDir({})
+      setLoadingLazyDirs(new Set())
+      updateOpenedLazy(() => new Set())
+      setClosed(new Set())
+      setSelected(null)
+    }
     setLoading(true)
     void loadEntries()
-  }, [loadEntries, worktreeChangeSeq])
+  }, [repoPath, loadEntries, worktreeChangeSeq, updateOpenedLazy])
 
   // Sync selection highlight when a file is opened in FileView from elsewhere.
   const openFilePath = view?.kind === 'file' && !view.rev ? view.path : null
@@ -167,10 +244,29 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
     return map
   }, [status])
 
+  const allEntries = useMemo(() => {
+    const merged = [...rootEntries]
+    const seen = new Set(rootEntries.map((entry) => entry.path))
+    for (const children of Object.values(lazyChildrenByDir)) {
+      for (const child of children) {
+        if (!seen.has(child.path)) {
+          seen.add(child.path)
+          merged.push(child)
+        }
+      }
+    }
+    return merged
+  }, [rootEntries, lazyChildrenByDir])
+
+  const visibleEntries = useMemo(
+    () => (showIgnored ? allEntries : allEntries.filter((entry) => !entry.ignored)),
+    [allEntries, showIgnored],
+  )
+
   const compiledFilter = useMemo(() => compileFilterExpression(filter, { regex: regexMode }), [filter, regexMode])
-  const filteredEntries = useMemo(() => filterWorktreeEntries(entries, compiledFilter), [entries, compiledFilter])
+  const filteredEntries = useMemo(() => filterWorktreeEntries(visibleEntries, compiledFilter), [visibleEntries, compiledFilter])
   const filtering = compiledFilter.active
-  const totalFiles = useMemo(() => entries.filter((entry) => entry.kind === 'file').length, [entries])
+  const totalFiles = useMemo(() => visibleEntries.filter((entry) => entry.kind === 'file').length, [visibleEntries])
   const shownFiles = useMemo(() => filteredEntries.filter((entry) => entry.kind === 'file'), [filteredEntries])
   const treeNodes = useMemo(
     () => (viewMode === 'tree' ? buildWorktreeTree(filteredEntries, descending) : []),
@@ -183,17 +279,78 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
 
   const targetFolderOfSelection = selected ? (selected.kind === 'dir' ? selected.path : dirName(selected.path)) : ''
 
-  const toggleFolder = (folderPath: string) => {
+  const toggleFolder = (node: ExplorerTreeFolder) => {
+    if (node.lazy) {
+      if (openedLazyRef.current.has(node.path)) {
+        updateOpenedLazy((current) => {
+          const next = new Set(current)
+          next.delete(node.path)
+          return next
+        })
+        return
+      }
+      updateOpenedLazy((current) => {
+        const next = new Set(current)
+        next.add(node.path)
+        return next
+      })
+      if (!Object.hasOwn(lazyChildrenByDir, node.path) && !loadingLazyDirs.has(node.path)) {
+        const seq = loadSeqRef.current
+        setLoadingLazyDirs((current) => {
+          const next = new Set(current)
+          next.add(node.path)
+          return next
+        })
+        void api.app
+          .listWorktreeDirectory(repoPath, node.path)
+          .then((children) => {
+            if (seq !== loadSeqRef.current) return
+            setLazyChildrenByDir((current) => ({ ...current, [node.path]: children }))
+          })
+          .catch((cause) => {
+            if (seq !== loadSeqRef.current) return
+            updateOpenedLazy((current) => {
+              const next = new Set(current)
+              next.delete(node.path)
+              return next
+            })
+            toast('error', errorMessage(cause))
+          })
+          .finally(() => {
+            if (seq !== loadSeqRef.current) return
+            setLoadingLazyDirs((current) => {
+              if (!current.has(node.path)) return current
+              const next = new Set(current)
+              next.delete(node.path)
+              return next
+            })
+          })
+      }
+      return
+    }
     setClosed((current) => {
       const next = new Set(current)
-      if (next.has(folderPath)) next.delete(folderPath)
-      else next.add(folderPath)
+      if (next.has(node.path)) next.delete(node.path)
+      else next.add(node.path)
       return next
     })
   }
 
   const collapseAll = () => {
-    setClosed(new Set(entries.filter((entry) => entry.kind === 'dir').map((entry) => entry.path)))
+    setClosed(new Set(allEntries.filter((entry) => entry.kind === 'dir' && !entry.lazy).map((entry) => entry.path)))
+    updateOpenedLazy(() => new Set())
+  }
+
+  const expandAll = () => {
+    setClosed(new Set())
+  }
+
+  const toggleShowIgnored = () => {
+    setShowIgnored((current) => {
+      const next = !current
+      saveShowIgnored(next)
+      return next
+    })
   }
 
   const setView = (mode: 'tree' | 'path') => {
@@ -227,7 +384,7 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
 
   const p = platform()
 
-  const buildFileMenu = (filePath: string): MenuItem[] => {
+  const buildFileMenu = (filePath: string, ignored = false): MenuItem[] => {
     const absolute = joinPath(repoPath, filePath)
     const parent = dirName(filePath)
     return tidy([
@@ -262,8 +419,12 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
         : []),
       { label: 'Duplicate', onSelect: () => void duplicateEntry(store, filePath) },
       { type: 'separator' },
-      { label: 'File history', onSelect: () => store.getState().openView({ kind: 'history', path: filePath }) },
-      { label: 'Blame', onSelect: () => store.getState().openView({ kind: 'blame', path: filePath }) },
+      ...(!ignored
+        ? [
+            { label: 'File history', onSelect: () => store.getState().openView({ kind: 'history', path: filePath }) },
+            { label: 'Blame', onSelect: () => store.getState().openView({ kind: 'blame', path: filePath }) },
+          ]
+        : []),
       { label: 'Open in editor', onSelect: () => void api.app.openInEditor(repoPath, filePath, useApp.getState().settings.editor).catch(() => undefined) },
       { label: 'Reveal in file manager', onSelect: () => void api.app.showItemInFolder(absolute) },
       { label: 'Copy path', onSelect: () => void copyText(filePath, 'Path') },
@@ -273,7 +434,7 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
     ])
   }
 
-  const buildFolderMenu = (folderPath: string): MenuItem[] => {
+  const buildFolderMenu = (folderPath: string, ignored = false): MenuItem[] => {
     const absolute = joinPath(repoPath, folderPath)
     return tidy([
       { label: 'New file…', icon: <FilePlus />, onSelect: () => void newFile(store, folderPath) },
@@ -288,8 +449,12 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
             },
           ]
         : []),
-      { type: 'separator' },
-      { label: 'Add to chat', icon: <MessageSquarePlus />, onSelect: () => addFolderToChat(store, folderPath) },
+      ...(!ignored
+        ? [
+            { type: 'separator' as const },
+            { label: 'Add to chat', icon: <MessageSquarePlus />, onSelect: () => addFolderToChat(store, folderPath) },
+          ]
+        : []),
       { type: 'separator' },
       { label: 'Rename…', shortcut: 'F2', onSelect: () => void handleRename(folderPath, 'dir') },
       { label: 'Move to…', onSelect: () => void handleMove(folderPath, 'dir') },
@@ -421,7 +586,9 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
     fn()
   }
 
-  const renderFileRow = (filePath: string, depth?: number) => {
+  const renderFileRow = (filePath: string, options?: { depth?: number; ignored?: boolean }) => {
+    const depth = options?.depth
+    const ignored = Boolean(options?.ignored)
     const change = statusByPath.get(filePath)
     const unsaved = Boolean(drafts[filePath])
     const isActive = openFilePath === filePath || selected?.path === filePath
@@ -430,7 +597,12 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
     return (
       <div
         key={`file:${filePath}`}
-        className={cx('og-row og-file og-explorer__row', isActive && 'og-row--active', isCut && 'og-explorer__row--cut')}
+        className={cx(
+          'og-row og-file og-explorer__row',
+          isActive && 'og-row--active',
+          isCut && 'og-explorer__row--cut',
+          ignored && 'og-explorer__row--ignored',
+        )}
         style={depth === undefined ? undefined : { paddingLeft: 22 + depth * 14 }}
         role="button"
         tabIndex={0}
@@ -438,6 +610,7 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
         aria-current={isActive || undefined}
         data-explorer-file={filePath}
         data-kind="file"
+        data-ignored={ignored ? 'true' : undefined}
         onDragStart={startDrag(filePath, 'file')}
         onDragEnd={() => {
           draggedRef.current = null
@@ -459,16 +632,10 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
         }}
         onContextMenu={(event) => {
           setSelected({ path: filePath, kind: 'file' })
-          openItemMenu(buildFileMenu(filePath), event)
+          openItemMenu(buildFileMenu(filePath, ignored), event)
         }}
       >
-        {change ? (
-          <StatusIcon code={statusCodeOf(change)} />
-        ) : isImagePath(filePath) ? (
-          <FileImage className="og-status-icon og-status-icon--none" aria-hidden />
-        ) : (
-          <FileText className="og-status-icon og-status-icon--none" aria-hidden />
-        )}
+        <FileTypeIcon path={filePath} />
         <span className="og-file__text">
           <span className="og-file__name">
             {baseName(filePath)}
@@ -476,6 +643,12 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
           </span>
           {folder && <span className="og-file__dir">{folder}</span>}
         </span>
+        {change && <StatusIcon code={statusCodeOf(change)} className="og-explorer__status-icon" />}
+        {ignored && (
+          <span className="og-explorer__ignored-icon" aria-label="Ignored by Git" data-tip="Ignored by Git">
+            <EyeOff aria-hidden />
+          </span>
+        )}
         <span className="og-row-actions og-row-action">
           {!isRasterImagePath(filePath) && (
             <IconButton
@@ -500,7 +673,7 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
             size="sm"
             onClick={(event) => {
               setSelected({ path: filePath, kind: 'file' })
-              openItemMenu(buildFileMenu(filePath), event, true)
+              openItemMenu(buildFileMenu(filePath, ignored), event, true)
             }}
           />
         </span>
@@ -509,12 +682,18 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
   }
 
   const renderNode = (node: ExplorerTreeNode, depth: number): ReactNode => {
-    if (node.kind === 'file') return renderFileRow(node.path, depth)
-    const open = filtering || !closed.has(node.path)
+    if (node.kind === 'file') return renderFileRow(node.path, { depth, ignored: node.ignored })
+    const isLazy = Boolean(node.lazy)
+    const isLoadedLazy = isLazy && Object.hasOwn(lazyChildrenByDir, node.path)
+    const isLoadingLazy = isLazy && loadingLazyDirs.has(node.path)
+    const open = isLazy
+      ? isLoadingLazy || (isLoadedLazy && (openedLazy.has(node.path) || (filtering && node.children.length > 0)))
+      : filtering || !closed.has(node.path)
     const Icon = open ? FolderOpen : Folder
     const isActive = selected?.kind === 'dir' && selected.path === node.path
     const isCut = clipboard?.mode === 'cut' && clipboard.path === node.path
     const isDrop = dropTarget === node.path
+    const ignored = Boolean(node.ignored)
     return (
       <div key={`folder:${node.path}`} role="group" aria-label={node.path}>
         <div
@@ -523,6 +702,7 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
             isActive && 'og-row--active',
             isCut && 'og-explorer__row--cut',
             isDrop && 'og-explorer__row--drop-target',
+            ignored && 'og-explorer__row--ignored',
           )}
           style={{ paddingLeft: 6 + depth * 14 }}
           role="button"
@@ -531,6 +711,7 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
           aria-expanded={open}
           data-explorer-folder={node.path}
           data-kind="dir"
+          data-ignored={ignored ? 'true' : undefined}
           onDragStart={startDrag(node.path, 'dir')}
           onDragEnd={() => {
             draggedRef.current = null
@@ -543,24 +724,35 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
           onDrop={onDropIntoFolder(node.path)}
           onClick={() => {
             setSelected({ path: node.path, kind: 'dir' })
-            toggleFolder(node.path)
+            toggleFolder(node)
           }}
           onKeyDown={(event) => {
             if (event.key === 'Enter') {
               setSelected({ path: node.path, kind: 'dir' })
-              toggleFolder(node.path)
+              toggleFolder(node)
             }
           }}
           onContextMenu={(event) => {
             setSelected({ path: node.path, kind: 'dir' })
-            openItemMenu(buildFolderMenu(node.path), event)
+            openItemMenu(buildFolderMenu(node.path, ignored), event)
           }}
         >
-          {open ? <ChevronDown className="og-file__caret" aria-hidden /> : <ChevronRight className="og-file__caret" aria-hidden />}
+          {isLoadingLazy ? (
+            <Spinner className="og-file__caret" />
+          ) : open ? (
+            <ChevronDown className="og-file__caret" aria-hidden />
+          ) : (
+            <ChevronRight className="og-file__caret" aria-hidden />
+          )}
           <Icon className="og-status-icon" aria-hidden />
           <span className="og-file__text">
             <span className="og-file__name">{node.name}</span>
           </span>
+          {ignored && (
+            <span className="og-explorer__ignored-icon" aria-label="Ignored by Git" data-tip="Ignored by Git">
+              <EyeOff aria-hidden />
+            </span>
+          )}
           <span className="og-row-actions og-row-action">
             <IconButton
               icon={FilePlus}
@@ -568,24 +760,33 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
               size="sm"
               onClick={stop(() => void newFile(store, node.path))}
             />
-            <IconButton
-              icon={MessageSquarePlus}
-              label="Add to chat"
-              size="sm"
-              onClick={stop(() => addFolderToChat(store, node.path))}
-            />
+            {!ignored && (
+              <IconButton
+                icon={MessageSquarePlus}
+                label="Add to chat"
+                size="sm"
+                onClick={stop(() => addFolderToChat(store, node.path))}
+              />
+            )}
             <IconButton
               icon={Ellipsis}
               label="More folder actions"
               size="sm"
               onClick={(event) => {
                 setSelected({ path: node.path, kind: 'dir' })
-                openItemMenu(buildFolderMenu(node.path), event, true)
+                openItemMenu(buildFolderMenu(node.path, ignored), event, true)
               }}
             />
           </span>
         </div>
-        {open && node.children.map((child) => renderNode(child, depth + 1))}
+        {open &&
+          (isLoadingLazy ? (
+            <div className="og-explorer__loading-row" style={{ paddingLeft: 22 + (depth + 1) * 14 }}>
+              Loading…
+            </div>
+          ) : (
+            node.children.map((child) => renderNode(child, depth + 1))
+          ))}
       </div>
     )
   }
@@ -634,13 +835,22 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
             data-testid="explorer-new-folder"
           />
           {viewMode === 'tree' && (
-            <IconButton
-              icon={ChevronsDownUp}
-              label="Collapse all folders"
-              size="sm"
-              onClick={collapseAll}
-              data-testid="explorer-collapse-all"
-            />
+            <>
+              <IconButton
+                icon={ChevronsUpDown}
+                label="Expand all folders"
+                size="sm"
+                onClick={expandAll}
+                data-testid="explorer-expand-all"
+              />
+              <IconButton
+                icon={ChevronsDownUp}
+                label="Collapse all folders"
+                size="sm"
+                onClick={collapseAll}
+                data-testid="explorer-collapse-all"
+              />
+            </>
           )}
           <IconButton
             icon={RefreshCw}
@@ -666,6 +876,14 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
           size="sm"
           onClick={() => setDescending((value) => !value)}
           data-testid="explorer-sort"
+        />
+        <IconButton
+          icon={showIgnored ? Eye : EyeOff}
+          label={showIgnored ? 'Hide ignored files' : 'Show ignored files'}
+          size="sm"
+          aria-pressed={showIgnored}
+          onClick={toggleShowIgnored}
+          data-testid="explorer-toggle-ignored"
         />
         <SegmentedControl
           label="Show files"
@@ -764,10 +982,14 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
       >
         {error ? (
           <EmptyState title="Could not read files">{error}</EmptyState>
-        ) : loading && entries.length === 0 ? (
+        ) : loading && rootEntries.length === 0 ? (
           <EmptyState title="Loading files…" />
-        ) : entries.length === 0 ? (
+        ) : rootEntries.length === 0 ? (
           <EmptyState title="No files in worktree">Create a file or folder to get started.</EmptyState>
+        ) : !showIgnored && visibleEntries.length === 0 ? (
+          <div className="og-side__note" role="status">
+            All files in this worktree are git-ignored.
+          </div>
         ) : compiledFilter.error ? (
           <div className="og-side__note og-side__note--danger" role="status" data-testid="explorer-filter-error">
             Invalid regular expression: {compiledFilter.error}
@@ -779,7 +1001,7 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
         ) : viewMode === 'tree' ? (
           treeNodes.map((node) => renderNode(node, 0))
         ) : (
-          sortedFiles.map((entry) => renderFileRow(entry.path))
+          sortedFiles.map((entry) => renderFileRow(entry.path, { ignored: entry.ignored }))
         )}
       </div>
     </aside>

@@ -42,11 +42,19 @@ describe('file explorer panel and editor tools', () => {
     await page.getByTestId('file-explorer-panel').waitFor()
     await expect.poll(() => page.getByTestId('explorer-branch').innerText()).toBe('main')
 
-    // Tracked files are listed; gitignored files are hidden.
+    // Tracked files and ignored entries are visible by default; ignored directories start collapsed.
     await page.locator('[data-explorer-file="README.md"]').waitFor()
     await page.locator('[data-explorer-file="src/app.ts"]').waitFor()
     await page.locator('[data-explorer-file="src/utils.ts"]').waitFor()
-    expect(await page.locator('[data-explorer-file="ignored.log"]').count()).toBe(0)
+    const ignoredLog = page.locator('[data-explorer-file="ignored.log"]')
+    await ignoredLog.waitFor()
+    expect(await ignoredLog.getAttribute('data-ignored')).toBe('true')
+    expect(await ignoredLog.locator('[data-tip="Ignored by Git"]').count()).toBe(1)
+
+    const distFolder = page.locator('[data-explorer-folder="dist"]')
+    await distFolder.waitFor()
+    expect(await distFolder.getAttribute('data-ignored')).toBe('true')
+    expect(await distFolder.getAttribute('aria-expanded')).toBe('false')
     expect(await page.locator('[data-explorer-file="dist/bundle.js"]').count()).toBe(0)
 
     // Search filter narrows the file list with plain text, globs, inline regex, and regex mode.
@@ -250,5 +258,122 @@ describe('file explorer panel and editor tools', () => {
     await page.getByTestId('file-reload-disk').click()
     await page.getByTestId('file-external-change').waitFor({ state: 'detached' })
     await expect.poll(() => editor.inputValue()).toBe('export const synced = "from disk v3"\n')
+  })
+
+  test('supports lazy ignored directories, ignored toggle persistence, file type icons with trailing status, and expand/collapse all', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('.gitignore', 'ignored.log\ndist/\nignored-unloaded/\nempty-ignored/\n')
+      await f.write('README.md', '# Sample Repo\n')
+      await f.write('src/app.ts', 'export const hello = "hello"\n')
+      await f.write('src/utils.ts', 'export const add = (a: number, b: number) => a + b\n')
+      f.commit('Initial commit', '2026-11-01T10:00:00Z')
+      await f.write('ignored.log', 'ignored log line\n')
+      await f.write('dist/bundle.js', 'console.log(1)\n')
+      await f.write('ignored-unloaded/secret.txt', 'secret\n')
+      await f.mkdir('empty-ignored')
+    })
+    const { page } = await open(fixture)
+
+    await page.getByTestId('toolbar-explorer').click()
+    await page.getByTestId('file-explorer-panel').waitFor()
+
+    // .git is excluded.
+    expect(await page.locator('[data-explorer-folder=".git"]').count()).toBe(0)
+
+    // Ignored files and collapsed ignored folders show visual indicators.
+    const ignoredLog = page.locator('[data-explorer-file="ignored.log"]')
+    await ignoredLog.waitFor()
+    expect(await ignoredLog.getAttribute('data-ignored')).toBe('true')
+    expect(await ignoredLog.locator('[data-tip="Ignored by Git"]').count()).toBe(1)
+
+    // Ignored file context menu omits File history and Blame.
+    await ignoredLog.click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Open file' }).waitFor()
+    expect(await page.getByRole('menuitem', { name: 'File history' }).count()).toBe(0)
+    expect(await page.getByRole('menuitem', { name: 'Blame' }).count()).toBe(0)
+    await page.keyboard.press('Escape')
+    await page.getByRole('menuitem', { name: 'Open file' }).waitFor({ state: 'detached' })
+
+    // Ignored directories start collapsed and load lazily on click.
+    const distFolder = page.locator('[data-explorer-folder="dist"]')
+    await distFolder.waitFor()
+    expect(await distFolder.getAttribute('aria-expanded')).toBe('false')
+    expect(await page.locator('[data-explorer-file="dist/bundle.js"]').count()).toBe(0)
+
+    await distFolder.click()
+    const bundleRow = page.locator('[data-explorer-file="dist/bundle.js"]')
+    await bundleRow.waitFor()
+    expect(await distFolder.getAttribute('aria-expanded')).toBe('true')
+    expect(await bundleRow.getAttribute('data-ignored')).toBe('true')
+    expect(await bundleRow.locator('.og-file-icon[data-file-icon="javascript"]').count()).toBe(1)
+
+    await bundleRow.click()
+    await page.getByTestId('file-title').waitFor()
+    expect(await page.getByTestId('file-title').innerText()).toContain('dist/bundle.js')
+
+    // Empty ignored directory expands cleanly as empty.
+    const emptyIgnored = page.locator('[data-explorer-folder="empty-ignored"]')
+    await emptyIgnored.click()
+    await expect.poll(() => emptyIgnored.getAttribute('aria-expanded')).toBe('true')
+
+    // File type icons render in the leading slot in Tree view.
+    expect(await page.locator('[data-explorer-file="README.md"] .og-file-icon').getAttribute('data-file-icon')).toBe('readme')
+    expect(await page.locator('[data-explorer-file="src/app.ts"] .og-file-icon').getAttribute('data-file-icon')).toBe('typescript')
+    expect(await page.locator('[data-explorer-file=".gitignore"] .og-file-icon').getAttribute('data-file-icon')).toBe('git')
+    expect(await ignoredLog.locator('.og-file-icon').getAttribute('data-file-icon')).toBe('text')
+
+    // Modifying a tracked file keeps <FileTypeIcon /> in leading slot and renders trailing <StatusIcon />.
+    await fixture.write('src/app.ts', 'export const hello = "modified"\n')
+    const appRow = page.locator('[data-explorer-file="src/app.ts"]')
+    await appRow.locator('.og-explorer__status-icon').waitFor()
+    expect(await appRow.locator('.og-file-icon').getAttribute('data-file-icon')).toBe('typescript')
+
+    // Filtering for an unloaded ignored folder name does not force-open it; clicking loads it.
+    const unloadedFolder = page.locator('[data-explorer-folder="ignored-unloaded"]')
+    const filter = page.getByTestId('explorer-filter')
+    await filter.fill('ignored-unloaded')
+    await unloadedFolder.waitFor()
+    expect(await unloadedFolder.getAttribute('aria-expanded')).toBe('false')
+    await page.getByTestId('explorer-filter-clear').click()
+
+    // Collapse All collapses regular and expanded ignored folders; Expand All expands regular folders without loading unloaded lazy dirs.
+    await page.getByTestId('explorer-collapse-all').click()
+    await expect.poll(() => page.locator('[data-explorer-folder="src"]').getAttribute('aria-expanded')).toBe('false')
+    await expect.poll(() => distFolder.getAttribute('aria-expanded')).toBe('false')
+
+    await page.getByTestId('explorer-expand-all').click()
+    await expect.poll(() => page.locator('[data-explorer-folder="src"]').getAttribute('aria-expanded')).toBe('true')
+    expect(await unloadedFolder.getAttribute('aria-expanded')).toBe('false')
+    expect(await page.locator('[data-explorer-file="ignored-unloaded/secret.txt"]').count()).toBe(0)
+
+    // Path view shows leading file type icons, trailing status icon, and ignored indicators.
+    await page.getByRole('radio', { name: 'Path' }).click()
+    await page.locator('[data-explorer-file="src/app.ts"] .og-explorer__status-icon').waitFor()
+    expect(await page.locator('[data-explorer-file="src/app.ts"] .og-file-icon').getAttribute('data-file-icon')).toBe('typescript')
+    expect(await page.locator('[data-explorer-file="ignored.log"]').getAttribute('data-ignored')).toBe('true')
+
+    // Toggling ignored visibility off hides ignored entries in Path & Tree views and persists across close/reopen.
+    const toggleIgnored = page.getByTestId('explorer-toggle-ignored')
+    expect(await toggleIgnored.getAttribute('aria-pressed')).toBe('true')
+    await toggleIgnored.click()
+    await expect.poll(() => toggleIgnored.getAttribute('aria-pressed')).toBe('false')
+    await expect.poll(() => page.locator('[data-explorer-file="ignored.log"]').count()).toBe(0)
+    await expect.poll(() => page.locator('[data-explorer-file="dist/bundle.js"]').count()).toBe(0)
+
+    await page.getByRole('radio', { name: 'Tree' }).click()
+    expect(await page.locator('[data-explorer-file="ignored.log"]').count()).toBe(0)
+    expect(await page.locator('[data-explorer-folder="dist"]').count()).toBe(0)
+
+    await page.getByTestId('close-explorer').click()
+    await page.getByTestId('file-explorer-panel').waitFor({ state: 'detached' })
+    await page.getByTestId('toolbar-explorer').click()
+    await page.getByTestId('file-explorer-panel').waitFor()
+    expect(await page.getByTestId('explorer-toggle-ignored').getAttribute('aria-pressed')).toBe('false')
+    expect(await page.locator('[data-explorer-file="ignored.log"]').count()).toBe(0)
+
+    // Toggling ignored visibility back on restores ignored entries.
+    await page.getByTestId('explorer-toggle-ignored').click()
+    await page.locator('[data-explorer-file="ignored.log"]').waitFor()
+    await page.locator('[data-explorer-folder="dist"]').waitFor()
   })
 })

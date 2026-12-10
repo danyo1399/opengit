@@ -10,12 +10,15 @@ export interface ExplorerTreeFolder {
   path: string
   name: string
   children: ExplorerTreeNode[]
+  ignored?: boolean
+  lazy?: boolean
 }
 
 export interface ExplorerTreeFile {
   kind: 'file'
   path: string
   name: string
+  ignored?: boolean
 }
 
 export type ExplorerTreeNode = ExplorerTreeFolder | ExplorerTreeFile
@@ -48,7 +51,9 @@ export function buildWorktreeTree(entries: readonly WorktreeEntry[], descending 
 
   for (const entry of entries) {
     if (entry.kind === 'dir') {
-      ensureFolder(entry.path)
+      const folder = ensureFolder(entry.path)
+      if (entry.ignored) folder.ignored = true
+      if (entry.lazy) folder.lazy = true
     } else if (!seenFiles.has(entry.path)) {
       seenFiles.add(entry.path)
       const slash = entry.path.lastIndexOf('/')
@@ -57,6 +62,7 @@ export function buildWorktreeTree(entries: readonly WorktreeEntry[], descending 
         kind: 'file',
         path: entry.path,
         name: slash < 0 ? entry.path : entry.path.slice(slash + 1),
+        ...(entry.ignored ? { ignored: true } : {}),
       })
     }
   }

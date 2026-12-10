@@ -157,8 +157,10 @@ export interface AppApi {
   writeTextFile(path: string, content: string, encoding?: TextEncoding): Promise<void>
   /** Delete a file. A tracked file then shows as deleted; an untracked one is simply gone. */
   deleteFile(path: string): Promise<void>
-  /** Every non-ignored file and folder of the current working tree, sorted with POSIX separators. */
+  /** Every file and folder of the current working tree (excluding `.git`), sorted with POSIX separators. Ignored directories are marked `lazy` and not eagerly traversed. */
   listWorktreeEntries(repoPath: string): Promise<WorktreeEntry[]>
+  /** Immediate children of a directory inside the working tree (for lazy expansion of ignored directories). */
+  listWorktreeDirectory(repoPath: string, relativePath: string): Promise<WorktreeEntry[]>
   /** Create a folder (and any missing parents) inside the working tree. */
   createDirectory(repoPath: string, relativePath: string): Promise<void>
   /** Rename or move a file or folder inside the working tree. */

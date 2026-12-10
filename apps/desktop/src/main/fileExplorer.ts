@@ -1,6 +1,7 @@
 /**
- * Working-tree file explorer filesystem operations: listing non-ignored files
- * and folders, creating directories, renaming/moving, copying, and deleting.
+ * Working-tree file explorer filesystem operations: listing files and folders
+ * (including git-ignored entries and single-level lazy directory listing),
+ * creating directories, renaming/moving, copying, and deleting.
  * All paths are validated to remain strictly inside the repository worktree.
  */
 import { promises as fs } from 'node:fs'
@@ -9,6 +10,7 @@ import type { Repo } from '@opengit/core/git'
 import type { WorktreeEntry } from '../shared/types'
 
 const MAX_LISTED_ENTRIES = 50_000
+const MAX_DIRECTORY_ENTRIES = 5_000
 
 export interface IgnoredPaths {
   dirs: ReadonlySet<string>
@@ -61,13 +63,14 @@ export async function collectIgnoredPaths(repo: Repo): Promise<IgnoredPaths> {
   }
 }
 
-/** Walk the working tree, returning non-ignored files and directories (including empty directories). */
+/** Walk the working tree, returning files and directories (including empty and optionally git-ignored entries without recursing into ignored directories). */
 export async function listWorktreeEntries(
   repoPath: string,
-  options: { ignoredPaths?: IgnoredPaths; maxEntries?: number } = {},
+  options: { ignoredPaths?: IgnoredPaths; includeIgnored?: boolean; maxEntries?: number } = {},
 ): Promise<WorktreeEntry[]> {
   const root = path.resolve(repoPath)
   const ignored = options.ignoredPaths ?? EMPTY_IGNORED
+  const includeIgnored = options.includeIgnored ?? true
   const maxEntries = options.maxEntries ?? MAX_LISTED_ENTRIES
   const entries: WorktreeEntry[] = []
 
@@ -81,10 +84,19 @@ export async function listWorktreeEntries(
       if (dirent.name === '.git') continue
       const rel = relDir ? `${relDir}/${dirent.name}` : dirent.name
       if (dirent.isDirectory()) {
-        if (ignored.dirs.has(rel)) continue
+        if (ignored.dirs.has(rel)) {
+          if (includeIgnored) {
+            entries.push({ path: rel, kind: 'dir', ignored: true, lazy: true })
+          }
+          continue
+        }
         entries.push({ path: rel, kind: 'dir' })
         await walk(path.join(absDir, dirent.name), rel)
-      } else if (!ignored.files.has(rel)) {
+      } else if (ignored.files.has(rel)) {
+        if (includeIgnored) {
+          entries.push({ path: rel, kind: 'file', ignored: true })
+        }
+      } else {
         // Symlinks (including symlinked directories) and regular files are listed as file entries without recursing.
         entries.push({ path: rel, kind: 'file' })
       }
@@ -92,6 +104,35 @@ export async function listWorktreeEntries(
   }
 
   await walk(root, '')
+  return entries
+}
+
+/** List direct children of a directory inside the working tree (for lazy expansion of ignored directories). */
+export async function listWorktreeDirectory(
+  repoPath: string,
+  relativeDir: string,
+  options: { ignored?: boolean; maxEntries?: number } = {},
+): Promise<WorktreeEntry[]> {
+  const { relative, target } = resolveWorktreePath(repoPath, relativeDir)
+  if (relative.split('/').includes('.git')) {
+    throw new Error('Cannot access the .git directory.')
+  }
+  const markIgnored = options.ignored ?? true
+  const maxEntries = options.maxEntries ?? MAX_DIRECTORY_ENTRIES
+  const dirents = await fs.readdir(target, { withFileTypes: true }).catch(() => [])
+  dirents.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }))
+
+  const entries: WorktreeEntry[] = []
+  for (const dirent of dirents) {
+    if (entries.length >= maxEntries) break
+    if (dirent.name === '.git') continue
+    const rel = `${relative}/${dirent.name}`
+    if (dirent.isDirectory()) {
+      entries.push(markIgnored ? { path: rel, kind: 'dir', ignored: true, lazy: true } : { path: rel, kind: 'dir' })
+    } else {
+      entries.push(markIgnored ? { path: rel, kind: 'file', ignored: true } : { path: rel, kind: 'file' })
+    }
+  }
   return entries
 }
 

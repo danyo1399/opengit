@@ -910,6 +910,10 @@ export interface UpdateState {
 export interface WorktreeEntry {
   path: string
   kind: 'file' | 'dir'
+  /** True when ignored by git (.gitignore, .git/info/exclude, or global excludes). */
+  ignored?: boolean
+  /** True for ignored directories not eagerly walked; load direct children on expand. */
+  lazy?: boolean
 }
 
 export type RepoChangeReason = 'refs' | 'head' | 'index' | 'worktree' | 'operation'

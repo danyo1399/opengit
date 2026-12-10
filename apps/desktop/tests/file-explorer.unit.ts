@@ -2,7 +2,7 @@ import { mkdtempSync, promises as fs, rmSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { copyPath, createDirectory, deletePath, listWorktreeEntries, renamePath, resolveWorktreePath } from '../src/main/fileExplorer'
+import { copyPath, createDirectory, deletePath, listWorktreeDirectory, listWorktreeEntries, renamePath, resolveWorktreePath } from '../src/main/fileExplorer'
 import { buildWorktreeTree, filterWorktreeEntries, rebasePath } from '../src/renderer/src/util/explorerTree'
 import { isDraftDirty } from '../src/renderer/src/util/fileText'
 
@@ -34,7 +34,7 @@ describe('fileExplorer main operations', () => {
     expect(ok.target).toBe(path.join(path.resolve(root), 'src', 'app.ts'))
   })
 
-  it('lists files and empty folders while skipping .git and ignored entries', async () => {
+  it('lists files and empty folders including ignored files and lazy ignored dirs while skipping .git', async () => {
     const root = await makeTempWorktree()
     await fs.mkdir(path.join(root, '.git', 'objects'), { recursive: true })
     await fs.writeFile(path.join(root, '.git', 'HEAD'), 'ref: refs/heads/main\n')
@@ -45,19 +45,64 @@ describe('fileExplorer main operations', () => {
     await fs.writeFile(path.join(root, 'ignored.log'), 'ignored')
     await fs.writeFile(path.join(root, 'README.md'), '# hi\n')
 
-    const entries = await listWorktreeEntries(root, {
-      ignoredPaths: {
-        dirs: new Set(['node_modules']),
-        files: new Set(['ignored.log']),
-      },
-    })
+    const ignoredPaths = {
+      dirs: new Set(['node_modules']),
+      files: new Set(['ignored.log']),
+    }
 
-    expect(entries).toEqual([
+    const withIgnored = await listWorktreeEntries(root, { ignoredPaths })
+    expect(withIgnored).toEqual([
+      { path: 'ignored.log', kind: 'file', ignored: true },
+      { path: 'node_modules', kind: 'dir', ignored: true, lazy: true },
       { path: 'README.md', kind: 'file' },
       { path: 'src', kind: 'dir' },
       { path: 'src/empty-dir', kind: 'dir' },
       { path: 'src/main.ts', kind: 'file' },
     ])
+
+    const withoutIgnored = await listWorktreeEntries(root, {
+      ignoredPaths,
+      includeIgnored: false,
+    })
+    expect(withoutIgnored).toEqual([
+      { path: 'README.md', kind: 'file' },
+      { path: 'src', kind: 'dir' },
+      { path: 'src/empty-dir', kind: 'dir' },
+      { path: 'src/main.ts', kind: 'file' },
+    ])
+  })
+
+  it('lists single-level directory children lazily, blocks traversal and .git, and respects maxEntries', async () => {
+    const root = await makeTempWorktree()
+    await fs.mkdir(path.join(root, 'node_modules', 'pkg', 'nested'), { recursive: true })
+    await fs.mkdir(path.join(root, 'node_modules', '.git'), { recursive: true })
+    await fs.writeFile(path.join(root, 'node_modules', '.git', 'HEAD'), 'ref: refs/heads/main\n')
+    await fs.writeFile(path.join(root, 'node_modules', 'pkg', 'index.js'), 'export {}\n')
+    await fs.writeFile(path.join(root, 'node_modules', '.yarn-integrity'), 'ok\n')
+    await fs.mkdir(path.join(root, 'empty-ignored'), { recursive: true })
+
+    const level1 = await listWorktreeDirectory(root, 'node_modules')
+    expect(level1).toEqual([
+      { path: 'node_modules/.yarn-integrity', kind: 'file', ignored: true },
+      { path: 'node_modules/pkg', kind: 'dir', ignored: true, lazy: true },
+    ])
+
+    const level2 = await listWorktreeDirectory(root, 'node_modules/pkg')
+    expect(level2).toEqual([
+      { path: 'node_modules/pkg/index.js', kind: 'file', ignored: true },
+      { path: 'node_modules/pkg/nested', kind: 'dir', ignored: true, lazy: true },
+    ])
+
+    expect(await listWorktreeDirectory(root, 'empty-ignored')).toEqual([])
+    expect(await listWorktreeDirectory(root, 'node_modules', { maxEntries: 1 })).toEqual([
+      { path: 'node_modules/.yarn-integrity', kind: 'file', ignored: true },
+    ])
+
+    await expect(listWorktreeDirectory(root, '')).rejects.toThrow()
+    await expect(listWorktreeDirectory(root, '../escape')).rejects.toThrow()
+    await expect(listWorktreeDirectory(root, '.git')).rejects.toThrow()
+    await expect(listWorktreeDirectory(root, '.git/objects')).rejects.toThrow()
+    await expect(listWorktreeDirectory(root, 'node_modules/.git')).rejects.toThrow()
   })
 
   it('creates directories, renames/moves files and folders, handles case-only renames, copies with suffixing, and deletes', async () => {
@@ -157,6 +202,39 @@ describe('explorerTree & fileText helpers', () => {
       { path: 'README.md', kind: 'file' },
     ])
     expect(filterWorktreeEntries(entries, '[unclosed', { regex: true })).toEqual([])
+  })
+
+  it('preserves ignored and lazy metadata in buildWorktreeTree and filterWorktreeEntries', () => {
+    const entries = [
+      { path: 'dist', kind: 'dir' as const, ignored: true, lazy: true },
+      { path: 'dist/bundle.js', kind: 'file' as const, ignored: true },
+      { path: 'ignored.log', kind: 'file' as const, ignored: true },
+      { path: 'src', kind: 'dir' as const },
+      { path: 'src/app.ts', kind: 'file' as const },
+    ]
+
+    expect(filterWorktreeEntries(entries, 'bundle')).toEqual([
+      { path: 'dist', kind: 'dir', ignored: true, lazy: true },
+      { path: 'dist/bundle.js', kind: 'file', ignored: true },
+    ])
+
+    expect(buildWorktreeTree(entries)).toEqual([
+      {
+        kind: 'folder',
+        path: 'dist',
+        name: 'dist',
+        ignored: true,
+        lazy: true,
+        children: [{ kind: 'file', path: 'dist/bundle.js', name: 'bundle.js', ignored: true }],
+      },
+      {
+        kind: 'folder',
+        path: 'src',
+        name: 'src',
+        children: [{ kind: 'file', path: 'src/app.ts', name: 'app.ts' }],
+      },
+      { kind: 'file', path: 'ignored.log', name: 'ignored.log', ignored: true },
+    ])
   })
 
   it('rebases paths across file and folder renames', () => {

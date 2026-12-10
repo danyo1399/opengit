@@ -24,7 +24,7 @@ import { trustAgentWorkspace } from './agentTrust'
 import { showSystemNotification } from './notifications'
 import { appVersion } from './version'
 import type { UpdaterHandle } from './updater'
-import { collectIgnoredPaths, copyPath, createDirectory, deletePath, listWorktreeEntries, renamePath } from './fileExplorer'
+import { collectIgnoredPaths, copyPath, createDirectory, deletePath, listWorktreeDirectory, listWorktreeEntries, renamePath } from './fileExplorer'
 
 const MAX_RECENT_REPOS = 30
 const RECENT_FILE = 'recent-repos.json'
@@ -147,7 +147,13 @@ export function createAppApi(context: AppApiContext): AppApi {
       const repo = await context.repos.get(repoPath).catch(() => null)
       if (repo?.isBare) return []
       const ignoredPaths = repo ? await collectIgnoredPaths(repo) : undefined
-      return listWorktreeEntries(repoPath, { ignoredPaths })
+      return listWorktreeEntries(repoPath, { ignoredPaths, includeIgnored: true })
+    },
+
+    async listWorktreeDirectory(repoPath: string, relativePath: string): Promise<WorktreeEntry[]> {
+      const repo = await context.repos.get(repoPath).catch(() => null)
+      if (repo?.isBare) return []
+      return listWorktreeDirectory(repoPath, relativePath, { ignored: true })
     },
 
     async createDirectory(repoPath: string, relativePath: string): Promise<void> {
