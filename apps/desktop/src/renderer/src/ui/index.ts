@@ -1,3 +1,4 @@
+export { AgentIcon, KNOWN_AGENT_ICON_IDS, resolveAgentIconId, type AgentIconId, type AgentIconProps, type KnownAgentId } from './AgentIcon'
 export { Button, IconButton } from './Button'
 export { Checkbox, RadioGroup, Select, TextArea, TextField, Toggle, type PickOption } from './Field'
 export { FileTypeIcon } from './FileTypeIcon'

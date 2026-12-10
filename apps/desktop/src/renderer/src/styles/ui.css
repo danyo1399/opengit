@@ -1581,3 +1581,11 @@
 .og-pr-pill__flag--warning {
   color: var(--warning);
 }
+
+.og-agent-icon {
+  flex: none;
+  display: inline-block;
+  width: 14px;
+  height: 14px;
+  pointer-events: all;
+}

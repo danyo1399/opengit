@@ -9,6 +9,7 @@ import {
   sortRunningAgents,
   terminalAgentRunningDetail,
   terminalAgentRunningState,
+  terminalAgentRunningTitle,
   type RunningAgentItem,
 } from '../src/shared/runningAgents'
 
@@ -28,6 +29,7 @@ function makeItem(overrides: Partial<RunningAgentItem> = {}): RunningAgentItem {
       repoPath: '/repos/alpha',
       terminalId: 't1',
       cwd: '/repos/alpha',
+      agentId: 'claude',
       agentName: 'Claude Code',
     },
     title: 'Claude Code',
@@ -65,6 +67,10 @@ describe('runningAgents helpers', () => {
     expect(terminalAgentRunningDetail({ activity: 'working', detail: '  Write foo.ts\nsecond line', at: 1 })).toBe('Write foo.ts')
     expect(terminalAgentRunningDetail({ activity: 'waiting', detail: '', at: 1 })).toBe('Waiting for input')
     expect(terminalAgentRunningDetail({ activity: 'working', detail: '', at: 1 })).toBe('Working')
+
+    expect(terminalAgentRunningTitle('Claude Code', 'Fix login')).toBe('Fix login')
+    expect(terminalAgentRunningTitle('Claude Code', '   ')).toBe('Claude Code')
+    expect(terminalAgentRunningTitle('Claude Code')).toBe('Claude Code')
   })
 
   test('chatRunningDetailFromEvent extracts concise status and ignores token noise', () => {

@@ -22,6 +22,8 @@ import { keptTerminal, type KeptTerminal } from './keptTerminals'
 import { buildTerminalContextMenu } from './terminalContextMenu'
 import { createTerminalLinks } from './terminalLinks'
 import { shellPath } from '@renderer/util/paths'
+import { agentTerminalLabel } from '@renderer/util/agentSession'
+import { AgentIcon } from '@renderer/ui/AgentIcon'
 import { IconButton } from '@renderer/ui/Button'
 import '@xterm/xterm/css/xterm.css'
 import './TerminalPanel.css'
@@ -378,11 +380,16 @@ export function TerminalPanel({ hidden }: { hidden: boolean }) {
             <button
               type="button"
               className="og-terminal__select"
-              disabled={tab.id === active}
+              aria-current={tab.id === active ? 'true' : undefined}
+              data-tip={tab.agent ? tab.title : undefined}
               // Showing a tab gives it the keys, see `onShow` below.
-              onClick={() => store.setState({ activeTerminal: tab.id })}
+              onClick={() => {
+                if (tab.id === active) return
+                store.setState({ activeTerminal: tab.id })
+              }}
             >
-              {tab.title}
+              {tab.agent && <AgentIcon agentId={tab.agent.id} agentName={tab.agent.name} className="og-terminal__agent-icon" />}
+              <span className="og-terminal__label">{tab.agent ? agentTerminalLabel(tab.agent, tab.cwd) : tab.title}</span>
               {tab.exitCode !== null && <span className="og-terminal__exited">exited</span>}
             </button>
             <button

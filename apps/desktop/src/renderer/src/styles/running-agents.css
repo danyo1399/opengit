@@ -248,8 +248,8 @@
 }
 
 .og-running-agent__icon {
-  width: 15px;
-  height: 15px;
+  width: 14px;
+  height: 14px;
 }
 
 .og-running-agent__dot {
@@ -260,6 +260,7 @@
   height: 6px;
   border-radius: 50%;
   background: var(--accent);
+  pointer-events: none;
 }
 
 .og-running-agent__dot--waiting {

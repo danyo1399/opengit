@@ -64,6 +64,9 @@
 }
 
 .og-terminal__select {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   height: 100%;
   padding: 0 4px 0 8px;
   border: 0;
@@ -79,8 +82,23 @@
   cursor: default;
 }
 
+.og-terminal__agent-icon {
+  flex: none;
+  width: 13px;
+  height: 13px;
+  color: var(--text-muted);
+}
+
+.og-terminal__tab--active .og-terminal__agent-icon {
+  color: var(--text);
+}
+
+.og-terminal__label {
+  white-space: nowrap;
+}
+
 .og-terminal__exited {
-  margin-left: 6px;
+  margin-left: 1px;
   padding: 0 5px;
   border-radius: 999px;
   background: var(--bg-raised);

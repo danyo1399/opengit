@@ -1969,23 +1969,29 @@ body.og-resizing-row * {
   background: color-mix(in srgb, currentColor 10%, transparent);
 }
 
-/* Which agent it is, in the card's own colour; its state follows in the state's. */
-.og-wtcard__agent {
+/* Which agent harness it is, kept neutral so it does not compete with the status dot. */
+.og-wtcard__agent-icon {
   flex: none;
-  color: var(--text);
-  font-weight: 500;
-  line-height: 1.3;
+  width: 14px;
+  height: 14px;
+  margin-top: 0.5px;
+  color: var(--text-muted);
 }
 
-.og-wtcard__status--named .og-wtcard__agent {
-  font-size: var(--font-size-xs);
+.og-wtcard__status:hover .og-wtcard__agent-icon {
+  color: var(--text);
+}
+
+.og-wtcard__status--ended .og-wtcard__agent-icon,
+.og-wtcard__status--paused .og-wtcard__agent-icon {
+  color: var(--text-faint);
 }
 
 .og-wtcard__dot {
   flex: none;
   width: 7px;
   height: 7px;
-  margin-top: 5px;
+  margin-top: 4px;
   border-radius: 50%;
   background: currentColor;
 }

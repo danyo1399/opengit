@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { Bot, Check, Terminal } from 'lucide-react'
+import { Bot, Check } from 'lucide-react'
 import {
   runningAgentBadgeText,
   runningAgentCounts,
   runningAgentsSummaryLabel,
 } from '@shared/runningAgents'
 import { navigateToRunningAgent, useRunningAgents } from '@renderer/state/runningAgentsStore'
+import { AgentIcon } from '@renderer/ui/AgentIcon'
 import { cx } from '@renderer/util/cx'
 import '../styles/running-agents.css'
 
@@ -142,7 +143,6 @@ export function RunningAgentsIndicator() {
                 </div>
               ) : (
                 items.map((item) => {
-                  const SourceIcon = item.source.kind === 'agent-chat' ? Bot : Terminal
                   const stateLabel = item.state === 'waiting' ? 'Waiting' : item.state === 'working' ? 'Working' : 'Running'
                   return (
                     <button
@@ -158,9 +158,17 @@ export function RunningAgentsIndicator() {
                         void navigateToRunningAgent(item)
                       }}
                     >
-                      <span className="og-running-agent__glyph" aria-hidden>
-                        <span className={cx('og-running-agent__dot', `og-running-agent__dot--${item.state}`)} />
-                        <SourceIcon className="og-running-agent__icon" />
+                      <span className="og-running-agent__glyph">
+                        <span className={cx('og-running-agent__dot', `og-running-agent__dot--${item.state}`)} aria-hidden />
+                        {item.source.kind === 'agent-chat' ? (
+                          <Bot className="og-running-agent__icon" aria-hidden />
+                        ) : (
+                          <AgentIcon
+                            agentId={item.source.agentId}
+                            agentName={item.source.agentName}
+                            className="og-running-agent__icon"
+                          />
+                        )}
                       </span>
                       <span className="og-running-agent__content">
                         <span className="og-running-agent__top">

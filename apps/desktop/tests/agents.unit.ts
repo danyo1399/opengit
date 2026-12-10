@@ -2,9 +2,12 @@ import { execFileSync } from 'node:child_process'
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import {
   AGENTS,
+  CUSTOM_AGENT,
   agentCommand,
   agentResumeCommand,
   agentTrustArgs,
@@ -17,6 +20,8 @@ import {
   shellQuote,
   taskSlug,
 } from '../src/shared/agents'
+import { AgentIcon, KNOWN_AGENT_ICON_IDS, resolveAgentIconId } from '@renderer/ui/AgentIcon'
+import { agentTerminalLabel, sessionTip } from '@renderer/util/agentSession'
 import { ADJECTIVES, SCIENTISTS, generateWorkspaceName } from '../src/shared/agentNames'
 import { CLAUDE_HOOK_EVENTS, agentStatusArgs, agentStatusText, claudeHookSettings, promptFromHook, resumedAgentStatus, sessionIdFromHook, statusFromHook } from '../src/shared/agentStatus'
 import { shouldNotifyAgentExit } from '../src/shared/notifications'
@@ -839,5 +844,97 @@ describe('per-agent defaultModel configuration', () => {
     expect(merged.agents.configs).toEqual({
       claude: { allowAllTools: false, defaultModel: 'sonnet' },
     })
+  })
+})
+
+describe('AgentIcon and agent session formatting', () => {
+  it('maps every entry in AGENTS to a dedicated icon id (exhaustiveness check)', () => {
+    expect(KNOWN_AGENT_ICON_IDS).toEqual(AGENTS.map((agent) => agent.id))
+    for (const agent of AGENTS) {
+      expect(resolveAgentIconId(agent.id)).toBe(agent.id)
+      expect(resolveAgentIconId(undefined, agent.name)).toBe(agent.id)
+    }
+  })
+
+  it('resolves known ids, falls back via findAgentByName, and returns custom for unknown/custom agents', () => {
+    expect(resolveAgentIconId('claude', 'Custom label')).toBe('claude')
+    expect(resolveAgentIconId(undefined, 'Antigravity CLI')).toBe('antigravity')
+    expect(resolveAgentIconId(CUSTOM_AGENT, 'aider')).toBe('custom')
+    expect(resolveAgentIconId('unknown-id', 'my-agent')).toBe('custom')
+    expect(resolveAgentIconId(undefined, 'fake-agent')).toBe('custom')
+    expect(resolveAgentIconId(undefined, undefined)).toBe('custom')
+  })
+
+  it('renders distinct currentColor inline SVGs with accessible labels and optional tooltips', () => {
+    const svgs = new Set<string>()
+    for (const agent of AGENTS) {
+      const html = renderToStaticMarkup(createElement(AgentIcon, { agentId: agent.id, agentName: agent.name }))
+      expect(html).toContain('role="img"')
+      expect(html).toContain(`aria-label="${agent.name}"`)
+      expect(html).toContain('data-testid="agent-harness-icon"')
+      expect(html).toContain(`data-agent-id="${agent.id}"`)
+      expect(html).toContain(`data-tip="${agent.name}"`)
+      expect(html).toContain('currentColor')
+      svgs.add(html.replace(/aria-label="[^"]*"|data-agent-id="[^"]*"|data-tip="[^"]*"/g, ''))
+    }
+
+    const customHtml = renderToStaticMarkup(createElement(AgentIcon, { agentId: CUSTOM_AGENT, agentName: 'aider' }))
+    expect(customHtml).toContain('aria-label="aider"')
+    expect(customHtml).toContain('data-agent-id="custom"')
+    expect(customHtml).toContain('data-tip="aider"')
+    svgs.add(customHtml.replace(/aria-label="[^"]*"|data-agent-id="[^"]*"|data-tip="[^"]*"/g, ''))
+    expect(svgs.size).toBe(AGENTS.length + 1)
+
+    const noTipHtml = renderToStaticMarkup(createElement(AgentIcon, { agentId: 'pi', agentName: 'pi', showTip: false }))
+    expect(noTipHtml).toContain('aria-label="pi"')
+    expect(noTipHtml).not.toContain('data-tip=')
+
+    const defaultHtml = renderToStaticMarkup(createElement(AgentIcon, {}))
+    expect(defaultHtml).toContain('aria-label="Agent"')
+    expect(defaultHtml).toContain('data-agent-id="custom"')
+  })
+
+  it('always includes the harness name in sessionTip even for unnamed sessions with status detail', () => {
+    expect(
+      sessionTip(
+        {
+          exitCode: null,
+          agent: { id: 'claude', name: 'Claude Code', task: '', status: { activity: 'working', detail: 'Edit login.ts', at: 1 } },
+        },
+        'repo',
+      ),
+    ).toBe('Claude Code: Edit login.ts')
+
+    expect(
+      sessionTip(
+        {
+          exitCode: null,
+          agent: {
+            id: 'claude',
+            name: 'Claude Code',
+            task: '',
+            sessionName: 'Fix login',
+            status: { activity: 'waiting', detail: 'Needs your permission', at: 1 },
+          },
+        },
+        'repo',
+      ),
+    ).toBe('Fix login (Claude Code): Needs your permission')
+
+    expect(sessionTip({ exitCode: null, agent: { id: 'cursor', name: 'Cursor', task: '' } }, 'wt-a')).toContain(
+      'Cursor in wt-a. It has not said what it is doing',
+    )
+
+    expect(sessionTip({ exitCode: 0, agent: { id: 'cursor', name: 'Cursor', task: '', live: undefined } }, 'wt-a')).toBe(
+      'Cursor in wt-a',
+    )
+  })
+
+  it('formats terminal tab labels as sessionName || task || cwdBasename with agent.name fallback', () => {
+    expect(agentTerminalLabel({ name: 'Claude Code', task: 'Fix bug', sessionName: 'Auth fix' }, '/repos/wt-a')).toBe('Auth fix')
+    expect(agentTerminalLabel({ name: 'Claude Code', task: 'Fix bug' }, '/repos/wt-a')).toBe('Fix bug')
+    expect(agentTerminalLabel({ name: 'Claude Code', task: '' }, '/repos/wt-a/')).toBe('wt-a')
+    expect(agentTerminalLabel({ name: 'Claude Code', task: '' }, 'C:\\repos\\wt-b\\')).toBe('wt-b')
+    expect(agentTerminalLabel({ name: 'Claude Code', task: '' })).toBe('Claude Code')
   })
 })

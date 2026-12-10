@@ -9,7 +9,7 @@ import { firstNonEmptyLine } from './notifications'
 export type RunningAgentState = 'working' | 'waiting' | 'running'
 
 export type RunningAgentSource =
-  | { kind: 'agent-terminal'; repoPath: string; terminalId: string; cwd: string; agentName: string }
+  | { kind: 'agent-terminal'; repoPath: string; terminalId: string; cwd: string; agentId?: string; agentName: string }
   | { kind: 'agent-chat'; repoPath: string; sessionId: string }
 
 export interface RunningAgentItem {
@@ -43,6 +43,11 @@ export function terminalAgentRunningState(status?: AgentStatus): RunningAgentSta
   if (status?.activity === 'waiting') return 'waiting'
   if (status?.activity === 'working') return 'working'
   return 'running'
+}
+
+/** Concise display title for a running terminal agent, omitting redundant harness prefix when named. */
+export function terminalAgentRunningTitle(agentName: string, sessionName?: string): string {
+  return sessionName?.trim() || agentName
 }
 
 /** Concise one-line status detail for a running terminal agent. */

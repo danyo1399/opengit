@@ -40,7 +40,9 @@ import {
 } from '@renderer/util/sidebarLayout'
 import { agentStatusText } from '@shared/agentStatus'
 import { cx } from '@renderer/util/cx'
+import { sessionTip } from '@renderer/util/agentSession'
 import { compileFilterExpression } from '@renderer/util/fileFilter'
+import { AgentIcon, resolveAgentIconId } from '@renderer/ui/AgentIcon'
 import { Button, IconButton } from '@renderer/ui/Button'
 import { PullRequestPill } from '@renderer/ui/PullRequestPill'
 import { AgentPluginsPopover } from './AgentPlugins'
@@ -159,19 +161,6 @@ function sessionState(tab: TerminalTab): { text: string; activity: string } {
   return { text: agentStatusText(status) || 'Working', activity: status.activity }
 }
 
-/** The tip of a session's row: what it last told, or why it tells nothing. */
-function sessionTip(tab: TerminalTab, folder: string): string {
-  const name = tab.agent?.name ?? 'Agent'
-  const label = tab.agent?.sessionName ? `${tab.agent.sessionName} (${name})` : name
-  if (tab.agent?.status?.detail) {
-    return tab.agent.sessionName ? `${label}: ${tab.agent.status.detail}` : tab.agent.status.detail
-  }
-  // Started without settings of its own that make it tell, and nothing heard since: only a plugin can make it.
-  if (tab.exitCode === null && !tab.agent?.status && !tab.agent?.live)
-    return `${label} in ${folder}. It has not said what it is doing; an agent with a plugin (the plug button above) can, once that is installed.`
-  return `${label} in ${folder}`
-}
-
 /** One agent session of a card: which agent it is and what it is doing. Clicking it shows its terminal. */
 function SessionRow({
   tab,
@@ -192,6 +181,7 @@ function SessionRow({
     <div
       className={cx('og-wtcard__status', `og-wtcard__status--${state.activity}`, sessionName && 'og-wtcard__status--named')}
       data-testid="agent-session"
+      data-agent-id={resolveAgentIconId(tab.agent?.id, tab.agent?.name)}
       data-running={tab.exitCode === null}
       data-activity={tab.exitCode === null ? (tab.agent?.status?.activity ?? 'unknown') : undefined}
       data-tip={sessionTip(tab, folder)}
@@ -210,13 +200,13 @@ function SessionRow({
       }}
     >
       <span className="og-wtcard__dot" aria-hidden />
+      <AgentIcon agentId={tab.agent?.id} agentName={tab.agent?.name} className="og-wtcard__agent-icon" />
       <div className="og-wtcard__session-body">
         {sessionName && (
           <span className="og-wtcard__session-title og-truncate" data-testid="agent-session-name">
             {sessionName}
           </span>
         )}
-        <span className="og-wtcard__agent og-truncate">{tab.agent?.name ?? 'Agent'}</span>
         <span className="og-wtcard__session-state og-truncate" data-testid="agent-session-state">
           {state.text}
         </span>
@@ -265,13 +255,13 @@ function PausedSessionRow({
       }}
     >
       <span className="og-wtcard__dot" aria-hidden />
+      <AgentIcon agentId={saved.agentId} agentName={saved.agentName} className="og-wtcard__agent-icon" />
       <div className="og-wtcard__session-body">
         {sessionName && (
           <span className="og-wtcard__session-title og-truncate" data-testid="agent-session-name">
             {sessionName}
           </span>
         )}
-        <span className="og-wtcard__agent og-truncate">{saved.agentName}</span>
         <span className="og-wtcard__session-state og-truncate" data-testid="agent-session-state">
           {label}
         </span>
@@ -783,8 +773,8 @@ export function AgentsPanel() {
         compiledFilter.matches(
           checkout.branch ?? undefined,
           baseName(checkout.path),
-          ...sessionsFor(checkout).map(({ tab }) => tab.agent?.sessionName),
-          ...pausedFor(checkout).map((saved) => saved.sessionName),
+          ...sessionsFor(checkout).flatMap(({ tab }) => [tab.agent?.sessionName, tab.agent?.name]),
+          ...pausedFor(checkout).flatMap((saved) => [saved.sessionName, saved.agentName]),
         )),
   )
   const pinnedShown = shown.filter((checkout) => isWorktreePinned(pinnedWorktrees, checkout))

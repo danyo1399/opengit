@@ -129,11 +129,22 @@ describe('global running agents indicator', () => {
     expect(await indicator.isVisible()).toBe(true)
     expect(await count.innerText()).toBe('2')
 
-    // 5. Open popover -> lists both running agents with repository names and global summary.
+    // 5. Open popover -> lists both running agents with repository names, harness icons, and global summary.
     await indicator.click()
     await popover.waitFor()
     await popover.getByTestId('running-agents-active').waitFor()
     expect(await popover.getByTestId('running-agent-item').count()).toBe(2)
+    const terminalItem = popover.locator('[data-testid="running-agent-item"][data-kind="agent-terminal"]')
+    const chatItem = popover.locator('[data-testid="running-agent-item"][data-kind="agent-chat"]')
+    const terminalIcon = terminalItem.getByTestId('agent-harness-icon')
+    expect(await terminalIcon.getAttribute('data-agent-id')).toBe('claude')
+    expect(await terminalIcon.getAttribute('aria-label')).toBe('Claude Code')
+    expect(await terminalIcon.getAttribute('data-tip')).toBe('Claude Code')
+    expect(await terminalItem.locator('.og-running-agent__title').innerText()).not.toContain('Claude Code · ')
+    expect(await chatItem.getByTestId('agent-harness-icon').count()).toBe(0)
+    await terminalIcon.hover()
+    await expect.poll(() => page.locator('.og-tooltip').innerText().catch(() => '')).toContain('Claude Code')
+    await page.mouse.move(0, 0)
     const popoverText = await popover.innerText()
     expect(popoverText).toContain(repoAName)
     expect(popoverText).toContain(repoBName)
@@ -141,7 +152,7 @@ describe('global running agents indicator', () => {
     await screenshot('running-agents-popover')
 
     // 6. Click the repo A terminal agent item -> navigates directly to repo A and shows its terminal panel.
-    await popover.locator('[data-testid="running-agent-item"][data-kind="agent-terminal"]').click()
+    await terminalItem.click()
     await popover.waitFor({ state: 'detached' })
     await page.getByTestId('repo-view').waitFor()
     await expect.poll(() => page.getByTestId('toolbar-repository').innerText()).toContain(repoAName)

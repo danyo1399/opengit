@@ -12,6 +12,7 @@ import {
   sortRunningAgents,
   terminalAgentRunningDetail,
   terminalAgentRunningState,
+  terminalAgentRunningTitle,
   type RunningAgentItem,
 } from '@shared/runningAgents'
 import type { RepoInfo, Workspace } from '@shared/types'
@@ -262,8 +263,15 @@ export function useRunningAgents(): RunningAgentItem[] {
       const sessionName = tab.agent.sessionName
       items.push({
         id: `terminal:${tab.id}`,
-        source: { kind: 'agent-terminal', repoPath, terminalId: tab.id, cwd, agentName },
-        title: sessionName ? `${agentName} · ${sessionName}` : agentName,
+        source: {
+          kind: 'agent-terminal',
+          repoPath,
+          terminalId: tab.id,
+          cwd,
+          ...(tab.agent.id ? { agentId: tab.agent.id } : {}),
+          agentName,
+        },
+        title: terminalAgentRunningTitle(agentName, sessionName),
         agentName,
         ...(sessionName ? { sessionName } : {}),
         state: terminalAgentRunningState(tab.agent.status),

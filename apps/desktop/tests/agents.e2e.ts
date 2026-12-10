@@ -111,7 +111,12 @@ describe('agent sessions', () => {
       await card.click()
       await expect.poll(() => page.getByTestId('toolbar-worktree').getAttribute('aria-label')).toBe(`worktree: ${branch}`)
       await expect.poll(() => card.getAttribute('aria-pressed')).toBe('true')
-      await expect.poll(() => page.getByTestId('terminal-tab').first().innerText()).toContain(`fake-agent · ${branch}`)
+      await expect.poll(() => page.getByTestId('terminal-tab').first().innerText()).toContain(branch)
+      expect(await page.getByTestId('terminal-tab').first().innerText()).not.toContain('fake-agent · ')
+      const firstTabIcon = page.getByTestId('terminal-tab').first().getByTestId('agent-harness-icon')
+      expect(await firstTabIcon.getAttribute('data-agent-id')).toBe('custom')
+      expect(await firstTabIcon.getAttribute('aria-label')).toBe('fake-agent')
+      expect(await firstTabIcon.getAttribute('data-tip')).toBe('fake-agent')
 
       // The filters narrow the cards to what is going on.
       const filterTo = async (name: string) => {
@@ -125,9 +130,11 @@ describe('agent sessions', () => {
       expect(await page.getByTestId('agent-card').getAttribute('data-checkout')).toBe(worktree)
       await filterTo('All worktrees')
       await expect.poll(() => page.getByTestId('agent-card').count()).toBe(2)
-      // And the search, by branch or folder.
+      // And the search, by branch, folder, or harness name.
       await page.getByTestId('agents-search').click()
       await page.getByLabel('Worktree name').fill(branch)
+      await expect.poll(() => page.getByTestId('agent-card').count()).toBe(1)
+      await page.getByLabel('Worktree name').fill('fake-agent')
       await expect.poll(() => page.getByTestId('agent-card').count()).toBe(1)
       await page.getByTestId('agents-search').click()
       await expect.poll(() => page.getByTestId('agent-card').count()).toBe(2)
@@ -182,12 +189,31 @@ describe('agent sessions', () => {
       await card.waitFor()
       await expect.poll(() => card.getByTestId('agent-session-name').innerText()).toBe('Fix login redirect bug')
       const namedRow = card.getByTestId('agent-session')
-      const namedAgentBox = await namedRow.locator('.og-wtcard__agent').boundingBox()
+      expect(await namedRow.getAttribute('data-agent-id')).toBe('custom')
+      expect(await namedRow.locator('.og-wtcard__agent').count()).toBe(0)
+      const namedIcon = namedRow.getByTestId('agent-harness-icon')
+      expect(await namedIcon.getAttribute('data-agent-id')).toBe('custom')
+      expect(await namedIcon.getAttribute('aria-label')).toBe('prompt-agent')
+      expect(await namedIcon.getAttribute('data-tip')).toBe('prompt-agent')
+      const namedIconBox = await namedIcon.boundingBox()
+      const namedTitleBox = await namedRow.getByTestId('agent-session-name').boundingBox()
       const namedStateBox = await namedRow.getByTestId('agent-session-state').boundingBox()
-      expect(namedAgentBox).not.toBeNull()
+      expect(namedIconBox).not.toBeNull()
+      expect(namedTitleBox).not.toBeNull()
       expect(namedStateBox).not.toBeNull()
-      expect(namedStateBox!.y).toBeGreaterThanOrEqual(namedAgentBox!.y + namedAgentBox!.height - 1)
-      await expect.poll(() => page.getByTestId('terminal-tab').first().innerText()).toContain('prompt-agent · Fix login redirect bug')
+      expect(Math.abs(namedIconBox!.y - namedTitleBox!.y)).toBeLessThanOrEqual(4)
+      expect(namedTitleBox!.x).toBeGreaterThan(namedIconBox!.x)
+      expect(namedStateBox!.y).toBeGreaterThanOrEqual(namedTitleBox!.y + namedTitleBox!.height - 1)
+
+      const firstTab = page.getByTestId('terminal-tab').first()
+      await expect.poll(() => firstTab.innerText()).toContain('Fix login redirect bug')
+      expect(await firstTab.innerText()).not.toContain('prompt-agent · ')
+      const activeTabIcon = firstTab.getByTestId('agent-harness-icon')
+      expect(await activeTabIcon.getAttribute('data-agent-id')).toBe('custom')
+      expect(await activeTabIcon.getAttribute('data-tip')).toBe('prompt-agent')
+      await activeTabIcon.hover()
+      await expect.poll(() => page.locator('.og-tooltip').innerText().catch(() => '')).toContain('prompt-agent')
+      await page.mouse.move(0, 0)
 
       // Close this terminal tab so the next test sees only its own terminal tab first.
       await page.getByTestId('terminal-tab-close').first().click()
@@ -230,8 +256,12 @@ describe('agent sessions', () => {
       // The agent ran there, after the setup commands, in turn.
       expect(await fs.readFile(path.join(worktree, 'agent-ran.txt'), 'utf8')).toBe(`ran in ${worktree}\n`)
       expect(await fs.readFile(path.join(worktree, 'setup.txt'), 'utf8')).toBe(`set up in ${worktree}\nsecond\n`)
-      // In this tab's terminal panel, named for the agent and its worktree.
-      await expect.poll(() => page.getByTestId('terminal-tab').first().innerText()).toContain(`fake-agent · ${branch}`)
+      // In this tab's terminal panel, showing the harness icon beside the worktree label.
+      const tab = page.getByTestId('terminal-tab').first()
+      await expect.poll(() => tab.innerText()).toContain(branch)
+      expect(await tab.innerText()).not.toContain('fake-agent · ')
+      expect(await tab.getByTestId('agent-harness-icon').getAttribute('data-agent-id')).toBe('custom')
+      expect(await tab.getByTestId('agent-harness-icon').getAttribute('data-tip')).toBe('fake-agent')
 
       // The work at hand is as it was.
       expect(await fixture.read('work.txt')).toBe('half done\n')
@@ -718,14 +748,24 @@ describe('what the Agents view says of a session', () => {
 
     // Each moment as it comes: ready for a task, on the task, at work with a tool, waiting for the user, then done with its turn.
     await expect.poll(activity, { timeout: 20_000 }).toBe('ready')
-    // The row says which agent it is, with what it is doing on its own line below.
-    expect(await row.innerText()).toContain('Claude Code')
+    // The row identifies the harness via its icon (with full name in tooltip) and renders state on a single line.
+    expect(await row.getAttribute('data-agent-id')).toBe('claude')
+    expect(await row.innerText()).not.toContain('Claude Code')
     expect(await says()).toBe('Ready')
-    const agentBox = await row.locator('.og-wtcard__agent').boundingBox()
+    expect(await row.getAttribute('data-tip')).toBe('Claude Code: Waiting for a task')
+    const icon = row.getByTestId('agent-harness-icon')
+    expect(await icon.getAttribute('data-agent-id')).toBe('claude')
+    expect(await icon.getAttribute('aria-label')).toBe('Claude Code')
+    expect(await icon.getAttribute('data-tip')).toBe('Claude Code')
+    const iconBox = await icon.boundingBox()
     const stateBox = await row.getByTestId('agent-session-state').boundingBox()
-    expect(agentBox).not.toBeNull()
+    expect(iconBox).not.toBeNull()
     expect(stateBox).not.toBeNull()
-    expect(stateBox!.y).toBeGreaterThanOrEqual(agentBox!.y + agentBox!.height - 1)
+    expect(Math.abs(iconBox!.y - stateBox!.y)).toBeLessThanOrEqual(4)
+    expect(stateBox!.x).toBeGreaterThan(iconBox!.x)
+    await icon.hover()
+    await expect.poll(() => page.locator('.og-tooltip').innerText().catch(() => '')).toContain('Claude Code')
+    await page.mouse.move(0, 0)
     await expect.poll(says).toBe('On: Add a greeting')
     expect(await activity()).toBe('working')
     await expect.poll(() => row.getByTestId('agent-session-name').innerText()).toBe('Add a greeting')
@@ -1063,7 +1103,11 @@ describe('agent plugins', () => {
     const status = card.getByTestId('agent-session')
     await expect.poll(() => status.innerText().catch(() => ''), { timeout: 20_000 }).toContain('Needs your permission: Bash: Remove the notes')
     expect(await card.getByLabel('Waiting for you').count()).toBe(1)
-    await expect.poll(() => page.getByTestId('terminal-tab').first().innerText()).toContain('Claude Code')
+    expect(await status.getAttribute('data-agent-id')).toBe('claude')
+    expect(await status.getByTestId('agent-harness-icon').getAttribute('data-agent-id')).toBe('claude')
+    const claudeTab = page.getByTestId('terminal-tab').first()
+    await expect.poll(() => claudeTab.getByTestId('agent-harness-icon').getAttribute('data-agent-id').catch(() => null)).toBe('claude')
+    expect(await claudeTab.getByTestId('agent-harness-icon').getAttribute('data-tip')).toBe('Claude Code')
     await fs.writeFile(path.join(fixture.dir, 'go-claude'), '')
     await expect.poll(() => status.innerText()).toContain('Done')
     expect(await status.getAttribute('data-tip')).toContain('Tidied.')
@@ -1097,7 +1141,11 @@ describe('agent plugins', () => {
     const status = page.getByTestId('agent-card').first().getByTestId('agent-session')
     // On its task, at the last tool it used, while it waits to be told to go on.
     await expect.poll(() => status.innerText().catch(() => ''), { timeout: 20_000 }).toContain('Edit README.md')
-    await expect.poll(() => page.getByTestId('terminal-tab').first().innerText()).toContain('Cursor')
+    expect(await status.getAttribute('data-agent-id')).toBe('cursor')
+    expect(await status.getByTestId('agent-harness-icon').getAttribute('data-agent-id')).toBe('cursor')
+    const cursorTab = page.getByTestId('terminal-tab').first()
+    await expect.poll(() => cursorTab.getByTestId('agent-harness-icon').getAttribute('data-agent-id').catch(() => null)).toBe('cursor')
+    expect(await cursorTab.getByTestId('agent-harness-icon').getAttribute('data-tip')).toBe('Cursor')
     await fs.writeFile(path.join(fixture.dir, 'go-cursor'), '')
     await expect.poll(() => status.innerText()).toContain('Done')
   })
@@ -1122,7 +1170,11 @@ describe('agent plugins', () => {
     await page.keyboard.press('Enter')
     const status = page.getByTestId('agent-card').first().getByTestId('agent-session')
     await expect.poll(() => status.innerText().catch(() => ''), { timeout: 20_000 }).toContain('Edit README.md')
-    await expect.poll(() => page.getByTestId('terminal-tab').first().innerText()).toContain('Antigravity CLI')
+    expect(await status.getAttribute('data-agent-id')).toBe('antigravity')
+    expect(await status.getByTestId('agent-harness-icon').getAttribute('data-agent-id')).toBe('antigravity')
+    const agyTab = page.getByTestId('terminal-tab').first()
+    await expect.poll(() => agyTab.getByTestId('agent-harness-icon').getAttribute('data-agent-id').catch(() => null)).toBe('antigravity')
+    expect(await agyTab.getByTestId('agent-harness-icon').getAttribute('data-tip')).toBe('Antigravity CLI')
     await fs.writeFile(path.join(fixture.dir, 'go-agy'), '')
     await expect.poll(() => status.innerText()).toContain('Done')
   })
@@ -1164,7 +1216,9 @@ describe('starting an agent whose plugin is not installed', () => {
     expect(hooks.hooks.stop[0].command).toContain('OPENGIT_AGENT_HOOK')
     const rows = page.getByTestId('agent-card').first().getByTestId('agent-session')
     await expect.poll(() => rows.count()).toBe(1)
-    expect(await rows.first().innerText()).toContain('Cursor')
+    expect(await rows.first().getAttribute('data-agent-id')).toBe('cursor')
+    expect(await rows.first().getByTestId('agent-harness-icon').getAttribute('data-agent-id')).toBe('cursor')
+    expect(await rows.first().getByTestId('agent-harness-icon').getAttribute('aria-label')).toBe('Cursor')
 
     // Popover shows Cursor installed, and settings persisted the handled plugin id.
     await page.getByTestId('agent-plugins').click()
@@ -1293,10 +1347,26 @@ describe('agent session persistence across restarts', () => {
     await restartedCard.waitFor()
     const pausedRow = restartedCard.getByTestId('agent-session-paused')
     await pausedRow.waitFor()
-    expect(await pausedRow.innerText()).toContain('Claude Code')
+    expect(await pausedRow.getAttribute('data-agent-id')).toBe('claude')
+    expect(await pausedRow.innerText()).not.toContain('Claude Code')
     expect(await pausedRow.innerText()).toContain('Paused')
+    const pausedIcon = pausedRow.getByTestId('agent-harness-icon')
+    expect(await pausedIcon.getAttribute('data-agent-id')).toBe('claude')
+    expect(await pausedIcon.getAttribute('aria-label')).toBe('Claude Code')
+    expect(await pausedIcon.getAttribute('data-tip')).toBe('Claude Code')
+    await pausedIcon.hover()
+    await expect.poll(() => app!.page.locator('.og-tooltip').innerText().catch(() => '')).toContain('Claude Code')
+    await app.page.mouse.move(0, 0)
     expect(await app.page.getByTestId('terminal-tab').count()).toBe(0)
     expect(await readInvocations()).toHaveLength(1)
+
+    // Searching by harness name matches worktrees with a paused session of that harness.
+    await app.page.getByTestId('agents-search').click()
+    await app.page.getByLabel('Worktree name').fill('Claude')
+    await expect.poll(() => app!.page.getByTestId('agent-card').count()).toBe(1)
+    expect(await app.page.getByTestId('agent-card').getAttribute('data-checkout')).toBe(worktree)
+    await app.page.getByTestId('agents-search').click()
+    await expect.poll(() => app!.page.getByTestId('agent-card').count()).toBe(2)
 
     // Filtering by "With an agent session" keeps worktrees with paused sessions visible.
     await app.page.getByTestId('agents-filter').click()
@@ -1639,7 +1709,9 @@ describe('agent session persistence across restarts', () => {
     await expect.poll(() => page.getByTestId('toolbar-worktree').getAttribute('aria-label')).toBe('worktree: feat-docker-style-naming')
     await expect.poll(() => page.getByTestId('toolbar-branch').getAttribute('aria-label')).toBe('branch: feat/docker-style-naming')
     await expect.poll(() => page.getByTestId('terminal-panel').isVisible()).toBe(true)
-    await expect.poll(() => page.getByTestId('terminal-tab').innerText()).toContain('Claude Code · feat-docker-style-naming')
+    await expect.poll(() => page.getByTestId('terminal-tab').innerText()).toContain('feat-docker-style-naming')
+    expect(await page.getByTestId('terminal-tab').getByTestId('agent-harness-icon').getAttribute('data-agent-id')).toBe('claude')
+    expect(await page.getByTestId('terminal-tab').getByTestId('agent-harness-icon').getAttribute('data-tip')).toBe('Claude Code')
 
     // Clicking the session under feat/multi-session-support switches to that worktree branch instead of opening main.
     await multiCard.getByTestId('agent-session').click()
@@ -1648,13 +1720,14 @@ describe('agent session persistence across restarts', () => {
     await expect.poll(() => page.getByTestId('toolbar-worktree').getAttribute('aria-label')).toBe('worktree: feat-multi-session-support')
     await expect.poll(() => page.getByTestId('toolbar-branch').getAttribute('aria-label')).toBe('branch: feat/multi-session-support')
     await expect.poll(() => page.getByTestId('terminal-panel').isVisible()).toBe(true)
-    await expect.poll(() => page.getByTestId('terminal-tab').innerText()).toContain('Claude Code · feat-multi-session-support')
+    await expect.poll(() => page.getByTestId('terminal-tab').innerText()).toContain('feat-multi-session-support')
+    expect(await page.getByTestId('terminal-tab').getByTestId('agent-harness-icon').getAttribute('data-agent-id')).toBe('claude')
 
     // Switching back to feat/docker-style-naming preserves its session terminal, and clicking main returns to main.
     await dockerCard.getByTestId('agent-session').click()
     await expect.poll(() => tabOf(page, realDockerWt).getAttribute('aria-selected')).toBe('true')
     await expect.poll(() => page.getByTestId('toolbar-branch').getAttribute('aria-label')).toBe('branch: feat/docker-style-naming')
-    await expect.poll(() => page.getByTestId('terminal-tab').innerText()).toContain('Claude Code · feat-docker-style-naming')
+    await expect.poll(() => page.getByTestId('terminal-tab').innerText()).toContain('feat-docker-style-naming')
 
     await mainCard.click()
     await expect.poll(() => tabOf(page, realMain).getAttribute('aria-selected')).toBe('true')
@@ -1948,7 +2021,10 @@ setInterval(() => {}, 1000)
       // First prompt triggers AI session naming and updates both the card and terminal tab.
       await fs.writeFile(path.join(fixture.dir, 'prompt1'), '')
       await expect.poll(() => row.getByTestId('agent-session-name').innerText(), { timeout: 15_000 }).toBe('Investigate portal timeout')
-      await expect.poll(() => page.getByTestId('terminal-tab').first().innerText()).toContain('Cursor · Investigate portal timeout')
+      await expect.poll(() => page.getByTestId('terminal-tab').first().innerText()).toContain('Investigate portal timeout')
+      expect(await page.getByTestId('terminal-tab').first().innerText()).not.toContain('Cursor · ')
+      expect(await page.getByTestId('terminal-tab').first().getByTestId('agent-harness-icon').getAttribute('data-agent-id')).toBe('cursor')
+      expect(await page.getByTestId('terminal-tab').first().getByTestId('agent-harness-icon').getAttribute('data-tip')).toBe('Cursor')
       expect(endpoint.asked).toHaveLength(1)
 
       // Second prompt updates status/activity but keeps the first prompt's session name.
@@ -2030,7 +2106,9 @@ setInterval(() => {}, 1000)
     await renameDialog.getByRole('button', { name: 'Rename session' }).click()
 
     await expect.poll(() => row.getByTestId('agent-session-name').innerText()).toBe('Custom investigation')
-    await expect.poll(() => app!.page.getByTestId('terminal-tab').first().innerText()).toContain('Claude Code · Custom investigation')
+    await expect.poll(() => app!.page.getByTestId('terminal-tab').first().innerText()).toContain('Custom investigation')
+    expect(await app!.page.getByTestId('terminal-tab').first().innerText()).not.toContain('Claude Code · ')
+    expect(await app!.page.getByTestId('terminal-tab').first().getByTestId('agent-harness-icon').getAttribute('data-agent-id')).toBe('claude')
     await waitFor(readSaved, (list) => list[0]?.sessionName === 'Custom investigation', 'renamed session to persist')
 
     // Clearing the name via context menu removes the display name and prevents subsequent auto-naming.
@@ -2069,7 +2147,9 @@ setInterval(() => {}, 1000)
     await pausedRow.click()
     const resumedRow = app.page.getByTestId('agent-card').first().getByTestId('agent-session')
     await expect.poll(() => resumedRow.getByTestId('agent-session-name').innerText(), { timeout: 20_000 }).toBe('Resumed audit')
-    await expect.poll(() => app!.page.getByTestId('terminal-tab').first().innerText()).toContain('Claude Code · Resumed audit')
+    await expect.poll(() => app!.page.getByTestId('terminal-tab').first().innerText()).toContain('Resumed audit')
+    expect(await app!.page.getByTestId('terminal-tab').first().innerText()).not.toContain('Claude Code · ')
+    expect(await app!.page.getByTestId('terminal-tab').first().getByTestId('agent-harness-icon').getAttribute('data-agent-id')).toBe('claude')
   })
 
   test('preserves another worktree session when removing its host worktree, cancelling removal, or failing removal', async () => {
@@ -2168,7 +2248,9 @@ setInterval(() => {}, 1000)
     // Clicking wt-b's session opens wt-b and adopts its surviving live terminal.
     await cardB.getByTestId('agent-session').click()
     await expect.poll(() => tabOf(page, wtB).getAttribute('aria-selected')).toBe('true')
-    await expect.poll(() => page.getByTestId('terminal-tab').first().innerText()).toContain('Claude Code · wt-b')
+    await expect.poll(() => page.getByTestId('terminal-tab').first().innerText()).toContain('wt-b')
+    expect(await page.getByTestId('terminal-tab').first().innerText()).not.toContain('Claude Code · ')
+    expect(await page.getByTestId('terminal-tab').first().getByTestId('agent-harness-icon').getAttribute('data-agent-id')).toBe('claude')
 
     // Failing to remove wt-b (untracked file without force) must preserve its session as Paused.
     await fs.writeFile(path.join(wtB, 'pending.txt'), 'uncommitted change\n')
