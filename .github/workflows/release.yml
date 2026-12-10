@@ -230,6 +230,10 @@ jobs:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
         run: pnpm run dist --publish never
 
+      - name: Verify release build identity
+        shell: bash
+        run: node scripts/verify-build-identity.mjs apps/desktop/out/main/index.js
+
       - name: Verify Linux packages and native binaries
         if: runner.os == 'Linux'
         shell: bash
