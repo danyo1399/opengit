@@ -4,10 +4,10 @@
  */
 import type { Branch, Remote, Sha, Stash, Tag } from '@opengit/core'
 import type { StoreApi } from 'zustand'
-import { Cherry, GitBranch, GitPullRequest, MessageSquarePlus, Pin, PinOff, RotateCcw, Sparkles, Undo2 } from 'lucide-react'
+import { Cherry, ExternalLink, GitBranch, GitPullRequest, MessageSquarePlus, Pin, PinOff, RotateCcw, Sparkles, Undo2 } from 'lucide-react'
 import type { RepoState } from '@renderer/state/repoStore'
 import { addBranchToChat, addCommitsToChat, addTagToChat, explainBranchChanges, explainTagChanges } from '@renderer/state/actions/chatContext'
-import { addRemote, defaultRemote, editRemote, fetch, pullBranch, pullWorktreeBranch, removeRemote } from '@renderer/state/actions/remote'
+import { addRemote, defaultRemote, editRemote, fetch, openRemoteInBrowser, pullBranch, pullWorktreeBranch, remoteWebUrl, removeRemote } from '@renderer/state/actions/remote'
 import { hideRef, showRef, soloRef, unsoloRef } from '@renderer/state/actions/refVisibility'
 import { pinRef, unpinRef } from '@renderer/state/actions/pinnedRefs'
 import { isPinned } from '@renderer/state/pinnedRefs'
@@ -503,10 +503,17 @@ export function stashMenu(store: StoreApi<RepoState>, stash: Stash): MenuItem[] 
 /** Menu for a remote, e.g. `origin`. */
 export function remoteMenu(store: StoreApi<RepoState>, remote: Remote): MenuItem[] {
   const current = currentBranch(store)
-  return [
+  const webUrl = remoteWebUrl(remote)
+  return tidy([
     { label: `Fetch ${remote.name}`, onSelect: () => void fetch(store, { remote: remote.name }) },
     ...(current ? [{ label: 'Pull', onSelect: () => void pull(store) }] : []),
     ...(current ? [{ label: 'Push', onSelect: () => void push(store) }] : []),
+    ...(webUrl
+      ? [
+          { type: 'separator' as const },
+          { label: 'Open in browser', icon: <ExternalLink />, onSelect: () => void openRemoteInBrowser(remote) },
+        ]
+      : []),
     { type: 'separator' },
     { label: `Edit ${remote.name}…`, onSelect: () => void editRemote(store, remote.name) },
     { label: `Remove ${remote.name}…`, danger: true, onSelect: () => void removeRemote(store, remote.name) },
@@ -515,7 +522,7 @@ export function remoteMenu(store: StoreApi<RepoState>, remote: Remote): MenuItem
     { type: 'separator' },
     { label: 'Add remote…', onSelect: () => void addRemote(store) },
     { label: 'Publish to GitHub…', onSelect: () => void publishToGitHub(store) },
-  ]
+  ])
 }
 
 /** Go to a commit in the graph, and show it in the right panel. */

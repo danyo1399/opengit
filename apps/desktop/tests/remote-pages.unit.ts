@@ -1,7 +1,64 @@
 import { describe, expect, it } from 'vitest'
-import { branchPage, commitPage, tagPage } from '../src/shared/remotePages'
+import { setGitHubHosts } from '../src/shared/github'
+import { branchPage, commitPage, repoPage, tagPage } from '../src/shared/remotePages'
 
 const SHA = 'a'.repeat(40)
+
+describe('repoPage', () => {
+  it('resolves GitHub HTTPS, SSH, git, and Enterprise Server URLs', () => {
+    for (const url of [
+      'https://github.com/octocat/demo',
+      'https://github.com/octocat/demo.git',
+      'https://github.com/octocat/demo/',
+      'git@github.com:octocat/demo.git',
+      'ssh://git@github.com/octocat/demo.git',
+      'git://github.com/octocat/demo.git',
+    ]) {
+      expect(repoPage(url), url).toBe('https://github.com/octocat/demo')
+    }
+
+    setGitHubHosts(['ghe.example.com'])
+    try {
+      expect(repoPage('git@ghe.example.com:octocat/demo.git')).toBe('https://ghe.example.com/octocat/demo')
+      expect(repoPage('https://ghe.example.com/octocat/demo.git')).toBe('https://ghe.example.com/octocat/demo')
+    } finally {
+      setGitHubHosts([])
+    }
+  })
+
+  it('resolves GitLab, Bitbucket, and Azure DevOps URLs', () => {
+    expect(repoPage('https://gitlab.com/group/sub/repo.git')).toBe('https://gitlab.com/group/sub/repo')
+    expect(repoPage('git@gitlab.com:group/sub/repo.git')).toBe('https://gitlab.com/group/sub/repo')
+    expect(repoPage('ssh://git@gitlab.example.com:2222/acme/widget.git')).toBe('https://gitlab.example.com/acme/widget')
+
+    expect(repoPage('https://user@bitbucket.org/team/repo.git')).toBe('https://bitbucket.org/team/repo')
+    expect(repoPage('https://ada@example.com@bitbucket.org/team/repo.git')).toBe('https://bitbucket.org/team/repo')
+    expect(repoPage('git@bitbucket.org:team/repo.git')).toBe('https://bitbucket.org/team/repo')
+
+    expect(repoPage('https://dev.azure.com/org/My%20Project/_git/repo')).toBe('https://dev.azure.com/org/My%20Project/_git/repo')
+    expect(repoPage('git@ssh.dev.azure.com:v3/org/My%20Project/repo')).toBe('https://dev.azure.com/org/My%20Project/_git/repo')
+    expect(repoPage('https://org.visualstudio.com/My%20Project/_git/repo')).toBe('https://org.visualstudio.com/My%20Project/_git/repo')
+  })
+
+  it('preserves custom HTTP/HTTPS hosts and ports while stripping embedded credentials', () => {
+    expect(repoPage('http://git.local:3000/org/repo.git')).toBe('http://git.local:3000/org/repo')
+    expect(repoPage('https://token@git.example.com/org/repo.git')).toBe('https://git.example.com/org/repo')
+  })
+
+  it('returns null for local, non-web, or incomplete addresses', () => {
+    for (const url of [
+      '',
+      '/repos/demo.git',
+      '../origin.git',
+      'file:///repos/demo.git',
+      'C:/repos/demo.git',
+      'C:\\repos\\demo.git',
+      'https://github.com/octocat',
+    ]) {
+      expect(repoPage(url), url).toBeNull()
+    }
+  })
+})
 
 describe('commitPage', () => {
   it('links a commit on GitHub, from any form of the address', () => {
@@ -18,6 +75,7 @@ describe('commitPage', () => {
 
   it('has no page for a repository on this computer', () => {
     expect(commitPage('/repos/demo.git', SHA)).toBeNull()
+    expect(commitPage('file:///repos/demo.git', SHA)).toBeNull()
   })
 })
 
@@ -39,6 +97,7 @@ describe('branchPage', () => {
 
   it('has no page for a repository on this computer', () => {
     expect(branchPage('/repos/demo.git', 'main')).toBeNull()
+    expect(branchPage('file:///repos/demo.git', 'main')).toBeNull()
   })
 })
 
@@ -60,5 +119,6 @@ describe('tagPage', () => {
 
   it('has no page for a repository on this computer', () => {
     expect(tagPage('/repos/demo.git', 'v1.0.0')).toBeNull()
+    expect(tagPage('file:///repos/demo.git', 'v1.0.0')).toBeNull()
   })
 })

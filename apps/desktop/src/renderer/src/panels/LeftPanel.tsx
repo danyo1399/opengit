@@ -18,6 +18,7 @@ import {
   Cloud,
   CloudDownload,
   Crosshair,
+  ExternalLink,
   EyeOff,
   Folder,
   FolderOpen,
@@ -37,7 +38,7 @@ import {
 import { gitflowKindOf, type Branch, type GitflowKind, type Remote, type Stash } from '@opengit/core'
 import { useBranchColors } from '@renderer/state/branchColors'
 import { checkout, createBranch, push, startGitflow, stashApply, stashDrop, stashSave, viewStash } from '@renderer/state/actions'
-import { addRemote, fetch, pull } from '@renderer/state/actions/remote'
+import { addRemote, fetch, openRemoteInBrowser, pull, remoteWebUrl } from '@renderer/state/actions/remote'
 import { openCreateIssueView, openProposal, publishToGitHub } from '@renderer/state/actions/github'
 import { addWorktree } from '@renderer/state/actions/worktrees'
 import { unpinRef } from '@renderer/state/actions/pinnedRefs'
@@ -546,6 +547,7 @@ function RemoteGroup({
   const tree = useMemo(() => buildBranchTree(rows, { pathOf: (branch) => branch.shortName }), [rows])
   const folderPaths = useMemo(() => allFolderPaths(tree), [tree])
   const isExpanded = expanded || (filtering && rows.length > 0)
+  const webUrl = remoteWebUrl(remote)
 
   return (
     <div className="og-remote">
@@ -580,6 +582,18 @@ function RemoteGroup({
         </span>
         {rows.length > 0 && <span className="og-side__count">{rows.length}</span>}
         <VisibilityMark name={`refs/remotes/${remote.name}`} />
+        {webUrl && (
+          <IconButton
+            icon={ExternalLink}
+            label={`Open ${remote.name} in browser`}
+            size="sm"
+            className="og-row-action"
+            onClick={(event) => {
+              event.stopPropagation()
+              void openRemoteInBrowser(remote)
+            }}
+          />
+        )}
         <IconButton
           icon={CloudDownload}
           label={`Fetch ${remote.name}`}

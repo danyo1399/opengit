@@ -12,11 +12,15 @@ import { githubSlug } from './github'
  * from the HTTPS, SSH or git form of it. Null where it names no host and path.
  */
 export function gitlabRepo(url: string): string | null {
-  const match = /^(?:https?:\/\/|ssh:\/\/)?(?:[\w.-]+@)?([\w.-]+)(?::\d+)?[:/]([\w./-]+?)(?:\.git)?\/?$/i.exec(url.trim())
+  const address = url.trim()
+  if (!address || /^[a-z]:[\\/]/i.test(address) || /^(?:\.\.?[\\/]|[\\/])/.test(address)) return null
+  const scheme = /^([a-z][a-z0-9+.-]*):\/\//i.exec(address)?.[1].toLowerCase()
+  if (scheme && !['http', 'https', 'ssh', 'git'].includes(scheme)) return null
+  const match = /^(?:https?:\/\/|ssh:\/\/|git:\/\/)?(?:[\w.-]+@)?([\w.-]+)(?::\d+)?[:/]([\w./-]+?)(?:\.git)?\/?$/i.exec(address)
   if (!match) return null
   const [, host, repo] = match
   // A group and a repository at the least; and GitHub is not GitLab, whatever server it is on.
-  if (!repo.includes('/') || githubSlug(url.trim()) !== null || /^(?:www\.)?github\.com$/.test(host.toLowerCase())) return null
+  if (repo.startsWith('/') || !repo.includes('/') || githubSlug(address) !== null || /^(?:www\.)?github\.com$/.test(host.toLowerCase())) return null
   return `https://${host.toLowerCase()}/${repo}`
 }
 

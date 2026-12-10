@@ -59,7 +59,7 @@ import {
 import { cloneRepository, initRepository } from '@renderer/state/actions/repository'
 import { liveServerForRepo, openWithLiveServer, startLiveServer, stopLiveServer } from '@renderer/state/actions/liveServer'
 import { createWorkspaceDialog } from '@renderer/state/actions/workspaces'
-import { fetch } from '@renderer/state/actions/remote'
+import { fetch, openRemoteInBrowser, remoteWebUrl } from '@renderer/state/actions/remote'
 import { undoLast, redoLast } from '@renderer/state/actions/history'
 import { triggerUpdateAction } from '@renderer/state/actions/updater'
 import { requestGraphSearch } from '@renderer/state/uiStore'
@@ -195,6 +195,25 @@ function commands(
   const activeRepoLiveServer = store ? liveServerForRepo(liveServers, store.getState().path) : undefined
   const activeView = store?.getState().view
   const activeHtmlFile = activeView?.kind === 'file' && !activeView.rev && isHtmlPath(activeView.path) ? activeView.path : undefined
+  const remoteBrowserCommands: Candidate[] = store
+    ? store
+        .getState()
+        .remotes.flatMap((remote) => {
+          const webUrl = remoteWebUrl(remote)
+          if (!webUrl) return []
+          return [
+            {
+              key: `open-remote:${remote.name}`,
+              group: 'Commands',
+              label: `Open ${remote.name} in browser`,
+              keywords: `remote repository web github gitlab bitbucket azure ${webUrl}`,
+              hint: webUrl.replace(/^https?:\/\//i, ''),
+              icon: ExternalLink,
+              run: () => void openRemoteInBrowser(remote),
+            },
+          ]
+        })
+    : []
   const repoCommands: Candidate[] = store
     ? [
         { key: 'fetch', group: 'Commands', label: 'Fetch', icon: CloudDownload, run: () => void fetch(store) },
@@ -242,6 +261,7 @@ function commands(
         ...editorCommands,
         { key: 'external-terminal', group: 'Commands', label: 'Open in an external terminal', icon: ExternalLink, run: () => openInTerminal(store.getState().path) },
         ...terminalCommands,
+        ...remoteBrowserCommands,
         ...(diffToolRequest(store.getState().view, store.getState().status, '')
           ? [{ key: 'external-diff', group: 'Commands', label: 'Open file in external diff / merge tool', icon: ExternalLink, run: () => void openInDiffTool(store) }]
           : []),

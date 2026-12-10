@@ -38,7 +38,7 @@ export function githubSlug(url: string): string | null {
   const address = url.trim()
   const known = ['github.com', ...enterpriseHosts].map(escaped).join('|')
   // The host is anchored after the scheme and the user, where it ends at a colon, a port or a slash: no other host may end with its name.
-  const match = new RegExp(`^(?:https?:\\/\\/|ssh:\\/\\/)?(?:[\\w.-]+@)?(${known})(?::\\d+)?[:/]`, 'i').exec(address)
+  const match = new RegExp(`^(?:https?:\\/\\/|ssh:\\/\\/|git:\\/\\/)?(?:[\\w.-]+@)?(${known})(?::\\d+)?[:/]`, 'i').exec(address)
   if (!match) return null
   const host = match[1].toLowerCase()
   const slug = address

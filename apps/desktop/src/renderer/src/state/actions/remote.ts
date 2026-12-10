@@ -1,11 +1,12 @@
 /** Fetching, pulling, pushing, and managing remotes. */
-import type { Worktree } from '@opengit/core'
+import type { Remote, Worktree } from '@opengit/core'
 import type { GitApi } from '@shared/api'
 import { createElement } from 'react'
 import type { StoreApi } from 'zustand'
 import { githubSlug } from '@shared/github'
+import { repoPage } from '@shared/remotePages'
 import { RepositoryPicker } from '@renderer/components/github/RepositoryPicker'
-import { ApiError, api } from '@renderer/api/client'
+import { ApiError, api, errorMessage } from '@renderer/api/client'
 import { useApp } from '@renderer/state/appStore'
 import { proposalsChanged } from '@renderer/state/graphGitHub'
 import { recordRepoFetched } from '@renderer/state/repoLifecycle'
@@ -25,6 +26,27 @@ import { openWorktree } from './worktrees'
 export function defaultRemote(store: StoreApi<RepoState>): string | undefined {
   const remotes = store.getState().remotes
   return remotes.find((remote) => remote.isDefault)?.name ?? remotes[0]?.name
+}
+
+/** The repository web page URL for a remote, or null when the remote has none. */
+export function remoteWebUrl(remote: Pick<Remote, 'fetchUrl' | 'pushUrl'>): string | null {
+  return repoPage(remote.fetchUrl ?? '') ?? repoPage(remote.pushUrl ?? '')
+}
+
+/** Open a remote's repository page in the default web browser. */
+export async function openRemoteInBrowser(remote: Pick<Remote, 'name' | 'fetchUrl' | 'pushUrl'>): Promise<boolean> {
+  const url = remoteWebUrl(remote)
+  if (!url) {
+    toast('info', 'Cannot open in browser', `Remote "${remote.name}" has no web address.`)
+    return false
+  }
+  try {
+    await api.app.openExternal(url)
+    return true
+  } catch (error) {
+    toast('error', 'Could not open in browser', errorMessage(error))
+    return false
+  }
 }
 
 type PushRequest = NonNullable<Parameters<GitApi['push']>[1]>
