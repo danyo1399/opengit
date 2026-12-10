@@ -343,4 +343,105 @@ describe('commit details file views', () => {
     const restoredStagedOneWidth = await textWidth(stagedOne)
     expect(Math.abs(restoredStagedOneWidth - baseStagedOneWidth)).toBeLessThan(1)
   })
+
+  test('shows modified, added, and deleted change counts on collapsed folders only', async () => {
+    const shas: Record<string, string> = {}
+    const fixture = await createFixture(async (f) => {
+      await f.write('docs/guide.md', 'Guide\n')
+      await f.write('src/app.ts', 'export const v = 1\n')
+      await f.write('src/utils/keep.ts', 'export const keep = true\n')
+      await f.write('src/utils/old.ts', 'export const old = true\n')
+      await f.write('src/legacy/drop.ts', 'export const drop = true\n')
+      shas.base = f.commit('Base', '2026-11-01T10:00:00Z')
+
+      // Commit with modified, added, and deleted files under src/ (leaving docs/ unchanged).
+      await f.write('src/app.ts', 'export const v = 2\n')
+      await f.write('src/utils/added.ts', 'export const added = true\n')
+      await f.remove('src/legacy/drop.ts')
+      shas.update = f.commit('Update src', '2026-11-02T10:00:00Z')
+
+      // Staged changes under src/: 1 modified, 2 added (one also modified in worktree), 1 deleted.
+      await f.write('src/app.ts', 'export const v = 3\n')
+      await f.write('src/utils/staged-new.ts', 'export const s = 1\n')
+      await f.write('src/utils/both.ts', 'export const both = 1\n')
+      f.git(['rm', 'src/utils/old.ts'])
+      f.git(['add', 'src/app.ts', 'src/utils/staged-new.ts', 'src/utils/both.ts'])
+
+      // Unstaged changes under src/: 1 modified (both.ts), 1 untracked (added).
+      await f.write('src/utils/both.ts', 'export const both = 2\n')
+      await f.write('src/utils/untracked.ts', 'export const u = 1\n')
+    })
+
+    const { page } = await open(fixture)
+    const folderCountsOf = async (folder: ReturnType<typeof page.locator>) => {
+      const container = folder.getByTestId('folder-change-counts')
+      if ((await container.count()) === 0) return null
+      return container.locator('[data-change-kind]').evaluateAll((els) =>
+        els.map((el) => [el.getAttribute('data-change-kind'), Number(el.textContent?.trim() ?? '0')]),
+      )
+    }
+
+    // 1. Working tree changes (RightPanel)
+    await openChanges(page)
+    const commitPanel = page.getByTestId('commit-panel')
+    const unstaged = commitPanel.getByTestId('unstaged-files')
+    const staged = commitPanel.getByTestId('staged-files')
+    await commitPanel.getByRole('radio', { name: 'Tree' }).click()
+
+    await unstaged.locator('[data-folder="src"]').waitFor()
+    await staged.locator('[data-folder="src"]').waitFor()
+
+    // Expanded folders omit counts.
+    expect(await unstaged.getByTestId('folder-change-counts').count()).toBe(0)
+    expect(await staged.getByTestId('folder-change-counts').count()).toBe(0)
+
+    // Collapse nested & root folders in Unstaged: both.ts is modified (M) in worktree, untracked.ts is added (?).
+    await unstaged.locator('[data-folder="src/utils"]').click()
+    await expect.poll(() => folderCountsOf(unstaged.locator('[data-folder="src/utils"]'))).toEqual([
+      ['modified', 1],
+      ['added', 1],
+    ])
+    await unstaged.locator('[data-folder="src"]').click()
+    await expect.poll(() => folderCountsOf(unstaged.locator('[data-folder="src"]'))).toEqual([
+      ['modified', 1],
+      ['added', 1],
+    ])
+
+    // Collapse root folder in Staged: app.ts (M), staged-new.ts (A), both.ts (A in index), old.ts (D).
+    await staged.locator('[data-folder="src"]').click()
+    await expect.poll(() => folderCountsOf(staged.locator('[data-folder="src"]'))).toEqual([
+      ['modified', 1],
+      ['added', 2],
+      ['deleted', 1],
+    ])
+
+    // Expanding the folder again removes its counts.
+    await staged.locator('[data-folder="src"]').click()
+    await expect.poll(() => folderCountsOf(staged.locator('[data-folder="src"]'))).toBeNull()
+
+    // 2. Commit details (DiffFileList)
+    await graphRow(page, shas.update).click()
+    const list = page.getByTestId('diff-file-list')
+    await list.locator('[data-folder="src"]').waitFor()
+    expect(await list.getByTestId('folder-change-counts').count()).toBe(0)
+
+    // Collapse src/ -> 1 modified (app.ts), 1 added (utils/added.ts), 1 deleted (legacy/drop.ts).
+    await list.locator('[data-folder="src"]').click()
+    await expect.poll(() => folderCountsOf(list.locator('[data-folder="src"]'))).toEqual([
+      ['modified', 1],
+      ['added', 1],
+      ['deleted', 1],
+    ])
+
+    // View all files: unchanged folder docs/ has no counts when collapsed, and src/ still counts only changed files.
+    await list.getByTestId('view-all-files').check()
+    await list.locator('[data-folder="docs"]').waitFor()
+    await list.locator('[data-folder="docs"]').click()
+    await expect.poll(() => folderCountsOf(list.locator('[data-folder="docs"]'))).toBeNull()
+    await expect.poll(() => folderCountsOf(list.locator('[data-folder="src"]'))).toEqual([
+      ['modified', 1],
+      ['added', 1],
+      ['deleted', 1],
+    ])
+  })
 })

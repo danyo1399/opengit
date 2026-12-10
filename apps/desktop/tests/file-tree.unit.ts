@@ -1,5 +1,17 @@
 import { describe, expect, it } from 'vitest'
-import { buildFileTree, comparePaths, filePathTip, itemsUnder, joinCommitMessage, mergeDiffFiles, splitCommitMessage, type FileTreeNode } from '@renderer/util/fileTree'
+import {
+  buildFileTree,
+  comparePaths,
+  countChanges,
+  diffStatusBucket,
+  filePathTip,
+  itemsUnder,
+  joinCommitMessage,
+  mergeDiffFiles,
+  splitCommitMessage,
+  statusCodeBucket,
+  type FileTreeNode,
+} from '@renderer/util/fileTree'
 
 /** The tree as indented lines: folders end in a slash. */
 function outline(nodes: FileTreeNode<string>[], depth = 0): string[] {
@@ -98,5 +110,62 @@ describe('commit summary and description', () => {
     ]) {
       expect(splitCommitMessage(joinCommitMessage(summary, description))).toEqual({ summary, description })
     }
+  })
+})
+
+describe('statusCodeBucket', () => {
+  it('maps working tree and index status codes to count buckets', () => {
+    expect(statusCodeBucket('A')).toBe('added')
+    expect(statusCodeBucket('?')).toBe('added')
+    expect(statusCodeBucket('C')).toBe('added')
+    expect(statusCodeBucket('D')).toBe('deleted')
+    expect(statusCodeBucket('M')).toBe('modified')
+    expect(statusCodeBucket('T')).toBe('modified')
+    expect(statusCodeBucket('R')).toBe('modified')
+    expect(statusCodeBucket('U')).toBe('conflicted')
+    expect(statusCodeBucket(' ')).toBeNull()
+    expect(statusCodeBucket('')).toBeNull()
+  })
+})
+
+describe('diffStatusBucket', () => {
+  it('maps FileDiffStatus values to count buckets', () => {
+    expect(diffStatusBucket('added')).toBe('added')
+    expect(diffStatusBucket('copied')).toBe('added')
+    expect(diffStatusBucket('deleted')).toBe('deleted')
+    expect(diffStatusBucket('modified')).toBe('modified')
+    expect(diffStatusBucket('renamed')).toBe('modified')
+    expect(diffStatusBucket('typechange')).toBe('modified')
+    expect(diffStatusBucket('unmerged')).toBe('conflicted')
+  })
+})
+
+describe('countChanges', () => {
+  it('aggregates counts across nested tree folders and ignores null buckets', () => {
+    const entries = mergeDiffFiles(
+      [
+        { path: 'src/a.ts', status: 'modified' as const },
+        { path: 'src/nested/b.ts', status: 'added' as const },
+        { path: 'src/nested/c.ts', status: 'deleted' as const },
+        { path: 'src/nested/deep/d.ts', status: 'renamed' as const },
+      ],
+      ['src/a.ts', 'src/unchanged.ts', 'src/nested/b.ts', 'docs/readme.md'],
+    )
+    const tree = buildFileTree(entries, (entry) => entry.path)
+    const src = tree.find((node) => node.name === 'src')!
+    const docs = tree.find((node) => node.name === 'docs')!
+
+    expect(countChanges(itemsUnder(src), (entry) => (entry.diff ? diffStatusBucket(entry.diff.status) : null))).toEqual({
+      modified: 2,
+      added: 1,
+      deleted: 1,
+      conflicted: 0,
+    })
+    expect(countChanges(itemsUnder(docs), (entry) => (entry.diff ? diffStatusBucket(entry.diff.status) : null))).toEqual({
+      modified: 0,
+      added: 0,
+      deleted: 0,
+      conflicted: 0,
+    })
   })
 })

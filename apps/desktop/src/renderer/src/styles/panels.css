@@ -1065,9 +1065,53 @@ body.og-dragging-section * {
   color: var(--text);
 }
 
+.og-file--folder .og-file__text {
+  align-items: center;
+  gap: 8px;
+}
+
 .og-file--folder .og-file__name {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
   font-weight: 400;
   color: var(--text-muted);
+}
+
+.og-folder-counts {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--font-size-sm);
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+
+.og-folder-counts__item {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  color: var(--text);
+}
+
+.og-folder-counts__icon {
+  width: 12px;
+  height: 12px;
+  flex: none;
+}
+
+.og-folder-counts__item--modified .og-folder-counts__icon {
+  color: var(--warning);
+}
+
+.og-folder-counts__item--added .og-folder-counts__icon {
+  color: var(--success);
+}
+
+.og-folder-counts__item--deleted .og-folder-counts__icon,
+.og-folder-counts__item--conflicted .og-folder-counts__icon {
+  color: var(--danger);
 }
 
 .og-file__caret {

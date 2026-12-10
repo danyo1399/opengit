@@ -34,10 +34,11 @@ import { openMenuAt, toast } from '@renderer/state/uiStore'
 import { Button, IconButton } from '@renderer/ui/Button'
 import { Checkbox } from '@renderer/ui/Field'
 import { EmptyState, SegmentedControl } from '@renderer/ui/Misc'
+import { FolderChangeCounts } from '@renderer/ui/FolderChangeCounts'
 import { aheadBehind, countLabel } from '@renderer/util/format'
 import { cx } from '@renderer/util/cx'
 import { compileFilterExpression } from '@renderer/util/fileFilter'
-import { buildFileTree, comparePaths, itemsUnder, joinCommitMessage, splitCommitMessage, type FileTreeNode } from '@renderer/util/fileTree'
+import { buildFileTree, comparePaths, countChanges, itemsUnder, joinCommitMessage, splitCommitMessage, statusCodeBucket, type FileTreeNode } from '@renderer/util/fileTree'
 import { FileChangeRow, type ChangeSide } from './FileChangeRow'
 import '../styles/panels.css'
 
@@ -107,11 +108,14 @@ function FileList({ files, side, tree, descending, selected, unsaved, menu, fold
   const nodes = useMemo(() => (tree ? buildFileTree(files, (file) => file.path, descending) : []), [files, tree, descending])
   const sorted = useMemo(() => (tree ? [] : [...files].sort((a, b) => comparePaths(a.path, b.path, descending))), [files, tree, descending])
 
+  const statusOf = (file: FileChange) => (side === 'staged' ? file.indexStatus : side === 'unstaged' ? file.worktreeStatus : 'U')
+
   const renderNode = (node: FileTreeNode<FileChange>, depth: number): ReactNode => {
     if (node.kind === 'file') return row(node.item, depth)
     const open = !closed.has(node.path)
     const Icon = open ? FolderOpen : Folder
     const under = itemsUnder(node)
+    const counts = open ? null : countChanges(under, (file) => statusCodeBucket(statusOf(file)))
     return (
       <div key={`${side}:${node.path}/`} role="group" aria-label={node.path}>
         <div
@@ -131,6 +135,7 @@ function FileList({ files, side, tree, descending, selected, unsaved, menu, fold
           <Icon className="og-status-icon" aria-hidden />
           <span className="og-file__text">
             <span className="og-file__name">{node.name}</span>
+            {counts && <FolderChangeCounts counts={counts} />}
           </span>
           {renderFolderActions && <span className="og-row-actions og-row-action">{renderFolderActions(node.path, under)}</span>}
         </div>

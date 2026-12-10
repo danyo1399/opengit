@@ -21,10 +21,11 @@ import {
 import type { FileDiff as FileDiffType } from '@opengit/core'
 import { useApp } from '@renderer/state/appStore'
 import { IconButton } from '@renderer/ui/Button'
+import { FolderChangeCounts } from '@renderer/ui/FolderChangeCounts'
 import { EmptyState, SegmentedControl } from '@renderer/ui/Misc'
 import { baseName, dirName } from '@renderer/util/format'
 import { cx } from '@renderer/util/cx'
-import { buildFileTree, comparePaths, filePathTip, itemsUnder, mergeDiffFiles, type DiffListEntry, type FileTreeNode } from '@renderer/util/fileTree'
+import { buildFileTree, comparePaths, countChanges, diffStatusBucket, filePathTip, itemsUnder, mergeDiffFiles, type DiffListEntry, type FileTreeNode } from '@renderer/util/fileTree'
 
 const SPECS: Record<FileDiffType['status'], { icon: LucideIcon; tone: string; label: string }> = {
   added: { icon: FilePlus, tone: 'added', label: 'Added' },
@@ -136,6 +137,7 @@ export function DiffFileList({
     const open = !closed.has(node.path)
     const Icon = open ? FolderOpen : Folder
     const under = itemsUnder(node)
+    const counts = open ? null : countChanges(under, (entry) => (entry.diff ? diffStatusBucket(entry.diff.status) : null))
     return (
       <div key={`folder:${node.path}/`} role="group" aria-label={node.path}>
         <button
@@ -151,6 +153,7 @@ export function DiffFileList({
           <Icon className="og-status-icon" aria-hidden />
           <span className="og-file__text">
             <span className="og-file__name">{node.name}</span>
+            {counts && <FolderChangeCounts counts={counts} />}
           </span>
         </button>
         {open && node.children.map((child) => renderNode(child, depth + 1))}

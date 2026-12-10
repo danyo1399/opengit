@@ -1,4 +1,5 @@
 /** Changed files grouped under their folders, for the commit panel's tree view. */
+import type { FileDiffStatus } from '@opengit/core'
 
 export interface FileTreeFolder<T> {
   kind: 'folder'
@@ -57,6 +58,62 @@ export function buildFileTree<T>(items: readonly T[], pathOf: (item: T) => strin
 /** Every item under a node, in tree order. */
 export function itemsUnder<T>(node: FileTreeNode<T>): T[] {
   return node.kind === 'file' ? [node.item] : node.children.flatMap(itemsUnder)
+}
+
+export type ChangeBucket = 'modified' | 'added' | 'deleted' | 'conflicted'
+
+export interface ChangeCounts {
+  modified: number
+  added: number
+  deleted: number
+  conflicted: number
+}
+
+/** Map a single-letter git status code (as shown on a FileChangeRow) to its summary count bucket. */
+export function statusCodeBucket(code: string): ChangeBucket | null {
+  switch (code) {
+    case 'A':
+    case '?':
+    case 'C':
+      return 'added'
+    case 'D':
+      return 'deleted'
+    case 'M':
+    case 'T':
+    case 'R':
+      return 'modified'
+    case 'U':
+      return 'conflicted'
+    default:
+      return null
+  }
+}
+
+/** Map a diff file status (as shown in DiffFileList) to its summary count bucket. */
+export function diffStatusBucket(status: FileDiffStatus): ChangeBucket {
+  switch (status) {
+    case 'added':
+    case 'copied':
+      return 'added'
+    case 'deleted':
+      return 'deleted'
+    case 'unmerged':
+      return 'conflicted'
+    case 'modified':
+    case 'renamed':
+    case 'typechange':
+      return 'modified'
+  }
+}
+
+/** Count changed items by kind across a list (e.g. every item under a collapsed tree folder). */
+export function countChanges<T>(items: readonly T[], bucketOf: (item: T) => ChangeBucket | null): ChangeCounts {
+  const counts: ChangeCounts = { modified: 0, added: 0, deleted: 0, conflicted: 0 }
+  for (const item of items) {
+    const bucket = bucketOf(item)
+    if (bucket) counts[bucket]++
+  }
+  return counts
 }
 
 export interface DiffListEntry<T extends { path: string }> {
