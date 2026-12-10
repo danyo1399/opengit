@@ -227,6 +227,7 @@ describe('pending changes context menus', () => {
     // Create a patch from all changes in the folder (both modified and untracked).
     await unstagedFolder(page, 'docs').click({ button: 'right' })
     await page.getByRole('menuitem', { name: 'Create patch from folder changes…' }).click()
+    await page.getByRole('menuitem', { name: 'Save to file…' }).click()
     await page.getByText('Patch saved').waitFor()
     const patchText = await fs.readFile(folderPatch, 'utf8')
     expect(patchText).toContain('diff --git a/docs/a.md b/docs/a.md')
@@ -297,12 +298,14 @@ describe('pending changes context menus', () => {
     await unstaged(page, 'fresh.txt').click({ button: 'right' })
     expect(await page.getByRole('menuitem', { name: 'Open in external diff tool' }).getAttribute('aria-disabled')).toBe('true')
     await page.getByRole('menuitem', { name: 'Create patch from file changes…' }).click()
+    await page.getByRole('menuitem', { name: 'Save to file…' }).click()
     await waitFor(() => fs.readFile(newPatch, 'utf8').catch(() => ''), (text) => text.includes('+brand new'), 'fresh.patch to be saved')
 
     // Modified file enables external diff tool, creates a patch, and stashes only itself.
     await unstaged(page, 'notes.txt').click({ button: 'right' })
     expect(await page.getByRole('menuitem', { name: 'Open in external diff tool' }).getAttribute('aria-disabled')).not.toBe('true')
     await page.getByRole('menuitem', { name: 'Create patch from file changes…' }).click()
+    await page.getByRole('menuitem', { name: 'Save to file…' }).click()
     await waitFor(() => fs.readFile(modPatch, 'utf8').catch(() => ''), (text) => text.includes('+edited'), 'notes.patch to be saved')
 
     await unstaged(page, 'notes.txt').click({ button: 'right' })

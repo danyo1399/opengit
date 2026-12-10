@@ -27,10 +27,10 @@ import { useBranchColors } from '@renderer/state/branchColors'
 import { commitStaged, discardAll, discardPaths, runOperation, stageAll, stagePaths, unstageAll, unstagePaths } from '@renderer/state/actions'
 import { explainPendingChanges } from '@renderer/state/actions/chatContext'
 import { stashChanges } from '@renderer/state/actions/stash'
-import { fileMenu, folderMenu } from '@renderer/state/actions/fileMenus'
+import { changeGroupMenu, fileMenu, folderMenu } from '@renderer/state/actions/fileMenus'
 import { push } from '@renderer/state/actions/remote'
 import { rebasingBranch, useRepo, useRepoStore } from '@renderer/state/repoStore'
-import { openMenuAt, toast } from '@renderer/state/uiStore'
+import { openMenuAt, toast, useUi } from '@renderer/state/uiStore'
 import { Button, IconButton } from '@renderer/ui/Button'
 import { Checkbox } from '@renderer/ui/Field'
 import { EmptyState, SegmentedControl } from '@renderer/ui/Misc'
@@ -38,6 +38,16 @@ import { FolderChangeCounts } from '@renderer/ui/FolderChangeCounts'
 import { aheadBehind, countLabel } from '@renderer/util/format'
 import { cx } from '@renderer/util/cx'
 import { compileFilterExpression } from '@renderer/util/fileFilter'
+import {
+  contextMenuSelection,
+  EMPTY_FILE_SELECTION,
+  pruneFileSelection,
+  selectFileRow,
+  selectedFilesInOrder,
+  visibleTreeFilePaths,
+  type FileSelectionState,
+  type SelectableChangeSide,
+} from '@renderer/util/fileSelection'
 import { buildFileTree, comparePaths, countChanges, itemsUnder, joinCommitMessage, splitCommitMessage, statusCodeBucket, type FileTreeNode } from '@renderer/util/fileTree'
 import { FileChangeRow, type ChangeSide } from './FileChangeRow'
 import '../styles/panels.css'
@@ -71,17 +81,39 @@ interface FileListProps {
   descending: boolean
   /** The path of the file whose diff is open from this list. */
   selected: string | null
+  /** Multi-selected file paths in this list. */
+  selectedPaths?: ReadonlySet<string>
+  /** Whether to highlight the multi-selection visually on rows. */
+  showSelectionRing?: boolean
   unsaved: (file: FileChange) => boolean
   menu?: (file: FileChange) => (event: ReactMouseEvent) => void
+  onRowClick?: (file: FileChange, event: ReactMouseEvent, orderedPaths: readonly string[]) => void
+  onRowContextMenu?: (file: FileChange, event: ReactMouseEvent, orderedPaths: readonly string[]) => void
   folderMenu?: (folderPath: string, files: FileChange[]) => (event: ReactMouseEvent) => void
-  renderActions: (file: FileChange) => ReactNode
+  renderActions: (file: FileChange, orderedPaths: readonly string[]) => ReactNode
   /** The actions on a folder of the tree, for the files under it. */
   renderFolderActions?: (folderPath: string, files: FileChange[]) => ReactNode
   onOpen: (file: FileChange) => void
 }
 
 /** The files of one group, by path or as a tree of folders. */
-function FileList({ files, side, tree, descending, selected, unsaved, menu, folderMenu, renderActions, renderFolderActions, onOpen }: FileListProps) {
+function FileList({
+  files,
+  side,
+  tree,
+  descending,
+  selected,
+  selectedPaths,
+  showSelectionRing,
+  unsaved,
+  menu,
+  onRowClick,
+  onRowContextMenu,
+  folderMenu,
+  renderActions,
+  renderFolderActions,
+  onOpen,
+}: FileListProps) {
   const [closed, setClosed] = useState<ReadonlySet<string>>(new Set())
   const toggle = (path: string) =>
     setClosed((current) => {
@@ -91,6 +123,13 @@ function FileList({ files, side, tree, descending, selected, unsaved, menu, fold
       return next
     })
 
+  const nodes = useMemo(() => (tree ? buildFileTree(files, (file) => file.path, descending) : []), [files, tree, descending])
+  const sorted = useMemo(() => (tree ? [] : [...files].sort((a, b) => comparePaths(a.path, b.path, descending))), [files, tree, descending])
+  const orderedPaths = useMemo(
+    () => (tree ? visibleTreeFilePaths(nodes, closed) : sorted.map((file) => file.path)),
+    [tree, nodes, closed, sorted],
+  )
+
   const row = (file: FileChange, depth?: number) => (
     <FileChangeRow
       key={`${side}:${file.path}`}
@@ -98,15 +137,15 @@ function FileList({ files, side, tree, descending, selected, unsaved, menu, fold
       side={side}
       depth={depth}
       selected={selected === file.path}
+      multiSelected={selectedPaths?.has(file.path) ?? false}
+      showMultiSelection={showSelectionRing}
       unsaved={unsaved(file)}
-      onContextMenu={menu?.(file)}
-      onClick={() => onOpen(file)}
-      actions={renderActions(file)}
+      onContextMenu={(event) => (onRowContextMenu ? onRowContextMenu(file, event, orderedPaths) : menu?.(file)(event))}
+      onClick={(event) => (onRowClick ? onRowClick(file, event, orderedPaths) : onOpen(file))}
+      onActivate={() => onOpen(file)}
+      actions={renderActions(file, orderedPaths)}
     />
   )
-
-  const nodes = useMemo(() => (tree ? buildFileTree(files, (file) => file.path, descending) : []), [files, tree, descending])
-  const sorted = useMemo(() => (tree ? [] : [...files].sort((a, b) => comparePaths(a.path, b.path, descending))), [files, tree, descending])
 
   const statusOf = (file: FileChange) => (side === 'staged' ? file.indexStatus : side === 'unstaged' ? file.worktreeStatus : 'U')
 
@@ -160,6 +199,8 @@ interface ChangeGroupProps {
   total: number
   collapsed: boolean
   onToggle: () => void
+  /** Optional context menu handler on the group header. */
+  onHeaderContextMenu?: (event: ReactMouseEvent) => void
   /** The bulk action on the right of the header. */
   action?: ReactNode
   note?: ReactNode
@@ -169,11 +210,11 @@ interface ChangeGroupProps {
 }
 
 /** A header with its count and a bulk action, over a list of files that folds away. */
-function ChangeGroup({ title, side, shown, total, collapsed, onToggle, action, note, grow = true, children }: ChangeGroupProps) {
+function ChangeGroup({ title, side, shown, total, collapsed, onToggle, onHeaderContextMenu, action, note, grow = true, children }: ChangeGroupProps) {
   const Caret = collapsed ? ChevronRight : ChevronDown
   return (
     <section className={cx('og-files', grow && !collapsed && 'og-files--grow')} data-testid={`${side}-group`} aria-label={title}>
-      <div className="og-files__header">
+      <div className="og-files__header" onContextMenu={onHeaderContextMenu}>
         <button type="button" className="og-files__toggle" aria-expanded={!collapsed} onClick={onToggle}>
           <Caret className="og-files__caret" aria-hidden />
           <span className="og-files__title">{title}</span>
@@ -230,6 +271,7 @@ export function RightPanel() {
   const [stashSuggestion, setStashSuggestion] = useState('')
   const [stashUntracked, setStashUntracked] = useState(true)
   const [commitHeight, setCommitHeight] = useState<number | null>(readCommitHeight)
+  const [selection, setSelection] = useState<FileSelectionState>(EMPTY_FILE_SELECTION)
   const panelRef = useRef<HTMLDivElement>(null)
   const commitRef = useRef<HTMLDivElement>(null)
   const descriptionRef = useRef<HTMLTextAreaElement>(null)
@@ -249,6 +291,47 @@ export function RightPanel() {
   const shownStaged = useMemo(() => shown(staged), [staged, underFilter, filtering])
   const shownConflicted = useMemo(() => shown(conflicted), [conflicted, underFilter, filtering])
   const pathsOf = (list: readonly FileChange[]): string[] => list.map((file) => file.path)
+
+  useEffect(() => {
+    setSelection((current) => {
+      if (current.side === 'unstaged') return pruneFileSelection(current, 'unstaged', new Set(shownUnstaged.map((file) => file.path)))
+      if (current.side === 'staged') return pruneFileSelection(current, 'staged', new Set(shownStaged.map((file) => file.path)))
+      return current
+    })
+  }, [shownUnstaged, shownStaged])
+
+  useEffect(() => {
+    if (selection.paths.size === 0) return
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== 'Escape') return
+      const ui = useUi.getState()
+      if (ui.menu || ui.dialog || document.querySelector('[data-escape-layer]')) return
+      const target = event.target instanceof Element ? event.target : null
+      if (target?.closest('.og-terminal')) return
+      if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) return
+      if (selection.paths.size > 1 || selection.explicit) {
+        event.preventDefault()
+        event.stopPropagation()
+      }
+      setSelection(EMPTY_FILE_SELECTION)
+    }
+    document.addEventListener('keydown', onKeyDown)
+    return () => document.removeEventListener('keydown', onKeyDown)
+  }, [selection.paths.size, selection.explicit])
+
+  useEffect(() => {
+    if (!selection.side || selection.paths.size === 0) return
+    const activeSide = selection.side
+    const onMouseDown = (event: MouseEvent) => {
+      if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey) return
+      const target = event.target instanceof Element ? event.target : null
+      if (target?.closest('.og-menu') || target?.closest('.og-dialog')) return
+      if (target?.closest(`[data-testid="${activeSide}-files"]`)) return
+      setSelection(EMPTY_FILE_SELECTION)
+    }
+    document.addEventListener('mousedown', onMouseDown)
+    return () => document.removeEventListener('mousedown', onMouseDown)
+  }, [selection.side, selection.paths.size])
 
   // A stopped rebase detaches HEAD without leaving its branch.
   const rebasing = useRepo(rebasingBranch)
@@ -404,15 +487,48 @@ export function RightPanel() {
   }
 
   // The file or folder menu opens under its "…" button, or at the pointer on a right-click.
-  const fileMenuAt = (file: FileChange, side: 'staged' | 'unstaged', x: number, y: number) => openMenuAt(x, y, fileMenu(store, file, side))
-  const rowMenu = (file: FileChange, side: 'staged' | 'unstaged') => (event: ReactMouseEvent) => {
+  const handleRowClick = (side: SelectableChangeSide) => (file: FileChange, event: ReactMouseEvent, orderedPaths: readonly string[]) => {
+    const toggle = event.metaKey || event.ctrlKey
+    const range = event.shiftKey
+    setSelection((current) => selectFileRow(current, side, file.path, orderedPaths, { toggle, range }))
+    if (!toggle && !range) openDiff(file, side)
+  }
+  const openRowFileMenu = (
+    file: FileChange,
+    side: SelectableChangeSide,
+    orderedPaths: readonly string[],
+    x: number,
+    y: number,
+  ) => {
+    const { nextState, selectedPaths } = contextMenuSelection(selection, side, file.path)
+    if (nextState !== selection) setSelection(nextState)
+    const groupFiles = side === 'unstaged' ? shownUnstaged : shownStaged
+    const chosen = selectedFilesInOrder(groupFiles, orderedPaths, selectedPaths)
+    openMenuAt(x, y, fileMenu(store, file, side, chosen))
+  }
+  const rowMenu = (file: FileChange, side: SelectableChangeSide, orderedPaths: readonly string[]) => (event: ReactMouseEvent) => {
     event.stopPropagation()
     const rect = (event.currentTarget as HTMLElement).getBoundingClientRect()
-    fileMenuAt(file, side, rect.left, rect.bottom + 2)
+    openRowFileMenu(file, side, orderedPaths, rect.left, rect.bottom + 2)
   }
-  const rowContextMenu = (side: 'staged' | 'unstaged') => (file: FileChange) => (event: ReactMouseEvent) => {
+  const rowContextMenu = (side: SelectableChangeSide) => (file: FileChange, event: ReactMouseEvent, orderedPaths: readonly string[]) => {
     event.preventDefault()
-    fileMenuAt(file, side, event.clientX, event.clientY)
+    openRowFileMenu(file, side, orderedPaths, event.clientX, event.clientY)
+  }
+  const conflictedContextMenu = (file: FileChange) => (event: ReactMouseEvent) => {
+    event.preventDefault()
+    openMenuAt(event.clientX, event.clientY, fileMenu(store, file, 'unstaged'))
+  }
+  const openGroupMenu = (side: SelectableChangeSide, groupFiles: readonly FileChange[], x: number, y: number) =>
+    openMenuAt(x, y, changeGroupMenu(store, side, groupFiles, { filtered: filtering }))
+  const groupButtonMenu = (side: SelectableChangeSide, groupFiles: readonly FileChange[]) => (event: ReactMouseEvent) => {
+    event.stopPropagation()
+    const rect = (event.currentTarget as HTMLElement).getBoundingClientRect()
+    openGroupMenu(side, groupFiles, rect.left, rect.bottom + 2)
+  }
+  const groupContextMenu = (side: SelectableChangeSide, groupFiles: readonly FileChange[]) => (event: ReactMouseEvent) => {
+    event.preventDefault()
+    openGroupMenu(side, groupFiles, event.clientX, event.clientY)
   }
   const folderMenuAt = (folderPath: string, under: FileChange[], side: ChangeSide, x: number, y: number) =>
     openMenuAt(x, y, folderMenu(store, folderPath, under, side))
@@ -583,7 +699,7 @@ export function RightPanel() {
               descending={descending}
               selected={null}
               unsaved={hasUnsaved}
-              menu={rowContextMenu('unstaged')}
+              menu={conflictedContextMenu}
               folderMenu={folderContextMenu('conflicted')}
               onOpen={(file) => store.getState().openView({ kind: 'merge', path: file.path })}
               renderActions={(file) => (
@@ -609,19 +725,29 @@ export function RightPanel() {
               total={unstaged.length}
               collapsed={collapsed.unstaged}
               onToggle={() => toggleGroup('unstaged')}
+              onHeaderContextMenu={groupContextMenu('unstaged', shownUnstaged)}
               // Under a filter, the bulk action takes the files shown and no others.
               action={
-                shownUnstaged.length > 0 && (
-                  <Button
+                <>
+                  {shownUnstaged.length > 0 && (
+                    <Button
+                      size="sm"
+                      className="og-wip__bulk og-wip__bulk--stage"
+                      aria-label={filtering ? `Stage the ${shownUnstaged.length} matching files` : 'Stage all changes'}
+                      onClick={() => void (filtering ? stagePaths(store, pathsOf(shownUnstaged)) : stageAll(store))}
+                      data-testid="stage-all"
+                    >
+                      {filtering ? 'Stage Matching' : 'Stage All Changes'}
+                    </Button>
+                  )}
+                  <IconButton
+                    icon={Ellipsis}
+                    label="More unstaged actions"
                     size="sm"
-                    className="og-wip__bulk og-wip__bulk--stage"
-                    aria-label={filtering ? `Stage the ${shownUnstaged.length} matching files` : 'Stage all changes'}
-                    onClick={() => void (filtering ? stagePaths(store, pathsOf(shownUnstaged)) : stageAll(store))}
-                    data-testid="stage-all"
-                  >
-                    {filtering ? 'Stage Matching' : 'Stage All Changes'}
-                  </Button>
-                )
+                    onClick={groupButtonMenu('unstaged', shownUnstaged)}
+                    data-testid="unstaged-more"
+                  />
+                </>
               }
             >
               <FileList
@@ -630,14 +756,17 @@ export function RightPanel() {
                 tree={tree}
                 descending={descending}
                 selected={openDiffOf('unstaged')}
+                selectedPaths={selection.side === 'unstaged' ? selection.paths : undefined}
+                showSelectionRing={selection.side === 'unstaged' && (selection.paths.size > 1 || selection.explicit)}
                 unsaved={hasUnsaved}
-                menu={rowContextMenu('unstaged')}
+                onRowClick={handleRowClick('unstaged')}
+                onRowContextMenu={rowContextMenu('unstaged')}
                 folderMenu={folderContextMenu('unstaged')}
                 onOpen={(file) => openDiff(file, 'unstaged')}
-                renderActions={(file) => (
+                renderActions={(file, orderedPaths) => (
                   <>
                     <IconButton icon={RotateCcw} label="Discard changes" size="sm" onClick={stop(() => void discardPaths(store, [file.path]))} />
-                    <IconButton icon={Ellipsis} label="More" size="sm" onClick={rowMenu(file, 'unstaged')} />
+                    <IconButton icon={Ellipsis} label="More" size="sm" onClick={rowMenu(file, 'unstaged', orderedPaths)} />
                     <button
                       type="button"
                       className="og-btn og-btn--sm og-wip__row-btn og-wip__row-btn--stage"
@@ -672,18 +801,28 @@ export function RightPanel() {
               total={staged.length}
               collapsed={collapsed.staged}
               onToggle={() => toggleGroup('staged')}
+              onHeaderContextMenu={groupContextMenu('staged', shownStaged)}
               action={
-                shownStaged.length > 0 && (
-                  <Button
+                <>
+                  {shownStaged.length > 0 && (
+                    <Button
+                      size="sm"
+                      className="og-wip__bulk og-wip__bulk--unstage"
+                      aria-label={filtering ? `Unstage the ${shownStaged.length} matching files` : 'Unstage all changes'}
+                      onClick={() => void (filtering ? unstagePaths(store, pathsOf(shownStaged)) : unstageAll(store))}
+                      data-testid="unstage-all"
+                    >
+                      {filtering ? 'Unstage Matching' : 'Unstage All Changes'}
+                    </Button>
+                  )}
+                  <IconButton
+                    icon={Ellipsis}
+                    label="More staged actions"
                     size="sm"
-                    className="og-wip__bulk og-wip__bulk--unstage"
-                    aria-label={filtering ? `Unstage the ${shownStaged.length} matching files` : 'Unstage all changes'}
-                    onClick={() => void (filtering ? unstagePaths(store, pathsOf(shownStaged)) : unstageAll(store))}
-                    data-testid="unstage-all"
-                  >
-                    {filtering ? 'Unstage Matching' : 'Unstage All Changes'}
-                  </Button>
-                )
+                    onClick={groupButtonMenu('staged', shownStaged)}
+                    data-testid="staged-more"
+                  />
+                </>
               }
             >
               <FileList
@@ -692,13 +831,16 @@ export function RightPanel() {
                 tree={tree}
                 descending={descending}
                 selected={openDiffOf('staged')}
+                selectedPaths={selection.side === 'staged' ? selection.paths : undefined}
+                showSelectionRing={selection.side === 'staged' && (selection.paths.size > 1 || selection.explicit)}
                 unsaved={hasUnsaved}
-                menu={rowContextMenu('staged')}
+                onRowClick={handleRowClick('staged')}
+                onRowContextMenu={rowContextMenu('staged')}
                 folderMenu={folderContextMenu('staged')}
                 onOpen={(file) => openDiff(file, 'staged')}
-                renderActions={(file) => (
+                renderActions={(file, orderedPaths) => (
                   <>
-                    <IconButton icon={Ellipsis} label="More" size="sm" onClick={rowMenu(file, 'staged')} />
+                    <IconButton icon={Ellipsis} label="More" size="sm" onClick={rowMenu(file, 'staged', orderedPaths)} />
                     <button
                       type="button"
                       className="og-btn og-btn--sm og-wip__row-btn og-wip__row-btn--unstage"

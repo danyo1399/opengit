@@ -67,6 +67,7 @@ export function createAppApi(context: AppApiContext): AppApi {
   // Automated tests cannot drive a native dialog. OPENGIT_PICK_PATH names what the
   // pickers, save dialogs included, answer instead, one folder or file per pick, separated as PATH entries are.
   const scriptedPicks = (process.env.OPENGIT_PICK_PATH ?? '').split(path.delimiter).filter(Boolean)
+  let mockClipboardText: string | null = process.env.OPENGIT_MOCK_CLIPBOARD === '1' ? '' : null
   const pick = async (options: OpenDialogOptions): Promise<string | null> => {
     if (process.env.OPENGIT_PICK_PATH !== undefined) return scriptedPicks.shift() ?? null
     const result = context.parentWindow()
@@ -165,9 +166,13 @@ export function createAppApi(context: AppApiContext): AppApi {
       await deletePath(repoPath, relativePath)
     },
 
-    readClipboardText: async () => clipboard.readText(),
+    readClipboardText: async () => (mockClipboardText !== null ? mockClipboardText : clipboard.readText()),
 
     writeClipboardText: async (text: string) => {
+      if (mockClipboardText !== null) {
+        mockClipboardText = text
+        return
+      }
       clipboard.writeText(text)
     },
 
@@ -191,6 +196,12 @@ export function createAppApi(context: AppApiContext): AppApi {
     pickFile: (options) => pick({ ...options, properties: ['openFile'] }),
 
     async pickSavePath(options: SaveDialogOptions): Promise<string | null> {
+      if (process.env.OPENGIT_SAVE_DIALOG_LOG) {
+        await fs.appendFile(
+          process.env.OPENGIT_SAVE_DIALOG_LOG,
+          JSON.stringify({ title: options.title ?? '', defaultPath: options.defaultPath ?? '' }) + '\n',
+        )
+      }
       if (process.env.OPENGIT_PICK_PATH !== undefined) return scriptedPicks.shift() ?? null
       const result = context.parentWindow()
         ? await dialog.showSaveDialog(context.parentWindow()!, options)

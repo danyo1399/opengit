@@ -1739,4 +1739,47 @@ describe('workingTreePatch', () => {
     // Empty path list
     expect(await workingTreePatch(t.repo, 'unstaged', [])).toBe('')
   })
+
+  it('includes binary files (tracked modified and untracked), multi-folder files, and large patches without truncation, and round-trips cleanly', async () => {
+    const t = await createTempRepo()
+    const basePng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01, 0x02, 0x03])
+    await fs.mkdir(path.join(t.dir, 'assets'), { recursive: true })
+    await fs.writeFile(path.join(t.dir, 'assets/logo.bin'), basePng)
+    await t.write('src/a.txt', 'alpha\n')
+    await t.write('docs/b.txt', 'beta\n')
+    await t.commit('base')
+
+    // Modify binary + tracked text, add untracked binary + large (>256KB) text file across folders
+    const updatedPng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff, 0xfe, 0xfd, 0x10])
+    const untrackedBin = Buffer.from([0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77])
+    const largeContent = Array.from({ length: 4000 }, (_, i) => `line-${i}-${'x'.repeat(64)}`).join('\n') + '\n'
+    await fs.writeFile(path.join(t.dir, 'assets/logo.bin'), updatedPng)
+    await fs.writeFile(path.join(t.dir, 'assets/new.bin'), untrackedBin)
+    await t.write('src/a.txt', 'alpha-modified\n')
+    await t.write('docs/b.txt', 'beta-modified\n')
+    await t.write('big.txt', largeContent)
+
+    const patch = await workingTreePatch(t.repo, 'unstaged', ['assets/logo.bin', 'assets/new.bin', 'src/a.txt', 'docs/b.txt', 'big.txt'])
+    expect(patch.length).toBeGreaterThan(256 * 1024)
+    expect(patch).toContain('GIT binary patch')
+    expect(patch).toContain('diff --git a/assets/logo.bin b/assets/logo.bin')
+    expect(patch).toContain('diff --git a/assets/new.bin b/assets/new.bin')
+    expect(patch).toContain('diff --git a/src/a.txt b/src/a.txt')
+    expect(patch).toContain('diff --git a/docs/b.txt b/docs/b.txt')
+    expect(patch).toContain('diff --git a/big.txt b/big.txt')
+
+    // Reset working tree and verify round-trip apply
+    await t.git(['checkout', '--', 'assets/logo.bin', 'src/a.txt', 'docs/b.txt'])
+    await fs.rm(path.join(t.dir, 'assets/new.bin'))
+    await fs.rm(path.join(t.dir, 'big.txt'))
+
+    expect(await applyPatch(t.repo, patch, { check: true })).toBe(true)
+    await applyPatch(t.repo, patch)
+
+    expect(await fs.readFile(path.join(t.dir, 'assets/logo.bin'))).toEqual(updatedPng)
+    expect(await fs.readFile(path.join(t.dir, 'assets/new.bin'))).toEqual(untrackedBin)
+    expect(await t.read('src/a.txt')).toBe('alpha-modified\n')
+    expect(await t.read('docs/b.txt')).toBe('beta-modified\n')
+    expect(await t.read('big.txt')).toBe(largeContent)
+  })
 })

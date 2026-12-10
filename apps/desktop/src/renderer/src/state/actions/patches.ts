@@ -6,7 +6,22 @@ import type { RepoState } from '@renderer/state/repoStore'
 import { reportError, runOperation } from '@renderer/state/run'
 import { notifyDone, toast } from '@renderer/state/uiStore'
 import { shortSha } from '@renderer/util/format'
-import { changesPatchFileName, patchFileName } from '@renderer/util/patchFileName'
+import { writeClipboardText } from '@renderer/util/clipboard'
+import {
+  patchFileName,
+  workingTreePatchDialogTitle,
+  workingTreePatchFileName,
+  type WorkingTreePatchScope,
+} from '@renderer/util/patchFileName'
+
+export type PatchDestination = 'file' | 'clipboard'
+
+export interface WorkingTreePatchRequest {
+  kind: 'staged' | 'unstaged'
+  paths: readonly string[]
+  destination: PatchDestination
+  scope: WorkingTreePatchScope
+}
 
 /** Write a commit as a patch file, where the user chooses, for `git am` or Apply patch to take. */
 export async function savePatch(store: StoreApi<RepoState>, sha: Sha): Promise<void> {
@@ -22,6 +37,59 @@ export async function savePatch(store: StoreApi<RepoState>, sha: Sha): Promise<v
   }
 }
 
+async function savePatchToFile(patch: string, scope: WorkingTreePatchScope): Promise<boolean> {
+  const file = await api.app.pickSavePath({
+    title: workingTreePatchDialogTitle(scope),
+    defaultPath: workingTreePatchFileName(scope),
+  })
+  if (!file) return false
+  try {
+    await api.app.writeTextFile(file, patch)
+    notifyDone('Patch saved', file)
+    return true
+  } catch (error) {
+    reportError(error, 'Create patch')
+    return false
+  }
+}
+
+async function copyPatchToClipboard(patch: string): Promise<boolean> {
+  try {
+    await writeClipboardText(patch)
+    notifyDone('Patch copied')
+    return true
+  } catch (error) {
+    reportError(error, 'Create patch')
+    return false
+  }
+}
+
+/**
+ * Build a working-tree (staged or unstaged) patch for `request.paths`, excluding any
+ * conflicted files, and send it to either a `.patch` file or the clipboard.
+ */
+export async function exportWorkingTreePatch(store: StoreApi<RepoState>, request: WorkingTreePatchRequest): Promise<boolean> {
+  const state = store.getState()
+  const conflicted = new Set((state.status?.files ?? []).filter((file) => file.conflicted).map((file) => file.path))
+  const eligiblePaths = request.paths.filter((filePath) => !conflicted.has(filePath))
+  if (eligiblePaths.length === 0) {
+    toast('info', 'No changes to save', 'There are no diffable changes to write to a patch.')
+    return false
+  }
+  let patch: string
+  try {
+    patch = await api.git.workingTreePatch(state.path, request.kind, eligiblePaths)
+  } catch (error) {
+    reportError(error, 'Create patch')
+    return false
+  }
+  if (!patch.trim()) {
+    toast('info', 'No changes to save', 'There are no diffable changes to write to a patch.')
+    return false
+  }
+  return request.destination === 'clipboard' ? copyPatchToClipboard(patch) : savePatchToFile(patch, request.scope)
+}
+
 /** Write working-tree (staged or unstaged) changes for `paths` to a `.patch` file chosen by the user. */
 export async function saveWorkingTreePatch(
   store: StoreApi<RepoState>,
@@ -29,27 +97,12 @@ export async function saveWorkingTreePatch(
   paths: readonly string[],
   label: string,
 ): Promise<void> {
-  if (paths.length === 0) return
-  const state = store.getState()
-  let patch: string
-  try {
-    patch = await api.git.workingTreePatch(state.path, kind, [...paths])
-  } catch (error) {
-    reportError(error, 'Create patch')
-    return
-  }
-  if (!patch.trim()) {
-    toast('info', 'No changes to save', 'There are no diffable changes to write to a patch.')
-    return
-  }
-  const file = await api.app.pickSavePath({ title: `Save changes in ${label} as a patch`, defaultPath: changesPatchFileName(label) })
-  if (!file) return
-  try {
-    await api.app.writeTextFile(file, patch)
-    notifyDone('Patch saved', file)
-  } catch (error) {
-    reportError(error, 'Create patch')
-  }
+  await exportWorkingTreePatch(store, {
+    kind,
+    paths,
+    destination: 'file',
+    scope: { kind: 'folder', folderPath: label },
+  })
 }
 
 /** Pick a patch file and apply its changes to the working tree, to be looked over and committed. */

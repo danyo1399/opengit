@@ -137,7 +137,7 @@ function MenuItemRow({
         {item.shortcut && <span className="og-menu__shortcut">{item.shortcut}</span>}
         {hasSubmenu && <ChevronRight className="og-menu__arrow" aria-hidden />}
       </button>
-      {hasSubmenu && isActive && ref.current && (
+      {hasSubmenu && !item.disabled && isActive && ref.current && (
         <MenuList
           items={item.submenu ?? []}
           level={level + 1}

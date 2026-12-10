@@ -45,6 +45,8 @@ export interface LaunchOptions {
   link?: string
   /** The profile to run in, as a switch of profiles does: each keeps its own settings and tabs. Needs `userDataDir`. */
   profile?: string
+  /** Use an in-memory clipboard in the main process instead of touching the OS clipboard. */
+  mockClipboard?: boolean
 }
 
 /**
@@ -90,6 +92,8 @@ export async function launchApp(options: LaunchOptions = {}): Promise<LaunchedAp
   env.OPENGIT_OPENED_LINKS = path.join(userDataDir, 'opened-links.txt')
   // OS notifications are recorded here instead of posting desktop popups during tests.
   env.OPENGIT_NOTIFICATIONS_LOG = path.join(userDataDir, 'notifications.jsonl')
+  env.OPENGIT_SAVE_DIALOG_LOG = path.join(userDataDir, 'save-dialogs.jsonl')
+  if (options.mockClipboard) env.OPENGIT_MOCK_CLIPBOARD = '1'
   if (options.env) Object.assign(env, options.env)
 
   const app: ElectronApplication = await _electron.launch({
@@ -277,6 +281,35 @@ export async function releaseDataFolder(folder: string): Promise<void> {
     }
   }
   await waitFor(using, free, 'the data folder to be free', 10_000)
+}
+
+/** Read the main-process stubbed clipboard (requires `mockClipboard: true`). */
+export async function readStubbedClipboard(page: Page): Promise<string> {
+  const result = (await page.evaluate(() => window.opengit.invoke('app.readClipboardText', []))) as {
+    ok: boolean
+    value?: string
+    error?: { message: string }
+  }
+  if (!result.ok) throw new Error(result.error?.message ?? 'Failed to read stubbed clipboard')
+  return result.value ?? ''
+}
+
+/** Write to the main-process stubbed clipboard (requires `mockClipboard: true`). */
+export async function writeStubbedClipboard(page: Page, text: string): Promise<void> {
+  const result = (await page.evaluate((value) => window.opengit.invoke('app.writeClipboardText', [value]), text)) as {
+    ok: boolean
+    error?: { message: string }
+  }
+  if (!result.ok) throw new Error(result.error?.message ?? 'Failed to write stubbed clipboard')
+}
+
+/** Read recorded save-dialog invocations from `userDataDir/save-dialogs.jsonl`. */
+export async function readSaveDialogs(userDataDir: string): Promise<Array<{ title: string; defaultPath: string }>> {
+  const raw = await fs.readFile(path.join(userDataDir, 'save-dialogs.jsonl'), 'utf8').catch(() => '')
+  return raw
+    .split('\n')
+    .filter((line) => line.trim() !== '')
+    .map((line) => JSON.parse(line) as { title: string; defaultPath: string })
 }
 
 /** Wait until `predicate` returns a truthy value, failing with `message` otherwise. */

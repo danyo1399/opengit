@@ -11,6 +11,7 @@ import {
   deleteFile,
   discardPaths,
   duplicateEntry,
+  exportWorkingTreePatch,
   ignoreFile,
   ignoreFolder,
   moveEntry,
@@ -19,7 +20,6 @@ import {
   openInTerminal,
   renameEntry,
   runOperation,
-  saveWorkingTreePatch,
   stagePaths,
   stashPaths,
   unstagePaths,
@@ -31,9 +31,10 @@ import { findWorktreeInCommitGraph, removeWorktree, removeWorktreeAndDeleteBranc
 import type { ChangeSide } from '@renderer/panels/FileChangeRow'
 import type { RepoState } from '@renderer/state/repoStore'
 import type { MenuItem } from '@renderer/state/uiStore'
-import { baseName, dirName } from '@renderer/util/format'
+import { baseName, countLabel, dirName } from '@renderer/util/format'
 import type { DiffListEntry } from '@renderer/util/fileTree'
 import { newPathError } from '@renderer/util/fileText'
+import type { WorkingTreePatchScope } from '@renderer/util/patchFileName'
 import { joinPath, samePath } from '@renderer/util/paths'
 import { prompt } from '@renderer/ui/prompt'
 
@@ -55,8 +56,29 @@ export function ignoreMenu(store: StoreApi<RepoState>, file: Pick<FileChange, 'p
   ]
 }
 
+function repoDisplayName(state: RepoState): string {
+  return state.info?.name || baseName(state.path)
+}
+
+function workingTreePatchSubmenu(
+  store: StoreApi<RepoState>,
+  kind: 'staged' | 'unstaged',
+  paths: readonly string[],
+  scope: WorkingTreePatchScope,
+): MenuItem[] {
+  return [
+    { label: 'Save to file…', onSelect: () => void exportWorkingTreePatch(store, { kind, paths, destination: 'file', scope }) },
+    { label: 'Copy to clipboard', onSelect: () => void exportWorkingTreePatch(store, { kind, paths, destination: 'clipboard', scope }) },
+  ]
+}
+
 /** Menu for a file in the staged or unstaged list. `side` is the list it was clicked in. */
-export function fileMenu(store: StoreApi<RepoState>, file: FileChange, side: 'staged' | 'unstaged'): MenuItem[] {
+export function fileMenu(
+  store: StoreApi<RepoState>,
+  file: FileChange,
+  side: 'staged' | 'unstaged',
+  selectedFiles?: readonly FileChange[],
+): MenuItem[] {
   const state = store.getState()
   const absolute = joinPath(state.path, file.path)
   const view = (target: 'staged' | 'unstaged') =>
@@ -102,12 +124,50 @@ export function fileMenu(store: StoreApi<RepoState>, file: FileChange, side: 'st
     {
       label: 'Create patch from file changes…',
       disabled: file.conflicted,
-      onSelect: () => void saveWorkingTreePatch(store, side, [file.path], baseName(file.path)),
+      submenu: workingTreePatchSubmenu(store, side, [file.path], { kind: 'file', path: file.path }),
     },
+    ...(selectedFiles && selectedFiles.length > 1
+      ? (() => {
+          const nonConflictedPaths = selectedFiles.filter((item) => !item.conflicted).map((item) => item.path)
+          return [
+            {
+              label: `Create patch from ${selectedFiles.length} selected files…`,
+              disabled: nonConflictedPaths.length === 0,
+              submenu: workingTreePatchSubmenu(store, side, nonConflictedPaths, { kind: 'files', paths: nonConflictedPaths }),
+            },
+          ]
+        })()
+      : []),
     { type: 'separator' },
     { label: 'Edit file', onSelect: () => state.openView({ kind: 'file', path: file.path, editing: true }) },
     { label: 'Delete file…', danger: true, onSelect: () => void deleteFile(store, file.path) },
   ])
+}
+
+/** Menu for the Unstaged Files or Staged Files section header. */
+export function changeGroupMenu(
+  store: StoreApi<RepoState>,
+  side: 'staged' | 'unstaged',
+  files: readonly FileChange[],
+  options: { filtered?: boolean } = {},
+): MenuItem[] {
+  const nonConflictedPaths = files.filter((file) => !file.conflicted).map((file) => file.path)
+  const label = options.filtered
+    ? `Create patch from ${countLabel(files.length, 'matching file')}…`
+    : side === 'unstaged'
+      ? 'Create patch from all unstaged changes'
+      : 'Create patch from all staged changes'
+  return [
+    {
+      label,
+      disabled: nonConflictedPaths.length === 0,
+      submenu: workingTreePatchSubmenu(store, side, nonConflictedPaths, {
+        kind: 'all',
+        side,
+        repoName: repoDisplayName(store.getState()),
+      }),
+    },
+  ]
 }
 
 /** Menu for a clean working-tree file opened in a toolbar view (file or blame). */
@@ -188,7 +248,7 @@ export function folderMenu(
           {
             label: 'Create patch from folder changes…',
             disabled: allConflicted || nonConflictedPaths.length === 0,
-            onSelect: () => void saveWorkingTreePatch(store, side, nonConflictedPaths, folderPath),
+            submenu: workingTreePatchSubmenu(store, side, nonConflictedPaths, { kind: 'folder', folderPath }),
           },
         ]
       : []),

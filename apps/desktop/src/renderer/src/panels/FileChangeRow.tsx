@@ -46,21 +46,30 @@ export function FileChangeRow({
   side,
   actions,
   onClick,
+  onActivate,
   onContextMenu,
   unsaved,
   selected,
+  multiSelected,
+  showMultiSelection,
   depth,
 }: {
   file: FileChange
   side: ChangeSide
   actions?: ReactNode
-  onClick?: () => void
+  onClick?: (event: ReactMouseEvent) => void
+  /** Triggered by keyboard Enter to open the row. */
+  onActivate?: () => void
   /** Opens the file's menu, as a right-click does. */
   onContextMenu?: (event: ReactMouseEvent) => void
   /** The file has edits made in the app that are not saved yet. */
   unsaved?: boolean
   /** Its diff is the one open. */
   selected?: boolean
+  /** Part of the changes list's multi-selection. */
+  multiSelected?: boolean
+  /** Whether to show the multi-selection highlight on this row. */
+  showMultiSelection?: boolean
   /** Set in a tree of folders: how deep the file is. The row then shows its name without its folder. */
   depth?: number
 }) {
@@ -68,18 +77,23 @@ export function FileChangeRow({
   const folder = depth === undefined ? dirName(file.path) : ''
   return (
     <div
-      className={cx('og-row og-file', selected && 'og-row--active')}
+      className={cx('og-row og-file', selected && 'og-row--active', multiSelected && showMultiSelection && 'og-row--selected')}
       style={depth === undefined ? undefined : { paddingLeft: 22 + depth * 14 }}
       aria-current={selected || undefined}
+      aria-selected={multiSelected || undefined}
       data-file={file.path}
       data-side={side}
       data-status={code.trim() || 'none'}
+      data-selected={multiSelected ? 'true' : undefined}
       data-tip={filePathTip(file.path, file.originalPath)}
       role="button"
       tabIndex={0}
+      onMouseDown={(event) => {
+        if (event.shiftKey) event.preventDefault()
+      }}
       onClick={onClick}
       onKeyDown={(event) => {
-        if (event.key === 'Enter') onClick?.()
+        if (event.key === 'Enter') onActivate?.()
       }}
       onContextMenu={onContextMenu}
     >
