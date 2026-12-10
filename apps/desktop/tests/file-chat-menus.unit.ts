@@ -32,9 +32,11 @@ vi.mock('@renderer/state/actions/worktrees', () => ({
   removeWorktreeAndDeleteBranch: vi.fn(),
   resolveWorktreeSha: vi.fn(),
 }))
+vi.mock('@renderer/ui/confirm', () => ({ confirm: vi.fn(async () => true) }))
 vi.mock('@renderer/ui/prompt', () => ({ prompt: vi.fn(async () => null) }))
 
-const { addFilesToChat } = await import('@renderer/state/actions/chatContext')
+const { addFilesToChat, addFolderToChat } = await import('@renderer/state/actions/chatContext')
+const { syncRenamedPathsInStore } = await import('@renderer/state/actions/explorer')
 const { commitFileMenu, commitFolderMenu, folderMenu, toolbarFileMenu, workingTreeFileMenu } = await import(
   '@renderer/state/actions/fileMenus'
 )
@@ -103,6 +105,57 @@ describe('addFilesToChat', () => {
     const { store, addChatContext } = makeStore()
     addFilesToChat(store, [])
     expect(addChatContext).not.toHaveBeenCalled()
+  })
+})
+
+describe('addFolderToChat and folder rename sync', () => {
+  it('normalizes folder paths and attaches folder context', () => {
+    const { store, addChatContext } = makeStore()
+    addFolderToChat(store, '/src\\components/')
+    expect(addChatContext).toHaveBeenCalledTimes(1)
+    expect(addChatContext).toHaveBeenCalledWith({ kind: 'folder', path: 'src/components' })
+  })
+
+  it('ignores empty or root-only folder paths', () => {
+    const { store, addChatContext } = makeStore()
+    addFolderToChat(store, '')
+    addFolderToChat(store, '/')
+    expect(addChatContext).not.toHaveBeenCalled()
+  })
+
+  it('rebases folder and file chat context items on rename/move', () => {
+    let state = {
+      drafts: {},
+      view: null,
+      chatContext: [
+        { kind: 'folder', path: 'src/components' },
+        { kind: 'folder', path: 'src/components/ui' },
+        { kind: 'file', path: 'src/components/Button.tsx' },
+        { kind: 'folder', path: 'src/other' },
+      ],
+      chatContextBySession: {
+        s1: {
+          items: [{ kind: 'folder', path: 'src/components' }],
+          sentKeys: [],
+        },
+      },
+    } as unknown as RepoState
+    const store = {
+      getState: () => state,
+      setState: (updater: (prev: RepoState) => Partial<RepoState>) => {
+        state = { ...state, ...updater(state) }
+      },
+    } as unknown as StoreApi<RepoState>
+
+    syncRenamedPathsInStore(store, 'src/components', 'src/widgets')
+
+    expect(state.chatContext).toEqual([
+      { kind: 'folder', path: 'src/widgets' },
+      { kind: 'folder', path: 'src/widgets/ui' },
+      { kind: 'file', path: 'src/widgets/Button.tsx' },
+      { kind: 'folder', path: 'src/other' },
+    ])
+    expect(state.chatContextBySession.s1?.items).toEqual([{ kind: 'folder', path: 'src/widgets' }])
   })
 })
 

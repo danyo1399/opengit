@@ -521,4 +521,60 @@ describe('git context attachments to agent chat', () => {
       },
     ])
   })
+
+  it('includes folder contents, status, and skips gitignored entries for an attached folder', async () => {
+    const folderRepo = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-chat-folder-ctx-'))
+    try {
+      git(folderRepo, ['init', '-b', 'main'])
+      await fs.writeFile(path.join(folderRepo, '.gitignore'), 'src/ignored.log\nsrc/build/\n')
+      await fs.mkdir(path.join(folderRepo, 'src', 'components'), { recursive: true })
+      await fs.mkdir(path.join(folderRepo, 'src', 'empty-sub'), { recursive: true })
+      await fs.mkdir(path.join(folderRepo, 'src', 'build'), { recursive: true })
+      await fs.mkdir(path.join(folderRepo, 'empty-dir'), { recursive: true })
+      await fs.writeFile(path.join(folderRepo, 'src', 'index.ts'), 'export const a = 1\n')
+      await fs.writeFile(path.join(folderRepo, 'src', 'components', 'Button.tsx'), 'export const Button = () => null\n')
+      git(folderRepo, ['add', '.gitignore', 'src/index.ts', 'src/components/Button.tsx'])
+      git(folderRepo, ['commit', '-m', 'Initial commit'])
+
+      await fs.writeFile(path.join(folderRepo, 'src', 'index.ts'), 'export const a = 2\n')
+      await fs.writeFile(path.join(folderRepo, 'src', 'ignored.log'), 'ignore me\n')
+      await fs.writeFile(path.join(folderRepo, 'src', 'build', 'out.js'), 'console.log(1)\n')
+
+      const read = await readAttachments(sdk, [{ kind: 'folder', path: 'src' }], folderRepo)
+      expect(read.images).toEqual([])
+      expect(read.text).toContain('<git-context kind="folder" path="src">')
+      expect(read.text).toContain(`Folder: src/\nPath: ${path.resolve(folderRepo, 'src')}`)
+      expect(read.text).toContain('M src/index.ts')
+      expect(read.text).toContain('components/\ncomponents/Button.tsx\nempty-sub/\nindex.ts')
+      expect(read.text).not.toContain('ignored.log')
+      expect(read.text).not.toContain('build/')
+      expect(read.shown).toEqual([
+        {
+          name: 'src/',
+          path: path.resolve(folderRepo, 'src'),
+          kind: 'folder',
+          detail: 'Folder src/',
+        },
+      ])
+
+      const emptyRead = await readAttachments(sdk, [{ kind: 'folder', path: 'empty-dir' }], folderRepo)
+      expect(emptyRead.text).toContain('Contents:\n[An empty folder.]')
+      expect(emptyRead.text).toContain('Status: clean (no uncommitted changes)')
+      expect(emptyRead.shown).toEqual([
+        {
+          name: 'empty-dir/',
+          path: path.resolve(folderRepo, 'empty-dir'),
+          kind: 'folder',
+          detail: 'Folder empty-dir/',
+        },
+      ])
+
+      await expect(readAttachments(sdk, [{ kind: 'folder', path: 'missing-dir' }], folderRepo)).rejects.toThrow('could not be found')
+      await expect(readAttachments(sdk, [{ kind: 'folder', path: 'src/index.ts' }], folderRepo)).rejects.toThrow('not a directory')
+      await expect(readAttachments(sdk, [{ kind: 'folder', path: '.git' }], folderRepo)).rejects.toThrow('Cannot attach the .git directory')
+      await expect(readAttachments(sdk, [{ kind: 'folder', path: '../outside' }], folderRepo)).rejects.toThrow('outside the repository')
+    } finally {
+      await fs.rm(folderRepo, { recursive: true, force: true })
+    }
+  })
 })

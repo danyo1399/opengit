@@ -2,6 +2,7 @@
 import {
   FileCode,
   FileDiff,
+  Folder,
   FolderTree,
   GitBranch,
   GitCommitHorizontal,
@@ -33,6 +34,8 @@ export function gitContextIcon(kind: AgentGitContextKind) {
       return FolderTree
     case 'file':
       return FileDiff
+    case 'folder':
+      return Folder
     case 'diff':
       return FileCode
     case 'terminal':

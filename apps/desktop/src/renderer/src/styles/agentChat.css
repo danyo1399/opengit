@@ -787,6 +787,9 @@
 .og-chat__chip--file {
   --og-chip-color: var(--branch-1);
 }
+.og-chat__chip--folder {
+  --og-chip-color: var(--branch-8);
+}
 .og-chat__chip--diff {
   --og-chip-color: var(--branch-5);
 }

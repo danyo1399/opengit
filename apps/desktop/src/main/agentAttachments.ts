@@ -5,7 +5,7 @@
  * files or folders are named for the agent's tools, and git items go inline as
  * `<git-context>` blocks with metadata, logs, status, and diffs.
  */
-import { readFile, stat } from 'node:fs/promises'
+import { readdir, readFile, stat } from 'node:fs/promises'
 import path from 'node:path'
 import * as core from '@opengit/core/git'
 import {
@@ -24,6 +24,7 @@ import {
   type AgentGitContext,
 } from '../shared/agentChat'
 import type { PreparedAttachments } from './aiBackend'
+import { collectIgnoredPaths } from './fileExplorer'
 
 /** Image conversion and resizing helpers supplied by the active backend. */
 export interface AttachmentImageTools {
@@ -385,6 +386,104 @@ async function prepareFileContext(cwd: string, attachment: Extract<AgentGitConte
       name: gitContextLabel(resolved),
       path: absolutePath,
       kind: 'file',
+      detail: gitContextDetail(resolved),
+    },
+  }
+}
+
+const MAX_FOLDER_LISTING_ENTRIES = 200
+
+async function prepareFolderContext(
+  cwd: string,
+  attachment: Extract<AgentGitContext, { kind: 'folder' }>,
+): Promise<{ text: string; shown: PreparedAttachments['shown'][number] }> {
+  const relativePath = attachment.path.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+|\/+$/g, '')
+  const repoRoot = path.resolve(cwd)
+  const absolutePath = path.resolve(repoRoot, relativePath)
+  const rel = path.relative(repoRoot, absolutePath)
+  if (!relativePath || !rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw new Error(`Folder "${attachment.path}" is outside the repository.`)
+  }
+  if (relativePath.split('/')[0] === '.git') {
+    throw new Error('Cannot attach the .git directory.')
+  }
+
+  const folderInfo = await stat(absolutePath).catch(() => null)
+  if (!folderInfo) {
+    throw new Error(`Folder "${relativePath}" could not be found.`)
+  }
+  if (!folderInfo.isDirectory()) {
+    throw new Error(`Folder "${relativePath}" is not a directory.`)
+  }
+
+  const repo = await openGitRepo(cwd, `Folder "${relativePath}"`)
+  const literalPath = `:(literal)${relativePath}`
+  const [statusOut, ignoredPaths] = await Promise.all([
+    repo
+      .run(['status', '--short', '--', literalPath])
+      .then((res) => res.stdout.trimEnd())
+      .catch(() => ''),
+    collectIgnoredPaths(repo),
+  ])
+
+  const listed: string[] = []
+  let truncated = false
+
+  const walk = async (absDir: string, repoRelDir: string, localRelDir: string): Promise<void> => {
+    if (truncated) return
+    const dirents = await readdir(absDir, { withFileTypes: true }).catch(() => [])
+    dirents.sort((a, b) => {
+      const aDir = a.isDirectory() ? 0 : 1
+      const bDir = b.isDirectory() ? 0 : 1
+      if (aDir !== bDir) return aDir - bDir
+      return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' })
+    })
+
+    for (const dirent of dirents) {
+      if (truncated) return
+      if (dirent.name === '.git') continue
+      const repoRel = `${repoRelDir}/${dirent.name}`
+      const localRel = localRelDir ? `${localRelDir}/${dirent.name}` : dirent.name
+      const isDir = dirent.isDirectory()
+      if (isDir ? ignoredPaths.dirs.has(repoRel) : ignoredPaths.files.has(repoRel)) continue
+
+      if (listed.length >= MAX_FOLDER_LISTING_ENTRIES) {
+        truncated = true
+        return
+      }
+      listed.push(isDir ? `${localRel}/` : localRel)
+      if (isDir) {
+        await walk(path.join(absDir, dirent.name), repoRel, localRel)
+      }
+    }
+  }
+
+  await walk(absolutePath, relativePath, '')
+
+  const meta = [
+    `Folder: ${relativePath}/`,
+    `Path: ${absolutePath}`,
+    statusOut.trim() ? `Status:\n${statusOut}` : 'Status: clean (no uncommitted changes)',
+  ]
+
+  const contentsSection =
+    listed.length === 0
+      ? 'Contents:\n[An empty folder.]'
+      : truncated
+        ? `Contents:\n${listed.join('\n')}\n\n… (showing first ${MAX_FOLDER_LISTING_ENTRIES} entries; inspect ${relativePath}/ with your tools for the rest)`
+        : `Contents:\n${listed.join('\n')}`
+
+  const resolved: Extract<AgentGitContext, { kind: 'folder' }> = {
+    kind: 'folder',
+    path: relativePath,
+  }
+  const body = trimGitContext([meta.join('\n'), contentsSection].join('\n\n'), `inspect ${relativePath}/ with your tools for the rest`)
+  return {
+    text: gitContextBlock('folder', { path: relativePath }, body),
+    shown: {
+      name: gitContextLabel(resolved),
+      path: absolutePath,
+      kind: 'folder',
       detail: gitContextDetail(resolved),
     },
   }
@@ -800,7 +899,9 @@ export async function readAttachments(tools: AttachmentImageTools, attachments: 
               ? await prepareTagContext(cwd, attachment)
               : attachment.kind === 'diff'
                 ? await prepareDiffContext(cwd, attachment)
-                : await prepareFileContext(cwd, attachment)
+                : attachment.kind === 'folder'
+                  ? await prepareFolderContext(cwd, attachment)
+                  : await prepareFileContext(cwd, attachment)
       read.text += prepared.text
       read.shown.push(prepared.shown)
       continue

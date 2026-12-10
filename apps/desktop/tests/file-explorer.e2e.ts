@@ -200,6 +200,19 @@ describe('file explorer panel and editor tools', () => {
     await page.getByTestId('chat-panel').waitFor()
     await page.getByTestId('chat-panel').getByText('utils.ts').waitFor()
 
+    // Add folder to chat from explorer folder context menu and inline folder hover action (deduplicated).
+    const srcFolder = page.locator('[data-explorer-folder="src"]')
+    await srcFolder.click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Add to chat', exact: true }).click()
+    const folderChip = page.getByTestId('chat-context').locator('[data-context-kind="folder"]')
+    await folderChip.waitFor()
+    expect(await folderChip.innerText()).toContain('src/')
+    expect(await folderChip.count()).toBe(1)
+
+    await srcFolder.hover()
+    await srcFolder.getByRole('button', { name: 'Add to chat' }).click()
+    expect(await folderChip.count()).toBe(1)
+
     // Open `src/app.ts` and check that the toolbar "More file actions" button opens a menu for a clean file.
     await page.locator('[data-explorer-file="src/app.ts"]').click()
     await page.getByTestId('file-title').waitFor()

@@ -68,7 +68,7 @@ export function syncRenamedPathsInStore(store: StoreApi<RepoState>, fromPath: st
     const updateContextList = (items: readonly AgentGitContext[]): { items: AgentGitContext[]; changed: boolean } => {
       let changed = false
       const next = items.map((item) => {
-        if (item.kind !== 'file') return item
+        if (item.kind !== 'file' && item.kind !== 'folder') return item
         const rebased = rebasePath(item.path, fromPath, toPath)
         if (!rebased) return item
         changed = true

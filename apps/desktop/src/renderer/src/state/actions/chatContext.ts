@@ -1,7 +1,7 @@
 /** Actions that attach commits, branches, tags, worktrees, changed files, or diff snippets to the repository's AI chat. */
 import type { Branch, FileChange, FileDiff, Sha, Tag, Worktree } from '@opengit/core'
 import type { StoreApi } from 'zustand'
-import type { AgentDiffContext, AgentDiffSource, AgentGitContext } from '@shared/agentChat'
+import { normalizeFolderPath, type AgentDiffContext, type AgentDiffSource, type AgentGitContext } from '@shared/agentChat'
 import type { DiffChatSelection } from '@renderer/components/diff/diffActions'
 import type { MergeChatSelection } from '@renderer/components/merge/mergeChatContext'
 import { useApp } from '@renderer/state/appStore'
@@ -78,6 +78,13 @@ export function addFilesToChat(
     ...(file.originalPath ? { originalPath: file.originalPath } : {}),
   }))
   store.getState().addChatContext(items)
+}
+
+/** Attach a working-tree folder to the agent chat and open the chat panel. */
+export function addFolderToChat(store: StoreApi<RepoState>, folderPath: string): void {
+  const normalized = normalizeFolderPath(folderPath)
+  if (!normalized) return
+  store.getState().addChatContext({ kind: 'folder', path: normalized })
 }
 
 /** Hand off one or all conflicted files to Agent chat with a pre-filled verification prompt. */

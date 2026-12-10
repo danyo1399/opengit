@@ -390,7 +390,7 @@ describe('tool calls of agent chat', () => {
     expect(looksBinary(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0, 1]))).toBe(true)
   })
 
-  it('formats, keys, and preserves git context attachments (commit, branch, tag, worktree, and file)', () => {
+  it('formats, keys, and preserves git context attachments (commit, branch, tag, worktree, file, and folder)', () => {
     const commit: AgentGitContext = { kind: 'commit', sha: '1234567890abcdef', summary: 'Fix login' }
     const branch: AgentGitContext = { kind: 'branch', name: 'feature/auth', sha: 'abcdef1234567890' }
     const tag: AgentGitContext = { kind: 'tag', name: 'v1.2.0', sha: 'fedcba0987654321', annotated: true, message: 'Release 1.2.0' }
@@ -398,22 +398,29 @@ describe('tool calls of agent chat', () => {
     const worktree: AgentGitContext = { kind: 'worktree', path: '/repo-wt', name: 'repo-wt', branch: 'feature/auth', isMain: false }
     const file: AgentGitContext = { kind: 'file', path: 'apps/web/src/pages/[[...slug]].ts' }
     const renamedFile: AgentGitContext = { kind: 'file', path: 'src/new.ts', originalPath: 'src/old.ts' }
+    const folder: AgentGitContext = { kind: 'folder', path: 'src/components' }
+    const trailingSlashFolder: AgentGitContext = { kind: 'folder', path: '/src/components/' }
 
     expect(isGitContextAttachment(commit)).toBe(true)
     expect(isGitContextAttachment(tag)).toBe(true)
     expect(isGitContextAttachment(file)).toBe(true)
+    expect(isGitContextAttachment(folder)).toBe(true)
     expect(isGitContextAttachment({ path: '/tmp/a.txt' })).toBe(false)
     expect(gitContextKey(commit)).toBe('commit:1234567890abcdef')
     expect(gitContextKey(branch)).toBe('branch:feature/auth')
     expect(gitContextKey(tag)).toBe('tag:v1.2.0')
     expect(gitContextKey(worktree)).toBe('worktree:/repo-wt')
     expect(gitContextKey(file)).toBe('file:apps/web/src/pages/[[...slug]].ts')
+    expect(gitContextKey(folder)).toBe('folder:src/components')
+    expect(gitContextKey(trailingSlashFolder)).toBe('folder:src/components')
 
     expect(gitContextLabel(commit)).toBe('1234567 Fix login')
     expect(gitContextLabel(branch)).toBe('feature/auth')
     expect(gitContextLabel(tag)).toBe('v1.2.0')
     expect(gitContextLabel(worktree)).toBe('repo-wt (feature/auth)')
     expect(gitContextLabel(file)).toBe('[[...slug]].ts')
+    expect(gitContextLabel(folder)).toBe('components/')
+    expect(gitContextLabel(trailingSlashFolder)).toBe('components/')
     expect(gitContextDetail(commit)).toContain('1234567890abcdef')
     expect(gitContextDetail(branch)).toContain('Branch feature/auth (abcdef1)')
     expect(gitContextDetail(tag)).toBe('Annotated tag v1.2.0 (fedcba0)\nRelease 1.2.0')
@@ -421,11 +428,14 @@ describe('tool calls of agent chat', () => {
     expect(gitContextDetail(worktree)).toContain('/repo-wt')
     expect(gitContextDetail(file)).toBe('Changed file apps/web/src/pages/[[...slug]].ts')
     expect(gitContextDetail(renamedFile)).toBe('Changed file src/new.ts\nRenamed from: src/old.ts')
+    expect(gitContextDetail(folder)).toBe('Folder src/components/')
+    expect(gitContextDetail(trailingSlashFolder)).toBe('Folder src/components/')
 
     expect(gitContextBlock('commit', { sha: 'abc123', empty: undefined }, 'body')).toBe('<git-context kind="commit" sha="abc123">\nbody\n</git-context>\n')
     expect(gitContextBlock('branch', { name: 'a"b' }, '')).toBe('<git-context kind="branch" name="a&quot;b"></git-context>\n')
     expect(gitContextBlock('tag', { name: 'v1.2.0', annotated: 'true' }, 'notes')).toBe('<git-context kind="tag" name="v1.2.0" annotated="true">\nnotes\n</git-context>\n')
     expect(gitContextBlock('file', { path: 'src/app.ts' }, 'diff')).toBe('<git-context kind="file" path="src/app.ts">\ndiff\n</git-context>\n')
+    expect(gitContextBlock('folder', { path: 'src/components' }, 'contents')).toBe('<git-context kind="folder" path="src/components">\ncontents\n</git-context>\n')
 
     const attachments = [
       { name: '1234567 Fix login', kind: 'commit' as const, detail: 'Commit 1234567890abcdef' },
@@ -433,6 +443,7 @@ describe('tool calls of agent chat', () => {
       { name: 'v1.2.0', kind: 'tag' as const, detail: 'Annotated tag v1.2.0 (fedcba0)\nRelease 1.2.0' },
       { name: 'repo-wt (feature/auth)', path: '/repo-wt', kind: 'worktree' as const, detail: 'Worktree repo-wt' },
       { name: '[[...slug]].ts', path: '/repo/apps/web/src/pages/[[...slug]].ts', kind: 'file' as const, detail: 'Changed file apps/web/src/pages/[[...slug]].ts' },
+      { name: 'components/', path: '/repo/src/components', kind: 'folder' as const, detail: 'Folder src/components/' },
     ]
     const transcript = fold([{ type: 'user', text: 'review these', attachments }])
     expect(transcript.items).toEqual([{ kind: 'user', text: 'review these', attachments }])

@@ -59,7 +59,7 @@ import {
   renameEntry,
   type ExplorerClipboard,
 } from '@renderer/state/actions'
-import { addFileToChat } from '@renderer/state/actions/chatContext'
+import { addFileToChat, addFolderToChat } from '@renderer/state/actions/chatContext'
 import { tidy } from '@renderer/state/actions/menus'
 import { useApp } from '@renderer/state/appStore'
 import { useBranchColors } from '@renderer/state/branchColors'
@@ -288,6 +288,8 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
             },
           ]
         : []),
+      { type: 'separator' },
+      { label: 'Add to chat', icon: <MessageSquarePlus />, onSelect: () => addFolderToChat(store, folderPath) },
       { type: 'separator' },
       { label: 'Rename…', shortcut: 'F2', onSelect: () => void handleRename(folderPath, 'dir') },
       { label: 'Move to…', onSelect: () => void handleMove(folderPath, 'dir') },
@@ -565,6 +567,12 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
               label="New file in folder"
               size="sm"
               onClick={stop(() => void newFile(store, node.path))}
+            />
+            <IconButton
+              icon={MessageSquarePlus}
+              label="Add to chat"
+              size="sm"
+              onClick={stop(() => addFolderToChat(store, node.path))}
             />
             <IconButton
               icon={Ellipsis}

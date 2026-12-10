@@ -164,7 +164,7 @@ export interface AgentTerminalContext {
 
 /**
  * A git item explicitly attached by the user as context for an agent chat message:
- * a commit, a branch (local or remote), a worktree checkout, a changed file, a diff snippet, or a terminal selection.
+ * a commit, a branch (local or remote), a tag, a worktree checkout, a file, a folder, a diff snippet, or a terminal selection.
  */
 export type AgentGitContext =
   | { kind: 'commit'; sha: string; summary?: string }
@@ -172,6 +172,7 @@ export type AgentGitContext =
   | { kind: 'tag'; name: string; sha?: string; annotated?: boolean; message?: string }
   | { kind: 'worktree'; path: string; name: string; branch?: string; sha?: string; isMain?: boolean }
   | { kind: 'file'; path: string; originalPath?: string }
+  | { kind: 'folder'; path: string }
   | AgentDiffContext
   | AgentTerminalContext
 
@@ -180,13 +181,18 @@ export type AgentGitContextKind = AgentGitContext['kind']
 /**
  * Something the user sends with a message: a file by its path, an image that
  * has no file of its own (one pasted, or dragged from a web page), as base64,
- * or a git context item (commit, branch, worktree, changed file, or diff snippet).
+ * or a git context item (commit, branch, tag, worktree, file, folder, diff snippet, or terminal selection).
  */
 export type AgentAttachment = { path: string } | { name: string; mimeType: string; data: string } | AgentGitContext
 
-/** Type guard for git context attachments (commit, branch, worktree, changed file, or diff snippet). */
+/** Type guard for git context attachments (commit, branch, tag, worktree, file, folder, diff snippet, or terminal selection). */
 export function isGitContextAttachment(attachment: AgentAttachment): attachment is AgentGitContext {
   return 'kind' in attachment
+}
+
+/** Normalize a repository-relative folder path to forward slashes without leading/trailing slashes. */
+export function normalizeFolderPath(raw: string): string {
+  return raw.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
 }
 
 /** Format a 1-based inclusive line range as `124` or `124-138`. */
@@ -270,6 +276,8 @@ export function gitContextKey(context: AgentGitContext): string {
       return `worktree:${context.path}`
     case 'file':
       return `file:${context.path}`
+    case 'folder':
+      return `folder:${normalizeFolderPath(context.path)}`
     case 'diff': {
       const oldRange = formatLineRange(context.oldStartLine, context.oldEndLine) ?? ''
       const newRange = formatLineRange(context.newStartLine, context.newEndLine) ?? ''
@@ -296,6 +304,12 @@ export function gitContextLabel(context: AgentGitContext): string {
     case 'file': {
       const slash = Math.max(context.path.lastIndexOf('/'), context.path.lastIndexOf('\\'))
       return slash >= 0 ? context.path.slice(slash + 1) : context.path
+    }
+    case 'folder': {
+      const normalized = normalizeFolderPath(context.path)
+      const slash = normalized.lastIndexOf('/')
+      const name = slash >= 0 ? normalized.slice(slash + 1) : normalized
+      return name ? `${name}/` : '/'
     }
     case 'diff': {
       const slash = Math.max(context.path.lastIndexOf('/'), context.path.lastIndexOf('\\'))
@@ -351,6 +365,8 @@ export function gitContextDetail(context: AgentGitContext): string {
     }
     case 'file':
       return context.originalPath ? `Changed file ${context.path}\nRenamed from: ${context.originalPath}` : `Changed file ${context.path}`
+    case 'folder':
+      return `Folder ${normalizeFolderPath(context.path)}/`
     case 'diff': {
       const oldRange = formatLineRange(context.oldStartLine, context.oldEndLine)
       const newRange = formatLineRange(context.newStartLine, context.newEndLine)
