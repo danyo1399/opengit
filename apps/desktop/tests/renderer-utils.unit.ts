@@ -69,6 +69,7 @@ import {
   DEFAULT_PREVIEW_FEATURES,
   DEFAULT_SETTINGS,
   PREVIEW_FEATURES,
+  ZOOM_BASE_FACTOR,
   ZOOM_LEVELS,
   addConflictExclusionPattern,
   conflictPreventionFor,
@@ -80,6 +81,7 @@ import {
   stepZoom,
   validIssuesScope,
   validZoom,
+  zoomToFactor,
 } from '../src/shared/settings'
 import { parseOpenTabs, snapshotOpenTabs } from '../src/shared/openTabs'
 
@@ -594,22 +596,44 @@ describe('reading pull requests', () => {
 
 describe('zoom settings', () => {
   it('steps through the zoom levels and stops at either end', () => {
+    expect(ZOOM_LEVELS.slice(0, 4)).toEqual([50, 60, 70, 80])
     expect(stepZoom(100, 1)).toBe(110)
     expect(stepZoom(150, 1)).toBe(175)
     expect(stepZoom(150, -1)).toBe(140)
+    expect(stepZoom(80, -1)).toBe(70)
+    expect(stepZoom(70, -1)).toBe(60)
+    expect(stepZoom(60, -1)).toBe(50)
+    expect(stepZoom(50, -1)).toBe(50)
     expect(stepZoom(ZOOM_LEVELS[0], -1)).toBe(ZOOM_LEVELS[0])
     expect(stepZoom(ZOOM_LEVELS[ZOOM_LEVELS.length - 1], 1)).toBe(ZOOM_LEVELS[ZOOM_LEVELS.length - 1])
   })
 
   it('keeps stored zooms within range and falls back to the default otherwise', () => {
+    expect(validZoom(50)).toBe(50)
+    expect(validZoom(60)).toBe(60)
+    expect(validZoom(70)).toBe(70)
     expect(validZoom(80)).toBe(80)
     expect(validZoom(150)).toBe(150)
     expect(validZoom(300)).toBe(300)
-    expect(validZoom(50)).toBe(DEFAULT_SETTINGS.zoom)
+    expect(validZoom(40)).toBe(DEFAULT_SETTINGS.zoom)
     expect(validZoom(500)).toBe(DEFAULT_SETTINGS.zoom)
     expect(validZoom(Number.NaN)).toBe(DEFAULT_SETTINGS.zoom)
     expect(validZoom('150')).toBe(DEFAULT_SETTINGS.zoom)
     expect(validZoom(undefined)).toBe(DEFAULT_SETTINGS.zoom)
+  })
+
+  it('scales zoom percentages around the 110% baseline factor', () => {
+    expect(zoomToFactor(100)).toBe(ZOOM_BASE_FACTOR)
+    expect(zoomToFactor(100)).toBe(1.1)
+    expect(zoomToFactor(50)).toBe(0.55)
+    expect(zoomToFactor(60)).toBe(0.66)
+    expect(zoomToFactor(70)).toBe(0.77)
+    expect(zoomToFactor(110)).toBe(1.21)
+    expect(zoomToFactor(150)).toBe(1.65)
+    expect(zoomToFactor(300)).toBe(3.3)
+    expect(zoomToFactor(40)).toBe(1.1)
+    expect(zoomToFactor(500)).toBe(1.1)
+    expect(zoomToFactor(Number.NaN)).toBe(1.1)
   })
 })
 

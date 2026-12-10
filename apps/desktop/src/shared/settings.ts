@@ -487,7 +487,15 @@ export function slugifyProviderId(name: string, existing: ReadonlySet<string>): 
 }
 
 /** The zooms the window can be at, in percent, smallest first. */
-export const ZOOM_LEVELS: readonly number[] = [80, 90, 100, 110, 120, 130, 140, 150, 175, 200, 250, 300]
+export const ZOOM_LEVELS: readonly number[] = [50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 175, 200, 250, 300]
+
+/** Chromium zoom factor applied at 100% so the former 110% size is the new 100% baseline. */
+export const ZOOM_BASE_FACTOR = 1.1
+
+/** Convert a zoom percentage setting into the Chromium zoom factor to apply. */
+export function zoomToFactor(zoom: number): number {
+  return Number(((validZoom(zoom) / 100) * ZOOM_BASE_FACTOR).toFixed(4))
+}
 
 /** The zoom one step in or out of `current`, which stays where it is at either end. */
 export function stepZoom(current: number, direction: 1 | -1): number {

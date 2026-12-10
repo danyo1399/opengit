@@ -171,7 +171,7 @@ GitHub Releases (`.github/workflows/release.yml`) sign and notarize the macOS bu
 - An activity log, in a tab of its own: every operation on the repository, and what the app did,
   with the time, how long it took, and what went wrong.
 - A status bar along the bottom of the window, with the activity log, the keyboard shortcuts,
-  the zoom (80% to 300%, kept for the next start) and the version.
+  the zoom (50% to 300%, kept for the next start) and the version.
 - A diagnostic log on disk, for tracking down a bug: see [Diagnostic logs](#diagnostic-logs).
 - Profiles, each a set of preferences, recent repositories, favorites and open tabs of its own, with
   a name and an email it can keep in your global `.gitconfig`. Make and switch them from the

@@ -2,6 +2,7 @@ import { promises as fs } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
+import { zoomToFactor } from '../src/shared/settings'
 import { cleanupFixtures, createFixture } from './fixture'
 import { launchApp, waitFor, type LaunchedApp } from './harness'
 
@@ -69,18 +70,30 @@ describe('the status bar', () => {
     const { page } = app
     await page.getByTestId('welcome-view').waitFor()
     expect(await zoomLabel(page)).toBe('100%')
+    await waitFor(() => zoomFactor(app!), (factor) => Math.abs(factor - zoomToFactor(100)) < 0.001, 'the window at 100% baseline (1.1x)')
 
     // The menu rises above the bar, the zoom it is at checked, and picks another.
     await page.getByTestId('status-zoom').click()
     const menu = page.getByRole('menu')
     const items = await menu.getByRole('menuitem').allInnerTexts()
-    expect(items.map((item) => item.trim())).toEqual(['300%', '250%', '200%', '175%', '150%', '140%', '130%', '120%', '110%', '100%', '90%', '80%'])
+    expect(items.map((item) => item.trim())).toEqual(['300%', '250%', '200%', '175%', '150%', '140%', '130%', '120%', '110%', '100%', '90%', '80%', '70%', '60%', '50%'])
     const menuBox = await menu.boundingBox()
     const barBox = await page.getByTestId('status-bar').boundingBox()
     expect(menuBox!.y + menuBox!.height).toBeLessThanOrEqual(barBox!.y)
     await menu.getByRole('menuitem', { name: '150%' }).click()
-    await waitFor(() => zoomFactor(app!), (factor) => Math.abs(factor - 1.5) < 0.001, 'the window at 150%')
+    await waitFor(() => zoomFactor(app!), (factor) => Math.abs(factor - zoomToFactor(150)) < 0.001, 'the window at 150%')
     expect(await zoomLabel(page)).toBe('150%')
+
+    // Newly added lower zoom levels (70%, 60%, 50%) are selectable from the menu.
+    await page.getByTestId('status-zoom').click()
+    await page.getByRole('menu').getByRole('menuitem', { name: '50%', exact: true }).click()
+    await waitFor(() => zoomFactor(app!), (factor) => Math.abs(factor - zoomToFactor(50)) < 0.001, 'the window at 50%')
+    expect(await zoomLabel(page)).toBe('50%')
+
+    // Reset back to 150% via menu before stepping, or step from 150% via menu.
+    await page.getByTestId('status-zoom').click()
+    await page.getByRole('menu').getByRole('menuitem', { name: '150%', exact: true }).click()
+    await waitFor(() => zoomFactor(app!), (factor) => Math.abs(factor - zoomToFactor(150)) < 0.001, 'the window back at 150%')
 
     // The keys step through the same zooms, wherever the focus is — including inside a dialog's text field.
     await page.getByTestId('status-bar').getByRole('button', { name: 'Keyboard shortcuts' }).click()
@@ -92,24 +105,24 @@ describe('the status bar', () => {
     await page.keyboard.press('ControlOrMeta+-')
     await page.keyboard.press('ControlOrMeta+-')
     await waitFor(() => zoomLabel(page), (label) => label === '140%', 'the zoom two steps out')
-    await waitFor(() => zoomFactor(app!), (factor) => Math.abs(factor - 1.4) < 0.001, 'the window at 140%')
+    await waitFor(() => zoomFactor(app!), (factor) => Math.abs(factor - zoomToFactor(140)) < 0.001, 'the window at 140%')
 
     // The application menu's items zoom as well.
     await app.electron.evaluate(({ BrowserWindow, Menu }) => {
       Menu.getApplicationMenu()!.getMenuItemById('view')!.submenu!.items.find((item) => item.label === 'Actual Size')!.click(undefined as never, BrowserWindow.getAllWindows()[0], BrowserWindow.getAllWindows()[0].webContents)
     })
     await waitFor(() => zoomLabel(page), (label) => label === '100%', 'the zoom reset from the menu')
-    await waitFor(() => zoomFactor(app!), (factor) => Math.abs(factor - 1) < 0.001, 'the window back at 100%')
+    await waitFor(() => zoomFactor(app!), (factor) => Math.abs(factor - zoomToFactor(100)) < 0.001, 'the window back at 100%')
 
     // The zoom is a setting: the next start comes up at it.
     await page.keyboard.press('ControlOrMeta+=')
     await waitFor(() => zoomLabel(page), (label) => label === '110%', 'the zoom one step in')
-    await waitFor(() => zoomFactor(app!), (factor) => Math.abs(factor - 1.1) < 0.001, 'the window at 110% before restart')
+    await waitFor(() => zoomFactor(app!), (factor) => Math.abs(factor - zoomToFactor(110)) < 0.001, 'the window at 110% before restart')
     await app.close()
     app = await launchApp({ userDataDir })
     await app.page.getByTestId('welcome-view').waitFor()
     expect(await zoomLabel(app.page)).toBe('110%')
-    await waitFor(() => zoomFactor(app!), (factor) => Math.abs(factor - 1.1) < 0.001, 'the window at 110% again')
+    await waitFor(() => zoomFactor(app!), (factor) => Math.abs(factor - zoomToFactor(110)) < 0.001, 'the window at 110% again')
     await app.close()
     app = null
     await fs.rm(userDataDir, { recursive: true, force: true })

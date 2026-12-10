@@ -16,6 +16,7 @@ import {
   validIssuesScope,
   validZoom,
   visibleGraphColumnCount,
+  zoomToFactor,
   type SettingsPatch,
 } from '../shared/settings'
 import type { AiSettings, AppSettings, ThemeId } from '../shared/types'
@@ -161,10 +162,11 @@ export async function updateSettings(patch: SettingsPatch): Promise<AppSettings>
   return next
 }
 
-/** Zoom the windows' pages to `zoom` percent: every window's, unless some are named. */
+/** Zoom the windows' pages to `zoom` percent (scaled from `ZOOM_BASE_FACTOR`): every window's, unless some are named. */
 export function applyZoom(zoom: number, windows: BrowserWindow[] = BrowserWindow.getAllWindows()): void {
+  const factor = zoomToFactor(zoom)
   for (const window of windows) {
-    if (!window.isDestroyed()) window.webContents.setZoomFactor(validZoom(zoom) / 100)
+    if (!window.isDestroyed()) window.webContents.setZoomFactor(factor)
   }
 }
 

@@ -4,7 +4,7 @@ import path from 'node:path'
 import { startApi, type ApiHandle } from './api'
 import { installMenu } from './menu'
 import { applyZoom, loadSettings } from './settings'
-import { themeBackgroundColor } from '../shared/settings'
+import { themeBackgroundColor, zoomToFactor } from '../shared/settings'
 import { activeProfile, baseDataDir, currentWindowTitle, locateProfiles, markRunning } from './profiles'
 import { watchLinks } from './links'
 import { flushLogs, installFetchLogging, installGitLogging, installProcessLogging, logger, logsFolderUnder, startLogging } from './log'
@@ -86,7 +86,7 @@ function attachWindowStartupGuard(window: BrowserWindow): () => void {
  */
 const hidden = process.env.OPENGIT_HIDDEN_WINDOW === '1'
 
-function createWindow(backgroundColor: string): BrowserWindow {
+function createWindow(backgroundColor: string, initialZoom: number): BrowserWindow {
   const window = new BrowserWindow({
     width: 1440,
     height: 900,
@@ -100,6 +100,7 @@ function createWindow(backgroundColor: string): BrowserWindow {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
+      zoomFactor: zoomToFactor(initialZoom),
       // A window that is never shown would otherwise have its timers and animation frames held back,
       // and the commit graph is drawn in an animation frame.
       backgroundThrottling: !hidden,
@@ -185,11 +186,11 @@ async function main(): Promise<void> {
   })
   installMenu()
   const initialSettings = await loadSettings()
-  createWindow(themeBackgroundColor(initialSettings.theme))
+  createWindow(themeBackgroundColor(initialSettings.theme), initialSettings.zoom)
   log.info('started', { startupMs: Math.round(performance.now()) })
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
-      void loadSettings().then((settings) => createWindow(themeBackgroundColor(settings.theme)))
+      void loadSettings().then((settings) => createWindow(themeBackgroundColor(settings.theme), settings.zoom))
     }
   })
 }
