@@ -10,7 +10,7 @@ import type { IssueDetails, IssueEditOptions, UpdateIssueInput } from '@shared/t
 import { api, errorMessage } from '@renderer/api/client'
 import { MarkdownView } from '@renderer/components/code/MarkdownView'
 import { AssigneeAvatar, AssigneePicker, LabelPicker, ProviderIcon } from '@renderer/components/issues/IssueEditControls'
-import { triageIssueWithAgent } from '@renderer/state/actions/agents'
+import { assignIssueToAgent, triageIssueWithAgent } from '@renderer/state/actions/agents'
 import { checkout } from '@renderer/state/actions/branch'
 import { createBranchForIssue } from '@renderer/state/actions/github'
 import { copyText } from '@renderer/state/actions/repository'
@@ -790,6 +790,16 @@ export function IssueView({ number, issueKey: key, tracker }: { number: number; 
                 data-testid="issue-triage-agent"
               >
                 Triage with agent
+              </Button>
+              <Button
+                size="sm"
+                block
+                icon={Bot}
+                disabled={!source}
+                onClick={() => source && void assignIssueToAgent(store, { issue, details: issue, provider: source.kind })}
+                data-testid="issue-assign-agent"
+              >
+                Assign to agent
               </Button>
             </div>
           </aside>

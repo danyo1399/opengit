@@ -5,7 +5,7 @@ import type { Issue, PullRequest, RecentRepo } from '@shared/types'
 import { api, errorMessage } from '@renderer/api/client'
 import { MyIssuesTab } from '@renderer/components/launchpad/MyIssuesTab'
 import { MyPullRequestsView } from '@renderer/components/launchpad/MyPullRequestsView'
-import { triageIssueWithAgent } from '@renderer/state/actions/agents'
+import { assignIssueToAgent, triageIssueWithAgent } from '@renderer/state/actions/agents'
 import { checkoutPullRequest, createBranchForIssue, openOnGitHub } from '@renderer/state/actions/github'
 import { copyText, openRepository } from '@renderer/state/actions/repository'
 import { useApp } from '@renderer/state/appStore'
@@ -584,6 +584,17 @@ export function LaunchpadView() {
     await triageIssueWithAgent(store, { issue: item.issue, provider: item.provider.kind, repoSlug })
   }
 
+  const assignFromCard = async (item: LaunchpadIssueItem) => {
+    const targetRepo = item.localRepo ?? recentRepos[0]
+    if (!targetRepo) return
+    const tab = await openRepo(targetRepo.path)
+    const store = tab?.kind === 'repo' ? useApp.getState().repoStores[tab.repoPath] : undefined
+    if (!store) return
+    if (!store.getState().loaded) await store.getState().init()
+    const repoSlug = item.provider.tracker ? undefined : extractIssueRepo(item.issue, item.provider.kind).slug || undefined
+    await assignIssueToAgent(store, { issue: item.issue, provider: item.provider.kind, repoSlug })
+  }
+
   const issueCardMenu = (item: LaunchpadIssueItem): MenuItem[] => [
     {
       label: 'View in OpenGit',
@@ -594,6 +605,11 @@ export function LaunchpadView() {
       label: 'Triage with agent…',
       disabled: !item.localRepo && recentRepos.length === 0,
       onSelect: () => void triageFromCard(item),
+    },
+    {
+      label: 'Assign to agent…',
+      disabled: !item.localRepo && recentRepos.length === 0,
+      onSelect: () => void assignFromCard(item),
     },
     {
       label: 'Create a branch',

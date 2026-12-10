@@ -8,7 +8,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { Plus, Search } from 'lucide-react'
 import type { Issue } from '@shared/types'
 import { errorMessage } from '@renderer/api/client'
-import { triageIssueWithAgent } from '@renderer/state/actions/agents'
+import { assignIssueToAgent, triageIssueWithAgent } from '@renderer/state/actions/agents'
 import { createBranchForIssue, openOnGitHub } from '@renderer/state/actions/github'
 import { useApp } from '@renderer/state/appStore'
 import { useTracker } from '@renderer/state/forge'
@@ -110,6 +110,7 @@ export function TrackerSection({ tracker, refreshKey = 0 }: { tracker: Tracker; 
   const show = (issue: Issue): void => store.getState().openView({ kind: 'issue', number: issue.number, key: issue.id ?? issue.key, tracker: kind })
   const menu = (issue: Issue) => [
     { label: 'Triage with agent…', onSelect: () => void triageIssueWithAgent(store, { issue, provider: kind }) },
+    { label: 'Assign to agent…', onSelect: () => void assignIssueToAgent(store, { issue, provider: kind }) },
     { label: 'Create a branch for this issue', onSelect: () => void createBranchForIssue(store, issue) },
     { label: 'Open in browser', onSelect: () => openOnGitHub(issue.url) },
     { label: 'Copy link', onSelect: () => void navigator.clipboard.writeText(issue.url) },

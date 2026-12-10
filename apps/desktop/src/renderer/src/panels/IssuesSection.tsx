@@ -7,7 +7,7 @@ import { nextDuplicateFilterName, normalizeGitHubFilterRepoKey } from '@shared/g
 import { api, errorMessage, useAppEvent } from '@renderer/api/client'
 import { GitHubIssueFilterDialog } from '@renderer/components/github/GitHubIssueFilterDialog'
 import { ManageGitHubIssueFiltersDialog } from '@renderer/components/github/ManageGitHubIssueFiltersDialog'
-import { triageIssueWithAgent } from '@renderer/state/actions/agents'
+import { assignIssueToAgent, triageIssueWithAgent } from '@renderer/state/actions/agents'
 import { createBranchForIssue, openOnGitHub } from '@renderer/state/actions/github'
 import { useApp } from '@renderer/state/appStore'
 import { forgeKind, hasIssues, isGitHub, listWords, useForge, type ForgeApi } from '@renderer/state/forge'
@@ -432,7 +432,10 @@ export function IssuesSection({ refreshKey = 0 }: { refreshKey?: number } = {}) 
     const provider = forgeKind(forge)
     return [
       ...(provider && provider !== 'bitbucket'
-        ? [{ label: 'Triage with agent…', onSelect: () => void triageIssueWithAgent(store, { issue, provider, repoSlug: slug || undefined }) }]
+        ? [
+            { label: 'Triage with agent…', onSelect: () => void triageIssueWithAgent(store, { issue, provider, repoSlug: slug || undefined }) },
+            { label: 'Assign to agent…', onSelect: () => void assignIssueToAgent(store, { issue, provider, repoSlug: slug || undefined }) },
+          ]
         : []),
       { label: 'Create a branch for this issue', onSelect: () => void createBranchForIssue(store, issue) },
       { label: 'Open in browser', onSelect: () => openOnGitHub(issue.url) },

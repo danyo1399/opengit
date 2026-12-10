@@ -5,9 +5,10 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { parseConflicts } from '@opengit/core'
-import { createAiApi, fallbackSessionMeta, matchEndOf, parseAgentSessionMeta, parseConflictProposal, sanitizeBranchName, unfence } from '../src/main/ai'
+import { createAiApi, fallbackSessionMeta, ISSUE_SUMMARY_SYSTEM, matchEndOf, parseAgentSessionMeta, parseConflictProposal, sanitizeBranchName, unfence } from '../src/main/ai'
 import { createPiBackend } from '../src/main/piBackend'
 import { applyAiPromptOverrides, formatAiCustomInstructions, hasPromptPreset, togglePromptPreset } from '../src/shared/aiPrompts'
+import { MAX_AI_SUMMARY_CHARS } from '../src/shared/issueAssign'
 import { DEFAULT_SETTINGS } from '../src/shared/settings'
 import type { AiSettings } from '../src/shared/types'
 
@@ -1427,5 +1428,129 @@ describe('reasoning effort configuration for AI tasks', () => {
     const customThinker = models.find((m) => m.provider === 'openai' && m.id === 'custom-thinker')
     expect(customThinker?.reasoning).toBe(true)
     expect(customThinker?.reasoningLevels).toEqual(['off', 'minimal', 'low', 'medium', 'high'])
+  })
+})
+
+describe('summarizeIssue', () => {
+  it('skips silently with unconfigured when no AI provider is configured', async () => {
+    let called = false
+    await startEndpoint(() => {
+      called = true
+      return { body: '' }
+    })
+
+    const ai: AiSettings = { providers: [], defaultModel: null, chatModel: null }
+    const backend = await makeBackend(ai)
+    const api = createAiApi({
+      backend,
+      loadSettings: async () => ({ ...DEFAULT_SETTINGS, ai }),
+      saveSettings: async () => {},
+    })
+
+    const result = await api.summarizeIssue({
+      provider: 'GitHub',
+      ref: '#7',
+      title: 'Fix login',
+      body: 'Details',
+      comments: [],
+    })
+
+    expect(result).toEqual({ status: 'unconfigured' })
+    expect(called).toBe(false)
+  })
+
+  it('sends issue contents with URL-forbidding system prompt, bounds output, and handles failures cleanly', async () => {
+    const requests: Record<string, unknown>[] = []
+    let mode: 'normal' | 'oversized' | 'fail' = 'normal'
+    const url = await startEndpoint((body) => {
+      requests.push(body)
+      if (mode === 'fail') {
+        return { status: 500, contentType: 'application/json', body: '{"error":"boom"}' }
+      }
+      const text =
+        mode === 'oversized'
+          ? 'Summary '.repeat(300)
+          : '- Build theme toggle in Preferences\n- Acceptance: persists across restarts\n- Areas: settings.ts, PreferencesView.tsx'
+      return {
+        body: sseChunks([
+          { choices: [{ index: 0, delta: { role: 'assistant', content: text }, finish_reason: null }] },
+          { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] },
+        ]),
+      }
+    })
+
+    const ai: AiSettings = {
+      providers: [
+        {
+          id: 'local',
+          name: 'Local',
+          kind: 'custom',
+          enabled: true,
+          api: 'openai-completions',
+          baseUrl: url,
+          apiKey: '',
+          models: [{ id: 'stand-in', name: 'Stand-in', images: false }],
+        },
+      ],
+      defaultModel: { provider: 'local', id: 'stand-in' },
+      chatModel: null,
+    }
+    const backend = await makeBackend(ai)
+    const api = createAiApi({
+      backend,
+      loadSettings: async () => ({ ...DEFAULT_SETTINGS, ai }),
+      saveSettings: async () => {},
+    })
+
+    const okResult = await api.summarizeIssue({
+      provider: 'GitHub',
+      ref: '#42',
+      title: 'Add theme toggle',
+      labels: ['ui'],
+      body: 'Users want a dark/light switch.',
+      comments: [
+        { author: 'bob', createdAt: 20, body: 'Persist in settings.' },
+        { author: 'ada', createdAt: 10, body: 'Start with Preferences.' },
+      ],
+    })
+
+    expect(okResult).toEqual({
+      status: 'ok',
+      summary: '- Build theme toggle in Preferences\n- Acceptance: persists across restarts\n- Areas: settings.ts, PreferencesView.tsx',
+    })
+    expect(requests).toHaveLength(1)
+    const messages = requests[0].messages as { role?: string; content?: string }[]
+    const systemPrompt = messages.find((m) => m.role === 'system')?.content ?? ''
+    const userPrompt = messages.find((m) => m.role === 'user')?.content ?? ''
+    expect(systemPrompt).toBe(ISSUE_SUMMARY_SYSTEM)
+    expect(systemPrompt.toLowerCase()).toContain('do not include the issue url')
+    expect(userPrompt).toContain('Add theme toggle')
+    expect(userPrompt).toContain('Users want a dark/light switch.')
+    expect(userPrompt.indexOf('ada:')).toBeLessThan(userPrompt.indexOf('bob:'))
+
+    mode = 'oversized'
+    const boundedResult = await api.summarizeIssue({
+      provider: 'GitHub',
+      ref: '#42',
+      title: 'Add theme toggle',
+      body: 'Long thread',
+    })
+    expect(boundedResult.status).toBe('ok')
+    if (boundedResult.status === 'ok') {
+      expect(boundedResult.summary.length).toBeLessThanOrEqual(MAX_AI_SUMMARY_CHARS)
+      expect(boundedResult.summary.endsWith('…')).toBe(true)
+    }
+
+    mode = 'fail'
+    const failResult = await api.summarizeIssue({
+      provider: 'GitHub',
+      ref: '#42',
+      title: 'Add theme toggle',
+      body: 'Long thread',
+    })
+    expect(failResult.status).toBe('failed')
+    if (failResult.status === 'failed') {
+      expect(failResult.reason.length).toBeGreaterThan(0)
+    }
   })
 })

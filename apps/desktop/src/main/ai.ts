@@ -13,6 +13,7 @@ import { cleanSessionTitle, taskSlug } from '../shared/agents'
 import { generateWorkspaceName } from '../shared/agentNames'
 import { applyAiPromptOverrides } from '../shared/aiPrompts'
 import type { AgentSessionMeta, AiApi } from '../shared/api'
+import { boundAiSummary, buildIssueSummaryRequest } from '../shared/issueAssign'
 import { isAiConfigured } from '../shared/settings'
 import type { AiConfidence, AiConflictProposal, AiHunkProposal, AiModelRef, AiSettings, AppSettings } from '../shared/types'
 import type { AiBackend } from './aiBackend'
@@ -336,6 +337,9 @@ function conflictPromptSnippet(parse: ConflictParse, targetIndex: number): strin
 
 export const SESSION_META_SYSTEM =
   'You name coding agent sessions and git branches. Reply with JSON only: {"sessionName":"...","branchName":"..."} (omit branchName if not requested). sessionName must be a concise 2-6 word title in plain text (at most 50 characters, no quotes or markdown). branchName must be a valid lowercase git branch slug (2-5 words, letters/digits/hyphens with at most one "/" prefix like feat/ or fix/, at most 48 characters).'
+
+export const ISSUE_SUMMARY_SYSTEM =
+  'You summarize software issues into a concise task brief for a coding agent. Cover what to build or fix, acceptance criteria, and likely affected areas when discernible from the issue. Write concise plain markdown (at most 1500 characters). Reply with the task brief only: no preamble, no sign-off, and do not include the issue URL (the application adds the link separately).'
 
 /** Normalize a candidate string into a safe, git-valid lowercase branch name, or '' if unusable. */
 export function sanitizeBranchName(raw: string): string {
@@ -669,6 +673,25 @@ export function createAiApi(context: AiContext): AiApi {
           }
         },
       )
+    },
+
+    async summarizeIssue(input) {
+      const ai = await aiOf()
+      if (!isAiConfigured(ai)) return { status: 'unconfigured' }
+      const resolved = await context.backend.resolveModel()
+      if (!resolved) return { status: 'unconfigured' }
+      try {
+        const result = await context.backend.complete({
+          system: ISSUE_SUMMARY_SYSTEM,
+          prompt: buildIssueSummaryRequest(input),
+          timeoutMs: TIMEOUT_MS,
+        })
+        const summary = boundAiSummary(result.text)
+        if (!summary) return { status: 'failed', reason: 'Empty summary returned by AI.' }
+        return { status: 'ok', summary }
+      } catch (error) {
+        return { status: 'failed', reason: error instanceof Error ? error.message : String(error) }
+      }
     },
   }
 }

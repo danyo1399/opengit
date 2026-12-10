@@ -16,7 +16,7 @@ import {
 } from 'lucide-react'
 import type { RecentRepo } from '@shared/types'
 import { checkout } from '@renderer/state/actions/branch'
-import { triageIssueWithAgent } from '@renderer/state/actions/agents'
+import { assignIssueToAgent, triageIssueWithAgent } from '@renderer/state/actions/agents'
 import { createBranchForIssue, openOnGitHub } from '@renderer/state/actions/github'
 import { copyText } from '@renderer/state/actions/repository'
 import { useApp } from '@renderer/state/appStore'
@@ -190,6 +190,13 @@ export function MyIssuesTab({
     await triageIssueWithAgent(store, { issue: item.issue, provider: item.provider.kind, repoSlug })
   }
 
+  const assignInRepo = async (item: LaunchpadIssueItem, repoPath: string) => {
+    const store = await openRepoStore(repoPath)
+    if (!store) return
+    const repoSlug = item.provider.tracker ? undefined : extractIssueRepo(item.issue, item.provider.kind).slug || undefined
+    await assignIssueToAgent(store, { issue: item.issue, provider: item.provider.kind, repoSlug })
+  }
+
   const checkoutMatchedBranch = async (item: LaunchpadIssueItem) => {
     if (!item.localRepo || !item.matchedBranch) return
     const store = await openRepoStore(item.localRepo.path)
@@ -255,6 +262,24 @@ export function MyIssuesTab({
             },
           }
 
+    const assignItem: MenuItem =
+      !item.localRepo && recentRepos.length > 1
+        ? {
+            label: 'Assign to agent…',
+            submenu: recentRepos.map((repo) => ({
+              label: repo.name,
+              onSelect: () => void assignInRepo(item, repo.path),
+            })),
+          }
+        : {
+            label: 'Assign to agent…',
+            disabled: !canBranch,
+            onSelect: () => {
+              const target = item.localRepo?.path ?? recentRepos[0]?.path
+              if (target) void assignInRepo(item, target)
+            },
+          }
+
     const menu: MenuItem[] = [
       {
         label: 'View in OpenGit',
@@ -272,6 +297,7 @@ export function MyIssuesTab({
 
     menu.push(
       triageItem,
+      assignItem,
       createBranchItem,
       { type: 'separator' },
       {

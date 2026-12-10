@@ -23,6 +23,12 @@ import { agentStatusArgs, resumedAgentStatus, type AgentHooks } from '@shared/ag
 import { azureOrgName, sameAzureOrganization } from '@shared/azure'
 import { hostOf } from '@shared/github'
 import {
+  assignBranchForIssue,
+  assignSessionName,
+  buildIssueAssignPrompt,
+  ISSUE_SUMMARY_FALLBACK_NOTICE,
+} from '@shared/issueAssign'
+import {
   buildIssueTriagePrompt,
   issueRefLabel,
   preferencesAuthHint,
@@ -32,7 +38,8 @@ import {
   uniqueBranchName,
   type IssueProviderKind,
 } from '@shared/issueTriage'
-import type { AgentSessionMeta, StagedSessionFiles } from '@shared/api'
+import { isAiConfigured } from '@shared/settings'
+import type { AgentSessionMeta, StagedSessionFiles, SummarizeIssueResult } from '@shared/api'
 import type { AgentInfo, Issue, IssueDetails, SavedAgentSession } from '@shared/types'
 import { api, errorMessage } from '@renderer/api/client'
 import { StartAgentSessionBody, type SessionDialogDraft } from '@renderer/panels/StartAgentSessionBody'
@@ -692,4 +699,129 @@ export async function triageIssueWithAgent(store: StoreApi<RepoState>, options: 
     },
     contextNotice,
   })
+}
+
+export type AssignIssueOptions = TriageIssueOptions
+
+let preparingIssueAssign = false
+
+/** Load full issue description and comments when an entry point only has list-level data. Non-fatal on failure. */
+async function fetchIssueDetails(
+  repoPath: string,
+  provider: IssueProviderKind,
+  issue: Issue,
+  repoSlug?: string,
+): Promise<IssueDetails | undefined> {
+  try {
+    if (provider === 'jira') {
+      const key = issue.key?.trim() || issue.id?.trim()
+      return key ? await api.jira.viewWorkItem(key) : undefined
+    }
+    if (provider === 'trello') {
+      const id = issue.id?.trim() || issue.key?.trim()
+      return id ? await api.trello.viewCard(id) : undefined
+    }
+    if (issue.number <= 0) return undefined
+    if (repoSlug) {
+      const info = await forgeInfoOf(repoPath).catch(() => null)
+      if (info?.slug && info.slug.toLowerCase() !== repoSlug.toLowerCase()) return undefined
+    }
+    if (provider === 'github') return await api.github.viewIssue(repoPath, issue.number)
+    if (provider === 'gitlab') return await api.gitlab.viewIssue(repoPath, issue.number)
+    if (provider === 'azure') return await api.azure.viewIssue(repoPath, issue.number)
+    return undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** Open the agent session dialog pre-filled to implement the work described in `options.issue`. */
+export async function assignIssueToAgent(store: StoreApi<RepoState>, options: AssignIssueOptions): Promise<void> {
+  if (preparingIssueAssign) return
+  preparingIssueAssign = true
+
+  let dialogOptions: StartAgentSessionOptions | null = null
+  try {
+    const repoPath = store.getState().path
+    let repoSlug = options.repoSlug?.trim() || undefined
+    if (!repoSlug && (options.provider === 'github' || options.provider === 'gitlab' || options.provider === 'azure')) {
+      const info = await forgeInfoOf(repoPath).catch(() => null)
+      repoSlug = info?.slug || undefined
+    }
+
+    const [details, hasPrefsToken] = await Promise.all([
+      options.details ? Promise.resolve(options.details) : fetchIssueDetails(repoPath, options.provider, options.issue, repoSlug),
+      usesPreferencesAuth(options.provider, repoSlug, options.issue.url),
+    ])
+
+    const ref = issueRefLabel(options.issue)
+    let aiSummary: string | undefined
+    if (details !== undefined && isAiConfigured(useApp.getState().settings.ai)) {
+      let progressToastId: number | null = null
+      const progressTimer = window.setTimeout(() => {
+        progressToastId = useUi.getState().pushToast({
+          kind: 'info',
+          message: `Summarizing ${ref}…`,
+          sticky: true,
+        })
+      }, 250)
+      try {
+        const result = await api.ai
+          .summarizeIssue({
+            provider: providerDisplayName(options.provider),
+            ref,
+            title: options.issue.title,
+            labels: options.issue.labels,
+            body: details.body,
+            comments: details.comments.map((comment) => ({
+              author: comment.author,
+              createdAt: comment.createdAt,
+              body: comment.body,
+            })),
+          })
+          .catch((error): SummarizeIssueResult => ({ status: 'failed', reason: errorMessage(error) }))
+        if (result.status === 'ok') {
+          aiSummary = result.summary
+        } else if (result.status === 'failed') {
+          toast('warning', ISSUE_SUMMARY_FALLBACK_NOTICE)
+        }
+      } finally {
+        window.clearTimeout(progressTimer)
+        if (progressToastId !== null) useUi.getState().dismissToast(progressToastId)
+      }
+    }
+
+    const initialPrompt = buildIssueAssignPrompt(
+      {
+        issue: options.issue,
+        details,
+        provider: options.provider,
+        repoSlug,
+      },
+      aiSummary,
+    )
+    const initialNewBranch = assignBranchForIssue(options.issue)
+    const initialSessionName = assignSessionName(options.issue)
+    const contextNotice = preferencesAuthHint(options.provider, hasPrefsToken)
+
+    dialogOptions = {
+      title: `Assign ${ref} to agent`,
+      submitLabel: 'Start Session',
+      initialPrompt,
+      initialSessionName,
+      initialNewBranch,
+      issueContext: {
+        ref,
+        title: options.issue.title,
+        provider: providerDisplayName(options.provider),
+      },
+      contextNotice,
+    }
+  } finally {
+    preparingIssueAssign = false
+  }
+
+  if (dialogOptions) {
+    await startAgentSession(store, dialogOptions)
+  }
 }

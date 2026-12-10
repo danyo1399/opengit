@@ -153,6 +153,7 @@ that takes an account.
 | Agent merge conflicts | **Tested** | The merge tool: `workflows` "resolves a merge conflict in the merge tool and concludes the merge", and `gallery-merge` (4 tests). With an AI provider configured, the tool offers **Suggest a resolution**: `workflows` "suggests how to resolve a conflicted file from the AI endpoint … to be read, edited and saved as the resolution". |
 | Clean up agent worktrees | **Tested** | `agents` "shows every checkout with its agents in one place…". |
 | Live status from agent plugins | **Tested** | `agents` "an agent that can tell what it is doing is given what makes it, and what it tells is shown as it works": Claude Code is started with a settings file of the app's (`--settings`, beside whatever settings of the user's it reads) that makes it run a command of the app's at eight moments of its session, as its hooks reference documents them; the command leaves a note, read as it changes, and the session's row says: starting, on a task, the tool it is using and on what, waiting for permission or for the user, done with what it last said, failed and why, ended. What each note means: `apps/desktop/tests/agents.unit.ts`. The agent in the test is a stand-in that follows the documented contract; no real session was run, as that would be had on the user's own account. Only Claude Code: Codex documents hooks too, but under a flag, and was not at hand to check against; Cursor, Antigravity CLI, OpenCode and GitHub Copilot say nothing of any. For them a session is running while its shell is, as before. |
+| Assign issue to agent | **Tested** | `issue-assign` (3 tests): **Assign to agent…** (directly under **Triage with agent…** in the Issues, Jira, Trello, and Launchpad My Issues menus, and as a button beside it in the issue view; Bitbucket excluded) opens the agent session dialog pre-filled with the issue context strip, a deterministic unique branch (`issue-N-title-slug` or key-based), the issue title as the session name, and a prompt linking the issue. When an AI provider is configured, the issue description and oldest-first comments are summarized into a bounded task brief via a stand-in AI endpoint; when unconfigured or when the endpoint fails, it falls back deterministically to the verbatim issue contents (showing one non-blocking warning notice on failure, and omitting the description if detail fetching fails). Prompt formatting, truncation caps, branch naming, and summarization behavior: `apps/desktop/tests/issue-assign.unit.ts` and `apps/desktop/tests/ai.unit.ts`. Exercised against stand-in provider CLIs (`gh`, `acli`), a fake coding agent, and a stand-in AI endpoint; not exercised against real provider accounts or real AI endpoints. |
 
 ## Git providers
 
@@ -180,7 +181,7 @@ that takes an account.
 
 | | Count |
 | --- | --- |
-| Tested | 65 |
+| Tested | 66 |
 | Built, unverified | 0 |
 
 ### Nothing is built but unverified

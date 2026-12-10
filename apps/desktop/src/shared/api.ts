@@ -671,6 +671,20 @@ export interface StagedSessionFiles {
   promptFile?: string
 }
 
+export interface SummarizeIssueInput {
+  provider: string
+  ref: string
+  title: string
+  labels?: string[]
+  body?: string
+  comments?: { author: string; createdAt?: number; body: string }[]
+}
+
+export type SummarizeIssueResult =
+  | { status: 'ok'; summary: string }
+  | { status: 'unconfigured' }
+  | { status: 'failed'; reason: string }
+
 export interface AiApi {
   status(): Promise<AiStatus>
   /** Built-in providers available to add in Preferences. */
@@ -693,6 +707,7 @@ export interface AiApi {
     existingBranches?: string[]
     needBranch: boolean
   }): Promise<AgentSessionMeta>
+  summarizeIssue(input: SummarizeIssueInput): Promise<SummarizeIssueResult>
 }
 
 /** A shell started by the terminal panel. */
