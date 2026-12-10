@@ -70,6 +70,7 @@ const SERVICE_NAMES: Readonly<Record<string, string>> = {
   terminal: 'Terminal',
   repo: 'Repository',
   app: 'App',
+  liveServer: 'Live Server',
 }
 
 const PATH_FIRST_ARG_METHODS: ReadonlySet<string> = new Set([
@@ -175,6 +176,10 @@ export function describeCall(method: string, args: readonly unknown[], extended:
       return { scope: 'application', label: 'Created repository', detail: nameOf(args[0]) }
     case 'repo.clone':
       return { scope: 'application', label: 'Cloned repository', detail: `${String(args[0] ?? '')} into ${nameOf(args[1])}` }
+    case 'liveServer.start':
+      return { scope: 'repository', label: 'Live Server: Start', detail: nameOf(args[0]) }
+    case 'liveServer.stop':
+      return { scope: 'repository', label: 'Live Server: Stop', detail: nameOf(args[0]) }
     default:
       return null
   }

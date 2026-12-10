@@ -1,15 +1,18 @@
 /** The status bar along the bottom of the window: the repository sync button, the activity log, the shortcuts, the GitHub link, the zoom and the version. */
-import { useState } from 'react'
-import { Keyboard, RefreshCw, ScrollText, ZoomIn } from 'lucide-react'
+import { useState, type MouseEvent as ReactMouseEvent } from 'react'
+import { Copy, ExternalLink, Keyboard, Radio, RefreshCw, ScrollText, Square, ZoomIn } from 'lucide-react'
 import { useStore, type StoreApi } from 'zustand'
 import type { Remote, WorkingTreeStatus } from '@opengit/core'
 import { ZOOM_LEVELS } from '@shared/settings'
-import { api } from '@renderer/api/client'
+import { api, errorMessage } from '@renderer/api/client'
+import { buildPreviewUrl, isHtmlPath } from '@renderer/components/code/htmlUtils'
+import { liveServerForRepo, startLiveServer, stopLiveServer } from '@renderer/state/actions/liveServer'
 import { syncRepository } from '@renderer/state/actions/remote'
+import { copyText } from '@renderer/state/actions/repository'
 import { useActivity } from '@renderer/state/activityStore'
 import { useApp } from '@renderer/state/appStore'
 import type { RepoState } from '@renderer/state/repoStore'
-import { openDropup } from '@renderer/state/uiStore'
+import { openDropup, toast } from '@renderer/state/uiStore'
 import { IconButton } from '@renderer/ui/Button'
 import { shortcutLabel } from '@renderer/ui/Misc'
 import { cx } from '@renderer/util/cx'
@@ -97,6 +100,74 @@ function RepoSyncButton({ store }: { store: StoreApi<RepoState> }) {
   )
 }
 
+/** Built-in Live Server toggle on the left of the status bar for the active repository tab. */
+function LiveServerButton({ store }: { store: StoreApi<RepoState> }) {
+  const repoPath = useStore(store, (state) => state.path)
+  const view = useStore(store, (state) => state.view)
+  const liveServer = useApp((state) => liveServerForRepo(state.liveServers, repoPath))
+  const [busy, setBusy] = useState(false)
+
+  const activeHtmlFile = view?.kind === 'file' && !view.rev && isHtmlPath(view.path) ? view.path : undefined
+
+  const onToggle = async () => {
+    if (busy) return
+    setBusy(true)
+    try {
+      if (liveServer) await stopLiveServer(repoPath)
+      else await startLiveServer(repoPath, { openInBrowser: true, filePath: activeHtmlFile })
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const onContextMenu = (event: ReactMouseEvent<HTMLButtonElement>) => {
+    if (!liveServer) return
+    event.preventDefault()
+    const targetUrl = activeHtmlFile ? buildPreviewUrl(liveServer.url, activeHtmlFile) : liveServer.url
+    openDropup(event.currentTarget, [
+      {
+        label: 'Open in browser',
+        icon: <ExternalLink />,
+        onSelect: () => void api.app.openExternal(targetUrl).catch((error: unknown) => toast('error', 'Could not open in browser', errorMessage(error))),
+      },
+      {
+        label: 'Copy URL',
+        icon: <Copy />,
+        onSelect: () => void copyText(targetUrl, 'URL'),
+      },
+      { type: 'separator' },
+      {
+        label: 'Stop Live Server',
+        icon: <Square />,
+        onSelect: () => void stopLiveServer(repoPath),
+      },
+    ])
+  }
+
+  const tip = liveServer
+    ? `Live Server running at ${liveServer.url}\nClick to stop · Right-click for options`
+    : 'Start built-in Live Server on 127.0.0.1'
+
+  return (
+    <button
+      type="button"
+      className={cx('og-statusbar__item og-statusbar__live', liveServer && 'og-statusbar__live--active')}
+      aria-label={liveServer ? `Stop Live Server (Port ${liveServer.port})` : 'Go Live'}
+      aria-pressed={Boolean(liveServer)}
+      aria-busy={busy || undefined}
+      data-tip={tip}
+      data-testid="status-live-server"
+      disabled={busy}
+      onClick={() => void onToggle()}
+      onContextMenu={onContextMenu}
+    >
+      {liveServer && <span className="og-statusbar__live-dot" aria-hidden />}
+      <Radio aria-hidden />
+      <span className={cx(liveServer && 'mono')}>{liveServer ? `Port: ${liveServer.port}` : 'Go Live'}</span>
+    </button>
+  )
+}
+
 /** The zooms, largest first, the one the window is at checked. */
 function openZoomMenu(anchor: HTMLElement): void {
   const app = useApp.getState()
@@ -128,7 +199,12 @@ export function StatusBar() {
 
   return (
     <footer className="og-statusbar" data-testid="status-bar">
-      {repoStore && activeRepoPath && <RepoSyncButton key={activeRepoPath} store={repoStore} />}
+      {repoStore && activeRepoPath && (
+        <>
+          <RepoSyncButton key={activeRepoPath} store={repoStore} />
+          <LiveServerButton key={`live:${activeRepoPath}`} store={repoStore} />
+        </>
+      )}
       <div className="og-statusbar__spacer" />
       <span className="og-statusbar__activity">
         <IconButton icon={ScrollText} label="Activity log" tip={activityTip} size="sm" onClick={() => useApp.getState().showActivity()} />

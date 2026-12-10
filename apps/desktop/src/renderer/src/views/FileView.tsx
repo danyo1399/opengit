@@ -30,6 +30,8 @@ import {
   replaceMatch,
 } from '@renderer/components/code/editorSearch'
 import { isMarkdownPath, MarkdownView } from '@renderer/components/code/MarkdownView'
+import { HtmlView } from '@renderer/components/code/HtmlView'
+import { isHtmlPath } from '@renderer/components/code/htmlUtils'
 import { ImageView } from '@renderer/components/code/ImageView'
 import { dataUrlMeta, isRasterImagePath, isSvgPath, MAX_IMAGE_VIEW_BYTES, svgToDataUrl } from '@renderer/components/code/imageUtils'
 
@@ -62,6 +64,7 @@ export function FileView({ path, rev, line, editing }: { path: string; rev?: str
   const isRasterImage = isRasterImagePath(path)
   const isSvg = isSvgPath(path)
   const isMarkdown = isMarkdownPath(path)
+  const isHtml = isHtmlPath(path)
   const [content, setContent] = useState<FileContent | null>(null)
   const [imageUrl, setImageUrl] = useState<string | null>(null)
   // The file as of now, for the keyboard's save: its handler was made while the file might still be loading.
@@ -324,6 +327,7 @@ export function FileView({ path, rev, line, editing }: { path: string; rev?: str
     (withReplace = false) => {
       if (withReplace && !canEdit) return
       if (withReplace && !editingNow && canEdit) setMode('edit')
+      else if (!withReplace && isHtml && mode === 'preview') setMode('view')
       if (!findQuery && editingNow) {
         const sel = editorRef.current?.getSelection().text ?? ''
         if (sel && !sel.includes('\n')) setFindQuery(sel)
@@ -337,7 +341,7 @@ export function FileView({ path, rev, line, editing }: { path: string; rev?: str
         target?.select()
       })
     },
-    [canEdit, editingNow, findQuery],
+    [canEdit, editingNow, findQuery, isHtml, mode],
   )
 
   const closeFind = useCallback(() => {
@@ -650,7 +654,9 @@ export function FileView({ path, rev, line, editing }: { path: string; rev?: str
       <>
         {draft && (
           <div className="og-hint og-fileview__unsaved" data-testid="file-unsaved-note">
-            This file has changes that are not saved yet.
+            {isHtml && mode === 'preview'
+              ? 'This file has unsaved changes. Save the file to update the preview.'
+              : 'This file has changes that are not saved yet.'}
             <Button size="sm" onClick={() => setMode('edit')} data-testid="continue-editing">
               Continue editing
             </Button>
@@ -665,6 +671,14 @@ export function FileView({ path, rev, line, editing }: { path: string; rev?: str
                 Switch to Source to inspect the beginning of the file.
               </EmptyState>
             )
+          ) : isHtml ? (
+            <HtmlView
+              repoPath={repoPath}
+              path={path}
+              rev={rev}
+              source={draft?.text ?? normalizeEditorText(content.content)}
+              revision={worktreeChangeSeq}
+            />
           ) : (
             <MarkdownView
               // Edits not saved yet are shown as they stand, so the rendering can be read before saving.
@@ -784,11 +798,11 @@ export function FileView({ path, rev, line, editing }: { path: string; rev?: str
                 data-testid="file-add-to-chat"
               />
             )}
-            {(isMarkdown || isSvg) && !editingNow && content !== null && !content.binary && (
+            {(isMarkdown || isSvg || isHtml) && content !== null && !content.binary && (
               <SegmentedControl
-                label={isSvg ? 'SVG view' : 'Markdown view'}
+                label={isSvg ? 'SVG view' : isHtml ? 'HTML view' : 'Markdown view'}
                 className="og-fileview__markdown"
-                value={mode === 'preview' ? 'preview' : 'source'}
+                value={mode === 'preview' ? 'preview' : mode === 'view' ? 'source' : ('' as 'preview' | 'source')}
                 onChange={(value) => setMode(value === 'preview' ? 'preview' : 'view')}
                 options={[
                   { value: 'preview', label: 'Preview' },

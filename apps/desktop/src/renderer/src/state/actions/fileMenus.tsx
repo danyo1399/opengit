@@ -25,7 +25,9 @@ import {
   unstagePaths,
 } from '@renderer/state/actions'
 import { addFilesToChat, addFileToChat, addWorktreeToChat } from '@renderer/state/actions/chatContext'
+import { openPathInDefaultApp, openWithLiveServer } from '@renderer/state/actions/liveServer'
 import { openProposal } from '@renderer/state/actions/github'
+import { isHtmlPath } from '@renderer/components/code/htmlUtils'
 import { tidy } from '@renderer/state/actions/menus'
 import { findWorktreeInCommitGraph, removeWorktree, removeWorktreeAndDeleteBranch, resolveWorktreeSha } from '@renderer/state/actions/worktrees'
 import type { ChangeSide } from '@renderer/panels/FileChangeRow'
@@ -116,7 +118,10 @@ export function fileMenu(
       onSelect: () => openFileInDiffTool(store, file, side),
     },
     { label: 'Open in editor', onSelect: open(() => api.app.openInEditor(state.path, file.path, useApp.getState().settings.editor)) },
-    { label: 'Open in default app', onSelect: open(() => api.app.openPath(absolute)) },
+    { label: 'Open in default app', onSelect: () => void openPathInDefaultApp(absolute) },
+    ...(isHtmlPath(file.path)
+      ? [{ label: 'Open with Live Server', onSelect: () => void openWithLiveServer(state.path, file.path) }]
+      : []),
     { label: 'Reveal in file manager', onSelect: () => void api.app.showItemInFolder(absolute) },
     { type: 'separator' },
     { label: 'Copy path', onSelect: () => void copyText(file.path, 'Path') },
@@ -185,7 +190,10 @@ export function workingTreeFileMenu(store: StoreApi<RepoState>, filePath: string
     { label: 'Blame', onSelect: () => state.openView({ kind: 'blame', path: filePath }) },
     { type: 'separator' },
     { label: 'Open in editor', onSelect: open(() => api.app.openInEditor(state.path, filePath, useApp.getState().settings.editor)) },
-    { label: 'Open in default app', onSelect: open(() => api.app.openPath(absolute)) },
+    { label: 'Open in default app', onSelect: () => void openPathInDefaultApp(absolute) },
+    ...(isHtmlPath(filePath)
+      ? [{ label: 'Open with Live Server', onSelect: () => void openWithLiveServer(state.path, filePath) }]
+      : []),
     { label: 'Reveal in file manager', onSelect: () => void api.app.showItemInFolder(absolute) },
     { type: 'separator' },
     { label: 'Copy path', onSelect: () => void copyText(filePath, 'Path') },
@@ -253,7 +261,7 @@ export function folderMenu(
         ]
       : []),
     { type: 'separator' },
-    { label: 'Open folder', onSelect: open(() => api.app.openPath(absolute)) },
+    { label: 'Open folder', onSelect: () => void openPathInDefaultApp(absolute) },
     { label: 'Reveal in file manager', onSelect: () => void api.app.showItemInFolder(absolute) },
     { label: 'Open in editor', onSelect: open(() => api.app.openInEditor(state.path, folderPath, useApp.getState().settings.editor)) },
     { label: 'Open in terminal', onSelect: () => openInTerminal(absolute) },

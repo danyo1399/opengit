@@ -415,6 +415,7 @@ function App() {
   useAppEvent('jira:account', () => useApp.getState().noteJiraAccountChanged())
   useAppEvent('settings:changed', (settings) => useApp.getState().receiveSettings(settings))
   useAppEvent('update:state', handleUpdateState)
+  useAppEvent('liveServer:changed', ({ servers }) => useApp.getState().receiveLiveServers(servers))
   useAppEvent('menu:action', ({ action }) => runShortcut(action, useApp.getState(), activeRepoStore(useApp.getState()), isEditing()))
 
   const onKey = useCallback((event: KeyboardEvent) => {

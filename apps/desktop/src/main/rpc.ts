@@ -54,6 +54,7 @@ function activityRepoPath(method: string, args: unknown[], scope: ActivityScope)
     method === 'repo.watch' ||
     method === 'repo.unwatch' ||
     method.startsWith('chat.') ||
+    method.startsWith('liveServer.') ||
     method === 'terminal.open'
   ) {
     const first = args[0]

@@ -1155,6 +1155,24 @@
   pointer-events: none;
 }
 
+.og-statusbar__live--active {
+  background: var(--success-soft);
+  color: var(--success);
+}
+
+.og-statusbar__live--active:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--success) 24%, transparent);
+  color: var(--success);
+}
+
+.og-statusbar__live-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--success);
+  flex: none;
+}
+
 /* Top-bar auto-update pill and confirmation dialog */
 .og-update-btn {
   display: inline-flex;

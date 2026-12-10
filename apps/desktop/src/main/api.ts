@@ -24,6 +24,7 @@ import { createJiraApi } from './jira'
 import { createJiraAccountStore } from './jiraAccounts'
 import { createTrelloApi } from './trello'
 import { RepoManager } from './repos'
+import { createLiveServerApi } from './liveServer'
 import { createTerminalApi } from './terminal'
 import { createAgentChatApi } from './agentChat'
 import { createPiBackend } from './piBackend'
@@ -85,6 +86,9 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
   // Whether every git call reaches the activity log follows the settings, from the first call on.
   setExtendedActivityLog(initialSettings.extendedActivityLog)
   const terminal = createTerminalApi()
+  const liveServer = createLiveServerApi({
+    onChange: (servers) => broadcast('liveServer:changed', { servers }),
+  })
   const aiBackend = createPiBackend({
     agentDir: () => path.join(activeProfileDataDir(), 'agent-runtime'),
     initialSettings: initialSettings.ai,
@@ -188,6 +192,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     ai: createAiApi({ backend: aiBackend, loadSettings, saveSettings }),
     terminal: terminal.api,
     chat: chat.api,
+    liveServer: liveServer.api,
   }
 
   registerApi(api)
@@ -209,6 +214,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
       stopTokenRefreshTimer()
       stopAzureTokenRefreshTimer()
       terminal.shutdown()
+      liveServer.shutdown()
       chat.shutdown()
       aiBackend.shutdown()
       repos.close()

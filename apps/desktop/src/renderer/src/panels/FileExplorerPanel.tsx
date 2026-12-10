@@ -62,6 +62,7 @@ import {
   type ExplorerClipboard,
 } from '@renderer/state/actions'
 import { addFileToChat, addFolderToChat } from '@renderer/state/actions/chatContext'
+import { openPathInDefaultApp, openWithLiveServer } from '@renderer/state/actions/liveServer'
 import { tidy } from '@renderer/state/actions/menus'
 import { useApp } from '@renderer/state/appStore'
 import { useBranchColors } from '@renderer/state/branchColors'
@@ -78,6 +79,7 @@ import { baseName, countLabel, dirName } from '@renderer/util/format'
 import { joinPath } from '@renderer/util/paths'
 import { platform } from '@renderer/util/platform'
 import { shortcutLabel } from '@renderer/ui/Misc'
+import { isHtmlPath } from '@renderer/components/code/htmlUtils'
 import { isRasterImagePath } from '@renderer/components/code/imageUtils'
 import './FileExplorerPanel.css'
 
@@ -426,6 +428,10 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
           ]
         : []),
       { label: 'Open in editor', onSelect: () => void api.app.openInEditor(repoPath, filePath, useApp.getState().settings.editor).catch(() => undefined) },
+      { label: 'Open in default app', onSelect: () => void openPathInDefaultApp(absolute) },
+      ...(isHtmlPath(filePath)
+        ? [{ label: 'Open with Live Server', onSelect: () => void openWithLiveServer(repoPath, filePath) }]
+        : []),
       { label: 'Reveal in file manager', onSelect: () => void api.app.showItemInFolder(absolute) },
       { label: 'Copy path', onSelect: () => void copyText(filePath, 'Path') },
       { label: 'Copy absolute path', onSelect: () => void copyText(absolute, 'Path') },
@@ -473,6 +479,7 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
       { type: 'separator' },
       { label: 'Open in terminal', onSelect: () => openInTerminal(absolute) },
       { label: 'Open in editor', onSelect: () => void api.app.openInEditor(repoPath, folderPath, useApp.getState().settings.editor).catch(() => undefined) },
+      { label: 'Open folder', onSelect: () => void openPathInDefaultApp(absolute) },
       { label: 'Reveal in file manager', onSelect: () => void api.app.showItemInFolder(absolute) },
       { label: 'Copy path', onSelect: () => void copyText(folderPath, 'Path') },
       { label: 'Copy absolute path', onSelect: () => void copyText(absolute, 'Path') },

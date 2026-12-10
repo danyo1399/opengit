@@ -227,6 +227,8 @@ export function createAppApi(context: AppApiContext): AppApi {
     },
 
     async openPath(fullPath): Promise<void> {
+      // Under test, record paths instead of launching an OS application.
+      if (process.env.OPENGIT_OPENED_PATHS) return void (await fs.appendFile(process.env.OPENGIT_OPENED_PATHS, fullPath + '\n'))
       const error = await shell.openPath(fullPath)
       if (error) throw new Error(error)
     },

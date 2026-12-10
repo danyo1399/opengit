@@ -97,6 +97,7 @@ import type {
   IssueEditOptions,
   JiraAccount,
   JiraSignInInput,
+  LiveServerInfo,
   OpenTabs,
   PullRequest,
   RecentRepo,
@@ -787,6 +788,20 @@ export interface AgentChatApi {
   answer(requestId: string, answer: AgentApproval): Promise<void>
 }
 
+/** Built-in static + SSE live-reload HTTP server per repository worktree, bound strictly to `127.0.0.1`. */
+export interface LiveServerApi {
+  /** Start (or upgrade an existing preview server to) persistent Live Server mode for `repoPath`. */
+  start(repoPath: string): Promise<LiveServerInfo>
+  /** Stop any Live Server (and preview server) running for `repoPath`. */
+  stop(repoPath: string): Promise<void>
+  /** Return running persistent Live Servers (all when `repoPath` is omitted, or matching `repoPath`). */
+  status(repoPath?: string): Promise<LiveServerInfo[]>
+  /** Acquire an on-demand loopback preview server for `repoPath` (reusing an active Live Server if running). */
+  acquirePreview(repoPath: string): Promise<LiveServerInfo>
+  /** Release a preview-only reference for `repoPath`; stops the server if no preview refs remain and Live Server is not active. */
+  releasePreview(repoPath: string): Promise<void>
+}
+
 export interface OpenGitApi {
   app: AppApi
   repo: RepoApi
@@ -800,6 +815,7 @@ export interface OpenGitApi {
   ai: AiApi
   terminal: TerminalApi
   chat: AgentChatApi
+  liveServer: LiveServerApi
 }
 
 /**

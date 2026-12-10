@@ -5,7 +5,7 @@
 import { create } from 'zustand'
 import type { StoreApi } from 'zustand'
 import type { GitProgress } from '@opengit/core'
-import type { AppInfo, AppSettings, OpenTabs, RecentRepo, RepoChangeReason, RepoInfo, SavedActiveTab, SavedAgentSession, UpdateState, Workspace } from '@shared/types'
+import type { AppInfo, AppSettings, LiveServerInfo, OpenTabs, RecentRepo, RepoChangeReason, RepoInfo, SavedActiveTab, SavedAgentSession, UpdateState, Workspace } from '@shared/types'
 import { parseOpenTabs, snapshotOpenTabs } from '@shared/openTabs'
 import { mergeSavedAgentSessions, pickSurvivingRepoStore, sameSessionPath } from '@shared/savedAgentSessions'
 import { DEFAULT_SETTINGS, mergeSettings, type SettingsPatch } from '@shared/settings'
@@ -68,8 +68,11 @@ export interface AppState {
   /** Label of the operation in progress, by repository path. */
   busy: Record<string, string | undefined>
   progress: Record<string, GitProgress | undefined>
+  /** Running persistent Live Servers, keyed by repository path. */
+  liveServers: Record<string, LiveServerInfo>
 
   bootstrap: () => Promise<void>
+  receiveLiveServers: (servers: LiveServerInfo[]) => void
   setUpdateState: (updateState: UpdateState) => void
   /** Forget one paused saved agent session and update disk. */
   dismissSavedAgentSession: (id: string) => void
@@ -221,11 +224,18 @@ export const useApp = create<AppState>()((set, get) => ({
   updateState: { status: 'idle', autoUpdate: true, receiveReleaseCandidates: false },
   busy: {},
   progress: {},
+  liveServers: {},
+
+  receiveLiveServers: (servers) => {
+    const liveServers: Record<string, LiveServerInfo> = {}
+    for (const server of servers) liveServers[server.repoPath] = server
+    set({ liveServers })
+  },
 
   setUpdateState: (updateState) => set({ updateState }),
 
   bootstrap: async () => {
-    const [info, settings, recentRepos, workspaces, favorites, profiles, launchPaths, openTabs, savedAgentSessions, runningChats, updateState] = await Promise.all([
+    const [info, settings, recentRepos, workspaces, favorites, profiles, launchPaths, openTabs, savedAgentSessions, runningChats, updateState, liveServersList] = await Promise.all([
       api.app.getInfo(),
       api.app.getSettings(),
       api.app.getRecentRepos(),
@@ -237,11 +247,14 @@ export const useApp = create<AppState>()((set, get) => ({
       api.app.getSavedAgentSessions().catch(() => [] as SavedAgentSession[]),
       api.chat.listRunning().catch(() => []),
       api.app.getUpdateState().catch((): UpdateState => ({ status: 'disabled', autoUpdate: true, receiveReleaseCandidates: false })),
+      api.liveServer.status().catch(() => [] as LiveServerInfo[]),
     ])
     applyTheme(settings)
     agentSessionsBootstrapped = true
     useRunningChats.getState().hydrate(runningChats)
-    set({ info, settings, recentRepos, workspaces, favorites, profiles, savedAgentSessions, updateState })
+    const liveServers: Record<string, LiveServerInfo> = {}
+    for (const server of liveServersList) liveServers[server.repoPath] = server
+    set({ info, settings, recentRepos, workspaces, favorites, profiles, savedAgentSessions, updateState, liveServers })
     void api.app.confirmUpdateStartup().catch(() => undefined)
     notifyInitialUpdateState(updateState)
 
@@ -428,6 +441,7 @@ export const useApp = create<AppState>()((set, get) => ({
           const storeCommon = store.getState().info?.commonDir
           if (samePath(storePath, closing.repoPath) || (storeCommon && samePath(storeCommon, closing.commonDir))) {
             void api.repo.unwatch(storePath)
+            void api.liveServer.stop(storePath).catch(() => undefined)
             // Keep resumable sessions paused for when the repository is opened again.
             pausedFromClosed.push(...liveSessionsOf(storePath, store))
             // Its shells must not outlive the repository's view.
@@ -481,10 +495,12 @@ export const useApp = create<AppState>()((set, get) => ({
       }
       pausedForeign.push(...liveSessionsOf(storePath, store).filter((session) => !sameSessionPath(session.cwd, repoPath)))
       void api.repo.unwatch(storePath)
+      void api.liveServer.stop(storePath).catch(() => undefined)
       closeTerminals(store)
       delete repoStores[storePath]
       changed = true
     }
+    if (!changed) void api.liveServer.stop(repoPath).catch(() => undefined)
     const hadSaved = current.savedAgentSessions.some((session) => sameSessionPath(session.cwd, repoPath))
     if (changed || hadSaved || pausedForeign.length > 0) {
       set((state) => {

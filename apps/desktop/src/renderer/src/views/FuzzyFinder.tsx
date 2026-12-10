@@ -22,6 +22,7 @@ import {
   GitCommitHorizontal,
   Keyboard,
   Moon,
+  Radio,
   Redo2,
   Rocket,
   Search,
@@ -33,8 +34,9 @@ import {
 } from 'lucide-react'
 import type { Commit } from '@opengit/core'
 import { CUSTOM_TERMINAL, customTerminalLabel } from '@shared/terminals'
-import type { EditorInfo, TerminalInfo } from '@shared/types'
+import type { EditorInfo, LiveServerInfo, TerminalInfo } from '@shared/types'
 import { api } from '@renderer/api/client'
+import { isHtmlPath } from '@renderer/components/code/htmlUtils'
 import { useApp } from '@renderer/state/appStore'
 import {
   checkout,
@@ -55,6 +57,7 @@ import {
   viewStash,
 } from '@renderer/state/actions'
 import { cloneRepository, initRepository } from '@renderer/state/actions/repository'
+import { liveServerForRepo, openWithLiveServer, startLiveServer, stopLiveServer } from '@renderer/state/actions/liveServer'
 import { createWorkspaceDialog } from '@renderer/state/actions/workspaces'
 import { fetch } from '@renderer/state/actions/remote'
 import { undoLast, redoLast } from '@renderer/state/actions/history'
@@ -131,7 +134,13 @@ function highlight(text: string, matches: number[] | null): ReactNode {
   return parts
 }
 
-function commands(store: StoreApi<RepoState> | null, editors: EditorInfo[], terminals: TerminalInfo[], updateReadyVersion: string | null): Candidate[] {
+function commands(
+  store: StoreApi<RepoState> | null,
+  editors: EditorInfo[],
+  terminals: TerminalInfo[],
+  updateReadyVersion: string | null,
+  liveServers: Readonly<Record<string, LiveServerInfo>>,
+): Candidate[] {
   const app = useApp.getState()
   const head = store?.getState().status?.head
   const branchHint = head?.type === 'branch' ? head.name : head?.type === 'detached' ? head.sha.slice(0, 7) : undefined
@@ -183,6 +192,9 @@ function commands(store: StoreApi<RepoState> | null, editors: EditorInfo[], term
           : []),
       ]
     : []
+  const activeRepoLiveServer = store ? liveServerForRepo(liveServers, store.getState().path) : undefined
+  const activeView = store?.getState().view
+  const activeHtmlFile = activeView?.kind === 'file' && !activeView.rev && isHtmlPath(activeView.path) ? activeView.path : undefined
   const repoCommands: Candidate[] = store
     ? [
         { key: 'fetch', group: 'Commands', label: 'Fetch', icon: CloudDownload, run: () => void fetch(store) },
@@ -196,6 +208,37 @@ function commands(store: StoreApi<RepoState> | null, editors: EditorInfo[], term
         { key: 'terminal', group: 'Commands', label: 'Toggle terminal', icon: SquareTerminal, run: () => terminalCommand(store) },
         { key: 'agent', group: 'Commands', label: 'New agent session…', icon: Bot, run: () => void startAgentSession(store) },
         { key: 'agent-chat', group: 'Commands', label: 'Open agent chat', icon: Bot, run: () => store.getState().toggleChat() },
+        {
+          key: 'live-server:start',
+          group: 'Commands',
+          label: 'Live Server: Start (Go Live)',
+          keywords: 'go live html preview server',
+          hint: activeRepoLiveServer ? `Port: ${activeRepoLiveServer.port}` : undefined,
+          icon: Radio,
+          run: () => void startLiveServer(store.getState().path, { openInBrowser: true, filePath: activeHtmlFile }),
+        },
+        ...(activeRepoLiveServer
+          ? [
+              {
+                key: 'live-server:stop',
+                group: 'Commands',
+                label: 'Live Server: Stop',
+                keywords: 'live server stop port',
+                hint: `Port: ${activeRepoLiveServer.port}`,
+                icon: Radio,
+                run: () => void stopLiveServer(store.getState().path),
+              },
+            ]
+          : []),
+        {
+          key: 'live-server:open',
+          group: 'Commands',
+          label: 'Live Server: Open in Browser',
+          keywords: 'live server open browser html preview',
+          hint: activeRepoLiveServer ? `Port: ${activeRepoLiveServer.port}` : undefined,
+          icon: ExternalLink,
+          run: () => void openWithLiveServer(store.getState().path, activeHtmlFile),
+        },
         ...editorCommands,
         { key: 'external-terminal', group: 'Commands', label: 'Open in an external terminal', icon: ExternalLink, run: () => openInTerminal(store.getState().path) },
         ...terminalCommands,
@@ -378,6 +421,7 @@ export function FuzzyFinder() {
   const activeRepoPath = activeTab?.kind === 'repo' ? activeTab.repoPath : null
   const repoStore = useApp((state) => (activeRepoPath ? state.repoStores[activeRepoPath] : undefined))
   const updateReadyVersion = useApp((state) => (state.updateState.status === 'downloaded' ? (state.updateState.version ?? '') : null))
+  const liveServers = useApp((state) => state.liveServers)
   const [query, setQuery] = useState('')
   const [commits, setCommits] = useState<Commit[]>([])
   const [files, setFiles] = useState<string[]>([])
@@ -424,8 +468,8 @@ export function FuzzyFinder() {
     if (mode === 'repos') return repoListCandidates()
     if (mode === 'tabs') return tabCandidates()
     if (mode === 'files') return store ? fileCandidates(store, files) : []
-    return [...commands(store, editors, terminals, updateReadyVersion), ...(store ? repoCandidates(store) : [])]
-  }, [store, open, mode, files, editors, terminals, updateReadyVersion])
+    return [...commands(store, editors, terminals, updateReadyVersion, liveServers), ...(store ? repoCandidates(store) : [])]
+  }, [store, open, mode, files, editors, terminals, updateReadyVersion, liveServers])
 
   // The files of the repository are read each time their list is asked for.
   useEffect(() => {

@@ -90,6 +90,7 @@ export async function launchApp(options: LaunchOptions = {}): Promise<LaunchedAp
   if (options.path) env.PATH = `${options.path}${path.delimiter}${env.PATH ?? ''}`
   // Nothing a test opens reaches the system: the address is written down instead, for the test to read.
   env.OPENGIT_OPENED_LINKS = path.join(userDataDir, 'opened-links.txt')
+  env.OPENGIT_OPENED_PATHS = path.join(userDataDir, 'opened-paths.txt')
   // OS notifications are recorded here instead of posting desktop popups during tests.
   env.OPENGIT_NOTIFICATIONS_LOG = path.join(userDataDir, 'notifications.jsonl')
   env.OPENGIT_SAVE_DIALOG_LOG = path.join(userDataDir, 'save-dialogs.jsonl')

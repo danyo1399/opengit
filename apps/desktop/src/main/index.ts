@@ -118,6 +118,19 @@ function createWindow(backgroundColor: string, initialZoom: number): BrowserWind
     if (/^https?:/i.test(url)) void shell.openExternal(url)
     return { action: 'deny' }
   })
+  // Keep top-level navigation strictly on opengit itself so embedded previews cannot navigate the app window away.
+  window.webContents.on('will-navigate', (details) => {
+    if (!details.isMainFrame) return
+    const devOrigin = process.env.ELECTRON_RENDERER_URL ? new URL(process.env.ELECTRON_RENDERER_URL).origin : null
+    try {
+      const target = new URL(details.url)
+      if (devOrigin && target.origin === devOrigin) return
+      if (!devOrigin && target.protocol === 'file:') return
+    } catch {
+      // Invalid URLs are blocked below.
+    }
+    details.preventDefault()
+  })
   if (pendingStartupRollback && !startupConfirmed) {
     guardCleanupFns.push(attachWindowStartupGuard(window))
   }

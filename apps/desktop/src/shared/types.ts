@@ -904,6 +904,15 @@ export interface UpdateState {
   userInitiated?: boolean
 }
 
+/** A running built-in Live Server bound to a repository worktree on `127.0.0.1`. */
+export interface LiveServerInfo {
+  repoPath: string
+  host: string
+  port: number
+  url: string
+  startedAt: number
+}
+
 // ---------------------------------------------------------------------------
 // Events pushed from the main process to the renderer
 // ---------------------------------------------------------------------------
@@ -954,4 +963,6 @@ export interface AppEvents {
   'jira:account': { account: JiraAccount | null }
   /** Auto-updater status, progress, or availability changed. */
   'update:state': UpdateState
+  /** Running persistent Live Servers changed (started or stopped). */
+  'liveServer:changed': { servers: LiveServerInfo[] }
 }
