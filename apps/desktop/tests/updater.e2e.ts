@@ -21,7 +21,10 @@ describe('auto-updater shell and preferences', () => {
       await page.getByTestId('welcome-view').waitFor()
 
       const initialState = await page.evaluate(() => window.opengit.invoke<UpdateState>('app.getUpdateState', []))
-      expect(initialState).toEqual({ ok: true, value: { status: 'disabled', autoUpdate: true, disabledReason: 'dev' } })
+      expect(initialState).toEqual({
+        ok: true,
+        value: { status: 'disabled', autoUpdate: true, receiveReleaseCandidates: false, disabledReason: 'dev' },
+      })
 
       // Top-bar Update button is hidden while disabled/idle.
       expect(await page.getByTestId('update-button').count()).toBe(0)
@@ -56,6 +59,11 @@ describe('auto-updater shell and preferences', () => {
       expect(await autoToggle.isDisabled()).toBe(true)
       await page.getByText('Automatic updates are disabled in development builds.').waitFor()
 
+      const rcToggle = page.getByRole('switch', { name: 'Receive release candidates' })
+      await rcToggle.waitFor()
+      expect(await rcToggle.isDisabled()).toBe(true)
+      await page.getByText('Release candidate updates are disabled in development builds.').waitFor()
+
       await page.getByRole('button', { name: 'Check for updates now' }).click()
       await page.locator('.og-toast', { hasText: 'Updates are disabled in development builds' }).waitFor()
 
@@ -66,16 +74,28 @@ describe('auto-updater shell and preferences', () => {
       expect(createdProfile).toMatchObject({ ok: true })
 
       const updated = await page.evaluate(() => window.opengit.invoke<UpdateState>('app.setAutoUpdate', [false]))
-      expect(updated).toEqual({ ok: true, value: { status: 'disabled', autoUpdate: false, disabledReason: 'dev' } })
+      expect(updated).toEqual({
+        ok: true,
+        value: { status: 'disabled', autoUpdate: false, receiveReleaseCandidates: false, disabledReason: 'dev' },
+      })
+
+      const rcUpdated = await page.evaluate(() => window.opengit.invoke<UpdateState>('app.setReceiveReleaseCandidates', [true]))
+      expect(rcUpdated).toEqual({
+        ok: true,
+        value: { status: 'disabled', autoUpdate: false, receiveReleaseCandidates: true, disabledReason: 'dev' },
+      })
 
       const persisted = JSON.parse(await fs.readFile(path.join(userDataDir, 'updater.json'), 'utf8'))
-      expect(persisted).toEqual({ autoUpdate: false })
+      expect(persisted).toEqual({ autoUpdate: false, receiveReleaseCandidates: true })
 
       await app.close()
       app = await launchApp({ userDataDir, profile: 'work' })
       await app.page.getByTestId('welcome-view').waitFor()
       const workState = await app.page.evaluate(() => window.opengit.invoke<UpdateState>('app.getUpdateState', []))
-      expect(workState).toEqual({ ok: true, value: { status: 'disabled', autoUpdate: false, disabledReason: 'dev' } })
+      expect(workState).toEqual({
+        ok: true,
+        value: { status: 'disabled', autoUpdate: false, receiveReleaseCandidates: true, disabledReason: 'dev' },
+      })
     } finally {
       await app?.close()
       app = null

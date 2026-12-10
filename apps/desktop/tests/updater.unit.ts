@@ -21,21 +21,29 @@ import { formatLine } from '../src/main/logFile'
 import { menuTemplate } from '../src/main/menu'
 import {
   compareSemver,
+  createGitHubReleaseProviderClass,
   createUpdaterController,
   createUpdaterLogger,
   detectUpdateCapability,
   detectUpdateDisabledReason,
   flattenReleaseNotes,
+  isEligibleUpdateVersion,
   isNewerVersion,
   isPrerelease,
+  isReleaseCandidate,
+  parseAtomReleases,
   parseSemver,
   readUpdaterConfig,
   RELEASES_URL,
+  resolveGitHubUpdateFiles,
+  selectLatestAtomRelease,
   UPDATER_CONFIG_FILE,
   validateReleaseUrl,
   WINDOWS_UNINSTALLER_FILENAME,
   writeUpdaterConfig,
   type AutoUpdaterLike,
+  type ProviderBaseLike,
+  type ProviderRuntimeOptionsLike,
 } from '../src/main/updater'
 import type { PendingInstallContext, StartupReconcileResult, UpdateRollbackManager } from '../src/main/updateRollback'
 import type { UpdateState } from '../src/shared/types'
@@ -49,6 +57,7 @@ class MockAutoUpdater extends EventEmitter implements AutoUpdaterLike {
 
   checkImpl: () => Promise<{ updateInfo?: { version?: string; releaseNotes?: unknown } } | null> = async () => null
   downloadImpl: () => Promise<unknown> = async () => undefined
+  setFeedURL = vi.fn()
   quitAndInstall = vi.fn()
 
   checkForUpdates() {
@@ -86,6 +95,19 @@ describe('semver comparison and prerelease gating', () => {
   it('compares stable and prerelease versions according to SemVer 2.0.0', () => {
     expect(isPrerelease('0.2.0')).toBe(false)
     expect(isPrerelease('0.2.0-beta.1')).toBe(true)
+
+    expect(isReleaseCandidate('0.2.0')).toBe(false)
+    expect(isReleaseCandidate('0.2.0-rc.1')).toBe(true)
+    expect(isReleaseCandidate('v0.2.0-RC.2')).toBe(true)
+    expect(isReleaseCandidate('0.2.0-beta.1')).toBe(false)
+    expect(isReleaseCandidate('0.2.0-alpha.1')).toBe(false)
+
+    expect(isEligibleUpdateVersion('0.2.0', false)).toBe(true)
+    expect(isEligibleUpdateVersion('0.2.0-rc.1', false)).toBe(false)
+    expect(isEligibleUpdateVersion('0.2.0-rc.1', true)).toBe(true)
+    expect(isEligibleUpdateVersion('0.2.0-beta.1', true)).toBe(false)
+    expect(isEligibleUpdateVersion('0.2.0-alpha.1', true)).toBe(false)
+    expect(isEligibleUpdateVersion('not-semver', true)).toBe(false)
 
     expect(compareSemver('v0.2.0', '0.1.9')).toBe(1)
     expect(compareSemver('0.2.0-beta.2', '0.2.0-beta.1')).toBe(1)
@@ -149,19 +171,29 @@ describe('createUpdaterLogger', () => {
 })
 
 describe('updater.json persistence', () => {
-  it('defaults to autoUpdate: true on missing or corrupt files and persists atomically', async () => {
+  it('defaults to { autoUpdate: true, receiveReleaseCandidates: false } on missing/corrupt files and preserves sibling fields', async () => {
     const dir = makeTempDir()
-    expect(readUpdaterConfig(dir)).toEqual({ autoUpdate: true })
+    expect(readUpdaterConfig(dir)).toEqual({ autoUpdate: true, receiveReleaseCandidates: false })
 
     writeFileSync(join(dir, UPDATER_CONFIG_FILE), '{broken json', 'utf8')
-    expect(readUpdaterConfig(dir)).toEqual({ autoUpdate: true })
+    expect(readUpdaterConfig(dir)).toEqual({ autoUpdate: true, receiveReleaseCandidates: false })
 
-    writeFileSync(join(dir, UPDATER_CONFIG_FILE), JSON.stringify({ autoUpdate: 'yes' }), 'utf8')
-    expect(readUpdaterConfig(dir)).toEqual({ autoUpdate: true })
+    writeFileSync(join(dir, UPDATER_CONFIG_FILE), JSON.stringify({ autoUpdate: 'yes', receiveReleaseCandidates: 1 }), 'utf8')
+    expect(readUpdaterConfig(dir)).toEqual({ autoUpdate: true, receiveReleaseCandidates: false })
 
     await writeUpdaterConfig(dir, { autoUpdate: false })
-    expect(readUpdaterConfig(dir)).toEqual({ autoUpdate: false })
-    expect(JSON.parse(readFileSync(join(dir, UPDATER_CONFIG_FILE), 'utf8'))).toEqual({ autoUpdate: false })
+    expect(readUpdaterConfig(dir)).toEqual({ autoUpdate: false, receiveReleaseCandidates: false })
+
+    await writeUpdaterConfig(dir, { receiveReleaseCandidates: true })
+    expect(readUpdaterConfig(dir)).toEqual({ autoUpdate: false, receiveReleaseCandidates: true })
+    expect(JSON.parse(readFileSync(join(dir, UPDATER_CONFIG_FILE), 'utf8'))).toEqual({
+      autoUpdate: false,
+      receiveReleaseCandidates: true,
+    })
+
+    // Concurrent partial writes serialize and preserve both fields.
+    await Promise.all([writeUpdaterConfig(dir, { autoUpdate: true }), writeUpdaterConfig(dir, { receiveReleaseCandidates: false })])
+    expect(readUpdaterConfig(dir)).toEqual({ autoUpdate: true, receiveReleaseCandidates: false })
   })
 })
 
@@ -531,17 +563,57 @@ describe('createUpdaterController manual (detect-only) mode', () => {
     })
   })
 
-  it('queries /releases for prerelease clients and skips drafts / older tags', async () => {
+  it('queries /releases for RC-opted-in clients, skips drafts/non-RC prereleases, handles hotfixes, and clears pending RC on opt-out', async () => {
     const dir = makeTempDir()
-    let requestedUrl = ''
+    await writeUpdaterConfig(dir, { receiveReleaseCandidates: true })
+    const requestedUrls: string[] = []
+    let mode: 'rc' | 'stable-after-rc' | 'downgrade-check' = 'rc'
     const fetchFn = vi.fn(async (url: string | URL | Request) => {
-      requestedUrl = String(url)
+      const urlStr = String(url)
+      requestedUrls.push(urlStr)
+      if (urlStr.endsWith('/releases/latest')) {
+        if (mode === 'downgrade-check') {
+          return new Response(
+            JSON.stringify({
+              tag_name: 'v0.1.8',
+              draft: false,
+              prerelease: false,
+              body: 'Stable 0.1.8',
+              html_url: 'https://github.com/danyo1399/opengit/releases/tag/v0.1.8',
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          )
+        }
+        return new Response(
+          JSON.stringify({
+            tag_name: 'v0.2.0',
+            draft: false,
+            prerelease: false,
+            body: 'Stable 0.2.0',
+            html_url: 'https://github.com/danyo1399/opengit/releases/tag/v0.2.0',
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      if (mode === 'stable-after-rc') {
+        return new Response(
+          JSON.stringify([
+            { tag_name: 'v0.2.0-rc.2', draft: false, prerelease: true, body: 'RC 2', html_url: 'https://github.com/danyo1399/opengit/releases/tag/v0.2.0-rc.2' },
+            { tag_name: 'v0.2.0', draft: false, prerelease: false, body: 'Stable 0.2.0', html_url: 'https://github.com/danyo1399/opengit/releases/tag/v0.2.0' },
+          ]),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      // Interleaved hotfix v0.1.9 published after v0.2.0-rc.2, plus alpha/beta/draft entries that must be skipped.
       return new Response(
         JSON.stringify([
+          { tag_name: 'v0.1.9', draft: false, prerelease: false, body: 'Hotfix 0.1.9', html_url: 'https://github.com/danyo1399/opengit/releases/tag/v0.1.9' },
           { tag_name: 'v0.3.0-draft', draft: true, body: 'Draft', html_url: 'https://github.com/danyo1399/opengit/releases/tag/v0.3.0-draft' },
+          { tag_name: 'v0.3.0-alpha.1', draft: false, prerelease: true, body: 'Alpha 1', html_url: 'https://github.com/danyo1399/opengit/releases/tag/v0.3.0-alpha.1' },
+          { tag_name: 'v0.3.0-beta.1', draft: false, prerelease: true, body: 'Beta 1', html_url: 'https://github.com/danyo1399/opengit/releases/tag/v0.3.0-beta.1' },
           { tag_name: 'not-semver', draft: false, body: 'Ignore' },
-          { tag_name: 'v0.2.0-beta.2', draft: false, prerelease: true, body: 'Beta 2', html_url: 'https://github.com/danyo1399/opengit/releases/tag/v0.2.0-beta.2' },
-          { tag_name: 'v0.2.0-beta.3', draft: false, prerelease: true, body: 'Beta 3', html_url: 'https://github.com/danyo1399/opengit/releases/tag/v0.2.0-beta.3' },
+          { tag_name: 'v0.2.0-rc.1', draft: false, prerelease: true, body: 'RC 1', html_url: 'https://github.com/danyo1399/opengit/releases/tag/v0.2.0-rc.1' },
+          { tag_name: 'v0.2.0-rc.2', draft: false, prerelease: true, body: 'RC 2', html_url: 'https://github.com/danyo1399/opengit/releases/tag/v0.2.0-rc.2' },
         ]),
         { status: 200, headers: { 'content-type': 'application/json' } },
       )
@@ -549,7 +621,7 @@ describe('createUpdaterController manual (detect-only) mode', () => {
 
     const controller = createUpdaterController({
       mode: 'manual',
-      currentVersion: '0.2.0-beta.1',
+      currentVersion: '0.2.0-rc.1',
       configDir: dir,
       broadcast: () => undefined,
       openExternal: async () => undefined,
@@ -557,12 +629,34 @@ describe('createUpdaterController manual (detect-only) mode', () => {
     })
 
     const result = await controller.checkForUpdates(true)
-    expect(requestedUrl).toContain('/releases?per_page=20')
+    expect(requestedUrls.at(-1)).toContain('/releases?per_page=20')
     expect(result).toMatchObject({
       status: 'available',
-      version: '0.2.0-beta.3',
-      releaseNotes: 'Beta 3',
+      receiveReleaseCandidates: true,
+      version: '0.2.0-rc.2',
+      releaseNotes: 'RC 2',
     })
+
+    // Opting out clears the pending RC update back to idle.
+    const optedOut = await controller.setReceiveReleaseCandidates(false)
+    expect(optedOut).toMatchObject({ status: 'idle', manualOnly: true, receiveReleaseCandidates: false })
+
+    // Opted out while running 0.2.0-rc.1 must NOT downgrade to 0.1.8.
+    mode = 'downgrade-check'
+    const noDowngrade = await controller.checkForUpdates(true)
+    expect(requestedUrls.at(-1)).toContain('/releases/latest')
+    expect(noDowngrade).toMatchObject({ status: 'up-to-date', receiveReleaseCandidates: false })
+
+    // Once 0.2.0 stable ships, opted-out RC user updates cleanly to 0.2.0.
+    mode = 'stable-after-rc'
+    const stableUpdate = await controller.checkForUpdates(true)
+    expect(stableUpdate).toMatchObject({ status: 'available', version: '0.2.0', receiveReleaseCandidates: false })
+
+    // Opting out preserves a pending stable update.
+    await controller.setReceiveReleaseCandidates(true)
+    await vi.waitFor(() => expect(controller.getState().status).not.toBe('checking'))
+    const stillStable = await controller.setReceiveReleaseCandidates(false)
+    expect(stillStable).toMatchObject({ status: 'available', version: '0.2.0', receiveReleaseCandidates: false })
   })
 })
 
@@ -588,7 +682,7 @@ describe('menuTemplate update label', () => {
 })
 
 describe('disabledReason propagation', () => {
-  it('propagates disabledReason ("dev" vs "env") across getState, setAutoUpdate, and checkForUpdates', async () => {
+  it('propagates disabledReason ("dev" vs "env") across getState, setAutoUpdate, setReceiveReleaseCandidates, and checkForUpdates', async () => {
     const dir = makeTempDir()
     const events: UpdateState[] = []
     const controller = createUpdaterController({
@@ -600,15 +694,40 @@ describe('disabledReason propagation', () => {
       openExternal: async () => undefined,
     })
 
-    expect(controller.getState()).toEqual({ status: 'disabled', autoUpdate: true, disabledReason: 'env' })
-    expect(await controller.setAutoUpdate(false)).toEqual({ status: 'disabled', autoUpdate: false, disabledReason: 'env' })
+    expect(controller.getState()).toEqual({
+      status: 'disabled',
+      autoUpdate: true,
+      receiveReleaseCandidates: false,
+      disabledReason: 'env',
+    })
+    expect(await controller.setAutoUpdate(false)).toEqual({
+      status: 'disabled',
+      autoUpdate: false,
+      receiveReleaseCandidates: false,
+      disabledReason: 'env',
+    })
+    expect(await controller.setReceiveReleaseCandidates(true)).toEqual({
+      status: 'disabled',
+      autoUpdate: false,
+      receiveReleaseCandidates: true,
+      disabledReason: 'env',
+    })
     expect(await controller.checkForUpdates(true)).toEqual({
       status: 'disabled',
       autoUpdate: false,
+      receiveReleaseCandidates: true,
       disabledReason: 'env',
       userInitiated: true,
     })
-    expect(events).toEqual([{ status: 'disabled', autoUpdate: false, disabledReason: 'env', userInitiated: true }])
+    expect(events).toEqual([
+      {
+        status: 'disabled',
+        autoUpdate: false,
+        receiveReleaseCandidates: true,
+        disabledReason: 'env',
+        userInitiated: true,
+      },
+    ])
   })
 })
 
@@ -948,5 +1067,416 @@ describe('createUpdaterController rollback integration', () => {
 
     await controller.reportStartupFailure('bootstrap failed')
     expect(rollback.triggerStartupRollback).toHaveBeenCalledWith('0.2.0', 'bootstrap failed')
+  })
+})
+
+describe('Atom feed parsing and custom GitHubReleaseProvider', () => {
+  class StubBaseProvider implements ProviderBaseLike {
+    runtimeOptions: ProviderRuntimeOptionsLike
+    static requests: { url: string; headers: Record<string, string> | null | undefined }[] = []
+    static responder: (url: string, headers: Record<string, string> | null | undefined) => Promise<string | null> = async () => null
+
+    constructor(runtimeOptions: ProviderRuntimeOptionsLike) {
+      this.runtimeOptions = runtimeOptions
+    }
+
+    get isUseMultipleRangeRequest(): boolean {
+      return this.runtimeOptions.isUseMultipleRangeRequest !== false
+    }
+
+    getDefaultChannelName(): string {
+      return 'latest-mac'
+    }
+
+    getBlockMapFiles(baseUrl: URL, oldVersion: string, newVersion: string): URL[] {
+      return [
+        new URL(`${baseUrl.pathname.replaceAll(newVersion, oldVersion)}.blockmap`, baseUrl),
+        new URL(`${baseUrl.pathname}.blockmap`, baseUrl),
+      ]
+    }
+
+    async httpRequest(url: URL, headers?: Record<string, string> | null): Promise<string | null> {
+      StubBaseProvider.requests.push({ url: url.toString(), headers })
+      return StubBaseProvider.responder(url.toString(), headers)
+    }
+  }
+
+  const CustomProvider = createGitHubReleaseProviderClass(StubBaseProvider, {
+    parseYaml: (raw) => JSON.parse(raw) as unknown,
+  })
+
+  it('parses releases.atom entries and selects highest SemVer eligible release across interleaved hotfixes', () => {
+    const atomXml = `<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <link rel="alternate" type="text/html" href="https://github.com/danyo1399/opengit/releases/tag/v0.1.9"/>
+    <title>opengit 0.1.9</title>
+    <content type="html">&lt;p&gt;Hotfix 0.1.9&lt;/p&gt;</content>
+  </entry>
+  <entry>
+    <link rel="alternate" type="text/html" href="https://github.com/danyo1399/opengit/releases/tag/v0.3.0-alpha.1"/>
+    <title>opengit 0.3.0-alpha.1</title>
+    <content type="html">&lt;p&gt;Alpha&lt;/p&gt;</content>
+  </entry>
+  <entry>
+    <link rel="alternate" type="text/html" href="https://github.com/danyo1399/opengit/releases/tag/v0.3.0-beta.2"/>
+    <title>opengit 0.3.0-beta.2</title>
+    <content type="html">No content.</content>
+  </entry>
+  <entry>
+    <link rel="alternate" type="text/html" href="https://github.com/danyo1399/opengit/releases/tag/v0.2.0-rc.1"/>
+    <title>opengit 0.2.0-rc.1</title>
+    <content type="html">&lt;p&gt;RC 1&lt;/p&gt;</content>
+  </entry>
+  <entry>
+    <link rel="alternate" type="text/html" href="https://github.com/danyo1399/opengit/releases/tag/docs-2026"/>
+    <title>Docs</title>
+    <content type="html">Ignore</content>
+  </entry>
+</feed>`
+
+    const entries = parseAtomReleases(atomXml)
+    expect(entries.map((e) => e.tag)).toEqual(['v0.1.9', 'v0.3.0-alpha.1', 'v0.3.0-beta.2', 'v0.2.0-rc.1', 'docs-2026'])
+    expect(entries[2].content).toBe('')
+    expect(selectLatestAtomRelease(entries, false)?.tag).toBe('v0.1.9')
+    expect(selectLatestAtomRelease(entries, true)?.tag).toBe('v0.2.0-rc.1')
+  })
+
+  it('uses /releases/latest + latest-mac.yml when RC opt-in is off and matches Atom notes strictly by tag', async () => {
+    StubBaseProvider.requests = []
+    let atomIncludesLatest = true
+    StubBaseProvider.responder = async (url) => {
+      if (url.endsWith('/releases/latest')) {
+        return JSON.stringify({ tag_name: 'v0.2.0' })
+      }
+      if (url.endsWith('/releases.atom')) {
+        return atomIncludesLatest
+          ? `<feed><entry><link href="https://github.com/danyo1399/opengit/releases/tag/v0.2.0"/><title>opengit 0.2.0</title><content>&lt;p&gt;Stable notes&lt;/p&gt;</content></entry></feed>`
+          : `<feed><entry><link href="https://github.com/danyo1399/opengit/releases/tag/v0.2.1-rc.1"/><title>RC</title><content>Wrong notes</content></entry></feed>`
+      }
+      if (url.endsWith('/releases/download/v0.2.0/latest-mac.yml')) {
+        return JSON.stringify({
+          version: '0.2.0',
+          files: [{ url: 'opengit-0.2.0-arm64-mac.zip', sha512: 'abc123' }],
+        })
+      }
+      return null
+    }
+
+    const provider = new CustomProvider(
+      { owner: 'danyo1399', repo: 'opengit', receiveReleaseCandidates: false },
+      {},
+      { isUseMultipleRangeRequest: true, platform: 'darwin', executor: {} },
+    )
+    expect(provider.isUseMultipleRangeRequest).toBe(false)
+
+    const info = await provider.getLatestVersion()
+    expect(info).toMatchObject({
+      tag: 'v0.2.0',
+      version: '0.2.0',
+      releaseName: 'opengit 0.2.0',
+      releaseNotes: '<p>Stable notes</p>',
+    })
+    expect(StubBaseProvider.requests.some((r) => r.url.includes('rc-mac.yml'))).toBe(false)
+
+    const resolved = provider.resolveFiles(info)
+    expect(resolved[0].url.toString()).toBe('https://github.com/danyo1399/opengit/releases/download/v0.2.0/opengit-0.2.0-arm64-mac.zip')
+    expect((await provider.getBlockMapFiles(resolved[0].url, '0.1.8', '0.2.0')).map((u) => u.toString())).toEqual([
+      'https://github.com/danyo1399/opengit/releases/download/v0.1.8/opengit-0.1.8-arm64-mac.zip.blockmap',
+      'https://github.com/danyo1399/opengit/releases/download/v0.2.0/opengit-0.2.0-arm64-mac.zip.blockmap',
+    ])
+
+    // Must not attach another release's notes when tag is missing from Atom feed.
+    atomIncludesLatest = false
+    const withoutNotes = await provider.getLatestVersion()
+    expect(withoutNotes.releaseNotes).toBeUndefined()
+  })
+
+  it('promotes RC -> stable and fetches latest*.yml directly without rc*.yml 404s when RC opt-in is on', async () => {
+    StubBaseProvider.requests = []
+    StubBaseProvider.responder = async (url) => {
+      if (url.endsWith('/releases.atom')) {
+        return `<feed>
+          <entry><link href="https://github.com/danyo1399/opengit/releases/tag/v0.2.0-rc.2"/><title>RC 2</title><content>RC 2 notes</content></entry>
+          <entry><link href="https://github.com/danyo1399/opengit/releases/tag/v0.2.0"/><title>Stable 0.2.0</title><content>Stable 0.2.0 notes</content></entry>
+        </feed>`
+      }
+      if (url.endsWith('/releases/download/v0.2.0/latest-mac.yml')) {
+        return JSON.stringify({
+          version: '0.2.0',
+          files: [{ url: 'opengit 0.2.0 arm64.zip', sha512: 'sha512val' }],
+        })
+      }
+      return null
+    }
+
+    const provider = new CustomProvider(
+      { owner: 'danyo1399', repo: 'opengit', receiveReleaseCandidates: true },
+      {},
+      { isUseMultipleRangeRequest: true, platform: 'darwin', executor: {} },
+    )
+    const info = await provider.getLatestVersion()
+    expect(info).toMatchObject({
+      tag: 'v0.2.0',
+      version: '0.2.0',
+      releaseName: 'Stable 0.2.0',
+      releaseNotes: 'Stable 0.2.0 notes',
+    })
+    expect(StubBaseProvider.requests.every((r) => !r.url.includes('rc'))).toBe(true)
+    expect(provider.resolveFiles(info)[0].url.toString()).toBe(
+      'https://github.com/danyo1399/opengit/releases/download/v0.2.0/opengit-0.2.0-arm64.zip',
+    )
+  })
+
+  it('rejects files missing checksums in resolveGitHubUpdateFiles', () => {
+    expect(() =>
+      resolveGitHubUpdateFiles(
+        { tag: 'v0.2.0', version: '0.2.0', files: [{ url: 'app.zip' }] },
+        new URL('https://github.com/'),
+      ),
+    ).toThrow(/checksum/)
+  })
+
+  it('subclasses real electron-updater Provider and parses real YAML manifests', async () => {
+    const { createRequire } = await import('node:module')
+    const req = createRequire(import.meta.url)
+    const electronUpdaterPath = req.resolve('electron-updater')
+    const { Provider } = req(electronUpdaterPath) as { Provider: typeof StubBaseProvider }
+    const jsYaml = createRequire(electronUpdaterPath)('js-yaml') as { load: (raw: string) => unknown }
+
+    const RealBackedProvider = createGitHubReleaseProviderClass(Provider, {
+      parseYaml: (raw) => jsYaml.load(raw),
+    })
+
+    const requested: string[] = []
+    const executor = {
+      request: async (options: { hostname?: string; path?: string }) => {
+        const url = `https://${options.hostname ?? ''}${options.path ?? ''}`
+        requested.push(url)
+        if (url.endsWith('/releases.atom')) {
+          return `<feed><entry><link href="https://github.com/danyo1399/opengit/releases/tag/v0.2.0-rc.1"/><title>opengit 0.2.0-rc.1</title><content>&lt;p&gt;RC 1&lt;/p&gt;</content></entry></feed>`
+        }
+        if (url.endsWith('/releases/download/v0.2.0-rc.1/latest-mac.yml')) {
+          return [
+            'version: 0.2.0-rc.1',
+            'files:',
+            '  - url: opengit-0.2.0-rc.1-arm64-mac.zip',
+            '    sha512: deadbeef==',
+            '    size: 1234',
+          ].join('\n')
+        }
+        return null
+      },
+    }
+
+    const provider = new RealBackedProvider(
+      { owner: 'danyo1399', repo: 'opengit', receiveReleaseCandidates: true },
+      {},
+      { isUseMultipleRangeRequest: true, platform: 'darwin', executor },
+    )
+    expect(provider.isUseMultipleRangeRequest).toBe(false)
+
+    const info = await provider.getLatestVersion()
+    expect(info).toMatchObject({
+      tag: 'v0.2.0-rc.1',
+      version: '0.2.0-rc.1',
+      releaseName: 'opengit 0.2.0-rc.1',
+      releaseNotes: '<p>RC 1</p>',
+    })
+    expect(requested.some((u) => u.endsWith('/releases/download/v0.2.0-rc.1/latest-mac.yml'))).toBe(true)
+    const files = provider.resolveFiles(info)
+    expect(files[0].url.toString()).toBe(
+      'https://github.com/danyo1399/opengit/releases/download/v0.2.0-rc.1/opengit-0.2.0-rc.1-arm64-mac.zip',
+    )
+  })
+})
+
+describe('createUpdaterController release candidate opt-in transitions (full mode)', () => {
+  it('defaults receiveReleaseCandidates to false even on an RC build and reconfigures/checks on toggle', async () => {
+    const dir = makeTempDir()
+    const updater = new MockAutoUpdater()
+    const events: UpdateState[] = []
+    let checkCalls = 0
+
+    updater.checkImpl = async () => {
+      checkCalls++
+      if (checkCalls === 1) {
+        return null
+      }
+      updater.emit('update-available', { version: '0.2.0-rc.2', releaseNotes: '<p>RC 2</p>' })
+      return { updateInfo: { version: '0.2.0-rc.2', releaseNotes: '<p>RC 2</p>' } }
+    }
+    updater.downloadImpl = async () => {
+      updater.emit('update-downloaded', { version: '0.2.0-rc.2', releaseNotes: '<p>RC 2</p>' })
+    }
+
+    const controller = createUpdaterController({
+      mode: 'full',
+      currentVersion: '0.2.0-rc.1',
+      configDir: dir,
+      broadcast: (state) => events.push(state),
+      openExternal: vi.fn(async () => undefined),
+      loadAutoUpdater: () => updater,
+    })
+
+    // Defaults to false even when running an RC build.
+    expect(controller.getState()).toMatchObject({
+      status: 'idle',
+      autoUpdate: true,
+      receiveReleaseCandidates: false,
+    })
+
+    // Initial check errors then resets to error; toggling RC on from error triggers a check.
+    updater.checkImpl = async () => {
+      throw new Error('temporary network error')
+    }
+    const errored = await controller.checkForUpdates(true)
+    expect(errored.status).toBe('error')
+
+    updater.checkImpl = async () => {
+      checkCalls++
+      updater.emit('update-available', { version: '0.2.0-rc.2', releaseNotes: '<p>RC 2</p>' })
+      return { updateInfo: { version: '0.2.0-rc.2', releaseNotes: '<p>RC 2</p>' } }
+    }
+
+    const toggledOn = await controller.setReceiveReleaseCandidates(true)
+    expect(toggledOn).toMatchObject({ status: 'checking', autoUpdate: true, receiveReleaseCandidates: true })
+    expect(updater.allowPrerelease).toBe(true)
+    expect(updater.allowDowngrade).toBe(false)
+    expect(updater.setFeedURL).toHaveBeenLastCalledWith(
+      expect.objectContaining({ provider: 'custom', receiveReleaseCandidates: true }),
+    )
+
+    await vi.waitFor(() => expect(controller.getState().status).toBe('downloaded'))
+    expect(controller.getState()).toMatchObject({
+      status: 'downloaded',
+      version: '0.2.0-rc.2',
+      autoUpdate: true,
+      receiveReleaseCandidates: true,
+    })
+    expect(readUpdaterConfig(dir)).toEqual({ autoUpdate: true, receiveReleaseCandidates: true })
+    expect(events.some((e) => e.status === 'downloaded' && e.version === '0.2.0-rc.2')).toBe(true)
+  })
+
+  it('clears pending prerelease available/downloaded state on opt-out, preserves stable updates, and ignores in-flight RC completion', async () => {
+    const dir = makeTempDir()
+    await writeUpdaterConfig(dir, { autoUpdate: false, receiveReleaseCandidates: true })
+    const updater = new MockAutoUpdater()
+    const menuSyncs: boolean[] = []
+
+    let pendingVersion = '0.2.0-rc.1'
+    let finishDownload!: () => void
+    updater.checkImpl = async () => {
+      updater.emit('update-available', { version: pendingVersion })
+      return { updateInfo: { version: pendingVersion } }
+    }
+    updater.downloadImpl = () =>
+      new Promise<void>((resolve) => {
+        finishDownload = () => {
+          updater.emit('update-downloaded', { version: pendingVersion })
+          resolve()
+        }
+      })
+
+    const controller = createUpdaterController({
+      mode: 'full',
+      currentVersion: '0.1.8',
+      configDir: dir,
+      broadcast: () => undefined,
+      onDownloadedChanged: (ready) => menuSyncs.push(ready),
+      openExternal: vi.fn(async () => undefined),
+      loadAutoUpdater: () => updater,
+    })
+
+    // 1) Opting out while prerelease is 'available' clears to 'idle'.
+    await controller.checkForUpdates(true)
+    expect(controller.getState()).toMatchObject({ status: 'available', version: '0.2.0-rc.1' })
+    const clearedAvailable = await controller.setReceiveReleaseCandidates(false)
+    expect(clearedAvailable).toMatchObject({ status: 'idle', receiveReleaseCandidates: false })
+    expect(updater.allowPrerelease).toBe(false)
+    expect(updater.allowDowngrade).toBe(false)
+    expect(updater.setFeedURL).toHaveBeenLastCalledWith(
+      expect.objectContaining({ provider: 'custom', receiveReleaseCandidates: false }),
+    )
+
+    // 2) Opting out while prerelease is 'downloaded' clears to 'idle' and calls onDownloadedChanged(false).
+    await controller.setReceiveReleaseCandidates(true)
+    await vi.waitFor(() => expect(controller.getState().status).toBe('available'))
+    const downloadingPromise = controller.downloadUpdate(true)
+    finishDownload()
+    await downloadingPromise
+    expect(controller.getState()).toMatchObject({ status: 'downloaded', version: '0.2.0-rc.1' })
+    expect(menuSyncs).toEqual([true])
+
+    const clearedDownloaded = await controller.setReceiveReleaseCandidates(false)
+    expect(clearedDownloaded).toMatchObject({ status: 'idle', receiveReleaseCandidates: false })
+    expect(menuSyncs).toEqual([true, false])
+
+    // 3) Opting out mid-flight while prerelease is 'downloading' prevents stale 'downloaded' promotion.
+    await controller.setReceiveReleaseCandidates(true)
+    await vi.waitFor(() => expect(controller.getState().status).toBe('available'))
+    const inFlight = controller.downloadUpdate(true)
+    expect(controller.getState().status).toBe('downloading')
+    await controller.setReceiveReleaseCandidates(false)
+    expect(controller.getState().status).toBe('idle')
+    finishDownload()
+    await inFlight
+    expect(controller.getState().status).toBe('idle')
+    expect(menuSyncs).toEqual([true, false])
+
+    // 4) Opting out preserves a pending stable update.
+    pendingVersion = '0.2.0'
+    await controller.checkForUpdates(true)
+    const stableDownload = controller.downloadUpdate(true)
+    finishDownload()
+    await stableDownload
+    expect(controller.getState()).toMatchObject({ status: 'downloaded', version: '0.2.0' })
+
+    await controller.setReceiveReleaseCandidates(true)
+    await controller.setReceiveReleaseCandidates(false)
+    expect(controller.getState()).toMatchObject({ status: 'downloaded', version: '0.2.0', receiveReleaseCandidates: false })
+  })
+
+  it('suppresses rolled-back RC version in background while allowing newer RC or stable', async () => {
+    const dir = makeTempDir()
+    await writeUpdaterConfig(dir, { receiveReleaseCandidates: true })
+    const updater = new MockAutoUpdater()
+    let availableVersion = '0.2.0-rc.1'
+    let downloadCount = 0
+
+    updater.checkImpl = async () => {
+      updater.emit('update-available', { version: availableVersion })
+      return { updateInfo: { version: availableVersion } }
+    }
+    updater.downloadImpl = async () => {
+      downloadCount++
+      updater.emit('update-downloaded', { version: availableVersion })
+    }
+
+    const rollback = makeMockRollback({
+      reconcileOnStartup: vi.fn((): StartupReconcileResult => ({
+        kind: 'suppressed',
+        failedVersion: '0.2.0-rc.1',
+      })),
+    })
+
+    const controller = createUpdaterController({
+      mode: 'full',
+      currentVersion: '0.1.8',
+      configDir: dir,
+      broadcast: () => undefined,
+      openExternal: vi.fn(async () => undefined),
+      rollback,
+      loadAutoUpdater: () => updater,
+    })
+
+    expect((await controller.checkForUpdates(false)).status).toBe('idle')
+    expect(downloadCount).toBe(0)
+
+    availableVersion = '0.2.0-rc.2'
+    await controller.checkForUpdates(false)
+    await vi.waitFor(() => expect(controller.getState().status).toBe('downloaded'))
+    expect(controller.getState().version).toBe('0.2.0-rc.2')
+    expect(downloadCount).toBe(1)
   })
 })

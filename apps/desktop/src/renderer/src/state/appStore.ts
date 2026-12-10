@@ -218,7 +218,7 @@ export const useApp = create<AppState>()((set, get) => ({
   activityRepoPath: null,
   repoStores: {},
   savedAgentSessions: [],
-  updateState: { status: 'idle', autoUpdate: true },
+  updateState: { status: 'idle', autoUpdate: true, receiveReleaseCandidates: false },
   busy: {},
   progress: {},
 
@@ -236,7 +236,7 @@ export const useApp = create<AppState>()((set, get) => ({
       api.app.getOpenTabs().catch(() => null),
       api.app.getSavedAgentSessions().catch(() => [] as SavedAgentSession[]),
       api.chat.listRunning().catch(() => []),
-      api.app.getUpdateState().catch((): UpdateState => ({ status: 'disabled', autoUpdate: true })),
+      api.app.getUpdateState().catch((): UpdateState => ({ status: 'disabled', autoUpdate: true, receiveReleaseCandidates: false })),
     ])
     applyTheme(settings)
     agentSessionsBootstrapped = true

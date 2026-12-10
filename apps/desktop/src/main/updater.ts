@@ -32,6 +32,7 @@ export type UpdateMode = 'disabled' | 'full' | 'manual'
 
 export interface UpdaterConfig {
   autoUpdate: boolean
+  receiveReleaseCandidates: boolean
 }
 
 export interface UpdaterLogger {
@@ -56,6 +57,7 @@ export interface AutoUpdaterLike {
   autoInstallOnAppQuit: boolean
   allowPrerelease: boolean
   allowDowngrade: boolean
+  setFeedURL?: (options: Record<string, unknown>) => void
   on(event: 'update-available', listener: (info: AutoUpdaterInfo) => void): unknown
   on(event: 'update-not-available', listener: (info: AutoUpdaterInfo) => void): unknown
   on(event: 'download-progress', listener: (progress: AutoUpdaterProgress) => void): unknown
@@ -72,6 +74,7 @@ export interface UpdaterHandle {
   stop(): void
   getState(): UpdateState
   setAutoUpdate(enabled: boolean): Promise<UpdateState>
+  setReceiveReleaseCandidates(enabled: boolean): Promise<UpdateState>
   checkForUpdates(userInitiated?: boolean): Promise<UpdateState>
   downloadUpdate(userInitiated?: boolean): Promise<UpdateState>
   installUpdate(): Promise<void>
@@ -104,10 +107,24 @@ export function parseSemver(raw: string): ParsedSemver | null {
   return { major, minor, patch, prerelease, normalized }
 }
 
-/** Whether `version` carries a SemVer prerelease tag (e.g. `0.2.0-beta.1`). */
+/** Whether `version` carries a SemVer prerelease tag (e.g. `0.2.0-rc.1`). */
 export function isPrerelease(version: string): boolean {
   const parsed = parseSemver(version)
   return Boolean(parsed && parsed.prerelease.length > 0)
+}
+
+/** Whether `version` is a SemVer release candidate tag (`-rc` / `-rc.*`, case-insensitive). */
+export function isReleaseCandidate(version: string): boolean {
+  const parsed = parseSemver(version)
+  return Boolean(parsed && parsed.prerelease.length > 0 && parsed.prerelease[0]?.toLowerCase() === 'rc')
+}
+
+/** Whether `version` is eligible under the RC opt-in preference (stable always; `-rc.*` only when opted in). */
+export function isEligibleUpdateVersion(version: string, receiveReleaseCandidates: boolean): boolean {
+  const parsed = parseSemver(version)
+  if (!parsed) return false
+  if (parsed.prerelease.length === 0) return true
+  return receiveReleaseCandidates && isReleaseCandidate(version)
 }
 
 function compareParsedSemver(a: ParsedSemver, b: ParsedSemver): number {
@@ -290,27 +307,37 @@ export function createUpdaterLogger(target: Logger): UpdaterLogger {
   }
 }
 
-/** Read the app-wide updater preference from `baseDataDir()/updater.json`. Defaults to `true`. */
+/** Read the app-wide updater preferences from `baseDataDir()/updater.json`. Defaults to `{ autoUpdate: true, receiveReleaseCandidates: false }`. */
 export function readUpdaterConfig(dir: string): UpdaterConfig {
   try {
     const raw = readFileSync(path.join(dir, UPDATER_CONFIG_FILE), 'utf8')
-    const parsed = JSON.parse(raw) as { autoUpdate?: unknown } | null
-    return { autoUpdate: typeof parsed?.autoUpdate === 'boolean' ? parsed.autoUpdate : true }
+    const parsed = JSON.parse(raw) as { autoUpdate?: unknown; receiveReleaseCandidates?: unknown } | null
+    return {
+      autoUpdate: typeof parsed?.autoUpdate === 'boolean' ? parsed.autoUpdate : true,
+      receiveReleaseCandidates: typeof parsed?.receiveReleaseCandidates === 'boolean' ? parsed.receiveReleaseCandidates : false,
+    }
   } catch {
-    return { autoUpdate: true }
+    return { autoUpdate: true, receiveReleaseCandidates: false }
   }
 }
 
-let configWrites: Promise<void> = Promise.resolve()
+let configWrites: Promise<unknown> = Promise.resolve()
 
-/** Persist the app-wide updater preference atomically into `dir/updater.json`. */
-export function writeUpdaterConfig(dir: string, config: UpdaterConfig): Promise<void> {
-  const nextWrite = configWrites.then(async () => {
+/** Persist app-wide updater preferences atomically into `dir/updater.json`, preserving omitted fields. */
+export function writeUpdaterConfig(dir: string, patch: Partial<UpdaterConfig>): Promise<UpdaterConfig> {
+  const nextWrite = configWrites.then(async (): Promise<UpdaterConfig> => {
+    const current = readUpdaterConfig(dir)
+    const next: UpdaterConfig = {
+      autoUpdate: patch.autoUpdate !== undefined ? Boolean(patch.autoUpdate) : current.autoUpdate,
+      receiveReleaseCandidates:
+        patch.receiveReleaseCandidates !== undefined ? Boolean(patch.receiveReleaseCandidates) : current.receiveReleaseCandidates,
+    }
     await fs.mkdir(dir, { recursive: true })
     const target = path.join(dir, UPDATER_CONFIG_FILE)
     const temp = path.join(dir, `${UPDATER_CONFIG_FILE}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`)
-    await fs.writeFile(temp, `${JSON.stringify({ autoUpdate: Boolean(config.autoUpdate) }, null, 2)}\n`, 'utf8')
+    await fs.writeFile(temp, `${JSON.stringify(next, null, 2)}\n`, 'utf8')
     await fs.rename(temp, target)
+    return next
   })
   configWrites = nextWrite.catch(() => undefined)
   return nextWrite
@@ -389,6 +416,285 @@ function parseReleaseCandidate(payload: unknown): { version: string; releaseNote
   }
 }
 
+export interface AtomReleaseEntry {
+  tag: string
+  title: string
+  content: string
+}
+
+function unwrapAtomText(raw: string): string {
+  const trimmed = raw.trim()
+  const cdata = /^<!\[CDATA\[([\s\S]*?)\]\]>$/.exec(trimmed)
+  if (cdata) return cdata[1] ?? ''
+  return decodeEntities(raw)
+}
+
+function decodeTag(rawTag: string): string {
+  try {
+    return decodeURIComponent(rawTag)
+  } catch {
+    return rawTag
+  }
+}
+
+/** Extract release entries from GitHub's `releases.atom` feed. */
+export function parseAtomReleases(xml: string): AtomReleaseEntry[] {
+  const entries: AtomReleaseEntry[] = []
+  const entryRegex = /<entry\b[^>]*>([\s\S]*?)<\/entry>/gi
+  for (let match = entryRegex.exec(xml); match !== null; match = entryRegex.exec(xml)) {
+    const block = match[1] ?? ''
+    let tag: string | null = null
+    const linkRegex = /<link\b[^>]*>/gi
+    for (let linkMatch = linkRegex.exec(block); linkMatch !== null; linkMatch = linkRegex.exec(block)) {
+      const hrefAttr = /\bhref\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(linkMatch[0])
+      const hrefRaw = hrefAttr?.[1] ?? hrefAttr?.[2]
+      if (!hrefRaw) continue
+      const href = decodeEntities(hrefRaw)
+      const tagMatch = /\/tag\/([^/?#]+)$/.exec(href)
+      if (tagMatch?.[1]) {
+        tag = decodeTag(tagMatch[1])
+        break
+      }
+    }
+    if (!tag) continue
+    const titleMatch = /<title\b[^>]*>([\s\S]*?)<\/title>/i.exec(block)
+    const contentMatch = /<content\b[^>]*>([\s\S]*?)<\/content>/i.exec(block)
+    const title = titleMatch ? unwrapAtomText(titleMatch[1] ?? '').trim() : ''
+    const rawContent = contentMatch ? unwrapAtomText(contentMatch[1] ?? '') : ''
+    const content = rawContent.trim() === 'No content.' ? '' : rawContent
+    entries.push({ tag, title, content })
+  }
+  return entries
+}
+
+/** Select the highest valid SemVer entry from `releases.atom` matching the RC opt-in policy. */
+export function selectLatestAtomRelease(entries: readonly AtomReleaseEntry[], receiveReleaseCandidates: boolean): AtomReleaseEntry | null {
+  let best: AtomReleaseEntry | null = null
+  for (const entry of entries) {
+    if (!isEligibleUpdateVersion(entry.tag, receiveReleaseCandidates)) continue
+    if (!best || compareSemver(entry.tag, best.tag) > 0) best = entry
+  }
+  return best
+}
+
+export interface ProviderRuntimeOptionsLike {
+  isUseMultipleRangeRequest: boolean
+  platform: 'darwin' | 'linux' | 'win32'
+  executor: unknown
+}
+
+export interface ProviderUpdateFileInfoLike {
+  url: string
+  sha2?: string
+  sha512?: string
+}
+
+export interface ProviderPackageFileInfoLike {
+  path: string
+  size?: number
+  blockMapSize?: number
+  sha512: string
+  isAdminRightsRequired?: boolean
+}
+
+export interface GitHubUpdateInfo {
+  tag: string
+  version: string
+  files?: ProviderUpdateFileInfoLike[]
+  path?: string
+  sha2?: string
+  sha512?: string
+  releaseName?: string | null
+  releaseNotes?: string | null
+  packages?: Record<string, ProviderPackageFileInfoLike>
+  [key: string]: unknown
+}
+
+export interface ResolvedUpdateFileInfoLike {
+  url: URL
+  info: ProviderUpdateFileInfoLike
+  packageInfo?: ProviderPackageFileInfoLike
+}
+
+export interface ProviderBaseLike {
+  readonly isUseMultipleRangeRequest: boolean
+  getBlockMapFiles(baseUrl: URL, oldVersion: string, newVersion: string, oldBlockMapFileBaseUrl?: string | null): URL[] | Promise<URL[]>
+  getDefaultChannelName(): string
+  httpRequest(url: URL, headers?: Record<string, string> | null, cancellationToken?: unknown): Promise<string | null>
+}
+
+export type ProviderConstructorLike = abstract new (runtimeOptions: ProviderRuntimeOptionsLike) => ProviderBaseLike
+
+export interface GitHubReleaseProviderOptions {
+  owner?: string
+  repo?: string
+  receiveReleaseCandidates?: boolean
+}
+
+function newProviderUrl(pathname: string, baseUrl: URL): URL {
+  const result = new URL(pathname, baseUrl)
+  if (baseUrl.search) result.search = baseUrl.search
+  return result
+}
+
+/** Resolve update artifact URLs and verify checksums matching `electron-updater`'s `Provider.resolveFiles`. */
+export function resolveGitHubUpdateFiles(
+  updateInfo: GitHubUpdateInfo,
+  baseUrl: URL,
+  pathTransformer: (p: string) => string = (p) => p,
+): ResolvedUpdateFileInfoLike[] {
+  const files: ProviderUpdateFileInfoLike[] =
+    updateInfo.files != null && updateInfo.files.length > 0
+      ? updateInfo.files
+      : updateInfo.path != null
+        ? [{ url: updateInfo.path, sha2: updateInfo.sha2, sha512: updateInfo.sha512 }]
+        : []
+  if (files.length === 0) {
+    throw new Error(`No files provided for update ${updateInfo.version}`)
+  }
+
+  const result: ResolvedUpdateFileInfoLike[] = files.map((fileInfo) => {
+    if (fileInfo.sha2 == null && fileInfo.sha512 == null) {
+      throw new Error(`Update info for ${fileInfo.url} does not contain a sha256 or sha512 checksum`)
+    }
+    return {
+      url: newProviderUrl(pathTransformer(fileInfo.url), baseUrl),
+      info: fileInfo,
+    }
+  })
+
+  const packages = updateInfo.packages
+  const packageInfo = packages == null ? null : packages[process.arch] || packages.ia32
+  if (packageInfo != null) {
+    result[0].packageInfo = {
+      ...packageInfo,
+      path: newProviderUrl(pathTransformer(packageInfo.path), baseUrl).href,
+    }
+  }
+  return result
+}
+
+/**
+ * Build a custom `electron-updater` `Provider` subclass that fixes stock `GitHubProvider` bugs:
+ * - Supports `-rc.*` → stable promotion (stock `GitHubProvider` hardcodes `["alpha", "beta"]`).
+ * - Scans all `releases.atom` entries and picks highest SemVer (fixes interleaved stable hotfixes).
+ * - Filters strictly to stable + `-rc.*` (never `-alpha.*`/`-beta.*`) and fetches `latest*.yml` directly.
+ */
+export function createGitHubReleaseProviderClass(
+  BaseProvider: ProviderConstructorLike,
+  helpers: { parseYaml?: (raw: string) => unknown; createCancellationToken?: () => unknown } = {},
+) {
+  const parseYaml = helpers.parseYaml ?? ((raw: string) => JSON.parse(raw) as unknown)
+  return class GitHubReleaseProvider extends BaseProvider {
+    private readonly owner: string
+    private readonly repo: string
+    private readonly receiveReleaseCandidates: boolean
+    private readonly baseUrl = new URL('https://github.com/')
+
+    constructor(options: GitHubReleaseProviderOptions, _updater: unknown, runtimeOptions: ProviderRuntimeOptionsLike) {
+      super({
+        ...runtimeOptions,
+        // GitHub release downloads redirect to S3, which does not support multi-range requests.
+        isUseMultipleRangeRequest: false,
+      })
+      this.owner = options.owner || GITHUB_OWNER
+      this.repo = options.repo || GITHUB_REPO
+      this.receiveReleaseCandidates = Boolean(options.receiveReleaseCandidates)
+    }
+
+    private get basePath(): string {
+      return `/${this.owner}/${this.repo}/releases`
+    }
+
+    private getBaseDownloadPath(tag: string, fileName: string): string {
+      return `${this.basePath}/download/${tag}/${fileName}`
+    }
+
+    async getLatestVersion(): Promise<GitHubUpdateInfo> {
+      const cancellationToken = helpers.createCancellationToken?.()
+      let tag: string | null = null
+      let matchedEntry: AtomReleaseEntry | null = null
+
+      if (this.receiveReleaseCandidates) {
+        const feedUrl = newProviderUrl(`${this.basePath}.atom`, this.baseUrl)
+        const feedXml = await this.httpRequest(
+          feedUrl,
+          { accept: 'application/xml, application/atom+xml, text/xml, */*' },
+          cancellationToken,
+        )
+        if (!feedXml) {
+          throw new Error(`No published versions on GitHub (${feedUrl})`)
+        }
+        const entries = parseAtomReleases(feedXml)
+        matchedEntry = selectLatestAtomRelease(entries, true)
+        tag = matchedEntry?.tag ?? null
+        if (!tag) {
+          throw new Error('No published versions on GitHub')
+        }
+      } else {
+        const latestUrl = newProviderUrl(`${this.basePath}/latest`, this.baseUrl)
+        const rawLatest = await this.httpRequest(latestUrl, { Accept: 'application/json' }, cancellationToken)
+        if (!rawLatest) {
+          throw new Error(`Unable to find latest version on GitHub (${latestUrl})`)
+        }
+        const releaseInfo = JSON.parse(rawLatest) as { tag_name?: unknown } | null
+        const candidateTag = typeof releaseInfo?.tag_name === 'string' ? releaseInfo.tag_name : ''
+        if (!candidateTag || !isEligibleUpdateVersion(candidateTag, false)) {
+          throw new Error(`Unable to find a valid stable release on GitHub (${latestUrl})`)
+        }
+        tag = candidateTag
+        const normalizedTarget = parseSemver(tag)?.normalized
+        try {
+          const feedXml = await this.httpRequest(
+            newProviderUrl(`${this.basePath}.atom`, this.baseUrl),
+            { accept: 'application/xml, application/atom+xml, text/xml, */*' },
+            cancellationToken,
+          )
+          if (feedXml) {
+            const entries = parseAtomReleases(feedXml)
+            matchedEntry =
+              entries.find((entry) => entry.tag === tag || (normalizedTarget && parseSemver(entry.tag)?.normalized === normalizedTarget)) ??
+              null
+          }
+        } catch {
+          // Release notes from the Atom feed are optional; do not fail stable updates if the feed request fails.
+        }
+      }
+
+      const channelFile = `${this.getDefaultChannelName()}.yml`
+      const channelFileUrl = newProviderUrl(this.getBaseDownloadPath(tag, channelFile), this.baseUrl)
+      const rawManifest = await this.httpRequest(channelFileUrl, null, cancellationToken)
+      if (rawManifest == null) {
+        throw new Error(`Cannot find ${channelFile} in release ${tag} (${channelFileUrl})`)
+      }
+      const parsedManifest = parseYaml(rawManifest)
+      if (!parsedManifest || typeof parsedManifest !== 'object' || typeof (parsedManifest as { version?: unknown }).version !== 'string') {
+        throw new Error(`Cannot parse update info from ${channelFile} (${channelFileUrl})`)
+      }
+
+      const manifestVersion = (parsedManifest as { version: string }).version
+      const result: Record<string, unknown> = { ...(parsedManifest as Record<string, unknown>) }
+      if (result.releaseName == null && matchedEntry?.title) {
+        result.releaseName = matchedEntry.title
+      }
+      if (result.releaseNotes == null && matchedEntry?.content) {
+        result.releaseNotes = matchedEntry.content
+      }
+      return {
+        ...result,
+        version: manifestVersion,
+        tag,
+      }
+    }
+
+    resolveFiles(updateInfo: GitHubUpdateInfo): ResolvedUpdateFileInfoLike[] {
+      return resolveGitHubUpdateFiles(updateInfo, this.baseUrl, (p) =>
+        this.getBaseDownloadPath(updateInfo.tag, p.replace(/ /g, '-')),
+      )
+    }
+  }
+}
+
 export interface UpdaterControllerDeps {
   mode: UpdateMode
   disabledReason?: UpdateDisabledReason
@@ -400,6 +706,7 @@ export interface UpdaterControllerDeps {
   recordError?: (input: { label: string; error: unknown; detail?: string }) => void
   rollback?: UpdateRollbackManager
   loadAutoUpdater?: () => AutoUpdaterLike
+  loadCustomProviderClass?: () => unknown
   fetchFn?: typeof fetch
   log?: Logger
   now?: () => number
@@ -412,12 +719,26 @@ function errorMessageOf(error: unknown): string {
   return String(error)
 }
 
-function loadDefaultAutoUpdater(): AutoUpdaterLike {
+function loadDefaultElectronUpdater(): {
+  autoUpdater: AutoUpdaterLike
+  customProviderClass: unknown
+} {
   // electron-updater is CommonJS with dynamic require() calls for platform updaters;
   // load it lazily through createRequire so ESM dev/detect-only builds never import it.
   const require = createRequire(import.meta.url)
-  const loaded = require('electron-updater') as { autoUpdater: AutoUpdaterLike }
-  return loaded.autoUpdater
+  const electronUpdaterPath = require.resolve('electron-updater')
+  const loaded = require(electronUpdaterPath) as {
+    autoUpdater: AutoUpdaterLike
+    Provider: ProviderConstructorLike
+    CancellationToken: new () => unknown
+  }
+  const updaterRequire = createRequire(electronUpdaterPath)
+  const jsYaml = updaterRequire('js-yaml') as { load: (raw: string) => unknown }
+  const customProviderClass = createGitHubReleaseProviderClass(loaded.Provider, {
+    parseYaml: (raw) => jsYaml.load(raw),
+    createCancellationToken: () => new loaded.CancellationToken(),
+  })
+  return { autoUpdater: loaded.autoUpdater, customProviderClass }
 }
 
 /** Build the main-process updater state machine with injectable side effects for unit testing. */
@@ -433,14 +754,22 @@ export function createUpdaterController(deps: UpdaterControllerDeps): UpdaterHan
       recordActivityError({ scope: 'application', label: input.label, detail: input.detail, error: input.error })
     })
 
-  const readAutoUpdate = (): boolean => readUpdaterConfig(deps.configDir).autoUpdate
+  const readConfig = (): UpdaterConfig => readUpdaterConfig(deps.configDir)
   const disabledReason: UpdateDisabledReason | undefined =
     deps.mode === 'disabled' ? (deps.disabledReason ?? 'dev') : undefined
-  const disabledState = (autoUpdate: boolean, userInitiated?: boolean): UpdateState => ({
+  const disabledState = (config: UpdaterConfig, userInitiated?: boolean): UpdateState => ({
     status: 'disabled',
-    autoUpdate,
+    autoUpdate: config.autoUpdate,
+    receiveReleaseCandidates: config.receiveReleaseCandidates,
     ...(disabledReason ? { disabledReason } : {}),
     ...(userInitiated ? { userInitiated: true } : {}),
+  })
+  const idleState = (config: UpdaterConfig): UpdateState => ({
+    status: 'idle',
+    autoUpdate: config.autoUpdate,
+    receiveReleaseCandidates: config.receiveReleaseCandidates,
+    ...(deps.mode === 'manual' ? { manualOnly: true } : {}),
+    userInitiated: false,
   })
 
   let suppressedVersion: string | null = null
@@ -448,12 +777,14 @@ export function createUpdaterController(deps: UpdaterControllerDeps): UpdaterHan
   let activeInstallContext: PendingInstallContext | null = null
   let activeInstallVersion: string | undefined = undefined
 
+  const initialConfig = readConfig()
   let state: UpdateState =
     deps.mode === 'disabled'
-      ? disabledState(readAutoUpdate())
+      ? disabledState(initialConfig)
       : {
           status: 'idle',
-          autoUpdate: readAutoUpdate(),
+          autoUpdate: initialConfig.autoUpdate,
+          receiveReleaseCandidates: initialConfig.receiveReleaseCandidates,
           ...(deps.mode === 'manual' ? { manualOnly: true } : {}),
         }
 
@@ -471,7 +802,8 @@ export function createUpdaterController(deps: UpdaterControllerDeps): UpdaterHan
       })
       state = {
         status: 'rolled-back',
-        autoUpdate: readAutoUpdate(),
+        autoUpdate: initialConfig.autoUpdate,
+        receiveReleaseCandidates: initialConfig.receiveReleaseCandidates,
         previousVersion: reconciled.previousVersion,
         failedVersion: reconciled.failedVersion,
         error: reason,
@@ -489,7 +821,8 @@ export function createUpdaterController(deps: UpdaterControllerDeps): UpdaterHan
       })
       state = {
         status: 'error',
-        autoUpdate: readAutoUpdate(),
+        autoUpdate: initialConfig.autoUpdate,
+        receiveReleaseCandidates: initialConfig.receiveReleaseCandidates,
         version: reconciled.failedVersion,
         error: reason,
         userInitiated: true,
@@ -500,6 +833,8 @@ export function createUpdaterController(deps: UpdaterControllerDeps): UpdaterHan
   }
 
   let autoUpdater: AutoUpdaterLike | null = null
+  let customProviderClass: unknown = null
+  let cachedDefaultUpdater: { autoUpdater: AutoUpdaterLike; customProviderClass: unknown } | null = null
   let initializedUpdater = false
   let started = false
   let initialTimer: NodeJS.Timeout | null = null
@@ -557,10 +892,12 @@ export function createUpdaterController(deps: UpdaterControllerDeps): UpdaterHan
     }
 
     recordError({ label: 'Install update', detail: targetVersion, error })
+    const config = readConfig()
     if (!restored) {
       setState({
         status: 'error',
-        autoUpdate: readAutoUpdate(),
+        autoUpdate: config.autoUpdate,
+        receiveReleaseCandidates: config.receiveReleaseCandidates,
         ...(targetVersion ? { version: targetVersion } : {}),
         error: finalMessage,
         userInitiated: true,
@@ -569,7 +906,8 @@ export function createUpdaterController(deps: UpdaterControllerDeps): UpdaterHan
     }
     setState({
       status: 'rolled-back',
-      autoUpdate: readAutoUpdate(),
+      autoUpdate: config.autoUpdate,
+      receiveReleaseCandidates: config.receiveReleaseCandidates,
       previousVersion: deps.currentVersion,
       ...(targetVersion ? { failedVersion: targetVersion } : {}),
       error: finalMessage,
@@ -577,14 +915,33 @@ export function createUpdaterController(deps: UpdaterControllerDeps): UpdaterHan
     })
   }
 
+  const configureAutoUpdater = (updater: AutoUpdaterLike, receiveReleaseCandidates: boolean): void => {
+    // Keep allowDowngrade false and avoid touching autoUpdater.channel (whose setter forces allowDowngrade = true).
+    updater.allowPrerelease = receiveReleaseCandidates
+    updater.allowDowngrade = false
+    updater.setFeedURL?.({
+      provider: 'custom',
+      updateProvider: customProviderClass,
+      owner: GITHUB_OWNER,
+      repo: GITHUB_REPO,
+      receiveReleaseCandidates,
+    })
+  }
+
   const ensureAutoUpdater = (): AutoUpdaterLike => {
     if (autoUpdater && initializedUpdater) return autoUpdater
-    autoUpdater = (deps.loadAutoUpdater ?? loadDefaultAutoUpdater)()
+    if (deps.loadAutoUpdater) {
+      autoUpdater = deps.loadAutoUpdater()
+      customProviderClass = deps.loadCustomProviderClass ? deps.loadCustomProviderClass() : class MockGitHubReleaseProvider {}
+    } else {
+      if (!cachedDefaultUpdater) cachedDefaultUpdater = loadDefaultElectronUpdater()
+      autoUpdater = cachedDefaultUpdater.autoUpdater
+      customProviderClass = deps.loadCustomProviderClass ? deps.loadCustomProviderClass() : cachedDefaultUpdater.customProviderClass
+    }
     autoUpdater.logger = createUpdaterLogger(logTarget)
     autoUpdater.autoDownload = false
     autoUpdater.autoInstallOnAppQuit = false
-    autoUpdater.allowPrerelease = isPrerelease(deps.currentVersion)
-    autoUpdater.allowDowngrade = false
+    configureAutoUpdater(autoUpdater, readConfig().receiveReleaseCandidates)
 
     autoUpdater.on('update-available', (info) => {
       activeCheckResolveAvailable?.(info)
@@ -612,6 +969,7 @@ export function createUpdaterController(deps: UpdaterControllerDeps): UpdaterHan
         ...state,
         status: 'downloading',
         autoUpdate: state.autoUpdate,
+        receiveReleaseCandidates: state.receiveReleaseCandidates,
         percent,
         userInitiated: downloadUserInitiated,
       })
@@ -624,9 +982,15 @@ export function createUpdaterController(deps: UpdaterControllerDeps): UpdaterHan
       if (activeDownloadResolve) {
         activeDownloadResolve(info)
       } else {
+        const config = readConfig()
+        if (version && isPrerelease(version) && !config.receiveReleaseCandidates) {
+          setState(idleState(config))
+          return
+        }
         setState({
           status: 'downloaded',
-          autoUpdate: readAutoUpdate(),
+          autoUpdate: config.autoUpdate,
+          receiveReleaseCandidates: config.receiveReleaseCandidates,
           ...(version ? { version } : {}),
           ...(notes ? { releaseNotes: notes } : {}),
           percent: 100,
@@ -651,9 +1015,10 @@ export function createUpdaterController(deps: UpdaterControllerDeps): UpdaterHan
     return autoUpdater
   }
 
-  const runManualCheck = async (): Promise<{ version: string; releaseNotes?: string; releaseUrl: string } | null> => {
-    const prerelease = isPrerelease(deps.currentVersion)
-    const url = prerelease
+  const runManualCheck = async (
+    receiveReleaseCandidates: boolean,
+  ): Promise<{ version: string; releaseNotes?: string; releaseUrl: string } | null> => {
+    const url = receiveReleaseCandidates
       ? `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/releases?per_page=20`
       : `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/releases/latest`
 
@@ -671,10 +1036,16 @@ export function createUpdaterController(deps: UpdaterControllerDeps): UpdaterHan
     })
 
     if (response.status === 304 && cached) {
-      if (!cached.release || !isNewerVersion(cached.release.version, deps.currentVersion)) return null
+      if (
+        !cached.release ||
+        !isEligibleUpdateVersion(cached.release.version, receiveReleaseCandidates) ||
+        !isNewerVersion(cached.release.version, deps.currentVersion)
+      ) {
+        return null
+      }
       return cached.release
     }
-    if (response.status === 404 && !prerelease) {
+    if (response.status === 404 && !receiveReleaseCandidates) {
       etagCache.delete(url)
       return null
     }
@@ -688,17 +1059,24 @@ export function createUpdaterController(deps: UpdaterControllerDeps): UpdaterHan
     const body: unknown = await response.json()
     let best: { version: string; releaseNotes?: string; releaseUrl: string } | null = null
 
-    if (prerelease) {
+    if (receiveReleaseCandidates) {
       if (Array.isArray(body)) {
         for (const item of body) {
           const candidate = parseReleaseCandidate(item)
-          if (!candidate || !isNewerVersion(candidate.version, deps.currentVersion)) continue
+          if (!candidate || !isEligibleUpdateVersion(candidate.version, true) || !isNewerVersion(candidate.version, deps.currentVersion)) {
+            continue
+          }
           if (!best || compareSemver(candidate.version, best.version) > 0) best = candidate
         }
       }
     } else {
       const single = parseReleaseCandidate(body)
-      if (single && (!body || (body as GitHubReleasePayload).prerelease !== true) && isNewerVersion(single.version, deps.currentVersion)) {
+      if (
+        single &&
+        (!body || (body as GitHubReleasePayload).prerelease !== true) &&
+        isEligibleUpdateVersion(single.version, false) &&
+        isNewerVersion(single.version, deps.currentVersion)
+      ) {
         best = single
       }
     }
@@ -710,21 +1088,36 @@ export function createUpdaterController(deps: UpdaterControllerDeps): UpdaterHan
   }
 
   const downloadUpdateInternal = (userInitiated: boolean): Promise<UpdateState> => {
+    const startConfig = readConfig()
     if (inFlightDownload) {
       if (userInitiated && !downloadUserInitiated) {
         downloadUserInitiated = true
         if (state.status === 'downloading') {
-          setState({ ...state, autoUpdate: readAutoUpdate(), userInitiated: true })
+          setState({
+            ...state,
+            autoUpdate: startConfig.autoUpdate,
+            receiveReleaseCandidates: startConfig.receiveReleaseCandidates,
+            userInitiated: true,
+          })
         }
       }
       return inFlightDownload
     }
     if (state.status === 'downloaded') {
-      const next = setState({ ...state, autoUpdate: readAutoUpdate(), userInitiated })
+      const next = setState({
+        ...state,
+        autoUpdate: startConfig.autoUpdate,
+        receiveReleaseCandidates: startConfig.receiveReleaseCandidates,
+        userInitiated,
+      })
       return Promise.resolve(next)
     }
     if (deps.mode !== 'full' || state.status !== 'available') {
-      return Promise.resolve({ ...state, autoUpdate: readAutoUpdate() })
+      return Promise.resolve({
+        ...state,
+        autoUpdate: startConfig.autoUpdate,
+        receiveReleaseCandidates: startConfig.receiveReleaseCandidates,
+      })
     }
 
     downloadUserInitiated = userInitiated
@@ -736,7 +1129,8 @@ export function createUpdaterController(deps: UpdaterControllerDeps): UpdaterHan
 
     setState({
       status: 'downloading',
-      autoUpdate: readAutoUpdate(),
+      autoUpdate: startConfig.autoUpdate,
+      receiveReleaseCandidates: startConfig.receiveReleaseCandidates,
       ...(version ? { version } : {}),
       ...(releaseNotes ? { releaseNotes } : {}),
       percent: 0,
@@ -782,9 +1176,14 @@ export function createUpdaterController(deps: UpdaterControllerDeps): UpdaterHan
 
         const finalVersion = typeof info?.version === 'string' && info.version ? info.version : version
         const finalNotes = flattenReleaseNotes(info?.releaseNotes) ?? releaseNotes
+        const latestConfig = readConfig()
+        if (finalVersion && isPrerelease(finalVersion) && !latestConfig.receiveReleaseCandidates) {
+          return setState(idleState(latestConfig))
+        }
         return setState({
           status: 'downloaded',
-          autoUpdate: readAutoUpdate(),
+          autoUpdate: latestConfig.autoUpdate,
+          receiveReleaseCandidates: latestConfig.receiveReleaseCandidates,
           ...(finalVersion ? { version: finalVersion } : {}),
           ...(finalNotes ? { releaseNotes: finalNotes } : {}),
           percent: 100,
@@ -793,17 +1192,15 @@ export function createUpdaterController(deps: UpdaterControllerDeps): UpdaterHan
       } catch (error) {
         const message = errorMessageOf(error)
         logTarget.warn('failed to download update', { error, userInitiated: downloadUserInitiated })
-        if (!downloadUserInitiated) {
-          return setState({
-            status: 'idle',
-            autoUpdate: readAutoUpdate(),
-            userInitiated: false,
-          })
+        const latestConfig = readConfig()
+        if ((version && isPrerelease(version) && !latestConfig.receiveReleaseCandidates) || !downloadUserInitiated) {
+          return setState(idleState(latestConfig))
         }
         recordError({ label: 'Download update', detail: version, error })
         return setState({
           status: 'error',
-          autoUpdate: readAutoUpdate(),
+          autoUpdate: latestConfig.autoUpdate,
+          receiveReleaseCandidates: latestConfig.receiveReleaseCandidates,
           ...(version ? { version } : {}),
           ...(releaseNotes ? { releaseNotes } : {}),
           error: message,
@@ -819,20 +1216,30 @@ export function createUpdaterController(deps: UpdaterControllerDeps): UpdaterHan
   }
 
   const checkForUpdates = (userInitiated = true): Promise<UpdateState> => {
+    const startConfig = readConfig()
     if (deps.mode === 'disabled') {
-      const current = setState(disabledState(readAutoUpdate(), userInitiated), userInitiated)
+      const current = setState(disabledState(startConfig, userInitiated), userInitiated)
       return Promise.resolve(current)
     }
 
     if (state.status === 'downloading' || state.status === 'downloaded' || state.status === 'installing') {
-      return Promise.resolve({ ...state, autoUpdate: readAutoUpdate() })
+      return Promise.resolve({
+        ...state,
+        autoUpdate: startConfig.autoUpdate,
+        receiveReleaseCandidates: startConfig.receiveReleaseCandidates,
+      })
     }
 
     if (inFlightCheck) {
       if (userInitiated && !checkUserInitiated) {
         checkUserInitiated = true
         if (state.status === 'checking') {
-          setState({ ...state, autoUpdate: readAutoUpdate(), userInitiated: true })
+          setState({
+            ...state,
+            autoUpdate: startConfig.autoUpdate,
+            receiveReleaseCandidates: startConfig.receiveReleaseCandidates,
+            userInitiated: true,
+          })
         }
       }
       return inFlightCheck
@@ -841,7 +1248,8 @@ export function createUpdaterController(deps: UpdaterControllerDeps): UpdaterHan
     checkUserInitiated = userInitiated
     setState({
       status: 'checking',
-      autoUpdate: readAutoUpdate(),
+      autoUpdate: startConfig.autoUpdate,
+      receiveReleaseCandidates: startConfig.receiveReleaseCandidates,
       ...(deps.mode === 'manual' ? { manualOnly: true } : {}),
       userInitiated: checkUserInitiated,
     })
@@ -849,12 +1257,16 @@ export function createUpdaterController(deps: UpdaterControllerDeps): UpdaterHan
     const promise = (async (): Promise<UpdateState> => {
       try {
         if (deps.mode === 'manual') {
-          const found = await runManualCheck()
-          const autoUpdate = readAutoUpdate()
+          const found = await runManualCheck(startConfig.receiveReleaseCandidates)
+          const config = readConfig()
           if (found) {
+            if (!isEligibleUpdateVersion(found.version, config.receiveReleaseCandidates)) {
+              return setState(idleState(config))
+            }
             return setState({
               status: 'available',
-              autoUpdate,
+              autoUpdate: config.autoUpdate,
+              receiveReleaseCandidates: config.receiveReleaseCandidates,
               manualOnly: true,
               version: found.version,
               ...(found.releaseNotes ? { releaseNotes: found.releaseNotes } : {}),
@@ -864,7 +1276,8 @@ export function createUpdaterController(deps: UpdaterControllerDeps): UpdaterHan
           }
           return setState({
             status: 'up-to-date',
-            autoUpdate,
+            autoUpdate: config.autoUpdate,
+            receiveReleaseCandidates: config.receiveReleaseCandidates,
             manualOnly: true,
             userInitiated: checkUserInitiated,
           })
@@ -917,32 +1330,31 @@ export function createUpdaterController(deps: UpdaterControllerDeps): UpdaterHan
           )
         })
 
-        const autoUpdate = readAutoUpdate()
+        const config = readConfig()
         if (!outcome.available || !outcome.info?.version) {
           return setState({
             status: 'up-to-date',
-            autoUpdate,
+            autoUpdate: config.autoUpdate,
+            receiveReleaseCandidates: config.receiveReleaseCandidates,
             userInitiated: checkUserInitiated,
           })
         }
 
         const version = outcome.info.version.replace(/^[vV]/, '')
+        if (!isEligibleUpdateVersion(version, config.receiveReleaseCandidates)) {
+          return setState(idleState(config))
+        }
+
         const releaseNotes = flattenReleaseNotes(outcome.info.releaseNotes)
         const isSuppressed = Boolean(suppressedVersion && compareSemver(version, suppressedVersion) === 0)
         if (isSuppressed) {
           if (!checkUserInitiated) {
-            return setState(
-              {
-                status: 'idle',
-                autoUpdate,
-                userInitiated: false,
-              },
-              false,
-            )
+            return setState(idleState(config), false)
           }
           return setState({
             status: 'available',
-            autoUpdate,
+            autoUpdate: config.autoUpdate,
+            receiveReleaseCandidates: config.receiveReleaseCandidates,
             version,
             ...(releaseNotes ? { releaseNotes } : {}),
             userInitiated: true,
@@ -952,15 +1364,16 @@ export function createUpdaterController(deps: UpdaterControllerDeps): UpdaterHan
         const availableState = setState(
           {
             status: 'available',
-            autoUpdate,
+            autoUpdate: config.autoUpdate,
+            receiveReleaseCandidates: config.receiveReleaseCandidates,
             version,
             ...(releaseNotes ? { releaseNotes } : {}),
             userInitiated: checkUserInitiated,
           },
-          !autoUpdate,
+          !config.autoUpdate,
         )
 
-        if (autoUpdate) {
+        if (config.autoUpdate) {
           // Kick off download immediately and resolve with the 'downloading' state so RPC callers don't block for minutes.
           void downloadUpdateInternal(checkUserInitiated)
           return { ...state }
@@ -969,18 +1382,15 @@ export function createUpdaterController(deps: UpdaterControllerDeps): UpdaterHan
       } catch (error) {
         const message = errorMessageOf(error)
         logTarget.warn('failed to check for updates', { error, userInitiated: checkUserInitiated })
+        const config = readConfig()
         if (!checkUserInitiated) {
-          return setState({
-            status: 'idle',
-            autoUpdate: readAutoUpdate(),
-            ...(deps.mode === 'manual' ? { manualOnly: true } : {}),
-            userInitiated: false,
-          })
+          return setState(idleState(config))
         }
         recordError({ label: 'Check for updates', error })
         return setState({
           status: 'error',
-          autoUpdate: readAutoUpdate(),
+          autoUpdate: config.autoUpdate,
+          receiveReleaseCandidates: config.receiveReleaseCandidates,
           ...(deps.mode === 'manual' ? { manualOnly: true } : {}),
           error: message,
           userInitiated: true,
@@ -1023,26 +1433,67 @@ export function createUpdaterController(deps: UpdaterControllerDeps): UpdaterHan
     },
 
     getState(): UpdateState {
-      const autoUpdate = readAutoUpdate()
-      if (deps.mode === 'disabled') return disabledState(autoUpdate)
-      return { ...state, autoUpdate }
+      const config = readConfig()
+      if (deps.mode === 'disabled') return disabledState(config)
+      return { ...state, autoUpdate: config.autoUpdate, receiveReleaseCandidates: config.receiveReleaseCandidates }
     },
 
     async setAutoUpdate(enabled: boolean): Promise<UpdateState> {
       const previous = state.autoUpdate
-      await writeUpdaterConfig(deps.configDir, { autoUpdate: enabled })
+      const config = await writeUpdaterConfig(deps.configDir, { autoUpdate: enabled })
       if (deps.mode === 'disabled') {
-        state = disabledState(enabled)
+        state = disabledState(config)
         return state
       }
       const isSuppressed = Boolean(
         state.version && suppressedVersion && compareSemver(state.version, suppressedVersion) === 0,
       )
-      if (!previous && enabled && state.status === 'available' && !state.manualOnly && !isSuppressed) {
+      if (!previous && config.autoUpdate && state.status === 'available' && !state.manualOnly && !isSuppressed) {
         void downloadUpdateInternal(false)
         return { ...state }
       }
-      return setState({ ...state, autoUpdate: enabled, userInitiated: false })
+      return setState({
+        ...state,
+        autoUpdate: config.autoUpdate,
+        receiveReleaseCandidates: config.receiveReleaseCandidates,
+        userInitiated: false,
+      })
+    },
+
+    async setReceiveReleaseCandidates(enabled: boolean): Promise<UpdateState> {
+      const previous = state.receiveReleaseCandidates
+      const config = await writeUpdaterConfig(deps.configDir, { receiveReleaseCandidates: enabled })
+      if (deps.mode === 'disabled') {
+        state = disabledState(config)
+        return state
+      }
+      if (deps.mode === 'full' && autoUpdater && initializedUpdater) {
+        configureAutoUpdater(autoUpdater, config.receiveReleaseCandidates)
+      }
+      if (!config.receiveReleaseCandidates) {
+        const hasPendingPrerelease =
+          (state.status === 'available' || state.status === 'downloaded' || state.status === 'downloading') &&
+          Boolean(state.version && isPrerelease(state.version))
+        if (hasPendingPrerelease) {
+          return setState(idleState(config))
+        }
+        return setState({
+          ...state,
+          autoUpdate: config.autoUpdate,
+          receiveReleaseCandidates: false,
+          userInitiated: false,
+        })
+      }
+      if (!previous && state.status !== 'checking' && state.status !== 'downloading' && state.status !== 'downloaded' && state.status !== 'installing') {
+        void checkForUpdates(false)
+        return { ...state }
+      }
+      return setState({
+        ...state,
+        autoUpdate: config.autoUpdate,
+        receiveReleaseCandidates: true,
+        userInitiated: false,
+      })
     },
 
     checkForUpdates(userInitiated = true): Promise<UpdateState> {
@@ -1060,9 +1511,11 @@ export function createUpdaterController(deps: UpdaterControllerDeps): UpdaterHan
         const releaseNotes = state.releaseNotes
         installInProgress = true
         activeInstallVersion = state.version
+        const startConfig = readConfig()
         setState({
           status: 'installing',
-          autoUpdate: readAutoUpdate(),
+          autoUpdate: startConfig.autoUpdate,
+          receiveReleaseCandidates: startConfig.receiveReleaseCandidates,
           ...(state.version ? { version: state.version } : {}),
           ...(releaseNotes ? { releaseNotes } : {}),
           userInitiated: true,
@@ -1081,9 +1534,11 @@ export function createUpdaterController(deps: UpdaterControllerDeps): UpdaterHan
             const message = errorMessageOf(error)
             logTarget.warn('failed to prepare rollback backup before installing update', { error, targetVersion })
             recordError({ label: 'Install update', detail: state.version, error })
+            const failConfig = readConfig()
             setState({
               status: 'error',
-              autoUpdate: readAutoUpdate(),
+              autoUpdate: failConfig.autoUpdate,
+              receiveReleaseCandidates: failConfig.receiveReleaseCandidates,
               ...(state.version ? { version: state.version } : {}),
               ...(releaseNotes ? { releaseNotes } : {}),
               error: `Could not back up current version before updating: ${message}`,

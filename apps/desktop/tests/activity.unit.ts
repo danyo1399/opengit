@@ -59,6 +59,8 @@ describe('describeCall', () => {
     expect(describeCall('app.setFavorite', [{ name: 'demo', path: '/repos/demo' }, true], false)).toEqual({ scope: 'application', label: 'Favorite added', detail: 'demo' })
     expect(describeCall('app.setAutoUpdate', [false], false)).toEqual({ scope: 'application', label: 'Automatic updates', detail: 'Disabled' })
     expect(describeCall('app.setAutoUpdate', [true], false)).toEqual({ scope: 'application', label: 'Automatic updates', detail: 'Enabled' })
+    expect(describeCall('app.setReceiveReleaseCandidates', [false], false)).toEqual({ scope: 'application', label: 'Release candidate updates', detail: 'Disabled' })
+    expect(describeCall('app.setReceiveReleaseCandidates', [true], false)).toEqual({ scope: 'application', label: 'Release candidate updates', detail: 'Enabled' })
     expect(describeCall('app.checkForUpdates', [], false)).toEqual({ scope: 'application', label: 'Checked for updates', detail: '' })
     expect(describeCall('app.downloadUpdate', [], false)).toEqual({ scope: 'application', label: 'Downloaded update', detail: '' })
     expect(describeCall('app.installUpdate', [], false)).toEqual({ scope: 'application', label: 'Install update', detail: '' })

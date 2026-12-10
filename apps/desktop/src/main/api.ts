@@ -111,6 +111,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     updater: {
       getState: () => updaterRef!.getState(),
       setAutoUpdate: (enabled) => updaterRef!.setAutoUpdate(enabled),
+      setReceiveReleaseCandidates: (enabled) => updaterRef!.setReceiveReleaseCandidates(enabled),
       checkForUpdates: (userInitiated) => updaterRef!.checkForUpdates(userInitiated),
       downloadUpdate: (userInitiated) => updaterRef!.downloadUpdate(userInitiated),
       installUpdate: () => updaterRef!.installUpdate(),

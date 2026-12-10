@@ -163,6 +163,8 @@ export function describeCall(method: string, args: readonly unknown[], extended:
       return { scope: 'application', label: 'Switched profile', detail: `${named(args, 0)} (opengit restarts)` }
     case 'app.setAutoUpdate':
       return { scope: 'application', label: 'Automatic updates', detail: args[0] ? 'Enabled' : 'Disabled' }
+    case 'app.setReceiveReleaseCandidates':
+      return { scope: 'application', label: 'Release candidate updates', detail: args[0] ? 'Enabled' : 'Disabled' }
     case 'app.checkForUpdates':
       return { scope: 'application', label: 'Checked for updates', detail: '' }
     case 'app.downloadUpdate':

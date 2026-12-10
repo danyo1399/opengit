@@ -43,7 +43,14 @@ export interface AppApiContext {
   onSettingsChanged: (settings: AppSettings) => void
   updater?: Pick<
     UpdaterHandle,
-    'getState' | 'setAutoUpdate' | 'checkForUpdates' | 'downloadUpdate' | 'installUpdate' | 'confirmStartup' | 'reportStartupFailure'
+    | 'getState'
+    | 'setAutoUpdate'
+    | 'setReceiveReleaseCandidates'
+    | 'checkForUpdates'
+    | 'downloadUpdate'
+    | 'installUpdate'
+    | 'confirmStartup'
+    | 'reportStartupFailure'
   >
 }
 
@@ -389,16 +396,27 @@ export function createAppApi(context: AppApiContext): AppApi {
     showNotification: (input) => showSystemNotification(input),
 
     getUpdateState: async (): Promise<UpdateState> =>
-      context.updater ? context.updater.getState() : { status: 'disabled', autoUpdate: true },
+      context.updater ? context.updater.getState() : { status: 'disabled', autoUpdate: true, receiveReleaseCandidates: false },
 
     setAutoUpdate: async (enabled: boolean): Promise<UpdateState> =>
-      context.updater ? context.updater.setAutoUpdate(enabled) : { status: 'disabled', autoUpdate: enabled },
+      context.updater
+        ? context.updater.setAutoUpdate(enabled)
+        : { status: 'disabled', autoUpdate: enabled, receiveReleaseCandidates: false },
+
+    setReceiveReleaseCandidates: async (enabled: boolean): Promise<UpdateState> =>
+      context.updater
+        ? context.updater.setReceiveReleaseCandidates(enabled)
+        : { status: 'disabled', autoUpdate: true, receiveReleaseCandidates: enabled },
 
     checkForUpdates: async (): Promise<UpdateState> =>
-      context.updater ? context.updater.checkForUpdates(true) : { status: 'disabled', autoUpdate: true, userInitiated: true },
+      context.updater
+        ? context.updater.checkForUpdates(true)
+        : { status: 'disabled', autoUpdate: true, receiveReleaseCandidates: false, userInitiated: true },
 
     downloadUpdate: async (): Promise<UpdateState> =>
-      context.updater ? context.updater.downloadUpdate(true) : { status: 'disabled', autoUpdate: true, userInitiated: true },
+      context.updater
+        ? context.updater.downloadUpdate(true)
+        : { status: 'disabled', autoUpdate: true, receiveReleaseCandidates: false, userInitiated: true },
 
     installUpdate: async (): Promise<void> => {
       if (context.updater) await context.updater.installUpdate()

@@ -889,6 +889,7 @@ export type UpdateDisabledReason = 'dev' | 'env'
 export interface UpdateState {
   status: UpdateStatus
   autoUpdate: boolean
+  receiveReleaseCandidates: boolean
   disabledReason?: UpdateDisabledReason
   version?: string
   /** Previous installed version restored after a failed auto-update. */

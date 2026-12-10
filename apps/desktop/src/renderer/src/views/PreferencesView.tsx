@@ -31,7 +31,7 @@ import { copyText } from '@renderer/state/actions/repository'
 import { refNameError } from '@renderer/util/refs'
 import { platform } from '@renderer/util/platform'
 import { editProfile, newProfile, openProfileWindow, removeProfile, switchProfile } from '@renderer/state/actions/profiles'
-import { checkForUpdatesNow, promptUpdateAction, setAutoUpdateEnabled } from '@renderer/state/actions/updater'
+import { checkForUpdatesNow, promptUpdateAction, setAutoUpdateEnabled, setReceiveReleaseCandidatesEnabled } from '@renderer/state/actions/updater'
 import { AgentPluginList, PLUGINS_HINT } from '@renderer/panels/AgentPlugins'
 import { AiPreferences } from '@renderer/panels/AiPreferences'
 import '../styles/preferences.css'
@@ -120,6 +120,7 @@ function GeneralSection() {
   const updateState = useApp((state) => state.updateState)
 
   const autoUpdateDisabled = updateState.status === 'disabled' || Boolean(updateState.manualOnly)
+  const rcDisabled = updateState.status === 'disabled'
   const disabledByEnv = updateState.disabledReason === 'env'
   const autoUpdateHint =
     updateState.status === 'disabled'
@@ -129,6 +130,12 @@ function GeneralSection() {
       : updateState.manualOnly
         ? 'This install format checks for updates automatically and opens the releases page when you choose to update.'
         : 'Downloads new versions quietly in the background across all profiles. Installing always waits for you to click Update and confirm.'
+  const rcHint =
+    updateState.status === 'disabled'
+      ? disabledByEnv
+        ? 'Release candidate updates are disabled by environment configuration.'
+        : 'Release candidate updates are disabled in development builds.'
+      : 'Receive prerelease builds (for example, 0.2.0-rc.1) for testing across all profiles. Turning this off returns to stable on the next stable release without downgrading.'
 
   const updateStatusLabel = (() => {
     switch (updateState.status) {
@@ -217,6 +224,13 @@ function GeneralSection() {
           value={updateState.autoUpdate}
           disabled={autoUpdateDisabled}
           onChange={(enabled) => void setAutoUpdateEnabled(enabled)}
+        />
+        <SwitchRow
+          label="Receive release candidates"
+          hint={rcHint}
+          value={updateState.receiveReleaseCandidates}
+          disabled={rcDisabled}
+          onChange={(enabled) => void setReceiveReleaseCandidatesEnabled(enabled)}
         />
         <Row label="Application updates" hint={updateStatusLabel}>
           <div className="og-pref__inline">

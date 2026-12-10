@@ -53,10 +53,16 @@ function schedulePromptUpdateAction(): void {
   cancelDeferredPrompt = unsub
 }
 
+function isPrereleaseVersion(version: string | undefined): boolean {
+  if (!version) return false
+  return /^\d+\.\d+\.\d+-[0-9A-Za-z.-]+/.test(version.trim().replace(/^[vV]/, ''))
+}
+
 /** Open the review & confirmation dialog for a pending update. */
 export async function promptUpdateAction(): Promise<void> {
   const update = useApp.getState().updateState
   const versionLabel = update.version ? `opengit ${update.version}` : 'the new version'
+  const rcNote = isPrereleaseVersion(update.version) ? ' This is a release candidate build.' : ''
   const notesBody = (
     <>
       {update.releaseNotes && <div className="og-update-dialog__notes selectable">{update.releaseNotes}</div>}
@@ -69,7 +75,7 @@ export async function promptUpdateAction(): Promise<void> {
       title: `Restart to update to ${versionLabel}?`,
       icon: Download,
       width: 'md',
-      description: 'The update is downloaded and ready to install.',
+      description: `The update is downloaded and ready to install.${rcNote}`,
       body: (
         <>
           {warning && (
@@ -95,7 +101,7 @@ export async function promptUpdateAction(): Promise<void> {
         title: `${versionLabel} is available`,
         icon: Download,
         width: 'md',
-        description: 'Open the GitHub Releases page to download and install the latest version.',
+        description: `Open the GitHub Releases page to download and install the latest version.${rcNote}`,
         body: update.releaseNotes ? notesBody : undefined,
         submitLabel: 'Open releases page',
         cancelLabel: 'Later',
@@ -110,7 +116,7 @@ export async function promptUpdateAction(): Promise<void> {
       title: `${versionLabel} is available`,
       icon: Download,
       width: 'md',
-      description: 'Download this update in the background? You will be asked before restarting.',
+      description: `Download this update in the background? You will be asked before restarting.${rcNote}`,
       body: update.releaseNotes ? notesBody : undefined,
       submitLabel: 'Download & update',
       cancelLabel: 'Later',
@@ -220,6 +226,16 @@ export function checkForUpdatesNow(): void {
 export async function setAutoUpdateEnabled(enabled: boolean): Promise<void> {
   try {
     const next = await api.app.setAutoUpdate(enabled)
+    useApp.getState().setUpdateState(next)
+  } catch (error) {
+    toast('error', 'Could not update setting', errorMessage(error))
+  }
+}
+
+/** Persist the app-wide release-candidate opt-in toggle. */
+export async function setReceiveReleaseCandidatesEnabled(enabled: boolean): Promise<void> {
+  try {
+    const next = await api.app.setReceiveReleaseCandidates(enabled)
     useApp.getState().setUpdateState(next)
   } catch (error) {
     toast('error', 'Could not update setting', errorMessage(error))
