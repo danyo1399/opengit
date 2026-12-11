@@ -4,7 +4,7 @@ import type { StoreApi } from 'zustand'
 import { api } from '@renderer/api/client'
 import { useApp } from '@renderer/state/appStore'
 import type { CenterView, RepoState } from '@renderer/state/repoStore'
-import { stagedFiles } from '@renderer/state/repoStore'
+import { isWorkingTreeDiffStale, stagedFiles } from '@renderer/state/repoStore'
 import { runOperation, runTracked } from '@renderer/state/run'
 import { toast } from '@renderer/state/uiStore'
 import { countLabel } from '@renderer/util/format'
@@ -149,18 +149,8 @@ async function confirmDiscard(files: readonly FileChange[], all = false): Promis
  * are stale when the file (or whole tree) no longer has matching changes in `status`.
  */
 export function isWorkingTreeDiffStaleAfterCommit(view: CenterView | null, status: WorkingTreeStatus | null): boolean {
-  if (view?.kind !== 'diff') return false
-  const { kind } = view.target
-  if (kind === 'staged') return true
-  if (kind !== 'unstaged' && kind !== 'worktree') return false
-  if (!status) return false
-  const files = status.files
-  if (kind === 'unstaged') {
-    return view.path
-      ? !files.some((file) => file.path === view.path && (file.unstaged || file.untracked))
-      : !files.some((file) => file.unstaged || file.untracked)
-  }
-  return view.path ? !files.some((file) => file.path === view.path) : files.length === 0
+  if (view?.kind === 'diff' && view.target.kind === 'staged' && !status) return true
+  return isWorkingTreeDiffStale(view, status)
 }
 
 /**

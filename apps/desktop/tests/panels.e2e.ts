@@ -140,6 +140,36 @@ describe('the side panels', () => {
     await changes.waitFor({ state: 'detached' })
   })
 
+  test('closes a stale working-tree diff when committed externally', async () => {
+    const fixture = await editedFixture()
+    const { page } = await open(fixture)
+    const changes = page.getByTestId('commit-panel')
+    const left = page.locator('.og-side--left')
+    const rail = page.getByTestId('left-rail')
+
+    // Open the changes panel and open the unstaged diff of b.txt.
+    await page.getByTestId('graph-wip').click()
+    await changes.waitFor()
+    await page.locator('[data-testid="unstaged-files"] [data-file="b.txt"]').click()
+    await page.getByTestId('diff-view').waitFor()
+    await rail.waitFor()
+
+    // An external commit of only a.txt leaves b.txt's unstaged diff open since b.txt still has changes.
+    fixture.git(['add', 'a.txt'])
+    fixture.git(['commit', '-m', 'External commit a'])
+    await page.locator('[data-testid="unstaged-files"] [data-file="a.txt"]').waitFor({ state: 'detached' })
+    expect(await page.getByTestId('diff-view').isVisible()).toBe(true)
+
+    // Committing b.txt externally closes its stale diff back to the graph and left panel.
+    fixture.git(['add', 'b.txt'])
+    fixture.git(['commit', '-m', 'External commit b'])
+    await page.getByTestId('diff-view').waitFor({ state: 'detached' })
+    await left.waitFor()
+    expect(await rail.count()).toBe(0)
+    await page.getByTestId('graph-row').filter({ hasText: 'External commit b' }).waitFor()
+    await expect.poll(() => changes.innerText()).toContain('Working directory clean')
+  })
+
   test('a diff folds the left panel to a strip of icons, which opens it again', async () => {
     const fixture = await editedFixture()
     const { page, screenshot } = await open(fixture)

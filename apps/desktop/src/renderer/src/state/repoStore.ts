@@ -11,6 +11,7 @@ import type {
   Commit,
   FileChange,
   GitflowConfig,
+  Head,
   InProgressOperation,
   OverlapReport,
   RebaseStep,
@@ -446,7 +447,12 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
           api.git.operation(path),
         ])
         if (token !== refreshToken) return
-        set({ info, status, operation })
+        set((state) => ({
+          info,
+          status,
+          operation,
+          ...(hasHeadChanged(state.status, status) && isWorkingTreeDiffStale(state.view, status) ? { view: null } : {}),
+        }))
 
         if (heavy) {
           const refs = await loadRefs()
@@ -1067,4 +1073,33 @@ export function rebasingBranch(state: RepoState): string | undefined {
 /** Conflicted files, whether or not a merge operation is in progress. */
 export function conflictedFiles(status: WorkingTreeStatus | null): FileChange[] {
   return (status?.files ?? []).filter((file) => file.conflicted)
+}
+
+function headSha(head: Head): Sha | null {
+  return head.type === 'unborn' ? null : head.sha
+}
+
+/** Whether `HEAD` moved between two status snapshots (e.g., an external commit, amend, reset, or checkout). */
+export function hasHeadChanged(previous: WorkingTreeStatus | null, next: WorkingTreeStatus | null): boolean {
+  if (!previous || !next) return false
+  return headSha(previous.head) !== headSha(next.head)
+}
+
+/** Whether an open view is a working-tree diff that no longer has matching changes in `status`. */
+export function isWorkingTreeDiffStale(view: CenterView | null, status: WorkingTreeStatus | null): boolean {
+  if (view?.kind !== 'diff' || !status) return false
+  const { kind } = view.target
+  const files = status.files
+  if (kind === 'staged') {
+    return view.path ? !files.some((file) => file.path === view.path && file.staged) : !files.some((file) => file.staged)
+  }
+  if (kind === 'unstaged') {
+    return view.path
+      ? !files.some((file) => file.path === view.path && (file.unstaged || file.untracked))
+      : !files.some((file) => file.unstaged || file.untracked)
+  }
+  if (kind === 'worktree') {
+    return view.path ? !files.some((file) => file.path === view.path) : files.length === 0
+  }
+  return false
 }
