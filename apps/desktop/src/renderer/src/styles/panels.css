@@ -1275,6 +1275,21 @@ body.og-resizing-row * {
   outline: none;
 }
 
+.og-wip__message--stash {
+  flex-direction: row;
+  align-items: flex-start;
+}
+
+.og-wip__stash-input {
+  align-self: stretch;
+  min-width: 0;
+  padding: 8px 4px 8px 10px;
+}
+
+.og-wip__stash-ai {
+  margin: 6px 6px 0 0;
+}
+
 .og-wip__summary-input::placeholder,
 .og-wip__description::placeholder {
   color: var(--text-faint);

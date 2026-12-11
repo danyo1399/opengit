@@ -753,6 +753,35 @@ describe('createAiApi commitMessage and stashMessage', () => {
     }
   })
 
+  it('excludes untracked files from stashMessage when includeUntracked is false', async () => {
+    const { dir } = initRepo()
+    try {
+      writeFileSync(join(dir, 'tracked.txt'), 'wip tracked\n')
+      writeFileSync(join(dir, 'scratch.txt'), 'wip untracked\n')
+
+      const { api, calls } = makeTestApi(configuredSettings, 'WIP: update tracked only')
+      expect(await api.stashMessage(dir, { includeUntracked: false })).toBe('WIP: update tracked only')
+      expect(calls).toHaveLength(1)
+      expect(calls[0].prompt).toContain('tracked.txt')
+      expect(calls[0].prompt).toContain('wip tracked')
+      expect(calls[0].prompt).not.toContain('scratch.txt')
+      expect(calls[0].prompt).not.toContain('wip untracked')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+
+    const { dir: untrackedOnlyDir } = initRepo()
+    try {
+      writeFileSync(join(untrackedOnlyDir, 'scratch.txt'), 'wip untracked\n')
+
+      const { api: offlineApi } = makeTestApi(DEFAULT_SETTINGS)
+      expect(await offlineApi.stashMessage(untrackedOnlyDir, { includeUntracked: false })).toBe('')
+      expect(await offlineApi.stashMessage(untrackedOnlyDir)).toBe('WIP: add scratch.txt')
+    } finally {
+      rmSync(untrackedOnlyDir, { recursive: true, force: true })
+    }
+  })
+
   it('marks untracked binary files without including NUL bytes in the prompt', async () => {
     const { dir } = initRepo()
     try {

@@ -136,10 +136,10 @@ async function untrackedSummary(repo: core.Repo, maxChars: number): Promise<stri
 }
 
 /** Bounded summary of unstaged tracked diffs and untracked files in the working tree. */
-async function pendingSummary(repo: core.Repo): Promise<string> {
+async function pendingSummary(repo: core.Repo, includeUntracked = true): Promise<string> {
   const [unstaged, untracked] = await Promise.all([
     diffSummary(repo, ['diff', '--no-color', '--no-ext-diff', '--no-textconv']),
-    untrackedSummary(repo, MAX_DIFF_CHARS),
+    includeUntracked ? untrackedSummary(repo, MAX_DIFF_CHARS) : Promise.resolve(''),
   ])
   return [unstaged, untracked].filter(Boolean).join('\n\n').slice(0, MAX_DIFF_CHARS)
 }
@@ -478,15 +478,16 @@ export function createAiApi(context: AiContext): AiApi {
   }
 
   /** A short description of the uncommitted changes, staged or not. */
-  async function stashMessage(repoPath: string): Promise<string> {
+  async function stashMessage(repoPath: string, options?: { includeUntracked?: boolean }): Promise<string> {
+    const includeUntracked = options?.includeUntracked ?? true
     const repo = await openRepository(repoPath)
     return withProvider(
       async () => {
         const staged = await stagedNameStatus(repo)
-        return suggestStashMessage(staged.length > 0 ? staged : await workingNameStatus(repo))
+        return suggestStashMessage(staged.length > 0 ? staged : await workingNameStatus(repo, includeUntracked))
       },
       async (ai) => {
-        const [staged, pending] = await Promise.all([changeSummary(repo), pendingSummary(repo)])
+        const [staged, pending] = await Promise.all([changeSummary(repo), pendingSummary(repo, includeUntracked)])
         const combined = [staged, pending].filter(Boolean).join('\n\n').slice(0, MAX_DIFF_CHARS)
         if (!combined) return ''
         return ask(
@@ -697,7 +698,9 @@ export function createAiApi(context: AiContext): AiApi {
 }
 
 /** File name and change kind of each change in the working tree, as a commit or a stash would hold it. */
-async function workingNameStatus(repo: core.Repo): Promise<{ status: string; path: string }[]> {
+async function workingNameStatus(repo: core.Repo, includeUntracked = true): Promise<{ status: string; path: string }[]> {
   // Read untrimmed: porcelain v2 starts each record with its kind, and holds both paths of a rename on one line.
-  return changedFilesFromStatus((await repo.run(['status', '--porcelain=v2', '--untracked-files=all'])).stdout)
+  return changedFilesFromStatus(
+    (await repo.run(['status', '--porcelain=v2', includeUntracked ? '--untracked-files=all' : '--untracked-files=no'])).stdout,
+  )
 }

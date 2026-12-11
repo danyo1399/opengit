@@ -477,4 +477,52 @@ describe('AI assistance', () => {
     await expect.poll(() => app!.page.getByTestId('ai-reasoning-effort').inputValue()).toBe('high')
     await expect.poll(() => app!.page.getByTestId('ai-chat-reasoning-effort').inputValue()).toBe('last')
   })
+
+  test('generates a stash message on demand from the Stash tab button', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+    })
+    const endpoint = await standInAi((prompt) => {
+      if (prompt.includes('current uncommitted changes')) return 'WIP: add stash notes'
+      return 'OK'
+    }, 'openai')
+    try {
+      app = await launchApp({ openPath: fixture.dir })
+      const { page } = app
+      await page.getByTestId('repo-view').waitFor()
+      await page.getByTestId('graph-row').first().waitFor()
+      await configureAi(page, endpoint.url, 'stand-in', 'openai', AI_KEY)
+
+      await fixture.write('notes.txt', 'stash note content\n')
+      await openChanges(page)
+      await page.locator('[data-testid="unstaged-files"] [data-file="notes.txt"]').waitFor()
+      await page.getByTestId('stash-tab').click()
+
+      const stashInput = page.getByTestId('stash-message')
+      const generateButton = page.getByTestId('generate-stash-message')
+      await stashInput.waitFor()
+      expect(endpoint.asked).toHaveLength(0)
+      expect(await stashInput.inputValue()).toBe('')
+
+      const includeUntracked = page.getByRole('checkbox', { name: 'Include untracked files' })
+      await includeUntracked.uncheck()
+      await expect.poll(() => generateButton.isDisabled()).toBe(true)
+
+      await includeUntracked.check()
+      await expect.poll(() => generateButton.isDisabled()).toBe(false)
+      await page.getByRole('button', { name: 'Generate stash message' }).click()
+
+      await waitFor(() => stashInput.inputValue(), (text) => text === 'WIP: add stash notes', 'the stash message to come from the endpoint')
+      expect(endpoint.asked).toHaveLength(1)
+      expect(endpoint.asked[0].prompt).toContain('notes.txt')
+
+      await page.getByTestId('stash-changes').click()
+      await waitFor(() => fixture.git(['stash', 'list']).trim(), (list) => list.includes('WIP: add stash notes'), 'the stash to be saved with the generated message')
+      await expect.poll(() => generateButton.isDisabled()).toBe(true)
+      expect(endpoint.violations()).toEqual([])
+    } finally {
+      await endpoint.close()
+    }
+  })
 })

@@ -263,12 +263,12 @@ export function RightPanel() {
   const [collapsed, setCollapsed] = useState<Record<ChangeSide, boolean>>({ conflicted: false, unstaged: false, staged: false })
   // While the AI writes a message, the button spins and the message box waits for it.
   const [generating, setGenerating] = useState(false)
+  const [generatingStash, setGeneratingStash] = useState(false)
   const [tab, setTab] = useState<'commit' | 'stash'>('commit')
   const [showOptions, setShowOptions] = useState(false)
   const [noVerify, setNoVerify] = useState(false)
   const [signoff, setSignoff] = useState(false)
   const [stashMessage, setStashMessage] = useState('')
-  const [stashSuggestion, setStashSuggestion] = useState('')
   const [stashUntracked, setStashUntracked] = useState(true)
   const [commitHeight, setCommitHeight] = useState<number | null>(readCommitHeight)
   const [selection, setSelection] = useState<FileSelectionState>(EMPTY_FILE_SELECTION)
@@ -358,6 +358,15 @@ export function RightPanel() {
         : hasPendingChanges
           ? 'Generate commit message from unstaged changes'
           : 'Generate commit message from previous commit'
+  const hasStashableChanges = stashUntracked ? hasPendingChanges : files.some((file) => !file.untracked)
+  const canGenerateStashMessage = hasStashableChanges
+  const generateStashTip = generatingStash
+    ? 'Generating stash message…'
+    : !canGenerateStashMessage
+      ? hasPendingChanges
+        ? 'No tracked changes to describe'
+        : 'No changes to describe'
+      : 'Generate stash message'
   const remaining = SUMMARY_LIMIT - summary.length
   const tree = changesView === 'tree'
 
@@ -441,27 +450,22 @@ export function RightPanel() {
     setMessage(pasted.summary, [pasted.description, description].filter(Boolean).join('\n\n'))
   }
 
-  // A suggested stash message, from the changes; with no AI provider it is a plain description of the files.
-  useEffect(() => {
-    if (tab !== 'stash' || status?.clean) return
-    let cancelled = false
-    api.ai.stashMessage(repoPath).then(
-      (text) => {
-        if (!cancelled) setStashSuggestion(text)
-      },
-      () => undefined,
-    )
-    return () => {
-      cancelled = true
+  const generateStashMessage = async () => {
+    if (generatingStash || !canGenerateStashMessage) return
+    setGeneratingStash(true)
+    try {
+      const generated = await api.ai.stashMessage(repoPath, { includeUntracked: stashUntracked })
+      if (generated) setStashMessage(generated)
+    } catch (error) {
+      toast('error', 'Could not generate a stash message', errorMessage(error))
+    } finally {
+      setGeneratingStash(false)
     }
-  }, [tab, repoPath, status?.clean])
+  }
 
   const stash = async () => {
-    const saved = await stashChanges(store, { message: stashMessage || stashSuggestion, includeUntracked: stashUntracked })
-    if (saved) {
-      setStashMessage('')
-      setStashSuggestion('')
-    }
+    const saved = await stashChanges(store, { message: stashMessage, includeUntracked: stashUntracked })
+    if (saved) setStashMessage('')
   }
 
   // The bar between the files and the commit message moves up and down.
@@ -995,20 +999,34 @@ export function RightPanel() {
           </div>
         ) : (
           <div className="og-wip__form" role="tabpanel" aria-label="Stash">
-            <div className="og-wip__message">
+            <div className="og-wip__message og-wip__message--stash">
               <textarea
-                className="og-wip__description selectable"
+                className="og-wip__description og-wip__stash-input selectable"
                 aria-label="Stash message"
-                placeholder={stashSuggestion || 'Stash message (optional)'}
+                placeholder={generatingStash ? 'Generating a stash message…' : 'Stash message (optional)'}
                 value={stashMessage}
+                readOnly={generatingStash}
+                aria-busy={generatingStash}
                 spellCheck={false}
                 onChange={(event) => setStashMessage(event.target.value)}
                 onKeyDown={(event) => {
                   if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
                     event.preventDefault()
-                    void stash()
+                    if (!generatingStash) void stash()
                   }
                 }}
+                data-testid="stash-message"
+              />
+              <IconButton
+                icon={generatingStash ? Loader2 : Sparkles}
+                label={generatingStash ? 'Generating stash message…' : 'Generate stash message'}
+                tip={generateStashTip}
+                size="sm"
+                className={cx('og-wip__ai og-wip__stash-ai', generatingStash && 'og-commit__generating')}
+                disabled={generatingStash || !canGenerateStashMessage}
+                aria-busy={generatingStash}
+                onClick={() => void generateStashMessage()}
+                data-testid="generate-stash-message"
               />
             </div>
             <Checkbox label="Include untracked files" checked={stashUntracked} onChange={setStashUntracked} />
@@ -1017,7 +1035,7 @@ export function RightPanel() {
               block
               size="lg"
               className="og-wip__commit-btn"
-              disabled={Boolean(status?.clean) || Boolean(busy)}
+              disabled={Boolean(status?.clean) || Boolean(busy) || generatingStash}
               onClick={() => void stash()}
               data-testid="stash-changes"
             >

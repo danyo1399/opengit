@@ -703,7 +703,7 @@ export interface AiApi {
   commitMessage(repoPath: string, sha?: string): Promise<string>
   explainCommit(repoPath: string, sha: string): Promise<string>
   explainBranch(repoPath: string, branch: string, base?: string): Promise<string>
-  stashMessage(repoPath: string): Promise<string>
+  stashMessage(repoPath: string, options?: { includeUntracked?: boolean }): Promise<string>
   pullRequestDescription(repoPath: string, base: string, head: string): Promise<string>
   resolveConflict(repoPath: string, path: string): Promise<string>
   analyzeConflict(repoPath: string, path: string, options?: { conflictIndex?: number }): Promise<AiConflictProposal>
