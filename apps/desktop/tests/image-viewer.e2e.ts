@@ -84,7 +84,12 @@ describe('image viewer', () => {
     await page.getByTestId('toolbar-explorer').click()
     await page.getByTestId('file-explorer-panel').waitFor()
 
+    const assetsFolder = page.locator('[data-explorer-folder="assets"]')
+    await assetsFolder.waitFor()
+    expect(await assetsFolder.getAttribute('aria-expanded')).toBe('false')
     const row = page.locator('[data-explorer-file="assets/logo.png"]')
+    expect(await row.count()).toBe(0)
+    await assetsFolder.click()
     await row.waitFor()
     // Raster images do not offer an inline text-edit hover button in the explorer.
     expect(await row.getByRole('button', { name: 'Edit file' }).count()).toBe(0)
@@ -164,6 +169,7 @@ describe('image viewer', () => {
 
     const { page } = await openRepo(fixture)
     await page.getByTestId('toolbar-explorer').click()
+    await page.locator('[data-explorer-folder="assets"]').click()
     await page.locator('[data-explorer-file="assets/live.png"]').click()
     await expect.poll(() => page.getByTestId('image-view-dimensions').innerText()).toBe('2 × 2')
 
@@ -184,6 +190,7 @@ describe('image viewer', () => {
 
     const { page } = await openRepo(fixture)
     await page.getByTestId('toolbar-explorer').click()
+    await page.locator('[data-explorer-folder="assets"]').click()
     await page.locator('[data-explorer-file="assets/icon.svg"]').click()
 
     await page.getByTestId('image-view').waitFor()

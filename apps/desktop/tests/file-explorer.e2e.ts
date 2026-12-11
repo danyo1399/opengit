@@ -42,10 +42,12 @@ describe('file explorer panel and editor tools', () => {
     await page.getByTestId('file-explorer-panel').waitFor()
     await expect.poll(() => page.getByTestId('explorer-branch').innerText()).toBe('main')
 
-    // Tracked files and ignored entries are visible by default; ignored directories start collapsed.
+    // Tracked files and ignored entries are visible by default; folders start collapsed.
     await page.locator('[data-explorer-file="README.md"]').waitFor()
-    await page.locator('[data-explorer-file="src/app.ts"]').waitFor()
-    await page.locator('[data-explorer-file="src/utils.ts"]').waitFor()
+    const srcFolder = page.locator('[data-explorer-folder="src"]')
+    await srcFolder.waitFor()
+    expect(await srcFolder.getAttribute('aria-expanded')).toBe('false')
+    expect(await page.locator('[data-explorer-file="src/app.ts"]').count()).toBe(0)
     const ignoredLog = page.locator('[data-explorer-file="ignored.log"]')
     await ignoredLog.waitFor()
     expect(await ignoredLog.getAttribute('data-ignored')).toBe('true')
@@ -89,6 +91,11 @@ describe('file explorer panel and editor tools', () => {
     await page.getByTestId('explorer-filter-regex').click()
     await page.getByTestId('explorer-filter-clear').click()
     await page.locator('[data-explorer-file="README.md"]').waitFor()
+
+    // Expanding a collapsed folder reveals its files.
+    await srcFolder.click()
+    await expect.poll(() => srcFolder.getAttribute('aria-expanded')).toBe('true')
+    await page.locator('[data-explorer-file="src/app.ts"]').waitFor()
 
     // Select a file to view, use Find, then Find & Replace in Edit mode.
     await page.locator('[data-explorer-file="src/app.ts"]').click()
@@ -193,6 +200,31 @@ describe('file explorer panel and editor tools', () => {
     await dialog.getByRole('button', { name: 'Delete file' }).click()
     await page.locator('[data-explorer-file="docs/manual.md"]').waitFor({ state: 'detached' })
     await waitFor(() => fixture.exists('docs/manual.md'), (exists) => !exists, 'deleted file to disappear on disk')
+
+    // Creating a subfolder inside a collapsed folder expands the parent and reveals it.
+    await page.getByTestId('explorer-new-folder').click()
+    await dialog.getByLabel('Path', { exact: true }).fill('extra')
+    await dialog.getByRole('button', { name: 'Create folder' }).click()
+    const extraFolder = page.locator('[data-explorer-folder="extra"]')
+    await extraFolder.waitFor()
+    expect(await extraFolder.getAttribute('aria-expanded')).toBe('false')
+
+    await extraFolder.click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'New folder…' }).click()
+    await dialog.getByLabel('Path', { exact: true }).fill('extra/nested')
+    await dialog.getByRole('button', { name: 'Create folder' }).click()
+    await expect.poll(() => extraFolder.getAttribute('aria-expanded')).toBe('true')
+    await page.locator('[data-explorer-folder="extra/nested"]').waitFor()
+
+    // Renaming an expanded folder keeps it expanded and reveals its children.
+    await extraFolder.click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Rename…' }).click()
+    await dialog.getByLabel('Name', { exact: true }).fill('archive')
+    await dialog.getByRole('button', { name: 'Rename' }).click()
+    const archiveFolder = page.locator('[data-explorer-folder="archive"]')
+    await archiveFolder.waitFor()
+    expect(await archiveFolder.getAttribute('aria-expanded')).toBe('true')
+    await page.locator('[data-explorer-folder="archive/nested"]').waitFor()
   })
 
   test('adds files to chat, asks AI to edit a file, and keeps open files in sync with disk updates', async () => {
@@ -203,13 +235,15 @@ describe('file explorer panel and editor tools', () => {
     await page.getByTestId('file-explorer-panel').waitFor()
 
     // Add file to chat from explorer context menu.
+    const srcFolder = page.locator('[data-explorer-folder="src"]')
+    await srcFolder.click()
+    await page.locator('[data-explorer-file="src/utils.ts"]').waitFor()
     await page.locator('[data-explorer-file="src/utils.ts"]').click({ button: 'right' })
     await page.getByRole('menuitem', { name: 'Add to chat' }).click()
     await page.getByTestId('chat-panel').waitFor()
     await page.getByTestId('chat-panel').getByText('utils.ts').waitFor()
 
     // Add folder to chat from explorer folder context menu and inline folder hover action (deduplicated).
-    const srcFolder = page.locator('[data-explorer-folder="src"]')
     await srcFolder.click({ button: 'right' })
     await page.getByRole('menuitem', { name: 'Add to chat', exact: true }).click()
     const folderChip = page.getByTestId('chat-context').locator('[data-context-kind="folder"]')
@@ -315,6 +349,12 @@ describe('file explorer panel and editor tools', () => {
     const emptyIgnored = page.locator('[data-explorer-folder="empty-ignored"]')
     await emptyIgnored.click()
     await expect.poll(() => emptyIgnored.getAttribute('aria-expanded')).toBe('true')
+
+    // Regular folders start collapsed; expanding `src` reveals its files.
+    const srcFolder = page.locator('[data-explorer-folder="src"]')
+    expect(await srcFolder.getAttribute('aria-expanded')).toBe('false')
+    await srcFolder.click()
+    await page.locator('[data-explorer-file="src/app.ts"]').waitFor()
 
     // File type icons render in the leading slot in Tree view.
     expect(await page.locator('[data-explorer-file="README.md"] .og-file-icon').getAttribute('data-file-icon')).toBe('readme')

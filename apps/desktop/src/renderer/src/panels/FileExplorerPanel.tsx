@@ -72,7 +72,7 @@ import { Button, IconButton } from '@renderer/ui/Button'
 import { FileTypeIcon } from '@renderer/ui/FileTypeIcon'
 import { EmptyState, SegmentedControl, Spinner } from '@renderer/ui/Misc'
 import { cx } from '@renderer/util/cx'
-import { buildWorktreeTree, filterWorktreeEntries, type ExplorerTreeFolder, type ExplorerTreeNode } from '@renderer/util/explorerTree'
+import { buildWorktreeTree, filterWorktreeEntries, rebasePath, type ExplorerTreeFolder, type ExplorerTreeNode } from '@renderer/util/explorerTree'
 import { compileFilterExpression } from '@renderer/util/fileFilter'
 import { comparePaths } from '@renderer/util/fileTree'
 import { baseName, countLabel, dirName } from '@renderer/util/format'
@@ -147,7 +147,7 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
   const [viewMode, setViewMode] = useState<'tree' | 'path'>(readExplorerView)
   const [showIgnored, setShowIgnored] = useState<boolean>(readShowIgnored)
   const [descending, setDescending] = useState(false)
-  const [closed, setClosed] = useState<ReadonlySet<string>>(new Set())
+  const [openDirs, setOpenDirs] = useState<ReadonlySet<string>>(new Set())
   const [selected, setSelected] = useState<{ path: string; kind: 'file' | 'dir' } | null>(null)
   const [clipboard, setClipboard] = useState<ExplorerClipboard | null>(null)
   const [dropTarget, setDropTarget] = useState<string | null>(null)
@@ -160,6 +160,42 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
     const next = updater(openedLazyRef.current)
     openedLazyRef.current = next
     setOpenedLazy(next)
+  }, [])
+
+  // Open every non-lazy ancestor folder of `path` so the entry is visible in tree view.
+  const expandAncestors = useCallback((path: string) => {
+    setOpenDirs((current) => {
+      const next = new Set(current)
+      let changed = false
+      let slash = path.lastIndexOf('/')
+      while (slash > 0) {
+        const ancestor = path.slice(0, slash)
+        if (!next.has(ancestor)) {
+          next.add(ancestor)
+          changed = true
+        }
+        slash = ancestor.lastIndexOf('/')
+      }
+      return changed ? next : current
+    })
+  }, [])
+
+  const rebaseOpenDirs = useCallback((fromPath: string, toPath: string) => {
+    if (fromPath === toPath) return
+    setOpenDirs((current) => {
+      let changed = false
+      const next = new Set<string>()
+      for (const dir of current) {
+        const rebased = rebasePath(dir, fromPath, toPath)
+        if (rebased) {
+          changed = true
+          next.add(rebased)
+        } else {
+          next.add(dir)
+        }
+      }
+      return changed ? next : current
+    })
   }, [])
 
   const loadEntries = useCallback(async () => {
@@ -220,18 +256,21 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
       setLazyChildrenByDir({})
       setLoadingLazyDirs(new Set())
       updateOpenedLazy(() => new Set())
-      setClosed(new Set())
+      setOpenDirs(new Set())
       setSelected(null)
     }
     setLoading(true)
     void loadEntries()
   }, [repoPath, loadEntries, worktreeChangeSeq, updateOpenedLazy])
 
-  // Sync selection highlight when a file is opened in FileView from elsewhere.
+  // Sync selection highlight (and reveal the file in tree view) when a file is opened in FileView.
   const openFilePath = view?.kind === 'file' && !view.rev ? view.path : null
   useEffect(() => {
-    if (openFilePath) setSelected({ path: openFilePath, kind: 'file' })
-  }, [openFilePath])
+    if (openFilePath) {
+      setSelected({ path: openFilePath, kind: 'file' })
+      expandAncestors(openFilePath)
+    }
+  }, [openFilePath, expandAncestors])
 
   const rebasing = useRepo(rebasingBranch)
   const branch = branches.find((item) => item.isLocal && (item.isCurrent || item.name === rebasing))
@@ -330,7 +369,7 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
       }
       return
     }
-    setClosed((current) => {
+    setOpenDirs((current) => {
       const next = new Set(current)
       if (next.has(node.path)) next.delete(node.path)
       else next.add(node.path)
@@ -339,12 +378,12 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
   }
 
   const collapseAll = () => {
-    setClosed(new Set(allEntries.filter((entry) => entry.kind === 'dir' && !entry.lazy).map((entry) => entry.path)))
+    setOpenDirs(new Set())
     updateOpenedLazy(() => new Set())
   }
 
   const expandAll = () => {
-    setClosed(new Set())
+    setOpenDirs(new Set(allEntries.filter((entry) => entry.kind === 'dir' && !entry.lazy).map((entry) => entry.path)))
   }
 
   const toggleShowIgnored = () => {
@@ -360,23 +399,40 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
     saveExplorerView(mode)
   }
 
+  const handleNewFolder = async (parentFolder?: string) => {
+    const createdPath = await newFolder(store, parentFolder)
+    if (createdPath) {
+      setSelected({ path: createdPath, kind: 'dir' })
+      expandAncestors(createdPath)
+    }
+  }
+
   const handlePaste = async (targetFolder: string) => {
     if (!clipboard) return
     const result = await pasteEntry(store, clipboard, targetFolder)
     if (result) {
       if (result.clearClipboard) setClipboard(null)
       setSelected({ path: result.pastedPath, kind: clipboard.kind })
+      expandAncestors(result.pastedPath)
     }
   }
 
   const handleRename = async (entryPath: string, kind: 'file' | 'dir') => {
     const nextPath = await renameEntry(store, entryPath, kind)
-    if (nextPath) setSelected({ path: nextPath, kind })
+    if (nextPath) {
+      if (kind === 'dir' && nextPath !== entryPath) rebaseOpenDirs(entryPath, nextPath)
+      setSelected({ path: nextPath, kind })
+      expandAncestors(nextPath)
+    }
   }
 
   const handleMove = async (entryPath: string, kind: 'file' | 'dir', destinationFolder?: string) => {
     const nextPath = await moveEntry(store, entryPath, kind, destinationFolder)
-    if (nextPath) setSelected({ path: nextPath, kind })
+    if (nextPath) {
+      if (kind === 'dir' && nextPath !== entryPath) rebaseOpenDirs(entryPath, nextPath)
+      setSelected({ path: nextPath, kind })
+      expandAncestors(nextPath)
+    }
   }
 
   const handleDelete = async (entryPath: string, kind: 'file' | 'dir') => {
@@ -444,7 +500,7 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
     const absolute = joinPath(repoPath, folderPath)
     return tidy([
       { label: 'New file…', icon: <FilePlus />, onSelect: () => void newFile(store, folderPath) },
-      { label: 'New folder…', icon: <FolderPlus />, onSelect: () => void newFolder(store, folderPath) },
+      { label: 'New folder…', icon: <FolderPlus />, onSelect: () => void handleNewFolder(folderPath) },
       ...(clipboard
         ? [
             {
@@ -491,7 +547,7 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
   const buildRootMenu = (): MenuItem[] =>
     tidy([
       { label: 'New file…', icon: <FilePlus />, onSelect: () => void newFile(store) },
-      { label: 'New folder…', icon: <FolderPlus />, onSelect: () => void newFolder(store) },
+      { label: 'New folder…', icon: <FolderPlus />, onSelect: () => void handleNewFolder() },
       ...(clipboard
         ? [
             { type: 'separator' as const },
@@ -695,7 +751,7 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
     const isLoadingLazy = isLazy && loadingLazyDirs.has(node.path)
     const open = isLazy
       ? isLoadingLazy || (isLoadedLazy && (openedLazy.has(node.path) || (filtering && node.children.length > 0)))
-      : filtering || !closed.has(node.path)
+      : filtering || openDirs.has(node.path)
     const Icon = open ? FolderOpen : Folder
     const isActive = selected?.kind === 'dir' && selected.path === node.path
     const isCut = clipboard?.mode === 'cut' && clipboard.path === node.path
@@ -838,7 +894,7 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
             label="New folder"
             tip={targetFolderOfSelection ? `New folder in ${targetFolderOfSelection}/` : 'New folder'}
             size="sm"
-            onClick={() => void newFolder(store, targetFolderOfSelection || undefined)}
+            onClick={() => void handleNewFolder(targetFolderOfSelection || undefined)}
             data-testid="explorer-new-folder"
           />
           {viewMode === 'tree' && (
