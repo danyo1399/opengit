@@ -29,6 +29,13 @@ export type Head =
   | { type: 'detached'; sha: Sha }
   | { type: 'unborn'; name: string }
 
+export type CheckoutResult = Head & {
+  /** True when `autostash` stashed changes that could not be re-applied cleanly, so the stash entry was kept. */
+  stashKept?: boolean
+  /** Paths left with merge conflicts when re-applying the autostash. */
+  stashConflicts?: string[]
+}
+
 export interface Branch {
   /** `main` for local branches, `origin/main` for remote-tracking branches. */
   name: string

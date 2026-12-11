@@ -308,6 +308,7 @@ function isHeavy(reason: RepoChangeReason): boolean {
 export function createRepoStore(path: string, settings: () => AppSettings, initialInfo: RepoInfo | null = null): StoreApi<RepoState> {
   // Only the latest refresh may write state: file watchers fire in bursts.
   let refreshToken = 0
+  let heavyPending = false
   // Only the latest navigation request may keep loading older commits to find its target.
   let revealToken = 0
   // Only the latest background target-conflict or overlap check may write its respective state.
@@ -435,8 +436,9 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
 
     refresh: async (reason = 'worktree') => {
       const token = ++refreshToken
-      const heavy = isHeavy(reason)
       const first = !get().loaded
+      const heavy = isHeavy(reason) || first || heavyPending
+      if (heavy) heavyPending = true
       try {
         const [info, status, operation] = await Promise.all([
           first && !get().info ? api.repo.inspect(path) : Promise.resolve(get().info),
@@ -446,7 +448,7 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
         if (token !== refreshToken) return
         set({ info, status, operation })
 
-        if (heavy || first) {
+        if (heavy) {
           const refs = await loadRefs()
           if (token !== refreshToken) return
           set(refs)
@@ -511,11 +513,13 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
             selected: pruneSelection(sameFilter && graphResults ? graphResults : commits.commits, get().selected),
           })
         }
+        if (heavy) heavyPending = false
         // Only now is there something to show: this avoids flashing an empty history.
         set((state) => ({ loaded: true, loadError: null, worktreeChangeSeq: state.worktreeChangeSeq + 1 }))
-        scheduleConflictChecks(heavy || first)
+        scheduleConflictChecks(heavy)
       } catch (error) {
         if (token !== refreshToken) return
+        if (heavy) heavyPending = false
         set({ loadError: errorMessage(error), loaded: true })
       }
     },

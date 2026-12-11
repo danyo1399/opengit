@@ -1,5 +1,5 @@
 /** Checking out, creating, renaming, moving and deleting branches. */
-import type { Head, OperationOutcome, RebaseStep, Sha } from '@opengit/core'
+import type { CheckoutResult, Head, OperationOutcome, RebaseStep, Sha } from '@opengit/core'
 import type { StoreApi } from 'zustand'
 import { api } from '@renderer/api/client'
 import { useApp } from '@renderer/state/appStore'
@@ -31,6 +31,20 @@ export function currentBranch(store: StoreApi<RepoState>): string | null {
 /** The sha `snapshot` recorded for a branch, by short name. */
 function branchSha(snapshot: { refs: Record<string, string> }, branch: string): string {
   return shortSha(snapshot.refs[`refs/heads/${branch}`] ?? '')
+}
+
+/** Tell the user when a checkout autostash could not be re-applied and was kept in the stash. */
+function reportCheckoutStash(result: CheckoutResult | undefined, target: string): void {
+  if (!result?.stashKept) return
+  if (result.stashConflicts && result.stashConflicts.length > 0) {
+    reportStashConflicts({ conflicted: result.stashConflicts, stashConflicts: true }, 'checkout')
+    return
+  }
+  toast(
+    'warning',
+    'Your saved changes need attention',
+    `Checked out "${target}", but the stashed changes could not be re-applied automatically. They are kept in the stash.`,
+  )
 }
 
 /**
@@ -71,7 +85,11 @@ export async function checkout(
       label: `Checkout ${target}`,
       description: previous ? `Switch back to ${headRef(previous)}.` : '',
       undo: async () => {
-        if (previous) await api.git.checkout(path, { ref: headRef(previous), autostash: true })
+        if (previous) {
+          const prev = headRef(previous)
+          const outcome = await api.git.checkout(path, { ref: prev, autostash: true })
+          reportCheckoutStash(outcome, prev)
+        }
         await store.getState().refresh('refs')
       },
       redo: async () => {
@@ -101,9 +119,11 @@ export async function checkout(
     ],
   })
   if (!choice) return false
+  let result: CheckoutResult | undefined
   const ok = await runOperation(store, `Checkout ${target}`, async () => {
-    await request(choice === 'force' ? { force: true } : { autostash: true })
+    result = await request(choice === 'force' ? { force: true } : { autostash: true })
   })
+  if (ok) reportCheckoutStash(result, target)
   return ok && finish()
 }
 
@@ -167,7 +187,11 @@ export async function createBranch(
           description:
             withCheckout && previous ? `Check out ${headRef(previous)} again, then delete the branch.` : `Delete the branch "${name}".`,
           undo: async () => {
-            if (withCheckout && previous) await api.git.checkout(path, { ref: headRef(previous), autostash: true })
+            if (withCheckout && previous) {
+              const prev = headRef(previous)
+              const outcome = await api.git.checkout(path, { ref: prev, autostash: true })
+              reportCheckoutStash(outcome, prev)
+            }
             await restoreSnapshot(store, snapshot, 'refs')
           },
           redo: create,

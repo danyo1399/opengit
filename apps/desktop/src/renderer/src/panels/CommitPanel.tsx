@@ -67,6 +67,7 @@ export function CommitPanel({ sha }: { sha: string }) {
   const store = useRepoStore()
   const repoPath = useRepo((state) => state.path)
   const loaded = useRepo((state) => state.commits.find((commit) => commit.sha === sha) ?? state.graphResults?.find((commit) => commit.sha === sha) ?? null)
+  const stash = useRepo((state) => state.stashes.find((item) => item.sha === sha))
   const branches = useRepo((state) => state.branches)
   const tags = useRepo((state) => state.tags)
   const view = useRepo((state) => state.view)
@@ -117,8 +118,15 @@ export function CommitPanel({ sha }: { sha: string }) {
     let cancelled = false
     setFiles(null)
     setError('')
-    api.git
-      .diffCommit(repoPath, sha, { parent, ignoreWhitespace, contextLines })
+    const options = { parent, ignoreWhitespace, contextLines }
+    const load =
+      stash?.untracked && parent === 0
+        ? Promise.all([
+            api.git.diffCommit(repoPath, sha, options),
+            api.git.diffCommit(repoPath, `${sha}^3`, { ignoreWhitespace, contextLines }).catch(() => []),
+          ]).then(([tracked, untracked]) => [...tracked, ...untracked])
+        : api.git.diffCommit(repoPath, sha, options)
+    load
       .then((result) => {
         if (!cancelled) setFiles(result)
       })
@@ -128,7 +136,7 @@ export function CommitPanel({ sha }: { sha: string }) {
     return () => {
       cancelled = true
     }
-  }, [repoPath, sha, parent, ignoreWhitespace, contextLines])
+  }, [repoPath, sha, parent, ignoreWhitespace, contextLines, stash?.untracked])
 
   // Loaded on demand when "View all files" is checked, and kept for this commit while open.
   useEffect(() => {
