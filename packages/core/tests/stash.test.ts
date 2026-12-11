@@ -359,6 +359,56 @@ describe('stashShow', () => {
     ])
   })
 
+  it('includes untracked files for untracked-only and mixed stashes', async () => {
+    const r = await fixture()
+    await r.write('only-untracked.txt', 'hello\nworld\n')
+    await stashPush(r.repo, { includeUntracked: true })
+    expect(await stashShow(r.repo, 0)).toEqual([
+      {
+        path: 'only-untracked.txt',
+        oldPath: 'only-untracked.txt',
+        status: 'added',
+        binary: false,
+        similarity: undefined,
+        additions: 2,
+        deletions: 0,
+        hunks: [],
+        isImage: false,
+        truncated: false,
+      },
+    ])
+
+    await r.write('a.txt', 'line1\nchanged\nline3\n')
+    await r.write('also-untracked.txt', 'extra\n')
+    await stashPush(r.repo, { includeUntracked: true })
+    expect(await stashShow(r.repo, 0)).toEqual([
+      {
+        path: 'a.txt',
+        oldPath: 'a.txt',
+        status: 'modified',
+        binary: false,
+        similarity: undefined,
+        additions: 1,
+        deletions: 1,
+        hunks: [],
+        isImage: false,
+        truncated: false,
+      },
+      {
+        path: 'also-untracked.txt',
+        oldPath: 'also-untracked.txt',
+        status: 'added',
+        binary: false,
+        similarity: undefined,
+        additions: 1,
+        deletions: 0,
+        hunks: [],
+        isImage: false,
+        truncated: false,
+      },
+    ])
+  })
+
   it('rejects an index past the end of the list', async () => {
     const r = await fixture()
     await expect(stashShow(r.repo, 0)).rejects.toBeInstanceOf(GitError)

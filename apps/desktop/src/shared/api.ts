@@ -7,6 +7,7 @@ import type {
   BlameLine,
   Branch,
   CheckoutOptions,
+  CheckoutResult,
   CherryPickOptions,
   Commit,
   CommitDiffOptions,
@@ -329,7 +330,7 @@ export interface GitApi {
   createBranch(repoPath: string, name: string, options?: { sha?: string; checkout?: boolean; track?: string }): Promise<Branch>
   renameBranch(repoPath: string, oldName: string, newName: string): Promise<void>
   deleteBranch(repoPath: string, name: string, options?: { force?: boolean; remote?: string }): Promise<void>
-  checkout(repoPath: string, options: CheckoutOptions): Promise<Head>
+  checkout(repoPath: string, options: CheckoutOptions): Promise<CheckoutResult>
   setUpstream(repoPath: string, branch: string, upstream: string | null): Promise<void>
   moveBranch(repoPath: string, name: string, target: string, mode: 'soft' | 'mixed' | 'hard'): Promise<void>
   canFastForward(repoPath: string, branch: string, to: string): Promise<boolean>

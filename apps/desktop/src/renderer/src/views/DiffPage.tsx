@@ -227,7 +227,12 @@ export function DiffPage({ target, path, oldPath, title }: { target: DiffTarget;
           return api.git.diffAgainstWorkingTree(repoPath, target.sha, filter)
         case 'stash': {
           const stash = stashes.find((item) => item.index === target.index)
-          return stash ? api.git.diffBetween(repoPath, stash.baseSha, stash.sha, filter) : Promise.resolve([])
+          if (!stash) return Promise.resolve([])
+          if (!stash.untracked) return api.git.diffBetween(repoPath, stash.baseSha, stash.sha, filter)
+          return Promise.all([
+            api.git.diffBetween(repoPath, stash.baseSha, stash.sha, filter),
+            api.git.diffCommit(repoPath, `${stash.sha}^3`, filter).catch(() => []),
+          ]).then(([tracked, untracked]) => [...tracked, ...untracked])
         }
       }
     }

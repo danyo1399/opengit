@@ -38,10 +38,18 @@ export async function stashDrop(repo: Repo, index: number): Promise<void> {
   await repo.mutate(() => repo.run(['stash', 'drop', stashRef(index)]))
 }
 
-/** The changes a stash entry holds, relative to the commit it was created on. */
+/** The changes a stash entry holds, relative to the commit it was created on, including untracked files. */
 export async function stashShow(repo: Repo, index: number): Promise<FileDiff[]> {
+  const ref = stashRef(index)
+  const tracked = await parseStashDiff(repo, [`${ref}^1`, ref])
+  const untracked = await repo.run(['rev-parse', '--verify', '--quiet', `${ref}^3`], { allowFailure: true })
+  if (untracked.exitCode !== 0) return tracked
+  const emptyTree = await repo.text(['hash-object', '-t', 'tree', '--stdin'])
+  return [...tracked, ...(await parseStashDiff(repo, [emptyTree, untracked.stdout.trim()]))]
+}
+
+async function parseStashDiff(repo: Repo, range: [string, string]): Promise<FileDiff[]> {
   // Only paths, statuses and line counts are filled in; hunks and blob ids are left empty.
-  const range = [`${stashRef(index)}^1`, stashRef(index)]
   const [numstat, status] = await Promise.all([
     repo.run(['diff', '--numstat', '-z', ...range]),
     repo.run(['diff', '--name-status', '-z', ...range]),

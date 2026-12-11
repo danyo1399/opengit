@@ -354,7 +354,9 @@ describe('checkout', () => {
   it('keeps an untracked file that collides with the target in the stash', async () => {
     const r = await fixture()
     await r.write('b.txt', 'mine\n')
-    await checkout(r.repo, { ref: 'feature', autostash: true })
+    const result = await checkout(r.repo, { ref: 'feature', autostash: true })
+    expect(result).toMatchObject({ type: 'branch', name: 'feature', stashKept: true })
+    expect(result.stashConflicts).toBeUndefined()
     expect(await currentBranch(r)).toBe('feature')
     expect(await r.read('b.txt')).toBe('feature only\n')
     expect(await out(r, ['stash', 'list'])).toContain('autostash')
@@ -395,11 +397,28 @@ describe('checkout', () => {
   it('keeps the stash when the changes cannot be reapplied without conflicts', async () => {
     const r = await fixture()
     await r.write('a.txt', 'uncommitted\n')
-    expect(await checkout(r.repo, { ref: 'feature', autostash: true })).toMatchObject({ type: 'branch', name: 'feature' })
+    expect(await checkout(r.repo, { ref: 'feature', autostash: true })).toMatchObject({
+      type: 'branch',
+      name: 'feature',
+      stashKept: true,
+      stashConflicts: ['a.txt'],
+    })
     expect(await currentBranch(r)).toBe('feature')
     expect(await r.read('a.txt')).toContain('<<<<<<<')
     expect(await out(r, ['status', '--porcelain'])).toBe('UU a.txt')
     expect(await out(r, ['stash', 'list'])).toContain('autostash')
+  })
+
+  it('keeps pre-existing stashes intact when dropping a clean autostash', async () => {
+    const r = await fixture()
+    await r.git(['branch', 'same', 'main'])
+    await r.write('keep.txt', 'existing stash\n')
+    await r.git(['stash', 'push', '-m', 'existing'])
+    await r.write('a.txt', 'uncommitted\n')
+    const result = await checkout(r.repo, { ref: 'same', autostash: true })
+    expect(result.stashKept).toBeUndefined()
+    expect(await r.read('a.txt')).toBe('uncommitted\n')
+    expect(await out(r, ['stash', 'list'])).toBe('stash@{0}: On main: existing')
   })
 
   it('puts the changes back when the checkout itself fails', async () => {

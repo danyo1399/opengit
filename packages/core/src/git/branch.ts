@@ -1,4 +1,4 @@
-import type { Branch, CheckoutOptions, Head } from '../types'
+import type { Branch, CheckoutOptions, CheckoutResult, Head } from '../types'
 import type { Repo, RunResult } from './repo'
 import { GitError } from './repo'
 import { getConfig } from './config'
@@ -46,7 +46,7 @@ export async function deleteBranch(repo: Repo, name: string, options: { force?: 
  * Switch the working tree to `ref`. Throws a GitError when local changes
  * would be overwritten and neither `autostash` nor `force` is set.
  */
-export async function checkout(repo: Repo, options: CheckoutOptions): Promise<Head> {
+export async function checkout(repo: Repo, options: CheckoutOptions): Promise<CheckoutResult> {
   return repo.mutate(async () => {
     const args = ['checkout']
     if (options.detach) args.push('--detach')
@@ -62,15 +62,19 @@ export async function checkout(repo: Repo, options: CheckoutOptions): Promise<He
     // when it cannot be reapplied. The checkout itself still happened then.
     // Checkout silently overwrites ignored files, which `--include-untracked`
     // leaves out, so include them when the target tracks one of them.
-    const stashed = await stashChanges(repo, await ignoredWouldBeOverwritten(repo, options.ref))
+    const stashedSha = await stashChanges(repo, await ignoredWouldBeOverwritten(repo, options.ref))
+    let head: Head
     try {
-      const head = await switchTo(repo, args)
-      if (stashed) await reapplyStash(repo)
-      return head
+      head = await switchTo(repo, args)
     } catch (error) {
-      if (stashed) await reapplyStash(repo).catch(() => undefined)
+      if (stashedSha) await reapplyStash(repo, stashedSha).catch(() => undefined)
       throw error
     }
+    if (!stashedSha) return head
+    const reapplied = await reapplyStash(repo, stashedSha)
+    return reapplied.kept
+      ? { ...head, stashKept: true, ...(reapplied.conflicted.length > 0 ? { stashConflicts: reapplied.conflicted } : {}) }
+      : head
   })
 }
 
@@ -298,11 +302,17 @@ const isRemoteBranch = async (repo: Repo, ref: string): Promise<boolean> =>
 const stashTip = async (repo: Repo): Promise<string> =>
   (await repo.run(['rev-parse', '--verify', '--quiet', 'refs/stash'], { allowFailure: true })).stdout.trim()
 
-/** `git stash push`; true when an entry was created, since git exits 0 when there was nothing to stash. */
-async function stashChanges(repo: Repo, includeIgnored: boolean): Promise<boolean> {
-  const before = await stashTip(repo)
+const stashCount = async (repo: Repo): Promise<number> => {
+  const result = await repo.run(['rev-list', '--walk-reflogs', '--count', 'refs/stash'], { allowFailure: true })
+  return result.exitCode === 0 ? Number(result.stdout.trim()) || 0 : 0
+}
+
+/** `git stash push`; returns the created stash SHA, or null when there was nothing to stash. */
+async function stashChanges(repo: Repo, includeIgnored: boolean): Promise<string | null> {
+  const [beforeTip, beforeCount] = await Promise.all([stashTip(repo), stashCount(repo)])
   await repo.run(['stash', 'push', includeIgnored ? '--all' : '--include-untracked', '--message', 'autostash'])
-  return (await stashTip(repo)) !== before
+  const [afterTip, afterCount] = await Promise.all([stashTip(repo), stashCount(repo)])
+  return afterTip !== '' && (afterTip !== beforeTip || afterCount > beforeCount) ? afterTip : null
 }
 
 /**
@@ -331,10 +341,25 @@ async function ignoredWouldBeOverwritten(repo: Repo, ref: string): Promise<boole
   })
 }
 
-async function reapplyStash(repo: Repo): Promise<void> {
-  const applied = await repo.run(['stash', 'apply', 'stash@{0}'], { allowFailure: true })
-  // On a conflict the entry is kept, as `git stash pop` does.
-  if (applied.exitCode === 0) await repo.run(['stash', 'drop', 'stash@{0}'])
+async function dropStashBySha(repo: Repo, sha: string): Promise<void> {
+  const list = await repo.run(['stash', 'list', '--format=%H'], { allowFailure: true })
+  if (list.exitCode !== 0) return
+  const index = list.stdout
+    .split('\n')
+    .map((line) => line.trim())
+    .indexOf(sha)
+  if (index >= 0) await repo.run(['stash', 'drop', `stash@{${index}}`])
+}
+
+async function reapplyStash(repo: Repo, sha: string): Promise<{ kept: boolean; conflicted: string[] }> {
+  const applied = await repo.run(['stash', 'apply', sha], { allowFailure: true })
+  // On a conflict or untracked/ignored collision the entry is kept, as `git stash pop` does.
+  if (applied.exitCode === 0) {
+    await dropStashBySha(repo, sha)
+    return { kept: false, conflicted: [] }
+  }
+  const conflicted = splitNul((await repo.run(['diff', '--name-only', '--diff-filter=U', '-z'])).stdout)
+  return { kept: true, conflicted }
 }
 
 /** Split NUL-terminated output; no output is an empty list. */
