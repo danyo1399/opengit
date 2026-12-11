@@ -1,7 +1,7 @@
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import { afterAll, beforeAll, describe, expect, it, onTestFinished } from 'vitest'
-import { formatPatch, getCommit, getLog, isAncestor, listRevRange, mergeBase, revParse, searchCommits } from '../src/git/log'
+import { compareBranches, formatPatch, getCommit, getLog, isAncestor, listRevRange, mergeBase, revParse, searchCommits } from '../src/git/log'
 import { GitError, openRepo, Repo } from '../src/git/repo'
 import { createRepoTemplate, createTempRepo, type RepoTemplate, type TestRepo } from './helpers'
 
@@ -780,5 +780,128 @@ describe('getLog with refs hidden from a selector', () => {
     const subjects = async (refs: string[]) => (await getLog(t.repo, { refs })).map((commit) => commit.sha)
     expect((await subjects(['--remotes=origin/*'])).sort()).toEqual([base, release].sort())
     expect(await subjects(['--exclude=origin/*', '--remotes'])).toEqual([base])
+  })
+})
+
+describe('compareBranches', () => {
+  it('returns empty sides when both refs point to the same commit', async () => {
+    const t = await createTempRepo()
+    await t.write('a.txt', 'a\n')
+    const base = await t.commit('base', '2024-01-01 10:00:00 +0000')
+    await t.git(['branch', 'copy'])
+
+    expect(await compareBranches(t.repo, 'main', 'copy')).toEqual({
+      base: 'main',
+      compare: 'copy',
+      baseSha: base,
+      compareSha: base,
+      mergeBase: base,
+      ahead: [],
+      behind: [],
+      aheadTruncated: false,
+      behindTruncated: false,
+    })
+  })
+
+  it('lists linear ahead and behind commits with applied: false', async () => {
+    const t = await createTempRepo()
+    await t.write('base.txt', 'base\n')
+    const base = await t.commit('base', '2024-01-01 10:00:00 +0000')
+    await t.git(['checkout', '-q', '-b', 'feature'])
+    await t.write('f1.txt', 'f1\n')
+    const f1 = await t.commit('f1', '2024-01-02 10:00:00 +0000')
+    await t.write('f2.txt', 'f2\n')
+    const f2 = await t.commit('f2', '2024-01-03 10:00:00 +0000')
+
+    const forward = await compareBranches(t.repo, 'main', 'feature')
+    expect(forward.mergeBase).toBe(base)
+    expect(forward.ahead.map((commit) => [commit.sha, commit.applied])).toEqual([
+      [f2, false],
+      [f1, false],
+    ])
+    expect(forward.behind).toEqual([])
+
+    const reverse = await compareBranches(t.repo, 'feature', 'main')
+    expect(reverse.mergeBase).toBe(base)
+    expect(reverse.ahead).toEqual([])
+    expect(reverse.behind.map((commit) => [commit.sha, commit.applied])).toEqual([
+      [f2, false],
+      [f1, false],
+    ])
+  })
+
+  it('marks rebased and cherry-picked commits as applied while keeping unapplied commits unmarked', async () => {
+    const t = await createTempRepo()
+    await t.write('base.txt', 'base\n')
+    const base = await t.commit('base', '2024-01-01 10:00:00 +0000')
+
+    await t.git(['checkout', '-q', '-b', 'feature'])
+    await t.write('shared.txt', 'shared change\n')
+    const sharedFeature = await t.commit('shared change', '2024-01-02 10:00:00 +0000')
+    await t.write('unique-feature.txt', 'feature only\n')
+    const uniqueFeature = await t.commit('unique feature', '2024-01-03 10:00:00 +0000')
+
+    await t.git(['checkout', '-q', 'main'])
+    await t.write('main-only.txt', 'main only\n')
+    const mainOnly = await t.commit('main only', '2024-01-04 10:00:00 +0000')
+    // Apply the same patch with a different committer date/parent (simulating rebase or cherry-pick).
+    await t.git(['cherry-pick', sharedFeature])
+    const cherryPickedMain = (await t.git(['rev-parse', 'HEAD'])).trim()
+    expect(cherryPickedMain).not.toBe(sharedFeature)
+
+    const result = await compareBranches(t.repo, 'main', 'feature')
+    expect(result.mergeBase).toBe(base)
+    expect(result.ahead.map((commit) => ({ sha: commit.sha, summary: commit.summary, applied: commit.applied }))).toEqual([
+      { sha: uniqueFeature, summary: 'unique feature', applied: false },
+      { sha: sharedFeature, summary: 'shared change', applied: true },
+    ])
+    expect(result.behind.map((commit) => ({ sha: commit.sha, summary: commit.summary, applied: commit.applied }))).toEqual([
+      { sha: cherryPickedMain, summary: 'shared change', applied: true },
+      { sha: mainOnly, summary: 'main only', applied: false },
+    ])
+  })
+
+  it('handles unrelated histories with mergeBase: null', async () => {
+    const t = await createTempRepo()
+    await t.write('a.txt', 'a\n')
+    const a = await t.commit('root a', '2024-01-01 10:00:00 +0000')
+    await t.git(['checkout', '--orphan', 'orphan'])
+    await t.git(['rm', '-rf', '-q', '.'])
+    await t.write('b.txt', 'b\n')
+    const b = await t.commit('root b', '2024-01-02 10:00:00 +0000')
+
+    const result = await compareBranches(t.repo, 'main', 'orphan')
+    expect(result.mergeBase).toBeNull()
+    expect(result.ahead.map((commit) => commit.sha)).toEqual([b])
+    expect(result.behind.map((commit) => commit.sha)).toEqual([a])
+  })
+
+  it('truncates per-side commits when limit is exceeded and sets truncation flags', async () => {
+    const t = await createTempRepo()
+    await t.write('base.txt', 'base\n')
+    await t.commit('base', '2024-01-01 10:00:00 +0000')
+    await t.git(['checkout', '-q', '-b', 'feature'])
+    for (let i = 1; i <= 3; i++) {
+      await t.write(`f${i}.txt`, `${i}\n`)
+      await t.commit(`f${i}`, `2024-01-0${i + 1} 10:00:00 +0000`)
+    }
+    await t.git(['checkout', '-q', 'main'])
+    await t.write('m1.txt', 'm1\n')
+    await t.commit('m1', '2024-01-10 10:00:00 +0000')
+
+    const limited = await compareBranches(t.repo, 'main', 'feature', { limit: 2 })
+    expect(limited.ahead).toHaveLength(2)
+    expect(limited.aheadTruncated).toBe(true)
+    expect(limited.behind).toHaveLength(1)
+    expect(limited.behindTruncated).toBe(false)
+  })
+
+  it('rejects unresolvable revisions or flag-like names with GitError', async () => {
+    const t = await createTempRepo()
+    await t.write('a.txt', 'a\n')
+    await t.commit('base', '2024-01-01 10:00:00 +0000')
+
+    await expect(compareBranches(t.repo, 'main', 'missing-branch')).rejects.toBeInstanceOf(GitError)
+    await expect(compareBranches(t.repo, '--output=/tmp/x', 'main')).rejects.toBeInstanceOf(GitError)
   })
 })

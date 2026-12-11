@@ -387,6 +387,7 @@ export function createGitApi(context: GitApiContext): GitApi {
     revRange: async (p, range, options) => core.listRevRange(await repo(p), range, options),
     isAncestor: async (p, ancestor, descendant) => core.isAncestor(await repo(p), ancestor, descendant),
     mergeBase: async (p, a, b) => core.mergeBase(await repo(p), a, b),
+    compareBranches: async (p, base, compare, options) => core.compareBranches(await repo(p), base, compare, options),
     searchCommits: async (p, query) => core.searchCommits(await repo(p), query),
     listFiles: async (p, rev) => core.listFiles(await repo(p), rev),
     diffTools: async (p) => core.listDiffTools(p ? await repo(p) : undefined),

@@ -139,6 +139,28 @@ export interface Commit {
   body: string
 }
 
+/** A commit returned by branch comparison, noting whether an equivalent patch already exists on the other branch. */
+export interface ComparedCommit extends Commit {
+  /** True when `git log --cherry-mark` marks this commit `=`, meaning its patch-id is already applied on the other branch. */
+  applied: boolean
+}
+
+/** Two-way commit comparison between `base` and `compare`, including patch-id equivalence detection. */
+export interface BranchComparison {
+  base: string
+  compare: string
+  baseSha: Sha
+  compareSha: Sha
+  /** Best common ancestor of `base` and `compare`, or null for unrelated histories. */
+  mergeBase: Sha | null
+  /** Commits on `compare` not reachable from `base`, newest first. */
+  ahead: ComparedCommit[]
+  /** Commits on `base` not reachable from `compare`, newest first. */
+  behind: ComparedCommit[]
+  aheadTruncated: boolean
+  behindTruncated: boolean
+}
+
 // ---------------------------------------------------------------------------
 // Working tree status
 // ---------------------------------------------------------------------------
@@ -466,6 +488,11 @@ export interface LogOptions {
   until?: string
   noMerges?: boolean
   firstParent?: boolean
+}
+
+export interface CompareBranchesOptions {
+  /** Maximum commits to load per side (default 500; 0 or negative means unlimited). */
+  limit?: number
 }
 
 export interface CommitSearchQuery {

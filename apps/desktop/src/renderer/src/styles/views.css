@@ -693,3 +693,329 @@
   align-items: center;
   gap: 4px;
 }
+
+/* Two-way branch comparison */
+.og-compare__pickers {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.og-compare__select {
+  flex: 0 1 190px;
+  min-width: 100px;
+}
+
+.og-compare__select .og-select--trigger {
+  height: 26px;
+  padding-top: 0;
+  padding-bottom: 0;
+  background-position:
+    calc(100% - 13px) 10px,
+    calc(100% - 8px) 10px;
+  font-size: var(--font-size-sm);
+}
+
+.og-compare__applied-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+.og-compare__body {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+}
+
+.og-compare__commits {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  width: 300px;
+  min-height: 0;
+  border-right: 1px solid var(--border);
+  background: var(--bg-panel);
+}
+
+.og-compare__all {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.og-compare__all:hover {
+  background: var(--bg-hover);
+}
+
+.og-compare__all--active {
+  background: var(--bg-selected);
+  color: var(--text-strong);
+}
+
+.og-compare__all-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.og-compare__all-counts {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  font-weight: 500;
+}
+
+.og-compare__sections {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.og-compare__section {
+  display: flex;
+  flex-direction: column;
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.og-compare__section-head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px 6px;
+  background: var(--bg-panel);
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.og-compare__section-head--active {
+  background: var(--bg-selected);
+}
+
+.og-compare__section-toggle {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.og-compare__section-toggle svg {
+  width: 14px;
+  height: 14px;
+}
+
+.og-compare__section-toggle:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.og-compare__section-pick {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  padding: 3px 4px;
+  border: 0;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.og-compare__section-pick:hover {
+  background: var(--bg-hover);
+}
+
+.og-compare__section-title {
+  min-width: 0;
+}
+
+.og-compare__section-count {
+  flex: none;
+  color: var(--text-muted);
+  font-weight: 500;
+}
+
+.og-compare__section-body {
+  display: flex;
+  flex-direction: column;
+  padding: 4px 6px;
+  gap: 2px;
+}
+
+.og-compare__commit {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  border-radius: var(--radius);
+}
+
+.og-compare__commit:hover {
+  background: var(--bg-hover);
+}
+
+.og-compare__commit--selected {
+  background: var(--bg-selected);
+}
+
+.og-compare__commit--selected:hover {
+  background: var(--bg-selected);
+}
+
+.og-compare__commit--applied {
+  opacity: 0.56;
+}
+
+.og-compare__commit--applied:hover,
+.og-compare__commit--applied.og-compare__commit--selected {
+  opacity: 0.88;
+}
+
+.og-compare__commit-btn {
+  display: flex;
+  flex: 1;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+  padding: 6px;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.og-compare__commit-body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.og-compare__commit-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.og-compare__commit-summary {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--font-size-sm);
+  font-weight: 500;
+  color: var(--text-strong);
+}
+
+.og-compare__applied-badge {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 5px;
+  font-size: 10px;
+  line-height: 1.3;
+  color: var(--text-muted);
+  background: var(--bg-raised);
+  border: 1px solid var(--border);
+}
+
+.og-compare__applied-icon {
+  width: 10px;
+  height: 10px;
+}
+
+.og-compare__commit-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+}
+
+.og-compare__commit-sha {
+  flex: none;
+  color: var(--accent);
+}
+
+.og-compare__commit-action {
+  display: flex;
+  flex: none;
+  padding-right: 4px;
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+
+.og-compare__commit:hover .og-compare__commit-action,
+.og-compare__commit:focus-within .og-compare__commit-action,
+.og-compare__commit--selected .og-compare__commit-action {
+  opacity: 1;
+}
+
+.og-compare__empty-side,
+.og-compare__truncated {
+  padding: 8px 6px;
+  font-size: var(--font-size-xs);
+}
+
+.og-compare__files {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  width: 240px;
+  min-height: 0;
+  border-right: 1px solid var(--border);
+  background: var(--bg-panel);
+}
+
+.og-compare__files .og-difflist {
+  flex: 1;
+  width: auto;
+  border-right: 0;
+}
+
+.og-compare__diff {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+}

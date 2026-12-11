@@ -80,7 +80,7 @@ export function SegmentedControl<T extends string>({
   value: T
   onChange: (value: T) => void
   /** `dot` marks an option that wants attention, as a tab with news does. */
-  options: { value: T; label?: string; icon?: LucideIcon; tip?: string; dot?: boolean }[]
+  options: { value: T; label?: string; icon?: LucideIcon; tip?: string; dot?: boolean; disabled?: boolean }[]
   label: string
   className?: string
 }) {
@@ -94,6 +94,7 @@ export function SegmentedControl<T extends string>({
           aria-checked={value === option.value}
           aria-label={option.label ?? option.tip}
           data-tip={option.tip}
+          disabled={option.disabled}
           className={cx('og-segmented__item', value === option.value && 'og-segmented__item--active')}
           onClick={() => onChange(option.value)}
         >

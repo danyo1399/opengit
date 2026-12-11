@@ -32,7 +32,7 @@ export function describeTarget(target: DiffTarget): string {
     case 'range':
       return target.title
     case 'againstWorktree':
-      return `${shortSha(target.sha)} compared with the working directory`
+      return `${target.label ?? shortSha(target.sha)} compared with the working directory`
     case 'stash':
       return `Changes in stash@{${target.index}}`
   }

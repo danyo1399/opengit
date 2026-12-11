@@ -1,5 +1,5 @@
 import { compileCommitSearch } from '../commitSearch'
-import type { Commit, CommitSearchQuery, LogOptions, Sha } from '../types'
+import type { BranchComparison, Commit, CommitSearchQuery, CompareBranchesOptions, ComparedCommit, LogOptions, Sha } from '../types'
 import { GitError, type Repo } from './repo'
 
 // One commit per NUL-terminated record. `%B` comes last so that the newlines
@@ -249,6 +249,88 @@ export async function searchCommits(repo: Repo, query: CommitSearchQuery): Promi
   for (const commit of await commitsWithPrefix(repo, query.sha)) commits.set(commit.sha, commit)
   // Both lookups already come most recent first; the stable sort keeps that for equal dates.
   return [...commits.values()].sort((a, b) => b.commitDate - a.commitDate).slice(0, query.limit ?? Infinity)
+}
+
+/** Walk one side of a symmetric difference with `--cherry-mark` so each commit keeps both side ownership and patch-id status. */
+async function walkComparedSide(
+  repo: Repo,
+  baseSha: Sha,
+  compareSha: Sha,
+  side: 'left' | 'right',
+  limit: number,
+): Promise<{ commits: ComparedCommit[]; truncated: boolean }> {
+  const maxCount = limit > 0 ? [`--max-count=${limit + 1}`] : []
+  const out = await repo.run([
+    'log',
+    '-z',
+    side === 'left' ? '--left-only' : '--right-only',
+    '--cherry-mark',
+    '--date-order',
+    ...maxCount,
+    `--format=%m%x01${COMMIT_FORMAT}`,
+    '--end-of-options',
+    `${baseSha}...${compareSha}`,
+  ])
+  const parsed: ComparedCommit[] = []
+  for (const record of out.stdout.split('\0')) {
+    if (record === '') continue
+    const sep = record.indexOf('\x01')
+    if (sep < 0) continue
+    const mark = record.slice(0, sep)
+    const commit = parseCommitRecord(record.slice(sep + 1))
+    if (commit) parsed.push({ ...commit, applied: mark === '=' })
+  }
+  const truncated = limit > 0 && parsed.length > limit
+  return { commits: truncated ? parsed.slice(0, limit) : parsed, truncated }
+}
+
+/**
+ * Two-way commit comparison between `base` and `compare`.
+ * Marks rebased or cherry-picked commits whose patch-id is already present on the other branch as `applied: true`.
+ */
+export async function compareBranches(
+  repo: Repo,
+  base: string,
+  compare: string,
+  options: CompareBranchesOptions = {},
+): Promise<BranchComparison> {
+  const [baseSha, compareSha] = await Promise.all([revParse(repo, base), revParse(repo, compare)])
+  if (baseSha === null) {
+    throw new GitError(`not a commit: ${base}`, ['rev-parse', '--verify', base], 128, '', '', repo.rootDir)
+  }
+  if (compareSha === null) {
+    throw new GitError(`not a commit: ${compare}`, ['rev-parse', '--verify', compare], 128, '', '', repo.rootDir)
+  }
+  if (baseSha === compareSha) {
+    return {
+      base,
+      compare,
+      baseSha,
+      compareSha,
+      mergeBase: baseSha,
+      ahead: [],
+      behind: [],
+      aheadTruncated: false,
+      behindTruncated: false,
+    }
+  }
+  const limit = options.limit === undefined ? 500 : Math.max(0, Math.trunc(options.limit))
+  const [commonBase, aheadResult, behindResult] = await Promise.all([
+    mergeBase(repo, baseSha, compareSha),
+    walkComparedSide(repo, baseSha, compareSha, 'right', limit),
+    walkComparedSide(repo, baseSha, compareSha, 'left', limit),
+  ])
+  return {
+    base,
+    compare,
+    baseSha,
+    compareSha,
+    mergeBase: commonBase,
+    ahead: aheadResult.commits,
+    behind: behindResult.commits,
+    aheadTruncated: aheadResult.truncated,
+    behindTruncated: behindResult.truncated,
+  }
 }
 
 /**

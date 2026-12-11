@@ -4,9 +4,10 @@
  */
 import type { Branch, Remote, Sha, Stash, Tag } from '@opengit/core'
 import type { StoreApi } from 'zustand'
-import { Cherry, ExternalLink, GitBranch, GitPullRequest, MessageSquarePlus, Pin, PinOff, RotateCcw, Sparkles, Undo2 } from 'lucide-react'
+import { Cherry, ExternalLink, GitBranch, GitCompareArrows, GitPullRequest, MessageSquarePlus, Pin, PinOff, RotateCcw, Sparkles, Undo2 } from 'lucide-react'
 import type { RepoState } from '@renderer/state/repoStore'
 import { addBranchToChat, addCommitsToChat, addTagToChat, explainBranchChanges, explainTagChanges } from '@renderer/state/actions/chatContext'
+import { openBranchCompare, promptCompareBranches } from '@renderer/state/actions/compare'
 import { addRemote, defaultRemote, editRemote, fetch, openRemoteInBrowser, pullBranch, pullWorktreeBranch, remoteWebUrl, removeRemote } from '@renderer/state/actions/remote'
 import { hideRef, showRef, soloRef, unsoloRef } from '@renderer/state/actions/refVisibility'
 import { pinRef, unpinRef } from '@renderer/state/actions/pinnedRefs'
@@ -173,9 +174,21 @@ function resetItem(store: StoreApi<RepoState>, sha: Sha, branch: string): MenuIt
   }
 }
 
-/** Show every change in the working directory since a commit, committed since or not. */
-export function compareWithWorkingDirectory(store: StoreApi<RepoState>, sha: Sha): void {
-  store.getState().openView({ kind: 'diff', target: { kind: 'againstWorktree', sha } })
+/** Show every change in the working directory since a commit or branch, committed since or not. */
+export function compareWithWorkingDirectory(store: StoreApi<RepoState>, sha: Sha, label?: string): void {
+  store.getState().openView({ kind: 'diff', target: { kind: 'againstWorktree', sha, ...(label ? { label } : {}) } })
+}
+
+/** Compare a branch against the current branch, any chosen branch, or the working directory. */
+function branchCompareItems(store: StoreApi<RepoState>, branch: Branch): MenuItem[] {
+  const current = currentBranch(store)
+  return [
+    ...(!branch.isCurrent && current
+      ? [{ label: `Compare with ${current}`, icon: <GitCompareArrows />, onSelect: () => openBranchCompare(store, current, branch.name) }]
+      : []),
+    { label: 'Compare with…', icon: <GitCompareArrows />, onSelect: () => void promptCompareBranches(store, branch.name) },
+    { label: 'Compare with working directory', onSelect: () => compareWithWorkingDirectory(store, branch.sha, branch.name) },
+  ]
 }
 
 /**
@@ -361,6 +374,8 @@ export async function localBranchMenu(store: StoreApi<RepoState>, branch: Branch
     ...(otherWorktree ? [] : [{ type: 'separator' as const }]),
     ...commitActions(store, branch.sha, { includeRebase: !current, worktreeFromBranch: !worktree ? branch : undefined }),
     { type: 'separator' },
+    ...branchCompareItems(store, branch),
+    { type: 'separator' },
     { label: 'Add to chat', icon: <MessageSquarePlus />, onSelect: () => addBranchToChat(store, branch) },
     { label: 'Explain branch changes…', icon: <Sparkles />, onSelect: () => explainBranchChanges(store, branch) },
     ...pullRequest,
@@ -407,6 +422,8 @@ export async function remoteBranchMenu(store: StoreApi<RepoState>, branch: Branc
       : []),
     { type: 'separator' },
     ...commitActions(store, branch.sha, { includeRebase: !current, worktreeFromBranch: branch }),
+    { type: 'separator' },
+    ...branchCompareItems(store, branch),
     { type: 'separator' },
     { label: 'Add to chat', icon: <MessageSquarePlus />, onSelect: () => addBranchToChat(store, branch) },
     { label: 'Explain branch changes…', icon: <Sparkles />, onSelect: () => explainBranchChanges(store, branch) },

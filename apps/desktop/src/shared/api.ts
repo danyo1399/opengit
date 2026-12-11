@@ -6,11 +6,13 @@ import type {
   AddWorktreeOptions,
   BlameLine,
   Branch,
+  BranchComparison,
   CheckoutOptions,
   CheckoutResult,
   CherryPickOptions,
   Commit,
   CommitDiffOptions,
+  CompareBranchesOptions,
   DiffToolInfo,
   DiffToolRequest,
   CommitOptions,
@@ -294,6 +296,7 @@ export interface GitApi {
   revRange(repoPath: string, range: string, options?: { noMerges?: boolean }): Promise<string[]>
   isAncestor(repoPath: string, ancestor: string, descendant: string): Promise<boolean>
   mergeBase(repoPath: string, a: string, b: string): Promise<string | null>
+  compareBranches(repoPath: string, base: string, compare: string, options?: CompareBranchesOptions): Promise<BranchComparison>
   searchCommits(repoPath: string, query: CommitSearchQuery): Promise<Commit[]>
   searchCode(repoPath: string, options: TextSearchOptions): Promise<TextSearchMatch[]>
   /** Every file of the working tree, tracked or untracked and not ignored; or every file in `rev`'s tree when given. */

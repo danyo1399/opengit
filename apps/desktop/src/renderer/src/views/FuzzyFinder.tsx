@@ -20,6 +20,7 @@ import {
   GitBranch,
   GitBranchPlus,
   GitCommitHorizontal,
+  GitCompareArrows,
   Keyboard,
   Moon,
   Radio,
@@ -49,6 +50,7 @@ import {
   openInEditor,
   openInTerminal,
   openRepository,
+  promptCompareBranches,
   pull,
   push,
   stashSave,
@@ -266,6 +268,14 @@ function commands(
           ? [{ key: 'external-diff', group: 'Commands', label: 'Open file in external diff / merge tool', icon: ExternalLink, run: () => void openInDiffTool(store) }]
           : []),
         { key: 'history-search', group: 'Commands', label: 'Search the commit history', icon: Search, run: () => requestGraphSearch() },
+        {
+          key: 'compare-branches',
+          group: 'Commands',
+          label: 'Compare branches…',
+          keywords: 'diff cherry rebased branches',
+          icon: GitCompareArrows,
+          run: () => void promptCompareBranches(store),
+        },
         {
           key: 'code-search',
           group: 'Commands',

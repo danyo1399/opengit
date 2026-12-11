@@ -18,6 +18,7 @@ import { Button, IconButton } from '@renderer/ui/Button'
 import { Spinner } from '@renderer/ui/Misc'
 import { cx } from '@renderer/util/cx'
 import { BlameView } from './BlameView'
+import { CompareView } from './CompareView'
 import { CreateIssueView } from './CreateIssueView'
 import { DiffPage } from './DiffPage'
 import { IssueView } from './IssueView'
@@ -37,7 +38,7 @@ import '../styles/views.css'
 const WIDTHS_KEY = 'opengit.panel-widths'
 const LEFT_COLLAPSED_KEY = 'opengit.left-collapsed'
 /** Views of a file or its changes: while one is open, the left panel folds away to give it the room. */
-const FILE_VIEWS: ReadonlySet<string> = new Set(['diff', 'file', 'blame', 'history', 'merge'])
+const FILE_VIEWS: ReadonlySet<string> = new Set(['diff', 'file', 'blame', 'history', 'merge', 'compare'])
 const DEFAULT_WIDTHS = { left: 260, right: 320, explorer: 280, chat: 380 }
 const WIDTH_BOUNDS = {
   left: { min: 180, max: 640 },
@@ -161,6 +162,8 @@ function Center({ view }: { view: CenterView }) {
       return <MergeToolView path={view.path} />
     case 'rebase':
       return <RebaseView onto={view.onto} steps={view.steps} />
+    case 'compare':
+      return <CompareView base={view.base} compare={view.compare} />
     case 'search':
       return <SearchView query={view} />
     case 'issue':

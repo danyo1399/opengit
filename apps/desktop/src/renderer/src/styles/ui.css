@@ -581,8 +581,13 @@
   cursor: pointer;
 }
 
-.og-segmented__item:hover {
+.og-segmented__item:hover:not(:disabled) {
   color: var(--text);
+}
+
+.og-segmented__item:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .og-segmented__item--active {

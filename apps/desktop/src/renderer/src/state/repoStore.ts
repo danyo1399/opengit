@@ -63,6 +63,7 @@ export type CenterView =
   | { kind: 'history'; path: string }
   | { kind: 'merge'; path?: string }
   | { kind: 'rebase'; onto: string; steps: RebaseStep[] }
+  | { kind: 'compare'; base: string; compare: string }
   | { kind: 'search'; text: string; regex: boolean; caseSensitive: boolean; wholeWord: boolean }
   /** An issue of the repository's service by its number; or of a service that tracks work apart from repositories, by its own name for it. */
   | { kind: 'issue'; number: number; key?: string; tracker?: 'jira' | 'trello' }
@@ -81,7 +82,7 @@ export type DiffTarget =
   | { kind: 'commit'; sha: string; parent?: number }
   | { kind: 'range'; from: string; to: string; title: string }
   /** The working tree compared with a commit: every change since it, committed or not. */
-  | { kind: 'againstWorktree'; sha: string }
+  | { kind: 'againstWorktree'; sha: string; label?: string }
   | { kind: 'stash'; index: number }
 
 export interface UndoEntry {
