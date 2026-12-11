@@ -8,10 +8,10 @@ import { firstNonEmptyLine, shouldNotifyAgentExit, shouldNotifyAgentStatus } fro
 import { api, errorMessage } from '@renderer/api/client'
 import { syncSavedAgentSessions, useApp } from '@renderer/state/appStore'
 import { repoContextLabel, useNotifications } from '@renderer/state/notificationsStore'
-import type { RepoState, TerminalTab } from '@renderer/state/repoStore'
+import { activeWorktreeTerminal, isWorktreeTerminal, worktreeTerminals, type RepoState, type TerminalTab } from '@renderer/state/repoStore'
 import { toast } from '@renderer/state/uiStore'
 import { samePath } from '@renderer/util/paths'
-import { releaseTerminal } from '@renderer/components/terminal/keptTerminals'
+import { bufferTerminalOutput, releaseTerminal } from '@renderer/components/terminal/keptTerminals'
 
 /** Repositories whose view has gone: a shell that finishes starting for one is ended at once. */
 const gone = new WeakSet<StoreApi<RepoState>>()
@@ -31,14 +31,21 @@ export function agentTerminalTitle(agent: { name: string; task: string; sessionN
 
 /** Show the panel, or hide it when it is showing. */
 export async function toggleTerminal(store: StoreApi<RepoState>): Promise<void> {
-  if (store.getState().terminalOpen) hideTerminal(store)
+  const state = store.getState()
+  if (state.terminalOpen && worktreeTerminals(state).length > 0) hideTerminal(store)
   else await openTerminal(store)
 }
 
-/** Show the panel and its terminal, starting a shell when there is none. */
+/** Show the panel and its terminal, starting a shell when there is none for the current worktree. */
 export async function openTerminal(store: StoreApi<RepoState>): Promise<void> {
-  store.setState({ terminalOpen: true })
-  if (store.getState().terminals.length === 0) await addTerminal(store)
+  const state = store.getState()
+  const local = worktreeTerminals(state)
+  if (local.length === 0) {
+    store.setState({ terminalOpen: true })
+    await addTerminal(store)
+    return
+  }
+  store.setState({ terminalOpen: true, activeTerminal: activeWorktreeTerminal(state) })
 }
 
 /** Hide the panel. Its shells go on running, and are there when it is shown again. */
@@ -64,7 +71,7 @@ export async function addTerminal(
     .open(cwd ?? store.getState().path, { cols: 80, rows: 24 }, agent?.hooks ? { hooks: agent.hooks } : undefined)
     .catch((cause: unknown) => {
       // With no shell to show, the panel would be an empty box.
-      if (store.getState().terminals.length === 0) store.setState({ terminalOpen: false, terminalMaximized: false })
+      if (worktreeTerminals(store.getState()).length === 0) store.setState({ terminalOpen: false, terminalMaximized: false })
       toast('error', 'The terminal could not start', errorMessage(cause))
       return null
     })
@@ -74,49 +81,63 @@ export async function addTerminal(
     api.terminal.close(handle.id)
     return null
   }
-  store.setState((state) => ({
-    terminals: [
-      ...state.terminals,
-      {
-        id: handle.id,
-        title: agent ? agentTerminalTitle(agent, cwd) : title(handle.shell, state.terminals.length + 1),
-        exitCode: null,
-        ...(cwd ? { cwd } : {}),
-        // With what the agent was given to make it tell what it is doing; without it when that could not be made.
-        agent: agent
-          ? {
-              ...(agent.id ? { id: agent.id } : {}),
-              name: agent.name,
-              task: agent.task,
-              ...(agent.sessionName ? { sessionName: agent.sessionName } : {}),
-              ...(agent.sessionId ? { sessionId: agent.sessionId, savedAt: Date.now() } : {}),
-              ...(agent.status ? { status: agent.status } : {}),
-              live: agent.hooks && handle.agentStatus ? { hooks: agent.hooks, settings: handle.agentStatus.settings } : undefined,
-            }
-          : undefined,
-      },
-    ],
-    activeTerminal: handle.id,
-    terminalOpen: true,
-  }))
+  bufferTerminalOutput(handle.id)
+  store.setState((state) => {
+    const isLocal = isWorktreeTerminal({ cwd }, state.path)
+    const localCount = worktreeTerminals(state).length
+    return {
+      terminals: [
+        ...state.terminals,
+        {
+          id: handle.id,
+          title: agent ? agentTerminalTitle(agent, cwd) : title(handle.shell, localCount + 1),
+          exitCode: null,
+          ...(cwd ? { cwd } : {}),
+          // With what the agent was given to make it tell what it is doing; without it when that could not be made.
+          agent: agent
+            ? {
+                ...(agent.id ? { id: agent.id } : {}),
+                name: agent.name,
+                task: agent.task,
+                ...(agent.sessionName ? { sessionName: agent.sessionName } : {}),
+                ...(agent.sessionId ? { sessionId: agent.sessionId, savedAt: Date.now() } : {}),
+                ...(agent.status ? { status: agent.status } : {}),
+                live: agent.hooks && handle.agentStatus ? { hooks: agent.hooks, settings: handle.agentStatus.settings } : undefined,
+              }
+            : undefined,
+        },
+      ],
+      ...(isLocal ? { activeTerminal: handle.id, terminalOpen: true } : {}),
+    }
+  })
   if (agent?.id && agent.sessionId) syncSavedAgentSessions()
   return handle.id
 }
 
-/** End a shell and drop its tab. The one before it is shown instead. */
+/** End a shell and drop its tab. The previous terminal in this worktree is shown instead. */
 export function closeTerminal(store: StoreApi<RepoState>, id: string): void {
   api.terminal.close(id)
   releaseTerminal(id)
   autoNameAttempted.delete(id)
   renameRevision.delete(id)
-  const { terminals, activeTerminal, terminalMaximized } = store.getState()
+  const state = store.getState()
+  const { terminals, activeTerminal, terminalOpen, terminalMaximized } = state
   const rest = terminals.filter((tab) => tab.id !== id)
-  const before = rest[Math.max(0, terminals.findIndex((tab) => tab.id === id) - 1)]
+  const localBefore = worktreeTerminals(state)
+  const localRest = rest.filter((tab) => isWorktreeTerminal(tab, state.path))
+  const localIndex = localBefore.findIndex((tab) => tab.id === id)
+  const before = localIndex >= 0 ? localRest[Math.max(0, localIndex - 1)] : undefined
+  const nextActive =
+    activeTerminal === id
+      ? (before?.id ?? localRest[0]?.id ?? null)
+      : activeTerminal && localRest.some((tab) => tab.id === activeTerminal)
+        ? activeTerminal
+        : (localRest[0]?.id ?? null)
   store.setState({
     terminals: rest,
-    activeTerminal: activeTerminal === id ? (before?.id ?? null) : activeTerminal,
-    terminalOpen: rest.length > 0,
-    terminalMaximized: rest.length > 0 ? terminalMaximized : false,
+    activeTerminal: nextActive,
+    terminalOpen: localRest.length > 0 ? terminalOpen : false,
+    terminalMaximized: localRest.length > 0 ? terminalMaximized : false,
   })
   syncSavedAgentSessions()
 }
@@ -310,19 +331,39 @@ export function moveTerminal(fromStore: StoreApi<RepoState>, toStore: StoreApi<R
   if (index < 0) return toStore.getState().terminals.some((tab) => tab.id === terminalId)
   const tab = fromState.terminals[index]
   const rest = fromState.terminals.filter((item) => item.id !== terminalId)
-  const before = rest[Math.max(0, index - 1)]
+  const fromLocalBefore = worktreeTerminals(fromState)
+  const fromLocalRest = rest.filter((item) => isWorktreeTerminal(item, fromState.path))
+  const fromLocalIndex = fromLocalBefore.findIndex((item) => item.id === terminalId)
+  const before = fromLocalIndex >= 0 ? fromLocalRest[Math.max(0, fromLocalIndex - 1)] : undefined
+  const nextFromActive =
+    fromState.activeTerminal === terminalId
+      ? (before?.id ?? fromLocalRest[0]?.id ?? null)
+      : fromState.activeTerminal && fromLocalRest.some((item) => item.id === fromState.activeTerminal)
+        ? fromState.activeTerminal
+        : (fromLocalRest[0]?.id ?? null)
   fromStore.setState({
     terminals: rest,
-    activeTerminal: fromState.activeTerminal === terminalId ? (before?.id ?? null) : fromState.activeTerminal,
-    terminalOpen: rest.length > 0 ? fromState.terminalOpen : false,
-    terminalMaximized: rest.length > 0 ? fromState.terminalMaximized : false,
+    activeTerminal: nextFromActive,
+    terminalOpen: fromLocalRest.length > 0 ? fromState.terminalOpen : false,
+    terminalMaximized: fromLocalRest.length > 0 ? fromState.terminalMaximized : false,
   })
   const effectiveCwd = tab.cwd ?? fromState.path
-  const movedTab: TerminalTab = tab.cwd ? tab : samePath(effectiveCwd, toStore.getState().path) ? tab : { ...tab, cwd: effectiveCwd }
-  toStore.setState((state) => ({
-    terminals: state.terminals.some((item) => item.id === terminalId) ? state.terminals : [...state.terminals, movedTab],
-    activeTerminal: state.activeTerminal ?? terminalId,
-  }))
+  const movedTab: TerminalTab = tab.cwd ? tab : { ...tab, cwd: effectiveCwd }
+  toStore.setState((state) => {
+    const nextTerminals = state.terminals.some((item) => item.id === terminalId) ? state.terminals : [...state.terminals, movedTab]
+    const currentLocalActive = activeWorktreeTerminal({
+      path: state.path,
+      terminals: nextTerminals,
+      activeTerminal: state.activeTerminal,
+    })
+    return {
+      terminals: nextTerminals,
+      activeTerminal:
+        isWorktreeTerminal(movedTab, state.path) && !state.activeTerminal
+          ? terminalId
+          : currentLocalActive,
+    }
+  })
   if (tab.agent?.sessionId) syncSavedAgentSessions()
   return true
 }
@@ -382,6 +423,9 @@ export async function focusAgentTerminal(
   adoptWorktreeTerminals(targetStore)
   const afterAdopt = findTerminalStore(terminalId)
   if (afterAdopt && afterAdopt.store !== targetStore) moveTerminal(afterAdopt.store, targetStore, terminalId)
+
+  const targetTab = targetStore.getState().terminals.find((item) => item.id === terminalId)
+  if (!targetTab || !isWorktreeTerminal(targetTab, targetStore.getState().path)) return false
 
   targetStore.setState({ activeTerminal: terminalId, terminalOpen: true })
   return true

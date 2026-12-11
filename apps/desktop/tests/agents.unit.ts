@@ -635,6 +635,13 @@ describe('per-agent allowAllTools configuration', () => {
     })
     expect(merged.agents.configs).toEqual({ antigravity: { allowAllTools: true } })
     expect(merged.agents.showWorktreeWip).toBe(true)
+    expect(merged.agents.switchWorktreeOnSessionStart).toBe(true)
+
+    const disabledSwitch = mergeSettings(DEFAULT_SETTINGS, {
+      agents: { switchWorktreeOnSessionStart: false },
+    })
+    expect(disabledSwitch.agents.switchWorktreeOnSessionStart).toBe(false)
+    expect(DEFAULT_SETTINGS.agents.switchWorktreeOnSessionStart).toBe(true)
   })
 
   it('normalizes custom terminal config and does not include an agent terminal setting', () => {

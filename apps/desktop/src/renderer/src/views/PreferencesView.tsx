@@ -1792,6 +1792,12 @@ function AgentsSection({ repoPath }: { repoPath?: string }) {
           value={agents.showWorktreeWip}
           onChange={(showWorktreeWip) => void update({ agents: { showWorktreeWip } })}
         />
+        <SwitchRow
+          label="Switch to worktree when starting an agent session"
+          hint="Open the target worktree and show its terminal when starting a session in a new or different worktree. Turn off to stay in the current worktree and run it in the background."
+          value={agents.switchWorktreeOnSessionStart}
+          onChange={(switchWorktreeOnSessionStart) => void update({ agents: { switchWorktreeOnSessionStart } })}
+        />
         <Row label="Default coding agent" hint="The one the Start button of the Agents view starts. Starting another from the dialog makes it the default.">
           <Select
             aria-label="Default coding agent"

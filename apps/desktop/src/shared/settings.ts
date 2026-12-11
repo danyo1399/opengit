@@ -301,6 +301,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   ai: DEFAULT_AI_SETTINGS,
   agents: {
     showWorktreeWip: true,
+    switchWorktreeOnSessionStart: true,
     setupCommands: {},
     defaultAgent: '',
     chatAccess: 'ask',

@@ -232,6 +232,9 @@ describe('worktree WIP rows in the graph', () => {
         (ready) => ready,
         'the clean running agent to start',
       )
+      // Return to main so clean-agent-wt is tracked as another worktree's WIP row.
+      await page.getByTestId('toolbar-worktree-close').click()
+      await page.getByTestId('toolbar-worktree-close').waitFor({ state: 'detached' })
       await expect.poll(() => page.getByTestId('agents-running-group').innerText()).toBe('Running (1)')
 
       // A clean worktree with an active agent session must not show a // WIP row in the graph.

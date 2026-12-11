@@ -684,7 +684,7 @@ export function AgentsPanel() {
   const shownSession = terminalOpen
     ? Object.values(sessions)
         .flat()
-        .find(({ tab, repoPath: holder }) => samePath(holder, repoPath) && tab.id === activeTerminal)
+        .find(({ tab, repoPath: holder, cwd }) => samePath(holder, repoPath) && samePath(cwd, repoPath) && tab.id === activeTerminal)
     : undefined
   const isSelected = (checkout: CheckoutSummary) => (shownSession ? samePath(shownSession.cwd, checkout.path) : isCurrent(checkout))
   const selectedPath = shownSession ? shownSession.cwd : repoPath

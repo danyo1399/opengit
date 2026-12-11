@@ -215,9 +215,11 @@ describe('agent sessions', () => {
       await expect.poll(() => page.locator('.og-tooltip').innerText().catch(() => '')).toContain('prompt-agent')
       await page.mouse.move(0, 0)
 
-      // Close this terminal tab so the next test sees only its own terminal tab first.
+      // Close this terminal tab and return to main so the next test starts from main.
       await page.getByTestId('terminal-tab-close').first().click()
       await expect.poll(() => page.getByTestId('terminal-tab').count()).toBe(0)
+      await page.getByTestId('toolbar-worktree-close').click()
+      await page.getByTestId('toolbar-worktree-close').waitFor({ state: 'detached' })
     })
 
     test('starts an agent in a worktree of its own, in this tab’s terminal, after the setup commands', async () => {
@@ -313,6 +315,9 @@ describe('agent sessions', () => {
       await waitFor(() => exists(path.join(worktree, 'agent-done.txt')), (done) => done, 'the agent to finish')
       expect(fixture.git(['rev-parse', branch]).trim()).toBe(fixture.git(['rev-parse', 'main']).trim())
       expect(await exists(path.join(worktree, 'feature.txt'))).toBe(false)
+
+      await page.getByTestId('toolbar-worktree-close').click()
+      await page.getByTestId('toolbar-worktree-close').waitFor({ state: 'detached' })
     })
 
     test('runs on a chosen existing branch without creating a worktree', async () => {
@@ -844,8 +849,8 @@ describe('the work an agent leaves behind', () => {
     expect(await fixture.read('README.md')).toBe('# demo\n')
     expect(await fs.readdir(fixture.dir)).not.toContain('greeting.txt')
 
-    // Its card's menu opens the checkout; the graph's row for uncommitted changes lists what it did, and the project's file shows how.
-    await openFromCard(page, worktree)
+    // Starting the session already switched to the new worktree; the graph's row for uncommitted changes lists what it did.
+    await expect.poll(() => tabOf(page, worktree).getAttribute('aria-selected')).toBe('true')
     await page.getByTestId('graph-wip').click()
     await page.locator('[data-testid="unstaged-files"] [data-file="README.md"]').click()
     const diff = page.getByTestId('diff-view')
@@ -888,7 +893,7 @@ describe('the work an agent leaves behind', () => {
     await expect.poll(() => card.getByTestId('worktree-badge-unpushed').innerText(), { timeout: 15_000 }).toBe('↑2')
     await expect.poll(() => card.getByTestId('worktree-badge-untracked').innerText(), { timeout: 15_000 }).toBe('+1 untracked')
     expect(await card.getByTestId('worktree-badge-tracked').count()).toBe(0)
-    await openFromCard(page, worktree)
+    await expect.poll(() => tabOf(page, worktree).getAttribute('aria-selected')).toBe('true')
 
     // Tidied into one commit before it goes anywhere: the two at the tip, squashed from their menu.
     const branch = fixture.gitIn(worktree, ['branch', '--show-current']).trim()
@@ -1696,7 +1701,7 @@ describe('agent session persistence across restarts', () => {
       await page.getByRole('menuitem', { name: 'Claude Code' }).click()
     }
 
-    // Start sessions in both linked worktrees while main is open.
+    // Start sessions in both linked worktrees while main is open, then return to main.
     await startClaudeIn(dockerCard)
     await waitFor(() => exists(path.join(realDockerWt, 'agent-ran.txt')), (done) => done, 'agent in docker worktree to start')
     await expect.poll(() => dockerCard.getByTestId('agent-session').count()).toBe(1)
@@ -1705,6 +1710,10 @@ describe('agent session persistence across restarts', () => {
     await waitFor(() => exists(path.join(realMultiWt, 'agent-ran.txt')), (done) => done, 'agent in multi-session worktree to start')
     await expect.poll(() => multiCard.getByTestId('agent-session').count()).toBe(1)
 
+    await mainCard.click()
+    await expect.poll(() => tabOf(page, realMain).getAttribute('aria-selected')).toBe('true')
+    expect(await page.getByTestId('terminal-tab').count()).toBe(0)
+
     // Clicking the session under feat/docker-style-naming opens that worktree and branch instead of staying on main.
     await dockerCard.getByTestId('agent-session').click()
     await expect.poll(() => tabOf(page, realDockerWt).getAttribute('aria-selected')).toBe('true')
@@ -1712,6 +1721,7 @@ describe('agent session persistence across restarts', () => {
     await expect.poll(() => page.getByTestId('toolbar-worktree').getAttribute('aria-label')).toBe('worktree: feat-docker-style-naming')
     await expect.poll(() => page.getByTestId('toolbar-branch').getAttribute('aria-label')).toBe('branch: feat/docker-style-naming')
     await expect.poll(() => page.getByTestId('terminal-panel').isVisible()).toBe(true)
+    expect(await page.getByTestId('terminal-tab').count()).toBe(1)
     await expect.poll(() => page.getByTestId('terminal-tab').innerText()).toContain('feat-docker-style-naming')
     expect(await page.getByTestId('terminal-tab').getByTestId('agent-harness-icon').getAttribute('data-agent-id')).toBe('claude')
     expect(await page.getByTestId('terminal-tab').getByTestId('agent-harness-icon').getAttribute('data-tip')).toBe('Claude Code')
@@ -1723,6 +1733,7 @@ describe('agent session persistence across restarts', () => {
     await expect.poll(() => page.getByTestId('toolbar-worktree').getAttribute('aria-label')).toBe('worktree: feat-multi-session-support')
     await expect.poll(() => page.getByTestId('toolbar-branch').getAttribute('aria-label')).toBe('branch: feat/multi-session-support')
     await expect.poll(() => page.getByTestId('terminal-panel').isVisible()).toBe(true)
+    expect(await page.getByTestId('terminal-tab').count()).toBe(1)
     await expect.poll(() => page.getByTestId('terminal-tab').innerText()).toContain('feat-multi-session-support')
     expect(await page.getByTestId('terminal-tab').getByTestId('agent-harness-icon').getAttribute('data-agent-id')).toBe('claude')
 
@@ -1730,12 +1741,14 @@ describe('agent session persistence across restarts', () => {
     await dockerCard.getByTestId('agent-session').click()
     await expect.poll(() => tabOf(page, realDockerWt).getAttribute('aria-selected')).toBe('true')
     await expect.poll(() => page.getByTestId('toolbar-branch').getAttribute('aria-label')).toBe('branch: feat/docker-style-naming')
+    expect(await page.getByTestId('terminal-tab').count()).toBe(1)
     await expect.poll(() => page.getByTestId('terminal-tab').innerText()).toContain('feat-docker-style-naming')
 
     await mainCard.click()
     await expect.poll(() => tabOf(page, realMain).getAttribute('aria-selected')).toBe('true')
     expect(await page.getByTestId('toolbar-worktree').count()).toBe(0)
     await expect.poll(() => page.getByTestId('toolbar-branch').getAttribute('aria-label')).toBe('branch: main')
+    expect(await page.getByTestId('terminal-tab').count()).toBe(0)
   })
 })
 
@@ -2206,13 +2219,16 @@ setInterval(() => {}, 1000)
       await dialog.getByRole('button', { name: 'Start an Agent Session' }).click()
     }
 
-    // Create worktree A with a session and switch the active tab to worktree A.
+    // Create worktree A with a session (switches automatically to wt-a).
     await startClaudeInWorktree('wt-a')
     const wtA = await worktreeOf(fixture, 'wt-a')
     const cardA = cardOf(page, wtA)
     await cardA.waitFor()
+    await expect.poll(() => tabOf(page, wtA).getAttribute('aria-selected')).toBe('true')
     await expect.poll(() => cardA.getByTestId('agent-session').innerText().catch(() => ''), { timeout: 20_000 }).toContain('Ready')
-    await openFromCard(page, wtA)
+
+    // Disable automatic worktree switching so wt-b is hosted in wt-a's store without switching away from wt-a.
+    await page.evaluate(() => window.opengit.invoke('app.updateSettings', [{ agents: { switchWorktreeOnSessionStart: false } }]))
 
     // While worktree A is active, create worktree B with a session so its terminal is hosted in A's store.
     await startClaudeInWorktree('wt-b')
@@ -2220,6 +2236,8 @@ setInterval(() => {}, 1000)
     const cardB = cardOf(page, wtB)
     await cardB.waitFor()
     await expect.poll(() => cardB.getByTestId('agent-session').innerText().catch(() => ''), { timeout: 20_000 }).toContain('Ready')
+    expect(await page.getByTestId('terminal-tab').count()).toBe(1)
+    expect(await page.getByTestId('terminal-tab').first().innerText()).toContain('wt-a')
 
     await waitFor(
       readSaved,
@@ -2240,6 +2258,8 @@ setInterval(() => {}, 1000)
     await page.getByRole('dialog').getByRole('button', { name: 'Remove worktree' }).click()
     await waitFor(() => worktreeCount(fixture), (count) => count === 2, 'wt-a to be removed')
     await expect.poll(() => cardA.count()).toBe(0)
+    // Main's terminal list must not display wt-b's re-homed background terminal.
+    expect(await page.getByTestId('terminal-tab').count()).toBe(0)
 
     expect(await cardB.getByTestId('agent-session').getAttribute('data-running')).toBe('true')
     await waitFor(
@@ -2251,6 +2271,7 @@ setInterval(() => {}, 1000)
     // Clicking wt-b's session opens wt-b and adopts its surviving live terminal.
     await cardB.getByTestId('agent-session').click()
     await expect.poll(() => tabOf(page, wtB).getAttribute('aria-selected')).toBe('true')
+    await expect.poll(() => page.getByTestId('terminal-tab').count()).toBe(1)
     await expect.poll(() => page.getByTestId('terminal-tab').first().innerText()).toContain('wt-b')
     expect(await page.getByTestId('terminal-tab').first().innerText()).not.toContain('Claude Code · ')
     expect(await page.getByTestId('terminal-tab').first().getByTestId('agent-harness-icon').getAttribute('data-agent-id')).toBe('claude')
@@ -3158,5 +3179,80 @@ setInterval(() => {
     await page.waitForTimeout(2500)
     const manualScrollTop = await cardsContainer.evaluate((el) => el.scrollTop)
     expect(manualScrollTop).toBe(0)
+  })
+
+  test('scopes terminal list to the current worktree and supports switching preference in Preferences', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+    })
+    const bgAgent = fixture.path('bg-agent')
+    await fs.writeFile(
+      bgAgent,
+      ['#!/bin/sh', 'echo "sentinel-bg-output in $PWD"', 'exec sleep 60', ''].join('\n'),
+    )
+    await fs.chmod(bgAgent, 0o755)
+    const realMain = await fs.realpath(fixture.dir)
+
+    app = await launchApp({ openPath: fixture.dir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('graph-row').first().waitFor()
+
+    // Open a plain terminal on main.
+    await page.getByRole('toolbar', { name: 'Repository actions' }).getByRole('button', { name: 'Terminal', exact: true }).click()
+    await page.getByTestId('terminal-panel').waitFor()
+    await expect.poll(() => page.getByTestId('terminal-tab').count()).toBe(1)
+
+    // With default switchWorktreeOnSessionStart=true, starting a session in wt-switch switches there and only shows wt-switch's terminal.
+    const switchDialog = await askForAgent(page, bgAgent)
+    await switchDialog.getByTestId('session-new-branch').fill('wt-switch')
+    await switchDialog.getByRole('button', { name: 'Start an Agent Session' }).click()
+
+    const wtSwitch = await worktreeOf(fixture, 'wt-switch')
+    await expect.poll(() => tabOf(page, wtSwitch).getAttribute('aria-selected')).toBe('true')
+    await expect.poll(() => page.getByTestId('terminal-tab').count()).toBe(1)
+    await expect.poll(() => page.getByTestId('terminal-tab').first().innerText()).toContain('wt-switch')
+
+    // Returning to main shows only main's plain terminal.
+    await cardOf(page, realMain).click()
+    await expect.poll(() => tabOf(page, realMain).getAttribute('aria-selected')).toBe('true')
+    await expect.poll(() => page.getByTestId('terminal-tab').count()).toBe(1)
+    expect(await page.getByTestId('terminal-tab').first().innerText()).not.toContain('wt-switch')
+
+    // Disable "Switch to worktree when starting an agent session" in Preferences -> Agents.
+    await page.getByRole('tablist', { name: 'Open repositories' }).getByRole('button', { name: 'Preferences', exact: true }).click()
+    await page.getByRole('navigation', { name: 'Preferences sections' }).getByRole('button', { name: 'Agents', exact: true }).click()
+    await page.getByTestId('preferences-agents').waitFor()
+    const switchToggle = page.getByRole('switch', { name: 'Switch to worktree when starting an agent session' })
+    await switchToggle.waitFor()
+    expect(await switchToggle.getAttribute('aria-checked')).toBe('true')
+    await switchToggle.click()
+    await expect.poll(() => switchToggle.getAttribute('aria-checked')).toBe('false')
+    await page.locator('[data-tab-id^="repo:"]').first().click()
+    await expect.poll(() => tabOf(page, realMain).getAttribute('aria-selected')).toBe('true')
+
+    // Starting a session in wt-bg stays on main, keeps main's terminal list at 1, and runs wt-bg in the background.
+    const bgDialog = await askForAgent(page, bgAgent)
+    await bgDialog.getByTestId('session-new-branch').fill('wt-bg')
+    await bgDialog.getByRole('button', { name: 'Start an Agent Session' }).click()
+
+    const wtBg = await worktreeOf(fixture, 'wt-bg')
+    const bgCard = cardOf(page, wtBg)
+    await bgCard.waitFor()
+    await expect.poll(() => bgCard.getByTestId('agent-session').count()).toBe(1)
+    expect(await tabOf(page, realMain).getAttribute('aria-selected')).toBe('true')
+    expect(await page.getByTestId('terminal-tab').count()).toBe(1)
+    expect(await page.getByTestId('terminal-tab').first().innerText()).not.toContain('wt-bg')
+
+    // Clicking wt-bg's session switches to wt-bg, shows only wt-bg's terminal, and retains pre-mount output.
+    await bgCard.getByTestId('agent-session').click()
+    await expect.poll(() => tabOf(page, wtBg).getAttribute('aria-selected')).toBe('true')
+    await expect.poll(() => page.getByTestId('terminal-tab').count()).toBe(1)
+    await expect.poll(() => page.getByTestId('terminal-tab').first().innerText()).toContain('wt-bg')
+    await expect.poll(
+      () => page.locator('[data-testid="terminal-view"]:not(.og-terminal__view--off) .xterm-rows').innerText(),
+      { timeout: 20_000 },
+    ).toContain('sentinel-bg-output')
   })
 })

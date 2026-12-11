@@ -242,16 +242,35 @@ const resumingSaved = new Set<string>()
 /** Start the session's agent in the built-in terminal, in `cwd`. */
 async function run(store: StoreApi<RepoState>, session: Session, cwd: string): Promise<void> {
   const platform = useApp.getState().info?.platform
+  let targetStore = store
+  let resolvedCwd = cwd
+  if (!samePath(cwd, store.getState().path)) {
+    if (useApp.getState().settings.agents.switchWorktreeOnSessionStart) {
+      const opened = await useApp.getState().openRepo(cwd)
+      if (opened?.kind === 'repo') {
+        resolvedCwd = opened.repoPath
+        targetStore = useApp.getState().repoStores[opened.repoPath] ?? store
+      }
+    } else {
+      const existing = Object.entries(useApp.getState().repoStores).find(([repoPath]) => samePath(repoPath, cwd))?.[1]
+      if (existing) {
+        targetStore = existing
+        resolvedCwd = existing.getState().path
+      }
+    }
+  }
   const trustPaths =
     session.agent !== CUSTOM_AGENT
-      ? (await api.app.trustAgentWorkspace(session.agent, cwd).catch(() => ({ paths: [cwd] }))).paths
+      ? (await api.app.trustAgentWorkspace(session.agent, resolvedCwd).catch(() => ({ paths: [resolvedCwd] }))).paths
       : undefined
   if (session.agent !== CUSTOM_AGENT) await ensureAgentPlugin(session.agent)
   // Always a shell of its own, even when the panel has one open already.
   const known = AGENTS.find((item) => item.id === session.agent)
   const hooks: AgentHooks | undefined = known?.hooks
+  const targetState = targetStore.getState()
+  const tabCwd = targetState.info?.isLinkedWorktree || !samePath(resolvedCwd, targetState.path) ? resolvedCwd : undefined
   const terminalId = await addTerminal(
-    store,
+    targetStore,
     {
       id: known?.id,
       name: agentName(session),
@@ -259,15 +278,15 @@ async function run(store: StoreApi<RepoState>, session: Session, cwd: string): P
       ...(session.sessionName ? { sessionName: session.sessionName } : {}),
       hooks,
     },
-    samePath(cwd, store.getState().path) ? undefined : cwd,
+    tabCwd,
   )
-  const terminal = terminalId ? store.getState().terminals.find((tab) => tab.id === terminalId) : undefined
+  const terminal = terminalId ? targetStore.getState().terminals.find((tab) => tab.id === terminalId) : undefined
   // Told what it is doing by the agent where it can: its settings are part of what starts it.
   if (terminal) {
     runWhenReady(
       terminal.id,
       sessionCommand(session, terminal.agent?.live?.settings, {
-        cwd,
+        cwd: resolvedCwd,
         platform,
         allowAllTools: allowAllToolsFor(session.agent),
         trustPaths,
@@ -298,6 +317,8 @@ export async function resumeAgentSession(store: StoreApi<RepoState>, saved: Save
     const platform = useApp.getState().info?.platform
     const trustPaths = (await api.app.trustAgentWorkspace(agent.id, saved.cwd).catch(() => ({ paths: [saved.cwd] }))).paths
     await ensureAgentPlugin(agent.id)
+    const targetState = targetStore.getState()
+    const tabCwd = targetState.info?.isLinkedWorktree || !samePath(saved.cwd, targetState.path) ? saved.cwd : undefined
     const terminalId = await addTerminal(
       targetStore,
       {
@@ -309,7 +330,7 @@ export async function resumeAgentSession(store: StoreApi<RepoState>, saved: Save
         sessionId: saved.sessionId,
         status: resumedAgentStatus(),
       },
-      samePath(saved.cwd, targetStore.getState().path) ? undefined : saved.cwd,
+      tabCwd,
     )
     if (!terminalId) return
     // Remove from the paused list now that the live terminal carries this session id.

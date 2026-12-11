@@ -14,7 +14,7 @@ import { cloneRepository, initRepository, openInTerminal, openRepository, termin
 import { undoLast, redoLast } from '@renderer/state/actions/history'
 import { handleUpdateState, triggerUpdateAction } from '@renderer/state/actions/updater'
 import { trackPointer } from '@renderer/state/actions/drop'
-import type { RepoState } from '@renderer/state/repoStore'
+import { activeWorktreeTerminal, worktreeTerminals, type RepoState } from '@renderer/state/repoStore'
 import { requestGraphSearch, requestLeftFilter, requestLeftPanelToggle, useUi } from '@renderer/state/uiStore'
 import { samePath } from '@renderer/util/paths'
 import { TERMINAL_SHORTCUTS, ZOOM_SHORTCUTS, matchShortcut, type ShortcutId } from '@renderer/util/shortcuts'
@@ -196,10 +196,12 @@ function activateTab(app: AppState, id: string): void {
 
 /** Show the terminal that is `offset` tabs away from the one on show, round the ends. */
 function cycleTerminal(store: StoreApi<RepoState>, offset: number): void {
-  const { terminals, activeTerminal } = store.getState()
+  const state = store.getState()
+  const terminals = worktreeTerminals(state)
   if (terminals.length === 0) return
-  const index = terminals.findIndex((tab) => tab.id === activeTerminal)
-  const next = terminals[(index + offset + terminals.length) % terminals.length]
+  const active = activeWorktreeTerminal(state)
+  const index = terminals.findIndex((tab) => tab.id === active)
+  const next = terminals[(Math.max(0, index) + offset + terminals.length) % terminals.length]
   store.setState({ activeTerminal: next.id, terminalOpen: true })
 }
 
@@ -345,10 +347,12 @@ function runKey(id: ShortcutId, digit: number | undefined, app: AppState, store:
     case 'new-terminal':
       void addTerminal(store)
       return true
-    case 'close-terminal':
-      if (!state.terminalOpen || !state.activeTerminal) return false
-      closeTerminal(store, state.activeTerminal)
+    case 'close-terminal': {
+      const active = activeWorktreeTerminal(state)
+      if (!state.terminalOpen || !active) return false
+      closeTerminal(store, active)
       return true
+    }
     case 'next-terminal':
       cycleTerminal(store, 1)
       return true
@@ -356,7 +360,7 @@ function runKey(id: ShortcutId, digit: number | undefined, app: AppState, store:
       cycleTerminal(store, -1)
       return true
     case 'terminal-n': {
-      const tab = digit === undefined ? undefined : state.terminals[digit - 1]
+      const tab = digit === undefined ? undefined : worktreeTerminals(state)[digit - 1]
       if (!tab) return false
       store.setState({ activeTerminal: tab.id, terminalOpen: true })
       return true

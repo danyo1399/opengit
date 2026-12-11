@@ -1,8 +1,8 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { StoreApi } from 'zustand'
 import { X } from 'lucide-react'
 import type { CenterView, RepoState } from '@renderer/state/repoStore'
-import { RepoContext, useRepo, useRepoStore } from '@renderer/state/repoStore'
+import { RepoContext, isWorktreeTerminal, useRepo, useRepoStore } from '@renderer/state/repoStore'
 import { useApp } from '@renderer/state/appStore'
 import { useUi } from '@renderer/state/uiStore'
 import { LeftPanel } from '@renderer/panels/LeftPanel'
@@ -196,10 +196,12 @@ function RepoLayout() {
   const explorerOpen = useRepo((state) => state.explorerOpen)
   const chatOpen = useRepo((state) => state.chatOpen)
   const selected = useRepo((state) => state.selected)
+  const repoPath = useRepo((state) => state.path)
   const terminals = useRepo((state) => state.terminals)
+  const hasWorktreeTerminals = useMemo(() => terminals.some((tab) => isWorktreeTerminal(tab, repoPath)), [terminals, repoPath])
   const terminalOpen = useRepo((state) => state.terminalOpen)
   const terminalMaximized = useRepo((state) => state.terminalMaximized)
-  const terminalIsMaximized = terminals.length > 0 && terminalOpen && terminalMaximized
+  const terminalIsMaximized = hasWorktreeTerminals && terminalOpen && terminalMaximized
   const [widths, setWidths] = useState(readWidths)
   const columnsRef = useRef<HTMLDivElement>(null)
   // Over the graph the left panel is open unless folded by hand, a choice that is kept. Over a file or
@@ -307,7 +309,7 @@ function RepoLayout() {
           <main className={cx('og-repo__center', terminalIsMaximized && 'og-repo__center--terminal-max')}>
             <Center view={view} />
             {/* It stays in place while hidden, so that a shell's output is not lost. */}
-            {terminals.length > 0 && <TerminalPanel hidden={!terminalOpen} />}
+            {hasWorktreeTerminals && <TerminalPanel hidden={!terminalOpen} />}
           </main>
           {/* Closed until a row of the graph is clicked. */}
           {panelOpen && (

@@ -44,7 +44,7 @@ import {
   withAutoMode,
   type RefVisibility,
 } from '@renderer/state/refVisibility'
-import { pathKey } from '@renderer/util/paths'
+import { pathKey, samePath } from '@renderer/util/paths'
 
 export interface AgentChatLaunchRequest {
   text: string
@@ -1102,4 +1102,22 @@ export function isWorkingTreeDiffStale(view: CenterView | null, status: WorkingT
     return view.path ? !files.some((file) => file.path === view.path) : files.length === 0
   }
   return false
+}
+
+/** Whether a terminal tab belongs to `repoPath` (as opposed to a foreign worktree hosted in this store). */
+export function isWorktreeTerminal(tab: Pick<TerminalTab, 'cwd'>, repoPath: string): boolean {
+  return tab.cwd === undefined || samePath(tab.cwd, repoPath)
+}
+
+/** Terminal tabs attached to the store's own worktree (excluding foreign-worktree sessions hosted in the background). */
+export function worktreeTerminals(state: Pick<RepoState, 'path' | 'terminals'>): TerminalTab[] {
+  return state.terminals.filter((tab) => isWorktreeTerminal(tab, state.path))
+}
+
+/** The active terminal tab id among terminals attached to this worktree, or the first local terminal if `activeTerminal` is missing or foreign. */
+export function activeWorktreeTerminal(state: Pick<RepoState, 'path' | 'terminals' | 'activeTerminal'>): string | null {
+  const local = worktreeTerminals(state)
+  if (local.length === 0) return null
+  if (state.activeTerminal && local.some((tab) => tab.id === state.activeTerminal)) return state.activeTerminal
+  return local[0].id
 }

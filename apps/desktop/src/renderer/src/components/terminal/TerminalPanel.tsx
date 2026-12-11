@@ -2,7 +2,7 @@
  * The built-in terminal panel: a row of tabs, one shell each, under the commit graph.
  * The main process owns the shells; this only draws what they print and forwards what is typed.
  */
-import { useEffect, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent } from 'react'
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent } from 'react'
 import { FitAddon } from '@xterm/addon-fit'
 import { Terminal, type ITheme } from '@xterm/xterm'
 import { ChevronDown, Maximize2, Minimize2, Plus, X } from 'lucide-react'
@@ -12,13 +12,13 @@ import { addTerminalSelectionToChat } from '@renderer/state/actions/chatContext'
 import { addTerminal, closeTerminal, hideTerminal, toggleTerminalMaximized } from '@renderer/state/actions/terminal'
 import { useApp } from '@renderer/state/appStore'
 import { TERMINAL_SHORTCUTS, ZOOM_SHORTCUTS, matchShortcut } from '@renderer/util/shortcuts'
-import { useRepo, useRepoStore, type TerminalTab } from '@renderer/state/repoStore'
+import { isWorktreeTerminal, useRepo, useRepoStore, type TerminalTab } from '@renderer/state/repoStore'
 import { openMenuAt, useUi } from '@renderer/state/uiStore'
 import { readClipboardText, writeClipboardText } from '@renderer/util/clipboard'
 import { cx } from '@renderer/util/cx'
 import { log } from '@renderer/util/log'
 import { platform } from '@renderer/util/platform'
-import { keptTerminal, type KeptTerminal } from './keptTerminals'
+import { keptTerminal, takeBufferedTerminalOutput, type KeptTerminal } from './keptTerminals'
 import { buildTerminalContextMenu } from './terminalContextMenu'
 import { createTerminalLinks } from './terminalLinks'
 import { shellPath } from '@renderer/util/paths'
@@ -158,6 +158,7 @@ function makeTerminal(id: string, host: HTMLElement): KeptTerminal {
   element.addEventListener('paste', paste, true)
 
   const input = terminal.onData((data) => api.terminal.write(id, data))
+  const pendingOutput = takeBufferedTerminalOutput(id)
   const stop = [
     window.opengit.on('terminal:data', (event) => {
       if (event.id === id) terminal.write(event.data)
@@ -168,6 +169,7 @@ function makeTerminal(id: string, host: HTMLElement): KeptTerminal {
       terminal.write(`\x1b[90m[Process exited with code ${event.exitCode}]\x1b[0m\r\n`)
     }),
   ]
+  for (const chunk of pendingOutput) terminal.write(chunk)
   return {
     terminal,
     fit: fitter,
@@ -316,8 +318,11 @@ function TerminalView({ tab, onShow }: { tab: TerminalTab; onShow: boolean }) {
 /** The panel: its tabs on top, the shell on show below them, and an edge to drag for height. */
 export function TerminalPanel({ hidden }: { hidden: boolean }) {
   const store = useRepoStore()
-  const tabs = useRepo((state) => state.terminals)
-  const active = useRepo((state) => state.activeTerminal)
+  const repoPath = useRepo((state) => state.path)
+  const allTabs = useRepo((state) => state.terminals)
+  const rawActive = useRepo((state) => state.activeTerminal)
+  const tabs = useMemo(() => allTabs.filter((tab) => isWorktreeTerminal(tab, repoPath)), [allTabs, repoPath])
+  const active = rawActive && tabs.some((tab) => tab.id === rawActive) ? rawActive : (tabs[0]?.id ?? null)
   const maximized = useRepo((state) => state.terminalMaximized)
   const [height, setHeight] = useState(readHeight)
   const lastY = useRef(0)
