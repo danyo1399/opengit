@@ -126,9 +126,11 @@ function MenuItemRow({
         className={cx(
           'og-menu__item',
           isActive && 'og-menu__item--active',
+          item.strong && 'og-menu__item--strong',
           item.disabled && 'og-menu__item--disabled',
           item.danger && !isActive && 'og-menu__item--danger',
         )}
+        onMouseDown={(event) => event.preventDefault()}
         onMouseEnter={() => onHover(level, index)}
         onClick={() => {
           if (!item.disabled) choose(item)

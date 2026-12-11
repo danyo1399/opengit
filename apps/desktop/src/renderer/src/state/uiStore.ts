@@ -9,6 +9,7 @@ export interface MenuItem {
   icon?: ReactNode
   /** Shortcut shown on the right, already formatted for this platform. */
   shortcut?: string
+  strong?: boolean
   danger?: boolean
   disabled?: boolean
   checked?: boolean

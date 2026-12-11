@@ -1037,63 +1037,6 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
     openContextMenu(event, items)
   }
 
-  const openInputContextMenu = (event: ReactMouseEvent<HTMLTextAreaElement>) => {
-    const el = event.currentTarget
-    const start = el.selectionStart ?? 0
-    const end = el.selectionEnd ?? 0
-    const selected = el.value.slice(start, end)
-    const editable = !el.disabled
-    openContextMenu(event, [
-      {
-        label: 'Cut',
-        disabled: !editable || !selected,
-        onSelect: () => {
-          void navigator.clipboard.writeText(selected)
-          setDraft(el.value.slice(0, start) + el.value.slice(end))
-          requestAnimationFrame(() => {
-            el.focus()
-            el.setSelectionRange(start, start)
-          })
-        },
-      },
-      {
-        label: 'Copy',
-        disabled: !selected,
-        onSelect: () => void navigator.clipboard.writeText(selected),
-      },
-      {
-        label: 'Paste',
-        disabled: !editable,
-        onSelect: () => {
-          void navigator.clipboard
-            .readText()
-            .then((pasted) => {
-              if (!pasted) return
-              const base = input.current?.value ?? draft
-              setDraft(base.slice(0, start) + pasted + base.slice(end))
-              const caret = start + pasted.length
-              requestAnimationFrame(() => {
-                const target = input.current
-                if (!target) return
-                target.focus()
-                target.setSelectionRange(caret, caret)
-              })
-            })
-            .catch(() => undefined)
-        },
-      },
-      { type: 'separator' },
-      {
-        label: 'Select all',
-        disabled: !el.value,
-        onSelect: () => {
-          el.focus()
-          el.select()
-        },
-      },
-    ])
-  }
-
   const providers = new Map<string, { label: string; models: AgentModelInfo[] }>()
   for (const model of availableModels) {
     const group = providers.get(model.provider) ?? { label: model.providerName || model.provider, models: [] }
@@ -1558,7 +1501,6 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
                 disabled={!listLoaded || !activeModel}
                 onChange={(event) => setDraft(event.target.value)}
                 onPaste={paste}
-                onContextMenu={openInputContextMenu}
                 onKeyDown={(event) => {
                   if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
                     event.preventDefault()

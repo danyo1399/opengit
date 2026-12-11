@@ -10,6 +10,7 @@ import { watchLinks } from './links'
 import { flushLogs, installFetchLogging, installGitLogging, installProcessLogging, logger, logsFolderUnder, startLogging } from './log'
 import { DEFAULT_PROFILE } from '../shared/profiles'
 import { hasPendingUpdateRollback, triggerStartupRollback } from './updateRollback'
+import { attachEditableContextMenu } from './contextMenu'
 
 const log = logger('app')
 
@@ -131,6 +132,7 @@ function createWindow(backgroundColor: string, initialZoom: number): BrowserWind
     }
     details.preventDefault()
   })
+  attachEditableContextMenu(window)
   if (pendingStartupRollback && !startupConfirmed) {
     guardCleanupFns.push(attachWindowStartupGuard(window))
   }

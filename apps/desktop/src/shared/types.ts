@@ -928,6 +928,25 @@ export interface WorktreeEntry {
   lazy?: boolean
 }
 
+export type TextEditCommand = 'undo' | 'redo' | 'cut' | 'copy' | 'paste' | 'selectAll'
+
+export interface EditableContextMenuPayload {
+  /** Pointer or caret position in CSS viewport coordinates (adjusted for zoom). */
+  x: number
+  y: number
+  isEditable: boolean
+  misspelledWord: string
+  dictionarySuggestions: string[]
+  editFlags: {
+    canUndo: boolean
+    canRedo: boolean
+    canCut: boolean
+    canCopy: boolean
+    canPaste: boolean
+    canSelectAll: boolean
+  }
+}
+
 export type RepoChangeReason = 'refs' | 'head' | 'index' | 'worktree' | 'operation'
 
 export interface AppEvents {
@@ -967,4 +986,6 @@ export interface AppEvents {
   'update:state': UpdateState
   /** Running persistent Live Servers changed (started or stopped). */
   'liveServer:changed': { servers: LiveServerInfo[] }
+  /** Electron emitted a context-menu event over an editable text input or textarea. */
+  'context-menu:editable': EditableContextMenuPayload
 }

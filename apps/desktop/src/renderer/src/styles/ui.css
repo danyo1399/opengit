@@ -1169,6 +1169,11 @@
   text-overflow: ellipsis;
 }
 
+.og-menu__item--strong {
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
 .og-menu__item--active {
   background: var(--accent);
   color: var(--accent-fg);

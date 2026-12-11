@@ -250,7 +250,9 @@ export function ChatSessionsList({
                     onSelect(item.id)
                   }
                 }}
-                onContextMenu={(event) => openRowContextMenu(event, item)}
+                onContextMenu={(event) => {
+                  if (!isEditing) openRowContextMenu(event, item)
+                }}
               >
                 <span className="og-chat__session-status" aria-hidden>
                   {item.busy ? (
@@ -272,6 +274,7 @@ export function ChatSessionsList({
                       aria-label="Rename session"
                       data-testid="chat-session-rename-input"
                       onClick={(event) => event.stopPropagation()}
+                      onContextMenu={(event) => event.stopPropagation()}
                       onChange={(event) => setEditValue(event.target.value)}
                       onBlur={() => commitRename(item)}
                       onKeyDown={(event) => {

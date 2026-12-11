@@ -5,7 +5,7 @@ import path from 'node:path'
 import type { AppApi } from '../shared/api'
 import { parseOpenTabs } from '../shared/openTabs'
 import { parseSavedAgentSessions } from '../shared/savedAgentSessions'
-import type { AppInfo, AppSettings, Gallery, OpenTabs, RecentRepo, SavedAgentSession, UpdateState, Workspace, WorktreeEntry } from '../shared/types'
+import type { AppInfo, AppSettings, Gallery, OpenTabs, RecentRepo, SavedAgentSession, TextEditCommand, UpdateState, Workspace, WorktreeEntry } from '../shared/types'
 import { decodeText, detectEncoding, encodeText, type FileContent, type TextEncoding } from '@opengit/core'
 import { imageMimeType } from './git'
 import { listenForLinks } from './links'
@@ -25,6 +25,7 @@ import { showSystemNotification } from './notifications'
 import { appVersion } from './version'
 import type { UpdaterHandle } from './updater'
 import { collectIgnoredPaths, copyPath, createDirectory, deletePath, listWorktreeDirectory, listWorktreeEntries, renamePath } from './fileExplorer'
+import { currentSender } from './rpc'
 
 const MAX_RECENT_REPOS = 30
 const RECENT_FILE = 'recent-repos.json'
@@ -82,6 +83,8 @@ export function createAppApi(context: AppApiContext): AppApi {
       : await dialog.showOpenDialog(options)
     return result.canceled || result.filePaths.length === 0 ? null : result.filePaths[0]
   }
+
+  const targetWebContents = () => currentSender() ?? context.parentWindow()?.webContents ?? null
 
   const api: AppApi = {
     async getInfo(): Promise<AppInfo> {
@@ -187,6 +190,42 @@ export function createAppApi(context: AppApiContext): AppApi {
         return
       }
       clipboard.writeText(text)
+    },
+
+    replaceMisspelling: async (word: string) => {
+      const wc = targetWebContents()
+      if (wc && !wc.isDestroyed()) wc.replaceMisspelling(word)
+    },
+
+    addWordToDictionary: async (word: string) => {
+      const wc = targetWebContents()
+      if (!wc || wc.isDestroyed() || !word.trim()) return false
+      return wc.session.addWordToSpellCheckerDictionary(word)
+    },
+
+    editCommand: async (command: TextEditCommand) => {
+      const wc = targetWebContents()
+      if (!wc || wc.isDestroyed()) return
+      switch (command) {
+        case 'undo':
+          wc.undo()
+          break
+        case 'redo':
+          wc.redo()
+          break
+        case 'cut':
+          wc.cut()
+          break
+        case 'copy':
+          wc.copy()
+          break
+        case 'paste':
+          wc.paste()
+          break
+        case 'selectAll':
+          wc.selectAll()
+          break
+      }
     },
 
     async getLaunchPaths(): Promise<string[]> {

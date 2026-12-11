@@ -9,12 +9,13 @@ import { createRoot } from 'react-dom/client'
 import App from './App'
 import { ErrorBoundary } from './ui/ErrorBoundary'
 import { installErrorLogging, log } from './util/log'
+import { installEditableContextMenu } from './util/editableContextMenu'
 
 installErrorLogging()
 log.info('page', 'renderer started', { url: location.href, userAgent: navigator.userAgent })
 
-// opengit draws its own context menus.
-window.addEventListener('contextmenu', (event) => event.preventDefault())
+// opengit draws its own context menus, letting editable text inputs pass through for spellcheck.
+installEditableContextMenu()
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>

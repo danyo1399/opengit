@@ -1,4 +1,5 @@
-import { BrowserWindow, ipcMain } from 'electron'
+import { AsyncLocalStorage } from 'node:async_hooks'
+import { BrowserWindow, ipcMain, type WebContents } from 'electron'
 import { METHOD_LABELS, MUTATING_METHODS } from '../shared/api'
 import { describeCall, describeCallError, type ActivityScope } from '../shared/activity'
 import { isExtendedActivityLog, recordActivity, recordActivityError, setActivityBroadcaster } from './activity'
@@ -16,10 +17,20 @@ const UNLOGGED_METHODS: ReadonlySet<string> = new Set([
   'terminal.resize',
   'app.readClipboardText',
   'app.writeClipboardText',
+  'app.replaceMisspelling',
+  'app.addWordToDictionary',
+  'app.editCommand',
 ])
 
 /** Events not logged, for there being a great many of them, or their being logged elsewhere. */
-const UNLOGGED_EVENTS: ReadonlySet<string> = new Set(['terminal:data', 'git:progress', 'activity:entry', 'chat:event', 'chat:sessions', 'chat:defaultModel', 'chat:defaultReasoningEffort'])
+const UNLOGGED_EVENTS: ReadonlySet<string> = new Set(['terminal:data', 'git:progress', 'activity:entry', 'chat:event', 'chat:sessions', 'chat:defaultModel', 'chat:defaultReasoningEffort', 'context-menu:editable'])
+
+const senderStorage = new AsyncLocalStorage<WebContents>()
+
+/** The WebContents that invoked the currently executing IPC method, if any. */
+export function currentSender(): WebContents | null {
+  return senderStorage.getStore() ?? null
+}
 
 /** A call that takes longer than this is logged as slow. */
 const SLOW_MS = 5000
@@ -116,7 +127,7 @@ export function registerApi(api: OpenGitApi): void {
     }
   })
 
-  ipcMain.handle('opengit:invoke', async (_event, method: string, args: unknown[]): Promise<IpcResult<unknown>> => {
+  ipcMain.handle('opengit:invoke', async (event, method: string, args: unknown[]): Promise<IpcResult<unknown>> => {
     const resolved = resolveMethod(api, method)
     const call = nextCall++
     const logged = !UNLOGGED_METHODS.has(method)
@@ -134,7 +145,7 @@ export function registerApi(api: OpenGitApi): void {
     const shown = describeCall(method, args, isExtendedActivityLog())
     if (logged && shouldLog('debug')) log.debug(`→ #${call} ${method}`, { args })
     try {
-      const value = await resolved.fn.apply(resolved.target, args)
+      const value = await senderStorage.run(event.sender, () => resolved.fn.apply(resolved.target, args))
       const updaterReturnedError =
         (method === 'app.checkForUpdates' || method === 'app.downloadUpdate') &&
         Boolean(value && typeof value === 'object' && (value as { status?: unknown }).status === 'error')

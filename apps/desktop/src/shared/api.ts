@@ -105,6 +105,7 @@ import type {
   RepoInfo,
   SavedAgentSession,
   TerminalInfo,
+  TextEditCommand,
   UpdateIssueInput,
   UpdateState,
   Workspace,
@@ -251,6 +252,12 @@ export interface AppApi {
   readClipboardText(): Promise<string>
   /** Write plain text to the OS clipboard. */
   writeClipboardText(text: string): Promise<void>
+  /** Replace the misspelled word under the active selection in the focused text field. */
+  replaceMisspelling(word: string): Promise<void>
+  /** Add a word to the spellchecker's custom dictionary. */
+  addWordToDictionary(word: string): Promise<boolean>
+  /** Run a native editing command in the calling window's focused text field. */
+  editCommand(command: TextEditCommand): Promise<void>
 }
 
 export interface RepoApi {
