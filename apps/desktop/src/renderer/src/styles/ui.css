@@ -490,6 +490,27 @@
   background-repeat: no-repeat;
 }
 
+.og-select--trigger {
+  display: flex;
+  align-items: center;
+  text-align: left;
+  cursor: pointer;
+}
+
+.og-select--trigger:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.og-select--open {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.og-select__value {
+  flex: 1;
+}
+
 /* Checkboxes and radios */
 .og-check {
   display: flex;
@@ -1025,6 +1046,7 @@
   display: flex;
   flex-direction: column;
   min-width: 190px;
+  max-width: calc(100vw - 16px);
   max-height: calc(100vh - 16px);
   overflow: hidden;
   background: var(--bg-raised);
@@ -1067,6 +1089,21 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: pre;
+}
+
+.og-menu__filter-input {
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  outline: none;
+}
+
+.og-menu__filter-input::placeholder {
+  color: var(--text-faint);
 }
 
 .og-menu__filter-clear {
@@ -1126,6 +1163,12 @@
   cursor: default;
 }
 
+.og-menu__item-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .og-menu__item--active {
   background: var(--accent);
   color: var(--accent-fg);
@@ -1146,7 +1189,13 @@
   color: var(--danger);
 }
 
-.og-menu__item--danger.og-menu__item--active {
+.og-menu__item--danger.og-menu__item-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.og-menu__item--active {
   background: var(--danger);
   color: #fff;
 }

@@ -4,7 +4,7 @@ import { errorMessage } from '@renderer/api/client'
 import { useUi, type OpenDialog } from '@renderer/state/uiStore'
 import { cx } from '@renderer/util/cx'
 import { Button } from './Button'
-import { Checkbox, RadioGroup, Select, TextArea, TextField } from './Field'
+import { Checkbox, FilterableSelect, RadioGroup, Select, TextArea, TextField } from './Field'
 import { initialValues, type FieldDef, type FieldValues } from './dialogs'
 
 type FieldValue = string | boolean
@@ -68,7 +68,15 @@ function Field({
         <Checkbox label={field.label} hint={field.hint} checked={Boolean(value)} onChange={(checked) => onChange(field.name, checked)} />
       )
     case 'select':
-      return (
+      return field.filterable ? (
+        <FilterableSelect
+          label={field.label}
+          filterPlaceholder={field.filterPlaceholder}
+          value={String(value)}
+          options={field.options}
+          onChange={(next) => onChange(field.name, next)}
+        />
+      ) : (
         <Select
           label={field.label}
           value={String(value)}
@@ -115,7 +123,7 @@ function DialogForm({ dialog, titleId }: { dialog: OpenDialog; titleId: string }
       cancelRef.current?.focus()
     } else if (dialog.fields?.length) {
       const firstField = dialogRef.current?.querySelector<HTMLElement>(
-        '.og-dialog__body input, .og-dialog__body select, .og-dialog__body textarea',
+        '.og-dialog__body input, .og-dialog__body select, .og-dialog__body .og-select, .og-dialog__body textarea',
       )
       ;(firstField ?? submitRef.current)?.focus()
     } else {
@@ -257,7 +265,7 @@ export function DialogHost() {
     if (!dialog) return
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return
-      if (document.querySelector('[data-escape-layer]')) return
+      if (useUi.getState().menu || document.querySelector('[data-escape-layer]')) return
       event.stopPropagation()
       closeDialog(null)
     }

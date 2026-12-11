@@ -116,6 +116,8 @@ export async function addWorktree(store: StoreApi<RepoState>): Promise<void> {
         name: 'branch',
         type: 'select',
         label: 'Branch',
+        filterable: true,
+        filterPlaceholder: 'Filter branches…',
         options: [
           { value: '', label: 'Create a new branch' },
           ...state.branches

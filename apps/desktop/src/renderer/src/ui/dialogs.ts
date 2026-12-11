@@ -48,6 +48,8 @@ export type FieldDef =
       label?: string
       value?: string
       options: { value: string; label: string; disabled?: boolean }[]
+      filterable?: boolean
+      filterPlaceholder?: string
     }
   | {
       name: string

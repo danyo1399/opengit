@@ -29,6 +29,8 @@ interface Placement {
   flippedY?: number
   /** `y` is where the menu ends, not where it starts: it opens upward. */
   above?: boolean
+  minWidth?: number
+  maxHeight?: number
 }
 
 /** Index of the highlighted item at each open level; `[2, 0]` is the third item of the top menu, and the first of its submenu. */
@@ -87,6 +89,7 @@ function MenuItemRow({
   queries,
   matches,
   onHover,
+  onQueryChange,
   onClearFilter,
   choose,
 }: {
@@ -97,6 +100,7 @@ function MenuItemRow({
   queries: string[]
   matches: number[]
   onHover: (level: number, index: number) => void
+  onQueryChange: (level: number, nextQuery: string) => void
   onClearFilter: (level: number) => void
   choose: (item: MenuItem) => void
 }) {
@@ -133,7 +137,7 @@ function MenuItemRow({
         <span className={cx(item.checked ? 'og-menu__check' : 'og-menu__icon')}>
           {item.checked ? <Check /> : item.icon}
         </span>
-        <span>{renderHighlightedLabel(item.label, matches)}</span>
+        <span className="og-menu__item-label">{renderHighlightedLabel(item.label, matches)}</span>
         {item.shortcut && <span className="og-menu__shortcut">{item.shortcut}</span>}
         {hasSubmenu && <ChevronRight className="og-menu__arrow" aria-hidden />}
       </button>
@@ -144,6 +148,7 @@ function MenuItemRow({
           active={active}
           queries={queries}
           onHover={onHover}
+          onQueryChange={onQueryChange}
           onClearFilter={onClearFilter}
           choose={choose}
           placement={(() => {
@@ -161,7 +166,10 @@ function MenuList({
   level,
   active,
   queries,
+  showFilter,
+  filterPlaceholder,
   onHover,
+  onQueryChange,
   onClearFilter,
   choose,
   placement,
@@ -170,12 +178,16 @@ function MenuList({
   level: number
   active: Active
   queries: string[]
+  showFilter?: boolean
+  filterPlaceholder?: string
   onHover: (level: number, index: number) => void
+  onQueryChange: (level: number, nextQuery: string) => void
   onClearFilter: (level: number) => void
   choose: (item: MenuItem) => void
   placement: Placement
 }) {
   const ref = useRef<HTMLDivElement>(null)
+  const filterInputRef = useRef<HTMLInputElement>(null)
   const [position, setPosition] = useState<Placement | null>(null)
   const naturalWidth = useRef(0)
   const lastItems = useRef(items)
@@ -186,10 +198,14 @@ function MenuList({
     naturalWidth.current = 0
   }
 
+  useEffect(() => {
+    if (showFilter) filterInputRef.current?.focus({ preventScroll: true })
+  }, [showFilter])
+
   const query = queries[level] ?? ''
   const entries = useMemo(() => filterMenuItems(items, query), [items, query])
 
-  const placementKey = `${level}:${placement.x}:${placement.y}:${placement.leftBound ?? ''}:${placement.flippedY ?? ''}:${placement.above ? 1 : 0}`
+  const placementKey = `${level}:${placement.x}:${placement.y}:${placement.leftBound ?? ''}:${placement.flippedY ?? ''}:${placement.above ? 1 : 0}:${placement.minWidth ?? ''}:${placement.maxHeight ?? ''}`
 
   // Keep the menu inside the window. A submenu that would overflow to the right flips to the left, and
   // opens under its item: over the item, a click meant to open it would pick whatever lay under the pointer.
@@ -237,32 +253,52 @@ function MenuList({
   }, [placementKey, placement.x, placement.y, placement.leftBound, placement.flippedY, placement.above, level, query, entries.length])
 
   const noMatches = query.trim().length > 0 && entries.length === 0
+  const minWidth = Math.max(placement.minWidth ?? 0, query && naturalWidth.current ? naturalWidth.current : 0) || undefined
 
   return (
     <div
       ref={ref}
       className="og-menu"
       role="menu"
+      data-escape-layer
       style={{
         left: position?.x ?? 0,
         top: position?.y ?? 0,
         visibility: position ? 'visible' : 'hidden',
-        minWidth: query && naturalWidth.current ? naturalWidth.current : undefined,
+        minWidth,
+        maxHeight: placement.maxHeight,
       }}
     >
-      {query.length > 0 && (
+      {(showFilter || query.length > 0) && (
         <div className={cx('og-menu__filter', noMatches && 'og-menu__filter--empty')} data-testid="menu-filter">
           <Search className="og-menu__filter-icon" aria-hidden />
-          <span className="og-menu__filter-query">{query}</span>
-          <button
-            type="button"
-            className="og-menu__filter-clear"
-            aria-label="Clear filter"
-            onMouseDown={(event) => event.preventDefault()}
-            onClick={() => onClearFilter(level)}
-          >
-            <X aria-hidden />
-          </button>
+          {showFilter ? (
+            <input
+              ref={filterInputRef}
+              type="text"
+              className="og-menu__filter-input"
+              aria-label={filterPlaceholder ?? 'Filter options'}
+              placeholder={filterPlaceholder ?? 'Type to filter…'}
+              value={query}
+              onChange={(event) => onQueryChange(level, event.target.value)}
+            />
+          ) : (
+            <span className="og-menu__filter-query">{query}</span>
+          )}
+          {query.length > 0 && (
+            <button
+              type="button"
+              className="og-menu__filter-clear"
+              aria-label="Clear filter"
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={() => {
+                onClearFilter(level)
+                if (showFilter) filterInputRef.current?.focus({ preventScroll: true })
+              }}
+            >
+              <X aria-hidden />
+            </button>
+          )}
         </div>
       )}
       <div className="og-menu__items">
@@ -281,6 +317,7 @@ function MenuList({
               queries={queries}
               matches={entry.matches}
               onHover={onHover}
+              onQueryChange={onQueryChange}
               onClearFilter={onClearFilter}
               choose={choose}
             />
@@ -326,8 +363,8 @@ export function MenuHost() {
     [setActive, setQueries],
   )
 
-  const onClearFilter = useCallback(
-    (level: number) => {
+  const applyQueryAt = useCallback(
+    (level: number, nextQuery: string) => {
       if (!menu) return
       const curActive = current.current
       const curQueries = queriesRef.current
@@ -337,17 +374,36 @@ export function MenuHost() {
       const activeIdx = curActive[level] ?? -1
       const activeEntry = activeIdx >= 0 && activeIdx < entries.length ? entries[activeIdx] : undefined
 
-      setQueries(trimQueries(curQueries, level))
+      setQueries(updateQueriesAt(curQueries, level, nextQuery))
+      const nextEntries = filterMenuItems(levelRawItems, nextQuery)
       const prefix = curActive.slice(0, level)
-      if (activeEntry && isEnabledMenuItem(activeEntry.item)) {
+      if (nextQuery.trim().length > 0) {
+        const best = bestMatchIndex(nextEntries)
+        if (best >= 0) {
+          setActive([...prefix, best])
+        } else if (level > 0) {
+          setActive([...prefix, -1])
+        } else {
+          setActive([])
+        }
+      } else if (activeEntry && isEnabledMenuItem(activeEntry.item)) {
         setActive([...prefix, activeEntry.originalIndex])
       } else if (level > 0) {
-        setActive([...prefix, firstEnabledIndex(filterMenuItems(levelRawItems, ''))])
+        setActive([...prefix, firstEnabledIndex(nextEntries)])
+      } else if (menu.initialActiveIndex !== undefined && menu.initialActiveIndex >= 0) {
+        setActive([menu.initialActiveIndex])
       } else {
         setActive([])
       }
     },
     [menu, setActive, setQueries],
+  )
+
+  const onClearFilter = useCallback(
+    (level: number) => {
+      applyQueryAt(level, '')
+    },
+    [applyQueryAt],
   )
 
   // Picking an item with a submenu opens it; any other item runs and closes the menu.
@@ -366,9 +422,9 @@ export function MenuHost() {
     [closeMenu, setActive, setQueries],
   )
 
-  // A new menu starts with nothing highlighted and no filter query.
+  // A new menu starts with nothing highlighted (or initialActiveIndex) and no filter query.
   useEffect(() => {
-    setActive([])
+    setActive(menu?.initialActiveIndex !== undefined && menu.initialActiveIndex >= 0 ? [menu.initialActiveIndex] : [])
     setQueries([])
   }, [menu, setActive, setQueries])
 
@@ -379,9 +435,16 @@ export function MenuHost() {
       const target = event.target as Element | null
       if (target?.closest('.og-menu') || menu.anchor?.contains(target)) return
       closeMenu()
+      if (target?.classList.contains('og-overlay')) event.stopPropagation()
     }
     const onScroll = (event: Event) => {
-      if (event.target instanceof Element && event.target.closest('.og-menu')) return
+      const target = event.target
+      if (target instanceof Element && target.closest('.og-menu')) return
+      if (menu.anchor) {
+        if (target instanceof Node && !target.contains(menu.anchor)) return
+      } else if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) {
+        return
+      }
       closeMenu()
     }
     document.addEventListener('mousedown', onPointerDown, true)
@@ -410,44 +473,32 @@ export function MenuHost() {
       const entries = filterMenuItems(levelRawItems, currentQuery)
       const activeIdx = curActive[focusedLevel] ?? -1
       const activeEntry = activeIdx >= 0 && activeIdx < entries.length ? entries[activeIdx] : undefined
-
-      const applyQuery = (nextQuery: string) => {
-        setQueries(updateQueriesAt(curQueries, focusedLevel, nextQuery))
-        const nextEntries = filterMenuItems(levelRawItems, nextQuery)
-        const prefix = curActive.slice(0, focusedLevel)
-        if (nextQuery.trim().length > 0) {
-          const best = bestMatchIndex(nextEntries)
-          if (best >= 0) {
-            setActive([...prefix, best])
-          } else if (focusedLevel > 0) {
-            setActive([...prefix, -1])
-          } else {
-            setActive([])
-          }
-        } else if (activeEntry && isEnabledMenuItem(activeEntry.item)) {
-          setActive([...prefix, activeEntry.originalIndex])
-        } else if (focusedLevel > 0) {
-          setActive([...prefix, firstEnabledIndex(nextEntries)])
-        } else {
-          setActive([])
-        }
-      }
+      const inFilterInput = event.target instanceof HTMLInputElement && event.target.classList.contains('og-menu__filter-input')
 
       switch (event.key) {
         case 'Escape':
           event.preventDefault()
           event.stopPropagation()
           if (currentQuery.length > 0) {
-            applyQuery('')
+            applyQueryAt(focusedLevel, '')
           } else {
+            const anchor = menu.showFilter ? menu.anchor : undefined
+            closeMenu()
+            if (anchor?.isConnected) anchor.focus()
+          }
+          break
+        case 'Tab':
+          if (menu.showFilter) {
+            if (inFilterInput && menu.anchor?.isConnected) menu.anchor.focus()
             closeMenu()
           }
           break
         case 'Backspace':
+          if (inFilterInput) return
           event.preventDefault()
           event.stopPropagation()
           if (currentQuery.length > 0) {
-            applyQuery(event.metaKey || event.ctrlKey ? '' : currentQuery.slice(0, -1))
+            applyQueryAt(focusedLevel, event.metaKey || event.ctrlKey ? '' : currentQuery.slice(0, -1))
           }
           break
         case 'ArrowDown':
@@ -469,6 +520,7 @@ export function MenuHost() {
           break
         }
         case 'Home': {
+          if (inFilterInput) return
           event.preventDefault()
           event.stopPropagation()
           const first = firstEnabledIndex(entries)
@@ -476,6 +528,7 @@ export function MenuHost() {
           break
         }
         case 'End': {
+          if (inFilterInput) return
           event.preventDefault()
           event.stopPropagation()
           const last = lastEnabledIndex(entries)
@@ -483,6 +536,7 @@ export function MenuHost() {
           break
         }
         case 'ArrowRight':
+          if (inFilterInput) return
           event.preventDefault()
           event.stopPropagation()
           if (activeEntry && isEnabledMenuItem(activeEntry.item) && activeEntry.item.submenu?.length) {
@@ -492,6 +546,7 @@ export function MenuHost() {
           }
           break
         case 'ArrowLeft':
+          if (inFilterInput) return
           event.preventDefault()
           event.stopPropagation()
           if (focusedLevel > 0) {
@@ -507,6 +562,7 @@ export function MenuHost() {
           }
           break
         case ' ':
+          if (inFilterInput) return
           event.preventDefault()
           event.stopPropagation()
           if (currentQuery.length === 0) {
@@ -514,21 +570,22 @@ export function MenuHost() {
               choose(activeEntry.item)
             }
           } else {
-            applyQuery(currentQuery + ' ')
+            applyQueryAt(focusedLevel, currentQuery + ' ')
           }
           break
         default:
+          if (inFilterInput) return
           if (event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey) {
             event.preventDefault()
             event.stopPropagation()
-            applyQuery(currentQuery + event.key)
+            applyQueryAt(focusedLevel, currentQuery + event.key)
           }
           break
       }
     }
     window.addEventListener('keydown', onKey, true)
     return () => window.removeEventListener('keydown', onKey, true)
-  }, [menu, choose, closeMenu, setActive, setQueries])
+  }, [menu, choose, closeMenu, setActive, setQueries, applyQueryAt])
 
   if (!menu) return null
 
@@ -539,10 +596,13 @@ export function MenuHost() {
       level={0}
       active={active}
       queries={queries}
+      showFilter={menu.showFilter}
+      filterPlaceholder={menu.filterPlaceholder}
       onHover={onHover}
+      onQueryChange={applyQueryAt}
       onClearFilter={onClearFilter}
       choose={choose}
-      placement={{ x: menu.x, y: menu.y, above: menu.above }}
+      placement={{ x: menu.x, y: menu.y, above: menu.above, minWidth: menu.minWidth, maxHeight: menu.maxHeight }}
     />
   )
 }

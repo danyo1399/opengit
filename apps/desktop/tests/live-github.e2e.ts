@@ -138,7 +138,7 @@ test.skipIf(!process.env.OPENGIT_LIVE_GITHUB)('offers to open a pull request fro
     // Where it would go, and a title to start from: the branch's latest commit.
     expect(await dialog.innerText()).toContain('octocat/Spoon-Knife')
     await expect.poll(() => dialog.getByLabel('Title', { exact: true }).inputValue()).toBe('Add a readme for the live check')
-    expect(await dialog.getByLabel('Base branch').inputValue()).toBe('main')
+    expect(await dialog.getByLabel('Base branch').innerText()).toBe('main')
     await screenshot('live-pull-request-form')
 
     // Cancelled, so GitHub is asked for nothing.

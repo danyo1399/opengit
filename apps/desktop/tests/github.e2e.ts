@@ -305,6 +305,77 @@ describe('GitHub pull requests and issues, read through the gh CLI', () => {
     )
   })
 
+  test('filters a long list of base branches in the pull request dialog like a popover menu', async () => {
+    const fixture = await repository()
+    fixture.git(['branch', 'staging'])
+    fixture.git(['branch', 'release/2.4'])
+    for (let i = 1; i <= 23; i++) {
+      fixture.git(['branch', `topic/branch-${String(i).padStart(2, '0')}`])
+    }
+    fixture.git(['checkout', '-b', 'feature/answer'])
+
+    app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin') })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await ensureSectionOpen(page, 'pull-requests')
+    await page.getByTestId('pull-request-1').waitFor()
+    await page.getByRole('button', { name: 'Create pull request' }).click()
+
+    const form = page.getByRole('dialog')
+    await form.getByRole('heading', { name: 'Create a pull request' }).waitFor()
+    const baseTrigger = form.getByLabel('Base branch', { exact: true })
+    expect(await baseTrigger.innerText()).toBe('main')
+
+    await baseTrigger.click()
+    const menu = page.locator('.og-menu')
+    await menu.waitFor()
+    const filterInput = menu.locator('.og-menu__filter-input')
+    await filterInput.waitFor()
+    expect(await menu.getByRole('menuitem', { name: 'main', exact: true }).locator('.og-menu__check').count()).toBe(1)
+
+    const triggerBox = (await baseTrigger.boundingBox())!
+    const menuBox = (await menu.boundingBox())!
+    expect(menuBox.y).toBeGreaterThanOrEqual(triggerBox.y + triggerBox.height - 1)
+
+    // Multi-token speed search filters branches and highlights matched segments.
+    await page.keyboard.type('rel 2.4')
+    const activeItem = menu.locator('.og-menu__item--active')
+    await activeItem.waitFor()
+    expect(await activeItem.innerText()).toBe('release/2.4')
+    expect(await activeItem.locator('mark.og-menu__match').allTextContents()).toEqual(['rel', '2.4'])
+
+    // Empty state on non-matching query, then Escape clears filter first and closes menu second.
+    await filterInput.fill('zzz')
+    await menu.getByText('No matching items').waitFor()
+    expect(await menu.locator('.og-menu__filter--empty').count()).toBe(1)
+
+    await page.keyboard.press('Escape')
+    expect(await filterInput.inputValue()).toBe('')
+    expect(await menu.isVisible()).toBe(true)
+    expect(await form.isVisible()).toBe(true)
+
+    await page.keyboard.press('Escape')
+    await expect.poll(() => page.locator('.og-menu').count()).toBe(0)
+    expect(await form.isVisible()).toBe(true)
+
+    // Reopen, filter to staging, and press Enter to select without submitting the dialog.
+    await baseTrigger.click()
+    await menu.waitFor()
+    await page.keyboard.type('stag')
+    expect(await menu.locator('.og-menu__item--active').innerText()).toBe('staging')
+    await page.keyboard.press('Enter')
+    await expect.poll(() => page.locator('.og-menu').count()).toBe(0)
+    expect(await form.isVisible()).toBe(true)
+    expect(await baseTrigger.innerText()).toBe('staging')
+
+    await form.getByLabel('Title', { exact: true }).fill('Ship staging fix')
+    await form.getByRole('button', { name: 'Create pull request' }).click()
+    await page.getByText('Pull request #9 created').waitFor()
+
+    const log = await fs.readFile(fixture.path('gh.log'), 'utf8')
+    expect(log).toContain('gh pr create --repo octocat/demo --base staging --head feature/answer --title Ship staging fix')
+  })
+
   test('scrolls a long pull request description inside the textarea without adding an outer dialog scrollbar', async () => {
     const fixture = await repository()
     fixture.git(['checkout', '-b', 'feature/long-pr'])

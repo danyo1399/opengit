@@ -2,7 +2,7 @@ import { useEffect, useId, useLayoutEffect, useRef, useState, type ClipboardEven
 import { FileText, GitFork, Paperclip, X } from 'lucide-react'
 import type { StagedAttachmentInput } from '@shared/api'
 import { IconButton } from '@renderer/ui/Button'
-import { Select, TextField } from '@renderer/ui/Field'
+import { FilterableSelect, TextField } from '@renderer/ui/Field'
 import type { DialogForm } from '@renderer/ui/dialogs'
 import { ImagePreviewModal, type ImagePreviewItem } from '@renderer/ui/ImagePreviewModal'
 import { toast } from '@renderer/state/uiStore'
@@ -371,12 +371,13 @@ export function StartAgentSessionBody({
       </div>
 
       {hasBranches && (
-        <Select
+        <FilterableSelect
           label="Branch"
           aria-label="Branch"
+          filterPlaceholder="Filter branches…"
           value={branch}
           options={branches.map((name) => ({ value: name, label: name }))}
-          onChange={(event) => updateBranch(event.target.value)}
+          onChange={updateBranch}
         />
       )}
 

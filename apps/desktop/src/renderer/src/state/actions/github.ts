@@ -165,7 +165,7 @@ export async function createPullRequestDialog(store: StoreApi<RepoState>, option
       : undefined,
     fields: [
       // The base chosen from the start: a select shows its first option, but submits nothing until one is its value.
-      { name: 'base', type: 'select', label: 'Base branch', value: bases[0], options: bases.map((base) => ({ value: base, label: base })) },
+      { name: 'base', type: 'select', label: 'Base branch', value: bases[0], options: bases.map((base) => ({ value: base, label: base })), filterable: true, filterPlaceholder: 'Filter branches…' },
       { name: 'title', type: 'text', label: 'Title', value: suggestion, autoFocus: true, validate: (value) => (!value.trim() ? 'Enter a title.' : undefined) },
       { name: 'body', type: 'textarea', label: 'Description', rows: template ? 10 : 6, value: template },
       ...(github

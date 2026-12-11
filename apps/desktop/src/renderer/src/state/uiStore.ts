@@ -25,6 +25,16 @@ export interface MenuState {
   anchor?: HTMLElement
   /** Open upward: the menu's bottom edge at `y`, as from a button at the bottom of the window. */
   above?: boolean
+  /** Minimum width in px for the top-level menu (e.g. matching a select trigger). */
+  minWidth?: number
+  /** Maximum height in px for the top-level menu. */
+  maxHeight?: number
+  /** Render the filter bar immediately on open with a focusable input. */
+  showFilter?: boolean
+  /** Placeholder text for the filter input when `showFilter` is true. */
+  filterPlaceholder?: string
+  /** Index of the item highlighted on open. */
+  initialActiveIndex?: number
   onClose?: () => void
 }
 
@@ -108,8 +118,9 @@ export const useUi = create<UiState>()((set, get) => ({
     }),
 
   closeDialog: (value) => {
-    const { dialog } = get()
-    set({ dialog: null })
+    const { dialog, menu } = get()
+    set({ dialog: null, menu: null })
+    menu?.onClose?.()
     dialog?.resolve(value)
   },
 

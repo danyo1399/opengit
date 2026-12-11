@@ -170,7 +170,7 @@ export async function pull(store: StoreApi<RepoState>, options: { rebase?: boole
       title: `Pull into "${branch}"`,
       description: 'This branch has no upstream. Choose the remote branch to pull from.',
       fields: [
-        { name: 'upstream', type: 'select', label: 'Remote branch', value: defaultUpstream, options: remoteBranches.map((item) => ({ value: item.name, label: item.name })) },
+        { name: 'upstream', type: 'select', label: 'Remote branch', value: defaultUpstream, options: remoteBranches.map((item) => ({ value: item.name, label: item.name })), filterable: true, filterPlaceholder: 'Filter branches…' },
         { name: 'remember', type: 'checkbox', label: 'Remember it as the upstream of this branch', value: true },
       ],
       submitLabel: 'Pull',
@@ -230,7 +230,7 @@ export async function pullWorktreeBranch(store: StoreApi<RepoState>, branchName:
       title: `Pull into "${branchName}"`,
       description: 'This branch has no upstream. Choose the remote branch to pull from.',
       fields: [
-        { name: 'upstream', type: 'select', label: 'Remote branch', value: defaultUpstream, options: remoteBranches.map((item) => ({ value: item.name, label: item.name })) },
+        { name: 'upstream', type: 'select', label: 'Remote branch', value: defaultUpstream, options: remoteBranches.map((item) => ({ value: item.name, label: item.name })), filterable: true, filterPlaceholder: 'Filter branches…' },
         { name: 'remember', type: 'checkbox', label: 'Remember it as the upstream of this branch', value: true },
       ],
       submitLabel: 'Pull',

@@ -242,7 +242,7 @@ describe('agent sessions', () => {
 
       // The dialog offers main as the branch, checked to create a new worktree, and the agent chosen.
       dialog = await askForAgent(page, agent)
-      expect(await dialog.getByLabel('Branch', { exact: true }).inputValue()).toBe('main')
+      expect(await dialog.getByLabel('Branch', { exact: true }).innerText()).toBe('main')
       expect(await dialog.getByTestId('session-new-worktree').isChecked()).toBe(true)
       const branch = await previewedBranch(dialog)
       await screenshot('agent-session')
@@ -304,7 +304,7 @@ describe('agent sessions', () => {
     test('branches off main by default, whichever branch is checked out', async () => {
       const { page } = sharedApp!
       const dialog = await askForAgent(page, agent)
-      expect(await dialog.getByLabel('Branch', { exact: true }).inputValue()).toBe('main')
+      expect(await dialog.getByLabel('Branch', { exact: true }).innerText()).toBe('main')
       expect(await dialog.getByTestId('session-new-worktree').isChecked()).toBe(true)
       const branch = await previewedBranch(dialog)
       await dialog.getByRole('button', { name: 'Start an Agent Session' }).click()
@@ -327,7 +327,8 @@ describe('agent sessions', () => {
 
       const dialog = await askForAgent(page, branchAgent)
       await dialog.getByTestId('session-prompt').fill('Audit feature branch')
-      await dialog.getByLabel('Branch', { exact: true }).selectOption('audit-target')
+      await dialog.getByLabel('Branch', { exact: true }).click()
+      await page.locator('.og-menu').getByRole('menuitem', { name: 'audit-target', exact: true }).click()
       await dialog.getByTestId('session-new-worktree').uncheck()
       await expect.poll(() => dialog.getByTestId('session-branch-hint').innerText()).toContain('Switches this checkout to audit-target')
       await dialog.getByRole('button', { name: 'Start an Agent Session' }).click()
@@ -1606,7 +1607,8 @@ describe('agent session persistence across restarts', () => {
 
     // Start an agent in the open linked worktree without creating a new worktree.
     let dialog = await askForAgent(page, liveAgent)
-    await dialog.getByLabel('Branch', { exact: true }).selectOption('feature')
+    await dialog.getByLabel('Branch', { exact: true }).click()
+    await page.locator('.og-menu').getByRole('menuitem', { name: 'feature', exact: true }).click()
     await dialog.getByTestId('session-new-worktree').uncheck()
     await dialog.getByRole('button', { name: 'Start an Agent Session' }).click()
 
@@ -1642,7 +1644,8 @@ describe('agent session persistence across restarts', () => {
 
     // Starting an agent targeted at main runs in main and attaches its session only to main's card.
     dialog = await askForAgent(page, liveAgent)
-    await dialog.getByLabel('Branch', { exact: true }).selectOption('main')
+    await dialog.getByLabel('Branch', { exact: true }).click()
+    await page.locator('.og-menu').getByRole('menuitem', { name: 'main', exact: true }).click()
     await dialog.getByTestId('session-new-worktree').uncheck()
     await dialog.getByRole('button', { name: 'Start an Agent Session' }).click()
 

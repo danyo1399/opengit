@@ -4,12 +4,14 @@ import {
   useLayoutEffect,
   useRef,
   type InputHTMLAttributes,
+  type KeyboardEvent,
   type ReactNode,
   type SelectHTMLAttributes,
   type TextareaHTMLAttributes,
 } from 'react'
 import { FolderOpen } from 'lucide-react'
 import { api } from '@renderer/api/client'
+import { useUi, type MenuItem } from '@renderer/state/uiStore'
 import { cx } from '@renderer/util/cx'
 
 /** Adds a picker button after an input; chosen paths go to `onPicked`. */
@@ -215,6 +217,110 @@ export function Select({ label, options, className, id, ...rest }: SelectProps) 
           </option>
         ))}
       </select>
+    </div>
+  )
+}
+
+interface FilterableSelectProps {
+  id?: string
+  label?: string
+  'aria-label'?: string
+  'data-testid'?: string
+  value: string
+  options: { value: string; label: string; disabled?: boolean }[]
+  disabled?: boolean
+  className?: string
+  filterPlaceholder?: string
+  onChange: (value: string) => void
+}
+
+/** A select control whose dropdown opens as a filterable popover menu. */
+export function FilterableSelect({
+  id,
+  label,
+  'aria-label': ariaLabel,
+  'data-testid': testId,
+  value,
+  options,
+  disabled,
+  className,
+  filterPlaceholder,
+  onChange,
+}: FilterableSelectProps) {
+  const autoId = useId()
+  const controlId = id ?? autoId
+  const buttonRef = useRef<HTMLButtonElement>(null)
+  const menu = useUi((state) => state.menu)
+  const isOpen = Boolean(menu && buttonRef.current && menu.anchor === buttonRef.current)
+  const selectedLabel = options.find((option) => option.value === value)?.label ?? value
+
+  const toggleMenu = () => {
+    const anchor = buttonRef.current
+    if (!anchor || disabled) return
+    if (useUi.getState().menu?.anchor === anchor) {
+      useUi.getState().closeMenu()
+      return
+    }
+    const rect = anchor.getBoundingClientRect()
+    const spaceBelow = window.innerHeight - rect.bottom - 12
+    const spaceAbove = rect.top - 12
+    const openAbove = spaceBelow < 220 && spaceAbove > spaceBelow
+    const maxHeight = Math.min(320, Math.max(120, openAbove ? spaceAbove : spaceBelow))
+    const selectedIndex = options.findIndex((option) => option.value === value && !option.disabled)
+    const items: MenuItem[] = options.map((option) => ({
+      label: option.label,
+      checked: option.value === value,
+      disabled: option.disabled,
+      onSelect: () => {
+        onChange(option.value)
+        if (anchor.isConnected) anchor.focus()
+      },
+    }))
+    useUi.getState().openMenu({
+      items,
+      x: rect.left,
+      y: openAbove ? rect.top - 4 : rect.bottom + 4,
+      anchor,
+      above: openAbove,
+      minWidth: rect.width,
+      maxHeight,
+      showFilter: true,
+      filterPlaceholder: filterPlaceholder ?? 'Type to filter…',
+      initialActiveIndex: selectedIndex >= 0 ? selectedIndex : undefined,
+    })
+  }
+
+  const onTriggerKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
+    if (disabled) return
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault()
+      if (!isOpen) toggleMenu()
+    }
+  }
+
+  return (
+    <div className={cx('og-field', className)}>
+      {label && (
+        <label className="og-field__label" htmlFor={controlId}>
+          {label}
+        </label>
+      )}
+      <button
+        ref={buttonRef}
+        id={controlId}
+        type="button"
+        className={cx('og-select', 'og-select--trigger', isOpen && 'og-select--open')}
+        aria-label={ariaLabel}
+        aria-haspopup="menu"
+        aria-expanded={isOpen}
+        data-testid={testId}
+        data-value={value}
+        disabled={disabled}
+        onClick={toggleMenu}
+        onKeyDown={onTriggerKeyDown}
+      >
+        <span className="og-select__value og-truncate">{selectedLabel}</span>
+      </button>
     </div>
   )
 }
