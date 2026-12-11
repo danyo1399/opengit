@@ -361,6 +361,37 @@ describe('checkout', () => {
     expect(await out(r, ['show', 'stash@{0}^3:b.txt'])).toBe('mine')
   })
 
+  it('keeps an ignored file that the target tracks in the stash', async () => {
+    const r = await fixture()
+    // The target adds a file that main ignores, so checkout would overwrite it silently.
+    await r.git(['checkout', '-q', '-b', 'tracks-ignored'])
+    await r.write('secret.txt', 'target\n')
+    await r.git(['add', 'secret.txt'])
+    await r.commit('track the secret')
+    await r.git(['checkout', '-q', 'main'])
+    await r.write('.gitignore', 'secret.txt\n')
+    await r.commit('ignore the secret')
+    await r.write('secret.txt', 'mine\n')
+
+    await checkout(r.repo, { ref: 'tracks-ignored', autostash: true })
+    expect(await currentBranch(r)).toBe('tracks-ignored')
+    expect(await r.read('secret.txt')).toBe('target\n')
+    expect(await out(r, ['stash', 'list'])).toContain('autostash')
+    expect(await out(r, ['show', 'stash@{0}^3:secret.txt'])).toBe('mine')
+  })
+
+  it('leaves ignored files that the target does not track where they are', async () => {
+    const r = await fixture()
+    await r.write('.gitignore', '*.log\n')
+    await r.commit('ignore logs')
+    await r.write('debug.log', 'mine\n')
+
+    await checkout(r.repo, { ref: 'feature', autostash: true })
+    expect(await currentBranch(r)).toBe('feature')
+    expect(await r.read('debug.log')).toBe('mine\n')
+    expect(await out(r, ['stash', 'list'])).toBe('')
+  })
+
   it('keeps the stash when the changes cannot be reapplied without conflicts', async () => {
     const r = await fixture()
     await r.write('a.txt', 'uncommitted\n')

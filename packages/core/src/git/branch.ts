@@ -60,7 +60,9 @@ export async function checkout(repo: Repo, options: CheckoutOptions): Promise<He
     // git has no `checkout --autostash` (only rebase, merge and pull do): stash
     // around the switch like `git rebase --autostash` does, and keep the stash
     // when it cannot be reapplied. The checkout itself still happened then.
-    const stashed = await stashChanges(repo)
+    // Checkout silently overwrites ignored files, which `--include-untracked`
+    // leaves out, so include them when the target tracks one of them.
+    const stashed = await stashChanges(repo, await ignoredWouldBeOverwritten(repo, options.ref))
     try {
       const head = await switchTo(repo, args)
       if (stashed) await reapplyStash(repo)
@@ -296,15 +298,46 @@ const isRemoteBranch = async (repo: Repo, ref: string): Promise<boolean> =>
 const stashTip = async (repo: Repo): Promise<string> =>
   (await repo.run(['rev-parse', '--verify', '--quiet', 'refs/stash'], { allowFailure: true })).stdout.trim()
 
-/** `git stash push --include-untracked`; true when an entry was created, since git exits 0 when there was nothing to stash. */
-async function stashChanges(repo: Repo): Promise<boolean> {
+/** `git stash push`; true when an entry was created, since git exits 0 when there was nothing to stash. */
+async function stashChanges(repo: Repo, includeIgnored: boolean): Promise<boolean> {
   const before = await stashTip(repo)
-  await repo.run(['stash', 'push', '--include-untracked', '--message', 'autostash'])
+  await repo.run(['stash', 'push', includeIgnored ? '--all' : '--include-untracked', '--message', 'autostash'])
   return (await stashTip(repo)) !== before
+}
+
+/**
+ * True when the checkout target tracks a path that is ignored here. `git
+ * checkout` overwrites an ignored file without a word, while a stash leaves
+ * ignored files out unless it is made with `--all`; without this they are lost.
+ */
+async function ignoredWouldBeOverwritten(repo: Repo, ref: string): Promise<boolean> {
+  const ignored = splitNul((await repo.run(['ls-files', '--others', '--ignored', '--exclude-standard', '-z'])).stdout)
+  if (ignored.length === 0) return false
+  const tree = await repo.run(['ls-tree', '-r', '-z', '--name-only', '--end-of-options', ref], { allowFailure: true })
+  if (tree.exitCode !== 0) return false
+  const tracked = splitNul(tree.stdout)
+  const files = new Set(tracked)
+  const directories = new Set<string>()
+  for (const file of tracked) {
+    for (let slash = file.indexOf('/'); slash > 0; slash = file.indexOf('/', slash + 1)) directories.add(file.slice(0, slash))
+  }
+  return ignored.some((file) => {
+    // The same path, a directory the target turns into a file, or a file it turns into a directory.
+    if (files.has(file) || directories.has(file)) return true
+    for (let slash = file.lastIndexOf('/'); slash > 0; slash = file.lastIndexOf('/', slash - 1)) {
+      if (files.has(file.slice(0, slash))) return true
+    }
+    return false
+  })
 }
 
 async function reapplyStash(repo: Repo): Promise<void> {
   const applied = await repo.run(['stash', 'apply', 'stash@{0}'], { allowFailure: true })
   // On a conflict the entry is kept, as `git stash pop` does.
   if (applied.exitCode === 0) await repo.run(['stash', 'drop', 'stash@{0}'])
+}
+
+/** Split NUL-terminated output; no output is an empty list. */
+function splitNul(out: string): string[] {
+  return out ? (out.endsWith('\0') ? out.slice(0, -1) : out).split('\0') : []
 }
