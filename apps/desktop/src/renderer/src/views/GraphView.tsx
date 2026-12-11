@@ -10,9 +10,9 @@ import { useApp } from '@renderer/state/appStore'
 import { useBranchColors } from '@renderer/state/branchColors'
 import { createBranch, handleDrop, pull, push, switchToBranch } from '@renderer/state/actions'
 import { showAllRefs, toggleAutoMode } from '@renderer/state/actions/refVisibility'
-import { activeBranchForAuto, covers, resolveAutoRefs, stashRef } from '@renderer/state/refVisibility'
+import { activeBranchForAuto, covers, resolveAutoRefs } from '@renderer/state/refVisibility'
 import { fetch } from '@renderer/state/actions/remote'
-import { localBranchMenu, openCommitMenu, remoteBranchMenu, tagMenu } from '@renderer/state/actions/menus'
+import { localBranchMenu, openCommitMenu, remoteBranchMenu, stashMenu, tagMenu } from '@renderer/state/actions/menus'
 import { worktreeMenu } from '@renderer/state/actions/fileMenus'
 import { cx } from '@renderer/util/cx'
 import { samePath } from '@renderer/util/paths'
@@ -113,20 +113,30 @@ export function GraphView() {
     return colors
   }, [branches, colorOf, graphSettings.showRemoteBranches, status])
 
+  const headSha = status && status.head.type !== 'unborn' ? status.head.sha : null
+  const headName = status && (status.head.type === 'branch' || status.head.type === 'unborn') ? status.head.name : ''
+  const wipHead = !graphResults && status && !status.clean && headSha ? headSha : undefined
+
+  const stashBySha = useMemo(() => new Map(stashes.map((stash) => [stash.sha, stash])), [stashes])
+
   // A stash entry is drawn as a single node on its base commit; the internal commits that hold
   // its saved index and untracked files are hidden.
   const { shown, topology } = useMemo(() => {
-    const stashShas = new Set(stashes.map((stash) => stash.sha))
     const hidden = new Set<Sha>()
     for (const commit of commits) {
-      if (stashShas.has(commit.sha)) for (const parent of commit.parents.slice(1)) hidden.add(parent)
+      if (stashBySha.has(commit.sha)) {
+        if (!graphSettings.showStashes) hidden.add(commit.sha)
+        for (const parent of commit.parents.slice(1)) hidden.add(parent)
+      }
     }
     const visible = commits.filter((commit) => !hidden.has(commit.sha))
     return {
       shown: visible,
-      topology: visible.map((commit) => (stashShas.has(commit.sha) ? { sha: commit.sha, parents: commit.parents.slice(0, 1) } : commit)),
+      topology: visible.map((commit) =>
+        stashBySha.has(commit.sha) ? { sha: commit.sha, parents: commit.parents.slice(0, 1), stash: true } : commit,
+      ),
     }
-  }, [commits, stashes])
+  }, [commits, stashBySha, graphSettings.showStashes])
 
   const pinnedTips = useMemo(() => {
     if (pinnedRefs.length === 0) return []
@@ -137,7 +147,7 @@ export function GraphView() {
     return pinnedRefs.map((name) => refSha.get(name)).filter((sha): sha is Sha => sha !== undefined)
   }, [pinnedRefs, branches])
 
-  const layout = useMemo(() => layoutGraph(topology, preferred, pinnedTips, { colorByLane }), [topology, preferred, pinnedTips, colorByLane])
+  const layout = useMemo(() => layoutGraph(topology, preferred, pinnedTips, { colorByLane, wipHead }), [topology, preferred, pinnedTips, colorByLane, wipHead])
   const rowBySha = useMemo(() => new Map(layout.rows.map((row) => [row.sha, row])), [layout])
 
   const autoRefs = useMemo(() => {
@@ -228,7 +238,6 @@ export function GraphView() {
       }
     }
     if (graphSettings.showTags) for (const tag of tags) if (shown(`refs/tags/${tag.name}`)) add(tag.sha, { name: tag.name, color: laneColorFor(tag.sha, colorIndexFor(tag.name)), kind: 'tag', tip: tipFor(tag.sha) })
-    if (graphSettings.showStashes) for (const stash of stashes) if (shown(stashRef(stash))) add(stash.sha, { name: `stash@{${stash.index}}`, color: 8, kind: 'stash' })
     if (head?.type === 'detached') add(head.sha, { name: 'HEAD', color: laneColorFor(head.sha, 0), kind: 'head', tip: tipFor(head.sha) })
     // A remote's HEAD points at its default branch. It is a ref rather than a branch, so it comes from the ref list,
     // and takes the lane colour or the colour of the branch it points at.
@@ -249,11 +258,9 @@ export function GraphView() {
       )
     }
     return map
-  }, [branches, tags, stashes, worktrees, status, graphSettings, colorOf, refs, rebasing, visibility, autoRefs, pinnedRefs, pullRequests, rowBySha, colorByLane])
+  }, [branches, tags, worktrees, status, graphSettings, colorOf, refs, rebasing, visibility, autoRefs, pinnedRefs, pullRequests, rowBySha, colorByLane])
 
   // Uncommitted changes get their own row at the top, joined by a dashed line to the current branch's tip.
-  const headSha = status && status.head.type !== 'unborn' ? status.head.sha : null
-  const headName = status && (status.head.type === 'branch' || status.head.type === 'unborn') ? status.head.name : ''
   const wipSelected = useRepo((state) => state.panelOpen && state.inspected === null)
   const wip = useMemo(() => {
     if (graphResults || !status || status.clean) return null
@@ -398,6 +405,7 @@ export function GraphView() {
           commits={shown}
           layout={layout}
           refsBySha={refsBySha}
+          stashesBySha={stashBySha}
           wip={wip}
           worktrees={worktreeRows}
           // Clicking "Open Worktree" opens that worktree on its pending changes.
@@ -448,6 +456,11 @@ export function GraphView() {
           }
           onContext={(sha, event) => {
             if (sha) {
+              const stash = store.getState().stashes.find((item) => item.sha === sha)
+              if (stash) {
+                useUi.getState().openMenu({ items: stashMenu(store, stash), x: event.clientX, y: event.clientY })
+                return
+              }
               void openCommitMenu(store, sha, event, selected.includes(sha) ? selected : [sha])
               return
             }

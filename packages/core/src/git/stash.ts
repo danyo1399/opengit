@@ -38,6 +38,65 @@ export async function stashDrop(repo: Repo, index: number): Promise<void> {
   await repo.mutate(() => repo.run(['stash', 'drop', stashRef(index)]))
 }
 
+/** Replace a stash entry's message while preserving its tree, parents, timestamps and position. */
+export async function stashEditMessage(repo: Repo, index: number, message: string): Promise<Stash> {
+  const ref = stashRef(index)
+  const trimmed = message.trim().replace(/\r?\n/g, ' ')
+  if (trimmed === '') throw new Error('Stash message cannot be empty.')
+
+  return repo.mutate(async () => {
+    await repo.run(['rev-parse', '--verify', ref])
+    const listOut = await repo.run(['stash', 'list', '-z', '--format=%H%x01%gs'])
+    const entries = splitNul(listOut.stdout).map((record) => {
+      const sep = record.indexOf('\x01')
+      return { sha: record.slice(0, sep), rawMessage: record.slice(sep + 1) }
+    })
+    const target = entries[index]
+    if (!target) throw new RangeError(`Invalid stash index: ${index}`)
+
+    const branch = /^(?:WIP on|On) (.*?): /.exec(target.rawMessage)?.[1] ?? ''
+    const fullMessage = branch ? `On ${branch}: ${trimmed}` : trimmed
+
+    const [tree, parentsStr = '', authorName = '', authorEmail = '', authorDate = '', committerName = '', committerEmail = '', committerDate = '', committerEpoch = '0'] =
+      (await repo.text(['log', '-1', '--format=%T%x01%P%x01%an%x01%ae%x01%aI%x01%cn%x01%ce%x01%cI%x01%ct', target.sha])).split('\x01')
+    const parents = parentsStr.split(' ').filter(Boolean)
+
+    const commitArgs = ['commit-tree', tree, ...parents.flatMap((parent) => ['-p', parent])]
+    const newSha = (
+      await repo.run(commitArgs, {
+        input: `${fullMessage}\n`,
+        env: {
+          GIT_AUTHOR_NAME: authorName,
+          GIT_AUTHOR_EMAIL: authorEmail,
+          GIT_AUTHOR_DATE: authorDate,
+          GIT_COMMITTER_NAME: committerName,
+          GIT_COMMITTER_EMAIL: committerEmail,
+          GIT_COMMITTER_DATE: committerDate,
+        },
+      })
+    ).stdout.trim()
+
+    for (let i = 0; i <= index; i++) {
+      await repo.run(['stash', 'drop', 'stash@{0}'])
+    }
+    for (let i = index; i >= 0; i--) {
+      const sha = i === index ? newSha : entries[i].sha
+      const rawMsg = i === index ? fullMessage : entries[i].rawMessage
+      await repo.run(['stash', 'store', `--message=${rawMsg}`, sha])
+    }
+
+    return {
+      index,
+      sha: newSha,
+      message: trimmed,
+      branch,
+      baseSha: parents[0] ?? '',
+      date: Number(committerEpoch) * 1000,
+      untracked: parents.length >= 3,
+    }
+  })
+}
+
 /** The changes a stash entry holds, relative to the commit it was created on, including untracked files. */
 export async function stashShow(repo: Repo, index: number): Promise<FileDiff[]> {
   const ref = stashRef(index)

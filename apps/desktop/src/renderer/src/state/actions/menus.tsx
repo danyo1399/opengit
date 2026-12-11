@@ -56,7 +56,7 @@ import {
   startRebase,
   stashApply,
   stashDrop,
-  viewStash,
+  editStashMessage,
 } from '@renderer/state/actions'
 
 /**
@@ -487,17 +487,20 @@ export async function tagMenu(store: StoreApi<RepoState>, tag: Tag): Promise<Men
 
 /** Menu for a stash entry. */
 export function stashMenu(store: StoreApi<RepoState>, stash: Stash): MenuItem[] {
-  const label = `stash@{${stash.index}}`
-  return [
-    { label: 'View changes', onSelect: () => viewStash(store, stash.index) },
+  const { hidden } = store.getState().refVisibility
+  const refName = stashRef(stash)
+  const isHidden = covers(hidden, refName)
+  return tidy([
+    { label: 'Apply Stash', onSelect: () => void stashApply(store, stash.index) },
+    { label: 'Pop Stash', onSelect: () => void stashApply(store, stash.index, { pop: true }) },
+    { label: 'Delete Stash', danger: true, onSelect: () => void stashDrop(store, stash.index) },
     { type: 'separator' },
-    { label: `Apply ${label}`, onSelect: () => void stashApply(store, stash.index) },
-    { label: `Pop ${label}`, onSelect: () => void stashApply(store, stash.index, { pop: true }) },
-    { label: `Drop ${label}`, danger: true, onSelect: () => void stashDrop(store, stash.index) },
+    { label: 'Edit stash message', onSelect: () => void editStashMessage(store, stash.index) },
     { type: 'separator' },
-    { label: 'Copy message', onSelect: () => void copyText(stash.message, 'Stash message') },
-    ...visibilityMenu(store, stashRef(stash)),
-  ]
+    isHidden
+      ? { label: 'Show in graph', onSelect: () => showRef(store, refName) }
+      : { label: 'Hide', onSelect: () => hideRef(store, refName) },
+  ])
 }
 
 /** Menu for a remote, e.g. `origin`. */

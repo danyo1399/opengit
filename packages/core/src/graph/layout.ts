@@ -32,6 +32,8 @@ export const BRANCH_PALETTE_DARK: readonly string[] = [
 export interface GraphCommit {
   sha: Sha
   parents: Sha[]
+  /** True when this row represents a stash entry rather than a regular commit. */
+  stash?: boolean
 }
 
 /** What travels through a lane between two rows: the commit it leads to, or nothing. */
@@ -41,6 +43,8 @@ export interface GraphLane {
   color: number
   /** True while this lane belongs to the tip branch that started it (before any follower branch). */
   tip: boolean
+  /** True while this lane carries a stash entry down to its base commit. */
+  stash?: boolean
 }
 
 /** A line leaving a commit's node towards one of its parents. */
@@ -54,6 +58,8 @@ export interface GraphEdge {
   /** True while this line belongs to the tip branch that started its lane. */
   tip: boolean
   parent: Sha
+  /** True when this edge leaves a stash node. */
+  stash?: boolean
 }
 
 export interface GraphRow {
@@ -65,6 +71,8 @@ export interface GraphRow {
   /** Other lanes entering the node from above: lines from other children of this commit. */
   incoming: number[]
   outgoing: GraphEdge[]
+  /** True when this row is a stash entry. */
+  stash?: boolean
 }
 
 export interface GraphLayoutOptions {
@@ -73,6 +81,8 @@ export interface GraphLayoutOptions {
    * When false, lanes inherit branch-name colours from `preferred`. Defaults to `true`.
    */
   colorByLane?: boolean
+  /** Commit SHA that the working directory WIP row sits on, so lane 0 stays open for WIP -> HEAD when a stash sits above HEAD. */
+  wipHead?: Sha
 }
 
 export interface GraphLayout {
@@ -135,6 +145,7 @@ export function layoutGraph(
   options: GraphLayoutOptions = {},
 ): GraphLayout {
   const colorByLane = options.colorByLane ?? true
+  const wipHead = options.wipHead
   const laneColor = (index: number) => index % BRANCH_PALETTE.length
   const emptyLane = (index: number): GraphLane => ({ sha: null, color: colorByLane ? laneColor(index) : 0, tip: false })
 
@@ -164,21 +175,37 @@ export function layoutGraph(
   for (const commit of commits) {
     boundaries.push([...lanes])
 
+    const isStash = Boolean(commit.stash)
     // Every lane leading here arrives at the node, which sits in its pinned lane or the first lane leading to it.
     const arriving: number[] = []
     for (let i = 0; i < lanes.length; i++) {
       if (lanes[i].sha === commit.sha) arriving.push(i)
     }
+    const commitArriving = arriving.filter((i) => !lanes[i].stash)
     const targetPinned = pinnedLane.get(commit.sha)
     let lane: number
     if (targetPinned !== undefined) {
       lane = targetPinned
       while (lanes.length <= lane) lanes.push(emptyLane(lanes.length))
+    } else if (isStash) {
+      // Keep lane 0 free for WIP -> HEAD when a stash sits on HEAD and lane 0 is currently empty.
+      if (wipHead && commit.parents[0] === wipHead && reserved === 0 && (lanes[0] === undefined || lanes[0].sha === null)) {
+        lane = freeLane(lanes, 1, colorByLane)
+      } else {
+        lane = freeLane(lanes, reserved, colorByLane)
+      }
+    } else if (commitArriving.length > 0) {
+      lane = commitArriving[0]
+    } else if (wipHead === commit.sha && arriving.length > 0 && reserved === 0 && (lanes[0] === undefined || lanes[0].sha === null)) {
+      lane = 0
+      while (lanes.length <= lane) lanes.push(emptyLane(lanes.length))
+    } else if (arriving.length > 0) {
+      lane = arriving[0]
     } else {
-      lane = arriving.length > 0 ? arriving[0] : freeLane(lanes, reserved, colorByLane)
+      lane = freeLane(lanes, reserved, colorByLane)
     }
 
-    const arrivedOnLane = lanes[lane]?.sha === commit.sha
+    const arrivedOnLane = lanes[lane]?.sha === commit.sha && !lanes[lane].stash
     const wasFresh = arrivedOnLane && freshlyOpened.has(lane)
     if (wasFresh) freshlyOpened.delete(lane)
     const rowTip = colorByLane ? !arrivedOnLane || wasFresh : true
@@ -186,10 +213,10 @@ export function layoutGraph(
 
     const wanted = colorByLane ? undefined : preference(preferred, commit.sha)
     const arrivalColor =
-      lanes[lane]?.sha === commit.sha
+      lanes[lane]?.sha === commit.sha && !lanes[lane].stash
         ? lanes[lane].color
-        : arriving.length > 0
-          ? lanes[arriving[0]].color
+        : commitArriving.length > 0
+          ? lanes[commitArriving[0]].color
           : undefined
     const color = colorByLane ? laneColor(lane) : (wanted ?? arrivalColor ?? unusedColor(lanes))
 
@@ -207,7 +234,7 @@ export function layoutGraph(
     const outgoing: GraphEdge[] = []
     commit.parents.forEach((parent, index) => {
       const first = index === 0
-      let to = first ? -1 : lanes.findIndex((candidate) => candidate.sha === parent)
+      let to = first ? -1 : lanes.findIndex((candidate) => candidate.sha === parent && !candidate.stash)
       let edgeColor: number
       let edgeTip: boolean
       if (to >= 0) {
@@ -229,11 +256,11 @@ export function layoutGraph(
         edgeColor = colorByLane ? laneColor(to) : first ? color : (preference(preferred, parent) ?? unusedColor(lanes))
         edgeTip = colorByLane ? (first ? firstParentTip : true) : true
         if (colorByLane && !first) freshlyOpened.add(to)
-        lanes[to] = { sha: parent, color: edgeColor, tip: edgeTip }
+        lanes[to] = { sha: parent, color: edgeColor, tip: edgeTip, ...(isStash ? { stash: true } : {}) }
       }
-      outgoing.push({ from: lane, to, color: edgeColor, tip: edgeTip, parent })
+      outgoing.push({ from: lane, to, color: edgeColor, tip: edgeTip, parent, ...(isStash ? { stash: true } : {}) })
     })
-    rows.push({ sha: commit.sha, lane, tip: rowTip, incoming: arriving.filter((i) => i !== lane), outgoing })
+    rows.push({ sha: commit.sha, lane, tip: rowTip, incoming: arriving.filter((i) => i !== lane), outgoing, ...(isStash ? { stash: true } : {}) })
   }
 
   boundaries.push([...lanes])

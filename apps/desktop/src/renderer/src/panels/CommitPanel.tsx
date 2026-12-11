@@ -8,11 +8,11 @@ import { checkout, createBranch, createTag } from '@renderer/state/actions'
 import { explainCommit } from '@renderer/state/actions/chatContext'
 import { openProposal } from '@renderer/state/actions/github'
 import { commitFileMenu, commitFolderMenu } from '@renderer/state/actions/fileMenus'
-import { openCommitMenu } from '@renderer/state/actions/menus'
+import { openCommitMenu, stashMenu } from '@renderer/state/actions/menus'
 import { useForge } from '@renderer/state/forge'
 import { useRepoPullRequests } from '@renderer/state/graphGitHub'
 import { useRepo, useRepoStore, type CenterView } from '@renderer/state/repoStore'
-import { openContextMenu } from '@renderer/state/uiStore'
+import { openContextMenu, openMenuAt } from '@renderer/state/uiStore'
 import { Button, IconButton } from '@renderer/ui/Button'
 import { EmptyState, SegmentedControl } from '@renderer/ui/Misc'
 import { PullRequestPill } from '@renderer/ui/PullRequestPill'
@@ -180,6 +180,11 @@ export function CommitPanel({ sha }: { sha: string }) {
 
   const more = (event: ReactMouseEvent<HTMLElement>) => {
     const rect = event.currentTarget.getBoundingClientRect()
+    const stash = store.getState().stashes.find((item) => item.sha === sha)
+    if (stash) {
+      openMenuAt(rect.left, rect.bottom + 2, stashMenu(store, stash))
+      return
+    }
     void openCommitMenu(store, sha, { clientX: rect.left, clientY: rect.bottom + 2 }, [sha])
   }
 

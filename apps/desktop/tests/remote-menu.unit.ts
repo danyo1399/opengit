@@ -109,11 +109,14 @@ vi.mock('@renderer/state/actions', () => ({
   startRebase: vi.fn(),
   stashApply: vi.fn(),
   stashDrop: vi.fn(),
+  editStashMessage: vi.fn(),
   viewStash: vi.fn(),
 }))
 
-const { remoteMenu } = await import('@renderer/state/actions/menus')
+const { remoteMenu, stashMenu } = await import('@renderer/state/actions/menus')
 const { openRemoteInBrowser, remoteWebUrl } = await import('@renderer/state/actions/remote')
+const { stashApply, stashDrop, editStashMessage } = await import('@renderer/state/actions')
+const { hideRef, showRef } = await import('@renderer/state/actions/refVisibility')
 
 function makeStore(remotes: Remote[] = []): StoreApi<RepoState> {
   const state = {
@@ -174,5 +177,61 @@ describe('remoteMenu and openRemoteInBrowser', () => {
     const ok = await openRemoteInBrowser({ name: 'origin', fetchUrl: 'https://github.com/octocat/demo.git' })
     expect(ok).toBe(false)
     expect(toast).toHaveBeenCalledWith('error', 'Could not open in browser', 'No browser configured')
+  })
+
+  it('builds the stash context menu with Apply, Pop, Delete, Edit stash message, and Hide/Show', () => {
+    const stash = {
+      index: 0,
+      sha: 'a'.repeat(40),
+      message: 'testing',
+      branch: 'main',
+      baseSha: 'b'.repeat(40),
+      date: 1_700_000_000_000,
+      untracked: false,
+    }
+    const items = stashMenu(makeStore([]), stash)
+    const labels = items.map((item) => (item.type === 'separator' ? '---' : item.type === 'label' ? item.label : item.label))
+    expect(labels).toEqual([
+      'Apply Stash',
+      'Pop Stash',
+      'Delete Stash',
+      '---',
+      'Edit stash message',
+      '---',
+      'Hide',
+    ])
+
+    const byLabel = (label: string) => {
+      const item = items.find((entry) => entry.type !== 'separator' && entry.type !== 'label' && entry.label === label)
+      if (!item || item.type === 'separator' || item.type === 'label') throw new Error(`Missing ${label}`)
+      return item
+    }
+    byLabel('Apply Stash').onSelect?.()
+    expect(stashApply).toHaveBeenCalledWith(expect.anything(), 0)
+    byLabel('Pop Stash').onSelect?.()
+    expect(stashApply).toHaveBeenCalledWith(expect.anything(), 0, { pop: true })
+    byLabel('Delete Stash').onSelect?.()
+    expect(stashDrop).toHaveBeenCalledWith(expect.anything(), 0)
+    expect(byLabel('Delete Stash').danger).toBe(true)
+    byLabel('Edit stash message').onSelect?.()
+    expect(editStashMessage).toHaveBeenCalledWith(expect.anything(), 0)
+    byLabel('Hide').onSelect?.()
+    expect(hideRef).toHaveBeenCalledWith(expect.anything(), `refs/stash/${stash.sha}`)
+
+    const hiddenStore = {
+      getState: () =>
+        ({
+          ...makeStore([]).getState(),
+          refVisibility: { auto: false, hidden: [`refs/stash/${stash.sha}`], solo: [] },
+        }) as unknown as RepoState,
+    } as StoreApi<RepoState>
+    const hiddenItems = stashMenu(hiddenStore, stash)
+    const hiddenLabels = hiddenItems.map((item) => (item.type === 'separator' ? '---' : item.label))
+    expect(hiddenLabels.at(-1)).toBe('Show in graph')
+    const showItem = hiddenItems.at(-1)
+    if (showItem && showItem.type !== 'separator' && showItem.type !== 'label') {
+      showItem.onSelect?.()
+    }
+    expect(showRef).toHaveBeenCalledWith(expect.anything(), `refs/stash/${stash.sha}`)
   })
 })

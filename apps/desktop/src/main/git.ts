@@ -456,6 +456,7 @@ export function createGitApi(context: GitApiContext): GitApi {
     stashApply: async (p, index, options) => core.stashApply(await repo(p), index, options),
     stashPop: async (p, index, options) => core.stashPop(await repo(p), index, options),
     stashDrop: async (p, index) => core.stashDrop(await repo(p), index),
+    stashEditMessage: async (p, index, message) => core.stashEditMessage(await repo(p), index, message),
     stashShow: async (p, index) => core.stashShow(await repo(p), index),
 
     createTag: async (p, options) => core.createTag(await repo(p), options),

@@ -119,6 +119,7 @@ interface Hit {
   sha: Sha | null
   wip: boolean
   worktree: string | null
+  stash: number | null
   branch: string | null
   branchKind: 'local' | 'remote' | null
   tag: string | null
@@ -128,12 +129,15 @@ function hit(target: EventTarget | null): Hit {
   const element = target instanceof Element ? target : null
   const row = element?.closest<HTMLElement>('[data-sha], [data-wip], [data-worktree]') ?? null
   const sha = row?.dataset.sha ?? null
+  const stashAttr = row?.dataset.graphStash
+  const stash = stashAttr !== undefined && stashAttr !== '' ? Number(stashAttr) : null
   const branchEl = sha ? (element?.closest<HTMLElement>(BRANCH_LABEL) ?? null) : null
   const refKind = branchEl?.dataset.refKind
   return {
     sha,
     wip: row?.hasAttribute('data-wip') ?? false,
     worktree: row?.dataset.worktree ?? null,
+    stash,
     branch: branchEl?.dataset.refName ?? null,
     branchKind: refKind === 'local' || refKind === 'remote' ? refKind : null,
     tag: sha ? (element?.closest<HTMLElement>(TAG_LABEL)?.dataset.refName ?? null) : null,
@@ -243,6 +247,7 @@ export function CommitGraph({
   commits,
   layout,
   refsBySha,
+  stashesBySha,
   wip,
   selected,
   revealRequest = 0,
@@ -699,7 +704,7 @@ export function CommitGraph({
     const source: DragSource | null =
       origin.sha && origin.branch !== null
         ? { kind: 'branch', name: origin.branch, sha: origin.sha }
-        : origin.sha
+        : origin.sha && origin.stash === null
           ? { kind: 'commit', sha: origin.sha }
           : null
     pressRef.current = { pointerId: event.pointerId, x: event.clientX, y: event.clientY, origin, source }
@@ -802,7 +807,7 @@ export function CommitGraph({
     const target: DragTarget | null =
       under.sha && under.branch !== null
         ? { kind: 'branch', name: under.branch, sha: under.sha }
-        : under.sha
+        : under.sha && under.stash === null
           ? { kind: 'commit', sha: under.sha }
           : null
     active.target = target && !sameDrag(active.source, target) ? target : null
@@ -867,6 +872,11 @@ export function CommitGraph({
   const empty = totalRows === 0
   const popoverIndex = messagePopover ? indexOf.get(messagePopover.sha) : undefined
   const popoverCommit = popoverIndex === undefined ? undefined : commits[popoverIndex]
+  const popoverStash = popoverCommit ? stashesBySha?.get(popoverCommit.sha) : undefined
+  const popoverTarget =
+    popoverCommit && popoverStash
+      ? { ...popoverCommit, summary: popoverStash.message, message: popoverStash.message, body: '' }
+      : popoverCommit
   // Only a rendered row can be the active one for assistive technology.
   const primaryIndex = primary === undefined ? undefined : indexOf.get(primary)
   const primaryDisplay = primaryIndex === undefined ? undefined : plan.commitDisplayRow[primaryIndex]
@@ -1015,6 +1025,7 @@ export function CommitGraph({
                 id={`${baseId}-${commit.sha}`}
                 top={top}
                 commit={commit}
+                stash={stashesBySha?.get(commit.sha)}
                 badges={refsBySha.get(commit.sha) ?? NO_BADGES}
                 labelRoom={labelRoom}
                 lane={layout.rows[index]?.lane ?? 0}
@@ -1061,9 +1072,9 @@ export function CommitGraph({
             </span>
           ))}
       </div>
-      {popoverCommit && messagePopover && (
+      {popoverTarget && messagePopover && (
         <CommitMessagePopover
-          commit={popoverCommit}
+          commit={popoverTarget}
           anchor={messagePopover.anchor}
           pointerX={messagePopover.pointerX}
           popoverRef={popoverRef}
@@ -1082,6 +1093,7 @@ interface GraphRowProps {
   id: string
   top: number
   commit: Commit
+  stash?: { index: number; message: string }
   badges: readonly RefBadge[]
   /** Room for labels in the branch and tag column. */
   labelRoom: number
@@ -1115,6 +1127,7 @@ const GraphRow = memo(function GraphRow({
   id,
   top,
   commit,
+  stash,
   badges,
   labelRoom,
   lane,
@@ -1139,6 +1152,7 @@ const GraphRow = memo(function GraphRow({
       id={id}
       className={cx(
         'og-graph-row',
+        stash && 'og-graph-row--stash',
         state === 'selected' && 'og-graph-row--selected',
         state === 'primary' && 'og-graph-row--primary',
         drop && 'og-graph-row--drop',
@@ -1147,6 +1161,7 @@ const GraphRow = memo(function GraphRow({
       aria-selected={state !== 'none'}
       data-testid="graph-row"
       data-sha={commit.sha}
+      data-graph-stash={stash?.index}
       data-lane={lane}
       style={{ top }}
     >
@@ -1163,18 +1178,24 @@ const GraphRow = memo(function GraphRow({
       {/* The node is drawn on the canvas; this is what the pointer finds over it, to say who wrote the commit. */}
       {showGraph && (
         <span
-          className="og-graph-row__node"
+          className={cx('og-graph-row__node', stash && 'og-graph-row__node--stash')}
           data-testid="graph-node"
-          data-tip={authorTip(commit)}
+          data-tip={stash ? 'Stash' : authorTip(commit)}
           data-tip-delay="150"
-          data-avatar={avatarUrl}
+          data-avatar={stash ? undefined : avatarUrl}
           style={{ left: nodeX - nodeHit / 2 }}
         />
       )}
       {showMessage && (
         <span className="og-graph-row__message" data-commit-message="">
-          <span className="og-graph-row__summary">{commit.summary || '(no commit message)'}</span>
-          {commit.body && <span className="og-graph-row__body">{inlineBody(commit.body)}</span>}
+          {stash ? (
+            <span className="og-graph-row__summary">{stash.message || commit.summary || '(no stash message)'}</span>
+          ) : (
+            <>
+              <span className="og-graph-row__summary">{commit.summary || '(no commit message)'}</span>
+              {commit.body && <span className="og-graph-row__body">{inlineBody(commit.body)}</span>}
+            </>
+          )}
         </span>
       )}
       {showAuthor && (

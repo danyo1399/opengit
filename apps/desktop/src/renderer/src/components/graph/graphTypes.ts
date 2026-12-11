@@ -88,6 +88,8 @@ export interface CommitGraphProps {
   layout: GraphLayout
   /** Labels drawn on each commit's row. */
   refsBySha: ReadonlyMap<Sha, readonly RefBadge[]>
+  /** Stash entries by commit SHA, drawn with a stash node and clean stash message. */
+  stashesBySha?: ReadonlyMap<Sha, { index: number; message: string }>
   /** Drawn as a first row when there are uncommitted changes. */
   wip: WipRow | null
   selected: readonly Sha[]

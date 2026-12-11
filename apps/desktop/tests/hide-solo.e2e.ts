@@ -59,6 +59,7 @@ async function open(fixture: Fixture, profile: string): Promise<LaunchedApp> {
 
 /** A commit's row in the graph. */
 const commitRow = (page: LaunchedApp['page'], sha: string) => page.locator(`[data-testid="graph-row"][data-sha="${sha}"]`)
+const stashRow = (page: LaunchedApp['page'], index: number) => page.locator(`[data-testid="graph-row"][data-graph-stash="${index}"]`)
 /** A ref's label in the graph, or the local branch's label it shares. It may be folded into the "+N" of its row, so it is checked for being there, not for being seen. */
 const label = (page: LaunchedApp['page'], name: string) => page.locator(`[data-ref-name="${name}"], [data-ref-remotes~="${name}"]`)
 const branch = (page: LaunchedApp['page'], name: string) => page.locator(`[data-branch="${name}"]`)
@@ -128,7 +129,8 @@ describe('hide and solo', () => {
     await commitRow(page, shas.release).waitFor({ state: 'detached' })
     await commitRow(page, shas.feature).waitFor()
     await commitRow(page, shas.base).waitFor()
-    for (const name of ['main', 'release', 'v1', 'origin/feature', 'stash@{0}']) await label(page, name).waitFor({ state: 'detached' })
+    for (const name of ['main', 'release', 'v1', 'origin/feature']) await label(page, name).waitFor({ state: 'detached' })
+    await stashRow(page, 0).waitFor({ state: 'detached' })
     await label(page, 'feature').waitFor({ state: 'attached' })
     await notice(page).filter({ hasText: 'Solo mode' }).waitFor()
     // The others are still listed, with a mark that solos them; the soloed one with a mark that un-solos it.
@@ -148,7 +150,7 @@ describe('hide and solo', () => {
     await notice(page).click()
     await commitRow(page, shas.release).waitFor()
     await label(page, 'main').waitFor({ state: 'attached' })
-    await label(page, 'stash@{0}').waitFor({ state: 'attached' })
+    await stashRow(page, 0).waitFor({ state: 'attached' })
     await notice(page).waitFor({ state: 'detached' })
   })
 
@@ -220,7 +222,8 @@ describe('hide and solo', () => {
     await label(page, 'feature').waitFor({ state: 'attached' })
     await label(page, 'main').waitFor({ state: 'attached' })
     await label(page, 'origin/main').waitFor({ state: 'attached' })
-    for (const name of ['release', 'v1', 'origin/only-there', 'stash@{0}']) await label(page, name).waitFor({ state: 'detached' })
+    for (const name of ['release', 'v1', 'origin/only-there']) await label(page, name).waitFor({ state: 'detached' })
+    await stashRow(page, 0).waitFor({ state: 'detached' })
 
     // Checking out another branch dynamically updates Auto mode to focus on the new branch.
     await branch(page, 'release').dblclick()
@@ -244,7 +247,7 @@ describe('hide and solo', () => {
     await commitRow(page2, shas.feature).waitFor()
     await commitRow(page2, shas.release).waitFor()
     await label(page2, 'v1').waitFor({ state: 'attached' })
-    await label(page2, 'stash@{0}').waitFor({ state: 'attached' })
+    await stashRow(page2, 0).waitFor({ state: 'attached' })
   })
 
   test('keeps pinned branches in Auto mode and across branches and worktrees of the same repository', async () => {

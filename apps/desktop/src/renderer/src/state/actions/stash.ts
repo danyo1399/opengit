@@ -3,6 +3,7 @@ import type { Stash } from '@opengit/core'
 import type { StoreApi } from 'zustand'
 import { api } from '@renderer/api/client'
 import { errorDetail, isOverwriteError, reportError, runOperation } from '@renderer/state/actions'
+import { stashRef } from '@renderer/state/refVisibility'
 import type { RepoState } from '@renderer/state/repoStore'
 import { notifyDone, toast } from '@renderer/state/uiStore'
 import { countLabel } from '@renderer/util/format'
@@ -124,9 +125,9 @@ export async function stashDrop(store: StoreApi<RepoState>, index: number): Prom
   const repoPath = store.getState().path
   const stash = store.getState().stashes.find((item) => item.index === index)
   const confirmed = await confirm({
-    title: `Drop stash@{${index}}?`,
+    title: `Delete stash@{${index}}?`,
     description: stash ? `"${stash.message}" is removed from the stash list. This can be undone.` : undefined,
-    confirmLabel: 'Drop stash',
+    confirmLabel: 'Delete stash',
     danger: true,
   })
   if (!confirmed) return
@@ -137,10 +138,10 @@ export async function stashDrop(store: StoreApi<RepoState>, index: number): Prom
     if (entry) await api.git.stashDrop(repoPath, entry.index)
     await store.getState().refresh('refs')
   }
-  const ok = await runOperation(store, `Drop stash@{${index}}`, () => api.git.stashDrop(repoPath, index))
+  const ok = await runOperation(store, `Delete stash@{${index}}`, () => api.git.stashDrop(repoPath, index))
   if (ok && stash) {
     store.getState().pushUndo({
-      label: `Drop stash@{${index}}`,
+      label: `Delete stash@{${index}}`,
       description: `Put "${stash.message}" back on the stash list.`,
       undo: async () => {
         await api.git.storeStash(repoPath, stash.sha, stash.message)
@@ -149,6 +150,83 @@ export async function stashDrop(store: StoreApi<RepoState>, index: number): Prom
       redo: dropAgain,
     })
   }
+}
+
+/** Edit a stash entry's message. Undoing restores its previous message. */
+export async function editStashMessage(store: StoreApi<RepoState>, index: number): Promise<void> {
+  const state = store.getState()
+  const stash = state.stashes.find((item) => item.index === index)
+  if (!stash) return
+
+  const repoPath = state.path
+  const oldMessage = stash.message
+
+  const applyMessage = async (targetSha: string, fallbackIndex: number, message: string): Promise<Stash | null> => {
+    const entry = await findStash(repoPath, targetSha)
+    const targetIndex = entry?.index ?? fallbackIndex
+    const updated = await api.git.stashEditMessage(repoPath, targetIndex, message)
+
+    const currentState = store.getState()
+    const oldRef = stashRef({ sha: targetSha })
+    const newRef = stashRef(updated)
+    const { auto, hidden, solo } = currentState.refVisibility
+    const replaceRef = (rules: string[]) => rules.map((rule) => (rule === oldRef ? newRef : rule))
+    if (hidden.includes(oldRef) || solo.includes(oldRef)) {
+      currentState.setRefVisibility({ auto, hidden: replaceRef(hidden), solo: replaceRef(solo) })
+    }
+
+    await currentState.refresh('refs')
+
+    const refreshed = store.getState()
+    if (refreshed.selected.includes(targetSha)) {
+      refreshed.select(refreshed.selected.map((sha) => (sha === targetSha ? updated.sha : sha)))
+    }
+    if (refreshed.inspected === targetSha) {
+      refreshed.inspect(updated.sha)
+    }
+    return updated
+  }
+
+  await prompt({
+    title: 'Edit stash message',
+    fields: [
+      {
+        name: 'message',
+        type: 'text',
+        label: 'Message',
+        value: stash.message,
+        autoFocus: true,
+        selectOnFocus: true,
+        validate: (value) => (value.trim() === '' ? 'Enter a stash message.' : undefined),
+      },
+    ],
+    submitLabel: 'Save',
+    onSubmit: async (values) => {
+      const nextMessage = String(values.message).trim().replace(/\r?\n/g, ' ')
+      if (nextMessage === oldMessage) return
+      let currentSha = stash.sha
+      try {
+        const updated = await applyMessage(currentSha, stash.index, nextMessage)
+        if (!updated) return
+        currentSha = updated.sha
+        store.getState().pushUndo({
+          label: 'Edit stash message',
+          description: `Restore stash message "${oldMessage}".`,
+          undo: async () => {
+            const reverted = await applyMessage(currentSha, stash.index, oldMessage)
+            if (reverted) currentSha = reverted.sha
+          },
+          redo: async () => {
+            const reapplied = await applyMessage(currentSha, stash.index, nextMessage)
+            if (reapplied) currentSha = reapplied.sha
+          },
+        })
+      } catch (error) {
+        reportError(error, 'Edit stash message')
+        await store.getState().refresh('refs')
+      }
+    },
+  })
 }
 
 /** Show a stash entry's changes in a diff page. */

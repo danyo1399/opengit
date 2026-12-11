@@ -26,6 +26,8 @@ const RING_WIDTH = 2
 /** The working-directory row is joined to the newest commit with a dashed line. */
 const WIP_DASH = [3, 3]
 const COMPACT_WIP_DASH = [2, 2]
+const STASH_DASH = [2, 2]
+const COMPACT_STASH_DASH = [1.5, 1.5]
 /** The tinted band behind each row runs from its node to the messages, where a bar of its colour ends it. */
 const BAND_INSET = 3
 const BAND_ALPHA = 0.16
@@ -222,6 +224,11 @@ export function initialsOf(name: string): string {
 
 let initialsFont: string | undefined
 
+function stashColour(): string {
+  if (typeof document === 'undefined' || typeof getComputedStyle === 'undefined') return '#4d88eb'
+  return getComputedStyle(document.documentElement).getPropertyValue('--accent').trim() || '#4d88eb'
+}
+
 /**
  * Draw the rows visible in the viewport. Every row keeps its lines inside its
  * own band of the canvas, so drawing is proportional to the rows on screen.
@@ -233,6 +240,8 @@ export function drawGraph(ctx: CanvasRenderingContext2D, scene: GraphScene): voi
   const lineWidth = crisp(LINE_WIDTH, ratio)
   const x = (lane: number) => aligned(originX + laneCenter(lane, compact), lineWidth, ratio)
   const half = GRAPH_ROW_HEIGHT / 2
+  const stashHex = stashColour()
+  const stashDash = compact ? COMPACT_STASH_DASH : STASH_DASH
   initialsFont ??= `700 9px ${getComputedStyle(document.documentElement).getPropertyValue('--font-ui') || 'sans-serif'}`
 
   ctx.setTransform(ratio, 0, 0, ratio, 0, 0)
@@ -259,41 +268,52 @@ export function drawGraph(ctx: CanvasRenderingContext2D, scene: GraphScene): voi
   }
 
   /** The tinted band from a node to the messages, and the bar that ends it. */
-  const band = (nodeX: number, top: number, color: number, alpha: number) => {
+  const band = (nodeX: number, top: number, fill: string, alpha: number) => {
     const barX = messageX - BAR_GAP - BAR_WIDTH
     if (barX <= nodeX) return
-    ctx.fillStyle = BRANCH_PALETTE[color]
+    ctx.fillStyle = fill
     ctx.globalAlpha = alpha
     ctx.fillRect(nodeX, top + BAND_INSET, barX - nodeX, GRAPH_ROW_HEIGHT - BAND_INSET * 2)
     ctx.globalAlpha = 1
     ctx.fillRect(barX, top + BAND_INSET, BAR_WIDTH, GRAPH_ROW_HEIGHT - BAND_INSET * 2)
   }
 
-  /** Draw a dashed stroke in `color`. */
-  const dashed = (color: number, draw: () => void) => {
+  /** Draw a dashed stroke in `stroke`. */
+  const dashed = (stroke: string, draw: () => void, pattern: readonly number[] = WIP_DASH) => {
     ctx.lineWidth = lineWidth
     ctx.beginPath()
-    ctx.setLineDash(WIP_DASH)
-    ctx.strokeStyle = BRANCH_PALETTE[color]
+    ctx.setLineDash(pattern as number[])
+    ctx.strokeStyle = stroke
     draw()
     ctx.stroke()
     ctx.setLineDash([])
   }
 
   /** Connect a dashed line from `(fromX, top)` down and into `(toX, centre)` with a crisp rounded elbow. */
-  const connectDashedElbow = (fromX: number, toX: number, top: number, centre: number, color: number) => {
-    dashed(color, () => {
-      ctx.moveTo(fromX, top)
-      if (fromX === toX) {
-        ctx.lineTo(toX, centre)
-      } else {
-        const dir = toX > fromX ? 1 : -1
-        const radius = Math.min(8, Math.abs(toX - fromX), centre - top)
-        ctx.lineTo(fromX, centre - radius)
-        ctx.quadraticCurveTo(fromX, centre, fromX + dir * radius, centre)
-        ctx.lineTo(toX, centre)
-      }
-    })
+  const connectDashedElbow = (
+    fromX: number,
+    toX: number,
+    top: number,
+    centre: number,
+    stroke: string,
+    pattern: readonly number[] = WIP_DASH,
+  ) => {
+    dashed(
+      stroke,
+      () => {
+        ctx.moveTo(fromX, top)
+        if (fromX === toX) {
+          ctx.lineTo(toX, centre)
+        } else {
+          const dir = toX > fromX ? 1 : -1
+          const radius = Math.min(8, Math.abs(toX - fromX), centre - top)
+          ctx.lineTo(fromX, centre - radius)
+          ctx.quadraticCurveTo(fromX, centre, fromX + dir * radius, centre)
+          ctx.lineTo(toX, centre)
+        }
+      },
+      pattern,
+    )
   }
 
   // The commit the working directory is on. When it is not loaded the line just trails off below the row,
@@ -313,9 +333,9 @@ export function drawGraph(ctx: CanvasRenderingContext2D, scene: GraphScene): voi
 
     if (entry.kind === 'wip' && wip) {
       const fromX = x(wip.lane)
-      band(fromX, top, wip.color, BAND_ALPHA / 2)
+      band(fromX, top, BRANCH_PALETTE[wip.color], BAND_ALPHA / 2)
       if (layout.rows.length > 0) {
-        dashed(wip.color, () => {
+        dashed(BRANCH_PALETTE[wip.color], () => {
           ctx.moveTo(fromX, centre)
           ctx.lineTo(fromX, bottom)
         })
@@ -326,30 +346,42 @@ export function drawGraph(ctx: CanvasRenderingContext2D, scene: GraphScene): voi
 
     if (entry.kind === 'worktree') {
       const nodeX = x(entry.lane)
-      band(nodeX, top, entry.worktree.color, BAND_ALPHA / 2)
+      band(nodeX, top, BRANCH_PALETTE[entry.worktree.color], BAND_ALPHA / 2)
       // Commit branch lines passing through this inserted row stay uninterrupted.
       if (entry.baseCommit >= 0) {
         layout.boundaries[entry.baseCommit]?.forEach((laneEntry, laneIndex) => {
-          if (laneEntry.sha !== null) line(laneIndex, top, laneIndex, bottom, laneEntry.color, laneEntry.tip)
+          if (laneEntry.sha === null) return
+          if (laneEntry.stash) {
+            dashed(
+              stashHex,
+              () => {
+                ctx.moveTo(x(laneIndex), top)
+                ctx.lineTo(x(laneIndex), bottom)
+              },
+              stashDash,
+            )
+          } else {
+            line(laneIndex, top, laneIndex, bottom, laneEntry.color, laneEntry.tip)
+          }
         })
       }
       // If the main working directory's dashed line passes through this row on its way to HEAD, keep it unbroken.
       if (wip && head && plan.wipDisplayRow >= 0 && displayIndex > plan.wipDisplayRow && displayIndex < headDisplayRow) {
-        dashed(wip.color, () => {
+        dashed(BRANCH_PALETTE[wip.color], () => {
           ctx.moveTo(x(wip.lane), top)
           ctx.lineTo(x(wip.lane), bottom)
         })
       }
       // Earlier worktrees stacked above the same commit pass straight down through this row.
       for (const prev of entry.passThrough) {
-        dashed(prev.color, () => {
+        dashed(BRANCH_PALETTE[prev.color], () => {
           ctx.moveTo(x(prev.lane), top)
           ctx.lineTo(x(prev.lane), bottom)
         })
       }
       // This worktree's own dashed line runs down to its base commit below.
       if (entry.baseCommit >= 0) {
-        dashed(entry.worktree.color, () => {
+        dashed(BRANCH_PALETTE[entry.worktree.color], () => {
           ctx.moveTo(nodeX, centre)
           ctx.lineTo(nodeX, bottom)
         })
@@ -362,10 +394,10 @@ export function drawGraph(ctx: CanvasRenderingContext2D, scene: GraphScene): voi
       const commit = entry.commitIndex
       const row = layout.rows[commit]
       const color = nodeColor(layout, commit)
-      band(x(row.lane), top, color, BAND_ALPHA)
+      band(x(row.lane), top, row.stash ? stashHex : BRANCH_PALETTE[color], BAND_ALPHA)
       if (wip && head && displayIndex > plan.wipDisplayRow && displayIndex < headDisplayRow) {
         // Passing the commits above HEAD, in a lane none of them use.
-        dashed(wip.color, () => {
+        dashed(BRANCH_PALETTE[wip.color], () => {
           ctx.moveTo(x(wip.lane), top)
           ctx.lineTo(x(wip.lane), bottom)
         })
@@ -373,30 +405,65 @@ export function drawGraph(ctx: CanvasRenderingContext2D, scene: GraphScene): voi
         // Ending at HEAD's node, bending into its lane when the line ran down another.
         const fromX = x(wip.lane)
         const toX = x(row.lane)
-        dashed(wip.color, () => {
+        dashed(BRANCH_PALETTE[wip.color], () => {
           ctx.moveTo(fromX, top)
           if (fromX === toX) ctx.lineTo(toX, centre)
           // The same S-bend as the lines that end at a node from another lane.
           else ctx.bezierCurveTo(fromX, top + half / 2, toX, top + half / 2, toX, centre)
         })
       } else if (wip && !head && commit === 0) {
-        dashed(wip.color, () => {
+        dashed(BRANCH_PALETTE[wip.color], () => {
           ctx.moveTo(x(wip.lane), top)
           ctx.lineTo(x(wip.lane), centre)
         })
       }
       // Dashed connectors from worktree WIP rows sitting directly above this commit.
       for (const wt of entry.incomingWorktrees) {
-        connectDashedElbow(x(wt.lane), x(row.lane), top, centre, wt.color)
+        connectDashedElbow(x(wt.lane), x(row.lane), top, centre, BRANCH_PALETTE[wt.color])
       }
       // Lines coming down from above: they pass the row by, or end at its node.
       layout.boundaries[commit].forEach((laneEntry, indexAbove) => {
         if (laneEntry.sha === null) return
-        if (laneEntry.sha === row.sha) line(indexAbove, top, row.lane, centre, laneEntry.color, laneEntry.tip)
-        else line(indexAbove, top, indexAbove, bottom, laneEntry.color, laneEntry.tip)
+        if (laneEntry.stash) {
+          if (laneEntry.sha === row.sha) connectDashedElbow(x(indexAbove), x(row.lane), top, centre, stashHex, stashDash)
+          else {
+            dashed(
+              stashHex,
+              () => {
+                ctx.moveTo(x(indexAbove), top)
+                ctx.lineTo(x(indexAbove), bottom)
+              },
+              stashDash,
+            )
+          }
+        } else if (laneEntry.sha === row.sha) {
+          line(indexAbove, top, row.lane, centre, laneEntry.color, laneEntry.tip)
+        } else {
+          line(indexAbove, top, indexAbove, bottom, laneEntry.color, laneEntry.tip)
+        }
       })
-      for (const edge of row.outgoing) line(edge.from, centre, edge.to, bottom, edge.color, edge.tip)
-      if (compact || row.outgoing.length > 1) drawDotNode(ctx, x(row.lane), centre, color)
+      for (const edge of row.outgoing) {
+        if (edge.stash) {
+          const fromX = x(edge.from)
+          const toX = x(edge.to)
+          dashed(
+            stashHex,
+            () => {
+              ctx.moveTo(fromX, centre)
+              if (fromX === toX) ctx.lineTo(toX, bottom)
+              else {
+                const middle = (centre + bottom) / 2
+                ctx.bezierCurveTo(fromX, middle, toX, middle, toX, bottom)
+              }
+            },
+            stashDash,
+          )
+        } else {
+          line(edge.from, centre, edge.to, bottom, edge.color, edge.tip)
+        }
+      }
+      if (row.stash) drawStashNode(ctx, x(row.lane), centre, stashHex, lineWidth, compact)
+      else if (compact || row.outgoing.length > 1) drawDotNode(ctx, x(row.lane), centre, color)
       else drawAvatarNode(ctx, x(row.lane), centre, color, face(commit), initialsFont)
     }
   }
@@ -490,6 +557,53 @@ function drawWipNode(ctx: CanvasRenderingContext2D, x: number, y: number, color:
   ctx.arc(x, y, radius - lineWidth / 2, 0, 2 * Math.PI)
   ctx.stroke()
   ctx.setLineDash([])
+}
+
+/** A stash entry: a dotted square frame with an inbox tray icon inside. */
+function drawStashNode(ctx: CanvasRenderingContext2D, x: number, y: number, color: string, lineWidth: number, compact = false): void {
+  const halfBox = compact ? 6 : 9
+  const clearHalf = halfBox + CLEARANCE
+  ctx.globalCompositeOperation = 'destination-out'
+  ctx.fillRect(x - clearHalf, y - clearHalf, clearHalf * 2, clearHalf * 2)
+  ctx.globalCompositeOperation = 'source-over'
+
+  const boxLineWidth = compact ? Math.min(lineWidth, 1.5) : lineWidth
+  const inset = boxLineWidth / 2
+  const size = (halfBox - inset) * 2
+  ctx.strokeStyle = color
+  ctx.lineWidth = boxLineWidth
+  ctx.setLineDash(compact ? COMPACT_STASH_DASH : STASH_DASH)
+  ctx.strokeRect(x - halfBox + inset, y - halfBox + inset, size, size)
+  ctx.setLineDash([])
+
+  const iconSize = compact ? 8 : 13
+  const s = iconSize / 24
+  ctx.save()
+  ctx.translate(x - iconSize / 2, y - iconSize / 2)
+  ctx.scale(s, s)
+  ctx.strokeStyle = color
+  ctx.lineWidth = (compact ? 1.15 : 1.5) / s
+  ctx.lineCap = 'round'
+  ctx.lineJoin = 'round'
+  ctx.beginPath()
+  ctx.moveTo(6.2, 5)
+  ctx.lineTo(17.8, 5)
+  ctx.lineTo(21, 12)
+  ctx.lineTo(21, 18.5)
+  ctx.lineTo(3, 18.5)
+  ctx.lineTo(3, 12)
+  ctx.closePath()
+  ctx.stroke()
+
+  ctx.beginPath()
+  ctx.moveTo(3, 12.5)
+  ctx.lineTo(8.5, 12.5)
+  ctx.lineTo(10, 15)
+  ctx.lineTo(14, 15)
+  ctx.lineTo(15.5, 12.5)
+  ctx.lineTo(21, 12.5)
+  ctx.stroke()
+  ctx.restore()
 }
 
 /** Snap a length to whole device pixels, so lines stay crisp on scaled displays. */

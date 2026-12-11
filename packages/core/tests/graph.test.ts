@@ -394,6 +394,45 @@ describe('layoutGraph', () => {
     expect(layout.laneCount).toBe(3)
   })
 
+  it('marks stash rows/edges/lanes and keeps lane 0 open for wipHead while keeping base commits as tips', () => {
+    const stashCommit: GraphCommit = { sha: 'ST', parents: ['H'], stash: true }
+    const history = [stashCommit, c('H', 'P'), c('P')]
+    const layout = layoutGraph(history, noColors, [], { wipHead: 'H' })
+
+    expect(layout.rows[0]).toEqual({
+      sha: 'ST',
+      lane: 1,
+      tip: true,
+      stash: true,
+      incoming: [],
+      outgoing: [{ from: 1, to: 1, color: 1, tip: true, parent: 'H', stash: true }],
+    })
+    expect(layout.boundaries[1][1]).toEqual({ sha: 'H', color: 1, tip: true, stash: true })
+    // Base commit H takes lane 0 (left free for WIP -> H), stays tip: true, and receives stash from lane 1.
+    expect(layout.rows[1]).toEqual({
+      sha: 'H',
+      lane: 0,
+      tip: true,
+      incoming: [1],
+      outgoing: [{ from: 0, to: 0, color: 0, tip: true, parent: 'P' }],
+    })
+  })
+
+  it('does not let a stash above a branch tip demote it to follower or let merge extra parents join a stash lane', () => {
+    const stashOnly = layoutGraph([{ sha: 'ST', parents: ['B'], stash: true }, c('B')], noColors)
+    expect(stashOnly.rows[1]).toEqual({ sha: 'B', lane: 0, tip: true, incoming: [], outgoing: [] })
+
+    const stashCommit: GraphCommit = { sha: 'ST', parents: ['B'], stash: true }
+    const history = [stashCommit, c('M', 'A', 'B'), c('A', 'R'), c('B', 'R'), c('R')]
+    const layout = layoutGraph(history, noColors)
+
+    // M's extra parent B must not join ST's stash lane 0; it opens a fresh commit lane instead.
+    expect(layout.rows[1].outgoing[1]).toEqual({ from: 1, to: 2, color: 2, tip: true, parent: 'B' })
+    expect(layout.rows[3].tip).toBe(true)
+    expect(layout.rows[3].lane).toBe(2)
+    expect(layout.rows[3].incoming).toEqual([0])
+  })
+
   it('keeps lane continuity and edge integrity on random histories with pinned tips', () => {
     for (let seed = 1; seed <= 80; seed++) {
       const history = randomHistory(2 + (seed % 20), seed)

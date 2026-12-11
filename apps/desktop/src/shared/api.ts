@@ -362,6 +362,7 @@ export interface GitApi {
   stashApply(repoPath: string, index: number, options?: { restoreIndex?: boolean }): Promise<OperationOutcome>
   stashPop(repoPath: string, index: number, options?: { restoreIndex?: boolean }): Promise<OperationOutcome>
   stashDrop(repoPath: string, index: number): Promise<void>
+  stashEditMessage(repoPath: string, index: number, message: string): Promise<Stash>
   stashShow(repoPath: string, index: number): Promise<FileDiff[]>
 
   createTag(repoPath: string, options: { name: string; sha?: string; message?: string; sign?: boolean; force?: boolean }): Promise<Tag>
@@ -858,6 +859,7 @@ export const MUTATING_METHODS: ReadonlySet<string> = new Set([
   'git.stashApply',
   'git.stashPop',
   'git.stashDrop',
+  'git.stashEditMessage',
   'git.createTag',
   'git.deleteTag',
   'git.pushTags',
@@ -915,6 +917,7 @@ export const METHOD_LABELS: Readonly<Record<string, string>> = {
   'git.stashApply': 'Applying stash',
   'git.stashPop': 'Popping stash',
   'git.stashDrop': 'Dropping stash',
+  'git.stashEditMessage': 'Editing stash message',
   'git.clone': 'Cloning',
   'repo.clone': 'Cloning',
   'repo.init': 'Initializing',

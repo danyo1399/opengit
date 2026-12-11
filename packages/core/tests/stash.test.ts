@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { stashApply, stashDrop, stashPop, stashPush, stashShow } from '../src/git/stash'
+import { stashApply, stashDrop, stashEditMessage, stashPop, stashPush, stashShow } from '../src/git/stash'
 import { GitError } from '../src/git/repo'
 import { createRepoTemplate, type RepoTemplate, type TestRepo } from './helpers'
 
@@ -413,5 +413,78 @@ describe('stashShow', () => {
     const r = await fixture()
     await expect(stashShow(r.repo, 0)).rejects.toBeInstanceOf(GitError)
     await expect(stashShow(r.repo, -1)).rejects.toBeInstanceOf(RangeError)
+  })
+})
+
+describe('stashEditMessage', () => {
+  it('updates the message at index 0 while preserving tree, parents and branch prefix', async () => {
+    const r = await fixture()
+    const base = await head(r)
+    await r.write('a.txt', 'stashed\n')
+    const created = await stashPush(r.repo, { message: 'original' })
+    expect(created).not.toBeNull()
+
+    const updated = await stashEditMessage(r.repo, 0, 'renamed stash')
+    expect(updated).toMatchObject({
+      index: 0,
+      branch: 'main',
+      baseSha: base,
+      untracked: false,
+      message: 'renamed stash',
+    })
+    expect(updated.sha).not.toBe(created!.sha)
+    expect(updated.date).toBe(created!.date)
+    expect(await stashList(r)).toBe('stash@{0}: On main: renamed stash')
+    expect((await stashShow(r.repo, 0)).map((diff) => diff.path)).toEqual(['a.txt'])
+  })
+
+  it('edits a non-zero index without disturbing newer or older stashes', async () => {
+    const r = await fixture()
+    await r.write('a.txt', 'oldest change\n')
+    await stashPush(r.repo, { message: 'oldest' })
+    await r.write('a.txt', 'middle change\n')
+    await stashPush(r.repo, { message: 'middle' })
+    await r.write('a.txt', 'newest change\n')
+    await stashPush(r.repo, { message: 'newest' })
+
+    const updated = await stashEditMessage(r.repo, 1, 'middle renamed')
+    expect(updated.index).toBe(1)
+    expect(updated.message).toBe('middle renamed')
+    expect(await stashList(r)).toBe([
+      'stash@{0}: On main: newest',
+      'stash@{1}: On main: middle renamed',
+      'stash@{2}: On main: oldest',
+    ].join('\n'))
+
+    await stashApply(r.repo, 1)
+    expect(await r.read('a.txt')).toBe('middle change\n')
+  })
+
+  it('preserves untracked files (^3) when editing a stash message', async () => {
+    const r = await fixture()
+    await r.write('a.txt', 'tracked\n')
+    await r.write('new.txt', 'untracked\n')
+    await stashPush(r.repo, { includeUntracked: true, message: 'with untracked' })
+
+    const updated = await stashEditMessage(r.repo, 0, 'still has untracked')
+    expect(updated.untracked).toBe(true)
+    expect(await out(r, ['show', 'stash@{0}^3:new.txt'])).toBe('untracked')
+
+    await stashApply(r.repo, 0)
+    expect(await r.read('new.txt')).toBe('untracked\n')
+  })
+
+  it('normalizes whitespace/newlines and rejects empty messages or invalid indices', async () => {
+    const r = await fixture()
+    await r.write('a.txt', 'changed\n')
+    await stashPush(r.repo)
+
+    const updated = await stashEditMessage(r.repo, 0, '  line1\nline2  ')
+    expect(updated.message).toBe('line1 line2')
+    expect(await stashList(r)).toBe('stash@{0}: On main: line1 line2')
+
+    await expect(stashEditMessage(r.repo, 0, '   ')).rejects.toThrow(/cannot be empty/)
+    await expect(stashEditMessage(r.repo, 3, 'valid')).rejects.toBeInstanceOf(GitError)
+    await expect(stashEditMessage(r.repo, -1, 'valid')).rejects.toBeInstanceOf(RangeError)
   })
 })
