@@ -366,91 +366,89 @@ export function GraphView() {
   return (
     <div className="og-graph">
       <div className="og-graph__bar">
-        <div className="og-graph__search-group">
-          <div className="og-graph__search-wrap">
-            <Search className="og-graph__search-icon" aria-hidden />
-            <input
-              ref={searchBox}
-              className={cx('og-input og-graph__search', graphFilterError && 'og-input--invalid')}
-              placeholder={graphFilterRegex ? 'Regex search commits…' : 'Search commits…'}
-              aria-label="Search commits"
-              aria-invalid={Boolean(graphFilterError) || undefined}
-              value={graphFilter}
-              onChange={(event) => void setGraphFilter(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.nativeEvent.isComposing) return
-                if (event.key === 'Escape' && graphFilter !== '') {
-                  event.preventDefault()
-                  event.stopPropagation()
-                  void setGraphFilter('')
-                } else if (event.key === 'Enter' && searchActive) {
-                  event.preventDefault()
-                  stepMatch(event.shiftKey ? -1 : 1)
-                } else if (event.key === 'ArrowDown' && searchActive && matchShas.length > 0) {
-                  event.preventDefault()
-                  stepMatch(1)
-                } else if (event.key === 'ArrowUp' && searchActive && matchShas.length > 0) {
-                  event.preventDefault()
-                  stepMatch(-1)
-                }
-              }}
-            />
-            <div className="og-graph__search-actions">
-              <button
-                type="button"
-                className={cx('og-wip__filter-toggle', graphFilterRegex && 'og-wip__filter-toggle--active')}
-                data-testid="graph-search-regex"
-                aria-label="Use regular expression"
-                aria-pressed={graphFilterRegex}
-                data-tip="Use regular expression (glob like feat*, *@domain.com and /regex/i also work)"
-                onClick={() => void setGraphFilterRegex(!graphFilterRegex)}
-              >
-                <Regex aria-hidden />
-              </button>
-            </div>
+        <div className="og-graph__search-wrap">
+          <Search className="og-graph__search-icon" aria-hidden />
+          <input
+            ref={searchBox}
+            className={cx('og-input og-graph__search', graphFilterError && 'og-input--invalid')}
+            placeholder={graphFilterRegex ? 'Regex search commits…' : 'Search commits…'}
+            aria-label="Search commits"
+            aria-invalid={Boolean(graphFilterError) || undefined}
+            value={graphFilter}
+            onChange={(event) => void setGraphFilter(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.nativeEvent.isComposing) return
+              if (event.key === 'Escape' && graphFilter !== '') {
+                event.preventDefault()
+                event.stopPropagation()
+                void setGraphFilter('')
+              } else if (event.key === 'Enter' && searchActive) {
+                event.preventDefault()
+                stepMatch(event.shiftKey ? -1 : 1)
+              } else if (event.key === 'ArrowDown' && searchActive && matchShas.length > 0) {
+                event.preventDefault()
+                stepMatch(1)
+              } else if (event.key === 'ArrowUp' && searchActive && matchShas.length > 0) {
+                event.preventDefault()
+                stepMatch(-1)
+              }
+            }}
+          />
+          <div className="og-graph__search-actions">
+            <button
+              type="button"
+              className={cx('og-wip__filter-toggle', graphFilterRegex && 'og-wip__filter-toggle--active')}
+              data-testid="graph-search-regex"
+              aria-label="Use regular expression"
+              aria-pressed={graphFilterRegex}
+              data-tip="Use regular expression (glob like feat*, *@domain.com and /regex/i also work)"
+              onClick={() => void setGraphFilterRegex(!graphFilterRegex)}
+            >
+              <Regex aria-hidden />
+            </button>
           </div>
-          {graphFilter !== '' && (
-            <div className="og-graph__search-nav" data-testid="graph-search-nav">
-              {searchActive && !graphFilterError && (
-                <>
-                  <span
-                    className={cx('og-graph__search-count', matchShas.length === 0 && !graphSearching && 'og-graph__search-count--empty')}
-                    data-testid="search-summary"
-                    aria-live="polite"
-                  >
-                    {formatSearchMatchCounter({ activeIndex: activeMatchIndex, total: matchShas.length, searching: graphSearching })}
-                  </span>
-                  <IconButton
-                    icon={ArrowUp}
-                    label="Previous match"
-                    tip="Previous match (Shift+Enter or ↑)"
-                    size="sm"
-                    disabled={matchShas.length === 0}
-                    onClick={() => stepMatch(-1)}
-                    data-testid="graph-search-prev"
-                  />
-                  <IconButton
-                    icon={ArrowDown}
-                    label="Next match"
-                    tip="Next match (Enter or ↓)"
-                    size="sm"
-                    disabled={matchShas.length === 0}
-                    onClick={() => stepMatch(1)}
-                    data-testid="graph-search-next"
-                  />
-                </>
-              )}
-              <IconButton
-                icon={X}
-                label="Clear search"
-                tip="Clear search (Esc)"
-                size="sm"
-                onClick={() => void setGraphFilter('')}
-                data-testid="graph-search-clear"
-              />
-            </div>
-          )}
         </div>
+        {graphFilter !== '' && (
+          <div className="og-graph__search-nav" data-testid="graph-search-nav">
+            {searchActive && !graphFilterError && (
+              <>
+                <span
+                  className={cx('og-graph__search-count', matchShas.length === 0 && !graphSearching && 'og-graph__search-count--empty')}
+                  data-testid="search-summary"
+                  aria-live="polite"
+                >
+                  {formatSearchMatchCounter({ activeIndex: activeMatchIndex, total: matchShas.length, searching: graphSearching })}
+                </span>
+                <IconButton
+                  icon={ArrowUp}
+                  label="Previous match"
+                  tip="Previous match (Shift+Enter or ↑)"
+                  size="sm"
+                  disabled={matchShas.length === 0}
+                  onClick={() => stepMatch(-1)}
+                  data-testid="graph-search-prev"
+                />
+                <IconButton
+                  icon={ArrowDown}
+                  label="Next match"
+                  tip="Next match (Enter or ↓)"
+                  size="sm"
+                  disabled={matchShas.length === 0}
+                  onClick={() => stepMatch(1)}
+                  data-testid="graph-search-next"
+                />
+              </>
+            )}
+            <IconButton
+              icon={X}
+              label="Clear search"
+              tip="Clear search (Esc)"
+              size="sm"
+              onClick={() => void setGraphFilter('')}
+              data-testid="graph-search-clear"
+            />
+          </div>
+        )}
         <button
           type="button"
           className={cx('og-chip', 'og-graph__auto', visibility.auto && 'og-chip--active')}

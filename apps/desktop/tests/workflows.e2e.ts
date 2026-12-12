@@ -916,7 +916,18 @@ describe('committing and pushing, searching, and a tag on the remote', () => {
     const summary = page.getByTestId('search-summary')
     const prevBtn = page.getByTestId('graph-search-prev')
     const nextBtn = page.getByTestId('graph-search-next')
+    const autoToggle = page.getByTestId('graph-auto-toggle')
+    const searchNav = page.getByTestId('graph-search-nav')
     expect(await rows.count()).toBe(3)
+
+    // With an empty search box, the Auto chip sits right next to it with the bar's ~8px gap (no dead space).
+    const initialSearchBox = await search.boundingBox()
+    const initialAutoBox = await autoToggle.boundingBox()
+    expect(initialSearchBox).not.toBeNull()
+    expect(initialAutoBox).not.toBeNull()
+    const initialGap = initialAutoBox!.x - (initialSearchBox!.x + initialSearchBox!.width)
+    expect(initialGap).toBeGreaterThan(0)
+    expect(initialGap).toBeLessThanOrEqual(16)
 
     // Matching keeps the full graph visible, dims non-matches, focuses the first match, and allows Up/Down & Enter navigation.
     await search.fill('Add the')
@@ -926,6 +937,20 @@ describe('committing and pushing, searching, and a tag on the remote', () => {
     expect(await dimmedRows.first().innerText()).toContain('Fix the answer')
     await expect.poll(() => summary.innerText()).toBe('1 of 2')
     await expect.poll(() => primaryRow.innerText()).toContain('Add the second file')
+
+    // While searching, the nav controls sit adjacent to the search box and Auto sits adjacent to nav.
+    const activeSearchBox = await search.boundingBox()
+    const navBox = await searchNav.boundingBox()
+    const activeAutoBox = await autoToggle.boundingBox()
+    expect(activeSearchBox).not.toBeNull()
+    expect(navBox).not.toBeNull()
+    expect(activeAutoBox).not.toBeNull()
+    const searchToNavGap = navBox!.x - (activeSearchBox!.x + activeSearchBox!.width)
+    const navToAutoGap = activeAutoBox!.x - (navBox!.x + navBox!.width)
+    expect(searchToNavGap).toBeGreaterThan(0)
+    expect(searchToNavGap).toBeLessThanOrEqual(16)
+    expect(navToAutoGap).toBeGreaterThan(0)
+    expect(navToAutoGap).toBeLessThanOrEqual(16)
 
     // Next arrow moves to 2 of 2, then wraps back to 1 of 2; Prev wraps to 2 of 2.
     await nextBtn.click()
@@ -966,6 +991,14 @@ describe('committing and pushing, searching, and a tag on the remote', () => {
     await expect.poll(() => rows.count()).toBe(3)
     await expect.poll(() => page.locator('[data-search-match]').count()).toBe(0)
     expect(await page.getByTestId('search-summary').count()).toBe(0)
+
+    const clearedSearchBox = await search.boundingBox()
+    const clearedAutoBox = await autoToggle.boundingBox()
+    expect(clearedSearchBox).not.toBeNull()
+    expect(clearedAutoBox).not.toBeNull()
+    const clearedGap = clearedAutoBox!.x - (clearedSearchBox!.x + clearedSearchBox!.width)
+    expect(clearedGap).toBeGreaterThan(0)
+    expect(clearedGap).toBeLessThanOrEqual(16)
   })
 
   test('focuses matching commits across worktrees even when the graph is scrolled down', async () => {

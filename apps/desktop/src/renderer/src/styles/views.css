@@ -129,15 +129,6 @@
   border-bottom: 1px solid var(--border);
 }
 
-.og-graph__search-group {
-  display: flex;
-  flex: 1;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  max-width: 560px;
-}
-
 .og-graph__search-wrap {
   position: relative;
   display: flex;
