@@ -178,6 +178,8 @@ interface RefCellProps {
   showConnector?: boolean
   /** The label under a drag, when the drag is over this row. */
   dropBranch?: string | null
+  /** Keeps the "+N" overflow list expanded during drag-over when pointer capture suppresses :hover. */
+  overflowOpen?: boolean
 }
 
 /**
@@ -185,7 +187,7 @@ interface RefCellProps {
  * Labels that do not fit are folded into a "+N", which lists them when hovered. Listed there, they
  * work like any other label: they can be dragged, dropped on and right-clicked.
  */
-export function RefCell({ badges, available, width, color, showConnector = true, dropBranch = null }: RefCellProps) {
+export function RefCell({ badges, available, width, color, showConnector = true, dropBranch = null, overflowOpen = false }: RefCellProps) {
   const shown = fitLabels(badges, available)
   const hidden = badges.slice(shown)
   // The first label takes what room is left; less than it needs, and it is cut short.
@@ -198,7 +200,7 @@ export function RefCell({ badges, available, width, color, showConnector = true,
           <RefLabel key={key(badge)} badge={badge} dropped={dropBranch === badge.name} cut={index === 0 && labelWidth(badge) > firstRoom} />
         ))}
         {hidden.length > 0 && (
-          <span className="og-graph-row__more">
+          <span className={cx('og-graph-row__more', overflowOpen && 'og-graph-row__more--open')}>
             <span className="og-graph-ref og-graph-ref--more" data-testid="ref-more" aria-label={`${hidden.length} more: ${hidden.map((badge) => badge.name).join(', ')}`}>
               +{hidden.length}
             </span>

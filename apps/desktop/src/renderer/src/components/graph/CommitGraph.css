@@ -220,7 +220,8 @@
   cursor: default;
 }
 
-.og-graph-row__more:hover > .og-graph-ref--more {
+.og-graph-row__more:hover > .og-graph-ref--more,
+.og-graph-row__more--open > .og-graph-ref--more {
   border-color: var(--accent);
   color: var(--text-strong);
 }
@@ -255,7 +256,8 @@
   height: 6px;
 }
 
-.og-graph-row__more:hover > .og-graph-row__overflow {
+.og-graph-row__more:hover > .og-graph-row__overflow,
+.og-graph-row__more--open > .og-graph-row__overflow {
   display: flex;
 }
 

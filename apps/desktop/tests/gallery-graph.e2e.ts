@@ -293,6 +293,50 @@ test('commit graph drag and drop', async () => {
   })
 })
 
+test('commit graph drag and drop onto collapsed ref overflow', async () => {
+  await withGraph(async (app) => {
+    const { page } = app
+    const s04 = await messagePoint(page, 's04')
+    const s05 = await messagePoint(page, 's05')
+    const more = row(page, 'm20').getByTestId('ref-more')
+    const moreBox = await more.boundingBox()
+    if (!moreBox) throw new Error('m20 ref-more is not on screen')
+    const morePoint = { x: moreBox.x + moreBox.width / 2, y: moreBox.y + moreBox.height / 2 }
+    const hiddenBranch = label(page, 'm20', 'release/1.1')
+
+    // Dragging over a collapsed "+N" expands its hidden labels so they can be dropped onto.
+    await beginDrag(page, s04)
+    await page.mouse.move(morePoint.x, morePoint.y, { steps: 6 })
+    await hiddenBranch.waitFor({ state: 'visible' })
+
+    // Moving away from "+N" while still dragging closes the overflow again.
+    await page.mouse.move(s05.x, s05.y, { steps: 6 })
+    await expect.poll(() => hiddenBranch.isVisible()).toBe(false)
+
+    // Moving back onto "+N" and down into the expanded list highlights and drops onto the hidden branch.
+    await page.mouse.move(morePoint.x, morePoint.y, { steps: 6 })
+    await hiddenBranch.waitFor({ state: 'visible' })
+    const releasePoint = await labelPoint(page, 'm20', 'release/1.1')
+    await page.mouse.move(releasePoint.x, releasePoint.y, { steps: 6 })
+    expect(await hiddenBranch.isVisible()).toBe(true)
+    await hiddenBranch.and(page.locator('.og-graph-ref--drop')).waitFor()
+    await page.mouse.up()
+    await expect.poll(() => lastEvent(page)).toBe('drop commit s04 onto branch release/1.1 on m20')
+
+    // Dragging a visible branch on the same commit onto its own "+N" still expands the overflow.
+    await page.mouse.move(2, 2)
+    await expect.poll(() => hiddenBranch.isVisible()).toBe(false)
+    await beginDrag(page, await labelPoint(page, 'm20', 'main'))
+    await page.mouse.move(morePoint.x, morePoint.y, { steps: 6 })
+    await hiddenBranch.waitFor({ state: 'visible' })
+    const sameRowReleasePoint = await labelPoint(page, 'm20', 'release/1.1')
+    await page.mouse.move(sameRowReleasePoint.x, sameRowReleasePoint.y, { steps: 6 })
+    await hiddenBranch.and(page.locator('.og-graph-ref--drop')).waitFor()
+    await page.mouse.up()
+    await expect.poll(() => lastEvent(page)).toBe('drop branch main on m20 onto branch release/1.1 on m20')
+  })
+})
+
 test('commit graph branch and tag column', async () => {
   await withGraph(async (app) => {
     const { page } = app

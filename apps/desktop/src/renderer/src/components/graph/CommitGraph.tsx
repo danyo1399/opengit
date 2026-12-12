@@ -54,6 +54,7 @@ const NO_BADGES: readonly RefBadge[] = []
 const NO_WORKTREES: readonly WorktreeWipRow[] = []
 const BRANCH_LABEL = '[data-ref-kind="local"], [data-ref-kind="remote"]'
 const TAG_LABEL = '[data-ref-kind="tag"]'
+const MORE_REFS = '.og-graph-row__more'
 
 /** On macOS a Ctrl-click opens the context menu, like a right click. */
 const MAC = /mac/i.test(navigator.platform)
@@ -123,6 +124,7 @@ interface Hit {
   branch: string | null
   branchKind: 'local' | 'remote' | null
   tag: string | null
+  more: boolean
 }
 
 function hit(target: EventTarget | null): Hit {
@@ -141,6 +143,7 @@ function hit(target: EventTarget | null): Hit {
     branch: branchEl?.dataset.refName ?? null,
     branchKind: refKind === 'local' || refKind === 'remote' ? refKind : null,
     tag: sha ? (element?.closest<HTMLElement>(TAG_LABEL)?.dataset.refName ?? null) : null,
+    more: Boolean(sha && element?.closest(MORE_REFS)),
   }
 }
 
@@ -290,6 +293,7 @@ export function CommitGraph({
   const [view, setView] = useState({ start: 0, end: 0 })
   const [ghost, setGhost] = useState<Ghost | null>(null)
   const [drop, setDrop] = useState<Drop | null>(null)
+  const [dragOverflowSha, setDragOverflowSha] = useState<Sha | null>(null)
   const [messagePopover, setMessagePopover] = useState<{ sha: Sha; anchor: PopoverAnchor; pointerX: number } | null>(null)
   const [selectedWorktree, setSelectedWorktree] = useState<string | null>(null)
   const [refsWidth, setRefsWidth] = useState(readRefsWidth)
@@ -535,6 +539,7 @@ export function CommitGraph({
     canvas.style.transform = `translateY(${top}px)`
     syncRows()
     requestDraw()
+    if (dragRef.current) trackDropTarget()
     // Fire when the end of the history comes close, once; scrolling away re-arms it.
     if (onLoadMore) {
       const state = loadMoreRef.current
@@ -768,7 +773,6 @@ export function CommitGraph({
 
   function startDrag(event: ReactPointerEvent<HTMLDivElement>, source: DragSource) {
     hoverRef.current?.dismiss()
-    event.currentTarget.setPointerCapture(event.pointerId)
     const badge =
       source.kind === 'branch' ? refsBySha.get(source.sha)?.find((candidate) => candidate.name === source.name) : undefined
     const summary = commits[indexOf.get(source.sha) ?? 0]?.summary
@@ -776,6 +780,9 @@ export function CommitGraph({
       ? { branch: true, text: badge.name, color: badge.color }
       : { branch: false, text: summary || source.sha, color: 0 }
     dragRef.current = { ...label, pointerId: event.pointerId, source, x: event.clientX, y: event.clientY, target: null }
+    // Read the initial hover target before setPointerCapture suppresses CSS :hover on descendants.
+    trackDropTarget()
+    event.currentTarget.setPointerCapture(event.pointerId)
     setGhost(label)
     autoscrollRef.current = requestAnimationFrame(autoscroll)
   }
@@ -790,6 +797,7 @@ export function CommitGraph({
     if (commit && element?.hasPointerCapture(active.pointerId)) element.releasePointerCapture(active.pointerId)
     setGhost(null)
     setDrop(null)
+    setDragOverflowSha(null)
     if (commit && active.target) onDrop(active.source, active.target)
   }
 
@@ -804,6 +812,8 @@ export function CommitGraph({
     const active = dragRef.current
     if (!active) return
     const under = hit(document.elementFromPoint(active.x, active.y))
+    const nextOverflow = under.more ? under.sha : null
+    setDragOverflowSha((current) => (current === nextOverflow ? current : nextOverflow))
     const target: DragTarget | null =
       under.sha && under.branch !== null
         ? { kind: 'branch', name: under.branch, sha: under.sha }
@@ -1037,6 +1047,7 @@ export function CommitGraph({
                 state={state}
                 drop={drop?.sha === commit.sha}
                 dropBranch={drop?.sha === commit.sha ? drop.branch : null}
+                overflowOpen={dragOverflowSha === commit.sha}
                 showRefs={showRefs}
                 showGraph={showGraph}
                 showMessage={showMessage}
@@ -1113,6 +1124,8 @@ interface GraphRowProps {
   drop: boolean
   /** The branch label under a drag, when the drag is over this row. */
   dropBranch: string | null
+  /** Whether the "+N" overflow list is open while dragging over it. */
+  overflowOpen: boolean
   showRefs: boolean
   showGraph: boolean
   showMessage: boolean
@@ -1139,6 +1152,7 @@ const GraphRow = memo(function GraphRow({
   state,
   drop,
   dropBranch,
+  overflowOpen,
   showRefs,
   showGraph,
   showMessage,
@@ -1173,6 +1187,7 @@ const GraphRow = memo(function GraphRow({
           color={lineColor}
           showConnector={showGraph}
           dropBranch={dropBranch}
+          overflowOpen={overflowOpen}
         />
       )}
       {/* The node is drawn on the canvas; this is what the pointer finds over it, to say who wrote the commit. */}

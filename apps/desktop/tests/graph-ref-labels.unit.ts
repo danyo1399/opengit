@@ -5,7 +5,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { BRANCH_PALETTE, BRANCH_PALETTE_DARK } from '@opengit/core'
 import { describe, expect, it } from 'vitest'
 import { colourOf } from '@renderer/components/graph/graphDraw'
-import { RefLabel } from '@renderer/components/graph/graphRefLabel'
+import { RefCell, RefLabel } from '@renderer/components/graph/graphRefLabel'
 import type { RefBadge } from '@renderer/components/graph/graphTypes'
 import { DEFAULT_SETTINGS, mergeSettings } from '../src/shared/settings'
 
@@ -100,5 +100,29 @@ describe('CommitGraph.css ref shade rules', () => {
     const lightCurrent = css.indexOf("[data-theme='light'] .og-graph-ref.og-graph-ref--current")
     expect(lightFollower).toBeGreaterThan(-1)
     expect(lightCurrent).toBeGreaterThan(lightFollower)
+  })
+
+  it('mirrors :hover rules on .og-graph-row__more--open for drag-over expansion', () => {
+    expect(css).toContain('.og-graph-row__more--open > .og-graph-ref--more')
+    expect(css).toContain('.og-graph-row__more--open > .og-graph-row__overflow')
+  })
+})
+
+describe('RefCell overflowOpen', () => {
+  const badges: RefBadge[] = [
+    { name: 'main', color: 0, kind: 'local' },
+    { name: 'release/1.1', color: 0, kind: 'remote' },
+    { name: 'v1.1.0-rc.1', color: 0, kind: 'tag' },
+  ]
+
+  it('adds og-graph-row__more--open only when overflowOpen is true', () => {
+    const closedDefault = renderToStaticMarkup(createElement(RefCell, { badges, available: 80, width: 120, color: 0 }))
+    const closedExplicit = renderToStaticMarkup(createElement(RefCell, { badges, available: 80, width: 120, color: 0, overflowOpen: false }))
+    const open = renderToStaticMarkup(createElement(RefCell, { badges, available: 80, width: 120, color: 0, overflowOpen: true }))
+
+    expect(closedDefault).toContain('og-graph-row__more')
+    expect(closedDefault).not.toContain('og-graph-row__more--open')
+    expect(closedExplicit).not.toContain('og-graph-row__more--open')
+    expect(open).toContain('og-graph-row__more og-graph-row__more--open')
   })
 })
