@@ -48,7 +48,7 @@ touches your own.
 | Detached HEAD | **Tested** | `diffs` "checks out a commit, then returns to the branch". |
 | Diff, file history, blame | **Tested** | `diffs`: "shows a file at a commit, who wrote each line, and its history", "switches the diff between side-by-side and inline", "keeps Windows line endings when staging a hunk". |
 | Edit files | **Tested** | `editing` (9 tests): edit from a diff or the file's menu, save with `⌘S`, unsaved edits kept across views, asked about before staging, refused for files that are not UTF-8, a file changed on disk in the meantime is asked about. |
-| Edit files: Markdown preview | **Tested** | `markdown`: headings, lists, task lists, tables, fenced code coloured as its language, links to other files of the repository, images beside the file, a missing image said to be, the source a switch away. |
+| Edit files: Markdown preview | **Tested** | `markdown`: YAML frontmatter cards (with invalid-YAML fallback), Mermaid diagrams (with theme sync, Source toggle, and error fallback), headings, lists, task lists, tables, fenced code coloured as its language, links to other files of the repository, images beside the file, a missing image said to be, the source a switch away. |
 | Edit files: choose the encoding | **Tested** | `editing`: a file in Windows-1252 is known for that, edited, and saved back in it with the same bytes; a UTF-16 file with its mark and Windows line endings is read, edited and saved as UTF-16, then as UTF-8 once that is chosen. The encodings themselves against how Node writes them: `packages/core/tests/encoding.test.ts` (6). |
 | Edit files: "Edit File" from the command palette | **Tested** | `markdown` '"Edit a file…" in the fuzzy finder opens the file picked for editing'. |
 

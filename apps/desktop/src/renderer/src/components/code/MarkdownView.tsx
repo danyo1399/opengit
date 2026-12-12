@@ -1,8 +1,9 @@
 /**
- * A Markdown file shown rendered, as GitHub renders it: headings, lists,
- * tables, task lists, fenced code coloured as the same language is in a file.
- * Links to other files of the repository open them in the app; links to the
- * web open in the browser; images next to the file are shown.
+ * A Markdown file shown rendered, as GitHub renders it: YAML frontmatter,
+ * headings, lists, tables, task lists, Mermaid diagrams, and fenced code
+ * coloured as the same language is in a file. Links to other files of the
+ * repository open them in the app; links to the web open in the browser;
+ * images next to the file are shown.
  *
  * Safe HTML <img> tags (such as GitHub screenshots) are rendered; all other HTML
  * a file holds is shown as text.
@@ -13,12 +14,16 @@ import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { highlightLines, languageForPath, subscribeHighlighting } from '@renderer/components/diff/highlight'
 import { renderTokens } from '@renderer/components/code/CodeView'
+import { MarkdownFrontmatter } from '@renderer/components/code/MarkdownFrontmatter'
+import { MermaidDiagram } from '@renderer/components/code/MermaidDiagram'
 import { api, errorMessage } from '@renderer/api/client'
 import { toast } from '@renderer/state/uiStore'
 import { cx } from '@renderer/util/cx'
 import { dirName } from '@renderer/util/format'
 import { extractCodeBlockText, findCodeChild, hastClassName, isFencedCodeBlock, type HastNode } from '@renderer/util/markdownCode'
+import { extractFrontmatter } from '@renderer/util/markdownFrontmatter'
 import { remarkHtmlImages } from '@renderer/util/markdownImages'
+import { isMermaidLanguage } from '@renderer/util/mermaidRender'
 import { joinPath, normalisePath } from '@renderer/util/paths'
 import './MarkdownView.css'
 
@@ -94,11 +99,15 @@ function MarkdownPre({ node, children }: ComponentProps<'pre'> & { node?: HastNo
   const className = hastClassName(codeNode)
   const text = extractCodeBlockText(codeNode)
   const fenced = isFencedCodeBlock(source, node?.position?.start?.offset ?? codeNode.position?.start?.offset)
-  const pre = (
+  const renderCodePre = () => (
     <pre>
       <CodeBlock className={className} text={text} />
     </pre>
   )
+  if (fenced && isMermaidLanguage(className) && text.trim()) {
+    return <MermaidDiagram code={text} renderSource={renderCodePre} />
+  }
+  const pre = renderCodePre()
   if (copyCodeBlocks && fenced && text.trim()) {
     return (
       <div className="og-markdown__code-block" data-testid="markdown-code-block">
@@ -120,6 +129,8 @@ interface MarkdownViewProps {
   onOpenFile: (path: string) => void
   /** Show a copy-to-clipboard button on fenced code blocks. */
   copyCodeBlocks?: boolean
+  /** Parse and render leading YAML frontmatter. Defaults to true when viewing a file (`path !== ''`). */
+  frontmatter?: boolean
 }
 
 /** Where a link or an image of the file points: the web, or a file of the repository by its path in it. */
@@ -185,8 +196,22 @@ function MarkdownImage({ src, alt, title, width, file, repoPath }: ComponentProp
   )
 }
 
-export function MarkdownView({ source, path, repoPath, onOpenFile, copyCodeBlocks = false }: MarkdownViewProps) {
-  const blockContext = useMemo(() => ({ source, copyCodeBlocks }), [source, copyCodeBlocks])
+export function MarkdownView({
+  source,
+  path,
+  repoPath,
+  onOpenFile,
+  copyCodeBlocks = false,
+  frontmatter = path !== '',
+}: MarkdownViewProps) {
+  const extracted = useMemo(
+    () => (frontmatter ? extractFrontmatter(source) : { frontmatter: null, body: source }),
+    [frontmatter, source],
+  )
+  const blockContext = useMemo(
+    () => ({ source: extracted.body, copyCodeBlocks }),
+    [extracted.body, copyCodeBlocks],
+  )
   const components = useMemo(
     () => ({
       pre: MarkdownPre,
@@ -226,8 +251,9 @@ export function MarkdownView({ source, path, repoPath, onOpenFile, copyCodeBlock
   return (
     <MarkdownBlockContext.Provider value={blockContext}>
       <div className="og-markdown" data-testid="markdown-view">
+        {extracted.frontmatter && <MarkdownFrontmatter frontmatter={extracted.frontmatter} resetKey={path} />}
         <ReactMarkdown remarkPlugins={[remarkGfm, remarkHtmlImages]} components={components}>
-          {source}
+          {extracted.body}
         </ReactMarkdown>
       </div>
     </MarkdownBlockContext.Provider>

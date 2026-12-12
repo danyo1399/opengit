@@ -32,6 +32,7 @@
     "electron-builder": "^26.18.0",
     "electron-vite": "^6.0.0",
     "lucide-react": "^1.80.0",
+    "mermaid": "^12.4.1",
     "playwright-core": "^1.65.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
@@ -41,6 +42,7 @@
     "typescript": "^7.0.2",
     "vite": "^8.3.8",
     "vitest": "^5.1.2",
+    "yaml": "^2.9.1",
     "zustand": "^5.1.0"
   },
   "build": {
@@ -54,7 +56,14 @@
       "out/node_modules/node-pty/build/**",
       "out/node_modules/**/*.node"
     ],
-    "protocols": [{ "name": "opengit link", "schemes": ["opengit"] }],
+    "protocols": [
+      {
+        "name": "opengit link",
+        "schemes": [
+          "opengit"
+        ]
+      }
+    ],
     "directories": {
       "output": "release",
       "buildResources": "build"

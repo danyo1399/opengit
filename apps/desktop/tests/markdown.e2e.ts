@@ -209,4 +209,216 @@ describe('Markdown preview', () => {
     expect(await view.innerText()).toContain('raw <b>html</b> stays as text.')
     expect(await view.locator('pre .og-markdown__code').innerText()).toContain('<img src="../img/diagram.png" alt="In code block" />')
   })
+
+  test('renders YAML frontmatter as a collapsible metadata card without affecting Source mode', async () => {
+    const fixture = await project()
+    await fixture.write(
+      'docs/spec.md',
+      [
+        '---',
+        'title: Design Spec',
+        'version: 2',
+        'draft: false',
+        'homepage: https://example.com/spec',
+        'tags:',
+        '  - markdown',
+        '  - frontmatter',
+        'owner:',
+        '  team: Desktop',
+        '---',
+        '# Specification',
+        '',
+        'Details here.',
+        '',
+      ].join('\n'),
+    )
+    fixture.commit('Add frontmatter document', '2026-11-01T13:00:00Z')
+    const { page } = await open(fixture)
+    await showFile(page, 'docs/spec.md')
+
+    const view = page.getByTestId('markdown-view')
+    const fm = view.getByTestId('markdown-frontmatter')
+    await fm.waitFor()
+
+    expect(await fm.innerText()).toContain('title')
+    expect(await fm.innerText()).toContain('Design Spec')
+    expect(await fm.innerText()).toContain('2')
+    expect(await fm.innerText()).toContain('false')
+    expect(await fm.innerText()).toContain('markdown')
+    expect(await fm.innerText()).toContain('frontmatter')
+    expect(await fm.innerText()).toContain('Desktop')
+    expect(await fm.getByRole('link', { name: 'https://example.com/spec' }).getAttribute('href')).toBe('https://example.com/spec')
+
+    // Frontmatter must not be interpreted as a Setext heading or Markdown table.
+    expect(await view.getByRole('heading', { level: 1 }).innerText()).toBe('Specification')
+    expect(await view.getByRole('heading', { level: 2 }).count()).toBe(0)
+    expect(await view.getByRole('table').count()).toBe(0)
+
+    // Collapse and re-expand the frontmatter card.
+    const toggle = fm.getByTestId('markdown-frontmatter-toggle')
+    expect(await toggle.getAttribute('aria-expanded')).toBe('true')
+    await toggle.click()
+    expect(await toggle.getAttribute('aria-expanded')).toBe('false')
+    expect(await fm.locator('.og-markdown__fm-grid').count()).toBe(0)
+    await toggle.click()
+    expect(await toggle.getAttribute('aria-expanded')).toBe('true')
+    expect(await fm.locator('.og-markdown__fm-grid').count()).toBe(1)
+
+    // Source view preserves raw frontmatter text.
+    await page.getByRole('radio', { name: 'Source' }).click()
+    await view.waitFor({ state: 'detached' })
+    await expect.poll(() => page.locator('.og-code').first().innerText()).toContain('title: Design Spec')
+    await page.getByRole('radio', { name: 'Preview' }).click()
+    await fm.waitFor()
+  })
+
+  test('shows an error banner and raw YAML when frontmatter is malformed', async () => {
+    const fixture = await project()
+    await fixture.write(
+      'docs/bad-fm.md',
+      [
+        '---',
+        'title: [unclosed',
+        'author: Ada',
+        '---',
+        '# Body still renders',
+        '',
+      ].join('\n'),
+    )
+    fixture.commit('Add malformed frontmatter document', '2026-11-01T14:00:00Z')
+    const { page } = await open(fixture)
+    await showFile(page, 'docs/bad-fm.md')
+
+    const view = page.getByTestId('markdown-view')
+    const fmError = view.getByTestId('markdown-frontmatter-error')
+    await fmError.waitFor()
+    expect(await fmError.innerText()).toContain('Invalid YAML frontmatter')
+    expect(await view.getByTestId('markdown-frontmatter').innerText()).toContain('title: [unclosed')
+    expect(await view.getByRole('heading', { level: 1 }).innerText()).toBe('Body still renders')
+  })
+
+  test('renders Mermaid diagrams alongside highlighted code, supports Source toggle and theme switching', async () => {
+    const fixture = await project()
+    await fixture.write(
+      'docs/diagrams.md',
+      [
+        '# Architecture',
+        '',
+        '```mermaid',
+        'flowchart TD',
+        '  A[Start] --> B[Finish]',
+        '```',
+        '',
+        '```ts',
+        'export const ready = true',
+        '```',
+        '',
+        '```mermaid',
+        'sequenceDiagram',
+        '  Alice->>Bob: Hello',
+        '```',
+        '',
+      ].join('\n'),
+    )
+    fixture.commit('Add mermaid diagrams', '2026-11-01T15:00:00Z')
+    const { page } = await open(fixture)
+    await showFile(page, 'docs/diagrams.md')
+
+    const view = page.getByTestId('markdown-view')
+    await view.waitFor()
+    const diagrams = view.getByTestId('markdown-mermaid')
+    await expect.poll(() => diagrams.count()).toBe(2)
+
+    for (let i = 0; i < 2; i++) {
+      const svg = diagrams.nth(i).getByTestId('markdown-mermaid-svg').locator('svg')
+      await svg.waitFor()
+      await expect
+        .poll(() =>
+          svg.evaluate((el) => {
+            const rect = el.getBoundingClientRect()
+            return rect.width > 0 && rect.height > 0
+          }),
+        )
+        .toBe(true)
+    }
+
+    expect(await diagrams.nth(0).getByTestId('markdown-mermaid-svg').innerText()).toContain('Start')
+    expect(await diagrams.nth(0).getByTestId('markdown-mermaid-svg').innerText()).toContain('Finish')
+    expect(await diagrams.nth(1).getByTestId('markdown-mermaid-svg').innerText()).toContain('Alice')
+    expect(await diagrams.nth(1).getByTestId('markdown-mermaid-svg').innerText()).toContain('Bob')
+
+    // Regular code block still renders with syntax highlighting.
+    const tsCode = view.locator('pre .og-markdown__code')
+    expect(await tsCode.innerText()).toContain('export const ready = true')
+    await expect.poll(() => tsCode.locator('span[style]').count()).toBeGreaterThan(0)
+
+    // Toggle first diagram to Source and back to Diagram.
+    const toggle = diagrams.nth(0).getByTestId('markdown-mermaid-toggle')
+    await toggle.click()
+    expect(await toggle.getAttribute('aria-pressed')).toBe('true')
+    expect(await diagrams.nth(0).locator('pre .og-markdown__code').innerText()).toContain('flowchart TD')
+    await toggle.click()
+    expect(await toggle.getAttribute('aria-pressed')).toBe('false')
+    await diagrams.nth(0).getByTestId('markdown-mermaid-svg').locator('svg').waitFor()
+
+    // Switching theme re-renders diagrams cleanly.
+    const darkSvg = await diagrams.nth(0).getByTestId('markdown-mermaid-svg').innerHTML()
+    await page.getByRole('button', { name: 'Application menu' }).click()
+    await page.getByRole('menuitem', { name: 'Switch to light theme' }).click()
+    await waitFor(
+      () => page.evaluate(() => document.documentElement.dataset.theme),
+      (theme) => theme === 'light',
+      'light theme',
+    )
+    await expect
+      .poll(async () => {
+        const lightSvg = await diagrams.nth(0).getByTestId('markdown-mermaid-svg').innerHTML()
+        return lightSvg !== darkSvg && lightSvg.includes('<svg')
+      })
+      .toBe(true)
+    await expect
+      .poll(() =>
+        diagrams
+          .nth(0)
+          .getByTestId('markdown-mermaid-svg')
+          .locator('svg')
+          .evaluate((el) => {
+            const rect = el.getBoundingClientRect()
+            return rect.width > 0 && rect.height > 0
+          }),
+      )
+      .toBe(true)
+  })
+
+  test('falls back to error message and source when a Mermaid diagram is invalid', async () => {
+    const fixture = await project()
+    await fixture.write(
+      'docs/bad-mermaid.md',
+      [
+        '# Broken Diagram',
+        '',
+        '```mermaid',
+        'flowchart TD',
+        '  A --> [broken',
+        '```',
+        '',
+        '## After broken diagram',
+        '',
+      ].join('\n'),
+    )
+    fixture.commit('Add invalid mermaid diagram', '2026-11-01T16:00:00Z')
+    const { page } = await open(fixture)
+    await showFile(page, 'docs/bad-mermaid.md')
+
+    const view = page.getByTestId('markdown-view')
+    const mermaid = view.getByTestId('markdown-mermaid')
+    const err = mermaid.getByTestId('markdown-mermaid-error')
+    await err.waitFor()
+    expect(await err.innerText()).toContain('Could not render Mermaid diagram')
+    expect(await mermaid.locator('pre .og-markdown__code').innerText()).toContain('A --> [broken')
+    expect(await view.getByRole('heading', { level: 2, name: 'After broken diagram' }).count()).toBe(1)
+
+    // Mermaid must not leave orphan error SVGs attached directly to document.body.
+    expect(await page.evaluate(() => document.querySelectorAll('body > svg, body > div[id^="dog-mermaid-"]').length)).toBe(0)
+  })
 })
