@@ -129,11 +129,21 @@
   border-bottom: 1px solid var(--border);
 }
 
+.og-graph__search-group {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 560px;
+}
+
 .og-graph__search-wrap {
   position: relative;
   display: flex;
   flex: 1;
   align-items: center;
+  min-width: 140px;
   max-width: 420px;
 }
 
@@ -154,10 +164,6 @@
   background: var(--bg-input);
 }
 
-.og-graph__search-wrap--clearable .og-graph__search {
-  padding-right: 50px;
-}
-
 .og-graph__search-actions {
   position: absolute;
   right: 4px;
@@ -166,6 +172,25 @@
   display: inline-flex;
   align-items: center;
   gap: 2px;
+}
+
+.og-graph__search-nav {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+}
+
+.og-graph__search-count {
+  padding: 0 4px;
+  font-size: var(--font-size-sm);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.og-graph__search-count--empty {
+  color: var(--text-faint);
 }
 
 .og-graph__results {

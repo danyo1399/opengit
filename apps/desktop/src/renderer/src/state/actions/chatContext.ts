@@ -13,7 +13,8 @@ import { samePath } from '@renderer/util/paths'
 /** Attach one or more commits to the agent chat and open the chat panel. */
 export function addCommitsToChat(store: StoreApi<RepoState>, shas: readonly Sha[]): void {
   const state = store.getState()
-  const lookup = new Map((state.graphResults ?? state.commits).map((commit) => [commit.sha, commit.summary]))
+  const lookup = new Map((state.graphResults ?? []).map((commit) => [commit.sha, commit.summary]))
+  for (const commit of state.commits) lookup.set(commit.sha, commit.summary)
   const items: AgentGitContext[] = shas.map((sha) => ({
     kind: 'commit',
     sha,
@@ -127,7 +128,7 @@ function defaultBaseForTag(state: RepoState, tag: Tag): string | undefined {
 /** Open a new Agent chat session and auto-send an explanation request for `sha`. */
 export function explainCommit(store: StoreApi<RepoState>, sha: Sha, summary?: string): void {
   const state = store.getState()
-  const resolvedSummary = summary ?? (state.graphResults ?? state.commits).find((commit) => commit.sha === sha)?.summary
+  const resolvedSummary = summary ?? state.commits.find((commit) => commit.sha === sha)?.summary ?? state.graphResults?.find((commit) => commit.sha === sha)?.summary
   const commitContext: AgentGitContext = {
     kind: 'commit',
     sha,
@@ -220,7 +221,7 @@ function toDiffSource(state: RepoState, target: DiffTarget): AgentDiffSource {
     case 'worktree':
       return { kind: target.kind }
     case 'commit': {
-      const summary = (state.graphResults ?? state.commits).find((commit) => commit.sha === target.sha)?.summary
+      const summary = state.commits.find((commit) => commit.sha === target.sha)?.summary ?? state.graphResults?.find((commit) => commit.sha === target.sha)?.summary
       return {
         kind: 'commit',
         sha: target.sha,

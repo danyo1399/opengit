@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { BRANCH_PALETTE, colorIndexFor, layoutGraph, type Commit, type Sha } from '@opengit/core'
+import { BRANCH_PALETTE, colorIndexFor, compileCommitSearch, layoutGraph, type Commit, type Sha } from '@opengit/core'
 import type { StoreApi } from 'zustand'
-import { GitBranch, GitCommitHorizontal, Regex, Search, X } from 'lucide-react'
+import { ArrowDown, ArrowUp, GitBranch, GitCommitHorizontal, Regex, Search, X } from 'lucide-react'
 import { remoteHeadBranch } from '@shared/defaultBranch'
 import { CommitGraph, graphHeaderMenuItems } from '@renderer/components/graph/CommitGraph'
+import { collectGraphSearchMatches, formatSearchMatchCounter, stepGraphSearchMatch } from '@renderer/components/graph/graphSearch'
 import { wipLane } from '@renderer/components/graph/graphDraw'
 import type { DragSource, DragTarget, RefBadge, WorktreeWipRow } from '@renderer/components/graph/graphTypes'
 import { useWorktreeWip } from '@renderer/state/worktreeWip'
@@ -23,7 +24,7 @@ import { useAuthorAvatars, useRepoPullRequests } from '@renderer/state/graphGitH
 import { openProposal } from '@renderer/state/actions/github'
 import { EmptyState } from '@renderer/ui/Misc'
 import { IconButton } from '@renderer/ui/Button'
-import { countLabel, fullDateTime, relativeTime } from '@renderer/util/format'
+import { fullDateTime, relativeTime } from '@renderer/util/format'
 
 /** The current time, updated once a minute, so relative dates stay honest. */
 export function useNow(intervalMs = 60_000): number {
@@ -67,8 +68,9 @@ function graphHeaderMenu(resetRefsWidth: () => void): MenuItem[] {
 export function GraphView() {
   const store = useRepoStore()
   const graphSettings = useApp((state) => state.settings.graph)
-  const commits = useRepo((state) => state.graphResults ?? state.commits)
+  const commits = useRepo((state) => state.commits)
   const graphResults = useRepo((state) => state.graphResults)
+  const graphSearching = useRepo((state) => state.graphSearching)
   const graphFilter = useRepo((state) => state.graphFilter)
   const graphFilterRegex = useRepo((state) => state.graphFilterRegex)
   const graphFilterError = useRepo((state) => state.graphFilterError)
@@ -116,13 +118,13 @@ export function GraphView() {
 
   const headSha = status && status.head.type !== 'unborn' ? status.head.sha : null
   const headName = status && (status.head.type === 'branch' || status.head.type === 'unborn') ? status.head.name : ''
-  const wipHead = !graphResults && status && !status.clean && headSha ? headSha : undefined
+  const wipHead = status && !status.clean && headSha ? headSha : undefined
 
   const stashBySha = useMemo(() => new Map(stashes.map((stash) => [stash.sha, stash])), [stashes])
 
   // A stash entry is drawn as a single node on its base commit; the internal commits that hold
   // its saved index and untracked files are hidden.
-  const { shown, topology } = useMemo(() => {
+  const { shown, topology, hiddenShas } = useMemo(() => {
     const hidden = new Set<Sha>()
     for (const commit of commits) {
       if (stashBySha.has(commit.sha)) {
@@ -136,6 +138,7 @@ export function GraphView() {
       topology: visible.map((commit) =>
         stashBySha.has(commit.sha) ? { sha: commit.sha, parents: commit.parents.slice(0, 1), stash: true } : commit,
       ),
+      hiddenShas: hidden,
     }
   }, [commits, stashBySha, graphSettings.showStashes])
 
@@ -264,7 +267,7 @@ export function GraphView() {
   // Uncommitted changes get their own row at the top, joined by a dashed line to the current branch's tip.
   const wipSelected = useRepo((state) => state.panelOpen && state.inspected === null)
   const wip = useMemo(() => {
-    if (graphResults || !status || status.clean) return null
+    if (!status || status.clean) return null
     const headRow = headSha ? layout.rows.findIndex((row) => row.sha === headSha) : -1
     const current = branches.find((branch) => branch.isLocal && (branch.isCurrent || branch.name === rebasing))
     const changes = { modified: 0, added: 0, deleted: 0, conflicted: 0 }
@@ -283,11 +286,11 @@ export function GraphView() {
       selected: wipSelected,
       changes,
     }
-  }, [graphResults, status, headSha, headName, layout, branches, colorOf, colorByLane, rebasing, wipSelected])
+  }, [status, headSha, headName, layout, branches, colorOf, colorByLane, rebasing, wipSelected])
 
   // Other checkouts with uncommitted changes, placed directly above their base commit.
   const showWorktreeWip = useApp((state) => state.settings.agents?.showWorktreeWip ?? true)
-  const worktreeWip = useWorktreeWip(path, showWorktreeWip && !graphResults, `${headSha}:${status?.files.length ?? 0}`)
+  const worktreeWip = useWorktreeWip(path, showWorktreeWip, `${headSha}:${status?.files.length ?? 0}`)
   const worktreeRows = useMemo<WorktreeWipRow[]>(
     () =>
       worktreeWip.map(({ checkout, session }) => {
@@ -307,8 +310,43 @@ export function GraphView() {
     [worktreeWip, layout, colorOf, colorByLane],
   )
 
+  const trimmedFilter = graphFilter.trim()
+  const searchActive = trimmedFilter !== ''
+  const searchKey = searchActive ? `${graphFilterRegex ? 're:' : ''}${trimmedFilter}` : ''
+  const compiledSearch = useMemo(() => compileCommitSearch(trimmedFilter, { regex: graphFilterRegex }), [trimmedFilter, graphFilterRegex])
+  const matchShas = useMemo(
+    () => collectGraphSearchMatches({ shown, compiled: compiledSearch, remoteResults: graphResults, commitsExhausted, hiddenShas }),
+    [shown, compiledSearch, graphResults, commitsExhausted, hiddenShas],
+  )
+  const matchSet = useMemo(() => (searchActive ? new Set(matchShas) : undefined), [searchActive, matchShas])
+  const shownIndexOf = useMemo(() => new Map(shown.map((commit, index) => [commit.sha, index] as const)), [shown])
+  const primarySha = selected[0]
+  const activeMatchIndex = primarySha ? matchShas.indexOf(primarySha) : -1
+
+  // Automatically focus the first matching commit when a new search expression produces matches,
+  // without resetting selection when background results expand the same active query.
+  const lastAutoFocusedKeyRef = useRef(searchActive && primarySha && matchShas.includes(primarySha) ? searchKey : '')
   useEffect(() => {
-    if (searchRequests > 0) searchBox.current?.focus()
+    if (!searchActive) {
+      lastAutoFocusedKeyRef.current = ''
+      return
+    }
+    if (lastAutoFocusedKeyRef.current === searchKey || matchShas.length === 0) return
+    lastAutoFocusedKeyRef.current = searchKey
+    store.getState().focusCommit(matchShas[0])
+  }, [searchActive, searchKey, matchShas, store])
+
+  const stepMatch = (delta: 1 | -1): void => {
+    const nextSha = stepGraphSearchMatch({ matchShas, primarySha, shownIndexOf, delta })
+    if (nextSha) store.getState().focusCommit(nextSha)
+  }
+
+  const seenSearchRequests = useRef(searchRequests)
+  useEffect(() => {
+    if (searchRequests === seenSearchRequests.current) return
+    seenSearchRequests.current = searchRequests
+    searchBox.current?.focus()
+    searchBox.current?.select()
   }, [searchRequests])
 
   // The graph draws each commit as its author's avatar unless the graph is hidden or compact mode is active.
@@ -328,37 +366,90 @@ export function GraphView() {
   return (
     <div className="og-graph">
       <div className="og-graph__bar">
-        <div className={cx('og-graph__search-wrap', graphFilter && 'og-graph__search-wrap--clearable')}>
-          <Search className="og-graph__search-icon" aria-hidden />
-          <input
-            ref={searchBox}
-            className={cx('og-input og-graph__search', graphFilterError && 'og-input--invalid')}
-            placeholder={graphFilterRegex ? 'Regex search commits…' : 'Search commits…'}
-            aria-label="Search commits"
-            aria-invalid={Boolean(graphFilterError) || undefined}
-            value={graphFilter}
-            onChange={(event) => void setGraphFilter(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === 'Escape' && graphFilter !== '') {
-                event.stopPropagation()
-                void setGraphFilter('')
-              }
-            }}
-          />
-          <div className="og-graph__search-actions">
-            {graphFilter && <IconButton icon={X} label="Clear search" size="sm" onClick={() => void setGraphFilter('')} />}
-            <button
-              type="button"
-              className={cx('og-wip__filter-toggle', graphFilterRegex && 'og-wip__filter-toggle--active')}
-              data-testid="graph-search-regex"
-              aria-label="Use regular expression"
-              aria-pressed={graphFilterRegex}
-              data-tip="Use regular expression (glob like feat*, *@domain.com and /regex/i also work)"
-              onClick={() => void setGraphFilterRegex(!graphFilterRegex)}
-            >
-              <Regex aria-hidden />
-            </button>
+        <div className="og-graph__search-group">
+          <div className="og-graph__search-wrap">
+            <Search className="og-graph__search-icon" aria-hidden />
+            <input
+              ref={searchBox}
+              className={cx('og-input og-graph__search', graphFilterError && 'og-input--invalid')}
+              placeholder={graphFilterRegex ? 'Regex search commits…' : 'Search commits…'}
+              aria-label="Search commits"
+              aria-invalid={Boolean(graphFilterError) || undefined}
+              value={graphFilter}
+              onChange={(event) => void setGraphFilter(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.nativeEvent.isComposing) return
+                if (event.key === 'Escape' && graphFilter !== '') {
+                  event.preventDefault()
+                  event.stopPropagation()
+                  void setGraphFilter('')
+                } else if (event.key === 'Enter' && searchActive) {
+                  event.preventDefault()
+                  stepMatch(event.shiftKey ? -1 : 1)
+                } else if (event.key === 'ArrowDown' && searchActive && matchShas.length > 0) {
+                  event.preventDefault()
+                  stepMatch(1)
+                } else if (event.key === 'ArrowUp' && searchActive && matchShas.length > 0) {
+                  event.preventDefault()
+                  stepMatch(-1)
+                }
+              }}
+            />
+            <div className="og-graph__search-actions">
+              <button
+                type="button"
+                className={cx('og-wip__filter-toggle', graphFilterRegex && 'og-wip__filter-toggle--active')}
+                data-testid="graph-search-regex"
+                aria-label="Use regular expression"
+                aria-pressed={graphFilterRegex}
+                data-tip="Use regular expression (glob like feat*, *@domain.com and /regex/i also work)"
+                onClick={() => void setGraphFilterRegex(!graphFilterRegex)}
+              >
+                <Regex aria-hidden />
+              </button>
+            </div>
           </div>
+          {graphFilter !== '' && (
+            <div className="og-graph__search-nav" data-testid="graph-search-nav">
+              {searchActive && !graphFilterError && (
+                <>
+                  <span
+                    className={cx('og-graph__search-count', matchShas.length === 0 && !graphSearching && 'og-graph__search-count--empty')}
+                    data-testid="search-summary"
+                    aria-live="polite"
+                  >
+                    {formatSearchMatchCounter({ activeIndex: activeMatchIndex, total: matchShas.length, searching: graphSearching })}
+                  </span>
+                  <IconButton
+                    icon={ArrowUp}
+                    label="Previous match"
+                    tip="Previous match (Shift+Enter or ↑)"
+                    size="sm"
+                    disabled={matchShas.length === 0}
+                    onClick={() => stepMatch(-1)}
+                    data-testid="graph-search-prev"
+                  />
+                  <IconButton
+                    icon={ArrowDown}
+                    label="Next match"
+                    tip="Next match (Enter or ↓)"
+                    size="sm"
+                    disabled={matchShas.length === 0}
+                    onClick={() => stepMatch(1)}
+                    data-testid="graph-search-next"
+                  />
+                </>
+              )}
+              <IconButton
+                icon={X}
+                label="Clear search"
+                tip="Clear search (Esc)"
+                size="sm"
+                onClick={() => void setGraphFilter('')}
+                data-testid="graph-search-clear"
+              />
+            </div>
+          )}
         </div>
         <button
           type="button"
@@ -375,24 +466,18 @@ export function GraphView() {
           <GitBranch className="og-chip__icon" aria-hidden />
           Auto
         </button>
-        {!graphResults && !visibility.auto && (visibility.solo.length > 0 || visibility.hidden.length > 0) && (
+        {!visibility.auto && (visibility.solo.length > 0 || visibility.hidden.length > 0) && (
           <button type="button" className="og-chip" data-testid="graph-ref-filter" onClick={() => showAllRefs(store)}>
             {visibility.solo.length > 0 ? 'Solo mode' : 'Some refs hidden'} · Show all
           </button>
         )}
-        {graphFilterError ? (
+        {graphFilterError && (
           <span className="og-graph__results og-graph__results--error" role="status" data-testid="graph-search-error">
             Invalid regular expression: {graphFilterError}
           </span>
-        ) : (
-          graphResults && (
-            <span className="og-graph__results" data-testid="search-summary">
-              {graphResults.length === 0 ? 'No matching commits' : countLabel(graphResults.length, 'matching commit')}
-            </span>
-          )
         )}
         {loadingCommits && <span className="og-graph__results">Loading…</span>}
-        {!graphResults && !commitsExhausted && !loadingCommits && <span className="og-graph__results og-faint">Scroll for more</span>}
+        {!commitsExhausted && !loadingCommits && <span className="og-graph__results og-faint">Scroll for more</span>}
       </div>
       <div
         className="og-graph__canvas"
@@ -491,17 +576,11 @@ export function GraphView() {
           }}
           onDrop={(source: DragSource, target: DragTarget) => void handleDrop(store, source, target)}
           onLoadMore={() => void store.getState().loadMoreCommits()}
-          scrollResetKey={`${graphFilterRegex ? 're:' : ''}${graphFilter.trim()}`}
+          searchMatches={matchSet}
           emptyState={
-            graphFilterError ? (
-              <EmptyState icon={GitCommitHorizontal} title="Invalid regular expression">
-                {graphFilterError}
-              </EmptyState>
-            ) : (
-              <EmptyState icon={GitCommitHorizontal} title={graphFilter ? `No commits match "${graphFilter.trim()}"` : 'No commits yet'}>
-                {!graphFilter && 'Stage files and make the first commit to start the history.'}
-              </EmptyState>
-            )
+            <EmptyState icon={GitCommitHorizontal} title="No commits yet">
+              Stage files and make the first commit to start the history.
+            </EmptyState>
           }
         />
       </div>

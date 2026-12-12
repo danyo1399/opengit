@@ -502,6 +502,8 @@ export interface CommitSearchQuery {
   query?: string
   /** Interpret `query` as a case-insensitive regular expression. */
   regex?: boolean
+  /** Revisions/ref selectors to search within; defaults to `--all`. */
+  refs?: readonly string[]
   text?: string
   author?: string
   /** Full or abbreviated sha. */

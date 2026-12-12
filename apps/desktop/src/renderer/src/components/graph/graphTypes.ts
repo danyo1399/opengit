@@ -133,5 +133,7 @@ export interface CommitGraphProps {
   emptyState?: ReactNode
   /** Changing this value scrolls the graph back to the top (e.g. when a search filter changes). */
   scrollResetKey?: string | number
+  /** When defined, commit search highlighting is active: commits in the set match and all other rows dim. */
+  searchMatches?: ReadonlySet<Sha>
   className?: string
 }

@@ -75,7 +75,7 @@ export async function openCommitMenu(
   const multi = selected.length > 1
 
   if (multi) {
-    const shas = orderCommitShas(state.graphResults ?? state.commits, selected)
+    const shas = orderCommitShas(state.commits, selected)
     openMenuAt(event.clientX, event.clientY, [
       { label: `Cherry-pick ${selected.length} commits`, icon: <Cherry />, onSelect: () => void cherryPick(store, selected) },
       { label: `Revert ${selected.length} commits`, icon: <RotateCcw />, onSelect: () => void revertCommits(store, selected) },

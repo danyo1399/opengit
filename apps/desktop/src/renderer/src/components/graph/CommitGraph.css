@@ -165,6 +165,44 @@
   box-shadow: inset 0 0 0 2px var(--accent);
 }
 
+/* During commit search, non-matching rows dim their text columns while keeping graph lines and ref labels crisp. */
+.og-graph-row--dimmed .og-graph-row__message,
+.og-graph-row--dimmed .og-graph-row__author,
+.og-graph-row--dimmed .og-graph-row__date,
+.og-graph-row--dimmed .og-graph-row__sha {
+  opacity: 0.34;
+  transition: opacity 0.1s var(--ease);
+}
+
+.og-graph-row--dimmed:hover .og-graph-row__message,
+.og-graph-row--dimmed:hover .og-graph-row__author,
+.og-graph-row--dimmed:hover .og-graph-row__date,
+.og-graph-row--dimmed:hover .og-graph-row__sha {
+  opacity: 0.62;
+}
+
+.og-graph-row--dimmed.og-graph-row--selected .og-graph-row__message,
+.og-graph-row--dimmed.og-graph-row--selected .og-graph-row__author,
+.og-graph-row--dimmed.og-graph-row--selected .og-graph-row__date,
+.og-graph-row--dimmed.og-graph-row--selected .og-graph-row__sha,
+.og-graph-row--dimmed.og-graph-row--primary .og-graph-row__message,
+.og-graph-row--dimmed.og-graph-row--primary .og-graph-row__author,
+.og-graph-row--dimmed.og-graph-row--primary .og-graph-row__date,
+.og-graph-row--dimmed.og-graph-row--primary .og-graph-row__sha {
+  opacity: 0.72;
+}
+
+.og-graph-row--search-match .og-graph-row__author,
+.og-graph-row--search-match .og-graph-row__date,
+.og-graph-row--search-match .og-graph-row__sha {
+  color: var(--text);
+}
+
+.og-graph-row--search-match.og-graph-row--primary .og-graph-row__sha {
+  color: var(--text-strong);
+  font-weight: 600;
+}
+
 /* Over a commit's node, which is drawn on the canvas: hovering it says who wrote the commit. */
 .og-graph-row__node {
   position: absolute;

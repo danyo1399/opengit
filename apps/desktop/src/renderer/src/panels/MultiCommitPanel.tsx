@@ -39,7 +39,7 @@ function AuthorAvatar({ commit, url }: { commit: Commit; url: string | null | un
 export function MultiCommitPanel({ shas }: { shas: readonly string[] }) {
   const store = useRepoStore()
   const repoPath = useRepo((state) => state.path)
-  const history = useRepo((state) => state.graphResults ?? state.commits)
+  const history = useRepo((state) => state.commits)
   const view = useRepo((state) => state.view)
   const { ignoreWhitespace, contextLines } = useApp((state) => state.settings)
   const [files, setFiles] = useState<FileDiff[] | null>(null)

@@ -277,6 +277,7 @@ export function CommitGraph({
   onLoadMore,
   emptyState,
   scrollResetKey,
+  searchMatches,
   className,
 }: CommitGraphProps) {
   const scrollRef = useRef<HTMLDivElement>(null)
@@ -303,6 +304,7 @@ export function CommitGraph({
   const plan = useMemo(() => planGraphRows(layout, wip, worktrees), [layout, wip, worktrees])
   const totalRows = plan.rows.length
   const primary = selected.length > 0 ? selected[0] : undefined
+  const searchActive = searchMatches !== undefined
   const indexOf = useMemo(() => new Map(commits.map((commit, index) => [commit.sha, index] as const)), [commits])
   const selectedSet = useMemo(() => new Set(selected), [selected])
   const lanesWidth = laneAreaWidth(plan.laneCount, compact)
@@ -962,9 +964,14 @@ export function CommitGraph({
               return (
                 <div
                   key={`wt:${worktree.path}`}
-                  className={cx('og-graph-row og-graph-row--wip og-graph-row--worktree', active && 'og-graph-row--primary')}
+                  className={cx(
+                    'og-graph-row og-graph-row--wip og-graph-row--worktree',
+                    active && 'og-graph-row--primary',
+                    searchActive && 'og-graph-row--dimmed',
+                  )}
                   data-testid="graph-worktree-wip"
                   data-worktree={worktree.path}
+                  data-search-match={searchActive ? 'false' : undefined}
                   role="option"
                   aria-selected={active}
                   style={{ top }}
@@ -1001,9 +1008,14 @@ export function CommitGraph({
               return (
                 <div
                   key="wip"
-                  className={cx('og-graph-row og-graph-row--wip', wip.selected && 'og-graph-row--primary')}
+                  className={cx(
+                    'og-graph-row og-graph-row--wip',
+                    wip.selected && 'og-graph-row--primary',
+                    searchActive && 'og-graph-row--dimmed',
+                  )}
                   data-testid="graph-wip"
                   data-wip=""
+                  data-search-match={searchActive ? 'false' : undefined}
                   role="option"
                   aria-selected={Boolean(wip.selected)}
                   style={{ top }}
@@ -1029,6 +1041,7 @@ export function CommitGraph({
             const commit = commits[index]
             if (!commit) return null
             const state = commit.sha === primary ? 'primary' : selectedSet.has(commit.sha) ? 'selected' : 'none'
+            const searchState = !searchActive ? 'none' : searchMatches.has(commit.sha) ? 'match' : 'dimmed'
             return (
               <GraphRow
                 key={commit.sha}
@@ -1045,6 +1058,7 @@ export function CommitGraph({
                 nodeHit={nodeHit}
                 avatarUrl={avatars?.get(commit.author.email.toLowerCase()) ?? undefined}
                 state={state}
+                searchState={searchState}
                 drop={drop?.sha === commit.sha}
                 dropBranch={drop?.sha === commit.sha ? drop.branch : null}
                 overflowOpen={dragOverflowSha === commit.sha}
@@ -1121,6 +1135,7 @@ interface GraphRowProps {
   /** The author's avatar, where it is known. */
   avatarUrl?: string
   state: 'none' | 'selected' | 'primary'
+  searchState: 'none' | 'match' | 'dimmed'
   drop: boolean
   /** The branch label under a drag, when the drag is over this row. */
   dropBranch: string | null
@@ -1150,6 +1165,7 @@ const GraphRow = memo(function GraphRow({
   nodeHit,
   avatarUrl,
   state,
+  searchState,
   drop,
   dropBranch,
   overflowOpen,
@@ -1169,12 +1185,15 @@ const GraphRow = memo(function GraphRow({
         stash && 'og-graph-row--stash',
         state === 'selected' && 'og-graph-row--selected',
         state === 'primary' && 'og-graph-row--primary',
+        searchState === 'match' && 'og-graph-row--search-match',
+        searchState === 'dimmed' && 'og-graph-row--dimmed',
         drop && 'og-graph-row--drop',
       )}
       role="option"
       aria-selected={state !== 'none'}
       data-testid="graph-row"
       data-sha={commit.sha}
+      data-search-match={searchState === 'none' ? undefined : searchState === 'match' ? 'true' : 'false'}
       data-graph-stash={stash?.index}
       data-lane={lane}
       style={{ top }}

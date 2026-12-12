@@ -719,6 +719,22 @@ describe('searchCommits', () => {
     const empty = await createTempRepo()
     expect(await searchCommits(empty.repo, { query: 'ada@example.com' })).toEqual([])
   })
+
+  it('scopes searchCommits to provided refs and returns [] for empty refs', async () => {
+    const t = await createTempRepo()
+    await t.write('base.txt', 'base\n')
+    const base = await t.commit('fix: base commit')
+    const mainBranch = (await t.git(['branch', '--show-current'])).trim()
+    await t.git(['checkout', '-q', '-b', 'feature'])
+    await t.write('feature.txt', 'feature\n')
+    const feature = await t.commit('fix: feature commit')
+    await t.git(['checkout', '-q', mainBranch])
+
+    expect((await searchCommits(t.repo, { query: 'fix', refs: [mainBranch] })).map((c) => c.sha)).toEqual([base])
+    expect((await searchCommits(t.repo, { query: 'fix', refs: ['feature'] })).map((c) => c.sha)).toEqual([feature, base])
+    expect(await searchCommits(t.repo, { query: feature.slice(0, 7), refs: [mainBranch] })).toEqual([])
+    expect(await searchCommits(t.repo, { query: 'fix', refs: [] })).toEqual([])
+  })
 })
 
 describe('getLog with refs hidden from a selector', () => {

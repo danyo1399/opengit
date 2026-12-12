@@ -898,7 +898,7 @@ describe('committing and pushing, searching, and a tag on the remote', () => {
     expect(fixture.git(['status', '--porcelain']).trim()).toBe('')
   })
 
-  test('searches the commit history from the box above the graph', async () => {
+  test('searches the commit history by dimming non-matches and navigating results', async () => {
     const fixture = await createFixture(async (f) => {
       await f.write('a.txt', 'one\n')
       f.commit('Add the first file', '2026-11-01T10:00:00Z')
@@ -910,27 +910,65 @@ describe('committing and pushing, searching, and a tag on the remote', () => {
     const { page } = await open(fixture)
     const search = page.getByRole('textbox', { name: 'Search commits' })
     const rows = page.getByTestId('graph-row')
+    const matchedRows = page.locator('[data-testid="graph-row"][data-search-match="true"]')
+    const dimmedRows = page.locator('[data-testid="graph-row"][data-search-match="false"].og-graph-row--dimmed')
+    const primaryRow = page.locator('[data-testid="graph-row"].og-graph-row--primary')
     const summary = page.getByTestId('search-summary')
+    const prevBtn = page.getByTestId('graph-search-prev')
+    const nextBtn = page.getByTestId('graph-search-next')
     expect(await rows.count()).toBe(3)
 
-    // A word of a commit's message; the results replace the history, and say how many there are.
-    await search.fill('second')
-    await expect.poll(() => rows.count()).toBe(1)
-    await expect.poll(() => rows.first().innerText()).toContain('Add the second file')
-    expect(await summary.innerText()).toBe('1 matching commit')
+    // Matching keeps the full graph visible, dims non-matches, focuses the first match, and allows Up/Down & Enter navigation.
+    await search.fill('Add the')
+    await expect.poll(() => rows.count()).toBe(3)
+    await expect.poll(() => matchedRows.count()).toBe(2)
+    await expect.poll(() => dimmedRows.count()).toBe(1)
+    expect(await dimmedRows.first().innerText()).toContain('Fix the answer')
+    await expect.poll(() => summary.innerText()).toBe('1 of 2')
+    await expect.poll(() => primaryRow.innerText()).toContain('Add the second file')
+
+    // Next arrow moves to 2 of 2, then wraps back to 1 of 2; Prev wraps to 2 of 2.
+    await nextBtn.click()
+    await expect.poll(() => summary.innerText()).toBe('2 of 2')
+    await expect.poll(() => primaryRow.innerText()).toContain('Add the first file')
+    await nextBtn.click()
+    await expect.poll(() => summary.innerText()).toBe('1 of 2')
+    await expect.poll(() => primaryRow.innerText()).toContain('Add the second file')
+    await prevBtn.click()
+    await expect.poll(() => summary.innerText()).toBe('2 of 2')
+    await expect.poll(() => primaryRow.innerText()).toContain('Add the first file')
+
+    // Enter / Shift+Enter inside the search box also navigate results.
+    await search.focus()
+    await page.keyboard.press('Enter')
+    await expect.poll(() => summary.innerText()).toBe('1 of 2')
+    await page.keyboard.press('Shift+Enter')
+    await expect.poll(() => summary.innerText()).toBe('2 of 2')
+
+    // Single case-insensitive match.
     await search.fill('ANSWER')
-    await expect.poll(() => rows.first().innerText()).toContain('Fix the answer')
-    // Nothing matches.
+    await expect.poll(() => summary.innerText()).toBe('1 of 1')
+    await expect.poll(() => matchedRows.count()).toBe(1)
+    await expect.poll(() => dimmedRows.count()).toBe(2)
+    await expect.poll(() => primaryRow.innerText()).toContain('Fix the answer')
+
+    // Nothing matches: all rows dim and navigation arrows are disabled.
     await search.fill('nothing like this')
-    await expect.poll(() => rows.count()).toBe(0)
-    expect(await summary.innerText()).toBe('No matching commits')
-    // Cleared, the history is back.
+    await expect.poll(() => rows.count()).toBe(3)
+    await expect.poll(() => matchedRows.count()).toBe(0)
+    await expect.poll(() => dimmedRows.count()).toBe(3)
+    await expect.poll(() => summary.innerText()).toBe('No matches')
+    expect(await prevBtn.isDisabled()).toBe(true)
+    expect(await nextBtn.isDisabled()).toBe(true)
+
+    // Cleared, dimming and search summary are gone.
     await page.getByRole('button', { name: 'Clear search' }).click()
     await expect.poll(() => rows.count()).toBe(3)
+    await expect.poll(() => page.locator('[data-search-match]').count()).toBe(0)
     expect(await page.getByTestId('search-summary').count()).toBe(0)
   })
 
-  test('shows matching commits across worktrees even when the graph is scrolled down', async () => {
+  test('focuses matching commits across worktrees even when the graph is scrolled down', async () => {
     const fixture = await createFixture(async (f) => {
       await f.write('base.txt', '0\n')
       f.commit('Initial base commit', '2026-10-01T10:00:00Z')
@@ -953,42 +991,49 @@ describe('committing and pushing, searching, and a tag on the remote', () => {
       const hour = String(i % 24).padStart(2, '0')
       fixture.commit(`Main commit ${i}`, `2026-11-${day}T${hour}:00:00Z`)
     }
-    // Leave main dirty too: WIP rows should hide while commit search results are active.
+    // Leave main dirty too: WIP row stays visible and dims while search is active.
     await fixture.write('count.txt', 'dirty\n')
 
     const { page } = await open(fixture)
     const scroller = page.getByTestId('commit-graph')
     const search = page.getByRole('textbox', { name: 'Search commits' })
-    const rows = page.getByTestId('graph-row')
     const summary = page.getByTestId('search-summary')
+    const wipRow = page.getByTestId('graph-wip')
+    const primaryRow = page.locator('[data-testid="graph-row"].og-graph-row--primary')
 
-    // Scroll far down before searching, so the canvas sits at a large translateY offset.
-    await scroller.evaluate((el) => {
-      el.scrollTop = 900
-    })
-    await expect.poll(() => scroller.evaluate((el) => el.scrollTop)).toBeGreaterThan(500)
-
-    await search.fill('Let a worktree')
-    await expect.poll(() => summary.innerText()).toBe('1 matching commit')
-    await expect.poll(() => rows.count()).toBe(1)
+    // Scroll to the top first, then search for a commit near the bottom to verify auto-reveal into view.
     await expect.poll(() => scroller.evaluate((el) => el.scrollTop)).toBe(0)
-    expect(await rows.first().isVisible()).toBe(true)
-    expect(await rows.first().innerText()).toContain('Let a worktree commit be found')
-    expect(await page.getByTestId('graph-wip').count()).toBe(0)
+    await search.fill('Let a worktree')
+    await expect.poll(() => summary.innerText()).toBe('1 of 1')
+    await expect.poll(() => primaryRow.innerText()).toContain('Let a worktree commit be found')
+    await expect.poll(() => scroller.evaluate((el) => el.scrollTop)).toBeGreaterThan(500)
+    expect(await primaryRow.isVisible()).toBe(true)
 
-    // The summary text must stay clear of the search input box.
+    // Scroll back up to verify the WIP row stays visible and dimmed during search.
+    await scroller.evaluate((el) => {
+      el.scrollTop = 0
+    })
+    await wipRow.waitFor()
+    expect(await wipRow.getAttribute('class')).toContain('og-graph-row--dimmed')
+    expect(await wipRow.getAttribute('data-search-match')).toBe('false')
+
+    // The summary text and navigation controls must stay clear of the search input box.
     const searchBox = (await search.boundingBox())!
     const summaryBox = (await summary.boundingBox())!
     expect(summaryBox.x).toBeGreaterThan(searchBox.x + searchBox.width)
 
-    // Searching by abbreviated SHA finds the commit too.
+    // Searching by abbreviated SHA finds and focuses the commit too.
     await search.fill(linkedSha.slice(0, 7))
-    await expect.poll(() => rows.count()).toBe(1)
-    expect(await rows.first().innerText()).toContain('Let a worktree commit be found')
+    await expect.poll(() => summary.innerText()).toBe('1 of 1')
+    await expect.poll(() => primaryRow.innerText()).toContain('Let a worktree commit be found')
 
     await page.getByRole('button', { name: 'Clear search' }).click()
-    await expect.poll(() => rows.count()).toBeGreaterThan(5)
-    await expect.poll(() => page.getByTestId('graph-wip').count()).toBe(1)
+    await expect.poll(() => page.locator('[data-search-match]').count()).toBe(0)
+    await scroller.evaluate((el) => {
+      el.scrollTop = 0
+    })
+    await wipRow.waitFor()
+    await expect.poll(() => wipRow.getAttribute('class')).not.toContain('og-graph-row--dimmed')
   })
 
   test('searches commits by username, email, and commit hash with glob and regex expressions', async () => {
@@ -1004,57 +1049,65 @@ describe('committing and pushing, searching, and a tag on the remote', () => {
     const { page } = await open(fixture)
     const search = page.getByRole('textbox', { name: 'Search commits' })
     const rows = page.getByTestId('graph-row')
+    const matchedRows = page.locator('[data-testid="graph-row"][data-search-match="true"]')
+    const dimmedRows = page.locator('[data-testid="graph-row"][data-search-match="false"].og-graph-row--dimmed')
+    const primaryRow = page.locator('[data-testid="graph-row"].og-graph-row--primary')
     const summary = page.getByTestId('search-summary')
     expect(await rows.count()).toBe(3)
 
     // Username search
     await search.fill('Bob Builder')
-    await expect.poll(() => rows.count()).toBe(1)
-    await expect.poll(() => rows.first().innerText()).toContain('Add the second file')
+    await expect.poll(() => matchedRows.count()).toBe(1)
+    await expect.poll(() => primaryRow.innerText()).toContain('Add the second file')
 
     // Email search
     await search.fill('grace@navy.mil')
-    await expect.poll(() => rows.count()).toBe(1)
-    await expect.poll(() => rows.first().innerText()).toContain('Fix the third file')
+    await expect.poll(() => matchedRows.count()).toBe(1)
+    await expect.poll(() => primaryRow.innerText()).toContain('Fix the third file')
 
     // Commit hash substring and glob prefix
     await search.fill(secondSha.slice(0, 7))
-    await expect.poll(() => rows.count()).toBe(1)
-    await expect.poll(() => rows.first().innerText()).toContain('Add the second file')
+    await expect.poll(() => matchedRows.count()).toBe(1)
+    await expect.poll(() => primaryRow.innerText()).toContain('Add the second file')
 
     await search.fill(`${secondSha.slice(0, 5)}*`)
-    await expect.poll(() => rows.count()).toBe(1)
-    await expect.poll(() => rows.first().innerText()).toContain('Add the second file')
+    await expect.poll(() => matchedRows.count()).toBe(1)
+    await expect.poll(() => primaryRow.innerText()).toContain('Add the second file')
 
     // Glob expression with negation
     await search.fill('Add* !bob')
-    await expect.poll(() => rows.count()).toBe(1)
-    await expect.poll(() => rows.first().innerText()).toContain('Add the first file')
+    await expect.poll(() => matchedRows.count()).toBe(1)
+    await expect.poll(() => primaryRow.innerText()).toContain('Add the first file')
 
     // Glob matching email domain
     await search.fill('*@navy.mil')
-    await expect.poll(() => rows.count()).toBe(1)
-    await expect.poll(() => rows.first().innerText()).toContain('Fix the third file')
+    await expect.poll(() => matchedRows.count()).toBe(1)
+    await expect.poll(() => primaryRow.innerText()).toContain('Fix the third file')
 
-    // Inline regex literal
+    // Inline regex literal with multiple matches
     await search.fill('/second|third/i')
-    await expect.poll(() => rows.count()).toBe(2)
-    expect(await summary.innerText()).toBe('2 matching commits')
+    await expect.poll(() => matchedRows.count()).toBe(2)
+    await expect.poll(() => summary.innerText()).toBe('1 of 2')
 
     // Explicit regex mode toggle & invalid regex error feedback
     await page.getByTestId('graph-search-regex').click()
     await search.fill('^(Add|Fix).*file$')
-    await expect.poll(() => rows.count()).toBe(3)
+    await expect.poll(() => matchedRows.count()).toBe(3)
+    await expect.poll(() => summary.innerText()).toBe('1 of 3')
 
     await search.fill('[unclosed')
     await page.getByTestId('graph-search-error').waitFor()
     expect(await page.getByTestId('graph-search-error').innerText()).toContain('Invalid regular expression')
     expect(await search.inputValue()).toBe('[unclosed')
-    expect(await rows.count()).toBe(0)
+    expect(await rows.count()).toBe(3)
+    await expect.poll(() => dimmedRows.count()).toBe(3)
+    expect(await page.getByTestId('graph-search-prev').count()).toBe(0)
+    expect(await page.getByTestId('graph-search-next').count()).toBe(0)
 
     // Recover when cleared
     await page.getByRole('button', { name: 'Clear search' }).click()
     await expect.poll(() => rows.count()).toBe(3)
+    await expect.poll(() => page.locator('[data-search-match]').count()).toBe(0)
     expect(await page.getByTestId('graph-search-error').count()).toBe(0)
   })
 

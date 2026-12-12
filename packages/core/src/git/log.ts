@@ -194,8 +194,10 @@ export async function listRevRange(repo: Repo, range: string, options: { noMerge
 
 /** Search commit messages, authors, emails and shas; most recent first. */
 export async function searchCommits(repo: Repo, query: CommitSearchQuery): Promise<Commit[]> {
+  if (query.refs !== undefined && query.refs.length === 0) return []
   const expr = query.query?.trim() ?? ''
   const commits = new Map<Sha, Commit>()
+  const walkedRefs = query.refs ?? ['--all']
 
   if (expr !== '') {
     const compiled = compileCommitSearch(expr, { regex: query.regex })
@@ -208,45 +210,57 @@ export async function searchCommits(repo: Repo, query: CommitSearchQuery): Promi
       since: query.since,
       until: query.until,
     })
-    const out = await repo.run([
-      'log',
-      '-z',
-      '--date-order',
-      '--all',
-      ...(query.author || query.text ? ['--regexp-ignore-case', '--fixed-strings'] : []),
-      `--format=${COMMIT_FORMAT}`,
-      ...structured,
-    ])
+    const out = await runLog(
+      repo,
+      (walked) => [
+        'log',
+        '-z',
+        '--date-order',
+        ...walked,
+        ...(query.author || query.text ? ['--regexp-ignore-case', '--fixed-strings'] : []),
+        `--format=${COMMIT_FORMAT}`,
+        ...structured,
+      ],
+      walkedRefs,
+    )
     let at = 0
-    while (at < out.stdout.length) {
-      const end = out.stdout.indexOf('\0', at)
-      const record = end < 0 ? out.stdout.slice(at) : out.stdout.slice(at, end)
-      at = end < 0 ? out.stdout.length : end + 1
+    while (at < out.length) {
+      const end = out.indexOf('\0', at)
+      const record = end < 0 ? out.slice(at) : out.slice(at, end)
+      at = end < 0 ? out.length : end + 1
       const commit = parseCommitRecord(record)
       if (commit && compiled.matches(commit)) commits.set(commit.sha, commit)
     }
-    if (!query.regex && !query.text && !query.author && !query.since && !query.until && /^[0-9a-f]{4,64}$/i.test(expr)) {
+    if (!query.refs && !query.regex && !query.text && !query.author && !query.since && !query.until && /^[0-9a-f]{4,64}$/i.test(expr)) {
       for (const commit of await commitsWithPrefix(repo, expr)) commits.set(commit.sha, commit)
     }
-    for (const commit of await commitsWithPrefix(repo, query.sha)) commits.set(commit.sha, commit)
+    if (!query.refs) {
+      for (const commit of await commitsWithPrefix(repo, query.sha)) commits.set(commit.sha, commit)
+    }
     return [...commits.values()].sort((a, b) => b.commitDate - a.commitDate).slice(0, query.limit ?? Infinity)
   }
 
   if (query.text || query.author || query.since || query.until) {
-    const out = await repo.run([
-      'log',
-      '-z',
-      '--date-order',
-      '--all',
-      '--regexp-ignore-case',
-      // Searched text is literal: a bracket typed into a search box is not a regex.
-      '--fixed-strings',
-      `--format=${COMMIT_FORMAT}`,
-      ...filterArgs({ limit: query.limit, author: query.author, message: query.text, since: query.since, until: query.until }),
-    ])
-    for (const commit of parseCommits(out.stdout)) commits.set(commit.sha, commit)
+    const out = await runLog(
+      repo,
+      (walked) => [
+        'log',
+        '-z',
+        '--date-order',
+        ...walked,
+        '--regexp-ignore-case',
+        // Searched text is literal: a bracket typed into a search box is not a regex.
+        '--fixed-strings',
+        `--format=${COMMIT_FORMAT}`,
+        ...filterArgs({ limit: query.limit, author: query.author, message: query.text, since: query.since, until: query.until }),
+      ],
+      walkedRefs,
+    )
+    for (const commit of parseCommits(out)) commits.set(commit.sha, commit)
   }
-  for (const commit of await commitsWithPrefix(repo, query.sha)) commits.set(commit.sha, commit)
+  if (!query.refs) {
+    for (const commit of await commitsWithPrefix(repo, query.sha)) commits.set(commit.sha, commit)
+  }
   // Both lookups already come most recent first; the stable sort keeps that for equal dates.
   return [...commits.values()].sort((a, b) => b.commitDate - a.commitDate).slice(0, query.limit ?? Infinity)
 }
