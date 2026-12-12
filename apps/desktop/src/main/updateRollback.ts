@@ -5,10 +5,86 @@
  * previous version on failure, and suppresses automatic retry loops for the failed version.
  */
 import { execFile, spawn } from 'node:child_process'
-import { existsSync, mkdirSync, promises as fs, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import * as nodeFs from 'node:fs'
+import { createRequire } from 'node:module'
 import path from 'node:path'
 import { promisify } from 'node:util'
 import { logger, type Logger } from './log'
+
+export interface RollbackFsPromises {
+  mkdir: typeof nodeFs.promises.mkdir
+  writeFile: typeof nodeFs.promises.writeFile
+  rename: typeof nodeFs.promises.rename
+  rm: typeof nodeFs.promises.rm
+  cp: typeof nodeFs.promises.cp
+  copyFile: typeof nodeFs.promises.copyFile
+  chmod: typeof nodeFs.promises.chmod
+}
+
+export interface RollbackFs {
+  existsSync: typeof nodeFs.existsSync
+  mkdirSync: typeof nodeFs.mkdirSync
+  readFileSync: typeof nodeFs.readFileSync
+  renameSync: typeof nodeFs.renameSync
+  writeFileSync: typeof nodeFs.writeFileSync
+  promises: RollbackFsPromises
+}
+
+const RECURSIVE_RM_OPTIONS = {
+  recursive: true,
+  force: true,
+  maxRetries: 5,
+  retryDelay: 100,
+} as const
+
+let cachedDefaultRawFs: RollbackFs | null = null
+
+function hasRequiredRollbackFsMethods(candidate: unknown): candidate is RollbackFs {
+  if (!candidate || typeof candidate !== 'object') return false
+  const record = candidate as Partial<RollbackFs>
+  if (
+    typeof record.existsSync !== 'function' ||
+    typeof record.mkdirSync !== 'function' ||
+    typeof record.readFileSync !== 'function' ||
+    typeof record.renameSync !== 'function' ||
+    typeof record.writeFileSync !== 'function'
+  ) {
+    return false
+  }
+  const promises = record.promises as Partial<RollbackFsPromises> | undefined
+  if (!promises || typeof promises !== 'object') return false
+  return (
+    typeof promises.mkdir === 'function' &&
+    typeof promises.writeFile === 'function' &&
+    typeof promises.rename === 'function' &&
+    typeof promises.rm === 'function' &&
+    typeof promises.cp === 'function' &&
+    typeof promises.copyFile === 'function' &&
+    typeof promises.chmod === 'function'
+  )
+}
+
+/**
+ * Resolve Electron's unpatched `original-fs` lazily so `.asar` archives are treated
+ * as regular files rather than read-only virtual directories, falling back to `node:fs`
+ * when running outside Electron (e.g., Vitest unit tests).
+ */
+function getDefaultRawFs(): RollbackFs {
+  if (cachedDefaultRawFs) return cachedDefaultRawFs
+  try {
+    const req = createRequire(import.meta.url)
+    const moduleName = 'original-fs'
+    const loaded = req(moduleName) as unknown
+    if (hasRequiredRollbackFsMethods(loaded)) {
+      cachedDefaultRawFs = loaded
+      return loaded
+    }
+  } catch {
+    // Outside Electron (e.g., plain Node / Vitest), fall back to node:fs.
+  }
+  cachedDefaultRawFs = nodeFs
+  return nodeFs
+}
 
 const execFileAsync = promisify(execFile)
 const log = logger('updater-rollback')
@@ -125,6 +201,7 @@ export interface CreateUpdateRollbackManagerOptions {
   skipRelaunch?: boolean
   oldPid?: number
   log?: Logger
+  fs?: RollbackFs
 }
 
 function normalizeVersion(raw: string): string {
@@ -138,18 +215,28 @@ function reasonString(errorOrReason: unknown): string {
   return trimmed.length <= MAX_REASON_LENGTH ? trimmed : `${trimmed.slice(0, MAX_REASON_LENGTH - 1)}…`
 }
 
-function writeFileAtomicSync(targetPath: string, content: string, mode?: number): void {
-  mkdirSync(path.dirname(targetPath), { recursive: true })
+function writeFileAtomicSync(
+  targetPath: string,
+  content: string,
+  mode?: number,
+  rawFs: RollbackFs = getDefaultRawFs(),
+): void {
+  rawFs.mkdirSync(path.dirname(targetPath), { recursive: true })
   const tempPath = `${targetPath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`
-  writeFileSync(tempPath, content, mode !== undefined ? { encoding: 'utf8', mode } : 'utf8')
-  renameSync(tempPath, targetPath)
+  rawFs.writeFileSync(tempPath, content, mode !== undefined ? { encoding: 'utf8', mode } : 'utf8')
+  rawFs.renameSync(tempPath, targetPath)
 }
 
-async function writeFileAtomic(targetPath: string, content: string, mode?: number): Promise<void> {
-  await fs.mkdir(path.dirname(targetPath), { recursive: true })
+async function writeFileAtomic(
+  targetPath: string,
+  content: string,
+  mode?: number,
+  rawFs: RollbackFs = getDefaultRawFs(),
+): Promise<void> {
+  await rawFs.promises.mkdir(path.dirname(targetPath), { recursive: true })
   const tempPath = `${targetPath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`
-  await fs.writeFile(tempPath, content, mode !== undefined ? { encoding: 'utf8', mode } : 'utf8')
-  await fs.rename(tempPath, targetPath)
+  await rawFs.promises.writeFile(tempPath, content, mode !== undefined ? { encoding: 'utf8', mode } : 'utf8')
+  await rawFs.promises.rename(tempPath, targetPath)
 }
 
 function isPidAlive(pid: number): boolean {
@@ -220,9 +307,9 @@ export function resolveInstallTarget(input: {
 }
 
 /** Read and validate `configDir/update-rollback.json`, returning `null` if missing or corrupt. */
-export function readRollbackManifest(configDir: string): UpdateRollbackManifest | null {
+export function readRollbackManifest(configDir: string, rawFs: RollbackFs = getDefaultRawFs()): UpdateRollbackManifest | null {
   try {
-    const raw = readFileSync(path.join(configDir, UPDATE_ROLLBACK_MANIFEST_FILE), 'utf8')
+    const raw = rawFs.readFileSync(path.join(configDir, UPDATE_ROLLBACK_MANIFEST_FILE), 'utf8')
     const parsed = JSON.parse(raw) as Partial<UpdateRollbackManifest> | null
     if (!parsed || typeof parsed !== 'object') return null
     if (parsed.version !== 1 || !isValidStatus(parsed.status) || !isValidKind(parsed.kind)) return null
@@ -248,24 +335,36 @@ export function readRollbackManifest(configDir: string): UpdateRollbackManifest 
 }
 
 /** Atomically persist `configDir/update-rollback.json` synchronously. */
-export function writeRollbackManifestSync(configDir: string, manifest: UpdateRollbackManifest): void {
-  writeFileAtomicSync(path.join(configDir, UPDATE_ROLLBACK_MANIFEST_FILE), `${JSON.stringify(manifest, null, 2)}\n`)
+export function writeRollbackManifestSync(
+  configDir: string,
+  manifest: UpdateRollbackManifest,
+  rawFs: RollbackFs = getDefaultRawFs(),
+): void {
+  writeFileAtomicSync(path.join(configDir, UPDATE_ROLLBACK_MANIFEST_FILE), `${JSON.stringify(manifest, null, 2)}\n`, undefined, rawFs)
 }
 
 /** Atomically persist `configDir/update-rollback.json` asynchronously. */
-export async function writeRollbackManifest(configDir: string, manifest: UpdateRollbackManifest): Promise<void> {
-  await writeFileAtomic(path.join(configDir, UPDATE_ROLLBACK_MANIFEST_FILE), `${JSON.stringify(manifest, null, 2)}\n`)
+export async function writeRollbackManifest(
+  configDir: string,
+  manifest: UpdateRollbackManifest,
+  rawFs: RollbackFs = getDefaultRawFs(),
+): Promise<void> {
+  await writeFileAtomic(path.join(configDir, UPDATE_ROLLBACK_MANIFEST_FILE), `${JSON.stringify(manifest, null, 2)}\n`, undefined, rawFs)
 }
 
 /**
  * True when an update has a pending rollback backup and the current process is
  * running a version different from `previousVersion` (i.e. the newly installed update).
  */
-export function hasPendingUpdateRollback(configDir: string, currentVersion: string): boolean {
-  const manifest = readRollbackManifest(configDir)
+export function hasPendingUpdateRollback(
+  configDir: string,
+  currentVersion: string,
+  rawFs: RollbackFs = getDefaultRawFs(),
+): boolean {
+  const manifest = readRollbackManifest(configDir, rawFs)
   if (!manifest || manifest.status !== 'pending') return false
   if (normalizeVersion(currentVersion) === normalizeVersion(manifest.previousVersion)) return false
-  return existsSync(manifest.backupPath)
+  return rawFs.existsSync(manifest.backupPath)
 }
 
 /** Strip FUSE/AppImage and Electron wrapper environment variables before spawning the watchdog. */
@@ -692,9 +791,11 @@ export function triggerStartupRollback(
     env?: NodeJS.ProcessEnv
     skipRelaunch?: boolean
     triggerPid?: number
+    fs?: RollbackFs
   } = {},
 ): boolean {
-  const manifest = readRollbackManifest(configDir)
+  const rawFs = options.fs ?? getDefaultRawFs()
+  const manifest = readRollbackManifest(configDir, rawFs)
   if (!manifest || manifest.status !== 'pending') return false
   if (normalizeVersion(currentVersion) === normalizeVersion(manifest.previousVersion)) return false
 
@@ -709,17 +810,17 @@ export function triggerStartupRollback(
     notified: false,
   }
 
-  writeFileAtomicSync(path.join(rollbackDir, TRIGGER_FILE), `${JSON.stringify(rolledBackManifest, null, 2)}\n`)
+  writeFileAtomicSync(path.join(rollbackDir, TRIGGER_FILE), `${JSON.stringify(rolledBackManifest, null, 2)}\n`, undefined, rawFs)
   const trigPid = options.triggerPid ?? process.pid
-  writeFileAtomicSync(path.join(rollbackDir, TRIGGER_PID_FILE), `${trigPid}\n`)
+  writeFileAtomicSync(path.join(rollbackDir, TRIGGER_PID_FILE), `${trigPid}\n`, undefined, rawFs)
 
   if (options.spawnImmediate !== false && (!manifest.watchdogPid || !isPidAlive(manifest.watchdogPid))) {
     const platform = options.platform ?? process.platform
     const scriptName = platform === 'win32' ? 'watchdog.ps1' : 'watchdog.sh'
     const scriptPath = path.join(rollbackDir, scriptName)
-    if (!existsSync(scriptPath)) {
+    if (!rawFs.existsSync(scriptPath)) {
       const content = platform === 'win32' ? buildWindowsWatchdogScript() : buildPosixWatchdogScript()
-      writeFileAtomicSync(scriptPath, content, platform === 'win32' ? undefined : 0o755)
+      writeFileAtomicSync(scriptPath, content, platform === 'win32' ? undefined : 0o755, rawFs)
     }
     const env = buildWatchdogEnv(options.env ?? process.env, manifest, {
       configDir,
@@ -739,109 +840,121 @@ export function triggerStartupRollback(
   return true
 }
 
-async function copyMacBundle(src: string, dest: string): Promise<void> {
-  await fs.mkdir(path.dirname(dest), { recursive: true })
-  await fs.rm(dest, { recursive: true, force: true })
-  if (existsSync('/usr/bin/ditto')) {
+async function copyMacBundle(src: string, dest: string, rawFs: RollbackFs): Promise<void> {
+  await rawFs.promises.mkdir(path.dirname(dest), { recursive: true })
+  await rawFs.promises.rm(dest, RECURSIVE_RM_OPTIONS)
+  if (rawFs.existsSync('/usr/bin/ditto')) {
     await execFileAsync('/usr/bin/ditto', [src, dest])
     return
   }
-  await fs.cp(src, dest, { recursive: true, verbatimSymlinks: true })
+  await rawFs.promises.cp(src, dest, { recursive: true, verbatimSymlinks: true })
 }
 
-async function createInstallBackup(target: InstallTarget, backupPath: string): Promise<void> {
-  if (!existsSync(target.installPath)) {
+async function createInstallBackup(target: InstallTarget, backupPath: string, rawFs: RollbackFs): Promise<void> {
+  if (!rawFs.existsSync(target.installPath)) {
     throw new Error(`Installed application path does not exist: ${target.installPath}`)
   }
   if (target.kind === 'mac-app') {
-    await copyMacBundle(target.installPath, backupPath)
-    if (!existsSync(backupPath)) throw new Error('macOS bundle backup missing after copy')
+    await copyMacBundle(target.installPath, backupPath, rawFs)
+    if (!rawFs.existsSync(backupPath)) throw new Error('macOS bundle backup missing after copy')
     return
   }
   if (target.kind === 'appimage') {
-    await fs.mkdir(path.dirname(backupPath), { recursive: true })
-    await fs.copyFile(target.installPath, backupPath)
-    await fs.chmod(backupPath, 0o755).catch(() => undefined)
-    if (!existsSync(backupPath)) throw new Error('AppImage backup missing after copy')
+    await rawFs.promises.mkdir(path.dirname(backupPath), { recursive: true })
+    await rawFs.promises.copyFile(target.installPath, backupPath)
+    await rawFs.promises.chmod(backupPath, 0o755).catch(() => undefined)
+    if (!rawFs.existsSync(backupPath)) throw new Error('AppImage backup missing after copy')
     return
   }
-  await fs.mkdir(backupPath, { recursive: true })
-  await fs.cp(target.installPath, backupPath, { recursive: true, force: true })
-  if (!existsSync(backupPath)) throw new Error('Windows install directory backup missing after copy')
+  await rawFs.promises.mkdir(backupPath, { recursive: true })
+  await rawFs.promises.cp(target.installPath, backupPath, { recursive: true, force: true })
+  if (!rawFs.existsSync(backupPath)) throw new Error('Windows install directory backup missing after copy')
 }
 
-async function restoreInstallBackup(context: PendingInstallContext): Promise<void> {
-  if (!existsSync(context.backupPath)) {
+async function restoreInstallBackup(context: PendingInstallContext, rawFs: RollbackFs): Promise<void> {
+  if (!rawFs.existsSync(context.backupPath)) {
     throw new Error(`Backup does not exist at ${context.backupPath}`)
   }
 
   if (context.kind === 'mac-app') {
     const execMarker = path.posix.join(context.installPath, 'Contents', 'MacOS')
-    if (existsSync(context.installPath) && existsSync(execMarker) && existsSync(context.launchPath)) {
+    if (rawFs.existsSync(context.installPath) && rawFs.existsSync(execMarker) && rawFs.existsSync(context.launchPath)) {
       return
     }
     const stage = `${context.installPath}.restoring.${process.pid}`
     const broken = `${context.installPath}.failed.${process.pid}`
-    await fs.rm(stage, { recursive: true, force: true })
-    await fs.rm(broken, { recursive: true, force: true })
-    await copyMacBundle(context.backupPath, stage)
-    if (existsSync(context.installPath)) {
-      await fs.rename(context.installPath, broken)
+    await rawFs.promises.rm(stage, RECURSIVE_RM_OPTIONS)
+    await rawFs.promises.rm(broken, RECURSIVE_RM_OPTIONS)
+    await copyMacBundle(context.backupPath, stage, rawFs)
+    if (rawFs.existsSync(context.installPath)) {
+      await rawFs.promises.rename(context.installPath, broken)
     }
     try {
-      await fs.rename(stage, context.installPath)
+      await rawFs.promises.rename(stage, context.installPath)
     } catch (error) {
-      if (existsSync(broken) && !existsSync(context.installPath)) {
-        await fs.rename(broken, context.installPath).catch(() => undefined)
+      if (rawFs.existsSync(broken) && !rawFs.existsSync(context.installPath)) {
+        await rawFs.promises.rename(broken, context.installPath).catch(() => undefined)
       }
-      await fs.rm(stage, { recursive: true, force: true }).catch(() => undefined)
+      await rawFs.promises.rm(stage, RECURSIVE_RM_OPTIONS).catch(() => undefined)
       throw error
     }
-    await fs.rm(broken, { recursive: true, force: true }).catch(() => undefined)
+    await rawFs.promises.rm(broken, RECURSIVE_RM_OPTIONS).catch(() => undefined)
     return
   }
 
   if (context.kind === 'appimage') {
     let updatedPath = context.updatedInstallPath
-    if (!updatedPath && existsSync(context.updatedPathFile)) {
-      updatedPath = readFileSync(context.updatedPathFile, 'utf8').trim() || undefined
+    if (!updatedPath && rawFs.existsSync(context.updatedPathFile)) {
+      updatedPath = rawFs.readFileSync(context.updatedPathFile, 'utf8').trim() || undefined
     }
     if (updatedPath && updatedPath !== context.installPath) {
-      await fs.rm(updatedPath, { force: true }).catch(() => undefined)
+      await rawFs.promises.rm(updatedPath, { force: true, maxRetries: 5, retryDelay: 100 }).catch(() => undefined)
     }
-    if (existsSync(context.installPath) && !updatedPath) {
+    if (rawFs.existsSync(context.installPath) && !updatedPath) {
       return
     }
     const stage = `${context.installPath}.restoring.${process.pid}`
-    await fs.mkdir(path.dirname(context.installPath), { recursive: true })
-    await fs.copyFile(context.backupPath, stage)
-    await fs.chmod(stage, 0o755).catch(() => undefined)
-    await fs.rename(stage, context.installPath)
+    await rawFs.promises.mkdir(path.dirname(context.installPath), { recursive: true })
+    await rawFs.promises.copyFile(context.backupPath, stage)
+    await rawFs.promises.chmod(stage, 0o755).catch(() => undefined)
+    await rawFs.promises.rename(stage, context.installPath)
     return
   }
 
   // Windows NSIS: restore only when install dir or executable was removed/damaged.
-  if (existsSync(context.installPath) && existsSync(context.launchPath)) {
+  if (rawFs.existsSync(context.installPath) && rawFs.existsSync(context.launchPath)) {
     return
   }
-  await fs.mkdir(context.installPath, { recursive: true })
-  await fs.cp(context.backupPath, context.installPath, { recursive: true, force: true })
+  await rawFs.promises.mkdir(context.installPath, { recursive: true })
+  await rawFs.promises.cp(context.backupPath, context.installPath, { recursive: true, force: true })
 }
 
 /** Build a rollback manager bound to `configDir` and the current platform install target. */
 export function createUpdateRollbackManager(options: CreateUpdateRollbackManagerOptions): UpdateRollbackManager {
   const logTarget = options.log ?? log
+  const rawFs = options.fs ?? getDefaultRawFs()
   const waitExitSec = options.waitExitSec ?? DEFAULT_WAIT_EXIT_SEC
   const timeoutSec = options.timeoutSec ?? DEFAULT_TIMEOUT_SEC
   const pollIntervalSec = options.pollIntervalSec ?? DEFAULT_POLL_INTERVAL_SEC
   const skipRelaunch = Boolean(options.skipRelaunch)
   const oldPid = options.oldPid ?? process.pid
   const rollbackDir = path.join(options.configDir, UPDATE_ROLLBACK_DIR)
+  let activeCleanup: Promise<void> | null = null
 
-  const cleanupRollbackDirAsync = (): void => {
-    void fs.rm(rollbackDir, { recursive: true, force: true }).catch((error: unknown) => {
-      logTarget.warn('failed to clean up rollback directory', { rollbackDir, error })
-    })
+  const cleanupRollbackDirAsync = (): Promise<void> => {
+    if (activeCleanup) return activeCleanup
+    const cleanup = rawFs.promises
+      .rm(rollbackDir, RECURSIVE_RM_OPTIONS)
+      .catch((error: unknown) => {
+        logTarget.warn('failed to clean up rollback directory', { rollbackDir, error })
+      })
+      .finally(() => {
+        if (activeCleanup === cleanup) {
+          activeCleanup = null
+        }
+      })
+    activeCleanup = cleanup
+    return cleanup
   }
 
   return {
@@ -860,10 +973,13 @@ export function createUpdateRollbackManager(options: CreateUpdateRollbackManager
       const backupName = target.kind === 'mac-app' ? path.posix.basename(target.installPath) : target.kind === 'appimage' ? path.posix.basename(target.installPath) : 'app'
       const backupPath = path.join(rollbackDir, BACKUP_SUBDIR, backupName)
 
-      await fs.rm(rollbackDir, { recursive: true, force: true })
-      await fs.mkdir(path.join(rollbackDir, BACKUP_SUBDIR), { recursive: true })
+      if (activeCleanup) {
+        await activeCleanup.catch(() => undefined)
+      }
+      await rawFs.promises.rm(rollbackDir, RECURSIVE_RM_OPTIONS)
+      await rawFs.promises.mkdir(path.join(rollbackDir, BACKUP_SUBDIR), { recursive: true })
 
-      await createInstallBackup(target, backupPath)
+      await createInstallBackup(target, backupPath, rawFs)
 
       const startedAt = Date.now()
       const baseManifest: UpdateRollbackManifest = {
@@ -895,13 +1011,13 @@ export function createUpdateRollbackManager(options: CreateUpdateRollbackManager
         notified: false,
       }
 
-      await writeFileAtomic(path.join(rollbackDir, TIMEOUT_MANIFEST_FILE), `${JSON.stringify(timeoutManifest, null, 2)}\n`)
-      await writeFileAtomic(path.join(rollbackDir, FAILED_MANIFEST_FILE), `${JSON.stringify(failedManifest, null, 2)}\n`)
+      await writeFileAtomic(path.join(rollbackDir, TIMEOUT_MANIFEST_FILE), `${JSON.stringify(timeoutManifest, null, 2)}\n`, undefined, rawFs)
+      await writeFileAtomic(path.join(rollbackDir, FAILED_MANIFEST_FILE), `${JSON.stringify(failedManifest, null, 2)}\n`, undefined, rawFs)
 
       const scriptName = options.platform === 'win32' ? 'watchdog.ps1' : 'watchdog.sh'
       const scriptPath = path.join(rollbackDir, scriptName)
       const scriptContent = options.platform === 'win32' ? buildWindowsWatchdogScript() : buildPosixWatchdogScript()
-      await writeFileAtomic(scriptPath, scriptContent, options.platform === 'win32' ? undefined : 0o755)
+      await writeFileAtomic(scriptPath, scriptContent, options.platform === 'win32' ? undefined : 0o755, rawFs)
 
       const watchdogEnv = buildWatchdogEnv(options.env, baseManifest, {
         configDir: options.configDir,
@@ -917,7 +1033,7 @@ export function createUpdateRollbackManager(options: CreateUpdateRollbackManager
         ...baseManifest,
         ...(watchdogPid !== undefined ? { watchdogPid } : {}),
       }
-      await writeRollbackManifest(options.configDir, manifest)
+      await writeRollbackManifest(options.configDir, manifest, rawFs)
 
       return {
         manifest,
@@ -936,7 +1052,7 @@ export function createUpdateRollbackManager(options: CreateUpdateRollbackManager
     noteUpdatedInstallPath(context: PendingInstallContext, newPath: string): void {
       context.updatedInstallPath = newPath
       try {
-        writeFileAtomicSync(context.updatedPathFile, `${newPath}\n`)
+        writeFileAtomicSync(context.updatedPathFile, `${newPath}\n`, undefined, rawFs)
       } catch (error) {
         logTarget.warn('failed to record updated AppImage path', { newPath, error })
       }
@@ -947,7 +1063,7 @@ export function createUpdateRollbackManager(options: CreateUpdateRollbackManager
       reason: string,
     ): Promise<{ restored: boolean; restoreError?: string }> {
       try {
-        writeFileAtomicSync(context.cancelPath, '1\n')
+        writeFileAtomicSync(context.cancelPath, '1\n', undefined, rawFs)
       } catch (error) {
         logTarget.warn('failed to write rollback cancel marker', { error })
       }
@@ -955,7 +1071,7 @@ export function createUpdateRollbackManager(options: CreateUpdateRollbackManager
       let restored = true
       let restoreError: string | undefined
       try {
-        await restoreInstallBackup(context)
+        await restoreInstallBackup(context, rawFs)
       } catch (error) {
         restored = false
         restoreError = reasonString(error)
@@ -972,29 +1088,34 @@ export function createUpdateRollbackManager(options: CreateUpdateRollbackManager
         notified: true,
       }
       try {
-        await writeRollbackManifest(options.configDir, nextManifest)
+        await writeRollbackManifest(options.configDir, nextManifest, rawFs)
       } catch (error) {
         logTarget.warn('failed to update rollback manifest after install failure', { error })
       }
 
-      await fs.rm(context.rollbackDir, { recursive: true, force: true }).catch(() => undefined)
+      await rawFs.promises.rm(context.rollbackDir, RECURSIVE_RM_OPTIONS).catch((error: unknown) => {
+        logTarget.warn('failed to clean up rollback directory after install failure', {
+          rollbackDir: context.rollbackDir,
+          error,
+        })
+      })
       return { restored, ...(restoreError ? { restoreError } : {}) }
     },
 
     reconcileOnStartup(currentVersion: string): StartupReconcileResult {
       const normalizedCurrent = normalizeVersion(currentVersion)
-      const manifest = readRollbackManifest(options.configDir)
+      const manifest = readRollbackManifest(options.configDir, rawFs)
       if (!manifest) {
-        if (existsSync(rollbackDir)) cleanupRollbackDirAsync()
+        if (rawFs.existsSync(rollbackDir)) void cleanupRollbackDirAsync()
         return { kind: 'none' }
       }
 
       if (manifest.status === 'rolled-back') {
-        if (existsSync(rollbackDir)) cleanupRollbackDirAsync()
+        if (rawFs.existsSync(rollbackDir)) void cleanupRollbackDirAsync()
         const failedVersion = manifest.failedVersion ?? manifest.targetVersion
         if (!manifest.notified) {
           try {
-            writeRollbackManifestSync(options.configDir, { ...manifest, notified: true })
+            writeRollbackManifestSync(options.configDir, { ...manifest, notified: true }, rawFs)
           } catch (error) {
             logTarget.warn('failed to mark rollback manifest as notified', { error })
           }
@@ -1013,7 +1134,7 @@ export function createUpdateRollbackManager(options: CreateUpdateRollbackManager
         const failedVersion = manifest.failedVersion ?? manifest.targetVersion
         if (!manifest.notified) {
           try {
-            writeRollbackManifestSync(options.configDir, { ...manifest, notified: true })
+            writeRollbackManifestSync(options.configDir, { ...manifest, notified: true }, rawFs)
           } catch (error) {
             logTarget.warn('failed to mark rollback-failed manifest as notified', { error })
           }
@@ -1031,21 +1152,25 @@ export function createUpdateRollbackManager(options: CreateUpdateRollbackManager
       if (manifest.status === 'pending') {
         if (normalizedCurrent === normalizeVersion(manifest.previousVersion)) {
           try {
-            writeFileAtomicSync(path.join(rollbackDir, CANCEL_FILE), '1\n')
+            writeFileAtomicSync(path.join(rollbackDir, CANCEL_FILE), '1\n', undefined, rawFs)
           } catch {
             // Best-effort cancellation before cleanup.
           }
-          if (existsSync(rollbackDir)) cleanupRollbackDirAsync()
+          if (rawFs.existsSync(rollbackDir)) void cleanupRollbackDirAsync()
           const reason = `Update to ${manifest.targetVersion} did not complete — kept ${manifest.previousVersion}.`
           try {
-            writeRollbackManifestSync(options.configDir, {
-              ...manifest,
-              status: 'rolled-back',
-              failedVersion: manifest.targetVersion,
-              reason,
-              rolledBackAt: Date.now(),
-              notified: true,
-            })
+            writeRollbackManifestSync(
+              options.configDir,
+              {
+                ...manifest,
+                status: 'rolled-back',
+                failedVersion: manifest.targetVersion,
+                reason,
+                rolledBackAt: Date.now(),
+                notified: true,
+              },
+              rawFs,
+            )
           } catch (error) {
             logTarget.warn('failed to update stalled pending rollback manifest', { error })
           }
@@ -1066,26 +1191,35 @@ export function createUpdateRollbackManager(options: CreateUpdateRollbackManager
       }
 
       // 'confirmed' or 'cancelled'
-      if (existsSync(rollbackDir)) cleanupRollbackDirAsync()
+      if (rawFs.existsSync(rollbackDir)) void cleanupRollbackDirAsync()
       return { kind: 'none' }
     },
 
     async confirmHealthyStartup(currentVersion: string): Promise<void> {
-      const manifest = readRollbackManifest(options.configDir)
+      const manifest = readRollbackManifest(options.configDir, rawFs)
       if (!manifest || manifest.status !== 'pending') return
       if (normalizeVersion(currentVersion) === normalizeVersion(manifest.previousVersion)) return
 
       await writeFileAtomic(
         path.join(rollbackDir, HEALTH_FILE),
         `${JSON.stringify({ version: normalizeVersion(currentVersion), pid: process.pid, confirmedAt: Date.now() }, null, 2)}\n`,
+        undefined,
+        rawFs,
       )
-      await writeRollbackManifest(options.configDir, {
-        ...manifest,
-        status: 'confirmed',
-        confirmedAt: Date.now(),
-      })
+      await writeRollbackManifest(
+        options.configDir,
+        {
+          ...manifest,
+          status: 'confirmed',
+          confirmedAt: Date.now(),
+        },
+        rawFs,
+      )
       // Remove only the large backup now; keep health.json until the next startup so the watchdog sees it.
-      await fs.rm(path.join(rollbackDir, BACKUP_SUBDIR), { recursive: true, force: true }).catch(() => undefined)
+      const backupDir = path.join(rollbackDir, BACKUP_SUBDIR)
+      await rawFs.promises.rm(backupDir, RECURSIVE_RM_OPTIONS).catch((error: unknown) => {
+        logTarget.warn('failed to clean up rollback backup', { backupDir, error })
+      })
     },
 
     triggerStartupRollback(currentVersion: string, errorOrReason: unknown): boolean {
@@ -1093,6 +1227,7 @@ export function createUpdateRollbackManager(options: CreateUpdateRollbackManager
         platform: options.platform,
         env: options.env,
         skipRelaunch,
+        fs: rawFs,
       })
     },
   }
