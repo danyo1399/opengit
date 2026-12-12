@@ -1,0 +1,65 @@
+name: Bug report
+description: Report a bug in opengit
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Please include your **About opengit** system and application information below so we can reproduce and resolve the issue quickly.
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A clear and concise description of the bug.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: How can we reproduce the behavior?
+      placeholder: |
+        1. Open repository…
+        2. Click…
+        3. See error…
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What did you expect to happen instead?
+    validations:
+      required: false
+  - type: textarea
+    id: system-info
+    attributes:
+      label: System and application info
+      description: |
+        **Required.** Open **About opengit** (from the application menu, the version button in the bottom-right status bar, or **Preferences → About**), click **Copy to clipboard**, and paste the contents below.
+      placeholder: |
+        ### Application
+        - **Version:** 0.1.0
+        - **Install:** macOS App
+        - **Git:** git version 2.48.0 (/usr/bin/git)
+        - **Electron:** 45.5.0
+        - **Chromium:** 156.0.8078.109
+        - **Node:** 24.22.3
+        - **V8:** 13.6.0
+        - **Locale:** en-US
+        - **Appearance:** Dark · 100%
+
+        ### System
+        - **OS:** macOS 15.4.1 (Darwin 24.4.0)
+        - **Architecture:** arm64
+        - **CPU:** Apple M3 Max (16 cores)
+        - **Memory:** 64 GB
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or screenshots
+      description: Optional diagnostic log excerpts, error messages, or screenshots (please omit any tokens or private repository details).
+    validations:
+      required: false

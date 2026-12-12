@@ -34,6 +34,7 @@ import { editProfile, newProfile, openProfileWindow, removeProfile, switchProfil
 import { checkForUpdatesNow, promptUpdateAction, setAutoUpdateEnabled, setReceiveReleaseCandidatesEnabled } from '@renderer/state/actions/updater'
 import { AgentPluginList, PLUGINS_HINT } from '@renderer/panels/AgentPlugins'
 import { AiPreferences } from '@renderer/panels/AiPreferences'
+import { AboutContent } from '@renderer/shell/AboutContent'
 import '../styles/preferences.css'
 
 type SectionId = 'general' | 'profiles' | 'graph' | 'diffs' | 'git' | 'tools' | 'config' | 'hooks' | 'lfs' | 'gitflow' | 'conflict-prevention' | 'signing' | 'github' | 'azure' | 'jira' | 'ssh' | 'ai' | 'agents' | 'workspaces' | 'preview' | 'about'
@@ -1997,27 +1998,10 @@ function PreviewFeaturesSection() {
 
 function AboutSection({ info }: { info: AppInfo | null }) {
   if (!info) return null
-  const rows: [string, string][] = [
-    ['Version', info.version],
-    ['Git', `${info.git} (${info.gitPath})`],
-    ['Electron', info.electron],
-    ['Chromium', info.chrome],
-    ['Node', info.node],
-    ['Platform', info.platform],
-  ]
   return (
     <Page title="About">
       <p>A cross-platform Git client.</p>
-      <table className="og-about">
-        <tbody>
-          {rows.map(([name, value]) => (
-            <tr key={name}>
-              <th>{name}</th>
-              <td>{value}</td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
+      <AboutContent info={info} />
     </Page>
   )
 }

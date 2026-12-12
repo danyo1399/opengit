@@ -1056,13 +1056,40 @@
   color: var(--text-muted);
 }
 
+.og-about-content {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.og-about__section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.og-about__heading {
+  margin: 0;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--border-soft);
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
 .og-about {
+  width: 100%;
   border-collapse: collapse;
 }
 
 .og-about th {
+  width: 104px;
   padding: 3px 16px 3px 0;
   text-align: left;
+  vertical-align: top;
+  white-space: nowrap;
   font-weight: 500;
   color: var(--text-muted);
 }
@@ -1071,6 +1098,30 @@
   padding: 3px 0;
   font-family: var(--font-mono);
   font-size: var(--font-size-sm);
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.og-about__footer {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-soft);
+}
+
+.og-about__note {
+  margin: 0;
+  font-size: var(--font-size-sm);
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+
+.og-about__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
 }
 
 /* Status bar, along the bottom of the window */

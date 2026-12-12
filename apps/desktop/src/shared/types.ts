@@ -413,16 +413,37 @@ export type Platform = 'darwin' | 'win32' | 'linux'
 /** Component shown by the development gallery instead of the app. */
 export type Gallery = 'graph' | 'diff' | 'merge'
 
+export interface SystemInfo {
+  /** Human-readable operating system name and version, e.g. "macOS 15.4.1 (Darwin 24.4.0)". */
+  os: string
+  /** CPU architecture (with translation note if running under Rosetta), e.g. "arm64". */
+  arch: string
+  /** CPU model and logical core count, e.g. "Apple M3 Max (16 cores)". */
+  cpu: string
+  /** Total physical memory in bytes. */
+  memoryBytes: number
+  /** Default shell executable name (basename only, no personal paths), if known. */
+  shell?: string
+  /** Linux desktop environment / display server (e.g. "GNOME (wayland)"), if known. */
+  desktop?: string
+}
+
 export interface AppInfo {
   version: string
   electron: string
   node: string
   chrome: string
+  v8: string
   git: string
   gitPath: string
   platform: Platform
+  installKind: string
+  locale: string
+  packaged: boolean
   /** The user's home folder, for default locations. */
   homeDir: string
+  /** System and hardware information for diagnostics and bug reports. */
+  system: SystemInfo
   /** Set when the app was launched into the development gallery. */
   gallery?: Gallery
 }

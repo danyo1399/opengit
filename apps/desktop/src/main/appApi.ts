@@ -1,6 +1,6 @@
 import type { OpenDialogOptions, SaveDialogOptions } from 'electron'
 import { app, BrowserWindow, clipboard, dialog, shell } from 'electron'
-import { promises as fs } from 'node:fs'
+import { existsSync, promises as fs } from 'node:fs'
 import path from 'node:path'
 import type { AppApi } from '../shared/api'
 import { parseOpenTabs } from '../shared/openTabs'
@@ -23,6 +23,7 @@ import { agentPlugins, installAgentPlugin, uninstallAgentPlugin } from './agentP
 import { trustAgentWorkspace } from './agentTrust'
 import { showSystemNotification } from './notifications'
 import { appVersion } from './version'
+import { collectSystemInfo, detectInstallKind } from './systemInfo'
 import type { UpdaterHandle } from './updater'
 import { collectIgnoredPaths, copyPath, createDirectory, deletePath, listWorktreeDirectory, listWorktreeEntries, renamePath } from './fileExplorer'
 import { currentSender } from './rpc'
@@ -88,16 +89,32 @@ export function createAppApi(context: AppApiContext): AppApi {
 
   const api: AppApi = {
     async getInfo(): Promise<AppInfo> {
+      const systemVersion = typeof process.getSystemVersion === 'function' ? process.getSystemVersion() : ''
+      const runningUnderRosetta = Boolean(app.runningUnderARM64Translation)
+      const system = await collectSystemInfo({ runningUnderRosetta, systemVersion })
+      const installKind = detectInstallKind({
+        isPackaged: app.isPackaged,
+        platform: process.platform,
+        env: process.env,
+        execPath: process.execPath,
+        fileExists: existsSync,
+      })
+      const locale = app.getLocale?.() || ''
       return {
         version: appVersion(),
         electron: process.versions.electron ?? '',
         node: process.versions.node ?? '',
         chrome: process.versions.chrome ?? '',
+        v8: process.versions.v8 ?? '',
         git: context.git.version,
         gitPath: context.git.path,
         // Everything that is not macOS or Windows is handled like Linux.
         platform: process.platform === 'darwin' || process.platform === 'win32' ? process.platform : 'linux',
+        installKind,
+        locale,
+        packaged: app.isPackaged,
         homeDir: app.getPath('home'),
+        system,
         gallery: process.env.OPENGIT_GALLERY as Gallery | undefined,
       }
     },

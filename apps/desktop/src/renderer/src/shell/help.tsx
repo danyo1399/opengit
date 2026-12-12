@@ -5,6 +5,7 @@ import { useApp } from '@renderer/state/appStore'
 import { Kbd } from '@renderer/ui/Misc'
 import { prompt } from '@renderer/ui/prompt'
 import { SHORTCUTS, keysOf, splitCombo, type ShortcutGroup } from '@renderer/util/shortcuts'
+import { AboutContent } from './AboutContent'
 
 const GROUPS: ShortcutGroup[] = ['Repo Actions', 'Navigation', 'Command Palette', 'UI']
 
@@ -120,40 +121,13 @@ export function showShortcuts(): void {
   })
 }
 
-/** Version and tooling information. */
+/** Version, system, and tooling information. */
 export function showAbout(info: AppInfo): void {
   void prompt({
     title: 'About opengit',
     description: 'A cross-platform Git client.',
     hideSubmit: true,
-    body: (
-      <table className="og-about">
-        <tbody>
-          <tr>
-            <th>Version</th>
-            <td>{info.version}</td>
-          </tr>
-          <tr>
-            <th>Git</th>
-            <td>
-              {info.git} ({info.gitPath})
-            </td>
-          </tr>
-          <tr>
-            <th>Electron</th>
-            <td>{info.electron}</td>
-          </tr>
-          <tr>
-            <th>Node</th>
-            <td>{info.node}</td>
-          </tr>
-          <tr>
-            <th>Chromium</th>
-            <td>{info.chrome}</td>
-          </tr>
-        </tbody>
-      </table>
-    ),
+    body: <AboutContent info={info} />,
     onSubmit: () => undefined,
   })
 }

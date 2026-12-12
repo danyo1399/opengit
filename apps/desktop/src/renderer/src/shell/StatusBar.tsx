@@ -3,6 +3,7 @@ import { useState, type MouseEvent as ReactMouseEvent } from 'react'
 import { Copy, ExternalLink, Keyboard, Radio, RefreshCw, ScrollText, Square, ZoomIn } from 'lucide-react'
 import { useStore, type StoreApi } from 'zustand'
 import type { Remote, WorkingTreeStatus } from '@opengit/core'
+import { OPENGIT_GITHUB_URL } from '@shared/aboutInfo'
 import { ZOOM_LEVELS } from '@shared/settings'
 import { api, errorMessage } from '@renderer/api/client'
 import { buildPreviewUrl, isHtmlPath } from '@renderer/components/code/htmlUtils'
@@ -20,7 +21,7 @@ import { aheadBehind } from '@renderer/util/format'
 import { platform } from '@renderer/util/platform'
 import { showAbout, showShortcuts } from './help'
 
-export const OPENGIT_GITHUB_URL = 'https://github.com/danyo1399/opengit'
+export { OPENGIT_GITHUB_URL }
 
 /** GitHub Octocat mark sized to match `.og-icon-btn--sm` icons. */
 function GitHubMark() {

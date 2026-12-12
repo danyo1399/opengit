@@ -44,6 +44,69 @@ describe('the status bar', () => {
     await page.getByRole('dialog').getByRole('heading', { name: 'About opengit' }).waitFor()
   })
 
+  test('shows system and application info in About opengit, copies it to clipboard, and opens a pre-filled bug report', async () => {
+    app = await launchApp({ mockClipboard: true })
+    const { page } = app
+    await page.getByTestId('welcome-view').waitFor()
+
+    await page.getByTestId('status-version').click()
+    const dialog = page.getByRole('dialog')
+    await dialog.getByRole('heading', { name: 'About opengit' }).waitFor()
+
+    const appTable = dialog.getByTestId('about-application-table')
+    const sysTable = dialog.getByTestId('about-system-table')
+    const appText = await appTable.innerText()
+    const sysText = await sysTable.innerText()
+
+    for (const label of ['Version', 'Install', 'Git', 'Electron', 'Chromium', 'Node', 'V8', 'Locale', 'Appearance']) {
+      expect(appText).toContain(label)
+    }
+    for (const label of ['OS', 'Architecture', 'CPU', 'Memory']) {
+      expect(sysText).toContain(label)
+    }
+
+    const copyBtn = dialog.getByTestId('about-copy')
+    await copyBtn.click()
+    await expect.poll(() => copyBtn.innerText()).toBe('Copied')
+    await page.locator('.og-toast', { hasText: 'System info copied' }).waitFor()
+
+    const copiedResult = await page.evaluate(() => window.opengit.invoke<string>('app.readClipboardText', []))
+    if (!copiedResult.ok) throw new Error(copiedResult.error.message)
+    const copiedText = copiedResult.value
+    expect(copiedText).toContain('### Application')
+    expect(copiedText).toContain('- **Version:**')
+    expect(copiedText).toContain('- **Electron:**')
+    expect(copiedText).toContain('### System')
+    expect(copiedText).toContain('- **OS:**')
+    expect(copiedText).toContain('- **Architecture:**')
+    expect(copiedText).toContain('- **CPU:**')
+    expect(copiedText).toContain('- **Memory:**')
+
+    await dialog.getByTestId('about-report-bug').click()
+    const openedLinksPath = path.join(app.userDataDir, 'opened-links.txt')
+    await waitFor(
+      () => fs.readFile(openedLinksPath, 'utf8').catch(() => ''),
+      (content) => content.trim().length > 0,
+      'bug report URL to open externally',
+    )
+    const openedUrl = new URL((await fs.readFile(openedLinksPath, 'utf8')).trim().split('\n').at(-1)!)
+    expect(`${openedUrl.origin}${openedUrl.pathname}`).toBe('https://github.com/danyo1399/opengit/issues/new')
+    expect(openedUrl.searchParams.get('template')).toBe('bug_report.yml')
+    expect(openedUrl.searchParams.get('system-info')).toBe(copiedText)
+
+    await page.keyboard.press('Escape')
+    await waitFor(() => page.getByRole('dialog').count(), (count) => count === 0, 'the about dialog to close')
+
+    await page.getByRole('tablist', { name: 'Open repositories' }).getByRole('button', { name: 'Preferences', exact: true }).click()
+    await page.getByRole('navigation', { name: 'Preferences sections' }).getByRole('button', { name: 'About', exact: true }).click()
+    const prefAbout = page.getByTestId('preferences-about')
+    await prefAbout.waitFor()
+    await prefAbout.getByTestId('about-application-table').waitFor()
+    await prefAbout.getByTestId('about-system-table').waitFor()
+    await prefAbout.getByTestId('about-copy').waitFor()
+    await prefAbout.getByTestId('about-report-bug').waitFor()
+  })
+
   test('opens the GitHub repository from the footer link', async () => {
     app = await launchApp()
     const { page } = app
