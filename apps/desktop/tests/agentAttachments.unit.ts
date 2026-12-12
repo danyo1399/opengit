@@ -149,6 +149,50 @@ describe('git context attachments to agent chat', () => {
     ])
   })
 
+  it('prefers Gitflow develop over main and falls back to a remote-tracking default branch when no local copy exists', async () => {
+    const flowRepo = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-chat-branch-base-'))
+    const remoteRepo = `${flowRepo}-remote.git`
+    try {
+      git(flowRepo, ['init', '-b', 'main'])
+      await fs.writeFile(path.join(flowRepo, 'base.txt'), 'base\n')
+      git(flowRepo, ['add', 'base.txt'])
+      git(flowRepo, ['commit', '-m', 'Initial commit'])
+
+      git(flowRepo, ['checkout', '-b', 'develop'])
+      await fs.writeFile(path.join(flowRepo, 'dev.txt'), 'dev\n')
+      git(flowRepo, ['add', 'dev.txt'])
+      git(flowRepo, ['commit', '-m', 'Develop commit'])
+
+      git(flowRepo, ['checkout', '-b', 'feature/dev-work'])
+      await fs.writeFile(path.join(flowRepo, 'feat.txt'), 'feat\n')
+      git(flowRepo, ['add', 'feat.txt'])
+      git(flowRepo, ['commit', '-m', 'Feature commit'])
+      const featSha = git(flowRepo, ['rev-parse', 'HEAD'])
+
+      git(flowRepo, ['config', 'gitflow.branch.develop', 'develop'])
+      git(flowRepo, ['config', 'gitflow.branch.master', 'main'])
+
+      const gitflowRead = await readAttachments(sdk, [{ kind: 'branch', name: 'feature/dev-work', sha: featSha }], flowRepo)
+      expect(gitflowRead.text).toContain('Commits ahead of develop')
+      expect(gitflowRead.text).not.toContain('Commits ahead of main')
+
+      // Remove Gitflow config and local develop, keeping origin/develop as remote HEAD.
+      git(flowRepo, ['init', '--bare', remoteRepo])
+      git(flowRepo, ['remote', 'add', 'origin', remoteRepo])
+      git(flowRepo, ['push', 'origin', 'main', 'develop'])
+      git(flowRepo, ['symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/develop'])
+      git(flowRepo, ['config', '--unset', 'gitflow.branch.develop'])
+      git(flowRepo, ['config', '--unset', 'gitflow.branch.master'])
+      git(flowRepo, ['branch', '-D', 'develop'])
+
+      const remoteDefaultRead = await readAttachments(sdk, [{ kind: 'branch', name: 'feature/dev-work', sha: featSha }], flowRepo)
+      expect(remoteDefaultRead.text).toContain('Commits ahead of origin/develop')
+    } finally {
+      await fs.rm(remoteRepo, { recursive: true, force: true })
+      await fs.rm(flowRepo, { recursive: true, force: true })
+    }
+  })
+
   it('includes worktree path, branch, status, and uncommitted changes for an attached worktree', async () => {
     const read = await readAttachments(
       sdk,

@@ -93,13 +93,59 @@ async function prepareCommitContext(cwd: string, attachment: Extract<AgentGitCon
 }
 
 async function findBaseBranch(repo: core.Repo, branchName: string, ref: string): Promise<{ name: string; mergeBase: string } | null> {
-  const candidates = ['main', 'master', 'develop']
+  const [gitflow, remotes] = await Promise.all([
+    core.gitflowConfig(repo).catch(() => null),
+    core.listRemotes(repo).catch(() => []),
+  ])
+  const ordered = [...remotes].sort((a, b) => {
+    if (a.isDefault !== b.isDefault) return a.isDefault ? -1 : 1
+    if (a.name === 'origin') return -1
+    if (b.name === 'origin') return 1
+    return a.name.localeCompare(b.name)
+  })
+  const remoteDefaults = (
+    await Promise.all(
+      ordered.map(async (remote) => {
+        const name = await core.getDefaultBranch(repo, remote.name).catch(() => null)
+        return name ? { name, preferredRemote: remote.name } : null
+      }),
+    )
+  ).filter((entry): entry is { name: string; preferredRemote: string } => Boolean(entry))
+
+  const seen = new Set<string>()
+  const candidates: { name: string; preferredRemote?: string }[] = []
+  const addCandidate = (entry: { name: string; preferredRemote?: string } | null | undefined): void => {
+    if (!entry?.name || seen.has(entry.name)) return
+    seen.add(entry.name)
+    candidates.push(entry)
+  }
+  addCandidate(gitflow?.develop ? { name: gitflow.develop } : null)
+  for (const entry of remoteDefaults) addCandidate(entry)
+  addCandidate(gitflow?.main ? { name: gitflow.main } : null)
+  for (const name of ['main', 'master', 'develop']) addCandidate({ name })
+
   for (const candidate of candidates) {
-    if (candidate === branchName) continue
-    const candidateRef = await repo.text(['rev-parse', '--verify', `refs/heads/${candidate}^{commit}`]).catch(() => '')
-    if (!candidateRef) continue
-    const mergeBase = await repo.text(['merge-base', `refs/heads/${candidate}`, ref]).catch(() => '')
-    if (mergeBase) return { name: candidate, mergeBase }
+    if (candidate.name === branchName) continue
+    const localRef = `refs/heads/${candidate.name}`
+    const localSha = await repo.text(['rev-parse', '--verify', `${localRef}^{commit}`]).catch(() => '')
+    if (localSha) {
+      const mergeBase = await repo.text(['merge-base', localRef, ref]).catch(() => '')
+      if (mergeBase) return { name: candidate.name, mergeBase }
+      continue
+    }
+    const remotesToTry = [
+      ...(candidate.preferredRemote ? [candidate.preferredRemote] : []),
+      ...ordered.map((remote) => remote.name).filter((name) => name !== candidate.preferredRemote),
+    ]
+    for (const remoteName of remotesToTry) {
+      const remoteBranchName = `${remoteName}/${candidate.name}`
+      if (remoteBranchName === branchName) continue
+      const remoteRef = `refs/remotes/${remoteName}/${candidate.name}`
+      const remoteSha = await repo.text(['rev-parse', '--verify', `${remoteRef}^{commit}`]).catch(() => '')
+      if (!remoteSha) continue
+      const mergeBase = await repo.text(['merge-base', remoteRef, ref]).catch(() => '')
+      if (mergeBase) return { name: remoteBranchName, mergeBase }
+    }
   }
   const headBranch = await repo.text(['symbolic-ref', '--short', 'HEAD']).catch(() => '')
   if (headBranch && headBranch !== branchName) {

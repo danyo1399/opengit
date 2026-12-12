@@ -3,8 +3,9 @@
  * GitLab or Azure DevOps, and with its issues: check-out, creation, and a branch for an issue.
  */
 import { createElement } from 'react'
-import type { Remote } from '@opengit/core'
+import { gitflowKindOf, type Remote } from '@opengit/core'
 import type { StoreApi } from 'zustand'
+import { defaultBranchName } from '@shared/defaultBranch'
 import { branchForIssue, githubSlug } from '@shared/github'
 import { isAiConfigured } from '@shared/settings'
 import { PullRequestDraftLoader } from '@renderer/components/github/PullRequestDraftLoader'
@@ -128,18 +129,28 @@ export async function showPullRequestChanges(store: StoreApi<RepoState>, pullReq
 export async function createPullRequestDialog(store: StoreApi<RepoState>, options: { from?: string; into?: string } = {}): Promise<void> {
   const state = store.getState()
   const head = options.from ?? state.branches.find((branch) => branch.isLocal && branch.isCurrent)?.name
+  const remoteName = (state.remotes.find((remote) => remote.isDefault) ?? state.remotes[0])?.name ?? 'origin'
   const forge = await forgeOf(state.path)
   const github = isGitHub(forge)
   const [connection, defaultBranchRaw, template] = await Promise.all([
     forge ? forge.connection(state.path).catch(() => null) : Promise.resolve(null),
-    api.git.defaultBranch(state.path, 'origin').catch(() => null),
+    api.git.defaultBranch(state.path, remoteName).catch(() => null),
     github ? api.github.pullRequestTemplate(state.path).catch(() => '') : Promise.resolve(''),
   ])
   if (!head || !forge || !connection?.ready || !connection.slug) {
     toast('error', `${forge?.words.on ?? 'That service'} is not connected for this repository`, connection?.reason ?? 'Check out a local branch first.')
     return
   }
-  const defaultBranch = defaultBranchRaw ?? 'main'
+  const kind = state.gitflow ? gitflowKindOf(state.gitflow, head) : null
+  const gitflowTarget = state.gitflow
+    ? head === state.gitflow.develop || kind === 'hotfix' || kind === 'release'
+      ? state.gitflow.main
+      : state.gitflow.develop
+    : null
+  const fallbackBranch = defaultBranchName(state, { localOnly: true, exclude: head }) ?? 'main'
+  const defaultBranch =
+    [gitflowTarget, defaultBranchRaw, state.gitflow?.main, fallbackBranch].find((branch): branch is string => Boolean(branch && branch !== head)) ??
+    'main'
   const others = state.branches.filter((branch) => branch.isLocal && branch.name !== head).map((branch) => branch.name)
   const bases = [...new Set([options.into ?? defaultBranch, ...(options.into ? [defaultBranch] : []), ...others])].filter((base) => base !== head)
   const headSha = state.branches.find((branch) => branch.name === head || (branch.isRemote && branch.shortName === head))?.sha

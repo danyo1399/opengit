@@ -21,6 +21,7 @@ import { generateWorkspaceName } from '@shared/agentNames'
 import { autoInstallAgentPlugin, type AutoInstallPluginResult } from '@shared/agentPluginAutoInstall'
 import { agentStatusArgs, resumedAgentStatus, type AgentHooks } from '@shared/agentStatus'
 import { azureOrgName, sameAzureOrganization } from '@shared/azure'
+import { defaultBranchName } from '@shared/defaultBranch'
 import { hostOf } from '@shared/github'
 import {
   assignBranchForIssue,
@@ -169,10 +170,9 @@ function takenWorkspaceNames(state: RepoState): string[] {
   ]
 }
 
-/** What a new session's worktree branches from: `main`, or the branch checked out where there is no `main`. */
-function defaultBase(local: readonly { name: string; isCurrent: boolean }[]): string {
-  if (local.some((branch) => branch.name === 'main')) return 'main'
-  return local.find((branch) => branch.isCurrent)?.name ?? ''
+/** What a new session's worktree branches from: Gitflow's develop, the remote's default branch, or the branch checked out. */
+function defaultBase(state: RepoState): string {
+  return defaultBranchName(state, { localOnly: true }) ?? ''
 }
 
 /** The main checkout's folder: the worktrees of every session go beside it, whichever checkout this tab shows. */
@@ -365,7 +365,7 @@ async function launch(store: StoreApi<RepoState>, session: Session, branch: stri
   await run(store, session, path)
 }
 
-/** Start the default agent in a new worktree off `main`, without asking anything. */
+/** Start the default agent in a new worktree off the default branch, without asking anything. */
 export async function quickAgentSession(store: StoreApi<RepoState>): Promise<void> {
   const state = store.getState()
   const agent = defaultAgent(await api.app.listAgents().catch(() => []))
@@ -373,8 +373,7 @@ export async function quickAgentSession(store: StoreApi<RepoState>): Promise<voi
     toast('info', 'No coding agent is installed', 'Install one, such as Claude Code or OpenCode, or start a session with a command of your own.')
     return
   }
-  const local = state.branches.filter((branch) => branch.isLocal)
-  const base = defaultBase(local)
+  const base = defaultBase(state)
   const branch = nextBranchName(takenWorkspaceNames(state))
   await launch(store, { task: '', agent: agent.id, command: '', setup: setupCommandsFor(state.path) }, branch, base)
 }
@@ -458,7 +457,7 @@ export async function startAgentSession(store: StoreApi<RepoState>, options: Sta
   const agents = await api.app.listAgents().catch(() => [])
   const local = state.branches.filter((branch) => branch.isLocal)
   const localNames = local.map((branch) => branch.name)
-  const base = defaultBase(local)
+  const base = defaultBase(state)
   const chosen = options.agent ?? defaultAgent(agents)?.id ?? CUSTOM_AGENT
   const checkedOutBranches = new Set(
     state.worktrees.filter((wt) => !wt.isBare && wt.branch).map((wt) => wt.branch!),

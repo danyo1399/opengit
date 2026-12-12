@@ -2,6 +2,7 @@
 import type { Branch } from '@opengit/core'
 import { GitCompareArrows } from 'lucide-react'
 import type { StoreApi } from 'zustand'
+import { defaultBranchName } from '@shared/defaultBranch'
 import type { RepoState } from '@renderer/state/repoStore'
 import { toast } from '@renderer/state/uiStore'
 import { prompt } from '@renderer/ui/prompt'
@@ -40,11 +41,8 @@ export function pickDefaultOtherBranch(store: StoreApi<RepoState>, selectedBranc
     return baseRef
   }
 
-  for (const candidate of ['main', 'master']) {
-    if (candidate !== selectedBranch && state.branches.some((branch) => branch.isLocal && branch.name === candidate)) {
-      return candidate
-    }
-  }
+  const preferred = defaultBranchName(state, { exclude: selectedBranch })
+  if (preferred) return preferred
 
   const otherLocal = state.branches.find((branch) => branch.isLocal && branch.name !== selectedBranch)
   if (otherLocal) return otherLocal.name

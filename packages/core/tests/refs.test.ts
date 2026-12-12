@@ -110,6 +110,7 @@ describe('getRefs', () => {
       sha,
       remote: 'origin',
       remoteBranch: 'HEAD',
+      symref: 'refs/remotes/origin/main',
     })
   })
 })

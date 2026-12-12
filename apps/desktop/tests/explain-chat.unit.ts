@@ -152,6 +152,23 @@ describe('explain chat actions', () => {
     })
   })
 
+  it('explainBranchChanges compares develop against Gitflow main branch', () => {
+    const production = makeBranch('production', { sha: sha('1') })
+    const develop = makeBranch('develop', { isCurrent: true, sha: sha('2') })
+    const { store, startAgentChat } = makeMockStore({
+      branches: [production, develop],
+      gitflow: { main: 'production', develop: 'develop', feature: 'feature/', release: 'release/', hotfix: 'hotfix/', versionTag: 'v' },
+    })
+
+    explainBranchChanges(store, develop)
+    expect(startAgentChat).toHaveBeenCalledWith({
+      text: expect.stringContaining('`develop` compared to `production`'),
+      context: [{ kind: 'branch', name: 'develop', sha: sha('2') }],
+      autoSend: true,
+      promptFeature: 'explainChanges',
+    })
+  })
+
   it('explainPendingChanges attaches the active worktree context for branch, detached HEAD, and linked worktree', () => {
     const branchRun = makeMockStore({
       path: '/repo',

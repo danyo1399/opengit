@@ -2,6 +2,7 @@
 import type { Branch, FileChange, FileDiff, Sha, Tag, Worktree } from '@opengit/core'
 import type { StoreApi } from 'zustand'
 import { normalizeFolderPath, type AgentDiffContext, type AgentDiffSource, type AgentGitContext } from '@shared/agentChat'
+import { defaultBranchName } from '@shared/defaultBranch'
 import type { DiffChatSelection } from '@renderer/components/diff/diffActions'
 import type { MergeChatSelection } from '@renderer/components/merge/mergeChatContext'
 import { useApp } from '@renderer/state/appStore'
@@ -110,22 +111,14 @@ export function handoffConflictsToAgent(store: StoreApi<RepoState>, paths?: read
 
 /** Choose a sensible base branch to compare `branch` against, when one exists. */
 function defaultBaseFor(state: RepoState, branch: Branch): string | undefined {
-  const names = new Set(state.branches.map((item) => item.name))
-  for (const candidate of ['main', 'master', 'develop']) {
-    if (candidate !== branch.name && names.has(candidate)) return candidate
-  }
-  const current = state.branches.find((item) => item.isLocal && item.isCurrent)?.name
-  if (current && current !== branch.name) return current
-  return undefined
+  return defaultBranchName(state, { exclude: branch.name })
 }
 
 /** Choose a sensible base branch to compare `tag` against, when one points at another commit. */
 function defaultBaseForTag(state: RepoState, tag: Tag): string | undefined {
-  const byName = new Map(state.branches.map((item) => [item.name, item]))
-  for (const candidate of ['main', 'master', 'develop']) {
-    const branch = byName.get(candidate)
-    if (branch && branch.name !== tag.name && branch.sha !== tag.sha) return branch.name
-  }
+  const preferred = defaultBranchName(state)
+  const branch = preferred ? state.branches.find((item) => item.name === preferred) : undefined
+  if (branch && branch.name !== tag.name && branch.sha !== tag.sha) return branch.name
   const current = state.branches.find((item) => item.isLocal && item.isCurrent)
   if (current && current.name !== tag.name && current.sha !== tag.sha) return current.name
   return undefined

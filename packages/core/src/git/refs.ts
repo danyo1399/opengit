@@ -40,10 +40,10 @@ export async function getRefs(repo: Repo): Promise<Ref[]> {
     'refs/remotes',
     'refs/tags',
     '--sort=refname',
-    `--format=%(refname)${NUL}%(objectname)${NUL}%(*objectname)${NUL}`,
+    `--format=%(refname)${NUL}%(objectname)${NUL}%(*objectname)${NUL}%(symref)${NUL}`,
   ])
   // Annotated tags are peeled to the commit they point at.
-  return records(out.stdout, 3).map(([name, sha, peeled]) => toRef(name, peeled || sha))
+  return records(out.stdout, 4).map(([name, sha, peeled, symref]) => toRef(name, peeled || sha, symref || undefined))
 }
 
 /** The display name, remote and branch of a remote-tracking ref such as `refs/remotes/origin/main`. */
@@ -56,13 +56,14 @@ function remoteParts(name: string): { name: string; remote: string; branch: stri
 }
 
 /** The `Ref` for a full ref name; the prefix of the name says what kind it is. */
-function toRef(name: string, sha: string): Ref {
+function toRef(name: string, sha: string, symref?: string): Ref {
+  const symbolic = symref ? { symref } : {}
   if (name.startsWith('refs/remotes/')) {
     const parts = remoteParts(name)
-    return { name, shortName: parts.name, type: 'remote', sha, remote: parts.remote, remoteBranch: parts.branch }
+    return { name, shortName: parts.name, type: 'remote', sha, remote: parts.remote, remoteBranch: parts.branch, ...symbolic }
   }
   const local = name.startsWith('refs/heads/')
-  return { name, shortName: name.slice((local ? 'refs/heads/' : 'refs/tags/').length), type: local ? 'head' : 'tag', sha }
+  return { name, shortName: name.slice((local ? 'refs/heads/' : 'refs/tags/').length), type: local ? 'head' : 'tag', sha, ...symbolic }
 }
 
 /** The pointer a remote keeps to its default branch, e.g. `refs/remotes/origin/HEAD`. */

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { BRANCH_PALETTE, colorIndexFor, layoutGraph, type Commit, type Sha } from '@opengit/core'
 import type { StoreApi } from 'zustand'
 import { GitBranch, GitCommitHorizontal, Regex, Search, X } from 'lucide-react'
+import { remoteHeadBranch } from '@shared/defaultBranch'
 import { CommitGraph, graphHeaderMenuItems } from '@renderer/components/graph/CommitGraph'
 import { wipLane } from '@renderer/components/graph/graphDraw'
 import type { DragSource, DragTarget, RefBadge, WorktreeWipRow } from '@renderer/components/graph/graphTypes'
@@ -243,8 +244,8 @@ export function GraphView() {
     // and takes the lane colour or the colour of the branch it points at.
     if (graphSettings.showHeadRefs && graphSettings.showRemoteBranches && !autoSet && !soloing) {
       for (const ref of refs) {
-        if (ref.type !== 'remote' || ref.remoteBranch !== 'HEAD') continue
-        const target = branches.find((branch) => branch.isRemote && branch.remote === ref.remote && branch.sha === ref.sha)
+        const target = remoteHeadBranch(ref, branches)
+        if (!target && (ref.type !== 'remote' || ref.remoteBranch !== 'HEAD')) continue
         add(ref.sha, { name: ref.shortName, color: laneColorFor(ref.sha, colorOf({ name: ref.shortName, shortName: target?.shortName ?? 'HEAD', isRemote: true })), kind: 'head', tip: tipFor(ref.sha) })
       }
     }

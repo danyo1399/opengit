@@ -22,6 +22,8 @@ export interface Ref {
   remote?: string
   /** Branch name on the remote for remote refs, e.g. `main`. */
   remoteBranch?: string
+  /** Full target ref when this ref is symbolic, e.g. `refs/remotes/origin/main` for `refs/remotes/origin/HEAD`. */
+  symref?: string
 }
 
 export type Head =
