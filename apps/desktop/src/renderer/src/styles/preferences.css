@@ -122,6 +122,20 @@
   gap: 10px;
 }
 
+.og-pref__release-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: var(--font-size-sm);
+  white-space: nowrap;
+}
+
+.og-pref__release-link-icon {
+  width: 12px;
+  height: 12px;
+  flex: none;
+}
+
 .og-pref__toolbar {
   display: flex;
   align-items: center;

@@ -82,7 +82,7 @@ function makeTestSettings(): AppSettings {
     graph: { pageSize: 100 },
     predictTargetConflicts: false,
     conflictPrevention: {},
-    previewFeatures: { overlappingLinesWarning: false },
+    previewFeatures: { overlappingLinesWarning: false, oneClickUpdates: false },
   } as AppSettings
 }
 

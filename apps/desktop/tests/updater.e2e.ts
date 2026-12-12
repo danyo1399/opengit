@@ -102,4 +102,93 @@ describe('auto-updater shell and preferences', () => {
       await fs.rm(userDataDir, { recursive: true, force: true })
     }
   })
+
+  test('shows a subtle release link by default when an update is available and switches to update button when one-click updates is enabled', async () => {
+    app = await launchApp()
+    const { page, electron, userDataDir } = app
+    await page.getByTestId('welcome-view').waitFor()
+
+    const broadcastUpdateState = async (payload: UpdateState) => {
+      await electron.evaluate(({ BrowserWindow }, next) => {
+        for (const win of BrowserWindow.getAllWindows()) {
+          if (!win.isDestroyed()) win.webContents.send('opengit:event', 'update:state', next)
+        }
+      }, payload)
+    }
+
+    // Verify "One-click updates" defaults to off in Preferences > Preview features.
+    await page.getByRole('button', { name: 'Preferences', exact: true }).click()
+    await page.getByRole('button', { name: 'Preview features' }).click()
+    await page.getByTestId('preferences-preview-features').waitFor()
+    const oneClickToggle = page.getByRole('switch', { name: 'One-click updates' })
+    expect(await oneClickToggle.getAttribute('aria-checked')).toBe('false')
+
+    // Simulate a background update check finding v0.9.0.
+    const availableState: UpdateState = {
+      status: 'available',
+      autoUpdate: true,
+      receiveReleaseCandidates: false,
+      version: '0.9.0',
+      releaseUrl: 'https://github.com/danyo1399/opengit/releases/tag/v0.9.0',
+      userInitiated: false,
+    }
+    await broadcastUpdateState(availableState)
+
+    // Subtle release link appears in the top bar without showing the update button or any dialog.
+    const releaseLink = page.getByTestId('update-release-link')
+    await releaseLink.waitFor()
+    expect(await releaseLink.innerText()).toContain('v0.9.0 available')
+    expect(await page.getByTestId('update-button').count()).toBe(0)
+    expect(await page.getByRole('dialog').count()).toBe(0)
+
+    // Clicking the subtle top-bar link opens the latest release URL directly without opening a dialog.
+    await releaseLink.click()
+    const openedLinksPath = path.join(userDataDir, 'opened-links.txt')
+    await expect.poll(() => fs.readFile(openedLinksPath, 'utf8').catch(() => '')).toContain(
+      'https://github.com/danyo1399/opengit/releases/tag/v0.9.0',
+    )
+    expect(await page.getByRole('dialog').count()).toBe(0)
+
+    // Preferences > General > Updates shows the release link and disables automatic downloads with the preview-feature hint.
+    await page.getByRole('button', { name: 'General', exact: true }).click()
+    await page.getByTestId('preferences-general').waitFor()
+    const prefReleaseLink = page.getByTestId('preferences-release-link')
+    await prefReleaseLink.waitFor()
+    expect(await prefReleaseLink.innerText()).toContain('Latest release (v0.9.0)')
+    expect(await page.getByRole('button', { name: 'Update now' }).count()).toBe(0)
+    await page.getByText('Enable "One-click updates" in Preview features', { exact: false }).waitFor()
+
+    // Enable "One-click updates" in Preview features and verify the one-click update button replaces the link.
+    await page.getByRole('button', { name: 'Preview features' }).click()
+    await page.getByTestId('preferences-preview-features').waitFor()
+    await oneClickToggle.click()
+    await expect.poll(() => oneClickToggle.getAttribute('aria-checked')).toBe('true')
+
+    await broadcastUpdateState({
+      status: 'downloaded',
+      autoUpdate: true,
+      receiveReleaseCandidates: false,
+      version: '0.9.0',
+      percent: 100,
+      userInitiated: false,
+    })
+
+    await page.getByTestId('update-button').waitFor()
+    expect(await page.getByTestId('update-release-link').count()).toBe(0)
+
+    await page.getByRole('button', { name: 'General', exact: true }).click()
+    await page.getByTestId('preferences-general').waitFor()
+    await page.getByRole('button', { name: 'Restart now' }).waitFor()
+    expect(await page.getByTestId('preferences-release-link').count()).toBe(0)
+
+    // Disabling "One-click updates" again restores the subtle release link when an update is available.
+    await page.getByRole('button', { name: 'Preview features' }).click()
+    await page.getByTestId('preferences-preview-features').waitFor()
+    await oneClickToggle.click()
+    await expect.poll(() => oneClickToggle.getAttribute('aria-checked')).toBe('false')
+
+    await broadcastUpdateState(availableState)
+    await page.getByTestId('update-release-link').waitFor()
+    expect(await page.getByTestId('update-button').count()).toBe(0)
+  })
 })

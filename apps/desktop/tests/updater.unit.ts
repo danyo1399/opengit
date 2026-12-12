@@ -345,6 +345,7 @@ describe('createUpdaterController full mode', () => {
 
     const controller = createUpdaterController({
       mode: 'full',
+      oneClickUpdates: true,
       currentVersion: '0.1.6',
       configDir: dir,
       broadcast: (state) => events.push(state),
@@ -399,6 +400,7 @@ describe('createUpdaterController full mode', () => {
 
     const controller = createUpdaterController({
       mode: 'full',
+      oneClickUpdates: true,
       currentVersion: '0.1.6',
       configDir: dir,
       broadcast: (state) => events.push(state),
@@ -439,6 +441,7 @@ describe('createUpdaterController full mode', () => {
 
     const controller = createUpdaterController({
       mode: 'full',
+      oneClickUpdates: true,
       currentVersion: '0.1.6',
       configDir: dir,
       broadcast: (state) => events.push(state),
@@ -473,6 +476,7 @@ describe('createUpdaterController full mode', () => {
 
     const controller = createUpdaterController({
       mode: 'full',
+      oneClickUpdates: true,
       currentVersion: '0.1.6',
       configDir: dir,
       broadcast: () => undefined,
@@ -826,6 +830,7 @@ async function prepareDownloadedController(options: {
   }
   const controller = createUpdaterController({
     mode: 'full',
+    oneClickUpdates: true,
     currentVersion: '0.1.6',
     configDir: options.dir,
     broadcast: options.broadcast ?? (() => undefined),
@@ -990,6 +995,7 @@ describe('createUpdaterController rollback integration', () => {
 
     const controller = createUpdaterController({
       mode: 'full',
+      oneClickUpdates: true,
       currentVersion: '0.1.6',
       configDir: dir,
       broadcast: () => undefined,
@@ -1028,6 +1034,7 @@ describe('createUpdaterController rollback integration', () => {
     })
     const secondLaunch = createUpdaterController({
       mode: 'full',
+      oneClickUpdates: true,
       currentVersion: '0.1.6',
       configDir: dir,
       broadcast: () => undefined,
@@ -1312,6 +1319,7 @@ describe('createUpdaterController release candidate opt-in transitions (full mod
 
     const controller = createUpdaterController({
       mode: 'full',
+      oneClickUpdates: true,
       currentVersion: '0.2.0-rc.1',
       configDir: dir,
       broadcast: (state) => events.push(state),
@@ -1380,6 +1388,7 @@ describe('createUpdaterController release candidate opt-in transitions (full mod
 
     const controller = createUpdaterController({
       mode: 'full',
+      oneClickUpdates: true,
       currentVersion: '0.1.8',
       configDir: dir,
       broadcast: () => undefined,
@@ -1462,6 +1471,7 @@ describe('createUpdaterController release candidate opt-in transitions (full mod
 
     const controller = createUpdaterController({
       mode: 'full',
+      oneClickUpdates: true,
       currentVersion: '0.1.8',
       configDir: dir,
       broadcast: () => undefined,
@@ -1478,5 +1488,142 @@ describe('createUpdaterController release candidate opt-in transitions (full mod
     await vi.waitFor(() => expect(controller.getState().status).toBe('downloaded'))
     expect(controller.getState().version).toBe('0.2.0-rc.2')
     expect(downloadCount).toBe(1)
+  })
+})
+
+describe('createUpdaterController oneClickUpdates experimental gating', () => {
+  it('defaults to off in full mode: checks GitHub Releases without downloading, and opens releaseUrl on installUpdate', async () => {
+    const dir = makeTempDir()
+    const updater = new MockAutoUpdater()
+    const loadAutoUpdater = vi.fn(() => updater)
+    const opened: string[] = []
+    const fetchFn = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          tag_name: 'v0.5.0',
+          draft: false,
+          prerelease: false,
+          body: '## Highlights\n- Release link only',
+          html_url: 'https://github.com/danyo1399/opengit/releases/tag/v0.5.0',
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+    ) as unknown as typeof fetch
+
+    const controller = createUpdaterController({
+      mode: 'full',
+      currentVersion: '0.4.0',
+      configDir: dir,
+      broadcast: () => undefined,
+      openExternal: async (url) => {
+        opened.push(url)
+      },
+      loadAutoUpdater,
+      fetchFn,
+    })
+
+    const checked = await controller.checkForUpdates(false)
+    expect(loadAutoUpdater).not.toHaveBeenCalled()
+    expect(checked).toMatchObject({
+      status: 'available',
+      autoUpdate: true,
+      version: '0.5.0',
+      releaseUrl: 'https://github.com/danyo1399/opengit/releases/tag/v0.5.0',
+      userInitiated: false,
+    })
+    expect(checked.manualOnly).toBeUndefined()
+
+    const dl = await controller.downloadUpdate(true)
+    expect(dl.status).toBe('available')
+    expect(loadAutoUpdater).not.toHaveBeenCalled()
+
+    const autoToggled = await controller.setAutoUpdate(true)
+    expect(autoToggled.status).toBe('available')
+
+    await controller.installUpdate()
+    expect(opened).toEqual(['https://github.com/danyo1399/opengit/releases/tag/v0.5.0'])
+    expect(updater.quitAndInstall).not.toHaveBeenCalled()
+  })
+
+  it('transitions cleanly when toggling oneClickUpdates on and off', async () => {
+    const dir = makeTempDir()
+    const updater = new MockAutoUpdater()
+    const menuSyncs: boolean[] = []
+    const opened: string[] = []
+
+    let finishDownload!: () => void
+    updater.checkImpl = async () => {
+      updater.emit('update-available', { version: '0.5.0', releaseNotes: '<p>Notes</p>' })
+      return { updateInfo: { version: '0.5.0', releaseNotes: '<p>Notes</p>' } }
+    }
+    updater.downloadImpl = () =>
+      new Promise<void>((resolve) => {
+        finishDownload = () => {
+          updater.emit('update-downloaded', { version: '0.5.0', releaseNotes: '<p>Notes</p>' })
+          resolve()
+        }
+      })
+
+    const fetchFn = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          tag_name: 'v0.5.0',
+          draft: false,
+          prerelease: false,
+          body: 'Notes',
+          html_url: 'https://github.com/danyo1399/opengit/releases/tag/v0.5.0',
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+    ) as unknown as typeof fetch
+
+    const controller = createUpdaterController({
+      mode: 'full',
+      currentVersion: '0.4.0',
+      configDir: dir,
+      broadcast: () => undefined,
+      onDownloadedChanged: (ready) => menuSyncs.push(ready),
+      openExternal: async (url) => {
+        opened.push(url)
+      },
+      loadAutoUpdater: () => updater,
+      fetchFn,
+    })
+
+    // 1) Check while off -> 'available' with releaseUrl.
+    await controller.checkForUpdates(false)
+    expect(controller.getState().status).toBe('available')
+
+    // 2) Turn oneClickUpdates on -> re-checks with electron-updater and downloads.
+    controller.setOneClickUpdates(true)
+    await vi.waitFor(() => expect(controller.getState().status).toBe('downloading'))
+    finishDownload()
+    await vi.waitFor(() => expect(controller.getState().status).toBe('downloaded'))
+    expect(menuSyncs).toEqual([true])
+
+    // 3) Turn oneClickUpdates off while 'downloaded' -> reverts to 'available' with releaseUrl and updates menu.
+    const reverted = controller.setOneClickUpdates(false)
+    expect(reverted).toMatchObject({
+      status: 'available',
+      version: '0.5.0',
+      releaseUrl: 'https://github.com/danyo1399/opengit/releases/tag/v0.5.0',
+    })
+    expect(menuSyncs).toEqual([true, false])
+    await controller.installUpdate()
+    expect(opened).toEqual(['https://github.com/danyo1399/opengit/releases/tag/v0.5.0'])
+    expect(updater.quitAndInstall).not.toHaveBeenCalled()
+
+    // 4) Turn off mid-download -> stays 'available' (never becomes 'downloaded') when download resolves.
+    controller.setOneClickUpdates(true)
+    await vi.waitFor(() => expect(controller.getState().status).toBe('downloading'))
+    const midDownloadOff = controller.setOneClickUpdates(false)
+    expect(midDownloadOff.status).toBe('available')
+    finishDownload()
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    expect(controller.getState()).toMatchObject({
+      status: 'available',
+      version: '0.5.0',
+      releaseUrl: 'https://github.com/danyo1399/opengit/releases/tag/v0.5.0',
+    })
   })
 })

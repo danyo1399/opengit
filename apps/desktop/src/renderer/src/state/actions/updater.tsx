@@ -1,4 +1,5 @@
 import { Download } from 'lucide-react'
+import { OPENGIT_GITHUB_URL, OPENGIT_RELEASES_URL } from '@shared/aboutInfo'
 import type { UpdateState } from '@shared/types'
 import { api, errorMessage } from '@renderer/api/client'
 import { useApp } from '@renderer/state/appStore'
@@ -46,7 +47,11 @@ function schedulePromptUpdateAction(): void {
     unsub()
     if (cancelDeferredPrompt === unsub) cancelDeferredPrompt = null
     const latest = useApp.getState().updateState
-    if (latest.status === 'downloaded' || (latest.status === 'available' && (!latest.autoUpdate || latest.manualOnly))) {
+    const oneClickUpdates = useApp.getState().settings.previewFeatures.oneClickUpdates
+    if (
+      (latest.status === 'downloaded' && oneClickUpdates) ||
+      (latest.status === 'available' && (!latest.autoUpdate || latest.manualOnly || !oneClickUpdates))
+    ) {
       void promptUpdateAction()
     }
   })
@@ -58,9 +63,36 @@ function isPrereleaseVersion(version: string | undefined): boolean {
   return /^\d+\.\d+\.\d+-[0-9A-Za-z.-]+/.test(version.trim().replace(/^[vV]/, ''))
 }
 
+const RELEASES_PREFIX = `${OPENGIT_GITHUB_URL}/`
+
+/** Return the validated GitHub release URL for `state`, falling back to the latest releases page. */
+export function latestReleaseUrl(state: Pick<UpdateState, 'releaseUrl'>): string {
+  if (!state.releaseUrl) return OPENGIT_RELEASES_URL
+  try {
+    const parsed = new URL(state.releaseUrl)
+    if (parsed.protocol === 'https:' && parsed.origin === 'https://github.com' && parsed.href.startsWith(RELEASES_PREFIX)) {
+      return parsed.toString()
+    }
+  } catch {
+    // Fall back below.
+  }
+  return OPENGIT_RELEASES_URL
+}
+
+/** Open the latest GitHub release page in the user's browser. */
+export async function openLatestRelease(): Promise<void> {
+  const url = latestReleaseUrl(useApp.getState().updateState)
+  try {
+    await api.app.openExternal(url)
+  } catch (error) {
+    toast('error', 'Could not open releases page', errorMessage(error))
+  }
+}
+
 /** Open the review & confirmation dialog for a pending update. */
 export async function promptUpdateAction(): Promise<void> {
   const update = useApp.getState().updateState
+  const oneClickUpdates = useApp.getState().settings.previewFeatures.oneClickUpdates
   const versionLabel = update.version ? `opengit ${update.version}` : 'the new version'
   const rcNote = isPrereleaseVersion(update.version) ? ' This is a release candidate build.' : ''
   const notesBody = (
@@ -69,7 +101,7 @@ export async function promptUpdateAction(): Promise<void> {
     </>
   )
 
-  if (update.status === 'downloaded') {
+  if (update.status === 'downloaded' && oneClickUpdates) {
     const warning = activeWorkloadSummary()
     await useUi.getState().showDialog({
       title: `Restart to update to ${versionLabel}?`,
@@ -96,7 +128,7 @@ export async function promptUpdateAction(): Promise<void> {
   }
 
   if (update.status === 'available') {
-    if (update.manualOnly) {
+    if (update.manualOnly || !oneClickUpdates) {
       await useUi.getState().showDialog({
         title: `${versionLabel} is available`,
         icon: Download,
@@ -106,7 +138,7 @@ export async function promptUpdateAction(): Promise<void> {
         submitLabel: 'Open releases page',
         cancelLabel: 'Later',
         onSubmit: async () => {
-          await api.app.installUpdate()
+          await openLatestRelease()
         },
       })
       return
@@ -166,6 +198,7 @@ export function handleUpdateState(next: UpdateState): void {
   }
 
   if (!next.userInitiated) return
+  const oneClickUpdates = useApp.getState().settings.previewFeatures.oneClickUpdates
 
   switch (next.status) {
     case 'downloading': {
@@ -180,10 +213,10 @@ export function handleUpdateState(next: UpdateState): void {
       break
     }
     case 'downloaded':
-      schedulePromptUpdateAction()
+      if (oneClickUpdates) schedulePromptUpdateAction()
       break
     case 'available':
-      if (!next.autoUpdate || next.manualOnly) schedulePromptUpdateAction()
+      if (!next.autoUpdate || next.manualOnly || !oneClickUpdates) schedulePromptUpdateAction()
       break
     case 'up-to-date':
       toast('info', "You're up to date")

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
-import { RefreshCw } from 'lucide-react'
+import { ExternalLink, RefreshCw } from 'lucide-react'
 import type { AgentConfig, AgentInfo, AppInfo, AzureAccount, AzureAccounts, AzureDeviceSignIn, CustomTerminalConfig, EditorInfo, GitHubAccount, GitHubAccounts, GitHubDeviceSignIn, JiraAccount, TerminalInfo } from '@shared/types'
 import { normalizeJiraBaseUrl } from '@shared/jira'
 import {
@@ -31,7 +31,7 @@ import { copyText } from '@renderer/state/actions/repository'
 import { refNameError } from '@renderer/util/refs'
 import { platform } from '@renderer/util/platform'
 import { editProfile, newProfile, openProfileWindow, removeProfile, switchProfile } from '@renderer/state/actions/profiles'
-import { checkForUpdatesNow, promptUpdateAction, setAutoUpdateEnabled, setReceiveReleaseCandidatesEnabled } from '@renderer/state/actions/updater'
+import { checkForUpdatesNow, latestReleaseUrl, openLatestRelease, promptUpdateAction, setAutoUpdateEnabled, setReceiveReleaseCandidatesEnabled } from '@renderer/state/actions/updater'
 import { AgentPluginList, PLUGINS_HINT } from '@renderer/panels/AgentPlugins'
 import { AiPreferences } from '@renderer/panels/AiPreferences'
 import { AboutContent } from '@renderer/shell/AboutContent'
@@ -120,7 +120,8 @@ function GeneralSection() {
   const update = useApp((state) => state.updateSettings)
   const updateState = useApp((state) => state.updateState)
 
-  const autoUpdateDisabled = updateState.status === 'disabled' || Boolean(updateState.manualOnly)
+  const oneClickUpdates = settings.previewFeatures.oneClickUpdates
+  const autoUpdateDisabled = updateState.status === 'disabled' || Boolean(updateState.manualOnly) || !oneClickUpdates
   const rcDisabled = updateState.status === 'disabled'
   const disabledByEnv = updateState.disabledReason === 'env'
   const autoUpdateHint =
@@ -130,7 +131,9 @@ function GeneralSection() {
         : 'Automatic updates are disabled in development builds.'
       : updateState.manualOnly
         ? 'This install format checks for updates automatically and opens the releases page when you choose to update.'
-        : 'Downloads new versions quietly in the background across all profiles. Installing always waits for you to click Update and confirm.'
+        : !oneClickUpdates
+          ? 'Enable "One-click updates" in Preview features to download and install updates in-app. When off, opengit links to the latest GitHub release.'
+          : 'Downloads new versions quietly in the background across all profiles. Installing always waits for you to click Update and confirm.'
   const rcHint =
     updateState.status === 'disabled'
       ? disabledByEnv
@@ -235,16 +238,33 @@ function GeneralSection() {
         />
         <Row label="Application updates" hint={updateStatusLabel}>
           <div className="og-pref__inline">
-            {updateState.status === 'downloaded' && (
+            {oneClickUpdates && updateState.status === 'downloaded' && (
               <Button variant="primary" size="sm" onClick={() => void promptUpdateAction()}>
                 Restart now
               </Button>
             )}
-            {updateState.status === 'available' && (
-              <Button variant="primary" size="sm" onClick={() => void promptUpdateAction()}>
-                {updateState.manualOnly ? 'Open releases page' : 'Update now'}
-              </Button>
-            )}
+            {updateState.status === 'available' &&
+              (oneClickUpdates ? (
+                <Button variant="primary" size="sm" onClick={() => void promptUpdateAction()}>
+                  {updateState.manualOnly ? 'Open releases page' : 'Update now'}
+                </Button>
+              ) : (
+                <a
+                  href={latestReleaseUrl(updateState)}
+                  target="_blank"
+                  rel="noreferrer"
+                  draggable={false}
+                  className="og-link og-pref__release-link"
+                  data-testid="preferences-release-link"
+                  onClick={(event) => {
+                    event.preventDefault()
+                    void openLatestRelease()
+                  }}
+                >
+                  <span>{updateState.version ? `Latest release (v${updateState.version.replace(/^[vV]/, '')})` : 'Latest release'}</span>
+                  <ExternalLink className="og-pref__release-link-icon" aria-hidden />
+                </a>
+              ))}
             <Button
               size="sm"
               disabled={updateState.status === 'checking' || updateState.status === 'downloading' || updateState.status === 'installing'}

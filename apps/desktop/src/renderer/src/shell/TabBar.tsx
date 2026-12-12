@@ -162,7 +162,13 @@ export function TabBar() {
         onSelect: () => void app.updateSettings({ theme: dark ? 'light' : 'dark' }),
       },
       { label: 'Keyboard shortcuts', onSelect: showShortcuts },
-      { label: app.updateState.status === 'downloaded' ? 'Restart to update…' : 'Check for updates…', onSelect: triggerUpdateAction },
+      {
+        label:
+          app.settings.previewFeatures.oneClickUpdates && app.updateState.status === 'downloaded'
+            ? 'Restart to update…'
+            : 'Check for updates…',
+        onSelect: triggerUpdateAction,
+      },
       ...(app.info ? [{ label: 'About opengit', onSelect: () => showAbout(app.info!) }] : []),
     ]
     openDropdown(anchor, items)

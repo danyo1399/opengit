@@ -460,7 +460,11 @@ export function FuzzyFinder() {
   // Selected unconditionally: the number of hooks must not depend on which tab is open.
   const activeRepoPath = activeTab?.kind === 'repo' ? activeTab.repoPath : null
   const repoStore = useApp((state) => (activeRepoPath ? state.repoStores[activeRepoPath] : undefined))
-  const updateReadyVersion = useApp((state) => (state.updateState.status === 'downloaded' ? (state.updateState.version ?? '') : null))
+  const updateReadyVersion = useApp((state) =>
+    state.settings.previewFeatures.oneClickUpdates && state.updateState.status === 'downloaded'
+      ? (state.updateState.version ?? '')
+      : null,
+  )
   const liveServers = useApp((state) => state.liveServers)
   const [query, setQuery] = useState('')
   const [commits, setCommits] = useState<Commit[]>([])

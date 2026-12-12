@@ -84,6 +84,7 @@ export interface PreviewFeatureDescriptor {
 /** Default state for all experimental preview features (every toggle off by default). */
 export const DEFAULT_PREVIEW_FEATURES: PreviewFeatureSettings = {
   overlappingLinesWarning: false,
+  oneClickUpdates: false,
 }
 
 /** Minimum body height in pixels for an expanded left panel section. */
@@ -103,6 +104,11 @@ export const PREVIEW_FEATURES: readonly PreviewFeatureDescriptor[] = [
     key: 'overlappingLinesWarning',
     label: 'Overlapping lines warning',
     hint: 'Warn when sibling worktrees or active branches modify overlapping files or line ranges.',
+  },
+  {
+    key: 'oneClickUpdates',
+    label: 'One-click updates',
+    hint: 'Download and install updates directly inside opengit instead of showing a link to the latest GitHub release.',
   },
 ]
 
@@ -634,6 +640,10 @@ export function normalizePreviewFeatures(raw: unknown): PreviewFeatureSettings {
       typeof obj.overlappingLinesWarning === 'boolean'
         ? obj.overlappingLinesWarning
         : DEFAULT_PREVIEW_FEATURES.overlappingLinesWarning,
+    oneClickUpdates:
+      typeof obj.oneClickUpdates === 'boolean'
+        ? obj.oneClickUpdates
+        : DEFAULT_PREVIEW_FEATURES.oneClickUpdates,
   }
 }
 

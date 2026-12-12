@@ -75,6 +75,7 @@ export interface UpdaterHandle {
   getState(): UpdateState
   setAutoUpdate(enabled: boolean): Promise<UpdateState>
   setReceiveReleaseCandidates(enabled: boolean): Promise<UpdateState>
+  setOneClickUpdates(enabled: boolean): UpdateState
   checkForUpdates(userInitiated?: boolean): Promise<UpdateState>
   downloadUpdate(userInitiated?: boolean): Promise<UpdateState>
   installUpdate(): Promise<void>
@@ -266,6 +267,10 @@ export function validateReleaseUrl(url: string | undefined): string {
     // Fall back below.
   }
   return RELEASES_URL
+}
+
+function releaseUrlForVersion(version: string): string {
+  return validateReleaseUrl(`https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}/releases/tag/v${version.replace(/^[vV]/, '')}`)
 }
 
 /**
@@ -698,6 +703,7 @@ export function createGitHubReleaseProviderClass(
 export interface UpdaterControllerDeps {
   mode: UpdateMode
   disabledReason?: UpdateDisabledReason
+  oneClickUpdates?: boolean
   currentVersion: string
   configDir: string
   broadcast: (state: UpdateState) => void
@@ -771,6 +777,9 @@ export function createUpdaterController(deps: UpdaterControllerDeps): UpdaterHan
     ...(deps.mode === 'manual' ? { manualOnly: true } : {}),
     userInitiated: false,
   })
+
+  let oneClickUpdates = Boolean(deps.oneClickUpdates)
+  const isFullActive = (): boolean => deps.mode === 'full' && oneClickUpdates
 
   let suppressedVersion: string | null = null
   let installInProgress = false
@@ -955,7 +964,7 @@ export function createUpdaterController(deps: UpdaterControllerDeps): UpdaterHan
       }
     })
     autoUpdater.on('download-progress', (progress) => {
-      if (state.status !== 'downloading') return
+      if (!isFullActive() || state.status !== 'downloading') return
       const rawPercent = typeof progress.percent === 'number' && Number.isFinite(progress.percent) ? progress.percent : 0
       const percent = Math.min(100, Math.max(0, Math.round(rawPercent)))
       const currentNow = now()
@@ -984,6 +993,23 @@ export function createUpdaterController(deps: UpdaterControllerDeps): UpdaterHan
       } else {
         const config = readConfig()
         if (version && isPrerelease(version) && !config.receiveReleaseCandidates) {
+          setState(idleState(config))
+          return
+        }
+        if (!isFullActive()) {
+          if (version && isEligibleUpdateVersion(version, config.receiveReleaseCandidates)) {
+            setState({
+              status: 'available',
+              autoUpdate: config.autoUpdate,
+              receiveReleaseCandidates: config.receiveReleaseCandidates,
+              ...(deps.mode === 'manual' ? { manualOnly: true } : {}),
+              version,
+              ...(notes ? { releaseNotes: notes } : {}),
+              releaseUrl: releaseUrlForVersion(version),
+              userInitiated: false,
+            })
+            return
+          }
           setState(idleState(config))
           return
         }
@@ -1112,7 +1138,7 @@ export function createUpdaterController(deps: UpdaterControllerDeps): UpdaterHan
       })
       return Promise.resolve(next)
     }
-    if (deps.mode !== 'full' || state.status !== 'available') {
+    if (!isFullActive() || state.status !== 'available') {
       return Promise.resolve({
         ...state,
         autoUpdate: startConfig.autoUpdate,
@@ -1178,6 +1204,21 @@ export function createUpdaterController(deps: UpdaterControllerDeps): UpdaterHan
         const finalNotes = flattenReleaseNotes(info?.releaseNotes) ?? releaseNotes
         const latestConfig = readConfig()
         if (finalVersion && isPrerelease(finalVersion) && !latestConfig.receiveReleaseCandidates) {
+          return setState(idleState(latestConfig))
+        }
+        if (!isFullActive()) {
+          if (finalVersion && isEligibleUpdateVersion(finalVersion, latestConfig.receiveReleaseCandidates)) {
+            return setState({
+              status: 'available',
+              autoUpdate: latestConfig.autoUpdate,
+              receiveReleaseCandidates: latestConfig.receiveReleaseCandidates,
+              ...(deps.mode === 'manual' ? { manualOnly: true } : {}),
+              version: finalVersion,
+              ...(finalNotes ? { releaseNotes: finalNotes } : {}),
+              releaseUrl: releaseUrlForVersion(finalVersion),
+              userInitiated: false,
+            })
+          }
           return setState(idleState(latestConfig))
         }
         return setState({
@@ -1256,7 +1297,7 @@ export function createUpdaterController(deps: UpdaterControllerDeps): UpdaterHan
 
     const promise = (async (): Promise<UpdateState> => {
       try {
-        if (deps.mode === 'manual') {
+        if (!isFullActive()) {
           const found = await runManualCheck(startConfig.receiveReleaseCandidates)
           const config = readConfig()
           if (found) {
@@ -1267,7 +1308,7 @@ export function createUpdaterController(deps: UpdaterControllerDeps): UpdaterHan
               status: 'available',
               autoUpdate: config.autoUpdate,
               receiveReleaseCandidates: config.receiveReleaseCandidates,
-              manualOnly: true,
+              ...(deps.mode === 'manual' ? { manualOnly: true } : {}),
               version: found.version,
               ...(found.releaseNotes ? { releaseNotes: found.releaseNotes } : {}),
               releaseUrl: found.releaseUrl,
@@ -1278,7 +1319,7 @@ export function createUpdaterController(deps: UpdaterControllerDeps): UpdaterHan
             status: 'up-to-date',
             autoUpdate: config.autoUpdate,
             receiveReleaseCandidates: config.receiveReleaseCandidates,
-            manualOnly: true,
+            ...(deps.mode === 'manual' ? { manualOnly: true } : {}),
             userInitiated: checkUserInitiated,
           })
         }
@@ -1347,6 +1388,20 @@ export function createUpdaterController(deps: UpdaterControllerDeps): UpdaterHan
 
         const releaseNotes = flattenReleaseNotes(outcome.info.releaseNotes)
         const isSuppressed = Boolean(suppressedVersion && compareSemver(version, suppressedVersion) === 0)
+        if (!isFullActive()) {
+          if (isSuppressed && !checkUserInitiated) {
+            return setState(idleState(config), false)
+          }
+          return setState({
+            status: 'available',
+            autoUpdate: config.autoUpdate,
+            receiveReleaseCandidates: config.receiveReleaseCandidates,
+            version,
+            ...(releaseNotes ? { releaseNotes } : {}),
+            releaseUrl: releaseUrlForVersion(version),
+            userInitiated: checkUserInitiated,
+          })
+        }
         if (isSuppressed) {
           if (!checkUserInitiated) {
             return setState(idleState(config), false)
@@ -1448,7 +1503,7 @@ export function createUpdaterController(deps: UpdaterControllerDeps): UpdaterHan
       const isSuppressed = Boolean(
         state.version && suppressedVersion && compareSemver(state.version, suppressedVersion) === 0,
       )
-      if (!previous && config.autoUpdate && state.status === 'available' && !state.manualOnly && !isSuppressed) {
+      if (!previous && config.autoUpdate && isFullActive() && state.status === 'available' && !isSuppressed) {
         void downloadUpdateInternal(false)
         return { ...state }
       }
@@ -1496,6 +1551,46 @@ export function createUpdaterController(deps: UpdaterControllerDeps): UpdaterHan
       })
     },
 
+    setOneClickUpdates(enabled: boolean): UpdateState {
+      const nextEnabled = Boolean(enabled)
+      if (nextEnabled === oneClickUpdates) return state
+      oneClickUpdates = nextEnabled
+      if (deps.mode !== 'full') return state
+      const config = readConfig()
+      if (!oneClickUpdates) {
+        if (state.status === 'downloading' || state.status === 'downloaded' || state.status === 'available') {
+          if (state.version && isEligibleUpdateVersion(state.version, config.receiveReleaseCandidates)) {
+            return setState({
+              status: 'available',
+              autoUpdate: config.autoUpdate,
+              receiveReleaseCandidates: config.receiveReleaseCandidates,
+              version: state.version,
+              ...(state.releaseNotes ? { releaseNotes: state.releaseNotes } : {}),
+              releaseUrl: validateReleaseUrl(state.releaseUrl ?? releaseUrlForVersion(state.version)),
+              userInitiated: false,
+            })
+          }
+          return setState(idleState(config))
+        }
+        return state
+      }
+      if (inFlightDownload) return state
+      if (state.status === 'available') {
+        setState(idleState(config), false)
+        void checkForUpdates(false)
+        return { ...state }
+      }
+      if (inFlightCheck) {
+        void inFlightCheck.finally(() => {
+          if (isFullActive() && !inFlightDownload && state.status === 'available') {
+            setState(idleState(readConfig()), false)
+            void checkForUpdates(false)
+          }
+        })
+      }
+      return state
+    },
+
     checkForUpdates(userInitiated = true): Promise<UpdateState> {
       return checkForUpdates(userInitiated)
     },
@@ -1506,7 +1601,7 @@ export function createUpdaterController(deps: UpdaterControllerDeps): UpdaterHan
 
     async installUpdate(): Promise<void> {
       if (installInProgress) return
-      if (deps.mode === 'full' && state.status === 'downloaded') {
+      if (isFullActive() && state.status === 'downloaded') {
         const targetVersion = state.version ?? 'unknown'
         const releaseNotes = state.releaseNotes
         installInProgress = true
@@ -1555,7 +1650,7 @@ export function createUpdaterController(deps: UpdaterControllerDeps): UpdaterHan
         }
         return
       }
-      if (deps.mode === 'manual') {
+      if (deps.mode === 'manual' || !oneClickUpdates) {
         // Falls back to the repository's latest releases page if releaseUrl was not populated (e.g. direct trigger).
         await deps.openExternal(validateReleaseUrl(state.releaseUrl))
       }
@@ -1580,6 +1675,7 @@ export function createDefaultUpdater(options: {
   broadcast: (state: UpdateState) => void
   onDownloadedChanged: (downloaded: boolean) => void
   openExternal: (url: string) => Promise<void>
+  oneClickUpdates?: boolean
 }): UpdaterHandle {
   const capabilityInput = {
     isPackaged: app.isPackaged,
@@ -1595,6 +1691,7 @@ export function createDefaultUpdater(options: {
   return createUpdaterController({
     mode,
     disabledReason,
+    oneClickUpdates: options.oneClickUpdates,
     currentVersion: app.getVersion(),
     configDir,
     broadcast: options.broadcast,

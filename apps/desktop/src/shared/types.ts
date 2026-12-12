@@ -187,6 +187,8 @@ export interface AiSettings {
 export interface PreviewFeatureSettings {
   /** Warn when sibling worktrees or active branches touch overlapping files or line ranges. */
   overlappingLinesWarning: boolean
+  /** Download and install updates directly inside opengit instead of linking to GitHub Releases. */
+  oneClickUpdates: boolean
 }
 
 /** Customization of the left side panel's sections (visibility, order, collapse states, and heights). */

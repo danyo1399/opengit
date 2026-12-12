@@ -110,6 +110,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
       setExtendedActivityLog(settings.extendedActivityLog)
       applyZoom(settings.zoom)
       chat.setAccess(settings.agents.chatAccess)
+      updaterRef?.setOneClickUpdates(settings.previewFeatures.oneClickUpdates)
       broadcast('settings:changed', settings)
     },
     updater: {
@@ -133,6 +134,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     broadcast: (state) => broadcast('update:state', state),
     onDownloadedChanged: (updateReady) => installMenu({ updateReady }),
     openExternal: (url) => app.openExternal(url),
+    oneClickUpdates: initialSettings.previewFeatures.oneClickUpdates,
   })
 
   // A token a provider has since refused is set aside, and git tries again with the user's own credentials.

@@ -1,6 +1,7 @@
 import type { AppInfo } from './types'
 
 export const OPENGIT_GITHUB_URL = 'https://github.com/danyo1399/opengit'
+export const OPENGIT_RELEASES_URL = `${OPENGIT_GITHUB_URL}/releases/latest`
 export const OPENGIT_BUG_REPORT_TEMPLATE = 'bug_report.yml'
 
 export interface AboutRow {
