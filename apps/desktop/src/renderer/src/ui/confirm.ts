@@ -5,6 +5,7 @@ import { useUi } from '@renderer/state/uiStore'
 export async function confirm(options: {
   title: string
   description?: ReactNode
+  body?: ReactNode
   confirmLabel: string
   cancelLabel?: string
   danger?: boolean
@@ -12,6 +13,7 @@ export async function confirm(options: {
   const result = await useUi.getState().showDialog({
     title: options.title,
     description: options.description,
+    body: options.body,
     submitLabel: options.confirmLabel,
     cancelLabel: options.cancelLabel,
     danger: options.danger,

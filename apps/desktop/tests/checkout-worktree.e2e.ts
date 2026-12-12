@@ -55,6 +55,74 @@ describe('checking out a branch', () => {
     await waitFor(() => fixture.git(['branch', '--show-current']).trim(), (current) => current === 'feature', 'the local branch to be checked out')
     expect(await page.locator('.og-toast', { hasText: 'failed' }).count()).toBe(0)
   })
+
+  test('warns before checking out a branch in a linked worktree when its name does not match the worktree', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('Main commit', '2026-11-01T10:00:00Z')
+      f.git(['checkout', '-b', 'develop'])
+      await f.write('develop.txt', 'develop\n')
+      f.commit('Develop commit', '2026-11-02T10:00:00Z')
+    })
+    const linkedPath = fixture.path('repo.worktrees/feat-worktree-warn')
+    fixture.git(['worktree', 'add', '-b', 'feat/worktree-warn', linkedPath, 'main'])
+    await fs.writeFile(path.join(linkedPath, 'feature.txt'), 'feature\n')
+    fixture.git(['-C', linkedPath, 'add', 'feature.txt'])
+    fixture.git(['-C', linkedPath, 'commit', '-m', 'Feature commit'])
+
+    const realMain = await fs.realpath(fixture.dir)
+    const realLinked = await fs.realpath(linkedPath)
+
+    app = await launchApp({ openPath: realLinked })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('graph-row').first().waitFor()
+
+    // Double-clicking main (not checked out anywhere) while in linked worktree feat-worktree-warn shows a warning dialog.
+    const mainLabel = page.locator('[data-ref-kind="local"][data-ref-name="main"]')
+    await mainLabel.waitFor()
+    await mainLabel.dblclick()
+
+    const dialog = page.getByRole('dialog')
+    await dialog.waitFor()
+    expect(await dialog.innerText()).toContain('Check out "main" in worktree "feat-worktree-warn"?')
+
+    // Cancelling leaves the linked worktree on feat/worktree-warn.
+    await dialog.getByRole('button', { name: 'Cancel' }).click()
+    await dialog.waitFor({ state: 'detached' })
+    expect(fixture.git(['-C', realLinked, 'branch', '--show-current']).trim()).toBe('feat/worktree-warn')
+
+    // Double-clicking main from the sidebar and confirming proceeds with the checkout in place.
+    await page.locator('.og-ref[data-branch="main"]').dblclick()
+    await dialog.waitFor()
+    await dialog.getByRole('button', { name: 'Check out anyway' }).click()
+    await dialog.waitFor({ state: 'detached' })
+    await waitFor(
+      () => fixture.git(['-C', realLinked, 'branch', '--show-current']).trim(),
+      (current) => current === 'main',
+      'main to be checked out in the linked worktree',
+    )
+
+    // Checking out feat/worktree-warn back in feat-worktree-warn skips the dialog because the names match.
+    const featureLabel = page.locator('[data-ref-kind="local"][data-ref-name="feat/worktree-warn"]')
+    await featureLabel.waitFor()
+    await featureLabel.dblclick()
+    await waitFor(
+      () => fixture.git(['-C', realLinked, 'branch', '--show-current']).trim(),
+      (current) => current === 'feat/worktree-warn',
+      'feat/worktree-warn to be checked out without a warning',
+    )
+    expect(await page.getByRole('dialog').count()).toBe(0)
+
+    // Double-clicking develop (checked out in the primary worktree) switches directly to the primary worktree with no dialog.
+    const developLabel = page.locator('[data-ref-kind="local"][data-ref-name="develop"]')
+    await developLabel.waitFor()
+    await developLabel.dblclick()
+    const mainTab = page.locator(`[data-tab-id="repo:${realMain}"]`)
+    await mainTab.waitFor()
+    await expect.poll(() => mainTab.getAttribute('aria-selected')).toBe('true')
+    expect(await page.getByRole('dialog').count()).toBe(0)
+  })
 })
 
 describe('opening a linked worktree', () => {

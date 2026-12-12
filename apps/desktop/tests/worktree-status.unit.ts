@@ -7,6 +7,7 @@ import { createGitApi } from '../src/main/git'
 import { RepoManager } from '../src/main/repos'
 import { DEFAULT_SETTINGS, mergeSettings } from '../src/shared/settings'
 import {
+  branchMatchesWorktreeName,
   classifyWorktreeFiles,
   DEFAULT_IGNORED_ARTIFACT_PATTERNS,
   isAttentionAgentSession,
@@ -20,6 +21,7 @@ import {
   normalizeIgnoredArtifactPatterns,
   parseIgnoredArtifactPatternsText,
   runningWorktreeAgentsWarning,
+  runningWorktreeCheckoutAgentsWarning,
   visibleUntrackedCount,
   worktreeBadges,
   worktreeGroup,
@@ -627,6 +629,43 @@ describe('runningWorktreeAgentsWarning', () => {
     )
     expect(runningWorktreeAgentsWarning({ agentSessions: 3, agentChats: 2 })).toBe(
       '2 AI agent chats and 3 AI agent sessions are currently running in this worktree and will be stopped and removed.',
+    )
+  })
+})
+
+describe('branchMatchesWorktreeName', () => {
+  it('matches exact names and slash-normalized worktree names', () => {
+    expect(branchMatchesWorktreeName('footer', 'footer')).toBe(true)
+    expect(branchMatchesWorktreeName('feat/worktree-warn', 'feat-worktree-warn')).toBe(true)
+    expect(branchMatchesWorktreeName('feat/nested/topic', 'feat-nested-topic')).toBe(true)
+    expect(branchMatchesWorktreeName('feat\\topic', 'feat-topic')).toBe(true)
+    expect(branchMatchesWorktreeName('main', 'feat-worktree-warn')).toBe(false)
+    expect(branchMatchesWorktreeName('feat/other', 'feat-worktree-warn')).toBe(false)
+    expect(branchMatchesWorktreeName('', 'feat-worktree-warn')).toBe(false)
+    expect(branchMatchesWorktreeName('main', '')).toBe(false)
+  })
+})
+
+describe('runningWorktreeCheckoutAgentsWarning', () => {
+  it('formats singular, plural, and combined agent session and chat warnings for branch switches', () => {
+    expect(runningWorktreeCheckoutAgentsWarning({ agentSessions: 0, agentChats: 0 })).toBe('')
+    expect(runningWorktreeCheckoutAgentsWarning({ agentSessions: 1, agentChats: 0 })).toBe(
+      'An AI agent session is currently running in this worktree; switching branches could disrupt its work.',
+    )
+    expect(runningWorktreeCheckoutAgentsWarning({ agentSessions: 2, agentChats: 0 })).toBe(
+      '2 AI agent sessions are currently running in this worktree; switching branches could disrupt their work.',
+    )
+    expect(runningWorktreeCheckoutAgentsWarning({ agentSessions: 0, agentChats: 1 })).toBe(
+      'An AI agent chat is currently running in this worktree; switching branches could disrupt its work.',
+    )
+    expect(runningWorktreeCheckoutAgentsWarning({ agentSessions: 0, agentChats: 2 })).toBe(
+      '2 AI agent chats are currently running in this worktree; switching branches could disrupt their work.',
+    )
+    expect(runningWorktreeCheckoutAgentsWarning({ agentSessions: 1, agentChats: 1 })).toBe(
+      '1 AI agent chat and 1 AI agent session are currently running in this worktree; switching branches could disrupt their work.',
+    )
+    expect(runningWorktreeCheckoutAgentsWarning({ agentSessions: 3, agentChats: 2 })).toBe(
+      '2 AI agent chats and 3 AI agent sessions are currently running in this worktree; switching branches could disrupt their work.',
     )
   })
 })

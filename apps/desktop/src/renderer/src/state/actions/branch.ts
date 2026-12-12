@@ -7,13 +7,14 @@ import { headRef, isOverwriteError, offerAutostash, reportError, reportStashConf
 import { rebasingBranch, type RepoState } from '@renderer/state/repoStore'
 import { GitBranch } from 'lucide-react'
 import { notifyDone, toast } from '@renderer/state/uiStore'
-import { countLabel, shortSha } from '@renderer/util/format'
+import { branchMatchesWorktreeName, runningWorktreeCheckoutAgentsWarning } from '@shared/worktreeStatus'
+import { countLabel, shortSha, baseName } from '@renderer/util/format'
 import { samePath } from '@renderer/util/paths'
 import { confirm } from '@renderer/ui/confirm'
 import { prompt } from '@renderer/ui/prompt'
-import { branchDeleteBody } from '@renderer/ui/BranchCard'
+import { branchDeleteBody, worktreeRunningAgentsWarningBody } from '@renderer/ui/BranchCard'
 import { refNameError, refNameTaken, spacesToDashes } from '@renderer/util/refs'
-import { openWorktree } from './worktrees'
+import { openWorktree, runningAgentsInWorktree } from './worktrees'
 import { squashPlan } from '@renderer/util/squash'
 import { rewritePlan, type Rewrite } from '@renderer/util/rewrite'
 
@@ -54,7 +55,7 @@ function reportCheckoutStash(result: CheckoutResult | undefined, target: string)
 export async function checkout(
   store: StoreApi<RepoState>,
   ref: string,
-  options: { createLocal?: boolean } = {},
+  options: { createLocal?: boolean; skipWorktreeWarning?: boolean } = {},
 ): Promise<boolean> {
   const state = store.getState()
   const path = state.path
@@ -67,7 +68,7 @@ export async function checkout(
   if (target === currentBranch(store)) return true
 
   // git checks a branch out in one worktree at a time: offer the worktree that has it instead.
-  const elsewhere = local && state.worktrees.find((worktree) => worktree.branch === local.name && worktree.path !== path)
+  const elsewhere = local && state.worktrees.find((worktree) => !worktree.isBare && worktree.branch === local.name && !samePath(worktree.path, path))
   if (elsewhere) {
     const open = await confirm({
       title: `${local.name} is checked out in another worktree`,
@@ -77,6 +78,29 @@ export async function checkout(
     if (open) openWorktree(elsewhere)
     return false
   }
+
+  const targetBranch = local?.name ?? (remote ? remote.shortName : null)
+  if (!options.skipWorktreeWarning && targetBranch) {
+    const currentWorktree = state.worktrees.find((worktree) => !worktree.isBare && samePath(worktree.path, path))
+    const isLinkedWorktree = currentWorktree ? !currentWorktree.isMain : Boolean(state.info?.isLinkedWorktree)
+    const worktreeName = currentWorktree?.name ?? baseName(path)
+    if (isLinkedWorktree && !branchMatchesWorktreeName(targetBranch, worktreeName)) {
+      const runningAgents = await runningAgentsInWorktree(path)
+      const agentsWarning = runningWorktreeCheckoutAgentsWarning(runningAgents)
+      const current = currentBranch(store)
+      const confirmed = await confirm({
+        title: `Check out "${targetBranch}" in worktree "${worktreeName}"?`,
+        description: current
+          ? `This linked worktree ("${worktreeName}") is currently on "${current}", and "${targetBranch}" does not match the worktree name. Switching branches here will change this worktree's checkout in place and could disrupt active work or agents, or affect the wrong branch if this worktree is deleted later.`
+          : `This linked worktree ("${worktreeName}") does not match the branch "${targetBranch}". Switching branches here will change this worktree's checkout in place and could disrupt active work or agents, or affect the wrong branch if this worktree is deleted later.`,
+        ...(agentsWarning ? { body: worktreeRunningAgentsWarningBody(agentsWarning) } : {}),
+        confirmLabel: 'Check out anyway',
+        danger: true,
+      })
+      if (!confirmed) return false
+    }
+  }
+
   const request = (extra: { autostash?: boolean; force?: boolean } = {}) =>
     api.git.checkout(path, { ref: target, createLocal: options.createLocal && target === ref, ...extra })
 
@@ -93,7 +117,7 @@ export async function checkout(
         await store.getState().refresh('refs')
       },
       redo: async () => {
-        await checkout(store, ref, options)
+        await checkout(store, ref, { ...options, skipWorktreeWarning: true })
       },
     })
     return true

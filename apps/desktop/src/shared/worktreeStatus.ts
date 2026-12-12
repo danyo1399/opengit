@@ -310,6 +310,29 @@ export function runningWorktreeAgentsWarning(counts: RunningWorktreeAgents): str
   return `${chats} and ${sessions} are currently running in this worktree and will be stopped and removed.`
 }
 
+/** True when a branch name matches a worktree folder name directly or after normalizing path separators to `-`. */
+export function branchMatchesWorktreeName(branchName: string, worktreeName: string): boolean {
+  if (!branchName || !worktreeName) return false
+  return branchName === worktreeName || branchName.replace(/[\\/]+/g, '-') === worktreeName
+}
+
+/** Warning message describing running AI agent chats or workspace agent sessions that could be disrupted by switching branches in a worktree. */
+export function runningWorktreeCheckoutAgentsWarning(counts: RunningWorktreeAgents): string {
+  const { agentSessions, agentChats } = counts
+  if (agentSessions <= 0 && agentChats <= 0) return ''
+  if (agentSessions > 0 && agentChats <= 0) {
+    if (agentSessions === 1) return 'An AI agent session is currently running in this worktree; switching branches could disrupt its work.'
+    return `${agentSessions} AI agent sessions are currently running in this worktree; switching branches could disrupt their work.`
+  }
+  if (agentChats > 0 && agentSessions <= 0) {
+    if (agentChats === 1) return 'An AI agent chat is currently running in this worktree; switching branches could disrupt its work.'
+    return `${agentChats} AI agent chats are currently running in this worktree; switching branches could disrupt their work.`
+  }
+  const chats = agentChats === 1 ? '1 AI agent chat' : `${agentChats} AI agent chats`
+  const sessions = agentSessions === 1 ? '1 AI agent session' : `${agentSessions} AI agent sessions`
+  return `${chats} and ${sessions} are currently running in this worktree; switching branches could disrupt their work.`
+}
+
 /** Clean, merged/unchanged, nothing unpushed, no unmerged stopped agent, and no running or attention-needing AI agent (ignored regenerable artifacts do not prevent settling). */
 export function isSettled(
   checkout: WorktreeStatusCheckout,

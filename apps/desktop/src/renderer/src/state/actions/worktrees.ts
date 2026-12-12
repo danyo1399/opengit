@@ -25,9 +25,9 @@ function mainRepoPath(state: RepoState): string {
 }
 
 /** Count live AI agent sessions and running built-in agent chats in `worktreePath`. */
-async function runningAgentsInWorktree(worktreePath: string): Promise<RunningWorktreeAgents> {
+export async function runningAgentsInWorktree(worktreePath: string): Promise<RunningWorktreeAgents> {
   const seenTabIds = new Set<string>()
-  for (const [repoPath, repoStore] of Object.entries(useApp.getState().repoStores)) {
+  for (const [repoPath, repoStore] of Object.entries(useApp.getState().repoStores ?? {})) {
     for (const tab of repoStore.getState().terminals) {
       if (seenTabIds.has(tab.id)) continue
       if (!isSameOrSubpath(tab.cwd ?? repoPath, worktreePath)) continue
@@ -36,7 +36,7 @@ async function runningAgentsInWorktree(worktreePath: string): Promise<RunningWor
   }
 
   let agentChats = 0
-  const runningChats = await api.chat.listRunning().catch(() => null)
+  const runningChats = api.chat?.listRunning ? await api.chat.listRunning().catch(() => null) : null
   if (runningChats !== null) {
     const seenChatIds = new Set<string>()
     for (const session of runningChats) {
