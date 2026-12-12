@@ -227,6 +227,7 @@ interface FilterableSelectProps {
   'aria-label'?: string
   'data-testid'?: string
   value: string
+  placeholder?: string
   options: { value: string; label: string; disabled?: boolean }[]
   disabled?: boolean
   className?: string
@@ -241,6 +242,7 @@ export function FilterableSelect({
   'aria-label': ariaLabel,
   'data-testid': testId,
   value,
+  placeholder,
   options,
   disabled,
   className,
@@ -252,7 +254,9 @@ export function FilterableSelect({
   const buttonRef = useRef<HTMLButtonElement>(null)
   const menu = useUi((state) => state.menu)
   const isOpen = Boolean(menu && buttonRef.current && menu.anchor === buttonRef.current)
-  const selectedLabel = options.find((option) => option.value === value)?.label ?? value
+  const selectedOption = options.find((option) => option.value === value)
+  const isPlaceholder = value === '' && !selectedOption && Boolean(placeholder)
+  const selectedLabel = selectedOption?.label ?? (value || placeholder || '')
 
   const toggleMenu = () => {
     const anchor = buttonRef.current
@@ -319,7 +323,7 @@ export function FilterableSelect({
         onClick={toggleMenu}
         onKeyDown={onTriggerKeyDown}
       >
-        <span className="og-select__value og-truncate">{selectedLabel}</span>
+        <span className={cx('og-select__value og-truncate', isPlaceholder && 'og-select__placeholder')}>{selectedLabel}</span>
       </button>
     </div>
   )

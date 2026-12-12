@@ -2,6 +2,7 @@
 export * from './history'
 export * from './worktree'
 export * from './branch'
+export * from './branchCleanup'
 export * from './merge'
 export * from './remote'
 export * from './stash'

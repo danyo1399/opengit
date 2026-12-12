@@ -426,7 +426,10 @@ export function createGitApi(context: GitApiContext): GitApi {
 
     createBranch: async (p, name, options) => core.createBranch(await repo(p), name, options),
     renameBranch: async (p, oldName, newName) => core.renameBranch(await repo(p), oldName, newName),
-    deleteBranch: async (p, name, options) => core.deleteBranch(await repo(p), name, options),
+    deleteBranch: async (p, name, options) => {
+      const handle = await repo(p)
+      return options?.remote ? remote(() => core.deleteBranch(handle, name, options)) : core.deleteBranch(handle, name, options)
+    },
     checkout: async (p, options) => core.checkout(await repo(p), options),
     setUpstream: async (p, branch, upstream) => core.setUpstream(await repo(p), branch, upstream),
     moveBranch: async (p, name, target, mode) => core.moveBranch(await repo(p), name, target, mode),
@@ -434,6 +437,7 @@ export function createGitApi(context: GitApiContext): GitApi {
     fastForward: async (p, branch, to) => core.fastForward(await repo(p), branch, to),
     defaultBranch: async (p, remote) => core.getDefaultBranch(await repo(p), remote),
     branchBase: async (p, branch) => core.getBranchBase(await repo(p), branch),
+    findMergedBranches: async (p, target, options) => core.findMergedBranches(await repo(p), target, options),
 
     merge: async (p, options) => core.merge(await repo(p), options),
     previewMerge: async (p, ref) => core.previewMerge(await repo(p), ref),

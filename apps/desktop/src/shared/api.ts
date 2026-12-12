@@ -25,6 +25,7 @@ import type {
   FetchOptions,
   FileContent,
   FileDiff,
+  FindMergedBranchesOptions,
   FinishGitflowOptions,
   GitflowConfig,
   GitflowKind,
@@ -39,6 +40,7 @@ import type {
   MergeOptions,
   MergeOutcome,
   MergeStages,
+  MergedBranchesResult,
   OperationOutcome,
   OverlapReport,
   PullOptions,
@@ -349,6 +351,7 @@ export interface GitApi {
   fastForward(repoPath: string, branch: string, to: string): Promise<boolean>
   defaultBranch(repoPath: string, remote: string): Promise<string | null>
   branchBase(repoPath: string, branch: string): Promise<string | null>
+  findMergedBranches(repoPath: string, target: string, options?: FindMergedBranchesOptions): Promise<MergedBranchesResult>
 
   merge(repoPath: string, options: MergeOptions): Promise<MergeOutcome>
   previewMerge(repoPath: string, ref: string): Promise<{ clean: boolean; conflicted: string[] }>
@@ -936,6 +939,7 @@ export const METHOD_LABELS: Readonly<Record<string, string>> = {
   'git.stashDrop': 'Dropping stash',
   'git.stashEditMessage': 'Editing stash message',
   'git.clone': 'Cloning',
+  'git.findMergedBranches': 'Scanning merged branches',
   'repo.clone': 'Cloning',
   'repo.init': 'Initializing',
 }

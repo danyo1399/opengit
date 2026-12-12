@@ -64,6 +64,7 @@ export type CenterView =
   | { kind: 'merge'; path?: string }
   | { kind: 'rebase'; onto: string; steps: RebaseStep[] }
   | { kind: 'compare'; base: string; compare: string }
+  | { kind: 'branchCleanup'; target?: string }
   | { kind: 'search'; text: string; regex: boolean; caseSensitive: boolean; wholeWord: boolean }
   /** An issue of the repository's service by its number; or of a service that tracks work apart from repositories, by its own name for it. */
   | { kind: 'issue'; number: number; key?: string; tracker?: 'jira' | 'trello' }

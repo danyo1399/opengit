@@ -16,6 +16,7 @@ import {
   Redo2,
   Search,
   Terminal,
+  Trash2,
   TriangleAlert,
   Undo2,
   Upload,
@@ -27,7 +28,7 @@ import type { EditorInfo, TerminalInfo } from '@shared/types'
 import { CUSTOM_TERMINAL, customTerminalLabel } from '@shared/terminals'
 import { api } from '@renderer/api/client'
 import { useApp } from '@renderer/state/appStore'
-import { addTerminal, checkout, createBranch, forcePush, openInEditor, openInTerminal, pull, push, startAgentSession, stashApply, stashDrop, stashSave, terminalCommand } from '@renderer/state/actions'
+import { addTerminal, checkout, createBranch, forcePush, openBranchCleanup, openInEditor, openInTerminal, pull, push, startAgentSession, stashApply, stashDrop, stashSave, terminalCommand } from '@renderer/state/actions'
 import { openProposal } from '@renderer/state/actions/github'
 import { undoLast, redoLast } from '@renderer/state/actions/history'
 import { fetch } from '@renderer/state/actions/remote'
@@ -278,6 +279,7 @@ export function Toolbar() {
     })),
     ...(branches.length > 1 ? [{ type: 'separator' as const }] : []),
     { label: 'New branch…', icon: <GitBranch />, disabled: locked, onSelect: () => void createBranch(store) },
+    { label: 'Clean up merged branches…', icon: <Trash2 />, disabled: locked, onSelect: () => openBranchCleanup(store) },
   ]
 
   const pullItems: MenuItem[] = [

@@ -511,6 +511,10 @@
   flex: 1;
 }
 
+.og-select__placeholder {
+  color: var(--text-faint);
+}
+
 /* Checkboxes and radios */
 .og-check {
   display: flex;

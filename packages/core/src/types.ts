@@ -812,3 +812,58 @@ export interface OverlapReport {
   currentFiles: string[]
   overlaps: BranchOverlap[]
 }
+
+/** How a branch was determined to have all of its commits included in a target branch. */
+export type MergedBranchMatch = 'ancestor' | 'patch-id' | 'squash'
+
+/** A local or remote branch whose commits are all included in a chosen target branch. */
+export interface MergedBranchCandidate {
+  /** `feature/foo` for local branches, `origin/feature/foo` for remote-tracking branches. */
+  name: string
+  /** Branch name without the remote prefix, e.g. `feature/foo`. */
+  shortName: string
+  /** Full ref name, e.g. `refs/heads/feature/foo` or `refs/remotes/origin/feature/foo`. */
+  fullRef: string
+  sha: Sha
+  isLocal: boolean
+  isRemote: boolean
+  remote?: string
+  /** True when this local branch is currently checked out as HEAD in this repository. */
+  isCurrent: boolean
+  /** Path of the worktree where this local branch is checked out, if checked out in any linked/other worktree. */
+  worktreePath?: string
+  /** Name of the worktree where this local branch is checked out, if checked out in another worktree. */
+  worktreeName?: string
+  /** Upstream short name for local branches, e.g. `origin/feature/foo`. */
+  upstream?: string
+  /** True when the local branch's upstream no longer exists on the remote. */
+  gone: boolean
+  /** True when this branch is the direct upstream/local counterpart of the chosen target branch. */
+  isTargetCounterpart: boolean
+  /** True when this branch is a remote's default branch (from `refs/remotes/<remote>/HEAD`) or its local counterpart. */
+  isDefaultBranch: boolean
+  /** How this branch's commits were matched against the target branch. */
+  matchKind: MergedBranchMatch
+  /** Number of non-merge commits on this branch not directly reachable from the target (0 for direct ancestors). */
+  unmergedCommitCount: number
+  /** Tip commit date in epoch milliseconds. */
+  commitDate: number
+  /** Tip commit author name. */
+  authorName: string
+  /** First line of the tip commit message. */
+  summary: string
+}
+
+/** Result of scanning all local and remote branches against a target branch. */
+export interface MergedBranchesResult {
+  target: string
+  targetFullRef: string
+  targetSha: Sha
+  branches: MergedBranchCandidate[]
+  totalChecked: number
+}
+
+export interface FindMergedBranchesOptions {
+  /** Maximum target-side commits scanned per unmerged branch for patch-ID matching (default 5000). */
+  maxTargetCommits?: number
+}

@@ -4,7 +4,7 @@
  */
 import type { Branch, Remote, Sha, Stash, Tag } from '@opengit/core'
 import type { StoreApi } from 'zustand'
-import { Cherry, ExternalLink, GitBranch, GitCompareArrows, GitPullRequest, MessageSquarePlus, Pin, PinOff, RotateCcw, Sparkles, Undo2 } from 'lucide-react'
+import { Cherry, ExternalLink, GitBranch, GitCompareArrows, GitPullRequest, MessageSquarePlus, Pin, PinOff, RotateCcw, Sparkles, Trash2, Undo2 } from 'lucide-react'
 import type { RepoState } from '@renderer/state/repoStore'
 import { addBranchToChat, addCommitsToChat, addTagToChat, explainBranchChanges, explainTagChanges } from '@renderer/state/actions/chatContext'
 import { openBranchCompare, promptCompareBranches } from '@renderer/state/actions/compare'
@@ -43,6 +43,7 @@ import {
   forcePush,
   forcePushBranch,
   mergeDialog,
+  openBranchCleanup,
   pull,
   push,
   pushBranch,
@@ -188,6 +189,7 @@ function branchCompareItems(store: StoreApi<RepoState>, branch: Branch): MenuIte
       : []),
     { label: 'Compare with…', icon: <GitCompareArrows />, onSelect: () => void promptCompareBranches(store, branch.name) },
     { label: 'Compare with working directory', onSelect: () => compareWithWorkingDirectory(store, branch.sha, branch.name) },
+    { label: `Clean up branches merged into ${branch.name}…`, icon: <Trash2 />, onSelect: () => openBranchCleanup(store, branch.name) },
   ]
 }
 

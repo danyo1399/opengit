@@ -31,6 +31,7 @@ import {
   SquareTerminal,
   Sun,
   Tag,
+  Trash2,
   Undo2,
 } from 'lucide-react'
 import type { Commit } from '@opengit/core'
@@ -46,6 +47,7 @@ import {
   diffToolRequest,
   editAnyFile,
   newFile,
+  openBranchCleanup,
   openInDiffTool,
   openInEditor,
   openInTerminal,
@@ -275,6 +277,14 @@ function commands(
           keywords: 'diff cherry rebased branches',
           icon: GitCompareArrows,
           run: () => void promptCompareBranches(store),
+        },
+        {
+          key: 'cleanup-merged-branches',
+          group: 'Commands',
+          label: 'Clean up merged branches…',
+          keywords: 'delete prune stale merged rebased patch branches cleanup',
+          icon: Trash2,
+          run: () => openBranchCleanup(store),
         },
         {
           key: 'code-search',

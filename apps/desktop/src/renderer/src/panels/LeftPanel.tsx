@@ -37,7 +37,7 @@ import {
 } from 'lucide-react'
 import { gitflowKindOf, type Branch, type GitflowKind, type Remote, type Stash } from '@opengit/core'
 import { useBranchColors } from '@renderer/state/branchColors'
-import { checkout, createBranch, push, startGitflow, stashApply, stashDrop, stashSave, viewStash } from '@renderer/state/actions'
+import { checkout, createBranch, openBranchCleanup, push, startGitflow, stashApply, stashDrop, stashSave, viewStash } from '@renderer/state/actions'
 import { addRemote, fetch, openRemoteInBrowser, pull, remoteWebUrl } from '@renderer/state/actions/remote'
 import { openCreateIssueView, openProposal, publishToGitHub } from '@renderer/state/actions/github'
 import { addWorktree } from '@renderer/state/actions/worktrees'
@@ -915,7 +915,18 @@ export function LeftPanel({ onCollapse }: { onCollapse?: () => void } = {}) {
       id: 'local',
       title: 'Local',
       count: local.length,
-      action: <IconButton icon={Plus} label="Create branch" size="sm" onClick={() => void createBranch(store)} />,
+      action: (
+        <>
+          <IconButton
+            icon={Trash2}
+            label="Clean up merged branches"
+            size="sm"
+            data-testid="cleanup-merged-branches-btn"
+            onClick={() => openBranchCleanup(store)}
+          />
+          <IconButton icon={Plus} label="Create branch" size="sm" onClick={() => void createBranch(store)} />
+        </>
+      ),
       contextItems: [
         ...kindItems('heads', 'branches'),
         ...(localFolderPaths.length > 0
@@ -925,6 +936,8 @@ export function LeftPanel({ onCollapse }: { onCollapse?: () => void } = {}) {
               { label: 'Collapse all folders', onSelect: () => setScopeFolders('local', localFolderPaths, false) },
             ]
           : []),
+        { type: 'separator' as const },
+        { label: 'Clean up merged branches…', icon: <Trash2 />, onSelect: () => openBranchCleanup(store) },
       ],
       render: () => (
         <>
@@ -1012,6 +1025,8 @@ export function LeftPanel({ onCollapse }: { onCollapse?: () => void } = {}) {
               { label: 'Collapse all folders', onSelect: () => setAllRemoteFolders(false) },
             ]
           : []),
+        { type: 'separator' as const },
+        { label: 'Clean up merged branches…', icon: <Trash2 />, onSelect: () => openBranchCleanup(store) },
       ],
       render: () => (
         <>
