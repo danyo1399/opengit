@@ -36,6 +36,20 @@ On macOS, local `pnpm package` and `pnpm dist` builds sign the app with an avail
 
 GitHub Releases (`.github/workflows/release.yml`) sign and notarize the macOS build with a Developer ID Application certificate and an App Store Connect API key using the `CSC_LINK`, `CSC_KEY_PASSWORD`, `APPLE_API_KEY`, `APPLE_API_KEY_ID`, and `APPLE_API_ISSUER` secrets.
 
+## Branching
+
+This repository uses Git Flow: `develop` is the default branch, where `feature/` branches start
+and finish, while `main` holds only what has been released and is never committed to directly.
+
+A `release/` branch is cut from `develop`, where release candidates are tagged and published as
+`v<version>-rc.<n>` (`rc.1`, `rc.2`, …) while `develop` moves on. Finishing a release merges it
+into `main` and `develop` and tags `main` as `v<version>`. A `hotfix/` branch starts on `main`
+and finishes into both `main` and `develop`.
+
+CI runs on pull requests and on pushes to `main`, `develop`, `release/*` and `hotfix/*`.
+`release.yml` publishes a stable release only for a version tag whose commit is on `main`, and
+a prerelease for one on `main` or a `release/*` branch.
+
 ## What it does
 
 **Working with changes**

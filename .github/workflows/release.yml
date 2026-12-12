@@ -1,6 +1,6 @@
 # Builds opengit for macOS, Windows and Linux and publishes a GitHub release
-# when a version tag (v1.2.3, or v1.2.3-beta.1 for a prerelease) is pushed for a
-# commit on main:
+# when a version tag is pushed: a stable tag (v1.2.3) must be on main, and a
+# prerelease tag (v1.2.3-rc.1) on main or a release/* branch:
 #
 #   git tag v0.2.0 && git push origin v0.2.0
 #
@@ -55,13 +55,27 @@ jobs:
           echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
           echo "Releasing $version (prerelease: $prerelease)"
 
-      - name: Check the tagged commit is on main
+      - name: Check the tagged commit is on a release branch
         run: |
           git fetch origin main
-          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
-            echo "::error::Tag $GITHUB_REF_NAME points at $GITHUB_SHA, which is not on main. Tag a commit on main."
-            exit 1
+          git fetch origin '+refs/heads/release/*:refs/remotes/origin/release/*' || true
+
+          allowed=(origin/main)
+          if [[ "${{ steps.version.outputs.prerelease }}" == "true" ]]; then
+            while IFS= read -r ref; do
+              allowed+=("$ref")
+            done < <(git for-each-ref --format='%(refname)' refs/remotes/origin/release/)
           fi
+
+          for ref in "${allowed[@]}"; do
+            if git merge-base --is-ancestor "$GITHUB_SHA" "$ref"; then
+              echo "$GITHUB_SHA is on $ref"
+              exit 0
+            fi
+          done
+
+          echo "::error::Tag $GITHUB_REF_NAME points at $GITHUB_SHA, which is on none of: ${allowed[*]}. Tag a stable release on main, or a release candidate on its release branch."
+          exit 1
 
   test:
     name: Typecheck and test
