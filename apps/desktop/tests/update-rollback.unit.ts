@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import * as nodeFs from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -24,11 +25,46 @@ import {
   UPDATE_ROLLBACK_DIR,
   UPDATE_ROLLBACK_MANIFEST_FILE,
   writeRollbackManifest,
+  type RollbackFs,
   type UpdateRollbackManifest,
 } from '../src/main/updateRollback'
 
 const tempDirs: string[] = []
 const spawnedChildren: ChildProcess[] = []
+
+function buildMinimalAsar(content: string): Buffer {
+  const fileContent = Buffer.from(content, 'utf8')
+  const header = JSON.stringify({
+    files: {
+      'index.js': {
+        size: fileContent.length,
+        offset: '0',
+      },
+    },
+  })
+  const headerBuf = Buffer.from(header, 'utf8')
+  const alignedHeaderLen = Math.ceil(headerBuf.length / 4) * 4
+  const headerPickle = Buffer.alloc(8 + alignedHeaderLen)
+  headerPickle.writeUInt32LE(4 + alignedHeaderLen, 0)
+  headerPickle.writeUInt32LE(headerBuf.length, 4)
+  headerBuf.copy(headerPickle, 8)
+
+  const sizePickle = Buffer.alloc(8)
+  sizePickle.writeUInt32LE(4, 0)
+  sizePickle.writeUInt32LE(headerPickle.length, 4)
+
+  return Buffer.concat([sizePickle, headerPickle, fileContent])
+}
+
+function createDeferred<T = void>(): { promise: Promise<T>; resolve: (value: T) => void; reject: (error: unknown) => void } {
+  let resolve!: (value: T) => void
+  let reject!: (error: unknown) => void
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
 
 function makeTempDir(): string {
   const dir = mkdtempSync(join(tmpdir(), 'opengit-rollback-test-'))
@@ -610,5 +646,321 @@ describe('watchdog script generation and env sanitization', () => {
     expect(posix).toContain('OPENGIT_RB_TRIGGER')
     expect(posix).toContain('/usr/bin/ditto')
     expect(posix).toContain('unset_rb_env')
+  })
+})
+
+describe('ASAR-aware filesystem adapter, cleanup serialization, and logging', () => {
+  it('backs up, confirms, reconciles, and repeats updates for macOS .app bundles with app.asar, unpacked modules, and symlinks', async () => {
+    const dir = makeTempDir()
+    const configDir = join(dir, 'config')
+    const bundlePath = join(dir, 'Applications', 'opengit.app')
+    const macosDir = join(bundlePath, 'Contents', 'MacOS')
+    const resourcesDir = join(bundlePath, 'Contents', 'Resources')
+    const unpackedDir = join(resourcesDir, 'app.asar.unpacked')
+    const frameworkVersionDir = join(bundlePath, 'Contents', 'Frameworks', 'Foo.framework', 'Versions', 'A')
+    mkdirSync(macosDir, { recursive: true })
+    mkdirSync(unpackedDir, { recursive: true })
+    mkdirSync(frameworkVersionDir, { recursive: true })
+
+    const binPath = join(macosDir, 'opengit')
+    writeFileSync(binPath, '#!/bin/sh\necho mac-0.1.6\n', 'utf8')
+    chmodSync(binPath, 0o755)
+    writeFileSync(join(bundlePath, 'Contents', 'Info.plist'), '<plist>0.1.6</plist>', 'utf8')
+    const asarV1 = buildMinimalAsar('console.log("0.1.6");\n')
+    writeFileSync(join(resourcesDir, 'app.asar'), asarV1)
+    writeFileSync(join(unpackedDir, 'native.node'), 'native-binary-0.1.6', 'utf8')
+    writeFileSync(join(frameworkVersionDir, 'Foo'), 'framework-bin', 'utf8')
+    symlinkSync('A', join(bundlePath, 'Contents', 'Frameworks', 'Foo.framework', 'Versions', 'Current'))
+
+    const rmCalls: Array<{ target: string; options: unknown }> = []
+    const trackedFs: RollbackFs = {
+      ...nodeFs,
+      promises: {
+        ...nodeFs.promises,
+        rm: async (target, options) => {
+          rmCalls.push({ target: String(target), options })
+          return nodeFs.promises.rm(target, options)
+        },
+      },
+    }
+
+    const oldProc = spawnSleeper(30)
+    const manager = createUpdateRollbackManager({
+      configDir,
+      platform: 'darwin',
+      execPath: binPath,
+      env: { ...process.env },
+      oldPid: oldProc.pid,
+      waitExitSec: 5,
+      timeoutSec: 5,
+      pollIntervalSec: 0.1,
+      skipRelaunch: true,
+      fs: trackedFs,
+    })
+
+    const ctx1 = await manager.prepareInstall({ previousVersion: '0.1.6', targetVersion: '0.2.0' })
+    killQuietly(ctx1.manifest.watchdogPid)
+    expect(lstatSync(join(ctx1.backupPath, 'Contents', 'Resources', 'app.asar')).isFile()).toBe(true)
+    expect(readFileSync(join(ctx1.backupPath, 'Contents', 'Resources', 'app.asar')).equals(asarV1)).toBe(true)
+
+    await manager.confirmHealthyStartup('0.2.0')
+    expect(existsSync(ctx1.backupPath)).toBe(false)
+    expect(rmCalls).toContainEqual({
+      target: join(ctx1.rollbackDir, 'backup'),
+      options: { recursive: true, force: true, maxRetries: 5, retryDelay: 100 },
+    })
+
+    expect(manager.reconcileOnStartup('0.2.0')).toEqual({ kind: 'none' })
+    await vi.waitFor(() => expect(existsSync(ctx1.rollbackDir)).toBe(false))
+
+    // Consecutive update on the same manager succeeds cleanly.
+    const asarV2 = buildMinimalAsar('console.log("0.2.0");\n')
+    writeFileSync(join(resourcesDir, 'app.asar'), asarV2)
+    const ctx2 = await manager.prepareInstall({ previousVersion: '0.2.0', targetVersion: '0.3.0' })
+    killQuietly(ctx2.manifest.watchdogPid)
+    expect(readFileSync(join(ctx2.backupPath, 'Contents', 'Resources', 'app.asar')).equals(asarV2)).toBe(true)
+
+    // Fallback copyMacBundle path (without /usr/bin/ditto) preserves app.asar as a regular file and symlinks verbatim.
+    const fallbackConfigDir = join(dir, 'config-fallback')
+    const fallbackFs: RollbackFs = {
+      ...nodeFs,
+      existsSync: (target) => (String(target) === '/usr/bin/ditto' ? false : nodeFs.existsSync(target)),
+    }
+    const fallbackManager = createUpdateRollbackManager({
+      configDir: fallbackConfigDir,
+      platform: 'darwin',
+      execPath: binPath,
+      env: { ...process.env },
+      oldPid: oldProc.pid,
+      waitExitSec: 5,
+      timeoutSec: 5,
+      pollIntervalSec: 0.1,
+      skipRelaunch: true,
+      fs: fallbackFs,
+    })
+    const ctxFallback = await fallbackManager.prepareInstall({ previousVersion: '0.2.0', targetVersion: '0.3.0' })
+    killQuietly(ctxFallback.manifest.watchdogPid)
+    const fallbackAsar = join(ctxFallback.backupPath, 'Contents', 'Resources', 'app.asar')
+    const fallbackSymlink = join(ctxFallback.backupPath, 'Contents', 'Frameworks', 'Foo.framework', 'Versions', 'Current')
+    expect(lstatSync(fallbackAsar).isFile()).toBe(true)
+    expect(readFileSync(fallbackAsar).equals(asarV2)).toBe(true)
+    expect(lstatSync(fallbackSymlink).isSymbolicLink()).toBe(true)
+    expect(readlinkSync(fallbackSymlink)).toBe('A')
+  })
+
+  it('backs up and restores Windows NSIS install directories preserving resources/app.asar as a regular file', async () => {
+    const dir = makeTempDir()
+    const configDir = join(dir, 'config')
+    const installDir = join(dir, 'win-app')
+    const resourcesDir = join(installDir, 'resources')
+    const unpackedDir = join(resourcesDir, 'app.asar.unpacked')
+    mkdirSync(unpackedDir, { recursive: true })
+
+    const exePath = join(installDir, 'opengit.exe')
+    const asarPath = join(resourcesDir, 'app.asar')
+    const unpackedFile = join(unpackedDir, 'native.node')
+    const asarV1 = buildMinimalAsar('console.log("win-0.1.6");\n')
+    writeFileSync(exePath, 'win-exe-0.1.6', 'utf8')
+    writeFileSync(asarPath, asarV1)
+    writeFileSync(unpackedFile, 'win-native-0.1.6', 'utf8')
+
+    const oldProc = spawnSleeper(30)
+    const manager = createUpdateRollbackManager({
+      configDir,
+      platform: 'win32',
+      execPath: exePath,
+      env: { ...process.env },
+      oldPid: oldProc.pid,
+      waitExitSec: 5,
+      timeoutSec: 5,
+      pollIntervalSec: 0.1,
+      skipRelaunch: true,
+    })
+
+    const ctx = await manager.prepareInstall({ previousVersion: '0.1.6', targetVersion: '0.2.0' })
+    const backupAsar = join(ctx.backupPath, 'resources', 'app.asar')
+    expect(lstatSync(backupAsar).isFile()).toBe(true)
+    expect(readFileSync(backupAsar).equals(asarV1)).toBe(true)
+    expect(readFileSync(join(ctx.backupPath, 'resources', 'app.asar.unpacked', 'native.node'), 'utf8')).toBe('win-native-0.1.6')
+
+    // Simulate damaged install where opengit.exe was removed and app.asar was corrupted.
+    rmSync(exePath)
+    writeFileSync(asarPath, Buffer.from('corrupted-0.2.0', 'utf8'))
+
+    const outcome = await manager.handleInstallFailure(ctx, 'NSIS installer error')
+    expect(outcome).toEqual({ restored: true })
+    expect(readFileSync(exePath, 'utf8')).toBe('win-exe-0.1.6')
+    expect(lstatSync(asarPath).isFile()).toBe(true)
+    expect(readFileSync(asarPath).equals(asarV1)).toBe(true)
+    expect(existsSync(ctx.rollbackDir)).toBe(false)
+  })
+
+  it('deduplicates cleanupRollbackDirAsync and awaits in-flight cleanup in prepareInstall (both resolve and reject)', async () => {
+    for (const mode of ['resolve', 'reject'] as const) {
+      const dir = makeTempDir()
+      const configDir = join(dir, 'config')
+      const appFile = join(dir, 'opengit.AppImage')
+      writeFileSync(appFile, 'v0.2.0', 'utf8')
+      chmodSync(appFile, 0o755)
+
+      const rollbackDir = join(configDir, UPDATE_ROLLBACK_DIR)
+      mkdirSync(join(rollbackDir, 'backup'), { recursive: true })
+      writeFileSync(join(rollbackDir, 'backup', 'stale'), 'stale', 'utf8')
+      await writeRollbackManifest(configDir, {
+        version: 1,
+        status: 'confirmed',
+        kind: 'appimage',
+        previousVersion: '0.1.6',
+        targetVersion: '0.2.0',
+        installPath: appFile,
+        launchPath: appFile,
+        backupPath: join(rollbackDir, 'backup', 'opengit.AppImage'),
+        startedAt: Date.now(),
+        confirmedAt: Date.now(),
+      })
+
+      const cleanupDeferred = createDeferred<void>()
+      const events: string[] = []
+      let cleanupRmCount = 0
+
+      const customFs: RollbackFs = {
+        ...nodeFs,
+        promises: {
+          ...nodeFs.promises,
+          rm: async (target, opts) => {
+            const targetStr = String(target)
+            if (targetStr === rollbackDir) {
+              cleanupRmCount += 1
+              events.push(`rm:${cleanupRmCount}:start`)
+              if (cleanupRmCount === 1) {
+                try {
+                  await cleanupDeferred.promise
+                  events.push('rm:1:end')
+                } catch (error) {
+                  events.push('rm:1:reject')
+                  throw error
+                }
+                return
+              }
+              events.push(`rm:${cleanupRmCount}:end`)
+            }
+            return nodeFs.promises.rm(target, opts)
+          },
+          mkdir: (async (target: nodeFs.PathLike, opts?: nodeFs.MakeDirectoryOptions | nodeFs.Mode | null) => {
+            events.push(`mkdir:${String(target)}`)
+            return nodeFs.promises.mkdir(target, opts)
+          }) as typeof nodeFs.promises.mkdir,
+        },
+      }
+
+      const warnings: Array<{ message: string; context?: unknown }> = []
+      const oldProc = spawnSleeper(30)
+      const manager = createUpdateRollbackManager({
+        configDir,
+        platform: 'linux',
+        execPath: '/tmp/.mount_opengit/opengit',
+        env: { ...process.env, APPIMAGE: appFile },
+        oldPid: oldProc.pid,
+        waitExitSec: 5,
+        timeoutSec: 5,
+        pollIntervalSec: 0.1,
+        skipRelaunch: true,
+        fs: customFs,
+        log: {
+          debug: () => undefined,
+          info: () => undefined,
+          warn: (message, context) => warnings.push({ message, context }),
+          error: () => undefined,
+        },
+      })
+
+      // Two consecutive startup reconciliations only trigger one in-flight rm.
+      expect(manager.reconcileOnStartup('0.2.0')).toEqual({ kind: 'none' })
+      expect(manager.reconcileOnStartup('0.2.0')).toEqual({ kind: 'none' })
+      expect(cleanupRmCount).toBe(1)
+
+      // Starting prepareInstall while cleanup is in flight must wait before touching rollbackDir.
+      let prepareFinished = false
+      const preparePromise = manager.prepareInstall({ previousVersion: '0.2.0', targetVersion: '0.3.0' }).then((ctx) => {
+        prepareFinished = true
+        return ctx
+      })
+      await new Promise((resolve) => setTimeout(resolve, 25))
+      expect(prepareFinished).toBe(false)
+      expect(cleanupRmCount).toBe(1)
+      expect(events).toEqual(['rm:1:start'])
+
+      if (mode === 'resolve') {
+        cleanupDeferred.resolve()
+      } else {
+        cleanupDeferred.reject(new Error('transient EBUSY'))
+      }
+
+      const ctx = await preparePromise
+      killQuietly(ctx.manifest.watchdogPid)
+      expect(prepareFinished).toBe(true)
+      expect(cleanupRmCount).toBe(2)
+      expect(events.slice(0, 3)).toEqual(['rm:1:start', mode === 'resolve' ? 'rm:1:end' : 'rm:1:reject', 'rm:2:start'])
+      expect(existsSync(ctx.backupPath)).toBe(true)
+      if (mode === 'reject') {
+        expect(warnings.some((w) => w.message === 'failed to clean up rollback directory')).toBe(true)
+      }
+    }
+  })
+
+  it('logs a warning via logTarget.warn if backup cleanup fails in confirmHealthyStartup', async () => {
+    const dir = makeTempDir()
+    const configDir = join(dir, 'config')
+    const appFile = join(dir, 'opengit.AppImage')
+    writeFileSync(appFile, 'v0.1.6', 'utf8')
+    chmodSync(appFile, 0o755)
+
+    const rollbackDir = join(configDir, UPDATE_ROLLBACK_DIR)
+    const backupDir = join(rollbackDir, 'backup')
+    const rmError = Object.assign(new Error('ENOTEMPTY: directory not empty'), { code: 'ENOTEMPTY' })
+
+    const customFs: RollbackFs = {
+      ...nodeFs,
+      promises: {
+        ...nodeFs.promises,
+        rm: async (target, opts) => {
+          if (String(target) === backupDir) {
+            throw rmError
+          }
+          return nodeFs.promises.rm(target, opts)
+        },
+      },
+    }
+
+    const warnings: Array<{ message: string; context?: unknown }> = []
+    const oldProc = spawnSleeper(30)
+    const manager = createUpdateRollbackManager({
+      configDir,
+      platform: 'linux',
+      execPath: '/tmp/.mount_opengit/opengit',
+      env: { ...process.env, APPIMAGE: appFile },
+      oldPid: oldProc.pid,
+      waitExitSec: 5,
+      timeoutSec: 5,
+      pollIntervalSec: 0.1,
+      skipRelaunch: true,
+      fs: customFs,
+      log: {
+        debug: () => undefined,
+        info: () => undefined,
+        warn: (message, context) => warnings.push({ message, context }),
+        error: () => undefined,
+      },
+    })
+
+    const ctx = await manager.prepareInstall({ previousVersion: '0.1.6', targetVersion: '0.2.0' })
+    killQuietly(ctx.manifest.watchdogPid)
+
+    await manager.confirmHealthyStartup('0.2.0')
+    expect(readRollbackManifest(configDir)?.status).toBe('confirmed')
+    expect(warnings).toContainEqual({
+      message: 'failed to clean up rollback backup',
+      context: { backupDir, error: rmError },
+    })
   })
 })
