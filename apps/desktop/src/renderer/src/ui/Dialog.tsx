@@ -75,6 +75,7 @@ function Field({
           value={String(value)}
           options={field.options}
           onChange={(next) => onChange(field.name, next)}
+          data-testid={`dialog-field-${field.name}`}
         />
       ) : (
         <Select
@@ -82,6 +83,7 @@ function Field({
           value={String(value)}
           options={field.options}
           onChange={(event) => onChange(field.name, event.target.value)}
+          data-testid={`dialog-field-${field.name}`}
         />
       )
     case 'radio':

@@ -9,6 +9,7 @@ import path from 'node:path'
 import {
   applyAgentChatEvent,
   EMPTY_TRANSCRIPT,
+  forkedSessionTitle,
   hasPendingApproval,
   isToolBlocked,
   requiresApproval,
@@ -129,6 +130,16 @@ function isSameOrSubpath(candidate: string, root: string): boolean {
   if (normCandidate === normRoot) return true
   if (normRoot === '/') return normCandidate.startsWith('/')
   return normCandidate.startsWith(`${normRoot}/`)
+}
+
+/** Whether `target` is a folder of the machine still, as a workspace to run a session in has to be. */
+async function pathIsDirectory(target: string): Promise<boolean> {
+  try {
+    const stat = await fs.stat(target)
+    return stat.isDirectory()
+  } catch {
+    return false
+  }
 }
 
 async function abortHandle(handle: AgentChatSessionHandle): Promise<void> {
@@ -720,6 +731,8 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
     preferredModel?: AiModelRef | null
     reasoningEffort?: AiReasoningEffort | null
     piSessionFile?: string
+    /** Absolute path of a session file whose history the new session starts from. */
+    forkFrom?: string
     promptFeature?: AiPromptFeatureKey
   }): Promise<LiveSession> {
     const paths = storagePaths()
@@ -728,7 +741,7 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
     const appendSystemPrompt = formatAiCustomInstructions(aiSettings?.promptOverrides, promptFeature ?? 'agentChat')
     const requestedEffort =
       params.reasoningEffort ??
-      (params.committed && resolvedPiFile && existsSync(resolvedPiFile) ? undefined : preferredChatReasoningEffort())
+      ((resolvedPiFile && existsSync(resolvedPiFile)) || Boolean(params.forkFrom) ? undefined : preferredChatReasoningEffort())
     log.info('starting session', { cwd: params.cwd, sessionId: params.id, committed: params.committed })
     let session: LiveSession | null = null
     const handle = await options.backend.createChatSession({
@@ -737,6 +750,7 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
       ...(requestedEffort ? { reasoningEffort: requestedEffort } : {}),
       ...(appendSystemPrompt ? { appendSystemPrompt } : {}),
       ...(paths ? { sessionDir: paths.piDir, sessionId: params.id } : {}),
+      ...(params.forkFrom ? { forkFrom: params.forkFrom } : {}),
       ...(resolvedPiFile && existsSync(resolvedPiFile) ? { sessionFile: resolvedPiFile } : {}),
       readOnly: accessMode === 'readonly',
       beforeToolCall: async (call) => {
@@ -1055,6 +1069,88 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
       await ensureLoaded()
       const created = await createDraft(cwd, model, createOptions?.promptFeature, createOptions?.reasoningEffort)
       return info(created)
+    },
+
+    fork: async (cwd, sessionId, forkOptions = {}) => {
+      await ensureLoaded()
+      if (closed) throw new Error('Chat sessions cannot be stored.')
+      const paths = storagePaths()
+      if (!paths) throw new Error('Chat sessions cannot be stored.')
+      const meta = records.get(sessionId)
+      if (!meta) throw new Error('Chat session not found.')
+      const livePromise = liveSessions.get(sessionId)
+      const live = livePromise ? await livePromise.catch(() => null) : (resolvedLive.get(sessionId) ?? null)
+      if (
+        live &&
+        !live.disposed &&
+        (live.transcript.busy || live.handle.isStreaming || live.queue.length > 0 || live.pendingSteers.length > 0)
+      ) {
+        throw new Error('Stop the run before forking this session.')
+      }
+      // The history pi keeps is what a fork can be made of; the transcript alone is only its rendering.
+      const sourceFile = live?.handle.sessionFile ?? (meta.piSessionFile ? path.join(paths.piDir, meta.piSessionFile) : undefined)
+      if (!sourceFile || !existsSync(sourceFile)) throw new Error('This session has nothing saved to fork yet.')
+      const targetCwd = (forkOptions.cwd ?? cwd).trim() || meta.cwd
+      if (!targetCwd) throw new Error('Choose the workspace to fork into.')
+      if (!(await pathIsDirectory(targetCwd))) throw new Error('The workspace folder no longer exists.')
+      const sourceTranscript =
+        live && !live.disposed ? sanitizePersistedTranscript(live.transcript) : await loadTranscriptFromDisk(sessionId)
+      const id = randomUUID()
+      const now = Date.now()
+      const requestedTitle = (forkOptions.title ?? '').trim().replace(/\s+/g, ' ').slice(0, 80)
+      const title = requestedTitle || forkedSessionTitle(meta.title)
+      const transcriptFile = path.join(paths.transcriptsDir, `${id}.json`)
+      // Written before the session starts so that opening the fork at once finds its history.
+      await writeAtomic(transcriptFile, JSON.stringify(sourceTranscript))
+      if (closed) {
+        await fs.rm(transcriptFile, { force: true }).catch(() => undefined)
+        throw new Error('Chat sessions cannot be stored.')
+      }
+      const pending = startLiveSession({
+        id,
+        cwd: targetCwd,
+        committed: true,
+        title,
+        titleManual: Boolean(requestedTitle),
+        createdAt: now,
+        updatedAt: now,
+        archived: false,
+        unread: false,
+        transcript: sourceTranscript,
+        preferredModel: meta.model ? { provider: meta.model.provider, id: meta.model.id } : null,
+        reasoningEffort: meta.reasoningEffort,
+        promptFeature: meta.promptFeature,
+        forkFrom: sourceFile,
+      })
+      liveSessions.set(id, pending)
+      liveSessionCwds.set(id, targetCwd)
+      let forked: LiveSession
+      try {
+        forked = await pending
+      } catch (error) {
+        liveSessions.delete(id)
+        liveSessionCwds.delete(id)
+        resolvedLive.delete(id)
+        await fs.rm(transcriptFile, { force: true }).catch(() => undefined)
+        throw error
+      }
+      if (closed || forked.disposed) {
+        liveSessions.delete(id)
+        liveSessionCwds.delete(id)
+        disposeSession(forked)
+        await fs.rm(transcriptFile, { force: true }).catch(() => undefined)
+        if (forked.handle.sessionFile) await fs.rm(forked.handle.sessionFile, { force: true }).catch(() => undefined)
+        throw new Error('Chat sessions cannot be stored.')
+      }
+      activeByCwd.set(normalizeCwd(targetCwd), id)
+      log.info('session forked', { from: { cwd: meta.cwd, sessionId }, to: { cwd: targetCwd, sessionId: id } })
+      syncRecord(forked)
+      saveIndex()
+      broadcastSessions(meta.cwd)
+      if (normalizeCwd(targetCwd) !== normalizeCwd(meta.cwd)) broadcastSessions(targetCwd)
+      const record = records.get(id)
+      if (!record) throw new Error('The forked session could not be stored.')
+      return summaryOfRecord(record)
     },
 
     prompt: async (cwd, text, attachments = [], sessionId) => {

@@ -1040,6 +1040,83 @@ describe('createAgentChatApi multi-session manager and persistence', () => {
     await chat2.flush()
   })
 
+  it('forks a session with its history into the workspace it is given, and leaves the source as it was', async () => {
+    const storageDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-chat-fork-'))
+    const sourceCwd = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-chat-fork-src-'))
+    const targetCwd = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-chat-fork-dst-'))
+    let chat: ReturnType<typeof createAgentChatApi> | null = null
+    cleanups.push(async () => {
+      chat?.shutdown()
+      if (chat) await chat.flush()
+      await fs.rm(storageDir, { recursive: true, force: true })
+      await fs.rm(sourceCwd, { recursive: true, force: true })
+      await fs.rm(targetCwd, { recursive: true, force: true })
+    })
+
+    let releaseHold!: () => void
+    const hold = new Promise<void>((resolve) => {
+      releaseHold = resolve
+    })
+    const { backend, createdOptions } = createMockBackend({
+      onPrompt: async (_id, message, emit) => {
+        emit({ type: 'text', delta: `Reply to: ${message}` })
+        if (message === 'slow') await hold
+        emit({ type: 'message_end' })
+        emit({ type: 'settled', aborted: false })
+      },
+    })
+    chat = createAgentChatApi({ backend, storageDir: () => storageDir, emitEvent: () => undefined })
+
+    const draft = await chat.api.create(sourceCwd)
+    await chat.api.prompt(sourceCwd, 'plan the change', [], draft.id)
+    const settled = await viWaitFor(async () => {
+      const info = await chat!.api.open(sourceCwd, draft.id)
+      return info.transcript.busy ? undefined : info
+    })
+    const sourceMeta = (await chat.api.list(sourceCwd)).sessions[0]
+    const storedIndex = JSON.parse(await fs.readFile(path.join(storageDir, 'index.json'), 'utf8')) as Array<{
+      id: string
+      piSessionFile?: string
+    }>
+    const storedSource = storedIndex.find((item) => item.id === draft.id)
+    expect(storedSource?.piSessionFile).toBeTruthy()
+
+    const forked = await chat.api.fork(sourceCwd, draft.id, { cwd: targetCwd, title: 'Plan, another way' })
+    expect(forked).toMatchObject({ cwd: targetCwd, title: 'Plan, another way', titleManual: true, messageCount: 1 })
+
+    // pi is asked to copy the source history into a new file of its own, not to reopen the source.
+    const forkedOptions = createdOptions.at(-1)!
+    expect(forkedOptions.cwd).toBe(targetCwd)
+    expect(forkedOptions.sessionId).toBe(forked.id)
+    expect(forkedOptions.forkFrom).toBe(path.join(storageDir, 'pi', storedSource!.piSessionFile!))
+    expect(forkedOptions.sessionFile).toBeUndefined()
+
+    // The fork is listed where it landed; the source stays where it was, with its history.
+    const countAfterFork = createdOptions.length
+    expect((await chat.api.list(targetCwd)).sessions.map((item) => item.id)).toEqual([forked.id])
+    expect((await chat.api.list(sourceCwd)).sessions.map((item) => item.id)).toEqual([draft.id])
+    expect((await chat.api.open(sourceCwd, draft.id)).transcript.items).toEqual(settled.transcript.items)
+    expect((await chat.api.open(targetCwd, forked.id)).transcript.items).toEqual(settled.transcript.items)
+    // Opening the newly forked session reuses the live handle rather than starting a duplicate session.
+    expect(createdOptions).toHaveLength(countAfterFork)
+
+    // Without a name the fork is told apart from its source; renaming immediately updates the live fork.
+    const unnamed = await chat.api.fork(sourceCwd, draft.id, { cwd: sourceCwd })
+    expect(unnamed.title).toBe(`${sourceMeta.title} (fork)`)
+    const renamed = await chat.api.rename(sourceCwd, unnamed.id, 'Plan, renamed before open')
+    expect(renamed.title).toBe('Plan, renamed before open')
+    expect((await chat.api.list(sourceCwd)).sessions.find((item) => item.id === unnamed.id)?.title).toBe(
+      'Plan, renamed before open',
+    )
+    expect((await chat.api.list(sourceCwd)).sessions).toHaveLength(2)
+
+    const running = await chat.api.create(sourceCwd)
+    await chat.api.prompt(sourceCwd, 'slow', [], running.id)
+    await expect(chat.api.fork(sourceCwd, running.id)).rejects.toThrow(/Stop the run/)
+    releaseHold()
+    await expect(chat.api.fork(sourceCwd, draft.id, { cwd: path.join(targetCwd, 'gone') })).rejects.toThrow(/no longer exists/)
+  })
+
   it('persists final metadata when shutdown races with queued writes and keeps shutdown idempotent', async () => {
     const cwd = '/tmp/repo-shutdown-race'
     for (let attempt = 0; attempt < 5; attempt++) {

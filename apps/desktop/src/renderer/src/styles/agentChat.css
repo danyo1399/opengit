@@ -1120,6 +1120,14 @@
   color: var(--text-strong);
   background: var(--bg-raised);
 }
+.og-chat__row-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.og-chat__row-btn:disabled:hover {
+  color: var(--text-muted);
+  background: none;
+}
 .og-chat__row-btn--danger:hover {
   color: var(--danger);
 }

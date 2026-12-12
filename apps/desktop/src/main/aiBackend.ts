@@ -108,6 +108,11 @@ export interface CreateChatSessionOptions {
   sessionDir?: string
   /** Existing pi session file to resume. */
   sessionFile?: string
+  /**
+   * Session file to copy the history of into a new session file at `cwd`.
+   * The source is left untouched; the new session is a child of it.
+   */
+  forkFrom?: string
   /** Optional explicit session id for newly created persisted sessions. */
   sessionId?: string
   /** When true, only read-only inspection tools are exposed and write tools are disabled. */

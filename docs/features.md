@@ -143,6 +143,17 @@ unit-tested (`apps/desktop/tests/main-utils.unit.ts`). Not driven by any
 test: nothing in this section — but no real endpoint has been reached, as
 that takes an account.
 
+An agent chat session can be forked: its row's **Fork session…** copies the
+session's history into a new one in the checkout chosen in the dialog, named
+after the session it came from or as typed, and opens that checkout with the
+copy shown; the session it came from stays as it was. `agent-chat` "forks a
+session into another workspace with its history, leaving the source where it
+was" drives it through the interface. The copy itself is a new session file
+rooted in the target checkout and linked to the one it came from, with the
+source file untouched, and a run in progress or a checkout whose folder is
+gone is refused: `apps/desktop/tests/ai.unit.ts` and
+`apps/desktop/tests/agentChat.unit.ts`.
+
 ## Agent workflows
 
 | Feature | State | Evidence and notes |

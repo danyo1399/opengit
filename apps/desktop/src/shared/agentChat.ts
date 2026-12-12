@@ -483,6 +483,13 @@ export function hasPendingApproval(transcript: AgentTranscript): boolean {
   )
 }
 
+/** The name a fork of a session starts with, so that it is told apart from the session it came from. */
+export function forkedSessionTitle(title: string): string {
+  const base = title.trim() || 'Session'
+  const suffixed = `${base} (fork)`
+  return suffixed.length <= 80 ? suffixed : `${base.slice(0, 72).trimEnd()} (fork)`
+}
+
 /** Normalize a transcript loaded from disk after an app restart so nothing remains stuck streaming or running. */
 export function sanitizePersistedTranscript(transcript: AgentTranscript): AgentTranscript {
   const items = transcript.items.map((item): AgentTranscriptItem => {

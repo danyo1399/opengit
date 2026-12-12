@@ -1514,6 +1514,71 @@ describe('agent chat', () => {
     await expect.poll(() => sidebar.getByTestId('chat-session-item').count()).toBe(1)
   })
 
+  test('forks a session into another workspace with its history, leaving the source where it was', async () => {
+    const model = await standInAgentModel({
+      streamText: async (emit) => emit('The cache joke was loaded from memory.'),
+    })
+    cleanups.push(model.close)
+
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+      // A second checkout of the repository, as the workspace the fork lands in.
+      f.git(['worktree', 'add', '-b', 'spinoff', f.path('spinoff')])
+    })
+
+    app = await launchApp({ openPath: fixture.dir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await configureAi(page, model.url, 'stand-in', 'openai', 'stand-in-key')
+    await page.getByTestId('toolbar-chat').click()
+    await expect.poll(() => page.getByTestId('chat-model').inputValue()).toBe('standin/stand-in')
+
+    await page.getByTestId('chat-input').fill('Cache joke')
+    await page.getByTestId('chat-input').press('Enter')
+    await page.getByText('The cache joke was loaded from memory.').waitFor()
+    await page.getByTestId('chat-stop').waitFor({ state: 'detached' })
+    await expect.poll(() => page.getByTestId('chat-session-switcher').textContent()).toContain('Cache Joke')
+
+    // Fork from the session list, choosing the other checkout as the workspace.
+    await page.getByTestId('chat-back-to-sessions').click()
+    const homeList = page.getByTestId('chat-sessions-home')
+    await homeList.waitFor()
+    const sourceRow = homeList.getByTestId('chat-session-item').filter({ hasText: 'Cache Joke' })
+    await sourceRow.hover()
+    await sourceRow.getByTestId('chat-session-fork').click()
+    const dialog = page.getByRole('dialog').filter({ hasText: 'Fork session' })
+    await dialog.waitFor()
+    await page.getByTestId('dialog-field-workspace').click()
+    await page.getByRole('menuitem', { name: 'spinoff' }).click()
+    await page.getByLabel('Session name').fill('Cache Joke, second look')
+    await dialog.getByRole('button', { name: 'Fork session' }).click()
+    await dialog.waitFor({ state: 'detached' })
+    await app.screenshot('agent-chat-forked')
+
+    // The app is now in the other checkout, showing the fork with the history it was given.
+    await expect.poll(() => page.getByTestId('chat-session-switcher').textContent()).toContain('Cache Joke, second look')
+    await page.getByText('The cache joke was loaded from memory.').waitFor()
+    await page.getByTestId('chat-back-to-sessions').click()
+    const forkedList = page.getByTestId('chat-sessions-home')
+    await forkedList.waitFor()
+    await expect.poll(() => forkedList.getByTestId('chat-session-item').count()).toBe(1)
+    expect(await forkedList.getByTestId('chat-session-item').first().textContent()).toContain('Cache Joke, second look')
+
+    // Switching back to the source checkout confirms the original session remained intact.
+    await ensureSectionOpen(page, 'worktrees')
+    const realMain = await fs.realpath(fixture.dir)
+    const mainWorktreeRow = page.locator(`[data-section="worktrees"] [data-worktree="${realMain}"]`)
+    await mainWorktreeRow.click()
+    await expect.poll(() => mainWorktreeRow.getAttribute('class')).toContain('og-ref--current')
+    const sourceList = page.getByTestId('chat-sessions-home')
+    await sourceList.waitFor()
+    await expect.poll(() => sourceList.getByTestId('chat-session-item').count()).toBe(1)
+    const sourceText = await sourceList.getByTestId('chat-session-item').first().textContent()
+    expect(sourceText).toContain('Cache Joke')
+    expect(sourceText).not.toContain('Cache Joke, second look')
+  })
+
   test('persists chat sessions and full LLM conversation history across app restarts', async () => {
     const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-chat-restart-'))
     cleanups.push(async () => {

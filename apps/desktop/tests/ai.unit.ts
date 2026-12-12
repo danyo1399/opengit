@@ -302,6 +302,57 @@ describe('app-only AI backend and connection test', () => {
   })
 })
 
+describe('forking a chat session into another checkout', () => {
+  it('writes the history into a new session file rooted in the target, and leaves the source file as it was', async () => {
+    const sourceCwd = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-fork-src-'))
+    const targetCwd = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-fork-dst-'))
+    const sessionDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-fork-sessions-'))
+    cleanups.push(() => fs.rm(sourceCwd, { recursive: true, force: true }))
+    cleanups.push(() => fs.rm(targetCwd, { recursive: true, force: true }))
+    cleanups.push(() => fs.rm(sessionDir, { recursive: true, force: true }))
+
+    const sourceFile = path.join(sessionDir, 'source.jsonl')
+    const sourceHeader = { type: 'session', version: 3, id: 'source-id', timestamp: new Date().toISOString(), cwd: sourceCwd }
+    const sourceMessage = {
+      type: 'message',
+      id: 'msg-1',
+      parentId: null,
+      timestamp: new Date().toISOString(),
+      message: { role: 'user', content: [{ type: 'text', text: 'remember this detail' }], timestamp: Date.now() },
+    }
+    const sourceContent = `${JSON.stringify(sourceHeader)}\n${JSON.stringify(sourceMessage)}\n`
+    await fs.writeFile(sourceFile, sourceContent, 'utf8')
+
+    const backend = await makeBackend({ providers: [], defaultModel: null, chatModel: null })
+    await expect(
+      backend.createChatSession({
+        cwd: targetCwd,
+        forkFrom: sourceFile,
+        beforeToolCall: async () => undefined,
+      }),
+    ).rejects.toThrow(/session folder/i)
+
+    const session = await backend.createChatSession({
+      cwd: targetCwd,
+      sessionDir,
+      sessionId: 'forked-id',
+      forkFrom: sourceFile,
+      beforeToolCall: async () => undefined,
+    })
+    cleanups.push(async () => session.dispose())
+
+    expect(session.sessionFile).toBeTruthy()
+    expect(session.sessionFile).not.toBe(sourceFile)
+    expect(path.basename(session.sessionFile!)).toContain('forked-id')
+    const forkedLines = (await fs.readFile(session.sessionFile!, 'utf8')).trim().split('\n')
+    const forkedHeader = JSON.parse(forkedLines[0]) as { type: string; cwd: string; parentSession?: string }
+    expect(forkedHeader).toMatchObject({ type: 'session', cwd: targetCwd, parentSession: sourceFile })
+    expect(forkedLines.slice(1).map((line) => JSON.parse(line))).toContainEqual(sourceMessage)
+    // The source is read, never written: it stays where it was, as it was.
+    expect(await fs.readFile(sourceFile, 'utf8')).toBe(sourceContent)
+  })
+})
+
 describe('agentSessionMeta generation and sanitization', () => {
   it('sanitizes candidate branch names and falls back cleanly offline', () => {
     expect(sanitizeBranchName('Feat/Fix Login Redirect!!')).toBe('feat/fix-login-redirect')

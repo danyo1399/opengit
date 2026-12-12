@@ -771,6 +771,11 @@ export interface AgentChatApi {
     model?: AiModelRef | null,
     options?: { promptFeature?: AiPromptFeatureKey; reasoningEffort?: AiReasoningEffort | null },
   ): Promise<AgentSessionInfo>
+  /**
+   * Copy a session's history into a new session, in its own checkout or another one, leaving the source as it was.
+   * The fork is shown as the active session of the workspace it lands in.
+   */
+  fork(cwd: string, sessionId: string, options?: { cwd?: string; title?: string }): Promise<AgentSessionSummary>
   /** Give the agent a task, with any files and images. It returns once the run has started; the run is told by `chat:event`. */
   prompt(cwd: string, text: string, attachments?: AgentAttachment[], sessionId?: string): Promise<void>
   /** Promote a queued message to steer the active run after the current step. */

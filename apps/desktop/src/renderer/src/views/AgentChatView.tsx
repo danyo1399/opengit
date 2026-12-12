@@ -38,6 +38,7 @@ import { openContextMenu, openDropup, toast, type MenuItem } from '@renderer/sta
 import { Button, IconButton } from '@renderer/ui/Button'
 import { ImagePreviewModal, type ImagePreviewItem } from '@renderer/ui/ImagePreviewModal'
 import { EmptyState, SegmentedControl } from '@renderer/ui/Misc'
+import { prompt } from '@renderer/ui/prompt'
 import { MarkdownView } from '@renderer/components/code/MarkdownView'
 import { ChatContextBar, gitContextIcon } from '@renderer/components/chat/ChatContextBar'
 import {
@@ -52,6 +53,7 @@ import { cx } from '@renderer/util/cx'
 import { samePath } from '@renderer/util/paths'
 import {
   applyAgentChatEvent,
+  forkedSessionTitle,
   formatElapsed,
   gitContextKey,
   hasPendingApproval,
@@ -1101,6 +1103,69 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
     }
   }
 
+  /** Copy a session's history into a workspace of the user's choosing, and show it there. */
+  const forkSession = async (sessionId: string) => {
+    const source = sessions.find((item) => item.id === sessionId)
+    if (!source) return
+    const checkouts = await api.git.checkouts(repoPath).catch(() => [])
+    const openable = checkouts.filter((checkout) => !checkout.missing)
+    const workspaces =
+      openable.length > 0
+        ? openable.map((checkout) => ({
+            value: checkout.path,
+            label: `${checkout.name}${checkout.branch && checkout.branch !== checkout.name ? ` (${checkout.branch})` : ''}${checkout.isMain ? ' · main checkout' : ''}`,
+          }))
+        : [{ value: repoPath, label: repoPath.split(/[\\/]/).pop() || repoPath }]
+    const here = workspaces.find((workspace) => samePath(workspace.value, repoPath))
+    const chosen = await prompt<{ workspace: string; title: string }>({
+      title: 'Fork session',
+      description: 'The fork starts with this session’s history, in the workspace you pick. The session it came from is left as it is.',
+      width: 'sm',
+      fields: [
+        {
+          name: 'workspace',
+          type: 'select',
+          label: 'Workspace',
+          value: here?.value ?? workspaces[0].value,
+          options: workspaces,
+          filterable: true,
+          filterPlaceholder: 'Find a workspace…',
+        },
+        {
+          name: 'title',
+          type: 'text',
+          label: 'Session name',
+          value: forkedSessionTitle(source.title),
+          selectOnFocus: true,
+        },
+      ],
+      submitLabel: 'Fork session',
+      onSubmit: (values) => ({ workspace: String(values.workspace), title: String(values.title).trim() }),
+    })
+    if (!chosen) return
+    let forked: AgentSessionSummary
+    try {
+      forked = await api.chat.fork(repoPath, sessionId, {
+        cwd: chosen.workspace,
+        ...(chosen.title ? { title: chosen.title } : {}),
+      })
+    } catch (cause) {
+      toast('error', 'The session could not be forked', errorMessage(cause))
+      return
+    }
+    toast('success', 'Session forked', forked.title)
+    const app = useApp.getState()
+    const tab = app.tabs.find((item) => item.kind === 'repo' && samePath(item.repoPath, forked.cwd))
+    if (tab) app.activateTab(tab.id)
+    const openedTab = tab ?? (await app.openRepo(forked.cwd))
+    if (!openedTab || openedTab.kind !== 'repo') return
+    const stores = useApp.getState().repoStores
+    const target =
+      stores[openedTab.repoPath] ??
+      Object.entries(stores).find(([storePath]) => samePath(storePath, openedTab.repoPath) || samePath(storePath, forked.cwd))?.[1]
+    target?.getState().openChatSession(forked.id)
+  }
+
   const activeSummary = activeChatSessionId ? sessions.find((item) => item.id === activeChatSessionId) : undefined
   const activeSwitcherInfo =
     session && session.id === activeChatSessionId
@@ -1181,6 +1246,7 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
             activeSessionId={activeChatSessionId}
             onSelect={selectSession}
             onNewSession={startNewSession}
+            onFork={forkSession}
             onRename={renameSession}
             onArchive={archiveSession}
             onSetUnread={setSessionUnread}
@@ -1196,6 +1262,7 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
               onBack={() => setActiveChatSession(null)}
               onSelect={selectSession}
               onNewSession={startNewSession}
+              onFork={forkSession}
               onRename={renameSession}
               onArchive={archiveSession}
               onDelete={deleteSession}
@@ -1290,6 +1357,7 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
                   sessions={sessions}
                   activeSessionId={activeChatSessionId}
                   onSelect={selectSession}
+                  onFork={forkSession}
                   onRename={renameSession}
                   onArchive={archiveSession}
                   onSetUnread={setSessionUnread}

@@ -6,6 +6,7 @@ import {
   Check,
   ChevronDown,
   CircleHelp,
+  GitFork,
   LoaderCircle,
   Pencil,
   Plus,
@@ -34,6 +35,8 @@ export interface ChatSessionSwitcherProps {
   onBack: () => void
   onSelect: (sessionId: string) => void
   onNewSession: () => void
+  /** Copy a session, with its history, into this checkout or another one. */
+  onFork: (sessionId: string) => Promise<void> | void
   onRename: (sessionId: string, title: string) => Promise<void> | void
   onArchive: (sessionId: string, archived: boolean) => Promise<void> | void
   onDelete: (sessionId: string) => Promise<void> | void
@@ -46,6 +49,7 @@ export function ChatSessionSwitcher({
   onBack,
   onSelect,
   onNewSession,
+  onFork,
   onRename,
   onArchive,
   onDelete,
@@ -313,6 +317,20 @@ export function ChatSessionSwitcher({
                           onClick={() => void onArchive(item.id, !item.archived)}
                         >
                           {item.archived ? <ArchiveRestore aria-hidden /> : <Check aria-hidden />}
+                        </button>
+                        <button
+                          type="button"
+                          className="og-chat__row-btn"
+                          aria-label="Fork session"
+                          title={item.busy ? 'Stop the run to fork this session' : 'Fork session'}
+                          disabled={item.busy}
+                          data-testid="chat-switcher-fork"
+                          onClick={() => {
+                            setOpen(false)
+                            void onFork(item.id)
+                          }}
+                        >
+                          <GitFork aria-hidden />
                         </button>
                         <button
                           type="button"

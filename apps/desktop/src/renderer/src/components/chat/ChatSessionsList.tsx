@@ -4,6 +4,7 @@ import {
   Bot,
   Check,
   CircleHelp,
+  GitFork,
   ListFilter,
   LoaderCircle,
   Pencil,
@@ -28,6 +29,8 @@ export interface ChatSessionsListProps {
   activeSessionId: string | null
   onSelect: (sessionId: string) => void
   onNewSession?: () => void
+  /** Copy the session, with its history, into this checkout or another one. */
+  onFork?: (sessionId: string) => Promise<void> | void
   onRename: (sessionId: string, title: string) => Promise<void> | void
   onArchive: (sessionId: string, archived: boolean) => Promise<void> | void
   onSetUnread: (sessionId: string, unread: boolean) => Promise<void> | void
@@ -40,6 +43,7 @@ export function ChatSessionsList({
   activeSessionId,
   onSelect,
   onNewSession,
+  onFork,
   onRename,
   onArchive,
   onSetUnread,
@@ -109,6 +113,16 @@ export function ChatSessionsList({
   const openRowContextMenu = (event: ReactMouseEvent<HTMLDivElement>, item: AgentSessionSummary) => {
     openContextMenu(event, [
       { label: 'Rename', icon: <Pencil />, onSelect: () => startRename(item) },
+      ...(onFork
+        ? [
+            {
+              label: 'Fork session…',
+              icon: <GitFork />,
+              disabled: item.busy,
+              onSelect: () => void onFork(item.id),
+            },
+          ]
+        : []),
       {
         label: item.unread ? 'Mark as read' : 'Mark as unread',
         onSelect: () => void onSetUnread(item.id, !item.unread),
@@ -325,6 +339,19 @@ export function ChatSessionsList({
                     >
                       {item.archived ? <ArchiveRestore aria-hidden /> : <Check aria-hidden />}
                     </button>
+                    {onFork && (
+                      <button
+                        type="button"
+                        className="og-chat__row-btn"
+                        aria-label="Fork session"
+                        data-tip={item.busy ? 'Stop the run to fork this session' : 'Fork session'}
+                        data-testid="chat-session-fork"
+                        disabled={item.busy}
+                        onClick={() => void onFork(item.id)}
+                      >
+                        <GitFork aria-hidden />
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="og-chat__row-btn og-chat__row-btn--danger"

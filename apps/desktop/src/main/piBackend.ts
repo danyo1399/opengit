@@ -710,9 +710,22 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
 
     let sessionManager
     const hasExistingSessionFile = Boolean(sessionOptions.sessionDir && sessionOptions.sessionFile && existsSync(sessionOptions.sessionFile))
+    const forkSource = sessionOptions.forkFrom
+    // A fork whose source is gone or cannot be stored must not silently become an empty session.
+    if (forkSource && !sessionOptions.sessionDir) throw new Error('A session folder is required to fork a session.')
+    if (forkSource && !existsSync(forkSource)) throw new Error(`The session this fork starts from is gone: ${forkSource}`)
+    const hasExistingHistory = hasExistingSessionFile || Boolean(forkSource)
     if (sessionOptions.sessionDir) {
       await fs.mkdir(sessionOptions.sessionDir, { recursive: true })
-      if (hasExistingSessionFile) {
+      if (forkSource) {
+        // A new session file with the source's history, rooted in this cwd and linked to the file it came from.
+        sessionManager = sdk.SessionManager.forkFrom(
+          forkSource,
+          sessionOptions.cwd,
+          sessionOptions.sessionDir,
+          sessionOptions.sessionId ? { id: sessionOptions.sessionId } : undefined,
+        )
+      } else if (hasExistingSessionFile) {
         sessionManager = sdk.SessionManager.open(sessionOptions.sessionFile!, sessionOptions.sessionDir, sessionOptions.cwd)
       } else {
         sessionManager = sdk.SessionManager.create(
@@ -729,22 +742,31 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
     const initialModel = resolveRawModel(runtime, sessionOptions.preferredModel ?? configuredChatModel(), true)
     let desiredReasoningEffort: AiReasoningEffort = sessionOptions.reasoningEffort ?? configuredChatReasoningEffort()
     const explicitInitialThinking =
-      sessionOptions.reasoningEffort || !hasExistingSessionFile
+      sessionOptions.reasoningEffort || !hasExistingHistory
         ? (initialModel ? clampReasoningEffort(desiredReasoningEffort, supportedReasoningLevels(initialModel)) : ('off' as const))
         : undefined
-    const { session: agent } = await sdk.createAgentSession({
-      cwd: sessionOptions.cwd,
-      agentDir,
-      modelRuntime: runtime,
-      customTools: [gitTool],
-      settingsManager,
-      resourceLoader,
-      ...(initialModel ? { model: initialModel as never } : {}),
-      ...(explicitInitialThinking !== undefined ? { thinkingLevel: explicitInitialThinking } : {}),
-      sessionManager,
-    })
+    let agent: Awaited<ReturnType<typeof sdk.createAgentSession>>['session']
+    try {
+      ;({ session: agent } = await sdk.createAgentSession({
+        cwd: sessionOptions.cwd,
+        agentDir,
+        modelRuntime: runtime,
+        customTools: [gitTool],
+        settingsManager,
+        resourceLoader,
+        ...(initialModel ? { model: initialModel as never } : {}),
+        ...(explicitInitialThinking !== undefined ? { thinkingLevel: explicitInitialThinking } : {}),
+        sessionManager,
+      }))
+    } catch (error) {
+      if (forkSource) {
+        const forkedFile = sessionManager.getSessionFile()
+        if (forkedFile) await fs.rm(forkedFile, { force: true }).catch(() => undefined)
+      }
+      throw error
+    }
 
-    if (!sessionOptions.reasoningEffort && hasExistingSessionFile && initialModel?.reasoning && agent.thinkingLevel) {
+    if (!sessionOptions.reasoningEffort && hasExistingHistory && initialModel?.reasoning && agent.thinkingLevel) {
       desiredReasoningEffort = agent.thinkingLevel as AiReasoningEffort
     }
 
