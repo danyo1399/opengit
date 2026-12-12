@@ -95,7 +95,13 @@ export function CodeEditor({
   onCursorChange?: (pos: CursorPosition) => void
   onOpenFind?: () => void
   onOpenReplace?: () => void
-  onAddToChat?: (selection: { startLine: number; endLine: number; selectedText: string }) => void
+  onAddToChat?: (selection: {
+    startLine: number
+    endLine: number
+    startColumn?: number
+    endColumn?: number
+    selectedText: string
+  }) => void
   className?: string
 }) {
   const scroller = useRef<HTMLDivElement>(null)
@@ -433,9 +439,25 @@ export function CodeEditor({
     }
     const hasSelection = selEnd > selStart
     const selectedText = hasSelection ? el.value.slice(selStart, selEnd) : ''
-    const startLine = positionAtOffset(lines, selStart).line
-    const endLine = hasSelection ? positionAtOffset(lines, Math.max(selStart, selEnd - 1)).line : startLine
+    const startPos = positionAtOffset(lines, selStart)
+    const endPos = hasSelection ? positionAtOffset(lines, Math.max(selStart, selEnd - 1)) : startPos
+    const startLine = startPos.line
+    const endLine = endPos.line
     const lineCount = endLine - startLine + 1
+    let startColumn: number | undefined
+    let endColumn: number | undefined
+    if (hasSelection) {
+      const lastLineLen = lines[endLine - 1]?.length ?? 0
+      const clampedEndCol = Math.min(endPos.column, lastLineLen)
+      const isPartial =
+        clampedEndCol > 0 &&
+        (startLine !== endLine || startPos.column <= clampedEndCol) &&
+        (startPos.column > 1 || clampedEndCol < lastLineLen)
+      if (isPartial) {
+        startColumn = startPos.column
+        endColumn = clampedEndCol
+      }
+    }
     const p = platform()
 
     const items: MenuItem[] = [
@@ -516,6 +538,7 @@ export function CodeEditor({
                 onAddToChat({
                   startLine,
                   endLine,
+                  ...(startColumn !== undefined && endColumn !== undefined ? { startColumn, endColumn } : {}),
                   selectedText: selectedText || (lines[startLine - 1] ?? ''),
                 }),
             },

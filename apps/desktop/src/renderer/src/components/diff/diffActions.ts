@@ -260,17 +260,71 @@ export function extractDomTouchedLines(contentEl: Element, range: Range, selectS
   return extractDomLines(contentEl, range, selectSide, true)
 }
 
-/** Pure code text covered by `range` inside `contentEl`, excluding gutters, hunk headers, and opposite split side. */
-export function extractDomSelectedText(contentEl: Element, range: Range, selectSide: Side | null): string {
-  if (range.collapsed) return ''
+/** Pure code text and optional sub-line 1-based inclusive column bounds covered by `range` inside `contentEl`. */
+export interface DomSelectionDetails {
+  text: string
+  startColumn?: number
+  endColumn?: number
+}
+
+interface CellSelectionSpan {
+  startOffset: number
+  endOffset: number
+  fullLength: number
+  partLength: number
+}
+
+/** Pure code text and partial-line column bounds covered by `range` inside `contentEl`. */
+export function extractDomSelectionDetails(contentEl: Element, range: Range, selectSide: Side | null): DomSelectionDetails {
+  if (range.collapsed) return { text: '' }
   const lines: string[] = []
+  let first: CellSelectionSpan | null = null
+  let last: CellSelectionSpan | null = null
+  let cellCount = 0
+
   for (const cell of contentEl.querySelectorAll('.og-diff__code[data-hunk][data-line]')) {
     if (selectSide !== null && cell.getAttribute('data-side') !== selectSide) continue
     const sub = clampedCellRange(cell, range)
     if (!sub) continue
-    lines.push(sub.toString())
+    const target = codeContentRoot(cell)
+    const part = sub.toString()
+    lines.push(part)
+
+    const fullLength = cellTextLength(target, contentNodeCount(target))
+    const prefix = target.ownerDocument.createRange()
+    prefix.setStart(target, 0)
+    prefix.setEnd(sub.startContainer, sub.startOffset)
+    const startOffset = prefix.toString().length
+    const span: CellSelectionSpan = {
+      startOffset,
+      endOffset: startOffset + part.length,
+      fullLength,
+      partLength: part.length,
+    }
+    if (!first) first = span
+    last = span
+    cellCount++
   }
-  return lines.join('\n')
+
+  const text = lines.join('\n')
+  if (!first || !last) return { text }
+
+  const isPartial =
+    cellCount === 1
+      ? first.partLength > 0 && (first.startOffset > 0 || first.endOffset < first.fullLength)
+      : last.endOffset > 0 && (first.startOffset > 0 || last.endOffset < last.fullLength)
+
+  if (!isPartial) return { text }
+  return {
+    text,
+    startColumn: first.startOffset + 1,
+    endColumn: last.endOffset,
+  }
+}
+
+/** Pure code text covered by `range` inside `contentEl`, excluding gutters, hunk headers, and opposite split side. */
+export function extractDomSelectedText(contentEl: Element, range: Range, selectSide: Side | null): string {
+  return extractDomSelectionDetails(contentEl, range, selectSide).text
 }
 
 /** Structured highlight + surrounding context extracted from a `DiffView` for agent chat. */
@@ -281,6 +335,8 @@ export interface DiffChatSelection {
   oldEndLine?: number
   newStartLine?: number
   newEndLine?: number
+  startColumn?: number
+  endColumn?: number
   surroundingDiff: string
   section?: string
 }
@@ -293,6 +349,7 @@ export function buildDiffChatSelection(
   touched: ReadonlyMap<number, ReadonlySet<number>>,
   selectedText: string,
   sideFilter: Side | null,
+  columns?: { startColumn?: number; endColumn?: number },
 ): DiffChatSelection | null {
   let oldStartLine: number | undefined
   let oldEndLine: number | undefined
@@ -302,6 +359,8 @@ export function buildDiffChatSelection(
   let sawDelete = false
   let sawInsert = false
   let sawContext = false
+  let firstLine: DiffLine | undefined
+  let lastLine: DiffLine | undefined
   const fallbackTexts: string[] = []
   const hunkBlocks: string[] = []
   const numWidth = Math.max(2, model.columns.digits)
@@ -316,6 +375,8 @@ export function buildDiffChatSelection(
 
     for (const idx of sorted) {
       const line = hunk.hunk.lines[idx]!
+      if (!firstLine) firstLine = line
+      lastLine = line
       fallbackTexts.push(line.text)
       if (line.type === 'delete') sawDelete = true
       else if (line.type === 'insert') sawInsert = true
@@ -365,11 +426,29 @@ export function buildDiffChatSelection(
               ? 'old'
               : 'new'
 
+  const primaryUsesNew = newStartLine !== undefined
+  const primaryStartLine = primaryUsesNew ? newStartLine : oldStartLine
+  const primaryEndLine = (primaryUsesNew ? newEndLine : oldEndLine) ?? primaryStartLine
+  const hasConsistentEndpoints = Boolean(
+    firstLine &&
+      lastLine &&
+      (primaryUsesNew
+        ? firstLine.newLineNumber !== null && lastLine.newLineNumber !== null
+        : firstLine.oldLineNumber !== null && lastLine.oldLineNumber !== null),
+  )
+  const includeColumns =
+    columns?.startColumn !== undefined &&
+    columns?.endColumn !== undefined &&
+    primaryStartLine !== undefined &&
+    hasConsistentEndpoints &&
+    (primaryStartLine !== primaryEndLine || columns.startColumn <= columns.endColumn)
+
   return {
     selectedText: text,
     side,
     ...(oldStartLine !== undefined ? { oldStartLine, oldEndLine } : {}),
     ...(newStartLine !== undefined ? { newStartLine, newEndLine } : {}),
+    ...(includeColumns ? { startColumn: columns!.startColumn, endColumn: columns!.endColumn } : {}),
     surroundingDiff: hunkBlocks.join('\n...\n'),
     ...(section ? { section } : {}),
   }

@@ -4,7 +4,7 @@ import { ExternalLink, ImageOff, MessageSquarePlus, Redo2, RefreshCw, Replace, S
 import { api, errorMessage } from '@renderer/api/client'
 import { languageForPath } from '@renderer/components/diff/highlight'
 import { beginEditing, saveFile } from '@renderer/state/actions'
-import { addFileToChat } from '@renderer/state/actions/chatContext'
+import { addCodeSelectionToChat, addFileToChat } from '@renderer/state/actions/chatContext'
 import { useApp } from '@renderer/state/appStore'
 import { useUi, toast } from '@renderer/state/uiStore'
 import { useRepo, useRepoStore } from '@renderer/state/repoStore'
@@ -626,7 +626,7 @@ export function FileView({ path, rev, line, editing }: { path: string; rev?: str
         onCursorChange={setCursor}
         onOpenFind={() => openFind(false)}
         onOpenReplace={() => openFind(true)}
-        onAddToChat={() => addFileToChat(store, { path })}
+        onAddToChat={(selection) => addCodeSelectionToChat(store, { path, lines: searchLines, selection })}
         autoFocus
       />
     )
@@ -699,7 +699,7 @@ export function FileView({ path, rev, line, editing }: { path: string; rev?: str
             lineMatches={lineMatches}
             onEdit={canEdit ? () => setMode('edit') : undefined}
             onOpenFind={() => openFind(false)}
-            onAddToChat={!rev ? () => addFileToChat(store, { path }) : undefined}
+            onAddToChat={(selection) => addCodeSelectionToChat(store, { path, rev, lines, selection })}
           />
         )}
       </>

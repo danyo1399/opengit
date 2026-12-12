@@ -20,6 +20,7 @@ import {
   cellIntersectsRange,
   extractDomSelectedText,
   extractDomSelection,
+  extractDomSelectionDetails,
   extractDomTouchedLines,
   hoveredLineAt,
   resolveContextTarget,
@@ -1361,8 +1362,10 @@ export function DiffView({
       )
 
       if (inDomSelection && domRange && content) {
-        const sideFilter = layout === 'split' ? selectSideRef.current : null
-        const selectedText = extractDomSelectedText(content, domRange, sideFilter)
+        const clickedSide = (clickedCode?.getAttribute('data-side') as Side | null) ?? null
+        const sideFilter = layout === 'split' ? (selectSideRef.current ?? clickedSide) : null
+        const selectionDetails = extractDomSelectionDetails(content, domRange, sideFilter)
+        const selectedText = selectionDetails.text
         const touched = hunkActions ? selectionToLineSelections(model, extractDomSelection(content, domRange, sideFilter)) : []
         const lineCount = touched.reduce((sum, item) => sum + item.lines.length, 0)
         const items = hunkActions ? buildActionMenuItems(hunkActions, touched, lineCount, hunk.source) : []
@@ -1376,8 +1379,9 @@ export function DiffView({
         })
         if (onAddToChat) {
           const touchedAll = extractDomTouchedLines(content, domRange, sideFilter)
+          const columns = { startColumn: selectionDetails.startColumn, endColumn: selectionDetails.endColumn }
           const chatSelection =
-            buildDiffChatSelection(model, touchedAll, selectedText, sideFilter) ??
+            buildDiffChatSelection(model, touchedAll, selectedText, sideFilter, columns) ??
             (() => {
               const fallback = resolveRowChatTarget(hunk, row, side, layout)
               return buildDiffChatSelection(model, fallback.touched, selectedText || fallback.selectedText, fallback.sideFilter)
@@ -1400,9 +1404,9 @@ export function DiffView({
         : []
       const hasDomSelection = Boolean(domRange && content && domRange.intersectsNode(content))
       const domSideFilter = layout === 'split' ? selectSideRef.current : null
-      const fallbackCopy = hasDomSelection && domRange && content
-        ? extractDomSelectedText(content, domRange, domSideFilter)
-        : target.copyText
+      const domDetails =
+        hasDomSelection && domRange && content ? extractDomSelectionDetails(content, domRange, domSideFilter) : null
+      const fallbackCopy = domDetails ? domDetails.text : target.copyText
       if (items.length > 0) items.push({ type: 'separator' })
       items.push({
         label: 'Copy',
@@ -1415,9 +1419,12 @@ export function DiffView({
         let chatSelection = null
         if (target.kind === 'selection') {
           chatSelection = buildDiffChatSelection(model, latestGutter.current, target.copyText, null)
-        } else if (!clickedCode && hasDomSelection && domRange && content) {
+        } else if (!clickedCode && hasDomSelection && domRange && content && domDetails) {
           const touchedAll = extractDomTouchedLines(content, domRange, domSideFilter)
-          chatSelection = buildDiffChatSelection(model, touchedAll, fallbackCopy, domSideFilter)
+          chatSelection = buildDiffChatSelection(model, touchedAll, fallbackCopy, domSideFilter, {
+            startColumn: domDetails.startColumn,
+            endColumn: domDetails.endColumn,
+          })
         }
         if (!chatSelection) {
           const rowTarget = resolveRowChatTarget(hunk, row, side, layout)
@@ -1580,6 +1587,17 @@ export function DiffView({
         <div
           ref={contentRef}
           className="og-diff__content"
+          onMouseDown={(event) => {
+            if (event.button !== 2) return
+            const content = contentRef.current
+            const domSel = window.getSelection()
+            const domRange = domSel && !domSel.isCollapsed && domSel.rangeCount > 0 ? domSel.getRangeAt(0) : null
+            const clickedCode = (event.target as Element).closest('.og-diff__code')
+            if (content && domRange && domRange.intersectsNode(content) && clickedCode && cellIntersectsRange(clickedCode, domRange)) {
+              // Preserve the active character-level selection on macOS before contextmenu fires.
+              event.preventDefault()
+            }
+          }}
           onMouseLeave={selectable ? clearHover : undefined}
           style={
             {

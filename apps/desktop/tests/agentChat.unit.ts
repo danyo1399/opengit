@@ -12,6 +12,7 @@ import {
   fileBlock,
   filterChatSessions,
   formatElapsed,
+  formatLineColumnRange,
   formatSessionDateBucket,
   formatSessionRelativeTime,
   gitContextBlock,
@@ -531,6 +532,70 @@ describe('tool calls of agent chat', () => {
     expect(gitContextDetail(rangeDiff)).toContain('(L5-7 (old))')
     expect(gitContextDetail(rebaseConflict)).toContain('Renamed from: src/old-conflict.ts')
     expect(gitContextDetail(rebaseConflict)).toContain('rebase conflict (theirs pane; ours: main, theirs: feat)')
+    expect(gitContextDetail(commitDiff)).toContain('Selected: def _origin_is_trusted(request: Request) -> bool:')
+  })
+
+  it('formats line/column ranges and distinguishes partial-line diff selections in keys, labels, and tooltips', () => {
+    expect(formatLineColumnRange(undefined, undefined, 1, 5)).toBeUndefined()
+    expect(formatLineColumnRange(11, 11)).toBe('11')
+    expect(formatLineColumnRange(11, 14)).toBe('11-14')
+    expect(formatLineColumnRange(11, 11, 51, 61)).toBe('11:51-61')
+    expect(formatLineColumnRange(11, 11, 51, 51)).toBe('11:51')
+    expect(formatLineColumnRange(11, 11, 10, 5)).toBe('11')
+    expect(formatLineColumnRange(11, 14, 5, 20)).toBe('11:5-14:20')
+
+    const wordA: AgentGitContext = {
+      kind: 'diff',
+      path: '.agents/skills/spec-driven-development/SKILL.md',
+      source: { kind: 'unstaged' },
+      side: 'new',
+      newStartLine: 11,
+      newEndLine: 11,
+      startColumn: 15,
+      endColumn: 21,
+      selectedText: 'require',
+    }
+    const wordB: AgentGitContext = {
+      ...wordA,
+      startColumn: 40,
+      endColumn: 46,
+    }
+    const multiLinePartial: AgentGitContext = {
+      kind: 'diff',
+      path: 'src/app.ts',
+      source: { kind: 'staged' },
+      side: 'new',
+      newStartLine: 3,
+      newEndLine: 5,
+      startColumn: 10,
+      endColumn: 22,
+      selectedText: 'foo()\nbar()\nbaz()',
+    }
+    const dualContextPartial: AgentGitContext = {
+      kind: 'diff',
+      path: 'src/app.ts',
+      source: { kind: 'unstaged' },
+      side: 'both',
+      oldStartLine: 8,
+      oldEndLine: 8,
+      newStartLine: 10,
+      newEndLine: 10,
+      startColumn: 7,
+      endColumn: 12,
+      selectedText: 'target',
+    }
+
+    expect(gitContextKey(wordA)).not.toBe(gitContextKey(wordB))
+    expect(gitContextLabel(wordA)).toBe('SKILL.md:11:15-21 (unstaged)')
+    expect(gitContextDetail(wordA)).toContain('Diff snippet: .agents/skills/spec-driven-development/SKILL.md (L11:15-21)')
+    expect(gitContextDetail(wordA)).toContain('\n\nSelected: require')
+
+    expect(gitContextLabel(multiLinePartial)).toBe('app.ts:3:10-5:22 (staged)')
+    expect(gitContextDetail(multiLinePartial)).toContain('(L3:10-5:22)')
+    expect(gitContextDetail(multiLinePartial)).toContain('\n\nSelected:\nfoo()\nbar()\nbaz()')
+
+    expect(gitContextLabel(dualContextPartial)).toBe('app.ts:10:7-12 (unstaged)')
+    expect(gitContextDetail(dualContextPartial)).toContain('(new 10:7-12, old 8:7-12)')
   })
 })
 

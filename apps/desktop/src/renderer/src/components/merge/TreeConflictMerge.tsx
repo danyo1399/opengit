@@ -148,6 +148,9 @@ export function TreeConflictMerge({
                         lines: previewLines,
                         startLine: selection.startLine,
                         endLine: selection.endLine,
+                        ...(selection.startColumn !== undefined && selection.endColumn !== undefined
+                          ? { startColumn: selection.startColumn, endColumn: selection.endColumn }
+                          : {}),
                         selectedText: selection.selectedText,
                         labels,
                       }),

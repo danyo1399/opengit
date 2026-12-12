@@ -625,7 +625,14 @@ export function MergeTool({
   }, [showEditor, canSave, total, currentBlock, aiPanelMode, findOpen, gotoOpen, matches.length, openFind, closeFind, openGoto, closeGoto, stepMatch])
 
   const handlePaneAddToChat = useCallback(
-    (selection: { pane: MergePane; startLine: number; endLine: number; selectedText: string }) => {
+    (selection: {
+      pane: MergePane
+      startLine: number
+      endLine: number
+      startColumn?: number
+      endColumn?: number
+      selectedText: string
+    }) => {
       if (!onAddToChat) return
       const paneLines =
         selection.pane === 'ours'
@@ -659,6 +666,9 @@ export function MergeTool({
           lines: paneLines,
           startLine: selection.startLine,
           endLine: selection.endLine,
+          ...(selection.startColumn !== undefined && selection.endColumn !== undefined
+            ? { startColumn: selection.startColumn, endColumn: selection.endColumn }
+            : {}),
           selectedText: selection.selectedText,
           conflictBlock,
           labels,

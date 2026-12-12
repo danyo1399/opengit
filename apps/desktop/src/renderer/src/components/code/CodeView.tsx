@@ -189,7 +189,13 @@ interface CodeViewProps {
   wordWrap?: boolean
   onEdit?: () => void
   onOpenFind?: () => void
-  onAddToChat?: (selection: { startLine: number; endLine: number; selectedText: string }) => void
+  onAddToChat?: (selection: {
+    startLine: number
+    endLine: number
+    startColumn?: number
+    endColumn?: number
+    selectedText: string
+  }) => void
   className?: string
 }
 
@@ -600,6 +606,25 @@ export function CodeView({
         ? normalized.end.line
         : normalized.end.line + 1
       : clickedPoint.line + 1
+    let startColumn: number | undefined
+    let endColumn: number | undefined
+    if (normalized) {
+      const lastLineLen = currentLines[endLine - 1]?.length ?? 0
+      const endCol0 =
+        normalized.end.column === 0 && normalized.end.line > normalized.start.line
+          ? lastLineLen
+          : normalized.end.column
+      const startCol = normalized.start.column + 1
+      const endCol = Math.min(endCol0, lastLineLen)
+      const isPartial =
+        endCol > 0 &&
+        (startLine !== endLine || startCol <= endCol) &&
+        (startCol > 1 || endCol < lastLineLen)
+      if (isPartial) {
+        startColumn = startCol
+        endColumn = endCol
+      }
+    }
     const lineCount = endLine - startLine + 1
     const p = platform()
 
@@ -655,6 +680,7 @@ export function CodeView({
                 onAddToChat({
                   startLine,
                   endLine,
+                  ...(startColumn !== undefined && endColumn !== undefined ? { startColumn, endColumn } : {}),
                   selectedText: selectedText || (currentLines[startLine - 1] ?? ''),
                 }),
             },

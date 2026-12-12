@@ -730,6 +730,24 @@ async function prepareDiffContext(
 
   const oldLineLabel = formatLineRange(attachment.oldStartLine, attachment.oldEndLine)
   const newLineLabel = formatLineRange(attachment.newStartLine, attachment.newEndLine)
+  const hasColumns = attachment.startColumn !== undefined && attachment.endColumn !== undefined
+  const columnAttr = hasColumns
+    ? attachment.startColumn === attachment.endColumn
+      ? `${attachment.startColumn}`
+      : `${attachment.startColumn}-${attachment.endColumn}`
+    : undefined
+  const primaryStartLine = attachment.newStartLine ?? attachment.oldStartLine
+  const primaryEndLine = (attachment.newStartLine !== undefined ? attachment.newEndLine : attachment.oldEndLine) ?? primaryStartLine
+  const selectedRangeLine =
+    hasColumns && primaryStartLine !== undefined
+      ? primaryStartLine === primaryEndLine
+        ? `Selected range: line ${primaryStartLine}, ${
+            attachment.startColumn === attachment.endColumn
+              ? `column ${attachment.startColumn}`
+              : `columns ${attachment.startColumn}-${attachment.endColumn}`
+          } (1-based inclusive)`
+        : `Selected range: ${primaryStartLine}:${attachment.startColumn}-${primaryEndLine}:${attachment.endColumn} (1-based line:column, inclusive)`
+      : ''
 
   const sourceDetails: string[] = [`Diff source: ${describeDiffSource(resolvedSource)}`]
   if (commitHeader) sourceDetails.push(commitHeader)
@@ -766,6 +784,10 @@ async function prepareDiffContext(
     attachment.side ? `Side: ${attachment.side}` : '',
     oldLineLabel ? `Old line numbers: ${oldLineLabel}` : '',
     newLineLabel ? `New line numbers: ${newLineLabel}` : '',
+    selectedRangeLine,
+    hasColumns
+      ? 'Selection scope: partial line selection — focus on the exact "Highlighted text" below; the diff and file snippets are surrounding context.'
+      : '',
     attachment.section ? `Enclosing section: ${attachment.section}` : '',
   ].filter(Boolean)
 
@@ -774,7 +796,9 @@ async function prepareDiffContext(
     meta.join('\n'),
     attachment.selectedText ? `Highlighted text:\n${attachment.selectedText}` : '',
     attachment.surroundingDiff
-      ? `${isConflict ? 'Surrounding conflict context' : 'Diff context'} (lines marked with '>' are highlighted):\n${attachment.surroundingDiff}`
+      ? `${isConflict ? 'Surrounding conflict context' : 'Diff context'} (${
+          hasColumns ? "lines marked with '>' contain the selection" : "lines marked with '>' are highlighted"
+        }):\n${attachment.surroundingDiff}`
       : '',
     surroundingCode
       ? `Surrounding file code (${surroundingCode.revLabel}, lines ${surroundingCode.winStart}-${surroundingCode.winEnd}):\n${surroundingCode.formatted}`
@@ -804,6 +828,7 @@ async function prepareDiffContext(
         sha: blockSha,
         branch: effectiveBranch,
         lines: lineAttr,
+        columns: columnAttr,
         side: attachment.side,
       },
       body,

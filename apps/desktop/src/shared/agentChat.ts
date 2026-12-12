@@ -135,6 +135,10 @@ export interface AgentDiffContext {
   oldEndLine?: number
   newStartLine?: number
   newEndLine?: number
+  /** 1-based inclusive start column within the first selected line when only part of a line is selected. */
+  startColumn?: number
+  /** 1-based inclusive end column within the last selected line when only part of a line is selected. */
+  endColumn?: number
   selectedText: string
   surroundingDiff?: string
   section?: string
@@ -201,6 +205,23 @@ export function formatLineRange(start?: number, end?: number): string | undefine
   return end !== undefined && end !== start ? `${start}-${end}` : `${start}`
 }
 
+/** Format a 1-based inclusive line and column range as `11:51-61`, `11:51`, or `11:5-14:20`. */
+export function formatLineColumnRange(
+  startLine?: number,
+  endLine?: number,
+  startColumn?: number,
+  endColumn?: number,
+): string | undefined {
+  if (startLine === undefined) return undefined
+  if (startColumn === undefined || endColumn === undefined) return formatLineRange(startLine, endLine)
+  const end = endLine ?? startLine
+  if (startLine === end) {
+    if (endColumn < startColumn) return formatLineRange(startLine, endLine)
+    return startColumn === endColumn ? `${startLine}:${startColumn}` : `${startLine}:${startColumn}-${endColumn}`
+  }
+  return `${startLine}:${startColumn}-${end}:${endColumn}`
+}
+
 /** Deterministic FNV-1a 32-bit hex digest used for deduplicating diff snippet keys. */
 function hashText(text: string): string {
   let hash = 0x811c9dc5
@@ -260,7 +281,10 @@ export function describeDiffSource(source: AgentDiffSource): string {
 }
 
 function diffPrimaryRange(context: AgentDiffContext): string | undefined {
-  return formatLineRange(context.newStartLine, context.newEndLine) ?? formatLineRange(context.oldStartLine, context.oldEndLine)
+  return (
+    formatLineColumnRange(context.newStartLine, context.newEndLine, context.startColumn, context.endColumn) ??
+    formatLineColumnRange(context.oldStartLine, context.oldEndLine, context.startColumn, context.endColumn)
+  )
 }
 
 /** Stable key identifying a git context item, used for deduplication and React keys. */
@@ -281,7 +305,9 @@ export function gitContextKey(context: AgentGitContext): string {
     case 'diff': {
       const oldRange = formatLineRange(context.oldStartLine, context.oldEndLine) ?? ''
       const newRange = formatLineRange(context.newStartLine, context.newEndLine) ?? ''
-      return `diff:${diffSourceKey(context.source)}:${context.path}:${context.side ?? ''}:${oldRange}:${newRange}:${hashText(context.selectedText)}`
+      const colRange =
+        context.startColumn !== undefined && context.endColumn !== undefined ? `:${context.startColumn}-${context.endColumn}` : ''
+      return `diff:${diffSourceKey(context.source)}:${context.path}:${context.side ?? ''}:${oldRange}:${newRange}${colRange}:${hashText(context.selectedText)}`
     }
     case 'terminal':
       return `terminal:${context.title}:${context.cwd ?? ''}:${hashText(context.selectedText)}`
@@ -368,17 +394,45 @@ export function gitContextDetail(context: AgentGitContext): string {
     case 'folder':
       return `Folder ${normalizeFolderPath(context.path)}/`
     case 'diff': {
+      const hasColumns = context.startColumn !== undefined && context.endColumn !== undefined
       const oldRange = formatLineRange(context.oldStartLine, context.oldEndLine)
       const newRange = formatLineRange(context.newStartLine, context.newEndLine)
       const lineParts: string[] = []
-      if (newRange) lineParts.push(oldRange ? `new ${newRange}` : `L${newRange}`)
-      if (oldRange) lineParts.push(newRange ? `old ${oldRange}` : `L${oldRange} (old)`)
+      if (newRange && oldRange) {
+        if (hasColumns) {
+          const newSingle = context.newStartLine === (context.newEndLine ?? context.newStartLine)
+          const oldSingle = context.oldStartLine === (context.oldEndLine ?? context.oldStartLine)
+          if (newSingle && oldSingle) {
+            lineParts.push(
+              `new ${formatLineColumnRange(context.newStartLine, context.newEndLine, context.startColumn, context.endColumn)}`,
+              `old ${formatLineColumnRange(context.oldStartLine, context.oldEndLine, context.startColumn, context.endColumn)}`,
+            )
+          } else {
+            const colLabel =
+              context.startColumn === context.endColumn
+                ? `col ${context.startColumn}`
+                : `cols ${context.startColumn}-${context.endColumn}`
+            lineParts.push(`new ${newRange}`, `old ${oldRange}`, colLabel)
+          }
+        } else {
+          lineParts.push(`new ${newRange}`, `old ${oldRange}`)
+        }
+      } else if (newRange) {
+        lineParts.push(`L${formatLineColumnRange(context.newStartLine, context.newEndLine, context.startColumn, context.endColumn)}`)
+      } else if (oldRange) {
+        lineParts.push(`L${formatLineColumnRange(context.oldStartLine, context.oldEndLine, context.startColumn, context.endColumn)} (old)`)
+      }
       const header = lineParts.length > 0 ? `Diff snippet: ${context.path} (${lineParts.join(', ')})` : `Diff snippet: ${context.path}`
       const lines = [header]
       if (context.originalPath) lines.push(`Renamed from: ${context.originalPath}`)
       lines.push(`Source: ${describeDiffSource(context.source)}`)
       if (context.branch) lines.push(`Branch: ${context.branch}`)
       if (context.workspace) lines.push(`Workspace: ${context.workspace.name} (${context.workspace.path})`)
+      const preview = context.selectedText.trim()
+      if (preview) {
+        const snippet = preview.length > 240 ? `${preview.slice(0, 240)}…` : preview
+        lines.push('', snippet.includes('\n') ? `Selected:\n${snippet}` : `Selected: ${snippet}`)
+      }
       return lines.join('\n')
     }
     case 'terminal': {

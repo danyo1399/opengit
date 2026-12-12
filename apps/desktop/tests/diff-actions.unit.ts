@@ -257,5 +257,33 @@ describe('diffActions helpers', () => {
     expect(multi!.surroundingDiff).toContain('>  1  1 | ctx1')
     expect(multi!.surroundingDiff).toContain('...')
     expect(multi!.surroundingDiff).toContain('>    22 |+new21')
+
+    // Sub-line partial selection preserves startColumn/endColumn on consistent endpoints.
+    const wordTouched = new Map<number, Set<number>>([[0, new Set([2])]])
+    const wordSelection = buildDiffChatSelection(inlineModel, wordTouched, 'ewA', 'new', { startColumn: 2, endColumn: 4 })
+    expect(wordSelection).toMatchObject({
+      selectedText: 'ewA',
+      side: 'new',
+      newStartLine: 2,
+      newEndLine: 2,
+      startColumn: 2,
+      endColumn: 4,
+    })
+
+    // Multi-line partial selection across context/insert lines preserves columns.
+    const partialMultiTouched = new Map<number, Set<number>>([[0, new Set([0, 2])]])
+    const partialMulti = buildDiffChatSelection(inlineModel, partialMultiTouched, 'tx1\nnew', null, { startColumn: 2, endColumn: 3 })
+    expect(partialMulti).toMatchObject({
+      newStartLine: 1,
+      newEndLine: 2,
+      startColumn: 2,
+      endColumn: 3,
+    })
+
+    // Inline selection starting on delete-only line and ending on insert-only line omits mismatched columns.
+    const crossSideTouched = new Map<number, Set<number>>([[0, new Set([1, 2])]])
+    const crossSide = buildDiffChatSelection(inlineModel, crossSideTouched, 'ldA\nnew', null, { startColumn: 2, endColumn: 3 })
+    expect(crossSide?.startColumn).toBeUndefined()
+    expect(crossSide?.endColumn).toBeUndefined()
   })
 })

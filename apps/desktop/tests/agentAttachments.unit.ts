@@ -426,6 +426,37 @@ describe('git context attachments to agent chat', () => {
       expect(unstagedRead.text).toContain('Surrounding file code (working tree, lines 5-30):')
       expect(unstagedRead.text).toContain('> 25 | const line25 = "unstaged edit"')
 
+      // 3b. Partial-line (word) selection includes column attributes, selected range, scope hint, and tooltip preview.
+      const partialUnstagedRead = await readAttachments(
+        sdk,
+        [
+          {
+            kind: 'diff',
+            path: 'service.ts',
+            source: { kind: 'unstaged' },
+            side: 'new',
+            newStartLine: 25,
+            newEndLine: 25,
+            startColumn: 16,
+            endColumn: 28,
+            selectedText: 'unstaged edit',
+            surroundingDiff: '@@ -22,4 +22,4 @@\n> 25 25 |+const line25 = "unstaged edit"',
+          },
+        ],
+        diffRepo,
+      )
+      expect(partialUnstagedRead.text).toContain('columns="16-28"')
+      expect(partialUnstagedRead.text).toContain('Selected range: line 25, columns 16-28 (1-based inclusive)')
+      expect(partialUnstagedRead.text).toContain('Selection scope: partial line selection')
+      expect(partialUnstagedRead.text).toContain('Highlighted text:\nunstaged edit')
+      expect(partialUnstagedRead.text).toContain("Diff context (lines marked with '>' contain the selection):")
+      expect(partialUnstagedRead.shown[0]).toMatchObject({
+        name: 'service.ts:25:16-28 (unstaged)',
+        kind: 'diff',
+      })
+      expect(partialUnstagedRead.shown[0]?.detail).toContain('L25:16-28')
+      expect(partialUnstagedRead.shown[0]?.detail).toContain('Selected: unstaged edit')
+
       // 4. Stash diff context.
       git(diffRepo, ['stash', 'push', '-m', 'WIP stash'])
       const stashSha = git(diffRepo, ['rev-parse', 'stash@{0}'])

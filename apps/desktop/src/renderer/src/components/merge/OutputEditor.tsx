@@ -81,7 +81,14 @@ interface OutputEditorProps {
   /** The (fractional) line at the top, each time the editor is scrolled other than by `setScrollLine`. */
   onScrollLine?: (line: number) => void
   onCursorChange?: (pos: CursorPosition) => void
-  onAddToChat?: (selection: { pane: 'output'; startLine: number; endLine: number; selectedText: string }) => void
+  onAddToChat?: (selection: {
+    pane: 'output'
+    startLine: number
+    endLine: number
+    startColumn?: number
+    endColumn?: number
+    selectedText: string
+  }) => void
 }
 
 const OVERSCAN = 12
@@ -232,6 +239,7 @@ export function OutputEditor({
   const history = useRef(onHistory)
   const linesRef = useRef(lines)
   linesRef.current = lines
+  const rightClickSelRef = useRef<{ start: number; end: number; time: number } | null>(null)
   const cursorCallback = useRef(onCursorChange)
   cursorCallback.current = onCursorChange
   const lastCursor = useRef<CursorPosition | null>(null)
@@ -413,19 +421,54 @@ export function OutputEditor({
     document.execCommand('insertText', false, indent)
   }
 
+  const onMouseDown = (event: ReactMouseEvent<HTMLTextAreaElement>) => {
+    const el = event.currentTarget
+    if (event.button === 2) {
+      if (el.selectionEnd > el.selectionStart) {
+        rightClickSelRef.current = { start: el.selectionStart, end: el.selectionEnd, time: Date.now() }
+        event.preventDefault()
+      } else {
+        rightClickSelRef.current = null
+      }
+      return
+    }
+    if (event.button === 0) rightClickSelRef.current = null
+  }
+
   const onContextMenu = (event: ReactMouseEvent<HTMLTextAreaElement>) => {
     event.preventDefault()
     const el = event.currentTarget
-    const selStart = el.selectionStart ?? 0
-    const selEnd = el.selectionEnd ?? 0
+    let selStart = el.selectionStart ?? 0
+    let selEnd = el.selectionEnd ?? 0
+    const preserved = rightClickSelRef.current
+    rightClickSelRef.current = null
+    if (selEnd <= selStart && preserved && Date.now() - preserved.time < 500) {
+      selStart = Math.min(preserved.start, el.value.length)
+      selEnd = Math.min(preserved.end, el.value.length)
+      if (selEnd > selStart) el.setSelectionRange(selStart, selEnd)
+    }
     const hasSelection = selEnd > selStart
     let startLine: number
     let endLine: number
+    let startColumn: number | undefined
+    let endColumn: number | undefined
     let selectedText: string
     if (hasSelection) {
       selectedText = el.value.slice(selStart, selEnd)
-      startLine = lineAt(lines, selStart) + 1
-      endLine = lineAt(lines, Math.max(selStart, selEnd - 1)) + 1
+      const startPos = positionAt(lines, selStart)
+      const endPos = positionAt(lines, Math.max(selStart, selEnd - 1))
+      startLine = startPos.line
+      endLine = endPos.line
+      const lastLineLen = lines[endLine - 1]?.length ?? 0
+      const clampedEndCol = Math.min(endPos.column, lastLineLen)
+      const isPartial =
+        clampedEndCol > 0 &&
+        (startLine !== endLine || startPos.column <= clampedEndCol) &&
+        (startPos.column > 1 || clampedEndCol < lastLineLen)
+      if (isPartial) {
+        startColumn = startPos.column
+        endColumn = clampedEndCol
+      }
     } else {
       const rect = el.getBoundingClientRect()
       const clickedIdx = Math.max(0, Math.min(lines.length - 1, Math.floor((event.clientY - rect.top + el.scrollTop) / lineHeight)))
@@ -486,7 +529,14 @@ export function OutputEditor({
         {
           label: 'Add to chat',
           icon: <MessageSquarePlus />,
-          onSelect: () => onAddToChat({ pane: 'output', startLine, endLine, selectedText }),
+          onSelect: () =>
+            onAddToChat({
+              pane: 'output',
+              startLine,
+              endLine,
+              ...(startColumn !== undefined && endColumn !== undefined ? { startColumn, endColumn } : {}),
+              selectedText,
+            }),
         },
       )
     }
@@ -540,6 +590,7 @@ export function OutputEditor({
         onKeyUp={syncCursor}
         onScroll={onScroll}
         onKeyDown={onKeyDown}
+        onMouseDown={onMouseDown}
         onContextMenu={onContextMenu}
       />
       <div ref={barsLayer} className="og-merge-editor__bars" onScroll={onLayerScroll}>

@@ -8,6 +8,8 @@ export interface MergeChatSelection {
   pane: MergePane
   startLine: number
   endLine: number
+  startColumn?: number
+  endColumn?: number
   selectedText: string
   surroundingDiff: string
 }
@@ -82,6 +84,8 @@ export function buildMergeChatSelection({
   lines,
   startLine,
   endLine,
+  startColumn,
+  endColumn,
   selectedText,
   conflictBlock,
   labels,
@@ -91,15 +95,22 @@ export function buildMergeChatSelection({
   lines: readonly string[]
   startLine: number
   endLine: number
+  startColumn?: number
+  endColumn?: number
   selectedText: string
   conflictBlock?: ConflictBlock
   labels?: { ours: string; theirs: string }
 }): MergeChatSelection {
+  const hasColumns =
+    startColumn !== undefined &&
+    endColumn !== undefined &&
+    (startLine !== endLine || startColumn <= endColumn)
   if (lines.length === 0) {
     return {
       pane,
       startLine: 1,
       endLine: 1,
+      ...(hasColumns ? { startColumn, endColumn } : {}),
       selectedText,
       surroundingDiff: '',
     }
@@ -131,6 +142,7 @@ export function buildMergeChatSelection({
     pane,
     startLine: clampedStart,
     endLine: clampedEnd,
+    ...(hasColumns ? { startColumn, endColumn } : {}),
     selectedText: selectedText || fallbackText,
     surroundingDiff: sections.join('\n\n'),
   }

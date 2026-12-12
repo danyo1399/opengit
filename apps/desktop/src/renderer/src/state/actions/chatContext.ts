@@ -271,6 +271,9 @@ export function addDiffSelectionToChat(
     ...(selection.oldEndLine !== undefined ? { oldEndLine: selection.oldEndLine } : {}),
     ...(selection.newStartLine !== undefined ? { newStartLine: selection.newStartLine } : {}),
     ...(selection.newEndLine !== undefined ? { newEndLine: selection.newEndLine } : {}),
+    ...(selection.startColumn !== undefined && selection.endColumn !== undefined
+      ? { startColumn: selection.startColumn, endColumn: selection.endColumn }
+      : {}),
     selectedText: selection.selectedText,
     ...(selection.surroundingDiff ? { surroundingDiff: selection.surroundingDiff } : {}),
     ...(selection.section ? { section: selection.section } : {}),
@@ -331,8 +334,70 @@ export function addConflictSelectionToChat(
     side: selection.pane,
     newStartLine: selection.startLine,
     newEndLine: selection.endLine,
+    ...(selection.startColumn !== undefined && selection.endColumn !== undefined
+      ? { startColumn: selection.startColumn, endColumn: selection.endColumn }
+      : {}),
     selectedText: selection.selectedText,
     ...(selection.surroundingDiff ? { surroundingDiff: selection.surroundingDiff } : {}),
+    workspace,
+    ...(branch ? { branch } : {}),
+    ...(headSha ? { headSha } : {}),
+  }
+  state.addChatContext(item)
+}
+
+const CODE_SURROUNDING_RADIUS = 12
+
+/** Attach highlighted lines or sub-line selection from `CodeView`/`CodeEditor` to the agent chat. */
+export function addCodeSelectionToChat(
+  store: StoreApi<RepoState>,
+  {
+    path,
+    rev,
+    lines,
+    selection,
+  }: {
+    path: string
+    rev?: string
+    lines: readonly string[]
+    selection: {
+      startLine: number
+      endLine: number
+      startColumn?: number
+      endColumn?: number
+      selectedText: string
+    }
+  },
+): void {
+  const state = store.getState()
+  const { workspace, branch, headSha } = resolveRepoMetadata(state)
+  let surroundingDiff: string | undefined
+  if (lines.length > 0) {
+    const clampedStart = Math.max(1, Math.min(selection.startLine, lines.length))
+    const clampedEnd = Math.max(clampedStart, Math.min(selection.endLine, lines.length))
+    const winStart = Math.max(1, clampedStart - CODE_SURROUNDING_RADIUS)
+    const winEnd = Math.min(lines.length, clampedEnd + CODE_SURROUNDING_RADIUS)
+    const width = Math.max(2, String(winEnd).length)
+    const contextLines: string[] = []
+    for (let lineNo = winStart; lineNo <= winEnd; lineNo++) {
+      const marker = lineNo >= clampedStart && lineNo <= clampedEnd ? '>' : ' '
+      contextLines.push(`${marker} ${String(lineNo).padStart(width)} | ${lines[lineNo - 1] ?? ''}`)
+    }
+    surroundingDiff = contextLines.join('\n')
+  }
+
+  const item: AgentDiffContext = {
+    kind: 'diff',
+    path,
+    source: rev ? { kind: 'commit', sha: rev } : { kind: 'worktree' },
+    side: 'new',
+    newStartLine: selection.startLine,
+    newEndLine: selection.endLine,
+    ...(selection.startColumn !== undefined && selection.endColumn !== undefined
+      ? { startColumn: selection.startColumn, endColumn: selection.endColumn }
+      : {}),
+    selectedText: selection.selectedText,
+    ...(surroundingDiff ? { surroundingDiff } : {}),
     workspace,
     ...(branch ? { branch } : {}),
     ...(headSha ? { headSha } : {}),

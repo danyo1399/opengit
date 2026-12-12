@@ -48,7 +48,14 @@ interface CodePaneProps {
   /** Accessible name. */
   label: string
   testId?: string
-  onAddToChat?: (selection: { pane: 'ours' | 'theirs' | 'base'; startLine: number; endLine: number; selectedText: string }) => void
+  onAddToChat?: (selection: {
+    pane: 'ours' | 'theirs' | 'base'
+    startLine: number
+    endLine: number
+    startColumn?: number
+    endColumn?: number
+    selectedText: string
+  }) => void
 }
 
 const OVERSCAN = 12
@@ -72,9 +79,11 @@ function clampedRowTextRange(textEl: Element, range: Range): Range | null {
 function extractPaneSelection(
   container: Element,
   range: Range,
-): { startLine: number; endLine: number; selectedText: string } | null {
+): { startLine: number; endLine: number; startColumn?: number; endColumn?: number; selectedText: string } | null {
   const pickedLines: number[] = []
   const textParts: string[] = []
+  let first: { startOffset: number; endOffset: number; fullLength: number; partLength: number } | null = null
+  let last: { startOffset: number; endOffset: number; fullLength: number; partLength: number } | null = null
   for (const rowEl of container.querySelectorAll<HTMLElement>('.og-merge-row[data-line]')) {
     const textEl = rowEl.querySelector('.og-merge-row__text')
     if (!textEl) continue
@@ -82,13 +91,33 @@ function extractPaneSelection(
     if (!sub) continue
     const lineIdx = Number(rowEl.dataset.line)
     if (Number.isNaN(lineIdx) || lineIdx < 0) continue
+    const part = sub.toString()
     pickedLines.push(lineIdx + 1)
-    textParts.push(sub.toString())
+    textParts.push(part)
+
+    const fullLength = textEl.textContent?.length ?? 0
+    const prefix = textEl.ownerDocument.createRange()
+    prefix.setStart(textEl, 0)
+    prefix.setEnd(sub.startContainer, sub.startOffset)
+    const startOffset = prefix.toString().length
+    const span = {
+      startOffset,
+      endOffset: startOffset + part.length,
+      fullLength,
+      partLength: part.length,
+    }
+    if (!first) first = span
+    last = span
   }
-  if (pickedLines.length === 0) return null
+  if (pickedLines.length === 0 || !first || !last) return null
+  const isPartial =
+    pickedLines.length === 1
+      ? first.partLength > 0 && (first.startOffset > 0 || first.endOffset < first.fullLength)
+      : last.endOffset > 0 && (first.startOffset > 0 || last.endOffset < last.fullLength)
   return {
     startLine: pickedLines[0]!,
     endLine: pickedLines[pickedLines.length - 1]!,
+    ...(isPartial ? { startColumn: first.startOffset + 1, endColumn: last.endOffset } : {}),
     selectedText: textParts.join('\n'),
   }
 }
@@ -218,6 +247,19 @@ export function CodePane({ ref, side, lines, tokens, rowToLine, deletedBaseRowTo
     )
   }
 
+  const onMouseDown = (event: ReactMouseEvent<HTMLDivElement>) => {
+    if (event.button !== 2) return
+    const container = scroller.current
+    if (!container) return
+    const domSel = window.getSelection()
+    const domRange = domSel && !domSel.isCollapsed && domSel.rangeCount > 0 ? domSel.getRangeAt(0) : null
+    const clickedTextEl = (event.target as Element).closest('.og-merge-row__text')
+    if (domRange && domRange.intersectsNode(container) && (!clickedTextEl || clampedRowTextRange(clickedTextEl, domRange) !== null)) {
+      // Preserve active text selection on macOS before contextmenu fires.
+      event.preventDefault()
+    }
+  }
+
   const onContextMenu = (event: ReactMouseEvent<HTMLDivElement>) => {
     const container = scroller.current
     if (!container) return
@@ -229,7 +271,13 @@ export function CodePane({ ref, side, lines, tokens, rowToLine, deletedBaseRowTo
       hasPaneSelection && domRange && (!clickedTextEl || clampedRowTextRange(clickedTextEl, domRange) !== null),
     )
 
-    let targetSelection: { startLine: number; endLine: number; selectedText: string } | null = null
+    let targetSelection: {
+      startLine: number
+      endLine: number
+      startColumn?: number
+      endColumn?: number
+      selectedText: string
+    } | null = null
     if (inDomSelection && domRange) {
       targetSelection = extractPaneSelection(container, domRange)
     }
@@ -275,6 +323,7 @@ export function CodePane({ ref, side, lines, tokens, rowToLine, deletedBaseRowTo
       role="region"
       aria-label={label}
       onScroll={onScroll}
+      onMouseDown={onMouseDown}
       onContextMenu={onContextMenu}
     >
       <div
@@ -306,7 +355,14 @@ interface SidePaneProps {
   activePicks?: readonly PickedLine[]
   onTogglePick?: (indexInConflict: number, line: string) => void
   headerAction?: ReactNode
-  onAddToChat?: (selection: { pane: 'ours' | 'theirs' | 'base'; startLine: number; endLine: number; selectedText: string }) => void
+  onAddToChat?: (selection: {
+    pane: 'ours' | 'theirs' | 'base'
+    startLine: number
+    endLine: number
+    startColumn?: number
+    endColumn?: number
+    selectedText: string
+  }) => void
 }
 
 /** One side of the merge, with a title bar naming the branch it comes from. */

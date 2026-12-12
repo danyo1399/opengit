@@ -1741,9 +1741,9 @@ describe('agent chat', () => {
     const startBox = await lineStart.boundingBox()
     const endBox = await lineEnd.boundingBox()
     if (!startBox || !endBox) throw new Error('expected commit diff lines')
-    await page.mouse.move(startBox.x + 12, startBox.y + startBox.height / 2)
+    await page.mouse.move(startBox.x + 2, startBox.y + startBox.height / 2)
     await page.mouse.down()
-    await page.mouse.move(endBox.x + 160, endBox.y + endBox.height / 2, { steps: 6 })
+    await page.mouse.move(endBox.x + endBox.width - 2, endBox.y + endBox.height / 2, { steps: 6 })
     await page.mouse.up()
     await page.mouse.click(endBox.x + 80, endBox.y + endBox.height / 2, { button: 'right' })
     await page.getByRole('menuitem', { name: 'Add to chat', exact: true }).click()
@@ -1779,6 +1779,63 @@ describe('agent chat', () => {
     await diff.locator('.og-diff__code[data-line-type="insert"]', { hasText: 'unstaged edit' }).click({ button: 'right' })
     await page.getByRole('menuitem', { name: 'Add to chat', exact: true }).click()
     await expect.poll(() => contextSection.locator('[data-context-kind="diff"]').filter({ hasText: '(unstaged)' }).count()).toBe(1)
+
+    // 2b. Select a single word on the unstaged line -> Add to chat includes column range, selected text in tooltip, and sub-line context for AI.
+    const wordTarget = diff.locator('.og-diff__code[data-line-type="insert"]', { hasText: 'unstaged edit' })
+    const wordClickPoint = await wordTarget.evaluate((cell) => {
+      const targetWord = 'unstaged'
+      const walker = document.createTreeWalker(cell, NodeFilter.SHOW_TEXT)
+      let startNode: Text | null = null
+      let startOffset = 0
+      let endNode: Text | null = null
+      let endOffset = 0
+      let collected = ''
+      let node: Text | null
+      while ((node = walker.nextNode() as Text | null)) {
+        const text = node.textContent ?? ''
+        const beforeLen = collected.length
+        collected += text
+        const idx = collected.indexOf(targetWord)
+        if (idx >= 0) {
+          if (!startNode && beforeLen + text.length > idx) {
+            startNode = node
+            startOffset = idx - beforeLen
+          }
+          if (beforeLen + text.length >= idx + targetWord.length) {
+            endNode = node
+            endOffset = idx + targetWord.length - beforeLen
+            break
+          }
+        }
+      }
+      if (!startNode || !endNode) return null
+      const range = document.createRange()
+      range.setStart(startNode, startOffset)
+      range.setEnd(endNode, endOffset)
+      const sel = window.getSelection()!
+      sel.removeAllRanges()
+      sel.addRange(range)
+      const rect = range.getBoundingClientRect()
+      return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }
+    })
+    if (!wordClickPoint) throw new Error('expected unstaged word range')
+    await page.mouse.click(wordClickPoint.x, wordClickPoint.y, { button: 'right' })
+    await page.getByRole('menuitem', { name: 'Add to chat', exact: true }).click()
+
+    const wordChip = contextSection.locator('[data-context-kind="diff"]').filter({ hasText: 'csrf.py:8:20-27 (unstaged)' })
+    await wordChip.waitFor()
+    expect(await wordChip.getAttribute('title')).toContain('Selected: unstaged')
+
+    const beforeWordReq = model.requests.length
+    await page.getByTestId('chat-input').fill('Explain this word')
+    await page.getByTestId('chat-input').press('Enter')
+    await expect.poll(() => model.requests.length).toBe(beforeWordReq + 1)
+    await page.getByTestId('chat-stop').waitFor({ state: 'detached' })
+    const wordPayload = JSON.stringify(model.requests[beforeWordReq])
+    expect(wordPayload).toContain('columns=\\"20-27\\"')
+    expect(wordPayload).toContain('Selected range: line 8, columns 20-27 (1-based inclusive)')
+    expect(wordPayload).toContain('Highlighted text:\\nunstaged')
+
     await page.getByTestId('close-view').click()
 
     // 3. Stash diff: click stash@{0} -> right-click line -> Add to chat.
