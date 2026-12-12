@@ -102,11 +102,11 @@ for ordinary references. Keep paths relative to the repository root. A
 backlink in the other spec is not required: `related` is a reading aid, not a
 graph that must stay symmetric.
 
-Everything that is not another spec — source files, issues and pull requests,
-upstream documentation, design notes — belongs in the body, next to the
-requirement or decision it explains. A bare list of links at the end tells a
-reader nothing about which requirement each one supports; a link in place
-does. Do not repeat a link that the body already contains.
+Everything that is not another spec — issues and pull requests, upstream
+documentation, design notes — belongs in the body, next to the requirement
+or decision it explains. A bare list of links at the end tells a reader nothing
+about which requirement each one supports; a link in place does. Do not repeat a
+link that the body already contains.
 
 Status is the spec's lifecycle, not the project's:
 
@@ -145,13 +145,21 @@ essay. Use the template in `references/spec-template.md`.
 4. **Functional requirements** — what the system must do, as numbered,
    independently testable statements (`FR-1`, `FR-2`, …). One requirement per
    statement; no "and also" bundles that cannot fail separately.
-5. **Technical requirements** — how it must be built: architecture and
-   boundaries, data model and persistence, interfaces and contracts,
-   performance and resource limits, security and privacy, compatibility and
-   platform support, error and failure behaviour, and verification conditions
-   (`TR-1`, `TR-2`, …). State measurable limits with units. A requirement
-   about how something is tested — the platform matrix, determinism, required
-   test layer, fixtures — is a technical requirement, not a separate section.
+5. **Technical requirements** — durable technical contracts (`TR-1`, `TR-2`, …):
+   architecture and package boundaries, public interfaces and data models,
+   persistence formats, invariants, performance and resource limits, security
+   and privacy, compatibility and platform support, error and failure
+   behaviour, and verification conditions. State measurable limits with units.
+   A requirement about how something is tested — the platform matrix,
+   determinism, required test layer, fixtures — is a technical requirement, not
+   a separate section.
+
+   Keep technical requirements free of internal implementation details that
+   would drift on a behaviour-preserving refactor. Do not name internal file
+   paths, internal helpers, exact CLI flags or queries, internal batch sizes or
+   tuning knobs, component state mechanics, or DOM/CSS/test-selector details:
+   if an engineer could rewrite the internals differently while satisfying the
+   user and external callers, that detail does not belong in the spec.
 6. **Constraints** — fixed facts the design must live with, in two labelled
    groups, numbered `C-1`, `C-2`, … across both:
    - **Functional constraints** bound what the system may or must do from the
@@ -168,7 +176,10 @@ essay. Use the template in `references/spec-template.md`.
    requirement.
 7. **Acceptance criteria** — how each requirement is shown to be met,
    including the verification conditions stated in `TR-*`: refer to
-   requirement IDs and name the test or check where one exists.
+   requirement IDs and state the verification layer and observable check
+   (such as a real-`git` engine test, unit test, E2E test, or manual check),
+   without relying on code or test file paths, internal symbols, test
+   counts, or UI selectors.
 8. **Retired requirements** — only the IDs removed after review, why, and
    what replaced them, so an ID is never reused and the reason survives a
    squashed commit. Omit the section while the list is empty.
@@ -241,6 +252,9 @@ is in git.
 A spec is ready to leave `draft` when:
 
 - every requirement is testable and has an observable outcome;
+- technical requirements stay at the boundary and contract level, without
+  internal implementation details that would drift on a behaviour-preserving
+  refactor;
 - functional and technical requirements do not contradict each other or an
   accepted spec in the same area;
 - constraints are facts, not preferences, and both functional and technical

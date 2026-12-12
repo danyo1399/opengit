@@ -57,8 +57,8 @@ What bounds how it may be built — visible only to the implementation.
 
 | Requirement | How it is shown |
 | --- | --- |
-| FR-1 | <Test name or manual check> |
-| TR-1 | <Test name or manual check> |
+| FR-1 | <Verification layer and observable check> |
+| TR-1 | <Verification layer and observable check> |
 
 ## Open questions
 
