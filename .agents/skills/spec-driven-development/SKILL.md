@@ -7,8 +7,9 @@ description: Create and maintain spec-driven development documents under docs/sp
 
 A spec states what a system must do and the technical terms it must do it in,
 before and while the code is written. It is the reference a change is judged
-against. It is not a task list, a changelog, a design diary, or a copy of the
-user documentation.
+against. It is not a task list, a changelog, a design diary, or user help: it
+records obligations and intent in product terms, not the steps a person
+follows in the running app.
 
 ## Where a spec lives
 
@@ -116,6 +117,14 @@ Status is the spec's lifecycle, not the project's:
 | `accepted` | Agreed. Implementation may start or continue; the requirements are binding. |
 | `implementing` | Partly built. The gap between the spec and the code is known and written down. |
 | `implemented` | Every requirement is met and verified. The spec now describes current behaviour. |
+
+Status is also a contract for anything that reads a spec on a user's behalf,
+including in-app help and an assistant. Only `implemented` describes behaviour
+a user can rely on today; `accepted` and `implementing` may be partly
+available and must be presented as planned or partial; `draft` and `proposed`
+must never be described as available. Specs are not the help text themselves —
+see the boundary above. When a spec and the running app disagree about what a
+user can do, the app is right and the spec is out of date.
 | `deprecated` | Should no longer be followed, but nothing replaces it yet. Say why in the spec. |
 | `superseded` | Replaced by another spec named in `superseded-by`. Keep it for history; do not edit its requirements. |
 
