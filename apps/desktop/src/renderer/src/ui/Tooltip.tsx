@@ -1,15 +1,22 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { useUi, type TooltipState } from '@renderer/state/uiStore'
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react'
+import { useUi, type TooltipSide, type TooltipState } from '@renderer/state/uiStore'
 import { cx } from '@renderer/util/cx'
+
+export type { TooltipSide }
 
 const HIDE_KEYS = new Set(['Escape', 'Enter', ' ', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Tab'])
 const TOOLTIP_EDGE_MARGIN = 8
 const TOOLTIP_GAP = 8
+const TOOLTIP_ARROW_INSET = 8
+const MIN_SIDE_TOOLTIP_WIDTH = 160
 
 export interface TooltipAnchor {
   x: number
   top: number
   bottom: number
+  left?: number
+  right?: number
+  side?: TooltipSide
 }
 
 export interface TooltipSize {
@@ -21,14 +28,65 @@ export interface TooltipPosition {
   left: number
   top: number
   above: boolean
+  side?: TooltipSide
+  arrowTop?: number
 }
 
-/** Position a tooltip centered over its anchor when possible, clamped within the viewport. */
+/**
+ * Maximum width a side-placed tooltip can wrap to when its natural width exceeds
+ * both horizontal sides, returning `undefined` when it fits or neither side has enough room.
+ */
+export function sideTooltipMaxWidth(
+  anchor: TooltipAnchor,
+  naturalWidth: number,
+  viewportWidth: number,
+): number | undefined {
+  if (!anchor.side) return undefined
+  const availableLeft = Math.floor((anchor.left ?? anchor.x) - TOOLTIP_GAP - TOOLTIP_EDGE_MARGIN)
+  const availableRight = Math.floor(viewportWidth - TOOLTIP_EDGE_MARGIN - ((anchor.right ?? anchor.x) + TOOLTIP_GAP))
+  if (naturalWidth <= availableLeft || naturalWidth <= availableRight) return undefined
+  const bestAvailable = Math.max(availableLeft, availableRight)
+  return bestAvailable >= MIN_SIDE_TOOLTIP_WIDTH ? bestAvailable : undefined
+}
+
+/** Position a tooltip beside its anchor (when `side` is set and fits) or centered above/below it, clamped within the viewport. */
 export function positionTooltip(
   anchor: TooltipAnchor,
   size: TooltipSize,
   viewport: TooltipSize,
 ): TooltipPosition {
+  if (anchor.side) {
+    const anchorLeft = anchor.left ?? anchor.x
+    const anchorRight = anchor.right ?? anchor.x
+    const availableLeft = anchorLeft - TOOLTIP_GAP - TOOLTIP_EDGE_MARGIN
+    const availableRight = viewport.width - TOOLTIP_EDGE_MARGIN - (anchorRight + TOOLTIP_GAP)
+    const placedSide: TooltipSide | null =
+      anchor.side === 'left'
+        ? size.width <= availableLeft
+          ? 'left'
+          : size.width <= availableRight
+            ? 'right'
+            : null
+        : size.width <= availableRight
+          ? 'right'
+          : size.width <= availableLeft
+            ? 'left'
+            : null
+
+    if (placedSide) {
+      const left =
+        placedSide === 'left'
+          ? Math.max(TOOLTIP_EDGE_MARGIN, anchorLeft - TOOLTIP_GAP - size.width)
+          : Math.min(anchorRight + TOOLTIP_GAP, Math.max(TOOLTIP_EDGE_MARGIN, viewport.width - TOOLTIP_EDGE_MARGIN - size.width))
+      const anchorCenterY = (anchor.top + anchor.bottom) / 2
+      const maxTop = Math.max(TOOLTIP_EDGE_MARGIN, viewport.height - TOOLTIP_EDGE_MARGIN - size.height)
+      const top = Math.min(Math.max(TOOLTIP_EDGE_MARGIN, anchorCenterY - size.height / 2), maxTop)
+      const maxArrowTop = Math.max(TOOLTIP_ARROW_INSET, size.height - TOOLTIP_ARROW_INSET)
+      const arrowTop = Math.min(Math.max(TOOLTIP_ARROW_INSET, anchorCenterY - top), maxArrowTop)
+      return { left, top, above: false, side: placedSide, arrowTop }
+    }
+  }
+
   const maxLeft = Math.max(TOOLTIP_EDGE_MARGIN, viewport.width - TOOLTIP_EDGE_MARGIN - size.width)
   const left = Math.min(Math.max(TOOLTIP_EDGE_MARGIN, anchor.x - size.width / 2), maxLeft)
   const above = anchor.top - TOOLTIP_GAP - size.height >= TOOLTIP_EDGE_MARGIN
@@ -80,6 +138,7 @@ export function TooltipContent({ text, pills }: Pick<TooltipState, 'text' | 'pil
 /**
  * Shows tooltips for any element carrying a `data-tip` or `data-tip-pills` attribute.
  * `data-tip-delay` overrides the hover delay in milliseconds.
+ * `data-tip-side` (`"left"` or `"right"`) places the tooltip beside its anchor when it fits.
  */
 export function TooltipHost() {
   const tooltip = useUi((state) => state.tooltip)
@@ -99,6 +158,31 @@ export function TooltipHost() {
       show(null)
     }
 
+    const schedule = (target: Element) => {
+      window.clearTimeout(timer)
+      const delay = Number(target.getAttribute('data-tip-delay') ?? 350)
+      timer = window.setTimeout(() => {
+        timer = undefined
+        if (!target.isConnected) return
+        const text = target.getAttribute('data-tip') ?? ''
+        const pills = parseTooltipPills(target.getAttribute('data-tip-pills'))
+        if (!text && pills.length === 0) return
+        const rect = target.getBoundingClientRect()
+        const rawSide = target.getAttribute('data-tip-side')
+        const side: TooltipSide | undefined = rawSide === 'left' || rawSide === 'right' ? rawSide : undefined
+        show({
+          text,
+          ...(pills.length > 0 ? { pills } : {}),
+          x: rect.left + rect.width / 2,
+          top: rect.top,
+          bottom: rect.bottom,
+          left: rect.left,
+          right: rect.right,
+          ...(side ? { side } : {}),
+        })
+      }, Number.isFinite(delay) ? delay : 350)
+    }
+
     const onOver = (event: MouseEvent) => {
       const target = (event.target as Element | null)?.closest?.('[data-tip], [data-tip-pills]') ?? null
       if (target === current) return
@@ -106,21 +190,15 @@ export function TooltipHost() {
       show(null)
       current = target
       if (!target) return
-      const delay = Number(target.getAttribute('data-tip-delay') ?? 350)
-      timer = window.setTimeout(() => {
-        if (!target.isConnected) return
-        const text = target.getAttribute('data-tip') ?? ''
-        const pills = parseTooltipPills(target.getAttribute('data-tip-pills'))
-        if (!text && pills.length === 0) return
-        const rect = target.getBoundingClientRect()
-        show({
-          text,
-          ...(pills.length > 0 ? { pills } : {}),
-          x: rect.left + rect.width / 2,
-          top: rect.top,
-          bottom: rect.bottom,
-        })
-      }, Number.isFinite(delay) ? delay : 350)
+      schedule(target)
+    }
+
+    const onScroll = () => {
+      if (timer !== undefined && current?.isConnected && current.matches(':hover')) {
+        schedule(current)
+        return
+      }
+      hide()
     }
 
     const onKey = (event: KeyboardEvent) => {
@@ -130,14 +208,14 @@ export function TooltipHost() {
     document.addEventListener('mouseover', onOver)
     document.addEventListener('mousedown', hide, true)
     document.addEventListener('keydown', onKey, true)
-    document.addEventListener('scroll', hide, true)
+    document.addEventListener('scroll', onScroll, true)
     window.addEventListener('blur', hide)
     return () => {
       cancel()
       document.removeEventListener('mouseover', onOver)
       document.removeEventListener('mousedown', hide, true)
       document.removeEventListener('keydown', onKey, true)
-      document.removeEventListener('scroll', hide, true)
+      document.removeEventListener('scroll', onScroll, true)
       window.removeEventListener('blur', hide)
     }
   }, [show])
@@ -146,38 +224,54 @@ export function TooltipHost() {
   return <TooltipView {...tooltip} />
 }
 
-function TooltipView({ text, pills, x, top, bottom }: TooltipState) {
+function TooltipView({ text, pills, x, top, bottom, left, right, side }: TooltipState) {
   const ref = useRef<HTMLDivElement>(null)
-  const [position, setPosition] = useState<TooltipPosition | null>(null)
+  const [layout, setLayout] = useState<{ position: TooltipPosition; maxWidth?: number } | null>(null)
   const pillsKey = pills?.join('\0') ?? ''
 
-  // Centre above the anchor when it fits, otherwise below it; never leave the window.
+  // Place beside the anchor when `side` is set and fits, otherwise centre above/below; never leave the window.
   useLayoutEffect(() => {
     const element = ref.current
     if (!element) return
-    const { width, height } = element.getBoundingClientRect()
-    const next = positionTooltip(
-      { x, top, bottom },
-      { width, height },
-      { width: window.innerWidth, height: window.innerHeight },
-    )
-    setPosition((current) =>
-      current && current.left === next.left && current.top === next.top && current.above === next.above
+    element.style.maxWidth = ''
+    const anchor: TooltipAnchor = { x, top, bottom, left, right, side }
+    const viewport: TooltipSize = { width: window.innerWidth, height: window.innerHeight }
+    let { width, height } = element.getBoundingClientRect()
+    const maxWidth = sideTooltipMaxWidth(anchor, width, viewport.width)
+    if (maxWidth !== undefined) {
+      element.style.maxWidth = `${maxWidth}px`
+      ;({ width, height } = element.getBoundingClientRect())
+    }
+    const next = positionTooltip(anchor, { width, height }, viewport)
+    setLayout((current) =>
+      current &&
+      current.maxWidth === maxWidth &&
+      current.position.left === next.left &&
+      current.position.top === next.top &&
+      current.position.above === next.above &&
+      current.position.side === next.side &&
+      current.position.arrowTop === next.arrowTop
         ? current
-        : next,
+        : { position: next, maxWidth },
     )
-  }, [x, top, bottom, text, pillsKey])
+  }, [x, top, bottom, left, right, side, text, pillsKey])
+
+  const position = layout?.position
+  const style: CSSProperties & { '--tooltip-arrow-top'?: string } = {
+    left: position?.left ?? 0,
+    top: position?.top ?? 0,
+    maxWidth: layout?.maxWidth,
+    visibility: position ? 'visible' : 'hidden',
+    ...(position?.arrowTop !== undefined ? { '--tooltip-arrow-top': `${position.arrowTop}px` } : {}),
+  }
 
   return (
     <div
       ref={ref}
-      className={cx('og-tooltip', pills && pills.length > 0 && 'og-tooltip--pills')}
+      className={cx('og-tooltip', pills && pills.length > 0 && 'og-tooltip--pills', position?.side && `og-tooltip--${position.side}`)}
+      data-side={position?.side ?? (position ? (position.above ? 'top' : 'bottom') : undefined)}
       role="tooltip"
-      style={{
-        left: position?.left ?? 0,
-        top: position?.top ?? 0,
-        visibility: position ? 'visible' : 'hidden',
-      }}
+      style={style}
     >
       <TooltipContent text={text} pills={pills} />
     </div>

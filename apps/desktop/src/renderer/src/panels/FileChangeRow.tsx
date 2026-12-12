@@ -86,6 +86,7 @@ export function FileChangeRow({
       data-status={code.trim() || 'none'}
       data-selected={multiSelected ? 'true' : undefined}
       data-tip={filePathTip(file.path, file.originalPath)}
+      data-tip-side="left"
       role="button"
       tabIndex={0}
       onMouseDown={(event) => {

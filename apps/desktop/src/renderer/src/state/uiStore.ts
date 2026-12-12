@@ -58,6 +58,8 @@ export interface Toast {
   sticky?: boolean
 }
 
+export type TooltipSide = 'left' | 'right'
+
 export interface TooltipState {
   text: string
   /** Optional pill badges rendered beneath `text` inside the tooltip (e.g. issue labels). */
@@ -67,6 +69,11 @@ export interface TooltipState {
   /** Top and bottom edges of the anchor, to place the tooltip above or below it. */
   top: number
   bottom: number
+  /** Left and right edges of the anchor, to place the tooltip beside it. */
+  left?: number
+  right?: number
+  /** Preferred horizontal side when placing the tooltip beside its anchor. */
+  side?: TooltipSide
 }
 
 export interface UiState {

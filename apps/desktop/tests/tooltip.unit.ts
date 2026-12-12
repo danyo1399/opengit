@@ -1,7 +1,7 @@
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
-import { parseTooltipPills, positionTooltip, serializeTooltipPills, TooltipContent } from '../src/renderer/src/ui/Tooltip'
+import { parseTooltipPills, positionTooltip, serializeTooltipPills, sideTooltipMaxWidth, TooltipContent } from '../src/renderer/src/ui/Tooltip'
 
 describe('serializeTooltipPills and parseTooltipPills', () => {
   it('returns undefined for empty or whitespace-only pill arrays', () => {
@@ -137,5 +137,135 @@ describe('positionTooltip', () => {
       top: 166,
       above: true,
     })
+  })
+
+  it('places side="left" tooltips to the left of the anchor and vertically centered', () => {
+    expect(
+      positionTooltip(
+        { x: 800, left: 700, right: 980, top: 200, bottom: 228, side: 'left' },
+        { width: 220, height: 26 },
+        { width: 1000, height: 800 },
+      ),
+    ).toEqual({
+      left: 472,
+      top: 201,
+      above: false,
+      side: 'left',
+      arrowTop: 13,
+    })
+  })
+
+  it('clamps tall side tooltips vertically within the viewport while keeping arrowTop aimed at the anchor center', () => {
+    expect(
+      positionTooltip(
+        { x: 800, left: 700, right: 980, top: 6, bottom: 34, side: 'left' },
+        { width: 220, height: 60 },
+        { width: 1000, height: 800 },
+      ),
+    ).toEqual({
+      left: 472,
+      top: 8,
+      above: false,
+      side: 'left',
+      arrowTop: 12,
+    })
+
+    expect(
+      positionTooltip(
+        { x: 800, left: 700, right: 980, top: 766, bottom: 794, side: 'left' },
+        { width: 220, height: 60 },
+        { width: 1000, height: 800 },
+      ),
+    ).toEqual({
+      left: 472,
+      top: 732,
+      above: false,
+      side: 'left',
+      arrowTop: 48,
+    })
+  })
+
+  it('flips side="left" to the right when left lacks space and right fits', () => {
+    expect(
+      positionTooltip(
+        { x: 140, left: 40, right: 240, top: 200, bottom: 228, side: 'left' },
+        { width: 200, height: 26 },
+        { width: 1000, height: 800 },
+      ),
+    ).toEqual({
+      left: 248,
+      top: 201,
+      above: false,
+      side: 'right',
+      arrowTop: 13,
+    })
+  })
+
+  it('places side="right" tooltips to the right and flips left when right lacks space', () => {
+    expect(
+      positionTooltip(
+        { x: 140, left: 40, right: 240, top: 200, bottom: 228, side: 'right' },
+        { width: 200, height: 26 },
+        { width: 1000, height: 800 },
+      ),
+    ).toEqual({
+      left: 248,
+      top: 201,
+      above: false,
+      side: 'right',
+      arrowTop: 13,
+    })
+
+    expect(
+      positionTooltip(
+        { x: 880, left: 780, right: 980, top: 200, bottom: 228, side: 'right' },
+        { width: 200, height: 26 },
+        { width: 1000, height: 800 },
+      ),
+    ).toEqual({
+      left: 572,
+      top: 201,
+      above: false,
+      side: 'left',
+      arrowTop: 13,
+    })
+  })
+
+  it('falls back to above/below placement when neither left nor right fits', () => {
+    expect(
+      positionTooltip(
+        { x: 500, left: 100, right: 900, top: 200, bottom: 228, side: 'left' },
+        { width: 200, height: 26 },
+        { width: 1000, height: 800 },
+      ),
+    ).toEqual({
+      left: 400,
+      top: 166,
+      above: true,
+    })
+  })
+})
+
+describe('sideTooltipMaxWidth', () => {
+  it('returns undefined when no side preference is given', () => {
+    expect(sideTooltipMaxWidth({ x: 800, left: 700, right: 980, top: 200, bottom: 228 }, 400, 1000)).toBeUndefined()
+  })
+
+  it('returns undefined when the natural width already fits on at least one side', () => {
+    expect(
+      sideTooltipMaxWidth({ x: 800, left: 700, right: 980, top: 200, bottom: 228, side: 'left' }, 400, 1000),
+    ).toBeUndefined()
+  })
+
+  it('returns the wider available side width when natural width exceeds both sides and >= 160px', () => {
+    expect(
+      sideTooltipMaxWidth({ x: 550, left: 300, right: 800, top: 200, bottom: 228, side: 'left' }, 420, 1000),
+    ).toBe(284)
+  })
+
+  it('returns undefined when neither side has at least 160px available', () => {
+    expect(
+      sideTooltipMaxWidth({ x: 500, left: 100, right: 900, top: 200, bottom: 228, side: 'left' }, 200, 1000),
+    ).toBeUndefined()
   })
 })

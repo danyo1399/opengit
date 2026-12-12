@@ -20,6 +20,7 @@ import {
 } from 'lucide-react'
 import type { FileDiff as FileDiffType } from '@opengit/core'
 import { useApp } from '@renderer/state/appStore'
+import type { TooltipSide } from '@renderer/ui/Tooltip'
 import { IconButton } from '@renderer/ui/Button'
 import { FolderChangeCounts } from '@renderer/ui/FolderChangeCounts'
 import { EmptyState, SegmentedControl } from '@renderer/ui/Misc'
@@ -56,6 +57,7 @@ export function DiffFileList({
   allFilesError,
   onSelectUnchanged,
   emptyTitle = 'No changed files',
+  tooltipSide = 'left',
 }: {
   files: readonly FileDiffType[]
   selected: string | null
@@ -74,6 +76,8 @@ export function DiffFileList({
   onSelectUnchanged?: (path: string) => void
   /** Shown when `files` is empty and `viewAll` is off. */
   emptyTitle?: string
+  /** Preferred side for the full-path hover tooltip. */
+  tooltipSide?: TooltipSide
 }) {
   const { changesView } = useApp((state) => state.settings)
   const updateSettings = useApp((state) => state.updateSettings)
@@ -114,6 +118,7 @@ export function DiffFileList({
         data-changed={entry.diff ? 'true' : 'false'}
         data-status={entry.diff ? entry.diff.status : 'unchanged'}
         data-tip={filePathTip(entry.path, entry.diff?.oldPath)}
+        data-tip-side={tooltipSide}
         onClick={() => (entry.diff ? onSelect(entry.path) : (onSelectUnchanged ?? onSelect)(entry.path))}
         onContextMenu={onFileContextMenu ? (event) => onFileContextMenu(entry, event) : undefined}
       >

@@ -439,6 +439,7 @@ export function DiffPage({ target, path, oldPath, title }: { target: DiffTarget;
             onSelect={setSelectedPath}
             onFileContextMenu={(entry, event) => openContextMenu(event, commitFileMenu(store, entry))}
             onFolderContextMenu={(folderPath, entries, event) => openContextMenu(event, commitFolderMenu(store, folderPath, entries))}
+            tooltipSide="right"
           />
         ) : undefined
       }
