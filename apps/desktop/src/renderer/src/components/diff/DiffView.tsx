@@ -1,4 +1,16 @@
-import { Binary, Copy, FileDiff as FileDiffIcon, ImageOff, MessageSquarePlus, Minus, Plus, RotateCcw } from 'lucide-react'
+import {
+  ArrowDownFromLine,
+  ArrowUpFromLine,
+  Binary,
+  Copy,
+  FileDiff as FileDiffIcon,
+  ImageOff,
+  MessageSquarePlus,
+  Minus,
+  Plus,
+  RotateCcw,
+  UnfoldVertical,
+} from 'lucide-react'
 import { memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type {
   ClipboardEvent as ReactClipboardEvent,
@@ -34,11 +46,14 @@ import type { DiffLayout, DiffViewProps, HunkActions } from './diffTypes'
 import { highlightHunk, lookupHighlight } from './diffHighlight'
 import { isHighlightingReady, languageForPath, subscribeHighlighting, type SyntaxToken } from './highlight'
 import {
+  applyGapExpansion,
   buildModel,
   changeBlocks,
   changeMarkers,
   coalesceMarkers,
   columnWidth,
+  computeGaps,
+  EXPAND_STEP,
   formatRange,
   markerBand,
   nearestChangeAt,
@@ -54,6 +69,8 @@ import {
   type ChangeBlock,
   type ChangeMarker,
   type DiffModel,
+  type GapBar,
+  type GapExpansion,
   type HunkModel,
   type ItemRange,
   type Mark,
@@ -83,7 +100,24 @@ interface Drag {
 }
 
 const NO_SELECTION: Selection = new Map()
+const NO_EXPANSIONS: ReadonlyMap<number, GapExpansion> = new Map()
 const NO_LINES: readonly number[] = []
+
+function remapSelection(prevHunks: readonly HunkModel[], nextHunks: readonly HunkModel[], selection: Selection): Selection {
+  if (selection.size === 0) return selection
+  const bySource = new Map<number, number>()
+  for (const hunk of nextHunks) {
+    if (hunk.source >= 0) bySource.set(hunk.source, hunk.index)
+  }
+  const next = new Map<number, Set<number>>()
+  for (const [oldIndex, lines] of selection) {
+    const source = prevHunks[oldIndex]?.source ?? -1
+    if (source < 0) continue
+    const nextIndex = bySource.get(source)
+    if (nextIndex !== undefined && lines.size > 0) next.set(nextIndex, lines)
+  }
+  return next
+}
 
 function buildActionMenuItems(
   hunkActions: HunkActions,
@@ -311,6 +345,127 @@ function ImagePane({ label, state }: { label: string; state: ImageState }) {
 // Hunk bars and lines
 // ---------------------------------------------------------------------------
 
+interface ExpandButtonsProps {
+  gap: GapBar
+  onExpand: (gapIndex: number, direction: 'up' | 'down' | 'all') => void
+}
+
+function ExpandButtons({ gap, onExpand }: ExpandButtonsProps) {
+  const { remaining, canDown, canUp, standalone } = gap
+  const count = Math.min(EXPAND_STEP, remaining)
+  const noun = count === 1 ? 'line' : 'lines'
+
+  if (canDown && canUp) {
+    if (remaining <= EXPAND_STEP) {
+      const label = `Show ${remaining} hidden ${remaining === 1 ? 'line' : 'lines'}`
+      return (
+        <span className="og-diff__expand-group">
+          <button
+            type="button"
+            className="og-diff__expand-btn"
+            data-testid="diff-expand-all"
+            data-gap={gap.gap}
+            aria-label={label}
+            data-tip={label}
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={() => onExpand(gap.gap, 'all')}
+          >
+            <UnfoldVertical size={13} aria-hidden="true" />
+            {standalone && <span>{label}</span>}
+          </button>
+        </span>
+      )
+    }
+    return (
+      <span className="og-diff__expand-group">
+        <button
+          type="button"
+          className="og-diff__expand-btn"
+          data-testid="diff-expand-down"
+          data-gap={gap.gap}
+          aria-label={`Show ${EXPAND_STEP} lines below previous hunk`}
+          data-tip={`Show ${EXPAND_STEP} lines below previous hunk`}
+          onMouseDown={(event) => event.preventDefault()}
+          onClick={() => onExpand(gap.gap, 'down')}
+        >
+          <ArrowDownFromLine size={13} aria-hidden="true" />
+        </button>
+        <button
+          type="button"
+          className="og-diff__expand-btn"
+          data-testid="diff-expand-up"
+          data-gap={gap.gap}
+          aria-label={`Show ${EXPAND_STEP} lines above next hunk`}
+          data-tip={`Show ${EXPAND_STEP} lines above next hunk`}
+          onMouseDown={(event) => event.preventDefault()}
+          onClick={() => onExpand(gap.gap, 'up')}
+        >
+          <ArrowUpFromLine size={13} aria-hidden="true" />
+        </button>
+        {standalone && <span className="og-diff__gap-label">{remaining} hidden lines</span>}
+      </span>
+    )
+  }
+
+  if (canUp) {
+    const label = remaining <= EXPAND_STEP ? `Show ${count} ${noun} above` : `Show ${count} more lines above`
+    return (
+      <span className="og-diff__expand-group">
+        <button
+          type="button"
+          className="og-diff__expand-btn"
+          data-testid="diff-expand-up"
+          data-gap={gap.gap}
+          aria-label={label}
+          data-tip={label}
+          onMouseDown={(event) => event.preventDefault()}
+          onClick={() => onExpand(gap.gap, remaining <= EXPAND_STEP ? 'all' : 'up')}
+        >
+          <ArrowUpFromLine size={13} aria-hidden="true" />
+          {standalone && <span>{label}</span>}
+        </button>
+        {standalone && remaining > EXPAND_STEP && <span className="og-diff__gap-label">{remaining} hidden lines</span>}
+      </span>
+    )
+  }
+
+  const label = remaining <= EXPAND_STEP ? `Show ${count} ${noun} below` : `Show ${count} more lines below`
+  return (
+    <span className="og-diff__expand-group">
+      <button
+        type="button"
+        className="og-diff__expand-btn"
+        data-testid="diff-expand-down"
+        data-gap={gap.gap}
+        aria-label={label}
+        data-tip={label}
+        onMouseDown={(event) => event.preventDefault()}
+        onClick={() => onExpand(gap.gap, remaining <= EXPAND_STEP ? 'all' : 'down')}
+      >
+        <ArrowDownFromLine size={13} aria-hidden="true" />
+        {standalone && <span>{label}</span>}
+      </button>
+      {standalone && remaining > EXPAND_STEP && <span className="og-diff__gap-label">{remaining} hidden lines</span>}
+    </span>
+  )
+}
+
+const GapBarRow = memo(function GapBarRow({
+  gap,
+  onExpand,
+}: {
+  gap: GapBar
+  onExpand: (gapIndex: number, direction: 'up' | 'down' | 'all') => void
+}) {
+  return (
+    <div className="og-diff__hunk og-diff__gap" data-testid="diff-gap-bar" data-gap={gap.gap}>
+      <span className="og-diff__hunk-left">
+        <ExpandButtons gap={gap} onExpand={onExpand} />
+      </span>
+    </div>
+  )
+})
+
 interface BarProps {
   hunk: HunkModel
   picked: readonly number[]
@@ -319,19 +474,32 @@ interface BarProps {
   onDiscardHunk: (hunkIndex: number) => void
   onLines: (selections: LineSelection[]) => void
   onDiscardLines: (selections: LineSelection[]) => void
+  onExpand?: (gapIndex: number, direction: 'up' | 'down' | 'all') => void
 }
 
-const HunkBar = memo(function HunkBar({ hunk, picked, actions, onHunk, onDiscardHunk, onLines, onDiscardLines }: BarProps) {
+const HunkBar = memo(function HunkBar({
+  hunk,
+  picked,
+  actions,
+  onHunk,
+  onDiscardHunk,
+  onLines,
+  onDiscardLines,
+  onExpand,
+}: BarProps) {
   const count = picked.length
   const lineNoun = count === 1 ? 'line' : 'lines'
   const isStage = actions?.mode === 'stage'
   return (
     <div className={cx('og-diff__hunk', count > 0 && 'og-diff__hunk--picked')}>
-      <span className="og-diff__hunk-text">
-        <span>
-          @@ -{formatRange(hunk.hunk.oldStart, hunk.hunk.oldLines)} +{formatRange(hunk.hunk.newStart, hunk.hunk.newLines)} @@
+      <span className="og-diff__hunk-left">
+        {hunk.gap && onExpand && <ExpandButtons gap={hunk.gap} onExpand={onExpand} />}
+        <span className="og-diff__hunk-text">
+          <span>
+            @@ -{formatRange(hunk.hunk.oldStart, hunk.hunk.oldLines)} +{formatRange(hunk.hunk.newStart, hunk.hunk.newLines)} @@
+          </span>
+          {hunk.hunk.section && <span className="og-diff__hunk-section">{hunk.hunk.section}</span>}
         </span>
-        {hunk.hunk.section && <span className="og-diff__hunk-section">{hunk.hunk.section}</span>}
       </span>
       {actions && (
         <span className="og-diff__hunk-actions">
@@ -881,6 +1049,7 @@ export function DiffView({
   layout,
   wordDiff,
   wholeFileContext,
+  contextLines,
   wrap = false,
   oldLabel,
   newLabel,
@@ -890,11 +1059,12 @@ export function DiffView({
   onAddToChat,
   className,
 }: DiffViewProps) {
+  const [expansions, setExpansions] = useState<ReadonlyMap<number, GapExpansion>>(NO_EXPANSIONS)
   // A file shown whole has bars over its hunks only to carry the hunk actions.
   const bars = hunkActions !== undefined
   const base = useMemo(
-    () => buildModel(file, layout, { wholeFileContext, wholeFileBars: bars }),
-    [file, layout, wholeFileContext, bars],
+    () => buildModel(file, layout, { wholeFileContext, wholeFileBars: bars, contextLines, expansions }),
+    [file, layout, wholeFileContext, bars, contextLines, expansions],
   )
   const [width, setWidth] = useState(0)
   const [charWidth, setCharWidth] = useState(0)
@@ -956,6 +1126,16 @@ export function DiffView({
     if (!stands) {
       setGutterSelection(NO_SELECTION)
       setTextSelection(NO_SELECTION)
+      setExpansions(NO_EXPANSIONS)
+    }
+  }
+
+  const [selectionModel, setSelectionModel] = useState(base)
+  if (selectionModel !== base) {
+    setSelectionModel(base)
+    if (selectionFile === file && gutterSelection.size > 0) {
+      const remapped = remapSelection(selectionModel.hunks, base.hunks, gutterSelection)
+      if (!sameSelection(gutterSelection, remapped)) setGutterSelection(remapped)
     }
   }
 
@@ -965,6 +1145,8 @@ export function DiffView({
 
   // Switching files or layouts clears any active change focus, hover or context highlight.
   useEffect(() => {
+    anchor.current = null
+    drag.current = null
     activeChangeRef.current = null
     navScrollTop.current = null
     setActiveChange(null)
@@ -1221,13 +1403,30 @@ export function DiffView({
   const nearby = useMemo(() => {
     const wanted = new Set<HunkModel>()
     model.hunks.forEach((hunk, index) => {
+      if (hunk.rows.length === 0) return
       if (hunk.item > range.last || hunk.rowsAt + hunk.rows.length < range.first) return
       for (const neighbour of [model.hunks[index - 1], hunk, model.hunks[index + 1]]) {
-        if (neighbour) wanted.add(neighbour)
+        if (neighbour && neighbour.rows.length > 0) wanted.add(neighbour)
       }
     })
     return [...wanted]
   }, [model, range])
+
+  const gaps = useMemo(
+    () =>
+      wholeFileContext === undefined && contextLines && !file.truncated && file.hunks.length > 0
+        ? computeGaps(file.hunks, contextLines.lines.length)
+        : [],
+    [wholeFileContext, contextLines, file.truncated, file.hunks],
+  )
+  const onExpand = useCallback(
+    (gapIndex: number, direction: 'up' | 'down' | 'all') => {
+      const gap = gaps[gapIndex]
+      if (!gap) return
+      setExpansions((previous) => applyGapExpansion(previous, gap, direction))
+    },
+    [gaps],
+  )
 
   // Lines are painted as plain text first; their colours follow hunk by hunk once the browser is idle.
   useEffect(() => {
@@ -1505,18 +1704,23 @@ export function DiffView({
   for (const hunk of model.hunks) {
     if (hunk.item > end || hunk.rowsAt + hunk.rows.length <= first) continue
     if (hunk.bar && hunk.item >= first) {
-      items.push(
-        <HunkBar
-          key={`bar-${hunk.index}`}
-          hunk={hunk}
-          picked={pickedIn(barSelection, hunk.index)}
-          actions={hunkActions}
-          onHunk={runHunk}
-          onDiscardHunk={runDiscardHunk}
-          onLines={runLines}
-          onDiscardLines={runDiscardLines}
-        />,
-      )
+      if (hunk.gap?.standalone) {
+        items.push(<GapBarRow key={`gap-${hunk.gap.gap}`} gap={hunk.gap} onExpand={onExpand} />)
+      } else {
+        items.push(
+          <HunkBar
+            key={`bar-${hunk.index}`}
+            hunk={hunk}
+            picked={pickedIn(barSelection, hunk.index)}
+            actions={hunkActions}
+            onHunk={runHunk}
+            onDiscardHunk={runDiscardHunk}
+            onLines={runLines}
+            onDiscardLines={runDiscardLines}
+            onExpand={onExpand}
+          />,
+        )
+      }
     }
     const highlight = language === null ? null : lookupHighlight(hunk.paint, language)
     const chosen = gutterSelection.get(hunk.index)

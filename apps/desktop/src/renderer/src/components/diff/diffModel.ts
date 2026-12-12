@@ -9,6 +9,7 @@ import type { SyntaxToken, TokenStyle } from './highlight'
 
 export const ROW_HEIGHT = 20
 export const HEADER_HEIGHT = 24
+export const EXPAND_STEP = 20
 
 /** Rows kept rendered above and below the viewport, so fast scrolling never shows a gap. */
 const OVERSCAN_ROWS = 8
@@ -59,6 +60,38 @@ export interface HunkModel {
   newBase: number
   /** Word diffs by pair of lines, filled in as rows are rendered. */
   words: Map<string, WordMarks>
+  /** Unexpanded context gap attached to this hunk bar or standalone gap bar. */
+  gap?: GapBar
+}
+
+export interface GapExpansion {
+  down: number
+  up: number
+}
+
+export interface FileContextLines {
+  lines: readonly string[]
+  noNewlineAtEnd: boolean
+}
+
+export interface GapBar {
+  gap: number
+  remaining: number
+  canDown: boolean
+  canUp: boolean
+  /** True for a dedicated gap separator bar (above expanded-up lines or below the last hunk). */
+  standalone: boolean
+}
+
+export interface GapInfo {
+  gap: number
+  oldStart: number
+  oldEnd: number
+  newStart: number
+  newEnd: number
+  count: number
+  canDown: boolean
+  canUp: boolean
 }
 
 export interface DiffModel {
@@ -78,6 +111,10 @@ export interface ModelOptions {
   wholeFileContext?: number
   /** Head the hunks of a file shown whole with bars, which carry the hunk actions. */
   wholeFileBars?: boolean
+  /** Full lines of the old file, enabling hunk-view context expansion between/around hunks. */
+  contextLines?: FileContextLines | null
+  /** Per-gap expansion counts in hunk view, keyed by gap index (0 = above first hunk, N = below last). */
+  expansions?: ReadonlyMap<number, GapExpansion>
 }
 
 /** Columns a line of each side wraps at, when long lines wrap. */
@@ -121,6 +158,94 @@ export function lineColumns(text: string): number {
   return columns
 }
 
+/** Splits raw file text into lines matching `parseDiff`'s line semantics. */
+export function splitContextLines(content: string): FileContextLines {
+  if (content === '') return { lines: [], noNewlineAtEnd: false }
+  const noNewlineAtEnd = !content.endsWith('\n')
+  const trimmed = noNewlineAtEnd ? content : content.slice(0, -1)
+  return { lines: trimmed.split('\n'), noNewlineAtEnd }
+}
+
+function hunkOldFirst(hunk: Hunk): number {
+  return hunk.oldLines === 0 ? hunk.oldStart + 1 : hunk.oldStart
+}
+
+function hunkOldAfter(hunk: Hunk): number {
+  return hunk.oldLines === 0 ? hunk.oldStart + 1 : hunk.oldStart + hunk.oldLines
+}
+
+function hunkNewFirst(hunk: Hunk): number {
+  return hunk.newLines === 0 ? hunk.newStart + 1 : hunk.newStart
+}
+
+function hunkNewAfter(hunk: Hunk): number {
+  return hunk.newLines === 0 ? hunk.newStart + 1 : hunk.newStart + hunk.newLines
+}
+
+/** Computes the hidden unchanged gaps above, between, and below a file's hunks. */
+export function computeGaps(hunks: readonly Hunk[], totalOldLines: number): GapInfo[] {
+  const n = hunks.length
+  if (n === 0) return []
+  const gaps: GapInfo[] = []
+  for (let gap = 0; gap <= n; gap++) {
+    const canDown = gap > 0
+    const canUp = gap < n
+    const oldStart = gap === 0 ? 1 : hunkOldAfter(hunks[gap - 1])
+    const oldEnd = gap === n ? totalOldLines : hunkOldFirst(hunks[gap]) - 1
+    const newStart = gap === 0 ? 1 : hunkNewAfter(hunks[gap - 1])
+    const newEnd = gap === n ? newStart + (oldEnd - oldStart) : hunkNewFirst(hunks[gap]) - 1
+    const valid =
+      oldStart >= 1 &&
+      oldEnd >= oldStart &&
+      oldEnd <= totalOldLines &&
+      (gap === n || oldEnd - oldStart === newEnd - newStart)
+    gaps.push({
+      gap,
+      oldStart,
+      oldEnd,
+      newStart,
+      newEnd,
+      count: valid ? oldEnd - oldStart + 1 : 0,
+      canDown,
+      canUp,
+    })
+  }
+  return gaps
+}
+
+/** Returns a new expansion map with `gap` expanded in `direction` by up to `step` lines (or all). */
+export function applyGapExpansion(
+  expansions: ReadonlyMap<number, GapExpansion>,
+  gap: GapInfo,
+  direction: 'up' | 'down' | 'all',
+  step = EXPAND_STEP,
+): Map<number, GapExpansion> {
+  const result = new Map(expansions)
+  const prev = expansions.get(gap.gap)
+  const down = gap.canDown ? Math.max(0, Math.min(prev?.down ?? 0, gap.count)) : 0
+  const up = gap.canUp ? Math.max(0, Math.min(prev?.up ?? 0, gap.count - down)) : 0
+  const remaining = gap.count - down - up
+  if (remaining <= 0) return result
+
+  let next: GapExpansion
+  if (direction === 'all' || remaining <= step) {
+    if (gap.canDown && !gap.canUp) next = { down: gap.count, up: 0 }
+    else if (!gap.canDown && gap.canUp) next = { down: 0, up: gap.count }
+    else next = { down: down + remaining, up }
+  } else if (direction === 'down' && gap.canDown) {
+    next = { down: down + Math.min(step, remaining), up }
+  } else if (direction === 'up' && gap.canUp) {
+    next = { down, up: up + Math.min(step, remaining) }
+  } else {
+    return result
+  }
+
+  result.set(gap.gap, next)
+  return result
+}
+
+const EMPTY_HUNK: Hunk = { oldStart: 0, oldLines: 0, newStart: 0, newLines: 0, lines: [] }
+
 /** A hunk of nothing but the unchanged lines between two hunks of a file shown whole. */
 function unchanged(lines: DiffLine[]): Hunk {
   const first = lines[0]
@@ -133,11 +258,150 @@ interface Part {
   paint: Hunk
   oldBase: number
   newBase: number
+  gap?: GapBar
 }
 
-/** The hunks to show: the file's own, or for a file shown whole its regrouped hunks and the lines between. */
-function partsOf(file: FileDiff, context: number | undefined): Part[] {
-  if (context === undefined) return file.hunks.map((hunk, index) => ({ hunk, source: index, paint: hunk, oldBase: 0, newBase: 0 }))
+interface RawPart {
+  hunk: Hunk
+  source: number
+  gap?: GapBar
+}
+
+function assignContiguousPaint(raw: readonly RawPart[]): Part[] {
+  const out: Part[] = new Array(raw.length)
+  let runStart = 0
+
+  const flushRun = (endExclusive: number) => {
+    const count = endExclusive - runStart
+    if (count <= 0) return
+    if (count === 1) {
+      const item = raw[runStart]
+      out[runStart] = { ...item, paint: item.hunk, oldBase: 0, newBase: 0 }
+      return
+    }
+    const first = raw[runStart].hunk
+    const mergedLines = raw.slice(runStart, endExclusive).flatMap((item) => item.hunk.lines)
+    const oldLines = mergedLines.filter((line) => line.type !== 'insert').length
+    const newLines = mergedLines.filter((line) => line.type !== 'delete').length
+    const merged: Hunk = {
+      oldStart: first.oldStart,
+      oldLines,
+      newStart: first.newStart,
+      newLines,
+      lines: mergedLines,
+    }
+    let oldBase = 0
+    let newBase = 0
+    for (let i = runStart; i < endExclusive; i++) {
+      const item = raw[i]
+      out[i] = { ...item, paint: merged, oldBase, newBase }
+      for (const line of item.hunk.lines) {
+        if (line.type !== 'insert') oldBase++
+        if (line.type !== 'delete') newBase++
+      }
+    }
+  }
+
+  for (let i = 0; i < raw.length; i++) {
+    const item = raw[i]
+    if (item.gap?.standalone) {
+      flushRun(i)
+      out[i] = { ...item, paint: item.hunk, oldBase: 0, newBase: 0 }
+      runStart = i + 1
+    } else if (item.gap) {
+      // An embedded gap on this hunk means hidden lines sit immediately above it.
+      flushRun(i)
+      runStart = i
+    }
+  }
+  flushRun(raw.length)
+  return out
+}
+
+/** The hunks to show: the file's own (with optional expanded context), or for a file shown whole its regrouped hunks and the lines between. */
+function partsOf(file: FileDiff, options: ModelOptions): Part[] {
+  const context = options.wholeFileContext
+  if (context === undefined) {
+    const ctx =
+      options.contextLines &&
+      !file.truncated &&
+      file.status !== 'added' &&
+      file.status !== 'deleted' &&
+      file.status !== 'typechange' &&
+      file.status !== 'unmerged' &&
+      file.hunks.length > 0
+        ? options.contextLines
+        : null
+    if (!ctx) return file.hunks.map((hunk, index) => ({ hunk, source: index, paint: hunk, oldBase: 0, newBase: 0 }))
+
+    const gaps = computeGaps(file.hunks, ctx.lines.length)
+    const expansions = options.expansions
+    const contextSlice = (oldStart: number, newStart: number, count: number): Hunk => {
+      const lines: DiffLine[] = []
+      for (let offset = 0; offset < count; offset++) {
+        const oldLine = oldStart + offset
+        const newLine = newStart + offset
+        lines.push({
+          type: 'context',
+          oldLineNumber: oldLine,
+          newLineNumber: newLine,
+          text: ctx.lines[oldLine - 1] ?? '',
+          noNewline: ctx.noNewlineAtEnd && oldLine === ctx.lines.length,
+        })
+      }
+      return unchanged(lines)
+    }
+
+    const raw: RawPart[] = []
+    for (let i = 0; i < file.hunks.length; i++) {
+      const g = gaps[i]
+      const exp = expansions?.get(i)
+      const down = g.canDown ? Math.max(0, Math.min(exp?.down ?? 0, g.count)) : 0
+      const up = g.canUp ? Math.max(0, Math.min(exp?.up ?? 0, g.count - down)) : 0
+      const remaining = g.count - down - up
+
+      if (g.count > 0 && remaining === 0) {
+        raw.push({ hunk: contextSlice(g.oldStart, g.newStart, g.count), source: -1 })
+        raw.push({ hunk: file.hunks[i], source: i })
+      } else {
+        if (down > 0) raw.push({ hunk: contextSlice(g.oldStart, g.newStart, down), source: -1 })
+        if (up > 0) {
+          if (remaining > 0) {
+            raw.push({
+              hunk: EMPTY_HUNK,
+              source: -1,
+              gap: { gap: i, remaining, canDown: g.canDown, canUp: g.canUp, standalone: true },
+            })
+          }
+          raw.push({ hunk: contextSlice(g.oldEnd - up + 1, g.newEnd - up + 1, up), source: -1 })
+          raw.push({ hunk: file.hunks[i], source: i })
+        } else {
+          raw.push({
+            hunk: file.hunks[i],
+            source: i,
+            ...(remaining > 0
+              ? { gap: { gap: i, remaining, canDown: g.canDown, canUp: g.canUp, standalone: false } }
+              : {}),
+          })
+        }
+      }
+    }
+
+    const trailing = gaps[file.hunks.length]
+    const trailingDown = trailing.canDown ? Math.max(0, Math.min(expansions?.get(trailing.gap)?.down ?? 0, trailing.count)) : 0
+    const trailingRemaining = trailing.count - trailingDown
+    if (trailingDown > 0) raw.push({ hunk: contextSlice(trailing.oldStart, trailing.newStart, trailingDown), source: -1 })
+    if (trailingRemaining > 0) {
+      raw.push({
+        hunk: EMPTY_HUNK,
+        source: -1,
+        gap: { gap: trailing.gap, remaining: trailingRemaining, canDown: true, canUp: false, standalone: true },
+      })
+    }
+
+    return assignContiguousPaint(raw)
+  }
+
   const out: Part[] = []
   let source = 0
   for (const whole of file.hunks) {
@@ -169,7 +433,7 @@ export function buildModel(file: FileDiff, layout: DiffLayout, options: ModelOpt
   const columns = { digits: 1, old: 0, new: 0 }
   const notes = { old: false, new: false }
   let items = 0
-  const hunks = partsOf(file, options.wholeFileContext).map((segment, index): HunkModel => {
+  const hunks = partsOf(file, options).map((segment, index): HunkModel => {
     const { hunk } = segment
     // Line numbers are per hunk, and a context line is the same object on both sides.
     const at = new Map(hunk.lines.map((line, i) => [line, i] as const))
@@ -224,7 +488,7 @@ export function buildModel(file: FileDiff, layout: DiffLayout, options: ModelOpt
       })
     }
 
-    const bar = segment.source >= 0 && (options.wholeFileContext === undefined || Boolean(options.wholeFileBars))
+    const bar = Boolean(segment.gap?.standalone) || (segment.source >= 0 && (options.wholeFileContext === undefined || Boolean(options.wholeFileBars)))
     const item = items
     items += (bar ? 1 : 0) + rows.length
     return { ...segment, index, rows, bar, item, rowsAt: item + (bar ? 1 : 0), words: new Map() }

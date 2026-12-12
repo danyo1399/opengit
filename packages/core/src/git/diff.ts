@@ -523,6 +523,25 @@ export async function getFileContent(
   return { path, content: binary ? '' : textOf(blob.bytes, blob.truncated), binary, size: blob.size, truncated: blob.truncated }
 }
 
+/** Content of a blob by id (or `rev:path`); null when it does not exist. */
+export async function getBlobContent(
+  repo: Repo,
+  blob: string,
+  options: { maxBytes?: number } = {},
+): Promise<FileContent | null> {
+  if (blob === '') return null
+  const content = await readBlob(repo, blob, options)
+  if (content === null) return null
+  const binary = content.bytes.includes(0)
+  return {
+    path: blob,
+    content: binary ? '' : textOf(content.bytes, content.truncated),
+    binary,
+    size: content.size,
+    truncated: content.truncated,
+  }
+}
+
 /** The text of a blob. One cut short ends on a character boundary. */
 function textOf(bytes: Uint8Array, truncated: boolean): string {
   let end = bytes.length

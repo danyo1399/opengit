@@ -317,6 +317,8 @@ export interface GitApi {
   /** An untracked file as an addition: git leaves untracked files out of every diff. */
   diffUntracked(repoPath: string, path: string, options?: { maxBytes?: number }): Promise<FileDiff[]>
   fileContent(repoPath: string, rev: string, path: string, options?: { maxBytes?: number }): Promise<FileContent | null>
+  /** Content of a blob by id (or `rev:path`); null when it does not exist. */
+  blobContent(repoPath: string, blob: string, options?: { maxBytes?: number }): Promise<FileContent | null>
   /** A blob (by id or `rev:path`) as a data URL, for image diffs. Null when it does not exist. */
   imageDataUrl(repoPath: string, blob: string): Promise<string | null>
   blame(repoPath: string, path: string, options?: { rev?: string; maxLines?: number }): Promise<BlameLine[]>

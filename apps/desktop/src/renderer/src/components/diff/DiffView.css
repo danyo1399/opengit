@@ -356,13 +356,68 @@
 /* The bar is as wide as the diff, which can be wider than the viewport: its heading
    stays at the left edge and its actions at the right edge while it scrolls sideways.
    Both are only as wide as what they hold, so the bar leaves them room to move. */
-.og-diff__hunk-text {
+.og-diff__hunk-left {
   position: sticky;
   left: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 1 auto;
+  min-width: 0;
+  background: var(--bg-panel);
+}
+
+.og-diff__hunk-text {
   flex: 0 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.og-diff__expand-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+
+.og-diff__expand-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text-muted);
+  font-family: var(--font-ui);
+  font-size: var(--font-size-xs);
+  cursor: pointer;
+  transition:
+    background-color 0.12s var(--ease),
+    color 0.12s var(--ease);
+}
+
+.og-diff__expand-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-strong);
+}
+
+.og-diff__expand-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+
+.og-diff__gap {
+  padding-left: 8px;
+}
+
+.og-diff__gap-label {
+  margin-left: 4px;
+  color: var(--text-faint);
+  font-family: var(--font-ui);
+  font-size: var(--font-size-xs);
 }
 
 .og-diff__hunk-section {

@@ -2,7 +2,7 @@ import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import type { BlobContent, FileDiff, Hunk } from '../src/types'
-import { blame, diffAgainstWorkingTree, diffBetween, diffCommit, diffUntracked, diffWorkingTree, getFileContent, getFileHistory, mergeStageShas, readBlob, searchText, workingTreePatch } from '../src/git/diff'
+import { blame, diffAgainstWorkingTree, diffBetween, diffCommit, diffUntracked, diffWorkingTree, getBlobContent, getFileContent, getFileHistory, mergeStageShas, readBlob, searchText, workingTreePatch } from '../src/git/diff'
 import { applyPatch } from '../src/git/staging'
 import { getStatus } from '../src/git/status'
 import { GitError, Repo } from '../src/git/repo'
@@ -1320,6 +1320,62 @@ describe('readBlob', () => {
     expect(await readBlob(t.repo, 'HEAD')).toBeNull()
     expect(await readBlob(t.repo, 'HEAD^{tree}')).toBeNull()
     expect(await readBlob(t.repo, 'HEAD:nope.txt')).toBeNull()
+  })
+})
+
+describe('getBlobContent', () => {
+  it('reads blob text by abbreviated oldSha from diffWorkingTree and by full SHA', async () => {
+    const t = await createTempRepo()
+    await t.write('sample.txt', 'line 1\nline 2\nline 3\n')
+    await t.commit('initial')
+    await t.write('sample.txt', 'line 1\nline 2 changed\nline 3\n')
+
+    const diff = file(await diffWorkingTree(t.repo, 'unstaged'), 'sample.txt')
+    expect(diff.oldSha).toBeTruthy()
+    const fullSha = (await t.git(['rev-parse', 'HEAD:sample.txt'])).trim()
+
+    expect(await getBlobContent(t.repo, diff.oldSha!)).toEqual({
+      path: diff.oldSha,
+      content: 'line 1\nline 2\nline 3\n',
+      binary: false,
+      size: Buffer.byteLength('line 1\nline 2\nline 3\n'),
+      truncated: false,
+    })
+    expect(await getBlobContent(t.repo, fullSha)).toEqual({
+      path: fullSha,
+      content: 'line 1\nline 2\nline 3\n',
+      binary: false,
+      size: Buffer.byteLength('line 1\nline 2\nline 3\n'),
+      truncated: false,
+    })
+  })
+
+  it('detects binary blobs, honors maxBytes, and returns null for invalid blob ids', async () => {
+    const t = await createTempRepo()
+    await t.write('text.txt', 'héllo wörld\n')
+    await fs.writeFile(path.join(t.dir, 'bin.dat'), Buffer.from([0, 1, 2, 0xff, 0x0a]))
+    await t.commit('files')
+
+    const textSha = (await t.git(['rev-parse', 'HEAD:text.txt'])).trim()
+    const binSha = (await t.git(['rev-parse', 'HEAD:bin.dat'])).trim()
+
+    expect(await getBlobContent(t.repo, binSha)).toEqual({
+      path: binSha,
+      content: '',
+      binary: true,
+      size: 5,
+      truncated: false,
+    })
+    expect(await getBlobContent(t.repo, textSha, { maxBytes: 7 })).toEqual({
+      path: textSha,
+      content: 'héllo ',
+      binary: false,
+      size: Buffer.byteLength('héllo wörld\n'),
+      truncated: true,
+    })
+    expect(await getBlobContent(t.repo, '')).toBeNull()
+    expect(await getBlobContent(t.repo, 'f'.repeat(40))).toBeNull()
+    expect(await getBlobContent(t.repo, '-n')).toBeNull()
   })
 })
 

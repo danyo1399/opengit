@@ -729,6 +729,88 @@ describe('understanding changes', () => {
     await waitFor(() => fixture.git(['diff', '--cached']), (text) => text.includes('+25 changed') && !text.includes('+5 changed'), 'only the second change to be staged')
   })
 
+  test('expands hidden context lines above, between, and below hunks in hunk view and preserves hunk staging', async () => {
+    const makeLines = (changed: number[]): string =>
+      Array.from({ length: 100 }, (_, index) => {
+        const lineNum = index + 1
+        return changed.includes(lineNum) ? `${lineNum} changed` : `line ${lineNum}`
+      }).join('\n') + '\n'
+
+    const fixture = await createFixture(async (f) => {
+      await f.write('context.txt', makeLines([]))
+      f.commit('Base')
+    })
+    const { page } = await open(fixture)
+    await changeOnDisk(page, fixture, 'context.txt', makeLines([25, 80]))
+    await unstagedFile(page, 'context.txt').click()
+    const diff = page.getByTestId('diff-view')
+    await diff.waitFor()
+
+    const shown = (text: string) => diff.locator('.og-diff__code', { hasText: new RegExp(`^${text}$`) })
+
+    // Initially only hunks around lines 25 and 80 are shown; top, middle, and bottom unchanged lines are hidden.
+    await expect.poll(() => diff.getByTestId('hunk-action').count()).toBe(2)
+    expect(await shown('line 1').count()).toBe(0)
+    expect(await shown('line 40').count()).toBe(0)
+    expect(await shown('line 95').count()).toBe(0)
+    await diff.locator('[data-testid="diff-expand-up"][data-gap="0"]').waitFor()
+    await diff.locator('[data-testid="diff-expand-down"][data-gap="1"]').waitFor()
+    await diff.locator('[data-testid="diff-expand-up"][data-gap="1"]').waitFor()
+    await diff.locator('[data-testid="diff-expand-down"][data-gap="2"]').waitFor()
+
+    // Middle gap (48 lines: 29..76): expand up 20 lines -> 57..76 appear and a standalone gap bar appears.
+    await diff.locator('[data-testid="diff-expand-up"][data-gap="1"]').click()
+    await expect.poll(() => shown('line 57').count()).toBe(1)
+    expect(await shown('line 76').count()).toBe(1)
+    expect(await shown('line 56').count()).toBe(0)
+    await diff.locator('[data-testid="diff-gap-bar"][data-gap="1"]').waitFor()
+
+    // Middle gap: expand down 20 lines -> 29..48 appear and remaining 8 lines offer "Show 8 hidden lines".
+    await diff.locator('[data-testid="diff-expand-down"][data-gap="1"]').click()
+    await expect.poll(() => shown('line 29').count()).toBe(1)
+    expect(await shown('line 48').count()).toBe(1)
+    await diff.locator('[data-testid="diff-expand-all"][data-gap="1"]').waitFor()
+
+    // Middle gap: click expand-all -> 49..56 appear and standalone gap bar 1 disappears.
+    await diff.locator('[data-testid="diff-expand-all"][data-gap="1"]').click()
+    await expect.poll(() => shown('line 49').count()).toBe(1)
+    expect(await shown('line 56').count()).toBe(1)
+    expect(await diff.locator('[data-testid="diff-gap-bar"][data-gap="1"]').count()).toBe(0)
+
+    // Top gap (21 lines: 1..21): scroll to top, expand up twice (20 lines, then remaining 1 line).
+    await diff.evaluate((element) => {
+      element.scrollTop = 0
+    })
+    await diff.locator('[data-testid="diff-expand-up"][data-gap="0"]').click()
+    await expect.poll(() => shown('line 2').count()).toBe(1)
+    expect(await shown('line 1').count()).toBe(0)
+    await diff.locator('[data-testid="diff-expand-up"][data-gap="0"]').click()
+    await expect.poll(() => shown('line 1').count()).toBe(1)
+    expect(await diff.locator('[data-testid="diff-expand-up"][data-gap="0"]').count()).toBe(0)
+
+    // Bottom gap (17 lines: 84..100): scroll to bottom and expand down -> lines 84..100 appear and bottom gap bar disappears.
+    await diff.evaluate((element) => {
+      element.scrollTop = element.scrollHeight
+    })
+    const bottomBtn = diff.locator('[data-testid="diff-expand-down"][data-gap="2"]')
+    await bottomBtn.waitFor()
+    await bottomBtn.click()
+    await expect.poll(() => shown('line 84').count()).toBe(1)
+    expect(await diff.locator('[data-testid="diff-gap-bar"][data-gap="2"]').count()).toBe(0)
+    await diff.evaluate((element) => {
+      element.scrollTop = element.scrollHeight
+    })
+    await expect.poll(() => shown('line 100').count()).toBe(1)
+
+    // Stage hunk 2 after context expansion and verify only hunk 2 is staged.
+    await diff.getByRole('button', { name: 'Stage hunk 2' }).click()
+    await waitFor(
+      () => fixture.git(['diff', '--cached']),
+      (text) => text.includes('+80 changed') && !text.includes('+25 changed'),
+      'only the second hunk to be staged after expanding context',
+    )
+  })
+
   test('synchronises split-view horizontal scrolling and shifts all lines at the same rate', async () => {
     const shortLine = 'short_line'
     const mediumLine = `medium_line_${'m'.repeat(43)}`

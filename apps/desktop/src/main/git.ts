@@ -402,6 +402,7 @@ export function createGitApi(context: GitApiContext): GitApi {
     diffAgainstWorkingTree: async (p, rev, filter) => core.diffAgainstWorkingTree(await repo(p), rev, filter),
     diffUntracked: async (p, path, options) => core.diffUntracked(await repo(p), path, options),
     fileContent: async (p, rev, path, options) => core.getFileContent(await repo(p), rev, path, options),
+    blobContent: async (p, blob, options) => core.getBlobContent(await repo(p), blob, options),
     imageDataUrl: async (p, blob) => {
       const content = await core.readBlob(await repo(p), blob, { maxBytes: MAX_IMAGE_BYTES })
       if (!content || content.truncated) return null

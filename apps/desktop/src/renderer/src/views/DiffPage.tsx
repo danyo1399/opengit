@@ -5,6 +5,7 @@ import { api, errorMessage } from '@renderer/api/client'
 import { DiffFileList, DiffStatusIcon } from '@renderer/components/diff/DiffFileList'
 import { DiffView } from '@renderer/components/diff/DiffView'
 import type { DiffViewHandle, HunkActions } from '@renderer/components/diff/diffTypes'
+import { useBlobContextLines } from '@renderer/components/diff/useBlobContextLines'
 import { useApp } from '@renderer/state/appStore'
 import { applyPatch, discardPaths, stagePaths, unstagePaths } from '@renderer/state/actions'
 import { addDiffSelectionToChat } from '@renderer/state/actions/chatContext'
@@ -260,6 +261,7 @@ export function DiffPage({ target, path, oldPath, title }: { target: DiffTarget;
   const mode: HunkActions['mode'] = target.kind === 'staged' ? 'unstage' : 'stage'
   // With one file and none chosen, that one is shown: the list to choose from is only there for more.
   const file = files?.find((item) => item.path === selectedPath) ?? (files?.length === 1 && !path ? files[0] : null)
+  const blobContext = useBlobContextLines(repoPath, file, !wholeFile)
   // A file shown whole is staged and discarded by the hunks the hunk view would show, which the view numbers too.
   const hunksOf = (shown: FileDiff): FileDiff => (wholeFile ? { ...shown, hunks: regroupHunks(shown.hunks, contextLines) } : shown)
 
@@ -363,6 +365,7 @@ export function DiffPage({ target, path, oldPath, title }: { target: DiffTarget;
         layout={diffLayout === 'split' ? 'split' : 'inline'}
         wordDiff={wordDiff}
         wholeFileContext={wholeFile ? contextLines : undefined}
+        contextLines={wholeFile ? undefined : blobContext}
         wrap={diffWordWrap}
         hunkActions={hunkActions}
         loadImage={async (blob) => {

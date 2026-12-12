@@ -10,6 +10,7 @@ import { api, errorMessage } from '@renderer/api/client'
 import { DiffFileList } from '@renderer/components/diff/DiffFileList'
 import { DiffView } from '@renderer/components/diff/DiffView'
 import type { DiffViewHandle } from '@renderer/components/diff/diffTypes'
+import { useBlobContextLines } from '@renderer/components/diff/useBlobContextLines'
 import { cherryPick } from '@renderer/state/actions'
 import { addDiffSelectionToChat } from '@renderer/state/actions/chatContext'
 import { branchCompareOptions, openBranchCompare } from '@renderer/state/actions/compare'
@@ -403,6 +404,7 @@ export function CompareView({ base, compare }: { base: string; compare: string }
   }
 
   const selectedFile = files?.find((item) => item.path === selectedPath) ?? (files?.length === 1 ? files[0] : null)
+  const blobContext = useBlobContextLines(repoPath, selectedFile, !wholeFile)
   const canNavigateChanges = Boolean(selectedFile && !selectedFile.binary && !selectedFile.isImage && changeCount > 0)
   const identicalTrees =
     Boolean(comparison) &&
@@ -454,6 +456,7 @@ export function CompareView({ base, compare }: { base: string; compare: string }
         layout={diffLayout === 'split' ? 'split' : 'inline'}
         wordDiff={wordDiff}
         wholeFileContext={wholeFile ? contextLines : undefined}
+        contextLines={wholeFile ? undefined : blobContext}
         wrap={diffWordWrap}
         loadImage={(blob) => api.git.imageDataUrl(repoPath, blob)}
         onChangeCount={setChangeCount}

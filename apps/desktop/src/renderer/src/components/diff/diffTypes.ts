@@ -1,6 +1,7 @@
 import type { Ref } from 'react'
 import type { FileDiff, LineSelection } from '@opengit/core'
 import type { DiffChatSelection } from './diffActions'
+import type { FileContextLines } from './diffModel'
 
 export type { DiffChatSelection }
 
@@ -37,6 +38,8 @@ export interface DiffViewProps {
    * hunks with this many lines around them, as `regroupHunks` makes them, and hunk actions name those.
    */
   wholeFileContext?: number
+  /** Full lines of the old file, enabling hunk-view context expansion above, between and below hunks. */
+  contextLines?: FileContextLines | null
   /** Wrap long lines instead of scrolling sideways. */
   wrap?: boolean
   oldLabel?: string
