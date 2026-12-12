@@ -3,6 +3,40 @@ import { useUi, type TooltipState } from '@renderer/state/uiStore'
 import { cx } from '@renderer/util/cx'
 
 const HIDE_KEYS = new Set(['Escape', 'Enter', ' ', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Tab'])
+const TOOLTIP_EDGE_MARGIN = 8
+const TOOLTIP_GAP = 8
+
+export interface TooltipAnchor {
+  x: number
+  top: number
+  bottom: number
+}
+
+export interface TooltipSize {
+  width: number
+  height: number
+}
+
+export interface TooltipPosition {
+  left: number
+  top: number
+  above: boolean
+}
+
+/** Position a tooltip centered over its anchor when possible, clamped within the viewport. */
+export function positionTooltip(
+  anchor: TooltipAnchor,
+  size: TooltipSize,
+  viewport: TooltipSize,
+): TooltipPosition {
+  const maxLeft = Math.max(TOOLTIP_EDGE_MARGIN, viewport.width - TOOLTIP_EDGE_MARGIN - size.width)
+  const left = Math.min(Math.max(TOOLTIP_EDGE_MARGIN, anchor.x - size.width / 2), maxLeft)
+  const above = anchor.top - TOOLTIP_GAP - size.height >= TOOLTIP_EDGE_MARGIN
+  const top = above
+    ? anchor.top - TOOLTIP_GAP - size.height
+    : Math.min(anchor.bottom + TOOLTIP_GAP, Math.max(TOOLTIP_EDGE_MARGIN, viewport.height - TOOLTIP_EDGE_MARGIN - size.height))
+  return { left, top, above }
+}
 
 /** Serialize a list of pill labels into a `data-tip-pills` attribute value. */
 export function serializeTooltipPills(pills: readonly string[]): string | undefined {
@@ -114,14 +148,24 @@ export function TooltipHost() {
 
 function TooltipView({ text, pills, x, top, bottom }: TooltipState) {
   const ref = useRef<HTMLDivElement>(null)
-  const [position, setPosition] = useState({ left: x, above: true })
+  const [position, setPosition] = useState<TooltipPosition | null>(null)
   const pillsKey = pills?.join('\0') ?? ''
 
   // Centre above the anchor when it fits, otherwise below it; never leave the window.
   useLayoutEffect(() => {
-    const { width, height } = ref.current?.getBoundingClientRect() ?? { width: 0, height: 0 }
-    const left = Math.min(Math.max(8 + width / 2, x), window.innerWidth - 8 - width / 2)
-    setPosition({ left, above: top - 8 - height >= 8 })
+    const element = ref.current
+    if (!element) return
+    const { width, height } = element.getBoundingClientRect()
+    const next = positionTooltip(
+      { x, top, bottom },
+      { width, height },
+      { width: window.innerWidth, height: window.innerHeight },
+    )
+    setPosition((current) =>
+      current && current.left === next.left && current.top === next.top && current.above === next.above
+        ? current
+        : next,
+    )
   }, [x, top, bottom, text, pillsKey])
 
   return (
@@ -129,7 +173,11 @@ function TooltipView({ text, pills, x, top, bottom }: TooltipState) {
       ref={ref}
       className={cx('og-tooltip', pills && pills.length > 0 && 'og-tooltip--pills')}
       role="tooltip"
-      style={{ left: position.left, top: position.above ? top - 8 : bottom + 8, transform: position.above ? 'translate(-50%, -100%)' : 'translate(-50%, 0)' }}
+      style={{
+        left: position?.left ?? 0,
+        top: position?.top ?? 0,
+        visibility: position ? 'visible' : 'hidden',
+      }}
     >
       <TooltipContent text={text} pills={pills} />
     </div>

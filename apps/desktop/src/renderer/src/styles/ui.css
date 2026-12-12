@@ -1279,7 +1279,8 @@
 .og-tooltip {
   position: fixed;
   z-index: 400;
-  max-width: 440px;
+  width: max-content;
+  max-width: min(440px, calc(100vw - 16px));
   padding: 4px 8px;
   background: var(--tooltip-bg);
   color: #f3f5f8;

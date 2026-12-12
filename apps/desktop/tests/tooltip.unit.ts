@@ -1,7 +1,7 @@
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
-import { parseTooltipPills, serializeTooltipPills, TooltipContent } from '../src/renderer/src/ui/Tooltip'
+import { parseTooltipPills, positionTooltip, serializeTooltipPills, TooltipContent } from '../src/renderer/src/ui/Tooltip'
 
 describe('serializeTooltipPills and parseTooltipPills', () => {
   it('returns undefined for empty or whitespace-only pill arrays', () => {
@@ -51,5 +51,91 @@ describe('TooltipContent', () => {
     expect(html).toContain('class="og-tooltip__pills"')
     expect(html).toContain('<span class="og-badge og-tooltip__pill">priority</span>')
     expect(html).toContain('<span class="og-badge og-tooltip__pill">ux</span>')
+  })
+})
+
+describe('positionTooltip', () => {
+  it('centers above the anchor when there is room on all sides', () => {
+    expect(
+      positionTooltip(
+        { x: 500, top: 200, bottom: 224 },
+        { width: 100, height: 26 },
+        { width: 1000, height: 800 },
+      ),
+    ).toEqual({
+      left: 450,
+      top: 166,
+      above: true,
+    })
+  })
+
+  it('clamps inside the right viewport edge with an 8px margin for right-edge anchors', () => {
+    expect(
+      positionTooltip(
+        { x: 980, top: 100, bottom: 124 },
+        { width: 80, height: 26 },
+        { width: 1000, height: 800 },
+      ),
+    ).toEqual({
+      left: 912,
+      top: 66,
+      above: true,
+    })
+  })
+
+  it('clamps inside the left viewport edge with an 8px margin for left-edge anchors', () => {
+    expect(
+      positionTooltip(
+        { x: 16, top: 100, bottom: 124 },
+        { width: 80, height: 26 },
+        { width: 1000, height: 800 },
+      ),
+    ).toEqual({
+      left: 8,
+      top: 66,
+      above: true,
+    })
+  })
+
+  it('flips below the anchor when there is not enough space above', () => {
+    expect(
+      positionTooltip(
+        { x: 500, top: 20, bottom: 44 },
+        { width: 100, height: 26 },
+        { width: 1000, height: 800 },
+      ),
+    ).toEqual({
+      left: 450,
+      top: 52,
+      above: false,
+    })
+  })
+
+  it('clamps vertically within the viewport when neither above nor below fits completely', () => {
+    expect(
+      positionTooltip(
+        { x: 500, top: 20, bottom: 790 },
+        { width: 100, height: 40 },
+        { width: 1000, height: 800 },
+      ),
+    ).toEqual({
+      left: 450,
+      top: 752,
+      above: false,
+    })
+  })
+
+  it('never produces a negative left when tooltip width exceeds viewport width minus margins', () => {
+    expect(
+      positionTooltip(
+        { x: 200, top: 200, bottom: 224 },
+        { width: 420, height: 26 },
+        { width: 400, height: 800 },
+      ),
+    ).toEqual({
+      left: 8,
+      top: 166,
+      above: true,
+    })
   })
 })
