@@ -10,6 +10,7 @@ import { api } from '@renderer/api/client'
 import type { RepoState } from '@renderer/state/repoStore'
 import { openMenuAt, toast, type MenuItem } from '@renderer/state/uiStore'
 import { shortSha } from '@renderer/util/format'
+import { confirm } from '@renderer/ui/confirm'
 import { cherryPick, checkout, commitsAfter, currentBranch, fastForward, moveBranchTo } from './branch'
 import { mergeDialog } from './merge'
 import { createPullRequestDialog } from './github'
@@ -38,6 +39,22 @@ export async function startRebase(store: StoreApi<RepoState>, onto: string): Pro
     shas = []
   }
   if (shas.length === 0) {
+    // With no commits of its own, the branch sits behind the target: offer the fast-forward a
+    // rebase would have performed, rather than leaving the user with a bare refusal.
+    const branch = currentBranch(store)
+    const head = store.getState().status?.head
+    if (branch && head && head.type === 'branch' && head.sha !== onto) {
+      const ff = await api.git.canFastForward(store.getState().path, branch, onto).catch(() => false)
+      if (ff) {
+        const ok = await confirm({
+          title: `Fast-forward ${branch}?`,
+          description: 'The branch has no commits of its own to replay onto the target. Fast-forwarding moves the branch up to it, which is all a rebase would do here.',
+          confirmLabel: 'Fast-forward',
+        })
+        if (ok) await fastForward(store, branch, onto)
+        return
+      }
+    }
     toast('info', 'Nothing to rebase', 'The current branch has no commits after this one.')
     return
   }
