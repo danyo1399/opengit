@@ -5,6 +5,39 @@
  * diff does not.
  */
 import type { DiffLine, FileDiff, Hunk } from '@opengit/core'
+import { filePathTip } from './fileTree'
+
+export interface DiffHeaderPath {
+  displayPath?: string
+  renamedFrom?: string
+  tip?: string
+}
+
+/** Resolve the header path, rename source, and full-path tooltip for a single-file diff. */
+export function resolveDiffHeaderPath({
+  path,
+  oldPath,
+  file,
+}: {
+  path?: string
+  oldPath?: string
+  file?: Pick<FileDiff, 'path' | 'oldPath'> | null
+}): DiffHeaderPath {
+  if (!path) return {}
+  const displayPath = file?.path ?? path
+  const renamedFrom = file
+    ? file.oldPath !== file.path
+      ? file.oldPath
+      : undefined
+    : oldPath && oldPath !== path
+      ? oldPath
+      : undefined
+  return {
+    displayPath,
+    renamedFrom,
+    tip: filePathTip(displayPath, renamedFrom),
+  }
+}
 
 export function sameDiff(before: FileDiff, after: FileDiff): boolean {
   return (

@@ -119,4 +119,90 @@ describe('tooltip positioning', () => {
     const commitTooltipBox = (await tooltip.boundingBox())!
     expect(commitTooltipBox.x + commitTooltipBox.width).toBeLessThanOrEqual(commitRowBox.x)
   })
+
+  test('renders the full file path tooltip when hovering the diff header path', async () => {
+    const longPath = 'packages/cy-remittance/send-money/TransactionCalculator/__tests__/useTransactionBehaviour.test.ts'
+    const oldRenamePath = 'docs/very-long-directory-name/original-feature-specification.md'
+    const newRenamePath = 'notes/another-long-directory-name/updated-feature-specification.md'
+
+    let commitSha = ''
+    let renameSha = ''
+    const fixture = await createFixture(async (f) => {
+      await f.write(longPath, 'export const a = 1\n')
+      await f.write(oldRenamePath, '# Feature specification\n\nline one\nline two\nline three\n')
+      f.commit('Initial', '2026-11-01T10:00:00Z')
+
+      await f.write(longPath, 'export const a = 2\n')
+      commitSha = f.commit('Update transaction behaviour test', '2026-11-02T10:00:00Z')
+
+      await f.mkdir('notes/another-long-directory-name')
+      f.git(['mv', oldRenamePath, newRenamePath])
+      await f.write(newRenamePath, '# Feature specification\n\nline one\nline two\nline three\nline four\n')
+      renameSha = f.commit('Move feature specification', '2026-11-03T10:00:00Z')
+
+      await f.write(longPath, 'export const a = 3\n')
+    })
+
+    app = await launchApp({ openPath: fixture.dir })
+    const { page, screenshot } = app
+
+    await page.getByTestId('repo-view').waitFor()
+
+    const tooltip = page.locator('.og-tooltip')
+    const diffPath = page.getByTestId('diff-title-path')
+    const viewport = await page.evaluate(() => ({ width: window.innerWidth, height: window.innerHeight }))
+    const assertWithinViewport = (box: { x: number; y: number; width: number; height: number }) => {
+      expect(box.x).toBeGreaterThanOrEqual(7.5)
+      expect(box.x + box.width).toBeLessThanOrEqual(viewport.width - 7.5)
+      expect(box.y).toBeGreaterThanOrEqual(7.5)
+      expect(box.y + box.height).toBeLessThanOrEqual(viewport.height - 7.5)
+    }
+
+    // 1. Commit diff with target prefix + long path shows only the full path.
+    await page.locator(`[data-testid="graph-row"][data-sha="${commitSha}"]`).click()
+    await page.getByTestId('diff-file-list').locator(`[data-file="${longPath}"]`).click()
+    await page.getByTestId('diff-view').waitFor()
+    await diffPath.waitFor()
+    await diffPath.hover()
+
+    await tooltip.waitFor({ state: 'visible' })
+    await expect.poll(() => tooltip.innerText()).toBe(longPath)
+    await expect.poll(() => tooltip.evaluate((el) => getComputedStyle(el).opacity)).toBe('1')
+    assertWithinViewport((await tooltip.boundingBox())!)
+    await screenshot('tooltip-diff-header-path')
+
+    // 2. Committed rename diff shows oldPath → newPath.
+    await page.getByTestId('close-view').click()
+    await page.locator(`[data-testid="graph-row"][data-sha="${renameSha}"]`).click()
+    await page.getByTestId('diff-file-list').locator(`[data-file="${newRenamePath}"]`).click()
+    await page.getByTestId('diff-view').waitFor()
+    await diffPath.waitFor()
+    await diffPath.hover()
+
+    await tooltip.waitFor({ state: 'visible' })
+    await expect.poll(() => tooltip.innerText()).toBe(`${oldRenamePath} → ${newRenamePath}`)
+    await expect.poll(() => tooltip.evaluate((el) => getComputedStyle(el).opacity)).toBe('1')
+    assertWithinViewport((await tooltip.boundingBox())!)
+
+    // 3. Working-tree single-file diff shows the full path.
+    await page.getByTestId('close-view').click()
+    await openChanges(page)
+    await page.getByTestId('commit-panel').getByTestId('unstaged-files').locator(`[data-file="${longPath}"]`).click()
+    await page.getByTestId('diff-view').waitFor()
+    await diffPath.waitFor()
+    await diffPath.hover()
+
+    await tooltip.waitFor({ state: 'visible' })
+    await expect.poll(() => tooltip.innerText()).toBe(longPath)
+    await expect.poll(() => tooltip.evaluate((el) => getComputedStyle(el).opacity)).toBe('1')
+    assertWithinViewport((await tooltip.boundingBox())!)
+
+    // 4. Multi-file diff header without a file path has no tooltip.
+    await page.getByTestId('close-view').click()
+    await page.locator(`[data-testid="graph-row"][data-sha="${commitSha}"]`).click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Compare commit against working directory', exact: true }).click()
+    await diffPath.waitFor()
+    await expect.poll(() => diffPath.innerText()).toContain('compared with the working directory')
+    expect(await diffPath.getAttribute('data-tip')).toBeNull()
+  })
 })

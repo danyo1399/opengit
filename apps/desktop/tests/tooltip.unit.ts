@@ -2,6 +2,7 @@ import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import { parseTooltipPills, positionTooltip, serializeTooltipPills, sideTooltipMaxWidth, TooltipContent } from '../src/renderer/src/ui/Tooltip'
+import { resolveDiffHeaderPath } from '../src/renderer/src/util/diff'
 
 describe('serializeTooltipPills and parseTooltipPills', () => {
   it('returns undefined for empty or whitespace-only pill arrays', () => {
@@ -267,5 +268,71 @@ describe('sideTooltipMaxWidth', () => {
     expect(
       sideTooltipMaxWidth({ x: 500, left: 100, right: 900, top: 200, bottom: 228, side: 'left' }, 200, 1000),
     ).toBeUndefined()
+  })
+})
+
+describe('resolveDiffHeaderPath', () => {
+  it('returns no path or tooltip when no file path is shown in the header', () => {
+    expect(resolveDiffHeaderPath({})).toEqual({})
+    expect(resolveDiffHeaderPath({ file: { path: 'src/a.ts', oldPath: 'src/a.ts' } })).toEqual({})
+  })
+
+  it('uses the requested path before the diff finishes loading', () => {
+    expect(resolveDiffHeaderPath({ path: 'packages/app/src/index.ts' })).toEqual({
+      displayPath: 'packages/app/src/index.ts',
+      renamedFrom: undefined,
+      tip: 'packages/app/src/index.ts',
+    })
+  })
+
+  it('uses the loaded file path when not renamed', () => {
+    expect(
+      resolveDiffHeaderPath({
+        path: 'packages/app/src/index.ts',
+        file: { path: 'packages/app/src/index.ts', oldPath: 'packages/app/src/index.ts' },
+      }),
+    ).toEqual({
+      displayPath: 'packages/app/src/index.ts',
+      renamedFrom: undefined,
+      tip: 'packages/app/src/index.ts',
+    })
+  })
+
+  it('formats renamed paths as old → new before and after the diff loads', () => {
+    expect(
+      resolveDiffHeaderPath({
+        path: 'notes/guide.md',
+        oldPath: 'docs/features.md',
+      }),
+    ).toEqual({
+      displayPath: 'notes/guide.md',
+      renamedFrom: 'docs/features.md',
+      tip: 'docs/features.md → notes/guide.md',
+    })
+
+    expect(
+      resolveDiffHeaderPath({
+        path: 'notes/guide.md',
+        oldPath: 'docs/old.md',
+        file: { path: 'notes/guide.md', oldPath: 'docs/features.md' },
+      }),
+    ).toEqual({
+      displayPath: 'notes/guide.md',
+      renamedFrom: 'docs/features.md',
+      tip: 'docs/features.md → notes/guide.md',
+    })
+  })
+
+  it('omits renamedFrom when oldPath equals path', () => {
+    expect(
+      resolveDiffHeaderPath({
+        path: 'src/index.ts',
+        oldPath: 'src/index.ts',
+      }),
+    ).toEqual({
+      displayPath: 'src/index.ts',
+      renamedFrom: undefined,
+      tip: 'src/index.ts',
+    })
   })
 })

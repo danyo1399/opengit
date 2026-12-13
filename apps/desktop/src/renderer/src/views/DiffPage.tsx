@@ -17,6 +17,7 @@ import { EmptyState, SegmentedControl } from '@renderer/ui/Misc'
 import { ViewFrame } from './RepoView'
 import { baseName, dirName, shortSha } from '@renderer/util/format'
 import { cx } from '@renderer/util/cx'
+import { resolveDiffHeaderPath } from '@renderer/util/diff'
 import { joinPath } from '@renderer/util/paths'
 
 /** Name shown above a diff. */
@@ -385,16 +386,7 @@ export function DiffPage({ target, path, oldPath, title }: { target: DiffTarget;
     )
   }
 
-  const displayPath = path ? (file?.path ?? path) : undefined
-  const renamedFrom = path
-    ? file
-      ? file.oldPath !== file.path
-        ? file.oldPath
-        : undefined
-      : oldPath && oldPath !== path
-        ? oldPath
-        : undefined
-    : undefined
+  const { displayPath, renamedFrom, tip: pathTip } = resolveDiffHeaderPath({ path, oldPath, file })
   const prefix = path ? (title ?? (workingTree ? undefined : describeTarget(target))) : (title ?? describeTarget(target))
 
   return (
@@ -403,7 +395,7 @@ export function DiffPage({ target, path, oldPath, title }: { target: DiffTarget;
       title={
         <span className="og-diffpage__title" data-testid="diff-title">
           {file && path && <DiffStatusIcon status={file.status} />}
-          <span className="mono og-truncate">
+          <span className="mono og-truncate" data-tip={pathTip} data-testid="diff-title-path">
             {prefix && (path ? <span className="og-faint">{prefix} — </span> : prefix)}
             {displayPath &&
               (renamedFrom ? (
