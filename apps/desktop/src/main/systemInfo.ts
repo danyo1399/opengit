@@ -9,6 +9,7 @@ let cachedLinuxPrettyName: Promise<string | undefined> | null = null
 
 export interface InstallKindInput {
   isPackaged: boolean
+  isLocalBuild?: boolean
   platform: NodeJS.Platform
   env: NodeJS.ProcessEnv
   execPath: string
@@ -18,7 +19,7 @@ export interface InstallKindInput {
 /** Identify how this copy of opengit was packaged or launched. */
 export function detectInstallKind(input: InstallKindInput): string {
   if (!input.isPackaged) return 'Development'
-  if (input.platform === 'darwin') return 'macOS App'
+  if (input.platform === 'darwin') return input.isLocalBuild ? 'macOS App (Local)' : 'macOS App'
   if (input.platform === 'win32') {
     const uninstaller = path.win32.join(path.win32.dirname(input.execPath), WINDOWS_UNINSTALLER_FILENAME)
     return input.fileExists(uninstaller) ? 'Windows Installer (NSIS)' : 'Windows Portable'

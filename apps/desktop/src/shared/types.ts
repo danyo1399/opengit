@@ -431,6 +431,7 @@ export interface SystemInfo {
 }
 
 export interface AppInfo {
+  appName?: string
   version: string
   electron: string
   node: string

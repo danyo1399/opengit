@@ -4,6 +4,7 @@
  */
 import { Menu, type MenuItemConstructorOptions } from 'electron'
 import type { MenuAction } from '../shared/types'
+import { appName } from './appIdentity'
 import { broadcast } from './rpc'
 
 type Item = MenuItemConstructorOptions
@@ -21,7 +22,8 @@ function shortcut(label: string, accelerator: string, action: MenuAction): Item 
 const separator: Item = { type: 'separator' }
 
 /** The menu bar. `mac` adds the application menu and moves some items into it. */
-export function menuTemplate(mac: boolean, options: { updateReady?: boolean } = {}): Item[] {
+export function menuTemplate(mac: boolean, options: { updateReady?: boolean; appName?: string } = {}): Item[] {
+  const displayName = options.appName?.trim() || 'opengit'
   const updateLabel = options.updateReady ? 'Restart to Update…' : 'Check for Updates…'
   const file: Item[] = [
     shortcut('New tab', 'CmdOrCtrl+T', 'new-tab'),
@@ -42,7 +44,7 @@ export function menuTemplate(mac: boolean, options: { updateReady?: boolean } = 
         {
           role: 'appMenu',
           submenu: [
-            { label: 'About opengit', click: send('about') },
+            { label: `About ${displayName}`, click: send('about') },
             { label: updateLabel, click: send('check-updates') },
             separator,
             { label: 'Preferences…', accelerator: 'CmdOrCtrl+,', click: send('preferences') },
@@ -118,5 +120,5 @@ export function menuTemplate(mac: boolean, options: { updateReady?: boolean } = 
 }
 
 export function installMenu(options: { updateReady?: boolean } = {}): void {
-  Menu.setApplicationMenu(Menu.buildFromTemplate(menuTemplate(process.platform === 'darwin', options)))
+  Menu.setApplicationMenu(Menu.buildFromTemplate(menuTemplate(process.platform === 'darwin', { ...options, appName: appName() })))
 }

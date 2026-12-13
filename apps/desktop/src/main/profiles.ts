@@ -13,6 +13,7 @@ import path from 'node:path'
 import * as core from '@opengit/core/git'
 import { DEFAULT_PROFILE, isProfileId, profileArg, profileIdOf, profileInputError, relaunchArgs, windowTitle, type Profile, type ProfileInput, type ProfileList, type ProfilePatch } from '../shared/profiles'
 import { recordActivity } from './activity'
+import { appName } from './appIdentity'
 import { environmentForAnotherCopy, globalConfigFiles, inheritedGitConfigGlobal, keptPart, ORIGINAL_GLOBAL_VAR, PROFILE_GITCONFIG, profileGitconfig } from './profileGitconfig'
 
 const PROFILES_FILE = 'profiles.json'
@@ -189,7 +190,7 @@ export function markRunning(): void {
 
 /** What the app's windows are called: the profile's name among them where there is more than one profile. */
 export function currentWindowTitle(): string {
-  return windowTitle(listProfiles())
+  return windowTitle(listProfiles(), appName())
 }
 
 function retitleWindows(): void {

@@ -123,8 +123,9 @@ export function showShortcuts(): void {
 
 /** Version, system, and tooling information. */
 export function showAbout(info: AppInfo): void {
+  const name = info.appName || 'opengit'
   void prompt({
-    title: 'About opengit',
+    title: `About ${name}`,
     description: 'A cross-platform Git client.',
     hideSubmit: true,
     body: <AboutContent info={info} />,

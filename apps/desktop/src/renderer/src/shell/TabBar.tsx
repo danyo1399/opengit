@@ -169,7 +169,7 @@ export function TabBar() {
             : 'Check for updates…',
         onSelect: triggerUpdateAction,
       },
-      ...(app.info ? [{ label: 'About opengit', onSelect: () => showAbout(app.info!) }] : []),
+      ...(app.info ? [{ label: `About ${app.info.appName || 'opengit'}`, onSelect: () => showAbout(app.info!) }] : []),
     ]
     openDropdown(anchor, items)
   }

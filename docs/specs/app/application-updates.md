@@ -2,7 +2,7 @@
 status: implemented
 tags: ["#app", "#updates", "#releases", "#preview-features", "#rollback"]
 created: 2026-12-13
-updated: 2026-12-13
+updated: 2026-12-14
 ---
 
 # Application updates
@@ -26,7 +26,7 @@ To serve both expectations, opengit always checks GitHub Releases for new versio
 - Silent automatic installation or forced restart without explicit user confirmation.
 - In-app self-updating on package-managed or portable install formats (such as Flatpak, `.deb`, Windows portable zip, or builds without update metadata).
 - Installing arbitrary non-RC prereleases (such as `-alpha.*` or `-beta.*`) or downgrading to an older version.
-- Update checks in un-packaged development runs or environments explicitly disabling updates.
+- Update checks in un-packaged development runs, packaged local development builds, or environments explicitly disabling updates.
 
 ## Functional requirements
 
@@ -43,7 +43,7 @@ To serve both expectations, opengit always checks GitHub Releases for new versio
 - **FR-11** — On detect-only install formats (such as Flatpak, `.deb`, Windows portable zip, or builds without update metadata), the application must remain detect-only and open the GitHub Releases page even when **One-click updates** is enabled.
 - **FR-12** — Users must be able to opt in to release candidates (`-rc.*`) across all profiles; only stable releases and `-rc.*` prereleases (when opted in) are eligible, non-RC prereleases and drafts must be ignored, and opting out must clear any pending RC update without downgrading an already-installed RC build.
 - **FR-13** — Update preferences (automatic download and release-candidate opt-in) must persist app-wide across profiles, whereas **One-click updates** follows the active profile's preview feature settings.
-- **FR-14** — In un-packaged development builds or environments that disable updates, update checks and toggles must report the disabled state and reason without contacting the network.
+- **FR-14** — In un-packaged development builds, packaged local development builds, or environments that disable updates, update checks and toggles must report the disabled state and reason without contacting the network.
 
 ## Technical requirements
 

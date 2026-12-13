@@ -22,6 +22,7 @@ import { listAgents, listEditors, listTerminals, openInEditor, openTerminal } fr
 import { agentPlugins, installAgentPlugin, uninstallAgentPlugin } from './agentPlugins'
 import { trustAgentWorkspace } from './agentTrust'
 import { showSystemNotification } from './notifications'
+import { appName, isLocalBuild } from './appIdentity'
 import { appVersion } from './version'
 import { collectSystemInfo, detectInstallKind } from './systemInfo'
 import type { UpdaterHandle } from './updater'
@@ -94,6 +95,7 @@ export function createAppApi(context: AppApiContext): AppApi {
       const system = await collectSystemInfo({ runningUnderRosetta, systemVersion })
       const installKind = detectInstallKind({
         isPackaged: app.isPackaged,
+        isLocalBuild: isLocalBuild(),
         platform: process.platform,
         env: process.env,
         execPath: process.execPath,
@@ -101,6 +103,7 @@ export function createAppApi(context: AppApiContext): AppApi {
       })
       const locale = app.getLocale?.() || ''
       return {
+        appName: appName(),
         version: appVersion(),
         electron: process.versions.electron ?? '',
         node: process.versions.node ?? '',

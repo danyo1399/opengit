@@ -241,7 +241,7 @@ export function StatusBar() {
         {zoom}%
       </button>
       {info && (
-        <button type="button" className="og-statusbar__item og-statusbar__version mono" data-tip="About opengit" onClick={() => showAbout(info)} data-testid="status-version">
+        <button type="button" className="og-statusbar__item og-statusbar__version mono" data-tip={`About ${info.appName || 'opengit'}`} onClick={() => showAbout(info)} data-testid="status-version">
           {info.version}
         </button>
       )}

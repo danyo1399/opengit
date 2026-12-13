@@ -32,6 +32,15 @@ pnpm dist       # installers: on macOS a dmg and a zip for Apple silicon;
                 # on Linux an AppImage and a deb, on Windows an installer and a zip (configured, never built)
 ```
 
+To build and install a separate local copy on macOS alongside the GitHub Release app (defaulting to `/Applications/opengit Dev.app` with an orange icon, isolated settings/data folder, no `opengit://` protocol hijack, and auto-updates disabled):
+
+```sh
+pnpm install:local                       # installs /Applications/opengit Dev.app
+pnpm install:local -- --name "opengit Canary" --user  # custom name in ~/Applications
+pnpm install:local -- --no-install       # build into apps/desktop/release-local/ only
+pnpm install:local -- --open             # launch after installing
+```
+
 On macOS, local `pnpm package` and `pnpm dist` builds sign the app with an available signing certificate in your keychain when present, and fall back to a bundle-bound ad-hoc signature otherwise (or when `CSC_IDENTITY_AUTO_DISCOVERY=false`), which is required for macOS notifications.
 
 GitHub Releases (`.github/workflows/release.yml`) sign and notarize the macOS build with a Developer ID Application certificate and an App Store Connect API key using the `CSC_LINK`, `CSC_KEY_PASSWORD`, `APPLE_API_KEY`, `APPLE_API_KEY_ID`, and `APPLE_API_ISSUER` secrets.

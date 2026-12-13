@@ -9,6 +9,7 @@ import { createRequire } from 'node:module'
 import path from 'node:path'
 import type { UpdateDisabledReason, UpdateState } from '../shared/types'
 import { recordActivityError } from './activity'
+import { isLocalBuild } from './appIdentity'
 import { logger, type Logger } from './log'
 import { baseDataDir } from './profiles'
 import { createUpdateRollbackManager, type PendingInstallContext, type UpdateRollbackManager } from './updateRollback'
@@ -350,6 +351,7 @@ export function writeUpdaterConfig(dir: string, patch: Partial<UpdaterConfig>): 
 
 export interface UpdateCapabilityInput {
   isPackaged: boolean
+  isLocalBuild?: boolean
   platform: NodeJS.Platform
   env: NodeJS.ProcessEnv
   resourcesPath: string
@@ -357,9 +359,9 @@ export interface UpdateCapabilityInput {
   fileExists: (filePath: string) => boolean
 }
 
-/** Distinguish un-packaged dev runs from packaged builds disabled by an environment guard. */
-export function detectUpdateDisabledReason(input: Pick<UpdateCapabilityInput, 'isPackaged' | 'env'>): UpdateDisabledReason | undefined {
-  if (!input.isPackaged) return 'dev'
+/** Distinguish un-packaged or local development runs from packaged builds disabled by an environment guard. */
+export function detectUpdateDisabledReason(input: Pick<UpdateCapabilityInput, 'isPackaged' | 'env' | 'isLocalBuild'>): UpdateDisabledReason | undefined {
+  if (!input.isPackaged || input.isLocalBuild || input.env.OPENGIT_LOCAL_BUILD === '1') return 'dev'
   if (
     input.env.OPENGIT_DISABLE_UPDATES === '1' ||
     input.env.OPENGIT_HIDDEN_WINDOW === '1' ||
@@ -1679,6 +1681,7 @@ export function createDefaultUpdater(options: {
 }): UpdaterHandle {
   const capabilityInput = {
     isPackaged: app.isPackaged,
+    isLocalBuild: isLocalBuild(),
     platform: process.platform,
     env: process.env,
     resourcesPath: process.resourcesPath,

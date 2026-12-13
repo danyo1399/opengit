@@ -137,12 +137,21 @@ function alias(): { alias: Record<string, string> } {
   }
 }
 
+const appName = process.env.OPENGIT_APP_NAME?.trim() || 'opengit'
+const appId = process.env.OPENGIT_APP_ID?.trim() || 'ai.opengit.desktop'
+const localBuild = process.env.OPENGIT_LOCAL_BUILD === '1' ? '1' : ''
+
 export default defineConfig(() => ({
   main: {
     // The core is TypeScript source, so it must be bundled rather than externalized.
     plugins: [externalizeDepsPlugin({ exclude: ['@opengit/core'] }), runtimePackages(['@earendil-works/pi-coding-agent', 'electron-updater']), nodePty()],
     // Which commit the app was built from, shown next to the version unless the commit is tagged.
-    define: { 'process.env.OPENGIT_GIT_BUILD': JSON.stringify(buildIdentity({ root: resolve(import.meta.dirname, '../..') })) },
+    define: {
+      'process.env.OPENGIT_GIT_BUILD': JSON.stringify(buildIdentity({ root: resolve(import.meta.dirname, '../..') })),
+      'process.env.OPENGIT_APP_NAME': JSON.stringify(appName),
+      'process.env.OPENGIT_APP_ID': JSON.stringify(appId),
+      'process.env.OPENGIT_LOCAL_BUILD': JSON.stringify(localBuild),
+    },
     resolve: alias(),
   },
   preload: {

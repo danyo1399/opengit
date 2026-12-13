@@ -83,9 +83,9 @@ export function relaunchArgs(argv: readonly string[], packaged: boolean, id: str
 }
 
 /** What the app's windows are called: with the profile's name, so copies side by side are told apart, where there is more than one. */
-export function windowTitle({ current, profiles }: ProfileList): string {
+export function windowTitle({ current, profiles }: ProfileList, appTitle = 'opengit'): string {
   const profile = profiles.find((item) => item.id === current)
-  return profile && profiles.length > 1 ? `opengit — ${profile.name}` : 'opengit'
+  return profile && profiles.length > 1 ? `${appTitle} — ${profile.name}` : appTitle
 }
 
 /** Who a profile commits as, where it says: `Ada Lovelace <ada@example.com>`. */

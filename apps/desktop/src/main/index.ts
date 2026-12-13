@@ -10,6 +10,7 @@ import { watchLinks } from './links'
 import { flushLogs, installFetchLogging, installGitLogging, installProcessLogging, logger, logsFolderUnder, startLogging } from './log'
 import { DEFAULT_PROFILE } from '../shared/profiles'
 import { hasPendingUpdateRollback, triggerStartupRollback } from './updateRollback'
+import { appId, appName } from './appIdentity'
 import { attachEditableContextMenu } from './contextMenu'
 
 const log = logger('app')
@@ -20,8 +21,8 @@ installGitLogging()
 installFetchLogging()
 
 // The product name, before anything derives names from it: the application menu,
-// the user data folder and the process list all show "opengit".
-app.setName('opengit')
+// the user data folder and the process list all show the configured app name.
+app.setName(appName())
 
 // Tests point HOME at a scratch directory (with no macOS login keychain) and must never
 // read, write, or prompt the user's OS keychain.
@@ -184,7 +185,7 @@ async function main(): Promise<void> {
   })
   await app.whenReady()
   if (hidden) app.dock?.hide()
-  if (process.platform === 'win32') app.setAppUserModelId('ai.opengit.desktop')
+  if (process.platform === 'win32') app.setAppUserModelId(appId())
   handle = await startApi({
     onStartupConfirmed: () => {
       startupConfirmed = true
@@ -223,7 +224,7 @@ app.on('window-all-closed', () => {
 })
 
 main().catch((error: unknown) => {
-  console.error('opengit failed to start:', error)
+  console.error(`${appName()} failed to start:`, error)
   if (!startupConfirmed && baseDataDir()) {
     triggerStartupRollback(baseDataDir(), app.getVersion(), error)
   }

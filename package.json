@@ -15,6 +15,7 @@
     "start": "pnpm --filter opengit start",
     "package": "pnpm --filter opengit package",
     "dist": "pnpm --filter opengit dist",
+    "install:local": "node scripts/install-local.mjs",
     "typecheck": "pnpm -r typecheck",
     "test": "pnpm -r test",
     "e2e": "pnpm --filter opengit e2e"
