@@ -1,4 +1,4 @@
-import { useEffect, useState, type MouseEvent } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type MouseEvent } from 'react'
 import {
   ArrowDownToLine,
   ArrowUpToLine,
@@ -6,6 +6,7 @@ import {
   ChevronDown,
   ChevronRight,
   Command,
+  Ellipsis,
   Files,
   FolderGit2,
   FolderTree,
@@ -38,7 +39,8 @@ import { addWorktree } from '@renderer/state/actions/worktrees'
 import { useForge } from '@renderer/state/forge'
 import { useRepoPullRequests } from '@renderer/state/graphGitHub'
 import { rebasingBranch, useRepo, useRepoStore } from '@renderer/state/repoStore'
-import { openDropdown, requestGraphSearch, type MenuItem } from '@renderer/state/uiStore'
+import { openDropdown, requestGraphSearch, useUi, type MenuItem } from '@renderer/state/uiStore'
+import { shouldCollapseToolbarActions } from './toolbarOverflow'
 import { Spinner, shortcutLabel } from '@renderer/ui/Misc'
 import { PullRequestPill } from '@renderer/ui/PullRequestPill'
 import { TargetConflictIndicator } from './TargetConflictIndicator'
@@ -166,6 +168,17 @@ function WorktreePicker({
   )
 }
 
+interface RightToolSpec {
+  id: string
+  icon: LucideIcon
+  label: string
+  tip?: string
+  shortcut?: string
+  active?: boolean
+  testId?: string
+  onClick: () => void
+}
+
 /** Actions for the open repository: which repository, worktree and branch, undo/redo, sync, branches, stash and tools. */
 export function Toolbar() {
   const store = useRepoStore()
@@ -192,6 +205,72 @@ export function Toolbar() {
   const showPreferences = useApp((state) => state.showPreferences)
   const [terminals, setTerminals] = useState<TerminalInfo[]>([])
   const [editors, setEditors] = useState<EditorInfo[]>([])
+  const [rightCollapsed, setRightCollapsed] = useState(false)
+  const endRef = useRef<HTMLDivElement>(null)
+  const actionsRef = useRef<HTMLDivElement>(null)
+  const progressRef = useRef<HTMLDivElement>(null)
+  const actionsWidthRef = useRef(0)
+  const overflowButtonRef = useRef<HTMLButtonElement>(null)
+  const overflowAnchorRef = useRef<HTMLElement | null>(null)
+  const openMenu = useUi((state) => state.menu)
+  const overflowMenuOpen = Boolean(
+    rightCollapsed && openMenu && overflowAnchorRef.current && openMenu.anchor === overflowAnchorRef.current,
+  )
+
+  const measureRightOverflow = useCallback(() => {
+    const endEl = endRef.current
+    if (!endEl) return
+    const actionsEl = actionsRef.current
+    if (actionsEl) {
+      const measured = Math.max(actionsEl.scrollWidth, actionsEl.getBoundingClientRect().width)
+      if (measured > 0) actionsWidthRef.current = measured
+    }
+    let progressWidth = 0
+    const progressEl = progressRef.current
+    if (progressEl) {
+      const endStyle = getComputedStyle(endEl)
+      const progressStyle = getComputedStyle(progressEl)
+      const gap = parseFloat(endStyle.columnGap || endStyle.gap) || 0
+      const margin = (parseFloat(progressStyle.marginLeft) || 0) + (parseFloat(progressStyle.marginRight) || 0)
+      progressWidth = Math.max(progressEl.scrollWidth, progressEl.getBoundingClientRect().width) + margin + gap
+    }
+    const availableWidth = endEl.getBoundingClientRect().width || endEl.clientWidth
+    const next = shouldCollapseToolbarActions({
+      availableWidth,
+      actionsWidth: actionsWidthRef.current,
+      progressWidth,
+    })
+    setRightCollapsed((prev) => (prev === next ? prev : next))
+  }, [])
+
+  useLayoutEffect(() => {
+    measureRightOverflow()
+    if (typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(() => measureRightOverflow())
+    if (endRef.current) observer.observe(endRef.current)
+    if (actionsRef.current) observer.observe(actionsRef.current)
+    if (progressRef.current) observer.observe(progressRef.current)
+    return () => observer.disconnect()
+  }, [measureRightOverflow, rightCollapsed, busy, progress?.phase, progress?.percent])
+
+  useEffect(() => {
+    if (rightCollapsed) return
+    const anchor = overflowAnchorRef.current
+    if (anchor && useUi.getState().menu?.anchor === anchor) {
+      useUi.getState().closeMenu()
+    }
+    overflowAnchorRef.current = null
+  }, [rightCollapsed])
+
+  useEffect(() => {
+    return () => {
+      const anchor = overflowAnchorRef.current
+      if (anchor && useUi.getState().menu?.anchor === anchor) {
+        useUi.getState().closeMenu()
+      }
+      overflowAnchorRef.current = null
+    }
+  }, [])
 
   useEffect(() => {
     void api.app.listTerminals().then(setTerminals)
@@ -338,6 +417,73 @@ export function Toolbar() {
     { label: 'Configure terminals…', onSelect: () => showPreferences('tools') },
   ]
 
+  const rightTools: RightToolSpec[] = [
+    {
+      id: 'files',
+      icon: Files,
+      label: 'Files',
+      tip: explorerOpen ? `Close file explorer (${shortcutLabel('Mod+Shift+E', p)})` : `Open file explorer (${shortcutLabel('Mod+Shift+E', p)})`,
+      shortcut: shortcutLabel('Mod+Shift+E', p),
+      active: explorerOpen,
+      testId: 'toolbar-explorer',
+      onClick: () => store.getState().toggleExplorer(),
+    },
+    {
+      id: 'chat',
+      icon: MessageSquare,
+      label: 'Chat',
+      tip: chatOpen ? 'Close agent chat' : 'Open agent chat',
+      active: chatOpen,
+      testId: 'toolbar-chat',
+      onClick: () => store.getState().toggleChat(),
+    },
+    {
+      id: 'agent',
+      icon: Bot,
+      label: 'Agent',
+      tip: 'Start an agent session',
+      testId: 'toolbar-agent',
+      onClick: () => void startAgentSession(store),
+    },
+    {
+      id: 'actions',
+      icon: Command,
+      label: 'Actions',
+      tip: `Actions: run a command or jump to a file (${shortcutLabel('Mod+p', p)})`,
+      shortcut: shortcutLabel('Mod+P', p),
+      onClick: () => openFuzzy(),
+    },
+    {
+      id: 'search',
+      icon: Search,
+      label: 'Search',
+      tip: `Search the commit history (${shortcutLabel('Mod+F', p)})`,
+      shortcut: shortcutLabel('Mod+F', p),
+      onClick: () => requestGraphSearch(),
+    },
+  ]
+
+  const rightToolMenuItems: MenuItem[] = rightTools.map((tool) => {
+    const Icon = tool.icon
+    return {
+      label: tool.label,
+      icon: <Icon />,
+      shortcut: tool.shortcut,
+      checked: tool.active,
+      onSelect: tool.onClick,
+    }
+  })
+
+  const toggleOverflowMenu = (event: MouseEvent<HTMLButtonElement>) => {
+    const anchor = event.currentTarget
+    if (useUi.getState().menu?.anchor === anchor) {
+      useUi.getState().closeMenu()
+      return
+    }
+    overflowAnchorRef.current = anchor
+    openDropdown(anchor, rightToolMenuItems)
+  }
+
   return (
     <div className="og-toolbar" role="toolbar" aria-label="Repository actions">
       <div className="og-toolbar__start">
@@ -412,9 +558,9 @@ export function Toolbar() {
         />
       </div>
 
-      <div className="og-toolbar__end">
+      <div className="og-toolbar__end" ref={endRef}>
         {busy && (
-          <div className="og-progress" role="status" data-testid="busy-indicator">
+          <div className="og-progress" ref={progressRef} role="status" data-testid="busy-indicator">
             <Spinner />
             <span>{busy}…</span>
             {progress && progress.percent !== null && (
@@ -429,31 +575,38 @@ export function Toolbar() {
             )}
           </div>
         )}
-        <Tool
-          icon={Files}
-          label="Files"
-          tip={explorerOpen ? `Close file explorer (${shortcutLabel('Mod+Shift+E', p)})` : `Open file explorer (${shortcutLabel('Mod+Shift+E', p)})`}
-          active={explorerOpen}
-          testId="toolbar-explorer"
-          onClick={() => store.getState().toggleExplorer()}
-        />
-        <Tool
-          icon={MessageSquare}
-          label="Chat"
-          tip={chatOpen ? 'Close agent chat' : 'Open agent chat'}
-          active={chatOpen}
-          testId="toolbar-chat"
-          onClick={() => store.getState().toggleChat()}
-        />
-        <Tool
-          icon={Bot}
-          label="Agent"
-          tip="Start an agent session"
-          testId="toolbar-agent"
-          onClick={() => void startAgentSession(store)}
-        />
-        <Tool icon={Command} label="Actions" tip={`Actions: run a command or jump to a file (${shortcutLabel('Mod+p', p)})`} onClick={() => openFuzzy()} />
-        <Tool icon={Search} label="Search" tip={`Search the commit history (${shortcutLabel('Mod+F', p)})`} onClick={() => requestGraphSearch()} />
+        {rightCollapsed ? (
+          <span className="og-tool">
+            <button
+              ref={overflowButtonRef}
+              type="button"
+              className={cx('og-tool__main', overflowMenuOpen && 'og-tool__main--active')}
+              aria-label="More"
+              aria-haspopup="menu"
+              aria-expanded={overflowMenuOpen}
+              data-tip="More tools"
+              data-testid="toolbar-right-overflow"
+              onClick={toggleOverflowMenu}
+            >
+              <span className="og-tool__label">More</span>
+              <Ellipsis className="og-tool__icon" aria-hidden />
+            </button>
+          </span>
+        ) : (
+          <div className="og-toolbar__end-actions" ref={actionsRef}>
+            {rightTools.map((tool) => (
+              <Tool
+                key={tool.id}
+                icon={tool.icon}
+                label={tool.label}
+                tip={tool.tip}
+                active={tool.active}
+                testId={tool.testId}
+                onClick={tool.onClick}
+              />
+            ))}
+          </div>
+        )}
       </div>
     </div>
   )

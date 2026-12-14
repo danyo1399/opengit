@@ -225,6 +225,14 @@
 .og-toolbar__end {
   justify-content: flex-end;
   gap: 4px;
+  overflow: hidden;
+}
+
+.og-toolbar__end-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
 }
 
 .og-toolbar__crumb {
@@ -353,6 +361,7 @@
   position: relative;
   display: inline-flex;
   align-items: stretch;
+  flex: none;
 }
 
 .og-tool__main {
@@ -746,10 +755,18 @@
 .og-progress {
   display: flex;
   align-items: center;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
   gap: 8px;
   margin-right: 8px;
   color: var(--text-muted);
   font-size: var(--font-size-sm);
+}
+
+.og-progress > * {
+  flex: none;
 }
 
 .og-progress__detail {
