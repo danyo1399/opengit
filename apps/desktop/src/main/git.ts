@@ -239,6 +239,31 @@ async function countUnpushed(
   return Number.isFinite(count) && count >= 0 ? count : 0
 }
 
+/** Memoized non-ancestor merge detection, keyed by repository root and the immutable target and tip SHAs. */
+const nonAncestorMergeCache = new Map<string, number | null>()
+const NON_ANCESTOR_MERGE_CACHE_LIMIT = 2000
+
+/**
+ * Number of the tip's unique commits that landed on `targetSha` via rebase, cherry-pick,
+ * or squash merge even though the tip itself is not an ancestor of the target, or `null`
+ * when nothing landed. Cached because a tip SHA and a target SHA are both immutable.
+ */
+async function landedMergeCommitCount(repo: core.Repo, targetSha: string, tipSha: string): Promise<number | null> {
+  const key = `${repo.rootDir}\u0000${targetSha}\u0000${tipSha}`
+  const cached = nonAncestorMergeCache.get(key)
+  if (cached !== undefined) return cached
+  let count: number | null = null
+  try {
+    const matches = await core.detectNonAncestorMerges(repo, targetSha, [tipSha])
+    count = matches.get(tipSha)?.unmergedCommitCount ?? null
+  } catch {
+    count = null
+  }
+  if (nonAncestorMergeCache.size >= NON_ANCESTOR_MERGE_CACHE_LIMIT) nonAncestorMergeCache.clear()
+  nonAncestorMergeCache.set(key, count)
+  return count
+}
+
 export function createGitApi(context: GitApiContext): GitApi {
   const repo = (repoPath: string) => context.repos.get(repoPath)
   /** Forward `--progress` output of a repository's network operations. */
@@ -354,8 +379,23 @@ export function createGitApi(context: GitApiContext): GitApi {
                 }
               }
             }
+          } else {
+            // A squashed or rebased branch is never an ancestor of the target, so compare
+            // what landed on each target ref by commit identity instead of by ancestry.
+            for (const targetRef of uniqueTargets) {
+              const targetSha = defaultBranch.refShas.get(targetRef)
+              if (!targetSha || targetSha === sha) continue
+              const landed = await landedMergeCommitCount(current, targetSha, sha)
+              if (landed === null) continue
+              mergedIntoDefault = true
+              if (landed > 0) hasMergedCommits = true
+              break
+            }
           }
         }
+        // A branch merged by squash or rebase keeps its original commits, which are not
+        // ancestors of the default branch, so its "unpushed" count would be misleading.
+        if (mergedIntoDefault) unpushed = 0
 
         return {
           path: wtPath,

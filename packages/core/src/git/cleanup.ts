@@ -33,16 +33,17 @@ interface TipInfo {
   isMerge: boolean
 }
 
-interface MatchInfo {
-  matchKind: MergedBranchMatch
-  unmergedCommitCount: number
-}
-
 interface PendingPatchCheck {
   sha: Sha
   mergeBase: Sha
   branchCommits: Sha[]
   targetCommits: Sha[]
+}
+
+/** How a branch tip that is not an ancestor of the target was matched against it. */
+export interface NonAncestorMergeMatch {
+  matchKind: Exclude<MergedBranchMatch, 'ancestor'>
+  unmergedCommitCount: number
 }
 
 function parseNulRecords(out: string, width: number): string[][] {
@@ -142,6 +143,109 @@ async function treeOfCommit(repo: Repo, sha: Sha): Promise<Sha | null> {
   })
   const tree = out.stdout.trim()
   return out.exitCode === 0 && tree !== '' ? tree : null
+}
+
+async function tipInfoOfCommit(repo: Repo, sha: Sha): Promise<TipInfo | null> {
+  const out = await repo.run(['show', '-s', '--format=%T%n%P', '--end-of-options', sha], { allowFailure: true })
+  if (out.exitCode !== 0) return null
+  const [tree = '', parents = ''] = out.stdout.trimEnd().split('\n')
+  if (!tree) return null
+  return { tree, isMerge: parents.trim().includes(' ') }
+}
+
+/**
+ * For branch tips that are not reachable from `targetSha`, detect those whose commits
+ * landed in the target anyway: merge-tip identical-tree equivalence (for pull-merges
+ * or back-merges with identical trees), per-commit patch-ID equivalence (rebased or
+ * cherry-picked branches, `patch-id`), or combined diff patch-ID equivalence
+ * (squash-merged branches, `squash`). Returns matches keyed by tip SHA; tips without
+ * an equivalence are omitted.
+ */
+export async function detectNonAncestorMerges(
+  repo: Repo,
+  targetSha: Sha,
+  tips: readonly Sha[],
+  options: { maxTargetCommits?: number; tipInfoBySha?: ReadonlyMap<Sha, TipInfo> } = {},
+): Promise<Map<Sha, NonAncestorMergeMatch>> {
+  const matches = new Map<Sha, NonAncestorMergeMatch>()
+  const uniqueTips = [...new Set(tips)]
+  if (uniqueTips.length === 0) return matches
+
+  const maxTargetCommits =
+    options.maxTargetCommits === undefined ? DEFAULT_MAX_TARGET_COMMITS : Math.max(0, Math.trunc(options.maxTargetCommits))
+
+  const inspected = await mapConcurrent(uniqueTips, UNMERGED_INSPECT_CONCURRENCY, async (sha): Promise<PendingPatchCheck | null> => {
+    const mb = await mergeBase(repo, targetSha, sha)
+    if (mb === null) return null
+
+    const tipInfo = options.tipInfoBySha?.get(sha) ?? (await tipInfoOfCommit(repo, sha))
+    if (tipInfo?.isMerge && tipInfo.tree !== '') {
+      const mbTree = await treeOfCommit(repo, mb)
+      if (mbTree !== null && mbTree === tipInfo.tree) {
+        matches.set(sha, { matchKind: 'patch-id', unmergedCommitCount: 0 })
+        return null
+      }
+    }
+
+    const branchCommits = await listRevRange(repo, `${targetSha}..${sha}`, { noMerges: true })
+    if (branchCommits.length === 0) return null
+
+    const targetListArgs = [
+      'rev-list',
+      '--no-merges',
+      ...(maxTargetCommits > 0 ? [`--max-count=${maxTargetCommits}`] : []),
+      '--end-of-options',
+      `${sha}..${targetSha}`,
+    ]
+    const targetOut = await repo.run(targetListArgs)
+    const targetCommits = targetOut.stdout.split('\n').filter((line) => line !== '')
+    if (targetCommits.length === 0) return null
+
+    return { sha, mergeBase: mb, branchCommits, targetCommits }
+  })
+
+  const pending = inspected.filter((item): item is PendingPatchCheck => item !== null)
+  if (pending.length === 0) return matches
+
+  const patchIdBySha = new Map<Sha, string | null>()
+  const allBranchCommits = pending.flatMap((item) => item.branchCommits)
+  await computeCommitPatchIds(repo, allBranchCommits, patchIdBySha)
+
+  const viable = pending.filter(
+    (item) =>
+      item.branchCommits.every((c) => Boolean(patchIdBySha.get(c))) || item.branchCommits.length > 1,
+  )
+  if (viable.length === 0) return matches
+
+  const allTargetCommits = viable.flatMap((item) => item.targetCommits)
+  await computeCommitPatchIds(repo, allTargetCommits, patchIdBySha)
+
+  await mapConcurrent(viable, UNMERGED_INSPECT_CONCURRENCY, async (item) => {
+    const targetPatchIds = new Set<string>()
+    for (const tc of item.targetCommits) {
+      const pid = patchIdBySha.get(tc)
+      if (pid) targetPatchIds.add(pid)
+    }
+    if (targetPatchIds.size === 0) return
+
+    const allCommitsApplied = item.branchCommits.every((bc) => {
+      const pid = patchIdBySha.get(bc)
+      return Boolean(pid && targetPatchIds.has(pid))
+    })
+    if (allCommitsApplied) {
+      matches.set(item.sha, { matchKind: 'patch-id', unmergedCommitCount: item.branchCommits.length })
+      return
+    }
+
+    if (item.branchCommits.length > 1) {
+      const combinedPid = await computeDiffPatchId(repo, item.mergeBase, item.sha)
+      if (combinedPid && targetPatchIds.has(combinedPid)) {
+        matches.set(item.sha, { matchKind: 'squash', unmergedCommitCount: item.branchCommits.length })
+      }
+    }
+  })
+
+  return matches
 }
 
 /**
@@ -245,100 +349,26 @@ export async function findMergedBranches(
   }
 
   const candidateBranches = branches.filter((b) => fullRefOf(b) !== targetFullRef)
-  const matchBySha = new Map<Sha, MatchInfo>()
   const unmergedCandidates: Branch[] = []
 
   for (const b of candidateBranches) {
-    const fullRef = fullRefOf(b)
-    if (ancestorRefs.has(fullRef)) {
-      matchBySha.set(b.sha, { matchKind: 'ancestor', unmergedCommitCount: 0 })
-    } else {
-      unmergedCandidates.push(b)
-    }
+    if (!ancestorRefs.has(fullRefOf(b))) unmergedCandidates.push(b)
   }
 
-  const uniqueUnmergedShas = [...new Set(unmergedCandidates.map((b) => b.sha))]
-  if (uniqueUnmergedShas.length > 0) {
-    const maxTargetCommits =
-      options.maxTargetCommits === undefined ? DEFAULT_MAX_TARGET_COMMITS : Math.max(0, Math.trunc(options.maxTargetCommits))
-
-    const inspected = await mapConcurrent(uniqueUnmergedShas, UNMERGED_INSPECT_CONCURRENCY, async (sha): Promise<PendingPatchCheck | null> => {
-      const mb = await mergeBase(repo, targetSha, sha)
-      if (mb === null) return null
-
-      const tipInfo = tipInfoBySha.get(sha)
-      if (tipInfo?.isMerge && tipInfo.tree !== '') {
-        const mbTree = await treeOfCommit(repo, mb)
-        if (mbTree !== null && mbTree === tipInfo.tree) {
-          matchBySha.set(sha, { matchKind: 'patch-id', unmergedCommitCount: 0 })
-          return null
-        }
-      }
-
-      const branchCommits = await listRevRange(repo, `${targetSha}..${sha}`, { noMerges: true })
-      if (branchCommits.length === 0) return null
-
-      const targetListArgs = [
-        'rev-list',
-        '--no-merges',
-        ...(maxTargetCommits > 0 ? [`--max-count=${maxTargetCommits}`] : []),
-        '--end-of-options',
-        `${sha}..${targetSha}`,
-      ]
-      const targetOut = await repo.run(targetListArgs)
-      const targetCommits = targetOut.stdout.split('\n').filter((line) => line !== '')
-      if (targetCommits.length === 0) return null
-
-      return { sha, mergeBase: mb, branchCommits, targetCommits }
-    })
-
-    const pending = inspected.filter((item): item is PendingPatchCheck => item !== null)
-    if (pending.length > 0) {
-      const patchIdBySha = new Map<Sha, string | null>()
-      const allBranchCommits = pending.flatMap((item) => item.branchCommits)
-      await computeCommitPatchIds(repo, allBranchCommits, patchIdBySha)
-
-      const viable = pending.filter(
-        (item) =>
-          item.branchCommits.every((c) => Boolean(patchIdBySha.get(c))) || item.branchCommits.length > 1,
-      )
-
-      if (viable.length > 0) {
-        const allTargetCommits = viable.flatMap((item) => item.targetCommits)
-        await computeCommitPatchIds(repo, allTargetCommits, patchIdBySha)
-
-        await mapConcurrent(viable, UNMERGED_INSPECT_CONCURRENCY, async (item) => {
-          const targetPatchIds = new Set<string>()
-          for (const tc of item.targetCommits) {
-            const pid = patchIdBySha.get(tc)
-            if (pid) targetPatchIds.add(pid)
-          }
-          if (targetPatchIds.size === 0) return
-
-          const allCommitsApplied = item.branchCommits.every((bc) => {
-            const pid = patchIdBySha.get(bc)
-            return Boolean(pid && targetPatchIds.has(pid))
-          })
-          if (allCommitsApplied) {
-            matchBySha.set(item.sha, { matchKind: 'patch-id', unmergedCommitCount: item.branchCommits.length })
-            return
-          }
-
-          if (item.branchCommits.length > 1) {
-            const combinedPid = await computeDiffPatchId(repo, item.mergeBase, item.sha)
-            if (combinedPid && targetPatchIds.has(combinedPid)) {
-              matchBySha.set(item.sha, { matchKind: 'squash', unmergedCommitCount: item.branchCommits.length })
-            }
-          }
-        })
-      }
-    }
-  }
+  const nonAncestorMatches = await detectNonAncestorMerges(
+    repo,
+    targetSha,
+    unmergedCandidates.map((b) => b.sha),
+    {
+      tipInfoBySha,
+      ...(options.maxTargetCommits !== undefined ? { maxTargetCommits: options.maxTargetCommits } : {}),
+    },
+  )
 
   const matched: MergedBranchCandidate[] = []
   for (const b of candidateBranches) {
     const fullRef = fullRefOf(b)
-    const matchInfo = ancestorRefs.has(fullRef) ? { matchKind: 'ancestor' as const, unmergedCommitCount: 0 } : matchBySha.get(b.sha)
+    const matchInfo = ancestorRefs.has(fullRef) ? { matchKind: 'ancestor' as const, unmergedCommitCount: 0 } : nonAncestorMatches.get(b.sha)
     if (!matchInfo) continue
 
     const meta = tipMetaByRef.get(fullRef)

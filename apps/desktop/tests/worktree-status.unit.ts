@@ -605,6 +605,37 @@ describe('checkouts summary computation against a real git repository', () => {
     expect(topology.get('feat-empty-rebased')).toMatchObject({ mergedIntoDefault: true, hasMergedCommits: false })
     expect(topology.get('feat-reset')).toMatchObject({ mergedIntoDefault: true, hasMergedCommits: false })
 
+    // Squash-merged and cherry-picked branches are never ancestors of main; their commits
+    // still land there, so they must be detected as merged and settle.
+    const wtSquashed = join(root, 'wt-squashed')
+    const wtPicked = join(root, 'wt-picked')
+
+    runGit(mainDir, 'worktree', 'add', '-b', 'feat-squashed', wtSquashed)
+    writeFileSync(join(wtSquashed, 'squashed-a.txt'), 'a\n')
+    runGit(wtSquashed, 'add', 'squashed-a.txt')
+    runGit(wtSquashed, 'commit', '-m', 'Squashed part 1')
+    writeFileSync(join(wtSquashed, 'squashed-b.txt'), 'b\n')
+    runGit(wtSquashed, 'add', 'squashed-b.txt')
+    runGit(wtSquashed, 'commit', '-m', 'Squashed part 2')
+
+    runGit(mainDir, 'worktree', 'add', '-b', 'feat-picked', wtPicked)
+    writeFileSync(join(wtPicked, 'picked.txt'), 'picked\n')
+    runGit(wtPicked, 'add', 'picked.txt')
+    runGit(wtPicked, 'commit', '-m', 'Picked commit')
+
+    runGit(mainDir, 'merge', '--squash', 'feat-squashed')
+    runGit(mainDir, 'commit', '-m', 'Squash feat-squashed')
+    runGit(mainDir, 'cherry-pick', 'feat-picked')
+
+    const squashedTopology = new Map((await gitApi.checkouts(mainDir)).map((item) => [item.branch, item]))
+    const squashedSummary = squashedTopology.get('feat-squashed')!
+    expect(squashedSummary).toMatchObject({ mergedIntoDefault: true, hasMergedCommits: true, unpushed: 0 })
+    expect(isSettled(squashedSummary)).toBe(true)
+    expect(worktreeSettledIndicator(squashedSummary)?.kind).toBe('merged')
+    const pickedSummary = squashedTopology.get('feat-picked')!
+    expect(pickedSummary).toMatchObject({ mergedIntoDefault: true, hasMergedCommits: true, unpushed: 0 })
+    expect(isSettled(pickedSummary)).toBe(true)
+
     repos.close()
   })
 })

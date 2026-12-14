@@ -351,7 +351,7 @@ export interface CheckoutSummary {
   ignoredUntrackedCount: number
   /** Commits not present on the branch's upstream (or on the repo's default branch when there is no upstream). */
   unpushed: number
-  /** True when the checkout's branch/HEAD has no commits missing from (or is) the repo's default branch. */
+  /** True when the checkout's branch/HEAD has no commits missing from (or is) the repo's default branch, including branches squashed or rebased into it. */
   mergedIntoDefault: boolean
   /**
    * True when a non-default checkout actually has commits of its own that were merged into the default branch.

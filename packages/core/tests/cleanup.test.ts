@@ -1,7 +1,7 @@
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import { describe, expect, it, onTestFinished } from 'vitest'
-import { findMergedBranches } from '../src/git/cleanup'
+import { findMergedBranches, detectNonAncestorMerges } from '../src/git/cleanup'
 import { GitError } from '../src/git/repo'
 import { createTempRepo, type TestRepo } from './helpers'
 
@@ -425,5 +425,65 @@ describe('findMergedBranches', () => {
     expect(byName.has('evil-merge')).toBe(false)
     expect(byName.has('gitlink-merge')).toBe(false)
     expect(byName.has('pull-then-empty')).toBe(false)
+  })
+})
+
+describe('detectNonAncestorMerges', () => {
+  it('detects squashed and cherry-picked tips and ignores tips whose commits did not land', async () => {
+    const r = await createTempRepo()
+    await r.write('base.txt', 'base\n')
+    await r.commit('base')
+
+    // A multi-commit branch that will be squash-merged into main.
+    await r.git(['checkout', '-q', '-b', 'squashed'])
+    await r.write('a.txt', 'a\n')
+    await r.commit('squash part 1')
+    await r.write('b.txt', 'b\n')
+    await r.commit('squash part 2')
+
+    // A single-commit branch whose commit lands on main via cherry-pick.
+    await r.git(['checkout', '-q', 'main'])
+    await r.git(['checkout', '-q', '-b', 'picked'])
+    await r.write('p.txt', 'p\n')
+    await r.commit('picked commit')
+
+    // A branch whose commits never land on main.
+    await r.git(['checkout', '-q', 'main'])
+    await r.git(['checkout', '-q', '-b', 'unmerged'])
+    await r.write('u.txt', 'u\n')
+    await r.commit('unmerged commit')
+
+    await r.git(['checkout', '-q', 'main'])
+    // Land a distinct commit first so the cherry-pick cannot collide with the original commit's SHA.
+    await r.write('main-ahead.txt', 'main\n')
+    await r.commit('advance main')
+    await r.git(['cherry-pick', 'picked'])
+    await r.git(['merge', '--squash', 'squashed'])
+    await r.commit('Squash squashed')
+
+    const tips = new Map<string, string>()
+    for (const name of ['squashed', 'picked', 'unmerged']) {
+      const out = await r.git(['rev-parse', name])
+      tips.set(name, out.trim())
+    }
+
+    const targetSha = await r.git(['rev-parse', 'main'])
+    const matches = await detectNonAncestorMerges(r.repo, targetSha.trim(), [
+      tips.get('squashed')!,
+      tips.get('picked')!,
+      tips.get('unmerged')!,
+    ])
+
+    expect(matches.get(tips.get('squashed')!)).toEqual({ matchKind: 'squash', unmergedCommitCount: 2 })
+    expect(matches.get(tips.get('picked')!)).toEqual({ matchKind: 'patch-id', unmergedCommitCount: 1 })
+    expect(matches.has(tips.get('unmerged')!)).toBe(false)
+  })
+
+  it('returns an empty map for no tips', async () => {
+    const r = await createTempRepo()
+    await r.write('base.txt', 'base\n')
+    await r.commit('base')
+    const targetSha = (await r.git(['rev-parse', 'main'])).trim()
+    expect(await detectNonAncestorMerges(r.repo, targetSha, [])).toEqual(new Map())
   })
 })
