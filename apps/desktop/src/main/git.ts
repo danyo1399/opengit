@@ -89,12 +89,24 @@ interface ResolvedDefaultBranch {
 
 /** Resolve the repository's default branch (remote tracking ref and/or local branch) for unpushed and merged checks. */
 async function resolveDefaultBranch(repo: core.Repo, worktrees: readonly Worktree[]): Promise<ResolvedDefaultBranch | null> {
-  const remoteList = await repo.run(['remote'], { allowFailure: true })
-  const remotes = remoteList.exitCode === 0 ? remoteList.stdout.split('\n').map((line) => line.trim()).filter(Boolean) : []
-  const defaultRemote = remotes.includes('origin') ? 'origin' : remotes[0]
+  const [override, listedRemotes] = await Promise.all([
+    core.getDefaultBranchOverride(repo),
+    core.listRemotes(repo).catch(() => []),
+  ])
+  const orderedRemotes = [...listedRemotes]
+    .sort((a, b) => {
+      if (a.isDefault !== b.isDefault) return a.isDefault ? -1 : 1
+      if (a.name === 'origin') return -1
+      if (b.name === 'origin') return 1
+      return a.name.localeCompare(b.name)
+    })
+    .map((remote) => remote.name)
+  const defaultRemote = orderedRemotes[0] ?? null
 
   let name: string | null = null
+  let remoteName: string | null = defaultRemote
   let remoteRef: string | null = null
+  let localRef: string | null = null
   const shas = new Set<string>()
   const refShas = new Map<string, string>()
 
@@ -105,51 +117,69 @@ async function resolveDefaultBranch(repo: core.Repo, worktrees: readonly Worktre
     return true
   }
 
-  if (defaultRemote) {
-    const symbolic = await core.getDefaultBranch(repo, defaultRemote)
-    if (symbolic) {
-      const candidateRef = `refs/remotes/${defaultRemote}/${symbolic}`
+  if (override) {
+    for (const remote of orderedRemotes) {
+      const candidateRef = `refs/remotes/${remote}/${override}`
       if (remember(candidateRef, await core.revParse(repo, candidateRef))) {
-        name = symbolic
+        name = override
+        remoteName = remote
         remoteRef = candidateRef
+        break
       }
     }
-    if (!remoteRef) {
-      for (const candidate of ['main', 'master']) {
-        const candidateRef = `refs/remotes/${defaultRemote}/${candidate}`
+    const localCandidateRef = `refs/heads/${override}`
+    if (remember(localCandidateRef, await core.revParse(repo, localCandidateRef))) {
+      name = override
+      localRef = localCandidateRef
+    }
+  }
+
+  if (!name) {
+    if (defaultRemote) {
+      const symbolic = await core.getDefaultBranch(repo, defaultRemote)
+      if (symbolic) {
+        const candidateRef = `refs/remotes/${defaultRemote}/${symbolic}`
         if (remember(candidateRef, await core.revParse(repo, candidateRef))) {
-          name = candidate
+          name = symbolic
           remoteRef = candidateRef
-          break
+        }
+      }
+      if (!remoteRef) {
+        for (const candidate of ['main', 'master']) {
+          const candidateRef = `refs/remotes/${defaultRemote}/${candidate}`
+          if (remember(candidateRef, await core.revParse(repo, candidateRef))) {
+            name = candidate
+            remoteRef = candidateRef
+            break
+          }
+        }
+      }
+    }
+
+    const localCandidates = name ? [name] : ['main', 'master']
+    for (const candidate of localCandidates) {
+      const candidateRef = `refs/heads/${candidate}`
+      if (remember(candidateRef, await core.revParse(repo, candidateRef))) {
+        if (!name) name = candidate
+        localRef = candidateRef
+        break
+      }
+    }
+
+    if (!name) {
+      const mainBranch = worktrees.find((worktree) => worktree.isMain)?.branch
+      if (mainBranch) {
+        const candidateRef = `refs/heads/${mainBranch}`
+        if (remember(candidateRef, await core.revParse(repo, candidateRef))) {
+          name = mainBranch
+          localRef = candidateRef
         }
       }
     }
   }
 
-  let localRef: string | null = null
-  const localCandidates = name ? [name] : ['main', 'master']
-  for (const candidate of localCandidates) {
-    const candidateRef = `refs/heads/${candidate}`
-    if (remember(candidateRef, await core.revParse(repo, candidateRef))) {
-      if (!name) name = candidate
-      localRef = candidateRef
-      break
-    }
-  }
-
-  if (!name) {
-    const mainBranch = worktrees.find((worktree) => worktree.isMain)?.branch
-    if (mainBranch) {
-      const candidateRef = `refs/heads/${mainBranch}`
-      if (remember(candidateRef, await core.revParse(repo, candidateRef))) {
-        name = mainBranch
-        localRef = candidateRef
-      }
-    }
-  }
-
   if (!name || (!remoteRef && !localRef)) return null
-  return { name, remoteName: defaultRemote ?? null, remoteRef, localRef, shas, refShas }
+  return { name, remoteName, remoteRef, localRef, shas, refShas }
 }
 
 interface ReflogEntry {
@@ -476,6 +506,8 @@ export function createGitApi(context: GitApiContext): GitApi {
     canFastForward: async (p, branch, to) => core.canFastForward(await repo(p), branch, to),
     fastForward: async (p, branch, to) => core.fastForward(await repo(p), branch, to),
     defaultBranch: async (p, remote) => core.getDefaultBranch(await repo(p), remote),
+    defaultBranchOverride: async (p) => core.getDefaultBranchOverride(await repo(p)),
+    setDefaultBranchOverride: async (p, branch) => core.setDefaultBranchOverride(await repo(p), branch),
     branchBase: async (p, branch) => core.getBranchBase(await repo(p), branch),
     findMergedBranches: async (p, target, options) => core.findMergedBranches(await repo(p), target, options),
 

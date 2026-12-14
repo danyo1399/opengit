@@ -122,6 +122,23 @@
   gap: 10px;
 }
 
+.og-pref__default-branch {
+  width: 100%;
+  max-width: 320px;
+  justify-content: flex-end;
+}
+
+.og-pref__default-branch .og-field {
+  flex: 1;
+  min-width: 0;
+}
+
+.og-pref__warning {
+  margin-top: 4px;
+  color: var(--warning);
+  font-size: var(--font-size-xs);
+}
+
 .og-pref__release-link {
   display: inline-flex;
   align-items: center;

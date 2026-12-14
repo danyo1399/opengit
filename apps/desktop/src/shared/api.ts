@@ -350,6 +350,8 @@ export interface GitApi {
   canFastForward(repoPath: string, branch: string, to: string): Promise<boolean>
   fastForward(repoPath: string, branch: string, to: string): Promise<boolean>
   defaultBranch(repoPath: string, remote: string): Promise<string | null>
+  defaultBranchOverride(repoPath: string): Promise<string | null>
+  setDefaultBranchOverride(repoPath: string, branch: string | null): Promise<void>
   branchBase(repoPath: string, branch: string): Promise<string | null>
   findMergedBranches(repoPath: string, target: string, options?: FindMergedBranchesOptions): Promise<MergedBranchesResult>
 

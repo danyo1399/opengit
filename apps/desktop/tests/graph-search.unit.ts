@@ -30,6 +30,7 @@ const apiMock = {
     worktrees: vi.fn(async () => []),
     submodules: vi.fn(async () => []),
     gitflowConfig: vi.fn(async () => null),
+    defaultBranchOverride: vi.fn(async () => null),
     log: vi.fn(async (): Promise<Commit[]> => []),
     searchCommits: vi.fn(async (): Promise<Commit[]> => []),
     branchBase: vi.fn(async () => null),

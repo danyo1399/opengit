@@ -640,3 +640,36 @@ export async function revertCommits(store: StoreApi<RepoState>, shas: readonly S
     notifyDone(`Reverted ${countLabel(ordered.length, 'commit')}`, `${currentBranch(store) ?? 'HEAD'} has a commit undoing each one.`)
   }
 }
+
+/** Refresh open repository stores matching `repoPath` or sharing `commonDir`. */
+export function refreshStoresForRepo(repoPath: string, commonDir?: string, excludeStore?: StoreApi<RepoState>): void {
+  const stores = Object.entries(useApp.getState().repoStores)
+  const resolvedCommonDir =
+    commonDir ??
+    stores.find(([openPath]) => samePath(openPath, repoPath))?.[1].getState().info?.commonDir
+  for (const [openPath, candidateStore] of stores) {
+    if (candidateStore === excludeStore) continue
+    const candidateCommonDir = candidateStore.getState().info?.commonDir
+    const matchesPath = samePath(openPath, repoPath)
+    const matchesCommon = Boolean(resolvedCommonDir && candidateCommonDir && samePath(candidateCommonDir, resolvedCommonDir))
+    if (matchesPath || matchesCommon) {
+      void candidateStore.getState().refresh('refs')
+    }
+  }
+}
+
+/** Set or clear (`null`) the per-repository default branch override and refresh open tabs. */
+export async function setDefaultBranchOverride(store: StoreApi<RepoState>, branch: string | null): Promise<void> {
+  const path = store.getState().path
+  const label = branch ? `Set default branch to ${branch}` : 'Clear default branch override'
+  const ok = await runOperation(store, label, async () => {
+    await api.git.setDefaultBranchOverride(path, branch)
+  })
+  if (!ok) return
+  refreshStoresForRepo(path, store.getState().info?.commonDir, store)
+  if (branch) {
+    toast('success', `Default branch set to "${branch}"`)
+  } else {
+    toast('success', 'Default branch override cleared', 'Using automatic detection.')
+  }
+}

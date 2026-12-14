@@ -14,7 +14,7 @@ import type {
   TargetConflictCheck,
   TargetConflictCheckOptions,
 } from '../types'
-import { getBranchBase, getDefaultBranch } from './branch'
+import { getBranchBase, getDefaultBranch, getDefaultBranchOverride } from './branch'
 import { getConfig } from './config'
 import { globMatchBranch, hasExplicitPositivePattern, matchesBaseBranchPatterns } from './conflictPatterns'
 import type { Repo, RunResult } from './repo'
@@ -130,14 +130,15 @@ async function revCount(repo: Repo, from: string, to: string): Promise<number> {
   return Number.isFinite(count) ? count : 0
 }
 
-function defaultBranchPriority(fullRef: string, remotesLongestFirst: readonly string[]): number {
+function defaultBranchPriority(fullRef: string, remotesLongestFirst: readonly string[], override?: string | null): number {
   const short = shortRefName(fullRef)
   const remote = remoteForRef(fullRef, remotesLongestFirst)
   const leaf = remote ? short.slice(remote.length + 1) : short
-  if (leaf === 'main') return 0
-  if (leaf === 'master') return 1
-  if (leaf === 'develop') return 2
-  return 3
+  if (override && leaf === override) return 0
+  if (leaf === 'main') return 1
+  if (leaf === 'master') return 2
+  if (leaf === 'develop') return 3
+  return 4
 }
 
 async function resolvePrBaseRef(
@@ -197,10 +198,11 @@ export async function checkTargetConflicts(
   const headExists = await repo.run(['rev-parse', '--verify', '--quiet', 'HEAD'], { allowFailure: true })
   if (headExists.exitCode !== 0) return null
 
-  const [remoteList, currentRemote, currentMerge] = await Promise.all([
+  const [remoteList, currentRemote, currentMerge, defaultBranchOverride] = await Promise.all([
     repo.run(['remote'], { allowFailure: true }),
     getConfig(repo, `branch.${currentBranch}.remote`),
     getConfig(repo, `branch.${currentBranch}.merge`),
+    getDefaultBranchOverride(repo),
   ])
   const remotes =
     remoteList.exitCode === 0
@@ -272,7 +274,9 @@ export async function checkTargetConflicts(
             return true
           })
           .sort((a, b) => {
-            const prioDiff = defaultBranchPriority(a, remotesLongestFirst) - defaultBranchPriority(b, remotesLongestFirst)
+            const prioDiff =
+              defaultBranchPriority(a, remotesLongestFirst, defaultBranchOverride) -
+              defaultBranchPriority(b, remotesLongestFirst, defaultBranchOverride)
             if (prioDiff !== 0) return prioDiff
             const aRemote = a.startsWith('refs/remotes/') ? 0 : 1
             const bRemote = b.startsWith('refs/remotes/') ? 0 : 1
@@ -291,7 +295,9 @@ export async function checkTargetConflicts(
 
         ranked.sort((a, b) => {
           if (a.ahead !== b.ahead) return a.ahead - b.ahead
-          const prioDiff = defaultBranchPriority(a.ref, remotesLongestFirst) - defaultBranchPriority(b.ref, remotesLongestFirst)
+          const prioDiff =
+            defaultBranchPriority(a.ref, remotesLongestFirst, defaultBranchOverride) -
+            defaultBranchPriority(b.ref, remotesLongestFirst, defaultBranchOverride)
           if (prioDiff !== 0) return prioDiff
           const aRemote = a.ref.startsWith('refs/remotes/') ? 0 : 1
           const bRemote = b.ref.startsWith('refs/remotes/') ? 0 : 1
@@ -300,21 +306,44 @@ export async function checkTargetConflicts(
         })
         target = ranked[0]?.ref ?? null
       } else {
-        const orderedRemotes = remotes.includes('origin') ? ['origin', ...remotes.filter((r) => r !== 'origin')] : remotes
-        for (const remote of orderedRemotes) {
-          const symbolic = await getDefaultBranch(repo, remote)
-          const remoteCandidates = [
-            ...(symbolic ? [`refs/remotes/${remote}/${symbolic}`] : []),
-            `refs/remotes/${remote}/main`,
-            `refs/remotes/${remote}/master`,
-          ]
-          for (const candidate of remoteCandidates) {
+        const sortedRemotes = [...remotes].sort((a, b) => a.localeCompare(b))
+        const orderedRemotes = sortedRemotes.includes('origin') ? ['origin', ...sortedRemotes.filter((r) => r !== 'origin')] : sortedRemotes
+        if (defaultBranchOverride) {
+          for (const remote of orderedRemotes) {
+            const candidate = `refs/remotes/${remote}/${defaultBranchOverride}`
             if (existingRefs.has(candidate) && allowed(candidate)) {
               target = candidate
               break
             }
           }
-          if (target) break
+          if (!target) {
+            const localOverride = `refs/heads/${defaultBranchOverride}`
+            if (
+              localOverride !== selfRef &&
+              existingRefs.has(localOverride) &&
+              allowed(localOverride) &&
+              !isBackedByExcludedRemote(localOverride)
+            ) {
+              target = localOverride
+            }
+          }
+        }
+        if (!target) {
+          for (const remote of orderedRemotes) {
+            const symbolic = await getDefaultBranch(repo, remote)
+            const remoteCandidates = [
+              ...(symbolic ? [`refs/remotes/${remote}/${symbolic}`] : []),
+              `refs/remotes/${remote}/main`,
+              `refs/remotes/${remote}/master`,
+            ]
+            for (const candidate of remoteCandidates) {
+              if (existingRefs.has(candidate) && allowed(candidate)) {
+                target = candidate
+                break
+              }
+            }
+            if (target) break
+          }
         }
 
         if (!target) {

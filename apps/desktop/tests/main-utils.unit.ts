@@ -144,12 +144,18 @@ describe('classifyChange', () => {
     expect(classifyChange('.git/logs/HEAD')).toBe('head')
     expect(classifyChange('.git/refs/heads/main')).toBe('refs')
     expect(classifyChange('packed-refs')).toBe('refs')
+    expect(classifyChange('config')).toBe('refs')
+    expect(classifyChange('.git/config')).toBe('refs')
+    expect(classifyChange('config.worktree')).toBe('refs')
+    expect(classifyChange('.git/config.worktree')).toBe('refs')
+    expect(classifyChange('worktrees/wt-1/config.worktree')).toBe('refs')
     expect(classifyChange('.git/index')).toBe('index')
     expect(classifyChange('index.lock')).toBe('index')
   })
 
   it('treats everything else as a working tree change', () => {
     expect(classifyChange('src/app.ts')).toBe('worktree')
+    expect(classifyChange('src/config')).toBe('worktree')
     expect(classifyChange('docs/HEAD.md')).toBe('worktree')
     expect(classifyChange('refs.txt')).toBe('worktree')
     expect(classifyChange('')).toBe('worktree')

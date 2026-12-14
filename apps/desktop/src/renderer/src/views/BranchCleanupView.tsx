@@ -68,6 +68,7 @@ export function BranchCleanupView({ target }: { target?: string }) {
   const branches = useRepo((state) => state.branches)
   const remotes = useRepo((state) => state.remotes)
   const status = useRepo((state) => state.status)
+  const defaultBranchOverride = useRepo((state) => state.defaultBranchOverride)
   const now = useNow()
 
   const selectedTarget = target ?? ''
@@ -93,7 +94,10 @@ export function BranchCleanupView({ target }: { target?: string }) {
     return options
   }, [branches, current, selectedTarget])
 
-  const quickPicks = useMemo(() => defaultTargetQuickPicks(branches, current), [branches, current])
+  const quickPicks = useMemo(
+    () => defaultTargetQuickPicks(branches, current, defaultBranchOverride, remotes),
+    [branches, current, defaultBranchOverride, remotes],
+  )
 
   // Keep a branch fingerprint so external ref changes automatically trigger a fresh scan when a target is active.
   const branchesKey = useMemo(() => branches.map((b) => `${b.name}:${b.sha}`).join('\n'), [branches])
@@ -140,7 +144,7 @@ export function BranchCleanupView({ target }: { target?: string }) {
     return () => {
       cancelled = true
     }
-  }, [repoPath, selectedTarget, branchesKey, scanSeq])
+  }, [repoPath, selectedTarget, branchesKey, defaultBranchOverride, scanSeq])
 
   const allBranches = result?.branches ?? []
   const localCount = useMemo(() => allBranches.filter((b) => b.isLocal).length, [allBranches])
@@ -483,7 +487,11 @@ export function BranchCleanupView({ target }: { target?: string }) {
                             {item.isDefaultBranch && !item.isTargetCounterpart && (
                               <span
                                 className="og-badge"
-                                data-tip="Repository default branch — excluded from Select All for safety"
+                                data-tip={
+                                  defaultBranchOverride && item.shortName === defaultBranchOverride
+                                    ? 'Repository default branch (override) — excluded from Select All for safety'
+                                    : 'Repository default branch — excluded from Select All for safety'
+                                }
                               >
                                 Default
                               </span>

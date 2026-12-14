@@ -31,6 +31,7 @@ import {
   RefreshCw,
   Regex,
   Search,
+  Star,
   Tag,
   Trash2,
   X,
@@ -244,8 +245,10 @@ function LocalBranchRow({
   const store = useRepoStore()
   // A stopped rebase detaches HEAD, but its branch is still shown as the one checked out.
   const highlighted = branch.isCurrent || branch.name === useRepo(rebasingBranch)
+  const isDefaultOverride = useRepo((state) => state.defaultBranchOverride === branch.shortName)
   const tracking = branch.ahead > 0 || branch.behind > 0 ? aheadBehind(branch.ahead, branch.behind) : ''
   const baseHint = [
+    isDefaultOverride ? 'default branch override' : '',
     branch.upstream ? `tracks ${branch.upstream}` : 'no upstream',
     branch.ahead > 0 ? `${branch.ahead} ahead` : '',
     branch.behind > 0 ? `${branch.behind} behind` : '',
@@ -262,6 +265,7 @@ function LocalBranchRow({
     <div
       className={cx('og-row og-ref', highlighted && 'og-ref--current')}
       data-branch={branch.name}
+      data-default-override={isDefaultOverride ? 'true' : undefined}
       role="button"
       tabIndex={0}
       data-tip={hint}
@@ -284,6 +288,16 @@ function LocalBranchRow({
     >
       <span className="og-ref__dot" style={{ background: `var(--branch-${color})` }} />
       <span className="og-row__label og-truncate">{display}</span>
+      {isDefaultOverride && (
+        <span
+          className="og-ref__default"
+          data-testid="default-branch-indicator"
+          data-tip="Default branch override"
+          aria-label="Default branch override"
+        >
+          <Star aria-hidden />
+        </span>
+      )}
       {tracking && <span className="og-ref__ab">{tracking}</span>}
       {pullRequest && (
         <PullRequestPill
@@ -339,16 +353,21 @@ function RemoteBranchRow({
   forge?: Proposals | null
 }) {
   const store = useRepoStore()
+  const isDefaultOverride = useRepo((state) => state.defaultBranchOverride === branch.shortName)
   const reveal = () => {
     if (branch.sha) viewCommit(store, branch.sha)
   }
+  const tip = isDefaultOverride
+    ? `${branch.name} → ${shortSha(branch.sha)} · Default branch override · Double-click to checkout`
+    : `${branch.name} → ${shortSha(branch.sha)} · Double-click to checkout`
   return (
     <div
       className="og-row og-ref og-ref--remote"
       data-branch={branch.name}
+      data-default-override={isDefaultOverride ? 'true' : undefined}
       role="button"
       tabIndex={0}
-      data-tip={`${branch.name} → ${shortSha(branch.sha)} · Double-click to checkout`}
+      data-tip={tip}
       style={{ paddingLeft: indent ?? 28 }}
       onClick={reveal}
       onDoubleClick={(event) => {
@@ -368,6 +387,16 @@ function RemoteBranchRow({
     >
       <span className="og-ref__dot" style={{ background: `var(--branch-${color})` }} />
       <span className="og-row__label og-truncate">{label ?? branch.shortName}</span>
+      {isDefaultOverride && (
+        <span
+          className="og-ref__default"
+          data-testid="default-branch-indicator"
+          data-tip="Default branch override"
+          aria-label="Default branch override"
+        >
+          <Star aria-hidden />
+        </span>
+      )}
       {pullRequest && (
         <PullRequestPill pullRequest={pullRequest} variant="compact" onClick={() => openProposal(store, pullRequest, forge)} />
       )}

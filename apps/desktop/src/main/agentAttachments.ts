@@ -93,7 +93,8 @@ async function prepareCommitContext(cwd: string, attachment: Extract<AgentGitCon
 }
 
 async function findBaseBranch(repo: core.Repo, branchName: string, ref: string): Promise<{ name: string; mergeBase: string } | null> {
-  const [gitflow, remotes] = await Promise.all([
+  const [override, gitflow, remotes] = await Promise.all([
+    core.getDefaultBranchOverride(repo).catch(() => null),
     core.gitflowConfig(repo).catch(() => null),
     core.listRemotes(repo).catch(() => []),
   ])
@@ -119,6 +120,7 @@ async function findBaseBranch(repo: core.Repo, branchName: string, ref: string):
     seen.add(entry.name)
     candidates.push(entry)
   }
+  addCandidate(override ? { name: override } : null)
   addCandidate(gitflow?.develop ? { name: gitflow.develop } : null)
   for (const entry of remoteDefaults) addCandidate(entry)
   addCandidate(gitflow?.main ? { name: gitflow.main } : null)

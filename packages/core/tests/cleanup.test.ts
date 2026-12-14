@@ -487,3 +487,34 @@ describe('detectNonAncestorMerges', () => {
     expect(await detectNonAncestorMerges(r.repo, targetSha, [])).toEqual(new Map())
   })
 })
+
+describe('findMergedBranches with default branch override', () => {
+  it('marks overridden local and remote default branches as isDefaultBranch while keeping remote HEAD protected', async () => {
+    const r = await createTempRepo()
+    await addBareRemote(r)
+    await r.write('base.txt', 'base\n')
+    await r.commit('base')
+
+    await r.git(['checkout', '-q', '-b', 'develop'])
+    await r.write('dev.txt', 'dev\n')
+    await r.commit('dev commit')
+
+    await r.git(['checkout', '-q', '-b', 'release/1.0'])
+    await r.write('rel.txt', 'rel\n')
+    await r.commit('release commit')
+
+    await r.git(['push', '-q', '-u', 'origin', 'main'])
+    await r.git(['push', '-q', 'origin', 'develop'])
+    await r.git(['push', '-q', 'origin', 'release/1.0'])
+    await r.git(['remote', 'set-head', 'origin', 'main'])
+    await r.git(['config', '--local', 'opengit.defaultBranch', 'develop'])
+
+    const result = await findMergedBranches(r.repo, 'release/1.0')
+    const byName = new Map(result.branches.map((b) => [b.name, b]))
+
+    expect(byName.get('develop')?.isDefaultBranch).toBe(true)
+    expect(byName.get('origin/develop')?.isDefaultBranch).toBe(true)
+    expect(byName.get('main')?.isDefaultBranch).toBe(true)
+    expect(byName.get('origin/main')?.isDefaultBranch).toBe(true)
+  })
+})

@@ -1,5 +1,5 @@
 /** Pure helpers for merged-branch cleanup filtering, sorting, selection, and descriptions. */
-import type { Branch, MergedBranchCandidate, MergedBranchMatch } from '@opengit/core'
+import type { Branch, MergedBranchCandidate, MergedBranchMatch, Remote } from '@opengit/core'
 
 export type CleanupScope = 'all' | 'local' | 'remote'
 export type CleanupSortColumn = 'name' | 'location' | 'match' | 'date'
@@ -76,7 +76,12 @@ export function sortMergedBranches(
 }
 
 /** Choose up to 4 sensible quick-pick target branches from the repository's branches. */
-export function defaultTargetQuickPicks(branches: readonly Branch[], current: string | null): string[] {
+export function defaultTargetQuickPicks(
+  branches: readonly Branch[],
+  current: string | null,
+  defaultBranchOverride?: string | null,
+  remotes: readonly Remote[] = [],
+): string[] {
   const picked: string[] = []
   const seen = new Set<string>()
   const branchNames = new Set(branches.map((branch) => branch.name))
@@ -85,6 +90,25 @@ export function defaultTargetQuickPicks(branches: readonly Branch[], current: st
     if (!name || seen.has(name) || !branchNames.has(name)) return
     seen.add(name)
     picked.push(name)
+  }
+
+  const normalizedOverride = defaultBranchOverride?.trim().replace(/^refs\/heads\//, '') || null
+  if (normalizedOverride) {
+    const localOverride = branches.find((b) => b.isLocal && b.name === normalizedOverride)
+    if (localOverride) {
+      addIfPresent(localOverride.name)
+    } else {
+      const defaultRemotes = new Set(remotes.filter((remote) => remote.isDefault).map((remote) => remote.name))
+      const rank = (remote: string | undefined): number => {
+        if (remote && defaultRemotes.has(remote)) return 0
+        if (remote === 'origin') return 1
+        return 2
+      }
+      const remoteOverride = branches
+        .filter((b) => b.isRemote && b.shortName === normalizedOverride)
+        .sort((a, b) => rank(a.remote) - rank(b.remote) || a.name.localeCompare(b.name))[0]
+      if (remoteOverride) addIfPresent(remoteOverride.name)
+    }
   }
 
   for (const candidate of ['main', 'master', 'develop']) {

@@ -4,6 +4,13 @@ import { DEFAULT_SETTINGS } from '@shared/settings'
 
 const statusMock = vi.fn<() => Promise<WorkingTreeStatus>>()
 const stashesMock = vi.fn<() => Promise<Stash[]>>()
+const defaultBranchOverrideMock = vi.fn<() => Promise<string | null>>(async () => null)
+const branchBaseMock = vi.fn<() => Promise<string | null>>(async () => 'refs/heads/main')
+const checkTargetConflictsMock = vi.fn(async () => null)
+const refsMock = vi.fn(async () => [
+  { name: 'refs/heads/main', shortName: 'main', type: 'local' as const, sha: '1'.repeat(40) },
+  { name: 'refs/heads/develop', shortName: 'develop', type: 'local' as const, sha: '1'.repeat(40) },
+])
 
 vi.mock('@renderer/api/client', () => ({
   api: {
@@ -13,7 +20,7 @@ vi.mock('@renderer/api/client', () => ({
     git: {
       status: () => statusMock(),
       operation: vi.fn(async () => null),
-      refs: vi.fn(async () => []),
+      refs: () => refsMock(),
       branches: vi.fn(async () => []),
       tags: vi.fn(async () => []),
       remotes: vi.fn(async () => []),
@@ -21,8 +28,10 @@ vi.mock('@renderer/api/client', () => ({
       worktrees: vi.fn(async () => []),
       submodules: vi.fn(async () => []),
       gitflowConfig: vi.fn(async () => null),
+      defaultBranchOverride: () => defaultBranchOverrideMock(),
+      branchBase: () => branchBaseMock(),
       log: vi.fn(async () => []),
-      checkTargetConflicts: vi.fn(async () => null),
+      checkTargetConflicts: () => checkTargetConflictsMock(),
       detectOverlaps: vi.fn(async () => null),
     },
   },
@@ -99,5 +108,38 @@ describe('repoStore refresh', () => {
     await Promise.all([heavyRefresh, lightRefresh])
 
     expect(store.getState().stashes).toEqual([autostash])
+  })
+
+  it('invalidates cached branchBase and re-runs conflict checks when defaultBranchOverride changes', async () => {
+    const store = createRepoStore('/repo', () => ({ ...DEFAULT_SETTINGS, predictTargetConflicts: true }))
+    store.getState().setRefVisibility({ ...store.getState().refVisibility, auto: true })
+
+    statusMock.mockResolvedValue({
+      ...statusResult,
+      head: { type: 'branch', name: 'feat/test', sha },
+    })
+    stashesMock.mockResolvedValue([])
+    defaultBranchOverrideMock.mockResolvedValueOnce(null)
+    branchBaseMock.mockResolvedValueOnce('refs/heads/main')
+
+    await store.getState().refresh('refs')
+    expect(store.getState().defaultBranchOverride).toBeNull()
+    expect(store.getState().branchBase).toEqual({ branch: 'feat/test', ref: 'refs/heads/main' })
+    expect(branchBaseMock).toHaveBeenCalledTimes(1)
+    expect(checkTargetConflictsMock).toHaveBeenCalledTimes(1)
+
+    // A second refresh with unchanged override reuses cached branchBase.
+    defaultBranchOverrideMock.mockResolvedValueOnce(null)
+    await store.getState().refresh('refs')
+    expect(branchBaseMock).toHaveBeenCalledTimes(1)
+
+    // Changing defaultBranchOverride invalidates branchBase cache and triggers fresh branchBase + conflict check.
+    defaultBranchOverrideMock.mockResolvedValueOnce('develop')
+    branchBaseMock.mockResolvedValueOnce('refs/heads/develop')
+    await store.getState().refresh('refs')
+    expect(store.getState().defaultBranchOverride).toBe('develop')
+    expect(store.getState().branchBase).toEqual({ branch: 'feat/test', ref: 'refs/heads/develop' })
+    expect(branchBaseMock).toHaveBeenCalledTimes(2)
+    expect(checkTargetConflictsMock).toHaveBeenCalledTimes(3)
   })
 })

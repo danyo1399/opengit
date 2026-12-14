@@ -4,7 +4,7 @@
  */
 import type { Branch, Remote, Sha, Stash, Tag } from '@opengit/core'
 import type { StoreApi } from 'zustand'
-import { Cherry, ExternalLink, GitBranch, GitCompareArrows, GitPullRequest, MessageSquarePlus, Pin, PinOff, RotateCcw, Sparkles, Trash2, Undo2 } from 'lucide-react'
+import { Cherry, ExternalLink, GitBranch, GitCompareArrows, GitPullRequest, MessageSquarePlus, Pin, PinOff, RotateCcw, Sparkles, Star, StarOff, Trash2, Undo2 } from 'lucide-react'
 import type { RepoState } from '@renderer/state/repoStore'
 import { addBranchToChat, addCommitsToChat, addTagToChat, explainBranchChanges, explainTagChanges } from '@renderer/state/actions/chatContext'
 import { openBranchCompare, promptCompareBranches } from '@renderer/state/actions/compare'
@@ -53,6 +53,7 @@ import {
   resetTo,
   revertCommits,
   rewriteCommit,
+  setDefaultBranchOverride,
   setUpstream,
   squashCommits,
   startRebase,
@@ -306,6 +307,27 @@ async function pullRequestItems(store: StoreApi<RepoState>, branch: Branch): Pro
   ]
 }
 
+/** Set or clear the per-repository default branch override (`opengit.defaultBranch`). */
+function defaultBranchMenuItems(store: StoreApi<RepoState>, branch: Branch): MenuItem[] {
+  const isOverride = store.getState().defaultBranchOverride === branch.shortName
+  if (isOverride) {
+    return [
+      {
+        label: 'Clear default branch override',
+        icon: <StarOff />,
+        onSelect: () => void setDefaultBranchOverride(store, null),
+      },
+    ]
+  }
+  return [
+    {
+      label: 'Set as default branch',
+      icon: <Star />,
+      onSelect: () => void setDefaultBranchOverride(store, branch.shortName),
+    },
+  ]
+}
+
 /**
  * Menu for a local branch: what to do with the branch, and with the commit at its tip.
  * The current branch is pulled and pushed as the toolbar does it; another is checked out,
@@ -382,6 +404,8 @@ export async function localBranchMenu(store: StoreApi<RepoState>, branch: Branch
     { label: 'Explain branch changes…', icon: <Sparkles />, onSelect: () => explainBranchChanges(store, branch) },
     ...pullRequest,
     { type: 'separator' },
+    ...defaultBranchMenuItems(store, branch),
+    { type: 'separator' },
     { label: 'Apply patch…', onSelect: () => void applyPatchFile(store) },
     { label: 'Rename branch…', onSelect: () => void renameBranch(store, branch.name) },
     ...(linkedWorktree
@@ -429,6 +453,8 @@ export async function remoteBranchMenu(store: StoreApi<RepoState>, branch: Branc
     { type: 'separator' },
     { label: 'Add to chat', icon: <MessageSquarePlus />, onSelect: () => addBranchToChat(store, branch) },
     { label: 'Explain branch changes…', icon: <Sparkles />, onSelect: () => explainBranchChanges(store, branch) },
+    { type: 'separator' },
+    ...defaultBranchMenuItems(store, branch),
     { type: 'separator' },
     { label: 'Delete on remote…', danger: true, onSelect: () => void deleteBranch(store, branch.name) },
     { type: 'separator' },

@@ -125,6 +125,10 @@ describe('branchCleanup helpers', () => {
       makeBranch('origin/develop', true),
     ]
     expect(defaultTargetQuickPicks(branches, 'feat/other')).toEqual(['main', 'develop', 'feat/other', 'origin/main'])
+    expect(defaultTargetQuickPicks(branches, 'feat/other', 'develop')).toEqual(['develop', 'main', 'feat/other', 'origin/main'])
+    expect(
+      defaultTargetQuickPicks([makeBranch('main'), makeBranch('origin/staging', true)], null, 'staging'),
+    ).toEqual(['origin/staging', 'main'])
     expect(defaultTargetQuickPicks([makeBranch('topic-1'), makeBranch('origin/topic-1', true)], null)).toEqual([
       'topic-1',
       'origin/topic-1',

@@ -189,6 +189,7 @@ export function useRepoPullRequests(options?: { alwaysMerged?: boolean }): {
   const branches = useRepo((state) => state.branches)
   const refs = useRepo((state) => state.refs)
   const gitflow = useRepo((state) => state.gitflow)
+  const defaultBranchOverride = useRepo((state) => state.defaultBranchOverride)
   const worktrees = useRepo((state) => state.worktrees)
   const info = useRepo((state) => state.info)
   const rebasing = useRepo(rebasingBranch)
@@ -200,6 +201,7 @@ export function useRepoPullRequests(options?: { alwaysMerged?: boolean }): {
 
   const defaultBranchNames = useMemo(() => {
     const names = new Set(['main', 'master'])
+    if (defaultBranchOverride) names.add(defaultBranchOverride)
     if (gitflow?.develop) names.add(gitflow.develop)
     if (gitflow?.main) names.add(gitflow.main)
     for (const ref of refs) {
@@ -207,7 +209,7 @@ export function useRepoPullRequests(options?: { alwaysMerged?: boolean }): {
       if (target) names.add(target.shortName)
     }
     return [...names]
-  }, [refs, branches, gitflow])
+  }, [refs, branches, gitflow, defaultBranchOverride])
 
   const currentBranch = useMemo(
     () => branches.find((branch) => branch.isLocal && (branch.isCurrent || branch.name === rebasing)),

@@ -2,7 +2,8 @@
 status: implemented
 tags: ["#tools", "#branches", "#cleanup", "#patch-id", "#git"]
 created: 2026-12-13
-updated: 2026-12-14
+updated: 2026-12-15
+related: [docs/specs/default-branch-override.md]
 ---
 
 # Merged branch cleanup
@@ -41,7 +42,7 @@ The merged branch cleanup utility lets a user pick a target branch, scans all lo
 - **FR-8** — Matched branches must be displayed in a table showing branch name, location (local or remote name), match kind (`Merged`, `Patch ID`, or `Squashed`) with an explanatory tooltip, tip commit SHA/summary/author, and last updated timestamp, with column sorting and filtering by scope (`All`, `Local`, `Remote`) and multi-word text query.
 - **FR-9** — No candidate rows must be selected by default after scanning, and the delete action must remain disabled until the user explicitly selects at least one branch.
 - **FR-10** — Local branches currently checked out as `HEAD` or checked out in another linked worktree must be badged (`Current` or `In worktree`), have their selection checkbox disabled, and must not be deletable from the utility.
-- **FR-11** — Direct counterpart refs of the target branch (`Target upstream` / `Target local`) and repository default branches from `refs/remotes/*/HEAD` (`Default`) must be badged and excluded from the bulk **Select all** toggle, while remaining individually selectable when not checked out.
+- **FR-11** — Direct counterpart refs of the target branch (`Target upstream` / `Target local`) and repository default branches from `refs/remotes/*/HEAD` or any configured per-repository default branch override (`opengit.defaultBranch`, covering both local and remote-tracking refs of that name) (`Default`) must be badged and excluded from the bulk **Select all** toggle, while remaining individually selectable when not checked out.
 - **FR-12** — Triggering deletion must open a confirmation dialog listing every selected branch (with tip SHA and local/remote indicator) and displaying a prominent danger warning when any remote branch is included before deleting anything.
 - **FR-13** — Confirming deletion must delete only the user-selected branches — deleting selected local branches even when matched by patch ID or squash merge rather than direct ancestry, and deleting selected remote branches on their remote — while leaving all unselected branches untouched.
 - **FR-14** — If deleting one branch fails during a batch operation, deletion must proceed for the remaining selected branches, refresh the repository refs and cleanup table, and surface per-branch failure details in a warning or error toast.
@@ -85,7 +86,7 @@ The merged branch cleanup utility lets a user pick a target branch, scans all lo
 | FR-8 | Desktop unit tests (scope/text filtering, column sorting, match labels and tooltips) and Electron E2E test (table columns, scope toggles, text filter) |
 | FR-9 | Electron E2E test (no rows selected after scan; delete action remains disabled until at least one branch is selected) |
 | FR-10 | Core real-`git` tests (flags `HEAD` and linked-worktree branches) and desktop unit tests (marks checked-out branches non-deletable) |
-| FR-11 | Core real-`git` tests (flags default and target-counterpart branches) and desktop unit tests (excludes them from bulk select-all while keeping them deletable) |
+| FR-11 | Core real-`git` tests (flags remote `HEAD` default, overridden default, and target-counterpart branches) and desktop unit tests (excludes them from bulk select-all while keeping them deletable) |
 | FR-12 | Electron E2E test (confirmation dialog lists selected branches and displays remote deletion warning before deleting) |
 | FR-13 | Electron E2E test (deletes only selected local and remote branches in Git; unselected branches remain intact locally and on the remote) |
 | FR-14 | Manual / code review check of batch deletion (continues remaining branches on error, refreshes refs, surfaces per-branch failure toast) |

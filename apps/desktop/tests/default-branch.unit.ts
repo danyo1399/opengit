@@ -1,6 +1,15 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import type { Branch, GitflowConfig, Ref, Remote } from '@opengit/core'
-import { defaultBranchName, remoteHeadBranch } from '../src/shared/defaultBranch'
+import { defaultBranchName, describeDefaultBranch, remoteHeadBranch } from '../src/shared/defaultBranch'
+
+vi.mock('@renderer/state/appStore', () => ({ useApp: { getState: () => ({ settings: { ai: {} } }) } }))
+vi.mock('@renderer/state/forge', () => ({ forgeOf: vi.fn(), isGitHub: vi.fn(() => false) }))
+vi.mock('@renderer/state/uiStore', () => ({ toast: vi.fn() }))
+vi.mock('@renderer/ui/prompt', () => ({ prompt: vi.fn() }))
+vi.mock('@renderer/ui/confirm', () => ({ confirm: vi.fn() }))
+vi.mock('@renderer/api/client', () => ({ api: {}, errorMessage: (e: Error) => e.message }))
+
+const { resolvePullRequestBaseBranch } = await import('../src/renderer/src/state/actions/github')
 
 const local = (name: string, overrides: Partial<Branch> = {}): Branch => ({
   name,
@@ -123,5 +132,132 @@ describe('defaultBranchName', () => {
     expect(defaultBranchName({ branches: [local('master')], refs: [], gitflow: null })).toBe('master')
     expect(defaultBranchName({ branches: [local('release/1.0', { isCurrent: true })], refs: [], gitflow: null })).toBe('release/1.0')
     expect(defaultBranchName({ branches: [], refs: [], gitflow: null })).toBeUndefined()
+  })
+
+  it('honors defaultBranchOverride ahead of Gitflow develop and remote HEAD', () => {
+    const branches = [local('main'), local('develop'), local('release/next'), tracking('origin', 'main')]
+    const refs = [remoteHead('origin', 'sha-main', 'main')]
+    expect(
+      defaultBranchName({
+        branches,
+        refs,
+        gitflow: gitflow('develop'),
+        defaultBranchOverride: 'release/next',
+      }),
+    ).toBe('release/next')
+  })
+
+  it('handles remote-only, localOnly, exclude, multiple remotes, and stale overrides cleanly', () => {
+    const branches = [
+      local('main', { isCurrent: true }),
+      tracking('backup', 'trunk', 'sha-backup'),
+      tracking('origin', 'trunk', 'sha-origin'),
+      tracking('upstream', 'trunk', 'sha-upstream'),
+    ]
+    const refs = [remoteHead('origin', 'sha-main', 'main')]
+
+    // Remote-only override follows remote priority and skips when localOnly is true.
+    expect(defaultBranchName({ branches, refs, gitflow: null, defaultBranchOverride: 'trunk' })).toBe('origin/trunk')
+    expect(
+      defaultBranchName({
+        branches,
+        refs,
+        remotes: [remoteInfo('backup'), remoteInfo('origin'), remoteInfo('upstream', true)],
+        gitflow: null,
+        defaultBranchOverride: 'trunk',
+      }),
+    ).toBe('upstream/trunk')
+    expect(defaultBranchName({ branches, refs, gitflow: null, defaultBranchOverride: 'trunk' }, { localOnly: true })).toBe('main')
+
+    // Excluded override falls through to next candidate.
+    expect(
+      defaultBranchName(
+        { branches: [local('develop'), local('main')], refs, gitflow: null, defaultBranchOverride: 'develop' },
+        { exclude: 'develop' },
+      ),
+    ).toBe('main')
+
+    // Empty, whitespace, refs/heads/-prefixed, or missing overrides fall back silently.
+    expect(defaultBranchName({ branches: [local('main'), local('develop')], refs, gitflow: null, defaultBranchOverride: '  refs/heads/develop  ' })).toBe('develop')
+    expect(defaultBranchName({ branches, refs, gitflow: null, defaultBranchOverride: '   ' })).toBe('main')
+    expect(defaultBranchName({ branches, refs, gitflow: null, defaultBranchOverride: 'nonexistent' })).toBe('main')
+  })
+})
+
+describe('describeDefaultBranch', () => {
+  it('reports active overrides, stale overrides with fallback, and automatic sources', () => {
+    const branches = [local('main'), local('develop'), tracking('origin', 'main')]
+    const refs = [remoteHead('origin', 'sha-main', 'main')]
+
+    expect(describeDefaultBranch({ branches, refs, gitflow: null, defaultBranchOverride: 'develop' })).toEqual({
+      branch: 'develop',
+      source: 'override',
+      override: 'develop',
+      overrideStale: false,
+      autoBranch: 'main',
+      autoSource: 'remote-head',
+    })
+
+    expect(describeDefaultBranch({ branches, refs, gitflow: null, defaultBranchOverride: 'deleted' })).toEqual({
+      branch: 'main',
+      source: 'remote-head',
+      override: 'deleted',
+      overrideStale: true,
+      autoBranch: 'main',
+      autoSource: 'remote-head',
+    })
+
+    expect(describeDefaultBranch({ branches, refs, gitflow: gitflow('develop'), defaultBranchOverride: null })).toEqual({
+      branch: 'develop',
+      source: 'gitflow',
+      override: null,
+      overrideStale: false,
+      autoBranch: 'develop',
+      autoSource: 'gitflow',
+    })
+  })
+})
+
+describe('resolvePullRequestBaseBranch', () => {
+  it('lets explicit override win over Gitflow and remote HEAD while respecting explicit options.into', () => {
+    const state = {
+      branches: [local('main'), local('develop'), local('hotfix/urgent'), tracking('origin', 'staging')],
+      refs: [remoteHead('origin', 'sha-main', 'main')],
+      remotes: [remoteInfo('origin', true)],
+      gitflow: gitflow('develop', 'main'),
+      defaultBranchOverride: 'staging',
+    }
+
+    // Override wins even for a Gitflow hotfix branch and works for remote-only override targets.
+    expect(resolvePullRequestBaseBranch({ state, head: 'hotfix/urgent', remoteDefaultBranch: 'main', override: 'staging' })).toEqual({
+      defaultBranch: 'staging',
+      bases: ['staging', 'main', 'develop'],
+    })
+
+    // Explicit `into` (e.g. drag-and-drop) still takes precedence over override.
+    expect(
+      resolvePullRequestBaseBranch({ state, head: 'hotfix/urgent', remoteDefaultBranch: 'main', override: 'staging', into: 'develop' }),
+    ).toEqual({
+      defaultBranch: 'staging',
+      bases: ['develop', 'staging', 'main'],
+    })
+
+    // Override equal to head or stale falls back to Gitflow target.
+    expect(
+      resolvePullRequestBaseBranch({
+        state: { ...state, defaultBranchOverride: 'hotfix/urgent' },
+        head: 'hotfix/urgent',
+        remoteDefaultBranch: 'main',
+        override: 'hotfix/urgent',
+      }).defaultBranch,
+    ).toBe('main')
+    expect(
+      resolvePullRequestBaseBranch({
+        state: { ...state, defaultBranchOverride: 'stale' },
+        head: 'hotfix/urgent',
+        remoteDefaultBranch: 'main',
+        override: 'stale',
+      }).defaultBranch,
+    ).toBe('main')
   })
 })

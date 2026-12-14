@@ -120,6 +120,52 @@ export async function showPullRequestChanges(store: StoreApi<RepoState>, pullReq
 }
 
 /**
+ * Choose the ordered list of base-branch candidates for creating a pull/merge request.
+ * Explicit `into` always comes first; otherwise an explicit repository override wins
+ * over Gitflow targets, remote HEAD, and automatic fallbacks.
+ */
+export function resolvePullRequestBaseBranch({
+  state,
+  head,
+  remoteDefaultBranch,
+  override,
+  into,
+}: {
+  state: Pick<RepoState, 'branches' | 'refs' | 'remotes' | 'gitflow' | 'defaultBranchOverride'>
+  head: string
+  remoteDefaultBranch: string | null
+  override: string | null
+  into?: string
+}): { defaultBranch: string; bases: string[] } {
+  const normalizedOverride = override?.trim().replace(/^refs\/heads\//, '') || null
+  const overrideExists = Boolean(
+    normalizedOverride &&
+      normalizedOverride !== head &&
+      state.branches.some(
+        (branch) =>
+          (branch.isLocal && branch.name === normalizedOverride) ||
+          (branch.isRemote && branch.shortName === normalizedOverride),
+      ),
+  )
+  const resolvedOverride = overrideExists ? normalizedOverride : null
+
+  const kind = state.gitflow ? gitflowKindOf(state.gitflow, head) : null
+  const gitflowTarget = state.gitflow
+    ? head === state.gitflow.develop || kind === 'hotfix' || kind === 'release'
+      ? state.gitflow.main
+      : state.gitflow.develop
+    : null
+  const fallbackBranch = defaultBranchName({ ...state, defaultBranchOverride: override }, { localOnly: true, exclude: head }) ?? 'main'
+  const defaultBranch =
+    [resolvedOverride, gitflowTarget, remoteDefaultBranch, state.gitflow?.main, fallbackBranch].find(
+      (branch): branch is string => Boolean(branch && branch !== head),
+    ) ?? 'main'
+  const others = state.branches.filter((branch) => branch.isLocal && branch.name !== head).map((branch) => branch.name)
+  const bases = [...new Set([into ?? defaultBranch, ...(into ? [defaultBranch] : []), ...others])].filter((base) => base !== head)
+  return { defaultBranch, bases }
+}
+
+/**
  * Ask for a title and description, then open a pull request, or a merge
  * request where the repository is on GitLab: from the current branch into the
  * default one, unless `from` and `into` say otherwise, as when one branch is
@@ -132,27 +178,23 @@ export async function createPullRequestDialog(store: StoreApi<RepoState>, option
   const remoteName = (state.remotes.find((remote) => remote.isDefault) ?? state.remotes[0])?.name ?? 'origin'
   const forge = await forgeOf(state.path)
   const github = isGitHub(forge)
-  const [connection, defaultBranchRaw, template] = await Promise.all([
+  const [connection, defaultBranchRaw, override, template] = await Promise.all([
     forge ? forge.connection(state.path).catch(() => null) : Promise.resolve(null),
     api.git.defaultBranch(state.path, remoteName).catch(() => null),
+    api.git.defaultBranchOverride(state.path).catch(() => state.defaultBranchOverride),
     github ? api.github.pullRequestTemplate(state.path).catch(() => '') : Promise.resolve(''),
   ])
   if (!head || !forge || !connection?.ready || !connection.slug) {
     toast('error', `${forge?.words.on ?? 'That service'} is not connected for this repository`, connection?.reason ?? 'Check out a local branch first.')
     return
   }
-  const kind = state.gitflow ? gitflowKindOf(state.gitflow, head) : null
-  const gitflowTarget = state.gitflow
-    ? head === state.gitflow.develop || kind === 'hotfix' || kind === 'release'
-      ? state.gitflow.main
-      : state.gitflow.develop
-    : null
-  const fallbackBranch = defaultBranchName(state, { localOnly: true, exclude: head }) ?? 'main'
-  const defaultBranch =
-    [gitflowTarget, defaultBranchRaw, state.gitflow?.main, fallbackBranch].find((branch): branch is string => Boolean(branch && branch !== head)) ??
-    'main'
-  const others = state.branches.filter((branch) => branch.isLocal && branch.name !== head).map((branch) => branch.name)
-  const bases = [...new Set([options.into ?? defaultBranch, ...(options.into ? [defaultBranch] : []), ...others])].filter((base) => base !== head)
+  const { defaultBranch, bases } = resolvePullRequestBaseBranch({
+    state,
+    head,
+    remoteDefaultBranch: defaultBranchRaw,
+    override,
+    into: options.into,
+  })
   const headSha = state.branches.find((branch) => branch.name === head || (branch.isRemote && branch.shortName === head))?.sha
   const suggestion = state.commits.find((commit) => commit.sha === headSha)?.summary ?? ''
   // The repository's template where it has one; else a description drafted against the base asynchronously while the dialog is open.

@@ -187,6 +187,8 @@ export interface RepoState {
   pinnedRefs: string[]
   /** Gitflow's configuration, while it is initialised in the repository. */
   gitflow: GitflowConfig | null
+  /** Explicit per-repository default branch override (`opengit.defaultBranch`), if set. */
+  defaultBranchOverride: string | null
 
   /** Selected commits; the first one is the primary selection. */
   selected: Sha[]
@@ -325,7 +327,7 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
   let searchToken = 0
 
   const loadRefs = async () => {
-    const [refs, branches, tags, remotes, stashes, worktrees, submodules, gitflow] = await Promise.all([
+    const [refs, branches, tags, remotes, stashes, worktrees, submodules, gitflow, defaultBranchOverride] = await Promise.all([
       api.git.refs(path),
       api.git.branches(path),
       api.git.tags(path),
@@ -334,8 +336,9 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
       api.git.worktrees(path),
       api.git.submodules(path),
       api.git.gitflowConfig(path),
+      api.git.defaultBranchOverride(path).catch(() => null),
     ])
-    return { refs, branches, tags, remotes, stashes, worktrees, submodules, gitflow }
+    return { refs, branches, tags, remotes, stashes, worktrees, submodules, gitflow, defaultBranchOverride }
   }
 
   // Stash entries are commits too, so they are listed and drawn in the graph. What is walked follows
@@ -411,6 +414,7 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
     branchBase: null,
     pinnedRefs: loadPinnedRefs(pinnedStorageKey(initialInfo), path),
     gitflow: null,
+    defaultBranchOverride: null,
     selected: [],
     revealRequest: 0,
     view: null,
@@ -462,8 +466,10 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
         }))
 
         if (heavy) {
+          const prevOverride = get().defaultBranchOverride
           const refs = await loadRefs()
           if (token !== refreshToken) return
+          const overrideChanged = prevOverride !== refs.defaultBranchOverride
           set(refs)
           // A rule for a ref that is gone, such as a branch deleted in a terminal, is dropped with the ref.
           const storedAuto = info?.commonDir ? readAutoMode(info.commonDir, legacyAutoPaths(info)) : null
@@ -486,6 +492,10 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
           const rebasing = operation?.type === 'rebase' ? operation.branch : undefined
           const activeBranch = activeBranchForAuto(status?.head ?? null, rebasing)
           let branchBase = get().branchBase
+          if (overrideChanged && branchBase !== null) {
+            branchBase = null
+            set({ branchBase: null })
+          }
           if (visibility.auto && activeBranch) {
             const validCached =
               branchBase?.branch === activeBranch &&

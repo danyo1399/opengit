@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { ExternalLink, RefreshCw } from 'lucide-react'
 import type { AgentConfig, AgentInfo, AppInfo, AzureAccount, AzureAccounts, AzureDeviceSignIn, CustomTerminalConfig, EditorInfo, GitHubAccount, GitHubAccounts, GitHubDeviceSignIn, JiraAccount, TerminalInfo } from '@shared/types'
 import { normalizeJiraBaseUrl } from '@shared/jira'
@@ -15,18 +15,20 @@ import { DEFAULT_IGNORED_ARTIFACT_PATTERNS, parseIgnoredArtifactPatternsText } f
 import { AGENTS, type AgentDef } from '@shared/agents'
 import { CUSTOM_TERMINAL } from '@shared/terminals'
 import { DEFAULT_PROFILE, profileIdentity } from '@shared/profiles'
-import { DEFAULT_GITFLOW, type DiffToolInfo, type GitflowConfig, type HookInfo, type SigningConfig, type SigningKey, type SshKey } from '@opengit/core'
+import { DEFAULT_GITFLOW, type Branch, type DiffToolInfo, type GitflowConfig, type HookInfo, type Ref, type Remote, type SigningConfig, type SigningKey, type SshKey } from '@opengit/core'
+import { describeDefaultBranch, type DefaultBranchResolution } from '@shared/defaultBranch'
 import { api, errorMessage } from '@renderer/api/client'
 import { useApp, type Tab } from '@renderer/state/appStore'
 import { toast } from '@renderer/state/uiStore'
 import { Button, IconButton } from '@renderer/ui/Button'
-import { Select, TextArea, TextField, Toggle } from '@renderer/ui/Field'
+import { FilterableSelect, Select, TextArea, TextField, Toggle } from '@renderer/ui/Field'
 import { EmptyState, SegmentedControl } from '@renderer/ui/Misc'
 import { prompt } from '@renderer/ui/prompt'
 import { confirm } from '@renderer/ui/confirm'
 import { baseName } from '@renderer/util/format'
 import { cx } from '@renderer/util/cx'
 import { samePath } from '@renderer/util/paths'
+import { refreshStoresForRepo } from '@renderer/state/actions/branch'
 import { copyText } from '@renderer/state/actions/repository'
 import { refNameError } from '@renderer/util/refs'
 import { platform } from '@renderer/util/platform'
@@ -82,7 +84,7 @@ function Group({ title, children }: { title?: string; children: ReactNode }) {
   )
 }
 
-function Row({ label, hint, children }: { label: ReactNode; hint?: string; children: ReactNode }) {
+function Row({ label, hint, children }: { label: ReactNode; hint?: ReactNode; children: ReactNode }) {
   return (
     <div className="og-pref__row">
       <div className="og-pref__label">
@@ -372,13 +374,52 @@ function DiffsSection() {
   )
 }
 
+function defaultBranchSourceLabel(resolution: DefaultBranchResolution): string {
+  switch (resolution.source) {
+    case 'override':
+      return 'repository override'
+    case 'gitflow':
+      return 'from Gitflow'
+    case 'remote-head':
+      return 'from remote HEAD'
+    case 'fallback':
+      return 'automatic fallback'
+    case 'current':
+      return 'current branch'
+    case 'none':
+      return 'none detected'
+  }
+}
+
 function GitSection({ repoPath }: { repoPath?: string }) {
   const settings = useApp((state) => state.settings)
   const info = useApp((state) => state.info)
+  const repoStore = useApp((state) => (repoPath ? state.repoStores[repoPath] : undefined))
   const update = useApp((state) => state.updateSettings)
   const [gitPath, setGitPath] = useState(settings.gitPath)
   const [rerereEnabled, setRerereEnabled] = useState(false)
   const [conflictStyle, setConflictStyle] = useState<'merge' | 'diff3' | 'zdiff3'>('merge')
+  const [defaultBranchOverride, setDefaultBranchOverride] = useState<string | null>(() => {
+    const state = repoStore?.getState()
+    return state?.loaded ? state.defaultBranchOverride : null
+  })
+  const [repoBranches, setRepoBranches] = useState<Branch[]>(() => {
+    const state = repoStore?.getState()
+    return state?.loaded ? state.branches : []
+  })
+  const [repoRefs, setRepoRefs] = useState<Ref[]>(() => {
+    const state = repoStore?.getState()
+    return state?.loaded ? state.refs : []
+  })
+  const [repoRemotes, setRepoRemotes] = useState<Remote[]>(() => {
+    const state = repoStore?.getState()
+    return state?.loaded ? state.remotes : []
+  })
+  const [repoGitflow, setRepoGitflow] = useState<GitflowConfig | null>(() => {
+    const state = repoStore?.getState()
+    return state?.loaded ? state.gitflow : null
+  })
+  const [savingDefaultBranch, setSavingDefaultBranch] = useState(false)
 
   useEffect(() => setGitPath(settings.gitPath), [settings.gitPath])
 
@@ -388,21 +429,118 @@ function GitSection({ repoPath }: { repoPath?: string }) {
     void Promise.all([
       api.git.getConfig(repoPath, 'rerere.enabled').catch(() => null),
       api.git.getConfig(repoPath, 'merge.conflictStyle').catch(() => null),
-    ]).then(([rerere, style]) => {
+      api.git.defaultBranchOverride(repoPath).catch(() => null),
+      api.git.branches(repoPath).catch(() => [] as Branch[]),
+      api.git.refs(repoPath).catch(() => [] as Ref[]),
+      api.git.remotes(repoPath).catch(() => [] as Remote[]),
+      api.git.gitflowConfig(repoPath).catch(() => null),
+    ]).then(([rerere, style, override, branches, refs, remotes, gitflow]) => {
       if (cancelled) return
       setRerereEnabled(/^(true|1|yes)$/i.test((rerere ?? '').trim()))
       const normalized = (style ?? '').trim().toLowerCase()
       setConflictStyle(normalized === 'diff3' || normalized === 'zdiff3' ? normalized : 'merge')
+      setDefaultBranchOverride(override)
+      setRepoBranches(branches)
+      setRepoRefs(refs)
+      setRepoRemotes(remotes)
+      setRepoGitflow(gitflow)
     })
     return () => {
       cancelled = true
     }
   }, [repoPath])
 
+  useEffect(() => {
+    if (!repoStore) return
+    let prev = repoStore.getState()
+    if (prev.loaded) {
+      setDefaultBranchOverride(prev.defaultBranchOverride)
+      setRepoBranches(prev.branches)
+      setRepoRefs(prev.refs)
+      setRepoRemotes(prev.remotes)
+      setRepoGitflow(prev.gitflow)
+    }
+    return repoStore.subscribe((state) => {
+      if (!state.loaded) {
+        prev = state
+        return
+      }
+      if (state.defaultBranchOverride !== prev.defaultBranchOverride) setDefaultBranchOverride(state.defaultBranchOverride)
+      if (state.branches !== prev.branches) setRepoBranches(state.branches)
+      if (state.refs !== prev.refs) setRepoRefs(state.refs)
+      if (state.remotes !== prev.remotes) setRepoRemotes(state.remotes)
+      if (state.gitflow !== prev.gitflow) setRepoGitflow(state.gitflow)
+      prev = state
+    })
+  }, [repoStore])
+
   const updateRepoConfig = async (key: string, value: string) => {
     if (!repoPath) return
     await api.git.setConfig(repoPath, key, value, { scope: 'local' })
   }
+
+  const updateDefaultBranch = async (next: string | null) => {
+    if (!repoPath || savingDefaultBranch) return
+    setSavingDefaultBranch(true)
+    try {
+      await api.git.setDefaultBranchOverride(repoPath, next)
+      const persisted = await api.git.defaultBranchOverride(repoPath).catch(() => next)
+      setDefaultBranchOverride(persisted)
+      refreshStoresForRepo(repoPath)
+    } catch (error) {
+      toast('error', next ? `Could not set default branch to "${next}"` : 'Could not clear default branch override', errorMessage(error))
+    } finally {
+      setSavingDefaultBranch(false)
+    }
+  }
+
+  const resolution = useMemo(
+    () =>
+      describeDefaultBranch({
+        branches: repoBranches,
+        refs: repoRefs,
+        remotes: repoRemotes,
+        gitflow: repoGitflow,
+        defaultBranchOverride,
+      }),
+    [repoBranches, repoRefs, repoRemotes, repoGitflow, defaultBranchOverride],
+  )
+
+  const defaultBranchOptions = useMemo(() => {
+    const autoLabel = resolution.autoBranch ? `Auto (${resolution.autoBranch})` : 'Auto'
+    const options: { value: string; label: string }[] = [{ value: '', label: autoLabel }]
+    const seen = new Set<string>()
+    if (resolution.override && resolution.overrideStale) {
+      seen.add(resolution.override)
+      options.push({ value: resolution.override, label: `${resolution.override} (missing)` })
+    }
+    const localNames = [...new Set(repoBranches.filter((branch) => branch.isLocal).map((branch) => branch.name))].sort((a, b) => a.localeCompare(b))
+    const remoteNames = [...new Set(repoBranches.filter((branch) => branch.isRemote).map((branch) => branch.shortName))].sort((a, b) =>
+      a.localeCompare(b),
+    )
+    for (const name of [...localNames, ...remoteNames]) {
+      if (seen.has(name)) continue
+      seen.add(name)
+      options.push({ value: name, label: name })
+    }
+    return options
+  }, [repoBranches, resolution])
+
+  const defaultBranchHint = (
+    <>
+      <span>
+        {resolution.branch
+          ? `Effective branch: ${resolution.branch} (${defaultBranchSourceLabel(resolution)}).`
+          : 'No branch detected yet. Override sets opengit.defaultBranch locally without changing remote HEAD.'}
+      </span>
+      {resolution.overrideStale && resolution.override && (
+        <div className="og-pref__warning" data-testid="preferences-default-branch-stale">
+          Configured override &ldquo;{resolution.override}&rdquo; does not match any local or remote branch; falling back to{' '}
+          {resolution.autoBranch ?? 'automatic detection'}.
+        </div>
+      )}
+    </>
+  )
 
   return (
     <Page title="Git">
@@ -450,6 +588,29 @@ function GitSection({ repoPath }: { repoPath?: string }) {
       </Row>
       {repoPath && (
         <>
+          <Row label="Default branch" hint={defaultBranchHint}>
+            <div className="og-pref__inline og-pref__default-branch">
+              <FilterableSelect
+                aria-label="Default branch"
+                data-testid="preferences-default-branch"
+                value={resolution.override ?? ''}
+                options={defaultBranchOptions}
+                filterPlaceholder="Filter branches…"
+                disabled={savingDefaultBranch}
+                onChange={(next) => void updateDefaultBranch(next || null)}
+              />
+              {resolution.override && (
+                <Button
+                  size="sm"
+                  data-testid="preferences-default-branch-clear"
+                  disabled={savingDefaultBranch}
+                  onClick={() => void updateDefaultBranch(null)}
+                >
+                  Clear
+                </Button>
+              )}
+            </div>
+          </Row>
           <SwitchRow
             label="Reuse recorded resolutions (git rerere)"
             hint="Remember how conflicts are resolved in this repository and replay them in future merges or rebases."

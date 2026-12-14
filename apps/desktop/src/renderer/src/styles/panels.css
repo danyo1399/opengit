@@ -559,6 +559,22 @@ body.og-dragging-section * {
   color: var(--text-muted);
 }
 
+.og-ref__default {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 12px;
+  height: 12px;
+  flex: none;
+  color: var(--accent);
+  opacity: 0.85;
+}
+
+.og-ref__default svg {
+  width: 12px;
+  height: 12px;
+}
+
 .og-remote__header {
   font-weight: 600;
 }

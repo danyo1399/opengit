@@ -1,7 +1,7 @@
 import type { Branch, CheckoutOptions, CheckoutResult, Head } from '../types'
 import type { Repo, RunResult } from './repo'
 import { GitError } from './repo'
-import { getConfig } from './config'
+import { getConfig, setConfig } from './config'
 
 /**
  * `checkout` refused to switch because uncommitted work would be lost.
@@ -139,6 +139,52 @@ export async function getDefaultBranch(repo: Repo, remote: string): Promise<stri
   return result.exitCode === 0 && target.startsWith(`refs/remotes/${remote}/`) ? target.slice(`refs/remotes/${remote}/`.length) : null
 }
 
+/** Git config key storing a per-repository default branch override. */
+export const DEFAULT_BRANCH_CONFIG_KEY = 'opengit.defaultBranch'
+
+function normalizeBranchOverride(raw: string): string | null {
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  const stripped = trimmed.startsWith('refs/heads/') ? trimmed.slice('refs/heads/'.length) : trimmed
+  if (!stripped || stripped === 'HEAD' || stripped === '@' || stripped.startsWith('-')) return null
+  return stripped
+}
+
+/**
+ * Read the per-repository default branch override from effective Git config (`opengit.defaultBranch`).
+ * Returns null when unset, empty/whitespace, or invalid, without throwing.
+ */
+export async function getDefaultBranchOverride(repo: Repo): Promise<string | null> {
+  try {
+    const raw = await getConfig(repo, DEFAULT_BRANCH_CONFIG_KEY)
+    if (raw === null) return null
+    const candidate = normalizeBranchOverride(raw)
+    if (!candidate) return null
+    // Check refs/heads/<candidate> instead of `--branch` because `--branch` resolves `@{-1}` via reflog.
+    const check = await repo.run(['check-ref-format', `refs/heads/${candidate}`], { allowFailure: true })
+    return check.exitCode === 0 ? candidate : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Set or clear (`null` / empty) the per-repository default branch override in local Git config.
+ * Never modifies `refs/remotes/<remote>/HEAD`.
+ */
+export async function setDefaultBranchOverride(repo: Repo, branch: string | null): Promise<void> {
+  if (branch === null || branch.trim() === '') {
+    await setConfig(repo, DEFAULT_BRANCH_CONFIG_KEY, null, { scope: 'local' })
+    return
+  }
+  const normalized = normalizeBranchOverride(branch)
+  if (!normalized) {
+    throw new GitError(`Invalid default branch name: ${branch}`, ['check-ref-format', branch], 1, '', `Invalid branch name: ${branch}`, repo.rootDir)
+  }
+  await repo.run(['check-ref-format', `refs/heads/${normalized}`])
+  await setConfig(repo, DEFAULT_BRANCH_CONFIG_KEY, normalized, { scope: 'local' })
+}
+
 const REMOTE_HEAD_REF = /^refs\/remotes\/[^/]+\/HEAD$/
 
 /** True when `fullRef` resolves to an existing commit or ref. */
@@ -186,9 +232,31 @@ export async function getBranchBase(repo: Repo, branch: string): Promise<string 
   const fromReflog = await branchBaseFromReflog(repo, branch, selfRef)
   if (fromReflog && fromReflog !== selfRef) return fromReflog
 
-  const remoteList = await repo.run(['remote'], { allowFailure: true })
+  const [override, remoteList] = await Promise.all([
+    getDefaultBranchOverride(repo),
+    repo.run(['remote'], { allowFailure: true }),
+  ])
   const remotes = remoteList.exitCode === 0 ? remoteList.stdout.split('\n').map((line) => line.trim()).filter(Boolean) : []
-  const defaultRemote = remotes.includes('origin') ? 'origin' : remotes[0]
+  const sortedRemotes = [...remotes].sort((a, b) => a.localeCompare(b))
+  let preferredRemote: string | undefined = sortedRemotes.includes('origin') ? 'origin' : sortedRemotes[0]
+  if (!sortedRemotes.includes('origin') && sortedRemotes.length > 1) {
+    const upstream = await repo.run(['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'], { allowFailure: true })
+    if (upstream.exitCode === 0) {
+      const upstreamRemote = upstream.stdout.trim().split('/')[0]
+      if (upstreamRemote && sortedRemotes.includes(upstreamRemote)) preferredRemote = upstreamRemote
+    }
+  }
+  const orderedRemotes = preferredRemote ? [preferredRemote, ...sortedRemotes.filter((r) => r !== preferredRemote)] : sortedRemotes
+  const defaultRemote = orderedRemotes[0]
+
+  if (override) {
+    for (const remote of orderedRemotes) {
+      const remoteRef = `refs/remotes/${remote}/${override}`
+      if (await refExists(repo, remoteRef)) return remoteRef
+    }
+    const localOverrideRef = `refs/heads/${override}`
+    if (localOverrideRef !== selfRef && (await refExists(repo, localOverrideRef))) return localOverrideRef
+  }
 
   if (defaultRemote) {
     const symbolic = await getDefaultBranch(repo, defaultRemote)

@@ -7,6 +7,8 @@ export interface DefaultBranchSource {
   remotes?: readonly Remote[]
   /** Gitflow's configuration, while it is initialised in the repository. */
   gitflow: GitflowConfig | null
+  /** Explicit per-repository default branch override (`opengit.defaultBranch`), if configured. */
+  defaultBranchOverride?: string | null
 }
 
 /** Options that constrain how `defaultBranchName` picks a candidate. */
@@ -15,6 +17,33 @@ export interface DefaultBranchOptions {
   localOnly?: boolean
   /** Exclude a branch name (e.g. the branch being compared or used as PR head). */
   exclude?: string
+}
+
+/** Where the effective default branch resolution came from. */
+export type DefaultBranchSourceKind = 'override' | 'gitflow' | 'remote-head' | 'fallback' | 'current' | 'none'
+
+/** Detailed breakdown of the effective default branch and any configured override. */
+export interface DefaultBranchResolution {
+  /** Effective branch name resolved across override and automatic detection. */
+  branch: string | undefined
+  /** Which source produced `branch`. */
+  source: DefaultBranchSourceKind
+  /** Normalized override value from config, or null when unset/empty. */
+  override: string | null
+  /** True when `override` is set but matches no existing local or remote-tracking branch. */
+  overrideStale: boolean
+  /** Branch that automatic detection would choose with no override. */
+  autoBranch: string | undefined
+  /** Source kind for `autoBranch`. */
+  autoSource: Exclude<DefaultBranchSourceKind, 'override'>
+}
+
+function normalizeOverride(value: string | null | undefined): string | null {
+  if (!value) return null
+  const trimmed = value.trim()
+  if (!trimmed) return null
+  const stripped = trimmed.startsWith('refs/heads/') ? trimmed.slice('refs/heads/'.length) : trimmed
+  return stripped || null
 }
 
 /**
@@ -35,17 +64,13 @@ export function remoteHeadBranch(ref: Ref, branches: readonly Branch[]): Branch 
   return sameSha.find((branch) => branch.shortName === 'main') ?? sameSha.find((branch) => branch.shortName === 'master') ?? sameSha[0]
 }
 
-/**
- * The branch work in the repository starts from: the develop branch of an
- * initialised Gitflow, else the remote's default branch, else Gitflow's main,
- * `main`, or `master`, else the branch checked out. A local branch is preferred
- * over a remote-tracking one of the same name; the remote-tracking name comes
- * back when there is no local branch for it (unless `localOnly` is set).
- */
-export function defaultBranchName(
-  { branches = [], refs = [], remotes = [], gitflow = null }: DefaultBranchSource,
-  options: DefaultBranchOptions = {},
-): string | undefined {
+interface Candidate {
+  name: string
+  kind: Exclude<DefaultBranchSourceKind, 'current' | 'none'>
+  remoteBranch?: Branch
+}
+
+function buildOrdered(branches: readonly Branch[], refs: readonly Ref[], remotes: readonly Remote[]) {
   const local = branches.filter((branch) => branch.isLocal)
   const defaultRemotes = new Set(remotes.filter((remote) => remote.isDefault).map((remote) => remote.name))
   const rank = (remote: string | undefined): number => {
@@ -64,25 +89,109 @@ export function defaultBranchName(
     .map((ref) => remoteHeadBranch(ref, orderedRemoteBranches))
     .filter((branch): branch is Branch => Boolean(branch))
 
-  const candidates: { name: string; remoteBranch?: Branch }[] = [
-    ...(gitflow?.develop ? [{ name: gitflow.develop }] : []),
-    ...orderedRemoteHeads.map((branch) => ({ name: branch.shortName, remoteBranch: branch })),
-    ...(gitflow?.main ? [{ name: gitflow.main }] : []),
-    { name: 'main' },
-    { name: 'master' },
-  ]
+  return { local, orderedRemoteBranches, orderedRemoteHeads }
+}
 
+function resolveFromCandidates(
+  candidates: readonly Candidate[],
+  local: readonly Branch[],
+  orderedRemoteBranches: readonly Branch[],
+  options: DefaultBranchOptions = {},
+): { name: string; kind: DefaultBranchSourceKind } | undefined {
   for (const candidate of candidates) {
     const localMatch = local.find((item) => item.name === candidate.name)
     if (localMatch) {
-      if (localMatch.name !== options.exclude) return localMatch.name
+      if (localMatch.name !== options.exclude) return { name: localMatch.name, kind: candidate.kind }
       continue
     }
     if (options.localOnly) continue
     const remoteMatch = candidate.remoteBranch ?? orderedRemoteBranches.find((item) => item.shortName === candidate.name)
-    if (remoteMatch && remoteMatch.name !== options.exclude) return remoteMatch.name
+    if (remoteMatch && remoteMatch.name !== options.exclude) return { name: remoteMatch.name, kind: candidate.kind }
   }
 
   const current = local.find((branch) => branch.isCurrent)?.name
-  return current && current !== options.exclude ? current : undefined
+  return current && current !== options.exclude ? { name: current, kind: 'current' } : undefined
+}
+
+/**
+ * The branch work in the repository starts from: an explicit override if set and
+ * present, else the develop branch of an initialised Gitflow, else the remote's
+ * default branch, else Gitflow's main, `main`, or `master`, else the branch
+ * checked out. A local branch is preferred over a remote-tracking one of the same
+ * name; the remote-tracking name comes back when there is no local branch for it
+ * (unless `localOnly` is set).
+ */
+export function defaultBranchName(
+  { branches = [], refs = [], remotes = [], gitflow = null, defaultBranchOverride = null }: DefaultBranchSource,
+  options: DefaultBranchOptions = {},
+): string | undefined {
+  const { local, orderedRemoteBranches, orderedRemoteHeads } = buildOrdered(branches, refs, remotes)
+  const override = normalizeOverride(defaultBranchOverride)
+
+  const candidates: Candidate[] = [
+    ...(override ? [{ name: override, kind: 'override' as const }] : []),
+    ...(gitflow?.develop ? [{ name: gitflow.develop, kind: 'gitflow' as const }] : []),
+    ...orderedRemoteHeads.map((branch) => ({ name: branch.shortName, kind: 'remote-head' as const, remoteBranch: branch })),
+    ...(gitflow?.main ? [{ name: gitflow.main, kind: 'gitflow' as const }] : []),
+    { name: 'main', kind: 'fallback' },
+    { name: 'master', kind: 'fallback' },
+  ]
+
+  return resolveFromCandidates(candidates, local, orderedRemoteBranches, options)?.name
+}
+
+/** Describe the effective default branch, its source, and whether a configured override is stale. */
+export function describeDefaultBranch({
+  branches = [],
+  refs = [],
+  remotes = [],
+  gitflow = null,
+  defaultBranchOverride = null,
+}: DefaultBranchSource): DefaultBranchResolution {
+  const { local, orderedRemoteBranches, orderedRemoteHeads } = buildOrdered(branches, refs, remotes)
+  const override = normalizeOverride(defaultBranchOverride)
+
+  const autoCandidates: Candidate[] = [
+    ...(gitflow?.develop ? [{ name: gitflow.develop, kind: 'gitflow' as const }] : []),
+    ...orderedRemoteHeads.map((branch) => ({ name: branch.shortName, kind: 'remote-head' as const, remoteBranch: branch })),
+    ...(gitflow?.main ? [{ name: gitflow.main, kind: 'gitflow' as const }] : []),
+    { name: 'main', kind: 'fallback' },
+    { name: 'master', kind: 'fallback' },
+  ]
+  const autoResolved = resolveFromCandidates(autoCandidates, local, orderedRemoteBranches)
+  const autoBranch = autoResolved?.name
+  const autoSource = (autoResolved?.kind ?? 'none') as Exclude<DefaultBranchSourceKind, 'override'>
+
+  if (override) {
+    const matchedLocal = local.find((item) => item.name === override)
+    const matchedRemote = matchedLocal ? undefined : orderedRemoteBranches.find((item) => item.shortName === override)
+    const matchedName = matchedLocal?.name ?? matchedRemote?.name
+    if (matchedName) {
+      return {
+        branch: matchedName,
+        source: 'override',
+        override,
+        overrideStale: false,
+        autoBranch,
+        autoSource,
+      }
+    }
+    return {
+      branch: autoBranch,
+      source: autoSource,
+      override,
+      overrideStale: true,
+      autoBranch,
+      autoSource,
+    }
+  }
+
+  return {
+    branch: autoBranch,
+    source: autoSource,
+    override: null,
+    overrideStale: false,
+    autoBranch,
+    autoSource,
+  }
 }

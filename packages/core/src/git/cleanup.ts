@@ -9,6 +9,7 @@ import type {
   Sha,
   Worktree,
 } from '../types'
+import { getDefaultBranchOverride } from './branch'
 import { listRevRange, mergeBase, revParse } from './log'
 import { listBranches } from './refs'
 import { GitError, type Repo } from './repo'
@@ -259,7 +260,7 @@ export async function findMergedBranches(
   target: string,
   options: FindMergedBranchesOptions = {},
 ): Promise<MergedBranchesResult> {
-  const [branches, worktrees, refMetaOut, repoCanonicalRoot] = await Promise.all([
+  const [branches, worktrees, refMetaOut, repoCanonicalRoot, defaultBranchOverride] = await Promise.all([
     listBranches(repo),
     listWorktrees(repo),
     repo.run([
@@ -270,6 +271,7 @@ export async function findMergedBranches(
       `--format=%(refname)${NUL}%(objectname)${NUL}%(symref)${NUL}%(committerdate:unix)${NUL}%(authorname)${NUL}%(contents:subject)${NUL}%(tree)${NUL}%(parent)${NUL}`,
     ]),
     canonicalPath(repo.rootDir),
+    getDefaultBranchOverride(repo),
   ])
 
   const defaultRefs = new Set<string>()
@@ -298,6 +300,15 @@ export async function findMergedBranches(
         tree,
         isMerge: parent.trim().includes(' '),
       })
+    }
+  }
+
+  if (defaultBranchOverride) {
+    defaultRefs.add(`refs/heads/${defaultBranchOverride}`)
+    for (const b of branches) {
+      if (b.isRemote && b.shortName === defaultBranchOverride) {
+        defaultRefs.add(fullRefOf(b))
+      }
     }
   }
 

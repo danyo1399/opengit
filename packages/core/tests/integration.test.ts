@@ -466,6 +466,63 @@ describe('checkTargetConflicts', () => {
       conflicted: ['shared.txt'],
     })
   })
+
+  it('prioritizes opengit.defaultBranch override when allowed by baseBranchPatterns and falls back when excluded or stale', async () => {
+    const r = await createTempRepo()
+    const originDir = path.join(r.dir, '..', `${path.basename(r.dir)}-override-origin.git`)
+    onTestFinished(() => fs.rm(originDir, { recursive: true, force: true }))
+    await r.git(['init', '-q', '--bare', '-b', 'main', originDir])
+    await r.git(['remote', 'add', 'origin', originDir])
+
+    await r.write('shared.txt', 'base\n')
+    await r.commit('base', '2026-11-01T10:00:00Z')
+    await r.git(['push', '-q', '-u', 'origin', 'main'])
+    await r.git(['remote', 'set-head', 'origin', 'main'])
+
+    await r.git(['checkout', '-q', '-b', 'develop'])
+    await r.write('shared.txt', 'develop-change\n')
+    await r.commit('develop change', '2026-11-02T10:00:00Z')
+    await r.git(['push', '-q', '-u', 'origin', 'develop'])
+
+    await r.git(['checkout', '-q', '-b', 'feat/work', 'HEAD~1'])
+    await r.write('shared.txt', 'feature-change\n')
+    await r.commit('feature change', '2026-11-03T10:00:00Z')
+
+    await r.git(['checkout', '-q', 'main'])
+    await r.write('shared.txt', 'main-change\n')
+    await r.commit('main change', '2026-11-04T10:00:00Z')
+    await r.git(['push', '-q', 'origin', 'main'])
+
+    await r.git(['checkout', '-q', 'feat/work'])
+    await r.git(['config', '--local', 'opengit.defaultBranch', 'develop'])
+
+    expect(await checkTargetConflicts(r.repo, { baseBranchPatterns: ['**'] })).toEqual({
+      targetRef: 'refs/remotes/origin/develop',
+      targetName: 'origin/develop',
+      targetRemote: 'origin',
+      behind: 1,
+      conflicted: ['shared.txt'],
+    })
+
+    // Excluding origin/develop falls back cleanly to origin/main.
+    expect(await checkTargetConflicts(r.repo, { baseBranchPatterns: ['**', '!origin/develop', '!develop'] })).toEqual({
+      targetRef: 'refs/remotes/origin/main',
+      targetName: 'origin/main',
+      targetRemote: 'origin',
+      behind: 1,
+      conflicted: ['shared.txt'],
+    })
+
+    // Stale override falls back to origin/main.
+    await r.git(['config', '--local', 'opengit.defaultBranch', 'missing-branch'])
+    expect(await checkTargetConflicts(r.repo, { baseBranchPatterns: ['**'] })).toEqual({
+      targetRef: 'refs/remotes/origin/main',
+      targetName: 'origin/main',
+      targetRemote: 'origin',
+      behind: 1,
+      conflicted: ['shared.txt'],
+    })
+  })
 })
 
 describe('interactiveRebase', () => {

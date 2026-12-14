@@ -36,7 +36,15 @@ export function classifyChange(relativePath: string): RepoChangeReason {
   }
   if (base === 'index' || base === 'index.lock') return 'index'
   if (base === 'HEAD' || file.endsWith('/logs/HEAD')) return 'head'
-  if (/(^|\/)refs\/|packed-refs|(^|\/)logs\//.test(file)) return 'refs'
+  if (
+    /(^|\/)refs\/|packed-refs|(^|\/)logs\//.test(file) ||
+    file === 'config' ||
+    file === 'config.worktree' ||
+    /(^|\/)\.git\/(config|config\.worktree)$/.test(file) ||
+    /(^|\/)worktrees\/[^/]+\/config\.worktree$/.test(file)
+  ) {
+    return 'refs'
+  }
   return 'worktree'
 }
 

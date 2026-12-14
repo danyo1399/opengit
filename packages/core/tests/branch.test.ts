@@ -1,7 +1,22 @@
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import { afterAll, beforeAll, describe, expect, it, onTestFinished } from 'vitest'
-import { CheckoutConflictError, canFastForward, checkout, createBranch, deleteBranch, fastForward, getBranchBase, getDefaultBranch, moveBranch, renameBranch, setUpstream } from '../src/git/branch'
+import {
+  CheckoutConflictError,
+  canFastForward,
+  checkout,
+  createBranch,
+  deleteBranch,
+  fastForward,
+  getBranchBase,
+  getDefaultBranch,
+  getDefaultBranchOverride,
+  moveBranch,
+  renameBranch,
+  setDefaultBranchOverride,
+  setUpstream,
+} from '../src/git/branch'
+import { openRepo } from '../src/git/repo'
 import { GitError } from '../src/git/repo'
 import { createRepoTemplate, type RepoTemplate, type TestRepo } from './helpers'
 
@@ -741,5 +756,79 @@ describe('getBranchBase', () => {
   it('returns null on main in a local-only repository with no remote', async () => {
     const r = await fixture()
     expect(await getBranchBase(r.repo, 'main')).toBeNull()
+  })
+
+  it('prefers the configured default branch override over remote HEAD and main/master', async () => {
+    const r = await fixture()
+    await addRemote(r)
+    await r.git(['remote', 'set-head', 'origin', 'main'])
+    await r.git(['checkout', '-q', '-b', 'develop', 'main'])
+    await r.write('dev.txt', 'dev\n')
+    await r.commit('dev commit')
+    await r.git(['push', '-q', 'origin', 'develop'])
+    await r.git(['checkout', '-q', '-b', 'no-reflog', 'main'])
+    await r.git(['reflog', 'expire', '--expire=now', '--all'])
+
+    await setDefaultBranchOverride(r.repo, 'develop')
+    expect(await getBranchBase(r.repo, 'no-reflog')).toBe('refs/remotes/origin/develop')
+
+    // Local-only override branch works when no remote-tracking copy exists, and skips selfRef.
+    await r.git(['checkout', '-q', '-b', 'local-only-int', 'main'])
+    await r.git(['reflog', 'expire', '--expire=now', '--all'])
+    await setDefaultBranchOverride(r.repo, 'local-only-int')
+    expect(await getBranchBase(r.repo, 'no-reflog')).toBe('refs/heads/local-only-int')
+    expect(await getBranchBase(r.repo, 'local-only-int')).toBe('refs/remotes/origin/main')
+
+    // Stale override silently falls back to origin/HEAD.
+    await setDefaultBranchOverride(r.repo, 'deleted-branch')
+    expect(await getBranchBase(r.repo, 'no-reflog')).toBe('refs/remotes/origin/main')
+  })
+})
+
+describe('default branch override', () => {
+  it('reads, normalizes, shares across worktrees, and clears without modifying remote HEAD', async () => {
+    const r = await fixture()
+    await addRemote(r)
+    await r.git(['remote', 'set-head', 'origin', 'main'])
+
+    expect(await getDefaultBranchOverride(r.repo)).toBeNull()
+
+    await setDefaultBranchOverride(r.repo, '  refs/heads/release/2.0  ')
+    expect(await getDefaultBranchOverride(r.repo)).toBe('release/2.0')
+    expect((await r.git(['config', '--local', '--get', 'opengit.defaultBranch'])).trim()).toBe('release/2.0')
+    expect(await getDefaultBranch(r.repo, 'origin')).toBe('main')
+
+    const wtDir = path.join(r.dir, '..', `${path.basename(r.dir)}-wt`)
+    onTestFinished(() => fs.rm(wtDir, { recursive: true, force: true }))
+    await r.git(['worktree', 'add', '-q', '-b', 'wt-branch', wtDir])
+    const wtRepo = await openRepo(wtDir)
+    expect(wtRepo).not.toBeNull()
+    expect(await getDefaultBranchOverride(wtRepo!)).toBe('release/2.0')
+
+    await setDefaultBranchOverride(wtRepo!, null)
+    expect(await getDefaultBranchOverride(r.repo)).toBeNull()
+    expect(await getDefaultBranch(r.repo, 'origin')).toBe('main')
+  })
+
+  it('rejects invalid ref names on write and returns null silently for empty or invalid stored config', async () => {
+    const r = await fixture()
+
+    for (const invalid of ['HEAD', '-bad', 'a..b', 'a b', '@', 'refs/heads/']) {
+      await expect(setDefaultBranchOverride(r.repo, invalid)).rejects.toBeInstanceOf(GitError)
+    }
+
+    await r.git(['config', '--local', 'opengit.defaultBranch', '   '])
+    expect(await getDefaultBranchOverride(r.repo)).toBeNull()
+
+    await r.git(['config', '--local', 'opengit.defaultBranch', 'a..b'])
+    expect(await getDefaultBranchOverride(r.repo)).toBeNull()
+
+    await r.git(['config', '--local', 'opengit.defaultBranch', 'HEAD'])
+    expect(await getDefaultBranchOverride(r.repo)).toBeNull()
+
+    // Whitespace clears the override.
+    await setDefaultBranchOverride(r.repo, 'develop')
+    await setDefaultBranchOverride(r.repo, '   ')
+    expect(await getDefaultBranchOverride(r.repo)).toBeNull()
   })
 })

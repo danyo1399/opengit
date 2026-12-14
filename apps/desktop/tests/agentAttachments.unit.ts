@@ -187,6 +187,26 @@ describe('git context attachments to agent chat', () => {
 
       const remoteDefaultRead = await readAttachments(sdk, [{ kind: 'branch', name: 'feature/dev-work', sha: featSha }], flowRepo)
       expect(remoteDefaultRead.text).toContain('Commits ahead of origin/develop')
+
+      // Explicit opengit.defaultBranch override wins over Gitflow develop and remote HEAD.
+      git(flowRepo, ['checkout', '-b', 'integration', 'HEAD~1'])
+      await fs.writeFile(path.join(flowRepo, 'int.txt'), 'int\n')
+      git(flowRepo, ['add', 'int.txt'])
+      git(flowRepo, ['commit', '-m', 'Integration commit'])
+      git(flowRepo, ['config', 'gitflow.branch.develop', 'main'])
+      git(flowRepo, ['config', '--local', 'opengit.defaultBranch', 'integration'])
+
+      const overrideRead = await readAttachments(sdk, [{ kind: 'branch', name: 'feature/dev-work', sha: featSha }], flowRepo)
+      expect(overrideRead.text).toContain('Commits ahead of integration')
+
+      // Stale override silently falls back to Gitflow develop, then origin/develop.
+      git(flowRepo, ['config', '--local', 'opengit.defaultBranch', 'missing-branch'])
+      const staleWithGitflow = await readAttachments(sdk, [{ kind: 'branch', name: 'feature/dev-work', sha: featSha }], flowRepo)
+      expect(staleWithGitflow.text).toContain('Commits ahead of main')
+
+      git(flowRepo, ['config', '--unset', 'gitflow.branch.develop'])
+      const staleRead = await readAttachments(sdk, [{ kind: 'branch', name: 'feature/dev-work', sha: featSha }], flowRepo)
+      expect(staleRead.text).toContain('Commits ahead of origin/develop')
     } finally {
       await fs.rm(remoteRepo, { recursive: true, force: true })
       await fs.rm(flowRepo, { recursive: true, force: true })

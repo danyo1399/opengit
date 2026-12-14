@@ -637,7 +637,97 @@ describe('checkouts summary computation against a real git repository', () => {
     expect(isSettled(pickedSummary)).toBe(true)
 
     repos.close()
-  })
+  }, 15_000)
+
+  it('uses opengit.defaultBranch override (local and remote-only) for worktree status and falls back when stale', async () => {
+    const root = makeTempDir('opengit-wt-override-')
+    const remoteDir = join(root, 'remote.git')
+    const mainDir = join(root, 'repo')
+    const wtDevelop = join(root, 'wt-develop')
+    const wtDevChild = join(root, 'wt-dev-child')
+    const wtMainOnly = join(root, 'wt-main-only')
+
+    mkdirSync(remoteDir, { recursive: true })
+    runGit(remoteDir, 'init', '--bare', '-b', 'main')
+
+    runGit(root, 'clone', remoteDir, mainDir)
+    runGit(mainDir, 'checkout', '-b', 'main')
+    writeFileSync(join(mainDir, 'README.md'), 'hello\n')
+    runGit(mainDir, 'add', '-A')
+    runGit(mainDir, 'commit', '-m', 'Initial commit')
+    runGit(mainDir, 'push', '-u', 'origin', 'main')
+    runGit(remoteDir, 'symbolic-ref', 'HEAD', 'refs/heads/main')
+    runGit(mainDir, 'fetch', 'origin')
+    runGit(mainDir, 'remote', 'set-head', 'origin', 'main')
+
+    runGit(mainDir, 'worktree', 'add', '-b', 'feat-main-only', wtMainOnly)
+    writeFileSync(join(wtMainOnly, 'main-only.txt'), 'main only\n')
+    runGit(wtMainOnly, 'add', 'main-only.txt')
+    runGit(wtMainOnly, 'commit', '-m', 'Main only commit')
+
+    runGit(mainDir, 'worktree', 'add', '-b', 'develop', wtDevelop)
+    writeFileSync(join(wtDevelop, 'develop.txt'), 'develop\n')
+    runGit(wtDevelop, 'add', 'develop.txt')
+    runGit(wtDevelop, 'commit', '-m', 'Develop commit')
+    runGit(mainDir, 'push', '-u', 'origin', 'develop')
+
+    runGit(mainDir, 'merge', '--no-ff', 'feat-main-only', '-m', 'Merge feat-main-only into main')
+    runGit(mainDir, 'push', 'origin', 'main')
+
+    runGit(mainDir, 'worktree', 'add', '-b', 'feat-on-develop', wtDevChild, 'develop')
+    writeFileSync(join(wtDevChild, 'child.txt'), 'child\n')
+    runGit(wtDevChild, 'add', 'child.txt')
+    runGit(wtDevChild, 'commit', '-m', 'Child merged into develop')
+    runGit(wtDevelop, 'merge', '--no-ff', 'feat-on-develop', '-m', 'Merge feat-on-develop into develop')
+    runGit(wtDevelop, 'push', 'origin', 'develop')
+
+    runGit(mainDir, 'config', '--local', 'opengit.defaultBranch', 'develop')
+
+    const repos = new RepoManager(() => undefined)
+    const gitApi = createGitApi({
+      repos,
+      onProgress: () => undefined,
+      getIgnoredArtifactPatterns: async () => [...DEFAULT_IGNORED_ARTIFACT_PATTERNS],
+    })
+
+    const overrideMap = new Map((await gitApi.checkouts(mainDir)).map((item) => [item.branch, item]))
+    expect(overrideMap.get('develop')).toMatchObject({
+      defaultBranch: 'develop',
+      mergedIntoDefault: true,
+      hasMergedCommits: false,
+      unpushed: 0,
+    })
+    expect(overrideMap.get('feat-on-develop')).toMatchObject({
+      defaultBranch: 'develop',
+      mergedIntoDefault: true,
+      hasMergedCommits: true,
+    })
+    expect(overrideMap.get('feat-main-only')).toMatchObject({
+      defaultBranch: 'develop',
+      mergedIntoDefault: false,
+      unpushed: 1,
+    })
+
+    // Remote-only override works when no local develop branch exists.
+    runGit(mainDir, 'worktree', 'remove', wtDevelop)
+    runGit(mainDir, 'branch', '-D', 'develop')
+    const remoteOverrideMap = new Map((await gitApi.checkouts(mainDir)).map((item) => [item.branch, item]))
+    expect(remoteOverrideMap.get('feat-on-develop')).toMatchObject({
+      defaultBranch: 'develop',
+      mergedIntoDefault: true,
+      hasMergedCommits: true,
+    })
+
+    // Stale override silently falls back to origin/main.
+    runGit(mainDir, 'config', '--local', 'opengit.defaultBranch', 'nonexistent')
+    const staleMap = new Map((await gitApi.checkouts(mainDir)).map((item) => [item.branch, item]))
+    expect(staleMap.get('feat-main-only')).toMatchObject({
+      defaultBranch: 'main',
+      mergedIntoDefault: true,
+    })
+
+    repos.close()
+  }, 15_000)
 })
 
 describe('runningWorktreeAgentsWarning', () => {
