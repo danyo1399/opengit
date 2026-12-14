@@ -47,7 +47,11 @@ beforeAll(async () => {
   const alpha = await searchRepo.commit('Add alpha module', '2024-01-01 10:00:00 +0000')
   await searchRepo.write('b.txt', 'b\n')
   await searchRepo.git(['add', '-A'])
-  await searchRepo.git(['commit', '-q', '--author=Bob Builder <bob@example.com>', '-m', 'Add beta FEATURE'])
+  const betaDate = '2025-01-01 10:00:00 +0000'
+  await searchRepo.repo.run(
+    ['commit', '-q', '--author=Bob Builder <bob@example.com>', '-m', 'Add beta FEATURE'],
+    { env: { GIT_AUTHOR_DATE: betaDate, GIT_COMMITTER_DATE: betaDate } },
+  )
   const beta = (await searchRepo.git(['rev-parse', 'HEAD'])).trim()
   await searchRepo.git(['checkout', '-q', '-b', 'topic'])
   await searchRepo.write('c.txt', 'c\n')
@@ -586,7 +590,7 @@ describe('searchCommits', () => {
     expect(await shas({ author: 'ada', text: 'beta' })).toEqual([])
     expect(await shas({ text: 'fix', since: '2024-03-01T00:00:00Z' })).toEqual([brackets])
     expect(await shas({ text: 'fix', until: '2024-03-01T00:00:00Z' })).toEqual([])
-    // Only the dated commit is before the cutoff, the others were made just now.
+    // Only the dated commit is before the cutoff, the others were made after it.
     expect(await shas({ text: 'add', until: '2024-03-01T00:00:00Z' })).toEqual([alpha])
     expect(await shas({ text: 'add', since: '2024-03-01T00:00:00Z' })).toEqual([beta])
     expect(await shas({ author: 'ada', since: '2024-02-01T00:00:00Z' })).toEqual([brackets])
@@ -700,7 +704,7 @@ describe('searchCommits', () => {
     expect(await shas('bob*')).toEqual([beta])
     expect(await shas('{Add,Fix}*')).toEqual([beta, brackets, alpha])
     expect(await shas(`${beta.slice(0, 5)}*`)).toEqual([beta])
-    expect(await shas('ada !fix')).toEqual([alpha])
+    expect(await shas('ada@* !fix')).toEqual([alpha])
 
     // Inline /regex/flags and explicit regex mode
     expect(await shas('/^Add (alpha|beta)/i')).toEqual([beta, alpha])

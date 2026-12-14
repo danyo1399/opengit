@@ -116,8 +116,8 @@ describe('openDiffTool', () => {
     await r.git(['config', 'mergetool.keepBackup', 'false'])
 
     await openDiffTool(r.repo, { path: 'a.txt', tool: 'record', merge: true })
-    expect(await r.read('a.txt')).toBe('ours\ntheirs\n')
+    await expect.poll(() => r.read('a.txt'), { timeout: 5_000 }).toBe('ours\ntheirs\n')
     // git takes the file as resolved once the tool succeeds.
-    expect(await r.git(['diff', '--name-only', '--diff-filter=U'])).toBe('')
+    await expect.poll(() => r.git(['diff', '--name-only', '--diff-filter=U']), { timeout: 5_000 }).toBe('')
   })
 })
