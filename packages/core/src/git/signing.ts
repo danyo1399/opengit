@@ -116,6 +116,7 @@ function runProgram(program: string, args: string[], input?: string): Promise<{ 
           resolve({ exitCode: error ? (typeof error.code === 'number' ? error.code : 1) : 0, stdout, stderr })
         },
       )
+      child.stdin?.on('error', () => undefined)
       child.stdin?.end(input)
     } catch (error) {
       reject(error)
