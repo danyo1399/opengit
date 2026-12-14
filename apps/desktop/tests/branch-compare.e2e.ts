@@ -98,4 +98,96 @@ describe('branch commit comparison', () => {
     await page.locator('[data-file="base.txt"]').click()
     await page.getByText('working edit').waitFor()
   })
+
+  test('resizes commits and files columns by dragging, persists widths, and resets on double-click', async () => {
+    const fixture = await setupDivergedWithCherryPick()
+    const { page } = await open(fixture)
+
+    await page.locator('[data-ref-kind="local"][data-ref-name="feature"]').click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Compare with main', exact: true }).click()
+    await page.getByTestId('compare-view').waitFor()
+
+    const commitsColumn = page.getByTestId('compare-commits')
+    const filesColumn = page.getByTestId('compare-files')
+    const commitsResizer = page.getByTestId('compare-commits-resizer')
+    const filesResizer = page.getByTestId('compare-files-resizer')
+
+    await commitsColumn.waitFor()
+    await filesColumn.waitFor()
+    await commitsResizer.waitFor()
+    await filesResizer.waitFor()
+
+    const initialCommitsBox = await commitsColumn.boundingBox()
+    const initialFilesBox = await filesColumn.boundingBox()
+    const commitsResizerBox = await commitsResizer.boundingBox()
+    expect(initialCommitsBox).not.toBeNull()
+    expect(initialFilesBox).not.toBeNull()
+    expect(commitsResizerBox).not.toBeNull()
+
+    // Drag commits resizer right to widen commits column without changing files column width.
+    const commitsStartX = commitsResizerBox!.x + commitsResizerBox!.width / 2
+    const commitsStartY = commitsResizerBox!.y + commitsResizerBox!.height / 2
+    await page.mouse.move(commitsStartX, commitsStartY)
+    await page.mouse.down()
+    await page.mouse.move(commitsStartX + 120, commitsStartY, { steps: 5 })
+    await page.mouse.up()
+
+    const widenedCommitsBox = await commitsColumn.boundingBox()
+    const filesAfterCommitsResize = await filesColumn.boundingBox()
+    expect(widenedCommitsBox).not.toBeNull()
+    expect(filesAfterCommitsResize).not.toBeNull()
+    expect(widenedCommitsBox!.width).toBeGreaterThan(initialCommitsBox!.width + 80)
+    expect(Math.abs(filesAfterCommitsResize!.width - initialFilesBox!.width)).toBeLessThanOrEqual(2)
+
+    // Drag files resizer right to widen files column without changing commits column width.
+    const filesResizerBox = await filesResizer.boundingBox()
+    expect(filesResizerBox).not.toBeNull()
+    const filesStartX = filesResizerBox!.x + filesResizerBox!.width / 2
+    const filesStartY = filesResizerBox!.y + filesResizerBox!.height / 2
+    await page.mouse.move(filesStartX, filesStartY)
+    await page.mouse.down()
+    await page.mouse.move(filesStartX + 120, filesStartY, { steps: 5 })
+    await page.mouse.up()
+
+    const widenedFilesBox = await filesColumn.boundingBox()
+    const commitsAfterFilesResize = await commitsColumn.boundingBox()
+    expect(widenedFilesBox).not.toBeNull()
+    expect(commitsAfterFilesResize).not.toBeNull()
+    expect(widenedFilesBox!.width).toBeGreaterThan(initialFilesBox!.width + 80)
+    expect(Math.abs(commitsAfterFilesResize!.width - widenedCommitsBox!.width)).toBeLessThanOrEqual(2)
+
+    // Close and reopen Compare view; both column widths persist.
+    await page.getByTestId('close-view').click()
+    await page.locator('[data-ref-kind="local"][data-ref-name="feature"]').click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Compare with main', exact: true }).click()
+    await page.getByTestId('compare-view').waitFor()
+
+    const reopenedCommitsBox = await commitsColumn.boundingBox()
+    const reopenedFilesBox = await filesColumn.boundingBox()
+    expect(reopenedCommitsBox).not.toBeNull()
+    expect(reopenedFilesBox).not.toBeNull()
+    expect(Math.abs(reopenedCommitsBox!.width - widenedCommitsBox!.width)).toBeLessThanOrEqual(2)
+    expect(Math.abs(reopenedFilesBox!.width - widenedFilesBox!.width)).toBeLessThanOrEqual(2)
+
+    // Double-click commits resizer to reset only commits column.
+    await commitsResizer.dblclick()
+    await expect
+      .poll(async () => {
+        const box = await commitsColumn.boundingBox()
+        return box ? Math.abs(box.width - initialCommitsBox!.width) : Number.POSITIVE_INFINITY
+      })
+      .toBeLessThanOrEqual(4)
+    const filesAfterCommitsReset = await filesColumn.boundingBox()
+    expect(filesAfterCommitsReset).not.toBeNull()
+    expect(Math.abs(filesAfterCommitsReset!.width - widenedFilesBox!.width)).toBeLessThanOrEqual(2)
+
+    // Double-click files resizer to reset files column.
+    await filesResizer.dblclick()
+    await expect
+      .poll(async () => {
+        const box = await filesColumn.boundingBox()
+        return box ? Math.abs(box.width - initialFilesBox!.width) : Number.POSITIVE_INFINITY
+      })
+      .toBeLessThanOrEqual(4)
+  })
 })

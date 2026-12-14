@@ -745,13 +745,30 @@
   flex: 1;
   min-height: 0;
   min-width: 0;
+  overflow: hidden;
+}
+
+.og-compare__body--resizing,
+.og-compare__body--resizing * {
+  cursor: col-resize !important;
+  user-select: none;
+}
+
+.og-compare__resizer {
+  touch-action: none;
+  outline: none;
+}
+
+.og-compare__resizer:focus-visible {
+  background: var(--accent);
 }
 
 .og-compare__commits {
   display: flex;
-  flex: none;
+  flex: 0 1 auto;
   flex-direction: column;
   width: 300px;
+  min-width: 0;
   min-height: 0;
   border-right: 1px solid var(--border);
   background: var(--bg-panel);
@@ -1014,9 +1031,10 @@
 
 .og-compare__files {
   display: flex;
-  flex: none;
+  flex: 0 1 auto;
   flex-direction: column;
   width: 240px;
+  min-width: 0;
   min-height: 0;
   border-right: 1px solid var(--border);
   background: var(--bg-panel);
@@ -1025,6 +1043,7 @@
 .og-compare__files .og-difflist {
   flex: 1;
   width: auto;
+  min-width: 0;
   border-right: 0;
 }
 
@@ -1033,7 +1052,7 @@
   flex: 1;
   flex-direction: column;
   min-height: 0;
-  min-width: 0;
+  min-width: 160px;
 }
 
 /* Merged-branch cleanup */

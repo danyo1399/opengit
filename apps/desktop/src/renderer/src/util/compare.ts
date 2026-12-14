@@ -23,6 +23,67 @@ export interface CompareSideSummary {
   applied: number
 }
 
+export type CompareColumn = 'commits' | 'files'
+
+export interface CompareColumnWidths {
+  commits: number
+  files: number
+}
+
+export const COMPARE_COLUMN_DEFAULTS: Readonly<CompareColumnWidths> = {
+  commits: 300,
+  files: 240,
+}
+
+export const COMPARE_COLUMN_BOUNDS: Readonly<Record<CompareColumn, { min: number; max: number }>> = {
+  commits: { min: 180, max: 640 },
+  files: { min: 160, max: 640 },
+}
+
+export const COMPARE_MIN_DIFF_WIDTH = 160
+
+/** Clamp a comparison view column width to its bounds and remaining container space. */
+export function clampCompareColumnWidth(
+  column: CompareColumn,
+  width: number,
+  options?: { containerWidth?: number; otherWidth?: number },
+): number {
+  const { min, max } = COMPARE_COLUMN_BOUNDS[column]
+  const rounded = Number.isFinite(width) ? Math.round(width) : COMPARE_COLUMN_DEFAULTS[column]
+  const containerWidth = options?.containerWidth
+  const otherWidth = options?.otherWidth
+  const upper =
+    typeof containerWidth === 'number' &&
+    Number.isFinite(containerWidth) &&
+    containerWidth > 0 &&
+    typeof otherWidth === 'number' &&
+    Number.isFinite(otherWidth)
+      ? Math.min(max, Math.max(min, Math.floor(containerWidth - otherWidth - COMPARE_MIN_DIFF_WIDTH)))
+      : max
+  return Math.min(upper, Math.max(min, rounded))
+}
+
+/** Parse persisted comparison column widths from localStorage JSON, falling back to defaults. */
+export function parseCompareColumnWidths(raw: string | null): CompareColumnWidths {
+  if (!raw) return { ...COMPARE_COLUMN_DEFAULTS }
+  try {
+    const parsed = JSON.parse(raw) as Partial<Record<CompareColumn, unknown>> | null
+    if (!parsed || typeof parsed !== 'object') return { ...COMPARE_COLUMN_DEFAULTS }
+    return {
+      commits:
+        typeof parsed.commits === 'number' && Number.isFinite(parsed.commits)
+          ? clampCompareColumnWidth('commits', parsed.commits)
+          : COMPARE_COLUMN_DEFAULTS.commits,
+      files:
+        typeof parsed.files === 'number' && Number.isFinite(parsed.files)
+          ? clampCompareColumnWidth('files', parsed.files)
+          : COMPARE_COLUMN_DEFAULTS.files,
+    }
+  } catch {
+    return { ...COMPARE_COLUMN_DEFAULTS }
+  }
+}
+
 /** Return commits for display, optionally hiding ones already applied (rebased/cherry-picked) to the other branch. */
 export function filterComparedCommits(commits: readonly ComparedCommit[], hideApplied: boolean): ComparedCommit[] {
   return hideApplied ? commits.filter((commit) => !commit.applied) : [...commits]

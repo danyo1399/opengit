@@ -1,6 +1,16 @@
 import { describe, expect, it } from 'vitest'
 import type { BranchComparison, ComparedCommit } from '@opengit/core'
-import { EMPTY_TREE, filterComparedCommits, resolveCompareDiffRequest, summarizeComparedCommits } from '@renderer/util/compare'
+import {
+  COMPARE_COLUMN_BOUNDS,
+  COMPARE_COLUMN_DEFAULTS,
+  COMPARE_MIN_DIFF_WIDTH,
+  EMPTY_TREE,
+  clampCompareColumnWidth,
+  filterComparedCommits,
+  parseCompareColumnWidths,
+  resolveCompareDiffRequest,
+  summarizeComparedCommits,
+} from '@renderer/util/compare'
 
 const sha = (name: string): string => name.padEnd(40, '0')
 
@@ -154,5 +164,66 @@ describe('resolveCompareDiffRequest', () => {
     // Unknown or empty selection returns null
     expect(resolveCompareDiffRequest({ comparison, scope: { kind: 'commits', side: 'ahead', shas: [sha('missing')] }, diffMode: 'tip' })).toBeNull()
     expect(resolveCompareDiffRequest({ comparison, scope: { kind: 'commits', side: 'ahead', shas: [] }, diffMode: 'tip' })).toBeNull()
+  })
+})
+
+describe('clampCompareColumnWidth', () => {
+  it('clamps commits and files widths within configured bounds and rounds fractional pixels', () => {
+    expect(clampCompareColumnWidth('commits', 100)).toBe(COMPARE_COLUMN_BOUNDS.commits.min)
+    expect(clampCompareColumnWidth('commits', 900)).toBe(COMPARE_COLUMN_BOUNDS.commits.max)
+    expect(clampCompareColumnWidth('commits', 325.6)).toBe(326)
+
+    expect(clampCompareColumnWidth('files', 90)).toBe(COMPARE_COLUMN_BOUNDS.files.min)
+    expect(clampCompareColumnWidth('files', 900)).toBe(COMPARE_COLUMN_BOUNDS.files.max)
+    expect(clampCompareColumnWidth('files', 274.2)).toBe(274)
+  })
+
+  it('falls back to column defaults when width is not finite', () => {
+    expect(clampCompareColumnWidth('commits', Number.NaN)).toBe(COMPARE_COLUMN_DEFAULTS.commits)
+    expect(clampCompareColumnWidth('files', Number.POSITIVE_INFINITY)).toBe(COMPARE_COLUMN_DEFAULTS.files)
+  })
+
+  it('caps upper bound to leave room for the sibling column and minimum diff width', () => {
+    const containerWidth = 800
+    const otherWidth = 240
+    const expectedCap = containerWidth - otherWidth - COMPARE_MIN_DIFF_WIDTH // 400
+    expect(clampCompareColumnWidth('commits', 550, { containerWidth, otherWidth })).toBe(expectedCap)
+    expect(clampCompareColumnWidth('commits', 350, { containerWidth, otherWidth })).toBe(350)
+  })
+
+  it('preserves at least the column minimum when the container is very narrow', () => {
+    expect(clampCompareColumnWidth('commits', 400, { containerWidth: 300, otherWidth: 240 })).toBe(
+      COMPARE_COLUMN_BOUNDS.commits.min,
+    )
+    expect(clampCompareColumnWidth('files', 400, { containerWidth: 300, otherWidth: 300 })).toBe(
+      COMPARE_COLUMN_BOUNDS.files.min,
+    )
+  })
+})
+
+describe('parseCompareColumnWidths', () => {
+  it('returns defaults for null, empty, non-object, or malformed JSON', () => {
+    expect(parseCompareColumnWidths(null)).toEqual(COMPARE_COLUMN_DEFAULTS)
+    expect(parseCompareColumnWidths('')).toEqual(COMPARE_COLUMN_DEFAULTS)
+    expect(parseCompareColumnWidths('123')).toEqual(COMPARE_COLUMN_DEFAULTS)
+    expect(parseCompareColumnWidths('{bad json')).toEqual(COMPARE_COLUMN_DEFAULTS)
+  })
+
+  it('parses valid widths and clamps or falls back per column', () => {
+    expect(parseCompareColumnWidths(JSON.stringify({ commits: 420, files: 310 }))).toEqual({
+      commits: 420,
+      files: 310,
+    })
+    expect(parseCompareColumnWidths(JSON.stringify({ commits: 50, files: 999 }))).toEqual({
+      commits: COMPARE_COLUMN_BOUNDS.commits.min,
+      files: COMPARE_COLUMN_BOUNDS.files.max,
+    })
+    expect(parseCompareColumnWidths(JSON.stringify({ commits: 'wide', files: Number.NaN }))).toEqual(
+      COMPARE_COLUMN_DEFAULTS,
+    )
+    expect(parseCompareColumnWidths(JSON.stringify({ commits: 360 }))).toEqual({
+      commits: 360,
+      files: COMPARE_COLUMN_DEFAULTS.files,
+    })
   })
 })

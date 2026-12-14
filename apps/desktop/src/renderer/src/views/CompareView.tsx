@@ -3,7 +3,16 @@
  * marks rebased/cherry-picked equivalents (`applied`), and displays the combined or
  * commit-scoped file diff on the right.
  */
-import { useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react'
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
+  type ReactNode,
+} from 'react'
 import type { BranchComparison, ComparedCommit, FileDiff, Sha } from '@opengit/core'
 import { ArrowLeftRight, Check, Cherry, ChevronDown, ChevronRight, Copy, EyeOff, GitBranch } from 'lucide-react'
 import { api, errorMessage } from '@renderer/api/client'
@@ -24,9 +33,15 @@ import { IconButton } from '@renderer/ui/Button'
 import { FilterableSelect } from '@renderer/ui/Field'
 import { EmptyState, SegmentedControl } from '@renderer/ui/Misc'
 import {
+  COMPARE_COLUMN_BOUNDS,
+  COMPARE_COLUMN_DEFAULTS,
+  clampCompareColumnWidth,
   filterComparedCommits,
+  parseCompareColumnWidths,
   resolveCompareDiffRequest,
   summarizeComparedCommits,
+  type CompareColumn,
+  type CompareColumnWidths,
   type CompareDiffMode,
   type CompareDiffScope,
   type CompareSide,
@@ -36,6 +51,26 @@ import { fullDateTime, hueFor, initials, relativeTime, shortSha } from '@rendere
 import { DiffToolbar, WHOLE_FILE_CONTEXT } from './DiffPage'
 import { useNow } from './GraphView'
 import { ViewFrame } from './RepoView'
+
+const COMPARE_WIDTHS_KEY = 'opengit.compare-column-widths'
+const COMPARE_KEYBOARD_STEP = 16
+const COMPARE_KEYBOARD_STEP_LARGE = 48
+
+function readCompareWidths(): CompareColumnWidths {
+  try {
+    return parseCompareColumnWidths(localStorage.getItem(COMPARE_WIDTHS_KEY))
+  } catch {
+    return { ...COMPARE_COLUMN_DEFAULTS }
+  }
+}
+
+function saveCompareWidths(widths: CompareColumnWidths): void {
+  try {
+    localStorage.setItem(COMPARE_WIDTHS_KEY, JSON.stringify(widths))
+  } catch {
+    // Remembering widths is a convenience.
+  }
+}
 
 function AuthorAvatar({ commit, url }: { commit: ComparedCommit; url: string | null | undefined }) {
   if (url) return <img className="og-multicommit__avatar" src={url} alt="" aria-hidden />
@@ -224,6 +259,21 @@ export function CompareView({ base, compare }: { base: string; compare: string }
   const wholeFile = diffLayout !== 'hunk'
   const now = useNow()
   const diffRef = useRef<DiffViewHandle>(null)
+  const bodyRef = useRef<HTMLDivElement>(null)
+  const commitsRef = useRef<HTMLElement>(null)
+  const filesRef = useRef<HTMLElement>(null)
+  const resizeDragRef = useRef<{
+    column: CompareColumn
+    startX: number
+    startWidth: number
+    otherWidth: number
+    latestWidth: number | null
+  } | null>(null)
+
+  const [columnWidths, setColumnWidths] = useState<CompareColumnWidths>(readCompareWidths)
+  const columnWidthsRef = useRef(columnWidths)
+  columnWidthsRef.current = columnWidths
+  const [resizingColumn, setResizingColumn] = useState<CompareColumn | null>(null)
 
   const [comparison, setComparison] = useState<BranchComparison | null>(null)
   const [compareError, setCompareError] = useState('')
@@ -431,6 +481,79 @@ export function CompareView({ base, compare }: { base: string; compare: string }
       : { kind: 'range', from: diffRequest.from, to: diffRequest.to, title: diffRequest.title }
     : null
 
+  const commitColumnWidth = (column: CompareColumn, width: number) => {
+    const next = { ...columnWidthsRef.current, [column]: width }
+    columnWidthsRef.current = next
+    setColumnWidths(next)
+    saveCompareWidths(next)
+  }
+
+  const measureColumnWidth = (column: CompareColumn) => {
+    const element = column === 'commits' ? commitsRef.current : filesRef.current
+    return element?.getBoundingClientRect().width ?? columnWidthsRef.current[column]
+  }
+
+  const startColumnResize = (column: CompareColumn, event: ReactPointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0) return
+    event.preventDefault()
+    const other: CompareColumn = column === 'commits' ? 'files' : 'commits'
+    resizeDragRef.current = {
+      column,
+      startX: event.clientX,
+      startWidth: measureColumnWidth(column),
+      otherWidth: measureColumnWidth(other),
+      latestWidth: null,
+    }
+    setResizingColumn(column)
+    event.currentTarget.setPointerCapture(event.pointerId)
+  }
+
+  const moveColumnResize = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = resizeDragRef.current
+    if (!drag) return
+    const nextWidth = clampCompareColumnWidth(drag.column, drag.startWidth + (event.clientX - drag.startX), {
+      containerWidth: bodyRef.current?.clientWidth,
+      otherWidth: drag.otherWidth,
+    })
+    drag.latestWidth = nextWidth
+    if (columnWidthsRef.current[drag.column] !== nextWidth) {
+      const next = { ...columnWidthsRef.current, [drag.column]: nextWidth }
+      columnWidthsRef.current = next
+      setColumnWidths(next)
+    }
+  }
+
+  const stopColumnResize = () => {
+    const drag = resizeDragRef.current
+    if (!drag) return
+    resizeDragRef.current = null
+    setResizingColumn(null)
+    if (drag.latestWidth !== null) {
+      commitColumnWidth(drag.column, drag.latestWidth)
+    }
+  }
+
+  const resetColumnWidth = (column: CompareColumn) => {
+    commitColumnWidth(column, COMPARE_COLUMN_DEFAULTS[column])
+  }
+
+  const handleColumnResizeKeyDown = (column: CompareColumn, event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+      event.preventDefault()
+      const step = event.shiftKey ? COMPARE_KEYBOARD_STEP_LARGE : COMPARE_KEYBOARD_STEP
+      const delta = event.key === 'ArrowRight' ? step : -step
+      const other: CompareColumn = column === 'commits' ? 'files' : 'commits'
+      const nextWidth = clampCompareColumnWidth(column, measureColumnWidth(column) + delta, {
+        containerWidth: bodyRef.current?.clientWidth,
+        otherWidth: measureColumnWidth(other),
+      })
+      commitColumnWidth(column, nextWidth)
+    } else if (event.key === 'Home' || event.key === 'Enter') {
+      event.preventDefault()
+      resetColumnWidth(column)
+    }
+  }
+
   let diffPane: ReactNode
   if (compareError) {
     diffPane = <EmptyState title="Could not compare branches">{compareError}</EmptyState>
@@ -539,8 +662,8 @@ export function CompareView({ base, compare }: { base: string; compare: string }
         </>
       }
     >
-      <div className="og-compare__body">
-        <aside className="og-compare__commits" data-testid="compare-commits">
+      <div ref={bodyRef} className={cx('og-compare__body', resizingColumn && 'og-compare__body--resizing')}>
+        <aside ref={commitsRef} className="og-compare__commits" style={{ width: columnWidths.commits }} data-testid="compare-commits">
           <button
             type="button"
             className={cx('og-compare__all', scope.kind === 'all' && 'og-compare__all--active')}
@@ -612,7 +735,26 @@ export function CompareView({ base, compare }: { base: string; compare: string }
           )}
         </aside>
 
-        <aside className="og-compare__files" data-testid="compare-files">
+        <div
+          className={cx('og-resizer og-compare__resizer', resizingColumn === 'commits' && 'og-resizer--dragging')}
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize commits column"
+          aria-valuemin={COMPARE_COLUMN_BOUNDS.commits.min}
+          aria-valuemax={COMPARE_COLUMN_BOUNDS.commits.max}
+          aria-valuenow={Math.round(columnWidths.commits)}
+          title="Drag to resize (double-click to reset)"
+          data-testid="compare-commits-resizer"
+          tabIndex={0}
+          onPointerDown={(event) => startColumnResize('commits', event)}
+          onPointerMove={moveColumnResize}
+          onPointerUp={stopColumnResize}
+          onPointerCancel={stopColumnResize}
+          onDoubleClick={() => resetColumnWidth('commits')}
+          onKeyDown={(event) => handleColumnResizeKeyDown('commits', event)}
+        />
+
+        <aside ref={filesRef} className="og-compare__files" style={{ width: columnWidths.files }} data-testid="compare-files">
           {identicalTrees && (
             <div className="og-commitpanel__compare og-muted" data-testid="compare-identical-trees">
               No file differences between branch tips — commits may have been squashed or reverted.
@@ -635,6 +777,25 @@ export function CompareView({ base, compare }: { base: string; compare: string }
             <EmptyState title={diffError ? 'Diff unavailable' : 'Loading…'} />
           )}
         </aside>
+
+        <div
+          className={cx('og-resizer og-compare__resizer', resizingColumn === 'files' && 'og-resizer--dragging')}
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize files column"
+          aria-valuemin={COMPARE_COLUMN_BOUNDS.files.min}
+          aria-valuemax={COMPARE_COLUMN_BOUNDS.files.max}
+          aria-valuenow={Math.round(columnWidths.files)}
+          title="Drag to resize (double-click to reset)"
+          data-testid="compare-files-resizer"
+          tabIndex={0}
+          onPointerDown={(event) => startColumnResize('files', event)}
+          onPointerMove={moveColumnResize}
+          onPointerUp={stopColumnResize}
+          onPointerCancel={stopColumnResize}
+          onDoubleClick={() => resetColumnWidth('files')}
+          onKeyDown={(event) => handleColumnResizeKeyDown('files', event)}
+        />
 
         <div className="og-compare__diff" data-testid="compare-diff">
           {diffPane}
