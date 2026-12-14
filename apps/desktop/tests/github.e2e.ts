@@ -1059,13 +1059,22 @@ describe('GitHub issues, read and worked on through the gh CLI', () => {
     await expect.poll(() => page.getByTestId('issue-7').innerText()).toContain('Renamed on GitHub')
   })
 
-  test('shows issue label pills in the hover tooltip', async () => {
+  test('shows issue label pills in the hover tooltip placed to the right of the panel without covering neighboring rows', async () => {
     const fixture = await repository()
+    const longTitle = 'Investigate hover tooltip obscuring neighboring issue rows inside the left sidebar list'
     await fs.writeFile(
       fixture.path('issues.json'),
       JSON.stringify([
         {
           ...ISSUES[0],
+          number: 6,
+          title: 'First issue above the hovered row',
+          url: address('issues', 6),
+          labels: [{ name: 'triage' }],
+        },
+        {
+          ...ISSUES[0],
+          title: longTitle,
           labels: [{ name: 'bug' }, { name: 'enhancement' }, { name: 'needs triage' }],
         },
         {
@@ -1079,24 +1088,65 @@ describe('GitHub issues, read and worked on through the gh CLI', () => {
     )
 
     app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin') })
-    const { page } = app
+    const { page, screenshot } = app
     await page.getByTestId('repo-view').waitFor()
     await ensureSectionOpen(page, 'issues')
 
+    const issue6 = page.getByTestId('issue-6')
     const issue7 = page.getByTestId('issue-7')
+    const issue8 = page.getByTestId('issue-8')
+    await issue6.waitFor()
     await issue7.waitFor()
+    await issue8.waitFor()
+
+    const issue6Box = (await issue6.boundingBox())!
+    const issue7Box = (await issue7.boundingBox())!
+    const issue8Box = (await issue8.boundingBox())!
+    const viewport = await page.evaluate(() => ({ width: window.innerWidth, height: window.innerHeight }))
+
+    const overlaps = (
+      a: { x: number; y: number; width: number; height: number },
+      b: { x: number; y: number; width: number; height: number },
+    ) => a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y
+
     await issue7.hover()
 
     const tooltip = page.locator('.og-tooltip')
-    await tooltip.waitFor()
-    expect(await tooltip.locator('.og-tooltip__text').innerText()).toBe('Nothing works')
+    await tooltip.waitFor({ state: 'visible' })
+    await expect.poll(() => tooltip.evaluate((el) => getComputedStyle(el).opacity)).toBe('1')
+    expect(await tooltip.locator('.og-tooltip__text').innerText()).toBe(longTitle)
     expect(await tooltip.locator('.og-tooltip__pill').allInnerTexts()).toEqual(['bug', 'enhancement', 'needs triage'])
+    expect(await tooltip.getAttribute('data-side')).toBe('right')
 
-    const issue8 = page.getByTestId('issue-8')
-    await issue8.waitFor()
+    const portalInfo = await tooltip.evaluate((el) => ({
+      parentTag: el.parentElement?.tagName,
+      position: getComputedStyle(el).position,
+    }))
+    expect(portalInfo).toEqual({ parentTag: 'BODY', position: 'fixed' })
+
+    const tooltip7Box = (await tooltip.boundingBox())!
+    expect(tooltip7Box.x).toBeGreaterThanOrEqual(issue7Box.x + issue7Box.width)
+    expect(Math.abs(tooltip7Box.y - issue7Box.y)).toBeLessThanOrEqual(2)
+    expect(overlaps(tooltip7Box, issue6Box)).toBe(false)
+    expect(overlaps(tooltip7Box, issue7Box)).toBe(false)
+    expect(overlaps(tooltip7Box, issue8Box)).toBe(false)
+    expect(tooltip7Box.x + tooltip7Box.width).toBeLessThanOrEqual(viewport.width - 7.5)
+    expect(tooltip7Box.y).toBeGreaterThanOrEqual(7.5)
+    expect(tooltip7Box.y + tooltip7Box.height).toBeLessThanOrEqual(viewport.height - 7.5)
+
+    await screenshot('issues-panel-tooltip-right')
+
     await issue8.hover()
     await expect.poll(() => tooltip.locator('.og-tooltip__text').innerText()).toBe('Second issue without labels')
+    await expect.poll(() => tooltip.evaluate((el) => getComputedStyle(el).opacity)).toBe('1')
     expect(await page.locator('.og-tooltip .og-tooltip__pill').count()).toBe(0)
+    expect(await tooltip.getAttribute('data-side')).toBe('right')
+
+    const tooltip8Box = (await tooltip.boundingBox())!
+    expect(tooltip8Box.x).toBeGreaterThanOrEqual(issue8Box.x + issue8Box.width)
+    expect(Math.abs(tooltip8Box.y - issue8Box.y)).toBeLessThanOrEqual(2)
+    expect(overlaps(tooltip8Box, issue7Box)).toBe(false)
+    expect(overlaps(tooltip8Box, issue8Box)).toBe(false)
   })
 })
 
