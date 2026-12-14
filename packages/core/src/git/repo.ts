@@ -319,6 +319,7 @@ async function execute(
     if (options.onStderr) {
       child.stderr?.on('data', (chunk: Buffer) => options.onStderr?.(chunk.toString('utf8')))
     }
+    child.stdin?.on('error', () => undefined)
     child.stdin?.end(options.input)
   })
 }
@@ -361,6 +362,7 @@ export async function openRepo(
           resolve({ code: error ? 1 : 0, out: stdout.trim() })
         },
       )
+      child.stdin?.on('error', () => undefined)
       child.stdin?.end()
     })
 

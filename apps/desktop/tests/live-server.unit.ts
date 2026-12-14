@@ -220,23 +220,23 @@ describe('createLiveServerApi', () => {
     await sseConnected
 
     // Writing to .git or node_modules should be ignored, while styles.css triggers cssOnly reload.
+    // On macOS, FSEvents can coalesce delayed temp-dir creation events into the first reload batch,
+    // so retry the CSS write until a clean cssOnly reload arrives.
     await fs.mkdir(path.join(root, '.git'), { recursive: true })
     await fs.writeFile(path.join(root, '.git', 'index'), 'ignored')
-    await fs.writeFile(path.join(root, 'styles.css'), 'body { color: blue; }\n')
-
-    await new Promise<void>((resolve, reject) => {
-      const deadline = Date.now() + 3000
-      const timer = setInterval(() => {
-        if (sseEvents.join('').includes('event: reload')) {
-          clearInterval(timer)
-          resolve()
-        } else if (Date.now() > deadline) {
-          clearInterval(timer)
-          reject(new Error(`Expected SSE reload event, got: ${sseEvents.join('')}`))
-        }
-      }, 25)
-    })
-    expect(sseEvents.join('')).toContain('"cssOnly":true')
+    let cssAttempt = 0
+    await expect
+      .poll(
+        async () => {
+          cssAttempt += 1
+          await fs.writeFile(path.join(root, 'styles.css'), `body { color: blue; /* ${cssAttempt} */ }\n`)
+          await new Promise((resolve) => setTimeout(resolve, 120))
+          return sseEvents.join('')
+        },
+        { timeout: 5_000, interval: 100 },
+      )
+      .toContain('"cssOnly":true')
+    expect(sseEvents.join('')).not.toContain('.git')
 
     // Stopping with an active SSE client completes quickly and frees the port.
     await controller.api.stop(root)
