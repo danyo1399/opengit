@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from 'node:child_process'
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import * as nodeFs from 'node:fs'
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -640,12 +640,276 @@ describe('watchdog script generation and env sanitization', () => {
     expect(script).toContain('Env:OPENGIT_RB_*')
     expect(script).toContain('Start-Process -FilePath $launchPath')
 
+    // Must remain compatible with Windows PowerShell 5.1 (no PS 7-only operators).
+    expect(script).not.toContain('??')
+    expect(script).not.toContain('??=')
+    expect(script).not.toContain('&&')
+    expect(script).not.toContain('||')
+    expect(script).not.toMatch(/\?\./)
+    expect(script).not.toMatch(/\?\[/)
+    expect(script).not.toMatch(/\s\?\s[^\r\n]*\s:\s/)
+
+    expect(script).toContain('[string]::IsNullOrWhiteSpace($env:OPENGIT_RB_OLD_PID)')
+    expect(script).toContain('[string]::IsNullOrWhiteSpace($env:OPENGIT_RB_WAIT_EXIT_SEC)')
+    expect(script).toContain('[string]::IsNullOrWhiteSpace($env:OPENGIT_RB_TIMEOUT_SEC)')
+    expect(script).toContain('[string]::IsNullOrWhiteSpace($env:OPENGIT_RB_POLL_INTERVAL)')
+    expect(script).toContain('Add-Content -LiteralPath $logFile')
+    expect(script).toContain('Test-Path -LiteralPath')
+    expect(script).toContain('WildcardPattern]::Escape($backupPath)')
+    expect(/^[\x00-\x7F]*$/.test(script)).toBe(true)
+
     const posix = buildPosixWatchdogScript()
     expect(posix).toContain('OPENGIT_RB_CANCEL')
     expect(posix).toContain('OPENGIT_RB_HEALTH')
     expect(posix).toContain('OPENGIT_RB_TRIGGER')
     expect(posix).toContain('/usr/bin/ditto')
     expect(posix).toContain('unset_rb_env')
+  })
+})
+
+describe.runIf(process.platform === 'win32')('Windows PowerShell 5.1 watchdog script parsing and execution', () => {
+  function runPowerShell(args: string[], env: NodeJS.ProcessEnv) {
+    return spawnSync('powershell.exe', args, {
+      env,
+      encoding: 'utf8',
+      timeout: 20_000,
+    })
+  }
+
+  async function spawnExitedPid(): Promise<number> {
+    const child = spawnSleeper(30)
+    const pid = child.pid!
+    const exited = new Promise<void>((resolve) => child.once('exit', () => resolve()))
+    killQuietly(pid)
+    await exited
+    return pid
+  }
+
+  it('parses watchdog.ps1 with zero errors via Windows PowerShell Parser::ParseFile', () => {
+    const dir = makeTempDir()
+    const scriptPath = join(dir, 'watchdog.ps1')
+    writeFileSync(scriptPath, buildWindowsWatchdogScript(), 'utf8')
+
+    const parseCommand = [
+      '$tokens = $null; $errors = $null;',
+      '[void][System.Management.Automation.Language.Parser]::ParseFile($env:WATCHDOG_SCRIPT_PATH, [ref]$tokens, [ref]$errors);',
+      'if ($errors.Count -gt 0) { $errors | ForEach-Object { [Console]::Error.WriteLine($_.Message) }; exit 1 };',
+      'Write-Output "PARSE_OK"',
+    ].join(' ')
+
+    const result = runPowerShell(
+      ['-NoProfile', '-NonInteractive', '-Command', parseCommand],
+      { ...sanitizeWatchdogEnv(process.env), WATCHDOG_SCRIPT_PATH: scriptPath },
+    )
+    expect(result.error).toBeUndefined()
+    expect(result.status).toBe(0)
+    expect(result.stderr.trim()).toBe('')
+    expect(result.stdout.trim()).toBe('PARSE_OK')
+  })
+
+  it('exits cleanly when health.json exists, honoring defaults for missing/empty/whitespace env vars and paths with spaces and brackets', () => {
+    const dir = makeTempDir()
+    const specialDir = join(dir, 'My App [1]')
+    const installDir = join(specialDir, 'install')
+    const backupDir = join(specialDir, 'backup', 'app')
+    mkdirSync(installDir, { recursive: true })
+    mkdirSync(backupDir, { recursive: true })
+
+    writeFileSync(join(installDir, 'opengit.exe'), 'v0.2.0-healthy', 'utf8')
+    writeFileSync(join(backupDir, 'opengit.exe'), 'v0.1.6', 'utf8')
+
+    const scriptPath = join(specialDir, 'watchdog.ps1')
+    const healthFile = join(specialDir, 'health.json')
+    const logFile = join(specialDir, 'watchdog.log')
+    writeFileSync(scriptPath, buildWindowsWatchdogScript(), 'utf8')
+    writeFileSync(healthFile, JSON.stringify({ version: '0.2.0' }), 'utf8')
+
+    const result = runPowerShell(
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', scriptPath],
+      {
+        ...sanitizeWatchdogEnv(process.env),
+        OPENGIT_RB_KIND: 'win-nsis',
+        OPENGIT_RB_OLD_PID: '   ',
+        OPENGIT_RB_WAIT_EXIT_SEC: '',
+        OPENGIT_RB_INSTALL_PATH: installDir,
+        OPENGIT_RB_BACKUP_PATH: backupDir,
+        OPENGIT_RB_HEALTH: healthFile,
+        OPENGIT_RB_LOG: logFile,
+        OPENGIT_RB_SKIP_RELAUNCH: '1',
+      },
+    )
+
+    expect(result.error).toBeUndefined()
+    expect(result.status).toBe(0)
+    expect(readFileSync(join(installDir, 'opengit.exe'), 'utf8')).toBe('v0.2.0-healthy')
+    expect(existsSync(logFile)).toBe(true)
+    expect(readFileSync(logFile, 'utf8')).toContain('Watchdog started')
+  })
+
+  it('restores backup and updates manifest on startup timeout with fractional poll interval', async () => {
+    const dir = makeTempDir()
+    const configDir = join(dir, 'config')
+    const rollbackDir = join(configDir, UPDATE_ROLLBACK_DIR)
+    const installDir = join(dir, 'install')
+    const backupDir = join(rollbackDir, 'backup', 'app')
+    mkdirSync(installDir, { recursive: true })
+    mkdirSync(backupDir, { recursive: true })
+
+    writeFileSync(join(installDir, 'opengit.exe'), 'v0.2.0-broken', 'utf8')
+    writeFileSync(join(backupDir, 'opengit.exe'), 'v0.1.6-good', 'utf8')
+
+    const baseManifest: UpdateRollbackManifest = {
+      version: 1,
+      status: 'pending',
+      kind: 'win-nsis',
+      previousVersion: '0.1.6',
+      targetVersion: '0.2.0',
+      installPath: installDir,
+      launchPath: join(installDir, 'opengit.exe'),
+      backupPath: backupDir,
+      startedAt: Date.now(),
+    }
+    await writeRollbackManifest(configDir, baseManifest)
+
+    const timeoutManifestPath = join(rollbackDir, 'manifest-rolled-back-timeout.json')
+    const failedManifestPath = join(rollbackDir, 'manifest-rollback-failed.json')
+    writeFileSync(
+      timeoutManifestPath,
+      JSON.stringify({ ...baseManifest, status: 'rolled-back', failedVersion: '0.2.0', notified: false }, null, 2),
+      'utf8',
+    )
+    writeFileSync(
+      failedManifestPath,
+      JSON.stringify({ ...baseManifest, status: 'rollback-failed', failedVersion: '0.2.0', notified: false }, null, 2),
+      'utf8',
+    )
+
+    const scriptPath = join(rollbackDir, 'watchdog.ps1')
+    writeFileSync(scriptPath, buildWindowsWatchdogScript(), 'utf8')
+    const exitedPid = await spawnExitedPid()
+
+    const result = runPowerShell(
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', scriptPath],
+      {
+        ...sanitizeWatchdogEnv(process.env),
+        OPENGIT_RB_KIND: 'win-nsis',
+        OPENGIT_RB_OLD_PID: String(exitedPid),
+        OPENGIT_RB_WAIT_EXIT_SEC: '5',
+        OPENGIT_RB_TIMEOUT_SEC: '0.3',
+        OPENGIT_RB_POLL_INTERVAL: '0.1',
+        OPENGIT_RB_INSTALL_PATH: installDir,
+        OPENGIT_RB_BACKUP_PATH: backupDir,
+        OPENGIT_RB_LAUNCH_PATH: join(installDir, 'opengit.exe'),
+        OPENGIT_RB_MANIFEST: join(configDir, UPDATE_ROLLBACK_MANIFEST_FILE),
+        OPENGIT_RB_MANIFEST_TIMEOUT: timeoutManifestPath,
+        OPENGIT_RB_MANIFEST_FAILED: failedManifestPath,
+        OPENGIT_RB_CANCEL: join(rollbackDir, 'cancel'),
+        OPENGIT_RB_HEALTH: join(rollbackDir, 'health.json'),
+        OPENGIT_RB_TRIGGER: join(rollbackDir, 'trigger.json'),
+        OPENGIT_RB_TRIGGER_PID_FILE: join(rollbackDir, 'trigger.pid'),
+        OPENGIT_RB_LOG: join(rollbackDir, 'watchdog.log'),
+        OPENGIT_RB_SKIP_RELAUNCH: '1',
+      },
+    )
+
+    expect(result.error).toBeUndefined()
+    expect(result.status).toBe(0)
+    expect(readFileSync(join(installDir, 'opengit.exe'), 'utf8')).toBe('v0.1.6-good')
+    expect(readRollbackManifest(configDir)).toMatchObject({
+      status: 'rolled-back',
+      failedVersion: '0.2.0',
+    })
+  })
+
+  it('restores backup immediately when trigger.json is present', async () => {
+    const dir = makeTempDir()
+    const configDir = join(dir, 'config')
+    const rollbackDir = join(configDir, UPDATE_ROLLBACK_DIR)
+    const installDir = join(dir, 'install')
+    const backupDir = join(rollbackDir, 'backup', 'app')
+    mkdirSync(installDir, { recursive: true })
+    mkdirSync(backupDir, { recursive: true })
+
+    writeFileSync(join(installDir, 'opengit.exe'), 'v0.2.0-broken', 'utf8')
+    writeFileSync(join(backupDir, 'opengit.exe'), 'v0.1.6-good', 'utf8')
+
+    const baseManifest: UpdateRollbackManifest = {
+      version: 1,
+      status: 'pending',
+      kind: 'win-nsis',
+      previousVersion: '0.1.6',
+      targetVersion: '0.2.0',
+      installPath: installDir,
+      launchPath: join(installDir, 'opengit.exe'),
+      backupPath: backupDir,
+      startedAt: Date.now(),
+    }
+    await writeRollbackManifest(configDir, baseManifest)
+
+    const timeoutManifestPath = join(rollbackDir, 'manifest-rolled-back-timeout.json')
+    const failedManifestPath = join(rollbackDir, 'manifest-rollback-failed.json')
+    const triggerPath = join(rollbackDir, 'trigger.json')
+    writeFileSync(
+      timeoutManifestPath,
+      JSON.stringify({ ...baseManifest, status: 'rolled-back', failedVersion: '0.2.0', notified: false }, null, 2),
+      'utf8',
+    )
+    writeFileSync(
+      failedManifestPath,
+      JSON.stringify({ ...baseManifest, status: 'rollback-failed', failedVersion: '0.2.0', notified: false }, null, 2),
+      'utf8',
+    )
+    writeFileSync(
+      triggerPath,
+      JSON.stringify(
+        {
+          ...baseManifest,
+          status: 'rolled-back',
+          failedVersion: '0.2.0',
+          reason: 'Fatal startup crash',
+          notified: false,
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    )
+
+    const scriptPath = join(rollbackDir, 'watchdog.ps1')
+    writeFileSync(scriptPath, buildWindowsWatchdogScript(), 'utf8')
+    const exitedPid = await spawnExitedPid()
+
+    const result = runPowerShell(
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', scriptPath],
+      {
+        ...sanitizeWatchdogEnv(process.env),
+        OPENGIT_RB_KIND: 'win-nsis',
+        OPENGIT_RB_OLD_PID: String(exitedPid),
+        OPENGIT_RB_WAIT_EXIT_SEC: '5',
+        OPENGIT_RB_TIMEOUT_SEC: '30',
+        OPENGIT_RB_POLL_INTERVAL: '0.1',
+        OPENGIT_RB_INSTALL_PATH: installDir,
+        OPENGIT_RB_BACKUP_PATH: backupDir,
+        OPENGIT_RB_LAUNCH_PATH: join(installDir, 'opengit.exe'),
+        OPENGIT_RB_MANIFEST: join(configDir, UPDATE_ROLLBACK_MANIFEST_FILE),
+        OPENGIT_RB_MANIFEST_TIMEOUT: timeoutManifestPath,
+        OPENGIT_RB_MANIFEST_FAILED: failedManifestPath,
+        OPENGIT_RB_CANCEL: join(rollbackDir, 'cancel'),
+        OPENGIT_RB_HEALTH: join(rollbackDir, 'health.json'),
+        OPENGIT_RB_TRIGGER: triggerPath,
+        OPENGIT_RB_TRIGGER_PID_FILE: join(rollbackDir, 'trigger.pid'),
+        OPENGIT_RB_LOG: join(rollbackDir, 'watchdog.log'),
+        OPENGIT_RB_SKIP_RELAUNCH: '1',
+      },
+    )
+
+    expect(result.error).toBeUndefined()
+    expect(result.status).toBe(0)
+    expect(readFileSync(join(installDir, 'opengit.exe'), 'utf8')).toBe('v0.1.6-good')
+    expect(readRollbackManifest(configDir)).toMatchObject({
+      status: 'rolled-back',
+      reason: 'Fatal startup crash',
+    })
   })
 })
 
