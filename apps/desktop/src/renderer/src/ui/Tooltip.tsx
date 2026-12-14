@@ -4,9 +4,10 @@ import { cx } from '@renderer/util/cx'
 
 export type { TooltipSide }
 
-const HIDE_KEYS = new Set(['Escape', 'Enter', ' ', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Tab'])
+export const TOOLTIP_HIDE_KEYS = new Set(['Escape', 'Enter', ' ', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Tab'])
 const TOOLTIP_EDGE_MARGIN = 8
-const TOOLTIP_GAP = 8
+export const TOOLTIP_GAP = 8
+export const TOOLTIP_DEFAULT_DELAY = 350
 const TOOLTIP_ARROW_INSET = 8
 const MIN_SIDE_TOOLTIP_WIDTH = 160
 
@@ -17,6 +18,8 @@ export interface TooltipAnchor {
   left?: number
   right?: number
   side?: TooltipSide
+  /** Vertical alignment when placed beside its anchor: `'center'` (default) centers vertically; `'start'` aligns the tooltip's top edge with `top` (`right-start` / `left-start`). */
+  verticalAlign?: 'center' | 'start'
 }
 
 export interface TooltipSize {
@@ -40,10 +43,11 @@ export function sideTooltipMaxWidth(
   anchor: TooltipAnchor,
   naturalWidth: number,
   viewportWidth: number,
+  gap = TOOLTIP_GAP,
 ): number | undefined {
   if (!anchor.side) return undefined
-  const availableLeft = Math.floor((anchor.left ?? anchor.x) - TOOLTIP_GAP - TOOLTIP_EDGE_MARGIN)
-  const availableRight = Math.floor(viewportWidth - TOOLTIP_EDGE_MARGIN - ((anchor.right ?? anchor.x) + TOOLTIP_GAP))
+  const availableLeft = Math.floor((anchor.left ?? anchor.x) - gap - TOOLTIP_EDGE_MARGIN)
+  const availableRight = Math.floor(viewportWidth - TOOLTIP_EDGE_MARGIN - ((anchor.right ?? anchor.x) + gap))
   if (naturalWidth <= availableLeft || naturalWidth <= availableRight) return undefined
   const bestAvailable = Math.max(availableLeft, availableRight)
   return bestAvailable >= MIN_SIDE_TOOLTIP_WIDTH ? bestAvailable : undefined
@@ -54,12 +58,13 @@ export function positionTooltip(
   anchor: TooltipAnchor,
   size: TooltipSize,
   viewport: TooltipSize,
+  gap = TOOLTIP_GAP,
 ): TooltipPosition {
   if (anchor.side) {
     const anchorLeft = anchor.left ?? anchor.x
     const anchorRight = anchor.right ?? anchor.x
-    const availableLeft = anchorLeft - TOOLTIP_GAP - TOOLTIP_EDGE_MARGIN
-    const availableRight = viewport.width - TOOLTIP_EDGE_MARGIN - (anchorRight + TOOLTIP_GAP)
+    const availableLeft = anchorLeft - gap - TOOLTIP_EDGE_MARGIN
+    const availableRight = viewport.width - TOOLTIP_EDGE_MARGIN - (anchorRight + gap)
     const placedSide: TooltipSide | null =
       anchor.side === 'left'
         ? size.width <= availableLeft
@@ -76,11 +81,12 @@ export function positionTooltip(
     if (placedSide) {
       const left =
         placedSide === 'left'
-          ? Math.max(TOOLTIP_EDGE_MARGIN, anchorLeft - TOOLTIP_GAP - size.width)
-          : Math.min(anchorRight + TOOLTIP_GAP, Math.max(TOOLTIP_EDGE_MARGIN, viewport.width - TOOLTIP_EDGE_MARGIN - size.width))
+          ? Math.max(TOOLTIP_EDGE_MARGIN, anchorLeft - gap - size.width)
+          : Math.min(anchorRight + gap, Math.max(TOOLTIP_EDGE_MARGIN, viewport.width - TOOLTIP_EDGE_MARGIN - size.width))
       const anchorCenterY = (anchor.top + anchor.bottom) / 2
       const maxTop = Math.max(TOOLTIP_EDGE_MARGIN, viewport.height - TOOLTIP_EDGE_MARGIN - size.height)
-      const top = Math.min(Math.max(TOOLTIP_EDGE_MARGIN, anchorCenterY - size.height / 2), maxTop)
+      const desiredTop = anchor.verticalAlign === 'start' ? anchor.top : anchorCenterY - size.height / 2
+      const top = Math.min(Math.max(TOOLTIP_EDGE_MARGIN, desiredTop), maxTop)
       const maxArrowTop = Math.max(TOOLTIP_ARROW_INSET, size.height - TOOLTIP_ARROW_INSET)
       const arrowTop = Math.min(Math.max(TOOLTIP_ARROW_INSET, anchorCenterY - top), maxArrowTop)
       return { left, top, above: false, side: placedSide, arrowTop }
@@ -89,10 +95,10 @@ export function positionTooltip(
 
   const maxLeft = Math.max(TOOLTIP_EDGE_MARGIN, viewport.width - TOOLTIP_EDGE_MARGIN - size.width)
   const left = Math.min(Math.max(TOOLTIP_EDGE_MARGIN, anchor.x - size.width / 2), maxLeft)
-  const above = anchor.top - TOOLTIP_GAP - size.height >= TOOLTIP_EDGE_MARGIN
+  const above = anchor.top - gap - size.height >= TOOLTIP_EDGE_MARGIN
   const top = above
-    ? anchor.top - TOOLTIP_GAP - size.height
-    : Math.min(anchor.bottom + TOOLTIP_GAP, Math.max(TOOLTIP_EDGE_MARGIN, viewport.height - TOOLTIP_EDGE_MARGIN - size.height))
+    ? anchor.top - gap - size.height
+    : Math.min(anchor.bottom + gap, Math.max(TOOLTIP_EDGE_MARGIN, viewport.height - TOOLTIP_EDGE_MARGIN - size.height))
   return { left, top, above }
 }
 
@@ -176,7 +182,7 @@ export function TooltipHost() {
 
     const schedule = (target: Element) => {
       window.clearTimeout(timer)
-      const delay = Number(target.getAttribute('data-tip-delay') ?? 350)
+      const delay = Number(target.getAttribute('data-tip-delay') ?? TOOLTIP_DEFAULT_DELAY)
       timer = window.setTimeout(() => {
         timer = undefined
         if (!target.isConnected) return
@@ -196,7 +202,7 @@ export function TooltipHost() {
           right: rect.right,
           ...(side ? { side } : {}),
         })
-      }, Number.isFinite(delay) ? delay : 350)
+      }, Number.isFinite(delay) ? delay : TOOLTIP_DEFAULT_DELAY)
     }
 
     const onOver = (event: MouseEvent) => {
@@ -219,7 +225,7 @@ export function TooltipHost() {
     }
 
     const onKey = (event: KeyboardEvent) => {
-      if (HIDE_KEYS.has(event.key)) hide()
+      if (TOOLTIP_HIDE_KEYS.has(event.key)) hide()
     }
 
     document.addEventListener('mouseover', onOver)

@@ -1,6 +1,7 @@
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
+import { panelSideToTooltipSide, positionSidePreview, sidePreviewMaxWidth } from '../src/renderer/src/ui/SidePreview'
 import { parseTooltipPills, positionTooltip, serializeTooltipPills, shouldHandleTooltipScroll, sideTooltipMaxWidth, TooltipContent } from '../src/renderer/src/ui/Tooltip'
 import { resolveDiffHeaderPath } from '../src/renderer/src/util/diff'
 
@@ -243,6 +244,168 @@ describe('positionTooltip', () => {
       left: 400,
       top: 166,
       above: true,
+    })
+  })
+
+  it('aligns top edge with anchor.top when verticalAlign="start" is set on side tooltips', () => {
+    expect(
+      positionTooltip(
+        { x: 140, left: 20, right: 260, top: 200, bottom: 228, side: 'right', verticalAlign: 'start' },
+        { width: 200, height: 80 },
+        { width: 1000, height: 800 },
+      ),
+    ).toEqual({
+      left: 268,
+      top: 200,
+      above: false,
+      side: 'right',
+      arrowTop: 14,
+    })
+
+    expect(
+      positionTooltip(
+        { x: 860, left: 740, right: 980, top: 200, bottom: 228, side: 'left', verticalAlign: 'start' },
+        { width: 200, height: 80 },
+        { width: 1000, height: 800 },
+      ),
+    ).toEqual({
+      left: 532,
+      top: 200,
+      above: false,
+      side: 'left',
+      arrowTop: 14,
+    })
+  })
+
+  it('clamps verticalAlign="start" side tooltips near viewport edges while keeping arrowTop aimed at anchor center', () => {
+    expect(
+      positionTooltip(
+        { x: 140, left: 20, right: 260, top: 750, bottom: 778, side: 'right', verticalAlign: 'start' },
+        { width: 200, height: 80 },
+        { width: 1000, height: 800 },
+      ),
+    ).toEqual({
+      left: 268,
+      top: 712,
+      above: false,
+      side: 'right',
+      arrowTop: 52,
+    })
+
+    expect(
+      positionTooltip(
+        { x: 140, left: 20, right: 260, top: 2, bottom: 30, side: 'right', verticalAlign: 'start' },
+        { width: 200, height: 80 },
+        { width: 1000, height: 800 },
+      ),
+    ).toEqual({
+      left: 268,
+      top: 8,
+      above: false,
+      side: 'right',
+      arrowTop: 8,
+    })
+  })
+})
+
+describe('SidePreview placement', () => {
+  it('maps panel side to the opposite opening direction', () => {
+    expect(panelSideToTooltipSide('left')).toBe('right')
+    expect(panelSideToTooltipSide('right')).toBe('left')
+  })
+
+  it('places side="left" previews at anchorRect.right + gap with right-start vertical alignment', () => {
+    expect(
+      positionSidePreview(
+        'left',
+        { left: 16, right: 260, top: 210, bottom: 236 },
+        { width: 220, height: 64 },
+        { width: 1200, height: 800 },
+      ),
+    ).toEqual({
+      left: 268,
+      top: 210,
+      above: false,
+      side: 'right',
+      arrowTop: 13,
+    })
+  })
+
+  it('places side="right" previews at anchorRect.left - width - gap with left-start vertical alignment', () => {
+    expect(
+      positionSidePreview(
+        'right',
+        { left: 940, right: 1184, top: 210, bottom: 236 },
+        { width: 220, height: 64 },
+        { width: 1200, height: 800 },
+      ),
+    ).toEqual({
+      left: 712,
+      top: 210,
+      above: false,
+      side: 'left',
+      arrowTop: 13,
+    })
+  })
+
+  it('wraps wide left-panel previews within available right-side width in narrow windows', () => {
+    const anchor = { left: 16, right: 260, top: 210, bottom: 236 }
+    // Viewport width 500 -> available right is 500 - 8 - (260 + 8) = 224 (>= 160), available left is 0.
+    expect(sidePreviewMaxWidth('left', anchor, 400, 500)).toBe(224)
+    expect(
+      positionSidePreview('left', anchor, { width: 224, height: 90 }, { width: 500, height: 800 }),
+    ).toEqual({
+      left: 268,
+      top: 210,
+      above: false,
+      side: 'right',
+      arrowTop: 13,
+    })
+  })
+
+  it('flips to the opposite side when the preferred side lacks room and the opposite side fits', () => {
+    expect(
+      positionSidePreview(
+        'left',
+        { left: 300, right: 540, top: 210, bottom: 236 },
+        { width: 200, height: 64 },
+        { width: 700, height: 800 },
+      ),
+    ).toEqual({
+      left: 92,
+      top: 210,
+      above: false,
+      side: 'left',
+      arrowTop: 13,
+    })
+  })
+
+  it('falls back to above/below clamped within the viewport when neither side fits', () => {
+    expect(
+      positionSidePreview(
+        'left',
+        { left: 80, right: 320, top: 210, bottom: 236 },
+        { width: 200, height: 64 },
+        { width: 400, height: 800 },
+      ),
+    ).toEqual({
+      left: 100,
+      top: 138,
+      above: true,
+    })
+  })
+
+  it('respects a custom gap in both max-width calculation and positioning', () => {
+    const anchor = { left: 16, right: 260, top: 210, bottom: 236 }
+    expect(sidePreviewMaxWidth('left', anchor, 400, 500, 12)).toBe(220)
+    expect(
+      positionSidePreview('left', anchor, { width: 200, height: 64 }, { width: 1200, height: 800 }, 12),
+    ).toEqual({
+      left: 272,
+      top: 210,
+      above: false,
+      side: 'right',
+      arrowTop: 13,
     })
   })
 })

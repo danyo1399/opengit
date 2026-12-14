@@ -4,5 +4,14 @@ export { Checkbox, FilterableSelect, RadioGroup, Select, TextArea, TextField, To
 export { FileTypeIcon } from './FileTypeIcon'
 export { ImagePreviewModal, type ImagePreviewItem } from './ImagePreviewModal'
 export { Banner, EmptyState, Kbd, SegmentedControl, Spinner, shortcutLabel } from './Misc'
+export {
+  SidePreview,
+  panelSideToTooltipSide,
+  positionSidePreview,
+  sidePreviewMaxWidth,
+  type PanelSide,
+  type SidePreviewAnchorRect,
+  type SidePreviewProps,
+} from './SidePreview'
 export { confirm } from './confirm'
 export { prompt } from './prompt'

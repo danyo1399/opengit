@@ -17,7 +17,8 @@ import { openContextMenu, toast, type MenuItem } from '@renderer/state/uiStore'
 import { IconButton } from '@renderer/ui/Button'
 import { confirm } from '@renderer/ui/confirm'
 import { SegmentedControl, Spinner } from '@renderer/ui/Misc'
-import { serializeTooltipPills } from '@renderer/ui/Tooltip'
+import { SidePreview } from '@renderer/ui/SidePreview'
+import { TooltipContent } from '@renderer/ui/Tooltip'
 import { cx } from '@renderer/util/cx'
 import { filterDefaultIssues, ISSUE_LIST_FOCUS_STALE_MS, mergeObservedIssue, type SavedIssueGroupLoad } from '@renderer/util/issues'
 import { shouldRefreshOnFocus } from '@renderer/util/pullRequests'
@@ -60,22 +61,42 @@ function IssueRow({
   filterId,
   onOpen,
   onContextMenu,
+  onHoverStart,
+  onHoverUpdate,
+  onHoverEnd,
 }: {
   issue: Issue
   testId: string
   filterId?: string
   onOpen: (issue: Issue) => void
   onContextMenu: (event: React.MouseEvent, issue: Issue) => void
+  onHoverStart: (issue: Issue, el: HTMLElement) => void
+  onHoverUpdate: (issue: Issue, el: HTMLElement) => void
+  onHoverEnd: (el: HTMLElement) => void
 }) {
+  const rowRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    const el = rowRef.current
+    return () => {
+      if (el) onHoverEnd(el)
+    }
+  }, [onHoverEnd])
+
+  useEffect(() => {
+    if (rowRef.current) onHoverUpdate(issue, rowRef.current)
+  }, [issue, onHoverUpdate])
+
   return (
     <div
+      ref={rowRef}
       className="og-row og-pr"
       role="button"
       tabIndex={0}
       data-testid={testId}
       data-filter-id={filterId}
-      data-tip={issue.title}
-      data-tip-pills={serializeTooltipPills(issue.labels)}
+      onMouseEnter={(event) => onHoverStart(issue, event.currentTarget)}
+      onMouseLeave={(event) => onHoverEnd(event.currentTarget)}
       onClick={() => onOpen(issue)}
       onKeyDown={(event) => {
         if (event.key === 'Enter') onOpen(issue)
@@ -117,6 +138,9 @@ function SavedIssueFilterGroup({
   onMove,
   onOpenIssue,
   onIssueContextMenu,
+  onIssueHoverStart,
+  onIssueHoverUpdate,
+  onIssueHoverEnd,
 }: {
   filterItem: GitHubIssueFilter
   index: number
@@ -138,6 +162,9 @@ function SavedIssueFilterGroup({
   onMove: (delta: -1 | 1) => void
   onOpenIssue: (issue: Issue) => void
   onIssueContextMenu: (event: React.MouseEvent, issue: Issue) => void
+  onIssueHoverStart: (issue: Issue, el: HTMLElement) => void
+  onIssueHoverUpdate: (issue: Issue, el: HTMLElement) => void
+  onIssueHoverEnd: (el: HTMLElement) => void
 }) {
   const [localRefresh, setLocalRefresh] = useState(0)
   const mountedRef = useRef(true)
@@ -286,6 +313,9 @@ function SavedIssueFilterGroup({
                 filterId={filterItem.id}
                 onOpen={onOpenIssue}
                 onContextMenu={onIssueContextMenu}
+                onHoverStart={onIssueHoverStart}
+                onHoverUpdate={onIssueHoverUpdate}
+                onHoverEnd={onIssueHoverEnd}
               />
             ))}
           {groupLoad.status === 'ready' && groupLoad.issues.length > SHOWN && slug && (
@@ -327,6 +357,19 @@ export function IssuesSection({ refreshKey = 0 }: { refreshKey?: number } = {}) 
   const [collapsedIds, setCollapsedIds] = useState<Set<string>>(loadCollapsedFilterIds)
   const [defaultGroupOpen, setDefaultGroupOpen] = useState(true)
   const [filterModal, setFilterModal] = useState<FilterModalState>(null)
+  const [hoveredIssue, setHoveredIssue] = useState<{ issue: Issue; el: HTMLElement } | null>(null)
+
+  const handleIssueHoverStart = useCallback((issue: Issue, el: HTMLElement) => {
+    setHoveredIssue({ issue, el })
+  }, [])
+
+  const handleIssueHoverUpdate = useCallback((issue: Issue, el: HTMLElement) => {
+    setHoveredIssue((current) => (current && current.el === el && current.issue !== issue ? { issue, el } : current))
+  }, [])
+
+  const handleIssueHoverEnd = useCallback((el: HTMLElement) => {
+    setHoveredIssue((current) => (current && current.el === el ? null : current))
+  }, [])
 
   const updateSavedGroupLoad = useCallback(
     (filterId: string, updater: SavedIssueGroupLoad | ((current: SavedIssueGroupLoad) => SavedIssueGroupLoad)) => {
@@ -591,6 +634,9 @@ export function IssuesSection({ refreshKey = 0 }: { refreshKey?: number } = {}) 
             testId={`issue-${issue.number}`}
             onOpen={show}
             onContextMenu={(event, target) => openContextMenu(event, menu(target, load.slug))}
+            onHoverStart={handleIssueHoverStart}
+            onHoverUpdate={handleIssueHoverUpdate}
+            onHoverEnd={handleIssueHoverEnd}
           />
         ))}
         {defaultIssues.length > SHOWN && (
@@ -601,6 +647,9 @@ export function IssuesSection({ refreshKey = 0 }: { refreshKey?: number } = {}) 
       </>
     )
   }
+
+  const hoveredLabels = hoveredIssue ? hoveredIssue.issue.labels.map((label) => label.trim()).filter(Boolean) : []
+  const hasHoveredPreview = Boolean(hoveredIssue && (hoveredIssue.issue.title || hoveredLabels.length > 0))
 
   return (
     <div className="og-side__section-content" data-testid="issues-section">
@@ -680,6 +729,9 @@ export function IssuesSection({ refreshKey = 0 }: { refreshKey?: number } = {}) 
               onMove={(delta) => moveSavedFilter(index, delta)}
               onOpenIssue={show}
               onIssueContextMenu={(event, issue) => openContextMenu(event, menu(issue, load.slug))}
+              onIssueHoverStart={handleIssueHoverStart}
+              onIssueHoverUpdate={handleIssueHoverUpdate}
+              onIssueHoverEnd={handleIssueHoverEnd}
             />
           ))}
           <div className="og-issue-filter-group">
@@ -751,6 +803,13 @@ export function IssuesSection({ refreshKey = 0 }: { refreshKey?: number } = {}) 
           onClose={() => setFilterModal(null)}
         />
       )}
+      <SidePreview
+        side="left"
+        anchorEl={hasHoveredPreview ? hoveredIssue?.el ?? null : null}
+        className={hoveredLabels.length > 0 ? 'og-tooltip--pills' : undefined}
+      >
+        {hoveredIssue && hasHoveredPreview ? <TooltipContent text={hoveredIssue.issue.title} pills={hoveredLabels} /> : null}
+      </SidePreview>
     </div>
   )
 }
