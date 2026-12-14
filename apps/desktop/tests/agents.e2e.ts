@@ -3255,4 +3255,47 @@ setInterval(() => {
       { timeout: 20_000 },
     ).toContain('sentinel-bg-output')
   })
+
+  test('starts an agent CLI session directly from the top-right toolbar button', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+    })
+    const agent = await fakeAgent(fixture)
+
+    app = await launchApp({ openPath: fixture.dir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('graph-row').first().waitFor()
+
+    const rightToolbar = page.locator('.og-toolbar__end')
+    const agentButton = rightToolbar.getByTestId('toolbar-agent')
+    await agentButton.waitFor()
+    expect(await agentButton.isVisible()).toBe(true)
+    expect(await agentButton.isEnabled()).toBe(true)
+    expect(await agentButton.getAttribute('aria-label')).toBe('Agent')
+    expect(await agentButton.getAttribute('data-tip')).toBe('Start an agent session')
+
+    const toolLabels = await rightToolbar.locator('button.og-tool__main').evaluateAll((buttons) =>
+      buttons.map((button) => button.getAttribute('aria-label')),
+    )
+    expect(toolLabels).toEqual(['Files', 'Chat', 'Agent', 'Actions', 'Search'])
+
+    await agentButton.hover()
+    const tooltip = page.locator('.og-tooltip')
+    await tooltip.waitFor({ state: 'visible' })
+    await expect.poll(() => tooltip.innerText()).toBe('Start an agent session')
+
+    await agentButton.click()
+    const dialog = page.getByRole('dialog', { name: 'Start an Agent Session' })
+    await dialog.waitFor()
+    await dialog.getByLabel('Coding agent', { exact: true }).selectOption('custom')
+    await dialog.getByLabel('Command', { exact: true }).fill(agent)
+    const branch = await previewedBranch(dialog)
+    await dialog.getByRole('button', { name: 'Start an Agent Session' }).click()
+
+    const worktree = await worktreeOf(fixture, branch)
+    await waitFor(() => exists(path.join(worktree, 'agent-done.txt')), (done) => done, 'the agent to finish')
+    await expect.poll(() => page.getByTestId('terminal-tab').first().innerText()).toContain(branch)
+  })
 })

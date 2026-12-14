@@ -2,6 +2,7 @@ import { useEffect, useState, type MouseEvent } from 'react'
 import {
   ArrowDownToLine,
   ArrowUpToLine,
+  Bot,
   ChevronDown,
   ChevronRight,
   Command,
@@ -443,6 +444,13 @@ export function Toolbar() {
           active={chatOpen}
           testId="toolbar-chat"
           onClick={() => store.getState().toggleChat()}
+        />
+        <Tool
+          icon={Bot}
+          label="Agent"
+          tip="Start an agent session"
+          testId="toolbar-agent"
+          onClick={() => void startAgentSession(store)}
         />
         <Tool icon={Command} label="Actions" tip={`Actions: run a command or jump to a file (${shortcutLabel('Mod+p', p)})`} onClick={() => openFuzzy()} />
         <Tool icon={Search} label="Search" tip={`Search the commit history (${shortcutLabel('Mod+F', p)})`} onClick={() => requestGraphSearch()} />
