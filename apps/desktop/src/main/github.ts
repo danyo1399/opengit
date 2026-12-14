@@ -8,10 +8,19 @@ import { execFile } from 'node:child_process'
 import { recordActivityError } from './activity'
 import { logProcess } from './log'
 import { promises as fs } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import * as core from '@opengit/core/git'
 import type { GitHubApi } from '../shared/api'
-import type { CreateIssueInput, CreatePullRequestInput, GitHubAccount, GitHubAccounts, GitHubConnection, GitHubHost, GitHubIssueFilter, GitHubOwner, GitHubRepository, Issue, IssueComment, IssueDetails, PullRequest, PullRequestCollaborator, PullRequestDetails, WorkflowJob, WorkflowRun, WorkflowRunDetails, WorkflowStep } from '../shared/types'
+import type { CreateIssueInput, CreatePullRequestInput, GitHubAccount, GitHubAccounts, GitHubConnection, GitHubHost, GitHubIssueFilter, GitHubOwner, GitHubRepository, Issue, IssueComment, IssueCreateProgress, IssueDetails, PullRequest, PullRequestCollaborator, PullRequestDetails, WorkflowJob, WorkflowRun, WorkflowRunDetails, WorkflowStep } from '../shared/types'
+import {
+  MAX_ISSUE_IMAGES,
+  defaultIssueImageAlt,
+  detectIssueImageMimeType,
+  sanitizeIssueImageFilename,
+  uniqueIssueImageFilename,
+  validateIssueImage,
+} from '../shared/issueImages'
 import { pooled } from './concurrency'
 import { findExecutable } from './tooling'
 import { githubPage, githubSlug, hostOf, isEnterpriseHost, setGitHubHosts, type IssueState } from '../shared/github'
@@ -1007,11 +1016,29 @@ async function issuesForSlug(slug: string): Promise<Issue[]> {
   return issuesOf(slug, { state: 'open', search: '', mine: true })
 }
 
-/** The `gh` arguments that open an issue with optional labels and assignees. */
-export function issueCreateArgs(slug: string, input: CreateIssueInput): string[] {
+/** Rewrite `attachment:<id>` placeholders in `body` to local temporary file paths so `gh --attach` rewrites them in-place. Pure. */
+export function rewriteBodyForLocalAttachments(body: string, files: readonly { id: string; filePath: string }[]): string {
+  let next = body
+  for (const file of files) {
+    const escapedId = file.id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    const pattern = new RegExp(`(\\]\\()attachment:${escapedId}(\\))`, 'g')
+    next = next.replace(pattern, (_match, open: string, close: string) => `${open}${file.filePath}${close}`)
+  }
+  return next
+}
+
+/** Build a `gh --attach` `<file>#<alt>` argument, stripping `#` and newlines from alt text. Pure. */
+export function ghAttachSpec(filePath: string, alt: string): string {
+  const cleanAlt = alt.replace(/#/g, '').replace(/[\r\n]+/g, ' ').trim()
+  return cleanAlt ? `${filePath}#${cleanAlt}` : filePath
+}
+
+/** The `gh` arguments that open an issue with optional labels, assignees, and attachments. */
+export function issueCreateArgs(slug: string, input: CreateIssueInput, attachments: readonly string[] = []): string[] {
   const args = ['issue', 'create', '--repo', slug, '--title', input.title, '--body', input.body]
   for (const label of input.labels ?? []) args.push('--label', label)
   for (const assignee of input.assignees ?? []) args.push('--assignee', assignee)
+  for (const attachment of attachments) args.push('--attach', attachment)
   return args
 }
 
@@ -1045,6 +1072,8 @@ export interface GitHubContext {
   issueFilters?: GitHubIssueFilterStore
   /** Told when saved issue filters change for a repository key. */
   onIssueFiltersChanged?: (repoKey: string, filters: GitHubIssueFilter[]) => void
+  /** Told of image upload and creation progress when creating an issue. */
+  onIssueCreateProgress?: (progress: IssueCreateProgress) => void
 }
 
 /** A sign-in through the browser under way, which `finishDeviceSignIn` waits for. */
@@ -1158,13 +1187,77 @@ export function createGitHubApi(context: GitHubContext = {}): GitHubApi {
     async createIssue(repoPath, input) {
       const slug = await repoSlug(repoPath)
       if (!slug) throw new Error('This repository is not hosted on GitHub.')
-      const credential = await credentialFor(hostOf(slug))
-      if (credential) return viewForSlug(slug, await client.createIssue(credential, slug, input))
-      // gh prints the new issue's address.
-      const url = (await gh(issueCreateArgs(slug, input))).trim().split('\n').pop() ?? ''
-      const number = Number(/\/issues\/(\d+)/.exec(url)?.[1] ?? Number.NaN)
-      if (!Number.isInteger(number)) throw new Error(`The issue was created, but its number could not be read from: ${url}`)
-      return viewForSlug(slug, number)
+      const host = hostOf(slug)
+      const emitProgress = (progress: client.IssueCreateProgressUpdate) => {
+        context.onIssueCreateProgress?.({ repoPath, ...progress })
+      }
+      const credential = await credentialFor(host)
+      if (credential) {
+        return viewForSlug(slug, await client.createIssue(credential, slug, input, emitProgress))
+      }
+
+      const images = input.images ?? []
+      if (images.length === 0) {
+        // gh prints the new issue's address.
+        const url = (await gh(issueCreateArgs(slug, input))).trim().split('\n').pop() ?? ''
+        const number = Number(/\/issues\/(\d+)/.exec(url)?.[1] ?? Number.NaN)
+        if (!Number.isInteger(number)) throw new Error(`The issue was created, but its number could not be read from: ${url}`)
+        return viewForSlug(slug, number)
+      }
+
+      if (images.length > MAX_ISSUE_IMAGES) {
+        throw new Error(`At most ${MAX_ISSUE_IMAGES} images can be attached to an issue.`)
+      }
+      client.checkGitHubImageUploadHost(host)
+
+      const decoded: { id: string; name: string; mimeType: string; bytes: Buffer; alt: string }[] = []
+      for (const image of images) {
+        const bytes = Buffer.from(image.data, 'base64')
+        const mimeType = detectIssueImageMimeType(image.name, image.mimeType)
+        const validationError = validateIssueImage({ name: image.name, mimeType: mimeType ?? '', sizeBytes: bytes.byteLength })
+        if (validationError || !mimeType) {
+          throw new Error(validationError ?? 'Unsupported image format.')
+        }
+        decoded.push({
+          id: image.id,
+          name: image.name,
+          mimeType,
+          bytes,
+          alt: image.alt?.trim() || defaultIssueImageAlt(image.name),
+        })
+      }
+
+      const tempDir = await fs.mkdtemp(join(tmpdir(), 'opengit-issue-images-'))
+      try {
+        const usedNames = new Set<string>()
+        const written: { id: string; filePath: string; alt: string }[] = []
+        const attachSpecs: string[] = []
+        for (const item of decoded) {
+          const fileName = uniqueIssueImageFilename(sanitizeIssueImageFilename(item.name, item.mimeType), usedNames)
+          const filePath = join(tempDir, fileName)
+          await fs.writeFile(filePath, item.bytes)
+          written.push({ id: item.id, filePath, alt: item.alt })
+          attachSpecs.push(ghAttachSpec(filePath, item.alt))
+        }
+        const preparedBody = rewriteBodyForLocalAttachments(input.body, written)
+        emitProgress({ phase: 'uploading', current: 1, total: images.length, fileName: images[0].name })
+        try {
+          const url = (await gh(issueCreateArgs(slug, { ...input, body: preparedBody }, attachSpecs))).trim().split('\n').pop() ?? ''
+          const number = Number(/\/issues\/(\d+)/.exec(url)?.[1] ?? Number.NaN)
+          if (!Number.isInteger(number)) throw new Error(`The issue was created, but its number could not be read from: ${url}`)
+          return viewForSlug(slug, number)
+        } catch (error) {
+          if (!/unknown flag:.*--attach/i.test(String(error))) throw error
+          const token = (await gh(['auth', 'token', ...(host === 'github.com' ? [] : ['--hostname', host])]).catch(() => '')).trim()
+          if (!token) {
+            throw new Error('Your GitHub CLI (gh) does not support --attach. Update gh to v2.99.0 or newer, or sign in to GitHub in Preferences › GitHub.')
+          }
+          const number = await client.createIssue({ host, token }, slug, input, emitProgress)
+          return viewForSlug(slug, number)
+        }
+      } finally {
+        await fs.rm(tempDir, { recursive: true, force: true }).catch(() => undefined)
+      }
     },
 
     async issueMetadata(repoPath) {

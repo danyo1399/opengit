@@ -90,6 +90,8 @@ export interface ForgeApi extends Proposals {
   supportsIssueLabels?: boolean
   /** Whether new issues accept assignee logins on creation. */
   supportsIssueAssignees?: boolean
+  /** Whether new issues accept staged image attachments. */
+  supportsIssueImages?: boolean
 }
 
 const GITHUB: ForgeApi = {
@@ -133,6 +135,7 @@ const GITHUB: ForgeApi = {
   issueMetadata: (path) => api.github.issueMetadata(path),
   supportsIssueLabels: true,
   supportsIssueAssignees: true,
+  supportsIssueImages: true,
 }
 
 /** Whether the service is GitHub, where pull requests are read and acted on in the app. */
@@ -192,6 +195,7 @@ const GITLAB: ForgeApi = {
   createIssue: (path, input) => api.gitlab.createIssue(path, input),
   supportsIssueLabels: true,
   supportsIssueAssignees: true,
+  supportsIssueImages: true,
 }
 
 const AZURE: ForgeApi = {
