@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react'
 import { buildHunkPatch, regroupHunks, type FileDiff, type LineSelection } from '@opengit/core'
-import { ArrowDown, ArrowUp, Columns2, Ellipsis, ExternalLink, FileText, FoldVertical, History, Pilcrow, RotateCcw, Rows3, SquarePen, Users, WrapText } from 'lucide-react'
+import { ArrowDown, ArrowUp, Columns2, Ellipsis, ExternalLink, FileText, FoldVertical, History, Pilcrow, RotateCcw, Rows3, Search, SquarePen, Users, WrapText } from 'lucide-react'
 import { api, errorMessage } from '@renderer/api/client'
 import { DiffFileList, DiffStatusIcon } from '@renderer/components/diff/DiffFileList'
 import { DiffView } from '@renderer/components/diff/DiffView'
+import { INITIAL_DIFF_FIND_STATE, type DiffFindState } from '@renderer/components/diff/diffSearch'
 import type { DiffViewHandle, HunkActions } from '@renderer/components/diff/diffTypes'
 import { useBlobContextLines } from '@renderer/components/diff/useBlobContextLines'
 import { useApp } from '@renderer/state/appStore'
@@ -13,7 +14,7 @@ import { commitFileMenu, commitFolderMenu, toolbarFileMenu } from '@renderer/sta
 import { useRepo, useRepoStore, type CenterView, type DiffTarget } from '@renderer/state/repoStore'
 import { openContextMenu, openMenuAt } from '@renderer/state/uiStore'
 import { Button, IconButton } from '@renderer/ui/Button'
-import { EmptyState, SegmentedControl } from '@renderer/ui/Misc'
+import { EmptyState, SegmentedControl, shortcutLabel } from '@renderer/ui/Misc'
 import { ViewFrame } from './RepoView'
 import { baseName, dirName, shortSha } from '@renderer/util/format'
 import { cx } from '@renderer/util/cx'
@@ -56,6 +57,9 @@ export function DiffToolbar({
   onPreviousChange,
   onNextChange,
   canNavigateChanges = false,
+  onToggleFind,
+  findOpen = false,
+  canFind = false,
 }: {
   path?: string
   rev?: string
@@ -74,8 +78,15 @@ export function DiffToolbar({
   onNextChange?: () => void
   /** Whether the diff currently has changes to step through. */
   canNavigateChanges?: boolean
+  /** Toggle the in-diff find bar. */
+  onToggleFind?: () => void
+  /** Whether the in-diff find bar is currently open. */
+  findOpen?: boolean
+  /** Whether the current diff supports text search. */
+  canFind?: boolean
 }) {
   const store = useRepoStore()
+  const platform = useApp((state) => state.info?.platform)
   const settings = useApp((state) => state.settings)
   const updateSettings = useApp((state) => state.updateSettings)
   const more = (event: ReactMouseEvent<HTMLElement>) => {
@@ -143,6 +154,18 @@ export function DiffToolbar({
           >
             Word diff
           </button>
+          {onToggleFind && (
+            <IconButton
+              icon={Search}
+              label="Find in diff"
+              tip={`Find in diff (${shortcutLabel('Mod+F', platform ?? 'linux')})`}
+              active={findOpen}
+              aria-pressed={findOpen}
+              disabled={!canFind}
+              data-testid="diff-find-toggle"
+              onClick={onToggleFind}
+            />
+          )}
         </>
       )}
       {path && (
@@ -200,6 +223,7 @@ export function DiffPage({ target, path, oldPath, title }: { target: DiffTarget;
   const [error, setError] = useState('')
   const [selectedPath, setSelectedPath] = useState<string | null>(path ?? null)
   const [changeCount, setChangeCount] = useState(0)
+  const [findState, setFindState] = useState<DiffFindState>(INITIAL_DIFF_FIND_STATE)
   const diffRef = useRef<DiffViewHandle>(null)
 
   // Another diff asked for: nothing of the one before is shown while it is read.
@@ -348,6 +372,7 @@ export function DiffPage({ target, path, oldPath, title }: { target: DiffTarget;
   }
 
   const canNavigateChanges = Boolean(file && !file.binary && !file.isImage && changeCount > 0)
+  const canFind = Boolean(file && !file.binary && !file.isImage && file.hunks.length > 0)
 
   let main: ReactNode
   if (error) {
@@ -382,6 +407,9 @@ export function DiffPage({ target, path, oldPath, title }: { target: DiffTarget;
         }}
         onChangeCount={setChangeCount}
         onAddToChat={(selection) => addDiffSelectionToChat(store, { file, target, selection })}
+        findShortcuts
+        findState={findState}
+        onFindStateChange={setFindState}
       />
     )
   }
@@ -420,6 +448,9 @@ export function DiffPage({ target, path, oldPath, title }: { target: DiffTarget;
           onPreviousChange={() => diffRef.current?.stepChange('previous')}
           onNextChange={() => diffRef.current?.stepChange('next')}
           canNavigateChanges={canNavigateChanges}
+          onToggleFind={() => diffRef.current?.toggleFind()}
+          findOpen={findState.open && canFind}
+          canFind={canFind}
           onOpen={(view) => store.getState().openView(view)}
         />
       }

@@ -5,6 +5,7 @@
 import { regroupHunks, splitRows, wordChanges } from '@opengit/core'
 import type { DiffLine, FileDiff, Hunk, WordChange } from '@opengit/core'
 import type { DiffLayout } from './diffTypes'
+import type { SearchSpan } from './diffSearch'
 import type { SyntaxToken, TokenStyle } from './highlight'
 
 export const ROW_HEIGHT = 20
@@ -140,6 +141,8 @@ export interface Segment {
   color: string | undefined
   style: TokenStyle | undefined
   mark: 'add' | 'del' | undefined
+  search?: 'match' | 'current'
+  searchId?: number
 }
 
 export interface ItemRange {
@@ -626,36 +629,66 @@ function marked(changes: WordChange[], mark: 'add' | 'del'): Mark[] {
 }
 
 /**
- * Splits a line into spans: wherever a syntax token begins or ends, and
- * wherever a changed word does.
+ * Splits a line into spans: wherever a syntax token begins or ends,
+ * wherever a changed word does, and wherever a search match span does.
  */
-export function segments(text: string, tokens: readonly SyntaxToken[] | undefined, marks: readonly Mark[] | undefined): Segment[] {
+export function segments(
+  text: string,
+  tokens: readonly SyntaxToken[] | undefined,
+  marks: readonly Mark[] | undefined,
+  searchSpans?: readonly SearchSpan[],
+): Segment[] {
   const out: Segment[] = []
   let start = 0
   let token = 0
   let mark = 0
+  let searchIdx = 0
   while (start < text.length) {
+    while (tokens && token < tokens.length && tokens[token].offset + tokens[token].length <= start) token++
+    while (marks && mark < marks.length && marks[mark].end <= start) mark++
+    while (searchSpans && searchIdx < searchSpans.length && searchSpans[searchIdx].end <= start) searchIdx++
+
     const tokenEnd = tokens && token < tokens.length ? tokens[token].offset + tokens[token].length : text.length
     const current = marks && mark < marks.length ? marks[mark] : undefined
-    // Until a changed word begins, the text ends where that word starts.
+    const currentSearch = searchSpans && searchIdx < searchSpans.length ? searchSpans[searchIdx] : undefined
+    // Until a changed word or search span begins, the text ends where that span starts.
     const changed = current !== undefined && current.start <= start
-    const end = Math.min(tokenEnd, current ? (changed ? current.end : current.start) : text.length)
+    const inSearch = currentSearch !== undefined && currentSearch.start <= start
+    const markBound = current ? (changed ? current.end : current.start) : text.length
+    const searchBound = currentSearch ? (inSearch ? currentSearch.end : currentSearch.start) : text.length
+    const end = Math.min(tokenEnd, markBound, searchBound)
     if (end > start) {
-      const syntax = tokens?.[token]
+      const syntax = tokens && token < tokens.length && tokens[token].offset <= start ? tokens[token] : undefined
+      const search = inSearch ? (currentSearch.active ? 'current' : 'match') : undefined
+      const searchId = inSearch ? currentSearch.id : undefined
       const segment: Segment = {
         text: text.slice(start, end),
         color: syntax?.color,
         style: syntax?.style,
         mark: changed ? current?.mark : undefined,
+        ...(search !== undefined ? { search, searchId } : {}),
       }
       const previous = out[out.length - 1]
-      if (previous && previous.color === segment.color && previous.style === segment.style && previous.mark === segment.mark) {
+      if (
+        previous &&
+        previous.color === segment.color &&
+        previous.style === segment.style &&
+        previous.mark === segment.mark &&
+        previous.search === segment.search &&
+        previous.searchId === segment.searchId
+      ) {
         previous.text += segment.text
       } else out.push(segment)
       start = end
+    } else {
+      if (tokenEnd <= start && tokens && token < tokens.length) token++
+      else if (current && markBound <= start) mark++
+      else if (currentSearch && searchBound <= start) searchIdx++
+      else break
     }
     if (tokenEnd <= end) token++
     if (changed && current.end <= end) mark++
+    if (inSearch && currentSearch.end <= end) searchIdx++
   }
   return out
 }

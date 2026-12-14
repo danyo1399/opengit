@@ -9,6 +9,7 @@ import {
   Minus,
   Plus,
   RotateCcw,
+  Search,
   UnfoldVertical,
 } from 'lucide-react'
 import { memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react'
@@ -55,6 +56,7 @@ import {
   computeGaps,
   EXPAND_STEP,
   formatRange,
+  lineColumns,
   markerBand,
   nearestChangeAt,
   NO_RANGE,
@@ -75,8 +77,25 @@ import {
   type ItemRange,
   type Mark,
   type RowModel,
+  type Segment,
   type Side,
 } from './diffModel'
+import { DiffFindBar } from './DiffFindBar'
+import {
+  diffCellMatchKey,
+  diffMatchesByCell,
+  findDiffMatches,
+  INITIAL_DIFF_FIND_STATE,
+  nearestDiffMatchIndex,
+  scrollTopForMatch,
+  searchMarkerSpans,
+  stepDiffMatchIndex,
+  type DiffFindState,
+  type DiffSearchMatch,
+  type DiffSearchResult,
+  type SearchMarkerSpan,
+  type SearchSpan,
+} from './diffSearch'
 import './DiffView.css'
 
 /** Picked lines by hunk; the numbers are indices into `hunk.lines`. */
@@ -102,6 +121,7 @@ interface Drag {
 const NO_SELECTION: Selection = new Map()
 const NO_EXPANSIONS: ReadonlyMap<number, GapExpansion> = new Map()
 const NO_LINES: readonly number[] = []
+const EMPTY_FIND_RESULT: DiffSearchResult = { matches: [], truncated: false }
 
 function remapSelection(prevHunks: readonly HunkModel[], nextHunks: readonly HunkModel[], selection: Selection): Selection {
   if (selection.size === 0) return selection
@@ -668,6 +688,7 @@ interface CodeProps {
   lineIndex: number
   tokens: readonly SyntaxToken[] | undefined
   marks: readonly Mark[] | undefined
+  searchMarks: readonly SearchSpan[] | undefined
   picked: boolean
   selectable: boolean
   active?: ActiveEdge
@@ -675,8 +696,66 @@ interface CodeProps {
   context?: boolean
 }
 
-const Code = memo(function Code({ line, side, hunkIndex, lineIndex, tokens, marks, picked, selectable, active, hovered, context }: CodeProps) {
-  const parts = useMemo(() => segments(line.text, tokens, marks), [line.text, tokens, marks])
+function renderSegmentNode(part: Segment, key: number, omitWordMark = false): ReactNode {
+  const markClass = !omitWordMark && part.mark ? `og-diff__word--${part.mark}` : undefined
+  const styleClass = part.style ? `og-diff__token--${part.style}` : undefined
+  if (part.color === undefined && styleClass === undefined && markClass === undefined) {
+    return part.text
+  }
+  return (
+    <span key={key} className={cx(markClass, styleClass)} style={part.color === undefined ? undefined : { color: part.color }}>
+      {part.text}
+    </span>
+  )
+}
+
+function renderCodeParts(parts: readonly Segment[]): ReactNode {
+  const nodes: ReactNode[] = []
+  let i = 0
+  while (i < parts.length) {
+    const part = parts[i]!
+    if (part.searchId === undefined) {
+      nodes.push(renderSegmentNode(part, i))
+      i++
+      continue
+    }
+    const id = part.searchId
+    const isCurrent = part.search === 'current'
+    const inner: ReactNode[] = []
+    let j = i
+    while (j < parts.length && parts[j]!.searchId === id) {
+      inner.push(renderSegmentNode(parts[j]!, j, true))
+      j++
+    }
+    nodes.push(
+      <mark
+        key={`m-${i}`}
+        className={cx('og-diff__match', isCurrent && 'og-diff__match--current')}
+        data-testid={isCurrent ? 'diff-search-match-current' : 'diff-search-match'}
+      >
+        {inner}
+      </mark>,
+    )
+    i = j
+  }
+  return nodes
+}
+
+const Code = memo(function Code({
+  line,
+  side,
+  hunkIndex,
+  lineIndex,
+  tokens,
+  marks,
+  searchMarks,
+  picked,
+  selectable,
+  active,
+  hovered,
+  context,
+}: CodeProps) {
+  const parts = useMemo(() => segments(line.text, tokens, marks, searchMarks), [line.text, tokens, marks, searchMarks])
   return (
     <span
       className={cellClass(
@@ -692,19 +771,7 @@ const Code = memo(function Code({ line, side, hunkIndex, lineIndex, tokens, mark
       data-line={lineIndex}
     >
       <span className="og-diff__code-inner">
-        {parts.map((part, index) =>
-          part.color === undefined && part.style === undefined && part.mark === undefined ? (
-            part.text
-          ) : (
-            <span
-              key={index}
-              className={cx(part.mark && `og-diff__word--${part.mark}`, part.style && `og-diff__token--${part.style}`)}
-              style={part.color === undefined ? undefined : { color: part.color }}
-            >
-              {part.text}
-            </span>
-          ),
-        )}
+        {renderCodeParts(parts)}
         {line.noNewline && <span className="og-diff__eof">No newline at end of file</span>}
       </span>
     </span>
@@ -720,6 +787,8 @@ interface RowProps {
   wordDiff: boolean
   oldTokens: readonly SyntaxToken[] | undefined
   newTokens: readonly SyntaxToken[] | undefined
+  oldSearchMarks?: readonly SearchSpan[]
+  newSearchMarks?: readonly SearchSpan[]
   oldPicked: boolean
   newPicked: boolean
   oldHovered: boolean
@@ -745,6 +814,8 @@ const DiffRow = memo(function DiffRow({
   wordDiff,
   oldTokens,
   newTokens,
+  oldSearchMarks,
+  newSearchMarks,
   oldPicked,
   newPicked,
   oldHovered,
@@ -820,6 +891,7 @@ const DiffRow = memo(function DiffRow({
               lineIndex={row.old}
               tokens={oldTokens}
               marks={marks?.old}
+              searchMarks={oldSearchMarks}
               picked={oldPicked}
               selectable={selectable}
               active={active}
@@ -854,6 +926,7 @@ const DiffRow = memo(function DiffRow({
               lineIndex={row.new}
               tokens={newTokens}
               marks={marks?.new}
+              searchMarks={newSearchMarks}
               picked={newPicked}
               selectable={selectable}
               active={active}
@@ -909,6 +982,7 @@ const DiffRow = memo(function DiffRow({
               lineIndex={row.old}
               tokens={oldTokens}
               marks={marks?.old}
+              searchMarks={oldSearchMarks}
               picked={oldPicked}
               selectable={selectable}
               active={active}
@@ -924,6 +998,7 @@ const DiffRow = memo(function DiffRow({
               lineIndex={row.new}
               tokens={newTokens}
               marks={marks?.new}
+              searchMarks={newSearchMarks}
               picked={newPicked}
               selectable={selectable}
               active={active}
@@ -944,6 +1019,8 @@ const DiffRow = memo(function DiffRow({
 interface MarkersProps {
   markers: readonly ChangeMarker[]
   changes: readonly ChangeBlock[]
+  searchSpans?: readonly SearchMarkerSpan[]
+  activeSearchSpan?: SearchMarkerSpan | null
   totalHeight: number
   viewportHeight: number
   activeBlock: ChangeBlock | null
@@ -954,6 +1031,8 @@ interface MarkersProps {
 const DiffMarkers = memo(function DiffMarkers({
   markers,
   changes,
+  searchSpans,
+  activeSearchSpan,
   totalHeight,
   viewportHeight,
   activeBlock,
@@ -980,6 +1059,24 @@ const DiffMarkers = memo(function DiffMarkers({
     () => coalesceMarkers(markers, totalHeight, effectiveTrackHeight),
     [markers, totalHeight, effectiveTrackHeight],
   )
+  const searchBands = useMemo(() => {
+    if (!searchSpans?.length || totalHeight <= 0 || effectiveTrackHeight <= 0) return []
+    const bands: { top: number; height: number }[] = []
+    for (const span of searchSpans) {
+      const band = markerBand(span.top, span.bottom, totalHeight, effectiveTrackHeight)
+      if (!band) continue
+      const prev = bands[bands.length - 1]
+      if (prev && band.top <= prev.top + prev.height) {
+        prev.height = Math.max(prev.height, band.top + band.height - prev.top)
+      } else {
+        bands.push(band)
+      }
+    }
+    return bands
+  }, [searchSpans, totalHeight, effectiveTrackHeight])
+  const activeSearchBand = activeSearchSpan
+    ? markerBand(activeSearchSpan.top, activeSearchSpan.bottom, totalHeight, effectiveTrackHeight)
+    : null
   const activeBand = activeBlock ? markerBand(activeBlock.top, activeBlock.bottom, totalHeight, effectiveTrackHeight) : null
 
   const onMouseDown = useCallback(
@@ -1028,6 +1125,21 @@ const DiffMarkers = memo(function DiffMarkers({
           style={{ top: marker.top, height: marker.height }}
         />
       ))}
+      {searchBands.map((band, index) => (
+        <span
+          key={`s-${index}`}
+          className="og-diff__marker og-diff__marker--search"
+          data-testid="diff-marker-search"
+          style={{ top: band.top, height: band.height }}
+        />
+      ))}
+      {activeSearchBand && (
+        <span
+          className="og-diff__marker og-diff__marker--search-current"
+          data-testid="diff-marker-search-current"
+          style={{ top: activeSearchBand.top, height: activeSearchBand.height }}
+        />
+      )}
       {activeBand && (
         <span
           className="og-diff__marker-active"
@@ -1057,6 +1169,9 @@ export function DiffView({
   loadImage,
   onChangeCount,
   onAddToChat,
+  findShortcuts = false,
+  findState,
+  onFindStateChange,
   className,
 }: DiffViewProps) {
   const [expansions, setExpansions] = useState<ReadonlyMap<number, GapExpansion>>(NO_EXPANSIONS)
@@ -1093,8 +1208,26 @@ export function DiffView({
     viewportHeight: 0,
   })
   const [, setHighlightTick] = useState(0)
+  const [localFindState, setLocalFindState] = useState<DiffFindState>(INITIAL_DIFF_FIND_STATE)
+  const activeFind = findState ?? localFindState
+  const activeFindRef = useRef(activeFind)
+  activeFindRef.current = activeFind
+  const updateFind = useCallback(
+    (patch: Partial<DiffFindState> | ((prev: DiffFindState) => DiffFindState)) => {
+      const prev = activeFindRef.current
+      const next = typeof patch === 'function' ? patch(prev) : { ...prev, ...patch }
+      activeFindRef.current = next
+      if (onFindStateChange) onFindStateChange(next)
+      else setLocalFindState(next)
+    },
+    [onFindStateChange],
+  )
+  const { open: findOpen, query: findQuery, caseSensitive: findCase, wholeWord: findWord, mode: findMode } = activeFind
+  const [activeMatchIndex, setActiveMatchIndex] = useState(-1)
+  const hostRef = useRef<HTMLDivElement>(null)
   const rootRef = useRef<HTMLDivElement>(null)
   const contentRef = useRef<HTMLDivElement>(null)
+  const findInputRef = useRef<HTMLInputElement>(null)
   const shownPath = useRef(file.path)
   const prevFileRef = useRef(file)
   const anchor = useRef<Spot | null>(null)
@@ -1157,6 +1290,38 @@ export function DiffView({
   useEffect(() => {
     onChangeCount?.(isTextDiff ? changes.length : 0)
   }, [isTextDiff, changes.length, onChangeCount])
+
+  useEffect(() => {
+    if (!isTextDiff && findOpen) updateFind({ open: false })
+  }, [isTextDiff, findOpen, updateFind])
+
+  const findResult = useMemo(
+    () =>
+      findOpen && isTextDiff
+        ? findDiffMatches(model, layout, findQuery, { caseSensitive: findCase, wholeWord: findWord, mode: findMode })
+        : EMPTY_FIND_RESULT,
+    [findOpen, isTextDiff, model, layout, findQuery, findCase, findWord, findMode],
+  )
+  const matches = findResult.matches
+  const clampedActiveIndex =
+    matches.length === 0 ? -1 : activeMatchIndex >= 0 && activeMatchIndex < matches.length ? activeMatchIndex : 0
+  const cellMatches = useMemo(
+    () => (findOpen && isTextDiff && matches.length > 0 ? diffMatchesByCell(matches, clampedActiveIndex) : null),
+    [findOpen, isTextDiff, matches, clampedActiveIndex],
+  )
+  const searchSpans = useMemo(
+    () => (findOpen && isTextDiff && matches.length > 0 ? searchMarkerSpans(matches, model) : undefined),
+    [findOpen, isTextDiff, matches, model],
+  )
+  const activeSearchSpan = useMemo(() => {
+    if (!findOpen || !isTextDiff || clampedActiveIndex < 0) return null
+    const match = matches[clampedActiveIndex]
+    if (!match) return null
+    const top = model.tops[match.item]
+    if (top === undefined) return null
+    const bottom = match.item + 1 < model.tops.length ? model.tops[match.item + 1]! : model.height
+    return { top, bottom }
+  }, [findOpen, isTextDiff, clampedActiveIndex, matches, model])
 
   const measure = useCallback(
     (element: HTMLElement) => {
@@ -1235,8 +1400,6 @@ export function DiffView({
     [measure],
   )
 
-  useImperativeHandle(ref, () => ({ stepChange }), [stepChange])
-
   const setBarScroll = (bar: HTMLDivElement | null, echoRef: { current: number | null }, value: number) => {
     if (!bar) return
     const before = bar.scrollLeft
@@ -1253,6 +1416,170 @@ export function DiffView({
     if (source !== 'old') setBarScroll(oldBar.current, echoOldRef, next)
     if (source !== 'new') setBarScroll(newBar.current, echoNewRef, next)
   }, [])
+
+  const revealMatch = useCallback(
+    (match: DiffSearchMatch) => {
+      const element = rootRef.current
+      if (!element) return
+      const maxScroll = Math.max(0, element.scrollHeight - element.clientHeight)
+      const nextTop = scrollTopForMatch(model, match.item, element.clientHeight, maxScroll, element.scrollTop)
+      if (Math.abs(nextTop - element.scrollTop) > 1) {
+        element.scrollTop = nextTop
+        measure(element)
+      }
+      if (!wrap) {
+        const charW = characterWidth(element)
+        if (charW > 0) {
+          const hunk = model.hunks[match.hunkIndex]
+          const lineText = hunk?.hunk.lines[match.lineIndex]?.text ?? ''
+          const startCols = lineColumns(lineText.slice(0, match.start))
+          const endCols = lineColumns(lineText.slice(0, match.end))
+          const padding = 14
+          const xStart = padding + startCols * charW
+          const xEnd = padding + endCols * charW + 14
+          if (sides) {
+            const bar = (match.side === 'new' ? newBar.current : oldBar.current) ?? oldBar.current ?? newBar.current
+            if (bar && bar.clientWidth > 0) {
+              const maxX = Math.max(0, bar.scrollWidth - bar.clientWidth)
+              const curX = scrollXRef.current
+              if (xStart < curX + 16) applyHorizontalScroll(Math.max(0, xStart - 32))
+              else if (xEnd > curX + bar.clientWidth - 16) applyHorizontalScroll(Math.min(maxX, xEnd - bar.clientWidth + 32))
+            }
+          } else {
+            const gutterW = 2 * (model.columns.digits * charW + 18)
+            const viewWidth = Math.max(0, element.clientWidth - gutterW)
+            if (viewWidth > 0) {
+              const maxX = Math.max(0, element.scrollWidth - element.clientWidth)
+              const curX = element.scrollLeft
+              if (xStart < curX + 16) element.scrollLeft = Math.max(0, xStart - 32)
+              else if (xEnd > curX + viewWidth - 16) element.scrollLeft = Math.min(maxX, xEnd - viewWidth + 32)
+            }
+          }
+        }
+      }
+    },
+    [model, wrap, sides, measure, applyHorizontalScroll],
+  )
+
+  const latestModelRef = useRef(model)
+  latestModelRef.current = model
+  const latestMatchesRef = useRef(matches)
+  latestMatchesRef.current = matches
+  const revealMatchRef = useRef(revealMatch)
+  revealMatchRef.current = revealMatch
+  const findOpenRef = useRef(findOpen)
+  findOpenRef.current = findOpen
+
+  useEffect(() => {
+    if (!findOpen || !isTextDiff) {
+      setActiveMatchIndex(-1)
+      return
+    }
+    const currentMatches = latestMatchesRef.current
+    if (currentMatches.length === 0) {
+      setActiveMatchIndex(-1)
+      return
+    }
+    const scrollTop = rootRef.current?.scrollTop ?? 0
+    const next = nearestDiffMatchIndex(currentMatches, latestModelRef.current, scrollTop)
+    setActiveMatchIndex(next)
+    const hit = currentMatches[next]
+    if (hit) revealMatchRef.current(hit)
+  }, [findOpen, isTextDiff, findQuery, findCase, findWord, findMode, file.path])
+
+  const stepMatch = useCallback(
+    (delta: 1 | -1) => {
+      if (matches.length === 0) return
+      const next = stepDiffMatchIndex(matches.length, clampedActiveIndex, delta)
+      if (next < 0) return
+      setActiveMatchIndex(next)
+      const hit = matches[next]
+      if (hit) revealMatch(hit)
+    },
+    [matches, clampedActiveIndex, revealMatch],
+  )
+
+  const openFind = useCallback(() => {
+    if (!isTextDiff) return
+    const content = contentRef.current
+    const domSel = window.getSelection()
+    let selectedQuery: string | undefined
+    if (content && domSel && !domSel.isCollapsed && domSel.rangeCount > 0 && domSel.getRangeAt(0).intersectsNode(content)) {
+      const selected = extractDomSelectedText(content, domSel.getRangeAt(0), layout === 'split' ? selectSideRef.current : null)
+      if (selected && !selected.includes('\n')) selectedQuery = selected
+    }
+    updateFind(selectedQuery !== undefined ? { open: true, query: selectedQuery } : { open: true })
+    requestAnimationFrame(() => {
+      findInputRef.current?.focus()
+      findInputRef.current?.select()
+    })
+  }, [isTextDiff, layout, updateFind])
+
+  const closeFind = useCallback(() => {
+    updateFind({ open: false })
+    rootRef.current?.focus({ preventScroll: true })
+  }, [updateFind])
+
+  const toggleFind = useCallback(() => {
+    if (findOpenRef.current) closeFind()
+    else openFind()
+  }, [closeFind, openFind])
+
+  useImperativeHandle(ref, () => ({ stepChange, openFind, closeFind, toggleFind }), [stepChange, openFind, closeFind, toggleFind])
+
+  useEffect(() => {
+    if (!findShortcuts || !isTextDiff) return
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing) return
+      if (
+        useUi.getState().dialog ||
+        useUi.getState().menu ||
+        document.querySelector('[data-escape-layer]') ||
+        document.querySelector('.og-fuzzy-overlay')
+      ) {
+        return
+      }
+      if (event.target instanceof Element && event.target.closest('.og-terminal')) return
+
+      const activeEl = document.activeElement
+      const inOutsideField =
+        activeEl instanceof Element &&
+        activeEl.closest('input, textarea, select, [contenteditable="true"]') !== null &&
+        !hostRef.current?.contains(activeEl)
+
+      const isMac = platform() === 'darwin'
+      const mod = isMac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey
+      const lower = event.key.toLowerCase()
+
+      if (mod && !event.altKey && !event.shiftKey && lower === 'f') {
+        event.preventDefault()
+        event.stopImmediatePropagation()
+        openFind()
+        return
+      }
+
+      if (inOutsideField) return
+
+      if (event.key === 'Escape' && findOpenRef.current) {
+        event.preventDefault()
+        event.stopImmediatePropagation()
+        closeFind()
+        return
+      }
+
+      if (
+        findOpenRef.current &&
+        latestMatchesRef.current.length > 0 &&
+        (event.key === 'F3' || (isMac && event.metaKey && !event.ctrlKey && !event.altKey && lower === 'g'))
+      ) {
+        event.preventDefault()
+        event.stopImmediatePropagation()
+        stepMatch(event.shiftKey ? -1 : 1)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => window.removeEventListener('keydown', onKeyDown, true)
+  }, [findShortcuts, isTextDiff, openFind, closeFind, stepMatch])
 
   /** Syncs the shared horizontal scroll when either split scrollbar is scrolled by the user or script. */
   const handleBarScroll = useCallback(
@@ -1576,6 +1903,13 @@ export function DiffView({
           disabled: selectedText.length === 0,
           onSelect: () => void copyText(selectedText, lineCount > 1 ? `${lineCount} lines` : 'Selection'),
         })
+        items.push({ type: 'separator' })
+        items.push({
+          label: 'Find…',
+          icon: <Search />,
+          shortcut: platform() === 'darwin' ? '⌘F' : 'Ctrl+F',
+          onSelect: openFind,
+        })
         if (onAddToChat) {
           const touchedAll = extractDomTouchedLines(content, domRange, sideFilter)
           const columns = { startColumn: selectionDetails.startColumn, endColumn: selectionDetails.endColumn }
@@ -1614,6 +1948,13 @@ export function DiffView({
         disabled: fallbackCopy.length === 0,
         onSelect: () => void copyText(fallbackCopy, target.lineCount > 1 ? `${target.lineCount} lines` : 'Line'),
       })
+      items.push({ type: 'separator' })
+      items.push({
+        label: 'Find…',
+        icon: <Search />,
+        shortcut: platform() === 'darwin' ? '⌘F' : 'Ctrl+F',
+        onSelect: openFind,
+      })
       if (onAddToChat) {
         let chatSelection = null
         if (target.kind === 'selection') {
@@ -1646,7 +1987,7 @@ export function DiffView({
         onClose: () => setContextTarget(null),
       })
     },
-    [hunkActions, model, layout, onAddToChat],
+    [hunkActions, model, layout, onAddToChat, openFind],
   )
 
   useEffect(() => {
@@ -1752,6 +2093,8 @@ export function DiffView({
           wordDiff={wordDiff}
           oldTokens={highlight && row.oldPos >= 0 ? highlight.old[hunk.oldBase + row.oldPos] : undefined}
           newTokens={highlight && row.newPos >= 0 ? highlight.new[hunk.newBase + row.newPos] : undefined}
+          oldSearchMarks={row.old >= 0 ? cellMatches?.get(diffCellMatchKey(hunk.index, 'old', row.old)) : undefined}
+          newSearchMarks={row.new >= 0 ? cellMatches?.get(diffCellMatchKey(hunk.index, 'new', row.new)) : undefined}
           oldPicked={Boolean(chosen?.has(row.old))}
           newPicked={Boolean(chosen?.has(row.new))}
           oldHovered={Boolean(hoveredInHunk && hoveredInHunk.side === 'old' && hoveredInHunk.line === row.old)}
@@ -1773,77 +2116,102 @@ export function DiffView({
   }
 
   return (
-    <div className={cx('og-diff-wrap', className)}>
-      <div
-        ref={rootRef}
-        className={cx(
-          'og-diff',
-          layout === 'inline' && 'og-diff--inline',
-          wrap && 'og-diff--wrap',
-          sides && 'og-diff--sides',
-          selectable && 'og-diff--selectable',
-        )}
-        data-testid="diff-view"
-        onScroll={(event) => handleScroll(event.currentTarget)}
-        onWheel={wheel}
-        onCopy={handleCopy}
-      >
+    <div ref={hostRef} className={cx('og-diff-host', className)}>
+      {findOpen && (
+        <DiffFindBar
+          inputRef={findInputRef}
+          query={findQuery}
+          onQueryChange={(query) => updateFind({ query })}
+          caseSensitive={findCase}
+          onToggleCase={() => updateFind((prev) => ({ ...prev, caseSensitive: !prev.caseSensitive }))}
+          wholeWord={findWord}
+          onToggleWord={() => updateFind((prev) => ({ ...prev, wholeWord: !prev.wholeWord }))}
+          mode={findMode}
+          onToggleGlob={() => updateFind((prev) => ({ ...prev, mode: prev.mode === 'glob' ? 'plain' : 'glob' }))}
+          onToggleRegex={() => updateFind((prev) => ({ ...prev, mode: prev.mode === 'regex' ? 'plain' : 'regex' }))}
+          error={findResult.error}
+          matchCount={matches.length}
+          truncated={findResult.truncated}
+          activeIndex={clampedActiveIndex}
+          onStep={stepMatch}
+          onClose={closeFind}
+        />
+      )}
+      <div className="og-diff-wrap">
         <div
-          ref={contentRef}
-          className="og-diff__content"
-          onMouseDown={(event) => {
-            if (event.button !== 2) return
-            const content = contentRef.current
-            const domSel = window.getSelection()
-            const domRange = domSel && !domSel.isCollapsed && domSel.rangeCount > 0 ? domSel.getRangeAt(0) : null
-            const clickedCode = (event.target as Element).closest('.og-diff__code')
-            if (content && domRange && domRange.intersectsNode(content) && clickedCode && cellIntersectsRange(clickedCode, domRange)) {
-              // Preserve the active character-level selection on macOS before contextmenu fires.
-              event.preventDefault()
-            }
-          }}
-          onMouseLeave={selectable ? clearHover : undefined}
-          style={
-            {
-              '--og-diff-num': `calc(${model.columns.digits}ch + ${gutterPadding}px)`,
-              '--og-diff-old': columnWidth(model.columns.old),
-              '--og-diff-new': columnWidth(model.columns.new),
-            } as CSSProperties
-          }
+          ref={rootRef}
+          tabIndex={-1}
+          className={cx(
+            'og-diff',
+            layout === 'inline' && 'og-diff--inline',
+            wrap && 'og-diff--wrap',
+            sides && 'og-diff--sides',
+            selectable && 'og-diff--selectable',
+          )}
+          data-testid="diff-view"
+          onScroll={(event) => handleScroll(event.currentTarget)}
+          onWheel={wheel}
+          onCopy={handleCopy}
         >
-          {/* Spacers above and below take the room of the rows that are not rendered. */}
-          <div className="og-diff__spacer" style={{ height: spacers.top }} />
-          {items}
-          <div className="og-diff__spacer" style={{ height: spacers.bottom }} />
+          <div
+            ref={contentRef}
+            className="og-diff__content"
+            onMouseDown={(event) => {
+              if (event.button !== 2) return
+              const content = contentRef.current
+              const domSel = window.getSelection()
+              const domRange = domSel && !domSel.isCollapsed && domSel.rangeCount > 0 ? domSel.getRangeAt(0) : null
+              const clickedCode = (event.target as Element).closest('.og-diff__code')
+              if (content && domRange && domRange.intersectsNode(content) && clickedCode && cellIntersectsRange(clickedCode, domRange)) {
+                // Preserve the active character-level selection on macOS before contextmenu fires.
+                event.preventDefault()
+              }
+            }}
+            onMouseLeave={selectable ? clearHover : undefined}
+            style={
+              {
+                '--og-diff-num': `calc(${model.columns.digits}ch + ${gutterPadding}px)`,
+                '--og-diff-old': columnWidth(model.columns.old),
+                '--og-diff-new': columnWidth(model.columns.new),
+              } as CSSProperties
+            }
+          >
+            {/* Spacers above and below take the room of the rows that are not rendered. */}
+            <div className="og-diff__spacer" style={{ height: spacers.top }} />
+            {items}
+            <div className="og-diff__spacer" style={{ height: spacers.bottom }} />
+          </div>
+          {sides && (
+            // Synchronised scrollbars under both sides, sized to the wider side so their range and thumb match.
+            <div className="og-diff__hscroll" style={{ '--og-diff-num': `calc(${model.columns.digits}ch + ${gutterPadding}px)` } as CSSProperties}>
+              <span />
+              <div ref={oldBar} className="og-diff__hscroll-bar" data-testid="diff-scroll-old" onScroll={() => handleBarScroll('old')}>
+                <div style={{ width: columnWidth(Math.max(model.columns.old, model.columns.new)) }} />
+              </div>
+              <span />
+              <div ref={newBar} className="og-diff__hscroll-bar" data-testid="diff-scroll-new" onScroll={() => handleBarScroll('new')}>
+                <div style={{ width: columnWidth(Math.max(model.columns.old, model.columns.new)) }} />
+              </div>
+            </div>
+          )}
+          {file.truncated && (
+            <div className="og-diff__notice" role="status">
+              The file is too large to show every change; the diff was cut off.
+            </div>
+          )}
         </div>
-        {sides && (
-          // Synchronised scrollbars under both sides, sized to the wider side so their range and thumb match.
-          <div className="og-diff__hscroll" style={{ '--og-diff-num': `calc(${model.columns.digits}ch + ${gutterPadding}px)` } as CSSProperties}>
-            <span />
-            <div ref={oldBar} className="og-diff__hscroll-bar" data-testid="diff-scroll-old" onScroll={() => handleBarScroll('old')}>
-              <div style={{ width: columnWidth(Math.max(model.columns.old, model.columns.new)) }} />
-            </div>
-            <span />
-            <div ref={newBar} className="og-diff__hscroll-bar" data-testid="diff-scroll-new" onScroll={() => handleBarScroll('new')}>
-              <div style={{ width: columnWidth(Math.max(model.columns.old, model.columns.new)) }} />
-            </div>
-          </div>
-        )}
-        {file.truncated && (
-          <div className="og-diff__notice" role="status">
-            The file is too large to show every change; the diff was cut off.
-          </div>
-        )}
+        <DiffMarkers
+          markers={markers}
+          changes={changes}
+          searchSpans={searchSpans}
+          activeSearchSpan={activeSearchSpan}
+          totalHeight={markerTotalHeight}
+          viewportHeight={scrollMetrics.viewportHeight}
+          activeBlock={activeBlock}
+          onSelectChange={jumpToChange}
+          onScrollTo={scrollToPosition}
+        />
       </div>
-      <DiffMarkers
-        markers={markers}
-        changes={changes}
-        totalHeight={markerTotalHeight}
-        viewportHeight={scrollMetrics.viewportHeight}
-        activeBlock={activeBlock}
-        onSelectChange={jumpToChange}
-        onScrollTo={scrollToPosition}
-      />
     </div>
   )
 }

@@ -18,6 +18,7 @@ import { ArrowLeftRight, Check, Cherry, ChevronDown, ChevronRight, Copy, EyeOff,
 import { api, errorMessage } from '@renderer/api/client'
 import { DiffFileList } from '@renderer/components/diff/DiffFileList'
 import { DiffView } from '@renderer/components/diff/DiffView'
+import { INITIAL_DIFF_FIND_STATE, type DiffFindState } from '@renderer/components/diff/diffSearch'
 import type { DiffViewHandle } from '@renderer/components/diff/diffTypes'
 import { useBlobContextLines } from '@renderer/components/diff/useBlobContextLines'
 import { cherryPick } from '@renderer/state/actions'
@@ -287,6 +288,7 @@ export function CompareView({ base, compare }: { base: string; compare: string }
   const [diffError, setDiffError] = useState('')
   const [selectedPath, setSelectedPath] = useState<string | null>(null)
   const [changeCount, setChangeCount] = useState(0)
+  const [findState, setFindState] = useState<DiffFindState>(INITIAL_DIFF_FIND_STATE)
 
   const current = status?.head && (status.head.type === 'branch' || status.head.type === 'unborn') ? status.head.name : null
   const branchOptions = useMemo(() => {
@@ -456,6 +458,7 @@ export function CompareView({ base, compare }: { base: string; compare: string }
   const selectedFile = files?.find((item) => item.path === selectedPath) ?? (files?.length === 1 ? files[0] : null)
   const blobContext = useBlobContextLines(repoPath, selectedFile, !wholeFile)
   const canNavigateChanges = Boolean(selectedFile && !selectedFile.binary && !selectedFile.isImage && changeCount > 0)
+  const canFind = Boolean(selectedFile && !selectedFile.binary && !selectedFile.isImage && selectedFile.hunks.length > 0)
   const identicalTrees =
     Boolean(comparison) &&
     comparison!.baseSha !== comparison!.compareSha &&
@@ -584,6 +587,9 @@ export function CompareView({ base, compare }: { base: string; compare: string }
         loadImage={(blob) => api.git.imageDataUrl(repoPath, blob)}
         onChangeCount={setChangeCount}
         onAddToChat={chatTarget ? (selection) => addDiffSelectionToChat(store, { file: selectedFile, target: chatTarget, selection }) : undefined}
+        findShortcuts
+        findState={findState}
+        onFindStateChange={setFindState}
       />
     )
   }
@@ -657,6 +663,9 @@ export function CompareView({ base, compare }: { base: string; compare: string }
             onPreviousChange={() => diffRef.current?.stepChange('previous')}
             onNextChange={() => diffRef.current?.stepChange('next')}
             canNavigateChanges={canNavigateChanges}
+            onToggleFind={() => diffRef.current?.toggleFind()}
+            findOpen={findState.open && canFind}
+            canFind={canFind}
             onOpen={(view) => store.getState().openView(view)}
           />
         </>

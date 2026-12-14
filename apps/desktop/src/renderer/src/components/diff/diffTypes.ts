@@ -2,8 +2,9 @@ import type { Ref } from 'react'
 import type { FileDiff, LineSelection } from '@opengit/core'
 import type { DiffChatSelection } from './diffActions'
 import type { FileContextLines } from './diffModel'
+import type { DiffFindState } from './diffSearch'
 
-export type { DiffChatSelection }
+export type { DiffChatSelection, DiffFindState }
 
 export type DiffLayout = 'split' | 'inline'
 
@@ -11,6 +12,12 @@ export type DiffLayout = 'split' | 'inline'
 export interface DiffViewHandle {
   /** Scroll to the previous or next change block in the diff. */
   stepChange: (direction: 'previous' | 'next') => void
+  /** Open and focus the in-diff find bar. */
+  openFind: () => void
+  /** Close the in-diff find bar. */
+  closeFind: () => void
+  /** Toggle the in-diff find bar. */
+  toggleFind: () => void
 }
 
 /** Actions offered on each hunk, for working tree diffs only. */
@@ -51,5 +58,11 @@ export interface DiffViewProps {
   onChangeCount?: (count: number) => void
   /** Attach the highlighted diff lines and surrounding context to Agent chat. */
   onAddToChat?: (selection: DiffChatSelection) => void
+  /** Register Mod+F / Escape / F3 keyboard shortcuts for the find bar. */
+  findShortcuts?: boolean
+  /** Controlled find bar state (preserves query/options across diff reloads). */
+  findState?: DiffFindState
+  /** Notified whenever the in-diff find bar state changes. */
+  onFindStateChange?: (next: DiffFindState) => void
   className?: string
 }
