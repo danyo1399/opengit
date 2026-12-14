@@ -12,6 +12,8 @@ import {
   validateGitHubIssueFilterQuery,
 } from '../src/shared/githubIssueFilters'
 import { createGitHubIssueFilterStore, GITHUB_ISSUE_FILTERS_FILE } from '../src/main/githubIssueFilters'
+import { filterDefaultIssues, type SavedIssueGroupLoad } from '../src/renderer/src/util/issues'
+import type { Issue } from '../src/shared/types'
 
 const tempDirs: string[] = []
 
@@ -226,5 +228,121 @@ describe('createGitHubIssueFilterStore', () => {
     // Malformed JSON recovers gracefully.
     writeFileSync(join(dir, GITHUB_ISSUE_FILTERS_FILE), '{not-valid-json', 'utf8')
     expect(await store2.list('octocat/other')).toEqual([])
+  })
+})
+
+function makeIssue(overrides: Partial<Issue> = {}): Issue {
+  return {
+    number: 1,
+    title: 'Issue 1',
+    state: 'open',
+    stateReason: null,
+    author: 'linus',
+    authorAvatarUrl: '',
+    url: 'https://github.com/octocat/demo/issues/1',
+    createdAt: 1_700_000_000_000,
+    updatedAt: 1_700_000_100_000,
+    labels: [],
+    assignees: [],
+    ...overrides,
+  }
+}
+
+describe('filterDefaultIssues', () => {
+  it('returns default issues unchanged when there are no saved filter groups', () => {
+    const defaults = [makeIssue({ number: 1 }), makeIssue({ number: 2 })]
+    expect(filterDefaultIssues(defaults, [], {})).toEqual(defaults)
+  })
+
+  it('suppresses issues present in settled saved groups, preserves order, and ignores the 10-row display cap', () => {
+    const savedIssues = Array.from({ length: 12 }, (_, index) => makeIssue({ number: index + 1 }))
+    const defaults = [
+      makeIssue({ number: 1 }),
+      makeIssue({ number: 11 }),
+      makeIssue({ number: 12 }),
+      makeIssue({ number: 13 }),
+      makeIssue({ number: 14 }),
+    ]
+    const loads: Record<string, SavedIssueGroupLoad> = {
+      g1: { status: 'ready', issues: savedIssues },
+    }
+    const filtered = filterDefaultIssues(defaults, ['g1'], loads)
+    expect(filtered.map((issue) => issue.number)).toEqual([13, 14])
+    expect(filtered).toHaveLength(2)
+  })
+
+  it('suppresses the union of issues when multiple saved groups contain duplicates', () => {
+    const shared = makeIssue({ number: 8 })
+    const bugOnly = makeIssue({ number: 7 })
+    const readyOnly = makeIssue({ number: 15 })
+    const untriaged = makeIssue({ number: 12 })
+    const defaults = [bugOnly, shared, untriaged, readyOnly]
+    const loads: Record<string, SavedIssueGroupLoad> = {
+      ready: { status: 'ready', issues: [shared, readyOnly] },
+      bugs: { status: 'ready', issues: [bugOnly, shared] },
+    }
+    expect(filterDefaultIssues(defaults, ['ready', 'bugs'], loads).map((issue) => issue.number)).toEqual([12])
+  })
+
+  it('suppresses nothing from idle, loading, or errored groups while still applying settled groups', () => {
+    const defaults = [makeIssue({ number: 1 }), makeIssue({ number: 2 }), makeIssue({ number: 3 }), makeIssue({ number: 4 })]
+    const loads: Record<string, SavedIssueGroupLoad> = {
+      idleGroup: { status: 'idle' },
+      loadingGroup: { status: 'loading' },
+      errorGroup: { status: 'error', message: 'Network failed' },
+      readyGroup: { status: 'ready', issues: [makeIssue({ number: 2 })] },
+    }
+    expect(
+      filterDefaultIssues(defaults, ['idleGroup', 'loadingGroup', 'errorGroup'], loads).map((issue) => issue.number),
+    ).toEqual([1, 2, 3, 4])
+    expect(
+      filterDefaultIssues(defaults, ['idleGroup', 'loadingGroup', 'errorGroup', 'readyGroup'], loads).map(
+        (issue) => issue.number,
+      ),
+    ).toEqual([1, 3, 4])
+  })
+
+  it('ignores stale group load entries whose IDs are no longer in savedGroupIds', () => {
+    const defaults = [makeIssue({ number: 1 }), makeIssue({ number: 2 })]
+    const loads: Record<string, SavedIssueGroupLoad> = {
+      deleted: { status: 'ready', issues: [makeIssue({ number: 1 })] },
+      active: { status: 'ready', issues: [makeIssue({ number: 2 })] },
+    }
+    expect(filterDefaultIssues(defaults, ['active'], loads).map((issue) => issue.number)).toEqual([1])
+  })
+
+  it('returns an empty array (count 0) when every default issue is covered by settled saved groups', () => {
+    const defaults = [makeIssue({ number: 7 }), makeIssue({ number: 8 })]
+    const loads: Record<string, SavedIssueGroupLoad> = {
+      bugs: { status: 'ready', issues: [makeIssue({ number: 7 }), makeIssue({ number: 8 })] },
+    }
+    const filtered = filterDefaultIssues(defaults, ['bugs'], loads)
+    expect(filtered).toEqual([])
+    expect(filtered).toHaveLength(0)
+  })
+
+  it('matches issues by canonical id, key, or number', () => {
+    const byIdDefault = makeIssue({ id: 'card-1', number: 100 })
+    const byKeyDefault = makeIssue({ key: 'PROJ-42', number: 200 })
+    const untouched = makeIssue({ number: 300 })
+    const loads: Record<string, SavedIssueGroupLoad> = {
+      g1: {
+        status: 'ready',
+        issues: [makeIssue({ id: 'card-1', number: 999 }), makeIssue({ key: 'PROJ-42', number: 998 })],
+      },
+    }
+    expect(filterDefaultIssues([byIdDefault, byKeyDefault, untouched], ['g1'], loads).map((issue) => issue.number)).toEqual([
+      300,
+    ])
+  })
+
+  it('behaves identically for both Assigned to me (subset) and All (full) default lists', () => {
+    const assigned = [makeIssue({ number: 7, assignees: ['ada'] }), makeIssue({ number: 8, assignees: ['ada'] })]
+    const all = [...assigned, makeIssue({ number: 12 }), makeIssue({ number: 15 })]
+    const loads: Record<string, SavedIssueGroupLoad> = {
+      ready: { status: 'ready', issues: [makeIssue({ number: 8 }), makeIssue({ number: 15 })] },
+    }
+    expect(filterDefaultIssues(assigned, ['ready'], loads).map((issue) => issue.number)).toEqual([7])
+    expect(filterDefaultIssues(all, ['ready'], loads).map((issue) => issue.number)).toEqual([7, 12])
   })
 })
