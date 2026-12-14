@@ -1,5 +1,5 @@
 /** The open repository's issues on the service it is hosted on, GitHub or GitLab, listed in the left panel: those assigned to the signed-in user, or all of them. */
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ChevronRight, FunnelPlus, Pencil, Search, SlidersHorizontal, Trash2 } from 'lucide-react'
 import type { GitHubIssueFilter, GitHubIssueFilterInput, Issue } from '@shared/types'
 import { githubFilteredIssuesPage, issueQuery } from '@shared/github'
@@ -19,7 +19,7 @@ import { confirm } from '@renderer/ui/confirm'
 import { SegmentedControl, Spinner } from '@renderer/ui/Misc'
 import { serializeTooltipPills } from '@renderer/ui/Tooltip'
 import { cx } from '@renderer/util/cx'
-import { ISSUE_LIST_FOCUS_STALE_MS, mergeObservedIssue } from '@renderer/util/issues'
+import { filterDefaultIssues, ISSUE_LIST_FOCUS_STALE_MS, mergeObservedIssue, type SavedIssueGroupLoad } from '@renderer/util/issues'
 import { shouldRefreshOnFocus } from '@renderer/util/pullRequests'
 
 type Load =
@@ -97,11 +97,7 @@ function IssueRow({
   )
 }
 
-type SavedGroupLoad =
-  | { status: 'idle' }
-  | { status: 'loading' }
-  | { status: 'error'; message: string }
-  | { status: 'ready'; issues: Issue[] }
+const IDLE_SAVED_GROUP_LOAD: SavedIssueGroupLoad = { status: 'idle' }
 
 function SavedIssueFilterGroup({
   filterItem,
@@ -112,6 +108,8 @@ function SavedIssueFilterGroup({
   headSha,
   refreshKey,
   open,
+  groupLoad,
+  onGroupLoadChange,
   onToggle,
   onEdit,
   onDuplicate,
@@ -128,6 +126,11 @@ function SavedIssueFilterGroup({
   headSha: string
   refreshKey: number
   open: boolean
+  groupLoad: SavedIssueGroupLoad
+  onGroupLoadChange: (
+    filterId: string,
+    updater: SavedIssueGroupLoad | ((current: SavedIssueGroupLoad) => SavedIssueGroupLoad),
+  ) => void
   onToggle: () => void
   onEdit: () => void
   onDuplicate: () => void
@@ -136,29 +139,32 @@ function SavedIssueFilterGroup({
   onOpenIssue: (issue: Issue) => void
   onIssueContextMenu: (event: React.MouseEvent, issue: Issue) => void
 }) {
-  const [groupLoad, setGroupLoad] = useState<SavedGroupLoad>({ status: 'idle' })
   const [localRefresh, setLocalRefresh] = useState(0)
   const mountedRef = useRef(true)
   const seqRef = useRef(0)
   const hasLoadedRef = useRef(false)
   const loadRef = useRef<(silent?: boolean) => Promise<void>>(async () => undefined)
+  const statusRef = useRef(groupLoad.status)
+  statusRef.current = groupLoad.status
 
   const fetchGroupIssues = useCallback(
     async (silent = false): Promise<void> => {
       const seq = ++seqRef.current
-      if (!silent || !hasLoadedRef.current) setGroupLoad({ status: 'loading' })
+      if (!silent || !hasLoadedRef.current) onGroupLoadChange(filterItem.id, { status: 'loading' })
       try {
         const parsed = issueQuery(filterItem.query)
         const items = await api.github.listIssues(path, { ...parsed, mine: false })
         if (!mountedRef.current || seq !== seqRef.current) return
         hasLoadedRef.current = true
-        setGroupLoad({ status: 'ready', issues: items })
+        onGroupLoadChange(filterItem.id, { status: 'ready', issues: items })
       } catch (error) {
         if (!mountedRef.current || seq !== seqRef.current) return
-        if (!silent || !hasLoadedRef.current) setGroupLoad({ status: 'error', message: errorMessage(error) })
+        if (!silent || !hasLoadedRef.current) {
+          onGroupLoadChange(filterItem.id, { status: 'error', message: errorMessage(error) })
+        }
       }
     },
-    [filterItem.query, path],
+    [filterItem.id, filterItem.query, onGroupLoadChange, path],
   )
   loadRef.current = fetchGroupIssues
 
@@ -168,31 +174,37 @@ function SavedIssueFilterGroup({
 
   useEffect(() => {
     mountedRef.current = true
-    if (open) void fetchGroupIssues(hasLoadedRef.current)
+    void fetchGroupIssues(hasLoadedRef.current)
     return () => {
       mountedRef.current = false
       seqRef.current += 1
     }
-  }, [fetchGroupIssues, headSha, localRefresh, open, refreshKey])
+  }, [fetchGroupIssues, headSha, localRefresh, refreshKey])
+
+  useEffect(() => {
+    if (open && statusRef.current === 'error') {
+      void loadRef.current(false)
+    }
+  }, [open])
 
   useEffect(() => {
     const scope = issueScopeKey(path)
     const stopObserved = onIssueObserved((changedScope, observed) => {
       if (changedScope !== scope) return
-      setGroupLoad((current) => {
+      onGroupLoadChange(filterItem.id, (current) => {
         if (current.status !== 'ready') return current
         const merged = mergeObservedIssue(current.issues, observed)
         return merged.changed ? { ...current, issues: merged.items } : current
       })
     })
     const stopChanged = onIssuesChanged((changedScope) => {
-      if (changedScope === scope && open) void loadRef.current(true)
+      if (changedScope === scope) void loadRef.current(true)
     })
     return () => {
       stopObserved()
       stopChanged()
     }
-  }, [open, path])
+  }, [filterItem.id, onGroupLoadChange, path])
 
   const groupMenu = (): MenuItem[] => [
     { label: 'Edit filter…', onSelect: onEdit },
@@ -311,9 +323,39 @@ export function IssuesSection({ refreshKey = 0 }: { refreshKey?: number } = {}) 
   const mine = issuesScope === 'mine'
 
   const [savedFilters, setSavedFilters] = useState<GitHubIssueFilter[]>([])
+  const [savedGroupLoads, setSavedGroupLoads] = useState<Record<string, SavedIssueGroupLoad>>({})
   const [collapsedIds, setCollapsedIds] = useState<Set<string>>(loadCollapsedFilterIds)
   const [defaultGroupOpen, setDefaultGroupOpen] = useState(true)
   const [filterModal, setFilterModal] = useState<FilterModalState>(null)
+
+  const updateSavedGroupLoad = useCallback(
+    (filterId: string, updater: SavedIssueGroupLoad | ((current: SavedIssueGroupLoad) => SavedIssueGroupLoad)) => {
+      setSavedGroupLoads((previous) => {
+        const current = previous[filterId] ?? IDLE_SAVED_GROUP_LOAD
+        const next = typeof updater === 'function' ? updater(current) : updater
+        if (next === current) return previous
+        return { ...previous, [filterId]: next }
+      })
+    },
+    [],
+  )
+
+  useEffect(() => {
+    setSavedGroupLoads({})
+  }, [github, path])
+
+  useEffect(() => {
+    const activeIds = new Set(savedFilters.map((item) => item.id))
+    setSavedGroupLoads((previous) => {
+      const keys = Object.keys(previous)
+      if (keys.every((key) => activeIds.has(key))) return previous
+      const next: Record<string, SavedIssueGroupLoad> = {}
+      for (const key of keys) {
+        if (activeIds.has(key)) next[key] = previous[key]
+      }
+      return next
+    })
+  }, [savedFilters])
 
   useEffect(() => {
     const timer = setTimeout(() => setPaused(filter), 300)
@@ -508,13 +550,33 @@ export function IssuesSection({ refreshKey = 0 }: { refreshKey?: number } = {}) 
     setFilterModal((current) => (current && current.kind !== 'manage' && current.returnToManage ? { kind: 'manage' } : null))
   }
 
+  const defaultIssues = useMemo(
+    () =>
+      load.status === 'ready'
+        ? filterDefaultIssues(
+            load.issues,
+            savedFilters.map((item) => item.id),
+            savedGroupLoads,
+          )
+        : [],
+    [load, savedFilters, savedGroupLoads],
+  )
+
   const renderDefaultList = () => {
     if (load.status !== 'ready') return null
     return (
       <>
-        {load.issues.length === 0 && (
+        {defaultIssues.length === 0 && (
           <div className="og-side__note">
-            {load.summary ? 'No issues match.' : mine ? 'No issues are assigned to you.' : 'No open issues.'}
+            {load.issues.length > 0
+              ? load.summary
+                ? 'All matching issues are shown in saved filters.'
+                : 'All issues are shown in saved filters.'
+              : load.summary
+                ? 'No issues match.'
+                : mine
+                  ? 'No issues are assigned to you.'
+                  : 'No open issues.'}
           </div>
         )}
         {load.unsupported.length > 0 && (
@@ -522,7 +584,7 @@ export function IssuesSection({ refreshKey = 0 }: { refreshKey?: number } = {}) 
             {load.forge.words.on}’s list can filter by {listWords(load.unsupported)}, its command-line tool cannot.
           </div>
         )}
-        {load.issues.slice(0, SHOWN).map((issue) => (
+        {defaultIssues.slice(0, SHOWN).map((issue) => (
           <IssueRow
             key={issue.number}
             issue={issue}
@@ -531,9 +593,9 @@ export function IssuesSection({ refreshKey = 0 }: { refreshKey?: number } = {}) 
             onContextMenu={(event, target) => openContextMenu(event, menu(target, load.slug))}
           />
         ))}
-        {load.issues.length > SHOWN && (
+        {defaultIssues.length > SHOWN && (
           <button type="button" className="og-side__note og-link" onClick={() => openOnGitHub(load.forge.issuesPage(load.slug))}>
-            and {load.issues.length - SHOWN} more on {load.forge.words.on}
+            and {defaultIssues.length - SHOWN} more on {load.forge.words.on}
           </button>
         )}
       </>
@@ -609,6 +671,8 @@ export function IssuesSection({ refreshKey = 0 }: { refreshKey?: number } = {}) 
               headSha={headSha}
               refreshKey={refreshKey}
               open={!collapsedIds.has(item.id)}
+              groupLoad={savedGroupLoads[item.id] ?? IDLE_SAVED_GROUP_LOAD}
+              onGroupLoadChange={updateSavedGroupLoad}
               onToggle={() => toggleSavedFilter(item.id)}
               onEdit={() => setFilterModal({ kind: 'edit', filter: item })}
               onDuplicate={() => void handleDuplicateFilter(item)}
@@ -637,7 +701,9 @@ export function IssuesSection({ refreshKey = 0 }: { refreshKey?: number } = {}) 
               <span className="og-row__label og-truncate">
                 {load.summary ? `Matching: ${load.summary}` : mine ? 'Assigned to me' : 'All Open Issues'}
               </span>
-              <span className="og-side__count">{load.issues.length}</span>
+              <span className="og-side__count" data-testid="default-issues-count">
+                {defaultIssues.length}
+              </span>
             </div>
             {defaultGroupOpen && <div className="og-issue-filter__items">{renderDefaultList()}</div>}
           </div>

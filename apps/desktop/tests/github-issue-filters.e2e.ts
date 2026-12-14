@@ -65,6 +65,9 @@ case "$1 $2" in
     case "$*" in
       *--assignee*) cat "$D/issues.json" ;;
       *--state=closed*) cat "$D/closed.json" ;;
+      *--search*label:ready*) cat "$D/ready.json" ;;
+      *--search*label:bug*) cat "$D/bugs.json" ;;
+      *--search*label:broken*) echo 'Simulated API failure' >&2; exit 1 ;;
       *--search*) cat "$D/matching-issue.json" ;;
       *) cat "$D/all-issues.json" ;;
     esac ;;
@@ -308,6 +311,168 @@ describe('GitHub repository-scoped issue filters', () => {
       app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin'), userDataDir })
       await app.page.getByTestId('repo-view').waitFor()
       await app.page.locator('[data-testid^="saved-issue-filter-"]', { hasText: 'Edited In Work' }).waitFor()
+    } finally {
+      await app?.close()
+      app = null
+      await fs.rm(userDataDir, { recursive: true, force: true })
+    }
+  })
+
+  async function createDedupeRepoFixture(): Promise<Fixture> {
+    const fixture = await createGitHubRepoFixture('https://github.com/octocat/demo.git')
+    const issue7 = { ...ISSUES[0] }
+    const issue8 = {
+      ...ISSUES[0],
+      number: 8,
+      title: 'Overlapping triage bug',
+      url: address('issues', 8),
+      labels: [{ name: 'bug' }, { name: 'ready' }],
+      assignees: [{ login: 'ada' }],
+    }
+    const issue12 = { ...OTHER_ISSUE }
+    const issue15 = {
+      ...OTHER_ISSUE,
+      number: 15,
+      title: 'Ready enhancement',
+      url: address('issues', 15),
+      labels: [{ name: 'ready' }],
+      assignees: [],
+    }
+    await fs.writeFile(fixture.path('issues.json'), JSON.stringify([issue7, issue8]))
+    await fs.writeFile(fixture.path('all-issues.json'), JSON.stringify([issue7, issue8, issue12, issue15]))
+    await fs.writeFile(fixture.path('ready.json'), JSON.stringify([issue8, issue15]))
+    await fs.writeFile(fixture.path('bugs.json'), JSON.stringify([issue7, issue8]))
+    return fixture
+  }
+
+  async function createSavedFilter(page: LaunchedApp['page'], name: string, query: string): Promise<void> {
+    await page.getByTestId('issue-filter-create').click()
+    const dialog = page.getByTestId('github-filter-dialog')
+    await dialog.waitFor()
+    await dialog.getByTestId('github-filter-name').fill(name)
+    await dialog.getByTestId('github-filter-query').fill(query)
+    await dialog.getByTestId('github-filter-submit').click()
+    await dialog.waitFor({ state: 'detached' })
+  }
+
+  test('deduplicates default group across scopes, overlapping groups, collapse, and deletion', async () => {
+    const fixture = await createDedupeRepoFixture()
+    app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin') })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await ensureSectionOpen(page, 'issues')
+    await page.getByTestId('issue-7').waitFor()
+    await page.getByTestId('issue-8').waitFor()
+
+    await createSavedFilter(page, 'Ready', 'label:ready')
+    await createSavedFilter(page, 'Bugs', 'label:bug')
+
+    const readyHeader = page.locator('[data-testid^="saved-issue-filter-"]', { hasText: 'Ready' })
+    const bugsHeader = page.locator('[data-testid^="saved-issue-filter-"]', { hasText: 'Bugs' })
+    await readyHeader.waitFor()
+    await bugsHeader.waitFor()
+
+    // Both saved groups remain faithful mirrors (overlapping #8 renders in both, each count = 2).
+    const readyFilterId = (await readyHeader.getAttribute('data-testid'))!.replace('saved-issue-filter-', '')
+    const bugsFilterId = (await bugsHeader.getAttribute('data-testid'))!.replace('saved-issue-filter-', '')
+    await page.locator(`[data-testid="saved-filter-issue-8"][data-filter-id="${readyFilterId}"]`).waitFor()
+    await page.locator(`[data-testid="saved-filter-issue-15"][data-filter-id="${readyFilterId}"]`).waitFor()
+    await page.locator(`[data-testid="saved-filter-issue-7"][data-filter-id="${bugsFilterId}"]`).waitFor()
+    await page.locator(`[data-testid="saved-filter-issue-8"][data-filter-id="${bugsFilterId}"]`).waitFor()
+    expect(await readyHeader.locator('.og-side__count').innerText()).toBe('2')
+    expect(await bugsHeader.locator('.og-side__count').innerText()).toBe('2')
+
+    // Assigned to me scope: both #7 and #8 are covered by saved filters, so default group has 0 issues.
+    const section = page.getByTestId('issues-section')
+    await expect.poll(async () => section.getByTestId('default-issues-count').innerText()).toBe('0')
+    expect(await section.getByTestId('issue-7').count()).toBe(0)
+    expect(await section.getByTestId('issue-8').count()).toBe(0)
+    await section.getByText('All issues are shown in saved filters.').waitFor()
+
+    // Switch to All scope: #7, #8, #15 are suppressed; only #12 remains in the default group.
+    await section.getByRole('radio', { name: 'All', exact: true }).click()
+    await section.getByTestId('issue-12').waitFor()
+    await expect.poll(async () => section.getByTestId('default-issues-count').innerText()).toBe('1')
+    expect(await section.getByTestId('issue-7').count()).toBe(0)
+    expect(await section.getByTestId('issue-8').count()).toBe(0)
+    expect(await section.getByTestId('issue-15').count()).toBe(0)
+
+    // Collapsing Ready keeps #8 and #15 suppressed.
+    await readyHeader.click()
+    expect(await readyHeader.getAttribute('aria-expanded')).toBe('false')
+    expect(await section.getByTestId('default-issues-count').innerText()).toBe('1')
+    expect(await section.getByTestId('issue-15').count()).toBe(0)
+
+    // Deleting Bugs restores #7 to the default group while #8 stays suppressed by collapsed Ready.
+    await bugsHeader.hover()
+    await bugsHeader.getByRole('button', { name: 'Delete Bugs' }).click()
+    const confirmDialog = page.getByRole('dialog').filter({ hasText: 'Delete "Bugs"?' })
+    await confirmDialog.waitFor()
+    await confirmDialog.getByRole('button', { name: 'Delete filter' }).click()
+    await confirmDialog.waitFor({ state: 'detached' })
+
+    await section.getByTestId('issue-7').waitFor()
+    await section.getByTestId('issue-12').waitFor()
+    await expect.poll(async () => section.getByTestId('default-issues-count').innerText()).toBe('2')
+    expect(await section.getByTestId('issue-8').count()).toBe(0)
+    expect(await section.getByTestId('issue-15').count()).toBe(0)
+  })
+
+  test('errored saved groups suppress nothing and collapsed saved groups suppress on launch', async () => {
+    const fixture = await createDedupeRepoFixture()
+    const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-filter-dedupe-'))
+
+    try {
+      app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin'), userDataDir })
+      const { page } = app
+      await page.getByTestId('repo-view').waitFor()
+      await ensureSectionOpen(page, 'issues')
+      await page.getByTestId('issue-7').waitFor()
+
+      const section = page.getByTestId('issues-section')
+      await section.getByRole('radio', { name: 'All', exact: true }).click()
+      await section.getByTestId('issue-12').waitFor()
+
+      await createSavedFilter(page, 'Broken', 'label:broken')
+      await createSavedFilter(page, 'Ready', 'label:ready')
+
+      const brokenHeader = page.locator('[data-testid^="saved-issue-filter-"]', { hasText: 'Broken' })
+      const readyHeader = page.locator('[data-testid^="saved-issue-filter-"]', { hasText: 'Ready' })
+      await brokenHeader.waitFor()
+      await readyHeader.waitFor()
+      await section.getByText('Simulated API failure').waitFor()
+
+      // Ready suppresses #8 and #15, while Broken's error suppresses nothing (#7 and #12 stay visible).
+      const readyFilterId = (await readyHeader.getAttribute('data-testid'))!.replace('saved-issue-filter-', '')
+      await page.locator(`[data-testid="saved-filter-issue-8"][data-filter-id="${readyFilterId}"]`).waitFor()
+      await expect.poll(async () => section.getByTestId('default-issues-count').innerText()).toBe('2')
+      await section.getByTestId('issue-7').waitFor()
+      await section.getByTestId('issue-12').waitFor()
+      expect(await section.getByTestId('issue-8').count()).toBe(0)
+      expect(await section.getByTestId('issue-15').count()).toBe(0)
+
+      // Collapse Ready and relaunch: Ready starts collapsed, shows count 2, and still suppresses #8 and #15.
+      await readyHeader.click()
+      expect(await readyHeader.getAttribute('aria-expanded')).toBe('false')
+
+      await app.close()
+      app = null
+
+      app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin'), userDataDir })
+      const relaunched = app.page
+      await relaunched.getByTestId('repo-view').waitFor()
+      await ensureSectionOpen(relaunched, 'issues')
+
+      const relaunchedSection = relaunched.getByTestId('issues-section')
+      const relaunchedReady = relaunched.locator('[data-testid^="saved-issue-filter-"]', { hasText: 'Ready' })
+      await relaunchedReady.waitFor()
+      expect(await relaunchedReady.getAttribute('aria-expanded')).toBe('false')
+      await expect.poll(async () => relaunchedReady.locator('.og-side__count').innerText()).toBe('2')
+      await expect.poll(async () => relaunchedSection.getByTestId('default-issues-count').innerText()).toBe('2')
+      await relaunchedSection.getByTestId('issue-7').waitFor()
+      await relaunchedSection.getByTestId('issue-12').waitFor()
+      expect(await relaunchedSection.getByTestId('issue-8').count()).toBe(0)
+      expect(await relaunchedSection.getByTestId('issue-15').count()).toBe(0)
     } finally {
       await app?.close()
       app = null

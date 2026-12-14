@@ -55,6 +55,41 @@ function sameIssueIdentity(a: Issue, b: Issue): boolean {
   return a.number === b.number
 }
 
+export type SavedIssueGroupLoad =
+  | { status: 'idle' }
+  | { status: 'loading' }
+  | { status: 'error'; message: string }
+  | { status: 'ready'; issues: Issue[] }
+
+function issueIdentityKey(issue: Pick<Issue, 'id' | 'key' | 'number'>): string {
+  if (issue.id) return `id:${issue.id}`
+  if (issue.key) return `key:${issue.key}`
+  return `num:${issue.number}`
+}
+
+/**
+ * Filter the default Issues panel list by removing issues already present in any
+ * settled (`status === 'ready'`) saved filter group. Groups that are idle, loading,
+ * or errored suppress nothing so transient failures never hide issues.
+ */
+export function filterDefaultIssues<T extends Pick<Issue, 'id' | 'key' | 'number'>>(
+  defaultIssues: readonly T[],
+  savedGroupIds: readonly string[],
+  groupLoads: Readonly<Record<string, SavedIssueGroupLoad | undefined>>,
+): T[] {
+  if (savedGroupIds.length === 0 || defaultIssues.length === 0) return defaultIssues as T[]
+  const suppressed = new Set<string>()
+  for (const id of savedGroupIds) {
+    const group = groupLoads[id]
+    if (group?.status !== 'ready') continue
+    for (const issue of group.issues) {
+      suppressed.add(issueIdentityKey(issue))
+    }
+  }
+  if (suppressed.size === 0) return defaultIssues as T[]
+  return defaultIssues.filter((issue) => !suppressed.has(issueIdentityKey(issue)))
+}
+
 /**
  * Patch an already-loaded issue list in place when `IssueView` observes a newer
  * summary for one of its items.
