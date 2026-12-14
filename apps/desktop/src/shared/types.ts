@@ -247,6 +247,8 @@ export interface AppSettings {
   changesView: 'path' | 'tree'
   /** Scope selected in the left-panel Issues section (`mine` for Assigned to me, `all` for All). */
   issuesScope: IssuesFilterScope
+  /** Preferred merge method remembered for GitHub pull requests in this profile. */
+  pullRequestMergeMethod: MergeMethod
   /** Push the branch after each commit made from the commit panel. */
   pushAfterCommit: boolean
   startInLaunchpad: boolean

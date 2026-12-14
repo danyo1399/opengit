@@ -29,6 +29,7 @@ import {
   type LucideIcon,
 } from 'lucide-react'
 import type { MergeMethod, PullRequest, RecentRepo } from '@shared/types'
+import { resolvePullRequestMergeMethod } from '@shared/settings'
 import { api, errorMessage } from '@renderer/api/client'
 import { checkoutPullRequest, openOnGitHub, openProposal, showPullRequestChanges } from '@renderer/state/actions/github'
 import { copyText } from '@renderer/state/actions/repository'
@@ -303,6 +304,8 @@ export function MyPullRequestsView({ pullRequests, repos, repoMetaByPath, onRefr
         toast('error', 'Merging is disabled', `${pr.base.repo} does not allow merging from the API.`)
         return
       }
+      const preferred = useApp.getState().settings.pullRequestMergeMethod
+      const initialMethod = resolvePullRequestMergeMethod(preferred, details.mergeMethods)
       await prompt({
         title: `Merge pull request #${pr.number}?`,
         description: `${pr.head.label} into ${pr.base.ref} on ${pr.base.repo}. This cannot be undone here.`,
@@ -311,13 +314,17 @@ export function MyPullRequestsView({ pullRequests, repos, repoMetaByPath, onRefr
             name: 'method',
             type: 'select',
             label: 'Merge method',
-            value: details.mergeMethods[0],
+            value: initialMethod,
             options: details.mergeMethods.map((method) => ({ value: method, label: METHOD_LABELS[method] })),
           },
         ],
         submitLabel: 'Merge pull request',
         onSubmit: async (values) => {
-          const method = (values.method as MergeMethod) || details.mergeMethods[0]
+          const selected = values.method as MergeMethod | undefined
+          const method = selected && details.mergeMethods.includes(selected) ? selected : initialMethod
+          if (method !== initialMethod) {
+            void useApp.getState().updateSettings({ pullRequestMergeMethod: method })
+          }
           await api.github.mergePullRequest(repo.path, pr.number, { method })
           proposalsChanged(repo.path)
           toast('success', `Pull request #${pr.number} merged`)

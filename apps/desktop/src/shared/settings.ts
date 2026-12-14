@@ -15,6 +15,7 @@ import type {
   GraphSettings,
   IssuesFilterScope,
   LeftPanelSettings,
+  MergeMethod,
   PreviewFeatureSettings,
   ThemeId,
 } from './types'
@@ -63,6 +64,10 @@ export function mergeSettings(current: AppSettings, patch: SettingsPatch): AppSe
     ...current,
     ...patch,
     issuesScope: patch.issuesScope !== undefined ? validIssuesScope(patch.issuesScope) : current.issuesScope,
+    pullRequestMergeMethod:
+      patch.pullRequestMergeMethod !== undefined
+        ? validPullRequestMergeMethod(patch.pullRequestMergeMethod)
+        : current.pullRequestMergeMethod,
     graph: { ...current.graph, ...(patch.graph ?? {}) },
     ai,
     agents,
@@ -295,6 +300,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   confirmForcePush: true,
   changesView: 'path',
   issuesScope: 'mine',
+  pullRequestMergeMethod: 'merge',
   pushAfterCommit: false,
   startInLaunchpad: false,
   reopenLastTabs: true,
@@ -700,6 +706,19 @@ export function normalizeLeftPanelSettings(raw: unknown): LeftPanelSettings {
 /** Valid issues filter scope (`'mine'` or `'all'`), falling back to `'mine'` for missing or unknown values. */
 export function validIssuesScope(value: unknown): IssuesFilterScope {
   return value === 'all' ? 'all' : 'mine'
+}
+
+const VALID_PULL_REQUEST_MERGE_METHODS: ReadonlySet<string> = new Set<MergeMethod>(['merge', 'squash', 'rebase'])
+
+/** Valid pull request merge method (`'merge'`, `'squash'`, or `'rebase'`), falling back to `'merge'` for missing or unknown values. */
+export function validPullRequestMergeMethod(value: unknown): MergeMethod {
+  return typeof value === 'string' && VALID_PULL_REQUEST_MERGE_METHODS.has(value) ? (value as MergeMethod) : 'merge'
+}
+
+/** Pick the effective merge method for a pull request: the preferred one when the repository allows it, otherwise the repository's first allowed method. */
+export function resolvePullRequestMergeMethod(preferred: MergeMethod, allowed: readonly MergeMethod[]): MergeMethod {
+  if (allowed.includes(preferred)) return preferred
+  return allowed[0] ?? preferred
 }
 
 /** A zoom fit to apply: a stored one that is not a number, or is out of range, is the default. */

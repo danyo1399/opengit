@@ -166,6 +166,7 @@ async function standInGitHub() {
   }
   let approved = false
   let failNextDetails = false
+  let allowedMergeMethods = { merge: true, squash: true, rebase: false }
   /** Tokens revoked since they were handed out, which are refused as GitHub refuses them. */
   const revoked = new Set<string>()
   const server = createServer((request, response) => {
@@ -252,7 +253,16 @@ async function standInGitHub() {
           return json(500, { message: 'Temporary failure' })
         }
         const number = Number(parsed.variables?.number)
-        return json(200, { data: { repository: { mergeCommitAllowed: true, squashMergeAllowed: true, rebaseMergeAllowed: false, pullRequest: details(number) } } })
+        return json(200, {
+          data: {
+            repository: {
+              mergeCommitAllowed: allowedMergeMethods.merge,
+              squashMergeAllowed: allowedMergeMethods.squash,
+              rebaseMergeAllowed: allowedMergeMethods.rebase,
+              pullRequest: details(number),
+            },
+          },
+        })
       }
       if (query.includes('object(oid')) return json(200, { data: { repository: { a0: { author: { user: { avatarUrl: 'https://avatars.example/ada.png' } } } } } })
       if (query.includes('pullRequests(')) return json(200, { data: { repository: { pullRequests: { nodes: [pullRequest(1, 'Answer the question', 'ada'), pullRequest(2, 'Rewrite everything', 'linus', { isDraft: true })] } } } })
@@ -284,7 +294,18 @@ async function standInGitHub() {
     })
   })
   const url = await listen(server)
-  return { url, asked, repositories, created, revoked, approve: () => void (approved = true), pullRequest: of, issue: issueOf, failNextDetails: () => void (failNextDetails = true) }
+  return {
+    url,
+    asked,
+    repositories,
+    created,
+    revoked,
+    approve: () => void (approved = true),
+    pullRequest: of,
+    issue: issueOf,
+    failNextDetails: () => void (failNextDetails = true),
+    setAllowedMergeMethods: (next: { merge: boolean; squash: boolean; rebase: boolean }) => void (allowedMergeMethods = next),
+  }
 }
 
 /**
@@ -1034,5 +1055,100 @@ describe('signing in to GitHub in Preferences, instead of with the gh CLI', () =
     await page.getByTestId('issue-assignees-save').click()
     await expect.poll(() => page.getByTestId('issue-assignees').innerText()).toContain('grace')
     expect(await page.getByTestId('issue-assignees').innerText()).toContain('ada')
+  })
+
+  test('remembers the selected pull request merge method per profile across views, restricted repos, and restarts', async () => {
+    const github = await standInGitHub()
+    github.setAllowedMergeMethods({ merge: true, squash: true, rebase: true })
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+      f.git(['remote', 'add', 'origin', 'https://github.com/octocat/demo.git'])
+    })
+    const bin = await signedOutGh(fixture)
+    const dataDir = fixture.path('data')
+    await fs.mkdir(dataDir, { recursive: true })
+    const defaultSettingsPath = path.join(dataDir, 'settings.json')
+    const readMergePref = async (file: string): Promise<string | undefined> => {
+      const raw = JSON.parse(await fs.readFile(file, 'utf8')) as { pullRequestMergeMethod?: string }
+      return raw.pullRequestMergeMethod
+    }
+
+    // 1. Selecting a merge method in PullRequestView persists immediately without merging and survives relaunch.
+    app = await launchApp({ userDataDir: dataDir, openPath: fixture.dir, path: bin, env: { OPENGIT_GITHUB_API_URL: github.url } })
+    let page = app.page
+    await page.getByTestId('repo-view').waitFor()
+    expect(await invoke(page, 'github.signInWithToken', [{ host: 'github.com', token: PASTED_TOKEN }])).toMatchObject({ ok: true })
+    await ensureSectionOpen(page, 'pull-requests')
+    await page.locator('[data-section="pull requests"]').getByRole('button', { name: 'Refresh pull requests' }).click()
+    await page.getByTestId('pull-request-1').click()
+    await page.getByTestId('pull-request-view').waitFor()
+
+    const methodSelect = page.getByRole('combobox', { name: 'Merge method' })
+    expect(await methodSelect.inputValue()).toBe('merge')
+    await methodSelect.selectOption('rebase')
+    expect(await methodSelect.inputValue()).toBe('rebase')
+    await expect.poll(() => readMergePref(defaultSettingsPath).catch(() => undefined)).toBe('rebase')
+
+    await app.close()
+    app = null
+
+    app = await launchApp({ userDataDir: dataDir, openPath: fixture.dir, path: bin, env: { OPENGIT_GITHUB_API_URL: github.url } })
+    page = app.page
+    await page.getByTestId('repo-view').waitFor()
+    await ensureSectionOpen(page, 'pull-requests')
+    await page.getByTestId('pull-request-1').waitFor()
+    await page.getByTestId('pull-request-1').click()
+    await page.getByTestId('pull-request-view').waitFor()
+    expect(await page.getByRole('combobox', { name: 'Merge method' }).inputValue()).toBe('rebase')
+
+    // 2. When a repository disallows the remembered method, the UI falls back without overwriting the profile preference.
+    github.setAllowedMergeMethods({ merge: true, squash: true, rebase: false })
+    await page.getByTestId('pull-request-refresh').click()
+    await expect.poll(() => page.getByRole('combobox', { name: 'Merge method' }).inputValue()).toBe('merge')
+    expect(await readMergePref(defaultSettingsPath)).toBe('rebase')
+
+    github.setAllowedMergeMethods({ merge: true, squash: true, rebase: true })
+    await page.getByTestId('pull-request-refresh').click()
+    await expect.poll(() => page.getByRole('combobox', { name: 'Merge method' }).inputValue()).toBe('rebase')
+
+    // 3. Launchpad merge dialog preselects the remembered method and persists when the user picks another and merges.
+    await page.getByRole('tab', { name: 'Launchpad' }).click()
+    await page.getByTestId('launchpad').waitFor()
+    await page.getByTestId('launchpad-tab-mine').click()
+    await page.getByTestId('launchpad-my-pull-requests').waitFor()
+    await page.getByTestId('launchpad-mypr-menu-1').click()
+    await page.getByRole('menuitem', { name: 'Merge pull request…' }).click()
+    const mergeDialog = page.getByRole('dialog')
+    await mergeDialog.waitFor()
+    const dialogSelect = mergeDialog.getByLabel('Merge method')
+    expect(await dialogSelect.inputValue()).toBe('rebase')
+    await dialogSelect.selectOption('squash')
+    await mergeDialog.getByRole('button', { name: 'Merge pull request' }).click()
+    await mergeDialog.waitFor({ state: 'detached' })
+    expect(github.asked.find((item) => item.method === 'PUT' && item.path === '/repos/octocat/demo/pulls/1/merge')?.body).toEqual({ merge_method: 'squash' })
+    await expect.poll(() => readMergePref(defaultSettingsPath)).toBe('squash')
+
+    // 4. A separate profile starts at 'merge' and keeps its own merge method isolated from the default profile.
+    await invoke(page, 'app.createProfile', [{ name: 'Work', authorName: '', email: '', syncGitconfig: false }])
+    await app.close()
+    app = null
+
+    github.pullRequest(1).state = 'OPEN'
+    app = await launchApp({ userDataDir: dataDir, profile: 'work', openPath: fixture.dir, path: bin, env: { OPENGIT_GITHUB_API_URL: github.url } })
+    page = app.page
+    await page.getByTestId('repo-view').waitFor()
+    expect(await invoke(page, 'github.signInWithToken', [{ host: 'github.com', token: PASTED_TOKEN }])).toMatchObject({ ok: true })
+    await ensureSectionOpen(page, 'pull-requests')
+    await page.locator('[data-section="pull requests"]').getByRole('button', { name: 'Refresh pull requests' }).click()
+    await page.getByTestId('pull-request-1').click()
+    await page.getByTestId('pull-request-view').waitFor()
+
+    const workSelect = page.getByRole('combobox', { name: 'Merge method' })
+    expect(await workSelect.inputValue()).toBe('merge')
+    await workSelect.selectOption('rebase')
+    const workSettingsPath = path.join(dataDir, 'profiles', 'work', 'settings.json')
+    await expect.poll(() => readMergePref(workSettingsPath).catch(() => undefined)).toBe('rebase')
+    expect(await readMergePref(defaultSettingsPath)).toBe('squash')
   })
 })

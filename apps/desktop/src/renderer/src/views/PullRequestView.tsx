@@ -5,10 +5,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AlertTriangle, Check, CircleDot, ExternalLink, FileDiff, GitBranch, Link2, MinusCircle, RefreshCw, X } from 'lucide-react'
 import type { MergeMethod, PullRequestCheck, PullRequestDetails, PullRequestReview } from '@shared/types'
+import { resolvePullRequestMergeMethod } from '@shared/settings'
 import { api, errorMessage } from '@renderer/api/client'
 import { MarkdownView } from '@renderer/components/code/MarkdownView'
 import { checkoutPullRequest, showPullRequestChanges } from '@renderer/state/actions/github'
 import { copyText } from '@renderer/state/actions/repository'
+import { useApp } from '@renderer/state/appStore'
 import { useForge } from '@renderer/state/forge'
 import { proposalsChanged } from '@renderer/state/graphGitHub'
 import { useRepo, useRepoStore } from '@renderer/state/repoStore'
@@ -61,7 +63,9 @@ export function PullRequestView({ number }: { number: number }) {
   const [text, setText] = useState('')
   const [busy, setBusy] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
-  const [method, setMethod] = useState<MergeMethod>('merge')
+  const preferredMergeMethod = useApp((state) => state.settings.pullRequestMergeMethod)
+  const updateSettings = useApp((state) => state.updateSettings)
+  const method = resolvePullRequestMergeMethod(preferredMergeMethod, pullRequest?.mergeMethods ?? [])
 
   const mountedRef = useRef(true)
   const requestIdRef = useRef(0)
@@ -116,7 +120,6 @@ export function PullRequestView({ number }: { number: number }) {
           snapshotRef.current = nextSnapshot
           pullRequestRef.current = read
           setPullRequest(read)
-          setMethod((current) => (read.mergeMethods.includes(current) ? current : (read.mergeMethods[0] ?? 'merge')))
           if (previous && pullRequestSummaryChanged(previous, read)) proposalsChanged(repoPath)
         }
         setError('')
@@ -184,7 +187,6 @@ export function PullRequestView({ number }: { number: number }) {
         snapshotRef.current = stableSnapshot(next)
         pullRequestRef.current = next
         setPullRequest(next)
-        setMethod((current) => (next.mergeMethods.includes(current) ? current : (next.mergeMethods[0] ?? 'merge')))
         // Merged, closed, reopened or reviewed, it may join or leave the list of open ones, or change its marks there.
         proposalsChanged(repoPath)
         toast('success', done)
@@ -374,7 +376,13 @@ export function PullRequestView({ number }: { number: number }) {
                 <p className="og-muted">The repository allows no way of merging.</p>
               ) : (
                 <>
-                  <select className="og-select og-prview__method" aria-label="Merge method" value={method} disabled={busy} onChange={(event) => setMethod(event.target.value as MergeMethod)}>
+                  <select
+                    className="og-select og-prview__method"
+                    aria-label="Merge method"
+                    value={method}
+                    disabled={busy}
+                    onChange={(event) => void updateSettings({ pullRequestMergeMethod: event.target.value as MergeMethod })}
+                  >
                     {pullRequest.mergeMethods.map((item) => (
                       <option key={item} value={item}>
                         {METHOD_LABELS[item]}

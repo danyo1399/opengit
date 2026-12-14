@@ -78,8 +78,10 @@ import {
   normalizeLeftPanelSettings,
   normalizePreviewFeatures,
   parseBaseBranchPatternsText,
+  resolvePullRequestMergeMethod,
   stepZoom,
   validIssuesScope,
+  validPullRequestMergeMethod,
   validZoom,
   zoomToFactor,
 } from '../src/shared/settings'
@@ -1349,6 +1351,39 @@ describe('issuesScope settings helpers', () => {
 
     const malformed = mergeSettings(withAll, { issuesScope: 'invalid' as 'mine' })
     expect(malformed.issuesScope).toBe('mine')
+  })
+})
+
+describe('pullRequestMergeMethod settings helpers', () => {
+  it('defaults to merge and normalizes valid and invalid values', () => {
+    expect(DEFAULT_SETTINGS.pullRequestMergeMethod).toBe('merge')
+    expect(validPullRequestMergeMethod('merge')).toBe('merge')
+    expect(validPullRequestMergeMethod('squash')).toBe('squash')
+    expect(validPullRequestMergeMethod('rebase')).toBe('rebase')
+    expect(validPullRequestMergeMethod(undefined)).toBe('merge')
+    expect(validPullRequestMergeMethod(null)).toBe('merge')
+    expect(validPullRequestMergeMethod('')).toBe('merge')
+    expect(validPullRequestMergeMethod('fast-forward')).toBe('merge')
+    expect(validPullRequestMergeMethod(123)).toBe('merge')
+  })
+
+  it('merges partial pullRequestMergeMethod updates and falls back on malformed values', () => {
+    const withSquash = mergeSettings(DEFAULT_SETTINGS, { pullRequestMergeMethod: 'squash' })
+    expect(withSquash.pullRequestMergeMethod).toBe('squash')
+    expect(withSquash.changesView).toBe(DEFAULT_SETTINGS.changesView)
+
+    const preserved = mergeSettings(withSquash, { wordDiff: false })
+    expect(preserved.pullRequestMergeMethod).toBe('squash')
+
+    const malformed = mergeSettings(withSquash, { pullRequestMergeMethod: 'invalid' as 'merge' })
+    expect(malformed.pullRequestMergeMethod).toBe('merge')
+  })
+
+  it('resolves preferred merge method against repository allowed methods without overwriting', () => {
+    expect(resolvePullRequestMergeMethod('rebase', ['merge', 'squash', 'rebase'])).toBe('rebase')
+    expect(resolvePullRequestMergeMethod('rebase', ['merge', 'squash'])).toBe('merge')
+    expect(resolvePullRequestMergeMethod('merge', ['squash', 'rebase'])).toBe('squash')
+    expect(resolvePullRequestMergeMethod('squash', [])).toBe('squash')
   })
 })
 
