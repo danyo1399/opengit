@@ -9,7 +9,15 @@
  * stand-in: `OPENGIT_GITHUB_API_URL` for github.com's API,
  * `OPENGIT_GITHUB_LOGIN_URL` for its sign-in pages.
  */
-import type { CreateIssueInput, CreatePullRequestInput, GitHubOwner, GitHubRepository, IssueAssigneeOption, IssueEditOptions, IssueLabelOption, MergeMethod, PullRequestCheck, PullRequestDetails, PullRequestReview, UpdateIssueInput } from '../shared/types'
+import type { CreateIssueInput, CreatePullRequestInput, GitHubOwner, GitHubRepository, IssueAssigneeOption, IssueEditOptions, IssueImageAttachment, IssueLabelOption, MergeMethod, PullRequestCheck, PullRequestDetails, PullRequestReview, UpdateIssueInput } from '../shared/types'
+import {
+  MAX_ISSUE_IMAGES,
+  defaultIssueImageAlt,
+  detectIssueImageMimeType,
+  embedUploadedIssueImages,
+  sanitizeIssueImageFilename,
+  validateIssueImage,
+} from '../shared/issueImages'
 import { decodeEntities } from '../shared/html'
 import type { IssueState } from '../shared/github'
 import type { GhIssue, GhPullRequest } from './github'
@@ -36,6 +44,18 @@ export const oauthClientId = (): string => (process.env.OPENGIT_GITHUB_CLIENT_ID
 export function apiRoot(host: string): string {
   if (host === 'github.com') return (process.env.OPENGIT_GITHUB_API_URL ?? 'https://api.github.com').replace(/\/+$/, '')
   return `https://${host}/api/v3`
+}
+
+/** The root of the user-attachment upload endpoint on `host` (`github.com` or `*.ghe.com`). */
+export function uploadRoot(host: string): string {
+  if (host === 'github.com') return (process.env.OPENGIT_GITHUB_UPLOAD_URL ?? 'https://uploads.github.com').replace(/\/+$/, '')
+  if (host.endsWith('.ghe.com')) return `https://uploads.${host}`
+  throw new GitHubRequestError('Attaching images is not supported on GitHub Enterprise Server.', 400)
+}
+
+/** Verify that `host` supports GitHub issue image attachment uploads. */
+export function checkGitHubImageUploadHost(host: string): void {
+  uploadRoot(host)
 }
 
 /** The GraphQL endpoint on `host`. */
@@ -806,9 +826,142 @@ export async function viewIssueBodyHtml(
   }
 }
 
+export interface IssueCreateProgressUpdate {
+  phase: 'uploading' | 'creating'
+  current: number
+  total: number
+  fileName?: string
+}
+
+/** Look up the numeric repository ID required by GitHub's user-attachments upload endpoint. */
+export async function resolveRepositoryId(credential: Credential, slug: string): Promise<number> {
+  const { value } = await rest<{ id?: unknown }>(credential, 'GET', repoPath(slug))
+  if (typeof value?.id !== 'number' || !Number.isInteger(value.id) || value.id <= 0) {
+    throw new GitHubRequestError('Could not determine the repository ID for image upload.', 200)
+  }
+  return value.id
+}
+
+function formatUploadFailure(status: number, text: string, fileName: string, credential: Credential): GitHubRequestError {
+  if (status === 401) return failed(401, text, credential)
+  if (status === 404) {
+    return new GitHubRequestError(`Could not upload ${fileName}: attaching images requires write access to the repository.`, 404)
+  }
+  if (status === 413) {
+    return new GitHubRequestError(`Could not upload ${fileName}: image is too large (maximum 10 MB).`, 413)
+  }
+  if (status === 422) {
+    let said = ''
+    try {
+      said = formatRestErrorBody(JSON.parse(text) as { message?: unknown; errors?: unknown })
+    } catch {
+      said = normalizeSpace(text).slice(0, 200)
+    }
+    return new GitHubRequestError(`Could not upload ${fileName}${said ? `: ${said}` : ''}`, 422)
+  }
+  if (status === 429) {
+    return new GitHubRequestError(`Could not upload ${fileName}: rate limited; please wait and try again.`, 429)
+  }
+  return failed(status, text, credential)
+}
+
+/** Upload one staged issue image to GitHub's user-attachments endpoint and return its permanent asset URL. */
+export async function uploadIssueImage(
+  credential: Credential,
+  repositoryId: number,
+  image: IssueImageAttachment,
+  retried = false,
+): Promise<string> {
+  const bytes = Buffer.from(image.data, 'base64')
+  const mimeType = detectIssueImageMimeType(image.name, image.mimeType)
+  const validationError = validateIssueImage({ name: image.name, mimeType: mimeType ?? '', sizeBytes: bytes.byteLength })
+  if (validationError || !mimeType) {
+    throw new GitHubRequestError(validationError ?? 'Unsupported image format.', 400)
+  }
+  const fileName = sanitizeIssueImageFilename(image.name, mimeType)
+  const query = new URLSearchParams({
+    name: fileName,
+    content_type: mimeType,
+    repository_id: String(repositoryId),
+  })
+  const url = `${uploadRoot(credential.host)}/user-attachments/assets?${query}`
+  const send = (): Promise<Response> =>
+    fetch(url, {
+      method: 'POST',
+      headers: {
+        ...headers(credential.token),
+        'Content-Type': 'application/octet-stream',
+      },
+      body: bytes,
+      signal: AbortSignal.timeout(60_000),
+    })
+
+  let response = await send()
+  if ([502, 503, 504].includes(response.status)) {
+    await new Promise((resolve) => setTimeout(resolve, 1500))
+    response = await send()
+  }
+  const text = await response.text()
+  if (!response.ok) {
+    if (response.status === 401 && !retried) {
+      let refreshed: Credential | null = null
+      try {
+        refreshed = await tokenExpired(credential)
+      } catch {
+        throw failure(401, text, credential.host)
+      }
+      if (refreshed) return uploadIssueImage(refreshed, repositoryId, image, true)
+    }
+    throw formatUploadFailure(response.status, text, fileName, credential)
+  }
+  let parsed: { url?: unknown } | null = null
+  try {
+    parsed = text ? (JSON.parse(text) as { url?: unknown }) : null
+  } catch {
+    parsed = null
+  }
+  if (typeof parsed?.url !== 'string' || !parsed.url.trim()) {
+    throw new GitHubRequestError(`GitHub did not return an asset URL for ${fileName}.`, 200)
+  }
+  return parsed.url.trim()
+}
+
 /** Open an issue; resolves with its number. */
-export async function createIssue(credential: Credential, slug: string, input: CreateIssueInput): Promise<number> {
-  const payload: Record<string, unknown> = { title: input.title, body: input.body }
+export async function createIssue(
+  credential: Credential,
+  slug: string,
+  input: CreateIssueInput,
+  onProgress?: (progress: IssueCreateProgressUpdate) => void,
+): Promise<number> {
+  const images = input.images ?? []
+  let body = input.body
+  if (images.length > 0) {
+    if (images.length > MAX_ISSUE_IMAGES) {
+      throw new GitHubRequestError(`At most ${MAX_ISSUE_IMAGES} images can be attached to an issue.`, 400)
+    }
+    checkGitHubImageUploadHost(credential.host)
+    for (const img of images) {
+      const bytes = Buffer.from(img.data, 'base64')
+      const mimeType = detectIssueImageMimeType(img.name, img.mimeType)
+      const error = validateIssueImage({ name: img.name, mimeType: mimeType ?? '', sizeBytes: bytes.byteLength })
+      if (error) throw new GitHubRequestError(error, 400)
+    }
+    const repositoryId = await resolveRepositoryId(credential, slug)
+    const uploaded: { id: string; alt: string; url: string }[] = []
+    for (let index = 0; index < images.length; index++) {
+      const image = images[index]
+      onProgress?.({ phase: 'uploading', current: index + 1, total: images.length, fileName: image.name })
+      const url = await uploadIssueImage(credential, repositoryId, image)
+      uploaded.push({
+        id: image.id,
+        alt: image.alt?.trim() || defaultIssueImageAlt(image.name),
+        url,
+      })
+    }
+    body = embedUploadedIssueImages(input.body, uploaded)
+    onProgress?.({ phase: 'creating', current: images.length, total: images.length })
+  }
+  const payload: Record<string, unknown> = { title: input.title, body }
   if (input.labels?.length) payload.labels = input.labels
   if (input.assignees?.length) payload.assignees = input.assignees
   const { value } = await rest<{ number: number }>(credential, 'POST', `${repoPath(slug)}/issues`, payload)

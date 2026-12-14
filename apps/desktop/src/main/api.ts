@@ -182,8 +182,11 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
       accounts: githubAccounts,
       issueFilters: githubIssueFilters,
       onIssueFiltersChanged: (repoKey, filters) => broadcast('github:issueFilters', { repoKey, filters }),
+      onIssueCreateProgress: (progress) => broadcast('issue:createProgress', progress),
     }),
-    gitlab: createGitLabApi(),
+    gitlab: createGitLabApi({
+      onIssueCreateProgress: (progress) => broadcast('issue:createProgress', progress),
+    }),
     azure: createAzureApi({ accounts: azureAccounts }),
     bitbucket: createBitbucketApi({ gitPath: () => git.path }),
     jira: createJiraApi({

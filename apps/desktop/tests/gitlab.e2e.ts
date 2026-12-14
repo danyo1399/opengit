@@ -103,6 +103,7 @@ function standInScript(f: Fixture, hosts: { host: string; state: string; user?: 
   const script = [
     '#!/bin/sh',
     'D="__ROOT__"',
+    'NODE="__NODE__"',
     'echo "glab $*" >> "$D/glab.log"',
     'case "$1 $2" in',
     '  "auth status") cat "$D/hosts.json" ;;',
@@ -130,13 +131,48 @@ function standInScript(f: Fixture, hosts: { host: string; state: string; user?: 
     '    echo "{\\"id\\":9,\\"body\\":\\"$last\\",\\"author\\":{\\"username\\":\\"ada\\"},\\"created_at\\":\\"__NOW__\\",\\"system\\":false}" >> "$D/notes-$3.txt" ;;',
     '  "issue close") touch "$D/closed-$3" ;;',
     '  "issue reopen") rm -f "$D/closed-$3" ;;',
-    '  "issue create") echo "__ISSUE8__" ;;',
+    '  "issue create")',
+    '    "$NODE" -e \'',
+    '      const fs = require("node:fs");',
+    '      const path = require("node:path");',
+    '      const dir = process.argv[1];',
+    '      const args = process.argv.slice(2);',
+    '      let title = "";',
+    '      let desc = "";',
+    '      for (let i = 0; i < args.length; i++) {',
+    '        if (args[i] === "--title") title = args[++i] ?? "";',
+    '        else if (args[i] === "--description") desc = args[++i] ?? "";',
+    '      }',
+    '      if (desc.includes("/uploads/")) {',
+    '        const file = path.join(dir, "issue", "8.json");',
+    '        const current = JSON.parse(fs.readFileSync(file, "utf8"));',
+    '        current.title = title;',
+    '        current.description = desc;',
+    '        fs.writeFileSync(file, JSON.stringify(current));',
+    '      }',
+    '    \' "$D" "$@"',
+    '    echo "__ISSUE8__" ;;',
+    '  "api "*)',
+    '    "$NODE" -e \'',
+    '      const fs = require("node:fs");',
+    '      const path = require("node:path");',
+    '      const args = process.argv.slice(1);',
+    '      const formIdx = args.indexOf("--form");',
+    '      const spec = formIdx >= 0 ? (args[formIdx + 1] ?? "") : "";',
+    '      const filePath = spec.replace(/^file=@/, "");',
+    '      const st = fs.statSync(filePath);',
+    '      if (!st.isFile() || st.size <= 0) process.exit(1);',
+    '      const base = path.basename(filePath);',
+    '      const url = "/uploads/abc123/" + base;',
+    '      process.stdout.write(JSON.stringify({ url, markdown: "![img](" + url + ")" }));',
+    '    \' "$@" ;;',
     '  *) echo "glab: unknown command: $*" >&2; exit 1 ;;',
     'esac',
     '',
   ]
     .join('\n')
     .replaceAll('__ROOT__', f.root)
+    .replaceAll('__NODE__', process.execPath)
     .replaceAll('__MR9__', mr(9))
     .replaceAll('__ISSUE8__', issue(8))
     .replaceAll('__NOW__', ago(0))
@@ -425,5 +461,43 @@ describe('GitLab issues, through the glab CLI', () => {
     await expect.poll(() => dialog.getByLabel('Name', { exact: true }).inputValue()).toBe('7-nothing-works')
     await dialog.getByRole('button', { name: 'Create branch' }).click()
     await waitFor(() => fixture.git(['branch', '--show-current']).trim(), (name) => name === '7-nothing-works', 'the branch made for the issue')
+  })
+
+  test('attaches images when creating a GitLab issue and renders them inline', async () => {
+    const fixture = await repository('gitlab.com', async (f) => {
+      await standIn(f, [{ host: 'gitlab.com', state: 'success', user: 'ada' }])
+    })
+    const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64')
+    const shotPath = fixture.path('screen.png')
+    await fs.writeFile(shotPath, png)
+
+    app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin') })
+    const { page } = app
+    await page.route('https://gitlab.com/acme/widget/uploads/**', (route) =>
+      route.fulfill({ status: 200, contentType: 'image/png', body: png }),
+    )
+
+    await page.getByTestId('repo-view').waitFor()
+    await ensureSectionOpen(page, 'issues')
+    await page.getByTestId('create-issue-button').click()
+    const form = page.getByTestId('create-issue-view')
+    await form.waitFor()
+
+    await form.getByLabel('Title', { exact: true }).fill('GitLab screenshot')
+    await form.getByLabel('Description').fill('Look:')
+    await form.getByTestId('create-issue-image-input').setInputFiles([shotPath])
+    await expect.poll(() => form.getByTestId('create-issue-image-chip').count()).toBe(1)
+
+    await form.getByTestId('create-issue-submit').click()
+    await expect.poll(() => page.getByTestId('issue-key').innerText()).toBe('#8')
+    await expect.poll(() => page.getByTestId('issue-title').innerText()).toBe('GitLab screenshot')
+
+    const img = page.getByTestId('issue-view').locator('img.og-markdown__image')
+    await img.waitFor({ state: 'attached' })
+    expect(await img.getAttribute('src')).toBe('https://gitlab.com/acme/widget/uploads/abc123/screen.png')
+    await expect.poll(() => img.evaluate((el: HTMLImageElement) => el.naturalWidth)).toBe(1)
+
+    const log = await asked(fixture)
+    expect(log).toContain('glab api --method POST projects/acme%2Fwidget/uploads --form file=@')
   })
 })

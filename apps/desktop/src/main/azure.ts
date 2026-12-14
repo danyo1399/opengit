@@ -866,6 +866,9 @@ export function createAzureApi(context: AzureContext = {}): AzureApi {
     viewIssue: view,
 
     async createIssue(repoPath, input) {
+      if (input.images?.length) {
+        throw new Error('Attaching images when creating Azure DevOps work items is not supported.')
+      }
       const { repo, me, credential } = await connected(repoPath)
       // A work item is of a type, and each process of Azure Boards has a Task.
       const item = credential

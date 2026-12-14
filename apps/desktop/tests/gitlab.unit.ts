@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { gitlabHostOf, gitlabPage, gitlabRepo, mergeRequestListArgs, mergeRequestQuery, type GitLabQuery } from '../src/shared/gitlab'
-import { issueUpdateCalls, parseGlabHosts, toIssue, toIssueDetails, toPullRequest } from '../src/main/gitlab'
+import { gitlabUploadArgs, issueUpdateCalls, parseGitLabUploadUrl, parseGlabHosts, resolveGitLabUploadUrls, toIssue, toIssueDetails, toPullRequest } from '../src/main/gitlab'
 
 describe('gitlabRepo', () => {
   it('names a repository anywhere on GitLab by its full address, from the HTTPS, SSH or git form of it', () => {
@@ -319,5 +319,54 @@ describe('what glab answers', () => {
 
     // No-op when nothing changed.
     expect(issueUpdateCalls('https://gitlab.com/acme/widget', 7, { labels: ['bug'] }, { labels: ['bug'], assignees: [] })).toEqual([])
+  })
+
+  it('builds glab upload arguments, parses upload URLs, and resolves relative upload paths on GitLab issues', () => {
+    expect(gitlabUploadArgs('https://gitlab.com/acme/widget', '/tmp/shot.png')).toEqual([
+      'api',
+      '--method',
+      'POST',
+      'projects/acme%2Fwidget/uploads',
+      '--form',
+      'file=@/tmp/shot.png',
+    ])
+    expect(gitlabUploadArgs('https://gitlab.example.com/group/sub/widget', '/tmp/shot.png')).toEqual([
+      'api',
+      '--hostname',
+      'gitlab.example.com',
+      '--method',
+      'POST',
+      'projects/group%2Fsub%2Fwidget/uploads',
+      '--form',
+      'file=@/tmp/shot.png',
+    ])
+
+    expect(parseGitLabUploadUrl('{"url":"/uploads/abc123/shot.png","markdown":"![shot](/uploads/abc123/shot.png)"}')).toBe('/uploads/abc123/shot.png')
+    expect(parseGitLabUploadUrl('{"full_path":"/-/project/42/uploads/abc/shot.png"}')).toBe('/-/project/42/uploads/abc/shot.png')
+    expect(parseGitLabUploadUrl('{"markdown":"![shot](/uploads/xyz/shot.png)"}')).toBe('/uploads/xyz/shot.png')
+    expect(() => parseGitLabUploadUrl('{}')).toThrow(/did not return an upload URL/i)
+
+    expect(
+      resolveGitLabUploadUrls(
+        'One: ![a](/uploads/hash/a.png)\nTwo: ![b](/-/project/42/uploads/hash/b.png)\nExt: ![c](https://example.com/c.png)',
+        'https://gitlab.com/acme/widget/-/issues/8',
+      ),
+    ).toBe(
+      'One: ![a](https://gitlab.com/acme/widget/uploads/hash/a.png)\nTwo: ![b](https://gitlab.com/-/project/42/uploads/hash/b.png)\nExt: ![c](https://example.com/c.png)',
+    )
+
+    const details = toIssueDetails(
+      {
+        iid: 8,
+        title: 'Screenshot issue',
+        state: 'opened',
+        description: '![shot](/uploads/hash/shot.png)',
+        created_at: '2026-12-14T00:00:00Z',
+        updated_at: '2026-12-14T00:00:00Z',
+        web_url: 'https://gitlab.com/acme/widget/-/issues/8',
+      },
+      'ada',
+    )
+    expect(details.body).toBe('![shot](https://gitlab.com/acme/widget/uploads/hash/shot.png)')
   })
 })
