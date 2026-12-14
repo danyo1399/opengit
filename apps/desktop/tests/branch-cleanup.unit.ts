@@ -145,6 +145,9 @@ describe('branchCleanup helpers', () => {
     expect(matchKindDescription(makeCandidate({ name: 'feat/b', matchKind: 'patch-id', unmergedCommitCount: 2 }), 'main')).toContain(
       'matching patch IDs',
     )
+    expect(matchKindDescription(makeCandidate({ name: 'feat/d', matchKind: 'patch-id', unmergedCommitCount: 0 }), 'main')).toContain(
+      'No file differences remain compared to the common ancestor in main',
+    )
     expect(matchKindDescription(makeCandidate({ name: 'feat/c', matchKind: 'squash', unmergedCommitCount: 3 }), 'main')).toContain(
       'squash-merged',
     )

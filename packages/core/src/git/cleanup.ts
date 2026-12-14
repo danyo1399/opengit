@@ -28,6 +28,11 @@ interface TipMeta {
   summary: string
 }
 
+interface TipInfo {
+  tree: Sha
+  isMerge: boolean
+}
+
 interface MatchInfo {
   matchKind: MergedBranchMatch
   unmergedCommitCount: number
@@ -131,9 +136,18 @@ async function mapConcurrent<T, R>(items: readonly T[], limit: number, fn: (item
   return results
 }
 
+async function treeOfCommit(repo: Repo, sha: Sha): Promise<Sha | null> {
+  const out = await repo.run(['rev-parse', '--verify', '--quiet', '--end-of-options', `${sha}^{tree}`], {
+    allowFailure: true,
+  })
+  const tree = out.stdout.trim()
+  return out.exitCode === 0 && tree !== '' ? tree : null
+}
+
 /**
  * Find all local and remote branches whose commits are completely included in `target`.
- * Checks direct ancestry (`--merged`), per-commit patch-ID equivalence (for rebased or
+ * Checks direct ancestry (`--merged`), merge-tip identical-tree equivalence (for pull-merges
+ * or back-merges with identical trees), per-commit patch-ID equivalence (for rebased or
  * cherry-picked branches), and combined diff patch-ID equivalence (for squash-merged branches).
  */
 export async function findMergedBranches(
@@ -149,15 +163,16 @@ export async function findMergedBranches(
       'refs/heads',
       'refs/remotes',
       '--sort=refname',
-      `--format=%(refname)${NUL}%(objectname)${NUL}%(symref)${NUL}%(committerdate:unix)${NUL}%(authorname)${NUL}%(contents:subject)${NUL}`,
+      `--format=%(refname)${NUL}%(objectname)${NUL}%(symref)${NUL}%(committerdate:unix)${NUL}%(authorname)${NUL}%(contents:subject)${NUL}%(tree)${NUL}%(parent)${NUL}`,
     ]),
     canonicalPath(repo.rootDir),
   ])
 
   const defaultRefs = new Set<string>()
   const tipMetaByRef = new Map<string, TipMeta>()
+  const tipInfoBySha = new Map<Sha, TipInfo>()
 
-  for (const [refName, _objectName, symref, time, authorName, summary] of parseNulRecords(refMetaOut.stdout, 6)) {
+  for (const [refName, objectName, symref, time, authorName, summary, tree, parent] of parseNulRecords(refMetaOut.stdout, 8)) {
     const remoteHeadMatch = REMOTE_HEAD_REF.exec(refName)
     if (remoteHeadMatch) {
       const remotePrefix = `refs/remotes/${remoteHeadMatch[1]}/`
@@ -174,6 +189,12 @@ export async function findMergedBranches(
       authorName,
       summary,
     })
+    if (objectName && !tipInfoBySha.has(objectName)) {
+      tipInfoBySha.set(objectName, {
+        tree,
+        isMerge: parent.trim().includes(' '),
+      })
+    }
   }
 
   // Resolve target branch (prefer local branch on ambiguous short name).
@@ -245,16 +266,17 @@ export async function findMergedBranches(
       const mb = await mergeBase(repo, targetSha, sha)
       if (mb === null) return null
 
-      const branchCommits = await listRevRange(repo, `${targetSha}..${sha}`, { noMerges: true })
-      if (branchCommits.length === 0) {
-        const diffCheck = await repo.run(['diff', '--quiet', '--no-ext-diff', '--no-textconv', '--end-of-options', mb, sha], {
-          allowFailure: true,
-        })
-        if (diffCheck.exitCode === 0) {
+      const tipInfo = tipInfoBySha.get(sha)
+      if (tipInfo?.isMerge && tipInfo.tree !== '') {
+        const mbTree = await treeOfCommit(repo, mb)
+        if (mbTree !== null && mbTree === tipInfo.tree) {
           matchBySha.set(sha, { matchKind: 'patch-id', unmergedCommitCount: 0 })
+          return null
         }
-        return null
       }
+
+      const branchCommits = await listRevRange(repo, `${targetSha}..${sha}`, { noMerges: true })
+      if (branchCommits.length === 0) return null
 
       const targetListArgs = [
         'rev-list',

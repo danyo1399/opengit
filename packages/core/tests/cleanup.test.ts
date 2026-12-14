@@ -292,4 +292,138 @@ describe('findMergedBranches', () => {
 
     await expect(findMergedBranches(r.repo, 'does-not-exist')).rejects.toBeInstanceOf(GitError)
   })
+
+  it('detects pull-merge branches with content-identical histories and back-merged squash branches', async () => {
+    const r = await createTempRepo()
+    await addBareRemote(r)
+
+    await r.write('base.txt', 'base\n')
+    await r.commit('base')
+
+    // Pull-merge topology: branch has its own commits, main receives patch-id twins,
+    // then branch merges main (creating a merge tip whose tree equals main's tree).
+    // Use an explicit older timestamp on the branch commits so cherry-pick on main
+    // always yields distinct commit SHAs even when both run within the same second.
+    await r.git(['checkout', '-q', '-b', 'pull-merged'])
+    await r.write('f1.txt', 'feature one\n')
+    const f1 = await r.commit('feature 1', '2025-01-01T00:00:01Z')
+    await r.write('f2.txt', 'feature two\n')
+    const f2 = await r.commit('feature 2', '2025-01-01T00:00:02Z')
+
+    await r.git(['checkout', '-q', 'main'])
+    await r.git(['cherry-pick', f1, f2])
+
+    await r.git(['checkout', '-q', 'pull-merged'])
+    await r.git(['merge', '--no-edit', 'main'])
+
+    // Squash-merge followed by back-merge of main ("Update branch")
+    await r.git(['checkout', '-q', 'main'])
+    await r.git(['checkout', '-q', '-b', 'squash-backmerge'])
+    await r.write('sq1.txt', 'squash one\n')
+    await r.commit('sq 1')
+    await r.write('sq2.txt', 'squash two\n')
+    await r.commit('sq 2')
+
+    await r.git(['checkout', '-q', 'main'])
+    await r.git(['merge', '--squash', 'squash-backmerge'])
+    await r.git(['commit', '-m', 'squash-merge squash-backmerge'])
+
+    await r.git(['checkout', '-q', 'squash-backmerge'])
+    await r.git(['merge', '--no-edit', 'main'])
+
+    await r.git(['checkout', '-q', 'main'])
+    await r.git(['push', '-q', '-u', 'origin', 'main'])
+    await r.git(['push', '-q', 'origin', 'pull-merged'])
+    await r.git(['fetch', '-q', 'origin'])
+
+    // Case 1: main sits at the merge base (targetCommits.length === 0 for pull-merged & squash-backmerge)
+    const atBaseResult = await findMergedBranches(r.repo, 'main')
+    const atBaseByName = new Map(atBaseResult.branches.map((b) => [b.name, b]))
+    expect(atBaseByName.get('pull-merged')).toMatchObject({
+      matchKind: 'patch-id',
+      unmergedCommitCount: 0,
+    })
+    expect(atBaseByName.get('origin/pull-merged')).toMatchObject({
+      isRemote: true,
+      matchKind: 'patch-id',
+      unmergedCommitCount: 0,
+    })
+    expect(atBaseByName.get('squash-backmerge')).toMatchObject({
+      matchKind: 'patch-id',
+      unmergedCommitCount: 0,
+    })
+
+    // Case 2: main advances past the merge base (targetCommits.length > 0, twins excluded from sha..target)
+    await r.write('after.txt', 'later commit on main\n')
+    await r.commit('advance main past merge base')
+
+    const advancedResult = await findMergedBranches(r.repo, 'main')
+    const advancedByName = new Map(advancedResult.branches.map((b) => [b.name, b]))
+    expect(advancedByName.get('pull-merged')).toMatchObject({
+      matchKind: 'patch-id',
+      unmergedCommitCount: 0,
+    })
+    expect(advancedByName.get('origin/pull-merged')).toMatchObject({
+      isRemote: true,
+      matchKind: 'patch-id',
+      unmergedCommitCount: 0,
+    })
+    expect(advancedByName.get('squash-backmerge')).toMatchObject({
+      matchKind: 'patch-id',
+      unmergedCommitCount: 0,
+    })
+  })
+
+  it('excludes evil merges, trailing allow-empty commits after a merge, and gitlink-differing merges under diff.ignoreSubmodules', async () => {
+    const r = await createTempRepo()
+    await r.write('base.txt', 'base\n')
+    const c1 = await r.commit('c1')
+    await r.write('second.txt', 'second\n')
+    const c2 = await r.commit('c2')
+
+    // Track a gitlink entry on main pointing to c1 (commit directly so `git add -A` does not drop the index-only gitlink)
+    await r.git(['update-index', '--add', '--cacheinfo', `160000,${c1},sub`])
+    await r.git(['commit', '-q', '-m', 'add gitlink'])
+
+    // Evil merge: branch merges main with --no-commit and introduces an unmerged file change
+    await r.git(['checkout', '-q', '-b', 'evil-merge'])
+    await r.git(['checkout', '-q', 'main'])
+    await r.write('main-only.txt', 'main\n')
+    await r.commit('main only')
+
+    await r.git(['checkout', '-q', 'evil-merge'])
+    await r.git(['merge', '--no-ff', '--no-commit', 'main'])
+    await r.write('evil.txt', 'unmerged change in merge commit\n')
+    await r.git(['add', 'evil.txt'])
+    await r.git(['commit', '-q', '-m', 'evil merge'])
+
+    // Merge tip that differs only in a gitlink pointer, while diff.ignoreSubmodules = all
+    await r.git(['checkout', '-q', 'main'])
+    await r.git(['checkout', '-q', '-b', 'gitlink-merge', c2])
+    await r.git(['update-index', '--add', '--cacheinfo', `160000,${c1},sub`])
+    await r.git(['commit', '-q', '-m', 'branch gitlink base'])
+    await r.git(['merge', '--no-ff', '--no-commit', 'main'])
+    await r.git(['update-index', '--cacheinfo', `160000,${c2},sub`])
+    await r.git(['commit', '-q', '-m', 'merge with updated gitlink'])
+
+    // Pull-merge followed by a trailing --allow-empty commit (tip is not a merge commit)
+    await r.git(['checkout', '-q', 'main'])
+    await r.git(['checkout', '-q', '-b', 'pull-then-empty'])
+    await r.write('dup.txt', 'dup\n')
+    const dup = await r.commit('dup commit', '2025-01-01T00:00:03Z')
+    await r.git(['checkout', '-q', 'main'])
+    await r.git(['cherry-pick', dup])
+    await r.git(['checkout', '-q', 'pull-then-empty'])
+    await r.git(['merge', '--no-edit', 'main'])
+    await r.git(['commit', '--allow-empty', '-m', 'trailing empty commit'])
+
+    await r.git(['checkout', '-q', 'main'])
+    await r.git(['config', 'diff.ignoreSubmodules', 'all'])
+
+    const result = await findMergedBranches(r.repo, 'main')
+    const byName = new Map(result.branches.map((b) => [b.name, b]))
+    expect(byName.has('evil-merge')).toBe(false)
+    expect(byName.has('gitlink-merge')).toBe(false)
+    expect(byName.has('pull-then-empty')).toBe(false)
+  })
 })
