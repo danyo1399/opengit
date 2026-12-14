@@ -4,7 +4,7 @@ import path from 'node:path'
 import zlib from 'node:zlib'
 import { afterEach, describe, expect, test } from 'vitest'
 import { createFixture, cleanupFixtures } from './fixture'
-import { configureAi, ensureSectionOpen, launchApp, releaseDataFolder, standInAgentModel, type LaunchedApp } from './harness'
+import { configureAi, ensureSectionOpen, launchApp, readStubbedClipboard, releaseDataFolder, standInAgentModel, type LaunchedApp } from './harness'
 
 let app: LaunchedApp | null = null
 const cleanups: (() => Promise<void>)[] = []
@@ -537,6 +537,143 @@ describe('agent chat', () => {
     releaseBatch3()
     await page.getByText('Line 70:').waitFor()
     await expect.poll(async () => (await metrics()).distanceFromBottom <= 4).toBe(true)
+  })
+
+  test('keeps context menus and tooltips open when agent chat auto-scrolls during streaming', async () => {
+    let releaseBatch2!: () => void
+    const batch2Gate = new Promise<void>((resolve) => {
+      releaseBatch2 = resolve
+    })
+    let releaseBatch3!: () => void
+    const batch3Gate = new Promise<void>((resolve) => {
+      releaseBatch3 = resolve
+    })
+    let releaseBatch4!: () => void
+    const batch4Gate = new Promise<void>((resolve) => {
+      releaseBatch4 = resolve
+    })
+    let releaseBatch5!: () => void
+    const batch5Gate = new Promise<void>((resolve) => {
+      releaseBatch5 = resolve
+    })
+    cleanups.push(async () => {
+      releaseBatch2()
+      releaseBatch3()
+      releaseBatch4()
+      releaseBatch5()
+    })
+
+    const lines = (from: number, to: number) =>
+      Array.from({ length: to - from + 1 }, (_, i) => `Line ${from + i}: streaming update details.\n\n`).join('')
+    const model = await standInAgentModel({
+      streamText: async (emit) => {
+        emit(lines(1, 35))
+        await batch2Gate
+        emit(lines(36, 45))
+        await batch3Gate
+        emit(lines(46, 55))
+        await batch4Gate
+        emit(lines(56, 65))
+        await batch5Gate
+        emit(lines(66, 70))
+      },
+    })
+    cleanups.push(model.close)
+
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+    })
+
+    app = await launchApp({ openPath: fixture.dir, mockClipboard: true })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+
+    await page.evaluate(() => {
+      const holder = window as unknown as { copied?: string }
+      Object.defineProperty(navigator, 'clipboard', {
+        value: { writeText: async (text: string) => void (holder.copied = text), readText: async () => '' },
+        configurable: true,
+      })
+    })
+    const copied = () => page.evaluate(() => (window as unknown as { copied?: string }).copied)
+
+    await configureAi(page, model.url, 'stand-in', 'openai', 'stand-in-key')
+    await page.getByTestId('toolbar-chat').click()
+    await expect.poll(() => page.getByTestId('chat-model').inputValue()).toBe('standin/stand-in')
+
+    await page.getByTestId('chat-input').fill('Stream updates while I use menus')
+    await page.getByTestId('chat-input').press('Enter')
+
+    const transcript = page.getByTestId('chat-transcript')
+    await page.getByText('Line 35:').waitFor()
+    const metrics = () =>
+      transcript.evaluate((el) => ({
+        scrollTop: el.scrollTop,
+        scrollHeight: el.scrollHeight,
+        clientHeight: el.clientHeight,
+        distanceFromBottom: el.scrollHeight - el.scrollTop - el.clientHeight,
+      }))
+    await expect.poll(async () => (await metrics()).scrollHeight > (await metrics()).clientHeight).toBe(true)
+    await expect.poll(async () => (await metrics()).distanceFromBottom <= 4).toBe(true)
+
+    // 1. A branch context menu outside the chat stays open while chat auto-scrolls on a new streamed batch.
+    const branchLabel = page.locator('[data-ref-kind="local"][data-ref-name="main"]').first()
+    await branchLabel.waitFor()
+    await branchLabel.click({ button: 'right' })
+    const menu = page.getByRole('menu')
+    await menu.waitFor()
+
+    const beforeBatch2Top = (await metrics()).scrollTop
+    releaseBatch2()
+    await page.getByText('Line 45:').waitFor()
+    await expect.poll(async () => (await metrics()).scrollTop).toBeGreaterThan(beforeBatch2Top)
+    expect(await menu.count()).toBe(1)
+
+    await menu.getByRole('menuitem', { name: 'Copy branch name', exact: true }).click()
+    await expect.poll(() => menu.count()).toBe(0)
+    await expect.poll(() => readStubbedClipboard(page)).toBe('main')
+
+    // 2. A context menu opened inside the streaming chat transcript itself stays open across auto-scroll.
+    const line45 = page.getByText('Line 45:')
+    await line45.click({ button: 'right' })
+    await menu.waitFor()
+    await expect.poll(async () => (await metrics()).distanceFromBottom <= 4).toBe(true)
+
+    const beforeBatch3Top = (await metrics()).scrollTop
+    releaseBatch3()
+    await page.getByText('Line 55:').waitFor()
+    await expect.poll(async () => (await metrics()).scrollTop).toBeGreaterThan(beforeBatch3Top)
+    expect(await menu.count()).toBe(1)
+
+    await menu.getByRole('menuitem', { name: 'Copy message', exact: true }).click()
+    await expect.poll(() => menu.count()).toBe(0)
+    expect(await copied()).toContain('Line 45:')
+
+    // 3. A hover tooltip outside the transcript stays open across streamed auto-scroll updates.
+    const closeBtn = page.getByTestId('chat-close')
+    await closeBtn.hover()
+    const tooltip = page.locator('.og-tooltip')
+    await tooltip.waitFor({ state: 'visible' })
+    await expect.poll(() => tooltip.innerText()).toBe('Close chat')
+
+    const beforeBatch4Top = (await metrics()).scrollTop
+    releaseBatch4()
+    await page.getByText('Line 65:').waitFor()
+    await expect.poll(async () => (await metrics()).scrollTop).toBeGreaterThan(beforeBatch4Top)
+    expect(await tooltip.isVisible()).toBe(true)
+
+    // 4. User-initiated mouse wheel scrolling over the transcript still closes its context menu.
+    await page.getByText('Line 65:').click({ button: 'right' })
+    await menu.waitFor()
+    const box = await transcript.boundingBox()
+    expect(box).not.toBeNull()
+    await page.mouse.move(box!.x + box!.width / 2, box!.y + box!.height / 2)
+    await page.mouse.wheel(0, -200)
+    await expect.poll(() => menu.count()).toBe(0)
+
+    releaseBatch5()
+    await page.getByText('Line 70:').waitFor()
   })
 
   test('attaches commits, branches, and worktrees via context menu as colored labels and sends them as context', async () => {

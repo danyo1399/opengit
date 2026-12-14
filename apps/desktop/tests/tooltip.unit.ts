@@ -1,7 +1,7 @@
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
-import { parseTooltipPills, positionTooltip, serializeTooltipPills, sideTooltipMaxWidth, TooltipContent } from '../src/renderer/src/ui/Tooltip'
+import { parseTooltipPills, positionTooltip, serializeTooltipPills, shouldHandleTooltipScroll, sideTooltipMaxWidth, TooltipContent } from '../src/renderer/src/ui/Tooltip'
 import { resolveDiffHeaderPath } from '../src/renderer/src/util/diff'
 
 describe('serializeTooltipPills and parseTooltipPills', () => {
@@ -334,5 +334,21 @@ describe('resolveDiffHeaderPath', () => {
       renamedFrom: undefined,
       tip: 'src/index.ts',
     })
+  })
+})
+
+describe('shouldHandleTooltipScroll', () => {
+  it('ignores scrolls on containers that do not enclose a connected tooltip anchor', () => {
+    const anchor = { isConnected: true }
+    const unrelatedScroller = { contains: () => false }
+    expect(shouldHandleTooltipScroll(unrelatedScroller, anchor)).toBe(false)
+  })
+
+  it('handles scrolls on enclosing containers or when anchor is absent or disconnected', () => {
+    const anchor = { isConnected: true }
+    const enclosingScroller = { contains: (node: unknown) => node === anchor }
+    expect(shouldHandleTooltipScroll(enclosingScroller, anchor)).toBe(true)
+    expect(shouldHandleTooltipScroll({ contains: () => false }, null)).toBe(true)
+    expect(shouldHandleTooltipScroll({ contains: () => false }, { isConnected: false })).toBe(true)
   })
 })

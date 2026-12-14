@@ -33,6 +33,99 @@ interface Placement {
   maxHeight?: number
 }
 
+export const MENU_USER_SCROLL_WINDOW_MS = 250
+
+export interface ScrollNodeLike {
+  tagName?: unknown
+  isConnected?: unknown
+  closest?: (selector: string) => unknown
+  contains?: (other: unknown) => boolean
+  parentElement?: ScrollNodeLike | null
+}
+
+export interface RecentScrollGesture {
+  target: ScrollNodeLike | null
+  at: number
+}
+
+function nodeContains(container: unknown, target: unknown): boolean {
+  if (!container || typeof container !== 'object') return false
+  const contains = (container as ScrollNodeLike).contains
+  if (typeof contains !== 'function') return false
+  try {
+    return Boolean(contains.call(container, target))
+  } catch {
+    return false
+  }
+}
+
+/** True when `target` (or its parent element, for text nodes) lies inside `.og-menu`. */
+export function isInsideMenu(target: unknown): boolean {
+  if (!target || typeof target !== 'object') return false
+  const node = target as ScrollNodeLike
+  if (typeof node.closest === 'function' && node.closest('.og-menu')) return true
+  const parent = node.parentElement
+  return Boolean(parent && typeof parent.closest === 'function' && parent.closest('.og-menu'))
+}
+
+/**
+ * True when a `scroll` event on `target` matches a recent user wheel/touch gesture
+ * inside `target`, distinguishing user scrolling from programmatic `scrollTop` updates.
+ */
+export function isUserScrollForTarget(
+  target: unknown,
+  gesture: RecentScrollGesture | null,
+  now: number,
+  windowMs = MENU_USER_SCROLL_WINDOW_MS,
+): boolean {
+  if (!gesture || now - gesture.at > windowMs) return false
+  if (!gesture.target) return true
+  if (target && typeof target === 'object' && typeof (target as ScrollNodeLike).contains === 'function') {
+    return nodeContains(target, gesture.target)
+  }
+  return true
+}
+
+/**
+ * Decide whether a captured `scroll` event should close the open menu.
+ * Ignores menu-internal scrolling, input/textarea scrolling, programmatic scrolls,
+ * and scrolls of containers that do not enclose the menu's owner element.
+ */
+export function shouldCloseMenuOnScroll({
+  target,
+  owner,
+  gesture,
+  now,
+  windowMs = MENU_USER_SCROLL_WINDOW_MS,
+}: {
+  target: unknown
+  owner: ScrollNodeLike | null
+  gesture: RecentScrollGesture | null
+  now: number
+  windowMs?: number
+}): boolean {
+  if (isInsideMenu(target)) return false
+  if (target && typeof target === 'object') {
+    const tag = (target as ScrollNodeLike).tagName
+    if (typeof tag === 'string') {
+      const upper = tag.toUpperCase()
+      if (upper === 'INPUT' || upper === 'TEXTAREA') return false
+    }
+  }
+  if (!isUserScrollForTarget(target, gesture, now, windowMs)) return false
+  if (
+    owner &&
+    owner.isConnected !== false &&
+    target &&
+    typeof target === 'object' &&
+    typeof (target as ScrollNodeLike).contains === 'function' &&
+    !nodeContains(target, owner)
+  ) {
+    return false
+  }
+  return true
+}
+
 /** Index of the highlighted item at each open level; `[2, 0]` is the third item of the top menu, and the first of its submenu. */
 type Active = number[]
 
@@ -430,31 +523,43 @@ export function MenuHost() {
     setQueries([])
   }, [menu, setActive, setQueries])
 
-  // Close on a click outside, and on window blur and resize.
+  // Close on a click outside, user scroll of an enclosing container, and window blur/resize.
   useEffect(() => {
     if (!menu) return
+    let lastScrollGesture: RecentScrollGesture | null = null
+    const owner = (menu.anchor ?? menu.origin ?? null) as ScrollNodeLike | null
     const onPointerDown = (event: MouseEvent) => {
       const target = event.target as Element | null
       if (target?.closest('.og-menu') || menu.anchor?.contains(target)) return
       closeMenu()
       if (target?.classList.contains('og-overlay')) event.stopPropagation()
     }
+    const onUserScrollIntent = (event: Event) => {
+      if (isInsideMenu(event.target)) return
+      lastScrollGesture = { target: (event.target as ScrollNodeLike | null) ?? null, at: performance.now() }
+    }
     const onScroll = (event: Event) => {
-      const target = event.target
-      if (target instanceof Element && target.closest('.og-menu')) return
-      if (menu.anchor) {
-        if (target instanceof Node && !target.contains(menu.anchor)) return
-      } else if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) {
-        return
+      if (
+        shouldCloseMenuOnScroll({
+          target: event.target,
+          owner,
+          gesture: lastScrollGesture,
+          now: performance.now(),
+        })
+      ) {
+        closeMenu()
       }
-      closeMenu()
     }
     document.addEventListener('mousedown', onPointerDown, true)
+    document.addEventListener('wheel', onUserScrollIntent, { capture: true, passive: true })
+    document.addEventListener('touchmove', onUserScrollIntent, { capture: true, passive: true })
     document.addEventListener('scroll', onScroll, true)
     window.addEventListener('blur', closeMenu)
     window.addEventListener('resize', closeMenu)
     return () => {
       document.removeEventListener('mousedown', onPointerDown, true)
+      document.removeEventListener('wheel', onUserScrollIntent, true)
+      document.removeEventListener('touchmove', onUserScrollIntent, true)
       document.removeEventListener('scroll', onScroll, true)
       window.removeEventListener('blur', closeMenu)
       window.removeEventListener('resize', closeMenu)
@@ -616,7 +721,8 @@ export function contextMenuProps(items: MenuItem[] | (() => MenuItem[])): {
   return {
     onContextMenu: (event) => {
       event.preventDefault()
-      useUi.getState().openMenu({ items: typeof items === 'function' ? items() : items, x: event.clientX, y: event.clientY })
+      const origin = typeof Node !== 'undefined' && event.target instanceof Node ? event.target : null
+      useUi.getState().openMenu({ items: typeof items === 'function' ? items() : items, x: event.clientX, y: event.clientY, origin })
     },
   }
 }

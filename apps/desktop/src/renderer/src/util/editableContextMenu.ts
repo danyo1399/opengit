@@ -161,7 +161,7 @@ export function installEditableContextMenu(): () => void {
       },
     }
 
-    openMenuAt(x, y, buildEditableContextMenu(payload, actions, platform()))
+    openMenuAt(x, y, buildEditableContextMenu(payload, actions, platform()), target)
   })
 
   return () => {

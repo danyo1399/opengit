@@ -24,6 +24,8 @@ export interface MenuState {
   y: number
   /** Open below this element instead, aligned to its left edge. */
   anchor?: HTMLElement
+  /** Element where a pointer/context menu was opened, used for scroll ownership without anchor semantics. */
+  origin?: Node | null
   /** Open upward: the menu's bottom edge at `y`, as from a button at the bottom of the window. */
   above?: boolean
   /** Minimum width in px for the top-level menu (e.g. matching a select trigger). */
@@ -110,7 +112,18 @@ export const useUi = create<UiState>()((set, get) => ({
   leftFilterRequests: 0,
   leftPanelToggles: 0,
 
-  openMenu: (menu) => set({ menu, tooltip: null }),
+  openMenu: (menu) => {
+    const origin =
+      menu.origin !== undefined
+        ? menu.origin
+        : !menu.anchor && typeof document !== 'undefined' && typeof document.elementFromPoint === 'function'
+          ? document.elementFromPoint(menu.x, menu.y)
+          : undefined
+    set({
+      menu: origin !== undefined ? { ...menu, origin } : menu,
+      tooltip: null,
+    })
+  },
 
   closeMenu: () => {
     const { menu } = get()
@@ -169,14 +182,18 @@ export function requestLeftPanelToggle(): void {
 }
 
 /** Open a context menu at the pointer. */
-export function openContextMenu(event: { clientX: number; clientY: number; preventDefault(): void }, items: MenuItem[]): void {
+export function openContextMenu(
+  event: { clientX: number; clientY: number; target?: EventTarget | null; preventDefault(): void },
+  items: MenuItem[],
+): void {
   event.preventDefault()
-  openMenuAt(event.clientX, event.clientY, items)
+  const origin = typeof Node !== 'undefined' && event.target instanceof Node ? event.target : null
+  openMenuAt(event.clientX, event.clientY, items, origin)
 }
 
 /** Open a menu at a point in the window. */
-export function openMenuAt(x: number, y: number, items: MenuItem[]): void {
-  useUi.getState().openMenu({ items, x, y })
+export function openMenuAt(x: number, y: number, items: MenuItem[], origin?: Node | null): void {
+  useUi.getState().openMenu(origin !== undefined ? { items, x, y, origin } : { items, x, y })
 }
 
 /** Open a menu hanging below an element, e.g. from a dropdown button. */

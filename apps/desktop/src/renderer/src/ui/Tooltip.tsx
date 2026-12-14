@@ -136,6 +136,22 @@ export function TooltipContent({ text, pills }: Pick<TooltipState, 'text' | 'pil
 }
 
 /**
+ * True when a captured `scroll` event on `target` can affect `current` (i.e. `target`
+ * encloses it, or `current` is absent/disconnected so we fall back to hiding).
+ */
+export function shouldHandleTooltipScroll(target: unknown, current: { isConnected?: unknown } | null): boolean {
+  if (!current || current.isConnected === false) return true
+  if (target && typeof target === 'object' && typeof (target as { contains?: unknown }).contains === 'function') {
+    try {
+      return Boolean((target as { contains: (node: unknown) => boolean }).contains(current))
+    } catch {
+      return true
+    }
+  }
+  return true
+}
+
+/**
  * Shows tooltips for any element carrying a `data-tip` or `data-tip-pills` attribute.
  * `data-tip-delay` overrides the hover delay in milliseconds.
  * `data-tip-side` (`"left"` or `"right"`) places the tooltip beside its anchor when it fits.
@@ -193,7 +209,8 @@ export function TooltipHost() {
       schedule(target)
     }
 
-    const onScroll = () => {
+    const onScroll = (event: Event) => {
+      if (!shouldHandleTooltipScroll(event.target, current)) return
       if (timer !== undefined && current?.isConnected && current.matches(':hover')) {
         schedule(current)
         return
