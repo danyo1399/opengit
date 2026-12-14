@@ -144,7 +144,7 @@ export function matchKindDescription(candidate: MergedBranchCandidate, target: s
       return `Every commit on ${candidate.name} is directly reachable in ${target}'s history.`
     case 'patch-id':
       if (candidate.unmergedCommitCount === 0) {
-        return `No unique non-merge changes remain compared to the common ancestor with ${target}.`
+        return `No file differences remain compared to the common ancestor in ${target}.`
       }
       return `All ${candidate.unmergedCommitCount} commit${candidate.unmergedCommitCount === 1 ? '' : 's'} not directly in ${target} have matching patch IDs in ${target} (rebased or cherry-picked).`
     case 'squash':

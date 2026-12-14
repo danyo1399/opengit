@@ -337,6 +337,7 @@ describe('Azure DevOps pull requests and work items, through the az CLI', () => 
     await page.getByTestId('close-view').click()
     await page.getByTestId('create-issue-button').click()
     const form = page.getByTestId('create-issue-view')
+    expect(await form.getByTestId('create-issue-attach-image').count()).toBe(0)
     await form.getByLabel('Title', { exact: true }).fill('Add a dark theme')
     await form.getByLabel('Description').fill('Preferably **blue**.')
     await form.getByRole('button', { name: 'Create issue' }).click()

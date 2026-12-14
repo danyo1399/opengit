@@ -844,7 +844,7 @@ export interface MergedBranchCandidate {
   isDefaultBranch: boolean
   /** How this branch's commits were matched against the target branch. */
   matchKind: MergedBranchMatch
-  /** Number of non-merge commits on this branch not directly reachable from the target (0 for direct ancestors). */
+  /** Number of non-merge commits on this branch not directly reachable from the target (0 for direct ancestors and identical-tree merge tips). */
   unmergedCommitCount: number
   /** Tip commit date in epoch milliseconds. */
   commitDate: number

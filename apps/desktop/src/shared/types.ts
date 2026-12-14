@@ -619,6 +619,29 @@ export interface UpdateIssueInput {
   assignees?: string[]
 }
 
+/** An image staged in the Create New Issue view to upload when creating the issue. */
+export interface IssueImageAttachment {
+  /** Client-generated identifier referenced by `attachment:<id>` placeholders in the issue body. */
+  id: string
+  /** Filename (including extension, e.g. `screenshot.png`). */
+  name: string
+  /** Image MIME type (`image/png`, `image/jpeg`, `image/gif`, `image/webp`, `image/svg+xml`). */
+  mimeType: string
+  /** Base64-encoded image bytes (without a `data:...;base64,` prefix). */
+  data: string
+  /** Optional alt text for the rendered Markdown image link. */
+  alt?: string
+}
+
+/** Progress emitted while uploading staged images and creating an issue. */
+export interface IssueCreateProgress {
+  repoPath: string
+  phase: 'uploading' | 'creating'
+  current: number
+  total: number
+  fileName?: string
+}
+
 export interface CreateIssueInput {
   title: string
   body: string
@@ -626,6 +649,8 @@ export interface CreateIssueInput {
   labels?: string[]
   /** User logins to assign to the new issue; supported on GitHub and GitLab. */
   assignees?: string[]
+  /** Staged images to upload and embed inline; supported on GitHub and GitLab. */
+  images?: IssueImageAttachment[]
 }
 
 /** One label option offered when creating or editing an issue's labels. */
@@ -1006,6 +1031,8 @@ export interface AppEvents {
   'github:hosts': { hosts: GitHubHost[] }
   /** Saved GitHub issue filters for `repoKey` changed. */
   'github:issueFilters': { repoKey: string; filters: GitHubIssueFilter[] }
+  /** Progress emitted while uploading staged images and creating an issue. */
+  'issue:createProgress': IssueCreateProgress
   /** The Jira PAT account changed (signed in, signed out, or token refused). */
   'jira:account': { account: JiraAccount | null }
   /** Auto-updater status, progress, or availability changed. */

@@ -10,6 +10,7 @@ import { applyGitCredentials, gitCredentialEnv, withdrawGitCredential } from '..
 import type { GitHubAccountStore, StoredGitHubAccount } from '../src/main/githubAccounts'
 import {
   apiRoot,
+  uploadRoot,
   gitCredentialUrl,
   graphqlUrl,
   issueSearch,
@@ -49,7 +50,24 @@ import {
   updateIssue,
   listIssueEditOptions,
 } from '../src/main/githubClient'
-import { checkStoredTokens, createGitHubApi, findGitHubAccessHint, findPullRequestTemplate, findRefusedAccessHint, findRefusedSignInHint, ghRestArgs, issueCreateArgs, parseRepositoryLines, pullRequestCreateArgs, readWorkflowRuns, repositoryListArgs, stopTokenRefreshTimer, toWorkflowRunDetails } from '../src/main/github'
+import {
+  checkStoredTokens,
+  createGitHubApi,
+  findGitHubAccessHint,
+  findPullRequestTemplate,
+  findRefusedAccessHint,
+  findRefusedSignInHint,
+  ghAttachSpec,
+  ghRestArgs,
+  issueCreateArgs,
+  parseRepositoryLines,
+  pullRequestCreateArgs,
+  readWorkflowRuns,
+  repositoryListArgs,
+  rewriteBodyForLocalAttachments,
+  stopTokenRefreshTimer,
+  toWorkflowRunDetails,
+} from '../src/main/github'
 import { mkdirSync } from 'node:fs'
 
 const grant = { url: 'https://github.com', username: 'ada', token: 'gho_secret' }
@@ -203,29 +221,56 @@ describe('the credential helper, as git runs it', () => {
 describe('the GitHub API, asked with a token', () => {
   let server: Server
   let url = ''
-  /** What the stand-in was asked: method, path, the Authorization header, and the JSON body. */
-  const asked: { method: string; path: string; authorization: string; body: Record<string, unknown> }[] = []
+  /** What the stand-in was asked: method, path, the Authorization header, content-type, raw bytes, and parsed JSON/form body. */
+  const asked: {
+    method: string
+    path: string
+    authorization: string
+    contentType: string
+    rawBody: Buffer
+    body: Record<string, unknown>
+  }[] = []
   /** What it answers, by `METHOD path`, or by `graphql` for the GraphQL endpoint. */
-  const answers = new Map<string, (body: Record<string, unknown>) => { status?: number; headers?: Record<string, string>; json: unknown }>()
+  const answers = new Map<
+    string,
+    (body: Record<string, unknown>, req: { path: string; rawBody: Buffer; contentType: string; authorization: string }) => {
+      status?: number
+      headers?: Record<string, string>
+      json: unknown
+    }
+  >()
 
-  const readBody = async (request: IncomingMessage): Promise<string> => {
-    let text = ''
-    for await (const chunk of request) text += String(chunk)
-    return text
+  const readBody = async (request: IncomingMessage): Promise<Buffer> => {
+    const chunks: Buffer[] = []
+    for await (const chunk of request) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+    return Buffer.concat(chunks)
   }
 
   beforeAll(async () => {
     server = createServer((request, response) => {
-      void readBody(request).then((text) => {
+      void readBody(request).then((rawBody) => {
         const path = request.url ?? ''
+        const text = rawBody.toString('utf8')
         let body: Record<string, unknown> = {}
         try {
           body = text.startsWith('{') ? (JSON.parse(text) as Record<string, unknown>) : Object.fromEntries(new URLSearchParams(text))
         } catch {
           body = {}
         }
-        asked.push({ method: request.method ?? '', path, authorization: String(request.headers.authorization ?? ''), body })
-        const answer = answers.get(path === '/graphql' ? 'graphql' : `${request.method} ${path.split('?')[0]}`)?.(body) ?? { status: 404, json: { message: 'Not Found' } }
+        const entry = {
+          method: request.method ?? '',
+          path,
+          authorization: String(request.headers.authorization ?? ''),
+          contentType: String(request.headers['content-type'] ?? ''),
+          rawBody,
+          body,
+        }
+        asked.push(entry)
+        const answer =
+          answers.get(path === '/graphql' ? 'graphql' : `${request.method} ${path.split('?')[0]}`)?.(body, entry) ?? {
+            status: 404,
+            json: { message: 'Not Found' },
+          }
         response.writeHead(answer.status ?? 200, { 'Content-Type': 'application/json', ...answer.headers })
         response.end(JSON.stringify(answer.json))
       })
@@ -234,6 +279,7 @@ describe('the GitHub API, asked with a token', () => {
     url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
     process.env.OPENGIT_GITHUB_API_URL = url
     process.env.OPENGIT_GITHUB_LOGIN_URL = url
+    process.env.OPENGIT_GITHUB_UPLOAD_URL = url
   })
   afterEach(() => {
     asked.length = 0
@@ -242,6 +288,7 @@ describe('the GitHub API, asked with a token', () => {
   afterAll(async () => {
     delete process.env.OPENGIT_GITHUB_API_URL
     delete process.env.OPENGIT_GITHUB_LOGIN_URL
+    delete process.env.OPENGIT_GITHUB_UPLOAD_URL
     await new Promise((resolve) => server.close(resolve))
   })
 
@@ -926,6 +973,97 @@ describe('the GitHub API, asked with a token', () => {
     expect(asked[1].body).toEqual({ title: 'With meta', body: 'Body', labels: ['bug', 'ui'], assignees: ['ada'] })
   })
 
+  it('uploads staged issue images before creating the issue and embeds returned asset URLs', async () => {
+    expect(uploadRoot('github.com')).toBe(url)
+    expect(uploadRoot('tenant.ghe.com')).toBe('https://uploads.tenant.ghe.com')
+    expect(() => uploadRoot('ghe.example.com')).toThrow(/not supported on GitHub Enterprise Server/i)
+
+    const pngBytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64')
+    const jpgBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10])
+
+    answers.set('GET /repos/octocat/demo', () => ({ json: { id: 12345 } }))
+    let uploadIndex = 0
+    answers.set('POST /user-attachments/assets', () => {
+      uploadIndex += 1
+      return { json: { url: `https://github.com/user-attachments/assets/00000000-0000-0000-0000-00000000000${uploadIndex}` } }
+    })
+    answers.set('POST /repos/octocat/demo/issues', () => ({ json: { number: 77 } }))
+
+    const progressEvents: { phase: string; current: number; total: number; fileName?: string }[] = []
+    const createdNumber = await createIssue(
+      credential,
+      'octocat/demo',
+      {
+        title: 'Visual bug',
+        body: 'Before:\n\n![Login state](attachment:img-1)\n\nAfter.',
+        images: [
+          { id: 'img-1', name: 'shot1.png', mimeType: 'image/png', data: pngBytes.toString('base64'), alt: 'shot1' },
+          { id: 'img-2', name: 'shot2.jpg', mimeType: 'image/jpeg', data: jpgBytes.toString('base64'), alt: 'shot2' },
+        ],
+      },
+      (progress) => progressEvents.push(progress),
+    )
+
+    expect(createdNumber).toBe(77)
+    expect(progressEvents).toEqual([
+      { phase: 'uploading', current: 1, total: 2, fileName: 'shot1.png' },
+      { phase: 'uploading', current: 2, total: 2, fileName: 'shot2.jpg' },
+      { phase: 'creating', current: 2, total: 2 },
+    ])
+
+    expect(asked.map((req) => `${req.method} ${req.path.split('?')[0]}`)).toEqual([
+      'GET /repos/octocat/demo',
+      'POST /user-attachments/assets',
+      'POST /user-attachments/assets',
+      'POST /repos/octocat/demo/issues',
+    ])
+
+    const firstUpload = asked[1]
+    expect(firstUpload.authorization).toBe('Bearer gho_secret')
+    expect(firstUpload.contentType).toBe('application/octet-stream')
+    expect(firstUpload.rawBody).toEqual(pngBytes)
+    expect(new URLSearchParams(firstUpload.path.split('?')[1]).toString()).toBe(
+      'name=shot1.png&content_type=image%2Fpng&repository_id=12345',
+    )
+
+    const secondUpload = asked[2]
+    expect(secondUpload.rawBody).toEqual(jpgBytes)
+    expect(new URLSearchParams(secondUpload.path.split('?')[1]).toString()).toBe(
+      'name=shot2.jpg&content_type=image%2Fjpeg&repository_id=12345',
+    )
+
+    expect(asked[3].body).toEqual({
+      title: 'Visual bug',
+      body: 'Before:\n\n![Login state](https://github.com/user-attachments/assets/00000000-0000-0000-0000-000000000001)\n\nAfter.\n\n![shot2](https://github.com/user-attachments/assets/00000000-0000-0000-0000-000000000002)',
+    })
+  })
+
+  it('reports actionable upload errors and does not create an orphan issue when upload fails', async () => {
+    const pngBase64 = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64').toString('base64')
+    answers.set('GET /repos/octocat/demo', () => ({ json: { id: 12345 } }))
+    answers.set('POST /repos/octocat/demo/issues', () => ({ json: { number: 999 } }))
+
+    const input = {
+      title: 'Broken upload',
+      body: '![shot](attachment:img-1)',
+      images: [{ id: 'img-1', name: 'shot.png', mimeType: 'image/png', data: pngBase64 }],
+    }
+
+    answers.set('POST /user-attachments/assets', () => ({ status: 404, json: { message: 'Not Found' } }))
+    await expect(createIssue(credential, 'octocat/demo', input)).rejects.toThrow(/requires write access to the repository/i)
+
+    answers.set('POST /user-attachments/assets', () => ({ status: 413, json: { message: 'Payload Too Large' } }))
+    await expect(createIssue(credential, 'octocat/demo', input)).rejects.toThrow(/maximum 10 MB/i)
+
+    answers.set('POST /user-attachments/assets', () => ({ status: 422, json: { message: 'Validation Failed', errors: [{ message: 'Invalid content_type' }] } }))
+    await expect(createIssue(credential, 'octocat/demo', input)).rejects.toThrow(/Invalid content_type/)
+
+    answers.set('POST /user-attachments/assets', () => ({ status: 429, json: { message: 'Rate limited' } }))
+    await expect(createIssue(credential, 'octocat/demo', input)).rejects.toThrow(/rate limited/i)
+
+    expect(asked.some((req) => req.path.startsWith('/repos/octocat/demo/issues'))).toBe(false)
+  })
+
   it('signs in through the device flow: waits while the code is pending, slows down when told to, and keeps the token', async () => {
     answers.set('POST /login/device/code', (body) => ({ json: { device_code: 'dev-1', user_code: 'ABCD-1234', verification_uri: 'https://github.com/login/device', interval: 5, expires_in: 900, echoed: body } }))
     let polls = 0
@@ -1102,9 +1240,9 @@ describe('pull requests through gh, and the template', () => {
     expect(args.slice(-9)).toEqual(['--draft', '--reviewer', 'grace', '--reviewer', 'acme/core', '--assignee', 'ada', '--label', 'bug'])
   })
 
-  it('gives gh the labels and assignees of a new issue only when provided', () => {
+  it('gives gh the labels, assignees, and attachments of a new issue only when provided', () => {
     expect(issueCreateArgs('o/r', { title: 'Bug', body: 'Details' })).toEqual(['issue', 'create', '--repo', 'o/r', '--title', 'Bug', '--body', 'Details'])
-    expect(issueCreateArgs('o/r', { title: 'Bug', body: 'Details', labels: ['bug', 'ui'], assignees: ['ada'] })).toEqual([
+    expect(issueCreateArgs('o/r', { title: 'Bug', body: 'Details', labels: ['bug', 'ui'], assignees: ['ada'] }, ['/tmp/shot.png#Login screen'])).toEqual([
       'issue',
       'create',
       '--repo',
@@ -1119,7 +1257,13 @@ describe('pull requests through gh, and the template', () => {
       'ui',
       '--assignee',
       'ada',
+      '--attach',
+      '/tmp/shot.png#Login screen',
     ])
+    expect(ghAttachSpec('/tmp/a.png', 'Bug #1\nview')).toBe('/tmp/a.png#Bug 1 view')
+    expect(rewriteBodyForLocalAttachments('Look: ![alt](attachment:img-1)', [{ id: 'img-1', filePath: '/tmp/a.png' }])).toBe(
+      'Look: ![alt](/tmp/a.png)',
+    )
   })
 
   it('finds the template where GitHub looks, whatever the case of its name, and none where there is none', async () => {

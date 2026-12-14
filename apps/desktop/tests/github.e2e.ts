@@ -120,8 +120,13 @@ async function standIn(f: Fixture, signedInTo: readonly string[] = []): Promise<
   }
   return String.raw`#!/bin/sh
 D='${f.root}'
+NODE='${process.execPath}'
 echo "gh $*" >> '${f.path('gh.log')}'
 issue() {
+  if [ -f "$D/issue-$1.json" ]; then
+    cat "$D/issue-$1.json"
+    return
+  fi
   state=OPEN; reason=''
   [ -f "$D/closed-$1" ] && state=CLOSED && reason=COMPLETED
   comments=''; sep=''
@@ -166,7 +171,57 @@ case "$1 $2" in
       *) cat "$D/all-issues.json" ;;
     esac ;;
   'issue view') issue "$3" ;;
-  'issue create') prev=''; for arg in "$@"; do [ "$prev" = '--title' ] && echo "$arg" > "$D/title-8.txt"; prev="$arg"; done; echo 'https://github.com/octocat/demo/issues/8' ;;
+  'issue create')
+    "$NODE" -e '
+      const fs = require("node:fs");
+      const path = require("node:path");
+      const dir = process.argv[1];
+      const args = process.argv.slice(2);
+      let title = "";
+      let body = "";
+      const attaches = [];
+      for (let i = 0; i < args.length; i++) {
+        if (args[i] === "--title") title = args[++i] ?? "";
+        else if (args[i] === "--body") body = args[++i] ?? "";
+        else if (args[i] === "--attach") attaches.push(args[++i] ?? "");
+      }
+      fs.writeFileSync(path.join(dir, "title-8.txt"), title + "\n");
+      if (attaches.length > 0) {
+        let finalBody = body;
+        const unreferenced = [];
+        attaches.forEach((spec, idx) => {
+          const hash = spec.indexOf("#");
+          const filePath = hash >= 0 ? spec.slice(0, hash) : spec;
+          const alt = hash >= 0 ? spec.slice(hash + 1) : path.basename(filePath);
+          const st = fs.statSync(filePath);
+          if (!st.isFile() || st.size <= 0) throw new Error("Missing attached file: " + filePath);
+          const url = "https://github.com/user-attachments/assets/00000000-0000-0000-0000-00000000000" + (idx + 1);
+          if (finalBody.includes(filePath)) {
+            finalBody = finalBody.split(filePath).join(url);
+          } else {
+            unreferenced.push("![" + alt + "](" + url + ")");
+          }
+        });
+        if (unreferenced.length > 0) {
+          finalBody = (finalBody ? finalBody + "\n\n" : "") + unreferenced.join("\n\n");
+        }
+        fs.writeFileSync(path.join(dir, "issue-8.json"), JSON.stringify({
+          number: 8,
+          title,
+          state: "OPEN",
+          stateReason: "",
+          author: { login: "ada" },
+          url: "https://github.com/octocat/demo/issues/8",
+          createdAt: "2026-11-01T09:00:00Z",
+          updatedAt: "2026-11-20T10:00:00Z",
+          labels: [],
+          assignees: [],
+          body: finalBody,
+          comments: []
+        }));
+      }
+    ' "$D" "$@"
+    echo 'https://github.com/octocat/demo/issues/8' ;;
   'issue comment') prev=''; for arg in "$@"; do prev="$arg"; done; echo "ada|2026-11-27T10:00:00Z|$prev" >> "$D/comments-$3.txt"; echo "https://github.com/octocat/demo/issues/$3#issuecomment-2" ;;
   'issue close') touch "$D/closed-$3"; echo "Closed issue #$3" ;;
   'issue reopen') rm -f "$D/closed-$3"; echo "Reopened issue #$3" ;;
@@ -1059,13 +1114,22 @@ describe('GitHub issues, read and worked on through the gh CLI', () => {
     await expect.poll(() => page.getByTestId('issue-7').innerText()).toContain('Renamed on GitHub')
   })
 
-  test('shows issue label pills in the hover tooltip', async () => {
+  test('shows issue label pills in the hover tooltip placed to the right of the panel without covering neighboring rows', async () => {
     const fixture = await repository()
+    const longTitle = 'Investigate hover tooltip obscuring neighboring issue rows inside the left sidebar list'
     await fs.writeFile(
       fixture.path('issues.json'),
       JSON.stringify([
         {
           ...ISSUES[0],
+          number: 6,
+          title: 'First issue above the hovered row',
+          url: address('issues', 6),
+          labels: [{ name: 'triage' }],
+        },
+        {
+          ...ISSUES[0],
+          title: longTitle,
           labels: [{ name: 'bug' }, { name: 'enhancement' }, { name: 'needs triage' }],
         },
         {
@@ -1079,24 +1143,143 @@ describe('GitHub issues, read and worked on through the gh CLI', () => {
     )
 
     app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin') })
-    const { page } = app
+    const { page, screenshot } = app
     await page.getByTestId('repo-view').waitFor()
     await ensureSectionOpen(page, 'issues')
 
+    const issue6 = page.getByTestId('issue-6')
     const issue7 = page.getByTestId('issue-7')
+    const issue8 = page.getByTestId('issue-8')
+    await issue6.waitFor()
     await issue7.waitFor()
+    await issue8.waitFor()
+
+    const issue6Box = (await issue6.boundingBox())!
+    const issue7Box = (await issue7.boundingBox())!
+    const issue8Box = (await issue8.boundingBox())!
+    const viewport = await page.evaluate(() => ({ width: window.innerWidth, height: window.innerHeight }))
+
+    const overlaps = (
+      a: { x: number; y: number; width: number; height: number },
+      b: { x: number; y: number; width: number; height: number },
+    ) => a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y
+
     await issue7.hover()
 
     const tooltip = page.locator('.og-tooltip')
-    await tooltip.waitFor()
-    expect(await tooltip.locator('.og-tooltip__text').innerText()).toBe('Nothing works')
+    await tooltip.waitFor({ state: 'visible' })
+    await expect.poll(() => tooltip.evaluate((el) => getComputedStyle(el).opacity)).toBe('1')
+    expect(await tooltip.locator('.og-tooltip__text').innerText()).toBe(longTitle)
     expect(await tooltip.locator('.og-tooltip__pill').allInnerTexts()).toEqual(['bug', 'enhancement', 'needs triage'])
+    expect(await tooltip.getAttribute('data-side')).toBe('right')
 
-    const issue8 = page.getByTestId('issue-8')
-    await issue8.waitFor()
+    const portalInfo = await tooltip.evaluate((el) => ({
+      parentTag: el.parentElement?.tagName,
+      position: getComputedStyle(el).position,
+    }))
+    expect(portalInfo).toEqual({ parentTag: 'BODY', position: 'fixed' })
+
+    const tooltip7Box = (await tooltip.boundingBox())!
+    expect(tooltip7Box.x).toBeGreaterThanOrEqual(issue7Box.x + issue7Box.width)
+    expect(Math.abs(tooltip7Box.y - issue7Box.y)).toBeLessThanOrEqual(2)
+    expect(overlaps(tooltip7Box, issue6Box)).toBe(false)
+    expect(overlaps(tooltip7Box, issue7Box)).toBe(false)
+    expect(overlaps(tooltip7Box, issue8Box)).toBe(false)
+    expect(tooltip7Box.x + tooltip7Box.width).toBeLessThanOrEqual(viewport.width - 7.5)
+    expect(tooltip7Box.y).toBeGreaterThanOrEqual(7.5)
+    expect(tooltip7Box.y + tooltip7Box.height).toBeLessThanOrEqual(viewport.height - 7.5)
+
+    await screenshot('issues-panel-tooltip-right')
+
     await issue8.hover()
     await expect.poll(() => tooltip.locator('.og-tooltip__text').innerText()).toBe('Second issue without labels')
+    await expect.poll(() => tooltip.evaluate((el) => getComputedStyle(el).opacity)).toBe('1')
     expect(await page.locator('.og-tooltip .og-tooltip__pill').count()).toBe(0)
+    expect(await tooltip.getAttribute('data-side')).toBe('right')
+
+    const tooltip8Box = (await tooltip.boundingBox())!
+    expect(tooltip8Box.x).toBeGreaterThanOrEqual(issue8Box.x + issue8Box.width)
+    expect(Math.abs(tooltip8Box.y - issue8Box.y)).toBeLessThanOrEqual(2)
+    expect(overlaps(tooltip8Box, issue7Box)).toBe(false)
+    expect(overlaps(tooltip8Box, issue8Box)).toBe(false)
+  })
+
+  test('attaches multiple images via file picker, drag-and-drop, and clipboard paste when creating an issue', async () => {
+    const fixture = await repository()
+    const pngBase64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=='
+    const png = Buffer.from(pngBase64, 'base64')
+    const pickerFile = fixture.path('picker.png')
+    const badFile = fixture.path('notes.txt')
+    await fs.writeFile(pickerFile, png)
+    await fs.writeFile(badFile, 'not an image')
+
+    app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin') })
+    const { page } = app
+    await page.route('https://github.com/user-attachments/assets/**', (route) =>
+      route.fulfill({ status: 200, contentType: 'image/png', body: png }),
+    )
+
+    await page.getByTestId('repo-view').waitFor()
+    await ensureSectionOpen(page, 'issues')
+    await page.getByTestId('create-issue-button').click()
+    const form = page.getByTestId('create-issue-view')
+    await form.waitFor()
+
+    await form.getByLabel('Title', { exact: true }).fill('Screenshot bug')
+    await form.getByLabel('Description').fill('Steps to reproduce:')
+
+    // Reject unsupported file types while preserving form input.
+    await form.getByTestId('create-issue-image-input').setInputFiles([badFile])
+    await form.getByTestId('create-issue-image-error').waitFor()
+    expect(await form.getByTestId('create-issue-image-chip').count()).toBe(0)
+
+    // Stage via file picker.
+    await form.getByTestId('create-issue-image-input').setInputFiles([pickerFile])
+    await expect.poll(() => form.getByTestId('create-issue-image-chip').count()).toBe(1)
+    expect(await form.getByTestId('create-issue-image-error').count()).toBe(0)
+    expect(await form.getByLabel('Description').inputValue()).toContain('![picker](attachment:img-1)')
+
+    // Stage via drag-and-drop onto the form.
+    await form.evaluate((el, b64) => {
+      const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0))
+      const data = new DataTransfer()
+      data.items.add(new File([bytes], 'dropped.png', { type: 'image/png' }))
+      el.dispatchEvent(new DragEvent('dragover', { dataTransfer: data, bubbles: true, cancelable: true }))
+      el.dispatchEvent(new DragEvent('drop', { dataTransfer: data, bubbles: true, cancelable: true }))
+    }, pngBase64)
+    await expect.poll(() => form.getByTestId('create-issue-image-chip').count()).toBe(2)
+    expect(await form.getByLabel('Description').inputValue()).toContain('![dropped](attachment:img-2)')
+
+    // Stage via clipboard paste into description.
+    await form.getByTestId('create-issue-description-input').evaluate((textarea, b64) => {
+      textarea.focus()
+      const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0))
+      const data = new DataTransfer()
+      data.items.add(new File([bytes], 'image.png', { type: 'image/png' }))
+      textarea.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }))
+    }, pngBase64)
+    await expect.poll(() => form.getByTestId('create-issue-image-chip').count()).toBe(3)
+    expect(await form.getByLabel('Description').inputValue()).toContain('![pasted-image-1](attachment:img-3)')
+
+    // Remove the dropped image and confirm its placeholder is removed from description.
+    await form.getByRole('button', { name: 'Remove dropped.png' }).click()
+    await expect.poll(() => form.getByTestId('create-issue-image-chip').count()).toBe(2)
+    expect(await form.getByLabel('Description').inputValue()).not.toContain('attachment:img-2')
+
+    await form.getByTestId('create-issue-submit').click()
+    await expect.poll(() => page.getByTestId('issue-key').innerText()).toBe('#8')
+    await expect.poll(() => page.getByTestId('issue-title').innerText()).toBe('Screenshot bug')
+
+    const view = page.getByTestId('issue-view')
+    const imgs = view.locator('img.og-markdown__image')
+    await expect.poll(() => imgs.count()).toBe(2)
+    expect(await imgs.nth(0).getAttribute('src')).toBe('https://github.com/user-attachments/assets/00000000-0000-0000-0000-000000000001')
+    expect(await imgs.nth(1).getAttribute('src')).toBe('https://github.com/user-attachments/assets/00000000-0000-0000-0000-000000000002')
+    await expect.poll(() => imgs.nth(0).evaluate((el: HTMLImageElement) => el.naturalWidth)).toBe(1)
+    await expect.poll(() => imgs.nth(1).evaluate((el: HTMLImageElement) => el.naturalWidth)).toBe(1)
+
+    const log = await fs.readFile(fixture.path('gh.log'), 'utf8')
+    expect(log).toContain('--attach')
   })
 })
 

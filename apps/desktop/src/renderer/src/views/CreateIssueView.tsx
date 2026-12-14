@@ -3,16 +3,42 @@
  * (GitHub, GitLab, or Azure DevOps), with searchable label and assignee
  * selectors and an option to immediately create and check out a branch for it.
  */
-import { useEffect, useId, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from 'react'
-import { Check, ChevronDown, CircleDot, X } from 'lucide-react'
-import type { IssueAssigneeOption, IssueLabelOption } from '@shared/types'
-import { errorMessage } from '@renderer/api/client'
+import {
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type ClipboardEvent,
+  type FormEvent,
+  type KeyboardEvent,
+} from 'react'
+import { Check, ChevronDown, CircleDot, ImagePlus, X } from 'lucide-react'
+import type {
+  IssueAssigneeOption,
+  IssueCreateProgress,
+  IssueImageAttachment,
+  IssueLabelOption,
+} from '@shared/types'
+import {
+  ISSUE_IMAGE_ACCEPT,
+  MAX_ISSUE_IMAGES,
+  defaultIssueImageAlt,
+  detectIssueImageMimeType,
+  formatImageSize,
+  insertImagePlaceholders,
+  issueImagePlaceholder,
+  removeImagePlaceholder,
+  validateIssueImage,
+} from '@shared/issueImages'
+import { errorMessage, useAppEvent } from '@renderer/api/client'
 import { createBranchForIssueDirect } from '@renderer/state/actions/github'
 import { forgeKind, hasIssues, useForge, type ForgeKind } from '@renderer/state/forge'
 import { issueScopeKey, issuesChanged } from '@renderer/state/issueSync'
 import { useRepo, useRepoStore } from '@renderer/state/repoStore'
 import { toast } from '@renderer/state/uiStore'
 import { Button } from '@renderer/ui/Button'
+import { ImagePreviewModal, type ImagePreviewItem } from '@renderer/ui/ImagePreviewModal'
 import { EmptyState, Spinner } from '@renderer/ui/Misc'
 import { cx } from '@renderer/util/cx'
 import { ViewFrame } from './RepoView'
@@ -331,12 +357,35 @@ type ConnectionState =
   | { status: 'ready'; slug: string; login: string }
   | { status: 'unavailable'; reason: string }
 
+interface StagedIssueImage extends IssueImageAttachment {
+  size: number
+  previewUrl: string
+}
+
+const MIME_EXTENSIONS: Record<string, string> = {
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/gif': 'gif',
+  'image/webp': 'webp',
+  'image/svg+xml': 'svg',
+}
+
+function readFileBase64(file: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result).replace(/^data:[^,]*,/, ''))
+    reader.onerror = () => reject(reader.error ?? new Error('The image could not be read.'))
+    reader.readAsDataURL(file)
+  })
+}
+
 export function CreateIssueView() {
   const store = useRepoStore()
   const repoPath = useRepo((state) => state.path)
   const found = useForge(repoPath)
   const forge = hasIssues(found) ? found : null
   const kind = forgeKind(forge)
+  const supportsImages = Boolean(forge?.supportsIssueImages)
 
   const titleId = useId()
   const descId = useId()
@@ -352,6 +401,42 @@ export function CreateIssueView() {
   const [loadingMeta, setLoadingMeta] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [submitError, setSubmitError] = useState('')
+  const [stagedImages, setStagedImages] = useState<StagedIssueImage[]>([])
+  const [imageError, setImageError] = useState('')
+  const [dropping, setDropping] = useState(false)
+  const [previewId, setPreviewId] = useState<string | null>(null)
+  const [uploadProgress, setUploadProgress] = useState<IssueCreateProgress | null>(null)
+
+  const textareaRef = useRef<HTMLTextAreaElement>(null)
+  const fileInputRef = useRef<HTMLInputElement>(null)
+  const stagedImagesRef = useRef<StagedIssueImage[]>([])
+  stagedImagesRef.current = stagedImages
+  const nextImageSeqRef = useRef(0)
+  const pastedImageSeqRef = useRef(0)
+
+  useEffect(() => {
+    return () => {
+      for (const item of stagedImagesRef.current) {
+        URL.revokeObjectURL(item.previewUrl)
+      }
+    }
+  }, [])
+
+  useEffect(() => {
+    for (const item of stagedImagesRef.current) {
+      URL.revokeObjectURL(item.previewUrl)
+    }
+    setStagedImages([])
+    setImageError('')
+    setPreviewId(null)
+    setUploadProgress(null)
+  }, [repoPath])
+
+  useAppEvent('issue:createProgress', (progress) => {
+    if (progress.repoPath === repoPath) {
+      setUploadProgress(progress)
+    }
+  })
 
   useEffect(() => {
     if (found === undefined) {
@@ -416,17 +501,135 @@ export function CreateIssueView() {
     [assignees],
   )
 
+  const stageFiles = async (files: File[]) => {
+    if (!supportsImages || submitting || files.length === 0) return
+    const remainingSlots = MAX_ISSUE_IMAGES - stagedImagesRef.current.length
+    const errors: string[] = []
+    if (remainingSlots <= 0) {
+      setImageError(`At most ${MAX_ISSUE_IMAGES} images can be attached to an issue.`)
+      return
+    }
+    const candidates = files.slice(0, remainingSlots)
+    if (files.length > remainingSlots) {
+      errors.push(`At most ${MAX_ISSUE_IMAGES} images can be attached to an issue.`)
+    }
+
+    const textarea = textareaRef.current
+    const selectionStart = textarea?.selectionStart ?? body.length
+    const selectionEnd = textarea?.selectionEnd ?? selectionStart
+
+    const added: StagedIssueImage[] = []
+    for (const file of candidates) {
+      const mimeType = detectIssueImageMimeType(file.name, file.type)
+      const validationError = validateIssueImage({
+        name: file.name || 'image',
+        mimeType: mimeType ?? '',
+        sizeBytes: file.size,
+      })
+      if (validationError || !mimeType) {
+        errors.push(validationError ?? `${file.name || 'File'}: unsupported image format.`)
+        continue
+      }
+      try {
+        const data = await readFileBase64(file)
+        const id = `img-${++nextImageSeqRef.current}`
+        const ext = MIME_EXTENSIONS[mimeType] ?? 'png'
+        const name =
+          file.name && file.name !== 'image.png'
+            ? file.name
+            : `pasted-image-${++pastedImageSeqRef.current}.${ext}`
+        const alt = defaultIssueImageAlt(name)
+        const previewUrl = URL.createObjectURL(file)
+        added.push({ id, name, mimeType, data, alt, size: file.size, previewUrl })
+      } catch (cause) {
+        errors.push(`${file.name || 'Image'}: ${errorMessage(cause)}`)
+      }
+    }
+
+    if (added.length > 0) {
+      setStagedImages((current) => [...current, ...added])
+      const placeholders = added.map((item) => issueImagePlaceholder(item.id, item.alt ?? 'image'))
+      let nextCursor = selectionEnd
+      setBody((current) => {
+        const result = insertImagePlaceholders(current, selectionStart, selectionEnd, placeholders)
+        nextCursor = result.cursor
+        return result.body
+      })
+      requestAnimationFrame(() => {
+        if (textareaRef.current) {
+          textareaRef.current.focus()
+          textareaRef.current.setSelectionRange(nextCursor, nextCursor)
+        }
+      })
+    }
+
+    setImageError(errors.join(' '))
+  }
+
+  const removeImage = (id: string) => {
+    if (submitting) return
+    const current = stagedImagesRef.current
+    const removed = current.find((item) => item.id === id)
+    const next = current.filter((item) => item.id !== id)
+    if (previewId === id) {
+      const removedIndex = current.findIndex((item) => item.id === id)
+      const replacement = next[removedIndex] ?? next[removedIndex - 1] ?? null
+      setPreviewId(replacement ? replacement.id : null)
+    }
+    if (removed) URL.revokeObjectURL(removed.previewUrl)
+    setStagedImages(next)
+    setBody((text) => removeImagePlaceholder(text, id))
+    setImageError('')
+  }
+
+  const previewItems: ImagePreviewItem[] = stagedImages.map((item) => ({
+    key: item.id,
+    name: item.name,
+    src: item.previewUrl,
+    detail: formatImageSize(item.size),
+  }))
+  const activePreviewIndex = previewId === null ? -1 : previewItems.findIndex((item) => String(item.key) === previewId)
+
+  const handlePaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
+    if (!supportsImages) return
+    const items = [...(event.clipboardData?.items ?? [])]
+    let files = items
+      .filter((item) => item.kind === 'file')
+      .map((item) => item.getAsFile())
+      .filter((file): file is File => file !== null)
+    if (files.length === 0 && event.clipboardData?.files?.length) {
+      files = [...event.clipboardData.files]
+    }
+    if (files.length === 0) return
+    event.preventDefault()
+    void stageFiles(files)
+  }
+
   const submit = async () => {
     const trimmedTitle = title.trim()
     if (!forge || !trimmedTitle || submitting || connection.status !== 'ready') return
     setSubmitting(true)
     setSubmitError('')
+    setImageError('')
+    setUploadProgress(
+      stagedImages.length > 0
+        ? { repoPath, phase: 'uploading', current: 1, total: stagedImages.length, fileName: stagedImages[0].name }
+        : null,
+    )
     try {
+      const images: IssueImageAttachment[] = stagedImages.map(({ id, name, mimeType, data, alt }) => ({
+        id,
+        name,
+        mimeType,
+        data,
+        ...(alt ? { alt } : {}),
+      }))
       const issue = await forge.createIssue(repoPath, {
         title: trimmedTitle,
         body,
         ...(selectedLabels.length > 0 ? { labels: selectedLabels } : {}),
         ...(selectedAssignees.length > 0 ? { assignees: selectedAssignees } : {}),
+        ...(images.length > 0 ? { images } : {}),
       })
       issuesChanged(issueScopeKey(repoPath))
       toast('success', `Issue #${issue.number} created`)
@@ -435,6 +638,7 @@ export function CreateIssueView() {
       }
       store.getState().openView({ kind: 'issue', number: issue.number })
     } catch (cause) {
+      setUploadProgress(null)
       setSubmitError(errorMessage(cause))
       setSubmitting(false)
     }
@@ -468,7 +672,28 @@ export function CreateIssueView() {
         <EmptyState title={`${forge?.words.on ?? 'Issues'} unavailable`}>{connection.reason}</EmptyState>
       ) : (
         <div className="og-create-issue__scroll">
-          <form className="og-create-issue__form" data-testid="create-issue-view" onSubmit={handleSubmit} onKeyDown={handleFormKeyDown}>
+          <form
+            className="og-create-issue__form"
+            data-testid="create-issue-view"
+            onSubmit={handleSubmit}
+            onKeyDown={handleFormKeyDown}
+            onDragOver={(event) => {
+              if (!supportsImages || submitting) return
+              if (!event.dataTransfer.types.includes('Files')) return
+              event.preventDefault()
+              event.dataTransfer.dropEffect = 'copy'
+              setDropping(true)
+            }}
+            onDragLeave={(event) => {
+              if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDropping(false)
+            }}
+            onDrop={(event) => {
+              setDropping(false)
+              if (!supportsImages || submitting || !event.dataTransfer.files.length) return
+              event.preventDefault()
+              void stageFiles([...event.dataTransfer.files])
+            }}
+          >
             <div className="og-field">
               <div className="og-create-issue__label-row">
                 <label className="og-create-issue__label" htmlFor={titleId}>
@@ -496,16 +721,97 @@ export function CreateIssueView() {
               <label className="og-create-issue__label" htmlFor={descId}>
                 Description
               </label>
-              <textarea
-                id={descId}
-                className="og-textarea og-create-issue__textarea"
-                placeholder="Enter a description"
-                rows={8}
-                value={body}
-                onChange={(event) => setBody(event.target.value)}
-                disabled={submitting}
-                data-testid="create-issue-description-input"
-              />
+              {supportsImages ? (
+                <div className={cx('og-create-issue__composer', dropping && 'og-create-issue__composer--dropping')}>
+                  <textarea
+                    ref={textareaRef}
+                    id={descId}
+                    className="og-textarea og-create-issue__textarea"
+                    placeholder="Enter a description (paste, drop, or attach images)"
+                    rows={8}
+                    value={body}
+                    onChange={(event) => setBody(event.target.value)}
+                    onPaste={handlePaste}
+                    disabled={submitting}
+                    data-testid="create-issue-description-input"
+                  />
+                  {stagedImages.length > 0 && (
+                    <div className="og-create-issue__images" data-testid="create-issue-images">
+                      {stagedImages.map((item) => (
+                        <span key={item.id} className="og-create-issue__image-chip" data-testid="create-issue-image-chip">
+                          <button
+                            type="button"
+                            className="og-create-issue__image-trigger"
+                            aria-label={`Preview ${item.name}`}
+                            data-tip={`Preview ${item.name}`}
+                            data-testid="create-issue-image-preview"
+                            onClick={() => setPreviewId(item.id)}
+                          >
+                            <img className="og-create-issue__image-thumb" src={item.previewUrl} alt="" />
+                            <span className="og-create-issue__image-name og-truncate">{item.name}</span>
+                            <span className="og-create-issue__image-size">{formatImageSize(item.size)}</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="og-create-issue__image-remove"
+                            aria-label={`Remove ${item.name}`}
+                            disabled={submitting}
+                            data-testid="create-issue-image-remove"
+                            onClick={() => removeImage(item.id)}
+                          >
+                            <X aria-hidden />
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                  <div className="og-create-issue__composer-bar">
+                    <input
+                      ref={fileInputRef}
+                      type="file"
+                      multiple
+                      accept={ISSUE_IMAGE_ACCEPT}
+                      hidden
+                      data-testid="create-issue-image-input"
+                      onChange={(event) => {
+                        void stageFiles([...(event.target.files ?? [])])
+                        event.target.value = ''
+                      }}
+                    />
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      disabled={submitting}
+                      data-testid="create-issue-attach-image"
+                      onClick={() => fileInputRef.current?.click()}
+                    >
+                      <ImagePlus className="og-btn__icon" aria-hidden />
+                      <span>Attach images</span>
+                    </Button>
+                    <span className="og-create-issue__composer-hint">
+                      Paste, drop, or select PNG, JPG, GIF, WebP, or SVG (max 10 MB)
+                    </span>
+                  </div>
+                </div>
+              ) : (
+                <textarea
+                  ref={textareaRef}
+                  id={descId}
+                  className="og-textarea og-create-issue__textarea"
+                  placeholder="Enter a description"
+                  rows={8}
+                  value={body}
+                  onChange={(event) => setBody(event.target.value)}
+                  disabled={submitting}
+                  data-testid="create-issue-description-input"
+                />
+              )}
+              {imageError && (
+                <div className="og-error-text" role="alert" data-testid="create-issue-image-error">
+                  {imageError}
+                </div>
+              )}
             </div>
 
             {forge?.supportsIssueLabels && (
@@ -548,6 +854,17 @@ export function CreateIssueView() {
               <span>Create a Branch for This Issue</span>
             </label>
 
+            {submitting && uploadProgress && (
+              <div className="og-create-issue__progress" role="status" aria-live="polite" data-testid="create-issue-upload-progress">
+                <Spinner />
+                <span>
+                  {uploadProgress.phase === 'uploading'
+                    ? `Uploading image ${uploadProgress.current} of ${uploadProgress.total}${uploadProgress.fileName ? ` (${uploadProgress.fileName})` : ''}…`
+                    : 'Creating issue…'}
+                </span>
+              </div>
+            )}
+
             {submitError && (
               <div className="og-error-text" role="alert" data-testid="create-issue-error">
                 {submitError}
@@ -571,7 +888,7 @@ export function CreateIssueView() {
                 disabled={submitting || !title.trim() || connection.status !== 'ready'}
                 data-testid="create-issue-submit"
               >
-                {submitting ? 'Creating…' : 'Create issue'}
+                {submitting ? (uploadProgress?.phase === 'uploading' ? 'Uploading…' : 'Creating…') : 'Create issue'}
               </Button>
             </div>
 
@@ -583,6 +900,18 @@ export function CreateIssueView() {
             </div>
           </form>
         </div>
+      )}
+      {activePreviewIndex >= 0 && (
+        <ImagePreviewModal
+          items={previewItems}
+          activeIndex={activePreviewIndex}
+          onSelect={(index) => {
+            const next = previewItems[index]
+            if (next) setPreviewId(String(next.key))
+          }}
+          onClose={() => setPreviewId(null)}
+          onRemove={submitting ? undefined : (item) => removeImage(String(item.key))}
+        />
       )}
     </ViewFrame>
   )

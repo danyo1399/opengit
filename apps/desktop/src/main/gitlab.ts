@@ -6,10 +6,22 @@
  * GitLab API's entities hold, under the API's own names.
  */
 import { execFile } from 'node:child_process'
+import { promises as fs } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { logProcess } from './log'
 import * as core from '@opengit/core/git'
 import type { GitLabApi } from '../shared/api'
-import type { ForgeConnection, Issue, IssueAssigneeOption, IssueDetails, IssueLabelOption, PullRequest, PullRequestCollaborator, UpdateIssueInput } from '../shared/types'
+import type { ForgeConnection, Issue, IssueAssigneeOption, IssueCreateProgress, IssueDetails, IssueLabelOption, PullRequest, PullRequestCollaborator, UpdateIssueInput } from '../shared/types'
+import {
+  MAX_ISSUE_IMAGES,
+  defaultIssueImageAlt,
+  detectIssueImageMimeType,
+  embedUploadedIssueImages,
+  sanitizeIssueImageFilename,
+  uniqueIssueImageFilename,
+  validateIssueImage,
+} from '../shared/issueImages'
 import { gitlabHostOf, gitlabRepo, mergeRequestListArgs, type GitLabQuery } from '../shared/gitlab'
 import { findExecutable } from './tooling'
 import { gathered } from './concurrency'
@@ -251,15 +263,66 @@ export function issueUpdateCalls(
   return calls
 }
 
+/** Build `glab api` arguments to upload a file to a GitLab project's Markdown uploads endpoint. Pure. */
+export function gitlabUploadArgs(repo: string, filePath: string): string[] {
+  const host = gitlabHostOf(repo)
+  const projectPath = repo.replace(/^https?:\/\/[^/]+\//, '')
+  return [
+    'api',
+    ...(host && host !== 'gitlab.com' ? ['--hostname', host] : []),
+    '--method',
+    'POST',
+    `projects/${encodeURIComponent(projectPath)}/uploads`,
+    '--form',
+    `file=@${filePath}`,
+  ]
+}
+
+/** Extract the uploaded asset URL from GitLab's `POST /projects/:id/uploads` JSON response. Pure. */
+export function parseGitLabUploadUrl(stdout: string): string {
+  let parsed: { url?: unknown; full_path?: unknown; markdown?: unknown } | null = null
+  try {
+    parsed = JSON.parse(stdout) as { url?: unknown; full_path?: unknown; markdown?: unknown }
+  } catch {
+    parsed = null
+  }
+  if (typeof parsed?.url === 'string' && parsed.url.trim()) return parsed.url.trim()
+  if (typeof parsed?.full_path === 'string' && parsed.full_path.trim()) return parsed.full_path.trim()
+  if (typeof parsed?.markdown === 'string') {
+    const match = /!\[[^\]]*\]\(([^)]+)\)/.exec(parsed.markdown)
+    if (match?.[1]?.trim()) return match[1].trim()
+  }
+  throw new Error('GitLab did not return an upload URL for the image.')
+}
+
+/** Resolve project-relative GitLab upload URLs (`/uploads/...` or `/-/project/.../uploads/...`) to absolute URLs using the issue's `web_url`. Pure. */
+export function resolveGitLabUploadUrls(markdown: string, webUrl: string): string {
+  if (!markdown || !markdown.includes('/uploads/')) return markdown
+  const match = /^(https?:\/\/[^/]+)(\/.+?)(?:\/-\/|$)/.exec(webUrl)
+  if (!match) return markdown
+  const origin = match[1]
+  const projectBase = `${origin}${match[2]}`
+  return markdown.replace(/(\]\()(\/(?:-\/project\/[^/\s)]+\/)?uploads\/[^)\s]+)(\))/g, (_whole, open: string, pathPart: string, close: string) => {
+    const resolved = pathPart.startsWith('/-/project/') ? `${origin}${pathPart}` : `${projectBase}${pathPart}`
+    return `${open}${resolved}${close}`
+  })
+}
+
 /** An issue with what it says and what was said about it, for `login`. GitLab's own bookkeeping notes are left out, as they are in the discussion. */
 export function toIssueDetails(issue: GitLabIssue, login: string): IssueDetails {
   const notes = issue.Notes ?? issue.notes ?? []
+  const webUrl = issue.web_url ?? ''
   return {
     ...toIssue(issue),
-    body: issue.description ?? '',
+    body: resolveGitLabUploadUrls(issue.description ?? '', webUrl),
     comments: notes
       .filter((note) => !note.system && typeof note.body === 'string')
-      .map((note) => ({ author: note.author?.username ?? 'unknown', createdAt: when(note.created_at), body: note.body, url: issue.web_url + '#note_' + note.id })),
+      .map((note) => ({
+        author: note.author?.username ?? 'unknown',
+        createdAt: when(note.created_at),
+        body: resolveGitLabUploadUrls(note.body, webUrl),
+        url: webUrl + '#note_' + note.id,
+      })),
     isAuthor: issue.author?.username === login,
     isAssignee: usernames(issue.assignees).includes(login),
   }
@@ -352,7 +415,12 @@ async function connect(repoPath: string): Promise<ForgeConnection & { repo: stri
   return { ready: true, reason: '', slug: found.repo, login, repo: found.repo }
 }
 
-export function createGitLabApi(): GitLabApi {
+export interface GitLabContext {
+  /** Told of image upload and creation progress when creating an issue. */
+  onIssueCreateProgress?: (progress: IssueCreateProgress) => void
+}
+
+export function createGitLabApi(context: GitLabContext = {}): GitLabApi {
   /** The repository on GitLab and the user signed in there, or why not. */
   const connected = async (repoPath: string): Promise<{ repo: string; login: string }> => {
     const connection = await connect(repoPath)
@@ -419,6 +487,48 @@ export function createGitLabApi(): GitLabApi {
 
     async createIssue(repoPath, input) {
       const { repo } = await connected(repoPath)
+      const images = input.images ?? []
+      let description = input.body
+      if (images.length > 0) {
+        if (images.length > MAX_ISSUE_IMAGES) {
+          throw new Error(`At most ${MAX_ISSUE_IMAGES} images can be attached to an issue.`)
+        }
+        const decoded: { id: string; name: string; mimeType: string; bytes: Buffer; alt: string }[] = []
+        for (const image of images) {
+          const bytes = Buffer.from(image.data, 'base64')
+          const mimeType = detectIssueImageMimeType(image.name, image.mimeType)
+          const validationError = validateIssueImage({ name: image.name, mimeType: mimeType ?? '', sizeBytes: bytes.byteLength })
+          if (validationError || !mimeType) {
+            throw new Error(validationError ?? 'Unsupported image format.')
+          }
+          decoded.push({
+            id: image.id,
+            name: image.name,
+            mimeType,
+            bytes,
+            alt: image.alt?.trim() || defaultIssueImageAlt(image.name),
+          })
+        }
+        const tempDir = await fs.mkdtemp(join(tmpdir(), 'opengit-issue-images-'))
+        try {
+          const usedNames = new Set<string>()
+          const uploaded: { id: string; alt: string; url: string }[] = []
+          for (let index = 0; index < decoded.length; index++) {
+            const item = decoded[index]
+            context.onIssueCreateProgress?.({ repoPath, phase: 'uploading', current: index + 1, total: decoded.length, fileName: item.name })
+            const fileName = uniqueIssueImageFilename(sanitizeIssueImageFilename(item.name, item.mimeType), usedNames)
+            const filePath = join(tempDir, fileName)
+            await fs.writeFile(filePath, item.bytes)
+            const result = await glab(gitlabUploadArgs(repo, filePath))
+            const url = parseGitLabUploadUrl(result.stdout)
+            uploaded.push({ id: item.id, alt: item.alt, url })
+          }
+          description = embedUploadedIssueImages(input.body, uploaded)
+          context.onIssueCreateProgress?.({ repoPath, phase: 'creating', current: decoded.length, total: decoded.length })
+        } finally {
+          await fs.rm(tempDir, { recursive: true, force: true }).catch(() => undefined)
+        }
+      }
       const output = await glab([
         'issue',
         'create',
@@ -427,7 +537,7 @@ export function createGitLabApi(): GitLabApi {
         '--title',
         input.title,
         '--description',
-        input.body,
+        description,
         ...(input.labels?.length ? ['--label', input.labels.join(',')] : []),
         ...(input.assignees?.length ? ['--assignee', input.assignees.join(',')] : []),
         '--yes',
