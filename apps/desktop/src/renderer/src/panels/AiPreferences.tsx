@@ -275,12 +275,19 @@ function ProviderCard({
     setFetchStatus('')
     try {
       const fetched = await api.ai.fetchModels(provider)
+      // The settings can change while the request is in flight; compare and merge against
+      // the latest state, never the snapshot this card rendered with.
+      const known = () =>
+        new Set(
+          (useApp.getState().settings.ai.providers.find((item) => item.id === provider.id)?.models ?? provider.models).map(
+            (model) => model.id.trim(),
+          ),
+        )
       if (fetched.length === 0) {
         setFetchStatus('The endpoint listed no models.')
         return
       }
-      const known = new Set(provider.models.map((model) => model.id.trim()))
-      const additions = fetched.filter((model) => !known.has(model.id))
+      const additions = fetched.filter((model) => !known().has(model.id))
       if (additions.length === 0) {
         setFetchStatus(`All ${fetched.length} listed ${fetched.length === 1 ? 'model' : 'models'} are already added.`)
         return
@@ -314,8 +321,22 @@ function ProviderCard({
         }),
       })
       if (!result) return
-      const chosen = additions.filter((model) => result.ids.includes(model.id))
-      onChange({ ...provider, models: [...provider.models, ...chosen] })
+      // Merge into the provider as it is now, by id: edits made while the picker was open
+      // survive, and a provider removed mid-fetch is not written back at another's index.
+      const latest = useApp.getState().settings.ai
+      const current = latest.providers.find((item) => item.id === provider.id)
+      if (!current) {
+        setFetchStatus(`${provider.name} was removed while its models were being fetched; nothing was added.`)
+        return
+      }
+      const alreadyKnown = known()
+      const chosen = additions.filter((model) => result.ids.includes(model.id) && !alreadyKnown.has(model.id))
+      if (chosen.length === 0) {
+        setFetchStatus('Those models were already added while the list was open.')
+        return
+      }
+      const providers = latest.providers.map((item) => (item.id === provider.id ? { ...item, models: [...item.models, ...chosen] } : item))
+      void useApp.getState().updateSettings({ ai: { providers } })
       setFetchStatus(`Added ${chosen.length} ${chosen.length === 1 ? 'model' : 'models'}.`)
     } catch (cause) {
       setFetchStatus(errorMessage(cause))

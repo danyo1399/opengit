@@ -539,13 +539,22 @@ export function createAiApi(context: AiContext): AiApi {
     async fetchModels(provider) {
       const baseUrl = provider.baseUrl?.trim()
       if (!baseUrl) throw new Error('This provider has no base URL to ask for its model list.')
-      const headers: Record<string, string> = { accept: 'application/json', ...provider.headers }
+      // Built with Headers so case-insensitive keys: a custom header replaces a derived
+      // one (and vice versa) instead of joining into a single comma-merged duplicate.
+      const headers = new Headers()
+      headers.set('accept', 'application/json')
+      for (const [key, value] of Object.entries(provider.headers ?? {})) headers.set(key, value)
       const apiKey = provider.apiKey.trim()
       if (apiKey) {
-        if (provider.api === 'anthropic-messages') headers['x-api-key'] = apiKey
-        else headers.authorization = `Bearer ${apiKey}`
+        if (provider.api === 'anthropic-messages') {
+          if (!headers.has('x-api-key')) headers.set('x-api-key', apiKey)
+        } else if (!headers.has('authorization')) {
+          headers.set('authorization', `Bearer ${apiKey}`)
+        }
       }
-      if (provider.api === 'anthropic-messages') headers['anthropic-version'] = '2023-06-01'
+      if (provider.api === 'anthropic-messages' && !headers.has('anthropic-version')) {
+        headers.set('anthropic-version', '2023-06-01')
+      }
       let response: Response
       try {
         response = await fetch(modelsEndpointUrl(baseUrl, provider.api), {

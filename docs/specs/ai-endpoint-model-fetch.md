@@ -33,7 +33,7 @@ Nearly every endpoint that speaks one of the supported wire formats exposes its 
 - **FR-1** — The add-custom-endpoint dialog's Model ID field is optional. An endpoint added without a model ID is saved with no models, and the provider card reports that at least one model is needed until one is added or fetched.
 - **FR-2** — A custom endpoint with a base URL shows a **Fetch models** button beside **Add model** in its card. The button is disabled while a fetch is in flight.
 - **FR-3** — Fetching performs `GET {baseUrl}/models` for the OpenAI-compatible protocols and `GET {baseUrl}/v1/models` for the Anthropic Messages protocol; a base URL that already ends in `/v1` is not versioned twice.
-- **FR-4** — The request authenticates as the endpoint's wire protocol dictates: `Authorization: Bearer <key>` for the OpenAI-compatible forms, `x-api-key` plus an `anthropic-version` header for the Anthropic form; the provider's custom headers are sent along. Requests carry a bounded timeout.
+- **FR-4** — The request authenticates as the endpoint's wire protocol dictates: `Authorization: Bearer <key>` for the OpenAI-compatible forms, `x-api-key` plus an `anthropic-version` header for the Anthropic form; the provider's custom headers are sent along. Header merging is case-insensitive and never duplicates a header: a custom header of the same name replaces the derived one. Requests carry a bounded timeout.
 - **FR-5** — Models are read from the response's `data` array by `id` (with `display_name` or `name` as an optional display name). Entries without a usable id are dropped and duplicate ids are kept once.
 - **FR-6** — When the fetch finds models the provider does not have yet, a picker dialog lists them — none pre-selected — with a filter box that narrows the list by id or display name, so endpoints serving hundreds of models stay usable. "Add selected" requires at least one selection; cancelling adds nothing.
 - **FR-7** — The selected models are added to the provider's model list without displacing models already added. A fetched model defaults to accepting images.
@@ -43,6 +43,7 @@ Nearly every endpoint that speaks one of the supported wire formats exposes its 
 
 - The main-process `AiApi` gains `fetchModels(provider)`, implemented as a plain HTTP request in `apps/desktop/src/main/ai.ts` (no model call, no runtime involvement). `modelsEndpointUrl` and `parseFetchedModel` are exported for unit testing.
 - The renderer's provider card opens the picker (a filter input plus one checkbox per not-yet-added model, built from the dialog form's existing field system) and merges the chosen models into the saved provider configuration; nothing about the pi backend changes, since fetched models become ordinary custom models.
+- The merge reads the latest settings at both decision points (fetch resolution and picker submit) and matches the provider by id, not by its stale render-time snapshot or array index: edits made while the request or picker was open survive, and a provider removed mid-fetch is reported instead of written back at another provider's index.
 
 ## Tests
 

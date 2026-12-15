@@ -1705,6 +1705,21 @@ describe('fetching the model list from an endpoint', () => {
     await expect(api.fetchModels(customProvider({ baseUrl: '   ' }))).rejects.toThrow(/base URL/i)
   })
 
+  it('lets a custom header in any casing replace the derived auth header instead of joining it', async () => {
+    const endpoint = modelsEndpoint(() => ({ body: JSON.stringify({ data: [{ id: 'a' }] }) }))
+    const baseUrl = await endpoint.start()
+    const api = makeApi()
+    // Capitalised custom headers must not duplicate the lower-cased derived ones.
+    await api.fetchModels(
+      customProvider({ baseUrl, apiKey: 'sk-key', headers: { Authorization: 'Bearer custom', 'Anthropic-Version': '2023-06-01' } }),
+    )
+    expect(endpoint.seen[0].headers.authorization).toBe('Bearer custom')
+    expect(endpoint.seen[0].headers['anthropic-version']).toBe('2023-06-01')
+    // With no key of its own, the custom header still goes out as written.
+    await api.fetchModels(customProvider({ baseUrl, apiKey: '', headers: { Authorization: 'Bearer custom' } }))
+    expect(endpoint.seen[1].headers.authorization).toBe('Bearer custom')
+  })
+
   it('says so when the endpoint is unreachable', async () => {
     const api = makeApi()
     await expect(api.fetchModels(customProvider({ baseUrl: 'http://127.0.0.1:1/v1' }))).rejects.toThrow(/could not be reached/)
