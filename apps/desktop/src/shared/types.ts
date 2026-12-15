@@ -226,7 +226,9 @@ export interface AppSettings {
   contextLines: number
   defaultPull: 'merge' | 'rebase'
   autoFetch: boolean
+  /** Minutes between automatic fetches; one of the choices the preferences offer. */
   autoFetchInterval: number
+  /** Add `--prune` to fetches that consult this setting, removing remote-tracking refs gone from the server. */
   pruneOnFetch: boolean
   graph: GraphSettings
   /** Id of the terminal app to open, empty for the system default, or `custom`. */

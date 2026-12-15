@@ -273,7 +273,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   contextLines: 3,
   defaultPull: 'merge',
   autoFetch: true,
-  autoFetchInterval: 60,
+  autoFetchInterval: 5,
   pruneOnFetch: false,
   graph: {
     showRemoteBranches: true,
