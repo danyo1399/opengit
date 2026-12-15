@@ -15,7 +15,7 @@ import { applyAiPromptOverrides } from '../shared/aiPrompts'
 import type { AgentSessionMeta, AiApi } from '../shared/api'
 import { boundAiSummary, buildIssueSummaryRequest } from '../shared/issueAssign'
 import { isAiConfigured } from '../shared/settings'
-import type { AiConfidence, AiConflictProposal, AiHunkProposal, AiModelRef, AiSettings, AppSettings } from '../shared/types'
+import type { AiConfidence, AiConflictProposal, AiCustomModel, AiHunkProposal, AiModelRef, AiProviderConfig, AiSettings, AppSettings } from '../shared/types'
 import type { AiBackend } from './aiBackend'
 import { attachDiff3Bases, computeDiff3Blocks, formatBaseContext, formatOperationContext, gatherMergeContext } from './mergeAi'
 
@@ -25,6 +25,7 @@ const MAX_UNTRACKED_FILES = 20
 const MAX_UNTRACKED_FILE_BYTES = 4_000
 const TIMEOUT_MS = 90_000
 const TASK_TIMEOUT_MS = 180_000
+const FETCH_MODELS_TIMEOUT_MS = 15_000
 
 export interface AiContext {
   backend: AiBackend
@@ -393,6 +394,28 @@ export function fallbackSessionMeta(
   return { sessionName, branchName: uniqueBranchName(branchStem, existingBranches) }
 }
 
+/**
+ * The models endpoint path for a provider's wire format. OpenAI-compatible
+ * endpoints serve it at `{baseUrl}/models`; Anthropic at `{baseUrl}/v1/models`
+ * (unless the base URL already ends in `/v1`).
+ */
+export function modelsEndpointUrl(baseUrl: string, api: AiProviderConfig['api']): string {
+  const base = baseUrl.trim().replace(/\/+$/, '')
+  const anthropic = api === 'anthropic-messages'
+  if (anthropic && /\/v1$/.test(base)) return `${base}/models`
+  return anthropic ? `${base}/v1/models` : `${base}/models`
+}
+
+/** Normalize one entry of a models listing into a custom model, or null when it carries no usable id. */
+export function parseFetchedModel(entry: unknown): AiCustomModel | null {
+  if (!entry || typeof entry !== 'object') return null
+  const item = entry as Record<string, unknown>
+  const id = typeof item.id === 'string' ? item.id.trim() : ''
+  if (!id) return null
+  const displayName = typeof item.display_name === 'string' ? item.display_name.trim() : typeof item.name === 'string' ? item.name.trim() : ''
+  return { id, ...(displayName && displayName !== id ? { name: displayName } : {}), images: true }
+}
+
 /** Parse the JSON returned by the AI model, falling back cleanly per field when malformed. */
 export function parseAgentSessionMeta(
   raw: string,
@@ -512,6 +535,43 @@ export function createAiApi(context: AiContext): AiApi {
     listCatalogProviders: () => context.backend.listCatalogProviders(),
 
     listModels: () => context.backend.listAvailableModels(),
+
+    async fetchModels(provider) {
+      const baseUrl = provider.baseUrl?.trim()
+      if (!baseUrl) throw new Error('This provider has no base URL to ask for its model list.')
+      const headers: Record<string, string> = { accept: 'application/json', ...provider.headers }
+      const apiKey = provider.apiKey.trim()
+      if (apiKey) {
+        if (provider.api === 'anthropic-messages') headers['x-api-key'] = apiKey
+        else headers.authorization = `Bearer ${apiKey}`
+      }
+      if (provider.api === 'anthropic-messages') headers['anthropic-version'] = '2023-06-01'
+      let response: Response
+      try {
+        response = await fetch(modelsEndpointUrl(baseUrl, provider.api), {
+          headers,
+          signal: AbortSignal.timeout(FETCH_MODELS_TIMEOUT_MS),
+        })
+      } catch (error) {
+        const cause = error instanceof Error ? error.cause : undefined
+        const detail = cause instanceof Error ? cause.message : error instanceof Error ? error.message : String(error)
+        throw new Error(`The AI endpoint could not be reached: ${detail}`)
+      }
+      if (!response.ok) {
+        throw new Error(`The endpoint answered ${response.status} ${response.statusText || ''}`.trim() + ` when listing models.`)
+      }
+      let parsed: unknown
+      try {
+        parsed = await response.json()
+      } catch {
+        throw new Error('The endpoint did not return a model list as JSON.')
+      }
+      const data = parsed && typeof parsed === 'object' && Array.isArray((parsed as { data?: unknown }).data) ? (parsed as { data: unknown[] }).data : []
+      const models = data.map(parseFetchedModel).filter((model): model is AiCustomModel => model !== null)
+      // De-duplicate by id, keeping the first occurrence.
+      const seen = new Set<string>()
+      return models.filter((model) => (seen.has(model.id) ? false : (seen.add(model.id), true)))
+    },
 
     async updateSettings(ai) {
       const settings = await context.loadSettings()

@@ -69,6 +69,8 @@ import type {
   CheckoutSummary,
   AiCatalogProvider,
   AiConflictProposal,
+  AiCustomModel,
+  AiProviderConfig,
   AiModelRef,
   AiPromptFeatureKey,
   AiReasoningEffort,
@@ -715,6 +717,11 @@ export interface AiApi {
   listCatalogProviders(): Promise<AiCatalogProvider[]>
   /** All models currently usable from the app's configured providers. */
   listModels(): Promise<AgentModelInfo[]>
+  /**
+   * Lists the models an endpoint offers by asking it (GET {baseUrl}/models),
+   * so the user never has to remember a model ID. Used from Preferences › AI.
+   */
+  fetchModels(provider: AiProviderConfig): Promise<AiCustomModel[]>
   updateSettings(settings: AiSettings): Promise<void>
   /** Sends a tiny request to verify the configured model (or a specific model) and credentials. */
   test(model?: AiModelRef): Promise<{ ok: boolean; message: string }>

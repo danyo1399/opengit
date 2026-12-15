@@ -5,12 +5,12 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { parseConflicts } from '@opengit/core'
-import { createAiApi, fallbackSessionMeta, ISSUE_SUMMARY_SYSTEM, matchEndOf, parseAgentSessionMeta, parseConflictProposal, sanitizeBranchName, unfence } from '../src/main/ai'
+import { createAiApi, fallbackSessionMeta, ISSUE_SUMMARY_SYSTEM, matchEndOf, modelsEndpointUrl, parseAgentSessionMeta, parseConflictProposal, sanitizeBranchName, unfence } from '../src/main/ai'
 import { createPiBackend } from '../src/main/piBackend'
 import { applyAiPromptOverrides, formatAiCustomInstructions, hasPromptPreset, togglePromptPreset } from '../src/shared/aiPrompts'
 import { MAX_AI_SUMMARY_CHARS } from '../src/shared/issueAssign'
 import { DEFAULT_SETTINGS } from '../src/shared/settings'
-import type { AiSettings } from '../src/shared/types'
+import type { AiProviderConfig, AiSettings } from '../src/shared/types'
 
 const cleanups: (() => Promise<void>)[] = []
 
@@ -1603,5 +1603,110 @@ describe('summarizeIssue', () => {
     if (failResult.status === 'failed') {
       expect(failResult.reason.length).toBeGreaterThan(0)
     }
+  })
+})
+
+describe('fetching the model list from an endpoint', () => {
+  function modelsEndpoint(handler: (req: { url: string; headers: Record<string, string | string[] | undefined> }) => { status?: number; body: string }) {
+    const seen: { url: string; headers: Record<string, string | string[] | undefined> }[] = []
+    const server = createServer((request, response) => {
+      const info = { url: request.url ?? '', headers: request.headers }
+      seen.push(info)
+      const result = handler(info)
+      response.writeHead(result.status ?? 200, { 'content-type': 'application/json' })
+      response.end(result.body)
+    })
+    return {
+      server,
+      seen,
+      async start() {
+        await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+        const { port } = server.address() as { port: number }
+        cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())))
+        return `http://127.0.0.1:${port}`
+      },
+    }
+  }
+
+  const makeApi = () =>
+    createAiApi({
+      backend: {} as never,
+      loadSettings: async () => DEFAULT_SETTINGS,
+      saveSettings: async () => {},
+    })
+
+  const customProvider = (overrides: Partial<AiProviderConfig> = {}): AiProviderConfig => ({
+    id: 'local',
+    name: 'Local',
+    kind: 'custom',
+    enabled: true,
+    api: 'openai-completions',
+    baseUrl: '',
+    apiKey: '',
+    models: [],
+    ...overrides,
+  })
+
+  it('lists OpenAI-compatible models from GET {baseUrl}/models and sends the key as a bearer token', async () => {
+    const endpoint = modelsEndpoint(() => ({
+      body: JSON.stringify({ object: 'list', data: [{ id: 'llama3.1', object: 'model' }, { id: 'qwen3-coder', object: 'model', owned_by: 'local' }] }),
+    }))
+    const baseUrl = await endpoint.start()
+    const api = makeApi()
+    const models = await api.fetchModels(customProvider({ baseUrl, apiKey: 'sk-test', headers: { 'x-tenant': 'dev' } }))
+    expect(models).toEqual([
+      { id: 'llama3.1', images: true },
+      { id: 'qwen3-coder', images: true },
+    ])
+    expect(endpoint.seen[0].url).toBe('/models')
+    expect(endpoint.seen[0].headers.authorization).toBe('Bearer sk-test')
+    expect(endpoint.seen[0].headers['x-tenant']).toBe('dev')
+  })
+
+  it('lists Anthropic models from GET {baseUrl}/v1/models with the Anthropic auth headers', async () => {
+    const endpoint = modelsEndpoint(() => ({
+      body: JSON.stringify({ data: [{ id: 'claude-sonnet-4-5', display_name: 'Claude Sonnet 4.5', type: 'model' }] }),
+    }))
+    const baseUrl = await endpoint.start()
+    const api = makeApi()
+    const models = await api.fetchModels(customProvider({ baseUrl, api: 'anthropic-messages', apiKey: 'sk-ant-test' }))
+    expect(models).toEqual([{ id: 'claude-sonnet-4-5', name: 'Claude Sonnet 4.5', images: true }])
+    expect(endpoint.seen[0].url).toBe('/v1/models')
+    expect(endpoint.seen[0].headers['x-api-key']).toBe('sk-ant-test')
+    expect(endpoint.seen[0].headers['anthropic-version']).toBe('2023-06-01')
+  })
+
+  it('treats a base URL that already ends in /v1 as the versioned root', () => {
+    expect(modelsEndpointUrl('http://localhost:11434/v1/', 'openai-completions')).toBe('http://localhost:11434/v1/models')
+    expect(modelsEndpointUrl('http://localhost:11434', 'openai-responses')).toBe('http://localhost:11434/models')
+    expect(modelsEndpointUrl('https://api.example.com', 'anthropic-messages')).toBe('https://api.example.com/v1/models')
+    expect(modelsEndpointUrl('https://gateway.example.com/v1', 'anthropic-messages')).toBe('https://gateway.example.com/v1/models')
+  })
+
+  it('de-duplicates ids, drops entries without one, and reports a clean error when the endpoint fails', async () => {
+    let status = 200
+    const endpoint = modelsEndpoint(({ url }) => {
+      if (url !== '/models') return { status: 404, body: '{}' }
+      if (status !== 200) return { status, body: '{"error":"no"}' }
+      return {
+        body: JSON.stringify({
+          data: [{ id: 'a' }, { id: 'a', display_name: 'A again' }, { id: ' b ' }, { name: 'no id' }, 'junk', { id: '  ' }],
+        }),
+      }
+    })
+    const baseUrl = await endpoint.start()
+    const api = makeApi()
+    expect(await api.fetchModels(customProvider({ baseUrl }))).toEqual([
+      { id: 'a', images: true },
+      { id: 'b', images: true },
+    ])
+    status = 401
+    await expect(api.fetchModels(customProvider({ baseUrl }))).rejects.toThrow(/401/)
+    await expect(api.fetchModels(customProvider({ baseUrl: '   ' }))).rejects.toThrow(/base URL/i)
+  })
+
+  it('says so when the endpoint is unreachable', async () => {
+    const api = makeApi()
+    await expect(api.fetchModels(customProvider({ baseUrl: 'http://127.0.0.1:1/v1' }))).rejects.toThrow(/could not be reached/)
   })
 })

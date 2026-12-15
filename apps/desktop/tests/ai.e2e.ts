@@ -122,20 +122,30 @@ describe('AI assistance', () => {
       await page.locator('.og-pref__nav').getByRole('button', { name: 'AI', exact: true }).click()
       await page.getByTestId('preferences-ai').waitFor()
 
-      // Add a custom endpoint via the dialog.
+      // Add a custom endpoint via the dialog, leaving the model ID to the fetch.
       await page.getByTestId('ai-add-custom').click()
       const customDialog = page.getByRole('dialog')
       await customDialog.getByLabel('Name').fill('Local Server')
       await customDialog.getByLabel('Base URL').fill(endpoint.url)
-      await customDialog.getByLabel('Model ID').fill('local-model')
       await customDialog.getByRole('button', { name: 'Add endpoint' }).click()
 
       await page.getByTestId('ai-provider-local-server').waitFor()
-      await expect.poll(() => page.getByTestId('ai-default-model').inputValue()).toBe('local-server/local-model')
+      // The model IDs are fetched from the endpoint, not remembered; the fetch lists them for picking.
+      await page.getByTestId('ai-fetch-models-local-server').click()
+      const pickerDialog = page.getByRole('dialog')
+      await pickerDialog.getByRole('heading', { name: 'Choose models to add' }).waitFor()
+      // Nothing is pre-selected: submitting without a choice is refused, and a handful is picked.
+      await pickerDialog.getByRole('button', { name: 'Add selected' }).click()
+      await pickerDialog.getByText('Select at least one model.').waitFor()
+      await pickerDialog.getByRole('checkbox', { name: 'stand-in' }).check()
+      await pickerDialog.getByRole('button', { name: 'Add selected' }).click()
+      await page.getByTestId('ai-fetch-status-local-server').getByText('Added 1 model.').waitFor()
+      await page.getByTestId('ai-default-model').selectOption('local-server/stand-in')
+      await expect.poll(() => page.getByTestId('ai-default-model').inputValue()).toBe('local-server/stand-in')
 
       // Test the connection directly from Preferences › AI.
       await page.getByTestId('ai-test-default').click()
-      await page.getByTestId('ai-test-status').getByText('Connected to local-model: OK').waitFor()
+      await page.getByTestId('ai-test-status').getByText('Connected to stand-in: OK').waitFor()
 
       // Also add a built-in catalog provider and verify its bundled models become selectable.
       await page.getByTestId('ai-add-provider').click()
@@ -151,7 +161,7 @@ describe('AI assistance', () => {
       // Switch back to the repository tab and open Agent chat: the configured model is ready immediately.
       await page.locator('[data-tab-id^="repo:"]').first().click()
       await page.getByTestId('toolbar-chat').click()
-      await expect.poll(() => page.getByTestId('chat-model').inputValue()).toBe('local-server/local-model')
+      await expect.poll(() => page.getByTestId('chat-model').inputValue()).toBe('local-server/stand-in')
     } finally {
       await endpoint.close()
     }

@@ -311,6 +311,12 @@
   color: var(--text-strong);
 }
 
+.og-ai-card__section-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
 .og-ai-models {
   display: flex;
   flex-direction: column;

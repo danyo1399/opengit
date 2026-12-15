@@ -406,6 +406,10 @@ export async function standInAi(
           response.writeHead(status, { 'content-type': 'application/json' })
           response.end(JSON.stringify(data))
         }
+      // The model-listing endpoint both forms share, so Preferences can fetch the model ids.
+      if (request.method === 'GET' && request.url?.endsWith('/models')) {
+        return reply(200, { object: 'list', data: [{ id: 'stand-in', object: 'model' }, { id: 'listed-model', object: 'model' }] })
+      }
       const parsed = JSON.parse(body) as {
         model?: string
         max_tokens?: number

@@ -115,6 +115,17 @@ that reaches GitHub itself is the opt-in live test.
 
 ## AI assistance
 
+A custom endpoint's model IDs need not be remembered: the add-endpoint dialog
+accepts an empty Model ID, and the endpoint card's **Fetch models** asks the
+server for its list (`GET …/models` in each wire form, with the endpoint's own
+key and headers). Endpoints can serve hundreds of models and only a handful is
+usually wanted, so the fetch opens a picker instead of adding anything: the
+listed models appear with a filter box, nothing pre-checked, and only the
+selected ones are added. `ai` adds an endpoint with no model ID, fetches the
+list from the stand-in endpoint, has the picker refuse an empty selection and
+then adds the chosen model as the default; the request shape and its failure
+handling: `apps/desktop/tests/ai.unit.ts`.
+
 **Tested** — in both forms the app speaks, the OpenAI-compatible endpoint and
 Anthropic's Messages API, against a stand-in for each: `ai` has the commit
 message written from the staged changes, the commit made with it, and the

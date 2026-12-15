@@ -7,7 +7,7 @@
  * merge conflict resolution).
  */
 import { useEffect, useMemo, useState } from 'react'
-import { ChevronRight, Plus, Trash2 } from 'lucide-react'
+import { ChevronRight, Plus, RefreshCw, Trash2 } from 'lucide-react'
 import type { AgentModelInfo } from '@shared/agentChat'
 import {
   AI_REASONING_EFFORTS,
@@ -27,6 +27,7 @@ import {
 } from '@shared/settings'
 import type { AiApiProtocol, AiCatalogProvider, AiCustomModel, AiModelRef, AiPromptOverrideKey, AiPromptOverrides, AiProviderConfig } from '@shared/types'
 import { api, errorMessage } from '@renderer/api/client'
+import type { FieldValues } from '@renderer/ui/dialogs'
 import { AiPromptOverridesSection } from '@renderer/panels/AiPromptOverrides'
 import { useApp } from '@renderer/state/appStore'
 import { Button, IconButton } from '@renderer/ui/Button'
@@ -186,6 +187,17 @@ function CustomModelRow({
   )
 }
 
+/** Field name of the model picker's filter input, and prefix of its per-model checkboxes. */
+const MODEL_FILTER_FIELD = 'filter'
+const MODEL_CHECKBOX_PREFIX = 'model:'
+
+/** Whether a fetched model matches the picker's filter text (blank matches everything). */
+function modelMatchesFilter(model: AiCustomModel, query: string): boolean {
+  const needle = query.trim().toLowerCase()
+  if (!needle) return true
+  return model.id.toLowerCase().includes(needle) || (model.name ?? '').toLowerCase().includes(needle)
+}
+
 function ProviderCard({
   provider,
   catalog,
@@ -205,6 +217,8 @@ function ProviderCard({
 }) {
   const [testing, setTesting] = useState(false)
   const [testStatus, setTestStatus] = useState('')
+  const [fetching, setFetching] = useState(false)
+  const [fetchStatus, setFetchStatus] = useState('')
   const [headersDraft, setHeadersDraft] = useState(() => formatHeadersText(provider.headers))
   useEffect(() => {
     setHeadersDraft(formatHeadersText(provider.headers))
@@ -251,6 +265,63 @@ function ProviderCard({
 
   const addModel = () => {
     onChange({ ...provider, models: [...provider.models, { id: '', images: true }] })
+  }
+
+  const canFetchModels = provider.kind === 'custom' && Boolean(provider.baseUrl?.trim())
+
+  const fetchModels = async () => {
+    if (!canFetchModels || fetching) return
+    setFetching(true)
+    setFetchStatus('')
+    try {
+      const fetched = await api.ai.fetchModels(provider)
+      if (fetched.length === 0) {
+        setFetchStatus('The endpoint listed no models.')
+        return
+      }
+      const known = new Set(provider.models.map((model) => model.id.trim()))
+      const additions = fetched.filter((model) => !known.has(model.id))
+      if (additions.length === 0) {
+        setFetchStatus(`All ${fetched.length} listed ${fetched.length === 1 ? 'model' : 'models'} are already added.`)
+        return
+      }
+      // Endpoints can list hundreds of models and only a handful is usually wanted, so the
+      // fetch never adds anything by itself: the user picks from the list, nothing pre-checked.
+      const result = await prompt<{ ids: string[] }>({
+        title: 'Choose models to add',
+        description: `${provider.name} lists ${fetched.length} ${fetched.length === 1 ? 'model' : 'models'}. Select the ones to add.`,
+        width: 'lg',
+        fields: [
+          { name: MODEL_FILTER_FIELD, type: 'text', placeholder: 'Filter models…' },
+          ...additions.map((model) => ({
+            name: `${MODEL_CHECKBOX_PREFIX}${model.id}`,
+            type: 'checkbox' as const,
+            label: model.name ?? model.id,
+            ...(model.name && model.name !== model.id ? { hint: model.id } : {}),
+            value: false,
+            shown: (values: FieldValues) => modelMatchesFilter(model, String(values[MODEL_FILTER_FIELD] ?? '')),
+          })),
+        ],
+        submitLabel: 'Add selected',
+        validate: (values) =>
+          Object.entries(values).some(([name, value]) => name.startsWith(MODEL_CHECKBOX_PREFIX) && value === true)
+            ? undefined
+            : 'Select at least one model.',
+        onSubmit: (values) => ({
+          ids: Object.entries(values)
+            .filter(([name, value]) => name.startsWith(MODEL_CHECKBOX_PREFIX) && value === true)
+            .map(([name]) => name.slice(MODEL_CHECKBOX_PREFIX.length)),
+        }),
+      })
+      if (!result) return
+      const chosen = additions.filter((model) => result.ids.includes(model.id))
+      onChange({ ...provider, models: [...provider.models, ...chosen] })
+      setFetchStatus(`Added ${chosen.length} ${chosen.length === 1 ? 'model' : 'models'}.`)
+    } catch (cause) {
+      setFetchStatus(errorMessage(cause))
+    } finally {
+      setFetching(false)
+    }
   }
 
   return (
@@ -345,10 +416,28 @@ function ProviderCard({
                     : 'Models available on this endpoint.'}
                 </div>
               </div>
-              <Button size="sm" icon={Plus} onClick={addModel} data-testid={`ai-add-model-${provider.id}`}>
-                Add model
-              </Button>
+              <div className="og-ai-card__section-actions">
+                {canFetchModels && (
+                  <Button
+                    size="sm"
+                    icon={RefreshCw}
+                    disabled={fetching}
+                    onClick={() => void fetchModels()}
+                    data-testid={`ai-fetch-models-${provider.id}`}
+                  >
+                    {fetching ? 'Fetching…' : 'Fetch models'}
+                  </Button>
+                )}
+                <Button size="sm" icon={Plus} onClick={addModel} data-testid={`ai-add-model-${provider.id}`}>
+                  Add model
+                </Button>
+              </div>
             </div>
+            {fetchStatus && (
+              <div className="og-hint" data-testid={`ai-fetch-status-${provider.id}`}>
+                {fetchStatus}
+              </div>
+            )}
             {provider.models.length > 0 && (
               <div className="og-ai-models">
                 {provider.models.map((model, index) => (
@@ -536,7 +625,7 @@ export function AiPreferences() {
           type: 'text',
           label: 'Model ID',
           placeholder: 'llama3.1',
-          validate: (value) => (!value.trim() ? 'Enter at least one model ID.' : undefined),
+          hint: 'Leave empty to fetch the model list from the endpoint after adding it.',
         },
         {
           name: 'apiKey',
@@ -564,9 +653,9 @@ export function AiPreferences() {
       api: result.api,
       baseUrl: result.baseUrl,
       apiKey: result.apiKey,
-      models: [{ id: result.modelId, name: result.modelId, images: true }],
+      models: result.modelId ? [{ id: result.modelId, name: result.modelId, images: true }] : [],
     }
-    const defaultModel = ai.defaultModel ?? { provider: id, id: result.modelId }
+    const defaultModel = ai.defaultModel ?? (result.modelId ? { provider: id, id: result.modelId } : null)
     saveAi({ providers: [...ai.providers, provider], defaultModel })
     setExpandedIds((before) => new Set(before).add(provider.id))
   }
