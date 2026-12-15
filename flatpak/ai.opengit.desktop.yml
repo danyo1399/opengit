@@ -34,7 +34,10 @@ modules:
       - make prefix=/app NO_TCLTK=YesPlease NO_PERL=YesPlease NO_GETTEXT=YesPlease NO_RUST=YesPlease INSTALL_SYMLINKS=1 install
     sources:
       - type: archive
-        url: https://mirrors.edge.kernel.org/pub/software/scm/git/git-2.56.1.tar.xz
+        url: https://www.kernel.org/pub/software/scm/git/git-2.56.1.tar.xz
+        mirror-urls:
+          - https://cdn.kernel.org/pub/software/scm/git/git-2.56.1.tar.xz
+          - https://mirrors.edge.kernel.org/pub/software/scm/git/git-2.56.1.tar.xz
         sha256: f0b0bf89264b9bd2e1c640363e7529643989da76281600473c50745cd34a607f
 
   - name: opengit
