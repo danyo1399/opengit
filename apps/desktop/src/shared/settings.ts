@@ -305,7 +305,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   startInLaunchpad: false,
   reopenLastTabs: true,
   extendedActivityLog: false,
-  systemNotifications: true,
+  systemNotifications: false,
   predictTargetConflicts: true,
   conflictPrevention: {},
   previewFeatures: DEFAULT_PREVIEW_FEATURES,
