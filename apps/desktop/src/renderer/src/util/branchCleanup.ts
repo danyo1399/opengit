@@ -1,5 +1,5 @@
 /** Pure helpers for merged-branch cleanup filtering, sorting, selection, and descriptions. */
-import type { Branch, MergedBranchCandidate, MergedBranchMatch, Remote } from '@opengit/core'
+import type { Branch, MergedBranchCandidate, MergedBranchesResult, MergedBranchMatch, Remote } from '@opengit/core'
 
 export type CleanupScope = 'all' | 'local' | 'remote'
 export type CleanupSortColumn = 'name' | 'location' | 'match' | 'date'
@@ -130,6 +130,39 @@ export function defaultTargetQuickPicks(
     }
   }
   return picked.slice(0, 4)
+}
+
+/** Full ref name for a local or remote branch (`refs/heads/...` or `refs/remotes/...`). */
+export function branchFullRef(branch: Pick<Branch, 'name' | 'isRemote'>): string {
+  return branch.isRemote ? `refs/remotes/${branch.name}` : `refs/heads/${branch.name}`
+}
+
+/** Optimistically remove deleted candidate refs from a scan result, adjusting `totalChecked`. */
+export function removeMergedBranchCandidates(
+  result: MergedBranchesResult,
+  removedRefs: ReadonlySet<string>,
+): MergedBranchesResult {
+  if (removedRefs.size === 0) return result
+  const branches = result.branches.filter((branch) => !removedRefs.has(branch.fullRef))
+  const removedCount = result.branches.length - branches.length
+  if (removedCount === 0) return result
+  return {
+    ...result,
+    branches,
+    totalChecked: Math.max(branches.length, result.totalChecked - removedCount),
+  }
+}
+
+/** Return refs recorded as deleted strictly after `scanStartEpoch`. */
+export function refsDeletedAfterEpoch(
+  deletedAtEpoch: ReadonlyMap<string, number>,
+  scanStartEpoch: number,
+): Set<string> {
+  const refs = new Set<string>()
+  for (const [ref, epoch] of deletedAtEpoch) {
+    if (epoch > scanStartEpoch) refs.add(ref)
+  }
+  return refs
 }
 
 /** Summarize currently selected rows by local vs remote count, in array order. */

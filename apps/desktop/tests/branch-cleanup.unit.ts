@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
-import type { Branch, MergedBranchCandidate } from '@opengit/core'
+import type { Branch, MergedBranchCandidate, MergedBranchesResult } from '@opengit/core'
 import {
+  branchFullRef,
   defaultTargetQuickPicks,
   filterMergedBranches,
   isBranchBulkSelectable,
@@ -8,6 +9,8 @@ import {
   isBranchProtectedFromBulkSelect,
   matchKindDescription,
   matchKindLabel,
+  refsDeletedAfterEpoch,
+  removeMergedBranchCandidates,
   sortMergedBranches,
   summarizeSelection,
 } from '@renderer/util/branchCleanup'
@@ -155,5 +158,49 @@ describe('branchCleanup helpers', () => {
     expect(matchKindDescription(makeCandidate({ name: 'feat/c', matchKind: 'squash', unmergedCommitCount: 3 }), 'main')).toContain(
       'squash-merged',
     )
+  })
+
+  it('computes full refs for local and remote branches', () => {
+    expect(branchFullRef(makeBranch('feat/local'))).toBe('refs/heads/feat/local')
+    expect(branchFullRef(makeBranch('origin/feat/remote', true))).toBe('refs/remotes/origin/feat/remote')
+  })
+
+  it('optimistically removes deleted candidates while preserving referential identity on no-ops', () => {
+    const local = makeCandidate({ name: 'feat/local' })
+    const remote = makeCandidate({ name: 'origin/feat/remote', isRemote: true })
+    const baseResult: MergedBranchesResult = {
+      target: 'main',
+      targetFullRef: 'refs/heads/main',
+      targetSha: '1111111111111111111111111111111111111111',
+      branches: [local, remote],
+      totalChecked: 5,
+    }
+
+    expect(removeMergedBranchCandidates(baseResult, new Set())).toBe(baseResult)
+    expect(removeMergedBranchCandidates(baseResult, new Set(['refs/heads/non-existent']))).toBe(baseResult)
+
+    const updated = removeMergedBranchCandidates(baseResult, new Set([local.fullRef]))
+    expect(updated).not.toBe(baseResult)
+    expect(updated.branches).toEqual([remote])
+    expect(updated.totalChecked).toBe(4)
+
+    const clampedBase: MergedBranchesResult = { ...baseResult, totalChecked: 1 }
+    const clamped = removeMergedBranchCandidates(clampedBase, new Set([local.fullRef]))
+    expect(clamped.branches).toEqual([remote])
+    expect(clamped.totalChecked).toBe(1)
+  })
+
+  it('filters out refs deleted strictly after scanStartEpoch', () => {
+    const deletedAtEpoch = new Map<string, number>([
+      ['refs/heads/before', 1],
+      ['refs/heads/at-start', 2],
+      ['refs/heads/after', 3],
+      ['refs/remotes/origin/after', 4],
+    ])
+
+    expect(refsDeletedAfterEpoch(deletedAtEpoch, 2)).toEqual(
+      new Set(['refs/heads/after', 'refs/remotes/origin/after']),
+    )
+    expect(refsDeletedAfterEpoch(deletedAtEpoch, 4)).toEqual(new Set())
   })
 })

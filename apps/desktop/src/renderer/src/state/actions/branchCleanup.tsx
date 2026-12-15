@@ -18,6 +18,11 @@ export interface BatchBranchDeleteResult {
   failed: { branch: MergedBranchCandidate; error: string }[]
 }
 
+export interface DeleteMergedBranchesOptions {
+  /** Called immediately after each individual branch deletion succeeds. */
+  onBranchDeleted?: (branch: MergedBranchCandidate) => void
+}
+
 /** Open the merged-branch cleanup view, optionally pre-selecting `target`. */
 export function openBranchCleanup(store: StoreApi<RepoState>, target?: string): void {
   store.getState().openView({ kind: 'branchCleanup', ...(target ? { target } : {}) })
@@ -27,6 +32,7 @@ export function openBranchCleanup(store: StoreApi<RepoState>, target?: string): 
 export async function deleteMergedBranches(
   store: StoreApi<RepoState>,
   items: readonly MergedBranchCandidate[],
+  options?: DeleteMergedBranchesOptions,
 ): Promise<BatchBranchDeleteResult | null> {
   const deletable = items.filter(isBranchDeletable)
   if (deletable.length === 0) return null
@@ -86,6 +92,7 @@ export async function deleteMergedBranches(
       await api.git.deleteBranch(path, item.name, { force: true })
       deletedRefs.push(item.fullRef)
       deletedLocal.push(item)
+      options?.onBranchDeleted?.(item)
     } catch (error) {
       failed.push({ branch: item, error: errorMessage(error) })
     }
@@ -96,6 +103,7 @@ export async function deleteMergedBranches(
       await api.git.deleteBranch(path, item.shortName, { remote: item.remote })
       deletedRefs.push(item.fullRef)
       deletedRemote.push(item)
+      options?.onBranchDeleted?.(item)
     } catch (error) {
       failed.push({ branch: item, error: errorMessage(error) })
     }

@@ -15,12 +15,15 @@ import { Button, IconButton } from '@renderer/ui/Button'
 import { FilterableSelect } from '@renderer/ui/Field'
 import { EmptyState, SegmentedControl, Spinner } from '@renderer/ui/Misc'
 import {
+  branchFullRef,
   defaultTargetQuickPicks,
   filterMergedBranches,
   isBranchBulkSelectable,
   isBranchDeletable,
   matchKindDescription,
   matchKindLabel,
+  refsDeletedAfterEpoch,
+  removeMergedBranchCandidates,
   sortMergedBranches,
   summarizeSelection,
   type CleanupScope,
@@ -84,6 +87,14 @@ export function BranchCleanupView({ target }: { target?: string }) {
   const [deleting, setDeleting] = useState(false)
 
   const selectAllRef = useRef<HTMLInputElement>(null)
+  const mutationEpochRef = useRef(0)
+  const deletedAtEpochRef = useRef<Map<string, number>>(new Map())
+  const deletingRef = useRef(false)
+  const pendingRescanRef = useRef(false)
+  const prevBranchRefsRef = useRef<{ repoPath: string; refs: Set<string> } | null>(null)
+  const contextKey = `${repoPath}\0${selectedTarget}`
+  const contextKeyRef = useRef(contextKey)
+  contextKeyRef.current = contextKey
 
   const current = status?.head && (status.head.type === 'branch' || status.head.type === 'unborn') ? status.head.name : null
   const branchOptions = useMemo(() => {
@@ -104,7 +115,49 @@ export function BranchCleanupView({ target }: { target?: string }) {
 
   useEffect(() => {
     setSelectedRefs(new Set())
+    deletedAtEpochRef.current.clear()
+    pendingRescanRef.current = false
   }, [repoPath, selectedTarget])
+
+  // Optimistically prune branches deleted externally (or via other UI actions) before the full rescan finishes.
+  useEffect(() => {
+    const currentRefs = new Set(branches.map(branchFullRef))
+    const prev = prevBranchRefsRef.current
+    prevBranchRefsRef.current = { repoPath, refs: currentRefs }
+    if (!prev || prev.repoPath !== repoPath) return
+
+    for (const ref of currentRefs) {
+      if (!prev.refs.has(ref)) {
+        deletedAtEpochRef.current.delete(ref)
+      }
+    }
+
+    const removed = new Set<string>()
+    for (const ref of prev.refs) {
+      if (!currentRefs.has(ref)) removed.add(ref)
+    }
+    if (removed.size === 0) return
+
+    const epoch = ++mutationEpochRef.current
+    for (const ref of removed) {
+      deletedAtEpochRef.current.set(ref, epoch)
+    }
+
+    setResult((current) => (current ? removeMergedBranchCandidates(current, removed) : current))
+    setSelectedRefs((prevSelected) => {
+      if (prevSelected.size === 0) return prevSelected
+      let changed = false
+      const next = new Set<string>()
+      for (const ref of prevSelected) {
+        if (removed.has(ref)) {
+          changed = true
+        } else {
+          next.add(ref)
+        }
+      }
+      return changed ? next : prevSelected
+    })
+  }, [repoPath, branches])
 
   useEffect(() => {
     if (!selectedTarget) {
@@ -114,7 +167,14 @@ export function BranchCleanupView({ target }: { target?: string }) {
       return
     }
 
+    if (deletingRef.current) {
+      pendingRescanRef.current = true
+      setScanning(false)
+      return
+    }
+
     let cancelled = false
+    const scanStartEpoch = mutationEpochRef.current
     setScanning(true)
     setScanError('')
 
@@ -122,11 +182,18 @@ export function BranchCleanupView({ target }: { target?: string }) {
       .findMergedBranches(repoPath, selectedTarget)
       .then((res) => {
         if (cancelled) return
-        setResult(res)
+        const deletedDuringScan = refsDeletedAfterEpoch(deletedAtEpochRef.current, scanStartEpoch)
+        for (const [ref, epoch] of deletedAtEpochRef.current) {
+          if (epoch <= scanStartEpoch) {
+            deletedAtEpochRef.current.delete(ref)
+          }
+        }
+        const nextResult = removeMergedBranchCandidates(res, deletedDuringScan)
+        setResult(nextResult)
         setScanning(false)
         setSelectedRefs((prev) => {
           if (prev.size === 0) return prev
-          const valid = new Set(res.branches.filter(isBranchDeletable).map((b) => b.fullRef))
+          const valid = new Set(nextResult.branches.filter(isBranchDeletable).map((b) => b.fullRef))
           const next = new Set<string>()
           for (const ref of prev) {
             if (valid.has(ref)) next.add(ref)
@@ -209,20 +276,36 @@ export function BranchCleanupView({ target }: { target?: string }) {
 
   const handleDelete = async () => {
     if (selection.total === 0 || deleting) return
+    const deleteContextKey = contextKeyRef.current
+    let anyDeleted = false
+    let hasOutcome = false
+    deletingRef.current = true
     setDeleting(true)
     try {
-      const outcome = await deleteMergedBranches(store, selection.items)
-      if (outcome && outcome.deletedRefs.length > 0) {
-        const removed = new Set(outcome.deletedRefs)
-        setSelectedRefs((prev) => {
-          const next = new Set(prev)
-          for (const ref of removed) next.delete(ref)
-          return next
-        })
+      const outcome = await deleteMergedBranches(store, selection.items, {
+        onBranchDeleted: (item) => {
+          anyDeleted = true
+          if (contextKeyRef.current !== deleteContextKey) return
+          const epoch = ++mutationEpochRef.current
+          deletedAtEpochRef.current.set(item.fullRef, epoch)
+          const removed = new Set([item.fullRef])
+          setResult((prev) => (prev ? removeMergedBranchCandidates(prev, removed) : prev))
+          setSelectedRefs((prev) => {
+            if (!prev.has(item.fullRef)) return prev
+            const next = new Set(prev)
+            next.delete(item.fullRef)
+            return next
+          })
+        },
+      })
+      hasOutcome = outcome !== null
+    } finally {
+      deletingRef.current = false
+      setDeleting(false)
+      if ((anyDeleted || pendingRescanRef.current || hasOutcome) && contextKeyRef.current === deleteContextKey) {
+        pendingRescanRef.current = false
         setScanSeq((n) => n + 1)
       }
-    } finally {
-      setDeleting(false)
     }
   }
 

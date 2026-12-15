@@ -1,3 +1,5 @@
+import fs from 'node:fs/promises'
+import path from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import { createFixture, cleanupFixtures, type Fixture } from './fixture'
 import { launchApp, waitFor, type LaunchedApp } from './harness'
@@ -210,5 +212,87 @@ describe('merged branch cleanup utility', () => {
     await row('feat/merged-local').waitFor()
     await row('feat/squashed-local').waitFor()
     await row('origin/feat/rebased-remote').waitFor()
+  })
+
+  test('removes successfully deleted branches optimistically while remaining batch deletions are in flight and keeps failed ones', async () => {
+    const { fixture, remoteDir } = await setupCleanupFixture()
+
+    const hookEntered = path.join(remoteDir, 'hook-entered')
+    const hookRelease = path.join(remoteDir, 'hook-release')
+    const preReceive = path.join(remoteDir, 'hooks', 'pre-receive')
+    await fs.writeFile(
+      preReceive,
+      [
+        '#!/bin/sh',
+        'echo 1 > ./hook-entered',
+        'i=0',
+        'while [ ! -f ./hook-release ] && [ "$i" -lt 100 ]; do',
+        '  sleep 0.1',
+        '  i=$((i + 1))',
+        'done',
+        'echo "rejected by hook" >&2',
+        'exit 1',
+        '',
+      ].join('\n'),
+      { mode: 0o755 },
+    )
+
+    const { page } = await open(fixture)
+
+    await page.getByTestId('cleanup-merged-branches-btn').click()
+    await page.getByTestId('branch-cleanup-view').waitFor()
+    await page.locator('[data-testid="cleanup-quick-pick"][data-branch="main"]').click()
+    await page.getByTestId('cleanup-table').waitFor()
+
+    const row = (name: string) => page.locator(`[data-testid="cleanup-row"][data-branch="${name}"]`)
+    const localRadio = page.getByTestId('cleanup-toolbar').getByRole('radio', { name: /^Local/ })
+    const initialLocalLabel = (await localRadio.textContent()) ?? ''
+    const initialLocalMatch = /Local \((\d+)\)/.exec(initialLocalLabel)
+    expect(initialLocalMatch).not.toBeNull()
+    const initialLocalCount = Number(initialLocalMatch![1])
+
+    await row('feat/merged-local').getByTestId('cleanup-row-checkbox').check()
+    await row('origin/feat/rebased-remote').getByTestId('cleanup-row-checkbox').check()
+
+    const deleteBtn = page.getByTestId('cleanup-delete-btn')
+    await deleteBtn.click()
+    const dialog = page.getByRole('dialog')
+    await dialog.waitFor()
+    await dialog.getByRole('button', { name: 'Delete 2 branches' }).click()
+
+    try {
+      await waitFor(
+        async () =>
+          fs
+            .access(hookEntered)
+            .then(() => true)
+            .catch(() => false),
+        (entered) => entered,
+        'remote delete pre-receive hook entered',
+      )
+
+      // Batch deletion is still in flight on the remote branch; the local branch must already be removed optimistically.
+      expect(await deleteBtn.textContent()).toContain('Deleting…')
+      await waitFor(
+        async () => await row('feat/merged-local').count(),
+        (count) => count === 0,
+        'feat/merged-local optimistically removed while remote delete is blocked',
+      )
+      expect(await row('origin/feat/rebased-remote').count()).toBe(1)
+      expect(await page.getByTestId('cleanup-selection-count').textContent()).toContain('1 selected')
+      expect(await localRadio.textContent()).toBe(`Local (${initialLocalCount - 1})`)
+    } finally {
+      await fs.writeFile(hookRelease, '1').catch(() => undefined)
+    }
+
+    await waitFor(
+      async () => (await deleteBtn.textContent()) ?? '',
+      (text) => !text.includes('Deleting…'),
+      'batch delete finishes after remote hook failure',
+    )
+
+    expect(await row('feat/merged-local').count()).toBe(0)
+    expect(await row('origin/feat/rebased-remote').count()).toBe(1)
+    expect(remoteBranchNames(fixture, remoteDir)).toContain('feat/rebased-remote')
   })
 })

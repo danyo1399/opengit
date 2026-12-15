@@ -2,7 +2,7 @@
 status: implemented
 tags: ["#tools", "#branches", "#cleanup", "#patch-id", "#git"]
 created: 2026-12-13
-updated: 2026-12-15
+updated: 2026-12-16
 related: [docs/specs/default-branch-override.md]
 ---
 
@@ -48,6 +48,7 @@ The merged branch cleanup utility lets a user pick a target branch, scans all lo
 - **FR-14** — If deleting one branch fails during a batch operation, deletion must proceed for the remaining selected branches, refresh the repository refs and cleanup table, and surface per-branch failure details in a warning or error toast.
 - **FR-15** — Deleting one or more local branches must push an Undo entry that restores the pre-deletion ref snapshot.
 - **FR-16** — For a candidate branch whose tip is a merge commit not directly reachable from the target, the scan must classify it as `patch-id` (with zero unmerged commits) when its root tree is identical to the root tree of its merge base with the target, regardless of whether the target has commits after that merge base.
+- **FR-17** — As each selected branch is deleted successfully, the cleanup table must remove it immediately from the displayed list, selection state, and summary counts without waiting for the remaining batch deletions or a full merged-branch rescan to complete, while keeping branches whose deletion fails visible and preventing any in-flight scan started before a deletion from reintroducing the deleted branch.
 
 ## Technical requirements
 
@@ -92,6 +93,7 @@ The merged branch cleanup utility lets a user pick a target branch, scans all lo
 | FR-14 | Manual / code review check of batch deletion (continues remaining branches on error, refreshes refs, surfaces per-branch failure toast) |
 | FR-15 | Manual / code review check of local branch deletion (records pre-deletion ref snapshot and Undo entry restoring deleted local refs) |
 | FR-16 | Core real-`git` tests (pull-merge with identical-content histories at or behind target, and squash-merged branch with target back-merge, classified as `patch-id` with zero unmerged commits) |
+| FR-17 | Desktop unit tests (optimistic candidate removal, summary count updates, and stale-scan epoch filtering) and Electron E2E test (successfully deleted branches disappear from the table while remaining deletions are in flight, while failed or unselected branches remain) |
 | TR-1 | Workspace typecheck (`pnpm typecheck`) verifying core package purity and desktop IPC contract |
 | TR-2 | Core real-`git` tests (shifted-line diffs, differing vs. rebased binary file commits, and gitlink-differing merge tip under submodule diff-ignore configuration) |
 | TR-3 | Core real-`git` tests and review check of bounded target-history inspection and per-SHA patch-ID caching |
