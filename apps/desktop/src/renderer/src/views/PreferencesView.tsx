@@ -3,6 +3,7 @@ import { ExternalLink, RefreshCw } from 'lucide-react'
 import type { AgentConfig, AgentInfo, AppInfo, AzureAccount, AzureAccounts, AzureDeviceSignIn, CustomTerminalConfig, EditorInfo, GitHubAccount, GitHubAccounts, GitHubDeviceSignIn, JiraAccount, TerminalInfo } from '@shared/types'
 import { normalizeJiraBaseUrl } from '@shared/jira'
 import {
+  AUTO_FETCH_INTERVALS,
   conflictPreventionFor,
   normalizeConflictPrevention,
   normalizeConflictRepoKey,
@@ -566,7 +567,7 @@ function GitSection({ repoPath }: { repoPath?: string }) {
           aria-label="Fetch interval"
           value={String(settings.autoFetchInterval)}
           onChange={(event) => void update({ autoFetchInterval: Number(event.target.value) })}
-          options={[5, 15, 30, 60, 180].map((minutes) => ({ value: String(minutes), label: minutes < 60 ? `${minutes} minutes` : `${minutes / 60} hour${minutes > 60 ? 's' : ''}` }))}
+          options={AUTO_FETCH_INTERVALS.map((minutes) => ({ value: String(minutes), label: minutes < 60 ? `${minutes} minutes` : `${minutes / 60} hour${minutes > 60 ? 's' : ''}` }))}
         />
       </Row>
       <SwitchRow label="Prune on fetch" hint="Deletes remote-tracking branches that no longer exist on the remote." value={settings.pruneOnFetch} onChange={(pruneOnFetch) => void update({ pruneOnFetch })} />

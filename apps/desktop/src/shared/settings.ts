@@ -64,6 +64,7 @@ export function mergeSettings(current: AppSettings, patch: SettingsPatch): AppSe
     ...current,
     ...patch,
     issuesScope: patch.issuesScope !== undefined ? validIssuesScope(patch.issuesScope) : current.issuesScope,
+    autoFetchInterval: validAutoFetchInterval(patch.autoFetchInterval ?? current.autoFetchInterval),
     pullRequestMergeMethod:
       patch.pullRequestMergeMethod !== undefined
         ? validPullRequestMergeMethod(patch.pullRequestMergeMethod)
@@ -273,7 +274,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   contextLines: 3,
   defaultPull: 'merge',
   autoFetch: true,
-  autoFetchInterval: 5,
+  autoFetchInterval: 3,
   pruneOnFetch: false,
   graph: {
     showRemoteBranches: true,
@@ -726,6 +727,14 @@ export function validZoom(zoom: unknown): number {
   const lowest = ZOOM_LEVELS[0]
   const highest = ZOOM_LEVELS[ZOOM_LEVELS.length - 1]
   return typeof zoom === 'number' && zoom >= lowest && zoom <= highest ? zoom : DEFAULT_SETTINGS.zoom
+}
+
+/** The auto-fetch intervals offered in Preferences > Fetch. */
+export const AUTO_FETCH_INTERVALS: readonly number[] = [3, 15, 30, 60, 180]
+
+/** An auto-fetch interval fit to apply: anything not one of the offered options (for example a removed legacy choice) falls back to the default. */
+export function validAutoFetchInterval(interval: unknown): number {
+  return typeof interval === 'number' && AUTO_FETCH_INTERVALS.includes(interval) ? interval : DEFAULT_SETTINGS.autoFetchInterval
 }
 
 /** Native window background color matching the active theme before HTML paints. */
