@@ -75,6 +75,10 @@
   color: var(--text);
 }
 
+.og-explorer__clipboard-source {
+  color: var(--text-muted);
+}
+
 .og-explorer__clipboard-actions {
   display: inline-flex;
   flex: none;
@@ -87,6 +91,10 @@
   min-height: 0;
   overflow-y: auto;
   padding: 4px 4px 12px;
+}
+
+.og-explorer__body:focus {
+  outline: none;
 }
 
 .og-explorer__body--drop-target {

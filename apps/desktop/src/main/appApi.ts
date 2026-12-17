@@ -190,12 +190,12 @@ export function createAppApi(context: AppApiContext): AppApi {
       await createDirectory(repoPath, relativePath)
     },
 
-    async renamePath(repoPath: string, fromPath: string, toPath: string): Promise<void> {
-      await renamePath(repoPath, fromPath, toPath)
+    async renamePath(repoPath: string, fromPath: string, toPath: string, destRepoPath?: string): Promise<void> {
+      await renamePath(repoPath, fromPath, toPath, destRepoPath)
     },
 
-    async copyPath(repoPath: string, fromPath: string, toPath: string): Promise<string> {
-      return copyPath(repoPath, fromPath, toPath)
+    async copyPath(repoPath: string, fromPath: string, toPath: string, destRepoPath?: string): Promise<string> {
+      return copyPath(repoPath, fromPath, toPath, destRepoPath)
     },
 
     async deletePath(repoPath: string, relativePath: string): Promise<void> {

@@ -1,3 +1,5 @@
+import { realpathSync } from 'node:fs'
+import path from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import { createFixture, cleanupFixtures, type Fixture } from './fixture'
 import { launchApp, waitFor, type LaunchedApp } from './harness'
@@ -12,6 +14,8 @@ afterEach(async () => {
 
 const MAC = process.platform === 'darwin'
 const SAVE = MAC ? 'Meta+s' : 'Control+s'
+const COPY = MAC ? 'Meta+c' : 'Control+c'
+const PASTE = MAC ? 'Meta+v' : 'Control+v'
 
 async function makeRepoFixture(): Promise<Fixture> {
   return createFixture(async (f) => {
@@ -415,5 +419,146 @@ describe('file explorer panel and editor tools', () => {
     await page.getByTestId('explorer-toggle-ignored').click()
     await page.locator('[data-explorer-file="ignored.log"]').waitFor()
     await page.locator('[data-explorer-folder="dist"]').waitFor()
+  })
+
+  test('copies and cuts files and folders in one repository and pastes them into another repository', async () => {
+    const repoA = await createFixture(async (f) => {
+      await f.write('README.md', '# Repo A\n')
+      await f.write('.agents/skills/spec-driven-development/SKILL.md', '# Spec skill\n')
+      await f.write('.agents/skills/spec-driven-development/references/spec-template.md', '# Template\n')
+      await f.write('movable.txt', 'move me across repos\n')
+      f.commit('Initial repo A', '2026-11-01T10:00:00Z')
+    })
+    const repoB = await createFixture(async (f) => {
+      await f.write('README.md', '# Repo B\n')
+      await f.write('target-dir/existing.txt', 'stay intact\n')
+      f.commit('Initial repo B', '2026-11-01T10:05:00Z')
+    })
+
+    const repoADir = realpathSync(repoA.dir)
+    const repoBDir = realpathSync(repoB.dir)
+    const repoAName = path.basename(repoADir)
+
+    app = await launchApp({ openPath: [repoADir, repoBDir].join(path.delimiter) })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('graph-row').first().waitFor()
+
+    const repoATab = page.locator(`[data-tab-id="repo:${repoADir}"]`)
+    const repoBTab = page.locator(`[data-tab-id="repo:${repoBDir}"]`)
+
+    // Switch to Repo A and open File Explorer.
+    await repoATab.click()
+    await page.getByTestId('toolbar-explorer').click()
+    await page.getByTestId('file-explorer-panel').waitFor()
+
+    // Expand `.agents/skills` and copy the `spec-driven-development` folder.
+    await page.locator('[data-explorer-folder=".agents"]').click()
+    await page.locator('[data-explorer-folder=".agents/skills"]').click()
+    const skillFolder = page.locator('[data-explorer-folder=".agents/skills/spec-driven-development"]')
+    await skillFolder.waitFor()
+    await skillFolder.click({ button: 'right' })
+    await page.getByRole('menuitem', { name: /^Copy(?!.*path)/ }).click()
+    await page.getByTestId('explorer-clipboard').waitFor()
+    expect(await page.getByTestId('explorer-clipboard-source').count()).toBe(0)
+
+    // Close File Explorer, switch to Repo B, and open File Explorer — clipboard must persist and name Repo A.
+    await page.getByTestId('close-explorer').click()
+    await page.getByTestId('file-explorer-panel').waitFor({ state: 'detached' })
+    await repoBTab.click()
+    await page.getByTestId('toolbar-explorer').click()
+    await page.getByTestId('file-explorer-panel').waitFor()
+
+    await page.getByTestId('explorer-clipboard').waitFor()
+    expect(await page.getByTestId('explorer-clipboard-source').innerText()).toContain(`from ${repoAName}`)
+
+    // Paste folder into collapsed `target-dir` via folder context menu; parent expands and nested contents are copied.
+    const targetDir = page.locator('[data-explorer-folder="target-dir"]')
+    await targetDir.waitFor()
+    expect(await targetDir.getAttribute('aria-expanded')).toBe('false')
+    await targetDir.click({ button: 'right' })
+    await page.getByRole('menuitem', { name: /Paste "spec-driven-development" into folder/ }).click()
+
+    await expect.poll(() => targetDir.getAttribute('aria-expanded')).toBe('true')
+    await page.locator('[data-explorer-folder="target-dir/spec-driven-development"]').waitFor()
+    expect(await repoB.read('target-dir/spec-driven-development/SKILL.md')).toBe('# Spec skill\n')
+    expect(await repoB.read('target-dir/spec-driven-development/references/spec-template.md')).toBe('# Template\n')
+    expect(await repoA.exists('.agents/skills/spec-driven-development/SKILL.md')).toBe(true)
+
+    // Clipboard remains active; pasting into `target-dir` again creates a non-colliding `copy` folder.
+    await targetDir.click({ button: 'right' })
+    await page.getByRole('menuitem', { name: /Paste "spec-driven-development" into folder/ }).click()
+    await page.locator('[data-explorer-folder="target-dir/spec-driven-development copy"]').waitFor()
+    expect(await repoB.read('target-dir/spec-driven-development copy/SKILL.md')).toBe('# Spec skill\n')
+
+    // Right-clicking empty area of Repo B's File Explorer pastes the folder at repository root.
+    const entriesBody = page.getByTestId('explorer-entries')
+    const box = await entriesBody.boundingBox()
+    expect(box).not.toBeNull()
+    await page.mouse.click(box!.x + box!.width / 2, box!.y + box!.height - 10, { button: 'right' })
+    await page.getByRole('menuitem', { name: /Paste "spec-driven-development" at root/ }).click()
+    await page.locator('[data-explorer-folder="spec-driven-development"]').waitFor()
+    expect(await repoB.read('spec-driven-development/SKILL.md')).toBe('# Spec skill\n')
+
+    // Copy `README.md` in Repo A via keyboard shortcut and paste alongside `README.md` in Repo B -> `README copy.md`.
+    await repoATab.click()
+    await page.getByTestId('toolbar-explorer').click()
+    await page.getByTestId('file-explorer-panel').waitFor()
+    const repoAReadme = page.locator('[data-explorer-file="README.md"]')
+    await repoAReadme.click()
+    await repoAReadme.focus()
+    await page.keyboard.press(COPY)
+    await expect.poll(() => page.getByTestId('explorer-clipboard').innerText()).toContain('README.md')
+
+    await repoBTab.click()
+    await page.getByTestId('file-explorer-panel').waitFor()
+    const repoBReadme = page.locator('[data-explorer-file="README.md"]')
+    await repoBReadme.click({ button: 'right' })
+    await page.getByRole('menuitem', { name: /Paste "README\.md" here/ }).click()
+    await page.locator('[data-explorer-file="README copy.md"]').waitFor()
+    expect(await repoB.read('README.md')).toBe('# Repo B\n')
+    expect(await repoB.read('README copy.md')).toBe('# Repo A\n')
+
+    // Cut `README.md` in Repo A: cut styling applies in Repo A, NOT to Repo B's `README.md`, and collision blocks move.
+    await repoATab.click()
+    await repoAReadme.click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Cut' }).click()
+    await expect.poll(() => repoAReadme.getAttribute('class')).toContain('og-explorer__row--cut')
+
+    await repoBTab.click()
+    await page.getByTestId('file-explorer-panel').waitFor()
+    expect(await repoBReadme.getAttribute('class')).not.toContain('og-explorer__row--cut')
+
+    // Clicking empty area targets root; clicking banner Paste rejects overwriting Repo B's `README.md` and keeps clipboard.
+    await page.mouse.click(box!.x + box!.width / 2, box!.y + box!.height - 10)
+    await page.getByTestId('explorer-paste').click()
+    await expect.poll(() => page.getByTestId('explorer-clipboard').count()).toBe(1)
+    expect(await repoA.exists('README.md')).toBe(true)
+    expect(await repoB.read('README.md')).toBe('# Repo B\n')
+
+    // Open `movable.txt` in Repo A, cut it, switch to Repo B, select `target-dir`, and paste via Mod+V.
+    await repoATab.click()
+    const movableRow = page.locator('[data-explorer-file="movable.txt"]')
+    await movableRow.click()
+    await page.getByTestId('file-title').waitFor()
+    expect(await page.getByTestId('file-title').innerText()).toContain('movable.txt')
+    await movableRow.click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Cut' }).click()
+
+    await repoBTab.click()
+    await page.getByTestId('file-explorer-panel').waitFor()
+    await targetDir.click()
+    await targetDir.focus()
+    await page.keyboard.press(PASTE)
+
+    await page.locator('[data-explorer-file="target-dir/movable.txt"]').waitFor()
+    await expect.poll(() => page.getByTestId('explorer-clipboard').count()).toBe(0)
+    expect(await repoB.read('target-dir/movable.txt')).toBe('move me across repos\n')
+    await waitFor(() => repoA.exists('movable.txt'), (exists) => !exists, 'cut file to be removed from source repo')
+
+    // Switching back to Repo A confirms `movable.txt` is gone from its explorer and its open FileView was closed.
+    await repoATab.click()
+    await expect.poll(() => page.locator('[data-explorer-file="movable.txt"]').count()).toBe(0)
+    expect(await page.getByTestId('file-title').count()).toBe(0)
   })
 })

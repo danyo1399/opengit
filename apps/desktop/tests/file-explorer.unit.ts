@@ -1,10 +1,14 @@
 import { mkdtempSync, promises as fs, rmSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { copyPath, createDirectory, deletePath, listWorktreeDirectory, listWorktreeEntries, renamePath, resolveWorktreePath } from '../src/main/fileExplorer'
+import { useUi } from '../src/renderer/src/state/uiStore'
 import { buildWorktreeTree, filterWorktreeEntries, rebasePath } from '../src/renderer/src/util/explorerTree'
 import { isDraftDirty } from '../src/renderer/src/util/fileText'
+
+vi.mock('@renderer/api/client', () => ({ api: {}, errorMessage: (error: Error) => error.message }))
+const { syncClipboardAfterDelete, syncClipboardAfterRename } = await import('@renderer/state/actions/explorer')
 
 const tempDirs: string[] = []
 
@@ -15,6 +19,8 @@ async function makeTempWorktree(): Promise<string> {
 }
 
 afterEach(() => {
+  vi.restoreAllMocks()
+  useUi.getState().setExplorerClipboard(null)
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!
     rmSync(dir, { recursive: true, force: true })
@@ -138,6 +144,135 @@ describe('fileExplorer main operations', () => {
     // Delete directory recursively.
     await deletePath(root, 'src/ui')
     await expect(fs.lstat(path.join(root, 'src', 'ui'))).rejects.toThrow()
+  })
+
+  it('copies files and nested folders (including dotfiles) across repositories with collision suffixing and .git exclusion', async () => {
+    const repoA = await makeTempWorktree()
+    const repoB = await makeTempWorktree()
+
+    await fs.mkdir(path.join(repoA, '.agents', 'skills', 'spec-driven-development', 'references'), { recursive: true })
+    await fs.mkdir(path.join(repoA, '.agents', 'skills', 'spec-driven-development', '.git'), { recursive: true })
+    await fs.writeFile(path.join(repoA, '.agents', 'skills', 'spec-driven-development', '.git', 'HEAD'), 'ref: refs/heads/main\n')
+    await fs.writeFile(path.join(repoA, '.agents', 'skills', 'spec-driven-development', 'SKILL.md'), '# Skill\n')
+    await fs.writeFile(path.join(repoA, '.agents', 'skills', 'spec-driven-development', 'references', 'spec-template.md'), '# Template\n')
+    await fs.writeFile(path.join(repoA, '.env'), 'SECRET=1\n')
+    await fs.writeFile(path.join(repoA, 'README.md'), '# Repo A\n')
+
+    await fs.writeFile(path.join(repoB, 'README.md'), '# Repo B\n')
+    await fs.writeFile(path.join(repoB, '.env'), 'EXISTING=1\n')
+    await fs.mkdir(path.join(repoB, 'skills'), { recursive: true })
+
+    // Copy nested folder into another repo's folder; nested .git must be excluded and source preserved.
+    const copiedFolder = await copyPath(
+      repoA,
+      '.agents/skills/spec-driven-development',
+      'skills/spec-driven-development',
+      repoB,
+    )
+    expect(copiedFolder).toBe('skills/spec-driven-development')
+    expect(await fs.readFile(path.join(repoB, 'skills', 'spec-driven-development', 'SKILL.md'), 'utf8')).toBe('# Skill\n')
+    expect(
+      await fs.readFile(path.join(repoB, 'skills', 'spec-driven-development', 'references', 'spec-template.md'), 'utf8'),
+    ).toBe('# Template\n')
+    await expect(fs.lstat(path.join(repoB, 'skills', 'spec-driven-development', '.git'))).rejects.toThrow()
+    expect(await fs.readFile(path.join(repoA, '.agents', 'skills', 'spec-driven-development', 'SKILL.md'), 'utf8')).toBe('# Skill\n')
+
+    // Second copy onto the same destination folder generates a non-colliding `copy` suffix.
+    const copiedFolderAgain = await copyPath(
+      repoA,
+      '.agents/skills/spec-driven-development',
+      'skills/spec-driven-development',
+      repoB,
+    )
+    expect(copiedFolderAgain).toBe('skills/spec-driven-development copy')
+    expect(await fs.readFile(path.join(repoB, 'skills', 'spec-driven-development copy', 'SKILL.md'), 'utf8')).toBe('# Skill\n')
+
+    // Copy file onto an existing name in repo B preserves existing file and suffixes the copy.
+    const copiedReadme = await copyPath(repoA, 'README.md', 'README.md', repoB)
+    expect(copiedReadme).toBe('README copy.md')
+    expect(await fs.readFile(path.join(repoB, 'README.md'), 'utf8')).toBe('# Repo B\n')
+    expect(await fs.readFile(path.join(repoB, 'README copy.md'), 'utf8')).toBe('# Repo A\n')
+
+    // Dotfiles without another dot keep extensionless suffixing across repos.
+    const copiedEnv = await copyPath(repoA, '.env', '.env', repoB)
+    expect(copiedEnv).toBe('.env copy')
+    expect(await fs.readFile(path.join(repoB, '.env'), 'utf8')).toBe('EXISTING=1\n')
+    expect(await fs.readFile(path.join(repoB, '.env copy'), 'utf8')).toBe('SECRET=1\n')
+
+    // Path traversal and .git paths are rejected on both source and destination repos.
+    await expect(copyPath(repoA, '../escape.txt', 'escape.txt', repoB)).rejects.toThrow()
+    await expect(copyPath(repoA, 'README.md', '../escape.txt', repoB)).rejects.toThrow()
+    await expect(copyPath(repoA, '.git/HEAD', 'HEAD', repoB)).rejects.toThrow()
+    await expect(copyPath(repoA, 'README.md', '.git/README.md', repoB)).rejects.toThrow()
+    await expect(copyPath(repoA, 'sub/.git', 'out', repoB)).rejects.toThrow()
+
+    // Reject copying a folder into a nested repository inside itself.
+    const nestedRepo = path.join(repoA, '.agents', 'skills', 'spec-driven-development', 'nested-repo')
+    await fs.mkdir(nestedRepo, { recursive: true })
+    await expect(
+      copyPath(repoA, '.agents/skills/spec-driven-development', 'spec-driven-development', nestedRepo),
+    ).rejects.toThrow('into itself')
+  })
+
+  it('moves files and folders across repositories, rejects collisions/self-nesting, and falls back on EXDEV', async () => {
+    const repoA = await makeTempWorktree()
+    const repoB = await makeTempWorktree()
+
+    await fs.mkdir(path.join(repoA, 'pkg', 'sub'), { recursive: true })
+    await fs.writeFile(path.join(repoA, 'pkg', 'sub', 'index.ts'), 'export const v = 1\n')
+    await fs.writeFile(path.join(repoA, 'notes.txt'), 'from A\n')
+    await fs.writeFile(path.join(repoA, 'conflict.txt'), 'A\n')
+    await fs.writeFile(path.join(repoB, 'conflict.txt'), 'B\n')
+
+    // Collision in repo B fails without modifying either repo.
+    await expect(renamePath(repoA, 'conflict.txt', 'conflict.txt', repoB)).rejects.toThrow('already exists')
+    expect(await fs.readFile(path.join(repoA, 'conflict.txt'), 'utf8')).toBe('A\n')
+    expect(await fs.readFile(path.join(repoB, 'conflict.txt'), 'utf8')).toBe('B\n')
+
+    // Reject moving a folder into a nested repository inside itself.
+    const nestedRepo = path.join(repoA, 'pkg', 'nested-repo')
+    await fs.mkdir(nestedRepo, { recursive: true })
+    await expect(renamePath(repoA, 'pkg', 'pkg', nestedRepo)).rejects.toThrow('into itself')
+    await fs.rm(nestedRepo, { recursive: true, force: true })
+
+    // Move folder from repo A to repo B.
+    await renamePath(repoA, 'pkg', 'imported/pkg', repoB)
+    await expect(fs.lstat(path.join(repoA, 'pkg'))).rejects.toThrow()
+    expect(await fs.readFile(path.join(repoB, 'imported', 'pkg', 'sub', 'index.ts'), 'utf8')).toBe('export const v = 1\n')
+
+    // EXDEV cross-device fallback copies and removes source cleanly.
+    const exdevError = Object.assign(new Error('cross-device link not permitted'), { code: 'EXDEV' })
+    const renameSpy = vi.spyOn(fs, 'rename').mockRejectedValueOnce(exdevError)
+    await renamePath(repoA, 'notes.txt', 'docs/notes.txt', repoB)
+    expect(renameSpy).toHaveBeenCalledTimes(1)
+    await expect(fs.lstat(path.join(repoA, 'notes.txt'))).rejects.toThrow()
+    expect(await fs.readFile(path.join(repoB, 'docs', 'notes.txt'), 'utf8')).toBe('from A\n')
+  })
+
+  it('rebases and clears shared explorer clipboard only for matching source repository operations', () => {
+    useUi.getState().setExplorerClipboard({
+      mode: 'copy',
+      repoPath: '/repos/alpha',
+      repoName: 'alpha',
+      path: 'skills/spec/SKILL.md',
+      kind: 'file',
+    })
+
+    // Rename in another repo must not touch clipboard.
+    syncClipboardAfterRename('/repos/beta', 'skills', 'guides')
+    expect(useUi.getState().explorerClipboard?.path).toBe('skills/spec/SKILL.md')
+
+    // Rename of an ancestor folder in the source repo rebases the clipboard path.
+    syncClipboardAfterRename('/repos/alpha', 'skills', 'guides')
+    expect(useUi.getState().explorerClipboard?.path).toBe('guides/spec/SKILL.md')
+
+    // Delete in another repo must not clear clipboard.
+    syncClipboardAfterDelete('/repos/beta', 'guides')
+    expect(useUi.getState().explorerClipboard?.path).toBe('guides/spec/SKILL.md')
+
+    // Delete of an ancestor folder in the source repo clears the clipboard.
+    syncClipboardAfterDelete('/repos/alpha', 'guides/spec')
+    expect(useUi.getState().explorerClipboard).toBeNull()
   })
 })
 

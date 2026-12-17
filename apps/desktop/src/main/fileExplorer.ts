@@ -28,7 +28,7 @@ export function resolveWorktreePath(repoPath: string, relativePath: string): { r
   if (segments.some((seg) => !seg || seg === '.' || seg === '..')) {
     throw new Error(`Invalid path "${relativePath}".`)
   }
-  if (segments[0] === '.git') {
+  if (segments.includes('.git')) {
     throw new Error('Cannot modify the .git directory.')
   }
   const root = path.resolve(repoPath)
@@ -152,21 +152,47 @@ export async function createDirectory(repoPath: string, relativePath: string): P
   await fs.mkdir(target, { recursive: true })
 }
 
-/** Rename or move a file or folder inside the working tree. */
-export async function renamePath(repoPath: string, fromPath: string, toPath: string): Promise<void> {
+function normalizeComparePath(filePath: string): string {
+  return process.platform === 'win32' ? filePath.toLowerCase() : filePath
+}
+
+function isStrictlyInside(parent: string, candidate: string): boolean {
+  const rel = path.relative(normalizeComparePath(parent), normalizeComparePath(candidate))
+  return Boolean(rel) && !rel.startsWith('..') && !path.isAbsolute(rel)
+}
+
+function excludeGitFilter(src: string): boolean {
+  return path.basename(src) !== '.git'
+}
+
+/** Rename or move a file or folder inside the working tree, or across repositories when `destRepoPath` differs. */
+export async function renamePath(
+  repoPath: string,
+  fromPath: string,
+  toPath: string,
+  destRepoPath: string = repoPath,
+): Promise<void> {
   const from = resolveWorktreePath(repoPath, fromPath)
-  const to = resolveWorktreePath(repoPath, toPath)
-  if (from.relative === to.relative) return
+  const to = resolveWorktreePath(destRepoPath, toPath)
+
+  const realFromRoot = await fs.realpath(from.root).catch(() => from.root)
+  const realToRoot = await fs.realpath(to.root).catch(() => to.root)
+  const sameRoot = normalizeComparePath(realFromRoot) === normalizeComparePath(realToRoot)
+  if (sameRoot && from.relative === to.relative) return
 
   const sourceStat = await fs.lstat(from.target).catch(() => null)
   if (!sourceStat) {
     throw new Error(`"${from.relative}" does not exist.`)
   }
-  if (sourceStat.isDirectory() && to.relative.startsWith(`${from.relative}/`)) {
-    throw new Error(`Cannot move "${from.relative}" into itself.`)
+  if (sourceStat.isDirectory()) {
+    const realFrom = await fs.realpath(from.target).catch(() => from.target)
+    const realTo = path.resolve(realToRoot, to.relative)
+    if (isStrictlyInside(realFrom, realTo)) {
+      throw new Error(`Cannot move "${from.relative}" into itself.`)
+    }
   }
 
-  const caseOnlyRename = from.relative.toLowerCase() === to.relative.toLowerCase()
+  const caseOnlyRename = sameRoot && from.relative.toLowerCase() === to.relative.toLowerCase()
   if (caseOnlyRename) {
     // Handle case-only renames on case-insensitive filesystems (macOS/Windows) via a temporary sibling path.
     const parent = path.dirname(from.target)
@@ -189,7 +215,23 @@ export async function renamePath(repoPath: string, fromPath: string, toPath: str
     throw new Error(`"${to.relative}" already exists.`)
   }
   await fs.mkdir(path.dirname(to.target), { recursive: true })
-  await fs.rename(from.target, to.target)
+  try {
+    await fs.rename(from.target, to.target)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== 'EXDEV') throw error
+    await fs.cp(from.target, to.target, {
+      recursive: true,
+      errorOnExist: true,
+      force: false,
+      filter: excludeGitFilter,
+    })
+    try {
+      await fs.rm(from.target, { recursive: true, force: false })
+    } catch (rmError) {
+      await fs.rm(to.target, { recursive: true, force: true }).catch(() => undefined)
+      throw rmError
+    }
+  }
 }
 
 function splitCopyName(name: string, isDirectory: boolean): { stem: string; ext: string } {
@@ -200,17 +242,27 @@ function splitCopyName(name: string, isDirectory: boolean): { stem: string; ext:
   return { stem: name.slice(0, dot), ext: name.slice(dot) }
 }
 
-/** Copy a file or folder inside the working tree, generating a non-colliding `copy` suffix when needed. */
-export async function copyPath(repoPath: string, fromPath: string, toPath: string): Promise<string> {
+/** Copy a file or folder inside the working tree (or across repositories when `destRepoPath` differs), generating a non-colliding `copy` suffix when needed. */
+export async function copyPath(
+  repoPath: string,
+  fromPath: string,
+  toPath: string,
+  destRepoPath: string = repoPath,
+): Promise<string> {
   const from = resolveWorktreePath(repoPath, fromPath)
-  const to = resolveWorktreePath(repoPath, toPath)
+  const to = resolveWorktreePath(destRepoPath, toPath)
 
   const sourceStat = await fs.lstat(from.target).catch(() => null)
   if (!sourceStat) {
     throw new Error(`"${from.relative}" does not exist.`)
   }
-  if (sourceStat.isDirectory() && to.relative.startsWith(`${from.relative}/`)) {
-    throw new Error(`Cannot copy "${from.relative}" into itself.`)
+  if (sourceStat.isDirectory()) {
+    const realFrom = await fs.realpath(from.target).catch(() => from.target)
+    const realToRoot = await fs.realpath(to.root).catch(() => to.root)
+    const realTo = path.resolve(realToRoot, to.relative)
+    if (isStrictlyInside(realFrom, realTo)) {
+      throw new Error(`Cannot copy "${from.relative}" into itself.`)
+    }
   }
 
   const slash = to.relative.lastIndexOf('/')
@@ -232,7 +284,12 @@ export async function copyPath(repoPath: string, fromPath: string, toPath: strin
   }
 
   await fs.mkdir(path.dirname(candidateTarget), { recursive: true })
-  await fs.cp(from.target, candidateTarget, { recursive: true, errorOnExist: true, force: false })
+  await fs.cp(from.target, candidateTarget, {
+    recursive: true,
+    errorOnExist: true,
+    force: false,
+    filter: excludeGitFilter,
+  })
   return candidateRel
 }
 

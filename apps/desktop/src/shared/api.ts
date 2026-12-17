@@ -172,10 +172,10 @@ export interface AppApi {
   listWorktreeDirectory(repoPath: string, relativePath: string): Promise<WorktreeEntry[]>
   /** Create a folder (and any missing parents) inside the working tree. */
   createDirectory(repoPath: string, relativePath: string): Promise<void>
-  /** Rename or move a file or folder inside the working tree. */
-  renamePath(repoPath: string, fromPath: string, toPath: string): Promise<void>
-  /** Copy a file or folder inside the working tree, returning the created relative path. */
-  copyPath(repoPath: string, fromPath: string, toPath: string): Promise<string>
+  /** Rename or move a file or folder inside the working tree, or across repositories when `destRepoPath` is provided. */
+  renamePath(repoPath: string, fromPath: string, toPath: string, destRepoPath?: string): Promise<void>
+  /** Copy a file or folder inside the working tree (or across repositories when `destRepoPath` is provided), returning the created relative path. */
+  copyPath(repoPath: string, fromPath: string, toPath: string, destRepoPath?: string): Promise<string>
   /** Delete a file or folder (recursively) inside the working tree. */
   deletePath(repoPath: string, relativePath: string): Promise<void>
   /** Repository paths requested at launch, by command line argument or `OPENGIT_OPEN_PATH`. */

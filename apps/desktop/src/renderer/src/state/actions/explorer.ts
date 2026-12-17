@@ -6,18 +6,37 @@
 import type { StoreApi } from 'zustand'
 import type { AgentGitContext } from '@shared/agentChat'
 import { api, errorMessage } from '@renderer/api/client'
+import { useApp } from '@renderer/state/appStore'
 import type { CenterView, FileDraft, RepoState } from '@renderer/state/repoStore'
-import { toast } from '@renderer/state/uiStore'
+import { toast, useUi, type ExplorerClipboard } from '@renderer/state/uiStore'
 import { confirm } from '@renderer/ui/confirm'
 import { prompt } from '@renderer/ui/prompt'
 import { rebasePath } from '@renderer/util/explorerTree'
 import { newPathError } from '@renderer/util/fileText'
 import { baseName, dirName } from '@renderer/util/format'
+import { samePath } from '@renderer/util/paths'
 
-export interface ExplorerClipboard {
-  mode: 'copy' | 'cut'
-  path: string
-  kind: 'file' | 'dir'
+export type { ExplorerClipboard }
+
+function findOpenRepoStore(repoPath: string): StoreApi<RepoState> | undefined {
+  const stores = useApp.getState().repoStores
+  return stores[repoPath] ?? Object.entries(stores).find(([key]) => samePath(key, repoPath))?.[1]
+}
+
+/** Update the shared File Explorer clipboard when its referenced source entry (or an ancestor) is renamed or moved. */
+export function syncClipboardAfterRename(repoPath: string, fromPath: string, toPath: string): void {
+  if (fromPath === toPath) return
+  const clip = useUi.getState().explorerClipboard
+  if (!clip || !samePath(clip.repoPath, repoPath)) return
+  const rebased = rebasePath(clip.path, fromPath, toPath)
+  if (rebased) useUi.getState().setExplorerClipboard({ ...clip, path: rebased })
+}
+
+/** Clear the shared File Explorer clipboard when its referenced source entry (or an ancestor) is deleted. */
+export function syncClipboardAfterDelete(repoPath: string, targetPath: string): void {
+  const clip = useUi.getState().explorerClipboard
+  if (!clip || !samePath(clip.repoPath, repoPath)) return
+  if (isTargetOrInside(clip.path, targetPath)) useUi.getState().setExplorerClipboard(null)
 }
 
 function normalizeFolderInput(raw: string): string {
@@ -194,6 +213,7 @@ export async function renameEntry(store: StoreApi<RepoState>, entryPath: string,
         throw new Error(errorMessage(cause))
       }
       syncRenamedPathsInStore(store, entryPath, nextPath)
+      syncClipboardAfterRename(repoPath, entryPath, nextPath)
       renamedTo = nextPath
       await store.getState().refresh('worktree')
     },
@@ -222,6 +242,7 @@ export async function moveEntry(
     try {
       await api.app.renamePath(repoPath, entryPath, nextPath)
       syncRenamedPathsInStore(store, entryPath, nextPath)
+      syncClipboardAfterRename(repoPath, entryPath, nextPath)
       await store.getState().refresh('worktree')
       return nextPath
     } catch (cause) {
@@ -263,6 +284,7 @@ export async function moveEntry(
         throw new Error(errorMessage(cause))
       }
       syncRenamedPathsInStore(store, entryPath, nextPath)
+      syncClipboardAfterRename(repoPath, entryPath, nextPath)
       movedTo = nextPath
       await store.getState().refresh('worktree')
     },
@@ -270,23 +292,41 @@ export async function moveEntry(
   return movedTo
 }
 
-/** Paste a copied or cut entry into `targetFolder` (empty string for repository root). */
+/** Paste a copied or cut entry into `targetFolder` (empty string for repository root), within the same repository or from another repository. */
 export async function pasteEntry(
   store: StoreApi<RepoState>,
   clipboard: ExplorerClipboard,
   targetFolder: string,
 ): Promise<{ pastedPath: string; clearClipboard: boolean } | null> {
+  const targetRepoPath = store.getState().path
+  const sourceRepoPath = clipboard.repoPath
+  const isSameRepo = samePath(sourceRepoPath, targetRepoPath)
   const folder = normalizeFolderInput(targetFolder)
   const name = baseName(clipboard.path)
   const destPath = folder ? `${folder}/${name}` : name
 
   if (clipboard.mode === 'cut') {
-    const moved = await moveEntry(store, clipboard.path, clipboard.kind, folder)
-    return moved ? { pastedPath: moved, clearClipboard: true } : null
+    if (isSameRepo) {
+      const moved = await moveEntry(store, clipboard.path, clipboard.kind, folder)
+      return moved ? { pastedPath: moved, clearClipboard: true } : null
+    }
+    try {
+      await api.app.renamePath(sourceRepoPath, clipboard.path, destPath, targetRepoPath)
+      const sourceStore = findOpenRepoStore(sourceRepoPath)
+      if (sourceStore) {
+        syncDeletedPathInStore(sourceStore, clipboard.path)
+        void sourceStore.getState().refresh('worktree')
+      }
+      await store.getState().refresh('worktree')
+      return { pastedPath: destPath, clearClipboard: true }
+    } catch (cause) {
+      toast('error', `Could not paste "${clipboard.path}"`, errorMessage(cause))
+      return null
+    }
   }
 
   try {
-    const pastedPath = await api.app.copyPath(store.getState().path, clipboard.path, destPath)
+    const pastedPath = await api.app.copyPath(sourceRepoPath, clipboard.path, destPath, targetRepoPath)
     await store.getState().refresh('worktree')
     return { pastedPath, clearClipboard: false }
   } catch (cause) {
@@ -320,8 +360,10 @@ export async function deleteEntry(store: StoreApi<RepoState>, entryPath: string,
   })
   if (!confirmed) return false
   try {
-    await api.app.deletePath(store.getState().path, entryPath)
+    const repoPath = store.getState().path
+    await api.app.deletePath(repoPath, entryPath)
     syncDeletedPathInStore(store, entryPath)
+    syncClipboardAfterDelete(repoPath, entryPath)
     await store.getState().refresh('worktree')
     return true
   } catch (cause) {

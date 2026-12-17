@@ -59,7 +59,6 @@ import {
   openInTerminal,
   pasteEntry,
   renameEntry,
-  type ExplorerClipboard,
 } from '@renderer/state/actions'
 import { addFileToChat, addFolderToChat } from '@renderer/state/actions/chatContext'
 import { openPathInDefaultApp, openWithLiveServer } from '@renderer/state/actions/liveServer'
@@ -67,7 +66,7 @@ import { tidy } from '@renderer/state/actions/menus'
 import { useApp } from '@renderer/state/appStore'
 import { useBranchColors } from '@renderer/state/branchColors'
 import { rebasingBranch, useRepo, useRepoStore } from '@renderer/state/repoStore'
-import { openMenuAt, toast, type MenuItem } from '@renderer/state/uiStore'
+import { openMenuAt, toast, useUi, type MenuItem } from '@renderer/state/uiStore'
 import { Button, IconButton } from '@renderer/ui/Button'
 import { FileTypeIcon } from '@renderer/ui/FileTypeIcon'
 import { EmptyState, SegmentedControl, Spinner } from '@renderer/ui/Misc'
@@ -76,7 +75,7 @@ import { buildWorktreeTree, filterWorktreeEntries, rebasePath, type ExplorerTree
 import { compileFilterExpression } from '@renderer/util/fileFilter'
 import { comparePaths } from '@renderer/util/fileTree'
 import { baseName, countLabel, dirName } from '@renderer/util/format'
-import { joinPath } from '@renderer/util/paths'
+import { joinPath, samePath } from '@renderer/util/paths'
 import { platform } from '@renderer/util/platform'
 import { shortcutLabel } from '@renderer/ui/Misc'
 import { isHtmlPath } from '@renderer/components/code/htmlUtils'
@@ -149,7 +148,8 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
   const [descending, setDescending] = useState(false)
   const [openDirs, setOpenDirs] = useState<ReadonlySet<string>>(new Set())
   const [selected, setSelected] = useState<{ path: string; kind: 'file' | 'dir' } | null>(null)
-  const [clipboard, setClipboard] = useState<ExplorerClipboard | null>(null)
+  const clipboard = useUi((state) => state.explorerClipboard)
+  const setClipboard = useUi((state) => state.setExplorerClipboard)
   const [dropTarget, setDropTarget] = useState<string | null>(null)
   const draggedRef = useRef<{ path: string; kind: 'file' | 'dir' } | null>(null)
   const loadSeqRef = useRef(0)
@@ -278,6 +278,12 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
   const headName = status && (status.head.type === 'branch' || status.head.type === 'unborn') ? status.head.name : ''
   const branchLabel = branch?.name ?? headName
   const worktreeName = baseName(repoPath)
+  const repoLabel = info?.isLinkedWorktree ? `${info.name} · ${worktreeName}` : (info?.name ?? worktreeName)
+  const clipboardFromOtherRepo = Boolean(clipboard && !samePath(clipboard.repoPath, repoPath))
+
+  const copyToClipboard = (mode: 'copy' | 'cut', entryPath: string, kind: 'file' | 'dir') => {
+    setClipboard({ mode, repoPath, repoName: repoLabel, path: entryPath, kind })
+  }
 
   const statusByPath = useMemo(() => {
     const map = new Map<string, FileChange>()
@@ -457,13 +463,13 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
         label: 'Copy',
         icon: <Copy />,
         shortcut: shortcutLabel('Mod+C', p),
-        onSelect: () => setClipboard({ mode: 'copy', path: filePath, kind: 'file' }),
+        onSelect: () => copyToClipboard('copy', filePath, 'file'),
       },
       {
         label: 'Cut',
         icon: <Scissors />,
         shortcut: shortcutLabel('Mod+X', p),
-        onSelect: () => setClipboard({ mode: 'cut', path: filePath, kind: 'file' }),
+        onSelect: () => copyToClipboard('cut', filePath, 'file'),
       },
       ...(clipboard
         ? [
@@ -524,13 +530,13 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
         label: 'Copy',
         icon: <Copy />,
         shortcut: shortcutLabel('Mod+C', p),
-        onSelect: () => setClipboard({ mode: 'copy', path: folderPath, kind: 'dir' }),
+        onSelect: () => copyToClipboard('copy', folderPath, 'dir'),
       },
       {
         label: 'Cut',
         icon: <Scissors />,
         shortcut: shortcutLabel('Mod+X', p),
-        onSelect: () => setClipboard({ mode: 'cut', path: folderPath, kind: 'dir' }),
+        onSelect: () => copyToClipboard('cut', folderPath, 'dir'),
       },
       { type: 'separator' },
       { label: 'Open in terminal', onSelect: () => openInTerminal(absolute) },
@@ -618,13 +624,13 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
     const mod = p === 'darwin' ? event.metaKey : event.ctrlKey
     if (mod && event.key.toLowerCase() === 'c' && selected) {
       event.preventDefault()
-      setClipboard({ mode: 'copy', path: selected.path, kind: selected.kind })
+      copyToClipboard('copy', selected.path, selected.kind)
       toast('info', `Copied "${baseName(selected.path)}"`)
       return
     }
     if (mod && event.key.toLowerCase() === 'x' && selected) {
       event.preventDefault()
-      setClipboard({ mode: 'cut', path: selected.path, kind: selected.kind })
+      copyToClipboard('cut', selected.path, selected.kind)
       toast('info', `Cut "${baseName(selected.path)}"`)
       return
     }
@@ -655,7 +661,7 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
     const change = statusByPath.get(filePath)
     const unsaved = Boolean(drafts[filePath])
     const isActive = openFilePath === filePath || selected?.path === filePath
-    const isCut = clipboard?.mode === 'cut' && clipboard.path === filePath
+    const isCut = clipboard?.mode === 'cut' && samePath(clipboard.repoPath, repoPath) && clipboard.path === filePath
     const folder = depth === undefined ? dirName(filePath) : ''
     return (
       <div
@@ -754,7 +760,7 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
       : filtering || openDirs.has(node.path)
     const Icon = open ? FolderOpen : Folder
     const isActive = selected?.kind === 'dir' && selected.path === node.path
-    const isCut = clipboard?.mode === 'cut' && clipboard.path === node.path
+    const isCut = clipboard?.mode === 'cut' && samePath(clipboard.repoPath, repoPath) && clipboard.path === node.path
     const isDrop = dropTarget === node.path
     const ignored = Boolean(node.ignored)
     return (
@@ -1007,9 +1013,17 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
 
       {clipboard && (
         <div className="og-explorer__clipboard" data-testid="explorer-clipboard">
-          <span className="og-truncate">
+          <span
+            className="og-truncate"
+            data-tip={clipboardFromOtherRepo ? `${clipboard.repoName}: ${clipboard.path}` : clipboard.path}
+          >
             {clipboard.mode === 'cut' ? 'Cut: ' : 'Copied: '}
             <strong className="mono">{baseName(clipboard.path)}</strong>
+            {clipboardFromOtherRepo && (
+              <span className="og-explorer__clipboard-source" data-testid="explorer-clipboard-source">
+                {' '}from {clipboard.repoName}
+              </span>
+            )}
           </span>
           <div className="og-explorer__clipboard-actions">
             <Button
@@ -1034,13 +1048,19 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
       <div
         className={cx('og-explorer__body', dropTarget === '' && 'og-explorer__body--drop-target')}
         data-testid="explorer-entries"
+        tabIndex={-1}
+        onClick={(event) => {
+          if (event.target === event.currentTarget) setSelected(null)
+        }}
         onDragOver={onDragOverFolder('')}
         onDragLeave={(event) => {
           if (event.currentTarget === event.target && dropTarget === '') setDropTarget(null)
         }}
         onDrop={onDropIntoFolder('')}
         onContextMenu={(event) => {
-          if (event.target === event.currentTarget) openItemMenu(buildRootMenu(), event)
+          if (!(event.target instanceof Element && event.target.closest('.og-explorer__row'))) {
+            openItemMenu(buildRootMenu(), event)
+          }
         }}
       >
         {error ? (

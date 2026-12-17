@@ -78,11 +78,24 @@ export interface TooltipState {
   side?: TooltipSide
 }
 
+export interface ExplorerClipboard {
+  mode: 'copy' | 'cut'
+  /** Working-tree root path of the repository where the entry was copied or cut. */
+  repoPath: string
+  /** Display name of the source repository or worktree. */
+  repoName: string
+  /** Repository-relative POSIX path of the copied or cut entry. */
+  path: string
+  kind: 'file' | 'dir'
+}
+
 export interface UiState {
   menu: MenuState | null
   dialog: OpenDialog | null
   toasts: Toast[]
   tooltip: TooltipState | null
+  /** Shared File Explorer clipboard entry, preserved across repository tabs and worktrees. */
+  explorerClipboard: ExplorerClipboard | null
   /** Increases each time something asks for the commit history search to be focused. */
   graphSearchRequests: number
   /** Increases each time something asks for the left panel filter to be focused. */
@@ -98,6 +111,7 @@ export interface UiState {
   updateToast: (id: number, patch: Partial<Omit<Toast, 'id'>>) => void
   dismissToast: (id: number) => void
   showTooltip: (tooltip: TooltipState | null) => void
+  setExplorerClipboard: (clipboard: ExplorerClipboard | null) => void
 }
 
 let nextId = 1
@@ -108,6 +122,7 @@ export const useUi = create<UiState>()((set, get) => ({
   dialog: null,
   toasts: [],
   tooltip: null,
+  explorerClipboard: null,
   graphSearchRequests: 0,
   leftFilterRequests: 0,
   leftPanelToggles: 0,
@@ -164,6 +179,8 @@ export const useUi = create<UiState>()((set, get) => ({
   dismissToast: (id) => set((state) => ({ toasts: state.toasts.filter((toast) => toast.id !== id) })),
 
   showTooltip: (tooltip) => set({ tooltip }),
+
+  setExplorerClipboard: (explorerClipboard) => set({ explorerClipboard }),
 }))
 
 /** Ask the commit history search to take focus. */
