@@ -166,9 +166,32 @@ export interface AgentTerminalContext {
   lineCount?: number
 }
 
+/** A GitHub issue explicitly attached by the user as context for an agent chat message. */
+export interface AgentIssueContext {
+  kind: 'issue'
+  /** Issue number on GitHub (positive integer). */
+  number: number
+  /** Issue title. */
+  title: string
+  /** Hosting repository slug (e.g. `owner/repo`), when known. */
+  repoSlug?: string
+  /** Current state (`open` or `closed`), when known. */
+  state?: 'open' | 'closed'
+  /** Reason a closed issue was closed (`completed` or `not planned`), when known. */
+  stateReason?: 'completed' | 'not planned' | null
+  /** Author login, when known. */
+  author?: string
+  /** Issue labels, when known. */
+  labels?: string[]
+  /** Assignee logins, when known. */
+  assignees?: string[]
+  /** Web URL of the issue, when known. */
+  url?: string
+}
+
 /**
  * A git item explicitly attached by the user as context for an agent chat message:
- * a commit, a branch (local or remote), a tag, a worktree checkout, a file, a folder, a diff snippet, or a terminal selection.
+ * a commit, a branch (local or remote), a tag, a worktree checkout, a file, a folder, a diff snippet, a terminal selection, or a GitHub issue.
  */
 export type AgentGitContext =
   | { kind: 'commit'; sha: string; summary?: string }
@@ -179,17 +202,18 @@ export type AgentGitContext =
   | { kind: 'folder'; path: string }
   | AgentDiffContext
   | AgentTerminalContext
+  | AgentIssueContext
 
 export type AgentGitContextKind = AgentGitContext['kind']
 
 /**
  * Something the user sends with a message: a file by its path, an image that
  * has no file of its own (one pasted, or dragged from a web page), as base64,
- * or a git context item (commit, branch, tag, worktree, file, folder, diff snippet, or terminal selection).
+ * or a git context item (commit, branch, tag, worktree, file, folder, diff snippet, terminal selection, or GitHub issue).
  */
 export type AgentAttachment = { path: string } | { name: string; mimeType: string; data: string } | AgentGitContext
 
-/** Type guard for git context attachments (commit, branch, tag, worktree, file, folder, diff snippet, or terminal selection). */
+/** Type guard for git context attachments (commit, branch, tag, worktree, file, folder, diff snippet, terminal selection, or GitHub issue). */
 export function isGitContextAttachment(attachment: AgentAttachment): attachment is AgentGitContext {
   return 'kind' in attachment
 }
@@ -311,6 +335,10 @@ export function gitContextKey(context: AgentGitContext): string {
     }
     case 'terminal':
       return `terminal:${context.title}:${context.cwd ?? ''}:${hashText(context.selectedText)}`
+    case 'issue': {
+      const slug = context.repoSlug?.trim().toLowerCase()
+      return slug ? `issue:${slug}#${context.number}` : `issue:#${context.number}`
+    }
   }
 }
 
@@ -366,6 +394,10 @@ export function gitContextLabel(context: AgentGitContext): string {
       const lines = context.lineCount ?? (context.selectedText ? context.selectedText.split(/\r?\n/).length : 0)
       const count = lines > 1 ? ` (${lines} lines)` : lines === 1 ? ' (1 line)' : ''
       return `${context.title || 'Terminal'}${count}`
+    }
+    case 'issue': {
+      const title = context.title.trim()
+      return title ? `#${context.number} ${title}` : `#${context.number}`
     }
   }
 }
@@ -443,6 +475,21 @@ export function gitContextDetail(context: AgentGitContext): string {
         const snippet = preview.length > 240 ? `${preview.slice(0, 240)}…` : preview
         lines.push('', snippet)
       }
+      return lines.join('\n')
+    }
+    case 'issue': {
+      const slug = context.repoSlug?.trim()
+      const ref = slug ? `${slug}#${context.number}` : `#${context.number}`
+      const title = context.title.trim()
+      const lines = [title ? `GitHub Issue ${ref}: ${title}` : `GitHub Issue ${ref}`]
+      if (context.state) {
+        const stateLabel = context.state === 'closed' && context.stateReason ? `closed (${context.stateReason})` : context.state
+        lines.push(`State: ${stateLabel}`)
+      }
+      if (context.author) lines.push(`Author: ${context.author}`)
+      if (context.labels && context.labels.length > 0) lines.push(`Labels: ${context.labels.join(', ')}`)
+      if (context.assignees && context.assignees.length > 0) lines.push(`Assignees: ${context.assignees.join(', ')}`)
+      if (context.url) lines.push(context.url)
       return lines.join('\n')
     }
   }

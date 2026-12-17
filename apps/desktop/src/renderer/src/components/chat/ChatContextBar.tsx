@@ -1,5 +1,6 @@
 /** Render-time filtered bar showing undelivered git attachments queued for the next message. */
 import {
+  CircleDot,
   FileCode,
   FileDiff,
   Folder,
@@ -40,6 +41,8 @@ export function gitContextIcon(kind: AgentGitContextKind) {
       return FileCode
     case 'terminal':
       return Terminal
+    case 'issue':
+      return CircleDot
   }
 }
 

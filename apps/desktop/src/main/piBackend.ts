@@ -18,7 +18,7 @@ import {
   isProviderUsable,
   supportedReasoningLevels,
 } from '../shared/settings'
-import type { AiCatalogProvider, AiCustomModel, AiModelRef, AiReasoningEffort, AiSettings } from '../shared/types'
+import type { AiCatalogProvider, AiCustomModel, AiModelRef, AiReasoningEffort, AiSettings, IssueDetails } from '../shared/types'
 import { readAttachments, type AttachmentImageTools } from './agentAttachments'
 import type { AgentChatSessionEvent, AgentChatSessionHandle, AiBackend, AiCompleteOptions, AiCompleteResult, AiReadOnlyTaskOptions, CreateChatSessionOptions } from './aiBackend'
 import { recordActivityError } from './activity'
@@ -233,6 +233,8 @@ export interface CreatePiBackendOptions {
   agentDir: () => string
   /** Initial AI settings loaded from disk. */
   initialSettings?: AiSettings
+  /** Optional GitHub issue reader used to enrich attached GitHub issues with body and comments. */
+  readGitHubIssue?: (repoPath: string, number: number) => Promise<IssueDetails>
 }
 
 export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
@@ -836,7 +838,9 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
         })
       },
       prepareAttachments(attachments) {
-        return readAttachments(imageTools, attachments, sessionOptions.cwd)
+        return readAttachments(imageTools, attachments, sessionOptions.cwd, {
+          readGitHubIssue: options.readGitHubIssue,
+        })
       },
       async prompt(message, images) {
         if (!activeModel()) {

@@ -23,8 +23,15 @@ import {
   type AgentDiffContext,
   type AgentGitContext,
 } from '../shared/agentChat'
+import type { IssueDetails } from '../shared/types'
 import type { PreparedAttachments } from './aiBackend'
 import { collectIgnoredPaths } from './fileExplorer'
+
+/** Optional contextual readers supplied by the main process when preparing attachments. */
+export interface ReadAttachmentsOptions {
+  /** Load full GitHub issue details (body and comments) for a repository checkout. */
+  readGitHubIssue?: (repoPath: string, number: number) => Promise<IssueDetails>
+}
 
 /** Image conversion and resizing helpers supplied by the active backend. */
 export interface AttachmentImageTools {
@@ -920,7 +927,101 @@ function prepareTerminalContext(
   }
 }
 
-export async function readAttachments(tools: AttachmentImageTools, attachments: AgentAttachment[], cwd?: string): Promise<PreparedAttachments> {
+async function prepareIssueContext(
+  cwd: string | undefined,
+  attachment: Extract<AgentGitContext, { kind: 'issue' }>,
+  readGitHubIssue?: (repoPath: string, number: number) => Promise<IssueDetails>,
+): Promise<{ text: string; shown: PreparedAttachments['shown'][number] }> {
+  let details: IssueDetails | null = null
+  if (cwd && readGitHubIssue && attachment.number > 0) {
+    try {
+      details = await readGitHubIssue(cwd, attachment.number)
+    } catch {
+      details = null
+    }
+  }
+
+  const repoSlug = attachment.repoSlug?.trim() || undefined
+  const title = (details?.title || attachment.title).trim()
+  const state = details?.state ?? attachment.state
+  const stateReason = details ? details.stateReason : attachment.stateReason
+  const author = details?.author || attachment.author || undefined
+  const labels = (details ? details.labels : (attachment.labels ?? [])).map((label) => label.trim()).filter(Boolean)
+  const assignees = (details ? details.assignees : (attachment.assignees ?? [])).map((assignee) => assignee.trim()).filter(Boolean)
+  const url = details?.url || attachment.url || undefined
+
+  const resolved: Extract<AgentGitContext, { kind: 'issue' }> = {
+    kind: 'issue',
+    number: details?.number ?? attachment.number,
+    title,
+    ...(repoSlug ? { repoSlug } : {}),
+    ...(state ? { state } : {}),
+    ...(stateReason !== undefined && stateReason !== null ? { stateReason } : {}),
+    ...(author ? { author } : {}),
+    ...(labels.length > 0 ? { labels } : {}),
+    ...(assignees.length > 0 ? { assignees } : {}),
+    ...(url ? { url } : {}),
+  }
+
+  const stateLabel = state === 'closed' && stateReason ? `closed (${stateReason})` : state
+  const meta = [
+    `Issue: #${resolved.number}${title ? ` — ${title}` : ''}`,
+    repoSlug ? `Repository: ${repoSlug}` : '',
+    stateLabel ? `State: ${stateLabel}` : '',
+    author ? `Author: ${author}` : '',
+    labels.length > 0 ? `Labels: ${labels.join(', ')}` : '',
+    assignees.length > 0 ? `Assignees: ${assignees.join(', ')}` : '',
+    url ? `URL: ${url}` : '',
+  ].filter(Boolean)
+
+  const sections: string[] = [meta.join('\n')]
+  if (details) {
+    const bodyText = details.body.trim()
+    sections.push(bodyText ? `Description:\n${bodyText}` : 'Description:\n[No description provided.]')
+    if (details.comments.length > 0) {
+      const formatted = details.comments.map((comment) => {
+        const who = comment.author || 'unknown'
+        const when = comment.createdAt > 0 ? ` (${new Date(comment.createdAt).toISOString()})` : ''
+        const text = comment.body.trim() || '[Empty comment]'
+        return `${who}${when}:\n${text}`
+      })
+      sections.push(`Comments (${details.comments.length}):\n${formatted.join('\n\n---\n\n')}`)
+    } else if (details.commentsUnavailable) {
+      sections.push(`Comments: unavailable (${details.commentsUnavailable})`)
+    }
+  } else {
+    sections.push('Note: Full issue description and comments could not be loaded; only list metadata is included.')
+  }
+
+  const hint = repoSlug
+    ? `run \`gh issue view ${resolved.number} --repo ${repoSlug}\` to inspect the rest`
+    : `run \`gh issue view ${resolved.number}\` to inspect the rest`
+  const body = trimGitContext(sections.join('\n\n'), hint)
+  return {
+    text: gitContextBlock(
+      'issue',
+      {
+        number: String(resolved.number),
+        repo: repoSlug,
+        state: resolved.state,
+        url,
+      },
+      body,
+    ),
+    shown: {
+      name: gitContextLabel(resolved),
+      kind: 'issue',
+      detail: gitContextDetail(resolved),
+    },
+  }
+}
+
+export async function readAttachments(
+  tools: AttachmentImageTools,
+  attachments: AgentAttachment[],
+  cwd?: string,
+  options?: ReadAttachmentsOptions,
+): Promise<PreparedAttachments> {
   if (attachments.length > MAX_ATTACHMENTS) throw new Error(`A message can take at most ${MAX_ATTACHMENTS} files.`)
   const read: PreparedAttachments = { text: '', images: [], shown: [] }
 
@@ -958,6 +1059,12 @@ export async function readAttachments(tools: AttachmentImageTools, attachments: 
       }
       if (attachment.kind === 'terminal') {
         const prepared = prepareTerminalContext(attachment, cwd)
+        read.text += prepared.text
+        read.shown.push(prepared.shown)
+        continue
+      }
+      if (attachment.kind === 'issue') {
+        const prepared = await prepareIssueContext(cwd, attachment, options?.readGitHubIssue)
         read.text += prepared.text
         read.shown.push(prepared.shown)
         continue

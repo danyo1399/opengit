@@ -89,9 +89,17 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
   const liveServer = createLiveServerApi({
     onChange: (servers) => broadcast('liveServer:changed', { servers }),
   })
+  const github = createGitHubApi({
+    onHosts: (hosts) => broadcast('github:hosts', { hosts }),
+    accounts: githubAccounts,
+    issueFilters: githubIssueFilters,
+    onIssueFiltersChanged: (repoKey, filters) => broadcast('github:issueFilters', { repoKey, filters }),
+    onIssueCreateProgress: (progress) => broadcast('issue:createProgress', progress),
+  })
   const aiBackend = createPiBackend({
     agentDir: () => path.join(activeProfileDataDir(), 'agent-runtime'),
     initialSettings: initialSettings.ai,
+    readGitHubIssue: (repoPath, number) => github.viewIssue(repoPath, number),
   })
   const chat = createAgentChatApi({
     backend: aiBackend,
@@ -177,13 +185,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
       onProgress: (repoPath, progress) => broadcast('git:progress', { repoPath, progress }),
       getIgnoredArtifactPatterns: async () => (await loadSettings()).agents.ignoredArtifactPatterns,
     }),
-    github: createGitHubApi({
-      onHosts: (hosts) => broadcast('github:hosts', { hosts }),
-      accounts: githubAccounts,
-      issueFilters: githubIssueFilters,
-      onIssueFiltersChanged: (repoKey, filters) => broadcast('github:issueFilters', { repoKey, filters }),
-      onIssueCreateProgress: (progress) => broadcast('issue:createProgress', progress),
-    }),
+    github,
     gitlab: createGitLabApi({
       onIssueCreateProgress: (progress) => broadcast('issue:createProgress', progress),
     }),

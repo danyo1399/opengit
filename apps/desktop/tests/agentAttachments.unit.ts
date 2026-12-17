@@ -672,4 +672,133 @@ describe('git context attachments to agent chat', () => {
       await fs.rm(folderRepo, { recursive: true, force: true })
     }
   })
+
+  it('prepares GitHub issue attachments with full details, graceful fallback, and truncation', async () => {
+    const readFull = await readAttachments(
+      sdk,
+      [
+        {
+          kind: 'issue',
+          number: 44,
+          title: 'Commit and Merge is unusable',
+          repoSlug: 'octocat/demo',
+          state: 'open',
+          author: 'linus',
+          labels: ['bug'],
+          assignees: ['ada'],
+          url: 'https://github.com/octocat/demo/issues/44',
+        },
+      ],
+      '/tmp/repo',
+      {
+        readGitHubIssue: async (_repoPath, number) => ({
+          number,
+          title: 'Commit and Merge is unusable after conflict resolution',
+          state: 'open',
+          stateReason: null,
+          author: 'linus',
+          authorAvatarUrl: '',
+          url: 'https://github.com/octocat/demo/issues/44',
+          createdAt: Date.parse('2026-12-01T10:00:00Z'),
+          updatedAt: Date.parse('2026-12-02T12:00:00Z'),
+          labels: ['bug', 'merge'],
+          assignees: ['ada'],
+          body: 'Steps to reproduce:\n1. Resolve conflicts\n2. Try to commit',
+          comments: [
+            {
+              author: 'ada',
+              createdAt: Date.parse('2026-12-02T11:30:00Z'),
+              body: 'Confirmed on macOS.',
+              url: 'https://github.com/octocat/demo/issues/44#issuecomment-1',
+            },
+          ],
+          isAuthor: false,
+          isAssignee: true,
+        }),
+      },
+    )
+
+    expect(readFull.images).toEqual([])
+    expect(readFull.text).toContain(
+      '<git-context kind="issue" number="44" repo="octocat/demo" state="open" url="https://github.com/octocat/demo/issues/44">',
+    )
+    expect(readFull.text).toContain('Issue: #44 — Commit and Merge is unusable after conflict resolution')
+    expect(readFull.text).toContain('Repository: octocat/demo')
+    expect(readFull.text).toContain('Labels: bug, merge')
+    expect(readFull.text).toContain('Description:\nSteps to reproduce:\n1. Resolve conflicts\n2. Try to commit')
+    expect(readFull.text).toContain('Comments (1):\nada (2026-12-02T11:30:00.000Z):\nConfirmed on macOS.')
+    expect(readFull.shown).toEqual([
+      {
+        name: '#44 Commit and Merge is unusable after conflict resolution',
+        kind: 'issue',
+        detail: expect.stringContaining('GitHub Issue octocat/demo#44: Commit and Merge is unusable after conflict resolution'),
+      },
+    ])
+
+    // Graceful fallback when readGitHubIssue fails (e.g. offline / network error).
+    const readFallback = await readAttachments(
+      sdk,
+      [
+        {
+          kind: 'issue',
+          number: 7,
+          title: 'Nothing works',
+          repoSlug: 'octocat/demo',
+          state: 'closed',
+          stateReason: 'not planned',
+          author: 'linus',
+          labels: ['bug'],
+          url: 'https://github.com/octocat/demo/issues/7',
+        },
+      ],
+      '/tmp/repo',
+      {
+        readGitHubIssue: async () => {
+          throw new Error('network down')
+        },
+      },
+    )
+    expect(readFallback.text).toContain('Issue: #7 — Nothing works')
+    expect(readFallback.text).toContain('State: closed (not planned)')
+    expect(readFallback.text).toContain('Note: Full issue description and comments could not be loaded; only list metadata is included.')
+    expect(readFallback.shown[0]).toMatchObject({
+      name: '#7 Nothing works',
+      kind: 'issue',
+    })
+
+    // Empty body + commentsUnavailable + truncation cap.
+    const longBody = 'x'.repeat(30_000)
+    const readTruncated = await readAttachments(
+      sdk,
+      [
+        {
+          kind: 'issue',
+          number: 99,
+          title: 'Huge issue',
+          repoSlug: 'octocat/demo',
+        },
+      ],
+      '/tmp/repo',
+      {
+        readGitHubIssue: async (_repoPath, number) => ({
+          number,
+          title: 'Huge issue',
+          state: 'open',
+          stateReason: null,
+          author: 'linus',
+          authorAvatarUrl: '',
+          url: 'https://github.com/octocat/demo/issues/99',
+          createdAt: 0,
+          updatedAt: 0,
+          labels: [],
+          assignees: [],
+          body: longBody,
+          comments: [],
+          isAuthor: false,
+          isAssignee: false,
+        }),
+      },
+    )
+    expect(readTruncated.text).toContain('… (truncated; run `gh issue view 99 --repo octocat/demo` to inspect the rest)')
+  })
 })

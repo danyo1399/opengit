@@ -1,8 +1,9 @@
-/** Actions that attach commits, branches, tags, worktrees, changed files, or diff snippets to the repository's AI chat. */
+/** Actions that attach commits, branches, tags, worktrees, changed files, diff snippets, terminal selections, or GitHub issues to the repository's AI chat. */
 import type { Branch, FileChange, FileDiff, Sha, Tag, Worktree } from '@opengit/core'
 import type { StoreApi } from 'zustand'
 import { normalizeFolderPath, type AgentDiffContext, type AgentDiffSource, type AgentGitContext } from '@shared/agentChat'
 import { defaultBranchName } from '@shared/defaultBranch'
+import type { Issue } from '@shared/types'
 import type { DiffChatSelection } from '@renderer/components/diff/diffActions'
 import type { MergeChatSelection } from '@renderer/components/merge/mergeChatContext'
 import { useApp } from '@renderer/state/appStore'
@@ -414,5 +415,27 @@ export function addTerminalSelectionToChat(
     cwd: cwd ?? state.path,
     selectedText: normalized,
     lineCount,
+  })
+}
+
+/** Attach a GitHub issue to the agent chat and open the chat panel. */
+export function addIssueToChat(
+  store: StoreApi<RepoState>,
+  { issue, repoSlug }: { issue: Issue; repoSlug?: string },
+): void {
+  const slug = repoSlug?.trim() || undefined
+  const labels = issue.labels.map((label) => label.trim()).filter(Boolean)
+  const assignees = issue.assignees.map((assignee) => assignee.trim()).filter(Boolean)
+  store.getState().addChatContext({
+    kind: 'issue',
+    number: issue.number,
+    title: issue.title,
+    ...(slug ? { repoSlug: slug } : {}),
+    state: issue.state,
+    ...(issue.stateReason !== null ? { stateReason: issue.stateReason } : {}),
+    ...(issue.author ? { author: issue.author } : {}),
+    ...(labels.length > 0 ? { labels } : {}),
+    ...(assignees.length > 0 ? { assignees } : {}),
+    ...(issue.url ? { url: issue.url } : {}),
   })
 }

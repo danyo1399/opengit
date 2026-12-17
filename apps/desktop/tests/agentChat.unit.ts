@@ -445,9 +445,60 @@ describe('tool calls of agent chat', () => {
       { name: 'repo-wt (feature/auth)', path: '/repo-wt', kind: 'worktree' as const, detail: 'Worktree repo-wt' },
       { name: '[[...slug]].ts', path: '/repo/apps/web/src/pages/[[...slug]].ts', kind: 'file' as const, detail: 'Changed file apps/web/src/pages/[[...slug]].ts' },
       { name: 'components/', path: '/repo/src/components', kind: 'folder' as const, detail: 'Folder src/components/' },
+      { name: '#44 Commit and Merge is unusable', kind: 'issue' as const, detail: 'GitHub Issue octocat/demo#44: Commit and Merge is unusable' },
     ]
     const transcript = fold([{ type: 'user', text: 'review these', attachments }])
     expect(transcript.items).toEqual([{ kind: 'user', text: 'review these', attachments }])
+  })
+
+  it('keys, labels, and details GitHub issue context items', () => {
+    const openIssue: AgentGitContext = {
+      kind: 'issue',
+      number: 44,
+      title: 'Commit and Merge is unusable after conflict resolution',
+      repoSlug: 'Octocat/Demo',
+      state: 'open',
+      author: 'linus',
+      labels: ['bug', 'priority'],
+      assignees: ['ada'],
+      url: 'https://github.com/Octocat/Demo/issues/44',
+    }
+    const sameIssueLower: AgentGitContext = {
+      kind: 'issue',
+      number: 44,
+      title: 'Commit and Merge is unusable after conflict resolution',
+      repoSlug: 'octocat/demo',
+    }
+    const closedIssueNoSlug: AgentGitContext = {
+      kind: 'issue',
+      number: 12,
+      title: '   ',
+      state: 'closed',
+      stateReason: 'not planned',
+    }
+
+    expect(isGitContextAttachment(openIssue)).toBe(true)
+    expect(gitContextKey(openIssue)).toBe('issue:octocat/demo#44')
+    expect(gitContextKey(sameIssueLower)).toBe('issue:octocat/demo#44')
+    expect(gitContextKey(closedIssueNoSlug)).toBe('issue:#12')
+
+    expect(gitContextLabel(openIssue)).toBe('#44 Commit and Merge is unusable after conflict resolution')
+    expect(gitContextLabel(closedIssueNoSlug)).toBe('#12')
+
+    expect(gitContextDetail(openIssue)).toBe(
+      [
+        'GitHub Issue Octocat/Demo#44: Commit and Merge is unusable after conflict resolution',
+        'State: open',
+        'Author: linus',
+        'Labels: bug, priority',
+        'Assignees: ada',
+        'https://github.com/Octocat/Demo/issues/44',
+      ].join('\n'),
+    )
+    expect(gitContextDetail(closedIssueNoSlug)).toBe('GitHub Issue #12\nState: closed (not planned)')
+    expect(gitContextBlock('issue', { number: '44', repo: 'octocat/demo' }, 'details')).toBe(
+      '<git-context kind="issue" number="44" repo="octocat/demo">\ndetails\n</git-context>\n',
+    )
   })
 
   it('keys, labels, and details diff context items across commit, working tree, stash, range, and conflicts', () => {

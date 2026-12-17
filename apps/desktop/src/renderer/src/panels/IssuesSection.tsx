@@ -1,6 +1,7 @@
 /** The open repository's issues on the service it is hosted on, GitHub or GitLab, listed in the left panel: those assigned to the signed-in user, or all of them. */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { ChevronRight, FunnelPlus, Pencil, Search, SlidersHorizontal, Trash2 } from 'lucide-react'
+import { ChevronRight, FunnelPlus, MessageSquarePlus, Pencil, Search, SlidersHorizontal, Trash2 } from 'lucide-react'
+import type { StoreApi } from 'zustand'
 import type { GitHubIssueFilter, GitHubIssueFilterInput, Issue } from '@shared/types'
 import { githubFilteredIssuesPage, issueQuery } from '@shared/github'
 import { nextDuplicateFilterName, normalizeGitHubFilterRepoKey } from '@shared/githubIssueFilters'
@@ -8,11 +9,12 @@ import { api, errorMessage, useAppEvent } from '@renderer/api/client'
 import { GitHubIssueFilterDialog } from '@renderer/components/github/GitHubIssueFilterDialog'
 import { ManageGitHubIssueFiltersDialog } from '@renderer/components/github/ManageGitHubIssueFiltersDialog'
 import { assignIssueToAgent, triageIssueWithAgent } from '@renderer/state/actions/agents'
+import { addIssueToChat } from '@renderer/state/actions/chatContext'
 import { createBranchForIssue, openOnGitHub } from '@renderer/state/actions/github'
 import { useApp } from '@renderer/state/appStore'
-import { forgeKind, hasIssues, isGitHub, listWords, useForge, type ForgeApi } from '@renderer/state/forge'
+import { forgeKind, hasIssues, isGitHub, listWords, useForge, type ForgeApi, type ForgeKind } from '@renderer/state/forge'
 import { issueScopeKey, onIssueObserved, onIssuesChanged } from '@renderer/state/issueSync'
-import { useRepo, useRepoStore } from '@renderer/state/repoStore'
+import { useRepo, useRepoStore, type RepoState } from '@renderer/state/repoStore'
 import { openContextMenu, toast, type MenuItem } from '@renderer/state/uiStore'
 import { IconButton } from '@renderer/ui/Button'
 import { confirm } from '@renderer/ui/confirm'
@@ -333,6 +335,36 @@ function SavedIssueFilterGroup({
   )
 }
 
+/** Build the context menu for an issue row in the left panel's Issues section. */
+export function buildIssueContextMenu(
+  store: StoreApi<RepoState>,
+  { issue, provider, slug }: { issue: Issue; provider: ForgeKind | null; slug: string },
+): MenuItem[] {
+  const repoSlug = slug || undefined
+  const hasAgentActions = Boolean(provider && provider !== 'bitbucket')
+  return [
+    ...(hasAgentActions && provider && provider !== 'bitbucket'
+      ? [
+          { label: 'Triage with agent…', onSelect: () => void triageIssueWithAgent(store, { issue, provider, repoSlug }) },
+          { label: 'Assign to agent…', onSelect: () => void assignIssueToAgent(store, { issue, provider, repoSlug }) },
+        ]
+      : []),
+    ...(provider === 'github'
+      ? [
+          {
+            label: 'Add to chat',
+            icon: <MessageSquarePlus />,
+            onSelect: () => addIssueToChat(store, { issue, repoSlug }),
+          },
+        ]
+      : []),
+    ...(hasAgentActions ? [{ type: 'separator' as const }] : []),
+    { label: 'Create a branch for this issue', onSelect: () => void createBranchForIssue(store, issue) },
+    { label: 'Open in browser', onSelect: () => openOnGitHub(issue.url) },
+    { label: 'Copy link', onSelect: () => void navigator.clipboard.writeText(issue.url) },
+  ]
+}
+
 export function IssuesSection({ refreshKey = 0 }: { refreshKey?: number } = {}) {
   const store = useRepoStore()
   const path = useRepo((state) => state.path)
@@ -513,20 +545,8 @@ export function IssuesSection({ refreshKey = 0 }: { refreshKey?: number } = {}) 
   }, [github])
 
   const show = (issue: Issue): void => store.getState().openView({ kind: 'issue', number: issue.number })
-  const menu = (issue: Issue, slug: string): MenuItem[] => {
-    const provider = forgeKind(forge)
-    return [
-      ...(provider && provider !== 'bitbucket'
-        ? [
-            { label: 'Triage with agent…', onSelect: () => void triageIssueWithAgent(store, { issue, provider, repoSlug: slug || undefined }) },
-            { label: 'Assign to agent…', onSelect: () => void assignIssueToAgent(store, { issue, provider, repoSlug: slug || undefined }) },
-          ]
-        : []),
-      { label: 'Create a branch for this issue', onSelect: () => void createBranchForIssue(store, issue) },
-      { label: 'Open in browser', onSelect: () => openOnGitHub(issue.url) },
-      { label: 'Copy link', onSelect: () => void navigator.clipboard.writeText(issue.url) },
-    ]
-  }
+  const menu = (issue: Issue, slug: string): MenuItem[] =>
+    buildIssueContextMenu(store, { issue, provider: forgeKind(forge), slug })
 
   const toggleSavedFilter = (id: string): void => {
     setCollapsedIds((current) => {
