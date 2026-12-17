@@ -358,21 +358,70 @@ describe('staging and discarding parts of files', () => {
     await unstagedFile(page, 'big.txt').click()
     await page.getByTestId('diff-view').waitFor()
 
-    // Stage File button in the diff header stages the file.
+    // Stage File button in the diff header stages the file and closes the diff when no unstaged files remain.
     await page.getByTestId('diff-stage-file').click()
     const staged = page.locator('[data-testid="staged-files"] [data-file="big.txt"]')
     await staged.waitFor()
+    await page.getByTestId('diff-title').waitFor({ state: 'detached' })
 
-    // Opening the staged diff shows Unstage File in the diff header.
+    // Opening the staged diff shows Unstage File; unstaging the sole staged file closes the diff.
     await staged.click()
     await page.getByTestId('diff-unstage-file').click()
     await unstagedFile(page, 'big.txt').waitFor()
+    await page.getByTestId('diff-title').waitFor({ state: 'detached' })
 
-    // Opening the unstaged diff shows Discard file changes in the diff header.
+    // Opening the unstaged diff shows Discard file changes; discarding the sole unstaged file closes the diff.
     await unstagedFile(page, 'big.txt').click()
     await page.getByTestId('diff-discard-file').click()
     await page.getByRole('dialog').getByRole('button', { name: 'Discard', exact: true }).click()
     await waitFor(() => fixture.read('big.txt'), (content) => content === numbered([]), 'file changes to be discarded from header')
+    await page.getByTestId('diff-title').waitFor({ state: 'detached' })
+  })
+
+  test('advances to the next or previous file on stage/unstage, stays open on partial hunk stage, and closes when empty or on stage-all', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('a.txt', 'a\n')
+      await f.write('b.txt', numbered([]))
+      await f.write('c.txt', 'c\n')
+      f.commit('Base')
+    })
+    const { page } = await open(fixture)
+    await fixture.write('a.txt', 'a changed\n')
+    await fixture.write('b.txt', numbered(['line 2', 'line 28']))
+    await fixture.write('c.txt', 'c changed\n')
+    await openChanges(page)
+    await unstagedFile(page, 'c.txt').waitFor()
+
+    const titlePath = page.getByTestId('diff-title-path')
+    const stagedFile = (file: string) => page.locator(`[data-testid="staged-files"] [data-file="${file}"]`)
+
+    // Open middle file b.txt (two hunks). Staging the first hunk keeps b.txt open.
+    await unstagedFile(page, 'b.txt').click()
+    await page.getByTestId('diff-view').waitFor()
+    await expect.poll(() => titlePath.innerText()).toContain('b.txt')
+    await page.getByTestId('hunk-action').first().click()
+    await stagedFile('b.txt').waitFor()
+    await expect.poll(() => page.getByTestId('hunk-action').count()).toBe(1)
+    expect(await titlePath.innerText()).toContain('b.txt')
+
+    // Staging the last hunk of b.txt advances to c.txt (the next unstaged file).
+    await page.getByTestId('hunk-action').first().click()
+    await expect.poll(() => titlePath.innerText()).toContain('c.txt')
+
+    // Staging c.txt (the last unstaged file) steps back to a.txt.
+    await page.getByTestId('diff-stage-file').click()
+    await expect.poll(() => titlePath.innerText()).toContain('a.txt')
+
+    // Stage All while viewing a.txt closes the diff cleanly.
+    await page.getByTestId('stage-all').click()
+    await page.getByTestId('diff-title').waitFor({ state: 'detached' })
+
+    // All three files are now staged: unstaging b.txt advances to c.txt.
+    await stagedFile('b.txt').click()
+    await page.getByTestId('diff-view').waitFor()
+    await expect.poll(() => titlePath.innerText()).toContain('b.txt')
+    await page.getByTestId('diff-unstage-file').click()
+    await expect.poll(() => titlePath.innerText()).toContain('c.txt')
   })
 
   test('discards a file change and undoes it', async () => {

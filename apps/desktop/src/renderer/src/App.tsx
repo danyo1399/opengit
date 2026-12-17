@@ -206,11 +206,11 @@ function cycleTerminal(store: StoreApi<RepoState>, offset: number): void {
 }
 
 /** The file a diff over the graph shows, when it is one of the working tree's: what S and U stage and unstage. */
-function currentFile(store: StoreApi<RepoState>): { path: string; staged: boolean; unstaged: boolean } | null {
+function currentFile(store: StoreApi<RepoState>): { path: string; staged: boolean; unstaged: boolean; untracked: boolean } | null {
   const { view, status } = store.getState()
   if (view?.kind !== 'diff' || !view.path || !['unstaged', 'staged', 'worktree'].includes(view.target.kind)) return null
   const file = status?.files.find((item) => item.path === view.path)
-  return file ? { path: file.path, staged: file.staged, unstaged: file.unstaged } : null
+  return file ? { path: file.path, staged: file.staged, unstaged: file.unstaged, untracked: file.untracked } : null
 }
 
 /** Put the cursor in the commit message, opening the panel of the working tree's changes for it. */
@@ -298,16 +298,10 @@ function runKey(id: ShortcutId, digit: number | undefined, app: AppState, store:
     case 'unstage-file': {
       const file = currentFile(store)
       if (!file) return false
-      const view = state.view
-      if (id === 'stage-file' && file.unstaged) {
-        void stagePaths(store, [file.path]).then(() => {
-          // A diff of the unstaged changes follows the file to its staged ones.
-          if (view?.kind === 'diff' && view.target.kind === 'unstaged') state.openView({ ...view, target: { kind: 'staged' } })
-        })
+      if (id === 'stage-file' && (file.unstaged || file.untracked)) {
+        void stagePaths(store, [file.path])
       } else if (id === 'unstage-file' && file.staged) {
-        void unstagePaths(store, [file.path]).then(() => {
-          if (view?.kind === 'diff' && view.target.kind === 'staged') state.openView({ ...view, target: { kind: 'unstaged' } })
-        })
+        void unstagePaths(store, [file.path])
       }
       return true
     }

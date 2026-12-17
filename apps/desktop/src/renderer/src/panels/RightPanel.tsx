@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type CSSProperties, type ClipboardEvent, type KeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ClipboardEvent, type KeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react'
 import type { FileChange } from '@opengit/core'
 import {
   Archive,
@@ -94,6 +94,8 @@ interface FileListProps {
   /** The actions on a folder of the tree, for the files under it. */
   renderFolderActions?: (folderPath: string, files: FileChange[]) => ReactNode
   onOpen: (file: FileChange) => void
+  /** Reports the visible path order whenever the rendered list changes. */
+  onOrderChange?: (paths: readonly string[]) => void
 }
 
 /** The files of one group, by path or as a tree of folders. */
@@ -113,6 +115,7 @@ function FileList({
   renderActions,
   renderFolderActions,
   onOpen,
+  onOrderChange,
 }: FileListProps) {
   const [closed, setClosed] = useState<ReadonlySet<string>>(new Set())
   const toggle = (path: string) =>
@@ -129,6 +132,10 @@ function FileList({
     () => (tree ? visibleTreeFilePaths(nodes, closed) : sorted.map((file) => file.path)),
     [tree, nodes, closed, sorted],
   )
+
+  useLayoutEffect(() => {
+    onOrderChange?.(orderedPaths)
+  }, [orderedPaths, onOrderChange])
 
   const row = (file: FileChange, depth?: number) => (
     <FileChangeRow
@@ -291,6 +298,25 @@ export function RightPanel() {
   const shownStaged = useMemo(() => shown(staged), [staged, underFilter, filtering])
   const shownConflicted = useMemo(() => shown(conflicted), [conflicted, underFilter, filtering])
   const pathsOf = (list: readonly FileChange[]): string[] => list.map((file) => file.path)
+
+  const setUnstagedOrder = useCallback((paths: readonly string[]) => store.getState().setChangeListOrder('unstaged', paths), [store])
+  const setStagedOrder = useCallback((paths: readonly string[]) => store.getState().setChangeListOrder('staged', paths), [store])
+
+  useLayoutEffect(() => {
+    if (collapsed.unstaged || shownUnstaged.length === 0) store.getState().setChangeListOrder('unstaged', null)
+  }, [store, collapsed.unstaged, shownUnstaged.length])
+
+  useLayoutEffect(() => {
+    if (collapsed.staged || shownStaged.length === 0) store.getState().setChangeListOrder('staged', null)
+  }, [store, collapsed.staged, shownStaged.length])
+
+  useEffect(
+    () => () => {
+      store.getState().setChangeListOrder('unstaged', null)
+      store.getState().setChangeListOrder('staged', null)
+    },
+    [store],
+  )
 
   useEffect(() => {
     setSelection((current) => {
@@ -767,6 +793,7 @@ export function RightPanel() {
                 onRowContextMenu={rowContextMenu('unstaged')}
                 folderMenu={folderContextMenu('unstaged')}
                 onOpen={(file) => openDiff(file, 'unstaged')}
+                onOrderChange={setUnstagedOrder}
                 renderActions={(file, orderedPaths) => (
                   <>
                     <IconButton icon={RotateCcw} label="Discard changes" size="sm" onClick={stop(() => void discardPaths(store, [file.path]))} />
@@ -842,6 +869,7 @@ export function RightPanel() {
                 onRowContextMenu={rowContextMenu('staged')}
                 folderMenu={folderContextMenu('staged')}
                 onOpen={(file) => openDiff(file, 'staged')}
+                onOrderChange={setStagedOrder}
                 renderActions={(file, orderedPaths) => (
                   <>
                     <IconButton icon={Ellipsis} label="More" size="sm" onClick={rowMenu(file, 'staged', orderedPaths)} />

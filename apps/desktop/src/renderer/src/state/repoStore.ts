@@ -45,6 +45,7 @@ import {
   type RefVisibility,
 } from '@renderer/state/refVisibility'
 import { pathKey, samePath } from '@renderer/util/paths'
+import { comparePaths } from '@renderer/util/fileTree'
 
 export interface AgentChatLaunchRequest {
   text: string
@@ -74,6 +75,15 @@ export type CenterView =
   | { kind: 'pullRequest'; number: number }
   /** A run of a GitHub Actions workflow, by its database ID. */
   | { kind: 'workflowRun'; runId: number; initialRun?: WorkflowRun }
+
+/** Which working-tree change list an open single-file diff belongs to. */
+export type WorkingTreeDiffSide = 'unstaged' | 'staged'
+
+/** Visible file-path order of each working-tree change list, or null when using default path order. */
+export interface WorkingTreeDiffOrder {
+  unstaged: readonly string[] | null
+  staged: readonly string[] | null
+}
 
 /** A set of changes to show as a diff. */
 export type DiffTarget =
@@ -242,6 +252,8 @@ export interface RepoState {
   openView: (view: CenterView) => void
   /** Close the view over the graph, back to the graph. */
   closeView: () => void
+  /** Record the currently visible order of paths in a working-tree change list (null resets to default order). */
+  setChangeListOrder: (side: WorkingTreeDiffSide, paths: readonly string[] | null) => void
   /** Open the right panel on a commit, or on the working tree's changes with null. */
   inspect: (sha: Sha | null) => void
   /** Close the right panel, and clear the selection it was showing. */
@@ -325,6 +337,8 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
   let overlapToken = 0
   // Only the latest commit search request may write `graphResults` or `graphFilterError`.
   let searchToken = 0
+  // Visible path order reported by the changes panel; read during refresh without triggering subscribers.
+  const changeListOrder: WorkingTreeDiffOrder = { unstaged: null, staged: null }
 
   const loadRefs = async () => {
     const [refs, branches, tags, remotes, stashes, worktrees, submodules, gitflow, defaultBranchOverride] = await Promise.all([
@@ -462,7 +476,9 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
           info,
           status,
           operation,
-          ...(hasHeadChanged(state.status, status) && isWorkingTreeDiffStale(state.view, status) ? { view: null } : {}),
+          ...(state.status !== null && isWorkingTreeDiffStale(state.view, status)
+            ? { view: nextWorkingTreeDiffView(state.view, state.status, status, changeListOrder) }
+            : {}),
         }))
 
         if (heavy) {
@@ -578,6 +594,10 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
     openView: (view) => set({ view }),
 
     closeView: () => set({ view: null }),
+
+    setChangeListOrder: (side, paths) => {
+      changeListOrder[side] = paths
+    },
 
     // The working tree's changes are not a commit, so showing them leaves no commit selected.
     inspect: (sha) =>
@@ -1163,6 +1183,55 @@ export function isWorkingTreeDiffStale(view: CenterView | null, status: WorkingT
     return view.path ? !files.some((file) => file.path === view.path) : files.length === 0
   }
   return false
+}
+
+/**
+ * Choose the next center view when a working-tree diff becomes stale after a status refresh.
+ * When `HEAD` moved (commit, checkout, reset), or when the diff is not a single-file staged/unstaged
+ * view, it closes back to the graph. Otherwise it advances to the next remaining file in the same
+ * list (or the previous one if the removed file was last), closing when no matching file remains.
+ */
+export function nextWorkingTreeDiffView(
+  view: CenterView | null,
+  previous: WorkingTreeStatus | null,
+  next: WorkingTreeStatus | null,
+  order?: WorkingTreeDiffOrder,
+): CenterView | null {
+  if (view?.kind !== 'diff' || !next) return view
+  if (!isWorkingTreeDiffStale(view, next)) return view
+  if (hasHeadChanged(previous, next)) return null
+
+  const { kind } = view.target
+  if (!view.path || (kind !== 'unstaged' && kind !== 'staged')) return null
+
+  const nextList = kind === 'staged' ? stagedFiles(next) : unstagedFiles(next)
+  if (nextList.length === 0) return null
+
+  const remainingByPath = new Map(nextList.map((file) => [file.path, file]))
+  const visibleOrder = order?.[kind] ?? null
+  const previousOrder =
+    visibleOrder !== null && visibleOrder.includes(view.path)
+      ? visibleOrder
+      : (kind === 'staged' ? stagedFiles(previous) : unstagedFiles(previous))
+          .map((file) => file.path)
+          .sort((a, b) => comparePaths(a, b, false))
+
+  const index = previousOrder.indexOf(view.path)
+  if (index < 0) return null
+
+  for (let i = index + 1; i < previousOrder.length; i++) {
+    const candidate = remainingByPath.get(previousOrder[i])
+    if (candidate) {
+      return { kind: 'diff', target: { kind }, path: candidate.path, oldPath: kind === 'staged' ? candidate.originalPath : undefined }
+    }
+  }
+  for (let i = index - 1; i >= 0; i--) {
+    const candidate = remainingByPath.get(previousOrder[i])
+    if (candidate) {
+      return { kind: 'diff', target: { kind }, path: candidate.path, oldPath: kind === 'staged' ? candidate.originalPath : undefined }
+    }
+  }
+  return null
 }
 
 /** Whether a terminal tab belongs to `repoPath` (as opposed to a foreign worktree hosted in this store). */
