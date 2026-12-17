@@ -1,9 +1,15 @@
 /**
- * Git credentials for opengit's own git commands. A token signed in to in
- * Preferences is handed to git through a credential helper given in the
- * environment of each command (`GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_n`,
- * `GIT_CONFIG_VALUE_n`), never through a config file: the user's own
- * `.gitconfig`, keychain and terminals are left as they are.
+ * Git credentials for opengit's own git commands and app-spawned agent
+ * processes. A token signed in to in Preferences is handed to git through a
+ * credential helper given in the environment (`GIT_CONFIG_COUNT`,
+ * `GIT_CONFIG_KEY_n`, `GIT_CONFIG_VALUE_n`), never through a config file: the
+ * user's own `.gitconfig`, keychain and external terminals are left as they
+ * are.
+ *
+ * When applied against `process.env`, the active variables are also mirrored
+ * into the main process environment (restoring prior values on sign-out or
+ * withdrawal) so child processes such as the built-in terminal and agent chat
+ * shell tools inherit the same grants.
  *
  * For each host the helper list is first emptied, then the helper is added,
  * so that git asks opengit's helper alone for that host and does not store
@@ -89,6 +95,12 @@ export function gitCredentialEnv(grants: readonly CredentialGrant[], inherited: 
 /** The variables last set, so that those a sign-out leaves out are removed. */
 let applied = new Set<string>()
 
+/** The currently active credential variables (defined values only), for callers that build child environments explicitly. */
+let currentEnv: Record<string, string> = {}
+
+/** Original values of keys currently mirrored into `process.env`, so later calls compute against the un-injected baseline and sign-out restores them. */
+const mirroredOriginals = new Map<string, string | undefined>()
+
 /** What was last given, so that one grant can be taken back alone. */
 let given: { grants: readonly CredentialGrant[]; setEnv: (env: Record<string, string | undefined>) => void; inherited: Record<string, string | undefined> } | null = null
 
@@ -96,14 +108,59 @@ let given: { grants: readonly CredentialGrant[]; setEnv: (env: Record<string, st
 const sources = new Map<string, readonly CredentialGrant[]>()
 
 /**
+ * A shallow copy of the currently active git credential environment variables.
+ * Omits `undefined` entries so callers such as PTY spawners never stringify
+ * unset variables, and returns `{}` when no grants are active.
+ */
+export function currentCredentialEnv(): Record<string, string> {
+  return { ...currentEnv }
+}
+
+/**
+ * Return a shallow copy of `env` with every variable currently mirrored by
+ * opengit restored to the value it held before injection (or deleted if it was
+ * unset). Used both as the clean baseline for recomputing `GIT_CONFIG_*` and
+ * when spawning an isolated copy of the app in another profile.
+ */
+export function withoutCredentialEnv(env: Record<string, string | undefined>): Record<string, string | undefined> {
+  const clean: Record<string, string | undefined> = { ...env }
+  for (const [key, original] of mirroredOriginals) {
+    if (original === undefined) delete clean[key]
+    else clean[key] = original
+  }
+  return clean
+}
+
+/**
  * Give `setEnv` (the engine's `setGitEnv`) what the grants come to, removing
- * what an earlier call set and this one does not.
+ * what an earlier call set and this one does not. When `inherited` is
+ * `process.env`, also mirror those updates into `process.env` so child
+ * processes inherit the grants and lose them on sign-out or withdrawal.
  */
 export function applyGitCredentials(grants: readonly CredentialGrant[], setEnv: (env: Record<string, string | undefined>) => void, inherited: Record<string, string | undefined> = process.env): void {
-  const env = gitCredentialEnv(grants, inherited)
-  for (const key of applied) if (!(key in env)) env[key] = inherited[key]
+  const mirror = inherited === process.env
+  const base = mirror ? withoutCredentialEnv(inherited) : inherited
+  const env = gitCredentialEnv(grants, base)
+  for (const key of applied) if (!(key in env)) env[key] = base[key]
   applied = new Set(Object.keys(env))
+  if (grants.length === 0) {
+    currentEnv = {}
+  } else {
+    const next: Record<string, string> = {}
+    for (const [key, value] of Object.entries(env)) {
+      if (value !== undefined) next[key] = value
+    }
+    currentEnv = next
+  }
   given = { grants, setEnv, inherited }
+  if (mirror) {
+    for (const [key, value] of Object.entries(env)) {
+      if (!mirroredOriginals.has(key)) mirroredOriginals.set(key, inherited[key])
+      if (value === undefined) delete inherited[key]
+      else inherited[key] = value
+      if (inherited[key] === mirroredOriginals.get(key)) mirroredOriginals.delete(key)
+    }
+  }
   setEnv(env)
 }
 

@@ -14,6 +14,7 @@ import * as core from '@opengit/core/git'
 import { DEFAULT_PROFILE, isProfileId, profileArg, profileIdOf, profileInputError, relaunchArgs, windowTitle, type Profile, type ProfileInput, type ProfileList, type ProfilePatch } from '../shared/profiles'
 import { recordActivity } from './activity'
 import { appName } from './appIdentity'
+import { applyGitCredentials, withoutCredentialEnv } from './gitCredentials'
 import { environmentForAnotherCopy, globalConfigFiles, inheritedGitConfigGlobal, keptPart, ORIGINAL_GLOBAL_VAR, PROFILE_GITCONFIG, profileGitconfig } from './profileGitconfig'
 
 const PROFILES_FILE = 'profiles.json'
@@ -260,6 +261,8 @@ export function switchProfile(id: string): void {
   delete process.env.OPENGIT_OPEN_PATH
   delete process.env.OPENGIT_OPEN_LINK
   delete process.env.OPENGIT_PICK_PATH
+  // Do not carry this profile's mirrored git credentials into the relaunched profile.
+  applyGitCredentials([], core.setGitEnv)
   app.relaunch({ args: relaunchArgs(process.argv, app.isPackaged, target.id) })
   // A quit, not an exit: what runs in the background is stopped as it would be on any quit.
   app.quit()
@@ -276,7 +279,11 @@ export async function openProfileWindow(id: string): Promise<void> {
   if (!target) throw new Error('That profile no longer exists.')
   // An AppImage runs from a folder that goes away with this copy: the image itself is what is started again.
   const command = process.env.APPIMAGE || process.execPath
-  const child = spawn(command, relaunchArgs(process.argv, app.isPackaged, target.id), { detached: true, stdio: 'ignore', env: environmentForAnotherCopy(process.env) })
+  const child = spawn(command, relaunchArgs(process.argv, app.isPackaged, target.id), {
+    detached: true,
+    stdio: 'ignore',
+    env: environmentForAnotherCopy(withoutCredentialEnv(process.env)),
+  })
   return new Promise((resolve, reject) => {
     child.once('error', reject)
     child.once('spawn', () => {

@@ -7,6 +7,7 @@ import type { TerminalApi, TerminalHandle } from '../shared/api'
 import { closeAgentStatus, openAgentStatus } from './agentStatus'
 import { recordActivityError } from './activity'
 import { clipboardFilePaths } from './clipboardFiles'
+import { currentCredentialEnv } from './gitCredentials'
 import { stageSessionFiles } from './sessionFiles'
 import { broadcast } from './rpc'
 import { logger } from './log'
@@ -28,6 +29,23 @@ interface Session {
 
 const sessions = new Map<string, Session>()
 const FLUSH_MS = 8
+
+/**
+ * Build the environment for a new terminal PTY, merging active in-app git
+ * credentials and agent-status hooks over `base`. Keys whose value is
+ * `undefined` are omitted because `node-pty` stringifies them as `"undefined"`.
+ */
+export function buildTerminalEnv(
+  base: NodeJS.ProcessEnv = process.env,
+  credentials: Record<string, string | undefined> = currentCredentialEnv(),
+  statusEnv?: Record<string, string>,
+): Record<string, string> {
+  const env: Record<string, string> = {}
+  for (const [key, value] of Object.entries({ ...base, ...credentials, ...statusEnv })) {
+    if (value !== undefined) env[key] = value
+  }
+  return env
+}
 
 /** The shell a new terminal runs: the user's own, started as a login shell so that it sets up PATH as a terminal window would. */
 function defaultShell(): { file: string; args: string[] } {
@@ -117,7 +135,13 @@ export function createTerminalApi(): { api: TerminalApi; shutdown: () => void } 
         const agentStatus = status?.settings ? { settings: status.settings } : undefined
         let pty: IPty
         try {
-          pty = spawnPty(file, args, { name: 'xterm-256color', cols: size?.cols, rows: size?.rows, cwd, env: { ...process.env, ...status?.env } })
+          pty = spawnPty(file, args, {
+            name: 'xterm-256color',
+            cols: size?.cols,
+            rows: size?.rows,
+            cwd,
+            env: buildTerminalEnv(process.env, currentCredentialEnv(), status?.env),
+          })
         } catch (cause) {
           log.error('terminal could not start its shell', { id, file, args, cwd, error: cause })
           throw new Error(`The terminal could not start ${file}: ${cause instanceof Error ? cause.message : String(cause)}`, { cause })
