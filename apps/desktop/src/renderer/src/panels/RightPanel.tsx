@@ -24,7 +24,18 @@ import {
 import { api, errorMessage } from '@renderer/api/client'
 import { useApp } from '@renderer/state/appStore'
 import { useBranchColors } from '@renderer/state/branchColors'
-import { commitStaged, discardAll, discardPaths, runOperation, stageAll, stagePaths, unstageAll, unstagePaths } from '@renderer/state/actions'
+import {
+  canCommitChanges,
+  commitStaged,
+  discardAll,
+  discardPaths,
+  hasSomethingToCommit,
+  runOperation,
+  stageAll,
+  stagePaths,
+  unstageAll,
+  unstagePaths,
+} from '@renderer/state/actions'
 import { explainPendingChanges } from '@renderer/state/actions/chatContext'
 import { stashChanges } from '@renderer/state/actions/stash'
 import { changeGroupMenu, fileMenu, folderMenu } from '@renderer/state/actions/fileMenus'
@@ -372,8 +383,9 @@ export function RightPanel() {
   const { summary, description } = splitCommitMessage(message)
   const setMessage = (nextSummary: string, nextDescription: string) => setCommitMessage(joinCommitMessage(nextSummary, nextDescription), amend)
   const hasPendingChanges = files.length > 0
-  const hasSomethingToCommit = amend || staged.length > 0 || Boolean(operation)
-  const canCommit = message.trim().length > 0 && hasSomethingToCommit && !busy
+  const commitState = { commitMessage: message, amend, status, operation }
+  const somethingToCommit = hasSomethingToCommit(commitState)
+  const canCommit = canCommitChanges(commitState, Boolean(busy))
   const canGenerateMessage = hasPendingChanges || (amend && Boolean(headSha))
   const generateTip = generating
     ? 'Generating commit message…'
@@ -400,7 +412,7 @@ export function RightPanel() {
     const andPush = pushAfterCommit ? ' and Push' : ''
     if (inMerge) return `Commit and Merge${andPush}`
     if (amend) return `Amend Previous Commit${andPush}`
-    if (!hasSomethingToCommit) return 'Stage Changes to Commit'
+    if (!somethingToCommit) return 'Stage Changes to Commit'
     if (operation) return `Commit Changes${andPush}`
     if (!summary.trim()) return 'Type a Commit Message'
     return `Commit Changes to ${countLabel(staged.length, 'File')}${andPush}`

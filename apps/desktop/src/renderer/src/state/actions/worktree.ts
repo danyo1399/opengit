@@ -154,6 +154,23 @@ export function isWorkingTreeDiffStaleAfterCommit(view: CenterView | null, statu
 }
 
 /**
+ * Whether there is something to commit: amending the last commit, staged files,
+ * or an in-progress operation (merge, rebase, cherry-pick, or revert) that may
+ * conclude with no diff against HEAD.
+ */
+export function hasSomethingToCommit(state: Pick<RepoState, 'amend' | 'status' | 'operation'>): boolean {
+  return state.amend || stagedFiles(state.status).length > 0 || Boolean(state.operation)
+}
+
+/** Whether the repository's commit state passes client-side validation. */
+export function canCommitChanges(
+  state: Pick<RepoState, 'commitMessage' | 'amend' | 'status' | 'operation'>,
+  busy = false,
+): boolean {
+  return state.commitMessage.trim().length > 0 && hasSomethingToCommit(state) && !busy
+}
+
+/**
  * Commit the staged changes (or amend the last commit) with the message typed
  * in the commit panel. Returns the new sha, or null when nothing was committed.
  */
@@ -169,7 +186,7 @@ export async function commitStaged(
     toast('warning', 'Nothing to commit', 'Write a commit message first.')
     return null
   }
-  if (!amend && stagedFiles(state.status).length === 0) {
+  if (!hasSomethingToCommit(state)) {
     toast('warning', 'Nothing staged', 'Stage files, hunks or lines before committing.')
     return null
   }

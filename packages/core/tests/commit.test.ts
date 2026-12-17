@@ -2,6 +2,7 @@ import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { commit, getIdentity } from '../src/git/commit'
+import { getOperation, merge } from '../src/git/integration'
 import { GitError } from '../src/git/repo'
 import { createTempRepo, type TestRepo } from './helpers'
 
@@ -111,6 +112,45 @@ describe('commit', () => {
     expect(await head(r)).toBe(sha)
     expect(await out(r, ['rev-list', '--count', 'HEAD'])).toBe('2')
     expect(await out(r, ['rev-parse', 'HEAD^{tree}'])).toBe(tree)
+  })
+
+  it('commits an in-progress merge with no staged diff without allowEmpty', async () => {
+    const r = await createTempRepo()
+    await r.write('a.txt', 'base\n')
+    await r.commit('base')
+    const mainBranch = await out(r, ['branch', '--show-current'])
+
+    await r.git(['checkout', '-q', '-b', 'feature'])
+    await r.write('a.txt', 'theirs\n')
+    await r.commit('feature change')
+    const featureHead = await head(r)
+
+    await r.git(['checkout', '-q', mainBranch])
+    await r.write('a.txt', 'ours\n')
+    await r.commit('main change')
+    const mainHead = await head(r)
+    const mainTree = await out(r, ['rev-parse', 'HEAD^{tree}'])
+
+    const outcome = await merge(r.repo, { ref: 'feature' })
+    expect(outcome).toMatchObject({ status: 'conflicts', conflicted: ['a.txt'] })
+    const conflictedOp = await getOperation(r.repo)
+    expect(conflictedOp).toMatchObject({ type: 'merge', heads: [featureHead], message: "Merge branch 'feature'", conflicted: ['a.txt'] })
+
+    // Resolve the conflict to match HEAD so the index has no diff against HEAD.
+    await r.write('a.txt', 'ours\n')
+    await r.git(['add', 'a.txt'])
+    expect(await out(r, ['status', '--porcelain'])).toBe('')
+    expect(await out(r, ['diff', '--cached'])).toBe('')
+    const readyOp = await getOperation(r.repo)
+    expect(readyOp).toMatchObject({ type: 'merge', heads: [featureHead], message: "Merge branch 'feature'", conflicted: [] })
+
+    const mergeSha = await commit(r.repo, { message: "Merge branch 'feature'" })
+    expect(await head(r)).toBe(mergeSha)
+    expect(await out(r, ['log', '-1', '--format=%P'])).toBe(`${mainHead} ${featureHead}`)
+    expect(await out(r, ['log', '-1', '--format=%s'])).toBe("Merge branch 'feature'")
+    expect(await out(r, ['rev-parse', 'HEAD^{tree}'])).toBe(mainTree)
+    expect(await r.exists('.git/MERGE_HEAD')).toBe(false)
+    expect(await getOperation(r.repo)).toBeNull()
   })
 
   it('adds a sign-off line for the committer', async () => {

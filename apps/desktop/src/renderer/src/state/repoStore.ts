@@ -472,14 +472,18 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
           api.git.operation(path),
         ])
         if (token !== refreshToken) return
-        set((state) => ({
-          info,
-          status,
-          operation,
-          ...(state.status !== null && isWorkingTreeDiffStale(state.view, status)
-            ? { view: nextWorkingTreeDiffView(state.view, state.status, status, changeListOrder) }
-            : {}),
-        }))
+        set((state) => {
+          const prefill = mergeMessagePrefill(state.operation, operation, state.commitMessage)
+          return {
+            info,
+            status,
+            operation,
+            ...(prefill !== null ? { commitMessage: prefill } : {}),
+            ...(state.status !== null && isWorkingTreeDiffStale(state.view, status)
+              ? { view: nextWorkingTreeDiffView(state.view, state.status, status, changeListOrder) }
+              : {}),
+          }
+        })
 
         if (heavy) {
           const prevOverride = get().defaultBranchOverride
@@ -1140,6 +1144,29 @@ export function unstagedFiles(status: WorkingTreeStatus | null): FileChange[] {
 /** Files with staged changes. */
 export function stagedFiles(status: WorkingTreeStatus | null): FileChange[] {
   return (status?.files ?? []).filter((file) => file.staged)
+}
+
+/**
+ * Returns git's prepared merge summary when entering a new in-progress merge
+ * with an empty commit message, or null when the message should stay unchanged.
+ */
+export function mergeMessagePrefill(
+  previous: InProgressOperation | null,
+  next: InProgressOperation | null,
+  currentMessage: string,
+): string | null {
+  if (next?.type !== 'merge') return null
+  if (
+    previous?.type === 'merge' &&
+    previous.origHead === next.origHead &&
+    previous.heads.length === next.heads.length &&
+    previous.heads.every((head, index) => head === next.heads[index])
+  ) {
+    return null
+  }
+  if (currentMessage.trim().length > 0) return null
+  const summary = next.message?.trim()
+  return summary ? summary : null
 }
 
 /**
