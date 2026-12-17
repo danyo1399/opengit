@@ -1,4 +1,5 @@
-import { realpathSync } from 'node:fs'
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import { createFixture, cleanupFixtures, type Fixture } from './fixture'
@@ -560,5 +561,143 @@ describe('file explorer panel and editor tools', () => {
     await repoATab.click()
     await expect.poll(() => page.locator('[data-explorer-file="movable.txt"]').count()).toBe(0)
     expect(await page.getByTestId('file-title').count()).toBe(0)
+  })
+
+  test('renders and follows file and directory symlinks, handles broken links, and deletes only the link', async () => {
+    const externalDir = mkdtempSync(path.join(os.tmpdir(), 'opengit-explorer-symlink-ext-'))
+    try {
+      mkdirSync(path.join(externalDir, 'nested'), { recursive: true })
+      writeFileSync(path.join(externalDir, 'note.md'), '# External Note\n')
+      writeFileSync(path.join(externalDir, 'nested', 'deep.ts'), 'export const deep = true\n')
+
+      const fixture = await createFixture(async (f) => {
+        await f.write('.gitignore', 'ign-link\n')
+        await f.write('README.md', '# Sample Repo\n')
+        await f.write('src/app.ts', 'export const a = 1\n')
+        f.commit('Initial commit', '2026-11-01T10:00:00Z')
+      })
+
+      symlinkSync('src/app.ts', path.join(fixture.dir, 'app-link.ts'))
+      symlinkSync('src', path.join(fixture.dir, 'src-link'))
+      symlinkSync(externalDir, path.join(fixture.dir, 'ext-link'))
+      symlinkSync('src', path.join(fixture.dir, 'ign-link'))
+      symlinkSync('does-not-exist.txt', path.join(fixture.dir, 'broken-link.txt'))
+      symlinkSync('.', path.join(fixture.dir, 'cycle-link'))
+
+      const { page } = await open(fixture)
+      await page.getByTestId('toolbar-explorer').click()
+      await page.getByTestId('file-explorer-panel').waitFor()
+
+      // File symlink renders with file-type icon, symlink badge, and tooltip target.
+      const appLink = page.locator('[data-explorer-file="app-link.ts"]')
+      await appLink.waitFor()
+      expect(await appLink.getAttribute('data-symlink')).toBe('true')
+      expect(await appLink.getAttribute('data-tip')).toBe('Symbolic link → src/app.ts')
+      expect(await appLink.locator('.og-file-icon[data-file-icon="typescript"]').count()).toBe(1)
+      expect(await appLink.locator('.og-explorer__symlink-badge').count()).toBe(1)
+
+      // Directory symlinks render as collapsed folders with symlink badge (including ignored dir symlink).
+      const srcLink = page.locator('[data-explorer-folder="src-link"]')
+      const extLink = page.locator('[data-explorer-folder="ext-link"]')
+      const ignLink = page.locator('[data-explorer-folder="ign-link"]')
+      await srcLink.waitFor()
+      await extLink.waitFor()
+      await ignLink.waitFor()
+      expect(await srcLink.getAttribute('aria-expanded')).toBe('false')
+      expect(await srcLink.getAttribute('data-symlink')).toBe('true')
+      expect(await extLink.getAttribute('data-symlink')).toBe('true')
+      expect(await extLink.getAttribute('data-tip')).toBe(`Symbolic link → ${externalDir}`)
+      expect(await ignLink.getAttribute('data-symlink')).toBe('true')
+      expect(await ignLink.getAttribute('data-ignored')).toBe('true')
+
+      // Expand all expands regular folders without expanding unexpanded symlinked folders.
+      await page.getByTestId('explorer-expand-all').click()
+      await expect.poll(() => page.locator('[data-explorer-folder="src"]').getAttribute('aria-expanded')).toBe('true')
+      expect(await srcLink.getAttribute('aria-expanded')).toBe('false')
+      expect(await extLink.getAttribute('aria-expanded')).toBe('false')
+      expect(await page.locator('[data-explorer-file="ext-link/note.md"]').count()).toBe(0)
+
+      // Toggling ignored files off hides ignored directory symlink and restores it when toggled back on.
+      await page.getByTestId('explorer-toggle-ignored').click()
+      await expect.poll(() => ignLink.count()).toBe(0)
+      await page.getByTestId('explorer-toggle-ignored').click()
+      await ignLink.waitFor()
+
+      // Expanding an external non-ignored directory symlink loads non-ignored children and nested subdirectories.
+      await extLink.click()
+      const extNote = page.locator('[data-explorer-file="ext-link/note.md"]')
+      const extNested = page.locator('[data-explorer-folder="ext-link/nested"]')
+      await extNote.waitFor()
+      await extNested.waitFor()
+      expect(await extLink.getAttribute('aria-expanded')).toBe('true')
+      expect(await extNote.getAttribute('data-ignored')).toBeNull()
+      await extNested.click()
+      await page.locator('[data-explorer-file="ext-link/nested/deep.ts"]').waitFor()
+
+      // Opening a file inside an expanded symlinked directory displays its target content.
+      await extNote.click()
+      await page.getByTestId('file-title').waitFor()
+      expect(await page.getByTestId('file-title').innerText()).toContain('ext-link/note.md')
+      await expect.poll(() => page.locator('.og-fileview').innerText()).toContain('External Note')
+
+      // Editing and saving through a file symlink updates the target while keeping the symlink intact.
+      await appLink.click()
+      await expect.poll(() => page.getByTestId('file-title').innerText()).toContain('app-link.ts')
+      await page.getByRole('button', { name: 'Edit this file' }).click()
+      const editor = page.getByRole('textbox', { name: 'File content' })
+      await editor.waitFor()
+      await editor.fill('export const a = 2\n')
+      await page.keyboard.press(SAVE)
+      await expect.poll(() => page.getByTestId('file-unsaved').count()).toBe(0)
+      expect(await fixture.read('src/app.ts')).toBe('export const a = 2\n')
+      expect(lstatSync(path.join(fixture.dir, 'app-link.ts')).isSymbolicLink()).toBe(true)
+
+      // Path view retains the symlink indicator on file symlinks.
+      await page.getByRole('radio', { name: 'Path' }).click()
+      const pathAppLink = page.locator('[data-explorer-file="app-link.ts"]')
+      await pathAppLink.waitFor()
+      expect(await pathAppLink.getAttribute('data-symlink')).toBe('true')
+      await page.getByRole('radio', { name: 'Tree' }).click()
+
+      // Refresh keeps expanded symlinked directory open and shows newly added external files.
+      writeFileSync(path.join(externalDir, 'added.txt'), 'new\n')
+      await page.getByTestId('explorer-refresh').click()
+      await page.locator('[data-explorer-file="ext-link/added.txt"]').waitFor()
+      expect(await extLink.getAttribute('aria-expanded')).toBe('true')
+
+      // Broken symlink displays broken indicator, omits open/edit/chat actions, and warns instead of opening FileView.
+      const brokenLink = page.locator('[data-explorer-file="broken-link.txt"]')
+      await brokenLink.waitFor()
+      expect(await brokenLink.getAttribute('data-symlink')).toBe('true')
+      expect(await brokenLink.getAttribute('data-symlink-broken')).toBe('true')
+      expect(await brokenLink.getAttribute('data-tip')).toBe('Broken symbolic link → does-not-exist.txt')
+      expect(await brokenLink.locator('.og-explorer__broken-icon').count()).toBe(1)
+
+      await brokenLink.click()
+      await page.locator('.og-toast--error').filter({ hasText: 'Broken symbolic link' }).waitFor()
+      expect(await page.getByTestId('file-title').innerText()).toContain('app-link.ts')
+
+      await brokenLink.click({ button: 'right' })
+      await page.getByRole('menuitem', { name: 'Delete link…' }).waitFor()
+      expect(await page.getByRole('menuitem', { name: 'Open file' }).count()).toBe(0)
+      expect(await page.getByRole('menuitem', { name: 'Edit file' }).count()).toBe(0)
+      expect(await page.getByRole('menuitem', { name: 'Add to chat' }).count()).toBe(0)
+      await page.keyboard.press('Escape')
+      await page.getByRole('menuitem', { name: 'Delete link…' }).waitFor({ state: 'detached' })
+
+      // Deleting a directory symlink warns that only the link is removed and preserves the external target.
+      await extLink.click({ button: 'right' })
+      await page.getByRole('menuitem', { name: 'Delete link…' }).click()
+      const dialog = page.getByRole('dialog')
+      await dialog.waitFor()
+      expect(await dialog.innerText()).toContain('Only the symbolic link will be removed')
+      expect(await dialog.innerText()).toContain('Its target will not be deleted')
+      await dialog.getByRole('button', { name: 'Delete link' }).click()
+      await extLink.waitFor({ state: 'detached' })
+      expect(() => lstatSync(path.join(fixture.dir, 'ext-link'))).toThrow()
+      expect(readFileSync(path.join(externalDir, 'note.md'), 'utf8')).toBe('# External Note\n')
+    } finally {
+      rmSync(externalDir, { recursive: true, force: true })
+    }
   })
 })

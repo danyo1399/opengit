@@ -12,6 +12,8 @@ export interface ExplorerTreeFolder {
   children: ExplorerTreeNode[]
   ignored?: boolean
   lazy?: boolean
+  symlink?: boolean
+  symlinkTarget?: string
 }
 
 export interface ExplorerTreeFile {
@@ -19,6 +21,9 @@ export interface ExplorerTreeFile {
   path: string
   name: string
   ignored?: boolean
+  symlink?: boolean
+  brokenSymlink?: boolean
+  symlinkTarget?: string
 }
 
 export type ExplorerTreeNode = ExplorerTreeFolder | ExplorerTreeFile
@@ -54,6 +59,8 @@ export function buildWorktreeTree(entries: readonly WorktreeEntry[], descending 
       const folder = ensureFolder(entry.path)
       if (entry.ignored) folder.ignored = true
       if (entry.lazy) folder.lazy = true
+      if (entry.symlink) folder.symlink = true
+      if (entry.symlinkTarget) folder.symlinkTarget = entry.symlinkTarget
     } else if (!seenFiles.has(entry.path)) {
       seenFiles.add(entry.path)
       const slash = entry.path.lastIndexOf('/')
@@ -63,6 +70,9 @@ export function buildWorktreeTree(entries: readonly WorktreeEntry[], descending 
         path: entry.path,
         name: slash < 0 ? entry.path : entry.path.slice(slash + 1),
         ...(entry.ignored ? { ignored: true } : {}),
+        ...(entry.symlink ? { symlink: true } : {}),
+        ...(entry.brokenSymlink ? { brokenSymlink: true } : {}),
+        ...(entry.symlinkTarget ? { symlinkTarget: entry.symlinkTarget } : {}),
       })
     }
   }

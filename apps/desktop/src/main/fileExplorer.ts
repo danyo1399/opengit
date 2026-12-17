@@ -63,7 +63,28 @@ export async function collectIgnoredPaths(repo: Repo): Promise<IgnoredPaths> {
   }
 }
 
-/** Walk the working tree, returning files and directories (including empty and optionally git-ignored entries without recursing into ignored directories). */
+/** Resolve a symbolic link target (following chains) into a file, lazy directory, or broken-link entry. */
+async function classifySymlink(absPath: string, rel: string, ignored: boolean): Promise<WorktreeEntry> {
+  const [symlinkTarget, targetStat] = await Promise.all([
+    fs.readlink(absPath).catch(() => undefined),
+    fs.stat(absPath).catch(() => null),
+  ])
+  const base = {
+    path: rel,
+    ...(ignored ? { ignored: true } : {}),
+    symlink: true as const,
+    ...(symlinkTarget ? { symlinkTarget } : {}),
+  }
+  if (!targetStat) {
+    return { ...base, kind: 'file', brokenSymlink: true }
+  }
+  if (targetStat.isDirectory()) {
+    return { ...base, kind: 'dir', lazy: true }
+  }
+  return { ...base, kind: 'file' }
+}
+
+/** Walk the working tree, returning files and directories (including empty, symlinked, and optionally git-ignored entries without recursing into ignored or symlinked directories). */
 export async function listWorktreeEntries(
   repoPath: string,
   options: { ignoredPaths?: IgnoredPaths; includeIgnored?: boolean; maxEntries?: number } = {},
@@ -83,7 +104,12 @@ export async function listWorktreeEntries(
       if (entries.length >= maxEntries) return
       if (dirent.name === '.git') continue
       const rel = relDir ? `${relDir}/${dirent.name}` : dirent.name
-      if (dirent.isDirectory()) {
+      if (dirent.isSymbolicLink()) {
+        // Git reports ignored symlinks (including directory symlinks) without a trailing slash.
+        const isIgnored = ignored.files.has(rel) || ignored.dirs.has(rel)
+        if (isIgnored && !includeIgnored) continue
+        entries.push(await classifySymlink(path.join(absDir, dirent.name), rel, isIgnored))
+      } else if (dirent.isDirectory()) {
         if (ignored.dirs.has(rel)) {
           if (includeIgnored) {
             entries.push({ path: rel, kind: 'dir', ignored: true, lazy: true })
@@ -97,7 +123,6 @@ export async function listWorktreeEntries(
           entries.push({ path: rel, kind: 'file', ignored: true })
         }
       } else {
-        // Symlinks (including symlinked directories) and regular files are listed as file entries without recursing.
         entries.push({ path: rel, kind: 'file' })
       }
     }
@@ -107,7 +132,7 @@ export async function listWorktreeEntries(
   return entries
 }
 
-/** List direct children of a directory inside the working tree (for lazy expansion of ignored directories). */
+/** List direct children of a directory inside the working tree (for lazy expansion of ignored or symlinked directories). */
 export async function listWorktreeDirectory(
   repoPath: string,
   relativeDir: string,
@@ -127,8 +152,10 @@ export async function listWorktreeDirectory(
     if (entries.length >= maxEntries) break
     if (dirent.name === '.git') continue
     const rel = `${relative}/${dirent.name}`
-    if (dirent.isDirectory()) {
-      entries.push(markIgnored ? { path: rel, kind: 'dir', ignored: true, lazy: true } : { path: rel, kind: 'dir' })
+    if (dirent.isSymbolicLink()) {
+      entries.push(await classifySymlink(path.join(target, dirent.name), rel, markIgnored))
+    } else if (dirent.isDirectory()) {
+      entries.push(markIgnored ? { path: rel, kind: 'dir', ignored: true, lazy: true } : { path: rel, kind: 'dir', lazy: true })
     } else {
       entries.push(markIgnored ? { path: rel, kind: 'file', ignored: true } : { path: rel, kind: 'file' })
     }

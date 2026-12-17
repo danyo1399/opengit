@@ -111,6 +111,155 @@ describe('fileExplorer main operations', () => {
     await expect(listWorktreeDirectory(root, 'node_modules/.git')).rejects.toThrow()
   })
 
+  it('classifies file, directory, chained, external, ignored, broken, and cyclic symlinks and traverses lazily', async () => {
+    const root = await makeTempWorktree()
+    const external = await makeTempWorktree()
+    await fs.mkdir(path.join(external, '.git'), { recursive: true })
+    await fs.writeFile(path.join(external, '.git', 'HEAD'), 'ref: refs/heads/main\n')
+    await fs.mkdir(path.join(external, 'nested'), { recursive: true })
+    await fs.writeFile(path.join(external, 'nested', 'deep.ts'), 'export const deep = true\n')
+    await fs.writeFile(path.join(external, 'note.md'), '# External\n')
+
+    await fs.mkdir(path.join(root, 'src'), { recursive: true })
+    await fs.writeFile(path.join(root, 'src', 'app.ts'), 'export const a = 1\n')
+    await fs.writeFile(path.join(root, 'README.md'), '# Root\n')
+    await fs.mkdir(path.join(root, 'node_modules'), { recursive: true })
+    await fs.mkdir(path.join(root, 'packages', 'ui'), { recursive: true })
+    await fs.writeFile(path.join(root, 'packages', 'ui', 'index.ts'), 'export {}\n')
+
+    await fs.symlink('README.md', path.join(root, 'readme-link.md'))
+    await fs.symlink('readme-link.md', path.join(root, 'chained-readme.md'))
+    await fs.symlink('src', path.join(root, 'src-link'))
+    await fs.symlink('src-link', path.join(root, 'chained-src'))
+    await fs.symlink(external, path.join(root, 'ext-link'))
+    await fs.symlink('.', path.join(root, 'cycle-link'))
+    await fs.symlink('missing.txt', path.join(root, 'broken-link'))
+    await fs.symlink('loop-b', path.join(root, 'loop-a'))
+    await fs.symlink('loop-a', path.join(root, 'loop-b'))
+    await fs.symlink('src', path.join(root, 'ign-dir-link'))
+    await fs.symlink('README.md', path.join(root, 'ign-file-link'))
+    await fs.symlink('../packages/ui', path.join(root, 'node_modules', 'ui'))
+
+    // Git reports ignored symlinks (including directory symlinks) without a trailing slash.
+    const ignoredPaths = {
+      dirs: new Set(['node_modules']),
+      files: new Set(['ign-dir-link', 'ign-file-link']),
+    }
+
+    const entries = await listWorktreeEntries(root, { ignoredPaths })
+    const byPath = new Map(entries.map((entry) => [entry.path, entry]))
+
+    expect(byPath.get('readme-link.md')).toEqual({
+      path: 'readme-link.md',
+      kind: 'file',
+      symlink: true,
+      symlinkTarget: 'README.md',
+    })
+    expect(byPath.get('chained-readme.md')).toEqual({
+      path: 'chained-readme.md',
+      kind: 'file',
+      symlink: true,
+      symlinkTarget: 'readme-link.md',
+    })
+    expect(byPath.get('src-link')).toEqual({
+      path: 'src-link',
+      kind: 'dir',
+      lazy: true,
+      symlink: true,
+      symlinkTarget: 'src',
+    })
+    expect(byPath.get('chained-src')).toEqual({
+      path: 'chained-src',
+      kind: 'dir',
+      lazy: true,
+      symlink: true,
+      symlinkTarget: 'src-link',
+    })
+    expect(byPath.get('ext-link')).toEqual({
+      path: 'ext-link',
+      kind: 'dir',
+      lazy: true,
+      symlink: true,
+      symlinkTarget: external,
+    })
+    expect(byPath.get('cycle-link')).toEqual({
+      path: 'cycle-link',
+      kind: 'dir',
+      lazy: true,
+      symlink: true,
+      symlinkTarget: '.',
+    })
+    expect(byPath.get('broken-link')).toEqual({
+      path: 'broken-link',
+      kind: 'file',
+      symlink: true,
+      brokenSymlink: true,
+      symlinkTarget: 'missing.txt',
+    })
+    expect(byPath.get('loop-a')).toEqual({
+      path: 'loop-a',
+      kind: 'file',
+      symlink: true,
+      brokenSymlink: true,
+      symlinkTarget: 'loop-b',
+    })
+    expect(byPath.get('ign-dir-link')).toEqual({
+      path: 'ign-dir-link',
+      kind: 'dir',
+      ignored: true,
+      lazy: true,
+      symlink: true,
+      symlinkTarget: 'src',
+    })
+    expect(byPath.get('ign-file-link')).toEqual({
+      path: 'ign-file-link',
+      kind: 'file',
+      ignored: true,
+      symlink: true,
+      symlinkTarget: 'README.md',
+    })
+
+    // Symlinked directories must not be eagerly traversed.
+    expect(byPath.has('src-link/app.ts')).toBe(false)
+    expect(byPath.has('ext-link/note.md')).toBe(false)
+    expect(byPath.has('cycle-link/README.md')).toBe(false)
+
+    // Hiding ignored entries omits ignored file and directory symlinks.
+    const withoutIgnored = await listWorktreeEntries(root, { ignoredPaths, includeIgnored: false })
+    expect(withoutIgnored.some((entry) => entry.path === 'ign-dir-link' || entry.path === 'ign-file-link')).toBe(false)
+
+    // Lazy listing of a non-ignored external symlink omits ignored flag, marks nested dirs lazy, and skips .git.
+    const extChildren = await listWorktreeDirectory(root, 'ext-link', { ignored: false })
+    expect(extChildren).toEqual([
+      { path: 'ext-link/nested', kind: 'dir', lazy: true },
+      { path: 'ext-link/note.md', kind: 'file' },
+    ])
+    const extNested = await listWorktreeDirectory(root, 'ext-link/nested', { ignored: false })
+    expect(extNested).toEqual([{ path: 'ext-link/nested/deep.ts', kind: 'file' }])
+    await expect(listWorktreeDirectory(root, 'ext-link/.git', { ignored: false })).rejects.toThrow()
+
+    // Lazy listing of an ignored directory defaults to ignored and expands symlinked child packages as ignored folders.
+    const nmChildren = await listWorktreeDirectory(root, 'node_modules')
+    expect(nmChildren).toEqual([
+      { path: 'node_modules/ui', kind: 'dir', ignored: true, lazy: true, symlink: true, symlinkTarget: '../packages/ui' },
+    ])
+    const uiChildren = await listWorktreeDirectory(root, 'node_modules/ui')
+    expect(uiChildren).toEqual([{ path: 'node_modules/ui/index.ts', kind: 'file', ignored: true }])
+
+    // Lazy listing of a cycle lists one level cleanly without looping.
+    const cycleChildren = await listWorktreeDirectory(root, 'cycle-link', { ignored: false })
+    expect(cycleChildren.some((entry) => entry.path === 'cycle-link/README.md')).toBe(true)
+
+    // Deleting a symlink removes only the link, preserving its target.
+    await deletePath(root, 'ext-link')
+    await expect(fs.lstat(path.join(root, 'ext-link'))).rejects.toThrow()
+    expect(await fs.readFile(path.join(external, 'note.md'), 'utf8')).toBe('# External\n')
+
+    await deletePath(root, 'readme-link.md')
+    await expect(fs.lstat(path.join(root, 'readme-link.md'))).rejects.toThrow()
+    expect(await fs.readFile(path.join(root, 'README.md'), 'utf8')).toBe('# Root\n')
+  })
+
   it('creates directories, renames/moves files and folders, handles case-only renames, copies with suffixing, and deletes', async () => {
     const root = await makeTempWorktree()
     await createDirectory(root, 'src/components')
@@ -339,11 +488,14 @@ describe('explorerTree & fileText helpers', () => {
     expect(filterWorktreeEntries(entries, '[unclosed', { regex: true })).toEqual([])
   })
 
-  it('preserves ignored and lazy metadata in buildWorktreeTree and filterWorktreeEntries', () => {
+  it('preserves ignored, lazy, and symlink metadata in buildWorktreeTree and filterWorktreeEntries', () => {
     const entries = [
       { path: 'dist', kind: 'dir' as const, ignored: true, lazy: true },
       { path: 'dist/bundle.js', kind: 'file' as const, ignored: true },
       { path: 'ignored.log', kind: 'file' as const, ignored: true },
+      { path: 'linked-dir', kind: 'dir' as const, lazy: true, symlink: true, symlinkTarget: 'src' },
+      { path: 'linked-file.ts', kind: 'file' as const, symlink: true, symlinkTarget: 'src/app.ts' },
+      { path: 'broken.ts', kind: 'file' as const, symlink: true, brokenSymlink: true, symlinkTarget: 'missing.ts' },
       { path: 'src', kind: 'dir' as const },
       { path: 'src/app.ts', kind: 'file' as const },
     ]
@@ -351,6 +503,9 @@ describe('explorerTree & fileText helpers', () => {
     expect(filterWorktreeEntries(entries, 'bundle')).toEqual([
       { path: 'dist', kind: 'dir', ignored: true, lazy: true },
       { path: 'dist/bundle.js', kind: 'file', ignored: true },
+    ])
+    expect(filterWorktreeEntries(entries, 'broken')).toEqual([
+      { path: 'broken.ts', kind: 'file', symlink: true, brokenSymlink: true, symlinkTarget: 'missing.ts' },
     ])
 
     expect(buildWorktreeTree(entries)).toEqual([
@@ -364,11 +519,22 @@ describe('explorerTree & fileText helpers', () => {
       },
       {
         kind: 'folder',
+        path: 'linked-dir',
+        name: 'linked-dir',
+        lazy: true,
+        symlink: true,
+        symlinkTarget: 'src',
+        children: [],
+      },
+      {
+        kind: 'folder',
         path: 'src',
         name: 'src',
         children: [{ kind: 'file', path: 'src/app.ts', name: 'app.ts' }],
       },
+      { kind: 'file', path: 'broken.ts', name: 'broken.ts', symlink: true, brokenSymlink: true, symlinkTarget: 'missing.ts' },
       { kind: 'file', path: 'ignored.log', name: 'ignored.log', ignored: true },
+      { kind: 'file', path: 'linked-file.ts', name: 'linked-file.ts', symlink: true, symlinkTarget: 'src/app.ts' },
     ])
   })
 

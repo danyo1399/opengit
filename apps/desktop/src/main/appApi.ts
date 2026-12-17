@@ -180,10 +180,10 @@ export function createAppApi(context: AppApiContext): AppApi {
       return listWorktreeEntries(repoPath, { ignoredPaths, includeIgnored: true })
     },
 
-    async listWorktreeDirectory(repoPath: string, relativePath: string): Promise<WorktreeEntry[]> {
+    async listWorktreeDirectory(repoPath: string, relativePath: string, options?: { ignored?: boolean }): Promise<WorktreeEntry[]> {
       const repo = await context.repos.get(repoPath).catch(() => null)
       if (repo?.isBare) return []
-      return listWorktreeDirectory(repoPath, relativePath, { ignored: true })
+      return listWorktreeDirectory(repoPath, relativePath, { ignored: options?.ignored ?? true })
     },
 
     async createDirectory(repoPath: string, relativePath: string): Promise<void> {

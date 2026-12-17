@@ -347,15 +347,21 @@ export async function duplicateEntry(store: StoreApi<RepoState>, entryPath: stri
   }
 }
 
-/** Confirm and delete a file or folder from the working tree. */
-export async function deleteEntry(store: StoreApi<RepoState>, entryPath: string, kind: 'file' | 'dir'): Promise<boolean> {
+/** Confirm and delete a file, folder, or symbolic link from the working tree. */
+export async function deleteEntry(
+  store: StoreApi<RepoState>,
+  entryPath: string,
+  kind: 'file' | 'dir',
+  symlink = false,
+): Promise<boolean> {
   const confirmed = await confirm({
     title: `Delete "${entryPath}"?`,
-    description:
-      kind === 'dir'
+    description: symlink
+      ? 'Only the symbolic link will be removed from the working tree. Its target will not be deleted.'
+      : kind === 'dir'
         ? 'The folder and all files inside it will be removed from the working tree. Committed files can be restored by discarding the deletions.'
         : 'The file will be removed from the working tree. A committed version can be brought back by discarding the deletion.',
-    confirmLabel: kind === 'dir' ? 'Delete folder' : 'Delete file',
+    confirmLabel: symlink ? 'Delete link' : kind === 'dir' ? 'Delete folder' : 'Delete file',
     danger: true,
   })
   if (!confirmed) return false

@@ -977,8 +977,14 @@ export interface WorktreeEntry {
   kind: 'file' | 'dir'
   /** True when ignored by git (.gitignore, .git/info/exclude, or global excludes). */
   ignored?: boolean
-  /** True for ignored directories not eagerly walked; load direct children on expand. */
+  /** True for directories not eagerly walked (ignored or symlinked); load direct children on expand. */
   lazy?: boolean
+  /** True when this entry is a symbolic link. */
+  symlink?: boolean
+  /** True when `symlink` is true and the link target cannot be resolved (missing or cyclic). */
+  brokenSymlink?: boolean
+  /** Raw link target path returned by `readlink`, when `symlink` is true. */
+  symlinkTarget?: string
 }
 
 export type TextEditCommand = 'undo' | 'redo' | 'cut' | 'copy' | 'paste' | 'selectAll'

@@ -20,6 +20,7 @@ import {
 import type { FileChange } from '@opengit/core'
 import {
   ArrowDownAZ,
+  ArrowUpRight,
   ArrowUpZA,
   ChevronDown,
   ChevronRight,
@@ -44,6 +45,7 @@ import {
   SquarePen,
   Trash2,
   TriangleAlert,
+  Unlink2,
   X,
 } from 'lucide-react'
 import type { WorktreeEntry } from '@shared/types'
@@ -124,6 +126,11 @@ function statusCodeOf(file: FileChange): string {
   return ' '
 }
 
+function symlinkTooltip(broken: boolean, target?: string): string {
+  if (broken) return target ? `Broken symbolic link → ${target}` : 'Broken symbolic link'
+  return target ? `Symbolic link → ${target}` : 'Symbolic link'
+}
+
 export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
   const store = useRepoStore()
   const repoPath = useRepo((state) => state.path)
@@ -147,7 +154,7 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
   const [showIgnored, setShowIgnored] = useState<boolean>(readShowIgnored)
   const [descending, setDescending] = useState(false)
   const [openDirs, setOpenDirs] = useState<ReadonlySet<string>>(new Set())
-  const [selected, setSelected] = useState<{ path: string; kind: 'file' | 'dir' } | null>(null)
+  const [selected, setSelected] = useState<{ path: string; kind: 'file' | 'dir'; symlink?: boolean } | null>(null)
   const clipboard = useUi((state) => state.explorerClipboard)
   const setClipboard = useUi((state) => state.setExplorerClipboard)
   const [dropTarget, setDropTarget] = useState<string | null>(null)
@@ -204,7 +211,9 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
       const nextRoot = await api.app.listWorktreeEntries(repoPath)
       if (token !== loadSeqRef.current) return
 
-      const liveLazyDirs = new Set(nextRoot.filter((entry) => entry.kind === 'dir' && entry.lazy).map((entry) => entry.path))
+      const liveLazyDirs = new Map<string, boolean>(
+        nextRoot.filter((entry) => entry.kind === 'dir' && entry.lazy).map((entry) => [entry.path, Boolean(entry.ignored)]),
+      )
       const nextLazyChildren: Record<string, WorktreeEntry[]> = {}
 
       const byDepth = new Map<number, string[]>()
@@ -219,13 +228,13 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
         const dirs = (byDepth.get(depth) ?? []).filter((dir) => liveLazyDirs.has(dir))
         if (dirs.length === 0) continue
         const fetched = await Promise.all(
-          dirs.map(async (dir) => [dir, await api.app.listWorktreeDirectory(repoPath, dir)] as const),
+          dirs.map(async (dir) => [dir, await api.app.listWorktreeDirectory(repoPath, dir, { ignored: liveLazyDirs.get(dir) })] as const),
         )
         if (token !== loadSeqRef.current) return
         for (const [dir, children] of fetched) {
           nextLazyChildren[dir] = children
           for (const child of children) {
-            if (child.kind === 'dir' && child.lazy) liveLazyDirs.add(child.path)
+            if (child.kind === 'dir' && child.lazy) liveLazyDirs.set(child.path, Boolean(child.ignored))
           }
         }
       }
@@ -267,7 +276,9 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
   const openFilePath = view?.kind === 'file' && !view.rev ? view.path : null
   useEffect(() => {
     if (openFilePath) {
-      setSelected({ path: openFilePath, kind: 'file' })
+      setSelected((current) =>
+        current?.path === openFilePath && current.kind === 'file' ? current : { path: openFilePath, kind: 'file' },
+      )
       expandAncestors(openFilePath)
     }
   }, [openFilePath, expandAncestors])
@@ -349,7 +360,7 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
           return next
         })
         void api.app
-          .listWorktreeDirectory(repoPath, node.path)
+          .listWorktreeDirectory(repoPath, node.path, { ignored: Boolean(node.ignored) })
           .then((children) => {
             if (seq !== loadSeqRef.current) return
             setLazyChildrenByDir((current) => ({ ...current, [node.path]: children }))
@@ -441,22 +452,53 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
     }
   }
 
-  const handleDelete = async (entryPath: string, kind: 'file' | 'dir') => {
-    const deleted = await deleteEntry(store, entryPath, kind)
+  const handleDelete = async (entryPath: string, kind: 'file' | 'dir', symlink = false) => {
+    const deleted = await deleteEntry(store, entryPath, kind, symlink)
     if (deleted && selected?.path === entryPath) setSelected(null)
+  }
+
+  const openExplorerFile = (
+    filePath: string,
+    options: { brokenSymlink?: boolean; symlinkTarget?: string; editing?: boolean } = {},
+  ) => {
+    if (options.brokenSymlink) {
+      toast(
+        'error',
+        'Broken symbolic link',
+        options.symlinkTarget
+          ? `"${filePath}" points to "${options.symlinkTarget}", which cannot be found.`
+          : `"${filePath}" points to a missing target.`,
+      )
+      return
+    }
+    store.getState().openView(
+      options.editing && !isRasterImagePath(filePath)
+        ? { kind: 'file', path: filePath, editing: true }
+        : { kind: 'file', path: filePath },
+    )
   }
 
   const p = platform()
 
-  const buildFileMenu = (filePath: string, ignored = false): MenuItem[] => {
+  const buildFileMenu = (
+    filePath: string,
+    options: { ignored?: boolean; symlink?: boolean; brokenSymlink?: boolean } = {},
+  ): MenuItem[] => {
+    const ignored = Boolean(options.ignored)
+    const symlink = Boolean(options.symlink)
+    const brokenSymlink = Boolean(options.brokenSymlink)
     const absolute = joinPath(repoPath, filePath)
     const parent = dirName(filePath)
     return tidy([
-      { label: 'Open file', onSelect: () => store.getState().openView({ kind: 'file', path: filePath }) },
-      { label: 'Edit file', icon: <SquarePen />, onSelect: () => store.getState().openView({ kind: 'file', path: filePath, editing: true }) },
-      { type: 'separator' },
-      { label: 'Add to chat', icon: <MessageSquarePlus />, onSelect: () => addFileToChat(store, { path: filePath }) },
-      { type: 'separator' },
+      ...(!brokenSymlink
+        ? [
+            { label: 'Open file', onSelect: () => store.getState().openView({ kind: 'file', path: filePath }) },
+            { label: 'Edit file', icon: <SquarePen />, onSelect: () => store.getState().openView({ kind: 'file', path: filePath, editing: true }) },
+            { type: 'separator' as const },
+            { label: 'Add to chat', icon: <MessageSquarePlus />, onSelect: () => addFileToChat(store, { path: filePath }) },
+            { type: 'separator' as const },
+          ]
+        : []),
       { label: 'Rename…', shortcut: 'F2', onSelect: () => void handleRename(filePath, 'file') },
       { label: 'Move to…', onSelect: () => void handleMove(filePath, 'file') },
       {
@@ -489,20 +531,26 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
             { label: 'Blame', onSelect: () => store.getState().openView({ kind: 'blame', path: filePath }) },
           ]
         : []),
-      { label: 'Open in editor', onSelect: () => void api.app.openInEditor(repoPath, filePath, useApp.getState().settings.editor).catch(() => undefined) },
-      { label: 'Open in default app', onSelect: () => void openPathInDefaultApp(absolute) },
-      ...(isHtmlPath(filePath)
-        ? [{ label: 'Open with Live Server', onSelect: () => void openWithLiveServer(repoPath, filePath) }]
+      ...(!brokenSymlink
+        ? [
+            { label: 'Open in editor', onSelect: () => void api.app.openInEditor(repoPath, filePath, useApp.getState().settings.editor).catch(() => undefined) },
+            { label: 'Open in default app', onSelect: () => void openPathInDefaultApp(absolute) },
+            ...(isHtmlPath(filePath)
+              ? [{ label: 'Open with Live Server', onSelect: () => void openWithLiveServer(repoPath, filePath) }]
+              : []),
+          ]
         : []),
       { label: 'Reveal in file manager', onSelect: () => void api.app.showItemInFolder(absolute) },
       { label: 'Copy path', onSelect: () => void copyText(filePath, 'Path') },
       { label: 'Copy absolute path', onSelect: () => void copyText(absolute, 'Path') },
       { type: 'separator' },
-      { label: 'Delete file…', icon: <Trash2 />, danger: true, onSelect: () => void handleDelete(filePath, 'file') },
+      { label: symlink ? 'Delete link…' : 'Delete file…', icon: <Trash2 />, danger: true, onSelect: () => void handleDelete(filePath, 'file', symlink) },
     ])
   }
 
-  const buildFolderMenu = (folderPath: string, ignored = false): MenuItem[] => {
+  const buildFolderMenu = (folderPath: string, options: { ignored?: boolean; symlink?: boolean } = {}): MenuItem[] => {
+    const ignored = Boolean(options.ignored)
+    const symlink = Boolean(options.symlink)
     const absolute = joinPath(repoPath, folderPath)
     return tidy([
       { label: 'New file…', icon: <FilePlus />, onSelect: () => void newFile(store, folderPath) },
@@ -546,7 +594,7 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
       { label: 'Copy path', onSelect: () => void copyText(folderPath, 'Path') },
       { label: 'Copy absolute path', onSelect: () => void copyText(absolute, 'Path') },
       { type: 'separator' },
-      { label: 'Delete folder…', icon: <Trash2 />, danger: true, onSelect: () => void handleDelete(folderPath, 'dir') },
+      { label: symlink ? 'Delete link…' : 'Delete folder…', icon: <Trash2 />, danger: true, onSelect: () => void handleDelete(folderPath, 'dir', symlink) },
     ])
   }
 
@@ -646,7 +694,8 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
     }
     if ((event.key === 'Delete' || (mod && event.key === 'Backspace')) && selected) {
       event.preventDefault()
-      void handleDelete(selected.path, selected.kind)
+      const isSymlink = selected.symlink ?? Boolean(allEntries.find((entry) => entry.path === selected.path)?.symlink)
+      void handleDelete(selected.path, selected.kind, isSymlink)
     }
   }
 
@@ -655,9 +704,15 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
     fn()
   }
 
-  const renderFileRow = (filePath: string, options?: { depth?: number; ignored?: boolean }) => {
+  const renderFileRow = (
+    filePath: string,
+    options?: { depth?: number; ignored?: boolean; symlink?: boolean; brokenSymlink?: boolean; symlinkTarget?: string },
+  ) => {
     const depth = options?.depth
     const ignored = Boolean(options?.ignored)
+    const symlink = Boolean(options?.symlink)
+    const brokenSymlink = Boolean(options?.brokenSymlink)
+    const symlinkTarget = options?.symlinkTarget
     const change = statusByPath.get(filePath)
     const unsaved = Boolean(drafts[filePath])
     const isActive = openFilePath === filePath || selected?.path === filePath
@@ -671,6 +726,8 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
           isActive && 'og-row--active',
           isCut && 'og-explorer__row--cut',
           ignored && 'og-explorer__row--ignored',
+          symlink && 'og-explorer__row--symlink',
+          brokenSymlink && 'og-explorer__row--broken-symlink',
         )}
         style={depth === undefined ? undefined : { paddingLeft: 22 + depth * 14 }}
         role="button"
@@ -680,31 +737,46 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
         data-explorer-file={filePath}
         data-kind="file"
         data-ignored={ignored ? 'true' : undefined}
+        data-symlink={symlink ? 'true' : undefined}
+        data-symlink-broken={brokenSymlink ? 'true' : undefined}
+        data-tip={symlink ? symlinkTooltip(brokenSymlink, symlinkTarget) : undefined}
         onDragStart={startDrag(filePath, 'file')}
         onDragEnd={() => {
           draggedRef.current = null
           setDropTarget(null)
         }}
         onClick={() => {
-          setSelected({ path: filePath, kind: 'file' })
-          store.getState().openView({ kind: 'file', path: filePath })
+          setSelected({ path: filePath, kind: 'file', symlink })
+          openExplorerFile(filePath, { brokenSymlink, symlinkTarget })
         }}
         onDoubleClick={() => {
-          setSelected({ path: filePath, kind: 'file' })
-          store.getState().openView(isRasterImagePath(filePath) ? { kind: 'file', path: filePath } : { kind: 'file', path: filePath, editing: true })
+          setSelected({ path: filePath, kind: 'file', symlink })
+          openExplorerFile(filePath, { brokenSymlink, symlinkTarget, editing: true })
         }}
         onKeyDown={(event) => {
           if (event.key === 'Enter') {
-            setSelected({ path: filePath, kind: 'file' })
-            store.getState().openView({ kind: 'file', path: filePath })
+            setSelected({ path: filePath, kind: 'file', symlink })
+            openExplorerFile(filePath, { brokenSymlink, symlinkTarget })
           }
         }}
         onContextMenu={(event) => {
-          setSelected({ path: filePath, kind: 'file' })
-          openItemMenu(buildFileMenu(filePath, ignored), event)
+          setSelected({ path: filePath, kind: 'file', symlink })
+          openItemMenu(buildFileMenu(filePath, { ignored, symlink, brokenSymlink }), event)
         }}
       >
-        <FileTypeIcon path={filePath} />
+        {symlink ? (
+          <span className="og-explorer__icon-wrap">
+            <FileTypeIcon path={filePath} />
+            <span
+              className={cx('og-explorer__symlink-badge', brokenSymlink && 'og-explorer__symlink-badge--broken')}
+              aria-label={brokenSymlink ? 'Broken symbolic link' : 'Symbolic link'}
+            >
+              <ArrowUpRight aria-hidden />
+            </span>
+          </span>
+        ) : (
+          <FileTypeIcon path={filePath} />
+        )}
         <span className="og-file__text">
           <span className="og-file__name">
             {baseName(filePath)}
@@ -713,36 +785,47 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
           {folder && <span className="og-file__dir">{folder}</span>}
         </span>
         {change && <StatusIcon code={statusCodeOf(change)} className="og-explorer__status-icon" />}
+        {brokenSymlink && (
+          <span
+            className="og-explorer__broken-icon"
+            aria-label="Broken symbolic link"
+            data-tip={symlinkTooltip(true, symlinkTarget)}
+          >
+            <Unlink2 aria-hidden />
+          </span>
+        )}
         {ignored && (
           <span className="og-explorer__ignored-icon" aria-label="Ignored by Git" data-tip="Ignored by Git">
             <EyeOff aria-hidden />
           </span>
         )}
         <span className="og-row-actions og-row-action">
-          {!isRasterImagePath(filePath) && (
+          {!brokenSymlink && !isRasterImagePath(filePath) && (
             <IconButton
               icon={SquarePen}
               label="Edit file"
               size="sm"
               onClick={stop(() => {
-                setSelected({ path: filePath, kind: 'file' })
+                setSelected({ path: filePath, kind: 'file', symlink })
                 store.getState().openView({ kind: 'file', path: filePath, editing: true })
               })}
             />
           )}
-          <IconButton
-            icon={MessageSquarePlus}
-            label="Add to chat"
-            size="sm"
-            onClick={stop(() => addFileToChat(store, { path: filePath }))}
-          />
+          {!brokenSymlink && (
+            <IconButton
+              icon={MessageSquarePlus}
+              label="Add to chat"
+              size="sm"
+              onClick={stop(() => addFileToChat(store, { path: filePath }))}
+            />
+          )}
           <IconButton
             icon={Ellipsis}
             label="More file actions"
             size="sm"
             onClick={(event) => {
-              setSelected({ path: filePath, kind: 'file' })
-              openItemMenu(buildFileMenu(filePath, ignored), event, true)
+              setSelected({ path: filePath, kind: 'file', symlink })
+              openItemMenu(buildFileMenu(filePath, { ignored, symlink, brokenSymlink }), event, true)
             }}
           />
         </span>
@@ -751,7 +834,15 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
   }
 
   const renderNode = (node: ExplorerTreeNode, depth: number): ReactNode => {
-    if (node.kind === 'file') return renderFileRow(node.path, { depth, ignored: node.ignored })
+    if (node.kind === 'file') {
+      return renderFileRow(node.path, {
+        depth,
+        ignored: node.ignored,
+        symlink: node.symlink,
+        brokenSymlink: node.brokenSymlink,
+        symlinkTarget: node.symlinkTarget,
+      })
+    }
     const isLazy = Boolean(node.lazy)
     const isLoadedLazy = isLazy && Object.hasOwn(lazyChildrenByDir, node.path)
     const isLoadingLazy = isLazy && loadingLazyDirs.has(node.path)
@@ -763,6 +854,7 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
     const isCut = clipboard?.mode === 'cut' && samePath(clipboard.repoPath, repoPath) && clipboard.path === node.path
     const isDrop = dropTarget === node.path
     const ignored = Boolean(node.ignored)
+    const symlink = Boolean(node.symlink)
     return (
       <div key={`folder:${node.path}`} role="group" aria-label={node.path}>
         <div
@@ -772,6 +864,7 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
             isCut && 'og-explorer__row--cut',
             isDrop && 'og-explorer__row--drop-target',
             ignored && 'og-explorer__row--ignored',
+            symlink && 'og-explorer__row--symlink',
           )}
           style={{ paddingLeft: 6 + depth * 14 }}
           role="button"
@@ -781,6 +874,8 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
           data-explorer-folder={node.path}
           data-kind="dir"
           data-ignored={ignored ? 'true' : undefined}
+          data-symlink={symlink ? 'true' : undefined}
+          data-tip={symlink ? symlinkTooltip(false, node.symlinkTarget) : undefined}
           onDragStart={startDrag(node.path, 'dir')}
           onDragEnd={() => {
             draggedRef.current = null
@@ -792,18 +887,18 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
           }}
           onDrop={onDropIntoFolder(node.path)}
           onClick={() => {
-            setSelected({ path: node.path, kind: 'dir' })
+            setSelected({ path: node.path, kind: 'dir', symlink })
             toggleFolder(node)
           }}
           onKeyDown={(event) => {
             if (event.key === 'Enter') {
-              setSelected({ path: node.path, kind: 'dir' })
+              setSelected({ path: node.path, kind: 'dir', symlink })
               toggleFolder(node)
             }
           }}
           onContextMenu={(event) => {
-            setSelected({ path: node.path, kind: 'dir' })
-            openItemMenu(buildFolderMenu(node.path, ignored), event)
+            setSelected({ path: node.path, kind: 'dir', symlink })
+            openItemMenu(buildFolderMenu(node.path, { ignored, symlink }), event)
           }}
         >
           {isLoadingLazy ? (
@@ -813,7 +908,16 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
           ) : (
             <ChevronRight className="og-file__caret" aria-hidden />
           )}
-          <Icon className="og-status-icon" aria-hidden />
+          {symlink ? (
+            <span className="og-explorer__icon-wrap">
+              <Icon className="og-status-icon" aria-hidden />
+              <span className="og-explorer__symlink-badge" aria-label="Symbolic link">
+                <ArrowUpRight aria-hidden />
+              </span>
+            </span>
+          ) : (
+            <Icon className="og-status-icon" aria-hidden />
+          )}
           <span className="og-file__text">
             <span className="og-file__name">{node.name}</span>
           </span>
@@ -842,8 +946,8 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
               label="More folder actions"
               size="sm"
               onClick={(event) => {
-                setSelected({ path: node.path, kind: 'dir' })
-                openItemMenu(buildFolderMenu(node.path, ignored), event, true)
+                setSelected({ path: node.path, kind: 'dir', symlink })
+                openItemMenu(buildFolderMenu(node.path, { ignored, symlink }), event, true)
               }}
             />
           </span>
@@ -1084,7 +1188,14 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
         ) : viewMode === 'tree' ? (
           treeNodes.map((node) => renderNode(node, 0))
         ) : (
-          sortedFiles.map((entry) => renderFileRow(entry.path, { ignored: entry.ignored }))
+          sortedFiles.map((entry) =>
+            renderFileRow(entry.path, {
+              ignored: entry.ignored,
+              symlink: entry.symlink,
+              brokenSymlink: entry.brokenSymlink,
+              symlinkTarget: entry.symlinkTarget,
+            }),
+          )
         )}
       </div>
     </aside>

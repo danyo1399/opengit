@@ -150,6 +150,83 @@
   height: 13px;
 }
 
+.og-explorer__icon-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+
+.og-explorer__symlink-badge {
+  position: absolute;
+  right: -2px;
+  bottom: -2px;
+  width: 9px;
+  height: 9px;
+  border-radius: 2px;
+  background: var(--bg-panel);
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  line-height: 1;
+}
+
+.og-explorer__symlink-badge svg {
+  width: 8px;
+  height: 8px;
+  stroke-width: 2.5;
+}
+
+.og-row:hover .og-explorer__symlink-badge {
+  background: var(--bg-hover);
+}
+
+.og-row--active .og-explorer__symlink-badge,
+.og-row--active:hover .og-explorer__symlink-badge {
+  background: var(--bg-selected);
+  color: var(--text-strong);
+}
+
+.og-explorer__row--drop-target .og-explorer__symlink-badge {
+  background: var(--accent-soft);
+}
+
+.og-explorer__symlink-badge--broken {
+  color: var(--danger);
+}
+
+.og-row--active .og-explorer__symlink-badge--broken,
+.og-row--active:hover .og-explorer__symlink-badge--broken {
+  color: var(--danger);
+}
+
+.og-explorer__row--broken-symlink .og-file__name,
+.og-explorer__row--broken-symlink .og-file__dir {
+  color: var(--danger);
+  opacity: 0.85;
+}
+
+.og-explorer__row--broken-symlink .og-file-icon {
+  opacity: 0.65;
+}
+
+.og-explorer__broken-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  color: var(--danger);
+  opacity: 0.9;
+}
+
+.og-explorer__broken-icon svg {
+  width: 13px;
+  height: 13px;
+}
+
 .og-explorer__status-icon {
   width: 14px;
   height: 14px;
