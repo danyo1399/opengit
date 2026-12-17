@@ -110,6 +110,8 @@ export async function loadSettings(): Promise<AppSettings> {
     issuesScope: validIssuesScope(rest.issuesScope),
     pullRequestMergeMethod: validPullRequestMergeMethod(rest.pullRequestMergeMethod),
     systemNotifications: typeof rest.systemNotifications === 'boolean' ? rest.systemNotifications : base.systemNotifications,
+    liveServerUsePreferredPort:
+      typeof rest.liveServerUsePreferredPort === 'boolean' ? rest.liveServerUsePreferredPort : base.liveServerUsePreferredPort,
     customTerminal: normalizeCustomTerminal(rest.customTerminal),
     conflictPrevention: normalizeConflictPrevention(rest.conflictPrevention),
     previewFeatures: normalizePreviewFeatures(rest.previewFeatures),

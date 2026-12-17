@@ -5,6 +5,7 @@ import { normalizeJiraBaseUrl } from '@shared/jira'
 import {
   AUTO_FETCH_INTERVALS,
   conflictPreventionFor,
+  LIVE_SERVER_PREFERRED_PORT,
   normalizeConflictPrevention,
   normalizeConflictRepoKey,
   parseBaseBranchPatternsText,
@@ -222,6 +223,14 @@ function GeneralSection() {
           hint="Record every git call the app makes in the activity log, not only the operations it starts. Useful when something goes wrong."
           value={settings.extendedActivityLog}
           onChange={(extendedActivityLog) => void update({ extendedActivityLog })}
+        />
+      </Group>
+      <Group title="Live Server">
+        <SwitchRow
+          label={`Use preferred port (${LIVE_SERVER_PREFERRED_PORT})`}
+          hint={`Scan upward from port ${LIVE_SERVER_PREFERRED_PORT} instead of binding a random ephemeral port. Keeps a predictable URL for newly started servers, but browser state scoped to that origin (service workers, caches, cookies, localStorage, IndexedDB) may carry over between projects.`}
+          value={settings.liveServerUsePreferredPort}
+          onChange={(liveServerUsePreferredPort) => void update({ liveServerUsePreferredPort })}
         />
       </Group>
       <Group title="Updates">

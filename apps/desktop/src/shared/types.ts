@@ -259,6 +259,8 @@ export interface AppSettings {
   extendedActivityLog: boolean
   /** Send operating system notifications when an AI agent or agent chat completes. */
   systemNotifications: boolean
+  /** Scan sequentially from port 5500 for Live Server instead of binding an ephemeral port (risks reusing browser origin state across projects). */
+  liveServerUsePreferredPort: boolean
   /** Check the current branch against its target branch for potential merge conflicts. */
   predictTargetConflicts: boolean
   /** Per-repository Conflict Prevention overrides (enabled toggle and base-branch glob patterns). */

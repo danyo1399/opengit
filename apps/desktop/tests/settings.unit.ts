@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { AUTO_FETCH_INTERVALS, DEFAULT_SETTINGS, mergeSettings, validAutoFetchInterval } from '@shared/settings'
+import { AUTO_FETCH_INTERVALS, DEFAULT_SETTINGS, LIVE_SERVER_PREFERRED_PORT, mergeSettings, validAutoFetchInterval } from '@shared/settings'
 
 describe('auto-fetch interval validation', () => {
   it('keeps intervals that are offered in Preferences', () => {
@@ -30,5 +30,26 @@ describe('auto-fetch interval validation', () => {
   it('mergeSettings keeps a valid patched interval', () => {
     const merged = mergeSettings(DEFAULT_SETTINGS, { autoFetchInterval: 30 })
     expect(merged.autoFetchInterval).toBe(30)
+  })
+})
+
+describe('Live Server preferred-port setting', () => {
+  it('defaults to ephemeral ports (false) and shares port 5500 as the preferred starting port', () => {
+    expect(DEFAULT_SETTINGS.liveServerUsePreferredPort).toBe(false)
+    expect(LIVE_SERVER_PREFERRED_PORT).toBe(5500)
+  })
+
+  it('mergeSettings toggles the flag and preserves the current value when omitted or invalid', () => {
+    const enabled = mergeSettings(DEFAULT_SETTINGS, { liveServerUsePreferredPort: true })
+    expect(enabled.liveServerUsePreferredPort).toBe(true)
+
+    const preserved = mergeSettings(enabled, { wordDiff: false })
+    expect(preserved.liveServerUsePreferredPort).toBe(true)
+
+    const invalid = mergeSettings(enabled, { liveServerUsePreferredPort: 'yes' as unknown as boolean })
+    expect(invalid.liveServerUsePreferredPort).toBe(true)
+
+    const disabled = mergeSettings(enabled, { liveServerUsePreferredPort: false })
+    expect(disabled.liveServerUsePreferredPort).toBe(false)
   })
 })

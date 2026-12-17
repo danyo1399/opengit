@@ -69,6 +69,10 @@ export function mergeSettings(current: AppSettings, patch: SettingsPatch): AppSe
       patch.pullRequestMergeMethod !== undefined
         ? validPullRequestMergeMethod(patch.pullRequestMergeMethod)
         : current.pullRequestMergeMethod,
+    liveServerUsePreferredPort:
+      typeof patch.liveServerUsePreferredPort === 'boolean'
+        ? patch.liveServerUsePreferredPort
+        : current.liveServerUsePreferredPort,
     graph: { ...current.graph, ...(patch.graph ?? {}) },
     ai,
     agents,
@@ -261,6 +265,9 @@ export function visibleGraphColumnCount(graph: Pick<GraphSettings, GraphColumnKe
   return count
 }
 
+/** First TCP port tried when `liveServerUsePreferredPort` is enabled (scans upward before falling back to an ephemeral port). */
+export const LIVE_SERVER_PREFERRED_PORT = 5500
+
 /** Settings on a fresh profile; also fills in any key missing from an older settings file. */
 export const DEFAULT_SETTINGS: AppSettings = {
   theme: 'dark',
@@ -307,6 +314,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   reopenLastTabs: true,
   extendedActivityLog: false,
   systemNotifications: false,
+  liveServerUsePreferredPort: false,
   predictTargetConflicts: true,
   conflictPrevention: {},
   previewFeatures: DEFAULT_PREVIEW_FEATURES,

@@ -91,7 +91,7 @@ describe('createLiveServerApi', () => {
     await fs.mkdir(path.join(root, 'auto'))
     await fs.writeFile(path.join(root, 'auto', 'index.htm'), '<html><body>Auto HTM</body></html>')
 
-    const controller = createLiveServerApi({ preferredPort: 0 })
+    const controller = createLiveServerApi()
     controllers.push(controller)
     const info = await controller.api.start(root)
     expect(info.host).toBe('127.0.0.1')
@@ -143,7 +143,7 @@ describe('createLiveServerApi', () => {
     await fs.symlink(path.join(outsideDir, 'secret.txt'), path.join(root, 'escape-link.txt'))
     await fs.symlink(path.join(root, '.git', 'config'), path.join(root, 'git-link.txt'))
 
-    const controller = createLiveServerApi({ preferredPort: 0 })
+    const controller = createLiveServerApi()
     controllers.push(controller)
     const info = await controller.api.start(root)
 
@@ -246,5 +246,107 @@ describe('createLiveServerApi', () => {
     const preview2 = await controller.api.acquirePreview(root)
     await controller.api.releasePreview(root)
     await expect(rawRequest(preview2.port, '/index.html')).rejects.toThrow()
+  })
+
+  it('binds an ephemeral port by default without scanning 5500 and keeps preview servers ephemeral', async () => {
+    const root = makeTempDir()
+    await fs.writeFile(path.join(root, 'index.html'), '<html><body>Default</body></html>')
+
+    const listenSpy = vi.spyOn(http.Server.prototype, 'listen')
+    try {
+      const controller = createLiveServerApi()
+      controllers.push(controller)
+      const info = await controller.api.start(root)
+      expect(info.port).toBeGreaterThan(0)
+      expect(info.url).toBe(`http://127.0.0.1:${info.port}`)
+      const defaultPorts = listenSpy.mock.calls.map((call) => call[0])
+      expect(defaultPorts).toEqual([0])
+      expect(defaultPorts).not.toContain(5500)
+
+      // Preview servers must still bind an ephemeral port even when a preferred port is configured.
+      listenSpy.mockClear()
+      const preferredController = createLiveServerApi({ preferredPort: 5500 })
+      controllers.push(preferredController)
+      const preview = await preferredController.api.acquirePreview(root)
+      expect(preview.port).toBeGreaterThan(0)
+      expect(listenSpy.mock.calls.map((call) => call[0])).toEqual([0])
+    } finally {
+      listenSpy.mockRestore()
+    }
+  })
+
+  it('falls back to an ephemeral port when preferred-port attempts are exhausted or invalid', async () => {
+    const root = makeTempDir()
+    await fs.writeFile(path.join(root, 'index.html'), '<html><body>Fallback</body></html>')
+
+    const blocker = http.createServer((_req, res) => res.end('busy'))
+    await new Promise<void>((resolve) => blocker.listen(0, '127.0.0.1', resolve))
+    extraServers.push(blocker)
+    const occupiedPort = (blocker.address() as { port: number }).port
+
+    const listenSpy = vi.spyOn(http.Server.prototype, 'listen')
+    try {
+      const exhausted = createLiveServerApi({ preferredPort: occupiedPort, maxPortAttempts: 1 })
+      controllers.push(exhausted)
+      const info = await exhausted.api.start(root)
+      expect(info.port).toBeGreaterThan(0)
+      expect(info.port).not.toBe(occupiedPort)
+      expect(listenSpy.mock.calls.map((call) => call[0])).toEqual([occupiedPort, 0])
+      await exhausted.api.stop(root)
+
+      for (const invalidPort of [0, -1, 65536, 5500.5, Number.NaN]) {
+        listenSpy.mockClear()
+        const invalidController = createLiveServerApi({ preferredPort: invalidPort })
+        controllers.push(invalidController)
+        const started = await invalidController.api.start(root)
+        expect(started.port).toBeGreaterThan(0)
+        expect(listenSpy.mock.calls.map((call) => call[0])).toEqual([0])
+        await invalidController.api.stop(root)
+      }
+    } finally {
+      listenSpy.mockRestore()
+    }
+  })
+
+  it('applies setPreferredPort to subsequent starts without restarting running servers', async () => {
+    const root1 = makeTempDir('opengit-live-1-')
+    const root2 = makeTempDir('opengit-live-2-')
+    await fs.writeFile(path.join(root1, 'index.html'), '<html><body>One</body></html>')
+    await fs.writeFile(path.join(root2, 'index.html'), '<html><body>Two</body></html>')
+
+    const listenSpy = vi.spyOn(http.Server.prototype, 'listen')
+    try {
+      const controller = createLiveServerApi()
+      controllers.push(controller)
+
+      const first = await controller.api.start(root1)
+      expect(listenSpy.mock.calls.map((call) => call[0])).toEqual([0])
+
+      // Enabling a preferred port (pointing at the already-running server's port) leaves it running on its existing port.
+      controller.setPreferredPort(first.port)
+      expect((await controller.api.status(root1))[0]?.port).toBe(first.port)
+
+      // The next fresh start probes sequentially starting at the updated preferred port (skipping busy ports).
+      listenSpy.mockClear()
+      const second = await controller.api.start(root2)
+      const attempted = listenSpy.mock.calls.map((call) => call[0] as number)
+      expect(attempted[0]).toBe(first.port)
+      expect(second.port).toBeGreaterThan(0)
+      expect(second.port).not.toBe(first.port)
+      if (attempted.at(-1) !== 0) {
+        expect(attempted).toEqual(Array.from({ length: attempted.length }, (_, i) => first.port + i))
+        expect(second.port).toBe(attempted.at(-1))
+      }
+
+      // Clearing the preferred port returns subsequent fresh starts to ephemeral binding.
+      await controller.api.stop(root2)
+      controller.setPreferredPort(undefined)
+      listenSpy.mockClear()
+      const third = await controller.api.start(root2)
+      expect(third.port).toBeGreaterThan(0)
+      expect(listenSpy.mock.calls.map((call) => call[0])).toEqual([0])
+    } finally {
+      listenSpy.mockRestore()
+    }
   })
 })

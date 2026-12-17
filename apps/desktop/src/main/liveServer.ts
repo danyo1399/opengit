@@ -16,7 +16,6 @@ import { logger } from './log'
 const log = logger('liveServer')
 
 const HOST = '127.0.0.1'
-const DEFAULT_PREFERRED_PORT = 5500
 const DEFAULT_MAX_PORT_ATTEMPTS = 20
 const DEFAULT_DEBOUNCE_MS = 120
 const SSE_ENDPOINT = '/__opengit_live_reload'
@@ -139,7 +138,11 @@ interface RunningServer {
 export interface LiveServerOptions {
   /** Invoked whenever the set of active persistent Live Servers changes. */
   onChange?: (servers: LiveServerInfo[]) => void
-  /** First TCP port attempted on `127.0.0.1` for Live Server mode (defaults to `5500`). */
+  /**
+   * First TCP port attempted on `127.0.0.1` for Live Server mode, scanning up to
+   * `maxPortAttempts` sequential ports before falling back to an ephemeral port.
+   * When omitted or `0`, binds an OS-assigned ephemeral port (`listen(0)`).
+   */
   preferredPort?: number
   /** Number of sequential ports to try before falling back to an ephemeral port (defaults to `20`). */
   maxPortAttempts?: number
@@ -219,13 +222,19 @@ function encodeUrlSegments(segments: string[]): string {
   return segments.map((segment) => encodeURIComponent(segment)).join('/')
 }
 
+function normalizePreferredPort(port: number | undefined): number {
+  if (typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535) return 0
+  return port
+}
+
 /** Create the main-process Live Server controller and typed `LiveServerApi`. */
 export function createLiveServerApi(options: LiveServerOptions = {}): {
   api: LiveServerApi
   shutdown: () => void
   stopAll: () => Promise<void>
+  setPreferredPort: (port: number | undefined) => void
 } {
-  const preferredPort = options.preferredPort ?? DEFAULT_PREFERRED_PORT
+  let preferredPort = normalizePreferredPort(options.preferredPort)
   const maxPortAttempts = Math.max(1, options.maxPortAttempts ?? DEFAULT_MAX_PORT_ATTEMPTS)
   const debounceMs = Math.max(10, options.debounceMs ?? DEFAULT_DEBOUNCE_MS)
 
@@ -634,10 +643,12 @@ export function createLiveServerApi(options: LiveServerOptions = {}): {
       })
 
     let boundPort: number
-    if (live) {
+    const startPort = preferredPort
+    if (live && startPort > 0) {
       let resolvedPort: number | null = null
       for (let offset = 0; offset < maxPortAttempts; offset++) {
-        const candidate = preferredPort + offset
+        const candidate = startPort + offset
+        if (candidate > 65535) break
         try {
           resolvedPort = await listenOnPort(candidate)
           break
@@ -758,5 +769,9 @@ export function createLiveServerApi(options: LiveServerOptions = {}): {
     await Promise.all(keys.map((key) => api.stop(key)))
   }
 
-  return { api, shutdown, stopAll }
+  const setPreferredPort = (port: number | undefined): void => {
+    preferredPort = normalizePreferredPort(port)
+  }
+
+  return { api, shutdown, stopAll, setPreferredPort }
 }

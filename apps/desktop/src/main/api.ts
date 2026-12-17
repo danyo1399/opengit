@@ -3,6 +3,7 @@ import path from 'node:path'
 import * as core from '@opengit/core/git'
 import type { OpenGitApi, RepoApi } from '../shared/api'
 import type { AppSettings } from '../shared/types'
+import { LIVE_SERVER_PREFERRED_PORT } from '../shared/settings'
 import { createAiApi } from './ai'
 import { createAppApi } from './appApi'
 import { createGitApi, retryingSignIn, type SignInRecovery } from './git'
@@ -88,6 +89,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
   const terminal = createTerminalApi()
   const liveServer = createLiveServerApi({
     onChange: (servers) => broadcast('liveServer:changed', { servers }),
+    preferredPort: initialSettings.liveServerUsePreferredPort ? LIVE_SERVER_PREFERRED_PORT : undefined,
   })
   const github = createGitHubApi({
     onHosts: (hosts) => broadcast('github:hosts', { hosts }),
@@ -118,6 +120,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
       setExtendedActivityLog(settings.extendedActivityLog)
       applyZoom(settings.zoom)
       chat.setAccess(settings.agents.chatAccess)
+      liveServer.setPreferredPort(settings.liveServerUsePreferredPort ? LIVE_SERVER_PREFERRED_PORT : undefined)
       updaterRef?.setOneClickUpdates(settings.previewFeatures.oneClickUpdates)
       broadcast('settings:changed', settings)
     },
