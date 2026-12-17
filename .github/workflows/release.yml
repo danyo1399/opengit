@@ -4,6 +4,9 @@
 #
 #   git tag v0.2.0 && git push origin v0.2.0
 #
+# It can also be run manually (Actions → Release → Run workflow) with an
+# existing pushed tag, which re-runs the same pipeline against that tag.
+#
 # The version comes from the tag: it is written into package.json for the build
 # only, so the tag is the one place it has to be set.
 #
@@ -17,9 +20,15 @@ on:
     tags:
       - 'v[0-9]+.[0-9]+.[0-9]+'
       - 'v[0-9]+.[0-9]+.[0-9]+-*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing version tag to release (e.g. v1.0.0-rc.1). The tag must already be pushed to origin.'
+        required: true
+        type: string
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ inputs.tag || github.ref }}
   cancel-in-progress: false
 
 permissions:
@@ -33,6 +42,7 @@ jobs:
     name: Verify tag
     runs-on: ubuntu-latest
     outputs:
+      tag: ${{ steps.tag.outputs.tag }}
       version: ${{ steps.version.outputs.version }}
       prerelease: ${{ steps.version.outputs.prerelease }}
     steps:
@@ -40,10 +50,32 @@ jobs:
         with:
           fetch-depth: 0
 
+      # On a tag push the checked-out ref is the tag itself; on a manual
+      # dispatch resolve the requested tag input against the fetched refs.
+      - name: Resolve the release tag
+        id: tag
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [[ -n "$INPUT_TAG" ]]; then
+            tag="$INPUT_TAG"
+            if ! git rev-parse -q --verify "refs/tags/${tag}^{commit}" >/dev/null; then
+              echo "::error::Tag $tag does not exist in this repository. Push the tag first, then dispatch again."
+              exit 1
+            fi
+          else
+            tag="$GITHUB_REF_NAME"
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse "${tag}^{commit}")" >> "$GITHUB_OUTPUT"
+          echo "Release tag: $tag"
+
       - name: Read the version from the tag
         id: version
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
         run: |
-          tag="${GITHUB_REF_NAME}"
+          tag="$TAG"
           version="${tag#v}"
           if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
             echo "::error::Tag $tag is not a version tag like v1.2.3 or v1.2.3-beta.1"
@@ -56,6 +88,9 @@ jobs:
           echo "Releasing $version (prerelease: $prerelease)"
 
       - name: Check the tagged commit is on a release branch
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          TAG_SHA: ${{ steps.tag.outputs.sha }}
         run: |
           git fetch origin main
           git fetch origin '+refs/heads/release/*:refs/remotes/origin/release/*' || true
@@ -68,13 +103,13 @@ jobs:
           fi
 
           for ref in "${allowed[@]}"; do
-            if git merge-base --is-ancestor "$GITHUB_SHA" "$ref"; then
-              echo "$GITHUB_SHA is on $ref"
+            if git merge-base --is-ancestor "$TAG_SHA" "$ref"; then
+              echo "$TAG_SHA is on $ref"
               exit 0
             fi
           done
 
-          echo "::error::Tag $GITHUB_REF_NAME points at $GITHUB_SHA, which is on none of: ${allowed[*]}. Tag a stable release on main, or a release candidate on its release branch."
+          echo "::error::Tag $TAG points at $TAG_SHA, which is on none of: ${allowed[*]}. Tag a stable release on main, or a release candidate on its release branch."
           exit 1
 
   test:
@@ -498,12 +533,13 @@ jobs:
       - name: Create the GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.verify.outputs.tag }}
           VERSION: ${{ needs.verify.outputs.version }}
           PRERELEASE: ${{ needs.verify.outputs.prerelease }}
         run: |
           flags=()
           [[ "$PRERELEASE" == true ]] && flags+=(--prerelease)
-          gh release create "$GITHUB_REF_NAME" dist/* \
+          gh release create "$TAG" dist/* \
             --repo "$GITHUB_REPOSITORY" \
             --title "opengit $VERSION" \
             --generate-notes \
