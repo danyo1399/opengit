@@ -31,7 +31,12 @@ const tell = (event, fields) => {
 tell('SessionStart', { source: 'startup' })
 spawnSync('sleep', ['0.15'])
 tell('UserPromptSubmit', { prompt: 'Write feature in repo A' })
+let asked = false
 while (!fs.existsSync(path.join(process.cwd(), 'finish-agent'))) {
+  if (!asked && fs.existsSync(path.join(process.cwd(), 'ask-approval'))) {
+    asked = true
+    tell('PermissionRequest', { tool_name: 'Bash', tool_input: { command: 'echo ok' } })
+  }
   spawnSync('sleep', ['0.05'])
 }
 tell('Stop', { last_assistant_message: 'Finished repo A task.' })
@@ -158,20 +163,114 @@ describe('global running agents indicator', () => {
     await expect.poll(() => page.getByTestId('toolbar-repository').innerText()).toContain(repoAName)
     await expect.poll(() => page.getByTestId('terminal-panel').isVisible()).toBe(true)
 
-    // 7. Signal repo A's terminal agent to finish -> count drops to 1 even though its terminal tab stays open.
+    // 7. Put repo A's terminal agent into waiting-for-approval -> split count (1 running + superscript 1 attention), steady amber.
+    await fs.writeFile(path.join(repoADir, 'ask-approval'), '')
+    await expect.poll(() => page.getByTestId('agent-session').getAttribute('data-activity'), { timeout: 15_000 }).toBe('waiting')
+    await expect.poll(() => indicator.getAttribute('data-attention'), { timeout: 15_000 }).toBe('true')
+    expect(await indicator.getAttribute('data-running')).toBe('true')
+    expect(await indicator.getAttribute('data-count')).toBe('1')
+    expect(await indicator.getAttribute('data-attention-count')).toBe('1')
+    expect(await count.innerText()).toBe('1')
+    expect(await page.getByTestId('running-agents-attention-count').innerText()).toBe('1')
+    const waitingClasses = (await indicator.getAttribute('class')) ?? ''
+    expect(waitingClasses).toContain('og-running-agents__btn--attention')
+    expect(waitingClasses).not.toContain('og-running-agents__btn--attention-pulse')
+    expect(await indicator.getAttribute('aria-label')).toBe('1 agent needs attention, 1 working')
+
+    await indicator.click()
+    await popover.waitFor()
+    const attentionSection = popover.getByTestId('running-agents-attention-section')
+    const runningSection = popover.getByTestId('running-agents-running-section')
+    await attentionSection.waitFor()
+    await runningSection.waitFor()
+    expect(await attentionSection.innerText()).toContain('Needs attention')
+    expect(await attentionSection.innerText()).toContain('Waiting for approval')
+    expect(await popover.getByTestId('running-agents-attention').innerText()).toBe('1 needs attention')
+    expect(await popover.getByTestId('running-agents-safe').count()).toBe(0)
+    await page.keyboard.press('Escape')
+    await popover.waitFor({ state: 'detached' })
+
+    // 8. Signal repo A's terminal agent to finish (leaving untracked files behind) -> running stays 1, attention stays 1 with stopped reason.
     await fs.writeFile(path.join(repoADir, 'finish-agent'), '')
     await expect.poll(() => page.getByTestId('agent-session').getAttribute('data-activity'), { timeout: 15_000 }).toBe('done')
-    await expect.poll(() => count.innerText(), { timeout: 15_000 }).toBe('1')
+    await expect.poll(() => indicator.getAttribute('data-count'), { timeout: 15_000 }).toBe('1')
+    await expect.poll(() => indicator.getAttribute('data-attention-count'), { timeout: 15_000 }).toBe('1')
     expect(await indicator.getAttribute('data-running')).toBe('true')
+    expect(await indicator.getAttribute('data-attention')).toBe('true')
 
-    // 8. Release Agent Chat reply -> count drops to 0 and popover confirms it is safe to quit.
+    // 9. Release Agent Chat reply -> running drops to 0, indicator shows amber badge '1' (no superscript), and popover decouples Safe to quit from Needs attention.
     releaseReply()
-    await expect.poll(() => count.innerText(), { timeout: 15_000 }).toBe('0')
-    await expect.poll(() => indicator.getAttribute('data-running')).toBe('false')
+    await expect.poll(() => indicator.getAttribute('data-running'), { timeout: 15_000 }).toBe('false')
+    expect(await indicator.getAttribute('data-count')).toBe('0')
+    expect(await indicator.getAttribute('data-attention')).toBe('true')
+    expect(await indicator.getAttribute('data-attention-count')).toBe('1')
+    expect(await count.innerText()).toBe('1')
+    expect(await page.getByTestId('running-agents-attention-count').count()).toBe(0)
+    expect(await indicator.getAttribute('aria-label')).toBe('1 agent needs attention — safe to quit')
 
     await indicator.click()
     await popover.waitFor()
     await popover.getByTestId('running-agents-safe').waitFor()
+    await popover.getByTestId('running-agents-attention').waitFor()
+    expect(await popover.getByTestId('running-agents-attention-section').innerText()).toContain('Stopped with unmerged work')
+    await page.keyboard.press('Escape')
+    await popover.waitFor({ state: 'detached' })
+
+    // 10. Remove the untracked files -> attention clears and indicator returns to neutral 0.
+    await fs.rm(path.join(repoADir, 'ask-approval'))
+    await fs.rm(path.join(repoADir, 'finish-agent'))
+    await expect.poll(() => indicator.getAttribute('data-attention'), { timeout: 15_000 }).toBe('false')
+    expect(await count.innerText()).toBe('0')
+    expect(await indicator.getAttribute('aria-label')).toBe('No agents running — safe to quit')
+
+    await indicator.click()
+    await popover.waitFor()
+    await popover.getByTestId('running-agents-safe').waitFor()
+    await popover.getByText('No agents running').waitFor()
+  })
+
+  test('withholds safe-to-quit when a waiting-for-approval agent is the only active agent', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# wait repo\n')
+      f.commit('Initial', '2026-11-01T10:00:00Z')
+      await fs.mkdir(f.path('bin'), { recursive: true })
+      await fs.writeFile(path.join(f.path('bin'), 'claude'), STAND_IN_CLAUDE)
+      await fs.chmod(path.join(f.path('bin'), 'claude'), 0o755)
+      await fs.mkdir(f.path('home'), { recursive: true })
+    })
+
+    app = await launchApp({
+      openPath: fixture.dir,
+      path: fixture.path('bin'),
+      home: fixture.path('home'),
+    })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('graph-row').first().waitFor()
+
+    await page.getByRole('radio', { name: 'Agents' }).click()
+    await page.getByTestId('agents-view').waitFor()
+    await page.getByTestId('agent-card').first().getByRole('button', { name: 'Worktree actions' }).click()
+    await page.getByRole('menuitem', { name: 'Start Agent Session' }).hover()
+    await page.getByRole('menuitem', { name: 'Claude Code' }).click()
+
+    await expect.poll(() => page.getByTestId('agent-session').getAttribute('data-activity'), { timeout: 20_000 }).toBe('working')
+    await fs.writeFile(path.join(fixture.dir, 'ask-approval'), '')
+    await expect.poll(() => page.getByTestId('agent-session').getAttribute('data-activity'), { timeout: 15_000 }).toBe('waiting')
+
+    const indicator = page.getByTestId('running-agents-indicator')
+    const count = page.getByTestId('running-agents-count')
+    await expect.poll(() => indicator.getAttribute('data-attention'), { timeout: 15_000 }).toBe('true')
+    expect(await indicator.getAttribute('data-running')).toBe('false')
+    expect(await count.innerText()).toBe('1')
+    expect(await indicator.getAttribute('aria-label')).toBe('1 agent needs attention')
+
+    await indicator.click()
+    const popover = page.getByTestId('running-agents-popover')
+    await popover.waitFor()
+    await popover.getByTestId('running-agents-attention').waitFor()
+    expect(await popover.getByTestId('running-agents-safe').count()).toBe(0)
+    expect(await popover.getByTestId('running-agents-attention-section').innerText()).toContain('Waiting for approval')
   })
 
   test('warns when removing a worktree with running agent chat and session, and stops and removes them on delete', async () => {

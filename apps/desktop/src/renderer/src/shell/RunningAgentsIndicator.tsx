@@ -1,10 +1,15 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Bot, Check } from 'lucide-react'
 import {
+  AGENT_ATTENTION_LABELS,
+  agentAttentionReason,
+  nextAttentionPulseDelayMs,
+  partitionGlobalAgents,
   runningAgentBadgeText,
   runningAgentCounts,
   runningAgentsSummaryLabel,
+  type RunningAgentItem,
 } from '@shared/runningAgents'
 import { navigateToRunningAgent, useRunningAgents } from '@renderer/state/runningAgentsStore'
 import { AgentIcon } from '@renderer/ui/AgentIcon'
@@ -17,18 +22,31 @@ interface PopoverPosition {
 }
 
 /**
- * Top-right global running-agents counter and popover across all repositories,
- * worktrees, and workspaces, so users can tell when it is safe to shut down.
+ * Top-right global agents indicator and popover across all repositories,
+ * worktrees, and workspaces, surfacing both active runs and agents that need
+ * user attention alongside independent quit-safety status.
  */
 export function RunningAgentsIndicator() {
-  const items = useRunningAgents()
-  const counts = runningAgentCounts(items)
-  const summaryLabel = runningAgentsSummaryLabel(items)
-
   const [open, setOpen] = useState(false)
+  const [refreshKey, setRefreshKey] = useState(0)
+  const [, setPulseTick] = useState(0)
   const [pos, setPos] = useState<PopoverPosition>({ top: 42, right: 8 })
   const btnRef = useRef<HTMLButtonElement>(null)
   const popoverRef = useRef<HTMLDivElement>(null)
+
+  const items = useRunningAgents({ refreshKey })
+  const { attention, running } = useMemo(() => partitionGlobalAgents(items), [items])
+  const counts = runningAgentCounts(items)
+  const summaryLabel = runningAgentsSummaryLabel(items)
+
+  const pulseDelay = nextAttentionPulseDelayMs(attention, Date.now())
+  const attentionEscalated = pulseDelay === 0
+
+  useEffect(() => {
+    if (pulseDelay === null || pulseDelay === 0) return
+    const timer = window.setTimeout(() => setPulseTick((tick) => tick + 1), pulseDelay + 50)
+    return () => window.clearTimeout(timer)
+  }, [pulseDelay])
 
   const updatePosition = useCallback(() => {
     const rect = btnRef.current?.getBoundingClientRect()
@@ -65,11 +83,73 @@ export function RunningAgentsIndicator() {
     }
   }, [open, updatePosition])
 
-  const hasRunning = counts.total > 0
-  const onlyWaiting = hasRunning && counts.working === 0 && counts.waiting > 0
-  const statusParts: string[] = []
-  if (counts.working > 0) statusParts.push(`${counts.working} active`)
-  if (counts.waiting > 0) statusParts.push(`${counts.waiting} waiting`)
+  const hasRunning = counts.working > 0
+  const hasAttention = counts.attention > 0
+  const onlyWaiting = !hasRunning && hasAttention && counts.waiting === counts.attention
+  const primaryCount = hasRunning ? counts.working : hasAttention ? counts.attention : 0
+
+  const renderAgentRow = (item: RunningAgentItem, isAttention: boolean) => {
+    const reason = isAttention ? agentAttentionReason(item) : null
+    const stateLabel = reason
+      ? AGENT_ATTENTION_LABELS[reason]
+      : item.state === 'working'
+        ? 'Working'
+        : 'Running'
+    return (
+      <button
+        key={item.id}
+        type="button"
+        className="og-running-agent"
+        data-testid="running-agent-item"
+        data-section={isAttention ? 'attention' : 'running'}
+        data-attention-reason={reason ?? undefined}
+        data-kind={item.source.kind}
+        data-state={item.state}
+        data-agent-id={item.id}
+        onClick={() => {
+          setOpen(false)
+          void navigateToRunningAgent(item)
+        }}
+      >
+        <span className="og-running-agent__glyph">
+          <span
+            className={cx(
+              'og-running-agent__dot',
+              isAttention ? 'og-running-agent__dot--attention' : `og-running-agent__dot--${item.state}`,
+            )}
+            aria-hidden
+          />
+          {item.source.kind === 'agent-chat' ? (
+            <Bot className="og-running-agent__icon" aria-hidden />
+          ) : (
+            <AgentIcon
+              agentId={item.source.agentId}
+              agentName={item.source.agentName}
+              className="og-running-agent__icon"
+            />
+          )}
+        </span>
+        <span className="og-running-agent__content">
+          <span className="og-running-agent__top">
+            <span className="og-running-agent__title">{item.title}</span>
+            <span
+              className={cx(
+                'og-running-agent__state',
+                isAttention ? 'og-running-agent__state--attention' : `og-running-agent__state--${item.state}`,
+              )}
+            >
+              {stateLabel}
+            </span>
+          </span>
+          <span className="og-running-agent__context" data-tip={item.cwd}>
+            {item.workspaceName && <span className="og-running-agent__workspace">{item.workspaceName}</span>}
+            <span className="og-running-agent__repo">{item.context}</span>
+          </span>
+          {item.detail && <span className="og-running-agent__detail">{item.detail}</span>}
+        </span>
+      </button>
+    )
+  }
 
   return (
     <span className="og-running-agents">
@@ -78,23 +158,46 @@ export function RunningAgentsIndicator() {
         type="button"
         className={cx(
           'og-running-agents__btn',
-          hasRunning && (onlyWaiting ? 'og-running-agents__btn--waiting' : 'og-running-agents__btn--active'),
           open && 'og-running-agents__btn--open',
+          hasRunning && 'og-running-agents__btn--active',
+          onlyWaiting && 'og-running-agents__btn--waiting',
+          hasAttention && 'og-running-agents__btn--attention',
+          attentionEscalated && 'og-running-agents__btn--attention-pulse',
         )}
         aria-label={summaryLabel}
         aria-haspopup="dialog"
         aria-expanded={open}
         data-tip={summaryLabel}
         data-testid="running-agents-indicator"
-        data-count={String(counts.total)}
+        data-count={String(counts.working)}
+        data-attention-count={String(counts.attention)}
         data-running={hasRunning ? 'true' : 'false'}
-        onClick={() => setOpen((was) => !was)}
+        data-attention={hasAttention ? 'true' : 'false'}
+        data-attention-pulse={attentionEscalated ? 'true' : undefined}
+        onClick={() => {
+          setOpen((was) => {
+            if (!was) setRefreshKey((key) => key + 1)
+            return !was
+          })
+        }}
       >
-        {hasRunning && <span className="og-running-agents__dot" aria-hidden />}
+        {(hasRunning || hasAttention) && <span className="og-running-agents__dot" aria-hidden />}
         <Bot className="og-running-agents__icon" aria-hidden />
-        <span className="og-running-agents__count" data-testid="running-agents-count">
-          {runningAgentBadgeText(counts.total)}
+        <span
+          className={cx('og-running-agents__count', !hasRunning && hasAttention && 'og-running-agents__count--attention')}
+          data-testid="running-agents-count"
+        >
+          {runningAgentBadgeText(primaryCount)}
         </span>
+        {hasRunning && hasAttention && (
+          <sup
+            className="og-running-agents__attention-count"
+            data-testid="running-agents-attention-count"
+            aria-hidden
+          >
+            {runningAgentBadgeText(counts.attention)}
+          </sup>
+        )}
       </button>
 
       {open &&
@@ -103,38 +206,51 @@ export function RunningAgentsIndicator() {
             ref={popoverRef}
             className="og-running-agents-popover"
             role="dialog"
-            aria-label="Running agents"
+            aria-label="Agents"
             data-testid="running-agents-popover"
             style={{ top: pos.top, right: pos.right }}
           >
             <div className="og-running-agents-popover__header">
               <div className="og-running-agents-popover__heading">
-                <span className="og-running-agents-popover__title">Running agents</span>
-                {hasRunning && <span className="og-running-agents-popover__count">{counts.total}</span>}
+                <span className="og-running-agents-popover__title">Agents</span>
               </div>
-              {hasRunning ? (
-                <span
-                  className={cx(
-                    'og-running-agents-popover__status',
-                    onlyWaiting ? 'og-running-agents-popover__status--waiting' : 'og-running-agents-popover__status--active',
-                  )}
-                  data-testid="running-agents-active"
-                >
-                  {statusParts.join(' · ')}
-                </span>
-              ) : (
-                <span
-                  className="og-running-agents-popover__status og-running-agents-popover__status--safe"
-                  data-testid="running-agents-safe"
-                >
-                  <Check aria-hidden />
-                  Safe to quit
-                </span>
-              )}
+              <div className="og-running-agents-popover__statuses">
+                {hasAttention && (
+                  <span
+                    className="og-running-agents-popover__status og-running-agents-popover__status--attention"
+                    data-testid="running-agents-attention"
+                  >
+                    {counts.attention === 1 ? '1 needs attention' : `${counts.attention} need attention`}
+                  </span>
+                )}
+                {counts.safeToQuit ? (
+                  <span
+                    className="og-running-agents-popover__status og-running-agents-popover__status--safe"
+                    data-testid="running-agents-safe"
+                  >
+                    <Check aria-hidden />
+                    Safe to quit
+                  </span>
+                ) : hasRunning ? (
+                  <span
+                    className="og-running-agents-popover__status og-running-agents-popover__status--active"
+                    data-testid="running-agents-active"
+                  >
+                    {`${counts.working} active`}
+                  </span>
+                ) : (
+                  <span
+                    className="og-running-agents-popover__status og-running-agents-popover__status--waiting"
+                    data-testid="running-agents-active"
+                  >
+                    {`${counts.waiting} waiting`}
+                  </span>
+                )}
+              </div>
             </div>
 
             <div className="og-running-agents-popover__list">
-              {!hasRunning ? (
+              {!hasAttention && !hasRunning ? (
                 <div className="og-running-agents-popover__empty">
                   <div className="og-running-agents-popover__empty-title">No agents running</div>
                   <div className="og-running-agents-popover__empty-hint">
@@ -142,56 +258,38 @@ export function RunningAgentsIndicator() {
                   </div>
                 </div>
               ) : (
-                items.map((item) => {
-                  const stateLabel = item.state === 'waiting' ? 'Waiting' : item.state === 'working' ? 'Working' : 'Running'
-                  return (
-                    <button
-                      key={item.id}
-                      type="button"
-                      className="og-running-agent"
-                      data-testid="running-agent-item"
-                      data-kind={item.source.kind}
-                      data-state={item.state}
-                      data-agent-id={item.id}
-                      onClick={() => {
-                        setOpen(false)
-                        void navigateToRunningAgent(item)
-                      }}
-                    >
-                      <span className="og-running-agent__glyph">
-                        <span className={cx('og-running-agent__dot', `og-running-agent__dot--${item.state}`)} aria-hidden />
-                        {item.source.kind === 'agent-chat' ? (
-                          <Bot className="og-running-agent__icon" aria-hidden />
-                        ) : (
-                          <AgentIcon
-                            agentId={item.source.agentId}
-                            agentName={item.source.agentName}
-                            className="og-running-agent__icon"
-                          />
-                        )}
-                      </span>
-                      <span className="og-running-agent__content">
-                        <span className="og-running-agent__top">
-                          <span className="og-running-agent__title">{item.title}</span>
-                          <span className={cx('og-running-agent__state', `og-running-agent__state--${item.state}`)}>
-                            {stateLabel}
-                          </span>
-                        </span>
-                        <span className="og-running-agent__context" data-tip={item.cwd}>
-                          {item.workspaceName && <span className="og-running-agent__workspace">{item.workspaceName}</span>}
-                          <span className="og-running-agent__repo">{item.context}</span>
-                        </span>
-                        {item.detail && <span className="og-running-agent__detail">{item.detail}</span>}
-                      </span>
-                    </button>
-                  )
-                })
+                <>
+                  {hasAttention && (
+                    <div className="og-running-agents-popover__section" data-testid="running-agents-attention-section">
+                      <div className="og-running-agents-popover__section-header og-running-agents-popover__section-header--attention">
+                        <span>Needs attention</span>
+                        <span className="og-running-agents-popover__section-count">{attention.length}</span>
+                      </div>
+                      {attention.map((item) => renderAgentRow(item, true))}
+                    </div>
+                  )}
+                  {hasRunning && (
+                    <div className="og-running-agents-popover__section" data-testid="running-agents-running-section">
+                      {hasAttention && (
+                        <div className="og-running-agents-popover__section-header og-running-agents-popover__section-header--running">
+                          <span>Running</span>
+                          <span className="og-running-agents-popover__section-count">{running.length}</span>
+                        </div>
+                      )}
+                      {running.map((item) => renderAgentRow(item, false))}
+                    </div>
+                  )}
+                </>
               )}
             </div>
 
-            {hasRunning && (
+            {(hasRunning || hasAttention) && (
               <div className="og-running-agents-popover__footer">
-                <span>Wait for active agents to finish before quitting.</span>
+                <span>
+                  {counts.safeToQuit
+                    ? 'Safe to quit — unmerged changes stay on disk.'
+                    : 'Wait for active agents to finish before quitting.'}
+                </span>
                 <span>{`Across ${counts.repos} ${counts.repos === 1 ? 'repository' : 'repositories'}`}</span>
               </div>
             )}

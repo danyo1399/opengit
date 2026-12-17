@@ -1,12 +1,19 @@
 import { describe, expect, test, vi } from 'vitest'
 import { isSameOrSubpath } from '../src/renderer/src/util/paths'
 import {
+  AGENT_ATTENTION_LABELS,
+  agentAttentionReason,
+  ATTENTION_PULSE_DELAY_MS,
   chatRunningDetailFromEvent,
+  isTerminalAgentInspectable,
   isTerminalAgentRunning,
+  nextAttentionPulseDelayMs,
+  partitionGlobalAgents,
   runningAgentBadgeText,
   runningAgentCounts,
   runningAgentsSummaryLabel,
   sortRunningAgents,
+  terminalAgentAttentionReason,
   terminalAgentRunningDetail,
   terminalAgentRunningState,
   terminalAgentRunningTitle,
@@ -67,6 +74,9 @@ describe('runningAgents helpers', () => {
     expect(terminalAgentRunningDetail({ activity: 'working', detail: '  Write foo.ts\nsecond line', at: 1 })).toBe('Write foo.ts')
     expect(terminalAgentRunningDetail({ activity: 'waiting', detail: '', at: 1 })).toBe('Waiting for input')
     expect(terminalAgentRunningDetail({ activity: 'working', detail: '', at: 1 })).toBe('Working')
+    expect(terminalAgentRunningDetail({ activity: 'ready', detail: '', at: 1 })).toBe('Ready for input')
+    expect(terminalAgentRunningDetail({ activity: 'done', detail: '', at: 1 })).toBe('Finished')
+    expect(terminalAgentRunningDetail({ activity: 'failed', detail: '', at: 1 })).toBe('Failed')
 
     expect(terminalAgentRunningTitle('Claude Code', 'Fix login')).toBe('Fix login')
     expect(terminalAgentRunningTitle('Claude Code', '   ')).toBe('Claude Code')
@@ -104,20 +114,177 @@ describe('runningAgents helpers', () => {
   })
 
   test('runningAgentCounts, runningAgentsSummaryLabel, and runningAgentBadgeText summarize global visibility', () => {
-    expect(runningAgentCounts([])).toEqual({ total: 0, working: 0, waiting: 0, repos: 0 })
+    expect(runningAgentCounts([])).toEqual({ total: 0, working: 0, waiting: 0, attention: 0, safeToQuit: true, repos: 0 })
     expect(runningAgentsSummaryLabel([])).toBe('No agents running — safe to quit')
     expect(runningAgentBadgeText(0)).toBe('0')
     expect(runningAgentBadgeText(7)).toBe('7')
     expect(runningAgentBadgeText(120)).toBe('99+')
 
-    const items = [
+    const workingOnly = [
+      makeItem({ id: 't1', repoPath: '/repos/alpha', state: 'working' }),
+      makeItem({ id: 't2', repoPath: '/repos/alpha/', state: 'running' }),
+      makeItem({ id: 'c1', repoPath: '/repos/beta', state: 'working' }),
+    ]
+    expect(runningAgentCounts(workingOnly)).toEqual({
+      total: 3,
+      working: 3,
+      waiting: 0,
+      attention: 0,
+      safeToQuit: false,
+      repos: 2,
+    })
+    expect(runningAgentsSummaryLabel(workingOnly)).toBe('3 agents running across 2 repositories')
+    expect(runningAgentsSummaryLabel([workingOnly[0]])).toBe('1 agent running across 1 repository')
+
+    const mixed = [
       makeItem({ id: 't1', repoPath: '/repos/alpha', state: 'working' }),
       makeItem({ id: 't2', repoPath: '/repos/alpha/', state: 'waiting' }),
       makeItem({ id: 'c1', repoPath: '/repos/beta', state: 'running' }),
     ]
-    expect(runningAgentCounts(items)).toEqual({ total: 3, working: 2, waiting: 1, repos: 2 })
-    expect(runningAgentsSummaryLabel(items)).toBe('3 agents running across 2 repositories')
-    expect(runningAgentsSummaryLabel([items[0]])).toBe('1 agent running across 1 repository')
+    expect(runningAgentCounts(mixed)).toEqual({
+      total: 3,
+      working: 2,
+      waiting: 1,
+      attention: 1,
+      safeToQuit: false,
+      repos: 2,
+    })
+    expect(runningAgentsSummaryLabel(mixed)).toBe('1 agent needs attention, 2 working')
+
+    const twoAttentionThreeWorking = [
+      makeItem({ id: 'a1', state: 'waiting' }),
+      makeItem({ id: 'a2', state: 'stopped', attentionReason: 'stopped-unmerged' }),
+      makeItem({ id: 'w1', state: 'working' }),
+      makeItem({ id: 'w2', state: 'working' }),
+      makeItem({ id: 'w3', state: 'running' }),
+    ]
+    expect(runningAgentsSummaryLabel(twoAttentionThreeWorking)).toBe('2 agents need attention, 3 working')
+
+    const stoppedOnly = [makeItem({ id: 's1', state: 'stopped', attentionReason: 'stopped-unmerged' })]
+    expect(runningAgentCounts(stoppedOnly)).toEqual({
+      total: 0,
+      working: 0,
+      waiting: 0,
+      attention: 1,
+      safeToQuit: true,
+      repos: 1,
+    })
+    expect(runningAgentsSummaryLabel(stoppedOnly)).toBe('1 agent needs attention — safe to quit')
+    expect(
+      runningAgentsSummaryLabel([
+        ...stoppedOnly,
+        makeItem({ id: 'r1', state: 'ready', attentionReason: 'unpushed' }),
+      ]),
+    ).toBe('2 agents need attention — safe to quit')
+
+    const waitingOnly = [makeItem({ id: 'wt1', state: 'waiting' })]
+    expect(runningAgentCounts(waitingOnly).safeToQuit).toBe(false)
+    expect(runningAgentsSummaryLabel(waitingOnly)).toBe('1 agent needs attention')
+    expect(runningAgentsSummaryLabel([...waitingOnly, makeItem({ id: 'wt2', state: 'waiting' })])).toBe(
+      '2 agents need attention',
+    )
+  })
+
+  test('isTerminalAgentInspectable and terminalAgentAttentionReason classify waiting, ready, and stopped sessions', () => {
+    expect(isTerminalAgentInspectable({ exitCode: null })).toBe(false)
+    expect(isTerminalAgentInspectable({ exitCode: 0, agent: { status: { activity: 'done', detail: '', at: 1 } } })).toBe(false)
+    expect(isTerminalAgentInspectable({ exitCode: null, agent: {} })).toBe(false)
+    expect(isTerminalAgentInspectable({ exitCode: null, agent: { status: { activity: 'working', detail: '', at: 1 } } })).toBe(false)
+    expect(isTerminalAgentInspectable({ exitCode: null, agent: { status: { activity: 'waiting', detail: '', at: 1 } } })).toBe(false)
+    expect(isTerminalAgentInspectable({ exitCode: null, agent: { status: { activity: 'ended', detail: '', at: 1 } } })).toBe(false)
+    expect(isTerminalAgentInspectable({ exitCode: null, agent: { status: { activity: 'ready', detail: '', at: 1 } } })).toBe(true)
+    expect(isTerminalAgentInspectable({ exitCode: null, agent: { status: { activity: 'done', detail: '', at: 1 } } })).toBe(true)
+    expect(isTerminalAgentInspectable({ exitCode: null, agent: { status: { activity: 'failed', detail: '', at: 1 } } })).toBe(true)
+
+    const clean = { trackedChanged: 0, untrackedChanged: 0, unpushed: 0, mergedIntoDefault: true }
+    const waitingTab = { exitCode: null, agent: { status: { activity: 'waiting' as const, detail: '', at: 1 } } }
+    const readyTab = { exitCode: null, agent: { status: { activity: 'ready' as const, detail: '', at: 1 } } }
+    const doneTab = { exitCode: null, agent: { status: { activity: 'done' as const, detail: '', at: 1 } } }
+    const failedTab = { exitCode: null, agent: { status: { activity: 'failed' as const, detail: '', at: 1 } } }
+    const exitedTab = { exitCode: 0, agent: { status: { activity: 'done' as const, detail: '', at: 1 } } }
+
+    // Waiting always needs attention, even without checkout data or alongside another running agent.
+    expect(terminalAgentAttentionReason(waitingTab, undefined)).toBe('waiting-approval')
+    expect(terminalAgentAttentionReason(waitingTab, clean, { hasRunningAgent: true })).toBe('waiting-approval')
+
+    // Exited/ended/working never trigger attention.
+    expect(terminalAgentAttentionReason(exitedTab, { ...clean, trackedChanged: 2 })).toBeNull()
+    expect(
+      terminalAgentAttentionReason(
+        { exitCode: null, agent: { status: { activity: 'ended', detail: '', at: 1 } } },
+        { ...clean, trackedChanged: 2 },
+      ),
+    ).toBeNull()
+    expect(
+      terminalAgentAttentionReason(
+        { exitCode: null, agent: { status: { activity: 'working', detail: '', at: 1 } } },
+        { ...clean, trackedChanged: 2 },
+      ),
+    ).toBeNull()
+
+    // Ready without checkout data or on clean merged checkout does not trigger attention.
+    expect(terminalAgentAttentionReason(readyTab, undefined)).toBeNull()
+    expect(terminalAgentAttentionReason(readyTab, clean)).toBeNull()
+    expect(terminalAgentAttentionReason(readyTab, { ...clean, trackedChanged: 1 })).toBe('ready-unmerged')
+    expect(terminalAgentAttentionReason(readyTab, { ...clean, untrackedChanged: 1 })).toBe('ready-unmerged')
+    expect(terminalAgentAttentionReason(readyTab, { ...clean, unpushed: 1, mergedIntoDefault: false })).toBe('unpushed')
+    expect(terminalAgentAttentionReason(readyTab, { ...clean, mergedIntoDefault: false })).toBe('ready-unmerged')
+
+    // Stopped (`done` / `failed`) on clean merged checkout is settled; dirty/unpushed/unmerged needs attention.
+    for (const tab of [doneTab, failedTab]) {
+      expect(terminalAgentAttentionReason(tab, undefined)).toBeNull()
+      expect(terminalAgentAttentionReason(tab, clean)).toBeNull()
+      expect(terminalAgentAttentionReason(tab, { ...clean, trackedChanged: 1 })).toBe('stopped-unmerged')
+      expect(terminalAgentAttentionReason(tab, { ...clean, untrackedChanged: 1 })).toBe('stopped-unmerged')
+      expect(terminalAgentAttentionReason(tab, { ...clean, unpushed: 2, mergedIntoDefault: false })).toBe('unpushed')
+      expect(terminalAgentAttentionReason(tab, { ...clean, mergedIntoDefault: false })).toBe('stopped-unmerged')
+      // Suppressed when another agent is actively working in the same checkout.
+      expect(terminalAgentAttentionReason(tab, { ...clean, trackedChanged: 1 }, { hasRunningAgent: true })).toBeNull()
+      // Merged pull request settles a clean unmerged branch.
+      expect(terminalAgentAttentionReason(tab, { ...clean, mergedIntoDefault: false }, { hasMergedPullRequest: true })).toBeNull()
+    }
+
+    expect(AGENT_ATTENTION_LABELS).toEqual({
+      'waiting-approval': 'Waiting for approval',
+      'ready-unmerged': 'Ready — unmerged changes',
+      unpushed: 'Unpushed commits',
+      'stopped-unmerged': 'Stopped with unmerged work',
+    })
+  })
+
+  test('partitionGlobalAgents orders attention by urgency and running below, and nextAttentionPulseDelayMs tracks 60s escalation', () => {
+    const items = [
+      makeItem({ id: 'unpushed', state: 'stopped', attentionReason: 'unpushed', updatedAt: 9000 }),
+      makeItem({ id: 'run', state: 'running', updatedAt: 3000 }),
+      makeItem({ id: 'stopped', state: 'stopped', attentionReason: 'stopped-unmerged', updatedAt: 8000 }),
+      makeItem({ id: 'work', state: 'working', updatedAt: 4000 }),
+      makeItem({ id: 'ready', state: 'ready', attentionReason: 'ready-unmerged', updatedAt: 7000 }),
+      makeItem({ id: 'wait-old', state: 'waiting', updatedAt: 1000 }),
+      makeItem({ id: 'wait-new', state: 'waiting', updatedAt: 5000 }),
+    ]
+    const { attention, running } = partitionGlobalAgents(items)
+    expect(attention.map((item) => item.id)).toEqual(['wait-new', 'wait-old', 'ready', 'stopped', 'unpushed'])
+    expect(running.map((item) => item.id)).toEqual(['work', 'run'])
+    expect(agentAttentionReason(makeItem({ state: 'waiting' }))).toBe('waiting-approval')
+    expect(agentAttentionReason(makeItem({ state: 'working' }))).toBeNull()
+
+    // Non-waiting attention items never trigger the 60s waiting pulse.
+    expect(nextAttentionPulseDelayMs([makeItem({ state: 'stopped', attentionReason: 'stopped-unmerged', updatedAt: 100 })], 999_999)).toBeNull()
+    // Waiting item without timestamp does not trigger.
+    expect(nextAttentionPulseDelayMs([makeItem({ state: 'waiting', updatedAt: 0 })], 999_999)).toBeNull()
+    // Earliest waiting timestamp drives delay.
+    expect(
+      nextAttentionPulseDelayMs(
+        [makeItem({ id: 'w1', state: 'waiting', updatedAt: 10_000 }), makeItem({ id: 'w2', state: 'waiting', updatedAt: 25_000 })],
+        30_000,
+      ),
+    ).toBe(ATTENTION_PULSE_DELAY_MS - 20_000)
+    expect(
+      nextAttentionPulseDelayMs([makeItem({ id: 'w1', state: 'waiting', updatedAt: 10_000 })], 10_000 + ATTENTION_PULSE_DELAY_MS),
+    ).toBe(0)
+    expect(
+      nextAttentionPulseDelayMs([makeItem({ id: 'w1', state: 'waiting', updatedAt: 10_000 })], 90_000),
+    ).toBe(0)
   })
 
   test('sortRunningAgents orders active/running items ahead of waiting items, newest first', () => {

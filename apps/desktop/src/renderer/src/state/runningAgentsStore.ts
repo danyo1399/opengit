@@ -1,27 +1,32 @@
 /**
- * Global tracking of actively running coding agents (terminal sessions and
- * built-in Agent Chat runs) across all repositories, worktrees, and workspaces.
+ * Global tracking of actively running and attention-needing coding agents
+ * (terminal sessions and built-in Agent Chat runs) across all repositories,
+ * worktrees, and workspaces.
  */
-import { useCallback, useMemo, useRef, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { create } from 'zustand'
 import type { StoreApi } from 'zustand'
 import type { AgentChatEvent, AgentSessionSummary } from '@shared/agentChat'
 import {
   chatRunningDetailFromEvent,
+  isTerminalAgentInspectable,
   isTerminalAgentRunning,
   sortRunningAgents,
+  terminalAgentAttentionReason,
   terminalAgentRunningDetail,
   terminalAgentRunningState,
   terminalAgentRunningTitle,
   type RunningAgentItem,
 } from '@shared/runningAgents'
-import type { RepoInfo, Workspace } from '@shared/types'
+import type { CheckoutSummary, RepoInfo, Workspace } from '@shared/types'
+import { isRunningAgentSession } from '@shared/worktreeStatus'
+import { api } from '@renderer/api/client'
 import { focusAgentTerminal } from '@renderer/state/actions/terminal'
 import { useApp } from '@renderer/state/appStore'
 import { repoContextLabel } from '@renderer/state/notificationsStore'
 import type { RepoState, TerminalTab } from '@renderer/state/repoStore'
 import { toast } from '@renderer/state/uiStore'
-import { isSameOrSubpath, samePath } from '@renderer/util/paths'
+import { isSameOrSubpath, pathKey, samePath } from '@renderer/util/paths'
 
 export interface RunningChatEntry {
   id: string
@@ -125,7 +130,7 @@ export const useRunningChats = create<RunningChatsState>()((set, get) => ({
           ...existing,
           detail: nextDetail,
           waitingApproval: nextWaiting,
-          updatedAt: event.at ?? existing.updatedAt,
+          updatedAt: event.at ?? (nextWaiting !== existing.waitingApproval ? Date.now() : existing.updatedAt),
         },
       },
     })
@@ -189,6 +194,37 @@ interface TerminalSnapshotEntry {
   info: RepoInfo | null
 }
 
+interface InspectableRepoTarget {
+  repoKey: string
+  fetchPath: string
+  seq: number
+}
+
+interface TerminalSnapshot {
+  entries: TerminalSnapshotEntry[]
+  inspectTargets: InspectableRepoTarget[]
+  inspectSignature: string
+}
+
+const EMPTY_SNAPSHOT: TerminalSnapshot = { entries: [], inspectTargets: [], inspectSignature: '' }
+const CHECKOUT_POLL_MS = 5_000
+
+function canonicalRepoKey(repoPath: string, info: RepoInfo | null): string {
+  return pathKey(info?.commonDir ?? info?.mainWorktreePath ?? repoPath)
+}
+
+function findCheckoutForCwd(checkouts: readonly CheckoutSummary[], cwd: string): CheckoutSummary | undefined {
+  let best: CheckoutSummary | undefined
+  for (const checkout of checkouts) {
+    if (checkout.missing) continue
+    if (samePath(checkout.path, cwd)) return checkout
+    if (isSameOrSubpath(cwd, checkout.path) && (!best || checkout.path.length > best.path.length)) {
+      best = checkout
+    }
+  }
+  return best
+}
+
 function findWorkspaceName(workspaces: readonly Workspace[], candidates: readonly (string | undefined)[]): string | undefined {
   const paths = candidates.filter((value): value is string => Boolean(value))
   if (paths.length === 0) return undefined
@@ -209,15 +245,16 @@ function findStoreForPath(
 }
 
 /**
- * All currently running coding agents across every open repository tab and
- * every active built-in Agent Chat session, sorted with active items first.
+ * All currently running and attention-needing coding agents across every open
+ * repository tab and every active built-in Agent Chat session.
  */
-export function useRunningAgents(): RunningAgentItem[] {
+export function useRunningAgents(options: { refreshKey?: number } = {}): RunningAgentItem[] {
+  const refreshKey = options.refreshKey ?? 0
   const repoStores = useApp((state) => state.repoStores)
   const workspaces = useApp((state) => state.workspaces)
   const chatSessions = useRunningChats((state) => state.sessions)
 
-  const last = useRef<TerminalSnapshotEntry[]>([])
+  const last = useRef<TerminalSnapshot>(EMPTY_SNAPSHOT)
   const subscribe = useCallback(
     (onChange: () => void) => {
       const stop = Object.values(repoStores).map((store) => store.subscribe(onChange))
@@ -225,46 +262,129 @@ export function useRunningAgents(): RunningAgentItem[] {
     },
     [repoStores],
   )
-  const snapshot = useCallback((): TerminalSnapshotEntry[] => {
-    const next: TerminalSnapshotEntry[] = []
+  const snapshot = useCallback((): TerminalSnapshot => {
+    const entries: TerminalSnapshotEntry[] = []
+    const inspectRepoPaths = new Map<string, string>()
+    const seqByRepo = new Map<string, number>()
+
     for (const [repoPath, store] of Object.entries(repoStores)) {
       const state = store.getState()
+      const repoKey = canonicalRepoKey(repoPath, state.info)
+      seqByRepo.set(repoKey, (seqByRepo.get(repoKey) ?? 0) + state.worktreeChangeSeq)
+
       for (const tab of state.terminals) {
-        if (!isTerminalAgentRunning(tab)) continue
-        next.push({ tab, repoPath, info: state.info })
+        if (!isTerminalAgentRunning(tab) && !isTerminalAgentInspectable(tab)) continue
+        entries.push({ tab, repoPath, info: state.info })
+        if (isTerminalAgentInspectable(tab) && !inspectRepoPaths.has(repoKey)) {
+          inspectRepoPaths.set(repoKey, state.info?.mainWorktreePath ?? repoPath)
+        }
       }
     }
+
+    const inspectTargets: InspectableRepoTarget[] = [...inspectRepoPaths.entries()]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([repoKey, fetchPath]) => ({
+        repoKey,
+        fetchPath,
+        seq: seqByRepo.get(repoKey) ?? 0,
+      }))
+    const inspectSignature = inspectTargets.map((target) => `${target.repoKey}\0${target.seq}`).join('\n')
+
     const previous = last.current
     if (
-      previous.length === next.length &&
-      next.every((entry, index) => {
-        const prev = previous[index]
+      previous.inspectSignature === inspectSignature &&
+      previous.entries.length === entries.length &&
+      entries.every((entry, index) => {
+        const prev = previous.entries[index]
         return prev.tab === entry.tab && prev.repoPath === entry.repoPath && prev.info === entry.info
       })
     ) {
       return previous
     }
+    const next: TerminalSnapshot = { entries, inspectTargets, inspectSignature }
     last.current = next
     return next
   }, [repoStores])
 
-  const runningTerminals = useSyncExternalStore(subscribe, snapshot, snapshot)
+  const { entries: agentTerminals, inspectTargets, inspectSignature } = useSyncExternalStore(subscribe, snapshot, snapshot)
+  const targetsRef = useRef<InspectableRepoTarget[]>(inspectTargets)
+  targetsRef.current = inspectTargets
+
+  const [checkoutsByRepo, setCheckoutsByRepo] = useState<Readonly<Record<string, readonly CheckoutSummary[]>>>({})
+  const hasInspectTargets = inspectTargets.length > 0
+
+  useEffect(() => {
+    const targets = targetsRef.current
+    if (targets.length === 0) {
+      setCheckoutsByRepo((prev) => (Object.keys(prev).length === 0 ? prev : {}))
+      return
+    }
+    if (!api.git?.checkouts) return
+
+    let cancelled = false
+    const activeKeys = new Set(targets.map((target) => target.repoKey))
+
+    const refresh = async () => {
+      const results = await Promise.all(
+        targets.map(async (target) => {
+          try {
+            const list = await api.git.checkouts(target.fetchPath)
+            return [target.repoKey, list] as const
+          } catch {
+            return null
+          }
+        }),
+      )
+      if (cancelled) return
+      setCheckoutsByRepo((prev) => {
+        const next: Record<string, readonly CheckoutSummary[]> = {}
+        for (const [key, list] of Object.entries(prev)) {
+          if (activeKeys.has(key)) next[key] = list
+        }
+        for (const entry of results) {
+          if (entry) next[entry[0]] = entry[1]
+        }
+        return next
+      })
+    }
+
+    void refresh()
+    const timer = window.setInterval(() => void refresh(), CHECKOUT_POLL_MS)
+    return () => {
+      cancelled = true
+      window.clearInterval(timer)
+    }
+  }, [inspectSignature, hasInspectTargets, refreshKey])
 
   return useMemo(() => {
     const items: RunningAgentItem[] = []
     const seenTerminalIds = new Set<string>()
+    const dedupedTerminals: TerminalSnapshotEntry[] = []
 
-    for (const { tab, repoPath, info } of runningTerminals) {
-      if (seenTerminalIds.has(tab.id) || !tab.agent) continue
-      seenTerminalIds.add(tab.id)
+    for (const entry of agentTerminals) {
+      if (seenTerminalIds.has(entry.tab.id) || !entry.tab.agent) continue
+      seenTerminalIds.add(entry.tab.id)
+      dedupedTerminals.push(entry)
+    }
+
+    const runningCwds: string[] = []
+    for (const { tab, repoPath } of dedupedTerminals) {
+      if (isRunningAgentSession(tab)) runningCwds.push(tab.cwd ?? repoPath)
+    }
+    for (const entry of Object.values(chatSessions)) {
+      if (!entry.waitingApproval) runningCwds.push(entry.cwd)
+    }
+
+    for (const { tab, repoPath, info } of dedupedTerminals) {
+      if (!tab.agent) continue
       const cwd = tab.cwd ?? repoPath
       const canonicalRepoPath = info?.mainWorktreePath ?? repoPath
       const agentName = tab.agent.name || 'Agent'
       const sessionName = tab.agent.sessionName
-      items.push({
+      const baseItem = {
         id: `terminal:${tab.id}`,
         source: {
-          kind: 'agent-terminal',
+          kind: 'agent-terminal' as const,
           repoPath,
           terminalId: tab.id,
           cwd,
@@ -274,13 +394,34 @@ export function useRunningAgents(): RunningAgentItem[] {
         title: terminalAgentRunningTitle(agentName, sessionName),
         agentName,
         ...(sessionName ? { sessionName } : {}),
-        state: terminalAgentRunningState(tab.agent.status),
         detail: terminalAgentRunningDetail(tab.agent.status, tab.agent.task),
         cwd,
         repoPath: canonicalRepoPath,
         context: repoContextLabel(repoPath, cwd),
         workspaceName: findWorkspaceName(workspaces, [info?.mainWorktreePath, repoPath, cwd]),
         updatedAt: tab.agent.status?.at ?? tab.agent.savedAt ?? 0,
+      }
+
+      if (isRunningAgentSession(tab)) {
+        items.push({
+          ...baseItem,
+          state: terminalAgentRunningState(tab.agent.status),
+        })
+        continue
+      }
+
+      const repoKey = canonicalRepoKey(repoPath, info)
+      const repoCheckouts = checkoutsByRepo[repoKey]
+      const checkout = repoCheckouts ? findCheckoutForCwd(repoCheckouts, cwd) : undefined
+      const hasRunningAgent = checkout ? runningCwds.some((runCwd) => isSameOrSubpath(runCwd, checkout.path)) : false
+      const reason = terminalAgentAttentionReason(tab, checkout, { hasRunningAgent })
+      if (!reason) continue
+
+      const activity = tab.agent.status?.activity
+      items.push({
+        ...baseItem,
+        state: activity === 'waiting' ? 'waiting' : activity === 'ready' ? 'ready' : 'stopped',
+        attentionReason: reason,
       })
     }
 
@@ -294,6 +435,7 @@ export function useRunningAgents(): RunningAgentItem[] {
         title,
         agentName: entry.modelName ? `Agent Chat · ${entry.modelName}` : 'Agent Chat',
         state: entry.waitingApproval ? 'waiting' : 'working',
+        ...(entry.waitingApproval ? { attentionReason: 'waiting-approval' as const } : {}),
         detail: entry.detail,
         cwd: entry.cwd,
         repoPath: canonicalRepoPath,
@@ -304,7 +446,7 @@ export function useRunningAgents(): RunningAgentItem[] {
     }
 
     return sortRunningAgents(items)
-  }, [runningTerminals, chatSessions, workspaces, repoStores])
+  }, [agentTerminals, chatSessions, checkoutsByRepo, workspaces, repoStores])
 }
 
 /** Open the repository tab and terminal/chat panel for a running agent item. */

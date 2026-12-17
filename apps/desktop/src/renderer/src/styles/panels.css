@@ -1721,6 +1721,14 @@ body.og-resizing-row * {
   color: var(--text);
 }
 
+.og-agents__group-header--attention {
+  color: var(--warning);
+}
+
+.og-agents__group-header--attention:hover {
+  color: var(--warning);
+}
+
 .og-agents__group-header--attention + .og-agents__group-header--running,
 .og-wtcard + .og-agents__group-header--running {
   margin-top: 2px;
