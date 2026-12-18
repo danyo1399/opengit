@@ -39,10 +39,11 @@ import type { RecentRepo, Workspace } from '@shared/types'
 import { formatRepoTabLabel, resolveRepoDisplayName } from '@shared/settings'
 import { api, errorMessage } from '@renderer/api/client'
 import { MarkdownView } from '@renderer/components/code/MarkdownView'
-import { cloneRepository, copyText, initRepository, openInEditor, openInTerminal, openRepository, repoAliasMenuItems, revealInFolder } from '@renderer/state/actions/repository'
+import { openRepositoryContextMenu, openRepositoryDropdown } from '@renderer/state/actions/repoContextMenu'
+import { cloneRepository, initRepository, openInEditor, openRepository } from '@renderer/state/actions/repository'
 import { createWorkspaceDialog, deleteWorkspaceWithConfirm, editWorkspaceDialog, removeRepoFromWorkspace } from '@renderer/state/actions/workspaces'
 import { useApp } from '@renderer/state/appStore'
-import { openContextMenu, openDropdown, toast, type MenuItem } from '@renderer/state/uiStore'
+import { openDropdown, toast, type MenuItem } from '@renderer/state/uiStore'
 import { Button, IconButton } from '@renderer/ui/Button'
 import { Spinner } from '@renderer/ui/Misc'
 import { cx } from '@renderer/util/cx'
@@ -621,38 +622,31 @@ export function RepoManagementView() {
     void Promise.all(recentRepos.map((repo) => api.app.removeRecentRepo(repo.path))).then(() => refreshRecents())
   }
 
-  const repoMenuItems = (entry: RepoEntry, section?: SectionDef): MenuItem[] => {
+  const repoMenuSpec = (entry: RepoEntry, section?: SectionDef) => {
     const isFav = favorites.some((item) => samePath(item.path, entry.path))
-    const info = inspections[pathKey(entry.path)]
     const rawName = entry.rawName ?? entry.name
     const repoArg: RecentRepo = { path: entry.path, name: rawName, lastOpened: Date.now() }
-    const items: MenuItem[] = [
-      { label: 'Open repository', onSelect: () => void openRepo(entry.path) },
-      { label: 'Open in external editor', onSelect: () => openInEditor(entry.path) },
-      { label: 'Open in terminal', onSelect: () => openInTerminal(entry.path) },
-      { label: 'Reveal in file manager', onSelect: () => revealInFolder(entry.path) },
-      { label: 'Copy path', onSelect: () => void copyText(entry.path, 'Path') },
-      ...(info?.webUrl ? [{ label: `Open in ${info.forgeName ?? 'browser'}`, onSelect: () => void api.app.openExternal(info.webUrl!) }] : []),
-      { type: 'separator' },
-      ...repoAliasMenuItems({ repoPath: entry.path, commonDir: entry.commonDir, fallbackName: rawName }),
-      { type: 'separator' },
+    const extraItems: MenuItem[] = [
       { label: isFav ? 'Remove from favorites' : 'Add to favorites', onSelect: () => void toggleFavorite(repoArg) },
     ]
     if (section?.id === 'open' && entry.tabId) {
-      items.push({ label: 'Close tab', onSelect: () => closeTab(entry.tabId!) })
+      extraItems.push({ label: 'Close tab', onSelect: () => closeTab(entry.tabId!) })
     } else if (section?.id === 'recent') {
-      items.push({
+      extraItems.push({
         label: 'Remove from recent repositories',
         onSelect: () => void api.app.removeRecentRepo(entry.path).then(() => refreshRecents()),
       })
     } else if (section?.workspace) {
       const workspace = section.workspace
-      items.push({
+      extraItems.push({
         label: `Remove from "${workspace.name}"`,
         onSelect: () => void removeRepoFromWorkspace(workspace, entry.path),
       })
     }
-    return items
+    return {
+      target: { repoPath: entry.path, commonDir: entry.commonDir, fallbackName: rawName },
+      options: { includeOpen: true, extraItems },
+    }
   }
 
   const sectionMenuItems = (section: SectionDef, filteredRepos: readonly RepoEntry[]): MenuItem[] => {
@@ -940,8 +934,8 @@ export function RepoManagementView() {
                               data-repo={entry.path}
                               onClick={() => void openRepo(entry.path)}
                               onContextMenu={(event) => {
-                                event.preventDefault()
-                                openContextMenu(event, repoMenuItems(entry, section))
+                                const { target, options } = repoMenuSpec(entry, section)
+                                void openRepositoryContextMenu(event, target, options)
                               }}
                             >
                               <div className="og-repomgmt__cell-check" onClick={(event) => event.stopPropagation()}>
@@ -1059,7 +1053,10 @@ export function RepoManagementView() {
                                     size="sm"
                                     label={`More actions for ${entry.name}`}
                                     tip="More actions"
-                                    onClick={(event) => openDropdown(event.currentTarget, repoMenuItems(entry, section))}
+                                    onClick={(event) => {
+                                      const { target, options } = repoMenuSpec(entry, section)
+                                      void openRepositoryDropdown(event.currentTarget, target, options)
+                                    }}
                                   />
                                 )}
                               </div>

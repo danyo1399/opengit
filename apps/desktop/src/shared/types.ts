@@ -291,6 +291,8 @@ export interface RepoInfo {
   mainWorktreePath?: string
   isShallow: boolean
   usesLfs: boolean
+  /** Hosting web page URL derived from the default remote, or null when unavailable. */
+  webUrl?: string | null
 }
 
 export interface RecentRepo {

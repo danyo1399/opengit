@@ -8,6 +8,7 @@ import { MyIssuesTab } from '@renderer/components/launchpad/MyIssuesTab'
 import { MyPullRequestsView } from '@renderer/components/launchpad/MyPullRequestsView'
 import { assignIssueToAgent, triageIssueWithAgent } from '@renderer/state/actions/agents'
 import { checkoutPullRequest, createBranchForIssue, openOnGitHub } from '@renderer/state/actions/github'
+import { openRepositoryContextMenu } from '@renderer/state/actions/repoContextMenu'
 import { copyText, openRepository } from '@renderer/state/actions/repository'
 import { useApp } from '@renderer/state/appStore'
 import { forgeInfoOf, forgeKind, hasIssues, type ForgeApi, type Proposals } from '@renderer/state/forge'
@@ -167,16 +168,21 @@ function RepoTile({ card }: { card: RepoCard }) {
       data-testid={`launchpad-repo-${repo.name}`}
       data-tip={repo.path}
       onClick={() => void openRepo(repo.path)}
-      onContextMenu={(event) => {
-        event.preventDefault()
-        openContextMenu(event, [
-          { label: 'Open', onSelect: () => void openRepo(repo.path) },
+      onContextMenu={(event) =>
+        void openRepositoryContextMenu(
+          event,
+          { repoPath: repo.path, fallbackName: repo.name },
           {
-            label: 'Remove from recent repositories',
-            onSelect: () => void api.app.removeRecentRepo(repo.path).then(() => useApp.getState().refreshRecents()),
+            includeOpen: true,
+            extraItems: [
+              {
+                label: 'Remove from recent repositories',
+                onSelect: () => void api.app.removeRecentRepo(repo.path).then(() => useApp.getState().refreshRecents()),
+              },
+            ],
           },
-        ])
-      }}
+        )
+      }
     >
       <FolderGit2 className="og-repotile__icon" aria-hidden />
       <span className="og-card__text">

@@ -35,7 +35,8 @@ import { addTerminal, checkout, createBranch, forcePush, openBranchCleanup, open
 import { openProposal } from '@renderer/state/actions/github'
 import { undoLast, redoLast } from '@renderer/state/actions/history'
 import { fetch } from '@renderer/state/actions/remote'
-import { cloneRepository, initRepository, openRepository, repoAliasMenuItems } from '@renderer/state/actions/repository'
+import { openRepositoryContextMenu, openRepositoryDropdown } from '@renderer/state/actions/repoContextMenu'
+import { cloneRepository, initRepository, openRepository } from '@renderer/state/actions/repository'
 import { addWorktree } from '@renderer/state/actions/worktrees'
 import { useForge } from '@renderer/state/forge'
 import { useRepoPullRequests } from '@renderer/state/graphGitHub'
@@ -104,7 +105,23 @@ function Tool({ icon: Icon, label, tip, onClick, disabled, active, testId, items
 }
 
 /** A name with what it names written small above it, opening a menu to change it: the repository, the branch. */
-function Picker({ caption, value, tip, items, testId }: { caption: string; value: string; tip: string; items: MenuItem[]; testId: string }) {
+function Picker({
+  caption,
+  value,
+  tip,
+  items,
+  onOpen,
+  onContextMenu,
+  testId,
+}: {
+  caption: string
+  value: string
+  tip: string
+  items?: MenuItem[]
+  onOpen?: (anchor: HTMLElement) => void
+  onContextMenu?: (event: MouseEvent<HTMLButtonElement>) => void
+  testId: string
+}) {
   return (
     <button
       type="button"
@@ -112,7 +129,8 @@ function Picker({ caption, value, tip, items, testId }: { caption: string; value
       aria-label={`${caption}: ${value}`}
       data-tip={tip}
       data-testid={testId}
-      onClick={(event) => openDropdown(event.currentTarget, items)}
+      onClick={(event) => (onOpen ? onOpen(event.currentTarget) : openDropdown(event.currentTarget, items ?? []))}
+      onContextMenu={onContextMenu}
     >
       <span className="og-picker__caption">{caption}</span>
       <span className="og-picker__value">
@@ -307,9 +325,8 @@ export function Toolbar() {
   const showBranchPicker = !isLinkedWorktree || (branchName !== '' && branchName !== worktreeName)
 
   const otherRecentRepos = recentRepos.filter((repo) => !samePath(repo.path, mainRepoPath) && !samePath(repo.path, repoPath))
-  const repoItems: MenuItem[] = [
-    ...repoAliasMenuItems({ repoPath: mainRepoPath, commonDir: info?.commonDir, fallbackName: defaultRepoName }),
-    { type: 'separator' },
+  const toolbarRepoTarget = { repoPath: mainRepoPath, commonDir: info?.commonDir, fallbackName: defaultRepoName }
+  const toolbarRepoExtraItems: MenuItem[] = [
     ...(otherRecentRepos.length > 0 ? [{ type: 'label' as const, label: 'Recent repositories' }] : []),
     ...otherRecentRepos.slice(0, 10).map((repo) => ({
       label: resolveRepoDisplayName(settings.repoAliases, {
@@ -326,6 +343,7 @@ export function Toolbar() {
     { label: 'Clone repository…', onSelect: () => void cloneRepository() },
     { label: 'Create repository…', onSelect: () => void initRepository() },
   ]
+  const toolbarRepoMenuOptions = { store, includeOpen: false, extraItems: toolbarRepoExtraItems }
 
   const openableWorktrees = worktrees.filter((worktree) => !worktree.isBare)
   const mainWorktree = openableWorktrees.find((worktree) => worktree.isMain)
@@ -504,7 +522,14 @@ export function Toolbar() {
   return (
     <div className="og-toolbar" role="toolbar" aria-label="Repository actions">
       <div className="og-toolbar__start">
-        <Picker caption="repository" value={repoName} tip={mainRepoPath} items={repoItems} testId="toolbar-repository" />
+        <Picker
+          caption="repository"
+          value={repoName}
+          tip={mainRepoPath}
+          onOpen={(anchor) => void openRepositoryDropdown(anchor, toolbarRepoTarget, toolbarRepoMenuOptions)}
+          onContextMenu={(event) => void openRepositoryContextMenu(event, toolbarRepoTarget, toolbarRepoMenuOptions)}
+          testId="toolbar-repository"
+        />
         {isLinkedWorktree && (
           <>
             <ChevronRight className="og-toolbar__crumb" aria-hidden />

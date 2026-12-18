@@ -5,7 +5,7 @@ import type { RecentRepo } from '@shared/types'
 import { resolveRepoDisplayName } from '@shared/settings'
 import { api } from '@renderer/api/client'
 import { useApp } from '@renderer/state/appStore'
-import { cloneRepository, initRepository, openRepository, revealInFolder } from '@renderer/state/actions'
+import { cloneRepository, initRepository, openRepository, openRepositoryContextMenu } from '@renderer/state/actions'
 import { createWorkspaceDialog } from '@renderer/state/actions/workspaces'
 import { confirm } from '@renderer/ui/confirm'
 import { openContextMenu, type MenuItem } from '@renderer/state/uiStore'
@@ -53,7 +53,7 @@ function Section({ title, action, children }: { title: string; action?: ReactNod
  * A repository of the lists: opened by a click, with its menu on a right-click, and a star that
  * adds it to the favorites or takes it out of them.
  */
-function RepoRow({ repo, menu }: { repo: RecentRepo; menu: MenuItem[] }) {
+function RepoRow({ repo, extraItems = [] }: { repo: RecentRepo; extraItems?: MenuItem[] }) {
   const favorites = useApp((state) => state.favorites)
   const repoAliases = useApp((state) => state.settings.repoAliases)
   const repoCommonDirs = useApp((state) => state.repoCommonDirs)
@@ -73,10 +73,19 @@ function RepoRow({ repo, menu }: { repo: RecentRepo; menu: MenuItem[] }) {
         data-tip={repo.path}
         onClick={() => void openRepo(repo.path)}
         onDoubleClick={() => void openRepo(repo.path)}
-        onContextMenu={(event) => {
-          event.preventDefault()
-          openContextMenu(event, [...menu, { type: 'separator' }, { label: favorite ? 'Remove from favorites' : 'Add to favorites', onSelect: () => void toggleFavorite(repo) }])
-        }}
+        onContextMenu={(event) =>
+          void openRepositoryContextMenu(
+            event,
+            { repoPath: repo.path, fallbackName: repo.name },
+            {
+              includeOpen: true,
+              extraItems: [
+                { label: favorite ? 'Remove from favorites' : 'Add to favorites', onSelect: () => void toggleFavorite(repo) },
+                ...extraItems,
+              ],
+            },
+          )
+        }
       >
         <FolderGit2 className="og-recent__icon" aria-hidden />
         <span className="og-recent__text">
@@ -102,12 +111,7 @@ export function WelcomeView() {
   const recents = useApp((state) => state.recentRepos)
   const workspaces = useApp((state) => state.workspaces)
   const favorites = useApp((state) => state.favorites)
-  const { openRepo, openWorkspace, refreshRecents } = useApp.getState()
-  const repoMenu = (repo: RecentRepo): MenuItem[] => [
-    { label: 'Open', onSelect: () => void openRepo(repo.path) },
-    { label: 'Reveal in file manager', onSelect: () => revealInFolder(repo.path) },
-    { label: 'Copy path', onSelect: () => void navigator.clipboard.writeText(repo.path) },
-  ]
+  const { openWorkspace, refreshRecents } = useApp.getState()
 
   return (
     <div className="og-welcome" data-testid="welcome-view">
@@ -128,7 +132,7 @@ export function WelcomeView() {
           <Section title="Favorites">
             <ul className="og-welcome__list">
               {favorites.map((repo) => (
-                <RepoRow key={repo.path} repo={repo} menu={repoMenu(repo)} />
+                <RepoRow key={repo.path} repo={repo} />
               ))}
             </ul>
           </Section>
@@ -143,9 +147,7 @@ export function WelcomeView() {
                 <RepoRow
                   key={repo.path}
                   repo={repo}
-                  menu={[
-                    ...repoMenu(repo),
-                    { type: 'separator' },
+                  extraItems={[
                     { label: 'Remove from this list', onSelect: () => void api.app.removeRecentRepo(repo.path).then(() => refreshRecents()) },
                   ]}
                 />

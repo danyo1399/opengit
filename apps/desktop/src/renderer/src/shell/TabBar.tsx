@@ -7,7 +7,8 @@ import { openContextMenu, openDropdown, type MenuItem } from '@renderer/state/ui
 import { shortcutLabel } from '@renderer/ui/Misc'
 import { cx } from '@renderer/util/cx'
 import { platform } from '@renderer/util/platform'
-import { cloneRepository, copyText, initRepository, openInTerminal, openRepository, repoAliasMenuItems, revealInFolder } from '@renderer/state/actions/repository'
+import { openRepositoryContextMenu } from '@renderer/state/actions/repoContextMenu'
+import { cloneRepository, initRepository, openRepository } from '@renderer/state/actions/repository'
 import { newProfile, openProfileWindow, switchProfile } from '@renderer/state/actions/profiles'
 import { showAbout, showShortcuts } from './help'
 import { NotificationBell } from './NotificationBell'
@@ -45,19 +46,17 @@ function RepoTab({ tab, active, busy }: { tab: ClosableTab; active: boolean; bus
         : 'Activity log'
 
   const onContext = (event: MouseEvent) => {
+    const closeItem: MenuItem = { label: 'Close', shortcut: shortcutLabel('Mod+W', platform()), onSelect: () => closeTab(tab.id) }
+    if (tab.kind === 'repo') {
+      void openRepositoryContextMenu(
+        event,
+        { repoPath: tab.repoPath, commonDir: tab.commonDir, fallbackName: tab.name },
+        { includeOpen: false, extraItems: [closeItem] },
+      )
+      return
+    }
     event.preventDefault()
-    const repoItems: MenuItem[] =
-      tab.kind === 'repo'
-        ? [
-            ...repoAliasMenuItems({ repoPath: tab.repoPath, commonDir: tab.commonDir, fallbackName: tab.name }),
-            { type: 'separator' },
-            { label: 'Copy path', onSelect: () => void copyText(tab.repoPath, 'Path') },
-            { label: 'Reveal in file manager', onSelect: () => revealInFolder(tab.repoPath) },
-            { label: 'Open in terminal', onSelect: () => openInTerminal(tab.repoPath) },
-            { type: 'separator' },
-          ]
-        : []
-    openContextMenu(event, [...repoItems, { label: 'Close', shortcut: shortcutLabel('Mod+W', platform()), onSelect: () => closeTab(tab.id) }])
+    openContextMenu(event, [closeItem])
   }
 
   return (

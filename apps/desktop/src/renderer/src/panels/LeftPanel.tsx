@@ -244,7 +244,8 @@ function LocalBranchRow({
 }) {
   const store = useRepoStore()
   // A stopped rebase detaches HEAD, but its branch is still shown as the one checked out.
-  const highlighted = branch.isCurrent || branch.name === useRepo(rebasingBranch)
+  const rebasing = useRepo(rebasingBranch)
+  const highlighted = branch.isCurrent || branch.name === rebasing
   const isDefaultOverride = useRepo((state) => state.defaultBranchOverride === branch.shortName)
   const tracking = branch.ahead > 0 || branch.behind > 0 ? aheadBehind(branch.ahead, branch.behind) : ''
   const baseHint = [

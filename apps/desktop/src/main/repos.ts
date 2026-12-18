@@ -1,7 +1,8 @@
 import { promises as fs, watch, type FSWatcher } from 'node:fs'
 import path from 'node:path'
-import { clone, init, isLfsRepo, listWorktrees, openRepo, type Repo } from '@opengit/core/git'
+import { clone, init, isLfsRepo, listRemotes, listWorktrees, openRepo, type Repo } from '@opengit/core/git'
 import type { GitProgress } from '@opengit/core'
+import { repoPage } from '../shared/remotePages'
 import type { RepoChangeReason, RepoInfo } from '../shared/types'
 import { recordActivityError } from './activity'
 import { pooled } from './concurrency'
@@ -117,7 +118,11 @@ export class RepoManager {
   async inspect(dir: string): Promise<RepoInfo | null> {
     const repo = await openRepo(dir)
     if (!repo) return null
-    const [usesLfs, worktrees] = await Promise.all([isLfsRepo(repo), listWorktrees(repo)])
+    const [usesLfs, worktrees, remotes] = await Promise.all([
+      isLfsRepo(repo),
+      listWorktrees(repo),
+      listRemotes(repo).catch(() => []),
+    ])
     const isShallow = await fs
       .access(path.join(repo.commonDir, 'shallow'))
       .then(() => true)
@@ -126,6 +131,8 @@ export class RepoManager {
     const mainWorktreePath = repo.isLinkedWorktree && main && !main.isBare ? main.path : undefined
     const repoBase = repo.isLinkedWorktree && main ? path.basename(main.path) : path.basename(repo.rootDir)
     const name = repo.isLinkedWorktree && main?.isBare && repoBase.endsWith('.git') ? repoBase.slice(0, -4) || repoBase : repoBase
+    const defaultRemote = remotes.find((remote) => remote.isDefault) ?? remotes[0]
+    const webUrl = defaultRemote ? (repoPage(defaultRemote.fetchUrl ?? '') ?? repoPage(defaultRemote.pushUrl ?? '')) : null
     return {
       path: repo.rootDir,
       name,
@@ -136,6 +143,7 @@ export class RepoManager {
       mainWorktreePath,
       isShallow,
       usesLfs,
+      webUrl,
     }
   }
 
