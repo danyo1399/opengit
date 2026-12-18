@@ -33,6 +33,7 @@ import {
 } from 'lucide-react'
 import { api, errorMessage, useAppEvent } from '@renderer/api/client'
 import { useApp } from '@renderer/state/appStore'
+import { recordChatInteraction } from '@renderer/state/notificationsStore'
 import { useRepo, useRepoStore } from '@renderer/state/repoStore'
 import { openContextMenu, openDropup, toast, type MenuItem } from '@renderer/state/uiStore'
 import { Button, IconButton } from '@renderer/ui/Button'
@@ -1188,7 +1189,13 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
   const showHomeSessionsList = !activeChatSessionId && !chatSessionsSidebar && sessions.length > 0
 
   return (
-    <div className="og-side og-side--right og-chat" data-testid="agent-chat">
+    <div
+      className="og-side og-side--right og-chat"
+      data-testid="agent-chat"
+      onFocus={() => {
+        if (activeSessionIdRef.current) recordChatInteraction(repoPath, activeSessionIdRef.current)
+      }}
+    >
       <header className="og-chat__header">
         <span className="og-chat__title">
           <Bot className="og-btn__icon" aria-hidden />

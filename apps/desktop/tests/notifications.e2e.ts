@@ -20,6 +20,19 @@ interface LoggedNotification {
   body: string
 }
 
+async function enableSystemNotifications(page: LaunchedApp['page']): Promise<void> {
+  await page.getByTestId('notification-bell').click()
+  const popover = page.getByTestId('notification-popover')
+  await popover.waitFor()
+  const toggle = popover.getByTestId('notifications-system-toggle')
+  if ((await toggle.getAttribute('aria-checked')) !== 'true') {
+    await toggle.click()
+    await expect.poll(() => toggle.getAttribute('aria-checked')).toBe('true')
+  }
+  await page.keyboard.press('Escape')
+  await popover.waitFor({ state: 'detached' })
+}
+
 async function readOsNotifications(userDataDir: string): Promise<LoggedNotification[]> {
   const text = await fs.readFile(path.join(userDataDir, 'notifications.jsonl'), 'utf8').catch(() => '')
   return text
@@ -69,7 +82,9 @@ describe('notification bell and OS notifications', () => {
     await page.getByTestId('repo-view').waitFor()
     await page.getByTestId('graph-row').first().waitFor()
 
-    // No unread badge initially, and popover shows empty state.
+    // Enable OS notifications and confirm empty initial state.
+    await enableSystemNotifications(page)
+    await page.clock.install()
     expect(await page.getByTestId('notification-badge').count()).toBe(0)
     await page.getByTestId('notification-bell').click()
     await page.getByTestId('notification-popover').waitFor()
@@ -90,8 +105,9 @@ describe('notification bell and OS notifications', () => {
     await expect.poll(() => page.getByTestId('terminal-panel').isVisible()).toBe(false)
     await page.getByRole('tab', { name: 'Launchpad' }).click()
     await page.getByTestId('repo-view').waitFor({ state: 'detached' })
+    await page.clock.fastForward(61_000)
 
-    // Signal the agent to finish while the user is away on Launchpad.
+    // Signal the agent to finish after the quiet window lapses while the user is away on Launchpad.
     await fs.writeFile(path.join(fixture.dir, 'finish-agent'), '')
 
     // Unread badge appears and OS notification was sent.
@@ -149,7 +165,9 @@ describe('notification bell and OS notifications', () => {
     app = await launchApp({ openPath: fixture.dir })
     const { page, userDataDir } = app
     await page.getByTestId('repo-view').waitFor()
+    await enableSystemNotifications(page)
     await configureAi(page, model.url, 'stand-in', 'openai', 'stand-in-key')
+    await page.clock.install()
 
     await page.getByTestId('toolbar-chat').click()
     await page.getByTestId('agent-chat').waitFor()
@@ -166,6 +184,7 @@ describe('notification bell and OS notifications', () => {
     await page.getByTestId('chat-panel').waitFor({ state: 'detached' })
     await page.getByRole('tab', { name: 'Launchpad' }).click()
     await page.getByTestId('repo-view').waitFor({ state: 'detached' })
+    await page.clock.fastForward(61_000)
 
     // Allow the chat response to finish.
     releaseReply()
@@ -208,5 +227,89 @@ describe('notification bell and OS notifications', () => {
 
     await popover.getByTestId('notifications-show-all').click()
     await expect.poll(() => popover.getByTestId('notification-item').count()).toBe(2)
+  })
+
+  test('suppresses OS notifications during an engaged chat exchange and emits once the quiet window lapses', async () => {
+    let releaseTurn2!: () => void
+    const turn2Hold = new Promise<void>((resolve) => {
+      releaseTurn2 = resolve
+    })
+    let releaseTurn3!: () => void
+    const turn3Hold = new Promise<void>((resolve) => {
+      releaseTurn3 = resolve
+    })
+
+    const model = await standInAgentModel({
+      streamText: async (emit, { index }) => {
+        if (index === 0) {
+          emit('First engaged reply.')
+          return
+        }
+        if (index === 1) {
+          await turn2Hold
+          emit('Second quiet-window reply.')
+          return
+        }
+        await turn3Hold
+        emit('Third lapsed reply.')
+      },
+    })
+    cleanups.push(model.close)
+
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+    })
+
+    app = await launchApp({ openPath: fixture.dir })
+    const { page, userDataDir } = app
+    await page.getByTestId('repo-view').waitFor()
+    await enableSystemNotifications(page)
+    await configureAi(page, model.url, 'stand-in', 'openai', 'stand-in-key')
+    await page.clock.install()
+
+    await page.getByTestId('toolbar-chat').click()
+    await page.getByTestId('agent-chat').waitFor()
+    await expect.poll(() => page.getByTestId('chat-model').inputValue()).toBe('standin/stand-in')
+
+    // Turn 1: settles while the chat panel is open and focused -> in-app recorded, OS skipped.
+    await page.getByTestId('chat-input').fill('First turn')
+    await page.getByTestId('chat-input').press('Enter')
+    await expect.poll(() => page.getByTestId('notification-badge').innerText(), { timeout: 15_000 }).toBe('1')
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    expect(await readOsNotifications(userDataDir)).toHaveLength(0)
+
+    // Turn 2: user leaves the chat, settles within 60s -> in-app recorded, OS still skipped.
+    await page.getByTestId('chat-input').fill('Second turn')
+    await page.getByTestId('chat-input').press('Enter')
+    await waitFor(() => model.requests.length, (count) => count >= 2, 'second chat request')
+    await page.getByTestId('chat-close').click()
+    await page.getByTestId('chat-panel').waitFor({ state: 'detached' })
+    await page.getByRole('tab', { name: 'Launchpad' }).click()
+    await page.getByTestId('repo-view').waitFor({ state: 'detached' })
+    await page.clock.fastForward(15_000)
+    releaseTurn2()
+    await expect.poll(() => page.getByTestId('notification-badge').innerText(), { timeout: 15_000 }).toBe('2')
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    expect(await readOsNotifications(userDataDir)).toHaveLength(0)
+
+    // Turn 3: user sends another message, leaves, and the 60s quiet window lapses -> OS emitted.
+    await page.locator('[data-tab-id^="repo:"]').click()
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('toolbar-chat').click()
+    await page.getByTestId('agent-chat').waitFor()
+    await page.getByTestId('chat-input').fill('Third turn')
+    await page.getByTestId('chat-input').press('Enter')
+    await waitFor(() => model.requests.length, (count) => count >= 3, 'third chat request')
+    await page.getByTestId('chat-close').click()
+    await page.getByTestId('chat-panel').waitFor({ state: 'detached' })
+    await page.getByRole('tab', { name: 'Launchpad' }).click()
+    await page.getByTestId('repo-view').waitFor({ state: 'detached' })
+    await page.clock.fastForward(61_000)
+    releaseTurn3()
+    await expect.poll(() => page.getByTestId('notification-badge').innerText(), { timeout: 15_000 }).toBe('3')
+    const osNotifs = await waitFor(() => readOsNotifications(userDataDir), (list) => list.length === 1, 'OS notification after quiet window lapse')
+    expect(osNotifs[0].title).toBe('Agent chat completed')
+    expect(osNotifs[0].body).toContain('Third lapsed reply.')
   })
 })

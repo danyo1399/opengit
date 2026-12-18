@@ -2,6 +2,7 @@ import { describe, expect, test } from 'vitest'
 import {
   ChatCompletionTracker,
   MAX_NOTIFICATIONS,
+  NOTIFICATION_QUIET_WINDOW_MS,
   filterNotifications,
   firstNonEmptyLine,
   formatSystemNotificationBody,
@@ -10,6 +11,7 @@ import {
   prependNotification,
   shouldNotifyAgentExit,
   shouldNotifyAgentStatus,
+  shouldSuppressSystemNotification,
   unreadNotificationCount,
   type AppNotification,
 } from '../src/shared/notifications'
@@ -135,6 +137,7 @@ describe('notifications helpers', () => {
     expect(tracker.observe(cwd, { type: 'settled', aborted: false })).toEqual({
       title: 'Agent chat completed',
       body: 'All 12 tests passed.',
+      failed: false,
     })
 
     // Failure with no text uses error message
@@ -143,11 +146,78 @@ describe('notifications helpers', () => {
     expect(tracker.observe(cwd, { type: 'settled', aborted: false })).toEqual({
       title: 'Agent chat failed',
       body: 'API key rejected',
+      failed: true,
     })
 
     // Aborted run is suppressed
     expect(tracker.observe(cwd, { type: 'user', text: 'Stop me' })).toBeNull()
     expect(tracker.observe(cwd, { type: 'text', delta: 'Partial' })).toBeNull()
     expect(tracker.observe(cwd, { type: 'settled', aborted: true })).toBeNull()
+  })
+
+  test('shouldSuppressSystemNotification suppresses recent interaction or visible source, notifies on lapse or failure', () => {
+    expect(NOTIFICATION_QUIET_WINDOW_MS).toBe(60_000)
+
+    const base = 100_000
+
+    // No prior interaction and not visible -> notify
+    expect(shouldSuppressSystemNotification({ now: base, visible: false, failed: false })).toBe(false)
+
+    // Recent interaction within quiet window -> suppress (strictly less than 60s)
+    expect(
+      shouldSuppressSystemNotification({
+        lastInteractionAt: base,
+        now: base + NOTIFICATION_QUIET_WINDOW_MS - 1,
+        visible: false,
+        failed: false,
+      }),
+    ).toBe(true)
+
+    // Exactly at or past the quiet window -> notify on the very next settle
+    expect(
+      shouldSuppressSystemNotification({
+        lastInteractionAt: base,
+        now: base + NOTIFICATION_QUIET_WINDOW_MS,
+        visible: false,
+        failed: false,
+      }),
+    ).toBe(false)
+    expect(
+      shouldSuppressSystemNotification({
+        lastInteractionAt: base,
+        now: base + NOTIFICATION_QUIET_WINDOW_MS + 5_000,
+        visible: false,
+        failed: false,
+      }),
+    ).toBe(false)
+
+    // Currently visible -> suppress even when last interaction is absent or long ago
+    expect(shouldSuppressSystemNotification({ now: base, visible: true, failed: false })).toBe(true)
+    expect(
+      shouldSuppressSystemNotification({
+        lastInteractionAt: base,
+        now: base + NOTIFICATION_QUIET_WINDOW_MS * 10,
+        visible: true,
+        failed: false,
+      }),
+    ).toBe(true)
+
+    // Failures always notify, even when visible and recently interacted with
+    expect(
+      shouldSuppressSystemNotification({
+        lastInteractionAt: base,
+        now: base + 100,
+        visible: true,
+        failed: true,
+      }),
+    ).toBe(false)
+    expect(
+      shouldSuppressSystemNotification({
+        lastInteractionAt: base,
+        now: base + 100,
+        visible: false,
+        failed: true,
+      }),
+    ).toBe(false)
   })
 })

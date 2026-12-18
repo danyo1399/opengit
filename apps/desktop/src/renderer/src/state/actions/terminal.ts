@@ -7,7 +7,7 @@ import type { AgentHooks, AgentStatus } from '@shared/agentStatus'
 import { firstNonEmptyLine, shouldNotifyAgentExit, shouldNotifyAgentStatus } from '@shared/notifications'
 import { api, errorMessage } from '@renderer/api/client'
 import { syncSavedAgentSessions, useApp } from '@renderer/state/appStore'
-import { repoContextLabel, useNotifications } from '@renderer/state/notificationsStore'
+import { clearTerminalInteraction, repoContextLabel, useNotifications } from '@renderer/state/notificationsStore'
 import { activeWorktreeTerminal, isWorktreeTerminal, worktreeTerminals, type RepoState, type TerminalTab } from '@renderer/state/repoStore'
 import { toast } from '@renderer/state/uiStore'
 import { samePath } from '@renderer/util/paths'
@@ -139,6 +139,7 @@ export function closeTerminal(store: StoreApi<RepoState>, id: string): void {
     terminalOpen: localRest.length > 0 ? terminalOpen : false,
     terminalMaximized: localRest.length > 0 ? terminalMaximized : false,
   })
+  clearTerminalInteraction(id)
   syncSavedAgentSessions()
 }
 
@@ -258,13 +259,16 @@ export function agentStatusHeard(
     const cwd = after?.cwd ?? before.cwd ?? repoPath
     const agentName = after?.agent?.name ?? agent ?? before.agent?.name ?? 'Agent'
     const failed = status!.activity === 'failed'
-    useNotifications.getState().add({
-      kind: 'agent-complete',
-      title: failed ? `${agentName} failed` : `${agentName} completed`,
-      body: firstNonEmptyLine(status!.detail) || (failed ? 'The turn failed' : 'Finished'),
-      context: repoContextLabel(repoPath, cwd),
-      source: { kind: 'agent-terminal', repoPath, terminalId: id, cwd, agentName },
-    })
+    useNotifications.getState().add(
+      {
+        kind: 'agent-complete',
+        title: failed ? `${agentName} failed` : `${agentName} completed`,
+        body: firstNonEmptyLine(status!.detail) || (failed ? 'The turn failed' : 'Finished'),
+        context: repoContextLabel(repoPath, cwd),
+        source: { kind: 'agent-terminal', repoPath, terminalId: id, cwd, agentName },
+      },
+      { failed },
+    )
   }
 }
 
@@ -284,26 +288,31 @@ export function terminalExited(store: StoreApi<RepoState>, id: string, exitCode:
   if (tab.agent && shouldNotifyAgentExit(true, tab.agent.status?.activity)) {
     const repoPath = store.getState().path
     const cwd = tab.cwd ?? repoPath
-    useNotifications.getState().add({
-      kind: 'agent-complete',
-      title: exitCode === 0 ? `${tab.agent.name} completed` : `${tab.agent.name} exited (${exitCode})`,
-      body: firstNonEmptyLine(tab.agent.task) || (exitCode === 0 ? 'Finished' : `Exited with code ${exitCode}`),
-      context: repoContextLabel(repoPath, cwd),
-      source: { kind: 'agent-terminal', repoPath, terminalId: id, cwd, agentName: tab.agent.name },
-    })
+    useNotifications.getState().add(
+      {
+        kind: 'agent-complete',
+        title: exitCode === 0 ? `${tab.agent.name} completed` : `${tab.agent.name} exited (${exitCode})`,
+        body: firstNonEmptyLine(tab.agent.task) || (exitCode === 0 ? 'Finished' : `Exited with code ${exitCode}`),
+        context: repoContextLabel(repoPath, cwd),
+        source: { kind: 'agent-terminal', repoPath, terminalId: id, cwd, agentName: tab.agent.name },
+      },
+      { failed: exitCode !== 0 },
+    )
   }
 }
 
 /** End every shell, because the repository's view is closing. */
 export function closeTerminals(store: StoreApi<RepoState>): void {
   gone.add(store)
-  for (const tab of store.getState().terminals) {
-    api.terminal.close(tab.id)
-    releaseTerminal(tab.id)
-    autoNameAttempted.delete(tab.id)
-    renameRevision.delete(tab.id)
+  const closedIds = store.getState().terminals.map((tab) => tab.id)
+  for (const id of closedIds) {
+    api.terminal.close(id)
+    releaseTerminal(id)
+    autoNameAttempted.delete(id)
+    renameRevision.delete(id)
   }
   store.setState({ terminals: [], activeTerminal: null, terminalOpen: false, terminalMaximized: false })
+  for (const id of closedIds) clearTerminalInteraction(id)
 }
 
 function findRepoStore(repoPath: string): StoreApi<RepoState> | undefined {

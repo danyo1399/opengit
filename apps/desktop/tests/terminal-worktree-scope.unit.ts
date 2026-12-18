@@ -33,6 +33,7 @@ vi.mock('@renderer/state/appStore', () => ({
 }))
 
 vi.mock('@renderer/state/notificationsStore', () => ({
+  clearTerminalInteraction: vi.fn(),
   repoContextLabel: (repoPath: string) => repoPath,
   useNotifications: { getState: () => ({ add: vi.fn() }) },
 }))

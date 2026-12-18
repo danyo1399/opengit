@@ -4,7 +4,7 @@ import type { MenuAction } from '@shared/types'
 import { api, useAppEvent } from '@renderer/api/client'
 import { bootstrapApp, useApp, type AppState } from '@renderer/state/appStore'
 import { useReposLifecycle } from '@renderer/state/repoLifecycle'
-import { navigateToNotificationById, notifyAgentChatEvent } from '@renderer/state/notificationsStore'
+import { navigateToNotificationById, notifyAgentChatEvent, startNotificationEngagementTracking } from '@renderer/state/notificationsStore'
 import { useRunningChats } from '@renderer/state/runningAgentsStore'
 import { commitStaged, createBranch, followLink, newFile, openInDiffTool, stageAll, stagePaths, unstageAll, unstagePaths } from '@renderer/state/actions'
 import { syncRepository } from '@renderer/state/actions/remote'
@@ -382,6 +382,7 @@ function App() {
       void api.app.reportStartupFailure(reason).catch(() => undefined)
     })
   }, [])
+  useEffect(() => startNotificationEngagementTracking(), [])
   useReposLifecycle()
 
   // React to what the main process reports.

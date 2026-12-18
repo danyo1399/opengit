@@ -30,6 +30,9 @@ export interface SystemNotificationInput {
 
 export const MAX_NOTIFICATIONS = 100
 
+/** Sliding quiet window after the user's last interaction during which OS notifications are suppressed. */
+export const NOTIFICATION_QUIET_WINDOW_MS = 60_000
+
 /** Filter notifications to all or unread-only, preserving order. */
 export function filterNotifications(items: readonly AppNotification[], showAll: boolean): AppNotification[] {
   return showAll ? [...items] : items.filter((item) => !item.read)
@@ -103,6 +106,38 @@ export function shouldNotifyAgentExit(hadAgent: boolean, previousActivity: Agent
   return previousActivity === undefined || previousActivity === 'working' || previousActivity === 'waiting'
 }
 
+export interface SystemNotificationSuppressionInput {
+  /** Timestamp (epoch ms) of the user's most recent interaction with this source, if any. */
+  lastInteractionAt?: number
+  /** Current timestamp (epoch ms). */
+  now: number
+  /** Whether the notification's source is currently visible to the user. */
+  visible: boolean
+  /** Whether the notification reports a failure (failures are never suppressed). */
+  failed: boolean
+  /** Quiet window duration in ms; defaults to `NOTIFICATION_QUIET_WINDOW_MS`. */
+  quietWindowMs?: number
+}
+
+/**
+ * True when an operating system notification should be skipped because the user
+ * is actively engaged with its source (currently viewing it, or interacted
+ * within the sliding quiet window). Failures are never suppressed.
+ */
+export function shouldSuppressSystemNotification(input: SystemNotificationSuppressionInput): boolean {
+  if (input.failed) return false
+  if (input.visible) return true
+  if (input.lastInteractionAt === undefined) return false
+  const quietWindowMs = input.quietWindowMs ?? NOTIFICATION_QUIET_WINDOW_MS
+  return input.now - input.lastInteractionAt < quietWindowMs
+}
+
+export interface ChatCompletionSummary {
+  title: string
+  body: string
+  failed: boolean
+}
+
 interface ChatTrackerState {
   running: boolean
   currentText: string
@@ -117,7 +152,7 @@ interface ChatTrackerState {
 export class ChatCompletionTracker {
   private readonly sessions = new Map<string, ChatTrackerState>()
 
-  observe(cwd: string, event: AgentChatEvent): { title: string; body: string } | null {
+  observe(cwd: string, event: AgentChatEvent): ChatCompletionSummary | null {
     switch (event.type) {
       case 'user':
         this.sessions.set(cwd, { running: true, currentText: '', lastText: '', lastError: '' })
@@ -149,7 +184,7 @@ export class ChatCompletionTracker {
         const body =
           firstNonEmptyLine(state.currentText || state.lastText || state.lastError) ||
           (failed ? 'The run failed' : 'Response ready')
-        return { title, body }
+        return { title, body, failed }
       }
       default:
         return null
