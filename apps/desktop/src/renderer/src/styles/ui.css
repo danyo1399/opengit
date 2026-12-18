@@ -372,6 +372,11 @@
   color: var(--danger);
 }
 
+.og-dialog__note--warning {
+  background: color-mix(in srgb, var(--warning) 16%, transparent);
+  color: var(--warning);
+}
+
 .og-dialog__note--info {
   background: var(--accent-soft);
   color: var(--text-muted);

@@ -394,6 +394,8 @@ export interface GitApi {
   addWorktree(repoPath: string, options: AddWorktreeOptions): Promise<Worktree>
   removeWorktree(repoPath: string, path: string, options?: { force?: boolean }): Promise<void>
   pruneWorktrees(repoPath: string): Promise<void>
+  /** True when the worktree at `path` has no uncommitted or untracked changes (`git status --porcelain`). */
+  isWorktreeClean(repoPath: string, path: string): Promise<boolean>
   /** Lock a worktree against pruning and removal, or unlock it. */
   setWorktreeLocked(repoPath: string, path: string, locked: boolean): Promise<void>
 

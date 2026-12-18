@@ -30,12 +30,12 @@ export function DialogNote({
   testId,
   children,
 }: {
-  tone: 'danger' | 'success' | 'info'
+  tone: 'danger' | 'warning' | 'success' | 'info'
   icon?: LucideIcon
   testId?: string
   children: ReactNode
 }) {
-  const Icon = icon ?? (tone === 'danger' ? TriangleAlert : tone === 'success' ? CheckCircle2 : Info)
+  const Icon = icon ?? (tone === 'danger' || tone === 'warning' ? TriangleAlert : tone === 'success' ? CheckCircle2 : Info)
   return (
     <div className={cx('og-dialog__note', `og-dialog__note--${tone}`)} data-testid={testId}>
       <Icon aria-hidden />

@@ -20,6 +20,7 @@ import {
   filterMergedBranches,
   isBranchBulkSelectable,
   isBranchDeletable,
+  markDirtyWorktreeCandidates,
   matchKindDescription,
   matchKindLabel,
   refsDeletedAfterEpoch,
@@ -59,9 +60,20 @@ function SortHeader({
   )
 }
 
-function disabledCheckboxReason(item: MergedBranchCandidate): string | undefined {
+function disabledCheckboxReason(item: MergedBranchCandidate, includeWorktrees: boolean): string | undefined {
   if (item.isCurrent) return 'Currently checked out — switch branches before deleting'
-  if (item.worktreePath) return `Checked out in worktree "${item.worktreeName ?? item.worktreePath}"`
+  if (item.worktreePath) {
+    const label = item.worktreeName ?? item.worktreePath
+    if (item.worktreeIsMain) {
+      return `Checked out in the main worktree "${label}" — switch branches there before deleting`
+    }
+    if (item.worktreeLocked) {
+      return `Checked out in locked worktree "${label}" — unlock the worktree before deleting`
+    }
+    if (!includeWorktrees) {
+      return `Checked out in worktree "${label}" — enable "Include branches in worktrees" to remove both`
+    }
+  }
   return undefined
 }
 
@@ -82,11 +94,14 @@ export function BranchCleanupView({ target }: { target?: string }) {
 
   const [scope, setScope] = useState<CleanupScope>('all')
   const [query, setQuery] = useState('')
+  const [includeWorktrees, setIncludeWorktrees] = useState(false)
   const [sort, setSort] = useState<CleanupSort>({ column: 'location', direction: 'asc' })
   const [selectedRefs, setSelectedRefs] = useState<Set<string>>(() => new Set())
   const [deleting, setDeleting] = useState(false)
 
   const selectAllRef = useRef<HTMLInputElement>(null)
+  const includeWorktreesRef = useRef(includeWorktrees)
+  includeWorktreesRef.current = includeWorktrees
   const mutationEpochRef = useRef(0)
   const deletedAtEpochRef = useRef<Map<string, number>>(new Map())
   const deletingRef = useRef(false)
@@ -112,6 +127,10 @@ export function BranchCleanupView({ target }: { target?: string }) {
 
   // Keep a branch fingerprint so external ref changes automatically trigger a fresh scan when a target is active.
   const branchesKey = useMemo(() => branches.map((b) => `${b.name}:${b.sha}`).join('\n'), [branches])
+
+  useEffect(() => {
+    setIncludeWorktrees(false)
+  }, [repoPath])
 
   useEffect(() => {
     setSelectedRefs(new Set())
@@ -193,7 +212,8 @@ export function BranchCleanupView({ target }: { target?: string }) {
         setScanning(false)
         setSelectedRefs((prev) => {
           if (prev.size === 0) return prev
-          const valid = new Set(nextResult.branches.filter(isBranchDeletable).map((b) => b.fullRef))
+          const opts = { includeWorktrees: includeWorktreesRef.current }
+          const valid = new Set(nextResult.branches.filter((b) => isBranchDeletable(b, opts)).map((b) => b.fullRef))
           const next = new Set<string>()
           for (const ref of prev) {
             if (valid.has(ref)) next.add(ref)
@@ -217,12 +237,17 @@ export function BranchCleanupView({ target }: { target?: string }) {
   const localCount = useMemo(() => allBranches.filter((b) => b.isLocal).length, [allBranches])
   const remoteCount = useMemo(() => allBranches.filter((b) => b.isRemote).length, [allBranches])
 
+  const deletabilityOptions = useMemo(() => ({ includeWorktrees }), [includeWorktrees])
+
   const visibleRows = useMemo(() => {
     const filtered = filterMergedBranches(allBranches, { scope, query })
     return sortMergedBranches(filtered, sort)
   }, [allBranches, scope, query, sort])
 
-  const bulkSelectableVisible = useMemo(() => visibleRows.filter(isBranchBulkSelectable), [visibleRows])
+  const bulkSelectableVisible = useMemo(
+    () => visibleRows.filter((item) => isBranchBulkSelectable(item, deletabilityOptions)),
+    [visibleRows, deletabilityOptions],
+  )
   const allVisibleBulkSelected =
     bulkSelectableVisible.length > 0 && bulkSelectableVisible.every((item) => selectedRefs.has(item.fullRef))
   const someVisibleBulkSelected =
@@ -235,7 +260,31 @@ export function BranchCleanupView({ target }: { target?: string }) {
   }, [someVisibleBulkSelected])
 
   const selection = useMemo(() => summarizeSelection(allBranches, selectedRefs), [allBranches, selectedRefs])
-  const hasLockedRows = useMemo(() => allBranches.some((b) => !isBranchDeletable(b)), [allBranches])
+  const hasLockedRows = useMemo(
+    () => allBranches.some((b) => !isBranchDeletable(b, deletabilityOptions)),
+    [allBranches, deletabilityOptions],
+  )
+  const hasRemovableWorktreeRows = useMemo(
+    () => allBranches.some((b) => Boolean(b.worktreePath && !b.worktreeIsMain && !b.worktreeLocked)),
+    [allBranches],
+  )
+
+  const handleToggleIncludeWorktrees = (checked: boolean) => {
+    setIncludeWorktrees(checked)
+    if (!checked) {
+      setSelectedRefs((prev) => {
+        if (prev.size === 0) return prev
+        const valid = new Set(
+          allBranches.filter((b) => isBranchDeletable(b, { includeWorktrees: false })).map((b) => b.fullRef),
+        )
+        const next = new Set<string>()
+        for (const ref of prev) {
+          if (valid.has(ref)) next.add(ref)
+        }
+        return next.size === prev.size ? prev : next
+      })
+    }
+  }
 
   const toggleSort = (column: CleanupSortColumn) => {
     setSort((prev) =>
@@ -246,7 +295,7 @@ export function BranchCleanupView({ target }: { target?: string }) {
   }
 
   const toggleRow = (item: MergedBranchCandidate) => {
-    if (!isBranchDeletable(item) || deleting) return
+    if (!isBranchDeletable(item, deletabilityOptions) || deleting) return
     setSelectedRefs((prev) => {
       const next = new Set(prev)
       if (next.has(item.fullRef)) next.delete(item.fullRef)
@@ -283,6 +332,7 @@ export function BranchCleanupView({ target }: { target?: string }) {
     setDeleting(true)
     try {
       const outcome = await deleteMergedBranches(store, selection.items, {
+        includeWorktrees,
         onBranchDeleted: (item) => {
           anyDeleted = true
           if (contextKeyRef.current !== deleteContextKey) return
@@ -298,6 +348,10 @@ export function BranchCleanupView({ target }: { target?: string }) {
           })
         },
       })
+      if (outcome && outcome.skippedDirty.length > 0 && contextKeyRef.current === deleteContextKey) {
+        const dirtyRefs = new Set(outcome.skippedDirty.map((item) => item.fullRef))
+        setResult((prev) => (prev ? markDirtyWorktreeCandidates(prev, dirtyRefs) : prev))
+      }
       hasOutcome = outcome !== null
     } finally {
       deletingRef.current = false
@@ -419,10 +473,25 @@ export function BranchCleanupView({ target }: { target?: string }) {
                 onChange={(event) => setQuery(event.target.value)}
               />
             </div>
+            <label
+              className="og-check og-cleanup__worktree-toggle"
+              data-tip="Allow selecting merged branches checked out in other linked worktrees. Deleting them also removes their worktree directories from disk (clean worktrees only)."
+            >
+              <input
+                type="checkbox"
+                className="og-check__input"
+                data-testid="cleanup-include-worktrees"
+                checked={includeWorktrees}
+                disabled={deleting}
+                onChange={(event) => handleToggleIncludeWorktrees(event.target.checked)}
+              />
+              <span>Include branches in worktrees</span>
+            </label>
             <div className="og-cleanup__toolbar-actions">
               {selection.total > 0 && (
                 <span className="og-cleanup__selection-info" data-testid="cleanup-selection-count">
                   {countLabel(selection.total, 'selected')}
+                  {selection.worktrees > 0 && ` (${countLabel(selection.worktrees, 'worktree')})`}
                   <button
                     type="button"
                     className="og-link"
@@ -498,9 +567,10 @@ export function BranchCleanupView({ target }: { target?: string }) {
                 </thead>
                 <tbody>
                   {visibleRows.map((item) => {
-                    const deletable = isBranchDeletable(item)
+                    const deletable = isBranchDeletable(item, deletabilityOptions)
                     const checked = selectedRefs.has(item.fullRef)
-                    const disabledReason = disabledCheckboxReason(item)
+                    const disabledReason = disabledCheckboxReason(item, includeWorktrees)
+                    const worktreeLabel = item.worktreeName ?? item.worktreePath
                     return (
                       <tr
                         key={item.fullRef}
@@ -514,6 +584,8 @@ export function BranchCleanupView({ target }: { target?: string }) {
                         data-kind={item.isRemote ? 'remote' : 'local'}
                         data-match={item.matchKind}
                         data-deletable={deletable ? 'true' : 'false'}
+                        data-worktree={item.worktreePath ? 'true' : undefined}
+                        data-worktree-dirty={item.worktreeDirty ? 'true' : undefined}
                         onClick={(event) => {
                           if ((event.target as Element).closest('input, button')) return
                           toggleRow(item)
@@ -550,9 +622,32 @@ export function BranchCleanupView({ target }: { target?: string }) {
                             {item.worktreePath && (
                               <span
                                 className="og-badge og-badge--warning"
-                                data-tip={`Checked out in worktree "${item.worktreeName ?? item.worktreePath}"`}
+                                data-tip={
+                                  item.worktreeIsMain
+                                    ? `Checked out in the main worktree "${worktreeLabel}" — cannot remove the main worktree`
+                                    : includeWorktrees && !item.worktreeLocked
+                                      ? `Checked out in worktree "${worktreeLabel}" (${item.worktreePath}) — deleting will also remove this worktree`
+                                      : `Checked out in worktree "${worktreeLabel}" (${item.worktreePath})`
+                                }
                               >
-                                In worktree
+                                {item.worktreeIsMain ? 'Main worktree' : 'In worktree'}
+                              </span>
+                            )}
+                            {item.worktreeLocked && (
+                              <span
+                                className="og-badge og-badge--danger"
+                                data-tip={`Worktree "${worktreeLabel}" is locked and cannot be removed without forcing`}
+                              >
+                                Locked
+                              </span>
+                            )}
+                            {item.worktreeDirty && (
+                              <span
+                                className="og-badge og-badge--danger"
+                                data-testid="cleanup-dirty-badge"
+                                data-tip={`Worktree "${worktreeLabel}" has uncommitted or untracked changes and will be skipped during cleanup`}
+                              >
+                                Dirty worktree
                               </span>
                             )}
                             {item.isTargetCounterpart && (
@@ -634,8 +729,19 @@ export function BranchCleanupView({ target }: { target?: string }) {
               <span>
                 {countLabel(result.branches.length, 'merged branch', 'merged branches')} ({localCount} local, {remoteCount} remote) out of {result.totalChecked} checked against {result.target} ({shortSha(result.targetSha)})
               </span>
-              {hasLockedRows && (
-                <span className="og-faint">Checked-out branches cannot be deleted directly.</span>
+              {hasLockedRows ? (
+                <span className="og-faint">
+                  {!includeWorktrees && hasRemovableWorktreeRows
+                    ? 'Enable "Include branches in worktrees" to clean up branches checked out in linked worktrees.'
+                    : 'Checked-out, main-worktree, and locked-worktree branches cannot be deleted directly.'}
+                </span>
+              ) : (
+                includeWorktrees &&
+                hasRemovableWorktreeRows && (
+                  <span className="og-faint">
+                    Removed worktree directories and registrations are not restored on Undo.
+                  </span>
+                )
               )}
             </footer>
           )}

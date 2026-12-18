@@ -7,6 +7,7 @@ import {
   isBranchBulkSelectable,
   isBranchDeletable,
   isBranchProtectedFromBulkSelect,
+  markDirtyWorktreeCandidates,
   matchKindDescription,
   matchKindLabel,
   refsDeletedAfterEpoch,
@@ -55,17 +56,54 @@ function makeBranch(name: string, isRemote = false): Branch {
 }
 
 describe('branchCleanup helpers', () => {
-  it('evaluates deletability, bulk protection, and bulk selectability', () => {
+  it('evaluates deletability, bulk protection, and bulk selectability including worktree toggle', () => {
     const normal = makeCandidate({ name: 'feat/normal' })
     const current = makeCandidate({ name: 'feat/current', isCurrent: true })
     const worktree = makeCandidate({ name: 'feat/wt', worktreePath: '/tmp/wt', worktreeName: 'wt' })
+    const dirtyWorktree = makeCandidate({
+      name: 'feat/wt-dirty',
+      worktreePath: '/tmp/wt-dirty',
+      worktreeName: 'wt-dirty',
+      worktreeDirty: true,
+    })
+    const mainWorktree = makeCandidate({
+      name: 'main',
+      worktreePath: '/tmp/main',
+      worktreeName: 'main',
+      worktreeIsMain: true,
+    })
+    const lockedWorktree = makeCandidate({
+      name: 'feat/wt-locked',
+      worktreePath: '/tmp/wt-locked',
+      worktreeName: 'wt-locked',
+      worktreeLocked: true,
+    })
+    const defaultWorktree = makeCandidate({
+      name: 'develop',
+      worktreePath: '/tmp/wt-dev',
+      worktreeName: 'wt-dev',
+      isDefaultBranch: true,
+    })
     const counterpart = makeCandidate({ name: 'origin/main', isRemote: true, isTargetCounterpart: true })
     const def = makeCandidate({ name: 'develop', isDefaultBranch: true })
 
+    // Default (includeWorktrees off): worktree-backed branches are not deletable.
     expect(isBranchDeletable(normal)).toBe(true)
     expect(isBranchDeletable(current)).toBe(false)
     expect(isBranchDeletable(worktree)).toBe(false)
+    expect(isBranchDeletable(dirtyWorktree)).toBe(false)
+    expect(isBranchDeletable(mainWorktree)).toBe(false)
+    expect(isBranchDeletable(lockedWorktree)).toBe(false)
     expect(isBranchDeletable(counterpart)).toBe(true)
+
+    // With includeWorktrees enabled: unlocked linked worktrees become deletable; current, main, and locked remain blocked.
+    expect(isBranchDeletable(normal, { includeWorktrees: true })).toBe(true)
+    expect(isBranchDeletable(current, { includeWorktrees: true })).toBe(false)
+    expect(isBranchDeletable(worktree, { includeWorktrees: true })).toBe(true)
+    expect(isBranchDeletable(dirtyWorktree, { includeWorktrees: true })).toBe(true)
+    expect(isBranchDeletable(mainWorktree, { includeWorktrees: true })).toBe(false)
+    expect(isBranchDeletable(lockedWorktree, { includeWorktrees: true })).toBe(false)
+    expect(isBranchDeletable(defaultWorktree, { includeWorktrees: true })).toBe(true)
 
     expect(isBranchProtectedFromBulkSelect(normal)).toBe(false)
     expect(isBranchProtectedFromBulkSelect(counterpart)).toBe(true)
@@ -74,6 +112,10 @@ describe('branchCleanup helpers', () => {
     expect(isBranchBulkSelectable(normal)).toBe(true)
     expect(isBranchBulkSelectable(current)).toBe(false)
     expect(isBranchBulkSelectable(worktree)).toBe(false)
+    expect(isBranchBulkSelectable(worktree, { includeWorktrees: true })).toBe(true)
+    expect(isBranchBulkSelectable(mainWorktree, { includeWorktrees: true })).toBe(false)
+    expect(isBranchBulkSelectable(lockedWorktree, { includeWorktrees: true })).toBe(false)
+    expect(isBranchBulkSelectable(defaultWorktree, { includeWorktrees: true })).toBe(false)
     expect(isBranchBulkSelectable(counterpart)).toBe(false)
     expect(isBranchBulkSelectable(def)).toBe(false)
   })
@@ -138,9 +180,10 @@ describe('branchCleanup helpers', () => {
     ])
 
     const local = makeCandidate({ name: 'feat/a' })
+    const worktree = makeCandidate({ name: 'feat/wt', worktreePath: '/tmp/wt', worktreeName: 'wt' })
     const remote = makeCandidate({ name: 'origin/feat/b', isRemote: true })
-    const summary = summarizeSelection([local, remote], new Set([local.fullRef, remote.fullRef]))
-    expect(summary).toEqual({ total: 2, local: 1, remote: 1, items: [local, remote] })
+    const summary = summarizeSelection([local, worktree, remote], new Set([local.fullRef, worktree.fullRef, remote.fullRef]))
+    expect(summary).toEqual({ total: 3, local: 2, remote: 1, worktrees: 1, items: [local, worktree, remote] })
   })
 
   it('produces readable match labels and descriptions', () => {
@@ -202,5 +245,30 @@ describe('branchCleanup helpers', () => {
       new Set(['refs/heads/after', 'refs/remotes/origin/after']),
     )
     expect(refsDeletedAfterEpoch(deletedAtEpoch, 4)).toEqual(new Set())
+  })
+
+  it('marks dirty worktree candidates immutably and preserves referential identity on no-ops', () => {
+    const cleanWt = makeCandidate({ name: 'feat/wt-clean', worktreePath: '/tmp/wt-clean', worktreeName: 'wt-clean' })
+    const alreadyDirty = makeCandidate({
+      name: 'feat/wt-dirty',
+      worktreePath: '/tmp/wt-dirty',
+      worktreeName: 'wt-dirty',
+      worktreeDirty: true,
+    })
+    const baseResult: MergedBranchesResult = {
+      target: 'main',
+      targetFullRef: 'refs/heads/main',
+      targetSha: '1111111111111111111111111111111111111111',
+      branches: [cleanWt, alreadyDirty],
+      totalChecked: 2,
+    }
+
+    expect(markDirtyWorktreeCandidates(baseResult, new Set())).toBe(baseResult)
+    expect(markDirtyWorktreeCandidates(baseResult, new Set([alreadyDirty.fullRef]))).toBe(baseResult)
+
+    const updated = markDirtyWorktreeCandidates(baseResult, new Set([cleanWt.fullRef]))
+    expect(updated).not.toBe(baseResult)
+    expect(updated.branches[0].worktreeDirty).toBe(true)
+    expect(updated.branches[1]).toBe(alreadyDirty)
   })
 })

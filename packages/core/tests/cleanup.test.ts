@@ -2,7 +2,8 @@ import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import { findMergedBranches, detectNonAncestorMerges } from '../src/git/cleanup'
-import { GitError } from '../src/git/repo'
+import { GitError, openRepo } from '../src/git/repo'
+import { listWorktrees } from '../src/git/worktree'
 import { createTempRepo, type TestRepo } from './helpers'
 
 async function addBareRemote(r: TestRepo, name = 'origin'): Promise<string> {
@@ -516,5 +517,71 @@ describe('findMergedBranches with default branch override', () => {
     expect(byName.get('origin/develop')?.isDefaultBranch).toBe(true)
     expect(byName.get('main')?.isDefaultBranch).toBe(true)
     expect(byName.get('origin/main')?.isDefaultBranch).toBe(true)
+  })
+})
+
+describe('findMergedBranches worktree hygiene and metadata', () => {
+  it('prunes stale worktree registrations during scan and flags dirty, locked, and main worktrees', async () => {
+    const r = await createTempRepo()
+    await r.write('base.txt', 'base\n')
+    await r.commit('base')
+
+    for (const branch of ['wt-clean', 'wt-dirty', 'wt-locked', 'wt-stale']) {
+      await r.git(['branch', branch, 'main'])
+    }
+
+    const mkWtPath = (suffix: string) => path.join(r.dir, '..', `${path.basename(r.dir)}-${suffix}`)
+    const cleanDir = mkWtPath('clean')
+    const dirtyDir = mkWtPath('dirty')
+    const lockedDir = mkWtPath('locked')
+    const staleDir = mkWtPath('stale')
+    onTestFinished(async () => {
+      for (const dir of [cleanDir, dirtyDir, lockedDir, staleDir]) {
+        await fs.rm(dir, { recursive: true, force: true })
+      }
+    })
+
+    await r.git(['worktree', 'add', '-q', cleanDir, 'wt-clean'])
+    await r.git(['worktree', 'add', '-q', dirtyDir, 'wt-dirty'])
+    await r.git(['worktree', 'add', '-q', lockedDir, 'wt-locked'])
+    await r.git(['worktree', 'add', '-q', staleDir, 'wt-stale'])
+
+    // Make wt-dirty dirty with an untracked file, lock wt-locked, and delete staleDir manually.
+    await fs.writeFile(path.join(dirtyDir, 'wip.txt'), 'uncommitted\n')
+    await r.git(['worktree', 'lock', lockedDir])
+    await fs.rm(staleDir, { recursive: true, force: true })
+
+    // Scan from the main worktree: stale registration is pruned, clean/dirty/locked metadata is populated.
+    const result = await findMergedBranches(r.repo, 'main')
+    const byName = new Map(result.branches.map((b) => [b.name, b]))
+
+    expect(byName.get('wt-stale')?.worktreePath).toBeUndefined()
+    expect((await listWorktrees(r.repo)).some((wt) => wt.branch === 'wt-stale')).toBe(false)
+
+    expect(byName.get('wt-clean')).toMatchObject({
+      worktreeName: path.basename(cleanDir),
+    })
+    expect(byName.get('wt-clean')?.worktreeDirty).toBeUndefined()
+    expect(byName.get('wt-clean')?.worktreeLocked).toBeUndefined()
+    expect(byName.get('wt-clean')?.worktreeIsMain).toBeUndefined()
+
+    expect(byName.get('wt-dirty')).toMatchObject({
+      worktreeName: path.basename(dirtyDir),
+      worktreeDirty: true,
+    })
+
+    expect(byName.get('wt-locked')).toMatchObject({
+      worktreeName: path.basename(lockedDir),
+      worktreeLocked: true,
+    })
+
+    // Scanning from inside a linked worktree flags the main worktree's checked-out branch with worktreeIsMain.
+    const linkedRepo = await openRepo(cleanDir)
+    expect(linkedRepo).not.toBeNull()
+    const fromLinked = await findMergedBranches(linkedRepo!, 'wt-clean')
+    const linkedByName = new Map(fromLinked.branches.map((b) => [b.name, b]))
+    expect(linkedByName.get('main')).toMatchObject({
+      worktreeIsMain: true,
+    })
   })
 })

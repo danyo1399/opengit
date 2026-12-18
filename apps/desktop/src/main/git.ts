@@ -547,6 +547,7 @@ export function createGitApi(context: GitApiContext): GitApi {
     addWorktree: async (p, options) => core.addWorktree(await repo(p), options),
     removeWorktree: async (p, path, options) => core.removeWorktree(await repo(p), path, options),
     pruneWorktrees: async (p) => core.pruneWorktrees(await repo(p)),
+    isWorktreeClean: async (p, worktreePath) => core.isWorktreeClean(await repo(p), worktreePath),
     setWorktreeLocked: async (p, path, locked) => core.setWorktreeLocked(await repo(p), path, locked),
 
     getConfig: async (p, key) => core.getConfig(await repo(p), key),

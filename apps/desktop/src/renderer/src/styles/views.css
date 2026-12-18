@@ -1204,6 +1204,13 @@
   font-size: var(--font-size-sm);
 }
 
+.og-cleanup__worktree-toggle {
+  flex: none;
+  font-size: var(--font-size-sm);
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
 .og-cleanup__toolbar-actions {
   display: flex;
   align-items: center;
@@ -1410,6 +1417,18 @@
   color: var(--text-muted);
 }
 
+.og-cleanup-confirm__section {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.og-cleanup-confirm__section-label {
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
 .og-cleanup-confirm__list {
   display: flex;
   flex-direction: column;
@@ -1447,6 +1466,13 @@
   color: var(--text-strong);
 }
 
+.og-cleanup-confirm__path {
+  flex: 0 1 55%;
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+  text-align: right;
+}
+
 .og-cleanup-confirm__tag {
   flex: none;
   padding: 1px 5px;
@@ -1454,6 +1480,11 @@
   background: var(--danger-soft);
   color: var(--danger);
   font-size: var(--font-size-xs);
+}
+
+.og-cleanup-confirm__tag--worktree {
+  background: color-mix(in srgb, var(--warning) 18%, transparent);
+  color: var(--warning);
 }
 
 .og-cleanup-confirm__sha {

@@ -56,9 +56,9 @@ export async function runningAgentsInWorktree(worktreePath: string): Promise<Run
 }
 
 /** Close any terminal shells whose working directory is inside `worktreePath`, returning resumable sessions that were running there. */
-function closeWorktreeTerminals(worktreePath: string): SavedAgentSession[] {
+export function closeWorktreeTerminals(worktreePath: string): SavedAgentSession[] {
   const closed: SavedAgentSession[] = []
-  for (const [repoPath, repoStore] of Object.entries(useApp.getState().repoStores)) {
+  for (const [repoPath, repoStore] of Object.entries(useApp.getState().repoStores ?? {})) {
     const liveById = new Map(liveSessionsOf(repoPath, repoStore).map((session) => [session.id, session]))
     for (const tab of repoStore.getState().terminals) {
       if (!isSameOrSubpath(tab.cwd ?? repoPath, worktreePath)) continue
@@ -71,9 +71,19 @@ function closeWorktreeTerminals(worktreePath: string): SavedAgentSession[] {
 }
 
 /** Stop any live built-in Agent Chat runs in `worktreePath` and clear them from the global running-agents store. */
-async function stopWorktreeAgentChats(worktreePath: string): Promise<void> {
-  await api.chat.stopForCwd(worktreePath).catch(() => undefined)
+export async function stopWorktreeAgentChats(worktreePath: string): Promise<void> {
+  await api.chat?.stopForCwd?.(worktreePath).catch(() => undefined)
   useRunningChats.getState().clearForCwd(worktreePath)
+}
+
+/** Drop chats, open tabs, and cached repo state associated with a worktree that has already been removed. */
+export async function cleanupRemovedWorktree(worktreePath: string): Promise<void> {
+  await api.chat?.deleteForCwd?.(worktreePath).catch(() => undefined)
+  useRunningChats.getState().clearForCwd(worktreePath)
+  const app = useApp.getState()
+  const tab = app.tabs?.find((item) => item.kind === 'repo' && samePath(item.repoPath, worktreePath))
+  if (tab) app.closeTab(tab.id)
+  app.forgetRepoStore?.(worktreePath)
 }
 
 /** Switch the tab back to the main checkout if the removed worktree was active, drop its store, and refresh surviving stores. */
@@ -82,11 +92,7 @@ async function settleRemovedWorktree(store: StoreApi<RepoState>, worktreePath: s
   if (removingCurrent && !samePath(mainPath, worktreePath)) {
     await useApp.getState().openRepo(mainPath)
   }
-  await api.chat.deleteForCwd(worktreePath).catch(() => undefined)
-  useRunningChats.getState().clearForCwd(worktreePath)
-  const tab = useApp.getState().tabs.find((item) => item.kind === 'repo' && samePath(item.repoPath, worktreePath))
-  if (tab) useApp.getState().closeTab(tab.id)
-  useApp.getState().forgetRepoStore(worktreePath)
+  await cleanupRemovedWorktree(worktreePath)
   const stores = new Set<StoreApi<RepoState>>()
   if (!removingCurrent) stores.add(store)
   for (const [openPath, openStore] of Object.entries(useApp.getState().repoStores)) {

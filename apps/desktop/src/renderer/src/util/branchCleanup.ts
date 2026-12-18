@@ -15,9 +15,27 @@ const MATCH_RANK: Record<MergedBranchMatch, number> = {
   squash: 2,
 }
 
-/** True when deleting this branch is permitted (not currently checked out here or in another worktree). */
-export function isBranchDeletable(candidate: MergedBranchCandidate): boolean {
-  return !candidate.isCurrent && !candidate.worktreePath
+export interface DeletabilityOptions {
+  /** Allow selecting branches checked out in unlocked, non-main linked worktrees (removing their worktree too). */
+  includeWorktrees?: boolean
+}
+
+/**
+ * True when deleting this branch is permitted.
+ * Currently checked-out branches (`isCurrent`), branches checked out in the main worktree,
+ * and branches in locked worktrees are never deletable here. Branches in unlocked linked
+ * worktrees are deletable only when `options.includeWorktrees` is enabled.
+ */
+export function isBranchDeletable(
+  candidate: MergedBranchCandidate,
+  options: DeletabilityOptions = {},
+): boolean {
+  if (candidate.isCurrent) return false
+  if (candidate.worktreePath) {
+    if (!options.includeWorktrees) return false
+    if (candidate.worktreeIsMain || candidate.worktreeLocked) return false
+  }
+  return true
 }
 
 /** True when a branch should be excluded from bulk "Select all" for safety (default branch or target counterpart). */
@@ -26,8 +44,11 @@ export function isBranchProtectedFromBulkSelect(candidate: MergedBranchCandidate
 }
 
 /** True when a branch can be toggled by the bulk "Select all" checkbox. */
-export function isBranchBulkSelectable(candidate: MergedBranchCandidate): boolean {
-  return isBranchDeletable(candidate) && !isBranchProtectedFromBulkSelect(candidate)
+export function isBranchBulkSelectable(
+  candidate: MergedBranchCandidate,
+  options: DeletabilityOptions = {},
+): boolean {
+  return isBranchDeletable(candidate, options) && !isBranchProtectedFromBulkSelect(candidate)
 }
 
 /** Filter merged branch candidates by local/remote scope and search text. */
@@ -40,7 +61,7 @@ export function filterMergedBranches(
     if (filter.scope === 'local' && !branch.isLocal) return false
     if (filter.scope === 'remote' && !branch.isRemote) return false
     if (words.length === 0) return true
-    const haystack = `${branch.name} ${branch.authorName} ${branch.summary} ${branch.sha} ${branch.remote ?? ''}`.toLowerCase()
+    const haystack = `${branch.name} ${branch.authorName} ${branch.summary} ${branch.sha} ${branch.remote ?? ''} ${branch.worktreeName ?? ''}`.toLowerCase()
     return words.every((word) => haystack.includes(word))
   })
 }
@@ -165,21 +186,40 @@ export function refsDeletedAfterEpoch(
   return refs
 }
 
-/** Summarize currently selected rows by local vs remote count, in array order. */
+/** Mark candidates in `dirtyRefs` as having dirty worktrees so row warnings stay current before a rescan finishes. */
+export function markDirtyWorktreeCandidates(
+  result: MergedBranchesResult,
+  dirtyRefs: ReadonlySet<string>,
+): MergedBranchesResult {
+  if (dirtyRefs.size === 0) return result
+  let changed = false
+  const branches = result.branches.map((branch) => {
+    if (!dirtyRefs.has(branch.fullRef) || branch.worktreeDirty) return branch
+    changed = true
+    return { ...branch, worktreeDirty: true }
+  })
+  return changed ? { ...result, branches } : result
+}
+
+/** Summarize currently selected rows by local, remote, and linked-worktree count, in array order. */
 export function summarizeSelection(
   branches: readonly MergedBranchCandidate[],
   selectedRefs: ReadonlySet<string>,
-): { total: number; local: number; remote: number; items: MergedBranchCandidate[] } {
+): { total: number; local: number; remote: number; worktrees: number; items: MergedBranchCandidate[] } {
   const items: MergedBranchCandidate[] = []
   let local = 0
   let remote = 0
+  let worktrees = 0
   for (const branch of branches) {
     if (!selectedRefs.has(branch.fullRef)) continue
     items.push(branch)
     if (branch.isRemote) remote++
-    else local++
+    else {
+      local++
+      if (branch.worktreePath) worktrees++
+    }
   }
-  return { total: items.length, local, remote, items }
+  return { total: items.length, local, remote, worktrees, items }
 }
 
 /** Short label for the merged branch match column. */

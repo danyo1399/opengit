@@ -48,6 +48,19 @@ export async function pruneWorktrees(repo: Repo): Promise<void> {
   await repo.mutate(() => repo.run(['worktree', 'prune']))
 }
 
+/**
+ * True when `worktreePath` has no staged, unstaged, conflicted, or untracked files
+ * according to `git status --porcelain`. Fails closed (`false`) when the worktree
+ * has changes or cannot be inspected.
+ */
+export async function isWorktreeClean(repo: Repo, worktreePath: string): Promise<boolean> {
+  const resolved = path.resolve(worktreePath)
+  const out = await repo.run(['-C', resolved, 'status', '--porcelain', '--untracked-files=normal'], {
+    allowFailure: true,
+  })
+  return out.exitCode === 0 && out.stdout.trim() === ''
+}
+
 function parseWorktree(block: string, index: number): Worktree {
   const lines = block.split('\n')
   // A value is what follows the field name; `locked` and `prunable` carry an optional reason.

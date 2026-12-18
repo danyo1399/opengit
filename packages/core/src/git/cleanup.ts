@@ -13,7 +13,7 @@ import { getDefaultBranchOverride } from './branch'
 import { listRevRange, mergeBase, revParse } from './log'
 import { listBranches } from './refs'
 import { GitError, type Repo } from './repo'
-import { listWorktrees } from './worktree'
+import { isWorktreeClean, listWorktrees, pruneWorktrees } from './worktree'
 
 const NUL = '%00'
 const REMOTE_HEAD_REF = /^refs\/remotes\/([^/]+)\/HEAD$/
@@ -260,6 +260,9 @@ export async function findMergedBranches(
   target: string,
   options: FindMergedBranchesOptions = {},
 ): Promise<MergedBranchesResult> {
+  // Prune stale worktree registrations (e.g. directories deleted manually) so they do not block cleanup.
+  await pruneWorktrees(repo).catch(() => undefined)
+
   const [branches, worktrees, refMetaOut, repoCanonicalRoot, defaultBranchOverride] = await Promise.all([
     listBranches(repo),
     listWorktrees(repo),
@@ -376,14 +379,40 @@ export async function findMergedBranches(
     },
   )
 
-  const matched: MergedBranchCandidate[] = []
+  const matchedEntries: Array<{
+    branch: Branch
+    fullRef: string
+    matchInfo: { matchKind: MergedBranchMatch; unmergedCommitCount: number }
+    otherWt: Worktree | undefined
+  }> = []
+  const linkedWorktreePaths = new Set<string>()
+
   for (const b of candidateBranches) {
     const fullRef = fullRefOf(b)
     const matchInfo = ancestorRefs.has(fullRef) ? { matchKind: 'ancestor' as const, unmergedCommitCount: 0 } : nonAncestorMatches.get(b.sha)
     if (!matchInfo) continue
 
-    const meta = tipMetaByRef.get(fullRef)
     const otherWt = b.isLocal && !b.isCurrent ? otherWorktreeByBranch.get(b.name) : undefined
+    if (otherWt && !otherWt.isMain && !otherWt.isBare) {
+      linkedWorktreePaths.add(otherWt.path)
+    }
+    matchedEntries.push({ branch: b, fullRef, matchInfo, otherWt })
+  }
+
+  const worktreeDirtyByPath = new Map<string, boolean>()
+  if (linkedWorktreePaths.size > 0) {
+    const paths = [...linkedWorktreePaths]
+    const cleanStates = await mapConcurrent(paths, UNMERGED_INSPECT_CONCURRENCY, (wtPath) =>
+      isWorktreeClean(repo, wtPath).catch(() => false),
+    )
+    for (let i = 0; i < paths.length; i++) {
+      if (!cleanStates[i]) worktreeDirtyByPath.set(paths[i], true)
+    }
+  }
+
+  const matched: MergedBranchCandidate[] = []
+  for (const { branch: b, fullRef, matchInfo, otherWt } of matchedEntries) {
+    const meta = tipMetaByRef.get(fullRef)
 
     matched.push({
       name: b.name,
@@ -394,7 +423,15 @@ export async function findMergedBranches(
       isRemote: b.isRemote,
       ...(b.remote !== undefined ? { remote: b.remote } : {}),
       isCurrent: b.isCurrent,
-      ...(otherWt ? { worktreePath: otherWt.path, worktreeName: otherWt.name } : {}),
+      ...(otherWt
+        ? {
+            worktreePath: otherWt.path,
+            worktreeName: otherWt.name,
+            ...(otherWt.isMain ? { worktreeIsMain: true } : {}),
+            ...(otherWt.locked ? { worktreeLocked: true } : {}),
+            ...(!otherWt.isMain && worktreeDirtyByPath.get(otherWt.path) ? { worktreeDirty: true } : {}),
+          }
+        : {}),
       ...(b.upstream !== undefined ? { upstream: b.upstream } : {}),
       gone: b.gone,
       isTargetCounterpart: targetCounterpartRefs.has(fullRef),

@@ -295,4 +295,119 @@ describe('merged branch cleanup utility', () => {
     expect(await row('origin/feat/rebased-remote').count()).toBe(1)
     expect(remoteBranchNames(fixture, remoteDir)).toContain('feat/rebased-remote')
   })
+
+  test('prunes stale worktrees on scan, toggles worktree inclusion, skips dirty worktrees with warning, and removes clean worktrees with their branches', async () => {
+    let cleanWtDir = ''
+    let dirtyWtDir = ''
+    let staleWtDir = ''
+
+    const fixture = await createFixture(async (f) => {
+      await f.write('base.txt', 'base\n')
+      f.commit('Base commit', '2026-11-01T09:00:00Z')
+
+      for (const name of ['feat/wt-clean', 'feat/wt-dirty', 'feat/wt-stale']) {
+        f.git(['checkout', '-q', '-b', name])
+        await f.write(`${name.replace('/', '-')}.txt`, `${name}\n`)
+        f.commit(`Commit on ${name}`, '2026-11-01T10:00:00Z')
+        f.git(['checkout', '-q', 'main'])
+        f.git(['merge', '--no-ff', '-m', `Merge ${name}`, name])
+      }
+
+      cleanWtDir = f.path('wt-clean')
+      dirtyWtDir = f.path('wt-dirty')
+      staleWtDir = f.path('wt-stale')
+
+      f.git(['worktree', 'add', '-q', cleanWtDir, 'feat/wt-clean'])
+      f.git(['worktree', 'add', '-q', dirtyWtDir, 'feat/wt-dirty'])
+      f.git(['worktree', 'add', '-q', staleWtDir, 'feat/wt-stale'])
+
+      // Dirty worktree has an untracked file; stale worktree directory is deleted on disk.
+      await fs.writeFile(path.join(dirtyWtDir, 'dirty.txt'), 'uncommitted change\n')
+      await fs.rm(staleWtDir, { recursive: true, force: true })
+    })
+
+    const { page } = await open(fixture)
+
+    await page.getByTestId('cleanup-merged-branches-btn').click()
+    await page.getByTestId('branch-cleanup-view').waitFor()
+    await page.locator('[data-testid="cleanup-quick-pick"][data-branch="main"]').click()
+    await page.getByTestId('cleanup-table').waitFor()
+
+    const row = (name: string) => page.locator(`[data-testid="cleanup-row"][data-branch="${name}"]`)
+    await row('feat/wt-clean').waitFor()
+    await row('feat/wt-dirty').waitFor()
+    await row('feat/wt-stale').waitFor()
+
+    // Stale worktree was automatically pruned during scan, so feat/wt-stale is immediately deletable.
+    expect(await row('feat/wt-stale').getAttribute('data-deletable')).toBe('true')
+    expect(await row('feat/wt-stale').getAttribute('data-worktree')).toBeNull()
+
+    // With toggle off (default), active linked-worktree branches are locked; dirty worktree is badged.
+    const includeWorktreesToggle = page.getByTestId('cleanup-include-worktrees')
+    expect(await includeWorktreesToggle.isChecked()).toBe(false)
+    expect(await row('feat/wt-clean').getAttribute('data-deletable')).toBe('false')
+    expect(await row('feat/wt-dirty').getAttribute('data-deletable')).toBe('false')
+    expect(await row('feat/wt-dirty').getByTestId('cleanup-dirty-badge').count()).toBe(1)
+
+    // Enabling the toggle makes linked-worktree branches selectable.
+    await includeWorktreesToggle.check()
+    expect(await row('feat/wt-clean').getAttribute('data-deletable')).toBe('true')
+    expect(await row('feat/wt-dirty').getAttribute('data-deletable')).toBe('true')
+
+    // Toggling off deselects selected worktree-backed branches.
+    await row('feat/wt-clean').getByTestId('cleanup-row-checkbox').check()
+    expect(await row('feat/wt-clean').getByTestId('cleanup-row-checkbox').isChecked()).toBe(true)
+    await includeWorktreesToggle.uncheck()
+    expect(await row('feat/wt-clean').getByTestId('cleanup-row-checkbox').isChecked()).toBe(false)
+
+    // Re-enable toggle, select both clean and dirty worktree branches, and click Delete.
+    await includeWorktreesToggle.check()
+    await row('feat/wt-clean').getByTestId('cleanup-row-checkbox').check()
+    await row('feat/wt-dirty').getByTestId('cleanup-row-checkbox').check()
+
+    await page.getByTestId('cleanup-delete-btn').click()
+    const dialog = page.getByRole('dialog')
+    await dialog.waitFor()
+
+    // Confirmation dialog warns about skipped dirty worktree, destructive worktree removal, and Undo limitation.
+    const dirtyWarning = await dialog.getByTestId('cleanup-confirm-dirty-warning').textContent()
+    expect(dirtyWarning).toContain('feat/wt-dirty')
+    const worktreeWarning = await dialog.getByTestId('cleanup-confirm-worktree-warning').textContent()
+    expect(worktreeWarning).toContain('Destructive action')
+    expect(worktreeWarning).toContain('not restore removed worktree directories or registrations')
+    const worktreeListText = await dialog.getByTestId('cleanup-confirm-worktree-list').textContent()
+    expect(worktreeListText).toContain('wt-clean')
+    const confirmListText = await dialog.getByTestId('cleanup-confirm-list').textContent()
+    expect(confirmListText).toContain('feat/wt-clean')
+    expect(confirmListText).not.toContain('feat/wt-dirty')
+
+    await dialog.getByRole('button', { name: 'Delete 1 branch & remove 1 worktree' }).click()
+
+    // Clean worktree branch and directory are removed; dirty worktree and its branch remain untouched.
+    await waitFor(
+      async () => localBranchNames(fixture),
+      (names) => !names.includes('feat/wt-clean'),
+      'feat/wt-clean deleted locally',
+    )
+    const cleanDirExists = await fs
+      .access(cleanWtDir)
+      .then(() => true)
+      .catch(() => false)
+    expect(cleanDirExists).toBe(false)
+
+    const dirtyDirExists = await fs
+      .access(dirtyWtDir)
+      .then(() => true)
+      .catch(() => false)
+    expect(dirtyDirExists).toBe(true)
+    expect(localBranchNames(fixture)).toContain('feat/wt-dirty')
+    expect(localBranchNames(fixture)).toContain('feat/wt-stale')
+
+    await waitFor(
+      async () => await row('feat/wt-clean').count(),
+      (count) => count === 0,
+      'feat/wt-clean removed from cleanup table',
+    )
+    await row('feat/wt-dirty').waitFor()
+  })
 })

@@ -834,6 +834,12 @@ export interface MergedBranchCandidate {
   worktreePath?: string
   /** Name of the worktree where this local branch is checked out, if checked out in another worktree. */
   worktreeName?: string
+  /** True when the other worktree is the repository's primary (main) worktree, which cannot be removed. */
+  worktreeIsMain?: boolean
+  /** True when the other worktree is locked and cannot be removed without forcing. */
+  worktreeLocked?: boolean
+  /** True when the other linked worktree had uncommitted or untracked changes (or could not be verified clean) at scan time. */
+  worktreeDirty?: boolean
   /** Upstream short name for local branches, e.g. `origin/feature/foo`. */
   upstream?: string
   /** True when the local branch's upstream no longer exists on the remote. */

@@ -2,7 +2,7 @@ import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import { afterAll, beforeAll, describe, expect, it, onTestFinished } from 'vitest'
 import type { Worktree } from '../src/types'
-import { addWorktree, listWorktrees, pruneWorktrees, removeWorktree } from '../src/git/worktree'
+import { addWorktree, isWorktreeClean, listWorktrees, pruneWorktrees, removeWorktree } from '../src/git/worktree'
 import { GitError } from '../src/git/repo'
 import { createRepoTemplate, createTempRepo, type RepoTemplate, type TestRepo } from './helpers'
 
@@ -375,5 +375,36 @@ describe('pruneWorktrees', () => {
     // git leaves a locked worktree alone, so it is not prunable either.
     expect(worktrees[1]).toMatchObject({ locked: true, prunable: false, branch: 'locked' })
     expect(await out(r, ['rev-parse', 'refs/heads/locked'])).toBe(await head(r))
+  })
+})
+
+describe('isWorktreeClean', () => {
+  it('detects clean, modified, staged, and untracked worktrees and fails closed on missing paths', async () => {
+    const r = await fixture()
+    const dir = await worktreeDir(r, 'clean-check')
+    await addWorktree(r.repo, { path: dir, newBranch: 'clean-check' })
+
+    expect(await isWorktreeClean(r.repo, dir)).toBe(true)
+
+    // Untracked file makes the worktree dirty even when status.showUntrackedFiles=no is set.
+    await r.git(['config', 'status.showUntrackedFiles', 'no'])
+    await fs.writeFile(path.join(dir, 'untracked.txt'), 'untracked\n')
+    expect(await isWorktreeClean(r.repo, dir)).toBe(false)
+
+    // Staged addition makes it dirty.
+    await r.git(['-C', dir, 'add', 'untracked.txt'])
+    expect(await isWorktreeClean(r.repo, dir)).toBe(false)
+
+    // Resetting returns it to clean.
+    await r.git(['-C', dir, 'reset', '--hard', 'HEAD'])
+    await fs.rm(path.join(dir, 'untracked.txt'), { force: true })
+    expect(await isWorktreeClean(r.repo, dir)).toBe(true)
+
+    // Modifying a tracked file makes it dirty.
+    await fs.writeFile(path.join(dir, 'file.txt'), 'edited\n')
+    expect(await isWorktreeClean(r.repo, dir)).toBe(false)
+
+    // Non-existent path fails closed.
+    expect(await isWorktreeClean(r.repo, path.join(r.dir, '..', 'does-not-exist'))).toBe(false)
   })
 })
