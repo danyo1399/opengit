@@ -2,11 +2,12 @@ import type { MouseEvent } from 'react'
 import { Folder, FolderTree, Menu, Plus, Rocket, Settings, X } from 'lucide-react'
 import { useApp, type Tab } from '@renderer/state/appStore'
 import { DEFAULT_PROFILE, profileInitials, profileLabel } from '@shared/profiles'
+import { formatRepoTabLabel, resolveRepoDisplayName } from '@shared/settings'
 import { openContextMenu, openDropdown, type MenuItem } from '@renderer/state/uiStore'
 import { shortcutLabel } from '@renderer/ui/Misc'
 import { cx } from '@renderer/util/cx'
 import { platform } from '@renderer/util/platform'
-import { cloneRepository, copyText, initRepository, openInTerminal, openRepository, revealInFolder } from '@renderer/state/actions/repository'
+import { cloneRepository, copyText, initRepository, openInTerminal, openRepository, repoAliasMenuItems, revealInFolder } from '@renderer/state/actions/repository'
 import { newProfile, openProfileWindow, switchProfile } from '@renderer/state/actions/profiles'
 import { showAbout, showShortcuts } from './help'
 import { NotificationBell } from './NotificationBell'
@@ -31,12 +32,14 @@ export function AppLogo({ size = 24 }: { size?: number }) {
 }
 
 function RepoTab({ tab, active, busy }: { tab: ClosableTab; active: boolean; busy: boolean }) {
+  const repoAliases = useApp((state) => state.settings.repoAliases)
   const { activateTab, closeTab } = useApp.getState()
   const label =
     tab.kind === 'repo'
-      ? tab.worktree
-        ? `${tab.name} · ${tab.worktree}`
-        : tab.name
+      ? formatRepoTabLabel(
+          resolveRepoDisplayName(repoAliases, { repoPath: tab.repoPath, commonDir: tab.commonDir, fallbackName: tab.name }),
+          tab.worktree,
+        )
       : tab.kind === 'preferences'
         ? 'Preferences'
         : 'Activity log'
@@ -46,6 +49,8 @@ function RepoTab({ tab, active, busy }: { tab: ClosableTab; active: boolean; bus
     const repoItems: MenuItem[] =
       tab.kind === 'repo'
         ? [
+            ...repoAliasMenuItems({ repoPath: tab.repoPath, commonDir: tab.commonDir, fallbackName: tab.name }),
+            { type: 'separator' },
             { label: 'Copy path', onSelect: () => void copyText(tab.repoPath, 'Path') },
             { label: 'Reveal in file manager', onSelect: () => revealInFolder(tab.repoPath) },
             { label: 'Open in terminal', onSelect: () => openInTerminal(tab.repoPath) },

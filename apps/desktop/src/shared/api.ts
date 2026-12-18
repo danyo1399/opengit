@@ -269,6 +269,8 @@ export interface AppApi {
 export interface RepoApi {
   /** Describe the repository at or above `dir`; null when there is none. */
   inspect(dir: string): Promise<RepoInfo | null>
+  /** Resolve the canonical Git common directory for each path (null when not a repository). */
+  commonDirs(dirs: readonly string[]): Promise<Record<string, string | null>>
   /** Emit `repo:changed` while the repository changes on disk. */
   watch(repoPath: string): Promise<void>
   unwatch(repoPath: string): Promise<void>

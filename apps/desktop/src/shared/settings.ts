@@ -56,6 +56,7 @@ export function mergeSettings(current: AppSettings, patch: SettingsPatch): AppSe
   }
   const conflictPrevention =
     patch.conflictPrevention !== undefined ? normalizeConflictPrevention(patch.conflictPrevention) : current.conflictPrevention
+  const repoAliases = patch.repoAliases !== undefined ? normalizeRepoAliases(patch.repoAliases) : current.repoAliases
   const leftPanel = normalizeLeftPanelSettings({
     ...current.leftPanel,
     ...(patch.leftPanel ?? {}),
@@ -77,6 +78,7 @@ export function mergeSettings(current: AppSettings, patch: SettingsPatch): AppSe
     ai,
     agents,
     conflictPrevention,
+    repoAliases,
     customTerminal: { ...current.customTerminal, ...(patch.customTerminal ?? {}) },
     previewFeatures: { ...current.previewFeatures, ...(patch.previewFeatures ?? {}) },
     leftPanel,
@@ -317,6 +319,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   liveServerUsePreferredPort: false,
   predictTargetConflicts: true,
   conflictPrevention: {},
+  repoAliases: {},
   previewFeatures: DEFAULT_PREVIEW_FEATURES,
   leftPanel: DEFAULT_LEFT_PANEL_SETTINGS,
   ai: DEFAULT_AI_SETTINGS,
@@ -582,6 +585,94 @@ export const DEFAULT_CONFLICT_PREVENTION_REPO: ConflictPreventionRepoSettings = 
 /** Canonical string key for a repository path or commonDir in Conflict Prevention settings. */
 export function normalizeConflictRepoKey(repoPath: string): string {
   return repoPath.replace(/\\/g, '/').replace(/\/+$/, '') || '/'
+}
+
+/** Canonical string key for a repository commonDir or path in per-repository alias settings. */
+export const normalizeRepoAliasKey = normalizeConflictRepoKey
+
+/** Normalize per-repository display aliases from disk, trimming values and dropping empty or invalid entries. */
+export function normalizeRepoAliases(raw: unknown): Record<string, string> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  const result: Record<string, string> = {}
+  for (const [rawKey, rawValue] of Object.entries(raw as Record<string, unknown>)) {
+    const trimmedKey = rawKey.trim()
+    if (!trimmedKey || typeof rawValue !== 'string') continue
+    const trimmedValue = rawValue.trim()
+    if (!trimmedValue) continue
+    result[normalizeRepoAliasKey(trimmedKey)] = trimmedValue
+  }
+  return result
+}
+
+/** Read the configured display alias for a repository commonDir, if any. */
+export function repoAliasFor(
+  settings: Pick<AppSettings, 'repoAliases'>,
+  commonDir: string | undefined | null,
+): string | undefined {
+  if (!commonDir) return undefined
+  const value = settings.repoAliases?.[normalizeRepoAliasKey(commonDir)]?.trim()
+  return value || undefined
+}
+
+/** Return an updated `repoAliases` map with `alias` set for `commonDir`, or removed when empty/whitespace. */
+export function setRepoAlias(
+  settings: Pick<AppSettings, 'repoAliases'>,
+  commonDir: string,
+  alias: string,
+): Record<string, string> {
+  const next = normalizeRepoAliases(settings.repoAliases)
+  const trimmedKey = commonDir.trim()
+  if (!trimmedKey) return next
+  const key = normalizeRepoAliasKey(trimmedKey)
+  const trimmed = alias.trim()
+  if (trimmed) next[key] = trimmed
+  else delete next[key]
+  return next
+}
+
+export interface RepoAliasLookup {
+  repoPath: string
+  commonDir?: string | null
+  commonDirs?: Readonly<Record<string, string>>
+  fallbackName?: string | null
+}
+
+/** Return the matching normalized key and alias for a repository, if one is configured. */
+export function findRepoAlias(
+  repoAliases: Readonly<Record<string, string>> | undefined,
+  lookup: Pick<RepoAliasLookup, 'repoPath' | 'commonDir' | 'commonDirs'>,
+): { key: string; alias: string } | null {
+  if (!repoAliases) return null
+  const read = (candidate: string): { key: string; alias: string } | null => {
+    const key = normalizeRepoAliasKey(candidate)
+    const value = repoAliases[key]?.trim()
+    return value ? { key, alias: value } : null
+  }
+  if (lookup.commonDir) return read(lookup.commonDir)
+  const normalizedPath = normalizeRepoAliasKey(lookup.repoPath)
+  const mappedCommonDir = lookup.commonDirs?.[normalizedPath]
+  if (mappedCommonDir) return read(mappedCommonDir)
+  // Fallback for unopened repos before commonDir resolution finishes (or when unavailable on disk).
+  const dotGitKey = normalizedPath === '/' ? '/.git' : `${normalizedPath}/.git`
+  return read(dotGitKey) ?? read(normalizedPath)
+}
+
+/** Resolve the display name for a repository: alias, then stored snapshot/fallback name, then folder name. */
+export function resolveRepoDisplayName(
+  repoAliases: Readonly<Record<string, string>> | undefined,
+  lookup: RepoAliasLookup,
+): string {
+  const matched = findRepoAlias(repoAliases, lookup)
+  if (matched) return matched.alias
+  const fallback = lookup.fallbackName?.trim()
+  if (fallback) return fallback
+  const normalized = normalizeRepoAliasKey(lookup.repoPath)
+  return normalized.split('/').filter(Boolean).at(-1) ?? lookup.repoPath
+}
+
+/** Format a repository tab label, appending the linked worktree name as `name · worktree`. */
+export function formatRepoTabLabel(displayName: string, worktree?: string | null): string {
+  return worktree ? `${displayName} · ${worktree}` : displayName
 }
 
 /** Parse newline-separated base-branch glob patterns from the Preferences textarea. */

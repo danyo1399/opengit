@@ -35,6 +35,7 @@ import {
   Undo2,
 } from 'lucide-react'
 import type { Commit } from '@opengit/core'
+import { formatRepoTabLabel, resolveRepoDisplayName } from '@shared/settings'
 import { CUSTOM_TERMINAL, customTerminalLabel } from '@shared/terminals'
 import type { EditorInfo, LiveServerInfo, TerminalInfo } from '@shared/types'
 import { api } from '@renderer/api/client'
@@ -115,6 +116,7 @@ interface Candidate {
   label: string
   keywords?: string
   hint?: string
+  tip?: string
   icon: LucideIcon
   run: () => void | Promise<unknown>
 }
@@ -376,19 +378,31 @@ function repoCandidates(store: StoreApi<RepoState>): Candidate[] {
 }
 
 /** Favorite and recent repositories, to open in a tab. */
-function repoListCandidates(): Candidate[] {
+function repoListCandidates(
+  repoAliases: Readonly<Record<string, string>>,
+  repoCommonDirs: Readonly<Record<string, string>>,
+): Candidate[] {
   const app = useApp.getState()
   const seen = new Set<string>()
   const repos = [...app.favorites, ...app.recentRepos].filter((repo) => !seen.has(repo.path) && Boolean(seen.add(repo.path)))
   return [
-    ...repos.map((repo) => ({
-      key: `repo:${repo.path}`,
-      group: app.favorites.some((item) => item.path === repo.path) ? 'Favorites' : 'Recent repositories',
-      label: repo.name,
-      hint: repo.path,
-      icon: FolderGit2,
-      run: () => app.openRepo(repo.path),
-    })),
+    ...repos.map((repo) => {
+      const displayName = resolveRepoDisplayName(repoAliases, {
+        repoPath: repo.path,
+        commonDirs: repoCommonDirs,
+        fallbackName: repo.name,
+      })
+      return {
+        key: `repo:${repo.path}`,
+        group: app.favorites.some((item) => item.path === repo.path) ? 'Favorites' : 'Recent repositories',
+        label: displayName,
+        keywords: displayName !== repo.name ? `${repo.name} ${repo.path}` : repo.path,
+        hint: repo.path,
+        tip: repo.path,
+        icon: FolderGit2,
+        run: () => app.openRepo(repo.path),
+      }
+    }),
     { key: 'open', group: 'Commands', label: 'Browse for a repository…', icon: FolderGit2, run: () => void openRepository() },
   ]
 }
@@ -414,27 +428,46 @@ function fileCandidates(store: StoreApi<RepoState>, paths: string[]): Candidate[
 }
 
 /** The open tabs, in the tab bar's order. */
-function tabCandidates(): Candidate[] {
+function tabCandidates(
+  repoAliases: Readonly<Record<string, string>>,
+  repoCommonDirs: Readonly<Record<string, string>>,
+): Candidate[] {
   const app = useApp.getState()
-  return app.tabs.map((tab) => ({
-    key: `tab:${tab.id}`,
-    group: 'Open tabs',
-    label:
-      tab.kind === 'repo'
-        ? tab.worktree
-          ? `${tab.name} · ${tab.worktree}`
-          : tab.name
-        : tab.kind === 'launchpad'
+  return app.tabs.map((tab) => {
+    if (tab.kind === 'repo') {
+      const displayName = resolveRepoDisplayName(repoAliases, {
+        repoPath: tab.repoPath,
+        commonDir: tab.commonDir,
+        commonDirs: repoCommonDirs,
+        fallbackName: tab.name,
+      })
+      const label = formatRepoTabLabel(displayName, tab.worktree)
+      return {
+        key: `tab:${tab.id}`,
+        group: 'Open tabs',
+        label,
+        keywords: displayName !== tab.name ? `${tab.name} ${tab.repoPath}` : tab.repoPath,
+        hint: tab.repoPath,
+        tip: tab.repoPath,
+        icon: tab.worktree ? FolderTree : FolderGit2,
+        run: () => app.activateTab(tab.id),
+      }
+    }
+    return {
+      key: `tab:${tab.id}`,
+      group: 'Open tabs',
+      label:
+        tab.kind === 'launchpad'
           ? 'Launchpad'
           : tab.kind === 'repo-management'
             ? 'Repo Management'
             : tab.kind === 'preferences'
               ? 'Preferences'
               : 'Activity',
-    hint: tab.kind === 'repo' ? tab.repoPath : undefined,
-    icon: tab.kind === 'repo' ? (tab.worktree ? FolderTree : FolderGit2) : PanelTop,
-    run: () => app.activateTab(tab.id),
-  }))
+      icon: PanelTop,
+      run: () => app.activateTab(tab.id),
+    }
+  })
 }
 
 function commitCandidates(store: StoreApi<RepoState>, commits: Commit[]): Candidate[] {
@@ -466,6 +499,8 @@ export function FuzzyFinder() {
       : null,
   )
   const liveServers = useApp((state) => state.liveServers)
+  const repoAliases = useApp((state) => state.settings.repoAliases)
+  const repoCommonDirs = useApp((state) => state.repoCommonDirs)
   const [query, setQuery] = useState('')
   const [commits, setCommits] = useState<Commit[]>([])
   const [files, setFiles] = useState<string[]>([])
@@ -509,11 +544,11 @@ export function FuzzyFinder() {
   }, [open, mode, store])
 
   const base = useMemo(() => {
-    if (mode === 'repos') return repoListCandidates()
-    if (mode === 'tabs') return tabCandidates()
+    if (mode === 'repos') return repoListCandidates(repoAliases, repoCommonDirs)
+    if (mode === 'tabs') return tabCandidates(repoAliases, repoCommonDirs)
     if (mode === 'files') return store ? fileCandidates(store, files) : []
     return [...commands(store, editors, terminals, updateReadyVersion, liveServers), ...(store ? repoCandidates(store) : [])]
-  }, [store, open, mode, files, editors, terminals, updateReadyVersion, liveServers])
+  }, [store, open, mode, files, editors, terminals, updateReadyVersion, liveServers, repoAliases, repoCommonDirs])
 
   // The files of the repository are read each time their list is asked for.
   useEffect(() => {
@@ -650,6 +685,7 @@ export function FuzzyFinder() {
                   role="option"
                   aria-selected={index === active}
                   data-active={index === active}
+                  data-tip={result.candidate.tip}
                   className={cx('og-fuzzy__item', index === active && 'og-fuzzy__item--active')}
                   onMouseEnter={() => setActive(index)}
                   onClick={() => run(result.candidate)}

@@ -214,6 +214,7 @@ function MenuItemRow({
         ref={ref}
         type="button"
         role="menuitem"
+        data-tip={item.tip}
         aria-disabled={item.disabled || undefined}
         aria-haspopup={hasSubmenu || undefined}
         className={cx(

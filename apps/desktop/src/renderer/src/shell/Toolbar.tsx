@@ -27,6 +27,7 @@ import {
 import type { LucideIcon } from 'lucide-react'
 import type { Worktree } from '@opengit/core'
 import type { EditorInfo, TerminalInfo } from '@shared/types'
+import { resolveRepoDisplayName } from '@shared/settings'
 import { CUSTOM_TERMINAL, customTerminalLabel } from '@shared/terminals'
 import { api } from '@renderer/api/client'
 import { useApp } from '@renderer/state/appStore'
@@ -34,7 +35,7 @@ import { addTerminal, checkout, createBranch, forcePush, openBranchCleanup, open
 import { openProposal } from '@renderer/state/actions/github'
 import { undoLast, redoLast } from '@renderer/state/actions/history'
 import { fetch } from '@renderer/state/actions/remote'
-import { cloneRepository, initRepository, openRepository } from '@renderer/state/actions/repository'
+import { cloneRepository, initRepository, openRepository, repoAliasMenuItems } from '@renderer/state/actions/repository'
 import { addWorktree } from '@renderer/state/actions/worktrees'
 import { useForge } from '@renderer/state/forge'
 import { useRepoPullRequests } from '@renderer/state/graphGitHub'
@@ -201,6 +202,7 @@ export function Toolbar() {
   const busy = useApp((state) => state.busy[repoPath])
   const progress = useApp((state) => state.progress[repoPath])
   const recentRepos = useApp((state) => state.recentRepos)
+  const repoCommonDirs = useApp((state) => state.repoCommonDirs)
   const settings = useApp((state) => state.settings)
   const showPreferences = useApp((state) => state.showPreferences)
   const [terminals, setTerminals] = useState<TerminalInfo[]>([])
@@ -293,17 +295,32 @@ export function Toolbar() {
   }, [store, activeOpenPr?.base.ref])
   const isLinkedWorktree = Boolean(info?.isLinkedWorktree)
   const mainRepoPath = info?.mainWorktreePath ?? repoPath
-  const repoName = info?.name ?? baseName(mainRepoPath)
+  const defaultRepoName = info?.name ?? baseName(mainRepoPath)
+  const repoName = resolveRepoDisplayName(settings.repoAliases, {
+    repoPath: mainRepoPath,
+    commonDir: info?.commonDir,
+    commonDirs: repoCommonDirs,
+    fallbackName: defaultRepoName,
+  })
   const worktreeName = baseName(repoPath)
   // In a linked worktree, hide the branch picker when the checked-out branch already has the worktree's name.
   const showBranchPicker = !isLinkedWorktree || (branchName !== '' && branchName !== worktreeName)
 
   const otherRecentRepos = recentRepos.filter((repo) => !samePath(repo.path, mainRepoPath) && !samePath(repo.path, repoPath))
   const repoItems: MenuItem[] = [
+    ...repoAliasMenuItems({ repoPath: mainRepoPath, commonDir: info?.commonDir, fallbackName: defaultRepoName }),
+    { type: 'separator' },
     ...(otherRecentRepos.length > 0 ? [{ type: 'label' as const, label: 'Recent repositories' }] : []),
-    ...otherRecentRepos
-      .slice(0, 10)
-      .map((repo) => ({ label: repo.name, icon: <FolderGit2 />, onSelect: () => void useApp.getState().openRepo(repo.path) })),
+    ...otherRecentRepos.slice(0, 10).map((repo) => ({
+      label: resolveRepoDisplayName(settings.repoAliases, {
+        repoPath: repo.path,
+        commonDirs: repoCommonDirs,
+        fallbackName: repo.name,
+      }),
+      tip: repo.path,
+      icon: <FolderGit2 />,
+      onSelect: () => void useApp.getState().openRepo(repo.path),
+    })),
     ...(otherRecentRepos.length > 0 ? [{ type: 'separator' as const }] : []),
     { label: 'Open repository…', shortcut: shortcutLabel('Mod+O', p), onSelect: () => void openRepository() },
     { label: 'Clone repository…', onSelect: () => void cloneRepository() },

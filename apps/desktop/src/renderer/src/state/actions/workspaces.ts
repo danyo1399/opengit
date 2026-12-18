@@ -1,5 +1,6 @@
 /** Workspaces: named groups of repositories opened together. */
 import type { Workspace } from '@shared/types'
+import { resolveRepoDisplayName } from '@shared/settings'
 import { api } from '@renderer/api/client'
 import { useApp } from '@renderer/state/appStore'
 import { confirm } from '@renderer/ui/confirm'
@@ -12,21 +13,37 @@ interface CandidateRepo {
 }
 
 function workspaceCandidateRepos(extraPaths: readonly string[] = []): CandidateRepo[] {
-  const { tabs, favorites, recentRepos } = useApp.getState()
+  const { tabs, favorites, recentRepos, settings, repoCommonDirs } = useApp.getState()
+  const aliases = settings.repoAliases
   const byPath = new Map<string, CandidateRepo>()
   for (const tab of tabs) {
     if (tab.kind === 'repo') {
       const key = pathKey(tab.repoPath)
-      if (!byPath.has(key)) byPath.set(key, { path: tab.repoPath, name: tab.name })
+      if (!byPath.has(key)) {
+        byPath.set(key, {
+          path: tab.repoPath,
+          name: resolveRepoDisplayName(aliases, { repoPath: tab.repoPath, commonDir: tab.commonDir, commonDirs: repoCommonDirs, fallbackName: tab.name }),
+        })
+      }
     }
   }
   for (const repo of [...favorites, ...recentRepos]) {
     const key = pathKey(repo.path)
-    if (!byPath.has(key)) byPath.set(key, { path: repo.path, name: repo.name })
+    if (!byPath.has(key)) {
+      byPath.set(key, {
+        path: repo.path,
+        name: resolveRepoDisplayName(aliases, { repoPath: repo.path, commonDirs: repoCommonDirs, fallbackName: repo.name }),
+      })
+    }
   }
   for (const repoPath of extraPaths) {
     const key = pathKey(repoPath)
-    if (!byPath.has(key)) byPath.set(key, { path: repoPath, name: lastSegment(repoPath) || repoPath })
+    if (!byPath.has(key)) {
+      byPath.set(key, {
+        path: repoPath,
+        name: resolveRepoDisplayName(aliases, { repoPath, commonDirs: repoCommonDirs, fallbackName: lastSegment(repoPath) || repoPath }),
+      })
+    }
   }
   return [...byPath.values()]
 }

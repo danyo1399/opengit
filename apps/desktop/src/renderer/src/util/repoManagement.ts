@@ -14,6 +14,9 @@ export interface RepoEntry {
   name: string
   tabId?: string
   worktree?: string
+  commonDir?: string
+  /** Underlying snapshot or folder name without alias/worktree formatting, so favoriting never persists an alias. */
+  rawName?: string
 }
 
 export interface WipCounts {

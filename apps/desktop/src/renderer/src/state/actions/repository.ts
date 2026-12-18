@@ -1,14 +1,15 @@
 import { createElement } from 'react'
 import type { StoreApi } from 'zustand'
 import type { OpenTerminalOptions } from '@shared/api'
+import { findRepoAlias, normalizeRepoAliasKey, repoAliasFor, setRepoAlias } from '@shared/settings'
 import { api } from '@renderer/api/client'
 import { RepositoryPicker } from '@renderer/components/github/RepositoryPicker'
-import { useApp } from '@renderer/state/appStore'
+import { useApp, type Tab } from '@renderer/state/appStore'
 import type { RepoState } from '@renderer/state/repoStore'
 import { errorDetail, reportError } from '@renderer/state/run'
-import { toast, useUi } from '@renderer/state/uiStore'
+import { toast, useUi, type MenuItem } from '@renderer/state/uiStore'
 import { prompt } from '@renderer/ui/prompt'
-import { joinPath, repositoryName } from '@renderer/util/paths'
+import { joinPath, lastSegment, repositoryName } from '@renderer/util/paths'
 import { writeClipboardText } from '@renderer/util/clipboard'
 import { toggleTerminal } from './terminal'
 
@@ -154,4 +155,103 @@ export function openInEditor(repoPath: string, editorId?: string, filePath?: str
 export async function copyText(text: string, what: string): Promise<void> {
   await writeClipboardText(text)
   toast('success', `${what} copied`)
+}
+
+export interface RepoAliasTarget {
+  repoPath: string
+  commonDir?: string | null
+  fallbackName?: string | null
+}
+
+async function resolveCommonDirForTarget(target: RepoAliasTarget): Promise<string | null> {
+  if (target.commonDir) return normalizeRepoAliasKey(target.commonDir)
+  const state = useApp.getState()
+  const key = normalizeRepoAliasKey(target.repoPath)
+  const openTab = state.tabs.find(
+    (tab): tab is Extract<Tab, { kind: 'repo' }> => tab.kind === 'repo' && normalizeRepoAliasKey(tab.repoPath) === key,
+  )
+  if (openTab) return normalizeRepoAliasKey(openTab.commonDir)
+  for (const [storePath, store] of Object.entries(state.repoStores)) {
+    if (normalizeRepoAliasKey(storePath) === key) {
+      const storeCommon = store.getState().info?.commonDir
+      if (storeCommon) return normalizeRepoAliasKey(storeCommon)
+    }
+  }
+  const cached = state.repoCommonDirs[key]
+  if (cached) return cached
+  const info = await api.repo.inspect(target.repoPath).catch(() => null)
+  if (!info) return null
+  state.recordRepoCommonDir(target.repoPath, info.commonDir)
+  if (info.mainWorktreePath) state.recordRepoCommonDir(info.mainWorktreePath, info.commonDir)
+  return normalizeRepoAliasKey(info.commonDir)
+}
+
+/** Prompt the user for a custom display alias; clearing the field removes the alias without touching disk. */
+export async function renameRepository(target: RepoAliasTarget): Promise<void> {
+  const state = useApp.getState()
+  const existing = findRepoAlias(state.settings.repoAliases, {
+    repoPath: target.repoPath,
+    commonDir: target.commonDir,
+    commonDirs: state.repoCommonDirs,
+  })
+  const commonDir = (await resolveCommonDirForTarget(target)) ?? existing?.key ?? null
+  if (!commonDir) {
+    toast('error', 'Could not rename repository', `"${target.repoPath}" is not a Git repository.`)
+    return
+  }
+  const latest = useApp.getState()
+  const defaultName = target.fallbackName?.trim() || lastSegment(target.repoPath) || target.repoPath
+  const currentAlias = repoAliasFor(latest.settings, commonDir)
+  const currentDisplayName = currentAlias ?? defaultName
+  const next = await prompt<string>({
+    title: 'Rename repository',
+    description: 'Changes the display name in opengit without renaming the folder on disk. Clear the field to restore the default name.',
+    fields: [
+      {
+        name: 'name',
+        type: 'text',
+        label: 'Display name',
+        value: currentDisplayName,
+        placeholder: defaultName,
+        autoFocus: true,
+        selectOnFocus: true,
+      },
+    ],
+    submitLabel: 'Save',
+    onSubmit: (values) => String(values.name).trim(),
+  })
+  if (next === null || next === currentDisplayName) return
+  const valueToStore = next === defaultName ? '' : next
+  if (!currentAlias && !valueToStore) return
+  const nextAliases = setRepoAlias(useApp.getState().settings, commonDir, valueToStore)
+  await useApp.getState().updateSettings({ repoAliases: nextAliases })
+}
+
+/** Remove any custom display alias for a repository so it falls back to its default name. */
+export async function resetRepositoryAlias(target: RepoAliasTarget): Promise<void> {
+  const state = useApp.getState()
+  const existing = findRepoAlias(state.settings.repoAliases, {
+    repoPath: target.repoPath,
+    commonDir: target.commonDir,
+    commonDirs: state.repoCommonDirs,
+  })
+  if (!existing) return
+  const nextAliases = setRepoAlias(state.settings, existing.key, '')
+  await state.updateSettings({ repoAliases: nextAliases })
+}
+
+/** Menu items for renaming a repository, plus `Reset alias` only when an alias is currently set. */
+export function repoAliasMenuItems(target: RepoAliasTarget): MenuItem[] {
+  const { settings, repoCommonDirs } = useApp.getState()
+  const hasAlias = Boolean(
+    findRepoAlias(settings.repoAliases, {
+      repoPath: target.repoPath,
+      commonDir: target.commonDir,
+      commonDirs: repoCommonDirs,
+    }),
+  )
+  return [
+    { label: 'Rename…', onSelect: () => void renameRepository(target) },
+    ...(hasAlias ? [{ label: 'Reset alias', onSelect: () => void resetRepositoryAlias(target) }] : []),
+  ]
 }

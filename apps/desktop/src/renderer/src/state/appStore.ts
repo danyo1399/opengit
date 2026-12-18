@@ -8,7 +8,7 @@ import type { GitProgress } from '@opengit/core'
 import type { AppInfo, AppSettings, LiveServerInfo, OpenTabs, RecentRepo, RepoChangeReason, RepoInfo, SavedActiveTab, SavedAgentSession, UpdateState, Workspace } from '@shared/types'
 import { parseOpenTabs, snapshotOpenTabs } from '@shared/openTabs'
 import { mergeSavedAgentSessions, pickSurvivingRepoStore, sameSessionPath } from '@shared/savedAgentSessions'
-import { DEFAULT_SETTINGS, mergeSettings, type SettingsPatch } from '@shared/settings'
+import { DEFAULT_SETTINGS, mergeSettings, normalizeRepoAliasKey, type SettingsPatch } from '@shared/settings'
 import { DEFAULT_PROFILE, type ProfileList } from '@shared/profiles'
 import { setGitHubHosts } from '@shared/github'
 import { api, errorMessage } from '@renderer/api/client'
@@ -61,6 +61,8 @@ export interface AppState {
   activeTabId: string | null
   /** Stores of the repositories open in tabs, by repository path. */
   repoStores: Record<string, StoreApi<RepoState>>
+  /** Cached mapping from normalized repository path to normalized Git commonDir (for alias lookup on unopened repos). */
+  repoCommonDirs: Record<string, string>
   /** Paused agent sessions remembered from earlier runs, awaiting lazy resume or dismissal. */
   savedAgentSessions: SavedAgentSession[]
   /** Auto-updater status, progress, and app-wide preference. */
@@ -85,6 +87,10 @@ export interface AppState {
   updateSettings: (patch: SettingsPatch) => Promise<void>
   /** Accept settings pushed from the main process unless this window still has its own saves in flight. */
   receiveSettings: (settings: AppSettings) => void
+  /** Cache the canonical Git commonDir for `repoPath` so alias lookups resolve without extra IPC. */
+  recordRepoCommonDir: (repoPath: string, commonDir: string) => void
+  /** Resolve and cache Git commonDirs for any unopened repository paths not yet known. */
+  ensureRepoCommonDirs: (paths?: readonly string[]) => Promise<void>
   openRepo: (target: string, options?: { activate?: boolean }) => Promise<Tab | null>
   openWorkspace: (workspace: Workspace) => Promise<void>
   closeTab: (id: string) => void
@@ -168,6 +174,18 @@ let pendingSettingsSaves = 0
 let agentSessionsBootstrapped = false
 /** Last JSON written for saved agent sessions, to skip redundant writes. */
 let writtenSavedSessions = ''
+/** Normalized repository paths currently being resolved via `api.repo.commonDirs`. */
+const pendingCommonDirKeys = new Set<string>()
+
+function knownRepoPaths(state: Pick<AppState, 'recentRepos' | 'favorites' | 'workspaces'>): string[] {
+  const paths: string[] = []
+  for (const repo of state.favorites) paths.push(repo.path)
+  for (const repo of state.recentRepos) paths.push(repo.path)
+  for (const workspace of state.workspaces) {
+    for (const repoPath of workspace.repoPaths) paths.push(repoPath)
+  }
+  return paths
+}
 
 /** Extract currently running resumable agent sessions from one repository store. */
 export function liveSessionsOf(repoPath: string, store: StoreApi<RepoState>): SavedAgentSession[] {
@@ -220,6 +238,7 @@ export const useApp = create<AppState>()((set, get) => ({
   preferencesRepoPath: null,
   activityRepoPath: null,
   repoStores: {},
+  repoCommonDirs: {},
   savedAgentSessions: [],
   updateState: { status: 'idle', autoUpdate: true, receiveReleaseCandidates: false },
   busy: {},
@@ -255,6 +274,7 @@ export const useApp = create<AppState>()((set, get) => ({
     const liveServers: Record<string, LiveServerInfo> = {}
     for (const server of liveServersList) liveServers[server.repoPath] = server
     set({ info, settings, recentRepos, workspaces, favorites, profiles, savedAgentSessions, updateState, liveServers })
+    if (Object.keys(settings.repoAliases).length > 0) void get().ensureRepoCommonDirs()
     void api.app.confirmUpdateStartup().catch(() => undefined)
     notifyInitialUpdateState(updateState)
 
@@ -303,6 +323,9 @@ export const useApp = create<AppState>()((set, get) => ({
     applyTheme(optimistic)
     set({ settings: optimistic })
     syncConflictChecks(previous, optimistic, get().repoStores)
+    if (patch.repoAliases !== undefined && Object.keys(optimistic.repoAliases).length > 0) {
+      void get().ensureRepoCommonDirs()
+    }
     pendingSettingsSaves++
     // Saved one at a time and in order, as each keystroke is a save of its own.
     const saved = savingSettings.then(() => api.app.updateSettings(patch))
@@ -331,6 +354,50 @@ export const useApp = create<AppState>()((set, get) => ({
     applyTheme(settings)
     set({ settings })
     syncConflictChecks(previous, settings, get().repoStores)
+    if (Object.keys(settings.repoAliases).length > 0) void get().ensureRepoCommonDirs()
+  },
+
+  recordRepoCommonDir: (repoPath, commonDir) => {
+    const key = normalizeRepoAliasKey(repoPath)
+    const normalizedCommon = normalizeRepoAliasKey(commonDir)
+    set((state) => (state.repoCommonDirs[key] === normalizedCommon ? state : { repoCommonDirs: { ...state.repoCommonDirs, [key]: normalizedCommon } }))
+  },
+
+  ensureRepoCommonDirs: async (paths) => {
+    const state = get()
+    const openKeys = new Set(
+      state.tabs
+        .filter((tab): tab is Extract<Tab, { kind: 'repo' }> => tab.kind === 'repo')
+        .map((tab) => normalizeRepoAliasKey(tab.repoPath)),
+    )
+    const missing = new Map<string, string>()
+    for (const candidate of paths ?? knownRepoPaths(state)) {
+      if (!candidate) continue
+      const key = normalizeRepoAliasKey(candidate)
+      if (openKeys.has(key) || state.repoCommonDirs[key] || pendingCommonDirKeys.has(key) || missing.has(key)) continue
+      missing.set(key, candidate)
+    }
+    if (missing.size === 0) return
+    for (const key of missing.keys()) pendingCommonDirKeys.add(key)
+    try {
+      const resolved = await api.repo.commonDirs([...missing.values()])
+      set((current) => {
+        let next: Record<string, string> | null = null
+        for (const [repoPath, commonDir] of Object.entries(resolved)) {
+          if (!commonDir) continue
+          const key = normalizeRepoAliasKey(repoPath)
+          const normalizedCommon = normalizeRepoAliasKey(commonDir)
+          if ((next ?? current.repoCommonDirs)[key] === normalizedCommon) continue
+          if (!next) next = { ...current.repoCommonDirs }
+          next[key] = normalizedCommon
+        }
+        return next ? { repoCommonDirs: next } : current
+      })
+    } catch {
+      // Alias common-dir lookup is best effort; direct path fallbacks still apply.
+    } finally {
+      for (const key of missing.keys()) pendingCommonDirKeys.delete(key)
+    }
   },
 
   openRepo: async (target, options = {}) => {
@@ -373,10 +440,14 @@ export const useApp = create<AppState>()((set, get) => ({
             ? tab.id
             : current.activeTabId
           : tab.id
+      const normalizedCommon = normalizeRepoAliasKey(commonDir)
+      const nextCommonDirs = { ...current.repoCommonDirs, [normalizeRepoAliasKey(repoPath)]: normalizedCommon }
+      if (info.mainWorktreePath) nextCommonDirs[normalizeRepoAliasKey(info.mainWorktreePath)] = normalizedCommon
       return {
         tabs,
         activeTabId,
         repoStores: { ...current.repoStores, [repoPath]: store },
+        repoCommonDirs: nextCommonDirs,
       }
     })
     adoptWorktreeTerminals(store)
@@ -577,6 +648,7 @@ export const useApp = create<AppState>()((set, get) => ({
   refreshRecents: async () => {
     try {
       set({ recentRepos: await api.app.getRecentRepos() })
+      if (Object.keys(get().settings.repoAliases).length > 0) void get().ensureRepoCommonDirs()
     } catch {
       // Recents are a convenience; ignore failures.
     }
@@ -586,6 +658,7 @@ export const useApp = create<AppState>()((set, get) => ({
     try {
       const favorite = !get().favorites.some((item) => item.path === repo.path)
       set({ favorites: await api.app.setFavorite(repo, favorite) })
+      if (Object.keys(get().settings.repoAliases).length > 0) void get().ensureRepoCommonDirs()
     } catch {
       // Favorites are a convenience; ignore failures.
     }
@@ -602,6 +675,7 @@ export const useApp = create<AppState>()((set, get) => ({
   refreshWorkspaces: async () => {
     try {
       set({ workspaces: await api.app.getWorkspaces() })
+      if (Object.keys(get().settings.repoAliases).length > 0) void get().ensureRepoCommonDirs()
     } catch {
       // Workspaces are a convenience; ignore failures.
     }

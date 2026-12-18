@@ -4,6 +4,7 @@ import { clone, init, isLfsRepo, listWorktrees, openRepo, type Repo } from '@ope
 import type { GitProgress } from '@opengit/core'
 import type { RepoChangeReason, RepoInfo } from '../shared/types'
 import { recordActivityError } from './activity'
+import { pooled } from './concurrency'
 import { logger } from './log'
 
 const log = logger('repos')
@@ -67,6 +68,27 @@ export class RepoManager {
   async resolve(dir: string): Promise<string | null> {
     const repo = await openRepo(dir)
     return repo ? repo.rootDir : null
+  }
+
+  /** Resolve the canonical Git common directory for each path, reusing open handles when available. */
+  async commonDirs(dirs: readonly string[]): Promise<Record<string, string | null>> {
+    const unique = [...new Set(dirs.filter(Boolean))]
+    const result: Record<string, string | null> = {}
+    await pooled(unique, 6, async (dir) => {
+      const key = path.normalize(dir)
+      const cached = this.repos.get(key)
+      if (cached) {
+        result[dir] = cached.commonDir
+        return
+      }
+      try {
+        const repo = await openRepo(dir)
+        result[dir] = repo ? repo.commonDir : null
+      } catch {
+        result[dir] = null
+      }
+    })
+    return result
   }
 
   /** The git handle for a repository, opening it on first use. */

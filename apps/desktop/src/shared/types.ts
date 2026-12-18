@@ -265,6 +265,8 @@ export interface AppSettings {
   predictTargetConflicts: boolean
   /** Per-repository Conflict Prevention overrides (enabled toggle and base-branch glob patterns). */
   conflictPrevention: Record<string, ConflictPreventionRepoSettings>
+  /** Per-repository display aliases, keyed by normalized repository common dir. */
+  repoAliases: Record<string, string>
   /** Experimental feature toggles (all off by default). */
   previewFeatures: PreviewFeatureSettings
   /** Customization of the left side panel's section visibility and order. */

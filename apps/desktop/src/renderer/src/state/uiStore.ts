@@ -6,6 +6,7 @@ import { log } from '@renderer/util/log'
 export interface MenuItem {
   type?: 'item' | 'separator' | 'label'
   label?: string
+  tip?: string
   icon?: ReactNode
   /** Shortcut shown on the right, already formatted for this platform. */
   shortcut?: string

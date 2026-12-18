@@ -36,9 +36,10 @@ import {
   X,
 } from 'lucide-react'
 import type { RecentRepo, Workspace } from '@shared/types'
+import { formatRepoTabLabel, resolveRepoDisplayName } from '@shared/settings'
 import { api, errorMessage } from '@renderer/api/client'
 import { MarkdownView } from '@renderer/components/code/MarkdownView'
-import { cloneRepository, copyText, initRepository, openInEditor, openInTerminal, openRepository, revealInFolder } from '@renderer/state/actions/repository'
+import { cloneRepository, copyText, initRepository, openInEditor, openInTerminal, openRepository, repoAliasMenuItems, revealInFolder } from '@renderer/state/actions/repository'
 import { createWorkspaceDialog, deleteWorkspaceWithConfirm, editWorkspaceDialog, removeRepoFromWorkspace } from '@renderer/state/actions/workspaces'
 import { useApp } from '@renderer/state/appStore'
 import { openContextMenu, openDropdown, toast, type MenuItem } from '@renderer/state/uiStore'
@@ -138,6 +139,8 @@ export function RepoManagementView() {
   const recentRepos = useApp((state) => state.recentRepos)
   const workspaces = useApp((state) => state.workspaces)
   const settings = useApp((state) => state.settings)
+  const repoCommonDirs = useApp((state) => state.repoCommonDirs)
+  const repoAliases = settings.repoAliases
   const { openRepo, closeTab, closeAllRepoTabs, openWorkspace, toggleFavorite, refreshRecents, showPreferences } = useApp.getState()
 
   const [prefs, setPrefs] = useState<RepoMgmtPrefs>(() => loadRepoMgmtPrefs())
@@ -176,35 +179,69 @@ export function RepoManagementView() {
     () =>
       tabs
         .filter((tab): tab is Extract<(typeof tabs)[number], { kind: 'repo' }> => tab.kind === 'repo')
-        .map((tab) => ({
-          path: tab.repoPath,
-          name: tab.worktree ? `${tab.name} · ${tab.worktree}` : tab.name,
-          tabId: tab.id,
-          worktree: tab.worktree,
-        })),
-    [tabs],
+        .map((tab) => {
+          const displayBase = resolveRepoDisplayName(repoAliases, {
+            repoPath: tab.repoPath,
+            commonDir: tab.commonDir,
+            commonDirs: repoCommonDirs,
+            fallbackName: tab.name,
+          })
+          return {
+            path: tab.repoPath,
+            name: formatRepoTabLabel(displayBase, tab.worktree),
+            rawName: tab.name,
+            commonDir: tab.commonDir,
+            tabId: tab.id,
+            worktree: tab.worktree,
+          }
+        }),
+    [tabs, repoAliases, repoCommonDirs],
   )
 
   const favoriteEntries = useMemo<RepoEntry[]>(
-    () => favorites.map((repo) => ({ path: repo.path, name: repo.name })),
-    [favorites],
+    () =>
+      favorites.map((repo) => ({
+        path: repo.path,
+        name: resolveRepoDisplayName(repoAliases, { repoPath: repo.path, commonDirs: repoCommonDirs, fallbackName: repo.name }),
+        rawName: repo.name,
+      })),
+    [favorites, repoAliases, repoCommonDirs],
   )
 
   const recentEntries = useMemo<RepoEntry[]>(
-    () => recentRepos.map((repo) => ({ path: repo.path, name: repo.name })),
-    [recentRepos],
+    () =>
+      recentRepos.map((repo) => ({
+        path: repo.path,
+        name: resolveRepoDisplayName(repoAliases, { repoPath: repo.path, commonDirs: repoCommonDirs, fallbackName: repo.name }),
+        rawName: repo.name,
+      })),
+    [recentRepos, repoAliases, repoCommonDirs],
   )
 
-  const allEntries = useMemo<RepoEntry[]>(
-    () =>
-      buildAllRepositories({
-        open: openEntries,
-        favorites,
-        recents: recentRepos,
-        workspaces,
-      }),
-    [openEntries, favorites, recentRepos, workspaces],
-  )
+  const allEntries = useMemo<RepoEntry[]>(() => {
+    const base = buildAllRepositories({
+      open: openEntries,
+      favorites,
+      recents: recentRepos,
+      workspaces,
+    })
+    return base
+      .map((entry) => {
+        if (entry.tabId) return entry
+        const rawName = entry.rawName ?? entry.name
+        return {
+          ...entry,
+          rawName,
+          name: resolveRepoDisplayName(repoAliases, {
+            repoPath: entry.path,
+            commonDir: entry.commonDir,
+            commonDirs: repoCommonDirs,
+            fallbackName: rawName,
+          }),
+        }
+      })
+      .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }) || a.path.localeCompare(b.path))
+  }, [openEntries, favorites, recentRepos, workspaces, repoAliases, repoCommonDirs])
 
   const sections = useMemo<SectionDef[]>(() => {
     const workspaceSections: SectionDef[] = workspaces.map((workspace) => ({
@@ -214,7 +251,13 @@ export function RepoManagementView() {
       workspace,
       repos: workspace.repoPaths.map((repoPath) => {
         const known = allEntries.find((item) => samePath(item.path, repoPath))
-        return known ?? { path: repoPath, name: repoPath.split(/[\\/]/).filter(Boolean).at(-1) ?? repoPath }
+        if (known) return known
+        const rawName = repoPath.split(/[\\/]/).filter(Boolean).at(-1) ?? repoPath
+        return {
+          path: repoPath,
+          rawName,
+          name: resolveRepoDisplayName(repoAliases, { repoPath, commonDirs: repoCommonDirs, fallbackName: rawName }),
+        }
       }),
     }))
 
@@ -225,7 +268,7 @@ export function RepoManagementView() {
       { id: 'recent', title: 'Recent repositories', selectable: true, repos: recentEntries },
       { id: 'all', title: 'All repositories', selectable: false, repos: allEntries },
     ]
-  }, [openEntries, favoriteEntries, recentEntries, allEntries, workspaces])
+  }, [openEntries, favoriteEntries, recentEntries, allEntries, workspaces, repoAliases, repoCommonDirs])
 
   const hiddenSet = useMemo(() => new Set(prefs.hiddenSections), [prefs.hiddenSections])
   const collapsedSet = useMemo(() => new Set(prefs.collapsedSections), [prefs.collapsedSections])
@@ -332,10 +375,17 @@ export function RepoManagementView() {
     return () => window.removeEventListener('keydown', onKey)
   }, [detailPath])
 
-  const detailRepo = useMemo(
-    () => (detailPath ? allEntries.find((entry) => samePath(entry.path, detailPath)) ?? { path: detailPath, name: detailPath.split(/[\\/]/).filter(Boolean).at(-1) ?? detailPath } : null),
-    [detailPath, allEntries],
-  )
+  const detailRepo = useMemo(() => {
+    if (!detailPath) return null
+    const known = allEntries.find((entry) => samePath(entry.path, detailPath))
+    if (known) return known
+    const rawName = detailPath.split(/[\\/]/).filter(Boolean).at(-1) ?? detailPath
+    return {
+      path: detailPath,
+      rawName,
+      name: resolveRepoDisplayName(repoAliases, { repoPath: detailPath, commonDirs: repoCommonDirs, fallbackName: rawName }),
+    }
+  }, [detailPath, allEntries, repoAliases, repoCommonDirs])
   const detailInspection = detailRepo ? inspections[pathKey(detailRepo.path)] : undefined
   const detailIsFavorite = detailRepo ? favorites.some((item) => samePath(item.path, detailRepo.path)) : false
   const effectiveDrawerWidth = dragDrawerWidth ?? prefs.drawerWidth
@@ -574,7 +624,8 @@ export function RepoManagementView() {
   const repoMenuItems = (entry: RepoEntry, section?: SectionDef): MenuItem[] => {
     const isFav = favorites.some((item) => samePath(item.path, entry.path))
     const info = inspections[pathKey(entry.path)]
-    const repoArg: RecentRepo = { path: entry.path, name: entry.name, lastOpened: Date.now() }
+    const rawName = entry.rawName ?? entry.name
+    const repoArg: RecentRepo = { path: entry.path, name: rawName, lastOpened: Date.now() }
     const items: MenuItem[] = [
       { label: 'Open repository', onSelect: () => void openRepo(entry.path) },
       { label: 'Open in external editor', onSelect: () => openInEditor(entry.path) },
@@ -582,6 +633,8 @@ export function RepoManagementView() {
       { label: 'Reveal in file manager', onSelect: () => revealInFolder(entry.path) },
       { label: 'Copy path', onSelect: () => void copyText(entry.path, 'Path') },
       ...(info?.webUrl ? [{ label: `Open in ${info.forgeName ?? 'browser'}`, onSelect: () => void api.app.openExternal(info.webUrl!) }] : []),
+      { type: 'separator' },
+      ...repoAliasMenuItems({ repoPath: entry.path, commonDir: entry.commonDir, fallbackName: rawName }),
       { type: 'separator' },
       { label: isFav ? 'Remove from favorites' : 'Add to favorites', onSelect: () => void toggleFavorite(repoArg) },
     ]
@@ -982,7 +1035,7 @@ export function RepoManagementView() {
                                     size="sm"
                                     label={`Remove ${entry.name} from favorites`}
                                     tip="Remove from favorites"
-                                    onClick={() => void toggleFavorite({ path: entry.path, name: entry.name, lastOpened: Date.now() })}
+                                    onClick={() => void toggleFavorite({ path: entry.path, name: entry.rawName ?? entry.name, lastOpened: Date.now() })}
                                   />
                                 ) : section.id === 'recent' ? (
                                   <IconButton
@@ -1052,7 +1105,9 @@ export function RepoManagementView() {
           >
           <div className="og-repomgmt__drawer-head">
             <div className="og-repomgmt__drawer-titles">
-              <h2 className="og-truncate">{detailInspection?.fullName || detailRepo.name}</h2>
+              <h2 className="og-truncate" data-tip={detailInspection?.fullName ? undefined : detailRepo.path}>
+                {detailInspection?.fullName || detailRepo.name}
+              </h2>
               <div className="og-repomgmt__drawer-path selectable mono og-truncate" title={detailRepo.path}>
                 {detailRepo.path}
               </div>
@@ -1080,7 +1135,7 @@ export function RepoManagementView() {
               className={cx('og-repomgmt__drawer-star', detailIsFavorite && 'og-repomgmt__drawer-star--on')}
               aria-pressed={detailIsFavorite}
               label={detailIsFavorite ? 'Remove from favorites' : 'Add to favorites'}
-              onClick={() => void toggleFavorite({ path: detailRepo.path, name: detailRepo.name, lastOpened: Date.now() })}
+              onClick={() => void toggleFavorite({ path: detailRepo.path, name: detailRepo.rawName ?? detailRepo.name, lastOpened: Date.now() })}
             />
           </div>
 

@@ -2,6 +2,7 @@ import type { ReactNode } from 'react'
 import { Download, FolderGit2, FolderPlus, Layers, Ellipsis, Star } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import type { RecentRepo } from '@shared/types'
+import { resolveRepoDisplayName } from '@shared/settings'
 import { api } from '@renderer/api/client'
 import { useApp } from '@renderer/state/appStore'
 import { cloneRepository, initRepository, openRepository, revealInFolder } from '@renderer/state/actions'
@@ -54,14 +55,22 @@ function Section({ title, action, children }: { title: string; action?: ReactNod
  */
 function RepoRow({ repo, menu }: { repo: RecentRepo; menu: MenuItem[] }) {
   const favorites = useApp((state) => state.favorites)
+  const repoAliases = useApp((state) => state.settings.repoAliases)
+  const repoCommonDirs = useApp((state) => state.repoCommonDirs)
   const toggleFavorite = useApp((state) => state.toggleFavorite)
   const openRepo = useApp((state) => state.openRepo)
   const favorite = favorites.some((item) => item.path === repo.path)
+  const displayName = resolveRepoDisplayName(repoAliases, {
+    repoPath: repo.path,
+    commonDirs: repoCommonDirs,
+    fallbackName: repo.name,
+  })
   return (
     <li className="og-recent-item" data-repo={repo.path}>
       <button
         type="button"
         className="og-recent"
+        data-tip={repo.path}
         onClick={() => void openRepo(repo.path)}
         onDoubleClick={() => void openRepo(repo.path)}
         onContextMenu={(event) => {
@@ -71,14 +80,14 @@ function RepoRow({ repo, menu }: { repo: RecentRepo; menu: MenuItem[] }) {
       >
         <FolderGit2 className="og-recent__icon" aria-hidden />
         <span className="og-recent__text">
-          <span className="og-recent__name">{repo.name}</span>
+          <span className="og-recent__name">{displayName}</span>
           <span className="og-recent__path">{repo.path}</span>
         </span>
         <Ellipsis className="og-recent__more" aria-hidden />
       </button>
       <IconButton
         icon={Star}
-        label={favorite ? `Remove ${repo.name} from favorites` : `Add ${repo.name} to favorites`}
+        label={favorite ? `Remove ${displayName} from favorites` : `Add ${displayName} to favorites`}
         size="sm"
         className={cx('og-recent__star', favorite && 'og-recent__star--on')}
         aria-pressed={favorite}

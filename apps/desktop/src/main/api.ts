@@ -160,6 +160,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
 
   const repo: RepoApi = {
     inspect: (dir) => repos.inspect(dir),
+    commonDirs: (dirs) => repos.commonDirs(dirs),
     watch: (repoPath) => repos.watch(repoPath),
     unwatch: async (repoPath) => repos.unwatch(repoPath),
     init: (dir, options) => repos.init(dir, options),

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import type { Branch, WorkingTreeStatus } from '@opengit/core'
 import { AlertTriangle, ArrowDownToLine, ArrowUpToLine, CircleDot, FolderGit2, GitPullRequest, RefreshCw } from 'lucide-react'
 import type { Issue, PullRequest, RecentRepo } from '@shared/types'
+import { resolveRepoDisplayName } from '@shared/settings'
 import { api, errorMessage } from '@renderer/api/client'
 import { MyIssuesTab } from '@renderer/components/launchpad/MyIssuesTab'
 import { MyPullRequestsView } from '@renderer/components/launchpad/MyPullRequestsView'
@@ -145,7 +146,14 @@ function PullRequestCard({ pullRequest, repos }: { pullRequest: PullRequest; rep
 
 function RepoTile({ card }: { card: RepoCard }) {
   const openRepo = useApp((state) => state.openRepo)
+  const repoAliases = useApp((state) => state.settings.repoAliases)
+  const repoCommonDirs = useApp((state) => state.repoCommonDirs)
   const repo = card.repo
+  const displayName = resolveRepoDisplayName(repoAliases, {
+    repoPath: repo.path,
+    commonDirs: repoCommonDirs,
+    fallbackName: repo.name,
+  })
   const dirty = card.status ? card.status.files.length : 0
   const conflicts = card.status?.conflictCount ?? 0
   const ahead = card.branch?.ahead ?? 0
@@ -157,6 +165,7 @@ function RepoTile({ card }: { card: RepoCard }) {
       type="button"
       className={cx('og-card og-repotile', conflicts > 0 && 'og-repotile--conflicts')}
       data-testid={`launchpad-repo-${repo.name}`}
+      data-tip={repo.path}
       onClick={() => void openRepo(repo.path)}
       onContextMenu={(event) => {
         event.preventDefault()
@@ -171,7 +180,7 @@ function RepoTile({ card }: { card: RepoCard }) {
     >
       <FolderGit2 className="og-repotile__icon" aria-hidden />
       <span className="og-card__text">
-        <span className="og-repotile__name">{repo.name}</span>
+        <span className="og-repotile__name">{displayName}</span>
         <span className="og-card__meta og-truncate">
           {card.error ? card.error : card.branch ? `${card.branch.name}${card.branch.upstream ? ` → ${card.branch.upstream}` : ''}` : 'Detached HEAD'}
         </span>
