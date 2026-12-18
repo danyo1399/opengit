@@ -2,7 +2,7 @@
 status: implemented
 tags: ["#agents", "#worktrees", "#toolbar", "#popover", "#ux"]
 created: 2026-12-18
-updated: 2026-12-18
+updated: 2026-12-19
 related: [docs/specs/agents-panel-merged-worktree-detection.md, docs/specs/system-notifications-default-off.md]
 ---
 
@@ -36,7 +36,7 @@ As a result, an agent waiting for user approval or a stopped agent with unmerged
 - **FR-2** — The amber indicator dot must remain steady by default when agents need attention, without pulsing.
 - **FR-3** — When at least one agent has been waiting for approval continuously for at least 60 seconds, the indicator dot should escalate to a gentle pulse until no waiting agent meets that threshold.
 - **FR-4** — The global indicator must retain a single Bot icon and must not add a second toolbar icon.
-- **FR-5** — When both the actively running count and the needs-attention count are nonzero, the indicator must display the actively running count normally alongside a smaller superscript amber count for agents needing attention.
+- **FR-5** — When both the actively running count and the needs-attention count are nonzero, the indicator must display both counts in a single inline split pill with an active segment for running agents and an amber segment for agents needing attention.
 - **FR-6** — When only the needs-attention count is nonzero, the indicator's primary badge must display the needs-attention count in amber (never a silent zero).
 - **FR-7** — When both counts are zero, the indicator must display zero in its neutral state.
 - **FR-8** — The indicator's accessible label and tooltip must summarize both states when attention is needed (for example, `"2 agents need attention, 3 working"` when both are nonzero, or `"2 agents need attention — safe to quit"` when no live turn is in progress).

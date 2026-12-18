@@ -90,6 +90,55 @@
   color: var(--warning);
 }
 
+.og-running-agents__btn--split,
+.og-running-agents__btn--split:hover,
+.og-running-agents__btn--split.og-running-agents__btn--open {
+  align-items: stretch;
+  gap: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+.og-running-agents__segment {
+  display: inline-flex;
+  align-items: center;
+  height: 100%;
+  transition:
+    background 0.12s var(--ease),
+    border-color 0.12s var(--ease),
+    color 0.12s var(--ease);
+}
+
+.og-running-agents__segment--active {
+  gap: 5px;
+  padding: 0 7px 0 8px;
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+  border-right: 0;
+  border-radius: 12px 0 0 12px;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.og-running-agents__segment--attention {
+  gap: 4px;
+  padding: 0 8px 0 7px;
+  border: 1px solid color-mix(in srgb, var(--warning) 45%, transparent);
+  border-radius: 0 12px 12px 0;
+  background: color-mix(in srgb, var(--warning) 14%, transparent);
+  color: var(--warning);
+}
+
+.og-running-agents__btn--split:hover .og-running-agents__segment--active,
+.og-running-agents__btn--split.og-running-agents__btn--open .og-running-agents__segment--active {
+  background: color-mix(in srgb, var(--accent) 26%, transparent);
+}
+
+.og-running-agents__btn--split:hover .og-running-agents__segment--attention,
+.og-running-agents__btn--split.og-running-agents__btn--open .og-running-agents__segment--attention {
+  background: color-mix(in srgb, var(--warning) 22%, transparent);
+}
+
 .og-running-agents__dot {
   width: 6px;
   height: 6px;
@@ -98,21 +147,21 @@
   flex: none;
 }
 
-.og-running-agents__btn--active .og-running-agents__dot {
+.og-running-agents__dot--active {
   animation: og-agent-pulse 1.6s ease-in-out infinite;
 }
 
-.og-running-agents__btn--attention .og-running-agents__dot {
+.og-running-agents__dot--attention {
   animation: none;
 }
 
-.og-running-agents__btn--attention-pulse .og-running-agents__dot {
+.og-running-agents__btn--attention-pulse .og-running-agents__dot--attention {
   animation: og-agent-pulse 2.4s ease-in-out infinite;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .og-running-agents__btn--active .og-running-agents__dot,
-  .og-running-agents__btn--attention-pulse .og-running-agents__dot {
+  .og-running-agents__dot--active,
+  .og-running-agents__btn--attention-pulse .og-running-agents__dot--attention {
     animation: none;
   }
 }
@@ -123,36 +172,13 @@
   flex: none;
 }
 
-.og-running-agents__count {
+.og-running-agents__count,
+.og-running-agents__attention-count {
   font-variant-numeric: tabular-nums;
-}
-
-.og-running-agents__btn--active.og-running-agents__btn--attention .og-running-agents__count {
-  color: var(--text);
 }
 
 .og-running-agents__count--attention {
   color: var(--warning);
-}
-
-.og-running-agents__attention-count {
-  position: relative;
-  top: -4px;
-  margin-left: -2px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 13px;
-  height: 13px;
-  padding: 0 3px;
-  border-radius: 7px;
-  border: 1px solid color-mix(in srgb, var(--warning) 55%, transparent);
-  background: color-mix(in srgb, var(--warning) 22%, var(--bg-app));
-  color: var(--warning);
-  font-size: 9px;
-  font-weight: 700;
-  line-height: 1;
-  font-variant-numeric: tabular-nums;
 }
 
 .og-running-agents-popover {

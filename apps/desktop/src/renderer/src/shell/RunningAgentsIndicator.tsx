@@ -85,6 +85,7 @@ export function RunningAgentsIndicator() {
 
   const hasRunning = counts.working > 0
   const hasAttention = counts.attention > 0
+  const isSplit = hasRunning && hasAttention
   const onlyWaiting = !hasRunning && hasAttention && counts.waiting === counts.attention
   const primaryCount = hasRunning ? counts.working : hasAttention ? counts.attention : 0
 
@@ -162,6 +163,7 @@ export function RunningAgentsIndicator() {
           hasRunning && 'og-running-agents__btn--active',
           onlyWaiting && 'og-running-agents__btn--waiting',
           hasAttention && 'og-running-agents__btn--attention',
+          isSplit && 'og-running-agents__btn--split',
           attentionEscalated && 'og-running-agents__btn--attention-pulse',
         )}
         aria-label={summaryLabel}
@@ -181,22 +183,45 @@ export function RunningAgentsIndicator() {
           })
         }}
       >
-        {(hasRunning || hasAttention) && <span className="og-running-agents__dot" aria-hidden />}
-        <Bot className="og-running-agents__icon" aria-hidden />
-        <span
-          className={cx('og-running-agents__count', !hasRunning && hasAttention && 'og-running-agents__count--attention')}
-          data-testid="running-agents-count"
-        >
-          {runningAgentBadgeText(primaryCount)}
-        </span>
-        {hasRunning && hasAttention && (
-          <sup
-            className="og-running-agents__attention-count"
-            data-testid="running-agents-attention-count"
-            aria-hidden
-          >
-            {runningAgentBadgeText(counts.attention)}
-          </sup>
+        {isSplit ? (
+          <>
+            <span className="og-running-agents__segment og-running-agents__segment--active">
+              <span className="og-running-agents__dot og-running-agents__dot--active" aria-hidden />
+              <Bot className="og-running-agents__icon" aria-hidden />
+              <span className="og-running-agents__count" data-testid="running-agents-count">
+                {runningAgentBadgeText(counts.working)}
+              </span>
+            </span>
+            <span className="og-running-agents__segment og-running-agents__segment--attention">
+              <span className="og-running-agents__dot og-running-agents__dot--attention" aria-hidden />
+              <span
+                className="og-running-agents__attention-count"
+                data-testid="running-agents-attention-count"
+                aria-hidden
+              >
+                {runningAgentBadgeText(counts.attention)}
+              </span>
+            </span>
+          </>
+        ) : (
+          <>
+            {(hasRunning || hasAttention) && (
+              <span
+                className={cx(
+                  'og-running-agents__dot',
+                  hasRunning ? 'og-running-agents__dot--active' : 'og-running-agents__dot--attention',
+                )}
+                aria-hidden
+              />
+            )}
+            <Bot className="og-running-agents__icon" aria-hidden />
+            <span
+              className={cx('og-running-agents__count', !hasRunning && hasAttention && 'og-running-agents__count--attention')}
+              data-testid="running-agents-count"
+            >
+              {runningAgentBadgeText(primaryCount)}
+            </span>
+          </>
         )}
       </button>
 

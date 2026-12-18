@@ -163,7 +163,7 @@ describe('global running agents indicator', () => {
     await expect.poll(() => page.getByTestId('toolbar-repository').innerText()).toContain(repoAName)
     await expect.poll(() => page.getByTestId('terminal-panel').isVisible()).toBe(true)
 
-    // 7. Put repo A's terminal agent into waiting-for-approval -> split count (1 running + superscript 1 attention), steady amber.
+    // 7. Put repo A's terminal agent into waiting-for-approval -> split pill (1 running | 1 attention), steady amber.
     await fs.writeFile(path.join(repoADir, 'ask-approval'), '')
     await expect.poll(() => page.getByTestId('agent-session').getAttribute('data-activity'), { timeout: 15_000 }).toBe('waiting')
     await expect.poll(() => indicator.getAttribute('data-attention'), { timeout: 15_000 }).toBe('true')
@@ -198,7 +198,7 @@ describe('global running agents indicator', () => {
     expect(await indicator.getAttribute('data-running')).toBe('true')
     expect(await indicator.getAttribute('data-attention')).toBe('true')
 
-    // 9. Release Agent Chat reply -> running drops to 0, indicator shows amber badge '1' (no superscript), and popover decouples Safe to quit from Needs attention.
+    // 9. Release Agent Chat reply -> running drops to 0, indicator shows amber badge '1' (no split segment), and popover decouples Safe to quit from Needs attention.
     releaseReply()
     await expect.poll(() => indicator.getAttribute('data-running'), { timeout: 15_000 }).toBe('false')
     expect(await indicator.getAttribute('data-count')).toBe('0')
