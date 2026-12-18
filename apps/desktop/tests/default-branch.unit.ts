@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { Branch, GitflowConfig, Ref, Remote } from '@opengit/core'
-import { defaultBranchName, describeDefaultBranch, remoteHeadBranch } from '../src/shared/defaultBranch'
+import { defaultBranchName, describeDefaultBranch, remoteHeadBranch, resolveDefaultBranchCheckout } from '../src/shared/defaultBranch'
 
 vi.mock('@renderer/state/appStore', () => ({ useApp: { getState: () => ({ settings: { ai: {} } }) } }))
 vi.mock('@renderer/state/forge', () => ({ forgeOf: vi.fn(), isGitHub: vi.fn(() => false) }))
@@ -259,5 +259,128 @@ describe('resolvePullRequestBaseBranch', () => {
         override: 'stale',
       }).defaultBranch,
     ).toBe('main')
+  })
+})
+
+describe('resolveDefaultBranchCheckout', () => {
+  it('resolves the checkout holding the default branch and marks whether it is the current checkout', () => {
+    const source = {
+      branches: [local('main'), local('feat/demo'), tracking('origin', 'main')],
+      refs: [remoteHead('origin', 'sha-main', 'main')],
+      remotes: [remoteInfo('origin', true)],
+      gitflow: null,
+      defaultBranchOverride: null,
+    }
+    const worktrees = [
+      { path: '/repo', name: 'repo', branch: 'main', isMain: true, isBare: false, prunable: false },
+      { path: '/repo-wt', name: 'repo-wt', branch: 'feat/demo', isMain: false, isBare: false, prunable: false },
+    ]
+
+    expect(resolveDefaultBranchCheckout(source, worktrees, '/repo-wt')).toEqual({
+      branch: 'main',
+      source: 'remote-head',
+      checkout: worktrees[0],
+      isCurrent: false,
+    })
+
+    expect(resolveDefaultBranchCheckout(source, worktrees, '/repo/')).toEqual({
+      branch: 'main',
+      source: 'remote-head',
+      checkout: worktrees[0],
+      isCurrent: true,
+    })
+  })
+
+  it('honors opengit.defaultBranch override even when the overridden branch is in a linked worktree', () => {
+    const source = {
+      branches: [local('main'), local('develop'), local('feat/demo')],
+      refs: [remoteHead('origin', 'sha-main', 'main')],
+      remotes: [remoteInfo('origin', true)],
+      gitflow: null,
+      defaultBranchOverride: 'develop',
+    }
+    const worktrees = [
+      { path: '/repo', name: 'repo', branch: 'main', isMain: true, isBare: false, prunable: false },
+      { path: '/repo-dev', name: 'repo-dev', branch: 'develop', isMain: false, isBare: false, prunable: false },
+      { path: '/repo-feat', name: 'repo-feat', branch: 'feat/demo', isMain: false, isBare: false, prunable: false },
+    ]
+
+    expect(resolveDefaultBranchCheckout(source, worktrees, '/repo-feat')).toEqual({
+      branch: 'develop',
+      source: 'override',
+      checkout: worktrees[1],
+      isCurrent: false,
+    })
+    expect(resolveDefaultBranchCheckout(source, worktrees, '/repo')).toEqual({
+      branch: 'develop',
+      source: 'override',
+      checkout: worktrees[1],
+      isCurrent: false,
+    })
+  })
+
+  it('falls back cleanly on a stale override and returns null checkout when default branch is not checked out or remote-only', () => {
+    const worktrees = [
+      { path: '/repo', name: 'repo', branch: 'main', isMain: true, isBare: false, prunable: false },
+      { path: '/repo-feat', name: 'repo-feat', branch: 'feat/demo', isMain: false, isBare: false, prunable: false },
+      { path: '/repo-gone', name: 'repo-gone', branch: 'develop', isMain: false, isBare: false, prunable: true },
+    ]
+
+    // Stale override falls back to main checkout.
+    expect(
+      resolveDefaultBranchCheckout(
+        {
+          branches: [local('main'), local('feat/demo')],
+          refs: [],
+          gitflow: null,
+          defaultBranchOverride: 'deleted-branch',
+        },
+        worktrees,
+        '/repo-feat',
+      ),
+    ).toEqual({
+      branch: 'main',
+      source: 'fallback',
+      checkout: worktrees[0],
+      isCurrent: false,
+    })
+
+    // Valid local override whose only matching worktree is prunable returns checkout: null (never matches main).
+    expect(
+      resolveDefaultBranchCheckout(
+        {
+          branches: [local('main'), local('develop'), local('feat/demo')],
+          refs: [],
+          gitflow: null,
+          defaultBranchOverride: 'develop',
+        },
+        worktrees,
+        '/repo-feat',
+      ),
+    ).toEqual({
+      branch: 'develop',
+      source: 'override',
+      checkout: null,
+      isCurrent: false,
+    })
+
+    // Remote-only override does not falsely resolve to the main worktree.
+    expect(
+      resolveDefaultBranchCheckout(
+        {
+          branches: [local('main'), tracking('origin', 'trunk')],
+          refs: [],
+          gitflow: null,
+          defaultBranchOverride: 'trunk',
+        },
+        worktrees,
+        '/repo-feat',
+      ),
+    ).toEqual({
+      branch: 'origin/trunk',
+      source: 'override',
+      checkout: null,
+      isCurrent: false,
+    })
   })
 })

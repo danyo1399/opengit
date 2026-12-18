@@ -195,3 +195,58 @@ export function describeDefaultBranch({
     autoSource,
   }
 }
+
+/** Minimal worktree/checkout shape needed to locate which live checkout holds the default branch. */
+export interface DefaultBranchCheckoutCandidate {
+  path: string
+  name?: string
+  branch?: string
+  isMain?: boolean
+  isBare?: boolean
+  prunable?: boolean
+  missing?: boolean
+}
+
+/** Result of resolving the repository's default branch to a live checkout worktree. */
+export interface DefaultBranchCheckoutResolution<T extends DefaultBranchCheckoutCandidate = DefaultBranchCheckoutCandidate> {
+  /** Effective default branch name (honoring `opengit.defaultBranch`), if one could be resolved. */
+  branch: string | undefined
+  /** Which source produced `branch`. */
+  source: DefaultBranchSourceKind
+  /** Live checkout currently holding `branch`, or null when no live checkout has it checked out. */
+  checkout: T | null
+  /** True when `checkout` is the same path as `currentCwd`. */
+  isCurrent: boolean
+}
+
+function normalizePathKey(value: string): string {
+  return value.replace(/\\/g, '/').replace(/\/+$/, '') || '/'
+}
+
+/**
+ * Resolve which live checkout currently holds the repository's default branch,
+ * honoring `opengit.defaultBranch` and the existing automatic default-branch precedence.
+ */
+export function resolveDefaultBranchCheckout<T extends DefaultBranchCheckoutCandidate>(
+  source: DefaultBranchSource,
+  checkouts: readonly T[],
+  currentCwd: string,
+): DefaultBranchCheckoutResolution<T> {
+  const resolved = describeDefaultBranch(source)
+  if (!resolved.branch) {
+    return { branch: undefined, source: resolved.source, checkout: null, isCurrent: false }
+  }
+  const localMatch = (source.branches ?? []).find((branch) => branch.isLocal && branch.name === resolved.branch)
+  if (!localMatch) {
+    return { branch: resolved.branch, source: resolved.source, checkout: null, isCurrent: false }
+  }
+  const live = checkouts.filter((item) => !item.isBare && !item.prunable && !item.missing && item.branch === localMatch.name)
+  const checkout = live.find((item) => item.isMain) ?? live[0] ?? null
+  const isCurrent = checkout ? normalizePathKey(checkout.path) === normalizePathKey(currentCwd) : false
+  return {
+    branch: localMatch.name,
+    source: resolved.source,
+    checkout,
+    isCurrent,
+  }
+}

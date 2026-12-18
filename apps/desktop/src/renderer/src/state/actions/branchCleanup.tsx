@@ -205,6 +205,9 @@ export async function deleteMergedBranches(
   const removedWorktrees: MergedBranchCandidate[] = []
   const failed: { branch: MergedBranchCandidate; error: string }[] = []
 
+  const state = store.getState()
+  const mainCwd = state.worktrees?.find((wt) => wt.isMain)?.path ?? state.info?.mainWorktreePath ?? path
+
   for (const item of localItems) {
     try {
       if (item.worktreePath) {
@@ -217,7 +220,11 @@ export async function deleteMergedBranches(
           if (closedSessions.length > 0) useApp.getState().preserveSavedAgentSessions?.(closedSessions)
           throw error
         }
-        await cleanupRemovedWorktree(item.worktreePath)
+        await cleanupRemovedWorktree(item.worktreePath, {
+          mainCwd,
+          branch: item.name,
+          ...(item.worktreeName ? { worktreeName: item.worktreeName } : {}),
+        })
         removedWorktrees.push(item)
       }
       await api.git.deleteBranch(path, item.name, { force: true })

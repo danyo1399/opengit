@@ -5,6 +5,7 @@
  */
 import { useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent, type MouseEvent as ReactMouseEvent } from 'react'
 import {
+  Archive,
   ArrowDown,
   Bot,
   Check,
@@ -19,6 +20,7 @@ import {
   FolderTree,
   GitBranch,
   GitCommitHorizontal,
+  GitFork,
   LoaderCircle,
   Maximize2,
   PanelLeft,
@@ -54,6 +56,7 @@ import { cx } from '@renderer/util/cx'
 import { samePath } from '@renderer/util/paths'
 import {
   applyAgentChatEvent,
+  describeChatCheckout,
   forkedSessionTitle,
   formatElapsed,
   gitContextKey,
@@ -70,6 +73,7 @@ import {
   type AgentTranscript,
   type AgentTranscriptItem,
 } from '@shared/agentChat'
+import { resolveDefaultBranchCheckout } from '@shared/defaultBranch'
 import {
   AI_REASONING_EFFORT_LABELS,
   clampReasoningEffort,
@@ -422,6 +426,7 @@ function Item({
 export function AgentChatView({ onClose }: { onClose: () => void }) {
   const store = useRepoStore()
   const repoPath = useRepo((state) => state.path)
+  const info = useRepo((state) => state.info)
   const gitContext = useRepo((state) => state.chatContext)
   const sentChatContextKeys = useRepo((state) => state.sentChatContextKeys)
   const activeChatSessionId = useRepo((state) => state.activeChatSessionId)
@@ -437,6 +442,10 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
   const clearChatContext = useRepo((state) => state.clearChatContext)
   const clearUnsentChatContext = useRepo((state) => state.clearUnsentChatContext)
   const branches = useRepo((state) => state.branches)
+  const refs = useRepo((state) => state.refs)
+  const remotes = useRepo((state) => state.remotes)
+  const gitflow = useRepo((state) => state.gitflow)
+  const defaultBranchOverride = useRepo((state) => state.defaultBranchOverride)
   const tags = useRepo((state) => state.tags)
   const commits = useRepo((state) => state.commits)
   const worktrees = useRepo((state) => state.worktrees)
@@ -621,10 +630,30 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
             unread: match.unread,
             model: match.model ?? prev.model,
             reasoningEffort: match.reasoningEffort ?? prev.reasoningEffort,
+            detached: match.detached,
           }
         : prev,
     )
   })
+
+  const currentWorktree = worktrees.find((worktree) => !worktree.isBare && samePath(worktree.path, repoPath))
+  const isLinkedWorktree = currentWorktree ? !currentWorktree.isMain : Boolean(info?.isLinkedWorktree)
+  const checkoutContext = describeChatCheckout({
+    path: repoPath,
+    isLinkedWorktree,
+    head: status?.head ?? null,
+    worktreeBranch: currentWorktree?.branch,
+    worktreeSha: currentWorktree?.sha,
+  })
+  const defaultBranchResolution = resolveDefaultBranchCheckout(
+    { branches, refs, remotes, gitflow, defaultBranchOverride },
+    worktrees,
+    repoPath,
+  )
+
+  const activeSummary = activeChatSessionId ? sessions.find((item) => item.id === activeChatSessionId) : undefined
+  const activeDetached = session && session.id === activeChatSessionId ? session.detached : activeSummary?.detached
+  const isDetached = Boolean(activeDetached)
 
   const activeModel = session ? session.model : (draftModel ?? defaultModel)
   const availableModels = session ? session.models : models
@@ -633,7 +662,7 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
     session ? (session.reasoningEffort ?? defaultReasoningEffort) : (draftReasoningEffort ?? defaultReasoningEffort),
     supportedReasoningEfforts,
   )
-  const inputEnabled = listLoaded && !!activeModel
+  const inputEnabled = listLoaded && !!activeModel && !isDetached
   const unsentGitContext = unsentChatContext(gitContext, sentChatContextKeys)
 
   // Focus the composer input when agent chat is opened or a focus request arrives.
@@ -1099,35 +1128,83 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
     try {
       await api.chat.delete(repoPath, sessionId)
       dropChatSessionContext(sessionId)
+      if (activeSessionIdRef.current === sessionId) {
+        activeSessionIdRef.current = null
+        setActiveChatSession(null)
+      }
     } catch (cause) {
       toast('error', 'The session could not be deleted', errorMessage(cause))
     }
   }
 
+  /** Activate or open `targetCwd`'s repository tab and return its store. */
+  const openWorkspaceStore = async (targetCwd: string) => {
+    const app = useApp.getState()
+    const tab = app.tabs.find((item) => item.kind === 'repo' && samePath(item.repoPath, targetCwd))
+    if (tab) app.activateTab(tab.id)
+    const openedTab = tab ?? (await app.openRepo(targetCwd))
+    if (!openedTab || openedTab.kind !== 'repo') return null
+    const stores = useApp.getState().repoStores
+    return (
+      stores[openedTab.repoPath] ??
+      Object.entries(stores).find(([storePath]) => samePath(storePath, openedTab.repoPath) || samePath(storePath, targetCwd))?.[1] ??
+      null
+    )
+  }
+
+  /** Fork `sessionId` directly into `targetCwd`, switch to that checkout, and open the new fork. */
+  const forkIntoCheckout = async (sessionId: string, targetCwd: string, title?: string): Promise<boolean> => {
+    let forked: AgentSessionSummary
+    try {
+      forked = await api.chat.fork(repoPath, sessionId, {
+        cwd: targetCwd,
+        ...(title ? { title } : {}),
+      })
+    } catch (cause) {
+      toast('error', 'The session could not be forked', errorMessage(cause))
+      return false
+    }
+    toast('success', 'Session forked', forked.title)
+    const target = await openWorkspaceStore(forked.cwd)
+    target?.getState().openChatSession(forked.id)
+    return true
+  }
+
   /** Copy a session's history into a workspace of the user's choosing, and show it there. */
-  const forkSession = async (sessionId: string) => {
+  const forkSession = async (sessionId: string, preferredWorkspace?: string) => {
     const source = sessions.find((item) => item.id === sessionId)
     if (!source) return
     const checkouts = await api.git.checkouts(repoPath).catch(() => [])
     const openable = checkouts.filter((checkout) => !checkout.missing)
+    const defaultCheckoutPath = defaultBranchResolution.checkout?.path
     const workspaces =
       openable.length > 0
-        ? openable.map((checkout) => ({
-            value: checkout.path,
-            label: `${checkout.name}${checkout.branch && checkout.branch !== checkout.name ? ` (${checkout.branch})` : ''}${checkout.isMain ? ' · main checkout' : ''}`,
-          }))
+        ? openable.map((checkout) => {
+            const isDefault = Boolean(defaultCheckoutPath && samePath(checkout.path, defaultCheckoutPath))
+            return {
+              value: checkout.path,
+              label: `${checkout.name}${checkout.branch && checkout.branch !== checkout.name ? ` (${checkout.branch})` : ''}${checkout.isMain ? ' · main checkout' : ''}${isDefault ? ' · default branch' : ''}`,
+            }
+          })
         : [{ value: repoPath, label: repoPath.split(/[\\/]/).pop() || repoPath }]
+    const preferred = preferredWorkspace ? workspaces.find((workspace) => samePath(workspace.value, preferredWorkspace)) : undefined
+    const defaultOption =
+      source.detached && defaultCheckoutPath
+        ? workspaces.find((workspace) => samePath(workspace.value, defaultCheckoutPath))
+        : undefined
     const here = workspaces.find((workspace) => samePath(workspace.value, repoPath))
     const chosen = await prompt<{ workspace: string; title: string }>({
-      title: 'Fork session',
-      description: 'The fork starts with this session’s history, in the workspace you pick. The session it came from is left as it is.',
+      title: source.detached ? 'Fork detached session to a live checkout' : 'Fork session',
+      description: source.detached
+        ? 'Start a new live session from this archived transcript in the checkout you pick.'
+        : 'The fork starts with this session’s history, in the workspace you pick. The session it came from is left as it is.',
       width: 'sm',
       fields: [
         {
           name: 'workspace',
           type: 'select',
           label: 'Workspace',
-          value: here?.value ?? workspaces[0].value,
+          value: preferred?.value ?? defaultOption?.value ?? here?.value ?? workspaces[0].value,
           options: workspaces,
           filterable: true,
           filterPlaceholder: 'Find a workspace…',
@@ -1144,30 +1221,36 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
       onSubmit: (values) => ({ workspace: String(values.workspace), title: String(values.title).trim() }),
     })
     if (!chosen) return
-    let forked: AgentSessionSummary
-    try {
-      forked = await api.chat.fork(repoPath, sessionId, {
-        cwd: chosen.workspace,
-        ...(chosen.title ? { title: chosen.title } : {}),
-      })
-    } catch (cause) {
-      toast('error', 'The session could not be forked', errorMessage(cause))
-      return
-    }
-    toast('success', 'Session forked', forked.title)
-    const app = useApp.getState()
-    const tab = app.tabs.find((item) => item.kind === 'repo' && samePath(item.repoPath, forked.cwd))
-    if (tab) app.activateTab(tab.id)
-    const openedTab = tab ?? (await app.openRepo(forked.cwd))
-    if (!openedTab || openedTab.kind !== 'repo') return
-    const stores = useApp.getState().repoStores
-    const target =
-      stores[openedTab.repoPath] ??
-      Object.entries(stores).find(([storePath]) => samePath(storePath, openedTab.repoPath) || samePath(storePath, forked.cwd))?.[1]
-    target?.getState().openChatSession(forked.id)
+    await forkIntoCheckout(sessionId, chosen.workspace, chosen.title || undefined)
   }
 
-  const activeSummary = activeChatSessionId ? sessions.find((item) => item.id === activeChatSessionId) : undefined
+  const hasActiveCommittedSession = Boolean(
+    activeChatSessionId && ((session && session.id === activeChatSessionId) || activeSummary),
+  )
+
+  /** Explicitly start a new chat or fork the open session in the checkout holding the resolved default branch. */
+  const runInDefaultBranchCheckout = async () => {
+    const targetCheckout = defaultBranchResolution.checkout
+    if (!targetCheckout) return
+    if (hasActiveCommittedSession && activeChatSessionId) {
+      if (busy) return
+      await forkIntoCheckout(activeChatSessionId, targetCheckout.path)
+      return
+    }
+    const target = await openWorkspaceStore(targetCheckout.path)
+    if (!target) return
+    if (draft.trim() || unsentGitContext.length > 0) {
+      const movedText = draft
+      const movedContext = [...unsentGitContext]
+      setDraft('')
+      clearUnsentChatContext()
+      target.getState().startAgentChat({ text: movedText, context: movedContext, autoSend: false })
+    } else {
+      target.getState().setActiveChatSession(null)
+      target.getState().toggleChat(true)
+    }
+  }
+
   const activeSwitcherInfo =
     session && session.id === activeChatSessionId
       ? {
@@ -1176,6 +1259,7 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
           busy,
           waitingApproval: transcript ? hasPendingApproval(transcript) : false,
           model: session.model,
+          detached: session.detached,
         }
       : activeSummary
         ? {
@@ -1184,9 +1268,25 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
             busy: activeSummary.busy,
             waitingApproval: activeSummary.waitingApproval,
             model: activeSummary.model,
+            detached: activeSummary.detached,
           }
         : null
   const showHomeSessionsList = !activeChatSessionId && !chatSessionsSidebar && sessions.length > 0
+  const showDefaultBranchAction =
+    Boolean(defaultBranchResolution.branch) &&
+    ((Boolean(defaultBranchResolution.checkout) && !defaultBranchResolution.isCurrent) ||
+      (isLinkedWorktree && !defaultBranchResolution.checkout && checkoutContext.branchLabel !== defaultBranchResolution.branch))
+  const defaultBranchActionDisabled = !defaultBranchResolution.checkout || (hasActiveCommittedSession && busy)
+  const defaultBranchActionLabel = hasActiveCommittedSession
+    ? `Fork to ${defaultBranchResolution.branch}`
+    : `Run in ${defaultBranchResolution.branch}`
+  const defaultBranchActionTip = !defaultBranchResolution.checkout
+    ? `Default branch "${defaultBranchResolution.branch}" is not checked out in any worktree`
+    : hasActiveCommittedSession && busy
+      ? `Stop the run before forking this session to "${defaultBranchResolution.branch}"`
+      : hasActiveCommittedSession
+        ? `Fork this session into the "${defaultBranchResolution.branch}" checkout\n${defaultBranchResolution.checkout.path}`
+        : `Start a new chat in the "${defaultBranchResolution.branch}" checkout\n${defaultBranchResolution.checkout.path}`
 
   return (
     <div
@@ -1197,52 +1297,90 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
       }}
     >
       <header className="og-chat__header">
-        <span className="og-chat__title">
-          <Bot className="og-btn__icon" aria-hidden />
-          Agent chat
-        </span>
-        <div className="og-chat__header-actions">
-          <button
-            type="button"
-            className={cx('og-chip', 'og-chat__minimal-toggle', chatMinimalView && 'og-chip--active')}
-            aria-pressed={chatMinimalView}
-            data-tip={
-              chatMinimalView
-                ? 'Minimal view is on: showing only the current step. Click to show all thinking and tool calls.'
-                : 'Minimal view: hide previous thinking and tool calls, showing only the current step.'
-            }
-            data-testid="chat-minimal-toggle"
-            onClick={() => void updateSettings({ agents: { chatMinimalView: !chatMinimalView } })}
+        <div className="og-chat__header-top">
+          <span className="og-chat__title">
+            <Bot className="og-btn__icon" aria-hidden />
+            Agent chat
+          </span>
+          <div className="og-chat__header-actions">
+            <button
+              type="button"
+              className={cx('og-chip', 'og-chat__minimal-toggle', chatMinimalView && 'og-chip--active')}
+              aria-pressed={chatMinimalView}
+              data-tip={
+                chatMinimalView
+                  ? 'Minimal view is on: showing only the current step. Click to show all thinking and tool calls.'
+                  : 'Minimal view: hide previous thinking and tool calls, showing only the current step.'
+              }
+              data-testid="chat-minimal-toggle"
+              onClick={() => void updateSettings({ agents: { chatMinimalView: !chatMinimalView } })}
+            >
+              Minimal
+            </button>
+            <IconButton
+              icon={PanelLeft}
+              label="Toggle sessions sidebar"
+              tip={chatSessionsSidebar ? 'Hide sessions sidebar' : 'Show sessions sidebar'}
+              size="sm"
+              active={chatSessionsSidebar}
+              aria-pressed={chatSessionsSidebar}
+              onClick={() => void updateSettings({ agents: { chatSessionsSidebar: !chatSessionsSidebar } })}
+              data-testid="chat-sessions-sidebar-toggle"
+            />
+            <IconButton
+              icon={Settings}
+              label="AI settings"
+              tip="Configure AI providers and models"
+              size="sm"
+              onClick={() => showPreferences('ai')}
+              data-testid="chat-settings"
+            />
+            <IconButton
+              icon={SquarePen}
+              label="New chat"
+              tip="Start a new chat"
+              size="sm"
+              onClick={startNewSession}
+              data-testid="chat-new"
+            />
+            <IconButton icon={X} label="Close chat" tip="Close chat" size="sm" onClick={onClose} data-testid="chat-close" />
+          </div>
+        </div>
+        <div className="og-chat__header-context">
+          <span
+            className={cx(
+              'og-chat__checkout-chip',
+              checkoutContext.kind === 'worktree' ? 'og-chat__checkout-chip--worktree' : 'og-chat__checkout-chip--main',
+            )}
+            data-testid="chat-checkout-chip"
+            data-checkout-kind={checkoutContext.kind}
+            data-checkout-path={checkoutContext.path}
+            data-tip={checkoutContext.tooltip}
           >
-            Minimal
-          </button>
-          <IconButton
-            icon={PanelLeft}
-            label="Toggle sessions sidebar"
-            tip={chatSessionsSidebar ? 'Hide sessions sidebar' : 'Show sessions sidebar'}
-            size="sm"
-            active={chatSessionsSidebar}
-            aria-pressed={chatSessionsSidebar}
-            onClick={() => void updateSettings({ agents: { chatSessionsSidebar: !chatSessionsSidebar } })}
-            data-testid="chat-sessions-sidebar-toggle"
-          />
-          <IconButton
-            icon={Settings}
-            label="AI settings"
-            tip="Configure AI providers and models"
-            size="sm"
-            onClick={() => showPreferences('ai')}
-            data-testid="chat-settings"
-          />
-          <IconButton
-            icon={SquarePen}
-            label="New chat"
-            tip="Start a new chat"
-            size="sm"
-            onClick={startNewSession}
-            data-testid="chat-new"
-          />
-          <IconButton icon={X} label="Close chat" tip="Close chat" size="sm" onClick={onClose} data-testid="chat-close" />
+            {checkoutContext.kind === 'worktree' ? (
+              <FolderTree className="og-btn__icon" aria-hidden />
+            ) : (
+              <GitBranch className="og-btn__icon" aria-hidden />
+            )}
+            <span className="og-chat__checkout-branch">{checkoutContext.branchLabel}</span>
+            <span className="og-chat__checkout-sep" aria-hidden>
+              ·
+            </span>
+            <span className="og-chat__checkout-kind">{checkoutContext.kindLabel}</span>
+          </span>
+          {showDefaultBranchAction && (
+            <button
+              type="button"
+              className="og-chat__default-action"
+              disabled={defaultBranchActionDisabled}
+              data-testid="chat-default-branch-action"
+              data-tip={defaultBranchActionTip}
+              onClick={() => void runInDefaultBranchCheckout()}
+            >
+              {hasActiveCommittedSession ? <GitFork className="og-btn__icon" aria-hidden /> : <GitBranch className="og-btn__icon" aria-hidden />}
+              <span className="og-chat__default-action-label">{defaultBranchActionLabel}</span>
+            </button>
+          )}
         </div>
       </header>
       <div className={cx('og-chat__workspace', chatSessionsSidebar && 'og-chat__workspace--split')}>
@@ -1282,7 +1420,7 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
                 aria-label="Model"
                 data-testid="chat-model"
                 value={activeModel ? modelRefKey(activeModel) : ''}
-                disabled={busy || !hasModels}
+                disabled={busy || isDetached || !hasModels}
                 onChange={(event) => {
                   const ref = parseModelRefKey(event.target.value)
                   if (!ref) return
@@ -1313,7 +1451,7 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
                 data-testid="chat-reasoning"
                 data-tip="Reasoning effort for this chat session"
                 value={activeReasoningEffort}
-                disabled={busy || supportedReasoningEfforts.length <= 1}
+                disabled={busy || isDetached || supportedReasoningEfforts.length <= 1}
                 onChange={(event) => {
                   const next = validReasoningEffort(event.target.value)
                   if (!next) return
@@ -1487,142 +1625,194 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
                 </div>
               </section>
             )}
-            <ChatContextBar
-              items={gitContext}
-              sentKeys={sentChatContextKeys}
-              onRemove={removeChatContext}
-              onClear={clearUnsentChatContext}
-            />
-            <form
-              className={cx('og-chat__composer', dropping && 'og-chat__composer--dropping')}
-              data-testid="chat-composer"
-              onSubmit={(event) => {
-                event.preventDefault()
-                void send()
-              }}
-              onDragOver={(event) => {
-                if (!listLoaded || !activeModel || !event.dataTransfer.types.includes('Files')) return
-                event.preventDefault()
-                event.dataTransfer.dropEffect = 'copy'
-                setDropping(true)
-              }}
-              onDragLeave={(event) => {
-                if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDropping(false)
-              }}
-              onDrop={(event) => {
-                setDropping(false)
-                if (!listLoaded || !activeModel || !event.dataTransfer.files.length) return
-                event.preventDefault()
-                attachFiles([...event.dataTransfer.files])
-              }}
-            >
-              {attached.length > 0 && (
-                <div className="og-chat__attachments og-chat__attachments--pending" data-testid="chat-attachments">
-                  {attached.map((item) =>
-                    item.preview ? (
-                      <span
-                        key={item.key}
-                        className="og-chat__chip og-chat__chip--image og-chat__chip--previewable"
-                        title={'path' in item.attachment ? item.attachment.path : item.name}
-                      >
-                        <button
-                          type="button"
-                          className="og-chat__chip-preview"
-                          aria-label={`Preview ${item.name}`}
-                          data-tip={`Preview ${item.name}`}
-                          data-testid="chat-attachment-preview"
-                          onClick={() => setImagePreview({ kind: 'pending', key: item.key })}
-                        >
-                          <img className="og-chat__chip-thumb" src={item.preview} alt="" />
-                          <span className="og-chat__chip-name">{item.name}</span>
-                        </button>
-                        <button type="button" className="og-chat__chip-remove" aria-label={`Take off ${item.name}`} onClick={() => detach(item.key)}>
-                          <X aria-hidden />
-                        </button>
-                      </span>
-                    ) : (
-                      <span key={item.key} className="og-chat__chip" title={'path' in item.attachment ? item.attachment.path : item.name}>
-                        <FileText className="og-btn__icon" aria-hidden />
-                        <span className="og-chat__chip-name">{item.name}</span>
-                        <button type="button" className="og-chat__chip-remove" aria-label={`Take off ${item.name}`} onClick={() => detach(item.key)}>
-                          <X aria-hidden />
-                        </button>
-                      </span>
-                    ),
+            {isDetached && activeDetached ? (
+              <div className="og-chat__detached-bar" data-testid="chat-detached-bar">
+                <div className="og-chat__detached-head">
+                  <Archive className="og-btn__icon og-chat__detached-icon" aria-hidden />
+                  <span className="og-chat__detached-title">Archived from removed worktree</span>
+                  {activeDetached.branch && (
+                    <span
+                      className="og-chat__detached-branch"
+                      data-testid="chat-detached-branch"
+                      data-tip={`Original branch: ${activeDetached.branch}\n${activeDetached.cwd}`}
+                    >
+                      <GitBranch className="og-btn__icon" aria-hidden />
+                      {activeDetached.branch}
+                    </span>
                   )}
                 </div>
-              )}
-              {imagesUnsupported && activeModel && (
-                <div className="og-chat__composer-note" data-testid="chat-no-images">
-                  {activeModel.name} cannot be given images. Pick a model that can, or take the images off.
-                </div>
-              )}
-              <textarea
-                ref={input}
-                className="og-chat__input"
-                value={draft}
-                rows={2}
-                placeholder={
-                  !activeModel
-                    ? 'Configure an AI provider in Preferences to send messages…'
-                    : busy
-                      ? 'Queue a follow-up message while the agent works…'
-                      : chatAccess === 'readonly'
-                        ? 'Ask a question about this checkout — read-only mode (Enter sends, Shift+Enter for a new line)'
-                        : 'Ask the agent to do something (Enter sends, Shift+Enter for a new line; paste or drop files to attach them)'
-                }
-                aria-label="Message to the agent"
-                data-testid="chat-input"
-                disabled={!listLoaded || !activeModel}
-                onChange={(event) => setDraft(event.target.value)}
-                onPaste={paste}
-                onKeyDown={(event) => {
-                  if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
-                    event.preventDefault()
-                    void send()
-                  }
-                }}
-              />
-              <div className="og-chat__composer-actions">
-                <input
-                  ref={picker}
-                  type="file"
-                  multiple
-                  hidden
-                  data-testid="chat-file-input"
-                  onChange={(event) => {
-                    attachFiles([...(event.target.files ?? [])])
-                    event.target.value = ''
-                  }}
-                />
-                <div className="og-chat__composer-left">
-                  <IconButton icon={Paperclip} label="Attach files" size="sm" disabled={!listLoaded || !activeModel} onClick={() => picker.current?.click()} data-testid="chat-attach" />
-                  <IconButton
-                    icon={GitBranch}
-                    label="Attach git context"
-                    tip="Attach commit, branch, worktree, or changed file"
-                    size="sm"
-                    onClick={(event) => openGitContextMenu(event.currentTarget)}
-                    data-testid="chat-attach-git"
-                  />
-                </div>
-                {busy && (
+                <p className="og-chat__detached-note" data-tip={activeDetached.cwd}>
+                  This worktree was removed, so the transcript is read-only and cannot be resumed here. Fork it to a live checkout to continue.
+                </p>
+                <div className="og-chat__detached-actions">
                   <Button
                     type="button"
                     size="sm"
-                    variant="danger"
-                    icon={Square}
-                    onClick={run(() => api.chat.abort(repoPath, activeSessionIdRef.current ?? undefined), 'The agent could not be stopped')}
-                    data-testid="chat-stop"
+                    variant="primary"
+                    icon={GitFork}
+                    onClick={() => activeChatSessionId && void forkSession(activeChatSessionId)}
+                    data-testid="chat-detached-fork"
                   >
-                    Stop
+                    Fork to a live checkout…
                   </Button>
-                )}
-                <Button type="submit" size="sm" variant="primary" icon={Send} disabled={!canSend} data-testid="chat-send">
-                  {busy ? 'Queue' : 'Send'}
-                </Button>
+                  {defaultBranchResolution.checkout && defaultBranchResolution.branch && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      icon={GitBranch}
+                      data-tip={`Fork directly into "${defaultBranchResolution.branch}"\n${defaultBranchResolution.checkout.path}`}
+                      onClick={() =>
+                        activeChatSessionId &&
+                        defaultBranchResolution.checkout &&
+                        void forkIntoCheckout(activeChatSessionId, defaultBranchResolution.checkout.path)
+                      }
+                      data-testid="chat-detached-fork-default"
+                    >
+                      {`Fork to ${defaultBranchResolution.branch}`}
+                    </Button>
+                  )}
+                </div>
               </div>
-            </form>
+            ) : (
+              <>
+                <ChatContextBar
+                  items={gitContext}
+                  sentKeys={sentChatContextKeys}
+                  onRemove={removeChatContext}
+                  onClear={clearUnsentChatContext}
+                />
+                <form
+                  className={cx('og-chat__composer', dropping && 'og-chat__composer--dropping')}
+                  data-testid="chat-composer"
+                  onSubmit={(event) => {
+                    event.preventDefault()
+                    void send()
+                  }}
+                  onDragOver={(event) => {
+                    if (!listLoaded || !activeModel || !event.dataTransfer.types.includes('Files')) return
+                    event.preventDefault()
+                    event.dataTransfer.dropEffect = 'copy'
+                    setDropping(true)
+                  }}
+                  onDragLeave={(event) => {
+                    if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDropping(false)
+                  }}
+                  onDrop={(event) => {
+                    setDropping(false)
+                    if (!listLoaded || !activeModel || !event.dataTransfer.files.length) return
+                    event.preventDefault()
+                    attachFiles([...event.dataTransfer.files])
+                  }}
+                >
+                  {attached.length > 0 && (
+                    <div className="og-chat__attachments og-chat__attachments--pending" data-testid="chat-attachments">
+                      {attached.map((item) =>
+                        item.preview ? (
+                          <span
+                            key={item.key}
+                            className="og-chat__chip og-chat__chip--image og-chat__chip--previewable"
+                            title={'path' in item.attachment ? item.attachment.path : item.name}
+                          >
+                            <button
+                              type="button"
+                              className="og-chat__chip-preview"
+                              aria-label={`Preview ${item.name}`}
+                              data-tip={`Preview ${item.name}`}
+                              data-testid="chat-attachment-preview"
+                              onClick={() => setImagePreview({ kind: 'pending', key: item.key })}
+                            >
+                              <img className="og-chat__chip-thumb" src={item.preview} alt="" />
+                              <span className="og-chat__chip-name">{item.name}</span>
+                            </button>
+                            <button type="button" className="og-chat__chip-remove" aria-label={`Take off ${item.name}`} onClick={() => detach(item.key)}>
+                              <X aria-hidden />
+                            </button>
+                          </span>
+                        ) : (
+                          <span key={item.key} className="og-chat__chip" title={'path' in item.attachment ? item.attachment.path : item.name}>
+                            <FileText className="og-btn__icon" aria-hidden />
+                            <span className="og-chat__chip-name">{item.name}</span>
+                            <button type="button" className="og-chat__chip-remove" aria-label={`Take off ${item.name}`} onClick={() => detach(item.key)}>
+                              <X aria-hidden />
+                            </button>
+                          </span>
+                        ),
+                      )}
+                    </div>
+                  )}
+                  {imagesUnsupported && activeModel && (
+                    <div className="og-chat__composer-note" data-testid="chat-no-images">
+                      {activeModel.name} cannot be given images. Pick a model that can, or take the images off.
+                    </div>
+                  )}
+                  <textarea
+                    ref={input}
+                    className="og-chat__input"
+                    value={draft}
+                    rows={2}
+                    placeholder={
+                      !activeModel
+                        ? 'Configure an AI provider in Preferences to send messages…'
+                        : busy
+                          ? 'Queue a follow-up message while the agent works…'
+                          : chatAccess === 'readonly'
+                            ? 'Ask a question about this checkout — read-only mode (Enter sends, Shift+Enter for a new line)'
+                            : 'Ask the agent to do something (Enter sends, Shift+Enter for a new line; paste or drop files to attach them)'
+                    }
+                    aria-label="Message to the agent"
+                    data-testid="chat-input"
+                    disabled={!listLoaded || !activeModel}
+                    onChange={(event) => setDraft(event.target.value)}
+                    onPaste={paste}
+                    onKeyDown={(event) => {
+                      if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+                        event.preventDefault()
+                        void send()
+                      }
+                    }}
+                  />
+                  <div className="og-chat__composer-actions">
+                    <input
+                      ref={picker}
+                      type="file"
+                      multiple
+                      hidden
+                      data-testid="chat-file-input"
+                      onChange={(event) => {
+                        attachFiles([...(event.target.files ?? [])])
+                        event.target.value = ''
+                      }}
+                    />
+                    <div className="og-chat__composer-left">
+                      <IconButton icon={Paperclip} label="Attach files" size="sm" disabled={!listLoaded || !activeModel} onClick={() => picker.current?.click()} data-testid="chat-attach" />
+                      <IconButton
+                        icon={GitBranch}
+                        label="Attach git context"
+                        tip="Attach commit, branch, worktree, or changed file"
+                        size="sm"
+                        onClick={(event) => openGitContextMenu(event.currentTarget)}
+                        data-testid="chat-attach-git"
+                      />
+                    </div>
+                    {busy && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="danger"
+                        icon={Square}
+                        onClick={run(() => api.chat.abort(repoPath, activeSessionIdRef.current ?? undefined), 'The agent could not be stopped')}
+                        data-testid="chat-stop"
+                      >
+                        Stop
+                      </Button>
+                    )}
+                    <Button type="submit" size="sm" variant="primary" icon={Send} disabled={!canSend} data-testid="chat-send">
+                      {busy ? 'Queue' : 'Send'}
+                    </Button>
+                  </div>
+                </form>
+              </>
+            )}
           </div>
         </div>
       </div>

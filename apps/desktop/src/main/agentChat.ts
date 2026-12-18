@@ -23,6 +23,7 @@ import {
   type AgentSessionInfo,
   type AgentSessionSummary,
   type AgentTranscript,
+  type DetachedSessionOrigin,
 } from '../shared/agentChat'
 import type { AgentChatApi } from '../shared/api'
 import { AI_PROMPT_OVERRIDE_KEYS, formatAiCustomInstructions } from '../shared/aiPrompts'
@@ -60,6 +61,7 @@ interface StoredSessionMeta {
   piSessionFile?: string
   promptFeature?: AiPromptFeatureKey
   messageCount: number
+  detached?: DetachedSessionOrigin
 }
 
 interface QueuedMessageEntry {
@@ -113,6 +115,8 @@ export interface CreateAgentChatOptions {
   initialSettings?: AiSettings
   /** Directory under the active profile where session metadata and transcripts are persisted. */
   storageDir?: () => string
+  /** Optional resolver to locate the main checkout (and original branch) when a linked worktree is removed. */
+  resolveMainCheckout?: (cwd: string) => Promise<{ mainCwd: string; branch?: string; worktreeName?: string } | null>
   /** Optional event broadcaster override (useful in unit tests outside Electron). */
   emitEvent?: <K extends 'chat:event' | 'chat:sessions' | 'chat:defaultModel' | 'chat:defaultReasoningEffort'>(event: K, payload: AppEvents[K]) => void
 }
@@ -188,6 +192,22 @@ function parsePromptFeature(raw: unknown): AiPromptFeatureKey | undefined {
   return typeof raw === 'string' && VALID_PROMPT_FEATURES.has(raw) ? (raw as AiPromptFeatureKey) : undefined
 }
 
+function parseStoredDetached(raw: unknown, fallbackAt: number): DetachedSessionOrigin | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const item = raw as Record<string, unknown>
+  const cwd = typeof item.cwd === 'string' ? item.cwd.trim() : ''
+  if (!cwd) return undefined
+  const branch = typeof item.branch === 'string' && item.branch.trim() ? item.branch.trim() : undefined
+  const worktreeName = typeof item.worktreeName === 'string' && item.worktreeName.trim() ? item.worktreeName.trim() : undefined
+  const detachedAt = typeof item.detachedAt === 'number' && Number.isFinite(item.detachedAt) ? item.detachedAt : fallbackAt
+  return {
+    cwd,
+    ...(branch ? { branch } : {}),
+    ...(worktreeName ? { worktreeName } : {}),
+    detachedAt,
+  }
+}
+
 function parseStoredIndex(raw: unknown): StoredSessionMeta[] {
   if (!Array.isArray(raw)) return []
   const seen = new Set<string>()
@@ -202,6 +222,7 @@ function parseStoredIndex(raw: unknown): StoredSessionMeta[] {
     const createdAt = typeof item.createdAt === 'number' && Number.isFinite(item.createdAt) ? item.createdAt : Date.now()
     const updatedAt = typeof item.updatedAt === 'number' && Number.isFinite(item.updatedAt) ? item.updatedAt : createdAt
     const reasoningEffort = validReasoningEffort(item.reasoningEffort)
+    const detached = parseStoredDetached(item.detached, updatedAt)
     parsed.push({
       id,
       cwd,
@@ -209,7 +230,7 @@ function parseStoredIndex(raw: unknown): StoredSessionMeta[] {
       titleManual: Boolean(item.titleManual),
       createdAt,
       updatedAt,
-      archived: Boolean(item.archived),
+      archived: detached ? true : Boolean(item.archived),
       unread: Boolean(item.unread),
       model: parseStoredModel(item.model),
       ...(reasoningEffort ? { reasoningEffort } : {}),
@@ -218,6 +239,7 @@ function parseStoredIndex(raw: unknown): StoredSessionMeta[] {
         ? { promptFeature: parsePromptFeature(item.promptFeature) }
         : {}),
       messageCount: typeof item.messageCount === 'number' && Number.isFinite(item.messageCount) ? Math.max(0, Math.floor(item.messageCount)) : 0,
+      ...(detached ? { detached } : {}),
     })
   }
   return parsed
@@ -525,6 +547,7 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
       model: meta.model,
       ...(meta.reasoningEffort ? { reasoningEffort: meta.reasoningEffort } : {}),
       messageCount: meta.messageCount,
+      ...(meta.detached ? { detached: meta.detached } : {}),
     }
   }
 
@@ -881,6 +904,25 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
     return pending
   }
 
+  async function detachedSessionInfo(meta: StoredSessionMeta): Promise<AgentSessionInfo> {
+    const [transcript, models] = await Promise.all([loadTranscriptFromDisk(meta.id), options.backend.listChatModels()])
+    return {
+      id: meta.id,
+      cwd: meta.cwd,
+      title: meta.title,
+      titleManual: meta.titleManual,
+      createdAt: meta.createdAt,
+      updatedAt: meta.updatedAt,
+      archived: true,
+      unread: meta.unread,
+      transcript,
+      model: meta.model,
+      ...(meta.reasoningEffort ? { reasoningEffort: meta.reasoningEffort } : {}),
+      models,
+      ...(meta.detached ? { detached: meta.detached } : {}),
+    }
+  }
+
   async function resolveSession(cwd: string, sessionId?: string, createIfMissing = true): Promise<LiveSession | null> {
     await ensureLoaded()
     const norm = normalizeCwd(cwd)
@@ -893,6 +935,10 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
       }
       const meta = records.get(sessionId)
       if (!meta) throw new Error('Chat session not found.')
+      if (meta.detached) {
+        if (!createIfMissing) return null
+        throw new Error('This session is detached from a removed worktree. Fork it to a live checkout to continue.')
+      }
       const s = await hydrateRecord(meta)
       activeByCwd.set(norm, s.id)
       return s
@@ -903,7 +949,11 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
       const live = liveSessions.get(activeId)
       if (live) return live
       const meta = records.get(activeId)
-      if (meta) return hydrateRecord(meta)
+      if (meta?.detached) {
+        activeByCwd.delete(norm)
+      } else if (meta) {
+        return hydrateRecord(meta)
+      }
     }
 
     if (!createIfMissing) return null
@@ -1061,6 +1111,11 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
     },
 
     open: async (cwd, sessionId) => {
+      await ensureLoaded()
+      if (sessionId) {
+        const meta = records.get(sessionId)
+        if (meta?.detached) return detachedSessionInfo(meta)
+      }
       const session = await resolveSession(cwd, sessionId, true)
       return info(session!)
     },
@@ -1262,6 +1317,10 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
     },
 
     setModel: async (cwd, provider, id, sessionId) => {
+      await ensureLoaded()
+      if (sessionId && records.get(sessionId)?.detached) {
+        throw new Error('Detached sessions are read-only. Fork this session to a live checkout to change settings.')
+      }
       const session = (await resolveSession(cwd, sessionId, true))!
       const updated = await session.handle.setModel(provider, id)
       rememberLastModel(updated)
@@ -1274,6 +1333,10 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
     },
 
     setReasoningEffort: async (cwd, effort, sessionId) => {
+      await ensureLoaded()
+      if (sessionId && records.get(sessionId)?.detached) {
+        throw new Error('Detached sessions are read-only. Fork this session to a live checkout to change settings.')
+      }
       const valid = validReasoningEffort(effort)
       if (!valid) throw new Error(`Invalid reasoning effort: ${String(effort)}`)
       const session = (await resolveSession(cwd, sessionId, true))!
@@ -1329,6 +1392,11 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
 
     setArchived: async (cwd, sessionId, archived) => {
       await ensureLoaded()
+      const meta = records.get(sessionId)
+      if (!meta) throw new Error('Chat session not found.')
+      if (meta.detached && !archived) {
+        throw new Error('Detached sessions stay archived. Fork this session to a live checkout to continue.')
+      }
       const livePromise = liveSessions.get(sessionId)
       const live = livePromise ? await livePromise.catch(() => null) : null
       if (live && !live.disposed) {
@@ -1339,8 +1407,6 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
           broadcastSessions(live.cwd)
         }
       }
-      const meta = records.get(sessionId)
-      if (!meta) throw new Error('Chat session not found.')
       const updated: StoredSessionMeta = { ...meta, archived }
       records.set(sessionId, updated)
       saveIndex()
@@ -1410,32 +1476,78 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
       for (const targetCwd of affectedCwds.values()) broadcastSessions(targetCwd)
     },
 
-    deleteForCwd: async (cwd) => {
+    deleteForCwd: async (cwd, deleteOptions) => {
       await ensureLoaded()
       const affectedCwds = await stopMatchingLiveSessions(cwd)
-      const removed: StoredSessionMeta[] = []
-      for (const [id, meta] of [...records.entries()]) {
+      const matching: StoredSessionMeta[] = []
+      for (const meta of records.values()) {
         if (!isSameOrSubpath(meta.cwd, cwd)) continue
         affectedCwds.set(normalizeCwd(meta.cwd), meta.cwd)
-        records.delete(id)
-        dirtyTranscripts.delete(id)
-        removed.push(meta)
+        matching.push(meta)
       }
-      if (removed.length > 0) {
-        saveIndex()
-        const paths = storagePaths()
-        if (paths) {
-          enqueueWrite(async () => {
-            await Promise.all(
-              removed.flatMap((meta) => [
-                fs.rm(path.join(paths.transcriptsDir, `${meta.id}.json`), { force: true }).catch(() => undefined),
-                ...(meta.piSessionFile
-                  ? [fs.rm(path.join(paths.piDir, meta.piSessionFile), { force: true }).catch(() => undefined)]
-                  : []),
-              ]),
-            )
-          })
+
+      if (matching.length > 0) {
+        let targetMainCwd: string | null = null
+        let resolvedBranch = deleteOptions?.branch?.trim() || undefined
+        let resolvedWorktreeName = deleteOptions?.worktreeName?.trim() || undefined
+
+        const explicitMain = deleteOptions?.mainCwd?.trim()
+        if (explicitMain && !isSameOrSubpath(explicitMain, cwd) && (await pathIsDirectory(explicitMain))) {
+          targetMainCwd = explicitMain
+        }
+
+        if (!targetMainCwd && options.resolveMainCheckout) {
+          const resolved = await options.resolveMainCheckout(cwd).catch(() => null)
+          const candidate = resolved?.mainCwd?.trim()
+          if (candidate && !isSameOrSubpath(candidate, cwd) && (await pathIsDirectory(candidate))) {
+            targetMainCwd = candidate
+            if (!resolvedBranch && resolved?.branch?.trim()) resolvedBranch = resolved.branch.trim()
+            if (!resolvedWorktreeName && resolved?.worktreeName?.trim()) resolvedWorktreeName = resolved.worktreeName.trim()
+          }
+        }
+
+        if (targetMainCwd) {
+          const detachedAt = Date.now()
+          const fallbackWorktreeName = path.basename(cwd.replace(/[\\/]+$/, '')) || undefined
+          for (const meta of matching) {
+            const originWorktreeName = resolvedWorktreeName ?? fallbackWorktreeName
+            const detached: DetachedSessionOrigin = meta.detached ?? {
+              cwd: meta.cwd,
+              ...(resolvedBranch ? { branch: resolvedBranch } : {}),
+              ...(originWorktreeName ? { worktreeName: originWorktreeName } : {}),
+              detachedAt,
+            }
+            records.set(meta.id, {
+              ...meta,
+              cwd: targetMainCwd,
+              archived: true,
+              unread: false,
+              detached,
+            })
+          }
+          affectedCwds.set(normalizeCwd(targetMainCwd), targetMainCwd)
+          saveIndex()
           await writeQueue
+        } else {
+          for (const meta of matching) {
+            records.delete(meta.id)
+            dirtyTranscripts.delete(meta.id)
+          }
+          saveIndex()
+          const paths = storagePaths()
+          if (paths) {
+            enqueueWrite(async () => {
+              await Promise.all(
+                matching.flatMap((meta) => [
+                  fs.rm(path.join(paths.transcriptsDir, `${meta.id}.json`), { force: true }).catch(() => undefined),
+                  ...(meta.piSessionFile
+                    ? [fs.rm(path.join(paths.piDir, meta.piSessionFile), { force: true }).catch(() => undefined)]
+                    : []),
+                ]),
+              )
+            })
+            await writeQueue
+          }
         }
       }
       for (const targetCwd of affectedCwds.values()) broadcastSessions(targetCwd)

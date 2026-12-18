@@ -108,6 +108,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     initialAccess: initialSettings.agents.chatAccess,
     initialSettings: initialSettings.ai,
     storageDir: () => path.join(activeProfileDataDir(), 'chat-sessions'),
+    resolveMainCheckout: (cwd) => repos.resolveMainCheckout(cwd),
     emitEvent: broadcast,
   })
   let updaterRef: UpdaterHandle | null = null

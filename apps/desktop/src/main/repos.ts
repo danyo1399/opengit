@@ -114,6 +114,44 @@ export class RepoManager {
     this.repos.delete(path.normalize(repoPath))
   }
 
+  /**
+   * Resolve the main checkout path (and original branch/worktree name when available)
+   * for a linked worktree path, including when the worktree folder was already removed
+   * if it had previously been opened in this session.
+   */
+  async resolveMainCheckout(cwd: string): Promise<{ mainCwd: string; branch?: string; worktreeName?: string } | null> {
+    const normalized = path.normalize(cwd)
+    const findMainFromRepo = async (repo: Repo): Promise<{ mainCwd: string; branch?: string; worktreeName?: string } | null> => {
+      const worktrees = await listWorktrees(repo).catch(() => [])
+      const main = worktrees.find((worktree) => worktree.isMain && !worktree.isBare)
+      if (!main) return null
+      if (path.normalize(main.path) === normalized) return null
+      const matching = worktrees.find((worktree) => path.normalize(worktree.path) === normalized)
+      return {
+        mainCwd: main.path,
+        ...(matching?.branch ? { branch: matching.branch } : {}),
+        worktreeName: matching?.name ?? (path.basename(normalized) || undefined),
+      }
+    }
+
+    const live = await openRepo(cwd).catch(() => null)
+    if (live?.isLinkedWorktree) {
+      const resolved = await findMainFromRepo(live)
+      if (resolved) return resolved
+    }
+
+    const cached = this.repos.get(normalized)
+    if (cached?.isLinkedWorktree && cached.commonDir) {
+      const mainRepo = await openRepo(path.dirname(cached.commonDir)).catch(() => null)
+      if (mainRepo) {
+        const resolved = await findMainFromRepo(mainRepo)
+        if (resolved) return resolved
+      }
+    }
+
+    return null
+  }
+
   /** Describe the repository at or above `dir`. */
   async inspect(dir: string): Promise<RepoInfo | null> {
     const repo = await openRepo(dir)

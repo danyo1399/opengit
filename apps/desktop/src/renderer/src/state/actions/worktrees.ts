@@ -1,5 +1,6 @@
 /** Linked worktrees: a second checkout of the repository in its own folder. */
 import type { Branch, Worktree } from '@opengit/core'
+import type { DeleteForCwdOptions } from '@shared/api'
 import type { SavedAgentSession } from '@shared/types'
 import type { StoreApi } from 'zustand'
 import { isTerminalAgentRunning } from '@shared/runningAgents'
@@ -76,9 +77,9 @@ export async function stopWorktreeAgentChats(worktreePath: string): Promise<void
   useRunningChats.getState().clearForCwd(worktreePath)
 }
 
-/** Drop chats, open tabs, and cached repo state associated with a worktree that has already been removed. */
-export async function cleanupRemovedWorktree(worktreePath: string): Promise<void> {
-  await api.chat?.deleteForCwd?.(worktreePath).catch(() => undefined)
+/** Relocate (or drop) chats, close open tabs, and forget cached repo state associated with a removed worktree. */
+export async function cleanupRemovedWorktree(worktreePath: string, options?: DeleteForCwdOptions): Promise<void> {
+  await api.chat?.deleteForCwd?.(worktreePath, options).catch(() => undefined)
   useRunningChats.getState().clearForCwd(worktreePath)
   const app = useApp.getState()
   const tab = app.tabs?.find((item) => item.kind === 'repo' && samePath(item.repoPath, worktreePath))
@@ -87,12 +88,21 @@ export async function cleanupRemovedWorktree(worktreePath: string): Promise<void
 }
 
 /** Switch the tab back to the main checkout if the removed worktree was active, drop its store, and refresh surviving stores. */
-async function settleRemovedWorktree(store: StoreApi<RepoState>, worktreePath: string, mainPath: string): Promise<void> {
+async function settleRemovedWorktree(
+  store: StoreApi<RepoState>,
+  worktreePath: string,
+  mainPath: string,
+  origin?: { branch?: string; worktreeName?: string },
+): Promise<void> {
   const removingCurrent = samePath(worktreePath, store.getState().path)
   if (removingCurrent && !samePath(mainPath, worktreePath)) {
     await useApp.getState().openRepo(mainPath)
   }
-  await cleanupRemovedWorktree(worktreePath)
+  await cleanupRemovedWorktree(worktreePath, {
+    mainCwd: mainPath,
+    ...(origin?.branch ? { branch: origin.branch } : {}),
+    ...(origin?.worktreeName ? { worktreeName: origin.worktreeName } : {}),
+  })
   const stores = new Set<StoreApi<RepoState>>()
   if (!removingCurrent) stores.add(store)
   for (const [openPath, openStore] of Object.entries(useApp.getState().repoStores)) {
@@ -298,7 +308,7 @@ export async function removeWorktree(store: StoreApi<RepoState>, worktree: Workt
     if (!removingCurrent) await store.getState().refresh('worktree')
     return false
   }
-  await settleRemovedWorktree(store, worktree.path, targetRepo)
+  await settleRemovedWorktree(store, worktree.path, targetRepo, { branch: worktree.branch, worktreeName: worktree.name })
   return true
 }
 
@@ -360,7 +370,7 @@ export async function removeWorktreeAndDeleteBranch(store: StoreApi<RepoState>, 
     await api.git.deleteBranch(targetRepo, branchName, { force: true })
   } catch (error) {
     reportError(error, `Delete branch ${branchName}`)
-    await settleRemovedWorktree(store, worktree.path, targetRepo)
+    await settleRemovedWorktree(store, worktree.path, targetRepo, { branch: branchName || worktree.branch, worktreeName: worktree.name })
     return false
   }
   let remoteFailed = false
@@ -372,7 +382,7 @@ export async function removeWorktreeAndDeleteBranch(store: StoreApi<RepoState>, 
       reportError(error, `Delete remote branch ${remote.name}`)
     }
   }
-  await settleRemovedWorktree(store, worktree.path, targetRepo)
+  await settleRemovedWorktree(store, worktree.path, targetRepo, { branch: branchName || worktree.branch, worktreeName: worktree.name })
   return !remoteFailed
 }
 

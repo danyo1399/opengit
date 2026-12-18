@@ -775,6 +775,16 @@ export interface TerminalApi {
   }): Promise<StagedSessionFiles>
 }
 
+/** Optional context passed when removing a worktree so its chat sessions can be preserved under the main checkout. */
+export interface DeleteForCwdOptions {
+  /** Main checkout path to relocate committed sessions into as archived/detached instead of deleting. */
+  mainCwd?: string
+  /** Branch that was checked out in the removed worktree, recorded in detached session metadata. */
+  branch?: string
+  /** Display/folder name of the removed worktree, if known. */
+  worktreeName?: string
+}
+
 /** The built-in agent chat, supporting multiple persisted sessions per checkout. */
 export interface AgentChatApi {
   /** All committed sessions for `cwd` along with available models. */
@@ -817,8 +827,12 @@ export interface AgentChatApi {
   delete(cwd: string, sessionId: string): Promise<void>
   /** Abort and dispose all live chat sessions running in or under `cwd`, without deleting persisted history. */
   stopForCwd(cwd: string): Promise<void>
-  /** Stop, dispose, and permanently delete all live and persisted chat sessions in or under `cwd`. */
-  deleteForCwd(cwd: string): Promise<void>
+  /**
+   * Stop all live chat sessions in or under `cwd`, and either relocate committed sessions
+   * to the main checkout as archived/detached (preserving transcripts and fork history)
+   * or delete them when no valid main checkout can be resolved.
+   */
+  deleteForCwd(cwd: string, options?: DeleteForCwdOptions): Promise<void>
   /** Answer a tool call that waits for the user. */
   answer(requestId: string, answer: AgentApproval): Promise<void>
 }

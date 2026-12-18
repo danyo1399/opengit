@@ -724,7 +724,13 @@ export function AgentsPanel() {
     const gone = removed || !left.some((item) => samePath(item.path, checkout.path))
     if (gone) {
       useApp.getState().dismissSavedAgentSessionsForCwd(checkout.path)
-      void api.chat.deleteForCwd(checkout.path).catch(() => undefined)
+      void api.chat
+        .deleteForCwd(checkout.path, {
+          mainCwd: mainPath,
+          ...(checkout.branch ? { branch: checkout.branch } : {}),
+          worktreeName: checkout.name,
+        })
+        .catch(() => undefined)
       useRunningChats.getState().clearForCwd(checkout.path)
       if (isWorktreePinned(pinnedWorktrees, checkout.path)) {
         const next = withoutPinnedWorktree(pinnedWorktrees, checkout.path)

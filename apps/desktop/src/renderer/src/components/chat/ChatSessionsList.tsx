@@ -4,6 +4,7 @@ import {
   Bot,
   Check,
   CircleHelp,
+  GitBranch,
   GitFork,
   ListFilter,
   LoaderCircle,
@@ -111,27 +112,32 @@ export function ChatSessionsList({
   }
 
   const openRowContextMenu = (event: ReactMouseEvent<HTMLDivElement>, item: AgentSessionSummary) => {
+    const isDetached = Boolean(item.detached)
     openContextMenu(event, [
       { label: 'Rename', icon: <Pencil />, onSelect: () => startRename(item) },
       ...(onFork
         ? [
             {
-              label: 'Fork session…',
+              label: isDetached ? 'Fork to a live checkout…' : 'Fork session…',
               icon: <GitFork />,
               disabled: item.busy,
               onSelect: () => void onFork(item.id),
             },
           ]
         : []),
-      {
-        label: item.unread ? 'Mark as read' : 'Mark as unread',
-        onSelect: () => void onSetUnread(item.id, !item.unread),
-      },
-      {
-        label: item.archived ? 'Unarchive' : 'Archive',
-        icon: item.archived ? <ArchiveRestore /> : <Check />,
-        onSelect: () => void onArchive(item.id, !item.archived),
-      },
+      ...(!isDetached
+        ? [
+            {
+              label: item.unread ? 'Mark as read' : 'Mark as unread',
+              onSelect: () => void onSetUnread(item.id, !item.unread),
+            },
+            {
+              label: item.archived ? 'Unarchive' : 'Archive',
+              icon: item.archived ? <ArchiveRestore /> : <Check />,
+              onSelect: () => void onArchive(item.id, !item.archived),
+            },
+          ]
+        : []),
       { type: 'separator' },
       {
         label: 'Delete',
@@ -231,16 +237,29 @@ export function ChatSessionsList({
       <div className="og-chat__sessions-list" data-testid="chat-sessions-list">
         {filtered.length === 0 ? (
           <div className="og-chat__sessions-empty">
-            {query.trim()
-              ? 'No matching sessions'
-              : filter === 'archived'
-                ? 'No archived sessions'
-                : 'No active sessions'}
+            <div>
+              {query.trim()
+                ? 'No matching sessions'
+                : filter === 'archived'
+                  ? 'No archived sessions'
+                  : 'No active sessions'}
+            </div>
+            {!query.trim() && filter === 'active' && archivedCount > 0 && (
+              <button
+                type="button"
+                className="og-chat__sessions-empty-btn"
+                data-testid="chat-sessions-show-archived"
+                onClick={() => setFilter('archived')}
+              >
+                {`Show archived (${archivedCount})`}
+              </button>
+            )}
           </div>
         ) : (
           filtered.map((item) => {
             const isActive = item.id === activeSessionId
             const isEditing = editingId === item.id
+            const isDetached = Boolean(item.detached)
             return (
               <div
                 key={item.id}
@@ -250,10 +269,12 @@ export function ChatSessionsList({
                   'og-chat__session-row',
                   isActive && 'og-chat__session-row--active',
                   item.archived && 'og-chat__session-row--archived',
+                  isDetached && 'og-chat__session-row--detached',
                 )}
                 data-testid="chat-session-item"
                 data-session-id={item.id}
                 data-active={isActive ? 'true' : 'false'}
+                data-detached={isDetached ? 'true' : 'false'}
                 onClick={() => {
                   if (!isEditing) onSelect(item.id)
                 }}
@@ -313,7 +334,27 @@ export function ChatSessionsList({
                     {item.model?.name && <span className="og-chat__session-model">{item.model.name}</span>}
                     {item.model?.name && <span aria-hidden>·</span>}
                     <span>{formatSessionRelativeTime(item.updatedAt, now)}</span>
-                    {item.archived && <span className="og-chat__session-tag">Archived</span>}
+                    {item.detached?.branch && (
+                      <span
+                        className="og-chat__session-origin"
+                        data-testid="chat-session-origin-branch"
+                        data-tip={`Original branch: ${item.detached.branch}\n${item.detached.cwd}`}
+                      >
+                        <GitBranch className="og-chat__session-origin-icon" aria-hidden />
+                        <span className="og-chat__session-origin-name">{item.detached.branch}</span>
+                      </span>
+                    )}
+                    {isDetached ? (
+                      <span
+                        className="og-chat__session-tag og-chat__session-tag--detached"
+                        data-testid="chat-session-detached-tag"
+                        data-tip={`Archived from removed worktree\n${item.detached!.cwd}`}
+                      >
+                        Detached
+                      </span>
+                    ) : (
+                      item.archived && <span className="og-chat__session-tag">Archived</span>
+                    )}
                   </div>
                 </div>
 
@@ -329,22 +370,30 @@ export function ChatSessionsList({
                     >
                       <Pencil aria-hidden />
                     </button>
-                    <button
-                      type="button"
-                      className="og-chat__row-btn"
-                      aria-label={item.archived ? 'Unarchive session' : 'Archive session'}
-                      data-tip={item.archived ? 'Unarchive session' : 'Archive session'}
-                      data-testid="chat-session-archive"
-                      onClick={() => void onArchive(item.id, !item.archived)}
-                    >
-                      {item.archived ? <ArchiveRestore aria-hidden /> : <Check aria-hidden />}
-                    </button>
+                    {!isDetached && (
+                      <button
+                        type="button"
+                        className="og-chat__row-btn"
+                        aria-label={item.archived ? 'Unarchive session' : 'Archive session'}
+                        data-tip={item.archived ? 'Unarchive session' : 'Archive session'}
+                        data-testid="chat-session-archive"
+                        onClick={() => void onArchive(item.id, !item.archived)}
+                      >
+                        {item.archived ? <ArchiveRestore aria-hidden /> : <Check aria-hidden />}
+                      </button>
+                    )}
                     {onFork && (
                       <button
                         type="button"
                         className="og-chat__row-btn"
-                        aria-label="Fork session"
-                        data-tip={item.busy ? 'Stop the run to fork this session' : 'Fork session'}
+                        aria-label={isDetached ? 'Fork to a live checkout' : 'Fork session'}
+                        data-tip={
+                          item.busy
+                            ? 'Stop the run to fork this session'
+                            : isDetached
+                              ? 'Fork to a live checkout'
+                              : 'Fork session'
+                        }
                         data-testid="chat-session-fork"
                         disabled={item.busy}
                         onClick={() => void onFork(item.id)}

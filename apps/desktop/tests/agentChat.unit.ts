@@ -8,6 +8,7 @@ import type { AgentChatSessionEvent, AgentChatSessionHandle, AiBackend, CreateCh
 import { createServer } from 'node:http'
 import {
   applyAgentChatEvent,
+  describeChatCheckout,
   EMPTY_TRANSCRIPT,
   fileBlock,
   filterChatSessions,
@@ -1736,6 +1737,189 @@ describe('createAgentChatApi multi-session manager and persistence', () => {
     await viWaitFor(async () => ((await chat!.api.listRunning()).length === 0 ? true : undefined))
   })
 
+  it('deleteForCwd relocates committed worktree sessions under main checkout as archived/detached, keeps them read-only, persists across reload, and allows forking', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-chat-relocate-'))
+    const storageDir = path.join(tmpRoot, 'storage')
+    const mainDir = path.join(tmpRoot, 'repo-main')
+    const wtDir = path.join(tmpRoot, 'repo-wt')
+    const siblingDir = path.join(tmpRoot, 'repo-wt-2')
+    await Promise.all([fs.mkdir(mainDir, { recursive: true }), fs.mkdir(wtDir, { recursive: true }), fs.mkdir(siblingDir, { recursive: true })])
+
+    let chat: ReturnType<typeof createAgentChatApi> | null = null
+    let chatReloaded: ReturnType<typeof createAgentChatApi> | null = null
+    cleanups.push(async () => {
+      chat?.shutdown()
+      chatReloaded?.shutdown()
+      if (chat) await chat.flush()
+      if (chatReloaded) await chatReloaded.flush()
+      await fs.rm(tmpRoot, { recursive: true, force: true })
+    })
+
+    const sessionBroadcasts: Array<{ cwd: string; sessions: AgentSessionSummary[] }> = []
+    const mock1 = createMockBackend()
+    chat = createAgentChatApi({
+      backend: mock1.backend,
+      initialAccess: 'ask',
+      storageDir: () => storageDir,
+      emitEvent: (name, payload) => {
+        if (name === 'chat:sessions') {
+          sessionBroadcasts.push(payload as { cwd: string; sessions: AgentSessionSummary[] })
+        }
+      },
+    })
+
+    // Committed session in worktree + uncommitted draft in worktree + sibling session.
+    const wtCommitted = await chat.api.create(wtDir)
+    await chat.api.prompt(wtDir, 'Design notes for feature', [], wtCommitted.id)
+    const wtDraft = await chat.api.create(wtDir)
+    const siblingSession = await chat.api.create(siblingDir)
+    await chat.api.prompt(siblingDir, 'Sibling task', [], siblingSession.id)
+
+    await viWaitFor(async () => {
+      const wtList = (await chat!.api.list(wtDir)).sessions
+      const sibList = (await chat!.api.list(siblingDir)).sessions
+      return wtList.length === 1 && !wtList[0].busy && sibList.length === 1 && !sibList[0].busy ? true : undefined
+    })
+
+    // Remove the worktree directory first (matching real git worktree remove order), then call deleteForCwd with mainCwd + branch.
+    await fs.rm(wtDir, { recursive: true, force: true })
+    await chat.api.deleteForCwd(wtDir, { mainCwd: mainDir, branch: 'fix/styling-cleanup', worktreeName: 'repo-wt' })
+
+    // Worktree has no sessions left; sibling is untouched; uncommitted draft was not archived.
+    expect((await chat.api.list(wtDir)).sessions).toEqual([])
+    expect((await chat.api.list(siblingDir)).sessions.map((s) => s.id)).toEqual([siblingSession.id])
+
+    // Main checkout now holds the relocated session marked archived + detached with original branch & path.
+    const mainSessions = (await chat.api.list(mainDir)).sessions
+    expect(mainSessions).toHaveLength(1)
+    expect(mainSessions[0]).toMatchObject({
+      id: wtCommitted.id,
+      cwd: mainDir,
+      archived: true,
+      unread: false,
+      busy: false,
+      detached: {
+        cwd: wtDir,
+        branch: 'fix/styling-cleanup',
+        worktreeName: 'repo-wt',
+      },
+    })
+    expect(mainSessions[0].detached?.detachedAt).toEqual(expect.any(Number))
+    expect(mainSessions.some((s) => s.id === wtDraft.id)).toBe(false)
+
+    // Broadcasts updated both the removed worktree and the main checkout.
+    expect(sessionBroadcasts.some((b) => b.cwd === wtDir && b.sessions.length === 0)).toBe(true)
+    expect(sessionBroadcasts.some((b) => b.cwd === mainDir && b.sessions.some((s) => s.id === wtCommitted.id && Boolean(s.detached)))).toBe(true)
+
+    // Transcript and backend history files remain on disk.
+    await expect(fs.stat(path.join(storageDir, 'transcripts', `${wtCommitted.id}.json`))).resolves.toBeDefined()
+    await expect(fs.stat(path.join(storageDir, 'pi', `${wtCommitted.id}.jsonl`))).resolves.toBeDefined()
+
+    // Opening the detached session serves its full transcript without creating a new live backend session.
+    const createCountBeforeOpen = mock1.createdOptions.length
+    const opened = await chat.api.open(mainDir, wtCommitted.id)
+    expect(mock1.createdOptions.length).toBe(createCountBeforeOpen)
+    expect(opened.detached).toMatchObject({ cwd: wtDir, branch: 'fix/styling-cleanup', worktreeName: 'repo-wt' })
+    expect(opened.transcript.items.some((item) => item.kind === 'user' && item.text === 'Design notes for feature')).toBe(true)
+    expect(opened.transcript.items.some((item) => item.kind === 'assistant' && item.text.includes('Reply to: Design notes for feature'))).toBe(true)
+
+    // Detached sessions reject resume/write/unarchive operations, while allowing rename.
+    await expect(chat.api.prompt(mainDir, 'Should fail', [], wtCommitted.id)).rejects.toThrow(/detached/i)
+    await expect(chat.api.setModel(mainDir, 'mock', 'm1', wtCommitted.id)).rejects.toThrow(/read-only/i)
+    await expect(chat.api.setReasoningEffort(mainDir, 'high', wtCommitted.id)).rejects.toThrow(/read-only/i)
+    await expect(chat.api.setArchived(mainDir, wtCommitted.id, false)).rejects.toThrow(/stay archived/i)
+
+    const renamed = await chat.api.rename(mainDir, wtCommitted.id, 'Preserved Design Notes')
+    expect(renamed.title).toBe('Preserved Design Notes')
+    expect(renamed.detached?.branch).toBe('fix/styling-cleanup')
+
+    // Persistence across restart keeps detached metadata and archived state intact.
+    chat.shutdown()
+    await chat.flush()
+    const mock2 = createMockBackend()
+    chatReloaded = createAgentChatApi({
+      backend: mock2.backend,
+      initialAccess: 'ask',
+      storageDir: () => storageDir,
+      emitEvent: () => undefined,
+    })
+
+    const reloadedList = (await chatReloaded.api.list(mainDir)).sessions
+    expect(reloadedList).toHaveLength(1)
+    expect(reloadedList[0]).toMatchObject({
+      id: wtCommitted.id,
+      title: 'Preserved Design Notes',
+      archived: true,
+      detached: { cwd: wtDir, branch: 'fix/styling-cleanup', worktreeName: 'repo-wt' },
+    })
+
+    // Forking the detached session into a live checkout creates a live, non-detached session with full history.
+    const forked = await chatReloaded.api.fork(mainDir, wtCommitted.id, { cwd: mainDir, title: 'Continued on main' })
+    expect(forked.archived).toBe(false)
+    expect(forked.detached).toBeUndefined()
+    expect(forked.cwd).toBe(mainDir)
+    expect(mock2.createdOptions.at(-1)?.forkFrom).toBe(path.join(storageDir, 'pi', `${wtCommitted.id}.jsonl`))
+
+    const openedFork = await chatReloaded.api.open(mainDir, forked.id)
+    expect(openedFork.detached).toBeUndefined()
+    expect(openedFork.transcript.items.some((item) => item.kind === 'user' && item.text === 'Design notes for feature')).toBe(true)
+
+    // The original detached session remains archived and untouched.
+    const afterFork = (await chatReloaded.api.list(mainDir)).sessions
+    expect(afterFork.find((s) => s.id === wtCommitted.id)?.detached?.branch).toBe('fix/styling-cleanup')
+  })
+
+  it('deleteForCwd uses resolveMainCheckout when options are omitted, and falls back to deletion when main checkout is missing or inside cwd', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-chat-relocate-fallback-'))
+    const storageDir = path.join(tmpRoot, 'storage')
+    const mainDir = path.join(tmpRoot, 'repo-main')
+    const wt1 = path.join(tmpRoot, 'repo-wt-1')
+    const wt2 = path.join(tmpRoot, 'repo-wt-2')
+    await Promise.all([fs.mkdir(mainDir, { recursive: true }), fs.mkdir(wt1, { recursive: true }), fs.mkdir(wt2, { recursive: true })])
+
+    let chat: ReturnType<typeof createAgentChatApi> | null = null
+    cleanups.push(async () => {
+      chat?.shutdown()
+      if (chat) await chat.flush()
+      await fs.rm(tmpRoot, { recursive: true, force: true })
+    })
+
+    const { backend } = createMockBackend()
+    chat = createAgentChatApi({
+      backend,
+      initialAccess: 'ask',
+      storageDir: () => storageDir,
+      resolveMainCheckout: async (cwd) => (cwd === wt1 ? { mainCwd: mainDir, branch: 'feat/auto-resolved', worktreeName: 'repo-wt-1' } : null),
+      emitEvent: () => undefined,
+    })
+
+    const s1 = await chat.api.create(wt1)
+    await chat.api.prompt(wt1, 'Auto resolved', [], s1.id)
+    const s2 = await chat.api.create(wt2)
+    await chat.api.prompt(wt2, 'Unresolvable main', [], s2.id)
+    await viWaitFor(async () => {
+      const l1 = (await chat!.api.list(wt1)).sessions
+      const l2 = (await chat!.api.list(wt2)).sessions
+      return l1.length === 1 && !l1[0].busy && l2.length === 1 && !l2[0].busy ? true : undefined
+    })
+
+    // 1. Omitted options fall back to resolveMainCheckout.
+    await chat.api.deleteForCwd(wt1)
+    const mainList = (await chat.api.list(mainDir)).sessions
+    expect(mainList).toHaveLength(1)
+    expect(mainList[0]).toMatchObject({
+      id: s1.id,
+      archived: true,
+      detached: { cwd: wt1, branch: 'feat/auto-resolved', worktreeName: 'repo-wt-1' },
+    })
+
+    // 2. mainCwd pointing to a non-existent folder or to cwd itself falls back to deleting.
+    await chat.api.deleteForCwd(wt2, { mainCwd: wt2 })
+    expect((await chat.api.list(wt2)).sessions).toEqual([])
+    expect((await chat.api.list(mainDir)).sessions.map((s) => s.id)).toEqual([s1.id])
+    await expect(fs.stat(path.join(storageDir, 'transcripts', `${s2.id}.json`))).rejects.toThrow()
+  })
+
   it('blocks write tools in read-only mode, denies pending approvals, and updates live sessions on mode toggle', async () => {
     const storageDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-chat-readonly-'))
     let chat: ReturnType<typeof createAgentChatApi> | null = null
@@ -2300,6 +2484,75 @@ describe('reasoning effort settings and agent chat integration', () => {
     } finally {
       for (const cleanup of cleanups.reverse()) await cleanup()
     }
+  })
+})
+
+describe('describeChatCheckout and detached filtering', () => {
+  it('formats branch, checkout kind, detached HEAD, and full path tooltip', () => {
+    expect(
+      describeChatCheckout({
+        path: '/Users/dev/opengit',
+        isLinkedWorktree: false,
+        head: { type: 'branch', name: 'develop' },
+      }),
+    ).toEqual({
+      branchLabel: 'develop',
+      kind: 'main',
+      kindLabel: 'main checkout',
+      path: '/Users/dev/opengit',
+      tooltip: 'Main checkout · develop\n/Users/dev/opengit',
+    })
+
+    expect(
+      describeChatCheckout({
+        path: '/Users/dev/opengit.worktrees/fix-styling',
+        isLinkedWorktree: true,
+        head: { type: 'branch', name: 'fix/styling-cleanup' },
+      }),
+    ).toEqual({
+      branchLabel: 'fix/styling-cleanup',
+      kind: 'worktree',
+      kindLabel: 'worktree',
+      path: '/Users/dev/opengit.worktrees/fix-styling',
+      tooltip: 'Linked worktree · fix/styling-cleanup\n/Users/dev/opengit.worktrees/fix-styling',
+    })
+
+    expect(
+      describeChatCheckout({
+        path: '/Users/dev/opengit-detached',
+        isLinkedWorktree: true,
+        head: { type: 'detached', sha: '1234567890abcdef' },
+      }).branchLabel,
+    ).toBe('HEAD (1234567)')
+  })
+
+  it('matches detached sessions by original branch or worktree name when filtering', () => {
+    const sessions: AgentSessionSummary[] = [
+      {
+        id: 's1',
+        cwd: '/repo',
+        title: 'API audit',
+        titleManual: false,
+        createdAt: 1,
+        updatedAt: 2,
+        archived: true,
+        unread: false,
+        busy: false,
+        waitingApproval: false,
+        model: null,
+        messageCount: 1,
+        detached: {
+          cwd: '/repo-wt-auth',
+          branch: 'feat/oauth-refresh',
+          worktreeName: 'repo-wt-auth',
+          detachedAt: 3,
+        },
+      },
+    ]
+
+    expect(filterChatSessions(sessions, { filter: 'active' })).toEqual([])
+    expect(filterChatSessions(sessions, { filter: 'archived', query: 'oauth-refresh' }).map((s) => s.id)).toEqual(['s1'])
+    expect(filterChatSessions(sessions, { filter: 'all', query: 'wt-auth' }).map((s) => s.id)).toEqual(['s1'])
   })
 })
 

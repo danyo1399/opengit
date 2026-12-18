@@ -2642,4 +2642,152 @@ describe('agent chat', () => {
     await app.page.getByTestId('chat-session-item').first().click()
     await expect.poll(() => app!.page.getByTestId('chat-reasoning').inputValue()).toBe('minimal')
   })
+
+  test('shows checkout chip in header, runs/forks explicitly in opengit.defaultBranch checkout, and preserves detached sessions on worktree removal with running-session warning', async () => {
+    const slowTurn: { release: (() => void) | null } = { release: null }
+    const model = await standInAgentModel({
+      streamText: async (emit, body) => {
+        const text = JSON.stringify(body)
+        if (text.includes('HOLD_SLOW_TURN')) {
+          emit('Working on slow task…')
+          await new Promise<void>((resolve) => {
+            slowTurn.release = resolve
+          })
+          emit(' finished.')
+          return
+        }
+        emit('Preserved design analysis response.')
+      },
+    })
+    cleanups.push(async () => {
+      slowTurn.release?.()
+      await model.close()
+    })
+
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# checkout visibility demo\n')
+      f.commit('Initial commit', '2026-12-01T10:00:00Z')
+      // Configure develop as the default branch override and check it out in the main checkout.
+      f.git(['checkout', '-b', 'develop'])
+      f.git(['config', '--local', 'opengit.defaultBranch', 'develop'])
+      // Create a linked worktree on a feature branch.
+      f.git(['worktree', 'add', '-b', 'feat/ephemeral', f.path('wt-ephemeral')])
+    })
+
+    const realMain = await fs.realpath(fixture.dir)
+    const realWt = await fs.realpath(fixture.path('wt-ephemeral'))
+
+    app = await launchApp({ openPath: fixture.dir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await configureAi(page, model.url, 'stand-in', 'openai', 'stand-in-key')
+    await page.getByTestId('toolbar-chat').click()
+    await page.getByTestId('agent-chat').waitFor()
+    await expect.poll(() => page.getByTestId('chat-model').inputValue()).toBe('standin/stand-in')
+
+    // 1. Main checkout header chip displays branch, "main checkout", and full path tooltip; no redundant default-branch action.
+    const chip = page.getByTestId('chat-checkout-chip')
+    await expect.poll(() => chip.textContent()).toContain('develop')
+    await expect.poll(() => chip.textContent()).toContain('main checkout')
+    expect(await chip.getAttribute('data-checkout-kind')).toBe('main')
+    expect(await chip.getAttribute('data-tip')).toContain(realMain)
+    expect(await page.getByTestId('chat-default-branch-action').count()).toBe(0)
+
+    // 2. Switch to the linked worktree and verify header chip + explicit "Run in develop" action (honoring opengit.defaultBranch).
+    await ensureSectionOpen(page, 'worktrees')
+    const wtRow = page.locator(`[data-section="worktrees"] [data-worktree="${realWt}"]`)
+    await wtRow.click()
+    await expect.poll(() => wtRow.getAttribute('class')).toContain('og-ref--current')
+    await page.getByTestId('toolbar-chat').click()
+    await page.getByTestId('agent-chat').waitFor()
+    await expect.poll(() => chip.textContent()).toContain('feat/ephemeral')
+    await expect.poll(() => chip.textContent()).toContain('worktree')
+    expect(await chip.getAttribute('data-checkout-kind')).toBe('worktree')
+    expect(await chip.getAttribute('data-tip')).toContain(realWt)
+
+    const defaultAction = page.getByTestId('chat-default-branch-action')
+    await defaultAction.waitFor()
+    await expect.poll(() => defaultAction.textContent()).toContain('Run in develop')
+
+    // Clicking "Run in develop" explicitly opens the default-branch checkout for a new chat.
+    await defaultAction.click()
+    await expect.poll(() => chip.textContent()).toContain('develop')
+    await expect.poll(() => chip.textContent()).toContain('main checkout')
+
+    // 3. Return to the linked worktree and start a chat; it stays scoped to the worktree (never implicitly retargeted).
+    await ensureSectionOpen(page, 'worktrees')
+    await wtRow.click()
+    await expect.poll(() => wtRow.getAttribute('class')).toContain('og-ref--current')
+    await expect.poll(() => chip.textContent()).toContain('feat/ephemeral')
+
+    await page.getByTestId('chat-input').fill('Architecture review for ephemeral feature')
+    await page.getByTestId('chat-input').press('Enter')
+    await page.getByText('Preserved design analysis response.').waitFor()
+    await page.getByTestId('chat-stop').waitFor({ state: 'detached' })
+
+    // With an open committed session in the worktree, the header action becomes "Fork to develop".
+    await expect.poll(() => defaultAction.textContent()).toContain('Fork to develop')
+    await defaultAction.click()
+    await expect.poll(() => chip.textContent()).toContain('develop')
+    await expect.poll(() => chip.textContent()).toContain('main checkout')
+    await page.getByText('Preserved design analysis response.').waitFor()
+    await expect.poll(() => page.getByTestId('chat-session-switcher').textContent()).toContain('(fork)')
+
+    // 4. Switch back to the worktree, start a running chat turn, and remove the worktree -> warning appears and session is preserved.
+    await ensureSectionOpen(page, 'worktrees')
+    await wtRow.click()
+    await expect.poll(() => wtRow.getAttribute('class')).toContain('og-ref--current')
+    await expect.poll(() => chip.textContent()).toContain('feat/ephemeral')
+
+    await page.getByTestId('chat-input').fill('HOLD_SLOW_TURN while removing')
+    await page.getByTestId('chat-input').press('Enter')
+    await page.getByTestId('chat-stop').waitFor()
+
+    // Right-click the linked worktree and choose "Remove worktree…".
+    await wtRow.click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Remove worktree…' }).click()
+    const removeDialog = page.getByRole('dialog').filter({ hasText: 'Remove the worktree' })
+    await removeDialog.waitFor()
+    // Existing running-session warning is surfaced.
+    await expect.poll(() => removeDialog.textContent()).toContain('agent chat')
+
+    // Confirm removal; release the slow stream in case abort races, then wait for switch back to main checkout.
+    await removeDialog.getByRole('button', { name: 'Remove worktree' }).click()
+    slowTurn.release?.()
+    await removeDialog.waitFor({ state: 'detached' })
+    await expect.poll(() => chip.textContent()).toContain('develop')
+    await expect.poll(() => chip.textContent()).toContain('main checkout')
+
+    // 5. Inspect Archived sessions under main checkout: the worktree's session is preserved as Detached with original branch.
+    await page.getByTestId('chat-back-to-sessions').click()
+    const homeList = page.getByTestId('chat-sessions-home')
+    await homeList.waitFor()
+    await page.getByTestId('chat-sessions-filter').click()
+    await page.getByRole('menuitem', { name: /Archived/ }).click()
+
+    const detachedRow = homeList.locator('[data-testid="chat-session-item"][data-detached="true"]')
+    await expect.poll(() => detachedRow.count()).toBe(1)
+    expect(await detachedRow.first().textContent()).toContain('feat/ephemeral')
+    expect(await detachedRow.first().textContent()).toContain('Detached')
+
+    // Open the detached session: transcript is readable, composer is replaced by read-only detached bar with Fork button.
+    await detachedRow.first().click()
+    await page.getByTestId('chat-detached-bar').waitFor()
+    expect(await page.getByTestId('chat-detached-branch').textContent()).toContain('feat/ephemeral')
+    await page.getByText('Preserved design analysis response.').waitFor()
+    expect(await page.getByTestId('chat-composer').count()).toBe(0)
+
+    // Fork the detached session into a live checkout via the detached bar action.
+    await page.getByTestId('chat-detached-fork').click()
+    const forkDialog = page.getByRole('dialog').filter({ hasText: 'Fork detached session' })
+    await forkDialog.waitFor()
+    await page.getByLabel('Session name').fill('Continued after worktree removal')
+    await forkDialog.getByRole('button', { name: 'Fork session' }).click()
+    await forkDialog.waitFor({ state: 'detached' })
+
+    // Forked session is live (composer visible) and retains the preserved transcript.
+    await expect.poll(() => page.getByTestId('chat-session-switcher').textContent()).toContain('Continued after worktree removal')
+    await page.getByTestId('chat-composer').waitFor()
+    await page.getByText('Preserved design analysis response.').waitFor()
+  })
 })

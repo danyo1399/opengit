@@ -534,6 +534,64 @@ export function looksBinary(bytes: Uint8Array): boolean {
 /** The image types models take as they are; any other image is made a PNG first. */
 export const MODEL_IMAGE_TYPES: ReadonlySet<string> = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp'])
 
+/** Origin recorded when a session is relocated from a removed worktree to the main checkout. */
+export interface DetachedSessionOrigin {
+  /** Original checkout path of the removed worktree. */
+  cwd: string
+  /** Branch checked out in the removed worktree when it was removed, if known. */
+  branch?: string
+  /** Folder/display name of the removed worktree, if known. */
+  worktreeName?: string
+  /** Epoch ms when the session was detached. */
+  detachedAt: number
+}
+
+/** Checkout context shown in the Agent Chat header chip. */
+export interface ChatCheckoutContext {
+  /** Active branch name, or detached HEAD description. */
+  branchLabel: string
+  /** Whether the active checkout is the main checkout or a linked worktree. */
+  kind: 'main' | 'worktree'
+  /** Human-readable checkout kind shown in the header chip. */
+  kindLabel: 'main checkout' | 'worktree'
+  /** Full filesystem path of the checkout. */
+  path: string
+  /** Tooltip detailing the checkout kind, branch, and full path. */
+  tooltip: string
+}
+
+/** Describe the active checkout for the Agent Chat header context chip. */
+export function describeChatCheckout(params: {
+  path: string
+  isLinkedWorktree: boolean
+  head?: { type: 'branch'; name: string } | { type: 'unborn'; name: string } | { type: 'detached'; sha: string } | null
+  worktreeBranch?: string
+  worktreeSha?: string
+}): ChatCheckoutContext {
+  const kind: 'main' | 'worktree' = params.isLinkedWorktree ? 'worktree' : 'main'
+  const kindLabel: 'main checkout' | 'worktree' = params.isLinkedWorktree ? 'worktree' : 'main checkout'
+  let branchLabel: string
+  if (params.head?.type === 'branch' || params.head?.type === 'unborn') {
+    branchLabel = params.head.name
+  } else if (params.head?.type === 'detached') {
+    branchLabel = `HEAD (${params.head.sha.slice(0, 7)})`
+  } else if (params.worktreeBranch) {
+    branchLabel = params.worktreeBranch
+  } else if (params.worktreeSha) {
+    branchLabel = `HEAD (${params.worktreeSha.slice(0, 7)})`
+  } else {
+    branchLabel = params.path.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || params.path
+  }
+  const kindTitle = params.isLinkedWorktree ? 'Linked worktree' : 'Main checkout'
+  return {
+    branchLabel,
+    kind,
+    kindLabel,
+    path: params.path,
+    tooltip: `${kindTitle} · ${branchLabel}\n${params.path}`,
+  }
+}
+
 /** Summary metadata for an agent chat session shown in the sessions list and quick-switcher. */
 export interface AgentSessionSummary {
   id: string
@@ -549,6 +607,8 @@ export interface AgentSessionSummary {
   model: AgentModelInfo | null
   reasoningEffort?: AiReasoningEffort
   messageCount: number
+  /** Present when this session was preserved from a removed worktree and is read-only. */
+  detached?: DetachedSessionOrigin
 }
 
 /** Listed sessions and available models for a checkout. */
@@ -575,6 +635,8 @@ export interface AgentSessionInfo {
   model: AgentModelInfo | null
   reasoningEffort?: AiReasoningEffort
   models: AgentModelInfo[]
+  /** Present when this session was preserved from a removed worktree and is read-only. */
+  detached?: DetachedSessionOrigin
 }
 
 /** True when any transcript item is waiting for the user to approve a tool call. */
@@ -671,7 +733,12 @@ export function filterChatSessions(
     if (filter === 'active' && session.archived) return false
     if (filter === 'archived' && !session.archived) return false
     if (!q) return true
-    return session.title.toLowerCase().includes(q) || (session.model?.name.toLowerCase().includes(q) ?? false)
+    return (
+      session.title.toLowerCase().includes(q) ||
+      (session.model?.name.toLowerCase().includes(q) ?? false) ||
+      (session.detached?.branch?.toLowerCase().includes(q) ?? false) ||
+      (session.detached?.worktreeName?.toLowerCase().includes(q) ?? false)
+    )
   })
 }
 

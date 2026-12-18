@@ -20,6 +20,7 @@ import {
   formatSessionRelativeTime,
   type AgentModelInfo,
   type AgentSessionSummary,
+  type DetachedSessionOrigin,
 } from '@shared/agentChat'
 
 export interface ChatSessionSwitcherProps {
@@ -29,6 +30,7 @@ export interface ChatSessionSwitcherProps {
     busy: boolean
     waitingApproval: boolean
     model: AgentModelInfo | null
+    detached?: DetachedSessionOrigin
   }
   sessions: readonly AgentSessionSummary[]
   showBack: boolean
@@ -178,6 +180,7 @@ export function ChatSessionSwitcher({
           </>
         )}
         <span className="og-chat__session-trigger-title">{activeSession.title}</span>
+        {activeSession.detached && <span className="og-chat__session-tag og-chat__session-tag--detached">Detached</span>}
         <ChevronDown className="og-chat__session-trigger-chevron" aria-hidden />
       </button>
 
@@ -289,8 +292,10 @@ export function ChatSessionSwitcher({
                           <span className="og-chat__switcher-title">{item.title}</span>
                           <span className="og-chat__switcher-sub">
                             {item.model?.name ? `${item.model.name} · ` : ''}
+                            {item.detached?.branch ? `${item.detached.branch} · ` : ''}
                             {formatSessionRelativeTime(item.updatedAt, now)}
                           </span>
+                          {item.detached && <span className="og-chat__session-tag og-chat__session-tag--detached">Detached</span>}
                         </div>
                       )}
                     </div>
@@ -308,21 +313,29 @@ export function ChatSessionSwitcher({
                         >
                           <Pencil aria-hidden />
                         </button>
+                        {!item.detached && (
+                          <button
+                            type="button"
+                            className="og-chat__row-btn"
+                            aria-label={item.archived ? 'Unarchive session' : 'Archive session'}
+                            title={item.archived ? 'Unarchive session' : 'Archive session'}
+                            data-testid="chat-switcher-archive"
+                            onClick={() => void onArchive(item.id, !item.archived)}
+                          >
+                            {item.archived ? <ArchiveRestore aria-hidden /> : <Check aria-hidden />}
+                          </button>
+                        )}
                         <button
                           type="button"
                           className="og-chat__row-btn"
-                          aria-label={item.archived ? 'Unarchive session' : 'Archive session'}
-                          title={item.archived ? 'Unarchive session' : 'Archive session'}
-                          data-testid="chat-switcher-archive"
-                          onClick={() => void onArchive(item.id, !item.archived)}
-                        >
-                          {item.archived ? <ArchiveRestore aria-hidden /> : <Check aria-hidden />}
-                        </button>
-                        <button
-                          type="button"
-                          className="og-chat__row-btn"
-                          aria-label="Fork session"
-                          title={item.busy ? 'Stop the run to fork this session' : 'Fork session'}
+                          aria-label={item.detached ? 'Fork to a live checkout' : 'Fork session'}
+                          title={
+                            item.busy
+                              ? 'Stop the run to fork this session'
+                              : item.detached
+                                ? 'Fork to a live checkout'
+                                : 'Fork session'
+                          }
                           disabled={item.busy}
                           data-testid="chat-switcher-fork"
                           onClick={() => {

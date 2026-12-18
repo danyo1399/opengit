@@ -191,7 +191,11 @@ describe('deleteMergedBranches with worktrees', () => {
       'deleteBranch:feat/clean-wt',
       'deleteBranch:feat/plain',
     ])
-    expect(cleanupRemovedWorktreeMock).toHaveBeenCalledWith('/repo-clean')
+    expect(cleanupRemovedWorktreeMock).toHaveBeenCalledWith('/repo-clean', {
+      mainCwd: '/repo',
+      branch: 'feat/clean-wt',
+      worktreeName: 'repo-clean',
+    })
     expect(onBranchDeleted).toHaveBeenCalledTimes(2)
     expect(refresh).toHaveBeenCalledWith('refs')
 
