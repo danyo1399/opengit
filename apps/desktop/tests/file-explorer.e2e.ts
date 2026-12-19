@@ -588,11 +588,12 @@ describe('file explorer panel and editor tools', () => {
       await page.getByTestId('toolbar-explorer').click()
       await page.getByTestId('file-explorer-panel').waitFor()
 
-      // File symlink renders with file-type icon, symlink badge, and tooltip target.
+      // File symlink renders with file-type icon, symlink badge, and left-side full-path + target tooltip.
       const appLink = page.locator('[data-explorer-file="app-link.ts"]')
       await appLink.waitFor()
       expect(await appLink.getAttribute('data-symlink')).toBe('true')
-      expect(await appLink.getAttribute('data-tip')).toBe('Symbolic link → src/app.ts')
+      expect(await appLink.getAttribute('data-tip')).toBe('app-link.ts\nSymbolic link → src/app.ts')
+      expect(await appLink.getAttribute('data-tip-side')).toBe('left')
       expect(await appLink.locator('.og-file-icon[data-file-icon="typescript"]').count()).toBe(1)
       expect(await appLink.locator('.og-explorer__symlink-badge').count()).toBe(1)
 
@@ -606,7 +607,8 @@ describe('file explorer panel and editor tools', () => {
       expect(await srcLink.getAttribute('aria-expanded')).toBe('false')
       expect(await srcLink.getAttribute('data-symlink')).toBe('true')
       expect(await extLink.getAttribute('data-symlink')).toBe('true')
-      expect(await extLink.getAttribute('data-tip')).toBe(`Symbolic link → ${externalDir}`)
+      expect(await extLink.getAttribute('data-tip')).toBe(`ext-link\nSymbolic link → ${externalDir}`)
+      expect(await extLink.getAttribute('data-tip-side')).toBe('left')
       expect(await ignLink.getAttribute('data-symlink')).toBe('true')
       expect(await ignLink.getAttribute('data-ignored')).toBe('true')
 
@@ -670,8 +672,19 @@ describe('file explorer panel and editor tools', () => {
       await brokenLink.waitFor()
       expect(await brokenLink.getAttribute('data-symlink')).toBe('true')
       expect(await brokenLink.getAttribute('data-symlink-broken')).toBe('true')
-      expect(await brokenLink.getAttribute('data-tip')).toBe('Broken symbolic link → does-not-exist.txt')
+      expect(await brokenLink.getAttribute('data-tip')).toBe('broken-link.txt\nBroken symbolic link → does-not-exist.txt')
+      expect(await brokenLink.getAttribute('data-tip-side')).toBe('left')
       expect(await brokenLink.locator('.og-explorer__broken-icon').count()).toBe(1)
+
+      // Hovering a symlink row renders its full path and link target in a left-side popover.
+      const brokenBox = (await brokenLink.boundingBox())!
+      await brokenLink.locator('.og-file__name').hover()
+      const tooltip = page.locator('.og-tooltip')
+      await tooltip.waitFor({ state: 'visible' })
+      await expect.poll(() => tooltip.innerText()).toBe('broken-link.txt\nBroken symbolic link → does-not-exist.txt')
+      expect(await tooltip.getAttribute('data-side')).toBe('left')
+      const brokenTipBox = (await tooltip.boundingBox())!
+      expect(brokenTipBox.x + brokenTipBox.width).toBeLessThanOrEqual(brokenBox.x)
 
       await brokenLink.click()
       await page.locator('.og-toast--error').filter({ hasText: 'Broken symbolic link' }).waitFor()

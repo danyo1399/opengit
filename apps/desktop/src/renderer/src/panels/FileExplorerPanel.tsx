@@ -73,7 +73,15 @@ import { Button, IconButton } from '@renderer/ui/Button'
 import { FileTypeIcon } from '@renderer/ui/FileTypeIcon'
 import { EmptyState, SegmentedControl, Spinner } from '@renderer/ui/Misc'
 import { cx } from '@renderer/util/cx'
-import { buildWorktreeTree, filterWorktreeEntries, rebasePath, type ExplorerTreeFolder, type ExplorerTreeNode } from '@renderer/util/explorerTree'
+import {
+  buildWorktreeTree,
+  explorerEntryTooltip,
+  filterWorktreeEntries,
+  rebasePath,
+  symlinkTooltip,
+  type ExplorerTreeFolder,
+  type ExplorerTreeNode,
+} from '@renderer/util/explorerTree'
 import { compileFilterExpression } from '@renderer/util/fileFilter'
 import { comparePaths } from '@renderer/util/fileTree'
 import { baseName, countLabel, dirName } from '@renderer/util/format'
@@ -124,11 +132,6 @@ function statusCodeOf(file: FileChange): string {
   if (file.worktreeStatus && file.worktreeStatus !== ' ') return file.worktreeStatus
   if (file.indexStatus && file.indexStatus !== ' ') return file.indexStatus
   return ' '
-}
-
-function symlinkTooltip(broken: boolean, target?: string): string {
-  if (broken) return target ? `Broken symbolic link → ${target}` : 'Broken symbolic link'
-  return target ? `Symbolic link → ${target}` : 'Symbolic link'
 }
 
 export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
@@ -739,7 +742,8 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
         data-ignored={ignored ? 'true' : undefined}
         data-symlink={symlink ? 'true' : undefined}
         data-symlink-broken={brokenSymlink ? 'true' : undefined}
-        data-tip={symlink ? symlinkTooltip(brokenSymlink, symlinkTarget) : undefined}
+        data-tip={explorerEntryTooltip(filePath, { symlink, brokenSymlink, symlinkTarget })}
+        data-tip-side="left"
         onDragStart={startDrag(filePath, 'file')}
         onDragEnd={() => {
           draggedRef.current = null
@@ -875,7 +879,8 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
           data-kind="dir"
           data-ignored={ignored ? 'true' : undefined}
           data-symlink={symlink ? 'true' : undefined}
-          data-tip={symlink ? symlinkTooltip(false, node.symlinkTarget) : undefined}
+          data-tip={explorerEntryTooltip(node.path, { symlink, symlinkTarget: node.symlinkTarget })}
+          data-tip-side="left"
           onDragStart={startDrag(node.path, 'dir')}
           onDragEnd={() => {
             draggedRef.current = null

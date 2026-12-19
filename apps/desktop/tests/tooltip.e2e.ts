@@ -205,4 +205,113 @@ describe('tooltip positioning', () => {
     await expect.poll(() => diffPath.innerText()).toContain('compared with the working directory')
     expect(await diffPath.getAttribute('data-tip')).toBeNull()
   })
+
+  test('renders file explorer file and folder hover tooltips to the left of the row without covering adjacent rows', async () => {
+    const longFolderA = 'demos/3d-horse__jundot-qwen4-35b-a3b-oq6h-mtp-alpha-variant'
+    const longFolderB = 'demos/3d-horse__jundot-qwen4-35b-a3b-oq6h-mtp-beta-variant'
+    const nestedFileA = `${longFolderA}/index.html`
+    const nestedFileB = `${longFolderB}/index.html`
+
+    const fixture = await createFixture(async (f) => {
+      await f.write('.gitignore', 'ignored.log\n')
+      await f.write(nestedFileA, '<h1>Alpha</h1>\n')
+      await f.write(nestedFileB, '<h1>Beta</h1>\n')
+      await f.write('README.md', '# Demo\n')
+      f.commit('Initial', '2026-11-01T10:00:00Z')
+      await f.write('ignored.log', 'debug\n')
+    })
+
+    app = await launchApp({ openPath: fixture.dir })
+    const { page, screenshot } = app
+
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('toolbar-explorer').click()
+    const explorer = page.getByTestId('file-explorer-panel')
+    await explorer.waitFor()
+    await page.getByTestId('explorer-expand-all').click()
+
+    const tooltip = page.locator('.og-tooltip')
+    const viewport = await page.evaluate(() => ({ width: window.innerWidth, height: window.innerHeight }))
+    const overlaps = (
+      a: { x: number; y: number; width: number; height: number },
+      b: { x: number; y: number; width: number; height: number },
+    ) => a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y
+    const assertWithinViewport = (box: { x: number; y: number; width: number; height: number }) => {
+      expect(box.x).toBeGreaterThanOrEqual(7.5)
+      expect(box.x + box.width).toBeLessThanOrEqual(viewport.width - 7.5)
+      expect(box.y).toBeGreaterThanOrEqual(7.5)
+      expect(box.y + box.height).toBeLessThanOrEqual(viewport.height - 7.5)
+    }
+
+    const demosFolder = explorer.locator('[data-explorer-folder="demos"]')
+    const folderA = explorer.locator(`[data-explorer-folder="${longFolderA}"]`)
+    const fileA = explorer.locator(`[data-explorer-file="${nestedFileA}"]`)
+    const folderB = explorer.locator(`[data-explorer-folder="${longFolderB}"]`)
+    await folderA.waitFor()
+    await fileA.waitFor()
+    await folderB.waitFor()
+
+    const demosBox = (await demosFolder.boundingBox())!
+    const folderABox = (await folderA.boundingBox())!
+    const fileABox = (await fileA.boundingBox())!
+    const folderBBox = (await folderB.boundingBox())!
+
+    // 1. Hovering a folder row in Tree view shows its full path to the left without covering adjacent rows.
+    await folderA.locator('.og-file__name').hover()
+    await tooltip.waitFor({ state: 'visible' })
+    await expect.poll(() => tooltip.innerText()).toBe(longFolderA)
+    await expect.poll(() => tooltip.evaluate((el) => getComputedStyle(el).opacity)).toBe('1')
+    expect(await tooltip.getAttribute('data-side')).toBe('left')
+
+    const folderTipBox = (await tooltip.boundingBox())!
+    expect(folderTipBox.x + folderTipBox.width).toBeLessThanOrEqual(folderABox.x)
+    expect(Math.abs(folderTipBox.y + folderTipBox.height / 2 - (folderABox.y + folderABox.height / 2))).toBeLessThanOrEqual(2)
+    expect(overlaps(folderTipBox, demosBox)).toBe(false)
+    expect(overlaps(folderTipBox, fileABox)).toBe(false)
+    assertWithinViewport(folderTipBox)
+    await screenshot('tooltip-explorer-folder-left')
+
+    // 2. Hovering a file row in Tree view shows its full path to the left without covering adjacent rows.
+    await fileA.locator('.og-file__name').hover()
+    await tooltip.waitFor({ state: 'visible' })
+    await expect.poll(() => tooltip.innerText()).toBe(nestedFileA)
+    await expect.poll(() => tooltip.evaluate((el) => getComputedStyle(el).opacity)).toBe('1')
+    expect(await tooltip.getAttribute('data-side')).toBe('left')
+
+    const fileTipBox = (await tooltip.boundingBox())!
+    expect(fileTipBox.x + fileTipBox.width).toBeLessThanOrEqual(fileABox.x)
+    expect(Math.abs(fileTipBox.y + fileTipBox.height / 2 - (fileABox.y + fileABox.height / 2))).toBeLessThanOrEqual(2)
+    expect(overlaps(fileTipBox, folderABox)).toBe(false)
+    expect(overlaps(fileTipBox, folderBBox)).toBe(false)
+    assertWithinViewport(fileTipBox)
+    await screenshot('tooltip-explorer-file-left')
+
+    // 3. Hovering an inline row control/badge still shows its own tooltip without duplicates.
+    const ignoredRow = explorer.locator('[data-explorer-file="ignored.log"]')
+    await ignoredRow.waitFor()
+    await ignoredRow.locator('.og-file__name').hover()
+    await ignoredRow.locator('.og-explorer__ignored-icon').hover()
+    await tooltip.waitFor({ state: 'visible' })
+    await expect.poll(() => tooltip.innerText()).toBe('Ignored by Git')
+    expect(await tooltip.count()).toBe(1)
+
+    await ignoredRow.getByRole('button', { name: 'Edit file' }).hover()
+    await tooltip.waitFor({ state: 'visible' })
+    await expect.poll(() => tooltip.innerText()).toBe('Edit file')
+    expect(await tooltip.count()).toBe(1)
+
+    // 4. Hovering a file row in Path view also shows its full path to the left.
+    await explorer.getByRole('radio', { name: 'Path' }).click()
+    const pathFileB = explorer.locator(`[data-explorer-file="${nestedFileB}"]`)
+    await pathFileB.waitFor()
+    const pathFileBBox = (await pathFileB.boundingBox())!
+    await pathFileB.locator('.og-file__name').hover()
+    await tooltip.waitFor({ state: 'visible' })
+    await expect.poll(() => tooltip.innerText()).toBe(nestedFileB)
+    await expect.poll(() => tooltip.evaluate((el) => getComputedStyle(el).opacity)).toBe('1')
+    expect(await tooltip.getAttribute('data-side')).toBe('left')
+    const pathTipBox = (await tooltip.boundingBox())!
+    expect(pathTipBox.x + pathTipBox.width).toBeLessThanOrEqual(pathFileBBox.x)
+    assertWithinViewport(pathTipBox)
+  })
 })

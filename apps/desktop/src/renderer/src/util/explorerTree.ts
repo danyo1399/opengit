@@ -124,3 +124,21 @@ export function rebasePath(targetPath: string, fromPath: string, toPath: string)
   if (targetPath.startsWith(`${fromPath}/`)) return `${toPath}${targetPath.slice(fromPath.length)}`
   return null
 }
+
+/** Tooltip summary for a symbolic link entry (or its broken-link badge). */
+export function symlinkTooltip(broken: boolean, target?: string): string {
+  if (broken) return target ? `Broken symbolic link → ${target}` : 'Broken symbolic link'
+  return target ? `Symbolic link → ${target}` : 'Symbolic link'
+}
+
+/**
+ * Tooltip text for a File Explorer file or folder row: its full repository-relative
+ * path, with the symbolic link summary on a second line for symbolic links.
+ */
+export function explorerEntryTooltip(
+  entryPath: string,
+  options?: { symlink?: boolean; brokenSymlink?: boolean; symlinkTarget?: string },
+): string {
+  if (!options?.symlink) return entryPath
+  return `${entryPath}\n${symlinkTooltip(Boolean(options.brokenSymlink), options.symlinkTarget)}`
+}

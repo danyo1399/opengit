@@ -4,7 +4,7 @@ import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { copyPath, createDirectory, deletePath, listWorktreeDirectory, listWorktreeEntries, renamePath, resolveWorktreePath } from '../src/main/fileExplorer'
 import { useUi } from '../src/renderer/src/state/uiStore'
-import { buildWorktreeTree, filterWorktreeEntries, rebasePath } from '../src/renderer/src/util/explorerTree'
+import { buildWorktreeTree, explorerEntryTooltip, filterWorktreeEntries, rebasePath, symlinkTooltip } from '../src/renderer/src/util/explorerTree'
 import { isDraftDirty } from '../src/renderer/src/util/fileText'
 
 vi.mock('@renderer/api/client', () => ({ api: {}, errorMessage: (error: Error) => error.message }))
@@ -542,6 +542,34 @@ describe('explorerTree & fileText helpers', () => {
     expect(rebasePath('src/a.ts', 'src/a.ts', 'src/b.ts')).toBe('src/b.ts')
     expect(rebasePath('src/nested/a.ts', 'src', 'lib')).toBe('lib/nested/a.ts')
     expect(rebasePath('src2/a.ts', 'src', 'lib')).toBeNull()
+  })
+
+  it('formats explorer entry tooltips for regular entries and symlinks', () => {
+    expect(explorerEntryTooltip('README.md')).toBe('README.md')
+    expect(explorerEntryTooltip('demos/3d-horse__jundot-qwen4-35b-a3b/index.html')).toBe(
+      'demos/3d-horse__jundot-qwen4-35b-a3b/index.html',
+    )
+    expect(explorerEntryTooltip('demos/3d-horse__jundot-qwen4-35b-a3b')).toBe(
+      'demos/3d-horse__jundot-qwen4-35b-a3b',
+    )
+    expect(explorerEntryTooltip('src/app-link.ts', { symlink: true, symlinkTarget: 'src/app.ts' })).toBe(
+      'src/app-link.ts\nSymbolic link → src/app.ts',
+    )
+    expect(explorerEntryTooltip('ext-link', { symlink: true })).toBe('ext-link\nSymbolic link')
+    expect(
+      explorerEntryTooltip('links/broken-link.txt', {
+        symlink: true,
+        brokenSymlink: true,
+        symlinkTarget: 'missing.txt',
+      }),
+    ).toBe('links/broken-link.txt\nBroken symbolic link → missing.txt')
+    expect(explorerEntryTooltip('links/broken-link.txt', { symlink: true, brokenSymlink: true })).toBe(
+      'links/broken-link.txt\nBroken symbolic link',
+    )
+    expect(symlinkTooltip(false, 'target')).toBe('Symbolic link → target')
+    expect(symlinkTooltip(false)).toBe('Symbolic link')
+    expect(symlinkTooltip(true, 'missing')).toBe('Broken symbolic link → missing')
+    expect(symlinkTooltip(true)).toBe('Broken symbolic link')
   })
 
   it('detects dirty vs clean drafts accurately', () => {
