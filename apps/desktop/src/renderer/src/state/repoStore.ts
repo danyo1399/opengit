@@ -44,7 +44,7 @@ import {
   withAutoMode,
   type RefVisibility,
 } from '@renderer/state/refVisibility'
-import { pathKey, samePath } from '@renderer/util/paths'
+import { isSameOrSubpath, pathKey, samePath } from '@renderer/util/paths'
 import { comparePaths } from '@renderer/util/fileTree'
 
 export interface AgentChatLaunchRequest {
@@ -125,7 +125,7 @@ export interface TerminalTab {
   title: string
   /** Set once the shell has ended; the tab stays until it is closed. */
   exitCode: number | null
-  /** The folder the shell started in, when it is not the repository's own: an agent's worktree. */
+  /** The folder the shell started in, when it is not the repository's own: a subfolder or an agent's worktree. */
   cwd?: string
   /** A coding agent the shell was started for, if any. */
   agent?: {
@@ -1261,18 +1261,32 @@ export function nextWorkingTreeDiffView(
   return null
 }
 
-/** Whether a terminal tab belongs to `repoPath` (as opposed to a foreign worktree hosted in this store). */
-export function isWorktreeTerminal(tab: Pick<TerminalTab, 'cwd'>, repoPath: string): boolean {
-  return tab.cwd === undefined || samePath(tab.cwd, repoPath)
+/** Whether a terminal tab belongs to `repoPath` (including subdirectories, while excluding foreign worktrees). */
+export function isWorktreeTerminal(
+  tab: Pick<TerminalTab, 'cwd' | 'agent'>,
+  repoPath: string,
+  worktrees?: readonly Pick<Worktree, 'path'>[],
+): boolean {
+  if (tab.cwd === undefined) return true
+  if (!isSameOrSubpath(tab.cwd, repoPath)) return false
+  if (tab.agent && worktrees) {
+    for (const worktree of worktrees) {
+      if (samePath(worktree.path, repoPath)) continue
+      if (isSameOrSubpath(worktree.path, repoPath) && isSameOrSubpath(tab.cwd, worktree.path)) return false
+    }
+  }
+  return true
 }
 
 /** Terminal tabs attached to the store's own worktree (excluding foreign-worktree sessions hosted in the background). */
-export function worktreeTerminals(state: Pick<RepoState, 'path' | 'terminals'>): TerminalTab[] {
-  return state.terminals.filter((tab) => isWorktreeTerminal(tab, state.path))
+export function worktreeTerminals(state: Pick<RepoState, 'path' | 'terminals'> & Partial<Pick<RepoState, 'worktrees'>>): TerminalTab[] {
+  return state.terminals.filter((tab) => isWorktreeTerminal(tab, state.path, state.worktrees))
 }
 
 /** The active terminal tab id among terminals attached to this worktree, or the first local terminal if `activeTerminal` is missing or foreign. */
-export function activeWorktreeTerminal(state: Pick<RepoState, 'path' | 'terminals' | 'activeTerminal'>): string | null {
+export function activeWorktreeTerminal(
+  state: Pick<RepoState, 'path' | 'terminals' | 'activeTerminal'> & Partial<Pick<RepoState, 'worktrees'>>,
+): string | null {
   const local = worktreeTerminals(state)
   if (local.length === 0) return null
   if (state.activeTerminal && local.some((tab) => tab.id === state.activeTerminal)) return state.activeTerminal

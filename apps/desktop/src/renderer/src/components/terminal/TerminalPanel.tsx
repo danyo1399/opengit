@@ -319,9 +319,10 @@ function TerminalView({ tab, onShow }: { tab: TerminalTab; onShow: boolean }) {
 export function TerminalPanel({ hidden }: { hidden: boolean }) {
   const store = useRepoStore()
   const repoPath = useRepo((state) => state.path)
+  const worktrees = useRepo((state) => state.worktrees)
   const allTabs = useRepo((state) => state.terminals)
   const rawActive = useRepo((state) => state.activeTerminal)
-  const tabs = useMemo(() => allTabs.filter((tab) => isWorktreeTerminal(tab, repoPath)), [allTabs, repoPath])
+  const tabs = useMemo(() => allTabs.filter((tab) => isWorktreeTerminal(tab, repoPath, worktrees)), [allTabs, repoPath, worktrees])
   const active = rawActive && tabs.some((tab) => tab.id === rawActive) ? rawActive : (tabs[0]?.id ?? null)
   const maximized = useRepo((state) => state.terminalMaximized)
   const [height, setHeight] = useState(readHeight)
@@ -386,7 +387,7 @@ export function TerminalPanel({ hidden }: { hidden: boolean }) {
               type="button"
               className="og-terminal__select"
               aria-current={tab.id === active ? 'true' : undefined}
-              data-tip={tab.agent ? tab.title : undefined}
+              data-tip={tab.agent ? tab.title : tab.cwd || undefined}
               // Showing a tab gives it the keys, see `onShow` below.
               onClick={() => {
                 if (tab.id === active) return

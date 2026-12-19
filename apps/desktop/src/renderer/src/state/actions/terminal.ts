@@ -10,7 +10,7 @@ import { syncSavedAgentSessions, useApp } from '@renderer/state/appStore'
 import { clearTerminalInteraction, repoContextLabel, useNotifications } from '@renderer/state/notificationsStore'
 import { activeWorktreeTerminal, isWorktreeTerminal, worktreeTerminals, type RepoState, type TerminalTab } from '@renderer/state/repoStore'
 import { toast } from '@renderer/state/uiStore'
-import { samePath } from '@renderer/util/paths'
+import { lastSegment, samePath } from '@renderer/util/paths'
 import { bufferTerminalOutput, releaseTerminal } from '@renderer/components/terminal/keptTerminals'
 
 /** Repositories whose view has gone: a shell that finishes starting for one is ended at once. */
@@ -23,6 +23,16 @@ const renameRevision = new Map<string, number>()
 
 /** `zsh`, and `zsh 2` once there is more than one. */
 const title = (shell: string, count: number): string => (count === 1 ? shell : `${shell} ${count}`)
+
+/** Display title for a plain shell tab: `zsh` at the worktree root, or `zsh · <folder>` in a subdirectory. */
+function plainTerminalTitle(shell: string, localTabs: readonly TerminalTab[], repoPath: string, cwd?: string): string {
+  if (!cwd || samePath(cwd, repoPath)) return title(shell, localTabs.length + 1)
+  const folder = lastSegment(cwd)
+  if (!folder) return title(shell, localTabs.length + 1)
+  const base = `${shell} · ${folder}`
+  const sameFolderCount = localTabs.filter((tab) => !tab.agent && tab.cwd !== undefined && samePath(tab.cwd, cwd)).length
+  return sameFolderCount === 0 ? base : `${base} ${sameFolderCount + 1}`
+}
 
 /** Display title for an agent terminal tab. */
 export function agentTerminalTitle(agent: { name: string; task: string; sessionName?: string }, cwd?: string): string {
@@ -83,28 +93,29 @@ export async function addTerminal(
   }
   bufferTerminalOutput(handle.id)
   store.setState((state) => {
-    const isLocal = isWorktreeTerminal({ cwd }, state.path)
-    const localCount = worktreeTerminals(state).length
+    const tabAgent = agent
+      ? {
+          ...(agent.id ? { id: agent.id } : {}),
+          name: agent.name,
+          task: agent.task,
+          ...(agent.sessionName ? { sessionName: agent.sessionName } : {}),
+          ...(agent.sessionId ? { sessionId: agent.sessionId, savedAt: Date.now() } : {}),
+          ...(agent.status ? { status: agent.status } : {}),
+          live: agent.hooks && handle.agentStatus ? { hooks: agent.hooks, settings: handle.agentStatus.settings } : undefined,
+        }
+      : undefined
+    const isLocal = isWorktreeTerminal({ cwd, agent: tabAgent }, state.path, state.worktrees)
+    const localTabs = worktreeTerminals(state)
     return {
       terminals: [
         ...state.terminals,
         {
           id: handle.id,
-          title: agent ? agentTerminalTitle(agent, cwd) : title(handle.shell, localCount + 1),
+          title: agent ? agentTerminalTitle(agent, cwd) : plainTerminalTitle(handle.shell, localTabs, state.path, cwd),
           exitCode: null,
           ...(cwd ? { cwd } : {}),
           // With what the agent was given to make it tell what it is doing; without it when that could not be made.
-          agent: agent
-            ? {
-                ...(agent.id ? { id: agent.id } : {}),
-                name: agent.name,
-                task: agent.task,
-                ...(agent.sessionName ? { sessionName: agent.sessionName } : {}),
-                ...(agent.sessionId ? { sessionId: agent.sessionId, savedAt: Date.now() } : {}),
-                ...(agent.status ? { status: agent.status } : {}),
-                live: agent.hooks && handle.agentStatus ? { hooks: agent.hooks, settings: handle.agentStatus.settings } : undefined,
-              }
-            : undefined,
+          agent: tabAgent,
         },
       ],
       ...(isLocal ? { activeTerminal: handle.id, terminalOpen: true } : {}),
@@ -124,7 +135,7 @@ export function closeTerminal(store: StoreApi<RepoState>, id: string): void {
   const { terminals, activeTerminal, terminalOpen, terminalMaximized } = state
   const rest = terminals.filter((tab) => tab.id !== id)
   const localBefore = worktreeTerminals(state)
-  const localRest = rest.filter((tab) => isWorktreeTerminal(tab, state.path))
+  const localRest = rest.filter((tab) => isWorktreeTerminal(tab, state.path, state.worktrees))
   const localIndex = localBefore.findIndex((tab) => tab.id === id)
   const before = localIndex >= 0 ? localRest[Math.max(0, localIndex - 1)] : undefined
   const nextActive =
@@ -341,7 +352,7 @@ export function moveTerminal(fromStore: StoreApi<RepoState>, toStore: StoreApi<R
   const tab = fromState.terminals[index]
   const rest = fromState.terminals.filter((item) => item.id !== terminalId)
   const fromLocalBefore = worktreeTerminals(fromState)
-  const fromLocalRest = rest.filter((item) => isWorktreeTerminal(item, fromState.path))
+  const fromLocalRest = rest.filter((item) => isWorktreeTerminal(item, fromState.path, fromState.worktrees))
   const fromLocalIndex = fromLocalBefore.findIndex((item) => item.id === terminalId)
   const before = fromLocalIndex >= 0 ? fromLocalRest[Math.max(0, fromLocalIndex - 1)] : undefined
   const nextFromActive =
@@ -364,11 +375,12 @@ export function moveTerminal(fromStore: StoreApi<RepoState>, toStore: StoreApi<R
       path: state.path,
       terminals: nextTerminals,
       activeTerminal: state.activeTerminal,
+      worktrees: state.worktrees,
     })
     return {
       terminals: nextTerminals,
       activeTerminal:
-        isWorktreeTerminal(movedTab, state.path) && !state.activeTerminal
+        isWorktreeTerminal(movedTab, state.path, state.worktrees) && !state.activeTerminal
           ? terminalId
           : currentLocalActive,
     }
@@ -379,12 +391,19 @@ export function moveTerminal(fromStore: StoreApi<RepoState>, toStore: StoreApi<R
 
 /** Adopt any terminal tabs hosted in other stores whose working directory matches `targetStore`'s checkout. */
 export function adoptWorktreeTerminals(targetStore: StoreApi<RepoState>): void {
-  const targetPath = targetStore.getState().path
+  const targetState = targetStore.getState()
+  const targetPath = targetState.path
   for (const [otherPath, otherStore] of Object.entries(useApp.getState().repoStores)) {
     if (otherStore === targetStore) continue
-    const matchingIds = otherStore
-      .getState()
-      .terminals.filter((tab) => samePath(tab.cwd ?? otherPath, targetPath))
+    const otherState = otherStore.getState()
+    const otherWorktrees = [...(otherState.worktrees ?? []), { path: targetPath }]
+    const targetWorktrees = [...(targetState.worktrees ?? []), { path: otherPath }]
+    const matchingIds = otherState.terminals
+      .filter(
+        (tab) =>
+          !isWorktreeTerminal(tab, otherPath, otherWorktrees) &&
+          isWorktreeTerminal({ cwd: tab.cwd ?? otherPath, agent: tab.agent }, targetPath, targetWorktrees),
+      )
       .map((tab) => tab.id)
     for (const id of matchingIds) moveTerminal(otherStore, targetStore, id)
   }
@@ -434,7 +453,7 @@ export async function focusAgentTerminal(
   if (afterAdopt && afterAdopt.store !== targetStore) moveTerminal(afterAdopt.store, targetStore, terminalId)
 
   const targetTab = targetStore.getState().terminals.find((item) => item.id === terminalId)
-  if (!targetTab || !isWorktreeTerminal(targetTab, targetStore.getState().path)) return false
+  if (!targetTab || !isWorktreeTerminal(targetTab, targetStore.getState().path, targetStore.getState().worktrees)) return false
 
   targetStore.setState({ activeTerminal: terminalId, terminalOpen: true })
   return true

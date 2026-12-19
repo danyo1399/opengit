@@ -1,4 +1,4 @@
-import { lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
@@ -712,5 +712,75 @@ describe('file explorer panel and editor tools', () => {
     } finally {
       rmSync(externalDir, { recursive: true, force: true })
     }
+  })
+
+  test('opens a built-in terminal rooted at the chosen folder via the File Explorer context menu even when external terminal is preferred', async () => {
+    const fixture = await makeRepoFixture()
+    const bin = fixture.path('bin')
+    const home = fixture.path('home')
+    const externalLog = fixture.path('external-terminal.log')
+    mkdirSync(bin, { recursive: true })
+    mkdirSync(home, { recursive: true })
+    const standIn = path.join(bin, 'fake-ext-term')
+    writeFileSync(standIn, `#!/bin/sh\nprintf '%s|%s\\n' "$PWD" "$*" >> '${externalLog}'\n`)
+    chmodSync(standIn, 0o755)
+    writeFileSync(externalLog, '')
+
+    app = await launchApp({ openPath: fixture.dir, path: bin, home })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('graph-row').first().waitFor()
+
+    const terminalOutput = () =>
+      page.locator('[data-testid="terminal-view"]:not(.og-terminal__view--off) .xterm-rows').innerText()
+    const runInTerminal = async (command: string, expected: string) => {
+      await page.locator('[data-testid="terminal-view"]:not(.og-terminal__view--off)').click()
+      await page.keyboard.type(command)
+      await page.keyboard.press('Enter')
+      await expect.poll(() => terminalOutput(), { timeout: 20_000 }).toContain(expected)
+    }
+
+    await page.getByTestId('toolbar-explorer').click()
+    await page.getByTestId('file-explorer-panel').waitFor()
+
+    // Right-clicking `src` and choosing `Open in terminal` opens the built-in terminal inside `src`.
+    await page.locator('[data-explorer-folder="src"]').click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Open in terminal' }).click()
+    await page.getByTestId('terminal-panel').waitFor()
+    await expect.poll(() => page.getByTestId('terminal-tab').count()).toBe(1)
+    expect(await page.getByTestId('terminal-tab').first().innerText()).toContain('src')
+    const realSrc = realpathSync(path.join(fixture.dir, 'src'))
+    const srcSelect = page.getByTestId('terminal-tab').first().locator('.og-terminal__select')
+    expect(await srcSelect.getAttribute('data-tip')).toBe(realSrc)
+    await runInTerminal('echo "CWD=$(pwd -P)"', `CWD=${realSrc}`)
+
+    // Opening `dist` (git-ignored folder) appends and activates a second built-in terminal tab in `dist`.
+    await page.locator('[data-explorer-folder="dist"]').click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Open in terminal' }).click()
+    await expect.poll(() => page.getByTestId('terminal-tab').count()).toBe(2)
+    expect(await page.getByTestId('terminal-tab').nth(1).innerText()).toContain('dist')
+    const realDist = realpathSync(path.join(fixture.dir, 'dist'))
+    await runInTerminal('echo "DIST=$(pwd -P)"', `DIST=${realDist}`)
+
+    // Even when "Use the built-in terminal" is turned off and a custom external terminal is configured,
+    // File Explorer `Open in terminal` still opens in the built-in terminal and never invokes the external terminal.
+    await page.getByRole('tablist', { name: 'Open repositories' }).getByRole('button', { name: 'Preferences', exact: true }).click()
+    await page.getByTestId('preferences').waitFor()
+    await page.locator('.og-pref__nav').getByRole('button', { name: 'Terminal and editor', exact: true }).click()
+    await page.getByRole('switch', { name: 'Use the built-in terminal' }).click()
+    await page.getByLabel('Terminal', { exact: true }).selectOption('custom')
+    const cmdInput = page.getByTestId('custom-terminal-command')
+    await cmdInput.fill(standIn)
+    await cmdInput.press('Enter')
+
+    await page.locator('[data-tab-id^="repo:"]').first().click()
+    await page.getByTestId('file-explorer-panel').waitFor()
+    await page.locator('[data-explorer-folder="src"]').click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Open in terminal' }).click()
+
+    await expect.poll(() => page.getByTestId('terminal-tab').count()).toBe(3)
+    expect(await page.getByTestId('terminal-tab').nth(2).innerText()).toContain('src 2')
+    await runInTerminal('echo "EXT_CHECK=$(pwd -P)"', `EXT_CHECK=${realSrc}`)
+    expect(readFileSync(externalLog, 'utf8')).toBe('')
   })
 })

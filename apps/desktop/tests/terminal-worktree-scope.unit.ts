@@ -38,15 +38,17 @@ vi.mock('@renderer/state/notificationsStore', () => ({
   useNotifications: { getState: () => ({ add: vi.fn() }) },
 }))
 
+const toastMock = vi.fn()
+
 vi.mock('@renderer/state/uiStore', () => ({
-  toast: vi.fn(),
+  toast: toastMock,
 }))
 
 const { activeWorktreeTerminal, isWorktreeTerminal, worktreeTerminals } = await import('@renderer/state/repoStore')
 const { bufferTerminalOutput, releaseTerminal, takeBufferedTerminalOutput } = await import(
   '@renderer/components/terminal/keptTerminals'
 )
-const { addTerminal, closeTerminal, moveTerminal, openTerminal, toggleTerminal } = await import(
+const { addTerminal, adoptWorktreeTerminals, closeTerminal, moveTerminal, openTerminal, terminalExited, toggleTerminal } = await import(
   '@renderer/state/actions/terminal'
 )
 
@@ -80,6 +82,7 @@ describe('worktree terminal scoping', () => {
   beforeEach(() => {
     terminalOpenMock.mockReset()
     terminalCloseMock.mockReset()
+    toastMock.mockReset()
     for (const key of Object.keys(repoStores)) delete repoStores[key]
     listeners.clear()
     vi.stubGlobal('window', {
@@ -101,26 +104,44 @@ describe('worktree terminal scoping', () => {
     vi.unstubAllGlobals()
   })
 
-  it('matches terminals attached to the current worktree and excludes foreign worktrees', () => {
+  it('matches terminals attached to the current worktree (including subdirectories) and excludes foreign worktrees', () => {
     const repoPath = '/repos/app'
     expect(isWorktreeTerminal({ cwd: undefined }, repoPath)).toBe(true)
     expect(isWorktreeTerminal({ cwd: '/repos/app' }, repoPath)).toBe(true)
     expect(isWorktreeTerminal({ cwd: '/repos/app/' }, repoPath)).toBe(true)
+    expect(isWorktreeTerminal({ cwd: '/repos/app/src/components' }, repoPath)).toBe(true)
     expect(isWorktreeTerminal({ cwd: 'C:\\repos\\app\\' }, 'C:/repos/app')).toBe(true)
+    expect(isWorktreeTerminal({ cwd: 'C:\\repos\\app\\src\\nested' }, 'C:/repos/app')).toBe(true)
     expect(isWorktreeTerminal({ cwd: '/repos/app.worktrees/feat' }, repoPath)).toBe(false)
+    expect(isWorktreeTerminal({ cwd: '/repos/app-other' }, repoPath)).toBe(false)
+
+    // Nested linked worktree agent sessions stay excluded from the parent worktree,
+    // while plain shells opened in any subfolder remain visible in the current panel.
+    const nestedWorktrees = [{ path: '/repos/app' }, { path: '/repos/app/.worktrees/feat' }]
+    expect(
+      isWorktreeTerminal(
+        { cwd: '/repos/app/.worktrees/feat', agent: { name: 'Claude Code', task: '' } },
+        repoPath,
+        nestedWorktrees,
+      ),
+    ).toBe(false)
+    expect(isWorktreeTerminal({ cwd: '/repos/app/.worktrees/feat' }, repoPath, nestedWorktrees)).toBe(true)
+    expect(isWorktreeTerminal({ cwd: '/repos/app/src' }, repoPath, nestedWorktrees)).toBe(true)
 
     const local1 = makeTab('local-1')
     const foreign = makeTab('foreign-1', '/repos/app.worktrees/feat')
     const local2 = makeTab('local-2', '/repos/app/')
+    const sub = makeTab('local-sub', '/repos/app/src')
     const state = {
       path: repoPath,
-      terminals: [foreign, local1, local2],
+      terminals: [foreign, local1, local2, sub],
       activeTerminal: 'foreign-1',
     }
 
-    expect(worktreeTerminals(state).map((t) => t.id)).toEqual(['local-1', 'local-2'])
+    expect(worktreeTerminals(state).map((t) => t.id)).toEqual(['local-1', 'local-2', 'local-sub'])
     expect(activeWorktreeTerminal(state)).toBe('local-1')
     expect(activeWorktreeTerminal({ ...state, activeTerminal: 'local-2' })).toBe('local-2')
+    expect(activeWorktreeTerminal({ ...state, activeTerminal: 'local-sub' })).toBe('local-sub')
     expect(activeWorktreeTerminal({ path: repoPath, terminals: [foreign], activeTerminal: 'foreign-1' })).toBeNull()
   })
 
@@ -229,5 +250,76 @@ describe('worktree terminal scoping', () => {
     releaseTerminal('bg-2')
     expect(takeBufferedTerminalOutput('bg-2')).toEqual([])
     expect(listeners.get('terminal:data')?.size ?? 0).toBe(0)
+  })
+
+  it('opens subdirectory terminals in the local panel, labels duplicates, handles toggle/exit/failure, and protects adoption', async () => {
+    const repoPath = '/repos/app'
+    const subDir = '/repos/app/src/components'
+    const store = makeRepoStore(repoPath, { worktrees: [] })
+
+    let seq = 0
+    terminalOpenMock.mockImplementation(async () => ({ id: `sub-${++seq}`, pid: 200 + seq, shell: 'zsh' }))
+
+    // Opening a subdirectory terminal when panel is closed spawns in that folder and opens/activates it.
+    const firstId = await addTerminal(store, undefined, subDir)
+    expect(firstId).toBe('sub-1')
+    expect(terminalOpenMock).toHaveBeenCalledWith(subDir, { cols: 80, rows: 24 }, undefined)
+    expect(store.getState().terminalOpen).toBe(true)
+    expect(store.getState().activeTerminal).toBe('sub-1')
+    expect(store.getState().terminals[0]).toMatchObject({
+      id: 'sub-1',
+      title: 'zsh · components',
+      cwd: subDir,
+    })
+
+    // Opening a second terminal in the same subdirectory appends a numbered tab and keeps the first.
+    const secondId = await addTerminal(store, undefined, subDir)
+    expect(secondId).toBe('sub-2')
+    expect(store.getState().activeTerminal).toBe('sub-2')
+    expect(store.getState().terminals.map((t) => t.title)).toEqual(['zsh · components', 'zsh · components 2'])
+
+    // Toggling hides and re-shows without spawning a new shell.
+    await toggleTerminal(store)
+    expect(store.getState().terminalOpen).toBe(false)
+    await toggleTerminal(store)
+    expect(store.getState().terminalOpen).toBe(true)
+    expect(terminalOpenMock).toHaveBeenCalledTimes(2)
+
+    // Another store must not steal local subdirectory terminals during adoption,
+    // while a foreign terminal hosted in another store is adopted when its worktree opens.
+    const linkedPath = '/repos/app.worktrees/wt-b'
+    const linkedStore = makeRepoStore(linkedPath, {
+      worktrees: [],
+      terminals: [makeTab('evacuated-sub', '/repos/app/docs')],
+    })
+    repoStores[repoPath] = store
+    repoStores[linkedPath] = linkedStore
+
+    adoptWorktreeTerminals(linkedStore)
+    expect(store.getState().terminals.map((t) => t.id)).toEqual(['sub-1', 'sub-2'])
+
+    adoptWorktreeTerminals(store)
+    expect(store.getState().terminals.map((t) => t.id)).toEqual(['sub-1', 'sub-2', 'evacuated-sub'])
+    expect(linkedStore.getState().terminals).toEqual([])
+
+    // Clean exit removes each local subdirectory tab and closes the panel after the last one.
+    terminalExited(store, 'evacuated-sub', 0)
+    terminalExited(store, 'sub-2', 0)
+    expect(store.getState().activeTerminal).toBe('sub-1')
+    expect(store.getState().terminalOpen).toBe(true)
+    terminalExited(store, 'sub-1', 0)
+    expect(store.getState().terminals).toEqual([])
+    expect(store.getState().terminalOpen).toBe(false)
+
+    // Failed subdirectory open shows an error toast and keeps an empty panel closed.
+    terminalOpenMock.mockRejectedValueOnce(new Error('Cannot open a terminal: "/repos/app/missing" is not a folder.'))
+    const failedId = await addTerminal(store, undefined, '/repos/app/missing')
+    expect(failedId).toBeNull()
+    expect(toastMock).toHaveBeenCalledWith(
+      'error',
+      'The terminal could not start',
+      'Cannot open a terminal: "/repos/app/missing" is not a folder.',
+    )
+    expect(store.getState().terminalOpen).toBe(false)
   })
 })

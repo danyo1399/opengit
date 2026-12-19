@@ -203,8 +203,12 @@ function RepoLayout() {
   const chatOpen = useRepo((state) => state.chatOpen)
   const selected = useRepo((state) => state.selected)
   const repoPath = useRepo((state) => state.path)
+  const worktrees = useRepo((state) => state.worktrees)
   const terminals = useRepo((state) => state.terminals)
-  const hasWorktreeTerminals = useMemo(() => terminals.some((tab) => isWorktreeTerminal(tab, repoPath)), [terminals, repoPath])
+  const hasWorktreeTerminals = useMemo(
+    () => terminals.some((tab) => isWorktreeTerminal(tab, repoPath, worktrees)),
+    [terminals, repoPath, worktrees],
+  )
   const terminalOpen = useRepo((state) => state.terminalOpen)
   const terminalMaximized = useRepo((state) => state.terminalMaximized)
   const terminalIsMaximized = hasWorktreeTerminals && terminalOpen && terminalMaximized

@@ -52,13 +52,13 @@ import type { WorktreeEntry } from '@shared/types'
 import { api, errorMessage } from '@renderer/api/client'
 import { StatusIcon } from '@renderer/panels/FileChangeRow'
 import {
+  addTerminal,
   copyText,
   deleteEntry,
   duplicateEntry,
   moveEntry,
   newFile,
   newFolder,
-  openInTerminal,
   pasteEntry,
   renameEntry,
 } from '@renderer/state/actions'
@@ -590,7 +590,7 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
         onSelect: () => copyToClipboard('cut', folderPath, 'dir'),
       },
       { type: 'separator' },
-      { label: 'Open in terminal', onSelect: () => openInTerminal(absolute) },
+      { label: 'Open in terminal', onSelect: () => void addTerminal(store, undefined, absolute) },
       { label: 'Open in editor', onSelect: () => void api.app.openInEditor(repoPath, folderPath, useApp.getState().settings.editor).catch(() => undefined) },
       { label: 'Open folder', onSelect: () => void openPathInDefaultApp(absolute) },
       { label: 'Reveal in file manager', onSelect: () => void api.app.showItemInFolder(absolute) },

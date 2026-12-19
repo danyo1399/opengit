@@ -14,7 +14,7 @@ import { setGitHubHosts } from '@shared/github'
 import { api, errorMessage } from '@renderer/api/client'
 import { setHighlightTheme } from '@renderer/components/diff/highlight'
 import { invalidateTracker } from '@renderer/state/forge'
-import { createRepoStore, type RepoState } from '@renderer/state/repoStore'
+import { createRepoStore, isWorktreeTerminal, type RepoState } from '@renderer/state/repoStore'
 import { adoptWorktreeTerminals, closeTerminals, moveTerminal } from '@renderer/state/actions/terminal'
 import { followLink } from '@renderer/state/actions/links'
 import { notifyInitialUpdateState } from '@renderer/state/actions/updater'
@@ -557,14 +557,19 @@ export const useApp = create<AppState>()((set, get) => ({
     const pausedForeign: SavedAgentSession[] = []
     for (const [storePath, store] of Object.entries(repoStores)) {
       if (!samePath(storePath, repoPath)) continue
-      const sourceCommonDir = store.getState().info?.commonDir
-      const foreignTerminals = store.getState().terminals.filter((tab) => !samePath(tab.cwd ?? storePath, repoPath))
+      const storeState = store.getState()
+      const sourceCommonDir = storeState.info?.commonDir
+      const foreignTerminals = storeState.terminals.filter((tab) => !isWorktreeTerminal(tab, repoPath, storeState.worktrees))
       for (const tab of foreignTerminals) {
         const effectiveCwd = tab.cwd ?? storePath
         const targetStore = pickSurvivingRepoStore(surviving, { effectiveCwd, sourceCommonDir, activeRepoPath })
         if (targetStore) moveTerminal(store, targetStore, tab.id)
       }
-      pausedForeign.push(...liveSessionsOf(storePath, store).filter((session) => !sameSessionPath(session.cwd, repoPath)))
+      pausedForeign.push(
+        ...liveSessionsOf(storePath, store).filter(
+          (session) => !isWorktreeTerminal({ cwd: session.cwd, agent: { name: session.agentName, task: session.task } }, repoPath, storeState.worktrees),
+        ),
+      )
       void api.repo.unwatch(storePath)
       void api.liveServer.stop(storePath).catch(() => undefined)
       closeTerminals(store)
