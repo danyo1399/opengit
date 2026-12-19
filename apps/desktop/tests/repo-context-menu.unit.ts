@@ -210,7 +210,10 @@ describe('resolveDefaultBranchSwitch', () => {
       branchName: 'trunk',
       source: 'override',
       createsLocal: true,
+      mainAlreadyOnDefault: false,
       alreadyOnDefault: false,
+      checkedOutInSecondaryWorktree: false,
+      secondaryWorktreeName: null,
       operationInProgress: false,
       mainWorktreePath: '/repo',
     })
@@ -287,13 +290,15 @@ describe('resolveDefaultBranchSwitch', () => {
     ).toBeNull()
   })
 
-  it('evaluates alreadyOnDefault against the main worktree even from a linked worktree snapshot', () => {
+  it('keeps Switch to default enabled from a linked worktree when the main worktree is already on default, and disables it on the main worktree itself', () => {
     const branches = [localBranch('feat-wt', true), localBranch('main'), localBranch('feature-a')]
     const worktreesOnMain = [
       makeWorktree('/repo', { isMain: true, branch: 'main' }),
       makeWorktree('/repo-wt', { isMain: false, branch: 'feat-wt' }),
     ]
-    const onDefault = resolveDefaultBranchSwitch({
+
+    // Viewing linked worktree while main worktree is already on `main`: enabled so user can jump to main worktree.
+    const fromLinkedWhenMainOnDefault = resolveDefaultBranchSwitch({
       repoPath: '/repo-wt',
       info: { path: '/repo-wt', isBare: false, isLinkedWorktree: true, mainWorktreePath: '/repo' },
       branches,
@@ -304,12 +309,36 @@ describe('resolveDefaultBranchSwitch', () => {
       head: { type: 'branch', name: 'feat-wt', sha: SHA },
       operation: null,
     })
-    expect(onDefault).toMatchObject({
+    expect(fromLinkedWhenMainOnDefault).toMatchObject({
       branchName: 'main',
-      alreadyOnDefault: true,
+      mainAlreadyOnDefault: true,
+      alreadyOnDefault: false,
+      checkedOutInSecondaryWorktree: false,
+      operationInProgress: false,
       mainWorktreePath: '/repo',
     })
 
+    // Viewing main worktree itself while main worktree is already on `main`: disabled.
+    const fromMainWhenMainOnDefault = resolveDefaultBranchSwitch({
+      repoPath: '/repo',
+      info: { path: '/repo', isBare: false, isLinkedWorktree: false, mainWorktreePath: '/repo' },
+      branches: [localBranch('feat-wt'), localBranch('main', true), localBranch('feature-a')],
+      refs: [],
+      remotes: [],
+      worktrees: worktreesOnMain,
+      gitflow: null,
+      head: { type: 'branch', name: 'main', sha: SHA },
+      operation: null,
+    })
+    expect(fromMainWhenMainOnDefault).toMatchObject({
+      branchName: 'main',
+      mainAlreadyOnDefault: true,
+      alreadyOnDefault: true,
+      checkedOutInSecondaryWorktree: false,
+      mainWorktreePath: '/repo',
+    })
+
+    // Viewing linked worktree while main worktree is on another branch: enabled and targets main worktree.
     const worktreesOffMain = [
       makeWorktree('/repo', { isMain: true, branch: 'feature-a' }),
       makeWorktree('/repo-wt', { isMain: false, branch: 'feat-wt' }),
@@ -327,12 +356,79 @@ describe('resolveDefaultBranchSwitch', () => {
     })
     expect(offDefault).toMatchObject({
       branchName: 'main',
+      mainAlreadyOnDefault: false,
       alreadyOnDefault: false,
+      checkedOutInSecondaryWorktree: false,
       mainWorktreePath: '/repo',
     })
   })
 
-  it('marks operationInProgress when a merge or rebase is stopped', () => {
+  it('marks checkedOutInSecondaryWorktree when the default branch is checked out on a secondary worktree', () => {
+    const worktrees = [
+      makeWorktree('/repo', { isMain: true, branch: 'feature-a' }),
+      makeWorktree('/repo-main-wt', { isMain: false, branch: 'main' }),
+      makeWorktree('/repo-feat-wt', { isMain: false, branch: 'feat-wt' }),
+    ]
+
+    // From main worktree
+    const fromMain = resolveDefaultBranchSwitch({
+      repoPath: '/repo',
+      info: { path: '/repo', isBare: false, isLinkedWorktree: false, mainWorktreePath: '/repo' },
+      branches: [localBranch('feature-a', true), localBranch('main'), localBranch('feat-wt')],
+      refs: [],
+      remotes: [],
+      worktrees,
+      gitflow: null,
+      head: { type: 'branch', name: 'feature-a', sha: SHA },
+      operation: null,
+    })
+    expect(fromMain).toMatchObject({
+      branchName: 'main',
+      alreadyOnDefault: false,
+      checkedOutInSecondaryWorktree: true,
+      secondaryWorktreeName: 'repo-main-wt',
+    })
+
+    // From another linked worktree
+    const fromOtherLinked = resolveDefaultBranchSwitch({
+      repoPath: '/repo-feat-wt',
+      info: { path: '/repo-feat-wt', isBare: false, isLinkedWorktree: true, mainWorktreePath: '/repo' },
+      branches: [localBranch('feature-a'), localBranch('main'), localBranch('feat-wt', true)],
+      refs: [],
+      remotes: [],
+      worktrees,
+      gitflow: null,
+      head: { type: 'branch', name: 'feat-wt', sha: SHA },
+      operation: null,
+    })
+    expect(fromOtherLinked).toMatchObject({
+      branchName: 'main',
+      alreadyOnDefault: false,
+      checkedOutInSecondaryWorktree: true,
+      secondaryWorktreeName: 'repo-main-wt',
+    })
+
+    // From the secondary worktree that itself holds `main`
+    const fromSecondaryHoldingDefault = resolveDefaultBranchSwitch({
+      repoPath: '/repo-main-wt',
+      info: { path: '/repo-main-wt', isBare: false, isLinkedWorktree: true, mainWorktreePath: '/repo' },
+      branches: [localBranch('feature-a'), localBranch('main', true), localBranch('feat-wt')],
+      refs: [],
+      remotes: [],
+      worktrees,
+      gitflow: null,
+      head: { type: 'branch', name: 'main', sha: SHA },
+      operation: null,
+    })
+    expect(fromSecondaryHoldingDefault).toMatchObject({
+      branchName: 'main',
+      alreadyOnDefault: false,
+      checkedOutInSecondaryWorktree: true,
+      secondaryWorktreeName: 'repo-main-wt',
+    })
+  })
+
+  it('marks operationInProgress only when a checkout is needed and a merge or rebase is stopped', () => {
     const merge: InProgressOperation = { type: 'merge', heads: [SHA], conflicted: ['a.txt'] }
     const resolved = resolveDefaultBranchSwitch({
       repoPath: '/repo',
@@ -344,6 +440,24 @@ describe('resolveDefaultBranchSwitch', () => {
       operation: merge,
     })
     expect(resolved?.operationInProgress).toBe(true)
+
+    // When main worktree is already on `main`, navigating from a linked worktree needs no checkout.
+    const navOnly = resolveDefaultBranchSwitch({
+      repoPath: '/repo-wt',
+      info: { path: '/repo-wt', isBare: false, isLinkedWorktree: true, mainWorktreePath: '/repo' },
+      branches: [localBranch('feat-wt', true), localBranch('main')],
+      refs: [],
+      remotes: [],
+      worktrees: [
+        makeWorktree('/repo', { isMain: true, branch: 'main' }),
+        makeWorktree('/repo-wt', { isMain: false, branch: 'feat-wt' }),
+      ],
+      gitflow: null,
+      head: { type: 'branch', name: 'feat-wt', sha: SHA },
+      operation: merge,
+    })
+    expect(navOnly?.operationInProgress).toBe(false)
+    expect(navOnly?.alreadyOnDefault).toBe(false)
   })
 })
 
@@ -359,7 +473,10 @@ describe('buildRepositoryContextMenu', () => {
         branchName: 'main',
         source: 'remote-head',
         createsLocal: false,
+        mainAlreadyOnDefault: false,
         alreadyOnDefault: false,
+        checkedOutInSecondaryWorktree: false,
+        secondaryWorktreeName: null,
         operationInProgress: false,
         mainWorktreePath: '/repos/demo',
       },
@@ -430,7 +547,7 @@ describe('buildRepositoryContextMenu', () => {
     ])
   })
 
-  it('disables Switch to <branch> when already on default or when an operation is stopped', () => {
+  it('disables Switch to <branch> when already on default in main, checked out in a secondary worktree, or stopped on an operation', () => {
     const already = buildRepositoryContextMenu({
       target: { repoPath: '/repos/demo' },
       defaultBranch: {
@@ -438,13 +555,54 @@ describe('buildRepositoryContextMenu', () => {
         branchName: 'main',
         source: 'remote-head',
         createsLocal: false,
+        mainAlreadyOnDefault: true,
         alreadyOnDefault: true,
+        checkedOutInSecondaryWorktree: false,
+        secondaryWorktreeName: null,
         operationInProgress: false,
         mainWorktreePath: '/repos/demo',
       },
       actions: { repoAliasMenuItems: () => [{ label: 'Rename…' }] },
     })
     expect(findItem(already, 'Switch to main').disabled).toBe(true)
+
+    const secondary = buildRepositoryContextMenu({
+      target: { repoPath: '/repos/demo' },
+      defaultBranch: {
+        ref: 'main',
+        branchName: 'main',
+        source: 'remote-head',
+        createsLocal: false,
+        mainAlreadyOnDefault: false,
+        alreadyOnDefault: false,
+        checkedOutInSecondaryWorktree: true,
+        secondaryWorktreeName: 'demo-main',
+        operationInProgress: false,
+        mainWorktreePath: '/repos/demo',
+      },
+      actions: { repoAliasMenuItems: () => [{ label: 'Rename…' }] },
+    })
+    const secondaryItem = findItem(secondary, 'Switch to main')
+    expect(secondaryItem.disabled).toBe(true)
+    expect(secondaryItem.tip).toContain('demo-main')
+
+    const fromLinkedWhenMainOnDefault = buildRepositoryContextMenu({
+      target: { repoPath: '/repos/demo-wt' },
+      defaultBranch: {
+        ref: 'main',
+        branchName: 'main',
+        source: 'remote-head',
+        createsLocal: false,
+        mainAlreadyOnDefault: true,
+        alreadyOnDefault: false,
+        checkedOutInSecondaryWorktree: false,
+        secondaryWorktreeName: null,
+        operationInProgress: false,
+        mainWorktreePath: '/repos/demo',
+      },
+      actions: { repoAliasMenuItems: () => [{ label: 'Rename…' }] },
+    })
+    expect(findItem(fromLinkedWhenMainOnDefault, 'Switch to main').disabled).toBe(false)
 
     const stopped = buildRepositoryContextMenu({
       target: { repoPath: '/repos/demo' },
@@ -453,7 +611,10 @@ describe('buildRepositoryContextMenu', () => {
         branchName: 'main',
         source: 'remote-head',
         createsLocal: false,
+        mainAlreadyOnDefault: false,
         alreadyOnDefault: false,
+        checkedOutInSecondaryWorktree: false,
+        secondaryWorktreeName: null,
         operationInProgress: true,
         mainWorktreePath: '/repos/demo',
       },
@@ -508,7 +669,10 @@ describe('switchToDefaultBranch and unopened inspect cache', () => {
       branchName: 'main',
       source: 'remote-head',
       createsLocal: true,
+      mainAlreadyOnDefault: false,
       alreadyOnDefault: false,
+      checkedOutInSecondaryWorktree: false,
+      secondaryWorktreeName: null,
       operationInProgress: false,
       mainWorktreePath: '/repos/demo',
     })
@@ -525,7 +689,10 @@ describe('switchToDefaultBranch and unopened inspect cache', () => {
       branchName: 'main',
       source: 'fallback',
       createsLocal: true,
+      mainAlreadyOnDefault: false,
       alreadyOnDefault: false,
+      checkedOutInSecondaryWorktree: false,
+      secondaryWorktreeName: null,
       operationInProgress: false,
       mainWorktreePath: '/repos/demo',
     })
@@ -547,7 +714,10 @@ describe('switchToDefaultBranch and unopened inspect cache', () => {
       branchName: 'main',
       source: 'fallback',
       createsLocal: true,
+      mainAlreadyOnDefault: false,
       alreadyOnDefault: false,
+      checkedOutInSecondaryWorktree: false,
+      secondaryWorktreeName: null,
       operationInProgress: false,
       mainWorktreePath: '/repos/demo',
     })
@@ -585,7 +755,10 @@ describe('switchToDefaultBranch and unopened inspect cache', () => {
       branchName: 'main',
       source: 'fallback',
       createsLocal: false,
+      mainAlreadyOnDefault: false,
       alreadyOnDefault: false,
+      checkedOutInSecondaryWorktree: false,
+      secondaryWorktreeName: null,
       operationInProgress: false,
       mainWorktreePath: '/repos/demo',
     })
@@ -594,6 +767,168 @@ describe('switchToDefaultBranch and unopened inspect cache', () => {
     expect(confirmMock).not.toHaveBeenCalled()
     expect(appState.openRepo).toHaveBeenCalledWith('/repos/demo')
     expect(checkoutMock).toHaveBeenCalledWith(mainStore, 'main', { createLocal: true })
+  })
+
+  it('focuses the main worktree tab without running checkout when main is already on the default branch', async () => {
+    const mainStore = makeStore({
+      path: '/repos/demo',
+      branches: [localBranch('main', true), localBranch('feat-wt')],
+      worktrees: [
+        makeWorktree('/repos/demo', { isMain: true, branch: 'main' }),
+        makeWorktree('/repos/demo-wt', { isMain: false, branch: 'feat-wt' }),
+      ],
+      status: {
+        head: { type: 'branch', name: 'main', sha: SHA },
+        files: [],
+        clean: true,
+        stagedCount: 0,
+        unstagedCount: 0,
+        untrackedCount: 0,
+        conflictCount: 0,
+      },
+    })
+    appState.tabs = [{ id: 'repo:/repos/demo-wt', kind: 'repo', repoPath: '/repos/demo-wt', commonDir: '/repos/demo/.git', name: 'demo', worktree: 'demo-wt' }]
+    appState.activeTabId = 'repo:/repos/demo-wt'
+    appState.openRepo.mockImplementation(async (target) => {
+      const tab = { id: `repo:${target}`, kind: 'repo' as const, repoPath: target, commonDir: '/repos/demo/.git', name: 'demo' }
+      appState.tabs = [tab]
+      appState.activeTabId = tab.id
+      appState.repoStores[target] = mainStore
+      return tab
+    })
+
+    const ok = await switchToDefaultBranch({
+      ref: 'main',
+      branchName: 'main',
+      source: 'fallback',
+      createsLocal: false,
+      mainAlreadyOnDefault: true,
+      alreadyOnDefault: false,
+      checkedOutInSecondaryWorktree: false,
+      secondaryWorktreeName: null,
+      operationInProgress: false,
+      mainWorktreePath: '/repos/demo',
+    })
+
+    expect(ok).toBe(true)
+    expect(appState.openRepo).toHaveBeenCalledWith('/repos/demo')
+    expect(checkoutMock).not.toHaveBeenCalled()
+  })
+
+  it('refuses to switch when the default branch is checked out in a secondary worktree (upfront and on refresh)', async () => {
+    const upfront = await switchToDefaultBranch({
+      ref: 'main',
+      branchName: 'main',
+      source: 'fallback',
+      createsLocal: false,
+      mainAlreadyOnDefault: false,
+      alreadyOnDefault: false,
+      checkedOutInSecondaryWorktree: true,
+      secondaryWorktreeName: 'demo-main',
+      operationInProgress: false,
+      mainWorktreePath: '/repos/demo',
+    })
+    expect(upfront).toBe(false)
+    expect(appState.openRepo).not.toHaveBeenCalled()
+    expect(checkoutMock).not.toHaveBeenCalled()
+
+    const mainStore = makeStore({
+      path: '/repos/demo',
+      branches: [localBranch('feature-a', true), localBranch('main')],
+      worktrees: [
+        makeWorktree('/repos/demo', { isMain: true, branch: 'feature-a' }),
+        makeWorktree('/repos/demo-main', { isMain: false, branch: 'main' }),
+      ],
+      status: {
+        head: { type: 'branch', name: 'feature-a', sha: SHA },
+        files: [],
+        clean: true,
+        stagedCount: 0,
+        unstagedCount: 0,
+        untrackedCount: 0,
+        conflictCount: 0,
+      },
+    })
+    appState.tabs = [{ id: 'repo:/repos/demo', kind: 'repo', repoPath: '/repos/demo', commonDir: '/repos/demo/.git', name: 'demo' }]
+    appState.activeTabId = 'repo:/repos/demo'
+    appState.repoStores['/repos/demo'] = mainStore
+
+    const afterRefresh = await switchToDefaultBranch({
+      ref: 'main',
+      branchName: 'main',
+      source: 'fallback',
+      createsLocal: false,
+      mainAlreadyOnDefault: false,
+      alreadyOnDefault: false,
+      checkedOutInSecondaryWorktree: false,
+      secondaryWorktreeName: null,
+      operationInProgress: false,
+      mainWorktreePath: '/repos/demo',
+    })
+    expect(afterRefresh).toBe(false)
+    expect(checkoutMock).not.toHaveBeenCalled()
+    expect(toastMock).toHaveBeenCalledWith('warning', 'Cannot switch branch', '"main" is checked out in worktree "demo-main".')
+  })
+
+  it('enables Switch to default in toolbar context menu when active store is a linked worktree and main is already on default', async () => {
+    const mainStore = makeStore({
+      path: '/repos/demo',
+      branches: [localBranch('main', true), localBranch('feat-wt')],
+      worktrees: [
+        makeWorktree('/repos/demo', { isMain: true, branch: 'main' }),
+        makeWorktree('/repos/demo-wt', { isMain: false, branch: 'feat-wt' }),
+      ],
+      status: {
+        head: { type: 'branch', name: 'main', sha: SHA },
+        files: [],
+        clean: true,
+        stagedCount: 0,
+        unstagedCount: 0,
+        untrackedCount: 0,
+        conflictCount: 0,
+      },
+    })
+    const wtStore = makeStore({
+      path: '/repos/demo-wt',
+      info: {
+        path: '/repos/demo-wt',
+        name: 'demo',
+        gitDir: '/repos/demo/.git/worktrees/demo-wt',
+        commonDir: '/repos/demo/.git',
+        isBare: false,
+        isLinkedWorktree: true,
+        mainWorktreePath: '/repos/demo',
+        isShallow: false,
+        usesLfs: false,
+      },
+      branches: [localBranch('main'), localBranch('feat-wt', true)],
+      worktrees: [
+        makeWorktree('/repos/demo', { isMain: true, branch: 'main' }),
+        makeWorktree('/repos/demo-wt', { isMain: false, branch: 'feat-wt' }),
+      ],
+      status: {
+        head: { type: 'branch', name: 'feat-wt', sha: SHA },
+        files: [],
+        clean: true,
+        stagedCount: 0,
+        unstagedCount: 0,
+        untrackedCount: 0,
+        conflictCount: 0,
+      },
+    })
+    appState.repoStores['/repos/demo'] = mainStore
+    appState.repoStores['/repos/demo-wt'] = wtStore
+
+    const event = { clientX: 10, clientY: 20, preventDefault: vi.fn() }
+    // Mirrors Toolbar.tsx: target.repoPath is mainRepoPath while options.store is the linked worktree store.
+    await openRepositoryContextMenu(
+      event,
+      { repoPath: '/repos/demo', commonDir: '/repos/demo/.git', fallbackName: 'demo' },
+      { store: wtStore, includeOpen: false },
+    )
+    expect(openMenuAtMock).toHaveBeenCalledTimes(1)
+    const items = openMenuAtMock.mock.calls[0][2] as MenuItem[]
+    expect(findItem(items, 'Switch to main').disabled).toBe(false)
   })
 
   it('reuses cached api.repo.inspect webUrl for unopened repositories and reports browser launch failures', async () => {

@@ -8,6 +8,7 @@ import { useApp } from '@renderer/state/appStore'
 import type { RepoState } from '@renderer/state/repoStore'
 import { openDropdown, openMenuAt, toast, type MenuItem } from '@renderer/state/uiStore'
 import { confirm } from '@renderer/ui/confirm'
+import { baseName } from '@renderer/util/format'
 import { samePath } from '@renderer/util/paths'
 import { checkout, currentBranch } from './branch'
 import { defaultRemote, remoteWebUrl } from './remote'
@@ -22,6 +23,11 @@ import {
 
 export interface DefaultBranchSwitchSnapshot {
   repoPath: string
+  /**
+   * Path of the worktree/repository surface the menu is opened from (defaults to `repoPath`).
+   * Distinguishes viewing a linked worktree from viewing the main worktree.
+   */
+  contextPath?: string
   info?: Pick<RepoInfo, 'path' | 'isBare' | 'isLinkedWorktree' | 'mainWorktreePath'> | null
   branches: readonly Branch[]
   refs: readonly Ref[]
@@ -29,7 +35,7 @@ export interface DefaultBranchSwitchSnapshot {
   worktrees?: readonly Worktree[]
   gitflow: GitflowConfig | null
   defaultBranchOverride?: string | null
-  /** Head of `repoPath` (only consulted when `repoPath` is the main worktree). */
+  /** Head of `repoPath`. */
   head?: Head | null
   /** In-progress operation on the main worktree (stopped merge/rebase/cherry-pick/revert). */
   operation?: InProgressOperation | null
@@ -45,8 +51,14 @@ export interface DefaultBranchSwitchInfo {
   /** True when no local branch exists yet and checkout will create one from the remote ref. */
   createsLocal: boolean
   /** True when the main worktree is already checked out on `branchName`. */
+  mainAlreadyOnDefault: boolean
+  /** True when the menu is already on the main worktree AND the main worktree is already on `branchName`. */
   alreadyOnDefault: boolean
-  /** True when the main worktree has a stopped merge/rebase/cherry-pick/revert operation. */
+  /** True when `branchName` is checked out in a secondary (linked) worktree. */
+  checkedOutInSecondaryWorktree: boolean
+  /** Name of the secondary worktree holding `branchName`, when `checkedOutInSecondaryWorktree` is true. */
+  secondaryWorktreeName: string | null
+  /** True when checking out in the main worktree is blocked by a stopped merge/rebase/cherry-pick/revert operation. */
   operationInProgress: boolean
   /** Filesystem path of the main worktree that checkout will target. */
   mainWorktreePath: string
@@ -204,23 +216,43 @@ export function resolveDefaultBranchSwitch(snapshot: DefaultBranchSwitchSnapshot
   const createsLocal = !localMatch && Boolean(remoteMatch)
 
   const isMainSnapshot = samePath(snapshot.repoPath, mainWorktreePath)
-  const mainCurrentBranch = isMainSnapshot
-    ? snapshot.head !== undefined
+  const isMainContext = samePath(snapshot.contextPath ?? snapshot.repoPath, mainWorktreePath)
+  const snapshotCurrentBranch =
+    snapshot.head !== undefined
       ? snapshot.head && (snapshot.head.type === 'branch' || snapshot.head.type === 'unborn')
         ? snapshot.head.name
         : null
-      : (snapshot.branches.find((branch) => branch.isLocal && branch.isCurrent)?.name ?? mainWt?.branch ?? null)
+      : (snapshot.branches.find((branch) => branch.isLocal && branch.isCurrent)?.name ?? null)
+
+  const mainCurrentBranch = isMainSnapshot
+    ? snapshot.head !== undefined
+      ? snapshotCurrentBranch
+      : (snapshotCurrentBranch ?? mainWt?.branch ?? null)
     : (mainWt?.branch ?? null)
 
-  const alreadyOnDefault = !createsLocal && mainCurrentBranch === branchName
-  const operationInProgress = Boolean(snapshot.operation)
+  const mainAlreadyOnDefault = !createsLocal && mainCurrentBranch === branchName
+  const alreadyOnDefault = isMainContext && mainAlreadyOnDefault
+
+  const secondaryWorktree = !createsLocal
+    ? snapshot.worktrees?.find(
+        (worktree) => !worktree.isMain && !worktree.isBare && !samePath(worktree.path, mainWorktreePath) && worktree.branch === branchName,
+      )
+    : undefined
+  const checkedOutInSecondaryWorktree =
+    Boolean(secondaryWorktree) || (!createsLocal && !isMainSnapshot && snapshotCurrentBranch === branchName)
+  const secondaryWorktreeName = secondaryWorktree?.name ?? (checkedOutInSecondaryWorktree ? baseName(snapshot.repoPath) : null)
+
+  const operationInProgress = !mainAlreadyOnDefault && Boolean(snapshot.operation)
 
   return {
     ref: resolution.branch,
     branchName,
     source: resolution.source,
     createsLocal,
+    mainAlreadyOnDefault,
     alreadyOnDefault,
+    checkedOutInSecondaryWorktree,
+    secondaryWorktreeName,
     operationInProgress,
     mainWorktreePath,
   }
@@ -233,7 +265,7 @@ export function resolveDefaultBranchSwitch(snapshot: DefaultBranchSwitchSnapshot
  * from a weak `fallback` resolution.
  */
 export async function switchToDefaultBranch(info: DefaultBranchSwitchInfo): Promise<boolean> {
-  if (info.alreadyOnDefault || info.operationInProgress) return false
+  if (info.alreadyOnDefault || info.checkedOutInSecondaryWorktree || info.operationInProgress) return false
 
   if (info.createsLocal && info.source === 'fallback') {
     const confirmed = await confirm({
@@ -264,10 +296,6 @@ export async function switchToDefaultBranch(info: DefaultBranchSwitchInfo): Prom
 
   const state = mainStore.getState()
   if (state.info?.isBare) return false
-  if (state.operation) {
-    toast('warning', 'Cannot switch branch', 'Finish or abort the in-progress operation in the main worktree first.')
-    return false
-  }
 
   const latest = resolveDefaultBranchSwitch({
     repoPath: state.path,
@@ -285,6 +313,21 @@ export async function switchToDefaultBranch(info: DefaultBranchSwitchInfo): Prom
   const targetName = latest?.branchName ?? info.branchName
   const targetCreatesLocal = latest ? latest.createsLocal : info.createsLocal
   if (!targetCreatesLocal && currentBranch(mainStore) === targetName) return true
+
+  if (latest?.checkedOutInSecondaryWorktree) {
+    toast(
+      'warning',
+      'Cannot switch branch',
+      latest.secondaryWorktreeName
+        ? `"${targetName}" is checked out in worktree "${latest.secondaryWorktreeName}".`
+        : `"${targetName}" is checked out in another worktree.`,
+    )
+    return false
+  }
+  if (state.operation) {
+    toast('warning', 'Cannot switch branch', 'Finish or abort the in-progress operation in the main worktree first.')
+    return false
+  }
 
   return checkout(mainStore, targetRef, { createLocal: true })
 }
@@ -320,12 +363,16 @@ export function buildRepositoryContextMenu(input: RepositoryContextMenuInput): M
         { type: 'separator' },
         {
           label: `Switch to ${defaultBranch.branchName}`,
-          disabled: defaultBranch.alreadyOnDefault || defaultBranch.operationInProgress,
-          tip: defaultBranch.operationInProgress
-            ? 'Finish or abort the in-progress operation before switching branches'
-            : defaultBranch.alreadyOnDefault
-              ? `Main worktree is already on ${defaultBranch.branchName}`
-              : undefined,
+          disabled: defaultBranch.alreadyOnDefault || defaultBranch.checkedOutInSecondaryWorktree || defaultBranch.operationInProgress,
+          tip: defaultBranch.checkedOutInSecondaryWorktree
+            ? defaultBranch.secondaryWorktreeName
+              ? `${defaultBranch.branchName} is checked out in worktree "${defaultBranch.secondaryWorktreeName}"`
+              : `${defaultBranch.branchName} is checked out in another worktree`
+            : defaultBranch.operationInProgress
+              ? 'Finish or abort the in-progress operation before switching branches'
+              : defaultBranch.alreadyOnDefault
+                ? `Main worktree is already on ${defaultBranch.branchName}`
+                : undefined,
           onSelect: () => void actions.switchToDefaultBranch(defaultBranch),
         },
       ]
@@ -368,20 +415,21 @@ function findLoadedMainStore(mainWorktreePath: string): StoreApi<RepoState> | un
 
 function snapshotFromOpenStore(
   store: StoreApi<RepoState>,
-  mainOperationOverride?: InProgressOperation | null,
+  options: { mainOperation?: InProgressOperation | null; contextPath?: string } = {},
 ): DefaultBranchSwitchSnapshot {
   const state = store.getState()
   const mainWt = state.worktrees.find((worktree) => worktree.isMain)
   const mainPath = mainWt?.path ?? state.info?.mainWorktreePath ?? state.info?.path ?? state.path
   const isMainStore = samePath(state.path, mainPath)
   const mainOperation =
-    mainOperationOverride !== undefined
-      ? mainOperationOverride
+    options.mainOperation !== undefined
+      ? options.mainOperation
       : isMainStore
         ? state.operation
         : (findLoadedMainStore(mainPath)?.getState().operation ?? null)
   return {
     repoPath: state.path,
+    contextPath: options.contextPath ?? state.path,
     info: state.info,
     branches: state.branches,
     refs: state.refs,
@@ -398,11 +446,13 @@ function snapshotFromOpenStore(
 export function repositoryMenuItemsForStore(
   store: StoreApi<RepoState>,
   target: RepoAliasTarget,
-  options: Omit<OpenRepositoryMenuOptions, 'store'> & { mainOperation?: InProgressOperation | null } = {},
+  options: Omit<OpenRepositoryMenuOptions, 'store'> & { mainOperation?: InProgressOperation | null; contextPath?: string } = {},
 ): MenuItem[] {
   const state = store.getState()
   const webUrl = repoWebUrlFromStore(store)
-  const defaultBranch = resolveDefaultBranchSwitch(snapshotFromOpenStore(store, options.mainOperation))
+  const defaultBranch = resolveDefaultBranchSwitch(
+    snapshotFromOpenStore(store, { mainOperation: options.mainOperation, contextPath: options.contextPath }),
+  )
   return buildRepositoryContextMenu({
     target: { ...target, commonDir: target.commonDir ?? state.info?.commonDir },
     includeOpen: options.includeOpen,
@@ -417,6 +467,7 @@ async function resolveMenuItems(target: RepoAliasTarget, options: OpenRepository
     options.store && options.store.getState().loaded
       ? options.store
       : findLoadedStore(target.repoPath, target.commonDir)
+  const contextPath = options.store ? options.store.getState().path : target.repoPath
 
   if (openStore) {
     const state = openStore.getState()
@@ -428,6 +479,7 @@ async function resolveMenuItems(target: RepoAliasTarget, options: OpenRepository
       includeOpen: options.includeOpen,
       extraItems: options.extraItems,
       mainOperation,
+      contextPath,
     })
   }
 
@@ -460,6 +512,7 @@ async function resolveMenuItems(target: RepoAliasTarget, options: OpenRepository
     }
     defaultBranch = resolveDefaultBranchSwitch({
       repoPath: mainPath,
+      contextPath,
       info,
       branches,
       refs,
@@ -492,9 +545,11 @@ function tryBuildSync(target: RepoAliasTarget, options: OpenRepositoryMenuOption
   if (!samePath(state.path, mainPath) && !findLoadedMainStore(mainPath) && !mainWt?.isBare) {
     return null
   }
+  const contextPath = options.store ? options.store.getState().path : target.repoPath
   return repositoryMenuItemsForStore(openStore, target, {
     includeOpen: options.includeOpen,
     extraItems: options.extraItems,
+    contextPath,
   })
 }
 

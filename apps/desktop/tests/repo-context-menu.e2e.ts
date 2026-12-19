@@ -149,6 +149,36 @@ describe('repository context menu', () => {
     expect(await disabledOnTab.isDisabled()).toBe(true)
     await page.keyboard.press('Escape')
 
+    // 2b. Switch back to linked worktree while main worktree is ALREADY on `main`:
+    //     "Switch to main" must remain enabled and clicking it navigates back to the main worktree without creating a new worktree.
+    const worktreeCountBefore = fixture.gitIn(alphaReal, ['worktree', 'list', '--porcelain']).split('\n\n').filter(Boolean).length
+    await worktreesSection.waitFor()
+    if ((await wtToggle.getAttribute('aria-expanded')) === 'false') await wtToggle.click()
+    await wtRow.waitFor()
+    await wtRow.click()
+    await wtTab.waitFor()
+
+    // Enabled on the linked worktree tab right-click menu.
+    await wtTab.click({ button: 'right' })
+    const enabledOnWtTab = page.getByRole('menuitem', { name: 'Switch to main', exact: true })
+    await enabledOnWtTab.waitFor()
+    expect(await enabledOnWtTab.isDisabled()).toBe(false)
+    await page.keyboard.press('Escape')
+
+    // Enabled on the toolbar repository picker while on the linked worktree, and clicking it focuses the main worktree.
+    await repoPicker.click()
+    const enabledOnWtToolbar = page.getByRole('menuitem', { name: 'Switch to main', exact: true })
+    await enabledOnWtToolbar.waitFor()
+    expect(await enabledOnWtToolbar.isDisabled()).toBe(false)
+    await enabledOnWtToolbar.click()
+
+    await alphaTab.waitFor()
+    await expect.poll(() => page.getByTestId('toolbar-branch').locator('.og-picker__name').textContent()).toBe('main')
+    expect(fixture.gitIn(alphaReal, ['rev-parse', '--abbrev-ref', 'HEAD']).trim()).toBe('main')
+    expect(fixture.gitIn(wtReal, ['rev-parse', '--abbrev-ref', 'HEAD']).trim()).toBe('feat-wt')
+    const worktreeCountAfter = fixture.gitIn(alphaReal, ['worktree', 'list', '--porcelain']).split('\n\n').filter(Boolean).length
+    expect(worktreeCountAfter).toBe(worktreeCountBefore)
+
     // 3. Rename / Reset alias still work from the new shared context menu.
     await repoPicker.click({ button: 'right' })
     await page.getByRole('menuitem', { name: 'Rename…', exact: true }).click()
@@ -197,6 +227,83 @@ describe('repository context menu', () => {
     await page.getByRole('menuitem', { name: 'Open in browser', exact: true }).waitFor()
     await page.getByRole('menuitem', { name: 'Switch to main', exact: true }).waitFor()
     await page.getByRole('menuitem', { name: 'Rename…', exact: true }).waitFor()
+    await page.keyboard.press('Escape')
+  })
+
+  test('disables Switch to default branch when the default branch is checked out on a secondary worktree', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# gamma\n')
+      f.commit('Initial commit', '2026-12-01T09:00:00Z')
+      f.git(['checkout', '-b', 'feature-main'])
+      await f.write('feature.txt', 'feature work\n')
+      f.commit('Feature commit', '2026-12-01T10:00:00Z')
+    })
+
+    const gammaDir = fixture.path('gamma')
+    await fs.rename(fixture.dir, gammaDir)
+
+    const mainWtDir = fixture.path('main-wt')
+    fixture.gitIn(gammaDir, ['worktree', 'add', '-q', mainWtDir, 'main'])
+
+    const featWtDir = fixture.path('feat-wt')
+    fixture.gitIn(gammaDir, ['worktree', 'add', '-q', '-b', 'feat-wt', featWtDir, 'feature-main'])
+
+    const [gammaReal, mainWtReal, featWtReal] = await Promise.all([
+      fs.realpath(gammaDir),
+      fs.realpath(mainWtDir),
+      fs.realpath(featWtDir),
+    ])
+
+    app = await launchApp({ openPath: gammaReal })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('graph-row').first().waitFor()
+
+    const repoPicker = page.getByTestId('toolbar-repository')
+    const gammaTab = page.locator(`[data-tab-id="repo:${gammaReal}"]`)
+    await repoPicker.waitFor()
+    await gammaTab.waitFor()
+
+    // 1. Primary worktree (on feature-main) disables Switch to main because `main` is checked out in `main-wt`.
+    await repoPicker.click({ button: 'right' })
+    const disabledOnPrimaryToolbar = page.getByRole('menuitem', { name: 'Switch to main', exact: true })
+    await disabledOnPrimaryToolbar.waitFor()
+    expect(await disabledOnPrimaryToolbar.isDisabled()).toBe(true)
+    await page.keyboard.press('Escape')
+
+    await gammaTab.click({ button: 'right' })
+    const disabledOnPrimaryTab = page.getByRole('menuitem', { name: 'Switch to main', exact: true })
+    await disabledOnPrimaryTab.waitFor()
+    expect(await disabledOnPrimaryTab.isDisabled()).toBe(true)
+    await page.keyboard.press('Escape')
+
+    // 2. Another secondary worktree (`feat-wt`) also disables Switch to main.
+    const worktreesSection = page.locator('[data-section="worktrees"]')
+    await worktreesSection.waitFor()
+    const wtToggle = worktreesSection.locator('.og-side__head, button').first()
+    if ((await wtToggle.getAttribute('aria-expanded')) === 'false') await wtToggle.click()
+    await worktreesSection.locator(`[data-worktree="${featWtReal}"]`).click()
+
+    const featWtTab = page.locator(`[data-tab-id="repo:${featWtReal}"]`)
+    await featWtTab.waitFor()
+
+    await repoPicker.click()
+    const disabledOnFeatToolbar = page.getByRole('menuitem', { name: 'Switch to main', exact: true })
+    await disabledOnFeatToolbar.waitFor()
+    expect(await disabledOnFeatToolbar.isDisabled()).toBe(true)
+    await page.keyboard.press('Escape')
+
+    // 3. The secondary worktree holding `main` (`main-wt`) also disables Switch to main.
+    if ((await wtToggle.getAttribute('aria-expanded')) === 'false') await wtToggle.click()
+    await worktreesSection.locator(`[data-worktree="${mainWtReal}"]`).click()
+
+    const mainWtTab = page.locator(`[data-tab-id="repo:${mainWtReal}"]`)
+    await mainWtTab.waitFor()
+
+    await mainWtTab.click({ button: 'right' })
+    const disabledOnMainWtTab = page.getByRole('menuitem', { name: 'Switch to main', exact: true })
+    await disabledOnMainWtTab.waitFor()
+    expect(await disabledOnMainWtTab.isDisabled()).toBe(true)
     await page.keyboard.press('Escape')
   })
 })
