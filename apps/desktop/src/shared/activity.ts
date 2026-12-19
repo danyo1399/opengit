@@ -176,10 +176,16 @@ export function describeCall(method: string, args: readonly unknown[], extended:
       return { scope: 'application', label: 'Created repository', detail: nameOf(args[0]) }
     case 'repo.clone':
       return { scope: 'application', label: 'Cloned repository', detail: `${String(args[0] ?? '')} into ${nameOf(args[1])}` }
-    case 'liveServer.start':
-      return { scope: 'repository', label: 'Live Server: Start', detail: nameOf(args[0]) }
-    case 'liveServer.stop':
-      return { scope: 'repository', label: 'Live Server: Stop', detail: nameOf(args[0]) }
+    case 'liveServer.start': {
+      const repo = nameOf(args[0])
+      const root = typeof args[1] === 'string' && args[1].trim() ? args[1].trim() : ''
+      return { scope: 'repository', label: 'Live Server: Start', detail: root ? `${repo} (${root})` : repo }
+    }
+    case 'liveServer.stop': {
+      const repo = nameOf(args[0])
+      const root = typeof args[1] === 'string' && args[1].trim() ? args[1].trim() : ''
+      return { scope: 'repository', label: 'Live Server: Stop', detail: root ? `${repo} (${root})` : repo }
+    }
     default:
       return null
   }

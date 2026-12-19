@@ -149,3 +149,124 @@ describe('HTML Live Server menu items', () => {
     expect(wtMdLabels).not.toContain('Open with Live Server')
   })
 })
+
+describe('Live Server renderer instance helpers and StatusBar menu', () => {
+  it('filters, sorts, and resolves instance-keyed Live Servers and target URLs', async () => {
+    const {
+      formatLiveServerRoot,
+      liveServerForInstance,
+      liveServersForRepo,
+      targetUrlForServer,
+    } = await import('@renderer/state/actions/liveServer')
+    const { liveServerInstanceKey } = await import('@shared/settings')
+
+    const repoRoot = {
+      repoPath: '/repo',
+      root: '',
+      host: '127.0.0.1',
+      port: 5100,
+      url: 'http://127.0.0.1:5100',
+      startedAt: 1,
+    }
+    const distServer = {
+      repoPath: '/repo',
+      root: 'dist',
+      host: '127.0.0.1',
+      port: 5101,
+      url: 'http://127.0.0.1:5101',
+      startedAt: 2,
+    }
+    const docsServer = {
+      repoPath: '/repo',
+      root: 'docs',
+      host: '127.0.0.1',
+      port: 5102,
+      url: 'http://127.0.0.1:5102',
+      startedAt: 3,
+    }
+    const otherRepo = {
+      repoPath: '/other',
+      root: 'dist',
+      host: '127.0.0.1',
+      port: 5103,
+      url: 'http://127.0.0.1:5103',
+      startedAt: 4,
+    }
+
+    const map = {
+      [liveServerInstanceKey(docsServer.repoPath, docsServer.root)]: docsServer,
+      [liveServerInstanceKey(otherRepo.repoPath, otherRepo.root)]: otherRepo,
+      [liveServerInstanceKey(distServer.repoPath, distServer.root)]: distServer,
+      [liveServerInstanceKey(repoRoot.repoPath, repoRoot.root)]: repoRoot,
+    }
+
+    expect(liveServersForRepo(map, '/repo').map((s) => s.root)).toEqual(['', 'dist', 'docs'])
+    expect(liveServerForInstance(map, '/repo', '')?.port).toBe(5100)
+    expect(liveServerForInstance(map, '/repo', 'dist/')?.port).toBe(5101)
+    expect(liveServerForInstance(map, '/repo', 'missing')).toBeUndefined()
+
+    expect(formatLiveServerRoot('')).toBe('Repository root')
+    expect(formatLiveServerRoot('dist')).toBe('dist/')
+
+    expect(targetUrlForServer(repoRoot, 'sub/page.html')).toBe('http://127.0.0.1:5100/sub/page.html')
+    expect(targetUrlForServer(distServer, 'dist/about.html')).toBe('http://127.0.0.1:5101/about.html')
+    expect(targetUrlForServer(distServer, 'src/other.html')).toBe('http://127.0.0.1:5101/')
+    expect(targetUrlForServer(distServer)).toBe('http://127.0.0.1:5101/')
+  })
+
+  it('builds StatusBar Live Server menu for 0, 1, and multiple running instances with saved roots', async () => {
+    const { buildLiveServerMenu } = await import('@renderer/shell/StatusBar')
+
+    const idleMenu = buildLiveServerMenu({
+      repoPath: '/repo',
+      runningServers: [],
+      knownRoots: ['dist', 'docs'],
+    })
+    expect(idleMenu.map((i) => i.label).filter(Boolean)).toEqual([
+      'Start Live Server',
+      'Repository root',
+      'dist/',
+      'docs/',
+      'Forget saved folder',
+    ])
+
+    const singleMenu = buildLiveServerMenu({
+      repoPath: '/repo',
+      runningServers: [
+        { repoPath: '/repo', root: 'dist', host: '127.0.0.1', port: 5201, url: 'http://127.0.0.1:5201', startedAt: 1 },
+      ],
+      knownRoots: ['dist', 'docs'],
+    })
+    expect(singleMenu.map((i) => i.label).filter(Boolean)).toEqual([
+      'dist/ · :5201',
+      'Open in browser',
+      'Copy URL',
+      'Stop Live Server',
+      'Start Live Server',
+      'Repository root',
+      'docs/',
+      'Forget saved folder',
+    ])
+
+    const multiMenu = buildLiveServerMenu({
+      repoPath: '/repo',
+      runningServers: [
+        { repoPath: '/repo', root: '', host: '127.0.0.1', port: 5200, url: 'http://127.0.0.1:5200', startedAt: 1 },
+        { repoPath: '/repo', root: 'dist', host: '127.0.0.1', port: 5201, url: 'http://127.0.0.1:5201', startedAt: 2 },
+      ],
+      knownRoots: ['dist', 'docs'],
+    })
+    expect(multiMenu.map((i) => i.label).filter(Boolean)).toEqual([
+      'Running (2)',
+      'Repository root',
+      'dist/',
+      'Stop all Live Servers',
+      'Start Live Server',
+      'docs/',
+      'Forget saved folder',
+    ])
+    const distItem = multiMenu.find((i) => i.label === 'dist/')
+    expect(distItem?.shortcut).toBe(':5201')
+    expect(distItem?.submenu?.map((s) => s.label).filter(Boolean)).toEqual(['Open in browser', 'Copy URL', 'Stop'])
+  })
+})

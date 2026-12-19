@@ -190,8 +190,9 @@ describe('HTML preview, Live Server, and File Explorer default app', () => {
     )
     sseReq.destroy()
 
-    // Stop Live Server via status bar button and verify port is released.
+    // Stop Live Server via status bar menu and verify port is released.
     await liveButton.click()
+    await page.getByRole('menuitem', { name: 'Stop Live Server' }).click()
     await expect.poll(() => liveButton.innerText()).toContain('Go Live')
     await expect(fetch(`http://127.0.0.1:${port}/index.html`)).rejects.toThrow()
 
@@ -240,5 +241,97 @@ describe('HTML preview, Live Server, and File Explorer default app', () => {
       (content) => content.includes(`http://127.0.0.1:${port}/index.html`),
       'Open with Live Server to record HTTP URL',
     )
+  })
+
+  test('serves arbitrary folders (including git-ignored dist/) with concurrent instances, Status Bar menu, quick relaunch, and missing-root toast', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('.gitignore', 'dist/\n')
+      await f.write('index.html', '<html><body><h1>Repo Root</h1></body></html>\n')
+      await f.write('docs/index.html', '<html><body><h1>Docs Site</h1></body></html>\n')
+      f.commit('Add root and docs site', '2026-11-01T12:00:00Z')
+      // Git-ignored build output folder.
+      await f.write('dist/index.html', '<html><body><h1>Dist Build</h1></body></html>\n')
+    })
+    const { page, userDataDir } = await openRepo(fixture)
+
+    await page.getByTestId('toolbar-explorer').click()
+    await page.getByTestId('file-explorer-panel').waitFor()
+
+    // Ensure ignored folders like dist/ are visible (default showIgnored is true).
+    const distRow = page.locator('[data-explorer-folder="dist"]')
+    const docsRow = page.locator('[data-explorer-folder="docs"]')
+    await distRow.waitFor()
+    await docsRow.waitFor()
+
+    // Launch Live Server rooted at dist/ via folder context menu.
+    await distRow.click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Open with Live Server' }).click()
+
+    const liveButton = page.getByTestId('status-live-server')
+    await expect.poll(() => liveButton.innerText()).toMatch(/^dist :\d+$/)
+    const distPort = Number((await liveButton.innerText()).split(':').at(-1)!.trim())
+    expect(distPort).toBeGreaterThan(0)
+
+    const distRes = await fetch(`http://127.0.0.1:${distPort}/`)
+    expect(distRes.status).toBe(200)
+    expect(await distRes.text()).toContain('Dist Build')
+
+    // Launch a second concurrent Live Server rooted at docs/.
+    await docsRow.click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Open with Live Server' }).click()
+
+    await expect.poll(() => liveButton.innerText()).toBe('Live (2)')
+
+    // Open Status Bar summary menu and verify both running instances are listed with ports.
+    await liveButton.click()
+    const menu = page.getByRole('menu').first()
+    await menu.waitFor()
+    const distMenuItem = menu.getByRole('menuitem', { name: /dist\// })
+    const docsMenuItem = menu.getByRole('menuitem', { name: /docs\// })
+    await distMenuItem.waitFor()
+    await docsMenuItem.waitFor()
+    const docsItemText = await docsMenuItem.innerText()
+    const docsPortMatch = /:(\d+)/.exec(docsItemText)
+    expect(docsPortMatch).not.toBeNull()
+    const docsPort = Number(docsPortMatch![1])
+    expect(docsPort).not.toBe(distPort)
+
+    const docsRes = await fetch(`http://127.0.0.1:${docsPort}/`)
+    expect(docsRes.status).toBe(200)
+    expect(await docsRes.text()).toContain('Docs Site')
+
+    // Stop dist/ via its submenu, leaving docs/ running.
+    await distMenuItem.hover()
+    await page.getByRole('menuitem', { name: 'Stop', exact: true }).click()
+    await expect.poll(() => liveButton.innerText()).toBe(`docs :${docsPort}`)
+    await expect(fetch(`http://127.0.0.1:${distPort}/`)).rejects.toThrow()
+    expect((await fetch(`http://127.0.0.1:${docsPort}/`)).status).toBe(200)
+
+    // Delete dist/ on disk, then attempt quick relaunch from Status Bar menu -> fails fast with error toast.
+    await fs.rm(path.join(fixture.dir, 'dist'), { recursive: true, force: true })
+    await liveButton.click()
+    await page.getByRole('menuitem', { name: 'dist/', exact: true }).click()
+    await page.locator('.og-toast', { hasText: 'Could not start Live Server' }).waitFor()
+    // docs/ remains the only running server.
+    expect(await liveButton.innerText()).toBe(`docs :${docsPort}`)
+
+    // Recreate dist/ and quick-relaunch it from the Status Bar menu.
+    await fixture.write('dist/index.html', '<html><body><h1>Dist Rebuilt</h1></body></html>\n')
+    await liveButton.click()
+    await page.getByRole('menuitem', { name: 'dist/', exact: true }).click()
+    await expect.poll(() => liveButton.innerText()).toBe('Live (2)')
+
+    const openedLinksFile = path.join(userDataDir, 'opened-links.txt')
+    await waitFor(
+      () => fs.readFile(openedLinksFile, 'utf8').catch(() => ''),
+      (content) => content.trim().split('\n').length >= 3,
+      'relaunched dist/ Live Server URL to open',
+    )
+
+    // Stop all Live Servers from the Status Bar menu.
+    await liveButton.click()
+    await page.getByRole('menuitem', { name: 'Stop all Live Servers' }).click()
+    await expect.poll(() => liveButton.innerText()).toBe('Go Live')
+    await expect(fetch(`http://127.0.0.1:${docsPort}/`)).rejects.toThrow()
   })
 })

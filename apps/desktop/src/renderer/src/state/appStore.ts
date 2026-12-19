@@ -8,7 +8,7 @@ import type { GitProgress } from '@opengit/core'
 import type { AppInfo, AppSettings, LiveServerInfo, OpenTabs, RecentRepo, RepoChangeReason, RepoInfo, SavedActiveTab, SavedAgentSession, UpdateState, Workspace } from '@shared/types'
 import { parseOpenTabs, snapshotOpenTabs } from '@shared/openTabs'
 import { mergeSavedAgentSessions, pickSurvivingRepoStore, sameSessionPath } from '@shared/savedAgentSessions'
-import { DEFAULT_SETTINGS, mergeSettings, normalizeRepoAliasKey, type SettingsPatch } from '@shared/settings'
+import { DEFAULT_SETTINGS, liveServerInstanceKey, mergeSettings, normalizeRepoAliasKey, type SettingsPatch } from '@shared/settings'
 import { DEFAULT_PROFILE, type ProfileList } from '@shared/profiles'
 import { setGitHubHosts } from '@shared/github'
 import { api, errorMessage } from '@renderer/api/client'
@@ -70,7 +70,7 @@ export interface AppState {
   /** Label of the operation in progress, by repository path. */
   busy: Record<string, string | undefined>
   progress: Record<string, GitProgress | undefined>
-  /** Running persistent Live Servers, keyed by repository path. */
+  /** Running persistent Live Servers, keyed by composite `(repoPath, root)` instance key. */
   liveServers: Record<string, LiveServerInfo>
 
   bootstrap: () => Promise<void>
@@ -247,7 +247,7 @@ export const useApp = create<AppState>()((set, get) => ({
 
   receiveLiveServers: (servers) => {
     const liveServers: Record<string, LiveServerInfo> = {}
-    for (const server of servers) liveServers[server.repoPath] = server
+    for (const server of servers) liveServers[liveServerInstanceKey(server.repoPath, server.root)] = server
     set({ liveServers })
   },
 
@@ -272,7 +272,7 @@ export const useApp = create<AppState>()((set, get) => ({
     agentSessionsBootstrapped = true
     useRunningChats.getState().hydrate(runningChats)
     const liveServers: Record<string, LiveServerInfo> = {}
-    for (const server of liveServersList) liveServers[server.repoPath] = server
+    for (const server of liveServersList) liveServers[liveServerInstanceKey(server.repoPath, server.root)] = server
     set({ info, settings, recentRepos, workspaces, favorites, profiles, savedAgentSessions, updateState, liveServers })
     if (Object.keys(settings.repoAliases).length > 0) void get().ensureRepoCommonDirs()
     void api.app.confirmUpdateStartup().catch(() => undefined)

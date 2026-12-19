@@ -1,19 +1,27 @@
 /** The status bar along the bottom of the window: the repository sync button, the activity log, the shortcuts, the GitHub link, the zoom and the version. */
-import { useState, type MouseEvent as ReactMouseEvent } from 'react'
-import { Copy, ExternalLink, Keyboard, Radio, RefreshCw, ScrollText, Square, ZoomIn } from 'lucide-react'
+import { useMemo, useState, type MouseEvent as ReactMouseEvent } from 'react'
+import { Copy, ExternalLink, Folder, Keyboard, Radio, RefreshCw, ScrollText, Square, Trash2, ZoomIn } from 'lucide-react'
 import { useStore, type StoreApi } from 'zustand'
 import type { Remote, WorkingTreeStatus } from '@opengit/core'
 import { OPENGIT_GITHUB_URL } from '@shared/aboutInfo'
-import { ZOOM_LEVELS } from '@shared/settings'
+import { findLiveServerRoots, ZOOM_LEVELS } from '@shared/settings'
+import type { LiveServerInfo } from '@shared/types'
 import { api, errorMessage } from '@renderer/api/client'
-import { buildPreviewUrl, isHtmlPath } from '@renderer/components/code/htmlUtils'
-import { liveServerForRepo, startLiveServer, stopLiveServer } from '@renderer/state/actions/liveServer'
+import { isHtmlPath } from '@renderer/components/code/htmlUtils'
+import {
+  forgetLiveServerRoot,
+  formatLiveServerRoot,
+  liveServersForRepo,
+  startLiveServer,
+  stopLiveServer,
+  targetUrlForServer,
+} from '@renderer/state/actions/liveServer'
 import { syncRepository } from '@renderer/state/actions/remote'
 import { copyText } from '@renderer/state/actions/repository'
 import { useActivity } from '@renderer/state/activityStore'
 import { useApp } from '@renderer/state/appStore'
 import type { RepoState } from '@renderer/state/repoStore'
-import { openDropup, toast } from '@renderer/state/uiStore'
+import { openDropup, toast, type MenuItem } from '@renderer/state/uiStore'
 import { IconButton } from '@renderer/ui/Button'
 import { shortcutLabel } from '@renderer/ui/Misc'
 import { cx } from '@renderer/util/cx'
@@ -101,70 +109,220 @@ function RepoSyncButton({ store }: { store: StoreApi<RepoState> }) {
   )
 }
 
-/** Built-in Live Server toggle on the left of the status bar for the active repository tab. */
-function LiveServerButton({ store }: { store: StoreApi<RepoState> }) {
-  const repoPath = useStore(store, (state) => state.path)
-  const view = useStore(store, (state) => state.view)
-  const liveServer = useApp((state) => liveServerForRepo(state.liveServers, repoPath))
-  const [busy, setBusy] = useState(false)
-
-  const activeHtmlFile = view?.kind === 'file' && !view.rev && isHtmlPath(view.path) ? view.path : undefined
-
-  const onToggle = async () => {
-    if (busy) return
-    setBusy(true)
-    try {
-      if (liveServer) await stopLiveServer(repoPath)
-      else await startLiveServer(repoPath, { openInBrowser: true, filePath: activeHtmlFile })
-    } finally {
-      setBusy(false)
-    }
+/** Build the Status Bar Live Server menu listing running instances, stop actions, and quick-launch roots. */
+export function buildLiveServerMenu({
+  repoPath,
+  runningServers,
+  knownRoots,
+  activeHtmlFile,
+}: {
+  repoPath: string
+  runningServers: readonly LiveServerInfo[]
+  knownRoots: readonly string[]
+  activeHtmlFile?: string
+}): MenuItem[] {
+  const openUrl = (url: string) => {
+    void api.app.openExternal(url).catch((error: unknown) => toast('error', 'Could not open in browser', errorMessage(error)))
   }
 
-  const onContextMenu = (event: ReactMouseEvent<HTMLButtonElement>) => {
-    if (!liveServer) return
-    event.preventDefault()
-    const targetUrl = activeHtmlFile ? buildPreviewUrl(liveServer.url, activeHtmlFile) : liveServer.url
-    openDropup(event.currentTarget, [
+  const items: MenuItem[] = []
+  const runningRoots = new Set(runningServers.map((server) => server.root))
+  const knownSubfolderRoots = knownRoots.filter((root) => root !== '')
+
+  if (runningServers.length === 1) {
+    const server = runningServers[0]
+    const targetUrl = targetUrlForServer(server, activeHtmlFile)
+    items.push(
+      { type: 'label', label: `${formatLiveServerRoot(server.root)} · :${server.port}` },
       {
         label: 'Open in browser',
         icon: <ExternalLink />,
-        onSelect: () => void api.app.openExternal(targetUrl).catch((error: unknown) => toast('error', 'Could not open in browser', errorMessage(error))),
+        onSelect: () => openUrl(targetUrl),
       },
       {
         label: 'Copy URL',
         icon: <Copy />,
         onSelect: () => void copyText(targetUrl, 'URL'),
       },
-      { type: 'separator' },
       {
         label: 'Stop Live Server',
         icon: <Square />,
+        onSelect: () => void stopLiveServer(repoPath, server.root),
+      },
+    )
+  } else if (runningServers.length > 1) {
+    items.push({ type: 'label', label: `Running (${runningServers.length})` })
+    for (const server of runningServers) {
+      const targetUrl = targetUrlForServer(server, activeHtmlFile)
+      items.push({
+        label: formatLiveServerRoot(server.root),
+        shortcut: `:${server.port}`,
+        icon: <Radio />,
+        submenu: [
+          {
+            label: 'Open in browser',
+            icon: <ExternalLink />,
+            onSelect: () => openUrl(targetUrl),
+          },
+          {
+            label: 'Copy URL',
+            icon: <Copy />,
+            onSelect: () => void copyText(targetUrl, 'URL'),
+          },
+          { type: 'separator' },
+          {
+            label: 'Stop',
+            icon: <Square />,
+            onSelect: () => void stopLiveServer(repoPath, server.root),
+          },
+        ],
+      })
+    }
+    items.push(
+      { type: 'separator' },
+      {
+        label: 'Stop all Live Servers',
+        icon: <Square />,
         onSelect: () => void stopLiveServer(repoPath),
       },
-    ])
+    )
   }
 
-  const tip = liveServer
-    ? `Live Server running at ${liveServer.url}\nClick to stop · Right-click for options`
-    : 'Start built-in Live Server on 127.0.0.1'
+  const launchableRoots: string[] = []
+  if (!runningRoots.has('')) launchableRoots.push('')
+  for (const root of knownSubfolderRoots) {
+    if (!runningRoots.has(root)) launchableRoots.push(root)
+  }
+
+  if (launchableRoots.length > 0) {
+    if (items.length > 0) items.push({ type: 'separator' })
+    items.push({ type: 'label', label: 'Start Live Server' })
+    for (const root of launchableRoots) {
+      items.push({
+        label: formatLiveServerRoot(root),
+        icon: root ? <Folder /> : <Radio />,
+        onSelect: () => void startLiveServer(repoPath, { root, openInBrowser: true, filePath: activeHtmlFile }),
+      })
+    }
+  }
+
+  if (knownSubfolderRoots.length > 0) {
+    items.push(
+      { type: 'separator' },
+      {
+        label: 'Forget saved folder',
+        icon: <Trash2 />,
+        submenu: knownSubfolderRoots.map((root) => ({
+          label: formatLiveServerRoot(root),
+          onSelect: () => void forgetLiveServerRoot(repoPath, root),
+        })),
+      },
+    )
+  }
+
+  return items
+}
+
+/** Built-in Live Server summary indicator and menu on the left of the status bar for the active repository tab. */
+function LiveServerButton({ store }: { store: StoreApi<RepoState> }) {
+  const repoPath = useStore(store, (state) => state.path)
+  const commonDir = useStore(store, (state) => state.info?.commonDir)
+  const view = useStore(store, (state) => state.view)
+  const liveServers = useApp((state) => state.liveServers)
+  const liveServerRootsSetting = useApp((state) => state.settings.liveServerRoots)
+  const repoCommonDirs = useApp((state) => state.repoCommonDirs)
+  const [busy, setBusy] = useState(false)
+
+  const runningServers = useMemo(() => liveServersForRepo(liveServers, repoPath), [liveServers, repoPath])
+  const knownRoots = useMemo(
+    () => findLiveServerRoots(liveServerRootsSetting, { repoPath, commonDir, commonDirs: repoCommonDirs })?.roots ?? [],
+    [liveServerRootsSetting, repoPath, commonDir, repoCommonDirs],
+  )
+  const knownSubfolderRoots = useMemo(() => knownRoots.filter((root) => root !== ''), [knownRoots])
+
+  const activeHtmlFile = view?.kind === 'file' && !view.rev && isHtmlPath(view.path) ? view.path : undefined
+  const active = runningServers.length > 0
+  const hasMenuOnClick = active || knownSubfolderRoots.length > 0
+
+  const showMenu = (anchor: HTMLElement) => {
+    openDropup(
+      anchor,
+      buildLiveServerMenu({
+        repoPath,
+        runningServers,
+        knownRoots,
+        activeHtmlFile,
+      }),
+    )
+  }
+
+  const onClick = async (event: ReactMouseEvent<HTMLButtonElement>) => {
+    if (busy) return
+    if (hasMenuOnClick) {
+      showMenu(event.currentTarget)
+      return
+    }
+    setBusy(true)
+    try {
+      await startLiveServer(repoPath, { root: '', openInBrowser: true, filePath: activeHtmlFile })
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const onContextMenu = (event: ReactMouseEvent<HTMLButtonElement>) => {
+    event.preventDefault()
+    showMenu(event.currentTarget)
+  }
+
+  const label =
+    runningServers.length === 0
+      ? 'Go Live'
+      : runningServers.length === 1
+        ? runningServers[0].root
+          ? `${runningServers[0].root} :${runningServers[0].port}`
+          : `Port: ${runningServers[0].port}`
+        : `Live (${runningServers.length})`
+
+  const ariaLabel =
+    runningServers.length === 0
+      ? knownSubfolderRoots.length > 0
+        ? 'Live Server menu'
+        : 'Go Live'
+      : runningServers.length === 1
+        ? `Live Server (${formatLiveServerRoot(runningServers[0].root)}, Port ${runningServers[0].port})`
+        : `${runningServers.length} Live Servers running`
+
+  const tip =
+    runningServers.length === 0
+      ? knownSubfolderRoots.length > 0
+        ? 'Live Server\nClick to choose a folder to serve'
+        : 'Start built-in Live Server on 127.0.0.1'
+      : runningServers.length === 1
+        ? `Live Server (${formatLiveServerRoot(runningServers[0].root)}) at ${runningServers[0].url}\nClick for options`
+        : [
+            `${runningServers.length} Live Servers running`,
+            ...runningServers.map((server) => `${formatLiveServerRoot(server.root)} — ${server.url}`),
+            'Click to manage',
+          ].join('\n')
 
   return (
     <button
       type="button"
-      className={cx('og-statusbar__item og-statusbar__live', liveServer && 'og-statusbar__live--active')}
-      aria-label={liveServer ? `Stop Live Server (Port ${liveServer.port})` : 'Go Live'}
-      aria-pressed={Boolean(liveServer)}
+      className={cx('og-statusbar__item og-statusbar__live', active && 'og-statusbar__live--active')}
+      aria-label={ariaLabel}
+      aria-haspopup={hasMenuOnClick ? 'menu' : undefined}
+      aria-pressed={active || undefined}
       aria-busy={busy || undefined}
       data-tip={tip}
       data-testid="status-live-server"
       disabled={busy}
-      onClick={() => void onToggle()}
+      onClick={(event) => void onClick(event)}
       onContextMenu={onContextMenu}
     >
-      {liveServer && <span className="og-statusbar__live-dot" aria-hidden />}
+      {active && <span className="og-statusbar__live-dot" aria-hidden />}
       <Radio aria-hidden />
-      <span className={cx(liveServer && 'mono')}>{liveServer ? `Port: ${liveServer.port}` : 'Go Live'}</span>
+      <span className={cx('og-statusbar__live-label', active && 'mono')}>{label}</span>
     </button>
   )
 }

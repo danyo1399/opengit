@@ -3,7 +3,7 @@ import { Copy, ExternalLink, Globe, Radio, RefreshCw } from 'lucide-react'
 import type { LiveServerInfo } from '@shared/types'
 import { api, errorMessage } from '@renderer/api/client'
 import { copyText } from '@renderer/state/actions/repository'
-import { liveServerForRepo, openPathInDefaultApp, startLiveServer, stopLiveServer } from '@renderer/state/actions/liveServer'
+import { liveServerForInstance, openPathInDefaultApp, startLiveServer, stopLiveServer } from '@renderer/state/actions/liveServer'
 import { useApp } from '@renderer/state/appStore'
 import { toast } from '@renderer/state/uiStore'
 import { Button, IconButton } from '@renderer/ui/Button'
@@ -26,7 +26,7 @@ interface HtmlViewProps {
 /** Browser-style sandboxed HTML preview inside `FileView`. */
 export function HtmlView({ repoPath, path, rev, source, revision = 0 }: HtmlViewProps) {
   const isSnapshot = Boolean(rev)
-  const liveServer = useApp((state) => (isSnapshot ? undefined : liveServerForRepo(state.liveServers, repoPath)))
+  const liveServer = useApp((state) => (isSnapshot ? undefined : liveServerForInstance(state.liveServers, repoPath, '')))
 
   const [previewServer, setPreviewServer] = useState<LiveServerInfo | null>(null)
   const [serverError, setServerError] = useState('')
@@ -213,7 +213,7 @@ export function HtmlView({ repoPath, path, rev, source, revision = 0 }: HtmlView
                 data-testid="html-preview-live-toggle"
                 data-tip={liveServer ? `Stop Live Server (${liveServer.url})` : 'Start Live Server with automatic reload'}
                 onClick={() => {
-                  if (liveServer) void stopLiveServer(repoPath)
+                  if (liveServer) void stopLiveServer(repoPath, '')
                   else void startLiveServer(repoPath)
                 }}
               >

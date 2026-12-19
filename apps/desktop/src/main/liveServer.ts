@@ -9,6 +9,7 @@ import http, { type IncomingMessage, type Server, type ServerResponse } from 'no
 import type { AddressInfo, Socket } from 'node:net'
 import path from 'node:path'
 import type { LiveServerApi } from '../shared/api'
+import { normalizeLiveServerRoot } from '../shared/settings'
 import type { LiveServerInfo } from '../shared/types'
 import { resolveWorktreePath } from './fileExplorer'
 import { logger } from './log'
@@ -18,6 +19,7 @@ const log = logger('liveServer')
 const HOST = '127.0.0.1'
 const DEFAULT_MAX_PORT_ATTEMPTS = 20
 const DEFAULT_DEBOUNCE_MS = 120
+const DEFAULT_WATCH_RECOVERY_MS = 250
 const SSE_ENDPOINT = '/__opengit_live_reload'
 const SSE_HEARTBEAT_MS = 30_000
 
@@ -119,9 +121,15 @@ interface SseClient {
 
 interface RunningServer {
   key: string
+  repoKey: string
   repoPath: string
+  root: string
+  realRepoDir: string
   rootDir: string
   realRootDir: string
+  rootIno: number | null
+  rootWasMissing: boolean
+  closed: boolean
   port: number
   url: string
   startedAt: number
@@ -131,6 +139,7 @@ interface RunningServer {
   sockets: Set<Socket>
   sseClients: Set<SseClient>
   watcher: FSWatcher | null
+  watchRecoveryTimer: ReturnType<typeof setInterval> | null
   debounceTimer: ReturnType<typeof setTimeout> | null
   pendingChangedPaths: Set<string>
 }
@@ -148,6 +157,8 @@ export interface LiveServerOptions {
   maxPortAttempts?: number
   /** Debounce window in ms for file-change SSE reload notifications (defaults to `120`). */
   debounceMs?: number
+  /** Poll interval in ms while waiting for a deleted serving root to reappear (defaults to `250`). */
+  watchRecoveryMs?: number
 }
 
 function normalizeRepoKey(repoPath: string): string {
@@ -155,14 +166,31 @@ function normalizeRepoKey(repoPath: string): string {
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved
 }
 
+function normalizeRootKey(root: string): string {
+  return process.platform === 'win32' ? root.toLowerCase() : root
+}
+
+function makeInstanceKey(repoPath: string, normalizedRoot: string): string {
+  return `${normalizeRepoKey(repoPath)}\0${normalizeRootKey(normalizedRoot)}`
+}
+
 function toInfo(entry: RunningServer): LiveServerInfo {
   return {
     repoPath: entry.repoPath,
+    root: entry.root,
     host: HOST,
     port: entry.port,
     url: entry.url,
     startedAt: entry.startedAt,
   }
+}
+
+function compareLiveServerInfo(a: LiveServerInfo, b: LiveServerInfo): number {
+  const repoCmp = a.repoPath.localeCompare(b.repoPath, undefined, { numeric: true, sensitivity: 'base' })
+  if (repoCmp !== 0) return repoCmp
+  if (a.root === '' && b.root !== '') return -1
+  if (a.root !== '' && b.root === '') return 1
+  return a.root.localeCompare(b.root, undefined, { numeric: true, sensitivity: 'base' })
 }
 
 function escapeHtml(text: string): string {
@@ -197,14 +225,29 @@ function shouldIgnoreWatchPath(filename: string): boolean {
   })
 }
 
-async function resolveDirectoryRoot(repoPath: string): Promise<{ rootDir: string; realRootDir: string }> {
-  const rootDir = path.resolve(repoPath)
-  const stat = await fs.stat(rootDir).catch(() => null)
-  if (!stat || !stat.isDirectory()) {
+async function resolveDirectoryRoot(
+  repoPath: string,
+  normalizedRoot: string,
+): Promise<{ realRepoDir: string; rootDir: string; realRootDir: string; rootIno: number }> {
+  const repoDir = path.resolve(repoPath)
+  const repoStat = await fs.stat(repoDir).catch(() => null)
+  if (!repoStat || !repoStat.isDirectory()) {
     throw new Error(`Repository folder does not exist: "${repoPath}"`)
   }
-  const realRootDir = await fs.realpath(rootDir)
-  return { rootDir, realRootDir }
+  const realRepoDir = await fs.realpath(repoDir)
+  if (!normalizedRoot) {
+    return { realRepoDir, rootDir: repoDir, realRootDir: realRepoDir, rootIno: repoStat.ino }
+  }
+  const { target } = resolveWorktreePath(repoDir, normalizedRoot)
+  const rootStat = await fs.stat(target).catch(() => null)
+  if (!rootStat || !rootStat.isDirectory()) {
+    throw new Error(`Folder does not exist: "${normalizedRoot}"`)
+  }
+  const realRootDir = await fs.realpath(target)
+  if (!isInsideRealRoot(realRepoDir, realRootDir) || hasGitSegment(path.relative(realRepoDir, realRootDir))) {
+    throw new Error(`Folder "${normalizedRoot}" is outside the repository or inside .git.`)
+  }
+  return { realRepoDir, rootDir: target, realRootDir, rootIno: rootStat.ino }
 }
 
 function sendText(res: ServerResponse, status: number, message: string, extraHeaders: Record<string, string> = {}): void {
@@ -237,6 +280,7 @@ export function createLiveServerApi(options: LiveServerOptions = {}): {
   let preferredPort = normalizePreferredPort(options.preferredPort)
   const maxPortAttempts = Math.max(1, options.maxPortAttempts ?? DEFAULT_MAX_PORT_ATTEMPTS)
   const debounceMs = Math.max(10, options.debounceMs ?? DEFAULT_DEBOUNCE_MS)
+  const watchRecoveryMs = Math.max(25, options.watchRecoveryMs ?? DEFAULT_WATCH_RECOVERY_MS)
 
   const servers = new Map<string, RunningServer>()
   const queues = new Map<string, Promise<unknown>>()
@@ -259,13 +303,14 @@ export function createLiveServerApi(options: LiveServerOptions = {}): {
     Array.from(servers.values())
       .filter((entry) => entry.live)
       .map(toInfo)
+      .sort(compareLiveServerInfo)
 
   const notifyChange = (): void => {
     options.onChange?.(listLiveServers())
   }
 
   const broadcastReload = (entry: RunningServer): void => {
-    if (!entry.live || entry.sseClients.size === 0) {
+    if (entry.closed || !entry.live || entry.sseClients.size === 0) {
       entry.pendingChangedPaths.clear()
       return
     }
@@ -288,10 +333,92 @@ export function createLiveServerApi(options: LiveServerOptions = {}): {
     }
   }
 
+  const closeWatcher = (entry: RunningServer): void => {
+    if (!entry.watcher) return
+    const watcher = entry.watcher
+    entry.watcher = null
+    try {
+      watcher.close()
+    } catch {
+      // Ignore watcher close errors during teardown or recovery.
+    }
+  }
+
+  const clearRecoveryTimer = (entry: RunningServer): void => {
+    if (!entry.watchRecoveryTimer) return
+    clearInterval(entry.watchRecoveryTimer)
+    entry.watchRecoveryTimer = null
+  }
+
+  const ensureWatchRecovery = (entry: RunningServer): void => {
+    if (entry.closed || !entry.live || entry.watchRecoveryTimer) return
+    let checking = false
+    const timer = setInterval(() => {
+      if (entry.closed) {
+        clearRecoveryTimer(entry)
+        return
+      }
+      if (checking) return
+      checking = true
+      void (async () => {
+        try {
+          const stat = await fs.stat(entry.rootDir).catch(() => null)
+          if (entry.closed) return
+          if (!stat?.isDirectory()) {
+            entry.rootWasMissing = true
+            return
+          }
+          const realRoot = await fs.realpath(entry.rootDir).catch(() => null)
+          if (entry.closed || !realRoot) return
+          if (!isInsideRealRoot(entry.realRepoDir, realRoot) || hasGitSegment(path.relative(entry.realRepoDir, realRoot))) {
+            return
+          }
+          clearRecoveryTimer(entry)
+          entry.realRootDir = realRoot
+          entry.rootIno = stat.ino
+          startWatcher(entry)
+          if (entry.rootWasMissing) {
+            entry.rootWasMissing = false
+            entry.pendingChangedPaths.add('')
+            broadcastReload(entry)
+          }
+        } finally {
+          checking = false
+        }
+      })()
+    }, watchRecoveryMs)
+    timer.unref?.()
+    entry.watchRecoveryTimer = timer
+  }
+
+  const flushWatchEvents = async (entry: RunningServer): Promise<void> => {
+    if (entry.closed) return
+    const stat = await fs.stat(entry.rootDir).catch(() => null)
+    if (entry.closed) return
+    if (!stat?.isDirectory()) {
+      entry.rootWasMissing = true
+      entry.pendingChangedPaths.clear()
+      closeWatcher(entry)
+      ensureWatchRecovery(entry)
+      return
+    }
+    if (entry.rootIno !== null && stat.ino !== entry.rootIno) {
+      entry.rootIno = stat.ino
+      const realRoot = await fs.realpath(entry.rootDir).catch(() => null)
+      if (realRoot && isInsideRealRoot(entry.realRepoDir, realRoot) && !hasGitSegment(path.relative(entry.realRepoDir, realRoot))) {
+        entry.realRootDir = realRoot
+      }
+      closeWatcher(entry)
+      startWatcher(entry)
+    }
+    broadcastReload(entry)
+  }
+
   const startWatcher = (entry: RunningServer): void => {
-    if (entry.watcher) return
+    if (entry.closed || entry.watcher) return
     try {
       const watcher = watch(entry.rootDir, { recursive: true }, (_eventType, filename) => {
+        if (entry.closed) return
         const rawName = typeof filename === 'string' ? filename : ''
         const normalized = path.isAbsolute(rawName) ? path.relative(entry.rootDir, rawName) : rawName
         if (shouldIgnoreWatchPath(normalized)) return
@@ -299,32 +426,68 @@ export function createLiveServerApi(options: LiveServerOptions = {}): {
         if (entry.debounceTimer) clearTimeout(entry.debounceTimer)
         entry.debounceTimer = setTimeout(() => {
           entry.debounceTimer = null
-          broadcastReload(entry)
+          void flushWatchEvents(entry)
         }, debounceMs)
       })
       watcher.on('error', (error) => {
-        log.warn('live server file watcher failed; falling back to manual reload', { repoPath: entry.repoPath, error })
+        if (entry.closed) return
+        closeWatcher(entry)
+        void fs
+          .stat(entry.rootDir)
+          .then((stat) => {
+            if (entry.closed) return
+            if (!stat.isDirectory()) {
+              entry.rootWasMissing = true
+              ensureWatchRecovery(entry)
+            } else {
+              log.warn('live server file watcher failed; falling back to manual reload', { repoPath: entry.repoPath, root: entry.root, error })
+            }
+          })
+          .catch(() => {
+            if (entry.closed) return
+            entry.rootWasMissing = true
+            ensureWatchRecovery(entry)
+          })
+      })
+      watcher.on('close', () => {
+        if (entry.closed || entry.watcher !== watcher) return
+        entry.watcher = null
+        void fs
+          .stat(entry.rootDir)
+          .then((stat) => {
+            if (entry.closed) return
+            if (!stat.isDirectory()) {
+              entry.rootWasMissing = true
+              ensureWatchRecovery(entry)
+            }
+          })
+          .catch(() => {
+            if (entry.closed) return
+            entry.rootWasMissing = true
+            ensureWatchRecovery(entry)
+          })
       })
       entry.watcher = watcher
     } catch (error) {
-      log.warn('could not start live server file watcher; falling back to manual reload', { repoPath: entry.repoPath, error })
+      const code = (error as NodeJS.ErrnoException).code
+      if (code === 'ENOENT' || code === 'ENOTDIR') {
+        entry.rootWasMissing = true
+        ensureWatchRecovery(entry)
+      } else {
+        log.warn('could not start live server file watcher; falling back to manual reload', { repoPath: entry.repoPath, root: entry.root, error })
+      }
     }
   }
 
   const closeResourcesSync = (entry: RunningServer): void => {
+    entry.closed = true
+    clearRecoveryTimer(entry)
     if (entry.debounceTimer) {
       clearTimeout(entry.debounceTimer)
       entry.debounceTimer = null
     }
     entry.pendingChangedPaths.clear()
-    if (entry.watcher) {
-      try {
-        entry.watcher.close()
-      } catch {
-        // Ignore watcher close errors during teardown.
-      }
-      entry.watcher = null
-    }
+    closeWatcher(entry)
     for (const client of entry.sseClients) {
       clearInterval(client.heartbeat)
       try {
@@ -525,6 +688,49 @@ export function createLiveServerApi(options: LiveServerOptions = {}): {
       return
     }
 
+    let currentRealRoot: string
+    try {
+      currentRealRoot = await fs.realpath(entry.rootDir)
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code === 'ENOENT' || code === 'ENOTDIR') {
+        entry.rootWasMissing = true
+        closeWatcher(entry)
+        ensureWatchRecovery(entry)
+        sendText(res, 404, 'Not Found')
+      } else if (code === 'EACCES') {
+        sendText(res, 403, 'Forbidden')
+      } else {
+        sendText(res, 500, 'Internal Server Error')
+      }
+      return
+    }
+
+    if (!isInsideRealRoot(entry.realRepoDir, currentRealRoot) || hasGitSegment(path.relative(entry.realRepoDir, currentRealRoot))) {
+      sendText(res, 403, 'Forbidden')
+      return
+    }
+
+    const rootStat = await fs.stat(currentRealRoot).catch(() => null)
+    if (!rootStat || !rootStat.isDirectory()) {
+      entry.rootWasMissing = true
+      closeWatcher(entry)
+      ensureWatchRecovery(entry)
+      sendText(res, 404, 'Not Found')
+      return
+    }
+
+    entry.realRootDir = currentRealRoot
+    if (entry.rootWasMissing || (entry.rootIno !== null && rootStat.ino !== entry.rootIno)) {
+      entry.rootWasMissing = false
+      entry.rootIno = rootStat.ino
+      clearRecoveryTimer(entry)
+      if (entry.live) {
+        closeWatcher(entry)
+        startWatcher(entry)
+      }
+    }
+
     const relative = decodedPath.replace(/^\/+|\/+$/g, '')
     let candidateTarget: string
     if (!relative) {
@@ -553,7 +759,7 @@ export function createLiveServerApi(options: LiveServerOptions = {}): {
       return
     }
 
-    if (!isInsideRealRoot(entry.realRootDir, realTarget) || hasGitSegment(path.relative(entry.realRootDir, realTarget))) {
+    if (!isInsideRealRoot(currentRealRoot, realTarget) || hasGitSegment(path.relative(currentRealRoot, realTarget))) {
       sendText(res, 403, 'Forbidden')
       return
     }
@@ -601,9 +807,13 @@ export function createLiveServerApi(options: LiveServerOptions = {}): {
 
   const createBoundServer = async (
     key: string,
+    repoKey: string,
     repoPath: string,
+    root: string,
+    realRepoDir: string,
     rootDir: string,
     realRootDir: string,
+    rootIno: number,
     live: boolean,
   ): Promise<RunningServer> => {
     const sockets = new Set<Socket>()
@@ -664,9 +874,15 @@ export function createLiveServerApi(options: LiveServerOptions = {}): {
 
     const entry: RunningServer = {
       key,
-      repoPath: rootDir,
+      repoKey,
+      repoPath,
+      root,
+      realRepoDir,
       rootDir,
       realRootDir,
+      rootIno,
+      rootWasMissing: false,
+      closed: false,
       port: boundPort,
       url: `http://${HOST}:${boundPort}`,
       startedAt: Date.now(),
@@ -676,73 +892,105 @@ export function createLiveServerApi(options: LiveServerOptions = {}): {
       sockets,
       sseClients: new Set(),
       watcher: null,
+      watchRecoveryTimer: null,
       debounceTimer: null,
       pendingChangedPaths: new Set(),
     }
     entryRef = entry
-    // Preserve caller-visible path string while keeping key normalized.
-    entry.repoPath = repoPath
     if (live) startWatcher(entry)
     return entry
   }
 
+  const stopByKey = (key: string): Promise<void> =>
+    enqueue(key, async () => {
+      const existing = servers.get(key)
+      if (!existing) return
+      const wasLive = existing.live
+      servers.delete(key)
+      await teardownServer(existing)
+      if (wasLive) notifyChange()
+    })
+
   const api: LiveServerApi = {
-    async start(repoPath: string): Promise<LiveServerInfo> {
-      const key = normalizeRepoKey(repoPath)
+    async start(repoPath: string, root?: string): Promise<LiveServerInfo> {
+      const normalizedRoot = normalizeLiveServerRoot(root ?? '')
+      if (normalizedRoot === null) {
+        throw new Error(`Invalid folder path: "${root ?? ''}"`)
+      }
+      const repoKey = normalizeRepoKey(repoPath)
+      const key = makeInstanceKey(repoPath, normalizedRoot)
       return enqueue(key, async () => {
-        const { rootDir, realRootDir } = await resolveDirectoryRoot(repoPath)
         const existing = servers.get(key)
+        if (existing?.live) return toInfo(existing)
+        const { realRepoDir, rootDir, realRootDir, rootIno } = await resolveDirectoryRoot(repoPath, normalizedRoot)
         if (existing) {
-          if (existing.live) return toInfo(existing)
           existing.live = true
           existing.startedAt = Date.now()
+          existing.realRepoDir = realRepoDir
+          existing.rootDir = rootDir
+          existing.realRootDir = realRootDir
+          existing.rootIno = rootIno
           startWatcher(existing)
           notifyChange()
           return toInfo(existing)
         }
-        const created = await createBoundServer(key, repoPath, rootDir, realRootDir, true)
+        const created = await createBoundServer(key, repoKey, repoPath, normalizedRoot, realRepoDir, rootDir, realRootDir, rootIno, true)
         servers.set(key, created)
         notifyChange()
         return toInfo(created)
       })
     },
 
-    async stop(repoPath: string): Promise<void> {
-      const key = normalizeRepoKey(repoPath)
-      return enqueue(key, async () => {
-        const existing = servers.get(key)
-        if (!existing) return
-        const wasLive = existing.live
-        servers.delete(key)
-        await teardownServer(existing)
-        if (wasLive) notifyChange()
-      })
+    async stop(repoPath: string, root?: string): Promise<void> {
+      if (root !== undefined) {
+        const normalizedRoot = normalizeLiveServerRoot(root)
+        if (normalizedRoot === null) return
+        return stopByKey(makeInstanceKey(repoPath, normalizedRoot))
+      }
+      const prefix = `${normalizeRepoKey(repoPath)}\0`
+      const matchingKeys = new Set<string>()
+      for (const key of servers.keys()) {
+        if (key.startsWith(prefix)) matchingKeys.add(key)
+      }
+      for (const key of queues.keys()) {
+        if (key.startsWith(prefix)) matchingKeys.add(key)
+      }
+      await Promise.all([...matchingKeys].map((key) => stopByKey(key)))
     },
 
-    async status(repoPath?: string): Promise<LiveServerInfo[]> {
+    async status(repoPath?: string, root?: string): Promise<LiveServerInfo[]> {
       if (repoPath === undefined) return listLiveServers()
-      const key = normalizeRepoKey(repoPath)
-      const entry = servers.get(key)
-      return entry && entry.live ? [toInfo(entry)] : []
+      if (root !== undefined) {
+        const normalizedRoot = normalizeLiveServerRoot(root)
+        if (normalizedRoot === null) return []
+        const entry = servers.get(makeInstanceKey(repoPath, normalizedRoot))
+        return entry && entry.live ? [toInfo(entry)] : []
+      }
+      const repoKey = normalizeRepoKey(repoPath)
+      return Array.from(servers.values())
+        .filter((entry) => entry.live && entry.repoKey === repoKey)
+        .map(toInfo)
+        .sort(compareLiveServerInfo)
     },
 
     async acquirePreview(repoPath: string): Promise<LiveServerInfo> {
-      const key = normalizeRepoKey(repoPath)
+      const repoKey = normalizeRepoKey(repoPath)
+      const key = makeInstanceKey(repoPath, '')
       return enqueue(key, async () => {
-        const { rootDir, realRootDir } = await resolveDirectoryRoot(repoPath)
         const existing = servers.get(key)
         if (existing) {
           existing.previewRefs += 1
           return toInfo(existing)
         }
-        const created = await createBoundServer(key, repoPath, rootDir, realRootDir, false)
+        const { realRepoDir, rootDir, realRootDir, rootIno } = await resolveDirectoryRoot(repoPath, '')
+        const created = await createBoundServer(key, repoKey, repoPath, '', realRepoDir, rootDir, realRootDir, rootIno, false)
         servers.set(key, created)
         return toInfo(created)
       })
     },
 
     async releasePreview(repoPath: string): Promise<void> {
-      const key = normalizeRepoKey(repoPath)
+      const key = makeInstanceKey(repoPath, '')
       return enqueue(key, async () => {
         const existing = servers.get(key)
         if (!existing) return
@@ -765,8 +1013,8 @@ export function createLiveServerApi(options: LiveServerOptions = {}): {
   }
 
   const stopAll = async (): Promise<void> => {
-    const keys = [...servers.keys()]
-    await Promise.all(keys.map((key) => api.stop(key)))
+    const allKeys = new Set<string>([...servers.keys(), ...queues.keys()])
+    await Promise.all([...allKeys].map((key) => stopByKey(key)))
   }
 
   const setPreferredPort = (port: number | undefined): void => {

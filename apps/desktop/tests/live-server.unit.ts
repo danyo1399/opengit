@@ -349,4 +349,168 @@ describe('createLiveServerApi', () => {
       listenSpy.mockRestore()
     }
   })
+
+  it('runs multiple concurrent instances per repository rooted at arbitrary folders with selective and repo-wide stop', async () => {
+    const repo = makeTempDir('opengit-live-multi-')
+    await fs.writeFile(path.join(repo, 'index.html'), '<html><body>Repo Root</body></html>')
+    await fs.mkdir(path.join(repo, 'dist'), { recursive: true })
+    await fs.writeFile(path.join(repo, 'dist', 'index.html'), '<html><body>Dist Site</body></html>')
+    await fs.mkdir(path.join(repo, 'docs'), { recursive: true })
+    await fs.writeFile(path.join(repo, 'docs', 'index.html'), '<html><body>Docs Site</body></html>')
+
+    const blocker = http.createServer((_req, res) => res.end('busy'))
+    await new Promise<void>((resolve) => blocker.listen(0, '127.0.0.1', resolve))
+    extraServers.push(blocker)
+    const occupiedPort = (blocker.address() as { port: number }).port
+
+    const controller = createLiveServerApi({ preferredPort: occupiedPort, debounceMs: 30 })
+    controllers.push(controller)
+
+    const rootInfo = await controller.api.start(repo)
+    const distInfo = await controller.api.start(repo, 'dist/')
+    const docsInfo = await controller.api.start(repo, './docs')
+
+    expect(rootInfo.root).toBe('')
+    expect(distInfo.root).toBe('dist')
+    expect(docsInfo.root).toBe('docs')
+    expect(new Set([rootInfo.port, distInfo.port, docsInfo.port]).size).toBe(3)
+
+    // Repeated start with equivalent path forms reuses the existing instance.
+    const distReused = await controller.api.start(repo, 'dist')
+    expect(distReused.port).toBe(distInfo.port)
+
+    const allForRepo = await controller.api.status(repo)
+    expect(allForRepo.map((s) => s.root)).toEqual(['', 'dist', 'docs'])
+    expect((await controller.api.status(repo, 'dist')).map((s) => s.port)).toEqual([distInfo.port])
+
+    // Each server serves its own document root.
+    expect((await rawRequest(rootInfo.port, '/')).body).toContain('Repo Root')
+    expect((await rawRequest(distInfo.port, '/')).body).toContain('Dist Site')
+    expect((await rawRequest(docsInfo.port, '/')).body).toContain('Docs Site')
+
+    // Stopping a single subfolder leaves sibling instances running.
+    await controller.api.stop(repo, 'dist')
+    expect((await controller.api.status(repo)).map((s) => s.root)).toEqual(['', 'docs'])
+    await expect(rawRequest(distInfo.port, '/')).rejects.toThrow()
+    expect((await rawRequest(docsInfo.port, '/')).status).toBe(200)
+    expect((await rawRequest(rootInfo.port, '/')).status).toBe(200)
+
+    // Stopping without a root stops every remaining instance for the repository.
+    await controller.api.stop(repo)
+    expect(await controller.api.status(repo)).toEqual([])
+    await expect(rawRequest(docsInfo.port, '/')).rejects.toThrow()
+    await expect(rawRequest(rootInfo.port, '/')).rejects.toThrow()
+  })
+
+  it('enforces subfolder root containment, rejects invalid/missing roots, and isolates preview lifecycle', async () => {
+    const repo = makeTempDir('opengit-live-contain-')
+    const outsideDir = makeTempDir('opengit-live-outside-')
+    await fs.writeFile(path.join(repo, 'secret-in-repo.txt'), 'repo-secret')
+    await fs.writeFile(path.join(outsideDir, 'outside.txt'), 'outside')
+    await fs.mkdir(path.join(repo, 'dist'), { recursive: true })
+    await fs.writeFile(path.join(repo, 'dist', 'ok.txt'), 'dist-ok')
+    await fs.symlink(path.join(repo, 'secret-in-repo.txt'), path.join(repo, 'dist', 'escape-to-repo.txt'))
+    await fs.symlink(outsideDir, path.join(repo, 'external-link'))
+
+    const controller = createLiveServerApi()
+    controllers.push(controller)
+
+    // Missing folder, file path, traversal, .git, and external symlink root all fail fast.
+    await expect(controller.api.start(repo, 'does-not-exist')).rejects.toThrow(/does not exist/i)
+    await expect(controller.api.start(repo, 'secret-in-repo.txt')).rejects.toThrow(/does not exist/i)
+    await expect(controller.api.start(repo, '../escape')).rejects.toThrow(/invalid/i)
+    await expect(controller.api.start(repo, '.git')).rejects.toThrow(/invalid/i)
+    await expect(controller.api.start(repo, 'external-link')).rejects.toThrow(/outside/i)
+    expect(await controller.api.status(repo)).toEqual([])
+
+    // Subfolder server blocks traversal and symlinks pointing outside the subfolder (even into the same repo).
+    const distInfo = await controller.api.start(repo, 'dist')
+    expect((await rawRequest(distInfo.port, '/ok.txt')).status).toBe(200)
+    expect((await rawRequest(distInfo.port, '/../secret-in-repo.txt')).status).toBe(403)
+    expect((await rawRequest(distInfo.port, '/escape-to-repo.txt')).status).toBe(403)
+
+    // Preview server uses repo root "" independently of running subfolder servers.
+    const preview = await controller.api.acquirePreview(repo)
+    expect(preview.root).toBe('')
+    expect(preview.port).not.toBe(distInfo.port)
+    await controller.api.releasePreview(repo)
+    expect((await controller.api.status(repo)).map((s) => s.root)).toEqual(['dist'])
+  })
+
+  it('scopes file watcher to the instance root and keeps running instances alive across root deletion and recreation', async () => {
+    const repo = makeTempDir('opengit-live-watch-')
+    const outsideDir = makeTempDir('opengit-live-swap-')
+    await fs.writeFile(path.join(outsideDir, 'evil.txt'), 'evil')
+    await fs.writeFile(path.join(repo, 'outside.css'), 'body { color: black; }\n')
+    await fs.mkdir(path.join(repo, 'dist'), { recursive: true })
+    await fs.writeFile(path.join(repo, 'dist', 'index.html'), '<html><body>v1</body></html>')
+
+    const controller = createLiveServerApi({ debounceMs: 30, watchRecoveryMs: 40 })
+    controllers.push(controller)
+
+    const distInfo = await controller.api.start(repo, 'dist')
+
+    const sseEvents: string[] = []
+    await new Promise<void>((resolve, reject) => {
+      const req = http.get({ host: '127.0.0.1', port: distInfo.port, path: '/__opengit_live_reload' }, (res) => {
+        res.setEncoding('utf8')
+        res.on('data', (chunk: string) => {
+          sseEvents.push(chunk)
+          if (chunk.includes(': connected')) resolve()
+        })
+      })
+      req.on('error', () => undefined)
+      setTimeout(() => reject(new Error('SSE did not connect')), 3000)
+    })
+
+    // Editing a file outside dist/ must NOT trigger reload events on the dist/ instance.
+    await new Promise((resolve) => setTimeout(resolve, 80))
+    sseEvents.length = 0
+    await fs.writeFile(path.join(repo, 'outside.css'), 'body { color: green; }\n')
+    await new Promise((resolve) => setTimeout(resolve, 180))
+    expect(sseEvents.join('')).not.toContain('event: reload')
+
+    // Editing inside dist/ triggers reload.
+    await expect
+      .poll(
+        async () => {
+          await fs.writeFile(path.join(repo, 'dist', 'app.css'), `body { color: red; /* ${Date.now()} */ }\n`)
+          await new Promise((resolve) => setTimeout(resolve, 100))
+          return sseEvents.join('')
+        },
+        { timeout: 5_000, interval: 100 },
+      )
+      .toContain('event: reload')
+
+    // Deleting dist/ (clean build) keeps the server alive and serves 404 until dist/ returns.
+    rmSync(path.join(repo, 'dist'), { recursive: true, force: true })
+    expect((await controller.api.status(repo, 'dist'))[0]?.port).toBe(distInfo.port)
+    expect((await rawRequest(distInfo.port, '/index.html')).status).toBe(404)
+    expect((await rawRequest(distInfo.port, '/')).status).toBe(404)
+
+    // Replacing deleted dist/ with a symlink pointing outside the repo is blocked with 403.
+    await fs.symlink(outsideDir, path.join(repo, 'dist'))
+    expect((await rawRequest(distInfo.port, '/evil.txt')).status).toBe(403)
+    await fs.unlink(path.join(repo, 'dist'))
+
+    // Recreating dist/ resumes serving 200 and live reload notifications.
+    sseEvents.length = 0
+    await fs.mkdir(path.join(repo, 'dist'), { recursive: true })
+    await fs.writeFile(path.join(repo, 'dist', 'index.html'), '<html><body>v2</body></html>')
+    const recovered = await rawRequest(distInfo.port, '/')
+    expect(recovered.status).toBe(200)
+    expect(recovered.body).toContain('v2')
+
+    // Subsequent edits inside the recreated dist/ still trigger SSE reloads.
+    await expect
+      .poll(
+        async () => {
+          await fs.writeFile(path.join(repo, 'dist', 'style2.css'), `h1 { color: purple; /* ${Date.now()} */ }\n`)
+          await new Promise((resolve) => setTimeout(resolve, 100))
+          return sseEvents.join('')
+        },
+        { timeout: 5_000, interval: 100 },
+      )
+      .toContain('event: reload')
+  })
 })

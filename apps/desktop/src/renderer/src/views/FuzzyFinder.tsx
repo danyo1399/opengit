@@ -35,7 +35,7 @@ import {
   Undo2,
 } from 'lucide-react'
 import type { Commit } from '@opengit/core'
-import { formatRepoTabLabel, resolveRepoDisplayName } from '@shared/settings'
+import { findLiveServerRoots, formatRepoTabLabel, resolveRepoDisplayName } from '@shared/settings'
 import { CUSTOM_TERMINAL, customTerminalLabel } from '@shared/terminals'
 import type { EditorInfo, LiveServerInfo, TerminalInfo } from '@shared/types'
 import { api } from '@renderer/api/client'
@@ -62,7 +62,13 @@ import {
   viewStash,
 } from '@renderer/state/actions'
 import { cloneRepository, initRepository } from '@renderer/state/actions/repository'
-import { liveServerForRepo, openWithLiveServer, startLiveServer, stopLiveServer } from '@renderer/state/actions/liveServer'
+import {
+  formatLiveServerRoot,
+  liveServersForRepo,
+  openWithLiveServer,
+  startLiveServer,
+  stopLiveServer,
+} from '@renderer/state/actions/liveServer'
 import { createWorkspaceDialog } from '@renderer/state/actions/workspaces'
 import { fetch, openRemoteInBrowser, remoteWebUrl } from '@renderer/state/actions/remote'
 import { undoLast, redoLast } from '@renderer/state/actions/history'
@@ -198,7 +204,17 @@ function commands(
           : []),
       ]
     : []
-  const activeRepoLiveServer = store ? liveServerForRepo(liveServers, store.getState().path) : undefined
+  const activeRepoLiveServers = store ? liveServersForRepo(liveServers, store.getState().path) : []
+  const rootLiveServer = activeRepoLiveServers.find((server) => server.root === '')
+  const knownLiveServerRoots = store
+    ? (
+        findLiveServerRoots(app.settings.liveServerRoots, {
+          repoPath: store.getState().path,
+          commonDir: store.getState().info?.commonDir,
+          commonDirs: app.repoCommonDirs,
+        })?.roots ?? []
+      ).filter((root) => root !== '' && !activeRepoLiveServers.some((server) => server.root === root))
+    : []
   const activeView = store?.getState().view
   const activeHtmlFile = activeView?.kind === 'file' && !activeView.rev && isHtmlPath(activeView.path) ? activeView.path : undefined
   const remoteBrowserCommands: Candidate[] = store
@@ -238,32 +254,81 @@ function commands(
           group: 'Commands',
           label: 'Live Server: Start (Go Live)',
           keywords: 'go live html preview server',
-          hint: activeRepoLiveServer ? `Port: ${activeRepoLiveServer.port}` : undefined,
+          hint: rootLiveServer ? `Port: ${rootLiveServer.port}` : undefined,
           icon: Radio,
-          run: () => void startLiveServer(store.getState().path, { openInBrowser: true, filePath: activeHtmlFile }),
+          run: () => void startLiveServer(store.getState().path, { root: '', openInBrowser: true, filePath: activeHtmlFile }),
         },
-        ...(activeRepoLiveServer
+        ...knownLiveServerRoots.map((root) => ({
+          key: `live-server:start:${root}`,
+          group: 'Commands' as const,
+          label: `Live Server: Start (${formatLiveServerRoot(root)})`,
+          keywords: `go live html preview server ${root}`,
+          icon: Radio,
+          run: () => void startLiveServer(store.getState().path, { root, openInBrowser: true, filePath: activeHtmlFile }),
+        })),
+        ...(activeRepoLiveServers.length === 1
           ? [
               {
                 key: 'live-server:stop',
-                group: 'Commands',
+                group: 'Commands' as const,
                 label: 'Live Server: Stop',
-                keywords: 'live server stop port',
-                hint: `Port: ${activeRepoLiveServer.port}`,
+                keywords: `live server stop port ${activeRepoLiveServers[0].root}`,
+                hint: activeRepoLiveServers[0].root
+                  ? `${formatLiveServerRoot(activeRepoLiveServers[0].root)} · :${activeRepoLiveServers[0].port}`
+                  : `Port: ${activeRepoLiveServers[0].port}`,
                 icon: Radio,
-                run: () => void stopLiveServer(store.getState().path),
+                run: () => void stopLiveServer(store.getState().path, activeRepoLiveServers[0].root),
               },
             ]
-          : []),
-        {
-          key: 'live-server:open',
-          group: 'Commands',
-          label: 'Live Server: Open in Browser',
-          keywords: 'live server open browser html preview',
-          hint: activeRepoLiveServer ? `Port: ${activeRepoLiveServer.port}` : undefined,
-          icon: ExternalLink,
-          run: () => void openWithLiveServer(store.getState().path, activeHtmlFile),
-        },
+          : activeRepoLiveServers.length > 1
+            ? [
+                ...activeRepoLiveServers.map((server) => ({
+                  key: `live-server:stop:${server.root}`,
+                  group: 'Commands' as const,
+                  label: `Live Server: Stop (${formatLiveServerRoot(server.root)})`,
+                  keywords: `live server stop port ${server.root}`,
+                  hint: `Port: ${server.port}`,
+                  icon: Radio,
+                  run: () => void stopLiveServer(store.getState().path, server.root),
+                })),
+                {
+                  key: 'live-server:stop-all',
+                  group: 'Commands' as const,
+                  label: 'Live Server: Stop All',
+                  keywords: 'live server stop all ports',
+                  hint: `${activeRepoLiveServers.length} running`,
+                  icon: Radio,
+                  run: () => void stopLiveServer(store.getState().path),
+                },
+              ]
+            : []),
+        ...(activeRepoLiveServers.length <= 1
+          ? [
+              {
+                key: 'live-server:open',
+                group: 'Commands' as const,
+                label: 'Live Server: Open in Browser',
+                keywords: 'live server open browser html preview',
+                hint: activeRepoLiveServers[0] ? `Port: ${activeRepoLiveServers[0].port}` : undefined,
+                icon: ExternalLink,
+                run: () =>
+                  void openWithLiveServer(
+                    store.getState().path,
+                    activeRepoLiveServers[0]
+                      ? { root: activeRepoLiveServers[0].root, filePath: activeHtmlFile }
+                      : activeHtmlFile,
+                  ),
+              },
+            ]
+          : activeRepoLiveServers.map((server) => ({
+              key: `live-server:open:${server.root}`,
+              group: 'Commands' as const,
+              label: `Live Server: Open in Browser (${formatLiveServerRoot(server.root)})`,
+              keywords: `live server open browser html preview ${server.root}`,
+              hint: `Port: ${server.port}`,
+              icon: ExternalLink,
+              run: () => void openWithLiveServer(store.getState().path, { root: server.root, filePath: activeHtmlFile }),
+            }))),
         ...editorCommands,
         { key: 'external-terminal', group: 'Commands', label: 'Open in an external terminal', icon: ExternalLink, run: () => openInTerminal(store.getState().path) },
         ...terminalCommands,
@@ -499,6 +564,7 @@ export function FuzzyFinder() {
       : null,
   )
   const liveServers = useApp((state) => state.liveServers)
+  const liveServerRoots = useApp((state) => state.settings.liveServerRoots)
   const repoAliases = useApp((state) => state.settings.repoAliases)
   const repoCommonDirs = useApp((state) => state.repoCommonDirs)
   const [query, setQuery] = useState('')
@@ -548,7 +614,7 @@ export function FuzzyFinder() {
     if (mode === 'tabs') return tabCandidates(repoAliases, repoCommonDirs)
     if (mode === 'files') return store ? fileCandidates(store, files) : []
     return [...commands(store, editors, terminals, updateReadyVersion, liveServers), ...(store ? repoCandidates(store) : [])]
-  }, [store, open, mode, files, editors, terminals, updateReadyVersion, liveServers, repoAliases, repoCommonDirs])
+  }, [store, open, mode, files, editors, terminals, updateReadyVersion, liveServers, liveServerRoots, repoAliases, repoCommonDirs])
 
   // The files of the repository are read each time their list is asked for.
   useEffect(() => {

@@ -1241,6 +1241,13 @@
   flex: none;
 }
 
+.og-statusbar__live-label {
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* Top-bar auto-update pill and confirmation dialog */
 .og-update-btn {
   display: inline-flex;

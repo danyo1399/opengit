@@ -57,6 +57,8 @@ export function mergeSettings(current: AppSettings, patch: SettingsPatch): AppSe
   const conflictPrevention =
     patch.conflictPrevention !== undefined ? normalizeConflictPrevention(patch.conflictPrevention) : current.conflictPrevention
   const repoAliases = patch.repoAliases !== undefined ? normalizeRepoAliases(patch.repoAliases) : current.repoAliases
+  const liveServerRoots =
+    patch.liveServerRoots !== undefined ? normalizeLiveServerRoots(patch.liveServerRoots) : current.liveServerRoots
   const leftPanel = normalizeLeftPanelSettings({
     ...current.leftPanel,
     ...(patch.leftPanel ?? {}),
@@ -74,6 +76,7 @@ export function mergeSettings(current: AppSettings, patch: SettingsPatch): AppSe
       typeof patch.liveServerUsePreferredPort === 'boolean'
         ? patch.liveServerUsePreferredPort
         : current.liveServerUsePreferredPort,
+    liveServerRoots,
     graph: { ...current.graph, ...(patch.graph ?? {}) },
     ai,
     agents,
@@ -317,6 +320,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   extendedActivityLog: false,
   systemNotifications: false,
   liveServerUsePreferredPort: false,
+  liveServerRoots: {},
   predictTargetConflicts: true,
   conflictPrevention: {},
   repoAliases: {},
@@ -673,6 +677,135 @@ export function resolveRepoDisplayName(
 /** Format a repository tab label, appending the linked worktree name as `name · worktree`. */
 export function formatRepoTabLabel(displayName: string, worktree?: string | null): string {
   return worktree ? `${displayName} · ${worktree}` : displayName
+}
+
+/** Canonical string key for a repository commonDir or path in Live Server known-roots settings. */
+export const normalizeLiveServerRootsKey = normalizeConflictRepoKey
+
+/**
+ * Normalize a repo-relative Live Server root folder to a canonical POSIX path
+ * (`""` for the repository root), or return `null` when invalid (traversal, null bytes, or `.git`).
+ */
+export function normalizeLiveServerRoot(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (trimmed.includes('\0')) return null
+  let normalized = trimmed.replace(/\\/g, '/')
+  while (normalized.startsWith('./')) normalized = normalized.slice(2)
+  if (normalized === '.') normalized = ''
+  normalized = normalized.replace(/^\/+|\/+$/g, '')
+  if (!normalized) return ''
+  const segments = normalized.split('/')
+  if (segments.some((seg) => !seg || seg === '.' || seg === '..' || seg.toLowerCase() === '.git')) {
+    return null
+  }
+  return segments.join('/')
+}
+
+/** Composite string key identifying a Live Server instance by `(repoPath, root)`. */
+export function liveServerInstanceKey(repoPath: string, root = ''): string {
+  const repoKey = normalizeLiveServerRootsKey(repoPath)
+  const rootKey = normalizeLiveServerRoot(root) ?? ''
+  return `${repoKey}\0${rootKey}`
+}
+
+/** Normalize per-repository known Live Server root lists from disk, dropping invalid or empty entries. */
+export function normalizeLiveServerRoots(raw: unknown): Record<string, string[]> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  const result: Record<string, string[]> = {}
+  for (const [rawKey, rawValue] of Object.entries(raw as Record<string, unknown>)) {
+    const trimmedKey = rawKey.trim()
+    if (!trimmedKey || !Array.isArray(rawValue)) continue
+    const seen = new Set<string>()
+    const roots: string[] = []
+    for (const item of rawValue) {
+      const normalized = normalizeLiveServerRoot(item)
+      if (normalized === null || seen.has(normalized)) continue
+      seen.add(normalized)
+      roots.push(normalized)
+    }
+    if (roots.length > 0) result[normalizeLiveServerRootsKey(trimmedKey)] = roots
+  }
+  return result
+}
+
+export type LiveServerRootsLookup = Pick<RepoAliasLookup, 'repoPath' | 'commonDir' | 'commonDirs'>
+
+/** Read the known Live Server roots for a repository commonDir (exact key lookup). */
+export function liveServerRootsFor(
+  settings: Pick<AppSettings, 'liveServerRoots'>,
+  commonDir: string | undefined | null,
+): string[] {
+  if (!commonDir) return []
+  const stored = settings.liveServerRoots?.[normalizeLiveServerRootsKey(commonDir)]
+  return stored ? [...stored] : []
+}
+
+/**
+ * Find the matching normalized key and known Live Server roots for a repository,
+ * using the fallback chain: `commonDir` -> `commonDirs[repoPath]` -> `${repoPath}/.git` -> `repoPath`.
+ */
+export function findLiveServerRoots(
+  liveServerRoots: Readonly<Record<string, string[]>> | undefined,
+  lookup: LiveServerRootsLookup,
+): { key: string; roots: string[] } | null {
+  if (!liveServerRoots) return null
+  const candidates: string[] = []
+  if (lookup.commonDir) candidates.push(lookup.commonDir)
+  const normalizedPath = normalizeLiveServerRootsKey(lookup.repoPath)
+  const mappedCommonDir = lookup.commonDirs?.[normalizedPath]
+  if (mappedCommonDir) candidates.push(mappedCommonDir)
+  const dotGitKey = normalizedPath === '/' ? '/.git' : `${normalizedPath}/.git`
+  candidates.push(dotGitKey, normalizedPath)
+
+  const seen = new Set<string>()
+  for (const candidate of candidates) {
+    const key = normalizeLiveServerRootsKey(candidate)
+    if (seen.has(key)) continue
+    seen.add(key)
+    const value = liveServerRoots[key]
+    if (value && value.length > 0) return { key, roots: [...value] }
+  }
+  return null
+}
+
+/** Return an updated `liveServerRoots` map with `root` recorded (deduplicated) for `commonDir`. */
+export function addLiveServerRoot(
+  settings: Pick<AppSettings, 'liveServerRoots'>,
+  commonDir: string,
+  root: string,
+): Record<string, string[]> {
+  const next = normalizeLiveServerRoots(settings.liveServerRoots)
+  const trimmedKey = commonDir.trim()
+  if (!trimmedKey) return next
+  const normalizedRoot = normalizeLiveServerRoot(root)
+  if (normalizedRoot === null) return next
+  const key = normalizeLiveServerRootsKey(trimmedKey)
+  const existing = next[key] ?? []
+  if (!existing.includes(normalizedRoot)) {
+    next[key] = [...existing, normalizedRoot]
+  }
+  return next
+}
+
+/** Return an updated `liveServerRoots` map with `root` removed for `commonDir`. */
+export function removeLiveServerRoot(
+  settings: Pick<AppSettings, 'liveServerRoots'>,
+  commonDir: string,
+  root: string,
+): Record<string, string[]> {
+  const next = normalizeLiveServerRoots(settings.liveServerRoots)
+  const trimmedKey = commonDir.trim()
+  if (!trimmedKey) return next
+  const normalizedRoot = normalizeLiveServerRoot(root)
+  if (normalizedRoot === null) return next
+  const key = normalizeLiveServerRootsKey(trimmedKey)
+  const existing = next[key]
+  if (!existing) return next
+  const filtered = existing.filter((item) => item !== normalizedRoot)
+  if (filtered.length > 0) next[key] = filtered
+  else delete next[key]
+  return next
 }
 
 /** Parse newline-separated base-branch glob patterns from the Preferences textarea. */

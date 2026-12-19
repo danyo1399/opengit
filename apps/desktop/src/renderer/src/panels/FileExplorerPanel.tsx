@@ -593,6 +593,7 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
       { label: 'Open in terminal', onSelect: () => void addTerminal(store, undefined, absolute) },
       { label: 'Open in editor', onSelect: () => void api.app.openInEditor(repoPath, folderPath, useApp.getState().settings.editor).catch(() => undefined) },
       { label: 'Open folder', onSelect: () => void openPathInDefaultApp(absolute) },
+      { label: 'Open with Live Server', onSelect: () => void openWithLiveServer(repoPath, { root: folderPath }) },
       { label: 'Reveal in file manager', onSelect: () => void api.app.showItemInFolder(absolute) },
       { label: 'Copy path', onSelect: () => void copyText(folderPath, 'Path') },
       { label: 'Copy absolute path', onSelect: () => void copyText(absolute, 'Path') },

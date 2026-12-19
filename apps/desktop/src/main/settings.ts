@@ -9,6 +9,7 @@ import {
   normalizeAiSettings,
   normalizeAutoInstalledPlugins,
   normalizeConflictPrevention,
+  normalizeLiveServerRoots,
   normalizeRepoAliases,
   normalizeCustomTerminal,
   normalizeLeftPanelSettings,
@@ -113,6 +114,7 @@ export async function loadSettings(): Promise<AppSettings> {
     systemNotifications: typeof rest.systemNotifications === 'boolean' ? rest.systemNotifications : base.systemNotifications,
     liveServerUsePreferredPort:
       typeof rest.liveServerUsePreferredPort === 'boolean' ? rest.liveServerUsePreferredPort : base.liveServerUsePreferredPort,
+    liveServerRoots: normalizeLiveServerRoots(rest.liveServerRoots),
     customTerminal: normalizeCustomTerminal(rest.customTerminal),
     conflictPrevention: normalizeConflictPrevention(rest.conflictPrevention),
     repoAliases: normalizeRepoAliases(rest.repoAliases),

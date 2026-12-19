@@ -261,6 +261,8 @@ export interface AppSettings {
   systemNotifications: boolean
   /** Scan sequentially from port 5500 for Live Server instead of binding an ephemeral port (risks reusing browser origin state across projects). */
   liveServerUsePreferredPort: boolean
+  /** Known Live Server repo-relative root folders per repository, keyed by normalized repository common dir. */
+  liveServerRoots: Record<string, string[]>
   /** Check the current branch against its target branch for potential merge conflicts. */
   predictTargetConflicts: boolean
   /** Per-repository Conflict Prevention overrides (enabled toggle and base-branch glob patterns). */
@@ -965,9 +967,11 @@ export interface UpdateState {
   userInitiated?: boolean
 }
 
-/** A running built-in Live Server bound to a repository worktree on `127.0.0.1`. */
+/** A running built-in Live Server bound to a repository worktree (or subfolder) on `127.0.0.1`. */
 export interface LiveServerInfo {
   repoPath: string
+  /** Normalized repo-relative POSIX path of the served folder (`""` for the repository root). */
+  root: string
   host: string
   port: number
   url: string
