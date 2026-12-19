@@ -134,6 +134,7 @@
   "dependencies": {
     "@earendil-works/pi-coding-agent": "1.7.0",
     "electron-updater": "^6.8.11",
-    "node-pty": "1.1.0"
+    "node-pty": "1.1.0",
+    "prettier": "^3.10.3"
   }
 }

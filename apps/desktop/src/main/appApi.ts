@@ -27,6 +27,7 @@ import { appVersion } from './version'
 import { collectSystemInfo, detectInstallKind } from './systemInfo'
 import type { UpdaterHandle } from './updater'
 import { collectIgnoredPaths, copyPath, createDirectory, deletePath, listWorktreeDirectory, listWorktreeEntries, renamePath } from './fileExplorer'
+import { formatDocument } from './formatter'
 import { currentSender } from './rpc'
 
 const MAX_RECENT_REPOS = 30
@@ -165,6 +166,10 @@ export function createAppApi(context: AppApiContext): AppApi {
     async writeTextFile(file: string, content: string, encoding: TextEncoding = 'utf-8'): Promise<void> {
       await fs.mkdir(path.dirname(file), { recursive: true })
       await fs.writeFile(file, encodeText(content, encoding))
+    },
+
+    async formatDocument(repoPath: string, filePath: string, content: string) {
+      return formatDocument(repoPath, filePath, content)
     },
 
     async deleteFile(file: string): Promise<void> {

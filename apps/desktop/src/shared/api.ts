@@ -87,6 +87,7 @@ import type {
   AzureDeviceSignIn,
   AzureOrganization,
   EditorInfo,
+  FormatDocumentResult,
   GitHubAccount,
   GitHubAccounts,
   GitHubConnection,
@@ -164,6 +165,8 @@ export interface AppApi {
   /** Write a text file as UTF-8, creating it and its folder if they do not exist. */
   /** Written in the encoding given, and as UTF-8 without one. */
   writeTextFile(path: string, content: string, encoding?: TextEncoding): Promise<void>
+  /** Format an in-memory file buffer using the resolved formatter for its path, rooted at `repoPath`. Never writes to disk. */
+  formatDocument(repoPath: string, filePath: string, content: string): Promise<FormatDocumentResult>
   /** Delete a file. A tracked file then shows as deleted; an untracked one is simply gone. */
   deleteFile(path: string): Promise<void>
   /** Every file and folder of the current working tree (excluding `.git`), sorted with POSIX separators. Ignored and symlinked directories are marked `lazy` and not eagerly traversed. */

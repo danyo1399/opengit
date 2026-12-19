@@ -1012,6 +1012,15 @@ export interface EditableContextMenuPayload {
   }
 }
 
+export type FormatterId = 'prettier'
+
+export type FormatterSource = 'repo-local' | 'bundled'
+
+export type FormatDocumentResult =
+  | { status: 'formatted'; text: string; formatter: FormatterId; source: FormatterSource }
+  | { status: 'no-formatter' }
+  | { status: 'error'; message: string }
+
 export type RepoChangeReason = 'refs' | 'head' | 'index' | 'worktree' | 'operation'
 
 export interface AppEvents {

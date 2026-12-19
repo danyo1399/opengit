@@ -19,6 +19,7 @@ import { DiffToolbar } from './DiffPage'
 import { CodeEditor, type CodeEditorHandle, type CursorPosition } from '@renderer/components/code/CodeEditor'
 import { CodeView, splitLines, type CodeViewHandle } from '@renderer/components/code/CodeView'
 import { isPlatformModKey } from '@renderer/components/code/codeSelection'
+import { isFormatDocumentShortcut, noFormatterDetail } from '@renderer/components/code/editorFormat'
 import { FileFindBar, FileGotoBar } from '@renderer/components/code/FileFindBar'
 import {
   findEditorMatches,
@@ -266,7 +267,16 @@ export function FileView({ path, rev, line, editing }: { path: string; rev?: str
     () => (editingNow ? (draft?.text ?? normalizeEditorText(content?.content ?? '')) : normalizeEditorText(content?.content ?? '')),
     [editingNow, draft?.text, content?.content],
   )
+  const activeTextRef = useRef(activeText)
+  activeTextRef.current = activeText
+  const editingNowRef = useRef(editingNow)
+  editingNowRef.current = editingNow
+  const formatSeqRef = useRef(0)
   const searchLines = useMemo(() => activeText.split('\n'), [activeText])
+
+  useEffect(() => {
+    formatSeqRef.current += 1
+  }, [repoPath, path, editingNow])
 
   const findResult = useMemo(
     () => (findOpen ? findEditorMatches(activeText, findQuery, { caseSensitive, wholeWord, regex }) : { matches: [] }),
@@ -404,6 +414,32 @@ export function FileView({ path, rev, line, editing }: { path: string; rev?: str
     toast('info', `Replaced ${countLabel(res.count, 'occurrence')}`)
   }, [editingNow, findQuery, activeText, replaceText, caseSensitive, wholeWord, regex])
 
+  const handleFormatDocument = useCallback(async () => {
+    if (!editingNowRef.current || !canEdit || !contentNow.current || contentNow.current.binary) return
+    const seq = ++formatSeqRef.current
+    const snapshot = activeTextRef.current
+    let result
+    try {
+      result = await api.app.formatDocument(repoPath, path, snapshot)
+    } catch (cause) {
+      if (formatSeqRef.current !== seq) return
+      toast('error', 'Could not format document', errorMessage(cause))
+      return
+    }
+    if (formatSeqRef.current !== seq || !editingNowRef.current || activeTextRef.current !== snapshot) return
+    if (result.status === 'no-formatter') {
+      toast('info', 'No formatter found', noFormatterDetail(path))
+      return
+    }
+    if (result.status === 'error') {
+      toast('error', 'Could not format document', result.message)
+      return
+    }
+    const normalized = normalizeEditorText(result.text)
+    if (normalized === snapshot) return
+    editorRef.current?.replaceAllText(normalized, { preserveCursor: true })
+  }, [canEdit, repoPath, path])
+
   const save = async () => {
     const draft = store.getState().drafts[path]
     const current = contentNow.current
@@ -539,11 +575,18 @@ export function FileView({ path, rev, line, editing }: { path: string; rev?: str
             (platform !== 'darwin' && event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey && lower === 'h') ||
             (mod && event.altKey && !event.shiftKey && lower === 'r'))
         const isGoto = event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey && lower === 'g'
+        const isFormat = editingNow && canEdit && isFormatDocumentShortcut(event)
         const isNextMatch =
           findOpen &&
           matches.length > 0 &&
           (event.key === 'F3' || (platform === 'darwin' && event.metaKey && !event.ctrlKey && !event.altKey && lower === 'g'))
 
+        if (isFormat) {
+          event.preventDefault()
+          event.stopImmediatePropagation()
+          if (!event.repeat) void handleFormatDocument()
+          return
+        }
         if (isReplace) {
           event.preventDefault()
           event.stopImmediatePropagation()
@@ -573,7 +616,7 @@ export function FileView({ path, rev, line, editing }: { path: string; rev?: str
     window.addEventListener('keydown', onKey, true)
     return () => window.removeEventListener('keydown', onKey, true)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [editingNow, mode, path, platform, gotoOpen, findOpen, canEdit, matches.length, openFind, closeFind, openGoto, closeGoto, stepMatch])
+  }, [editingNow, mode, path, platform, gotoOpen, findOpen, canEdit, matches.length, openFind, closeFind, openGoto, closeGoto, stepMatch, handleFormatDocument])
 
   useEffect(() => {
     const onSelectAll = (event: Event) => {
@@ -626,6 +669,7 @@ export function FileView({ path, rev, line, editing }: { path: string; rev?: str
         onCursorChange={setCursor}
         onOpenFind={() => openFind(false)}
         onOpenReplace={() => openFind(true)}
+        onFormatDocument={() => void handleFormatDocument()}
         onAddToChat={(selection) => addCodeSelectionToChat(store, { path, lines: searchLines, selection })}
         autoFocus
       />

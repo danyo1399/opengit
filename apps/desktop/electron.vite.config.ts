@@ -144,7 +144,7 @@ const localBuild = process.env.OPENGIT_LOCAL_BUILD === '1' ? '1' : ''
 export default defineConfig(() => ({
   main: {
     // The core is TypeScript source, so it must be bundled rather than externalized.
-    plugins: [externalizeDepsPlugin({ exclude: ['@opengit/core'] }), runtimePackages(['@earendil-works/pi-coding-agent', 'electron-updater']), nodePty()],
+    plugins: [externalizeDepsPlugin({ exclude: ['@opengit/core'] }), runtimePackages(['@earendil-works/pi-coding-agent', 'electron-updater', 'prettier']), nodePty()],
     // Which commit the app was built from, shown next to the version unless the commit is tagged.
     define: {
       'process.env.OPENGIT_GIT_BUILD': JSON.stringify(buildIdentity({ root: resolve(import.meta.dirname, '../..') })),

@@ -23,6 +23,9 @@ importers:
       node-pty:
         specifier: 1.1.0
         version: 1.1.0
+      prettier:
+        specifier: ^3.10.3
+        version: 3.10.3
     devDependencies:
       '@opengit/core':
         specifier: workspace:*
@@ -2459,6 +2462,11 @@ packages:
   postject@1.0.0-alpha.6:
     resolution: {integrity: sha512-b9Eb8h2eVqNE8edvKdwqkrY6O7kAwmI8kcnBv1NScolYJbo59XUF0noFq+lxbC1yN20bmC0WBEbDC5H/7ASb0A==}
     engines: {node: '>=14.0.0'}
+    hasBin: true
+
+  prettier@3.10.3:
+    resolution: {integrity: sha512-BTnIlluKDaNehpeqxmLdnGWzqQymkp9A7bk0oPcKBeXaTGreVa0Kc/Wmu/T1baKNCbxvDPBVCaRP4ZGCfL16QA==}
+    engines: {node: '>=14'}
     hasBin: true
 
   proc-log@6.1.0:
@@ -5891,6 +5899,8 @@ snapshots:
     dependencies:
       commander: 9.5.0
     optional: true
+
+  prettier@3.10.3: {}
 
   proc-log@6.1.0: {}
 

@@ -16,10 +16,11 @@ import {
   type MouseEvent as ReactMouseEvent,
   type Ref,
 } from 'react'
-import { ClipboardPaste, Copy, MessageSquarePlus, Replace, Scissors, Search } from 'lucide-react'
+import { AlignLeft, ClipboardPaste, Copy, MessageSquarePlus, Replace, Scissors, Search } from 'lucide-react'
 import { highlightLines, subscribeHighlighting, type SyntaxToken } from '@renderer/components/diff/highlight'
 import { copyText } from '@renderer/state/actions/repository'
 import { useUi, type MenuItem } from '@renderer/state/uiStore'
+import { shortcutLabel } from '@renderer/ui/Misc'
 import { readClipboardText, writeClipboardText } from '@renderer/util/clipboard'
 import { cx } from '@renderer/util/cx'
 import { platform } from '@renderer/util/platform'
@@ -44,7 +45,7 @@ export interface CodeEditorHandle {
   revealPosition(line: number, column: number): void
   getSelection(): { start: number; end: number; text: string }
   replaceRange(start: number, end: number, replacement: string): void
-  replaceAllText(nextText: string): void
+  replaceAllText(nextText: string, options?: { preserveCursor?: boolean }): void
   undo(): void
   redo(): void
 }
@@ -81,6 +82,7 @@ export function CodeEditor({
   onCursorChange,
   onOpenFind,
   onOpenReplace,
+  onFormatDocument,
   onAddToChat,
   className,
 }: {
@@ -95,6 +97,7 @@ export function CodeEditor({
   onCursorChange?: (pos: CursorPosition) => void
   onOpenFind?: () => void
   onOpenReplace?: () => void
+  onFormatDocument?: () => void
   onAddToChat?: (selection: {
     startLine: number
     endLine: number
@@ -173,12 +176,19 @@ export function CodeEditor({
     container.scrollTo({ top, left })
   }
 
-  const applyEditRange = (start: number, end: number, replacement: string) => {
+  const applyEditRange = (
+    start: number,
+    end: number,
+    replacement: string,
+    options?: { caret?: number; preserveScroll?: boolean },
+  ) => {
     if (start === end && replacement === '') return
     const el = input.current
     const current = el ? el.value : valueRef.current
     const next = `${current.slice(0, start)}${replacement}${current.slice(end)}`
-    const caret = start + replacement.length
+    const caret = options?.caret !== undefined ? Math.max(0, Math.min(options.caret, next.length)) : start + replacement.length
+    const scrollTop = options?.preserveScroll ? (scroller.current?.scrollTop ?? 0) : null
+    const scrollLeft = options?.preserveScroll ? (scroller.current?.scrollLeft ?? 0) : null
     if (el) {
       el.focus({ preventScroll: true })
       el.setSelectionRange(start, end)
@@ -195,8 +205,12 @@ export function CodeEditor({
         const target = input.current
         if (!target) return
         target.setSelectionRange(caret, caret)
-        const pos = positionAtOffset(target.value.split('\n'), caret)
-        reveal(pos.line - 1, pos.column - 1)
+        if (scrollTop !== null && scrollLeft !== null && scroller.current) {
+          scroller.current.scrollTo({ top: scrollTop, left: scrollLeft })
+        } else {
+          const pos = positionAtOffset(target.value.split('\n'), caret)
+          reveal(pos.line - 1, pos.column - 1)
+        }
         reportCursor(caret, target.value.split('\n'))
       })
     } else {
@@ -245,9 +259,16 @@ export function CodeEditor({
       replaceRange(start, end, replacement) {
         applyEditRange(start, end, replacement)
       },
-      replaceAllText(nextText) {
-        const current = input.current?.value ?? valueRef.current
-        applyEditRange(0, current.length, nextText)
+      replaceAllText(nextText, options) {
+        const el = input.current
+        const current = el?.value ?? valueRef.current
+        if (current === nextText) return
+        applyEditRange(
+          0,
+          current.length,
+          nextText,
+          options?.preserveCursor ? { caret: el?.selectionStart ?? 0, preserveScroll: true } : undefined,
+        )
       },
       undo() {
         input.current?.focus()
@@ -525,6 +546,17 @@ export function CodeEditor({
               icon: <Replace />,
               shortcut: p === 'darwin' ? '⌥⌘F' : 'Ctrl+H',
               onSelect: onOpenReplace,
+            },
+          ]
+        : []),
+      ...(onFormatDocument && !readOnly
+        ? [
+            { type: 'separator' as const },
+            {
+              label: 'Format Document',
+              icon: <AlignLeft />,
+              shortcut: shortcutLabel('Alt+Shift+F', p),
+              onSelect: onFormatDocument,
             },
           ]
         : []),
