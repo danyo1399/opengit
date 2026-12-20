@@ -254,7 +254,7 @@ describe('OpenGit bot tool policy and registration', () => {
       expect(entry?.mutating).toBe(false)
       expect(entry?.readOnlySafe).toBe(true)
       for (const accessMode of ['readonly', 'ask', 'full'] as const) {
-        const policy = registry.evaluatePolicy(name, {}, { botId: 'b1', homeDir: '/tmp/b1', accessMode })
+        const policy = registry.evaluatePolicy(name, {}, { botId: 'b1', accessMode })
         expect(policy.decision).toBe('allow')
       }
     }
@@ -266,11 +266,11 @@ describe('OpenGit bot tool policy and registration', () => {
       expect(entry?.readOnlySafe).toBe(false)
 
       // Blocked in readonly mode.
-      expect(registry.evaluatePolicy(name, {}, { botId: 'b1', homeDir: '/tmp/b1', accessMode: 'readonly' }).decision).toBe('block')
+      expect(registry.evaluatePolicy(name, {}, { botId: 'b1', accessMode: 'readonly' }).decision).toBe('block')
 
       // Always requires approval in v1, even in `full` access mode.
       for (const accessMode of ['ask', 'full'] as const) {
-        const policy = registry.evaluatePolicy(name, {}, { botId: 'b1', homeDir: '/tmp/b1', accessMode })
+        const policy = registry.evaluatePolicy(name, {}, { botId: 'b1', accessMode })
         expect(policy).toMatchObject({
           decision: 'ask',
           category: 'opengit-action',
@@ -282,7 +282,6 @@ describe('OpenGit bot tool policy and registration', () => {
       // Allowed only when explicitly granted "always" for this tool and bot.
       const allowed = registry.evaluatePolicy(name, {}, {
         botId: 'b1',
-        homeDir: '/tmp/b1',
         accessMode: 'ask',
         alwaysAllowedTools: new Set([name]),
       })

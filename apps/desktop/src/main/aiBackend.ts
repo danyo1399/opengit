@@ -102,8 +102,6 @@ export interface AgentSessionToolSet {
   readOnlyTools: string[]
   /** Optional system prompt notice describing available read-only tools. */
   readOnlyPrompt?: string
-  /** Optional filesystem root constraining built-in sandbox file and shell tools. */
-  sandboxRoot?: string
   /** Optional per-tool summary formatter used for `tool_start` transcript items. */
   summarizeTool?: (toolName: string, args: unknown) => string | undefined
 }
@@ -169,7 +167,7 @@ export interface CreateChatSessionOptions {
   noContextFiles?: boolean
   /**
    * Optional registry-built tool set defining active tools, read-only tools,
-   * custom tools, tool summaries, and optional sandbox confinement root.
+   * custom tools, and tool summaries.
    */
   toolSet?: AgentSessionToolSet
   /** Optional additional custom tools exposed on this chat session (used when `toolSet` is not provided). */

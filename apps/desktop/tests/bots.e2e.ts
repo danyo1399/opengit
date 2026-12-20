@@ -820,40 +820,48 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     await page.getByTestId('bot-message-assistant').filter({ hasText: 'DENIED:WRITE:fresh.txt' }).waitFor()
   })
 
-  test('blocks sandbox tools from escaping the bot home folder while allowing in-home access', async () => {
+  test('allows file and shell tools to access paths outside the bot home folder while enforcing approvals', async () => {
     const fixture = await createFixture(async (f) => {
       await f.write('README.md', '# sandbox demo\n')
       f.commit('First', '2026-11-01T10:00:00Z')
     })
-    const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-bots-sandbox-e2e-'))
+    const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-bots-unconfined-e2e-'))
     cleanups.push(() => fs.rm(userDataDir, { recursive: true, force: true }))
 
     const outsideSecretPath = path.join(userDataDir, 'outside-secret.txt')
-    const outsideWritePath = path.join(userDataDir, 'escaped-write.txt')
-    await fs.writeFile(outsideSecretPath, 'TOP-SECRET-OUTSIDE-42\n', 'utf8')
+    const outsideAskWritePath = path.join(userDataDir, 'outside-ask-write.txt')
+    const outsideFullWritePath = path.join(userDataDir, 'outside-full-write.txt')
+    await fs.writeFile(outsideSecretPath, 'OUTSIDE-READ-CONTENT-42\n', 'utf8')
 
-    const observedToolResults: string[] = []
-    let escapeStep = 0
     const endpoint = await startMultiTurnAi((req) => {
       const last = req.messages.at(-1)
-      if (last?.role === 'tool') {
-        observedToolResults.push(last.text)
+
+      if (req.lastUser.includes('Read outside relative')) {
+        if (last?.role === 'user') {
+          return { type: 'tool_call', id: 'out-read-rel', name: 'read', args: { path: '../../outside-secret.txt' } }
+        }
+        return `Outside read: ${last?.text ?? ''}`
       }
 
-      if (req.lastUser.includes('Attempt out-of-home access')) {
+      if (req.lastUser.includes('Write outside ask')) {
         if (last?.role === 'user') {
-          escapeStep = 1
-          return { type: 'tool_call', id: 'esc-read-rel', name: 'read', args: { path: '../../outside-secret.txt' } }
+          return { type: 'tool_call', id: 'out-write-ask', name: 'write', args: { path: outsideAskWritePath, content: 'written-outside-ask' } }
         }
-        if (escapeStep === 1 && last?.role === 'tool') {
-          escapeStep = 2
-          return { type: 'tool_call', id: 'esc-write-abs', name: 'write', args: { path: outsideWritePath, content: 'escaped' } }
+        return 'Outside write (ask) done.'
+      }
+
+      if (req.lastUser.includes('Bash read outside')) {
+        if (last?.role === 'user') {
+          return { type: 'tool_call', id: 'out-bash', name: 'bash', args: { command: `cat "${outsideSecretPath}"` } }
         }
-        if (escapeStep === 2 && last?.role === 'tool') {
-          escapeStep = 3
-          return { type: 'tool_call', id: 'esc-bash', name: 'bash', args: { command: `cat "${outsideSecretPath}"` } }
+        return `Outside bash: ${last?.text ?? ''}`
+      }
+
+      if (req.lastUser.includes('Write outside full')) {
+        if (last?.role === 'user') {
+          return { type: 'tool_call', id: 'out-write-full', name: 'write', args: { path: outsideFullWritePath, content: 'written-outside-full' } }
         }
-        return 'All out-of-home attempts blocked.'
+        return 'Outside write (full) done.'
       }
 
       if (req.lastUser.includes('Read in-home note')) {
@@ -877,30 +885,46 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     await page.getByTestId('bots-new').click()
     const dialog = page.getByRole('dialog', { name: 'New bot' })
     await dialog.waitFor()
-    await dialog.getByLabel('Name').fill('Sandboxed Bot')
-    await dialog.getByLabel('Instructions').fill('Work inside your home folder.')
+    await dialog.getByLabel('Name').fill('Unconfined Bot')
+    await dialog.getByLabel('Instructions').fill('Access files wherever requested.')
     await dialog.getByRole('button', { name: 'Create bot' }).click()
-    await page.getByTestId('bot-chat-title').getByText('Sandboxed Bot').waitFor()
+    await page.getByTestId('bot-chat-title').getByText('Unconfined Bot').waitFor()
 
     const botsDir = path.join(userDataDir, 'bots')
     const [botId] = await fs.readdir(botsDir)
     const botHome = path.join(botsDir, botId)
     await fs.writeFile(path.join(botHome, 'inside.txt'), 'SAFE-HOME-CONTENT-77\n', 'utf8')
 
-    // Attempt out-of-home read, write, and bash -> all blocked immediately without prompting or leaking secrets.
-    await page.getByTestId('bot-input').fill('Attempt out-of-home access')
+    // 1. Out-of-home read in default `ask` mode succeeds without prompting.
+    await page.getByTestId('bot-input').fill('Read outside relative')
     await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'All out-of-home attempts blocked.' }).waitFor()
-
+    await page.getByTestId('bot-message-assistant').filter({ hasText: 'OUTSIDE-READ-CONTENT-42' }).waitFor()
     expect(await page.getByTestId('bot-approval').count()).toBe(0)
-    expect(existsSync(outsideWritePath)).toBe(false)
-    expect(observedToolResults).toHaveLength(3)
-    for (const resultText of observedToolResults) {
-      expect(resultText).toMatch(/Access denied/i)
-      expect(resultText).not.toContain('TOP-SECRET-OUTSIDE-42')
-    }
 
-    // In-home read still works cleanly.
+    // 2. Out-of-home write in `ask` mode still prompts for approval, then writes once allowed.
+    await page.getByTestId('bot-input').fill('Write outside ask')
+    await page.getByTestId('bot-input').press('Enter')
+    await page.getByTestId('bot-approval').waitFor()
+    await page.getByTestId('bot-allow').click()
+    await page.getByTestId('bot-message-assistant').filter({ hasText: 'Outside write (ask) done.' }).waitFor()
+    expect(await fs.readFile(outsideAskWritePath, 'utf8')).toBe('written-outside-ask')
+
+    // 3. Out-of-home bash in `ask` mode still prompts for approval, then reads once allowed.
+    await page.getByTestId('bot-input').fill('Bash read outside')
+    await page.getByTestId('bot-input').press('Enter')
+    await page.getByTestId('bot-approval').waitFor()
+    await page.getByTestId('bot-allow').click()
+    await page.getByTestId('bot-message-assistant').filter({ hasText: 'Outside bash:' }).filter({ hasText: 'OUTSIDE-READ-CONTENT-42' }).waitFor()
+
+    // 4. Out-of-home write in `Full access` mode runs without prompting.
+    await page.getByRole('radio', { name: 'Full access', exact: true }).click()
+    await page.getByTestId('bot-input').fill('Write outside full')
+    await page.getByTestId('bot-input').press('Enter')
+    await page.getByTestId('bot-message-assistant').filter({ hasText: 'Outside write (full) done.' }).waitFor()
+    expect(await page.getByTestId('bot-approval').count()).toBe(0)
+    expect(await fs.readFile(outsideFullWritePath, 'utf8')).toBe('written-outside-full')
+
+    // 5. In-home relative read still resolves against the bot's home folder cwd.
     await page.getByTestId('bot-input').fill('Read in-home note')
     await page.getByTestId('bot-input').press('Enter')
     await page.getByTestId('bot-message-assistant').filter({ hasText: 'SAFE-HOME-CONTENT-77' }).waitFor()

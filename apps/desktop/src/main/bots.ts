@@ -1493,7 +1493,6 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         const usage = communicationGuard.getUsage(session.botId)
         const policy = registry.evaluatePolicy(call.toolName, call.input, {
           botId: session.botId,
-          homeDir: session.homeDir,
           accessMode: session.accessMode,
           alwaysAllowedTools: session.alwaysAllowed,
           communicationLimits: {

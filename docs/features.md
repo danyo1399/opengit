@@ -194,10 +194,8 @@ persona prompt at startup. Bot tools run on a formal tool registry
 `communication`, `opengit-read`, `opengit-action`, `agent-management`), default
 approval policies, shared `BotToolContext` (`{ botId, profileIdentity, emit,
 signal }`), SQLite-persisted per-tool per-bot `"always"` approvals
-(`bot_tool_approvals`), strict home-folder sandboxing for file/shell tools
-(blocking traversal, absolute/tilde paths, symlinks, and escaping commands),
-per-bot tool call audit rows in `bot_messages`, and `scope: 'bot'` activity-log
-auditing for mutating actions (viewable under the Activity log's **Bots** scope).
+(`bot_tool_approvals`), per-bot tool call audit rows in `bot_messages`, and
+`scope: 'bot'` activity-log auditing for mutating actions (viewable under the Activity log's **Bots** scope).
 Bots can also message each other headless via `message_bot(botId, text)`
 (`communication` category), recording `origin` and chain metadata in
 `bot_messages`, waking target bots lazily without an open chat pane with

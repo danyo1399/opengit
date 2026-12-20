@@ -32,7 +32,6 @@ import type {
   CreateChatSessionOptions,
 } from './aiBackend'
 import { recordActivityError } from './activity'
-import { isSandboxToolName, validateSandboxToolCall } from './botToolRegistry'
 import { logger } from './log'
 import { createReadOnlyGitTool } from './readOnlyGitTool'
 
@@ -826,7 +825,6 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
     const activeTools = toolSet ? [...toolSet.activeTools] : [...CODING_CHAT_TOOLS, ...extraToolNames]
     const readOnlyTools = toolSet ? [...toolSet.readOnlyTools] : [...baseReadOnlyTools, ...extraReadOnlyToolNames]
     const readOnlyToolSet = new Set<string>(readOnlyTools)
-    const sandboxRoot = toolSet?.sandboxRoot
     const summarizeTool = toolSet?.summarizeTool
     const readOnlyPrompt =
       toolSet?.readOnlyPrompt ??
@@ -852,12 +850,6 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
         }
       })
       agentExt.on('tool_call', async (event) => {
-        if (sandboxRoot && isSandboxToolName(event.toolName)) {
-          const sandboxCheck = validateSandboxToolCall(event.toolName, event.input, sandboxRoot)
-          if (!sandboxCheck.ok) {
-            return { block: true, reason: sandboxCheck.reason }
-          }
-        }
         if (readOnly && !readOnlyToolSet.has(event.toolName)) {
           return { block: true, reason: `Tool "${event.toolName}" is not available in read-only mode.` }
         }

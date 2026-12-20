@@ -1,16 +1,12 @@
 /**
  * Bot tool platform: declarative tool registry, permission categories, default
- * policy evaluation, home-folder sandbox enforcement, shared execution context,
- * and mutating-action activity auditing.
+ * policy evaluation, shared execution context, and mutating-action activity auditing.
  *
  * Every custom bot tool (and built-in sandbox tool descriptor) registers here
  * so `piBackend` builds bot sessions from the registry rather than hard-coded
- * lists, and `bots.ts` enforces approvals, sandbox confinement, and audit rules
- * uniformly across all categories.
+ * lists, and `bots.ts` enforces approvals and audit rules uniformly across all
+ * categories.
  */
-import { existsSync, realpathSync } from 'node:fs'
-import os from 'node:os'
-import path from 'node:path'
 import type { ActivityEntry } from '../shared/activity'
 import { toolSummary, type AgentAccessMode, type AgentChatEvent } from '../shared/agentChat'
 import { DEFAULT_PROFILE } from '../shared/profiles'
@@ -207,7 +203,6 @@ export interface BotToolPolicyBlock {
 
 export interface EvaluateBotToolPolicyOptions {
   botId: string
-  homeDir: string
   accessMode: AgentAccessMode
   /** Tool names permanently granted "always" approval for this bot. */
   alwaysAllowedTools?: ReadonlySet<string>
@@ -250,402 +245,6 @@ export type BotToolPolicyResult =
       category?: BotToolCategory
       reason: string
     }
-
-export type SandboxCheckResult =
-  | { ok: true; resolvedPath?: string }
-  | { ok: false; reason: string }
-
-function normalizeForCompare(target: string): string {
-  const resolved = path.resolve(target)
-  const stripped = resolved.length > 1 && resolved.endsWith(path.sep) ? resolved.slice(0, -1) : resolved
-  return process.platform === 'win32' ? stripped.toLowerCase() : stripped
-}
-
-function isPathInsideRoot(candidate: string, root: string): boolean {
-  const normCandidate = normalizeForCompare(candidate)
-  const normRoot = normalizeForCompare(root)
-  if (normCandidate === normRoot) return true
-  const prefix = normRoot.endsWith(path.sep) ? normRoot : `${normRoot}${path.sep}`
-  return normCandidate.startsWith(prefix)
-}
-
-/**
- * Resolve `targetPath` to its canonical real path even when the leaf (or nested
- * subdirectories to be created by `write`) does not yet exist on disk.
- */
-function canonicalizePath(targetPath: string): string {
-  const resolved = path.resolve(targetPath)
-  try {
-    return realpathSync(resolved)
-  } catch {
-    // Walk up until an existing ancestor is found, canonicalize it, and rejoin the tail.
-    const tail: string[] = []
-    let cursor = resolved
-    while (true) {
-      const parent = path.dirname(cursor)
-      if (parent === cursor) return resolved
-      tail.unshift(path.basename(cursor))
-      cursor = parent
-      try {
-        const realAncestor = realpathSync(cursor)
-        return path.join(realAncestor, ...tail)
-      } catch {
-        // Keep walking upward.
-      }
-    }
-  }
-}
-
-/** Strip pi's optional leading `@` prefix and expand leading `~` when appropriate. */
-function expandSandboxInputPath(rawPath: string): { ok: true; expanded: string } | { ok: false; reason: string } {
-  if (rawPath.includes('\0')) {
-    return { ok: false, reason: 'Access denied: path contains a NUL byte.' }
-  }
-  const trimmed = rawPath.trim()
-  const withoutAt = trimmed.startsWith('@') ? trimmed.slice(1) : trimmed
-  if (!withoutAt) return { ok: true, expanded: '' }
-
-  // Block `~username/...` expansion explicitly since it targets another user's home.
-  if (/^~[^/\\]/.test(withoutAt)) {
-    return {
-      ok: false,
-      reason: `Access denied: path "${rawPath}" escapes the bot home folder.`,
-    }
-  }
-  if (withoutAt === '~') {
-    return { ok: true, expanded: os.homedir() }
-  }
-  if (withoutAt.startsWith('~/') || withoutAt.startsWith('~\\')) {
-    return { ok: true, expanded: path.join(os.homedir(), withoutAt.slice(2)) }
-  }
-  // On POSIX, explicitly reject Windows drive-letter or UNC paths so cross-platform tests behave uniformly.
-  if (process.platform !== 'win32' && (/^[A-Za-z]:[\\/]/.test(withoutAt) || withoutAt.startsWith('\\\\'))) {
-    return {
-      ok: false,
-      reason: `Access denied: path "${rawPath}" escapes the bot home folder.`,
-    }
-  }
-  return { ok: true, expanded: withoutAt }
-}
-
-/**
- * Verify that `rawPath` resolves strictly inside `homeDir`, catching relative
- * `..` traversal, absolute paths, tilde paths, prefix collisions, and symlinks
- * pointing outside `homeDir` (including symlinks traversed before a `..` segment).
- */
-export function validateSandboxPath(rawPath: string | undefined, homeDir: string): SandboxCheckResult {
-  const resolvedHome = path.resolve(homeDir)
-  const realHome = canonicalizePath(resolvedHome)
-
-  if (rawPath === undefined || rawPath === '') {
-    return { ok: true, resolvedPath: realHome }
-  }
-
-  const expandedResult = expandSandboxInputPath(rawPath)
-  if (!expandedResult.ok) return expandedResult
-  const expanded = expandedResult.expanded
-  if (!expanded) {
-    return { ok: true, resolvedPath: realHome }
-  }
-
-  // If the input contains `..`, check every existing prefix before lexical collapse so
-  // `symlink-outside/../file` cannot hide a symlink jump through `..`.
-  const segments = expanded.split(/[\\/]+/).filter(Boolean)
-  if (segments.includes('..') && !path.isAbsolute(expanded)) {
-    let walk = resolvedHome
-    for (const seg of segments) {
-      if (seg === '.' || seg === '..') {
-        walk = path.resolve(walk, seg)
-      } else {
-        walk = path.join(walk, seg)
-      }
-      if (existsSync(walk)) {
-        const canonicalStep = canonicalizePath(walk)
-        if (!isPathInsideRoot(canonicalStep, realHome)) {
-          return {
-            ok: false,
-            reason: `Access denied: path "${rawPath}" escapes the bot home folder.`,
-          }
-        }
-      }
-    }
-  }
-
-  const resolvedTarget = path.resolve(resolvedHome, expanded)
-  const canonicalTarget = canonicalizePath(resolvedTarget)
-
-  if (!isPathInsideRoot(canonicalTarget, realHome)) {
-    return {
-      ok: false,
-      reason: `Access denied: path "${rawPath}" is outside the bot home folder.`,
-    }
-  }
-
-  return { ok: true, resolvedPath: canonicalTarget }
-}
-
-/** Verify that a glob/find pattern cannot escape `homeDir` via `..`, `~`, or absolute prefixes. */
-export function validateSandboxGlob(pattern: string | undefined, fieldName: string): SandboxCheckResult {
-  if (!pattern) return { ok: true }
-  if (pattern.includes('\0')) {
-    return { ok: false, reason: `Access denied: ${fieldName} contains a NUL byte.` }
-  }
-  const trimmed = pattern.trim()
-  if (
-    trimmed.startsWith('/') ||
-    trimmed.startsWith('\\') ||
-    trimmed.startsWith('~') ||
-    /^[A-Za-z]:[\\/]/.test(trimmed) ||
-    /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(trimmed)
-  ) {
-    return {
-      ok: false,
-      reason: `Access denied: ${fieldName} "${pattern}" cannot target paths outside the bot home folder.`,
-    }
-  }
-  return { ok: true }
-}
-
-interface ShellToken {
-  value: string
-  quoted: boolean
-  isOperator: boolean
-}
-
-/** Lightweight shell command tokenizer splitting commands, operators, and quoted arguments. */
-function tokenizeShellCommand(command: string): ShellToken[] {
-  const tokens: ShellToken[] = []
-  let current = ''
-  let currentQuoted = false
-  let quote: "'" | '"' | null = null
-
-  const flush = () => {
-    if (current.length > 0) {
-      tokens.push({ value: current, quoted: currentQuoted, isOperator: false })
-      current = ''
-      currentQuoted = false
-    }
-  }
-
-  for (let i = 0; i < command.length; i++) {
-    const ch = command[i]!
-    if (quote) {
-      if (quote === '"' && ch === '\\' && i + 1 < command.length) {
-        current += command[++i]!
-        continue
-      }
-      if (ch === quote) {
-        quote = null
-        continue
-      }
-      current += ch
-      continue
-    }
-
-    if (ch === "'" || ch === '"') {
-      quote = ch
-      currentQuoted = true
-      continue
-    }
-
-    if (ch === '\\' && i + 1 < command.length) {
-      current += command[++i]!
-      continue
-    }
-
-    if (/\s/.test(ch)) {
-      flush()
-      continue
-    }
-
-    // Two-character shell operators.
-    const two = command.slice(i, i + 2)
-    if (two === '&&' || two === '||' || two === ';;') {
-      flush()
-      tokens.push({ value: two, quoted: false, isOperator: true })
-      i++
-      continue
-    }
-
-    if (ch === ';' || ch === '|' || ch === '&' || ch === '(' || ch === ')') {
-      flush()
-      tokens.push({ value: ch, quoted: false, isOperator: true })
-      continue
-    }
-
-    current += ch
-  }
-  flush()
-  return tokens
-}
-
-const URL_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//
-const ALLOWED_SYSTEM_PATHS: ReadonlySet<string> = new Set(['/dev/null'])
-const REDIRECTION_PREFIX_RE = /^(?:\d+)?(?:>>?|<<?|<>|&>|&>>)(.*)$/
-const ENV_HOME_ESCAPE_RE = /\$(?:HOME|OLDPWD)\b|\$\{(?:HOME|OLDPWD)\b/
-
-function extractCandidatePathValues(rawToken: string): string[] {
-  const candidates: string[] = []
-  const cleaned = rawToken.replace(/^[`$(]+/, '').replace(/[)`]+$/, '')
-  if (!cleaned) return candidates
-
-  const redirMatch = REDIRECTION_PREFIX_RE.exec(cleaned)
-  if (redirMatch) {
-    const target = redirMatch[1]?.trim()
-    if (target && !/^&\d+$/.test(target)) candidates.push(target)
-    return candidates
-  }
-
-  candidates.push(cleaned)
-
-  // Inspect values in `KEY=VALUE` and `--flag=VALUE`.
-  const eqIdx = cleaned.indexOf('=')
-  if (eqIdx > 0 && eqIdx < cleaned.length - 1) {
-    candidates.push(cleaned.slice(eqIdx + 1))
-  }
-
-  // Inspect nested quoted path literals inside inline scripts (e.g. `node -e "read('/etc/passwd')"`).
-  const nestedLiteralRe = /'([^']+)'|"([^"]+)"/g
-  let match: RegExpExecArray | null
-  while ((match = nestedLiteralRe.exec(cleaned)) !== null) {
-    const inner = (match[1] ?? match[2] ?? '').trim()
-    if (inner) candidates.push(inner)
-  }
-
-  return candidates
-}
-
-function looksLikePathEscapeCandidate(value: string): boolean {
-  if (!value || ALLOWED_SYSTEM_PATHS.has(value)) return false
-  if (URL_SCHEME_RE.test(value)) {
-    return value.toLowerCase().startsWith('file://')
-  }
-  if (value.startsWith('/') || value.startsWith('~')) return true
-  if (/^[A-Za-z]:[\\/]/.test(value) || value.startsWith('\\\\')) return true
-  if (/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(value)) return true
-  return false
-}
-
-/**
- * Inspect a shell command (`bash` / `powershell`) and block attempts to access
- * paths outside `homeDir` (relative `..`, absolute paths, `~`, `$HOME`, `cd`
- * escapes, or symlinks inside `homeDir` pointing outside `homeDir`).
- */
-export function validateSandboxCommand(command: string, homeDir: string): SandboxCheckResult {
-  if (command.includes('\0')) {
-    return { ok: false, reason: 'Access denied: command contains a NUL byte.' }
-  }
-  if (ENV_HOME_ESCAPE_RE.test(command)) {
-    return {
-      ok: false,
-      reason: 'Access denied: shell commands cannot reference $HOME or $OLDPWD outside the bot home folder.',
-    }
-  }
-
-  const tokens = tokenizeShellCommand(command)
-  let segmentStart = true
-
-  for (let i = 0; i < tokens.length; i++) {
-    const token = tokens[i]!
-    if (token.isOperator) {
-      segmentStart = true
-      continue
-    }
-
-    // Check `cd` / `pushd` / `Set-Location` directory changes explicitly.
-    if (segmentStart) {
-      segmentStart = false
-      const lowerCmd = token.value.toLowerCase()
-      if (lowerCmd === 'cd' || lowerCmd === 'pushd' || lowerCmd === 'set-location' || lowerCmd === 'sl') {
-        const next = tokens[i + 1]
-        if (!next || next.isOperator || next.value === '-' || next.value === '~') {
-          return {
-            ok: false,
-            reason: 'Access denied: changing directory outside the bot home folder is not allowed.',
-          }
-        }
-        const check = validateSandboxPath(next.value, homeDir)
-        if (!check.ok) return check
-      }
-    }
-
-    if ((token.value.includes('$') || token.value.includes('`')) && /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(token.value)) {
-      return {
-        ok: false,
-        reason: `Access denied: path "${token.value}" escapes the bot home folder.`,
-      }
-    }
-
-    const candidates = extractCandidatePathValues(token.value)
-    for (const candidate of candidates) {
-      if (ALLOWED_SYSTEM_PATHS.has(candidate)) continue
-      if (candidate.toLowerCase().startsWith('file://')) {
-        return {
-          ok: false,
-          reason: `Access denied: URI "${candidate}" cannot target paths outside the bot home folder.`,
-        }
-      }
-      if (candidate.includes('$') && /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(candidate)) {
-        return {
-          ok: false,
-          reason: `Access denied: path "${candidate}" escapes the bot home folder.`,
-        }
-      }
-      if (looksLikePathEscapeCandidate(candidate)) {
-        const check = validateSandboxPath(candidate, homeDir)
-        if (!check.ok) return check
-        continue
-      }
-
-      // Check relative tokens too so `cat linkdir/secret.txt` or `echo x > linkdir/out.txt`
-      // cannot traverse a symlink inside homeDir that points outside homeDir.
-      if (candidate && !candidate.startsWith('-') && !URL_SCHEME_RE.test(candidate)) {
-        const check = validateSandboxPath(candidate, homeDir)
-        if (!check.ok) return check
-      }
-    }
-  }
-
-  return { ok: true }
-}
-
-/** Validate a sandbox tool call's arguments against the bot's `homeDir`. */
-export function validateSandboxToolCall(toolName: string, input: unknown, homeDir: string): SandboxCheckResult {
-  const args = input && typeof input === 'object' ? (input as Record<string, unknown>) : {}
-
-  if (toolName === 'bash' || toolName === 'powershell') {
-    const command = typeof args.command === 'string' ? args.command : ''
-    return validateSandboxCommand(command, homeDir)
-  }
-
-  if (
-    toolName === 'read' ||
-    toolName === 'write' ||
-    toolName === 'edit' ||
-    toolName === 'ls' ||
-    toolName === 'grep' ||
-    toolName === 'find'
-  ) {
-    if (typeof args.path === 'string') {
-      const check = validateSandboxPath(args.path, homeDir)
-      if (!check.ok) return check
-    }
-    if (typeof args.file_path === 'string') {
-      const check = validateSandboxPath(args.file_path, homeDir)
-      if (!check.ok) return check
-    }
-    if (toolName === 'grep' && typeof args.glob === 'string') {
-      const check = validateSandboxGlob(args.glob, 'glob')
-      if (!check.ok) return check
-    }
-    if (toolName === 'find' && typeof args.pattern === 'string') {
-      const check = validateSandboxGlob(args.pattern, 'pattern')
-      if (!check.ok) return check
-    }
-  }
-
-  return { ok: true }
-}
 
 export interface BotToolAuditInput {
   botId: string
@@ -701,17 +300,6 @@ export function evaluateRegisteredBotToolPolicy(
     return {
       decision: 'block',
       reason: `Tool "${toolName}" is not registered in the bot tool registry.`,
-    }
-  }
-
-  if (entry.category === 'sandbox') {
-    const sandboxCheck = validateSandboxToolCall(entry.name, input, options.homeDir)
-    if (!sandboxCheck.ok) {
-      return {
-        decision: 'block',
-        category: 'sandbox',
-        reason: sandboxCheck.reason,
-      }
     }
   }
 
@@ -949,7 +537,7 @@ export class BotToolRegistry {
     return customSummary !== undefined ? customSummary : toolSummary(toolName, args)
   }
 
-  /** Evaluate permission category, sandbox, read-only, communication, and approval policy for one call. */
+  /** Evaluate permission category, read-only, communication, and approval policy for one call. */
   evaluatePolicy(toolName: string, input: unknown, options: EvaluateBotToolPolicyOptions): BotToolPolicyResult {
     return evaluateRegisteredBotToolPolicy(this.entries.get(toolName), toolName, input, options)
   }
@@ -1022,7 +610,7 @@ export class BotToolRegistry {
   /**
    * Compile this registry into an `AgentSessionToolSet` that `piBackend` uses
    * directly to configure a bot session's active tools, read-only tools, custom
-   * tool handlers, tool summaries, and home-folder sandbox root.
+   * tool handlers, and tool summaries.
    */
   buildSessionToolSet(options: BuildSessionToolSetOptions): AgentSessionToolSet {
     const activeTools: string[] = []
@@ -1067,7 +655,7 @@ export class BotToolRegistry {
 
     const readOnlyPrompt =
       readOnlyTools.length > 0
-        ? `Read-only mode is active. You only have read-only tools (${readOnlyTools.join(', ')}) and cannot modify files, run shell commands, or perform mutating actions. Answer questions, inspect your home folder or history, or outline plans without attempting mutating operations.`
+        ? `Read-only mode is active. You only have read-only tools (${readOnlyTools.join(', ')}) and cannot modify files, run shell commands, or perform mutating actions. Answer questions, inspect files or history, or outline plans without attempting mutating operations.`
         : 'Read-only mode is active. No mutating tools are available.'
 
     return {
@@ -1075,7 +663,6 @@ export class BotToolRegistry {
       activeTools,
       readOnlyTools,
       readOnlyPrompt,
-      sandboxRoot: options.homeDir,
       summarizeTool: (toolName, args) => {
         const entry = this.entries.get(toolName)
         return entry?.summarize?.(args)

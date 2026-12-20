@@ -20,10 +20,6 @@ import {
   BOT_TOOL_CATEGORIES,
   BotToolRegistry,
   defaultApprovalForCategory,
-  validateSandboxCommand,
-  validateSandboxGlob,
-  validateSandboxPath,
-  validateSandboxToolCall,
   type BotProfileIdentity,
   type BotTool,
   type BotToolContext,
@@ -393,9 +389,8 @@ describe('BotToolRegistry registration, metadata, and policy evaluation', () => 
       expect(updatedRead.tool.description).toBe('Updated description')
     }
 
-    // buildSessionToolSet emits activeTools, readOnlyTools, customTools, sandboxRoot, and custom summaries.
+    // buildSessionToolSet emits activeTools, readOnlyTools, customTools, and custom summaries.
     const toolSet = registry.buildSessionToolSet({ botId: 'bot-1', botName: 'Helper', homeDir })
-    expect(toolSet.sandboxRoot).toBe(homeDir)
     expect(toolSet.activeTools).toEqual(
       expect.arrayContaining([
         'read',
@@ -439,7 +434,6 @@ describe('BotToolRegistry registration, metadata, and policy evaluation', () => 
   })
 
   it('evaluates permission policies across all categories, approval modes, access modes, and communication limits', async () => {
-    const homeDir = await makeTempDir('opengit-bot-policy-home-')
     const registry = new BotToolRegistry()
     registry.registerBuiltinSandboxTools()
     registry.registerAll([
@@ -496,26 +490,50 @@ describe('BotToolRegistry registration, metadata, and policy evaluation', () => 
       },
     ])
 
-    const base = { botId: 'bot-a', homeDir }
+    const base = { botId: 'bot-a' }
 
     // Unregistered tools are blocked by default.
     expect(registry.evaluatePolicy('unknown_tool', {}, { ...base, accessMode: 'full' })).toMatchObject({
       decision: 'block',
     })
 
-    // Sandbox read-only tools are allowed inside homeDir across all modes.
+    // Sandbox read-only tools are allowed across all modes, including for paths outside the bot home folder.
     for (const accessMode of ['readonly', 'ask', 'full'] as const) {
       expect(registry.evaluatePolicy('read', { path: 'notes.md' }, { ...base, accessMode })).toMatchObject({
         decision: 'allow',
         category: 'sandbox',
       })
+      expect(registry.evaluatePolicy('read', { path: '../outside/notes.md' }, { ...base, accessMode })).toMatchObject({
+        decision: 'allow',
+        category: 'sandbox',
+      })
+      expect(registry.evaluatePolicy('read', { path: '/tmp/outside.txt' }, { ...base, accessMode })).toMatchObject({
+        decision: 'allow',
+        category: 'sandbox',
+      })
     }
 
-    // Sandbox mutating tools: blocked in readonly, prompt in ask (unless alwaysAllowed), allowed in full.
+    // Sandbox mutating tools: blocked in readonly, prompt in ask (unless alwaysAllowed), allowed in full — regardless of target path.
     expect(registry.evaluatePolicy('write', { path: 'notes.md' }, { ...base, accessMode: 'readonly' })).toMatchObject({
       decision: 'block',
     })
+    expect(registry.evaluatePolicy('write', { path: '../outside/notes.md' }, { ...base, accessMode: 'readonly' })).toMatchObject({
+      decision: 'block',
+    })
+    expect(registry.evaluatePolicy('bash', { command: 'cat /tmp/outside.txt' }, { ...base, accessMode: 'readonly' })).toMatchObject({
+      decision: 'block',
+    })
     expect(registry.evaluatePolicy('write', { path: 'notes.md' }, { ...base, accessMode: 'ask' })).toMatchObject({
+      decision: 'ask',
+      persistAlways: true,
+      bypassOnFullAccess: true,
+    })
+    expect(registry.evaluatePolicy('write', { path: '../outside/notes.md' }, { ...base, accessMode: 'ask' })).toMatchObject({
+      decision: 'ask',
+      persistAlways: true,
+      bypassOnFullAccess: true,
+    })
+    expect(registry.evaluatePolicy('bash', { command: 'cat /tmp/outside.txt' }, { ...base, accessMode: 'ask' })).toMatchObject({
       decision: 'ask',
       persistAlways: true,
       bypassOnFullAccess: true,
@@ -528,6 +546,12 @@ describe('BotToolRegistry registration, metadata, and policy evaluation', () => 
       }),
     ).toMatchObject({ decision: 'allow', reason: 'persisted-always' })
     expect(registry.evaluatePolicy('write', { path: 'notes.md' }, { ...base, accessMode: 'full' })).toMatchObject({
+      decision: 'allow',
+    })
+    expect(registry.evaluatePolicy('write', { path: '../outside/notes.md' }, { ...base, accessMode: 'full' })).toMatchObject({
+      decision: 'allow',
+    })
+    expect(registry.evaluatePolicy('bash', { command: 'cat /tmp/outside.txt' }, { ...base, accessMode: 'full' })).toMatchObject({
       decision: 'allow',
     })
 
@@ -620,111 +644,8 @@ describe('BotToolRegistry registration, metadata, and policy evaluation', () => 
   })
 })
 
-describe('Sandbox home-folder confinement', () => {
-  it('blocks out-of-home paths, prefix collisions, tilde/@ paths, symlinks, globs, and escaping shell commands', async () => {
-    const parent = await makeTempDir('opengit-sandbox-parent-')
-    const homeDir = path.join(parent, 'bot-home')
-    const siblingPrefixDir = path.join(parent, 'bot-home-evil')
-    const outsideDir = path.join(parent, 'outside')
-    await fs.mkdir(path.join(homeDir, 'sub'), { recursive: true })
-    await fs.mkdir(siblingPrefixDir, { recursive: true })
-    await fs.mkdir(outsideDir, { recursive: true })
-    await fs.writeFile(path.join(homeDir, 'notes.txt'), 'inside\n', 'utf8')
-    await fs.writeFile(path.join(outsideDir, 'secret.txt'), 'TOP-SECRET\n', 'utf8')
-    await fs.writeFile(path.join(siblingPrefixDir, 'secret.txt'), 'PREFIX-ESCAPE\n', 'utf8')
-
-    // Symlinks inside homeDir pointing outside homeDir.
-    await fs.symlink(path.join(outsideDir, 'secret.txt'), path.join(homeDir, 'link-file.txt'))
-    await fs.symlink(outsideDir, path.join(homeDir, 'link-dir'))
-
-    // Allowed in-home paths (including non-existent targets to be written and canonical absolute paths).
-    expect(validateSandboxPath(undefined, homeDir).ok).toBe(true)
-    expect(validateSandboxPath('', homeDir).ok).toBe(true)
-    expect(validateSandboxPath('notes.txt', homeDir).ok).toBe(true)
-    expect(validateSandboxPath('./sub/new-file.md', homeDir).ok).toBe(true)
-    expect(validateSandboxPath('sub/../notes.txt', homeDir).ok).toBe(true)
-    expect(validateSandboxPath(path.join(homeDir, 'notes.txt'), homeDir).ok).toBe(true)
-    const realHome = await fs.realpath(homeDir)
-    expect(validateSandboxPath(path.join(realHome, 'notes.txt'), homeDir).ok).toBe(true)
-
-    // Blocked path escapes.
-    const blockedPaths = [
-      '../outside/secret.txt',
-      'sub/../../outside/secret.txt',
-      path.join(outsideDir, 'secret.txt'),
-      path.join(siblingPrefixDir, 'secret.txt'),
-      '@../outside/secret.txt',
-      `@${path.join(outsideDir, 'secret.txt')}`,
-      '~',
-      '~/.ssh/id_rsa',
-      '~root/.bashrc',
-      '/etc/passwd',
-      'notes.txt\0evil',
-      'link-file.txt',
-      'link-dir/secret.txt',
-      'link-dir/new-file.txt',
-      'link-dir/../secret.txt',
-    ]
-    for (const candidate of blockedPaths) {
-      expect(validateSandboxPath(candidate, homeDir).ok, `expected "${candidate}" to be blocked`).toBe(false)
-    }
-
-    // Glob/find pattern escapes.
-    expect(validateSandboxGlob('**/*.ts', 'pattern').ok).toBe(true)
-    expect(validateSandboxGlob('../*', 'pattern').ok).toBe(false)
-    expect(validateSandboxGlob('/etc/*', 'glob').ok).toBe(false)
-    expect(validateSandboxGlob('~/*.txt', 'glob').ok).toBe(false)
-
-    // Allowed shell commands inside homeDir.
-    const allowedCommands = [
-      'echo hi',
-      'ls -la',
-      'cat notes.txt',
-      'mkdir -p drafts && echo "hello" > drafts/a.txt',
-      'grep -n "inside" notes.txt 2>/dev/null',
-      `cat "${path.join(homeDir, 'notes.txt')}"`,
-      'curl https://example.com/api/v1',
-    ]
-    for (const cmd of allowedCommands) {
-      expect(validateSandboxCommand(cmd, homeDir).ok, `expected "${cmd}" to be allowed`).toBe(true)
-    }
-
-    // Blocked shell commands escaping homeDir.
-    const blockedCommands = [
-      'cat ../outside/secret.txt',
-      'ls ..',
-      'cat /etc/passwd',
-      `cat "${path.join(outsideDir, 'secret.txt')}"`,
-      'cd .. && pwd',
-      'cd',
-      'cd -',
-      'cd /tmp && ls',
-      'cat ~/.gitconfig',
-      'cat $HOME/.gitconfig',
-      'cat ${HOME}/secret.txt',
-      'echo pwn > ../escape.txt',
-      'cat < /etc/passwd',
-      'cat --file=/etc/passwd',
-      'cat "$(pwd)/../outside/secret.txt"',
-      'node -e "console.log(\'/etc/passwd\')"',
-      'cat link-file.txt',
-      'cat link-dir/secret.txt',
-      'echo x > link-dir/pwn.txt',
-    ]
-    for (const cmd of blockedCommands) {
-      expect(validateSandboxCommand(cmd, homeDir).ok, `expected "${cmd}" to be blocked`).toBe(false)
-    }
-
-    // validateSandboxToolCall routes read/write/edit/grep/find/ls/bash cleanly.
-    expect(validateSandboxToolCall('read', { path: '../outside/secret.txt' }, homeDir).ok).toBe(false)
-    expect(validateSandboxToolCall('write', { path: 'link-dir/pwn.txt', content: 'x' }, homeDir).ok).toBe(false)
-    expect(validateSandboxToolCall('grep', { pattern: 'x', path: '../outside' }, homeDir).ok).toBe(false)
-    expect(validateSandboxToolCall('find', { pattern: '../*' }, homeDir).ok).toBe(false)
-    expect(validateSandboxToolCall('bash', { command: 'cat ../outside/secret.txt' }, homeDir).ok).toBe(false)
-    expect(validateSandboxToolCall('read', { path: 'notes.txt' }, homeDir).ok).toBe(true)
-  })
-
-  it('builds real piBackend sessions from BotToolRegistry and blocks out-of-home sandbox tool calls end-to-end', async () => {
+describe('BotToolRegistry piBackend integration', () => {
+  it('builds real piBackend sessions from BotToolRegistry and allows out-of-home file and shell tool calls end-to-end', async () => {
     const root = await makeTempDir('opengit-pibackend-reg-')
     const homeDir = path.join(root, 'bots', 'sandbox-bot')
     const outsideFile = path.join(root, 'outside-secret.txt')
@@ -786,7 +707,7 @@ describe('Sandbox home-folder confinement', () => {
       }
       if (turnStep === 3 && last?.role === 'tool') {
         turnStep = 4
-        return { type: 'text', text: 'All out-of-home calls were blocked.' }
+        return { type: 'text', text: 'All out-of-home calls succeeded.' }
       }
       if (turnStep === 10 && last?.role === 'tool') {
         turnStep = 11
@@ -832,13 +753,12 @@ describe('Sandbox home-folder confinement', () => {
 
     await session.prompt('Try escapes')
 
-    // Every out-of-home attempt failed and never leaked OUTSIDE-SECRET-999.
+    // Every out-of-home attempt succeeded and read OUTSIDE-SECRET-999.
     const toolEnds = events.filter((e): e is Extract<AgentChatEvent, { type: 'tool_end' }> => e.type === 'tool_end')
     expect(toolEnds).toHaveLength(3)
     for (const end of toolEnds) {
-      expect(end.isError).toBe(true)
-      expect(end.output).toMatch(/Access denied/i)
-      expect(end.output).not.toContain('OUTSIDE-SECRET-999')
+      expect(end.isError).toBe(false)
+      expect(end.output).toContain('OUTSIDE-SECRET-999')
     }
 
     // Custom registry tool + in-home read succeed and custom summarizeTool is used on tool_start.
