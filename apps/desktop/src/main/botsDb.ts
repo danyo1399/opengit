@@ -107,6 +107,13 @@ export interface RememberMemoryResult {
   pruned: number
 }
 
+export interface BotToolApprovalRecord {
+  botId: string
+  toolName: string
+  policy: 'always'
+  updatedAt: number
+}
+
 interface SqliteRunResult {
   changes: number | bigint
   lastInsertRowid: number | bigint
@@ -144,7 +151,7 @@ function openSqliteConnection(filePath: string): SqliteDatabase {
   }
 }
 
-export const BOTS_SCHEMA_VERSION = 2
+export const BOTS_SCHEMA_VERSION = 3
 
 function parseModelJson(raw: unknown): AiModelRef | null {
   if (typeof raw !== 'string' || !raw.trim()) return null
@@ -208,6 +215,15 @@ function rowToMemoryItem(row: Record<string, unknown>): BotMemoryItem {
     createdAt: Number(row.created_at),
     updatedAt: Number(row.updated_at),
     lastUsedAt: row.last_used_at === null || row.last_used_at === undefined ? null : Number(row.last_used_at),
+  }
+}
+
+function rowToToolApprovalRecord(row: Record<string, unknown>): BotToolApprovalRecord {
+  return {
+    botId: String(row.bot_id),
+    toolName: String(row.tool_name),
+    policy: 'always',
+    updatedAt: Number(row.updated_at),
   }
 }
 
@@ -326,12 +342,16 @@ function parsePersistedItem(row: Pick<BotMessageRow, 'id' | 'payload' | 'at'>): 
   }
   if (kind === 'tool') {
     const status = obj.status === 'running' || obj.status === 'done' || obj.status === 'error' ? obj.status : 'done'
-    const approvalRaw = obj.approval as { requestId?: unknown; answer?: unknown } | undefined
+    const approvalRaw = obj.approval as { requestId?: unknown; answer?: unknown; allowAlways?: unknown } | undefined
     const approval =
       approvalRaw &&
       typeof approvalRaw.requestId === 'string' &&
       (approvalRaw.answer === 'pending' || approvalRaw.answer === 'allowed' || approvalRaw.answer === 'denied')
-        ? { requestId: approvalRaw.requestId, answer: approvalRaw.answer as AgentApprovalState }
+        ? {
+            requestId: approvalRaw.requestId,
+            answer: approvalRaw.answer as AgentApprovalState,
+            ...(approvalRaw.allowAlways === false ? { allowAlways: false } : {}),
+          }
         : undefined
     return {
       kind: 'tool',
@@ -353,6 +373,7 @@ function parsePersistedItem(row: Pick<BotMessageRow, 'id' | 'payload' | 'at'>): 
       tool: typeof obj.tool === 'string' ? obj.tool : 'tool',
       summary: typeof obj.summary === 'string' ? obj.summary : '',
       answer,
+      ...(obj.allowAlways === false ? { allowAlways: false } : {}),
       at: row.at,
     }
   }
@@ -432,6 +453,11 @@ export interface BotsDb {
   listMemoriesForPrompt(botId: string, limit?: number): BotMemoryItem[]
   listMemories(botId: string): BotMemoryItem[]
   pruneMemories(botId: string, maxMemories?: number): number
+  getAlwaysAllowedTools(botId: string): Set<string>
+  listToolApprovals(botId: string): BotToolApprovalRecord[]
+  setToolApproval(botId: string, toolName: string, policy: 'always', updatedAt?: number): void
+  deleteToolApproval(botId: string, toolName: string): boolean
+  clearToolApprovals(botId: string): number
   verifyFtsIntegrity(): void
   hydrateTranscript(botId: string): { transcript: AgentTranscript; rowIds: Map<number, number> }
   close(): void
@@ -523,6 +549,18 @@ function migrate(db: SqliteDatabase): void {
           tokenize='unicode61'
         );
         INSERT INTO bot_memory_fts(bot_memory_fts) VALUES('rebuild');
+      `)
+    }
+
+    if (currentVersion < 3) {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS bot_tool_approvals (
+          bot_id     TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+          tool_name  TEXT NOT NULL,
+          policy     TEXT NOT NULL DEFAULT 'always',
+          updated_at INTEGER NOT NULL,
+          PRIMARY KEY (bot_id, tool_name)
+        );
       `)
     }
 
@@ -618,6 +656,19 @@ export function openBotsDb(filePath: string): BotsDb {
   const stmtFtsDeleteMemory = db.prepare(
     "INSERT INTO bot_memory_fts(bot_memory_fts, rowid, content, kind) VALUES ('delete', ?, ?, ?)",
   )
+
+  const stmtListToolApprovals = db.prepare(
+    'SELECT bot_id, tool_name, policy, updated_at FROM bot_tool_approvals WHERE bot_id = ? ORDER BY tool_name ASC',
+  )
+  const stmtUpsertToolApproval = db.prepare(`
+    INSERT INTO bot_tool_approvals (bot_id, tool_name, policy, updated_at)
+    VALUES (?, ?, ?, ?)
+    ON CONFLICT(bot_id, tool_name) DO UPDATE SET
+      policy = excluded.policy,
+      updated_at = excluded.updated_at
+  `)
+  const stmtDeleteToolApproval = db.prepare('DELETE FROM bot_tool_approvals WHERE bot_id = ? AND tool_name = ?')
+  const stmtClearToolApprovals = db.prepare('DELETE FROM bot_tool_approvals WHERE bot_id = ?')
 
   function pruneMemoriesInTx(botId: string, maxMemories: number): number {
     const cap = Math.max(0, Math.floor(maxMemories))
@@ -987,6 +1038,33 @@ export function openBotsDb(filePath: string): BotsDb {
     },
     pruneMemories(botId, maxMemories = BOT_MEMORY_MAX_PER_BOT) {
       return withTransaction(db, () => pruneMemoriesInTx(botId, maxMemories))
+    },
+    getAlwaysAllowedTools(botId) {
+      const rows = stmtListToolApprovals.all(botId)
+      const allowed = new Set<string>()
+      for (const row of rows) {
+        if (String(row.policy ?? '') === 'always') {
+          const toolName = String(row.tool_name ?? '').trim()
+          if (toolName) allowed.add(toolName)
+        }
+      }
+      return allowed
+    },
+    listToolApprovals(botId) {
+      return stmtListToolApprovals.all(botId).map(rowToToolApprovalRecord)
+    },
+    setToolApproval(botId, toolName, policy, updatedAt = Date.now()) {
+      const normalized = toolName.trim()
+      if (!normalized) throw new Error('Tool name must not be empty.')
+      stmtUpsertToolApproval.run(botId, normalized, policy, updatedAt)
+    },
+    deleteToolApproval(botId, toolName) {
+      const res = stmtDeleteToolApproval.run(botId, toolName.trim())
+      return Number(res.changes) > 0
+    },
+    clearToolApprovals(botId) {
+      const res = stmtClearToolApprovals.run(botId)
+      return Number(res.changes)
     },
     verifyFtsIntegrity() {
       db.exec("INSERT INTO bot_messages_fts(bot_messages_fts) VALUES('integrity-check');")

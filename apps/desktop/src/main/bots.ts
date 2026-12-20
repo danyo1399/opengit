@@ -12,9 +12,6 @@ import path from 'node:path'
 import {
   applyAgentChatEvent,
   hasPendingApproval,
-  isToolBlocked,
-  requiresApproval,
-  toolSummary,
   validAgentAccess,
   type AgentAccessMode,
   type AgentApproval,
@@ -56,7 +53,15 @@ import type { AiModelRef, AiReasoningEffort, AiSettings, AppEvents } from '../sh
 import { recordActivityError } from './activity'
 import type { AgentChatSessionEvent, AgentChatSessionHandle, AiBackend, PreparedAttachments } from './aiBackend'
 import { openBotsDb, type BotRecord, type BotsDb } from './botsDb'
-import { BOT_INTERNAL_TOOL_NAMES, createBotSessionTools } from './botTools'
+import {
+  BotToolRegistry,
+  defaultBotProfileIdentity,
+  recordBotToolActivity,
+  type BotProfileIdentity,
+  type BotToolCategory,
+  type BotToolPolicyBlock,
+} from './botToolRegistry'
+import { registerRetrievalBotTools } from './botTools'
 import { logger } from './log'
 import { broadcast } from './rpc'
 
@@ -73,16 +78,26 @@ interface QueuedBotPrompt {
   images?: PreparedAttachments['images']
 }
 
+interface PendingBuiltinAudit {
+  toolName: string
+  toolLabel: string
+  category: BotToolCategory
+  detail: string
+  startedAt: number
+}
+
 interface LiveBotSession {
   botId: string
+  botName: string
   homeDir: string
   piDir: string
   accessMode: AgentAccessMode
+  registry: BotToolRegistry
   handle: AgentChatSessionHandle
   transcript: AgentTranscript
   /** Maps index in `transcript.items` to its persisted `bot_messages.id` row id. */
   itemRowIds: Map<number, number>
-  /** Tools the user allowed for the rest of this live session. */
+  /** Tools permanently allowed for this bot (hydrated from `bot_tool_approvals` and updated on "always"). */
   alwaysAllowed: Set<string>
   /** Last activity timestamp (epoch ms) for idle-threshold evaluation. */
   lastActivityAt: number | null
@@ -90,6 +105,8 @@ interface LiveBotSession {
   queuedPrompts: QueuedBotPrompt[]
   /** Monotonically incremented on abort/dispose/error to cancel queued dispatches. */
   runToken: number
+  /** Active mutating built-in sandbox tool executions awaiting `tool_end` for activity logging. */
+  pendingBuiltinAudit: Map<string, PendingBuiltinAudit>
   /** True while manual, resume, or proactive idle compaction is running on this session. */
   compacting: boolean
   unsubscribe: () => void
@@ -99,6 +116,8 @@ interface LiveBotSession {
 interface PendingBotApproval {
   botId: string
   tool: string
+  bypassOnFullAccess: boolean
+  readOnlySafe: boolean
   resolve: (answer: AgentApproval) => void
 }
 
@@ -110,6 +129,16 @@ export interface CreateBotsApiOptions {
   initialSettings?: AiSettings
   /** Optional clock override for deterministic idle-threshold testing. */
   now?: () => number
+  /** Resolve the active profile's git identity for `BotToolContext`. */
+  getProfileIdentity?: () => BotProfileIdentity
+  /** Optional hook to register additional `BotTool`s into each bot session's `BotToolRegistry`. */
+  registerTools?: (registry: BotToolRegistry, scope: { botId: string; homeDir: string }) => void
+  /** Optional communication depth/budget policy hook for `communication`-category tools. */
+  checkCommunicationPolicy?: (call: {
+    botId: string
+    toolName: string
+    input: unknown
+  }) => BotToolPolicyBlock | null
   /** Optional broadcaster override for unit tests outside Electron. */
   emitEvent?: <K extends 'bots:event' | 'bots:list'>(event: K, payload: AppEvents[K]) => void
   /** Optional atomic `agents.md` writer override (used in unit tests to simulate write failures). */
@@ -439,15 +468,17 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     idleTimers.set(botId, timer)
   }
 
-  function denyPendingForBot(botId: string): void {
+  function denyPendingForBot(botId: string, options?: { onlyNonReadOnly?: boolean }): void {
     for (const pending of [...approvals.values()]) {
-      if (pending.botId === botId) pending.resolve('deny')
+      if (pending.botId !== botId) continue
+      if (options?.onlyNonReadOnly && pending.readOnlySafe) continue
+      pending.resolve('deny')
     }
   }
 
-  function allowPendingForBot(botId: string): void {
+  function allowFullAccessPendingForBot(botId: string): void {
     for (const pending of [...approvals.values()]) {
-      if (pending.botId === botId) pending.resolve('once')
+      if (pending.botId === botId && pending.bypassOnFullAccess) pending.resolve('once')
     }
   }
 
@@ -550,6 +581,22 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     if (stamped.type === 'tool_end') {
       const idx = items.findIndex((item) => item.kind === 'tool' && item.id === stamped.id)
       if (idx >= 0) persistItemAt(session, idx, at)
+      const builtinAudit = session.pendingBuiltinAudit.get(stamped.id)
+      if (builtinAudit) {
+        session.pendingBuiltinAudit.delete(stamped.id)
+        recordBotToolActivity({
+          botId: session.botId,
+          botName: session.botName,
+          toolName: builtinAudit.toolName,
+          toolLabel: builtinAudit.toolLabel,
+          category: builtinAudit.category,
+          detail: builtinAudit.detail,
+          at: builtinAudit.startedAt,
+          durationMs: stamped.durationMs ?? Math.max(0, at - builtinAudit.startedAt),
+          ok: !stamped.isError,
+          error: stamped.isError ? stamped.output : '',
+        })
+      }
       emitAppEvent('bots:event', { botId: session.botId, event: stamped })
       return
     }
@@ -582,6 +629,23 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     }
 
     if (stamped.type === 'settled') {
+      // Flush any unfinished mutating built-in tool audits if the run settled early (e.g. aborted).
+      for (const pendingAudit of session.pendingBuiltinAudit.values()) {
+        recordBotToolActivity({
+          botId: session.botId,
+          botName: session.botName,
+          toolName: pendingAudit.toolName,
+          toolLabel: pendingAudit.toolLabel,
+          category: pendingAudit.category,
+          detail: pendingAudit.detail,
+          at: pendingAudit.startedAt,
+          durationMs: Math.max(0, at - pendingAudit.startedAt),
+          ok: false,
+          error: stamped.aborted ? 'Stopped.' : 'Interrupted.',
+        })
+      }
+      session.pendingBuiltinAudit.clear()
+
       // Persist any remaining unpersisted or finalized items (e.g. aborted assistant stream, stopped notice, running tools closed on abort).
       let updatedItems: AgentTranscriptItem[] | null = null
       for (let i = 0; i < items.length; i++) {
@@ -619,19 +683,34 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     emitAppEvent('bots:event', { botId: session.botId, event: stamped })
   }
 
-  function askUser(session: LiveBotSession, toolCallId: string, tool: string, summary: string): Promise<AgentApproval> {
+  function askUser(
+    session: LiveBotSession,
+    toolCallId: string,
+    tool: string,
+    summary: string,
+    approvalOptions: { allowAlways: boolean; bypassOnFullAccess: boolean; readOnlySafe: boolean },
+  ): Promise<AgentApproval> {
     const requestId = randomUUID()
     return new Promise<AgentApproval>((resolve) => {
       approvals.set(requestId, {
         botId: session.botId,
         tool,
+        bypassOnFullAccess: approvalOptions.bypassOnFullAccess,
+        readOnlySafe: approvalOptions.readOnlySafe,
         resolve: (answer) => {
           approvals.delete(requestId)
           emit(session, { type: 'approval_done', requestId, allowed: answer !== 'deny' })
           resolve(answer)
         },
       })
-      emit(session, { type: 'approval', requestId, toolCallId, tool, summary })
+      emit(session, {
+        type: 'approval',
+        requestId,
+        toolCallId,
+        tool,
+        summary,
+        ...(approvalOptions.allowAlways ? {} : { allowAlways: false }),
+      })
     })
   }
 
@@ -685,6 +764,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     })
 
     const { transcript, rowIds } = store.hydrateTranscript(record.id)
+    const alwaysAllowed = store.getAlwaysAllowedTools(record.id)
     let session: LiveBotSession | null = null
 
     const latestMessageId = (): number | null => {
@@ -697,10 +777,23 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       return null
     }
 
-    const customTools = createBotSessionTools({
-      botId: record.id,
+    const registry = new BotToolRegistry()
+    registry.registerBuiltinSandboxTools()
+    registerRetrievalBotTools(registry, {
       getDb: ensureDb,
       getLatestMessageId: latestMessageId,
+    })
+    options.registerTools?.(registry, { botId: record.id, homeDir })
+
+    const getProfileIdentity = options.getProfileIdentity ?? defaultBotProfileIdentity
+    const toolSet = registry.buildSessionToolSet({
+      botId: record.id,
+      botName: () => session?.botName ?? record.name,
+      homeDir,
+      getProfileIdentity,
+      emit: (event) => {
+        if (session && !session.disposed) emit(session, event)
+      },
     })
 
     const handle = await options.backend.createChatSession({
@@ -710,7 +803,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       personaPrompt,
       includeGitTool: false,
       noContextFiles: true,
-      customTools,
+      toolSet,
+      customTools: toolSet.customTools,
       compaction: record.settings.compaction,
       sessionDir: piDir,
       sessionId: record.id,
@@ -718,32 +812,60 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       readOnly: record.accessMode === 'readonly',
       beforeToolCall: async (call) => {
         if (!session || session.disposed) return undefined
-        // Bot-scoped history lookup and long-term memory tools operate solely on this bot's own SQLite rows.
-        if (BOT_INTERNAL_TOOL_NAMES.has(call.toolName)) return undefined
-        if (isToolBlocked(call.toolName, session.accessMode)) {
-          return { block: true, reason: `Tool "${call.toolName}" is not available in read-only mode.` }
+        const policy = registry.evaluatePolicy(call.toolName, call.input, {
+          botId: session.botId,
+          homeDir: session.homeDir,
+          accessMode: session.accessMode,
+          alwaysAllowedTools: session.alwaysAllowed,
+          checkCommunicationPolicy: options.checkCommunicationPolicy,
+        })
+        if (policy.decision === 'block') {
+          return { block: true, reason: policy.reason }
         }
-        if (!requiresApproval(call.toolName, session.accessMode) || session.alwaysAllowed.has(call.toolName)) {
-          return undefined
+        const entry = registry.get(call.toolName)
+        const summary = registry.summarizeTool(call.toolName, call.input)
+        if (policy.decision === 'ask') {
+          const answer = await askUser(session, call.toolCallId, call.toolName, summary, {
+            allowAlways: policy.persistAlways,
+            bypassOnFullAccess: policy.bypassOnFullAccess,
+            readOnlySafe: entry?.readOnlySafe ?? false,
+          })
+          if (answer === 'always' && policy.persistAlways) {
+            session.alwaysAllowed.add(call.toolName)
+            ensureDb().setToolApproval(session.botId, call.toolName, 'always', Date.now())
+          }
+          if (answer === 'deny') {
+            return { block: true, reason: 'The user did not allow this.' }
+          }
         }
-        const answer = await askUser(session, call.toolCallId, call.toolName, toolSummary(call.toolName, call.input))
-        if (answer === 'always') session.alwaysAllowed.add(call.toolName)
-        return answer === 'deny' ? { block: true, reason: 'The user did not allow this.' } : undefined
+        if (entry?.kind === 'builtin' && entry.mutating) {
+          session.pendingBuiltinAudit.set(call.toolCallId, {
+            toolName: entry.name,
+            toolLabel: entry.label,
+            category: entry.category,
+            detail: summary,
+            startedAt: Date.now(),
+          })
+        }
+        return undefined
       },
     })
 
     const created: LiveBotSession = {
       botId: record.id,
+      botName: record.name,
       homeDir,
       piDir,
       accessMode: record.accessMode,
+      registry,
       handle,
       transcript,
       itemRowIds: rowIds,
-      alwaysAllowed: new Set(),
+      alwaysAllowed,
       lastActivityAt: record.lastMessageAt,
       queuedPrompts: [],
       runToken: 0,
+      pendingBuiltinAudit: new Map(),
       compacting: false,
       unsubscribe: () => undefined,
       disposed: false,
@@ -919,6 +1041,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
 
       const live = resolvedLive.get(botId)
       if (live && !live.disposed) {
+        live.botName = updated.name
         live.handle.setPersonaPrompt?.(
           renderBotPersonaPrompt({
             name: updated.name,
@@ -938,8 +1061,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         if (live.accessMode !== updated.accessMode) {
           live.accessMode = updated.accessMode
           live.handle.setReadOnly?.(updated.accessMode === 'readonly')
-          if (updated.accessMode === 'full') allowPendingForBot(botId)
-          else if (updated.accessMode === 'readonly') denyPendingForBot(botId)
+          if (updated.accessMode === 'full') allowFullAccessPendingForBot(botId)
+          else if (updated.accessMode === 'readonly') denyPendingForBot(botId, { onlyNonReadOnly: true })
         }
         if (!live.transcript.busy && !live.compacting) {
           if (patch.model !== undefined) {
@@ -1168,8 +1291,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       if (live && !live.disposed) {
         live.accessMode = normalized
         live.handle.setReadOnly?.(normalized === 'readonly')
-        if (normalized === 'full') allowPendingForBot(botId)
-        else if (normalized === 'readonly') denyPendingForBot(botId)
+        if (normalized === 'full') allowFullAccessPendingForBot(botId)
+        else if (normalized === 'readonly') denyPendingForBot(botId, { onlyNonReadOnly: true })
       }
 
       broadcastList()

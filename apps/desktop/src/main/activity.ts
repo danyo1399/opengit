@@ -11,6 +11,7 @@ import { redact } from './logFile'
 const MAX = 1000
 
 const application: ActivityEntry[] = []
+const bots: ActivityEntry[] = []
 const repositories = new Map<string, ActivityEntry[]>()
 let nextId = 1
 let extended = false
@@ -44,6 +45,22 @@ export function setExtendedActivityLog(value: boolean): void {
 export const isExtendedActivityLog = (): boolean => extended
 
 function push(entry: Omit<ActivityEntry, 'id'>): ActivityEntry {
+  if (entry.scope === 'bot') {
+    const normalizedRepo = normalizeRepo(entry.repoPath)
+    const botId = typeof entry.botId === 'string' && entry.botId.trim() ? entry.botId.trim() : null
+    const line: ActivityEntry = {
+      ...entry,
+      scope: 'bot',
+      repoPath: normalizedRepo,
+      ...(botId ? { botId } : {}),
+      error: entry.error ? redact(entry.error) : '',
+      id: nextId++,
+    }
+    bots.push(line)
+    if (bots.length > MAX) bots.splice(0, bots.length - MAX)
+    broadcaster?.(line)
+    return line
+  }
   const normalizedRepo = entry.scope === 'repository' ? normalizeRepo(entry.repoPath) : null
   const scope: ActivityScope = normalizedRepo ? 'repository' : 'application'
   const line: ActivityEntry = {
@@ -65,6 +82,7 @@ function push(entry: Omit<ActivityEntry, 'id'>): ActivityEntry {
 export function recordActivityError(input: {
   scope?: ActivityScope
   repoPath?: string | null
+  botId?: string | null
   label: string
   detail?: string
   error: unknown
@@ -72,10 +90,12 @@ export function recordActivityError(input: {
   at?: number
 }): ActivityEntry {
   const normalizedRepo = normalizeRepo(input.repoPath)
-  const scope: ActivityScope = normalizedRepo ? (input.scope ?? 'repository') : 'application'
+  const scope: ActivityScope =
+    input.scope === 'bot' ? 'bot' : normalizedRepo ? (input.scope ?? 'repository') : 'application'
   return push({
     scope,
     repoPath: normalizedRepo,
+    ...(scope === 'bot' && input.botId ? { botId: input.botId } : {}),
     at: input.at ?? Date.now(),
     label: input.label,
     detail: input.detail ?? '',
@@ -88,6 +108,10 @@ export function recordActivityError(input: {
 /** The lines kept of one log, the oldest first. */
 export function activityLog(scope: ActivityScope, repoPath?: string): ActivityEntry[] {
   if (scope === 'application') return [...application]
+  if (scope === 'bot') {
+    const filterBotId = typeof repoPath === 'string' && repoPath.trim() ? repoPath.trim() : null
+    return filterBotId ? bots.filter((entry) => entry.botId === filterBotId) : [...bots]
+  }
   const normalizedRepo = normalizeRepo(repoPath)
   return normalizedRepo ? [...(repositories.get(normalizedRepo) ?? [])] : []
 }
@@ -100,6 +124,17 @@ export function activityRepositories(): string[] {
 export function clearActivity(scope: ActivityScope, repoPath?: string): void {
   if (scope === 'application') {
     application.splice(0)
+    return
+  }
+  if (scope === 'bot') {
+    const filterBotId = typeof repoPath === 'string' && repoPath.trim() ? repoPath.trim() : null
+    if (!filterBotId) {
+      bots.splice(0)
+      return
+    }
+    for (let i = bots.length - 1; i >= 0; i--) {
+      if (bots[i]?.botId === filterBotId) bots.splice(i, 1)
+    }
     return
   }
   const normalizedRepo = normalizeRepo(repoPath)

@@ -32,6 +32,7 @@ import type {
   CreateChatSessionOptions,
 } from './aiBackend'
 import { recordActivityError } from './activity'
+import { isSandboxToolName, validateSandboxToolCall } from './botToolRegistry'
 import { logger } from './log'
 import { createReadOnlyGitTool } from './readOnlyGitTool'
 
@@ -265,7 +266,11 @@ function formatCompactionEndNotice(result: { tokensBefore?: number; estimatedTok
 }
 
 /** Map a pi `AgentSessionEvent` into opengit's normalized `AgentChatEvent` stream. */
-export function forwardAgentSessionEvent(event: AgentSessionEvent, emit: (event: AgentChatEvent) => void): void {
+export function forwardAgentSessionEvent(
+  event: AgentSessionEvent,
+  emit: (event: AgentChatEvent) => void,
+  summarizeTool?: (toolName: string, args: unknown) => string | undefined,
+): void {
   switch (event.type) {
     case 'message_update': {
       const part = event.assistantMessageEvent
@@ -282,9 +287,16 @@ export function forwardAgentSessionEvent(event: AgentSessionEvent, emit: (event:
       emit({ type: 'message_end', error: message.stopReason === 'error' ? (message.errorMessage ?? 'The model failed.') : undefined })
       break
     }
-    case 'tool_execution_start':
-      emit({ type: 'tool_start', id: event.toolCallId, name: event.toolName, summary: toolSummary(event.toolName, event.args) })
+    case 'tool_execution_start': {
+      const customSummary = summarizeTool?.(event.toolName, event.args)
+      emit({
+        type: 'tool_start',
+        id: event.toolCallId,
+        name: event.toolName,
+        summary: customSummary !== undefined ? customSummary : toolSummary(event.toolName, event.args),
+      })
       break
+    }
     case 'tool_execution_end':
       emit({
         type: 'tool_end',
@@ -328,7 +340,8 @@ function wrapAgentCustomTool(tool: AgentCustomTool): ToolDefinition {
       return {
         content: [{ type: 'text', text: result.text }],
         details: result.details ?? {},
-      }
+        ...(result.isError ? { isError: true } : {}),
+      } as ReturnType<ToolDefinition['execute']> extends Promise<infer R> ? R : never
     },
   }
 }
@@ -790,8 +803,12 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
     }
   }
 
-  function forwardEvent(event: AgentSessionEvent, emit: (event: AgentChatEvent) => void): void {
-    forwardAgentSessionEvent(event, emit)
+  function forwardEvent(
+    event: AgentSessionEvent,
+    emit: (event: AgentChatEvent) => void,
+    summarizeTool?: (toolName: string, args: unknown) => string | undefined,
+  ): void {
+    forwardAgentSessionEvent(event, emit, summarizeTool)
   }
 
   async function createChatSession(sessionOptions: CreateChatSessionOptions): Promise<AgentChatSessionHandle> {
@@ -800,19 +817,24 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
     const agentDir = options.agentDir()
 
     let readOnly = Boolean(sessionOptions.readOnly)
-    const includeGitTool = sessionOptions.includeGitTool !== false
-    const extraTools = sessionOptions.customTools ?? []
+    const toolSet = sessionOptions.toolSet
+    const includeGitTool = toolSet ? false : sessionOptions.includeGitTool !== false
+    const extraTools = toolSet ? toolSet.customTools : (sessionOptions.customTools ?? [])
     const extraToolNames = extraTools.map((tool) => tool.name)
     const extraReadOnlyToolNames = extraTools.filter((tool) => tool.readOnlySafe).map((tool) => tool.name)
     const baseReadOnlyTools = includeGitTool ? READ_ONLY_TASK_TOOLS : READ_ONLY_NON_GIT_TOOLS
-    const readOnlyTools = [...baseReadOnlyTools, ...extraReadOnlyToolNames]
+    const activeTools = toolSet ? [...toolSet.activeTools] : [...CODING_CHAT_TOOLS, ...extraToolNames]
+    const readOnlyTools = toolSet ? [...toolSet.readOnlyTools] : [...baseReadOnlyTools, ...extraReadOnlyToolNames]
     const readOnlyToolSet = new Set<string>(readOnlyTools)
+    const sandboxRoot = toolSet?.sandboxRoot
+    const summarizeTool = toolSet?.summarizeTool
     const readOnlyPrompt =
-      extraReadOnlyToolNames.length > 0
+      toolSet?.readOnlyPrompt ??
+      (extraReadOnlyToolNames.length > 0
         ? `Read-only mode is active. You only have read-only inspection and bot-database tools (${readOnlyTools.join(', ')}) and cannot modify files, write code to disk, or run shell commands. Answer questions, explain code, or outline plans without attempting to edit files or run commands.`
         : includeGitTool
           ? READ_ONLY_CHAT_PROMPT
-          : READ_ONLY_NO_GIT_CHAT_PROMPT
+          : READ_ONLY_NO_GIT_CHAT_PROMPT)
     let personaPrompt = sessionOptions.personaPrompt?.trim() ?? ''
     let compactionConfig: BotCompactionSettings | undefined = sessionOptions.compaction
 
@@ -830,6 +852,12 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
         }
       })
       agentExt.on('tool_call', async (event) => {
+        if (sandboxRoot && isSandboxToolName(event.toolName)) {
+          const sandboxCheck = validateSandboxToolCall(event.toolName, event.input, sandboxRoot)
+          if (!sandboxCheck.ok) {
+            return { block: true, reason: sandboxCheck.reason }
+          }
+        }
         if (readOnly && !readOnlyToolSet.has(event.toolName)) {
           return { block: true, reason: `Tool "${event.toolName}" is not available in read-only mode.` }
         }
@@ -939,7 +967,7 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
 
     const applyToolMode = (nextReadOnly: boolean): void => {
       readOnly = nextReadOnly
-      agent.setActiveToolsByName(nextReadOnly ? [...readOnlyTools] : [...CODING_CHAT_TOOLS, ...extraToolNames])
+      agent.setActiveToolsByName(nextReadOnly ? [...readOnlyTools] : [...activeTools])
     }
     applyToolMode(readOnly)
 
@@ -1002,7 +1030,7 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
             lastSteeringCount = event.steering.length
             return
           }
-          forwardEvent(event, listener)
+          forwardEvent(event, listener, summarizeTool)
         })
       },
       prepareAttachments(attachments) {

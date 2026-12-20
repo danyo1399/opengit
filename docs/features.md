@@ -189,8 +189,18 @@ to recover pre-compaction messages and tool outputs (excluding thinking); and
 agent-driven long-term memory tools (`remember` with upsert deduplication and
 500-entry LRU pruning, `recall_memories`) inject the newest/most-relevant memories
 (capped at 50 items and by tokens) into each session's `## Long-term memory`
-persona prompt at startup. Covered by `apps/desktop/tests/bots.e2e.ts` (4 tests,
-against a stand-in AI endpoint), `apps/desktop/tests/bots.unit.ts`, and
+persona prompt at startup. Bot tools run on a formal tool registry
+(`BotToolRegistry`) with permission categories (`sandbox`, `retrieval`,
+`communication`, `opengit-read`, `opengit-action`, `agent-management`), default
+approval policies, shared `BotToolContext` (`{ botId, profileIdentity, emit,
+signal }`), SQLite-persisted per-tool per-bot `"always"` approvals
+(`bot_tool_approvals`), strict home-folder sandboxing for file/shell tools
+(blocking traversal, absolute/tilde paths, symlinks, and escaping commands),
+per-bot tool call audit rows in `bot_messages`, and `scope: 'bot'` activity-log
+auditing for mutating actions (viewable under the Activity log's **Bots** scope).
+Covered by `apps/desktop/tests/bots.e2e.ts` (6 tests, against a stand-in AI
+endpoint), `apps/desktop/tests/bots.unit.ts`,
+`apps/desktop/tests/bot-tool-platform.unit.ts`, and
 `apps/desktop/tests/bot-store.unit.ts`.
 
 ## Agent workflows

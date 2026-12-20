@@ -1,0 +1,1244 @@
+import { promises as fs } from 'node:fs'
+import { createServer } from 'node:http'
+import { createRequire } from 'node:module'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import type { AgentChatEvent, AgentModelInfo } from '../src/shared/agentChat'
+import { DEFAULT_SETTINGS } from '../src/shared/settings'
+import type { AiSettings, AppEvents } from '../src/shared/types'
+import { activityLog, clearActivity, recordActivity } from '../src/main/activity'
+import type {
+  AgentChatSessionEvent,
+  AgentChatSessionHandle,
+  AiBackend,
+  CreateChatSessionOptions,
+} from '../src/main/aiBackend'
+import { createBotsApi } from '../src/main/bots'
+import { BOTS_SCHEMA_VERSION, openBotsDb } from '../src/main/botsDb'
+import {
+  BOT_TOOL_CATEGORIES,
+  BotToolRegistry,
+  defaultApprovalForCategory,
+  validateSandboxCommand,
+  validateSandboxGlob,
+  validateSandboxPath,
+  validateSandboxToolCall,
+  type BotProfileIdentity,
+  type BotTool,
+  type BotToolContext,
+} from '../src/main/botToolRegistry'
+import { registerRetrievalBotTools } from '../src/main/botTools'
+import { createPiBackend } from '../src/main/piBackend'
+
+const require = createRequire(import.meta.url)
+
+const tempDirs: string[] = []
+const closeables: Array<() => Promise<void> | void> = []
+
+async function makeTempDir(prefix = 'opengit-bot-tools-unit-'): Promise<string> {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), prefix))
+  tempDirs.push(dir)
+  return dir
+}
+
+afterEach(async () => {
+  clearActivity('bot')
+  clearActivity('application')
+  for (const close of closeables.splice(0).reverse()) {
+    await close()
+  }
+  for (const dir of tempDirs.splice(0)) {
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
+
+const TEST_MODEL: AgentModelInfo = {
+  provider: 'standin',
+  providerName: 'Stand-in',
+  id: 'stand-in',
+  name: 'Stand-in Model',
+  images: false,
+}
+
+type FakeToolStep =
+  | { type: 'text'; text: string }
+  | { type: 'tool_call'; id: string; name: string; args: Record<string, unknown> }
+
+interface RecordedOpenAiRequest {
+  messages: Array<{ role: string; content: string; toolCallId?: string }>
+  tools: Array<{ name: string; parameters?: Record<string, unknown> }>
+}
+
+function flattenContent(content: unknown): string {
+  if (typeof content === 'string') return content
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => (typeof part === 'string' ? part : typeof (part as { text?: unknown })?.text === 'string' ? (part as { text: string }).text : ''))
+      .join('')
+  }
+  return ''
+}
+
+/** OpenAI-compatible SSE server supporting tool calls for real `createPiBackend` unit tests. */
+async function startFakeToolOpenAiServer(reply: (req: RecordedOpenAiRequest) => FakeToolStep) {
+  const requests: RecordedOpenAiRequest[] = []
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = []
+    req.on('data', (chunk) => chunks.push(chunk as Buffer))
+    req.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+        messages?: Array<{ role?: string; content?: unknown; tool_call_id?: string }>
+        tools?: Array<{ function?: { name?: string; parameters?: Record<string, unknown> }; name?: string }>
+      }
+      const record: RecordedOpenAiRequest = {
+        messages: (body.messages ?? []).map((m) => ({
+          role: m.role ?? '',
+          content: flattenContent(m.content),
+          ...(m.tool_call_id ? { toolCallId: m.tool_call_id } : {}),
+        })),
+        tools: (body.tools ?? [])
+          .map((t) => ({
+            name: t.function?.name ?? t.name ?? '',
+            parameters: t.function?.parameters,
+          }))
+          .filter((t) => Boolean(t.name)),
+      }
+      requests.push(record)
+      const step = reply(record)
+      res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' })
+      if (step.type === 'tool_call') {
+        res.write(
+          `data: ${JSON.stringify({
+            id: 'chatcmpl-tool',
+            object: 'chat.completion.chunk',
+            created: Math.floor(Date.now() / 1000),
+            model: 'stand-in',
+            choices: [
+              {
+                index: 0,
+                delta: {
+                  role: 'assistant',
+                  tool_calls: [
+                    {
+                      index: 0,
+                      id: step.id,
+                      type: 'function',
+                      function: { name: step.name, arguments: JSON.stringify(step.args) },
+                    },
+                  ],
+                },
+                finish_reason: null,
+              },
+            ],
+          })}\n\n`,
+        )
+        res.write(
+          `data: ${JSON.stringify({
+            id: 'chatcmpl-tool',
+            object: 'chat.completion.chunk',
+            created: Math.floor(Date.now() / 1000),
+            model: 'stand-in',
+            choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }],
+          })}\n\n`,
+        )
+      } else {
+        res.write(
+          `data: ${JSON.stringify({
+            id: 'chatcmpl-text',
+            object: 'chat.completion.chunk',
+            created: Math.floor(Date.now() / 1000),
+            model: 'stand-in',
+            choices: [{ index: 0, delta: { role: 'assistant', content: step.text }, finish_reason: null }],
+          })}\n\n`,
+        )
+        res.write(
+          `data: ${JSON.stringify({
+            id: 'chatcmpl-text',
+            object: 'chat.completion.chunk',
+            created: Math.floor(Date.now() / 1000),
+            model: 'stand-in',
+            choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+          })}\n\n`,
+        )
+      }
+      res.write('data: [DONE]\n\n')
+      res.end()
+    })
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()))
+  const { port } = server.address() as { port: number }
+  closeables.push(() => new Promise<void>((resolve) => server.close(() => resolve())))
+  return { url: `http://127.0.0.1:${port}/v1`, requests }
+}
+
+function makeAiSettings(baseUrl: string): AiSettings {
+  return {
+    ...DEFAULT_SETTINGS.ai,
+    providers: [
+      {
+        id: 'standin',
+        name: 'Stand-in',
+        kind: 'custom',
+        enabled: true,
+        api: 'openai-completions',
+        baseUrl,
+        apiKey: 'test-key',
+        models: [{ id: 'stand-in', name: 'stand-in', images: false }],
+      },
+    ],
+    defaultModel: { provider: 'standin', id: 'stand-in' },
+    chatModel: null,
+  }
+}
+
+function createFakeBackend(
+  onPrompt: (
+    prompt: string,
+    emit: (event: AgentChatSessionEvent) => void,
+    sessionOptions: CreateChatSessionOptions,
+  ) => Promise<void> | void,
+) {
+  const createdSessions: CreateChatSessionOptions[] = []
+  const backend: AiBackend = {
+    async listCatalogProviders() {
+      return []
+    },
+    async listAvailableModels() {
+      return [TEST_MODEL]
+    },
+    async listChatModels() {
+      return [TEST_MODEL]
+    },
+    async resolveModel() {
+      return TEST_MODEL
+    },
+    async complete() {
+      throw new Error('not implemented')
+    },
+    async runReadOnlyTask() {
+      throw new Error('not implemented')
+    },
+    async syncSettings() {},
+    async createChatSession(sessionOptions) {
+      createdSessions.push(sessionOptions)
+      let streaming = false
+      const listeners = new Set<(event: AgentChatSessionEvent) => void>()
+      const emit = (event: AgentChatSessionEvent) => {
+        for (const listener of listeners) listener(event)
+      }
+      const handle: AgentChatSessionHandle = {
+        get model() {
+          return TEST_MODEL
+        },
+        get reasoningEffort() {
+          return 'medium' as const
+        },
+        get isStreaming() {
+          return streaming
+        },
+        subscribe(listener) {
+          listeners.add(listener)
+          return () => listeners.delete(listener)
+        },
+        async prepareAttachments() {
+          return { text: '', images: [], shown: [] }
+        },
+        async prompt(message) {
+          streaming = true
+          try {
+            await onPrompt(message, emit, sessionOptions)
+          } finally {
+            streaming = false
+          }
+        },
+        async steer() {},
+        async abort() {
+          streaming = false
+          emit({ type: 'settled', aborted: true })
+        },
+        async setModel() {
+          return TEST_MODEL
+        },
+        async syncModel() {},
+        setReadOnly() {},
+        setPersonaPrompt() {},
+        dispose() {
+          listeners.clear()
+        },
+      }
+      return handle
+    },
+    shutdown() {},
+  }
+  return { backend, createdSessions }
+}
+
+describe('BotToolRegistry registration, metadata, and policy evaluation', () => {
+  it('validates registrations, tracks categories and defaults, and builds a session tool set', async () => {
+    const homeDir = await makeTempDir('opengit-bot-reg-home-')
+    const db = openBotsDb(path.join(homeDir, 'bots.sqlite'))
+    closeables.push(() => db.close())
+
+    const registry = new BotToolRegistry()
+    registry.registerBuiltinSandboxTools()
+    registerRetrievalBotTools(registry, { getDb: () => db })
+
+    const readRepoTool: BotTool = {
+      name: 'git_status',
+      label: 'Git status',
+      description: 'Inspect repository status',
+      parameters: { type: 'object', properties: { repoPath: { type: 'string' } }, required: ['repoPath'] },
+      category: 'opengit-read',
+      async handler() {
+        return { text: 'clean' }
+      },
+    }
+    const createIssueTool: BotTool = {
+      name: 'create_issue',
+      label: 'Create issue',
+      description: 'Create a GitHub issue',
+      parameters: { type: 'object', properties: { title: { type: 'string' } }, required: ['title'] },
+      category: 'opengit-action',
+      summarize: (args) => String((args as { title?: unknown })?.title ?? ''),
+      async handler() {
+        return { text: 'Created #12', repoPath: '/repos/demo', activityDetail: 'Issue #12' }
+      },
+    }
+    const messageBotTool: BotTool = {
+      name: 'message_bot',
+      description: 'Send a message to another bot',
+      parameters: { type: 'object', properties: { botId: { type: 'string' }, text: { type: 'string' } } },
+      category: 'communication',
+      async handler() {
+        return { text: 'Delivered' }
+      },
+    }
+    const createSubBotTool: BotTool = {
+      name: 'create_bot',
+      description: 'Create a sub-bot',
+      parameters: { type: 'object', properties: { name: { type: 'string' } } },
+      category: 'agent-management',
+      async handler() {
+        return { text: 'Created child bot' }
+      },
+    }
+    const statusSubBotTool: BotTool = {
+      name: 'bot_status',
+      description: 'Inspect child bot state',
+      parameters: { type: 'object', properties: { botId: { type: 'string' } } },
+      category: 'agent-management',
+      approval: 'none',
+      readOnlySafe: true,
+      mutating: false,
+      async handler() {
+        return { text: 'idle' }
+      },
+    }
+
+    registry.registerAll([readRepoTool, createIssueTool, messageBotTool, createSubBotTool, statusSubBotTool])
+
+    // Every declared category is covered and category defaults match the specification.
+    expect(BOT_TOOL_CATEGORIES).toEqual([
+      'sandbox',
+      'retrieval',
+      'communication',
+      'opengit-read',
+      'opengit-action',
+      'agent-management',
+    ])
+    expect(defaultApprovalForCategory('sandbox')).toBe('none')
+    expect(defaultApprovalForCategory('retrieval')).toBe('none')
+    expect(defaultApprovalForCategory('communication')).toBe('none')
+    expect(defaultApprovalForCategory('opengit-read')).toBe('none')
+    expect(defaultApprovalForCategory('opengit-action')).toBe('required')
+    expect(defaultApprovalForCategory('agent-management')).toBe('required')
+
+    expect(registry.names({ category: 'retrieval' })).toEqual([
+      'bot_search_history',
+      'bot_read_message',
+      'remember',
+      'recall_memories',
+    ])
+    expect(registry.get('create_issue')).toMatchObject({
+      category: 'opengit-action',
+      approval: 'required',
+      mutating: true,
+      readOnlySafe: false,
+    })
+    expect(registry.get('bot_status')).toMatchObject({
+      category: 'agent-management',
+      approval: 'none',
+      mutating: false,
+      readOnlySafe: true,
+    })
+
+    // Validation catches duplicate names and invalid declarations.
+    expect(() => registry.register(createIssueTool)).toThrow(/already registered/)
+    expect(() =>
+      registry.register({ ...readRepoTool, name: '   ' }),
+    ).toThrow(/non-empty/)
+    expect(() =>
+      registry.register({ ...readRepoTool, name: 'bad_cat', category: 'invalid' as never }),
+    ).toThrow(/Invalid bot tool category/)
+    expect(() =>
+      registry.register({ ...readRepoTool, name: 'bad_pol', approval: 'never' as never }),
+    ).toThrow(/Invalid bot tool approval policy/)
+
+    // `replace: true` updates an existing registration cleanly.
+    registry.register({ ...readRepoTool, description: 'Updated description' }, { replace: true })
+    const updatedRead = registry.get('git_status')
+    expect(updatedRead?.kind).toBe('custom')
+    if (updatedRead?.kind === 'custom') {
+      expect(updatedRead.tool.description).toBe('Updated description')
+    }
+
+    // buildSessionToolSet emits activeTools, readOnlyTools, customTools, sandboxRoot, and custom summaries.
+    const toolSet = registry.buildSessionToolSet({ botId: 'bot-1', botName: 'Helper', homeDir })
+    expect(toolSet.sandboxRoot).toBe(homeDir)
+    expect(toolSet.activeTools).toEqual(
+      expect.arrayContaining([
+        'read',
+        'bash',
+        'edit',
+        'write',
+        'bot_search_history',
+        'bot_read_message',
+        'remember',
+        'recall_memories',
+        'git_status',
+        'create_issue',
+        'message_bot',
+        'create_bot',
+        'bot_status',
+      ]),
+    )
+    expect(toolSet.readOnlyTools).toEqual(
+      expect.arrayContaining([
+        'read',
+        'grep',
+        'find',
+        'ls',
+        'bot_search_history',
+        'bot_read_message',
+        'remember',
+        'recall_memories',
+        'git_status',
+        'message_bot',
+        'bot_status',
+      ]),
+    )
+    expect(toolSet.readOnlyTools).not.toContain('bash')
+    expect(toolSet.readOnlyTools).not.toContain('write')
+    expect(toolSet.readOnlyTools).not.toContain('create_issue')
+    expect(toolSet.readOnlyTools).not.toContain('create_bot')
+    expect(toolSet.summarizeTool?.('create_issue', { title: 'Fix crash' })).toBe('Fix crash')
+
+    expect(registry.unregister('bot_status')).toBe(true)
+    expect(registry.has('bot_status')).toBe(false)
+  })
+
+  it('evaluates permission policies across all categories, approval modes, access modes, and communication limits', async () => {
+    const homeDir = await makeTempDir('opengit-bot-policy-home-')
+    const registry = new BotToolRegistry()
+    registry.registerBuiltinSandboxTools()
+    registry.registerAll([
+      {
+        name: 'bot_search_history',
+        description: 'Search',
+        parameters: { type: 'object' },
+        category: 'retrieval',
+        handler: async () => ({ text: 'ok' }),
+      },
+      {
+        name: 'message_bot',
+        description: 'Message',
+        parameters: { type: 'object' },
+        category: 'communication',
+        handler: async () => ({ text: 'ok' }),
+      },
+      {
+        name: 'git_status',
+        description: 'Status',
+        parameters: { type: 'object' },
+        category: 'opengit-read',
+        handler: async () => ({ text: 'ok' }),
+      },
+      {
+        name: 'create_issue',
+        description: 'Create issue',
+        parameters: { type: 'object' },
+        category: 'opengit-action',
+        handler: async () => ({ text: 'ok' }),
+      },
+      {
+        name: 'create_bot',
+        description: 'Create bot',
+        parameters: { type: 'object' },
+        category: 'agent-management',
+        handler: async () => ({ text: 'ok' }),
+      },
+      {
+        name: 'force_push',
+        description: 'Always confirm every single time',
+        parameters: { type: 'object' },
+        category: 'opengit-action',
+        approval: 'once',
+        handler: async () => ({ text: 'ok' }),
+      },
+      {
+        name: 'preapproved_action',
+        description: 'Explicitly always approved',
+        parameters: { type: 'object' },
+        category: 'opengit-action',
+        approval: 'always',
+        handler: async () => ({ text: 'ok' }),
+      },
+    ])
+
+    const base = { botId: 'bot-a', homeDir }
+
+    // Unregistered tools are blocked by default.
+    expect(registry.evaluatePolicy('unknown_tool', {}, { ...base, accessMode: 'full' })).toMatchObject({
+      decision: 'block',
+    })
+
+    // Sandbox read-only tools are allowed inside homeDir across all modes.
+    for (const accessMode of ['readonly', 'ask', 'full'] as const) {
+      expect(registry.evaluatePolicy('read', { path: 'notes.md' }, { ...base, accessMode })).toMatchObject({
+        decision: 'allow',
+        category: 'sandbox',
+      })
+    }
+
+    // Sandbox mutating tools: blocked in readonly, prompt in ask (unless alwaysAllowed), allowed in full.
+    expect(registry.evaluatePolicy('write', { path: 'notes.md' }, { ...base, accessMode: 'readonly' })).toMatchObject({
+      decision: 'block',
+    })
+    expect(registry.evaluatePolicy('write', { path: 'notes.md' }, { ...base, accessMode: 'ask' })).toMatchObject({
+      decision: 'ask',
+      persistAlways: true,
+      bypassOnFullAccess: true,
+    })
+    expect(
+      registry.evaluatePolicy('write', { path: 'notes.md' }, {
+        ...base,
+        accessMode: 'ask',
+        alwaysAllowedTools: new Set(['write']),
+      }),
+    ).toMatchObject({ decision: 'allow', reason: 'persisted-always' })
+    expect(registry.evaluatePolicy('write', { path: 'notes.md' }, { ...base, accessMode: 'full' })).toMatchObject({
+      decision: 'allow',
+    })
+
+    // Retrieval and opengit-read tools are allowed in every mode including readonly.
+    expect(registry.evaluatePolicy('bot_search_history', {}, { ...base, accessMode: 'readonly' })).toMatchObject({
+      decision: 'allow',
+      category: 'retrieval',
+    })
+    expect(registry.evaluatePolicy('git_status', {}, { ...base, accessMode: 'readonly' })).toMatchObject({
+      decision: 'allow',
+      category: 'opengit-read',
+    })
+
+    // Communication tools are allowed within depth/budget limits and blocked when limits are exceeded.
+    expect(
+      registry.evaluatePolicy('message_bot', {}, {
+        ...base,
+        accessMode: 'ask',
+        communicationLimits: { depth: 2, maxDepth: 5, budgetRemaining: 10 },
+      }),
+    ).toMatchObject({ decision: 'allow', category: 'communication' })
+    expect(
+      registry.evaluatePolicy('message_bot', {}, {
+        ...base,
+        accessMode: 'full',
+        communicationLimits: { depth: 5, maxDepth: 5, budgetRemaining: 10 },
+      }),
+    ).toMatchObject({ decision: 'block', category: 'communication', reason: expect.stringMatching(/depth limit/i) })
+    expect(
+      registry.evaluatePolicy('message_bot', {}, {
+        ...base,
+        accessMode: 'full',
+        communicationLimits: { depth: 1, maxDepth: 5, budgetRemaining: 0 },
+      }),
+    ).toMatchObject({ decision: 'block', category: 'communication', reason: expect.stringMatching(/budget/i) })
+    expect(
+      registry.evaluatePolicy('message_bot', {}, {
+        ...base,
+        accessMode: 'full',
+        checkCommunicationPolicy: () => ({ reason: 'Cycle detected: A -> B -> A' }),
+      }),
+    ).toMatchObject({ decision: 'block', category: 'communication', reason: 'Cycle detected: A -> B -> A' })
+
+    // opengit-action and agent-management require approval even in full access mode unless granted "always".
+    for (const toolName of ['create_issue', 'create_bot']) {
+      expect(registry.evaluatePolicy(toolName, {}, { ...base, accessMode: 'readonly' })).toMatchObject({
+        decision: 'block',
+      })
+      expect(registry.evaluatePolicy(toolName, {}, { ...base, accessMode: 'ask' })).toMatchObject({
+        decision: 'ask',
+        persistAlways: true,
+        bypassOnFullAccess: false,
+      })
+      expect(registry.evaluatePolicy(toolName, {}, { ...base, accessMode: 'full' })).toMatchObject({
+        decision: 'ask',
+        persistAlways: true,
+        bypassOnFullAccess: false,
+      })
+      expect(
+        registry.evaluatePolicy(toolName, {}, {
+          ...base,
+          accessMode: 'ask',
+          alwaysAllowedTools: new Set([toolName]),
+        }),
+      ).toMatchObject({ decision: 'allow', reason: 'persisted-always' })
+    }
+
+    // Explicit `once` approval ALWAYS prompts and never honors or persists "always".
+    expect(
+      registry.evaluatePolicy('force_push', {}, {
+        ...base,
+        accessMode: 'full',
+        alwaysAllowedTools: new Set(['force_push']),
+      }),
+    ).toMatchObject({
+      decision: 'ask',
+      effectiveApproval: 'once',
+      persistAlways: false,
+      bypassOnFullAccess: false,
+    })
+
+    // Explicit `always` approval runs without prompting in ask/full, while still blocked in readonly if mutating.
+    expect(registry.evaluatePolicy('preapproved_action', {}, { ...base, accessMode: 'ask' })).toMatchObject({
+      decision: 'allow',
+      effectiveApproval: 'always',
+    })
+    expect(registry.evaluatePolicy('preapproved_action', {}, { ...base, accessMode: 'readonly' })).toMatchObject({
+      decision: 'block',
+    })
+  })
+})
+
+describe('Sandbox home-folder confinement', () => {
+  it('blocks out-of-home paths, prefix collisions, tilde/@ paths, symlinks, globs, and escaping shell commands', async () => {
+    const parent = await makeTempDir('opengit-sandbox-parent-')
+    const homeDir = path.join(parent, 'bot-home')
+    const siblingPrefixDir = path.join(parent, 'bot-home-evil')
+    const outsideDir = path.join(parent, 'outside')
+    await fs.mkdir(path.join(homeDir, 'sub'), { recursive: true })
+    await fs.mkdir(siblingPrefixDir, { recursive: true })
+    await fs.mkdir(outsideDir, { recursive: true })
+    await fs.writeFile(path.join(homeDir, 'notes.txt'), 'inside\n', 'utf8')
+    await fs.writeFile(path.join(outsideDir, 'secret.txt'), 'TOP-SECRET\n', 'utf8')
+    await fs.writeFile(path.join(siblingPrefixDir, 'secret.txt'), 'PREFIX-ESCAPE\n', 'utf8')
+
+    // Symlinks inside homeDir pointing outside homeDir.
+    await fs.symlink(path.join(outsideDir, 'secret.txt'), path.join(homeDir, 'link-file.txt'))
+    await fs.symlink(outsideDir, path.join(homeDir, 'link-dir'))
+
+    // Allowed in-home paths (including non-existent targets to be written and canonical absolute paths).
+    expect(validateSandboxPath(undefined, homeDir).ok).toBe(true)
+    expect(validateSandboxPath('', homeDir).ok).toBe(true)
+    expect(validateSandboxPath('notes.txt', homeDir).ok).toBe(true)
+    expect(validateSandboxPath('./sub/new-file.md', homeDir).ok).toBe(true)
+    expect(validateSandboxPath('sub/../notes.txt', homeDir).ok).toBe(true)
+    expect(validateSandboxPath(path.join(homeDir, 'notes.txt'), homeDir).ok).toBe(true)
+    const realHome = await fs.realpath(homeDir)
+    expect(validateSandboxPath(path.join(realHome, 'notes.txt'), homeDir).ok).toBe(true)
+
+    // Blocked path escapes.
+    const blockedPaths = [
+      '../outside/secret.txt',
+      'sub/../../outside/secret.txt',
+      path.join(outsideDir, 'secret.txt'),
+      path.join(siblingPrefixDir, 'secret.txt'),
+      '@../outside/secret.txt',
+      `@${path.join(outsideDir, 'secret.txt')}`,
+      '~',
+      '~/.ssh/id_rsa',
+      '~root/.bashrc',
+      '/etc/passwd',
+      'notes.txt\0evil',
+      'link-file.txt',
+      'link-dir/secret.txt',
+      'link-dir/new-file.txt',
+      'link-dir/../secret.txt',
+    ]
+    for (const candidate of blockedPaths) {
+      expect(validateSandboxPath(candidate, homeDir).ok, `expected "${candidate}" to be blocked`).toBe(false)
+    }
+
+    // Glob/find pattern escapes.
+    expect(validateSandboxGlob('**/*.ts', 'pattern').ok).toBe(true)
+    expect(validateSandboxGlob('../*', 'pattern').ok).toBe(false)
+    expect(validateSandboxGlob('/etc/*', 'glob').ok).toBe(false)
+    expect(validateSandboxGlob('~/*.txt', 'glob').ok).toBe(false)
+
+    // Allowed shell commands inside homeDir.
+    const allowedCommands = [
+      'echo hi',
+      'ls -la',
+      'cat notes.txt',
+      'mkdir -p drafts && echo "hello" > drafts/a.txt',
+      'grep -n "inside" notes.txt 2>/dev/null',
+      `cat "${path.join(homeDir, 'notes.txt')}"`,
+      'curl https://example.com/api/v1',
+    ]
+    for (const cmd of allowedCommands) {
+      expect(validateSandboxCommand(cmd, homeDir).ok, `expected "${cmd}" to be allowed`).toBe(true)
+    }
+
+    // Blocked shell commands escaping homeDir.
+    const blockedCommands = [
+      'cat ../outside/secret.txt',
+      'ls ..',
+      'cat /etc/passwd',
+      `cat "${path.join(outsideDir, 'secret.txt')}"`,
+      'cd .. && pwd',
+      'cd',
+      'cd -',
+      'cd /tmp && ls',
+      'cat ~/.gitconfig',
+      'cat $HOME/.gitconfig',
+      'cat ${HOME}/secret.txt',
+      'echo pwn > ../escape.txt',
+      'cat < /etc/passwd',
+      'cat --file=/etc/passwd',
+      'cat "$(pwd)/../outside/secret.txt"',
+      'node -e "console.log(\'/etc/passwd\')"',
+      'cat link-file.txt',
+      'cat link-dir/secret.txt',
+      'echo x > link-dir/pwn.txt',
+    ]
+    for (const cmd of blockedCommands) {
+      expect(validateSandboxCommand(cmd, homeDir).ok, `expected "${cmd}" to be blocked`).toBe(false)
+    }
+
+    // validateSandboxToolCall routes read/write/edit/grep/find/ls/bash cleanly.
+    expect(validateSandboxToolCall('read', { path: '../outside/secret.txt' }, homeDir).ok).toBe(false)
+    expect(validateSandboxToolCall('write', { path: 'link-dir/pwn.txt', content: 'x' }, homeDir).ok).toBe(false)
+    expect(validateSandboxToolCall('grep', { pattern: 'x', path: '../outside' }, homeDir).ok).toBe(false)
+    expect(validateSandboxToolCall('find', { pattern: '../*' }, homeDir).ok).toBe(false)
+    expect(validateSandboxToolCall('bash', { command: 'cat ../outside/secret.txt' }, homeDir).ok).toBe(false)
+    expect(validateSandboxToolCall('read', { path: 'notes.txt' }, homeDir).ok).toBe(true)
+  })
+
+  it('builds real piBackend sessions from BotToolRegistry and blocks out-of-home sandbox tool calls end-to-end', async () => {
+    const root = await makeTempDir('opengit-pibackend-reg-')
+    const homeDir = path.join(root, 'bots', 'sandbox-bot')
+    const outsideFile = path.join(root, 'outside-secret.txt')
+    await fs.mkdir(homeDir, { recursive: true })
+    await fs.writeFile(path.join(homeDir, 'inside.txt'), 'INSIDE-OK', 'utf8')
+    await fs.writeFile(outsideFile, 'OUTSIDE-SECRET-999', 'utf8')
+    await fs.symlink(outsideFile, path.join(homeDir, 'escape-link.txt'))
+
+    const receivedContexts: Array<{ botId: string; authorName: string; email: string; hasSignal: boolean }> = []
+    const emittedFromTool: AgentChatEvent[] = []
+
+    const registry = new BotToolRegistry()
+    registry.registerBuiltinSandboxTools()
+    registry.register({
+      name: 'inspect_widget',
+      label: 'Inspect widget',
+      description: 'Read-only custom tool from registry',
+      parameters: {
+        type: 'object',
+        properties: { key: { type: 'string' } },
+        required: ['key'],
+        additionalProperties: false,
+      },
+      category: 'opengit-read',
+      summarize: (args) => `widget:${String((args as { key?: unknown })?.key ?? '')}`,
+      async handler(ctx, args) {
+        receivedContexts.push({
+          botId: ctx.botId,
+          authorName: ctx.profileIdentity.authorName,
+          email: ctx.profileIdentity.email,
+          hasSignal: ctx.signal !== undefined,
+        })
+        ctx.emit({ type: 'notice', tone: 'info', text: 'Widget inspection started' })
+        const key = (args as { key?: string }).key ?? ''
+        return { text: `Widget ${key} is healthy` }
+      },
+    })
+
+    let turnStep = 0
+    const server = await startFakeToolOpenAiServer((req) => {
+      const last = req.messages.at(-1)
+      if (last?.role === 'user') {
+        if (last.content.includes('Try escapes')) {
+          turnStep = 1
+          return { type: 'tool_call', id: 'tc-out-read', name: 'read', args: { path: '../../outside-secret.txt' } }
+        }
+        if (last.content.includes('Read inside and widget')) {
+          turnStep = 10
+          return { type: 'tool_call', id: 'tc-widget', name: 'inspect_widget', args: { key: 'alpha' } }
+        }
+      }
+      if (turnStep === 1 && last?.role === 'tool') {
+        turnStep = 2
+        return { type: 'tool_call', id: 'tc-sym-read', name: 'read', args: { path: 'escape-link.txt' } }
+      }
+      if (turnStep === 2 && last?.role === 'tool') {
+        turnStep = 3
+        return { type: 'tool_call', id: 'tc-out-bash', name: 'bash', args: { command: 'cat ../../outside-secret.txt' } }
+      }
+      if (turnStep === 3 && last?.role === 'tool') {
+        turnStep = 4
+        return { type: 'text', text: 'All out-of-home calls were blocked.' }
+      }
+      if (turnStep === 10 && last?.role === 'tool') {
+        turnStep = 11
+        return { type: 'tool_call', id: 'tc-in-read', name: 'read', args: { path: 'inside.txt' } }
+      }
+      return { type: 'text', text: `Finished: ${last?.content ?? ''}` }
+    })
+
+    const aiSettings = makeAiSettings(server.url)
+    const backend = createPiBackend({
+      agentDir: () => path.join(root, 'agent-runtime'),
+      initialSettings: aiSettings,
+    })
+
+    const profileIdentity: BotProfileIdentity = {
+      profileId: 'work',
+      profileName: 'Work',
+      authorName: 'Ada Lovelace',
+      email: 'ada@example.com',
+      gitConfigGlobal: path.join(root, 'profile.gitconfig'),
+    }
+
+    const toolSet = registry.buildSessionToolSet({
+      botId: 'sandbox-bot',
+      botName: 'Sandbox Bot',
+      homeDir,
+      getProfileIdentity: () => profileIdentity,
+      emit: (ev) => emittedFromTool.push(ev),
+    })
+
+    const session = await backend.createChatSession({
+      cwd: homeDir,
+      toolSet,
+      noContextFiles: true,
+      beforeToolCall: async () => undefined,
+    })
+    closeables.push(() => session.dispose())
+
+    const events: AgentChatEvent[] = []
+    session.subscribe((ev) => {
+      if (ev.type !== 'steer_delivered') events.push(ev)
+    })
+
+    await session.prompt('Try escapes')
+
+    // Every out-of-home attempt failed and never leaked OUTSIDE-SECRET-999.
+    const toolEnds = events.filter((e): e is Extract<AgentChatEvent, { type: 'tool_end' }> => e.type === 'tool_end')
+    expect(toolEnds).toHaveLength(3)
+    for (const end of toolEnds) {
+      expect(end.isError).toBe(true)
+      expect(end.output).toMatch(/Access denied/i)
+      expect(end.output).not.toContain('OUTSIDE-SECRET-999')
+    }
+
+    // Custom registry tool + in-home read succeed and custom summarizeTool is used on tool_start.
+    await session.prompt('Read inside and widget')
+    expect(server.requests[0].tools.map((t) => t.name)).toContain('inspect_widget')
+    const widgetStart = events.find(
+      (e): e is Extract<AgentChatEvent, { type: 'tool_start' }> => e.type === 'tool_start' && e.name === 'inspect_widget',
+    )
+    expect(widgetStart?.summary).toBe('widget:alpha')
+    expect(receivedContexts).toEqual([
+      { botId: 'sandbox-bot', authorName: 'Ada Lovelace', email: 'ada@example.com', hasSignal: true },
+    ])
+    expect(emittedFromTool).toEqual([{ type: 'notice', tone: 'info', text: 'Widget inspection started' }])
+    const insideEnd = events.find(
+      (e): e is Extract<AgentChatEvent, { type: 'tool_end' }> => e.type === 'tool_end' && e.id === 'tc-in-read',
+    )
+    expect(insideEnd?.isError).toBe(false)
+    expect(insideEnd?.output).toContain('INSIDE-OK')
+  })
+})
+
+describe('Persisted per-bot approvals, BotToolContext, and audit logging', () => {
+  it('migrates v2 SQLite DB to v3, persists per-tool per-bot always approvals, and cascades deletes', async () => {
+    const dir = await makeTempDir('opengit-bot-approvals-db-')
+    const dbPath = path.join(dir, 'bots.sqlite')
+
+    // Seed a v2 database without `bot_tool_approvals`.
+    const { DatabaseSync } = require('node:sqlite') as {
+      DatabaseSync: new (p: string) => { exec(sql: string): void; prepare(sql: string): { run(...p: unknown[]): void }; close(): void }
+    }
+    const raw = new DatabaseSync(dbPath)
+    raw.exec(`
+      CREATE TABLE bots (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+        instructions TEXT NOT NULL, model TEXT, reasoning_effort TEXT, access_mode TEXT NOT NULL DEFAULT 'ask',
+        settings TEXT NOT NULL DEFAULT '{}', pi_session_file TEXT, greeted INTEGER NOT NULL DEFAULT 0,
+        last_message TEXT, last_message_at INTEGER, unread INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE bot_messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+        role TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL, search_text TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL
+      );
+      CREATE VIRTUAL TABLE bot_messages_fts USING fts5(search_text, content='bot_messages', content_rowid='id', tokenize='unicode61');
+      CREATE TABLE bot_memory (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL DEFAULT 'fact', content TEXT NOT NULL, source_message_id INTEGER,
+        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, last_used_at INTEGER
+      );
+      CREATE VIRTUAL TABLE bot_memory_fts USING fts5(content, kind, content='bot_memory', content_rowid='id', tokenize='unicode61');
+      PRAGMA user_version = 2;
+    `)
+    raw.prepare('INSERT INTO bots (id, name, created_at, updated_at, instructions) VALUES (?, ?, ?, ?, ?)').run(
+      'bot-one',
+      'Bot One',
+      1000,
+      1000,
+      '',
+    )
+    raw.prepare('INSERT INTO bots (id, name, created_at, updated_at, instructions) VALUES (?, ?, ?, ?, ?)').run(
+      'bot-two',
+      'Bot Two',
+      1000,
+      1000,
+      '',
+    )
+    raw.close()
+
+    const db = openBotsDb(dbPath)
+    closeables.push(() => db.close())
+    expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
+
+    db.setToolApproval('bot-one', 'create_issue', 'always', 5000)
+    db.setToolApproval('bot-one', 'write', 'always', 5100)
+    db.setToolApproval('bot-two', 'bash', 'always', 5200)
+
+    // Strictly isolated per bot.
+    expect([...db.getAlwaysAllowedTools('bot-one')].sort()).toEqual(['create_issue', 'write'])
+    expect([...db.getAlwaysAllowedTools('bot-two')]).toEqual(['bash'])
+    expect(db.listToolApprovals('bot-one')).toEqual([
+      { botId: 'bot-one', toolName: 'create_issue', policy: 'always', updatedAt: 5000 },
+      { botId: 'bot-one', toolName: 'write', policy: 'always', updatedAt: 5100 },
+    ])
+
+    // Revoking one tool and cascading bot delete.
+    expect(db.deleteToolApproval('bot-one', 'write')).toBe(true)
+    expect([...db.getAlwaysAllowedTools('bot-one')]).toEqual(['create_issue'])
+    expect(db.deleteBot('bot-one')).toBe(true)
+    expect(db.listToolApprovals('bot-one')).toEqual([])
+    expect([...db.getAlwaysAllowedTools('bot-two')]).toEqual(['bash'])
+  })
+
+  it('persists always approvals across restarts, isolates across bots, enforces once-only tools, delivers BotToolContext, and records bot_messages + scope:bot activity audit entries', async () => {
+    const dataDir = await makeTempDir('opengit-bot-audit-')
+    const profileIdentity: BotProfileIdentity = {
+      profileId: 'work-prof',
+      profileName: 'Work',
+      authorName: 'Grace Hopper',
+      email: 'grace@example.com',
+      gitConfigGlobal: path.join(dataDir, 'profile.gitconfig'),
+    }
+
+    const observedContexts: BotToolContext[] = []
+    let createIssueRuns = 0
+    let onceToolRuns = 0
+
+    const registerExtraTools = (registry: BotToolRegistry) => {
+      registry.register({
+        name: 'git_status',
+        label: 'Git status',
+        description: 'Read repo status',
+        parameters: { type: 'object', properties: { repoPath: { type: 'string' } } },
+        category: 'opengit-read',
+        async handler(ctx) {
+          observedContexts.push(ctx)
+          return { text: 'clean' }
+        },
+      })
+      registry.register({
+        name: 'create_issue',
+        label: 'Create issue',
+        description: 'Create an issue',
+        parameters: { type: 'object', properties: { title: { type: 'string' }, fail: { type: 'boolean' } } },
+        category: 'opengit-action',
+        summarize: (args) => String((args as { title?: unknown })?.title ?? ''),
+        async handler(ctx, args) {
+          observedContexts.push(ctx)
+          createIssueRuns++
+          ctx.emit({ type: 'notice', tone: 'info', text: 'Submitting issue…' })
+          const input = args as { title?: string; fail?: boolean }
+          if (input.fail) {
+            return { text: 'Rate limit exceeded', isError: true, repoPath: '/repos/opengit', activityDetail: input.title }
+          }
+          return { text: `Created issue: ${input.title}`, repoPath: '/repos/opengit', activityDetail: input.title }
+        },
+      })
+      registry.register({
+        name: 'dangerous_once',
+        label: 'Dangerous once',
+        description: 'Requires approval on every call',
+        parameters: { type: 'object' },
+        category: 'agent-management',
+        approval: 'once',
+        async handler() {
+          onceToolRuns++
+          return { text: 'Ran once' }
+        },
+      })
+    }
+
+    let nextCall: { id: string; name: string; input: Record<string, unknown> } = {
+      id: 'tc-1',
+      name: 'git_status',
+      input: { repoPath: '/repos/opengit' },
+    }
+
+    const createManager = () => {
+      const events: Array<AppEvents['bots:event']> = []
+      const settledWaiters: Array<() => void> = []
+      const waitSettled = () => new Promise<void>((resolve) => settledWaiters.push(resolve))
+      const waitApproval = () =>
+        new Promise<Extract<AgentChatEvent, { type: 'approval' }>>((resolve) => {
+          const check = () => {
+            const found = [...events].reverse().find((e) => e.event.type === 'approval')
+            if (found && found.event.type === 'approval') resolve(found.event)
+            else setTimeout(check, 5)
+          }
+          check()
+        })
+
+      const fake = createFakeBackend(async (_prompt, emit, sessionOptions) => {
+        const call = nextCall
+        emit({ type: 'tool_start', id: call.id, name: call.name, summary: JSON.stringify(call.input) })
+        const decision = await sessionOptions.beforeToolCall({
+          toolCallId: call.id,
+          toolName: call.name,
+          input: call.input,
+        })
+        if (decision?.block) {
+          emit({ type: 'tool_end', id: call.id, isError: true, output: decision.reason })
+        } else {
+          const customTool = sessionOptions.toolSet?.customTools.find((t) => t.name === call.name)
+          if (customTool) {
+            const res = await customTool.execute(call.input, new AbortController().signal)
+            emit({ type: 'tool_end', id: call.id, isError: Boolean(res.isError), output: res.text, durationMs: 7 })
+          } else {
+            emit({ type: 'tool_end', id: call.id, isError: false, output: 'builtin-ok', durationMs: 5 })
+          }
+        }
+        emit({ type: 'text', delta: 'Done.' })
+        emit({ type: 'message_end' })
+        emit({ type: 'settled', aborted: false })
+      })
+
+      const manager = createBotsApi({
+        backend: fake.backend,
+        dataDir: () => dataDir,
+        initialAccess: 'ask',
+        getProfileIdentity: () => profileIdentity,
+        registerTools: registerExtraTools,
+        emitEvent: (event, payload) => {
+          if (event === 'bots:event') {
+            const botEvent = payload as AppEvents['bots:event']
+            events.push(botEvent)
+            if (botEvent.event.type === 'settled') {
+              for (const done of settledWaiters.splice(0)) done()
+            }
+          }
+        },
+      })
+      return { manager, events, waitSettled, waitApproval }
+    }
+
+    const run1 = createManager()
+    closeables.push(() => run1.manager.shutdown())
+    const botA = await run1.manager.api.create({ name: 'Triager', instructions: 'Triage issues.' })
+    const botB = await run1.manager.api.create({ name: 'Second Bot', instructions: 'Another bot.' })
+
+    // 1. Read-only opengit-read tool runs without approval, delivers profileIdentity, and does NOT emit mutating activity.
+    nextCall = { id: 'tc-read', name: 'git_status', input: { repoPath: '/repos/opengit' } }
+    let done = run1.waitSettled()
+    await run1.manager.api.prompt(botA.id, 'check status')
+    await done
+    expect(observedContexts[0]?.botId).toBe(botA.id)
+    expect(observedContexts[0]?.profileIdentity).toEqual(profileIdentity)
+    expect(activityLog('bot')).toHaveLength(0)
+
+    // 2. Approval-required opengit-action tool denied -> does NOT execute, does NOT record mutating activity, IS recorded in bot_messages.
+    nextCall = { id: 'tc-deny', name: 'create_issue', input: { title: 'Denied bug' } }
+    done = run1.waitSettled()
+    await run1.manager.api.prompt(botA.id, 'create denied issue')
+    const denyReq = await run1.waitApproval()
+    expect(denyReq.tool).toBe('create_issue')
+    expect(denyReq.allowAlways).toBeUndefined()
+    // Switching to full access must NOT auto-allow a pending opengit-action approval!
+    await run1.manager.api.setAccess(botA.id, 'full')
+    expect(createIssueRuns).toBe(0)
+    await run1.manager.api.answer(denyReq.requestId, 'deny')
+    await done
+    expect(createIssueRuns).toBe(0)
+    expect(activityLog('bot')).toHaveLength(0)
+
+    // 3. Approval-required opengit-action tool allowed with "always" -> executes, streams notice via ctx.emit, records scope:'bot' activity, and persists!
+    run1.events.length = 0
+    nextCall = { id: 'tc-always', name: 'create_issue', input: { title: 'Real bug' } }
+    done = run1.waitSettled()
+    await run1.manager.api.prompt(botA.id, 'create real issue')
+    const alwaysReq = await run1.waitApproval()
+    await run1.manager.api.answer(alwaysReq.requestId, 'always')
+    await done
+    expect(createIssueRuns).toBe(1)
+    expect(
+      run1.events.some((e) => e.event.type === 'notice' && e.event.text === 'Submitting issue…'),
+    ).toBe(true)
+
+    const botEntries1 = activityLog('bot', botA.id)
+    expect(botEntries1).toHaveLength(1)
+    expect(botEntries1[0]).toMatchObject({
+      scope: 'bot',
+      botId: botA.id,
+      repoPath: '/repos/opengit',
+      label: 'Bot (Triager): Create issue',
+      detail: 'Real bug',
+      ok: true,
+      error: '',
+    })
+
+    // 4. Failed mutating custom tool records ok:false + error in scope:'bot' activity without prompting again (persisted always!).
+    run1.events.length = 0
+    nextCall = { id: 'tc-fail', name: 'create_issue', input: { title: 'Failing bug', fail: true } }
+    done = run1.waitSettled()
+    await run1.manager.api.prompt(botA.id, 'create failing issue')
+    await done
+    expect(run1.events.some((e) => e.event.type === 'approval')).toBe(false)
+    expect(createIssueRuns).toBe(2)
+    expect(activityLog('bot', botA.id).at(-1)).toMatchObject({
+      scope: 'bot',
+      botId: botA.id,
+      ok: false,
+      error: 'Rate limit exceeded',
+    })
+
+    // 5. Mutating built-in sandbox tool (`write`) also records a scope:'bot' activity entry once executed.
+    nextCall = { id: 'tc-write', name: 'write', input: { path: 'note.md', content: 'hello' } }
+    done = run1.waitSettled()
+    await run1.manager.api.prompt(botA.id, 'write note')
+    await done
+    expect(activityLog('bot', botA.id).at(-1)).toMatchObject({
+      scope: 'bot',
+      botId: botA.id,
+      label: 'Bot (Triager): write',
+      detail: 'note.md',
+      ok: true,
+    })
+
+    // 6. `approval: 'once'` tool hides "always" (`allowAlways: false`) and prompts again even if answered 'always'.
+    run1.events.length = 0
+    nextCall = { id: 'tc-once-1', name: 'dangerous_once', input: {} }
+    done = run1.waitSettled()
+    await run1.manager.api.prompt(botA.id, 'run once #1')
+    const onceReq1 = await run1.waitApproval()
+    expect(onceReq1.allowAlways).toBe(false)
+    await run1.manager.api.answer(onceReq1.requestId, 'always')
+    await done
+    expect(onceToolRuns).toBe(1)
+
+    run1.events.length = 0
+    nextCall = { id: 'tc-once-2', name: 'dangerous_once', input: {} }
+    done = run1.waitSettled()
+    await run1.manager.api.prompt(botA.id, 'run once #2')
+    const onceReq2 = await run1.waitApproval()
+    expect(onceReq2.tool).toBe('dangerous_once')
+    await run1.manager.api.answer(onceReq2.requestId, 'once')
+    await done
+    expect(onceToolRuns).toBe(2)
+
+    // Shut down and restart with a fresh BotsApi instance -> botA's "always" grant survives, botB still prompts!
+    run1.manager.shutdown()
+
+    const run2 = createManager()
+    closeables.push(() => run2.manager.shutdown())
+
+    nextCall = { id: 'tc-after-restart', name: 'create_issue', input: { title: 'After restart' } }
+    done = run2.waitSettled()
+    await run2.manager.api.prompt(botA.id, 'create issue after restart')
+    await done
+    expect(run2.events.some((e) => e.event.type === 'approval')).toBe(false)
+    expect(createIssueRuns).toBe(3)
+
+    // Bot B does NOT inherit Bot A's "always" grant!
+    run2.events.length = 0
+    nextCall = { id: 'tc-bot-b', name: 'create_issue', input: { title: 'Bot B issue' } }
+    done = run2.waitSettled()
+    await run2.manager.api.prompt(botB.id, 'bot b create issue')
+    const botBReq = await run2.waitApproval()
+    expect(botBReq.tool).toBe('create_issue')
+    await run2.manager.api.answer(botBReq.requestId, 'deny')
+    await done
+
+    // Verify per-bot audit log in SQLite `bot_messages` recorded EVERY tool call as `kind: 'tool'`.
+    const db = openBotsDb(path.join(dataDir, 'bots.sqlite'))
+    closeables.push(() => db.close())
+    const toolRows = db.listMessages(botA.id).filter((row) => row.kind === 'tool')
+    const toolNames = toolRows.map((row) => (JSON.parse(row.payload) as { name?: string }).name)
+    expect(toolNames).toEqual([
+      'git_status',
+      'create_issue',
+      'create_issue',
+      'create_issue',
+      'write',
+      'dangerous_once',
+      'dangerous_once',
+      'create_issue',
+    ])
+  })
+
+  it('keeps scope:bot activity entries isolated from application and repository logs and supports per-bot filtering', () => {
+    recordActivity({
+      scope: 'application',
+      repoPath: null,
+      at: 1000,
+      label: 'App event',
+      detail: 'startup',
+      durationMs: 2,
+      ok: true,
+      error: '',
+    })
+    recordActivity({
+      scope: 'bot',
+      botId: 'bot-alpha',
+      repoPath: '/repos/demo',
+      at: 1100,
+      label: 'Bot (Alpha): write',
+      detail: 'notes.md',
+      durationMs: 4,
+      ok: true,
+      error: '',
+    })
+    recordActivity({
+      scope: 'bot',
+      botId: 'bot-beta',
+      repoPath: null,
+      at: 1200,
+      label: 'Bot (Beta): bash',
+      detail: 'echo hi',
+      durationMs: 6,
+      ok: true,
+      error: '',
+    })
+
+    expect(activityLog('application')).toHaveLength(1)
+    expect(activityLog('bot')).toHaveLength(2)
+    expect(activityLog('bot', 'bot-alpha')).toHaveLength(1)
+    expect(activityLog('bot', 'bot-alpha')[0]?.botId).toBe('bot-alpha')
+    expect(activityLog('bot', 'bot-alpha')[0]?.repoPath).toBe(path.normalize('/repos/demo'))
+
+    clearActivity('bot', 'bot-alpha')
+    expect(activityLog('bot')).toHaveLength(1)
+    expect(activityLog('bot')[0]?.botId).toBe('bot-beta')
+    expect(activityLog('application')).toHaveLength(1)
+  })
+})

@@ -92,6 +92,22 @@ export interface AgentSessionContextStats {
   hasHistory: boolean
 }
 
+/** Resolved tool set for an interactive chat session (e.g. built from `BotToolRegistry`). */
+export interface AgentSessionToolSet {
+  /** Custom tools to register on the session. */
+  customTools: AgentCustomTool[]
+  /** Tool names active in normal (non-read-only) mode (built-ins + custom tools). */
+  activeTools: string[]
+  /** Tool names active and allowed when the session is in read-only mode. */
+  readOnlyTools: string[]
+  /** Optional system prompt notice describing available read-only tools. */
+  readOnlyPrompt?: string
+  /** Optional filesystem root constraining built-in sandbox file and shell tools. */
+  sandboxRoot?: string
+  /** Optional per-tool summary formatter used for `tool_start` transcript items. */
+  summarizeTool?: (toolName: string, args: unknown) => string | undefined
+}
+
 /** Live handle to one interactive agent chat session. */
 export interface AgentChatSessionHandle {
   /** Currently active model for this session, or null when none is configured. */
@@ -151,7 +167,12 @@ export interface CreateChatSessionOptions {
   includeGitTool?: boolean
   /** When true, skips project context file (`AGENTS.md`) auto-discovery in `cwd`. */
   noContextFiles?: boolean
-  /** Optional additional custom tools exposed on this chat session. */
+  /**
+   * Optional registry-built tool set defining active tools, read-only tools,
+   * custom tools, tool summaries, and optional sandbox confinement root.
+   */
+  toolSet?: AgentSessionToolSet
+  /** Optional additional custom tools exposed on this chat session (used when `toolSet` is not provided). */
   customTools?: AgentCustomTool[]
   /** Optional per-session compaction policy (used by long-lived Bots). */
   compaction?: BotCompactionSettings

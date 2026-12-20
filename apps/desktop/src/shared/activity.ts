@@ -4,16 +4,19 @@
  */
 import { METHOD_LABELS, MUTATING_METHODS } from './api'
 
-export type ActivityScope = 'application' | 'repository'
+export type ActivityScope = 'application' | 'repository' | 'bot'
 
 /**
- * One line of the activity log. The repository's operations are logged under
- * its path; the application's own, such as opening a repository, under none.
+ * One line of the activity log. Repository operations are logged under a repo
+ * path, bot tool mutations under the `bot` scope with `botId`, and the
+ * application's own under `application`.
  */
 export interface ActivityEntry {
   id: number
   scope: ActivityScope
   repoPath: string | null
+  /** Bot identifier when `scope === 'bot'`. */
+  botId?: string | null
   /** Epoch milliseconds. */
   at: number
   label: string

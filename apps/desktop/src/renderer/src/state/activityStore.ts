@@ -11,6 +11,7 @@ const NONE: ActivityEntry[] = []
 
 interface ActivityState {
   application: ActivityEntry[]
+  bot: ActivityEntry[]
   repositories: Record<string, ActivityEntry[] | undefined>
   repoPaths: string[]
   unseenErrors: number
@@ -26,7 +27,7 @@ interface ActivityState {
 const clearGen = new Map<string, number>()
 
 const logKey = (scope: ActivityScope, repoPath?: string): string =>
-  scope === 'application' ? 'application' : `repository:${repoPath ? pathKey(repoPath) : ''}`
+  scope === 'application' ? 'application' : scope === 'bot' ? 'bot' : `repository:${repoPath ? pathKey(repoPath) : ''}`
 
 const repoEntryKey = (repositories: Record<string, ActivityEntry[] | undefined>, repoPath?: string): string => {
   if (!repoPath) return ''
@@ -37,6 +38,7 @@ const repoEntryKey = (repositories: Record<string, ActivityEntry[] | undefined>,
 
 const logOf = (state: ActivityState, scope: ActivityScope, repoPath?: string): ActivityEntry[] => {
   if (scope === 'application') return state.application
+  if (scope === 'bot') return state.bot
   const key = repoEntryKey(state.repositories, repoPath)
   return state.repositories[key] ?? NONE
 }
@@ -61,6 +63,7 @@ function mergeRepoPaths(existing: readonly string[], incoming: readonly string[]
 
 export const useActivity = create<ActivityState>()((set, get) => ({
   application: [],
+  bot: [],
   repositories: {},
   repoPaths: [],
   unseenErrors: 0,
@@ -116,6 +119,8 @@ export const useActivity = create<ActivityState>()((set, get) => ({
 function put(set: StoreApi<ActivityState>['setState'], scope: ActivityScope, repoPath: string | undefined, entries: ActivityEntry[]): void {
   if (scope === 'application') {
     set({ application: entries })
+  } else if (scope === 'bot') {
+    set({ bot: entries })
   } else {
     set((state) => {
       const key = repoEntryKey(state.repositories, repoPath)

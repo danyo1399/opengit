@@ -27,7 +27,17 @@ export type AgentChatEvent =
   | { type: 'tool_start'; id: string; name: string; summary: string; at?: number; timestamp?: number }
   | { type: 'tool_end'; id: string; isError: boolean; output: string; durationMs?: number; at?: number }
   /** A tool call waits for the user to allow it. */
-  | { type: 'approval'; requestId: string; toolCallId: string; tool: string; summary: string; at?: number; timestamp?: number }
+  | {
+      type: 'approval'
+      requestId: string
+      toolCallId: string
+      tool: string
+      summary: string
+      /** When false, hides "Always allow" because this tool requires approval on every call (`once`). */
+      allowAlways?: boolean
+      at?: number
+      timestamp?: number
+    }
   /** The user answered, or the run ended before they did. */
   | { type: 'approval_done'; requestId: string; allowed: boolean; at?: number }
   | { type: 'notice'; text: string; tone: 'info' | 'error'; at?: number; timestamp?: number }
@@ -71,10 +81,10 @@ export type AgentTranscriptItem =
       startedAt?: number
       /** Total ms spent executing, once finished. */
       durationMs?: number
-      approval?: { requestId: string; answer: AgentApprovalState }
+      approval?: { requestId: string; answer: AgentApprovalState; allowAlways?: boolean }
     }
   /** A tool call that waits for the user before the harness has reported it as started. */
-  | { kind: 'approval'; requestId: string; tool: string; summary: string; answer: AgentApprovalState; at?: number }
+  | { kind: 'approval'; requestId: string; tool: string; summary: string; answer: AgentApprovalState; allowAlways?: boolean; at?: number }
   | { kind: 'notice'; text: string; tone: 'info' | 'error'; at?: number }
 
 export interface AgentQueuedMessage {
@@ -1039,7 +1049,11 @@ export function applyAgentChatEvent(transcript: AgentTranscript, event: AgentCha
       )
     case 'approval': {
       // Asked about a call already shown, the question goes with it.
-      const approval = { requestId: event.requestId, answer: 'pending' as const }
+      const approval = {
+        requestId: event.requestId,
+        answer: 'pending' as const,
+        ...(event.allowAlways === false ? { allowAlways: false } : {}),
+      }
       if (items.some((item) => item.kind === 'tool' && item.id === event.toolCallId)) {
         return { ...transcript, items: update((item) => item.kind === 'tool' && item.id === event.toolCallId, (item) => ({ ...item, approval }) as AgentTranscriptItem) }
       }

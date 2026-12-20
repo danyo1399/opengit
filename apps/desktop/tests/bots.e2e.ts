@@ -693,4 +693,216 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     expect(smallResumePromptReq!.messages.some((m) => m.text.includes('Short hello before idle'))).toBe(true)
     expect(await page.getByTestId('bot-notice').count()).toBe(0)
   })
+
+  test('gates approval-required tools via the approval card (deny, allow once, persisted always per tool per bot across restart) and logs mutating bot actions', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# approval demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+    })
+    const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-bots-approval-e2e-'))
+    cleanups.push(() => fs.rm(userDataDir, { recursive: true, force: true }))
+
+    let callSeq = 0
+    const endpoint = await startMultiTurnAi((req) => {
+      const last = req.messages.at(-1)
+      if (last?.role === 'tool') {
+        if (last.text.includes('did not allow')) return `DENIED:${req.lastUser}`
+        return `WROTE:${req.lastUser}`
+      }
+      const match = /WRITE:([A-Za-z0-9._-]+):(.+)/.exec(req.lastUser)
+      if (match) {
+        return {
+          type: 'tool_call',
+          id: `call-write-${++callSeq}`,
+          name: 'write',
+          args: { path: match[1], content: match[2] },
+        }
+      }
+      return 'No tool requested.'
+    })
+    cleanups.push(() => endpoint.close())
+
+    app = await launchApp({ openPath: fixture.dir, userDataDir })
+    let { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await configureAi(page, endpoint.url, 'stand-in', 'openai', AI_KEY)
+
+    await page.getByTestId('toolbar-bots').click()
+    await page.getByTestId('bots-panel').waitFor()
+
+    // Create Bot A (default `ask` access mode).
+    await page.getByTestId('bots-new').click()
+    const dialogA = page.getByRole('dialog', { name: 'New bot' })
+    await dialogA.waitFor()
+    await dialogA.getByLabel('Name').fill('Builder')
+    await dialogA.getByLabel('Instructions').fill('Write files in your home folder when asked.')
+    await dialogA.getByRole('button', { name: 'Create bot' }).click()
+    await page.getByTestId('bot-chat-title').getByText('Builder').waitFor()
+
+    const botsDir = path.join(userDataDir, 'bots')
+    const [botAId] = await fs.readdir(botsDir)
+    const botAHome = path.join(botsDir, botAId)
+
+    // 1. Deny path: approval card surfaces -> click Deny -> file is NOT written.
+    await page.getByTestId('bot-input').fill('WRITE:denied.txt:blocked-body')
+    await page.getByTestId('bot-input').press('Enter')
+    await page.getByTestId('bot-approval').waitFor()
+    await page.getByTestId('bot-deny').click()
+    await page.getByTestId('bot-message-assistant').filter({ hasText: 'DENIED:WRITE:denied.txt' }).waitFor()
+    expect(existsSync(path.join(botAHome, 'denied.txt'))).toBe(false)
+    expect(await page.getByTestId('bot-tool').first().textContent()).toContain('denied')
+
+    // 2. Allow once path: approval card surfaces -> click Allow -> file IS written.
+    await page.getByTestId('bot-input').fill('WRITE:once.txt:once-body')
+    await page.getByTestId('bot-input').press('Enter')
+    await page.getByTestId('bot-approval').waitFor()
+    await page.getByTestId('bot-allow').click()
+    await page.getByTestId('bot-message-assistant').filter({ hasText: 'WROTE:WRITE:once.txt' }).waitFor()
+    expect(await fs.readFile(path.join(botAHome, 'once.txt'), 'utf8')).toBe('once-body')
+
+    // 3. Always allow path: next write STILL prompts (proving "once" did not persist) -> click "Always allow write".
+    await page.getByTestId('bot-input').fill('WRITE:always1.txt:always-one')
+    await page.getByTestId('bot-input').press('Enter')
+    await page.getByTestId('bot-approval').waitFor()
+    await page.getByTestId('bot-allow-always').click()
+    await page.getByTestId('bot-message-assistant').filter({ hasText: 'WROTE:WRITE:always1.txt' }).waitFor()
+    expect(await fs.readFile(path.join(botAHome, 'always1.txt'), 'utf8')).toBe('always-one')
+
+    // 4. Subsequent write in same session skips the approval card completely.
+    await page.getByTestId('bot-input').fill('WRITE:always2.txt:always-two')
+    await page.getByTestId('bot-input').press('Enter')
+    await page.getByTestId('bot-message-assistant').filter({ hasText: 'WROTE:WRITE:always2.txt' }).waitFor()
+    expect(await page.getByTestId('bot-approval').count()).toBe(0)
+    expect(await fs.readFile(path.join(botAHome, 'always2.txt'), 'utf8')).toBe('always-two')
+
+    // 5. Activity log under the Bots scope recorded the executed mutating actions with bot attribution.
+    await page.getByRole('button', { name: 'Activity log', exact: true }).click()
+    await page.getByTestId('activity-view').waitFor()
+    await page.getByRole('radio', { name: 'Bots', exact: true }).click()
+    await expect.poll(() => page.getByTestId('activity-entry').count()).toBeGreaterThanOrEqual(3)
+    const activityLines = (await page.getByTestId('activity-entry').allInnerTexts()).join('\n')
+    expect(activityLines).toContain('Bot (Builder): write')
+    expect(activityLines).toContain('once.txt')
+    expect(activityLines).toContain('always2.txt')
+    expect(activityLines).not.toContain('denied.txt')
+
+    // 6. Restart Electron -> Bot A's "always" grant persists across restart!
+    await app.close()
+    app = null
+    await releaseDataFolder(userDataDir)
+
+    app = await launchApp({ openPath: fixture.dir, userDataDir })
+    page = app.page
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('toolbar-bots').click()
+    await page.getByTestId('bot-row').filter({ hasText: 'Builder' }).click()
+
+    await page.getByTestId('bot-input').fill('WRITE:after-restart.txt:persisted-always')
+    await page.getByTestId('bot-input').press('Enter')
+    await page.getByTestId('bot-message-assistant').filter({ hasText: 'WROTE:WRITE:after-restart.txt' }).waitFor()
+    expect(await page.getByTestId('bot-approval').count()).toBe(0)
+    expect(await fs.readFile(path.join(botAHome, 'after-restart.txt'), 'utf8')).toBe('persisted-always')
+
+    // 7. Create Bot B -> does NOT inherit Bot A's "always" grant; approval card surfaces for Bot B.
+    await page.getByTestId('bot-back').click()
+    await page.getByTestId('bots-new').click()
+    const dialogB = page.getByRole('dialog', { name: 'New bot' })
+    await dialogB.waitFor()
+    await dialogB.getByLabel('Name').fill('Fresh Bot')
+    await dialogB.getByLabel('Instructions').fill('Write files when asked.')
+    await dialogB.getByRole('button', { name: 'Create bot' }).click()
+    await page.getByTestId('bot-chat-title').getByText('Fresh Bot').waitFor()
+
+    await page.getByTestId('bot-input').fill('WRITE:fresh.txt:needs-approval')
+    await page.getByTestId('bot-input').press('Enter')
+    await page.getByTestId('bot-approval').waitFor()
+    await page.getByTestId('bot-deny').click()
+    await page.getByTestId('bot-message-assistant').filter({ hasText: 'DENIED:WRITE:fresh.txt' }).waitFor()
+  })
+
+  test('blocks sandbox tools from escaping the bot home folder while allowing in-home access', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# sandbox demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+    })
+    const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-bots-sandbox-e2e-'))
+    cleanups.push(() => fs.rm(userDataDir, { recursive: true, force: true }))
+
+    const outsideSecretPath = path.join(userDataDir, 'outside-secret.txt')
+    const outsideWritePath = path.join(userDataDir, 'escaped-write.txt')
+    await fs.writeFile(outsideSecretPath, 'TOP-SECRET-OUTSIDE-42\n', 'utf8')
+
+    const observedToolResults: string[] = []
+    let escapeStep = 0
+    const endpoint = await startMultiTurnAi((req) => {
+      const last = req.messages.at(-1)
+      if (last?.role === 'tool') {
+        observedToolResults.push(last.text)
+      }
+
+      if (req.lastUser.includes('Attempt out-of-home access')) {
+        if (last?.role === 'user') {
+          escapeStep = 1
+          return { type: 'tool_call', id: 'esc-read-rel', name: 'read', args: { path: '../../outside-secret.txt' } }
+        }
+        if (escapeStep === 1 && last?.role === 'tool') {
+          escapeStep = 2
+          return { type: 'tool_call', id: 'esc-write-abs', name: 'write', args: { path: outsideWritePath, content: 'escaped' } }
+        }
+        if (escapeStep === 2 && last?.role === 'tool') {
+          escapeStep = 3
+          return { type: 'tool_call', id: 'esc-bash', name: 'bash', args: { command: `cat "${outsideSecretPath}"` } }
+        }
+        return 'All out-of-home attempts blocked.'
+      }
+
+      if (req.lastUser.includes('Read in-home note')) {
+        if (last?.role === 'user') {
+          return { type: 'tool_call', id: 'in-home-read', name: 'read', args: { path: 'inside.txt' } }
+        }
+        return `In-home contents: ${last?.text ?? ''}`
+      }
+
+      return 'Fallback.'
+    })
+    cleanups.push(() => endpoint.close())
+
+    app = await launchApp({ openPath: fixture.dir, userDataDir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await configureAi(page, endpoint.url, 'stand-in', 'openai', AI_KEY)
+
+    await page.getByTestId('toolbar-bots').click()
+    await page.getByTestId('bots-panel').waitFor()
+    await page.getByTestId('bots-new').click()
+    const dialog = page.getByRole('dialog', { name: 'New bot' })
+    await dialog.waitFor()
+    await dialog.getByLabel('Name').fill('Sandboxed Bot')
+    await dialog.getByLabel('Instructions').fill('Work inside your home folder.')
+    await dialog.getByRole('button', { name: 'Create bot' }).click()
+    await page.getByTestId('bot-chat-title').getByText('Sandboxed Bot').waitFor()
+
+    const botsDir = path.join(userDataDir, 'bots')
+    const [botId] = await fs.readdir(botsDir)
+    const botHome = path.join(botsDir, botId)
+    await fs.writeFile(path.join(botHome, 'inside.txt'), 'SAFE-HOME-CONTENT-77\n', 'utf8')
+
+    // Attempt out-of-home read, write, and bash -> all blocked immediately without prompting or leaking secrets.
+    await page.getByTestId('bot-input').fill('Attempt out-of-home access')
+    await page.getByTestId('bot-input').press('Enter')
+    await page.getByTestId('bot-message-assistant').filter({ hasText: 'All out-of-home attempts blocked.' }).waitFor()
+
+    expect(await page.getByTestId('bot-approval').count()).toBe(0)
+    expect(existsSync(outsideWritePath)).toBe(false)
+    expect(observedToolResults).toHaveLength(3)
+    for (const resultText of observedToolResults) {
+      expect(resultText).toMatch(/Access denied/i)
+      expect(resultText).not.toContain('TOP-SECRET-OUTSIDE-42')
+    }
+
+    // In-home read still works cleanly.
+    await page.getByTestId('bot-input').fill('Read in-home note')
+    await page.getByTestId('bot-input').press('Enter')
+    await page.getByTestId('bot-message-assistant').filter({ hasText: 'SAFE-HOME-CONTENT-77' }).waitFor()
+  })
 })

@@ -96,11 +96,13 @@ export function Attachments({
 export function ApprovalActions({
   requestId,
   tool,
+  allowAlways = true,
   onAnswer,
   testIdPrefix = 'chat',
 }: {
   requestId: string
   tool: string
+  allowAlways?: boolean
   onAnswer: (requestId: string, answer: AgentApproval) => Promise<void> | void
   testIdPrefix?: string
 }) {
@@ -115,9 +117,11 @@ export function ApprovalActions({
       <Button size="sm" variant="primary" icon={Check} onClick={() => answer('once')} data-testid={`${testIdPrefix}-allow`}>
         Allow
       </Button>
-      <Button size="sm" onClick={() => answer('always')} data-testid={`${testIdPrefix}-allow-always`}>
-        Always allow {tool}
-      </Button>
+      {allowAlways && (
+        <Button size="sm" onClick={() => answer('always')} data-testid={`${testIdPrefix}-allow-always`}>
+          Always allow {tool}
+        </Button>
+      )}
       <Button size="sm" variant="ghost" icon={X} onClick={() => answer('deny')} data-testid={`${testIdPrefix}-deny`}>
         Deny
       </Button>
@@ -284,7 +288,13 @@ export function ToolItem({
       {/* What is to run is shown in full while it waits: the line above may be cut short. */}
       {waiting && item.summary.length > 60 && <pre className="og-chat__tool-output selectable">{item.summary}</pre>}
       {waiting && item.approval && (
-        <ApprovalActions requestId={item.approval.requestId} tool={item.name} onAnswer={onAnswer} testIdPrefix={testIdPrefix} />
+        <ApprovalActions
+          requestId={item.approval.requestId}
+          tool={item.name}
+          allowAlways={item.approval.allowAlways}
+          onAnswer={onAnswer}
+          testIdPrefix={testIdPrefix}
+        />
       )}
       {open && item.output && <pre className="og-chat__tool-output selectable">{item.output}</pre>}
     </div>
@@ -310,7 +320,13 @@ export function ApprovalItem({
         {item.answer !== 'pending' && <span className={cx('og-chat__tool-answer', `og-chat__tool-answer--${item.answer}`)}>{ANSWERED[item.answer]}</span>}
       </div>
       {item.answer === 'pending' && (
-        <ApprovalActions requestId={item.requestId} tool={item.tool} onAnswer={onAnswer} testIdPrefix={testIdPrefix} />
+        <ApprovalActions
+          requestId={item.requestId}
+          tool={item.tool}
+          allowAlways={item.allowAlways}
+          onAnswer={onAnswer}
+          testIdPrefix={testIdPrefix}
+        />
       )}
     </div>
   )

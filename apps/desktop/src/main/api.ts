@@ -33,7 +33,7 @@ import { createPiBackend } from './piBackend'
 import { broadcast, registerApi } from './rpc'
 import { recordActivityError, setExtendedActivityLog } from './activity'
 import { applyWindowTheme, applyZoom, loadSettings, saveSettings } from './settings'
-import { activeProfileDataDir, applyActiveIdentity, baseDataDir } from './profiles'
+import { activeProfile, activeProfileDataDir, applyActiveIdentity, baseDataDir } from './profiles'
 import { detectGit, type GitInfo } from './tooling'
 import { installMenu } from './menu'
 import { createDefaultUpdater, type UpdaterHandle } from './updater'
@@ -117,6 +117,16 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     dataDir: () => activeProfileDataDir(),
     initialAccess: initialSettings.agents.chatAccess,
     initialSettings: initialSettings.ai,
+    getProfileIdentity: () => {
+      const profile = activeProfile()
+      return {
+        profileId: profile.id,
+        profileName: profile.name,
+        authorName: profile.authorName,
+        email: profile.email,
+        ...(process.env.GIT_CONFIG_GLOBAL ? { gitConfigGlobal: process.env.GIT_CONFIG_GLOBAL } : {}),
+      }
+    },
     emitEvent: broadcast,
   })
   let updaterRef: UpdaterHandle | null = null

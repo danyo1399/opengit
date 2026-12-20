@@ -33,9 +33,10 @@ export function ActivityView() {
   const repoPath = selectedOption?.repoPath
 
   const [chosen, setChosen] = useState<ActivityScope>(repoPath ? 'repository' : 'application')
-  const scope: ActivityScope = chosen === 'repository' && repoPath ? 'repository' : 'application'
+  const scope: ActivityScope = chosen === 'bot' ? 'bot' : chosen === 'repository' && repoPath ? 'repository' : 'application'
   const entries = useActivity((state) => {
     if (scope === 'application') return state.application
+    if (scope === 'bot') return state.bot
     if (!repoPath) return NONE
     if (state.repositories[repoPath]) return state.repositories[repoPath]!
     const matched = Object.entries(state.repositories).find(([key]) => samePath(key, repoPath))
@@ -54,7 +55,7 @@ export function ActivityView() {
   }, [loadRepos, setViewing])
 
   useEffect(() => {
-    void load(scope, repoPath)
+    void load(scope, scope === 'repository' ? repoPath : undefined)
   }, [scope, repoPath, load])
 
   // The newest is last: the list stays at its end as lines come in, unless the reader has scrolled up.
@@ -86,6 +87,7 @@ export function ActivityView() {
           options={[
             { value: 'application', label: 'Application' },
             { value: 'repository', label: 'Repository' },
+            { value: 'bot', label: 'Bots' },
           ]}
         />
         {scope === 'repository' && repoOptions.length > 0 && (
@@ -126,7 +128,14 @@ export function ActivityView() {
           {words || errorsOnly ? `${shown.length} of ${entries.length} lines` : `${entries.length} lines`}
           {failed > 0 ? `, ${failed} failed` : ''}
         </span>
-        <IconButton icon={Eraser} label="Clear the log" tip="Clear this log" size="sm" onClick={() => void clear(scope, repoPath)} data-testid="activity-clear" />
+        <IconButton
+          icon={Eraser}
+          label="Clear the log"
+          tip="Clear this log"
+          size="sm"
+          onClick={() => void clear(scope, scope === 'repository' ? repoPath : undefined)}
+          data-testid="activity-clear"
+        />
         <Button size="sm" onClick={() => void copyText(activityText(shown), 'Log')} data-testid="activity-copy">
           Copy
         </Button>
