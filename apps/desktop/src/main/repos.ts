@@ -266,6 +266,11 @@ export class RepoManager {
     return this.watchers.has(path.normalize(repoPath))
   }
 
+  /** Normalized paths of repositories currently watched by this manager. */
+  watchedPaths(): string[] {
+    return [...this.watchers.keys()]
+  }
+
   close(): void {
     for (const key of [...this.watchers.keys()]) this.unwatch(key)
   }

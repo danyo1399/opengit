@@ -972,6 +972,10 @@ export class BotToolRegistry {
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       if (entry.mutating) {
+        const argRepoPath =
+          args && typeof args === 'object' && typeof (args as { repoPath?: unknown }).repoPath === 'string'
+            ? (args as { repoPath: string }).repoPath
+            : null
         auditSink({
           botId: ctx.botId,
           botName: ctx.botName,
@@ -979,7 +983,7 @@ export class BotToolRegistry {
           toolLabel: entry.label,
           category: entry.category,
           detail: summary,
-          repoPath: null,
+          repoPath: argRepoPath,
           at: startedAt,
           durationMs: Date.now() - startedAt,
           ok: false,

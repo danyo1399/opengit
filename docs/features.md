@@ -205,10 +205,24 @@ per-bot serialization, rendering Teams-style `"from <BotName>"` attribution
 with sender avatars and distinct system-origin cards, surfacing unread badges
 and notifications, and enforcing mandatory loop guards (5-hop depth cap,
 directed-edge cycle detection, rolling hourly per-bot call/token budgets, and
-reply-discipline system-prompt guidance). Covered by
-`apps/desktop/tests/bots.e2e.ts` (9 tests, against stand-in AI endpoints),
-`apps/desktop/tests/bots.unit.ts`, `apps/desktop/tests/bot-tool-platform.unit.ts`,
-`apps/desktop/tests/bot-communication.unit.ts`, and
+reply-discipline system-prompt guidance). Built on top of the tool platform,
+OpenGit registers 9 default-allowed `opengit-read` tools (`list_repositories`,
+`git_status`, `git_show_commit`, `git_list_branches`, `git_list_tags`,
+`git_search_history`, `view_issue`, `list_issues`, `view_pull_request`) and 7
+approval-gated `opengit-action` tools (`create_issue`, `comment_on_issue`,
+`label_issue`, `merge_pull_request`, `git_stage`, `git_commit`,
+`open_file_in_editor`) reusing the main-process repository, git, app, and forge
+services (GitHub, GitLab, Azure DevOps, and Jira); mutating actions always
+require approval in v1 (even in `full` access mode, with per-bot persisted
+`"always"` grants), bot commits inherit the active profile's
+`GIT_CONFIG_GLOBAL` identity, and tool chips/approval cards display the
+originating bot name. Covered by `apps/desktop/tests/bots.e2e.ts` (9 tests,
+against stand-in AI endpoints), `apps/desktop/tests/bots-opengit-tools.e2e.ts`
+(3 tests, against a throwaway repository with stand-in AI and GitHub API
+endpoints), `apps/desktop/tests/bots.unit.ts`,
+`apps/desktop/tests/bot-tool-platform.unit.ts`,
+`apps/desktop/tests/bot-communication.unit.ts`,
+`apps/desktop/tests/bot-opengit-tools.unit.ts`, and
 `apps/desktop/tests/bot-store.unit.ts`.
 
 ## Agent workflows

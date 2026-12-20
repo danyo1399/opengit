@@ -333,9 +333,9 @@ function BotBubbleItem({
       )
     }
     case 'tool':
-      return <ToolItem item={item} onAnswer={onAnswerApproval} testIdPrefix="bot" />
+      return <ToolItem item={item} actorLabel={bot.name} onAnswer={onAnswerApproval} testIdPrefix="bot" />
     case 'approval':
-      return <ApprovalItem item={item} onAnswer={onAnswerApproval} testIdPrefix="bot" />
+      return <ApprovalItem item={item} actorLabel={bot.name} onAnswer={onAnswerApproval} testIdPrefix="bot" />
     case 'notice':
       return (
         <div className={cx('og-chat__notice', item.tone === 'error' && 'og-chat__notice--error')} data-testid="bot-notice">

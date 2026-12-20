@@ -1,0 +1,659 @@
+import { promises as fs } from 'node:fs'
+import { createServer, type IncomingMessage, type Server } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, describe, expect, test } from 'vitest'
+import { cleanupFixtures, createFixture } from './fixture'
+import { AI_KEY, configureAi, launchApp, releaseDataFolder, waitFor, type LaunchedApp } from './harness'
+
+let app: LaunchedApp | null = null
+const cleanups: (() => Promise<void>)[] = []
+
+afterEach(async () => {
+  await app?.close()
+  app = null
+  while (cleanups.length > 0) {
+    await cleanups.pop()!().catch(() => undefined)
+  }
+  await cleanupFixtures()
+})
+
+const TOKEN = 'ghp_bots_opengit_e2e_token'
+
+interface AiMessage {
+  role: string
+  text: string
+}
+
+interface AiRequestInfo {
+  messages: AiMessage[]
+  lastUser: string
+  toolNames: string[]
+}
+
+type AiReply =
+  | string
+  | { type: 'tool_call'; id: string; name: string; args: Record<string, unknown> }
+
+function extractContentText(content: unknown): string {
+  if (typeof content === 'string') return content
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => (part && typeof part === 'object' && 'text' in part ? String((part as { text: unknown }).text) : ''))
+      .join('')
+  }
+  return ''
+}
+
+function sendSseReply(
+  res: import('node:http').ServerResponse,
+  model: string,
+  reply: AiReply,
+): void {
+  res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' })
+  const send = (chunk: unknown) => res.write(`data: ${JSON.stringify(chunk)}\n\n`)
+  if (typeof reply === 'string') {
+    send({ id: 'chatcmpl-1', object: 'chat.completion.chunk', created: 1, model, choices: [{ index: 0, delta: { role: 'assistant', content: reply }, finish_reason: null }] })
+    send({ id: 'chatcmpl-1', object: 'chat.completion.chunk', created: 1, model, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })
+  } else {
+    send({
+      id: 'chatcmpl-1',
+      object: 'chat.completion.chunk',
+      created: 1,
+      model,
+      choices: [
+        {
+          index: 0,
+          delta: {
+            role: 'assistant',
+            tool_calls: [{ index: 0, id: reply.id, type: 'function', function: { name: reply.name, arguments: JSON.stringify(reply.args) } }],
+          },
+          finish_reason: null,
+        },
+      ],
+    })
+    send({ id: 'chatcmpl-1', object: 'chat.completion.chunk', created: 1, model, choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] })
+  }
+  res.write('data: [DONE]\n\n')
+  res.end()
+}
+
+async function startMultiTurnAi(handler: (req: AiRequestInfo) => AiReply | Promise<AiReply>): Promise<{ url: string; close: () => Promise<void> }> {
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = []
+    req.on('data', (chunk: Buffer) => chunks.push(chunk))
+    req.on('end', () => {
+      void (async () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as {
+          model?: string
+          messages?: { role?: string; content?: unknown }[]
+          tools?: { function?: { name?: string } }[]
+        }
+        const messages: AiMessage[] = (body.messages ?? []).map((m) => ({
+          role: m.role ?? '',
+          text: extractContentText(m.content),
+        }))
+        const lastUser = [...messages].reverse().find((m) => m.role === 'user')?.text ?? ''
+        const toolNames = (body.tools ?? []).map((t) => t.function?.name ?? '').filter(Boolean)
+        const reply = await handler({ messages, lastUser, toolNames })
+        sendSseReply(res, body.model ?? 'stand-in', reply)
+      })().catch((error: unknown) => {
+        res.writeHead(500, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: { message: error instanceof Error ? error.message : String(error) } }))
+      })
+    })
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  return {
+    url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`,
+    close: () =>
+      new Promise<void>((resolve) => {
+        server.closeAllConnections()
+        server.close(() => resolve())
+      }),
+  }
+}
+
+async function readBody(req: IncomingMessage): Promise<string> {
+  const chunks: Buffer[] = []
+  for await (const chunk of req) chunks.push(chunk as Buffer)
+  return Buffer.concat(chunks).toString('utf8')
+}
+
+interface FakeGitHubState {
+  issues: Map<number, { number: number; title: string; body: string; state: string; labels: string[]; comments: { author: string; body: string }[] }>
+  mergedPrs: { number: number; method: string }[]
+  nextIssueNumber: number
+  prState: 'OPEN' | 'MERGED'
+}
+
+async function startFakeGitHub(): Promise<{ url: string; state: FakeGitHubState; close: () => Promise<void> }> {
+  const now = new Date().toISOString()
+  const state: FakeGitHubState = {
+    issues: new Map([
+      [
+        7,
+        {
+          number: 7,
+          title: 'Broken login button',
+          body: 'Clicking Sign In does nothing on Safari.',
+          state: 'OPEN',
+          labels: ['bug'],
+          comments: [{ author: 'linus', body: 'Reproduced locally.' }],
+        },
+      ],
+    ]),
+    mergedPrs: [],
+    nextIssueNumber: 8,
+    prState: 'OPEN',
+  }
+
+  const issueGraphql = (number: number) => {
+    const issue = state.issues.get(number)
+    if (!issue) return null
+    return {
+      number: issue.number,
+      title: issue.title,
+      state: issue.state,
+      stateReason: null,
+      author: { login: 'linus', avatarUrl: '' },
+      url: `https://github.com/octocat/demo/issues/${issue.number}`,
+      createdAt: now,
+      updatedAt: now,
+      labels: { nodes: issue.labels.map((name) => ({ name, color: 'd73a4a' })) },
+      assignees: { nodes: [{ login: 'ada', avatarUrl: '' }] },
+      body: issue.body,
+      bodyHTML: `<p>${issue.body}</p>`,
+      comments: {
+        nodes: issue.comments.map((c, idx) => ({
+          author: { login: c.author, avatarUrl: '' },
+          createdAt: now,
+          url: `https://github.com/octocat/demo/issues/${issue.number}#issuecomment-${idx + 1}`,
+          body: c.body,
+          bodyHTML: `<p>${c.body}</p>`,
+        })),
+      },
+    }
+  }
+
+  const prGraphql = (number: number) => ({
+    number,
+    title: 'Fix login handler',
+    state: state.prState,
+    isDraft: false,
+    author: { login: 'ada', avatarUrl: '' },
+    headRefName: 'fix/login',
+    headRefOid: '1'.repeat(40),
+    headRepository: { name: 'demo' },
+    headRepositoryOwner: { login: 'octocat' },
+    isCrossRepository: false,
+    baseRefName: 'main',
+    reviewDecision: 'APPROVED',
+    mergeable: 'MERGEABLE',
+    additions: 12,
+    deletions: 3,
+    changedFiles: 1,
+    createdAt: now,
+    updatedAt: now,
+    url: `https://github.com/octocat/demo/pull/${number}`,
+    body: 'Fixes issue #7.',
+    comments: { nodes: [] },
+    reviews: { nodes: [] },
+    reviewRequests: { nodes: [] },
+    assignees: { nodes: [] },
+    labels: { nodes: [{ name: 'bug' }] },
+    commits: {
+      nodes: [
+        {
+          commit: {
+            statusCheckRollup: {
+              contexts: {
+                nodes: [{ __typename: 'CheckRun', name: 'ci', status: 'COMPLETED', conclusion: 'SUCCESS', detailsUrl: '' }],
+              },
+            },
+          },
+        },
+      ],
+    },
+  })
+
+  const server: Server = createServer((req, res) => {
+    void (async () => {
+      const text = await readBody(req)
+      const url = req.url ?? ''
+      const method = req.method ?? 'GET'
+      const json = (status: number, value: unknown) => {
+        res.writeHead(status, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify(value))
+      }
+
+      const auth = String(req.headers.authorization ?? '')
+      if (auth !== `Bearer ${TOKEN}`) return json(401, { message: 'Bad credentials' })
+
+      const parsed = text.startsWith('{') ? (JSON.parse(text) as { query?: string; variables?: Record<string, unknown> } & Record<string, unknown>) : {}
+
+      if (url === '/user') return json(200, { login: 'ada' }, )
+      if (url === '/graphql' && method === 'POST') {
+        const query = parsed.query ?? ''
+        const num = Number(parsed.variables?.number ?? 0)
+        if (query.includes('pullRequest(number:')) {
+          return json(200, {
+            data: {
+              repository: {
+                mergeCommitAllowed: true,
+                squashMergeAllowed: true,
+                rebaseMergeAllowed: false,
+                pullRequest: prGraphql(num),
+              },
+            },
+          })
+        }
+        if (query.includes('issue(number:')) {
+          return json(200, { data: { repository: { issue: issueGraphql(num) } } })
+        }
+        return json(200, { data: { repository: { issues: { nodes: [...state.issues.keys()].map((n) => issueGraphql(n)) } } } })
+      }
+
+      if (url === '/repos/octocat/demo/issues' && method === 'POST') {
+        const num = state.nextIssueNumber++
+        state.issues.set(num, {
+          number: num,
+          title: String(parsed.title ?? ''),
+          body: String(parsed.body ?? ''),
+          state: 'OPEN',
+          labels: Array.isArray(parsed.labels) ? parsed.labels.map(String) : [],
+          comments: [],
+        })
+        return json(201, { number: num })
+      }
+
+      const commentMatch = /^\/repos\/octocat\/demo\/issues\/(\d+)\/comments$/.exec(url)
+      if (commentMatch && method === 'POST') {
+        const issue = state.issues.get(Number(commentMatch[1]))
+        if (!issue) return json(404, { message: 'Not found' })
+        issue.comments.push({ author: 'ada', body: String(parsed.body ?? '') })
+        return json(201, { id: issue.comments.length })
+      }
+
+      const patchIssueMatch = /^\/repos\/octocat\/demo\/issues\/(\d+)$/.exec(url)
+      if (patchIssueMatch && method === 'PATCH') {
+        const issue = state.issues.get(Number(patchIssueMatch[1]))
+        if (!issue) return json(404, { message: 'Not found' })
+        if (Array.isArray(parsed.labels)) issue.labels = parsed.labels.map(String)
+        if (typeof parsed.state === 'string') issue.state = parsed.state.toUpperCase()
+        return json(200, { number: issue.number })
+      }
+
+      const mergeMatch = /^\/repos\/octocat\/demo\/pulls\/(\d+)\/merge$/.exec(url)
+      if (mergeMatch && method === 'PUT') {
+        const num = Number(mergeMatch[1])
+        const mergeMethod = String(parsed.merge_method ?? 'merge')
+        state.mergedPrs.push({ number: num, method: mergeMethod })
+        state.prState = 'MERGED'
+        return json(200, { merged: true, sha: '9'.repeat(40) })
+      }
+
+      return json(404, { message: `Unhandled fake GitHub route: ${method} ${url}` })
+    })().catch((error: unknown) => {
+      res.writeHead(500, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ message: error instanceof Error ? error.message : String(error) }))
+    })
+  })
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  return {
+    url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+    state,
+    close: () =>
+      new Promise<void>((resolve) => {
+        server.closeAllConnections()
+        server.close(() => resolve())
+      }),
+  }
+}
+
+async function createBot(page: LaunchedApp['page'], name: string, instructions: string): Promise<void> {
+  await page.getByTestId('toolbar-bots').click()
+  await page.getByTestId('bots-pane').waitFor()
+  await page.getByTestId('bots-new').click()
+  const dialog = page.getByRole('dialog', { name: 'New bot' })
+  await dialog.waitFor()
+  await dialog.getByLabel('Name').fill(name)
+  await dialog.getByLabel('Instructions').fill(instructions)
+  await dialog.getByRole('button', { name: 'Create bot' }).click()
+  await page.getByTestId('bot-chat-title').getByText(name).waitFor()
+}
+
+describe('Bots OpenGit read and action tools E2E', () => {
+  test('read tools return real repository, git, and fake GitHub issue data without prompting', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# opengit bot demo\n')
+      f.commit('Initial demo commit', '2026-11-01T10:00:00Z')
+      f.git(['remote', 'add', 'origin', 'https://github.com/octocat/demo.git'])
+      f.git(['checkout', '-q', '-b', 'feature/alpha'])
+      await f.write('alpha.txt', 'alpha value\n')
+      f.commit('Add alpha feature', '2026-11-02T10:00:00Z')
+      f.git(['tag', '-a', 'v0.1.0', '-m', 'Alpha release'])
+      f.git(['checkout', '-q', 'main'])
+      await f.write('dirty.md', 'pending edits\n')
+    })
+    const fakeGh = await startFakeGitHub()
+    cleanups.push(() => fakeGh.close())
+
+    const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-bots-read-e2e-'))
+    cleanups.push(() => fs.rm(userDataDir, { recursive: true, force: true }))
+
+    const toolOutputs: Record<string, string> = {}
+    let step = 0
+    let seq = 0
+    const queue: { name: string; args: Record<string, unknown> }[] = [
+      { name: 'list_repositories', args: {} },
+      { name: 'git_status', args: { repoPath: fixture.dir } },
+      { name: 'git_list_branches', args: { repoPath: fixture.dir } },
+      { name: 'git_list_tags', args: { repoPath: fixture.dir } },
+      { name: 'git_search_history', args: { repoPath: fixture.dir, rev: 'feature/alpha', query: 'alpha' } },
+      { name: 'git_show_commit', args: { repoPath: fixture.dir, rev: 'feature/alpha' } },
+      { name: 'view_issue', args: { repoPath: fixture.dir, issue: 7 } },
+    ]
+    let lastCalled = ''
+
+    const endpoint = await startMultiTurnAi((req) => {
+      const last = req.messages.at(-1)
+      if (last?.role === 'tool' && lastCalled) {
+        toolOutputs[lastCalled] = last.text
+      }
+      if (step < queue.length) {
+        const next = queue[step++]!
+        lastCalled = next.name
+        return { type: 'tool_call', id: `read-${++seq}`, name: next.name, args: next.args }
+      }
+      return 'All read inspections completed.'
+    })
+    cleanups.push(() => endpoint.close())
+
+    app = await launchApp({
+      openPath: fixture.dir,
+      userDataDir,
+      env: { OPENGIT_GITHUB_API_URL: fakeGh.url },
+    })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.evaluate(
+      async ({ token }) => {
+        const res = await window.opengit.invoke('github.signInWithToken', [{ host: 'github.com', token }])
+        if (!res.ok) throw new Error(res.error.message)
+      },
+      { token: TOKEN },
+    )
+    await configureAi(page, endpoint.url, 'stand-in', 'openai', AI_KEY)
+
+    await createBot(page, 'Inspector Bot', 'Inspect repositories and issues.')
+    await page.getByTestId('bot-input').fill('Inspect the repo and issue #7')
+    await page.getByTestId('bot-input').press('Enter')
+    await page.getByTestId('bot-message-assistant').filter({ hasText: 'All read inspections completed.' }).waitFor()
+
+    expect(await page.getByTestId('bot-approval').count()).toBe(0)
+    expect(toolOutputs.list_repositories).toContain(fixture.dir)
+    expect(toolOutputs.git_status).toContain('dirty.md')
+    expect(toolOutputs.git_list_branches).toContain('feature/alpha')
+    expect(toolOutputs.git_list_tags).toContain('v0.1.0')
+    expect(toolOutputs.git_search_history).toContain('Add alpha feature')
+    expect(toolOutputs.git_show_commit).toContain('+alpha value')
+    expect(toolOutputs.view_issue).toContain('Broken login button')
+    expect(toolOutputs.view_issue).toContain('Reproduced locally.')
+
+    // Tool call chips visibly attribute each call to the originating bot.
+    const actors = await page.getByTestId('bot-tool-actor').allInnerTexts()
+    expect(actors.length).toBe(queue.length)
+    expect(actors.every((text) => text === 'Inspector Bot')).toBe(true)
+  })
+
+  test('gates opengit-action tools behind approval in ask and full modes, persists always per bot across restart, and records scope:bot activity', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# actions demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+      f.git(['remote', 'add', 'origin', 'https://github.com/octocat/demo.git'])
+    })
+    const fakeGh = await startFakeGitHub()
+    cleanups.push(() => fakeGh.close())
+
+    const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-bots-actions-e2e-'))
+    cleanups.push(() => fs.rm(userDataDir, { recursive: true, force: true }))
+
+    let callSeq = 0
+    const endpoint = await startMultiTurnAi((req) => {
+      const last = req.messages.at(-1)
+      if (last?.role === 'tool') {
+        if (last.text.includes('did not allow')) return `DENIED:${req.lastUser}`
+        return `OK:${req.lastUser}:${last.text.replace(/\s+/g, ' ').slice(0, 80)}`
+      }
+      if (req.lastUser.startsWith('COMMENT:')) {
+        return {
+          type: 'tool_call',
+          id: `act-${++callSeq}`,
+          name: 'comment_on_issue',
+          args: { repoPath: fixture.dir, issue: 7, body: req.lastUser.slice('COMMENT:'.length) },
+        }
+      }
+      if (req.lastUser.startsWith('LABEL:')) {
+        return {
+          type: 'tool_call',
+          id: `act-${++callSeq}`,
+          name: 'label_issue',
+          args: { repoPath: fixture.dir, issue: 7, add: [req.lastUser.slice('LABEL:'.length)] },
+        }
+      }
+      if (req.lastUser.startsWith('CREATE:')) {
+        return {
+          type: 'tool_call',
+          id: `act-${++callSeq}`,
+          name: 'create_issue',
+          args: { repoPath: fixture.dir, title: req.lastUser.slice('CREATE:'.length), body: 'Opened by bot.' },
+        }
+      }
+      if (req.lastUser === 'MERGE_PR') {
+        return {
+          type: 'tool_call',
+          id: `act-${++callSeq}`,
+          name: 'merge_pull_request',
+          args: { repoPath: fixture.dir, number: 12, method: 'squash' },
+        }
+      }
+      if (req.lastUser === 'OPEN_README') {
+        return {
+          type: 'tool_call',
+          id: `act-${++callSeq}`,
+          name: 'open_file_in_editor',
+          args: { repoPath: fixture.dir, filePath: 'README.md' },
+        }
+      }
+      return 'Done.'
+    })
+    cleanups.push(() => endpoint.close())
+
+    app = await launchApp({
+      openPath: fixture.dir,
+      userDataDir,
+      env: { OPENGIT_GITHUB_API_URL: fakeGh.url },
+    })
+    let { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.evaluate(
+      async ({ token }) => {
+        const res = await window.opengit.invoke('github.signInWithToken', [{ host: 'github.com', token }])
+        if (!res.ok) throw new Error(res.error.message)
+      },
+      { token: TOKEN },
+    )
+    await configureAi(page, endpoint.url, 'stand-in', 'openai', AI_KEY)
+
+    await createBot(page, 'Release Bot', 'Help manage issues and PRs.')
+
+    // 1. Deny blocks comment_on_issue and approval card names the bot.
+    await page.getByTestId('bot-input').fill('COMMENT:should-not-post')
+    await page.getByTestId('bot-input').press('Enter')
+    const approvalCard = page.getByTestId('bot-approval')
+    await approvalCard.waitFor()
+    expect(await approvalCard.textContent()).toContain('Allow Release Bot to run this?')
+    await page.getByTestId('bot-deny').click()
+    await page.getByTestId('bot-message-assistant').filter({ hasText: 'DENIED:COMMENT:should-not-post' }).waitFor()
+    expect(fakeGh.state.issues.get(7)!.comments.some((c) => c.body === 'should-not-post')).toBe(false)
+
+    // 2. Switching bot to Full access does NOT bypass opengit-action approval in v1.
+    await page.getByRole('radio', { name: 'Full access', exact: true }).click()
+    await page.getByTestId('bot-input').fill('COMMENT:posted-after-allow')
+    await page.getByTestId('bot-input').press('Enter')
+    await page.getByTestId('bot-approval').waitFor()
+    await page.getByTestId('bot-allow').click()
+    await page.getByTestId('bot-message-assistant').filter({ hasText: 'OK:COMMENT:posted-after-allow' }).waitFor()
+    expect(fakeGh.state.issues.get(7)!.comments.some((c) => c.body === 'posted-after-allow')).toBe(true)
+
+    // 3. "Always allow label_issue" skips subsequent prompts.
+    await page.getByTestId('bot-input').fill('LABEL:triaged')
+    await page.getByTestId('bot-input').press('Enter')
+    await page.getByTestId('bot-approval').waitFor()
+    await page.getByTestId('bot-allow-always').click()
+    await page.getByTestId('bot-message-assistant').filter({ hasText: 'OK:LABEL:triaged' }).waitFor()
+    expect(fakeGh.state.issues.get(7)!.labels).toContain('triaged')
+
+    await page.getByTestId('bot-input').fill('LABEL:priority')
+    await page.getByTestId('bot-input').press('Enter')
+    await page.getByTestId('bot-message-assistant').filter({ hasText: 'OK:LABEL:priority' }).waitFor()
+    expect(await page.getByTestId('bot-approval').count()).toBe(0)
+    expect(fakeGh.state.issues.get(7)!.labels).toContain('priority')
+
+    // 4. Create issue, merge PR, and open file in editor (all gated).
+    await page.getByTestId('bot-input').fill('CREATE:Bot follow-up')
+    await page.getByTestId('bot-input').press('Enter')
+    await page.getByTestId('bot-approval').waitFor()
+    await page.getByTestId('bot-allow').click()
+    await page.getByTestId('bot-message-assistant').filter({ hasText: 'OK:CREATE:Bot follow-up' }).waitFor()
+    expect(fakeGh.state.issues.get(8)?.title).toBe('Bot follow-up')
+
+    await page.getByTestId('bot-input').fill('MERGE_PR')
+    await page.getByTestId('bot-input').press('Enter')
+    await page.getByTestId('bot-approval').waitFor()
+    await page.getByTestId('bot-allow').click()
+    await page.getByTestId('bot-message-assistant').filter({ hasText: 'OK:MERGE_PR' }).waitFor()
+    expect(fakeGh.state.mergedPrs).toEqual([{ number: 12, method: 'squash' }])
+
+    await page.getByTestId('bot-input').fill('OPEN_README')
+    await page.getByTestId('bot-input').press('Enter')
+    await page.getByTestId('bot-approval').waitFor()
+    await page.getByTestId('bot-allow').click()
+    await page.getByTestId('bot-message-assistant').filter({ hasText: 'OK:OPEN_README' }).waitFor()
+    const openedPaths = await fs.readFile(path.join(userDataDir, 'opened-paths.txt'), 'utf8')
+    expect(openedPaths).toContain(path.join(await fs.realpath(fixture.dir), 'README.md'))
+
+    // 5. Activity log -> Bots shows executed actions with bot attribution and omits denied call.
+    await page.getByRole('button', { name: 'Activity log', exact: true }).click()
+    await page.getByTestId('activity-view').waitFor()
+    await page.getByRole('radio', { name: 'Bots', exact: true }).click()
+    await expect.poll(() => page.getByTestId('activity-entry').count()).toBeGreaterThanOrEqual(5)
+    const activityText = (await page.getByTestId('activity-entry').allInnerTexts()).join('\n')
+    expect(activityText).toContain('Bot (Release Bot): Comment on issue')
+    expect(activityText).toContain('Bot (Release Bot): Label issue')
+    expect(activityText).toContain('Bot (Release Bot): Create issue')
+    expect(activityText).toContain('Bot (Release Bot): Merge pull request')
+    expect(activityText).toContain('Bot (Release Bot): Open file in editor')
+    expect(activityText).not.toContain('should-not-post')
+
+    // 6. Restart Electron -> "always" grant for label_issue persists.
+    await app.close()
+    app = null
+    await releaseDataFolder(userDataDir)
+
+    app = await launchApp({
+      openPath: fixture.dir,
+      userDataDir,
+      env: { OPENGIT_GITHUB_API_URL: fakeGh.url },
+    })
+    page = app.page
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('toolbar-bots').click()
+    await page.getByTestId('bot-row').filter({ hasText: 'Release Bot' }).click()
+    await page.getByTestId('bot-chat-title').getByText('Release Bot').waitFor()
+
+    await page.getByTestId('bot-input').fill('LABEL:after-restart')
+    await page.getByTestId('bot-input').press('Enter')
+    await page.getByTestId('bot-message-assistant').filter({ hasText: 'OK:LABEL:after-restart' }).waitFor()
+    expect(await page.getByTestId('bot-approval').count()).toBe(0)
+    expect(fakeGh.state.issues.get(7)!.labels).toContain('after-restart')
+  })
+
+  test('bot commits carry the active profile git identity', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# identity demo\n')
+      f.commit('Seed commit', '2026-11-01T10:00:00Z')
+      await f.write('bot-note.txt', 'hello from bot\n')
+    })
+    const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-bots-identity-e2e-'))
+    cleanups.push(() => fs.rm(userDataDir, { recursive: true, force: true }))
+
+    await fs.writeFile(
+      path.join(userDataDir, 'profiles.json'),
+      JSON.stringify(
+        [
+          {
+            id: 'default',
+            name: 'Work Profile',
+            authorName: 'Profile Bot Author',
+            email: 'profile-bot-author@example.com',
+            syncGitconfig: false,
+          },
+        ],
+        null,
+        2,
+      ),
+      'utf8',
+    )
+
+    let stageDone = false
+    let commitDone = false
+    const endpoint = await startMultiTurnAi((req) => {
+      const last = req.messages.at(-1)
+      if (req.lastUser.includes('Stage and commit bot-note.txt')) {
+        if (!stageDone) {
+          stageDone = true
+          return { type: 'tool_call', id: 'git-stage-1', name: 'git_stage', args: { repoPath: fixture.dir, paths: ['bot-note.txt'] } }
+        }
+        if (!commitDone && last?.role === 'tool') {
+          commitDone = true
+          return { type: 'tool_call', id: 'git-commit-1', name: 'git_commit', args: { repoPath: fixture.dir, message: 'Add bot note' } }
+        }
+        return `Commit completed: ${last?.text ?? ''}`
+      }
+      return 'Ready.'
+    })
+    cleanups.push(() => endpoint.close())
+
+    app = await launchApp({ openPath: fixture.dir, userDataDir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await configureAi(page, endpoint.url, 'stand-in', 'openai', AI_KEY)
+
+    await createBot(page, 'Commit Bot', 'Stage and commit changes when approved.')
+    await page.getByTestId('bot-input').fill('Stage and commit bot-note.txt')
+    await page.getByTestId('bot-input').press('Enter')
+
+    // Approve git_stage, then approve git_commit.
+    await page.getByTestId('bot-approval').waitFor()
+    await page.getByTestId('bot-allow').click()
+    await waitFor(
+      async () => page.getByTestId('bot-approval').count(),
+      (count) => count === 1,
+      'git_commit approval card',
+      15_000,
+    )
+    await page.getByTestId('bot-allow').click()
+    const reply = page.getByTestId('bot-message-assistant').filter({ hasText: 'Commit completed:' })
+    await reply.waitFor()
+    const replyText = await reply.innerText()
+    expect(replyText).toContain('Profile Bot Author')
+    expect(replyText).toContain('profile-bot-author@example.com')
+
+    const headIdentity = fixture.git(['log', '-1', '--format=%an|%ae|%cn|%ce|%s']).trim()
+    expect(headIdentity).toBe('Profile Bot Author|profile-bot-author@example.com|Profile Bot Author|profile-bot-author@example.com|Add bot note')
+  })
+})

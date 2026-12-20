@@ -315,9 +315,8 @@ export function createAppApi(context: AppApiContext): AppApi {
     async openInEditor(repoPath, filePath, editorId): Promise<void> {
       const target = filePath ? path.resolve(repoPath, filePath) : repoPath
       if (!editorId) {
-        // No editor chosen: hand the file, or the repository folder, to the OS.
-        const error = await shell.openPath(target)
-        if (error) throw new Error(error)
+        // No editor chosen: hand the file, or the repository folder, to the OS (or test log).
+        await api.openPath(target)
         return
       }
       await openInEditor(repoPath, filePath, editorId)

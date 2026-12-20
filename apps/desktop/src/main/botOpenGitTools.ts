@@ -1,0 +1,1710 @@
+/**
+ * OpenGit action and inspection tools for Bots, registered into `BotToolRegistry`:
+ *
+ * Read tools (`category: 'opengit-read'`, allowed by default, read-only safe):
+ * - `list_repositories`: open/known repositories with paths, aliases, and status.
+ * - `git_status`: working tree status, branch/HEAD/upstream, and in-progress operation.
+ * - `git_show_commit`: commit metadata and bounded changed files/diff patch.
+ * - `git_list_branches`: local (and optionally remote) branches with tracking info.
+ * - `git_list_tags`: tags with target SHA, annotation metadata, and message.
+ * - `git_search_history`: search/log commits (by query, author, path, rev, limit).
+ * - `view_issue`: view an issue/work item via GitHub, GitLab, Azure DevOps, or Jira.
+ * - `list_issues`: list/search issues/work items via the connected forge integration.
+ * - `view_pull_request`: view a GitHub pull request with checks, reviews, and merge methods.
+ *
+ * Action tools (`category: 'opengit-action'`, approval required in v1, mutating):
+ * - `create_issue`: create an issue/work item on GitHub, GitLab, Azure DevOps, or Jira.
+ * - `comment_on_issue`: post a comment on an issue/work item.
+ * - `label_issue`: set, add, or remove labels/tags on an issue/work item.
+ * - `merge_pull_request`: merge a GitHub pull request.
+ * - `git_stage`: stage specific paths or all changes in a repository.
+ * - `git_commit`: commit staged changes using the active profile's git identity.
+ * - `open_file_in_editor`: open a repository or contained file in the configured editor.
+ */
+import { existsSync, realpathSync } from 'node:fs'
+import path from 'node:path'
+import type { Branch, Commit, FileDiff, Tag, WorkingTreeStatus } from '@opengit/core'
+import type { AppApi, AzureApi, GitApi, GitHubApi, GitLabApi, JiraApi } from '../shared/api'
+import { mergeRequestQuery } from '../shared/gitlab'
+import { OWN_OPEN_WORK_ITEMS, workItemQuery } from '../shared/jira'
+import { repoAliasFor } from '../shared/settings'
+import type { Issue, IssueDetails, MergeMethod, PullRequestDetails } from '../shared/types'
+import { BotToolRegistry, type BotTool, type BotToolContext, type BotToolResult } from './botToolRegistry'
+import type { RepoManager } from './repos'
+
+export const OPENGIT_READ_TOOL_NAMES: readonly string[] = [
+  'list_repositories',
+  'git_status',
+  'git_show_commit',
+  'git_list_branches',
+  'git_list_tags',
+  'git_search_history',
+  'view_issue',
+  'list_issues',
+  'view_pull_request',
+]
+
+export const OPENGIT_ACTION_TOOL_NAMES: readonly string[] = [
+  'create_issue',
+  'comment_on_issue',
+  'label_issue',
+  'merge_pull_request',
+  'git_stage',
+  'git_commit',
+  'open_file_in_editor',
+]
+
+export const OPENGIT_ISSUE_PROVIDERS = ['github', 'gitlab', 'azure', 'jira'] as const
+export type OpenGitIssueProvider = (typeof OPENGIT_ISSUE_PROVIDERS)[number]
+
+const JIRA_KEY_RE = /^[A-Z][A-Z0-9_]+-\d+$/i
+const MAX_OUTPUT_BYTES = 24_576
+const MAX_OUTPUT_LINES = 300
+
+export interface CreateOpenGitBotToolsOptions {
+  repos: Pick<RepoManager, 'inspect' | 'resolve' | 'watchedPaths'>
+  git: Pick<
+    GitApi,
+    | 'status'
+    | 'operation'
+    | 'commit'
+    | 'diffCommit'
+    | 'branches'
+    | 'tags'
+    | 'log'
+    | 'searchCommits'
+    | 'fileHistory'
+    | 'stage'
+    | 'stageAll'
+    | 'commitChanges'
+    | 'identity'
+  >
+  app: Pick<AppApi, 'getOpenTabs' | 'getRecentRepos' | 'getFavorites' | 'getWorkspaces' | 'getSettings' | 'openInEditor'>
+  github?: Pick<
+    GitHubApi,
+    'connection' | 'listIssues' | 'viewIssue' | 'createIssue' | 'commentOnIssue' | 'updateIssue' | 'viewPullRequest' | 'mergePullRequest'
+  >
+  gitlab?: Pick<GitLabApi, 'connection' | 'listIssues' | 'viewIssue' | 'createIssue' | 'commentOnIssue' | 'updateIssue'>
+  azure?: Pick<AzureApi, 'connection' | 'listIssues' | 'viewIssue' | 'createIssue' | 'commentOnIssue' | 'updateIssue'>
+  jira?: Pick<JiraApi, 'connection' | 'listWorkItems' | 'viewWorkItem' | 'createWorkItem' | 'commentOnWorkItem' | 'updateWorkItem'>
+}
+
+function asRecord(args: unknown): Record<string, unknown> {
+  return args && typeof args === 'object' ? (args as Record<string, unknown>) : {}
+}
+
+function stringParam(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  return trimmed ? trimmed : undefined
+}
+
+function stringArrayParam(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const items = value
+    .filter((entry): entry is string => typeof entry === 'string')
+    .map((entry) => entry.trim())
+    .filter(Boolean)
+  return items
+}
+
+function clampInt(value: unknown, fallback: number, min: number, max: number): number {
+  let parsed: number | undefined
+  if (typeof value === 'number' && Number.isFinite(value)) parsed = Math.floor(value)
+  else if (typeof value === 'string' && value.trim()) {
+    const n = Number(value.trim())
+    if (Number.isFinite(n)) parsed = Math.floor(n)
+  }
+  if (parsed === undefined) return fallback
+  return Math.max(min, Math.min(max, parsed))
+}
+
+function parseIssueProvider(value: unknown): { ok: true; provider?: OpenGitIssueProvider } | { ok: false; error: string } {
+  const raw = stringParam(value)?.toLowerCase()
+  if (!raw) return { ok: true }
+  if ((OPENGIT_ISSUE_PROVIDERS as readonly string[]).includes(raw)) {
+    return { ok: true, provider: raw as OpenGitIssueProvider }
+  }
+  return {
+    ok: false,
+    error: `Unsupported issue provider "${raw}". Expected one of: ${OPENGIT_ISSUE_PROVIDERS.join(', ')}.`,
+  }
+}
+
+function parsePositiveInt(value: unknown): number | null {
+  if (typeof value === 'number') {
+    return Number.isInteger(value) && value > 0 ? value : null
+  }
+  if (typeof value === 'string') {
+    const cleaned = value.trim().replace(/^#/, '')
+    if (!/^\d+$/.test(cleaned)) return null
+    const parsed = Number.parseInt(cleaned, 10)
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null
+  }
+  return null
+}
+
+function normalizePathKey(target: string): string {
+  const resolved = path.resolve(target)
+  const stripped = resolved.length > 1 && resolved.endsWith(path.sep) ? resolved.slice(0, -1) : resolved
+  return process.platform === 'win32' ? stripped.toLowerCase() : stripped
+}
+
+function canonicalizeExistingOrAncestor(target: string): string {
+  const resolved = path.resolve(target)
+  try {
+    return realpathSync(resolved)
+  } catch {
+    const tail: string[] = []
+    let cursor = resolved
+    while (true) {
+      const parent = path.dirname(cursor)
+      if (parent === cursor) return resolved
+      tail.unshift(path.basename(cursor))
+      cursor = parent
+      try {
+        return path.join(realpathSync(cursor), ...tail)
+      } catch {
+        // Keep walking upward until an existing ancestor is found.
+      }
+    }
+  }
+}
+
+function isInsideRoot(candidate: string, root: string): boolean {
+  const normCandidate = normalizePathKey(candidate)
+  const normRoot = normalizePathKey(root)
+  if (normCandidate === normRoot) return true
+  const prefix = normRoot.endsWith(path.sep) ? normRoot : `${normRoot}${path.sep}`
+  return normCandidate.startsWith(prefix)
+}
+
+function truncateText(text: string, maxLines = MAX_OUTPUT_LINES, maxBytes = MAX_OUTPUT_BYTES): { text: string; truncated: boolean } {
+  const lines = text.split('\n')
+  let truncated = false
+  let output = text
+  if (lines.length > maxLines) {
+    output = lines.slice(0, maxLines).join('\n')
+    truncated = true
+  }
+  if (Buffer.byteLength(output, 'utf8') > maxBytes) {
+    output = output.slice(0, maxBytes)
+    // Avoid slicing inside a trailing multi-byte sequence when Buffer length exceeded limit.
+    while (Buffer.byteLength(output, 'utf8') > maxBytes && output.length > 0) {
+      output = output.slice(0, Math.floor(output.length * 0.9))
+    }
+    truncated = true
+  }
+  return truncated ? { text: `${output}\n\n[truncated]`, truncated: true } : { text: output, truncated: false }
+}
+
+function errorResult(message: string, details: Record<string, unknown> = {}): BotToolResult {
+  return {
+    text: message,
+    details: { error: true, ...details },
+    isError: true,
+  }
+}
+
+function abortedResult(): BotToolResult {
+  return {
+    text: 'Aborted.',
+    details: { aborted: true },
+  }
+}
+
+function formatDateIso(epochMs: number | undefined): string {
+  if (typeof epochMs !== 'number' || !Number.isFinite(epochMs) || epochMs <= 0) return ''
+  return new Date(epochMs).toISOString()
+}
+
+function formatIssueRef(issue: Pick<Issue, 'number' | 'key'>): string {
+  return issue.key ? issue.key : `#${issue.number}`
+}
+
+function formatIssueSummaryLine(issue: Issue): string {
+  const ref = formatIssueRef(issue)
+  const labels = issue.labels.length > 0 ? ` [${issue.labels.join(', ')}]` : ''
+  const assignees = issue.assignees.length > 0 ? ` (@${issue.assignees.join(', @')})` : ''
+  return `- ${ref} (${issue.state}) ${issue.title}${labels}${assignees}`
+}
+
+function formatIssueDetails(provider: OpenGitIssueProvider, issue: IssueDetails): string {
+  const ref = formatIssueRef(issue)
+  const stateLabel = issue.statusName ? `${issue.state} (${issue.statusName})` : issue.stateReason ? `${issue.state} (${issue.stateReason})` : issue.state
+  const lines: string[] = [`${provider.toUpperCase()} issue ${ref}: ${issue.title}`, `State: ${stateLabel}`]
+  if (issue.author) lines.push(`Author: ${issue.author}`)
+  if (issue.labels.length > 0) lines.push(`Labels: ${issue.labels.join(', ')}`)
+  if (issue.assignees.length > 0) lines.push(`Assignees: ${issue.assignees.join(', ')}`)
+  if (issue.url) lines.push(`URL: ${issue.url}`)
+  const updated = formatDateIso(issue.updatedAt)
+  if (updated) lines.push(`Updated: ${updated}`)
+  lines.push('', issue.body.trim() ? issue.body.trim() : '(no description)')
+
+  if (issue.commentsUnavailable) {
+    lines.push('', `Comments unavailable: ${issue.commentsUnavailable}`)
+  } else if (issue.comments.length > 0) {
+    lines.push('', `Comments (${issue.comments.length}):`)
+    for (const comment of issue.comments) {
+      const when = formatDateIso(comment.createdAt)
+      lines.push(`- ${comment.author || 'unknown'}${when ? ` (${when})` : ''}: ${comment.body.trim()}`)
+    }
+  } else {
+    lines.push('', 'Comments: none')
+  }
+
+  return truncateText(lines.join('\n')).text
+}
+
+function formatPullRequestDetails(pr: PullRequestDetails): string {
+  const stateLabel = pr.draft ? `${pr.state} (draft)` : pr.state
+  const lines: string[] = [
+    `GitHub PR #${pr.number}: ${pr.title}`,
+    `State: ${stateLabel}`,
+    `Branches: ${pr.head.ref} -> ${pr.base.ref}`,
+    `Author: ${pr.author}`,
+    `Mergeable: ${pr.mergeable}${pr.reviewDecision ? ` | Review: ${pr.reviewDecision}` : ''} | Checks: ${pr.checks}`,
+    `Changes: +${pr.additions} -${pr.deletions} across ${pr.changedFiles} ${pr.changedFiles === 1 ? 'file' : 'files'}`,
+  ]
+  if (pr.mergeMethods.length > 0) lines.push(`Allowed merge methods: ${pr.mergeMethods.join(', ')}`)
+  if (pr.labels.length > 0) lines.push(`Labels: ${pr.labels.join(', ')}`)
+  if (pr.assignees.length > 0) lines.push(`Assignees: ${pr.assignees.join(', ')}`)
+  if (pr.requestedReviewers.length > 0) lines.push(`Requested reviewers: ${pr.requestedReviewers.join(', ')}`)
+  if (pr.url) lines.push(`URL: ${pr.url}`)
+  lines.push('', pr.body.trim() ? pr.body.trim() : '(no description)')
+
+  if (pr.checkRuns.length > 0) {
+    lines.push('', `Checks (${pr.checkRuns.length}):`)
+    for (const check of pr.checkRuns) {
+      lines.push(`- [${check.status}] ${check.name}`)
+    }
+  }
+  if (pr.reviews.length > 0) {
+    lines.push('', `Reviews (${pr.reviews.length}):`)
+    for (const review of pr.reviews.slice(-10)) {
+      lines.push(`- ${review.author} [${review.state}]${review.body.trim() ? `: ${review.body.trim()}` : ''}`)
+    }
+  }
+  if (pr.comments.length > 0) {
+    lines.push('', `Comments (${pr.comments.length}):`)
+    for (const comment of pr.comments.slice(-10)) {
+      lines.push(`- ${comment.author}: ${comment.body.trim()}`)
+    }
+  }
+
+  return truncateText(lines.join('\n')).text
+}
+
+function formatCommitLine(commit: Commit): string {
+  const shortSha = commit.sha.slice(0, 7)
+  const date = formatDateIso(commit.authorDate).slice(0, 10)
+  return `- ${shortSha} ${date} ${commit.author.name} <${commit.author.email}>: ${commit.summary}`
+}
+
+function formatStatus(repoPath: string, status: WorkingTreeStatus, operation: { type: string } | null): string {
+  const headText =
+    status.head.type === 'branch'
+      ? `branch ${status.head.name} (${status.head.sha.slice(0, 7)})`
+      : status.head.type === 'unborn'
+        ? `unborn branch ${status.head.name}`
+        : `detached HEAD at ${status.head.sha.slice(0, 7)}`
+  const lines: string[] = [`Repository: ${repoPath}`, `HEAD: ${headText}`]
+  if (status.branch?.upstream) {
+    const tracking = status.branch.gone
+      ? `${status.branch.upstream} (gone)`
+      : `${status.branch.upstream} (ahead ${status.branch.ahead}, behind ${status.branch.behind})`
+    lines.push(`Tracking: ${tracking}`)
+  }
+  if (operation) lines.push(`In-progress operation: ${operation.type}`)
+  if (status.clean) {
+    lines.push('Working tree clean.')
+    return lines.join('\n')
+  }
+
+  lines.push(
+    `Changes: ${status.stagedCount} staged, ${status.unstagedCount} unstaged, ${status.untrackedCount} untracked, ${status.conflictCount} conflicted`,
+  )
+
+  const conflicted = status.files.filter((f) => f.conflicted)
+  const staged = status.files.filter((f) => f.staged && !f.conflicted)
+  const unstaged = status.files.filter((f) => f.unstaged && !f.untracked && !f.conflicted)
+  const untracked = status.files.filter((f) => f.untracked)
+
+  const appendSection = (title: string, files: typeof status.files) => {
+    if (files.length === 0) return
+    lines.push('', `${title} (${files.length}):`)
+    for (const file of files) {
+      const renamed = file.originalPath ? `${file.originalPath} -> ${file.path}` : file.path
+      lines.push(`- [${file.kind}] ${renamed}`)
+    }
+  }
+  appendSection('Conflicted', conflicted)
+  appendSection('Staged', staged)
+  appendSection('Unstaged', unstaged)
+  appendSection('Untracked', untracked)
+
+  return truncateText(lines.join('\n')).text
+}
+
+function formatDiffs(diffs: readonly FileDiff[]): string {
+  const lines: string[] = []
+  if (diffs.length === 0) return '(no file changes)'
+  lines.push(`Files changed (${diffs.length}):`)
+  for (const file of diffs) {
+    const name = file.oldPath && file.oldPath !== file.path ? `${file.oldPath} -> ${file.path}` : file.path
+    lines.push(`- [${file.status}] ${name} (+${file.additions} -${file.deletions})${file.binary ? ' (binary)' : ''}`)
+  }
+  for (const file of diffs) {
+    if (file.binary || file.hunks.length === 0) continue
+    lines.push('', `diff --git a/${file.oldPath || file.path} b/${file.path}`)
+    for (const hunk of file.hunks) {
+      const header = hunk.section ? ` ${hunk.section}` : ''
+      lines.push(`@@ -${hunk.oldStart},${hunk.oldLines} +${hunk.newStart},${hunk.newLines} @@${header}`)
+      for (const line of hunk.lines) {
+        const prefix = line.type === 'insert' ? '+' : line.type === 'delete' ? '-' : ' '
+        lines.push(`${prefix}${line.text}`)
+      }
+    }
+  }
+  return lines.join('\n')
+}
+
+function formatBranchLine(branch: Branch): string {
+  const current = branch.isCurrent ? '* ' : '  '
+  const shortSha = branch.sha.slice(0, 7)
+  const upstream = branch.upstream
+    ? branch.gone
+      ? ` -> ${branch.upstream} [gone]`
+      : ` -> ${branch.upstream} [ahead ${branch.ahead}, behind ${branch.behind}]`
+    : ''
+  return `${current}${branch.name} (${shortSha})${upstream}`
+}
+
+function formatTagLine(tag: Tag): string {
+  const kind = tag.annotated ? 'annotated' : 'lightweight'
+  const date = formatDateIso(tag.date).slice(0, 10)
+  const tagger = tag.tagger ? ` by ${tag.tagger.name}` : ''
+  const msg = tag.message?.trim() ? ` — ${tag.message.trim().split('\n')[0]}` : ''
+  return `- ${tag.name} (${tag.sha.slice(0, 7)}, ${kind}${date ? `, ${date}` : ''}${tagger})${msg}`
+}
+
+function mergeLabels(existing: readonly string[], add: readonly string[], remove: readonly string[]): string[] {
+  const removeLower = new Set(remove.map((item) => item.toLowerCase()))
+  const next: string[] = []
+  const seenLower = new Set<string>()
+
+  for (const label of existing) {
+    const trimmed = label.trim()
+    const key = trimmed.toLowerCase()
+    if (!trimmed || removeLower.has(key) || seenLower.has(key)) continue
+    seenLower.add(key)
+    next.push(trimmed)
+  }
+  for (const label of add) {
+    const trimmed = label.trim()
+    const key = trimmed.toLowerCase()
+    if (!trimmed || seenLower.has(key)) continue
+    seenLower.add(key)
+    next.push(trimmed)
+  }
+  return next
+}
+
+function deduplicateLabels(labels: readonly string[]): string[] {
+  return mergeLabels(labels, [], [])
+}
+
+type ProviderResolution =
+  | { ok: true; provider: OpenGitIssueProvider }
+  | { ok: false; error: string }
+
+async function resolveIssueProvider(
+  options: CreateOpenGitBotToolsOptions,
+  input: {
+    explicitProvider?: OpenGitIssueProvider
+    repoPath?: string
+    issueKeyOrNumber?: string | number
+    jql?: string
+    project?: string
+    mode: 'issue' | 'create' | 'list'
+  },
+): Promise<ProviderResolution> {
+  const { explicitProvider, repoPath, issueKeyOrNumber, jql, project, mode } = input
+
+  if (explicitProvider) {
+    if (explicitProvider === 'jira') {
+      if (!options.jira) return { ok: false, error: 'Jira integration is not available.' }
+      const conn = await options.jira.connection()
+      if (!conn.ready) return { ok: false, error: conn.reason || 'Jira is not configured.' }
+      return { ok: true, provider: 'jira' }
+    }
+    const api = options[explicitProvider]
+    if (!api) return { ok: false, error: `${explicitProvider} integration is not available.` }
+    if (!repoPath) return { ok: false, error: `Provide repoPath when using provider "${explicitProvider}".` }
+    const conn = await api.connection(repoPath)
+    if (!conn.ready) return { ok: false, error: conn.reason || `${explicitProvider} is not connected for ${repoPath}.` }
+    return { ok: true, provider: explicitProvider }
+  }
+
+  // Auto-detect Jira from key, project, or JQL (or missing repoPath for list).
+  if (mode === 'issue' && typeof issueKeyOrNumber === 'string' && JIRA_KEY_RE.test(issueKeyOrNumber.trim())) {
+    if (!options.jira) return { ok: false, error: 'Jira integration is not available.' }
+    const conn = await options.jira.connection()
+    if (!conn.ready) return { ok: false, error: conn.reason || 'Jira is not configured.' }
+    return { ok: true, provider: 'jira' }
+  }
+  if (mode === 'create' && project && !repoPath) {
+    if (!options.jira) return { ok: false, error: 'Jira integration is not available.' }
+    const conn = await options.jira.connection()
+    if (!conn.ready) return { ok: false, error: conn.reason || 'Jira is not configured.' }
+    return { ok: true, provider: 'jira' }
+  }
+  if (mode === 'list' && (jql || !repoPath)) {
+    if (!options.jira) {
+      return { ok: false, error: repoPath ? 'Jira integration is not available.' : 'Provide repoPath or configure Jira.' }
+    }
+    const conn = await options.jira.connection()
+    if (!conn.ready) return { ok: false, error: conn.reason || 'Jira is not configured.' }
+    return { ok: true, provider: 'jira' }
+  }
+
+  if (!repoPath) {
+    return { ok: false, error: 'Provide repoPath (or a Jira issue key / project / JQL query).' }
+  }
+
+  let matchedReason: string | null = null
+  const repoProviders: readonly ('github' | 'gitlab' | 'azure')[] = ['github', 'gitlab', 'azure']
+  for (const name of repoProviders) {
+    const api = options[name]
+    if (!api) continue
+    const conn = await api.connection(repoPath)
+    if (conn.ready) return { ok: true, provider: name }
+    if (conn.slug !== null && !matchedReason) {
+      matchedReason = conn.reason || `${name} is not connected for ${repoPath}.`
+    }
+  }
+
+  if (matchedReason) return { ok: false, error: matchedReason }
+  return {
+    ok: false,
+    error: `No supported forge integration (GitHub, GitLab, Azure DevOps) is connected for ${repoPath}.`,
+  }
+}
+
+async function viewIssueWithProvider(
+  options: CreateOpenGitBotToolsOptions,
+  provider: OpenGitIssueProvider,
+  repoPath: string | undefined,
+  rawIssue: string | number,
+): Promise<{ ok: true; details: IssueDetails; ref: string } | { ok: false; error: string }> {
+  if (provider === 'jira') {
+    const key = String(rawIssue).trim()
+    if (!key) return { ok: false, error: 'Provide a valid Jira issue key (e.g. TEAM-12).' }
+    const details = await options.jira!.viewWorkItem(key)
+    return { ok: true, details, ref: details.key ?? key }
+  }
+  const num = parsePositiveInt(rawIssue)
+  if (num === null) {
+    return { ok: false, error: `Provide a valid positive numeric issue number (got "${String(rawIssue)}").` }
+  }
+  if (!repoPath) return { ok: false, error: `Provide repoPath for ${provider} issue #${num}.` }
+  const details = await options[provider]!.viewIssue(repoPath, num)
+  return { ok: true, details, ref: `#${details.number}` }
+}
+
+function summarizeRepoArg(args: unknown): string {
+  const params = asRecord(args)
+  const repoPath = stringParam(params.repoPath)
+  return repoPath ? path.basename(repoPath) : ''
+}
+
+/** Build the 9 read-only OpenGit tools (`category: 'opengit-read'`). */
+export function createOpenGitReadBotTools(options: CreateOpenGitBotToolsOptions): BotTool[] {
+  const listRepositoriesTool: BotTool = {
+    name: 'list_repositories',
+    label: 'List repositories',
+    category: 'opengit-read',
+    approval: 'none',
+    readOnlySafe: true,
+    mutating: false,
+    promptSnippet: 'List open, recent, favorite, and workspace Git repositories known to OpenGit',
+    description:
+      'List repositories known to OpenGit (currently open/watched tabs, recent repositories, favorites, and workspaces) with their filesystem paths, aliases, and status.',
+    parameters: {
+      type: 'object',
+      properties: {
+        includeMissing: {
+          type: 'boolean',
+          description: 'Include known repository paths that no longer exist on disk (default false).',
+        },
+      },
+      additionalProperties: false,
+    },
+    summarize(args) {
+      const params = asRecord(args)
+      return params.includeMissing ? 'including missing' : ''
+    },
+    async handler(ctx: BotToolContext, args: unknown) {
+      if (ctx.signal?.aborted) return abortedResult()
+      const params = asRecord(args)
+      const includeMissing = params.includeMissing === true
+
+      const [openTabs, recents, favorites, workspaces, settings] = await Promise.all([
+        options.app.getOpenTabs().catch(() => null),
+        options.app.getRecentRepos().catch(() => []),
+        options.app.getFavorites().catch(() => []),
+        options.app.getWorkspaces().catch(() => []),
+        options.app.getSettings().catch(() => null),
+      ])
+      const watched = options.repos.watchedPaths()
+      const activeRepoPath = openTabs?.activeTab?.kind === 'repo' ? openTabs.activeTab.repoPath : null
+      const activeKey = activeRepoPath ? normalizePathKey(activeRepoPath) : null
+
+      interface Entry {
+        path: string
+        name: string
+        alias?: string
+        open: boolean
+        watched: boolean
+        active: boolean
+        favorite: boolean
+        lastOpened: number
+        workspaces: string[]
+        exists: boolean
+        webUrl?: string | null
+        commonDir?: string
+        isLinkedWorktree?: boolean
+        mainWorktreePath?: string
+      }
+
+      const byKey = new Map<string, Entry>()
+      const ensureEntry = (rawPath: string, fallbackName?: string): Entry => {
+        const key = normalizePathKey(rawPath)
+        let entry = byKey.get(key)
+        if (!entry) {
+          entry = {
+            path: rawPath,
+            name: fallbackName || path.basename(rawPath) || rawPath,
+            open: false,
+            watched: false,
+            active: activeKey === key,
+            favorite: false,
+            lastOpened: 0,
+            workspaces: [],
+            exists: existsSync(rawPath),
+          }
+          byKey.set(key, entry)
+        }
+        return entry
+      }
+
+      for (const repoPath of watched) {
+        if (!repoPath) continue
+        const entry = ensureEntry(repoPath)
+        entry.watched = true
+        entry.open = true
+      }
+      for (const repoPath of openTabs?.repoPaths ?? []) {
+        if (!repoPath) continue
+        const entry = ensureEntry(repoPath)
+        entry.open = true
+      }
+      for (const recent of recents) {
+        if (!recent?.path) continue
+        const entry = ensureEntry(recent.path, recent.name)
+        if (recent.name && !entry.name) entry.name = recent.name
+        if (recent.lastOpened > entry.lastOpened) entry.lastOpened = recent.lastOpened
+      }
+      for (const fav of favorites) {
+        if (!fav?.path) continue
+        const entry = ensureEntry(fav.path, fav.name)
+        entry.favorite = true
+      }
+      for (const ws of workspaces) {
+        for (const repoPath of ws.repoPaths ?? []) {
+          if (!repoPath) continue
+          const entry = ensureEntry(repoPath)
+          if (ws.name && !entry.workspaces.includes(ws.name)) entry.workspaces.push(ws.name)
+        }
+      }
+
+      const candidates = [...byKey.values()].filter((entry) => includeMissing || entry.exists || entry.watched)
+
+      await Promise.all(
+        candidates.map(async (entry) => {
+          if (!entry.exists) return
+          const info = await options.repos.inspect(entry.path).catch(() => null)
+          if (!info) return
+          entry.name = info.name || entry.name
+          entry.webUrl = info.webUrl ?? null
+          entry.commonDir = info.commonDir
+          entry.isLinkedWorktree = info.isLinkedWorktree
+          if (info.mainWorktreePath) entry.mainWorktreePath = info.mainWorktreePath
+          if (settings) {
+            const alias = repoAliasFor(settings, info.commonDir)
+            if (alias) entry.alias = alias
+          }
+        }),
+      )
+
+      candidates.sort((a, b) => {
+        if (a.active !== b.active) return a.active ? -1 : 1
+        if (a.open !== b.open) return a.open ? -1 : 1
+        if (a.favorite !== b.favorite) return a.favorite ? -1 : 1
+        if (a.lastOpened !== b.lastOpened) return b.lastOpened - a.lastOpened
+        return a.name.localeCompare(b.name)
+      })
+
+      if (candidates.length === 0) {
+        return {
+          text: 'No repositories are currently open or recorded in OpenGit.',
+          details: { count: 0, repositories: [] },
+        }
+      }
+
+      const lines = candidates.map((entry) => {
+        const flags: string[] = []
+        if (entry.active) flags.push('active')
+        else if (entry.open) flags.push('open')
+        if (entry.favorite) flags.push('favorite')
+        if (!entry.exists) flags.push('missing')
+        const display = entry.alias ? `${entry.alias} (${entry.name})` : entry.name
+        const tagText = flags.length > 0 ? ` [${flags.join(', ')}]` : ''
+        const wsText = entry.workspaces.length > 0 ? ` (workspaces: ${entry.workspaces.join(', ')})` : ''
+        return `- ${display}${tagText}: ${entry.path}${wsText}`
+      })
+
+      return {
+        text: `Found ${candidates.length} ${candidates.length === 1 ? 'repository' : 'repositories'}:\n${lines.join('\n')}`,
+        details: { count: candidates.length, repositories: candidates },
+      }
+    },
+  }
+
+  const gitStatusTool: BotTool = {
+    name: 'git_status',
+    label: 'Git status',
+    category: 'opengit-read',
+    approval: 'none',
+    readOnlySafe: true,
+    mutating: false,
+    promptSnippet: 'Inspect working tree status, branch, tracking info, and in-progress git operation',
+    description:
+      'Inspect the working tree status for a repository at repoPath, including current branch/HEAD, ahead/behind counts, staged/unstaged/untracked/conflicted files, and any merge/rebase/cherry-pick in progress.',
+    parameters: {
+      type: 'object',
+      properties: {
+        repoPath: { type: 'string', description: 'Absolute path to the Git repository.' },
+      },
+      required: ['repoPath'],
+      additionalProperties: false,
+    },
+    summarize: summarizeRepoArg,
+    async handler(ctx: BotToolContext, args: unknown) {
+      if (ctx.signal?.aborted) return abortedResult()
+      const repoPath = stringParam(asRecord(args).repoPath)
+      if (!repoPath) return errorResult('Provide repoPath.')
+      const [status, operation] = await Promise.all([
+        options.git.status(repoPath),
+        options.git.operation(repoPath).catch(() => null),
+      ])
+      return {
+        text: formatStatus(repoPath, status, operation),
+        details: { repoPath, status, operation },
+        repoPath,
+      }
+    },
+  }
+
+  const gitShowCommitTool: BotTool = {
+    name: 'git_show_commit',
+    label: 'Show commit',
+    category: 'opengit-read',
+    approval: 'none',
+    readOnlySafe: true,
+    mutating: false,
+    promptSnippet: 'Inspect a commit’s metadata, message, changed files, and bounded diff',
+    description:
+      'Inspect one commit (by SHA, branch, tag, or rev expression) including author, committer, date, parents, full message, changed files, and optionally its unified diff.',
+    parameters: {
+      type: 'object',
+      properties: {
+        repoPath: { type: 'string', description: 'Absolute path to the Git repository.' },
+        rev: { type: 'string', description: 'Commit SHA, branch, tag, or revision expression (e.g. "HEAD").' },
+        includeDiff: { type: 'boolean', description: 'Include file diffs in the response (default true).' },
+      },
+      required: ['repoPath', 'rev'],
+      additionalProperties: false,
+    },
+    summarize(args) {
+      const params = asRecord(args)
+      const rev = stringParam(params.rev) ?? ''
+      const repo = stringParam(params.repoPath)
+      return repo ? `${path.basename(repo)} ${rev}`.trim() : rev
+    },
+    async handler(ctx: BotToolContext, args: unknown) {
+      if (ctx.signal?.aborted) return abortedResult()
+      const params = asRecord(args)
+      const repoPath = stringParam(params.repoPath)
+      const rev = stringParam(params.rev)
+      if (!repoPath) return errorResult('Provide repoPath.')
+      if (!rev) return errorResult('Provide rev (commit SHA, branch, tag, or revision).')
+      const includeDiff = params.includeDiff !== false
+
+      const commit = await options.git.commit(repoPath, rev)
+      if (!commit) return errorResult(`Commit "${rev}" was not found in ${repoPath}.`, { found: false })
+
+      const lines: string[] = [
+        `Commit ${commit.sha}`,
+        `Author: ${commit.author.name} <${commit.author.email}> (${formatDateIso(commit.authorDate)})`,
+        `Committer: ${commit.committer.name} <${commit.committer.email}> (${formatDateIso(commit.commitDate)})`,
+      ]
+      if (commit.parents.length > 0) lines.push(`Parents: ${commit.parents.map((p) => p.slice(0, 7)).join(', ')}`)
+      lines.push('', commit.message || '(empty commit message)')
+
+      let diffs: FileDiff[] = []
+      if (includeDiff) {
+        diffs = await options.git.diffCommit(repoPath, commit.sha)
+        lines.push('', formatDiffs(diffs))
+      }
+
+      const rendered = truncateText(lines.join('\n'))
+      return {
+        text: rendered.text,
+        details: { repoPath, commit, diffs: includeDiff ? diffs : undefined, truncated: rendered.truncated },
+        repoPath,
+      }
+    },
+  }
+
+  const gitListBranchesTool: BotTool = {
+    name: 'git_list_branches',
+    label: 'List branches',
+    category: 'opengit-read',
+    approval: 'none',
+    readOnlySafe: true,
+    mutating: false,
+    promptSnippet: 'List local (and optionally remote) branches in a repository',
+    description: 'List local branches (and optionally remote-tracking branches) in a repository, including current branch, commit SHA, and upstream ahead/behind status.',
+    parameters: {
+      type: 'object',
+      properties: {
+        repoPath: { type: 'string', description: 'Absolute path to the Git repository.' },
+        includeRemote: { type: 'boolean', description: 'Include remote-tracking branches (default false).' },
+        filter: { type: 'string', description: 'Optional case-insensitive substring filter on branch name.' },
+      },
+      required: ['repoPath'],
+      additionalProperties: false,
+    },
+    summarize(args) {
+      const params = asRecord(args)
+      const repo = stringParam(params.repoPath)
+      const filter = stringParam(params.filter)
+      return [repo ? path.basename(repo) : '', filter ?? ''].filter(Boolean).join(' ')
+    },
+    async handler(ctx: BotToolContext, args: unknown) {
+      if (ctx.signal?.aborted) return abortedResult()
+      const params = asRecord(args)
+      const repoPath = stringParam(params.repoPath)
+      if (!repoPath) return errorResult('Provide repoPath.')
+      const includeRemote = params.includeRemote === true
+      const filter = stringParam(params.filter)?.toLowerCase()
+
+      const all = await options.git.branches(repoPath)
+      const branches = all.filter((branch) => {
+        if (!includeRemote && !branch.isLocal) return false
+        if (filter && !branch.name.toLowerCase().includes(filter)) return false
+        return true
+      })
+
+      if (branches.length === 0) {
+        return {
+          text: filter ? `No branches matched "${filter}" in ${repoPath}.` : `No branches found in ${repoPath}.`,
+          details: { repoPath, count: 0, branches: [] },
+          repoPath,
+        }
+      }
+
+      const lines = branches.map(formatBranchLine)
+      return {
+        text: truncateText(`Branches (${branches.length}):\n${lines.join('\n')}`).text,
+        details: { repoPath, count: branches.length, branches },
+        repoPath,
+      }
+    },
+  }
+
+  const gitListTagsTool: BotTool = {
+    name: 'git_list_tags',
+    label: 'List tags',
+    category: 'opengit-read',
+    approval: 'none',
+    readOnlySafe: true,
+    mutating: false,
+    promptSnippet: 'List tags in a repository with target commit and annotation details',
+    description: 'List tags in a repository with their target commit SHA, whether they are annotated, tagger, date, and message summary.',
+    parameters: {
+      type: 'object',
+      properties: {
+        repoPath: { type: 'string', description: 'Absolute path to the Git repository.' },
+        filter: { type: 'string', description: 'Optional case-insensitive substring filter on tag name.' },
+      },
+      required: ['repoPath'],
+      additionalProperties: false,
+    },
+    summarize(args) {
+      const params = asRecord(args)
+      const repo = stringParam(params.repoPath)
+      const filter = stringParam(params.filter)
+      return [repo ? path.basename(repo) : '', filter ?? ''].filter(Boolean).join(' ')
+    },
+    async handler(ctx: BotToolContext, args: unknown) {
+      if (ctx.signal?.aborted) return abortedResult()
+      const params = asRecord(args)
+      const repoPath = stringParam(params.repoPath)
+      if (!repoPath) return errorResult('Provide repoPath.')
+      const filter = stringParam(params.filter)?.toLowerCase()
+
+      const all = await options.git.tags(repoPath)
+      const tags = filter ? all.filter((tag) => tag.name.toLowerCase().includes(filter)) : all
+
+      if (tags.length === 0) {
+        return {
+          text: filter ? `No tags matched "${filter}" in ${repoPath}.` : `No tags found in ${repoPath}.`,
+          details: { repoPath, count: 0, tags: [] },
+          repoPath,
+        }
+      }
+
+      const lines = tags.map(formatTagLine)
+      return {
+        text: truncateText(`Tags (${tags.length}):\n${lines.join('\n')}`).text,
+        details: { repoPath, count: tags.length, tags },
+        repoPath,
+      }
+    },
+  }
+
+  const gitSearchHistoryTool: BotTool = {
+    name: 'git_search_history',
+    label: 'Search git history',
+    category: 'opengit-read',
+    approval: 'none',
+    readOnlySafe: true,
+    mutating: false,
+    promptSnippet: 'Search or browse commit history by message, author, file path, or rev',
+    description: 'Search commit history in a repository by free-form query, author, file path, or starting revision.',
+    parameters: {
+      type: 'object',
+      properties: {
+        repoPath: { type: 'string', description: 'Absolute path to the Git repository.' },
+        query: { type: 'string', description: 'Search text matching commit message, author, or SHA.' },
+        author: { type: 'string', description: 'Filter commits by author name or email.' },
+        path: { type: 'string', description: 'Restrict history to commits touching this repository-relative path.' },
+        rev: { type: 'string', description: 'Optional revision/branch to search from.' },
+        limit: { type: 'integer', description: 'Maximum commits to return (1–50, default 20).', minimum: 1, maximum: 50 },
+      },
+      required: ['repoPath'],
+      additionalProperties: false,
+    },
+    summarize(args) {
+      const params = asRecord(args)
+      const query = stringParam(params.query) ?? stringParam(params.author) ?? stringParam(params.path)
+      const repo = stringParam(params.repoPath)
+      return [repo ? path.basename(repo) : '', query ?? 'recent'].filter(Boolean).join(': ')
+    },
+    async handler(ctx: BotToolContext, args: unknown) {
+      if (ctx.signal?.aborted) return abortedResult()
+      const params = asRecord(args)
+      const repoPath = stringParam(params.repoPath)
+      if (!repoPath) return errorResult('Provide repoPath.')
+      const query = stringParam(params.query)
+      const author = stringParam(params.author)
+      const filePath = stringParam(params.path)
+      const rev = stringParam(params.rev)
+      const limit = clampInt(params.limit, 20, 1, 50)
+
+      let commits: Commit[]
+      if (filePath && !query && !author) {
+        commits = await options.git.fileHistory(repoPath, filePath, { rev, limit })
+      } else if (filePath) {
+        commits = await options.git.log(repoPath, {
+          paths: [filePath],
+          ...(rev ? { refs: [rev] } : {}),
+          ...(author ? { author } : {}),
+          ...(query ? { message: query } : {}),
+          limit,
+        })
+      } else if (query || author) {
+        commits = await options.git.searchCommits(repoPath, {
+          ...(query ? { query } : {}),
+          ...(author ? { author } : {}),
+          ...(rev ? { refs: [rev] } : {}),
+          limit,
+        })
+      } else {
+        commits = await options.git.log(repoPath, {
+          ...(rev ? { refs: [rev] } : {}),
+          limit,
+        })
+      }
+
+      if (commits.length === 0) {
+        return {
+          text: `No matching commits found in ${repoPath}.`,
+          details: { repoPath, count: 0, commits: [] },
+          repoPath,
+        }
+      }
+
+      const lines = commits.map(formatCommitLine)
+      return {
+        text: truncateText(`Commits (${commits.length}):\n${lines.join('\n')}`).text,
+        details: { repoPath, count: commits.length, commits },
+        repoPath,
+      }
+    },
+  }
+
+  const viewIssueTool: BotTool = {
+    name: 'view_issue',
+    label: 'View issue',
+    category: 'opengit-read',
+    approval: 'none',
+    readOnlySafe: true,
+    mutating: false,
+    promptSnippet: 'View an issue or work item (GitHub, GitLab, Azure DevOps, or Jira)',
+    description:
+      'Fetch an issue or work item with its description, state, labels, assignees, and comments from GitHub, GitLab, Azure DevOps, or Jira (auto-detected from repoPath or Jira key when provider is omitted).',
+    parameters: {
+      type: 'object',
+      properties: {
+        issue: {
+          description: 'Issue number (e.g. 7 or "#7") or Jira work item key (e.g. "TEAM-7").',
+          oneOf: [{ type: 'integer' }, { type: 'string' }],
+        },
+        repoPath: { type: 'string', description: 'Absolute path to the repository (required for GitHub, GitLab, and Azure DevOps).' },
+        provider: { type: 'string', enum: [...OPENGIT_ISSUE_PROVIDERS], description: 'Optional explicit forge provider.' },
+      },
+      required: ['issue'],
+      additionalProperties: false,
+    },
+    summarize(args) {
+      const params = asRecord(args)
+      const issue = params.issue !== undefined ? String(params.issue) : ''
+      const provider = stringParam(params.provider)
+      return provider ? `${provider}:${issue}` : issue
+    },
+    async handler(ctx: BotToolContext, args: unknown) {
+      if (ctx.signal?.aborted) return abortedResult()
+      const params = asRecord(args)
+      const rawIssue = params.issue
+      if (rawIssue === undefined || rawIssue === null || String(rawIssue).trim() === '') {
+        return errorResult('Provide an issue number or Jira key.')
+      }
+      const repoPath = stringParam(params.repoPath)
+      const providerResult = parseIssueProvider(params.provider)
+      if (!providerResult.ok) return errorResult(providerResult.error)
+
+      const resolved = await resolveIssueProvider(options, {
+        explicitProvider: providerResult.provider,
+        repoPath,
+        issueKeyOrNumber: typeof rawIssue === 'number' || typeof rawIssue === 'string' ? rawIssue : String(rawIssue),
+        mode: 'issue',
+      })
+      if (!resolved.ok) return errorResult(resolved.error)
+
+      const viewed = await viewIssueWithProvider(
+        options,
+        resolved.provider,
+        repoPath,
+        typeof rawIssue === 'number' || typeof rawIssue === 'string' ? rawIssue : String(rawIssue),
+      )
+      if (!viewed.ok) return errorResult(viewed.error)
+
+      return {
+        text: formatIssueDetails(resolved.provider, viewed.details),
+        details: { provider: resolved.provider, repoPath: repoPath ?? null, issue: viewed.details },
+        repoPath: repoPath ?? null,
+      }
+    },
+  }
+
+  const listIssuesTool: BotTool = {
+    name: 'list_issues',
+    label: 'List issues',
+    category: 'opengit-read',
+    approval: 'none',
+    readOnlySafe: true,
+    mutating: false,
+    promptSnippet: 'List or search issues/work items on GitHub, GitLab, Azure DevOps, or Jira',
+    description:
+      'List or search issues/work items across the connected integration (GitHub, GitLab, Azure DevOps, or Jira).',
+    parameters: {
+      type: 'object',
+      properties: {
+        repoPath: { type: 'string', description: 'Absolute path to the repository (for GitHub, GitLab, Azure DevOps).' },
+        provider: { type: 'string', enum: [...OPENGIT_ISSUE_PROVIDERS], description: 'Optional explicit forge provider.' },
+        state: { type: 'string', enum: ['open', 'closed', 'all'], description: 'Filter issues by state (default "open").' },
+        search: { type: 'string', description: 'Optional search text or forge filter.' },
+        jql: { type: 'string', description: 'Optional explicit JQL query when listing Jira work items.' },
+        mine: { type: 'boolean', description: 'Only return issues assigned to the signed-in user (default false).' },
+        limit: { type: 'integer', description: 'Maximum issues to return (1–50, default 20).', minimum: 1, maximum: 50 },
+      },
+      additionalProperties: false,
+    },
+    summarize(args) {
+      const params = asRecord(args)
+      const search = stringParam(params.jql) ?? stringParam(params.search)
+      const repo = stringParam(params.repoPath)
+      return [repo ? path.basename(repo) : (stringParam(params.provider) ?? ''), search ?? ''].filter(Boolean).join(': ')
+    },
+    async handler(ctx: BotToolContext, args: unknown) {
+      if (ctx.signal?.aborted) return abortedResult()
+      const params = asRecord(args)
+      const repoPath = stringParam(params.repoPath)
+      const providerResult = parseIssueProvider(params.provider)
+      if (!providerResult.ok) return errorResult(providerResult.error)
+      const rawState = stringParam(params.state)?.toLowerCase()
+      const state: 'open' | 'closed' | 'all' = rawState === 'closed' || rawState === 'all' ? rawState : 'open'
+      const search = stringParam(params.search) ?? ''
+      const jql = stringParam(params.jql)
+      const mine = params.mine === true
+      const limit = clampInt(params.limit, 20, 1, 50)
+
+      const resolved = await resolveIssueProvider(options, {
+        explicitProvider: providerResult.provider,
+        repoPath,
+        jql,
+        mode: 'list',
+      })
+      if (!resolved.ok) return errorResult(resolved.error)
+
+      let issues: Issue[]
+      switch (resolved.provider) {
+        case 'github':
+          issues = await options.github!.listIssues(repoPath!, { state, search, mine })
+          break
+        case 'gitlab': {
+          const parts: string[] = []
+          if (state === 'closed') parts.push('state=closed')
+          else if (state === 'all') parts.push('state=all')
+          if (mine) parts.push('assignee=@me')
+          if (search) parts.push(search)
+          issues = await options.gitlab!.listIssues(repoPath!, mergeRequestQuery(parts.join(' '), 'issue'))
+          break
+        }
+        case 'azure':
+          issues = await options.azure!.listIssues(repoPath!, { filter: search, mine })
+          break
+        case 'jira': {
+          const effectiveJql = jql || (mine && !search ? OWN_OPEN_WORK_ITEMS : workItemQuery(search))
+          issues = await options.jira!.listWorkItems(effectiveJql)
+          break
+        }
+      }
+
+      const sliced = issues.slice(0, limit)
+      if (sliced.length === 0) {
+        return {
+          text: `No matching ${resolved.provider} issues found.`,
+          details: { provider: resolved.provider, repoPath: repoPath ?? null, count: 0, issues: [] },
+          repoPath: repoPath ?? null,
+        }
+      }
+
+      const lines = sliced.map(formatIssueSummaryLine)
+      const suffix = issues.length > sliced.length ? `\n\n(Showing ${sliced.length} of ${issues.length})` : ''
+      return {
+        text: truncateText(`Issues (${resolved.provider}, ${sliced.length}):\n${lines.join('\n')}${suffix}`).text,
+        details: { provider: resolved.provider, repoPath: repoPath ?? null, count: sliced.length, total: issues.length, issues: sliced },
+        repoPath: repoPath ?? null,
+      }
+    },
+  }
+
+  const viewPullRequestTool: BotTool = {
+    name: 'view_pull_request',
+    label: 'View pull request',
+    category: 'opengit-read',
+    approval: 'none',
+    readOnlySafe: true,
+    mutating: false,
+    promptSnippet: 'View a GitHub pull request with checks, reviews, comments, and merge methods',
+    description: 'Fetch details of a GitHub pull request including branches, mergeability, review decision, checks, comments, and allowed merge methods.',
+    parameters: {
+      type: 'object',
+      properties: {
+        repoPath: { type: 'string', description: 'Absolute path to the GitHub repository.' },
+        number: { type: 'integer', description: 'Pull request number.', minimum: 1 },
+      },
+      required: ['repoPath', 'number'],
+      additionalProperties: false,
+    },
+    summarize(args) {
+      const params = asRecord(args)
+      const num = parsePositiveInt(params.number)
+      return num !== null ? `#${num}` : ''
+    },
+    async handler(ctx: BotToolContext, args: unknown) {
+      if (ctx.signal?.aborted) return abortedResult()
+      const params = asRecord(args)
+      const repoPath = stringParam(params.repoPath)
+      const number = parsePositiveInt(params.number)
+      if (!repoPath) return errorResult('Provide repoPath.')
+      if (number === null) return errorResult('Provide a valid positive pull request number.')
+      if (!options.github) return errorResult('GitHub integration is not available.')
+      const conn = await options.github.connection(repoPath)
+      if (!conn.ready) return errorResult(conn.reason || `GitHub is not connected for ${repoPath}.`)
+
+      const pr = await options.github.viewPullRequest(repoPath, number)
+      return {
+        text: formatPullRequestDetails(pr),
+        details: { repoPath, pullRequest: pr },
+        repoPath,
+      }
+    },
+  }
+
+  return [
+    listRepositoriesTool,
+    gitStatusTool,
+    gitShowCommitTool,
+    gitListBranchesTool,
+    gitListTagsTool,
+    gitSearchHistoryTool,
+    viewIssueTool,
+    listIssuesTool,
+    viewPullRequestTool,
+  ]
+}
+
+/** Build the 7 approval-gated mutating OpenGit tools (`category: 'opengit-action'`). */
+export function createOpenGitActionBotTools(options: CreateOpenGitBotToolsOptions): BotTool[] {
+  const createIssueTool: BotTool = {
+    name: 'create_issue',
+    label: 'Create issue',
+    category: 'opengit-action',
+    approval: 'required',
+    readOnlySafe: false,
+    mutating: true,
+    promptSnippet: 'Create an issue or work item on GitHub, GitLab, Azure DevOps, or Jira (requires approval)',
+    description: 'Create a new issue or work item on GitHub, GitLab, Azure DevOps, or Jira. Always requires user approval.',
+    parameters: {
+      type: 'object',
+      properties: {
+        title: { type: 'string', description: 'Title/summary of the new issue.' },
+        body: { type: 'string', description: 'Description/body of the new issue.' },
+        repoPath: { type: 'string', description: 'Absolute path to the repository (required for GitHub, GitLab, Azure DevOps).' },
+        provider: { type: 'string', enum: [...OPENGIT_ISSUE_PROVIDERS], description: 'Optional explicit forge provider.' },
+        labels: { type: 'array', items: { type: 'string' }, description: 'Optional labels to apply (where supported).' },
+        assignees: { type: 'array', items: { type: 'string' }, description: 'Optional assignees (where supported).' },
+        project: { type: 'string', description: 'Jira project key (required when creating a Jira work item).' },
+        type: { type: 'string', description: 'Jira work item type (default "Task").' },
+      },
+      required: ['title'],
+      additionalProperties: false,
+    },
+    summarize(args) {
+      const params = asRecord(args)
+      return stringParam(params.title) ?? ''
+    },
+    async handler(ctx: BotToolContext, args: unknown) {
+      if (ctx.signal?.aborted) return abortedResult()
+      const params = asRecord(args)
+      const title = stringParam(params.title)
+      if (!title) return errorResult('Provide a non-empty issue title.')
+      const body = typeof params.body === 'string' ? params.body : ''
+      const repoPath = stringParam(params.repoPath)
+      const labels = stringArrayParam(params.labels)
+      const assignees = stringArrayParam(params.assignees)
+      const project = stringParam(params.project)
+      const type = stringParam(params.type) ?? 'Task'
+
+      const providerResult = parseIssueProvider(params.provider)
+      if (!providerResult.ok) return errorResult(providerResult.error)
+
+      const resolved = await resolveIssueProvider(options, {
+        explicitProvider: providerResult.provider,
+        repoPath,
+        project,
+        mode: 'create',
+      })
+      if (!resolved.ok) return errorResult(resolved.error)
+
+      let created: IssueDetails
+      switch (resolved.provider) {
+        case 'jira':
+          if (!project) return errorResult('Provide a Jira project key when creating a Jira work item.')
+          created = await options.jira!.createWorkItem({ project, type, title, body })
+          break
+        case 'github':
+          created = await options.github!.createIssue(repoPath!, {
+            title,
+            body,
+            ...(labels?.length ? { labels } : {}),
+            ...(assignees?.length ? { assignees } : {}),
+          })
+          break
+        case 'gitlab':
+          created = await options.gitlab!.createIssue(repoPath!, {
+            title,
+            body,
+            ...(labels?.length ? { labels } : {}),
+            ...(assignees?.length ? { assignees } : {}),
+          })
+          break
+        case 'azure':
+          created = await options.azure!.createIssue(repoPath!, {
+            title,
+            body,
+            ...(labels?.length ? { labels } : {}),
+            ...(assignees?.length ? { assignees } : {}),
+          })
+          break
+      }
+
+      const ref = formatIssueRef(created)
+      return {
+        text: `Created ${resolved.provider} issue ${ref}: ${created.title}${created.url ? `\n${created.url}` : ''}`,
+        details: { provider: resolved.provider, repoPath: repoPath ?? null, issue: created },
+        repoPath: repoPath ?? null,
+        activityDetail: `${ref} ${created.title}`,
+      }
+    },
+  }
+
+  const commentOnIssueTool: BotTool = {
+    name: 'comment_on_issue',
+    label: 'Comment on issue',
+    category: 'opengit-action',
+    approval: 'required',
+    readOnlySafe: false,
+    mutating: true,
+    promptSnippet: 'Post a comment on an issue or work item (requires approval)',
+    description: 'Post a comment on an issue or work item in GitHub, GitLab, Azure DevOps, or Jira. Always requires user approval.',
+    parameters: {
+      type: 'object',
+      properties: {
+        issue: {
+          description: 'Issue number (e.g. 7 or "#7") or Jira work item key (e.g. "TEAM-7").',
+          oneOf: [{ type: 'integer' }, { type: 'string' }],
+        },
+        body: { type: 'string', description: 'Comment text to post.' },
+        repoPath: { type: 'string', description: 'Absolute path to the repository (required for GitHub, GitLab, Azure DevOps).' },
+        provider: { type: 'string', enum: [...OPENGIT_ISSUE_PROVIDERS], description: 'Optional explicit forge provider.' },
+      },
+      required: ['issue', 'body'],
+      additionalProperties: false,
+    },
+    summarize(args) {
+      const params = asRecord(args)
+      const issue = params.issue !== undefined ? String(params.issue) : ''
+      const body = (stringParam(params.body) ?? '').replace(/\s+/g, ' ')
+      const snippet = body.length > 80 ? `${body.slice(0, 79).trimEnd()}…` : body
+      return issue ? `${issue}: ${snippet}` : snippet
+    },
+    async handler(ctx: BotToolContext, args: unknown) {
+      if (ctx.signal?.aborted) return abortedResult()
+      const params = asRecord(args)
+      const rawIssue = params.issue
+      const body = stringParam(params.body)
+      if (rawIssue === undefined || rawIssue === null || String(rawIssue).trim() === '') {
+        return errorResult('Provide an issue number or Jira key.')
+      }
+      if (!body) return errorResult('Provide a non-empty comment body.')
+      const repoPath = stringParam(params.repoPath)
+      const providerResult = parseIssueProvider(params.provider)
+      if (!providerResult.ok) return errorResult(providerResult.error)
+
+      const resolved = await resolveIssueProvider(options, {
+        explicitProvider: providerResult.provider,
+        repoPath,
+        issueKeyOrNumber: typeof rawIssue === 'number' || typeof rawIssue === 'string' ? rawIssue : String(rawIssue),
+        mode: 'issue',
+      })
+      if (!resolved.ok) return errorResult(resolved.error)
+
+      let updated: IssueDetails
+      if (resolved.provider === 'jira') {
+        const key = String(rawIssue).trim()
+        updated = await options.jira!.commentOnWorkItem(key, body)
+      } else {
+        const num = parsePositiveInt(rawIssue)
+        if (num === null) return errorResult(`Provide a valid positive numeric issue number (got "${String(rawIssue)}").`)
+        updated = await options[resolved.provider]!.commentOnIssue(repoPath!, num, body)
+      }
+
+      const ref = formatIssueRef(updated)
+      return {
+        text: `Commented on ${resolved.provider} issue ${ref}: ${updated.title}`,
+        details: { provider: resolved.provider, repoPath: repoPath ?? null, issue: updated },
+        repoPath: repoPath ?? null,
+        activityDetail: `${ref} (${resolved.provider})`,
+      }
+    },
+  }
+
+  const labelIssueTool: BotTool = {
+    name: 'label_issue',
+    label: 'Label issue',
+    category: 'opengit-action',
+    approval: 'required',
+    readOnlySafe: false,
+    mutating: true,
+    promptSnippet: 'Set, add, or remove labels/tags on an issue or work item (requires approval)',
+    description:
+      'Replace, add, or remove labels/tags on an issue or work item in GitHub, GitLab, Azure DevOps, or Jira. Always requires user approval.',
+    parameters: {
+      type: 'object',
+      properties: {
+        issue: {
+          description: 'Issue number (e.g. 7 or "#7") or Jira work item key (e.g. "TEAM-7").',
+          oneOf: [{ type: 'integer' }, { type: 'string' }],
+        },
+        repoPath: { type: 'string', description: 'Absolute path to the repository (required for GitHub, GitLab, Azure DevOps).' },
+        provider: { type: 'string', enum: [...OPENGIT_ISSUE_PROVIDERS], description: 'Optional explicit forge provider.' },
+        labels: { type: 'array', items: { type: 'string' }, description: 'Full replacement list of labels.' },
+        add: { type: 'array', items: { type: 'string' }, description: 'Labels to add to the issue’s existing labels.' },
+        remove: { type: 'array', items: { type: 'string' }, description: 'Labels to remove from the issue’s existing labels.' },
+      },
+      required: ['issue'],
+      additionalProperties: false,
+    },
+    summarize(args) {
+      const params = asRecord(args)
+      const issue = params.issue !== undefined ? String(params.issue) : ''
+      const labels = stringArrayParam(params.labels)
+      const add = stringArrayParam(params.add)
+      const remove = stringArrayParam(params.remove)
+      const parts: string[] = []
+      if (labels) parts.push(`=${labels.join(',')}`)
+      if (add?.length) parts.push(`+${add.join(',')}`)
+      if (remove?.length) parts.push(`-${remove.join(',')}`)
+      return [issue, parts.join(' ')].filter(Boolean).join(' ')
+    },
+    async handler(ctx: BotToolContext, args: unknown) {
+      if (ctx.signal?.aborted) return abortedResult()
+      const params = asRecord(args)
+      const rawIssue = params.issue
+      if (rawIssue === undefined || rawIssue === null || String(rawIssue).trim() === '') {
+        return errorResult('Provide an issue number or Jira key.')
+      }
+      const explicitLabels = stringArrayParam(params.labels)
+      const add = stringArrayParam(params.add) ?? []
+      const remove = stringArrayParam(params.remove) ?? []
+      if (explicitLabels === undefined && add.length === 0 && remove.length === 0) {
+        return errorResult('Provide labels, add, or remove.')
+      }
+      const repoPath = stringParam(params.repoPath)
+      const providerResult = parseIssueProvider(params.provider)
+      if (!providerResult.ok) return errorResult(providerResult.error)
+
+      const resolved = await resolveIssueProvider(options, {
+        explicitProvider: providerResult.provider,
+        repoPath,
+        issueKeyOrNumber: typeof rawIssue === 'number' || typeof rawIssue === 'string' ? rawIssue : String(rawIssue),
+        mode: 'issue',
+      })
+      if (!resolved.ok) return errorResult(resolved.error)
+
+      let nextLabels: string[]
+      if (explicitLabels !== undefined) {
+        nextLabels = deduplicateLabels(explicitLabels)
+      } else {
+        const current = await viewIssueWithProvider(
+          options,
+          resolved.provider,
+          repoPath,
+          typeof rawIssue === 'number' || typeof rawIssue === 'string' ? rawIssue : String(rawIssue),
+        )
+        if (!current.ok) return errorResult(current.error)
+        nextLabels = mergeLabels(current.details.labels, add, remove)
+      }
+
+      let updated: IssueDetails
+      if (resolved.provider === 'jira') {
+        const key = String(rawIssue).trim()
+        updated = await options.jira!.updateWorkItem(key, { labels: nextLabels })
+      } else {
+        const num = parsePositiveInt(rawIssue)
+        if (num === null) return errorResult(`Provide a valid positive numeric issue number (got "${String(rawIssue)}").`)
+        updated = await options[resolved.provider]!.updateIssue(repoPath!, num, { labels: nextLabels })
+      }
+
+      const ref = formatIssueRef(updated)
+      const labelText = updated.labels.length > 0 ? updated.labels.join(', ') : '(none)'
+      return {
+        text: `Updated labels on ${resolved.provider} issue ${ref}: ${labelText}`,
+        details: { provider: resolved.provider, repoPath: repoPath ?? null, issue: updated, labels: updated.labels },
+        repoPath: repoPath ?? null,
+        activityDetail: `${ref} [${labelText}]`,
+      }
+    },
+  }
+
+  const mergePullRequestTool: BotTool = {
+    name: 'merge_pull_request',
+    label: 'Merge pull request',
+    category: 'opengit-action',
+    approval: 'required',
+    readOnlySafe: false,
+    mutating: true,
+    promptSnippet: 'Merge a GitHub pull request (requires approval)',
+    description: 'Merge a GitHub pull request using merge, squash, or rebase. Always requires user approval.',
+    parameters: {
+      type: 'object',
+      properties: {
+        repoPath: { type: 'string', description: 'Absolute path to the GitHub repository.' },
+        number: { type: 'integer', description: 'Pull request number.', minimum: 1 },
+        method: { type: 'string', enum: ['merge', 'squash', 'rebase'], description: 'Optional merge method (defaults to repository preference or first allowed method).' },
+      },
+      required: ['repoPath', 'number'],
+      additionalProperties: false,
+    },
+    summarize(args) {
+      const params = asRecord(args)
+      const num = parsePositiveInt(params.number)
+      const method = stringParam(params.method)
+      return [num !== null ? `PR #${num}` : '', method ? `(${method})` : ''].filter(Boolean).join(' ')
+    },
+    async handler(ctx: BotToolContext, args: unknown) {
+      if (ctx.signal?.aborted) return abortedResult()
+      const params = asRecord(args)
+      const repoPath = stringParam(params.repoPath)
+      const number = parsePositiveInt(params.number)
+      const rawMethod = stringParam(params.method)?.toLowerCase()
+      if (!repoPath) return errorResult('Provide repoPath.')
+      if (number === null) return errorResult('Provide a valid positive pull request number.')
+      let explicitMethod: MergeMethod | undefined
+      if (rawMethod !== undefined) {
+        if (rawMethod === 'merge' || rawMethod === 'squash' || rawMethod === 'rebase') {
+          explicitMethod = rawMethod
+        } else {
+          return errorResult(`Invalid merge method "${rawMethod}". Expected merge, squash, or rebase.`)
+        }
+      }
+      if (!options.github) return errorResult('GitHub integration is not available.')
+      const conn = await options.github.connection(repoPath)
+      if (!conn.ready) return errorResult(conn.reason || `GitHub is not connected for ${repoPath}.`)
+
+      let method: MergeMethod
+      if (explicitMethod) {
+        method = explicitMethod
+      } else {
+        const [pr, settings] = await Promise.all([
+          options.github.viewPullRequest(repoPath, number),
+          options.app.getSettings().catch(() => null),
+        ])
+        const preferred = settings?.pullRequestMergeMethod
+        method =
+          preferred && pr.mergeMethods.includes(preferred)
+            ? preferred
+            : (pr.mergeMethods[0] ?? 'merge')
+      }
+
+      const merged = await options.github.mergePullRequest(repoPath, number, { method })
+      return {
+        text: `Merged PR #${merged.number} (${method}): ${merged.title} [state: ${merged.state}]`,
+        details: { repoPath, number: merged.number, method, pullRequest: merged },
+        repoPath,
+        activityDetail: `PR #${merged.number} (${method})`,
+      }
+    },
+  }
+
+  const gitStageTool: BotTool = {
+    name: 'git_stage',
+    label: 'Git stage',
+    category: 'opengit-action',
+    approval: 'required',
+    readOnlySafe: false,
+    mutating: true,
+    promptSnippet: 'Stage specific files or all changes in a Git repository (requires approval)',
+    description: 'Stage specific repository-relative paths or all changes in a repository. Always requires user approval.',
+    parameters: {
+      type: 'object',
+      properties: {
+        repoPath: { type: 'string', description: 'Absolute path to the Git repository.' },
+        paths: { type: 'array', items: { type: 'string' }, description: 'Repository-relative paths to stage.' },
+        all: { type: 'boolean', description: 'Stage all changes instead of specific paths.' },
+        includeUntracked: { type: 'boolean', description: 'Include untracked files when all is true (default true).' },
+      },
+      required: ['repoPath'],
+      additionalProperties: false,
+    },
+    summarize(args) {
+      const params = asRecord(args)
+      if (params.all === true) return 'all changes'
+      const paths = stringArrayParam(params.paths)
+      return paths?.length ? paths.join(', ') : ''
+    },
+    async handler(ctx: BotToolContext, args: unknown) {
+      if (ctx.signal?.aborted) return abortedResult()
+      const params = asRecord(args)
+      const repoPath = stringParam(params.repoPath)
+      if (!repoPath) return errorResult('Provide repoPath.')
+      const stageAll = params.all === true
+      const paths = stringArrayParam(params.paths) ?? []
+
+      if (!stageAll && paths.length === 0) {
+        return errorResult('Provide non-empty paths or set all: true.')
+      }
+
+      if (stageAll) {
+        await options.git.stageAll(repoPath, { includeUntracked: params.includeUntracked !== false })
+      } else {
+        await options.git.stage(repoPath, paths)
+      }
+
+      const status = await options.git.status(repoPath)
+      const detail = stageAll ? 'all changes' : paths.join(', ')
+      return {
+        text: `Staged ${detail} in ${repoPath}. Staged files: ${status.stagedCount}.`,
+        details: { repoPath, stagedCount: status.stagedCount, all: stageAll, paths: stageAll ? undefined : paths },
+        repoPath,
+        activityDetail: detail,
+      }
+    },
+  }
+
+  const gitCommitTool: BotTool = {
+    name: 'git_commit',
+    label: 'Git commit',
+    category: 'opengit-action',
+    approval: 'required',
+    readOnlySafe: false,
+    mutating: true,
+    promptSnippet: 'Commit staged changes under the active profile’s git identity (requires approval)',
+    description:
+      'Commit staged changes in a repository using the active profile’s configured git identity (GIT_CONFIG_GLOBAL). Always requires user approval.',
+    parameters: {
+      type: 'object',
+      properties: {
+        repoPath: { type: 'string', description: 'Absolute path to the Git repository.' },
+        message: { type: 'string', description: 'Commit message.' },
+        amend: { type: 'boolean', description: 'Amend the previous commit (default false).' },
+        allowEmpty: { type: 'boolean', description: 'Allow creating an empty commit (default false).' },
+      },
+      required: ['repoPath', 'message'],
+      additionalProperties: false,
+    },
+    summarize(args) {
+      const params = asRecord(args)
+      const msg = stringParam(params.message)?.split('\n')[0] ?? ''
+      return msg.length > 80 ? `${msg.slice(0, 79).trimEnd()}…` : msg
+    },
+    async handler(ctx: BotToolContext, args: unknown) {
+      if (ctx.signal?.aborted) return abortedResult()
+      const params = asRecord(args)
+      const repoPath = stringParam(params.repoPath)
+      const message = stringParam(params.message)
+      if (!repoPath) return errorResult('Provide repoPath.')
+      if (!message) return errorResult('Provide a non-empty commit message.')
+
+      // Intentionally omit `author` so git uses the active profile's GIT_CONFIG_GLOBAL
+      // (with normal repository-local config precedence).
+      const sha = await options.git.commitChanges(repoPath, {
+        message,
+        amend: params.amend === true,
+        allowEmpty: params.allowEmpty === true,
+      })
+      const created = await options.git.commit(repoPath, sha)
+      const shortSha = sha.slice(0, 7)
+      const subject = created?.summary ?? message.split('\n')[0]
+      const authorText = created ? `${created.author.name} <${created.author.email}>` : `${ctx.profileIdentity.authorName} <${ctx.profileIdentity.email}>`
+
+      return {
+        text: `Committed ${shortSha}: ${subject}\nAuthor: ${authorText}`,
+        details: { repoPath, sha, commit: created },
+        repoPath,
+        activityDetail: `${shortSha} ${subject}`,
+      }
+    },
+  }
+
+  const openFileInEditorTool: BotTool = {
+    name: 'open_file_in_editor',
+    label: 'Open file in editor',
+    category: 'opengit-action',
+    approval: 'required',
+    readOnlySafe: false,
+    mutating: true,
+    promptSnippet: 'Open a repository or a file inside it in the configured editor (requires approval)',
+    description: 'Open a repository folder or a file contained within it in the user’s configured editor (or OS default). Always requires user approval.',
+    parameters: {
+      type: 'object',
+      properties: {
+        repoPath: { type: 'string', description: 'Absolute path to the Git repository.' },
+        filePath: { type: 'string', description: 'Optional repository-relative file path to open.' },
+        editorId: { type: 'string', description: 'Optional editor ID override; defaults to the configured editor in Preferences.' },
+      },
+      required: ['repoPath'],
+      additionalProperties: false,
+    },
+    summarize(args) {
+      const params = asRecord(args)
+      return stringParam(params.filePath) ?? stringParam(params.repoPath) ?? ''
+    },
+    async handler(ctx: BotToolContext, args: unknown) {
+      if (ctx.signal?.aborted) return abortedResult()
+      const params = asRecord(args)
+      const repoPath = stringParam(params.repoPath)
+      const filePath = stringParam(params.filePath)
+      const explicitEditorId = stringParam(params.editorId)
+      if (!repoPath) return errorResult('Provide repoPath.')
+
+      const info = await options.repos.inspect(repoPath).catch(() => null)
+      const repoRoot = info?.path ?? (await options.repos.resolve(repoPath).catch(() => null))
+      if (!repoRoot) return errorResult(`Not a git repository: ${repoPath}`)
+
+      if (filePath) {
+        if (filePath.includes('\0')) return errorResult('File path contains a NUL byte.')
+        const realRoot = canonicalizeExistingOrAncestor(repoRoot)
+        const target = path.resolve(repoRoot, filePath)
+        const realTarget = canonicalizeExistingOrAncestor(target)
+        if (!isInsideRoot(realTarget, realRoot)) {
+          return errorResult(`Refusing to open path outside repository "${repoRoot}": ${filePath}`)
+        }
+        if (!existsSync(target)) {
+          return errorResult(`File not found in repository: ${filePath}`)
+        }
+      }
+
+      const editorId = explicitEditorId ?? ((await options.app.getSettings().catch(() => null))?.editor || undefined)
+      await options.app.openInEditor(repoRoot, filePath, editorId)
+      const detail = filePath ?? repoRoot
+      return {
+        text: filePath
+          ? `Opened ${filePath} in editor${editorId ? ` (${editorId})` : ''}.`
+          : `Opened ${repoRoot} in editor${editorId ? ` (${editorId})` : ''}.`,
+        details: { repoPath: repoRoot, filePath: filePath ?? null, editorId: editorId ?? null },
+        repoPath: repoRoot,
+        activityDetail: detail,
+      }
+    },
+  }
+
+  return [
+    createIssueTool,
+    commentOnIssueTool,
+    labelIssueTool,
+    mergePullRequestTool,
+    gitStageTool,
+    gitCommitTool,
+    openFileInEditorTool,
+  ]
+}
+
+/** Build all OpenGit read and action tools. */
+export function createOpenGitBotTools(options: CreateOpenGitBotToolsOptions): BotTool[] {
+  return [...createOpenGitReadBotTools(options), ...createOpenGitActionBotTools(options)]
+}
+
+/** Register all OpenGit read and action tools into `registry`. */
+export function registerOpenGitBotTools(
+  registry: BotToolRegistry,
+  options: CreateOpenGitBotToolsOptions,
+): void {
+  registry.registerAll(createOpenGitBotTools(options))
+}

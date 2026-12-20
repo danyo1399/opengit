@@ -29,6 +29,7 @@ import { createLiveServerApi } from './liveServer'
 import { createTerminalApi } from './terminal'
 import { createAgentChatApi } from './agentChat'
 import { createBotsApi } from './bots'
+import { registerOpenGitBotTools } from './botOpenGitTools'
 import { createPromptStore } from './prompts'
 import { createPiBackend } from './piBackend'
 import { broadcast, registerApi } from './rpc'
@@ -117,24 +118,33 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     resolveMainCheckout: (cwd) => repos.resolveMainCheckout(cwd),
     emitEvent: broadcast,
   })
-  const bots = createBotsApi({
-    backend: aiBackend,
-    dataDir: () => activeProfileDataDir(),
-    initialAccess: initialSettings.agents.chatAccess,
-    initialSettings: initialSettings.ai,
-    getProfileIdentity: () => {
-      const profile = activeProfile()
-      return {
-        profileId: profile.id,
-        profileName: profile.name,
-        authorName: profile.authorName,
-        email: profile.email,
-        ...(process.env.GIT_CONFIG_GLOBAL ? { gitConfigGlobal: process.env.GIT_CONFIG_GLOBAL } : {}),
-      }
+  // A token a provider has since refused is set aside, and git tries again with the user's own credentials.
+  const signIn: SignInRecovery = {
+    recover: async () => {
+      const [gh, az] = await Promise.all([checkStoredTokens(), checkStoredAzureTokens()])
+      return gh || az
     },
-    emitEvent: broadcast,
+    hint: async (output) => (await refusedSignInHint(output)) ?? (await refusedAzureSignInHint(output)),
+    accessHint: async (output) => (await repositoryAccessHint(output)) ?? (await azureRepositoryAccessHint(output)),
+  }
+
+  const gitApi = createGitApi({
+    repos,
+    signIn,
+    onProgress: (repoPath, progress) => broadcast('git:progress', { repoPath, progress }),
+    getIgnoredArtifactPatterns: async () => (await loadSettings()).agents.ignoredArtifactPatterns,
   })
+  const gitlab = createGitLabApi({
+    onIssueCreateProgress: (progress) => broadcast('issue:createProgress', progress),
+  })
+  const azure = createAzureApi({ accounts: azureAccounts })
+  const jira = createJiraApi({
+    accounts: jiraAccounts,
+    onAccountChanged: (account) => broadcast('jira:account', { account }),
+  })
+
   let updaterRef: UpdaterHandle | null = null
+  let botsRef: ReturnType<typeof createBotsApi> | null = null
   const app = createAppApi({
     repos,
     git,
@@ -144,7 +154,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
       setExtendedActivityLog(settings.extendedActivityLog)
       applyZoom(settings.zoom)
       chat.setAccess(settings.agents.chatAccess)
-      bots.setDefaultAccess(settings.agents.chatAccess)
+      botsRef?.setDefaultAccess(settings.agents.chatAccess)
       liveServer.setPreferredPort(settings.liveServerUsePreferredPort ? LIVE_SERVER_PREFERRED_PORT : undefined)
       updaterRef?.setOneClickUpdates(settings.previewFeatures.oneClickUpdates)
       broadcast('settings:changed', settings)
@@ -166,22 +176,40 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
       },
     },
   })
+  const bots = createBotsApi({
+    backend: aiBackend,
+    dataDir: () => activeProfileDataDir(),
+    initialAccess: initialSettings.agents.chatAccess,
+    initialSettings: initialSettings.ai,
+    getProfileIdentity: () => {
+      const profile = activeProfile()
+      return {
+        profileId: profile.id,
+        profileName: profile.name,
+        authorName: profile.authorName,
+        email: profile.email,
+        ...(process.env.GIT_CONFIG_GLOBAL ? { gitConfigGlobal: process.env.GIT_CONFIG_GLOBAL } : {}),
+      }
+    },
+    registerTools: (registry) =>
+      registerOpenGitBotTools(registry, {
+        repos,
+        git: gitApi,
+        app,
+        github,
+        gitlab,
+        azure,
+        jira,
+      }),
+    emitEvent: broadcast,
+  })
+  botsRef = bots
   updaterRef = createDefaultUpdater({
     broadcast: (state) => broadcast('update:state', state),
     onDownloadedChanged: (updateReady) => installMenu({ updateReady }),
     openExternal: (url) => app.openExternal(url),
     oneClickUpdates: initialSettings.previewFeatures.oneClickUpdates,
   })
-
-  // A token a provider has since refused is set aside, and git tries again with the user's own credentials.
-  const signIn: SignInRecovery = {
-    recover: async () => {
-      const [gh, az] = await Promise.all([checkStoredTokens(), checkStoredAzureTokens()])
-      return gh || az
-    },
-    hint: async (output) => (await refusedSignInHint(output)) ?? (await refusedAzureSignInHint(output)),
-    accessHint: async (output) => (await repositoryAccessHint(output)) ?? (await azureRepositoryAccessHint(output)),
-  }
 
   const repo: RepoApi = {
     inspect: (dir) => repos.inspect(dir),
@@ -209,22 +237,12 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
       },
     },
     repo,
-    git: createGitApi({
-      repos,
-      signIn,
-      onProgress: (repoPath, progress) => broadcast('git:progress', { repoPath, progress }),
-      getIgnoredArtifactPatterns: async () => (await loadSettings()).agents.ignoredArtifactPatterns,
-    }),
+    git: gitApi,
     github,
-    gitlab: createGitLabApi({
-      onIssueCreateProgress: (progress) => broadcast('issue:createProgress', progress),
-    }),
-    azure: createAzureApi({ accounts: azureAccounts }),
+    gitlab,
+    azure,
     bitbucket: createBitbucketApi({ gitPath: () => git.path }),
-    jira: createJiraApi({
-      accounts: jiraAccounts,
-      onAccountChanged: (account) => broadcast('jira:account', { account }),
-    }),
+    jira,
     trello: createTrelloApi(),
     ai: (() => {
       const aiApi = createAiApi({ backend: aiBackend, loadSettings, saveSettings })

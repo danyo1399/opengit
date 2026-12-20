@@ -97,12 +97,14 @@ export function ApprovalActions({
   requestId,
   tool,
   allowAlways = true,
+  actorLabel,
   onAnswer,
   testIdPrefix = 'chat',
 }: {
   requestId: string
   tool: string
   allowAlways?: boolean
+  actorLabel?: string
   onAnswer: (requestId: string, answer: AgentApproval) => Promise<void> | void
   testIdPrefix?: string
 }) {
@@ -113,7 +115,7 @@ export function ApprovalActions({
   }
   return (
     <div className="og-chat__approval-actions" data-testid={`${testIdPrefix}-approval`}>
-      <span className="og-chat__approval-ask">Run this?</span>
+      <span className="og-chat__approval-ask">{actorLabel ? `Allow ${actorLabel} to run this?` : 'Run this?'}</span>
       <Button size="sm" variant="primary" icon={Check} onClick={() => answer('once')} data-testid={`${testIdPrefix}-allow`}>
         Allow
       </Button>
@@ -252,10 +254,12 @@ export function ThinkingBlock({
 /** Collapsible tool-call chip with status, output, timer, and optional inline approval buttons. */
 export function ToolItem({
   item,
+  actorLabel,
   onAnswer,
   testIdPrefix = 'chat',
 }: {
   item: Extract<AgentTranscriptItem, { kind: 'tool' }>
+  actorLabel?: string
   onAnswer: (requestId: string, answer: AgentApproval) => Promise<void> | void
   testIdPrefix?: string
 }) {
@@ -271,6 +275,11 @@ export function ToolItem({
       <button type="button" className="og-chat__tool-head" onClick={() => setOpen(!open)} aria-expanded={open}>
         <ChevronRight className={cx('og-chat__chevron', open && 'og-chat__chevron--open')} aria-hidden />
         <Icon className={cx('og-btn__icon', running && 'og-chat__spin og-chat__active-icon')} aria-hidden />
+        {actorLabel && (
+          <span className="og-chat__tool-actor" data-testid={`${testIdPrefix}-tool-actor`}>
+            {actorLabel}
+          </span>
+        )}
         <span className="og-chat__tool-name">{item.name}</span>
         <span className="og-chat__tool-summary">{item.summary}</span>
         {item.approval && !waiting && <span className={cx('og-chat__tool-answer', `og-chat__tool-answer--${item.approval.answer}`)}>{ANSWERED[item.approval.answer]}</span>}
@@ -292,6 +301,7 @@ export function ToolItem({
           requestId={item.approval.requestId}
           tool={item.name}
           allowAlways={item.approval.allowAlways}
+          actorLabel={actorLabel}
           onAnswer={onAnswer}
           testIdPrefix={testIdPrefix}
         />
@@ -304,10 +314,12 @@ export function ToolItem({
 /** A call asked about before it has been reported as started. */
 export function ApprovalItem({
   item,
+  actorLabel,
   onAnswer,
   testIdPrefix = 'chat',
 }: {
   item: Extract<AgentTranscriptItem, { kind: 'approval' }>
+  actorLabel?: string
   onAnswer: (requestId: string, answer: AgentApproval) => Promise<void> | void
   testIdPrefix?: string
 }) {
@@ -315,6 +327,11 @@ export function ApprovalItem({
     <div className={cx('og-chat__tool', item.answer === 'pending' && 'og-chat__tool--waiting')} data-testid={`${testIdPrefix}-tool`}>
       <div className="og-chat__tool-head">
         <CircleHelp className="og-btn__icon" aria-hidden />
+        {actorLabel && (
+          <span className="og-chat__tool-actor" data-testid={`${testIdPrefix}-tool-actor`}>
+            {actorLabel}
+          </span>
+        )}
         <span className="og-chat__tool-name">{item.tool}</span>
         <span className="og-chat__tool-summary">{item.summary}</span>
         {item.answer !== 'pending' && <span className={cx('og-chat__tool-answer', `og-chat__tool-answer--${item.answer}`)}>{ANSWERED[item.answer]}</span>}
@@ -324,6 +341,7 @@ export function ApprovalItem({
           requestId={item.requestId}
           tool={item.tool}
           allowAlways={item.allowAlways}
+          actorLabel={actorLabel}
           onAnswer={onAnswer}
           testIdPrefix={testIdPrefix}
         />

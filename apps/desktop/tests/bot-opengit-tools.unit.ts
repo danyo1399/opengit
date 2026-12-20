@@ -1,0 +1,570 @@
+import { execFileSync } from 'node:child_process'
+import { promises as fs } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import * as core from '@opengit/core/git'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { DEFAULT_SETTINGS } from '../src/shared/settings'
+import type { Issue, IssueDetails, PullRequestDetails, RecentRepo } from '../src/shared/types'
+import { activityLog, clearActivity } from '../src/main/activity'
+import {
+  OPENGIT_ACTION_TOOL_NAMES,
+  OPENGIT_READ_TOOL_NAMES,
+  registerOpenGitBotTools,
+  type CreateOpenGitBotToolsOptions,
+} from '../src/main/botOpenGitTools'
+import { BotToolRegistry, type BotToolContext } from '../src/main/botToolRegistry'
+import { createGitApi } from '../src/main/git'
+import { RepoManager } from '../src/main/repos'
+import { profileGitconfig } from '../src/main/profileGitconfig'
+
+const tempDirs: string[] = []
+let savedGitConfigGlobal: string | undefined
+let savedGitConfigNoSystem: string | undefined
+
+async function makeTempDir(prefix: string): Promise<string> {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), prefix))
+  tempDirs.push(dir)
+  return dir
+}
+
+function runGit(cwd: string, args: string[], env: Record<string, string> = {}): string {
+  return execFileSync('git', args, {
+    cwd,
+    env: {
+      ...process.env,
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_TERMINAL_PROMPT: '0',
+      ...env,
+    },
+    encoding: 'utf8',
+  }).trim()
+}
+
+function makeIssue(overrides: Partial<IssueDetails> = {}): IssueDetails {
+  const now = Date.now()
+  return {
+    number: 7,
+    title: 'Sample issue',
+    state: 'open',
+    stateReason: null,
+    author: 'alice',
+    authorAvatarUrl: '',
+    url: 'https://example.test/issues/7',
+    createdAt: now - 10_000,
+    updatedAt: now - 1_000,
+    labels: ['bug'],
+    assignees: ['alice'],
+    body: 'Issue body text.',
+    comments: [{ author: 'bob', createdAt: now - 500, body: 'First comment', url: '' }],
+    isAuthor: true,
+    isAssignee: false,
+    ...overrides,
+  }
+}
+
+function makePullRequest(overrides: Partial<PullRequestDetails> = {}): PullRequestDetails {
+  const now = Date.now()
+  return {
+    number: 12,
+    title: 'Add bot tools',
+    body: 'Implements OpenGit tools.',
+    state: 'open',
+    draft: false,
+    author: 'alice',
+    authorAvatarUrl: '',
+    head: { label: 'feat/tools', ref: 'feat/tools', sha: 'a'.repeat(40), repo: 'demo' },
+    base: { label: 'main', ref: 'main', sha: 'b'.repeat(40), repo: 'demo' },
+    url: 'https://github.com/octocat/demo/pull/12',
+    createdAt: now - 10_000,
+    updatedAt: now - 1_000,
+    isAuthor: true,
+    isReviewer: false,
+    reviewDecision: 'APPROVED',
+    mergeable: 'MERGEABLE',
+    checks: 'SUCCESS',
+    additions: 40,
+    deletions: 5,
+    changedFiles: 2,
+    comments: [],
+    reviews: [],
+    checkRuns: [{ name: 'ci', status: 'success', url: '' }],
+    requestedReviewers: [],
+    assignees: [],
+    labels: ['enhancement'],
+    mergeMethods: ['squash', 'merge'],
+    ...overrides,
+  }
+}
+
+async function createTestRepo(profileGitconfigPath?: string): Promise<{ dir: string; secondSha: string }> {
+  const dir = await makeTempDir('opengit-bot-tools-repo-')
+  const baseEnv: Record<string, string> = {
+    GIT_AUTHOR_NAME: 'Seed Author',
+    GIT_AUTHOR_EMAIL: 'seed@example.com',
+    GIT_COMMITTER_NAME: 'Seed Author',
+    GIT_COMMITTER_EMAIL: 'seed@example.com',
+    ...(profileGitconfigPath ? { GIT_CONFIG_GLOBAL: profileGitconfigPath } : {}),
+  }
+  runGit(dir, ['init', '-q', '-b', 'main'], baseEnv)
+  runGit(dir, ['config', 'commit.gpgsign', 'false'], baseEnv)
+  await fs.writeFile(path.join(dir, 'README.md'), '# hello\n', 'utf8')
+  await fs.writeFile(path.join(dir, 'notes.txt'), 'line one\n', 'utf8')
+  runGit(dir, ['add', '-A'], baseEnv)
+  runGit(dir, ['commit', '-q', '-m', 'Initial commit'], baseEnv)
+
+  runGit(dir, ['checkout', '-q', '-b', 'feature/demo'], baseEnv)
+  await fs.writeFile(path.join(dir, 'notes.txt'), 'line one\nline two\n', 'utf8')
+  runGit(dir, ['add', 'notes.txt'], baseEnv)
+  runGit(dir, ['commit', '-q', '-m', 'Add second line to notes'], baseEnv)
+  const secondSha = runGit(dir, ['rev-parse', 'HEAD'], baseEnv)
+  runGit(dir, ['tag', '-a', 'v1.0.0', '-m', 'First release'], baseEnv)
+  runGit(dir, ['checkout', '-q', 'main'], baseEnv)
+  await fs.writeFile(path.join(dir, 'dirty.txt'), 'untracked work\n', 'utf8')
+
+  return { dir, secondSha }
+}
+
+function makeCtx(overrides: Partial<BotToolContext> = {}): BotToolContext {
+  return {
+    botId: 'helper-bot',
+    botName: 'Helper Bot',
+    homeDir: '/tmp/bot-home',
+    profileIdentity: {
+      profileId: 'work',
+      profileName: 'Work',
+      authorName: 'Profile User',
+      email: 'profile-user@example.com',
+    },
+    emit: () => undefined,
+    ...overrides,
+  }
+}
+
+function makeStubApp(overrides: Partial<CreateOpenGitBotToolsOptions['app']> = {}): CreateOpenGitBotToolsOptions['app'] {
+  return {
+    getOpenTabs: vi.fn(async () => null),
+    getRecentRepos: vi.fn(async () => [] as RecentRepo[]),
+    getFavorites: vi.fn(async () => [] as RecentRepo[]),
+    getWorkspaces: vi.fn(async () => []),
+    getSettings: vi.fn(async () => ({ ...DEFAULT_SETTINGS })),
+    openInEditor: vi.fn(async () => undefined),
+    ...overrides,
+  }
+}
+
+function makeGitHubStub(connected = true): NonNullable<CreateOpenGitBotToolsOptions['github']> & { state: { issue: IssueDetails; pr: PullRequestDetails } } {
+  const state = { issue: makeIssue({ number: 7, labels: ['bug'] }), pr: makePullRequest({ number: 12 }) }
+  return {
+    state,
+    connection: vi.fn(async () => ({ ready: connected, reason: connected ? '' : 'Not signed in to GitHub.', slug: 'octocat/demo', login: connected ? 'ada' : '' })),
+    listIssues: vi.fn(async () => [state.issue] as Issue[]),
+    viewIssue: vi.fn(async (_repo, number) => ({ ...state.issue, number })),
+    createIssue: vi.fn(async (_repo, input) => {
+      state.issue = makeIssue({ number: 99, title: input.title, body: input.body, labels: input.labels ?? [], assignees: input.assignees ?? [] })
+      return state.issue
+    }),
+    commentOnIssue: vi.fn(async (_repo, _number, body) => {
+      state.issue = { ...state.issue, comments: [...state.issue.comments, { author: 'ada', createdAt: Date.now(), body, url: '' }] }
+      return state.issue
+    }),
+    updateIssue: vi.fn(async (_repo, _number, input) => {
+      state.issue = { ...state.issue, ...(input.labels ? { labels: input.labels } : {}) }
+      return state.issue
+    }),
+    viewPullRequest: vi.fn(async () => state.pr),
+    mergePullRequest: vi.fn(async (_repo, _number, _input) => {
+      state.pr = { ...state.pr, state: 'merged' }
+      return state.pr
+    }),
+  }
+}
+
+function makeGitLabStub(slug: string | null = 'https://gitlab.com/acme/demo', ready = true): NonNullable<CreateOpenGitBotToolsOptions['gitlab']> {
+  const issue = makeIssue({ number: 4, title: 'GitLab issue', labels: ['backend'] })
+  return {
+    connection: vi.fn(async () => ({ ready: Boolean(slug && ready), reason: slug ? 'Sign in to GitLab.' : 'Not GitLab.', slug, login: ready ? 'ada' : '' })),
+    listIssues: vi.fn(async () => [issue]),
+    viewIssue: vi.fn(async (_repo, number) => ({ ...issue, number })),
+    createIssue: vi.fn(async (_repo, input) => makeIssue({ number: 5, title: input.title, body: input.body, labels: input.labels ?? [] })),
+    commentOnIssue: vi.fn(async (_repo, number, body) => makeIssue({ number, comments: [{ author: 'ada', createdAt: Date.now(), body, url: '' }] })),
+    updateIssue: vi.fn(async (_repo, number, input) => makeIssue({ number, labels: input.labels ?? [] })),
+  }
+}
+
+function makeAzureStub(slug: string | null = 'dev.azure.com/acme/Proj/_git/demo', ready = true): NonNullable<CreateOpenGitBotToolsOptions['azure']> {
+  const issue = makeIssue({ number: 21, title: 'Azure work item', statusName: 'Active', labels: ['ops'] })
+  return {
+    connection: vi.fn(async () => ({ ready: Boolean(slug && ready), reason: slug ? 'Sign in to Azure.' : 'Not Azure.', slug, login: ready ? 'ada' : '' })),
+    listIssues: vi.fn(async () => [issue]),
+    viewIssue: vi.fn(async (_repo, number) => ({ ...issue, number })),
+    createIssue: vi.fn(async (_repo, input) => makeIssue({ number: 22, title: input.title, body: input.body })),
+    commentOnIssue: vi.fn(async (_repo, number, body) => makeIssue({ number, comments: [{ author: 'ada', createdAt: Date.now(), body, url: '' }] })),
+    updateIssue: vi.fn(async (_repo, number, input) => makeIssue({ number, labels: input.labels ?? [] })),
+  }
+}
+
+function makeJiraStub(ready = true): NonNullable<CreateOpenGitBotToolsOptions['jira']> {
+  const issue = makeIssue({ number: 42, key: 'TEAM-42', title: 'Jira ticket', labels: ['triage'] })
+  return {
+    connection: vi.fn(async () => ({ ready, reason: ready ? '' : 'Jira not configured.' })),
+    listWorkItems: vi.fn(async () => [issue]),
+    viewWorkItem: vi.fn(async (key) => ({ ...issue, key })),
+    createWorkItem: vi.fn(async (input) => makeIssue({ number: 43, key: `${input.project}-43`, title: input.title, body: input.body })),
+    commentOnWorkItem: vi.fn(async (key, body) => ({ ...issue, key, comments: [{ author: 'ada', createdAt: Date.now(), body, url: '' }] })),
+    updateWorkItem: vi.fn(async (key, input) => ({ ...issue, key, labels: input.labels ?? [] })),
+  }
+}
+
+beforeEach(() => {
+  savedGitConfigGlobal = process.env.GIT_CONFIG_GLOBAL
+  savedGitConfigNoSystem = process.env.GIT_CONFIG_NOSYSTEM
+  clearActivity('bot')
+  clearActivity('application')
+})
+
+afterEach(async () => {
+  if (savedGitConfigGlobal === undefined) delete process.env.GIT_CONFIG_GLOBAL
+  else process.env.GIT_CONFIG_GLOBAL = savedGitConfigGlobal
+  if (savedGitConfigNoSystem === undefined) delete process.env.GIT_CONFIG_NOSYSTEM
+  else process.env.GIT_CONFIG_NOSYSTEM = savedGitConfigNoSystem
+  core.setGitEnv({ GIT_CONFIG_GLOBAL: savedGitConfigGlobal, GIT_CONFIG_NOSYSTEM: savedGitConfigNoSystem })
+  clearActivity('bot')
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
+
+describe('OpenGit bot tool policy and registration', () => {
+  it('registers all opengit-read and opengit-action tools with v1 approval gating', () => {
+    const repos = new RepoManager(() => undefined)
+    const git = createGitApi({ repos, onProgress: () => undefined })
+    const registry = new BotToolRegistry()
+    registerOpenGitBotTools(registry, { repos, git, app: makeStubApp() })
+
+    for (const name of OPENGIT_READ_TOOL_NAMES) {
+      const entry = registry.get(name)
+      expect(entry?.category).toBe('opengit-read')
+      expect(entry?.mutating).toBe(false)
+      expect(entry?.readOnlySafe).toBe(true)
+      for (const accessMode of ['readonly', 'ask', 'full'] as const) {
+        const policy = registry.evaluatePolicy(name, {}, { botId: 'b1', homeDir: '/tmp/b1', accessMode })
+        expect(policy.decision).toBe('allow')
+      }
+    }
+
+    for (const name of OPENGIT_ACTION_TOOL_NAMES) {
+      const entry = registry.get(name)
+      expect(entry?.category).toBe('opengit-action')
+      expect(entry?.mutating).toBe(true)
+      expect(entry?.readOnlySafe).toBe(false)
+
+      // Blocked in readonly mode.
+      expect(registry.evaluatePolicy(name, {}, { botId: 'b1', homeDir: '/tmp/b1', accessMode: 'readonly' }).decision).toBe('block')
+
+      // Always requires approval in v1, even in `full` access mode.
+      for (const accessMode of ['ask', 'full'] as const) {
+        const policy = registry.evaluatePolicy(name, {}, { botId: 'b1', homeDir: '/tmp/b1', accessMode })
+        expect(policy).toMatchObject({
+          decision: 'ask',
+          category: 'opengit-action',
+          persistAlways: true,
+          bypassOnFullAccess: false,
+        })
+      }
+
+      // Allowed only when explicitly granted "always" for this tool and bot.
+      const allowed = registry.evaluatePolicy(name, {}, {
+        botId: 'b1',
+        homeDir: '/tmp/b1',
+        accessMode: 'ask',
+        alwaysAllowedTools: new Set([name]),
+      })
+      expect(allowed).toMatchObject({ decision: 'allow', reason: 'persisted-always' })
+    }
+  })
+})
+
+describe('opengit-read tools', () => {
+  it('lists and deduplicates watched, open, recent, favorite, and workspace repos with aliases', async () => {
+    const { dir: repoA } = await createTestRepo()
+    const { dir: repoB } = await createTestRepo()
+    const missingRepo = path.join(await makeTempDir('opengit-missing-'), 'gone')
+    const repos = new RepoManager(() => undefined)
+    const infoA = (await repos.inspect(repoA))!
+    const git = createGitApi({ repos, onProgress: () => undefined })
+
+    const app = makeStubApp({
+      getOpenTabs: vi.fn(async () => ({ repoPaths: [repoA], activeTab: { kind: 'repo' as const, repoPath: repoA } })),
+      getRecentRepos: vi.fn(async () => [
+        { path: repoA, name: 'repo-a', lastOpened: 200 },
+        { path: repoB, name: 'repo-b', lastOpened: 100 },
+        { path: missingRepo, name: 'gone', lastOpened: 300 },
+      ]),
+      getFavorites: vi.fn(async () => [{ path: repoB, name: 'repo-b', lastOpened: 100 }]),
+      getWorkspaces: vi.fn(async () => [{ id: 'w1', name: 'Platform', repoPaths: [repoB] }]),
+      getSettings: vi.fn(async () => ({ ...DEFAULT_SETTINGS, repoAliases: { [infoA.commonDir]: 'Core Repo' } })),
+    })
+
+    const registry = new BotToolRegistry()
+    registerOpenGitBotTools(registry, { repos, git, app })
+    const res = await registry.executeTool('list_repositories', {}, makeCtx())
+    expect(res.isError).toBeFalsy()
+    expect(res.text).toContain('Core Repo')
+    expect(res.text).toContain('[active]')
+    expect(res.text).toContain('favorite')
+    expect(res.text).toContain('Platform')
+    expect(res.text).not.toContain(missingRepo)
+    expect((res.details as { count: number }).count).toBe(2)
+
+    const withMissing = await registry.executeTool('list_repositories', { includeMissing: true }, makeCtx())
+    expect(withMissing.text).toContain(missingRepo)
+    expect(withMissing.text).toContain('missing')
+
+    // Read tools do not write scope:'bot' activity log entries.
+    expect(activityLog('bot')).toHaveLength(0)
+  })
+
+  it('inspects status, commits, branches, tags, and commit history on a real git repository', async () => {
+    const { dir, secondSha } = await createTestRepo()
+    const repos = new RepoManager(() => undefined)
+    const git = createGitApi({ repos, onProgress: () => undefined })
+    const registry = new BotToolRegistry()
+    registerOpenGitBotTools(registry, { repos, git, app: makeStubApp() })
+    const ctx = makeCtx()
+
+    const status = await registry.executeTool('git_status', { repoPath: dir }, ctx)
+    expect(status.isError).toBeFalsy()
+    expect(status.text).toContain('branch main')
+    expect(status.text).toContain('dirty.txt')
+
+    const commit = await registry.executeTool('git_show_commit', { repoPath: dir, rev: secondSha }, ctx)
+    expect(commit.isError).toBeFalsy()
+    expect(commit.text).toContain('Add second line to notes')
+    expect(commit.text).toContain('+line two')
+
+    const missingCommit = await registry.executeTool('git_show_commit', { repoPath: dir, rev: 'deadbeefdeadbeef' }, ctx)
+    expect(missingCommit.isError).toBe(true)
+
+    const branches = await registry.executeTool('git_list_branches', { repoPath: dir }, ctx)
+    expect(branches.text).toContain('* main')
+    expect(branches.text).toContain('feature/demo')
+
+    const tags = await registry.executeTool('git_list_tags', { repoPath: dir }, ctx)
+    expect(tags.text).toContain('v1.0.0')
+    expect(tags.text).toContain('First release')
+
+    const history = await registry.executeTool('git_search_history', { repoPath: dir, rev: 'feature/demo', query: 'second line' }, ctx)
+    expect(history.text).toContain('Add second line to notes')
+
+    const fileHist = await registry.executeTool('git_search_history', { repoPath: dir, rev: 'feature/demo', path: 'notes.txt' }, ctx)
+    expect(fileHist.text).toContain('Initial commit')
+    expect(fileHist.text).toContain('Add second line to notes')
+
+    expect(activityLog('bot')).toHaveLength(0)
+  })
+
+  it('resolves GitHub, GitLab, Azure DevOps, and Jira issue reads and PR reads', async () => {
+    const { dir } = await createTestRepo()
+    const repos = new RepoManager(() => undefined)
+    const git = createGitApi({ repos, onProgress: () => undefined })
+    const github = makeGitHubStub(true)
+    const gitlab = makeGitLabStub('https://gitlab.com/acme/demo', true)
+    const azure = makeAzureStub('dev.azure.com/acme/Proj/_git/demo', true)
+    const jira = makeJiraStub(true)
+
+    const registry = new BotToolRegistry()
+    registerOpenGitBotTools(registry, { repos, git, app: makeStubApp(), github, gitlab, azure, jira })
+    const ctx = makeCtx()
+
+    const ghIssue = await registry.executeTool('view_issue', { repoPath: dir, issue: 7 }, ctx)
+    expect(ghIssue.isError).toBeFalsy()
+    expect(ghIssue.text).toContain('GITHUB issue #7')
+    expect(ghIssue.text).toContain('Sample issue')
+
+    const jiraIssue = await registry.executeTool('view_issue', { issue: 'TEAM-42' }, ctx)
+    expect(jiraIssue.isError).toBeFalsy()
+    expect(jiraIssue.text).toContain('JIRA issue TEAM-42')
+    expect(jiraIssue.text).toContain('Jira ticket')
+
+    const glIssue = await registry.executeTool('view_issue', { repoPath: dir, provider: 'gitlab', issue: '#4' }, ctx)
+    expect(glIssue.text).toContain('GITLAB issue #4')
+
+    const azIssue = await registry.executeTool('view_issue', { repoPath: dir, provider: 'azure', issue: 21 }, ctx)
+    expect(azIssue.text).toContain('AZURE issue #21')
+
+    const listed = await registry.executeTool('list_issues', { repoPath: dir, state: 'open' }, ctx)
+    expect(listed.text).toContain('#7 (open) Sample issue')
+
+    const jiraList = await registry.executeTool('list_issues', { jql: 'project = TEAM' }, ctx)
+    expect(jiraList.text).toContain('TEAM-42')
+
+    const pr = await registry.executeTool('view_pull_request', { repoPath: dir, number: 12 }, ctx)
+    expect(pr.text).toContain('GitHub PR #12: Add bot tools')
+    expect(pr.text).toContain('squash, merge')
+  })
+
+  it('returns clear errors when no forge is connected or matched forge is signed out', async () => {
+    const { dir } = await createTestRepo()
+    const repos = new RepoManager(() => undefined)
+    const git = createGitApi({ repos, onProgress: () => undefined })
+    const github = makeGitHubStub(false)
+    const gitlab = makeGitLabStub(null, false)
+    const azure = makeAzureStub(null, false)
+
+    const registry = new BotToolRegistry()
+    registerOpenGitBotTools(registry, { repos, git, app: makeStubApp(), github, gitlab, azure })
+    const res = await registry.executeTool('view_issue', { repoPath: dir, issue: 7 }, makeCtx())
+    expect(res.isError).toBe(true)
+    expect(res.text).toContain('Not signed in to GitHub.')
+  })
+})
+
+describe('opengit-action tools, identity attribution, and activity audit', () => {
+  it('executes create, comment, incremental label, and merge PR actions and logs scope:bot activity', async () => {
+    const { dir } = await createTestRepo()
+    const repos = new RepoManager(() => undefined)
+    const git = createGitApi({ repos, onProgress: () => undefined })
+    const github = makeGitHubStub(true)
+    const jira = makeJiraStub(true)
+    const registry = new BotToolRegistry()
+    registerOpenGitBotTools(registry, { repos, git, app: makeStubApp(), github, jira })
+    const ctx = makeCtx({ botId: 'ops-1', botName: 'Ops Bot' })
+
+    const created = await registry.executeTool('create_issue', { repoPath: dir, title: 'Fix CI', body: 'Details', labels: ['ci'] }, ctx)
+    expect(created.isError).toBeFalsy()
+    expect(created.text).toContain('#99: Fix CI')
+
+    const createdJira = await registry.executeTool('create_issue', { project: 'TEAM', title: 'Track rollout' }, ctx)
+    expect(createdJira.isError).toBeFalsy()
+    expect(createdJira.text).toContain('TEAM-43')
+
+    const commented = await registry.executeTool('comment_on_issue', { repoPath: dir, issue: 99, body: 'Investigating now.' }, ctx)
+    expect(commented.isError).toBeFalsy()
+    expect(github.commentOnIssue).toHaveBeenCalledWith(dir, 99, 'Investigating now.')
+
+    const relabeled = await registry.executeTool('label_issue', { repoPath: dir, issue: 99, add: ['urgent'], remove: ['CI'] }, ctx)
+    expect(relabeled.isError).toBeFalsy()
+    expect(github.updateIssue).toHaveBeenCalledWith(dir, 99, { labels: ['urgent'] })
+    expect(relabeled.text).toContain('urgent')
+
+    const merged = await registry.executeTool('merge_pull_request', { repoPath: dir, number: 12 }, ctx)
+    expect(merged.isError).toBeFalsy()
+    expect(github.mergePullRequest).toHaveBeenCalledWith(dir, 12, { method: 'merge' })
+    expect(merged.text).toContain('Merged PR #12 (merge)')
+
+    const entries = activityLog('bot')
+    expect(entries).toHaveLength(5)
+    for (const entry of entries) {
+      expect(entry.scope).toBe('bot')
+      expect(entry.botId).toBe('ops-1')
+      expect(entry.label).toContain('Bot (Ops Bot):')
+      expect(entry.ok).toBe(true)
+    }
+    expect(entries[0]?.repoPath).toBe(path.normalize(dir))
+    expect(entries[1]?.repoPath).toBeNull()
+  })
+
+  it('stages and commits using the active profile GIT_CONFIG_GLOBAL identity', async () => {
+    const profileDir = await makeTempDir('opengit-profile-git-')
+    const gitconfigPath = path.join(profileDir, 'profile.gitconfig')
+    await fs.writeFile(
+      gitconfigPath,
+      profileGitconfig({ name: 'Profile Alice', email: 'profile-alice@example.com' }, []),
+      'utf8',
+    )
+    const { dir } = await createTestRepo(gitconfigPath)
+
+    // Simulate active profile identity in process and @opengit/core git env.
+    process.env.GIT_CONFIG_GLOBAL = gitconfigPath
+    process.env.GIT_CONFIG_NOSYSTEM = '1'
+    core.setGitEnv({ GIT_CONFIG_GLOBAL: gitconfigPath, GIT_CONFIG_NOSYSTEM: '1' })
+
+    const repos = new RepoManager(() => undefined)
+    const git = createGitApi({ repos, onProgress: () => undefined })
+    const registry = new BotToolRegistry()
+    registerOpenGitBotTools(registry, { repos, git, app: makeStubApp() })
+    const ctx = makeCtx({
+      botId: 'committer',
+      botName: 'Committer',
+      profileIdentity: {
+        profileId: 'work',
+        profileName: 'Work',
+        authorName: 'Profile Alice',
+        email: 'profile-alice@example.com',
+        gitConfigGlobal: gitconfigPath,
+      },
+    })
+
+    const staged = await registry.executeTool('git_stage', { repoPath: dir, paths: ['dirty.txt'] }, ctx)
+    expect(staged.isError).toBeFalsy()
+    expect(staged.text).toContain('Staged files: 1')
+
+    const committed = await registry.executeTool('git_commit', { repoPath: dir, message: 'Add dirty file via bot' }, ctx)
+    expect(committed.isError).toBeFalsy()
+    expect(committed.text).toContain('Profile Alice <profile-alice@example.com>')
+
+    const ident = runGit(dir, ['log', '-1', '--format=%an|%ae|%cn|%ce|%s'], { GIT_CONFIG_GLOBAL: gitconfigPath })
+    expect(ident).toBe('Profile Alice|profile-alice@example.com|Profile Alice|profile-alice@example.com|Add dirty file via bot')
+
+    const botEntries = activityLog('bot')
+    expect(botEntries.map((e) => e.label)).toEqual([
+      'Bot (Committer): Git stage',
+      'Bot (Committer): Git commit',
+    ])
+  })
+
+  it('opens contained files in editor, blocks traversal outside repo, and preserves repoPath on failure audit', async () => {
+    const { dir } = await createTestRepo()
+    const outsideDir = await makeTempDir('opengit-outside-')
+    const outsideFile = path.join(outsideDir, 'secret.txt')
+    await fs.writeFile(outsideFile, 'secret\n', 'utf8')
+    await fs.symlink(outsideFile, path.join(dir, 'link-out.txt'))
+
+    const repos = new RepoManager(() => undefined)
+    const git = createGitApi({ repos, onProgress: () => undefined })
+    const openInEditor = vi.fn(async () => undefined)
+    const app = makeStubApp({
+      getSettings: vi.fn(async () => ({ ...DEFAULT_SETTINGS, editor: 'vscode' })),
+      openInEditor,
+    })
+
+    const registry = new BotToolRegistry()
+    registerOpenGitBotTools(registry, { repos, git, app })
+    const ctx = makeCtx({ botId: 'ed', botName: 'Editor Bot' })
+
+    const ok = await registry.executeTool('open_file_in_editor', { repoPath: dir, filePath: 'README.md' }, ctx)
+    expect(ok.isError).toBeFalsy()
+    expect(openInEditor).toHaveBeenCalledWith(await fs.realpath(dir), 'README.md', 'vscode')
+
+    const traversal = await registry.executeTool('open_file_in_editor', { repoPath: dir, filePath: '../outside/secret.txt' }, ctx)
+    expect(traversal.isError).toBe(true)
+    expect(traversal.text).toContain('Refusing to open path outside repository')
+
+    const symlinkEscape = await registry.executeTool('open_file_in_editor', { repoPath: dir, filePath: 'link-out.txt' }, ctx)
+    expect(symlinkEscape.isError).toBe(true)
+    expect(symlinkEscape.text).toContain('Refusing to open path outside repository')
+
+    const missing = await registry.executeTool('open_file_in_editor', { repoPath: dir, filePath: 'nope.txt' }, ctx)
+    expect(missing.isError).toBe(true)
+    expect(missing.text).toContain('File not found')
+
+    // Simulate a thrown error from a mutating repo tool to verify repoPath preservation in activity audit.
+    const failingApp = makeStubApp({
+      openInEditor: vi.fn(async () => {
+        throw new Error('Editor exploded')
+      }),
+    })
+    const failingRegistry = new BotToolRegistry()
+    registerOpenGitBotTools(failingRegistry, { repos, git, app: failingApp })
+    const failed = await failingRegistry.executeTool('open_file_in_editor', { repoPath: dir, filePath: 'README.md' }, ctx)
+    expect(failed.isError).toBe(true)
+    expect(failed.text).toContain('Editor exploded')
+
+    const last = activityLog('bot').at(-1)!
+    expect(last.ok).toBe(false)
+    expect(last.repoPath).toBe(path.normalize(dir))
+    expect(last.error).toContain('Editor exploded')
+  })
+})
