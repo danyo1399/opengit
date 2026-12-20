@@ -91,7 +91,7 @@ export interface AppState {
   recordRepoCommonDir: (repoPath: string, commonDir: string) => void
   /** Resolve and cache Git commonDirs for any unopened repository paths not yet known. */
   ensureRepoCommonDirs: (paths?: readonly string[]) => Promise<void>
-  openRepo: (target: string, options?: { activate?: boolean }) => Promise<Tab | null>
+  openRepo: (target: string, options?: { activate?: boolean; replaceRepoPath?: string }) => Promise<Tab | null>
   openWorkspace: (workspace: Workspace) => Promise<void>
   closeTab: (id: string) => void
   /** Close every open repository tab, unwatching and cleaning up their stores. */
@@ -419,6 +419,12 @@ export const useApp = create<AppState>()((set, get) => ({
     const worktree = info.isLinkedWorktree ? baseName(repoPath) : undefined
 
     const state = get()
+    if (
+      options.replaceRepoPath &&
+      !state.tabs.some((tab) => tab.kind === 'repo' && samePath(tab.repoPath, options.replaceRepoPath!))
+    ) {
+      return null
+    }
     const existing = state.tabs.find((tab): tab is Extract<Tab, { kind: 'repo' }> => tab.kind === 'repo' && samePath(tab.repoPath, repoPath))
     if (existing) {
       if (options.activate !== false) set({ activeTabId: existing.id })

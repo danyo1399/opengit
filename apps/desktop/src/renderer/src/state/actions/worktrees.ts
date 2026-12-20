@@ -6,7 +6,7 @@ import type { StoreApi } from 'zustand'
 import { isTerminalAgentRunning } from '@shared/runningAgents'
 import { runningWorktreeAgentsWarning, type RunningWorktreeAgents } from '@shared/worktreeStatus'
 import { api } from '@renderer/api/client'
-import { liveSessionsOf, useApp } from '@renderer/state/appStore'
+import { liveSessionsOf, useApp, type Tab } from '@renderer/state/appStore'
 import { syncAutoModeAcrossRepo } from '@renderer/state/actions/refVisibility'
 import { activeBranchForAuto, resolveAutoRefs, visibilityIncludingRef } from '@renderer/state/refVisibility'
 import { reportError, runOperation } from '@renderer/state/run'
@@ -87,16 +87,21 @@ export async function cleanupRemovedWorktree(worktreePath: string, options?: Del
   app.forgetRepoStore?.(worktreePath)
 }
 
-/** Switch the tab back to the main checkout if the removed worktree was active, drop its store, and refresh surviving stores. */
+/** Redirect a surviving tab for the removed worktree to the main checkout, drop its store, and refresh surviving stores. */
 async function settleRemovedWorktree(
   store: StoreApi<RepoState>,
   worktreePath: string,
   mainPath: string,
   origin?: { branch?: string; worktreeName?: string },
 ): Promise<void> {
-  const removingCurrent = samePath(worktreePath, store.getState().path)
-  if (removingCurrent && !samePath(mainPath, worktreePath)) {
-    await useApp.getState().openRepo(mainPath)
+  const removingOriginStore = samePath(worktreePath, store.getState().path)
+  const app = useApp.getState()
+  const openTabForRemoved = app.tabs?.find(
+    (item): item is Extract<Tab, { kind: 'repo' }> => item.kind === 'repo' && samePath(item.repoPath, worktreePath),
+  )
+  const commonDir = store.getState().info?.commonDir ?? openTabForRemoved?.commonDir
+  if (openTabForRemoved && !samePath(mainPath, worktreePath)) {
+    await app.openRepo(mainPath, { activate: false, replaceRepoPath: worktreePath })
   }
   await cleanupRemovedWorktree(worktreePath, {
     mainCwd: mainPath,
@@ -104,9 +109,24 @@ async function settleRemovedWorktree(
     ...(origin?.worktreeName ? { worktreeName: origin.worktreeName } : {}),
   })
   const stores = new Set<StoreApi<RepoState>>()
-  if (!removingCurrent) stores.add(store)
-  for (const [openPath, openStore] of Object.entries(useApp.getState().repoStores)) {
-    if (samePath(openPath, mainPath)) stores.add(openStore)
+  if (!removingOriginStore) stores.add(store)
+  const postApp = useApp.getState()
+  const survivingTab = commonDir
+    ? postApp.tabs?.find(
+        (item): item is Extract<Tab, { kind: 'repo' }> => item.kind === 'repo' && samePath(item.commonDir, commonDir),
+      )
+    : undefined
+  for (const [openPath, openStore] of Object.entries(postApp.repoStores ?? {})) {
+    if (samePath(openPath, worktreePath)) continue
+    const openInfo = openStore.getState().info
+    if (
+      samePath(openPath, mainPath) ||
+      (survivingTab && samePath(openPath, survivingTab.repoPath)) ||
+      (commonDir && openInfo?.commonDir && samePath(openInfo.commonDir, commonDir)) ||
+      (openInfo?.mainWorktreePath && samePath(openInfo.mainWorktreePath, mainPath))
+    ) {
+      stores.add(openStore)
+    }
   }
   await Promise.all([...stores].map((target) => target.getState().refresh('refs')))
 }
