@@ -1,5 +1,5 @@
 /** Staging, unstaging, discarding and committing. */
-import type { FileChange, Sha, WorkingTreeStatus } from '@opengit/core'
+import type { FileChange, InProgressOperation, Sha, WorkingTreeStatus } from '@opengit/core'
 import type { StoreApi } from 'zustand'
 import { api } from '@renderer/api/client'
 import { useApp } from '@renderer/state/appStore'
@@ -154,6 +154,15 @@ export function isWorkingTreeDiffStaleAfterCommit(view: CenterView | null, statu
 }
 
 /**
+ * Whether the commit graph should show the current checkout's WIP row: whenever
+ * there are uncommitted changes, or while a merge is in progress so the merge
+ * commit panel stays reachable even when the resolved index matches HEAD.
+ */
+export function shouldShowWipRow(status: WorkingTreeStatus | null, operation: InProgressOperation | null): boolean {
+  return Boolean(status && (!status.clean || operation?.type === 'merge'))
+}
+
+/**
  * Whether there is something to commit: amending the last commit, staged files,
  * or an in-progress operation (merge, rebase, cherry-pick, or revert) that may
  * conclude with no diff against HEAD.
@@ -176,17 +185,17 @@ export function canCommitChanges(
  */
 export async function commitStaged(
   store: StoreApi<RepoState>,
-  options: { noVerify?: boolean; signoff?: boolean } = {},
+  options: { noVerify?: boolean; signoff?: boolean; amend?: boolean } = {},
 ): Promise<Sha | null> {
   const state = store.getState()
   const path = state.path
   const message = state.commitMessage.trim()
-  const amend = state.amend
+  const amend = options.amend ?? state.amend
   if (!message) {
     toast('warning', 'Nothing to commit', 'Write a commit message first.')
     return null
   }
-  if (!hasSomethingToCommit(state)) {
+  if (!hasSomethingToCommit({ ...state, amend })) {
     toast('warning', 'Nothing staged', 'Stage files, hunks or lines before committing.')
     return null
   }

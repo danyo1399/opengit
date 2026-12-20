@@ -2,7 +2,7 @@
 status: implemented
 tags: ["#git", "#merge", "#conflicts", "#commit", "#ux"]
 created: 2026-12-18
-updated: 2026-12-18
+updated: 2026-12-21
 ---
 
 # Merge commit completion after conflict resolution
@@ -11,7 +11,7 @@ updated: 2026-12-18
 
 When a merge pauses for conflicts, Git prepares a default merge commit message (in `.git/MERGE_MSG`) and expects the user to conclude the merge by committing after resolving the conflicts. Previously, OpenGit left the commit summary box empty while requiring a non-empty message, leaving the **Commit and Merge** button disabled unless the user typed a message manually. In addition, when every conflict was resolved in favor of the current branch so that the staged index matched `HEAD`, submitting the commit failed with a "Nothing staged" warning even though Git allows concluding a merge with no diff against `HEAD`.
 
-This spec defines how the commit panel prepares the merge message and validates commits while a repository operation is in progress, so users can finish conflict resolution directly in the app.
+This spec defines how the commit panel prepares the merge message and validates commits while a repository operation is in progress, how the operation banner completes a resolved merge, and how the commit graph and merge tool keep the commit panel reachable when a merge has no remaining file differences against `HEAD`, so users can finish conflict resolution directly in the app.
 
 ## Goals
 
@@ -19,6 +19,8 @@ This spec defines how the commit panel prepares the merge message and validates 
 - Preserve any commit message the user has already written, and avoid re-prefilling after the user clears the box during the same merge.
 - Allow committing an in-progress merge (and other commit-creating in-progress operations) even when there are no staged file changes.
 - Keep commit-button enablement and commit-action validation strictly aligned so an enabled action never fails client-side validation and a valid action is never blocked.
+- Offer direct merge completion (and commit-panel review) from the operation banner once all conflicts are resolved.
+- Keep the commit panel reachable after resolving the last merge conflict and when a resolved merge leaves no file differences against `HEAD`.
 
 ## Non-goals
 
@@ -39,6 +41,11 @@ This spec defines how the commit panel prepares the merge message and validates 
 - **FR-7** — Submitting a commit while a merge, rebase, cherry-pick, or revert operation is in progress must not be rejected for having zero staged files; for a merge whose resolved index matches `HEAD`, Git must create the merge commit and clear the in-progress merge state.
 - **FR-8** — When no operation is in progress and amend mode is off, submitting a commit with zero staged files must remain disabled and rejected with a "Nothing staged" warning.
 - **FR-9** — Submitting a commit with an empty or whitespace-only message must remain disabled and rejected, even while an operation is in progress.
+- **FR-10** — While a merge operation is in progress with zero unresolved conflicts, the operation banner must offer a primary **Complete merge** action that commits the merge with the current commit message (never amending) and clears the in-progress merge state.
+- **FR-11** — Triggering **Complete merge** while the commit message is empty or whitespace-only must not submit an empty-message commit; it must open the commit panel, focus the commit summary field, and warn the user that a commit message is required.
+- **FR-12** — While a merge operation is in progress with zero unresolved conflicts and the commit panel is not currently open, the operation banner must offer a secondary **Review & commit** action that opens the commit panel and focuses the commit summary field.
+- **FR-13** — While a merge operation is in progress, the commit graph must keep the current checkout's WIP row visible even when the working tree has zero file differences against `HEAD`, and the commit panel must indicate that the merge is ready to commit rather than showing a clean-repository idle prompt.
+- **FR-14** — When the last conflicted file of an in-progress merge is resolved in the merge tool (individually or via bulk resolution), the system must close the merge tool and open the commit panel.
 
 ## Technical requirements
 
@@ -46,6 +53,7 @@ This spec defines how the commit panel prepares the merge message and validates 
 - **TR-2** — Commit-button enablement (excluding busy state) and commit-action client-side validation must share a single source of truth so they agree on whether a commit can proceed.
 - **TR-3** — The Git commit bridge must accept a zero-diff commit during an in-progress merge without requiring an allow-empty override, preserving rejection of normal empty commits.
 - **TR-4** — Behaviour must be verified by automated unit tests covering merge message prefill and validation alignment, and by a real-Git integration test that resolves a merge conflict to match `HEAD`, commits the merge with no staged diff, and confirms the two-parent merge commit exists and `MERGE_HEAD` is cleared.
+- **TR-5** — Banner merge completion, empty-message fallback, clean-tree merge WIP visibility, and post-resolution commit-panel opening must be verified by automated unit tests and an end-to-end test resolving a conflicting merge to match `HEAD` (zero staged diff) and completing it from the operation banner.
 
 ## Constraints
 
@@ -66,3 +74,4 @@ This spec defines how the commit panel prepares the merge message and validates 
 | FR-2, FR-3 | Unit tests verifying a previously typed message is preserved on entering a merge and that clearing the message during the same merge is not undone by subsequent refreshes. |
 | FR-6, FR-7, FR-8, FR-9, TR-2 | Unit tests verifying commit readiness and commit submission agree across merge, rebase, cherry-pick, and revert with zero staged files, amend mode, staged files, idle empty staging, whitespace-only messages, and busy state. |
 | FR-7, TR-3, TR-4, C-1, C-2 | Real-Git integration test that creates a merge conflict, resolves it to match `HEAD` (leaving no staged diff), commits the merge without an allow-empty flag, and verifies the resulting two-parent merge commit, message, tree, and absence of `MERGE_HEAD`. |
+| FR-10, FR-11, FR-12, FR-13, FR-14, TR-5 | Unit tests covering WIP row visibility for clean-tree merges, completing a resolved merge without amending, rejecting completion when conflicts remain, opening and focusing the commit panel when the message is empty or on review; plus an E2E test resolving a conflicting merge to match `HEAD`, confirming the commit panel opens with the clean-merge ready prompt, confirming the WIP row and banner actions remain accessible after closing the panel, and completing the merge from the banner to produce a two-parent commit with `MERGE_HEAD` cleared. |

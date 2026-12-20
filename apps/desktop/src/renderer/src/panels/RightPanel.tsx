@@ -676,7 +676,7 @@ export function RightPanel() {
             </span>
           ) : (
             <>
-              <span>{files.length > 0 ? `${countLabel(files.length, 'file change')} on` : 'No changes on'}</span>
+              <span>{files.length > 0 ? `${countLabel(files.length, 'file change')} on` : inMerge ? 'Merge in progress on' : 'No changes on'}</span>
               <span className="og-commit__branch-name" style={{ '--branch-color': `var(--branch-${branch ? colorOf(branch) : 0})` } as CSSProperties}>
                 {branch?.name ?? headName}
               </span>
@@ -774,9 +774,15 @@ export function RightPanel() {
         )}
         {unborn && files.length === 0 && <EmptyState title="Nothing here yet">Add files, stage them, then write a summary and make the first commit.</EmptyState>}
         {status?.clean && !unborn && (
-          <EmptyState title="Working directory clean" icon={Sparkles}>
-            Edit files, or drag a branch onto another to merge or rebase.
-          </EmptyState>
+          inMerge ? (
+            <EmptyState title="Merge ready to commit" icon={GitCommitHorizontal}>
+              All conflicts are resolved with no file changes against HEAD. Review the merge message and commit to complete the merge.
+            </EmptyState>
+          ) : (
+            <EmptyState title="Working directory clean" icon={Sparkles}>
+              Edit files, or drag a branch onto another to merge or rebase.
+            </EmptyState>
+          )
         )}
 
         {conflicted.length > 0 && (

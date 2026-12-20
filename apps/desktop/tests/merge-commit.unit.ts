@@ -7,6 +7,7 @@ let currentOperation: InProgressOperation | null = null
 
 const commitChangesMock = vi.fn(async () => 'deadbeef'.repeat(5))
 const toastMock = vi.fn()
+const notifyDoneMock = vi.fn()
 
 const apiMock = {
   repo: {
@@ -44,11 +45,12 @@ vi.mock('@renderer/state/run', () => ({
     return { ok: true as const, result }
   }),
 }))
-vi.mock('@renderer/state/uiStore', () => ({ toast: toastMock }))
+vi.mock('@renderer/state/uiStore', () => ({ toast: toastMock, notifyDone: notifyDoneMock }))
 vi.mock('@renderer/ui/confirm', () => ({ confirm: vi.fn() }))
 
 const { createRepoStore, mergeMessagePrefill } = await import('@renderer/state/repoStore')
-const { canCommitChanges, commitStaged, hasSomethingToCommit } = await import('@renderer/state/actions/worktree')
+const { canCommitChanges, commitStaged, hasSomethingToCommit, shouldShowWipRow } = await import('@renderer/state/actions/worktree')
+const { completeMerge, openMergeCommitPanel } = await import('@renderer/state/actions/operations')
 
 function makeStatus(files: FileChange[] = []): WorkingTreeStatus {
   return {
@@ -256,5 +258,87 @@ describe('commit validation and commitStaged alignment', () => {
     stagedStore.getState().setCommitMessage('Normal commit')
     expect(canCommitChanges(stagedStore.getState())).toBe(true)
     expect(await commitStaged(stagedStore)).toBe('deadbeef'.repeat(5))
+  })
+})
+
+describe('shouldShowWipRow', () => {
+  it('shows the WIP row for dirty trees and for clean trees during a merge only', () => {
+    expect(shouldShowWipRow(null, null)).toBe(false)
+    expect(shouldShowWipRow(null, mergeOp({ conflicted: [] }))).toBe(false)
+    expect(shouldShowWipRow(makeStatus(), null)).toBe(false)
+    expect(shouldShowWipRow(makeStatus(), rebaseOp)).toBe(false)
+    expect(shouldShowWipRow(makeStatus(), cherryPickOp)).toBe(false)
+    expect(shouldShowWipRow(makeStatus(), revertOp)).toBe(false)
+    expect(shouldShowWipRow(makeStatus(), mergeOp({ conflicted: [] }))).toBe(true)
+    expect(shouldShowWipRow(makeStatus([stagedFile('a.txt')]), null)).toBe(true)
+  })
+})
+
+describe('completeMerge and openMergeCommitPanel', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    currentStatus = makeStatus()
+    currentOperation = null
+  })
+
+  it('commits a resolved merge with no staged files and never amends', async () => {
+    const store = createRepoStore('/repo', makeSettings)
+    currentOperation = mergeOp({ conflicted: [] })
+    await store.getState().refresh('refs')
+    store.getState().setCommitMessage("Merge branch 'feature'", true)
+
+    const sha = await completeMerge(store)
+    expect(sha).toBe('deadbeef'.repeat(5))
+    expect(commitChangesMock).toHaveBeenCalledWith('/repo', {
+      message: "Merge branch 'feature'",
+      amend: false,
+      noVerify: undefined,
+      signoff: undefined,
+    })
+    expect(store.getState().commitMessage).toBe('')
+    expect(store.getState().amend).toBe(false)
+    expect(notifyDoneMock).toHaveBeenCalledWith('The merge is complete')
+  })
+
+  it('refuses to complete a merge while conflicts remain', async () => {
+    const store = createRepoStore('/repo', makeSettings)
+    currentOperation = mergeOp({ conflicted: ['a.txt'] })
+    await store.getState().refresh('refs')
+
+    expect(await completeMerge(store)).toBeNull()
+    expect(commitChangesMock).not.toHaveBeenCalled()
+    expect(toastMock).toHaveBeenCalledWith('warning', 'Conflicts remain', expect.any(String))
+  })
+
+  it('opens the commit panel and warns instead of committing when the message is empty or whitespace-only', async () => {
+    const store = createRepoStore('/repo', makeSettings)
+    currentOperation = mergeOp({ conflicted: [], message: undefined })
+    await store.getState().refresh('refs')
+    store.getState().setCommitMessage('   ')
+    store.getState().openView({ kind: 'merge', path: 'a.txt' })
+    expect(store.getState().panelOpen).toBe(false)
+
+    expect(await completeMerge(store)).toBeNull()
+    expect(commitChangesMock).not.toHaveBeenCalled()
+    expect(store.getState().view).toBeNull()
+    expect(store.getState().panelOpen).toBe(true)
+    expect(store.getState().inspected).toBeNull()
+    expect(toastMock).toHaveBeenCalledWith('warning', 'Commit message required', expect.any(String))
+  })
+
+  it('closes a merge view when opening the merge commit panel, leaving other views open', () => {
+    const store = createRepoStore('/repo', makeSettings)
+    store.getState().openView({ kind: 'merge', path: 'a.txt' })
+    openMergeCommitPanel(store)
+    expect(store.getState().view).toBeNull()
+    expect(store.getState().panelOpen).toBe(true)
+    expect(store.getState().inspected).toBeNull()
+
+    store.getState().closePanel()
+    store.getState().openView({ kind: 'diff', target: { kind: 'staged' }, path: 'a.txt' })
+    openMergeCommitPanel(store)
+    expect(store.getState().view).toEqual({ kind: 'diff', target: { kind: 'staged' }, path: 'a.txt' })
+    expect(store.getState().panelOpen).toBe(true)
+    expect(store.getState().inspected).toBeNull()
   })
 })

@@ -115,6 +115,20 @@ export function MergeToolView({ path }: { path?: string }) {
     return branch ?? shortSha(head)
   })()
 
+  const finishAllConflicts = () => {
+    // That was the last one: leave the merge tool and surface the next step.
+    const currentOp = store.getState().operation
+    store.getState().closeView()
+    if (currentOp?.type === 'merge') {
+      store.getState().inspect(null)
+      toast('success', 'All conflicts resolved', 'Review the merge message, then commit to complete the merge.')
+    } else if (currentOp) {
+      toast('success', 'All conflicts resolved', `Continue the ${currentOp.type} when you are ready.`)
+    } else {
+      toast('success', 'All conflicts resolved', 'Review the staged files, then commit.')
+    }
+  }
+
   const advance = () => {
     const stillConflicted = store.getState().status?.files.filter((file) => file.conflicted) ?? []
     const next = stillConflicted.find((file) => file.path !== current)
@@ -122,10 +136,7 @@ export function MergeToolView({ path }: { path?: string }) {
       setSelected(next.path)
       return
     }
-    // That was the last one: leave the merge tool and tell the user how to finish.
-    store.getState().closeView()
-    if (operation && operation.type !== 'merge') toast('success', 'All conflicts resolved', `Continue the ${operation.type} when you are ready.`)
-    else toast('success', 'All conflicts resolved', 'Review the staged files, then commit.')
+    finishAllConflicts()
   }
 
   const clearProposalFor = (filePath: string) => {
@@ -203,9 +214,7 @@ export function MergeToolView({ path }: { path?: string }) {
       if (failed > 0) {
         toast('warning', 'Some files still need attention', `${countLabel(failed, 'file')} could not take ${side} automatically (such as a deleted file).`)
       } else {
-        store.getState().closeView()
-        if (operation && operation.type !== 'merge') toast('success', 'All conflicts resolved', `Continue the ${operation.type} when you are ready.`)
-        else toast('success', 'All conflicts resolved', 'Review the staged files, then commit.')
+        finishAllConflicts()
       }
     } finally {
       setBulkBusy(false)

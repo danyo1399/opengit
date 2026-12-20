@@ -10,7 +10,7 @@ import type { DragSource, DragTarget, RefBadge, WorktreeWipRow } from '@renderer
 import { useWorktreeWip } from '@renderer/state/worktreeWip'
 import { useApp } from '@renderer/state/appStore'
 import { useBranchColors } from '@renderer/state/branchColors'
-import { createBranch, handleDrop, pull, push, switchToBranch } from '@renderer/state/actions'
+import { createBranch, handleDrop, pull, push, shouldShowWipRow, switchToBranch } from '@renderer/state/actions'
 import { showAllRefs, toggleAutoMode } from '@renderer/state/actions/refVisibility'
 import { activeBranchForAuto, covers, resolveAutoRefs } from '@renderer/state/refVisibility'
 import { fetch } from '@renderer/state/actions/remote'
@@ -83,6 +83,7 @@ export function GraphView() {
   const stashes = useRepo((state) => state.stashes)
   const worktrees = useRepo((state) => state.worktrees)
   const status = useRepo((state) => state.status)
+  const operation = useRepo((state) => state.operation)
   const refs = useRepo((state) => state.refs)
   const rebasing = useRepo(rebasingBranch)
   const setGraphFilter = useRepo((state) => state.setGraphFilter)
@@ -118,7 +119,8 @@ export function GraphView() {
 
   const headSha = status && status.head.type !== 'unborn' ? status.head.sha : null
   const headName = status && (status.head.type === 'branch' || status.head.type === 'unborn') ? status.head.name : ''
-  const wipHead = status && !status.clean && headSha ? headSha : undefined
+  const showWip = shouldShowWipRow(status, operation)
+  const wipHead = showWip && headSha ? headSha : undefined
 
   const stashBySha = useMemo(() => new Map(stashes.map((stash) => [stash.sha, stash])), [stashes])
 
@@ -267,7 +269,7 @@ export function GraphView() {
   // Uncommitted changes get their own row at the top, joined by a dashed line to the current branch's tip.
   const wipSelected = useRepo((state) => state.panelOpen && state.inspected === null)
   const wip = useMemo(() => {
-    if (!status || status.clean) return null
+    if (!status || !showWip) return null
     const headRow = headSha ? layout.rows.findIndex((row) => row.sha === headSha) : -1
     const current = branches.find((branch) => branch.isLocal && (branch.isCurrent || branch.name === rebasing))
     const changes = { modified: 0, added: 0, deleted: 0, conflicted: 0 }
@@ -284,9 +286,10 @@ export function GraphView() {
       lane: wipLane(layout, headRow),
       headRow,
       selected: wipSelected,
-      changes,
+      changes: status.clean ? undefined : changes,
+      note: status.clean && operation?.type === 'merge' ? 'Merge ready to commit' : undefined,
     }
-  }, [status, headSha, headName, layout, branches, colorOf, colorByLane, rebasing, wipSelected])
+  }, [status, showWip, operation?.type, headSha, headName, layout, branches, colorOf, colorByLane, rebasing, wipSelected])
 
   // Other checkouts with uncommitted changes, placed directly above their base commit.
   const showWorktreeWip = useApp((state) => state.settings.agents?.showWorktreeWip ?? true)

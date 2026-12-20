@@ -49,6 +49,8 @@ export interface WipRow {
   selected?: boolean
   /** How many files are changed, by kind, shown on the row. */
   changes?: ChangeCounts
+  /** Optional status label shown when there are no file counts (e.g. clean-tree merge ready to commit). */
+  note?: string
 }
 
 /** Another worktree with uncommitted changes, drawn inline above the commit it sits on. */

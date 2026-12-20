@@ -291,6 +291,56 @@ describe('merging and rebasing', () => {
     expect(fixture.git(['rev-list', '--count', 'HEAD']).trim()).toBe('4')
   })
 
+  test('completes a merge from the banner after conflicts resolve with no diff against HEAD', async () => {
+    const fixture = await conflictingFixture()
+    const { page } = await open(fixture)
+
+    // Start the merge without opening the commit panel beforehand.
+    await page.locator('[data-branch="feature/conflict"]').click({ button: 'right' })
+    await page.getByRole('menuitem', { name: /Merge feature\/conflict into main/ }).click()
+    const dialog = page.getByRole('dialog')
+    await dialog.getByText(/conflicts in 1 file/).waitFor()
+    await dialog.getByRole('button', { name: 'Merge', exact: true }).click()
+    const banner = page.getByTestId('operation-banner')
+    await banner.waitFor()
+
+    // Resolve the conflict to match HEAD so the index has zero diff against HEAD.
+    await page.getByTestId('resolve-conflicts').click()
+    await page.getByTestId('merge-tool').waitFor()
+    await page.getByTestId('take-ours').first().click()
+    await page.getByTestId('merge-save').click()
+    await expect.poll(() => page.getByTestId('merge-tool').count()).toBe(0)
+
+    // The commit panel opens automatically with the clean-merge ready prompt and prefilled summary.
+    const panel = page.getByTestId('commit-panel')
+    await panel.waitFor()
+    await expect.poll(() => panel.innerText()).toContain('Merge ready to commit')
+    await expect.poll(() => page.getByTestId('commit-summary').inputValue()).toBe('Merge feature/conflict into main')
+
+    // Closing the commit panel keeps the WIP row and banner completion actions reachable.
+    await page.getByTestId('close-changes').click()
+    await expect.poll(() => panel.count()).toBe(0)
+    await expect.poll(() => page.getByTestId('graph-wip').innerText()).toContain('Merge ready to commit')
+    await expect.poll(() => page.getByTestId('complete-merge').innerText()).toContain('Complete merge')
+    await expect.poll(() => page.getByTestId('review-merge-commit').innerText()).toContain('Review & commit')
+
+    // Clicking Review & commit reopens the commit panel and hides the secondary button.
+    await page.getByTestId('review-merge-commit').click()
+    await panel.waitFor()
+    await expect.poll(() => page.getByTestId('review-merge-commit').count()).toBe(0)
+
+    // Closing it again and clicking Complete merge finishes the two-parent merge commit.
+    await page.getByTestId('close-changes').click()
+    await page.getByTestId('complete-merge').click()
+    await expect.poll(() => banner.count()).toBe(0)
+    await expect.poll(() => page.getByTestId('graph-wip').count()).toBe(0)
+
+    expect(fixture.git(['rev-list', '--count', 'HEAD']).trim()).toBe('4')
+    expect(fixture.git(['log', '--merges', '--format=%s', '-1']).trim()).toBe('Merge feature/conflict into main')
+    expect(fixture.git(['log', '-1', '--format=%P']).trim().split(' ').length).toBe(2)
+    expect(await fixture.exists('.git/MERGE_HEAD')).toBe(false)
+  })
+
   test('preserves partial conflict decisions when the window loses and regains focus', async () => {
     const mid = 'mid 1\nmid 2\nmid 3\nmid 4\nmid 5\nmid 6\nmid 7\nmid 8\n'
     const fixture = await createFixture(async (f) => {

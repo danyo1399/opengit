@@ -1032,6 +1032,7 @@ export function CommitGraph({
                   <span className="og-graph-row__message og-graph-row__message--wip">
                     <span className="og-graph-row__wip-box">// WIP</span>
                     {wip.changes && <WipChanges {...wip.changes} />}
+                    {wip.note && <span className="og-muted">{wip.note}</span>}
                   </span>
                 </div>
               )

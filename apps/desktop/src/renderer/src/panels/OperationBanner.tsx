@@ -1,7 +1,8 @@
 /** The strip above the panels while a merge, rebase, cherry-pick or revert is in progress. */
-import { AlertTriangle, Bot, ChevronRight, Play, SkipForward, X } from 'lucide-react'
+import { AlertTriangle, Bot, ChevronRight, GitCommitHorizontal, Play, SkipForward, X } from 'lucide-react'
 import { handoffConflictsToAgent } from '@renderer/state/actions/chatContext'
-import { abortOperation, continueOperation, skipCommit } from '@renderer/state/actions/operations'
+import { abortOperation, completeMerge, continueOperation, openMergeCommitPanel, skipCommit } from '@renderer/state/actions/operations'
+import { useApp } from '@renderer/state/appStore'
 import { useRepo, useRepoStore, type RepoState } from '@renderer/state/repoStore'
 import { toast } from '@renderer/state/uiStore'
 import { Button } from '@renderer/ui/Button'
@@ -42,9 +43,14 @@ function describe(operation: Operation, branches: RepoState['branches'], into: s
 /** Explains what is in progress and offers to resolve, continue, skip or abort. */
 export function OperationBanner() {
   const store = useRepoStore()
+  const repoPath = useRepo((state) => state.path)
   const operation = useRepo((state) => state.operation)
   const branches = useRepo((state) => state.branches)
+  const panelOpen = useRepo((state) => state.panelOpen)
+  const inspected = useRepo((state) => state.inspected)
+  const busy = useApp((state) => Boolean(state.busy[repoPath]))
   if (!operation) return null
+  const commitPanelOpen = panelOpen && inspected === null
   // HEAD stays on its branch through a merge, a cherry-pick or a revert.
   const current = branches.find((branch) => branch.isLocal && branch.isCurrent)?.name ?? 'the current branch'
 
@@ -85,7 +91,25 @@ export function OperationBanner() {
               </Button>
             )}
           </>
-        ) : name === 'merge' ? null : (
+        ) : name === 'merge' ? (
+          <>
+            <Button
+              size="sm"
+              variant="primary"
+              disabled={busy}
+              onClick={() => void completeMerge(store)}
+              data-testid="complete-merge"
+            >
+              <GitCommitHorizontal className="og-btn__icon" aria-hidden />
+              Complete merge
+            </Button>
+            {!commitPanelOpen && (
+              <Button size="sm" onClick={() => openMergeCommitPanel(store)} data-testid="review-merge-commit">
+                Review &amp; commit
+              </Button>
+            )}
+          </>
+        ) : (
           <Button size="sm" variant="primary" onClick={() => void continueOperation(store)} data-testid="continue-operation">
             <Play className="og-btn__icon" aria-hidden />
             Continue {name}
