@@ -2,8 +2,8 @@
 status: implemented
 tags: ["#toolbar", "#menu", "#overflow", "#popover"]
 created: 2026-12-14
-updated: 2026-12-20
-related: [docs/specs/toolbar-agent-session-button.md, docs/specs/bots.md, docs/specs/popover-scroll-dismissal.md]
+updated: 2026-12-21
+related: [docs/specs/toolbar-agent-session-button.md, docs/specs/bots/bots.md, docs/specs/popover-scroll-dismissal.md]
 ---
 
 # Top-right toolbar menu overflow collapse

@@ -2,7 +2,7 @@
  * OpenGit action and inspection tools for Bots, registered into `BotToolRegistry`:
  *
  * Read tools (`category: 'opengit-read'`, allowed by default, read-only safe):
- * - `list_repositories`: open/known repositories with paths, aliases, and status.
+ * - `list_repositories`: list or search open/known repositories with paths, aliases, and status.
  * - `git_status`: working tree status, branch/HEAD/upstream, and in-progress operation.
  * - `git_show_commit`: commit metadata and bounded changed files/diff patch.
  * - `git_list_branches`: local (and optionally remote) branches with tracking info.
@@ -25,6 +25,7 @@ import { existsSync, realpathSync } from 'node:fs'
 import path from 'node:path'
 import type { Branch, Commit, FileDiff, Tag, WorkingTreeStatus } from '@opengit/core'
 import type { AppApi, AzureApi, GitApi, GitHubApi, GitLabApi, JiraApi } from '../shared/api'
+import { WORD_BREAK, fuzzyMatch, fuzzyScore } from '../shared/fuzzy'
 import { mergeRequestQuery } from '../shared/gitlab'
 import { OWN_OPEN_WORK_ITEMS, workItemQuery } from '../shared/jira'
 import { repoAliasFor } from '../shared/settings'
@@ -106,6 +107,143 @@ function stringArrayParam(value: unknown): string[] | undefined {
     .map((entry) => entry.trim())
     .filter(Boolean)
   return items
+}
+
+function optionalBooleanParam(value: unknown): boolean | undefined {
+  return typeof value === 'boolean' ? value : undefined
+}
+
+export interface RepositoryListEntry {
+  path: string
+  name: string
+  alias?: string
+  open: boolean
+  watched: boolean
+  active: boolean
+  favorite: boolean
+  recent: boolean
+  lastOpened: number
+  workspaces: string[]
+  exists: boolean
+  webUrl?: string | null
+  commonDir?: string
+  isLinkedWorktree?: boolean
+  mainWorktreePath?: string
+}
+
+export type RepositoryMatchKind = 'exact' | 'prefix' | 'substring' | 'fuzzy'
+export type RepositoryMatchField = 'name' | 'alias' | 'path'
+
+export interface RepositoryQueryMatch {
+  tier: number
+  fieldRank: number
+  score: number
+  kind: RepositoryMatchKind
+  field: RepositoryMatchField
+}
+
+function scoreFieldMatch(query: string, text: string, field: RepositoryMatchField): RepositoryQueryMatch | null {
+  if (!text) return null
+  const q = field === 'path' ? query.replace(/\\/g, '/') : query
+  const t = field === 'path' ? text.replace(/\\/g, '/') : text
+  const qLower = q.toLowerCase()
+  const tLower = t.toLowerCase()
+  const fieldRank = field === 'path' ? 1 : 2
+
+  if (tLower === qLower) {
+    return { tier: 4, fieldRank, score: 0, kind: 'exact', field }
+  }
+  if (tLower.startsWith(qLower)) {
+    return { tier: 3, fieldRank, score: -t.length, kind: 'prefix', field }
+  }
+  if (tLower.includes(qLower)) {
+    let bestIdx = tLower.indexOf(qLower)
+    let isWordStart = bestIdx === 0 || WORD_BREAK.test(t[bestIdx - 1]!)
+    if (!isWordStart) {
+      let cursor = bestIdx + 1
+      while (cursor <= tLower.length - qLower.length) {
+        const nextIdx = tLower.indexOf(qLower, cursor)
+        if (nextIdx < 0) break
+        if (nextIdx === 0 || WORD_BREAK.test(t[nextIdx - 1]!)) {
+          bestIdx = nextIdx
+          isWordStart = true
+          break
+        }
+        cursor = nextIdx + 1
+      }
+    }
+    const score = (isWordStart ? 100 : 0) - bestIdx * 0.5 - (t.length - q.length) * 0.1
+    return { tier: 2, fieldRank, score, kind: 'substring', field }
+  }
+  const positions = fuzzyMatch(q, t)
+  if (positions !== null) {
+    return { tier: 1, fieldRank, score: fuzzyScore(t, positions), kind: 'fuzzy', field }
+  }
+  return null
+}
+
+function compareRepositoryMatches(a: RepositoryQueryMatch, b: RepositoryQueryMatch): number {
+  if (a.tier !== b.tier) return b.tier - a.tier
+  if (a.fieldRank !== b.fieldRank) return b.fieldRank - a.fieldRank
+  return b.score - a.score
+}
+
+function bestFieldMatchForQuery(
+  entry: Pick<RepositoryListEntry, 'name' | 'alias' | 'path'>,
+  query: string,
+): RepositoryQueryMatch | null {
+  const candidates: (RepositoryQueryMatch | null)[] = [
+    entry.alias ? scoreFieldMatch(query, entry.alias, 'alias') : null,
+    scoreFieldMatch(query, entry.name, 'name'),
+    scoreFieldMatch(query, entry.path, 'path'),
+  ]
+  let best: RepositoryQueryMatch | null = null
+  for (const candidate of candidates) {
+    if (!candidate) continue
+    if (!best || compareRepositoryMatches(candidate, best) < 0) {
+      best = candidate
+    }
+  }
+  return best
+}
+
+export function matchRepositoryQuery(
+  entry: Pick<RepositoryListEntry, 'name' | 'alias' | 'path'>,
+  rawQuery: string,
+): RepositoryQueryMatch | null {
+  const trimmed = rawQuery.trim()
+  if (!trimmed) return null
+
+  const singleField = bestFieldMatchForQuery(entry, trimmed)
+  if (singleField) return singleField
+
+  const tokens = trimmed.split(/\s+/).filter(Boolean)
+  if (tokens.length > 1) {
+    const tokenMatches: RepositoryQueryMatch[] = []
+    for (const token of tokens) {
+      const match = bestFieldMatchForQuery(entry, token)
+      if (!match) return null
+      tokenMatches.push(match)
+    }
+    const allSubstringOrBetter = tokenMatches.every((m) => m.tier >= 2)
+    return {
+      tier: allSubstringOrBetter ? 1.5 : 0.5,
+      fieldRank: Math.min(...tokenMatches.map((m) => m.fieldRank)),
+      score: tokenMatches.reduce((sum, m) => sum + m.score, 0),
+      kind: allSubstringOrBetter ? 'substring' : 'fuzzy',
+      field: tokenMatches[0]!.field,
+    }
+  }
+
+  return null
+}
+
+function compareRepositoriesDefault(a: RepositoryListEntry, b: RepositoryListEntry): number {
+  if (a.active !== b.active) return a.active ? -1 : 1
+  if (a.open !== b.open) return a.open ? -1 : 1
+  if (a.favorite !== b.favorite) return a.favorite ? -1 : 1
+  if (a.lastOpened !== b.lastOpened) return b.lastOpened - a.lastOpened
+  return a.name.localeCompare(b.name)
 }
 
 function clampInt(value: unknown, fallback: number, min: number, max: number): number {
@@ -527,27 +665,86 @@ export function createOpenGitReadBotTools(options: CreateOpenGitBotToolsOptions)
     approval: 'none',
     readOnlySafe: true,
     mutating: false,
-    promptSnippet: 'List open, recent, favorite, and workspace Git repositories known to OpenGit',
+    promptSnippet: 'List or search open, recent, favorite, and workspace Git repositories known to OpenGit',
     description:
-      'List repositories known to OpenGit (currently open/watched tabs, recent repositories, favorites, and workspaces) with their filesystem paths, aliases, and status.',
+      'List or search local Git repositories known to OpenGit (currently open/watched tabs, recent repositories, favorites, and workspaces) with their paths, aliases, and status. Supports optional substring/fuzzy query matching on name, alias, and path, plus combinable filter flags.',
     parameters: {
       type: 'object',
       properties: {
+        query: {
+          type: 'string',
+          description: 'Optional search text matched (case-insensitive substring and fuzzy) against repository name, alias, and path.',
+        },
+        open: {
+          type: 'boolean',
+          description: 'Filter by open/watched status (true = currently open/watched only, false = closed only).',
+        },
+        favorite: {
+          type: 'boolean',
+          description: 'Filter by favorite status (true = favorites only, false = non-favorites only).',
+        },
+        recent: {
+          type: 'boolean',
+          description: 'Filter by recent repositories list membership (true = recent only, false = non-recent only).',
+        },
+        workspace: {
+          oneOf: [{ type: 'boolean' }, { type: 'string' }],
+          description:
+            'Filter by workspace membership: true for repositories in any workspace, false for repositories in no workspace, or a workspace name (case-insensitive substring) or workspace ID.',
+        },
+        missing: {
+          type: 'boolean',
+          description:
+            'Filter by missing-on-disk status (true = missing repositories only, false = existing repositories only). Overrides default missing exclusion when true.',
+        },
         includeMissing: {
           type: 'boolean',
-          description: 'Include known repository paths that no longer exist on disk (default false).',
+          description: 'Include known repository paths that no longer exist on disk when missing is not specified (default false).',
         },
       },
       additionalProperties: false,
     },
     summarize(args) {
       const params = asRecord(args)
-      return params.includeMissing ? 'including missing' : ''
+      const parts: string[] = []
+      const query = stringParam(params.query)
+      if (query) parts.push(JSON.stringify(query))
+      const openFilter = optionalBooleanParam(params.open)
+      if (openFilter === true) parts.push('open')
+      else if (openFilter === false) parts.push('!open')
+      const favoriteFilter = optionalBooleanParam(params.favorite)
+      if (favoriteFilter === true) parts.push('favorite')
+      else if (favoriteFilter === false) parts.push('!favorite')
+      const recentFilter = optionalBooleanParam(params.recent)
+      if (recentFilter === true) parts.push('recent')
+      else if (recentFilter === false) parts.push('!recent')
+      if (params.workspace === true) parts.push('workspace')
+      else if (params.workspace === false) parts.push('!workspace')
+      else if (typeof params.workspace === 'string') {
+        const ws = stringParam(params.workspace)
+        if (ws) parts.push(`workspace:${ws}`)
+      }
+      const missingFilter = optionalBooleanParam(params.missing)
+      if (missingFilter === true) parts.push('missing')
+      else if (missingFilter === false) parts.push('!missing')
+      else if (params.includeMissing === true) parts.push('including missing')
+      return parts.join(', ')
     },
     async handler(ctx: BotToolContext, args: unknown) {
       if (ctx.signal?.aborted) return abortedResult()
       const params = asRecord(args)
+      const query = stringParam(params.query)
+      const openFilter = optionalBooleanParam(params.open)
+      const favoriteFilter = optionalBooleanParam(params.favorite)
+      const recentFilter = optionalBooleanParam(params.recent)
+      const missingFilter = optionalBooleanParam(params.missing)
       const includeMissing = params.includeMissing === true
+      const workspaceFilter: boolean | string | undefined =
+        typeof params.workspace === 'boolean'
+          ? params.workspace
+          : typeof params.workspace === 'string'
+            ? stringParam(params.workspace)
+            : undefined
 
       const [openTabs, recents, favorites, workspaces, settings] = await Promise.all([
         options.app.getOpenTabs().catch(() => null),
@@ -560,25 +757,9 @@ export function createOpenGitReadBotTools(options: CreateOpenGitBotToolsOptions)
       const activeRepoPath = openTabs?.activeTab?.kind === 'repo' ? openTabs.activeTab.repoPath : null
       const activeKey = activeRepoPath ? normalizePathKey(activeRepoPath) : null
 
-      interface Entry {
-        path: string
-        name: string
-        alias?: string
-        open: boolean
-        watched: boolean
-        active: boolean
-        favorite: boolean
-        lastOpened: number
-        workspaces: string[]
-        exists: boolean
-        webUrl?: string | null
-        commonDir?: string
-        isLinkedWorktree?: boolean
-        mainWorktreePath?: string
-      }
-
-      const byKey = new Map<string, Entry>()
-      const ensureEntry = (rawPath: string, fallbackName?: string): Entry => {
+      const byKey = new Map<string, RepositoryListEntry>()
+      const workspaceMetaByKey = new Map<string, { id: string; name: string }[]>()
+      const ensureEntry = (rawPath: string, fallbackName?: string): RepositoryListEntry => {
         const key = normalizePathKey(rawPath)
         let entry = byKey.get(key)
         if (!entry) {
@@ -589,6 +770,7 @@ export function createOpenGitReadBotTools(options: CreateOpenGitBotToolsOptions)
             watched: false,
             active: activeKey === key,
             favorite: false,
+            recent: false,
             lastOpened: 0,
             workspaces: [],
             exists: existsSync(rawPath),
@@ -612,6 +794,7 @@ export function createOpenGitReadBotTools(options: CreateOpenGitBotToolsOptions)
       for (const recent of recents) {
         if (!recent?.path) continue
         const entry = ensureEntry(recent.path, recent.name)
+        entry.recent = true
         if (recent.name && !entry.name) entry.name = recent.name
         if (recent.lastOpened > entry.lastOpened) entry.lastOpened = recent.lastOpened
       }
@@ -625,10 +808,44 @@ export function createOpenGitReadBotTools(options: CreateOpenGitBotToolsOptions)
           if (!repoPath) continue
           const entry = ensureEntry(repoPath)
           if (ws.name && !entry.workspaces.includes(ws.name)) entry.workspaces.push(ws.name)
+          const key = normalizePathKey(repoPath)
+          let metaList = workspaceMetaByKey.get(key)
+          if (!metaList) {
+            metaList = []
+            workspaceMetaByKey.set(key, metaList)
+          }
+          if (!metaList.some((item) => item.id === ws.id && item.name === ws.name)) {
+            metaList.push({ id: ws.id, name: ws.name })
+          }
         }
       }
 
-      const candidates = [...byKey.values()].filter((entry) => includeMissing || entry.exists || entry.watched)
+      const candidates = [...byKey.values()].filter((entry) => {
+        if (missingFilter === true) {
+          if (entry.exists) return false
+        } else if (missingFilter === false) {
+          if (!entry.exists) return false
+        } else if (!(includeMissing || entry.exists || entry.watched)) {
+          return false
+        }
+        if (openFilter !== undefined && entry.open !== openFilter) return false
+        if (favoriteFilter !== undefined && entry.favorite !== favoriteFilter) return false
+        if (recentFilter !== undefined && entry.recent !== recentFilter) return false
+        if (workspaceFilter !== undefined) {
+          const wsList = workspaceMetaByKey.get(normalizePathKey(entry.path)) ?? []
+          if (workspaceFilter === true) {
+            if (wsList.length === 0) return false
+          } else if (workspaceFilter === false) {
+            if (wsList.length > 0) return false
+          } else {
+            const needle = workspaceFilter.toLowerCase()
+            if (!wsList.some((w) => w.name.toLowerCase().includes(needle) || w.id.toLowerCase() === needle)) {
+              return false
+            }
+          }
+        }
+        return true
+      })
 
       await Promise.all(
         candidates.map(async (entry) => {
@@ -647,22 +864,35 @@ export function createOpenGitReadBotTools(options: CreateOpenGitBotToolsOptions)
         }),
       )
 
-      candidates.sort((a, b) => {
-        if (a.active !== b.active) return a.active ? -1 : 1
-        if (a.open !== b.open) return a.open ? -1 : 1
-        if (a.favorite !== b.favorite) return a.favorite ? -1 : 1
-        if (a.lastOpened !== b.lastOpened) return b.lastOpened - a.lastOpened
-        return a.name.localeCompare(b.name)
-      })
+      let results: RepositoryListEntry[]
+      if (query) {
+        results = candidates
+          .map((entry) => ({ entry, match: matchRepositoryQuery(entry, query) }))
+          .filter((item): item is { entry: RepositoryListEntry; match: RepositoryQueryMatch } => item.match !== null)
+          .sort((a, b) => compareRepositoryMatches(a.match, b.match) || compareRepositoriesDefault(a.entry, b.entry))
+          .map((item) => item.entry)
+      } else {
+        results = candidates.sort(compareRepositoriesDefault)
+      }
 
-      if (candidates.length === 0) {
+      const hasSearchOrFilters =
+        Boolean(query) ||
+        openFilter !== undefined ||
+        favoriteFilter !== undefined ||
+        recentFilter !== undefined ||
+        workspaceFilter !== undefined ||
+        missingFilter !== undefined
+
+      if (results.length === 0) {
         return {
-          text: 'No repositories are currently open or recorded in OpenGit.',
+          text: hasSearchOrFilters
+            ? 'No repositories matched the specified search or filter criteria.'
+            : 'No repositories are currently open or recorded in OpenGit.',
           details: { count: 0, repositories: [] },
         }
       }
 
-      const lines = candidates.map((entry) => {
+      const lines = results.map((entry) => {
         const flags: string[] = []
         if (entry.active) flags.push('active')
         else if (entry.open) flags.push('open')
@@ -674,9 +904,10 @@ export function createOpenGitReadBotTools(options: CreateOpenGitBotToolsOptions)
         return `- ${display}${tagText}: ${entry.path}${wsText}`
       })
 
+      const body = `Found ${results.length} ${results.length === 1 ? 'repository' : 'repositories'}:\n${lines.join('\n')}`
       return {
-        text: `Found ${candidates.length} ${candidates.length === 1 ? 'repository' : 'repositories'}:\n${lines.join('\n')}`,
-        details: { count: candidates.length, repositories: candidates },
+        text: truncateText(body).text,
+        details: { count: results.length, repositories: results },
       }
     },
   }

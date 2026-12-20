@@ -206,7 +206,7 @@ with sender avatars and distinct system-origin cards, surfacing unread badges
 and notifications, and enforcing mandatory loop guards (5-hop depth cap,
 directed-edge cycle detection, rolling hourly per-bot call/token budgets, and
 reply-discipline system-prompt guidance). Built on top of the tool platform,
-OpenGit registers 9 default-allowed `opengit-read` tools (`list_repositories`,
+OpenGit registers 9 default-allowed `opengit-read` tools (`list_repositories` — supporting optional substring/fuzzy `query` matching across name, alias, and path plus combinable `open`, `favorite`, `recent`, `workspace`, and `missing` filters,
 `git_status`, `git_show_commit`, `git_list_branches`, `git_list_tags`,
 `git_search_history`, `view_issue`, `list_issues`, `view_pull_request`) and 7
 approval-gated `opengit-action` tools (`create_issue`, `comment_on_issue`,

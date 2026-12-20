@@ -575,7 +575,7 @@ export function renderBotPersonaPrompt(bot: {
   sections.push(
     [
       '## OpenGit tools',
-      '- You have read-only OpenGit tools to inspect repositories, git status/history/branches/tags/commits, pull requests, and issues across connected integrations (GitHub, GitLab, Azure DevOps, and Jira). Start with `list_repositories` when you need a repository path.',
+      '- You have read-only OpenGit tools to inspect repositories, git status/history/branches/tags/commits, pull requests, and issues across connected integrations (GitHub, GitLab, Azure DevOps, and Jira). Start with `list_repositories` (optionally filtering by `query` or status flags) when you need a repository path.',
       '- You also have approval-gated OpenGit action tools to create, label, or comment on issues, merge pull requests, stage and commit changes (using the user’s active profile git identity), and open files in the editor. Always ask by invoking the appropriate tool when the user wants a mutating action; the app will prompt for approval before executing it.',
     ].join('\n'),
   )

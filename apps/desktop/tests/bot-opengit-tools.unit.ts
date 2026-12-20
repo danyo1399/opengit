@@ -10,8 +10,10 @@ import { activityLog, clearActivity } from '../src/main/activity'
 import {
   OPENGIT_ACTION_TOOL_NAMES,
   OPENGIT_READ_TOOL_NAMES,
+  matchRepositoryQuery,
   registerOpenGitBotTools,
   type CreateOpenGitBotToolsOptions,
+  type RepositoryListEntry,
 } from '../src/main/botOpenGitTools'
 import { BotToolRegistry, type BotToolContext } from '../src/main/botToolRegistry'
 import { createGitApi } from '../src/main/git'
@@ -243,6 +245,9 @@ describe('OpenGit bot tool policy and registration', () => {
     const registry = new BotToolRegistry()
     registerOpenGitBotTools(registry, { repos, git, app: makeStubApp() })
 
+    expect(registry.get('search_repositories')).toBeUndefined()
+    expect(OPENGIT_READ_TOOL_NAMES).not.toContain('search_repositories')
+
     for (const name of OPENGIT_READ_TOOL_NAMES) {
       const entry = registry.get(name)
       expect(entry?.category).toBe('opengit-read')
@@ -324,6 +329,231 @@ describe('opengit-read tools', () => {
 
     // Read tools do not write scope:'bot' activity log entries.
     expect(activityLog('bot')).toHaveLength(0)
+  })
+
+  it('supports substring, fuzzy, multi-word, and ranked query matching on name, alias, and path', async () => {
+    const root = await makeTempDir('opengit-search-repos-')
+    const makeNamedRepo = async (rel: string): Promise<string> => {
+      const dir = path.join(root, rel)
+      await fs.mkdir(dir, { recursive: true })
+      const baseEnv: Record<string, string> = {
+        GIT_AUTHOR_NAME: 'Seed Author',
+        GIT_AUTHOR_EMAIL: 'seed@example.com',
+        GIT_COMMITTER_NAME: 'Seed Author',
+        GIT_COMMITTER_EMAIL: 'seed@example.com',
+      }
+      runGit(dir, ['init', '-q', '-b', 'main'], baseEnv)
+      runGit(dir, ['config', 'commit.gpgsign', 'false'], baseEnv)
+      await fs.writeFile(path.join(dir, 'README.md'), `# ${rel}\n`, 'utf8')
+      runGit(dir, ['add', '-A'], baseEnv)
+      runGit(dir, ['commit', '-q', '-m', 'Initial'], baseEnv)
+      return dir
+    }
+
+    const billing = await makeNamedRepo('acme/billing-service')
+    const coreAlias = await makeNamedRepo('internal/service-x')
+    const exactApi = await makeNamedRepo('work/api')
+    const prefixApi = await makeNamedRepo('work/api-gateway')
+    const pathApi = await makeNamedRepo('api/worker')
+
+    const repos = new RepoManager(() => undefined)
+    const infoCore = (await repos.inspect(coreAlias))!
+    const git = createGitApi({ repos, onProgress: () => undefined })
+
+    const app = makeStubApp({
+      getOpenTabs: vi.fn(async () => ({ repoPaths: [pathApi], activeTab: { kind: 'repo' as const, repoPath: pathApi } })),
+      getRecentRepos: vi.fn(async () => [
+        { path: billing, name: 'billing-service', lastOpened: 500 },
+        { path: coreAlias, name: 'service-x', lastOpened: 400 },
+        { path: exactApi, name: 'api', lastOpened: 300 },
+        { path: prefixApi, name: 'api-gateway', lastOpened: 200 },
+        { path: pathApi, name: 'worker', lastOpened: 100 },
+      ]),
+      getSettings: vi.fn(async () => ({ ...DEFAULT_SETTINGS, repoAliases: { [infoCore.commonDir]: 'Core Platform' } })),
+    })
+
+    const registry = new BotToolRegistry()
+    registerOpenGitBotTools(registry, { repos, git, app })
+    const pathsOf = (res: Awaited<ReturnType<typeof registry.executeTool>>) =>
+      (res.details as { repositories: RepositoryListEntry[] }).repositories.map((r) => r.path)
+
+    // Case-insensitive substring on name.
+    expect(pathsOf(await registry.executeTool('list_repositories', { query: 'BILLING' }, makeCtx()))).toEqual([billing])
+
+    // Case-insensitive substring on alias.
+    expect(pathsOf(await registry.executeTool('list_repositories', { query: 'core plat' }, makeCtx()))).toEqual([coreAlias])
+
+    // Case-insensitive substring on path segment.
+    expect(pathsOf(await registry.executeTool('list_repositories', { query: 'acme/bill' }, makeCtx()))).toEqual([billing])
+
+    // Multi-word matching across path and name/alias; rejects partial matches.
+    expect(pathsOf(await registry.executeTool('list_repositories', { query: 'acme service' }, makeCtx()))).toEqual([billing])
+    expect(pathsOf(await registry.executeTool('list_repositories', { query: 'internal platform' }, makeCtx()))).toEqual([coreAlias])
+    expect((await registry.executeTool('list_repositories', { query: 'acme nonexistent' }, makeCtx())).details).toMatchObject({ count: 0 })
+
+    // Fuzzy subsequence matching on name, alias, and path.
+    expect(pathsOf(await registry.executeTool('list_repositories', { query: 'bsvc' }, makeCtx()))).toContain(billing)
+    expect(pathsOf(await registry.executeTool('list_repositories', { query: 'cplat' }, makeCtx()))).toContain(coreAlias)
+    expect(pathsOf(await registry.executeTool('list_repositories', { query: 'apwkr' }, makeCtx()))).toContain(pathApi)
+
+    // Ranking: exact name > prefix name > substring on path (even though pathApi is active) > fuzzy path matches.
+    const apiRanked = pathsOf(await registry.executeTool('list_repositories', { query: 'api' }, makeCtx()))
+    expect(apiRanked.slice(0, 3)).toEqual([exactApi, prefixApi, pathApi])
+    // Verify alias beats path in same tier and exact > prefix > substring > fuzzy.
+    expect(matchRepositoryQuery({ name: 'api', path: '/x/api' }, 'api')?.kind).toBe('exact')
+    expect(matchRepositoryQuery({ name: 'api-gateway', path: '/x/api-gateway' }, 'api')?.kind).toBe('prefix')
+    expect(matchRepositoryQuery({ name: 'worker', alias: 'api-tools', path: '/x/worker' }, 'api')).toMatchObject({
+      field: 'alias',
+      kind: 'prefix',
+    })
+    expect(matchRepositoryQuery({ name: 'worker', path: '/api/worker' }, 'api')).toMatchObject({
+      field: 'path',
+      kind: 'substring',
+    })
+    expect(matchRepositoryQuery({ name: 'billing-service', path: '/x/billing-service' }, 'bsvc')).toMatchObject({
+      field: 'name',
+      kind: 'fuzzy',
+    })
+
+    // Whitespace-only query behaves identically to no query.
+    const defaultRes = await registry.executeTool('list_repositories', {}, makeCtx())
+    const blankQueryRes = await registry.executeTool('list_repositories', { query: '   ' }, makeCtx())
+    expect(pathsOf(blankQueryRes)).toEqual(pathsOf(defaultRes))
+    expect(blankQueryRes.text).toBe(defaultRes.text)
+
+    // Non-matching query returns non-error empty result with clear message.
+    const noMatch = await registry.executeTool('list_repositories', { query: 'zzzz-no-such-repo' }, makeCtx())
+    expect(noMatch.isError).toBeFalsy()
+    expect(noMatch.details).toEqual({ count: 0, repositories: [] })
+    expect(noMatch.text).toContain('No repositories matched the specified search or filter criteria.')
+  })
+
+  it('supports individual and combined filter flags including workspace, recent, and missing overrides', async () => {
+    const root = await makeTempDir('opengit-filter-repos-')
+    const makeNamedRepo = async (name: string): Promise<string> => {
+      const dir = path.join(root, name)
+      await fs.mkdir(dir, { recursive: true })
+      const baseEnv: Record<string, string> = {
+        GIT_AUTHOR_NAME: 'Seed Author',
+        GIT_AUTHOR_EMAIL: 'seed@example.com',
+        GIT_COMMITTER_NAME: 'Seed Author',
+        GIT_COMMITTER_EMAIL: 'seed@example.com',
+      }
+      runGit(dir, ['init', '-q', '-b', 'main'], baseEnv)
+      runGit(dir, ['config', 'commit.gpgsign', 'false'], baseEnv)
+      await fs.writeFile(path.join(dir, 'README.md'), `# ${name}\n`, 'utf8')
+      runGit(dir, ['add', '-A'], baseEnv)
+      runGit(dir, ['commit', '-q', '-m', 'Initial'], baseEnv)
+      return dir
+    }
+
+    const openFav = await makeNamedRepo('open-fav')
+    const watchedOnly = await makeNamedRepo('watched-only')
+    const closedRecent = await makeNamedRepo('billing-closed-recent')
+    const favWsOnly = await makeNamedRepo('fav-workspace-only')
+    const missingRecent = path.join(root, 'missing-recent')
+    const missingWs = path.join(root, 'missing-workspace')
+
+    const repos = new RepoManager(() => undefined)
+    vi.spyOn(repos, 'watchedPaths').mockReturnValue([watchedOnly])
+    const inspectSpy = vi.spyOn(repos, 'inspect')
+    const git = createGitApi({ repos, onProgress: () => undefined })
+
+    const app = makeStubApp({
+      getOpenTabs: vi.fn(async () => ({ repoPaths: [openFav], activeTab: { kind: 'repo' as const, repoPath: openFav } })),
+      getRecentRepos: vi.fn(async () => [
+        { path: closedRecent, name: 'billing-closed-recent', lastOpened: 0 },
+        { path: missingRecent, name: 'missing-recent', lastOpened: 300 },
+      ]),
+      getFavorites: vi.fn(async () => [
+        { path: openFav, name: 'open-fav', lastOpened: 100 },
+        { path: favWsOnly, name: 'fav-workspace-only', lastOpened: 50 },
+      ]),
+      getWorkspaces: vi.fn(async () => [
+        { id: 'ws-plat', name: 'Platform Core', repoPaths: [favWsOnly, closedRecent, missingWs] },
+      ]),
+    })
+
+    const registry = new BotToolRegistry()
+    registerOpenGitBotTools(registry, { repos, git, app })
+    const pathsOf = (res: Awaited<ReturnType<typeof registry.executeTool>>) =>
+      (res.details as { repositories: RepositoryListEntry[] }).repositories.map((r) => r.path)
+
+    // open: true includes watched repos; open: false excludes them.
+    expect(new Set(pathsOf(await registry.executeTool('list_repositories', { open: true }, makeCtx())))).toEqual(
+      new Set([openFav, watchedOnly]),
+    )
+    expect(new Set(pathsOf(await registry.executeTool('list_repositories', { open: false }, makeCtx())))).toEqual(
+      new Set([closedRecent, favWsOnly]),
+    )
+
+    // favorite: true / false.
+    expect(new Set(pathsOf(await registry.executeTool('list_repositories', { favorite: true }, makeCtx())))).toEqual(
+      new Set([openFav, favWsOnly]),
+    )
+    expect(new Set(pathsOf(await registry.executeTool('list_repositories', { favorite: false }, makeCtx())))).toEqual(
+      new Set([watchedOnly, closedRecent]),
+    )
+
+    // recent: true / false (even when lastOpened is 0).
+    expect(pathsOf(await registry.executeTool('list_repositories', { recent: true }, makeCtx()))).toEqual([closedRecent])
+    expect(new Set(pathsOf(await registry.executeTool('list_repositories', { recent: false }, makeCtx())))).toEqual(
+      new Set([openFav, watchedOnly, favWsOnly]),
+    )
+
+    // workspace: boolean, case-insensitive name substring, workspace ID, and blank string treated as omitted.
+    expect(new Set(pathsOf(await registry.executeTool('list_repositories', { workspace: true }, makeCtx())))).toEqual(
+      new Set([favWsOnly, closedRecent]),
+    )
+    expect(new Set(pathsOf(await registry.executeTool('list_repositories', { workspace: false }, makeCtx())))).toEqual(
+      new Set([openFav, watchedOnly]),
+    )
+    expect(new Set(pathsOf(await registry.executeTool('list_repositories', { workspace: 'platform' }, makeCtx())))).toEqual(
+      new Set([favWsOnly, closedRecent]),
+    )
+    expect(new Set(pathsOf(await registry.executeTool('list_repositories', { workspace: 'WS-PLAT' }, makeCtx())))).toEqual(
+      new Set([favWsOnly, closedRecent]),
+    )
+    expect(pathsOf(await registry.executeTool('list_repositories', { workspace: '   ' }, makeCtx()))).toHaveLength(4)
+
+    // missing: true overrides default exclusion without includeMissing; missing: false overrides includeMissing: true.
+    expect(new Set(pathsOf(await registry.executeTool('list_repositories', { missing: true }, makeCtx())))).toEqual(
+      new Set([missingRecent, missingWs]),
+    )
+    expect(pathsOf(await registry.executeTool('list_repositories', { missing: false, includeMissing: true }, makeCtx()))).toHaveLength(4)
+
+    // Structural filters run before repos.inspect.
+    inspectSpy.mockClear()
+    const combinedRecentClosed = await registry.executeTool('list_repositories', { recent: true, open: false }, makeCtx())
+    expect(pathsOf(combinedRecentClosed)).toEqual([closedRecent])
+    expect(inspectSpy).toHaveBeenCalledTimes(1)
+    expect(inspectSpy).toHaveBeenCalledWith(closedRecent)
+
+    // Combined filter sets and query + filter combinations.
+    expect(pathsOf(await registry.executeTool('list_repositories', { open: true, favorite: true }, makeCtx()))).toEqual([openFav])
+    expect(pathsOf(await registry.executeTool('list_repositories', { favorite: true, workspace: 'Platform' }, makeCtx()))).toEqual([favWsOnly])
+    expect(pathsOf(await registry.executeTool('list_repositories', { missing: true, recent: true }, makeCtx()))).toEqual([missingRecent])
+    expect(
+      pathsOf(await registry.executeTool('list_repositories', { query: 'billing', workspace: 'Platform', open: false }, makeCtx())),
+    ).toEqual([closedRecent])
+
+    // Tool summary formatting.
+    const tool = registry.get('list_repositories')!
+    expect(tool.summarize?.({})).toBe('')
+    expect(
+      tool.summarize?.({ query: 'billing', open: true, favorite: false, recent: true, workspace: 'Platform', missing: true }),
+    ).toBe('"billing", open, !favorite, recent, workspace:Platform, missing')
+    expect(tool.summarize?.({ includeMissing: true })).toBe('including missing')
+  })
+
+  it('normalizes Windows backslash separators when matching repository paths', () => {
+    const match = matchRepositoryQuery(
+      { name: 'billing', path: 'C:\\work\\acme\\billing' },
+      'acme/bill',
+    )
+    expect(match).not.toBeNull()
+    expect(match?.field).toBe('path')
+    expect(match?.kind).toBe('substring')
   })
 
   it('inspects status, commits, branches, tags, and commit history on a real git repository', async () => {
