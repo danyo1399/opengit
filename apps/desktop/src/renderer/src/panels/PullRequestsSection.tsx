@@ -2,12 +2,12 @@
 import { useEffect, useState } from 'react'
 import { AlertTriangle, Check, CircleAlert, Eye, Plus, Search } from 'lucide-react'
 import type { PullRequest } from '@shared/types'
-import { errorMessage } from '@renderer/api/client'
+import { api, errorMessage } from '@renderer/api/client'
 import { checkoutPullRequest, createPullRequestDialog, openOnGitHub, openProposal } from '@renderer/state/actions/github'
-import { onProposalsChanged, openProposals } from '@renderer/state/graphGitHub'
+import { onProposalsChanged, openProposals, proposalsChanged } from '@renderer/state/graphGitHub'
 import { isGitHub, listWords, useForge, type Proposals } from '@renderer/state/forge'
 import { useRepo, useRepoStore } from '@renderer/state/repoStore'
-import { openContextMenu } from '@renderer/state/uiStore'
+import { openContextMenu, toast } from '@renderer/state/uiStore'
 import { IconButton } from '@renderer/ui/Button'
 import { Spinner } from '@renderer/ui/Misc'
 
@@ -38,12 +38,30 @@ export function PullRequestsSection({ refreshKey = 0 }: { refreshKey?: number } 
   }, [filter])
   // Getting ready to make one, as fetching the template and drafting the description, which can take a while.
   const [creating, setCreating] = useState(false)
+  const [markingReady, setMarkingReady] = useState<Set<number>>(() => new Set())
   const create = async (): Promise<void> => {
     setCreating(true)
     try {
       await createPullRequestDialog(store)
     } finally {
       setCreating(false)
+    }
+  }
+  const markReady = async (pullRequest: PullRequest): Promise<void> => {
+    if (markingReady.has(pullRequest.number)) return
+    setMarkingReady((prev) => new Set(prev).add(pullRequest.number))
+    try {
+      await api.github.markPullRequestReadyForReview(path, pullRequest.number)
+      proposalsChanged(path)
+      toast('success', `Pull request #${pullRequest.number} marked ready for review`)
+    } catch (error) {
+      toast('error', `Could not mark pull request #${pullRequest.number} ready for review`, errorMessage(error))
+    } finally {
+      setMarkingReady((prev) => {
+        const next = new Set(prev)
+        next.delete(pullRequest.number)
+        return next
+      })
     }
   }
   // One made, merged or closed here is listed anew.
@@ -83,6 +101,15 @@ export function PullRequestsSection({ refreshKey = 0 }: { refreshKey?: number } 
   const open = (pullRequest: PullRequest): void => openProposal(store, pullRequest, forge)
   const menu = (pullRequest: PullRequest) => [
     ...(isGitHub(forge) ? [{ label: 'Open', onSelect: () => open(pullRequest) }] : []),
+    ...(isGitHub(forge) && pullRequest.state === 'open' && pullRequest.draft
+      ? [
+          {
+            label: 'Mark ready for review',
+            disabled: markingReady.has(pullRequest.number),
+            onSelect: () => void markReady(pullRequest),
+          },
+        ]
+      : []),
     { label: 'Open in browser', onSelect: () => openOnGitHub(pullRequest.url) },
     { label: `Check out ${pullRequest.head.ref}`, onSelect: () => void checkoutPullRequest(store, pullRequest, forge) },
     { label: 'Copy link', onSelect: () => void navigator.clipboard.writeText(pullRequest.url) },

@@ -545,6 +545,8 @@ export interface GitHubApi {
   mergePullRequest(repoPath: string, number: number, input: { method: MergeMethod }): Promise<PullRequestDetails>
   /** Close an open pull request, or reopen a closed one. */
   setPullRequestState(repoPath: string, number: number, state: 'open' | 'closed'): Promise<PullRequestDetails>
+  /** Mark an open draft pull request as ready for review. Resolves with it as it stands afterwards. */
+  markPullRequestReadyForReview(repoPath: string, number: number): Promise<PullRequestDetails>
   /** The repository's pull request template, from its working tree; empty when it has none. */
   pullRequestTemplate(repoPath: string): Promise<string>
   /**

@@ -293,7 +293,7 @@ export function MyPullRequestsView({ pullRequests, repos, repoMetaByPath, onRefr
         return
       }
       if (details.draft) {
-        toast('warning', 'Draft pull request', 'Mark it ready for review on GitHub before merging.')
+        toast('warning', 'Draft pull request', 'Mark it ready for review before merging.')
         return
       }
       if (details.mergeable === 'CONFLICTING') {
@@ -338,6 +338,20 @@ export function MyPullRequestsView({ pullRequests, repos, repoMetaByPath, onRefr
     }
   }
 
+  const markReadyFromLaunchpad = async (repo: RecentRepo, pr: PullRequest) => {
+    setRowBusy(pr.url, true)
+    try {
+      await api.github.markPullRequestReadyForReview(repo.path, pr.number)
+      proposalsChanged(repo.path)
+      toast('success', `Pull request #${pr.number} marked ready for review`)
+      onRefresh()
+    } catch (error) {
+      toast('error', `Could not mark pull request #${pr.number} ready for review`, errorMessage(error))
+    } finally {
+      setRowBusy(pr.url, false)
+    }
+  }
+
   const closeFromLaunchpad = async (repo: RecentRepo, pr: PullRequest) => {
     const confirmed = await confirm({
       title: `Close pull request #${pr.number}?`,
@@ -375,6 +389,13 @@ export function MyPullRequestsView({ pullRequests, repos, repoMetaByPath, onRefr
     }
     if (local?.github) {
       items.push({ type: 'separator' })
+      if (pr.draft && pr.state === 'open') {
+        items.push({
+          label: 'Mark ready for review',
+          icon: <GitPullRequest aria-hidden />,
+          onSelect: () => void markReadyFromLaunchpad(local.repo, pr),
+        })
+      }
       items.push({
         label: 'Merge pull request…',
         icon: <GitMerge aria-hidden />,

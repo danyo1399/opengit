@@ -12,7 +12,7 @@ import { checkoutPullRequest, showPullRequestChanges } from '@renderer/state/act
 import { copyText } from '@renderer/state/actions/repository'
 import { useApp } from '@renderer/state/appStore'
 import { useForge } from '@renderer/state/forge'
-import { proposalsChanged } from '@renderer/state/graphGitHub'
+import { onProposalsChanged, proposalsChanged } from '@renderer/state/graphGitHub'
 import { useRepo, useRepoStore } from '@renderer/state/repoStore'
 import { toast } from '@renderer/state/uiStore'
 import { Button, IconButton } from '@renderer/ui/Button'
@@ -172,6 +172,16 @@ export function PullRequestView({ number }: { number: number }) {
     window.addEventListener('focus', onFocus)
     return () => window.removeEventListener('focus', onFocus)
   }, [load])
+
+  useEffect(
+    () =>
+      onProposalsChanged((changed) => {
+        if (changed === repoPath && !busyRef.current && pullRequestRef.current) {
+          void load('background')
+        }
+      }),
+    [repoPath, load],
+  )
 
   /** Do something to the pull request; what GitHub answers is the pull request as it stands afterwards. */
   const act = async (doing: string, done: string, run: () => Promise<PullRequestDetails>): Promise<boolean> => {
@@ -371,7 +381,21 @@ export function PullRequestView({ number }: { number: number }) {
           {open && (
             <section className="og-prview__merge" aria-label="Merge" data-testid="pull-request-merge">
               {pullRequest.draft ? (
-                <p className="og-muted">This is a draft. Mark it ready for review on GitHub before it can be merged.</p>
+                <>
+                  <p className="og-muted og-prview__draft-note">This pull request is a draft. Mark it ready for review before it can be merged.</p>
+                  <Button
+                    variant="primary"
+                    disabled={busy}
+                    data-testid="pull-request-ready-button"
+                    onClick={() =>
+                      void act('mark the pull request ready for review', `Pull request #${number} marked ready for review`, () =>
+                        api.github.markPullRequestReadyForReview(repoPath, number),
+                      )
+                    }
+                  >
+                    Ready for review
+                  </Button>
+                </>
               ) : pullRequest.mergeMethods.length === 0 ? (
                 <p className="og-muted">The repository allows no way of merging.</p>
               ) : (

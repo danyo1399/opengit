@@ -516,7 +516,7 @@ const PR_LIST_META =
 const PR_FIELDS = `${PR_BASE_FIELDS} ${PR_LIST_META} ${CHECKS}`
 
 /** What a pull request is read with on its own: its text, its conversation, its reviews, and each check of its last commit by name. */
-const PR_DETAIL_FIELDS = `body bodyHTML ${PR_BASE_FIELDS}
+const PR_DETAIL_FIELDS = `id body bodyHTML ${PR_BASE_FIELDS}
   comments(first: 100) { nodes { author { login avatarUrl } body bodyHTML createdAt url isMinimized } }
   reviews(last: 50) { nodes { author { login avatarUrl } state body bodyHTML submittedAt url } }
   reviewRequests(first: 30) { nodes { requestedReviewer { __typename ... on User { login } ... on Team { name } } } }
@@ -1319,6 +1319,30 @@ export async function mergePullRequest(requester: Requester, slug: string, numbe
 
 export async function setPullRequestState(requester: Requester, slug: string, number: number, state: 'open' | 'closed'): Promise<void> {
   await requester.rest('PATCH', `${repoPath(slug)}/pulls/${number}`, { state })
+}
+
+/** Mark a draft pull request ready for review via GitHub's GraphQL API (REST does not support clearing `draft`). */
+export async function markPullRequestReadyForReview(
+  requester: Requester,
+  slug: string,
+  number: number,
+  pullRequestId?: string,
+): Promise<void> {
+  let id = pullRequestId?.trim() ?? ''
+  if (!id) {
+    const data = await requester.graphql<{ repository: { pullRequest: { id?: string | null } | null } | null }>(
+      'query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { id } } }',
+      { ...ownerAndName(slug), number },
+    )
+    const pr = data.repository?.pullRequest
+    if (!pr) throw new GitHubRequestError(`There is no pull request #${number} on ${slug}.`, 404)
+    id = typeof pr.id === 'string' ? pr.id.trim() : ''
+    if (!id) throw new GitHubRequestError(`Could not determine the node ID for pull request #${number} on ${slug}.`, 200)
+  }
+  await requester.graphql<{ markPullRequestReadyForReview: { pullRequest: { isDraft?: boolean } | null } | null }>(
+    'mutation($pullRequestId: ID!) { markPullRequestReadyForReview(input: { pullRequestId: $pullRequestId }) { pullRequest { isDraft } } }',
+    { pullRequestId: id },
+  )
 }
 
 /** Ask for reviews, assign and label a pull request just opened; each only where some are given. */

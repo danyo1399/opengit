@@ -1489,6 +1489,21 @@ export function createGitHubApi(context: GitHubContext = {}): GitHubApi {
       return detailsOf(slug, number)
     },
 
+    async markPullRequestReadyForReview(repoPath, number) {
+      if (!Number.isInteger(number) || number <= 0) throw new Error(`"${number}" is not the number of a pull request.`)
+      const slug = await repoSlug(repoPath)
+      if (!slug) throw new Error('This repository is not hosted on GitHub.')
+      const requester = await requesterFor(hostOf(slug))
+      const read = await client.viewPullRequestDetails(requester, slug, number)
+      const state = typeof read.node.state === 'string' ? read.node.state : ''
+      if (state !== 'OPEN') throw new Error(`Pull request #${number} is not open.`)
+      const pullRequestId = typeof read.node.id === 'string' && read.node.id ? read.node.id : undefined
+      if (read.node.isDraft !== false) {
+        await client.markPullRequestReadyForReview(requester, slug, number, pullRequestId)
+      }
+      return detailsOf(slug, number)
+    },
+
     async pullRequestTemplate(repoPath) {
       return findPullRequestTemplate(repoPath)
     },

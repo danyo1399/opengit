@@ -27,6 +27,8 @@ import {
   reviewPullRequest,
   mergePullRequest,
   setPullRequestState,
+  markPullRequestReadyForReview,
+  GitHubRequestError,
   viewPullRequestDetails,
   pullRequestParts,
   checkOf,
@@ -642,6 +644,49 @@ describe('the GitHub API, asked with a token', () => {
       ['POST', '/repos/octocat/demo/pulls/4/requested_reviewers', { reviewers: ['grace'] }],
       ['POST', '/repos/octocat/demo/issues/4/labels', { labels: ['bug'] }],
     ])
+  })
+
+  it('marks a draft pull request ready for review via GraphQL using a provided node ID', async () => {
+    answers.set('graphql', () => ({
+      json: { data: { markPullRequestReadyForReview: { pullRequest: { isDraft: false } } } },
+    }))
+    await markPullRequestReadyForReview(tokenRequester(credential), 'octocat/demo', 4, 'PR_kwDO123')
+    expect(asked).toHaveLength(1)
+    expect(asked[0].path).toBe('/graphql')
+    expect(String(asked[0].body.query)).toContain('markPullRequestReadyForReview')
+    expect(asked[0].body.variables).toEqual({ pullRequestId: 'PR_kwDO123' })
+  })
+
+  it('looks up the pull request node ID before marking ready when none is provided', async () => {
+    answers.set('graphql', (body) => {
+      if (String(body.query).includes('markPullRequestReadyForReview')) {
+        return { json: { data: { markPullRequestReadyForReview: { pullRequest: { isDraft: false } } } } }
+      }
+      return { json: { data: { repository: { pullRequest: { id: 'PR_lookup_4' } } } } }
+    })
+    await markPullRequestReadyForReview(tokenRequester(credential), 'octocat/demo', 4)
+    expect(asked).toHaveLength(2)
+    expect(asked[0].body.variables).toEqual({ owner: 'octocat', name: 'demo', number: 4 })
+    expect(String(asked[1].body.query)).toContain('markPullRequestReadyForReview')
+    expect(asked[1].body.variables).toEqual({ pullRequestId: 'PR_lookup_4' })
+  })
+
+  it('throws a 404 GitHubRequestError when looking up a missing pull request to mark ready', async () => {
+    answers.set('graphql', () => ({
+      json: { data: { repository: { pullRequest: null } } },
+    }))
+    await expect(markPullRequestReadyForReview(tokenRequester(credential), 'octocat/demo', 404)).rejects.toSatisfy(
+      (error: unknown) => error instanceof GitHubRequestError && error.status === 404,
+    )
+  })
+
+  it('propagates GraphQL errors when marking a pull request ready for review fails', async () => {
+    answers.set('graphql', () => ({
+      json: { errors: [{ message: 'Viewer does not have permission.' }] },
+    }))
+    await expect(markPullRequestReadyForReview(tokenRequester(credential), 'octocat/demo', 4, 'PR_kwDO123')).rejects.toSatisfy(
+      (error: unknown) => error instanceof GitHubRequestError && error.message.includes('Viewer does not have permission.'),
+    )
   })
 
   it('lists forks and owners, makes a repository under the user or an organisation, and adds an SSH key', async () => {

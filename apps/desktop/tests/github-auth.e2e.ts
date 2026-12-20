@@ -136,7 +136,7 @@ async function standInGitHub() {
     }
   }
   /** What has been done to the pull requests, by number, as GitHub would keep it. */
-  const said = new Map<number, { title?: string; comments: Record<string, unknown>[]; reviews: Record<string, unknown>[]; state: string; checks: Record<string, unknown>[] }>()
+  const said = new Map<number, { title?: string; isDraft?: boolean; comments: Record<string, unknown>[]; reviews: Record<string, unknown>[]; state: string; checks: Record<string, unknown>[] }>()
   const of = (number: number) => {
     if (!said.has(number)) {
       said.set(number, {
@@ -149,11 +149,16 @@ async function standInGitHub() {
     return said.get(number)!
   }
   const details = (number: number) => {
-    const base = number === 1 ? pullRequest(1, 'Answer the question', 'ada') : pullRequest(2, 'Rewrite everything', 'linus')
+    const base =
+      number === 1
+        ? pullRequest(1, 'Answer the question', 'ada')
+        : pullRequest(2, 'Rewrite everything', 'linus', { isDraft: true })
     const current = of(number)
     return {
       ...base,
+      id: `PR_${number}`,
       ...(current.title ? { title: current.title } : {}),
+      isDraft: current.isDraft ?? base.isDraft,
       state: current.state,
       body: 'This answers **the question**.',
       comments: { nodes: current.comments },
@@ -166,6 +171,7 @@ async function standInGitHub() {
   }
   let approved = false
   let failNextDetails = false
+  let failNextMarkReady: string | null = null
   let allowedMergeMethods = { merge: true, squash: true, rebase: false }
   /** Tokens revoked since they were handed out, which are refused as GitHub refuses them. */
   const revoked = new Set<string>()
@@ -247,6 +253,18 @@ async function standInGitHub() {
         const number = Number(parsed.variables?.number)
         return json(200, { data: { repository: { issue: issueDetails(number) } } })
       }
+      if (query.includes('markPullRequestReadyForReview')) {
+        if (failNextMarkReady) {
+          const message = failNextMarkReady
+          failNextMarkReady = null
+          return json(200, { errors: [{ message }] })
+        }
+        const pullRequestId = String(parsed.variables?.pullRequestId ?? '')
+        const match = /^PR_(\d+)$/.exec(pullRequestId)
+        if (!match) return json(200, { errors: [{ message: `Unknown pull request id: ${pullRequestId}` }] })
+        of(Number(match[1])).isDraft = false
+        return json(200, { data: { markPullRequestReadyForReview: { pullRequest: { id: pullRequestId, isDraft: false } } } })
+      }
       if (query.includes('pullRequest(number')) {
         if (failNextDetails) {
           failNextDetails = false
@@ -265,7 +283,20 @@ async function standInGitHub() {
         })
       }
       if (query.includes('object(oid')) return json(200, { data: { repository: { a0: { author: { user: { avatarUrl: 'https://avatars.example/ada.png' } } } } } })
-      if (query.includes('pullRequests(')) return json(200, { data: { repository: { pullRequests: { nodes: [pullRequest(1, 'Answer the question', 'ada'), pullRequest(2, 'Rewrite everything', 'linus', { isDraft: true })] } } } })
+      if (query.includes('pullRequests(')) {
+        return json(200, {
+          data: {
+            repository: {
+              pullRequests: {
+                nodes: [
+                  pullRequest(1, 'Answer the question', 'ada', { isDraft: said.get(1)?.isDraft ?? false }),
+                  pullRequest(2, 'Rewrite everything', 'linus', { isDraft: said.get(2)?.isDraft ?? true }),
+                ],
+              },
+            },
+          },
+        })
+      }
       if (query.includes('search(')) {
         const q = String(parsed.variables?.q ?? '')
         return json(200, { data: { search: { nodes: q.includes('review-requested:@me') ? [{ number: 2 }] : [] } } })
@@ -304,6 +335,7 @@ async function standInGitHub() {
     pullRequest: of,
     issue: issueOf,
     failNextDetails: () => void (failNextDetails = true),
+    failNextMarkReady: (message: string) => void (failNextMarkReady = message),
     setAllowedMergeMethods: (next: { merge: boolean; squash: boolean; rebase: boolean }) => void (allowedMergeMethods = next),
   }
 }
@@ -1150,5 +1182,94 @@ describe('signing in to GitHub in Preferences, instead of with the gh CLI', () =
     const workSettingsPath = path.join(dataDir, 'profiles', 'work', 'settings.json')
     await expect.poll(() => readMergePref(workSettingsPath).catch(() => undefined)).toBe('rebase')
     expect(await readMergePref(defaultSettingsPath)).toBe('squash')
+  })
+
+  test('marks draft pull requests ready for review from detail view, sidebar menu, and Launchpad', async () => {
+    const github = await standInGitHub()
+    github.pullRequest(1).isDraft = true
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+      f.git(['remote', 'add', 'origin', 'https://github.com/octocat/demo.git'])
+    })
+    app = await launchApp({ openPath: fixture.dir, path: await signedOutGh(fixture), env: { OPENGIT_GITHUB_API_URL: github.url } })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    expect(await invoke(page, 'github.signInWithToken', [{ host: 'github.com', token: PASTED_TOKEN }])).toMatchObject({ ok: true })
+    await ensureSectionOpen(page, 'pull-requests')
+    await page.locator('[data-section="pull requests"]').getByRole('button', { name: 'Refresh pull requests' }).click()
+
+    // 1. PullRequestView: draft shows Ready for review, surfaces errors, unlocks merge on success, and updates sidebar.
+    const pr1Row = page.getByTestId('pull-request-1')
+    await pr1Row.waitFor()
+    expect(await pr1Row.innerText()).toContain('Draft')
+    await pr1Row.click()
+    await page.getByTestId('pull-request-view').waitFor()
+    expect(await page.getByTestId('pull-request-state').innerText()).toBe('Draft')
+    const readyButton = page.getByTestId('pull-request-ready-button')
+    await readyButton.waitFor()
+    expect(await page.getByTestId('pull-request-merge-button').count()).toBe(0)
+
+    github.failNextMarkReady('Viewer does not have permission to mark this pull request ready for review.')
+    await readyButton.click()
+    const errorToast = page.getByRole('alert').filter({ hasText: 'Could not mark the pull request ready for review' })
+    await errorToast.waitFor()
+    await errorToast.getByRole('button', { name: 'Details' }).click()
+    await errorToast.getByText(/Viewer does not have permission to mark this pull request ready for review\./).waitFor()
+    expect(await page.getByTestId('pull-request-state').innerText()).toBe('Draft')
+    expect(await readyButton.isEnabled()).toBe(true)
+
+    await readyButton.click()
+    await expect.poll(() => page.getByTestId('pull-request-state').innerText()).toBe('Open')
+    await readyButton.waitFor({ state: 'detached' })
+    await page.getByTestId('pull-request-merge-button').waitFor()
+    await expect.poll(() => pr1Row.innerText()).not.toContain('Draft')
+    expect(
+      github.asked.some(
+        (item) =>
+          item.path === '/graphql' &&
+          item.query.includes('markPullRequestReadyForReview') &&
+          item.variables.pullRequestId === 'PR_1',
+      ),
+    ).toBe(true)
+
+    // 2. Sidebar context menu: omitted for non-draft PR #1, shown for draft PR #2 and clears its draft state.
+    await pr1Row.click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Open', exact: true }).waitFor()
+    expect(await page.getByRole('menuitem', { name: 'Mark ready for review' }).count()).toBe(0)
+    await page.keyboard.press('Escape')
+
+    const pr2Row = page.getByTestId('pull-request-2')
+    expect(await pr2Row.innerText()).toContain('Draft')
+    await pr2Row.click({ button: 'right' })
+    await page.getByRole('menuitem', { name: 'Mark ready for review' }).click()
+    await expect.poll(() => pr2Row.innerText()).not.toContain('Draft')
+    expect(
+      github.asked.some(
+        (item) =>
+          item.path === '/graphql' &&
+          item.query.includes('markPullRequestReadyForReview') &&
+          item.variables.pullRequestId === 'PR_2',
+      ),
+    ).toBe(true)
+
+    // 3. Launchpad My pull requests: draft PR #1 moves out of DRAFT and enables merge action.
+    github.pullRequest(1).isDraft = true
+    await page.getByRole('tab', { name: 'Launchpad' }).click()
+    await page.getByTestId('launchpad').waitFor()
+    await page.getByTestId('launchpad-tab-mine').click()
+    await page.getByTestId('launchpad-my-pull-requests').waitFor()
+    const draftGroup = page.getByTestId('launchpad-mypr-group-draft')
+    await draftGroup.getByTestId('launchpad-mypr-row-1').waitFor()
+
+    await page.getByTestId('launchpad-mypr-menu-1').click()
+    expect(await page.getByRole('menuitem', { name: 'Merge pull request…' }).isDisabled()).toBe(true)
+    await page.getByRole('menuitem', { name: 'Mark ready for review' }).click()
+    await draftGroup.waitFor({ state: 'detached' })
+    await page.getByTestId('launchpad-mypr-row-1').waitFor()
+
+    await page.getByTestId('launchpad-mypr-menu-1').click()
+    expect(await page.getByRole('menuitem', { name: 'Mark ready for review' }).count()).toBe(0)
+    expect(await page.getByRole('menuitem', { name: 'Merge pull request…' }).isEnabled()).toBe(true)
   })
 })
