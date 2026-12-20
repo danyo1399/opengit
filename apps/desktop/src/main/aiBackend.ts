@@ -10,6 +10,7 @@ import type {
   AgentChatEvent,
   AgentModelInfo,
 } from '../shared/agentChat'
+import type { BotCompactionResult, BotCompactionSettings } from '../shared/bots'
 import type { AiCatalogProvider, AiModelRef, AiReasoningEffort, AiSettings } from '../shared/types'
 
 /** A single-turn text completion request (commit messages, stash messages, connection test, session naming). */
@@ -61,6 +62,26 @@ export interface PreparedAttachments {
 /** Normalized events emitted by an `AgentChatSessionHandle` to the chat session manager. */
 export type AgentChatSessionEvent = AgentChatEvent | { type: 'steer_delivered' }
 
+/** Result returned by a backend-agnostic custom tool registered on a chat session. */
+export interface AgentCustomToolResult {
+  text: string
+  details?: unknown
+  isError?: boolean
+}
+
+/** Backend-agnostic custom tool registered on an interactive chat session (e.g. bot history/memory tools). */
+export interface AgentCustomTool {
+  name: string
+  label: string
+  description: string
+  promptSnippet?: string
+  /** JSON Schema object describing the tool's input parameters. */
+  parameters: Record<string, unknown>
+  /** When true, remains active and allowed even when the session is in read-only tool mode. */
+  readOnlySafe?: boolean
+  execute(params: Record<string, unknown>, signal?: AbortSignal): Promise<AgentCustomToolResult>
+}
+
 /** Live handle to one interactive agent chat session. */
 export interface AgentChatSessionHandle {
   /** Currently active model for this session, or null when none is configured. */
@@ -69,6 +90,8 @@ export interface AgentChatSessionHandle {
   readonly reasoningEffort?: AiReasoningEffort
   /** Whether the agent is currently streaming a turn. */
   readonly isStreaming: boolean
+  /** Whether compaction is currently running on this session. */
+  readonly isCompacting?: boolean
   /** Path to the persisted pi session file, if file-backed persistence is enabled. */
   readonly sessionFile?: string
   /** Subscribe to normalized chat events emitted during turns. */
@@ -83,6 +106,10 @@ export interface AgentChatSessionHandle {
   clearQueue?(): void
   /** Abort the current run. */
   abort(): Promise<void>
+  /** Manually compact the session context with optional focus instructions. */
+  compact?(customInstructions?: string): Promise<BotCompactionResult>
+  /** Update per-session compaction settings on a live session. */
+  setCompactionSettings?(settings: BotCompactionSettings): void
   /** Switch the session's model to a configured model. */
   setModel(provider: string, id: string): Promise<AgentModelInfo>
   /** Re-validate or adopt a model after app AI settings change. */
@@ -112,6 +139,10 @@ export interface CreateChatSessionOptions {
   includeGitTool?: boolean
   /** When true, skips project context file (`AGENTS.md`) auto-discovery in `cwd`. */
   noContextFiles?: boolean
+  /** Optional additional custom tools exposed on this chat session. */
+  customTools?: AgentCustomTool[]
+  /** Optional per-session compaction policy (used by long-lived Bots). */
+  compaction?: BotCompactionSettings
   /** Directory where pi session files are stored when disk persistence is enabled. */
   sessionDir?: string
   /** Existing pi session file to resume. */

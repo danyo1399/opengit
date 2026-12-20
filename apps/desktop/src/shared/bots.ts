@@ -9,6 +9,165 @@ import type { AiModelRef, AiReasoningEffort } from './types'
 
 export type { MessageQuote }
 
+export interface BotCompactionSettings {
+  /** Whether automatic threshold compaction is enabled (defaults to true). */
+  enabled: boolean
+  /**
+   * Optional explicit `reserveTokens` override for threshold compaction (`contextWindow - reserveTokens`).
+   * When omitted or null, a model-aware reserve is derived from the active model's context window.
+   */
+  reserveTokens?: number | null
+  /** Approximate recent token tail kept verbatim during compaction (defaults to 8_000). */
+  keepRecentTokens: number
+}
+
+export interface BotSettings {
+  compaction: BotCompactionSettings
+}
+
+export interface BotSettingsPatch {
+  compaction?: Partial<BotCompactionSettings>
+}
+
+export interface BotCompactionResult {
+  summary: string
+  tokensBefore: number
+  estimatedTokensAfter?: number
+}
+
+export type BotMemoryKind = 'fact' | 'preference' | 'decision' | 'entity'
+export const BOT_MEMORY_KINDS: readonly BotMemoryKind[] = ['fact', 'preference', 'decision', 'entity']
+
+export interface BotMemoryItem {
+  id: number
+  botId: string
+  kind: BotMemoryKind
+  content: string
+  sourceMessageId: number | null
+  createdAt: number
+  updatedAt: number
+  lastUsedAt: number | null
+}
+
+export interface BotPromptMemory {
+  kind: BotMemoryKind
+  content: string
+}
+
+export const DEFAULT_BOT_COMPACTION_KEEP_RECENT_TOKENS = 8_000
+export const DEFAULT_BOT_COMPACTION_TARGET_CONTEXT_TOKENS = 24_000
+export const DEFAULT_MODEL_CONTEXT_WINDOW = 128_000
+export const BOT_MEMORY_MAX_PER_BOT = 500
+export const BOT_MEMORY_PROMPT_MAX_ITEMS = 50
+export const BOT_MEMORY_PROMPT_MAX_TOKENS = 2_000
+
+export function validBotMemoryKind(value: unknown): BotMemoryKind {
+  if (value === 'preference' || value === 'decision' || value === 'entity') return value
+  return 'fact'
+}
+
+export function defaultBotSettings(): BotSettings {
+  return {
+    compaction: {
+      enabled: true,
+      reserveTokens: null,
+      keepRecentTokens: DEFAULT_BOT_COMPACTION_KEEP_RECENT_TOKENS,
+    },
+  }
+}
+
+function parseNonNegativeInt(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+    return Math.floor(value)
+  }
+  return null
+}
+
+/** Merge a partial or untrusted settings object into normalized `BotSettings`. */
+export function normalizeBotSettings(raw?: unknown, base: BotSettings = defaultBotSettings()): BotSettings {
+  const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : null
+  const compactionRaw = obj?.compaction && typeof obj.compaction === 'object' ? (obj.compaction as Record<string, unknown>) : null
+  const enabled = typeof compactionRaw?.enabled === 'boolean' ? compactionRaw.enabled : base.compaction.enabled
+  let reserveTokens: number | null = base.compaction.reserveTokens ?? null
+  if (compactionRaw && 'reserveTokens' in compactionRaw) {
+    reserveTokens = compactionRaw.reserveTokens === null || compactionRaw.reserveTokens === undefined
+      ? null
+      : (parseNonNegativeInt(compactionRaw.reserveTokens) ?? reserveTokens)
+  }
+  const keepRecentTokens =
+    compactionRaw && 'keepRecentTokens' in compactionRaw
+      ? (parseNonNegativeInt(compactionRaw.keepRecentTokens) ?? base.compaction.keepRecentTokens)
+      : base.compaction.keepRecentTokens
+  return {
+    compaction: {
+      enabled,
+      reserveTokens,
+      keepRecentTokens,
+    },
+  }
+}
+
+export function parseBotSettingsJson(raw: unknown): BotSettings {
+  if (typeof raw !== 'string' || !raw.trim()) return defaultBotSettings()
+  try {
+    return normalizeBotSettings(JSON.parse(raw))
+  } catch {
+    return defaultBotSettings()
+  }
+}
+
+export function serializeBotSettingsJson(settings: BotSettings): string {
+  const normalized = normalizeBotSettings(settings)
+  return JSON.stringify({
+    compaction: {
+      enabled: normalized.compaction.enabled,
+      ...(normalized.compaction.reserveTokens !== null && normalized.compaction.reserveTokens !== undefined
+        ? { reserveTokens: normalized.compaction.reserveTokens }
+        : {}),
+      keepRecentTokens: normalized.compaction.keepRecentTokens,
+    },
+  })
+}
+
+/**
+ * Resolve effective pi SDK `CompactionSettings` for a bot given the active model's context window.
+ *
+ * When `reserveTokens` is not explicitly set, derives a model-aware value so compaction runs
+ * frequently (~24k active tokens on large-window models, scaling down proportionally on smaller
+ * models) while keeping `keepRecentTokens` bounded below the compaction trigger.
+ */
+export function resolveBotCompactionSettings(
+  compaction: BotCompactionSettings,
+  contextWindow?: number | null,
+): { enabled: boolean; reserveTokens: number; keepRecentTokens: number } {
+  const windowTokens =
+    typeof contextWindow === 'number' && Number.isFinite(contextWindow) && contextWindow >= 1_024
+      ? Math.floor(contextWindow)
+      : DEFAULT_MODEL_CONTEXT_WINDOW
+  const requestedKeep = parseNonNegativeInt(compaction.keepRecentTokens) ?? DEFAULT_BOT_COMPACTION_KEEP_RECENT_TOKENS
+
+  let reserveTokens: number
+  const explicitReserve = parseNonNegativeInt(compaction.reserveTokens)
+  if (explicitReserve !== null) {
+    reserveTokens = Math.min(explicitReserve, Math.max(0, windowTokens - 1))
+  } else {
+    const desiredTrigger = Math.max(DEFAULT_BOT_COMPACTION_TARGET_CONTEXT_TOKENS, requestedKeep * 2)
+    const maxTrigger = Math.max(1_024, Math.floor(windowTokens * 0.75))
+    const triggerThreshold = Math.min(desiredTrigger, maxTrigger)
+    reserveTokens = Math.max(0, windowTokens - triggerThreshold)
+  }
+
+  const triggerThreshold = Math.max(1, windowTokens - reserveTokens)
+  const maxKeepRecent = Math.max(0, Math.floor(triggerThreshold * 0.6))
+  const keepRecentTokens = Math.min(requestedKeep, maxKeepRecent)
+
+  return {
+    enabled: Boolean(compaction.enabled),
+    reserveTokens,
+    keepRecentTokens,
+  }
+}
+
 export interface BotSummary {
   id: string
   name: string
@@ -21,6 +180,8 @@ export interface BotSummary {
   resolvedModel: AgentModelInfo | null
   reasoningEffort: AiReasoningEffort | null
   accessMode: AgentAccessMode
+  /** Per-bot settings persisted in SQLite (compaction policy, etc.). */
+  settings: BotSettings
   /** Absolute path to the bot's home folder under the active profile. */
   homeDir: string
   /** Path to the pi session `.jsonl` file relative to `homeDir`, or null before the first message. */
@@ -30,6 +191,7 @@ export interface BotSummary {
   lastMessageAt: number | null
   unread: number
   busy: boolean
+  compacting: boolean
   waitingApproval: boolean
 }
 
@@ -54,6 +216,7 @@ export interface CreateBotInput {
   model?: AiModelRef | null
   reasoningEffort?: AiReasoningEffort | null
   accessMode?: AgentAccessMode
+  settings?: BotSettingsPatch
 }
 
 export interface UpdateBotInput {
@@ -62,6 +225,7 @@ export interface UpdateBotInput {
   model?: AiModelRef | null
   reasoningEffort?: AiReasoningEffort | null
   accessMode?: AgentAccessMode
+  settings?: BotSettingsPatch
 }
 
 export interface BotPromptOptions {
@@ -183,11 +347,60 @@ export function parseBotAgentsMd(content: string): ParsedBotAgentsMd {
   return { id, name, created, model, instructions }
 }
 
+/** Estimate token count for plain prompt text using the conservative chars/4 heuristic. */
+export function estimatePromptTokens(text: string): number {
+  return Math.ceil(text.length / 4)
+}
+
+/**
+ * Render the `## Long-term memory` persona section from pre-ordered memories,
+ * capped by both item count (default 50) and token budget (default 2,000 tokens).
+ */
+export function renderBotMemorySection(
+  memories: readonly BotPromptMemory[],
+  options: { maxItems?: number; maxTokens?: number } = {},
+): string {
+  const maxItems = Math.max(0, options.maxItems ?? BOT_MEMORY_PROMPT_MAX_ITEMS)
+  const maxTokens = Math.max(0, options.maxTokens ?? BOT_MEMORY_PROMPT_MAX_TOKENS)
+  if (memories.length === 0 || maxItems === 0 || maxTokens === 0) return ''
+
+  const header = '## Long-term memory'
+  let usedTokens = estimatePromptTokens(`${header}\n`)
+  const lines: string[] = []
+
+  for (const memory of memories) {
+    if (lines.length >= maxItems) break
+    const text = memory.content.replace(/\s+/g, ' ').trim()
+    if (!text) continue
+    const line = `- [${validBotMemoryKind(memory.kind)}] ${text}`
+    const lineTokens = estimatePromptTokens(`${line}\n`)
+    if (usedTokens + lineTokens > maxTokens) {
+      if (lines.length === 0) {
+        const remainingChars = Math.max(0, (maxTokens - usedTokens) * 4)
+        if (remainingChars > 16) {
+          lines.push(`${line.slice(0, remainingChars - 1).trimEnd()}…`)
+        }
+      }
+      break
+    }
+    lines.push(line)
+    usedTokens += lineTokens
+  }
+
+  if (lines.length === 0) return ''
+  return `${header}\n${lines.join('\n')}`
+}
+
 /**
  * Render the bot's system persona prompt directly from its database record.
  * Passed explicitly into the AI backend so persona never depends on filesystem `AGENTS.md` discovery.
  */
-export function renderBotPersonaPrompt(bot: { name: string; instructions: string; homeDir?: string }): string {
+export function renderBotPersonaPrompt(bot: {
+  name: string
+  instructions: string
+  homeDir?: string
+  memories?: readonly BotPromptMemory[]
+}): string {
   const sections: string[] = [`You are "${bot.name.trim()}", a persistent AI assistant inside opengit.`]
   if (bot.homeDir) {
     sections.push(`Your dedicated home folder is ${bot.homeDir}. You are not tied to a Git repository unless the user asks you to work with a specific path.`)
@@ -195,6 +408,17 @@ export function renderBotPersonaPrompt(bot: { name: string; instructions: string
   const body = bot.instructions.trim()
   if (body) {
     sections.push(`Follow these role instructions:\n${body}`)
+  }
+  sections.push(
+    [
+      '## Conversation history and memory',
+      '- Older conversation turns may be summarized to keep your active context compact. When you need exact wording, earlier decisions, or details from before the summary, use `bot_search_history` to find relevant messages and `bot_read_message` to read a specific message in full.',
+      '- Save durable details as they come up using `remember` (user preferences, project decisions, recurring names or entities, and standing rules). Use `recall_memories` to search your saved memories when needed.',
+    ].join('\n'),
+  )
+  const memorySection = bot.memories?.length ? renderBotMemorySection(bot.memories) : ''
+  if (memorySection) {
+    sections.push(memorySection)
   }
   return sections.join('\n\n')
 }

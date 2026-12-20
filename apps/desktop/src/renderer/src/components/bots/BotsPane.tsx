@@ -7,8 +7,10 @@ import {
   ArrowDown,
   ArrowLeft,
   BotMessageSquare,
+  EllipsisVertical,
   FolderOpen,
   LoaderCircle,
+  Minimize2,
   Pencil,
   Plus,
   Reply,
@@ -42,7 +44,7 @@ import {
 import { api } from '@renderer/api/client'
 import { useApp } from '@renderer/state/appStore'
 import { useBots } from '@renderer/state/botStore'
-import { openContextMenu, type MenuItem } from '@renderer/state/uiStore'
+import { openContextMenu, openDropdown, type MenuItem } from '@renderer/state/uiStore'
 import { Button, IconButton } from '@renderer/ui/Button'
 import { EmptyState, SegmentedControl } from '@renderer/ui/Misc'
 import { MarkdownView } from '@renderer/components/code/MarkdownView'
@@ -57,7 +59,7 @@ import {
 } from '@renderer/components/chat/ChatTranscriptItems'
 import { cx } from '@renderer/util/cx'
 import { joinPath } from '@renderer/util/paths'
-import { confirmDeleteBot, openCreateBotDialog, openEditBotDialog } from './botDialogs'
+import { confirmDeleteBot, openCompactBotDialog, openCreateBotDialog, openEditBotDialog } from './botDialogs'
 import '../../styles/agentChat.css'
 import '../../styles/bots.css'
 
@@ -236,7 +238,11 @@ function BotBubbleItem({
     case 'approval':
       return <ApprovalItem item={item} onAnswer={onAnswerApproval} testIdPrefix="bot" />
     case 'notice':
-      return <div className={cx('og-chat__notice', item.tone === 'error' && 'og-chat__notice--error')}>{item.text}</div>
+      return (
+        <div className={cx('og-chat__notice', item.tone === 'error' && 'og-chat__notice--error')} data-testid="bot-notice">
+          {item.text}
+        </div>
+      )
   }
 }
 
@@ -251,6 +257,12 @@ function BotListView({ onClose }: { onClose: () => void }) {
     event.preventDefault()
     const items: MenuItem[] = [
       { label: 'Open chat', onSelect: () => void openBot(bot.id) },
+      {
+        label: 'Compact now…',
+        icon: <Minimize2 />,
+        disabled: bot.busy || bot.compacting || !bot.piSessionFile,
+        onSelect: () => void openCompactBotDialog(bot),
+      },
       { label: 'Edit bot…', icon: <Pencil />, onSelect: () => void openEditBotDialog(bot) },
       { label: 'Show home folder', icon: <FolderOpen />, onSelect: () => void api.app.showItemInFolder(bot.homeDir) },
       { type: 'separator' },
@@ -306,11 +318,13 @@ function BotListView({ onClose }: { onClose: () => void }) {
         ) : (
           <ul className="og-bots__list" data-testid="bots-list">
             {bots.map((bot) => {
-              const preview = bot.waitingApproval
-                ? 'Waiting for approval…'
-                : bot.busy
-                  ? 'Working…'
-                  : bot.lastMessage || 'No messages yet'
+              const preview = bot.compacting
+                ? 'Compacting…'
+                : bot.waitingApproval
+                  ? 'Waiting for approval…'
+                  : bot.busy
+                    ? 'Working…'
+                    : bot.lastMessage || 'No messages yet'
               const timestamp = bot.lastMessageAt ?? bot.createdAt
               return (
                 <li
@@ -534,9 +548,26 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
     botReasoning ?? bot.reasoningEffort ?? defaultReasoningEffort,
     supportedEfforts,
   )
-  const busy = transcript?.busy ?? bot.busy
+  const busy = Boolean(transcript?.busy || bot.busy || bot.compacting)
   const activity = activeTranscriptStatus(transcript)
   const canSend = Boolean(effectiveModel && draft.trim() && !busy)
+  const canCompact = Boolean(!busy && effectiveModel && (bot.piSessionFile || (transcript && transcript.items.length > 0)))
+
+  const openBotHeaderMenu = (event: ReactMouseEvent<HTMLButtonElement>) => {
+    const items: MenuItem[] = [
+      {
+        label: 'Compact now…',
+        icon: <Minimize2 />,
+        disabled: !canCompact,
+        onSelect: () => void openCompactBotDialog(bot),
+      },
+      { label: 'Edit bot…', icon: <Pencil />, onSelect: () => void openEditBotDialog(bot) },
+      { label: 'Show home folder', icon: <FolderOpen />, onSelect: () => void api.app.showItemInFolder(bot.homeDir) },
+      { type: 'separator' },
+      { label: 'Delete bot…', icon: <Trash2 />, danger: true, onSelect: () => void confirmDeleteBot(bot) },
+    ]
+    openDropdown(event.currentTarget, items)
+  }
 
   const providers = new Map<string, { label: string; models: AgentModelInfo[] }>()
   for (const model of models) {
@@ -571,6 +602,14 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
           {bot.name}
         </span>
         <div className="og-bots__header-actions">
+          <IconButton
+            icon={EllipsisVertical}
+            label="Bot menu"
+            tip="Bot actions (compact conversation, edit, delete)"
+            size="sm"
+            onClick={openBotHeaderMenu}
+            data-testid="bot-menu"
+          />
           <IconButton
             icon={Pencil}
             label="Edit bot"

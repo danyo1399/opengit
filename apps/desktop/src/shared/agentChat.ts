@@ -811,6 +811,18 @@ export function toolSummary(tool: string, args: unknown): string {
       return Array.isArray(input.args)
         ? input.args.filter((item): item is string => typeof item === 'string').join(' ')
         : ''
+    case 'bot_search_history':
+      return text('query')
+    case 'bot_read_message':
+      return input.messageId !== undefined ? `#${String(input.messageId)}` : ''
+    case 'remember': {
+      const kind = text('kind')
+      const content = text('content').replace(/\s+/g, ' ').trim()
+      const snippet = content.length > 120 ? `${content.slice(0, 119).trimEnd()}…` : content
+      return kind ? `[${kind}] ${snippet}` : snippet
+    }
+    case 'recall_memories':
+      return text('query') || 'recent'
     default: {
       const json = JSON.stringify(input)
       return json === '{}' ? '' : json.slice(0, 200)

@@ -6,8 +6,9 @@
  * credentials come exclusively from opengit's own `AiSettings`.
  */
 import { existsSync, promises as fs } from 'node:fs'
-import type { AgentSessionEvent, ExtensionFactory, ModelRuntime, ProviderConfig } from '@earendil-works/pi-coding-agent'
+import type { AgentSessionEvent, ExtensionFactory, ModelRuntime, ProviderConfig, SessionEntry, ToolDefinition } from '@earendil-works/pi-coding-agent'
 import { toolOutput, toolSummary, type AgentChatEvent, type AgentModelInfo } from '../shared/agentChat'
+import { resolveBotCompactionSettings, type BotCompactionSettings } from '../shared/bots'
 import {
   clampReasoningEffort,
   DEFAULT_AI_SETTINGS,
@@ -20,7 +21,16 @@ import {
 } from '../shared/settings'
 import type { AiCatalogProvider, AiCustomModel, AiModelRef, AiReasoningEffort, AiSettings, IssueDetails } from '../shared/types'
 import { readAttachments, type AttachmentImageTools } from './agentAttachments'
-import type { AgentChatSessionEvent, AgentChatSessionHandle, AiBackend, AiCompleteOptions, AiCompleteResult, AiReadOnlyTaskOptions, CreateChatSessionOptions } from './aiBackend'
+import type {
+  AgentChatSessionEvent,
+  AgentChatSessionHandle,
+  AgentCustomTool,
+  AiBackend,
+  AiCompleteOptions,
+  AiCompleteResult,
+  AiReadOnlyTaskOptions,
+  CreateChatSessionOptions,
+} from './aiBackend'
 import { recordActivityError } from './activity'
 import { logger } from './log'
 import { createReadOnlyGitTool } from './readOnlyGitTool'
@@ -35,7 +45,6 @@ const DEFAULT_MAX_TOOL_CALLS = 50
 const READ_ONLY_TASK_TOOLS = ['read', 'grep', 'find', 'ls', 'git'] as const
 const READ_ONLY_TASK_TOOL_SET: ReadonlySet<string> = new Set(READ_ONLY_TASK_TOOLS)
 const READ_ONLY_NON_GIT_TOOLS = ['read', 'grep', 'find', 'ls'] as const
-const READ_ONLY_NON_GIT_TOOL_SET: ReadonlySet<string> = new Set(READ_ONLY_NON_GIT_TOOLS)
 const CODING_CHAT_TOOLS = ['read', 'bash', 'edit', 'write'] as const
 const READ_ONLY_CHAT_PROMPT =
   'Read-only mode is active. You only have read-only inspection tools (read, grep, find, ls, git) and cannot modify files, write code to disk, or run shell commands. Answer questions, explain code, or outline plans without attempting to edit files or run commands.'
@@ -230,6 +239,158 @@ function extractAssistantResult(
     model: toModelInfo(rawModel, providerNames)!,
     ...(assistant.stopReason === 'length' ? { truncated: true } : {}),
   }
+}
+
+function formatCompactTokenCount(tokens: number): string {
+  const rounded = Math.max(0, Math.round(tokens))
+  if (rounded >= 1_000) {
+    return `${(rounded / 1_000).toFixed(1).replace(/\.0$/, '')}k`
+  }
+  return String(rounded)
+}
+
+function formatCompactionEndNotice(result: { tokensBefore?: number; estimatedTokensAfter?: number } | undefined): string {
+  const before = typeof result?.tokensBefore === 'number' && result.tokensBefore > 0 ? result.tokensBefore : null
+  const after =
+    typeof result?.estimatedTokensAfter === 'number' && result.estimatedTokensAfter > 0
+      ? result.estimatedTokensAfter
+      : null
+  if (before !== null && after !== null) {
+    return `Compacted conversation (~${formatCompactTokenCount(before)} → ~${formatCompactTokenCount(after)} tokens).`
+  }
+  if (before !== null) {
+    return `Compacted conversation (from ~${formatCompactTokenCount(before)} tokens).`
+  }
+  return 'Conversation compacted.'
+}
+
+/** Map a pi `AgentSessionEvent` into opengit's normalized `AgentChatEvent` stream. */
+export function forwardAgentSessionEvent(event: AgentSessionEvent, emit: (event: AgentChatEvent) => void): void {
+  switch (event.type) {
+    case 'message_update': {
+      const part = event.assistantMessageEvent
+      if (part.type === 'text_delta') emit({ type: 'text', delta: part.delta })
+      else if (part.type === 'thinking_start') emit({ type: 'thinking_start' })
+      else if (part.type === 'thinking_delta') emit({ type: 'thinking', delta: part.delta })
+      else if (part.type === 'thinking_end') emit({ type: 'thinking_end' })
+      else if (part.type === 'toolcall_start') emit({ type: 'toolcall_start' })
+      break
+    }
+    case 'message_end': {
+      const message = event.message as { role?: string; stopReason?: string; errorMessage?: string }
+      if (message.role !== 'assistant') break
+      emit({ type: 'message_end', error: message.stopReason === 'error' ? (message.errorMessage ?? 'The model failed.') : undefined })
+      break
+    }
+    case 'tool_execution_start':
+      emit({ type: 'tool_start', id: event.toolCallId, name: event.toolName, summary: toolSummary(event.toolName, event.args) })
+      break
+    case 'tool_execution_end':
+      emit({
+        type: 'tool_end',
+        id: event.toolCallId,
+        isError: event.isError,
+        output: toolOutput(event.result),
+        durationMs: (event as { durationMs?: number }).durationMs,
+      })
+      break
+    case 'auto_retry_start':
+      emit({ type: 'notice', tone: 'info', text: `Retrying (${event.attempt} of ${event.maxAttempts}): ${event.errorMessage}` })
+      break
+    case 'compaction_start':
+      emit({ type: 'notice', tone: 'info', text: 'Compacting the conversation…' })
+      break
+    case 'compaction_end':
+      if (event.aborted) {
+        emit({ type: 'notice', tone: 'info', text: 'Compaction cancelled.' })
+      } else if (event.errorMessage) {
+        emit({ type: 'notice', tone: 'error', text: event.errorMessage })
+      } else {
+        emit({ type: 'notice', tone: 'info', text: formatCompactionEndNotice(event.result) })
+      }
+      break
+    case 'agent_settled':
+      emit({ type: 'settled', aborted: event.aborted })
+      break
+  }
+}
+
+function wrapAgentCustomTool(tool: AgentCustomTool): ToolDefinition {
+  return {
+    name: tool.name,
+    label: tool.label,
+    description: tool.description,
+    ...(tool.promptSnippet ? { promptSnippet: tool.promptSnippet } : {}),
+    parameters: tool.parameters as ToolDefinition['parameters'],
+    async execute(_toolCallId, params, signal) {
+      const input = params && typeof params === 'object' ? (params as Record<string, unknown>) : {}
+      const result = await tool.execute(input, signal)
+      return {
+        content: [{ type: 'text', text: result.text }],
+        details: result.details ?? {},
+      }
+    },
+  }
+}
+
+/**
+ * When a user invokes manual compaction on a short session whose total token count
+ * is still smaller than `keepRecentTokens`, derive a smaller temporary keep budget so
+ * earlier turns can actually be summarized (keeping the latest turn intact when 2+ turns
+ * exist, or falling back to 0 for a single completed turn). Returns `null` when the
+ * configured `keepRecentTokens` already applies or there is nothing to compact.
+ */
+function computeShortSessionKeepRecentTokens(
+  sdk: PiSdk,
+  branch: SessionEntry[],
+  configuredKeepRecentTokens: number,
+): number | null {
+  if (branch.length === 0 || branch[branch.length - 1]?.type === 'compaction') return null
+  const projection = sdk.buildSessionProjection(branch)
+  const projectedEntries = projection.entries
+  const prevCompactionIndex = projectedEntries.findIndex(
+    (entry) => entry.sourceEntry.type === 'compaction' && entry.messages.length > 0,
+  )
+  const boundaryStart = prevCompactionIndex >= 0 ? prevCompactionIndex + 1 : 0
+
+  let totalTokens = 0
+  let visibleCount = 0
+  let lastUserIndex = -1
+  let visibleBeforeLastUser = 0
+  let runningVisible = 0
+
+  for (let i = boundaryStart; i < projectedEntries.length; i++) {
+    const entry = projectedEntries[i]
+    if (entry.sourceEntry.type === 'compaction') continue
+    const convMsgs = entry.messages.filter((m) => m.role !== 'system')
+    if (convMsgs.length === 0) continue
+    const entryTokens = entry.messages.reduce((sum, m) => sum + sdk.estimateTokens(m), 0)
+    totalTokens += entryTokens
+    visibleCount++
+    if (convMsgs.some((m) => m.role === 'user')) {
+      lastUserIndex = i
+      visibleBeforeLastUser = runningVisible
+    }
+    runningVisible++
+  }
+
+  if (visibleCount < 2 || totalTokens > configuredKeepRecentTokens) {
+    return null
+  }
+
+  if (lastUserIndex >= boundaryStart && visibleBeforeLastUser > 0) {
+    let lastTurnTokens = 0
+    for (let i = lastUserIndex; i < projectedEntries.length; i++) {
+      const entry = projectedEntries[i]
+      if (entry.sourceEntry.type === 'compaction') continue
+      lastTurnTokens += entry.messages.reduce((sum, m) => sum + sdk.estimateTokens(m), 0)
+    }
+    if (lastTurnTokens > 0 && lastTurnTokens < totalTokens) {
+      return lastTurnTokens
+    }
+  }
+
+  return 0
 }
 
 export interface CreatePiBackendOptions {
@@ -630,44 +791,7 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
   }
 
   function forwardEvent(event: AgentSessionEvent, emit: (event: AgentChatEvent) => void): void {
-    switch (event.type) {
-      case 'message_update': {
-        const part = event.assistantMessageEvent
-        if (part.type === 'text_delta') emit({ type: 'text', delta: part.delta })
-        else if (part.type === 'thinking_start') emit({ type: 'thinking_start' })
-        else if (part.type === 'thinking_delta') emit({ type: 'thinking', delta: part.delta })
-        else if (part.type === 'thinking_end') emit({ type: 'thinking_end' })
-        else if (part.type === 'toolcall_start') emit({ type: 'toolcall_start' })
-        break
-      }
-      case 'message_end': {
-        const message = event.message as { role?: string; stopReason?: string; errorMessage?: string }
-        if (message.role !== 'assistant') break
-        emit({ type: 'message_end', error: message.stopReason === 'error' ? (message.errorMessage ?? 'The model failed.') : undefined })
-        break
-      }
-      case 'tool_execution_start':
-        emit({ type: 'tool_start', id: event.toolCallId, name: event.toolName, summary: toolSummary(event.toolName, event.args) })
-        break
-      case 'tool_execution_end':
-        emit({
-          type: 'tool_end',
-          id: event.toolCallId,
-          isError: event.isError,
-          output: toolOutput(event.result),
-          durationMs: (event as { durationMs?: number }).durationMs,
-        })
-        break
-      case 'auto_retry_start':
-        emit({ type: 'notice', tone: 'info', text: `Retrying (${event.attempt} of ${event.maxAttempts}): ${event.errorMessage}` })
-        break
-      case 'compaction_start':
-        emit({ type: 'notice', tone: 'info', text: 'Compacting the conversation…' })
-        break
-      case 'agent_settled':
-        emit({ type: 'settled', aborted: event.aborted })
-        break
-    }
+    forwardAgentSessionEvent(event, emit)
   }
 
   async function createChatSession(sessionOptions: CreateChatSessionOptions): Promise<AgentChatSessionHandle> {
@@ -677,10 +801,20 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
 
     let readOnly = Boolean(sessionOptions.readOnly)
     const includeGitTool = sessionOptions.includeGitTool !== false
-    const readOnlyTools = includeGitTool ? READ_ONLY_TASK_TOOLS : READ_ONLY_NON_GIT_TOOLS
-    const readOnlyToolSet = includeGitTool ? READ_ONLY_TASK_TOOL_SET : READ_ONLY_NON_GIT_TOOL_SET
-    const readOnlyPrompt = includeGitTool ? READ_ONLY_CHAT_PROMPT : READ_ONLY_NO_GIT_CHAT_PROMPT
+    const extraTools = sessionOptions.customTools ?? []
+    const extraToolNames = extraTools.map((tool) => tool.name)
+    const extraReadOnlyToolNames = extraTools.filter((tool) => tool.readOnlySafe).map((tool) => tool.name)
+    const baseReadOnlyTools = includeGitTool ? READ_ONLY_TASK_TOOLS : READ_ONLY_NON_GIT_TOOLS
+    const readOnlyTools = [...baseReadOnlyTools, ...extraReadOnlyToolNames]
+    const readOnlyToolSet = new Set<string>(readOnlyTools)
+    const readOnlyPrompt =
+      extraReadOnlyToolNames.length > 0
+        ? `Read-only mode is active. You only have read-only inspection and bot-database tools (${readOnlyTools.join(', ')}) and cannot modify files, write code to disk, or run shell commands. Answer questions, explain code, or outline plans without attempting to edit files or run commands.`
+        : includeGitTool
+          ? READ_ONLY_CHAT_PROMPT
+          : READ_ONLY_NO_GIT_CHAT_PROMPT
     let personaPrompt = sessionOptions.personaPrompt?.trim() ?? ''
+    let compactionConfig: BotCompactionSettings | undefined = sessionOptions.compaction
 
     const approvalsExtension: ExtensionFactory = (agentExt) => {
       agentExt.on('before_agent_start', (event) => {
@@ -707,7 +841,11 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
       })
     }
 
-    const settingsManager = sdk.SettingsManager.inMemory({})
+    const initialModel = resolveRawModel(runtime, sessionOptions.preferredModel ?? configuredChatModel(), true)
+    const initialCompaction = compactionConfig
+      ? resolveBotCompactionSettings(compactionConfig, initialModel?.contextWindow)
+      : undefined
+    const settingsManager = sdk.SettingsManager.inMemory(initialCompaction ? { compaction: initialCompaction } : {})
     const customAppendPrompt = sessionOptions.appendSystemPrompt?.trim()
     const resourceLoader = new sdk.DefaultResourceLoader({
       cwd: sessionOptions.cwd,
@@ -755,8 +893,10 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
       sessionManager = sdk.SessionManager.inMemory(sessionOptions.cwd)
     }
 
-    const customTools = includeGitTool ? [createReadOnlyGitTool(sessionOptions.cwd, sdk.truncateHead)] : []
-    const initialModel = resolveRawModel(runtime, sessionOptions.preferredModel ?? configuredChatModel(), true)
+    const customTools: ToolDefinition[] = [
+      ...(includeGitTool ? [createReadOnlyGitTool(sessionOptions.cwd, sdk.truncateHead)] : []),
+      ...extraTools.map(wrapAgentCustomTool),
+    ]
     let desiredReasoningEffort: AiReasoningEffort = sessionOptions.reasoningEffort ?? configuredChatReasoningEffort()
     const explicitInitialThinking =
       sessionOptions.reasoningEffort || !hasExistingHistory
@@ -787,9 +927,19 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
       desiredReasoningEffort = agent.thinkingLevel as AiReasoningEffort
     }
 
+    const applyCompactionSettings = (modelLike: RawModelLike | undefined): void => {
+      if (!compactionConfig) return
+      const effective = resolveBotCompactionSettings(compactionConfig, modelLike?.contextWindow)
+      // Update auto-compaction toggle first (which rebuilds settings from globalSettings),
+      // then apply full overrides so model-aware reserveTokens and keepRecentTokens always win.
+      agent.setAutoCompactionEnabled(effective.enabled)
+      settingsManager.applyOverrides({ compaction: effective })
+    }
+    applyCompactionSettings(agent.model as unknown as RawModelLike | undefined)
+
     const applyToolMode = (nextReadOnly: boolean): void => {
       readOnly = nextReadOnly
-      agent.setActiveToolsByName(nextReadOnly ? [...readOnlyTools] : [...CODING_CHAT_TOOLS])
+      agent.setActiveToolsByName(nextReadOnly ? [...readOnlyTools] : [...CODING_CHAT_TOOLS, ...extraToolNames])
     }
     applyToolMode(readOnly)
 
@@ -833,6 +983,9 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
       },
       get isStreaming() {
         return agent.isStreaming
+      },
+      get isCompacting() {
+        return agent.isCompacting
       },
       get sessionFile() {
         return sessionManager.getSessionFile()
@@ -880,7 +1033,49 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
       },
       async abort() {
         handle.clearQueue?.()
+        if (agent.isCompacting) agent.abortCompaction()
         await agent.abort()
+      },
+      async compact(customInstructions) {
+        if (!activeModel()) {
+          throw new Error('No AI model is configured. Add a provider and model in Preferences › AI.')
+        }
+        const currentModel = agent.model as unknown as RawModelLike | undefined
+        const effective = compactionConfig
+          ? resolveBotCompactionSettings(compactionConfig, currentModel?.contextWindow)
+          : settingsManager.getCompactionSettings(currentModel as never)
+        const branch = sessionManager.getBranch()
+        const shortSessionKeep = computeShortSessionKeepRecentTokens(sdk, branch, effective.keepRecentTokens)
+        let adjusted = false
+        try {
+          if (shortSessionKeep !== null) {
+            settingsManager.applyOverrides({
+              compaction: {
+                ...effective,
+                keepRecentTokens: shortSessionKeep,
+              },
+            })
+            adjusted = true
+          }
+          const result = await agent.compact(customInstructions?.trim() || undefined)
+          return {
+            summary: result.summary,
+            tokensBefore: result.tokensBefore,
+            ...(result.estimatedTokensAfter !== undefined ? { estimatedTokensAfter: result.estimatedTokensAfter } : {}),
+          }
+        } finally {
+          if (adjusted) {
+            if (compactionConfig) {
+              applyCompactionSettings(currentModel)
+            } else {
+              settingsManager.applyOverrides({ compaction: effective })
+            }
+          }
+        }
+      },
+      setCompactionSettings(nextSettings) {
+        compactionConfig = nextSettings
+        applyCompactionSettings(agent.model as unknown as RawModelLike | undefined)
       },
       async setModel(provider, id) {
         if (!activeProviderIds.has(provider)) {
@@ -893,6 +1088,7 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
         if (!model) throw new Error(`The model ${provider}/${id} is not available.`)
         await agent.setModel(model)
         applyDesiredReasoning(model as unknown as RawModelLike)
+        applyCompactionSettings(model as unknown as RawModelLike)
         return toModelInfo(model as unknown as RawModelLike, providerNames)!
       },
       async syncModel(preferred) {
@@ -903,6 +1099,7 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
           if (refreshed) {
             await agent.setModel(refreshed)
             applyDesiredReasoning(refreshed as unknown as RawModelLike)
+            applyCompactionSettings(refreshed as unknown as RawModelLike)
             return
           }
         }
@@ -910,6 +1107,7 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
         if (next) {
           await agent.setModel(next as never)
           applyDesiredReasoning(next)
+          applyCompactionSettings(next)
         }
       },
       setReasoningEffort(effort) {

@@ -30,6 +30,7 @@ import {
   botNameError,
   formatQuotedPrompt,
   isValidBotId,
+  normalizeBotSettings,
   parseMessageQuote,
   renderBotAgentsMd,
   renderBotPersonaPrompt,
@@ -51,6 +52,7 @@ import type { AiModelRef, AiReasoningEffort, AiSettings, AppEvents } from '../sh
 import { recordActivityError } from './activity'
 import type { AgentChatSessionEvent, AgentChatSessionHandle, AiBackend } from './aiBackend'
 import { openBotsDb, type BotRecord, type BotsDb } from './botsDb'
+import { BOT_INTERNAL_TOOL_NAMES, createBotSessionTools } from './botTools'
 import { logger } from './log'
 import { broadcast } from './rpc'
 
@@ -68,6 +70,8 @@ interface LiveBotSession {
   itemRowIds: Map<number, number>
   /** Tools the user allowed for the rest of this live session. */
   alwaysAllowed: Set<string>
+  /** True while manual compaction is running on this session. */
+  compacting: boolean
   unsubscribe: () => void
   disposed: boolean
 }
@@ -233,13 +237,15 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       resolvedModel: resolveModelForRecord(record, models, defaultModel),
       reasoningEffort: record.reasoningEffort,
       accessMode: record.accessMode,
+      settings: record.settings,
       homeDir: botHomeDir(record.id),
       piSessionFile: record.piSessionFile,
       greeted: record.greeted,
       lastMessage: record.lastMessage,
       lastMessageAt: record.lastMessageAt,
       unread: record.unread,
-      busy: activeLive ? activeLive.transcript.busy : false,
+      busy: activeLive ? (activeLive.transcript.busy || activeLive.compacting) : false,
+      compacting: activeLive ? activeLive.compacting : false,
       waitingApproval: activeLive ? hasPendingApproval(activeLive.transcript) : false,
     }
   }
@@ -499,14 +505,33 @@ export function createBotsApi(options: CreateBotsApiOptions): {
 
     const resolvedSessionFile = record.piSessionFile ? resolveInside(homeDir, record.piSessionFile) : null
     const existingSessionFile = resolvedSessionFile && existsSync(resolvedSessionFile) ? resolvedSessionFile : undefined
+    const store = ensureDb()
+    const memories = store.listMemoriesForPrompt(record.id)
     const personaPrompt = renderBotPersonaPrompt({
       name: record.name,
       instructions: record.instructions,
       homeDir,
+      memories,
     })
 
-    const { transcript, rowIds } = ensureDb().hydrateTranscript(record.id)
+    const { transcript, rowIds } = store.hydrateTranscript(record.id)
     let session: LiveBotSession | null = null
+
+    const latestMessageId = (): number | null => {
+      const target = session
+      if (!target) return null
+      for (let i = target.transcript.items.length - 1; i >= 0; i--) {
+        const rowId = target.itemRowIds.get(i)
+        if (rowId !== undefined) return rowId
+      }
+      return null
+    }
+
+    const customTools = createBotSessionTools({
+      botId: record.id,
+      getDb: ensureDb,
+      getLatestMessageId: latestMessageId,
+    })
 
     const handle = await options.backend.createChatSession({
       cwd: homeDir,
@@ -515,12 +540,16 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       personaPrompt,
       includeGitTool: false,
       noContextFiles: true,
+      customTools,
+      compaction: record.settings.compaction,
       sessionDir: piDir,
       sessionId: record.id,
       ...(existingSessionFile ? { sessionFile: existingSessionFile } : {}),
       readOnly: record.accessMode === 'readonly',
       beforeToolCall: async (call) => {
         if (!session || session.disposed) return undefined
+        // Bot-scoped history lookup and long-term memory tools operate solely on this bot's own SQLite rows.
+        if (BOT_INTERNAL_TOOL_NAMES.has(call.toolName)) return undefined
         if (isToolBlocked(call.toolName, session.accessMode)) {
           return { block: true, reason: `Tool "${call.toolName}" is not available in read-only mode.` }
         }
@@ -542,6 +571,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       transcript,
       itemRowIds: rowIds,
       alwaysAllowed: new Set(),
+      compacting: false,
       unsubscribe: () => undefined,
       disposed: false,
     }
@@ -635,6 +665,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         model: normalizeModelRef(input.model),
         reasoningEffort: validReasoningEffort(input.reasoningEffort) ?? null,
         accessMode: input.accessMode ? validAgentAccess(input.accessMode) : defaultAccess,
+        settings: normalizeBotSettings(input.settings),
         piSessionFile: null,
         greeted: false,
         lastMessage: null,
@@ -683,6 +714,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
             : (validReasoningEffort(patch.reasoningEffort) ?? current.reasoningEffort)
           : current.reasoningEffort
       const nextAccess = patch.accessMode !== undefined ? validAgentAccess(patch.accessMode) : current.accessMode
+      const nextSettings =
+        patch.settings !== undefined ? normalizeBotSettings(patch.settings, current.settings) : current.settings
       const now = Date.now()
 
       // Write agents.md atomically BEFORE mutating SQLite; a failed write aborts the update.
@@ -701,6 +734,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         model: nextModel,
         reasoningEffort: nextReasoning,
         accessMode: nextAccess,
+        settings: nextSettings,
         updatedAt: now,
       })
       if (!updated) throw new Error('That bot no longer exists.')
@@ -708,15 +742,23 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       const live = resolvedLive.get(botId)
       if (live && !live.disposed) {
         live.handle.setPersonaPrompt?.(
-          renderBotPersonaPrompt({ name: updated.name, instructions: updated.instructions, homeDir: live.homeDir }),
+          renderBotPersonaPrompt({
+            name: updated.name,
+            instructions: updated.instructions,
+            homeDir: live.homeDir,
+            memories: store.listMemoriesForPrompt(updated.id),
+          }),
         )
+        if (patch.settings !== undefined) {
+          live.handle.setCompactionSettings?.(updated.settings.compaction)
+        }
         if (live.accessMode !== updated.accessMode) {
           live.accessMode = updated.accessMode
           live.handle.setReadOnly?.(updated.accessMode === 'readonly')
           if (updated.accessMode === 'full') allowPendingForBot(botId)
           else if (updated.accessMode === 'readonly') denyPendingForBot(botId)
         }
-        if (!live.transcript.busy) {
+        if (!live.transcript.busy && !live.compacting) {
           if (patch.model !== undefined) {
             if (updated.model) {
               await live.handle.setModel(updated.model.provider, updated.model.id).catch(() => undefined)
@@ -765,7 +807,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       if (!trimmed && attachments.length === 0) return
 
       const live = await ensureLiveSession(botId)
-      if (live.transcript.busy) {
+      if (live.transcript.busy || live.compacting) {
         throw new Error('This bot is already working on a reply. Wait for it to finish or stop it first.')
       }
       if (!live.handle.model) {
@@ -802,6 +844,46 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       await abortHandle(live.handle)
     },
 
+    async compact(botId: string, customInstructions?: string) {
+      const store = ensureDb()
+      const record = store.getBot(botId)
+      if (!record) throw new Error('That bot no longer exists.')
+
+      const existingLive = resolvedLive.get(botId)
+      if (existingLive && !existingLive.disposed && (existingLive.transcript.busy || existingLive.compacting)) {
+        throw new Error('Wait for the bot to finish its current task before compacting.')
+      }
+
+      const homeDir = botHomeDir(botId)
+      const resolvedSessionFile = record.piSessionFile ? resolveInside(homeDir, record.piSessionFile) : null
+      const hasSessionOnDisk = Boolean(resolvedSessionFile && existsSync(resolvedSessionFile))
+      if ((!existingLive || existingLive.disposed) && !hasSessionOnDisk) {
+        throw new Error('Nothing to compact yet. Send a message first.')
+      }
+
+      const live = await ensureLiveSession(botId)
+      if (live.transcript.busy || live.compacting) {
+        throw new Error('Wait for the bot to finish its current task before compacting.')
+      }
+      if (!live.handle.compact) {
+        throw new Error('Compaction is not supported by the active AI backend.')
+      }
+      if (!live.handle.model) {
+        throw new Error('No AI model is configured. Add a provider and model in Preferences › AI.')
+      }
+
+      live.compacting = true
+      broadcastList()
+      try {
+        const result = await live.handle.compact(customInstructions)
+        syncPiSessionFile(botId, homeDir, live.handle)
+        return result
+      } finally {
+        live.compacting = false
+        broadcastList()
+      }
+    },
+
     async setModel(botId: string, model: AiModelRef | null) {
       const store = ensureDb()
       const current = store.getBot(botId)
@@ -825,7 +907,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       await writeAgentsFile(botAgentsMdPath(current.id), agentsMd)
 
       const live = resolvedLive.get(botId)
-      if (live && !live.disposed && !live.transcript.busy) {
+      if (live && !live.disposed && !live.transcript.busy && !live.compacting) {
         if (normalized) await live.handle.setModel(normalized.provider, normalized.id)
         else await live.handle.syncModel(aiSettings?.defaultModel ?? null)
       }
@@ -893,7 +975,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       if (closed) return
       const store = db
       for (const live of resolvedLive.values()) {
-        if (live.disposed || live.transcript.busy) continue
+        if (live.disposed || live.transcript.busy || live.compacting) continue
         const record = store?.getBot(live.botId)
         await live.handle.syncModel(record?.model ?? aiSettings?.defaultModel ?? null).catch(() => undefined)
         if (!record?.reasoningEffort) {

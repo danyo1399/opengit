@@ -1,6 +1,6 @@
 ---
 status: implemented
-tags: ["#ai", "#agents", "#bots", "#chat", "#toolbar", "#ux"]
+tags: ["#ai", "#agents", "#bots", "#chat", "#compaction", "#memory", "#toolbar", "#ux"]
 created: 2026-12-20
 updated: 2026-12-20
 related: [docs/specs/toolbar-right-menu-overflow.md, docs/specs/toolbar-agent-session-button.md]
@@ -20,6 +20,7 @@ Bots add persistent, profile-scoped AI assistants with a familiar chat experienc
 - Give each bot its own home folder under the active profile, an atomically generated `agents.md` definition file, and a persistent agent session linked by the bot's ID.
 - Persist all bot metadata and chat transcripts in a per-profile SQLite database so history survives restarts even if the underlying agent session file is removed.
 - Support replying to any user or bot message with an attached quote block persisted in the transcript and sent to the model as context.
+- Keep bot sessions genuinely long-lived through frequent compaction (automatic and manual), SQLite FTS5-backed conversation history lookup tools, and agent-driven long-term memory persisted across sessions.
 - Make Bots accessible from a dedicated top-right toolbar button in any repository view as well as from the welcome screen when no repository is open.
 
 ## Non-goals
@@ -28,6 +29,7 @@ Bots add persistent, profile-scoped AI assistants with a familiar chat experienc
 - Treating manual edits to a bot's `agents.md` file as an input source; SQLite is the single source of truth and `agents.md` is a generated output file.
 - Multi-user sync, cloud backup, or cross-profile bot sharing.
 - Automatic greeting turns upon bot creation; agent sessions are created lazily when the user sends the first message.
+- Embedding-based semantic search or app-side automatic memory extraction (v1 uses SQLite FTS5 BM25 search and agent-driven memory tools).
 
 ## Functional requirements
 
@@ -42,15 +44,24 @@ Bots add persistent, profile-scoped AI assistants with a familiar chat experienc
 - **FR-9** — Selecting **Quote** on any user or bot message must attach a quote block (showing author and excerpt) to the composer; sending a message with an attached quote must persist the quote alongside the message, render the quoted block with the sent bubble, and include the quoted excerpt as context in the prompt sent to the model.
 - **FR-10** — Each bot must default its tool access mode to the application's configured agent chat access setting (requiring approvals by default) while allowing a per-bot access override persisted in SQLite, and must run tools with its working directory set to the bot's home folder without exposing the repository-only read-only Git tool.
 - **FR-11** — At most one live agent session may run per bot at a time; while a bot is working, users must be able to abort the active run, and the bot list must indicate that the bot is working and mark completed background replies as unread until viewed.
+- **FR-12** — Each bot must use frequent compaction settings tailored to long-lived sessions (auto-compaction enabled by default, a model-aware token reserve threshold, and a small verbatim tail of approximately 8,000 tokens), configurable per bot and persisted in SQLite.
+- **FR-13** — Users must be able to trigger manual compaction (**Compact now**) from the bot menu with optional focus instructions; the UI must display both compaction-start and compaction-completion (or failure/cancellation) notices while keeping the full SQLite UI transcript intact.
+- **FR-14** — Bot sessions must expose history-lookup tools (`bot_search_history` and `bot_read_message`) backed by full-text search over that bot's SQLite transcript so a bot can retrieve exact wording, details, and tool outputs from pre-compaction messages (excluding model thinking text); these tools must remain allowed even when the bot is in read-only tool access mode and must be described in the bot's persona instructions.
+- **FR-15** — Bot sessions must expose agent-driven long-term memory tools (`remember` and `recall_memories`) that upsert deduplicated facts, preferences, decisions, and entities into SQLite and retrieve them via full-text search, guided by persona instructions to save durable details as they arise.
+- **FR-16** — When a bot session starts, the newest and most recently used memories (capped by count and token budget, up to 50 entries) must be injected into the bot's persona prompt as a `## Long-term memory` section so the bot starts each session knowing its key facts without making a tool call; stored memories per bot must be pruned to a bounded cap (~500) by evicting entries with the oldest `last_used_at`.
 
 ## Technical requirements
 
 - **TR-1** — All bot metadata and message history for a profile must be stored in a SQLite database (`bots.sqlite`) in WAL mode with foreign keys enabled (`ON DELETE CASCADE` from bot messages to bots) directly under the active profile's data directory, alongside per-bot home folders under `bots/<botId>/` containing `agents.md` and the `pi/` session directory.
-- **TR-2** — The `bots` table must record `id`, `name`, `created_at`, `updated_at`, `instructions`, `model`, `reasoning_effort`, `access_mode`, `pi_session_file` (stored relative to the bot home folder), `greeted`, `last_message`, `last_message_at`, and `unread`; the `bot_messages` table must record `id`, `bot_id`, `role`, `kind`, `payload` (JSON transcript item including optional `quote: { messageId, author, excerpt }`), and `at`.
-- **TR-3** — `agents.md` must contain YAML frontmatter (`id`, `name`, `created`, and optional `model`) followed by the bot's instructions body, must be written atomically (write temporary file + rename), and must never be read back as authoritative state; the bot's persona prompt must be rendered from SQLite and passed explicitly to the agent session without relying on filesystem `AGENTS.md` auto-discovery.
-- **TR-4** — Bot sessions must reuse the shared AI backend chat-session contract (with minimal options for explicit persona prompt, bot home working directory, disabled context-file discovery, and omitting the read-only Git tool) and reuse the shared transcript reducer and transcript UI primitives rather than duplicating SDK wiring or transcript rendering.
+- **TR-2** — The `bots` table must record `id`, `name`, `created_at`, `updated_at`, `instructions`, `model`, `reasoning_effort`, `access_mode`, `settings` (JSON object holding per-bot compaction settings), `pi_session_file` (stored relative to the bot home folder), `greeted`, `last_message`, `last_message_at`, and `unread`; the `bot_messages` table must record `id`, `bot_id`, `role`, `kind`, `payload` (JSON transcript item including optional `quote: { messageId, author, excerpt }`), `search_text` (plain-text projection for indexing), and `at`.
+- **TR-3** — `agents.md` must contain YAML frontmatter (`id`, `name`, `created`, and optional `model`) followed by the bot's instructions body, must be written atomically (write temporary file + rename), and must never be read back as authoritative state; the bot's persona prompt must be rendered from SQLite (including history/memory tool guidance and the capped `## Long-term memory` section) and passed explicitly to the agent session without relying on filesystem `AGENTS.md` auto-discovery.
+- **TR-4** — Bot sessions must reuse the shared AI backend chat-session contract (with minimal options for explicit persona prompt, bot home working directory, disabled context-file discovery, omitting the read-only Git tool, per-session compaction settings, manual compaction, and session custom tools), forward both `compaction_start` and `compaction_end` session events to the transcript, and reuse the shared transcript reducer and transcript UI primitives rather than duplicating SDK wiring or transcript rendering.
 - **TR-5** — Real-time bot transcript events and bot list updates must be broadcast from the main process over the application's typed event channel (`bots:event`, `bots:list`) and managed in the renderer through a dedicated profile-scoped store.
 - **TR-6** — `agents.md` generation round-trip, SQLite schema and cascading deletes, quote persistence and prompt formatting, transcript reducer reuse, and bot lifecycle edge cases (including write-failure abort and missing session file recovery) must be covered by unit tests; end-to-end bot creation, `agents.md` creation, messaging, lazy `pi/` session file creation, quote-reply round-trip, restart continuation, and deletion must be covered by Electron E2E tests against a stand-in AI endpoint.
+- **TR-7** — Compaction must only rewrite the model-facing agent session file; the SQLite `bot_messages` transcript must remain unmodified apart from appended compaction status notices.
+- **TR-8** — Full-text history search must use an external-content SQLite FTS5 virtual table (`bot_messages_fts`) over `bot_messages.search_text` with BM25 ranking, maintained in application write paths without SQLite triggers, indexing plain text (user text, assistant text, and tool summary) rather than raw JSON payloads or thinking text, and strictly scoped to the requesting bot's `bot_id`.
+- **TR-9** — Long-term memory must be persisted in a `bot_memory` table (`id`, `bot_id` with `ON DELETE CASCADE`, `kind` in `fact | preference | decision | entity`, `content`, `source_message_id`, `created_at`, `updated_at`, `last_used_at`) indexed on `(bot_id, kind)`, paired with an external-content FTS5 virtual table (`bot_memory_fts`) maintained in application write paths; `remember` must upsert normalized duplicates rather than creating duplicate rows and prune excess rows above 500 per bot by oldest `last_used_at`.
+- **TR-10** — Compaction settings resolution, `compaction_end` forwarding, FTS5 insert/update/delete synchronization and BM25 ranking, `bot_search_history` / `bot_read_message` scoping and thinking exclusion, `remember` upsert/deduplication, `recall_memories` search, and 500-memory LRU pruning must be covered by unit tests; manual compaction notice round-trip, post-compaction history lookup of pre-compaction text, and `remember` → restart → prompt memory injection must be covered by Electron E2E tests against a stand-in AI endpoint, and `node:sqlite` FTS5 availability must be verified under the bundled Electron runtime.
 
 ## Constraints
 
@@ -85,3 +96,12 @@ Bots add persistent, profile-scoped AI assistants with a familiar chat experienc
 | TR-4 | Code review and unit tests (confirming shared AI backend extension, shared transcript reducer reuse, and extracted shared transcript UI components) |
 | TR-5 | Unit test and Electron E2E test (verifying live `bots:event` streaming and `bots:list` updates through the renderer store) |
 | TR-6 | Passing desktop unit tests and Electron E2E tests against a stand-in AI endpoint |
+| FR-12 | Unit tests (verifying model-aware compaction settings defaults, persistence in `bots.settings`, and live session application) |
+| FR-13 | Unit tests and Electron E2E test (triggering **Compact now** from the bot menu with optional focus instructions, verifying `compaction_start` and `compaction_end` notices appear in the transcript while SQLite history stays intact) |
+| FR-14 | Unit tests and Electron E2E test (sending a message, compacting the session, verifying `bot_search_history` and `bot_read_message` find and read pre-compaction messages including tool output and excluding thinking, and remain usable in read-only mode) |
+| FR-15 | Unit tests (verifying `remember` upsert/deduplication, `recall_memories` FTS search, and persona prompt guidance) |
+| FR-16 | Unit tests and Electron E2E test (verifying `remember` → app restart → `## Long-term memory` section injected into next session's prompt within count/token caps, and LRU pruning at 500 memories per bot) |
+| TR-7 | Unit test and Electron E2E test (verifying compaction updates the pi session file while preserving all prior `bot_messages` rows untouched) |
+| TR-8 | Unit tests and Electron runtime verification (verifying `bot_messages_fts` integrity, insert/update/delete sync without triggers, plain-text indexing, BM25 ranking, bot-ID isolation, and `node:sqlite` FTS5 support under Electron) |
+| TR-9 | Unit tests (verifying `bot_memory` schema, cascade delete, `bot_memory_fts` integrity, upsert deduplication, `last_used_at` updates, and 500-memory LRU pruning) |
+| TR-10 | Passing desktop unit tests, Electron E2E tests against a stand-in AI endpoint, and Electron `node:sqlite` FTS5 runtime check |

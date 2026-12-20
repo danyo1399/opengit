@@ -57,6 +57,7 @@ export interface BotStoreState {
   deleteBot: (botId: string) => Promise<void>
   sendPrompt: (botId: string, text: string) => Promise<boolean>
   abortBot: (botId: string) => Promise<void>
+  compactBot: (botId: string, customInstructions?: string) => Promise<boolean>
   setBotModel: (botId: string, model: AiModelRef | null) => Promise<void>
   setBotReasoningEffort: (botId: string, effort: AiReasoningEffort | null) => Promise<void>
   setBotAccess: (botId: string, accessMode: AgentAccessMode) => Promise<void>
@@ -267,6 +268,16 @@ export const useBots = create<BotStoreState>()((set, get) => {
         await api.bots.abort(botId)
       } catch (cause) {
         toast('error', 'Could not stop the bot', errorMessage(cause))
+      }
+    },
+
+    compactBot: async (botId, customInstructions) => {
+      try {
+        await api.bots.compact(botId, customInstructions)
+        return true
+      } catch (cause) {
+        toast('error', 'Could not compact conversation', errorMessage(cause))
+        return false
       }
     },
 

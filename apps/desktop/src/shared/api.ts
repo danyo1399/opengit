@@ -136,6 +136,7 @@ import type {
   AgentSessionSummary,
 } from './agentChat'
 import type {
+  BotCompactionResult,
   BotDetail,
   BotListInfo,
   BotPromptOptions,
@@ -872,6 +873,8 @@ export interface BotsApi {
   prompt(botId: string, text: string, options?: BotPromptOptions): Promise<void>
   /** Abort an active bot run. */
   abort(botId: string): Promise<void>
+  /** Manually compact a bot's active pi session context, with optional focus instructions. */
+  compact(botId: string, customInstructions?: string): Promise<BotCompactionResult>
   /** Set or clear a bot's model override (rewrites `agents.md` first). */
   setModel(botId: string, model: AiModelRef | null): Promise<BotDetail>
   /** Set or clear a bot's reasoning effort override. */

@@ -19,9 +19,15 @@ afterEach(async () => {
 
 interface RecordedChatRequest {
   system: string
-  messages: Array<{ role: string; text: string }>
+  messages: Array<{ role: string; text: string; toolCallId?: string }>
   lastUser: string
+  tools: string[]
 }
+
+type FakeAiTurnReply =
+  | string
+  | { type: 'text'; text: string }
+  | { type: 'tool_call'; id: string; name: string; args: Record<string, unknown> }
 
 function extractText(content: unknown): string {
   if (typeof content === 'string') return content
@@ -33,8 +39,8 @@ function extractText(content: unknown): string {
   return ''
 }
 
-/** Multi-turn OpenAI-compatible SSE stand-in endpoint recording full conversation history per request. */
-async function startMultiTurnAi(reply: (req: RecordedChatRequest) => string) {
+/** Multi-turn OpenAI-compatible SSE stand-in endpoint recording full conversation history and tool calls per request. */
+async function startMultiTurnAi(reply: (req: RecordedChatRequest) => FakeAiTurnReply) {
   const requests: RecordedChatRequest[] = []
   const server = createServer((req, res) => {
     let raw = ''
@@ -47,28 +53,68 @@ async function startMultiTurnAi(reply: (req: RecordedChatRequest) => string) {
         res.end(JSON.stringify({ object: 'list', data: [{ id: 'stand-in', object: 'model' }] }))
         return
       }
-      const parsed = JSON.parse(raw) as { messages?: Array<{ role?: string; content?: unknown }>; stream?: boolean }
+      const parsed = JSON.parse(raw) as {
+        messages?: Array<{ role?: string; content?: unknown; tool_call_id?: string }>
+        tools?: Array<{ function?: { name?: string }; name?: string }>
+        stream?: boolean
+      }
       const msgs = (parsed.messages ?? []).map((m) => ({
         role: m.role ?? '',
         text: extractText(m.content),
+        ...(m.tool_call_id ? { toolCallId: m.tool_call_id } : {}),
       }))
       const system = msgs
         .filter((m) => m.role === 'system' || m.role === 'developer')
         .map((m) => m.text)
         .join('\n')
       const userMsgs = msgs.filter((m) => m.role === 'user')
+      const tools = (parsed.tools ?? [])
+        .map((t) => t.function?.name ?? t.name ?? '')
+        .filter((name): name is string => Boolean(name))
       const record: RecordedChatRequest = {
         system,
         messages: msgs,
         lastUser: userMsgs.at(-1)?.text ?? '',
+        tools,
       }
       requests.push(record)
-      const answer = reply(record)
+      const rawReply = reply(record)
+      const answer: Exclude<FakeAiTurnReply, string> =
+        typeof rawReply === 'string' ? { type: 'text', text: rawReply } : rawReply
+
       if (parsed.stream) {
         res.writeHead(200, { 'content-type': 'text/event-stream' })
+        if (answer.type === 'tool_call') {
+          res.end(
+            [
+              `data: ${JSON.stringify({
+                choices: [
+                  {
+                    index: 0,
+                    delta: {
+                      role: 'assistant',
+                      tool_calls: [
+                        {
+                          index: 0,
+                          id: answer.id,
+                          type: 'function',
+                          function: { name: answer.name, arguments: JSON.stringify(answer.args) },
+                        },
+                      ],
+                    },
+                    finish_reason: null,
+                  },
+                ],
+              })}\n\n`,
+              `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] })}\n\n`,
+              'data: [DONE]\n\n',
+            ].join(''),
+          )
+          return
+        }
         res.end(
           [
-            `data: ${JSON.stringify({ choices: [{ index: 0, delta: { role: 'assistant', content: answer }, finish_reason: null }] })}\n\n`,
+            `data: ${JSON.stringify({ choices: [{ index: 0, delta: { role: 'assistant', content: answer.text }, finish_reason: null }] })}\n\n`,
             `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })}\n\n`,
             'data: [DONE]\n\n',
           ].join(''),
@@ -76,7 +122,12 @@ async function startMultiTurnAi(reply: (req: RecordedChatRequest) => string) {
         return
       }
       res.writeHead(200, { 'content-type': 'application/json' })
-      res.end(JSON.stringify({ id: 'stand-in', choices: [{ message: { role: 'assistant', content: answer }, finish_reason: 'stop' }] }))
+      res.end(
+        JSON.stringify({
+          id: 'stand-in',
+          choices: [{ message: { role: 'assistant', content: answer.type === 'text' ? answer.text : '' }, finish_reason: 'stop' }],
+        }),
+      )
     })
   })
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()))
@@ -297,5 +348,174 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     await confirmDialog.getByRole('button', { name: 'Delete bot' }).click()
     await page.getByTestId('bots-empty-new').waitFor()
     expect(existsSync(path.join(botsDir, botId))).toBe(false)
+  })
+
+  test('supports manual compaction with notices, post-compaction history lookup in read-only mode, and long-term memory injection after restart', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# long-lived bot demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+    })
+    const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-bots-longlived-e2e-'))
+    cleanups.push(() => fs.rm(userDataDir, { recursive: true, force: true }))
+
+    let preCompactSearchRequest: RecordedChatRequest | null = null
+    let compactionRequest: RecordedChatRequest | null = null
+    let postRestartRequest: RecordedChatRequest | null = null
+
+    const endpoint = await startMultiTurnAi((req) => {
+      // Compaction summarization request from pi SDK.
+      if (req.lastUser.includes('<conversation>')) {
+        compactionRequest = req
+        // Deliberately omit ORION-9942 from the rolling summary so only SQLite history lookup can recover it.
+        return '## Goal\nDiscuss deployment conventions and gardening.\n\n## Critical Context\n- Use bot_search_history for exact earlier codes.'
+      }
+
+      const lastMsg = req.messages.at(-1)
+
+      // Turn 1: user shares a secret code + a durable preference -> bot calls remember(), then replies.
+      if (req.lastUser.includes('ORION-9942')) {
+        if (lastMsg?.role === 'tool' && lastMsg.text.includes('Saved memory')) {
+          return 'Saved your pnpm preference and noted deployment code ORION-9942.'
+        }
+        return {
+          type: 'tool_call',
+          id: 'call-remember-1',
+          name: 'remember',
+          args: { content: 'User always prefers pnpm over npm', kind: 'preference' },
+        }
+      }
+
+      // Turn 2: switch topics before compacting so Turn 1 gets rolled into the compaction summary.
+      if (req.lastUser.includes('gardening tips')) {
+        return 'Water tomatoes deeply twice a week.'
+      }
+
+      // Turn 3 (after compaction, in read-only mode): bot searches SQLite history and reads full message.
+      if (req.lastUser.includes('exact deployment code')) {
+        if (lastMsg?.role === 'user') {
+          preCompactSearchRequest = req
+          return {
+            type: 'tool_call',
+            id: 'call-search-1',
+            name: 'bot_search_history',
+            args: { query: 'ORION-9942', limit: 5 },
+          }
+        }
+        if (lastMsg?.role === 'tool' && lastMsg.text.includes('Found 1 matching')) {
+          const match = /id:\s*(\d+)/.exec(lastMsg.text)
+          const messageId = match ? Number(match[1]) : 1
+          return {
+            type: 'tool_call',
+            id: 'call-read-1',
+            name: 'bot_read_message',
+            args: { messageId },
+          }
+        }
+        if (lastMsg?.role === 'tool' && lastMsg.text.includes('ORION-9942')) {
+          return 'From earlier history: the deployment code is ORION-9942.'
+        }
+      }
+
+      // Turn 4 (after app restart): memory is already injected into the system prompt without a tool call.
+      if (req.lastUser.includes('package manager do I prefer')) {
+        postRestartRequest = req
+        return req.system.includes('User always prefers pnpm over npm')
+          ? 'You prefer pnpm over npm.'
+          : 'I do not see a saved package manager preference.'
+      }
+
+      return 'Fallback answer.'
+    })
+    cleanups.push(() => endpoint.close())
+
+    app = await launchApp({ openPath: fixture.dir, userDataDir })
+    let { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await configureAi(page, endpoint.url, 'stand-in', 'openai', AI_KEY)
+
+    await page.getByTestId('toolbar-bots').click()
+    await page.getByTestId('bots-panel').waitFor()
+
+    // Create bot.
+    await page.getByTestId('bots-new').click()
+    const createDialog = page.getByRole('dialog', { name: 'New bot' })
+    await createDialog.waitFor()
+    await createDialog.getByLabel('Name').fill('Archivist')
+    await createDialog.getByLabel('Instructions').fill('Track decisions and exact details.')
+    await createDialog.getByRole('button', { name: 'Create bot' }).click()
+    await page.getByTestId('bot-chat-title').getByText('Archivist').waitFor()
+
+    const botsDir = path.join(userDataDir, 'bots')
+    const [botId] = await fs.readdir(botsDir)
+    const piDir = path.join(botsDir, botId, 'pi')
+
+    // Turn 1: saves long-term memory via `remember` without requiring user approval.
+    await page.getByTestId('bot-input').fill('Remember deployment code ORION-9942, and I always prefer pnpm over npm.')
+    await page.getByTestId('bot-input').press('Enter')
+    await page.getByTestId('bot-message-assistant').filter({ hasText: 'Saved your pnpm preference' }).waitFor()
+
+    // Turn 2: another topic so Turn 1 is older history ready to compact.
+    await page.getByTestId('bot-input').fill('Now give me quick gardening tips.')
+    await page.getByTestId('bot-input').press('Enter')
+    await page.getByTestId('bot-message-assistant').filter({ hasText: 'Water tomatoes deeply' }).waitFor()
+
+    // Manual "Compact now…" from the Bot menu with optional focus instructions.
+    await page.getByTestId('bot-menu').click()
+    await page.getByRole('menuitem', { name: 'Compact now…' }).click()
+    const compactDialog = page.getByRole('dialog', { name: 'Compact conversation' })
+    await compactDialog.waitFor()
+    await compactDialog.getByLabel('Focus instructions (optional)').fill('Preserve deployment notes')
+    await compactDialog.getByRole('button', { name: 'Compact now' }).click()
+
+    // Both compaction_start and compaction_end notices round-trip to the transcript UI.
+    await page.getByTestId('bot-notice').filter({ hasText: 'Compacting the conversation…' }).waitFor()
+    await page.getByTestId('bot-notice').filter({ hasText: /^Compacted conversation/ }).waitFor()
+
+    // Compaction endpoint received focus instructions, pi session recorded compaction, and SQLite transcript stayed intact.
+    expect(compactionRequest).not.toBeNull()
+    expect(compactionRequest!.lastUser).toContain('Preserve deployment notes')
+    const [piFile] = (await fs.readdir(piDir)).filter((name) => name.endsWith('.jsonl'))
+    expect(await fs.readFile(path.join(piDir, piFile), 'utf8')).toContain('"type":"compaction"')
+    expect(await page.getByTestId('bot-message-user').first().textContent()).toContain('ORION-9942')
+
+    // Switch bot to Read-only mode and ask for the pre-compaction code -> bot_search_history + bot_read_message succeed.
+    await page.getByRole('radio', { name: 'Read-only' }).click()
+    await page.getByTestId('bot-input').fill('What was the exact deployment code I gave you earlier?')
+    await page.getByTestId('bot-input').press('Enter')
+    await page
+      .getByTestId('bot-message-assistant')
+      .filter({ hasText: 'From earlier history: the deployment code is ORION-9942.' })
+      .waitFor()
+
+    // Confirm Turn 1's raw secret was genuinely compacted out of the pi context and tools were exposed in read-only mode.
+    expect(preCompactSearchRequest).not.toBeNull()
+    expect(preCompactSearchRequest!.messages.some((m) => m.text.includes('ORION-9942'))).toBe(false)
+    expect(preCompactSearchRequest!.tools).toContain('bot_search_history')
+    expect(preCompactSearchRequest!.tools).toContain('bot_read_message')
+    expect(preCompactSearchRequest!.tools).not.toContain('bash')
+
+    // Restart the Electron app -> memory saved earlier is injected into the next session's system prompt automatically.
+    await app.close()
+    app = null
+    await releaseDataFolder(userDataDir)
+
+    app = await launchApp({ openPath: fixture.dir, userDataDir })
+    page = app.page
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('toolbar-bots').click()
+    await page.getByTestId('bot-row').filter({ hasText: 'Archivist' }).click()
+
+    // Pre-compaction messages and compaction notices survive restart intact.
+    await page.getByTestId('bot-notice').filter({ hasText: /^Compacted conversation/ }).waitFor()
+    expect(await page.getByTestId('bot-message-user').first().textContent()).toContain('ORION-9942')
+
+    await page.getByTestId('bot-input').fill('Which package manager do I prefer?')
+    await page.getByTestId('bot-input').press('Enter')
+    await page.getByTestId('bot-message-assistant').filter({ hasText: 'You prefer pnpm over npm.' }).waitFor()
+
+    expect(postRestartRequest).not.toBeNull()
+    expect(postRestartRequest!.system).toContain('## Long-term memory')
+    expect(postRestartRequest!.system).toContain('[preference] User always prefers pnpm over npm')
+    expect(postRestartRequest!.system).toContain('bot_search_history')
   })
 })

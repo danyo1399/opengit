@@ -167,17 +167,27 @@ gone is refused: `apps/desktop/tests/ai.unit.ts` and
 
 **Bots** (**Tested**): persistent, profile-scoped AI assistants accessible from
 the top-right **Bots** toolbar button in any repository view as well as from
-the Welcome screen with no repository open. Each profile stores bot metadata
-and transcripts in `bots.sqlite` (WAL mode, cascading `bot_messages`) alongside
-per-bot home folders under `bots/<botId>/{agents.md, pi/}`. `agents.md` is
-atomically generated from SQLite on create and update (write-first so a failed
-write aborts the update), pi SDK sessions are created lazily on the first
-message using the bot ID as session ID with `cwd` set to the bot home folder,
-messages support Teams/WhatsApp-style quote replies persisted in the payload
-JSON and sent as model context, and the UI transcript survives restarts even if
-the underlying pi session file is removed. Covered by `apps/desktop/tests/bots.e2e.ts`
-(2 tests, against a stand-in AI endpoint), `apps/desktop/tests/bots.unit.ts`, and
-`apps/desktop/tests/bot-store.unit.ts`.
+the Welcome screen with no repository open. Each profile stores bot metadata,
+per-bot compaction settings, transcripts, external-content FTS5 search indexes,
+and long-term memories in `bots.sqlite` (WAL mode, cascading `bot_messages` and
+`bot_memory`) alongside per-bot home folders under `bots/<botId>/{agents.md, pi/}`.
+`agents.md` is atomically generated from SQLite on create and update (write-first
+so a failed write aborts the update), pi SDK sessions are created lazily on the
+first message using the bot ID as session ID with `cwd` set to the bot home
+folder, messages support Teams/WhatsApp-style quote replies persisted in the
+payload JSON and sent as model context, and the UI transcript survives restarts
+even if the underlying pi session file is removed. Long-lived sessions use
+frequent model-aware auto-compaction plus a manual **Compact now…** bot-menu
+action (with optional focus instructions and `compaction_start` / `compaction_end`
+notices) that rewrites only the pi session file while keeping SQLite history
+intact; SQLite FTS5 BM25 retrieval tools (`bot_search_history`, `bot_read_message`)
+remain usable even in read-only mode to recover pre-compaction messages and tool
+outputs (excluding thinking); and agent-driven long-term memory tools (`remember`
+with upsert deduplication and 500-entry LRU pruning, `recall_memories`) inject
+the newest/most-relevant memories (capped at 50 items and by tokens) into each
+session's `## Long-term memory` persona prompt at startup. Covered by
+`apps/desktop/tests/bots.e2e.ts` (3 tests, against a stand-in AI endpoint),
+`apps/desktop/tests/bots.unit.ts`, and `apps/desktop/tests/bot-store.unit.ts`.
 
 ## Agent workflows
 

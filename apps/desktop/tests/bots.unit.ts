@@ -1,27 +1,39 @@
 import { existsSync, promises as fs } from 'node:fs'
 import { createServer } from 'node:http'
+import { createRequire } from 'node:module'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import type { AgentSessionEvent } from '@earendil-works/pi-coding-agent'
 import {
   applyAgentChatEvent,
   EMPTY_TRANSCRIPT,
+  toolSummary,
   type AgentChatEvent,
   type AgentModelInfo,
   type AgentTranscript,
 } from '../src/shared/agentChat'
 import {
+  BOT_MEMORY_MAX_PER_BOT,
   botIdPrefix,
   botInitials,
   botMessagePreview,
   botNameError,
+  DEFAULT_BOT_COMPACTION_KEEP_RECENT_TOKENS,
+  defaultBotSettings,
   formatQuotedPrompt,
   isValidBotId,
   makeQuoteExcerpt,
+  normalizeBotSettings,
   parseBotAgentsMd,
+  parseBotSettingsJson,
   parseMessageQuote,
   renderBotAgentsMd,
+  renderBotMemorySection,
   renderBotPersonaPrompt,
+  resolveBotCompactionSettings,
+  serializeBotSettingsJson,
+  type BotCompactionSettings,
   type MessageQuote,
 } from '../src/shared/bots'
 import { DEFAULT_SETTINGS } from '../src/shared/settings'
@@ -33,8 +45,11 @@ import type {
   CreateChatSessionOptions,
 } from '../src/main/aiBackend'
 import { createBotsApi } from '../src/main/bots'
-import { BOTS_SCHEMA_VERSION, openBotsDb } from '../src/main/botsDb'
-import { createPiBackend } from '../src/main/piBackend'
+import { BOTS_SCHEMA_VERSION, buildFtsQueries, openBotsDb } from '../src/main/botsDb'
+import { createBotSessionTools } from '../src/main/botTools'
+import { createPiBackend, forwardAgentSessionEvent } from '../src/main/piBackend'
+
+const require = createRequire(import.meta.url)
 
 const tempDirs: string[] = []
 const closeables: Array<() => Promise<void> | void> = []
@@ -82,6 +97,8 @@ function createFakeBackend(options: {
 } = {}) {
   const createdSessions: CreateChatSessionOptions[] = []
   const receivedPrompts: Array<{ sessionId?: string; message: string; personaPrompt: string }> = []
+  const compactCalls: Array<{ sessionId?: string; customInstructions?: string }> = []
+  const compactionUpdates: Array<{ sessionId?: string; settings: BotCompactionSettings }> = []
   const models = options.models ?? [TEST_MODEL, ALT_MODEL]
 
   const backend: AiBackend = {
@@ -175,6 +192,15 @@ function createFakeBackend(options: {
           streaming = false
           emit({ type: 'settled', aborted: true })
         },
+        async compact(customInstructions) {
+          compactCalls.push({ sessionId: sessionOptions.sessionId, customInstructions })
+          emit({ type: 'notice', tone: 'info', text: 'Compacting the conversation…' })
+          emit({ type: 'notice', tone: 'info', text: 'Compacted conversation (~2k → ~500 tokens).' })
+          return { summary: `Summary (${customInstructions ?? 'default'})`, tokensBefore: 2000, estimatedTokensAfter: 500 }
+        },
+        setCompactionSettings(nextSettings) {
+          compactionUpdates.push({ sessionId: sessionOptions.sessionId, settings: nextSettings })
+        },
         async setModel(provider, id) {
           const found = models.find((m) => m.provider === provider && m.id === id)
           if (!found) throw new Error(`Unknown model ${provider}/${id}`)
@@ -204,7 +230,7 @@ function createFakeBackend(options: {
     shutdown() {},
   }
 
-  return { backend, createdSessions, receivedPrompts }
+  return { backend, createdSessions, receivedPrompts, compactCalls, compactionUpdates }
 }
 
 /** Minimal OpenAI-compatible SSE server for testing real `createPiBackend` session persistence. */
@@ -377,6 +403,7 @@ describe('SQLite bots database schema, WAL mode, quote persistence, and cascadin
       model: { provider: 'standin', id: 'stand-in' },
       reasoningEffort: 'low',
       accessMode: 'ask',
+      settings: defaultBotSettings(),
       piSessionFile: 'pi/session.jsonl',
       greeted: false,
       lastMessage: null,
@@ -724,5 +751,690 @@ describe('BotsApi lifecycle and edge cases', () => {
     const piFiles3 = (await fs.readdir(piDir)).filter((f) => f.endsWith('.jsonl'))
     expect(piFiles3).toHaveLength(1)
     expect(piFiles3[0]).toContain(bot.id)
+  })
+})
+
+describe('compaction settings, model-aware reserveTokens, and compaction_end event forwarding', () => {
+  it('derives model-aware reserveTokens and bounds keepRecentTokens across context window sizes', () => {
+    const defaults = defaultBotSettings()
+    expect(defaults.compaction).toEqual({
+      enabled: true,
+      reserveTokens: null,
+      keepRecentTokens: DEFAULT_BOT_COMPACTION_KEEP_RECENT_TOKENS,
+    })
+
+    // Large models keep an active context target around 24k tokens and preserve ~8k verbatim tail.
+    const r128k = resolveBotCompactionSettings(defaults.compaction, 128_000)
+    expect(r128k).toEqual({ enabled: true, reserveTokens: 104_000, keepRecentTokens: 8_000 })
+    expect(128_000 - r128k.reserveTokens).toBe(24_000)
+
+    const r200k = resolveBotCompactionSettings(defaults.compaction, 200_000)
+    expect(r200k).toEqual({ enabled: true, reserveTokens: 176_000, keepRecentTokens: 8_000 })
+
+    const r1m = resolveBotCompactionSettings(defaults.compaction, 1_000_000)
+    expect(r1m).toEqual({ enabled: true, reserveTokens: 976_000, keepRecentTokens: 8_000 })
+
+    // Smaller context windows scale reserveTokens and keepRecentTokens down proportionally so compaction stays safe.
+    const r16k = resolveBotCompactionSettings(defaults.compaction, 16_384)
+    expect(16_384 - r16k.reserveTokens).toBeGreaterThan(r16k.keepRecentTokens)
+    expect(r16k.reserveTokens).toBeGreaterThan(0)
+    expect(r16k.keepRecentTokens).toBeLessThanOrEqual(8_000)
+
+    const r8k = resolveBotCompactionSettings(defaults.compaction, 8_192)
+    expect(8_192 - r8k.reserveTokens).toBeGreaterThan(r8k.keepRecentTokens)
+    expect(r8k.reserveTokens).toBeGreaterThan(0)
+
+    // Explicit reserveTokens overrides are respected and clamped below contextWindow.
+    const explicit = resolveBotCompactionSettings({ enabled: true, reserveTokens: 120_000, keepRecentTokens: 2_000 }, 128_000)
+    expect(explicit).toEqual({ enabled: true, reserveTokens: 120_000, keepRecentTokens: 2_000 })
+
+    // Settings JSON serialization / malformed fallback.
+    const serialized = serializeBotSettingsJson(normalizeBotSettings({ compaction: { enabled: false, keepRecentTokens: 4_000, reserveTokens: 10_000 } }))
+    expect(parseBotSettingsJson(serialized)).toEqual({
+      compaction: { enabled: false, reserveTokens: 10_000, keepRecentTokens: 4_000 },
+    })
+    expect(parseBotSettingsJson('not json')).toEqual(defaultBotSettings())
+  })
+
+  it('forwards compaction_start and all compaction_end variants in piBackend', () => {
+    const emitted: AgentChatEvent[] = []
+    const emit = (event: AgentChatEvent) => emitted.push(event)
+
+    forwardAgentSessionEvent({ type: 'compaction_start', reason: 'manual' } as AgentSessionEvent, emit)
+    forwardAgentSessionEvent(
+      {
+        type: 'compaction_end',
+        reason: 'manual',
+        result: { summary: 's', firstKeptEntryId: 'e1', tokensBefore: 12_400, estimatedTokensAfter: 3_100 },
+        aborted: false,
+        willRetry: false,
+      } as AgentSessionEvent,
+      emit,
+    )
+    forwardAgentSessionEvent(
+      {
+        type: 'compaction_end',
+        reason: 'threshold',
+        result: { summary: 's', firstKeptEntryId: 'e2', tokensBefore: 800 },
+        aborted: false,
+        willRetry: false,
+      } as AgentSessionEvent,
+      emit,
+    )
+    forwardAgentSessionEvent(
+      {
+        type: 'compaction_end',
+        reason: 'manual',
+        result: undefined,
+        aborted: true,
+        willRetry: false,
+      } as AgentSessionEvent,
+      emit,
+    )
+    forwardAgentSessionEvent(
+      {
+        type: 'compaction_end',
+        reason: 'manual',
+        result: undefined,
+        aborted: false,
+        willRetry: false,
+        errorMessage: 'Compaction failed: Already compacted',
+      } as AgentSessionEvent,
+      emit,
+    )
+
+    expect(emitted).toEqual([
+      { type: 'notice', tone: 'info', text: 'Compacting the conversation…' },
+      { type: 'notice', tone: 'info', text: 'Compacted conversation (~12.4k → ~3.1k tokens).' },
+      { type: 'notice', tone: 'info', text: 'Compacted conversation (from ~800 tokens).' },
+      { type: 'notice', tone: 'info', text: 'Compaction cancelled.' },
+      { type: 'notice', tone: 'error', text: 'Compaction failed: Already compacted' },
+    ])
+  })
+
+  it('persists per-bot compaction settings, forwards manual compact focus instructions, and guards empty sessions', async () => {
+    const dataDir = await makeTempDir()
+    const fake = createFakeBackend()
+    const settledWaiters: Array<() => void> = []
+    const waitSettled = () => new Promise<void>((resolve) => settledWaiters.push(resolve))
+    const manager = createBotsApi({
+      backend: fake.backend,
+      dataDir: () => dataDir,
+      emitEvent: (event, payload) => {
+        if (event === 'bots:event' && (payload as AppEvents['bots:event']).event.type === 'settled') {
+          for (const done of settledWaiters.splice(0)) done()
+        }
+      },
+    })
+    closeables.push(() => manager.shutdown())
+
+    const bot = await manager.api.create({
+      name: 'Compactor',
+      instructions: 'Stay sharp.',
+      settings: { compaction: { enabled: true, keepRecentTokens: 6_000 } },
+    })
+    expect(bot.settings.compaction).toEqual({ enabled: true, reserveTokens: null, keepRecentTokens: 6_000 })
+
+    // Compacting before any message fails cleanly.
+    await expect(manager.api.compact(bot.id)).rejects.toThrow(/Nothing to compact/)
+
+    const settled = waitSettled()
+    await manager.api.prompt(bot.id, 'Hello compactor')
+    await settled
+
+    expect(fake.createdSessions[0].compaction).toEqual({ enabled: true, reserveTokens: null, keepRecentTokens: 6_000 })
+    expect(fake.createdSessions[0].customTools?.map((t) => t.name)).toEqual([
+      'bot_search_history',
+      'bot_read_message',
+      'remember',
+      'recall_memories',
+    ])
+
+    // Manual compact forwards optional focus instructions and preserves prior transcript rows.
+    const compactResult = await manager.api.compact(bot.id, 'Preserve database schema choices')
+    expect(compactResult.tokensBefore).toBe(2000)
+    expect(fake.compactCalls).toEqual([{ sessionId: bot.id, customInstructions: 'Preserve database schema choices' }])
+
+    // Updating compaction settings persists to SQLite and updates the live session.
+    const updated = await manager.api.update(bot.id, {
+      settings: { compaction: { enabled: false, keepRecentTokens: 4_000 } },
+    })
+    expect(updated.settings.compaction).toEqual({ enabled: false, reserveTokens: null, keepRecentTokens: 4_000 })
+    expect(fake.compactionUpdates).toEqual([
+      { sessionId: bot.id, settings: { enabled: false, reserveTokens: null, keepRecentTokens: 4_000 } },
+    ])
+  })
+
+  it('runs real manual compaction with piBackend, emits compaction_start & compaction_end, rewrites only pi session, and keeps SQLite transcript intact', async () => {
+    const dataDir = await makeTempDir()
+    const server = await startFakeOpenAiServer((body) => {
+      const allText = JSON.stringify(body.messages ?? [])
+      if (allText.includes('<conversation>')) {
+        return '## Goal\nCompact rolling summary without repeating secret codes.\n\n## Critical Context\n- Focus preserved.'
+      }
+      if (allText.includes('ORION-9942')) return 'Recorded the first topic.'
+      return 'Talked about a second topic.'
+    })
+
+    const aiSettings: AiSettings = {
+      ...DEFAULT_SETTINGS.ai,
+      providers: [
+        {
+          id: 'standin',
+          name: 'Stand-in',
+          kind: 'custom',
+          enabled: true,
+          api: 'openai-completions',
+          baseUrl: server.url,
+          apiKey: 'test-key',
+          models: [{ id: 'stand-in', name: 'stand-in', images: false }],
+        },
+      ],
+      defaultModel: { provider: 'standin', id: 'stand-in' },
+      chatModel: null,
+    }
+
+    const backend = createPiBackend({
+      agentDir: () => path.join(dataDir, 'agent-runtime'),
+      initialSettings: aiSettings,
+    })
+    const events: AgentChatEvent[] = []
+    const settledWaiters: Array<() => void> = []
+    const waitSettled = () => new Promise<void>((resolve) => settledWaiters.push(resolve))
+    const manager = createBotsApi({
+      backend,
+      dataDir: () => dataDir,
+      initialSettings: aiSettings,
+      emitEvent: (event, payload) => {
+        if (event === 'bots:event') {
+          const ev = (payload as AppEvents['bots:event']).event
+          events.push(ev)
+          if (ev.type === 'settled') {
+            for (const done of settledWaiters.splice(0)) done()
+          }
+        }
+      },
+    })
+    closeables.push(() => manager.shutdown())
+
+    const bot = await manager.api.create({ name: 'LongLived', instructions: 'Be helpful.' })
+    const s1 = waitSettled()
+    await manager.api.prompt(bot.id, 'The launch code is ORION-9942.')
+    await s1
+
+    const s2 = waitSettled()
+    await manager.api.prompt(bot.id, 'Now let us talk about weekend gardening.')
+    await s2
+
+    const result = await manager.api.compact(bot.id, 'Preserve deployment context')
+    expect(result.summary).toContain('Compact rolling summary')
+
+    // Compaction request received our custom focus instructions.
+    const summaryRequestText = JSON.stringify(server.requests.at(-1))
+    expect(summaryRequestText).toContain('Preserve deployment context')
+
+    // Both compaction_start and compaction_end notices were forwarded.
+    const noticeTexts = events
+      .filter((ev): ev is Extract<AgentChatEvent, { type: 'notice' }> => ev.type === 'notice')
+      .map((ev) => ev.text)
+    expect(noticeTexts).toContain('Compacting the conversation…')
+    expect(noticeTexts.some((t) => t.startsWith('Compacted conversation'))).toBe(true)
+
+    // Pi session .jsonl gained a compaction entry, while SQLite still holds the untouched pre-compaction messages.
+    const piDir = path.join(dataDir, 'bots', bot.id, 'pi')
+    const [piFile] = (await fs.readdir(piDir)).filter((f) => f.endsWith('.jsonl'))
+    const piJsonl = await fs.readFile(path.join(piDir, piFile), 'utf8')
+    expect(piJsonl).toContain('"type":"compaction"')
+
+    const detail = await manager.api.open(bot.id)
+    expect(detail.transcript.items.some((item) => item.kind === 'user' && item.text.includes('ORION-9942'))).toBe(true)
+    expect(detail.transcript.items.some((item) => item.kind === 'notice' && item.text.startsWith('Compacted conversation'))).toBe(true)
+  })
+
+  it('triggers threshold auto-compaction with per-bot reserveTokens and emits compaction_start & compaction_end', async () => {
+    const dataDir = await makeTempDir()
+    const server = await startFakeOpenAiServer((body) => {
+      const allText = JSON.stringify(body.messages ?? [])
+      if (allText.includes('<conversation>')) {
+        return '## Goal\nAuto-compacted summary.\n\n## Critical Context\n- Auto threshold hit.'
+      }
+      return 'Acknowledged. '.repeat(25)
+    })
+
+    const aiSettings: AiSettings = {
+      ...DEFAULT_SETTINGS.ai,
+      providers: [
+        {
+          id: 'standin',
+          name: 'Stand-in',
+          kind: 'custom',
+          enabled: true,
+          api: 'openai-completions',
+          baseUrl: server.url,
+          apiKey: 'test-key',
+          // Small contextWindow with tight reserveTokens so threshold compaction triggers after a few turns.
+          models: [{ id: 'stand-in', name: 'stand-in', images: false, contextWindow: 4_000 }],
+        },
+      ],
+      defaultModel: { provider: 'standin', id: 'stand-in' },
+      chatModel: null,
+    }
+
+    const backend = createPiBackend({
+      agentDir: () => path.join(dataDir, 'agent-runtime'),
+      initialSettings: aiSettings,
+    })
+    const events: AgentChatEvent[] = []
+    const settledWaiters: Array<() => void> = []
+    const waitSettled = () => new Promise<void>((resolve) => settledWaiters.push(resolve))
+    const manager = createBotsApi({
+      backend,
+      dataDir: () => dataDir,
+      initialSettings: aiSettings,
+      emitEvent: (event, payload) => {
+        if (event === 'bots:event') {
+          const ev = (payload as AppEvents['bots:event']).event
+          events.push(ev)
+          if (ev.type === 'settled') {
+            for (const done of settledWaiters.splice(0)) done()
+          }
+        }
+      },
+    })
+    closeables.push(() => manager.shutdown())
+
+    // Trigger threshold = 4000 - 3800 = 200 tokens, keepRecentTokens = 80.
+    const bot = await manager.api.create({
+      name: 'AutoCompactor',
+      instructions: 'Stay compact.',
+      settings: { compaction: { enabled: true, reserveTokens: 3_800, keepRecentTokens: 80 } },
+    })
+
+    const s1 = waitSettled()
+    await manager.api.prompt(bot.id, `Turn one details: ${'alpha '.repeat(80)}`)
+    await s1
+
+    const s2 = waitSettled()
+    await manager.api.prompt(bot.id, `Turn two details: ${'beta '.repeat(80)}`)
+    await s2
+
+    const noticeTexts = events
+      .filter((ev): ev is Extract<AgentChatEvent, { type: 'notice' }> => ev.type === 'notice')
+      .map((ev) => ev.text)
+    expect(noticeTexts).toContain('Compacting the conversation…')
+    expect(noticeTexts.some((t) => t.startsWith('Compacted conversation'))).toBe(true)
+
+    const piDir = path.join(dataDir, 'bots', bot.id, 'pi')
+    const [piFile] = (await fs.readdir(piDir)).filter((f) => f.endsWith('.jsonl'))
+    const piJsonl = await fs.readFile(path.join(piDir, piFile), 'utf8')
+    expect(piJsonl).toContain('"type":"compaction"')
+  })
+})
+
+describe('FTS5 history index synchronization, BM25 ranking, and retrieval tools', () => {
+  it('migrates v1 SQLite database to v2, backfills search_text, and keeps bot_messages_fts in sync across insert/update/delete', async () => {
+    const dir = await makeTempDir()
+    const dbPath = path.join(dir, 'bots.sqlite')
+
+    // Build a raw v1 schema database with pre-existing bot + messages.
+    const { DatabaseSync } = require('node:sqlite') as { DatabaseSync: new (p: string) => { exec(sql: string): void; prepare(sql: string): { run(...p: unknown[]): void }; close(): void } }
+    const raw = new DatabaseSync(dbPath)
+    raw.exec(`
+      CREATE TABLE bots (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+        instructions TEXT NOT NULL, model TEXT, reasoning_effort TEXT, access_mode TEXT NOT NULL DEFAULT 'ask',
+        pi_session_file TEXT, greeted INTEGER NOT NULL DEFAULT 0, last_message TEXT, last_message_at INTEGER,
+        unread INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE bot_messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+        role TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL, at INTEGER NOT NULL
+      );
+      PRAGMA user_version = 1;
+    `)
+    raw.prepare(`INSERT INTO bots (id, name, created_at, updated_at, instructions) VALUES (?, ?, ?, ?, ?)`).run(
+      'legacy-111111',
+      'Legacy Bot',
+      1000,
+      1000,
+      'Old instructions',
+    )
+    raw.prepare(`INSERT INTO bot_messages (bot_id, role, kind, payload, at) VALUES (?, ?, ?, ?, ?)`).run(
+      'legacy-111111',
+      'user',
+      'text',
+      JSON.stringify({ kind: 'user', text: 'Pre-migration secret token DELTA-404' }),
+      1100,
+    )
+    raw.close()
+
+    // Reopen through openBotsDb -> migrates v1 -> v2 cleanly and indexes existing rows.
+    const db = openBotsDb(dbPath)
+    closeables.push(() => db.close())
+    expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
+    expect(db.getBot('legacy-111111')?.settings).toEqual(defaultBotSettings())
+
+    const migratedHits = db.searchMessages('legacy-111111', { query: 'DELTA-404' })
+    expect(migratedHits).toHaveLength(1)
+    expect(migratedHits[0].excerpt).toContain('DELTA-404')
+    db.verifyFtsIntegrity()
+
+    // Add a second bot to verify strict bot_id isolation.
+    db.insertBot({
+      id: 'other-222222',
+      name: 'Other Bot',
+      createdAt: 2000,
+      updatedAt: 2000,
+      instructions: '',
+      model: null,
+      reasoningEffort: null,
+      accessMode: 'readonly',
+      settings: defaultBotSettings(),
+      piSessionFile: null,
+      greeted: false,
+      lastMessage: null,
+      lastMessageAt: null,
+      unread: 0,
+    })
+
+    // Insert assistant message with thinking -> thinking must NOT be indexed or returned by readMessage.
+    const mAssistant = db.insertMessage(
+      'legacy-111111',
+      {
+        kind: 'assistant',
+        text: 'Initial draft about sqlite indexing',
+        thinking: 'secret internal chain of thought XYZ-HIDDEN',
+        streaming: true,
+        at: 1200,
+      },
+      1200,
+    )
+    // Update the assistant message -> old words removed from FTS5, new words indexed.
+    db.updateMessage(
+      mAssistant,
+      {
+        kind: 'assistant',
+        text: 'Final explanation about postgres replication and postgres vacuuming',
+        thinking: 'secret internal chain of thought XYZ-HIDDEN',
+        streaming: false,
+        at: 1250,
+      },
+      1250,
+    )
+    const mWeak = db.insertMessage(
+      'legacy-111111',
+      { kind: 'user', text: 'Also mention postgres once alongside many unrelated filler words about gardening and weather and cooking', at: 1300 },
+      1300,
+    )
+    const mTool = db.insertMessage(
+      'legacy-111111',
+      {
+        kind: 'tool',
+        id: 'tc-read',
+        name: 'read',
+        summary: 'config/database.toml',
+        status: 'done',
+        output: 'host = "db.internal"\nport = 5432',
+        durationMs: 12,
+        at: 1400,
+      },
+      1400,
+    )
+    db.insertMessage('legacy-111111', { kind: 'notice', text: 'Compacting the conversation…', tone: 'info', at: 1450 }, 1450)
+    db.insertMessage('other-222222', { kind: 'user', text: 'Other bot postgres secret', at: 1500 }, 1500)
+
+    db.verifyFtsIntegrity()
+
+    // Old updated text is no longer matched; raw JSON keys & thinking & notices are not indexed.
+    expect(db.searchMessages('legacy-111111', { query: 'sqlite' })).toEqual([])
+    expect(db.searchMessages('legacy-111111', { query: 'XYZ-HIDDEN' })).toEqual([])
+    expect(db.searchMessages('legacy-111111', { query: 'streaming' })).toEqual([])
+    expect(db.searchMessages('legacy-111111', { query: 'Compacting' })).toEqual([])
+
+    // BM25 ranking puts denser "postgres" match ahead of weaker single mention, and isolates bot_id.
+    const ranked = db.searchMessages('legacy-111111', { query: 'postgres' })
+    expect(ranked.map((h) => h.id)).toEqual([mAssistant, mWeak])
+    expect(ranked[0].rank).toBeLessThanOrEqual(ranked[1].rank)
+
+    // beforeMessageId / afterMessageId bounds work accurately.
+    expect(db.searchMessages('legacy-111111', { query: 'postgres', beforeMessageId: mWeak }).map((h) => h.id)).toEqual([mAssistant])
+    expect(db.searchMessages('legacy-111111', { query: 'postgres', afterMessageId: mAssistant }).map((h) => h.id)).toEqual([mWeak])
+
+    // Tool summary is searchable; bot_read_message returns full tool output and excludes thinking.
+    const toolHits = db.searchMessages('legacy-111111', { query: 'database.toml' })
+    expect(toolHits.map((h) => h.id)).toEqual([mTool])
+
+    const tools = createBotSessionTools({ botId: 'legacy-111111', getDb: () => db })
+    const readTool = tools.find((t) => t.name === 'bot_read_message')!
+    const readAssistant = await readTool.execute({ messageId: mAssistant })
+    expect(readAssistant.text).toContain('Final explanation about postgres replication')
+    expect(readAssistant.text).not.toContain('XYZ-HIDDEN')
+
+    const readToolMsg = await readTool.execute({ messageId: mTool })
+    expect(readToolMsg.text).toContain('config/database.toml')
+    expect(readToolMsg.text).toContain('host = "db.internal"')
+
+    // Cross-bot read is refused.
+    const otherMessages = db.listMessages('other-222222')
+    const crossRead = await readTool.execute({ messageId: otherMessages[0].id })
+    expect(crossRead.text).toContain('was not found')
+
+    // Punctuation-heavy FTS queries never throw.
+    expect(buildFtsQueries('??? ---')).toBeNull()
+    expect(db.searchMessages('legacy-111111', { query: 'error: "unclosed -dash' })).toEqual([])
+
+    // Deleting a bot cleans FTS5 cleanly and preserves integrity.
+    expect(db.deleteBot('legacy-111111')).toBe(true)
+    db.verifyFtsIntegrity()
+    expect(db.searchMessages('other-222222', { query: 'postgres' })).toHaveLength(1)
+  })
+
+  it('allows history and memory tools even in read-only mode without asking for approval', async () => {
+    const dataDir = await makeTempDir()
+    const decisions: Array<{ tool: string; decision: unknown }> = []
+
+    const fake = createFakeBackend({
+      onPrompt: async (_prompt, emit, sessionOptions) => {
+        for (const toolName of ['bot_search_history', 'bot_read_message', 'remember', 'recall_memories', 'bash']) {
+          const decision = await sessionOptions.beforeToolCall({
+            toolCallId: `tc-${toolName}`,
+            toolName,
+            input: {},
+          })
+          decisions.push({ tool: toolName, decision })
+        }
+        emit({ type: 'text', delta: 'Checked.' })
+        emit({ type: 'message_end' })
+        emit({ type: 'settled', aborted: false })
+      },
+    })
+
+    const settledWaiters: Array<() => void> = []
+    const waitSettled = () => new Promise<void>((resolve) => settledWaiters.push(resolve))
+    const manager = createBotsApi({
+      backend: fake.backend,
+      dataDir: () => dataDir,
+      initialAccess: 'readonly',
+      emitEvent: (event, payload) => {
+        if (event === 'bots:event' && (payload as AppEvents['bots:event']).event.type === 'settled') {
+          for (const done of settledWaiters.splice(0)) done()
+        }
+      },
+    })
+    closeables.push(() => manager.shutdown())
+
+    const bot = await manager.api.create({ name: 'ReadOnlyBot', instructions: 'Read only.', accessMode: 'readonly' })
+    const done = waitSettled()
+    await manager.api.prompt(bot.id, 'Check tools')
+    await done
+
+    expect(decisions.find((d) => d.tool === 'bot_search_history')?.decision).toBeUndefined()
+    expect(decisions.find((d) => d.tool === 'bot_read_message')?.decision).toBeUndefined()
+    expect(decisions.find((d) => d.tool === 'remember')?.decision).toBeUndefined()
+    expect(decisions.find((d) => d.tool === 'recall_memories')?.decision).toBeUndefined()
+    expect(decisions.find((d) => d.tool === 'bash')?.decision).toMatchObject({ block: true })
+
+    expect(toolSummary('bot_search_history', { query: 'ORION-9942' })).toBe('ORION-9942')
+    expect(toolSummary('bot_read_message', { messageId: 42 })).toBe('#42')
+    expect(toolSummary('remember', { kind: 'preference', content: 'Prefer pnpm' })).toBe('[preference] Prefer pnpm')
+    expect(toolSummary('recall_memories', {})).toBe('recent')
+  })
+})
+
+describe('long-term memory: remember upsert/dedupe, recall_memories FTS search, prompt injection, and 500-memory LRU pruning', () => {
+  it('upserts duplicate memories, searches with FTS5, updates last_used_at on recall, and prunes oldest last_used_at at 500', async () => {
+    const dir = await makeTempDir()
+    const db = openBotsDb(path.join(dir, 'bots.sqlite'))
+    closeables.push(() => db.close())
+
+    db.insertBot({
+      id: 'mem-111111',
+      name: 'Memory Bot',
+      createdAt: 1000,
+      updatedAt: 1000,
+      instructions: 'Remember important facts.',
+      model: null,
+      reasoningEffort: null,
+      accessMode: 'ask',
+      settings: defaultBotSettings(),
+      piSessionFile: null,
+      greeted: false,
+      lastMessage: null,
+      lastMessageAt: null,
+      unread: 0,
+    })
+
+    const first = db.rememberMemory('mem-111111', {
+      content: 'User prefers pnpm over npm.',
+      kind: 'fact',
+      sourceMessageId: 10,
+      now: 1000,
+    })
+    expect(first.updated).toBe(false)
+    expect(first.memory.kind).toBe('fact')
+
+    // Repeated fact (different casing / trailing punctuation) updates in place rather than duplicating.
+    const deduped = db.rememberMemory('mem-111111', {
+      content: '  user prefers pnpm over npm  ',
+      kind: 'preference',
+      sourceMessageId: 15,
+      now: 2000,
+    })
+    expect(deduped.updated).toBe(true)
+    expect(deduped.memory.id).toBe(first.memory.id)
+    expect(deduped.memory.kind).toBe('preference')
+    expect(deduped.memory.sourceMessageId).toBe(15)
+    expect(db.listMemories('mem-111111')).toHaveLength(1)
+
+    db.rememberMemory('mem-111111', { content: 'Architecture decision: use SQLite WAL mode', kind: 'decision', now: 3000 })
+    db.rememberMemory('mem-111111', { content: 'Lead reviewer is Alice Rivera', kind: 'entity', now: 4000 })
+    db.verifyFtsIntegrity()
+
+    // FTS search over memories + kind filter + last_used_at refresh.
+    const hits = db.recallMemories('mem-111111', { query: 'pnpm', now: 5000 })
+    expect(hits).toHaveLength(1)
+    expect(hits[0].id).toBe(first.memory.id)
+    expect(hits[0].lastUsedAt).toBe(5000)
+
+    const decisions = db.recallMemories('mem-111111', { kind: 'decision', now: 6000 })
+    expect(decisions).toHaveLength(1)
+    expect(decisions[0].content).toContain('WAL mode')
+
+    // Prune policy: cap at 500 memories per bot, evicting oldest last_used_at while preserving recently recalled entries.
+    const keepOldestId = first.memory.id
+    for (let i = 0; i < BOT_MEMORY_MAX_PER_BOT + 12; i++) {
+      db.rememberMemory('mem-111111', {
+        content: `Durable item number ${i} with unique tag tok${i}`,
+        kind: 'fact',
+        now: 10_000 + i,
+      })
+      // Keep the very first memory fresh by recalling it partway through so it survives eviction.
+      if (i === 50) {
+        db.recallMemories('mem-111111', { query: 'pnpm', now: 900_000 })
+      }
+    }
+
+    const remaining = db.listMemories('mem-111111')
+    expect(remaining).toHaveLength(BOT_MEMORY_MAX_PER_BOT)
+    // The recalled memory (last_used_at = 900_000) survived while older untouched items were evicted.
+    expect(remaining.some((m) => m.id === keepOldestId)).toBe(true)
+    expect(remaining.some((m) => m.content.includes('tok0'))).toBe(false)
+    expect(remaining.some((m) => m.content.includes(`tok${BOT_MEMORY_MAX_PER_BOT + 11}`))).toBe(true)
+    db.verifyFtsIntegrity()
+  })
+
+  it('injects capped memories into persona prompt at session start and survives restart', async () => {
+    // Verify item cap (50) and token cap on renderBotMemorySection.
+    const manyMemories = Array.from({ length: 80 }, (_, i) => ({
+      kind: 'fact' as const,
+      content: `Remembered project fact #${i}`,
+    }))
+    const section50 = renderBotMemorySection(manyMemories)
+    expect(section50.startsWith('## Long-term memory\n')).toBe(true)
+    expect(section50.split('\n').slice(1)).toHaveLength(50)
+
+    const tightTokenSection = renderBotMemorySection(manyMemories, { maxItems: 50, maxTokens: 60 })
+    expect(tightTokenSection.split('\n').slice(1).length).toBeLessThan(10)
+
+    const prompt = renderBotPersonaPrompt({
+      name: 'Archivist',
+      instructions: 'Stay organized.',
+      memories: [{ kind: 'preference', content: 'Always use TypeScript strict mode' }],
+    })
+    expect(prompt).toContain('bot_search_history')
+    expect(prompt).toContain('bot_read_message')
+    expect(prompt).toContain('remember')
+    expect(prompt).toContain('recall_memories')
+    expect(prompt).toContain('## Long-term memory')
+    expect(prompt).toContain('- [preference] Always use TypeScript strict mode')
+
+    // End-to-end manager test: tool saves a memory -> restart -> next session prompt includes it.
+    const dataDir = await makeTempDir()
+    const fake1 = createFakeBackend({
+      onPrompt: async (_msg, emit, sessionOptions) => {
+        const remember = sessionOptions.customTools?.find((t) => t.name === 'remember')
+        await remember?.execute({ content: 'User timezone is Pacific/Auckland', kind: 'fact' })
+        emit({ type: 'text', delta: 'Remembered!' })
+        emit({ type: 'message_end' })
+        emit({ type: 'settled', aborted: false })
+      },
+    })
+    const settled1Waiters: Array<() => void> = []
+    const mgr1 = createBotsApi({
+      backend: fake1.backend,
+      dataDir: () => dataDir,
+      emitEvent: (ev, payload) => {
+        if (ev === 'bots:event' && (payload as AppEvents['bots:event']).event.type === 'settled') {
+          for (const done of settled1Waiters.splice(0)) done()
+        }
+      },
+    })
+    const bot = await mgr1.api.create({ name: 'MemoryAssistant', instructions: 'Be helpful.' })
+    const p1 = new Promise<void>((r) => settled1Waiters.push(r))
+    await mgr1.api.prompt(bot.id, 'My timezone is Pacific/Auckland')
+    await p1
+    mgr1.shutdown()
+
+    // Restart with a fresh BotsApi instance pointing to the same dataDir.
+    const fake2 = createFakeBackend()
+    const settled2Waiters: Array<() => void> = []
+    const mgr2 = createBotsApi({
+      backend: fake2.backend,
+      dataDir: () => dataDir,
+      emitEvent: (ev, payload) => {
+        if (ev === 'bots:event' && (payload as AppEvents['bots:event']).event.type === 'settled') {
+          for (const done of settled2Waiters.splice(0)) done()
+        }
+      },
+    })
+    closeables.push(() => mgr2.shutdown())
+
+    const p2 = new Promise<void>((r) => settled2Waiters.push(r))
+    await mgr2.api.prompt(bot.id, 'What timezone am I in?')
+    await p2
+
+    expect(fake2.createdSessions[0].personaPrompt).toContain('## Long-term memory')
+    expect(fake2.createdSessions[0].personaPrompt).toContain('[fact] User timezone is Pacific/Auckland')
   })
 })

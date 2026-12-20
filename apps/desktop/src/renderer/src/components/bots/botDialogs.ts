@@ -1,9 +1,13 @@
 /**
  * Modal dialogs for creating, editing, and deleting profile-scoped Bots.
  */
-import { BotMessageSquare } from 'lucide-react'
+import { BotMessageSquare, Minimize2 } from 'lucide-react'
 import type { AgentModelInfo } from '@shared/agentChat'
-import { botNameError, type BotSummary } from '@shared/bots'
+import {
+  botNameError,
+  DEFAULT_BOT_COMPACTION_KEEP_RECENT_TOKENS,
+  type BotSummary,
+} from '@shared/bots'
 import { modelRefKey, parseModelRefKey } from '@shared/settings'
 import { useBots } from '@renderer/state/botStore'
 import { confirm } from '@renderer/ui/confirm'
@@ -82,7 +86,16 @@ export async function openCreateBotDialog(): Promise<BotSummary | null> {
   })
 }
 
-/** Open the "Edit bot" dialog to update name, instructions, or model override. */
+function validateKeepRecentTokens(value: string): string | undefined {
+  const trimmed = value.trim()
+  if (!trimmed) return undefined
+  if (!/^\d+$/.test(trimmed)) return 'Enter a non-negative whole number of tokens.'
+  const parsed = Number(trimmed)
+  if (!Number.isSafeInteger(parsed) || parsed < 0) return 'Enter a non-negative whole number of tokens.'
+  return undefined
+}
+
+/** Open the "Edit bot" dialog to update name, instructions, model override, or compaction settings. */
 export async function openEditBotDialog(bot: BotSummary): Promise<BotSummary | null> {
   const { models, defaultModel, updateBot } = useBots.getState()
   return prompt<BotSummary>({
@@ -115,17 +128,66 @@ export async function openEditBotDialog(bot: BotSummary): Promise<BotSummary | n
         value: bot.model ? modelRefKey(bot.model) : '',
         options: buildModelOptions(models, defaultModel, bot.model),
       },
+      {
+        name: 'autoCompact',
+        type: 'checkbox',
+        label: 'Auto-compact long conversations',
+        value: bot.settings.compaction.enabled,
+        hint: 'Automatically summarize older turns to keep sessions small while keeping full history searchable in SQLite.',
+      },
+      {
+        name: 'keepRecentTokens',
+        type: 'text',
+        label: 'Keep recent tokens',
+        value: String(bot.settings.compaction.keepRecentTokens),
+        placeholder: String(DEFAULT_BOT_COMPACTION_KEEP_RECENT_TOKENS),
+        hint: 'Approximate recent token tail kept verbatim during compaction (default 8000).',
+        validate: validateKeepRecentTokens,
+      },
     ],
     submitLabel: 'Save changes',
     onSubmit: async (values) => {
       const modelValue = String(values.model ?? '')
+      const keepRaw = String(values.keepRecentTokens ?? '').trim()
+      const keepRecentTokens = keepRaw ? Number(keepRaw) : DEFAULT_BOT_COMPACTION_KEEP_RECENT_TOKENS
       return updateBot(bot.id, {
         name: String(values.name ?? '').trim(),
         instructions: String(values.instructions ?? ''),
         model: modelValue ? parseModelRefKey(modelValue) : null,
+        settings: {
+          compaction: {
+            enabled: Boolean(values.autoCompact),
+            keepRecentTokens,
+          },
+        },
       })
     },
   })
+}
+
+/** Prompt for optional focus instructions and trigger manual compaction on `bot`. */
+export async function openCompactBotDialog(bot: BotSummary): Promise<boolean> {
+  const submitted = await prompt<{ instructions: string }>({
+    title: 'Compact conversation',
+    description: `Summarize older turns in "${bot.name}" into a compact rolling summary. The full transcript in SQLite stays intact and searchable.`,
+    icon: Minimize2,
+    width: 'sm',
+    fields: [
+      {
+        name: 'instructions',
+        type: 'textarea',
+        label: 'Focus instructions (optional)',
+        rows: 3,
+        autoFocus: true,
+        placeholder: 'e.g. Preserve key architectural decisions, file paths, and open questions…',
+      },
+    ],
+    submitLabel: 'Compact now',
+    onSubmit: async (values) => ({ instructions: String(values.instructions ?? '').trim() }),
+  })
+  if (!submitted) return false
+  void useBots.getState().compactBot(bot.id, submitted.instructions || undefined)
+  return true
 }
 
 /** Ask for confirmation and delete `bot`, its live session, its home folder, and its messages. */

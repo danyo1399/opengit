@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { EMPTY_TRANSCRIPT, type AgentModelInfo } from '@shared/agentChat'
-import type { BotDetail, BotListInfo, BotSummary, MessageQuote } from '@shared/bots'
+import { defaultBotSettings, type BotDetail, type BotListInfo, type BotSummary, type MessageQuote } from '@shared/bots'
 
 const botsApiMock = {
   list: vi.fn<() => Promise<BotListInfo>>(),
@@ -10,6 +10,7 @@ const botsApiMock = {
   open: vi.fn<(botId: string) => Promise<BotDetail>>(),
   prompt: vi.fn(),
   abort: vi.fn(),
+  compact: vi.fn(),
   setModel: vi.fn(),
   setReasoningEffort: vi.fn(),
   setAccess: vi.fn(),
@@ -49,6 +50,7 @@ function makeBot(overrides: Partial<BotSummary> = {}): BotSummary {
     resolvedModel: MODEL,
     reasoningEffort: null,
     accessMode: 'ask',
+    settings: defaultBotSettings(),
     homeDir: '/tmp/profile/bots/reviewer-112233',
     piSessionFile: null,
     greeted: false,
@@ -56,6 +58,7 @@ function makeBot(overrides: Partial<BotSummary> = {}): BotSummary {
     lastMessageAt: null,
     unread: 0,
     busy: false,
+    compacting: false,
     waitingApproval: false,
     ...overrides,
   }
@@ -132,5 +135,15 @@ describe('botStore', () => {
     useBots.setState({ paneOpen: true, activeBotId: bot.id, bots: [bot] })
     useBots.getState().syncBots({ bots: [] })
     expect(useBots.getState().activeBotId).toBeNull()
+  })
+
+  it('triggers manual compaction via api.bots.compact and handles failures gracefully', async () => {
+    const bot = makeBot()
+    botsApiMock.compact.mockResolvedValueOnce({ summary: 'Condensed summary', tokensBefore: 4000, estimatedTokensAfter: 900 })
+    expect(await useBots.getState().compactBot(bot.id, 'Focus on decisions')).toBe(true)
+    expect(botsApiMock.compact).toHaveBeenCalledWith(bot.id, 'Focus on decisions')
+
+    botsApiMock.compact.mockRejectedValueOnce(new Error('Already compacted'))
+    expect(await useBots.getState().compactBot(bot.id)).toBe(false)
   })
 })

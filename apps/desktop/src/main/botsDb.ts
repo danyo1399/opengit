@@ -4,6 +4,9 @@
  * Uses Node's built-in `node:sqlite` (`DatabaseSync`) with WAL mode and
  * `PRAGMA foreign_keys = ON`, falling back to `better-sqlite3` if `node:sqlite`
  * is unavailable in the host runtime.
+ *
+ * Maintains external-content FTS5 indexes (`bot_messages_fts` and `bot_memory_fts`)
+ * directly in the application write paths without SQLite triggers.
  */
 import { mkdirSync } from 'node:fs'
 import { createRequire } from 'node:module'
@@ -17,8 +20,19 @@ import {
   type AgentAttachmentInfo,
   type AgentTranscript,
   type AgentTranscriptItem,
+  type MessageQuote,
 } from '../shared/agentChat'
-import { parseMessageQuote } from '../shared/bots'
+import {
+  BOT_MEMORY_MAX_PER_BOT,
+  BOT_MEMORY_PROMPT_MAX_ITEMS,
+  parseBotSettingsJson,
+  parseMessageQuote,
+  serializeBotSettingsJson,
+  validBotMemoryKind,
+  type BotMemoryItem,
+  type BotMemoryKind,
+  type BotSettings,
+} from '../shared/bots'
 import { validReasoningEffort } from '../shared/settings'
 import type { AiModelRef, AiReasoningEffort } from '../shared/types'
 
@@ -34,6 +48,7 @@ export interface BotRecord {
   model: AiModelRef | null
   reasoningEffort: AiReasoningEffort | null
   accessMode: AgentAccessMode
+  settings: BotSettings
   piSessionFile: string | null
   greeted: boolean
   lastMessage: string | null
@@ -47,7 +62,49 @@ export interface BotMessageRow {
   role: BotMessageRole
   kind: BotMessageKind
   payload: string
+  searchText: string
   at: number
+}
+
+export interface BotMessageSearchHit {
+  id: number
+  role: BotMessageRole
+  kind: BotMessageKind
+  at: number
+  excerpt: string
+  rank: number
+}
+
+export interface BotReadableMessage {
+  id: number
+  role: BotMessageRole
+  kind: BotMessageKind
+  at: number
+  text: string
+  error?: string
+  quote?: MessageQuote
+  attachments?: string[]
+  tool?: {
+    name: string
+    summary: string
+    status: 'running' | 'done' | 'error'
+    output: string
+    durationMs?: number
+  }
+}
+
+export interface RememberMemoryInput {
+  content: string
+  kind?: BotMemoryKind
+  sourceMessageId?: number | null
+  now?: number
+  maxMemories?: number
+}
+
+export interface RememberMemoryResult {
+  memory: BotMemoryItem
+  updated: boolean
+  pruned: number
 }
 
 interface SqliteRunResult {
@@ -87,7 +144,7 @@ function openSqliteConnection(filePath: string): SqliteDatabase {
   }
 }
 
-export const BOTS_SCHEMA_VERSION = 1
+export const BOTS_SCHEMA_VERSION = 2
 
 function parseModelJson(raw: unknown): AiModelRef | null {
   if (typeof raw !== 'string' || !raw.trim()) return null
@@ -117,6 +174,7 @@ function rowToBotRecord(row: Record<string, unknown>): BotRecord {
     model: parseModelJson(row.model),
     reasoningEffort: reasoning,
     accessMode: validAgentAccess(row.access_mode),
+    settings: parseBotSettingsJson(row.settings),
     piSessionFile: typeof row.pi_session_file === 'string' && row.pi_session_file.trim() ? row.pi_session_file.trim() : null,
     greeted: Number(row.greeted ?? 0) !== 0,
     lastMessage: typeof row.last_message === 'string' ? row.last_message : null,
@@ -134,7 +192,22 @@ function rowToMessageRow(row: Record<string, unknown>): BotMessageRow {
       ? row.kind
       : 'notice') as BotMessageKind,
     payload: String(row.payload ?? '{}'),
+    searchText: typeof row.search_text === 'string' ? row.search_text : '',
     at: Number(row.at),
+  }
+}
+
+function rowToMemoryItem(row: Record<string, unknown>): BotMemoryItem {
+  return {
+    id: Number(row.id),
+    botId: String(row.bot_id),
+    kind: validBotMemoryKind(row.kind),
+    content: String(row.content ?? ''),
+    sourceMessageId:
+      row.source_message_id === null || row.source_message_id === undefined ? null : Number(row.source_message_id),
+    createdAt: Number(row.created_at),
+    updatedAt: Number(row.updated_at),
+    lastUsedAt: row.last_used_at === null || row.last_used_at === undefined ? null : Number(row.last_used_at),
   }
 }
 
@@ -154,7 +227,68 @@ export function classifyTranscriptItem(item: AgentTranscriptItem): { role: BotMe
   }
 }
 
-function parsePersistedItem(row: BotMessageRow): AgentTranscriptItem | null {
+/**
+ * Extract plain searchable text for FTS5 indexing from a transcript item.
+ * Indexes user text, assistant text (excluding thinking), and tool summaries —
+ * never raw JSON payloads, thinking text, or compaction/system notices.
+ */
+export function extractMessageSearchText(item: AgentTranscriptItem): string {
+  switch (item.kind) {
+    case 'user': {
+      const text = item.text.trim()
+      if (text) return text
+      const names = (item.attachments ?? []).map((att) => att.name.trim()).filter(Boolean)
+      return names.join(' ')
+    }
+    case 'assistant': {
+      const text = item.text.trim()
+      if (text) return text
+      return item.error?.trim() ?? ''
+    }
+    case 'tool': {
+      const name = item.name.trim()
+      const summary = item.summary.trim()
+      if (name && summary) return `${name}: ${summary}`
+      return name || summary
+    }
+    case 'approval':
+    case 'notice':
+      return ''
+  }
+}
+
+/** Normalize memory text for duplicate detection (case-, whitespace-, and trailing-punctuation-insensitive). */
+export function normalizeMemoryKey(content: string): string {
+  return content
+    .trim()
+    .replace(/\s+/g, ' ')
+    .replace(/[.!?]+$/g, '')
+    .toLowerCase()
+}
+
+/**
+ * Build safe FTS5 MATCH query strings from arbitrary user/LLM text.
+ * Quotes tokens so punctuation like hyphens (`ORION-9942`) or colons (`err: 42`)
+ * never trigger FTS5 syntax errors or unintended column/NOT operators.
+ */
+export function buildFtsQueries(raw: string): { strict: string; fallback: string | null } | null {
+  const terms: string[] = []
+  const tokenPattern = /"([^"]+)"|(\S+)/g
+  let match: RegExpExecArray | null
+  while ((match = tokenPattern.exec(raw)) !== null) {
+    const rawTerm = (match[1] ?? match[2] ?? '').trim()
+    if (!rawTerm || !/[\p{L}\p{N}]/u.test(rawTerm)) continue
+    const escaped = rawTerm.replace(/"/g, '""')
+    terms.push(`"${escaped}"`)
+  }
+  if (terms.length === 0) return null
+  return {
+    strict: terms.join(' '),
+    fallback: terms.length > 1 ? terms.join(' OR ') : null,
+  }
+}
+
+function parsePersistedItem(row: Pick<BotMessageRow, 'id' | 'payload' | 'at'>): AgentTranscriptItem | null {
   let raw: unknown
   try {
     raw = JSON.parse(row.payload)
@@ -234,6 +368,27 @@ function parsePersistedItem(row: BotMessageRow): AgentTranscriptItem | null {
   return null
 }
 
+function hasColumn(db: SqliteDatabase, table: string, column: string): boolean {
+  const rows = db.prepare(`PRAGMA table_info(${table})`).all()
+  return rows.some((row) => String(row.name) === column)
+}
+
+function withTransaction<T>(db: SqliteDatabase, fn: () => T): T {
+  db.exec('BEGIN;')
+  try {
+    const result = fn()
+    db.exec('COMMIT;')
+    return result
+  } catch (error) {
+    try {
+      db.exec('ROLLBACK;')
+    } catch {
+      // Ignore rollback failures if transaction was already closed.
+    }
+    throw error
+  }
+}
+
 export interface BotsDb {
   readonly filePath: string
   getJournalMode(): string
@@ -249,6 +404,7 @@ export interface BotsDb {
       model?: AiModelRef | null
       reasoningEffort?: AiReasoningEffort | null
       accessMode?: AgentAccessMode
+      settings?: BotSettings
       piSessionFile?: string | null
       greeted?: boolean
       lastMessage?: string | null
@@ -263,6 +419,20 @@ export interface BotsDb {
   insertMessage(botId: string, item: AgentTranscriptItem, at: number): number
   updateMessage(messageId: number, item: AgentTranscriptItem, at: number): void
   listMessages(botId: string): BotMessageRow[]
+  searchMessages(
+    botId: string,
+    options: { query: string; limit?: number; beforeMessageId?: number; afterMessageId?: number },
+  ): BotMessageSearchHit[]
+  readMessage(botId: string, messageId: number): BotReadableMessage | null
+  rememberMemory(botId: string, input: RememberMemoryInput): RememberMemoryResult
+  recallMemories(
+    botId: string,
+    options?: { query?: string; kind?: BotMemoryKind; limit?: number; now?: number },
+  ): BotMemoryItem[]
+  listMemoriesForPrompt(botId: string, limit?: number): BotMemoryItem[]
+  listMemories(botId: string): BotMemoryItem[]
+  pruneMemories(botId: string, maxMemories?: number): number
+  verifyFtsIntegrity(): void
   hydrateTranscript(botId: string): { transcript: AgentTranscript; rowIds: Map<number, number> }
   close(): void
 }
@@ -272,8 +442,7 @@ function migrate(db: SqliteDatabase): void {
   const currentVersion = Number(versionRow?.user_version ?? 0)
   if (currentVersion >= BOTS_SCHEMA_VERSION) return
 
-  db.exec('BEGIN;')
-  try {
+  withTransaction(db, () => {
     if (currentVersion < 1) {
       db.exec(`
         CREATE TABLE IF NOT EXISTS bots (
@@ -302,12 +471,63 @@ function migrate(db: SqliteDatabase): void {
         CREATE INDEX IF NOT EXISTS idx_bot_messages_bot_id_id ON bot_messages(bot_id, id);
       `)
     }
+
+    if (currentVersion < 2) {
+      if (!hasColumn(db, 'bots', 'settings')) {
+        db.exec(`ALTER TABLE bots ADD COLUMN settings TEXT NOT NULL DEFAULT '{}';`)
+      }
+      if (!hasColumn(db, 'bot_messages', 'search_text')) {
+        db.exec(`ALTER TABLE bot_messages ADD COLUMN search_text TEXT NOT NULL DEFAULT '';`)
+      }
+
+      // Backfill plain-text search column for any existing v1 messages before building the FTS5 index.
+      const existingMessages = db.prepare('SELECT id, payload, at FROM bot_messages').all()
+      if (existingMessages.length > 0) {
+        const updateSearch = db.prepare('UPDATE bot_messages SET search_text = ? WHERE id = ?')
+        for (const row of existingMessages) {
+          const parsed = parsePersistedItem({
+            id: Number(row.id),
+            payload: String(row.payload ?? '{}'),
+            at: Number(row.at ?? 0),
+          })
+          const text = parsed ? extractMessageSearchText(parsed) : ''
+          updateSearch.run(text, Number(row.id))
+        }
+      }
+
+      db.exec(`
+        CREATE VIRTUAL TABLE IF NOT EXISTS bot_messages_fts USING fts5(
+          search_text,
+          content='bot_messages',
+          content_rowid='id',
+          tokenize='unicode61'
+        );
+        INSERT INTO bot_messages_fts(bot_messages_fts) VALUES('rebuild');
+
+        CREATE TABLE IF NOT EXISTS bot_memory (
+          id                INTEGER PRIMARY KEY AUTOINCREMENT,
+          bot_id            TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+          kind              TEXT NOT NULL DEFAULT 'fact',
+          content           TEXT NOT NULL,
+          source_message_id INTEGER,
+          created_at        INTEGER NOT NULL,
+          updated_at        INTEGER NOT NULL,
+          last_used_at      INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS idx_bot_memory_bot ON bot_memory(bot_id, kind);
+        CREATE VIRTUAL TABLE IF NOT EXISTS bot_memory_fts USING fts5(
+          content,
+          kind,
+          content='bot_memory',
+          content_rowid='id',
+          tokenize='unicode61'
+        );
+        INSERT INTO bot_memory_fts(bot_memory_fts) VALUES('rebuild');
+      `)
+    }
+
     db.exec(`PRAGMA user_version = ${BOTS_SCHEMA_VERSION};`)
-    db.exec('COMMIT;')
-  } catch (error) {
-    db.exec('ROLLBACK;')
-    throw error
-  }
+  })
 }
 
 export function openBotsDb(filePath: string): BotsDb {
@@ -327,19 +547,92 @@ export function openBotsDb(filePath: string): BotsDb {
   const stmtInsertBot = db.prepare(`
     INSERT INTO bots (
       id, name, created_at, updated_at, instructions, model, reasoning_effort,
-      access_mode, pi_session_file, greeted, last_message, last_message_at, unread
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      access_mode, settings, pi_session_file, greeted, last_message, last_message_at, unread
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `)
+  const stmtUpdateBot = db.prepare(`
+    UPDATE bots SET
+      name = ?,
+      updated_at = ?,
+      instructions = ?,
+      model = ?,
+      reasoning_effort = ?,
+      access_mode = ?,
+      settings = ?,
+      pi_session_file = ?,
+      greeted = ?,
+      last_message = ?,
+      last_message_at = ?,
+      unread = ?
+    WHERE id = ?
   `)
   const stmtDeleteBot = db.prepare('DELETE FROM bots WHERE id = ?')
   const stmtIncrementUnread = db.prepare('UPDATE bots SET unread = unread + 1, updated_at = ? WHERE id = ?')
   const stmtClearUnread = db.prepare('UPDATE bots SET unread = 0 WHERE id = ? AND unread > 0')
+
   const stmtInsertMessage = db.prepare(
-    'INSERT INTO bot_messages (bot_id, role, kind, payload, at) VALUES (?, ?, ?, ?, ?)',
+    'INSERT INTO bot_messages (bot_id, role, kind, payload, search_text, at) VALUES (?, ?, ?, ?, ?, ?)',
   )
+  const stmtGetMessageSearchText = db.prepare('SELECT search_text FROM bot_messages WHERE id = ?')
   const stmtUpdateMessage = db.prepare(
-    'UPDATE bot_messages SET role = ?, kind = ?, payload = ?, at = ? WHERE id = ?',
+    'UPDATE bot_messages SET role = ?, kind = ?, payload = ?, search_text = ?, at = ? WHERE id = ?',
   )
-  const stmtListMessages = db.prepare('SELECT id, bot_id, role, kind, payload, at FROM bot_messages WHERE bot_id = ? ORDER BY id ASC')
+  const stmtListMessages = db.prepare(
+    'SELECT id, bot_id, role, kind, payload, search_text, at FROM bot_messages WHERE bot_id = ? ORDER BY id ASC',
+  )
+  const stmtListMessagesForDelete = db.prepare('SELECT id, search_text FROM bot_messages WHERE bot_id = ?')
+  const stmtGetMessageForBot = db.prepare(
+    'SELECT id, bot_id, role, kind, payload, search_text, at FROM bot_messages WHERE id = ? AND bot_id = ?',
+  )
+  const stmtFtsInsertMessage = db.prepare('INSERT INTO bot_messages_fts(rowid, search_text) VALUES (?, ?)')
+  const stmtFtsDeleteMessage = db.prepare(
+    "INSERT INTO bot_messages_fts(bot_messages_fts, rowid, search_text) VALUES ('delete', ?, ?)",
+  )
+
+  const stmtListMemories = db.prepare(
+    'SELECT id, bot_id, kind, content, source_message_id, created_at, updated_at, last_used_at FROM bot_memory WHERE bot_id = ? ORDER BY COALESCE(last_used_at, updated_at) DESC, updated_at DESC, id DESC',
+  )
+  const stmtListMemoriesForPrompt = db.prepare(
+    'SELECT id, bot_id, kind, content, source_message_id, created_at, updated_at, last_used_at FROM bot_memory WHERE bot_id = ? ORDER BY COALESCE(last_used_at, updated_at) DESC, updated_at DESC, id DESC LIMIT ?',
+  )
+  const stmtListMemoriesForPromptByKind = db.prepare(
+    'SELECT id, bot_id, kind, content, source_message_id, created_at, updated_at, last_used_at FROM bot_memory WHERE bot_id = ? AND kind = ? ORDER BY COALESCE(last_used_at, updated_at) DESC, updated_at DESC, id DESC LIMIT ?',
+  )
+  const stmtInsertMemory = db.prepare(`
+    INSERT INTO bot_memory (bot_id, kind, content, source_message_id, created_at, updated_at, last_used_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `)
+  const stmtUpdateMemory = db.prepare(`
+    UPDATE bot_memory
+    SET kind = ?, content = ?, source_message_id = ?, updated_at = ?, last_used_at = ?
+    WHERE id = ?
+  `)
+  const stmtTouchMemory = db.prepare('UPDATE bot_memory SET last_used_at = ? WHERE id = ?')
+  const stmtCountMemories = db.prepare('SELECT COUNT(*) AS count FROM bot_memory WHERE bot_id = ?')
+  const stmtOldestMemories = db.prepare(
+    'SELECT id, content, kind FROM bot_memory WHERE bot_id = ? ORDER BY COALESCE(last_used_at, created_at) ASC, updated_at ASC, id ASC LIMIT ?',
+  )
+  const stmtDeleteMemoryById = db.prepare('DELETE FROM bot_memory WHERE id = ?')
+  const stmtListMemoriesForDelete = db.prepare('SELECT id, content, kind FROM bot_memory WHERE bot_id = ?')
+  const stmtFtsInsertMemory = db.prepare('INSERT INTO bot_memory_fts(rowid, content, kind) VALUES (?, ?, ?)')
+  const stmtFtsDeleteMemory = db.prepare(
+    "INSERT INTO bot_memory_fts(bot_memory_fts, rowid, content, kind) VALUES ('delete', ?, ?, ?)",
+  )
+
+  function pruneMemoriesInTx(botId: string, maxMemories: number): number {
+    const cap = Math.max(0, Math.floor(maxMemories))
+    const countRow = stmtCountMemories.get(botId)
+    const total = Number(countRow?.count ?? 0)
+    const excess = total - cap
+    if (excess <= 0) return 0
+    const victims = stmtOldestMemories.all(botId, excess)
+    for (const victim of victims) {
+      const id = Number(victim.id)
+      stmtFtsDeleteMemory.run(id, String(victim.content ?? ''), String(victim.kind ?? 'fact'))
+      stmtDeleteMemoryById.run(id)
+    }
+    return victims.length
+  }
 
   return {
     filePath,
@@ -368,6 +661,7 @@ export function openBotsDb(filePath: string): BotsDb {
         serializeModelJson(bot.model),
         bot.reasoningEffort,
         bot.accessMode,
+        serializeBotSettingsJson(bot.settings),
         bot.piSessionFile,
         bot.greeted ? 1 : 0,
         bot.lastMessage,
@@ -386,6 +680,7 @@ export function openBotsDb(filePath: string): BotsDb {
         ...(patch.model !== undefined ? { model: patch.model } : {}),
         ...(patch.reasoningEffort !== undefined ? { reasoningEffort: patch.reasoningEffort } : {}),
         ...(patch.accessMode !== undefined ? { accessMode: patch.accessMode } : {}),
+        ...(patch.settings !== undefined ? { settings: patch.settings } : {}),
         ...(patch.piSessionFile !== undefined ? { piSessionFile: patch.piSessionFile } : {}),
         ...(patch.greeted !== undefined ? { greeted: patch.greeted } : {}),
         ...(patch.lastMessage !== undefined ? { lastMessage: patch.lastMessage } : {}),
@@ -393,27 +688,14 @@ export function openBotsDb(filePath: string): BotsDb {
         ...(patch.unread !== undefined ? { unread: patch.unread } : {}),
         updatedAt: patch.updatedAt,
       }
-      db.prepare(`
-        UPDATE bots SET
-          name = ?,
-          updated_at = ?,
-          instructions = ?,
-          model = ?,
-          reasoning_effort = ?,
-          access_mode = ?,
-          pi_session_file = ?,
-          greeted = ?,
-          last_message = ?,
-          last_message_at = ?,
-          unread = ?
-        WHERE id = ?
-      `).run(
+      stmtUpdateBot.run(
         next.name,
         next.updatedAt,
         next.instructions,
         serializeModelJson(next.model),
         next.reasoningEffort,
         next.accessMode,
+        serializeBotSettingsJson(next.settings),
         next.piSessionFile,
         next.greeted ? 1 : 0,
         next.lastMessage,
@@ -431,20 +713,284 @@ export function openBotsDb(filePath: string): BotsDb {
       return Number(res.changes) > 0
     },
     deleteBot(id) {
-      const res = stmtDeleteBot.run(id)
-      return Number(res.changes) > 0
+      return withTransaction(db, () => {
+        const msgRows = stmtListMessagesForDelete.all(id)
+        for (const row of msgRows) {
+          stmtFtsDeleteMessage.run(Number(row.id), String(row.search_text ?? ''))
+        }
+        const memRows = stmtListMemoriesForDelete.all(id)
+        for (const row of memRows) {
+          stmtFtsDeleteMemory.run(Number(row.id), String(row.content ?? ''), String(row.kind ?? 'fact'))
+        }
+        const res = stmtDeleteBot.run(id)
+        return Number(res.changes) > 0
+      })
     },
     insertMessage(botId, item, at) {
       const { role, kind } = classifyTranscriptItem(item)
-      const res = stmtInsertMessage.run(botId, role, kind, JSON.stringify(item), at)
-      return Number(res.lastInsertRowid)
+      const searchText = extractMessageSearchText(item)
+      return withTransaction(db, () => {
+        const res = stmtInsertMessage.run(botId, role, kind, JSON.stringify(item), searchText, at)
+        const rowId = Number(res.lastInsertRowid)
+        stmtFtsInsertMessage.run(rowId, searchText)
+        return rowId
+      })
     },
     updateMessage(messageId, item, at) {
       const { role, kind } = classifyTranscriptItem(item)
-      stmtUpdateMessage.run(role, kind, JSON.stringify(item), at, messageId)
+      const nextSearchText = extractMessageSearchText(item)
+      withTransaction(db, () => {
+        const existing = stmtGetMessageSearchText.get(messageId)
+        if (!existing) return
+        const prevSearchText = String(existing.search_text ?? '')
+        if (prevSearchText !== nextSearchText) {
+          stmtFtsDeleteMessage.run(messageId, prevSearchText)
+        }
+        stmtUpdateMessage.run(role, kind, JSON.stringify(item), nextSearchText, at, messageId)
+        if (prevSearchText !== nextSearchText) {
+          stmtFtsInsertMessage.run(messageId, nextSearchText)
+        }
+      })
     },
     listMessages(botId) {
       return stmtListMessages.all(botId).map(rowToMessageRow)
+    },
+    searchMessages(botId, options) {
+      const queries = buildFtsQueries(options.query)
+      if (!queries) return []
+      const limit = Math.max(1, Math.min(50, Math.floor(options.limit ?? 10)))
+
+      const clauses = ['bot_messages_fts MATCH ?', 'm.bot_id = ?']
+      const extraParams: unknown[] = []
+      if (typeof options.beforeMessageId === 'number' && Number.isFinite(options.beforeMessageId)) {
+        clauses.push('m.id < ?')
+        extraParams.push(Math.floor(options.beforeMessageId))
+      }
+      if (typeof options.afterMessageId === 'number' && Number.isFinite(options.afterMessageId)) {
+        clauses.push('m.id > ?')
+        extraParams.push(Math.floor(options.afterMessageId))
+      }
+
+      const sql = `
+        SELECT
+          m.id,
+          m.role,
+          m.kind,
+          m.at,
+          m.search_text,
+          bm25(bot_messages_fts) AS rank,
+          snippet(bot_messages_fts, 0, '[', ']', '…', 24) AS excerpt
+        FROM bot_messages_fts
+        JOIN bot_messages m ON m.id = bot_messages_fts.rowid
+        WHERE ${clauses.join(' AND ')}
+        ORDER BY rank ASC, m.id DESC
+        LIMIT ?
+      `
+      const stmt = db.prepare(sql)
+      let rows = stmt.all(queries.strict, botId, ...extraParams, limit)
+      if (rows.length === 0 && queries.fallback) {
+        rows = stmt.all(queries.fallback, botId, ...extraParams, limit)
+      }
+
+      return rows.map((row) => {
+        const excerptRaw = typeof row.excerpt === 'string' && row.excerpt.trim() ? row.excerpt : String(row.search_text ?? '')
+        const excerpt = excerptRaw.length > 400 ? `${excerptRaw.slice(0, 399).trimEnd()}…` : excerptRaw
+        return {
+          id: Number(row.id),
+          role: (row.role === 'user' || row.role === 'assistant' || row.role === 'system' ? row.role : 'system') as BotMessageRole,
+          kind: (row.kind === 'text' || row.kind === 'thinking' || row.kind === 'tool' || row.kind === 'approval' || row.kind === 'notice'
+            ? row.kind
+            : 'notice') as BotMessageKind,
+          at: Number(row.at),
+          excerpt,
+          rank: Number(row.rank ?? 0),
+        }
+      })
+    },
+    readMessage(botId, messageId) {
+      if (!Number.isFinite(messageId)) return null
+      const raw = stmtGetMessageForBot.get(Math.floor(messageId), botId)
+      if (!raw) return null
+      const row = rowToMessageRow(raw)
+      const item = parsePersistedItem(row)
+      if (!item) return null
+
+      switch (item.kind) {
+        case 'user':
+          return {
+            id: row.id,
+            role: row.role,
+            kind: row.kind,
+            at: row.at,
+            text: item.text,
+            ...(item.quote ? { quote: item.quote } : {}),
+            ...(item.attachments?.length ? { attachments: item.attachments.map((att) => att.name) } : {}),
+          }
+        case 'assistant':
+          // Explicitly excludes model thinking text.
+          return {
+            id: row.id,
+            role: row.role,
+            kind: row.kind,
+            at: row.at,
+            text: item.text,
+            ...(item.error ? { error: item.error } : {}),
+          }
+        case 'tool':
+          return {
+            id: row.id,
+            role: row.role,
+            kind: row.kind,
+            at: row.at,
+            text: item.summary,
+            tool: {
+              name: item.name,
+              summary: item.summary,
+              status: item.status,
+              output: item.output,
+              ...(item.durationMs !== undefined ? { durationMs: item.durationMs } : {}),
+            },
+          }
+        case 'approval':
+          return {
+            id: row.id,
+            role: row.role,
+            kind: row.kind,
+            at: row.at,
+            text: `${item.tool}: ${item.summary} (${item.answer})`,
+          }
+        case 'notice':
+          return {
+            id: row.id,
+            role: row.role,
+            kind: row.kind,
+            at: row.at,
+            text: item.text,
+          }
+      }
+    },
+    rememberMemory(botId, input) {
+      const content = input.content.trim()
+      if (!content) {
+        throw new Error('Memory content must not be empty.')
+      }
+      const kind = validBotMemoryKind(input.kind)
+      const now = input.now ?? Date.now()
+      const maxMemories = input.maxMemories ?? BOT_MEMORY_MAX_PER_BOT
+      const sourceMessageId =
+        typeof input.sourceMessageId === 'number' && Number.isFinite(input.sourceMessageId)
+          ? Math.floor(input.sourceMessageId)
+          : null
+      const normalizedKey = normalizeMemoryKey(content)
+
+      return withTransaction(db, () => {
+        const existingRows = stmtListMemories.all(botId).map(rowToMemoryItem)
+        const duplicate = existingRows.find((row) => normalizeMemoryKey(row.content) === normalizedKey)
+
+        if (duplicate) {
+          const nextSourceId = sourceMessageId ?? duplicate.sourceMessageId
+          stmtFtsDeleteMemory.run(duplicate.id, duplicate.content, duplicate.kind)
+          stmtUpdateMemory.run(kind, content, nextSourceId, now, now, duplicate.id)
+          stmtFtsInsertMemory.run(duplicate.id, content, kind)
+          const pruned = pruneMemoriesInTx(botId, maxMemories)
+          return {
+            memory: {
+              ...duplicate,
+              kind,
+              content,
+              sourceMessageId: nextSourceId,
+              updatedAt: now,
+              lastUsedAt: now,
+            },
+            updated: true,
+            pruned,
+          }
+        }
+
+        const res = stmtInsertMemory.run(botId, kind, content, sourceMessageId, now, now, now)
+        const id = Number(res.lastInsertRowid)
+        stmtFtsInsertMemory.run(id, content, kind)
+        const pruned = pruneMemoriesInTx(botId, maxMemories)
+        return {
+          memory: {
+            id,
+            botId,
+            kind,
+            content,
+            sourceMessageId,
+            createdAt: now,
+            updatedAt: now,
+            lastUsedAt: now,
+          },
+          updated: false,
+          pruned,
+        }
+      })
+    },
+    recallMemories(botId, options = {}) {
+      const limit = Math.max(1, Math.min(50, Math.floor(options.limit ?? 20)))
+      const now = options.now ?? Date.now()
+      const kindFilter = options.kind ? validBotMemoryKind(options.kind) : undefined
+      const query = options.query?.trim() ?? ''
+
+      let results: BotMemoryItem[]
+      if (query) {
+        const queries = buildFtsQueries(query)
+        if (!queries) return []
+        const clauses = ['bot_memory_fts MATCH ?', 'm.bot_id = ?']
+        const extraParams: unknown[] = []
+        if (kindFilter) {
+          clauses.push('m.kind = ?')
+          extraParams.push(kindFilter)
+        }
+        const sql = `
+          SELECT
+            m.id, m.bot_id, m.kind, m.content, m.source_message_id,
+            m.created_at, m.updated_at, m.last_used_at,
+            bm25(bot_memory_fts) AS rank
+          FROM bot_memory_fts
+          JOIN bot_memory m ON m.id = bot_memory_fts.rowid
+          WHERE ${clauses.join(' AND ')}
+          ORDER BY rank ASC, COALESCE(m.last_used_at, m.updated_at) DESC, m.id DESC
+          LIMIT ?
+        `
+        const stmt = db.prepare(sql)
+        let rows = stmt.all(queries.strict, botId, ...extraParams, limit)
+        if (rows.length === 0 && queries.fallback) {
+          rows = stmt.all(queries.fallback, botId, ...extraParams, limit)
+        }
+        results = rows.map(rowToMemoryItem)
+      } else {
+        const rows = kindFilter
+          ? stmtListMemoriesForPromptByKind.all(botId, kindFilter, limit)
+          : stmtListMemoriesForPrompt.all(botId, limit)
+        results = rows.map(rowToMemoryItem)
+      }
+
+      if (results.length > 0) {
+        withTransaction(db, () => {
+          for (const item of results) {
+            stmtTouchMemory.run(now, item.id)
+          }
+        })
+        results = results.map((item) => ({ ...item, lastUsedAt: now }))
+      }
+      return results
+    },
+    listMemoriesForPrompt(botId, limit = BOT_MEMORY_PROMPT_MAX_ITEMS) {
+      const clamped = Math.max(0, Math.floor(limit))
+      if (clamped === 0) return []
+      return stmtListMemoriesForPrompt.all(botId, clamped).map(rowToMemoryItem)
+    },
+    listMemories(botId) {
+      return stmtListMemories.all(botId).map(rowToMemoryItem)
+    },
+    pruneMemories(botId, maxMemories = BOT_MEMORY_MAX_PER_BOT) {
+      return withTransaction(db, () => pruneMemoriesInTx(botId, maxMemories))
+    },
+    verifyFtsIntegrity() {
+      db.exec("INSERT INTO bot_messages_fts(bot_messages_fts) VALUES('integrity-check');")
+      db.exec("INSERT INTO bot_memory_fts(bot_memory_fts) VALUES('integrity-check');")
     },
     hydrateTranscript(botId) {
       const rows = stmtListMessages.all(botId).map(rowToMessageRow)
