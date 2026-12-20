@@ -4,6 +4,7 @@
  */
 import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react'
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowLeft,
   BotMessageSquare,
@@ -48,7 +49,7 @@ import { useApp } from '@renderer/state/appStore'
 import { useBots } from '@renderer/state/botStore'
 import { openContextMenu, openDropdown, type MenuItem } from '@renderer/state/uiStore'
 import { Button, IconButton } from '@renderer/ui/Button'
-import { EmptyState, SegmentedControl } from '@renderer/ui/Misc'
+import { Banner, EmptyState, SegmentedControl } from '@renderer/ui/Misc'
 import { MarkdownView } from '@renderer/components/code/MarkdownView'
 import { ChatComposerGhost } from '@renderer/components/chat/ChatComposerGhost'
 import { useMessageHistoryRecall } from '@renderer/components/chat/useMessageHistoryRecall'
@@ -351,8 +352,19 @@ function BotListView({ onClose }: { onClose: () => void }) {
   const bots = useBots((state) => state.bots)
   const loaded = useBots((state) => state.loaded)
   const error = useBots((state) => state.error)
+  const degraded = useBots((state) => state.degraded)
   const { openBot } = useBots.getState()
   const showPreferences = useApp((state) => state.showPreferences)
+  const showActivity = useApp((state) => state.showActivity)
+
+  const degradedTitle =
+    degraded?.reason === 'newer-version'
+      ? `Bots database requires a newer version of opengit${degraded.currentVersion ? ` (v${degraded.currentVersion})` : ''}`
+      : 'Bots database is unavailable'
+  const degradedHint =
+    degraded?.reason === 'newer-version'
+      ? 'The database file was left untouched on disk. Upgrade opengit to resume using Bots safely. Changes are disabled.'
+      : 'Automatic recovery could not restore the Bots database. Changes are disabled until the issue is resolved.'
 
   const openBotContextMenu = (event: ReactMouseEvent, bot: BotSummary) => {
     event.preventDefault()
@@ -384,6 +396,7 @@ function BotListView({ onClose }: { onClose: () => void }) {
             size="sm"
             variant="primary"
             icon={Plus}
+            disabled={Boolean(degraded)}
             onClick={() => void openCreateBotDialog()}
             data-testid="bots-new"
           >
@@ -402,8 +415,25 @@ function BotListView({ onClose }: { onClose: () => void }) {
       </header>
 
       <div className="og-bots__list-body">
+        {degraded && (
+          <Banner
+            tone="danger"
+            icon={AlertTriangle}
+            testId="bots-degraded-banner"
+            className="og-bots__degraded-banner"
+            actions={
+              <Button size="sm" onClick={() => showActivity()} data-testid="bots-degraded-activity">
+                View Activity log
+              </Button>
+            }
+          >
+            <div className="og-bots__degraded-title">{degradedTitle}</div>
+            <div className="og-bots__degraded-detail">{degraded.message}</div>
+            <div className="og-bots__degraded-hint">{degradedHint}</div>
+          </Banner>
+        )}
         {error && <div className="og-chat__notice og-chat__notice--error">{error}</div>}
-        {!loaded ? (
+        {degraded ? null : !loaded ? (
           <EmptyState title="Loading bots…" />
         ) : bots.length === 0 ? (
           <EmptyState

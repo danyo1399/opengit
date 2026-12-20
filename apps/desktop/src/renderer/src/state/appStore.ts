@@ -9,6 +9,7 @@ import type { AppInfo, AppSettings, LiveServerInfo, OpenTabs, RecentRepo, RepoCh
 import { parseOpenTabs, snapshotOpenTabs } from '@shared/openTabs'
 import { mergeSavedAgentSessions, pickSurvivingRepoStore, sameSessionPath } from '@shared/savedAgentSessions'
 import { DEFAULT_SETTINGS, liveServerInstanceKey, mergeSettings, normalizeRepoAliasKey, type SettingsPatch } from '@shared/settings'
+import type { DatabaseAlert } from '@shared/notifications'
 import { DEFAULT_PROFILE, type ProfileList } from '@shared/profiles'
 import { setGitHubHosts } from '@shared/github'
 import { api, errorMessage } from '@renderer/api/client'
@@ -20,6 +21,7 @@ import { followLink } from '@renderer/state/actions/links'
 import { notifyInitialUpdateState } from '@renderer/state/actions/updater'
 import { useRunningChats } from '@renderer/state/runningAgentsStore'
 import { useBots } from '@renderer/state/botStore'
+import { notifyDatabaseAlert } from '@renderer/state/notificationsStore'
 import { usePrompts } from '@renderer/state/promptsStore'
 import { toast } from '@renderer/state/uiStore'
 import { baseName } from '@renderer/util/format'
@@ -256,7 +258,7 @@ export const useApp = create<AppState>()((set, get) => ({
   setUpdateState: (updateState) => set({ updateState }),
 
   bootstrap: async () => {
-    const [info, settings, recentRepos, workspaces, favorites, profiles, launchPaths, openTabs, savedAgentSessions, runningChats, updateState, liveServersList] = await Promise.all([
+    const [info, settings, recentRepos, workspaces, favorites, profiles, launchPaths, openTabs, savedAgentSessions, runningChats, updateState, liveServersList, databaseAlerts] = await Promise.all([
       api.app.getInfo(),
       api.app.getSettings(),
       api.app.getRecentRepos(),
@@ -269,15 +271,17 @@ export const useApp = create<AppState>()((set, get) => ({
       api.chat.listRunning().catch(() => []),
       api.app.getUpdateState().catch((): UpdateState => ({ status: 'disabled', autoUpdate: true, receiveReleaseCandidates: false })),
       api.liveServer.status().catch(() => [] as LiveServerInfo[]),
+      api.app.listDatabaseAlerts().catch(() => [] as DatabaseAlert[]),
     ])
     applyTheme(settings)
     agentSessionsBootstrapped = true
-    useRunningChats.getState().hydrate(runningChats)
-    void useBots.getState().hydrate()
-    void usePrompts.getState().hydrate()
     const liveServers: Record<string, LiveServerInfo> = {}
     for (const server of liveServersList) liveServers[liveServerInstanceKey(server.repoPath, server.root)] = server
     set({ info, settings, recentRepos, workspaces, favorites, profiles, savedAgentSessions, updateState, liveServers })
+    useRunningChats.getState().hydrate(runningChats)
+    for (const alert of databaseAlerts) notifyDatabaseAlert(alert)
+    void useBots.getState().hydrate()
+    void usePrompts.getState().hydrate()
     if (Object.keys(settings.repoAliases).length > 0) void get().ensureRepoCommonDirs()
     void api.app.confirmUpdateStartup().catch(() => undefined)
     notifyInitialUpdateState(updateState)

@@ -9,7 +9,6 @@
  * directly in the application write paths without SQLite triggers.
  */
 import { mkdirSync } from 'node:fs'
-import { createRequire } from 'node:module'
 import path from 'node:path'
 import {
   EMPTY_TRANSCRIPT,
@@ -39,6 +38,14 @@ import {
 } from '../shared/bots'
 import { validReasoningEffort } from '../shared/settings'
 import type { AiModelRef, AiReasoningEffort } from '../shared/types'
+import { migrateDatabase, type Migration, type MigratorOptions } from './db/migrator'
+import {
+  configureSqliteConnection,
+  hasColumn,
+  openSqliteConnection,
+  withTransaction,
+  type SqliteDatabase,
+} from './db/sqlite'
 
 export type BotMessageRole = 'user' | 'assistant' | 'system'
 export type BotMessageKind = 'text' | 'thinking' | 'tool' | 'approval' | 'notice'
@@ -119,43 +126,6 @@ export interface BotToolApprovalRecord {
   toolName: string
   policy: 'always'
   updatedAt: number
-}
-
-interface SqliteRunResult {
-  changes: number | bigint
-  lastInsertRowid: number | bigint
-}
-
-interface SqliteStatement {
-  run(...params: unknown[]): SqliteRunResult
-  get(...params: unknown[]): Record<string, unknown> | undefined
-  all(...params: unknown[]): Record<string, unknown>[]
-}
-
-interface SqliteDatabase {
-  exec(sql: string): void
-  prepare(sql: string): SqliteStatement
-  close(): void
-}
-
-const require = createRequire(import.meta.url)
-
-function openSqliteConnection(filePath: string): SqliteDatabase {
-  try {
-    const sqlite = require('node:sqlite') as { DatabaseSync?: new (filename: string) => SqliteDatabase }
-    if (typeof sqlite.DatabaseSync === 'function') {
-      return new sqlite.DatabaseSync(filePath)
-    }
-  } catch {
-    // Fall through to better-sqlite3 fallback when node:sqlite is unavailable.
-  }
-
-  try {
-    const BetterSqlite3 = require('better-sqlite3') as new (filename: string) => SqliteDatabase
-    return new BetterSqlite3(filePath)
-  } catch (error) {
-    throw new Error(`No SQLite runtime available (node:sqlite and better-sqlite3 both failed): ${error instanceof Error ? error.message : String(error)}`)
-  }
 }
 
 export const BOTS_SCHEMA_VERSION = 4
@@ -402,27 +372,6 @@ function parsePersistedItem(row: Pick<BotMessageRow, 'id' | 'payload' | 'at'>): 
   return null
 }
 
-function hasColumn(db: SqliteDatabase, table: string, column: string): boolean {
-  const rows = db.prepare(`PRAGMA table_info(${table})`).all()
-  return rows.some((row) => String(row.name) === column)
-}
-
-function withTransaction<T>(db: SqliteDatabase, fn: () => T): T {
-  db.exec('BEGIN;')
-  try {
-    const result = fn()
-    db.exec('COMMIT;')
-    return result
-  } catch (error) {
-    try {
-      db.exec('ROLLBACK;')
-    } catch {
-      // Ignore rollback failures if transaction was already closed.
-    }
-    throw error
-  }
-}
-
 export interface BotsDb {
   readonly filePath: string
   getJournalMode(): string
@@ -477,13 +426,17 @@ export interface BotsDb {
   close(): void
 }
 
-function migrate(db: SqliteDatabase): void {
-  const versionRow = db.prepare('PRAGMA user_version').get()
-  const currentVersion = Number(versionRow?.user_version ?? 0)
-  if (currentVersion >= BOTS_SCHEMA_VERSION) return
-
-  withTransaction(db, () => {
-    if (currentVersion < 1) {
+/**
+ * Forward-only schema migrations for `bots.sqlite`.
+ *
+ * Each entry runs inside its own `BEGIN IMMEDIATE` transaction along with its
+ * `PRAGMA user_version` bump via `migrateDatabase()`.
+ */
+export const BOTS_MIGRATIONS: readonly Migration[] = [
+  {
+    version: 1,
+    description: 'Create bots and bot_messages tables',
+    up({ db }) {
       db.exec(`
         CREATE TABLE IF NOT EXISTS bots (
           id               TEXT PRIMARY KEY,
@@ -510,9 +463,12 @@ function migrate(db: SqliteDatabase): void {
         );
         CREATE INDEX IF NOT EXISTS idx_bot_messages_bot_id_id ON bot_messages(bot_id, id);
       `)
-    }
-
-    if (currentVersion < 2) {
+    },
+  },
+  {
+    version: 2,
+    description: 'Add bot settings, message search_text backfill, FTS5 indexes, and bot_memory',
+    up({ db }) {
       if (!hasColumn(db, 'bots', 'settings')) {
         db.exec(`ALTER TABLE bots ADD COLUMN settings TEXT NOT NULL DEFAULT '{}';`)
       }
@@ -564,9 +520,12 @@ function migrate(db: SqliteDatabase): void {
         );
         INSERT INTO bot_memory_fts(bot_memory_fts) VALUES('rebuild');
       `)
-    }
-
-    if (currentVersion < 3) {
+    },
+  },
+  {
+    version: 3,
+    description: 'Add bot_tool_approvals table',
+    up({ db }) {
       db.exec(`
         CREATE TABLE IF NOT EXISTS bot_tool_approvals (
           bot_id     TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
@@ -576,28 +535,39 @@ function migrate(db: SqliteDatabase): void {
           PRIMARY KEY (bot_id, tool_name)
         );
       `)
-    }
-
-    if (currentVersion < 4) {
+    },
+  },
+  {
+    version: 4,
+    description: 'Add parent_bot_id column and index for sub-bot parentage',
+    up({ db }) {
       if (!hasColumn(db, 'bots', 'parent_bot_id')) {
         db.exec(`ALTER TABLE bots ADD COLUMN parent_bot_id TEXT REFERENCES bots(id) ON DELETE SET NULL;`)
       }
       db.exec(`CREATE INDEX IF NOT EXISTS idx_bots_parent_bot_id ON bots(parent_bot_id);`)
-    }
+    },
+  },
+]
 
-    db.exec(`PRAGMA user_version = ${BOTS_SCHEMA_VERSION};`)
-  })
+/** Verify both external-content FTS5 indexes are internally consistent. */
+export function verifyBotsFtsIntegrity(db: SqliteDatabase): void {
+  db.exec("INSERT INTO bot_messages_fts(bot_messages_fts) VALUES('integrity-check');")
+  db.exec("INSERT INTO bot_memory_fts(bot_memory_fts) VALUES('integrity-check');")
 }
 
-export function openBotsDb(filePath: string): BotsDb {
-  if (filePath !== ':memory:') {
-    mkdirSync(path.dirname(filePath), { recursive: true })
-  }
-  const db = openSqliteConnection(filePath)
-  db.exec('PRAGMA journal_mode = WAL;')
-  db.exec('PRAGMA foreign_keys = ON;')
-  db.exec('PRAGMA busy_timeout = 5000;')
-  migrate(db)
+export interface OpenBotsDbOptions {
+  /** Optional hook invoked after each applied migration commits. */
+  afterMigrate?: MigratorOptions['afterMigrate']
+  /** Optional pre-migration backup options (defaults to `'destructive-only'`). */
+  backup?: MigratorOptions['backup']
+  /** Optional log sink for migration and snapshot messages. */
+  log?: MigratorOptions['log']
+  /** Optional injectable clock (epoch ms) for deterministic tests. */
+  now?: MigratorOptions['now']
+}
+
+/** Wrap an already configured and migrated `SqliteDatabase` into a `BotsDb` handle. */
+export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb {
 
   const stmtListBots = db.prepare(
     'SELECT * FROM bots ORDER BY COALESCE(last_message_at, created_at) DESC, updated_at DESC, created_at DESC',
@@ -1119,5 +1089,40 @@ export function openBotsDb(filePath: string): BotsDb {
     close() {
       db.close()
     },
+  }
+}
+
+/**
+ * Open, configure, migrate, and return a `BotsDb` handle.
+ * Closes the underlying SQLite connection if migration fails.
+ */
+export function openBotsDb(filePath: string, options: OpenBotsDbOptions = {}): BotsDb {
+  if (filePath !== ':memory:') {
+    mkdirSync(path.dirname(filePath), { recursive: true })
+  }
+  const db = openSqliteConnection(filePath)
+  try {
+    configureSqliteConnection(db)
+    migrateDatabase(db, {
+      name: 'bots',
+      filePath,
+      migrations: BOTS_MIGRATIONS,
+      maxKnownVersion: BOTS_SCHEMA_VERSION,
+      backup: options.backup,
+      log: options.log,
+      now: options.now,
+      afterMigrate: (from, to, ctx) => {
+        if (to >= 2) verifyBotsFtsIntegrity(ctx.db)
+        options.afterMigrate?.(from, to, ctx)
+      },
+    })
+    return createBotsDbHandle(db, filePath)
+  } catch (error) {
+    try {
+      db.close()
+    } catch {
+      // Ignore close failures after a migration error.
+    }
+    throw error
   }
 }

@@ -14,6 +14,7 @@ import {
   prependNotification,
   shouldSuppressSystemNotification,
   type AppNotification,
+  type DatabaseAlert,
   type NotificationSource,
 } from '@shared/notifications'
 import { api } from '@renderer/api/client'
@@ -42,6 +43,7 @@ export interface NotificationsState {
 }
 
 const lastInteractionAt = new Map<string, number>()
+const seenDatabaseAlertIds = new Set<string>()
 
 const chatInteractionKey = (repoPath: string, sessionId: string): string => `chat:${pathKey(repoPath)}\0${sessionId}`
 const terminalInteractionKey = (terminalId: string): string => `terminal:${terminalId}`
@@ -68,6 +70,7 @@ export function clearTerminalInteraction(terminalId: string): void {
 }
 
 function lastInteractionForSource(source: NotificationSource): number | undefined {
+  if (source.kind === 'database') return undefined
   if (source.kind === 'agent-terminal') return lastInteractionAt.get(terminalInteractionKey(source.terminalId))
   if (source.kind === 'bot') return lastInteractionAt.get(botInteractionKey(source.botId))
   if (!source.sessionId) return undefined
@@ -113,7 +116,10 @@ export const useNotifications = create<NotificationsState>()((set) => ({
 
   markAllRead: () => set((state) => ({ items: markAllNotificationsRead(state.items) })),
 
-  clear: () => set({ items: [] }),
+  clear: () => {
+    seenDatabaseAlertIds.clear()
+    set({ items: [] })
+  },
 }))
 
 function findRepoStore(repoPath: string): StoreApi<RepoState> | undefined {
@@ -134,6 +140,7 @@ function activeRepoState(): { repoPath: string; store: StoreApi<RepoState>; stat
 
 /** Whether `source` is currently visible in the active repository tab's open chat, terminal, or Bots panel. */
 export function isNotificationSourceVisible(source: NotificationSource): boolean {
+  if (source.kind === 'database') return false
   if (source.kind === 'bot') {
     const botsState = useBots.getState()
     return botsState.paneOpen && botsState.activeBotId === source.botId
@@ -266,11 +273,35 @@ export function notifyBotEvent(botId: string, event: AgentChatEvent): void {
   )
 }
 
+/** Record a database migration/recovery/degraded-mode alert in the notification bell (deduplicated by `alert.id`). */
+export function notifyDatabaseAlert(alert: DatabaseAlert): void {
+  if (seenDatabaseAlertIds.has(alert.id)) return
+  seenDatabaseAlertIds.add(alert.id)
+  useNotifications.getState().add(
+    {
+      kind: 'database',
+      title: alert.title,
+      body: alert.body,
+      context: `Database · ${alert.database}`,
+      source: { kind: 'database', database: alert.database },
+    },
+    { failed: alert.severity === 'error' },
+  )
+}
+
 /**
  * Open the repository tab and panel/terminal (or bot chat) that originated `notification`.
  * Intentionally does NOT mark the notification as read.
  */
 export async function navigateToNotification(notification: AppNotification): Promise<void> {
+  if (notification.source.kind === 'database') {
+    if (notification.source.database === 'bots') {
+      useBots.getState().togglePane(true)
+    } else {
+      useApp.getState().showActivity()
+    }
+    return
+  }
   if (notification.source.kind === 'agent-terminal') {
     await navigateToAgentTerminal(notification.source)
     return

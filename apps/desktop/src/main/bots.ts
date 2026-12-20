@@ -43,11 +43,13 @@ import {
   type BotDetail,
   type BotListInfo,
   type BotPromptOptions,
+  type BotsDatabaseDegradedInfo,
   type BotSummary,
   type CreateBotInput,
   type MessageQuote,
   type UpdateBotInput,
 } from '../shared/bots'
+import type { DatabaseAlert } from '../shared/notifications'
 import {
   clampReasoningEffort,
   DEFAULT_AI_REASONING_EFFORT,
@@ -56,9 +58,22 @@ import {
   validReasoningEffort,
 } from '../shared/settings'
 import type { AiModelRef, AiReasoningEffort, AiSettings, AppEvents } from '../shared/types'
-import { recordActivityError } from './activity'
+import { recordActivity, recordActivityError } from './activity'
 import type { AgentChatSessionEvent, AgentChatSessionHandle, AiBackend, PreparedAttachments } from './aiBackend'
-import { openBotsDb, type BotRecord, type BotsDb } from './botsDb'
+import {
+  BOTS_MIGRATIONS,
+  BOTS_SCHEMA_VERSION,
+  createBotsDbHandle,
+  verifyBotsFtsIntegrity,
+  type BotRecord,
+  type BotsDb,
+} from './botsDb'
+import { recordDatabaseAlert } from './db/alerts'
+import {
+  openManagedDatabase,
+  type ManagedDatabaseDegradedState,
+  type OpenManagedDatabaseOptions,
+} from './db/recovery'
 import {
   BotCommunicationGuard,
   registerCommunicationBotTools,
@@ -189,6 +204,10 @@ export interface CreateBotsApiOptions {
   emitEvent?: <K extends 'bots:event' | 'bots:list'>(event: K, payload: AppEvents[K]) => void
   /** Optional atomic `agents.md` writer override (used in unit tests to simulate write failures). */
   writeAgentsMd?: (target: string, content: string) => Promise<void>
+  /** Optional database backup configuration override for `bots.sqlite`. */
+  dbBackup?: OpenManagedDatabaseOptions<BotsDb>['backup']
+  /** Optional hook notified when `bots.sqlite` emits a migration/recovery/degraded alert. */
+  onDatabaseAlert?: (alert: DatabaseAlert) => void
 }
 
 async function abortHandle(handle: AgentChatSessionHandle): Promise<void> {
@@ -271,6 +290,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   const communicationGuard = new BotCommunicationGuard({ ...options.communicationGuard, now })
 
   let db: BotsDb | null = null
+  let degradedState: ManagedDatabaseDegradedState | null = null
   let closed = false
 
   const liveSessions = new Map<string, Promise<LiveBotSession>>()
@@ -278,12 +298,74 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   const approvals = new Map<string, PendingBotApproval>()
   const idleTimers = new Map<string, ReturnType<typeof setTimeout>>()
 
+  function degradedInfoOf(state: ManagedDatabaseDegradedState): BotsDatabaseDegradedInfo {
+    return {
+      reason: state.reason,
+      message: state.message,
+      ...(state.currentVersion !== undefined ? { currentVersion: state.currentVersion } : {}),
+      ...(state.maxKnownVersion !== undefined ? { maxKnownVersion: state.maxKnownVersion } : {}),
+      ...(state.quarantinePath !== undefined ? { quarantinePath: state.quarantinePath } : {}),
+    }
+  }
+
+  function degradedErrorMessage(state: ManagedDatabaseDegradedState): string {
+    return `Bots database is unavailable (degraded mode, writes disabled): ${state.message}`
+  }
+
+  function tryEnsureDb(): BotsDb | null {
+    if (closed) return null
+    if (db) return db
+    if (degradedState) return null
+
+    const dbPath = path.join(options.dataDir(), 'bots.sqlite')
+    const managed = openManagedDatabase<BotsDb>(dbPath, {
+      name: 'bots',
+      migrations: BOTS_MIGRATIONS,
+      maxKnownVersion: BOTS_SCHEMA_VERSION,
+      createHandle: createBotsDbHandle,
+      backup: options.dbBackup ?? { mode: 'destructive-only' },
+      now,
+      log: (message) => log.info(message),
+      afterMigrate: (from, to, ctx) => {
+        if (to >= 2) verifyBotsFtsIntegrity(ctx.db)
+        recordActivity({
+          scope: 'application',
+          repoPath: null,
+          at: now(),
+          label: 'Database migration',
+          detail: `bots v${from} → v${to}`,
+          durationMs: 0,
+          ok: true,
+          error: '',
+        })
+      },
+      onAlert: (alert) => {
+        recordDatabaseAlert(alert)
+        options.onDatabaseAlert?.(alert)
+      },
+    })
+
+    if (!managed.ok) {
+      degradedState = managed.degraded
+      log.error('bots database entered degraded mode', {
+        reason: managed.degraded.reason,
+        message: managed.degraded.message,
+        quarantinePath: managed.degraded.quarantinePath,
+      })
+      return null
+    }
+
+    db = managed.value
+    return db
+  }
+
   function ensureDb(): BotsDb {
     if (closed) throw new Error('Bots service has shut down.')
-    if (!db) {
-      db = openBotsDb(path.join(options.dataDir(), 'bots.sqlite'))
+    const store = tryEnsureDb()
+    if (!store) {
+      throw new Error(degradedErrorMessage(degradedState!))
     }
-    return db
+    return store
   }
 
   function botsRootDir(): string {
@@ -366,8 +448,18 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   }
 
   async function buildListInfo(): Promise<BotListInfo> {
-    const store = ensureDb()
+    if (closed) throw new Error('Bots service has shut down.')
+    const store = tryEnsureDb()
     const { models, defaultModel } = await currentModels()
+    if (!store) {
+      return {
+        bots: [],
+        defaultModel,
+        defaultReasoningEffort: defaultReasoningEffort(),
+        models,
+        degraded: degradedInfoOf(degradedState!),
+      }
+    }
     const records = store.listBots()
     return {
       bots: records.map((record) => summaryOfRecord(record, models, defaultModel)),
@@ -387,6 +479,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
             models: info.models,
             defaultModel: info.defaultModel,
             defaultReasoningEffort: info.defaultReasoningEffort,
+            ...(info.degraded !== undefined ? { degraded: info.degraded } : {}),
           })
         }
       })

@@ -148,7 +148,7 @@ import type { IssueState, PullRequestState } from './github'
 import type { GitLabQuery } from './gitlab'
 import type { AzureIssueQuery, AzurePullRequestQuery } from './azure'
 import type { ActivityEntry, ActivityScope } from './activity'
-import type { SystemNotificationInput } from './notifications'
+import type { DatabaseAlert, SystemNotificationInput } from './notifications'
 import type { SettingsPatch } from './settings'
 import type { Profile, ProfileInput, ProfileList, ProfilePatch } from './profiles'
 import type { PromptLibrary, PromptListResult, PromptSaveInput, PromptSaveResult } from './prompts'
@@ -174,6 +174,8 @@ export interface AppApi {
   /** Repository paths that currently have recorded entries in the activity log. */
   activityRepositories(): Promise<string[]>
   clearActivity(scope: ActivityScope, repoPath?: string): Promise<void>
+  /** Cached database migration, auto-restore, and degraded-mode alerts recorded since launch. */
+  listDatabaseAlerts(): Promise<DatabaseAlert[]>
   /** An image file as a data URL, to show next to text. Null when it is missing, is not an image, or is too large. */
   readImage(path: string): Promise<string | null>
   /** Write a text file as UTF-8, creating it and its folder if they do not exist. */

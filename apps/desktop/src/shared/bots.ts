@@ -304,11 +304,23 @@ export interface BotSummary {
   waitingApproval: boolean
 }
 
+export type BotsDatabaseDegradedReason = 'newer-version' | 'migration-failed' | 'corrupt' | 'open-failed'
+
+export interface BotsDatabaseDegradedInfo {
+  reason: BotsDatabaseDegradedReason
+  message: string
+  currentVersion?: number
+  maxKnownVersion?: number
+  quarantinePath?: string
+}
+
 export interface BotListInfo {
   bots: BotSummary[]
   defaultModel: AgentModelInfo | null
   defaultReasoningEffort: AiReasoningEffort
   models: AgentModelInfo[]
+  /** Present when `bots.sqlite` entered degraded mode and writes are disabled. */
+  degraded?: BotsDatabaseDegradedInfo | null
 }
 
 export interface BotDetail {

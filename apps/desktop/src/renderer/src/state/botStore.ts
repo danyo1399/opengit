@@ -13,7 +13,14 @@ import {
   type AgentModelInfo,
   type AgentTranscript,
 } from '@shared/agentChat'
-import type { BotDetail, BotSummary, CreateBotInput, MessageQuote, UpdateBotInput } from '@shared/bots'
+import type {
+  BotDetail,
+  BotSummary,
+  BotsDatabaseDegradedInfo,
+  CreateBotInput,
+  MessageQuote,
+  UpdateBotInput,
+} from '@shared/bots'
 import { DEFAULT_AI_REASONING_EFFORT } from '@shared/settings'
 import type { AiModelRef, AiReasoningEffort } from '@shared/types'
 import { api, errorMessage } from '@renderer/api/client'
@@ -26,6 +33,7 @@ export interface BotStoreState {
   loaded: boolean
   loading: boolean
   error: string | null
+  degraded: BotsDatabaseDegradedInfo | null
   models: AgentModelInfo[]
   defaultModel: AgentModelInfo | null
   defaultReasoningEffort: AiReasoningEffort
@@ -50,6 +58,7 @@ export interface BotStoreState {
     models?: AgentModelInfo[]
     defaultModel?: AgentModelInfo | null
     defaultReasoningEffort?: AiReasoningEffort
+    degraded?: BotsDatabaseDegradedInfo | null
   }) => void
   observeEvent: (botId: string, event: AgentChatEvent) => void
   createBot: (input: CreateBotInput) => Promise<BotSummary>
@@ -74,6 +83,7 @@ const INITIAL_STATE = {
   loaded: false,
   loading: false,
   error: null as string | null,
+  degraded: null as BotsDatabaseDegradedInfo | null,
   models: [] as AgentModelInfo[],
   defaultModel: null as AgentModelInfo | null,
   defaultReasoningEffort: DEFAULT_AI_REASONING_EFFORT as AiReasoningEffort,
@@ -111,13 +121,15 @@ export const useBots = create<BotStoreState>()((set, get) => {
       set({ loading: true })
       try {
         const list = await api.bots.list()
+        const degraded = list.degraded ?? null
         set((state) => {
-          const activeExists = !state.activeBotId || list.bots.some((bot) => bot.id === state.activeBotId)
+          const activeExists = !degraded && (!state.activeBotId || list.bots.some((bot) => bot.id === state.activeBotId))
           return {
             bots: list.bots,
             models: list.models,
             defaultModel: list.defaultModel,
             defaultReasoningEffort: list.defaultReasoningEffort,
+            degraded,
             loaded: true,
             loading: false,
             error: null,
@@ -160,9 +172,10 @@ export const useBots = create<BotStoreState>()((set, get) => {
 
     showList: () => set({ activeBotId: null, error: null }),
 
-    syncBots: ({ bots, models, defaultModel, defaultReasoningEffort }) => {
+    syncBots: ({ bots, models, defaultModel, defaultReasoningEffort, degraded }) => {
       set((state) => {
-        const activeExists = !state.activeBotId || bots.some((bot) => bot.id === state.activeBotId)
+        const nextDegraded = degraded === undefined ? state.degraded : degraded
+        const activeExists = !nextDegraded && (!state.activeBotId || bots.some((bot) => bot.id === state.activeBotId))
         const botModels = { ...state.botModels }
         for (const bot of bots) {
           if (bot.id in botModels) botModels[bot.id] = bot.resolvedModel
@@ -172,6 +185,7 @@ export const useBots = create<BotStoreState>()((set, get) => {
           ...(models !== undefined ? { models } : {}),
           ...(defaultModel !== undefined ? { defaultModel } : {}),
           ...(defaultReasoningEffort !== undefined ? { defaultReasoningEffort } : {}),
+          ...(degraded !== undefined ? { degraded: nextDegraded } : {}),
           loaded: true,
           botModels,
           activeBotId: activeExists ? state.activeBotId : null,

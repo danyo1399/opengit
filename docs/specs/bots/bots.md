@@ -3,7 +3,7 @@ status: implemented
 tags: ["#ai", "#agents", "#bots", "#chat", "#compaction", "#memory", "#toolbar", "#tools", "#ux"]
 created: 2026-12-20
 updated: 2026-12-21
-related: [docs/specs/toolbar-right-menu-overflow.md, docs/specs/toolbar-agent-session-button.md, docs/specs/bots/repository-search.md]
+related: [docs/specs/toolbar-right-menu-overflow.md, docs/specs/toolbar-agent-session-button.md, docs/specs/bots/repository-search.md, docs/specs/app/sqlite-migrations.md]
 ---
 
 # Persistent profile-scoped AI bots
@@ -98,6 +98,7 @@ Bots add persistent, profile-scoped AI assistants with a familiar chat experienc
 - **TR-24** — Parentage must be persisted via a nullable `parent_bot_id TEXT REFERENCES bots(id) ON DELETE SET NULL` column (with an index) on the `bots` table migrated cleanly from prior schema versions so deleting a parent bot detaches its children without violating foreign-key constraints; generated `agents.md` files for sub-bots must include the optional `parent` frontmatter key while leaving top-level bot output unchanged.
 - **TR-25** — Notify-on-settle parent notifications must reuse the existing messaging dispatch, `origin`/`chain` persistence, headless wakeup, and `BotCommunicationGuard` ledger (recording turn tokens for both `bot`-origin and `system`-origin turns, and enforcing sender/target rolling hourly budgets and chain depth/cycle guards before hydrating or waking the target).
 - **TR-26** — Schema migration, `ON DELETE SET NULL` behavior, optional `agents.md` parent frontmatter, depth-cap and descendant-only guard logic, system-origin guard enforcement (depth, cycle, sender budget, target token budget, and direct system-inbound budgets), `create_bot` / `list_bots` / `bot_status` / `stop_bot` policy behavior, and notify-on-settle delivery must be covered by unit tests; approval-gated `create_bot`, child settle auto-notification to parent, and `list_bots` / `bot_status` / `stop_bot` live state and abort behavior must be covered by Electron E2E tests against stand-in AI endpoints.
+- **TR-27** — `bots.sqlite` schema versioning, forward-only migrations (v1–v4), pre-migration backups, startup quarantine and auto-restore, newer-version protection, degraded-mode write blocking with an inline Bots pane error banner, Application activity logging, and Notification Bell / OS alert reporting must use the shared SQLite migration framework specified in `docs/specs/app/sqlite-migrations.md`.
 
 ## Constraints
 
@@ -175,6 +176,7 @@ Bots add persistent, profile-scoped AI assistants with a familiar chat experienc
 | TR-24 | Unit tests (verifying schema v4 migration from v3, `parent_bot_id` index, `ON DELETE SET NULL` on parent delete, and optional `agents.md` `parent` frontmatter round-trip) |
 | TR-25 | Unit tests (verifying notify-on-settle reuses messaging dispatch, persists `origin`/`chain`, records turn tokens for `system` origin, and enforces dry-run guards before hydrating parent) |
 | TR-26 | Passing desktop unit tests and Electron E2E tests against stand-in AI endpoints |
+| TR-27 | Unit tests and Electron E2E tests per `docs/specs/app/sqlite-migrations.md` (verifying `bots.sqlite` v1–v4 migration, corrupt DB auto-restore, newer-version untouched degraded mode, unrecoverable degraded banner, and write blocking) |
 
 ## Retired requirements
 

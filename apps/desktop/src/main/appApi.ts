@@ -17,6 +17,7 @@ import type { RepoManager } from './repos'
 import { loadSettings, updateSettings } from './settings'
 import { createProfile, deleteProfile, listProfiles, openProfileWindow, switchProfile, updateProfile } from './profiles'
 import { activityLog, activityRepositories, clearActivity } from './activity'
+import { listDatabaseAlerts } from './db/alerts'
 import type { ActivityEntry, ActivityScope } from '../shared/activity'
 import { listAgents, listEditors, listTerminals, openInEditor, openTerminal } from './tooling'
 import { agentPlugins, installAgentPlugin, uninstallAgentPlugin } from './agentPlugins'
@@ -452,6 +453,10 @@ export function createAppApi(context: AppApiContext): AppApi {
 
     async clearActivity(scope: ActivityScope, repoPath?: string): Promise<void> {
       clearActivity(scope, repoPath)
+    },
+
+    async listDatabaseAlerts() {
+      return listDatabaseAlerts()
     },
 
     async deleteWorkspace(id): Promise<void> {

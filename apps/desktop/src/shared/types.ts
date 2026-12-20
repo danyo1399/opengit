@@ -7,7 +7,8 @@ import type { AgentStatus } from './agentStatus'
 import type { ActivityEntry } from './activity'
 import type { RepoLink } from './links'
 import type { AgentAccessMode, AgentChatEvent, AgentModelInfo, AgentSessionSummary } from './agentChat'
-import type { BotSummary } from './bots'
+import type { BotSummary, BotsDatabaseDegradedInfo } from './bots'
+import type { DatabaseAlert } from './notifications'
 import type { GitHubIssueFilter, GitHubIssueFilterInput } from './githubIssueFilters'
 import type {
   PromptEntry,
@@ -1056,6 +1057,8 @@ export interface AppEvents {
   'op:busy': { repoPath: string; busy: boolean; label: string }
   /** A line was added to the activity log. */
   'activity:entry': { entry: ActivityEntry }
+  /** A managed SQLite database reported a migration, auto-restore, or degraded-mode alert. */
+  'app:database-alert': DatabaseAlert
   /** The system asked the app to open a link. */
   'app:link': { link: RepoLink }
   'settings:changed': AppSettings
@@ -1083,6 +1086,7 @@ export interface AppEvents {
     models?: AgentModelInfo[]
     defaultModel?: AgentModelInfo | null
     defaultReasoningEffort?: AiReasoningEffort
+    degraded?: BotsDatabaseDegradedInfo | null
   }
   /** An operating system notification was clicked; navigate to its source. */
   'notification:clicked': { id: string }

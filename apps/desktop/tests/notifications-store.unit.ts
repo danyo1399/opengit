@@ -66,6 +66,7 @@ const {
   navigateToNotification,
   navigateToNotificationById,
   notifyAgentChatEvent,
+  notifyDatabaseAlert,
   recordChatInteraction,
   startNotificationEngagementTracking,
   useNotifications,
@@ -323,5 +324,35 @@ describe('notificationsStore engagement suppression', () => {
     expect(appStore.getState().activeTabId).toBe('repo-1')
     expect(openChatSession).toHaveBeenCalledWith('chat-42')
     expect(showLeftAgentsPanelMock).not.toHaveBeenCalled()
+  })
+
+  test('deduplicates database alerts and never suppresses OS notifications for error severity', () => {
+    notifyDatabaseAlert({
+      id: 'db-alert-1',
+      database: 'bots',
+      severity: 'error',
+      kind: 'degraded',
+      title: 'bots database unavailable',
+      body: 'Corrupt database',
+      at: Date.now(),
+    })
+    notifyDatabaseAlert({
+      id: 'db-alert-1',
+      database: 'bots',
+      severity: 'error',
+      kind: 'degraded',
+      title: 'bots database unavailable',
+      body: 'Corrupt database',
+      at: Date.now(),
+    })
+
+    expect(useNotifications.getState().items).toHaveLength(1)
+    expect(useNotifications.getState().items[0]).toMatchObject({
+      kind: 'database',
+      title: 'bots database unavailable',
+      context: 'Database · bots',
+      source: { kind: 'database', database: 'bots' },
+    })
+    expect(showNotificationMock).toHaveBeenCalledTimes(1)
   })
 })

@@ -4,7 +4,13 @@ import type { MenuAction } from '@shared/types'
 import { api, useAppEvent } from '@renderer/api/client'
 import { bootstrapApp, useApp, type AppState } from '@renderer/state/appStore'
 import { useReposLifecycle } from '@renderer/state/repoLifecycle'
-import { navigateToNotificationById, notifyAgentChatEvent, notifyBotEvent, startNotificationEngagementTracking } from '@renderer/state/notificationsStore'
+import {
+  navigateToNotificationById,
+  notifyAgentChatEvent,
+  notifyBotEvent,
+  notifyDatabaseAlert,
+  startNotificationEngagementTracking,
+} from '@renderer/state/notificationsStore'
 import { useRunningChats } from '@renderer/state/runningAgentsStore'
 import { useBots } from '@renderer/state/botStore'
 import { usePrompts } from '@renderer/state/promptsStore'
@@ -392,6 +398,7 @@ function App() {
   useAppEvent('op:busy', ({ repoPath, busy, label }) => useApp.getState().setBusy(repoPath, busy ? label : undefined))
   useAppEvent('git:progress', ({ repoPath, progress }) => useApp.getState().setProgress(repoPath, progress))
   useAppEvent('activity:entry', ({ entry }) => useActivity.getState().add(entry))
+  useAppEvent('app:database-alert', (alert) => notifyDatabaseAlert(alert))
   useAppEvent('app:link', ({ link }) => void followLink(link))
   // Noted for every repository's terminals, whichever is on show and whether its tab is: the Agents view goes by it.
   const terminalsOf = (id: string): StoreApi<RepoState>[] =>

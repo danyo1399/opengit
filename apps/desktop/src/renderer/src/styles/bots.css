@@ -622,3 +622,32 @@
 .og-tool__badge--busy {
   background: var(--warning);
 }
+
+/* Degraded-mode banner when bots.sqlite cannot be safely opened or migrated */
+.og-bots__degraded-banner {
+  margin: 8px;
+  align-items: flex-start;
+  flex-direction: column;
+  gap: 8px;
+  border-radius: var(--radius-lg);
+}
+
+.og-bots__degraded-banner .og-banner__text {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.og-bots__degraded-title {
+  font-weight: 600;
+}
+
+.og-bots__degraded-detail {
+  font-size: var(--font-size-xs);
+  overflow-wrap: anywhere;
+}
+
+.og-bots__degraded-hint {
+  font-size: var(--font-size-xs);
+  opacity: 0.9;
+}

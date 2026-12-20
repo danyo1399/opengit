@@ -171,4 +171,29 @@ describe('botStore', () => {
     expect(transcript.queued).toBeUndefined()
     expect(transcript.items.map((item) => item.kind)).toEqual(['notice', 'notice', 'user'])
   })
+
+  it('tracks degraded database status on hydrate and syncBots and clears activeBotId', async () => {
+    const bot = makeBot()
+    useBots.setState({ paneOpen: true, activeBotId: bot.id, bots: [bot] })
+    botsApiMock.list.mockResolvedValue({
+      bots: [],
+      models: [MODEL],
+      defaultModel: MODEL,
+      defaultReasoningEffort: 'medium',
+      degraded: {
+        reason: 'newer-version',
+        message: 'Schema v99 is newer than supported v4.',
+        currentVersion: 99,
+        maxKnownVersion: 4,
+      },
+    })
+
+    await useBots.getState().hydrate()
+    expect(useBots.getState().degraded).toMatchObject({ reason: 'newer-version', currentVersion: 99 })
+    expect(useBots.getState().activeBotId).toBeNull()
+    expect(useBots.getState().bots).toEqual([])
+
+    useBots.getState().syncBots({ bots: [], degraded: null })
+    expect(useBots.getState().degraded).toBeNull()
+  })
 })

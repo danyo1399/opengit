@@ -5,12 +5,31 @@
 import type { AgentChatEvent, MessageOrigin } from './agentChat'
 import type { AgentActivity, AgentStatus } from './agentStatus'
 
-export type NotificationKind = 'agent-complete' | 'agent-chat-complete' | 'bot-message'
+export type NotificationKind = 'agent-complete' | 'agent-chat-complete' | 'bot-message' | 'database'
 
 export type NotificationSource =
   | { kind: 'agent-terminal'; repoPath: string; terminalId: string; cwd: string; agentName: string }
   | { kind: 'agent-chat'; repoPath: string; sessionId?: string }
   | { kind: 'bot'; botId: string }
+  | { kind: 'database'; database: string }
+
+export type DatabaseAlertKind = 'restored' | 'newer-version' | 'degraded'
+export type DatabaseAlertSeverity = 'warning' | 'error'
+
+/** Alert emitted by the SQLite migration/recovery framework and cached in main. */
+export interface DatabaseAlert {
+  id: string
+  database: string
+  severity: DatabaseAlertSeverity
+  kind: DatabaseAlertKind
+  title: string
+  body: string
+  at: number
+  currentVersion?: number
+  maxKnownVersion?: number
+  quarantinePath?: string
+  restoredFrom?: string
+}
 
 export interface AppNotification {
   id: string
