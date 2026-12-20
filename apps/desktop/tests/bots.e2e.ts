@@ -548,7 +548,7 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
         return `First detailed response. ${'record '.repeat(2_200)}`
       }
       if (req.lastUser.includes('Second topic follow-up')) {
-        return `Second detailed response. ${'notes '.repeat(2_800)}`
+        return `Second detailed response. ${'notes '.repeat(2_000)}`
       }
       if (req.lastUser.includes('Short hello before idle')) {
         return 'Short reply.'

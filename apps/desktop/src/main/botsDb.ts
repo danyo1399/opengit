@@ -46,6 +46,7 @@ export type BotMessageKind = 'text' | 'thinking' | 'tool' | 'approval' | 'notice
 export interface BotRecord {
   id: string
   name: string
+  parentBotId: string | null
   createdAt: number
   updatedAt: number
   instructions: string
@@ -157,7 +158,7 @@ function openSqliteConnection(filePath: string): SqliteDatabase {
   }
 }
 
-export const BOTS_SCHEMA_VERSION = 3
+export const BOTS_SCHEMA_VERSION = 4
 
 function parseModelJson(raw: unknown): AiModelRef | null {
   if (typeof raw !== 'string' || !raw.trim()) return null
@@ -181,6 +182,8 @@ function rowToBotRecord(row: Record<string, unknown>): BotRecord {
   return {
     id: String(row.id),
     name: String(row.name),
+    parentBotId:
+      typeof row.parent_bot_id === 'string' && row.parent_bot_id.trim() ? row.parent_bot_id.trim() : null,
     createdAt: Number(row.created_at),
     updatedAt: Number(row.updated_at),
     instructions: String(row.instructions ?? ''),
@@ -425,8 +428,9 @@ export interface BotsDb {
   getJournalMode(): string
   getSchemaVersion(): number
   listBots(): BotRecord[]
+  listChildBots(parentBotId: string): BotRecord[]
   getBot(id: string): BotRecord | null
-  insertBot(bot: BotRecord): void
+  insertBot(bot: Omit<BotRecord, 'parentBotId'> & { parentBotId?: string | null }): void
   updateBot(
     id: string,
     patch: {
@@ -574,6 +578,13 @@ function migrate(db: SqliteDatabase): void {
       `)
     }
 
+    if (currentVersion < 4) {
+      if (!hasColumn(db, 'bots', 'parent_bot_id')) {
+        db.exec(`ALTER TABLE bots ADD COLUMN parent_bot_id TEXT REFERENCES bots(id) ON DELETE SET NULL;`)
+      }
+      db.exec(`CREATE INDEX IF NOT EXISTS idx_bots_parent_bot_id ON bots(parent_bot_id);`)
+    }
+
     db.exec(`PRAGMA user_version = ${BOTS_SCHEMA_VERSION};`)
   })
 }
@@ -591,12 +602,15 @@ export function openBotsDb(filePath: string): BotsDb {
   const stmtListBots = db.prepare(
     'SELECT * FROM bots ORDER BY COALESCE(last_message_at, created_at) DESC, updated_at DESC, created_at DESC',
   )
+  const stmtListChildBots = db.prepare(
+    'SELECT * FROM bots WHERE parent_bot_id = ? ORDER BY COALESCE(last_message_at, created_at) DESC, updated_at DESC, created_at DESC',
+  )
   const stmtGetBot = db.prepare('SELECT * FROM bots WHERE id = ?')
   const stmtInsertBot = db.prepare(`
     INSERT INTO bots (
-      id, name, created_at, updated_at, instructions, model, reasoning_effort,
+      id, name, parent_bot_id, created_at, updated_at, instructions, model, reasoning_effort,
       access_mode, settings, pi_session_file, greeted, last_message, last_message_at, unread
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `)
   const stmtUpdateBot = db.prepare(`
     UPDATE bots SET
@@ -708,6 +722,9 @@ export function openBotsDb(filePath: string): BotsDb {
     listBots() {
       return stmtListBots.all().map(rowToBotRecord)
     },
+    listChildBots(parentBotId) {
+      return stmtListChildBots.all(parentBotId).map(rowToBotRecord)
+    },
     getBot(id) {
       const row = stmtGetBot.get(id)
       return row ? rowToBotRecord(row) : null
@@ -716,6 +733,7 @@ export function openBotsDb(filePath: string): BotsDb {
       stmtInsertBot.run(
         bot.id,
         bot.name,
+        bot.parentBotId ?? null,
         bot.createdAt,
         bot.updatedAt,
         bot.instructions,

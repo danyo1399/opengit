@@ -219,6 +219,12 @@ export interface EvaluateBotToolPolicyOptions {
     toolName: string
     input: unknown
   }) => BotToolPolicyBlock | null
+  /** Optional guard callback for `agent-management` tools (e.g. depth cap / descendant checks from #64). */
+  checkAgentManagementPolicy?: (call: {
+    botId: string
+    toolName: string
+    input: unknown
+  }) => BotToolPolicyBlock | null
 }
 
 export type BotToolPolicyResult =
@@ -745,6 +751,21 @@ export function evaluateRegisteredBotToolPolicy(
       return {
         decision: 'block',
         category: 'communication',
+        reason: guardBlock.reason,
+      }
+    }
+  }
+
+  if (entry.category === 'agent-management') {
+    const guardBlock = options.checkAgentManagementPolicy?.({
+      botId: options.botId,
+      toolName: entry.name,
+      input,
+    })
+    if (guardBlock) {
+      return {
+        decision: 'block',
+        category: 'agent-management',
         reason: guardBlock.reason,
       }
     }

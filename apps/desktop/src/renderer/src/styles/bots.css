@@ -180,6 +180,25 @@
   color: var(--text-faint);
 }
 
+.og-bots__parent-tag {
+  align-self: flex-start;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--bg-raised);
+  border: 1px solid var(--border-soft);
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+
+.og-bots__intro .og-bots__parent-tag {
+  align-self: center;
+}
+
 .og-bots__row-bottom {
   display: flex;
   align-items: center;

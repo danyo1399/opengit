@@ -116,6 +116,7 @@ export const BOT_MEMORY_MAX_PER_BOT = 500
 export const BOT_MEMORY_PROMPT_MAX_ITEMS = 50
 export const BOT_MEMORY_PROMPT_MAX_TOKENS = 2_000
 export const DEFAULT_BOT_MESSAGE_MAX_HOPS = 5
+export const DEFAULT_BOT_MAX_SUB_BOT_DEPTH = 2
 export const DEFAULT_BOT_HOURLY_CALL_BUDGET = 30
 export const DEFAULT_BOT_HOURLY_TOKEN_BUDGET = 100_000
 export const DEFAULT_BOT_BUDGET_WINDOW_MS = 60 * 60 * 1_000
@@ -278,6 +279,7 @@ export function resolveBotCompactionSettings(
 export interface BotSummary {
   id: string
   name: string
+  parentBotId: string | null
   instructions: string
   createdAt: number
   updatedAt: number
@@ -320,6 +322,7 @@ export interface BotDetail {
 export interface CreateBotInput {
   name: string
   instructions: string
+  parentBotId?: string | null
   model?: AiModelRef | null
   reasoningEffort?: AiReasoningEffort | null
   accessMode?: AgentAccessMode
@@ -398,6 +401,7 @@ export interface BotAgentsMdData {
   name: string
   createdAt: number
   instructions: string
+  parentBotId?: string | null
   model?: AiModelRef | null
 }
 
@@ -408,6 +412,9 @@ export interface BotAgentsMdData {
 export function renderBotAgentsMd(bot: BotAgentsMdData): string {
   const created = new Date(bot.createdAt).toISOString().slice(0, 10)
   const lines = ['---', `id: ${formatYamlScalar(bot.id)}`, `name: ${formatYamlScalar(bot.name.trim())}`, `created: ${created}`]
+  if (bot.parentBotId && bot.parentBotId.trim()) {
+    lines.push(`parent: ${formatYamlScalar(bot.parentBotId.trim())}`)
+  }
   if (bot.model && bot.model.provider.trim() && bot.model.id.trim()) {
     lines.push(`model: { provider: ${formatYamlScalar(bot.model.provider.trim())}, id: ${formatYamlScalar(bot.model.id.trim())} }`)
   }
@@ -421,6 +428,7 @@ export interface ParsedBotAgentsMd {
   id: string
   name: string
   created: string
+  parentBotId?: string
   model: AiModelRef | null
   instructions: string
 }
@@ -444,6 +452,7 @@ export function parseBotAgentsMd(content: string): ParsedBotAgentsMd {
       : typeof raw.created === 'string'
         ? raw.created
         : String(raw.created ?? '')
+  const parentBotId = typeof raw.parent === 'string' && raw.parent.trim() ? raw.parent.trim() : undefined
   let model: AiModelRef | null = null
   if (raw.model && typeof raw.model === 'object') {
     const m = raw.model as { provider?: unknown; id?: unknown }
@@ -452,7 +461,7 @@ export function parseBotAgentsMd(content: string): ParsedBotAgentsMd {
     }
   }
   const instructions = match[2].endsWith('\n') ? match[2].slice(0, -1) : match[2]
-  return { id, name, created, model, instructions }
+  return { id, name, created, ...(parentBotId ? { parentBotId } : {}), model, instructions }
 }
 
 /** Estimate token count for plain prompt text using the conservative chars/4 heuristic. */
@@ -509,7 +518,11 @@ export function renderBotPersonaPrompt(bot: {
   homeDir?: string
   memories?: readonly BotPromptMemory[]
   peerBots?: ReadonlyArray<{ id: string; name: string }>
+  parentBot?: { id: string; name: string }
+  childBots?: ReadonlyArray<{ id: string; name: string }>
+  maxSubBotDepth?: number
   activeBotOrigin?: { botId: string; botName?: string; hops: number; maxHops: number }
+  activeSystemOrigin?: { source?: string; label?: string; hops?: number; maxHops?: number }
 }): string {
   const sections: string[] = [`You are "${bot.name.trim()}", a persistent AI assistant inside opengit.`]
   if (bot.homeDir) {
@@ -538,6 +551,27 @@ export function renderBotPersonaPrompt(bot: {
     }
   }
   sections.push(messagingLines.join('\n'))
+  const maxDepth = bot.maxSubBotDepth ?? DEFAULT_BOT_MAX_SUB_BOT_DEPTH
+  const subBotLines = [
+    '## Sub-bots and monitoring',
+    `- You can create child sub-bots with \`create_bot(name, instructions, model?)\` (approval required, max creation depth ${maxDepth} levels).`,
+    '- Use `list_bots()` to list your child bots and `bot_status(botId)` to inspect a descendant’s state (running/idle, last message, unread count).',
+    '- Use `stop_bot(botId)` (approval required) to abort a live run on one of your descendants.',
+    '- When a child sub-bot settles a run, its parent is automatically notified via a system summary message.',
+    '- You may only inspect or stop your own descendants, and sub-bot messaging is restricted to descendants.',
+  ]
+  if (bot.parentBot) {
+    subBotLines.push(
+      `You are a sub-bot of "${bot.parentBot.name}" (id: ${bot.parentBot.id}). When you finish a run, a summary of your response is automatically sent to your parent.`,
+    )
+  }
+  if (bot.childBots?.length) {
+    subBotLines.push('Your child bots:')
+    for (const child of bot.childBots) {
+      subBotLines.push(`- ${child.name} (id: ${child.id})`)
+    }
+  }
+  sections.push(subBotLines.join('\n'))
   sections.push(
     [
       '## OpenGit tools',
@@ -552,6 +586,19 @@ export function renderBotPersonaPrompt(bot: {
         '## Active turn: replying to a bot-origin message',
         `This message came from bot "${senderLabel}" (id: ${bot.activeBotOrigin.botId}, hop ${bot.activeBotOrigin.hops} of ${bot.activeBotOrigin.maxHops}).`,
         'Answer once directly in your response. Do NOT call `message_bot` to reply back, thank, acknowledge, or continue a ping-pong loop unless a genuinely new escalation is strictly required.',
+      ].join('\n'),
+    )
+  } else if (bot.activeSystemOrigin) {
+    const label = bot.activeSystemOrigin.label?.trim() || bot.activeSystemOrigin.source?.trim() || 'system'
+    const hopSuffix =
+      typeof bot.activeSystemOrigin.hops === 'number' && typeof bot.activeSystemOrigin.maxHops === 'number'
+        ? `, hop ${bot.activeSystemOrigin.hops} of ${bot.activeSystemOrigin.maxHops}`
+        : ''
+    sections.push(
+      [
+        '## Active turn: system notification',
+        `This message is a system notification (${label}${hopSuffix}).`,
+        'Summarize or act on it cleanly for the user. Do not bounce unnecessary follow-up messages back to child bots.',
       ].join('\n'),
     )
   }

@@ -128,21 +128,27 @@ export class BotCommunicationGuard {
     targetBotId: string
     activeChain?: MessageChainMeta | null
     estimatedTokens?: number
+    originKind?: 'bot' | 'system'
+    /** Also enforce the target bot's rolling hourly token budget (defaults true for `system` origin). */
+    checkTargetBudget?: boolean
   }): BotCommunicationEvaluation {
     const senderBotId = input.senderBotId.trim()
     const targetBotId = input.targetBotId.trim()
+    const prefix = input.originKind === 'system' ? 'System notification refused' : 'Bot-to-bot message refused'
+    const checkTargetBudget = input.checkTargetBudget ?? input.originKind === 'system'
+
     if (!senderBotId || !targetBotId) {
       return {
         allowed: false,
         code: 'self_message',
-        reason: 'Bot-to-bot message refused: both sender and target bot IDs are required.',
+        reason: `${prefix}: both sender and target bot IDs are required.`,
       }
     }
     if (senderBotId === targetBotId) {
       return {
         allowed: false,
         code: 'self_message',
-        reason: 'Bot-to-bot message refused: a bot cannot send a message to itself.',
+        reason: `${prefix}: a bot cannot send a message to itself.`,
       }
     }
 
@@ -168,7 +174,7 @@ export class BotCommunicationGuard {
       return {
         allowed: false,
         code: 'depth_cap',
-        reason: `Bot-to-bot message refused: maximum chain depth of ${this.maxHops} hops reached.`,
+        reason: `${prefix}: maximum chain depth of ${this.maxHops} hops reached.`,
       }
     }
 
@@ -179,19 +185,20 @@ export class BotCommunicationGuard {
         return {
           allowed: false,
           code: 'cycle_detected',
-          reason: `Bot-to-bot message refused: cycle detected (${senderBotId} -> ${targetBotId} already occurred in chain ${chainId}).`,
+          reason: `${prefix}: cycle detected (${senderBotId} -> ${targetBotId} already occurred in chain ${chainId}).`,
         }
       }
     }
 
     const requestedTokens = Math.max(0, Math.floor(input.estimatedTokens ?? 0))
-    const { callsUsed, tokensUsed } = this.pruneAndSum(senderBotId, this.now())
+    const currentNow = this.now()
+    const { callsUsed, tokensUsed } = this.pruneAndSum(senderBotId, currentNow)
 
     if (this.maxCallsPerHour <= 0 || callsUsed >= this.maxCallsPerHour) {
       return {
         allowed: false,
         code: 'call_budget_exceeded',
-        reason: `Bot-to-bot message refused: hourly message call budget spent (${callsUsed}/${this.maxCallsPerHour}).`,
+        reason: `${prefix}: hourly message call budget spent (${callsUsed}/${this.maxCallsPerHour}).`,
       }
     }
 
@@ -199,7 +206,22 @@ export class BotCommunicationGuard {
       return {
         allowed: false,
         code: 'token_budget_exceeded',
-        reason: `Bot-to-bot message refused: hourly token budget spent (${tokensUsed}/${this.maxTokensPerHour}).`,
+        reason: `${prefix}: hourly token budget spent (${tokensUsed}/${this.maxTokensPerHour}).`,
+      }
+    }
+
+    if (checkTargetBudget) {
+      const targetUsage = this.pruneAndSum(targetBotId, currentNow)
+      if (
+        this.maxTokensPerHour <= 0 ||
+        targetUsage.tokensUsed >= this.maxTokensPerHour ||
+        targetUsage.tokensUsed + requestedTokens > this.maxTokensPerHour
+      ) {
+        return {
+          allowed: false,
+          code: 'token_budget_exceeded',
+          reason: `${prefix}: target bot hourly token budget spent (${targetUsage.tokensUsed}/${this.maxTokensPerHour}).`,
+        }
       }
     }
 
@@ -217,6 +239,8 @@ export class BotCommunicationGuard {
     targetBotId: string
     activeChain?: MessageChainMeta | null
     estimatedTokens?: number
+    originKind?: 'bot' | 'system'
+    checkTargetBudget?: boolean
   }): BotCommunicationEvaluation {
     const decision = this.evaluate(input)
     if (!decision.allowed) return decision
@@ -226,6 +250,84 @@ export class BotCommunicationGuard {
     const { entries } = this.pruneAndSum(input.senderBotId, currentNow)
     entries.push({ at: currentNow, calls: 1, tokens: requestedTokens })
     this.usageByBot.set(input.senderBotId, entries)
+
+    return {
+      ...decision,
+      remainingCalls: Math.max(0, decision.remainingCalls - 1),
+      remainingTokens: Math.max(0, decision.remainingTokens - requestedTokens),
+    }
+  }
+
+  /** Read-only guard evaluation for a direct system-origin inbound message (no sender bot). */
+  evaluateSystemInbound(input: {
+    targetBotId: string
+    activeChain?: MessageChainMeta | null
+    estimatedTokens?: number
+  }): BotCommunicationEvaluation {
+    const targetBotId = input.targetBotId.trim()
+    const prefix = 'System message refused'
+    if (!targetBotId) {
+      return {
+        allowed: false,
+        code: 'self_message',
+        reason: `${prefix}: target bot ID is required.`,
+      }
+    }
+
+    const activeChain = input.activeChain ?? null
+    const chainId = activeChain ? activeChain.chainId : randomUUID()
+    const nextHops = activeChain ? activeChain.hops + 1 : 1
+    const nextPath = activeChain ? [...activeChain.path, targetBotId] : ['system', targetBotId]
+
+    if (nextHops > this.maxHops) {
+      return {
+        allowed: false,
+        code: 'depth_cap',
+        reason: `${prefix}: maximum chain depth of ${this.maxHops} hops reached.`,
+      }
+    }
+
+    const requestedTokens = Math.max(0, Math.floor(input.estimatedTokens ?? 0))
+    const { callsUsed, tokensUsed } = this.pruneAndSum(targetBotId, this.now())
+
+    if (this.maxCallsPerHour <= 0 || callsUsed >= this.maxCallsPerHour) {
+      return {
+        allowed: false,
+        code: 'call_budget_exceeded',
+        reason: `${prefix}: hourly message call budget spent (${callsUsed}/${this.maxCallsPerHour}).`,
+      }
+    }
+
+    if (this.maxTokensPerHour <= 0 || tokensUsed >= this.maxTokensPerHour || tokensUsed + requestedTokens > this.maxTokensPerHour) {
+      return {
+        allowed: false,
+        code: 'token_budget_exceeded',
+        reason: `${prefix}: hourly token budget spent (${tokensUsed}/${this.maxTokensPerHour}).`,
+      }
+    }
+
+    return {
+      allowed: true,
+      nextChain: { chainId, hops: nextHops, path: nextPath },
+      remainingCalls: Math.max(0, this.maxCallsPerHour - callsUsed),
+      remainingTokens: Math.max(0, this.maxTokensPerHour - tokensUsed),
+    }
+  }
+
+  /** Evaluate guards and atomically record one direct system-origin inbound message on `targetBotId`. */
+  checkAndRecordSystemInbound(input: {
+    targetBotId: string
+    activeChain?: MessageChainMeta | null
+    estimatedTokens?: number
+  }): BotCommunicationEvaluation {
+    const decision = this.evaluateSystemInbound(input)
+    if (!decision.allowed) return decision
+
+    const currentNow = this.now()
+    const requestedTokens = Math.max(0, Math.floor(input.estimatedTokens ?? 0))
+    const { entries } = this.pruneAndSum(input.targetBotId.trim(), currentNow)
+    entries.push({ at: currentNow, calls: 1, tokens: requestedTokens })
+    this.usageByBot.set(input.targetBotId.trim(), entries)
 
     return {
       ...decision,
@@ -278,7 +380,7 @@ export type DispatchBotMessageResult =
     }
   | {
       ok: false
-      code: BotCommunicationRefusalCode | 'not_found' | 'invalid_args' | 'no_model'
+      code: BotCommunicationRefusalCode | 'not_found' | 'invalid_args' | 'no_model' | 'access_denied'
       reason: string
     }
 

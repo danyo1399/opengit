@@ -216,12 +216,24 @@ services (GitHub, GitLab, Azure DevOps, and Jira); mutating actions always
 require approval in v1 (even in `full` access mode, with per-bot persisted
 `"always"` grants), bot commits inherit the active profile's
 `GIT_CONFIG_GLOBAL` identity, and tool chips/approval cards display the
-originating bot name. Covered by `apps/desktop/tests/bots.e2e.ts` (9 tests,
+originating bot name. Bots can also create and monitor sub-bots through four
+`agent-management` tools: approval-gated `create_bot(name, instructions, model?)`
+(with SQLite `parent_bot_id REFERENCES bots(id) ON DELETE SET NULL`, optional
+`agents.md` `parent` frontmatter, UI parent badges, and a 2-level creation depth
+cap in v1), `list_bots(includeDescendants?)`, `bot_status(botId)`, and
+approval-gated `stop_bot(botId)`. Settled child runs auto-notify their parent
+via a manager-origin `system` message (`sub-bot-settle`) reusing the messaging
+and loop-prevention guards (depth, cycle, sender budget, target token budget,
+and system-inbound hourly budgets), while enforcing descendant-only access for
+sub-bot messaging, inspection, and termination (preserving peer messaging
+between top-level bots). Covered by `apps/desktop/tests/bots.e2e.ts` (9 tests,
 against stand-in AI endpoints), `apps/desktop/tests/bots-opengit-tools.e2e.ts`
 (3 tests, against a throwaway repository with stand-in AI and GitHub API
-endpoints), `apps/desktop/tests/bots.unit.ts`,
+endpoints), `apps/desktop/tests/bots-sub-bots.e2e.ts` (3 tests, against
+stand-in AI endpoints), `apps/desktop/tests/bots.unit.ts`,
 `apps/desktop/tests/bot-tool-platform.unit.ts`,
 `apps/desktop/tests/bot-communication.unit.ts`,
+`apps/desktop/tests/bot-sub-bots.unit.ts`,
 `apps/desktop/tests/bot-opengit-tools.unit.ts`, and
 `apps/desktop/tests/bot-store.unit.ts`.
 

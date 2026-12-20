@@ -872,6 +872,13 @@ export function toolSummary(tool: string, args: unknown): string {
       if (target && snippet) return `to ${target}: ${snippet}`
       return target ? `to ${target}` : snippet
     }
+    case 'create_bot':
+      return text('name')
+    case 'bot_status':
+    case 'stop_bot':
+      return text('botId')
+    case 'list_bots':
+      return input.includeDescendants ? 'all descendants' : 'children'
     default: {
       const json = JSON.stringify(input)
       return json === '{}' ? '' : json.slice(0, 200)

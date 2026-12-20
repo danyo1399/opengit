@@ -425,12 +425,16 @@ function BotListView({ onClose }: { onClose: () => void }) {
                     ? 'Working…'
                     : bot.lastMessage || 'No messages yet'
               const timestamp = bot.lastMessageAt ?? bot.createdAt
+              const parentName = bot.parentBotId
+                ? (bots.find((candidate) => candidate.id === bot.parentBotId)?.name ?? bot.parentBotId)
+                : null
               return (
                 <li
                   key={bot.id}
                   className="og-bots__list-item"
                   data-testid="bot-row"
                   data-bot-id={bot.id}
+                  data-parent-bot-id={bot.parentBotId ?? ''}
                   data-busy={bot.busy ? 'true' : 'false'}
                   data-unread={String(bot.unread)}
                   onContextMenu={(event) => openBotContextMenu(event, bot)}
@@ -446,6 +450,11 @@ function BotListView({ onClose }: { onClose: () => void }) {
                         <span className="og-bots__row-name">{bot.name}</span>
                         <span className="og-bots__row-time">{formatSessionRelativeTime(timestamp)}</span>
                       </span>
+                      {parentName && (
+                        <span className="og-bots__parent-tag" data-testid="bot-parent-badge">
+                          Sub-bot of {parentName}
+                        </span>
+                      )}
                       <span className="og-bots__row-bottom">
                         <span className={cx('og-bots__row-preview', (bot.busy || bot.waitingApproval) && 'og-bots__row-preview--active')}>
                           {preview}
@@ -841,6 +850,11 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
               <div className="og-bots__intro">
                 <BotAvatar bot={bot} size="lg" />
                 <div className="og-bots__intro-name">{bot.name}</div>
+                {bot.parentBotId && (
+                  <span className="og-bots__parent-tag" data-testid="bot-intro-parent">
+                    Sub-bot of {allBots.find((candidate) => candidate.id === bot.parentBotId)?.name ?? bot.parentBotId}
+                  </span>
+                )}
                 {bot.instructions.trim() && (
                   <p className="og-bots__intro-instructions">{bot.instructions.trim()}</p>
                 )}

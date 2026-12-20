@@ -29,6 +29,7 @@ import {
   botIdPrefix,
   botMessagePreview,
   botNameError,
+  DEFAULT_BOT_MAX_SUB_BOT_DEPTH,
   estimatePromptTokens,
   evaluateResumeCompaction,
   formatOriginPrompt,
@@ -64,6 +65,20 @@ import {
   type BotCommunicationGuardConfig,
   type DispatchBotMessageResult,
 } from './botCommunication'
+import {
+  canBotManageDescendant,
+  canBotMessageTarget,
+  canCreateSubBot,
+  formatSubBotSettleSummary,
+  getBotDepth,
+  listDescendantBots,
+  registerSubBotTools,
+  type CreateSubBotResult,
+  type GetSubBotStatusResult,
+  type ListSubBotsResult,
+  type StopSubBotResult,
+  type SubBotStatusSnapshot,
+} from './botSubBots'
 import {
   BotToolRegistry,
   defaultBotProfileIdentity,
@@ -160,6 +175,14 @@ export interface CreateBotsApiOptions {
     toolName: string
     input: unknown
   }) => BotToolPolicyBlock | null
+  /** Optional policy hook for `agent-management` tools (chained after built-in parentage/depth guards). */
+  checkAgentManagementPolicy?: (call: {
+    botId: string
+    toolName: string
+    input: unknown
+  }) => BotToolPolicyBlock | null
+  /** Optional sub-bot creation depth cap override (defaults to `DEFAULT_BOT_MAX_SUB_BOT_DEPTH`, 2 levels). */
+  maxSubBotDepth?: number
   /** Optional bot-to-bot communication loop-guard configuration (hop cap, hourly budgets). */
   communicationGuard?: BotCommunicationGuardConfig
   /** Optional broadcaster override for unit tests outside Electron. */
@@ -241,6 +264,10 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   const now = options.now ?? Date.now
   const emitAppEvent = options.emitEvent ?? broadcast
   const writeAgentsFile = options.writeAgentsMd ?? defaultWriteAtomic
+  const maxSubBotDepth =
+    typeof options.maxSubBotDepth === 'number' && Number.isFinite(options.maxSubBotDepth) && options.maxSubBotDepth >= 0
+      ? Math.floor(options.maxSubBotDepth)
+      : DEFAULT_BOT_MAX_SUB_BOT_DEPTH
   const communicationGuard = new BotCommunicationGuard({ ...options.communicationGuard, now })
 
   let db: BotsDb | null = null
@@ -307,6 +334,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     return {
       id: record.id,
       name: record.name,
+      parentBotId: record.parentBotId,
       instructions: record.instructions,
       createdAt: record.createdAt,
       updatedAt: record.updatedAt,
@@ -396,22 +424,87 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   function buildPersonaPromptForRecord(
     record: BotRecord,
     homeDir: string,
-    activeBotOrigin?: { botId: string; botName?: string; hops: number; maxHops: number },
+    activeContext?: {
+      activeBotOrigin?: { botId: string; botName?: string; hops: number; maxHops: number }
+      activeSystemOrigin?: { source?: string; label?: string; hops?: number; maxHops?: number }
+    },
   ): string {
     const store = ensureDb()
     const memories = store.listMemoriesForPrompt(record.id)
-    const peerBots = store
-      .listBots()
-      .filter((item) => item.id !== record.id)
+    const allBots = store.listBots()
+    const parentRecord = record.parentBotId ? allBots.find((item) => item.id === record.parentBotId) ?? null : null
+    const childBots = allBots
+      .filter((item) => item.parentBotId === record.id)
       .map((item) => ({ id: item.id, name: item.name }))
+    // Top-level bots may message top-level peers (preserving #62) and their own descendants;
+    // sub-bots may only message their own descendants.
+    const peerBots =
+      record.parentBotId === null
+        ? allBots
+            .filter((item) => item.id !== record.id && item.parentBotId === null)
+            .map((item) => ({ id: item.id, name: item.name }))
+        : []
     return renderBotPersonaPrompt({
       name: record.name,
       instructions: record.instructions,
       homeDir,
       memories,
       peerBots,
-      ...(activeBotOrigin ? { activeBotOrigin } : {}),
+      ...(parentRecord ? { parentBot: { id: parentRecord.id, name: parentRecord.name } } : {}),
+      ...(childBots.length > 0 ? { childBots } : {}),
+      maxSubBotDepth,
+      ...(activeContext?.activeBotOrigin ? { activeBotOrigin: activeContext.activeBotOrigin } : {}),
+      ...(activeContext?.activeSystemOrigin ? { activeSystemOrigin: activeContext.activeSystemOrigin } : {}),
     })
+  }
+
+  function activePromptContextFor(origin?: MessageOrigin, chain?: MessageChainMeta): {
+    activeBotOrigin?: { botId: string; botName?: string; hops: number; maxHops: number }
+    activeSystemOrigin?: { source?: string; label?: string; hops?: number; maxHops?: number }
+  } {
+    if (origin?.kind === 'bot') {
+      return {
+        activeBotOrigin: {
+          botId: origin.botId,
+          botName: origin.botName,
+          hops: chain?.hops ?? 1,
+          maxHops: communicationGuard.maxHops,
+        },
+      }
+    }
+    if (origin?.kind === 'system') {
+      return {
+        activeSystemOrigin: {
+          source: origin.source,
+          label: origin.label,
+          ...(chain ? { hops: chain.hops, maxHops: communicationGuard.maxHops } : {}),
+        },
+      }
+    }
+    return {}
+  }
+
+  function statusSnapshotOfRecord(record: BotRecord, depth: number): SubBotStatusSnapshot {
+    const live = resolvedLive.get(record.id)
+    const activeLive = live && !live.disposed ? live : null
+    const busy = activeLive ? (activeLive.transcript.busy || activeLive.compacting) : false
+    return {
+      id: record.id,
+      name: record.name,
+      parentBotId: record.parentBotId,
+      depth,
+      state: busy ? 'running' : 'idle',
+      busy,
+      compacting: activeLive ? activeLive.compacting : false,
+      waitingApproval: activeLive ? hasPendingApproval(activeLive.transcript) : false,
+      lastMessage: record.lastMessage,
+      lastMessageAt: record.lastMessageAt,
+      unread: record.unread,
+      queuedCount: activeLive ? activeLive.queuedPrompts.length : 0,
+      model: activeLive?.handle.model
+        ? { provider: activeLive.handle.model.provider, id: activeLive.handle.model.id }
+        : record.model,
+    }
   }
 
   function clearActiveTurn(session: LiveBotSession): void {
@@ -430,16 +523,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
 
     const latestRecord = ensureDb().getBot(session.botId)
     if (latestRecord) {
-      const activeBotOrigin =
-        entry.origin?.kind === 'bot'
-          ? {
-              botId: entry.origin.botId,
-              botName: entry.origin.botName,
-              hops: entry.chain?.hops ?? 1,
-              maxHops: communicationGuard.maxHops,
-            }
-          : undefined
-      session.handle.setPersonaPrompt?.(buildPersonaPromptForRecord(latestRecord, session.homeDir, activeBotOrigin))
+      session.handle.setPersonaPrompt?.(
+        buildPersonaPromptForRecord(latestRecord, session.homeDir, activePromptContextFor(entry.origin, entry.chain)),
+      )
     }
 
     const userMessageId = emit(session, {
@@ -572,7 +658,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     text: string
   }): Promise<DispatchBotMessageResult> {
     const store = ensureDb()
-    const target = store.getBot(input.targetBotId)
+    const allBots = store.listBots()
+    const target = allBots.find((b) => b.id === input.targetBotId)
     if (!target) {
       return {
         ok: false,
@@ -581,7 +668,16 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       }
     }
 
-    const senderRecord = store.getBot(input.senderBotId)
+    const access = canBotMessageTarget(input.senderBotId, input.targetBotId, allBots)
+    if (!access.allowed) {
+      return {
+        ok: false,
+        code: access.code,
+        reason: access.reason,
+      }
+    }
+
+    const senderRecord = allBots.find((b) => b.id === input.senderBotId)
     const senderName = senderRecord?.name ?? input.senderBotId
     const senderLive = resolvedLive.get(input.senderBotId)
     const activeChain = senderLive?.activeChain ?? null
@@ -593,6 +689,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       targetBotId: input.targetBotId,
       activeChain,
       estimatedTokens,
+      originKind: 'bot',
     })
     if (!dryRun.allowed) {
       return {
@@ -616,6 +713,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       targetBotId: input.targetBotId,
       activeChain,
       estimatedTokens,
+      originKind: 'bot',
     })
     if (!committed.allowed) {
       return {
@@ -639,6 +737,265 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       chain: committed.nextChain,
       queued: delivery.queued,
       ...(delivery.messageId ? { messageId: delivery.messageId } : {}),
+    }
+  }
+
+  /**
+   * Auto-notify a parent bot via manager-origin `message_bot` (`origin: 'system'`)
+   * when one of its sub-bots settles a run, reusing #62's depth/cycle/budget guards.
+   */
+  async function dispatchSystemNotification(input: {
+    childId: string
+    childName: string
+    parentId: string
+    summaryText: string
+    activeChain: MessageChainMeta | null
+  }): Promise<void> {
+    if (closed) return
+    const store = ensureDb()
+    const parent = store.getBot(input.parentId)
+    if (!parent) return
+
+    const estimatedTokens = estimatePromptTokens(input.summaryText)
+    const dryRun = communicationGuard.evaluate({
+      senderBotId: input.childId,
+      targetBotId: input.parentId,
+      activeChain: input.activeChain,
+      estimatedTokens,
+      originKind: 'system',
+      checkTargetBudget: true,
+    })
+    if (!dryRun.allowed) {
+      log.warn('sub-bot settle notification refused by communication guard', {
+        childId: input.childId,
+        parentId: input.parentId,
+        code: dryRun.code,
+        reason: dryRun.reason,
+      })
+      return
+    }
+
+    const parentLive = await ensureLiveSession(input.parentId)
+    if (!parentLive.handle.model || closed) return
+
+    const committed = communicationGuard.checkAndRecordCall({
+      senderBotId: input.childId,
+      targetBotId: input.parentId,
+      activeChain: input.activeChain,
+      estimatedTokens,
+      originKind: 'system',
+      checkTargetBudget: true,
+    })
+    if (!committed.allowed) {
+      log.warn('sub-bot settle notification refused on commit', {
+        childId: input.childId,
+        parentId: input.parentId,
+        code: committed.code,
+        reason: committed.reason,
+      })
+      return
+    }
+
+    await enqueueOrDispatchPrompt(input.parentId, {
+      text: input.summaryText,
+      origin: { kind: 'system', source: 'sub-bot-settle', label: `Sub-bot ${input.childName}` },
+      chain: committed.nextChain,
+      allowQueueWhenBusy: true,
+    })
+  }
+
+  async function resolveOptionalSubBotModel(model: AiModelRef | null | undefined): Promise<
+    { ok: true; model: AiModelRef | null } | { ok: false; reason: string }
+  > {
+    if (!model) return { ok: true, model: null }
+    const models = await options.backend.listChatModels()
+    if (model.provider.trim()) {
+      const found = models.find((m) => m.provider === model.provider.trim() && m.id === model.id.trim())
+      if (!found) {
+        return {
+          ok: false,
+          reason: `The model ${model.provider.trim()}/${model.id.trim()} is not available.`,
+        }
+      }
+      return { ok: true, model: { provider: found.provider, id: found.id } }
+    }
+    const foundById = models.find((m) => m.id === model.id.trim())
+    if (!foundById) {
+      return {
+        ok: false,
+        reason: `The model "${model.id.trim()}" is not available.`,
+      }
+    }
+    return { ok: true, model: { provider: foundById.provider, id: foundById.id } }
+  }
+
+  async function createBotRecord(input: CreateBotInput): Promise<BotSummary> {
+    const store = ensureDb()
+    const nameError = botNameError(input.name)
+    if (nameError) throw new Error(nameError)
+
+    const parentBotId =
+      typeof input.parentBotId === 'string' && input.parentBotId.trim() ? input.parentBotId.trim() : null
+    if (parentBotId) {
+      const check = canCreateSubBot(parentBotId, store.listBots(), maxSubBotDepth)
+      if (!check.allowed) {
+        throw new Error(check.reason)
+      }
+    }
+
+    const timestamp = now()
+    const id = mintBotId(input.name)
+    const homeDir = botHomeDir(id)
+    const piDir = path.join(homeDir, 'pi')
+    const record: BotRecord = {
+      id,
+      name: input.name.trim(),
+      parentBotId,
+      createdAt: timestamp,
+      updatedAt: timestamp,
+      instructions: input.instructions ?? '',
+      model: normalizeModelRef(input.model),
+      reasoningEffort: validReasoningEffort(input.reasoningEffort) ?? null,
+      accessMode: input.accessMode ? validAgentAccess(input.accessMode) : defaultAccess,
+      settings: normalizeBotSettings(input.settings),
+      piSessionFile: null,
+      greeted: false,
+      lastMessage: null,
+      lastMessageAt: null,
+      unread: 0,
+    }
+
+    const agentsMd = renderBotAgentsMd({
+      id: record.id,
+      name: record.name,
+      createdAt: record.createdAt,
+      instructions: record.instructions,
+      parentBotId: record.parentBotId,
+      model: record.model,
+    })
+
+    await fs.mkdir(piDir, { recursive: true })
+    try {
+      await writeAgentsFile(botAgentsMdPath(record.id), agentsMd)
+      store.insertBot(record)
+    } catch (error) {
+      await fs.rm(homeDir, { recursive: true, force: true }).catch(() => undefined)
+      throw error
+    }
+
+    const { models, defaultModel } = await currentModels()
+    const summary = summaryOfRecord(record, models, defaultModel)
+    broadcastList()
+    return summary
+  }
+
+  async function createSubBotFromTool(input: {
+    callerBotId: string
+    name: string
+    instructions: string
+    model?: AiModelRef | null
+  }): Promise<CreateSubBotResult> {
+    const store = ensureDb()
+    const check = canCreateSubBot(input.callerBotId, store.listBots(), maxSubBotDepth)
+    if (!check.allowed) {
+      return { ok: false, code: check.code, reason: check.reason }
+    }
+    const modelCheck = await resolveOptionalSubBotModel(input.model)
+    if (!modelCheck.ok) {
+      return { ok: false, code: 'invalid_args', reason: modelCheck.reason }
+    }
+    try {
+      const created = await createBotRecord({
+        name: input.name,
+        instructions: input.instructions,
+        parentBotId: input.callerBotId,
+        model: modelCheck.model,
+      })
+      return {
+        ok: true,
+        bot: {
+          id: created.id,
+          name: created.name,
+          parentBotId: input.callerBotId,
+          depth: check.nextDepth,
+          homeDir: created.homeDir,
+          model: created.model,
+        },
+      }
+    } catch (error) {
+      return {
+        ok: false,
+        code: 'error',
+        reason: error instanceof Error ? error.message : String(error),
+      }
+    }
+  }
+
+  async function getSubBotStatusFromTool(input: {
+    callerBotId: string
+    targetBotId: string
+  }): Promise<GetSubBotStatusResult> {
+    const store = ensureDb()
+    const allBots = store.listBots()
+    const access = canBotManageDescendant(input.callerBotId, input.targetBotId, allBots, 'inspect')
+    if (!access.allowed) {
+      return { ok: false, code: access.code, reason: access.reason }
+    }
+    const target = allBots.find((b) => b.id === input.targetBotId)
+    if (!target) {
+      return { ok: false, code: 'not_found', reason: `Target bot "${input.targetBotId}" does not exist.` }
+    }
+    return { ok: true, status: statusSnapshotOfRecord(target, getBotDepth(target.id, allBots)) }
+  }
+
+  async function listSubBotsFromTool(input: {
+    callerBotId: string
+    includeDescendants: boolean
+  }): Promise<ListSubBotsResult> {
+    const store = ensureDb()
+    const allBots = store.listBots()
+    if (!allBots.some((b) => b.id === input.callerBotId)) {
+      return { ok: false, code: 'not_found', reason: `Caller bot "${input.callerBotId}" does not exist.` }
+    }
+    const descendants = listDescendantBots(input.callerBotId, allBots, {
+      includeDescendants: input.includeDescendants,
+    })
+    return {
+      ok: true,
+      bots: descendants.map((record) => statusSnapshotOfRecord(record, record.depth)),
+    }
+  }
+
+  async function stopSubBotFromTool(input: {
+    callerBotId: string
+    targetBotId: string
+  }): Promise<StopSubBotResult> {
+    const store = ensureDb()
+    const allBots = store.listBots()
+    const access = canBotManageDescendant(input.callerBotId, input.targetBotId, allBots, 'stop')
+    if (!access.allowed) {
+      return { ok: false, code: access.code, reason: access.reason }
+    }
+    const target = allBots.find((b) => b.id === input.targetBotId)
+    if (!target) {
+      return { ok: false, code: 'not_found', reason: `Target bot "${input.targetBotId}" does not exist.` }
+    }
+    const live = resolvedLive.get(target.id)
+    const wasRunning = Boolean(live && !live.disposed && (live.transcript.busy || live.compacting))
+    if (live && !live.disposed) {
+      clearIdleTimer(target.id)
+      live.runToken++
+      clearQueuedPrompts(live)
+      denyPendingForBot(target.id)
+      if (wasRunning) {
+        await abortHandle(live.handle)
+      }
+    }
+    return {
+      ok: true,
+      botId: target.id,
+      botName: target.name,
+      wasRunning,
     }
   }
 
@@ -986,9 +1343,12 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     if (event.type === 'steer_delivered') return
     if (event.type === 'settled') {
       const settledOrigin = session.activeOrigin
-      if (settledOrigin?.kind === 'bot' && !event.aborted) {
+      const settledChain = session.activeChain ?? null
+      const settledPromptText = session.activeTurnPromptText
+      const settledReplyText = session.activeTurnReplyText
+      if ((settledOrigin?.kind === 'bot' || settledOrigin?.kind === 'system') && !event.aborted) {
         const turnTokens =
-          estimatePromptTokens(session.activeTurnPromptText) + estimatePromptTokens(session.activeTurnReplyText)
+          estimatePromptTokens(settledPromptText) + estimatePromptTokens(settledReplyText)
         communicationGuard.recordTurnTokens(session.botId, turnTokens)
       }
       clearActiveTurn(session)
@@ -1022,6 +1382,39 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       }
       emit(session, event)
       const record = ensureDb().getBot(session.botId)
+      if (record?.parentBotId) {
+        let replyText = settledReplyText.trim()
+        let errorText = ''
+        if (!replyText) {
+          for (let i = session.transcript.items.length - 1; i >= 0; i--) {
+            const item = session.transcript.items[i]
+            if (item.kind === 'assistant') {
+              if (item.text.trim()) replyText = item.text.trim()
+              if (item.error?.trim()) errorText = item.error.trim()
+              break
+            }
+          }
+        }
+        const summaryText = formatSubBotSettleSummary({
+          childId: record.id,
+          childName: record.name,
+          replyText,
+          errorText,
+        })
+        void dispatchSystemNotification({
+          childId: record.id,
+          childName: record.name,
+          parentId: record.parentBotId,
+          summaryText,
+          activeChain: settledChain,
+        }).catch((error: unknown) => {
+          log.warn('sub-bot settle notification failed', {
+            botId: record.id,
+            parentBotId: record.parentBotId,
+            error,
+          })
+        })
+      }
       if (record) armIdleTimer(session.botId, record, session)
       return
     }
@@ -1060,6 +1453,13 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     })
     registerCommunicationBotTools(registry, {
       dispatchMessage: dispatchBotMessage,
+    })
+    registerSubBotTools(registry, {
+      maxDepth: maxSubBotDepth,
+      createSubBot: createSubBotFromTool,
+      getBotStatus: getSubBotStatusFromTool,
+      listChildBots: listSubBotsFromTool,
+      stopSubBot: stopSubBotFromTool,
     })
     options.registerTools?.(registry, { botId: record.id, homeDir })
 
@@ -1107,11 +1507,16 @@ export function createBotsApi(options: CreateBotsApiOptions): {
               const targetBotId = typeof args.botId === 'string' ? args.botId.trim() : ''
               const text = typeof args.text === 'string' ? args.text : ''
               if (targetBotId) {
+                const access = canBotMessageTarget(session!.botId, targetBotId, ensureDb().listBots())
+                if (!access.allowed) {
+                  return { reason: access.reason }
+                }
                 const check = communicationGuard.evaluate({
                   senderBotId: session!.botId,
                   targetBotId,
                   activeChain: session!.activeChain ?? null,
                   estimatedTokens: estimatePromptTokens(text),
+                  originKind: 'bot',
                 })
                 if (!check.allowed) {
                   return { reason: check.reason }
@@ -1119,6 +1524,22 @@ export function createBotsApi(options: CreateBotsApiOptions): {
               }
             }
             return options.checkCommunicationPolicy?.(commCall) ?? null
+          },
+          checkAgentManagementPolicy: (mgmtCall) => {
+            const allBots = ensureDb().listBots()
+            if (mgmtCall.toolName === 'create_bot') {
+              const check = canCreateSubBot(session!.botId, allBots, maxSubBotDepth)
+              if (!check.allowed) return { reason: check.reason }
+            } else if (mgmtCall.toolName === 'stop_bot' || mgmtCall.toolName === 'bot_status') {
+              const args = mgmtCall.input && typeof mgmtCall.input === 'object' ? (mgmtCall.input as Record<string, unknown>) : {}
+              const targetBotId = typeof args.botId === 'string' ? args.botId.trim() : ''
+              if (targetBotId) {
+                const action = mgmtCall.toolName === 'stop_bot' ? 'stop' : 'inspect'
+                const access = canBotManageDescendant(session!.botId, targetBotId, allBots, action)
+                if (!access.allowed) return { reason: access.reason }
+              }
+            }
+            return options.checkAgentManagementPolicy?.(mgmtCall) ?? null
           },
         })
         if (policy.decision === 'block') {
@@ -1254,52 +1675,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     },
 
     async create(input: CreateBotInput) {
-      const store = ensureDb()
-      const nameError = botNameError(input.name)
-      if (nameError) throw new Error(nameError)
-
-      const timestamp = now()
-      const id = mintBotId(input.name)
-      const homeDir = botHomeDir(id)
-      const piDir = path.join(homeDir, 'pi')
-      const record: BotRecord = {
-        id,
-        name: input.name.trim(),
-        createdAt: timestamp,
-        updatedAt: timestamp,
-        instructions: input.instructions ?? '',
-        model: normalizeModelRef(input.model),
-        reasoningEffort: validReasoningEffort(input.reasoningEffort) ?? null,
-        accessMode: input.accessMode ? validAgentAccess(input.accessMode) : defaultAccess,
-        settings: normalizeBotSettings(input.settings),
-        piSessionFile: null,
-        greeted: false,
-        lastMessage: null,
-        lastMessageAt: null,
-        unread: 0,
-      }
-
-      const agentsMd = renderBotAgentsMd({
-        id: record.id,
-        name: record.name,
-        createdAt: record.createdAt,
-        instructions: record.instructions,
-        model: record.model,
-      })
-
-      await fs.mkdir(piDir, { recursive: true })
-      try {
-        await writeAgentsFile(botAgentsMdPath(record.id), agentsMd)
-        store.insertBot(record)
-      } catch (error) {
-        await fs.rm(homeDir, { recursive: true, force: true }).catch(() => undefined)
-        throw error
-      }
-
-      const { models, defaultModel } = await currentModels()
-      const summary = summaryOfRecord(record, models, defaultModel)
-      broadcastList()
-      return summary
+      return createBotRecord(input)
     },
 
     async update(botId: string, patch: UpdateBotInput) {
@@ -1330,6 +1706,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         name: nextName,
         createdAt: current.createdAt,
         instructions: nextInstructions,
+        parentBotId: current.parentBotId,
         model: nextModel,
       })
       await writeAgentsFile(botAgentsMdPath(current.id), agentsMd)
@@ -1348,16 +1725,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       const live = resolvedLive.get(botId)
       if (live && !live.disposed) {
         live.botName = updated.name
-        const activeBotOrigin =
-          live.activeOrigin?.kind === 'bot'
-            ? {
-                botId: live.activeOrigin.botId,
-                botName: live.activeOrigin.botName,
-                hops: live.activeChain?.hops ?? 1,
-                maxHops: communicationGuard.maxHops,
-              }
-            : undefined
-        live.handle.setPersonaPrompt?.(buildPersonaPromptForRecord(updated, live.homeDir, activeBotOrigin))
+        live.handle.setPersonaPrompt?.(
+          buildPersonaPromptForRecord(updated, live.homeDir, activePromptContextFor(live.activeOrigin, live.activeChain)),
+        )
         if (patch.settings !== undefined) {
           live.handle.setCompactionSettings?.(updated.settings.compaction)
           if (updated.settings.proactiveIdleCompact && updated.settings.resumeCompactIdleMs > 0) {
@@ -1413,6 +1783,25 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     },
 
     async prompt(botId: string, text: string, promptOptions?: BotPromptOptions) {
+      const origin = parseMessageOrigin(promptOptions?.origin)
+      if (origin?.kind === 'system') {
+        if (!ensureDb().getBot(botId)) throw new Error('That bot no longer exists.')
+        const check = communicationGuard.checkAndRecordSystemInbound({
+          targetBotId: botId,
+          estimatedTokens: estimatePromptTokens(text),
+        })
+        if (!check.allowed) {
+          throw new Error(check.reason)
+        }
+        await enqueueOrDispatchPrompt(botId, {
+          text,
+          promptOptions,
+          origin,
+          chain: check.nextChain,
+          allowQueueWhenBusy: true,
+        })
+        return
+      }
       await enqueueOrDispatchPrompt(botId, {
         text,
         promptOptions,
@@ -1490,6 +1879,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         name: current.name,
         createdAt: current.createdAt,
         instructions: current.instructions,
+        parentBotId: current.parentBotId,
         model: normalized,
       })
       await writeAgentsFile(botAgentsMdPath(current.id), agentsMd)
