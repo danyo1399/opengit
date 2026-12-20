@@ -50,6 +50,8 @@ import { openContextMenu, openDropdown, type MenuItem } from '@renderer/state/ui
 import { Button, IconButton } from '@renderer/ui/Button'
 import { EmptyState, SegmentedControl } from '@renderer/ui/Misc'
 import { MarkdownView } from '@renderer/components/code/MarkdownView'
+import { ChatComposerGhost } from '@renderer/components/chat/ChatComposerGhost'
+import { useMessageHistoryRecall } from '@renderer/components/chat/useMessageHistoryRecall'
 import {
   ApprovalItem,
   Attachments,
@@ -660,10 +662,19 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
     botReasoning ?? bot.reasoningEffort ?? defaultReasoningEffort,
     supportedEfforts,
   )
+  const recall = useMessageHistoryRecall({
+    transcript,
+    scopeKey: bot.id,
+    value: draft,
+    onAccept: (text) => setDraft(bot.id, text),
+    textareaRef: inputRef,
+    disabled: !effectiveModel,
+    includeQueued: false,
+  })
   const busy = Boolean(transcript?.busy || bot.busy || bot.compacting)
   const queuedMessages = transcript?.queued ?? []
   const activity = activeTranscriptStatus(transcript)
-  const canSend = Boolean(effectiveModel && draft.trim() && !busy)
+  const canSend = Boolean(effectiveModel && draft.trim() && !busy && !recall.isActive)
   const canCompact = Boolean(!busy && effectiveModel && (bot.piSessionFile || (transcript && transcript.items.length > 0)))
 
   const openBotHeaderMenu = (event: ReactMouseEvent<HTMLButtonElement>) => {
@@ -695,6 +706,7 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
 
   const handleSend = () => {
     if (!canSend) return
+    recall.dismiss()
     scrollToBottom()
     void sendPrompt(bot.id, draft)
   }
@@ -940,28 +952,39 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
             </div>
           )}
 
-          <textarea
-            ref={inputRef}
-            className="og-chat__input"
-            rows={2}
-            placeholder={effectiveModel ? `Message ${bot.name}…` : 'Configure an AI model in Preferences to chat…'}
-            aria-label={`Message ${bot.name}`}
-            data-testid="bot-input"
-            disabled={!effectiveModel}
-            value={draft}
-            onChange={(event) => setDraft(bot.id, event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === 'Escape' && pendingQuote) {
-                event.preventDefault()
-                setPendingQuote(bot.id, null)
-                return
+          <div className="og-chat__input-wrap">
+            <textarea
+              ref={inputRef}
+              className="og-chat__input"
+              rows={2}
+              placeholder={
+                recall.isActive
+                  ? ''
+                  : effectiveModel
+                    ? `Message ${bot.name}…`
+                    : 'Configure an AI model in Preferences to chat…'
               }
-              if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
-                event.preventDefault()
-                handleSend()
-              }
-            }}
-          />
+              aria-label={`Message ${bot.name}`}
+              data-testid="bot-input"
+              disabled={!effectiveModel}
+              value={draft}
+              onChange={(event) => setDraft(bot.id, event.target.value)}
+              onBlur={recall.dismiss}
+              onKeyDown={(event) => {
+                if (recall.onKeyDown(event)) return
+                if (event.key === 'Escape' && pendingQuote) {
+                  event.preventDefault()
+                  setPendingQuote(bot.id, null)
+                  return
+                }
+                if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+                  event.preventDefault()
+                  handleSend()
+                }
+              }}
+            />
+            <ChatComposerGhost text={recall.ghostText} testIdPrefix="bot-input" />
+          </div>
 
           <div className="og-chat__composer-actions">
             {busy && (

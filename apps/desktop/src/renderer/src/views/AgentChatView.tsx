@@ -36,7 +36,9 @@ import { ImagePreviewModal, type ImagePreviewItem } from '@renderer/ui/ImagePrev
 import { EmptyState, SegmentedControl } from '@renderer/ui/Misc'
 import { prompt } from '@renderer/ui/prompt'
 import { MarkdownView } from '@renderer/components/code/MarkdownView'
+import { ChatComposerGhost } from '@renderer/components/chat/ChatComposerGhost'
 import { ChatContextBar } from '@renderer/components/chat/ChatContextBar'
+import { useMessageHistoryRecall } from '@renderer/components/chat/useMessageHistoryRecall'
 import {
   ApprovalItem,
   Attachments,
@@ -648,12 +650,22 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
       attachFiles(files)
     })()
   }
+  const recall = useMessageHistoryRecall({
+    transcript,
+    scopeKey: `${repoPath}\0${activeChatSessionId ?? '__new__'}`,
+    value: draft,
+    onAccept: setDraft,
+    textareaRef: input,
+    disabled: !listLoaded || !activeModel,
+    includeQueued: true,
+  })
   const hasModels = availableModels.length > 0
   const imagesUnsupported = !!activeModel && !activeModel.images && attached.some((item) => item.image)
   const hasPendingAttachments = attached.length > 0 || unsentGitContext.length > 0
-  const canSend = listLoaded && !!activeModel && (!!draft.trim() || hasPendingAttachments) && !imagesUnsupported
+  const canSend = listLoaded && !!activeModel && !recall.isActive && (!!draft.trim() || hasPendingAttachments) && !imagesUnsupported
   const send = async () => {
     if (!canSend) return
+    recall.dismiss()
     const text = draft.trim()
     const sendingFiles = attached
     await sendManualChatMessage({
@@ -1499,32 +1511,39 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
                       {activeModel.name} cannot be given images. Pick a model that can, or take the images off.
                     </div>
                   )}
-                  <textarea
-                    ref={input}
-                    className="og-chat__input"
-                    value={draft}
-                    rows={2}
-                    placeholder={
-                      !activeModel
-                        ? 'Configure an AI provider in Preferences to send messages…'
-                        : busy
-                          ? 'Queue a follow-up message while the agent works…'
-                          : chatAccess === 'readonly'
-                            ? 'Ask a question about this checkout — read-only mode (Enter sends, Shift+Enter for a new line)'
-                            : 'Ask the agent to do something (Enter sends, Shift+Enter for a new line; paste or drop files to attach them)'
-                    }
-                    aria-label="Message to the agent"
-                    data-testid="chat-input"
-                    disabled={!listLoaded || !activeModel}
-                    onChange={(event) => setDraft(event.target.value)}
-                    onPaste={paste}
-                    onKeyDown={(event) => {
-                      if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
-                        event.preventDefault()
-                        void send()
+                  <div className="og-chat__input-wrap">
+                    <textarea
+                      ref={input}
+                      className="og-chat__input"
+                      value={draft}
+                      rows={2}
+                      placeholder={
+                        recall.isActive
+                          ? ''
+                          : !activeModel
+                            ? 'Configure an AI provider in Preferences to send messages…'
+                            : busy
+                              ? 'Queue a follow-up message while the agent works…'
+                              : chatAccess === 'readonly'
+                                ? 'Ask a question about this checkout — read-only mode (Enter sends, Shift+Enter for a new line)'
+                                : 'Ask the agent to do something (Enter sends, Shift+Enter for a new line; paste or drop files to attach them)'
                       }
-                    }}
-                  />
+                      aria-label="Message to the agent"
+                      data-testid="chat-input"
+                      disabled={!listLoaded || !activeModel}
+                      onChange={(event) => setDraft(event.target.value)}
+                      onBlur={recall.dismiss}
+                      onPaste={paste}
+                      onKeyDown={(event) => {
+                        if (recall.onKeyDown(event)) return
+                        if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+                          event.preventDefault()
+                          void send()
+                        }
+                      }}
+                    />
+                    <ChatComposerGhost text={recall.ghostText} testIdPrefix="chat-input" />
+                  </div>
                   <div className="og-chat__composer-actions">
                     <input
                       ref={picker}
