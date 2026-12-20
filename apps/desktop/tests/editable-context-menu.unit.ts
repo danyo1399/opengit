@@ -3,15 +3,21 @@ import type { EditableContextMenuPayload } from '../src/shared/types'
 import { extractEditableContextMenuParams } from '../src/main/contextMenu'
 
 vi.mock('@renderer/api/client', () => ({
-  api: { app: {} },
+  api: { app: {}, prompts: { list: vi.fn(), save: vi.fn(), delete: vi.fn() } },
 }))
 
 vi.mock('@renderer/state/appStore', () => ({
-  useApp: { getState: () => ({ info: { platform: 'darwin' } }) },
+  useApp: { getState: () => ({ info: { platform: 'darwin' }, tabs: [], activeTabId: null, settings: { repoAliases: {} }, repoCommonDirs: {}, showPreferences: vi.fn() }) },
 }))
 
 vi.mock('@renderer/state/uiStore', () => ({
   openMenuAt: vi.fn(),
+  toast: vi.fn(),
+  useUi: { getState: () => ({ showDialog: vi.fn() }) },
+}))
+
+vi.mock('@renderer/ui/confirm', () => ({
+  confirm: vi.fn(),
 }))
 
 import { buildEditableContextMenu, isEditableTextTarget } from '../src/renderer/src/util/editableContextMenu'
@@ -22,6 +28,7 @@ function makeSource(overrides: Partial<Parameters<typeof extractEditableContextM
     y: 500,
     isEditable: true,
     formControlType: 'text-area' as const,
+    selectionText: '',
     misspelledWord: 'speling',
     dictionarySuggestions: ['spelling', 'spieling'],
     editFlags: {
@@ -41,6 +48,7 @@ function makePayload(overrides: Partial<EditableContextMenuPayload> = {}): Edita
     x: 200,
     y: 400,
     isEditable: true,
+    selectionText: '',
     misspelledWord: '',
     dictionarySuggestions: [],
     editFlags: {
@@ -82,6 +90,7 @@ describe('extractEditableContextMenuParams', () => {
       x: 200,
       y: 400,
       isEditable: true,
+      selectionText: '',
       misspelledWord: 'speling',
       dictionarySuggestions: ['spelling', 'spieling'],
       editFlags: {
@@ -95,14 +104,16 @@ describe('extractEditableContextMenuParams', () => {
     })
   })
 
-  it('omits spellcheck words and suggestions for password inputs and read-only text controls', () => {
+  it('omits spellcheck words, suggestions, and selection text for password inputs and spellcheck for read-only text controls', () => {
     const passwordPayload = extractEditableContextMenuParams(
       makeSource({
         formControlType: 'input-password',
+        selectionText: 'hunter2',
         misspelledWord: 'secretz',
         dictionarySuggestions: ['secrets'],
       }),
     )
+    expect(passwordPayload?.selectionText).toBe('')
     expect(passwordPayload?.misspelledWord).toBe('')
     expect(passwordPayload?.dictionarySuggestions).toEqual([])
     expect(passwordPayload?.editFlags.canCopy).toBe(true)
@@ -111,11 +122,13 @@ describe('extractEditableContextMenuParams', () => {
       makeSource({
         isEditable: false,
         formControlType: 'input-text',
+        selectionText: 'selected text',
         misspelledWord: 'speling',
         dictionarySuggestions: ['spelling'],
       }),
     )
     expect(readonlyPayload?.isEditable).toBe(false)
+    expect(readonlyPayload?.selectionText).toBe('selected text')
     expect(readonlyPayload?.misspelledWord).toBe('')
     expect(readonlyPayload?.dictionarySuggestions).toEqual([])
     expect(readonlyPayload?.editFlags.canSelectAll).toBe(true)
@@ -277,5 +290,49 @@ describe('buildEditableContextMenu', () => {
     expect(readonlyItems.find((item) => item.label === 'Copy')?.disabled).toBe(false)
     expect(readonlyItems.find((item) => item.label === 'Paste')?.disabled).toBe(true)
     expect(readonlyItems.find((item) => item.label === 'Select all')?.disabled).toBe(false)
+  })
+
+  it('includes Prompts submenu on editable fields and conditional Save selection as prompt…', () => {
+    const submenu = [{ label: 'Quick review', onSelect: vi.fn() }]
+    const onSaveSelectionAsPrompt = vi.fn()
+
+    const editableItems = buildEditableContextMenu(
+      makePayload({ isEditable: true }),
+      {
+        replaceMisspelling: vi.fn(),
+        addWordToDictionary: vi.fn(),
+        editCommand: vi.fn(),
+        promptsSubmenu: submenu,
+        onSaveSelectionAsPrompt,
+      },
+      'darwin',
+    )
+    expect(editableItems.map((item) => (item.type === 'separator' ? '---' : item.label))).toEqual([
+      'Cut',
+      'Copy',
+      'Paste',
+      '---',
+      'Select all',
+      '---',
+      'Prompts',
+      'Save selection as prompt…',
+    ])
+    expect(editableItems.find((item) => item.label === 'Prompts')?.submenu).toBe(submenu)
+    editableItems.find((item) => item.label === 'Save selection as prompt…')?.onSelect?.()
+    expect(onSaveSelectionAsPrompt).toHaveBeenCalledTimes(1)
+
+    const readonlyItems = buildEditableContextMenu(
+      makePayload({ isEditable: false }),
+      {
+        replaceMisspelling: vi.fn(),
+        addWordToDictionary: vi.fn(),
+        editCommand: vi.fn(),
+        promptsSubmenu: submenu,
+        onSaveSelectionAsPrompt,
+      },
+      'darwin',
+    )
+    expect(readonlyItems.find((item) => item.label === 'Prompts')).toBeUndefined()
+    expect(readonlyItems.find((item) => item.label === 'Save selection as prompt…')).toBeDefined()
   })
 })

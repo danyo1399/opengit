@@ -119,4 +119,50 @@ describe('buildTerminalContextMenu', () => {
     expect(options.onKill).toHaveBeenCalledTimes(1)
     expect(options.onHide).toHaveBeenCalledTimes(1)
   })
+
+  it('shows Prompts submenu and conditional Save selection as prompt…', () => {
+    const promptsSubmenu = [{ label: 'Run tests', onSelect: vi.fn() }]
+    const onSaveSelectionAsPrompt = vi.fn()
+
+    const noSelection = buildTerminalContextMenu(
+      makeOptions({ hasSelection: false, promptsSubmenu, onSaveSelectionAsPrompt }),
+    )
+    expect(noSelection.map((item) => (item.type === 'separator' ? '---' : item.label))).toEqual([
+      'Copy',
+      'Paste',
+      'Select All',
+      '---',
+      'Prompts',
+      '---',
+      'Delete Line',
+      'Clear',
+      '---',
+      'Maximize Terminal',
+      'Kill Terminal',
+      'Hide Terminal',
+    ])
+    expect(noSelection.find((item) => item.label === 'Prompts')?.submenu).toBe(promptsSubmenu)
+    expect(noSelection.find((item) => item.label === 'Save selection as prompt…')).toBeUndefined()
+
+    const withSelection = buildTerminalContextMenu(
+      makeOptions({ hasSelection: true, promptsSubmenu, onSaveSelectionAsPrompt }),
+    )
+    expect(withSelection.map((item) => (item.type === 'separator' ? '---' : item.label))).toEqual([
+      'Copy',
+      'Paste',
+      'Select All',
+      '---',
+      'Prompts',
+      'Save selection as prompt…',
+      '---',
+      'Delete Line',
+      'Clear',
+      '---',
+      'Maximize Terminal',
+      'Kill Terminal',
+      'Hide Terminal',
+    ])
+    withSelection.find((item) => item.label === 'Save selection as prompt…')?.onSelect?.()
+    expect(onSaveSelectionAsPrompt).toHaveBeenCalledTimes(1)
+  })
 })

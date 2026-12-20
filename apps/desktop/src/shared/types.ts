@@ -9,8 +9,27 @@ import type { RepoLink } from './links'
 import type { AgentAccessMode, AgentChatEvent, AgentModelInfo, AgentSessionSummary } from './agentChat'
 import type { BotSummary } from './bots'
 import type { GitHubIssueFilter, GitHubIssueFilterInput } from './githubIssueFilters'
+import type {
+  PromptEntry,
+  PromptLibrary,
+  PromptListResult,
+  PromptSaveInput,
+  PromptSaveResult,
+  PromptScope,
+  StoredPrompt,
+} from './prompts'
 
-export type { GitHubIssueFilter, GitHubIssueFilterInput }
+export type {
+  GitHubIssueFilter,
+  GitHubIssueFilterInput,
+  PromptEntry,
+  PromptLibrary,
+  PromptListResult,
+  PromptSaveInput,
+  PromptSaveResult,
+  PromptScope,
+  StoredPrompt,
+}
 
 // ---------------------------------------------------------------------------
 // Settings
@@ -1007,6 +1026,7 @@ export interface EditableContextMenuPayload {
   x: number
   y: number
   isEditable: boolean
+  selectionText: string
   misspelledWord: string
   dictionarySuggestions: string[]
   editFlags: {
@@ -1080,4 +1100,6 @@ export interface AppEvents {
   'liveServer:changed': { servers: LiveServerInfo[] }
   /** Electron emitted a context-menu event over an editable text input or textarea. */
   'context-menu:editable': EditableContextMenuPayload
+  /** Saved prompt library entries changed in the active profile. */
+  'prompts:changed': PromptLibrary
 }

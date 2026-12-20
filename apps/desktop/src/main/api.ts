@@ -29,6 +29,7 @@ import { createLiveServerApi } from './liveServer'
 import { createTerminalApi } from './terminal'
 import { createAgentChatApi } from './agentChat'
 import { createBotsApi } from './bots'
+import { createPromptStore } from './prompts'
 import { createPiBackend } from './piBackend'
 import { broadcast, registerApi } from './rpc'
 import { recordActivityError, setExtendedActivityLog } from './activity'
@@ -84,6 +85,10 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
   const azureAccounts = createAzureAccountStore()
   await applyStoredAzureCredentials(await azureAccounts.list())
   const jiraAccounts = createJiraAccountStore()
+  const prompts = createPromptStore(
+    () => activeProfileDataDir(),
+    (library) => broadcast('prompts:changed', library),
+  )
 
   // Whether every git call reaches the activity log follows the settings, from the first call on.
   setExtendedActivityLog(initialSettings.extendedActivityLog)
@@ -235,6 +240,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     terminal: terminal.api,
     chat: chat.api,
     bots: bots.api,
+    prompts,
     liveServer: liveServer.api,
   }
 

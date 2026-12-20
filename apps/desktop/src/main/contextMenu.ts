@@ -17,6 +17,7 @@ export interface EditableContextMenuSource {
   y: number
   isEditable: boolean
   formControlType: ContextMenuParams['formControlType']
+  selectionText?: string
   misspelledWord: string
   dictionarySuggestions: readonly string[]
   editFlags: Pick<
@@ -41,6 +42,7 @@ export function extractEditableContextMenuParams(
     x: Math.round(params.x / zoom),
     y: Math.round(params.y / zoom),
     isEditable: params.isEditable,
+    selectionText: params.formControlType === 'input-password' ? '' : (params.selectionText ?? ''),
     misspelledWord: allowSpellcheck ? params.misspelledWord : '',
     dictionarySuggestions: allowSpellcheck ? [...params.dictionarySuggestions] : [],
     editFlags: {

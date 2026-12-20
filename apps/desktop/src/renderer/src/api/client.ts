@@ -55,6 +55,7 @@ function createClient(bridge: OpenGitBridge): OpenGitApi {
     terminal: domain('terminal'),
     chat: domain('chat'),
     bots: domain('bots'),
+    prompts: domain('prompts'),
     liveServer: domain('liveServer'),
   } as OpenGitApi
 }

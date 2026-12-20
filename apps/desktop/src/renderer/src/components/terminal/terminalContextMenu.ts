@@ -9,6 +9,8 @@ export interface TerminalContextMenuOptions {
   onPaste: () => void
   onSelectAll: () => void
   onAddToChat?: () => void
+  promptsSubmenu?: MenuItem[]
+  onSaveSelectionAsPrompt?: () => void
   onDeleteLine: () => void
   onClear: () => void
   onToggleMaximize: () => void
@@ -41,6 +43,15 @@ export function buildTerminalContextMenu(options: TerminalContextMenuOptions): M
             label: 'Add to chat',
             onSelect: options.onAddToChat,
           },
+        ]
+      : []),
+    ...(options.promptsSubmenu || (options.hasSelection && options.onSaveSelectionAsPrompt)
+      ? [
+          { type: 'separator' as const },
+          ...(options.promptsSubmenu ? [{ label: 'Prompts', submenu: options.promptsSubmenu }] : []),
+          ...(options.hasSelection && options.onSaveSelectionAsPrompt
+            ? [{ label: 'Save selection as prompt…', onSelect: options.onSaveSelectionAsPrompt }]
+            : []),
         ]
       : []),
     { type: 'separator' },

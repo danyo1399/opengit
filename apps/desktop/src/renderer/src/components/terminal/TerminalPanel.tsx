@@ -6,18 +6,24 @@ import { useEffect, useMemo, useRef, useState, type CSSProperties, type MouseEve
 import { FitAddon } from '@xterm/addon-fit'
 import { Terminal, type ITheme } from '@xterm/xterm'
 import { ChevronDown, Maximize2, Minimize2, Plus, X } from 'lucide-react'
+import { promptsForRepo, terminalPromptPasteText } from '@shared/prompts'
+import { resolveRepoDisplayName } from '@shared/settings'
 import { api } from '@renderer/api/client'
 import { renameAgentSession } from '@renderer/state/actions/agents'
 import { addTerminalSelectionToChat } from '@renderer/state/actions/chatContext'
+import { openPromptDialog } from '@renderer/state/actions/prompts'
 import { addTerminal, closeTerminal, hideTerminal, toggleTerminalMaximized } from '@renderer/state/actions/terminal'
-import { useApp } from '@renderer/state/appStore'
+import { useApp, type Tab } from '@renderer/state/appStore'
+import { usePrompts } from '@renderer/state/promptsStore'
 import { TERMINAL_SHORTCUTS, ZOOM_SHORTCUTS, matchShortcut } from '@renderer/util/shortcuts'
 import { isWorktreeTerminal, useRepo, useRepoStore, type TerminalTab } from '@renderer/state/repoStore'
 import { openMenuAt, useUi } from '@renderer/state/uiStore'
 import { readClipboardText, writeClipboardText } from '@renderer/util/clipboard'
 import { cx } from '@renderer/util/cx'
+import { baseName } from '@renderer/util/format'
 import { log } from '@renderer/util/log'
 import { platform } from '@renderer/util/platform'
+import { buildPromptsSubmenu } from '@renderer/util/promptMenu'
 import { keptTerminal, takeBufferedTerminalOutput, type KeptTerminal } from './keptTerminals'
 import { buildTerminalContextMenu } from './terminalContextMenu'
 import { createTerminalLinks } from './terminalLinks'
@@ -268,7 +274,21 @@ function TerminalView({ tab, onShow }: { tab: TerminalTab; onShow: boolean }) {
     const hasSelection = terminal.hasSelection()
     const selection = hasSelection ? terminal.getSelection() : ''
     const hasSelectedText = selection.trim().length > 0
-    const maximized = store.getState().terminalMaximized
+    const repoState = store.getState()
+    const repoPath = repoState.path
+    const appState = useApp.getState()
+    const commonDir =
+      repoState.info?.commonDir ??
+      appState.tabs.find((item): item is Extract<Tab, { kind: 'repo' }> => item.kind === 'repo' && item.repoPath === repoPath)?.commonDir ??
+      null
+    const repoName = resolveRepoDisplayName(appState.settings.repoAliases, {
+      repoPath,
+      commonDir,
+      commonDirs: appState.repoCommonDirs,
+      fallbackName: repoState.info?.name ?? baseName(repoPath),
+    })
+    const { repo: repoPrompts, profile: profilePrompts } = promptsForRepo(usePrompts.getState(), commonDir)
+    const maximized = repoState.terminalMaximized
     openMenuAt(
       event.clientX,
       event.clientY,
@@ -292,6 +312,28 @@ function TerminalView({ tab, onShow }: { tab: TerminalTab; onShow: boolean }) {
           ? () => {
               const text = terminal.getSelection() || selection
               addTerminalSelectionToChat(store, { title: tab.title, cwd: tab.cwd, selectedText: text })
+            }
+          : undefined,
+        promptsSubmenu: buildPromptsSubmenu({
+          repoPrompts,
+          profilePrompts,
+          onInsert: (entry) => {
+            const pasted = terminalPromptPasteText(entry.body)
+            if (pasted) terminal.paste(pasted)
+            terminal.focus()
+          },
+          onManage: () => useApp.getState().showPreferences('prompts', repoPath),
+        }),
+        onSaveSelectionAsPrompt: hasSelectedText
+          ? () => {
+              const text = terminal.getSelection() || selection
+              void openPromptDialog({
+                mode: 'capture',
+                initialBody: text,
+                defaultScope: 'profile',
+                repoCommonDir: commonDir,
+                repoName,
+              })
             }
           : undefined,
         onDeleteLine: () => {

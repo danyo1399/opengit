@@ -60,6 +60,7 @@ function Field({
           autoFocus={field.autoFocus}
           className={field.mono ? 'og-field--mono' : undefined}
           value={String(value)}
+          error={error}
           onChange={(event) => onChange(field.name, event.target.value)}
         />
       )

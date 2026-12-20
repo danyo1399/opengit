@@ -20,6 +20,7 @@ import { followLink } from '@renderer/state/actions/links'
 import { notifyInitialUpdateState } from '@renderer/state/actions/updater'
 import { useRunningChats } from '@renderer/state/runningAgentsStore'
 import { useBots } from '@renderer/state/botStore'
+import { usePrompts } from '@renderer/state/promptsStore'
 import { toast } from '@renderer/state/uiStore'
 import { baseName } from '@renderer/util/format'
 import { samePath } from '@renderer/util/paths'
@@ -273,6 +274,7 @@ export const useApp = create<AppState>()((set, get) => ({
     agentSessionsBootstrapped = true
     useRunningChats.getState().hydrate(runningChats)
     void useBots.getState().hydrate()
+    void usePrompts.getState().hydrate()
     const liveServers: Record<string, LiveServerInfo> = {}
     for (const server of liveServersList) liveServers[liveServerInstanceKey(server.repoPath, server.root)] = server
     set({ info, settings, recentRepos, workspaces, favorites, profiles, savedAgentSessions, updateState, liveServers })

@@ -652,3 +652,78 @@
   min-height: 92px;
   resize: vertical;
 }
+
+/* Reusable prompt library in Preferences › Prompts. */
+.og-prompts-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 10px;
+}
+
+.og-prompts-header .og-field {
+  min-width: 180px;
+  max-width: 280px;
+}
+
+.og-prompts-repo-name {
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.og-prompts-list {
+  display: flex;
+  flex-direction: column;
+  margin-top: 8px;
+  border-top: 1px solid var(--border-soft);
+}
+
+.og-prompt-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.og-prompt-row__main {
+  flex: 1;
+  min-width: 0;
+}
+
+.og-prompt-row__label {
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+  color: var(--text-strong);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.og-prompt-row__preview {
+  margin-top: 3px;
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+  white-space: pre-wrap;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+
+.og-prompt-row__actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+}
+
+.og-prompts-empty {
+  margin-top: 10px;
+  padding: 12px 0;
+  font-size: var(--font-size-sm);
+  border-top: 1px solid var(--border-soft);
+}

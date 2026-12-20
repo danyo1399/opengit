@@ -1,8 +1,18 @@
 import type { EditableContextMenuPayload, TextEditCommand } from '@shared/types'
+import { promptsForRepo } from '@shared/prompts'
+import { resolveRepoDisplayName } from '@shared/settings'
 import { api } from '@renderer/api/client'
+import { useApp, type Tab } from '@renderer/state/appStore'
+import { openPromptDialog } from '@renderer/state/actions/prompts'
+import { usePrompts } from '@renderer/state/promptsStore'
 import { openMenuAt, type MenuItem } from '@renderer/state/uiStore'
 import { shortcutLabel } from '@renderer/ui/Misc'
 import { platform } from '@renderer/util/platform'
+import {
+  buildPromptsSubmenu,
+  captureEditableSelection,
+  insertTextIntoEditableTarget,
+} from '@renderer/util/promptMenu'
 
 const TEXT_INPUT_TYPES: ReadonlySet<string> = new Set([
   '',
@@ -46,6 +56,8 @@ export interface EditableContextMenuActions {
   replaceMisspelling: (word: string) => void
   addWordToDictionary: (word: string) => void
   editCommand: (command: TextEditCommand) => void
+  promptsSubmenu?: MenuItem[]
+  onSaveSelectionAsPrompt?: () => void
 }
 
 /** Build the custom menu items for an editable text field, including spellcheck suggestions when present. */
@@ -106,6 +118,21 @@ export function buildEditableContextMenu(
     },
   )
 
+  const showPrompts = payload.isEditable && Boolean(actions.promptsSubmenu)
+  const showSaveSelection = Boolean(actions.onSaveSelectionAsPrompt)
+  if (showPrompts || showSaveSelection) {
+    items.push({ type: 'separator' })
+    if (showPrompts) {
+      items.push({ label: 'Prompts', submenu: actions.promptsSubmenu })
+    }
+    if (showSaveSelection) {
+      items.push({
+        label: 'Save selection as prompt…',
+        onSelect: actions.onSaveSelectionAsPrompt,
+      })
+    }
+  }
+
   return items
 }
 
@@ -146,6 +173,20 @@ export function installEditableContextMenu(): () => void {
       }
     }
 
+    const selection = captureEditableSelection(target, payload.selectionText)
+    const appState = useApp.getState()
+    const activeTab = appState.tabs.find((tab): tab is Extract<Tab, { kind: 'repo' }> => tab.kind === 'repo' && tab.id === appState.activeTabId)
+    const repoCommonDir = activeTab?.commonDir ?? null
+    const repoPath = activeTab?.repoPath ?? null
+    const repoName = activeTab
+      ? resolveRepoDisplayName(appState.settings.repoAliases, {
+          repoPath: activeTab.repoPath,
+          commonDir: activeTab.commonDir,
+          commonDirs: appState.repoCommonDirs,
+          fallbackName: activeTab.name,
+        })
+      : null
+
     const actions: EditableContextMenuActions = {
       replaceMisspelling: (word) => {
         ensureFocus()
@@ -159,6 +200,34 @@ export function installEditableContextMenu(): () => void {
         ensureFocus()
         void api.app.editCommand(command)
       },
+    }
+
+    if (!selection.isPassword) {
+      if (payload.isEditable) {
+        const { repo: repoPrompts, profile: profilePrompts } = promptsForRepo(usePrompts.getState(), repoCommonDir)
+        actions.promptsSubmenu = buildPromptsSubmenu({
+          repoPrompts,
+          profilePrompts,
+          onInsert: (entry) => {
+            insertTextIntoEditableTarget(target, entry.body, selection.snapshot)
+          },
+          onManage: () => {
+            useApp.getState().showPreferences('prompts', repoPath ?? undefined)
+          },
+        })
+      }
+      if (selection.selectedText.trim().length > 0) {
+        const capturedText = selection.selectedText
+        actions.onSaveSelectionAsPrompt = () => {
+          void openPromptDialog({
+            mode: 'capture',
+            initialBody: capturedText,
+            defaultScope: 'profile',
+            repoCommonDir,
+            repoName,
+          })
+        }
+      }
     }
 
     openMenuAt(x, y, buildEditableContextMenu(payload, actions, platform()), target)

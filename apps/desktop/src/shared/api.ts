@@ -151,6 +151,7 @@ import type { ActivityEntry, ActivityScope } from './activity'
 import type { SystemNotificationInput } from './notifications'
 import type { SettingsPatch } from './settings'
 import type { Profile, ProfileInput, ProfileList, ProfilePatch } from './profiles'
+import type { PromptLibrary, PromptListResult, PromptSaveInput, PromptSaveResult } from './prompts'
 
 export interface OpenTerminalOptions {
   /** Shell command to execute once the terminal opens in `repoPath` (e.g. starting an AI coding agent). */
@@ -901,6 +902,16 @@ export interface LiveServerApi {
   releasePreview(repoPath: string): Promise<void>
 }
 
+/** Reusable prompt library scoped to the active profile or a repository commonDir. */
+export interface PromptsApi {
+  /** Return the full active-profile prompt library, plus `repo` filtered to `repoCommonDir` when provided. */
+  list(repoCommonDir?: string | null): Promise<PromptListResult>
+  /** Create or update a prompt entry at profile or repository scope. */
+  save(input: PromptSaveInput): Promise<PromptSaveResult>
+  /** Delete a prompt entry by id from whichever scope holds it. */
+  delete(id: string): Promise<PromptLibrary>
+}
+
 export interface OpenGitApi {
   app: AppApi
   repo: RepoApi
@@ -915,6 +926,7 @@ export interface OpenGitApi {
   terminal: TerminalApi
   chat: AgentChatApi
   bots: BotsApi
+  prompts: PromptsApi
   liveServer: LiveServerApi
 }
 

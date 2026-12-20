@@ -38,10 +38,11 @@ import { editProfile, newProfile, openProfileWindow, removeProfile, switchProfil
 import { checkForUpdatesNow, latestReleaseUrl, openLatestRelease, promptUpdateAction, setAutoUpdateEnabled, setReceiveReleaseCandidatesEnabled } from '@renderer/state/actions/updater'
 import { AgentPluginList, PLUGINS_HINT } from '@renderer/panels/AgentPlugins'
 import { AiPreferences } from '@renderer/panels/AiPreferences'
+import { PromptsPreferences } from '@renderer/panels/PromptsPreferences'
 import { AboutContent } from '@renderer/shell/AboutContent'
 import '../styles/preferences.css'
 
-type SectionId = 'general' | 'profiles' | 'graph' | 'diffs' | 'git' | 'tools' | 'config' | 'hooks' | 'lfs' | 'gitflow' | 'conflict-prevention' | 'signing' | 'github' | 'azure' | 'jira' | 'ssh' | 'ai' | 'agents' | 'workspaces' | 'preview' | 'about'
+type SectionId = 'general' | 'profiles' | 'graph' | 'diffs' | 'git' | 'tools' | 'config' | 'hooks' | 'lfs' | 'gitflow' | 'conflict-prevention' | 'signing' | 'github' | 'azure' | 'jira' | 'ssh' | 'ai' | 'agents' | 'prompts' | 'workspaces' | 'preview' | 'about'
 
 /** Sections marked `repo` act on the selected or most recently opened repository. */
 const NAV: { id: SectionId; label: string; repo?: boolean }[] = [
@@ -63,6 +64,7 @@ const NAV: { id: SectionId; label: string; repo?: boolean }[] = [
   { id: 'ssh', label: 'SSH' },
   { id: 'ai', label: 'AI' },
   { id: 'agents', label: 'Agents' },
+  { id: 'prompts', label: 'Prompts' },
   { id: 'workspaces', label: 'Workspaces' },
   { id: 'preview', label: 'Preview features' },
   { id: 'about', label: 'About' },
@@ -2458,6 +2460,9 @@ export function PreferencesView() {
         break
       case 'agents':
         content = <AgentsSection repoPath={repoPath} />
+        break
+      case 'prompts':
+        content = <PromptsPreferences repoPath={repoPath} repoCommonDir={repoTab?.commonDir} />
         break
       case 'workspaces':
         content = <WorkspacesSection />

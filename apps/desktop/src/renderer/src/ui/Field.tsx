@@ -73,6 +73,7 @@ export function TextField({ label, hint, error, mono, pick, className, id, ...re
 interface TextAreaProps extends TextareaHTMLAttributes<HTMLTextAreaElement> {
   label?: string
   hint?: ReactNode
+  error?: string
   mono?: boolean
 }
 
@@ -120,16 +121,16 @@ function fitTextAreaHeight(element: HTMLTextAreaElement) {
 }
 
 /** A labelled multi-line input that grows with its content. */
-export function TextArea({ label, hint, mono, className, id, rows, onInput, ...rest }: TextAreaProps) {
+export function TextArea({ label, hint, error, mono, className, id, rows, onInput, ...rest }: TextAreaProps) {
   const autoId = useId()
   const ref = useRef<HTMLTextAreaElement | null>(null)
 
-  // Fit the content on mount and whenever value, rows, label, or hint changes.
+  // Fit the content on mount and whenever value, rows, label, error, or hint changes.
   useLayoutEffect(() => {
     const element = ref.current
     if (!element) return
     fitTextAreaHeight(element)
-  }, [rest.value, rows, label, hint])
+  }, [rest.value, rows, label, hint, error])
 
   useEffect(() => {
     const element = ref.current
@@ -155,7 +156,8 @@ export function TextArea({ label, hint, mono, className, id, rows, onInput, ...r
       <textarea
         ref={ref}
         id={id ?? autoId}
-        className={cx('og-textarea', mono && 'og-textarea--mono')}
+        className={cx('og-textarea', mono && 'og-textarea--mono', error && 'og-input--invalid')}
+        aria-invalid={error ? true : undefined}
         rows={rows}
         onInput={(event) => {
           if (rest.value === undefined) fitTextAreaHeight(event.currentTarget)
@@ -163,7 +165,7 @@ export function TextArea({ label, hint, mono, className, id, rows, onInput, ...r
         }}
         {...rest}
       />
-      {hint && <div className="og-hint">{hint}</div>}
+      {error ? <div className="og-error-text">{error}</div> : hint ? <div className="og-hint">{hint}</div> : null}
     </div>
   )
 }

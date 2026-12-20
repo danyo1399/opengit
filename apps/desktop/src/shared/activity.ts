@@ -49,10 +49,10 @@ function named(args: readonly unknown[], at: number): string {
   if (typeof value === 'string') return value
   if (value && typeof value === 'object') {
     const record = value as Record<string, unknown>
-    for (const key of ['ref', 'name', 'branch', 'remote', 'path', 'onto', 'kind']) {
+    for (const key of ['ref', 'name', 'branch', 'remote', 'path', 'onto', 'kind', 'label']) {
       if (typeof record[key] === 'string') return record[key] as string
     }
-    for (const key of ['message', 'url']) {
+    for (const key of ['message', 'url', 'body']) {
       if (typeof record[key] === 'string') return firstLine(record[key] as string)
     }
   }
@@ -71,6 +71,7 @@ const SERVICE_NAMES: Readonly<Record<string, string>> = {
   ai: 'AI',
   chat: 'Agent chat',
   bots: 'Bots',
+  prompts: 'Prompts',
   terminal: 'Terminal',
   repo: 'Repository',
   app: 'App',
@@ -190,6 +191,10 @@ export function describeCall(method: string, args: readonly unknown[], extended:
       const root = typeof args[1] === 'string' && args[1].trim() ? args[1].trim() : ''
       return { scope: 'repository', label: 'Live Server: Stop', detail: root ? `${repo} (${root})` : repo }
     }
+    case 'prompts.save':
+      return { scope: 'application', label: 'Prompt saved', detail: named(args, 0) }
+    case 'prompts.delete':
+      return { scope: 'application', label: 'Prompt deleted', detail: '' }
     default:
       return null
   }
