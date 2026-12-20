@@ -2,7 +2,7 @@
 status: implemented
 tags: ["#agents", "#menu", "#preferences", "#profiles", "#worktrees", "#ux"]
 created: 2026-12-20
-updated: 2026-12-20
+updated: 2026-12-21
 related: [docs/specs/repository-aliases.md, docs/specs/repository-context-menu.md]
 ---
 
@@ -37,7 +37,7 @@ A profile- and repository-scoped prompt library lets users save prompts once, ke
 - **FR-2** — Users must be able to create, edit (including changing scope between profile and current repository), and delete both profile-scoped and repository-scoped prompts.
 - **FR-3** — Profile-scoped prompts must be available across all repositories while that profile is active, and must remain isolated from other profiles.
 - **FR-4** — Repository-scoped prompts must be keyed by the repository's canonical Git common directory so all linked worktrees share the same prompts while other repositories do not see them.
-- **FR-5** — The right-click context menu for editable text fields (including the agent chat composer) and active terminals must include a `Prompts` submenu ordered as: repository prompts, separator (when both groups are non-empty), profile prompts, separator, and `Manage prompts…`.
+- **FR-5** — The right-click context menu for editable text fields (including the agent chat composer) and active terminals must include a `Prompts` submenu item that displays a visible submenu indicator (such as a right chevron) alongside its label and opens a submenu ordered as: repository prompts, separator (when both groups are non-empty), profile prompts, separator, and `Manage prompts…`.
 - **FR-6** — When neither scope has any saved prompts, the `Prompts` submenu must show a disabled `No saved prompts` placeholder followed by a separator and `Manage prompts…`.
 - **FR-7** — Typing while the `Prompts` submenu is open must filter its items with match highlighting using the existing menu engine without leaking keystrokes into the underlying field or terminal.
 - **FR-8** — Selecting a prompt in an editable field must insert its body at the caret, replacing any active selection, without submitting the enclosing form.
@@ -76,7 +76,7 @@ A profile- and repository-scoped prompt library lets users save prompts once, ke
 | FR-2 | Unit test (create, edit in-place, move scope, delete) and Electron E2E test (CRUD in Preferences › Prompts) |
 | FR-3 | Electron E2E test (profile prompt appears across repositories in default profile and is absent in another profile) |
 | FR-4 | Unit test (normalized common-dir lookup) and Electron E2E test (linked worktree sees repo prompts; second repository does not) |
-| FR-5 | Unit test (submenu ordering and separators) and Electron E2E test (Agent Chat and terminal context menus) |
+| FR-5 | Unit test (submenu ordering and separators) and Electron E2E test (visible submenu indicator and submenu ordering in Agent Chat and terminal context menus) |
 | FR-6 | Unit test (`No saved prompts` placeholder and `Manage prompts…` footer) |
 | FR-7 | Unit test (filter matching and highlight indices) and Electron E2E test (typing inside submenu highlights match and inserts on Enter) |
 | FR-8 | Unit test (caret insertion and selection replacement with `input` event) and Electron E2E test (composer insert/replace with zero model requests) |

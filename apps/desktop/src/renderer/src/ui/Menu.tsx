@@ -235,7 +235,11 @@ function MenuItemRow({
         </span>
         <span className="og-menu__item-label">{renderHighlightedLabel(item.label, matches)}</span>
         {item.shortcut && <span className="og-menu__shortcut">{item.shortcut}</span>}
-        {hasSubmenu && <ChevronRight className="og-menu__arrow" aria-hidden />}
+        {hasSubmenu && (
+          <span className="og-menu__arrow" aria-hidden>
+            <ChevronRight />
+          </span>
+        )}
       </button>
       {hasSubmenu && !item.disabled && isActive && ref.current && (
         <MenuList

@@ -101,6 +101,28 @@ async function openPromptsSubmenu(page: Page, target: Locator, openMenu?: () => 
   const rootMenu = page.getByRole('menu').first()
   await rootMenu.waitFor()
   const promptsItem = rootMenu.getByRole('menuitem', { name: 'Prompts', exact: true })
+  expect(await promptsItem.getAttribute('aria-haspopup')).toBe('true')
+  const indicator = await promptsItem.evaluate((el) => {
+    const label = el.querySelector('.og-menu__item-label')
+    const svg = el.querySelector('.og-menu__arrow svg')
+    if (!label || !svg) return null
+    const labelRect = label.getBoundingClientRect()
+    const rect = svg.getBoundingClientRect()
+    const style = getComputedStyle(svg)
+    const contentWidth = rect.width - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight)
+    const contentHeight = rect.height - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom)
+    return {
+      visible: style.display !== 'none' && style.visibility !== 'hidden',
+      contentWidth,
+      contentHeight,
+      isRightOfLabel: rect.left >= labelRect.right,
+    }
+  })
+  expect(indicator).not.toBeNull()
+  expect(indicator!.visible).toBe(true)
+  expect(indicator!.contentWidth).toBeGreaterThanOrEqual(10)
+  expect(indicator!.contentHeight).toBeGreaterThanOrEqual(10)
+  expect(indicator!.isRightOfLabel).toBe(true)
   await promptsItem.click()
   const menus = page.getByRole('menu')
   await expect.poll(() => menus.count()).toBe(2)

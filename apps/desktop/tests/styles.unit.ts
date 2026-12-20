@@ -149,3 +149,21 @@ describe('worktree card styles', () => {
     expect(selectedBlock).toContain('border-color: var(--accent)')
   })
 })
+
+describe('menu styles', () => {
+  const uiCss = readFileSync(join(import.meta.dirname, '..', 'src', 'renderer', 'src', 'styles', 'ui.css'), 'utf8')
+
+  it('sizes the submenu chevron svg separately from its padded wrapper so border-box cannot collapse it', () => {
+    const arrowMatch = uiCss.match(/^\.og-menu__arrow \{[^}]*\}/m)
+    expect(arrowMatch).not.toBeNull()
+    const arrowBlock = arrowMatch![0]
+    expect(arrowBlock).toContain('flex: none;')
+    expect(arrowBlock).not.toMatch(/^\s*width\s*:/m)
+
+    const svgMatch = uiCss.match(/^\.og-menu__arrow svg \{[^}]*\}/m)
+    expect(svgMatch).not.toBeNull()
+    const svgBlock = svgMatch![0]
+    expect(svgBlock).toContain('width: 12px;')
+    expect(svgBlock).toContain('height: 12px;')
+  })
+})
