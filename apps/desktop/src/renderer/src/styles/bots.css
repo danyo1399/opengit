@@ -213,6 +213,22 @@
   background: var(--accent);
 }
 
+.og-bots__unread-badge {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #ffffff;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+}
+
 .og-bots__row-hover-actions {
   position: absolute;
   right: 8px;
@@ -292,6 +308,20 @@
   justify-content: flex-start;
 }
 
+.og-bots__row--origin-bot {
+  justify-content: flex-start;
+  align-items: flex-end;
+}
+
+.og-bots__row--origin-system {
+  justify-content: center;
+}
+
+.og-bots__origin-avatar {
+  display: inline-flex;
+  flex: none;
+}
+
 .og-bots__row--highlight {
   background: color-mix(in srgb, var(--accent) 18%, transparent);
 }
@@ -313,6 +343,52 @@
   background: var(--accent-soft);
   border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
   border-bottom-right-radius: 4px;
+}
+
+.og-bots__bubble--origin-bot {
+  color: var(--text);
+  background: color-mix(in srgb, var(--og-origin-color, var(--accent)) 10%, var(--bg-panel));
+  border: 1px solid color-mix(in srgb, var(--og-origin-color, var(--accent)) 32%, var(--border-soft));
+  border-left: 3px solid var(--og-origin-color, var(--accent));
+  border-bottom-left-radius: 4px;
+}
+
+.og-bots__bubble--origin-system {
+  width: 100%;
+  max-width: 96%;
+  color: var(--text-muted);
+  background: color-mix(in srgb, var(--bg-raised) 85%, transparent);
+  border: 1px dashed var(--border);
+  border-radius: 8px;
+}
+
+.og-bots__origin-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+  color: var(--og-origin-color, var(--accent));
+}
+
+.og-bots__origin-header--system {
+  color: var(--text-strong);
+}
+
+.og-bots__origin-icon {
+  width: 13px;
+  height: 13px;
+  flex: none;
+  color: var(--text-muted);
+}
+
+.og-bots__origin-hop {
+  font-size: 10px;
+  font-weight: 500;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--bg-panel) 80%, transparent);
+  color: var(--text-faint);
 }
 
 .og-bots__bubble--bot {
@@ -375,7 +451,9 @@
   left: 6px;
 }
 
-.og-bots__bubble--bot .og-bots__bubble-actions {
+.og-bots__bubble--bot .og-bots__bubble-actions,
+.og-bots__bubble--origin-bot .og-bots__bubble-actions,
+.og-bots__bubble--origin-system .og-bots__bubble-actions {
   right: 6px;
 }
 

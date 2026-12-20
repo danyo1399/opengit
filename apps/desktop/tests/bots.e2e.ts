@@ -905,4 +905,405 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     await page.getByTestId('bot-input').press('Enter')
     await page.getByTestId('bot-message-assistant').filter({ hasText: 'SAFE-HOME-CONTENT-77' }).waitFor()
   })
+
+  test('delivers message_bot headless across two fake AI endpoints with origin attribution, system-origin styling, unread badges, and notification', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# bot-to-bot demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+    })
+    const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-bots-b2b-e2e-'))
+    cleanups.push(() => fs.rm(userDataDir, { recursive: true, force: true }))
+
+    let botBId = ''
+    let botAToolReply = ''
+    const endpointA = await startMultiTurnAi((req) => {
+      const last = req.messages.at(-1)
+      if (last?.role === 'tool') {
+        botAToolReply = last.text
+        return 'Handed off the brief to Reviewer.'
+      }
+      if (req.lastUser.includes('Delegate to Reviewer')) {
+        return {
+          type: 'tool_call',
+          id: 'call-msg-b',
+          name: 'message_bot',
+          args: { botId: botBId, text: 'Please inspect the release checklist.' },
+        }
+      }
+      return 'Architect idle reply.'
+    })
+    cleanups.push(() => endpointA.close())
+
+    const endpointB = await startMultiTurnAi((req) => {
+      if (req.lastUser.includes('Please inspect the release checklist.')) {
+        return 'Checklist reviewed headless: all green.'
+      }
+      if (req.lastUser.includes('Disk usage reached 90%')) {
+        return 'Acknowledged monitor alert.'
+      }
+      return 'Reviewer idle reply.'
+    })
+    cleanups.push(() => endpointB.close())
+
+    app = await launchApp({ openPath: fixture.dir, userDataDir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+
+    // Configure two separate AI providers, one for each bot.
+    const saved = await page.evaluate(
+      (cfg: { urlA: string; urlB: string; key: string }) =>
+        window.opengit.invoke('app.updateSettings', [
+          {
+            ai: {
+              providers: [
+                {
+                  id: 'bot-a-ai',
+                  name: 'Bot A AI',
+                  kind: 'custom',
+                  enabled: true,
+                  api: 'openai-completions',
+                  baseUrl: cfg.urlA,
+                  apiKey: cfg.key,
+                  models: [{ id: 'model-a', name: 'Model A', images: false }],
+                },
+                {
+                  id: 'bot-b-ai',
+                  name: 'Bot B AI',
+                  kind: 'custom',
+                  enabled: true,
+                  api: 'openai-completions',
+                  baseUrl: cfg.urlB,
+                  apiKey: cfg.key,
+                  models: [{ id: 'model-b', name: 'Model B', images: false }],
+                },
+              ],
+              defaultModel: { provider: 'bot-a-ai', id: 'model-a' },
+              chatModel: null,
+            },
+          },
+        ]) as Promise<unknown>,
+      { urlA: endpointA.url, urlB: endpointB.url, key: AI_KEY },
+    )
+    expect(saved).toMatchObject({ ok: true })
+
+    // Create Bot A and Bot B via IPC with NO Bots pane open.
+    const createdA = (await page.evaluate(() =>
+      window.opengit.invoke('bots.create', [
+        {
+          name: 'Architect',
+          instructions: 'Coordinate tasks with peers.',
+          model: { provider: 'bot-a-ai', id: 'model-a' },
+        },
+      ]),
+    )) as { ok: boolean; value: { id: string } }
+    expect(createdA.ok).toBe(true)
+    const botAId = createdA.value.id
+
+    const createdB = (await page.evaluate(() =>
+      window.opengit.invoke('bots.create', [
+        {
+          name: 'Reviewer',
+          instructions: 'Review checklists concisely.',
+          model: { provider: 'bot-b-ai', id: 'model-b' },
+        },
+      ]),
+    )) as { ok: boolean; value: { id: string } }
+    expect(createdB.ok).toBe(true)
+    botBId = createdB.value.id
+
+    expect(await page.getByTestId('bots-panel').count()).toBe(0)
+
+    // Trigger Bot A headless -> calls message_bot(botBId, ...) -> Bot B wakes & replies headless.
+    const promptRes = (await page.evaluate(
+      (id: string) => window.opengit.invoke('bots.prompt', [id, 'Delegate to Reviewer']),
+      botAId,
+    )) as { ok: boolean }
+    expect(promptRes.ok).toBe(true)
+
+    await expect.poll(() => endpointB.requests.length, { timeout: 15_000 }).toBeGreaterThanOrEqual(1)
+    expect(endpointB.requests[0].lastUser).toContain('Please inspect the release checklist.')
+    expect(endpointB.requests[0].system).toContain('Active turn: replying to a bot-origin message')
+    await expect.poll(() => botAToolReply, { timeout: 15_000 }).toContain('delivered and woke the target bot')
+
+    // Verify SQLite persistence of origin & chain metadata and Bot B's reply.
+    const sqlite = require('node:sqlite') as { DatabaseSync: new (file: string) => { prepare: (sql: string) => { all: (...args: unknown[]) => Array<Record<string, unknown>> }; close: () => void } }
+    await expect
+      .poll(
+        () => {
+          const db = new sqlite.DatabaseSync(path.join(userDataDir, 'bots.sqlite'))
+          try {
+            const rows = db.prepare('SELECT role, kind, payload FROM bot_messages WHERE bot_id = ? ORDER BY id ASC').all(botBId)
+            return rows.some((r) => r.role === 'assistant' && String(r.payload).includes('Checklist reviewed headless'))
+          } finally {
+            db.close()
+          }
+        },
+        { timeout: 15_000 },
+      )
+      .toBe(true)
+
+    const verifyDb = new sqlite.DatabaseSync(path.join(userDataDir, 'bots.sqlite'))
+    try {
+      const bRows = verifyDb.prepare('SELECT role, kind, payload FROM bot_messages WHERE bot_id = ? ORDER BY id ASC').all(botBId)
+      const firstPayload = JSON.parse(String(bRows[0].payload)) as {
+        origin?: { kind: string; botId?: string; botName?: string }
+        chain?: { hops: number; path: string[] }
+        text?: string
+      }
+      expect(firstPayload.text).toBe('Please inspect the release checklist.')
+      expect(firstPayload.origin).toMatchObject({ kind: 'bot', botId: botAId, botName: 'Architect' })
+      expect(firstPayload.chain?.hops).toBe(1)
+      expect(firstPayload.chain?.path).toEqual([botAId, botBId])
+    } finally {
+      verifyDb.close()
+    }
+
+    // Verify toolbar Bots unread badge and notification bell entry while pane is still closed.
+    await expect.poll(() => page.getByTestId('toolbar-bots-badge').getAttribute('data-badge'), { timeout: 15_000 }).toBe('unread')
+    await expect.poll(() => page.getByTestId('notification-badge').count(), { timeout: 15_000 }).toBeGreaterThanOrEqual(1)
+    await page.getByTestId('notification-bell').click()
+    await page.getByTestId('notification-popover').getByText(/Reviewer replied/).waitFor()
+    await page.getByTestId('notification-bell').click()
+
+    // Open Bots pane -> verify unread badge on Reviewer row -> open Reviewer -> verify "from Architect" & avatar.
+    await page.getByTestId('toolbar-bots').click()
+    const reviewerRow = page.locator(`[data-testid="bot-row"][data-bot-id="${botBId}"]`)
+    await reviewerRow.waitFor()
+    await reviewerRow.getByTestId('bot-unread-badge').waitFor()
+    await reviewerRow.click()
+
+    const inboundBubble = page.getByTestId('bot-message-user').first()
+    await inboundBubble.waitFor()
+    expect(await inboundBubble.getAttribute('data-origin')).toBe('bot')
+    expect(await inboundBubble.getByTestId('bot-message-origin').textContent()).toContain('from Architect')
+    expect(await inboundBubble.getByTestId('bot-origin-avatar').textContent()).toContain('AR')
+    await page.getByTestId('bot-message-assistant').filter({ hasText: 'Checklist reviewed headless: all green.' }).waitFor()
+
+    // Send a system-origin message and verify distinct system styling.
+    const sysRes = (await page.evaluate(
+      (id: string) =>
+        window.opengit.invoke('bots.prompt', [
+          id,
+          'Disk usage reached 90%',
+          { origin: { kind: 'system', source: 'monitor', label: 'Monitor' } },
+        ]),
+      botBId,
+    )) as { ok: boolean }
+    expect(sysRes.ok).toBe(true)
+
+    const systemBubble = page.getByTestId('bot-message-system')
+    await systemBubble.waitFor()
+    expect(await systemBubble.getAttribute('data-origin')).toBe('system')
+    expect(await systemBubble.getByTestId('bot-message-origin').textContent()).toContain('System · Monitor')
+    expect(await systemBubble.textContent()).toContain('Disk usage reached 90%')
+  })
+
+  test('enforces the 5-hop depth cap on bot-to-bot message chains', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# depth cap demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+    })
+    const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-bots-depth-e2e-'))
+    cleanups.push(() => fs.rm(userDataDir, { recursive: true, force: true }))
+
+    const relayIds: string[] = []
+    let hop5Refusal = ''
+    let relay6Seen = false
+
+    const endpoint = await startMultiTurnAi((req) => {
+      const last = req.messages.at(-1)
+      if (last?.role === 'tool') {
+        if (last.text.toLowerCase().includes('depth')) {
+          hop5Refusal = last.text
+        }
+        return 'Relay step complete.'
+      }
+      const match = /RELAY:(\d+)/.exec(req.lastUser)
+      if (match) {
+        const idx = Number(match[1])
+        if (idx === 6) relay6Seen = true
+        if (idx < 6 && relayIds[idx + 1]) {
+          return {
+            type: 'tool_call',
+            id: `relay-call-${idx}`,
+            name: 'message_bot',
+            args: { botId: relayIds[idx + 1], text: `RELAY:${idx + 1}` },
+          }
+        }
+      }
+      return 'Relay stopped.'
+    })
+    cleanups.push(() => endpoint.close())
+
+    app = await launchApp({ openPath: fixture.dir, userDataDir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await configureAi(page, endpoint.url, 'stand-in', 'openai', AI_KEY)
+
+    for (let i = 0; i <= 6; i++) {
+      const created = (await page.evaluate(
+        (name: string) =>
+          window.opengit.invoke('bots.create', [{ name, instructions: 'Relay messages.' }]),
+        `Relay ${i}`,
+      )) as { ok: boolean; value: { id: string } }
+      expect(created.ok).toBe(true)
+      relayIds.push(created.value.id)
+    }
+
+    await page.evaluate((id: string) => window.opengit.invoke('bots.prompt', [id, 'RELAY:0']), relayIds[0])
+    await expect.poll(() => hop5Refusal, { timeout: 20_000 }).toMatch(/depth limit|maximum chain depth/i)
+
+    // Relay 6 must never receive any message or wake up.
+    expect(relay6Seen).toBe(false)
+    const sqlite = require('node:sqlite') as { DatabaseSync: new (file: string) => { prepare: (sql: string) => { all: (...args: unknown[]) => Array<Record<string, unknown>> }; close: () => void } }
+    const db = new sqlite.DatabaseSync(path.join(userDataDir, 'bots.sqlite'))
+    try {
+      const relay5Msgs = db.prepare('SELECT payload FROM bot_messages WHERE bot_id = ? ORDER BY id ASC').all(relayIds[5])
+      const relay5Inbound = JSON.parse(String(relay5Msgs[0].payload)) as { chain?: { hops: number } }
+      expect(relay5Inbound.chain?.hops).toBe(5)
+      const relay6Msgs = db.prepare('SELECT id FROM bot_messages WHERE bot_id = ?').all(relayIds[6])
+      expect(relay6Msgs).toHaveLength(0)
+    } finally {
+      db.close()
+    }
+  })
+
+  test('terminates would-be ping-pong chains via reply discipline and cycle detection', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# ping-pong demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+    })
+    const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-bots-pingpong-e2e-'))
+    cleanups.push(() => fs.rm(userDataDir, { recursive: true, force: true }))
+
+    let pingId = ''
+    let pongId = ''
+    let cycleRefusal = ''
+    let disciplinedPongReplies = 0
+    let pingForceTurns = 0
+
+    const endpointPing = await startMultiTurnAi((req) => {
+      const last = req.messages.at(-1)
+      if (last?.role === 'tool') {
+        if (last.text.toLowerCase().includes('cycle')) {
+          cycleRefusal = last.text
+        }
+        return 'Ping turn finished.'
+      }
+      if (req.lastUser.includes('START_DISCIPLINED')) {
+        return {
+          type: 'tool_call',
+          id: 'ping-disc-1',
+          name: 'message_bot',
+          args: { botId: pongId, text: 'DISCIPLINED_PING' },
+        }
+      }
+      if (req.lastUser.includes('FORCE_LOOP')) {
+        pingForceTurns++
+        return {
+          type: 'tool_call',
+          id: `ping-force-${pingForceTurns}`,
+          name: 'message_bot',
+          args: { botId: pongId, text: 'FORCE_LOOP' },
+        }
+      }
+      return 'Ping idle.'
+    })
+    cleanups.push(() => endpointPing.close())
+
+    const endpointPong = await startMultiTurnAi((req) => {
+      const last = req.messages.at(-1)
+      if (last?.role === 'tool') {
+        return 'Pong turn finished.'
+      }
+      // Part 1: Reply discipline — obey the system prompt instruction and answer once.
+      if (req.lastUser.includes('DISCIPLINED_PING')) {
+        if (req.system.includes('Answer once directly') && req.system.includes('Do NOT call `message_bot`')) {
+          disciplinedPongReplies++
+          return 'Answering once without bouncing back.'
+        }
+        return {
+          type: 'tool_call',
+          id: 'pong-disc-loop',
+          name: 'message_bot',
+          args: { botId: pingId, text: 'DISCIPLINED_PING' },
+        }
+      }
+      // Part 2: Adversarial loop — ignore reply discipline; cycle guard must break Ping->Pong->Ping->Pong.
+      if (req.lastUser.includes('FORCE_LOOP')) {
+        return {
+          type: 'tool_call',
+          id: 'pong-force-reply',
+          name: 'message_bot',
+          args: { botId: pingId, text: 'FORCE_LOOP' },
+        }
+      }
+      return 'Pong idle.'
+    })
+    cleanups.push(() => endpointPong.close())
+
+    app = await launchApp({ openPath: fixture.dir, userDataDir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+
+    const saved = await page.evaluate(
+      (cfg: { urlPing: string; urlPong: string; key: string }) =>
+        window.opengit.invoke('app.updateSettings', [
+          {
+            ai: {
+              providers: [
+                {
+                  id: 'ping-ai',
+                  name: 'Ping AI',
+                  kind: 'custom',
+                  enabled: true,
+                  api: 'openai-completions',
+                  baseUrl: cfg.urlPing,
+                  apiKey: cfg.key,
+                  models: [{ id: 'ping-model', name: 'Ping Model', images: false }],
+                },
+                {
+                  id: 'pong-ai',
+                  name: 'Pong AI',
+                  kind: 'custom',
+                  enabled: true,
+                  api: 'openai-completions',
+                  baseUrl: cfg.urlPong,
+                  apiKey: cfg.key,
+                  models: [{ id: 'pong-model', name: 'Pong Model', images: false }],
+                },
+              ],
+              defaultModel: { provider: 'ping-ai', id: 'ping-model' },
+              chatModel: null,
+            },
+          },
+        ]) as Promise<unknown>,
+      { urlPing: endpointPing.url, urlPong: endpointPong.url, key: AI_KEY },
+    )
+    expect(saved).toMatchObject({ ok: true })
+
+    const createdPing = (await page.evaluate(() =>
+      window.opengit.invoke('bots.create', [
+        { name: 'Ping', instructions: 'Talk to Pong.', model: { provider: 'ping-ai', id: 'ping-model' } },
+      ]),
+    )) as { ok: boolean; value: { id: string } }
+    const createdPong = (await page.evaluate(() =>
+      window.opengit.invoke('bots.create', [
+        { name: 'Pong', instructions: 'Talk to Ping.', model: { provider: 'pong-ai', id: 'pong-model' } },
+      ]),
+    )) as { ok: boolean; value: { id: string } }
+    pingId = createdPing.value.id
+    pongId = createdPong.value.id
+
+    // Part 1: reply discipline stops the chain after 1 hop.
+    await page.evaluate((id: string) => window.opengit.invoke('bots.prompt', [id, 'START_DISCIPLINED']), pingId)
+    await expect.poll(() => disciplinedPongReplies, { timeout: 15_000 }).toBe(1)
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    expect(endpointPing.requests.filter((r) => r.lastUser.includes('DISCIPLINED_PING'))).toHaveLength(0)
+
+    // Part 2: adversarial forced ping-pong terminates via cycle detection (Ping->Pong->Ping allowed, ->Pong refused).
+    await page.evaluate((id: string) => window.opengit.invoke('bots.prompt', [id, 'FORCE_LOOP']), pingId)
+    await expect.poll(() => cycleRefusal, { timeout: 20_000 }).toMatch(/cycle detected/i)
+    expect(pingForceTurns).toBe(2)
+  })
 })

@@ -91,7 +91,14 @@ function Tool({ icon: Icon, label, tip, onClick, disabled, active, badge, testId
       >
         <span className="og-tool__label">{label}</span>
         <Icon className="og-tool__icon" aria-hidden />
-        {badge && <span className={cx('og-tool__badge', badge === 'busy' && 'og-tool__badge--busy')} aria-hidden />}
+        {badge && (
+          <span
+            className={cx('og-tool__badge', badge === 'busy' && 'og-tool__badge--busy')}
+            data-testid={testId ? `${testId}-badge` : undefined}
+            data-badge={badge}
+            aria-hidden
+          />
+        )}
       </button>
       {arrow && items && (
         <button
@@ -222,7 +229,8 @@ export function Toolbar() {
   const botsOpen = useBots((state) => state.paneOpen)
   const bots = useBots((state) => state.bots)
   const hasBusyBot = bots.some((bot) => bot.busy)
-  const hasUnreadBot = bots.some((bot) => bot.unread > 0)
+  const unreadBotsCount = bots.reduce((total, bot) => total + (bot.unread > 0 ? bot.unread : 0), 0)
+  const hasUnreadBot = unreadBotsCount > 0
   const botsBadge = hasBusyBot ? 'busy' : hasUnreadBot ? 'unread' : undefined
   const head = useRepo((state) => state.status?.head)
   const rebasing = useRepo(rebasingBranch)
@@ -487,7 +495,11 @@ export function Toolbar() {
       id: 'bots',
       icon: BotMessageSquare,
       label: 'Bots',
-      tip: botsOpen ? 'Close bots' : 'Open bots',
+      tip: botsOpen
+        ? 'Close bots'
+        : unreadBotsCount > 0
+          ? `Open bots (${unreadBotsCount} unread)`
+          : 'Open bots',
       active: botsOpen,
       badge: botsBadge,
       testId: 'toolbar-bots',

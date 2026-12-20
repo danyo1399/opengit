@@ -11,9 +11,32 @@ export interface MessageQuote {
   excerpt: string
 }
 
+/** Attribution metadata recording who sent an inbound message to a bot. */
+export type MessageOrigin =
+  | { kind: 'user' }
+  | { kind: 'bot'; botId: string; botName?: string }
+  | { kind: 'system'; source?: string; label?: string }
+
+/** Chain metadata stamped on bot-to-bot messages for depth capping and cycle detection. */
+export interface MessageChainMeta {
+  chainId: string
+  hops: number
+  path: string[]
+}
+
 /** What the main process tells the chat view about a session as it works. */
 export type AgentChatEvent =
-  | { type: 'user'; text: string; attachments?: AgentAttachmentInfo[]; at?: number; messageId?: string; quote?: MessageQuote; timestamp?: number }
+  | {
+      type: 'user'
+      text: string
+      attachments?: AgentAttachmentInfo[]
+      at?: number
+      messageId?: string
+      quote?: MessageQuote
+      origin?: MessageOrigin
+      chain?: MessageChainMeta
+      timestamp?: number
+    }
   | { type: 'queued'; id: string; text: string; attachments?: AgentAttachmentInfo[]; at?: number }
   | { type: 'queued_steering'; id: string; at?: number }
   | { type: 'queued_removed'; id: string; at?: number }
@@ -47,7 +70,16 @@ export type AgentChatEvent =
 export type AgentApprovalState = 'pending' | 'allowed' | 'denied'
 
 export type AgentTranscriptItem =
-  | { kind: 'user'; text: string; attachments?: AgentAttachmentInfo[]; id?: string; at?: number; quote?: MessageQuote }
+  | {
+      kind: 'user'
+      text: string
+      attachments?: AgentAttachmentInfo[]
+      id?: string
+      at?: number
+      quote?: MessageQuote
+      origin?: MessageOrigin
+      chain?: MessageChainMeta
+    }
   | {
       kind: 'assistant'
       text: string
@@ -833,6 +865,13 @@ export function toolSummary(tool: string, args: unknown): string {
     }
     case 'recall_memories':
       return text('query') || 'recent'
+    case 'message_bot': {
+      const target = text('botId')
+      const body = text('text').replace(/\s+/g, ' ').trim()
+      const snippet = body.length > 100 ? `${body.slice(0, 99).trimEnd()}…` : body
+      if (target && snippet) return `to ${target}: ${snippet}`
+      return target ? `to ${target}` : snippet
+    }
     default: {
       const json = JSON.stringify(input)
       return json === '{}' ? '' : json.slice(0, 200)
@@ -923,6 +962,8 @@ export function applyAgentChatEvent(transcript: AgentTranscript, event: AgentCha
         ...(event.messageId ? { id: event.messageId } : {}),
         ...(event.timestamp !== undefined ? { at: event.timestamp } : {}),
         ...(event.quote ? { quote: event.quote } : {}),
+        ...(event.origin ? { origin: event.origin } : {}),
+        ...(event.chain ? { chain: event.chain } : {}),
       }
       const baseItems = streaming
         ? replaceLast({ ...clearPreparingTool(closeThinking(streaming, event.at)), streaming: false })

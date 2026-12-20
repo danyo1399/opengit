@@ -10,6 +10,7 @@ import {
   Clock,
   EllipsisVertical,
   FolderOpen,
+  Info,
   LoaderCircle,
   Minimize2,
   Pencil,
@@ -119,6 +120,7 @@ function QuoteBlock({
 function BotBubbleItem({
   item,
   bot,
+  allBots,
   onQuote,
   onJumpToMessage,
   onAnswerApproval,
@@ -126,6 +128,7 @@ function BotBubbleItem({
 }: {
   item: AgentTranscriptItem
   bot: BotSummary
+  allBots: readonly BotSummary[]
   onQuote: (quote: MessageQuote) => void
   onJumpToMessage: (messageId: string) => void
   onAnswerApproval: (requestId: string, answer: 'once' | 'always' | 'deny') => Promise<void>
@@ -133,12 +136,107 @@ function BotBubbleItem({
 }) {
   switch (item.kind) {
     case 'user': {
+      const origin = item.origin
+      if (origin?.kind === 'system') {
+        const systemLabel = origin.label?.trim()
+        const highlighted = Boolean(item.id && highlightedId === item.id)
+        return (
+          <div
+            className={cx('og-bots__row og-bots__row--origin-system', highlighted && 'og-bots__row--highlight')}
+            data-testid="bot-message-system"
+            data-origin="system"
+            data-message-id={item.id ?? ''}
+          >
+            <div className="og-bots__bubble og-bots__bubble--origin-system selectable">
+              <div className="og-bots__origin-header og-bots__origin-header--system" data-testid="bot-message-origin">
+                <Info className="og-bots__origin-icon" aria-hidden />
+                <span>{systemLabel ? `System · ${systemLabel}` : 'System'}</span>
+              </div>
+              {item.attachments?.length ? <Attachments items={item.attachments} /> : null}
+              {item.text && <div className="og-bots__bubble-text">{item.text}</div>}
+              {item.at !== undefined && (
+                <div className="og-bots__bubble-meta">
+                  <time className="og-bots__timestamp" data-testid="bot-message-time">
+                    {formatBotMessageTime(item.at)}
+                  </time>
+                </div>
+              )}
+              {item.text.trim() && (
+                <div className="og-bots__bubble-actions">
+                  <CopyButton text={item.text} className="og-bots__action-copy" testId="bot-copy-btn" />
+                </div>
+              )}
+            </div>
+          </div>
+        )
+      }
+
+      if (origin?.kind === 'bot') {
+        const senderName = allBots.find((b) => b.id === origin.botId)?.name ?? origin.botName ?? origin.botId
+        const canQuote = Boolean(item.id && item.text.trim())
+        const highlighted = Boolean(item.id && highlightedId === item.id)
+        return (
+          <div
+            className={cx('og-bots__row og-bots__row--origin-bot', highlighted && 'og-bots__row--highlight')}
+            data-testid="bot-message-user"
+            data-origin="bot"
+            data-origin-bot-id={origin.botId}
+            data-message-id={item.id ?? ''}
+          >
+            <span className="og-bots__origin-avatar" data-testid="bot-origin-avatar">
+              <BotAvatar bot={{ id: origin.botId, name: senderName, busy: false, waitingApproval: false }} size="sm" />
+            </span>
+            <div
+              className="og-bots__bubble og-bots__bubble--origin-bot selectable"
+              style={{ '--og-origin-color': botAvatarColor(origin.botId) } as React.CSSProperties}
+            >
+              <div className="og-bots__origin-header" data-testid="bot-message-origin">
+                <span>from {senderName}</span>
+                {item.chain && <span className="og-bots__origin-hop">hop {item.chain.hops}</span>}
+              </div>
+              {item.quote && <QuoteBlock quote={item.quote} botName={bot.name} onJump={onJumpToMessage} />}
+              {item.attachments?.length ? <Attachments items={item.attachments} /> : null}
+              {item.text && <div className="og-bots__bubble-text">{item.text}</div>}
+              {item.at !== undefined && (
+                <div className="og-bots__bubble-meta">
+                  <time className="og-bots__timestamp" data-testid="bot-message-time">
+                    {formatBotMessageTime(item.at)}
+                  </time>
+                </div>
+              )}
+              <div className="og-bots__bubble-actions">
+                {canQuote && (
+                  <button
+                    type="button"
+                    className="og-bots__action-btn"
+                    aria-label="Quote message"
+                    data-tip="Quote message"
+                    data-testid="bot-quote-btn"
+                    onClick={() =>
+                      onQuote({
+                        messageId: item.id!,
+                        author: 'user',
+                        excerpt: makeQuoteExcerpt(item.text),
+                      })
+                    }
+                  >
+                    <Reply className="og-btn__icon" aria-hidden />
+                  </button>
+                )}
+                {item.text.trim() && <CopyButton text={item.text} className="og-bots__action-copy" testId="bot-copy-btn" />}
+              </div>
+            </div>
+          </div>
+        )
+      }
+
       const canQuote = Boolean(item.id && item.text.trim())
       const highlighted = Boolean(item.id && highlightedId === item.id)
       return (
         <div
           className={cx('og-bots__row og-bots__row--user', highlighted && 'og-bots__row--highlight')}
           data-testid="bot-message-user"
+          data-origin="user"
           data-message-id={item.id ?? ''}
         >
           <div className="og-bots__bubble og-bots__bubble--user selectable">
@@ -334,6 +432,7 @@ function BotListView({ onClose }: { onClose: () => void }) {
                   data-testid="bot-row"
                   data-bot-id={bot.id}
                   data-busy={bot.busy ? 'true' : 'false'}
+                  data-unread={String(bot.unread)}
                   onContextMenu={(event) => openBotContextMenu(event, bot)}
                 >
                   <button
@@ -353,10 +452,12 @@ function BotListView({ onClose }: { onClose: () => void }) {
                         </span>
                         {bot.unread > 0 && (
                           <span
-                            className="og-bots__unread-dot"
-                            data-testid="bot-unread-dot"
+                            className="og-bots__unread-badge"
+                            data-testid="bot-unread-badge"
                             aria-label={`${bot.unread} unread`}
-                          />
+                          >
+                            {bot.unread > 99 ? '99+' : bot.unread}
+                          </span>
                         )}
                       </span>
                     </span>
@@ -394,6 +495,7 @@ function BotListView({ onClose }: { onClose: () => void }) {
 }
 
 function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void }) {
+  const allBots = useBots((state) => state.bots)
   const models = useBots((state) => state.models)
   const defaultModel = useBots((state) => state.defaultModel)
   const defaultReasoningEffort = useBots((state) => state.defaultReasoningEffort)
@@ -753,6 +855,7 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
                 key={item.kind === 'user' || item.kind === 'assistant' ? (item.id ?? `${item.kind}-${index}`) : `${item.kind}-${index}`}
                 item={item}
                 bot={bot}
+                allBots={allBots}
                 onQuote={handleQuote}
                 onJumpToMessage={jumpToMessage}
                 onAnswerApproval={answerApproval}

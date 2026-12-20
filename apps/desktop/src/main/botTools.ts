@@ -162,6 +162,14 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
 
       const ts = new Date(message.at).toISOString()
       const sections: string[] = [`Message #${message.id} (${message.role}, ${message.kind}, ${ts})`]
+      if (message.origin?.kind === 'bot') {
+        const sender = message.origin.botName ? `${message.origin.botName} (${message.origin.botId})` : message.origin.botId
+        const hopSuffix = message.chain ? `, hop ${message.chain.hops}` : ''
+        sections.push(`Origin: bot ${sender}${hopSuffix}`)
+      } else if (message.origin?.kind === 'system') {
+        const label = message.origin.label || message.origin.source || 'system'
+        sections.push(`Origin: system (${label})`)
+      }
       if (message.quote) {
         sections.push(`Quoted message #${message.quote.messageId} (${message.quote.author}): ${message.quote.excerpt}`)
       }

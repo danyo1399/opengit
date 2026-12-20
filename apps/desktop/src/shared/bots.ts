@@ -3,11 +3,19 @@
  * and parsing helpers, persona prompt rendering, and message quoting helpers.
  */
 import { parse as parseYaml } from 'yaml'
-import type { AgentAccessMode, AgentAttachment, AgentModelInfo, AgentTranscript, MessageQuote } from './agentChat'
+import type {
+  AgentAccessMode,
+  AgentAttachment,
+  AgentModelInfo,
+  AgentTranscript,
+  MessageChainMeta,
+  MessageOrigin,
+  MessageQuote,
+} from './agentChat'
 import { slug } from './slug'
 import type { AiModelRef, AiReasoningEffort } from './types'
 
-export type { MessageQuote }
+export type { MessageChainMeta, MessageOrigin, MessageQuote }
 
 export interface BotCompactionSettings {
   /** Whether automatic threshold compaction is enabled (defaults to true). */
@@ -107,6 +115,10 @@ export const DEFAULT_MODEL_CONTEXT_WINDOW = 128_000
 export const BOT_MEMORY_MAX_PER_BOT = 500
 export const BOT_MEMORY_PROMPT_MAX_ITEMS = 50
 export const BOT_MEMORY_PROMPT_MAX_TOKENS = 2_000
+export const DEFAULT_BOT_MESSAGE_MAX_HOPS = 5
+export const DEFAULT_BOT_HOURLY_CALL_BUDGET = 30
+export const DEFAULT_BOT_HOURLY_TOKEN_BUDGET = 100_000
+export const DEFAULT_BOT_BUDGET_WINDOW_MS = 60 * 60 * 1_000
 
 export function validBotMemoryKind(value: unknown): BotMemoryKind {
   if (value === 'preference' || value === 'decision' || value === 'entity') return value
@@ -326,6 +338,7 @@ export interface UpdateBotInput {
 export interface BotPromptOptions {
   quote?: MessageQuote
   attachments?: AgentAttachment[]
+  origin?: MessageOrigin
 }
 
 /** Valid bot IDs: lowercase ASCII letters, digits, and internal hyphens, starting and ending with alphanumeric. */
@@ -495,6 +508,8 @@ export function renderBotPersonaPrompt(bot: {
   instructions: string
   homeDir?: string
   memories?: readonly BotPromptMemory[]
+  peerBots?: ReadonlyArray<{ id: string; name: string }>
+  activeBotOrigin?: { botId: string; botName?: string; hops: number; maxHops: number }
 }): string {
   const sections: string[] = [`You are "${bot.name.trim()}", a persistent AI assistant inside opengit.`]
   if (bot.homeDir) {
@@ -511,6 +526,28 @@ export function renderBotPersonaPrompt(bot: {
       '- Save durable details as they come up using `remember` (user preferences, project decisions, recurring names or entities, and standing rules). Use `recall_memories` to search your saved memories when needed.',
     ].join('\n'),
   )
+  const messagingLines = [
+    '## Bot-to-bot messaging',
+    '- You can message another bot with `message_bot(botId, text)` when collaboration is explicitly requested or needed. Messages are guarded by a hop limit, cycle detection, and an hourly per-bot budget.',
+    '- When replying to a message from another bot, answer once directly in your response and do not continue a back-and-forth loop or send acknowledgements with `message_bot`.',
+  ]
+  if (bot.peerBots?.length) {
+    messagingLines.push('Available peer bots:')
+    for (const peer of bot.peerBots) {
+      messagingLines.push(`- ${peer.name} (id: ${peer.id})`)
+    }
+  }
+  sections.push(messagingLines.join('\n'))
+  if (bot.activeBotOrigin) {
+    const senderLabel = bot.activeBotOrigin.botName?.trim() || bot.activeBotOrigin.botId
+    sections.push(
+      [
+        '## Active turn: replying to a bot-origin message',
+        `This message came from bot "${senderLabel}" (id: ${bot.activeBotOrigin.botId}, hop ${bot.activeBotOrigin.hops} of ${bot.activeBotOrigin.maxHops}).`,
+        'Answer once directly in your response. Do NOT call `message_bot` to reply back, thank, acknowledge, or continue a ping-pong loop unless a genuinely new escalation is strictly required.',
+      ].join('\n'),
+    )
+  }
   const memorySection = bot.memories?.length ? renderBotMemorySection(bot.memories) : ''
   if (memorySection) {
     sections.push(memorySection)
@@ -537,6 +574,61 @@ export function parseMessageQuote(raw: unknown): MessageQuote | undefined {
   const excerpt = typeof item.excerpt === 'string' ? item.excerpt.trim() : ''
   if (!messageId || !author || !excerpt) return undefined
   return { messageId, author, excerpt }
+}
+
+/** Validate and normalize a persisted `origin` object from `bot_messages.payload`. */
+export function parseMessageOrigin(raw: unknown): MessageOrigin | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const item = raw as { kind?: unknown; botId?: unknown; botName?: unknown; source?: unknown; label?: unknown }
+  if (item.kind === 'user') return { kind: 'user' }
+  if (item.kind === 'bot') {
+    const botId = typeof item.botId === 'string' ? item.botId.trim() : ''
+    if (!botId) return undefined
+    const botName = typeof item.botName === 'string' && item.botName.trim() ? item.botName.trim() : undefined
+    return botName ? { kind: 'bot', botId, botName } : { kind: 'bot', botId }
+  }
+  if (item.kind === 'system') {
+    const source = typeof item.source === 'string' && item.source.trim() ? item.source.trim() : undefined
+    const label = typeof item.label === 'string' && item.label.trim() ? item.label.trim() : undefined
+    return {
+      kind: 'system',
+      ...(source ? { source } : {}),
+      ...(label ? { label } : {}),
+    }
+  }
+  return undefined
+}
+
+/** Validate and normalize persisted chain metadata from `bot_messages.payload`. */
+export function parseMessageChain(raw: unknown): MessageChainMeta | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const item = raw as { chainId?: unknown; hops?: unknown; path?: unknown }
+  const chainId = typeof item.chainId === 'string' ? item.chainId.trim() : ''
+  const hops = typeof item.hops === 'number' && Number.isFinite(item.hops) && item.hops >= 0 ? Math.floor(item.hops) : -1
+  const path = Array.isArray(item.path)
+    ? item.path.filter((entry): entry is string => typeof entry === 'string' && entry.trim().length > 0).map((entry) => entry.trim())
+    : []
+  if (!chainId || hops < 0 || path.length === 0) return undefined
+  return { chainId, hops, path }
+}
+
+/** Prefix an inbound bot- or system-origin prompt with explicit attribution for the model. */
+export function formatOriginPrompt(
+  text: string,
+  origin?: MessageOrigin,
+  chain?: MessageChainMeta,
+  maxHops = DEFAULT_BOT_MESSAGE_MAX_HOPS,
+): string {
+  if (origin?.kind === 'bot') {
+    const sender = origin.botName?.trim() || origin.botId
+    const hopInfo = chain ? `, hop ${chain.hops}/${maxHops}` : ''
+    return `[Message from bot "${sender}" (id: ${origin.botId}${hopInfo}):]\n\n${text}`
+  }
+  if (origin?.kind === 'system') {
+    const label = origin.label?.trim()
+    return `[System message${label ? ` (${label})` : ''}:]\n\n${text}`
+  }
+  return text
 }
 
 /** Format a user prompt with an attached quoted message as explicit context for the model. */

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { Bell, Bot, Check, Terminal } from 'lucide-react'
+import { Bell, Bot, BotMessageSquare, Check, Terminal } from 'lucide-react'
 import { filterNotifications, unreadNotificationCount } from '@shared/notifications'
 import { useApp } from '@renderer/state/appStore'
 import { navigateToNotification, useNotifications } from '@renderer/state/notificationsStore'
@@ -135,7 +135,12 @@ export function NotificationBell() {
                 </div>
               ) : (
                 visible.map((item) => {
-                  const SourceIcon = item.source.kind === 'agent-chat' ? Bot : Terminal
+                  const SourceIcon =
+                    item.source.kind === 'agent-chat'
+                      ? Bot
+                      : item.source.kind === 'bot'
+                        ? BotMessageSquare
+                        : Terminal
                   return (
                     <div
                       key={item.id}

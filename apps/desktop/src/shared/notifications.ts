@@ -2,14 +2,15 @@
  * Notification types, filters, and completion-detection helpers shared between
  * the main process and the renderer. Must stay free of Node and DOM APIs.
  */
-import type { AgentChatEvent } from './agentChat'
+import type { AgentChatEvent, MessageOrigin } from './agentChat'
 import type { AgentActivity, AgentStatus } from './agentStatus'
 
-export type NotificationKind = 'agent-complete' | 'agent-chat-complete'
+export type NotificationKind = 'agent-complete' | 'agent-chat-complete' | 'bot-message'
 
 export type NotificationSource =
   | { kind: 'agent-terminal'; repoPath: string; terminalId: string; cwd: string; agentName: string }
   | { kind: 'agent-chat'; repoPath: string; sessionId?: string }
+  | { kind: 'bot'; botId: string }
 
 export interface AppNotification {
   id: string
@@ -185,6 +186,76 @@ export class ChatCompletionTracker {
           firstNonEmptyLine(state.currentText || state.lastText || state.lastError) ||
           (failed ? 'The run failed' : 'Response ready')
         return { title, body, failed }
+      }
+      default:
+        return null
+    }
+  }
+}
+
+export interface BotCompletionSummary {
+  body: string
+  failed: boolean
+  origin?: MessageOrigin
+}
+
+interface BotTrackerState {
+  running: boolean
+  origin?: MessageOrigin
+  currentText: string
+  lastText: string
+  lastError: string
+}
+
+/**
+ * Tracks bot conversation streams per `botId` and produces a notification
+ * summary when a non-aborted run settles.
+ */
+export class BotCompletionTracker {
+  private readonly bots = new Map<string, BotTrackerState>()
+
+  observe(botId: string, event: AgentChatEvent): BotCompletionSummary | null {
+    switch (event.type) {
+      case 'user':
+        this.bots.set(botId, {
+          running: true,
+          origin: event.origin,
+          currentText: '',
+          lastText: '',
+          lastError: '',
+        })
+        return null
+      case 'text': {
+        const state = this.bots.get(botId)
+        if (state) state.currentText += event.delta
+        return null
+      }
+      case 'message_end': {
+        const state = this.bots.get(botId)
+        if (!state) return null
+        if (state.currentText.trim()) state.lastText = state.currentText
+        state.currentText = ''
+        if (event.error) state.lastError = event.error
+        return null
+      }
+      case 'notice': {
+        const state = this.bots.get(botId)
+        if (state && event.tone === 'error') state.lastError = event.text
+        return null
+      }
+      case 'settled': {
+        const state = this.bots.get(botId)
+        this.bots.delete(botId)
+        if (!state?.running || event.aborted) return null
+        const failed = Boolean(state.lastError && !state.currentText.trim() && !state.lastText.trim())
+        const body =
+          firstNonEmptyLine(state.currentText || state.lastText || state.lastError) ||
+          (failed ? 'The run failed' : 'Response ready')
+        return {
+          body,
+          failed,
+          ...(state.origin ? { origin: state.origin } : {}),
+        }
       }
       default:
         return null

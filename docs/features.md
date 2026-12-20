@@ -198,9 +198,17 @@ signal }`), SQLite-persisted per-tool per-bot `"always"` approvals
 (blocking traversal, absolute/tilde paths, symlinks, and escaping commands),
 per-bot tool call audit rows in `bot_messages`, and `scope: 'bot'` activity-log
 auditing for mutating actions (viewable under the Activity log's **Bots** scope).
-Covered by `apps/desktop/tests/bots.e2e.ts` (6 tests, against a stand-in AI
-endpoint), `apps/desktop/tests/bots.unit.ts`,
-`apps/desktop/tests/bot-tool-platform.unit.ts`, and
+Bots can also message each other headless via `message_bot(botId, text)`
+(`communication` category), recording `origin` and chain metadata in
+`bot_messages`, waking target bots lazily without an open chat pane with
+per-bot serialization, rendering Teams-style `"from <BotName>"` attribution
+with sender avatars and distinct system-origin cards, surfacing unread badges
+and notifications, and enforcing mandatory loop guards (5-hop depth cap,
+directed-edge cycle detection, rolling hourly per-bot call/token budgets, and
+reply-discipline system-prompt guidance). Covered by
+`apps/desktop/tests/bots.e2e.ts` (9 tests, against stand-in AI endpoints),
+`apps/desktop/tests/bots.unit.ts`, `apps/desktop/tests/bot-tool-platform.unit.ts`,
+`apps/desktop/tests/bot-communication.unit.ts`, and
 `apps/desktop/tests/bot-store.unit.ts`.
 
 ## Agent workflows

@@ -1,0 +1,381 @@
+/**
+ * Bot-to-bot communication platform: loop-prevention guards (hop depth cap,
+ * directed-edge cycle detection, and rolling hourly per-bot call/token budgets)
+ * and the `message_bot` tool registered under `BotToolRegistry`'s
+ * `'communication'` category.
+ */
+import { randomUUID } from 'node:crypto'
+import type { MessageChainMeta } from '../shared/agentChat'
+import {
+  DEFAULT_BOT_BUDGET_WINDOW_MS,
+  DEFAULT_BOT_HOURLY_CALL_BUDGET,
+  DEFAULT_BOT_HOURLY_TOKEN_BUDGET,
+  DEFAULT_BOT_MESSAGE_MAX_HOPS,
+} from '../shared/bots'
+import type { BotToolRegistry, BotTool, BotToolContext } from './botToolRegistry'
+
+export type BotCommunicationRefusalCode =
+  | 'self_message'
+  | 'depth_cap'
+  | 'cycle_detected'
+  | 'call_budget_exceeded'
+  | 'token_budget_exceeded'
+
+export interface BotCommunicationGuardConfig {
+  /** Maximum hops allowed per bot-to-bot chain before refusing (defaults to 5). */
+  maxHops?: number
+  /** Maximum outbound `message_bot` calls allowed per bot per rolling window (defaults to 30). */
+  maxCallsPerHour?: number
+  /** Maximum estimated tokens allowed for bot-to-bot activity per bot per rolling window (defaults to 100,000). */
+  maxTokensPerHour?: number
+  /** Rolling budget window duration in milliseconds (defaults to 1 hour). */
+  windowMs?: number
+  /** Optional clock override for deterministic unit testing. */
+  now?: () => number
+}
+
+export interface BotCommunicationUsage {
+  callsUsed: number
+  tokensUsed: number
+  maxCallsPerHour: number
+  maxTokensPerHour: number
+  remainingCalls: number
+  remainingTokens: number
+}
+
+export type BotCommunicationEvaluation =
+  | {
+      allowed: true
+      nextChain: MessageChainMeta
+      remainingCalls: number
+      remainingTokens: number
+    }
+  | {
+      allowed: false
+      code: BotCommunicationRefusalCode
+      reason: string
+    }
+
+interface UsageEntry {
+  at: number
+  calls: number
+  tokens: number
+}
+
+function asRecord(args: unknown): Record<string, unknown> {
+  return args && typeof args === 'object' ? (args as Record<string, unknown>) : {}
+}
+
+function normalizeNonNegativeInt(value: number | undefined, fallback: number): number {
+  if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+    return Math.floor(value)
+  }
+  return fallback
+}
+
+function normalizePositiveInt(value: number | undefined, fallback: number): number {
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    return Math.floor(value)
+  }
+  return fallback
+}
+
+/**
+ * Enforces mandatory loop-prevention guards on bot-to-bot messaging:
+ * 1. Rejects self-messages (`A -> A`).
+ * 2. Stamps and enforces a per-chain hop cap (default 5 hops).
+ * 3. Detects directed-edge cycles so `A -> B -> A -> B` and longer loops stop
+ *    while allowing a single request-reply (`A -> B -> A`).
+ * 4. Enforces rolling per-bot hourly call and token budgets.
+ */
+export class BotCommunicationGuard {
+  readonly maxHops: number
+  readonly maxCallsPerHour: number
+  readonly maxTokensPerHour: number
+  readonly windowMs: number
+  private readonly now: () => number
+  private readonly usageByBot = new Map<string, UsageEntry[]>()
+
+  constructor(config: BotCommunicationGuardConfig = {}) {
+    this.maxHops = normalizeNonNegativeInt(config.maxHops, DEFAULT_BOT_MESSAGE_MAX_HOPS)
+    this.maxCallsPerHour = normalizeNonNegativeInt(config.maxCallsPerHour, DEFAULT_BOT_HOURLY_CALL_BUDGET)
+    this.maxTokensPerHour = normalizeNonNegativeInt(config.maxTokensPerHour, DEFAULT_BOT_HOURLY_TOKEN_BUDGET)
+    this.windowMs = normalizePositiveInt(config.windowMs, DEFAULT_BOT_BUDGET_WINDOW_MS)
+    this.now = config.now ?? Date.now
+  }
+
+  private pruneAndSum(botId: string, currentNow: number): { callsUsed: number; tokensUsed: number; entries: UsageEntry[] } {
+    const cutoff = currentNow - this.windowMs
+    const existing = this.usageByBot.get(botId) ?? []
+    const active = existing.filter((entry) => entry.at > cutoff)
+    if (active.length === 0) {
+      this.usageByBot.delete(botId)
+    } else if (active.length !== existing.length) {
+      this.usageByBot.set(botId, active)
+    }
+    let callsUsed = 0
+    let tokensUsed = 0
+    for (const entry of active) {
+      callsUsed += entry.calls
+      tokensUsed += entry.tokens
+    }
+    return { callsUsed, tokensUsed, entries: active }
+  }
+
+  /** Read-only guard evaluation; never mutates the usage ledger. */
+  evaluate(input: {
+    senderBotId: string
+    targetBotId: string
+    activeChain?: MessageChainMeta | null
+    estimatedTokens?: number
+  }): BotCommunicationEvaluation {
+    const senderBotId = input.senderBotId.trim()
+    const targetBotId = input.targetBotId.trim()
+    if (!senderBotId || !targetBotId) {
+      return {
+        allowed: false,
+        code: 'self_message',
+        reason: 'Bot-to-bot message refused: both sender and target bot IDs are required.',
+      }
+    }
+    if (senderBotId === targetBotId) {
+      return {
+        allowed: false,
+        code: 'self_message',
+        reason: 'Bot-to-bot message refused: a bot cannot send a message to itself.',
+      }
+    }
+
+    const activeChain = input.activeChain ?? null
+    let chainId: string
+    let basePath: string[]
+    let nextHops: number
+    if (activeChain) {
+      chainId = activeChain.chainId
+      basePath =
+        activeChain.path.length > 0 && activeChain.path[activeChain.path.length - 1] === senderBotId
+          ? [...activeChain.path]
+          : [...activeChain.path, senderBotId]
+      nextHops = activeChain.hops + 1
+    } else {
+      chainId = randomUUID()
+      basePath = [senderBotId]
+      nextHops = 1
+    }
+    const nextPath = [...basePath, targetBotId]
+
+    if (nextHops > this.maxHops) {
+      return {
+        allowed: false,
+        code: 'depth_cap',
+        reason: `Bot-to-bot message refused: maximum chain depth of ${this.maxHops} hops reached.`,
+      }
+    }
+
+    // Refuse if the directed edge senderBotId -> targetBotId already appeared in this chain.
+    // This permits single request-reply (A->B->A, A->B->C->B) while stopping A->B->A->B and longer loops.
+    for (let i = 0; i < basePath.length - 1; i++) {
+      if (basePath[i] === senderBotId && basePath[i + 1] === targetBotId) {
+        return {
+          allowed: false,
+          code: 'cycle_detected',
+          reason: `Bot-to-bot message refused: cycle detected (${senderBotId} -> ${targetBotId} already occurred in chain ${chainId}).`,
+        }
+      }
+    }
+
+    const requestedTokens = Math.max(0, Math.floor(input.estimatedTokens ?? 0))
+    const { callsUsed, tokensUsed } = this.pruneAndSum(senderBotId, this.now())
+
+    if (this.maxCallsPerHour <= 0 || callsUsed >= this.maxCallsPerHour) {
+      return {
+        allowed: false,
+        code: 'call_budget_exceeded',
+        reason: `Bot-to-bot message refused: hourly message call budget spent (${callsUsed}/${this.maxCallsPerHour}).`,
+      }
+    }
+
+    if (this.maxTokensPerHour <= 0 || tokensUsed >= this.maxTokensPerHour || tokensUsed + requestedTokens > this.maxTokensPerHour) {
+      return {
+        allowed: false,
+        code: 'token_budget_exceeded',
+        reason: `Bot-to-bot message refused: hourly token budget spent (${tokensUsed}/${this.maxTokensPerHour}).`,
+      }
+    }
+
+    return {
+      allowed: true,
+      nextChain: { chainId, hops: nextHops, path: nextPath },
+      remainingCalls: Math.max(0, this.maxCallsPerHour - callsUsed),
+      remainingTokens: Math.max(0, this.maxTokensPerHour - tokensUsed),
+    }
+  }
+
+  /** Evaluate guards and atomically record one outbound call + estimated tokens when allowed. */
+  checkAndRecordCall(input: {
+    senderBotId: string
+    targetBotId: string
+    activeChain?: MessageChainMeta | null
+    estimatedTokens?: number
+  }): BotCommunicationEvaluation {
+    const decision = this.evaluate(input)
+    if (!decision.allowed) return decision
+
+    const currentNow = this.now()
+    const requestedTokens = Math.max(0, Math.floor(input.estimatedTokens ?? 0))
+    const { entries } = this.pruneAndSum(input.senderBotId, currentNow)
+    entries.push({ at: currentNow, calls: 1, tokens: requestedTokens })
+    this.usageByBot.set(input.senderBotId, entries)
+
+    return {
+      ...decision,
+      remainingCalls: Math.max(0, decision.remainingCalls - 1),
+      remainingTokens: Math.max(0, decision.remainingTokens - requestedTokens),
+    }
+  }
+
+  /** Record tokens consumed by a bot while handling a bot-origin turn. */
+  recordTurnTokens(botId: string, tokens: number): void {
+    const amount = Math.max(0, Math.floor(tokens))
+    if (!botId || amount <= 0) return
+    const currentNow = this.now()
+    const { entries } = this.pruneAndSum(botId, currentNow)
+    entries.push({ at: currentNow, calls: 0, tokens: amount })
+    this.usageByBot.set(botId, entries)
+  }
+
+  /** Current rolling-window usage snapshot for `botId`. */
+  getUsage(botId: string): BotCommunicationUsage {
+    const { callsUsed, tokensUsed } = this.pruneAndSum(botId, this.now())
+    return {
+      callsUsed,
+      tokensUsed,
+      maxCallsPerHour: this.maxCallsPerHour,
+      maxTokensPerHour: this.maxTokensPerHour,
+      remainingCalls: Math.max(0, this.maxCallsPerHour - callsUsed),
+      remainingTokens: Math.max(0, this.maxTokensPerHour - tokensUsed),
+    }
+  }
+
+  /** Clear recorded usage for one bot or all bots. */
+  reset(botId?: string): void {
+    if (botId !== undefined) {
+      this.usageByBot.delete(botId)
+      return
+    }
+    this.usageByBot.clear()
+  }
+}
+
+export type DispatchBotMessageResult =
+  | {
+      ok: true
+      targetBotId: string
+      targetBotName: string
+      chain: MessageChainMeta
+      queued: boolean
+      messageId?: string
+    }
+  | {
+      ok: false
+      code: BotCommunicationRefusalCode | 'not_found' | 'invalid_args' | 'no_model'
+      reason: string
+    }
+
+export interface CreateCommunicationBotToolsOptions {
+  dispatchMessage: (input: {
+    senderBotId: string
+    targetBotId: string
+    text: string
+  }) => Promise<DispatchBotMessageResult>
+}
+
+export const BOT_COMMUNICATION_TOOL_NAMES: readonly string[] = ['message_bot']
+
+/** Build the `message_bot(botId, text)` tool registered under category `'communication'`. */
+export function createMessageBotTool(options: CreateCommunicationBotToolsOptions): BotTool {
+  return {
+    name: 'message_bot',
+    label: 'Message bot',
+    category: 'communication',
+    approval: 'none',
+    readOnlySafe: true,
+    mutating: false,
+    promptSnippet: 'Send a message to another bot and wake it to run headless',
+    description:
+      'Send a message to another bot by its botId, recording the message with origin attribution in the target bot’s transcript and waking it to run headless. Guarded by a hop limit (max 5), cycle detection, and an hourly per-bot budget. When replying to a bot-origin message, answer once directly rather than continuing a loop.',
+    parameters: {
+      type: 'object',
+      properties: {
+        botId: {
+          type: 'string',
+          description: 'The ID of the target bot to message.',
+        },
+        text: {
+          type: 'string',
+          description: 'The message text to send to the target bot.',
+        },
+      },
+      required: ['botId', 'text'],
+      additionalProperties: false,
+    },
+    summarize(args) {
+      const params = asRecord(args)
+      const target = typeof params.botId === 'string' ? params.botId.trim() : ''
+      const body = typeof params.text === 'string' ? params.text.replace(/\s+/g, ' ').trim() : ''
+      const snippet = body.length > 100 ? `${body.slice(0, 99).trimEnd()}…` : body
+      if (target && snippet) return `to ${target}: ${snippet}`
+      return target ? `to ${target}` : snippet
+    },
+    async handler(ctx: BotToolContext, args: unknown) {
+      if (ctx.signal?.aborted) {
+        return { text: 'Aborted.', details: { delivered: false, aborted: true }, isError: true }
+      }
+      const params = asRecord(args)
+      const targetBotId = typeof params.botId === 'string' ? params.botId.trim() : ''
+      const text = typeof params.text === 'string' ? params.text.trim() : ''
+      if (!targetBotId || !text) {
+        return {
+          text: 'Provide both a non-empty target botId and message text.',
+          details: { delivered: false, code: 'invalid_args' },
+          isError: true,
+        }
+      }
+
+      const result = await options.dispatchMessage({
+        senderBotId: ctx.botId,
+        targetBotId,
+        text,
+      })
+
+      if (!result.ok) {
+        return {
+          text: result.reason,
+          details: { delivered: false, code: result.code, reason: result.reason },
+          isError: true,
+        }
+      }
+
+      const deliveryMode = result.queued ? 'queued behind its active run' : 'delivered and woke the target bot'
+      return {
+        text: `Message ${deliveryMode} for "${result.targetBotName}" (${result.targetBotId}, hop ${result.chain.hops}, chain ${result.chain.chainId}).`,
+        details: {
+          delivered: true,
+          targetBotId: result.targetBotId,
+          targetBotName: result.targetBotName,
+          chain: result.chain,
+          queued: result.queued,
+          ...(result.messageId ? { messageId: result.messageId } : {}),
+        },
+      }
+    },
+  }
+}
+
+/** Register bot-to-bot communication tools into `registry`. */
+export function registerCommunicationBotTools(
+  registry: BotToolRegistry,
+  options: CreateCommunicationBotToolsOptions,
+): void {
+  registry.register(createMessageBotTool(options))
+}

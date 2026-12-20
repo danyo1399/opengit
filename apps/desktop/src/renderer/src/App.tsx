@@ -4,7 +4,7 @@ import type { MenuAction } from '@shared/types'
 import { api, useAppEvent } from '@renderer/api/client'
 import { bootstrapApp, useApp, type AppState } from '@renderer/state/appStore'
 import { useReposLifecycle } from '@renderer/state/repoLifecycle'
-import { navigateToNotificationById, notifyAgentChatEvent, startNotificationEngagementTracking } from '@renderer/state/notificationsStore'
+import { navigateToNotificationById, notifyAgentChatEvent, notifyBotEvent, startNotificationEngagementTracking } from '@renderer/state/notificationsStore'
 import { useRunningChats } from '@renderer/state/runningAgentsStore'
 import { useBots } from '@renderer/state/botStore'
 import { usePrompts } from '@renderer/state/promptsStore'
@@ -411,7 +411,10 @@ function App() {
     }
   })
   useAppEvent('chat:sessions', ({ cwd, sessions }) => useRunningChats.getState().syncSessions(cwd, sessions))
-  useAppEvent('bots:event', ({ botId, event }) => useBots.getState().observeEvent(botId, event))
+  useAppEvent('bots:event', ({ botId, event }) => {
+    useBots.getState().observeEvent(botId, event)
+    notifyBotEvent(botId, event)
+  })
   useAppEvent('bots:list', (payload) => useBots.getState().syncBots(payload))
   useAppEvent('prompts:changed', (library) => usePrompts.getState().receive(library))
   useAppEvent('notification:clicked', ({ id }) => void navigateToNotificationById(id))

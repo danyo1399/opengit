@@ -20,6 +20,8 @@ import {
   type AgentModelInfo,
   type AgentTranscript,
   type AgentTranscriptItem,
+  type MessageChainMeta,
+  type MessageOrigin,
 } from '../shared/agentChat'
 import type { BotsApi } from '../shared/api'
 import {
@@ -27,10 +29,13 @@ import {
   botIdPrefix,
   botMessagePreview,
   botNameError,
+  estimatePromptTokens,
   evaluateResumeCompaction,
+  formatOriginPrompt,
   formatQuotedPrompt,
   isValidBotId,
   normalizeBotSettings,
+  parseMessageOrigin,
   parseMessageQuote,
   renderBotAgentsMd,
   renderBotPersonaPrompt,
@@ -54,6 +59,12 @@ import { recordActivityError } from './activity'
 import type { AgentChatSessionEvent, AgentChatSessionHandle, AiBackend, PreparedAttachments } from './aiBackend'
 import { openBotsDb, type BotRecord, type BotsDb } from './botsDb'
 import {
+  BotCommunicationGuard,
+  registerCommunicationBotTools,
+  type BotCommunicationGuardConfig,
+  type DispatchBotMessageResult,
+} from './botCommunication'
+import {
   BotToolRegistry,
   defaultBotProfileIdentity,
   recordBotToolActivity,
@@ -74,6 +85,8 @@ interface QueuedBotPrompt {
   text: string
   attachments?: AgentAttachmentInfo[]
   quote?: MessageQuote
+  origin?: MessageOrigin
+  chain?: MessageChainMeta
   modelMessage: string
   images?: PreparedAttachments['images']
 }
@@ -101,6 +114,14 @@ interface LiveBotSession {
   alwaysAllowed: Set<string>
   /** Last activity timestamp (epoch ms) for idle-threshold evaluation. */
   lastActivityAt: number | null
+  /** Origin of the currently running turn (if any). */
+  activeOrigin?: MessageOrigin
+  /** Chain metadata of the currently running bot-to-bot turn (if any). */
+  activeChain?: MessageChainMeta
+  /** Plain prompt text of the currently running turn (for token budget accounting). */
+  activeTurnPromptText: string
+  /** Accumulated assistant reply text for the currently running turn (for token budget accounting). */
+  activeTurnReplyText: string
   /** Prompts queued behind an active compaction (resume, manual, or proactive). */
   queuedPrompts: QueuedBotPrompt[]
   /** Monotonically incremented on abort/dispose/error to cancel queued dispatches. */
@@ -139,6 +160,8 @@ export interface CreateBotsApiOptions {
     toolName: string
     input: unknown
   }) => BotToolPolicyBlock | null
+  /** Optional bot-to-bot communication loop-guard configuration (hop cap, hourly budgets). */
+  communicationGuard?: BotCommunicationGuardConfig
   /** Optional broadcaster override for unit tests outside Electron. */
   emitEvent?: <K extends 'bots:event' | 'bots:list'>(event: K, payload: AppEvents[K]) => void
   /** Optional atomic `agents.md` writer override (used in unit tests to simulate write failures). */
@@ -218,6 +241,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   const now = options.now ?? Date.now
   const emitAppEvent = options.emitEvent ?? broadcast
   const writeAgentsFile = options.writeAgentsMd ?? defaultWriteAtomic
+  const communicationGuard = new BotCommunicationGuard({ ...options.communicationGuard, now })
 
   let db: BotsDb | null = null
   let closed = false
@@ -369,23 +393,253 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     }
   }
 
-  function dispatchBotPrompt(session: LiveBotSession, botName: string, entry: QueuedBotPrompt): void {
+  function buildPersonaPromptForRecord(
+    record: BotRecord,
+    homeDir: string,
+    activeBotOrigin?: { botId: string; botName?: string; hops: number; maxHops: number },
+  ): string {
+    const store = ensureDb()
+    const memories = store.listMemoriesForPrompt(record.id)
+    const peerBots = store
+      .listBots()
+      .filter((item) => item.id !== record.id)
+      .map((item) => ({ id: item.id, name: item.name }))
+    return renderBotPersonaPrompt({
+      name: record.name,
+      instructions: record.instructions,
+      homeDir,
+      memories,
+      peerBots,
+      ...(activeBotOrigin ? { activeBotOrigin } : {}),
+    })
+  }
+
+  function clearActiveTurn(session: LiveBotSession): void {
+    session.activeOrigin = undefined
+    session.activeChain = undefined
+    session.activeTurnPromptText = ''
+    session.activeTurnReplyText = ''
+  }
+
+  function dispatchBotPrompt(session: LiveBotSession, botName: string, entry: QueuedBotPrompt): string | undefined {
     clearIdleTimer(session.botId)
-    emit(session, {
+    session.activeOrigin = entry.origin
+    session.activeChain = entry.chain
+    session.activeTurnPromptText = entry.text
+    session.activeTurnReplyText = ''
+
+    const latestRecord = ensureDb().getBot(session.botId)
+    if (latestRecord) {
+      const activeBotOrigin =
+        entry.origin?.kind === 'bot'
+          ? {
+              botId: entry.origin.botId,
+              botName: entry.origin.botName,
+              hops: entry.chain?.hops ?? 1,
+              maxHops: communicationGuard.maxHops,
+            }
+          : undefined
+      session.handle.setPersonaPrompt?.(buildPersonaPromptForRecord(latestRecord, session.homeDir, activeBotOrigin))
+    }
+
+    const userMessageId = emit(session, {
       type: 'user',
       text: entry.text,
       ...(entry.attachments?.length ? { attachments: entry.attachments } : {}),
       ...(entry.quote ? { quote: entry.quote } : {}),
+      ...(entry.origin ? { origin: entry.origin } : {}),
+      ...(entry.chain ? { chain: entry.chain } : {}),
     })
     session.handle.prompt(entry.modelMessage, entry.images).catch((error: unknown) => {
       if (session.disposed || closed) return
       log.error('bot prompt failed', { botId: session.botId, model: session.handle.model, error })
       recordActivityError({ scope: 'application', repoPath: null, label: 'Bots', detail: botName, error })
       session.runToken++
+      clearActiveTurn(session)
       clearQueuedPrompts(session)
       emit(session, { type: 'notice', tone: 'error', text: error instanceof Error ? error.message : String(error) })
       emit(session, { type: 'settled', aborted: false })
     })
+    return userMessageId
+  }
+
+  async function enqueueOrDispatchPrompt(
+    botId: string,
+    params: {
+      text: string
+      promptOptions?: BotPromptOptions
+      origin?: MessageOrigin
+      chain?: MessageChainMeta
+      allowQueueWhenBusy?: boolean
+    },
+  ): Promise<{ queued: boolean; messageId?: string }> {
+    const store = ensureDb()
+    const record = store.getBot(botId)
+    if (!record) throw new Error('That bot no longer exists.')
+
+    const trimmed = params.text.trim()
+    const attachments = params.promptOptions?.attachments ?? []
+    if (!trimmed && attachments.length === 0) return { queued: false }
+
+    const origin = params.origin ?? parseMessageOrigin(params.promptOptions?.origin)
+    const chain = params.chain
+    const isExternalOrigin = origin?.kind === 'bot' || origin?.kind === 'system'
+    const allowQueueWhenBusy = params.allowQueueWhenBusy ?? isExternalOrigin
+
+    clearIdleTimer(botId)
+    const dbLastMessageAt = record.lastMessageAt
+    const live = await ensureLiveSession(botId)
+    if (!live.handle.model) {
+      throw new Error('No AI model is configured. Add a provider and model in Preferences › AI.')
+    }
+
+    const prepared = attachments.length > 0 ? await live.handle.prepareAttachments(attachments) : null
+    const quote = parseMessageQuote(params.promptOptions?.quote)
+    const shownAttachments = prepared && prepared.shown.length > 0 ? prepared.shown : undefined
+    const quotedText = formatQuotedPrompt(trimmed, quote)
+    const withOrigin = formatOriginPrompt(quotedText, origin, chain, communicationGuard.maxHops)
+    const modelMessage = prepared?.text ? (withOrigin ? `${prepared.text}\n${withOrigin}` : prepared.text) : withOrigin
+    const images = prepared?.images.length ? prepared.images : undefined
+    const entry: QueuedBotPrompt = {
+      id: randomUUID(),
+      text: trimmed,
+      ...(shownAttachments ? { attachments: shownAttachments } : {}),
+      ...(quote ? { quote } : {}),
+      ...(origin ? { origin } : {}),
+      ...(chain ? { chain } : {}),
+      modelMessage,
+      ...(images ? { images } : {}),
+    }
+
+    if (live.transcript.busy) {
+      if (!allowQueueWhenBusy) {
+        throw new Error('This bot is already working on a reply. Wait for it to finish or stop it first.')
+      }
+      live.queuedPrompts.push(entry)
+      emit(live, {
+        type: 'queued',
+        id: entry.id,
+        text: entry.text,
+        ...(entry.attachments ? { attachments: entry.attachments } : {}),
+      })
+      return { queued: true }
+    }
+
+    // If compaction is already running (e.g. proactive idle or manual compaction), queue behind it.
+    if (live.compacting) {
+      live.queuedPrompts.push(entry)
+      emit(live, {
+        type: 'queued',
+        id: entry.id,
+        text: entry.text,
+        ...(entry.attachments ? { attachments: entry.attachments } : {}),
+      })
+      return { queued: true }
+    }
+
+    const latestRecord = store.getBot(botId) ?? record
+    const lastActivityAt = live.lastActivityAt ?? dbLastMessageAt
+    const stats = live.handle.getContextStats?.()
+    const resumeDecision = evaluateResumeCompaction({
+      now: now(),
+      lastActivityAt,
+      idleThresholdMs: latestRecord.settings.resumeCompactIdleMs,
+      estimatedTokens: stats?.estimatedTokens ?? 0,
+      minTokens: latestRecord.settings.resumeCompactMinTokens,
+      alreadyCompacted: stats?.alreadyCompacted ?? false,
+      hasHistory: stats?.hasHistory ?? false,
+    })
+
+    if (resumeDecision.shouldCompact && live.handle.compact) {
+      live.queuedPrompts.push(entry)
+      emit(live, {
+        type: 'queued',
+        id: entry.id,
+        text: entry.text,
+        ...(entry.attachments ? { attachments: entry.attachments } : {}),
+      })
+      void runIdleCompaction(live, 'resume')
+      return { queued: true }
+    }
+
+    const messageId = dispatchBotPrompt(live, latestRecord.name, entry)
+    return { queued: false, ...(messageId ? { messageId } : {}) }
+  }
+
+  async function dispatchBotMessage(input: {
+    senderBotId: string
+    targetBotId: string
+    text: string
+  }): Promise<DispatchBotMessageResult> {
+    const store = ensureDb()
+    const target = store.getBot(input.targetBotId)
+    if (!target) {
+      return {
+        ok: false,
+        code: 'not_found',
+        reason: `Target bot "${input.targetBotId}" does not exist.`,
+      }
+    }
+
+    const senderRecord = store.getBot(input.senderBotId)
+    const senderName = senderRecord?.name ?? input.senderBotId
+    const senderLive = resolvedLive.get(input.senderBotId)
+    const activeChain = senderLive?.activeChain ?? null
+    const estimatedTokens = estimatePromptTokens(input.text)
+
+    // Dry-run guard checks before hydrating target so refused messages never wake it or consume budget.
+    const dryRun = communicationGuard.evaluate({
+      senderBotId: input.senderBotId,
+      targetBotId: input.targetBotId,
+      activeChain,
+      estimatedTokens,
+    })
+    if (!dryRun.allowed) {
+      return {
+        ok: false,
+        code: dryRun.code,
+        reason: dryRun.reason,
+      }
+    }
+
+    const targetLive = await ensureLiveSession(input.targetBotId)
+    if (!targetLive.handle.model) {
+      return {
+        ok: false,
+        code: 'no_model',
+        reason: `Target bot "${target.name}" has no AI model configured.`,
+      }
+    }
+
+    const committed = communicationGuard.checkAndRecordCall({
+      senderBotId: input.senderBotId,
+      targetBotId: input.targetBotId,
+      activeChain,
+      estimatedTokens,
+    })
+    if (!committed.allowed) {
+      return {
+        ok: false,
+        code: committed.code,
+        reason: committed.reason,
+      }
+    }
+
+    const delivery = await enqueueOrDispatchPrompt(input.targetBotId, {
+      text: input.text,
+      origin: { kind: 'bot', botId: input.senderBotId, botName: senderName },
+      chain: committed.nextChain,
+      allowQueueWhenBusy: true,
+    })
+
+    return {
+      ok: true,
+      targetBotId: target.id,
+      targetBotName: target.name,
+      chain: committed.nextChain,
+      queued: delivery.queued,
+      ...(delivery.messageId ? { messageId: delivery.messageId } : {}),
+    }
   }
 
   function drainQueuedPrompt(session: LiveBotSession, expectedRunToken: number): boolean {
@@ -497,8 +751,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   }
 
   /** Fold an event into the live session, persist finalized/stateful items to SQLite, and broadcast. */
-  function emit(session: LiveBotSession, event: AgentChatEvent): void {
-    if (session.disposed || closed) return
+  function emit(session: LiveBotSession, event: AgentChatEvent): string | undefined {
+    if (session.disposed || closed) return undefined
     const at = event.at ?? now()
     let stamped: AgentChatEvent = event.at === undefined ? { ...event, at } : event
 
@@ -514,9 +768,10 @@ export function createBotsApi(options: CreateBotsApiOptions): {
 
     if (stamped.type === 'user') {
       const idx = items.length - 1
+      let messageId: string | undefined
       const rowId = persistItemAt(session, idx, at)
       if (rowId !== null) {
-        const messageId = String(rowId)
+        messageId = String(rowId)
         const updatedItem = items[idx]
         if (updatedItem?.kind === 'user') {
           const nextItem: AgentTranscriptItem = { ...updatedItem, id: messageId, at }
@@ -529,16 +784,28 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         stamped = { ...stamped, messageId, timestamp: at }
       }
       session.lastActivityAt = at
-      const preview = botMessagePreview(stamped.text)
+      const isExternalOrigin = stamped.origin?.kind === 'bot' || stamped.origin?.kind === 'system'
+      const preview =
+        stamped.origin?.kind === 'bot'
+          ? botMessagePreview(`from ${stamped.origin.botName || stamped.origin.botId}: ${stamped.text}`)
+          : stamped.origin?.kind === 'system'
+            ? botMessagePreview(`${stamped.origin.label || 'System'}: ${stamped.text}`)
+            : botMessagePreview(stamped.text)
       store.updateBot(session.botId, {
         ...(preview ? { lastMessage: preview } : {}),
         lastMessageAt: at,
-        unread: 0,
+        ...(!isExternalOrigin ? { unread: 0 } : {}),
         updatedAt: at,
       })
       emitAppEvent('bots:event', { botId: session.botId, event: stamped })
       broadcastList()
-      return
+      return messageId
+    }
+
+    if (stamped.type === 'text') {
+      session.activeTurnReplyText += stamped.delta
+      emitAppEvent('bots:event', { botId: session.botId, event: stamped })
+      return undefined
     }
 
     if (stamped.type === 'message_end') {
@@ -718,6 +985,14 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     if (session.disposed || closed) return
     if (event.type === 'steer_delivered') return
     if (event.type === 'settled') {
+      const settledOrigin = session.activeOrigin
+      if (settledOrigin?.kind === 'bot' && !event.aborted) {
+        const turnTokens =
+          estimatePromptTokens(session.activeTurnPromptText) + estimatePromptTokens(session.activeTurnReplyText)
+        communicationGuard.recordTurnTokens(session.botId, turnTokens)
+      }
+      clearActiveTurn(session)
+
       if (event.aborted) {
         session.runToken++
         clearQueuedPrompts(session)
@@ -730,7 +1005,13 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         const token = session.runToken
         const next = session.queuedPrompts.shift()!
         emit(session, { type: 'queued_removed', id: next.id })
-        const record = ensureDb().getBot(session.botId)
+        const store = ensureDb()
+        const isExternalOrigin = settledOrigin?.kind === 'bot' || settledOrigin?.kind === 'system'
+        if (isExternalOrigin) {
+          store.incrementUnread(session.botId, now())
+          broadcastList()
+        }
+        const record = store.getBot(session.botId)
         if (record) {
           queueMicrotask(() => {
             if (session.disposed || closed || session.runToken !== token) return
@@ -755,13 +1036,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     const resolvedSessionFile = record.piSessionFile ? resolveInside(homeDir, record.piSessionFile) : null
     const existingSessionFile = resolvedSessionFile && existsSync(resolvedSessionFile) ? resolvedSessionFile : undefined
     const store = ensureDb()
-    const memories = store.listMemoriesForPrompt(record.id)
-    const personaPrompt = renderBotPersonaPrompt({
-      name: record.name,
-      instructions: record.instructions,
-      homeDir,
-      memories,
-    })
+    const personaPrompt = buildPersonaPromptForRecord(record, homeDir)
 
     const { transcript, rowIds } = store.hydrateTranscript(record.id)
     const alwaysAllowed = store.getAlwaysAllowedTools(record.id)
@@ -782,6 +1057,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     registerRetrievalBotTools(registry, {
       getDb: ensureDb,
       getLatestMessageId: latestMessageId,
+    })
+    registerCommunicationBotTools(registry, {
+      dispatchMessage: dispatchBotMessage,
     })
     options.registerTools?.(registry, { botId: record.id, homeDir })
 
@@ -812,12 +1090,36 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       readOnly: record.accessMode === 'readonly',
       beforeToolCall: async (call) => {
         if (!session || session.disposed) return undefined
+        const usage = communicationGuard.getUsage(session.botId)
         const policy = registry.evaluatePolicy(call.toolName, call.input, {
           botId: session.botId,
           homeDir: session.homeDir,
           accessMode: session.accessMode,
           alwaysAllowedTools: session.alwaysAllowed,
-          checkCommunicationPolicy: options.checkCommunicationPolicy,
+          communicationLimits: {
+            depth: session.activeChain?.hops ?? 0,
+            maxDepth: communicationGuard.maxHops,
+            budgetRemaining: Math.min(usage.remainingCalls, usage.remainingTokens),
+          },
+          checkCommunicationPolicy: (commCall) => {
+            if (commCall.toolName === 'message_bot') {
+              const args = commCall.input && typeof commCall.input === 'object' ? (commCall.input as Record<string, unknown>) : {}
+              const targetBotId = typeof args.botId === 'string' ? args.botId.trim() : ''
+              const text = typeof args.text === 'string' ? args.text : ''
+              if (targetBotId) {
+                const check = communicationGuard.evaluate({
+                  senderBotId: session!.botId,
+                  targetBotId,
+                  activeChain: session!.activeChain ?? null,
+                  estimatedTokens: estimatePromptTokens(text),
+                })
+                if (!check.allowed) {
+                  return { reason: check.reason }
+                }
+              }
+            }
+            return options.checkCommunicationPolicy?.(commCall) ?? null
+          },
         })
         if (policy.decision === 'block') {
           return { block: true, reason: policy.reason }
@@ -863,6 +1165,10 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       itemRowIds: rowIds,
       alwaysAllowed,
       lastActivityAt: record.lastMessageAt,
+      activeOrigin: undefined,
+      activeChain: undefined,
+      activeTurnPromptText: '',
+      activeTurnReplyText: '',
       queuedPrompts: [],
       runToken: 0,
       pendingBuiltinAudit: new Map(),
@@ -1042,14 +1348,16 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       const live = resolvedLive.get(botId)
       if (live && !live.disposed) {
         live.botName = updated.name
-        live.handle.setPersonaPrompt?.(
-          renderBotPersonaPrompt({
-            name: updated.name,
-            instructions: updated.instructions,
-            homeDir: live.homeDir,
-            memories: store.listMemoriesForPrompt(updated.id),
-          }),
-        )
+        const activeBotOrigin =
+          live.activeOrigin?.kind === 'bot'
+            ? {
+                botId: live.activeOrigin.botId,
+                botName: live.activeOrigin.botName,
+                hops: live.activeChain?.hops ?? 1,
+                maxHops: communicationGuard.maxHops,
+              }
+            : undefined
+        live.handle.setPersonaPrompt?.(buildPersonaPromptForRecord(updated, live.homeDir, activeBotOrigin))
         if (patch.settings !== undefined) {
           live.handle.setCompactionSettings?.(updated.settings.compaction)
           if (updated.settings.proactiveIdleCompact && updated.settings.resumeCompactIdleMs > 0) {
@@ -1090,6 +1398,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       if (!existing) return
       const homeDir = botHomeDir(botId)
       await disposeLiveSession(botId)
+      communicationGuard.reset(botId)
       await fs.rm(homeDir, { recursive: true, force: true })
       store.deleteBot(botId)
       broadcastList()
@@ -1104,77 +1413,10 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     },
 
     async prompt(botId: string, text: string, promptOptions?: BotPromptOptions) {
-      const store = ensureDb()
-      const record = store.getBot(botId)
-      if (!record) throw new Error('That bot no longer exists.')
-
-      const trimmed = text.trim()
-      const attachments = promptOptions?.attachments ?? []
-      if (!trimmed && attachments.length === 0) return
-
-      clearIdleTimer(botId)
-      const dbLastMessageAt = record.lastMessageAt
-      const live = await ensureLiveSession(botId)
-      if (live.transcript.busy) {
-        throw new Error('This bot is already working on a reply. Wait for it to finish or stop it first.')
-      }
-      if (!live.handle.model) {
-        throw new Error('No AI model is configured. Add a provider and model in Preferences › AI.')
-      }
-
-      const prepared = attachments.length > 0 ? await live.handle.prepareAttachments(attachments) : null
-      const quote = parseMessageQuote(promptOptions?.quote)
-      const shownAttachments = prepared && prepared.shown.length > 0 ? prepared.shown : undefined
-      const quotedText = formatQuotedPrompt(trimmed, quote)
-      const modelMessage = prepared?.text ? (quotedText ? `${prepared.text}\n${quotedText}` : prepared.text) : quotedText
-      const images = prepared?.images.length ? prepared.images : undefined
-      const entry: QueuedBotPrompt = {
-        id: randomUUID(),
-        text: trimmed,
-        ...(shownAttachments ? { attachments: shownAttachments } : {}),
-        ...(quote ? { quote } : {}),
-        modelMessage,
-        ...(images ? { images } : {}),
-      }
-
-      // If compaction is already running (e.g. proactive idle or manual compaction), queue behind it.
-      if (live.compacting) {
-        live.queuedPrompts.push(entry)
-        emit(live, {
-          type: 'queued',
-          id: entry.id,
-          text: entry.text,
-          ...(entry.attachments ? { attachments: entry.attachments } : {}),
-        })
-        return
-      }
-
-      const latestRecord = store.getBot(botId) ?? record
-      const lastActivityAt = live.lastActivityAt ?? dbLastMessageAt
-      const stats = live.handle.getContextStats?.()
-      const resumeDecision = evaluateResumeCompaction({
-        now: now(),
-        lastActivityAt,
-        idleThresholdMs: latestRecord.settings.resumeCompactIdleMs,
-        estimatedTokens: stats?.estimatedTokens ?? 0,
-        minTokens: latestRecord.settings.resumeCompactMinTokens,
-        alreadyCompacted: stats?.alreadyCompacted ?? false,
-        hasHistory: stats?.hasHistory ?? false,
+      await enqueueOrDispatchPrompt(botId, {
+        text,
+        promptOptions,
       })
-
-      if (resumeDecision.shouldCompact && live.handle.compact) {
-        live.queuedPrompts.push(entry)
-        emit(live, {
-          type: 'queued',
-          id: entry.id,
-          text: entry.text,
-          ...(entry.attachments ? { attachments: entry.attachments } : {}),
-        })
-        void runIdleCompaction(live, 'resume')
-        return
-      }
-
-      dispatchBotPrompt(live, latestRecord.name, entry)
     },
 
     async abort(botId: string) {
@@ -1346,6 +1588,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       }
       resolvedLive.clear()
       liveSessions.clear()
+      communicationGuard.reset()
       try {
         db?.close()
       } catch {

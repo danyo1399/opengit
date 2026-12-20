@@ -6,6 +6,7 @@ import { create } from 'zustand'
 import type { StoreApi } from 'zustand'
 import type { AgentChatEvent } from '@shared/agentChat'
 import {
+  BotCompletionTracker,
   ChatCompletionTracker,
   formatSystemNotificationBody,
   markAllNotificationsRead,
@@ -18,6 +19,7 @@ import {
 import { api } from '@renderer/api/client'
 import { navigateToAgentTerminal } from '@renderer/state/actions/terminal'
 import { useApp } from '@renderer/state/appStore'
+import { useBots } from '@renderer/state/botStore'
 import { activeWorktreeTerminal, type RepoState } from '@renderer/state/repoStore'
 import { baseName } from '@renderer/util/format'
 import { pathKey, samePath } from '@renderer/util/paths'
@@ -43,10 +45,16 @@ const lastInteractionAt = new Map<string, number>()
 
 const chatInteractionKey = (repoPath: string, sessionId: string): string => `chat:${pathKey(repoPath)}\0${sessionId}`
 const terminalInteractionKey = (terminalId: string): string => `terminal:${terminalId}`
+const botInteractionKey = (botId: string): string => `bot:${botId}`
 
 /** Record that the user just interacted with an agent chat session. */
 export function recordChatInteraction(repoPath: string, sessionId: string, now: number = Date.now()): void {
   lastInteractionAt.set(chatInteractionKey(repoPath, sessionId), now)
+}
+
+/** Record that the user just interacted with a bot conversation. */
+export function recordBotInteraction(botId: string, now: number = Date.now()): void {
+  lastInteractionAt.set(botInteractionKey(botId), now)
 }
 
 /** Record that the user just interacted with (viewed) a terminal tab. */
@@ -61,6 +69,7 @@ export function clearTerminalInteraction(terminalId: string): void {
 
 function lastInteractionForSource(source: NotificationSource): number | undefined {
   if (source.kind === 'agent-terminal') return lastInteractionAt.get(terminalInteractionKey(source.terminalId))
+  if (source.kind === 'bot') return lastInteractionAt.get(botInteractionKey(source.botId))
   if (!source.sessionId) return undefined
   return lastInteractionAt.get(chatInteractionKey(source.repoPath, source.sessionId))
 }
@@ -123,8 +132,12 @@ function activeRepoState(): { repoPath: string; store: StoreApi<RepoState>; stat
   return { repoPath: activeTab.repoPath, store, state: store.getState() }
 }
 
-/** Whether `source` is currently visible in the active repository tab's open chat or terminal panel. */
+/** Whether `source` is currently visible in the active repository tab's open chat, terminal, or Bots panel. */
 export function isNotificationSourceVisible(source: NotificationSource): boolean {
+  if (source.kind === 'bot') {
+    const botsState = useBots.getState()
+    return botsState.paneOpen && botsState.activeBotId === source.botId
+  }
   const active = activeRepoState()
   if (!active) return false
   const { repoPath, state } = active
@@ -200,6 +213,7 @@ export function repoContextLabel(repoPath: string, cwd?: string): string {
 }
 
 const chatTracker = new ChatCompletionTracker()
+const botTracker = new BotCompletionTracker()
 
 /** Feed a global `chat:event` into the completion tracker and notify when settled. */
 export function notifyAgentChatEvent(cwd: string, sessionId: string, event: AgentChatEvent): void {
@@ -220,13 +234,49 @@ export function notifyAgentChatEvent(cwd: string, sessionId: string, event: Agen
   )
 }
 
+/** Feed a global `bots:event` into the bot completion tracker and notify on background/headless completion. */
+export function notifyBotEvent(botId: string, event: AgentChatEvent): void {
+  if (event.type === 'user' && (!event.origin || event.origin.kind === 'user')) {
+    recordBotInteraction(botId)
+  }
+  const completion = botTracker.observe(botId, event)
+  if (!completion) return
+
+  const { paneOpen, activeBotId, bots } = useBots.getState()
+  const visible = paneOpen && activeBotId === botId
+  if (visible && !completion.failed) return
+
+  const botName = bots.find((bot) => bot.id === botId)?.name ?? botId
+  const origin = completion.origin
+  const senderLabel =
+    origin?.kind === 'bot'
+      ? `from ${bots.find((bot) => bot.id === origin.botId)?.name ?? origin.botName ?? origin.botId}`
+      : origin?.kind === 'system'
+        ? origin.label || 'System'
+        : 'Bot'
+  useNotifications.getState().add(
+    {
+      kind: 'bot-message',
+      title: completion.failed ? `${botName} failed` : `${botName} replied`,
+      body: completion.body,
+      context: senderLabel,
+      source: { kind: 'bot', botId },
+    },
+    { failed: completion.failed },
+  )
+}
+
 /**
- * Open the repository tab and panel/terminal that originated `notification`.
+ * Open the repository tab and panel/terminal (or bot chat) that originated `notification`.
  * Intentionally does NOT mark the notification as read.
  */
 export async function navigateToNotification(notification: AppNotification): Promise<void> {
   if (notification.source.kind === 'agent-terminal') {
     await navigateToAgentTerminal(notification.source)
+    return
+  }
+  if (notification.source.kind === 'bot') {
+    await useBots.getState().openBot(notification.source.botId)
     return
   }
 

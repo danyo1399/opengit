@@ -929,6 +929,7 @@ describe('compaction settings, model-aware reserveTokens, and compaction_end eve
       'bot_read_message',
       'remember',
       'recall_memories',
+      'message_bot',
     ])
 
     // Manual compact forwards optional focus instructions and preserves prior transcript rows.

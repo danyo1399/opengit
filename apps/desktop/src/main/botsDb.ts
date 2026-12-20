@@ -20,12 +20,16 @@ import {
   type AgentAttachmentInfo,
   type AgentTranscript,
   type AgentTranscriptItem,
+  type MessageChainMeta,
+  type MessageOrigin,
   type MessageQuote,
 } from '../shared/agentChat'
 import {
   BOT_MEMORY_MAX_PER_BOT,
   BOT_MEMORY_PROMPT_MAX_ITEMS,
   parseBotSettingsJson,
+  parseMessageChain,
+  parseMessageOrigin,
   parseMessageQuote,
   serializeBotSettingsJson,
   validBotMemoryKind,
@@ -83,6 +87,8 @@ export interface BotReadableMessage {
   text: string
   error?: string
   quote?: MessageQuote
+  origin?: MessageOrigin
+  chain?: MessageChainMeta
   attachments?: string[]
   tool?: {
     name: string
@@ -231,7 +237,7 @@ function rowToToolApprovalRecord(row: Record<string, unknown>): BotToolApprovalR
 export function classifyTranscriptItem(item: AgentTranscriptItem): { role: BotMessageRole; kind: BotMessageKind } {
   switch (item.kind) {
     case 'user':
-      return { role: 'user', kind: 'text' }
+      return { role: item.origin?.kind === 'system' ? 'system' : 'user', kind: 'text' }
     case 'assistant':
       return { role: 'assistant', kind: item.thinking && !item.text && !item.error ? 'thinking' : 'text' }
     case 'tool':
@@ -316,6 +322,8 @@ function parsePersistedItem(row: Pick<BotMessageRow, 'id' | 'payload' | 'at'>): 
   const kind = obj.kind
   if (kind === 'user') {
     const quote = parseMessageQuote(obj.quote)
+    const origin = parseMessageOrigin(obj.origin)
+    const chain = parseMessageChain(obj.chain)
     const attachments = Array.isArray(obj.attachments) ? (obj.attachments as AgentAttachmentInfo[]) : undefined
     return {
       kind: 'user',
@@ -324,6 +332,8 @@ function parsePersistedItem(row: Pick<BotMessageRow, 'id' | 'payload' | 'at'>): 
       at: row.at,
       ...(attachments?.length ? { attachments } : {}),
       ...(quote ? { quote } : {}),
+      ...(origin ? { origin } : {}),
+      ...(chain ? { chain } : {}),
     }
   }
   if (kind === 'assistant') {
@@ -875,6 +885,8 @@ export function openBotsDb(filePath: string): BotsDb {
             at: row.at,
             text: item.text,
             ...(item.quote ? { quote: item.quote } : {}),
+            ...(item.origin ? { origin: item.origin } : {}),
+            ...(item.chain ? { chain: item.chain } : {}),
             ...(item.attachments?.length ? { attachments: item.attachments.map((att) => att.name) } : {}),
           }
         case 'assistant':
