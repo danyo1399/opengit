@@ -4,6 +4,8 @@ import { describe, expect, it } from 'vitest'
 import { panelSideToTooltipSide, positionSidePreview, sidePreviewMaxWidth } from '../src/renderer/src/ui/SidePreview'
 import { parseTooltipPills, positionTooltip, serializeTooltipPills, shouldHandleTooltipScroll, sideTooltipMaxWidth, TooltipContent } from '../src/renderer/src/ui/Tooltip'
 import { resolveDiffHeaderPath } from '../src/renderer/src/util/diff'
+import { workflowRunTooltip } from '../src/renderer/src/util/workflowRuns'
+import type { WorkflowRun } from '../src/shared/types'
 
 describe('serializeTooltipPills and parseTooltipPills', () => {
   it('returns undefined for empty or whitespace-only pill arrays', () => {
@@ -513,5 +515,81 @@ describe('shouldHandleTooltipScroll', () => {
     expect(shouldHandleTooltipScroll(enclosingScroller, anchor)).toBe(true)
     expect(shouldHandleTooltipScroll({ contains: () => false }, null)).toBe(true)
     expect(shouldHandleTooltipScroll({ contains: () => false }, { isConnected: false })).toBe(true)
+  })
+})
+
+describe('workflowRunTooltip', () => {
+  const now = Date.parse('2026-12-20T18:00:00Z')
+  const baseRun: WorkflowRun = {
+    id: 218,
+    runNumber: 218,
+    attempt: 1,
+    name: 'CI',
+    title: 'feat(commit): add smart amend hint, commit message checks, and diff TODO scan',
+    status: 'completed',
+    conclusion: 'success',
+    event: 'push',
+    branch: 'develop',
+    sha: 'e353be21234567890abcdef1234567890abcdef1',
+    actor: 'danyo1399',
+    actorAvatarUrl: '',
+    startedAt: now - (4 * 60 + 3 * 60 + 13) * 1000,
+    createdAt: now - 8 * 60 * 1000,
+    updatedAt: now - 4 * 60 * 1000,
+    url: 'https://github.com/octocat/demo/actions/runs/218',
+  }
+
+  it('formats title, summary with duration and relative time, and git details on three lines', () => {
+    expect(workflowRunTooltip(baseRun, now)).toBe(
+      [
+        'feat(commit): add smart amend hint, commit message checks, and diff TODO scan',
+        'CI #218 · Succeeded (3m 13s) · 4 minutes ago',
+        'develop · e353be2 · Push · by danyo1399',
+      ].join('\n'),
+    )
+  })
+
+  it('falls back to workflow name and computes live duration for in-progress runs', () => {
+    expect(
+      workflowRunTooltip(
+        {
+          ...baseRun,
+          title: '',
+          status: 'in_progress',
+          conclusion: null,
+          actor: '',
+          startedAt: now - 95 * 1000,
+          updatedAt: now - 60 * 1000,
+        },
+        now,
+      ),
+    ).toBe(['CI', 'CI #218 · In progress (1m 35s) · 1 minute ago', 'develop · e353be2 · Push'].join('\n'))
+  })
+
+  it('omits missing optional metadata cleanly for queued runs', () => {
+    expect(
+      workflowRunTooltip(
+        {
+          ...baseRun,
+          runNumber: 0,
+          status: 'queued',
+          conclusion: null,
+          event: 'workflow_dispatch',
+          branch: '',
+          sha: '',
+          actor: '',
+          startedAt: 0,
+          createdAt: now - 2 * 60 * 1000,
+          updatedAt: 0,
+        },
+        now,
+      ),
+    ).toBe(
+      [
+        'feat(commit): add smart amend hint, commit message checks, and diff TODO scan',
+        'CI · Queued · 2 minutes ago',
+        'Manual',
+      ].join('\n'),
+    )
   })
 })

@@ -1,7 +1,7 @@
 /** Presentation helpers shared by the Actions sidebar section and the workflow run details view. */
 import { Ban, CheckCircle2, Clock, Loader2, MinusCircle, SkipForward, XCircle } from 'lucide-react'
 import type { WorkflowRun } from '@shared/types'
-import { formatDuration } from './format'
+import { formatDuration, relativeTime, shortSha } from './format'
 
 export interface RunStatePresentation {
   icon: typeof Ban
@@ -72,4 +72,22 @@ export function eventLabel(event: string): string {
 export function workflowRunLabel(run: Pick<WorkflowRun, 'name' | 'runNumber'>): string {
   const base = run.name || 'Workflow'
   return run.runNumber > 0 ? `${base} #${run.runNumber}` : base
+}
+
+/** Multi-line hover popover text summarising a workflow run's title, outcome, timing, and git context. */
+export function workflowRunTooltip(run: WorkflowRun, now = Date.now()): string {
+  const state = runStateOf(run.status, run.conclusion)
+  const duration = runDuration(run, now)
+  const timestamp = run.updatedAt || run.createdAt
+  const when = timestamp ? relativeTime(timestamp, now) : ''
+  const details = [
+    run.branch,
+    run.sha ? shortSha(run.sha) : '',
+    eventLabel(run.event),
+    run.actor ? `by ${run.actor}` : '',
+  ]
+    .filter(Boolean)
+    .join(' · ')
+  const summary = [workflowRunLabel(run), duration ? `${state.label} (${duration})` : state.label, when].filter(Boolean).join(' · ')
+  return [run.title || run.name, summary, details].filter(Boolean).join('\n')
 }

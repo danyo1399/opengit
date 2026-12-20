@@ -1,32 +1,97 @@
 /** The recent runs of the repository's GitHub Actions workflows, in the left panel. */
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { WorkflowRun } from '@shared/types'
 import { api, errorMessage } from '@renderer/api/client'
 import { copyText } from '@renderer/state/actions/repository'
 import { useRepo, useRepoStore } from '@renderer/state/repoStore'
 import { openContextMenu, type MenuItem } from '@renderer/state/uiStore'
 import { SegmentedControl, Spinner } from '@renderer/ui/Misc'
+import { SidePreview } from '@renderer/ui/SidePreview'
+import { TooltipContent } from '@renderer/ui/Tooltip'
 import { cx } from '@renderer/util/cx'
-import { compactRelativeTime, relativeTime, shortSha } from '@renderer/util/format'
-import { eventLabel, runDuration, runStateOf, workflowRunLabel } from '@renderer/util/workflowRuns'
+import { compactRelativeTime, shortSha } from '@renderer/util/format'
+import { runDuration, runStateOf, workflowRunLabel, workflowRunTooltip } from '@renderer/util/workflowRuns'
 
 type Load =
   | { status: 'loading' }
   | { status: 'unavailable'; reason: string }
   | { status: 'ready'; runs: WorkflowRun[]; slug: string; branch: string }
 
-function runTip(run: WorkflowRun, statusLabel: string, duration: string): string {
-  const when = relativeTime(run.updatedAt || run.createdAt)
-  const details = [
-    run.branch,
-    run.sha ? shortSha(run.sha) : '',
-    eventLabel(run.event),
-    run.actor ? `by ${run.actor}` : '',
-  ]
-    .filter(Boolean)
-    .join(' · ')
-  const summary = [workflowRunLabel(run), duration ? `${statusLabel} (${duration})` : statusLabel, when].filter(Boolean).join(' · ')
-  return [run.title || run.name, summary, details].filter(Boolean).join('\n')
+function WorkflowRunRow({
+  run,
+  active,
+  onOpen,
+  onContextMenu,
+  onHoverStart,
+  onHoverUpdate,
+  onHoverEnd,
+}: {
+  run: WorkflowRun
+  active: boolean
+  onOpen: (run: WorkflowRun) => void
+  onContextMenu: (event: React.MouseEvent, run: WorkflowRun) => void
+  onHoverStart: (run: WorkflowRun, el: HTMLElement) => void
+  onHoverUpdate: (run: WorkflowRun, el: HTMLElement) => void
+  onHoverEnd: (el: HTMLElement) => void
+}) {
+  const rowRef = useRef<HTMLDivElement>(null)
+  const state = runStateOf(run.status, run.conclusion)
+  const Icon = state.icon
+  const duration = runDuration(run)
+  const timestamp = run.updatedAt || run.createdAt
+
+  useEffect(() => {
+    const el = rowRef.current
+    return () => {
+      if (el) onHoverEnd(el)
+    }
+  }, [onHoverEnd])
+
+  useEffect(() => {
+    if (rowRef.current) onHoverUpdate(run, rowRef.current)
+  }, [run, onHoverUpdate])
+
+  return (
+    <div
+      ref={rowRef}
+      className={cx('og-row og-run', active && 'og-row--active')}
+      data-testid={`workflow-run-${run.id}`}
+      data-state={state.stateKey}
+      role="button"
+      tabIndex={0}
+      onMouseEnter={(event) => onHoverStart(run, event.currentTarget)}
+      onMouseLeave={(event) => onHoverEnd(event.currentTarget)}
+      onClick={() => onOpen(run)}
+      onKeyDown={(event) => {
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault()
+          onOpen(run)
+        }
+      }}
+      onContextMenu={(event) => {
+        event.preventDefault()
+        onContextMenu(event, run)
+      }}
+    >
+      <Icon
+        className={state.tone === 'running' ? 'og-run__icon og-run__icon--spin' : 'og-run__icon'}
+        data-tone={state.tone}
+        aria-label={state.label}
+      />
+      <div className="og-run__body">
+        <div className="og-run__top">
+          <span className="og-run__title og-truncate">{run.title || run.name}</span>
+          <span className="og-run__time">{compactRelativeTime(timestamp)}</span>
+        </div>
+        <div className="og-run__meta">
+          <span className="og-run__workflow og-truncate">{workflowRunLabel(run)}</span>
+          {run.branch && <span className="og-run__ref og-truncate">{run.branch}</span>}
+          {run.sha && <span className="og-run__sha">{shortSha(run.sha)}</span>}
+          {duration && <span className="og-run__duration">{duration}</span>}
+        </div>
+      </div>
+    </div>
+  )
 }
 
 export function ActionsSection({ refreshKey = 0 }: { refreshKey?: number } = {}) {
@@ -39,6 +104,19 @@ export function ActionsSection({ refreshKey = 0 }: { refreshKey?: number } = {})
   const headSha = head && head.type !== 'unborn' ? head.sha : ''
   const [scope, setScope] = useState<'all' | 'branch'>('all')
   const [load, setLoad] = useState<Load>({ status: 'loading' })
+  const [hoveredRun, setHoveredRun] = useState<{ run: WorkflowRun; el: HTMLElement } | null>(null)
+
+  const handleRunHoverStart = useCallback((run: WorkflowRun, el: HTMLElement) => {
+    setHoveredRun({ run, el })
+  }, [])
+
+  const handleRunHoverUpdate = useCallback((run: WorkflowRun, el: HTMLElement) => {
+    setHoveredRun((current) => (current && current.el === el && current.run !== run ? { run, el } : current))
+  }, [])
+
+  const handleRunHoverEnd = useCallback((el: HTMLElement) => {
+    setHoveredRun((current) => (current && current.el === el ? null : current))
+  }, [])
 
   const effectiveBranch = scope === 'branch' && branch ? branch : ''
 
@@ -77,6 +155,8 @@ export function ActionsSection({ refreshKey = 0 }: { refreshKey?: number } = {})
     { label: 'Copy link', onSelect: () => void copyText(run.url, 'Link') },
   ]
 
+  const hoveredTip = load.status === 'ready' && hoveredRun ? workflowRunTooltip(hoveredRun.run) : ''
+
   return (
     <div className="og-side__section-content" data-testid="actions-section">
       {branch && load.status !== 'unavailable' && (
@@ -104,52 +184,18 @@ export function ActionsSection({ refreshKey = 0 }: { refreshKey?: number } = {})
         <div className="og-side__note">No workflow runs{load.branch ? ` on ${load.branch}` : ''} yet.</div>
       )}
       {load.status === 'ready' &&
-        load.runs.map((run) => {
-          const state = runStateOf(run.status, run.conclusion)
-          const Icon = state.icon
-          const duration = runDuration(run)
-          const timestamp = run.updatedAt || run.createdAt
-          return (
-            <div
-              key={run.id}
-              className={cx('og-row og-run', activeRunId === run.id && 'og-row--active')}
-              data-testid={`workflow-run-${run.id}`}
-              data-state={state.stateKey}
-              role="button"
-              tabIndex={0}
-              data-tip={runTip(run, state.label, duration)}
-              onClick={() => openRun(run)}
-              onKeyDown={(event) => {
-                if (event.key === 'Enter' || event.key === ' ') {
-                  event.preventDefault()
-                  openRun(run)
-                }
-              }}
-              onContextMenu={(event) => {
-                event.preventDefault()
-                openContextMenu(event, menu(run))
-              }}
-            >
-              <Icon
-                className={state.tone === 'running' ? 'og-run__icon og-run__icon--spin' : 'og-run__icon'}
-                data-tone={state.tone}
-                aria-label={state.label}
-              />
-              <div className="og-run__body">
-                <div className="og-run__top">
-                  <span className="og-run__title og-truncate">{run.title || run.name}</span>
-                  <span className="og-run__time">{compactRelativeTime(timestamp)}</span>
-                </div>
-                <div className="og-run__meta">
-                  <span className="og-run__workflow og-truncate">{workflowRunLabel(run)}</span>
-                  {run.branch && <span className="og-run__ref og-truncate">{run.branch}</span>}
-                  {run.sha && <span className="og-run__sha">{shortSha(run.sha)}</span>}
-                  {duration && <span className="og-run__duration">{duration}</span>}
-                </div>
-              </div>
-            </div>
-          )
-        })}
+        load.runs.map((run) => (
+          <WorkflowRunRow
+            key={run.id}
+            run={run}
+            active={activeRunId === run.id}
+            onOpen={openRun}
+            onContextMenu={(event, target) => openContextMenu(event, menu(target))}
+            onHoverStart={handleRunHoverStart}
+            onHoverUpdate={handleRunHoverUpdate}
+            onHoverEnd={handleRunHoverEnd}
+          />
+        ))}
       {load.status === 'ready' && (
         <div className="og-side__foot">
           <span className="og-truncate og-faint">
@@ -158,6 +204,9 @@ export function ActionsSection({ refreshKey = 0 }: { refreshKey?: number } = {})
           </span>
         </div>
       )}
+      <SidePreview side="left" anchorEl={hoveredTip ? hoveredRun?.el ?? null : null}>
+        {hoveredTip ? <TooltipContent text={hoveredTip} /> : null}
+      </SidePreview>
     </div>
   )
 }

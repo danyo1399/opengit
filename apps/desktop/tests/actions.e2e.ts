@@ -22,6 +22,7 @@ const run = (
   branch: string,
   minutesAgo: number,
   sha = 'a8cd387' + '0'.repeat(33),
+  actor = '',
 ) => ({
   databaseId: id,
   number: runNumber,
@@ -33,6 +34,7 @@ const run = (
   event: 'push',
   headBranch: branch,
   headSha: sha,
+  ...(actor ? { actor } : {}),
   startedAt: new Date(Date.now() - (minutesAgo + 2) * 60_000).toISOString(),
   createdAt: new Date(Date.now() - (minutesAgo + 3) * 60_000).toISOString(),
   updatedAt: new Date(Date.now() - minutesAgo * 60_000).toISOString(),
@@ -205,7 +207,7 @@ describe('GitHub Actions', () => {
     expect(secondText).toContain('a8cd387')
     expect(await second.getAttribute('data-state')).toBe('failed')
 
-    expect(await first.getAttribute('data-tip')).toContain('Switch macOS workflows to macos-26-intel runner')
+    expect(await first.getAttribute('data-tip')).toBeNull()
     await expect.poll(() => section.locator('.og-side__foot').innerText()).toContain('octocat/demo')
 
     const initialLog = await fs.readFile(fixture.path('gh.log'), 'utf8')
@@ -286,5 +288,112 @@ describe('GitHub Actions', () => {
     await section.waitFor()
     await section.getByText('Sign in to GitHub in Preferences › GitHub, or run "gh auth login" in a terminal.').waitFor()
     expect(await section.locator('[data-testid^="workflow-run-"]').count()).toBe(0)
+  })
+
+  test('places workflow run hover popovers to the right of the left panel without covering neighboring runs', async () => {
+    const fixture = await repository()
+    const longTitle = 'feat(commit): add smart amend hint, commit message checks, and diff TODO scan'
+    const run1 = run(1, 219, 'CI', 'First run above the hovered workflow run', 'in_progress', null, 'main', 1, '1111111' + '0'.repeat(33), 'danyo1399')
+    const run2 = run(2, 218, 'CI', longTitle, 'completed', 'success', 'develop', 4, 'e353be2' + '0'.repeat(33), 'danyo1399')
+    const run3 = run(3, 217, 'Release', 'Third run below the hovered workflow run', 'completed', 'failure', 'main', 12, 'abcdef0' + '0'.repeat(33), 'ada')
+
+    const bin = await standInGh(fixture, [run1, run2, run3], [run1, run3], [])
+    const { page, screenshot } = await open(fixture, { path: bin })
+    await ensureSectionOpen(page, 'actions')
+    const section = page.locator('[data-section="actions"]')
+    await section.waitFor()
+
+    const first = section.getByTestId('workflow-run-1')
+    const second = section.getByTestId('workflow-run-2')
+    const third = section.getByTestId('workflow-run-3')
+    await first.waitFor()
+    await second.waitFor()
+    await third.waitFor()
+
+    const firstBox = (await first.boundingBox())!
+    const secondBox = (await second.boundingBox())!
+    const thirdBox = (await third.boundingBox())!
+    const viewport = await page.evaluate(() => ({ width: window.innerWidth, height: window.innerHeight }))
+
+    const overlaps = (
+      a: { x: number; y: number; width: number; height: number },
+      b: { x: number; y: number; width: number; height: number },
+    ) => a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y
+
+    const ghCallsBeforeHover = (await fs.readFile(fixture.path('gh.log'), 'utf8')).split('\n').filter(Boolean).length
+
+    // Hovering the middle run shows its popover wholly to the right, top-aligned, without overlapping adjacent rows.
+    await second.hover()
+    const tooltip = page.locator('.og-tooltip')
+    await tooltip.waitFor({ state: 'visible' })
+    await expect.poll(() => tooltip.evaluate((el) => getComputedStyle(el).opacity)).toBe('1')
+    expect(await tooltip.count()).toBe(1)
+    expect(await second.getAttribute('data-tip')).toBeNull()
+    expect(await tooltip.getAttribute('data-side')).toBe('right')
+
+    const secondTipText = await tooltip.locator('.og-tooltip__text').innerText()
+    expect(secondTipText).toContain(longTitle)
+    expect(secondTipText).toContain('CI #218 · Succeeded (2m) · ')
+    expect(secondTipText).toContain('develop · e353be2 · Push · by danyo1399')
+
+    const portalInfo = await tooltip.evaluate((el) => ({
+      parentTag: el.parentElement?.tagName,
+      position: getComputedStyle(el).position,
+    }))
+    expect(portalInfo).toEqual({ parentTag: 'BODY', position: 'fixed' })
+
+    const tooltip2Box = (await tooltip.boundingBox())!
+    expect(tooltip2Box.x).toBeGreaterThanOrEqual(secondBox.x + secondBox.width)
+    expect(Math.abs(tooltip2Box.y - secondBox.y)).toBeLessThanOrEqual(2)
+    expect(overlaps(tooltip2Box, firstBox)).toBe(false)
+    expect(overlaps(tooltip2Box, secondBox)).toBe(false)
+    expect(overlaps(tooltip2Box, thirdBox)).toBe(false)
+    expect(tooltip2Box.x + tooltip2Box.width).toBeLessThanOrEqual(viewport.width - 7.5)
+    expect(tooltip2Box.y).toBeGreaterThanOrEqual(7.5)
+    expect(tooltip2Box.y + tooltip2Box.height).toBeLessThanOrEqual(viewport.height - 7.5)
+
+    await screenshot('actions-panel-tooltip-right')
+
+    // Moving hover to another run updates content and keeps right-side, non-overlapping placement.
+    await third.hover()
+    await expect.poll(() => tooltip.locator('.og-tooltip__text').innerText()).toContain('Release #217 · Failed (2m) · ')
+    await expect.poll(() => tooltip.evaluate((el) => getComputedStyle(el).opacity)).toBe('1')
+    expect(await tooltip.count()).toBe(1)
+    expect(await tooltip.getAttribute('data-side')).toBe('right')
+    expect(await tooltip.locator('.og-tooltip__text').innerText()).toContain('main · abcdef0 · Push · by ada')
+
+    const tooltip3Box = (await tooltip.boundingBox())!
+    expect(tooltip3Box.x).toBeGreaterThanOrEqual(thirdBox.x + thirdBox.width)
+    expect(Math.abs(tooltip3Box.y - thirdBox.y)).toBeLessThanOrEqual(2)
+    expect(overlaps(tooltip3Box, secondBox)).toBe(false)
+    expect(overlaps(tooltip3Box, thirdBox)).toBe(false)
+
+    // Hovering triggers zero additional gh CLI calls.
+    const ghCallsAfterHover = (await fs.readFile(fixture.path('gh.log'), 'utf8')).split('\n').filter(Boolean).length
+    expect(ghCallsAfterHover).toBe(ghCallsBeforeHover)
+
+    // Escape dismisses the hover popover.
+    await page.keyboard.press('Escape')
+    await tooltip.waitFor({ state: 'detached' })
+
+    // Under "This branch", hovering a filtered workflow run also opens the popover to the right without overlapping neighbors.
+    await section.getByRole('radio', { name: 'This branch' }).click()
+    await waitFor(
+      () => section.locator('[data-testid^="workflow-run-"]').count(),
+      (count) => count === 2,
+      'only main runs to be listed',
+    )
+    const branchFirst = section.getByTestId('workflow-run-1')
+    const branchSecond = section.getByTestId('workflow-run-3')
+    const branchFirstBox = (await branchFirst.boundingBox())!
+    const branchSecondBox = (await branchSecond.boundingBox())!
+    await branchFirst.hover()
+    await tooltip.waitFor({ state: 'visible' })
+    await expect.poll(() => tooltip.evaluate((el) => getComputedStyle(el).opacity)).toBe('1')
+    expect(await tooltip.getAttribute('data-side')).toBe('right')
+    const branchTipBox = (await tooltip.boundingBox())!
+    expect(branchTipBox.x).toBeGreaterThanOrEqual(branchFirstBox.x + branchFirstBox.width)
+    expect(overlaps(branchTipBox, branchFirstBox)).toBe(false)
+    expect(overlaps(branchTipBox, branchSecondBox)).toBe(false)
   })
 })
