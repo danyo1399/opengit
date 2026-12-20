@@ -23,10 +23,52 @@ export interface BotCompactionSettings {
 
 export interface BotSettings {
   compaction: BotCompactionSettings
+  /**
+   * Idle threshold in milliseconds after which resuming a bot compacts its session before
+   * dispatching the next user prompt (defaults to 30 minutes). Set to `0` to disable idle compaction.
+   */
+  resumeCompactIdleMs: number
+  /**
+   * Estimated active context token floor below which idle compaction is skipped
+   * (defaults to 20,000 tokens).
+   */
+  resumeCompactMinTokens: number
+  /**
+   * Optional proactive idle compaction (off by default): when enabled, the bot manager arms a timer
+   * when a run settles and compacts in the background once the idle threshold elapses.
+   */
+  proactiveIdleCompact: boolean
 }
 
 export interface BotSettingsPatch {
   compaction?: Partial<BotCompactionSettings>
+  resumeCompactIdleMs?: number
+  resumeCompactMinTokens?: number
+  proactiveIdleCompact?: boolean
+}
+
+export interface ResumeCompactionCheckInput {
+  now: number
+  lastActivityAt: number | null
+  idleThresholdMs: number
+  estimatedTokens: number
+  minTokens: number
+  alreadyCompacted?: boolean
+  hasHistory?: boolean
+}
+
+export type ResumeCompactionSkipReason =
+  | 'disabled'
+  | 'no_activity'
+  | 'short_idle'
+  | 'no_history'
+  | 'already_compacted'
+  | 'below_token_floor'
+
+export interface ResumeCompactionDecision {
+  shouldCompact: boolean
+  reason: 'compact' | ResumeCompactionSkipReason
+  idleMs: number | null
 }
 
 export interface BotCompactionResult {
@@ -56,6 +98,11 @@ export interface BotPromptMemory {
 
 export const DEFAULT_BOT_COMPACTION_KEEP_RECENT_TOKENS = 8_000
 export const DEFAULT_BOT_COMPACTION_TARGET_CONTEXT_TOKENS = 24_000
+export const DEFAULT_BOT_RESUME_COMPACT_IDLE_MS = 30 * 60 * 1_000
+export const DEFAULT_BOT_RESUME_COMPACT_MIN_TOKENS = 20_000
+export const DEFAULT_BOT_PROACTIVE_IDLE_COMPACT = false
+export const BOT_RESUME_COMPACTION_INSTRUCTIONS =
+  'Preserve durable user facts, preferences, decisions, constraints, and standing rules in the summary so the resumed conversation retains key context without re-sending older turns.'
 export const DEFAULT_MODEL_CONTEXT_WINDOW = 128_000
 export const BOT_MEMORY_MAX_PER_BOT = 500
 export const BOT_MEMORY_PROMPT_MAX_ITEMS = 50
@@ -73,6 +120,9 @@ export function defaultBotSettings(): BotSettings {
       reserveTokens: null,
       keepRecentTokens: DEFAULT_BOT_COMPACTION_KEEP_RECENT_TOKENS,
     },
+    resumeCompactIdleMs: DEFAULT_BOT_RESUME_COMPACT_IDLE_MS,
+    resumeCompactMinTokens: DEFAULT_BOT_RESUME_COMPACT_MIN_TOKENS,
+    proactiveIdleCompact: DEFAULT_BOT_PROACTIVE_IDLE_COMPACT,
   }
 }
 
@@ -98,12 +148,25 @@ export function normalizeBotSettings(raw?: unknown, base: BotSettings = defaultB
     compactionRaw && 'keepRecentTokens' in compactionRaw
       ? (parseNonNegativeInt(compactionRaw.keepRecentTokens) ?? base.compaction.keepRecentTokens)
       : base.compaction.keepRecentTokens
+  const resumeCompactIdleMs =
+    obj && 'resumeCompactIdleMs' in obj
+      ? (parseNonNegativeInt(obj.resumeCompactIdleMs) ?? base.resumeCompactIdleMs)
+      : base.resumeCompactIdleMs
+  const resumeCompactMinTokens =
+    obj && 'resumeCompactMinTokens' in obj
+      ? (parseNonNegativeInt(obj.resumeCompactMinTokens) ?? base.resumeCompactMinTokens)
+      : base.resumeCompactMinTokens
+  const proactiveIdleCompact =
+    typeof obj?.proactiveIdleCompact === 'boolean' ? obj.proactiveIdleCompact : base.proactiveIdleCompact
   return {
     compaction: {
       enabled,
       reserveTokens,
       keepRecentTokens,
     },
+    resumeCompactIdleMs,
+    resumeCompactMinTokens,
+    proactiveIdleCompact,
   }
 }
 
@@ -126,7 +189,39 @@ export function serializeBotSettingsJson(settings: BotSettings): string {
         : {}),
       keepRecentTokens: normalized.compaction.keepRecentTokens,
     },
+    resumeCompactIdleMs: normalized.resumeCompactIdleMs,
+    resumeCompactMinTokens: normalized.resumeCompactMinTokens,
+    proactiveIdleCompact: normalized.proactiveIdleCompact,
   })
+}
+
+/**
+ * Evaluate whether an idle bot session should be compacted before resuming (or proactively).
+ * Purely local and deterministic so short-idle cache hits and small transcripts are preserved.
+ */
+export function evaluateResumeCompaction(input: ResumeCompactionCheckInput): ResumeCompactionDecision {
+  if (!Number.isFinite(input.idleThresholdMs) || input.idleThresholdMs <= 0) {
+    return { shouldCompact: false, reason: 'disabled', idleMs: null }
+  }
+  if (input.lastActivityAt === null || !Number.isFinite(input.lastActivityAt)) {
+    return { shouldCompact: false, reason: 'no_activity', idleMs: null }
+  }
+  const idleMs = Math.max(0, input.now - input.lastActivityAt)
+  if (idleMs < input.idleThresholdMs) {
+    return { shouldCompact: false, reason: 'short_idle', idleMs }
+  }
+  if (input.hasHistory === false) {
+    return { shouldCompact: false, reason: 'no_history', idleMs }
+  }
+  if (input.alreadyCompacted) {
+    return { shouldCompact: false, reason: 'already_compacted', idleMs }
+  }
+  const tokens = Number.isFinite(input.estimatedTokens) ? Math.max(0, input.estimatedTokens) : 0
+  const floor = Number.isFinite(input.minTokens) ? Math.max(0, input.minTokens) : 0
+  if (tokens <= 0 || tokens < floor) {
+    return { shouldCompact: false, reason: 'below_token_floor', idleMs }
+  }
+  return { shouldCompact: true, reason: 'compact', idleMs }
 }
 
 /**

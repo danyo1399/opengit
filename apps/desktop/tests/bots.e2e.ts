@@ -1,11 +1,14 @@
 import { existsSync, promises as fs } from 'node:fs'
 import { createServer } from 'node:http'
+import { createRequire } from 'node:module'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import { parseBotAgentsMd } from '../src/shared/bots'
 import { cleanupFixtures, createFixture } from './fixture'
 import { AI_KEY, configureAi, launchApp, releaseDataFolder, type LaunchedApp } from './harness'
+
+const require = createRequire(import.meta.url)
 
 let app: LaunchedApp | null = null
 const cleanups: (() => Promise<void>)[] = []
@@ -517,5 +520,177 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     expect(postRestartRequest!.system).toContain('## Long-term memory')
     expect(postRestartRequest!.system).toContain('[preference] User always prefers pnpm over npm')
     expect(postRestartRequest!.system).toContain('bot_search_history')
+  })
+
+  test('compacts idle sessions before resuming when above the token floor and skips compaction below the floor', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# idle resume compaction demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+    })
+    const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-bots-idle-e2e-'))
+    cleanups.push(() => fs.rm(userDataDir, { recursive: true, force: true }))
+
+    const resumePhaseOrder: string[] = []
+    let recordingResumePhase = false
+    let resumeCompactionReq: RecordedChatRequest | null = null
+    let largeResumePromptReq: RecordedChatRequest | null = null
+    let smallResumePromptReq: RecordedChatRequest | null = null
+
+    const endpoint = await startMultiTurnAi((req) => {
+      if (req.lastUser.includes('<conversation>') || req.lastUser.includes('# Conversation\n')) {
+        if (recordingResumePhase) {
+          resumePhaseOrder.push('compaction')
+          resumeCompactionReq = req
+        }
+        return '## Goal\nUser prefers concise reviews.\n\n## Critical Context\n- Compacted idle summary preserved.'
+      }
+      if (req.lastUser.includes('COLD-CACHE-SECRET-8821')) {
+        return `First detailed response. ${'record '.repeat(2_200)}`
+      }
+      if (req.lastUser.includes('Second topic follow-up')) {
+        return `Second detailed response. ${'notes '.repeat(2_800)}`
+      }
+      if (req.lastUser.includes('Short hello before idle')) {
+        return 'Short reply.'
+      }
+      if (req.lastUser.includes('Resume large bot after idle')) {
+        if (recordingResumePhase) {
+          resumePhaseOrder.push('large_prompt')
+          largeResumePromptReq = req
+        }
+        return 'Resumed cleanly with a compact context!'
+      }
+      if (req.lastUser.includes('Resume small bot after idle')) {
+        if (recordingResumePhase) {
+          resumePhaseOrder.push('small_prompt')
+          smallResumePromptReq = req
+        }
+        return 'Small bot resumed directly without compaction.'
+      }
+      return 'Fallback reply.'
+    })
+    cleanups.push(() => endpoint.close())
+
+    app = await launchApp({ openPath: fixture.dir, userDataDir })
+    let { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await configureAi(page, endpoint.url, 'stand-in', 'openai', AI_KEY)
+
+    await page.getByTestId('toolbar-bots').click()
+    await page.getByTestId('bots-panel').waitFor()
+
+    // 1. Create Bot A (default 30 min idle threshold, 20k token floor) and build a >20k / <24k transcript.
+    await page.getByTestId('bots-new').click()
+    const createA = page.getByRole('dialog', { name: 'New bot' })
+    await createA.waitFor()
+    await createA.getByLabel('Name').fill('Large Idle Bot')
+    await createA.getByLabel('Instructions').fill('Be concise.')
+    await createA.getByRole('button', { name: 'Create bot' }).click()
+    await page.getByTestId('bot-chat-title').getByText('Large Idle Bot').waitFor()
+
+    await page.getByTestId('bot-input').fill(`COLD-CACHE-SECRET-8821 ${'alpha '.repeat(4_000)}`)
+    await page.getByTestId('bot-input').press('Enter')
+    await page.getByTestId('bot-message-assistant').first().getByText(/First detailed response\./).waitFor()
+    await page.getByTestId('bot-abort').waitFor({ state: 'detached' })
+
+    await page.getByTestId('bot-input').fill(`Second topic follow-up: ${'beta '.repeat(3_400)}`)
+    await page.getByTestId('bot-input').press('Enter')
+    await page.getByTestId('bot-message-assistant').nth(1).getByText(/Second detailed response\./).waitFor()
+    await page.getByTestId('bot-abort').waitFor({ state: 'detached' })
+
+    // No mid-session compaction should have triggered yet (transcript is >20k and <24k).
+    expect(
+      endpoint.requests.some(
+        (r) => r.lastUser.includes('<conversation>') || r.lastUser.includes('# Conversation\n'),
+      ),
+    ).toBe(false)
+
+    // 2. Create Bot B with a short transcript (<20k floor) and verify idle settings round-trip in Edit bot dialog.
+    await page.getByTestId('bot-back').click()
+    await page.getByTestId('bots-new').click()
+    const createB = page.getByRole('dialog', { name: 'New bot' })
+    await createB.waitFor()
+    await createB.getByLabel('Name').fill('Small Idle Bot')
+    await createB.getByLabel('Instructions').fill('Short answers.')
+    await createB.getByRole('button', { name: 'Create bot' }).click()
+    await page.getByTestId('bot-chat-title').getByText('Small Idle Bot').waitFor()
+
+    await page.getByTestId('bot-edit').click()
+    const editB = page.getByRole('dialog', { name: 'Edit bot' })
+    await editB.waitFor()
+    await editB.getByLabel('Idle compaction threshold (minutes)').fill('45')
+    await editB.getByLabel('Idle compaction token floor').fill('20000')
+    await editB.getByRole('button', { name: 'Save changes' }).click()
+    await editB.waitFor({ state: 'detached' })
+
+    await page.getByTestId('bot-input').fill('Short hello before idle')
+    await page.getByTestId('bot-input').press('Enter')
+    await page.getByTestId('bot-message-assistant').first().getByText('Short reply.').waitFor()
+
+    // 3. Close app, simulate 60 minutes of idle in bots.sqlite (>30 min and >45 min), and relaunch.
+    await app.close()
+    app = null
+    await releaseDataFolder(userDataDir)
+
+    const { DatabaseSync } = require('node:sqlite') as {
+      DatabaseSync: new (p: string) => {
+        prepare(sql: string): { run(...params: unknown[]): void; get(...params: unknown[]): Record<string, unknown> | undefined }
+        close(): void
+      }
+    }
+    const db = new DatabaseSync(path.join(userDataDir, 'bots.sqlite'))
+    const idleBackdate = Date.now() - 60 * 60 * 1_000
+    db.prepare('UPDATE bots SET last_message_at = ?').run(idleBackdate)
+    const smallRow = db.prepare("SELECT settings FROM bots WHERE name = 'Small Idle Bot'").get()
+    expect(JSON.parse(String(smallRow?.settings ?? '{}'))).toMatchObject({
+      resumeCompactIdleMs: 45 * 60 * 1_000,
+      resumeCompactMinTokens: 20_000,
+      proactiveIdleCompact: false,
+    })
+    db.close()
+
+    recordingResumePhase = true
+    app = await launchApp({ openPath: fixture.dir, userDataDir })
+    page = app.page
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('toolbar-bots').click()
+
+    // 4. Resume Large Idle Bot -> emits compaction_start & compaction_end notices BEFORE responding with compacted context.
+    await page.getByTestId('bot-row').filter({ hasText: 'Large Idle Bot' }).click()
+    await page.getByTestId('bot-chat-title').getByText('Large Idle Bot').waitFor()
+    await page.getByTestId('bot-input').fill('Resume large bot after idle')
+    await page.getByTestId('bot-input').press('Enter')
+
+    await page.getByTestId('bot-notice').filter({ hasText: 'Compacting the conversation…' }).waitFor()
+    await page.getByTestId('bot-notice').filter({ hasText: /^Compacted conversation/ }).waitFor()
+    await page
+      .getByTestId('bot-message-assistant')
+      .filter({ hasText: 'Resumed cleanly with a compact context!' })
+      .waitFor()
+
+    expect(resumePhaseOrder).toEqual(['compaction', 'large_prompt'])
+    expect(resumeCompactionReq).not.toBeNull()
+    expect(resumeCompactionReq!.lastUser).toContain('Preserve durable user facts, preferences')
+    expect(largeResumePromptReq).not.toBeNull()
+    expect(largeResumePromptReq!.messages.some((m) => m.text.includes('Compacted idle summary preserved.'))).toBe(true)
+    expect(largeResumePromptReq!.messages.some((m) => m.text.includes('COLD-CACHE-SECRET-8821'))).toBe(false)
+    // UI transcript in SQLite still holds the untouched pre-idle Turn 1 message.
+    expect(await page.getByTestId('bot-message-user').first().textContent()).toContain('COLD-CACHE-SECRET-8821')
+
+    // 5. Resume Small Idle Bot (60 min idle > 45 min threshold, but well under 20k token floor) -> skips compaction.
+    await page.getByTestId('bot-back').click()
+    await page.getByTestId('bot-row').filter({ hasText: 'Small Idle Bot' }).click()
+    await page.getByTestId('bot-chat-title').getByText('Small Idle Bot').waitFor()
+    await page.getByTestId('bot-input').fill('Resume small bot after idle')
+    await page.getByTestId('bot-input').press('Enter')
+    await page
+      .getByTestId('bot-message-assistant')
+      .filter({ hasText: 'Small bot resumed directly without compaction.' })
+      .waitFor()
+
+    expect(resumePhaseOrder).toEqual(['compaction', 'large_prompt', 'small_prompt'])
+    expect(smallResumePromptReq).not.toBeNull()
+    expect(smallResumePromptReq!.messages.some((m) => m.text.includes('Short hello before idle'))).toBe(true)
+    expect(await page.getByTestId('bot-notice').count()).toBe(0)
   })
 })

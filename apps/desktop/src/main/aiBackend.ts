@@ -82,6 +82,16 @@ export interface AgentCustomTool {
   execute(params: Record<string, unknown>, signal?: AbortSignal): Promise<AgentCustomToolResult>
 }
 
+/** Local context token estimate and compaction eligibility for a chat session (never calls a provider). */
+export interface AgentSessionContextStats {
+  /** Estimated active context size in tokens. */
+  estimatedTokens: number
+  /** True when the latest branch entry is already a compaction entry with no newer turns. */
+  alreadyCompacted: boolean
+  /** True when the session has enough conversation history to compact. */
+  hasHistory: boolean
+}
+
 /** Live handle to one interactive agent chat session. */
 export interface AgentChatSessionHandle {
   /** Currently active model for this session, or null when none is configured. */
@@ -106,6 +116,8 @@ export interface AgentChatSessionHandle {
   clearQueue?(): void
   /** Abort the current run. */
   abort(): Promise<void>
+  /** Estimate current active context size and compaction eligibility locally without provider calls. */
+  getContextStats?(): AgentSessionContextStats
   /** Manually compact the session context with optional focus instructions. */
   compact?(customInstructions?: string): Promise<BotCompactionResult>
   /** Update per-session compaction settings on a live session. */

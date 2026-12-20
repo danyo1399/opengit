@@ -1036,6 +1036,35 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
         if (agent.isCompacting) agent.abortCompaction()
         await agent.abort()
       },
+      getContextStats() {
+        const branch = sessionManager.getBranch()
+        const alreadyCompacted = branch.length > 0 && branch[branch.length - 1]?.type === 'compaction'
+        const projection = sdk.buildSessionProjection(branch)
+        let nonSystemCount = 0
+        let latestSystemTokens = 0
+        let conversationTokens = 0
+        for (const message of projection.messages) {
+          if (message.role === 'system') {
+            latestSystemTokens = sdk.estimateTokens(message)
+          } else {
+            nonSystemCount++
+            conversationTokens += sdk.estimateTokens(message)
+          }
+        }
+        const hasHistory = nonSystemCount >= 2
+        if (!hasHistory) {
+          return { estimatedTokens: 0, alreadyCompacted, hasHistory: false }
+        }
+        const usage = agent.getContextUsage()
+        if (typeof usage?.tokens === 'number' && Number.isFinite(usage.tokens) && usage.tokens > 0) {
+          return { estimatedTokens: Math.round(usage.tokens), alreadyCompacted, hasHistory: true }
+        }
+        return {
+          estimatedTokens: latestSystemTokens + conversationTokens,
+          alreadyCompacted,
+          hasHistory: true,
+        }
+      },
       async compact(customInstructions) {
         if (!activeModel()) {
           throw new Error('No AI model is configured. Add a provider and model in Preferences › AI.')

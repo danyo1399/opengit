@@ -146,4 +146,28 @@ describe('botStore', () => {
     botsApiMock.compact.mockRejectedValueOnce(new Error('Already compacted'))
     expect(await useBots.getState().compactBot(bot.id)).toBe(false)
   })
+
+  it('folds queued and queued_removed events around resume compaction notices', async () => {
+    const bot = makeBot()
+    botsApiMock.open.mockResolvedValue({
+      bot,
+      transcript: EMPTY_TRANSCRIPT,
+      model: MODEL,
+      reasoningEffort: 'medium',
+      models: [MODEL],
+    })
+    await useBots.getState().openBot(bot.id)
+
+    useBots.getState().observeEvent(bot.id, { type: 'queued', id: 'q-1', text: 'After idle' })
+    useBots.getState().observeEvent(bot.id, { type: 'notice', tone: 'info', text: 'Compacting the conversation…' })
+    expect(useBots.getState().transcripts[bot.id].queued).toEqual([{ id: 'q-1', text: 'After idle' }])
+
+    useBots.getState().observeEvent(bot.id, { type: 'notice', tone: 'info', text: 'Compacted conversation (~25k → ~4k tokens).' })
+    useBots.getState().observeEvent(bot.id, { type: 'queued_removed', id: 'q-1' })
+    useBots.getState().observeEvent(bot.id, { type: 'user', text: 'After idle', messageId: '10', timestamp: 5000 })
+
+    const transcript = useBots.getState().transcripts[bot.id]
+    expect(transcript.queued).toBeUndefined()
+    expect(transcript.items.map((item) => item.kind)).toEqual(['notice', 'notice', 'user'])
+  })
 })

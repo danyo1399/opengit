@@ -15,12 +15,17 @@ import {
 } from '../src/shared/agentChat'
 import {
   BOT_MEMORY_MAX_PER_BOT,
+  BOT_RESUME_COMPACTION_INSTRUCTIONS,
   botIdPrefix,
   botInitials,
   botMessagePreview,
   botNameError,
   DEFAULT_BOT_COMPACTION_KEEP_RECENT_TOKENS,
+  DEFAULT_BOT_PROACTIVE_IDLE_COMPACT,
+  DEFAULT_BOT_RESUME_COMPACT_IDLE_MS,
+  DEFAULT_BOT_RESUME_COMPACT_MIN_TOKENS,
   defaultBotSettings,
+  evaluateResumeCompaction,
   formatQuotedPrompt,
   isValidBotId,
   makeQuoteExcerpt,
@@ -33,6 +38,7 @@ import {
   renderBotPersonaPrompt,
   resolveBotCompactionSettings,
   serializeBotSettingsJson,
+  type BotCompactionResult,
   type BotCompactionSettings,
   type MessageQuote,
 } from '../src/shared/bots'
@@ -41,6 +47,7 @@ import type { AiSettings, AppEvents } from '../src/shared/types'
 import type {
   AgentChatSessionEvent,
   AgentChatSessionHandle,
+  AgentSessionContextStats,
   AiBackend,
   CreateChatSessionOptions,
 } from '../src/main/aiBackend'
@@ -89,6 +96,12 @@ const ALT_MODEL: AgentModelInfo = {
 
 function createFakeBackend(options: {
   models?: AgentModelInfo[]
+  getContextStats?: (sessionOptions: CreateChatSessionOptions) => AgentSessionContextStats
+  onCompact?: (
+    customInstructions: string | undefined,
+    emit: (event: AgentChatSessionEvent) => void,
+    sessionOptions: CreateChatSessionOptions,
+  ) => Promise<BotCompactionResult> | BotCompactionResult
   onPrompt?: (
     prompt: string,
     emit: (event: AgentChatSessionEvent) => void,
@@ -99,6 +112,7 @@ function createFakeBackend(options: {
   const receivedPrompts: Array<{ sessionId?: string; message: string; personaPrompt: string }> = []
   const compactCalls: Array<{ sessionId?: string; customInstructions?: string }> = []
   const compactionUpdates: Array<{ sessionId?: string; settings: BotCompactionSettings }> = []
+  const callLog: string[] = []
   const models = options.models ?? [TEST_MODEL, ALT_MODEL]
 
   const backend: AiBackend = {
@@ -135,6 +149,8 @@ function createFakeBackend(options: {
       let currentEffort = sessionOptions.reasoningEffort ?? 'medium'
       let currentPersona = sessionOptions.personaPrompt ?? ''
       let streaming = false
+      let alreadyCompacted = false
+      let hasHistory = Boolean(sessionOptions.sessionFile && existsSync(sessionOptions.sessionFile))
       const listeners = new Set<(event: AgentChatSessionEvent) => void>()
       const emit = (event: AgentChatSessionEvent) => {
         for (const listener of listeners) listener(event)
@@ -169,8 +185,13 @@ function createFakeBackend(options: {
         async prepareAttachments() {
           return { text: '', images: [], shown: [] }
         },
+        getContextStats() {
+          if (options.getContextStats) return options.getContextStats(sessionOptions)
+          return { estimatedTokens: hasHistory ? 1_000 : 0, alreadyCompacted, hasHistory }
+        },
         async prompt(message) {
           streaming = true
+          callLog.push(`prompt:${message}`)
           receivedPrompts.push({ sessionId: sessionOptions.sessionId, message, personaPrompt: currentPersona })
           if (sessionFile) {
             await fs.appendFile(sessionFile, `${JSON.stringify({ type: 'message', text: message })}\n`, 'utf8')
@@ -184,6 +205,8 @@ function createFakeBackend(options: {
               emit({ type: 'settled', aborted: false })
             }
           } finally {
+            hasHistory = true
+            alreadyCompacted = false
             streaming = false
           }
         },
@@ -193,9 +216,16 @@ function createFakeBackend(options: {
           emit({ type: 'settled', aborted: true })
         },
         async compact(customInstructions) {
+          callLog.push(`compact:${customInstructions ?? ''}`)
           compactCalls.push({ sessionId: sessionOptions.sessionId, customInstructions })
+          if (options.onCompact) {
+            const result = await options.onCompact(customInstructions, emit, sessionOptions)
+            alreadyCompacted = true
+            return result
+          }
           emit({ type: 'notice', tone: 'info', text: 'Compacting the conversation…' })
           emit({ type: 'notice', tone: 'info', text: 'Compacted conversation (~2k → ~500 tokens).' })
+          alreadyCompacted = true
           return { summary: `Summary (${customInstructions ?? 'default'})`, tokensBefore: 2000, estimatedTokensAfter: 500 }
         },
         setCompactionSettings(nextSettings) {
@@ -230,11 +260,13 @@ function createFakeBackend(options: {
     shutdown() {},
   }
 
-  return { backend, createdSessions, receivedPrompts, compactCalls, compactionUpdates }
+  return { backend, createdSessions, receivedPrompts, compactCalls, compactionUpdates, callLog }
 }
 
 /** Minimal OpenAI-compatible SSE server for testing real `createPiBackend` session persistence. */
-async function startFakeOpenAiServer(reply: (body: { messages?: Array<{ role: string; content: unknown }> }) => string) {
+async function startFakeOpenAiServer(
+  reply: (body: { messages?: Array<{ role: string; content: unknown }> }) => string | { status: number; error: string },
+) {
   const requests: Array<{ messages?: Array<{ role: string; content: unknown }> }> = []
   const server = createServer((req, res) => {
     const chunks: Buffer[] = []
@@ -244,7 +276,13 @@ async function startFakeOpenAiServer(reply: (body: { messages?: Array<{ role: st
         messages?: Array<{ role: string; content: unknown }>
       }
       requests.push(body)
-      const answer = reply(body)
+      const outcome = reply(body)
+      if (typeof outcome !== 'string') {
+        res.writeHead(outcome.status, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: { message: outcome.error, type: 'invalid_request_error' } }))
+        return
+      }
+      const answer = outcome
       res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' })
       const chunk1 = {
         id: 'chatcmpl-1',
@@ -792,6 +830,9 @@ describe('compaction settings, model-aware reserveTokens, and compaction_end eve
     const serialized = serializeBotSettingsJson(normalizeBotSettings({ compaction: { enabled: false, keepRecentTokens: 4_000, reserveTokens: 10_000 } }))
     expect(parseBotSettingsJson(serialized)).toEqual({
       compaction: { enabled: false, reserveTokens: 10_000, keepRecentTokens: 4_000 },
+      resumeCompactIdleMs: DEFAULT_BOT_RESUME_COMPACT_IDLE_MS,
+      resumeCompactMinTokens: DEFAULT_BOT_RESUME_COMPACT_MIN_TOKENS,
+      proactiveIdleCompact: DEFAULT_BOT_PROACTIVE_IDLE_COMPACT,
     })
     expect(parseBotSettingsJson('not json')).toEqual(defaultBotSettings())
   })
@@ -1436,5 +1477,701 @@ describe('long-term memory: remember upsert/dedupe, recall_memories FTS search, 
 
     expect(fake2.createdSessions[0].personaPrompt).toContain('## Long-term memory')
     expect(fake2.createdSessions[0].personaPrompt).toContain('[fact] User timezone is Pacific/Auckland')
+  })
+})
+
+describe('idle compact-on-resume and optional proactive idle compaction', () => {
+  it('round-trips per-bot idle threshold, token floor, and proactive toggle through settings JSON and SQLite', async () => {
+    const defaults = defaultBotSettings()
+    expect(defaults.resumeCompactIdleMs).toBe(30 * 60 * 1_000)
+    expect(defaults.resumeCompactMinTokens).toBe(20_000)
+    expect(defaults.proactiveIdleCompact).toBe(false)
+
+    // Legacy #60 JSON without #59 fields parses cleanly with defaults.
+    const legacy = parseBotSettingsJson(JSON.stringify({ compaction: { enabled: true, keepRecentTokens: 6_000 } }))
+    expect(legacy).toEqual({
+      compaction: { enabled: true, reserveTokens: null, keepRecentTokens: 6_000 },
+      resumeCompactIdleMs: 30 * 60 * 1_000,
+      resumeCompactMinTokens: 20_000,
+      proactiveIdleCompact: false,
+    })
+
+    // Custom values serialize and parse accurately; invalid negatives fall back to base.
+    const custom = normalizeBotSettings({
+      compaction: { enabled: true, keepRecentTokens: 5_000 },
+      resumeCompactIdleMs: 45 * 60 * 1_000,
+      resumeCompactMinTokens: 12_500,
+      proactiveIdleCompact: true,
+    })
+    expect(parseBotSettingsJson(serializeBotSettingsJson(custom))).toEqual(custom)
+    expect(
+      normalizeBotSettings({ resumeCompactIdleMs: -5, resumeCompactMinTokens: -1 }, custom),
+    ).toEqual(custom)
+    expect(normalizeBotSettings({ resumeCompactIdleMs: 0, resumeCompactMinTokens: 0 }, custom)).toMatchObject({
+      resumeCompactIdleMs: 0,
+      resumeCompactMinTokens: 0,
+    })
+
+    // SQLite round-trip through BotsApi create, update, and fresh restart.
+    const dataDir = await makeTempDir()
+    const fake = createFakeBackend()
+    const mgr1 = createBotsApi({ backend: fake.backend, dataDir: () => dataDir })
+    const created = await mgr1.api.create({
+      name: 'Configurable',
+      instructions: 'Stay lean.',
+      settings: {
+        resumeCompactIdleMs: 15 * 60 * 1_000,
+        resumeCompactMinTokens: 10_000,
+        proactiveIdleCompact: false,
+      },
+    })
+    expect(created.settings.resumeCompactIdleMs).toBe(15 * 60 * 1_000)
+    expect(created.settings.resumeCompactMinTokens).toBe(10_000)
+    expect(created.settings.proactiveIdleCompact).toBe(false)
+
+    const updated = await mgr1.api.update(created.id, {
+      settings: {
+        resumeCompactIdleMs: 60 * 60 * 1_000,
+        resumeCompactMinTokens: 35_000,
+        proactiveIdleCompact: true,
+      },
+    })
+    expect(updated.settings.resumeCompactIdleMs).toBe(60 * 60 * 1_000)
+    expect(updated.settings.resumeCompactMinTokens).toBe(35_000)
+    expect(updated.settings.proactiveIdleCompact).toBe(true)
+    mgr1.shutdown()
+
+    const db = openBotsDb(path.join(dataDir, 'bots.sqlite'))
+    closeables.push(() => db.close())
+    expect(db.getBot(created.id)?.settings).toEqual({
+      compaction: { enabled: true, reserveTokens: null, keepRecentTokens: DEFAULT_BOT_COMPACTION_KEEP_RECENT_TOKENS },
+      resumeCompactIdleMs: 60 * 60 * 1_000,
+      resumeCompactMinTokens: 35_000,
+      proactiveIdleCompact: true,
+    })
+  })
+
+  it('evaluates idle threshold, token floor, disabled state, and already-compacted state deterministically', () => {
+    const baseTime = 1_700_000_000_000
+    const thirtyMin = 30 * 60 * 1_000
+
+    // Short idle preserves prompt cache as-is.
+    expect(
+      evaluateResumeCompaction({
+        now: baseTime + 10 * 60 * 1_000,
+        lastActivityAt: baseTime,
+        idleThresholdMs: thirtyMin,
+        estimatedTokens: 45_000,
+        minTokens: 20_000,
+        hasHistory: true,
+        alreadyCompacted: false,
+      }),
+    ).toEqual({ shouldCompact: false, reason: 'short_idle', idleMs: 10 * 60 * 1_000 })
+
+    // Just under threshold is still short idle.
+    expect(
+      evaluateResumeCompaction({
+        now: baseTime + thirtyMin - 1,
+        lastActivityAt: baseTime,
+        idleThresholdMs: thirtyMin,
+        estimatedTokens: 45_000,
+        minTokens: 20_000,
+        hasHistory: true,
+      }),
+    ).toEqual({ shouldCompact: false, reason: 'short_idle', idleMs: thirtyMin - 1 })
+
+    // Long idle above floor compacts.
+    expect(
+      evaluateResumeCompaction({
+        now: baseTime + thirtyMin + 60_000,
+        lastActivityAt: baseTime,
+        idleThresholdMs: thirtyMin,
+        estimatedTokens: 25_000,
+        minTokens: 20_000,
+        hasHistory: true,
+      }),
+    ).toEqual({ shouldCompact: true, reason: 'compact', idleMs: thirtyMin + 60_000 })
+
+    // Long idle below token floor skips compaction.
+    expect(
+      evaluateResumeCompaction({
+        now: baseTime + thirtyMin + 60_000,
+        lastActivityAt: baseTime,
+        idleThresholdMs: thirtyMin,
+        estimatedTokens: 19_999,
+        minTokens: 20_000,
+        hasHistory: true,
+      }),
+    ).toEqual({ shouldCompact: false, reason: 'below_token_floor', idleMs: thirtyMin + 60_000 })
+
+    // Zero threshold disables idle compaction.
+    expect(
+      evaluateResumeCompaction({
+        now: baseTime + thirtyMin * 4,
+        lastActivityAt: baseTime,
+        idleThresholdMs: 0,
+        estimatedTokens: 90_000,
+        minTokens: 20_000,
+        hasHistory: true,
+      }),
+    ).toEqual({ shouldCompact: false, reason: 'disabled', idleMs: null })
+
+    // Missing activity, missing history, or already compacted sessions skip compaction.
+    expect(
+      evaluateResumeCompaction({
+        now: baseTime,
+        lastActivityAt: null,
+        idleThresholdMs: thirtyMin,
+        estimatedTokens: 30_000,
+        minTokens: 20_000,
+      }),
+    ).toEqual({ shouldCompact: false, reason: 'no_activity', idleMs: null })
+
+    expect(
+      evaluateResumeCompaction({
+        now: baseTime + thirtyMin + 1,
+        lastActivityAt: baseTime,
+        idleThresholdMs: thirtyMin,
+        estimatedTokens: 30_000,
+        minTokens: 20_000,
+        hasHistory: false,
+      }),
+    ).toEqual({ shouldCompact: false, reason: 'no_history', idleMs: thirtyMin + 1 })
+
+    expect(
+      evaluateResumeCompaction({
+        now: baseTime + thirtyMin + 1,
+        lastActivityAt: baseTime,
+        idleThresholdMs: thirtyMin,
+        estimatedTokens: 30_000,
+        minTokens: 20_000,
+        hasHistory: true,
+        alreadyCompacted: true,
+      }),
+    ).toEqual({ shouldCompact: false, reason: 'already_compacted', idleMs: thirtyMin + 1 })
+  })
+
+  it('skips compaction on short idle or under token floor, and queues + compacts before resuming after long idle', async () => {
+    const dataDir = await makeTempDir()
+    let clock = 1_700_000_000_000
+    let contextTokens = 25_000
+    let alreadyCompacted = false
+    let hasHistory = false
+
+    const fake = createFakeBackend({
+      getContextStats: () => ({ estimatedTokens: contextTokens, alreadyCompacted, hasHistory }),
+      onPrompt: (_msg, emit) => {
+        hasHistory = true
+        alreadyCompacted = false
+        emit({ type: 'text', delta: 'Answer' })
+        emit({ type: 'message_end' })
+        emit({ type: 'settled', aborted: false })
+      },
+      onCompact: (customInstructions, emit) => {
+        emit({ type: 'notice', tone: 'info', text: 'Compacting the conversation…' })
+        emit({ type: 'notice', tone: 'info', text: 'Compacted conversation (~25k → ~4k tokens).' })
+        alreadyCompacted = true
+        return { summary: `Compacted (${customInstructions ?? ''})`, tokensBefore: 25_000, estimatedTokensAfter: 4_000 }
+      },
+    })
+
+    const observedEvents: AgentChatEvent[] = []
+    const settledWaiters: Array<() => void> = []
+    const waitSettled = () => new Promise<void>((resolve) => settledWaiters.push(resolve))
+
+    const manager = createBotsApi({
+      backend: fake.backend,
+      dataDir: () => dataDir,
+      now: () => clock,
+      emitEvent: (ev, payload) => {
+        if (ev === 'bots:event') {
+          const event = (payload as AppEvents['bots:event']).event
+          observedEvents.push(event)
+          if (event.type === 'settled') {
+            for (const done of settledWaiters.splice(0)) done()
+          }
+        }
+      },
+    })
+    closeables.push(() => manager.shutdown())
+
+    const bot = await manager.api.create({ name: 'ResumeBot', instructions: 'Be helpful.' })
+
+    // Turn 1: initial message has no prior activity -> no compaction.
+    const s1 = waitSettled()
+    await manager.api.prompt(bot.id, 'Initial prompt')
+    await s1
+    expect(fake.compactCalls).toHaveLength(0)
+
+    // Turn 2 after short idle (10 min < 30 min) with 25k tokens -> preserves session as-is.
+    clock += 10 * 60 * 1_000
+    const s2 = waitSettled()
+    await manager.api.prompt(bot.id, 'Short idle prompt')
+    await s2
+    expect(fake.compactCalls).toHaveLength(0)
+
+    // Turn 3 after long idle (35 min > 30 min) but under token floor (10k < 20k) -> skips compaction.
+    clock += 35 * 60 * 1_000
+    contextTokens = 10_000
+    const s3 = waitSettled()
+    await manager.api.prompt(bot.id, 'Below floor prompt')
+    await s3
+    expect(fake.compactCalls).toHaveLength(0)
+
+    // Turn 4 after long idle (35 min > 30 min) AND above token floor (25k >= 20k) -> queues & compacts BEFORE prompt.
+    clock += 35 * 60 * 1_000
+    contextTokens = 25_000
+    observedEvents.length = 0
+    fake.callLog.length = 0
+
+    const quote: MessageQuote = { messageId: '1', author: 'user', excerpt: 'Initial prompt' }
+    const s4 = waitSettled()
+    await manager.api.prompt(bot.id, 'Long idle prompt', { quote })
+    await s4
+
+    expect(fake.compactCalls).toEqual([
+      { sessionId: bot.id, customInstructions: BOT_RESUME_COMPACTION_INSTRUCTIONS },
+    ])
+    expect(fake.callLog).toEqual([
+      `compact:${BOT_RESUME_COMPACTION_INSTRUCTIONS}`,
+      expect.stringContaining('prompt:'),
+    ])
+    expect(fake.receivedPrompts.at(-1)?.message).toContain('> Initial prompt')
+    expect(fake.receivedPrompts.at(-1)?.message).toContain('Long idle prompt')
+
+    // Verify exact UI event sequence: queued -> compaction notices -> queued_removed -> user -> assistant -> settled.
+    const sequence = observedEvents.map((e) => (e.type === 'notice' ? `notice:${e.text}` : e.type))
+    const queuedIdx = sequence.indexOf('queued')
+    const startNoticeIdx = sequence.indexOf('notice:Compacting the conversation…')
+    const endNoticeIdx = sequence.indexOf('notice:Compacted conversation (~25k → ~4k tokens).')
+    const removedIdx = sequence.indexOf('queued_removed')
+    const userIdx = sequence.indexOf('user')
+    const settledIdx = sequence.indexOf('settled')
+    expect(queuedIdx).toBeGreaterThanOrEqual(0)
+    expect(startNoticeIdx).toBeGreaterThan(queuedIdx)
+    expect(endNoticeIdx).toBeGreaterThan(startNoticeIdx)
+    expect(removedIdx).toBeGreaterThan(endNoticeIdx)
+    expect(userIdx).toBeGreaterThan(removedIdx)
+    expect(settledIdx).toBeGreaterThan(userIdx)
+
+    // Already compacted session does not re-compact if another long idle passes before any new turn was persisted after compaction.
+    await manager.api.compact(bot.id)
+    expect(alreadyCompacted).toBe(true)
+    clock += 45 * 60 * 1_000
+    const compactCountBefore = fake.compactCalls.length
+    const s5 = waitSettled()
+    await manager.api.prompt(bot.id, 'After manual compact and idle')
+    await s5
+    expect(fake.compactCalls.length).toBe(compactCountBefore)
+  })
+
+  it('cancels queued prompt cleanly when aborted mid-resume-compaction', async () => {
+    const dataDir = await makeTempDir()
+    let clock = 1_700_000_000_000
+    const compactGate: { resolve: ((val: BotCompactionResult) => void) | null } = { resolve: null }
+    let compactStarted: (() => void) | null = null
+    const waitCompactStart = new Promise<void>((r) => {
+      compactStarted = r
+    })
+
+    const fake = createFakeBackend({
+      getContextStats: () => ({ estimatedTokens: 30_000, alreadyCompacted: false, hasHistory: true }),
+      onCompact: (_instructions, emit) => {
+        emit({ type: 'notice', tone: 'info', text: 'Compacting the conversation…' })
+        compactStarted?.()
+        return new Promise<BotCompactionResult>((resolve) => {
+          compactGate.resolve = resolve
+        })
+      },
+    })
+
+    const events: AgentChatEvent[] = []
+    const settledWaiters: Array<() => void> = []
+    const manager = createBotsApi({
+      backend: fake.backend,
+      dataDir: () => dataDir,
+      now: () => clock,
+      emitEvent: (ev, payload) => {
+        if (ev === 'bots:event') {
+          const event = (payload as AppEvents['bots:event']).event
+          events.push(event)
+          if (event.type === 'settled') {
+            for (const done of settledWaiters.splice(0)) done()
+          }
+        }
+      },
+    })
+    closeables.push(() => manager.shutdown())
+
+    const bot = await manager.api.create({ name: 'Abortable', instructions: 'Test abort.' })
+    const s1 = new Promise<void>((r) => settledWaiters.push(r))
+    await manager.api.prompt(bot.id, 'Turn one')
+    await s1
+
+    clock += 40 * 60 * 1_000
+    events.length = 0
+    const promptsBefore = fake.receivedPrompts.length
+    await manager.api.prompt(bot.id, 'Should be cancelled')
+    await waitCompactStart
+
+    await manager.api.abort(bot.id)
+    compactGate.resolve?.({ summary: 'Late summary', tokensBefore: 30_000, estimatedTokensAfter: 5_000 })
+    await new Promise((r) => setTimeout(r, 20))
+
+    expect(events.some((e) => e.type === 'queued')).toBe(true)
+    expect(events.some((e) => e.type === 'queued_removed')).toBe(true)
+    expect(fake.receivedPrompts.length).toBe(promptsBefore)
+  })
+
+  it('never blocks the user prompt when resume compaction fails (fake backend and real piBackend failing summarization endpoint)', async () => {
+    // 1. Fake backend throwing during compact().
+    const dataDir1 = await makeTempDir()
+    let clock1 = 1_700_000_000_000
+    let hasHistory = false
+    const fake = createFakeBackend({
+      getContextStats: () => ({ estimatedTokens: 30_000, alreadyCompacted: false, hasHistory }),
+      onPrompt: (_msg, emit) => {
+        hasHistory = true
+        emit({ type: 'text', delta: 'Normal reply after failed compact' })
+        emit({ type: 'message_end' })
+        emit({ type: 'settled', aborted: false })
+      },
+      onCompact: () => {
+        throw new Error('summarizer unavailable')
+      },
+    })
+    const settled1: Array<() => void> = []
+    const mgrFake = createBotsApi({
+      backend: fake.backend,
+      dataDir: () => dataDir1,
+      now: () => clock1,
+      emitEvent: (ev, payload) => {
+        if (ev === 'bots:event' && (payload as AppEvents['bots:event']).event.type === 'settled') {
+          for (const done of settled1.splice(0)) done()
+        }
+      },
+    })
+    closeables.push(() => mgrFake.shutdown())
+
+    const bot1 = await mgrFake.api.create({ name: 'Resilient', instructions: 'Always answer.' })
+    const w1 = new Promise<void>((r) => settled1.push(r))
+    await mgrFake.api.prompt(bot1.id, 'First message')
+    await w1
+
+    clock1 += 45 * 60 * 1_000
+    const w2 = new Promise<void>((r) => settled1.push(r))
+    await mgrFake.api.prompt(bot1.id, 'Must still be answered')
+    await w2
+
+    expect(fake.compactCalls).toHaveLength(1)
+    expect(fake.receivedPrompts.at(-1)?.message).toBe('Must still be answered')
+    const detail1 = await mgrFake.api.open(bot1.id)
+    expect(detail1.transcript.items.some((i) => i.kind === 'assistant' && i.text.includes('Normal reply after failed compact'))).toBe(true)
+
+    // 2. Real piBackend against a failing HTTP 400 summarization endpoint.
+    const dataDir2 = await makeTempDir()
+    let clock2 = 1_700_000_000_000
+    let summarizationAttempts = 0
+    const server = await startFakeOpenAiServer((body) => {
+      const serialized = JSON.stringify(body.messages ?? [])
+      if (serialized.includes('<conversation>')) {
+        summarizationAttempts++
+        return { status: 400, error: 'Summarization endpoint rejected request' }
+      }
+      if (serialized.includes('Resuming despite failure')) {
+        return 'Delivered despite failed compaction!'
+      }
+      return 'Stored earlier context. '.repeat(20)
+    })
+
+    const aiSettings: AiSettings = {
+      ...DEFAULT_SETTINGS.ai,
+      providers: [
+        {
+          id: 'standin',
+          name: 'Stand-in',
+          kind: 'custom',
+          enabled: true,
+          api: 'openai-completions',
+          baseUrl: server.url,
+          apiKey: 'test-key',
+          models: [{ id: 'stand-in', name: 'stand-in', images: false }],
+        },
+      ],
+      defaultModel: { provider: 'standin', id: 'stand-in' },
+      chatModel: null,
+    }
+
+    const startReal = () => {
+      const backend = createPiBackend({
+        agentDir: () => path.join(dataDir2, 'agent-runtime'),
+        initialSettings: aiSettings,
+      })
+      const waiters: Array<() => void> = []
+      const manager = createBotsApi({
+        backend,
+        dataDir: () => dataDir2,
+        initialSettings: aiSettings,
+        now: () => clock2,
+        emitEvent: (ev, payload) => {
+          if (ev === 'bots:event' && (payload as AppEvents['bots:event']).event.type === 'settled') {
+            for (const done of waiters.splice(0)) done()
+          }
+        },
+      })
+      return { manager, waitSettled: () => new Promise<void>((r) => waiters.push(r)) }
+    }
+
+    const run1 = startReal()
+    const bot2 = await run1.manager.api.create({
+      name: 'ResilientReal',
+      instructions: 'Stay helpful.',
+      settings: {
+        compaction: { enabled: false, keepRecentTokens: 100 },
+        resumeCompactIdleMs: 30 * 60 * 1_000,
+        resumeCompactMinTokens: 200,
+      },
+    })
+    const r1 = run1.waitSettled()
+    await run1.manager.api.prompt(bot2.id, `Context one: ${'alpha '.repeat(120)}`)
+    await r1
+    const r2 = run1.waitSettled()
+    await run1.manager.api.prompt(bot2.id, `Context two: ${'beta '.repeat(120)}`)
+    await r2
+    run1.manager.shutdown()
+
+    // Simulate app restart after >30 min idle.
+    clock2 += 31 * 60 * 1_000
+    const run2 = startReal()
+    closeables.push(() => run2.manager.shutdown())
+    const r3 = run2.waitSettled()
+    await run2.manager.api.prompt(bot2.id, 'Resuming despite failure')
+    await r3
+
+    expect(summarizationAttempts).toBe(1)
+    const detail2 = await run2.manager.api.open(bot2.id)
+    expect(
+      detail2.transcript.items.some((i) => i.kind === 'assistant' && i.text.includes('Delivered despite failed compaction!')),
+    ).toBe(true)
+  })
+
+  it('compacts real piBackend session after restart + >30 min idle before sending the resuming turn, preserving SQLite history', async () => {
+    const dataDir = await makeTempDir()
+    let clock = 1_700_000_000_000
+    const requestOrder: string[] = []
+    let compactionPromptText = ''
+    let resumedTurnPayload = ''
+
+    const server = await startFakeOpenAiServer((body) => {
+      const serialized = JSON.stringify(body.messages ?? [])
+      if (serialized.includes('<conversation>')) {
+        requestOrder.push('compaction')
+        compactionPromptText = serialized
+        return '## Goal\nUser prefers TypeScript strict mode.\n\n## Critical Context\n- Durable preferences preserved.'
+      }
+      if (serialized.includes('Resuming after 31m idle')) {
+        requestOrder.push('resumed_prompt')
+        resumedTurnPayload = serialized
+        return 'Welcome back! Ready with compact context.'
+      }
+      requestOrder.push('initial_prompt')
+      return 'Noted. '.repeat(30)
+    })
+
+    const aiSettings: AiSettings = {
+      ...DEFAULT_SETTINGS.ai,
+      providers: [
+        {
+          id: 'standin',
+          name: 'Stand-in',
+          kind: 'custom',
+          enabled: true,
+          api: 'openai-completions',
+          baseUrl: server.url,
+          apiKey: 'test-key',
+          models: [{ id: 'stand-in', name: 'stand-in', images: false }],
+        },
+      ],
+      defaultModel: { provider: 'standin', id: 'stand-in' },
+      chatModel: null,
+    }
+
+    const startReal = () => {
+      const backend = createPiBackend({
+        agentDir: () => path.join(dataDir, 'agent-runtime'),
+        initialSettings: aiSettings,
+      })
+      const events: AgentChatEvent[] = []
+      const waiters: Array<() => void> = []
+      const manager = createBotsApi({
+        backend,
+        dataDir: () => dataDir,
+        initialSettings: aiSettings,
+        now: () => clock,
+        emitEvent: (ev, payload) => {
+          if (ev === 'bots:event') {
+            const event = (payload as AppEvents['bots:event']).event
+            events.push(event)
+            if (event.type === 'settled') {
+              for (const done of waiters.splice(0)) done()
+            }
+          }
+        },
+      })
+      return { manager, events, waitSettled: () => new Promise<void>((r) => waiters.push(r)) }
+    }
+
+    const run1 = startReal()
+    const bot = await run1.manager.api.create({
+      name: 'ColdResumeReal',
+      instructions: 'Be concise.',
+      settings: {
+        compaction: { enabled: false, keepRecentTokens: 100 },
+        resumeCompactIdleMs: 30 * 60 * 1_000,
+        resumeCompactMinTokens: 300,
+      },
+    })
+    const t1 = run1.waitSettled()
+    await run1.manager.api.prompt(bot.id, `Secret NEBULA-7711: ${'details '.repeat(160)}`)
+    await t1
+    const t2 = run1.waitSettled()
+    await run1.manager.api.prompt(bot.id, `Second topic: ${'more '.repeat(60)}`)
+    await t2
+    run1.manager.shutdown()
+
+    // Restart after 31 minutes idle -> hydrates pi session locally, compacts BEFORE sending Turn 3.
+    clock += 31 * 60 * 1_000
+    requestOrder.length = 0
+    const run2 = startReal()
+    closeables.push(() => run2.manager.shutdown())
+    const t3 = run2.waitSettled()
+    await run2.manager.api.prompt(bot.id, 'Resuming after 31m idle')
+    await t3
+
+    expect(requestOrder).toEqual(['compaction', 'resumed_prompt'])
+    expect(compactionPromptText).toContain('Preserve durable user facts, preferences')
+    expect(resumedTurnPayload).toContain('Durable preferences preserved.')
+    expect(resumedTurnPayload).not.toContain('NEBULA-7711')
+
+    const notices = run2.events
+      .filter((e): e is Extract<AgentChatEvent, { type: 'notice' }> => e.type === 'notice')
+      .map((e) => e.text)
+    expect(notices).toContain('Compacting the conversation…')
+    expect(notices.some((t) => t.startsWith('Compacted conversation'))).toBe(true)
+
+    // SQLite transcript retains untouched pre-compaction Turn 1 verbatim.
+    const detail = await run2.manager.api.open(bot.id)
+    expect(detail.transcript.items.some((i) => i.kind === 'user' && i.text.includes('NEBULA-7711'))).toBe(true)
+  })
+
+  it('keeps proactive idle compaction off by default and compacts in background + queues incoming prompts when opted in', async () => {
+    const dataDir = await makeTempDir()
+    let estimatedTokens = 25_000
+    let alreadyCompacted = false
+    let hasHistory = false
+    let holdCompact = false
+    const proactiveGate: { release: ((result: BotCompactionResult) => void) | null } = { release: null }
+    let proactiveStartedResolve: (() => void) | null = null
+
+    const fake = createFakeBackend({
+      getContextStats: () => ({ estimatedTokens, alreadyCompacted, hasHistory }),
+      onPrompt: (_msg, emit) => {
+        hasHistory = true
+        alreadyCompacted = false
+        emit({ type: 'text', delta: 'Replied.' })
+        emit({ type: 'message_end' })
+        emit({ type: 'settled', aborted: false })
+      },
+      onCompact: (customInstructions, emit) => {
+        emit({ type: 'notice', tone: 'info', text: 'Compacting the conversation…' })
+        if (holdCompact) {
+          proactiveStartedResolve?.()
+          return new Promise<BotCompactionResult>((resolve) => {
+            proactiveGate.release = (res) => {
+              alreadyCompacted = true
+              emit({ type: 'notice', tone: 'info', text: 'Compacted conversation (~25k → ~4k tokens).' })
+              resolve(res)
+            }
+          })
+        }
+        alreadyCompacted = true
+        emit({ type: 'notice', tone: 'info', text: 'Compacted conversation (~25k → ~4k tokens).' })
+        return { summary: `Proactive (${customInstructions ?? ''})`, tokensBefore: 25_000, estimatedTokensAfter: 4_000 }
+      },
+    })
+
+    const settledWaiters: Array<() => void> = []
+    const waitSettled = () => new Promise<void>((resolve) => settledWaiters.push(resolve))
+    const manager = createBotsApi({
+      backend: fake.backend,
+      dataDir: () => dataDir,
+      emitEvent: (ev, payload) => {
+        if (ev === 'bots:event' && (payload as AppEvents['bots:event']).event.type === 'settled') {
+          for (const done of settledWaiters.splice(0)) done()
+        }
+      },
+    })
+    closeables.push(() => manager.shutdown())
+
+    // 1. Default (proactiveIdleCompact: false): no background work while idle.
+    const lazyBot = await manager.api.create({
+      name: 'LazyBot',
+      instructions: 'Stay lazy.',
+      settings: { resumeCompactIdleMs: 30, resumeCompactMinTokens: 5_000, proactiveIdleCompact: false },
+    })
+    const sLazy = waitSettled()
+    await manager.api.prompt(lazyBot.id, 'Lazy turn')
+    await sLazy
+    await new Promise((r) => setTimeout(r, 80))
+    expect(fake.compactCalls).toHaveLength(0)
+
+    // 2. Opt-in proactiveIdleCompact: true -> timer fires after idle threshold and compacts in background.
+    const hotBot = await manager.api.create({
+      name: 'HotBot',
+      instructions: 'Stay warm.',
+      settings: { resumeCompactIdleMs: 40, resumeCompactMinTokens: 5_000, proactiveIdleCompact: true },
+    })
+    const sHot1 = waitSettled()
+    await manager.api.prompt(hotBot.id, 'Hot turn 1')
+    await sHot1
+
+    // Wait for proactive timer to fire.
+    await new Promise<void>((resolve, reject) => {
+      const deadline = Date.now() + 1_000
+      const check = () => {
+        if (fake.compactCalls.length === 1) resolve()
+        else if (Date.now() > deadline) reject(new Error('Proactive idle compaction did not fire'))
+        else setTimeout(check, 10)
+      }
+      check()
+    })
+    expect(fake.compactCalls[0]).toEqual({
+      sessionId: hotBot.id,
+      customInstructions: BOT_RESUME_COMPACTION_INSTRUCTIONS,
+    })
+
+    // Subsequent prompt arrives when already compacted -> does NOT trigger redundant compaction.
+    const sHot2 = waitSettled()
+    await manager.api.prompt(hotBot.id, 'Hot turn 2')
+    await sHot2
+    expect(fake.compactCalls).toHaveLength(1)
+
+    // 3. Prompt arriving while proactive idle compaction is in flight queues behind it and dispatches right after.
+    holdCompact = true
+    const proactiveStarted = new Promise<void>((r) => {
+      proactiveStartedResolve = r
+    })
+    const sHot3 = waitSettled()
+    await manager.api.prompt(hotBot.id, 'Hot turn 3')
+    await sHot3
+    await proactiveStarted
+
+    const sQueued = waitSettled()
+    await manager.api.prompt(hotBot.id, 'Arrived mid-proactive-compaction')
+    // Still queued until proactive compaction finishes.
+    expect(fake.receivedPrompts.at(-1)?.message).toBe('Hot turn 3')
+    proactiveGate.release?.({ summary: 'Done', tokensBefore: 25_000, estimatedTokensAfter: 4_000 })
+    await sQueued
+    expect(fake.receivedPrompts.at(-1)?.message).toBe('Arrived mid-proactive-compaction')
   })
 })

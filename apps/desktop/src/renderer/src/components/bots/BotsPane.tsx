@@ -7,6 +7,7 @@ import {
   ArrowDown,
   ArrowLeft,
   BotMessageSquare,
+  Clock,
   EllipsisVertical,
   FolderOpen,
   LoaderCircle,
@@ -549,6 +550,7 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
     supportedEfforts,
   )
   const busy = Boolean(transcript?.busy || bot.busy || bot.compacting)
+  const queuedMessages = transcript?.queued ?? []
   const activity = activeTranscriptStatus(transcript)
   const canSend = Boolean(effectiveModel && draft.trim() && !busy)
   const canCompact = Boolean(!busy && effectiveModel && (bot.piSessionFile || (transcript && transcript.items.length > 0)))
@@ -758,7 +760,11 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
               />
             ))}
 
-            {activity && <TranscriptActivity label={activity.label} since={activity.since} testIdPrefix="bot" />}
+            {activity ? (
+              <TranscriptActivity label={activity.label} since={activity.since} testIdPrefix="bot" />
+            ) : bot.compacting ? (
+              <TranscriptActivity label="Compacting…" testIdPrefix="bot" />
+            ) : null}
           </div>
 
           {!pinned && (
@@ -774,6 +780,28 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
             </button>
           )}
         </div>
+
+        {queuedMessages.length > 0 && (
+          <section className="og-chat__queued" aria-label="Queued messages" data-testid="bot-queued">
+            <div className="og-chat__queued-head">
+              <span className="og-chat__queued-label">
+                <Clock className="og-chat__queued-icon" aria-hidden />
+                Queued
+                <span className="og-chat__queued-count">{queuedMessages.length}</span>
+              </span>
+            </div>
+            <div className="og-chat__queued-list">
+              {queuedMessages.map((item) => (
+                <div key={item.id} className="og-chat__queued-item" data-testid="bot-queued-item">
+                  <div className="og-chat__queued-content">
+                    {item.attachments?.length ? <Attachments items={item.attachments} /> : null}
+                    {item.text && <div className="og-chat__queued-text selectable">{item.text}</div>}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </section>
+        )}
 
         <div className="og-chat__composer og-bots__composer" data-testid="bot-composer">
           {pendingQuote && (

@@ -18,6 +18,7 @@ import {
   validAgentAccess,
   type AgentAccessMode,
   type AgentApproval,
+  type AgentAttachmentInfo,
   type AgentChatEvent,
   type AgentModelInfo,
   type AgentTranscript,
@@ -25,9 +26,11 @@ import {
 } from '../shared/agentChat'
 import type { BotsApi } from '../shared/api'
 import {
+  BOT_RESUME_COMPACTION_INSTRUCTIONS,
   botIdPrefix,
   botMessagePreview,
   botNameError,
+  evaluateResumeCompaction,
   formatQuotedPrompt,
   isValidBotId,
   normalizeBotSettings,
@@ -39,6 +42,7 @@ import {
   type BotPromptOptions,
   type BotSummary,
   type CreateBotInput,
+  type MessageQuote,
   type UpdateBotInput,
 } from '../shared/bots'
 import {
@@ -50,7 +54,7 @@ import {
 } from '../shared/settings'
 import type { AiModelRef, AiReasoningEffort, AiSettings, AppEvents } from '../shared/types'
 import { recordActivityError } from './activity'
-import type { AgentChatSessionEvent, AgentChatSessionHandle, AiBackend } from './aiBackend'
+import type { AgentChatSessionEvent, AgentChatSessionHandle, AiBackend, PreparedAttachments } from './aiBackend'
 import { openBotsDb, type BotRecord, type BotsDb } from './botsDb'
 import { BOT_INTERNAL_TOOL_NAMES, createBotSessionTools } from './botTools'
 import { logger } from './log'
@@ -58,6 +62,16 @@ import { broadcast } from './rpc'
 
 const log = logger('bots')
 const ABORT_TIMEOUT_MS = 5_000
+const MAX_TIMER_DELAY_MS = 2_147_483_647
+
+interface QueuedBotPrompt {
+  id: string
+  text: string
+  attachments?: AgentAttachmentInfo[]
+  quote?: MessageQuote
+  modelMessage: string
+  images?: PreparedAttachments['images']
+}
 
 interface LiveBotSession {
   botId: string
@@ -70,7 +84,13 @@ interface LiveBotSession {
   itemRowIds: Map<number, number>
   /** Tools the user allowed for the rest of this live session. */
   alwaysAllowed: Set<string>
-  /** True while manual compaction is running on this session. */
+  /** Last activity timestamp (epoch ms) for idle-threshold evaluation. */
+  lastActivityAt: number | null
+  /** Prompts queued behind an active compaction (resume, manual, or proactive). */
+  queuedPrompts: QueuedBotPrompt[]
+  /** Monotonically incremented on abort/dispose/error to cancel queued dispatches. */
+  runToken: number
+  /** True while manual, resume, or proactive idle compaction is running on this session. */
   compacting: boolean
   unsubscribe: () => void
   disposed: boolean
@@ -88,6 +108,8 @@ export interface CreateBotsApiOptions {
   dataDir: () => string
   initialAccess?: AgentAccessMode
   initialSettings?: AiSettings
+  /** Optional clock override for deterministic idle-threshold testing. */
+  now?: () => number
   /** Optional broadcaster override for unit tests outside Electron. */
   emitEvent?: <K extends 'bots:event' | 'bots:list'>(event: K, payload: AppEvents[K]) => void
   /** Optional atomic `agents.md` writer override (used in unit tests to simulate write failures). */
@@ -143,14 +165,14 @@ function resolveInside(root: string, relativePath: string): string | null {
   return resolved.startsWith(prefix) ? resolved : null
 }
 
-function latestMessagePreview(items: readonly AgentTranscriptItem[]): { text: string; at: number } | null {
+function latestMessagePreview(items: readonly AgentTranscriptItem[], fallbackAt: number): { text: string; at: number } | null {
   for (let i = items.length - 1; i >= 0; i--) {
     const item = items[i]
     if (item.kind === 'assistant' && item.text.trim()) {
-      return { text: botMessagePreview(item.text), at: item.at ?? Date.now() }
+      return { text: botMessagePreview(item.text), at: item.at ?? fallbackAt }
     }
     if (item.kind === 'user' && item.text.trim()) {
-      return { text: botMessagePreview(item.text), at: item.at ?? Date.now() }
+      return { text: botMessagePreview(item.text), at: item.at ?? fallbackAt }
     }
   }
   return null
@@ -164,6 +186,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
 } {
   let defaultAccess: AgentAccessMode = validAgentAccess(options.initialAccess)
   let aiSettings: AiSettings | undefined = options.initialSettings
+  const now = options.now ?? Date.now
   const emitAppEvent = options.emitEvent ?? broadcast
   const writeAgentsFile = options.writeAgentsMd ?? defaultWriteAtomic
 
@@ -173,6 +196,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   const liveSessions = new Map<string, Promise<LiveBotSession>>()
   const resolvedLive = new Map<string, LiveBotSession>()
   const approvals = new Map<string, PendingBotApproval>()
+  const idleTimers = new Map<string, ReturnType<typeof setTimeout>>()
 
   function ensureDb(): BotsDb {
     if (closed) throw new Error('Bots service has shut down.')
@@ -297,7 +321,122 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     const store = ensureDb()
     const record = store.getBot(botId)
     if (!record || record.piSessionFile === rel) return
-    store.updateBot(botId, { piSessionFile: rel, updatedAt: Date.now() })
+    store.updateBot(botId, { piSessionFile: rel, updatedAt: now() })
+  }
+
+  function clearIdleTimer(botId: string): void {
+    const existing = idleTimers.get(botId)
+    if (existing !== undefined) {
+      clearTimeout(existing)
+      idleTimers.delete(botId)
+    }
+  }
+
+  function clearQueuedPrompts(session: LiveBotSession): void {
+    if (session.queuedPrompts.length === 0) return
+    const removed = session.queuedPrompts.splice(0)
+    for (const entry of removed) {
+      emit(session, { type: 'queued_removed', id: entry.id })
+    }
+  }
+
+  function dispatchBotPrompt(session: LiveBotSession, botName: string, entry: QueuedBotPrompt): void {
+    clearIdleTimer(session.botId)
+    emit(session, {
+      type: 'user',
+      text: entry.text,
+      ...(entry.attachments?.length ? { attachments: entry.attachments } : {}),
+      ...(entry.quote ? { quote: entry.quote } : {}),
+    })
+    session.handle.prompt(entry.modelMessage, entry.images).catch((error: unknown) => {
+      if (session.disposed || closed) return
+      log.error('bot prompt failed', { botId: session.botId, model: session.handle.model, error })
+      recordActivityError({ scope: 'application', repoPath: null, label: 'Bots', detail: botName, error })
+      session.runToken++
+      clearQueuedPrompts(session)
+      emit(session, { type: 'notice', tone: 'error', text: error instanceof Error ? error.message : String(error) })
+      emit(session, { type: 'settled', aborted: false })
+    })
+  }
+
+  function drainQueuedPrompt(session: LiveBotSession, expectedRunToken: number): boolean {
+    if (closed || session.disposed || session.runToken !== expectedRunToken) return false
+    if (session.compacting || session.transcript.busy || session.queuedPrompts.length === 0) return false
+    const next = session.queuedPrompts.shift()!
+    emit(session, { type: 'queued_removed', id: next.id })
+    const record = ensureDb().getBot(session.botId)
+    if (!record || session.disposed || closed) return false
+    dispatchBotPrompt(session, record.name, next)
+    return true
+  }
+
+  async function runIdleCompaction(session: LiveBotSession, reason: 'resume' | 'proactive'): Promise<void> {
+    clearIdleTimer(session.botId)
+    if (closed || session.disposed || !session.handle.compact) return
+    const startToken = session.runToken
+    session.compacting = true
+    broadcastList()
+    try {
+      await session.handle.compact(BOT_RESUME_COMPACTION_INSTRUCTIONS)
+      syncPiSessionFile(session.botId, session.homeDir, session.handle)
+    } catch (error: unknown) {
+      if (!closed && !session.disposed && session.runToken === startToken) {
+        log.warn(
+          reason === 'resume'
+            ? 'resume compaction failed; proceeding with normal prompt'
+            : 'proactive idle compaction failed',
+          { botId: session.botId, error },
+        )
+      }
+    } finally {
+      session.compacting = false
+      if (!closed) broadcastList()
+      drainQueuedPrompt(session, startToken)
+    }
+  }
+
+  function armIdleTimer(botId: string, record: BotRecord, session: LiveBotSession): void {
+    clearIdleTimer(botId)
+    if (closed || session.disposed) return
+    if (!record.settings.proactiveIdleCompact || record.settings.resumeCompactIdleMs <= 0) return
+    if (session.transcript.busy || session.compacting || session.queuedPrompts.length > 0) return
+    const lastActivityAt = session.lastActivityAt ?? record.lastMessageAt
+    if (lastActivityAt === null) return
+
+    const remainingMs = Math.max(0, lastActivityAt + record.settings.resumeCompactIdleMs - now())
+    const delayMs = Math.min(remainingMs, MAX_TIMER_DELAY_MS)
+    const timer = setTimeout(() => {
+      idleTimers.delete(botId)
+      if (closed || session.disposed) return
+      const live = resolvedLive.get(botId)
+      if (!live || live !== session || live.disposed) return
+      if (live.transcript.busy || live.compacting || live.queuedPrompts.length > 0) return
+      const current = ensureDb().getBot(botId)
+      if (!current || !current.settings.proactiveIdleCompact || current.settings.resumeCompactIdleMs <= 0) return
+
+      const latestActivity = live.lastActivityAt ?? current.lastMessageAt
+      if (latestActivity === null) return
+      const stillRemaining = latestActivity + current.settings.resumeCompactIdleMs - now()
+      if (stillRemaining > 5) {
+        armIdleTimer(botId, current, live)
+        return
+      }
+      if (!live.handle.compact || !live.handle.model) return
+      const stats = live.handle.getContextStats?.()
+      const decision = evaluateResumeCompaction({
+        now: Math.max(now(), latestActivity + current.settings.resumeCompactIdleMs),
+        lastActivityAt: latestActivity,
+        idleThresholdMs: current.settings.resumeCompactIdleMs,
+        estimatedTokens: stats?.estimatedTokens ?? 0,
+        minTokens: current.settings.resumeCompactMinTokens,
+        alreadyCompacted: stats?.alreadyCompacted ?? false,
+        hasHistory: stats?.hasHistory ?? false,
+      })
+      if (!decision.shouldCompact) return
+      void runIdleCompaction(live, 'proactive')
+    }, delayMs)
+    timer.unref?.()
+    idleTimers.set(botId, timer)
   }
 
   function denyPendingForBot(botId: string): void {
@@ -329,7 +468,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   /** Fold an event into the live session, persist finalized/stateful items to SQLite, and broadcast. */
   function emit(session: LiveBotSession, event: AgentChatEvent): void {
     if (session.disposed || closed) return
-    const at = event.at ?? Date.now()
+    const at = event.at ?? now()
     let stamped: AgentChatEvent = event.at === undefined ? { ...event, at } : event
 
     // Deny any still-waiting tool approvals before settling so `approval_done` precedes `settled`.
@@ -358,9 +497,11 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         }
         stamped = { ...stamped, messageId, timestamp: at }
       }
+      session.lastActivityAt = at
       const preview = botMessagePreview(stamped.text)
       store.updateBot(session.botId, {
-        ...(preview ? { lastMessage: preview, lastMessageAt: at } : {}),
+        ...(preview ? { lastMessage: preview } : {}),
+        lastMessageAt: at,
         unread: 0,
         updatedAt: at,
       })
@@ -393,6 +534,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           })
         }
       }
+      session.lastActivityAt = at
       syncPiSessionFile(session.botId, session.homeDir, session.handle)
       emitAppEvent('bots:event', { botId: session.botId, event: stamped })
       return
@@ -458,12 +600,13 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       if (updatedItems) {
         session.transcript = { ...session.transcript, items: updatedItems }
       }
+      session.lastActivityAt = at
       syncPiSessionFile(session.botId, session.homeDir, session.handle)
-      const preview = latestMessagePreview(session.transcript.items)
+      const preview = latestMessagePreview(session.transcript.items, at)
       const record = store.getBot(session.botId)
       if (record) {
         store.updateBot(session.botId, {
-          ...(preview ? { lastMessage: preview.text, lastMessageAt: preview.at } : {}),
+          ...(preview ? { lastMessage: preview.text, lastMessageAt: preview.at } : { lastMessageAt: at }),
           ...(!stamped.aborted ? { unread: record.unread + 1 } : {}),
           updatedAt: at,
         })
@@ -495,6 +638,33 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   function handleBackendEvent(session: LiveBotSession, event: AgentChatSessionEvent): void {
     if (session.disposed || closed) return
     if (event.type === 'steer_delivered') return
+    if (event.type === 'settled') {
+      if (event.aborted) {
+        session.runToken++
+        clearQueuedPrompts(session)
+        emit(session, event)
+        const record = ensureDb().getBot(session.botId)
+        if (record) armIdleTimer(session.botId, record, session)
+        return
+      }
+      if (session.queuedPrompts.length > 0) {
+        const token = session.runToken
+        const next = session.queuedPrompts.shift()!
+        emit(session, { type: 'queued_removed', id: next.id })
+        const record = ensureDb().getBot(session.botId)
+        if (record) {
+          queueMicrotask(() => {
+            if (session.disposed || closed || session.runToken !== token) return
+            dispatchBotPrompt(session, record.name, next)
+          })
+          return
+        }
+      }
+      emit(session, event)
+      const record = ensureDb().getBot(session.botId)
+      if (record) armIdleTimer(session.botId, record, session)
+      return
+    }
     emit(session, event)
   }
 
@@ -571,6 +741,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       transcript,
       itemRowIds: rowIds,
       alwaysAllowed: new Set(),
+      lastActivityAt: record.lastMessageAt,
+      queuedPrompts: [],
+      runToken: 0,
       compacting: false,
       unsubscribe: () => undefined,
       disposed: false,
@@ -599,12 +772,15 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   }
 
   async function disposeLiveSession(botId: string): Promise<void> {
+    clearIdleTimer(botId)
     denyPendingForBot(botId)
     const livePromise = liveSessions.get(botId)
     liveSessions.delete(botId)
     const resolved = resolvedLive.get(botId)
     resolvedLive.delete(botId)
     if (resolved) {
+      resolved.runToken++
+      resolved.queuedPrompts.length = 0
       resolved.disposed = true
       resolved.unsubscribe()
       await abortHandle(resolved.handle)
@@ -614,6 +790,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     if (livePromise) {
       const started = await livePromise.catch(() => null)
       if (started && !started.disposed) {
+        started.runToken++
+        started.queuedPrompts.length = 0
         started.disposed = true
         started.unsubscribe()
         await abortHandle(started.handle)
@@ -652,15 +830,15 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       const nameError = botNameError(input.name)
       if (nameError) throw new Error(nameError)
 
-      const now = Date.now()
+      const timestamp = now()
       const id = mintBotId(input.name)
       const homeDir = botHomeDir(id)
       const piDir = path.join(homeDir, 'pi')
       const record: BotRecord = {
         id,
         name: input.name.trim(),
-        createdAt: now,
-        updatedAt: now,
+        createdAt: timestamp,
+        updatedAt: timestamp,
         instructions: input.instructions ?? '',
         model: normalizeModelRef(input.model),
         reasoningEffort: validReasoningEffort(input.reasoningEffort) ?? null,
@@ -716,7 +894,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       const nextAccess = patch.accessMode !== undefined ? validAgentAccess(patch.accessMode) : current.accessMode
       const nextSettings =
         patch.settings !== undefined ? normalizeBotSettings(patch.settings, current.settings) : current.settings
-      const now = Date.now()
+      const timestamp = now()
 
       // Write agents.md atomically BEFORE mutating SQLite; a failed write aborts the update.
       const agentsMd = renderBotAgentsMd({
@@ -735,7 +913,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         reasoningEffort: nextReasoning,
         accessMode: nextAccess,
         settings: nextSettings,
-        updatedAt: now,
+        updatedAt: timestamp,
       })
       if (!updated) throw new Error('That bot no longer exists.')
 
@@ -751,6 +929,11 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         )
         if (patch.settings !== undefined) {
           live.handle.setCompactionSettings?.(updated.settings.compaction)
+          if (updated.settings.proactiveIdleCompact && updated.settings.resumeCompactIdleMs > 0) {
+            armIdleTimer(botId, updated, live)
+          } else {
+            clearIdleTimer(botId)
+          }
         }
         if (live.accessMode !== updated.accessMode) {
           live.accessMode = updated.accessMode
@@ -806,8 +989,10 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       const attachments = promptOptions?.attachments ?? []
       if (!trimmed && attachments.length === 0) return
 
+      clearIdleTimer(botId)
+      const dbLastMessageAt = record.lastMessageAt
       const live = await ensureLiveSession(botId)
-      if (live.transcript.busy || live.compacting) {
+      if (live.transcript.busy) {
         throw new Error('This bot is already working on a reply. Wait for it to finish or stop it first.')
       }
       if (!live.handle.model) {
@@ -817,29 +1002,64 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       const prepared = attachments.length > 0 ? await live.handle.prepareAttachments(attachments) : null
       const quote = parseMessageQuote(promptOptions?.quote)
       const shownAttachments = prepared && prepared.shown.length > 0 ? prepared.shown : undefined
-
-      emit(live, {
-        type: 'user',
+      const quotedText = formatQuotedPrompt(trimmed, quote)
+      const modelMessage = prepared?.text ? (quotedText ? `${prepared.text}\n${quotedText}` : prepared.text) : quotedText
+      const images = prepared?.images.length ? prepared.images : undefined
+      const entry: QueuedBotPrompt = {
+        id: randomUUID(),
         text: trimmed,
         ...(shownAttachments ? { attachments: shownAttachments } : {}),
         ...(quote ? { quote } : {}),
+        modelMessage,
+        ...(images ? { images } : {}),
+      }
+
+      // If compaction is already running (e.g. proactive idle or manual compaction), queue behind it.
+      if (live.compacting) {
+        live.queuedPrompts.push(entry)
+        emit(live, {
+          type: 'queued',
+          id: entry.id,
+          text: entry.text,
+          ...(entry.attachments ? { attachments: entry.attachments } : {}),
+        })
+        return
+      }
+
+      const latestRecord = store.getBot(botId) ?? record
+      const lastActivityAt = live.lastActivityAt ?? dbLastMessageAt
+      const stats = live.handle.getContextStats?.()
+      const resumeDecision = evaluateResumeCompaction({
+        now: now(),
+        lastActivityAt,
+        idleThresholdMs: latestRecord.settings.resumeCompactIdleMs,
+        estimatedTokens: stats?.estimatedTokens ?? 0,
+        minTokens: latestRecord.settings.resumeCompactMinTokens,
+        alreadyCompacted: stats?.alreadyCompacted ?? false,
+        hasHistory: stats?.hasHistory ?? false,
       })
 
-      const quotedText = formatQuotedPrompt(trimmed, quote)
-      const modelMessage = prepared?.text ? (quotedText ? `${prepared.text}\n${quotedText}` : prepared.text) : quotedText
+      if (resumeDecision.shouldCompact && live.handle.compact) {
+        live.queuedPrompts.push(entry)
+        emit(live, {
+          type: 'queued',
+          id: entry.id,
+          text: entry.text,
+          ...(entry.attachments ? { attachments: entry.attachments } : {}),
+        })
+        void runIdleCompaction(live, 'resume')
+        return
+      }
 
-      live.handle.prompt(modelMessage, prepared?.images.length ? prepared.images : undefined).catch((error: unknown) => {
-        if (live.disposed || closed) return
-        log.error('bot prompt failed', { botId, model: live.handle.model, error })
-        recordActivityError({ scope: 'application', repoPath: null, label: 'Bots', detail: record.name, error })
-        emit(live, { type: 'notice', tone: 'error', text: error instanceof Error ? error.message : String(error) })
-        emit(live, { type: 'settled', aborted: false })
-      })
+      dispatchBotPrompt(live, latestRecord.name, entry)
     },
 
     async abort(botId: string) {
+      clearIdleTimer(botId)
       const live = resolvedLive.get(botId)
       if (!live || live.disposed) return
+      live.runToken++
+      clearQueuedPrompts(live)
       denyPendingForBot(botId)
       await abortHandle(live.handle)
     },
@@ -861,6 +1081,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         throw new Error('Nothing to compact yet. Send a message first.')
       }
 
+      clearIdleTimer(botId)
       const live = await ensureLiveSession(botId)
       if (live.transcript.busy || live.compacting) {
         throw new Error('Wait for the bot to finish its current task before compacting.')
@@ -872,6 +1093,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         throw new Error('No AI model is configured. Add a provider and model in Preferences › AI.')
       }
 
+      const startToken = live.runToken
       live.compacting = true
       broadcastList()
       try {
@@ -881,6 +1103,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       } finally {
         live.compacting = false
         broadcastList()
+        drainQueuedPrompt(live, startToken)
       }
     },
 
@@ -912,7 +1135,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         else await live.handle.syncModel(aiSettings?.defaultModel ?? null)
       }
 
-      store.updateBot(botId, { model: normalized, updatedAt: Date.now() })
+      store.updateBot(botId, { model: normalized, updatedAt: now() })
       broadcastList()
       return buildBotDetail(botId)
     },
@@ -928,7 +1151,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         live.handle.setReasoningEffort?.(normalized ?? defaultReasoningEffort())
       }
 
-      store.updateBot(botId, { reasoningEffort: normalized, updatedAt: Date.now() })
+      store.updateBot(botId, { reasoningEffort: normalized, updatedAt: now() })
       broadcastList()
       return buildBotDetail(botId)
     },
@@ -939,7 +1162,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       if (!current) throw new Error('That bot no longer exists.')
 
       const normalized = validAgentAccess(accessMode)
-      store.updateBot(botId, { accessMode: normalized, updatedAt: Date.now() })
+      store.updateBot(botId, { accessMode: normalized, updatedAt: now() })
 
       const live = resolvedLive.get(botId)
       if (live && !live.disposed) {
@@ -986,9 +1209,13 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     },
     shutdown() {
       closed = true
+      for (const timer of idleTimers.values()) clearTimeout(timer)
+      idleTimers.clear()
       for (const pending of [...approvals.values()]) pending.resolve('deny')
       approvals.clear()
       for (const live of resolvedLive.values()) {
+        live.runToken++
+        live.queuedPrompts.length = 0
         live.disposed = true
         live.unsubscribe()
         void live.handle.abort().catch(() => undefined)
