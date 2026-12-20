@@ -586,6 +586,12 @@ function GitSection({ repoPath }: { repoPath?: string }) {
         value={settings.predictTargetConflicts}
         onChange={(predictTargetConflicts) => void update({ predictTargetConflicts })}
       />
+      <SwitchRow
+        label="Smart amend hint"
+        hint="Default to amending HEAD in the commit panel when it is your own most recent unpushed commit."
+        value={settings.smartAmendHint}
+        onChange={(smartAmendHint) => void update({ smartAmendHint })}
+      />
       <Row label="Git executable" hint={info ? `Currently using ${info.git} at ${info.gitPath}` : undefined}>
         <TextField
           mono

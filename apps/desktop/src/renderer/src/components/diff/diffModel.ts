@@ -917,3 +917,17 @@ export function nearestChangeAt(
   }
   return best
 }
+
+/** Item index of the first diff row matching 1-based new-file line `line`, or -1 when absent. */
+export function itemForNewLine(model: DiffModel, line: number): number {
+  if (!Number.isInteger(line) || line <= 0) return -1
+  for (const hunk of model.hunks) {
+    for (let r = 0; r < hunk.rows.length; r++) {
+      const row = hunk.rows[r]
+      if (row.new >= 0 && hunk.hunk.lines[row.new]?.newLineNumber === line) {
+        return hunk.rowsAt + r
+      }
+    }
+  }
+  return -1
+}

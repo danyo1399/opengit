@@ -1,4 +1,4 @@
-import type { CommitOptions, Identity, Sha } from '../types'
+import type { CommitOptions, Identity, Sha, SmartAmendInfo } from '../types'
 import type { Repo } from './repo'
 import { GitError } from './repo'
 
@@ -48,4 +48,51 @@ export async function getIdentity(repo: Repo): Promise<Identity | null> {
     }),
   )
   return name && email ? { name, email } : null
+}
+
+/**
+ * Determine whether HEAD is eligible for smart-amend defaulting:
+ * 1. HEAD exists and has exactly one parent (not unborn, root, or merge).
+ * 2. HEAD's author matches the repository's effective Git identity.
+ * 3. HEAD is not contained in any remote-tracking branch (`git branch -r --contains HEAD` is empty).
+ */
+export async function checkSmartAmend(repo: Repo): Promise<SmartAmendInfo> {
+  const logResult = await repo.run(['log', '-1', '--format=%H%x00%P%x00%an%x00%ae%x00%B', 'HEAD'], { allowFailure: true })
+  if (logResult.exitCode !== 0 || !logResult.stdout) {
+    return { eligible: false, headSha: null }
+  }
+
+  const out = logResult.stdout
+  const s1 = out.indexOf('\0')
+  const s2 = s1 >= 0 ? out.indexOf('\0', s1 + 1) : -1
+  const s3 = s2 >= 0 ? out.indexOf('\0', s2 + 1) : -1
+  const s4 = s3 >= 0 ? out.indexOf('\0', s3 + 1) : -1
+  if (s1 < 0 || s2 < 0 || s3 < 0 || s4 < 0) {
+    return { eligible: false, headSha: null }
+  }
+
+  const headSha = out.slice(0, s1).trim()
+  if (!headSha) return { eligible: false, headSha: null }
+
+  const parentsRaw = out.slice(s1 + 1, s2).trim()
+  const parents = parentsRaw ? parentsRaw.split(' ').filter(Boolean) : []
+  if (parents.length !== 1) return { eligible: false, headSha }
+
+  const authorName = out.slice(s2 + 1, s3).trim()
+  const authorEmail = out.slice(s3 + 1, s4).trim()
+  const headMessage = out.slice(s4 + 1).trim()
+
+  const identity = await getIdentity(repo)
+  if (!identity) return { eligible: false, headSha }
+
+  const sameAuthor =
+    authorName === identity.name.trim() && authorEmail.toLowerCase() === identity.email.trim().toLowerCase()
+  if (!sameAuthor) return { eligible: false, headSha }
+
+  const remoteContains = await repo.run(['branch', '--no-color', '-r', '--contains', headSha], { allowFailure: true })
+  if (remoteContains.exitCode !== 0 || remoteContains.stdout.trim() !== '') {
+    return { eligible: false, headSha }
+  }
+
+  return { eligible: true, headSha, headMessage }
 }

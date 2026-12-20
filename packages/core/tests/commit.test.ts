@@ -1,7 +1,7 @@
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { commit, getIdentity } from '../src/git/commit'
+import { checkSmartAmend, commit, getIdentity } from '../src/git/commit'
 import { getOperation, merge } from '../src/git/integration'
 import { GitError } from '../src/git/repo'
 import { createTempRepo, type TestRepo } from './helpers'
@@ -243,5 +243,103 @@ describe('getIdentity', () => {
 
     await r.git(['config', 'user.name', 'Local Ada'])
     expect(await getIdentity(r.repo)).toEqual({ name: 'Local Ada', email: 'grace@example.com' })
+  })
+})
+
+describe('checkSmartAmend', () => {
+  it('returns ineligible on an unborn repository', async () => {
+    const r = await createTempRepo()
+    await r.git(['config', 'user.name', 'Ada Author'])
+    await r.git(['config', 'user.email', 'ada@example.com'])
+    expect(await checkSmartAmend(r.repo)).toEqual({ eligible: false, headSha: null })
+  })
+
+  it('returns ineligible for a root commit (zero parents)', async () => {
+    const r = await createTempRepo()
+    await r.git(['config', 'user.name', 'Ada Author'])
+    await r.git(['config', 'user.email', 'ada@example.com'])
+    await r.write('a.txt', 'one\n')
+    const rootSha = await r.commit('initial')
+    expect(await checkSmartAmend(r.repo)).toEqual({ eligible: false, headSha: rootSha })
+  })
+
+  it('returns eligible for a single-parent unpushed commit authored by the current identity', async () => {
+    const r = await createTempRepo()
+    await r.git(['config', 'user.name', 'Ada Author'])
+    // Verify case-insensitive email matching too.
+    await r.git(['config', 'user.email', 'ADA@EXAMPLE.COM'])
+    await r.write('a.txt', 'one\n')
+    await r.commit('initial')
+    await r.write('a.txt', 'two\n')
+    const secondSha = await r.commit('wip feature\n\nmore details')
+
+    expect(await checkSmartAmend(r.repo)).toEqual({
+      eligible: true,
+      headSha: secondSha,
+      headMessage: 'wip feature\n\nmore details',
+    })
+  })
+
+  it('returns ineligible when git identity is not configured or does not match HEAD author', async () => {
+    const r = await createTempRepo()
+    await r.write('a.txt', 'one\n')
+    await r.commit('initial')
+    await r.write('a.txt', 'two\n')
+    const secondSha = await r.commit('second')
+
+    // No user.name / user.email configured.
+    expect(await checkSmartAmend(r.repo)).toEqual({ eligible: false, headSha: secondSha })
+
+    // Different author configured.
+    await r.git(['config', 'user.name', 'Grace Hopper'])
+    await r.git(['config', 'user.email', 'grace@example.com'])
+    expect(await checkSmartAmend(r.repo)).toEqual({ eligible: false, headSha: secondSha })
+  })
+
+  it('returns ineligible for a merge commit (two parents)', async () => {
+    const r = await createTempRepo()
+    await r.git(['config', 'user.name', 'Ada Author'])
+    await r.git(['config', 'user.email', 'ada@example.com'])
+    await r.write('a.txt', 'base\n')
+    await r.commit('base')
+    const mainBranch = await out(r, ['branch', '--show-current'])
+
+    await r.git(['checkout', '-q', '-b', 'feature'])
+    await r.write('b.txt', 'feature\n')
+    await r.commit('feature work')
+
+    await r.git(['checkout', '-q', mainBranch])
+    await r.write('c.txt', 'main\n')
+    await r.commit('main work')
+
+    await r.git(['merge', '--no-ff', '-m', 'Merge feature', 'feature'])
+    const mergeSha = await head(r)
+    expect(await checkSmartAmend(r.repo)).toEqual({ eligible: false, headSha: mergeSha })
+  })
+
+  it('returns ineligible when HEAD is contained in a remote-tracking branch', async () => {
+    const remote = await createTempRepo({ bare: true })
+    const r = await createTempRepo()
+    await r.git(['config', 'user.name', 'Ada Author'])
+    await r.git(['config', 'user.email', 'ada@example.com'])
+    await r.git(['remote', 'add', 'origin', remote.dir])
+
+    await r.write('a.txt', 'one\n')
+    await r.commit('initial')
+    await r.write('a.txt', 'two\n')
+    const pushedSha = await r.commit('second')
+    await r.git(['push', '-q', '-u', 'origin', 'HEAD'])
+
+    // HEAD is in origin/main -> ineligible.
+    expect(await checkSmartAmend(r.repo)).toEqual({ eligible: false, headSha: pushedSha })
+
+    // A new local commit on top is not in origin/main -> eligible again.
+    await r.write('a.txt', 'three\n')
+    const localSha = await r.commit('third unpushed')
+    expect(await checkSmartAmend(r.repo)).toEqual({
+      eligible: true,
+      headSha: localSha,
+      headMessage: 'third unpushed',
+    })
   })
 })

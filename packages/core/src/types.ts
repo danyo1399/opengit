@@ -873,3 +873,53 @@ export interface FindMergedBranchesOptions {
   /** Maximum target-side commits scanned per unmerged branch for patch-ID matching (default 5000). */
   maxTargetCommits?: number
 }
+
+// ---------------------------------------------------------------------------
+// Smart amend hint & diff-based TODO check
+// ---------------------------------------------------------------------------
+
+/** Result of evaluating whether HEAD is eligible for smart-amend defaulting. */
+export interface SmartAmendInfo {
+  /** True when HEAD is a single-parent commit authored by the current Git identity and not in any remote branch. */
+  eligible: boolean
+  /** Current HEAD commit SHA, or null when HEAD is unborn or unresolvable. */
+  headSha: Sha | null
+  /** Full trimmed message of HEAD when eligible, for prefilling the commit box. */
+  headMessage?: string
+}
+
+/** Which working-tree change set produced a TODO match. */
+export type TodoChangeSource = 'staged' | 'unstaged' | 'untracked'
+
+/** One TODO comment found on an added or changed line in the working tree. */
+export interface TodoMatch {
+  /** Repo-relative POSIX path of the file. */
+  path: string
+  /** Previous path when the file was renamed or copied. */
+  oldPath?: string
+  /** 1-based line number in the new version of the file. */
+  line: number
+  /** 1-based character column where the TODO marker starts on the line. */
+  column: number
+  /** Full text of the added/changed line. */
+  text: string
+  /** Which working-tree change set the match came from. */
+  source: TodoChangeSource
+}
+
+/** Which working-tree diff sets to inspect for TODO comments. */
+export type TodoScanScope = 'staged' | 'unstaged' | 'all'
+
+export interface TodoScanOptions {
+  /** Which diff sets to scan (`staged`, `unstaged` including untracked, or `all`). Defaults to `'all'`. */
+  scope?: TodoScanScope
+  /** Maximum number of matches returned before truncating (default 500). */
+  maxMatches?: number
+}
+
+/** Result of scanning working-tree diffs for TODO comments on added/changed lines. */
+export interface TodoScanResult {
+  matches: TodoMatch[]
+  /** True when additional matches existed beyond `maxMatches`. */
+  truncated: boolean
+}

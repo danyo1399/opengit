@@ -53,6 +53,7 @@ import type {
   Sha,
   SigningConfig,
   SigningKey,
+  SmartAmendInfo,
   Stash,
   Submodule,
   SshKey,
@@ -62,6 +63,8 @@ import type {
   TextEncoding,
   TextSearchMatch,
   TextSearchOptions,
+  TodoScanOptions,
+  TodoScanResult,
   WorkingTreeStatus,
   Worktree,
 } from '@opengit/core'
@@ -347,6 +350,10 @@ export interface GitApi {
 
   commitChanges(repoPath: string, options: CommitOptions): Promise<string>
   identity(repoPath: string): Promise<Identity | null>
+  /** Check whether HEAD is eligible for smart-amend defaulting (single-parent, current author, unpushed). */
+  checkSmartAmend(repoPath: string): Promise<SmartAmendInfo>
+  /** Scan added and changed lines in the working tree for TODO comments. */
+  scanWorkingTreeTodos(repoPath: string, options?: TodoScanOptions): Promise<TodoScanResult>
 
   createBranch(repoPath: string, name: string, options?: { sha?: string; checkout?: boolean; track?: string }): Promise<Branch>
   renameBranch(repoPath: string, oldName: string, newName: string): Promise<void>

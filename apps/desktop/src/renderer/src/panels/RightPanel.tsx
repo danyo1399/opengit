@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ClipboardEvent, type KeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react'
-import type { FileChange } from '@opengit/core'
+import type { FileChange, TodoScanResult } from '@opengit/core'
 import {
   Archive,
   ArrowDownAZ,
@@ -46,8 +46,15 @@ import { Button, IconButton } from '@renderer/ui/Button'
 import { Checkbox } from '@renderer/ui/Field'
 import { EmptyState, SegmentedControl } from '@renderer/ui/Misc'
 import { FolderChangeCounts } from '@renderer/ui/FolderChangeCounts'
-import { aheadBehind, countLabel } from '@renderer/util/format'
+import { aheadBehind, countLabel, shortSha } from '@renderer/util/format'
 import { cx } from '@renderer/util/cx'
+import {
+  checkCommitMessage,
+  COMMIT_SUMMARY_LIMIT,
+  splitTodoHighlight,
+  todoDiffNavigation,
+  todoSourceLabel,
+} from '@renderer/util/commitChecks'
 import { compileFilterExpression } from '@renderer/util/fileFilter'
 import {
   contextMenuSelection,
@@ -63,8 +70,7 @@ import { buildFileTree, comparePaths, countChanges, itemsUnder, joinCommitMessag
 import { FileChangeRow, type ChangeSide } from './FileChangeRow'
 import '../styles/panels.css'
 
-/** The length past which a commit summary gets cut off in most places that show it. */
-const SUMMARY_LIMIT = 72
+/** Minimum height of the commit form pane. */
 const COMMIT_HEIGHT_KEY = 'og.commitPanel.height'
 const MIN_COMMIT_HEIGHT = 190
 
@@ -265,12 +271,18 @@ export function RightPanel() {
   // Edits made in the app but not saved yet are marked on their files, wherever they are listed.
   const hasUnsaved = (file: FileChange) => Boolean(drafts[file.path])
   const branches = useRepo((state) => state.branches)
+  const refs = useRepo((state) => state.refs)
+  const worktreeChangeSeq = useRepo((state) => state.worktreeChangeSeq)
   const latestCommit = useRepo((state) => state.commits[0])
   const message = useRepo((state) => state.commitMessage)
   const amend = useRepo((state) => state.amend)
-  const setCommitMessage = useRepo((state) => state.setCommitMessage)
+  const smartAmendSha = useRepo((state) => state.smartAmendSha)
+  const editCommitMessage = useRepo((state) => state.editCommitMessage)
+  const applySmartAmend = useRepo((state) => state.applySmartAmend)
+  const undoSmartAmend = useRepo((state) => state.undoSmartAmend)
+  const setManualAmend = useRepo((state) => state.setManualAmend)
   const busy = useApp((state) => state.busy[repoPath])
-  const { changesView, pushAfterCommit } = useApp((state) => state.settings)
+  const { changesView, pushAfterCommit, smartAmendHint } = useApp((state) => state.settings)
   const updateSettings = useApp((state) => state.updateSettings)
   const colorOf = useBranchColors()
 
@@ -290,6 +302,8 @@ export function RightPanel() {
   const [stashUntracked, setStashUntracked] = useState(true)
   const [commitHeight, setCommitHeight] = useState<number | null>(readCommitHeight)
   const [selection, setSelection] = useState<FileSelectionState>(EMPTY_FILE_SELECTION)
+  const [todoResult, setTodoResult] = useState<TodoScanResult | null>(null)
+  const [todosExpanded, setTodosExpanded] = useState(false)
   const panelRef = useRef<HTMLDivElement>(null)
   const commitRef = useRef<HTMLDivElement>(null)
   const descriptionRef = useRef<HTMLTextAreaElement>(null)
@@ -381,7 +395,7 @@ export function RightPanel() {
   const tracking = branch && (branch.ahead > 0 || branch.behind > 0) ? aheadBehind(branch.ahead, branch.behind) : ''
 
   const { summary, description } = splitCommitMessage(message)
-  const setMessage = (nextSummary: string, nextDescription: string) => setCommitMessage(joinCommitMessage(nextSummary, nextDescription), amend)
+  const setMessage = (nextSummary: string, nextDescription: string) => editCommitMessage(joinCommitMessage(nextSummary, nextDescription))
   const hasPendingChanges = files.length > 0
   const commitState = { commitMessage: message, amend, status, operation }
   const somethingToCommit = hasSomethingToCommit(commitState)
@@ -405,8 +419,54 @@ export function RightPanel() {
         ? 'No tracked changes to describe'
         : 'No changes to describe'
       : 'Generate stash message'
-  const remaining = SUMMARY_LIMIT - summary.length
+  const messageChecks = useMemo(() => checkCommitMessage(message), [message])
+  const remaining = messageChecks.summaryRemaining
   const tree = changesView === 'tree'
+  const isSmartAmending = amend && smartAmendSha !== null && smartAmendSha === headSha
+
+  // Evaluate smart-amend eligibility whenever HEAD, refs, operation, or preference changes while the commit panel is open.
+  useEffect(() => {
+    if (!smartAmendHint || operation !== null || !headSha) {
+      applySmartAmend({ eligible: false, headSha }, { enabled: smartAmendHint })
+      return
+    }
+    let cancelled = false
+    void api.git
+      .checkSmartAmend(repoPath)
+      .then((info) => {
+        if (cancelled) return
+        const currentHead = store.getState().status?.head
+        const currentSha = currentHead && currentHead.type !== 'unborn' ? currentHead.sha : null
+        if (currentSha !== headSha) return
+        applySmartAmend(info, { enabled: smartAmendHint })
+      })
+      .catch(() => {
+        if (!cancelled) applySmartAmend({ eligible: false, headSha }, { enabled: smartAmendHint })
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [repoPath, headSha, refs, operation, smartAmendHint, store, applySmartAmend])
+
+  // Run diff-based TODO check on changed lines while the commit panel is open.
+  useEffect(() => {
+    if (!hasPendingChanges) {
+      setTodoResult(null)
+      return
+    }
+    let cancelled = false
+    void api.git
+      .scanWorkingTreeTodos(repoPath, { scope: 'all' })
+      .then((result) => {
+        if (!cancelled) setTodoResult(result)
+      })
+      .catch(() => {
+        if (!cancelled) setTodoResult(null)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [repoPath, worktreeChangeSeq, hasPendingChanges])
 
   const commitLabel = (() => {
     const andPush = pushAfterCommit ? ' and Push' : ''
@@ -427,8 +487,8 @@ export function RightPanel() {
 
   const toggleAmend = (next: boolean) => {
     // Turning amend on with an empty message starts from the commit being amended.
-    const prefill = next && !message && latestCommit && headSha === latestCommit.sha ? latestCommit.message : message
-    setCommitMessage(prefill, next)
+    const fallbackHead = latestCommit && headSha === latestCommit.sha ? latestCommit.message : undefined
+    setManualAmend(next, fallbackHead)
   }
 
   const commit = async () => {
@@ -443,7 +503,7 @@ export function RightPanel() {
     try {
       const sha = amend && !hasPendingChanges && headSha ? headSha : undefined
       const generated = await api.ai.commitMessage(repoPath, sha)
-      if (generated) setCommitMessage(generated, amend)
+      if (generated) editCommitMessage(generated)
     } catch (error) {
       toast('error', 'Could not generate a commit message', errorMessage(error))
     } finally {
@@ -956,6 +1016,22 @@ export function RightPanel() {
           <div className="og-wip__form" role="tabpanel" aria-label="Commit">
             <Checkbox label="Amend previous commit" checked={amend} onChange={toggleAmend} />
 
+            {isSmartAmending && (
+              <div className="og-wip__amend-hint" role="status" data-testid="smart-amend-hint">
+                <span className="og-wip__amend-hint-text">
+                  Amending HEAD{headSha ? <span className="mono"> ({shortSha(headSha)})</span> : null}
+                </span>
+                <button
+                  type="button"
+                  className="og-link og-wip__amend-undo"
+                  onClick={undoSmartAmend}
+                  data-testid="smart-amend-undo"
+                >
+                  Undo
+                </button>
+              </div>
+            )}
+
             <div className="og-wip__message">
               <div className="og-wip__summary">
                 <input
@@ -972,8 +1048,9 @@ export function RightPanel() {
                   data-testid="commit-summary"
                 />
                 <span
-                  className={cx('og-wip__counter', remaining < 0 && 'og-wip__counter--over')}
+                  className={cx('og-wip__counter', messageChecks.subjectTooLong && 'og-wip__counter--over')}
                   data-tip="Characters left before the summary gets cut off in most places that show it"
+                  data-testid="commit-summary-counter"
                 >
                   {remaining}
                 </span>
@@ -1002,6 +1079,83 @@ export function RightPanel() {
                 data-testid="commit-description"
               />
             </div>
+
+            {(messageChecks.subjectTooLong || messageChecks.missingDescription) && (
+              <div className="og-wip__checks" data-testid="commit-message-checks">
+                {messageChecks.subjectTooLong && (
+                  <div className="og-wip__check og-wip__check--warning" role="status" data-testid="commit-warning-subject-length">
+                    <TriangleAlert className="og-wip__check-icon" aria-hidden />
+                    <span>
+                      Subject exceeds {COMMIT_SUMMARY_LIMIT} characters ({messageChecks.summaryLength}/{COMMIT_SUMMARY_LIMIT})
+                    </span>
+                  </div>
+                )}
+                {messageChecks.missingDescription && (
+                  <div className="og-wip__check og-wip__check--hint" data-testid="commit-hint-no-description">
+                    <span>No description</span>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {todoResult && todoResult.matches.length > 0 && (
+              <div className="og-wip__todos" data-testid="commit-todos">
+                <div className="og-wip__todos-header">
+                  <button
+                    type="button"
+                    className="og-wip__todos-toggle"
+                    aria-expanded={todosExpanded}
+                    onClick={() => setTodosExpanded((value) => !value)}
+                    data-testid="commit-todos-toggle"
+                  >
+                    {todosExpanded ? <ChevronDown className="og-btn__icon" aria-hidden /> : <ChevronRight className="og-btn__icon" aria-hidden />}
+                    <TriangleAlert className="og-wip__todos-icon" aria-hidden />
+                    <span>
+                      {countLabel(todoResult.matches.length, 'TODO')}
+                      {todoResult.truncated ? '+' : ''} in changed lines
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="og-link og-wip__todos-open"
+                    onClick={() => store.getState().openView({ kind: 'todoScan' })}
+                    data-testid="commit-todos-open-view"
+                  >
+                    View all
+                  </button>
+                </div>
+                {todosExpanded && (
+                  <div className="og-wip__todos-list" data-testid="commit-todos-list">
+                    {todoResult.matches.map((match) => {
+                      const parts = splitTodoHighlight(match.text, match.column)
+                      return (
+                        <button
+                          key={`${match.source}:${match.path}:${match.line}:${match.column}`}
+                          type="button"
+                          className="og-wip__todo-item"
+                          data-testid="commit-todo-item"
+                          data-file={match.path}
+                          data-line={match.line}
+                          data-source={match.source}
+                          onClick={() => store.getState().openView(todoDiffNavigation(match))}
+                        >
+                          <span className="og-wip__todo-loc mono">
+                            <span className="og-truncate">{match.path}</span>
+                            <span>:{match.line}</span>
+                            <span className="og-wip__todo-source">{todoSourceLabel(match.source)}</span>
+                          </span>
+                          <span className="og-wip__todo-text mono og-truncate">
+                            {parts.before}
+                            {parts.marker && <mark className="og-todo-mark">{parts.marker}</mark>}
+                            {parts.after}
+                          </span>
+                        </button>
+                      )
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
 
             <div className="og-wip__options">
               <button type="button" className="og-wip__options-toggle" aria-expanded={showOptions} onClick={() => setShowOptions((value) => !value)}>

@@ -493,6 +493,8 @@ export function createGitApi(context: GitApiContext): GitApi {
     applyPatch: async (p, patch, options) => core.applyPatch(await repo(p), patch, options),
     commitChanges: async (p, options) => core.commit(await repo(p), options),
     identity: async (p) => core.getIdentity(await repo(p)),
+    checkSmartAmend: async (p) => core.checkSmartAmend(await repo(p)),
+    scanWorkingTreeTodos: async (p, options) => core.scanWorkingTreeTodos(await repo(p), options),
 
     createBranch: async (p, name, options) => core.createBranch(await repo(p), name, options),
     renameBranch: async (p, oldName, newName) => core.renameBranch(await repo(p), oldName, newName),

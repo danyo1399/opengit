@@ -253,6 +253,8 @@ export interface AppSettings {
   pullRequestMergeMethod: MergeMethod
   /** Push the branch after each commit made from the commit panel. */
   pushAfterCommit: boolean
+  /** Pre-check Amend in the commit panel when HEAD is the user's own most recent unpushed commit. */
+  smartAmendHint: boolean
   startInLaunchpad: boolean
   reopenLastTabs: boolean
   /** Log every git call the app makes in the activity log, not only its operations. */

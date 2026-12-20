@@ -32,6 +32,7 @@ import { MergeToolView } from './MergeToolView'
 import { RebaseView } from './RebaseView'
 import { LeftRail } from '@renderer/panels/LeftRail'
 import { SearchView } from './SearchView'
+import { TodoScanView } from './TodoScanView'
 import { AgentChatView } from './AgentChatView'
 import '../styles/panels.css'
 import '../styles/views.css'
@@ -39,7 +40,7 @@ import '../styles/views.css'
 const WIDTHS_KEY = 'opengit.panel-widths'
 const LEFT_COLLAPSED_KEY = 'opengit.left-collapsed'
 /** Views of a file or its changes: while one is open, the left panel folds away to give it the room. */
-const FILE_VIEWS: ReadonlySet<string> = new Set(['diff', 'file', 'blame', 'history', 'merge', 'compare', 'branchCleanup'])
+const FILE_VIEWS: ReadonlySet<string> = new Set(['diff', 'file', 'blame', 'history', 'merge', 'compare', 'branchCleanup', 'todoScan'])
 const DEFAULT_WIDTHS = { left: 260, right: 320, explorer: 280, chat: 380 }
 const WIDTH_BOUNDS = {
   left: { min: 180, max: 640 },
@@ -145,11 +146,12 @@ function Center({ view }: { view: CenterView }) {
       // Keyed by what is diffed: opening another file from the file lists starts with that file selected.
       return (
         <DiffPage
-          key={`${JSON.stringify(view.target)}:${view.path ?? ''}:${view.oldPath ?? ''}`}
+          key={`${JSON.stringify(view.target)}:${view.path ?? ''}:${view.oldPath ?? ''}:${view.line ?? ''}`}
           target={view.target}
           path={view.path}
           oldPath={view.oldPath}
           title={view.title}
+          line={view.line}
         />
       )
     case 'file':
@@ -167,6 +169,8 @@ function Center({ view }: { view: CenterView }) {
       return <CompareView base={view.base} compare={view.compare} />
     case 'branchCleanup':
       return <BranchCleanupView target={view.target} />
+    case 'todoScan':
+      return <TodoScanView />
     case 'search':
       return <SearchView query={view} />
     case 'issue':

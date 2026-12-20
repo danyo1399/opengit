@@ -76,6 +76,7 @@ export function mergeSettings(current: AppSettings, patch: SettingsPatch): AppSe
       typeof patch.liveServerUsePreferredPort === 'boolean'
         ? patch.liveServerUsePreferredPort
         : current.liveServerUsePreferredPort,
+    smartAmendHint: typeof patch.smartAmendHint === 'boolean' ? patch.smartAmendHint : current.smartAmendHint,
     liveServerRoots,
     graph: { ...current.graph, ...(patch.graph ?? {}) },
     ai,
@@ -315,6 +316,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   issuesScope: 'mine',
   pullRequestMergeMethod: 'merge',
   pushAfterCommit: false,
+  smartAmendHint: true,
   startInLaunchpad: false,
   reopenLastTabs: true,
   extendedActivityLog: false,

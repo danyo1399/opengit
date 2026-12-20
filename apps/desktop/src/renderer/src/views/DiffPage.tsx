@@ -211,7 +211,7 @@ function DiffPath({ path }: { path: string }) {
 }
 
 /** A diff of the working tree, a commit, a range of commits or a stash. */
-export function DiffPage({ target, path, oldPath, title }: { target: DiffTarget; path?: string; oldPath?: string; title?: string }) {
+export function DiffPage({ target, path, oldPath, title, line }: { target: DiffTarget; path?: string; oldPath?: string; title?: string; line?: number }) {
   const store = useRepoStore()
   const repoPath = useRepo((state) => state.path)
   const status = useRepo((state) => state.status)
@@ -410,6 +410,7 @@ export function DiffPage({ target, path, oldPath, title }: { target: DiffTarget;
         findShortcuts
         findState={findState}
         onFindStateChange={setFindState}
+        targetLine={line}
       />
     )
   }

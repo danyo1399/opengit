@@ -22,6 +22,7 @@ import {
   GitCommitHorizontal,
   GitCompareArrows,
   Keyboard,
+  ListTodo,
   Moon,
   Radio,
   Redo2,
@@ -352,6 +353,14 @@ function commands(
           keywords: 'delete prune stale merged rebased patch branches cleanup',
           icon: Trash2,
           run: () => openBranchCleanup(store),
+        },
+        {
+          key: 'scan-todos',
+          group: 'Commands',
+          label: 'Scan changes for TODOs',
+          keywords: 'todo check comments changed lines diff working tree scan',
+          icon: ListTodo,
+          run: () => store.getState().openView({ kind: 'todoScan' }),
         },
         {
           key: 'code-search',

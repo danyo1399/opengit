@@ -56,6 +56,7 @@ import {
   computeGaps,
   EXPAND_STEP,
   formatRange,
+  itemForNewLine,
   lineColumns,
   markerBand,
   nearestChangeAt,
@@ -1172,6 +1173,7 @@ export function DiffView({
   findShortcuts = false,
   findState,
   onFindStateChange,
+  targetLine,
   className,
 }: DiffViewProps) {
   const [expansions, setExpansions] = useState<ReadonlyMap<number, GapExpansion>>(NO_EXPANSIONS)
@@ -1229,6 +1231,7 @@ export function DiffView({
   const contentRef = useRef<HTMLDivElement>(null)
   const findInputRef = useRef<HTMLInputElement>(null)
   const shownPath = useRef(file.path)
+  const scrolledTargetRef = useRef<string | null>(null)
   const prevFileRef = useRef(file)
   const anchor = useRef<Spot | null>(null)
   const drag = useRef<Drag | null>(null)
@@ -1648,6 +1651,25 @@ export function DiffView({
 
   // Narrower lines leave a scrollbar less room, and it may have moved back.
   useLayoutEffect(clampHorizontalScroll, [model, sides, clampHorizontalScroll])
+
+  // Scroll to an explicitly requested new-file line (e.g. from TODO scan navigation).
+  useLayoutEffect(() => {
+    if (!targetLine || targetLine <= 0) {
+      scrolledTargetRef.current = null
+      return
+    }
+    const key = `${file.path}:${targetLine}`
+    if (scrolledTargetRef.current === key) return
+    const element = rootRef.current
+    if (!element) return
+    const item = itemForNewLine(model, targetLine)
+    if (item < 0) return
+    const maxScroll = Math.max(0, element.scrollHeight - element.clientHeight)
+    const nextTop = scrollTopForMatch(model, item, element.clientHeight, maxScroll, element.scrollTop)
+    element.scrollTop = nextTop
+    measure(element)
+    scrolledTargetRef.current = key
+  }, [file.path, targetLine, model, measure])
 
   /** Sideways scrolling anywhere in the split diff moves both sides together. */
   const wheel = useCallback(

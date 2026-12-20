@@ -64,5 +64,7 @@ export interface DiffViewProps {
   findState?: DiffFindState
   /** Notified whenever the in-diff find bar state changes. */
   onFindStateChange?: (next: DiffFindState) => void
+  /** Optional 1-based new-file line number to scroll into view when the diff opens. */
+  targetLine?: number
   className?: string
 }

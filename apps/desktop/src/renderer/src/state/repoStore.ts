@@ -18,6 +18,7 @@ import type {
   Ref,
   Remote,
   Sha,
+  SmartAmendInfo,
   Stash,
   Submodule,
   Tag,
@@ -46,6 +47,7 @@ import {
 } from '@renderer/state/refVisibility'
 import { isSameOrSubpath, pathKey, samePath } from '@renderer/util/paths'
 import { comparePaths } from '@renderer/util/fileTree'
+import { manualToggleAmendState, reconcileSmartAmend, undoSmartAmendState } from '@renderer/util/commitChecks'
 
 export interface AgentChatLaunchRequest {
   text: string
@@ -58,7 +60,7 @@ export interface AgentChatLaunchRequest {
 /** What the centre of the repository view is showing: the graph, or one view over it. */
 export type CenterView =
   | { kind: 'graph' }
-  | { kind: 'diff'; target: DiffTarget; path?: string; oldPath?: string; title?: string }
+  | { kind: 'diff'; target: DiffTarget; path?: string; oldPath?: string; title?: string; line?: number }
   | { kind: 'file'; path: string; rev?: string; line?: number; editing?: boolean }
   | { kind: 'blame'; path: string; rev?: string }
   | { kind: 'history'; path: string }
@@ -66,6 +68,7 @@ export type CenterView =
   | { kind: 'rebase'; onto: string; steps: RebaseStep[] }
   | { kind: 'compare'; base: string; compare: string }
   | { kind: 'branchCleanup'; target?: string }
+  | { kind: 'todoScan' }
   | { kind: 'search'; text: string; regex: boolean; caseSensitive: boolean; wholeWord: boolean }
   /** An issue of the repository's service by its number; or of a service that tracks work apart from repositories, by its own name for it. */
   | { kind: 'issue'; number: number; key?: string; tracker?: 'jira' | 'trello' }
@@ -239,6 +242,12 @@ export interface RepoState {
   leftFilter: string
   commitMessage: string
   amend: boolean
+  /** HEAD SHA currently auto-amended by smart amend, or null when amend is off or manually toggled. */
+  smartAmendSha: Sha | null
+  /** Exact message auto-prefilled by smart amend so Undo clears untouched prefills without discarding user edits. */
+  smartAmendPrefilledMessage: string | null
+  /** HEAD SHA for which smart amend was dismissed (Undo/uncheck) or just committed in-app. */
+  smartAmendSuppressedSha: Sha | null
   undoStack: UndoEntry[]
   redoStack: UndoEntry[]
 
@@ -306,6 +315,16 @@ export interface RepoState {
   /** Keep which refs are pinned to the left edge of the graph for this repository. */
   setPinnedRefs: (next: readonly string[]) => void
   setCommitMessage: (message: string, amend?: boolean) => void
+  /** Update the commit message text while keeping the current amend and smart-amend state intact. */
+  editCommitMessage: (message: string) => void
+  /** Reconcile a smart-amend eligibility check against current commit state. */
+  applySmartAmend: (info: SmartAmendInfo, options: { enabled: boolean }) => void
+  /** Undo an automatically activated smart amend without confirmation. */
+  undoSmartAmend: () => void
+  /** Manually toggle amend from the commit panel checkbox. */
+  setManualAmend: (next: boolean, fallbackHeadMessage?: string) => void
+  /** Prevent smart amend from auto-activating for `sha` (e.g. immediately after committing it). */
+  suppressSmartAmendFor: (sha: Sha | null) => void
   pushUndo: (entry: Omit<UndoEntry, 'id'>) => void
 /** Take the most recent entry off, which is the last: undo goes back through the actions in reverse order. */
   popUndo: () => UndoEntry | undefined
@@ -447,6 +466,9 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
     leftFilter: '',
     commitMessage: '',
     amend: false,
+    smartAmendSha: null,
+    smartAmendPrefilledMessage: null,
+    smartAmendSuppressedSha: null,
     undoStack: [],
     redoStack: [],
 
@@ -909,7 +931,33 @@ export function createRepoStore(path: string, settings: () => AppSettings, initi
       set({ pinnedRefs: list })
     },
 
-    setCommitMessage: (message, amend = false) => set({ commitMessage: message, amend }),
+    setCommitMessage: (message, amend = false) =>
+      set({ commitMessage: message, amend, smartAmendSha: null, smartAmendPrefilledMessage: null }),
+
+    editCommitMessage: (message) => set({ commitMessage: message }),
+
+    applySmartAmend: (info, options) =>
+      set((state) => {
+        const patch = reconcileSmartAmend(state, info, {
+          enabled: options.enabled,
+          hasOperation: state.operation !== null,
+        })
+        return patch ?? state
+      }),
+
+    undoSmartAmend: () =>
+      set((state) => {
+        const currentHeadSha = state.status?.head && state.status.head.type !== 'unborn' ? state.status.head.sha : null
+        return undoSmartAmendState(state, currentHeadSha)
+      }),
+
+    setManualAmend: (next, fallbackHeadMessage) =>
+      set((state) => {
+        const currentHeadSha = state.status?.head && state.status.head.type !== 'unborn' ? state.status.head.sha : null
+        return manualToggleAmendState(state, next, fallbackHeadMessage, currentHeadSha)
+      }),
+
+    suppressSmartAmendFor: (sha) => set({ smartAmendSuppressedSha: sha }),
 
     pushUndo: (entry) =>
       set((state) => ({

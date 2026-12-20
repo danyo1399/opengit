@@ -196,9 +196,14 @@ export async function commitStaged(
     mode: 'soft',
     describe: () => `Move the branch back to the previous commit and keep the changes staged.`,
     run: () => api.git.commitChanges(path, { message, amend, noVerify: options.noVerify || undefined, signoff: options.signoff || undefined }),
-    settle: (phase) => {
-      // The message comes back after an undo, so the commit can be redone.
-      store.getState().setCommitMessage(phase === 'run' ? '' : message, amend)
+    settle: (phase, sha) => {
+      if (phase === 'run') {
+        store.getState().setCommitMessage('', false)
+        store.getState().suppressSmartAmendFor(sha ?? null)
+      } else {
+        // The message comes back after an undo, so the commit can be redone.
+        store.getState().setCommitMessage(message, amend)
+      }
     },
   })
   if (result.ok) {

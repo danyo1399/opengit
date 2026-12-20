@@ -555,6 +555,101 @@
   font-size: var(--font-size-xs);
 }
 
+/* Standalone TODO scan utility */
+.og-todoscan__title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.og-todoscan__count {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--bg-raised);
+  color: var(--text-muted);
+  font-size: var(--font-size-xs);
+  font-weight: 500;
+}
+
+.og-todoscan__body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  overflow: auto;
+}
+
+.og-todoscan__results {
+  display: flex;
+  flex-direction: column;
+  padding: 6px;
+}
+
+.og-todoscan__notice {
+  margin: 4px 10px 8px;
+  padding: 6px 10px;
+  border: 1px solid color-mix(in srgb, var(--warning) 42%, var(--border-soft));
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--warning) 10%, transparent);
+  color: var(--warning);
+  font-size: var(--font-size-xs);
+}
+
+.og-todoscan__file {
+  margin-bottom: 6px;
+}
+
+.og-todoscan__file-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px 2px;
+}
+
+.og-todoscan__path {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: var(--font-size-xs);
+  text-align: left;
+  cursor: pointer;
+}
+
+.og-todoscan__path:hover {
+  color: var(--text-strong);
+  text-decoration: underline;
+}
+
+.og-todoscan__file-count {
+  flex: none;
+  font-size: var(--font-size-xs);
+  color: var(--text-faint);
+}
+
+.og-todoscan__match {
+  gap: 8px;
+}
+
+.og-todoscan__line {
+  flex: none;
+  width: 44px;
+  text-align: right;
+  color: var(--text-faint);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+}
+
+.og-todoscan__source {
+  flex: none;
+  padding: 0 5px;
+  border-radius: 3px;
+  background: var(--bg-raised);
+  color: var(--text-muted);
+  font-size: 10.5px;
+}
+
 /* Interactive rebase */
 .og-rebase__hint {
   flex: none;

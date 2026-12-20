@@ -172,6 +172,11 @@ export function changeGroupMenu(
         repoName: repoDisplayName(store.getState()),
       }),
     },
+    { type: 'separator' },
+    {
+      label: 'Scan changes for TODOs',
+      onSelect: () => store.getState().openView({ kind: 'todoScan' }),
+    },
   ]
 }
 
