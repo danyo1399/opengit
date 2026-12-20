@@ -6,6 +6,7 @@ import { bootstrapApp, useApp, type AppState } from '@renderer/state/appStore'
 import { useReposLifecycle } from '@renderer/state/repoLifecycle'
 import { navigateToNotificationById, notifyAgentChatEvent, startNotificationEngagementTracking } from '@renderer/state/notificationsStore'
 import { useRunningChats } from '@renderer/state/runningAgentsStore'
+import { useBots } from '@renderer/state/botStore'
 import { commitStaged, createBranch, followLink, newFile, openInDiffTool, stageAll, stagePaths, unstageAll, unstagePaths } from '@renderer/state/actions'
 import { syncRepository } from '@renderer/state/actions/remote'
 import { startAgentSession } from '@renderer/state/actions/agents'
@@ -409,10 +410,15 @@ function App() {
     }
   })
   useAppEvent('chat:sessions', ({ cwd, sessions }) => useRunningChats.getState().syncSessions(cwd, sessions))
+  useAppEvent('bots:event', ({ botId, event }) => useBots.getState().observeEvent(botId, event))
+  useAppEvent('bots:list', (payload) => useBots.getState().syncBots(payload))
   useAppEvent('notification:clicked', ({ id }) => void navigateToNotificationById(id))
   useAppEvent('github:hosts', ({ hosts }) => useApp.getState().noteGitHubHosts(hosts.map((item) => item.host)))
   useAppEvent('jira:account', () => useApp.getState().noteJiraAccountChanged())
-  useAppEvent('settings:changed', (settings) => useApp.getState().receiveSettings(settings))
+  useAppEvent('settings:changed', (settings) => {
+    useApp.getState().receiveSettings(settings)
+    void useBots.getState().hydrate()
+  })
   useAppEvent('update:state', handleUpdateState)
   useAppEvent('liveServer:changed', ({ servers }) => useApp.getState().receiveLiveServers(servers))
   useAppEvent('menu:action', ({ action }) => runShortcut(action, useApp.getState(), activeRepoStore(useApp.getState()), isEditing()))

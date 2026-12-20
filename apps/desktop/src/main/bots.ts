@@ -1,0 +1,925 @@
+/**
+ * Persistent, profile-scoped AI bots manager.
+ *
+ * Each profile stores bot metadata and messages in `<profileDataDir>/bots.sqlite`
+ * and per-bot home folders under `<profileDataDir>/bots/<botId>/{agents.md, pi/}`.
+ * At most one live agent session runs per bot, created lazily on its first message
+ * with the bot ID linked as the pi SDK session ID.
+ */
+import { randomBytes, randomUUID } from 'node:crypto'
+import { existsSync, promises as fs } from 'node:fs'
+import path from 'node:path'
+import {
+  applyAgentChatEvent,
+  hasPendingApproval,
+  isToolBlocked,
+  requiresApproval,
+  toolSummary,
+  validAgentAccess,
+  type AgentAccessMode,
+  type AgentApproval,
+  type AgentChatEvent,
+  type AgentModelInfo,
+  type AgentTranscript,
+  type AgentTranscriptItem,
+} from '../shared/agentChat'
+import type { BotsApi } from '../shared/api'
+import {
+  botIdPrefix,
+  botMessagePreview,
+  botNameError,
+  formatQuotedPrompt,
+  isValidBotId,
+  parseMessageQuote,
+  renderBotAgentsMd,
+  renderBotPersonaPrompt,
+  type BotDetail,
+  type BotListInfo,
+  type BotPromptOptions,
+  type BotSummary,
+  type CreateBotInput,
+  type UpdateBotInput,
+} from '../shared/bots'
+import {
+  clampReasoningEffort,
+  DEFAULT_AI_REASONING_EFFORT,
+  effectiveAiReasoningEffort,
+  modelReasoningLevels,
+  validReasoningEffort,
+} from '../shared/settings'
+import type { AiModelRef, AiReasoningEffort, AiSettings, AppEvents } from '../shared/types'
+import { recordActivityError } from './activity'
+import type { AgentChatSessionEvent, AgentChatSessionHandle, AiBackend } from './aiBackend'
+import { openBotsDb, type BotRecord, type BotsDb } from './botsDb'
+import { logger } from './log'
+import { broadcast } from './rpc'
+
+const log = logger('bots')
+const ABORT_TIMEOUT_MS = 5_000
+
+interface LiveBotSession {
+  botId: string
+  homeDir: string
+  piDir: string
+  accessMode: AgentAccessMode
+  handle: AgentChatSessionHandle
+  transcript: AgentTranscript
+  /** Maps index in `transcript.items` to its persisted `bot_messages.id` row id. */
+  itemRowIds: Map<number, number>
+  /** Tools the user allowed for the rest of this live session. */
+  alwaysAllowed: Set<string>
+  unsubscribe: () => void
+  disposed: boolean
+}
+
+interface PendingBotApproval {
+  botId: string
+  tool: string
+  resolve: (answer: AgentApproval) => void
+}
+
+export interface CreateBotsApiOptions {
+  backend: AiBackend
+  /** Active profile data directory holding `bots.sqlite` and `bots/<botId>/`. */
+  dataDir: () => string
+  initialAccess?: AgentAccessMode
+  initialSettings?: AiSettings
+  /** Optional broadcaster override for unit tests outside Electron. */
+  emitEvent?: <K extends 'bots:event' | 'bots:list'>(event: K, payload: AppEvents[K]) => void
+  /** Optional atomic `agents.md` writer override (used in unit tests to simulate write failures). */
+  writeAgentsMd?: (target: string, content: string) => Promise<void>
+}
+
+async function abortHandle(handle: AgentChatSessionHandle): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    await Promise.race([
+      handle.abort().catch(() => undefined),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, ABORT_TIMEOUT_MS)
+      }),
+    ])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+}
+
+let tempSeq = 0
+
+async function defaultWriteAtomic(target: string, content: string): Promise<void> {
+  await fs.mkdir(path.dirname(target), { recursive: true })
+  const tmp = `${target}.${process.pid}.${Date.now()}.${++tempSeq}.tmp`
+  try {
+    await fs.writeFile(tmp, content, 'utf8')
+    await fs.rename(tmp, target)
+  } catch (error) {
+    await fs.rm(tmp, { force: true }).catch(() => undefined)
+    throw error
+  }
+}
+
+function normalizeModelRef(model: AiModelRef | null | undefined): AiModelRef | null {
+  if (!model) return null
+  const provider = model.provider.trim()
+  const id = model.id.trim()
+  return provider && id ? { provider, id } : null
+}
+
+function toPosixRelative(root: string, file: string): string | null {
+  const rel = path.relative(root, file)
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return null
+  return rel.replace(/\\/g, '/')
+}
+
+function resolveInside(root: string, relativePath: string): string | null {
+  const resolvedRoot = path.resolve(root)
+  const resolved = path.resolve(resolvedRoot, relativePath)
+  if (resolved === resolvedRoot) return null
+  const prefix = resolvedRoot.endsWith(path.sep) ? resolvedRoot : `${resolvedRoot}${path.sep}`
+  return resolved.startsWith(prefix) ? resolved : null
+}
+
+function latestMessagePreview(items: readonly AgentTranscriptItem[]): { text: string; at: number } | null {
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i]
+    if (item.kind === 'assistant' && item.text.trim()) {
+      return { text: botMessagePreview(item.text), at: item.at ?? Date.now() }
+    }
+    if (item.kind === 'user' && item.text.trim()) {
+      return { text: botMessagePreview(item.text), at: item.at ?? Date.now() }
+    }
+  }
+  return null
+}
+
+export function createBotsApi(options: CreateBotsApiOptions): {
+  api: BotsApi
+  setDefaultAccess: (mode: AgentAccessMode) => void
+  syncSettings: (ai: AiSettings) => Promise<void>
+  shutdown: () => void
+} {
+  let defaultAccess: AgentAccessMode = validAgentAccess(options.initialAccess)
+  let aiSettings: AiSettings | undefined = options.initialSettings
+  const emitAppEvent = options.emitEvent ?? broadcast
+  const writeAgentsFile = options.writeAgentsMd ?? defaultWriteAtomic
+
+  let db: BotsDb | null = null
+  let closed = false
+
+  const liveSessions = new Map<string, Promise<LiveBotSession>>()
+  const resolvedLive = new Map<string, LiveBotSession>()
+  const approvals = new Map<string, PendingBotApproval>()
+
+  function ensureDb(): BotsDb {
+    if (closed) throw new Error('Bots service has shut down.')
+    if (!db) {
+      db = openBotsDb(path.join(options.dataDir(), 'bots.sqlite'))
+    }
+    return db
+  }
+
+  function botsRootDir(): string {
+    return path.join(options.dataDir(), 'bots')
+  }
+
+  function botHomeDir(botId: string): string {
+    if (!isValidBotId(botId)) {
+      throw new Error(`Invalid bot id: ${botId}`)
+    }
+    return path.join(botsRootDir(), botId)
+  }
+
+  function botAgentsMdPath(botId: string): string {
+    return path.join(botHomeDir(botId), 'agents.md')
+  }
+
+  function mintBotId(name: string): string {
+    const store = ensureDb()
+    const prefix = botIdPrefix(name)
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const suffix = randomBytes(3).toString('hex')
+      const candidate = `${prefix}-${suffix}`
+      if (!store.getBot(candidate) && !existsSync(path.join(botsRootDir(), candidate))) {
+        return candidate
+      }
+    }
+    throw new Error('Could not allocate a unique bot identifier.')
+  }
+
+  function defaultReasoningEffort(): AiReasoningEffort {
+    return aiSettings ? effectiveAiReasoningEffort(aiSettings) : DEFAULT_AI_REASONING_EFFORT
+  }
+
+  function resolveModelForRecord(record: BotRecord, models: readonly AgentModelInfo[], defaultModel: AgentModelInfo | null): AgentModelInfo | null {
+    const live = resolvedLive.get(record.id)
+    if (live && !live.disposed && live.handle.model) return live.handle.model
+    if (record.model) {
+      const found = models.find((m) => m.provider === record.model!.provider && m.id === record.model!.id)
+      if (found) return found
+    }
+    return defaultModel ?? models[0] ?? null
+  }
+
+  function summaryOfRecord(record: BotRecord, models: readonly AgentModelInfo[], defaultModel: AgentModelInfo | null): BotSummary {
+    const live = resolvedLive.get(record.id)
+    const activeLive = live && !live.disposed ? live : null
+    return {
+      id: record.id,
+      name: record.name,
+      instructions: record.instructions,
+      createdAt: record.createdAt,
+      updatedAt: record.updatedAt,
+      model: record.model,
+      resolvedModel: resolveModelForRecord(record, models, defaultModel),
+      reasoningEffort: record.reasoningEffort,
+      accessMode: record.accessMode,
+      homeDir: botHomeDir(record.id),
+      piSessionFile: record.piSessionFile,
+      greeted: record.greeted,
+      lastMessage: record.lastMessage,
+      lastMessageAt: record.lastMessageAt,
+      unread: record.unread,
+      busy: activeLive ? activeLive.transcript.busy : false,
+      waitingApproval: activeLive ? hasPendingApproval(activeLive.transcript) : false,
+    }
+  }
+
+  async function currentModels(): Promise<{ models: AgentModelInfo[]; defaultModel: AgentModelInfo | null }> {
+    const models = await options.backend.listChatModels()
+    const preferred = aiSettings?.defaultModel ?? null
+    const defaultModel =
+      (preferred ? models.find((m) => m.provider === preferred.provider && m.id === preferred.id) : undefined) ??
+      models[0] ??
+      null
+    return { models, defaultModel }
+  }
+
+  async function buildListInfo(): Promise<BotListInfo> {
+    const store = ensureDb()
+    const { models, defaultModel } = await currentModels()
+    const records = store.listBots()
+    return {
+      bots: records.map((record) => summaryOfRecord(record, models, defaultModel)),
+      defaultModel,
+      defaultReasoningEffort: defaultReasoningEffort(),
+      models,
+    }
+  }
+
+  function broadcastList(): void {
+    if (closed) return
+    void buildListInfo()
+      .then((info) => {
+        if (!closed) {
+          emitAppEvent('bots:list', {
+            bots: info.bots,
+            models: info.models,
+            defaultModel: info.defaultModel,
+            defaultReasoningEffort: info.defaultReasoningEffort,
+          })
+        }
+      })
+      .catch((error: unknown) => {
+        log.warn('failed to broadcast bots list', { error })
+      })
+  }
+
+  function syncPiSessionFile(botId: string, homeDir: string, handle: AgentChatSessionHandle): void {
+    if (closed || !handle.sessionFile) return
+    const rel = toPosixRelative(homeDir, handle.sessionFile)
+    if (!rel) return
+    const store = ensureDb()
+    const record = store.getBot(botId)
+    if (!record || record.piSessionFile === rel) return
+    store.updateBot(botId, { piSessionFile: rel, updatedAt: Date.now() })
+  }
+
+  function denyPendingForBot(botId: string): void {
+    for (const pending of [...approvals.values()]) {
+      if (pending.botId === botId) pending.resolve('deny')
+    }
+  }
+
+  function allowPendingForBot(botId: string): void {
+    for (const pending of [...approvals.values()]) {
+      if (pending.botId === botId) pending.resolve('once')
+    }
+  }
+
+  function persistItemAt(session: LiveBotSession, index: number, at: number): number | null {
+    const item = session.transcript.items[index]
+    if (!item || closed) return null
+    const store = ensureDb()
+    const existingRowId = session.itemRowIds.get(index)
+    if (existingRowId !== undefined) {
+      store.updateMessage(existingRowId, item, at)
+      return existingRowId
+    }
+    const rowId = store.insertMessage(session.botId, item, at)
+    session.itemRowIds.set(index, rowId)
+    return rowId
+  }
+
+  /** Fold an event into the live session, persist finalized/stateful items to SQLite, and broadcast. */
+  function emit(session: LiveBotSession, event: AgentChatEvent): void {
+    if (session.disposed || closed) return
+    const at = event.at ?? Date.now()
+    let stamped: AgentChatEvent = event.at === undefined ? { ...event, at } : event
+
+    // Deny any still-waiting tool approvals before settling so `approval_done` precedes `settled`.
+    if (stamped.type === 'settled') {
+      denyPendingForBot(session.botId)
+    }
+
+    const prevLength = session.transcript.items.length
+    session.transcript = applyAgentChatEvent(session.transcript, stamped)
+    const items = session.transcript.items
+    const store = ensureDb()
+
+    if (stamped.type === 'user') {
+      const idx = items.length - 1
+      const rowId = persistItemAt(session, idx, at)
+      if (rowId !== null) {
+        const messageId = String(rowId)
+        const updatedItem = items[idx]
+        if (updatedItem?.kind === 'user') {
+          const nextItem: AgentTranscriptItem = { ...updatedItem, id: messageId, at }
+          session.transcript = {
+            ...session.transcript,
+            items: items.map((entry, i) => (i === idx ? nextItem : entry)),
+          }
+          store.updateMessage(rowId, nextItem, at)
+        }
+        stamped = { ...stamped, messageId, timestamp: at }
+      }
+      const preview = botMessagePreview(stamped.text)
+      store.updateBot(session.botId, {
+        ...(preview ? { lastMessage: preview, lastMessageAt: at } : {}),
+        unread: 0,
+        updatedAt: at,
+      })
+      emitAppEvent('bots:event', { botId: session.botId, event: stamped })
+      broadcastList()
+      return
+    }
+
+    if (stamped.type === 'message_end') {
+      const idx = items.length - 1
+      const item = items[idx]
+      if (item?.kind === 'assistant') {
+        const rowId = persistItemAt(session, idx, at)
+        if (rowId !== null) {
+          const messageId = String(rowId)
+          const nextItem: AgentTranscriptItem = { ...item, id: messageId, at }
+          session.transcript = {
+            ...session.transcript,
+            items: items.map((entry, i) => (i === idx ? nextItem : entry)),
+          }
+          store.updateMessage(rowId, nextItem, at)
+          stamped = { ...stamped, messageId, timestamp: at }
+        }
+        const preview = botMessagePreview(item.text)
+        if (preview) {
+          store.updateBot(session.botId, {
+            lastMessage: preview,
+            lastMessageAt: at,
+            updatedAt: at,
+          })
+        }
+      }
+      syncPiSessionFile(session.botId, session.homeDir, session.handle)
+      emitAppEvent('bots:event', { botId: session.botId, event: stamped })
+      return
+    }
+
+    if (stamped.type === 'tool_start') {
+      const idx = items.length - 1
+      persistItemAt(session, idx, at)
+      emitAppEvent('bots:event', { botId: session.botId, event: { ...stamped, timestamp: at } })
+      return
+    }
+
+    if (stamped.type === 'tool_end') {
+      const idx = items.findIndex((item) => item.kind === 'tool' && item.id === stamped.id)
+      if (idx >= 0) persistItemAt(session, idx, at)
+      emitAppEvent('bots:event', { botId: session.botId, event: stamped })
+      return
+    }
+
+    if (stamped.type === 'approval') {
+      const toolIdx = items.findIndex((item) => item.kind === 'tool' && item.id === stamped.toolCallId)
+      const targetIdx = toolIdx >= 0 ? toolIdx : items.length - 1
+      if (targetIdx >= 0) persistItemAt(session, targetIdx, at)
+      emitAppEvent('bots:event', { botId: session.botId, event: stamped })
+      broadcastList()
+      return
+    }
+
+    if (stamped.type === 'approval_done') {
+      const targetIdx = items.findIndex(
+        (item) =>
+          (item.kind === 'approval' && item.requestId === stamped.requestId) ||
+          (item.kind === 'tool' && item.approval?.requestId === stamped.requestId),
+      )
+      if (targetIdx >= 0) persistItemAt(session, targetIdx, at)
+      emitAppEvent('bots:event', { botId: session.botId, event: stamped })
+      broadcastList()
+      return
+    }
+
+    if (stamped.type === 'notice') {
+      if (items.length > prevLength) persistItemAt(session, items.length - 1, at)
+      emitAppEvent('bots:event', { botId: session.botId, event: { ...stamped, timestamp: at } })
+      return
+    }
+
+    if (stamped.type === 'settled') {
+      // Persist any remaining unpersisted or finalized items (e.g. aborted assistant stream, stopped notice, running tools closed on abort).
+      let updatedItems: AgentTranscriptItem[] | null = null
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i]
+        const alreadyPersisted = session.itemRowIds.has(i)
+        if (!alreadyPersisted || item.kind === 'tool' || item.kind === 'assistant') {
+          const rowId = persistItemAt(session, i, item.at ?? at)
+          if (rowId !== null && (item.kind === 'assistant' || item.kind === 'user') && !item.id) {
+            const nextItem: AgentTranscriptItem = { ...item, id: String(rowId), at: item.at ?? at }
+            if (!updatedItems) updatedItems = [...items]
+            updatedItems[i] = nextItem
+            store.updateMessage(rowId, nextItem, item.at ?? at)
+          }
+        }
+      }
+      if (updatedItems) {
+        session.transcript = { ...session.transcript, items: updatedItems }
+      }
+      syncPiSessionFile(session.botId, session.homeDir, session.handle)
+      const preview = latestMessagePreview(session.transcript.items)
+      const record = store.getBot(session.botId)
+      if (record) {
+        store.updateBot(session.botId, {
+          ...(preview ? { lastMessage: preview.text, lastMessageAt: preview.at } : {}),
+          ...(!stamped.aborted ? { unread: record.unread + 1 } : {}),
+          updatedAt: at,
+        })
+      }
+      emitAppEvent('bots:event', { botId: session.botId, event: stamped })
+      broadcastList()
+      return
+    }
+
+    emitAppEvent('bots:event', { botId: session.botId, event: stamped })
+  }
+
+  function askUser(session: LiveBotSession, toolCallId: string, tool: string, summary: string): Promise<AgentApproval> {
+    const requestId = randomUUID()
+    return new Promise<AgentApproval>((resolve) => {
+      approvals.set(requestId, {
+        botId: session.botId,
+        tool,
+        resolve: (answer) => {
+          approvals.delete(requestId)
+          emit(session, { type: 'approval_done', requestId, allowed: answer !== 'deny' })
+          resolve(answer)
+        },
+      })
+      emit(session, { type: 'approval', requestId, toolCallId, tool, summary })
+    })
+  }
+
+  function handleBackendEvent(session: LiveBotSession, event: AgentChatSessionEvent): void {
+    if (session.disposed || closed) return
+    if (event.type === 'steer_delivered') return
+    emit(session, event)
+  }
+
+  async function startLiveSession(record: BotRecord): Promise<LiveBotSession> {
+    const homeDir = botHomeDir(record.id)
+    const piDir = path.join(homeDir, 'pi')
+    await fs.mkdir(piDir, { recursive: true })
+
+    const resolvedSessionFile = record.piSessionFile ? resolveInside(homeDir, record.piSessionFile) : null
+    const existingSessionFile = resolvedSessionFile && existsSync(resolvedSessionFile) ? resolvedSessionFile : undefined
+    const personaPrompt = renderBotPersonaPrompt({
+      name: record.name,
+      instructions: record.instructions,
+      homeDir,
+    })
+
+    const { transcript, rowIds } = ensureDb().hydrateTranscript(record.id)
+    let session: LiveBotSession | null = null
+
+    const handle = await options.backend.createChatSession({
+      cwd: homeDir,
+      preferredModel: record.model ?? aiSettings?.defaultModel ?? null,
+      ...(record.reasoningEffort ? { reasoningEffort: record.reasoningEffort } : {}),
+      personaPrompt,
+      includeGitTool: false,
+      noContextFiles: true,
+      sessionDir: piDir,
+      sessionId: record.id,
+      ...(existingSessionFile ? { sessionFile: existingSessionFile } : {}),
+      readOnly: record.accessMode === 'readonly',
+      beforeToolCall: async (call) => {
+        if (!session || session.disposed) return undefined
+        if (isToolBlocked(call.toolName, session.accessMode)) {
+          return { block: true, reason: `Tool "${call.toolName}" is not available in read-only mode.` }
+        }
+        if (!requiresApproval(call.toolName, session.accessMode) || session.alwaysAllowed.has(call.toolName)) {
+          return undefined
+        }
+        const answer = await askUser(session, call.toolCallId, call.toolName, toolSummary(call.toolName, call.input))
+        if (answer === 'always') session.alwaysAllowed.add(call.toolName)
+        return answer === 'deny' ? { block: true, reason: 'The user did not allow this.' } : undefined
+      },
+    })
+
+    const created: LiveBotSession = {
+      botId: record.id,
+      homeDir,
+      piDir,
+      accessMode: record.accessMode,
+      handle,
+      transcript,
+      itemRowIds: rowIds,
+      alwaysAllowed: new Set(),
+      unsubscribe: () => undefined,
+      disposed: false,
+    }
+    session = created
+    created.unsubscribe = handle.subscribe((event) => handleBackendEvent(created, event))
+    resolvedLive.set(record.id, created)
+    syncPiSessionFile(record.id, homeDir, handle)
+    return created
+  }
+
+  /** Obtain or lazily create the single live session for `botId`. */
+  async function ensureLiveSession(botId: string): Promise<LiveBotSession> {
+    const existing = liveSessions.get(botId)
+    if (existing) return existing
+
+    const record = ensureDb().getBot(botId)
+    if (!record) throw new Error('That bot no longer exists.')
+
+    const pending = startLiveSession(record).catch((error) => {
+      liveSessions.delete(botId)
+      throw error
+    })
+    liveSessions.set(botId, pending)
+    return pending
+  }
+
+  async function disposeLiveSession(botId: string): Promise<void> {
+    denyPendingForBot(botId)
+    const livePromise = liveSessions.get(botId)
+    liveSessions.delete(botId)
+    const resolved = resolvedLive.get(botId)
+    resolvedLive.delete(botId)
+    if (resolved) {
+      resolved.disposed = true
+      resolved.unsubscribe()
+      await abortHandle(resolved.handle)
+      resolved.handle.dispose()
+      return
+    }
+    if (livePromise) {
+      const started = await livePromise.catch(() => null)
+      if (started && !started.disposed) {
+        started.disposed = true
+        started.unsubscribe()
+        await abortHandle(started.handle)
+        started.handle.dispose()
+      }
+    }
+  }
+
+  async function buildBotDetail(botId: string): Promise<BotDetail> {
+    const store = ensureDb()
+    const record = store.getBot(botId)
+    if (!record) throw new Error('That bot no longer exists.')
+    const { models, defaultModel } = await currentModels()
+    const live = resolvedLive.get(botId)
+    const activeLive = live && !live.disposed ? live : null
+    const transcript = activeLive ? activeLive.transcript : store.hydrateTranscript(botId).transcript
+    const model = resolveModelForRecord(record, models, defaultModel)
+    const rawEffort = activeLive?.handle.reasoningEffort ?? record.reasoningEffort ?? defaultReasoningEffort()
+    const reasoningEffort = clampReasoningEffort(rawEffort, modelReasoningLevels(model))
+    return {
+      bot: summaryOfRecord(record, models, defaultModel),
+      transcript,
+      model,
+      reasoningEffort,
+      models,
+    }
+  }
+
+  const api: BotsApi = {
+    async list() {
+      return buildListInfo()
+    },
+
+    async create(input: CreateBotInput) {
+      const store = ensureDb()
+      const nameError = botNameError(input.name)
+      if (nameError) throw new Error(nameError)
+
+      const now = Date.now()
+      const id = mintBotId(input.name)
+      const homeDir = botHomeDir(id)
+      const piDir = path.join(homeDir, 'pi')
+      const record: BotRecord = {
+        id,
+        name: input.name.trim(),
+        createdAt: now,
+        updatedAt: now,
+        instructions: input.instructions ?? '',
+        model: normalizeModelRef(input.model),
+        reasoningEffort: validReasoningEffort(input.reasoningEffort) ?? null,
+        accessMode: input.accessMode ? validAgentAccess(input.accessMode) : defaultAccess,
+        piSessionFile: null,
+        greeted: false,
+        lastMessage: null,
+        lastMessageAt: null,
+        unread: 0,
+      }
+
+      const agentsMd = renderBotAgentsMd({
+        id: record.id,
+        name: record.name,
+        createdAt: record.createdAt,
+        instructions: record.instructions,
+        model: record.model,
+      })
+
+      await fs.mkdir(piDir, { recursive: true })
+      try {
+        await writeAgentsFile(botAgentsMdPath(record.id), agentsMd)
+        store.insertBot(record)
+      } catch (error) {
+        await fs.rm(homeDir, { recursive: true, force: true }).catch(() => undefined)
+        throw error
+      }
+
+      const { models, defaultModel } = await currentModels()
+      const summary = summaryOfRecord(record, models, defaultModel)
+      broadcastList()
+      return summary
+    },
+
+    async update(botId: string, patch: UpdateBotInput) {
+      const store = ensureDb()
+      const current = store.getBot(botId)
+      if (!current) throw new Error('That bot no longer exists.')
+
+      const nextName = patch.name !== undefined ? patch.name.trim() : current.name
+      const nameError = botNameError(nextName)
+      if (nameError) throw new Error(nameError)
+
+      const nextInstructions = patch.instructions !== undefined ? patch.instructions : current.instructions
+      const nextModel = patch.model !== undefined ? normalizeModelRef(patch.model) : current.model
+      const nextReasoning =
+        patch.reasoningEffort !== undefined
+          ? patch.reasoningEffort === null
+            ? null
+            : (validReasoningEffort(patch.reasoningEffort) ?? current.reasoningEffort)
+          : current.reasoningEffort
+      const nextAccess = patch.accessMode !== undefined ? validAgentAccess(patch.accessMode) : current.accessMode
+      const now = Date.now()
+
+      // Write agents.md atomically BEFORE mutating SQLite; a failed write aborts the update.
+      const agentsMd = renderBotAgentsMd({
+        id: current.id,
+        name: nextName,
+        createdAt: current.createdAt,
+        instructions: nextInstructions,
+        model: nextModel,
+      })
+      await writeAgentsFile(botAgentsMdPath(current.id), agentsMd)
+
+      const updated = store.updateBot(botId, {
+        name: nextName,
+        instructions: nextInstructions,
+        model: nextModel,
+        reasoningEffort: nextReasoning,
+        accessMode: nextAccess,
+        updatedAt: now,
+      })
+      if (!updated) throw new Error('That bot no longer exists.')
+
+      const live = resolvedLive.get(botId)
+      if (live && !live.disposed) {
+        live.handle.setPersonaPrompt?.(
+          renderBotPersonaPrompt({ name: updated.name, instructions: updated.instructions, homeDir: live.homeDir }),
+        )
+        if (live.accessMode !== updated.accessMode) {
+          live.accessMode = updated.accessMode
+          live.handle.setReadOnly?.(updated.accessMode === 'readonly')
+          if (updated.accessMode === 'full') allowPendingForBot(botId)
+          else if (updated.accessMode === 'readonly') denyPendingForBot(botId)
+        }
+        if (!live.transcript.busy) {
+          if (patch.model !== undefined) {
+            if (updated.model) {
+              await live.handle.setModel(updated.model.provider, updated.model.id).catch(() => undefined)
+            } else {
+              await live.handle.syncModel(aiSettings?.defaultModel ?? null).catch(() => undefined)
+            }
+          }
+          if (patch.reasoningEffort !== undefined) {
+            live.handle.setReasoningEffort?.(updated.reasoningEffort ?? defaultReasoningEffort())
+          }
+        }
+      }
+
+      const { models, defaultModel } = await currentModels()
+      const summary = summaryOfRecord(updated, models, defaultModel)
+      broadcastList()
+      return summary
+    },
+
+    async delete(botId: string) {
+      const store = ensureDb()
+      const existing = store.getBot(botId)
+      if (!existing) return
+      const homeDir = botHomeDir(botId)
+      await disposeLiveSession(botId)
+      await fs.rm(homeDir, { recursive: true, force: true })
+      store.deleteBot(botId)
+      broadcastList()
+    },
+
+    async open(botId: string) {
+      const store = ensureDb()
+      const record = store.getBot(botId)
+      if (!record) throw new Error('That bot no longer exists.')
+      if (store.clearUnread(botId)) broadcastList()
+      return buildBotDetail(botId)
+    },
+
+    async prompt(botId: string, text: string, promptOptions?: BotPromptOptions) {
+      const store = ensureDb()
+      const record = store.getBot(botId)
+      if (!record) throw new Error('That bot no longer exists.')
+
+      const trimmed = text.trim()
+      const attachments = promptOptions?.attachments ?? []
+      if (!trimmed && attachments.length === 0) return
+
+      const live = await ensureLiveSession(botId)
+      if (live.transcript.busy) {
+        throw new Error('This bot is already working on a reply. Wait for it to finish or stop it first.')
+      }
+      if (!live.handle.model) {
+        throw new Error('No AI model is configured. Add a provider and model in Preferences › AI.')
+      }
+
+      const prepared = attachments.length > 0 ? await live.handle.prepareAttachments(attachments) : null
+      const quote = parseMessageQuote(promptOptions?.quote)
+      const shownAttachments = prepared && prepared.shown.length > 0 ? prepared.shown : undefined
+
+      emit(live, {
+        type: 'user',
+        text: trimmed,
+        ...(shownAttachments ? { attachments: shownAttachments } : {}),
+        ...(quote ? { quote } : {}),
+      })
+
+      const quotedText = formatQuotedPrompt(trimmed, quote)
+      const modelMessage = prepared?.text ? (quotedText ? `${prepared.text}\n${quotedText}` : prepared.text) : quotedText
+
+      live.handle.prompt(modelMessage, prepared?.images.length ? prepared.images : undefined).catch((error: unknown) => {
+        if (live.disposed || closed) return
+        log.error('bot prompt failed', { botId, model: live.handle.model, error })
+        recordActivityError({ scope: 'application', repoPath: null, label: 'Bots', detail: record.name, error })
+        emit(live, { type: 'notice', tone: 'error', text: error instanceof Error ? error.message : String(error) })
+        emit(live, { type: 'settled', aborted: false })
+      })
+    },
+
+    async abort(botId: string) {
+      const live = resolvedLive.get(botId)
+      if (!live || live.disposed) return
+      denyPendingForBot(botId)
+      await abortHandle(live.handle)
+    },
+
+    async setModel(botId: string, model: AiModelRef | null) {
+      const store = ensureDb()
+      const current = store.getBot(botId)
+      if (!current) throw new Error('That bot no longer exists.')
+
+      const normalized = normalizeModelRef(model)
+      if (normalized) {
+        const models = await options.backend.listChatModels()
+        if (!models.some((m) => m.provider === normalized.provider && m.id === normalized.id)) {
+          throw new Error(`The model ${normalized.provider}/${normalized.id} is not available.`)
+        }
+      }
+
+      const agentsMd = renderBotAgentsMd({
+        id: current.id,
+        name: current.name,
+        createdAt: current.createdAt,
+        instructions: current.instructions,
+        model: normalized,
+      })
+      await writeAgentsFile(botAgentsMdPath(current.id), agentsMd)
+
+      const live = resolvedLive.get(botId)
+      if (live && !live.disposed && !live.transcript.busy) {
+        if (normalized) await live.handle.setModel(normalized.provider, normalized.id)
+        else await live.handle.syncModel(aiSettings?.defaultModel ?? null)
+      }
+
+      store.updateBot(botId, { model: normalized, updatedAt: Date.now() })
+      broadcastList()
+      return buildBotDetail(botId)
+    },
+
+    async setReasoningEffort(botId: string, effort: AiReasoningEffort | null) {
+      const store = ensureDb()
+      const current = store.getBot(botId)
+      if (!current) throw new Error('That bot no longer exists.')
+
+      const normalized = effort === null ? null : (validReasoningEffort(effort) ?? null)
+      const live = resolvedLive.get(botId)
+      if (live && !live.disposed) {
+        live.handle.setReasoningEffort?.(normalized ?? defaultReasoningEffort())
+      }
+
+      store.updateBot(botId, { reasoningEffort: normalized, updatedAt: Date.now() })
+      broadcastList()
+      return buildBotDetail(botId)
+    },
+
+    async setAccess(botId: string, accessMode: AgentAccessMode) {
+      const store = ensureDb()
+      const current = store.getBot(botId)
+      if (!current) throw new Error('That bot no longer exists.')
+
+      const normalized = validAgentAccess(accessMode)
+      store.updateBot(botId, { accessMode: normalized, updatedAt: Date.now() })
+
+      const live = resolvedLive.get(botId)
+      if (live && !live.disposed) {
+        live.accessMode = normalized
+        live.handle.setReadOnly?.(normalized === 'readonly')
+        if (normalized === 'full') allowPendingForBot(botId)
+        else if (normalized === 'readonly') denyPendingForBot(botId)
+      }
+
+      broadcastList()
+      return buildBotDetail(botId)
+    },
+
+    async answer(requestId: string, answer: AgentApproval) {
+      const pending = approvals.get(requestId)
+      if (!pending) return
+      pending.resolve(answer)
+    },
+
+    async markRead(botId: string) {
+      const store = ensureDb()
+      if (store.clearUnread(botId)) broadcastList()
+    },
+  }
+
+  return {
+    api,
+    setDefaultAccess(mode: AgentAccessMode) {
+      defaultAccess = validAgentAccess(mode)
+    },
+    async syncSettings(ai: AiSettings) {
+      aiSettings = ai
+      if (closed) return
+      const store = db
+      for (const live of resolvedLive.values()) {
+        if (live.disposed || live.transcript.busy) continue
+        const record = store?.getBot(live.botId)
+        await live.handle.syncModel(record?.model ?? aiSettings?.defaultModel ?? null).catch(() => undefined)
+        if (!record?.reasoningEffort) {
+          live.handle.syncReasoningEffort?.(defaultReasoningEffort())
+        }
+      }
+      broadcastList()
+    },
+    shutdown() {
+      closed = true
+      for (const pending of [...approvals.values()]) pending.resolve('deny')
+      approvals.clear()
+      for (const live of resolvedLive.values()) {
+        live.disposed = true
+        live.unsubscribe()
+        void live.handle.abort().catch(() => undefined)
+        live.handle.dispose()
+      }
+      resolvedLive.clear()
+      liveSessions.clear()
+      try {
+        db?.close()
+      } catch {
+        // Ignore close errors during shutdown.
+      }
+      db = null
+    },
+  }
+}

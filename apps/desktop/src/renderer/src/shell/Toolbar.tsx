@@ -3,6 +3,7 @@ import {
   ArrowDownToLine,
   ArrowUpToLine,
   Bot,
+  BotMessageSquare,
   ChevronDown,
   ChevronRight,
   Command,
@@ -31,6 +32,7 @@ import { resolveRepoDisplayName } from '@shared/settings'
 import { CUSTOM_TERMINAL, customTerminalLabel } from '@shared/terminals'
 import { api } from '@renderer/api/client'
 import { useApp } from '@renderer/state/appStore'
+import { useBots } from '@renderer/state/botStore'
 import { addTerminal, checkout, createBranch, forcePush, openBranchCleanup, openInEditor, openInTerminal, pull, push, startAgentSession, stashApply, stashDrop, stashSave, terminalCommand } from '@renderer/state/actions'
 import { openProposal } from '@renderer/state/actions/github'
 import { undoLast, redoLast } from '@renderer/state/actions/history'
@@ -60,6 +62,8 @@ interface ToolProps {
   disabled?: boolean
   /** Pressed toggle state, for buttons that open and close a panel. */
   active?: boolean
+  /** Optional subtle corner dot badge (e.g. unread messages or busy background run). */
+  badge?: 'unread' | 'busy'
   testId?: string
   /** More options, shown by the button's arrow when `arrow` is set, and on right-click either way. */
   items?: MenuItem[]
@@ -67,7 +71,7 @@ interface ToolProps {
 }
 
 /** A toolbar button with its name written above its icon, and its other options on an arrow or a right-click. */
-function Tool({ icon: Icon, label, tip, onClick, disabled, active, testId, items, arrow }: ToolProps) {
+function Tool({ icon: Icon, label, tip, onClick, disabled, active, badge, testId, items, arrow }: ToolProps) {
   const menu = (event: MouseEvent<HTMLElement>) => {
     if (!items || disabled) return
     event.preventDefault()
@@ -87,6 +91,7 @@ function Tool({ icon: Icon, label, tip, onClick, disabled, active, testId, items
       >
         <span className="og-tool__label">{label}</span>
         <Icon className="og-tool__icon" aria-hidden />
+        {badge && <span className={cx('og-tool__badge', badge === 'busy' && 'og-tool__badge--busy')} aria-hidden />}
       </button>
       {arrow && items && (
         <button
@@ -194,6 +199,7 @@ interface RightToolSpec {
   tip?: string
   shortcut?: string
   active?: boolean
+  badge?: 'unread' | 'busy'
   testId?: string
   onClick: () => void
 }
@@ -213,6 +219,11 @@ export function Toolbar() {
   const operation = useRepo((state) => state.operation)
   const explorerOpen = useRepo((state) => state.explorerOpen)
   const chatOpen = useRepo((state) => state.chatOpen)
+  const botsOpen = useBots((state) => state.paneOpen)
+  const bots = useBots((state) => state.bots)
+  const hasBusyBot = bots.some((bot) => bot.busy)
+  const hasUnreadBot = bots.some((bot) => bot.unread > 0)
+  const botsBadge = hasBusyBot ? 'busy' : hasUnreadBot ? 'unread' : undefined
   const head = useRepo((state) => state.status?.head)
   const rebasing = useRepo(rebasingBranch)
   // HEAD off any branch, outside a stopped rebase (which detaches it without leaving its branch).
@@ -473,6 +484,16 @@ export function Toolbar() {
       onClick: () => store.getState().toggleChat(),
     },
     {
+      id: 'bots',
+      icon: BotMessageSquare,
+      label: 'Bots',
+      tip: botsOpen ? 'Close bots' : 'Open bots',
+      active: botsOpen,
+      badge: botsBadge,
+      testId: 'toolbar-bots',
+      onClick: () => useBots.getState().togglePane(),
+    },
+    {
       id: 'agent',
       icon: Bot,
       label: 'Agent',
@@ -643,6 +664,7 @@ export function Toolbar() {
                 label={tool.label}
                 tip={tool.tip}
                 active={tool.active}
+                badge={tool.badge}
                 testId={tool.testId}
                 onClick={tool.onClick}
               />

@@ -1,0 +1,136 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { EMPTY_TRANSCRIPT, type AgentModelInfo } from '@shared/agentChat'
+import type { BotDetail, BotListInfo, BotSummary, MessageQuote } from '@shared/bots'
+
+const botsApiMock = {
+  list: vi.fn<() => Promise<BotListInfo>>(),
+  create: vi.fn(),
+  update: vi.fn(),
+  delete: vi.fn(),
+  open: vi.fn<(botId: string) => Promise<BotDetail>>(),
+  prompt: vi.fn(),
+  abort: vi.fn(),
+  setModel: vi.fn(),
+  setReasoningEffort: vi.fn(),
+  setAccess: vi.fn(),
+  answer: vi.fn(),
+  markRead: vi.fn<() => Promise<void>>(),
+}
+
+vi.mock('@renderer/api/client', () => ({
+  api: {
+    bots: botsApiMock,
+  },
+  errorMessage: (err: unknown) => (err instanceof Error ? err.message : String(err)),
+}))
+
+vi.mock('@renderer/state/uiStore', () => ({
+  toast: vi.fn(),
+}))
+
+const { useBots } = await import('@renderer/state/botStore')
+
+const MODEL: AgentModelInfo = {
+  provider: 'standin',
+  providerName: 'Stand-in',
+  id: 'stand-in',
+  name: 'Stand-in',
+  images: false,
+}
+
+function makeBot(overrides: Partial<BotSummary> = {}): BotSummary {
+  return {
+    id: 'reviewer-112233',
+    name: 'Reviewer',
+    instructions: 'Be concise.',
+    createdAt: 1000,
+    updatedAt: 1000,
+    model: null,
+    resolvedModel: MODEL,
+    reasoningEffort: null,
+    accessMode: 'ask',
+    homeDir: '/tmp/profile/bots/reviewer-112233',
+    piSessionFile: null,
+    greeted: false,
+    lastMessage: null,
+    lastMessageAt: null,
+    unread: 0,
+    busy: false,
+    waitingApproval: false,
+    ...overrides,
+  }
+}
+
+describe('botStore', () => {
+  beforeEach(() => {
+    useBots.getState().reset()
+    vi.clearAllMocks()
+    botsApiMock.markRead.mockResolvedValue(undefined)
+  })
+
+  it('hydrates bot list, opens a bot, folds live events, and marks active bot read on settle', async () => {
+    const bot = makeBot({ unread: 2 })
+    botsApiMock.list.mockResolvedValue({
+      bots: [bot],
+      models: [MODEL],
+      defaultModel: MODEL,
+      defaultReasoningEffort: 'medium',
+    })
+    botsApiMock.open.mockResolvedValue({
+      bot: { ...bot, unread: 0 },
+      transcript: EMPTY_TRANSCRIPT,
+      model: MODEL,
+      reasoningEffort: 'medium',
+      models: [MODEL],
+    })
+
+    await useBots.getState().hydrate()
+    expect(useBots.getState().bots).toHaveLength(1)
+    expect(useBots.getState().loaded).toBe(true)
+
+    await useBots.getState().openBot(bot.id)
+    expect(useBots.getState().paneOpen).toBe(true)
+    expect(useBots.getState().activeBotId).toBe(bot.id)
+
+    useBots.getState().observeEvent(bot.id, { type: 'user', text: 'Hi', messageId: '1', timestamp: 2000 })
+    useBots.getState().observeEvent(bot.id, { type: 'text', delta: 'Hello!' })
+    useBots.getState().observeEvent(bot.id, { type: 'message_end', messageId: '2', timestamp: 2100 })
+    useBots.getState().observeEvent(bot.id, { type: 'settled', aborted: false })
+
+    const transcript = useBots.getState().transcripts[bot.id]
+    expect(transcript.busy).toBe(false)
+    expect(transcript.items).toHaveLength(2)
+    expect(transcript.items[0]).toMatchObject({ kind: 'user', id: '1', text: 'Hi' })
+    expect(transcript.items[1]).toMatchObject({ kind: 'assistant', id: '2', text: 'Hello!' })
+    expect(botsApiMock.markRead).toHaveBeenCalledWith(bot.id)
+  })
+
+  it('sends pending quote with prompt and restores draft and quote if sending fails', async () => {
+    const bot = makeBot()
+    const quote: MessageQuote = { messageId: '7', author: 'bot', excerpt: 'Previous reply' }
+    useBots.getState().syncBots({ bots: [bot], models: [MODEL], defaultModel: MODEL })
+    useBots.getState().setPendingQuote(bot.id, quote)
+    useBots.getState().setDraft(bot.id, 'Follow up')
+
+    botsApiMock.prompt.mockResolvedValueOnce(undefined)
+    expect(await useBots.getState().sendPrompt(bot.id, 'Follow up')).toBe(true)
+    expect(botsApiMock.prompt).toHaveBeenCalledWith(bot.id, 'Follow up', { quote })
+    expect(useBots.getState().pendingQuotes[bot.id]).toBeNull()
+    expect(useBots.getState().drafts[bot.id]).toBe('')
+
+    // Failure restores both draft and quote.
+    useBots.getState().setPendingQuote(bot.id, quote)
+    useBots.getState().setDraft(bot.id, 'Retry me')
+    botsApiMock.prompt.mockRejectedValueOnce(new Error('network error'))
+    expect(await useBots.getState().sendPrompt(bot.id, 'Retry me')).toBe(false)
+    expect(useBots.getState().pendingQuotes[bot.id]).toEqual(quote)
+    expect(useBots.getState().drafts[bot.id]).toBe('Retry me')
+  })
+
+  it('clears activeBotId when syncBots reports that the open bot was removed', () => {
+    const bot = makeBot()
+    useBots.setState({ paneOpen: true, activeBotId: bot.id, bots: [bot] })
+    useBots.getState().syncBots({ bots: [] })
+    expect(useBots.getState().activeBotId).toBeNull()
+  })
+})

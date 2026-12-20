@@ -127,6 +127,7 @@ import type { RepoLink } from './links'
 import type { SessionAttachment } from './agents'
 import type { AgentHooks } from './agentStatus'
 import type {
+  AgentAccessMode,
   AgentApproval,
   AgentAttachment,
   AgentModelInfo,
@@ -134,6 +135,14 @@ import type {
   AgentSessionListInfo,
   AgentSessionSummary,
 } from './agentChat'
+import type {
+  BotDetail,
+  BotListInfo,
+  BotPromptOptions,
+  BotSummary,
+  CreateBotInput,
+  UpdateBotInput,
+} from './bots'
 import type { IssueState, PullRequestState } from './github'
 import type { GitLabQuery } from './gitlab'
 import type { AzureIssueQuery, AzurePullRequestQuery } from './azure'
@@ -847,6 +856,34 @@ export interface AgentChatApi {
   answer(requestId: string, answer: AgentApproval): Promise<void>
 }
 
+/** Persistent, profile-scoped AI assistants backed by per-profile SQLite and per-bot home folders. */
+export interface BotsApi {
+  /** All bots in the active profile along with available chat models and defaults. */
+  list(): Promise<BotListInfo>
+  /** Create a bot, its home folder, its generated `agents.md`, and its SQLite row. */
+  create(input: CreateBotInput): Promise<BotSummary>
+  /** Update a bot's name, instructions, model, reasoning effort, or access mode (writes `agents.md` first). */
+  update(botId: string, patch: UpdateBotInput): Promise<BotSummary>
+  /** Abort and dispose any live session, remove the bot's home folder recursively, and delete its SQLite row. */
+  delete(botId: string): Promise<void>
+  /** Open a bot's conversation, returning its persisted transcript and effective model/settings. */
+  open(botId: string): Promise<BotDetail>
+  /** Send a message to a bot (lazily creating its pi session on the first message). */
+  prompt(botId: string, text: string, options?: BotPromptOptions): Promise<void>
+  /** Abort an active bot run. */
+  abort(botId: string): Promise<void>
+  /** Set or clear a bot's model override (rewrites `agents.md` first). */
+  setModel(botId: string, model: AiModelRef | null): Promise<BotDetail>
+  /** Set or clear a bot's reasoning effort override. */
+  setReasoningEffort(botId: string, effort: AiReasoningEffort | null): Promise<BotDetail>
+  /** Set a bot's tool access mode override. */
+  setAccess(botId: string, accessMode: AgentAccessMode): Promise<BotDetail>
+  /** Answer a bot's tool call that waits for the user. */
+  answer(requestId: string, answer: AgentApproval): Promise<void>
+  /** Clear a bot's unread count. */
+  markRead(botId: string): Promise<void>
+}
+
 /** Built-in static + SSE live-reload HTTP server per (repository worktree, root folder), bound strictly to `127.0.0.1`. */
 export interface LiveServerApi {
   /** Start (or upgrade an existing preview server to) persistent Live Server mode for `(repoPath, root)` (`""` = repo root). */
@@ -874,6 +911,7 @@ export interface OpenGitApi {
   ai: AiApi
   terminal: TerminalApi
   chat: AgentChatApi
+  bots: BotsApi
   liveServer: LiveServerApi
 }
 

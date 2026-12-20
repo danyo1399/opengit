@@ -4,6 +4,7 @@ import { X } from 'lucide-react'
 import type { CenterView, RepoState } from '@renderer/state/repoStore'
 import { RepoContext, isWorktreeTerminal, useRepo, useRepoStore } from '@renderer/state/repoStore'
 import { useApp } from '@renderer/state/appStore'
+import { useBots } from '@renderer/state/botStore'
 import { useUi } from '@renderer/state/uiStore'
 import { LeftPanel } from '@renderer/panels/LeftPanel'
 import { OperationBanner } from '@renderer/panels/OperationBanner'
@@ -35,44 +36,55 @@ import { LeftRail } from '@renderer/panels/LeftRail'
 import { SearchView } from './SearchView'
 import { TodoScanView } from './TodoScanView'
 import { AgentChatView } from './AgentChatView'
+import { BotsPane } from '@renderer/components/bots/BotsPane'
 import '../styles/panels.css'
 import '../styles/views.css'
 
 const WIDTHS_KEY = 'opengit.panel-widths'
 /** Views of a file or its changes: while one is open, the left panel folds away to give it the room. */
 const FILE_VIEWS: ReadonlySet<string> = new Set(['diff', 'file', 'blame', 'history', 'merge', 'compare', 'branchCleanup', 'todoScan'])
-const DEFAULT_WIDTHS = { left: 260, right: 320, explorer: 280, chat: 380 }
+const DEFAULT_WIDTHS = { left: 260, right: 320, explorer: 280, chat: 380, bots: 380 }
 const WIDTH_BOUNDS = {
   left: { min: 180, max: 640 },
   right: { min: 180, max: 640 },
   explorer: { min: 200, max: 640 },
   chat: { min: 260, max: 1050 },
+  bots: { min: 260, max: 1050 },
 } as const
 const MIN_CENTER_WIDTH = 160
 
 type PanelSide = keyof typeof DEFAULT_WIDTHS
 
-function clampWidth(side: PanelSide, width: number, max: number = WIDTH_BOUNDS[side].max): number {
+export function clampPanelWidth(side: PanelSide, width: number, max: number = WIDTH_BOUNDS[side].max): number {
   const { min } = WIDTH_BOUNDS[side]
   return Math.min(Math.max(min, max), Math.max(min, width))
 }
 
-function readWidths(): Record<PanelSide, number> {
+export function readPanelWidths(): Record<PanelSide, number> {
   try {
     const saved = JSON.parse(localStorage.getItem(WIDTHS_KEY) ?? 'null') as Partial<Record<PanelSide, unknown>> | null
     return {
-      left: typeof saved?.left === 'number' ? clampWidth('left', saved.left) : DEFAULT_WIDTHS.left,
-      right: typeof saved?.right === 'number' ? clampWidth('right', saved.right) : DEFAULT_WIDTHS.right,
-      explorer: typeof saved?.explorer === 'number' ? clampWidth('explorer', saved.explorer) : DEFAULT_WIDTHS.explorer,
-      chat: typeof saved?.chat === 'number' ? clampWidth('chat', saved.chat) : DEFAULT_WIDTHS.chat,
+      left: typeof saved?.left === 'number' ? clampPanelWidth('left', saved.left) : DEFAULT_WIDTHS.left,
+      right: typeof saved?.right === 'number' ? clampPanelWidth('right', saved.right) : DEFAULT_WIDTHS.right,
+      explorer: typeof saved?.explorer === 'number' ? clampPanelWidth('explorer', saved.explorer) : DEFAULT_WIDTHS.explorer,
+      chat: typeof saved?.chat === 'number' ? clampPanelWidth('chat', saved.chat) : DEFAULT_WIDTHS.chat,
+      bots: typeof saved?.bots === 'number' ? clampPanelWidth('bots', saved.bots) : DEFAULT_WIDTHS.bots,
     }
   } catch {
     return DEFAULT_WIDTHS
   }
 }
 
+export function savePanelWidths(widths: Record<PanelSide, number>): void {
+  try {
+    localStorage.setItem(WIDTHS_KEY, JSON.stringify(widths))
+  } catch {
+    // Remembering widths is a convenience.
+  }
+}
+
 /** The drag handle between a side panel and what sits beside it. */
-function Resizer({ side, label, testId, onResize }: { side: 'left' | 'right'; label?: string; testId?: string; onResize: (delta: number) => void }) {
+export function Resizer({ side, label, testId, onResize }: { side: 'left' | 'right'; label?: string; testId?: string; onResize: (delta: number) => void }) {
   const lastX = useRef(0)
   const draggingRef = useRef(false)
   const [dragging, setDragging] = useState(false)
@@ -205,6 +217,7 @@ function RepoLayout() {
   const panelOpen = useRepo((state) => state.panelOpen)
   const explorerOpen = useRepo((state) => state.explorerOpen)
   const chatOpen = useRepo((state) => state.chatOpen)
+  const botsOpen = useBots((state) => state.paneOpen)
   const selected = useRepo((state) => state.selected)
   const repoPath = useRepo((state) => state.path)
   const worktrees = useRepo((state) => state.worktrees)
@@ -216,7 +229,7 @@ function RepoLayout() {
   const terminalOpen = useRepo((state) => state.terminalOpen)
   const terminalMaximized = useRepo((state) => state.terminalMaximized)
   const terminalIsMaximized = hasWorktreeTerminals && terminalOpen && terminalMaximized
-  const [widths, setWidths] = useState(readWidths)
+  const [widths, setWidths] = useState(readPanelWidths)
   const columnsRef = useRef<HTMLDivElement>(null)
   // Over the graph the left panel is open unless folded by hand, a choice that is kept. Over a file or
   // a diff it is folded, unless opened by hand; that lasts until the view closes.
@@ -269,13 +282,12 @@ function RepoLayout() {
       const otherRight = side === 'right' || !panelOpen ? 0 : current.right
       const otherExplorer = side === 'explorer' || !explorerOpen ? 0 : current.explorer
       const otherChat = side === 'chat' || !chatOpen ? 0 : current.chat
-      const max = container ? Math.min(WIDTH_BOUNDS[side].max, container - otherLeft - otherRight - otherExplorer - otherChat - MIN_CENTER_WIDTH) : WIDTH_BOUNDS[side].max
-      const next = { ...current, [side]: clampWidth(side, current[side] + delta, max) }
-      try {
-        localStorage.setItem(WIDTHS_KEY, JSON.stringify(next))
-      } catch {
-        // Remembering widths is a convenience.
-      }
+      const otherBots = side === 'bots' || !botsOpen ? 0 : current.bots
+      const max = container
+        ? Math.min(WIDTH_BOUNDS[side].max, container - otherLeft - otherRight - otherExplorer - otherChat - otherBots - MIN_CENTER_WIDTH)
+        : WIDTH_BOUNDS[side].max
+      const next = { ...current, [side]: clampPanelWidth(side, current[side] + delta, max) }
+      savePanelWidths(next)
       return next
     })
 
@@ -356,6 +368,15 @@ function RepoLayout() {
               <Resizer side="right" label="Resize agent chat" testId="chat-resizer" onResize={resize('chat')} />
               <div className="og-repo__pane og-repo__pane--chat" style={{ width: widths.chat }} data-testid="chat-panel">
                 <AgentChatView onClose={() => store.getState().toggleChat(false)} />
+              </div>
+            </>
+          )}
+          {/* Profile-scoped persistent AI bots pane, toggled from the top-right toolbar. */}
+          {botsOpen && (
+            <>
+              <Resizer side="right" label="Resize bots panel" testId="bots-resizer" onResize={resize('bots')} />
+              <div className="og-repo__pane og-repo__pane--bots" style={{ width: widths.bots }} data-testid="bots-panel">
+                <BotsPane onClose={() => useBots.getState().togglePane(false)} />
               </div>
             </>
           )}

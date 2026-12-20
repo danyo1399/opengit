@@ -1,0 +1,527 @@
+/* Persistent profile-scoped Bots right pane (list + bubble chat). */
+
+.og-bots {
+  overflow: hidden;
+}
+
+.og-bots__header {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  height: 40px;
+  padding: 0 8px 0 10px;
+  background: var(--bg-panel);
+  border-bottom: 1px solid var(--border);
+}
+
+.og-bots__title {
+  display: inline-flex;
+  flex: 1;
+  min-width: 0;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+  color: var(--text-strong);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.og-bots__header-actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+}
+
+/* Circular initials avatar */
+.og-bot-avatar {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--og-bot-avatar-bg, var(--accent)) 85%, var(--bg-panel));
+  color: #ffffff;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  user-select: none;
+}
+
+.og-bot-avatar--sm {
+  width: 24px;
+  height: 24px;
+  font-size: 10px;
+}
+
+.og-bot-avatar--md {
+  width: 34px;
+  height: 34px;
+  font-size: 12px;
+}
+
+.og-bot-avatar--lg {
+  width: 48px;
+  height: 48px;
+  font-size: 16px;
+}
+
+.og-bot-avatar__status {
+  position: absolute;
+  right: -2px;
+  bottom: -2px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--bg-panel);
+  border: 1.5px solid var(--bg-panel);
+}
+
+.og-bot-avatar__status--busy {
+  color: var(--accent);
+}
+
+.og-bot-avatar__status--busy svg {
+  width: 12px;
+  height: 12px;
+}
+
+.og-bot-avatar__status--waiting {
+  width: 10px;
+  height: 10px;
+  background: var(--warning);
+}
+
+/* Bot list view */
+.og-bots__list-body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  overflow-y: auto;
+  background: var(--bg-graph);
+}
+
+.og-bots__list {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 6px;
+  list-style: none;
+  gap: 2px;
+}
+
+.og-bots__list-item {
+  position: relative;
+  display: flex;
+  align-items: center;
+  border-radius: var(--radius-lg);
+}
+
+.og-bots__row-btn {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: var(--radius-lg);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.12s var(--ease);
+}
+
+.og-bots__list-item:hover .og-bots__row-btn,
+.og-bots__row-btn:focus-visible {
+  background: var(--bg-hover);
+}
+
+.og-bots__row-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.og-bots__row-content {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  gap: 2px;
+}
+
+.og-bots__row-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.og-bots__row-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.og-bots__row-time {
+  flex: none;
+  font-size: var(--font-size-xs);
+  color: var(--text-faint);
+}
+
+.og-bots__row-bottom {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.og-bots__row-preview {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--font-size-sm);
+  color: var(--text-muted);
+}
+
+.og-bots__row-btn--unread .og-bots__row-preview {
+  color: var(--text-strong);
+  font-weight: 500;
+}
+
+.og-bots__row-preview--active {
+  color: var(--accent);
+}
+
+.og-bots__unread-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+.og-bots__row-hover-actions {
+  position: absolute;
+  right: 8px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--radius);
+  background: var(--bg-raised);
+  border: 1px solid var(--border-soft);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.12s var(--ease);
+}
+
+.og-bots__list-item:hover .og-bots__row-hover-actions,
+.og-bots__list-item:focus-within .og-bots__row-hover-actions {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+/* Chat view empty intro */
+.og-bots__intro {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  margin: auto;
+  padding: 24px 16px;
+  text-align: center;
+  max-width: 320px;
+}
+
+.og-bots__intro-name {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.og-bots__intro-instructions {
+  margin: 0;
+  font-size: var(--font-size-sm);
+  color: var(--text-muted);
+  white-space: pre-wrap;
+  max-height: 120px;
+  overflow-y: auto;
+}
+
+.og-bots__intro-hint {
+  margin: 4px 0 0;
+  font-size: var(--font-size-xs);
+  color: var(--text-faint);
+  overflow-wrap: anywhere;
+}
+
+/* Teams/WhatsApp-style bubbles */
+.og-bots__transcript {
+  gap: 10px;
+}
+
+.og-bots__row {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  max-width: 100%;
+  transition: background 0.3s var(--ease);
+  border-radius: var(--radius-lg);
+}
+
+.og-bots__row--user {
+  justify-content: flex-end;
+}
+
+.og-bots__row--bot {
+  justify-content: flex-start;
+}
+
+.og-bots__row--highlight {
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+}
+
+.og-bots__bubble {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-width: 86%;
+  min-width: 64px;
+  padding: 8px 11px 6px;
+  border-radius: 12px;
+  overflow-wrap: anywhere;
+}
+
+.og-bots__bubble--user {
+  color: var(--text-strong);
+  background: var(--accent-soft);
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
+  border-bottom-right-radius: 4px;
+}
+
+.og-bots__bubble--bot {
+  color: var(--text);
+  background: var(--bg-panel);
+  border: 1px solid var(--border-soft);
+  border-bottom-left-radius: 4px;
+}
+
+.og-bots__bubble--bot .og-markdown {
+  flex: none;
+  overflow: visible;
+  padding: 0;
+  background: transparent;
+}
+
+.og-bots__bubble--bot .og-markdown > :first-child {
+  margin-top: 0;
+}
+
+.og-bots__bubble--bot .og-markdown > :last-child {
+  margin-bottom: 0;
+}
+
+.og-bots__bubble-text {
+  white-space: pre-wrap;
+}
+
+.og-bots__bubble-meta {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 2px;
+}
+
+.og-bots__timestamp {
+  font-size: 10px;
+  color: var(--text-faint);
+  user-select: none;
+}
+
+/* Hover actions on bubbles (Quote + Copy) */
+.og-bots__bubble-actions {
+  position: absolute;
+  z-index: 2;
+  top: -12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  background: var(--bg-raised);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.12s var(--ease);
+}
+
+.og-bots__bubble--user .og-bots__bubble-actions {
+  left: 6px;
+}
+
+.og-bots__bubble--bot .og-bots__bubble-actions {
+  right: 6px;
+}
+
+.og-bots__bubble:hover > .og-bots__bubble-actions,
+.og-bots__bubble:focus-within > .og-bots__bubble-actions {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.og-bots__action-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.og-bots__action-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-strong);
+}
+
+.og-bots__action-copy {
+  position: static;
+  margin-top: 0;
+  width: 22px;
+  height: 22px;
+  border: 0;
+  background: transparent;
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.og-bots__action-copy::before {
+  display: none;
+}
+
+/* Quoted message block inside a sent bubble */
+.og-bots__quote-block {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 4px 8px;
+  margin-bottom: 2px;
+  border: 0;
+  border-left: 3px solid var(--accent);
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--bg-panel) 65%, transparent);
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.og-bots__quote-block:hover {
+  background: color-mix(in srgb, var(--bg-panel) 85%, transparent);
+}
+
+.og-bots__quote-author {
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.og-bots__quote-excerpt {
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  white-space: pre-wrap;
+}
+
+/* Pending quote block attached to the composer */
+.og-bots__composer-quote {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-left: 3px solid var(--accent);
+  border-radius: var(--radius);
+  background: var(--bg-raised);
+}
+
+.og-bots__composer-quote-body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  gap: 2px;
+}
+
+.og-bots__composer-quote-label {
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.og-bots__composer-quote-excerpt {
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Welcome view layout when the profile-scoped Bots pane is open */
+.og-welcome-shell {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.og-welcome-shell__pane {
+  display: flex;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 80%;
+}
+
+/* Toolbar unread/busy badge dot */
+.og-tool__main {
+  position: relative;
+}
+
+.og-tool__badge {
+  position: absolute;
+  top: 4px;
+  right: 5px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  pointer-events: none;
+}
+
+.og-tool__badge--busy {
+  background: var(--warning);
+}

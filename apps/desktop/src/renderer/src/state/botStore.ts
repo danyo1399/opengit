@@ -1,0 +1,316 @@
+/**
+ * Zustand store for profile-scoped Bots: list state, unread badges, active
+ * pane/bot selection, live transcript streaming, per-bot drafts, and pending
+ * message quotes.
+ */
+import { create } from 'zustand'
+import {
+  applyAgentChatEvent,
+  EMPTY_TRANSCRIPT,
+  type AgentAccessMode,
+  type AgentApproval,
+  type AgentChatEvent,
+  type AgentModelInfo,
+  type AgentTranscript,
+} from '@shared/agentChat'
+import type { BotDetail, BotSummary, CreateBotInput, MessageQuote, UpdateBotInput } from '@shared/bots'
+import { DEFAULT_AI_REASONING_EFFORT } from '@shared/settings'
+import type { AiModelRef, AiReasoningEffort } from '@shared/types'
+import { api, errorMessage } from '@renderer/api/client'
+import { toast } from '@renderer/state/uiStore'
+
+export interface BotStoreState {
+  paneOpen: boolean
+  activeBotId: string | null
+  bots: BotSummary[]
+  loaded: boolean
+  loading: boolean
+  error: string | null
+  models: AgentModelInfo[]
+  defaultModel: AgentModelInfo | null
+  defaultReasoningEffort: AiReasoningEffort
+  /** Hydrated & live-updated transcripts keyed by `botId`. */
+  transcripts: Record<string, AgentTranscript>
+  /** Resolved effective model per opened bot. */
+  botModels: Record<string, AgentModelInfo | null>
+  /** Effective reasoning effort per opened bot. */
+  botReasoningEfforts: Record<string, AiReasoningEffort>
+  loadingBotId: string | null
+  /** Pending quote attached to each bot's composer. */
+  pendingQuotes: Record<string, MessageQuote | null>
+  /** Unsent composer drafts keyed by `botId`. */
+  drafts: Record<string, string>
+
+  hydrate: () => Promise<void>
+  togglePane: (open?: boolean) => void
+  openBot: (botId: string) => Promise<BotDetail | null>
+  showList: () => void
+  syncBots: (payload: {
+    bots: BotSummary[]
+    models?: AgentModelInfo[]
+    defaultModel?: AgentModelInfo | null
+    defaultReasoningEffort?: AiReasoningEffort
+  }) => void
+  observeEvent: (botId: string, event: AgentChatEvent) => void
+  createBot: (input: CreateBotInput) => Promise<BotSummary>
+  updateBot: (botId: string, patch: UpdateBotInput) => Promise<BotSummary>
+  deleteBot: (botId: string) => Promise<void>
+  sendPrompt: (botId: string, text: string) => Promise<boolean>
+  abortBot: (botId: string) => Promise<void>
+  setBotModel: (botId: string, model: AiModelRef | null) => Promise<void>
+  setBotReasoningEffort: (botId: string, effort: AiReasoningEffort | null) => Promise<void>
+  setBotAccess: (botId: string, accessMode: AgentAccessMode) => Promise<void>
+  answerApproval: (requestId: string, answer: AgentApproval) => Promise<void>
+  setPendingQuote: (botId: string, quote: MessageQuote | null) => void
+  setDraft: (botId: string, text: string) => void
+  reset: () => void
+}
+
+const INITIAL_STATE = {
+  paneOpen: false,
+  activeBotId: null as string | null,
+  bots: [] as BotSummary[],
+  loaded: false,
+  loading: false,
+  error: null as string | null,
+  models: [] as AgentModelInfo[],
+  defaultModel: null as AgentModelInfo | null,
+  defaultReasoningEffort: DEFAULT_AI_REASONING_EFFORT as AiReasoningEffort,
+  transcripts: {} as Record<string, AgentTranscript>,
+  botModels: {} as Record<string, AgentModelInfo | null>,
+  botReasoningEfforts: {} as Record<string, AiReasoningEffort>,
+  loadingBotId: null as string | null,
+  pendingQuotes: {} as Record<string, MessageQuote | null>,
+  drafts: {} as Record<string, string>,
+}
+
+export const useBots = create<BotStoreState>()((set, get) => {
+  function adoptDetail(detail: BotDetail): void {
+    set((state) => {
+      const exists = state.bots.some((item) => item.id === detail.bot.id)
+      const bots = exists
+        ? state.bots.map((item) => (item.id === detail.bot.id ? detail.bot : item))
+        : [detail.bot, ...state.bots]
+      return {
+        bots,
+        models: detail.models,
+        transcripts: { ...state.transcripts, [detail.bot.id]: detail.transcript },
+        botModels: { ...state.botModels, [detail.bot.id]: detail.model },
+        botReasoningEfforts: { ...state.botReasoningEfforts, [detail.bot.id]: detail.reasoningEffort },
+        loadingBotId: state.loadingBotId === detail.bot.id ? null : state.loadingBotId,
+        error: null,
+      }
+    })
+  }
+
+  return {
+    ...INITIAL_STATE,
+
+    hydrate: async () => {
+      set({ loading: true })
+      try {
+        const list = await api.bots.list()
+        set((state) => {
+          const activeExists = !state.activeBotId || list.bots.some((bot) => bot.id === state.activeBotId)
+          return {
+            bots: list.bots,
+            models: list.models,
+            defaultModel: list.defaultModel,
+            defaultReasoningEffort: list.defaultReasoningEffort,
+            loaded: true,
+            loading: false,
+            error: null,
+            activeBotId: activeExists ? state.activeBotId : null,
+          }
+        })
+      } catch (cause) {
+        set({ loading: false, loaded: true, error: errorMessage(cause) })
+      }
+    },
+
+    togglePane: (open) => {
+      const next = open ?? !get().paneOpen
+      set({ paneOpen: next })
+      if (next && !get().loaded) {
+        void get().hydrate()
+      } else if (next && get().activeBotId) {
+        const activeId = get().activeBotId!
+        const active = get().bots.find((bot) => bot.id === activeId)
+        if (active?.unread) void api.bots.markRead(activeId).catch(() => undefined)
+      }
+    },
+
+    openBot: async (botId) => {
+      set({ paneOpen: true, activeBotId: botId, loadingBotId: botId, error: null })
+      try {
+        const detail = await api.bots.open(botId)
+        adoptDetail(detail)
+        return detail
+      } catch (cause) {
+        const message = errorMessage(cause)
+        set((state) => ({
+          loadingBotId: state.loadingBotId === botId ? null : state.loadingBotId,
+          error: message,
+        }))
+        toast('error', 'Could not open bot', message)
+        return null
+      }
+    },
+
+    showList: () => set({ activeBotId: null, error: null }),
+
+    syncBots: ({ bots, models, defaultModel, defaultReasoningEffort }) => {
+      set((state) => {
+        const activeExists = !state.activeBotId || bots.some((bot) => bot.id === state.activeBotId)
+        const botModels = { ...state.botModels }
+        for (const bot of bots) {
+          if (bot.id in botModels) botModels[bot.id] = bot.resolvedModel
+        }
+        return {
+          bots,
+          ...(models !== undefined ? { models } : {}),
+          ...(defaultModel !== undefined ? { defaultModel } : {}),
+          ...(defaultReasoningEffort !== undefined ? { defaultReasoningEffort } : {}),
+          loaded: true,
+          botModels,
+          activeBotId: activeExists ? state.activeBotId : null,
+        }
+      })
+    },
+
+    observeEvent: (botId, event) => {
+      const state = get()
+      const existing = state.transcripts[botId]
+      if (existing) {
+        const nextTranscript = applyAgentChatEvent(existing, event)
+        set((current) => ({
+          transcripts: { ...current.transcripts, [botId]: nextTranscript },
+        }))
+      }
+      if (event.type === 'settled' && !event.aborted && state.paneOpen && state.activeBotId === botId) {
+        void api.bots.markRead(botId).catch(() => undefined)
+      }
+    },
+
+    createBot: async (input) => {
+      const created = await api.bots.create(input)
+      set((state) => ({
+        bots: [created, ...state.bots.filter((bot) => bot.id !== created.id)],
+        transcripts: { ...state.transcripts, [created.id]: EMPTY_TRANSCRIPT },
+        botModels: { ...state.botModels, [created.id]: created.resolvedModel },
+        paneOpen: true,
+        activeBotId: created.id,
+        error: null,
+      }))
+      void get().openBot(created.id)
+      return created
+    },
+
+    updateBot: async (botId, patch) => {
+      const updated = await api.bots.update(botId, patch)
+      set((state) => ({
+        bots: state.bots.map((bot) => (bot.id === botId ? updated : bot)),
+        botModels: { ...state.botModels, [botId]: updated.resolvedModel },
+      }))
+      return updated
+    },
+
+    deleteBot: async (botId) => {
+      await api.bots.delete(botId)
+      set((state) => {
+        const transcripts = { ...state.transcripts }
+        const botModels = { ...state.botModels }
+        const botReasoningEfforts = { ...state.botReasoningEfforts }
+        const pendingQuotes = { ...state.pendingQuotes }
+        const drafts = { ...state.drafts }
+        delete transcripts[botId]
+        delete botModels[botId]
+        delete botReasoningEfforts[botId]
+        delete pendingQuotes[botId]
+        delete drafts[botId]
+        return {
+          bots: state.bots.filter((bot) => bot.id !== botId),
+          transcripts,
+          botModels,
+          botReasoningEfforts,
+          pendingQuotes,
+          drafts,
+          activeBotId: state.activeBotId === botId ? null : state.activeBotId,
+        }
+      })
+    },
+
+    sendPrompt: async (botId, text) => {
+      const trimmed = text.trim()
+      if (!trimmed) return false
+      const quote = get().pendingQuotes[botId] ?? undefined
+      const prevDraft = get().drafts[botId] ?? ''
+      set((state) => ({
+        drafts: { ...state.drafts, [botId]: '' },
+        pendingQuotes: { ...state.pendingQuotes, [botId]: null },
+      }))
+      try {
+        await api.bots.prompt(botId, trimmed, quote ? { quote } : undefined)
+        return true
+      } catch (cause) {
+        set((state) => ({
+          drafts: { ...state.drafts, [botId]: prevDraft || text },
+          pendingQuotes: { ...state.pendingQuotes, [botId]: quote ?? null },
+        }))
+        toast('error', 'Could not send message', errorMessage(cause))
+        return false
+      }
+    },
+
+    abortBot: async (botId) => {
+      try {
+        await api.bots.abort(botId)
+      } catch (cause) {
+        toast('error', 'Could not stop the bot', errorMessage(cause))
+      }
+    },
+
+    setBotModel: async (botId, model) => {
+      try {
+        const detail = await api.bots.setModel(botId, model)
+        adoptDetail(detail)
+      } catch (cause) {
+        toast('error', 'Could not change bot model', errorMessage(cause))
+      }
+    },
+
+    setBotReasoningEffort: async (botId, effort) => {
+      try {
+        const detail = await api.bots.setReasoningEffort(botId, effort)
+        adoptDetail(detail)
+      } catch (cause) {
+        toast('error', 'Could not change reasoning effort', errorMessage(cause))
+      }
+    },
+
+    setBotAccess: async (botId, accessMode) => {
+      try {
+        const detail = await api.bots.setAccess(botId, accessMode)
+        adoptDetail(detail)
+      } catch (cause) {
+        toast('error', 'Could not change tool access', errorMessage(cause))
+      }
+    },
+
+    answerApproval: async (requestId, answer) => {
+      await api.bots.answer(requestId, answer)
+    },
+
+    setPendingQuote: (botId, quote) =>
+      set((state) => ({
+        pendingQuotes: { ...state.pendingQuotes, [botId]: quote },
+      })),
+
+    setDraft: (botId, text) =>
+      set((state) => ({
+        drafts: { ...state.drafts, [botId]: text },
+      })),
+
+    reset: () => set({ ...INITIAL_STATE }),
+  }
+})

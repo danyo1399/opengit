@@ -165,6 +165,20 @@ source file untouched, and a run in progress or a checkout whose folder is
 gone is refused: `apps/desktop/tests/ai.unit.ts` and
 `apps/desktop/tests/agentChat.unit.ts`.
 
+**Bots** (**Tested**): persistent, profile-scoped AI assistants accessible from
+the top-right **Bots** toolbar button in any repository view as well as from
+the Welcome screen with no repository open. Each profile stores bot metadata
+and transcripts in `bots.sqlite` (WAL mode, cascading `bot_messages`) alongside
+per-bot home folders under `bots/<botId>/{agents.md, pi/}`. `agents.md` is
+atomically generated from SQLite on create and update (write-first so a failed
+write aborts the update), pi SDK sessions are created lazily on the first
+message using the bot ID as session ID with `cwd` set to the bot home folder,
+messages support Teams/WhatsApp-style quote replies persisted in the payload
+JSON and sent as model context, and the UI transcript survives restarts even if
+the underlying pi session file is removed. Covered by `apps/desktop/tests/bots.e2e.ts`
+(2 tests, against a stand-in AI endpoint), `apps/desktop/tests/bots.unit.ts`, and
+`apps/desktop/tests/bot-store.unit.ts`.
+
 ## Agent workflows
 
 | Feature | State | Evidence and notes |

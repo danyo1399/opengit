@@ -7,6 +7,7 @@ import type { AgentStatus } from './agentStatus'
 import type { ActivityEntry } from './activity'
 import type { RepoLink } from './links'
 import type { AgentAccessMode, AgentChatEvent, AgentModelInfo, AgentSessionSummary } from './agentChat'
+import type { BotSummary } from './bots'
 import type { GitHubIssueFilter, GitHubIssueFilterInput } from './githubIssueFilters'
 
 export type { GitHubIssueFilter, GitHubIssueFilterInput }
@@ -1054,6 +1055,15 @@ export interface AppEvents {
   'chat:defaultModel': { model: AgentModelInfo | null }
   /** Effective default Agent chat reasoning effort changed (e.g. when `chatReasoningEffort` is `'last'`). */
   'chat:defaultReasoningEffort': { reasoningEffort: AiReasoningEffort }
+  /** A bot emitted a transcript/streaming event. */
+  'bots:event': { botId: string; event: AgentChatEvent }
+  /** The active profile's bot list or any bot's summary state changed. */
+  'bots:list': {
+    bots: BotSummary[]
+    models?: AgentModelInfo[]
+    defaultModel?: AgentModelInfo | null
+    defaultReasoningEffort?: AiReasoningEffort
+  }
   /** An operating system notification was clicked; navigate to its source. */
   'notification:clicked': { id: string }
   /** Which GitHub hosts count was asked of `gh`, and answered. */

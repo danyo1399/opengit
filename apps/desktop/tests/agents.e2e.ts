@@ -3279,7 +3279,7 @@ setInterval(() => {
     const toolLabels = await rightToolbar.locator('button.og-tool__main').evaluateAll((buttons) =>
       buttons.map((button) => button.getAttribute('aria-label')),
     )
-    expect(toolLabels).toEqual(['Files', 'Chat', 'Agent', 'Actions', 'Search'])
+    expect(toolLabels).toEqual(['Files', 'Chat', 'Bots', 'Agent', 'Actions', 'Search'])
 
     await agentButton.hover()
     const tooltip = page.locator('.og-tooltip')

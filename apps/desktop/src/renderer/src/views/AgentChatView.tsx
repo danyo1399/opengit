@@ -8,12 +8,7 @@ import {
   Archive,
   ArrowDown,
   Bot,
-  Check,
-  ChevronRight,
-  CircleAlert,
-  CircleHelp,
   Clock,
-  Copy,
   CornerDownRight,
   FileDiff,
   FileText,
@@ -22,7 +17,6 @@ import {
   GitCommitHorizontal,
   GitFork,
   LoaderCircle,
-  Maximize2,
   PanelLeft,
   Paperclip,
   Send,
@@ -30,7 +24,6 @@ import {
   Square,
   SquarePen,
   Tag,
-  Wrench,
   X,
 } from 'lucide-react'
 import { api, errorMessage, useAppEvent } from '@renderer/api/client'
@@ -43,7 +36,16 @@ import { ImagePreviewModal, type ImagePreviewItem } from '@renderer/ui/ImagePrev
 import { EmptyState, SegmentedControl } from '@renderer/ui/Misc'
 import { prompt } from '@renderer/ui/prompt'
 import { MarkdownView } from '@renderer/components/code/MarkdownView'
-import { ChatContextBar, gitContextIcon } from '@renderer/components/chat/ChatContextBar'
+import { ChatContextBar } from '@renderer/components/chat/ChatContextBar'
+import {
+  ApprovalItem,
+  Attachments,
+  CopyButton,
+  ThinkingBlock,
+  ToolItem,
+  TranscriptActivity,
+  activeTranscriptStatus,
+} from '@renderer/components/chat/ChatTranscriptItems'
 import {
   clearDeliveredContextIfEmpty,
   sendLaunchChatRequest,
@@ -58,14 +60,10 @@ import {
   applyAgentChatEvent,
   describeChatCheckout,
   forkedSessionTitle,
-  formatElapsed,
   gitContextKey,
   hasPendingApproval,
   visibleTranscriptItems,
-  type AgentApproval,
-  type AgentApprovalState,
   type AgentAttachment,
-  type AgentAttachmentInfo,
   type AgentGitContext,
   type AgentModelInfo,
   type AgentSessionInfo,
@@ -141,227 +139,7 @@ const release = (items: Pending[]) =>
     if (item.preview?.startsWith('blob:')) URL.revokeObjectURL(item.preview)
   })
 
-/** The files, images, and git context labels a message was sent with. */
-function Attachments({
-  items,
-  onPreviewImage,
-}: {
-  items: AgentAttachmentInfo[]
-  onPreviewImage?: (items: ImagePreviewItem[], activeIndex: number) => void
-}) {
-  const previewItems: ImagePreviewItem[] = []
-  const previewIndexByItemIndex = new Map<number, number>()
-  items.forEach((item, index) => {
-    if (!item.kind && item.image) {
-      previewIndexByItemIndex.set(index, previewItems.length)
-      previewItems.push({
-        key: `${index}:${item.name}`,
-        name: item.name,
-        src: item.image,
-        detail: item.path ?? item.detail,
-      })
-    }
-  })
-
-  return (
-    <div className="og-chat__attachments">
-      {items.map((item, index) => {
-        if (item.kind) {
-          const Icon = gitContextIcon(item.kind)
-          return (
-            <span
-              key={index}
-              className={cx('og-chat__chip', 'og-chat__chip--git', `og-chat__chip--${item.kind}`)}
-              data-testid="chat-context-chip"
-              data-context-kind={item.kind}
-              title={item.detail ?? item.path ?? item.name}
-            >
-              <Icon className="og-btn__icon" aria-hidden />
-              <span className="og-chat__chip-name">{item.name}</span>
-            </span>
-          )
-        }
-        if (item.image) {
-          const previewIndex = previewIndexByItemIndex.get(index)
-          if (onPreviewImage && previewIndex !== undefined) {
-            return (
-              <button
-                key={index}
-                type="button"
-                className="og-chat__attachment-image-btn"
-                aria-label={`Preview ${item.name}`}
-                data-tip={`Preview ${item.name}`}
-                data-testid="chat-message-image-preview"
-                onClick={() => onPreviewImage(previewItems, previewIndex)}
-              >
-                <img className="og-chat__attachment-image" src={item.image} alt={item.name} />
-                <span className="og-chat__attachment-image-badge" aria-hidden>
-                  <Maximize2 className="og-btn__icon" />
-                </span>
-              </button>
-            )
-          }
-          return <img key={index} className="og-chat__attachment-image" src={item.image} alt={item.name} title={item.path ?? item.name} />
-        }
-        return (
-          <span key={index} className="og-chat__chip" title={item.path ?? item.name}>
-            <FileText className="og-btn__icon" aria-hidden />
-            <span className="og-chat__chip-name">{item.name}</span>
-          </span>
-        )
-      })}
-    </div>
-  )
-}
-
-/** The buttons that answer a tool call waiting for the user. */
-function ApprovalActions({ requestId, tool }: { requestId: string; tool: string }) {
-  const answer = (choice: AgentApproval) => void api.chat.answer(requestId, choice).catch((error) => toast('error', 'The answer did not reach the agent', errorMessage(error)))
-  return (
-    <div className="og-chat__approval-actions" data-testid="chat-approval">
-      <span className="og-chat__approval-ask">Run this?</span>
-      <Button size="sm" variant="primary" icon={Check} onClick={() => answer('once')} data-testid="chat-allow">
-        Allow
-      </Button>
-      <Button size="sm" onClick={() => answer('always')} data-testid="chat-allow-always">
-        Always allow {tool}
-      </Button>
-      <Button size="sm" variant="ghost" icon={X} onClick={() => answer('deny')} data-testid="chat-deny">
-        Deny
-      </Button>
-    </div>
-  )
-}
-
-const ANSWERED: Record<AgentApprovalState, string> = { pending: '', allowed: 'allowed', denied: 'denied' }
-
-/** Copies a message to the clipboard, confirming with a check for a moment. */
-function CopyButton({ text }: { text: string }) {
-  const [copied, setCopied] = useState(false)
-  const timer = useRef<number | null>(null)
-  useEffect(() => () => {
-    if (timer.current !== null) window.clearTimeout(timer.current)
-  }, [])
-  const copy = () => {
-    void navigator.clipboard.writeText(text).then(
-      () => {
-        setCopied(true)
-        if (timer.current !== null) window.clearTimeout(timer.current)
-        timer.current = window.setTimeout(() => setCopied(false), 1500)
-      },
-      (cause) => toast('error', 'The message could not be copied', errorMessage(cause)),
-    )
-  }
-  return (
-    <button
-      type="button"
-      className={cx('og-chat__copy', copied && 'og-chat__copy--done')}
-      aria-label={copied ? 'Copied' : 'Copy message'}
-      data-tip={copied ? 'Copied' : 'Copy message'}
-      data-testid="chat-copy"
-      onClick={(event) => {
-        event.stopPropagation()
-        copy()
-      }}
-    >
-      {copied ? <Check className="og-btn__icon" aria-hidden /> : <Copy className="og-btn__icon" aria-hidden />}
-    </button>
-  )
-}
-
-/** A live ticking elapsed timer for an action currently in progress. */
-function ElapsedTimer({
-  since,
-  baseMs = 0,
-  className,
-  testId,
-}: {
-  since?: number
-  baseMs?: number
-  className?: string
-  testId?: string
-}) {
-  const fallback = useRef(Date.now())
-  const start = since ?? fallback.current
-  const [now, setNow] = useState(() => Date.now())
-  const elapsed = baseMs + Math.max(0, now - start)
-  const subMinute = elapsed < 60_000
-
-  useEffect(() => {
-    setNow(Date.now())
-    const id = window.setInterval(() => setNow(Date.now()), subMinute ? 100 : 1_000)
-    return () => window.clearInterval(id)
-  }, [start, subMinute])
-
-  return (
-    <span className={cx('og-chat__timer og-chat__timer--active', className)} data-testid={testId} aria-live="off">
-      {formatElapsed(elapsed)}
-    </span>
-  )
-}
-
-/** What the transcript shows at the bottom when the agent is working outside an active thinking block or tool call. */
-function activeStatus(transcript: AgentTranscript | null): { label: string; since?: number } | null {
-  if (!transcript?.busy) return null
-  const items = transcript.items
-  const waitingApproval = items.some((item) => (item.kind === 'approval' && item.answer === 'pending') || (item.kind === 'tool' && item.approval?.answer === 'pending'))
-  if (waitingApproval) return null
-  if (items.some((item) => item.kind === 'tool' && item.status === 'running')) return null
-  const last = items.at(-1)
-  if (last?.kind === 'assistant' && last.streaming) {
-    if (last.thinkingActive) return null
-    if (last.preparingTool) return { label: 'Preparing tool call…', since: transcript.activityStartedAt }
-    if (last.text) return { label: 'Working…', since: transcript.activityStartedAt }
-  }
-  return { label: 'Thinking…', since: transcript.activityStartedAt }
-}
-
-function ToolItem({ item }: { item: Extract<AgentTranscriptItem, { kind: 'tool' }> }) {
-  const [open, setOpen] = useState(false)
-  const waiting = item.approval?.answer === 'pending'
-  const running = item.status === 'running' && !waiting
-  const Icon = waiting ? CircleHelp : item.status === 'running' ? LoaderCircle : item.status === 'error' ? CircleAlert : Wrench
-  return (
-    <div className={cx('og-chat__tool', `og-chat__tool--${item.status}`, running && 'og-chat__tool--active', waiting && 'og-chat__tool--waiting')} data-testid="chat-tool">
-      <button type="button" className="og-chat__tool-head" onClick={() => setOpen(!open)} aria-expanded={open}>
-        <ChevronRight className={cx('og-chat__chevron', open && 'og-chat__chevron--open')} aria-hidden />
-        <Icon className={cx('og-btn__icon', running && 'og-chat__spin og-chat__active-icon')} aria-hidden />
-        <span className="og-chat__tool-name">{item.name}</span>
-        <span className="og-chat__tool-summary">{item.summary}</span>
-        {item.approval && !waiting && <span className={cx('og-chat__tool-answer', `og-chat__tool-answer--${item.approval.answer}`)}>{ANSWERED[item.approval.answer]}</span>}
-        {running ? (
-          <ElapsedTimer since={item.startedAt} testId="chat-tool-timer" />
-        ) : (
-          !waiting &&
-          item.durationMs !== undefined && (
-            <span className="og-chat__timer" data-testid="chat-tool-timer">
-              {formatElapsed(item.durationMs)}
-            </span>
-          )
-        )}
-      </button>
-      {/* What is to run is shown in full while it waits: the line above may be cut short. */}
-      {waiting && item.summary.length > 60 && <pre className="og-chat__tool-output selectable">{item.summary}</pre>}
-      {waiting && item.approval && <ApprovalActions requestId={item.approval.requestId} tool={item.name} />}
-      {open && item.output && <pre className="og-chat__tool-output selectable">{item.output}</pre>}
-    </div>
-  )
-}
-
-/** A call asked about before it has been reported as started. */
-function ApprovalItem({ item }: { item: Extract<AgentTranscriptItem, { kind: 'approval' }> }) {
-  return (
-    <div className={cx('og-chat__tool', item.answer === 'pending' && 'og-chat__tool--waiting')} data-testid="chat-tool">
-      <div className="og-chat__tool-head">
-        <CircleHelp className="og-btn__icon" aria-hidden />
-        <span className="og-chat__tool-name">{item.tool}</span>
-        <span className="og-chat__tool-summary">{item.summary}</span>
-        {item.answer !== 'pending' && <span className={cx('og-chat__tool-answer', `og-chat__tool-answer--${item.answer}`)}>{ANSWERED[item.answer]}</span>}
-      </div>
-      {item.answer === 'pending' && <ApprovalActions requestId={item.requestId} tool={item.tool} />}
-    </div>
-  )
-}
+const answerChatApproval = (requestId: string, choice: 'once' | 'always' | 'deny') => api.chat.answer(requestId, choice)
 
 function Item({
   item,
@@ -388,25 +166,7 @@ function Item({
     case 'assistant': {
       return (
         <div className="og-chat__assistant selectable" data-testid="chat-assistant">
-          {showThinking && (
-            <details className={cx('og-chat__thinking', item.thinkingActive && 'og-chat__thinking--active')} data-testid="chat-thinking">
-              <summary className="og-chat__thinking-head">
-                <ChevronRight className="og-chat__chevron" aria-hidden />
-                {item.thinkingActive && <LoaderCircle className="og-btn__icon og-chat__spin og-chat__active-icon" aria-hidden />}
-                <span className="og-chat__thinking-label">{item.thinkingActive ? 'Thinking…' : 'Thinking'}</span>
-                {item.thinkingActive ? (
-                  <ElapsedTimer since={item.thinkingStartedAt} baseMs={item.thinkingDurationMs} testId="chat-thinking-timer" />
-                ) : (
-                  item.thinkingDurationMs !== undefined && (
-                    <span className="og-chat__timer" data-testid="chat-thinking-timer">
-                      {formatElapsed(item.thinkingDurationMs)}
-                    </span>
-                  )
-                )}
-              </summary>
-              {item.thinking && <div className="selectable">{item.thinking}</div>}
-            </details>
-          )}
+          {showThinking && <ThinkingBlock item={item} />}
           {item.text && <MarkdownView source={item.text} path="" repoPath={repoPath} onOpenFile={openFile} copyCodeBlocks />}
           {item.error && <div className="og-chat__error selectable">{item.error}</div>}
           {/* The button waits for the reply to finish: mid-stream there is only partial text, and it would sit on the activity line. */}
@@ -415,9 +175,9 @@ function Item({
       )
     }
     case 'tool':
-      return <ToolItem item={item} />
+      return <ToolItem item={item} onAnswer={answerChatApproval} />
     case 'approval':
-      return <ApprovalItem item={item} />
+      return <ApprovalItem item={item} onAnswer={answerChatApproval} />
     case 'notice':
       return <div className={cx('og-chat__notice', item.tone === 'error' && 'og-chat__notice--error')}>{item.text}</div>
   }
@@ -830,7 +590,7 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
     if (deltaY < 0) updatePinned(false)
   }
 
-  const activity = activeStatus(transcript)
+  const activity = activeTranscriptStatus(transcript)
   const openMessageImagePreview = (items: ImagePreviewItem[], index: number) => setImagePreview({ kind: 'message', items, index })
   const pendingPreviewItems: ImagePreviewItem[] = attached
     .filter((item): item is Pending & { preview: string } => Boolean(item.preview))
@@ -1548,13 +1308,7 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
                     visibleTranscriptItems(transcript.items, chatMinimalView).map(({ item, index, showThinking }) => (
                       <Item key={index} item={item} showThinking={showThinking} repoPath={repoPath} openFile={openFile} onPreviewImage={openMessageImagePreview} />
                     ))}
-                  {activity && (
-                    <div className="og-chat__activity" role="status" data-testid="chat-activity">
-                      <LoaderCircle className="og-btn__icon og-chat__spin og-chat__active-icon" aria-hidden />
-                      <span className="og-chat__activity-label">{activity.label}</span>
-                      <ElapsedTimer since={activity.since} testId="chat-activity-timer" />
-                    </div>
-                  )}
+                  {activity && <TranscriptActivity label={activity.label} since={activity.since} />}
                 </div>
                 {!pinned && (
                   <button

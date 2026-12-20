@@ -28,6 +28,7 @@ import { RepoManager } from './repos'
 import { createLiveServerApi } from './liveServer'
 import { createTerminalApi } from './terminal'
 import { createAgentChatApi } from './agentChat'
+import { createBotsApi } from './bots'
 import { createPiBackend } from './piBackend'
 import { broadcast, registerApi } from './rpc'
 import { recordActivityError, setExtendedActivityLog } from './activity'
@@ -111,6 +112,13 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     resolveMainCheckout: (cwd) => repos.resolveMainCheckout(cwd),
     emitEvent: broadcast,
   })
+  const bots = createBotsApi({
+    backend: aiBackend,
+    dataDir: () => activeProfileDataDir(),
+    initialAccess: initialSettings.agents.chatAccess,
+    initialSettings: initialSettings.ai,
+    emitEvent: broadcast,
+  })
   let updaterRef: UpdaterHandle | null = null
   const app = createAppApi({
     repos,
@@ -121,6 +129,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
       setExtendedActivityLog(settings.extendedActivityLog)
       applyZoom(settings.zoom)
       chat.setAccess(settings.agents.chatAccess)
+      bots.setDefaultAccess(settings.agents.chatAccess)
       liveServer.setPreferredPort(settings.liveServerUsePreferredPort ? LIVE_SERVER_PREFERRED_PORT : undefined)
       updaterRef?.setOneClickUpdates(settings.previewFeatures.oneClickUpdates)
       broadcast('settings:changed', settings)
@@ -179,6 +188,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
         if (patch.ai !== undefined) {
           await aiBackend.syncSettings(settings.ai)
           await chat.syncSettings(settings.ai)
+          await bots.syncSettings(settings.ai)
         }
         return settings
       },
@@ -201,9 +211,20 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
       onAccountChanged: (account) => broadcast('jira:account', { account }),
     }),
     trello: createTrelloApi(),
-    ai: createAiApi({ backend: aiBackend, loadSettings, saveSettings }),
+    ai: (() => {
+      const aiApi = createAiApi({ backend: aiBackend, loadSettings, saveSettings })
+      return {
+        ...aiApi,
+        updateSettings: async (nextAi) => {
+          await aiApi.updateSettings(nextAi)
+          await chat.syncSettings(nextAi)
+          await bots.syncSettings(nextAi)
+        },
+      }
+    })(),
     terminal: terminal.api,
     chat: chat.api,
+    bots: bots.api,
     liveServer: liveServer.api,
   }
 
@@ -228,6 +249,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
       terminal.shutdown()
       liveServer.shutdown()
       chat.shutdown()
+      bots.shutdown()
       aiBackend.shutdown()
       repos.close()
     },

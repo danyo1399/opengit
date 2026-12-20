@@ -34,9 +34,13 @@ const DEFAULT_TASK_TIMEOUT_MS = 180_000
 const DEFAULT_MAX_TOOL_CALLS = 50
 const READ_ONLY_TASK_TOOLS = ['read', 'grep', 'find', 'ls', 'git'] as const
 const READ_ONLY_TASK_TOOL_SET: ReadonlySet<string> = new Set(READ_ONLY_TASK_TOOLS)
+const READ_ONLY_NON_GIT_TOOLS = ['read', 'grep', 'find', 'ls'] as const
+const READ_ONLY_NON_GIT_TOOL_SET: ReadonlySet<string> = new Set(READ_ONLY_NON_GIT_TOOLS)
 const CODING_CHAT_TOOLS = ['read', 'bash', 'edit', 'write'] as const
 const READ_ONLY_CHAT_PROMPT =
   'Read-only mode is active. You only have read-only inspection tools (read, grep, find, ls, git) and cannot modify files, write code to disk, or run shell commands. Answer questions, explain code, or outline plans without attempting to edit files or run commands.'
+const READ_ONLY_NO_GIT_CHAT_PROMPT =
+  'Read-only mode is active. You only have read-only inspection tools (read, grep, find, ls) and cannot modify files, write code to disk, or run shell commands. Answer questions, explain code, or outline plans without attempting to edit files or run commands.'
 
 /** Well-known providers listed first in the Preferences picker. */
 const FEATURED_PROVIDERS: readonly string[] = [
@@ -672,17 +676,27 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
     const agentDir = options.agentDir()
 
     let readOnly = Boolean(sessionOptions.readOnly)
+    const includeGitTool = sessionOptions.includeGitTool !== false
+    const readOnlyTools = includeGitTool ? READ_ONLY_TASK_TOOLS : READ_ONLY_NON_GIT_TOOLS
+    const readOnlyToolSet = includeGitTool ? READ_ONLY_TASK_TOOL_SET : READ_ONLY_NON_GIT_TOOL_SET
+    const readOnlyPrompt = includeGitTool ? READ_ONLY_CHAT_PROMPT : READ_ONLY_NO_GIT_CHAT_PROMPT
+    let personaPrompt = sessionOptions.personaPrompt?.trim() ?? ''
 
     const approvalsExtension: ExtensionFactory = (agentExt) => {
       agentExt.on('before_agent_start', (event) => {
+        if (personaPrompt) {
+          event.systemPromptOptions.sections.bot_persona = personaPrompt
+        } else {
+          delete event.systemPromptOptions.sections.bot_persona
+        }
         if (readOnly) {
-          event.systemPromptOptions.sections.read_only = READ_ONLY_CHAT_PROMPT
+          event.systemPromptOptions.sections.read_only = readOnlyPrompt
         } else {
           delete event.systemPromptOptions.sections.read_only
         }
       })
       agentExt.on('tool_call', async (event) => {
-        if (readOnly && !READ_ONLY_TASK_TOOL_SET.has(event.toolName)) {
+        if (readOnly && !readOnlyToolSet.has(event.toolName)) {
           return { block: true, reason: `Tool "${event.toolName}" is not available in read-only mode.` }
         }
         return sessionOptions.beforeToolCall({
@@ -705,6 +719,7 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
       noSkills: true,
       noPromptTemplates: true,
       noThemes: true,
+      ...(sessionOptions.noContextFiles ? { noContextFiles: true } : {}),
       ...(customAppendPrompt ? { appendSystemPromptOverride: (base: string[]) => [...base, customAppendPrompt] } : {}),
       packageCommandOutput: 'capture',
     })
@@ -740,7 +755,7 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
       sessionManager = sdk.SessionManager.inMemory(sessionOptions.cwd)
     }
 
-    const gitTool = createReadOnlyGitTool(sessionOptions.cwd, sdk.truncateHead)
+    const customTools = includeGitTool ? [createReadOnlyGitTool(sessionOptions.cwd, sdk.truncateHead)] : []
     const initialModel = resolveRawModel(runtime, sessionOptions.preferredModel ?? configuredChatModel(), true)
     let desiredReasoningEffort: AiReasoningEffort = sessionOptions.reasoningEffort ?? configuredChatReasoningEffort()
     const explicitInitialThinking =
@@ -753,7 +768,7 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
         cwd: sessionOptions.cwd,
         agentDir,
         modelRuntime: runtime,
-        customTools: [gitTool],
+        ...(customTools.length > 0 ? { customTools } : {}),
         settingsManager,
         resourceLoader,
         ...(initialModel ? { model: initialModel as never } : {}),
@@ -774,7 +789,7 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
 
     const applyToolMode = (nextReadOnly: boolean): void => {
       readOnly = nextReadOnly
-      agent.setActiveToolsByName(nextReadOnly ? [...READ_ONLY_TASK_TOOLS] : [...CODING_CHAT_TOOLS])
+      agent.setActiveToolsByName(nextReadOnly ? [...readOnlyTools] : [...CODING_CHAT_TOOLS])
     }
     applyToolMode(readOnly)
 
@@ -909,6 +924,9 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
       setReadOnly(nextReadOnly) {
         if (readOnly === nextReadOnly) return
         applyToolMode(nextReadOnly)
+      },
+      setPersonaPrompt(nextPrompt) {
+        personaPrompt = nextPrompt.trim()
       },
       dispose() {
         agent.dispose()

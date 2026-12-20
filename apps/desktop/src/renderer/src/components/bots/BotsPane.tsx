@@ -1,0 +1,824 @@
+/**
+ * Right-side Bots pane: profile-scoped list of persistent AI assistants and
+ * Teams/WhatsApp-style chat view with quote replies and shared transcript items.
+ */
+import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react'
+import {
+  ArrowDown,
+  ArrowLeft,
+  BotMessageSquare,
+  FolderOpen,
+  LoaderCircle,
+  Pencil,
+  Plus,
+  Reply,
+  Send,
+  Settings,
+  Square,
+  Trash2,
+  X,
+} from 'lucide-react'
+import {
+  formatSessionRelativeTime,
+  type AgentModelInfo,
+  type AgentTranscriptItem,
+  type MessageQuote,
+} from '@shared/agentChat'
+import {
+  botAvatarColor,
+  botInitials,
+  formatBotMessageTime,
+  makeQuoteExcerpt,
+  type BotSummary,
+} from '@shared/bots'
+import {
+  AI_REASONING_EFFORT_LABELS,
+  clampReasoningEffort,
+  modelReasoningLevels,
+  modelRefKey,
+  parseModelRefKey,
+  validReasoningEffort,
+} from '@shared/settings'
+import { api } from '@renderer/api/client'
+import { useApp } from '@renderer/state/appStore'
+import { useBots } from '@renderer/state/botStore'
+import { openContextMenu, type MenuItem } from '@renderer/state/uiStore'
+import { Button, IconButton } from '@renderer/ui/Button'
+import { EmptyState, SegmentedControl } from '@renderer/ui/Misc'
+import { MarkdownView } from '@renderer/components/code/MarkdownView'
+import {
+  ApprovalItem,
+  Attachments,
+  CopyButton,
+  ThinkingBlock,
+  ToolItem,
+  TranscriptActivity,
+  activeTranscriptStatus,
+} from '@renderer/components/chat/ChatTranscriptItems'
+import { cx } from '@renderer/util/cx'
+import { joinPath } from '@renderer/util/paths'
+import { confirmDeleteBot, openCreateBotDialog, openEditBotDialog } from './botDialogs'
+import '../../styles/agentChat.css'
+import '../../styles/bots.css'
+
+/** Circular initials avatar for a bot, with an optional busy/approval indicator badge. */
+function BotAvatar({
+  bot,
+  size = 'md',
+}: {
+  bot: Pick<BotSummary, 'id' | 'name' | 'busy' | 'waitingApproval'>
+  size?: 'sm' | 'md' | 'lg'
+}) {
+  return (
+    <span
+      className={cx('og-bot-avatar', `og-bot-avatar--${size}`)}
+      style={{ '--og-bot-avatar-bg': botAvatarColor(bot.id) } as React.CSSProperties}
+      aria-hidden
+    >
+      <span className="og-bot-avatar__initials">{botInitials(bot.name)}</span>
+      {bot.busy && (
+        <span className="og-bot-avatar__status og-bot-avatar__status--busy" data-testid="bot-working-indicator">
+          <LoaderCircle className="og-chat__spin" />
+        </span>
+      )}
+      {!bot.busy && bot.waitingApproval && (
+        <span className="og-bot-avatar__status og-bot-avatar__status--waiting" data-testid="bot-waiting-indicator" />
+      )}
+    </span>
+  )
+}
+
+function QuoteBlock({
+  quote,
+  botName,
+  onJump,
+}: {
+  quote: MessageQuote
+  botName: string
+  onJump?: (messageId: string) => void
+}) {
+  const authorLabel = quote.author === 'user' ? 'You' : botName
+  return (
+    <button
+      type="button"
+      className="og-bots__quote-block"
+      data-testid="bot-message-quote"
+      data-quote-message-id={quote.messageId}
+      data-quote-author={quote.author}
+      onClick={() => onJump?.(quote.messageId)}
+    >
+      <span className="og-bots__quote-author">{authorLabel}</span>
+      <span className="og-bots__quote-excerpt">{quote.excerpt}</span>
+    </button>
+  )
+}
+
+function BotBubbleItem({
+  item,
+  bot,
+  onQuote,
+  onJumpToMessage,
+  onAnswerApproval,
+  highlightedId,
+}: {
+  item: AgentTranscriptItem
+  bot: BotSummary
+  onQuote: (quote: MessageQuote) => void
+  onJumpToMessage: (messageId: string) => void
+  onAnswerApproval: (requestId: string, answer: 'once' | 'always' | 'deny') => Promise<void>
+  highlightedId: string | null
+}) {
+  switch (item.kind) {
+    case 'user': {
+      const canQuote = Boolean(item.id && item.text.trim())
+      const highlighted = Boolean(item.id && highlightedId === item.id)
+      return (
+        <div
+          className={cx('og-bots__row og-bots__row--user', highlighted && 'og-bots__row--highlight')}
+          data-testid="bot-message-user"
+          data-message-id={item.id ?? ''}
+        >
+          <div className="og-bots__bubble og-bots__bubble--user selectable">
+            {item.quote && <QuoteBlock quote={item.quote} botName={bot.name} onJump={onJumpToMessage} />}
+            {item.attachments?.length ? <Attachments items={item.attachments} /> : null}
+            {item.text && <div className="og-bots__bubble-text">{item.text}</div>}
+            {item.at !== undefined && (
+              <div className="og-bots__bubble-meta">
+                <time className="og-bots__timestamp" data-testid="bot-message-time">
+                  {formatBotMessageTime(item.at)}
+                </time>
+              </div>
+            )}
+            <div className="og-bots__bubble-actions">
+              {canQuote && (
+                <button
+                  type="button"
+                  className="og-bots__action-btn"
+                  aria-label="Quote message"
+                  data-tip="Quote message"
+                  data-testid="bot-quote-btn"
+                  onClick={() =>
+                    onQuote({
+                      messageId: item.id!,
+                      author: 'user',
+                      excerpt: makeQuoteExcerpt(item.text),
+                    })
+                  }
+                >
+                  <Reply className="og-btn__icon" aria-hidden />
+                </button>
+              )}
+              {item.text.trim() && <CopyButton text={item.text} className="og-bots__action-copy" testId="bot-copy-btn" />}
+            </div>
+          </div>
+        </div>
+      )
+    }
+    case 'assistant': {
+      const showThinking = Boolean(item.thinking || item.thinkingActive)
+      const canQuote = Boolean(!item.streaming && item.id && item.text.trim())
+      const highlighted = Boolean(item.id && highlightedId === item.id)
+      return (
+        <div
+          className={cx('og-bots__row og-bots__row--bot', highlighted && 'og-bots__row--highlight')}
+          data-testid="bot-message-assistant"
+          data-message-id={item.id ?? ''}
+        >
+          <BotAvatar bot={{ id: bot.id, name: bot.name, busy: false, waitingApproval: false }} size="sm" />
+          <div className="og-bots__bubble og-bots__bubble--bot selectable">
+            {showThinking && <ThinkingBlock item={item} testIdPrefix="bot" />}
+            {item.text && (
+              <MarkdownView
+                source={item.text}
+                path=""
+                repoPath={bot.homeDir}
+                onOpenFile={(rel) => void api.app.openPath(joinPath(bot.homeDir, rel))}
+                copyCodeBlocks
+              />
+            )}
+            {item.error && <div className="og-chat__error selectable">{item.error}</div>}
+            {item.at !== undefined && !item.streaming && (
+              <div className="og-bots__bubble-meta">
+                <time className="og-bots__timestamp" data-testid="bot-message-time">
+                  {formatBotMessageTime(item.at)}
+                </time>
+              </div>
+            )}
+            {!item.streaming && (canQuote || item.text.trim()) && (
+              <div className="og-bots__bubble-actions">
+                {canQuote && (
+                  <button
+                    type="button"
+                    className="og-bots__action-btn"
+                    aria-label="Quote message"
+                    data-tip="Quote message"
+                    data-testid="bot-quote-btn"
+                    onClick={() =>
+                      onQuote({
+                        messageId: item.id!,
+                        author: 'bot',
+                        excerpt: makeQuoteExcerpt(item.text),
+                      })
+                    }
+                  >
+                    <Reply className="og-btn__icon" aria-hidden />
+                  </button>
+                )}
+                {item.text.trim() && <CopyButton text={item.text} className="og-bots__action-copy" testId="bot-copy-btn" />}
+              </div>
+            )}
+          </div>
+        </div>
+      )
+    }
+    case 'tool':
+      return <ToolItem item={item} onAnswer={onAnswerApproval} testIdPrefix="bot" />
+    case 'approval':
+      return <ApprovalItem item={item} onAnswer={onAnswerApproval} testIdPrefix="bot" />
+    case 'notice':
+      return <div className={cx('og-chat__notice', item.tone === 'error' && 'og-chat__notice--error')}>{item.text}</div>
+  }
+}
+
+function BotListView({ onClose }: { onClose: () => void }) {
+  const bots = useBots((state) => state.bots)
+  const loaded = useBots((state) => state.loaded)
+  const error = useBots((state) => state.error)
+  const { openBot } = useBots.getState()
+  const showPreferences = useApp((state) => state.showPreferences)
+
+  const openBotContextMenu = (event: ReactMouseEvent, bot: BotSummary) => {
+    event.preventDefault()
+    const items: MenuItem[] = [
+      { label: 'Open chat', onSelect: () => void openBot(bot.id) },
+      { label: 'Edit bot…', icon: <Pencil />, onSelect: () => void openEditBotDialog(bot) },
+      { label: 'Show home folder', icon: <FolderOpen />, onSelect: () => void api.app.showItemInFolder(bot.homeDir) },
+      { type: 'separator' },
+      { label: 'Delete bot…', icon: <Trash2 />, danger: true, onSelect: () => void confirmDeleteBot(bot) },
+    ]
+    openContextMenu(event, items)
+  }
+
+  return (
+    <div className="og-side og-side--right og-bots" data-testid="bots-pane">
+      <header className="og-bots__header">
+        <span className="og-bots__title">
+          <BotMessageSquare className="og-btn__icon" aria-hidden />
+          Bots
+        </span>
+        <div className="og-bots__header-actions">
+          <Button
+            size="sm"
+            variant="primary"
+            icon={Plus}
+            onClick={() => void openCreateBotDialog()}
+            data-testid="bots-new"
+          >
+            New bot
+          </Button>
+          <IconButton
+            icon={Settings}
+            label="AI settings"
+            tip="Configure AI providers and models"
+            size="sm"
+            onClick={() => showPreferences('ai')}
+            data-testid="bots-settings"
+          />
+          <IconButton icon={X} label="Close bots" tip="Close bots" size="sm" onClick={onClose} data-testid="bots-close" />
+        </div>
+      </header>
+
+      <div className="og-bots__list-body">
+        {error && <div className="og-chat__notice og-chat__notice--error">{error}</div>}
+        {!loaded ? (
+          <EmptyState title="Loading bots…" />
+        ) : bots.length === 0 ? (
+          <EmptyState
+            title="No bots yet"
+            actions={
+              <Button variant="primary" size="sm" icon={Plus} onClick={() => void openCreateBotDialog()} data-testid="bots-empty-new">
+                New bot
+              </Button>
+            }
+          >
+            Create a persistent AI assistant for this profile. Each bot keeps its own instructions, home folder, and conversation history.
+          </EmptyState>
+        ) : (
+          <ul className="og-bots__list" data-testid="bots-list">
+            {bots.map((bot) => {
+              const preview = bot.waitingApproval
+                ? 'Waiting for approval…'
+                : bot.busy
+                  ? 'Working…'
+                  : bot.lastMessage || 'No messages yet'
+              const timestamp = bot.lastMessageAt ?? bot.createdAt
+              return (
+                <li
+                  key={bot.id}
+                  className="og-bots__list-item"
+                  data-testid="bot-row"
+                  data-bot-id={bot.id}
+                  data-busy={bot.busy ? 'true' : 'false'}
+                  onContextMenu={(event) => openBotContextMenu(event, bot)}
+                >
+                  <button
+                    type="button"
+                    className={cx('og-bots__row-btn', bot.unread > 0 && 'og-bots__row-btn--unread')}
+                    onClick={() => void openBot(bot.id)}
+                  >
+                    <BotAvatar bot={bot} size="md" />
+                    <span className="og-bots__row-content">
+                      <span className="og-bots__row-top">
+                        <span className="og-bots__row-name">{bot.name}</span>
+                        <span className="og-bots__row-time">{formatSessionRelativeTime(timestamp)}</span>
+                      </span>
+                      <span className="og-bots__row-bottom">
+                        <span className={cx('og-bots__row-preview', (bot.busy || bot.waitingApproval) && 'og-bots__row-preview--active')}>
+                          {preview}
+                        </span>
+                        {bot.unread > 0 && (
+                          <span
+                            className="og-bots__unread-dot"
+                            data-testid="bot-unread-dot"
+                            aria-label={`${bot.unread} unread`}
+                          />
+                        )}
+                      </span>
+                    </span>
+                  </button>
+                  <div className="og-bots__row-hover-actions">
+                    <IconButton
+                      icon={Pencil}
+                      label={`Edit ${bot.name}`}
+                      tip="Edit bot"
+                      size="sm"
+                      onClick={(event) => {
+                        event.stopPropagation()
+                        void openEditBotDialog(bot)
+                      }}
+                    />
+                    <IconButton
+                      icon={Trash2}
+                      label={`Delete ${bot.name}`}
+                      tip="Delete bot"
+                      size="sm"
+                      onClick={(event) => {
+                        event.stopPropagation()
+                        void confirmDeleteBot(bot)
+                      }}
+                    />
+                  </div>
+                </li>
+              )
+            })}
+          </ul>
+        )}
+      </div>
+    </div>
+  )
+}
+
+function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void }) {
+  const models = useBots((state) => state.models)
+  const defaultModel = useBots((state) => state.defaultModel)
+  const defaultReasoningEffort = useBots((state) => state.defaultReasoningEffort)
+  const transcript = useBots((state) => state.transcripts[bot.id] ?? null)
+  const botModel = useBots((state) => (bot.id in state.botModels ? state.botModels[bot.id] : bot.resolvedModel))
+  const botReasoning = useBots((state) => state.botReasoningEfforts[bot.id])
+  const loadingBotId = useBots((state) => state.loadingBotId)
+  const pendingQuote = useBots((state) => state.pendingQuotes[bot.id] ?? null)
+  const draft = useBots((state) => state.drafts[bot.id] ?? '')
+  const {
+    showList,
+    sendPrompt,
+    abortBot,
+    setBotModel,
+    setBotReasoningEffort,
+    setBotAccess,
+    answerApproval,
+    setPendingQuote,
+    setDraft,
+  } = useBots.getState()
+  const showPreferences = useApp((state) => state.showPreferences)
+
+  const [pinned, setPinned] = useState(true)
+  const [highlightedId, setHighlightedId] = useState<string | null>(null)
+  const scrollerRef = useRef<HTMLDivElement>(null)
+  const inputRef = useRef<HTMLTextAreaElement>(null)
+  const pinnedRef = useRef(true)
+  const lastScrollTop = useRef(0)
+  const highlightTimerRef = useRef<number | null>(null)
+
+  useEffect(
+    () => () => {
+      if (highlightTimerRef.current !== null) window.clearTimeout(highlightTimerRef.current)
+    },
+    [],
+  )
+
+  const updatePinned = (next: boolean) => {
+    if (pinnedRef.current === next) return
+    pinnedRef.current = next
+    setPinned(next)
+  }
+
+  const scrollToBottom = () => {
+    updatePinned(true)
+    const el = scrollerRef.current
+    if (!el) return
+    el.scrollTop = el.scrollHeight
+    lastScrollTop.current = el.scrollTop
+  }
+
+  useLayoutEffect(() => {
+    const el = scrollerRef.current
+    if (!el) return
+    if (pinnedRef.current) {
+      el.scrollTop = el.scrollHeight
+      lastScrollTop.current = el.scrollTop
+      return
+    }
+    if (el.scrollHeight - el.scrollTop - el.clientHeight <= 4) {
+      updatePinned(true)
+      lastScrollTop.current = el.scrollTop
+    }
+  }, [transcript])
+
+  const syncInputHeight = () => {
+    const el = inputRef.current
+    if (!el) return
+    const style = getComputedStyle(el)
+    const borderY = (parseFloat(style.borderTopWidth) || 0) + (parseFloat(style.borderBottomWidth) || 0)
+    const parsedMax = parseFloat(style.maxHeight)
+    const maxHeight = Number.isFinite(parsedMax) ? parsedMax : Number.POSITIVE_INFINITY
+    el.style.height = 'auto'
+    const contentHeight = el.scrollHeight + borderY
+    const nextHeight = Math.min(contentHeight, maxHeight)
+    el.style.height = `${nextHeight}px`
+    el.style.overflowY = contentHeight > maxHeight + 1 ? 'auto' : 'hidden'
+  }
+
+  useLayoutEffect(() => {
+    syncInputHeight()
+  }, [draft, pendingQuote])
+
+  useEffect(() => {
+    requestAnimationFrame(() => inputRef.current?.focus())
+  }, [bot.id])
+
+  const handleScroll = () => {
+    const el = scrollerRef.current
+    if (!el) return
+    const distance = el.scrollHeight - el.scrollTop - el.clientHeight
+    const delta = el.scrollTop - lastScrollTop.current
+    lastScrollTop.current = el.scrollTop
+    if (delta < 0 && distance > 4) updatePinned(false)
+    else if (delta > 0 && distance <= 24) updatePinned(true)
+    else if (distance <= 4) updatePinned(true)
+  }
+
+  const handleQuote = (quote: MessageQuote) => {
+    setPendingQuote(bot.id, quote)
+    requestAnimationFrame(() => inputRef.current?.focus())
+  }
+
+  const jumpToMessage = (messageId: string) => {
+    const container = scrollerRef.current
+    if (!container) return
+    const escaped = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(messageId) : messageId.replace(/"/g, '\\"')
+    const target = container.querySelector<HTMLElement>(`[data-message-id="${escaped}"]`)
+    if (!target) return
+    target.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    setHighlightedId(messageId)
+    if (highlightTimerRef.current !== null) window.clearTimeout(highlightTimerRef.current)
+    highlightTimerRef.current = window.setTimeout(() => setHighlightedId(null), 1500)
+  }
+
+  const openTranscriptContextMenu = (event: ReactMouseEvent<HTMLDivElement>) => {
+    const selected = window.getSelection()?.toString() ?? ''
+    const rowEl = event.target instanceof Element ? event.target.closest<HTMLElement>('[data-message-id]') : null
+    const messageId = rowEl?.dataset.messageId ?? ''
+    const isUser = rowEl?.dataset.testid === 'bot-message-user'
+    const isBot = rowEl?.dataset.testid === 'bot-message-assistant'
+    const matchedItem =
+      messageId && transcript
+        ? transcript.items.find(
+            (item): item is Extract<AgentTranscriptItem, { kind: 'user' | 'assistant' }> =>
+              (item.kind === 'user' || item.kind === 'assistant') && item.id === messageId,
+          )
+        : undefined
+    const messageText = matchedItem?.text.trim() ?? ''
+    if (!selected && !messageText) return
+    const items: MenuItem[] = [{ label: 'Copy', disabled: !selected, onSelect: () => void navigator.clipboard.writeText(selected) }]
+    if (messageText) {
+      items.push({ label: 'Copy message', onSelect: () => void navigator.clipboard.writeText(messageText) })
+      if ((isUser || isBot) && messageId) {
+        items.push({
+          label: 'Quote message',
+          icon: <Reply />,
+          onSelect: () =>
+            handleQuote({
+              messageId,
+              author: isUser ? 'user' : 'bot',
+              excerpt: makeQuoteExcerpt(messageText),
+            }),
+        })
+      }
+    }
+    openContextMenu(event, items)
+  }
+
+  const effectiveModel = botModel ?? defaultModel
+  const supportedEfforts = modelReasoningLevels(effectiveModel)
+  const activeReasoning = clampReasoningEffort(
+    botReasoning ?? bot.reasoningEffort ?? defaultReasoningEffort,
+    supportedEfforts,
+  )
+  const busy = transcript?.busy ?? bot.busy
+  const activity = activeTranscriptStatus(transcript)
+  const canSend = Boolean(effectiveModel && draft.trim() && !busy)
+
+  const providers = new Map<string, { label: string; models: AgentModelInfo[] }>()
+  for (const model of models) {
+    const group = providers.get(model.provider) ?? { label: model.providerName || model.provider, models: [] }
+    group.models.push(model)
+    providers.set(model.provider, group)
+  }
+  const selectedModelValue = bot.model ? modelRefKey(bot.model) : ''
+  const overrideMissingFromList = Boolean(
+    bot.model && !models.some((m) => m.provider === bot.model!.provider && m.id === bot.model!.id),
+  )
+
+  const handleSend = () => {
+    if (!canSend) return
+    scrollToBottom()
+    void sendPrompt(bot.id, draft)
+  }
+
+  return (
+    <div className="og-side og-side--right og-bots" data-testid="bots-pane">
+      <header className="og-bots__header">
+        <IconButton
+          icon={ArrowLeft}
+          label="Back to bots"
+          tip="Back to bots list"
+          size="sm"
+          onClick={showList}
+          data-testid="bot-back"
+        />
+        <BotAvatar bot={bot} size="sm" />
+        <span className="og-bots__title" data-testid="bot-chat-title">
+          {bot.name}
+        </span>
+        <div className="og-bots__header-actions">
+          <IconButton
+            icon={Pencil}
+            label="Edit bot"
+            tip="Edit bot name, instructions, or model"
+            size="sm"
+            onClick={() => void openEditBotDialog(bot)}
+            data-testid="bot-edit"
+          />
+          <IconButton
+            icon={FolderOpen}
+            label="Show bot home folder"
+            tip={`Show home folder\n${bot.homeDir}`}
+            size="sm"
+            onClick={() => void api.app.showItemInFolder(bot.homeDir)}
+            data-testid="bot-open-folder"
+          />
+          <IconButton
+            icon={Trash2}
+            label="Delete bot"
+            tip="Delete bot"
+            size="sm"
+            onClick={() => void confirmDeleteBot(bot)}
+            data-testid="bot-delete"
+          />
+          <IconButton icon={X} label="Close bots" tip="Close bots" size="sm" onClick={onClose} data-testid="bots-close" />
+        </div>
+      </header>
+
+      <div className="og-chat__controls">
+        <select
+          className="og-chat__model"
+          aria-label="Bot model"
+          data-testid="bot-model"
+          value={selectedModelValue}
+          disabled={busy || models.length === 0}
+          onChange={(event) => {
+            const raw = event.target.value
+            void setBotModel(bot.id, raw ? parseModelRefKey(raw) : null)
+          }}
+        >
+          <option value="">
+            {defaultModel ? `App default (${defaultModel.name})` : 'No model configured'}
+          </option>
+          {overrideMissingFromList && bot.model && (
+            <option value={modelRefKey(bot.model)}>
+              {`${bot.model.provider}/${bot.model.id} (unavailable)`}
+            </option>
+          )}
+          {[...providers].map(([providerId, group]) => (
+            <optgroup key={providerId} label={group.label}>
+              {group.models.map((model) => (
+                <option key={modelRefKey(model)} value={modelRefKey(model)}>
+                  {model.name}
+                </option>
+              ))}
+            </optgroup>
+          ))}
+        </select>
+
+        {effectiveModel?.reasoning && (
+          <select
+            className="og-chat__reasoning"
+            aria-label="Bot reasoning effort"
+            data-testid="bot-reasoning"
+            data-tip="Reasoning effort for this bot"
+            value={activeReasoning}
+            disabled={busy || supportedEfforts.length <= 1}
+            onChange={(event) => {
+              const next = validReasoningEffort(event.target.value)
+              if (next) void setBotReasoningEffort(bot.id, next)
+            }}
+          >
+            {supportedEfforts.map((level) => (
+              <option key={level} value={level}>
+                {`Reasoning: ${AI_REASONING_EFFORT_LABELS[level]}`}
+              </option>
+            ))}
+          </select>
+        )}
+
+        <SegmentedControl
+          label="Bot tool access"
+          className={cx(
+            'og-chat__access',
+            bot.accessMode === 'full' && 'og-chat__access--full',
+            bot.accessMode === 'readonly' && 'og-chat__access--readonly',
+          )}
+          value={bot.accessMode}
+          onChange={(next) => void setBotAccess(bot.id, next)}
+          options={[
+            { value: 'readonly', label: 'Read-only', tip: 'Only read files and search; no edits or shell commands' },
+            { value: 'ask', label: 'Ask', tip: 'Ask before running commands or editing files' },
+            { value: 'full', label: 'Full access', tip: 'Run commands and edits without asking' },
+          ]}
+        />
+      </div>
+
+      <div className="og-chat__body">
+        <div className="og-chat__transcript-wrap">
+          <div
+            ref={scrollerRef}
+            className="og-chat__transcript og-bots__transcript"
+            data-testid="bot-transcript"
+            onScroll={handleScroll}
+            onWheel={(event) => {
+              const el = scrollerRef.current
+              if (el && el.scrollHeight > el.clientHeight && event.deltaY < 0) updatePinned(false)
+            }}
+            onContextMenu={openTranscriptContextMenu}
+          >
+            {loadingBotId === bot.id && !transcript ? (
+              <EmptyState title={`Opening ${bot.name}…`} />
+            ) : !effectiveModel && (!transcript || transcript.items.length === 0) ? (
+              <EmptyState
+                title="No AI model configured"
+                actions={
+                  <Button variant="primary" size="sm" onClick={() => showPreferences('ai')} data-testid="bots-configure-ai">
+                    Configure AI…
+                  </Button>
+                }
+              >
+                Add an AI provider and model in Preferences to start chatting with {bot.name}.
+              </EmptyState>
+            ) : !transcript || transcript.items.length === 0 ? (
+              <div className="og-bots__intro">
+                <BotAvatar bot={bot} size="lg" />
+                <div className="og-bots__intro-name">{bot.name}</div>
+                {bot.instructions.trim() && (
+                  <p className="og-bots__intro-instructions">{bot.instructions.trim()}</p>
+                )}
+                <p className="og-bots__intro-hint">
+                  Send a message to start this conversation. Home folder: <code>{bot.homeDir}</code>
+                </p>
+              </div>
+            ) : null}
+
+            {transcript?.items.map((item, index) => (
+              <BotBubbleItem
+                key={item.kind === 'user' || item.kind === 'assistant' ? (item.id ?? `${item.kind}-${index}`) : `${item.kind}-${index}`}
+                item={item}
+                bot={bot}
+                onQuote={handleQuote}
+                onJumpToMessage={jumpToMessage}
+                onAnswerApproval={answerApproval}
+                highlightedId={highlightedId}
+              />
+            ))}
+
+            {activity && <TranscriptActivity label={activity.label} since={activity.since} testIdPrefix="bot" />}
+          </div>
+
+          {!pinned && (
+            <button
+              type="button"
+              className="og-chat__jump"
+              aria-label="Scroll to latest"
+              title="Scroll to latest"
+              data-testid="bot-scroll-bottom"
+              onClick={scrollToBottom}
+            >
+              <ArrowDown className="og-btn__icon" aria-hidden />
+            </button>
+          )}
+        </div>
+
+        <div className="og-chat__composer og-bots__composer" data-testid="bot-composer">
+          {pendingQuote && (
+            <div className="og-bots__composer-quote" data-testid="bot-composer-quote">
+              <div className="og-bots__composer-quote-body">
+                <span className="og-bots__composer-quote-label">
+                  Replying to {pendingQuote.author === 'user' ? 'You' : bot.name}
+                </span>
+                <span className="og-bots__composer-quote-excerpt">{pendingQuote.excerpt}</span>
+              </div>
+              <IconButton
+                icon={X}
+                label="Remove quote"
+                tip="Remove quote"
+                size="sm"
+                onClick={() => setPendingQuote(bot.id, null)}
+                data-testid="bot-composer-quote-clear"
+              />
+            </div>
+          )}
+
+          <textarea
+            ref={inputRef}
+            className="og-chat__input"
+            rows={2}
+            placeholder={effectiveModel ? `Message ${bot.name}…` : 'Configure an AI model in Preferences to chat…'}
+            aria-label={`Message ${bot.name}`}
+            data-testid="bot-input"
+            disabled={!effectiveModel}
+            value={draft}
+            onChange={(event) => setDraft(bot.id, event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === 'Escape' && pendingQuote) {
+                event.preventDefault()
+                setPendingQuote(bot.id, null)
+                return
+              }
+              if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+                event.preventDefault()
+                handleSend()
+              }
+            }}
+          />
+
+          <div className="og-chat__composer-actions">
+            {busy && (
+              <Button
+                size="sm"
+                variant="danger"
+                icon={Square}
+                onClick={() => void abortBot(bot.id)}
+                data-testid="bot-abort"
+              >
+                Stop
+              </Button>
+            )}
+            <Button
+              size="sm"
+              variant="primary"
+              icon={Send}
+              disabled={!canSend}
+              onClick={handleSend}
+              data-testid="bot-send"
+            >
+              Send
+            </Button>
+          </div>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+/** Right-side Bots pane, showing either the bot list or the active bot's chat conversation. */
+export function BotsPane({ onClose }: { onClose: () => void }) {
+  const bots = useBots((state) => state.bots)
+  const activeBotId = useBots((state) => state.activeBotId)
+  const loaded = useBots((state) => state.loaded)
+
+  useEffect(() => {
+    if (!loaded) void useBots.getState().hydrate()
+  }, [loaded])
+
+  const activeBot = activeBotId ? bots.find((bot) => bot.id === activeBotId) ?? null : null
+  if (activeBot) return <BotChatView bot={activeBot} onClose={onClose} />
+  return <BotListView onClose={onClose} />
+}

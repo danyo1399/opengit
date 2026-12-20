@@ -1,15 +1,18 @@
-import type { ReactNode } from 'react'
-import { Download, FolderGit2, FolderPlus, Layers, Ellipsis, Star } from 'lucide-react'
+import { useRef, useState, type ReactNode } from 'react'
+import { BotMessageSquare, Download, FolderGit2, FolderPlus, Layers, Ellipsis, Star } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import type { RecentRepo } from '@shared/types'
 import { resolveRepoDisplayName } from '@shared/settings'
 import { api } from '@renderer/api/client'
 import { useApp } from '@renderer/state/appStore'
+import { useBots } from '@renderer/state/botStore'
 import { cloneRepository, initRepository, openRepository, openRepositoryContextMenu } from '@renderer/state/actions'
 import { createWorkspaceDialog } from '@renderer/state/actions/workspaces'
 import { confirm } from '@renderer/ui/confirm'
 import { openContextMenu, type MenuItem } from '@renderer/state/uiStore'
 import { IconButton } from '@renderer/ui/Button'
+import { BotsPane } from '@renderer/components/bots/BotsPane'
+import { clampPanelWidth, readPanelWidths, Resizer, savePanelWidths } from '@renderer/views/RepoView'
 import { countLabel } from '@renderer/util/format'
 import { cx } from '@renderer/util/cx'
 import { AppLogo } from '@renderer/shell/TabBar'
@@ -27,9 +30,29 @@ async function removeWorkspace(id: string): Promise<void> {
   }
 }
 
-function ActionCard({ icon: Icon, title, description, onClick }: { icon: LucideIcon; title: string; description: string; onClick: () => void }) {
+function ActionCard({
+  icon: Icon,
+  title,
+  description,
+  onClick,
+  active,
+  testId,
+}: {
+  icon: LucideIcon
+  title: string
+  description: string
+  onClick: () => void
+  active?: boolean
+  testId?: string
+}) {
   return (
-    <button type="button" className="og-welcome__card" onClick={onClick}>
+    <button
+      type="button"
+      className={cx('og-welcome__card', active && 'og-welcome__card--active')}
+      aria-pressed={active}
+      data-testid={testId}
+      onClick={onClick}
+    >
       <Icon className="og-welcome__card-icon" aria-hidden />
       <span className="og-welcome__card-title">{title}</span>
       <span className="og-welcome__card-text">{description}</span>
@@ -111,22 +134,44 @@ export function WelcomeView() {
   const recents = useApp((state) => state.recentRepos)
   const workspaces = useApp((state) => state.workspaces)
   const favorites = useApp((state) => state.favorites)
+  const botsOpen = useBots((state) => state.paneOpen)
   const { openWorkspace, refreshRecents } = useApp.getState()
+  const shellRef = useRef<HTMLDivElement>(null)
+  const [botsWidth, setBotsWidth] = useState(() => readPanelWidths().bots)
+
+  const resizeBots = (delta: number) => {
+    setBotsWidth((current) => {
+      const container = shellRef.current?.clientWidth
+      const max = container ? Math.min(1050, container - 280) : 1050
+      const next = clampPanelWidth('bots', current + delta, max)
+      savePanelWidths({ ...readPanelWidths(), bots: next })
+      return next
+    })
+  }
 
   return (
-    <div className="og-welcome" data-testid="welcome-view">
-      <div className="og-welcome__scroll">
-        <header className="og-welcome__brand">
-          <AppLogo size={56} />
-          <h1>Welcome to opengit</h1>
-          <p>Open a repository to see its history, or start from one of these.</p>
-        </header>
+    <div className="og-welcome-shell" ref={shellRef}>
+      <div className="og-welcome" data-testid="welcome-view">
+        <div className="og-welcome__scroll">
+          <header className="og-welcome__brand">
+            <AppLogo size={56} />
+            <h1>Welcome to opengit</h1>
+            <p>Open a repository to see its history, or start from one of these.</p>
+          </header>
 
-        <div className="og-welcome__actions">
-          <ActionCard icon={FolderGit2} title="Open a repository" description="Browse for a folder that already is a repository" onClick={() => void openRepository()} />
-          <ActionCard icon={Download} title="Clone a repository" description="Copy a remote repository to this computer" onClick={() => void cloneRepository()} />
-          <ActionCard icon={FolderPlus} title="Create a repository" description="Start a new repository in a folder" onClick={() => void initRepository()} />
-        </div>
+          <div className="og-welcome__actions">
+            <ActionCard icon={FolderGit2} title="Open a repository" description="Browse for a folder that already is a repository" onClick={() => void openRepository()} />
+            <ActionCard icon={Download} title="Clone a repository" description="Copy a remote repository to this computer" onClick={() => void cloneRepository()} />
+            <ActionCard icon={FolderPlus} title="Create a repository" description="Start a new repository in a folder" onClick={() => void initRepository()} />
+            <ActionCard
+              icon={BotMessageSquare}
+              title="Bots"
+              description="Chat with persistent AI assistants for this profile"
+              active={botsOpen}
+              testId="welcome-bots"
+              onClick={() => useBots.getState().togglePane()}
+            />
+          </div>
 
         {favorites.length > 0 && (
           <Section title="Favorites">
@@ -199,7 +244,16 @@ export function WelcomeView() {
             </ul>
           )}
         </Section>
+        </div>
       </div>
+      {botsOpen && (
+        <>
+          <Resizer side="right" label="Resize bots panel" testId="bots-resizer" onResize={resizeBots} />
+          <div className="og-welcome-shell__pane" style={{ width: botsWidth }} data-testid="bots-panel">
+            <BotsPane onClose={() => useBots.getState().togglePane(false)} />
+          </div>
+        </>
+      )}
     </div>
   )
 }

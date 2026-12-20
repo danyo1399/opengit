@@ -1,0 +1,87 @@
+---
+status: implemented
+tags: ["#ai", "#agents", "#bots", "#chat", "#toolbar", "#ux"]
+created: 2026-12-20
+updated: 2026-12-20
+related: [docs/specs/toolbar-right-menu-overflow.md, docs/specs/toolbar-agent-session-button.md]
+---
+
+# Persistent profile-scoped AI bots
+
+## Context
+
+opengit's built-in Agent Chat is tied to a specific repository checkout and worktree. Users who want ongoing, general-purpose or role-specialized AI assistants (such as a code reviewer, writing partner, or release helper) that persist across repositories and sessions have no profile-level assistant workspace today.
+
+Bots add persistent, profile-scoped AI assistants with a familiar chat experience (Teams/WhatsApp-style bubbles, message quoting, unread indicators, and last-message previews) backed by a per-profile SQLite database and a dedicated per-bot home folder.
+
+## Goals
+
+- Provide persistent, profile-scoped AI assistants independent of any open Git repository.
+- Give each bot its own home folder under the active profile, an atomically generated `agents.md` definition file, and a persistent agent session linked by the bot's ID.
+- Persist all bot metadata and chat transcripts in a per-profile SQLite database so history survives restarts even if the underlying agent session file is removed.
+- Support replying to any user or bot message with an attached quote block persisted in the transcript and sent to the model as context.
+- Make Bots accessible from a dedicated top-right toolbar button in any repository view as well as from the welcome screen when no repository is open.
+
+## Non-goals
+
+- Attaching repository-specific Git context chips (commits, diffs, worktrees, issues) or exposing a read-only Git repository tool inside bot sessions.
+- Treating manual edits to a bot's `agents.md` file as an input source; SQLite is the single source of truth and `agents.md` is a generated output file.
+- Multi-user sync, cloud backup, or cross-profile bot sharing.
+- Automatic greeting turns upon bot creation; agent sessions are created lazily when the user sends the first message.
+
+## Functional requirements
+
+- **FR-1** — Users must be able to open and close a resizable right-side **Bots** pane from a dedicated **Bots** button (with a distinct icon from **Agent**) in the repository toolbar's top-right action group, as well as from an entry point on the welcome screen when no repository is open.
+- **FR-2** — When no specific bot conversation is open in the **Bots** pane, the pane must display the active profile's bot list showing each bot's initials avatar, name, last-message preview, timestamp, unread indicator, active working indicator when busy, and a **+ New bot** action.
+- **FR-3** — Creating a bot must prompt for a name, role/system instructions, and an optional model override; on submission, the system must assign a unique slug-based bot ID, create the bot's home folder under the active profile, atomically write its `agents.md` file, and persist the bot in the profile's SQLite database.
+- **FR-4** — Opening a bot from the list must open its conversation view displaying message bubbles (user messages right-aligned, bot messages left-aligned with Markdown rendering), collapsed tool-call chips with inline tool-approval controls when needed, timestamps, a composer, and controls to adjust the bot's model, reasoning effort (when supported), and tool access mode.
+- **FR-5** — Sending a bot's first message must lazily create its underlying agent session using the bot's ID as the session ID, store the session file under the bot's home folder, and persist both user and assistant transcript items in SQLite; creating a bot must not create a session file or send a setup turn.
+- **FR-6** — Restarting the application and reopening a bot must restore the full UI transcript from SQLite and resume the existing underlying agent session when its session file is present; if the session file is missing, the UI transcript must still load intact from SQLite and the next message must start a fresh underlying session under the same bot ID.
+- **FR-7** — Updating a bot's name, instructions, or model must atomically rewrite its `agents.md` file before updating SQLite; if writing `agents.md` fails, the update must abort without modifying the database.
+- **FR-8** — Deleting a bot must require confirmation, abort and dispose any live session for that bot, recursively remove the bot's home folder, and delete the bot and all of its messages from SQLite.
+- **FR-9** — Selecting **Quote** on any user or bot message must attach a quote block (showing author and excerpt) to the composer; sending a message with an attached quote must persist the quote alongside the message, render the quoted block with the sent bubble, and include the quoted excerpt as context in the prompt sent to the model.
+- **FR-10** — Each bot must default its tool access mode to the application's configured agent chat access setting (requiring approvals by default) while allowing a per-bot access override persisted in SQLite, and must run tools with its working directory set to the bot's home folder without exposing the repository-only read-only Git tool.
+- **FR-11** — At most one live agent session may run per bot at a time; while a bot is working, users must be able to abort the active run, and the bot list must indicate that the bot is working and mark completed background replies as unread until viewed.
+
+## Technical requirements
+
+- **TR-1** — All bot metadata and message history for a profile must be stored in a SQLite database (`bots.sqlite`) in WAL mode with foreign keys enabled (`ON DELETE CASCADE` from bot messages to bots) directly under the active profile's data directory, alongside per-bot home folders under `bots/<botId>/` containing `agents.md` and the `pi/` session directory.
+- **TR-2** — The `bots` table must record `id`, `name`, `created_at`, `updated_at`, `instructions`, `model`, `reasoning_effort`, `access_mode`, `pi_session_file` (stored relative to the bot home folder), `greeted`, `last_message`, `last_message_at`, and `unread`; the `bot_messages` table must record `id`, `bot_id`, `role`, `kind`, `payload` (JSON transcript item including optional `quote: { messageId, author, excerpt }`), and `at`.
+- **TR-3** — `agents.md` must contain YAML frontmatter (`id`, `name`, `created`, and optional `model`) followed by the bot's instructions body, must be written atomically (write temporary file + rename), and must never be read back as authoritative state; the bot's persona prompt must be rendered from SQLite and passed explicitly to the agent session without relying on filesystem `AGENTS.md` auto-discovery.
+- **TR-4** — Bot sessions must reuse the shared AI backend chat-session contract (with minimal options for explicit persona prompt, bot home working directory, disabled context-file discovery, and omitting the read-only Git tool) and reuse the shared transcript reducer and transcript UI primitives rather than duplicating SDK wiring or transcript rendering.
+- **TR-5** — Real-time bot transcript events and bot list updates must be broadcast from the main process over the application's typed event channel (`bots:event`, `bots:list`) and managed in the renderer through a dedicated profile-scoped store.
+- **TR-6** — `agents.md` generation round-trip, SQLite schema and cascading deletes, quote persistence and prompt formatting, transcript reducer reuse, and bot lifecycle edge cases (including write-failure abort and missing session file recovery) must be covered by unit tests; end-to-end bot creation, `agents.md` creation, messaging, lazy `pi/` session file creation, quote-reply round-trip, restart continuation, and deletion must be covered by Electron E2E tests against a stand-in AI endpoint.
+
+## Constraints
+
+### Functional constraints
+
+- **C-1** — All bot definitions, home folders, SQLite databases, and session files must remain strictly local to the user's machine and isolated per opengit profile; no external account or cloud service is required beyond the user's configured AI provider.
+- **C-2** — Bot sessions must never read ambient external agent configuration directories or environment API keys; they must strictly use opengit's configured AI providers and models.
+
+### Technical constraints
+
+- **C-3** — Must use Node's built-in `node:sqlite` (`DatabaseSync`) on Node 22+ and Electron 45 without requiring native addon rebuilds, with a clean fallback adapter if `node:sqlite` is unavailable.
+- **C-4** — Bot IDs must be valid filesystem folder names and valid agent session identifiers (alphanumeric ASCII with internal hyphens, starting and ending with an alphanumeric character) across macOS, Linux, and Windows.
+
+## Acceptance criteria
+
+| Requirement | How it is shown |
+| --- | --- |
+| FR-1 | Electron E2E test (opening and resizing the Bots pane from the top-right toolbar button in a repository view and from the welcome screen with no repository open) |
+| FR-2 | Electron E2E test (verifying initials avatar, bot name, last-message preview, timestamp, unread indicator, working indicator, and `+ New bot` action in the list view) |
+| FR-3 | Unit test and Electron E2E test (creating a bot writes its home folder and valid `agents.md`, assigns a unique slug-based ID, and inserts its SQLite row without creating a session file) |
+| FR-4 | Electron E2E test (opening a bot renders right-aligned user bubbles, left-aligned Markdown bot bubbles, timestamps, collapsed tool-call chips, and model/reasoning/access controls) |
+| FR-5 | Unit test and Electron E2E test (first prompt lazily creates a `.jsonl` session file under `pi/` linked by the bot ID and persists user and assistant rows in `bot_messages`) |
+| FR-6 | Unit test and Electron E2E test (restarting the app resumes the same `.jsonl` session file; deleting the `.jsonl` file preserves the SQLite UI transcript and creates a fresh session under the same bot ID on next message) |
+| FR-7 | Unit test and Electron E2E test (updating a bot rewrites `agents.md` and updates SQLite; a simulated write failure leaves the SQLite row unchanged) |
+| FR-8 | Unit test and Electron E2E test (confirming deletion aborts/disposes the live session, removes `bots/<botId>` recursively, and cascades deletion of `bot_messages`) |
+| FR-9 | Unit test and Electron E2E test (quoting a message attaches a composer quote block, persists `quote` in `bot_messages` payload JSON, renders the quoted block with the sent bubble, passes quoted context to the model, and survives restart) |
+| FR-10 | Unit test (verifying default access mode inheritance, per-bot persisted access override, working directory set to bot home, and omission of the read-only Git tool) |
+| FR-11 | Unit test and Electron E2E test (enforcing a single live session per bot, aborting active runs, showing busy indicators, and tracking unread state) |
+| TR-1 | Unit test (verifying WAL mode, foreign-key cascade, and profile-scoped `bots.sqlite` + `bots/<botId>/{agents.md, pi/}` layout) |
+| TR-2 | Unit test (verifying all `bots` and `bot_messages` columns, relative `pi_session_file`, and `quote` payload persistence) |
+| TR-3 | Unit test (verifying `agents.md` YAML frontmatter round-trip, atomic write, and explicit persona prompt delivery without context-file auto-discovery) |
+| TR-4 | Code review and unit tests (confirming shared AI backend extension, shared transcript reducer reuse, and extracted shared transcript UI components) |
+| TR-5 | Unit test and Electron E2E test (verifying live `bots:event` streaming and `bots:list` updates through the renderer store) |
+| TR-6 | Passing desktop unit tests and Electron E2E tests against a stand-in AI endpoint |

@@ -4,9 +4,16 @@
  */
 import type { AiReasoningEffort } from './types'
 
+/** A quoted earlier message attached to a user reply. */
+export interface MessageQuote {
+  messageId: string
+  author: 'user' | 'bot'
+  excerpt: string
+}
+
 /** What the main process tells the chat view about a session as it works. */
 export type AgentChatEvent =
-  | { type: 'user'; text: string; attachments?: AgentAttachmentInfo[]; at?: number }
+  | { type: 'user'; text: string; attachments?: AgentAttachmentInfo[]; at?: number; messageId?: string; quote?: MessageQuote; timestamp?: number }
   | { type: 'queued'; id: string; text: string; attachments?: AgentAttachmentInfo[]; at?: number }
   | { type: 'queued_steering'; id: string; at?: number }
   | { type: 'queued_removed'; id: string; at?: number }
@@ -16,27 +23,31 @@ export type AgentChatEvent =
   | { type: 'thinking_end'; at?: number }
   | { type: 'toolcall_start'; at?: number }
   /** The assistant's message ended; with `error` when it ended because the model failed. */
-  | { type: 'message_end'; error?: string; at?: number }
-  | { type: 'tool_start'; id: string; name: string; summary: string; at?: number }
+  | { type: 'message_end'; error?: string; at?: number; messageId?: string; timestamp?: number }
+  | { type: 'tool_start'; id: string; name: string; summary: string; at?: number; timestamp?: number }
   | { type: 'tool_end'; id: string; isError: boolean; output: string; durationMs?: number; at?: number }
   /** A tool call waits for the user to allow it. */
-  | { type: 'approval'; requestId: string; toolCallId: string; tool: string; summary: string; at?: number }
+  | { type: 'approval'; requestId: string; toolCallId: string; tool: string; summary: string; at?: number; timestamp?: number }
   /** The user answered, or the run ended before they did. */
   | { type: 'approval_done'; requestId: string; allowed: boolean; at?: number }
-  | { type: 'notice'; text: string; tone: 'info' | 'error'; at?: number }
+  | { type: 'notice'; text: string; tone: 'info' | 'error'; at?: number; timestamp?: number }
   /** The run is over and nothing more will happen until the user writes again. */
   | { type: 'settled'; aborted: boolean; at?: number }
 
 export type AgentApprovalState = 'pending' | 'allowed' | 'denied'
 
 export type AgentTranscriptItem =
-  | { kind: 'user'; text: string; attachments?: AgentAttachmentInfo[] }
+  | { kind: 'user'; text: string; attachments?: AgentAttachmentInfo[]; id?: string; at?: number; quote?: MessageQuote }
   | {
       kind: 'assistant'
       text: string
       thinking: string
       error?: string
       streaming: boolean
+      /** Optional stable message identifier (e.g. SQLite row id for bot messages). */
+      id?: string
+      /** Optional epoch ms timestamp for when this message was created/finished. */
+      at?: number
       /** True while the model is actively streaming a thinking block. */
       thinkingActive?: boolean
       /** Epoch ms when the active thinking block started. */
@@ -54,6 +65,8 @@ export type AgentTranscriptItem =
       summary: string
       status: 'running' | 'done' | 'error'
       output: string
+      /** Optional epoch ms timestamp for when this tool call started. */
+      at?: number
       /** Epoch ms when the tool started running (reset once approved). */
       startedAt?: number
       /** Total ms spent executing, once finished. */
@@ -61,8 +74,8 @@ export type AgentTranscriptItem =
       approval?: { requestId: string; answer: AgentApprovalState }
     }
   /** A tool call that waits for the user before the harness has reported it as started. */
-  | { kind: 'approval'; requestId: string; tool: string; summary: string; answer: AgentApprovalState }
-  | { kind: 'notice'; text: string; tone: 'info' | 'error' }
+  | { kind: 'approval'; requestId: string; tool: string; summary: string; answer: AgentApprovalState; at?: number }
+  | { kind: 'notice'; text: string; tone: 'info' | 'error'; at?: number }
 
 export interface AgentQueuedMessage {
   id: string
@@ -881,7 +894,14 @@ export function applyAgentChatEvent(transcript: AgentTranscript, event: AgentCha
 
   switch (event.type) {
     case 'user': {
-      const userItem: AgentTranscriptItem = event.attachments?.length ? { kind: 'user', text: event.text, attachments: event.attachments } : { kind: 'user', text: event.text }
+      const userItem: AgentTranscriptItem = {
+        kind: 'user',
+        text: event.text,
+        ...(event.attachments?.length ? { attachments: event.attachments } : {}),
+        ...(event.messageId ? { id: event.messageId } : {}),
+        ...(event.timestamp !== undefined ? { at: event.timestamp } : {}),
+        ...(event.quote ? { quote: event.quote } : {}),
+      }
       const baseItems = streaming
         ? replaceLast({ ...clearPreparingTool(closeThinking(streaming, event.at)), streaming: false })
         : items
@@ -947,12 +967,34 @@ export function applyAgentChatEvent(transcript: AgentTranscript, event: AgentCha
       if (streaming) {
         const wasThinking = !!streaming.thinkingActive
         const closed = clearPreparingTool(closeThinking(streaming, event.at))
-        const next = { ...closed, streaming: false, error: event.error }
+        const next: AssistantItem = {
+          ...closed,
+          streaming: false,
+          error: event.error,
+          ...(event.messageId ? { id: event.messageId } : {}),
+          ...(event.timestamp !== undefined ? { at: event.timestamp } : {}),
+        }
         const updated = { ...transcript, items: replaceLast(next) }
         return wasThinking ? withActivity(updated, event.at ?? transcript.activityStartedAt) : updated
       }
       // A message that failed before it said anything still says why.
-      if (event.error) return { ...transcript, items: [...items, { kind: 'assistant', text: '', thinking: '', error: event.error, streaming: false }] }
+      if (event.error) {
+        return {
+          ...transcript,
+          items: [
+            ...items,
+            {
+              kind: 'assistant',
+              text: '',
+              thinking: '',
+              error: event.error,
+              streaming: false,
+              ...(event.messageId ? { id: event.messageId } : {}),
+              ...(event.timestamp !== undefined ? { at: event.timestamp } : {}),
+            },
+          ],
+        }
+      }
       return transcript
     }
     case 'tool_start':
@@ -960,7 +1002,16 @@ export function applyAgentChatEvent(transcript: AgentTranscript, event: AgentCha
         ...transcript,
         items: [
           ...items,
-          { kind: 'tool', id: event.id, name: event.name, summary: event.summary, status: 'running', output: '', ...(event.at !== undefined ? { startedAt: event.at } : {}) },
+          {
+            kind: 'tool',
+            id: event.id,
+            name: event.name,
+            summary: event.summary,
+            status: 'running',
+            output: '',
+            ...(event.timestamp !== undefined ? { at: event.timestamp } : {}),
+            ...(event.at !== undefined ? { startedAt: event.at } : {}),
+          },
         ],
       }
     case 'tool_end':
@@ -980,7 +1031,19 @@ export function applyAgentChatEvent(transcript: AgentTranscript, event: AgentCha
       if (items.some((item) => item.kind === 'tool' && item.id === event.toolCallId)) {
         return { ...transcript, items: update((item) => item.kind === 'tool' && item.id === event.toolCallId, (item) => ({ ...item, approval }) as AgentTranscriptItem) }
       }
-      return { ...transcript, items: [...items, { kind: 'approval', tool: event.tool, summary: event.summary, ...approval }] }
+      return {
+        ...transcript,
+        items: [
+          ...items,
+          {
+            kind: 'approval',
+            tool: event.tool,
+            summary: event.summary,
+            ...approval,
+            ...(event.timestamp !== undefined ? { at: event.timestamp } : {}),
+          },
+        ],
+      }
     }
     case 'approval_done': {
       const answer: AgentApprovalState = event.allowed ? 'allowed' : 'denied'
@@ -998,7 +1061,18 @@ export function applyAgentChatEvent(transcript: AgentTranscript, event: AgentCha
       }
     }
     case 'notice':
-      return { ...transcript, items: [...items, { kind: 'notice', text: event.text, tone: event.tone }] }
+      return {
+        ...transcript,
+        items: [
+          ...items,
+          {
+            kind: 'notice',
+            text: event.text,
+            tone: event.tone,
+            ...(event.timestamp !== undefined ? { at: event.timestamp } : {}),
+          },
+        ],
+      }
     case 'settled': {
       // Whatever was still going is over: a message left open, a tool that never reported back.
       const closed = items.map((item): AgentTranscriptItem => {

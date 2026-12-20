@@ -813,7 +813,7 @@
 }
 
 .og-welcome__scroll {
-  width: 680px;
+  width: 760px;
   max-width: 100%;
   margin: 0 auto;
   padding: 56px 32px 48px;
@@ -842,7 +842,7 @@
 
 .og-welcome__actions {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
   gap: 12px;
   margin-bottom: 40px;
 }
@@ -865,8 +865,12 @@
     transform 0.12s var(--ease);
 }
 
-.og-welcome__card:hover {
+.og-welcome__card:hover,
+.og-welcome__card--active {
   border-color: var(--accent);
+}
+
+.og-welcome__card:hover {
   transform: translateY(-1px);
 }
 

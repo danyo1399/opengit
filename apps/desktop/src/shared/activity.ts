@@ -67,6 +67,7 @@ const SERVICE_NAMES: Readonly<Record<string, string>> = {
   trello: 'Trello',
   ai: 'AI',
   chat: 'Agent chat',
+  bots: 'Bots',
   terminal: 'Terminal',
   repo: 'Repository',
   app: 'App',
