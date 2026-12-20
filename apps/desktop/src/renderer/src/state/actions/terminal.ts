@@ -9,7 +9,7 @@ import { api, errorMessage } from '@renderer/api/client'
 import { syncSavedAgentSessions, useApp } from '@renderer/state/appStore'
 import { clearTerminalInteraction, repoContextLabel, useNotifications } from '@renderer/state/notificationsStore'
 import { activeWorktreeTerminal, isWorktreeTerminal, worktreeTerminals, type RepoState, type TerminalTab } from '@renderer/state/repoStore'
-import { toast } from '@renderer/state/uiStore'
+import { showLeftAgentsPanel, toast } from '@renderer/state/uiStore'
 import { lastSegment, samePath } from '@renderer/util/paths'
 import { bufferTerminalOutput, releaseTerminal } from '@renderer/components/terminal/keptTerminals'
 
@@ -456,5 +456,34 @@ export async function focusAgentTerminal(
   if (!targetTab || !isWorktreeTerminal(targetTab, targetStore.getState().path, targetStore.getState().worktrees)) return false
 
   targetStore.setState({ activeTerminal: terminalId, terminalOpen: true })
+  showLeftAgentsPanel(targetRepoPath)
   return true
+}
+
+/**
+ * Navigate to a CLI agent terminal from a notification or global agents entry,
+ * showing both the CLI agent terminal and the left-panel Agents list (or falling
+ * back to its checkout and Agents list if the terminal was already closed).
+ */
+export async function navigateToAgentTerminal(source: {
+  terminalId: string
+  repoPath: string
+  cwd?: string
+}): Promise<void> {
+  const shown = await focusAgentTerminal(source.terminalId, { preferredCwd: source.cwd })
+  if (shown) return
+
+  const app = useApp.getState()
+  const fallbackPath = source.cwd ?? source.repoPath
+  const existing = app.tabs.find((tab) => tab.kind === 'repo' && samePath(tab.repoPath, fallbackPath))
+  let targetRepoPath: string | null = null
+  if (existing && existing.kind === 'repo') {
+    app.activateTab(existing.id)
+    targetRepoPath = existing.repoPath
+  } else {
+    const opened = await app.openRepo(fallbackPath)
+    if (opened?.kind === 'repo') targetRepoPath = opened.repoPath
+  }
+  if (targetRepoPath) showLeftAgentsPanel(targetRepoPath)
+  toast('info', 'Agent terminal was closed')
 }

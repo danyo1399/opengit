@@ -95,7 +95,6 @@ import { useRepoPullRequests } from '@renderer/state/graphGitHub'
 import { TRACKERS, type TrackerKind } from '@renderer/state/trackers'
 import { PullRequestsSection } from './PullRequestsSection'
 
-const PANEL_VIEW_KEY = 'opengit.left-panel'
 import '../styles/panels.css'
 
 interface SectionProps {
@@ -807,11 +806,8 @@ export function LeftPanel({ onCollapse }: { onCollapse?: () => void } = {}) {
   const agentWaiting = Object.values(agentSessions).some((list) =>
     list.some(({ tab }) => tab.exitCode === null && tab.agent?.status?.activity === 'waiting'),
   )
-  const [panelView, chooseView] = useState<'list' | 'agents'>(() => (localStorage.getItem(PANEL_VIEW_KEY) === 'agents' ? 'agents' : 'list'))
-  const setPanelView = (view: 'list' | 'agents') => {
-    localStorage.setItem(PANEL_VIEW_KEY, view)
-    chooseView(view)
-  }
+  const panelView = useUi((state) => state.leftPanelView)
+  const setPanelView = useUi((state) => state.setLeftPanelView)
 
   const filterInputRef = useRef<HTMLInputElement>(null)
   const leftFilterRequests = useUi((state) => state.leftFilterRequests)

@@ -90,6 +90,40 @@ export interface ExplorerClipboard {
   kind: 'file' | 'dir'
 }
 
+export type LeftPanelView = 'list' | 'agents'
+
+export interface LeftPanelForceExpand {
+  id: number
+  repoPath?: string
+}
+
+const LEFT_PANEL_VIEW_KEY = 'opengit.left-panel'
+const LEFT_COLLAPSED_KEY = 'opengit.left-collapsed'
+
+function readStorage(key: string): string | null {
+  try {
+    return typeof localStorage !== 'undefined' ? localStorage.getItem(key) : null
+  } catch {
+    return null
+  }
+}
+
+function writeStorage(key: string, value: string): void {
+  try {
+    if (typeof localStorage !== 'undefined') localStorage.setItem(key, value)
+  } catch {
+    // Remembering left-panel presentation is a convenience only.
+  }
+}
+
+function readLeftPanelView(): LeftPanelView {
+  return readStorage(LEFT_PANEL_VIEW_KEY) === 'agents' ? 'agents' : 'list'
+}
+
+function readLeftPanelCollapsed(): boolean {
+  return readStorage(LEFT_COLLAPSED_KEY) === 'true'
+}
+
 export interface UiState {
   menu: MenuState | null
   dialog: OpenDialog | null
@@ -97,6 +131,12 @@ export interface UiState {
   tooltip: TooltipState | null
   /** Shared File Explorer clipboard entry, preserved across repository tabs and worktrees. */
   explorerClipboard: ExplorerClipboard | null
+  /** Active tab in the repository left panel (`list` or `agents`), shared across tabs and restarts. */
+  leftPanelView: LeftPanelView
+  /** Whether the user folded the repository left panel away on non-file views. */
+  leftPanelCollapsed: boolean
+  /** One-shot request for a repository view to expand the left panel, even over a file or diff view. */
+  leftPanelForceExpand: LeftPanelForceExpand | null
   /** Increases each time something asks for the commit history search to be focused. */
   graphSearchRequests: number
   /** Increases each time something asks for the left panel filter to be focused. */
@@ -113,10 +153,14 @@ export interface UiState {
   dismissToast: (id: number) => void
   showTooltip: (tooltip: TooltipState | null) => void
   setExplorerClipboard: (clipboard: ExplorerClipboard | null) => void
+  setLeftPanelView: (view: LeftPanelView) => void
+  setLeftPanelCollapsed: (collapsed: boolean) => void
+  clearLeftPanelForceExpand: (id: number) => void
 }
 
 let nextId = 1
 let nextDialogId = 1
+let nextLeftExpandId = 1
 
 export const useUi = create<UiState>()((set, get) => ({
   menu: null,
@@ -124,6 +168,9 @@ export const useUi = create<UiState>()((set, get) => ({
   toasts: [],
   tooltip: null,
   explorerClipboard: null,
+  leftPanelView: readLeftPanelView(),
+  leftPanelCollapsed: readLeftPanelCollapsed(),
+  leftPanelForceExpand: null,
   graphSearchRequests: 0,
   leftFilterRequests: 0,
   leftPanelToggles: 0,
@@ -182,6 +229,19 @@ export const useUi = create<UiState>()((set, get) => ({
   showTooltip: (tooltip) => set({ tooltip }),
 
   setExplorerClipboard: (explorerClipboard) => set({ explorerClipboard }),
+
+  setLeftPanelView: (leftPanelView) => {
+    writeStorage(LEFT_PANEL_VIEW_KEY, leftPanelView)
+    set({ leftPanelView })
+  },
+
+  setLeftPanelCollapsed: (leftPanelCollapsed) => {
+    writeStorage(LEFT_COLLAPSED_KEY, String(leftPanelCollapsed))
+    set({ leftPanelCollapsed })
+  },
+
+  clearLeftPanelForceExpand: (id) =>
+    set((state) => (state.leftPanelForceExpand?.id === id ? { leftPanelForceExpand: null } : state)),
 }))
 
 /** Ask the commit history search to take focus. */
@@ -197,6 +257,20 @@ export function requestLeftFilter(): void {
 /** Ask the repository view to fold its left panel away, or open it again. */
 export function requestLeftPanelToggle(): void {
   useUi.setState((state) => ({ leftPanelToggles: state.leftPanelToggles + 1 }))
+}
+
+/**
+ * Switch the repository left panel to the Agents list and ensure it is expanded,
+ * including when the target repository tab currently displays a file or diff view.
+ */
+export function showLeftAgentsPanel(repoPath?: string): void {
+  writeStorage(LEFT_PANEL_VIEW_KEY, 'agents')
+  writeStorage(LEFT_COLLAPSED_KEY, 'false')
+  useUi.setState({
+    leftPanelView: 'agents',
+    leftPanelCollapsed: false,
+    leftPanelForceExpand: { id: nextLeftExpandId++, ...(repoPath ? { repoPath } : {}) },
+  })
 }
 
 /** Open a context menu at the pointer. */

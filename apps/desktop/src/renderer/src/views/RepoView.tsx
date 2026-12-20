@@ -17,6 +17,7 @@ import { TerminalPanel } from '@renderer/components/terminal/TerminalPanel'
 import { Button, IconButton } from '@renderer/ui/Button'
 import { Spinner } from '@renderer/ui/Misc'
 import { cx } from '@renderer/util/cx'
+import { samePath } from '@renderer/util/paths'
 import { BlameView } from './BlameView'
 import { BranchCleanupView } from './BranchCleanupView'
 import { CompareView } from './CompareView'
@@ -38,7 +39,6 @@ import '../styles/panels.css'
 import '../styles/views.css'
 
 const WIDTHS_KEY = 'opengit.panel-widths'
-const LEFT_COLLAPSED_KEY = 'opengit.left-collapsed'
 /** Views of a file or its changes: while one is open, the left panel folds away to give it the room. */
 const FILE_VIEWS: ReadonlySet<string> = new Set(['diff', 'file', 'blame', 'history', 'merge', 'compare', 'branchCleanup', 'todoScan'])
 const DEFAULT_WIDTHS = { left: 260, right: 320, explorer: 280, chat: 380 }
@@ -221,17 +221,21 @@ function RepoLayout() {
   // Over the graph the left panel is open unless folded by hand, a choice that is kept. Over a file or
   // a diff it is folded, unless opened by hand; that lasts until the view closes.
   const fileView = centerView !== null && FILE_VIEWS.has(centerView.kind)
-  const [collapsedByHand, setCollapsedByHand] = useState(() => {
-    try {
-      return localStorage.getItem(LEFT_COLLAPSED_KEY) === 'true'
-    } catch {
-      return false
-    }
-  })
-  const [overFileView, setOverFileView] = useState<boolean | null>(null)
+  const collapsedByHand = useUi((state) => state.leftPanelCollapsed)
+  const setCollapsedByHand = useUi((state) => state.setLeftPanelCollapsed)
+  const leftPanelForceExpand = useUi((state) => state.leftPanelForceExpand)
+  const clearLeftPanelForceExpand = useUi((state) => state.clearLeftPanelForceExpand)
+  const matchesForceExpand =
+    leftPanelForceExpand !== null && (!leftPanelForceExpand.repoPath || samePath(leftPanelForceExpand.repoPath, repoPath))
+  const [overFileView, setOverFileView] = useState<boolean | null>(() => (matchesForceExpand && fileView ? false : null))
   useEffect(() => {
     if (!fileView) setOverFileView(null)
   }, [fileView])
+  useEffect(() => {
+    if (!loaded || !matchesForceExpand || !leftPanelForceExpand) return
+    if (fileView) setOverFileView(false)
+    clearLeftPanelForceExpand(leftPanelForceExpand.id)
+  }, [loaded, matchesForceExpand, leftPanelForceExpand, fileView, clearLeftPanelForceExpand])
   const leftCollapsed = fileView ? (overFileView ?? true) : collapsedByHand
   const setLeftCollapsed = (collapsed: boolean) => {
     if (fileView) {
@@ -239,11 +243,6 @@ function RepoLayout() {
       return
     }
     setCollapsedByHand(collapsed)
-    try {
-      localStorage.setItem(LEFT_COLLAPSED_KEY, String(collapsed))
-    } catch {
-      // Not kept: the next session starts with the panel open.
-    }
   }
   // The shortcut that folds the panel away or opens it again; the count seen at mount is not a request.
   const leftToggles = useUi((state) => state.leftPanelToggles)

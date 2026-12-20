@@ -20,13 +20,24 @@ import {
   type RunningAgentItem,
 } from '../src/shared/runningAgents'
 
+const navigateToAgentTerminalMock = vi.fn(async () => undefined)
+const openChatSessionMock = vi.fn()
+const activateTabMock = vi.fn()
+const appMockState = {
+  repoStores: {} as Record<string, { getState: () => { openChatSession: typeof openChatSessionMock } }>,
+  tabs: [] as Array<{ id: string; kind: 'repo'; repoPath: string }>,
+  workspaces: [] as unknown[],
+  activateTab: activateTabMock,
+  openRepo: vi.fn(async () => null),
+}
+
 vi.mock('@renderer/api/client', () => ({ api: {}, errorMessage: (error: Error) => error.message }))
-vi.mock('@renderer/state/appStore', () => ({ useApp: { getState: () => ({ repoStores: {}, tabs: [], workspaces: [] }) } }))
-vi.mock('@renderer/state/actions/terminal', () => ({ focusAgentTerminal: vi.fn() }))
+vi.mock('@renderer/state/appStore', () => ({ useApp: { getState: () => appMockState } }))
+vi.mock('@renderer/state/actions/terminal', () => ({ navigateToAgentTerminal: navigateToAgentTerminalMock }))
 vi.mock('@renderer/state/notificationsStore', () => ({ repoContextLabel: (p: string) => p }))
 vi.mock('@renderer/state/uiStore', () => ({ toast: vi.fn() }))
 
-const { useRunningChats } = await import('../src/renderer/src/state/runningAgentsStore')
+const { navigateToRunningAgent, useRunningChats } = await import('../src/renderer/src/state/runningAgentsStore')
 
 function makeItem(overrides: Partial<RunningAgentItem> = {}): RunningAgentItem {
   return {
@@ -317,5 +328,42 @@ describe('runningAgents helpers', () => {
     useRunningChats.getState().clearForCwd('/repos/wt-a/')
     expect(Object.keys(useRunningChats.getState().sessions)).toEqual(['c3'])
     useRunningChats.getState().clear()
+  })
+
+  test('navigateToRunningAgent routes CLI agent items through navigateToAgentTerminal and opens chat sessions directly', async () => {
+    navigateToAgentTerminalMock.mockClear()
+    openChatSessionMock.mockClear()
+    activateTabMock.mockClear()
+
+    const cliItem = makeItem({
+      id: 'terminal:t-cli',
+      state: 'stopped',
+      attentionReason: 'stopped-unmerged',
+      source: {
+        kind: 'agent-terminal',
+        repoPath: '/repos/alpha',
+        terminalId: 't-cli',
+        cwd: '/repos/alpha.worktrees/fix-nav',
+        agentId: 'antigravity',
+        agentName: 'Antigravity CLI',
+      },
+    })
+    await navigateToRunningAgent(cliItem)
+    expect(navigateToAgentTerminalMock).toHaveBeenCalledTimes(1)
+    expect(navigateToAgentTerminalMock).toHaveBeenCalledWith(cliItem.source)
+
+    navigateToAgentTerminalMock.mockClear()
+    appMockState.tabs = [{ id: 'repo:/repos/alpha', kind: 'repo', repoPath: '/repos/alpha' }]
+    appMockState.repoStores = {
+      '/repos/alpha': { getState: () => ({ openChatSession: openChatSessionMock }) },
+    }
+    const chatItem = makeItem({
+      id: 'chat:c-1',
+      source: { kind: 'agent-chat', repoPath: '/repos/alpha', sessionId: 'c-1' },
+    })
+    await navigateToRunningAgent(chatItem)
+    expect(navigateToAgentTerminalMock).not.toHaveBeenCalled()
+    expect(activateTabMock).toHaveBeenCalledWith('repo:/repos/alpha')
+    expect(openChatSessionMock).toHaveBeenCalledWith('c-1')
   })
 })

@@ -21,11 +21,10 @@ import {
 import type { CheckoutSummary, RepoInfo, Workspace } from '@shared/types'
 import { isRunningAgentSession } from '@shared/worktreeStatus'
 import { api } from '@renderer/api/client'
-import { focusAgentTerminal } from '@renderer/state/actions/terminal'
+import { navigateToAgentTerminal } from '@renderer/state/actions/terminal'
 import { useApp } from '@renderer/state/appStore'
 import { repoContextLabel } from '@renderer/state/notificationsStore'
 import type { RepoState, TerminalTab } from '@renderer/state/repoStore'
-import { toast } from '@renderer/state/uiStore'
 import { isSameOrSubpath, pathKey, samePath } from '@renderer/util/paths'
 
 export interface RunningChatEntry {
@@ -451,19 +450,12 @@ export function useRunningAgents(options: { refreshKey?: number } = {}): Running
 
 /** Open the repository tab and terminal/chat panel for a running agent item. */
 export async function navigateToRunningAgent(item: RunningAgentItem): Promise<void> {
-  const app = useApp.getState()
   if (item.source.kind === 'agent-terminal') {
-    const shown = await focusAgentTerminal(item.source.terminalId, { preferredCwd: item.source.cwd })
-    if (!shown) {
-      const fallbackPath = item.source.cwd ?? item.source.repoPath
-      const existing = app.tabs.find((tab) => tab.kind === 'repo' && samePath(tab.repoPath, fallbackPath))
-      if (existing && existing.kind === 'repo') app.activateTab(existing.id)
-      else await app.openRepo(fallbackPath)
-      toast('info', 'Agent terminal was closed')
-    }
+    await navigateToAgentTerminal(item.source)
     return
   }
 
+  const app = useApp.getState()
   let targetRepoPath = item.source.repoPath
   const existing = app.tabs.find((tab) => tab.kind === 'repo' && samePath(tab.repoPath, targetRepoPath))
   if (existing && existing.kind === 'repo') {

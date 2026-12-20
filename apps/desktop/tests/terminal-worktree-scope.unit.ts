@@ -39,8 +39,10 @@ vi.mock('@renderer/state/notificationsStore', () => ({
 }))
 
 const toastMock = vi.fn()
+const showLeftAgentsPanelMock = vi.fn()
 
 vi.mock('@renderer/state/uiStore', () => ({
+  showLeftAgentsPanel: showLeftAgentsPanelMock,
   toast: toastMock,
 }))
 

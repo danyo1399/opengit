@@ -128,6 +128,10 @@ describe('global running agents indicator', () => {
     await waitFor(() => model.requests.length, (n) => n >= 2, 'second model request')
     await expect.poll(() => count.innerText(), { timeout: 15_000 }).toBe('2')
 
+    // Switch the left panel back to List before leaving so navigating to the CLI agent must reveal Agents.
+    await page.getByRole('radio', { name: 'List' }).click()
+    await page.getByTestId('agents-view').waitFor({ state: 'detached' })
+
     // 4. Switch to Launchpad -> indicator remains visible with count 2.
     await page.getByRole('tab', { name: 'Launchpad' }).click()
     await page.getByTestId('repo-view').waitFor({ state: 'detached' })
@@ -156,11 +160,14 @@ describe('global running agents indicator', () => {
     expect(popoverText).toContain('Across 2 repositories')
     await screenshot('running-agents-popover')
 
-    // 6. Click the repo A terminal agent item -> navigates directly to repo A and shows its terminal panel.
+    // 6. Click the repo A terminal agent item -> navigates directly to repo A, opens its terminal panel,
+    // and switches the left panel to the Agents list.
     await terminalItem.click()
     await popover.waitFor({ state: 'detached' })
     await page.getByTestId('repo-view').waitFor()
     await expect.poll(() => page.getByTestId('toolbar-repository').innerText()).toContain(repoAName)
+    await page.getByTestId('agents-view').waitFor()
+    expect(await page.getByRole('radio', { name: 'Agents' }).getAttribute('aria-checked')).toBe('true')
     await expect.poll(() => page.getByTestId('terminal-panel').isVisible()).toBe(true)
 
     // 7. Put repo A's terminal agent into waiting-for-approval -> split pill (1 running | 1 attention), steady amber.
@@ -215,6 +222,23 @@ describe('global running agents indicator', () => {
     expect(await popover.getByTestId('running-agents-attention-section').innerText()).toContain('Stopped with unmerged work')
     await page.keyboard.press('Escape')
     await popover.waitFor({ state: 'detached' })
+
+    // Clicking a needs-attention CLI agent row while the left panel is on List and collapsed expands it into Agents.
+    await page.getByRole('radio', { name: 'List' }).click()
+    await page.getByTestId('agents-view').waitFor({ state: 'detached' })
+    await page.getByTestId('collapse-left').click()
+    await page.getByTestId('left-rail').waitFor()
+    await page.getByTestId('terminal-hide').click()
+    await expect.poll(() => page.getByTestId('terminal-panel').isVisible()).toBe(false)
+
+    await indicator.click()
+    await popover.waitFor()
+    await popover.locator('[data-testid="running-agent-item"][data-section="attention"][data-kind="agent-terminal"]').click()
+    await popover.waitFor({ state: 'detached' })
+    await page.getByTestId('left-rail').waitFor({ state: 'detached' })
+    await page.getByTestId('agents-view').waitFor()
+    expect(await page.getByRole('radio', { name: 'Agents' }).getAttribute('aria-checked')).toBe('true')
+    await expect.poll(() => page.getByTestId('terminal-panel').isVisible()).toBe(true)
 
     // 10. Remove the untracked files -> attention clears and indicator returns to neutral 0.
     await fs.rm(path.join(repoADir, 'ask-approval'))

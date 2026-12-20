@@ -16,10 +16,9 @@ import {
   type NotificationSource,
 } from '@shared/notifications'
 import { api } from '@renderer/api/client'
-import { focusAgentTerminal } from '@renderer/state/actions/terminal'
+import { navigateToAgentTerminal } from '@renderer/state/actions/terminal'
 import { useApp } from '@renderer/state/appStore'
 import { activeWorktreeTerminal, type RepoState } from '@renderer/state/repoStore'
-import { toast } from '@renderer/state/uiStore'
 import { baseName } from '@renderer/util/format'
 import { pathKey, samePath } from '@renderer/util/paths'
 
@@ -226,21 +225,12 @@ export function notifyAgentChatEvent(cwd: string, sessionId: string, event: Agen
  * Intentionally does NOT mark the notification as read.
  */
 export async function navigateToNotification(notification: AppNotification): Promise<void> {
-  const app = useApp.getState()
   if (notification.source.kind === 'agent-terminal') {
-    const shown = await focusAgentTerminal(notification.source.terminalId, {
-      preferredCwd: notification.source.cwd,
-    })
-    if (!shown) {
-      const fallbackPath = notification.source.cwd ?? notification.source.repoPath
-      const existing = app.tabs.find((tab) => tab.kind === 'repo' && samePath(tab.repoPath, fallbackPath))
-      if (existing && existing.kind === 'repo') app.activateTab(existing.id)
-      else await app.openRepo(fallbackPath)
-      toast('info', 'Agent terminal was closed')
-    }
+    await navigateToAgentTerminal(notification.source)
     return
   }
 
+  const app = useApp.getState()
   let targetRepoPath = notification.source.repoPath
   const existing = app.tabs.find((tab) => tab.kind === 'repo' && samePath(tab.repoPath, targetRepoPath))
   if (existing && existing.kind === 'repo') {

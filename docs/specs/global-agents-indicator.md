@@ -2,8 +2,8 @@
 status: implemented
 tags: ["#agents", "#worktrees", "#toolbar", "#popover", "#ux"]
 created: 2026-12-18
-updated: 2026-12-19
-related: [docs/specs/agents-panel-merged-worktree-detection.md, docs/specs/system-notifications-default-off.md]
+updated: 2026-12-20
+related: [docs/specs/agents-panel-merged-worktree-detection.md, docs/specs/system-notifications-default-off.md, docs/specs/cli-agent-notification-navigation.md]
 ---
 
 # Global agents indicator
@@ -47,7 +47,7 @@ As a result, an agent waiting for user approval or a stopped agent with unmerged
   - it is stopped (`done` or `failed`, shell still open) on a checkout with uncommitted tracked/non-ignored untracked changes or an unmerged branch (reason: `"Stopped with unmerged work"`).
 - **FR-10** — Ready or stopped agent sessions on clean, merged checkouts with zero unpushed commits, and exited or ended agent sessions, must not be reported as needing attention.
 - **FR-11** — A stopped agent session on a checkout where another agent is actively working must not be reported as needing attention.
-- **FR-12** — The popover must pin a "Needs attention" section at the top above actively running agents, with each attention row displaying an amber dot and its specific reason label, and clicking any row must navigate to that agent.
+- **FR-12** — The popover must pin a "Needs attention" section at the top above actively running agents, with each attention row displaying an amber dot and its specific reason label, and clicking any row must navigate to that agent (for CLI agent rows, also switching the left panel to the expanded `Agents` tab as defined in `docs/specs/cli-agent-notification-navigation.md`).
 - **FR-13** — The popover header must report quit-safety independently from attention state: `"Safe to quit"` must be shown whenever no agent is actively running or mid-turn waiting for approval, even when ready or stopped agents need attention, and must be withheld whenever any agent is actively working or waiting for approval.
 - **FR-14** — Persistent needs-attention state must live only on the global indicator and must not create, duplicate, or alter entries in the notification bell.
 
@@ -79,7 +79,7 @@ As a result, an agent waiting for user approval or a stopped agent with unmerged
 | FR-3, TR-4 | Unit tests verifying escalation delay calculation before and after 60 seconds and steady default styling in CSS |
 | FR-8 | Unit tests covering summary labels for all combinations of running, waiting, attention-only, and idle states |
 | FR-9, FR-10, FR-11, TR-1 | Unit tests verifying attention reason mapping for waiting, ready, stopped, merged, clean, unpushed, dirty, exited, and co-running scenarios |
-| FR-12 | Unit tests for attention-first partitioning and ordering; E2E test verifying the pinned "Needs attention" section, reason labels, and navigation |
+| FR-12 | Unit tests for attention-first partitioning and ordering; E2E test verifying the pinned "Needs attention" section, reason labels, navigation, and switching the left panel to `Agents` for CLI agent rows |
 | FR-13, C-2 | Unit tests for `safeToQuit` and E2E test verifying `"Safe to quit"` appears alongside `"Needs attention"` for stopped-with-work agents and is hidden when working or waiting |
 | FR-14 | Code review confirming notification store and notification bell are untouched |
 | TR-2, TR-3 | Code review confirming checkout lookups are scoped to repos with open ready/stopped agent sessions and handle errors safely |

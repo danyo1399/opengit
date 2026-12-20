@@ -99,10 +99,12 @@ describe('notification bell and OS notifications', () => {
     await page.getByRole('menuitem', { name: 'Start Agent Session' }).hover()
     await page.getByRole('menuitem', { name: 'Claude Code' }).click()
 
-    // Wait until the agent is actively working, then hide the terminal and switch to Launchpad.
+    // Wait until the agent is actively working, then hide the terminal, switch left panel to List, and switch to Launchpad.
     await expect.poll(() => page.getByTestId('agent-session').getAttribute('data-activity'), { timeout: 20_000 }).toBe('working')
     await page.getByTestId('terminal-hide').click()
     await expect.poll(() => page.getByTestId('terminal-panel').isVisible()).toBe(false)
+    await page.getByRole('radio', { name: 'List' }).click()
+    await page.getByTestId('agents-view').waitFor({ state: 'detached' })
     await page.getByRole('tab', { name: 'Launchpad' }).click()
     await page.getByTestId('repo-view').waitFor({ state: 'detached' })
     await page.clock.fastForward(61_000)
@@ -116,7 +118,8 @@ describe('notification bell and OS notifications', () => {
     expect(osNotifs[0].title).toBe('Claude Code completed')
     expect(osNotifs[0].body).toContain('Notification bell implemented.')
 
-    // Open the popover and click the notification: navigates back to the repo and opens its terminal, without marking read.
+    // Open the popover and click the notification: navigates back to the repo, opens its terminal,
+    // and switches the left panel to the Agents list without marking read.
     await page.getByTestId('notification-bell').click()
     const popover = page.getByTestId('notification-popover')
     await popover.waitFor()
@@ -129,10 +132,61 @@ describe('notification bell and OS notifications', () => {
     await item.getByTestId('notification-open').click()
     await popover.waitFor({ state: 'detached' })
     await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('agents-view').waitFor()
+    expect(await page.getByRole('radio', { name: 'Agents' }).getAttribute('aria-checked')).toBe('true')
     await expect.poll(() => page.getByTestId('terminal-panel').isVisible()).toBe(true)
 
     // Still unread after clicking to navigate.
     expect(await page.getByTestId('notification-badge').innerText()).toBe('1')
+
+    // Clicking the notification also expands a manually collapsed left panel and switches it back to Agents.
+    await page.getByRole('radio', { name: 'List' }).click()
+    await page.getByTestId('agents-view').waitFor({ state: 'detached' })
+    await page.getByTestId('collapse-left').click()
+    await page.getByTestId('left-rail').waitFor()
+    await page.getByTestId('terminal-hide').click()
+    await expect.poll(() => page.getByTestId('terminal-panel').isVisible()).toBe(false)
+
+    await page.getByTestId('notification-bell').click()
+    await popover.waitFor()
+    await popover.getByTestId('notification-open').click()
+    await popover.waitFor({ state: 'detached' })
+    await page.getByTestId('left-rail').waitFor({ state: 'detached' })
+    await page.getByTestId('agents-view').waitFor()
+    expect(await page.getByRole('radio', { name: 'Agents' }).getAttribute('aria-checked')).toBe('true')
+    await expect.poll(() => page.getByTestId('terminal-panel').isVisible()).toBe(true)
+
+    // Clicking the notification from Launchpad while the repo tab has a diff view open expands
+    // the auto-collapsed left panel into Agents, without disabling auto-collapse on subsequent diffs.
+    await page.getByRole('radio', { name: 'List' }).click()
+    await page.getByTestId('agents-view').waitFor({ state: 'detached' })
+    await page.getByTestId('terminal-hide').click()
+    await expect.poll(() => page.getByTestId('terminal-panel').isVisible()).toBe(false)
+    await page.getByTestId('graph-wip').click()
+    await page.locator('[data-testid="unstaged-files"] [data-file="finish-agent"]').click()
+    await page.getByTestId('diff-view').waitFor()
+    await page.getByTestId('left-rail').waitFor()
+    await page.getByRole('tab', { name: 'Launchpad' }).click()
+    await page.getByTestId('repo-view').waitFor({ state: 'detached' })
+
+    await page.getByTestId('notification-bell').click()
+    await popover.waitFor()
+    await popover.getByTestId('notification-open').click()
+    await popover.waitFor({ state: 'detached' })
+    await page.getByTestId('repo-view').waitFor()
+    expect(await page.getByTestId('left-rail').count()).toBe(0)
+    await page.getByTestId('agents-view').waitFor()
+    expect(await page.getByRole('radio', { name: 'Agents' }).getAttribute('aria-checked')).toBe('true')
+    await expect.poll(() => page.getByTestId('terminal-panel').isVisible()).toBe(true)
+
+    await page.getByTestId('diff-view').click({ position: { x: 20, y: 20 } })
+    await page.keyboard.press('Escape')
+    await page.getByTestId('diff-view').waitFor({ state: 'detached' })
+    await page.locator('[data-testid="unstaged-files"] [data-file="finish-agent"]').click()
+    await page.getByTestId('diff-view').waitFor()
+    await page.getByTestId('left-rail').waitFor()
+    await page.keyboard.press('Escape')
+    await page.getByTestId('diff-view').waitFor({ state: 'detached' })
 
     // Explicitly mark as read: badge clears and read notification is hidden by default.
     await page.getByTestId('notification-bell').click()
@@ -195,13 +249,16 @@ describe('notification bell and OS notifications', () => {
     expect(firstOs[0].title).toBe('Agent chat completed')
     expect(firstOs[0].body).toContain('The command printed')
 
-    // Clicking the notification returns to the repo and opens the chat panel, keeping it unread.
+    // Clicking the notification returns to the repo and opens the chat panel, keeping it unread
+    // and leaving the left panel on the List tab.
     await page.getByTestId('notification-bell').click()
     const popover = page.getByTestId('notification-popover')
     await popover.waitFor()
     await popover.getByTestId('notification-open').click()
     await page.getByTestId('repo-view').waitFor()
     await page.getByTestId('chat-panel').waitFor()
+    expect(await page.getByRole('radio', { name: 'List' }).getAttribute('aria-checked')).toBe('true')
+    expect(await page.getByTestId('agents-view').count()).toBe(0)
     expect(await page.getByTestId('notification-badge').innerText()).toBe('1')
 
     // Turn off OS notifications in the popover and run a second prompt.

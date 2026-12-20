@@ -5,16 +5,34 @@ import type { RepoState } from '@renderer/state/repoStore'
 import type { Tab } from '@renderer/state/appStore'
 
 const showNotificationMock = vi.fn(async (_input: unknown) => undefined)
+const activateTabMock = vi.fn((id: string | null) => {
+  appStore.setState({ activeTabId: id })
+})
+const openRepoMock = vi.fn(async (target: string): Promise<Tab | null> => {
+  const existing = appStore.getState().tabs.find((tab) => tab.kind === 'repo' && tab.repoPath === target)
+  if (existing) {
+    appStore.setState({ activeTabId: existing.id })
+    return existing
+  }
+  return null
+})
+const toastMock = vi.fn()
+const showLeftAgentsPanelMock = vi.fn()
+
 const appStore = createStore<{
   settings: { systemNotifications: boolean }
   tabs: Tab[]
   activeTabId: string | null
   repoStores: Record<string, StoreApi<RepoState>>
+  activateTab: (id: string | null) => void
+  openRepo: (target: string) => Promise<Tab | null>
 }>()(() => ({
   settings: { systemNotifications: true },
   tabs: [],
   activeTabId: null,
   repoStores: {},
+  activateTab: activateTabMock,
+  openRepo: openRepoMock,
 }))
 
 vi.mock('@renderer/api/client', () => ({
@@ -39,11 +57,14 @@ vi.mock('@renderer/state/appStore', () => ({
 }))
 
 vi.mock('@renderer/state/uiStore', () => ({
-  toast: vi.fn(),
+  showLeftAgentsPanel: showLeftAgentsPanelMock,
+  toast: toastMock,
 }))
 
 const {
   isNotificationSourceVisible,
+  navigateToNotification,
+  navigateToNotificationById,
   notifyAgentChatEvent,
   recordChatInteraction,
   startNotificationEngagementTracking,
@@ -65,6 +86,9 @@ function makeRepoStore(path: string, initial: Partial<RepoState> = {}): StoreApi
         terminalMaximized: false,
         chatOpen: false,
         activeChatSessionId: null,
+        worktrees: [],
+        openChatSession: vi.fn(),
+        toggleChat: vi.fn(),
         ...initial,
       }) as RepoState,
   )
@@ -77,6 +101,10 @@ describe('notificationsStore engagement suppression', () => {
     vi.useFakeTimers()
     vi.setSystemTime(new Date('2026-12-18T00:00:00.000Z'))
     showNotificationMock.mockClear()
+    activateTabMock.mockClear()
+    openRepoMock.mockClear()
+    toastMock.mockClear()
+    showLeftAgentsPanelMock.mockClear()
     useNotifications.getState().clear()
     appStore.setState({
       settings: { systemNotifications: true },
@@ -223,5 +251,77 @@ describe('notificationsStore engagement suppression', () => {
       source: { kind: 'agent-terminal', repoPath, terminalId: 't-reused', cwd: repoPath, agentName: 'Claude Code' },
     })
     expect(showNotificationMock).toHaveBeenCalledTimes(3)
+  })
+
+  test('navigating to a CLI agent notification opens its terminal and switches the left panel to Agents, including via OS click and closed-terminal fallback', async () => {
+    const repoPath = '/repos/demo'
+    const repo = makeRepoStore(repoPath, {
+      terminalOpen: false,
+      activeTerminal: null,
+      terminals: [{ id: 't-cli', title: 'Antigravity CLI', exitCode: null, cwd: repoPath, agent: { name: 'Antigravity CLI', task: '' } }],
+    })
+    appStore.setState({
+      tabs: [
+        { id: 'repo-1', kind: 'repo', repoPath, commonDir: '/repos/demo/.git', name: 'demo' },
+        { id: 'launchpad', kind: 'launchpad' },
+      ],
+      activeTabId: 'launchpad',
+      repoStores: { [repoPath]: repo },
+    })
+
+    const added = useNotifications.getState().add({
+      kind: 'agent-complete',
+      title: 'Antigravity CLI completed',
+      body: 'Finished',
+      context: 'demo',
+      source: { kind: 'agent-terminal', repoPath, terminalId: 't-cli', cwd: repoPath, agentName: 'Antigravity CLI' },
+    })
+
+    // Clicking via OS notification id routes through the shared CLI agent navigation.
+    await navigateToNotificationById(added.id)
+    expect(appStore.getState().activeTabId).toBe('repo-1')
+    expect(repo.getState().terminalOpen).toBe(true)
+    expect(repo.getState().activeTerminal).toBe('t-cli')
+    expect(showLeftAgentsPanelMock).toHaveBeenCalledTimes(1)
+    expect(showLeftAgentsPanelMock).toHaveBeenCalledWith(repoPath)
+    expect(toastMock).not.toHaveBeenCalled()
+
+    // When the terminal was already closed, fallback activates the checkout, switches to Agents, and informs the user.
+    showLeftAgentsPanelMock.mockClear()
+    repo.setState({ terminals: [], terminalOpen: false, activeTerminal: null })
+    appStore.setState({ activeTabId: 'launchpad' })
+
+    await navigateToNotification(added)
+    expect(appStore.getState().activeTabId).toBe('repo-1')
+    expect(showLeftAgentsPanelMock).toHaveBeenCalledTimes(1)
+    expect(showLeftAgentsPanelMock).toHaveBeenCalledWith(repoPath)
+    expect(toastMock).toHaveBeenCalledWith('info', 'Agent terminal was closed')
+  })
+
+  test('navigating to a built-in Agent Chat notification opens the chat session without switching the left panel to Agents', async () => {
+    const repoPath = '/repos/demo'
+    const openChatSession = vi.fn()
+    const repo = makeRepoStore(repoPath, { openChatSession })
+    appStore.setState({
+      tabs: [
+        { id: 'repo-1', kind: 'repo', repoPath, commonDir: '/repos/demo/.git', name: 'demo' },
+        { id: 'launchpad', kind: 'launchpad' },
+      ],
+      activeTabId: 'launchpad',
+      repoStores: { [repoPath]: repo },
+    })
+
+    const added = useNotifications.getState().add({
+      kind: 'agent-chat-complete',
+      title: 'Agent chat completed',
+      body: 'Done',
+      context: 'demo',
+      source: { kind: 'agent-chat', repoPath, sessionId: 'chat-42' },
+    })
+
+    await navigateToNotification(added)
+    expect(appStore.getState().activeTabId).toBe('repo-1')
+    expect(openChatSession).toHaveBeenCalledWith('chat-42')
+    expect(showLeftAgentsPanelMock).not.toHaveBeenCalled()
   })
 })
