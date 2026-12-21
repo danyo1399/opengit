@@ -27,7 +27,7 @@ import {
   X,
 } from 'lucide-react'
 import { api, errorMessage, useAppEvent } from '@renderer/api/client'
-import { useApp } from '@renderer/state/appStore'
+import { flushSettingsSaves, useApp } from '@renderer/state/appStore'
 import { recordChatInteraction } from '@renderer/state/notificationsStore'
 import { useRepo, useRepoStore } from '@renderer/state/repoStore'
 import { openContextMenu, openDropup, toast, type MenuItem } from '@renderer/state/uiStore'
@@ -77,13 +77,12 @@ import { resolveDefaultBranchCheckout } from '@shared/defaultBranch'
 import {
   AI_REASONING_EFFORT_LABELS,
   clampReasoningEffort,
-  effectiveAiReasoningEffort,
+  effectiveChatReasoningEffort,
   modelReasoningLevels,
   modelRefKey,
   parseModelRefKey,
   validReasoningEffort,
 } from '@shared/settings'
-import type { AiReasoningEffort } from '@shared/types'
 import '../styles/agentChat.css'
 
 /** A file or image waiting in the composer to go with the next message. */
@@ -216,15 +215,19 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
   const chatMinimalView = useApp((state) => state.settings.agents.chatMinimalView ?? false)
   const chatSessionsSidebar = useApp((state) => state.settings.agents.chatSessionsSidebar ?? false)
   const aiSettings = useApp((state) => state.settings.ai)
-  const aiSettingsKey = JSON.stringify(aiSettings)
+  const aiSessionSettingsKey = JSON.stringify({
+    providers: aiSettings.providers,
+    defaultModel: aiSettings.defaultModel,
+    chatModel: aiSettings.chatModel,
+    chatDisabledModels: aiSettings.chatDisabledModels,
+    promptOverrides: aiSettings.promptOverrides,
+  })
   const updateSettings = useApp((state) => state.updateSettings)
   const showPreferences = useApp((state) => state.showPreferences)
   const [sessions, setSessions] = useState<AgentSessionSummary[]>([])
   const [models, setModels] = useState<AgentModelInfo[]>([])
   const [defaultModel, setDefaultModel] = useState<AgentModelInfo | null>(null)
   const [draftModel, setDraftModel] = useState<AgentModelInfo | null>(null)
-  const [defaultReasoningEffort, setDefaultReasoningEffort] = useState<AiReasoningEffort>(() => effectiveAiReasoningEffort(aiSettings))
-  const [draftReasoningEffort, setDraftReasoningEffort] = useState<AiReasoningEffort | null>(null)
   const [listLoaded, setListLoaded] = useState(false)
   const [session, setSession] = useState<AgentSessionInfo | null>(null)
   const [transcript, setTranscript] = useState<AgentTranscript | null>(null)
@@ -243,10 +246,9 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
   const picker = useRef<HTMLInputElement>(null)
   const activeSessionIdRef = useRef<string | null>(activeChatSessionId)
   const justCreatedIdRef = useRef<string | null>(null)
-  const prevAiKeyRef = useRef(aiSettingsKey)
+  const prevAiKeyRef = useRef(aiSessionSettingsKey)
   const prevRepoPathRef = useRef(repoPath)
   const prevChatModelPrefRef = useRef(JSON.stringify(aiSettings.chatModel))
-  const prevChatReasoningPrefRef = useRef(JSON.stringify([aiSettings.reasoningEffort ?? null, aiSettings.chatReasoningEffort ?? null]))
   const prefilledLaunchNonceRef = useRef<number | null>(null)
   const handledLaunchNonceRef = useRef<number | null>(null)
   const launchTokenRef = useRef(0)
@@ -283,24 +285,19 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
     const repoChanged = prevRepoPathRef.current !== repoPath
     const chatModelPrefKey = JSON.stringify(aiSettings.chatModel)
     const chatModelPrefChanged = prevChatModelPrefRef.current !== chatModelPrefKey
-    const chatReasoningPrefKey = JSON.stringify([aiSettings.reasoningEffort ?? null, aiSettings.chatReasoningEffort ?? null])
-    const chatReasoningPrefChanged = prevChatReasoningPrefRef.current !== chatReasoningPrefKey
     prevRepoPathRef.current = repoPath
     prevChatModelPrefRef.current = chatModelPrefKey
-    prevChatReasoningPrefRef.current = chatReasoningPrefKey
     api.chat.list(repoPath).then(
       (list) => {
         if (!current) return
         setSessions(list.sessions)
         setModels(list.models)
         setDefaultModel(list.defaultModel)
-        setDefaultReasoningEffort(list.defaultReasoningEffort ?? effectiveAiReasoningEffort(aiSettings))
         setDraftModel((prev) => {
           if (repoChanged || chatModelPrefChanged) return null
           if (prev && list.models.some((m) => m.provider === prev.provider && m.id === prev.id)) return prev
           return null
         })
-        if (repoChanged || chatReasoningPrefChanged) setDraftReasoningEffort(null)
         setListLoaded(true)
       },
       (cause) => {
@@ -312,17 +309,16 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
     return () => {
       current = false
     }
-  }, [repoPath, aiSettingsKey])
+  }, [repoPath, aiSessionSettingsKey])
 
   useEffect(() => {
     setDraftModel(null)
-    setDraftReasoningEffort(null)
     setImagePreview((prev) => (prev?.kind === 'message' ? null : prev))
   }, [repoPath, activeChatSessionId])
 
   useEffect(() => {
-    const aiChanged = prevAiKeyRef.current !== aiSettingsKey
-    prevAiKeyRef.current = aiSettingsKey
+    const aiChanged = prevAiKeyRef.current !== aiSessionSettingsKey
+    prevAiKeyRef.current = aiSessionSettingsKey
     if (!activeChatSessionId) {
       activeSessionIdRef.current = null
       justCreatedIdRef.current = null
@@ -356,14 +352,10 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
     return () => {
       current = false
     }
-  }, [repoPath, activeChatSessionId, aiSettingsKey])
+  }, [repoPath, activeChatSessionId, aiSessionSettingsKey])
 
   useAppEvent('chat:defaultModel', ({ model }) => {
     setDefaultModel(model)
-  })
-
-  useAppEvent('chat:defaultReasoningEffort', ({ reasoningEffort }) => {
-    setDefaultReasoningEffort(reasoningEffort)
   })
 
   useAppEvent('chat:event', ({ cwd, sessionId, event }) => {
@@ -391,7 +383,6 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
             archived: match.archived,
             unread: match.unread,
             model: match.model ?? prev.model,
-            reasoningEffort: match.reasoningEffort ?? prev.reasoningEffort,
             detached: match.detached,
           }
         : prev,
@@ -421,7 +412,7 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
   const availableModels = session ? session.models : models
   const supportedReasoningEfforts = modelReasoningLevels(activeModel)
   const activeReasoningEffort = clampReasoningEffort(
-    session ? (session.reasoningEffort ?? defaultReasoningEffort) : (draftReasoningEffort ?? defaultReasoningEffort),
+    effectiveChatReasoningEffort(aiSettings),
     supportedReasoningEfforts,
   )
   const inputEnabled = listLoaded && !!activeModel && !isDetached
@@ -477,38 +468,40 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
 
     const token = ++launchTokenRef.current
     const text = chatLaunchRequest.text.trim()
-    void sendLaunchChatRequest({
-      store,
-      chatApi: api.chat,
-      repoPath,
-      text,
-      context: chatLaunchRequest.context,
-      model: { provider: launchModel.provider, id: launchModel.id },
-      promptFeature: chatLaunchRequest.promptFeature,
-      reasoningEffort: draftReasoningEffort,
-      isStale: () => launchTokenRef.current !== token,
-      onBeforeSend: () => {
-        activeSessionIdRef.current = null
-        justCreatedIdRef.current = null
-        setSession(null)
-        setTranscript(null)
-        setLoadingSession(false)
-        setError(null)
-        setDraft('')
-        scrollToBottom()
-      },
-      onSessionCreated: (created) => {
-        setDraftModel(null)
-        setDraftReasoningEffort(null)
-        justCreatedIdRef.current = created.id
-        activeSessionIdRef.current = created.id
-        adopt(created, false)
-        promoteDraftChatContext(created.id)
-      },
-      onRestore: (restoredText) => setDraft(restoredText),
-      onError: (cause) => toast('error', 'The agent could not start', errorMessage(cause)),
-    })
-  }, [chatLaunchRequest, listLoaded, repoPath, draftModel, defaultModel, draftReasoningEffort])
+    void (async () => {
+      await flushSettingsSaves()
+      if (launchTokenRef.current !== token) return
+      await sendLaunchChatRequest({
+        store,
+        chatApi: api.chat,
+        repoPath,
+        text,
+        context: chatLaunchRequest.context,
+        model: { provider: launchModel.provider, id: launchModel.id },
+        promptFeature: chatLaunchRequest.promptFeature,
+        isStale: () => launchTokenRef.current !== token,
+        onBeforeSend: () => {
+          activeSessionIdRef.current = null
+          justCreatedIdRef.current = null
+          setSession(null)
+          setTranscript(null)
+          setLoadingSession(false)
+          setError(null)
+          setDraft('')
+          scrollToBottom()
+        },
+        onSessionCreated: (created) => {
+          setDraftModel(null)
+          justCreatedIdRef.current = created.id
+          activeSessionIdRef.current = created.id
+          adopt(created, false)
+          promoteDraftChatContext(created.id)
+        },
+        onRestore: (restoredText) => setDraft(restoredText),
+        onError: (cause) => toast('error', 'The agent could not start', errorMessage(cause)),
+      })
+    })()
+  }, [chatLaunchRequest, listLoaded, repoPath, draftModel, defaultModel])
 
   // Keep the newest part in view as it is written, unless the user scrolled up to read earlier messages.
   useLayoutEffect(() => {
@@ -668,6 +661,7 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
     recall.dismiss()
     const text = draft.trim()
     const sendingFiles = attached
+    await flushSettingsSaves()
     await sendManualChatMessage({
       store,
       chatApi: api.chat,
@@ -676,7 +670,6 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
       fileAttachments: sendingFiles.map((item) => item.attachment),
       targetSessionId: activeSessionIdRef.current,
       model: activeModel ? { provider: activeModel.provider, id: activeModel.id } : null,
-      reasoningEffort: draftReasoningEffort,
       onBeforeSend: () => {
         setDraft('')
         setAttached([])
@@ -685,7 +678,6 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
       },
       onSessionCreated: (created) => {
         setDraftModel(null)
-        setDraftReasoningEffort(null)
         justCreatedIdRef.current = created.id
         activeSessionIdRef.current = created.id
         adopt(created, false)
@@ -852,7 +844,6 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
     launchTokenRef.current++
     setError(null)
     setDraftModel(null)
-    setDraftReasoningEffort(null)
     setImagePreview(null)
     activeSessionIdRef.current = null
     setActiveChatSession(null)
@@ -1221,17 +1212,13 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
                 className="og-chat__reasoning"
                 aria-label="Reasoning effort"
                 data-testid="chat-reasoning"
-                data-tip="Reasoning effort for this chat session"
+                data-tip="Reasoning effort for Agent chat (saved per profile)"
                 value={activeReasoningEffort}
                 disabled={busy || isDetached || supportedReasoningEfforts.length <= 1}
                 onChange={(event) => {
                   const next = validReasoningEffort(event.target.value)
                   if (!next) return
-                  if (session && session.id === activeChatSessionId) {
-                    void run(() => api.chat.setReasoningEffort(repoPath, next, session.id), 'The reasoning effort could not be changed')()
-                  } else {
-                    setDraftReasoningEffort(next)
-                  }
+                  void updateSettings({ ai: { chatReasoningEffort: next } })
                 }}
               >
                 {supportedReasoningEfforts.map((level) => (

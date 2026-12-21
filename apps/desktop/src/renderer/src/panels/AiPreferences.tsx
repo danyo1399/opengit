@@ -13,7 +13,6 @@ import {
   AI_REASONING_EFFORTS,
   AI_REASONING_EFFORT_LABELS,
   CHAT_MODEL_LAST_USED,
-  CHAT_REASONING_EFFORT_LAST_USED,
   DEFAULT_AI_REASONING_EFFORT,
   effectiveAiReasoningEffort,
   isChatModelDisabled,
@@ -701,10 +700,7 @@ export function AiPreferences() {
       : ai.chatModel
         ? modelRefKey(ai.chatModel)
         : ''
-  const chatReasoningEffortKey =
-    ai.chatReasoningEffort === CHAT_REASONING_EFFORT_LAST_USED
-      ? CHAT_REASONING_EFFORT_LAST_USED
-      : (validReasoningEffort(ai.chatReasoningEffort) ?? '')
+  const chatReasoningEffortKey = validReasoningEffort(ai.chatReasoningEffort) ?? ''
 
   const chatModels = useMemo(() => models.filter((model) => !isChatModelDisabled(ai, model)), [models, ai.chatDisabledModels])
 
@@ -816,7 +812,7 @@ export function AiPreferences() {
         <div className="og-pref__row">
           <div className="og-pref__label">
             <div>Agent chat reasoning effort</div>
-            <div className="og-hint">Optional separate default reasoning effort for new Agent chat sessions.</div>
+            <div className="og-hint">Optional separate reasoning effort for Agent chat. Stays in sync with the Agent chat reasoning selector for the current profile.</div>
           </div>
           <div className="og-pref__control">
             <Select
@@ -826,7 +822,6 @@ export function AiPreferences() {
               onChange={(event) => saveAi({ chatReasoningEffort: validChatReasoningEffortSetting(event.target.value) })}
               options={[
                 { value: '', label: 'Same as default' },
-                { value: CHAT_REASONING_EFFORT_LAST_USED, label: 'Last effort used' },
                 ...AI_REASONING_EFFORTS.map((level) => ({ value: level, label: AI_REASONING_EFFORT_LABELS[level] })),
               ]}
             />

@@ -142,7 +142,7 @@ export interface AgentChatSessionHandle {
   syncModel(preferred: AiModelRef | null): Promise<void>
   /** Set the session's reasoning effort level, returning the effective clamped effort. */
   setReasoningEffort?(effort: AiReasoningEffort): AiReasoningEffort
-  /** Sync an uncommitted draft session's reasoning effort when app AI settings change. */
+  /** Sync a live session's reasoning effort when app AI settings change. */
   syncReasoningEffort?(preferred: AiReasoningEffort): void
   /** Toggle read-only mode on a live session so active tools and system instructions update for subsequent turns. */
   setReadOnly?(readOnly: boolean): void

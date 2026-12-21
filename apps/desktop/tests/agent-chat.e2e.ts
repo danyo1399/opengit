@@ -2553,51 +2553,56 @@ describe('agent chat', () => {
     expect(JSON.stringify(model.requests[0])).toContain('<git-context kind=\\"diff\\"')
   })
 
-  test('shows reasoning effort selector for reasoning models, sends selected effort, hides for non-reasoning models, and persists across restart', async () => {
+  test('persists profile-level reasoning effort across new chats and restarts, preserves across non-reasoning model toggle, and isolates profiles', async () => {
     const model = await standInAgentModel({ streamText: async (emit) => emit('Reasoned reply.') })
     cleanups.push(model.close)
 
     const fixture = await createFixture(async (f) => {
       await f.write('README.md', '# demo\n')
       f.commit('First', '2026-11-01T10:00:00Z')
-      await fs.mkdir(f.path('user-data'), { recursive: true })
+      await fs.mkdir(f.path('user-data-a'), { recursive: true })
+      await fs.mkdir(f.path('user-data-b'), { recursive: true })
     })
-    const userDataDir = fixture.path('user-data')
+    const userDataDirA = fixture.path('user-data-a')
+    const userDataDirB = fixture.path('user-data-b')
 
-    app = await launchApp({ openPath: fixture.dir, userDataDir })
+    app = await launchApp({ openPath: fixture.dir, userDataDir: userDataDirA })
     const { page } = app
     await page.getByTestId('repo-view').waitFor()
 
-    const saved = await page.evaluate(
-      (baseUrl) =>
-        window.opengit.invoke('app.updateSettings', [
-          {
-            ai: {
-              providers: [
-                {
-                  id: 'standin',
-                  name: 'Stand-in',
-                  kind: 'custom',
-                  enabled: true,
-                  api: 'openai-completions',
-                  baseUrl,
-                  apiKey: 'stand-in-key',
-                  models: [
-                    { id: 'thinker', name: 'Thinker', images: true, reasoning: true },
-                    { id: 'plain', name: 'Plain', images: true, reasoning: false },
-                  ],
-                },
-              ],
-              defaultModel: { provider: 'standin', id: 'thinker' },
-              chatModel: null,
-              reasoningEffort: 'low',
+    const configureProfile = async (targetPage: typeof page) => {
+      const saved = await targetPage.evaluate(
+        (baseUrl) =>
+          window.opengit.invoke('app.updateSettings', [
+            {
+              ai: {
+                providers: [
+                  {
+                    id: 'standin',
+                    name: 'Stand-in',
+                    kind: 'custom',
+                    enabled: true,
+                    api: 'openai-completions',
+                    baseUrl,
+                    apiKey: 'stand-in-key',
+                    models: [
+                      { id: 'thinker', name: 'Thinker', images: true, reasoning: true },
+                      { id: 'plain', name: 'Plain', images: true, reasoning: false },
+                    ],
+                  },
+                ],
+                defaultModel: { provider: 'standin', id: 'thinker' },
+                chatModel: null,
+                reasoningEffort: 'low',
+              },
             },
-          },
-        ]),
-      model.url,
-    )
-    expect(saved).toMatchObject({ ok: true })
+          ]),
+        model.url,
+      )
+      expect(saved).toMatchObject({ ok: true })
+    }
 
+    await configureProfile(page)
     await page.getByTestId('toolbar-chat').click()
     await page.getByTestId('agent-chat').waitFor()
 
@@ -2607,14 +2612,17 @@ describe('agent chat', () => {
     await reasoningSelect.waitFor()
     await expect.poll(() => reasoningSelect.inputValue()).toBe('low')
 
-    // Switching draft model to a non-reasoning model hides the reasoning effort selector.
+    // Selecting a level in a draft persists across New chat without resetting.
+    await reasoningSelect.selectOption('high')
+    await expect.poll(() => reasoningSelect.inputValue()).toBe('high')
+    await page.getByTestId('chat-new').click()
+    await expect.poll(() => reasoningSelect.inputValue()).toBe('high')
+
+    // Toggling to a non-reasoning model hides the selector; toggling back restores 'high'.
     await modelSelect.selectOption('standin/plain')
     await reasoningSelect.waitFor({ state: 'detached' })
-
-    // Switching back to a reasoning model restores the reasoning effort selector, and picking 'high' before first send applies to the created session.
     await modelSelect.selectOption('standin/thinker')
     await reasoningSelect.waitFor()
-    await reasoningSelect.selectOption('high')
     await expect.poll(() => reasoningSelect.inputValue()).toBe('high')
 
     await page.getByTestId('chat-input').fill('First reasoning check')
@@ -2623,7 +2631,7 @@ describe('agent chat', () => {
     await page.getByTestId('chat-stop').waitFor({ state: 'detached' })
     expect((model.requests[0] as { reasoning_effort?: unknown }).reasoning_effort).toBe('high')
 
-    // Changing reasoning effort mid-session updates subsequent turns and persists across app restarts.
+    // Changing reasoning effort in a committed session updates subsequent turns and persists profile-wide.
     await reasoningSelect.selectOption('minimal')
     await expect.poll(() => reasoningSelect.inputValue()).toBe('minimal')
     await page.getByTestId('chat-input').fill('Second reasoning check')
@@ -2632,14 +2640,46 @@ describe('agent chat', () => {
     await page.getByTestId('chat-stop').waitFor({ state: 'detached' })
     expect((model.requests[1] as { reasoning_effort?: unknown }).reasoning_effort).toBe('minimal')
 
-    // Reopen the committed session after restarting the app and confirm reasoning effort 'minimal' persisted.
+    // Confirm ai.chatReasoningEffort is stored separately from ai.reasoningEffort.
+    const storedA = await page.evaluate(() =>
+      window.opengit.invoke<{ ai: { reasoningEffort?: string; chatReasoningEffort?: string } }>('app.getSettings', []),
+    )
+    expect(storedA).toMatchObject({ ok: true, value: { ai: { reasoningEffort: 'low', chatReasoningEffort: 'minimal' } } })
+
+    // Restart profile A: both a fresh draft chat and reopening the committed session show 'minimal'.
     await app.close()
     app = null
-    app = await launchApp({ openPath: fixture.dir, userDataDir })
+    app = await launchApp({ openPath: fixture.dir, userDataDir: userDataDirA })
     await app.page.getByTestId('repo-view').waitFor()
     await app.page.getByTestId('toolbar-chat').click()
     await app.page.getByTestId('agent-chat').waitFor()
+    await expect.poll(() => app!.page.getByTestId('chat-reasoning').inputValue()).toBe('minimal')
     await app.page.getByTestId('chat-session-item').first().click()
+    await expect.poll(() => app!.page.getByTestId('chat-reasoning').inputValue()).toBe('minimal')
+
+    // Switch to profile B: starts independently at its own default ('low') and persists its own choice ('xhigh' clamped or 'high').
+    await app.close()
+    app = null
+    app = await launchApp({ openPath: fixture.dir, userDataDir: userDataDirB })
+    await app.page.getByTestId('repo-view').waitFor()
+    await configureProfile(app.page)
+    await app.page.getByTestId('toolbar-chat').click()
+    await app.page.getByTestId('agent-chat').waitFor()
+    await expect.poll(() => app!.page.getByTestId('chat-reasoning').inputValue()).toBe('low')
+    await app.page.getByTestId('chat-reasoning').selectOption('medium')
+    await expect.poll(() => app!.page.getByTestId('chat-reasoning').inputValue()).toBe('medium')
+    const storedB = await app.page.evaluate(() =>
+      window.opengit.invoke<{ ai: { reasoningEffort?: string; chatReasoningEffort?: string } }>('app.getSettings', []),
+    )
+    expect(storedB).toMatchObject({ ok: true, value: { ai: { reasoningEffort: 'low', chatReasoningEffort: 'medium' } } })
+
+    // Confirm profile A remained untouched at 'minimal'.
+    await app.close()
+    app = null
+    app = await launchApp({ openPath: fixture.dir, userDataDir: userDataDirA })
+    await app.page.getByTestId('repo-view').waitFor()
+    await app.page.getByTestId('toolbar-chat').click()
+    await app.page.getByTestId('agent-chat').waitFor()
     await expect.poll(() => app!.page.getByTestId('chat-reasoning').inputValue()).toBe('minimal')
   })
 

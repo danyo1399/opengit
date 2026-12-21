@@ -446,7 +446,7 @@ describe('AI assistance', () => {
     }
   })
 
-  test('lets the user configure default and Agent chat reasoning effort in Preferences › AI and persists across restarts', async () => {
+  test('lets the user configure default and Agent chat reasoning effort in Preferences › AI, removes "Last effort used", and syncs bidirectionally across restarts', async () => {
     const fixture = await createFixture(async (f) => {
       await f.write('README.md', '# demo\n')
       f.commit('First', '2026-11-01T10:00:00Z')
@@ -456,6 +456,29 @@ describe('AI assistance', () => {
     app = await launchApp({ openPath: fixture.dir, userDataDir })
     const { page } = app
     await page.getByTestId('repo-view').waitFor()
+
+    await page.evaluate(() =>
+      window.opengit.invoke('app.updateSettings', [
+        {
+          ai: {
+            providers: [
+              {
+                id: 'standin',
+                name: 'Stand-in',
+                kind: 'custom',
+                enabled: true,
+                api: 'openai-completions',
+                baseUrl: 'http://127.0.0.1:1/v1',
+                apiKey: 'stand-in-key',
+                models: [{ id: 'thinker', name: 'Thinker', images: true, reasoning: true }],
+              },
+            ],
+            defaultModel: { provider: 'standin', id: 'thinker' },
+            chatModel: null,
+          },
+        },
+      ]),
+    )
 
     await page.getByRole('tablist', { name: 'Open repositories' }).getByRole('button', { name: 'Preferences', exact: true }).click()
     await page.getByTestId('preferences').waitFor()
@@ -467,12 +490,29 @@ describe('AI assistance', () => {
     await expect.poll(() => defaultReasoning.inputValue()).toBe('medium')
     await expect.poll(() => chatReasoning.inputValue()).toBe('')
 
+    // "Last effort used" option has been removed.
+    const optionValues = await chatReasoning.locator('option').evaluateAll((opts) => opts.map((o) => (o as HTMLOptionElement).value))
+    expect(optionValues).not.toContain('last')
+
     await defaultReasoning.selectOption('high')
-    await chatReasoning.selectOption('last')
+    await chatReasoning.selectOption('low')
     await waitFor(
       () => page.evaluate(() => window.opengit.invoke<{ ai: { reasoningEffort?: string; chatReasoningEffort?: unknown } }>('app.getSettings', [])),
-      (res) => res.ok && res.value.ai.reasoningEffort === 'high' && res.value.ai.chatReasoningEffort === 'last',
+      (res) => res.ok && res.value.ai.reasoningEffort === 'high' && res.value.ai.chatReasoningEffort === 'low',
       'reasoning effort preferences to be persisted',
+    )
+
+    // Bidirectional sync: changing reasoning effort in Agent chat updates Preferences › AI without altering ai.reasoningEffort.
+    await page.locator('[data-tab-id^="repo:"]').click()
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('toolbar-chat').click()
+    await page.getByTestId('agent-chat').waitFor()
+    await expect.poll(() => page.getByTestId('chat-reasoning').inputValue()).toBe('low')
+    await page.getByTestId('chat-reasoning').selectOption('minimal')
+    await waitFor(
+      () => page.evaluate(() => window.opengit.invoke<{ ai: { reasoningEffort?: string; chatReasoningEffort?: unknown } }>('app.getSettings', [])),
+      (res) => res.ok && res.value.ai.reasoningEffort === 'high' && res.value.ai.chatReasoningEffort === 'minimal',
+      'Agent chat reasoning change to sync to settings',
     )
 
     // Persists across app restart with the same profile directory.
@@ -485,7 +525,7 @@ describe('AI assistance', () => {
     await app.page.locator('.og-pref__nav').getByRole('button', { name: 'AI', exact: true }).click()
     await app.page.getByTestId('preferences-ai').waitFor()
     await expect.poll(() => app!.page.getByTestId('ai-reasoning-effort').inputValue()).toBe('high')
-    await expect.poll(() => app!.page.getByTestId('ai-chat-reasoning-effort').inputValue()).toBe('last')
+    await expect.poll(() => app!.page.getByTestId('ai-chat-reasoning-effort').inputValue()).toBe('minimal')
   })
 
   test('generates a stash message on demand from the Stash tab button', async () => {

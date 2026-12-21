@@ -822,7 +822,7 @@ export interface AgentChatApi {
   create(
     cwd: string,
     model?: AiModelRef | null,
-    options?: { promptFeature?: AiPromptFeatureKey; reasoningEffort?: AiReasoningEffort | null },
+    options?: { promptFeature?: AiPromptFeatureKey },
   ): Promise<AgentSessionInfo>
   /**
    * Copy a session's history into a new session, in its own checkout or another one, leaving the source as it was.
@@ -840,8 +840,6 @@ export interface AgentChatApi {
   /** Start a fresh draft session in `cwd` (leaving existing committed sessions intact). */
   reset(cwd: string, sessionId?: string): Promise<AgentSessionInfo>
   setModel(cwd: string, provider: string, id: string, sessionId?: string): Promise<AgentSessionInfo>
-  /** Change the reasoning effort level for a chat session. */
-  setReasoningEffort(cwd: string, effort: AiReasoningEffort, sessionId?: string): Promise<AgentSessionInfo>
   /** Rename a session manually. */
   rename(cwd: string, sessionId: string, title: string): Promise<AgentSessionSummary>
   /** Archive or unarchive a session. */

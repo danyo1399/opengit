@@ -660,7 +660,6 @@ export interface AgentSessionSummary {
   busy: boolean
   waitingApproval: boolean
   model: AgentModelInfo | null
-  reasoningEffort?: AiReasoningEffort
   messageCount: number
   /** Present when this session was preserved from a removed worktree and is read-only. */
   detached?: DetachedSessionOrigin
@@ -671,7 +670,6 @@ export interface AgentSessionListInfo {
   cwd: string
   sessions: AgentSessionSummary[]
   defaultModel: AgentModelInfo | null
-  defaultReasoningEffort?: AiReasoningEffort
   models: AgentModelInfo[]
 }
 
@@ -688,7 +686,6 @@ export interface AgentSessionInfo {
   transcript: AgentTranscript
   /** The model in use, or null when no model is configured. */
   model: AgentModelInfo | null
-  reasoningEffort?: AiReasoningEffort
   models: AgentModelInfo[]
   /** Present when this session was preserved from a removed worktree and is read-only. */
   detached?: DetachedSessionOrigin

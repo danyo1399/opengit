@@ -29,13 +29,8 @@ import type { AgentChatApi } from '../shared/api'
 import { AI_PROMPT_OVERRIDE_KEYS, formatAiCustomInstructions } from '../shared/aiPrompts'
 import {
   CHAT_MODEL_LAST_USED,
-  CHAT_REASONING_EFFORT_LAST_USED,
-  clampReasoningEffort,
-  DEFAULT_AI_REASONING_EFFORT,
-  effectiveAiReasoningEffort,
+  effectiveChatReasoningEffort,
   isChatModelDisabled,
-  isExplicitReasoningEffort,
-  modelReasoningLevels,
   validReasoningEffort,
 } from '../shared/settings'
 import type { AiModelRef, AiPromptFeatureKey, AiReasoningEffort, AiSettings, AppEvents } from '../shared/types'
@@ -57,7 +52,6 @@ interface StoredSessionMeta {
   archived: boolean
   unread: boolean
   model: AgentModelInfo | null
-  reasoningEffort?: AiReasoningEffort
   piSessionFile?: string
   promptFeature?: AiPromptFeatureKey
   messageCount: number
@@ -97,7 +91,7 @@ interface LiveSession {
   firstPromptText: string
   firstAttachmentNames: string[]
   promptFeature?: AiPromptFeatureKey
-  reasoningEffortExplicit: boolean
+  pendingReasoningEffort: AiReasoningEffort | null
   aiTitleAttempted: boolean
   disposed: boolean
 }
@@ -118,7 +112,7 @@ export interface CreateAgentChatOptions {
   /** Optional resolver to locate the main checkout (and original branch) when a linked worktree is removed. */
   resolveMainCheckout?: (cwd: string) => Promise<{ mainCwd: string; branch?: string; worktreeName?: string } | null>
   /** Optional event broadcaster override (useful in unit tests outside Electron). */
-  emitEvent?: <K extends 'chat:event' | 'chat:sessions' | 'chat:defaultModel' | 'chat:defaultReasoningEffort'>(event: K, payload: AppEvents[K]) => void
+  emitEvent?: <K extends 'chat:event' | 'chat:sessions' | 'chat:defaultModel'>(event: K, payload: AppEvents[K]) => void
 }
 
 const ABORT_TIMEOUT_MS = 5_000
@@ -221,7 +215,6 @@ function parseStoredIndex(raw: unknown): StoredSessionMeta[] {
     seen.add(id)
     const createdAt = typeof item.createdAt === 'number' && Number.isFinite(item.createdAt) ? item.createdAt : Date.now()
     const updatedAt = typeof item.updatedAt === 'number' && Number.isFinite(item.updatedAt) ? item.updatedAt : createdAt
-    const reasoningEffort = validReasoningEffort(item.reasoningEffort)
     const detached = parseStoredDetached(item.detached, updatedAt)
     parsed.push({
       id,
@@ -233,7 +226,6 @@ function parseStoredIndex(raw: unknown): StoredSessionMeta[] {
       archived: detached ? true : Boolean(item.archived),
       unread: Boolean(item.unread),
       model: parseStoredModel(item.model),
-      ...(reasoningEffort ? { reasoningEffort } : {}),
       ...(typeof item.piSessionFile === 'string' && item.piSessionFile.trim() ? { piSessionFile: item.piSessionFile.trim() } : {}),
       ...(parsePromptFeature(item.promptFeature) && parsePromptFeature(item.promptFeature) !== 'agentChat'
         ? { promptFeature: parsePromptFeature(item.promptFeature) }
@@ -251,18 +243,16 @@ function parseStoredTranscript(raw: unknown): AgentTranscript {
   return sanitizePersistedTranscript({ items, busy: false })
 }
 
-function parseStoredState(raw: unknown): { lastModel: AiModelRef | null; lastReasoningEffort: AiReasoningEffort | null } {
-  if (!raw || typeof raw !== 'object') return { lastModel: null, lastReasoningEffort: null }
-  const obj = raw as { lastModel?: unknown; lastReasoningEffort?: unknown }
-  const lastReasoningEffort = validReasoningEffort(obj.lastReasoningEffort) ?? null
+function parseStoredState(raw: unknown): { lastModel: AiModelRef | null } {
+  if (!raw || typeof raw !== 'object') return { lastModel: null }
+  const obj = raw as { lastModel?: unknown }
   const candidate = obj.lastModel
-  if (!candidate || typeof candidate !== 'object') return { lastModel: null, lastReasoningEffort }
+  if (!candidate || typeof candidate !== 'object') return { lastModel: null }
   const { provider, id } = candidate as { provider?: unknown; id?: unknown }
   const cleanProvider = typeof provider === 'string' ? provider.trim() : ''
   const cleanId = typeof id === 'string' ? id.trim() : ''
   return {
     lastModel: cleanProvider && cleanId ? { provider: cleanProvider, id: cleanId } : null,
-    lastReasoningEffort,
   }
 }
 
@@ -288,7 +278,6 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
   let indexDirtySeq = 0
   let indexWriteSeq = 0
   let lastUsedModel: AiModelRef | null = null
-  let lastUsedReasoningEffort: AiReasoningEffort | null = null
   let stateDirtySeq = 0
   let stateWriteSeq = 0
   let loadedPromise: Promise<void> | null = null
@@ -368,7 +357,7 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
   }
 
   function serializeState(): string {
-    return `${JSON.stringify({ lastModel: lastUsedModel, ...(lastUsedReasoningEffort ? { lastReasoningEffort: lastUsedReasoningEffort } : {}) }, null, 2)}\n`
+    return `${JSON.stringify({ lastModel: lastUsedModel }, null, 2)}\n`
   }
 
   function saveState(): void {
@@ -402,28 +391,11 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
     }
   }
 
-  function preferredChatReasoningEffort(ai: AiSettings | undefined = aiSettings): AiReasoningEffort {
-    if (!ai) return DEFAULT_AI_REASONING_EFFORT
-    if (ai.chatReasoningEffort === CHAT_REASONING_EFFORT_LAST_USED) {
-      return lastUsedReasoningEffort ?? effectiveAiReasoningEffort(ai)
-    }
-    if (isExplicitReasoningEffort(ai.chatReasoningEffort)) return ai.chatReasoningEffort
-    return effectiveAiReasoningEffort(ai)
-  }
-
-  function rememberLastReasoningEffort(effort: AiReasoningEffort | undefined, model: AgentModelInfo | null): void {
-    if (!model?.reasoning || !effort) return
-    const valid = validReasoningEffort(effort)
-    if (!valid || lastUsedReasoningEffort === valid) return
-    lastUsedReasoningEffort = valid
-    saveState()
-    if (aiSettings?.chatReasoningEffort === CHAT_REASONING_EFFORT_LAST_USED) {
-      emitAppEvent('chat:defaultReasoningEffort', { reasoningEffort: valid })
-    }
-  }
-
-  function sessionReasoningEffort(session: LiveSession): AiReasoningEffort {
-    return session.handle.reasoningEffort ?? clampReasoningEffort(preferredChatReasoningEffort(), modelReasoningLevels(session.handle.model))
+  function applyPendingReasoningEffort(session: LiveSession): void {
+    if (session.disposed || !session.pendingReasoningEffort) return
+    const next = session.pendingReasoningEffort
+    session.pendingReasoningEffort = null
+    session.handle.syncReasoningEffort?.(next)
   }
 
   async function ensureLoaded(): Promise<void> {
@@ -445,7 +417,6 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
           const rawState = JSON.parse(await fs.readFile(paths.stateFile, 'utf8')) as unknown
           const parsed = parseStoredState(rawState)
           if (!lastUsedModel && parsed.lastModel) lastUsedModel = parsed.lastModel
-          if (!lastUsedReasoningEffort && parsed.lastReasoningEffort) lastUsedReasoningEffort = parsed.lastReasoningEffort
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
             log.warn('chat state unreadable; starting fresh', { error })
@@ -461,22 +432,6 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
           }
           if (latest?.model) {
             lastUsedModel = { provider: latest.model.provider, id: latest.model.id }
-          }
-        }
-        if (!lastUsedReasoningEffort && records.size > 0) {
-          let latestEffort: StoredSessionMeta | null = null
-          for (const meta of records.values()) {
-            if (!meta.model?.reasoning || !meta.reasoningEffort) continue
-            if (
-              !latestEffort ||
-              meta.updatedAt > latestEffort.updatedAt ||
-              (meta.updatedAt === latestEffort.updatedAt && meta.createdAt > latestEffort.createdAt)
-            ) {
-              latestEffort = meta
-            }
-          }
-          if (latestEffort?.reasoningEffort) {
-            lastUsedReasoningEffort = latestEffort.reasoningEffort
           }
         }
       })()
@@ -495,7 +450,6 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
     if (!session.committed) return
     const existing = records.get(session.id)
     const piSessionFile = piRelativePath(session.handle) ?? existing?.piSessionFile
-    const reasoningEffort = session.handle.reasoningEffort ?? existing?.reasoningEffort
     records.set(session.id, {
       id: session.id,
       cwd: session.cwd,
@@ -506,7 +460,6 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
       archived: session.archived,
       unread: session.unread,
       model: session.handle.model ?? existing?.model ?? null,
-      ...(reasoningEffort ? { reasoningEffort } : {}),
       ...(piSessionFile ? { piSessionFile } : {}),
       ...(session.promptFeature && session.promptFeature !== 'agentChat' ? { promptFeature: session.promptFeature } : {}),
       messageCount: countUserMessages(session.transcript),
@@ -516,7 +469,6 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
   function summaryOfRecord(meta: StoredSessionMeta): AgentSessionSummary {
     const live = resolvedLive.get(meta.id)
     if (live && !live.disposed) {
-      const reasoningEffort = live.handle.reasoningEffort ?? meta.reasoningEffort
       return {
         id: live.id,
         cwd: live.cwd,
@@ -529,7 +481,6 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
         busy: live.transcript.busy,
         waitingApproval: hasPendingApproval(live.transcript),
         model: live.handle.model ?? meta.model,
-        ...(reasoningEffort ? { reasoningEffort } : {}),
         messageCount: countUserMessages(live.transcript),
       }
     }
@@ -545,7 +496,6 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
       busy: false,
       waitingApproval: false,
       model: meta.model,
-      ...(meta.reasoningEffort ? { reasoningEffort: meta.reasoningEffort } : {}),
       messageCount: meta.messageCount,
       ...(meta.detached ? { detached: meta.detached } : {}),
     }
@@ -629,6 +579,7 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
 
     if (stamped.type === 'settled') {
       denyPending(session.id)
+      applyPendingReasoningEffort(session)
       session.updatedAt = stamped.at ?? Date.now()
       if (session.committed) {
         if (!stamped.aborted) session.unread = true
@@ -658,6 +609,7 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
   }
 
   function dispatchPrompt(session: LiveSession, entry: QueuedMessageEntry): void {
+    applyPendingReasoningEffort(session)
     const model = session.handle.model
     session.handle.prompt(entry.message, entry.images).catch((error: unknown) => {
       if (session.disposed) return
@@ -752,7 +704,6 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
     unread: boolean
     transcript: AgentTranscript
     preferredModel?: AiModelRef | null
-    reasoningEffort?: AiReasoningEffort | null
     piSessionFile?: string
     /** Absolute path of a session file whose history the new session starts from. */
     forkFrom?: string
@@ -762,15 +713,13 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
     const resolvedPiFile = paths && params.piSessionFile ? path.join(paths.piDir, params.piSessionFile) : undefined
     const promptFeature = params.promptFeature
     const appendSystemPrompt = formatAiCustomInstructions(aiSettings?.promptOverrides, promptFeature ?? 'agentChat')
-    const requestedEffort =
-      params.reasoningEffort ??
-      ((resolvedPiFile && existsSync(resolvedPiFile)) || Boolean(params.forkFrom) ? undefined : preferredChatReasoningEffort())
+    const requestedEffort = effectiveChatReasoningEffort(aiSettings)
     log.info('starting session', { cwd: params.cwd, sessionId: params.id, committed: params.committed })
     let session: LiveSession | null = null
     const handle = await options.backend.createChatSession({
       cwd: params.cwd,
       preferredModel: params.preferredModel ?? preferredChatModelRef(),
-      ...(requestedEffort ? { reasoningEffort: requestedEffort } : {}),
+      reasoningEffort: requestedEffort,
       ...(appendSystemPrompt ? { appendSystemPrompt } : {}),
       ...(paths ? { sessionDir: paths.piDir, sessionId: params.id } : {}),
       ...(params.forkFrom ? { forkFrom: params.forkFrom } : {}),
@@ -809,7 +758,7 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
       firstPromptText: '',
       firstAttachmentNames: [],
       ...(promptFeature && promptFeature !== 'agentChat' ? { promptFeature } : {}),
-      reasoningEffortExplicit: Boolean(params.reasoningEffort),
+      pendingReasoningEffort: null,
       aiTitleAttempted: params.committed,
       disposed: false,
     }
@@ -851,7 +800,6 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
         unread: meta.unread,
         transcript,
         preferredModel: meta.model ? { provider: meta.model.provider, id: meta.model.id } : null,
-        reasoningEffort: meta.reasoningEffort,
         piSessionFile: meta.piSessionFile,
         promptFeature: meta.promptFeature,
       })
@@ -872,7 +820,6 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
     cwd: string,
     model?: AiModelRef | null,
     promptFeature?: AiPromptFeatureKey,
-    reasoningEffort?: AiReasoningEffort | null,
   ): Promise<LiveSession> {
     const id = randomUUID()
     const now = Date.now()
@@ -888,7 +835,6 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
       unread: false,
       transcript: EMPTY_TRANSCRIPT,
       preferredModel: model,
-      reasoningEffort,
       promptFeature,
     })
     pending.catch((error: unknown) => {
@@ -917,7 +863,6 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
       unread: meta.unread,
       transcript,
       model: meta.model,
-      ...(meta.reasoningEffort ? { reasoningEffort: meta.reasoningEffort } : {}),
       models,
       ...(meta.detached ? { detached: meta.detached } : {}),
     }
@@ -973,7 +918,6 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
       unread: session.unread,
       transcript: session.transcript,
       model: session.handle.model,
-      reasoningEffort: sessionReasoningEffort(session),
       models,
     }
   }
@@ -1078,7 +1022,6 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
         cwd,
         sessions: summariesForCwd(cwd),
         defaultModel,
-        defaultReasoningEffort: preferredChatReasoningEffort(),
         models,
       }
     },
@@ -1100,7 +1043,6 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
               archived: live.archived,
               unread: live.unread,
               model: live.handle.model,
-              ...(live.handle.reasoningEffort ? { reasoningEffort: live.handle.reasoningEffort } : {}),
               messageCount: countUserMessages(live.transcript),
             },
           ),
@@ -1122,7 +1064,7 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
 
     create: async (cwd, model, createOptions) => {
       await ensureLoaded()
-      const created = await createDraft(cwd, model, createOptions?.promptFeature, createOptions?.reasoningEffort)
+      const created = await createDraft(cwd, model, createOptions?.promptFeature)
       return info(created)
     },
 
@@ -1173,7 +1115,6 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
         unread: false,
         transcript: sourceTranscript,
         preferredModel: meta.model ? { provider: meta.model.provider, id: meta.model.id } : null,
-        reasoningEffort: meta.reasoningEffort,
         promptFeature: meta.promptFeature,
         forkFrom: sourceFile,
       })
@@ -1217,7 +1158,6 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
       const images = read?.images.length ? read.images : undefined
       if (images && !model.images) throw new Error(`${model.name} cannot be given images. Pick a model that can, or take the images off.`)
       rememberLastModel(model)
-      rememberLastReasoningEffort(session.handle.reasoningEffort, model)
       const message = read ? `${read.text}${text}` : text
       const entry: QueuedMessageEntry = {
         id: randomUUID(),
@@ -1332,27 +1272,6 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
       return info(session)
     },
 
-    setReasoningEffort: async (cwd, effort, sessionId) => {
-      await ensureLoaded()
-      if (sessionId && records.get(sessionId)?.detached) {
-        throw new Error('Detached sessions are read-only. Fork this session to a live checkout to change settings.')
-      }
-      const valid = validReasoningEffort(effort)
-      if (!valid) throw new Error(`Invalid reasoning effort: ${String(effort)}`)
-      const session = (await resolveSession(cwd, sessionId, true))!
-      session.reasoningEffortExplicit = true
-      const updated = session.handle.setReasoningEffort
-        ? session.handle.setReasoningEffort(valid)
-        : clampReasoningEffort(valid, modelReasoningLevels(session.handle.model))
-      rememberLastReasoningEffort(updated, session.handle.model)
-      if (session.committed) {
-        syncRecord(session)
-        saveIndex()
-        broadcastSessions(session.cwd)
-      }
-      return info(session)
-    },
-
     rename: async (cwd, sessionId, title) => {
       await ensureLoaded()
       const trimmed = title.trim().replace(/\s+/g, ' ').slice(0, 80)
@@ -1377,7 +1296,6 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
           archived: live.archived,
           unread: live.unread,
           model: live.handle.model,
-          ...(live.handle.reasoningEffort ? { reasoningEffort: live.handle.reasoningEffort } : {}),
           messageCount: countUserMessages(live.transcript),
         })
       }
@@ -1582,15 +1500,19 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
       await ensureLoaded()
       aiSettings = ai
       const preferred = preferredChatModelRef(ai)
-      const preferredEffort = preferredChatReasoningEffort(ai)
+      const preferredEffort = effectiveChatReasoningEffort(ai)
       const touchedCwds = new Set<string>()
       await Promise.all(
         [...liveSessions.values()].map(async (entry) => {
           const session = await entry.catch(() => null)
           if (!session || session.disposed) return
           await session.handle.syncModel(preferred).catch((error: unknown) => log.warn('could not sync session model', { cwd: session.cwd, sessionId: session.id, error }))
-          if (!session.committed && !session.reasoningEffortExplicit) {
+          if (session.disposed) return
+          if (!session.transcript.busy && !session.handle.isStreaming) {
+            session.pendingReasoningEffort = null
             session.handle.syncReasoningEffort?.(preferredEffort)
+          } else {
+            session.pendingReasoningEffort = preferredEffort
           }
           if (session.committed) {
             syncRecord(session)

@@ -265,15 +265,16 @@ function createFakeBackend(options: {
 
 /** Minimal OpenAI-compatible SSE server for testing real `createPiBackend` session persistence. */
 async function startFakeOpenAiServer(
-  reply: (body: { messages?: Array<{ role: string; content: unknown }> }) => string | { status: number; error: string },
+  reply: (body: { messages?: Array<{ role: string; content: unknown }>; reasoning_effort?: unknown }) => string | { status: number; error: string },
 ) {
-  const requests: Array<{ messages?: Array<{ role: string; content: unknown }> }> = []
+  const requests: Array<{ messages?: Array<{ role: string; content: unknown }>; reasoning_effort?: unknown }> = []
   const server = createServer((req, res) => {
     const chunks: Buffer[] = []
     req.on('data', (chunk) => chunks.push(chunk as Buffer))
     req.on('end', () => {
       const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
         messages?: Array<{ role: string; content: unknown }>
+        reasoning_effort?: unknown
       }
       requests.push(body)
       const outcome = reply(body)
@@ -2178,5 +2179,62 @@ describe('idle compact-on-resume and optional proactive idle compaction', () => 
     proactiveGate.release?.({ summary: 'Done', tokensBefore: 25_000, estimatedTokensAfter: 4_000 })
     await sQueued
     expect(fake.receivedPrompts.at(-1)?.message).toBe('Arrived mid-proactive-compaction')
+  })
+
+  it('keeps bots with reasoningEffort: null isolated on ai.reasoningEffort instead of ai.chatReasoningEffort', async () => {
+    const dataDir = await makeTempDir('opengit-bot-effort-data-')
+    const agentDir = await makeTempDir('opengit-bot-effort-agent-')
+    const server = await startFakeOpenAiServer(() => 'Bot reply.')
+    const ai: AiSettings = {
+      providers: [
+        {
+          id: 'local',
+          name: 'Local',
+          kind: 'custom',
+          enabled: true,
+          api: 'openai-completions',
+          baseUrl: server.url,
+          apiKey: '',
+          models: [{ id: 'thinker', name: 'Thinker', reasoning: true }],
+        },
+      ],
+      defaultModel: { provider: 'local', id: 'thinker' },
+      chatModel: null,
+      reasoningEffort: 'low',
+      chatReasoningEffort: 'high',
+    }
+    const backend = createPiBackend({ agentDir: () => agentDir, initialSettings: ai })
+    const settledWaiters: Array<() => void> = []
+    const waitSettled = () => new Promise<void>((resolve) => settledWaiters.push(resolve))
+    const manager = createBotsApi({
+      backend,
+      dataDir: () => dataDir,
+      initialSettings: ai,
+      emitEvent: (ev, payload) => {
+        if (ev === 'bots:event' && (payload as AppEvents['bots:event']).event.type === 'settled') {
+          for (const done of settledWaiters.splice(0)) done()
+        }
+      },
+    })
+    closeables.push(() => manager.shutdown())
+
+    const bot = await manager.api.create({
+      name: 'IsoBot',
+      instructions: 'Inherit default effort.',
+      reasoningEffort: null,
+    })
+    const turn1 = waitSettled()
+    await manager.api.prompt(bot.id, 'First bot turn')
+    await turn1
+    expect(server.requests[0]?.reasoning_effort).toBe('low')
+
+    const updatedAi: AiSettings = { ...ai, chatReasoningEffort: 'max' }
+    await backend.syncSettings(updatedAi)
+    await manager.syncSettings(updatedAi)
+
+    const turn2 = waitSettled()
+    await manager.api.prompt(bot.id, 'Second bot turn')
+    await turn2
+    expect(server.requests[1]?.reasoning_effort).toBe('low')
   })
 })

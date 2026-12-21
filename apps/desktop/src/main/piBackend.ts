@@ -15,7 +15,6 @@ import {
   effectiveAiReasoningEffort,
   isChatModelDisabled,
   isExplicitModelRef,
-  isExplicitReasoningEffort,
   isProviderUsable,
   supportedReasoningLevels,
 } from '../shared/settings'
@@ -596,11 +595,6 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
   const configuredDefaultReasoningEffort = (): AiReasoningEffort =>
     effectiveAiReasoningEffort(currentSettings)
 
-  const configuredChatReasoningEffort = (): AiReasoningEffort =>
-    isExplicitReasoningEffort(currentSettings.chatReasoningEffort)
-      ? currentSettings.chatReasoningEffort
-      : configuredDefaultReasoningEffort()
-
   function resolveReasoningForModel(rawModel: RawModelLike, requested?: AiReasoningEffort | null): AiReasoningEffort {
     return clampReasoningEffort(requested ?? configuredDefaultReasoningEffort(), supportedReasoningLevels(rawModel))
   }
@@ -917,7 +911,7 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
       ...(includeGitTool ? [createReadOnlyGitTool(sessionOptions.cwd, sdk.truncateHead)] : []),
       ...extraTools.map(wrapAgentCustomTool),
     ]
-    let desiredReasoningEffort: AiReasoningEffort = sessionOptions.reasoningEffort ?? configuredChatReasoningEffort()
+    let desiredReasoningEffort: AiReasoningEffort = sessionOptions.reasoningEffort ?? configuredDefaultReasoningEffort()
     const explicitInitialThinking =
       sessionOptions.reasoningEffort || !hasExistingHistory
         ? (initialModel ? clampReasoningEffort(desiredReasoningEffort, supportedReasoningLevels(initialModel)) : ('off' as const))

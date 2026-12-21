@@ -182,8 +182,8 @@ export type AiPromptOverrides = Partial<Record<AiPromptOverrideKey, string>>
 /** Reasoning / thinking effort level for reasoning-capable AI models. */
 export type AiReasoningEffort = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
 
-/** Default reasoning effort preference for Agent chat: an explicit level, `'last'` (last level used), or `null` (same as default AI reasoning effort). */
-export type AiChatReasoningEffortSetting = AiReasoningEffort | 'last' | null
+/** Profile-level reasoning effort preference for Agent chat: an explicit level, or `null` (inherit default AI reasoning effort). */
+export type AiChatReasoningEffortSetting = AiReasoningEffort | null
 
 /** Default model preference for Agent chat: an explicit model, `'last'` (last model used), or `null` (same as default). */
 export type AiChatModelSetting = AiModelRef | 'last' | null
@@ -196,7 +196,7 @@ export interface AiSettings {
   chatModel: AiChatModelSetting
   /** Default reasoning effort for AI tasks (and Agent chat fallback); omitted uses `'medium'`. */
   reasoningEffort?: AiReasoningEffort
-  /** Optional default reasoning effort specifically for Agent chat: an explicit level, `'last'` for last effort used, or `null`/omitted to match `reasoningEffort`. */
+  /** Optional profile-level reasoning effort specifically for Agent chat: an explicit level, or `null`/omitted to match `reasoningEffort`. */
   chatReasoningEffort?: AiChatReasoningEffortSetting
   /** Models turned off for agent chat, as `provider/modelId` keys. They stay usable for other AI tasks. */
   chatDisabledModels?: string[]
@@ -1076,8 +1076,6 @@ export interface AppEvents {
   'chat:sessions': { cwd: string; sessions: AgentSessionSummary[] }
   /** Effective default Agent chat model changed (e.g. when `chatModel` is `'last'`). */
   'chat:defaultModel': { model: AgentModelInfo | null }
-  /** Effective default Agent chat reasoning effort changed (e.g. when `chatReasoningEffort` is `'last'`). */
-  'chat:defaultReasoningEffort': { reasoningEffort: AiReasoningEffort }
   /** A bot emitted a transcript/streaming event. */
   'bots:event': { botId: string; event: AgentChatEvent }
   /** The active profile's bot list or any bot's summary state changed. */

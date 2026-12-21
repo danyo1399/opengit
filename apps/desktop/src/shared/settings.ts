@@ -143,9 +143,6 @@ export const AI_REASONING_EFFORTS: readonly AiReasoningEffort[] = ['off', 'minim
 /** Default reasoning effort used when none is configured. */
 export const DEFAULT_AI_REASONING_EFFORT: AiReasoningEffort = 'medium'
 
-/** Sentinel value for `AiSettings.chatReasoningEffort` meaning "reuse the last reasoning effort used in Agent chat". */
-export const CHAT_REASONING_EFFORT_LAST_USED = 'last' as const
-
 /** Human-readable labels for each reasoning effort level. */
 export const AI_REASONING_EFFORT_LABELS: Readonly<Record<AiReasoningEffort, string>> = {
   off: 'Off',
@@ -164,20 +161,21 @@ export function validReasoningEffort(value: unknown): AiReasoningEffort | undefi
   return typeof value === 'string' && VALID_REASONING_EFFORTS.has(value) ? (value as AiReasoningEffort) : undefined
 }
 
-/** Normalize the `chatReasoningEffort` preference (`'last'`, a valid effort level, or `null`). */
+/** Normalize the `chatReasoningEffort` preference (a valid effort level, or `null`). */
 export function validChatReasoningEffortSetting(value: unknown): AiChatReasoningEffortSetting {
-  if (value === CHAT_REASONING_EFFORT_LAST_USED) return CHAT_REASONING_EFFORT_LAST_USED
   return validReasoningEffort(value) ?? null
-}
-
-/** Whether an `AiChatReasoningEffortSetting` is an explicit `AiReasoningEffort` (as opposed to `null`, `undefined`, or `'last'`). */
-export function isExplicitReasoningEffort(value: AiChatReasoningEffortSetting | undefined): value is AiReasoningEffort {
-  return typeof value === 'string' && value !== CHAT_REASONING_EFFORT_LAST_USED && VALID_REASONING_EFFORTS.has(value)
 }
 
 /** Effective default reasoning effort from AI settings, falling back to `'medium'`. */
 export function effectiveAiReasoningEffort(ai: Pick<AiSettings, 'reasoningEffort'> | undefined): AiReasoningEffort {
   return validReasoningEffort(ai?.reasoningEffort) ?? DEFAULT_AI_REASONING_EFFORT
+}
+
+/** Effective Agent chat reasoning effort from AI settings, falling back to `reasoningEffort` → `'medium'`. */
+export function effectiveChatReasoningEffort(
+  ai: Pick<AiSettings, 'reasoningEffort' | 'chatReasoningEffort'> | undefined,
+): AiReasoningEffort {
+  return validReasoningEffort(ai?.chatReasoningEffort) ?? effectiveAiReasoningEffort(ai)
 }
 
 /** Supported reasoning effort levels for a raw backend model (matching pi-ai's `getSupportedThinkingLevels`). */

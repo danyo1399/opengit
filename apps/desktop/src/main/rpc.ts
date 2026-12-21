@@ -24,7 +24,7 @@ const UNLOGGED_METHODS: ReadonlySet<string> = new Set([
 ])
 
 /** Events not logged, for there being a great many of them, or their being logged elsewhere. */
-const UNLOGGED_EVENTS: ReadonlySet<string> = new Set(['terminal:data', 'git:progress', 'activity:entry', 'chat:event', 'chat:sessions', 'chat:defaultModel', 'chat:defaultReasoningEffort', 'bots:event', 'bots:list', 'context-menu:editable'])
+const UNLOGGED_EVENTS: ReadonlySet<string> = new Set(['terminal:data', 'git:progress', 'activity:entry', 'chat:event', 'chat:sessions', 'chat:defaultModel', 'bots:event', 'bots:list', 'context-menu:editable'])
 
 const senderStorage = new AsyncLocalStorage<WebContents>()
 

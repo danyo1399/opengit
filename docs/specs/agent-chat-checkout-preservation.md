@@ -2,8 +2,8 @@
 status: implemented
 tags: ["#agent-chat", "#worktrees", "#branches", "#ux"]
 created: 2026-12-19
-updated: 2026-12-19
-related: [docs/specs/default-branch-override.md, docs/specs/linked-worktree-checkout-warning.md]
+updated: 2026-12-21
+related: [docs/specs/default-branch-override.md, docs/specs/linked-worktree-checkout-warning.md, docs/specs/agent-chat-reasoning-effort.md]
 ---
 
 # Agent chat checkout visibility and session preservation on worktree removal
@@ -40,14 +40,14 @@ This spec defines checkout scoping visibility in the chat header, an explicit ac
 - **FR-5** — When a linked worktree is removed (through worktree removal, remove-and-delete-branch, merged branch cleanup, or the Agents panel), any committed chat sessions in or under that worktree must be stopped and relocated to the main checkout's session list marked as archived and detached instead of deleted, with the removed worktree's original path, worktree name, and checked-out branch recorded in session metadata.
 - **FR-6** — When no valid main checkout directory distinct from the removed path can be resolved during removal cleanup, the system must fall back to deleting the sessions and their persisted files rather than orphaning them.
 - **FR-7** — Relocated archived/detached sessions must appear under the main checkout's archived sessions with a detached indicator and their original branch metadata, must remain searchable by title, model, original branch, or original worktree name, and must keep their full transcript readable.
-- **FR-8** — A detached session must not be resumable or accept new prompts, model changes, reasoning-effort changes, or unarchiving; opening a detached session must present a clear read-only notice showing its original branch and path together with an action to fork it into a live checkout (and a one-click fork to the default-branch checkout when available).
+- **FR-8** — A detached session must not be resumable or accept new prompts, model changes, or unarchiving; opening a detached session must present a clear read-only notice showing its original branch and path together with an action to fork it into a live checkout (and a one-click fork to the default-branch checkout when available). Because reasoning effort is a profile-level setting, the reasoning effort selector must remain disabled while viewing a detached session.
 - **FR-9** — Forking a detached session into a live checkout must create a new live, non-archived, non-detached session rooted in the chosen live checkout with the full conversation history intact, leaving the original detached session untouched.
 - **FR-10** — Removing a worktree that has running chat sessions must continue to surface the existing running-agents warning before removal proceeds.
 
 ## Technical requirements
 
 - **TR-1** — Detached origin metadata (`cwd`, optional `branch`, optional `worktreeName`, and `detachedAt`) must be part of the shared session summary, session detail, and persisted session index schema, and existing persisted session indexes without detached metadata must continue to load without migration.
-- **TR-2** — Opening a detached session must serve its persisted transcript and metadata directly without spawning a live backend session against the vanished path, and backend write/resume operations (`prompt`, `setModel`, `setReasoningEffort`, and unarchiving) must reject detached sessions explicitly.
+- **TR-2** — Opening a detached session must serve its persisted transcript and metadata directly without spawning a live backend session against the vanished path, and backend write/resume operations (`prompt`, `setModel`, and unarchiving) must reject detached sessions explicitly. Per-session `setReasoningEffort` has been retired in favor of profile-level Agent chat reasoning effort (see `docs/specs/agent-chat-reasoning-effort.md`).
 - **TR-3** — Worktree removal cleanup must accept optional main-checkout and original-branch metadata from callers (because the worktree directory may already be deleted from disk when cleanup runs) and fall back to main-process repository/worktree resolution when callers omit it; relocation must preserve transcript and backend history files on disk so subsequent forks retain full LLM conversation history.
 - **TR-4** — Default-branch checkout resolution must reuse the shared default-branch resolution logic (honoring `opengit.defaultBranch`, Gitflow, remote `HEAD`, and `main`/`master` fallbacks) and match only live non-bare, non-prunable worktrees holding the resolved local branch.
 - **TR-5** — Shared checkout formatting, default-branch checkout resolution, and detached session filtering must be covered by unit tests; main-process relocation, fallback deletion, detached session read-only guards, persistence across reload, and forking from a detached session must be covered by unit tests; and header display, explicit default-branch start/fork (including `opengit.defaultBranch`), worktree removal preservation, running-session warning, and forking a preserved detached session must be verified by Electron E2E tests.
@@ -75,7 +75,7 @@ This spec defines checkout scoping visibility in the chat header, an explicit ac
 | FR-5 | Unit tests (relocation under main checkout with original branch/path metadata and `chat:sessions` broadcast) and Electron E2E test (removing a worktree preserves sessions as archived/detached under main checkout) |
 | FR-6 | Unit tests (`deleteForCwd` deletes records and files when main checkout cannot be resolved or points inside the removed directory) |
 | FR-7 | Unit tests (detached filtering and metadata serialization) and Electron E2E test (archived/detached session visible under main checkout with original branch and readable transcript) |
-| FR-8 | Unit tests (detached session rejects prompt/model/reasoning/unarchive and opens read-only without starting a backend session) and Electron E2E test (detached view hides composer and offers fork action) |
+| FR-8 | Unit tests (detached session rejects prompt/model/unarchive and opens read-only without starting a backend session) and Electron E2E test (detached view hides composer, keeps the reasoning selector disabled, and offers fork action) |
 | FR-9 | Unit tests (forking a detached session produces a live session in a target directory with full history) and Electron E2E test (forking preserved detached session to a live checkout) |
 | FR-10 | Existing worktree removal warning unit tests and Electron E2E test (removing a worktree with a running chat session displays the warning) |
 | TR-1 | Workspace typecheck and persistence reload unit test verifying backwards compatibility with existing index records |

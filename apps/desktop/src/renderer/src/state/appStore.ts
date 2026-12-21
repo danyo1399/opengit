@@ -172,6 +172,11 @@ function savedOpenTabs(saved: OpenTabs | null, isDefaultProfile: boolean): OpenT
 
 /** The settings saves still to finish, in the order they were asked for. */
 let savingSettings: Promise<void> = Promise.resolve()
+
+/** Wait for any in-flight `updateSettings` IPC saves (and their main-process `syncSettings` hooks) to complete. */
+export function flushSettingsSaves(): Promise<void> {
+  return savingSettings
+}
 /** Number of `updateSettings` calls still in flight, so an earlier save's broadcast cannot overwrite a newer optimistic value. */
 let pendingSettingsSaves = 0
 /** Whether `bootstrap` has loaded saved agent sessions yet; nothing writes before then. */

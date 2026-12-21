@@ -41,15 +41,14 @@ import {
 } from '../src/shared/agentChat'
 import {
   CHAT_MODEL_LAST_USED,
-  CHAT_REASONING_EFFORT_LAST_USED,
   clampReasoningEffort,
   DEFAULT_AI_REASONING_EFFORT,
   DEFAULT_SETTINGS,
   effectiveAiReasoningEffort,
+  effectiveChatReasoningEffort,
   isAiConfigured,
   isChatModelDisabled,
   isExplicitModelRef,
-  isExplicitReasoningEffort,
   isProviderUsable,
   mergeSettings,
   modelReasoningLevels,
@@ -59,7 +58,7 @@ import {
   validChatReasoningEffortSetting,
   validReasoningEffort,
 } from '../src/shared/settings'
-import type { AiReasoningEffort, AiSettings } from '../src/shared/types'
+import type { AiSettings } from '../src/shared/types'
 
 const fold = (events: AgentChatEvent[], start: AgentTranscript = EMPTY_TRANSCRIPT) => events.reduce(applyAgentChatEvent, start)
 
@@ -1826,7 +1825,6 @@ describe('createAgentChatApi multi-session manager and persistence', () => {
     // Detached sessions reject resume/write/unarchive operations, while allowing rename.
     await expect(chat.api.prompt(mainDir, 'Should fail', [], wtCommitted.id)).rejects.toThrow(/detached/i)
     await expect(chat.api.setModel(mainDir, 'mock', 'm1', wtCommitted.id)).rejects.toThrow(/read-only/i)
-    await expect(chat.api.setReasoningEffort(mainDir, 'high', wtCommitted.id)).rejects.toThrow(/read-only/i)
     await expect(chat.api.setArchived(mainDir, wtCommitted.id, false)).rejects.toThrow(/stay archived/i)
 
     const renamed = await chat.api.rename(mainDir, wtCommitted.id, 'Preserved Design Notes')
@@ -2287,19 +2285,30 @@ describe('createAgentChatApi multi-session manager and persistence', () => {
 })
 
 describe('reasoning effort settings and agent chat integration', () => {
-  it('normalizes, merges, and validates reasoningEffort and chatReasoningEffort settings', () => {
-    const normalized = normalizeAiSettings({
+  it('normalizes, merges, and validates reasoningEffort and chatReasoningEffort settings including legacy "last"', () => {
+    const legacyLast = normalizeAiSettings({
       providers: [],
       defaultModel: null,
       chatModel: null,
       reasoningEffort: 'high',
-      chatReasoningEffort: CHAT_REASONING_EFFORT_LAST_USED,
+      chatReasoningEffort: 'last',
     })
-    expect(normalized.reasoningEffort).toBe('high')
-    expect(normalized.chatReasoningEffort).toBe('last')
-    expect(effectiveAiReasoningEffort(normalized)).toBe('high')
-    expect(isExplicitReasoningEffort(normalized.chatReasoningEffort)).toBe(false)
-    expect(isExplicitReasoningEffort('low')).toBe(true)
+    expect(legacyLast.reasoningEffort).toBe('high')
+    expect(legacyLast.chatReasoningEffort).toBeUndefined()
+    expect(effectiveAiReasoningEffort(legacyLast)).toBe('high')
+    expect(effectiveChatReasoningEffort(legacyLast)).toBe('high')
+
+    const explicit = normalizeAiSettings({
+      providers: [],
+      defaultModel: null,
+      chatModel: null,
+      reasoningEffort: 'low',
+      chatReasoningEffort: 'xhigh',
+    })
+    expect(explicit.reasoningEffort).toBe('low')
+    expect(explicit.chatReasoningEffort).toBe('xhigh')
+    expect(effectiveAiReasoningEffort(explicit)).toBe('low')
+    expect(effectiveChatReasoningEffort(explicit)).toBe('xhigh')
 
     const invalid = normalizeAiSettings({
       providers: [],
@@ -2311,11 +2320,13 @@ describe('reasoning effort settings and agent chat integration', () => {
     expect(invalid.reasoningEffort).toBeUndefined()
     expect(invalid.chatReasoningEffort).toBeUndefined()
     expect(effectiveAiReasoningEffort(invalid)).toBe(DEFAULT_AI_REASONING_EFFORT)
+    expect(effectiveChatReasoningEffort(invalid)).toBe(DEFAULT_AI_REASONING_EFFORT)
+    expect(effectiveChatReasoningEffort(undefined)).toBe(DEFAULT_AI_REASONING_EFFORT)
 
     expect(validReasoningEffort('xhigh')).toBe('xhigh')
     expect(validReasoningEffort('unknown')).toBeUndefined()
     expect(validChatReasoningEffortSetting('')).toBeNull()
-    expect(validChatReasoningEffortSetting('last')).toBe('last')
+    expect(validChatReasoningEffortSetting('last')).toBeNull()
     expect(validChatReasoningEffortSetting('minimal')).toBe('minimal')
 
     const merged = mergeSettings(DEFAULT_SETTINGS, { ai: { reasoningEffort: 'low', chatReasoningEffort: 'max' } })
@@ -2324,6 +2335,7 @@ describe('reasoning effort settings and agent chat integration', () => {
 
     const cleared = mergeSettings(merged, { ai: { chatReasoningEffort: null } })
     expect(cleared.ai.chatReasoningEffort).toBeUndefined()
+    expect(effectiveChatReasoningEffort(cleared.ai)).toBe('low')
   })
 
   it('computes supported reasoning levels and clamps to closest supported level', () => {
@@ -2345,15 +2357,22 @@ describe('reasoning effort settings and agent chat integration', () => {
     expect(clampReasoningEffort('low', ['high'])).toBe('high')
   })
 
-  it('persists session reasoning effort, tracks "last", handles non-reasoning models, and sends reasoning_effort via PiBackend', async () => {
+  it('syncs profile-level chatReasoningEffort to idle and streaming sessions, clamps without overwriting, and tolerates legacy storage', async () => {
     const cleanups: Array<() => Promise<void>> = []
     try {
-      const recorded: Array<{ model: unknown; reasoningEffort: unknown }> = []
+      const recorded: Array<{ model: unknown; reasoningEffort: unknown; prompt: string }> = []
+      let holdSlowStream = false
+      let slowStreamStartedResolve: (() => void) | null = null
+      const slowGate: { release: (() => void) | null } = { release: null }
       const server = createServer((req, res) => {
         let body = ''
         req.on('data', (chunk) => (body += chunk))
         req.on('end', () => {
-          const parsed = JSON.parse(body || '{}') as { model?: unknown; reasoning_effort?: unknown; messages?: Array<{ role?: string; content?: unknown }> }
+          const parsed = JSON.parse(body || '{}') as {
+            model?: unknown
+            reasoning_effort?: unknown
+            messages?: Array<{ role?: string; content?: unknown }>
+          }
           const sys = String(parsed.messages?.[0]?.content ?? '')
           if (sys.includes('You name coding agent sessions')) {
             res.writeHead(200, { 'content-type': 'text/event-stream' })
@@ -2364,8 +2383,26 @@ describe('reasoning effort settings and agent chat integration', () => {
             )
             return
           }
-          recorded.push({ model: parsed.model, reasoningEffort: parsed.reasoning_effort })
+          const lastUser = [...(parsed.messages ?? [])].reverse().find((m) => m.role === 'user')
+          const rawContent = lastUser?.content
+          const promptText = Array.isArray(rawContent)
+            ? rawContent.map((part) => (part && typeof part === 'object' && 'text' in part ? String((part as { text?: unknown }).text ?? '') : '')).join('')
+            : String(rawContent ?? '')
+          recorded.push({ model: parsed.model, reasoningEffort: parsed.reasoning_effort, prompt: promptText })
           res.writeHead(200, { 'content-type': 'text/event-stream' })
+          if (holdSlowStream && promptText.includes('SLOW_STREAM')) {
+            res.write(
+              `data: ${JSON.stringify({ id: 's', object: 'chat.completion.chunk', created: 0, model: 'thinker', choices: [{ index: 0, delta: { role: 'assistant', content: 'Working' }, finish_reason: null }] })}\n\n`,
+            )
+            slowStreamStartedResolve?.()
+            slowGate.release = () => {
+              res.end(
+                `data: ${JSON.stringify({ id: 's', object: 'chat.completion.chunk', created: 0, model: 'thinker', choices: [{ index: 0, delta: { content: ' done.' }, finish_reason: 'stop' }] })}\n\n` +
+                  'data: [DONE]\n\n',
+              )
+            }
+            return
+          }
           res.end(
             `data: ${JSON.stringify({ id: 'c', object: 'chat.completion.chunk', created: 0, model: 'thinker', choices: [{ index: 0, delta: { role: 'assistant', content: 'Answer' }, finish_reason: null }] })}\n\n` +
               `data: ${JSON.stringify({ id: 'c', object: 'chat.completion.chunk', created: 0, model: 'thinker', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })}\n\n` +
@@ -2385,7 +2422,33 @@ describe('reasoning effort settings and agent chat integration', () => {
       cleanups.push(() => fs.rm(storageDir, { recursive: true, force: true }))
       cleanups.push(() => fs.rm(repoDir, { recursive: true, force: true }))
 
-      const ai: AiSettings = {
+      // Seed legacy state.json and index.json with retired reasoning fields to confirm backwards-compatible loading.
+      await fs.writeFile(
+        path.join(storageDir, 'state.json'),
+        JSON.stringify({ lastModel: { provider: 'local', id: 'thinker' }, lastReasoningEffort: 'max' }),
+        'utf8',
+      )
+      await fs.writeFile(
+        path.join(storageDir, 'index.json'),
+        JSON.stringify([
+          {
+            id: 'legacy-session',
+            cwd: repoDir,
+            title: 'Legacy',
+            titleManual: false,
+            createdAt: 1,
+            updatedAt: 2,
+            archived: false,
+            unread: false,
+            model: { provider: 'local', id: 'thinker', name: 'Thinker', images: false, reasoning: true },
+            reasoningEffort: 'max',
+            messageCount: 1,
+          },
+        ]),
+        'utf8',
+      )
+
+      const baseAi: AiSettings = {
         providers: [
           {
             id: 'local',
@@ -2404,20 +2467,17 @@ describe('reasoning effort settings and agent chat integration', () => {
         defaultModel: { provider: 'local', id: 'thinker' },
         chatModel: null,
         reasoningEffort: 'low',
-        chatReasoningEffort: 'last',
+        chatReasoningEffort: 'high',
       }
 
-      const backend = createPiBackend({ agentDir: () => agentDir, initialSettings: ai })
-      const defaultEffortEvents: AiReasoningEffort[] = []
+      const backend = createPiBackend({ agentDir: () => agentDir, initialSettings: baseAi })
       let settledCount = 0
       const chat1 = createAgentChatApi({
         backend,
-        initialSettings: ai,
+        initialSettings: baseAi,
         storageDir: () => storageDir,
         emitEvent: (name, payload) => {
-          if (name === 'chat:defaultReasoningEffort') {
-            defaultEffortEvents.push((payload as { reasoningEffort: AiReasoningEffort }).reasoningEffort)
-          } else if (name === 'chat:event' && (payload as { event: AgentChatEvent }).event.type === 'settled') {
+          if (name === 'chat:event' && (payload as { event: AgentChatEvent }).event.type === 'settled') {
             settledCount++
           }
         },
@@ -2427,60 +2487,101 @@ describe('reasoning effort settings and agent chat integration', () => {
         await chat1.flush()
       })
 
-      // 1. Initial default falls back to ai.reasoningEffort ('low') when no last effort exists.
-      expect((await chat1.api.list(repoDir)).defaultReasoningEffort).toBe('low')
+      // 1. Legacy index/state load cleanly; new draft and hydrated legacy session both use profile chatReasoningEffort ('high').
+      const listed = await chat1.api.list(repoDir)
+      expect(listed.sessions.map((s) => s.id)).toEqual(['legacy-session'])
+      expect('reasoningEffort' in listed.sessions[0]!).toBe(false)
+      expect('defaultReasoningEffort' in listed).toBe(false)
+
       const draft = await chat1.api.create(repoDir)
-      expect(draft.reasoningEffort).toBe('low')
-
-      // 2. Setting reasoning effort on session updates it, emits chat:defaultReasoningEffort, and sends it in requests.
-      const updated = await chat1.api.setReasoningEffort(repoDir, 'high', draft.id)
-      expect(updated.reasoningEffort).toBe('high')
-      expect(defaultEffortEvents.at(-1)).toBe('high')
-
-      await chat1.api.prompt(repoDir, 'Reason deeply', [], draft.id)
+      await chat1.api.prompt(repoDir, 'First turn', [], draft.id)
       await viWaitFor(() => (settledCount >= 1 && recorded.length >= 1 ? true : undefined))
-      expect(recorded[0]).toEqual({ model: 'thinker', reasoningEffort: 'high' })
+      expect(recorded[0]).toMatchObject({ model: 'thinker', reasoningEffort: 'high' })
 
-      // 3. Switching to a non-reasoning model clamps to 'off', and switching back restores 'high' without overwriting lastUsedReasoningEffort.
-      const onPlain = await chat1.api.setModel(repoDir, 'local', 'plain', draft.id)
-      expect(onPlain.reasoningEffort).toBe('off')
-      await chat1.api.prompt(repoDir, 'Quick question', [], draft.id)
+      // 2. Switching to a non-reasoning model clamps to omitted reasoning_effort; switching back restores 'high'.
+      await chat1.api.setModel(repoDir, 'local', 'plain', draft.id)
+      await chat1.api.prompt(repoDir, 'Plain turn', [], draft.id)
       await viWaitFor(() => (settledCount >= 2 && recorded.length >= 2 ? true : undefined))
-      expect(recorded[1]).toEqual({ model: 'plain', reasoningEffort: undefined })
-      expect((await chat1.api.list(repoDir)).defaultReasoningEffort).toBe('high')
+      expect(recorded[1]).toMatchObject({ model: 'plain', reasoningEffort: undefined })
 
-      const backOnThinker = await chat1.api.setModel(repoDir, 'local', 'thinker', draft.id)
-      expect(backOnThinker.reasoningEffort).toBe('high')
+      await chat1.api.setModel(repoDir, 'local', 'thinker', draft.id)
+      await chat1.api.prompt(repoDir, 'Back to thinker', [], draft.id)
+      await viWaitFor(() => (settledCount >= 3 && recorded.length >= 3 ? true : undefined))
+      expect(recorded[2]).toMatchObject({ model: 'thinker', reasoningEffort: 'high' })
 
-      // 4. Uncommitted drafts follow syncSettings unless explicitly changed.
-      const draft2 = await chat1.api.create(repoDir)
-      const explicitChatAi: AiSettings = { ...ai, chatReasoningEffort: 'minimal' }
-      await backend.syncSettings(explicitChatAi)
-      await chat1.syncSettings(explicitChatAi)
-      const reopenedDraft2 = await chat1.api.open(repoDir, draft2.id)
-      expect(reopenedDraft2.reasoningEffort).toBe('minimal')
+      // 3. Idle syncSettings updates both idle draft and idle committed live sessions immediately.
+      const idleDraft = await chat1.api.create(repoDir)
+      const lowAi: AiSettings = { ...baseAi, chatReasoningEffort: 'low' }
+      await backend.syncSettings(lowAi)
+      await chat1.syncSettings(lowAi)
 
-      // 5. Persists across restart for both committed session and 'last' state.
+      await chat1.api.prompt(repoDir, 'Committed after sync', [], draft.id)
+      await viWaitFor(() => (settledCount >= 4 && recorded.length >= 4 ? true : undefined))
+      expect(recorded[3]).toMatchObject({ model: 'thinker', reasoningEffort: 'low' })
+
+      await chat1.api.prompt(repoDir, 'Idle draft after sync', [], idleDraft.id)
+      await viWaitFor(() => (settledCount >= 5 && recorded.length >= 5 ? true : undefined))
+      expect(recorded[4]).toMatchObject({ model: 'thinker', reasoningEffort: 'low' })
+
+      // 4. Mid-stream syncSettings defers applying the updated effort until settlement / next turn.
+      holdSlowStream = true
+      const slowStarted = new Promise<void>((resolve) => {
+        slowStreamStartedResolve = resolve
+      })
+      await chat1.api.prompt(repoDir, 'SLOW_STREAM turn', [], draft.id)
+      await slowStarted
+      expect(recorded[5]).toMatchObject({ model: 'thinker', reasoningEffort: 'low' })
+
+      const minimalAi: AiSettings = { ...baseAi, chatReasoningEffort: 'minimal' }
+      await backend.syncSettings(minimalAi)
+      await chat1.syncSettings(minimalAi)
+
+      // Release slow turn and confirm the next turn picks up 'minimal'.
+      holdSlowStream = false
+      slowGate.release?.()
+      await viWaitFor(() => (settledCount >= 6 ? true : undefined))
+
+      await chat1.api.prompt(repoDir, 'After slow turn', [], draft.id)
+      await viWaitFor(() => (settledCount >= 7 && recorded.length >= 7 ? true : undefined))
+      expect(recorded[6]).toMatchObject({ model: 'thinker', reasoningEffort: 'minimal' })
+
+      // 5. Forked sessions and restarted sessions use the profile's current setting ('minimal').
+      const forked = await chat1.api.fork(repoDir, draft.id)
+      await chat1.api.prompt(repoDir, 'Forked turn', [], forked.id)
+      await viWaitFor(() => (settledCount >= 8 && recorded.length >= 8 ? true : undefined))
+      expect(recorded[7]).toMatchObject({ model: 'thinker', reasoningEffort: 'minimal' })
+
       chat1.shutdown()
       await chat1.flush()
 
-      const backend2 = createPiBackend({ agentDir: () => agentDir, initialSettings: ai })
+      // Persisted index.json and state.json no longer write retired reasoning fields.
+      const savedIndex = JSON.parse(await fs.readFile(path.join(storageDir, 'index.json'), 'utf8')) as Array<Record<string, unknown>>
+      expect(savedIndex.every((entry) => !('reasoningEffort' in entry))).toBe(true)
+      const savedState = JSON.parse(await fs.readFile(path.join(storageDir, 'state.json'), 'utf8')) as Record<string, unknown>
+      expect('lastReasoningEffort' in savedState).toBe(false)
+
+      // Reopening after restart uses the active profile's effectiveChatReasoningEffort ('minimal').
+      const backend2 = createPiBackend({ agentDir: () => agentDir, initialSettings: minimalAi })
+      let settled2 = 0
       const chat2 = createAgentChatApi({
         backend: backend2,
-        initialSettings: ai,
+        initialSettings: minimalAi,
         storageDir: () => storageDir,
-        emitEvent: () => undefined,
+        emitEvent: (name, payload) => {
+          if (name === 'chat:event' && (payload as { event: AgentChatEvent }).event.type === 'settled') {
+            settled2++
+          }
+        },
       })
       cleanups.push(async () => {
         chat2.shutdown()
         await chat2.flush()
       })
 
-      const listedAfterRestart = await chat2.api.list(repoDir)
-      expect(listedAfterRestart.defaultReasoningEffort).toBe('high')
-      expect(listedAfterRestart.sessions[0]?.reasoningEffort).toBe('high')
-      const hydrated = await chat2.api.open(repoDir, draft.id)
-      expect(hydrated.reasoningEffort).toBe('high')
+      await chat2.api.open(repoDir, draft.id)
+      await chat2.api.prompt(repoDir, 'After restart', [], draft.id)
+      await viWaitFor(() => (settled2 >= 1 && recorded.length >= 9 ? true : undefined))
+      expect(recorded[8]).toMatchObject({ model: 'thinker', reasoningEffort: 'minimal' })
     } finally {
       for (const cleanup of cleanups.reverse()) await cleanup()
     }

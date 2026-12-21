@@ -9,7 +9,7 @@ import { createAiApi, fallbackSessionMeta, ISSUE_SUMMARY_SYSTEM, matchEndOf, mod
 import { createPiBackend } from '../src/main/piBackend'
 import { applyAiPromptOverrides, formatAiCustomInstructions, hasPromptPreset, togglePromptPreset } from '../src/shared/aiPrompts'
 import { MAX_AI_SUMMARY_CHARS } from '../src/shared/issueAssign'
-import { DEFAULT_SETTINGS } from '../src/shared/settings'
+import { DEFAULT_SETTINGS, effectiveChatReasoningEffort, mergeSettings, normalizeAiSettings } from '../src/shared/settings'
 import type { AiProviderConfig, AiSettings } from '../src/shared/types'
 
 const cleanups: (() => Promise<void>)[] = []
@@ -1447,6 +1447,60 @@ describe('reasoning effort configuration for AI tasks', () => {
       { model: 'standard', reasoningEffort: undefined },
       { model: 'thinker', reasoningEffort: undefined },
     ])
+  })
+
+  it('normalizes legacy chatReasoningEffort and keeps non-chat AI tasks isolated on ai.reasoningEffort', async () => {
+    const repoDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-ai-chat-effort-iso-'))
+    cleanups.push(() => fs.rm(repoDir, { recursive: true, force: true }))
+
+    const legacy = normalizeAiSettings({
+      providers: [],
+      defaultModel: null,
+      chatModel: null,
+      reasoningEffort: 'low',
+      chatReasoningEffort: 'last',
+    })
+    expect(legacy.chatReasoningEffort).toBeUndefined()
+    expect(effectiveChatReasoningEffort(legacy)).toBe('low')
+
+    const merged = mergeSettings(DEFAULT_SETTINGS, { ai: { reasoningEffort: 'low', chatReasoningEffort: 'xhigh' } })
+    expect(merged.ai.reasoningEffort).toBe('low')
+    expect(merged.ai.chatReasoningEffort).toBe('xhigh')
+    expect(effectiveChatReasoningEffort(merged.ai)).toBe('xhigh')
+
+    const recorded: Array<{ reasoningEffort: unknown }> = []
+    const url = await startEndpoint((body) => {
+      recorded.push({ reasoningEffort: body.reasoning_effort })
+      return {
+        body: sseChunks([
+          { choices: [{ index: 0, delta: { role: 'assistant', content: 'OK' }, finish_reason: null }] },
+          { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] },
+        ]),
+      }
+    })
+    const ai: AiSettings = {
+      providers: [
+        {
+          id: 'local',
+          name: 'Local',
+          kind: 'custom',
+          enabled: true,
+          api: 'openai-completions',
+          baseUrl: url,
+          apiKey: '',
+          models: [{ id: 'thinker', name: 'Thinker', reasoning: true }],
+        },
+      ],
+      defaultModel: { provider: 'local', id: 'thinker' },
+      chatModel: null,
+      reasoningEffort: 'low',
+      chatReasoningEffort: 'high',
+    }
+    const backend = await makeBackend(ai)
+    await backend.complete({ system: 'sys', prompt: 'commit message' })
+    await backend.runReadOnlyTask({ cwd: repoDir, system: 'sys', prompt: 'explain' })
+
+    expect(recorded).toEqual([{ reasoningEffort: 'low' }, { reasoningEffort: 'low' }])
   })
 
   it('exposes reasoningLevels on reasoning models and preserves thinkingLevelMap when built-in providers are customized', async () => {
