@@ -547,10 +547,10 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
         return '## Goal\nUser prefers concise reviews.\n\n## Critical Context\n- Compacted idle summary preserved.'
       }
       if (req.lastUser.includes('COLD-CACHE-SECRET-8821')) {
-        return `First detailed response. ${'record '.repeat(2_200)}`
+        return `First detailed response. ${'record '.repeat(45_000)}`
       }
       if (req.lastUser.includes('Second topic follow-up')) {
-        return `Second detailed response. ${'notes '.repeat(2_000)}`
+        return `Second detailed response. ${'notes '.repeat(12_600)}`
       }
       if (req.lastUser.includes('Short hello before idle')) {
         return 'Short reply.'
@@ -581,7 +581,7 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     await page.getByTestId('toolbar-bots').click()
     await page.getByTestId('bots-panel').waitFor()
 
-    // 1. Create Bot A (default 30 min idle threshold, 20k token floor) and build a >20k / <24k transcript.
+    // 1. Create Bot A (default 60 min idle threshold, 100k token floor, 128k model) and build a >100k / <111.6k transcript.
     await page.getByTestId('bots-new').click()
     const createA = page.getByRole('dialog', { name: 'New bot' })
     await createA.waitFor()
@@ -590,24 +590,24 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     await createA.getByRole('button', { name: 'Create bot' }).click()
     await page.getByTestId('bot-chat-title').getByText('Large Idle Bot').waitFor()
 
-    await page.getByTestId('bot-input').fill(`COLD-CACHE-SECRET-8821 ${'alpha '.repeat(4_000)}`)
+    await page.getByTestId('bot-input').fill(`COLD-CACHE-SECRET-8821 ${'alpha '.repeat(2_000)}`)
     await page.getByTestId('bot-input').press('Enter')
     await page.getByTestId('bot-message-assistant').first().getByText(/First detailed response\./).waitFor()
     await page.getByTestId('bot-abort').waitFor({ state: 'detached' })
 
-    await page.getByTestId('bot-input').fill(`Second topic follow-up: ${'beta '.repeat(3_400)}`)
+    await page.getByTestId('bot-input').fill(`Second topic follow-up: ${'beta '.repeat(2_000)}`)
     await page.getByTestId('bot-input').press('Enter')
     await page.getByTestId('bot-message-assistant').nth(1).getByText(/Second detailed response\./).waitFor()
     await page.getByTestId('bot-abort').waitFor({ state: 'detached' })
 
-    // No mid-session compaction should have triggered yet (transcript is >20k and <24k).
+    // No mid-session compaction should have triggered yet (transcript is >100k and <111.6k).
     expect(
       endpoint.requests.some(
         (r) => r.lastUser.includes('<conversation>') || r.lastUser.includes('# Conversation\n'),
       ),
     ).toBe(false)
 
-    // 2. Create Bot B with a short transcript (<20k floor) and verify idle settings round-trip in Edit bot dialog.
+    // 2. Create Bot B with a short transcript (<100k floor) and verify all compaction settings round-trip in Edit bot dialog.
     await page.getByTestId('bot-back').click()
     await page.getByTestId('bots-new').click()
     const createB = page.getByRole('dialog', { name: 'New bot' })
@@ -620,8 +620,10 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     await page.getByTestId('bot-edit').click()
     const editB = page.getByRole('dialog', { name: 'Edit bot' })
     await editB.waitFor()
-    await editB.getByLabel('Idle compaction threshold (minutes)').fill('45')
-    await editB.getByLabel('Idle compaction token floor').fill('20000')
+    await editB.getByLabel('Reserve tokens (optional)').fill('24000')
+    await editB.getByLabel('Keep recent tokens').fill('16000')
+    await editB.getByLabel('Idle compaction threshold (minutes)').fill('75')
+    await editB.getByLabel('Idle compaction token floor').fill('100000')
     await editB.getByRole('button', { name: 'Save changes' }).click()
     await editB.waitFor({ state: 'detached' })
 
@@ -629,7 +631,7 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     await page.getByTestId('bot-input').press('Enter')
     await page.getByTestId('bot-message-assistant').first().getByText('Short reply.').waitFor()
 
-    // 3. Close app, simulate 60 minutes of idle in bots.sqlite (>30 min and >45 min), and relaunch.
+    // 3. Close app, simulate 90 minutes of idle in bots.sqlite (>60 min and >75 min), and relaunch.
     await app.close()
     app = null
     await releaseDataFolder(userDataDir)
@@ -641,12 +643,20 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
       }
     }
     const db = new DatabaseSync(path.join(userDataDir, 'bots.sqlite'))
-    const idleBackdate = Date.now() - 60 * 60 * 1_000
+    const idleBackdate = Date.now() - 90 * 60 * 1_000
     db.prepare('UPDATE bots SET last_message_at = ?').run(idleBackdate)
+    const largeRow = db.prepare("SELECT settings FROM bots WHERE name = 'Large Idle Bot'").get()
+    expect(JSON.parse(String(largeRow?.settings ?? '{}'))).toMatchObject({
+      compaction: { enabled: true, keepRecentTokens: 20_000 },
+      resumeCompactIdleMs: 60 * 60 * 1_000,
+      resumeCompactMinTokens: 100_000,
+      proactiveIdleCompact: false,
+    })
     const smallRow = db.prepare("SELECT settings FROM bots WHERE name = 'Small Idle Bot'").get()
     expect(JSON.parse(String(smallRow?.settings ?? '{}'))).toMatchObject({
-      resumeCompactIdleMs: 45 * 60 * 1_000,
-      resumeCompactMinTokens: 20_000,
+      compaction: { enabled: true, reserveTokens: 24_000, keepRecentTokens: 16_000 },
+      resumeCompactIdleMs: 75 * 60 * 1_000,
+      resumeCompactMinTokens: 100_000,
       proactiveIdleCompact: false,
     })
     db.close()
@@ -679,7 +689,7 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     // UI transcript in SQLite still holds the untouched pre-idle Turn 1 message.
     expect(await page.getByTestId('bot-message-user').first().textContent()).toContain('COLD-CACHE-SECRET-8821')
 
-    // 5. Resume Small Idle Bot (60 min idle > 45 min threshold, but well under 20k token floor) -> skips compaction.
+    // 5. Resume Small Idle Bot (90 min idle > 75 min threshold, but well under 100k token floor) -> skips compaction.
     await page.getByTestId('bot-back').click()
     await page.getByTestId('bot-row').filter({ hasText: 'Small Idle Bot' }).click()
     await page.getByTestId('bot-chat-title').getByText('Small Idle Bot').waitFor()

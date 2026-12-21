@@ -26,6 +26,9 @@ import {
 import {
   BOT_MEMORY_MAX_PER_BOT,
   BOT_MEMORY_PROMPT_MAX_ITEMS,
+  DEFAULT_BOT_COMPACTION_KEEP_RECENT_TOKENS,
+  DEFAULT_BOT_RESUME_COMPACT_IDLE_MS,
+  DEFAULT_BOT_RESUME_COMPACT_MIN_TOKENS,
   parseBotSettingsJson,
   parseMessageChain,
   parseMessageOrigin,
@@ -128,7 +131,7 @@ export interface BotToolApprovalRecord {
   updatedAt: number
 }
 
-export const BOTS_SCHEMA_VERSION = 4
+export const BOTS_SCHEMA_VERSION = 5
 
 function parseModelJson(raw: unknown): AiModelRef | null {
   if (typeof raw !== 'string' || !raw.trim()) return null
@@ -545,6 +548,49 @@ export const BOTS_MIGRATIONS: readonly Migration[] = [
         db.exec(`ALTER TABLE bots ADD COLUMN parent_bot_id TEXT REFERENCES bots(id) ON DELETE SET NULL;`)
       }
       db.exec(`CREATE INDEX IF NOT EXISTS idx_bots_parent_bot_id ON bots(parent_bot_id);`)
+    },
+  },
+  {
+    version: 5,
+    description: 'Migrate legacy default bot compaction settings to near-full and 1h/100k idle defaults',
+    up({ db }) {
+      const rows = db.prepare('SELECT id, settings FROM bots').all()
+      if (rows.length === 0) return
+      const updateSettings = db.prepare('UPDATE bots SET settings = ? WHERE id = ?')
+      for (const row of rows) {
+        const raw = typeof row.settings === 'string' ? row.settings.trim() : ''
+        if (!raw || raw === '{}') continue
+        let parsed: unknown
+        try {
+          parsed = JSON.parse(raw)
+        } catch {
+          continue
+        }
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue
+        const obj = parsed as Record<string, unknown>
+        let changed = false
+
+        const compactionRaw = obj.compaction
+        if (compactionRaw && typeof compactionRaw === 'object' && !Array.isArray(compactionRaw)) {
+          const compaction = compactionRaw as Record<string, unknown>
+          if (compaction.keepRecentTokens === 8_000) {
+            compaction.keepRecentTokens = DEFAULT_BOT_COMPACTION_KEEP_RECENT_TOKENS
+            changed = true
+          }
+        }
+        if (obj.resumeCompactIdleMs === 1_800_000) {
+          obj.resumeCompactIdleMs = DEFAULT_BOT_RESUME_COMPACT_IDLE_MS
+          changed = true
+        }
+        if (obj.resumeCompactMinTokens === 20_000) {
+          obj.resumeCompactMinTokens = DEFAULT_BOT_RESUME_COMPACT_MIN_TOKENS
+          changed = true
+        }
+
+        if (changed) {
+          updateSettings.run(JSON.stringify(obj), String(row.id))
+        }
+      }
     },
   },
 ]

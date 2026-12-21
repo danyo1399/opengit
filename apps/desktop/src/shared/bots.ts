@@ -22,10 +22,10 @@ export interface BotCompactionSettings {
   enabled: boolean
   /**
    * Optional explicit `reserveTokens` override for threshold compaction (`contextWindow - reserveTokens`).
-   * When omitted or null, a model-aware reserve is derived from the active model's context window.
+   * When omitted or null, defaults to `16_384` clamped to `floor(contextWindow * 0.25)` on smaller windows.
    */
   reserveTokens?: number | null
-  /** Approximate recent token tail kept verbatim during compaction (defaults to 8_000). */
+  /** Approximate recent token tail kept verbatim during compaction (defaults to 20_000). */
   keepRecentTokens: number
 }
 
@@ -33,12 +33,12 @@ export interface BotSettings {
   compaction: BotCompactionSettings
   /**
    * Idle threshold in milliseconds after which resuming a bot compacts its session before
-   * dispatching the next user prompt (defaults to 30 minutes). Set to `0` to disable idle compaction.
+   * dispatching the next user prompt (defaults to 60 minutes). Set to `0` to disable idle compaction.
    */
   resumeCompactIdleMs: number
   /**
    * Estimated active context token floor below which idle compaction is skipped
-   * (defaults to 20,000 tokens).
+   * (defaults to 100,000 tokens).
    */
   resumeCompactMinTokens: number
   /**
@@ -104,10 +104,10 @@ export interface BotPromptMemory {
   content: string
 }
 
-export const DEFAULT_BOT_COMPACTION_KEEP_RECENT_TOKENS = 8_000
-export const DEFAULT_BOT_COMPACTION_TARGET_CONTEXT_TOKENS = 24_000
-export const DEFAULT_BOT_RESUME_COMPACT_IDLE_MS = 30 * 60 * 1_000
-export const DEFAULT_BOT_RESUME_COMPACT_MIN_TOKENS = 20_000
+export const DEFAULT_BOT_COMPACTION_RESERVE_TOKENS = 16_384
+export const DEFAULT_BOT_COMPACTION_KEEP_RECENT_TOKENS = 20_000
+export const DEFAULT_BOT_RESUME_COMPACT_IDLE_MS = 60 * 60 * 1_000
+export const DEFAULT_BOT_RESUME_COMPACT_MIN_TOKENS = 100_000
 export const DEFAULT_BOT_PROACTIVE_IDLE_COMPACT = false
 export const BOT_RESUME_COMPACTION_INSTRUCTIONS =
   'Preserve durable user facts, preferences, decisions, constraints, and standing rules in the summary so the resumed conversation retains key context without re-sending older turns.'
@@ -240,9 +240,9 @@ export function evaluateResumeCompaction(input: ResumeCompactionCheckInput): Res
 /**
  * Resolve effective pi SDK `CompactionSettings` for a bot given the active model's context window.
  *
- * When `reserveTokens` is not explicitly set, derives a model-aware value so compaction runs
- * frequently (~24k active tokens on large-window models, scaling down proportionally on smaller
- * models) while keeping `keepRecentTokens` bounded below the compaction trigger.
+ * When `reserveTokens` is explicitly set, clamps it below the model's context window and uses it as-is.
+ * When unset, uses the standard near-full reserve (`16_384`), clamped to `floor(window * 0.25)` for
+ * smaller windows so tiny custom models never end up with a zero/negative trigger threshold.
  */
 export function resolveBotCompactionSettings(
   compaction: BotCompactionSettings,
@@ -259,10 +259,7 @@ export function resolveBotCompactionSettings(
   if (explicitReserve !== null) {
     reserveTokens = Math.min(explicitReserve, Math.max(0, windowTokens - 1))
   } else {
-    const desiredTrigger = Math.max(DEFAULT_BOT_COMPACTION_TARGET_CONTEXT_TOKENS, requestedKeep * 2)
-    const maxTrigger = Math.max(1_024, Math.floor(windowTokens * 0.75))
-    const triggerThreshold = Math.min(desiredTrigger, maxTrigger)
-    reserveTokens = Math.max(0, windowTokens - triggerThreshold)
+    reserveTokens = Math.min(DEFAULT_BOT_COMPACTION_RESERVE_TOKENS, Math.floor(windowTokens * 0.25))
   }
 
   const triggerThreshold = Math.max(1, windowTokens - reserveTokens)

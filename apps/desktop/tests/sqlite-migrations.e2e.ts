@@ -31,7 +31,7 @@ async function readOsNotifications(userDataDir: string): Promise<LoggedNotificat
 }
 
 describe('SQLite migration framework & recovery E2E', () => {
-  test('upgrades a real v1 bots.sqlite to v4 on startup and records migrations in the Application activity log', async () => {
+  test('upgrades a real v1 bots.sqlite to v5 on startup and records migrations in the Application activity log', async () => {
     const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-mig-v1-'))
     cleanups.push(() => fs.rm(userDataDir, { recursive: true, force: true }))
 
@@ -62,7 +62,7 @@ describe('SQLite migration framework & recovery E2E', () => {
     await page.getByTestId('bots-panel').waitFor()
     await page.getByTestId('bot-row').filter({ hasText: 'Upgraded Bot' }).waitFor()
 
-    // Confirm on-disk schema was upgraded to v4.
+    // Confirm on-disk schema was upgraded to v5.
     const check = openSqliteConnection(dbPath)
     try {
       expect(getUserVersion(check)).toBe(BOTS_SCHEMA_VERSION)
@@ -78,6 +78,7 @@ describe('SQLite migration framework & recovery E2E', () => {
     if (activityEntries.ok) {
       expect(activityEntries.value.some((e) => e.label === 'Database migration' && e.detail.includes('bots v1 → v2'))).toBe(true)
       expect(activityEntries.value.some((e) => e.label === 'Database migration' && e.detail.includes('bots v3 → v4'))).toBe(true)
+      expect(activityEntries.value.some((e) => e.label === 'Database migration' && e.detail.includes('bots v4 → v5'))).toBe(true)
     }
   })
 
@@ -87,7 +88,7 @@ describe('SQLite migration framework & recovery E2E', () => {
 
     const backupDir = path.join(userDataDir, 'backups')
     await fs.mkdir(backupDir, { recursive: true })
-    const backupPath = path.join(backupDir, 'bots.v4.1700000000000.sqlite')
+    const backupPath = path.join(backupDir, `bots.v${BOTS_SCHEMA_VERSION}.1700000000000.sqlite`)
     const seed = openBotsDb(backupPath)
     seed.insertBot({
       id: 'restored-bot-aabbcc',
@@ -133,7 +134,7 @@ describe('SQLite migration framework & recovery E2E', () => {
     await page.getByTestId('notification-bell').click()
     const popover = page.getByTestId('notification-popover')
     await popover.waitFor()
-    await popover.getByText('Restored bots database from backup (v4)').waitFor()
+    await popover.getByText(`Restored bots database from backup (v${BOTS_SCHEMA_VERSION})`).waitFor()
   })
 
   test('leaves a newer-version bots.sqlite untouched, disables writes, shows degraded banner and bell alert', async () => {

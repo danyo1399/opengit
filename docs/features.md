@@ -176,14 +176,16 @@ so a failed write aborts the update), pi SDK sessions are created lazily on the
 first message using the bot ID as session ID with `cwd` set to the bot home
 folder, messages support Teams/WhatsApp-style quote replies persisted in the
 payload JSON and sent as model context, and the UI transcript survives restarts
-even if the underlying pi session file is removed. Long-lived sessions use
-frequent model-aware auto-compaction, lazy idle compact-on-resume (default 30 min
-idle threshold and 20,000-token floor, with optional off-by-default proactive
-idle compaction, durable facts/preferences summary instructions, prompt queueing
-behind compaction, and non-blocking failure fallback), plus a manual
-**Compact now…** bot-menu action (with optional focus instructions and
-`compaction_start` / `compaction_end` notices) that rewrites only the pi session
-file while keeping SQLite history intact; SQLite FTS5 BM25 retrieval tools
+even if the underlying pi session file is removed. Long-lived sessions use standard near-full auto-compaction (`16,384` reserve
+tokens clamped to `25%` of smaller context windows, `20,000`-token verbatim
+recent tail, with optional per-bot `reserveTokens` override in the **Edit bot**
+dialog), lazy idle compact-on-resume (default 60 min idle threshold and
+100,000-token floor, with optional off-by-default proactive idle compaction,
+durable facts/preferences summary instructions, prompt queueing behind
+compaction, and non-blocking failure fallback), plus a manual **Compact now…**
+bot-menu action (with optional focus instructions and `compaction_start` /
+`compaction_end` notices) that rewrites only the pi session file while keeping
+SQLite history intact; SQLite FTS5 BM25 retrieval tools
 (`bot_search_history`, `bot_read_message`) remain usable even in read-only mode
 to recover pre-compaction messages and tool outputs (excluding thinking); and
 agent-driven long-term memory tools (`remember` with upsert deduplication and

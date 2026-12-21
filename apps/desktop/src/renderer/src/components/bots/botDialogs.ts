@@ -6,6 +6,7 @@ import type { AgentModelInfo } from '@shared/agentChat'
 import {
   botNameError,
   DEFAULT_BOT_COMPACTION_KEEP_RECENT_TOKENS,
+  DEFAULT_BOT_COMPACTION_RESERVE_TOKENS,
   DEFAULT_BOT_RESUME_COMPACT_IDLE_MS,
   DEFAULT_BOT_RESUME_COMPACT_MIN_TOKENS,
   type BotSummary,
@@ -137,9 +138,21 @@ export async function openEditBotDialog(bot: BotSummary): Promise<BotSummary | n
       {
         name: 'autoCompact',
         type: 'checkbox',
-        label: 'Auto-compact long conversations',
+        label: 'Auto-compact near full context',
         value: bot.settings.compaction.enabled,
-        hint: 'Automatically summarize older turns to keep sessions small while keeping full history searchable in SQLite.',
+        hint: 'Automatically summarize older turns when approaching the model context window while keeping full history searchable in SQLite.',
+      },
+      {
+        name: 'reserveTokens',
+        type: 'text',
+        label: 'Reserve tokens (optional)',
+        value:
+          bot.settings.compaction.reserveTokens !== null && bot.settings.compaction.reserveTokens !== undefined
+            ? String(bot.settings.compaction.reserveTokens)
+            : '',
+        placeholder: `Auto (${DEFAULT_BOT_COMPACTION_RESERVE_TOKENS})`,
+        hint: `Tokens reserved before auto-compaction triggers (blank = auto, ${DEFAULT_BOT_COMPACTION_RESERVE_TOKENS} clamped to 25% of smaller context windows).`,
+        validate: validateNonNegativeWholeNumber('tokens'),
       },
       {
         name: 'keepRecentTokens',
@@ -147,7 +160,7 @@ export async function openEditBotDialog(bot: BotSummary): Promise<BotSummary | n
         label: 'Keep recent tokens',
         value: String(bot.settings.compaction.keepRecentTokens),
         placeholder: String(DEFAULT_BOT_COMPACTION_KEEP_RECENT_TOKENS),
-        hint: 'Approximate recent token tail kept verbatim during compaction (default 8000).',
+        hint: `Approximate recent token tail kept verbatim during compaction (default ${DEFAULT_BOT_COMPACTION_KEEP_RECENT_TOKENS}).`,
         validate: validateNonNegativeWholeNumber('tokens'),
       },
       {
@@ -156,7 +169,7 @@ export async function openEditBotDialog(bot: BotSummary): Promise<BotSummary | n
         label: 'Idle compaction threshold (minutes)',
         value: initialIdleMinutes,
         placeholder: String(defaultIdleMinutes),
-        hint: 'Compact before resuming after this many idle minutes to avoid uncached full-context turns (default 30; 0 disables).',
+        hint: `Compact before resuming after this many idle minutes to avoid uncached full-context turns (default ${defaultIdleMinutes}; 0 disables).`,
         validate: validateNonNegativeWholeNumber('minutes'),
       },
       {
@@ -165,7 +178,7 @@ export async function openEditBotDialog(bot: BotSummary): Promise<BotSummary | n
         label: 'Idle compaction token floor',
         value: String(bot.settings.resumeCompactMinTokens),
         placeholder: String(DEFAULT_BOT_RESUME_COMPACT_MIN_TOKENS),
-        hint: 'Skip idle compaction when estimated active context is below this token count (default 20000).',
+        hint: `Skip idle compaction when estimated active context is below this token count (default ${DEFAULT_BOT_RESUME_COMPACT_MIN_TOKENS}).`,
         validate: validateNonNegativeWholeNumber('tokens'),
       },
       {
@@ -179,6 +192,8 @@ export async function openEditBotDialog(bot: BotSummary): Promise<BotSummary | n
     submitLabel: 'Save changes',
     onSubmit: async (values) => {
       const modelValue = String(values.model ?? '')
+      const reserveRaw = String(values.reserveTokens ?? '').trim()
+      const reserveTokens = reserveRaw ? Number(reserveRaw) : null
       const keepRaw = String(values.keepRecentTokens ?? '').trim()
       const keepRecentTokens = keepRaw ? Number(keepRaw) : DEFAULT_BOT_COMPACTION_KEEP_RECENT_TOKENS
       const idleRaw = String(values.resumeCompactIdleMinutes ?? '').trim()
@@ -197,6 +212,7 @@ export async function openEditBotDialog(bot: BotSummary): Promise<BotSummary | n
         settings: {
           compaction: {
             enabled: Boolean(values.autoCompact),
+            reserveTokens,
             keepRecentTokens,
           },
           resumeCompactIdleMs,
