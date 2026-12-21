@@ -53,8 +53,10 @@ import type {
   CreateChatSessionOptions,
 } from '../src/main/aiBackend'
 import { createBotsApi } from '../src/main/bots'
-import { BOTS_SCHEMA_VERSION, buildFtsQueries, openBotsDb } from '../src/main/botsDb'
+import { BOTS_MIGRATIONS, BOTS_SCHEMA_VERSION, buildFtsQueries, openBotsDb } from '../src/main/botsDb'
 import { createBotSessionTools } from '../src/main/botTools'
+import { migrateDatabase } from '../src/main/db/migrator'
+import { configureSqliteConnection, hasColumn, openSqliteConnection } from '../src/main/db/sqlite'
 import { createPiBackend, forwardAgentSessionEvent } from '../src/main/piBackend'
 
 const require = createRequire(import.meta.url)
@@ -442,7 +444,6 @@ describe('SQLite bots database schema, WAL mode, quote persistence, and cascadin
       instructions: 'Help out.',
       model: { provider: 'standin', id: 'stand-in' },
       reasoningEffort: 'low',
-      accessMode: 'ask',
       settings: defaultBotSettings(),
       piSessionFile: 'pi/session.jsonl',
       greeted: false,
@@ -496,7 +497,6 @@ describe('BotsApi lifecycle and edge cases', () => {
     const manager = createBotsApi({
       backend: fake.backend,
       dataDir: () => dataDir,
-      initialAccess: 'ask',
       emitEvent: (event, payload) => {
         events.push({ event, payload })
         if (event === 'bots:event' && (payload as AppEvents['bots:event']).event.type === 'settled') {
@@ -631,20 +631,24 @@ describe('BotsApi lifecycle and edge cases', () => {
     expect(reloaded.bot.instructions).toBe('original')
   })
 
-  it('handles per-bot tool access overrides and inline tool approval answers', async () => {
+  it('always runs bots with readOnly: false, executes sandbox tools without prompting, and still gates approval-required tools', async () => {
     const dataDir = await makeTempDir()
-    let toolDecision: unknown = null
+    const decisions = new Map<string, unknown>()
+    let actionCallSeq = 0
+    let currentTool = 'bash'
 
     const fake = createFakeBackend({
       onPrompt: async (_prompt, emit, sessionOptions) => {
-        emit({ type: 'tool_start', id: 'tc-1', name: 'bash', summary: 'echo hi' })
-        toolDecision = await sessionOptions.beforeToolCall({
-          toolCallId: 'tc-1',
-          toolName: 'bash',
-          input: { command: 'echo hi' },
+        const toolName = currentTool
+        emit({ type: 'tool_start', id: `tc-${++actionCallSeq}`, name: toolName, summary: toolName })
+        const decision = await sessionOptions.beforeToolCall({
+          toolCallId: `tc-${actionCallSeq}`,
+          toolName,
+          input: toolName === 'bash' ? { command: 'echo hi' } : {},
         })
-        emit({ type: 'tool_end', id: 'tc-1', isError: Boolean(toolDecision), output: toolDecision ? 'denied' : 'hi' })
-        emit({ type: 'text', delta: toolDecision ? 'Blocked.' : 'Done.' })
+        decisions.set(toolName, decision)
+        emit({ type: 'tool_end', id: `tc-${actionCallSeq}`, isError: Boolean(decision), output: decision ? 'denied' : 'ok' })
+        emit({ type: 'text', delta: decision ? 'Blocked.' : 'Done.' })
         emit({ type: 'message_end' })
         emit({ type: 'settled', aborted: false })
       },
@@ -656,7 +660,18 @@ describe('BotsApi lifecycle and edge cases', () => {
     const manager = createBotsApi({
       backend: fake.backend,
       dataDir: () => dataDir,
-      initialAccess: 'ask',
+      registerTools: (registry) => {
+        registry.register({
+          name: 'custom_action',
+          label: 'Custom action',
+          description: 'Approval-gated test action.',
+          parameters: { type: 'object' },
+          category: 'opengit-action',
+          async handler() {
+            return { text: 'ok' }
+          },
+        })
+      },
       emitEvent: (event, payload) => {
         if (event === 'bots:event') {
           const botEvent = payload as AppEvents['bots:event']
@@ -670,31 +685,47 @@ describe('BotsApi lifecycle and edge cases', () => {
     closeables.push(() => manager.shutdown())
 
     const bot = await manager.api.create({ name: 'Runner', instructions: 'Run tools.' })
-    expect(bot.accessMode).toBe('ask')
 
+    // 1. Sandbox mutating tool (`bash`) runs without prompting and session has `readOnly: false`.
+    currentTool = 'bash'
     const settled1 = waitSettled()
     await manager.api.prompt(bot.id, 'run echo')
-    // Wait until the approval event is emitted.
-    const approvalEvent = await new Promise<Extract<AgentChatEvent, { type: 'approval' }>>((resolve) => {
+    await settled1
+    expect(fake.createdSessions[0]?.readOnly).toBe(false)
+    expect(decisions.get('bash')).toBeUndefined()
+    expect(receivedEvents.some((e) => e.event.type === 'approval')).toBe(false)
+
+    // 2. Approval-required `opengit-action` tool still prompts: allow once succeeds, deny blocks.
+    currentTool = 'custom_action'
+    const settled2 = waitSettled()
+    await manager.api.prompt(bot.id, 'run action allow')
+    const approval1 = await new Promise<Extract<AgentChatEvent, { type: 'approval' }>>((resolve) => {
       const check = () => {
-        const found = receivedEvents.find((e) => e.event.type === 'approval')
+        const found = [...receivedEvents].reverse().find((e) => e.event.type === 'approval')
         if (found && found.event.type === 'approval') resolve(found.event)
         else setTimeout(check, 5)
       }
       check()
     })
-
-    await manager.api.answer(approvalEvent.requestId, 'once')
-    await settled1
-    expect(toolDecision).toBeUndefined()
-
-    // Per-bot access override persists in SQLite and blocks bash in readonly mode.
-    const readonlyDetail = await manager.api.setAccess(bot.id, 'readonly')
-    expect(readonlyDetail.bot.accessMode).toBe('readonly')
-    const settled2 = waitSettled()
-    await manager.api.prompt(bot.id, 'run echo again')
+    await manager.api.answer(approval1.requestId, 'once')
     await settled2
-    expect(toolDecision).toMatchObject({ block: true })
+    expect(decisions.get('custom_action')).toBeUndefined()
+
+    const countBeforeDeny = receivedEvents.filter((e) => e.event.type === 'approval').length
+    const settled3 = waitSettled()
+    await manager.api.prompt(bot.id, 'run action deny')
+    const approval2 = await new Promise<Extract<AgentChatEvent, { type: 'approval' }>>((resolve) => {
+      const check = () => {
+        const allApprovals = receivedEvents.filter((e) => e.event.type === 'approval')
+        const latest = allApprovals[allApprovals.length - 1]
+        if (allApprovals.length > countBeforeDeny && latest && latest.event.type === 'approval') resolve(latest.event)
+        else setTimeout(check, 5)
+      }
+      check()
+    })
+    await manager.api.answer(approval2.requestId, 'deny')
+    await settled3
+    expect(decisions.get('custom_action')).toMatchObject({ block: true })
   })
 
   it('survives restarts with real piBackend, resumes the same .jsonl file, and recovers when the pi file is missing', async () => {
@@ -1347,7 +1378,7 @@ describe('compaction settings, near-full reserveTokens, and compaction_end event
 
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
-    expect(db.getSchemaVersion()).toBe(5)
+    expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
 
     expect(db.getBot('legacy-default')?.settings).toEqual({
       compaction: { enabled: true, reserveTokens: null, keepRecentTokens: 20_000 },
@@ -1430,7 +1461,6 @@ describe('FTS5 history index synchronization, BM25 ranking, and retrieval tools'
       instructions: '',
       model: null,
       reasoningEffort: null,
-      accessMode: 'readonly',
       settings: defaultBotSettings(),
       piSessionFile: null,
       greeted: false,
@@ -1531,7 +1561,7 @@ describe('FTS5 history index synchronization, BM25 ranking, and retrieval tools'
     expect(db.searchMessages('other-222222', { query: 'postgres' })).toHaveLength(1)
   })
 
-  it('allows history and memory tools even in read-only mode without asking for approval', async () => {
+  it('allows history, memory, and sandbox tools without asking for approval', async () => {
     const dataDir = await makeTempDir()
     const decisions: Array<{ tool: string; decision: unknown }> = []
 
@@ -1556,7 +1586,6 @@ describe('FTS5 history index synchronization, BM25 ranking, and retrieval tools'
     const manager = createBotsApi({
       backend: fake.backend,
       dataDir: () => dataDir,
-      initialAccess: 'readonly',
       emitEvent: (event, payload) => {
         if (event === 'bots:event' && (payload as AppEvents['bots:event']).event.type === 'settled') {
           for (const done of settledWaiters.splice(0)) done()
@@ -1565,16 +1594,17 @@ describe('FTS5 history index synchronization, BM25 ranking, and retrieval tools'
     })
     closeables.push(() => manager.shutdown())
 
-    const bot = await manager.api.create({ name: 'ReadOnlyBot', instructions: 'Read only.', accessMode: 'readonly' })
+    const bot = await manager.api.create({ name: 'FullAccessBot', instructions: 'Run tools.' })
     const done = waitSettled()
     await manager.api.prompt(bot.id, 'Check tools')
     await done
 
+    expect(fake.createdSessions[0]?.readOnly).toBe(false)
     expect(decisions.find((d) => d.tool === 'bot_search_history')?.decision).toBeUndefined()
     expect(decisions.find((d) => d.tool === 'bot_read_message')?.decision).toBeUndefined()
     expect(decisions.find((d) => d.tool === 'remember')?.decision).toBeUndefined()
     expect(decisions.find((d) => d.tool === 'recall_memories')?.decision).toBeUndefined()
-    expect(decisions.find((d) => d.tool === 'bash')?.decision).toMatchObject({ block: true })
+    expect(decisions.find((d) => d.tool === 'bash')?.decision).toBeUndefined()
 
     expect(toolSummary('bot_search_history', { query: 'ORION-9942' })).toBe('ORION-9942')
     expect(toolSummary('bot_read_message', { messageId: 42 })).toBe('#42')
@@ -1597,7 +1627,6 @@ describe('long-term memory: remember upsert/dedupe, recall_memories FTS search, 
       instructions: 'Remember important facts.',
       model: null,
       reasoningEffort: null,
-      accessMode: 'ask',
       settings: defaultBotSettings(),
       piSessionFile: null,
       greeted: false,
@@ -2557,7 +2586,6 @@ describe('idle compact-on-resume and optional proactive idle compaction', () => 
       backend,
       dataDir: () => dataDir,
       initialSettings: baseAi,
-      initialAccess: 'full',
       platform: 'win32',
       emitEvent: (ev, payload) => {
         if (ev === 'bots:event' && (payload as AppEvents['bots:event']).event.type === 'settled') {
@@ -2610,23 +2638,6 @@ describe('idle compact-on-resume and optional proactive idle compaction', () => 
     await turn4
     expect(recorded[3]!.tools).toContain('powershell')
     expect(recorded[3]!.tools).not.toContain('bash')
-
-    // 4. Bot in readonly mode never enables shell tools on syncSettings; switching to full activates updated tool.
-    await manager.api.setAccess(bot.id, 'readonly')
-    await backend.syncSettings(bashAi)
-    await manager.syncSettings(bashAi)
-    const turn5 = waitSettled()
-    await manager.api.prompt(bot.id, 'Readonly turn')
-    await turn5
-    expect(recorded[4]!.tools).not.toContain('bash')
-    expect(recorded[4]!.tools).not.toContain('powershell')
-
-    await manager.api.setAccess(bot.id, 'full')
-    const turn6 = waitSettled()
-    await manager.api.prompt(bot.id, 'Full again')
-    await turn6
-    expect(recorded[5]!.tools).toContain('bash')
-    expect(recorded[5]!.tools).not.toContain('powershell')
   })
 
   it('exposes xhigh/max on custom models, sends them on the wire, and preserves bot reasoningEffort when clamped', async () => {
@@ -2725,5 +2736,97 @@ describe('idle compact-on-resume and optional proactive idle compaction', () => 
     await manager.api.prompt(bot.id, 'Fifth turn reenabled')
     await turn5
     expect(server.requests[4]).toMatchObject({ model: 'ext-thinker', reasoning_effort: 'max' })
+  })
+
+  it('migrates v5 bots.sqlite destructively to v6, drops access_mode, preserves rows, and runs previously readonly bots in full access', async () => {
+    const dataDir = await makeTempDir('opengit-bot-v6-mig-')
+    const dbPath = path.join(dataDir, 'bots.sqlite')
+
+    const raw = openSqliteConnection(dbPath)
+    configureSqliteConnection(raw)
+    migrateDatabase(raw, { name: 'bots', migrations: BOTS_MIGRATIONS.slice(0, 5) })
+    raw.prepare(
+      `INSERT INTO bots (id, name, parent_bot_id, created_at, updated_at, instructions, access_mode, greeted, unread)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0)`,
+    ).run('ro-bot', 'Legacy ReadOnly', null, 1000, 1000, 'Previously readonly.', 'readonly')
+    raw.prepare(
+      `INSERT INTO bots (id, name, parent_bot_id, created_at, updated_at, instructions, access_mode, greeted, unread)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0)`,
+    ).run('ask-bot', 'Legacy Ask', 'ro-bot', 1001, 1001, 'Previously ask.', 'ask')
+    raw.prepare(
+      `INSERT INTO bots (id, name, parent_bot_id, created_at, updated_at, instructions, access_mode, greeted, unread)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0)`,
+    ).run('full-bot', 'Legacy Full', null, 1002, 1002, 'Previously full.', 'full')
+    raw.prepare(
+      `INSERT INTO bot_messages (bot_id, role, kind, payload, search_text, at)
+       VALUES (?, 'user', 'text', ?, ?, ?)`,
+    ).run('ro-bot', JSON.stringify({ kind: 'user', text: 'v5 preserved message', at: 1100 }), 'v5 preserved message', 1100)
+    raw.prepare(
+      `INSERT INTO bot_memory (bot_id, kind, content, created_at, updated_at, last_used_at)
+       VALUES (?, 'fact', ?, 1200, 1200, 1200)`,
+    ).run('ro-bot', 'v5 preserved memory')
+    raw.prepare(
+      `INSERT INTO bot_tool_approvals (bot_id, tool_name, policy, updated_at)
+       VALUES (?, 'create_issue', 'always', 1300)`,
+    ).run('ro-bot')
+    raw.exec("INSERT INTO bot_messages_fts(bot_messages_fts) VALUES('rebuild');")
+    raw.exec("INSERT INTO bot_memory_fts(bot_memory_fts) VALUES('rebuild');")
+    raw.close()
+
+    const db = openBotsDb(dbPath)
+    expect(db.getSchemaVersion()).toBe(6)
+    expect(db.listBots()).toHaveLength(3)
+    expect(db.getBot('ask-bot')?.parentBotId).toBe('ro-bot')
+    expect(db.searchMessages('ro-bot', { query: 'preserved' })).toHaveLength(1)
+    expect(db.listMemories('ro-bot').map((m) => m.content)).toEqual(['v5 preserved memory'])
+    expect([...db.getAlwaysAllowedTools('ro-bot')]).toEqual(['create_issue'])
+    expect(() => db.verifyFtsIntegrity()).not.toThrow()
+    db.close()
+
+    const verify = openSqliteConnection(dbPath)
+    try {
+      expect(hasColumn(verify, 'bots', 'access_mode')).toBe(false)
+    } finally {
+      verify.close()
+    }
+
+    // Previously readonly bot now starts with readOnly: false and runs bash/write without prompting.
+    const toolDecisions: Array<{ tool: string; decision: unknown }> = []
+    const fake = createFakeBackend({
+      onPrompt: async (_prompt, emit, sessionOptions) => {
+        for (const toolName of ['bash', 'write']) {
+          const decision = await sessionOptions.beforeToolCall({
+            toolCallId: `tc-v5-${toolName}`,
+            toolName,
+            input: {},
+          })
+          toolDecisions.push({ tool: toolName, decision })
+        }
+        emit({ type: 'text', delta: 'Upgraded OK.' })
+        emit({ type: 'message_end' })
+        emit({ type: 'settled', aborted: false })
+      },
+    })
+    const settledWaiters: Array<() => void> = []
+    const waitSettled = () => new Promise<void>((resolve) => settledWaiters.push(resolve))
+    const manager = createBotsApi({
+      backend: fake.backend,
+      dataDir: () => dataDir,
+      emitEvent: (ev, payload) => {
+        if (ev === 'bots:event' && (payload as AppEvents['bots:event']).event.type === 'settled') {
+          for (const done of settledWaiters.splice(0)) done()
+        }
+      },
+    })
+    closeables.push(() => manager.shutdown())
+
+    const done = waitSettled()
+    await manager.api.prompt('ro-bot', 'run mutating tools')
+    await done
+    expect(fake.createdSessions[0]?.readOnly).toBe(false)
+    expect(toolDecisions).toEqual([
+      { tool: 'bash', decision: undefined },
+      { tool: 'write', decision: undefined },
+    ])
   })
 })

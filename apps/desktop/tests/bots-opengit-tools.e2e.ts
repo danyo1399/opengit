@@ -409,7 +409,7 @@ describe('Bots OpenGit read and action tools E2E', () => {
     expect(actors.every((text) => text === 'Inspector Bot')).toBe(true)
   })
 
-  test('gates opengit-action tools behind approval in ask and full modes, persists always per bot across restart, and records scope:bot activity', async () => {
+  test('gates opengit-action tools behind approval in full access mode, persists always per bot across restart, and records scope:bot activity', async () => {
     const fixture = await createFixture(async (f) => {
       await f.write('README.md', '# actions demo\n')
       f.commit('First', '2026-11-01T10:00:00Z')
@@ -500,8 +500,7 @@ describe('Bots OpenGit read and action tools E2E', () => {
     await page.getByTestId('bot-message-assistant').filter({ hasText: 'DENIED:COMMENT:should-not-post' }).waitFor()
     expect(fakeGh.state.issues.get(7)!.comments.some((c) => c.body === 'should-not-post')).toBe(false)
 
-    // 2. Switching bot to Full access does NOT bypass opengit-action approval in v1.
-    await page.getByRole('radio', { name: 'Full access', exact: true }).click()
+    // 2. Bots always run in full access mode, which does NOT bypass opengit-action approval in v1.
     await page.getByTestId('bot-input').fill('COMMENT:posted-after-allow')
     await page.getByTestId('bot-input').press('Enter')
     await page.getByTestId('bot-approval').waitFor()

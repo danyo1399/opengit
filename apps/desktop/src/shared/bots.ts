@@ -4,7 +4,6 @@
  */
 import { parse as parseYaml } from 'yaml'
 import type {
-  AgentAccessMode,
   AgentAttachment,
   AgentModelInfo,
   AgentTranscript,
@@ -285,7 +284,6 @@ export interface BotSummary {
   /** Resolved usable model for display, or null when no model is configured. */
   resolvedModel: AgentModelInfo | null
   reasoningEffort: AiReasoningEffort | null
-  accessMode: AgentAccessMode
   /** Per-bot settings persisted in SQLite (compaction policy, etc.). */
   settings: BotSettings
   /** Absolute path to the bot's home folder under the active profile. */
@@ -334,7 +332,6 @@ export interface CreateBotInput {
   parentBotId?: string | null
   model?: AiModelRef | null
   reasoningEffort?: AiReasoningEffort | null
-  accessMode?: AgentAccessMode
   settings?: BotSettingsPatch
 }
 
@@ -343,7 +340,6 @@ export interface UpdateBotInput {
   instructions?: string
   model?: AiModelRef | null
   reasoningEffort?: AiReasoningEffort | null
-  accessMode?: AgentAccessMode
   settings?: BotSettingsPatch
 }
 

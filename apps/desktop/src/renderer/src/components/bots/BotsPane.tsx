@@ -49,7 +49,7 @@ import { useApp } from '@renderer/state/appStore'
 import { useBots } from '@renderer/state/botStore'
 import { openContextMenu, openDropdown, type MenuItem } from '@renderer/state/uiStore'
 import { Button, IconButton } from '@renderer/ui/Button'
-import { Banner, EmptyState, SegmentedControl } from '@renderer/ui/Misc'
+import { Banner, EmptyState } from '@renderer/ui/Misc'
 import { MarkdownView } from '@renderer/components/code/MarkdownView'
 import { ChatComposerGhost } from '@renderer/components/chat/ChatComposerGhost'
 import { useMessageHistoryRecall } from '@renderer/components/chat/useMessageHistoryRecall'
@@ -552,7 +552,6 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
     abortBot,
     setBotModel,
     setBotReasoningEffort,
-    setBotAccess,
     answerApproval,
     setPendingQuote,
     setDraft,
@@ -844,22 +843,6 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
             ))}
           </select>
         )}
-
-        <SegmentedControl
-          label="Bot tool access"
-          className={cx(
-            'og-chat__access',
-            bot.accessMode === 'full' && 'og-chat__access--full',
-            bot.accessMode === 'readonly' && 'og-chat__access--readonly',
-          )}
-          value={bot.accessMode}
-          onChange={(next) => void setBotAccess(bot.id, next)}
-          options={[
-            { value: 'readonly', label: 'Read-only', tip: 'Only read files and search; no edits or shell commands' },
-            { value: 'ask', label: 'Ask', tip: 'Ask before running commands or editing files' },
-            { value: 'full', label: 'Full access', tip: 'Run commands and edits without asking' },
-          ]}
-        />
       </div>
 
       <div className="og-chat__body">

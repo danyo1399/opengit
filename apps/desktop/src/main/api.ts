@@ -164,7 +164,6 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
   })
 
   let updaterRef: UpdaterHandle | null = null
-  let botsRef: ReturnType<typeof createBotsApi> | null = null
   const app = createAppApi({
     repos,
     getGitStatus: () => gitStatus,
@@ -175,7 +174,6 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
       setExtendedActivityLog(settings.extendedActivityLog)
       applyZoom(settings.zoom)
       chat.setAccess(settings.agents.chatAccess)
-      botsRef?.setDefaultAccess(settings.agents.chatAccess)
       liveServer.setPreferredPort(settings.liveServerUsePreferredPort ? LIVE_SERVER_PREFERRED_PORT : undefined)
       updaterRef?.setOneClickUpdates(settings.previewFeatures.oneClickUpdates)
       broadcast('settings:changed', settings)
@@ -200,7 +198,6 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
   const bots = createBotsApi({
     backend: aiBackend,
     dataDir: () => activeProfileDataDir(),
-    initialAccess: initialSettings.agents.chatAccess,
     initialSettings: initialSettings.ai,
     getProfileIdentity: () => {
       const profile = activeProfile()
@@ -224,7 +221,6 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
       }),
     emitEvent: broadcast,
   })
-  botsRef = bots
   updaterRef = createDefaultUpdater({
     broadcast: (state) => broadcast('update:state', state),
     onDownloadedChanged: (updateReady) => installMenu({ updateReady }),

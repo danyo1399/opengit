@@ -13,7 +13,6 @@ const botsApiMock = {
   compact: vi.fn(),
   setModel: vi.fn(),
   setReasoningEffort: vi.fn(),
-  setAccess: vi.fn(),
   answer: vi.fn(),
   markRead: vi.fn<() => Promise<void>>(),
 }
@@ -50,7 +49,6 @@ function makeBot(overrides: Partial<BotSummary> = {}): BotSummary {
     model: null,
     resolvedModel: MODEL,
     reasoningEffort: null,
-    accessMode: 'ask',
     settings: defaultBotSettings(),
     homeDir: '/tmp/profile/bots/reviewer-112233',
     piSessionFile: null,

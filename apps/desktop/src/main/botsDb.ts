@@ -13,8 +13,6 @@ import path from 'node:path'
 import {
   EMPTY_TRANSCRIPT,
   sanitizePersistedTranscript,
-  validAgentAccess,
-  type AgentAccessMode,
   type AgentApprovalState,
   type AgentAttachmentInfo,
   type AgentTranscript,
@@ -62,7 +60,6 @@ export interface BotRecord {
   instructions: string
   model: AiModelRef | null
   reasoningEffort: AiReasoningEffort | null
-  accessMode: AgentAccessMode
   settings: BotSettings
   piSessionFile: string | null
   greeted: boolean
@@ -131,7 +128,7 @@ export interface BotToolApprovalRecord {
   updatedAt: number
 }
 
-export const BOTS_SCHEMA_VERSION = 5
+export const BOTS_SCHEMA_VERSION = 6
 
 function parseModelJson(raw: unknown): AiModelRef | null {
   if (typeof raw !== 'string' || !raw.trim()) return null
@@ -162,7 +159,6 @@ function rowToBotRecord(row: Record<string, unknown>): BotRecord {
     instructions: String(row.instructions ?? ''),
     model: parseModelJson(row.model),
     reasoningEffort: reasoning,
-    accessMode: validAgentAccess(row.access_mode),
     settings: parseBotSettingsJson(row.settings),
     piSessionFile: typeof row.pi_session_file === 'string' && row.pi_session_file.trim() ? row.pi_session_file.trim() : null,
     greeted: Number(row.greeted ?? 0) !== 0,
@@ -390,7 +386,6 @@ export interface BotsDb {
       instructions?: string
       model?: AiModelRef | null
       reasoningEffort?: AiReasoningEffort | null
-      accessMode?: AgentAccessMode
       settings?: BotSettings
       piSessionFile?: string | null
       greeted?: boolean
@@ -593,6 +588,16 @@ export const BOTS_MIGRATIONS: readonly Migration[] = [
       }
     },
   },
+  {
+    version: 6,
+    description: 'Drop per-bot access_mode column from bots',
+    destructive: true,
+    up({ db }) {
+      if (hasColumn(db, 'bots', 'access_mode')) {
+        db.exec('ALTER TABLE bots DROP COLUMN access_mode;')
+      }
+    },
+  },
 ]
 
 /** Verify both external-content FTS5 indexes are internally consistent. */
@@ -625,8 +630,8 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
   const stmtInsertBot = db.prepare(`
     INSERT INTO bots (
       id, name, parent_bot_id, created_at, updated_at, instructions, model, reasoning_effort,
-      access_mode, settings, pi_session_file, greeted, last_message, last_message_at, unread
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      settings, pi_session_file, greeted, last_message, last_message_at, unread
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `)
   const stmtUpdateBot = db.prepare(`
     UPDATE bots SET
@@ -635,7 +640,6 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
       instructions = ?,
       model = ?,
       reasoning_effort = ?,
-      access_mode = ?,
       settings = ?,
       pi_session_file = ?,
       greeted = ?,
@@ -755,7 +759,6 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
         bot.instructions,
         serializeModelJson(bot.model),
         bot.reasoningEffort,
-        bot.accessMode,
         serializeBotSettingsJson(bot.settings),
         bot.piSessionFile,
         bot.greeted ? 1 : 0,
@@ -774,7 +777,6 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
         ...(patch.instructions !== undefined ? { instructions: patch.instructions } : {}),
         ...(patch.model !== undefined ? { model: patch.model } : {}),
         ...(patch.reasoningEffort !== undefined ? { reasoningEffort: patch.reasoningEffort } : {}),
-        ...(patch.accessMode !== undefined ? { accessMode: patch.accessMode } : {}),
         ...(patch.settings !== undefined ? { settings: patch.settings } : {}),
         ...(patch.piSessionFile !== undefined ? { piSessionFile: patch.piSessionFile } : {}),
         ...(patch.greeted !== undefined ? { greeted: patch.greeted } : {}),
@@ -789,7 +791,6 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
         next.instructions,
         serializeModelJson(next.model),
         next.reasoningEffort,
-        next.accessMode,
         serializeBotSettingsJson(next.settings),
         next.piSessionFile,
         next.greeted ? 1 : 0,

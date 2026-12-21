@@ -7,7 +7,6 @@ import { create } from 'zustand'
 import {
   applyAgentChatEvent,
   EMPTY_TRANSCRIPT,
-  type AgentAccessMode,
   type AgentApproval,
   type AgentChatEvent,
   type AgentModelInfo,
@@ -69,7 +68,6 @@ export interface BotStoreState {
   compactBot: (botId: string, customInstructions?: string) => Promise<boolean>
   setBotModel: (botId: string, model: AiModelRef | null) => Promise<void>
   setBotReasoningEffort: (botId: string, effort: AiReasoningEffort | null) => Promise<void>
-  setBotAccess: (botId: string, accessMode: AgentAccessMode) => Promise<void>
   answerApproval: (requestId: string, answer: AgentApproval) => Promise<void>
   setPendingQuote: (botId: string, quote: MessageQuote | null) => void
   setDraft: (botId: string, text: string) => void
@@ -320,15 +318,6 @@ export const useBots = create<BotStoreState>()((set, get) => {
         adoptDetail(detail)
       } catch (cause) {
         toast('error', 'Could not change reasoning effort', errorMessage(cause))
-      }
-    },
-
-    setBotAccess: async (botId, accessMode) => {
-      try {
-        const detail = await api.bots.setAccess(botId, accessMode)
-        adoptDetail(detail)
-      } catch (cause) {
-        toast('error', 'Could not change tool access', errorMessage(cause))
       }
     },
 

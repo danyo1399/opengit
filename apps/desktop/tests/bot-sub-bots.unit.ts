@@ -246,7 +246,6 @@ function makeDbBotRecord(id: string, name: string, parentBotId: string | null = 
     instructions: '',
     model: null,
     reasoningEffort: null,
-    accessMode: 'ask' as const,
     settings: {
       compaction: { enabled: true, reserveTokens: null, keepRecentTokens: 8_000 },
       resumeCompactIdleMs: 1_800_000,
@@ -268,7 +267,7 @@ describe('Schema v4 parentage migration and agents.md parent frontmatter', () =>
     closeables.push(() => db.close())
 
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(5)
+    expect(BOTS_SCHEMA_VERSION).toBe(6)
 
     db.insertBot(makeDbBotRecord('parent-1', 'Parent', null))
     db.insertBot(makeDbBotRecord('child-1', 'Child One', 'parent-1'))
@@ -343,7 +342,7 @@ describe('Schema v4 parentage migration and agents.md parent frontmatter', () =>
 
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
-    expect(db.getSchemaVersion()).toBe(5)
+    expect(db.getSchemaVersion()).toBe(6)
     expect(db.getBot('legacy-1')).toMatchObject({ id: 'legacy-1', name: 'Legacy Bot', parentBotId: null })
 
     db.insertBot(makeDbBotRecord('legacy-child-1', 'Legacy Child', 'legacy-1'))
@@ -606,7 +605,6 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
     const manager = createBotsApi({
       backend: fake.backend,
       dataDir: () => dataDir,
-      initialAccess: 'full',
       emitEvent: (event, payload) => {
         if (event === 'bots:event') {
           const ev = payload as AppEvents['bots:event']
@@ -619,9 +617,9 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
     })
     closeables.push(() => manager.shutdown())
 
-    const root = await manager.api.create({ name: 'Root Lead', instructions: 'Delegate work.', accessMode: 'full' })
+    const root = await manager.api.create({ name: 'Root Lead', instructions: 'Delegate work.' })
 
-    // 1. Even in `full` access mode, create_bot requires approval. Deny blocks creation.
+    // 1. Even in full access mode, create_bot requires approval. Deny blocks creation.
     const denyWait = waitSettled()
     await manager.api.prompt(root.id, 'CREATE_CHILD_DENY')
     const denyApproval = await waitApproval()
@@ -664,11 +662,11 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
     expect(toolResults.CREATE_TOO_DEEP.text).toMatch(/depth/i)
     expect(events.filter((e) => e.event.type === 'approval').length).toBe(approvalsBeforeTooDeep)
 
-    // 5. list_bots works even in readonly mode without prompting.
-    await manager.api.setAccess(root.id, 'readonly')
-    const listWait = waitSettled()
+    // 5. list_bots works without prompting.
+    const approvalsBeforeList = events.filter((e) => e.event.type === 'approval').length
     await manager.api.prompt(root.id, 'LIST_READONLY')
-    await listWait
+    await waitFor(() => toolResults.LIST_READONLY, (res) => Boolean(res))
+    expect(events.filter((e) => e.event.type === 'approval').length).toBe(approvalsBeforeList)
     expect(toolResults.LIST_READONLY.isError).toBe(false)
     expect(toolResults.LIST_READONLY.text).toContain('Child Worker')
     expect(toolResults.LIST_READONLY.text).toContain('Grandchild Worker')
@@ -734,15 +732,14 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
     const manager = createBotsApi({
       backend: fake.backend,
       dataDir: () => dataDir,
-      initialAccess: 'full',
       emitEvent: (event, payload) => {
         if (event === 'bots:event') events.push(payload as AppEvents['bots:event'])
       },
     })
     closeables.push(() => manager.shutdown())
 
-    const parentA = await manager.api.create({ name: 'Parent A', instructions: '', accessMode: 'full' })
-    const parentB = await manager.api.create({ name: 'Parent B', instructions: '', accessMode: 'full' })
+    const parentA = await manager.api.create({ name: 'Parent A', instructions: '' })
+    const parentB = await manager.api.create({ name: 'Parent B', instructions: '' })
     const childA = await manager.api.create({ name: 'Child A', instructions: '', parentBotId: parentA.id })
     const childB = await manager.api.create({ name: 'Child B', instructions: '', parentBotId: parentB.id })
     childId = childA.id

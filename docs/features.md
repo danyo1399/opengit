@@ -186,7 +186,7 @@ compaction, and non-blocking failure fallback), plus a manual **Compact nowâ€¦**
 bot-menu action (with optional focus instructions and `compaction_start` /
 `compaction_end` notices) that rewrites only the pi session file while keeping
 SQLite history intact; SQLite FTS5 BM25 retrieval tools
-(`bot_search_history`, `bot_read_message`) remain usable even in read-only mode
+(`bot_search_history`, `bot_read_message`) run without prompting
 to recover pre-compaction messages and tool outputs (excluding thinking); and
 agent-driven long-term memory tools (`remember` with upsert deduplication and
 500-entry LRU pruning, `recall_memories`) inject the newest/most-relevant memories
@@ -212,9 +212,12 @@ OpenGit registers 9 default-allowed `opengit-read` tools (`list_repositories` â€
 approval-gated `opengit-action` tools (`create_issue`, `comment_on_issue`,
 `label_issue`, `merge_pull_request`, `git_stage`, `git_commit`,
 `open_file_in_editor`) reusing the main-process repository, git, app, and forge
-services (GitHub, GitLab, Azure DevOps, and Jira); mutating actions always
-require approval in v1 (even in `full` access mode, with per-bot persisted
-`"always"` grants), bot commits inherit the active profile's
+services (GitHub, GitLab, Azure DevOps, and Jira); bots always run in full
+access mode (no per-bot tool access selector; sandbox file/shell tools run
+without prompting and do not inherit the global Agent chat access setting),
+while mutating `opengit-action` and `agent-management` tools always require
+approval in v1 (with per-bot persisted `"always"` grants), bot commits inherit
+the active profile's
 `GIT_CONFIG_GLOBAL` identity, and tool chips/approval cards display the
 originating bot name. Bots can also create and monitor sub-bots through four
 `agent-management` tools: approval-gated `create_bot(name, instructions, model?)`

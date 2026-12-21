@@ -389,7 +389,6 @@ describe('Bots DB persistence for origin and chain metadata', () => {
       instructions: '',
       model: null,
       reasoningEffort: null,
-      accessMode: 'ask',
       settings: {
         compaction: { enabled: true, reserveTokens: null, keepRecentTokens: 8_000 },
         resumeCompactIdleMs: 1_800_000,

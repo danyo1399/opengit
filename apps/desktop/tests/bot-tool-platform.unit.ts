@@ -497,74 +497,45 @@ describe('BotToolRegistry registration, metadata, and policy evaluation', () => 
     const base = { botId: 'bot-a' }
 
     // Unregistered tools are blocked by default.
-    expect(registry.evaluatePolicy('unknown_tool', {}, { ...base, accessMode: 'full' })).toMatchObject({
+    expect(registry.evaluatePolicy('unknown_tool', {}, base)).toMatchObject({
       decision: 'block',
     })
 
-    // Sandbox read-only tools are allowed across all modes, including for paths outside the bot home folder.
-    for (const accessMode of ['readonly', 'ask', 'full'] as const) {
-      expect(registry.evaluatePolicy('read', { path: 'notes.md' }, { ...base, accessMode })).toMatchObject({
-        decision: 'allow',
-        category: 'sandbox',
-      })
-      expect(registry.evaluatePolicy('read', { path: '../outside/notes.md' }, { ...base, accessMode })).toMatchObject({
-        decision: 'allow',
-        category: 'sandbox',
-      })
-      expect(registry.evaluatePolicy('read', { path: '/tmp/outside.txt' }, { ...base, accessMode })).toMatchObject({
-        decision: 'allow',
-        category: 'sandbox',
-      })
-    }
-
-    // Sandbox mutating tools: blocked in readonly, prompt in ask (unless alwaysAllowed), allowed in full — regardless of target path.
-    expect(registry.evaluatePolicy('write', { path: 'notes.md' }, { ...base, accessMode: 'readonly' })).toMatchObject({
-      decision: 'block',
-    })
-    expect(registry.evaluatePolicy('write', { path: '../outside/notes.md' }, { ...base, accessMode: 'readonly' })).toMatchObject({
-      decision: 'block',
-    })
-    expect(registry.evaluatePolicy('bash', { command: 'cat /tmp/outside.txt' }, { ...base, accessMode: 'readonly' })).toMatchObject({
-      decision: 'block',
-    })
-    expect(registry.evaluatePolicy('write', { path: 'notes.md' }, { ...base, accessMode: 'ask' })).toMatchObject({
-      decision: 'ask',
-      persistAlways: true,
-      bypassOnFullAccess: true,
-    })
-    expect(registry.evaluatePolicy('write', { path: '../outside/notes.md' }, { ...base, accessMode: 'ask' })).toMatchObject({
-      decision: 'ask',
-      persistAlways: true,
-      bypassOnFullAccess: true,
-    })
-    expect(registry.evaluatePolicy('bash', { command: 'cat /tmp/outside.txt' }, { ...base, accessMode: 'ask' })).toMatchObject({
-      decision: 'ask',
-      persistAlways: true,
-      bypassOnFullAccess: true,
-    })
-    expect(
-      registry.evaluatePolicy('write', { path: 'notes.md' }, {
-        ...base,
-        accessMode: 'ask',
-        alwaysAllowedTools: new Set(['write']),
-      }),
-    ).toMatchObject({ decision: 'allow', reason: 'persisted-always' })
-    expect(registry.evaluatePolicy('write', { path: 'notes.md' }, { ...base, accessMode: 'full' })).toMatchObject({
+    // Sandbox read-only and mutating tools are allowed without prompting (full access), including for out-of-home paths.
+    expect(registry.evaluatePolicy('read', { path: 'notes.md' }, base)).toMatchObject({
       decision: 'allow',
+      category: 'sandbox',
     })
-    expect(registry.evaluatePolicy('write', { path: '../outside/notes.md' }, { ...base, accessMode: 'full' })).toMatchObject({
+    expect(registry.evaluatePolicy('read', { path: '../outside/notes.md' }, base)).toMatchObject({
       decision: 'allow',
+      category: 'sandbox',
     })
-    expect(registry.evaluatePolicy('bash', { command: 'cat /tmp/outside.txt' }, { ...base, accessMode: 'full' })).toMatchObject({
+    expect(registry.evaluatePolicy('read', { path: '/tmp/outside.txt' }, base)).toMatchObject({
       decision: 'allow',
+      category: 'sandbox',
+    })
+    expect(registry.evaluatePolicy('write', { path: 'notes.md' }, base)).toMatchObject({
+      decision: 'allow',
+      category: 'sandbox',
+      mutating: true,
+    })
+    expect(registry.evaluatePolicy('write', { path: '../outside/notes.md' }, base)).toMatchObject({
+      decision: 'allow',
+      category: 'sandbox',
+      mutating: true,
+    })
+    expect(registry.evaluatePolicy('bash', { command: 'cat /tmp/outside.txt' }, base)).toMatchObject({
+      decision: 'allow',
+      category: 'sandbox',
+      mutating: true,
     })
 
-    // Retrieval and opengit-read tools are allowed in every mode including readonly.
-    expect(registry.evaluatePolicy('bot_search_history', {}, { ...base, accessMode: 'readonly' })).toMatchObject({
+    // Retrieval and opengit-read tools are allowed without prompting.
+    expect(registry.evaluatePolicy('bot_search_history', {}, base)).toMatchObject({
       decision: 'allow',
       category: 'retrieval',
     })
-    expect(registry.evaluatePolicy('git_status', {}, { ...base, accessMode: 'readonly' })).toMatchObject({
+    expect(registry.evaluatePolicy('git_status', {}, base)).toMatchObject({
       decision: 'allow',
       category: 'opengit-read',
     })
@@ -573,51 +544,37 @@ describe('BotToolRegistry registration, metadata, and policy evaluation', () => 
     expect(
       registry.evaluatePolicy('message_bot', {}, {
         ...base,
-        accessMode: 'ask',
         communicationLimits: { depth: 2, maxDepth: 5, budgetRemaining: 10 },
       }),
     ).toMatchObject({ decision: 'allow', category: 'communication' })
     expect(
       registry.evaluatePolicy('message_bot', {}, {
         ...base,
-        accessMode: 'full',
         communicationLimits: { depth: 5, maxDepth: 5, budgetRemaining: 10 },
       }),
     ).toMatchObject({ decision: 'block', category: 'communication', reason: expect.stringMatching(/depth limit/i) })
     expect(
       registry.evaluatePolicy('message_bot', {}, {
         ...base,
-        accessMode: 'full',
         communicationLimits: { depth: 1, maxDepth: 5, budgetRemaining: 0 },
       }),
     ).toMatchObject({ decision: 'block', category: 'communication', reason: expect.stringMatching(/budget/i) })
     expect(
       registry.evaluatePolicy('message_bot', {}, {
         ...base,
-        accessMode: 'full',
         checkCommunicationPolicy: () => ({ reason: 'Cycle detected: A -> B -> A' }),
       }),
     ).toMatchObject({ decision: 'block', category: 'communication', reason: 'Cycle detected: A -> B -> A' })
 
-    // opengit-action and agent-management require approval even in full access mode unless granted "always".
+    // opengit-action and agent-management require approval even under always-on full access unless granted "always".
     for (const toolName of ['create_issue', 'create_bot']) {
-      expect(registry.evaluatePolicy(toolName, {}, { ...base, accessMode: 'readonly' })).toMatchObject({
-        decision: 'block',
-      })
-      expect(registry.evaluatePolicy(toolName, {}, { ...base, accessMode: 'ask' })).toMatchObject({
+      expect(registry.evaluatePolicy(toolName, {}, base)).toMatchObject({
         decision: 'ask',
         persistAlways: true,
-        bypassOnFullAccess: false,
-      })
-      expect(registry.evaluatePolicy(toolName, {}, { ...base, accessMode: 'full' })).toMatchObject({
-        decision: 'ask',
-        persistAlways: true,
-        bypassOnFullAccess: false,
       })
       expect(
         registry.evaluatePolicy(toolName, {}, {
           ...base,
-          accessMode: 'ask',
           alwaysAllowedTools: new Set([toolName]),
         }),
       ).toMatchObject({ decision: 'allow', reason: 'persisted-always' })
@@ -627,23 +584,18 @@ describe('BotToolRegistry registration, metadata, and policy evaluation', () => 
     expect(
       registry.evaluatePolicy('force_push', {}, {
         ...base,
-        accessMode: 'full',
         alwaysAllowedTools: new Set(['force_push']),
       }),
     ).toMatchObject({
       decision: 'ask',
       effectiveApproval: 'once',
       persistAlways: false,
-      bypassOnFullAccess: false,
     })
 
-    // Explicit `always` approval runs without prompting in ask/full, while still blocked in readonly if mutating.
-    expect(registry.evaluatePolicy('preapproved_action', {}, { ...base, accessMode: 'ask' })).toMatchObject({
+    // Explicit `always` approval runs without prompting.
+    expect(registry.evaluatePolicy('preapproved_action', {}, base)).toMatchObject({
       decision: 'allow',
       effectiveApproval: 'always',
-    })
-    expect(registry.evaluatePolicy('preapproved_action', {}, { ...base, accessMode: 'readonly' })).toMatchObject({
-      decision: 'block',
     })
   })
 })
@@ -806,27 +758,16 @@ describe('BotToolRegistry piBackend integration', () => {
     expect(explicitBash.get('bash')?.activeInNormal).toBe(true)
     expect(explicitBash.get('powershell')?.activeInNormal).toBe(false)
 
-    // Policy evaluation for powershell matches bash across readonly, ask, and full, with isolated approvals.
-    const base = { botId: 'b1', alwaysAllowedTools: new Set(['bash']) }
-    expect(psRegistry.evaluatePolicy('powershell', { command: 'Get-Date' }, { ...base, accessMode: 'readonly' })).toMatchObject({
-      decision: 'block',
-      category: 'sandbox',
-    })
-    expect(psRegistry.evaluatePolicy('powershell', { command: 'Get-Date' }, { ...base, accessMode: 'ask' })).toMatchObject({
-      decision: 'ask',
+    // Policy evaluation for powershell matches bash under always-on full access.
+    const base = { botId: 'b1' }
+    expect(psRegistry.evaluatePolicy('powershell', { command: 'Get-Date' }, base)).toMatchObject({
+      decision: 'allow',
       category: 'sandbox',
       mutating: true,
-      persistAlways: true,
-      bypassOnFullAccess: true,
     })
-    expect(
-      psRegistry.evaluatePolicy('powershell', { command: 'Get-Date' }, { botId: 'b1', accessMode: 'ask', alwaysAllowedTools: new Set(['powershell']) }),
-    ).toMatchObject({
+    expect(psRegistry.evaluatePolicy('bash', { command: 'date' }, base)).toMatchObject({
       decision: 'allow',
-      reason: 'persisted-always',
-    })
-    expect(psRegistry.evaluatePolicy('powershell', { command: 'Get-Date' }, { ...base, accessMode: 'full' })).toMatchObject({
-      decision: 'allow',
+      category: 'sandbox',
       mutating: true,
     })
   })
@@ -883,6 +824,18 @@ describe('Persisted per-bot approvals, BotToolContext, and audit logging', () =>
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
+    expect(BOTS_SCHEMA_VERSION).toBe(6)
+
+    const verifyCols = new DatabaseSync(dbPath) as unknown as {
+      prepare(sql: string): { all(): Array<{ name: string }> }
+      close(): void
+    }
+    try {
+      const botCols = verifyCols.prepare('PRAGMA table_info(bots)').all().map((c) => c.name)
+      expect(botCols).not.toContain('access_mode')
+    } finally {
+      verifyCols.close()
+    }
 
     db.setToolApproval('bot-one', 'create_issue', 'always', 5000)
     db.setToolApproval('bot-one', 'write', 'always', 5100)
@@ -1009,7 +962,6 @@ describe('Persisted per-bot approvals, BotToolContext, and audit logging', () =>
       const manager = createBotsApi({
         backend: fake.backend,
         dataDir: () => dataDir,
-        initialAccess: 'ask',
         getProfileIdentity: () => profileIdentity,
         registerTools: registerExtraTools,
         emitEvent: (event, payload) => {
@@ -1046,8 +998,6 @@ describe('Persisted per-bot approvals, BotToolContext, and audit logging', () =>
     const denyReq = await run1.waitApproval()
     expect(denyReq.tool).toBe('create_issue')
     expect(denyReq.allowAlways).toBeUndefined()
-    // Switching to full access must NOT auto-allow a pending opengit-action approval!
-    await run1.manager.api.setAccess(botA.id, 'full')
     expect(createIssueRuns).toBe(0)
     await run1.manager.api.answer(denyReq.requestId, 'deny')
     await done

@@ -8,7 +8,7 @@
  * categories.
  */
 import type { ActivityEntry } from '../shared/activity'
-import { toolSummary, type AgentAccessMode, type AgentChatEvent } from '../shared/agentChat'
+import { toolSummary, type AgentChatEvent } from '../shared/agentChat'
 import { DEFAULT_PROFILE } from '../shared/profiles'
 import { effectivePiShellTool } from '../shared/settings'
 import type { AiWindowsShellTool } from '../shared/types'
@@ -213,7 +213,6 @@ export interface BotToolPolicyBlock {
 
 export interface EvaluateBotToolPolicyOptions {
   botId: string
-  accessMode: AgentAccessMode
   /** Tool names permanently granted "always" approval for this bot. */
   alwaysAllowedTools?: ReadonlySet<string>
   /** Optional depth/budget limits applied to `communication` tools. */
@@ -247,8 +246,6 @@ export type BotToolPolicyResult =
       mutating: boolean
       /** Whether answering "always" should persist for this tool on this bot. */
       persistAlways: boolean
-      /** Whether switching the bot to `full` access mode may auto-allow this pending prompt. */
-      bypassOnFullAccess: boolean
     }
   | {
       decision: 'block'
@@ -313,14 +310,6 @@ export function evaluateRegisteredBotToolPolicy(
     }
   }
 
-  if (options.accessMode === 'readonly' && !entry.readOnlySafe) {
-    return {
-      decision: 'block',
-      category: entry.category,
-      reason: `Tool "${entry.name}" is not available in read-only mode.`,
-    }
-  }
-
   if (entry.category === 'communication') {
     const limits = options.communicationLimits
     if (limits) {
@@ -377,7 +366,6 @@ export function evaluateRegisteredBotToolPolicy(
       effectiveApproval,
       mutating: entry.mutating,
       persistAlways: false,
-      bypassOnFullAccess: false,
     }
   }
 
@@ -397,7 +385,6 @@ export function evaluateRegisteredBotToolPolicy(
       effectiveApproval,
       mutating: entry.mutating,
       persistAlways: true,
-      bypassOnFullAccess: false,
     }
   }
 
@@ -407,27 +394,6 @@ export function evaluateRegisteredBotToolPolicy(
       category: entry.category,
       effectiveApproval,
       mutating: entry.mutating,
-    }
-  }
-
-  // `effectiveApproval === 'none'`: mutating sandbox tools still honor the bot's `ask` access mode.
-  if (entry.category === 'sandbox' && entry.mutating && options.accessMode === 'ask') {
-    if (options.alwaysAllowedTools?.has(entry.name)) {
-      return {
-        decision: 'allow',
-        category: entry.category,
-        effectiveApproval,
-        mutating: true,
-        reason: 'persisted-always',
-      }
-    }
-    return {
-      decision: 'ask',
-      category: entry.category,
-      effectiveApproval,
-      mutating: true,
-      persistAlways: true,
-      bypassOnFullAccess: true,
     }
   }
 

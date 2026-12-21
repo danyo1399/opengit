@@ -12,8 +12,6 @@ import path from 'node:path'
 import {
   applyAgentChatEvent,
   hasPendingApproval,
-  validAgentAccess,
-  type AgentAccessMode,
   type AgentApproval,
   type AgentAttachmentInfo,
   type AgentChatEvent,
@@ -135,7 +133,6 @@ interface LiveBotSession {
   botName: string
   homeDir: string
   piDir: string
-  accessMode: AgentAccessMode
   registry: BotToolRegistry
   handle: AgentChatSessionHandle
   transcript: AgentTranscript
@@ -170,8 +167,6 @@ interface LiveBotSession {
 interface PendingBotApproval {
   botId: string
   tool: string
-  bypassOnFullAccess: boolean
-  readOnlySafe: boolean
   resolve: (answer: AgentApproval) => void
 }
 
@@ -179,7 +174,6 @@ export interface CreateBotsApiOptions {
   backend: AiBackend
   /** Active profile data directory holding `bots.sqlite` and `bots/<botId>/`. */
   dataDir: () => string
-  initialAccess?: AgentAccessMode
   initialSettings?: AiSettings
   /** Optional clock override for deterministic idle-threshold testing. */
   now?: () => number
@@ -279,11 +273,9 @@ function latestMessagePreview(items: readonly AgentTranscriptItem[], fallbackAt:
 
 export function createBotsApi(options: CreateBotsApiOptions): {
   api: BotsApi
-  setDefaultAccess: (mode: AgentAccessMode) => void
   syncSettings: (ai: AiSettings) => Promise<void>
   shutdown: () => void
 } {
-  let defaultAccess: AgentAccessMode = validAgentAccess(options.initialAccess)
   let aiSettings: AiSettings | undefined = options.initialSettings
   const runtimePlatform = options.platform ?? process.platform
   const activeShellTool = (): AiWindowsShellTool => effectivePiShellTool(aiSettings, runtimePlatform)
@@ -430,7 +422,6 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       model: record.model,
       resolvedModel: resolveModelForRecord(record, models, defaultModel),
       reasoningEffort: record.reasoningEffort,
-      accessMode: record.accessMode,
       settings: record.settings,
       homeDir: botHomeDir(record.id),
       piSessionFile: record.piSessionFile,
@@ -965,7 +956,6 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       instructions: input.instructions ?? '',
       model: normalizeModelRef(input.model),
       reasoningEffort: validReasoningEffort(input.reasoningEffort) ?? null,
-      accessMode: input.accessMode ? validAgentAccess(input.accessMode) : defaultAccess,
       settings: normalizeBotSettings(input.settings),
       piSessionFile: null,
       greeted: false,
@@ -1189,17 +1179,10 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     idleTimers.set(botId, timer)
   }
 
-  function denyPendingForBot(botId: string, options?: { onlyNonReadOnly?: boolean }): void {
+  function denyPendingForBot(botId: string): void {
     for (const pending of [...approvals.values()]) {
       if (pending.botId !== botId) continue
-      if (options?.onlyNonReadOnly && pending.readOnlySafe) continue
       pending.resolve('deny')
-    }
-  }
-
-  function allowFullAccessPendingForBot(botId: string): void {
-    for (const pending of [...approvals.values()]) {
-      if (pending.botId === botId && pending.bypassOnFullAccess) pending.resolve('once')
     }
   }
 
@@ -1422,15 +1405,13 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     toolCallId: string,
     tool: string,
     summary: string,
-    approvalOptions: { allowAlways: boolean; bypassOnFullAccess: boolean; readOnlySafe: boolean },
+    approvalOptions: { allowAlways: boolean },
   ): Promise<AgentApproval> {
     const requestId = randomUUID()
     return new Promise<AgentApproval>((resolve) => {
       approvals.set(requestId, {
         botId: session.botId,
         tool,
-        bypassOnFullAccess: approvalOptions.bypassOnFullAccess,
-        readOnlySafe: approvalOptions.readOnlySafe,
         resolve: (answer) => {
           approvals.delete(requestId)
           emit(session, { type: 'approval_done', requestId, allowed: answer !== 'deny' })
@@ -1599,13 +1580,12 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       sessionDir: piDir,
       sessionId: record.id,
       ...(existingSessionFile ? { sessionFile: existingSessionFile } : {}),
-      readOnly: record.accessMode === 'readonly',
+      readOnly: false,
       beforeToolCall: async (call) => {
         if (!session || session.disposed) return undefined
         const usage = communicationGuard.getUsage(session.botId)
         const policy = registry.evaluatePolicy(call.toolName, call.input, {
           botId: session.botId,
-          accessMode: session.accessMode,
           alwaysAllowedTools: session.alwaysAllowed,
           communicationLimits: {
             depth: session.activeChain?.hops ?? 0,
@@ -1661,8 +1641,6 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         if (policy.decision === 'ask') {
           const answer = await askUser(session, call.toolCallId, call.toolName, summary, {
             allowAlways: policy.persistAlways,
-            bypassOnFullAccess: policy.bypassOnFullAccess,
-            readOnlySafe: entry?.readOnlySafe ?? false,
           })
           if (answer === 'always' && policy.persistAlways) {
             session.alwaysAllowed.add(call.toolName)
@@ -1690,7 +1668,6 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       botName: record.name,
       homeDir,
       piDir,
-      accessMode: record.accessMode,
       registry,
       handle,
       transcript,
@@ -1812,7 +1789,6 @@ export function createBotsApi(options: CreateBotsApiOptions): {
             ? null
             : (validReasoningEffort(patch.reasoningEffort) ?? current.reasoningEffort)
           : current.reasoningEffort
-      const nextAccess = patch.accessMode !== undefined ? validAgentAccess(patch.accessMode) : current.accessMode
       const nextSettings =
         patch.settings !== undefined ? normalizeBotSettings(patch.settings, current.settings) : current.settings
       const timestamp = now()
@@ -1833,7 +1809,6 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         instructions: nextInstructions,
         model: nextModel,
         reasoningEffort: nextReasoning,
-        accessMode: nextAccess,
         settings: nextSettings,
         updatedAt: timestamp,
       })
@@ -1852,12 +1827,6 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           } else {
             clearIdleTimer(botId)
           }
-        }
-        if (live.accessMode !== updated.accessMode) {
-          live.accessMode = updated.accessMode
-          live.handle.setReadOnly?.(updated.accessMode === 'readonly')
-          if (updated.accessMode === 'full') allowFullAccessPendingForBot(botId)
-          else if (updated.accessMode === 'readonly') denyPendingForBot(botId, { onlyNonReadOnly: true })
         }
         if (!live.transcript.busy && !live.compacting) {
           if (patch.model !== undefined) {
@@ -2028,26 +1997,6 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       return buildBotDetail(botId)
     },
 
-    async setAccess(botId: string, accessMode: AgentAccessMode) {
-      const store = ensureDb()
-      const current = store.getBot(botId)
-      if (!current) throw new Error('That bot no longer exists.')
-
-      const normalized = validAgentAccess(accessMode)
-      store.updateBot(botId, { accessMode: normalized, updatedAt: now() })
-
-      const live = resolvedLive.get(botId)
-      if (live && !live.disposed) {
-        live.accessMode = normalized
-        live.handle.setReadOnly?.(normalized === 'readonly')
-        if (normalized === 'full') allowFullAccessPendingForBot(botId)
-        else if (normalized === 'readonly') denyPendingForBot(botId, { onlyNonReadOnly: true })
-      }
-
-      broadcastList()
-      return buildBotDetail(botId)
-    },
-
     async answer(requestId: string, answer: AgentApproval) {
       const pending = approvals.get(requestId)
       if (!pending) return
@@ -2062,9 +2011,6 @@ export function createBotsApi(options: CreateBotsApiOptions): {
 
   return {
     api,
-    setDefaultAccess(mode: AgentAccessMode) {
-      defaultAccess = validAgentAccess(mode)
-    },
     async syncSettings(ai: AiSettings) {
       aiSettings = ai
       if (closed) return

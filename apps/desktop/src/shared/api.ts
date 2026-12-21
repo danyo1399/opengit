@@ -128,7 +128,6 @@ import type { RepoLink } from './links'
 import type { SessionAttachment } from './agents'
 import type { AgentHooks } from './agentStatus'
 import type {
-  AgentAccessMode,
   AgentApproval,
   AgentAttachment,
   AgentModelInfo,
@@ -869,7 +868,7 @@ export interface BotsApi {
   list(): Promise<BotListInfo>
   /** Create a bot, its home folder, its generated `agents.md`, and its SQLite row. */
   create(input: CreateBotInput): Promise<BotSummary>
-  /** Update a bot's name, instructions, model, reasoning effort, or access mode (writes `agents.md` first). */
+  /** Update a bot's name, instructions, model, or reasoning effort (writes `agents.md` first). */
   update(botId: string, patch: UpdateBotInput): Promise<BotSummary>
   /** Abort and dispose any live session, remove the bot's home folder recursively, and delete its SQLite row. */
   delete(botId: string): Promise<void>
@@ -885,8 +884,6 @@ export interface BotsApi {
   setModel(botId: string, model: AiModelRef | null): Promise<BotDetail>
   /** Set or clear a bot's reasoning effort override. */
   setReasoningEffort(botId: string, effort: AiReasoningEffort | null): Promise<BotDetail>
-  /** Set a bot's tool access mode override. */
-  setAccess(botId: string, accessMode: AgentAccessMode): Promise<BotDetail>
   /** Answer a bot's tool call that waits for the user. */
   answer(requestId: string, answer: AgentApproval): Promise<void>
   /** Clear a bot's unread count. */
