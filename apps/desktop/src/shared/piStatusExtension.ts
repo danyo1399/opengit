@@ -25,7 +25,7 @@ export const PI_STATUS_EXTENSION = `// ${PI_EXTENSION_MARK}: tells opengit what 
 import { renameSync, writeFileSync } from 'node:fs'
 
 // pi's tools by the names opengit shows them with, and their input as it reads it.
-const TOOLS: Record<string, string> = { read: 'Read', edit: 'Edit', write: 'Write', bash: 'Bash' }
+const TOOLS: Record<string, string> = { read: 'Read', edit: 'Edit', write: 'Write', bash: 'Bash', powershell: 'PowerShell' }
 
 function textOf(message: any): string {
   const content = message?.content

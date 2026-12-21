@@ -72,6 +72,7 @@ const TOOL_NAMES: Record<string, string> = {
   view_file: 'Read',
   run_command: 'Bash',
   bash: 'Bash',
+  powershell: 'PowerShell',
   edit: 'Edit',
   create: 'Write',
   view: 'Read',
@@ -98,7 +99,7 @@ export function toolUse(call: { tool_name?: unknown; tool_input?: unknown }): st
     case 'Bash':
     case 'PowerShell': {
       const what = brief(input.description ?? input.toolSummary, 60) || brief(input.command ?? input.CommandLine, 60)
-      return what ? `Bash: ${what}` : 'Bash'
+      return what ? `${tool}: ${what}` : tool
     }
     default:
       return tool.replace(/^mcp__/, '') || 'a tool'

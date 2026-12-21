@@ -182,6 +182,9 @@ export type AiPromptOverrides = Partial<Record<AiPromptOverrideKey, string>>
 /** Reasoning / thinking effort level for reasoning-capable AI models. */
 export type AiReasoningEffort = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
 
+/** Pi SDK coding shell tool exposed on Windows (`'powershell'` default, or `'bash'`). */
+export type AiWindowsShellTool = 'powershell' | 'bash'
+
 /** Profile-level reasoning effort preference for Agent chat: an explicit level, or `null` (inherit default AI reasoning effort). */
 export type AiChatReasoningEffortSetting = AiReasoningEffort | null
 
@@ -198,6 +201,8 @@ export interface AiSettings {
   reasoningEffort?: AiReasoningEffort
   /** Optional profile-level reasoning effort specifically for Agent chat: an explicit level, or `null`/omitted to match `reasoningEffort`. */
   chatReasoningEffort?: AiChatReasoningEffortSetting
+  /** Windows-only Pi SDK coding shell tool (`'powershell'` default, or `'bash'`). Ignored on macOS/Linux while preserved in stored settings. */
+  windowsShellTool?: AiWindowsShellTool
   /** Models turned off for agent chat, as `provider/modelId` keys. They stay usable for other AI tasks. */
   chatDisabledModels?: string[]
   /** Optional global and per-feature custom instructions appended to AI system prompts. */

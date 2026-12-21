@@ -30,10 +30,11 @@ import { AI_PROMPT_OVERRIDE_KEYS, formatAiCustomInstructions } from '../shared/a
 import {
   CHAT_MODEL_LAST_USED,
   effectiveChatReasoningEffort,
+  effectivePiShellTool,
   isChatModelDisabled,
   validReasoningEffort,
 } from '../shared/settings'
-import type { AiModelRef, AiPromptFeatureKey, AiReasoningEffort, AiSettings, AppEvents } from '../shared/types'
+import type { AiModelRef, AiPromptFeatureKey, AiReasoningEffort, AiSettings, AiWindowsShellTool, AppEvents } from '../shared/types'
 import { fallbackSessionMeta, parseAgentSessionMeta, SESSION_META_SYSTEM } from './ai'
 import type { AgentChatSessionEvent, AgentChatSessionHandle, AiBackend, PreparedAttachments } from './aiBackend'
 import { recordActivityError } from './activity'
@@ -92,6 +93,7 @@ interface LiveSession {
   firstAttachmentNames: string[]
   promptFeature?: AiPromptFeatureKey
   pendingReasoningEffort: AiReasoningEffort | null
+  pendingShellTool: AiWindowsShellTool | null
   aiTitleAttempted: boolean
   disposed: boolean
 }
@@ -113,6 +115,8 @@ export interface CreateAgentChatOptions {
   resolveMainCheckout?: (cwd: string) => Promise<{ mainCwd: string; branch?: string; worktreeName?: string } | null>
   /** Optional event broadcaster override (useful in unit tests outside Electron). */
   emitEvent?: <K extends 'chat:event' | 'chat:sessions' | 'chat:defaultModel'>(event: K, payload: AppEvents[K]) => void
+  /** Optional platform override (defaults to `process.platform`), used by tests. */
+  platform?: NodeJS.Platform
 }
 
 const ABORT_TIMEOUT_MS = 5_000
@@ -398,6 +402,13 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
     session.handle.syncReasoningEffort?.(next)
   }
 
+  function applyPendingShellTool(session: LiveSession): void {
+    if (session.disposed || !session.pendingShellTool) return
+    const next = session.pendingShellTool
+    session.pendingShellTool = null
+    session.handle.syncShellTool?.(next)
+  }
+
   async function ensureLoaded(): Promise<void> {
     if (!loadedPromise) {
       loadedPromise = (async () => {
@@ -580,6 +591,7 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
     if (stamped.type === 'settled') {
       denyPending(session.id)
       applyPendingReasoningEffort(session)
+      applyPendingShellTool(session)
       session.updatedAt = stamped.at ?? Date.now()
       if (session.committed) {
         if (!stamped.aborted) session.unread = true
@@ -610,6 +622,7 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
 
   function dispatchPrompt(session: LiveSession, entry: QueuedMessageEntry): void {
     applyPendingReasoningEffort(session)
+    applyPendingShellTool(session)
     const model = session.handle.model
     session.handle.prompt(entry.message, entry.images).catch((error: unknown) => {
       if (session.disposed) return
@@ -759,6 +772,7 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
       firstAttachmentNames: [],
       ...(promptFeature && promptFeature !== 'agentChat' ? { promptFeature } : {}),
       pendingReasoningEffort: null,
+      pendingShellTool: null,
       aiTitleAttempted: params.committed,
       disposed: false,
     }
@@ -1501,6 +1515,7 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
       aiSettings = ai
       const preferred = preferredChatModelRef(ai)
       const preferredEffort = effectiveChatReasoningEffort(ai)
+      const preferredShellTool = effectivePiShellTool(ai, options.platform ?? process.platform)
       const touchedCwds = new Set<string>()
       await Promise.all(
         [...liveSessions.values()].map(async (entry) => {
@@ -1511,8 +1526,11 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
           if (!session.transcript.busy && !session.handle.isStreaming) {
             session.pendingReasoningEffort = null
             session.handle.syncReasoningEffort?.(preferredEffort)
+            session.pendingShellTool = null
+            session.handle.syncShellTool?.(preferredShellTool)
           } else {
             session.pendingReasoningEffort = preferredEffort
+            session.pendingShellTool = preferredShellTool
           }
           if (session.committed) {
             syncRecord(session)

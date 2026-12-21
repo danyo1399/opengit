@@ -5,7 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { AgentChatEvent, AgentModelInfo } from '../src/shared/agentChat'
-import { DEFAULT_SETTINGS } from '../src/shared/settings'
+import { DEFAULT_SETTINGS, effectivePiShellTool } from '../src/shared/settings'
 import type { AiSettings, AppEvents } from '../src/shared/types'
 import { activityLog, clearActivity, recordActivity } from '../src/main/activity'
 import type {
@@ -390,11 +390,13 @@ describe('BotToolRegistry registration, metadata, and policy evaluation', () => 
     }
 
     // buildSessionToolSet emits activeTools, readOnlyTools, customTools, and custom summaries.
+    const defaultShell = effectivePiShellTool(undefined)
+    const inactiveShell = defaultShell === 'powershell' ? 'bash' : 'powershell'
     const toolSet = registry.buildSessionToolSet({ botId: 'bot-1', botName: 'Helper', homeDir })
     expect(toolSet.activeTools).toEqual(
       expect.arrayContaining([
         'read',
-        'bash',
+        defaultShell,
         'edit',
         'write',
         'bot_search_history',
@@ -408,6 +410,7 @@ describe('BotToolRegistry registration, metadata, and policy evaluation', () => 
         'bot_status',
       ]),
     )
+    expect(toolSet.activeTools).not.toContain(inactiveShell)
     expect(toolSet.readOnlyTools).toEqual(
       expect.arrayContaining([
         'read',
@@ -424,6 +427,7 @@ describe('BotToolRegistry registration, metadata, and policy evaluation', () => 
       ]),
     )
     expect(toolSet.readOnlyTools).not.toContain('bash')
+    expect(toolSet.readOnlyTools).not.toContain('powershell')
     expect(toolSet.readOnlyTools).not.toContain('write')
     expect(toolSet.readOnlyTools).not.toContain('create_issue')
     expect(toolSet.readOnlyTools).not.toContain('create_bot')
@@ -703,7 +707,9 @@ describe('BotToolRegistry piBackend integration', () => {
       }
       if (turnStep === 2 && last?.role === 'tool') {
         turnStep = 3
-        return { type: 'tool_call', id: 'tc-out-bash', name: 'bash', args: { command: 'cat ../../outside-secret.txt' } }
+        const shellTool = effectivePiShellTool(undefined)
+        const command = shellTool === 'powershell' ? 'Get-Content ../../outside-secret.txt' : 'cat ../../outside-secret.txt'
+        return { type: 'tool_call', id: 'tc-out-shell', name: shellTool, args: { command } }
       }
       if (turnStep === 3 && last?.role === 'tool') {
         turnStep = 4
@@ -777,6 +783,52 @@ describe('BotToolRegistry piBackend integration', () => {
     )
     expect(insideEnd?.isError).toBe(false)
     expect(insideEnd?.output).toContain('INSIDE-OK')
+  })
+
+  it('parameterizes active sandbox shell tool, switches exclusively, and isolates powershell approvals from bash', () => {
+    const psRegistry = new BotToolRegistry()
+    psRegistry.registerBuiltinSandboxTools(undefined, { shellTool: 'powershell' })
+    const psSet = psRegistry.buildSessionToolSet({ botId: 'b1', homeDir: '/tmp' })
+    expect(psSet.activeTools.sort()).toEqual(['edit', 'powershell', 'read', 'write'])
+    expect(psSet.activeTools).not.toContain('bash')
+    expect(psSet.readOnlyTools).not.toContain('powershell')
+    expect(psSet.readOnlyTools).not.toContain('bash')
+
+    // Switching to bash enables bash and disables powershell.
+    psRegistry.setActiveShellTool('bash')
+    const bashSet = psRegistry.buildSessionToolSet({ botId: 'b1', homeDir: '/tmp' })
+    expect(bashSet.activeTools.sort()).toEqual(['bash', 'edit', 'read', 'write'])
+    expect(bashSet.activeTools).not.toContain('powershell')
+
+    // Explicit bash registration option.
+    const explicitBash = new BotToolRegistry()
+    explicitBash.registerBuiltinSandboxTools(undefined, { shellTool: 'bash' })
+    expect(explicitBash.get('bash')?.activeInNormal).toBe(true)
+    expect(explicitBash.get('powershell')?.activeInNormal).toBe(false)
+
+    // Policy evaluation for powershell matches bash across readonly, ask, and full, with isolated approvals.
+    const base = { botId: 'b1', alwaysAllowedTools: new Set(['bash']) }
+    expect(psRegistry.evaluatePolicy('powershell', { command: 'Get-Date' }, { ...base, accessMode: 'readonly' })).toMatchObject({
+      decision: 'block',
+      category: 'sandbox',
+    })
+    expect(psRegistry.evaluatePolicy('powershell', { command: 'Get-Date' }, { ...base, accessMode: 'ask' })).toMatchObject({
+      decision: 'ask',
+      category: 'sandbox',
+      mutating: true,
+      persistAlways: true,
+      bypassOnFullAccess: true,
+    })
+    expect(
+      psRegistry.evaluatePolicy('powershell', { command: 'Get-Date' }, { botId: 'b1', accessMode: 'ask', alwaysAllowedTools: new Set(['powershell']) }),
+    ).toMatchObject({
+      decision: 'allow',
+      reason: 'persisted-always',
+    })
+    expect(psRegistry.evaluatePolicy('powershell', { command: 'Get-Date' }, { ...base, accessMode: 'full' })).toMatchObject({
+      decision: 'allow',
+      mutating: true,
+    })
   })
 })
 

@@ -15,6 +15,7 @@ import {
   CHAT_MODEL_LAST_USED,
   DEFAULT_AI_REASONING_EFFORT,
   effectiveAiReasoningEffort,
+  effectivePiShellTool,
   isChatModelDisabled,
   isExplicitModelRef,
   isProviderUsable,
@@ -23,6 +24,7 @@ import {
   slugifyProviderId,
   validChatReasoningEffortSetting,
   validReasoningEffort,
+  validWindowsShellTool,
 } from '@shared/settings'
 import type { AiApiProtocol, AiCatalogProvider, AiCustomModel, AiModelRef, AiPromptOverrideKey, AiPromptOverrides, AiProviderConfig } from '@shared/types'
 import { api, errorMessage } from '@renderer/api/client'
@@ -501,7 +503,9 @@ function ProviderCard({
 
 export function AiPreferences() {
   const ai = useApp((state) => state.settings.ai)
+  const info = useApp((state) => state.info)
   const update = useApp((state) => state.updateSettings)
+  const isWindows = info?.platform === 'win32'
   const [catalog, setCatalog] = useState<AiCatalogProvider[]>([])
   const [models, setModels] = useState<AgentModelInfo[]>([])
   const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set(ai.providers.length === 1 ? [ai.providers[0].id] : []))
@@ -901,6 +905,36 @@ export function AiPreferences() {
           )}
         </div>
       </section>
+
+      {isWindows && (
+        <section className="og-pref__group">
+          <h2>Tools</h2>
+          <div className="og-pref__row">
+            <div className="og-pref__label">
+              <div>Shell tool (Windows)</div>
+              <div className="og-hint">
+                Shell tool exposed to Agent chat and Bots on Windows. PowerShell uses <code>pwsh.exe</code> when available and falls back to Windows PowerShell;
+                Bash uses Git Bash or <code>bash.exe</code> on <code>PATH</code>.
+              </div>
+            </div>
+            <div className="og-pref__control">
+              <Select
+                aria-label="Shell tool (Windows)"
+                data-testid="ai-windows-shell-tool"
+                value={effectivePiShellTool(ai, 'win32')}
+                onChange={(event) => {
+                  const next = validWindowsShellTool(event.target.value)
+                  if (next) saveAi({ windowsShellTool: next })
+                }}
+                options={[
+                  { value: 'powershell', label: 'PowerShell (default)' },
+                  { value: 'bash', label: 'Bash (Git Bash)' },
+                ]}
+              />
+            </div>
+          </div>
+        </section>
+      )}
 
       <section className="og-pref__group">
         <h2>Providers</h2>

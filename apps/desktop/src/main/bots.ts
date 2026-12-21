@@ -54,10 +54,11 @@ import {
   clampReasoningEffort,
   DEFAULT_AI_REASONING_EFFORT,
   effectiveAiReasoningEffort,
+  effectivePiShellTool,
   modelReasoningLevels,
   validReasoningEffort,
 } from '../shared/settings'
-import type { AiModelRef, AiReasoningEffort, AiSettings, AppEvents } from '../shared/types'
+import type { AiModelRef, AiReasoningEffort, AiSettings, AiWindowsShellTool, AppEvents } from '../shared/types'
 import { recordActivity, recordActivityError } from './activity'
 import type { AgentChatSessionEvent, AgentChatSessionHandle, AiBackend, PreparedAttachments } from './aiBackend'
 import {
@@ -160,6 +161,8 @@ interface LiveBotSession {
   pendingBuiltinAudit: Map<string, PendingBuiltinAudit>
   /** True while manual, resume, or proactive idle compaction is running on this session. */
   compacting: boolean
+  /** Deferred shell tool update queued while a turn or compaction is active. */
+  pendingShellTool: AiWindowsShellTool | null
   unsubscribe: () => void
   disposed: boolean
 }
@@ -208,6 +211,8 @@ export interface CreateBotsApiOptions {
   dbBackup?: OpenManagedDatabaseOptions<BotsDb>['backup']
   /** Optional hook notified when `bots.sqlite` emits a migration/recovery/degraded alert. */
   onDatabaseAlert?: (alert: DatabaseAlert) => void
+  /** Optional platform override (defaults to `process.platform`), used by tests. */
+  platform?: NodeJS.Platform
 }
 
 async function abortHandle(handle: AgentChatSessionHandle): Promise<void> {
@@ -280,6 +285,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
 } {
   let defaultAccess: AgentAccessMode = validAgentAccess(options.initialAccess)
   let aiSettings: AiSettings | undefined = options.initialSettings
+  const runtimePlatform = options.platform ?? process.platform
+  const activeShellTool = (): AiWindowsShellTool => effectivePiShellTool(aiSettings, runtimePlatform)
   const now = options.now ?? Date.now
   const emitAppEvent = options.emitEvent ?? broadcast
   const writeAgentsFile = options.writeAgentsMd ?? defaultWriteAtomic
@@ -607,8 +614,17 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     session.activeTurnReplyText = ''
   }
 
+  function applyPendingShellTool(session: LiveBotSession): void {
+    if (session.disposed || !session.pendingShellTool) return
+    const next = session.pendingShellTool
+    session.pendingShellTool = null
+    session.registry.setActiveShellTool(next)
+    session.handle.syncShellTool?.(next)
+  }
+
   function dispatchBotPrompt(session: LiveBotSession, botName: string, entry: QueuedBotPrompt): string | undefined {
     clearIdleTimer(session.botId)
+    applyPendingShellTool(session)
     session.activeOrigin = entry.origin
     session.activeChain = entry.chain
     session.activeTurnPromptText = entry.text
@@ -1123,6 +1139,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       }
     } finally {
       session.compacting = false
+      applyPendingShellTool(session)
       if (!closed) broadcastList()
       drainQueuedPrompt(session, startToken)
     }
@@ -1445,6 +1462,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         communicationGuard.recordTurnTokens(session.botId, turnTokens)
       }
       clearActiveTurn(session)
+      applyPendingShellTool(session)
 
       if (event.aborted) {
         session.runToken++
@@ -1538,8 +1556,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       return null
     }
 
+    const initialShellTool = activeShellTool()
     const registry = new BotToolRegistry()
-    registry.registerBuiltinSandboxTools()
+    registry.registerBuiltinSandboxTools(undefined, { shellTool: initialShellTool })
     registerRetrievalBotTools(registry, {
       getDb: ensureDb,
       getLatestMessageId: latestMessageId,
@@ -1686,8 +1705,14 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       runToken: 0,
       pendingBuiltinAudit: new Map(),
       compacting: false,
+      pendingShellTool: null,
       unsubscribe: () => undefined,
       disposed: false,
+    }
+    const currentShellTool = activeShellTool()
+    if (currentShellTool !== initialShellTool) {
+      registry.setActiveShellTool(currentShellTool)
+      handle.syncShellTool?.(currentShellTool)
     }
     session = created
     created.unsubscribe = handle.subscribe((event) => handleBackendEvent(created, event))
@@ -2043,14 +2068,23 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     async syncSettings(ai: AiSettings) {
       aiSettings = ai
       if (closed) return
+      const nextShellTool = activeShellTool()
       const store = db
       for (const live of resolvedLive.values()) {
-        if (live.disposed || live.transcript.busy || live.compacting) continue
+        if (live.disposed) continue
+        if (live.transcript.busy || live.compacting || live.handle.isStreaming) {
+          live.pendingShellTool = nextShellTool
+          continue
+        }
         const record = store?.getBot(live.botId)
         await live.handle.syncModel(record?.model ?? aiSettings?.defaultModel ?? null).catch(() => undefined)
+        if (live.disposed) continue
         if (!record?.reasoningEffort) {
           live.handle.syncReasoningEffort?.(defaultReasoningEffort())
         }
+        live.pendingShellTool = null
+        live.registry.setActiveShellTool(nextShellTool)
+        live.handle.syncShellTool?.(nextShellTool)
       }
       broadcastList()
     },

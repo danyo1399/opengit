@@ -9,6 +9,7 @@ import type {
   AiProviderConfig,
   AiReasoningEffort,
   AiSettings,
+  AiWindowsShellTool,
   AppSettings,
   ConflictPreventionRepoSettings,
   CustomTerminalConfig,
@@ -47,6 +48,9 @@ export function mergeSettings(current: AppSettings, patch: SettingsPatch): AppSe
   const chatReasoningEffort = validChatReasoningEffortSetting(ai.chatReasoningEffort)
   if (chatReasoningEffort) ai.chatReasoningEffort = chatReasoningEffort
   else delete ai.chatReasoningEffort
+  const windowsShellTool = validWindowsShellTool(ai.windowsShellTool)
+  if (windowsShellTool) ai.windowsShellTool = windowsShellTool
+  else delete ai.windowsShellTool
   const agents: AgentSettings = { ...current.agents, ...(patch.agents ?? {}) }
   if (patch.agents?.configs !== undefined) {
     agents.configs = normalizeAgentConfigs(patch.agents.configs)
@@ -176,6 +180,39 @@ export function effectiveChatReasoningEffort(
   ai: Pick<AiSettings, 'reasoningEffort' | 'chatReasoningEffort'> | undefined,
 ): AiReasoningEffort {
   return validReasoningEffort(ai?.chatReasoningEffort) ?? effectiveAiReasoningEffort(ai)
+}
+
+/** Supported Pi SDK coding shell tool choices on Windows. */
+export const AI_WINDOWS_SHELL_TOOLS: readonly AiWindowsShellTool[] = ['powershell', 'bash']
+
+/** Default Pi SDK coding shell tool on Windows when none is configured. */
+export const DEFAULT_AI_WINDOWS_SHELL_TOOL: AiWindowsShellTool = 'powershell'
+
+const VALID_WINDOWS_SHELL_TOOLS: ReadonlySet<string> = new Set(AI_WINDOWS_SHELL_TOOLS)
+
+/** Return a validated Windows Pi SDK shell tool choice, or undefined for missing/invalid values. */
+export function validWindowsShellTool(value: unknown): AiWindowsShellTool | undefined {
+  return typeof value === 'string' && VALID_WINDOWS_SHELL_TOOLS.has(value)
+    ? (value as AiWindowsShellTool)
+    : undefined
+}
+
+function runtimePlatform(): string {
+  const proc = (globalThis as { process?: { platform?: unknown } }).process
+  return typeof proc?.platform === 'string' ? proc.platform : 'linux'
+}
+
+/**
+ * Effective Pi SDK coding shell tool for the target platform.
+ * On Windows (`win32`), uses `ai.windowsShellTool` when valid or defaults to `'powershell'`.
+ * On all non-Windows platforms, always returns `'bash'` because Pi SDK's `powershell` tool is Windows-only.
+ */
+export function effectivePiShellTool(
+  ai: Pick<AiSettings, 'windowsShellTool'> | undefined,
+  platform: string = runtimePlatform(),
+): AiWindowsShellTool {
+  if (platform !== 'win32') return 'bash'
+  return validWindowsShellTool(ai?.windowsShellTool) ?? DEFAULT_AI_WINDOWS_SHELL_TOOL
 }
 
 /** Supported reasoning effort levels for a raw backend model (matching pi-ai's `getSupportedThinkingLevels`). */
@@ -438,12 +475,14 @@ export function normalizeAiSettings(raw: unknown, options: { decryptedKeys?: Rec
     const promptOverrides = normalizeAiPromptOverrides(obj.promptOverrides)
     const reasoningEffort = validReasoningEffort(obj.reasoningEffort)
     const chatReasoningEffort = validChatReasoningEffortSetting(obj.chatReasoningEffort)
+    const windowsShellTool = validWindowsShellTool(obj.windowsShellTool)
     return {
       providers,
       defaultModel: validModelRef(obj.defaultModel),
       chatModel: validChatModelSetting(obj.chatModel),
       ...(reasoningEffort ? { reasoningEffort } : {}),
       ...(chatReasoningEffort ? { chatReasoningEffort } : {}),
+      ...(windowsShellTool ? { windowsShellTool } : {}),
       ...(chatDisabledModels ? { chatDisabledModels } : {}),
       ...(promptOverrides ? { promptOverrides } : {}),
     }

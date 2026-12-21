@@ -11,7 +11,7 @@ import type {
   AgentModelInfo,
 } from '../shared/agentChat'
 import type { BotCompactionResult, BotCompactionSettings } from '../shared/bots'
-import type { AiCatalogProvider, AiModelRef, AiReasoningEffort, AiSettings } from '../shared/types'
+import type { AiCatalogProvider, AiModelRef, AiReasoningEffort, AiSettings, AiWindowsShellTool } from '../shared/types'
 
 /** A single-turn text completion request (commit messages, stash messages, connection test, session naming). */
 export interface AiCompleteOptions {
@@ -144,6 +144,8 @@ export interface AgentChatSessionHandle {
   setReasoningEffort?(effort: AiReasoningEffort): AiReasoningEffort
   /** Sync a live session's reasoning effort when app AI settings change. */
   syncReasoningEffort?(preferred: AiReasoningEffort): void
+  /** Sync a live session's active coding shell tool (`'powershell'` or `'bash'`) for subsequent turns. */
+  syncShellTool?(shellTool: AiWindowsShellTool): void
   /** Toggle read-only mode on a live session so active tools and system instructions update for subsequent turns. */
   setReadOnly?(readOnly: boolean): void
   /** Update an explicit persona prompt section injected into the session's system prompt for subsequent turns. */

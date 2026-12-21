@@ -881,6 +881,7 @@ describe('parseConflictProposal and analyzeConflict', () => {
     expect(requests.map((r) => r.temperature)).toEqual([0, 0])
     expect(requests[0]!.tools.sort()).toEqual(['find', 'git', 'grep', 'ls', 'read'])
     expect(requests[0]!.tools).not.toContain('bash')
+    expect(requests[0]!.tools).not.toContain('powershell')
     expect(requests[0]!.tools).not.toContain('edit')
     expect(requests[0]!.tools).not.toContain('write')
 
@@ -1777,5 +1778,146 @@ describe('fetching the model list from an endpoint', () => {
   it('says so when the endpoint is unreachable', async () => {
     const api = makeApi()
     await expect(api.fetchModels(customProvider({ baseUrl: 'http://127.0.0.1:1/v1' }))).rejects.toThrow(/could not be reached/)
+  })
+})
+
+describe('Pi SDK Windows shell tool selection and live sync', () => {
+  async function startToolRecorder() {
+    const requests: Array<{ tools: string[]; system: string }> = []
+    const url = await startEndpoint((body) => {
+      const tools = Array.isArray(body.tools)
+        ? body.tools
+            .map((t) => (t as { function?: { name?: string }; name?: string })?.function?.name ?? (t as { name?: string })?.name)
+            .filter((n): n is string => typeof n === 'string')
+            .sort()
+        : []
+      const messages = Array.isArray(body.messages) ? (body.messages as Array<{ role?: string; content?: unknown }>) : []
+      const system = JSON.stringify(messages.filter((m) => m.role === 'system').map((m) => m.content))
+      requests.push({ tools, system })
+      return {
+        body: sseChunks([
+          { choices: [{ index: 0, delta: { role: 'assistant', content: 'OK' }, finish_reason: null }] },
+          { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] },
+        ]),
+      }
+    })
+    return { url, requests }
+  }
+
+  function localAi(url: string, extra: Partial<AiSettings> = {}): AiSettings {
+    return {
+      providers: [
+        {
+          id: 'local',
+          name: 'Local',
+          kind: 'custom',
+          enabled: true,
+          api: 'openai-completions',
+          baseUrl: url,
+          apiKey: '',
+          models: [{ id: 'stand-in', name: 'Stand-in', images: false }],
+        },
+      ],
+      defaultModel: { provider: 'local', id: 'stand-in' },
+      chatModel: null,
+      ...extra,
+    }
+  }
+
+  it('defaults to powershell on win32, supports switching to bash, and respects readOnly mode', async () => {
+    const repoDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-pi-shell-win32-'))
+    const agentDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-pi-shell-agent-'))
+    cleanups.push(() => fs.rm(repoDir, { recursive: true, force: true }))
+    cleanups.push(() => fs.rm(agentDir, { recursive: true, force: true }))
+
+    const { url, requests } = await startToolRecorder()
+    const backend = createPiBackend({
+      agentDir: () => agentDir,
+      initialSettings: localAi(url),
+      platform: 'win32',
+    })
+
+    // Default win32 session exposes powershell (never bash) and adapts system prompt.
+    const session = await backend.createChatSession({
+      cwd: repoDir,
+      includeGitTool: false,
+      beforeToolCall: async () => undefined,
+    })
+    cleanups.push(async () => {
+      session.dispose()
+    })
+
+    await session.prompt('First turn')
+    expect(requests[0]!.tools).toEqual(['edit', 'powershell', 'read', 'write'])
+    expect(requests[0]!.tools).not.toContain('bash')
+    expect(requests[0]!.system).toContain('PowerShell')
+
+    // Live sync switches mutually exclusively to bash on the next turn.
+    session.syncShellTool?.('bash')
+    await session.prompt('Second turn')
+    expect(requests[1]!.tools).toEqual(['bash', 'edit', 'read', 'write'])
+    expect(requests[1]!.tools).not.toContain('powershell')
+
+    // Changing shell tool while readOnly is true never enables shell tools; leaving readOnly applies the new choice.
+    session.setReadOnly?.(true)
+    session.syncShellTool?.('powershell')
+    await session.prompt('Read-only turn')
+    expect(requests[2]!.tools).toEqual(['find', 'grep', 'ls', 'read'])
+    expect(requests[2]!.tools).not.toContain('powershell')
+    expect(requests[2]!.tools).not.toContain('bash')
+
+    session.setReadOnly?.(false)
+    await session.prompt('Back to normal turn')
+    expect(requests[3]!.tools).toEqual(['edit', 'powershell', 'read', 'write'])
+    expect(requests[3]!.tools).not.toContain('bash')
+
+    // Explicit windowsShellTool: 'bash' starts new sessions with bash.
+    await backend.syncSettings(localAi(url, { windowsShellTool: 'bash' }))
+    const bashSession = await backend.createChatSession({
+      cwd: repoDir,
+      includeGitTool: false,
+      beforeToolCall: async () => undefined,
+    })
+    cleanups.push(async () => {
+      bashSession.dispose()
+    })
+    await bashSession.prompt('New bash session')
+    expect(requests[4]!.tools).toEqual(['bash', 'edit', 'read', 'write'])
+
+    // runReadOnlyTask never includes powershell or bash even on win32.
+    await backend.runReadOnlyTask({ cwd: repoDir, system: 'Inspect.', prompt: 'Check files' })
+    expect(requests[5]!.tools).toEqual(['find', 'git', 'grep', 'ls', 'read'])
+    expect(requests[5]!.tools).not.toContain('powershell')
+    expect(requests[5]!.tools).not.toContain('bash')
+  })
+
+  it('always keeps bash on non-Windows platforms even when windowsShellTool is powershell', async () => {
+    const repoDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-pi-shell-darwin-'))
+    const agentDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-pi-shell-darwin-agent-'))
+    cleanups.push(() => fs.rm(repoDir, { recursive: true, force: true }))
+    cleanups.push(() => fs.rm(agentDir, { recursive: true, force: true }))
+
+    const { url, requests } = await startToolRecorder()
+    const backend = createPiBackend({
+      agentDir: () => agentDir,
+      initialSettings: localAi(url, { windowsShellTool: 'powershell' }),
+      platform: 'darwin',
+    })
+
+    const session = await backend.createChatSession({
+      cwd: repoDir,
+      includeGitTool: false,
+      beforeToolCall: async () => undefined,
+    })
+    cleanups.push(async () => {
+      session.dispose()
+    })
+
+    await session.prompt('Turn 1')
+    expect(requests[0]!.tools).toEqual(['bash', 'edit', 'read', 'write'])
+
+    session.syncShellTool?.('powershell')
+    await session.prompt('Turn 2')
+    expect(requests[1]!.tools).toEqual(['bash', 'edit', 'read', 'write'])
   })
 })

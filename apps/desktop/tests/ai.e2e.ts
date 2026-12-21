@@ -528,6 +528,47 @@ describe('AI assistance', () => {
     await expect.poll(() => app!.page.getByTestId('ai-chat-reasoning-effort').inputValue()).toBe('minimal')
   })
 
+  test('shows the Windows Pi SDK shell tool selector only on Windows and persists changes', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+      await fs.mkdir(f.path('user-data'), { recursive: true })
+    })
+    const userDataDir = fixture.path('user-data')
+
+    app = await launchApp({ openPath: fixture.dir, userDataDir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByRole('tablist', { name: 'Open repositories' }).getByRole('button', { name: 'Preferences', exact: true }).click()
+    await page.getByTestId('preferences').waitFor()
+    await page.locator('.og-pref__nav').getByRole('button', { name: 'AI', exact: true }).click()
+    await page.getByTestId('preferences-ai').waitFor()
+
+    const selector = page.getByTestId('ai-windows-shell-tool')
+    if (process.platform === 'win32') {
+      await selector.waitFor()
+      expect(await selector.inputValue()).toBe('powershell')
+      await selector.selectOption('bash')
+      await waitFor(
+        () => page.evaluate(() => window.opengit.invoke<{ ai: { windowsShellTool?: string } }>('app.getSettings', [])),
+        (res) => res.ok && res.value.ai.windowsShellTool === 'bash',
+        'Windows shell tool preference to persist',
+      )
+      await app.close()
+      app = null
+
+      app = await launchApp({ openPath: fixture.dir, userDataDir })
+      await app.page.getByTestId('repo-view').waitFor()
+      await app.page.getByRole('tablist', { name: 'Open repositories' }).getByRole('button', { name: 'Preferences', exact: true }).click()
+      await app.page.getByTestId('preferences').waitFor()
+      await app.page.locator('.og-pref__nav').getByRole('button', { name: 'AI', exact: true }).click()
+      await app.page.getByTestId('preferences-ai').waitFor()
+      await expect.poll(() => app!.page.getByTestId('ai-windows-shell-tool').inputValue()).toBe('bash')
+    } else {
+      expect(await selector.count()).toBe(0)
+    }
+  })
+
   test('generates a stash message on demand from the Stash tab button', async () => {
     const fixture = await createFixture(async (f) => {
       await f.write('README.md', '# demo\n')

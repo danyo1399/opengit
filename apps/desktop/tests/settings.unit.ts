@@ -2,16 +2,20 @@ import { describe, expect, it } from 'vitest'
 import {
   addLiveServerRoot,
   AUTO_FETCH_INTERVALS,
+  DEFAULT_AI_WINDOWS_SHELL_TOOL,
   DEFAULT_SETTINGS,
+  effectivePiShellTool,
   findLiveServerRoots,
   LIVE_SERVER_PREFERRED_PORT,
   liveServerInstanceKey,
   liveServerRootsFor,
   mergeSettings,
+  normalizeAiSettings,
   normalizeLiveServerRoot,
   normalizeLiveServerRoots,
   removeLiveServerRoot,
   validAutoFetchInterval,
+  validWindowsShellTool,
 } from '@shared/settings'
 
 describe('auto-fetch interval validation', () => {
@@ -163,5 +167,66 @@ describe('Live Server known roots settings', () => {
     expect(liveServerInstanceKey('/repos/app', 'dist/')).toBe(liveServerInstanceKey('/repos/app', './dist'))
     expect(liveServerInstanceKey('/repos/app', '')).not.toBe(liveServerInstanceKey('/repos/app', 'dist'))
     expect(liveServerInstanceKey('/repos/app', 'dist')).not.toBe(liveServerInstanceKey('/repos/app', 'docs'))
+  })
+})
+
+describe('Windows Pi SDK shell tool setting', () => {
+  it('validates allowed shell tool choices and resolves per platform', () => {
+    expect(DEFAULT_AI_WINDOWS_SHELL_TOOL).toBe('powershell')
+    expect(validWindowsShellTool('powershell')).toBe('powershell')
+    expect(validWindowsShellTool('bash')).toBe('bash')
+    expect(validWindowsShellTool('cmd')).toBeUndefined()
+    expect(validWindowsShellTool('')).toBeUndefined()
+    expect(validWindowsShellTool(undefined)).toBeUndefined()
+    expect(validWindowsShellTool(null)).toBeUndefined()
+    expect(validWindowsShellTool(42)).toBeUndefined()
+
+    expect(effectivePiShellTool(undefined, 'win32')).toBe('powershell')
+    expect(effectivePiShellTool({}, 'win32')).toBe('powershell')
+    expect(effectivePiShellTool({ windowsShellTool: 'powershell' }, 'win32')).toBe('powershell')
+    expect(effectivePiShellTool({ windowsShellTool: 'bash' }, 'win32')).toBe('bash')
+    expect(effectivePiShellTool({ windowsShellTool: 'invalid' as never }, 'win32')).toBe('powershell')
+
+    // Non-Windows always resolves to bash regardless of stored preference.
+    expect(effectivePiShellTool(undefined, 'darwin')).toBe('bash')
+    expect(effectivePiShellTool({ windowsShellTool: 'powershell' }, 'darwin')).toBe('bash')
+    expect(effectivePiShellTool({ windowsShellTool: 'powershell' }, 'linux')).toBe('bash')
+    expect(effectivePiShellTool({ windowsShellTool: 'bash' }, 'linux')).toBe('bash')
+  })
+
+  it('normalizes and merges windowsShellTool while preserving valid cross-OS values', () => {
+    const omitted = normalizeAiSettings({ providers: [], defaultModel: null, chatModel: null })
+    expect(omitted.windowsShellTool).toBeUndefined()
+
+    const preservedPs = normalizeAiSettings({
+      providers: [],
+      defaultModel: null,
+      chatModel: null,
+      windowsShellTool: 'powershell',
+    })
+    expect(preservedPs.windowsShellTool).toBe('powershell')
+    expect(effectivePiShellTool(preservedPs, 'darwin')).toBe('bash')
+    expect(effectivePiShellTool(preservedPs, 'win32')).toBe('powershell')
+
+    const invalidNorm = normalizeAiSettings({
+      providers: [],
+      defaultModel: null,
+      chatModel: null,
+      windowsShellTool: 'pwsh',
+    })
+    expect(invalidNorm.windowsShellTool).toBeUndefined()
+
+    const setBash = mergeSettings(DEFAULT_SETTINGS, { ai: { windowsShellTool: 'bash' } })
+    expect(setBash.ai.windowsShellTool).toBe('bash')
+
+    // Unrelated patches preserve the stored preference.
+    const unrelated = mergeSettings(setBash, { wordDiff: false, ai: { reasoningEffort: 'high' } })
+    expect(unrelated.ai.windowsShellTool).toBe('bash')
+
+    const setPs = mergeSettings(unrelated, { ai: { windowsShellTool: 'powershell' } })
+    expect(setPs.ai.windowsShellTool).toBe('powershell')
+
+    const stripped = mergeSettings(setPs, { ai: { windowsShellTool: 'invalid' as never } })
+    expect(stripped.ai.windowsShellTool).toBeUndefined()
   })
 })

@@ -611,7 +611,10 @@ export async function standInAgentModel(options: StandInAgentModelOptions = {}):
     let body = ''
     request.on('data', (chunk) => (body += chunk))
     request.on('end', () => {
-      const parsed = JSON.parse(body || '{}') as { messages?: { role: string; content?: unknown }[] }
+      const parsed = JSON.parse(body || '{}') as {
+        messages?: { role: string; content?: unknown }[]
+        tools?: Array<{ function?: { name?: string }; name?: string }>
+      }
       const systemContent = parsed.messages?.[0]?.role === 'system' && typeof parsed.messages[0].content === 'string' ? parsed.messages[0].content : ''
       if (systemContent.includes('You name coding agent sessions')) {
         const userText = typeof parsed.messages?.[1]?.content === 'string' ? parsed.messages[1].content : ''
@@ -655,6 +658,8 @@ export async function standInAgentModel(options: StandInAgentModelOptions = {}):
             response.write(chunkLine({ choices: [{ index: 0, delta: { role: 'assistant', reasoning_content: options.thinking.text }, finish_reason: null }] }))
             if (options.thinking.hold) await options.thinking.hold
           }
+          const advertisedTools = (parsed.tools ?? []).map((t) => t.function?.name ?? t.name).filter((n): n is string => typeof n === 'string')
+          const shellToolName = advertisedTools.includes('powershell') ? 'powershell' : 'bash'
           response.end(
             stream([
               { choices: [{ index: 0, delta: { role: 'assistant', content: 'Let me look.' }, finish_reason: null }] },
@@ -662,7 +667,7 @@ export async function standInAgentModel(options: StandInAgentModelOptions = {}):
                 choices: [
                   {
                     index: 0,
-                    delta: { tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'bash', arguments: JSON.stringify({ command }) } }] },
+                    delta: { tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: shellToolName, arguments: JSON.stringify({ command }) } }] },
                     finish_reason: null,
                   },
                 ],

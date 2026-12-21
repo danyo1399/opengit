@@ -13,12 +13,13 @@ import {
   clampReasoningEffort,
   DEFAULT_AI_SETTINGS,
   effectiveAiReasoningEffort,
+  effectivePiShellTool,
   isChatModelDisabled,
   isExplicitModelRef,
   isProviderUsable,
   supportedReasoningLevels,
 } from '../shared/settings'
-import type { AiCatalogProvider, AiCustomModel, AiModelRef, AiReasoningEffort, AiSettings, IssueDetails } from '../shared/types'
+import type { AiCatalogProvider, AiCustomModel, AiModelRef, AiReasoningEffort, AiSettings, AiWindowsShellTool, IssueDetails } from '../shared/types'
 import { readAttachments, type AttachmentImageTools } from './agentAttachments'
 import type {
   AgentChatSessionEvent,
@@ -44,7 +45,27 @@ const DEFAULT_MAX_TOOL_CALLS = 50
 const READ_ONLY_TASK_TOOLS = ['read', 'grep', 'find', 'ls', 'git'] as const
 const READ_ONLY_TASK_TOOL_SET: ReadonlySet<string> = new Set(READ_ONLY_TASK_TOOLS)
 const READ_ONLY_NON_GIT_TOOLS = ['read', 'grep', 'find', 'ls'] as const
-const CODING_CHAT_TOOLS = ['read', 'bash', 'edit', 'write'] as const
+
+function codingChatTools(shellTool: AiWindowsShellTool): readonly string[] {
+  return ['read', shellTool, 'edit', 'write']
+}
+
+function swapShellTool(tools: readonly string[], nextShell: AiWindowsShellTool): string[] {
+  const otherShell: AiWindowsShellTool = nextShell === 'powershell' ? 'bash' : 'powershell'
+  let replaced = false
+  const result: string[] = []
+  for (const name of tools) {
+    if (name === otherShell || name === nextShell) {
+      if (!replaced) {
+        result.push(nextShell)
+        replaced = true
+      }
+    } else {
+      result.push(name)
+    }
+  }
+  return result
+}
 const READ_ONLY_CHAT_PROMPT =
   'Read-only mode is active. You only have read-only inspection tools (read, grep, find, ls, git) and cannot modify files, write code to disk, or run shell commands. Answer questions, explain code, or outline plans without attempting to edit files or run commands.'
 const READ_ONLY_NO_GIT_CHAT_PROMPT =
@@ -411,9 +432,12 @@ export interface CreatePiBackendOptions {
   initialSettings?: AiSettings
   /** Optional GitHub issue reader used to enrich attached GitHub issues with body and comments. */
   readGitHubIssue?: (repoPath: string, number: number) => Promise<IssueDetails>
+  /** Optional platform override (defaults to `process.platform`), used by tests. */
+  platform?: NodeJS.Platform
 }
 
 export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
+  const runtimePlatform = options.platform ?? process.platform
   let sdkPromise: Promise<PiSdk> | null = null
   let runtimePromise: Promise<ModelRuntime> | null = null
   let currentSettings: AiSettings = options.initialSettings ?? DEFAULT_AI_SETTINGS
@@ -594,6 +618,9 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
 
   const configuredDefaultReasoningEffort = (): AiReasoningEffort =>
     effectiveAiReasoningEffort(currentSettings)
+
+  const configuredShellTool = (): AiWindowsShellTool =>
+    effectivePiShellTool(currentSettings, runtimePlatform)
 
   function resolveReasoningForModel(rawModel: RawModelLike, requested?: AiReasoningEffort | null): AiReasoningEffort {
     return clampReasoningEffort(requested ?? configuredDefaultReasoningEffort(), supportedReasoningLevels(rawModel))
@@ -816,7 +843,8 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
     const extraToolNames = extraTools.map((tool) => tool.name)
     const extraReadOnlyToolNames = extraTools.filter((tool) => tool.readOnlySafe).map((tool) => tool.name)
     const baseReadOnlyTools = includeGitTool ? READ_ONLY_TASK_TOOLS : READ_ONLY_NON_GIT_TOOLS
-    const activeTools = toolSet ? [...toolSet.activeTools] : [...CODING_CHAT_TOOLS, ...extraToolNames]
+    const initialShellTool = configuredShellTool()
+    let activeTools = toolSet ? [...toolSet.activeTools] : [...codingChatTools(initialShellTool), ...extraToolNames]
     const readOnlyTools = toolSet ? [...toolSet.readOnlyTools] : [...baseReadOnlyTools, ...extraReadOnlyToolNames]
     const readOnlyToolSet = new Set<string>(readOnlyTools)
     const summarizeTool = toolSet?.summarizeTool
@@ -859,7 +887,10 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
     const initialCompaction = compactionConfig
       ? resolveBotCompactionSettings(compactionConfig, initialModel?.contextWindow)
       : undefined
-    const settingsManager = sdk.SettingsManager.inMemory(initialCompaction ? { compaction: initialCompaction } : {})
+    const settingsManager = sdk.SettingsManager.inMemory({
+      ...(initialCompaction ? { compaction: initialCompaction } : {}),
+      ...(!toolSet ? { defaultTools: [...codingChatTools(initialShellTool)] } : {}),
+    })
     const customAppendPrompt = sessionOptions.appendSystemPrompt?.trim()
     const resourceLoader = new sdk.DefaultResourceLoader({
       cwd: sessionOptions.cwd,
@@ -1161,6 +1192,18 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
       syncReasoningEffort(preferred) {
         desiredReasoningEffort = preferred
         applyDesiredReasoning(agent.model as unknown as RawModelLike | undefined)
+      },
+      syncShellTool(requested) {
+        const nextShell = effectivePiShellTool({ windowsShellTool: requested }, runtimePlatform)
+        const nextActive = swapShellTool(activeTools, nextShell)
+        const changed =
+          nextActive.length !== activeTools.length ||
+          nextActive.some((name, index) => name !== activeTools[index])
+        if (!changed) return
+        activeTools = nextActive
+        if (!readOnly) {
+          applyToolMode(false)
+        }
       },
       setReadOnly(nextReadOnly) {
         if (readOnly === nextReadOnly) return

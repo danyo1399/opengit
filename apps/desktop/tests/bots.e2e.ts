@@ -5,6 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import { parseBotAgentsMd } from '../src/shared/bots'
+import { effectivePiShellTool } from '../src/shared/settings'
 import { cleanupFixtures, createFixture } from './fixture'
 import { AI_KEY, configureAi, launchApp, releaseDataFolder, type LaunchedApp } from './harness'
 
@@ -496,6 +497,7 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     expect(preCompactSearchRequest!.tools).toContain('bot_search_history')
     expect(preCompactSearchRequest!.tools).toContain('bot_read_message')
     expect(preCompactSearchRequest!.tools).not.toContain('bash')
+    expect(preCompactSearchRequest!.tools).not.toContain('powershell')
 
     // Restart the Electron app -> memory saved earlier is injected into the next session's system prompt automatically.
     await app.close()
@@ -852,7 +854,12 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
 
       if (req.lastUser.includes('Bash read outside')) {
         if (last?.role === 'user') {
-          return { type: 'tool_call', id: 'out-bash', name: 'bash', args: { command: `cat "${outsideSecretPath}"` } }
+          const shellTool = effectivePiShellTool(undefined)
+          const command =
+            shellTool === 'powershell'
+              ? `Get-Content -LiteralPath '${outsideSecretPath.replace(/'/g, "''")}'`
+              : `cat "${outsideSecretPath}"`
+          return { type: 'tool_call', id: 'out-shell', name: shellTool, args: { command } }
         }
         return `Outside bash: ${last?.text ?? ''}`
       }

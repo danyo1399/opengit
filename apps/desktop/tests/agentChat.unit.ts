@@ -2586,6 +2586,248 @@ describe('reasoning effort settings and agent chat integration', () => {
       for (const cleanup of cleanups.reverse()) await cleanup()
     }
   })
+
+  it('syncs Windows shell tool on idle sessions, defers mid-stream, preserves readonly, resumes old bash sessions, and isolates approvals', async () => {
+    const repoDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-chat-shell-repo-'))
+    const agentDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-chat-shell-agent-'))
+    const storageDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-chat-shell-store-'))
+    const cleanups: Array<() => Promise<void> | void> = [
+      () => fs.rm(repoDir, { recursive: true, force: true }),
+      () => fs.rm(agentDir, { recursive: true, force: true }),
+      () => fs.rm(storageDir, { recursive: true, force: true }),
+    ]
+
+    const recorded: Array<{ tools: string[]; content: string }> = []
+    let holdSlow = false
+    const slowGate: { release: (() => void) | null } = { release: null }
+    let slowStartedResolve: (() => void) | null = null
+
+    const server = createServer((req, res) => {
+      let raw = ''
+      req.on('data', (chunk) => (raw += chunk))
+      req.on('end', () => {
+        const body = JSON.parse(raw || '{}') as {
+          messages?: Array<{ role?: string; content?: unknown }>
+          tools?: Array<{ function?: { name?: string }; name?: string }>
+        }
+        const sys = body.messages?.[0]?.role === 'system' && typeof body.messages[0].content === 'string' ? body.messages[0].content : ''
+        if (sys.includes('You name coding agent sessions')) {
+          res.writeHead(200, { 'content-type': 'text/event-stream' })
+          res.end(
+            [
+              `data: ${JSON.stringify({ id: 'n1', object: 'chat.completion.chunk', created: 0, model: 'stand-in', choices: [{ index: 0, delta: { role: 'assistant', content: '{"sessionName":"Shell test"}' }, finish_reason: null }] })}\n\n`,
+              `data: ${JSON.stringify({ id: 'n2', object: 'chat.completion.chunk', created: 0, model: 'stand-in', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })}\n\n`,
+              'data: [DONE]\n\n',
+            ].join(''),
+          )
+          return
+        }
+        const tools = (body.tools ?? [])
+          .map((t) => t.function?.name ?? t.name)
+          .filter((n): n is string => typeof n === 'string')
+          .sort()
+        const userText = JSON.stringify(body.messages?.at(-1)?.content ?? '')
+        recorded.push({ tools, content: userText })
+
+        res.writeHead(200, { 'content-type': 'text/event-stream' })
+        const finish = () => {
+          res.write(`data: ${JSON.stringify({ id: 'c1', object: 'chat.completion.chunk', created: 0, model: 'stand-in', choices: [{ index: 0, delta: { role: 'assistant', content: 'Done.' }, finish_reason: null }] })}\n\n`)
+          res.write(`data: ${JSON.stringify({ id: 'c2', object: 'chat.completion.chunk', created: 0, model: 'stand-in', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })}\n\n`)
+          res.end('data: [DONE]\n\n')
+        }
+        if (holdSlow && userText.includes('SLOW_SHELL')) {
+          slowStartedResolve?.()
+          slowGate.release = finish
+        } else {
+          finish()
+        }
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())))
+    const { port } = server.address() as { port: number }
+    const url = `http://127.0.0.1:${port}/v1`
+
+    // Seed an older persisted session with historical bash tool call entries.
+    await fs.mkdir(path.join(storageDir, 'transcripts'), { recursive: true })
+    await fs.writeFile(
+      path.join(storageDir, 'index.json'),
+      JSON.stringify([
+        {
+          id: 'old-bash-session',
+          cwd: repoDir,
+          title: 'Old Bash Session',
+          titleManual: true,
+          createdAt: 1000,
+          updatedAt: 2000,
+          archived: false,
+          unread: false,
+          model: { provider: 'local', id: 'stand-in', providerName: 'Local', name: 'Stand-in', images: false },
+          messageCount: 2,
+        },
+      ]),
+    )
+    await fs.writeFile(
+      path.join(storageDir, 'transcripts', 'old-bash-session.json'),
+      JSON.stringify({
+        items: [
+          { kind: 'user', text: 'Run bash' },
+          { kind: 'tool', id: 't-old', name: 'bash', summary: 'echo hi', status: 'done', output: 'hi' },
+        ],
+        busy: false,
+      }),
+    )
+
+    const baseAi: AiSettings = {
+      providers: [
+        {
+          id: 'local',
+          name: 'Local',
+          kind: 'custom',
+          enabled: true,
+          api: 'openai-completions',
+          baseUrl: url,
+          apiKey: '',
+          models: [{ id: 'stand-in', name: 'Stand-in', images: false }],
+        },
+      ],
+      defaultModel: { provider: 'local', id: 'stand-in' },
+      chatModel: null,
+    }
+
+    try {
+      const backend = createPiBackend({ agentDir: () => agentDir, initialSettings: baseAi, platform: 'win32' })
+      let settledCount = 0
+      const chat = createAgentChatApi({
+        backend,
+        initialSettings: baseAi,
+        initialAccess: 'full',
+        storageDir: () => storageDir,
+        platform: 'win32',
+        emitEvent: (name, payload) => {
+          if (name === 'chat:event' && (payload as { event: AgentChatEvent }).event.type === 'settled') {
+            settledCount++
+          }
+        },
+      })
+      cleanups.push(async () => {
+        chat.shutdown()
+        await chat.flush()
+      })
+
+      // 1. Default win32 session uses powershell.
+      const draft = await chat.api.create(repoDir)
+      await chat.api.prompt(repoDir, 'Turn 1', [], draft.id)
+      await viWaitFor(() => (settledCount >= 1 ? true : undefined))
+      expect(recorded[0]!.tools).toEqual(['edit', 'powershell', 'read', 'write'])
+
+      // 2. Idle syncSettings switches live session to bash immediately.
+      const bashAi: AiSettings = { ...baseAi, windowsShellTool: 'bash' }
+      await backend.syncSettings(bashAi)
+      await chat.syncSettings(bashAi)
+      await chat.api.prompt(repoDir, 'Turn 2', [], draft.id)
+      await viWaitFor(() => (settledCount >= 2 ? true : undefined))
+      expect(recorded[1]!.tools).toEqual(['bash', 'edit', 'read', 'write'])
+
+      // 3. Mid-stream syncSettings defers switching back to powershell until settlement.
+      holdSlow = true
+      const slowStarted = new Promise<void>((resolve) => {
+        slowStartedResolve = resolve
+      })
+      await chat.api.prompt(repoDir, 'SLOW_SHELL turn', [], draft.id)
+      await slowStarted
+      expect(recorded[2]!.tools).toEqual(['bash', 'edit', 'read', 'write'])
+
+      const psAi: AiSettings = { ...baseAi, windowsShellTool: 'powershell' }
+      await backend.syncSettings(psAi)
+      await chat.syncSettings(psAi)
+
+      holdSlow = false
+      slowGate.release?.()
+      await viWaitFor(() => (settledCount >= 3 ? true : undefined))
+      await chat.api.prompt(repoDir, 'After slow', [], draft.id)
+      await viWaitFor(() => (settledCount >= 4 ? true : undefined))
+      expect(recorded[3]!.tools).toEqual(['edit', 'powershell', 'read', 'write'])
+
+      // 4. Switching shell tool while in readonly mode never enables shell tools.
+      chat.setAccess('readonly')
+      await backend.syncSettings(bashAi)
+      await chat.syncSettings(bashAi)
+      await chat.api.prompt(repoDir, 'Readonly turn', [], draft.id)
+      await viWaitFor(() => (settledCount >= 5 ? true : undefined))
+      expect(recorded[4]!.tools).toEqual(['find', 'git', 'grep', 'ls', 'read'])
+
+      chat.setAccess('full')
+      await chat.api.prompt(repoDir, 'Back to full', [], draft.id)
+      await viWaitFor(() => (settledCount >= 6 ? true : undefined))
+      expect(recorded[5]!.tools).toEqual(['bash', 'edit', 'read', 'write'])
+
+      // 5. Resuming old bash session under powershell activates powershell while keeping prior transcript intact.
+      await backend.syncSettings(psAi)
+      await chat.syncSettings(psAi)
+      const resumed = await chat.api.open(repoDir, 'old-bash-session')
+      expect(resumed.transcript.items.some((item) => item.kind === 'tool' && item.name === 'bash')).toBe(true)
+      await chat.api.prompt(repoDir, 'Continue old session', [], 'old-bash-session')
+      await viWaitFor(() => (settledCount >= 7 ? true : undefined))
+      expect(recorded[6]!.tools).toEqual(['edit', 'powershell', 'read', 'write'])
+
+      // 6. Approval isolation: always allowing 'bash' does not auto-approve 'powershell'.
+      const approvalsSeen: Array<{ tool: string; requestId: string }> = []
+      let fakeBeforeToolCall: ((call: { toolCallId: string; toolName: string; input: unknown }) => Promise<{ block: true; reason: string } | undefined>) | null = null
+      const approvalBackend: AiBackend = {
+        listCatalogProviders: async () => [],
+        listAvailableModels: async () => [],
+        listChatModels: async () => [],
+        resolveModel: async () => null,
+        complete: async () => {
+          throw new Error('unused')
+        },
+        runReadOnlyTask: async () => {
+          throw new Error('unused')
+        },
+        syncSettings: async () => undefined,
+        shutdown: () => undefined,
+        createChatSession: async (opts) => {
+          fakeBeforeToolCall = opts.beforeToolCall
+          return {
+            model: null,
+            isStreaming: false,
+            subscribe: () => () => undefined,
+            prepareAttachments: async () => ({ text: '', images: [], shown: [] }),
+            prompt: async () => undefined,
+            steer: async () => undefined,
+            abort: async () => undefined,
+            setModel: async () => {
+              throw new Error('unused')
+            },
+            syncModel: async () => undefined,
+            dispose: () => undefined,
+          }
+        },
+      }
+      const approvalChat = createAgentChatApi({
+        backend: approvalBackend,
+        initialAccess: 'ask',
+        emitEvent: (name, payload) => {
+          if (name === 'chat:event') {
+            const ev = (payload as { event: AgentChatEvent }).event
+            if (ev.type === 'approval') {
+              approvalsSeen.push({ tool: ev.tool, requestId: ev.requestId })
+              void approvalChat.api.answer(ev.requestId, 'always')
+            }
+          }
+        },
+      })
+      cleanups.push(() => approvalChat.shutdown())
+      await approvalChat.api.create(repoDir)
+      expect(await fakeBeforeToolCall!({ toolCallId: 'b1', toolName: 'bash', input: { command: 'echo 1' } })).toBeUndefined()
+      expect(await fakeBeforeToolCall!({ toolCallId: 'b2', toolName: 'bash', input: { command: 'echo 2' } })).toBeUndefined()
+      expect(await fakeBeforeToolCall!({ toolCallId: 'p1', toolName: 'powershell', input: { command: 'echo 3' } })).toBeUndefined()
+      expect(approvalsSeen.map((a) => a.tool)).toEqual(['bash', 'powershell'])
+    } finally {
+      for (const cleanup of cleanups.reverse()) await cleanup()
+    }
+  })
 })
 
 describe('describeChatCheckout and detached filtering', () => {

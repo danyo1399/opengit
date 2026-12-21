@@ -10,6 +10,8 @@
 import type { ActivityEntry } from '../shared/activity'
 import { toolSummary, type AgentAccessMode, type AgentChatEvent } from '../shared/agentChat'
 import { DEFAULT_PROFILE } from '../shared/profiles'
+import { effectivePiShellTool } from '../shared/settings'
+import type { AiWindowsShellTool } from '../shared/types'
 import { recordActivity } from './activity'
 import type { AgentCustomTool, AgentCustomToolResult, AgentSessionToolSet } from './aiBackend'
 
@@ -103,7 +105,15 @@ export type SandboxBuiltinToolName = (typeof SANDBOX_BUILTIN_TOOL_NAMES)[number]
 const SANDBOX_READ_ONLY_SET: ReadonlySet<string> = new Set(SANDBOX_READ_ONLY_TOOLS)
 const SANDBOX_MUTATING_SET: ReadonlySet<string> = new Set(SANDBOX_MUTATING_TOOLS)
 const SANDBOX_BUILTIN_SET: ReadonlySet<string> = new Set(SANDBOX_BUILTIN_TOOL_NAMES)
-const SANDBOX_NORMAL_ACTIVE_SET: ReadonlySet<string> = new Set(['read', 'bash', 'edit', 'write'])
+
+export interface RegisterBuiltinSandboxToolsOptions {
+  /** Active shell tool in normal mode (defaults to `effectivePiShellTool(undefined)`). */
+  shellTool?: AiWindowsShellTool
+}
+
+export function sandboxNormalActiveTools(shellTool: AiWindowsShellTool = effectivePiShellTool(undefined)): ReadonlySet<string> {
+  return new Set(['read', shellTool, 'edit', 'write'])
+}
 
 const VALID_CATEGORY_SET: ReadonlySet<string> = new Set(BOT_TOOL_CATEGORIES)
 const VALID_APPROVAL_SET: ReadonlySet<string> = new Set(BOT_TOOL_APPROVAL_POLICIES)
@@ -484,7 +494,11 @@ export class BotToolRegistry {
   }
 
   /** Register pi's built-in file and shell tools under the `sandbox` category. */
-  registerBuiltinSandboxTools(names: readonly SandboxBuiltinToolName[] = SANDBOX_BUILTIN_TOOL_NAMES): void {
+  registerBuiltinSandboxTools(
+    names: readonly SandboxBuiltinToolName[] = SANDBOX_BUILTIN_TOOL_NAMES,
+    options?: RegisterBuiltinSandboxToolsOptions,
+  ): void {
+    const normalActiveSet = sandboxNormalActiveTools(options?.shellTool ?? effectivePiShellTool(undefined))
     for (const name of names) {
       if (!SANDBOX_BUILTIN_SET.has(name)) {
         throw new Error(`Unknown built-in sandbox tool "${String(name)}".`)
@@ -499,9 +513,22 @@ export class BotToolRegistry {
         approval: defaultApprovalForCategory('sandbox'),
         readOnlySafe,
         mutating,
-        activeInNormal: SANDBOX_NORMAL_ACTIVE_SET.has(name),
+        activeInNormal: normalActiveSet.has(name),
         activeInReadOnly: readOnlySafe,
       })
+    }
+  }
+
+  /** Switch which registered built-in shell tool (`'powershell'` or `'bash'`) is active in normal mode. */
+  setActiveShellTool(shellTool: AiWindowsShellTool): void {
+    const normalActiveSet = sandboxNormalActiveTools(shellTool)
+    for (const [name, entry] of this.entries) {
+      if (entry.kind === 'builtin') {
+        this.entries.set(name, {
+          ...entry,
+          activeInNormal: normalActiveSet.has(name),
+        })
+      }
     }
   }
 

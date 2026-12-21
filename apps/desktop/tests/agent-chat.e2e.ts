@@ -2292,6 +2292,7 @@ describe('agent chat', () => {
     const req1ToolNames = (req1.tools ?? []).map((t) => t.function?.name ?? t.name).sort()
     expect(req1ToolNames).toEqual(['find', 'git', 'grep', 'ls', 'read'])
     expect(req1ToolNames).not.toContain('bash')
+    expect(req1ToolNames).not.toContain('powershell')
     expect(req1ToolNames).not.toContain('edit')
     expect(req1ToolNames).not.toContain('write')
     expect(JSON.stringify(req1.messages?.[0])).toContain('Read-only mode is active')
@@ -2307,7 +2308,8 @@ describe('agent chat', () => {
       tools?: Array<{ function?: { name?: string }; name?: string }>
     }
     const req2ToolNames = (req2.tools ?? []).map((t) => t.function?.name ?? t.name).sort()
-    expect(req2ToolNames).toEqual(['bash', 'edit', 'read', 'write'])
+    const expectedShell = process.platform === 'win32' ? 'powershell' : 'bash'
+    expect(req2ToolNames).toEqual(['edit', 'read', 'write', expectedShell].sort())
 
     // 3. Switching to Read-only while an Ask approval is pending denies it immediately.
     const approvalModel = await standInAgentModel()

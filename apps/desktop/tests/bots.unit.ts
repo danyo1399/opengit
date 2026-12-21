@@ -2237,4 +2237,141 @@ describe('idle compact-on-resume and optional proactive idle compaction', () => 
     await turn2
     expect(server.requests[1]?.reasoning_effort).toBe('low')
   })
+
+  it('uses powershell by default on win32, syncs idle bots, defers mid-stream, and respects readonly mode', async () => {
+    const dataDir = await makeTempDir('opengit-bot-shell-data-')
+    const agentDir = await makeTempDir('opengit-bot-shell-agent-')
+    const recorded: Array<{ tools: string[]; content: string }> = []
+    let holdSlow = false
+    const slowGate: { release: (() => void) | null } = { release: null }
+    let slowStartedResolve: (() => void) | null = null
+
+    const server = createServer((req, res) => {
+      const chunks: Buffer[] = []
+      req.on('data', (chunk) => chunks.push(chunk as Buffer))
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+          messages?: Array<{ role?: string; content?: unknown }>
+          tools?: Array<{ function?: { name?: string }; name?: string }>
+        }
+        const tools = (body.tools ?? [])
+          .map((t) => t.function?.name ?? t.name)
+          .filter((n): n is string => typeof n === 'string')
+          .sort()
+        const userText = JSON.stringify(body.messages?.at(-1)?.content ?? '')
+        recorded.push({ tools, content: userText })
+
+        res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' })
+        const finish = () => {
+          res.write(`data: ${JSON.stringify({ id: 'b1', object: 'chat.completion.chunk', created: 0, model: 'stand-in', choices: [{ index: 0, delta: { role: 'assistant', content: 'OK' }, finish_reason: null }] })}\n\n`)
+          res.write(`data: ${JSON.stringify({ id: 'b2', object: 'chat.completion.chunk', created: 0, model: 'stand-in', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })}\n\n`)
+          res.end('data: [DONE]\n\n')
+        }
+        if (holdSlow && userText.includes('SLOW_BOT_SHELL')) {
+          slowStartedResolve?.()
+          slowGate.release = finish
+        } else {
+          finish()
+        }
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    closeables.push(() => new Promise<void>((resolve) => server.close(() => resolve())))
+    const { port } = server.address() as { port: number }
+    const url = `http://127.0.0.1:${port}/v1`
+
+    const baseAi: AiSettings = {
+      providers: [
+        {
+          id: 'local',
+          name: 'Local',
+          kind: 'custom',
+          enabled: true,
+          api: 'openai-completions',
+          baseUrl: url,
+          apiKey: '',
+          models: [{ id: 'stand-in', name: 'Stand-in', images: false }],
+        },
+      ],
+      defaultModel: { provider: 'local', id: 'stand-in' },
+      chatModel: null,
+    }
+    const backend = createPiBackend({ agentDir: () => agentDir, initialSettings: baseAi, platform: 'win32' })
+    const settledWaiters: Array<() => void> = []
+    const waitSettled = () => new Promise<void>((resolve) => settledWaiters.push(resolve))
+    const manager = createBotsApi({
+      backend,
+      dataDir: () => dataDir,
+      initialSettings: baseAi,
+      initialAccess: 'full',
+      platform: 'win32',
+      emitEvent: (ev, payload) => {
+        if (ev === 'bots:event' && (payload as AppEvents['bots:event']).event.type === 'settled') {
+          for (const done of settledWaiters.splice(0)) done()
+        }
+      },
+    })
+    closeables.push(() => manager.shutdown())
+
+    const bot = await manager.api.create({ name: 'WinShellBot', instructions: 'Use shell.' })
+
+    // 1. Default win32 bot session enables powershell (never bash) alongside custom tools.
+    const turn1 = waitSettled()
+    await manager.api.prompt(bot.id, 'Turn 1')
+    await turn1
+    expect(recorded[0]!.tools).toContain('powershell')
+    expect(recorded[0]!.tools).not.toContain('bash')
+    expect(recorded[0]!.tools).toContain('remember')
+
+    // 2. Idle syncSettings switches bot session to bash immediately.
+    const bashAi: AiSettings = { ...baseAi, windowsShellTool: 'bash' }
+    await backend.syncSettings(bashAi)
+    await manager.syncSettings(bashAi)
+    const turn2 = waitSettled()
+    await manager.api.prompt(bot.id, 'Turn 2')
+    await turn2
+    expect(recorded[1]!.tools).toContain('bash')
+    expect(recorded[1]!.tools).not.toContain('powershell')
+
+    // 3. Mid-stream syncSettings defers switch back to powershell until settlement.
+    holdSlow = true
+    const slowStarted = new Promise<void>((resolve) => {
+      slowStartedResolve = resolve
+    })
+    const turn3 = waitSettled()
+    await manager.api.prompt(bot.id, 'SLOW_BOT_SHELL')
+    await slowStarted
+    expect(recorded[2]!.tools).toContain('bash')
+
+    const psAi: AiSettings = { ...baseAi, windowsShellTool: 'powershell' }
+    await backend.syncSettings(psAi)
+    await manager.syncSettings(psAi)
+
+    holdSlow = false
+    slowGate.release?.()
+    await turn3
+
+    const turn4 = waitSettled()
+    await manager.api.prompt(bot.id, 'Turn 4')
+    await turn4
+    expect(recorded[3]!.tools).toContain('powershell')
+    expect(recorded[3]!.tools).not.toContain('bash')
+
+    // 4. Bot in readonly mode never enables shell tools on syncSettings; switching to full activates updated tool.
+    await manager.api.setAccess(bot.id, 'readonly')
+    await backend.syncSettings(bashAi)
+    await manager.syncSettings(bashAi)
+    const turn5 = waitSettled()
+    await manager.api.prompt(bot.id, 'Readonly turn')
+    await turn5
+    expect(recorded[4]!.tools).not.toContain('bash')
+    expect(recorded[4]!.tools).not.toContain('powershell')
+
+    await manager.api.setAccess(bot.id, 'full')
+    const turn6 = waitSettled()
+    await manager.api.prompt(bot.id, 'Full again')
+    await turn6
+    expect(recorded[5]!.tools).toContain('bash')
+    expect(recorded[5]!.tools).not.toContain('powershell')
+  })
 })
