@@ -2,7 +2,8 @@ import { app as electronApp, BrowserWindow } from 'electron'
 import path from 'node:path'
 import * as core from '@opengit/core/git'
 import type { OpenGitApi, RepoApi } from '../shared/api'
-import type { AppSettings } from '../shared/types'
+import type { AppSettings, GitStatus } from '../shared/types'
+import { MIN_GIT_VERSION } from '../shared/gitStatus'
 import { LIVE_SERVER_PREFERRED_PORT } from '../shared/settings'
 import { createAiApi } from './ai'
 import { createAppApi } from './appApi'
@@ -36,7 +37,7 @@ import { broadcast, registerApi } from './rpc'
 import { recordActivityError, setExtendedActivityLog } from './activity'
 import { applyWindowTheme, applyZoom, loadSettings, saveSettings } from './settings'
 import { activeProfile, activeProfileDataDir, applyActiveIdentity, baseDataDir } from './profiles'
-import { detectGit, type GitInfo } from './tooling'
+import { detectGit } from './tooling'
 import { installMenu } from './menu'
 import { createDefaultUpdater, type UpdaterHandle } from './updater'
 import { logger } from './log'
@@ -60,19 +61,38 @@ export interface StartApiOptions {
  */
 export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle> {
   const repos = new RepoManager((repoPath, reason) => broadcast('repo:changed', { repoPath, reason }))
-  const git: GitInfo = { path: '', version: '' }
+  let gitStatus: GitStatus = { status: 'missing', path: '', version: '', minVersion: MIN_GIT_VERSION }
 
   /** Point the engine at the configured git executable. Hooks inherit its PATH. */
-  const configureGit = async (preferred: string): Promise<void> => {
-    const info = await detectGit(preferred)
-    git.path = info.path
-    git.version = info.version
-    core.setGitBinary(info.path)
-    core.setGitEnv({ PATH: process.env.PATH })
-    log.info('git configured', { preferred, path: info.path, version: info.version, PATH: process.env.PATH })
+  const configureGit = async (
+    preferred: string,
+    opts: { refreshPath?: boolean; broadcast?: boolean } = {},
+  ): Promise<GitStatus> => {
+    const next = await detectGit(preferred, { refreshPath: opts.refreshPath })
+    gitStatus = next
+    const engineBinary =
+      next.path ||
+      next.configuredPath ||
+      (process.env.OPENGIT_TEST_NO_SYSTEM_GIT === '1' ? '__opengit_missing_git__' : 'git')
+    core.setGitBinary(engineBinary)
+    const basePath = process.env.PATH ?? ''
+    let effectivePath = basePath
+    if (next.path && path.isAbsolute(next.path)) {
+      const binDir = path.dirname(next.path)
+      const dirs = basePath.split(path.delimiter).filter(Boolean)
+      if (!dirs.includes(binDir)) effectivePath = [binDir, ...dirs].join(path.delimiter)
+    }
+    core.setGitEnv({ PATH: effectivePath })
+    if (next.status === 'ok') {
+      log.info('git configured', { preferred, status: next.status, path: next.path, version: next.version, PATH: effectivePath })
+    } else {
+      log.warn('git unavailable or unsupported', { preferred, status: next.status, path: next.path, version: next.version, detail: next.detail, PATH: effectivePath })
+    }
+    if (opts.broadcast !== false) broadcast('git:status', next)
+    return next
   }
   const initialSettings = await loadSettings()
-  await configureGit(initialSettings.gitPath)
+  await configureGit(initialSettings.gitPath, { broadcast: false })
   // Native surfaces such as dialogs and scrollbars follow the chosen theme.
   applyWindowTheme(initialSettings.theme)
   // The identity of the profile the app runs in reaches git before anything commits: this copy's alone,
@@ -147,7 +167,8 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
   let botsRef: ReturnType<typeof createBotsApi> | null = null
   const app = createAppApi({
     repos,
-    git,
+    getGitStatus: () => gitStatus,
+    recheckGit: async () => configureGit((await loadSettings()).gitPath, { refreshPath: true, broadcast: true }),
     parentWindow: () => BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0] ?? null,
     onSettingsChanged: (settings: AppSettings) => {
       applyWindowTheme(settings.theme)
@@ -227,7 +248,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
       ...app,
       updateSettings: async (patch) => {
         const settings = await app.updateSettings(patch)
-        if (patch.gitPath !== undefined) await configureGit(patch.gitPath)
+        if (patch.gitPath !== undefined) await configureGit(settings.gitPath, { refreshPath: true, broadcast: true })
         if (patch.ai !== undefined) {
           await aiBackend.syncSettings(settings.ai)
           await chat.syncSettings(settings.ai)
@@ -241,7 +262,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     github,
     gitlab,
     azure,
-    bitbucket: createBitbucketApi({ gitPath: () => git.path }),
+    bitbucket: createBitbucketApi({ gitPath: () => gitStatus.path || 'git' }),
     jira,
     trello: createTrelloApi(),
     ai: (() => {

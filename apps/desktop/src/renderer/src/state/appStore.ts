@@ -5,14 +5,15 @@
 import { create } from 'zustand'
 import type { StoreApi } from 'zustand'
 import type { GitProgress } from '@opengit/core'
-import type { AppInfo, AppSettings, LiveServerInfo, OpenTabs, RecentRepo, RepoChangeReason, RepoInfo, SavedActiveTab, SavedAgentSession, UpdateState, Workspace } from '@shared/types'
+import type { AppInfo, AppSettings, GitStatus, LiveServerInfo, OpenTabs, RecentRepo, RepoChangeReason, RepoInfo, SavedActiveTab, SavedAgentSession, UpdateState, Workspace } from '@shared/types'
 import { parseOpenTabs, snapshotOpenTabs } from '@shared/openTabs'
 import { mergeSavedAgentSessions, pickSurvivingRepoStore, sameSessionPath } from '@shared/savedAgentSessions'
 import { DEFAULT_SETTINGS, liveServerInstanceKey, mergeSettings, normalizeRepoAliasKey, type SettingsPatch } from '@shared/settings'
 import type { DatabaseAlert } from '@shared/notifications'
 import { DEFAULT_PROFILE, type ProfileList } from '@shared/profiles'
 import { setGitHubHosts } from '@shared/github'
-import { api, errorMessage } from '@renderer/api/client'
+import { ApiError, api, errorMessage } from '@renderer/api/client'
+import { reportError, reportGitUnavailable } from '@renderer/state/run'
 import { setHighlightTheme } from '@renderer/components/diff/highlight'
 import { invalidateTracker } from '@renderer/state/forge'
 import { createRepoStore, isWorktreeTerminal, type RepoState } from '@renderer/state/repoStore'
@@ -78,6 +79,8 @@ export interface AppState {
   liveServers: Record<string, LiveServerInfo>
 
   bootstrap: () => Promise<void>
+  setGitStatus: (gitStatus: GitStatus) => void
+  recheckGit: () => Promise<GitStatus>
   receiveLiveServers: (servers: LiveServerInfo[]) => void
   setUpdateState: (updateState: UpdateState) => void
   /** Forget one paused saved agent session and update disk. */
@@ -181,6 +184,8 @@ export function flushSettingsSaves(): Promise<void> {
 let pendingSettingsSaves = 0
 /** Whether `bootstrap` has loaded saved agent sessions yet; nothing writes before then. */
 let agentSessionsBootstrapped = false
+/** True when tab restore was skipped because Git was unavailable at launch; prevents overwriting saved tabs. */
+let skippedTabRestoreForMissingGit = false
 /** Last JSON written for saved agent sessions, to skip redundant writes. */
 let writtenSavedSessions = ''
 /** Normalized repository paths currently being resolved via `api.repo.commonDirs`. */
@@ -262,6 +267,27 @@ export const useApp = create<AppState>()((set, get) => ({
 
   setUpdateState: (updateState) => set({ updateState }),
 
+  setGitStatus: (gitStatus) => {
+    if (gitStatus.status === 'ok') skippedTabRestoreForMissingGit = false
+    set((state) => {
+      if (!state.info) return state
+      return {
+        info: {
+          ...state.info,
+          git: gitStatus.version,
+          gitPath: gitStatus.path,
+          gitStatus,
+        },
+      }
+    })
+  },
+
+  recheckGit: async () => {
+    const status = await api.app.recheckGit()
+    get().setGitStatus(status)
+    return status
+  },
+
   bootstrap: async () => {
     const [info, settings, recentRepos, workspaces, favorites, profiles, launchPaths, openTabs, savedAgentSessions, runningChats, updateState, liveServersList, databaseAlerts] = await Promise.all([
       api.app.getInfo(),
@@ -282,12 +308,13 @@ export const useApp = create<AppState>()((set, get) => ({
     agentSessionsBootstrapped = true
     const liveServers: Record<string, LiveServerInfo> = {}
     for (const server of liveServersList) liveServers[liveServerInstanceKey(server.repoPath, server.root)] = server
+    const gitReady = info.gitStatus.status === 'ok'
     set({ info, settings, recentRepos, workspaces, favorites, profiles, savedAgentSessions, updateState, liveServers })
     useRunningChats.getState().hydrate(runningChats)
     for (const alert of databaseAlerts) notifyDatabaseAlert(alert)
     void useBots.getState().hydrate()
     void usePrompts.getState().hydrate()
-    if (Object.keys(settings.repoAliases).length > 0) void get().ensureRepoCommonDirs()
+    if (gitReady && Object.keys(settings.repoAliases).length > 0) void get().ensureRepoCommonDirs()
     void api.app.confirmUpdateStartup().catch(() => undefined)
     notifyInitialUpdateState(updateState)
 
@@ -296,6 +323,11 @@ export const useApp = create<AppState>()((set, get) => ({
     const fromLaunch = launchPaths.length > 0
     const targets = fromLaunch ? launchPaths : settings.reopenLastTabs ? saved.repoPaths : []
     const wantedActive = !fromLaunch && settings.reopenLastTabs ? saved.activeTab : null
+    if (!gitReady) {
+      skippedTabRestoreForMissingGit = targets.length > 0
+      return
+    }
+    skippedTabRestoreForMissingGit = false
     if (targets.length === 0) {
       if (settings.startInLaunchpad) set({ tabs: [LAUNCHPAD_TAB], activeTabId: LAUNCHPAD_TAB.id })
     } else {
@@ -414,6 +446,11 @@ export const useApp = create<AppState>()((set, get) => ({
   },
 
   openRepo: async (target, options = {}) => {
+    const gitStatus = get().info?.gitStatus
+    if (gitStatus && gitStatus.status !== 'ok') {
+      reportGitUnavailable(gitStatus, 'open a repository')
+      return null
+    }
     let info: RepoInfo | null
     try {
       info = await api.repo.inspect(target)
@@ -422,7 +459,11 @@ export const useApp = create<AppState>()((set, get) => ({
         return null
       }
     } catch (error) {
-      toast('error', 'Could not open the repository', errorMessage(error))
+      if (error instanceof ApiError && error.kind === 'GitNotFoundError') {
+        reportError(error, 'Opening the repository')
+      } else {
+        toast('error', 'Could not open the repository', errorMessage(error))
+      }
       return null
     }
 
@@ -478,6 +519,11 @@ export const useApp = create<AppState>()((set, get) => ({
   },
 
   openWorkspace: async (workspace) => {
+    const gitStatus = get().info?.gitStatus
+    if (gitStatus && gitStatus.status !== 'ok') {
+      reportGitUnavailable(gitStatus, 'open this workspace')
+      return
+    }
     for (const repoPath of workspace.repoPaths) {
       await get().openRepo(repoPath, { activate: false })
     }
@@ -742,6 +788,7 @@ export function bootstrapApp(): Promise<void> {
     let written = ''
     let lastActive: SavedActiveTab | null = null
     const persist = () => {
+      if (skippedTabRestoreForMissingGit && useApp.getState().info?.gitStatus.status !== 'ok') return
       const { tabs, activeTabId } = useApp.getState()
       const snapshot = snapshotOpenTabs(tabs, activeTabId, lastActive)
       lastActive = snapshot.activeTab

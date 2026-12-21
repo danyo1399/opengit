@@ -103,6 +103,7 @@ import type {
   PullRequestDetails,
   ForgeConnection,
   GitHubHost,
+  GitStatus,
   Issue,
   IssueDetails,
   IssueEditOptions,
@@ -162,6 +163,8 @@ export interface OpenTerminalOptions {
 
 export interface AppApi {
   getInfo(): Promise<AppInfo>
+  /** Re-probe the configured Git executable (refreshing PATH) and broadcast `git:status`. */
+  recheckGit(): Promise<GitStatus>
   /** Read a UTF-8 text file from disk; `binary` when it holds NUL bytes. Null when it cannot be read. */
   /** `encoding` reads the file as that encoding, where the one detected is not the one wanted. */
   readTextFile(path: string, options?: { maxBytes?: number; encoding?: TextEncoding }): Promise<FileContent | null>

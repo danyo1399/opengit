@@ -4,6 +4,8 @@
  */
 import type { RefSnapshot } from '@opengit/core'
 import type { StoreApi } from 'zustand'
+import { describeGitStatus } from '@shared/gitStatus'
+import type { GitStatus } from '@shared/types'
 import { ApiError, api, errorMessage } from '@renderer/api/client'
 import { toast } from '@renderer/state/uiStore'
 import { countLabel } from '@renderer/util/format'
@@ -21,6 +23,19 @@ export function errorDetail(error: unknown): string | undefined {
   return undefined
 }
 
+/** Show a clear error toast when a Git-dependent action is attempted while Git is unavailable or unsupported. */
+export function reportGitUnavailable(gitStatus: GitStatus, action?: string): void {
+  const description = describeGitStatus(gitStatus)
+  const title = action ? `${description.headline} — cannot ${action}` : description.headline
+  const recovery =
+    gitStatus.status === 'invalid-custom-path'
+      ? 'Open Preferences › Git to choose a valid Git executable or clear the custom path.'
+      : gitStatus.status === 'unsupported-version'
+        ? `Upgrade to Git ${gitStatus.minVersion} or newer, or choose a newer executable in Preferences › Git.`
+        : 'Install Git or configure the Git executable path in Preferences › Git.'
+  toast('error', title, description.detail ? `${description.detail}\n\n${recovery}` : recovery)
+}
+
 /** Report a failed operation as an error toast; `title` names the operation. */
 export function reportError(error: unknown, title: string): void {
   log.warn('operation', `${title} failed`, { error: plainError(error) })
@@ -30,6 +45,11 @@ export function reportError(error: unknown, title: string): void {
   const detail = errorDetail(error)
   // A one-line reason is the message itself: errorDetail leaves it out, but the toast still needs it.
   const multiLine = error instanceof Error && error.message.includes('\n') ? error.message : errorMessage(error) || undefined
+  if (error instanceof ApiError && error.kind === 'GitNotFoundError') {
+    toast('error', `${title} failed: Git was not found`, 'Install Git or configure the Git executable path in Preferences › Git.')
+    void api.app.recheckGit().catch(() => undefined)
+    return
+  }
   // Git's own wording here is long and technical; what it means is that the sign-in was refused.
   if (error instanceof ApiError && error.kind === 'AuthError') {
     // Where the app knows what went wrong (a token GitHub revoked, say), that is said in place of the general advice.

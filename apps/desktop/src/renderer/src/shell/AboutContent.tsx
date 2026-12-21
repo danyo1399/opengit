@@ -25,6 +25,7 @@ function InfoTable({ rows, testId }: { rows: { label: string; value: string }[];
 
 /** Shared application and system information panel with clipboard copy and bug report actions. */
 export function AboutContent({ info }: { info: AppInfo }) {
+  const liveInfo = useApp((state) => state.info) ?? info
   const theme = useApp((state) => state.settings.theme)
   const zoom = useApp((state) => state.settings.zoom)
   const [copied, setCopied] = useState(false)
@@ -39,9 +40,9 @@ export function AboutContent({ info }: { info: AppInfo }) {
   }, [])
 
   const context = { theme, zoom }
-  const sections = buildAboutSections(info, context)
-  const clipboardText = formatAboutClipboardText(info, context)
-  const bugReportUrl = buildBugReportUrl(info, context)
+  const sections = buildAboutSections(liveInfo, context)
+  const clipboardText = formatAboutClipboardText(liveInfo, context)
+  const bugReportUrl = buildBugReportUrl(liveInfo, context)
 
   const handleCopy = async () => {
     try {

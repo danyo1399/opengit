@@ -5,7 +5,7 @@ import path from 'node:path'
 import type { AppApi } from '../shared/api'
 import { parseOpenTabs } from '../shared/openTabs'
 import { parseSavedAgentSessions } from '../shared/savedAgentSessions'
-import type { AppInfo, AppSettings, Gallery, OpenTabs, RecentRepo, SavedAgentSession, TextEditCommand, UpdateState, Workspace, WorktreeEntry } from '../shared/types'
+import type { AppInfo, AppSettings, Gallery, GitStatus, OpenTabs, RecentRepo, SavedAgentSession, TextEditCommand, UpdateState, Workspace, WorktreeEntry } from '../shared/types'
 import { decodeText, detectEncoding, encodeText, type FileContent, type TextEncoding } from '@opengit/core'
 import { imageMimeType } from './git'
 import { listenForLinks } from './links'
@@ -42,7 +42,8 @@ const MAX_PREVIEW_IMAGE_BYTES = 32 * 1024 * 1024
 
 export interface AppApiContext {
   repos: RepoManager
-  git: { path: string; version: string }
+  getGitStatus: () => GitStatus
+  recheckGit: () => Promise<GitStatus>
   /** The window a dialog should attach to. */
   parentWindow: () => BrowserWindow | null
   onSettingsChanged: (settings: AppSettings) => void
@@ -104,6 +105,7 @@ export function createAppApi(context: AppApiContext): AppApi {
         fileExists: existsSync,
       })
       const locale = app.getLocale?.() || ''
+      const gitStatus = context.getGitStatus()
       return {
         appName: appName(),
         version: appVersion(),
@@ -111,8 +113,9 @@ export function createAppApi(context: AppApiContext): AppApi {
         node: process.versions.node ?? '',
         chrome: process.versions.chrome ?? '',
         v8: process.versions.v8 ?? '',
-        git: context.git.version,
-        gitPath: context.git.path,
+        git: gitStatus.version,
+        gitPath: gitStatus.path,
+        gitStatus,
         // Everything that is not macOS or Windows is handled like Linux.
         platform: process.platform === 'darwin' || process.platform === 'win32' ? process.platform : 'linux',
         installKind,
@@ -123,6 +126,8 @@ export function createAppApi(context: AppApiContext): AppApi {
         gallery: process.env.OPENGIT_GALLERY as Gallery | undefined,
       }
     },
+
+    recheckGit: () => context.recheckGit(),
 
     /** Read a text file, cutting it off at `maxBytes` so huge files stay responsive. */
     async readTextFile(file: string, options: { maxBytes?: number; encoding?: TextEncoding } = {}): Promise<FileContent | null> {

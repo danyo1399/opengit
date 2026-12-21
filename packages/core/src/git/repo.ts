@@ -96,6 +96,11 @@ export function setGitBinary(bin: string): void {
   gitBinary = bin
 }
 
+/** Return the currently configured git executable path or command name. */
+export function getGitBinary(): string {
+  return gitBinary
+}
+
 /**
  * Environment defaults for every command; `undefined` removes a variable.
  * Read when each command runs, so a change reaches repositories opened before it.
@@ -131,6 +136,41 @@ export class GitError extends Error {
       cwd: this.cwd,
     }
   }
+}
+
+export class GitNotFoundError extends GitError {
+  override name = 'GitNotFoundError'
+
+  constructor(
+    readonly binary: string,
+    args: string[],
+    cwd: string,
+    readonly code?: string,
+    detail?: string,
+  ) {
+    const message =
+      code === 'EACCES'
+        ? `Git executable "${binary}" is not executable (permission denied).`
+        : `Git executable "${binary}" could not be found. Install Git or configure its path in Preferences › Git.`
+    super(message, args, null, '', detail ?? '', cwd)
+  }
+
+  override toJSON(): Record<string, unknown> {
+    return {
+      ...super.toJSON(),
+      binary: this.binary,
+      code: this.code,
+    }
+  }
+}
+
+function spawnBinaryError(error: unknown, exitCode: number | null): NodeJS.ErrnoException | null {
+  if (!error || typeof error !== 'object') return null
+  // A process that actually ran and exited has a non-negative exit code; Node reports
+  // spawn failures with `exitCode === null` or a negative libuv errno (e.g. -2, -13).
+  if (exitCode !== null && exitCode >= 0) return null
+  const errno = error as NodeJS.ErrnoException
+  return errno.code === 'ENOENT' || errno.code === 'EACCES' ? errno : null
 }
 
 export interface OpenRepoOptions {
@@ -300,6 +340,32 @@ async function execute(
             error: error?.message ?? '',
           })
         }
+        const spawnErr = spawnBinaryError(error, child.exitCode)
+        if (spawnErr) {
+          void fs
+            .stat(cwd)
+            .then((stat) => stat.isDirectory())
+            .catch(() => false)
+            .then((cwdExists) => {
+              if (cwdExists) {
+                reject(new GitNotFoundError(gitBinary, args, cwd, spawnErr.code, spawnErr.message))
+              } else if (options.allowFailure) {
+                resolve(result)
+              } else {
+                reject(
+                  new GitError(
+                    (result.stderr || result.stdout || '').trim() || error?.message || `git exited with code ${result.exitCode}`,
+                    args,
+                    result.exitCode,
+                    result.stdout,
+                    result.stderr,
+                    cwd,
+                  ),
+                )
+              }
+            })
+          return
+        }
         if (failed && !options.allowFailure) {
           reject(
             new GitError(
@@ -337,9 +403,10 @@ export async function openRepo(
   dir: string,
   options: OpenRepoOptions = {},
 ): Promise<Repo | null> {
+  if (!(await fs.stat(dir).catch(() => null))?.isDirectory()) return null
   const env = buildEnv(baseEnv, options.env)
   const probe = (args: string[]): Promise<{ code: number; out: string }> =>
-    new Promise((resolve) => {
+    new Promise((resolve, reject) => {
       const started = Date.now()
       const child = execFile(
         gitBinary,
@@ -359,7 +426,12 @@ export async function openRepo(
             inputBytes: 0,
             error: error?.message ?? '',
           })
-          resolve({ code: error ? 1 : 0, out: stdout.trim() })
+          const spawnErr = spawnBinaryError(error, child.exitCode)
+          if (spawnErr) {
+            reject(new GitNotFoundError(gitBinary, args, dir, spawnErr.code, spawnErr.message))
+            return
+          }
+          resolve({ code: error ? (child.exitCode ?? 1) : 0, out: stdout.trim() })
         },
       )
       child.stdin?.on('error', () => undefined)

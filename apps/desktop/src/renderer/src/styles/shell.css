@@ -1368,3 +1368,100 @@
   line-height: 1.5;
   white-space: pre-wrap;
 }
+
+/* Git prerequisite banner */
+.og-git-banner {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+  font-size: var(--font-size-ui);
+}
+
+.og-git-banner--error {
+  background: var(--danger-soft);
+  border-bottom-color: var(--danger);
+}
+
+.og-git-banner--warning {
+  background: rgba(224, 168, 66, 0.14);
+  border-bottom-color: var(--warning);
+}
+
+.og-git-banner__main {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+}
+
+.og-git-banner__icon {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  margin-top: 2px;
+}
+
+.og-git-banner--error .og-git-banner__icon {
+  color: var(--danger);
+}
+
+.og-git-banner--warning .og-git-banner__icon {
+  color: var(--warning);
+}
+
+.og-git-banner__text {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.og-git-banner__title {
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.og-git-banner__detail {
+  color: var(--text-muted);
+  font-size: var(--font-size-sm);
+  line-height: 1.4;
+}
+
+.og-git-banner__guidance {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-top: 2px;
+}
+
+.og-git-banner__download {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: var(--font-size-sm);
+}
+
+.og-git-banner__cmd {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 2px 1px 8px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius);
+  background: var(--bg-input);
+  font-size: var(--font-size-xs);
+  color: var(--text);
+}
+
+.og-git-banner__actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+}

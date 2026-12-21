@@ -465,6 +465,30 @@ export interface SystemInfo {
   desktop?: string
 }
 
+export type GitStatusKind = 'ok' | 'missing' | 'invalid-custom-path' | 'unsupported-version' | 'error'
+
+export interface ParsedGitVersion {
+  major: number
+  minor: number
+  patch: number
+}
+
+export interface GitStatus {
+  status: GitStatusKind
+  /** Resolved executable path when available; empty when unresolved. */
+  path: string
+  /** Configured custom `gitPath` setting, if any. */
+  configuredPath?: string
+  /** Raw `git --version` output when available; empty otherwise. */
+  version: string
+  /** Parsed semantic version from `git --version` output. */
+  parsedVersion?: ParsedGitVersion
+  /** Minimum supported Git version required by opengit (e.g. `'2.31.0'`). */
+  minVersion: string
+  /** Optional diagnostic detail (e.g. stderr, missing macOS Xcode CLT, or invalid custom path reason). */
+  detail?: string
+}
+
 export interface AppInfo {
   appName?: string
   version: string
@@ -474,6 +498,7 @@ export interface AppInfo {
   v8: string
   git: string
   gitPath: string
+  gitStatus: GitStatus
   platform: Platform
   installKind: string
   locale: string
@@ -1053,6 +1078,7 @@ export type RepoChangeReason = 'refs' | 'head' | 'index' | 'worktree' | 'operati
 
 export interface AppEvents {
   'repo:changed': { repoPath: string; reason: RepoChangeReason }
+  'git:status': GitStatus
   'git:progress': { repoPath: string; progress: GitProgress }
   'op:busy': { repoPath: string; busy: boolean; label: string }
   /** A line was added to the activity log. */

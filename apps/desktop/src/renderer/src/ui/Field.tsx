@@ -18,6 +18,7 @@ import { cx } from '@renderer/util/cx'
 export interface PickOption {
   kind: 'directory' | 'file'
   title?: string
+  filters?: { name: string; extensions: string[] }[]
   onPicked: (path: string) => void
 }
 
@@ -56,7 +57,7 @@ export function TextField({ label, hint, error, mono, pick, className, id, ...re
               const chosen =
                 pick.kind === 'directory'
                   ? await api.app.pickDirectory({ title: pick.title })
-                  : await api.app.pickFile({ title: pick.title })
+                  : await api.app.pickFile({ title: pick.title, filters: pick.filters })
               if (chosen) pick.onPicked(chosen)
             }}
           >

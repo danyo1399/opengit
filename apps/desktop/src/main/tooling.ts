@@ -4,8 +4,11 @@ import { promises as fs } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { AGENTS, shellQuote } from '../shared/agents'
+import { MIN_GIT_VERSION, compareGitVersion, formatParsedGitVersion, isSupportedGitVersion, parseGitVersion } from '../shared/gitStatus'
 import { CUSTOM_TERMINAL, renderCustomTerminalArgs } from '../shared/terminals'
-import type { AgentInfo, CustomTerminalConfig, EditorInfo, TerminalInfo } from '../shared/types'
+import type { AgentInfo, CustomTerminalConfig, EditorInfo, GitStatus, TerminalInfo } from '../shared/types'
+
+export { MIN_GIT_VERSION, compareGitVersion, isSupportedGitVersion, parseGitVersion }
 
 /**
  * GUI apps inherit a minimal PATH. These directories cover the usual install
@@ -56,8 +59,11 @@ function resolveShellPath(): Promise<string> {
   })
 }
 
-/** PATH used to locate git, gh, terminals and editors. Resolved once. */
-export function getSearchPath(): Promise<string> {
+/** PATH used to locate git, gh, terminals and editors. Resolved once unless `refresh` is set. */
+export function getSearchPath(options?: { refresh?: boolean }): Promise<string> {
+  if (options?.refresh) {
+    searchPathPromise = null
+  }
   if (!searchPathPromise) {
     searchPathPromise = resolveShellPath()
       .then(augmentPath)
@@ -66,15 +72,25 @@ export function getSearchPath(): Promise<string> {
   return searchPathPromise
 }
 
+export interface GitVersionProbeResult {
+  ok: boolean
+  stdout: string
+  stderr: string
+  errorCode?: string
+  errorMessage?: string
+}
+
 export interface ToolingEnv {
   platform: NodeJS.Platform
   env: NodeJS.ProcessEnv
   homeDir: string
-  searchPath: () => Promise<string>
+  searchPath: (options?: { refresh?: boolean }) => Promise<string>
   isFile: (filePath: string) => Promise<boolean>
   isExecutable: (filePath: string) => Promise<boolean>
   exists: (targetPath: string) => Promise<boolean>
   readDir: (dirPath: string) => Promise<string[]>
+  execGitVersion?: (bin: string) => Promise<GitVersionProbeResult>
+  hasMacXcodeClt?: () => Promise<boolean>
 }
 
 export interface EditorLaunch {
@@ -131,21 +147,35 @@ export const defaultToolingEnv: ToolingEnv = {
   readDir: (dirPath) => fs.readdir(dirPath).catch(() => []),
 }
 
-async function findExecutableIn(name: string, env: ToolingEnv): Promise<string | null> {
+async function findAllExecutablesIn(name: string, env: ToolingEnv, options?: { refreshPath?: boolean }): Promise<string[]> {
   const isWin = env.platform === 'win32'
   const p = isWin ? path.win32 : path.posix
   const delim = isWin ? ';' : ':'
   const check = isWin ? env.isFile : env.isExecutable
-  if (p.isAbsolute(name)) return (await check(name)) ? name : null
+  if (p.isAbsolute(name)) return (await check(name)) ? [name] : []
   const suffixes = isWin ? ['', '.exe', '.cmd', '.bat'] : ['']
-  for (const dir of (await env.searchPath()).split(delim)) {
+  const found: string[] = []
+  const seen = new Set<string>()
+  const add = (file: string): void => {
+    const key = isWin ? file.toLowerCase() : file
+    if (!seen.has(key)) {
+      seen.add(key)
+      found.push(file)
+    }
+  }
+  for (const dir of (await env.searchPath({ refresh: options?.refreshPath })).split(delim)) {
     if (!dir) continue
     for (const suffix of suffixes) {
       const file = p.join(dir, `${name}${suffix}`)
-      if (await check(file)) return file
+      if (await check(file)) add(file)
     }
   }
-  return null
+  return found
+}
+
+async function findExecutableIn(name: string, env: ToolingEnv, options?: { refreshPath?: boolean }): Promise<string | null> {
+  const matches = await findAllExecutablesIn(name, env, options)
+  return matches[0] ?? null
 }
 
 /** Absolute path of an executable, or null when it is not installed. */
@@ -204,27 +234,194 @@ export async function listAgents(): Promise<AgentInfo[]> {
 // Git
 // ---------------------------------------------------------------------------
 
-export interface GitInfo {
-  path: string
-  version: string
-}
-
-/** Locate the git executable to use, preferring an explicit setting over what is on PATH. */
-export async function detectGit(preferred: string): Promise<GitInfo> {
-  process.env.PATH = await getSearchPath()
-  const found = preferred
-    ? ((await findExecutable(preferred)) ?? (await findExecutable('git')))
-    : await findExecutable('git')
-  const bin = found ?? 'git'
-  return { path: bin, version: await gitVersion(bin) }
-}
-
-function gitVersion(bin: string): Promise<string> {
+function defaultExecGitVersion(bin: string): Promise<GitVersionProbeResult> {
   return new Promise((resolve) => {
-    execFile(bin, ['--version'], { encoding: 'utf8', timeout: 5000, windowsHide: true }, (error, stdout) =>
-      resolve(error ? '' : stdout.trim()),
+    execFile(
+      bin,
+      ['--version'],
+      { encoding: 'utf8', timeout: 5000, windowsHide: true, env: { ...process.env, LC_ALL: 'C' } },
+      (error, stdout, stderr) => {
+        const errno = error as NodeJS.ErrnoException | null
+        resolve({
+          ok: !error,
+          stdout: stdout ?? '',
+          stderr: stderr ?? '',
+          ...(errno?.code !== undefined ? { errorCode: String(errno.code) } : {}),
+          ...(error?.message ? { errorMessage: error.message } : {}),
+        })
+      },
     ).stdin?.end()
   })
+}
+
+function defaultHasMacXcodeClt(env: ToolingEnv): Promise<boolean> {
+  return new Promise((resolve) => {
+    execFile('/usr/bin/xcode-select', ['-p'], { encoding: 'utf8', timeout: 3000, windowsHide: true }, (error, stdout) => {
+      const devDir = (stdout ?? '').trim()
+      if (error || !devDir) {
+        resolve(false)
+        return
+      }
+      void env.exists(devDir).then(resolve, () => resolve(false))
+    }).stdin?.end()
+  })
+}
+
+/**
+ * Locate and validate the Git executable to use, preferring an explicit `preferred`
+ * setting without silently falling back when it is invalid.
+ */
+export async function detectGit(
+  preferred: string,
+  options: { refreshPath?: boolean } = {},
+  env: ToolingEnv = defaultToolingEnv,
+): Promise<GitStatus> {
+  if (env === defaultToolingEnv) {
+    process.env.PATH = await env.searchPath({ refresh: options.refreshPath })
+  }
+
+  let macCltCache: boolean | null = null
+  const checkMacClt = async (): Promise<boolean> => {
+    if (macCltCache === null) {
+      macCltCache = await (env.hasMacXcodeClt ?? (() => defaultHasMacXcodeClt(env)))()
+    }
+    return macCltCache
+  }
+
+  const probeGitBinary = async (bin: string, configuredPath?: string): Promise<GitStatus> => {
+    if (env.platform === 'darwin' && bin === '/usr/bin/git' && !(await checkMacClt())) {
+      const detail = 'macOS Xcode Command Line Tools are not installed (found /usr/bin/git stub).'
+      return configuredPath
+        ? { status: 'invalid-custom-path', path: '', configuredPath, version: '', minVersion: MIN_GIT_VERSION, detail }
+        : { status: 'missing', path: '', version: '', minVersion: MIN_GIT_VERSION, detail }
+    }
+
+    const res = await (env.execGitVersion ?? defaultExecGitVersion)(bin)
+    if (!res.ok) {
+      const reason = res.stderr.trim() || res.stdout.trim() || res.errorMessage || 'Failed to execute --version.'
+      return configuredPath
+        ? {
+            status: 'invalid-custom-path',
+            path: '',
+            configuredPath,
+            version: '',
+            minVersion: MIN_GIT_VERSION,
+            detail: `Running "${configuredPath} --version" failed: ${reason}`,
+          }
+        : {
+            status: 'error',
+            path: bin,
+            version: '',
+            minVersion: MIN_GIT_VERSION,
+            detail: `Running "${bin} --version" failed: ${reason}`,
+          }
+    }
+
+    const firstLine = res.stdout.trim().split(/\r?\n/)[0]?.trim() ?? ''
+    const parsed = parseGitVersion(firstLine)
+    if (!parsed) {
+      const detail = firstLine
+        ? `Unexpected output from "${bin} --version": ${firstLine}`
+        : `"${bin} --version" returned no version information.`
+      return configuredPath
+        ? { status: 'invalid-custom-path', path: '', configuredPath, version: firstLine, minVersion: MIN_GIT_VERSION, detail }
+        : { status: 'error', path: bin, version: firstLine, minVersion: MIN_GIT_VERSION, detail }
+    }
+
+    if (!isSupportedGitVersion(parsed)) {
+      return {
+        status: 'unsupported-version',
+        path: bin,
+        ...(configuredPath ? { configuredPath } : {}),
+        version: firstLine,
+        parsedVersion: parsed,
+        minVersion: MIN_GIT_VERSION,
+        detail: `Git ${formatParsedGitVersion(parsed)} is older than the minimum supported version ${MIN_GIT_VERSION}.`,
+      }
+    }
+
+    return {
+      status: 'ok',
+      path: bin,
+      ...(configuredPath ? { configuredPath } : {}),
+      version: firstLine,
+      parsedVersion: parsed,
+      minVersion: MIN_GIT_VERSION,
+    }
+  }
+
+  const configured = preferred.trim()
+  if (configured) {
+    const found = await findExecutableIn(configured, env, options)
+    if (!found) {
+      const isWin = env.platform === 'win32'
+      const p = isWin ? path.win32 : path.posix
+      let detail = `"${configured}" does not exist or could not be found.`
+      if (p.isAbsolute(configured)) {
+        if (await env.isFile(configured)) {
+          detail = `"${configured}" is not executable.`
+        } else if (await env.exists(configured)) {
+          detail = `"${configured}" is not an executable file.`
+        }
+      }
+      return {
+        status: 'invalid-custom-path',
+        path: '',
+        configuredPath: configured,
+        version: '',
+        minVersion: MIN_GIT_VERSION,
+        detail,
+      }
+    }
+    return probeGitBinary(found, configured)
+  }
+
+  if (env.env.OPENGIT_TEST_NO_SYSTEM_GIT === '1') {
+    return {
+      status: 'missing',
+      path: '',
+      version: '',
+      minVersion: MIN_GIT_VERSION,
+      detail: 'Git was not found on PATH.',
+    }
+  }
+
+  const isWin = env.platform === 'win32'
+  const candidates = await findAllExecutablesIn('git', env, options)
+  const seen = new Set(candidates.map((item) => (isWin ? item.toLowerCase() : item)))
+
+  if (isWin) {
+    const winCandidates = [
+      ...winPrograms(env.env, ['Git'], ['cmd\\git.exe']),
+      ...winPrograms(env.env, ['Git'], ['bin\\git.exe']),
+    ]
+    for (const candidate of winCandidates) {
+      const key = candidate.toLowerCase()
+      if (!seen.has(key) && (await env.isFile(candidate))) {
+        seen.add(key)
+        candidates.push(candidate)
+      }
+    }
+  }
+
+  let sawMacCltStub = false
+  for (const candidate of candidates) {
+    if (env.platform === 'darwin' && candidate === '/usr/bin/git' && !(await checkMacClt())) {
+      sawMacCltStub = true
+      continue
+    }
+    return probeGitBinary(candidate)
+  }
+
+  return {
+    status: 'missing',
+    path: '',
+    version: '',
+    minVersion: MIN_GIT_VERSION,
+    detail: sawMacCltStub
+      ? 'macOS Xcode Command Line Tools are not installed (found /usr/bin/git stub).'
+      : 'Git was not found on PATH or in standard installation locations.',
+  }
 }
 
 // ---------------------------------------------------------------------------

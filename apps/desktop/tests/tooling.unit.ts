@@ -7,13 +7,19 @@ import {
   appleScriptString,
   buildPosixLaunchScript,
   buildWindowsLaunchScript,
+  compareGitVersion,
+  detectGit,
+  isSupportedGitVersion,
   listEditors,
   listTerminals,
+  parseGitVersion,
   resolveEditorLaunch,
   resolveTerminalLaunch,
   winBatchCommandLine,
+  type GitVersionProbeResult,
   type ToolingEnv,
 } from '../src/main/tooling'
+import { describeGitStatus, gitInstallGuidance } from '../src/shared/gitStatus'
 import { renderCustomTerminalArgs, splitCommandArgs } from '../src/shared/terminals'
 
 function fakeEnv(
@@ -22,10 +28,13 @@ function fakeEnv(
     env?: NodeJS.ProcessEnv
     homeDir?: string
     searchPath?: string
+    onSearchPath?: (options?: { refresh?: boolean }) => void
     files?: readonly string[]
     executables?: readonly string[]
     dirs?: readonly string[]
     dirEntries?: Record<string, string[]>
+    execGitVersion?: (bin: string) => Promise<GitVersionProbeResult>
+    hasMacXcodeClt?: () => Promise<boolean>
   } = {},
 ): ToolingEnv {
   const files = new Set(options.files ?? [])
@@ -36,11 +45,16 @@ function fakeEnv(
     platform,
     env: options.env ?? {},
     homeDir: options.homeDir ?? (platform === 'win32' ? 'C:\\Users\\ada' : '/home/ada'),
-    searchPath: async () => options.searchPath ?? '',
+    searchPath: async (opts) => {
+      options.onSearchPath?.(opts)
+      return options.searchPath ?? ''
+    },
     isFile: async (p) => files.has(p) || executables.has(p),
     isExecutable: async (p) => executables.has(p),
     exists: async (p) => files.has(p) || executables.has(p) || dirs.has(p),
     readDir: async (p) => dirEntries[p] ?? [],
+    ...(options.execGitVersion ? { execGitVersion: options.execGitVersion } : {}),
+    ...(options.hasMacXcodeClt ? { hasMacXcodeClt: options.hasMacXcodeClt } : {}),
   }
 }
 
@@ -494,5 +508,211 @@ describe('tooling terminal detection and launching', () => {
         rmSync(dir, { recursive: true, force: true })
       }
     })
+  })
+})
+
+describe('Git prerequisite detection', () => {
+  it('parses standard and vendor-suffixed git --version outputs', () => {
+    expect(parseGitVersion('git version 2.47.1')).toEqual({ major: 2, minor: 47, patch: 1 })
+    expect(parseGitVersion('git version 2.47.1.windows.1')).toEqual({ major: 2, minor: 47, patch: 1 })
+    expect(parseGitVersion('git version 2.39.5 (Apple Git-154)')).toEqual({ major: 2, minor: 39, patch: 5 })
+    expect(parseGitVersion('git version 2.31.0.vfs.0.0')).toEqual({ major: 2, minor: 31, patch: 0 })
+    expect(parseGitVersion('git version 2.43')).toEqual({ major: 2, minor: 43, patch: 0 })
+    expect(parseGitVersion('not git at all')).toBeNull()
+    expect(parseGitVersion('')).toBeNull()
+
+    expect(isSupportedGitVersion({ major: 2, minor: 30, patch: 9 })).toBe(false)
+    expect(isSupportedGitVersion({ major: 2, minor: 31, patch: 0 })).toBe(true)
+    expect(isSupportedGitVersion({ major: 2, minor: 37, patch: 5 })).toBe(true)
+    expect(compareGitVersion({ major: 2, minor: 31, patch: 0 }, { major: 2, minor: 31, patch: 0 })).toBe(0)
+  })
+
+  it('detects git on PATH across platforms and forwards refreshPath', async () => {
+    const refreshCalls: Array<boolean | undefined> = []
+    const env = fakeEnv('linux', {
+      searchPath: '/usr/local/bin:/usr/bin',
+      executables: ['/usr/local/bin/git'],
+      onSearchPath: (opts) => refreshCalls.push(opts?.refresh),
+      execGitVersion: async (bin) => {
+        expect(bin).toBe('/usr/local/bin/git')
+        return { ok: true, stdout: 'git version 2.45.2\n', stderr: '' }
+      },
+    })
+
+    const status = await detectGit('', { refreshPath: true }, env)
+    expect(refreshCalls).toEqual([true])
+    expect(status).toEqual({
+      status: 'ok',
+      path: '/usr/local/bin/git',
+      version: 'git version 2.45.2',
+      parsedVersion: { major: 2, minor: 45, patch: 2 },
+      minVersion: '2.31.0',
+    })
+  })
+
+  it('discovers Git for Windows in standard install directories when absent from PATH', async () => {
+    const cases = [
+      'C:\\Program Files\\Git\\cmd\\git.exe',
+      'C:\\Program Files (x86)\\Git\\cmd\\git.exe',
+      'C:\\Users\\ada\\AppData\\Local\\Programs\\Git\\cmd\\git.exe',
+      'C:\\Program Files\\Git\\bin\\git.exe',
+    ]
+    for (const candidate of cases) {
+      const env = fakeEnv('win32', {
+        env: {
+          ProgramFiles: 'C:\\Program Files',
+          'ProgramFiles(x86)': 'C:\\Program Files (x86)',
+          LOCALAPPDATA: 'C:\\Users\\ada\\AppData\\Local',
+        },
+        searchPath: 'C:\\Windows\\System32',
+        files: [candidate],
+        execGitVersion: async () => ({ ok: true, stdout: 'git version 2.47.1.windows.1\n', stderr: '' }),
+      })
+      const status = await detectGit('', {}, env)
+      expect(status).toMatchObject({
+        status: 'ok',
+        path: candidate,
+        version: 'git version 2.47.1.windows.1',
+        parsedVersion: { major: 2, minor: 47, patch: 1 },
+      })
+    }
+  })
+
+  it('reports missing when git is nowhere on PATH or standard directories', async () => {
+    const env = fakeEnv('linux', { searchPath: '/usr/bin:/bin' })
+    const status = await detectGit('', {}, env)
+    expect(status.status).toBe('missing')
+    expect(status.path).toBe('')
+    expect(status.minVersion).toBe('2.31.0')
+  })
+
+  it('reports invalid-custom-path without falling back to system git', async () => {
+    const missingEnv = fakeEnv('linux', {
+      searchPath: '/usr/bin',
+      executables: ['/usr/bin/git'],
+      execGitVersion: async () => ({ ok: true, stdout: 'git version 2.47.0\n', stderr: '' }),
+    })
+    const missingCustom = await detectGit('/opt/bad/git', {}, missingEnv)
+    expect(missingCustom.status).toBe('invalid-custom-path')
+    expect(missingCustom.configuredPath).toBe('/opt/bad/git')
+    expect(missingCustom.path).toBe('')
+
+    const nonExecEnv = fakeEnv('linux', {
+      files: ['/opt/not-exec/git'],
+    })
+    const nonExec = await detectGit('/opt/not-exec/git', {}, nonExecEnv)
+    expect(nonExec.status).toBe('invalid-custom-path')
+    expect(nonExec.detail).toContain('not executable')
+
+    const failingEnv = fakeEnv('linux', {
+      executables: ['/opt/broken/git'],
+      execGitVersion: async () => ({ ok: false, stdout: '', stderr: 'libcurl missing' }),
+    })
+    const failing = await detectGit('/opt/broken/git', {}, failingEnv)
+    expect(failing.status).toBe('invalid-custom-path')
+    expect(failing.detail).toContain('libcurl missing')
+
+    const notGitEnv = fakeEnv('linux', {
+      executables: ['/opt/fake/git'],
+      execGitVersion: async () => ({ ok: true, stdout: 'hello world\n', stderr: '' }),
+    })
+    const notGit = await detectGit('/opt/fake/git', {}, notGitEnv)
+    expect(notGit.status).toBe('invalid-custom-path')
+    expect(notGit.detail).toContain('Unexpected output')
+  })
+
+  it('skips macOS /usr/bin/git stub without invoking it when Xcode CLT is missing', async () => {
+    const called: string[] = []
+    const stubOnlyEnv = fakeEnv('darwin', {
+      searchPath: '/usr/bin:/bin',
+      executables: ['/usr/bin/git'],
+      hasMacXcodeClt: async () => false,
+      execGitVersion: async (bin) => {
+        called.push(bin)
+        return { ok: true, stdout: 'git version 2.39.5 (Apple Git-154)\n', stderr: '' }
+      },
+    })
+    const missing = await detectGit('', {}, stubOnlyEnv)
+    expect(called).toEqual([])
+    expect(missing.status).toBe('missing')
+    expect(missing.detail).toContain('Xcode Command Line Tools')
+
+    // When Homebrew git is also installed, skip the stub and use Homebrew git.
+    const homebrewEnv = fakeEnv('darwin', {
+      searchPath: '/usr/bin:/opt/homebrew/bin',
+      executables: ['/usr/bin/git', '/opt/homebrew/bin/git'],
+      hasMacXcodeClt: async () => false,
+      execGitVersion: async (bin) => {
+        called.push(bin)
+        return { ok: true, stdout: 'git version 2.47.0\n', stderr: '' }
+      },
+    })
+    const brewStatus = await detectGit('', {}, homebrewEnv)
+    expect(called).toEqual(['/opt/homebrew/bin/git'])
+    expect(brewStatus.status).toBe('ok')
+    expect(brewStatus.path).toBe('/opt/homebrew/bin/git')
+
+    // Explicit /usr/bin/git with no CLT reports invalid-custom-path without executing it.
+    called.length = 0
+    const explicitStub = await detectGit('/usr/bin/git', {}, stubOnlyEnv)
+    expect(called).toEqual([])
+    expect(explicitStub.status).toBe('invalid-custom-path')
+
+    // With CLT installed, /usr/bin/git succeeds normally.
+    const cltEnv = fakeEnv('darwin', {
+      searchPath: '/usr/bin',
+      executables: ['/usr/bin/git'],
+      hasMacXcodeClt: async () => true,
+      execGitVersion: async () => ({ ok: true, stdout: 'git version 2.39.5 (Apple Git-154)\n', stderr: '' }),
+    })
+    const okStatus = await detectGit('', {}, cltEnv)
+    expect(okStatus).toMatchObject({
+      status: 'ok',
+      path: '/usr/bin/git',
+      version: 'git version 2.39.5 (Apple Git-154)',
+      parsedVersion: { major: 2, minor: 39, patch: 5 },
+    })
+  })
+
+  it('flags versions below 2.31.0 as unsupported-version and accepts 2.31–2.37 silently', async () => {
+    const oldEnv = fakeEnv('linux', {
+      searchPath: '/usr/bin',
+      executables: ['/usr/bin/git'],
+      execGitVersion: async () => ({ ok: true, stdout: 'git version 2.25.1\n', stderr: '' }),
+    })
+    const oldStatus = await detectGit('', {}, oldEnv)
+    expect(oldStatus).toMatchObject({
+      status: 'unsupported-version',
+      path: '/usr/bin/git',
+      version: 'git version 2.25.1',
+      parsedVersion: { major: 2, minor: 25, patch: 1 },
+      minVersion: '2.31.0',
+    })
+
+    const minEnv = fakeEnv('linux', {
+      searchPath: '/usr/bin',
+      executables: ['/usr/bin/git'],
+      execGitVersion: async () => ({ ok: true, stdout: 'git version 2.31.0\n', stderr: '' }),
+    })
+    expect((await detectGit('', {}, minEnv)).status).toBe('ok')
+
+    const midEnv = fakeEnv('linux', {
+      searchPath: '/usr/bin',
+      executables: ['/usr/bin/git'],
+      execGitVersion: async () => ({ ok: true, stdout: 'git version 2.37.3\n', stderr: '' }),
+    })
+    expect((await detectGit('', {}, midEnv)).status).toBe('ok')
+  })
+
+  it('provides platform install guidance and status descriptions for all statuses', () => {
+    expect(gitInstallGuidance('win32')).toMatchObject({ downloadUrl: 'https://git-scm.com/downloads', command: 'winget install Git.Git' })
+    expect(gitInstallGuidance('darwin')).toMatchObject({ downloadUrl: 'https://git-scm.com/downloads', command: 'xcode-select --install' })
+    expect(gitInstallGuidance('linux')).toMatchObject({ downloadUrl: 'https://git-scm.com/downloads', command: 'sudo apt install git' })
+
+    expect(describeGitStatus({ status: 'ok', path: '/usr/bin/git', version: 'git version 2.47.0', minVersion: '2.31.0' }).tone).toBe('ok')
+    expect(describeGitStatus({ status: 'missing', path: '', version: '', minVersion: '2.31.0' }).tone).toBe('error')
+    expect(describeGitStatus({ status: 'invalid-custom-path', path: '', configuredPath: '/bad', version: '', minVersion: '2.31.0' }).tone).toBe('error')
+    expect(describeGitStatus({ status: 'unsupported-version', path: '/usr/bin/git', version: 'git version 2.25.0', parsedVersion: { major: 2, minor: 25, patch: 0 }, minVersion: '2.31.0' }).tone).toBe('warning')
+    expect(describeGitStatus({ status: 'error', path: '/usr/bin/git', version: '', minVersion: '2.31.0' }).tone).toBe('error')
   })
 })

@@ -177,6 +177,8 @@ export function describeCall(method: string, args: readonly unknown[], extended:
       return { scope: 'application', label: 'Downloaded update', detail: '' }
     case 'app.installUpdate':
       return { scope: 'application', label: 'Install update', detail: '' }
+    case 'app.recheckGit':
+      return { scope: 'application', label: 'Checked Git installation', detail: '' }
     case 'repo.init':
       return { scope: 'application', label: 'Created repository', detail: nameOf(args[0]) }
     case 'repo.clone':

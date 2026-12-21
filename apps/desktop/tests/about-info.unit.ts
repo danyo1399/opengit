@@ -19,17 +19,27 @@ import {
   formatMemory,
   sanitizeHomePath,
 } from '../src/shared/aboutInfo'
-import type { AppInfo } from '../src/shared/types'
+import type { AppInfo, GitStatus } from '../src/shared/types'
 
 function sampleInfo(overrides: Partial<AppInfo> = {}): AppInfo {
+  const git = overrides.git ?? 'git version 2.54.0'
+  const gitPath = overrides.gitPath ?? '/usr/bin/git'
+  const gitStatus: GitStatus = overrides.gitStatus ?? {
+    status: 'ok',
+    path: gitPath,
+    version: git,
+    parsedVersion: { major: 2, minor: 54, patch: 0 },
+    minVersion: '2.31.0',
+  }
   return {
     version: '0.1.0 (e7a016f)',
     electron: '45.5.0',
     node: '24.22.3',
     chrome: '156.0.8078.109',
     v8: '13.6.0',
-    git: 'git version 2.54.0',
-    gitPath: '/usr/bin/git',
+    git,
+    gitPath,
+    gitStatus,
     platform: 'darwin',
     installKind: 'macOS App',
     locale: 'en-US',
@@ -266,6 +276,72 @@ describe('aboutInfo formatting and bug report helpers', () => {
     expect(`${url.origin}${url.pathname}`).toBe(`${OPENGIT_GITHUB_URL}/issues/new`)
     expect(url.searchParams.get('template')).toBe(OPENGIT_BUG_REPORT_TEMPLATE)
     expect(url.searchParams.get('system-info')).toBe(formatAboutClipboardText(info, context))
+  })
+
+  it('formats Git row clearly when Git is missing, invalid, unsupported, or errors', () => {
+    const missing = buildAboutSections(
+      sampleInfo({
+        git: '',
+        gitPath: '',
+        gitStatus: { status: 'missing', path: '', version: '', minVersion: '2.31.0' },
+      }),
+    )
+    expect(missing.application.find((row) => row.label === 'Git')).toEqual({
+      label: 'Git',
+      value: 'Not found',
+      copyValue: 'Not found',
+    })
+
+    const invalidCustom = buildAboutSections(
+      sampleInfo({
+        git: '',
+        gitPath: '',
+        gitStatus: {
+          status: 'invalid-custom-path',
+          path: '',
+          configuredPath: '/Users/alice/bad/git',
+          version: '',
+          minVersion: '2.31.0',
+        },
+      }),
+    )
+    expect(invalidCustom.application.find((row) => row.label === 'Git')).toEqual({
+      label: 'Git',
+      value: 'Not found (/Users/alice/bad/git)',
+      copyValue: 'Not found (~/bad/git)',
+    })
+
+    const unsupported = buildAboutSections(
+      sampleInfo({
+        git: 'git version 2.25.1',
+        gitPath: '/Users/alice/old/git',
+        gitStatus: {
+          status: 'unsupported-version',
+          path: '/Users/alice/old/git',
+          version: 'git version 2.25.1',
+          parsedVersion: { major: 2, minor: 25, patch: 1 },
+          minVersion: '2.31.0',
+        },
+      }),
+    )
+    expect(unsupported.application.find((row) => row.label === 'Git')).toEqual({
+      label: 'Git',
+      value: 'git version 2.25.1 (/Users/alice/old/git) (unsupported; requires >= 2.31.0)',
+      copyValue: 'git version 2.25.1 (~/old/git) (unsupported; requires >= 2.31.0)',
+    })
+
+    const errored = buildAboutSections(
+      sampleInfo({
+        git: '',
+        gitPath: '/Users/alice/broken/git',
+        gitStatus: { status: 'error', path: '/Users/alice/broken/git', version: '', minVersion: '2.31.0' },
+      }),
+    )
+    expect(errored.application.find((row) => row.label === 'Git')).toEqual({
+      label: 'Git',
+      value: 'Error (/Users/alice/broken/git)',
+      copyValue: 'Error (~/broken/git)',
+    })
   })
 })
 

@@ -2,19 +2,29 @@ import { createElement } from 'react'
 import type { StoreApi } from 'zustand'
 import type { OpenTerminalOptions } from '@shared/api'
 import { findRepoAlias, normalizeRepoAliasKey, repoAliasFor, setRepoAlias } from '@shared/settings'
-import { api } from '@renderer/api/client'
+import { ApiError, api, errorMessage } from '@renderer/api/client'
 import { RepositoryPicker } from '@renderer/components/github/RepositoryPicker'
 import { useApp, type Tab } from '@renderer/state/appStore'
 import type { RepoState } from '@renderer/state/repoStore'
-import { errorDetail, reportError } from '@renderer/state/run'
+import { errorDetail, reportError, reportGitUnavailable } from '@renderer/state/run'
 import { toast, useUi, type MenuItem } from '@renderer/state/uiStore'
 import { prompt } from '@renderer/ui/prompt'
 import { joinPath, lastSegment, repositoryName } from '@renderer/util/paths'
 import { writeClipboardText } from '@renderer/util/clipboard'
 import { toggleTerminal } from './terminal'
 
+function ensureGitReady(action: string): boolean {
+  const gitStatus = useApp.getState().info?.gitStatus
+  if (gitStatus && gitStatus.status !== 'ok') {
+    reportGitUnavailable(gitStatus, action)
+    return false
+  }
+  return true
+}
+
 /** Pick a folder and open it as a repository. */
 export async function openRepository(): Promise<void> {
+  if (!ensureGitReady('open a repository')) return
   const dir = await api.app.pickDirectory({ title: 'Open a repository' })
   if (dir) await useApp.getState().openRepo(dir)
 }
@@ -44,6 +54,7 @@ function saveCloneFolder(folder: string): void {
 /** Clone a remote repository and open it in a tab. */
 /** Ask for a repository to clone; `url` is where the address starts, when a link brought one. */
 export async function cloneRepository(url = ''): Promise<void> {
+  if (!ensureGitReady('clone a repository')) return
   await prompt({
     title: 'Clone a repository',
     description: 'Choose one of your GitHub or Azure DevOps repositories, or paste a URL, and choose where to put it.',
@@ -89,7 +100,22 @@ async function runClone(url: string, dir: string, options: { branch?: string; re
     useUi.getState().updateToast(notice, { sticky: false, kind: 'success', message: `Cloned ${repositoryName(url)}`, detail: undefined })
     await useApp.getState().openRepo(dir)
   } catch (error) {
-    useUi.getState().updateToast(notice, { sticky: false, kind: 'error', message: 'Cloning failed', detail: errorDetail(error) })
+    if (error instanceof ApiError && error.kind === 'GitNotFoundError') {
+      useUi.getState().updateToast(notice, {
+        sticky: false,
+        kind: 'error',
+        message: 'Cloning failed: Git was not found',
+        detail: 'Install Git or configure the Git executable path in Preferences › Git.',
+      })
+      void api.app.recheckGit().catch(() => undefined)
+    } else {
+      useUi.getState().updateToast(notice, {
+        sticky: false,
+        kind: 'error',
+        message: 'Cloning failed',
+        detail: errorDetail(error) ?? errorMessage(error),
+      })
+    }
   } finally {
     unsubscribe()
   }
@@ -103,6 +129,7 @@ export function progressSummary(phase: string, percent: number | null, text: str
 
 /** Create a new repository in a folder the user picks. */
 export async function initRepository(): Promise<void> {
+  if (!ensureGitReady('create a repository')) return
   const dir = await api.app.pickDirectory({ title: 'Choose a folder for the new repository' })
   if (!dir) return
   const existing = await api.repo.inspect(dir).catch(() => null)

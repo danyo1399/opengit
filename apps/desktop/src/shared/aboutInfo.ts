@@ -49,11 +49,44 @@ export function sanitizeHomePath(value: string, homeDir: string): string {
   return value
 }
 
-/** Build structured Application and System rows for the About UI and clipboard export. */
-export function buildAboutSections(info: AppInfo, context?: AboutContext): AboutSections {
+function formatAboutGit(info: AppInfo): { gitDisplay: string; gitCopy: string } {
+  const gs = info.gitStatus
+  if (gs.status === 'missing') {
+    return { gitDisplay: 'Not found', gitCopy: 'Not found' }
+  }
+  if (gs.status === 'invalid-custom-path') {
+    if (gs.configuredPath) {
+      const sanitized = sanitizeHomePath(gs.configuredPath, info.homeDir)
+      return { gitDisplay: `Not found (${gs.configuredPath})`, gitCopy: `Not found (${sanitized})` }
+    }
+    return { gitDisplay: 'Not found', gitCopy: 'Not found' }
+  }
+  if (gs.status === 'unsupported-version') {
+    const base = info.gitPath ? `${info.git} (${info.gitPath})` : info.git
+    const sanitizedPath = info.gitPath ? sanitizeHomePath(info.gitPath, info.homeDir) : ''
+    const baseCopy = sanitizedPath ? `${info.git} (${sanitizedPath})` : info.git
+    const suffix = ` (unsupported; requires >= ${gs.minVersion})`
+    return { gitDisplay: `${base}${suffix}`, gitCopy: `${baseCopy}${suffix}` }
+  }
+  if (gs.status === 'error') {
+    if (info.gitPath) {
+      const sanitizedPath = sanitizeHomePath(info.gitPath, info.homeDir)
+      return { gitDisplay: `Error (${info.gitPath})`, gitCopy: `Error (${sanitizedPath})` }
+    }
+    return { gitDisplay: 'Error', gitCopy: 'Error' }
+  }
+  if (!info.git && !info.gitPath) {
+    return { gitDisplay: 'Not found', gitCopy: 'Not found' }
+  }
   const gitDisplay = info.gitPath ? `${info.git} (${info.gitPath})` : info.git
   const sanitizedGitPath = info.gitPath ? sanitizeHomePath(info.gitPath, info.homeDir) : ''
   const gitCopy = sanitizedGitPath ? `${info.git} (${sanitizedGitPath})` : info.git
+  return { gitDisplay, gitCopy }
+}
+
+/** Build structured Application and System rows for the About UI and clipboard export. */
+export function buildAboutSections(info: AppInfo, context?: AboutContext): AboutSections {
+  const { gitDisplay, gitCopy } = formatAboutGit(info)
 
   const appearanceParts: string[] = []
   if (context?.theme) {

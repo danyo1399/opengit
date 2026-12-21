@@ -28,6 +28,7 @@ import { samePath } from '@renderer/util/paths'
 import { TERMINAL_SHORTCUTS, ZOOM_SHORTCUTS, matchShortcut, type ShortcutId } from '@renderer/util/shortcuts'
 import { stepZoom } from '@shared/settings'
 import { TabBar } from '@renderer/shell/TabBar'
+import { GitPrerequisiteBanner } from '@renderer/shell/GitPrerequisiteBanner'
 import { StatusBar } from '@renderer/shell/StatusBar'
 import { showAbout, showShortcuts } from '@renderer/shell/help'
 import { UiHost } from '@renderer/ui/UiHost'
@@ -395,6 +396,7 @@ function App() {
 
   // React to what the main process reports.
   useAppEvent('repo:changed', ({ repoPath, reason }) => useApp.getState().repoChanged(repoPath, reason))
+  useAppEvent('git:status', (gitStatus) => useApp.getState().setGitStatus(gitStatus))
   useAppEvent('op:busy', ({ repoPath, busy, label }) => useApp.getState().setBusy(repoPath, busy ? label : undefined))
   useAppEvent('git:progress', ({ repoPath, progress }) => useApp.getState().setProgress(repoPath, progress))
   useAppEvent('activity:entry', ({ entry }) => useActivity.getState().add(entry))
@@ -492,6 +494,7 @@ function App() {
   return (
     <div className="og-app">
       {info && !info.gallery && <TabBar />}
+      {info && !info.gallery && info.gitStatus.status !== 'ok' && <GitPrerequisiteBanner />}
       <div className="og-app__body">{content}</div>
       {info && !info.gallery && <StatusBar />}
       {info && !info.gallery && <FuzzyFinder />}

@@ -409,6 +409,7 @@ function GitSection({ repoPath }: { repoPath?: string }) {
   const repoStore = useApp((state) => (repoPath ? state.repoStores[repoPath] : undefined))
   const update = useApp((state) => state.updateSettings)
   const [gitPath, setGitPath] = useState(settings.gitPath)
+  const [recheckingGit, setRecheckingGit] = useState(false)
   const [rerereEnabled, setRerereEnabled] = useState(false)
   const [conflictStyle, setConflictStyle] = useState<'merge' | 'diff3' | 'zdiff3'>('merge')
   const [defaultBranchOverride, setDefaultBranchOverride] = useState<string | null>(() => {
@@ -554,6 +555,60 @@ function GitSection({ repoPath }: { repoPath?: string }) {
     </>
   )
 
+  const gitStatusHint = (() => {
+    const gs = info?.gitStatus
+    if (!gs) return undefined
+    if (gs.status === 'ok') {
+      return <span data-testid="preferences-git-status">Using {gs.version} at {gs.path}</span>
+    }
+    if (gs.status === 'unsupported-version') {
+      return (
+        <span className="og-pref__warning" data-testid="preferences-git-status">
+          {gs.version} at {gs.path} — requires Git {gs.minVersion} or newer.
+        </span>
+      )
+    }
+    if (gs.status === 'invalid-custom-path') {
+      return (
+        <span className="og-pref__error" data-testid="preferences-git-status">
+          Configured Git executable is invalid.{gs.detail ? ` ${gs.detail}` : ''}
+        </span>
+      )
+    }
+    if (gs.status === 'error') {
+      return (
+        <span className="og-pref__error" data-testid="preferences-git-status">
+          Could not run Git.{gs.detail ? ` ${gs.detail}` : ''}
+        </span>
+      )
+    }
+    return (
+      <span className="og-pref__error" data-testid="preferences-git-status">
+        Git not found.{gs.detail ? ` ${gs.detail}` : ''}
+      </span>
+    )
+  })()
+
+  const handleRecheckGit = async () => {
+    if (recheckingGit) return
+    setRecheckingGit(true)
+    try {
+      const trimmed = gitPath.trim()
+      if (trimmed !== settings.gitPath) {
+        await update({ gitPath: trimmed })
+      } else {
+        await useApp.getState().recheckGit()
+      }
+    } finally {
+      setRecheckingGit(false)
+    }
+  }
+
+  const commitGitPath = () => {
+    const trimmed = gitPath.trim()
+    if (trimmed !== settings.gitPath) void update({ gitPath: trimmed })
+  }
+
   return (
     <Page title="Git">
       <Row label="Pull strategy" hint="How a pull integrates the upstream branch by default.">
@@ -594,15 +649,53 @@ function GitSection({ repoPath }: { repoPath?: string }) {
         value={settings.smartAmendHint}
         onChange={(smartAmendHint) => void update({ smartAmendHint })}
       />
-      <Row label="Git executable" hint={info ? `Currently using ${info.git} at ${info.gitPath}` : undefined}>
-        <TextField
-          mono
-          aria-label="Git executable"
-          placeholder="Leave empty to use the git on PATH"
-          value={gitPath}
-          onChange={(event) => setGitPath(event.target.value)}
-          onBlur={() => void update({ gitPath: gitPath.trim() })}
-        />
+      <Row label="Git executable" hint={gitStatusHint}>
+        <div className="og-pref__git-control">
+          <TextField
+            mono
+            aria-label="Git executable"
+            data-testid="preferences-git-path"
+            placeholder="Leave empty to use the git on PATH"
+            value={gitPath}
+            onChange={(event) => setGitPath(event.target.value)}
+            onBlur={commitGitPath}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter') commitGitPath()
+            }}
+            pick={{
+              kind: 'file',
+              title: 'Choose Git executable',
+              filters: info?.platform === 'win32' ? [{ name: 'Git executable', extensions: ['exe', 'cmd', 'bat'] }] : undefined,
+              onPicked: (chosen) => {
+                setGitPath(chosen)
+                void update({ gitPath: chosen.trim() })
+              },
+            }}
+          />
+          <div className="og-pref__inline">
+            <Button
+              size="sm"
+              icon={RefreshCw}
+              disabled={recheckingGit}
+              data-testid="preferences-git-recheck"
+              onClick={() => void handleRecheckGit()}
+            >
+              {recheckingGit ? 'Checking…' : 'Re-check'}
+            </Button>
+            {(gitPath.trim() || settings.gitPath) && (
+              <Button
+                size="sm"
+                data-testid="preferences-git-clear"
+                onClick={() => {
+                  setGitPath('')
+                  void update({ gitPath: '' })
+                }}
+              >
+                Clear
+              </Button>
+            )}
+          </div>
+        </div>
       </Row>
       {repoPath && (
         <>

@@ -139,6 +139,27 @@
   font-size: var(--font-size-xs);
 }
 
+.og-pref__error {
+  margin-top: 4px;
+  color: var(--danger);
+  font-size: var(--font-size-xs);
+}
+
+.og-pref__git-control {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+  width: 100%;
+  max-width: 380px;
+}
+
+.og-pref__git-control .og-field,
+.og-pref__git-control .og-input {
+  width: 100%;
+  max-width: 380px;
+}
+
 .og-pref__release-link {
   display: inline-flex;
   align-items: center;
