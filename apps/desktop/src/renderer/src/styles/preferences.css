@@ -362,8 +362,18 @@
 
 .og-ai-model__flags {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 14px;
+  row-gap: 6px;
+}
+
+.og-ai-model__effort-flags {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding-left: 12px;
+  border-left: 1px solid var(--border-soft);
 }
 
 .og-ai-model__remove {

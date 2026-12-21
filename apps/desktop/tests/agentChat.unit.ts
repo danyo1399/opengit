@@ -2828,6 +2828,169 @@ describe('reasoning effort settings and agent chat integration', () => {
       for (const cleanup of cleanups.reverse()) await cleanup()
     }
   })
+
+  it('supports per-custom-model xhigh/max, clamps without clobbering chatReasoningEffort, refreshes live, and upgrades legacy index metadata', async () => {
+    const cleanups: Array<() => Promise<void> | void> = []
+    try {
+      const repoDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-chat-ext-repo-'))
+      const agentDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-chat-ext-agent-'))
+      const storageDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-chat-ext-store-'))
+      cleanups.push(
+        () => fs.rm(repoDir, { recursive: true, force: true }),
+        () => fs.rm(agentDir, { recursive: true, force: true }),
+        () => fs.rm(storageDir, { recursive: true, force: true }),
+      )
+
+      const recorded: Array<{ model: unknown; reasoningEffort: unknown }> = []
+      const server = createServer((req, res) => {
+        let raw = ''
+        req.on('data', (chunk) => (raw += chunk))
+        req.on('end', () => {
+          const parsed = JSON.parse(raw || '{}') as {
+            model?: unknown
+            reasoning_effort?: unknown
+            messages?: Array<{ role?: string; content?: unknown }>
+          }
+          const sys = String(parsed.messages?.[0]?.content ?? '')
+          if (sys.includes('You name coding agent sessions')) {
+            res.writeHead(200, { 'content-type': 'text/event-stream' })
+            res.end(
+              [
+                `data: ${JSON.stringify({ id: 't1', object: 'chat.completion.chunk', created: 0, model: 'test', choices: [{ index: 0, delta: { role: 'assistant', content: '{"sessionName":"Ext"}' }, finish_reason: null }] })}\n\n`,
+                `data: ${JSON.stringify({ id: 't1', object: 'chat.completion.chunk', created: 0, model: 'test', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })}\n\n`,
+                'data: [DONE]\n\n',
+              ].join(''),
+            )
+            return
+          }
+          recorded.push({ model: parsed.model, reasoningEffort: parsed.reasoning_effort })
+          res.writeHead(200, { 'content-type': 'text/event-stream' })
+          res.end(
+            [
+              `data: ${JSON.stringify({ id: 'c1', object: 'chat.completion.chunk', created: 0, model: 'test', choices: [{ index: 0, delta: { role: 'assistant', content: 'Done' }, finish_reason: null }] })}\n\n`,
+              `data: ${JSON.stringify({ id: 'c1', object: 'chat.completion.chunk', created: 0, model: 'test', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })}\n\n`,
+              'data: [DONE]\n\n',
+            ].join(''),
+          )
+        })
+      })
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+      cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())))
+      const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`
+
+      const makeAi = (extEnabled: boolean, chatReasoningEffort: 'xhigh' | 'max' = 'max'): AiSettings => ({
+        providers: [
+          {
+            id: 'local',
+            name: 'Local',
+            kind: 'custom',
+            enabled: true,
+            api: 'openai-completions',
+            baseUrl,
+            apiKey: '',
+            models: [
+              {
+                id: 'ext-model',
+                name: 'Extended',
+                reasoning: true,
+                ...(extEnabled ? { reasoningLevels: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] } : {}),
+              },
+              { id: 'cap-high', name: 'Cap High', reasoning: true },
+            ],
+          },
+        ],
+        defaultModel: { provider: 'local', id: 'ext-model' },
+        chatModel: null,
+        reasoningEffort: 'low',
+        chatReasoningEffort,
+      })
+
+      let settled = 0
+      const initialAi = makeAi(true, 'max')
+      const backend = createPiBackend({ agentDir: () => agentDir, initialSettings: initialAi })
+      const chat = createAgentChatApi({
+        backend,
+        initialSettings: initialAi,
+        storageDir: () => storageDir,
+        emitEvent: (name, payload) => {
+          if (name === 'chat:event' && (payload as { event: AgentChatEvent }).event.type === 'settled') settled++
+        },
+      })
+      cleanups.push(async () => {
+        chat.shutdown()
+        await chat.flush()
+      })
+
+      const opened = await chat.api.open(repoDir)
+      expect(opened.model?.reasoningLevels).toEqual(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
+
+      // Sends max on the wire when enabled.
+      await chat.api.prompt(repoDir, 'Turn max', [], opened.id)
+      await viWaitFor(() => (settled >= 1 && recorded.length >= 1 ? true : undefined))
+      expect(recorded[0]).toEqual({ model: 'ext-model', reasoningEffort: 'max' })
+
+      // Switching to a reasoning-only model clamps to high without overwriting chatReasoningEffort; switching back restores max.
+      await chat.api.setModel(repoDir, 'local', 'cap-high', opened.id)
+      await chat.api.prompt(repoDir, 'Turn capped', [], opened.id)
+      await viWaitFor(() => (settled >= 2 && recorded.length >= 2 ? true : undefined))
+      expect(recorded[1]).toEqual({ model: 'cap-high', reasoningEffort: 'high' })
+
+      await chat.api.setModel(repoDir, 'local', 'ext-model', opened.id)
+      await chat.api.prompt(repoDir, 'Turn restored', [], opened.id)
+      await viWaitFor(() => (settled >= 3 && recorded.length >= 3 ? true : undefined))
+      expect(recorded[2]).toEqual({ model: 'ext-model', reasoningEffort: 'max' })
+
+      // Live syncSettings disabling xhigh/max clamps open session to high; re-enabling restores max without restart.
+      const disabledAi = makeAi(false, 'max')
+      await backend.syncSettings(disabledAi)
+      await chat.syncSettings(disabledAi)
+      const afterDisable = await chat.api.open(repoDir, opened.id)
+      expect(afterDisable.model?.reasoningLevels).toEqual(['off', 'minimal', 'low', 'medium', 'high'])
+      await chat.api.prompt(repoDir, 'Turn after disable', [], opened.id)
+      await viWaitFor(() => (settled >= 4 && recorded.length >= 4 ? true : undefined))
+      expect(recorded[3]).toEqual({ model: 'ext-model', reasoningEffort: 'high' })
+
+      const reenabledAi = makeAi(true, 'xhigh')
+      await backend.syncSettings(reenabledAi)
+      await chat.syncSettings(reenabledAi)
+      const afterReenable = await chat.api.open(repoDir, opened.id)
+      expect(afterReenable.model?.reasoningLevels).toEqual(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
+      await chat.api.prompt(repoDir, 'Turn after reenable', [], opened.id)
+      await viWaitFor(() => (settled >= 5 && recorded.length >= 5 ? true : undefined))
+      expect(recorded[4]).toEqual({ model: 'ext-model', reasoningEffort: 'xhigh' })
+
+      chat.shutdown()
+      await chat.flush()
+
+      // Simulate legacy persisted session metadata lacking xhigh/max in chat-sessions/index.json.
+      const indexFile = path.join(storageDir, 'index.json')
+      const legacyIndex = JSON.parse(await fs.readFile(indexFile, 'utf8')) as Array<{ model?: AgentModelInfo | null }>
+      legacyIndex[0]!.model = {
+        provider: 'local',
+        id: 'ext-model',
+        name: 'Extended',
+        images: false,
+        reasoning: true,
+        reasoningLevels: ['off', 'minimal', 'low', 'medium', 'high'],
+      }
+      await fs.writeFile(indexFile, JSON.stringify(legacyIndex, null, 2))
+
+      const backend2 = createPiBackend({ agentDir: () => agentDir, initialSettings: reenabledAi })
+      const chat2 = createAgentChatApi({
+        backend: backend2,
+        initialSettings: reenabledAi,
+        storageDir: () => storageDir,
+      })
+      cleanups.push(async () => {
+        chat2.shutdown()
+        await chat2.flush()
+      })
+      const reopened = await chat2.api.open(repoDir, opened.id)
+      expect(reopened.model?.reasoningLevels).toEqual(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
+    } finally {
+      for (const cleanup of cleanups.reverse()) await cleanup()
+    }
+  })
 })
 
 describe('describeChatCheckout and detached filtering', () => {

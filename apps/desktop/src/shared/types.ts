@@ -89,6 +89,11 @@ export interface AiCustomModel {
   images?: boolean
   /** Whether the model supports reasoning / extended thinking. */
   reasoning?: boolean
+  /**
+   * Optional explicit reasoning effort levels supported by this custom model.
+   * Omitted when `reasoning` is not `true` or when using the default `off..high` set.
+   */
+  reasoningLevels?: AiReasoningEffort[]
   contextWindow?: number
   maxTokens?: number
 }

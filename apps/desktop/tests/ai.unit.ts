@@ -9,7 +9,14 @@ import { createAiApi, fallbackSessionMeta, ISSUE_SUMMARY_SYSTEM, matchEndOf, mod
 import { createPiBackend } from '../src/main/piBackend'
 import { applyAiPromptOverrides, formatAiCustomInstructions, hasPromptPreset, togglePromptPreset } from '../src/shared/aiPrompts'
 import { MAX_AI_SUMMARY_CHARS } from '../src/shared/issueAssign'
-import { DEFAULT_SETTINGS, effectiveChatReasoningEffort, mergeSettings, normalizeAiSettings } from '../src/shared/settings'
+import {
+  customModelThinkingLevelMap,
+  DEFAULT_SETTINGS,
+  effectiveChatReasoningEffort,
+  mergeSettings,
+  normalizeAiSettings,
+  normalizeCustomModelReasoningLevels,
+} from '../src/shared/settings'
 import type { AiProviderConfig, AiSettings } from '../src/shared/types'
 
 const cleanups: (() => Promise<void>)[] = []
@@ -1534,6 +1541,332 @@ describe('reasoning effort configuration for AI tasks', () => {
     const customThinker = models.find((m) => m.provider === 'openai' && m.id === 'custom-thinker')
     expect(customThinker?.reasoning).toBe(true)
     expect(customThinker?.reasoningLevels).toEqual(['off', 'minimal', 'low', 'medium', 'high'])
+  })
+
+  it('normalizes per-custom-model reasoningLevels and builds thinkingLevelMap cleanly', () => {
+    // Backwards compatibility: reasoning: true without reasoningLevels stays omitted (default off..high).
+    expect(normalizeCustomModelReasoningLevels(true, undefined)).toBeUndefined()
+    expect(customModelThinkingLevelMap({ reasoning: true })).toBeUndefined()
+    expect(normalizeCustomModelReasoningLevels(false, ['high', 'xhigh', 'max'])).toBeUndefined()
+    expect(customModelThinkingLevelMap({ reasoning: false, reasoningLevels: ['high', 'xhigh', 'max'] })).toBeUndefined()
+
+    // Empty/invalid or exact default off..high omit reasoningLevels cleanly.
+    expect(normalizeCustomModelReasoningLevels(true, [])).toBeUndefined()
+    expect(normalizeCustomModelReasoningLevels(true, ['bogus', 123, null])).toBeUndefined()
+    expect(normalizeCustomModelReasoningLevels(true, ['high', 'low', 'off', 'medium', 'minimal', 'high'])).toBeUndefined()
+    expect(customModelThinkingLevelMap({ reasoning: true, reasoningLevels: ['off', 'minimal', 'low', 'medium', 'high'] })).toBeUndefined()
+
+    // Deduplicate, validate, and canonicalize order.
+    expect(normalizeCustomModelReasoningLevels(true, ['max', 'bogus', 'low', 'xhigh', 'max', 'off', 'minimal', 'medium', 'high'])).toEqual([
+      'off',
+      'minimal',
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+      'max',
+    ])
+
+    // Independent xhigh-only, max-only, both, and custom subsets.
+    expect(customModelThinkingLevelMap({ reasoning: true, reasoningLevels: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh'] })).toEqual({
+      xhigh: 'xhigh',
+    })
+    expect(customModelThinkingLevelMap({ reasoning: true, reasoningLevels: ['off', 'minimal', 'low', 'medium', 'high', 'max'] })).toEqual({
+      max: 'max',
+    })
+    expect(customModelThinkingLevelMap({ reasoning: true, reasoningLevels: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] })).toEqual({
+      xhigh: 'xhigh',
+      max: 'max',
+    })
+    expect(customModelThinkingLevelMap({ reasoning: true, reasoningLevels: ['low', 'high'] })).toEqual({
+      off: null,
+      minimal: null,
+      medium: null,
+    })
+    expect(customModelThinkingLevelMap({ reasoning: true, reasoningLevels: ['high', 'xhigh'] })).toEqual({
+      off: null,
+      minimal: null,
+      low: null,
+      medium: null,
+      xhigh: 'xhigh',
+    })
+
+    // normalizeAiSettings and mergeSettings sanitize reasoningLevels while keeping empty-id draft rows in mergeSettings.
+    const normalized = normalizeAiSettings({
+      providers: [
+        {
+          id: 'local',
+          name: 'Local',
+          kind: 'custom',
+          enabled: true,
+          api: 'openai-completions',
+          baseUrl: 'http://127.0.0.1:1/v1',
+          apiKey: '',
+          models: [
+            { id: 'legacy', reasoning: true },
+            { id: 'ext', reasoning: true, reasoningLevels: ['max', 'low', 'low', 'bad'] },
+            { id: 'off-model', reasoning: false, reasoningLevels: ['xhigh', 'max'] },
+          ],
+        },
+      ],
+      defaultModel: null,
+      chatModel: null,
+    })
+    expect('reasoningLevels' in normalized.providers[0]!.models[0]!).toBe(false)
+    expect(normalized.providers[0]!.models[1]!.reasoningLevels).toEqual(['low', 'max'])
+    expect('reasoningLevels' in normalized.providers[0]!.models[2]!).toBe(false)
+
+    const merged = mergeSettings(DEFAULT_SETTINGS, {
+      ai: {
+        providers: [
+          {
+            id: 'local',
+            name: 'Local',
+            kind: 'custom',
+            enabled: true,
+            api: 'openai-completions',
+            baseUrl: 'http://127.0.0.1:1/v1',
+            apiKey: '',
+            models: [
+              { id: '', images: true, reasoning: true, reasoningLevels: ['max', 'high', 'xhigh', 'bad' as never] },
+              { id: 'default-set', reasoning: true, reasoningLevels: ['off', 'minimal', 'low', 'medium', 'high'] },
+              { id: 'disabled', reasoning: false, reasoningLevels: ['max'] },
+            ],
+          },
+        ],
+      },
+    })
+    expect(merged.ai.providers[0]!.models).toHaveLength(3)
+    expect(merged.ai.providers[0]!.models[0]!.reasoningLevels).toEqual(['high', 'xhigh', 'max'])
+    expect('reasoningLevels' in merged.ai.providers[0]!.models[1]!).toBe(false)
+    expect('reasoningLevels' in merged.ai.providers[0]!.models[2]!).toBe(false)
+  })
+
+  it('sends xhigh and max over openai-completions, openai-responses, and anthropic-messages when opted in and clamps otherwise', async () => {
+    const completionsBodies: Array<Record<string, unknown>> = []
+    const completionsUrl = await startEndpoint((body) => {
+      completionsBodies.push(body)
+      return {
+        body: sseChunks([
+          { choices: [{ index: 0, delta: { role: 'assistant', content: 'OK' }, finish_reason: null }] },
+          { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] },
+        ]),
+      }
+    })
+
+    const responsesSse = (text: string): string => {
+      const ev = (name: string, data: unknown) => `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`
+      return [
+        ev('response.created', { type: 'response.created', response: { id: 'resp_1', status: 'in_progress', output: [] } }),
+        ev('response.output_item.added', {
+          type: 'response.output_item.added',
+          output_index: 0,
+          item: { type: 'message', id: 'msg_1', role: 'assistant', status: 'in_progress', content: [] },
+        }),
+        ev('response.content_part.added', {
+          type: 'response.content_part.added',
+          output_index: 0,
+          content_index: 0,
+          part: { type: 'output_text', text: '' },
+        }),
+        ev('response.output_text.delta', { type: 'response.output_text.delta', output_index: 0, content_index: 0, delta: text }),
+        ev('response.output_item.done', {
+          type: 'response.output_item.done',
+          output_index: 0,
+          item: { type: 'message', id: 'msg_1', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text }] },
+        }),
+        ev('response.completed', {
+          type: 'response.completed',
+          response: {
+            id: 'resp_1',
+            status: 'completed',
+            output: [{ type: 'message', id: 'msg_1', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text }] }],
+            usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+          },
+        }),
+      ].join('')
+    }
+
+    const responsesBodies: Array<Record<string, unknown>> = []
+    const responsesUrl = await startEndpoint((body) => {
+      responsesBodies.push(body)
+      return { body: responsesSse('OK') }
+    })
+
+    const anthropicSse = (model: string, text: string): string => {
+      const ev = (name: string, data: unknown) => `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`
+      return [
+        ev('message_start', {
+          type: 'message_start',
+          message: {
+            id: 'msg_1',
+            type: 'message',
+            role: 'assistant',
+            model,
+            content: [],
+            stop_reason: null,
+            stop_sequence: null,
+            usage: { input_tokens: 1, output_tokens: 1 },
+          },
+        }),
+        ev('content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }),
+        ev('content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } }),
+        ev('content_block_stop', { type: 'content_block_stop', index: 0 }),
+        ev('message_delta', { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 1 } }),
+        ev('message_stop', { type: 'message_stop' }),
+      ].join('')
+    }
+
+    const anthropicBodies: Array<Record<string, unknown>> = []
+    const anthropicUrl = await startEndpoint((body) => {
+      anthropicBodies.push(body)
+      return { body: anthropicSse(String(body.model ?? 'claude-custom'), 'OK') }
+    })
+
+    const baseLevels = ['off', 'minimal', 'low', 'medium', 'high'] as const
+    const ai: AiSettings = {
+      providers: [
+        {
+          id: 'oai-comp',
+          name: 'OpenAI Compat',
+          kind: 'custom',
+          enabled: true,
+          api: 'openai-completions',
+          baseUrl: completionsUrl,
+          apiKey: '',
+          models: [
+            { id: 'both', reasoning: true, reasoningLevels: [...baseLevels, 'xhigh', 'max'] },
+            { id: 'xhigh-only', reasoning: true, reasoningLevels: [...baseLevels, 'xhigh'] },
+            { id: 'default-only', reasoning: true },
+          ],
+        },
+        {
+          id: 'oai-resp',
+          name: 'OpenAI Responses',
+          kind: 'custom',
+          enabled: true,
+          api: 'openai-responses',
+          baseUrl: responsesUrl,
+          apiKey: '',
+          models: [
+            { id: 'resp-both', reasoning: true, reasoningLevels: [...baseLevels, 'xhigh', 'max'] },
+            { id: 'resp-default', reasoning: true },
+          ],
+        },
+        {
+          id: 'ant-custom',
+          name: 'Anthropic Custom',
+          kind: 'custom',
+          enabled: true,
+          api: 'anthropic-messages',
+          baseUrl: anthropicUrl.replace(/\/v1$/, ''),
+          apiKey: 'sk-ant-test',
+          models: [
+            { id: 'ant-both', reasoning: true, reasoningLevels: [...baseLevels, 'xhigh', 'max'] },
+            { id: 'ant-default', reasoning: true },
+          ],
+        },
+      ],
+      defaultModel: { provider: 'oai-comp', id: 'both' },
+      chatModel: null,
+    }
+
+    const backend = await makeBackend(ai)
+
+    // openai-completions
+    await backend.complete({ system: 'sys', prompt: 'hi', model: { provider: 'oai-comp', id: 'both' }, reasoningEffort: 'xhigh' })
+    await backend.complete({ system: 'sys', prompt: 'hi', model: { provider: 'oai-comp', id: 'both' }, reasoningEffort: 'max' })
+    await backend.complete({ system: 'sys', prompt: 'hi', model: { provider: 'oai-comp', id: 'xhigh-only' }, reasoningEffort: 'max' })
+    await backend.complete({ system: 'sys', prompt: 'hi', model: { provider: 'oai-comp', id: 'default-only' }, reasoningEffort: 'xhigh' })
+    await backend.complete({ system: 'sys', prompt: 'hi', model: { provider: 'oai-comp', id: 'default-only' }, reasoningEffort: 'max' })
+    expect(completionsBodies.map((b) => [b.model, b.reasoning_effort])).toEqual([
+      ['both', 'xhigh'],
+      ['both', 'max'],
+      ['xhigh-only', 'xhigh'],
+      ['default-only', 'high'],
+      ['default-only', 'high'],
+    ])
+
+    // openai-responses
+    await backend.complete({ system: 'sys', prompt: 'hi', model: { provider: 'oai-resp', id: 'resp-both' }, reasoningEffort: 'xhigh' })
+    await backend.complete({ system: 'sys', prompt: 'hi', model: { provider: 'oai-resp', id: 'resp-both' }, reasoningEffort: 'max' })
+    await backend.complete({ system: 'sys', prompt: 'hi', model: { provider: 'oai-resp', id: 'resp-default' }, reasoningEffort: 'xhigh' })
+    expect(responsesBodies.map((b) => [b.model, (b.reasoning as { effort?: unknown } | undefined)?.effort])).toEqual([
+      ['resp-both', 'xhigh'],
+      ['resp-both', 'max'],
+      ['resp-default', 'high'],
+    ])
+
+    // anthropic-messages: adaptive thinking + output_config.effort when xhigh/max enabled; budget-based when off..high only
+    await backend.complete({ system: 'sys', prompt: 'hi', model: { provider: 'ant-custom', id: 'ant-both' }, reasoningEffort: 'xhigh' })
+    await backend.complete({ system: 'sys', prompt: 'hi', model: { provider: 'ant-custom', id: 'ant-both' }, reasoningEffort: 'max' })
+    await backend.complete({ system: 'sys', prompt: 'hi', model: { provider: 'ant-custom', id: 'ant-default' }, reasoningEffort: 'max' })
+
+    expect(anthropicBodies[0]?.thinking).toMatchObject({ type: 'adaptive' })
+    expect(anthropicBodies[0]?.output_config).toEqual({ effort: 'xhigh' })
+    expect(anthropicBodies[1]?.thinking).toMatchObject({ type: 'adaptive' })
+    expect(anthropicBodies[1]?.output_config).toEqual({ effort: 'max' })
+    expect(anthropicBodies[2]?.thinking).toMatchObject({ type: 'enabled', budget_tokens: expect.any(Number) })
+    expect(anthropicBodies[2]?.output_config).toBeUndefined()
+  })
+
+  it('exposes extended reasoningLevels on custom models added under built-in providers without altering catalog models', async () => {
+    const ai: AiSettings = {
+      providers: [
+        {
+          id: 'openai',
+          name: 'OpenAI',
+          kind: 'builtin',
+          enabled: true,
+          apiKey: 'sk-test',
+          models: [
+            {
+              id: 'custom-ext',
+              name: 'Custom Extended',
+              reasoning: true,
+              reasoningLevels: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+            },
+          ],
+        },
+        {
+          id: 'anthropic',
+          name: 'Anthropic',
+          kind: 'builtin',
+          enabled: true,
+          apiKey: 'sk-ant-test',
+          models: [
+            {
+              id: 'custom-ant-max',
+              name: 'Custom Ant Max',
+              reasoning: true,
+              reasoningLevels: ['off', 'minimal', 'low', 'medium', 'high', 'max'],
+            },
+          ],
+        },
+      ],
+      defaultModel: { provider: 'openai', id: 'gpt-5' },
+      chatModel: null,
+    }
+    const backend = await makeBackend(ai)
+    const models = await backend.listAvailableModels()
+    expect(models.find((m) => m.provider === 'openai' && m.id === 'gpt-5')?.reasoningLevels).toEqual(['minimal', 'low', 'medium', 'high'])
+    expect(models.find((m) => m.provider === 'openai' && m.id === 'custom-ext')?.reasoningLevels).toEqual([
+      'off',
+      'minimal',
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+      'max',
+    ])
+    expect(models.find((m) => m.provider === 'anthropic' && m.id === 'custom-ant-max')?.reasoningLevels).toEqual([
+      'off',
+      'minimal',
+      'low',
+      'medium',
+      'high',
+      'max',
+    ])
   })
 })
 

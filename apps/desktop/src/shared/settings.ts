@@ -51,6 +51,16 @@ export function mergeSettings(current: AppSettings, patch: SettingsPatch): AppSe
   const windowsShellTool = validWindowsShellTool(ai.windowsShellTool)
   if (windowsShellTool) ai.windowsShellTool = windowsShellTool
   else delete ai.windowsShellTool
+  if (patch.ai?.providers !== undefined) {
+    ai.providers = ai.providers.map((provider) => ({
+      ...provider,
+      models: provider.models.map((model) => {
+        const reasoningLevels = normalizeCustomModelReasoningLevels(model.reasoning, model.reasoningLevels)
+        const { reasoningLevels: _previous, ...rest } = model
+        return reasoningLevels ? { ...rest, reasoningLevels } : rest
+      }),
+    }))
+  }
   const agents: AgentSettings = { ...current.agents, ...(patch.agents ?? {}) }
   if (patch.agents?.configs !== undefined) {
     agents.configs = normalizeAgentConfigs(patch.agents.configs)
@@ -144,6 +154,9 @@ export const CHAT_MODEL_LAST_USED = 'last' as const
 /** Ordered reasoning / thinking effort levels supported by AI models. */
 export const AI_REASONING_EFFORTS: readonly AiReasoningEffort[] = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
 
+/** Default reasoning effort levels assumed for reasoning models without explicit `thinkingLevelMap` overrides. */
+export const DEFAULT_MODEL_REASONING_LEVELS: readonly AiReasoningEffort[] = ['off', 'minimal', 'low', 'medium', 'high']
+
 /** Default reasoning effort used when none is configured. */
 export const DEFAULT_AI_REASONING_EFFORT: AiReasoningEffort = 'medium'
 
@@ -228,6 +241,51 @@ export function supportedReasoningLevels(
   })
 }
 
+/**
+ * Validate, deduplicate, and canonically order a custom model's explicit `reasoningLevels`.
+ * Returns `undefined` when `reasoning` is not `true`, when empty/invalid, or when identical to
+ * the default `off..high` set so defaults remain omitted cleanly.
+ */
+export function normalizeCustomModelReasoningLevels(reasoning: unknown, raw: unknown): AiReasoningEffort[] | undefined {
+  if (reasoning !== true || !Array.isArray(raw)) return undefined
+  const valid = new Set<AiReasoningEffort>()
+  for (const item of raw) {
+    const level = validReasoningEffort(item)
+    if (level) valid.add(level)
+  }
+  const ordered = AI_REASONING_EFFORTS.filter((level) => valid.has(level))
+  if (ordered.length === 0) return undefined
+  if (
+    ordered.length === DEFAULT_MODEL_REASONING_LEVELS.length &&
+    DEFAULT_MODEL_REASONING_LEVELS.every((level, index) => ordered[index] === level)
+  ) {
+    return undefined
+  }
+  return ordered
+}
+
+/**
+ * Build a `pi-ai` `thinkingLevelMap` for a custom model from its explicit `reasoningLevels`.
+ * Returns `undefined` when `reasoning` is not `true` or when no non-default levels are configured.
+ */
+export function customModelThinkingLevelMap(
+  model: Pick<AiCustomModel, 'reasoning' | 'reasoningLevels'> | null | undefined,
+): Partial<Record<AiReasoningEffort, string | null>> | undefined {
+  if (model?.reasoning !== true) return undefined
+  const levels = normalizeCustomModelReasoningLevels(model.reasoning, model.reasoningLevels)
+  if (!levels) return undefined
+  const included = new Set<AiReasoningEffort>(levels)
+  const map: Partial<Record<AiReasoningEffort, string | null>> = {}
+  for (const level of AI_REASONING_EFFORTS) {
+    if (level === 'xhigh' || level === 'max') {
+      if (included.has(level)) map[level] = level
+    } else if (!included.has(level)) {
+      map[level] = null
+    }
+  }
+  return Object.keys(map).length > 0 ? map : undefined
+}
+
 /** Supported reasoning effort levels for an `AgentModelInfo` exposed to the renderer / chat manager. */
 export function modelReasoningLevels(
   model: { reasoning?: boolean; reasoningLevels?: readonly AiReasoningEffort[] } | null | undefined,
@@ -238,7 +296,7 @@ export function modelReasoningLevels(
     const ordered = AI_REASONING_EFFORTS.filter((level) => valid.has(level))
     if (ordered.length > 0) return ordered
   }
-  return ['off', 'minimal', 'low', 'medium', 'high']
+  return [...DEFAULT_MODEL_REASONING_LEVELS]
 }
 
 /** Clamp `effort` to the closest level in `supported` (matching pi-ai's `clampThinkingLevel`). */
@@ -401,11 +459,13 @@ function normalizeCustomModel(raw: unknown): AiCustomModel | null {
   const item = raw as Record<string, unknown>
   const id = typeof item.id === 'string' ? item.id.trim() : ''
   if (!id) return null
+  const reasoningLevels = normalizeCustomModelReasoningLevels(item.reasoning, item.reasoningLevels)
   return {
     id,
     ...(typeof item.name === 'string' && item.name.trim() ? { name: item.name.trim() } : {}),
     ...(typeof item.images === 'boolean' ? { images: item.images } : {}),
     ...(typeof item.reasoning === 'boolean' ? { reasoning: item.reasoning } : {}),
+    ...(reasoningLevels ? { reasoningLevels } : {}),
     ...(typeof item.contextWindow === 'number' && item.contextWindow > 0 ? { contextWindow: Math.floor(item.contextWindow) } : {}),
     ...(typeof item.maxTokens === 'number' && item.maxTokens > 0 ? { maxTokens: Math.floor(item.maxTokens) } : {}),
   }

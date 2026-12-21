@@ -19,14 +19,25 @@ import {
   isChatModelDisabled,
   isExplicitModelRef,
   isProviderUsable,
+  modelReasoningLevels,
   modelRefKey,
+  normalizeCustomModelReasoningLevels,
   parseModelRefKey,
   slugifyProviderId,
   validChatReasoningEffortSetting,
   validReasoningEffort,
   validWindowsShellTool,
 } from '@shared/settings'
-import type { AiApiProtocol, AiCatalogProvider, AiCustomModel, AiModelRef, AiPromptOverrideKey, AiPromptOverrides, AiProviderConfig } from '@shared/types'
+import type {
+  AiApiProtocol,
+  AiCatalogProvider,
+  AiCustomModel,
+  AiModelRef,
+  AiPromptOverrideKey,
+  AiPromptOverrides,
+  AiProviderConfig,
+  AiReasoningEffort,
+} from '@shared/types'
 import { api, errorMessage } from '@renderer/api/client'
 import type { FieldValues } from '@renderer/ui/dialogs'
 import { AiPromptOverridesSection } from '@renderer/panels/AiPromptOverrides'
@@ -138,6 +149,23 @@ function CustomModelRow({
   onChange: (next: AiCustomModel) => void
   onRemove: () => void
 }) {
+  const currentLevels = modelReasoningLevels(model)
+  const hasXhigh = currentLevels.includes('xhigh')
+  const hasMax = currentLevels.includes('max')
+
+  const toggleExtendedEffort = (level: 'xhigh' | 'max', enabled: boolean) => {
+    const nextLevels = new Set<AiReasoningEffort>(currentLevels)
+    if (enabled) nextLevels.add(level)
+    else nextLevels.delete(level)
+    const normalized = normalizeCustomModelReasoningLevels(true, [...nextLevels])
+    const { reasoningLevels: _previous, ...rest } = model
+    onChange({
+      ...rest,
+      reasoning: true,
+      ...(normalized ? { reasoningLevels: normalized } : {}),
+    })
+  }
+
   return (
     <div className="og-ai-model" data-testid="ai-model-row">
       <div className="og-ai-model__fields">
@@ -181,7 +209,24 @@ function CustomModelRow({
       </div>
       <div className="og-ai-model__flags">
         <Checkbox label="Images" checked={Boolean(model.images)} onChange={(images) => onChange({ ...model, images })} />
-        <Checkbox label="Reasoning" checked={Boolean(model.reasoning)} onChange={(reasoning) => onChange({ ...model, reasoning })} />
+        <Checkbox
+          label="Reasoning"
+          checked={Boolean(model.reasoning)}
+          onChange={(reasoning) => {
+            if (reasoning) {
+              onChange({ ...model, reasoning: true })
+            } else {
+              const { reasoningLevels: _cleared, ...rest } = model
+              onChange({ ...rest, reasoning: false })
+            }
+          }}
+        />
+        {model.reasoning && (
+          <div className="og-ai-model__effort-flags" data-testid="ai-model-extended-reasoning">
+            <Checkbox label={AI_REASONING_EFFORT_LABELS.xhigh} checked={hasXhigh} onChange={(checked) => toggleExtendedEffort('xhigh', checked)} />
+            <Checkbox label={AI_REASONING_EFFORT_LABELS.max} checked={hasMax} onChange={(checked) => toggleExtendedEffort('max', checked)} />
+          </div>
+        )}
         {canRemove && <IconButton className="og-ai-model__remove" icon={Trash2} label="Remove model" size="sm" onClick={onRemove} />}
       </div>
     </div>

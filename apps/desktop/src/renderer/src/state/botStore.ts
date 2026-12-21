@@ -21,7 +21,7 @@ import type {
   MessageQuote,
   UpdateBotInput,
 } from '@shared/bots'
-import { DEFAULT_AI_REASONING_EFFORT } from '@shared/settings'
+import { clampReasoningEffort, DEFAULT_AI_REASONING_EFFORT, modelReasoningLevels } from '@shared/settings'
 import type { AiModelRef, AiReasoningEffort } from '@shared/types'
 import { api, errorMessage } from '@renderer/api/client'
 import { toast } from '@renderer/state/uiStore'
@@ -176,9 +176,18 @@ export const useBots = create<BotStoreState>()((set, get) => {
       set((state) => {
         const nextDegraded = degraded === undefined ? state.degraded : degraded
         const activeExists = !nextDegraded && (!state.activeBotId || bots.some((bot) => bot.id === state.activeBotId))
+        const nextDefaultModel = defaultModel !== undefined ? defaultModel : state.defaultModel
+        const nextDefaultEffort = defaultReasoningEffort !== undefined ? defaultReasoningEffort : state.defaultReasoningEffort
         const botModels = { ...state.botModels }
+        const botReasoningEfforts = { ...state.botReasoningEfforts }
         for (const bot of bots) {
           if (bot.id in botModels) botModels[bot.id] = bot.resolvedModel
+          if (bot.id in botReasoningEfforts) {
+            botReasoningEfforts[bot.id] = clampReasoningEffort(
+              bot.reasoningEffort ?? nextDefaultEffort,
+              modelReasoningLevels(bot.resolvedModel ?? nextDefaultModel),
+            )
+          }
         }
         return {
           bots,
@@ -188,6 +197,7 @@ export const useBots = create<BotStoreState>()((set, get) => {
           ...(degraded !== undefined ? { degraded: nextDegraded } : {}),
           loaded: true,
           botModels,
+          botReasoningEfforts,
           activeBotId: activeExists ? state.activeBotId : null,
         }
       })

@@ -2832,4 +2832,102 @@ describe('agent chat', () => {
     await page.getByTestId('chat-composer').waitFor()
     await page.getByText('Preserved design analysis response.').waitFor()
   })
+
+  test('sends opted-in xhigh and max on custom models and clamps without overwriting saved chatReasoningEffort', async () => {
+    const model = await standInAgentModel({ streamText: async (emit) => emit('Extended effort reply.') })
+    cleanups.push(model.close)
+
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+    })
+
+    app = await launchApp({ openPath: fixture.dir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+
+    const saved = await page.evaluate(
+      (baseUrl) =>
+        window.opengit.invoke('app.updateSettings', [
+          {
+            ai: {
+              providers: [
+                {
+                  id: 'standin',
+                  name: 'Stand-in',
+                  kind: 'custom',
+                  enabled: true,
+                  api: 'openai-completions',
+                  baseUrl,
+                  apiKey: 'stand-in-key',
+                  models: [
+                    {
+                      id: 'ext-thinker',
+                      name: 'Extended Thinker',
+                      images: true,
+                      reasoning: true,
+                      reasoningLevels: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+                    },
+                    { id: 'std-thinker', name: 'Standard Thinker', images: true, reasoning: true },
+                  ],
+                },
+              ],
+              defaultModel: { provider: 'standin', id: 'ext-thinker' },
+              chatModel: null,
+              reasoningEffort: 'low',
+            },
+          },
+        ]),
+      model.url,
+    )
+    expect(saved).toMatchObject({ ok: true })
+
+    await page.getByTestId('toolbar-chat').click()
+    await page.getByTestId('agent-chat').waitFor()
+
+    const modelSelect = page.getByTestId('chat-model')
+    const reasoningSelect = page.getByTestId('chat-reasoning')
+    await expect.poll(() => modelSelect.inputValue()).toBe('standin/ext-thinker')
+    await reasoningSelect.waitFor()
+    await expect
+      .poll(() => reasoningSelect.locator('option').evaluateAll((opts) => opts.map((o) => (o as HTMLOptionElement).value)))
+      .toEqual(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
+
+    // Select xhigh and send.
+    await reasoningSelect.selectOption('xhigh')
+    await page.getByTestId('chat-input').fill('Test xhigh')
+    await page.getByTestId('chat-input').press('Enter')
+    await page.getByTestId('chat-assistant').last().getByText('Extended effort reply.').waitFor()
+    await page.getByTestId('chat-stop').waitFor({ state: 'detached' })
+    expect((model.requests[0] as { reasoning_effort?: unknown }).reasoning_effort).toBe('xhigh')
+
+    // Select max and send.
+    await reasoningSelect.selectOption('max')
+    await page.getByTestId('chat-input').fill('Test max')
+    await page.getByTestId('chat-input').press('Enter')
+    await page.getByTestId('chat-assistant').nth(1).getByText('Extended effort reply.').waitFor()
+    await page.getByTestId('chat-stop').waitFor({ state: 'detached' })
+    expect((model.requests[1] as { reasoning_effort?: unknown }).reasoning_effort).toBe('max')
+
+    // Switch to reasoning-only model: clamps selector & wire effort to high while preserving saved chatReasoningEffort ('max').
+    await modelSelect.selectOption('standin/std-thinker')
+    await expect.poll(() => reasoningSelect.inputValue()).toBe('high')
+    await expect
+      .poll(() => reasoningSelect.locator('option').evaluateAll((opts) => opts.map((o) => (o as HTMLOptionElement).value)))
+      .toEqual(['off', 'minimal', 'low', 'medium', 'high'])
+    await page.getByTestId('chat-input').fill('Test clamped')
+    await page.getByTestId('chat-input').press('Enter')
+    await page.getByTestId('chat-assistant').nth(2).getByText('Extended effort reply.').waitFor()
+    await page.getByTestId('chat-stop').waitFor({ state: 'detached' })
+    expect((model.requests[2] as { reasoning_effort?: unknown }).reasoning_effort).toBe('high')
+
+    const persisted = await page.evaluate(() =>
+      window.opengit.invoke<{ ai: { reasoningEffort?: string; chatReasoningEffort?: string } }>('app.getSettings', []),
+    )
+    expect(persisted).toMatchObject({ ok: true, value: { ai: { reasoningEffort: 'low', chatReasoningEffort: 'max' } } })
+
+    // Switching back restores 'max'.
+    await modelSelect.selectOption('standin/ext-thinker')
+    await expect.poll(() => reasoningSelect.inputValue()).toBe('max')
+  })
 })

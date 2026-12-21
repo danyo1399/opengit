@@ -295,8 +295,7 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
         setDefaultModel(list.defaultModel)
         setDraftModel((prev) => {
           if (repoChanged || chatModelPrefChanged) return null
-          if (prev && list.models.some((m) => m.provider === prev.provider && m.id === prev.id)) return prev
-          return null
+          return prev ? (list.models.find((m) => m.provider === prev.provider && m.id === prev.id) ?? null) : null
         })
         setListLoaded(true)
       },

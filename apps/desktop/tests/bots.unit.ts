@@ -2374,4 +2374,102 @@ describe('idle compact-on-resume and optional proactive idle compaction', () => 
     expect(recorded[5]!.tools).toContain('bash')
     expect(recorded[5]!.tools).not.toContain('powershell')
   })
+
+  it('exposes xhigh/max on custom models, sends them on the wire, and preserves bot reasoningEffort when clamped', async () => {
+    const dataDir = await makeTempDir('opengit-bot-ext-data-')
+    const agentDir = await makeTempDir('opengit-bot-ext-agent-')
+    const server = await startFakeOpenAiServer(() => 'Bot extended reply.')
+    const makeAi = (extEnabled: boolean): AiSettings => ({
+      providers: [
+        {
+          id: 'local',
+          name: 'Local',
+          kind: 'custom',
+          enabled: true,
+          api: 'openai-completions',
+          baseUrl: server.url,
+          apiKey: '',
+          models: [
+            {
+              id: 'ext-thinker',
+              name: 'Extended Thinker',
+              reasoning: true,
+              ...(extEnabled ? { reasoningLevels: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] } : {}),
+            },
+            { id: 'cap-high', name: 'Cap High', reasoning: true },
+          ],
+        },
+      ],
+      defaultModel: { provider: 'local', id: 'ext-thinker' },
+      chatModel: null,
+      reasoningEffort: 'low',
+    })
+
+    const initialAi = makeAi(true)
+    const backend = createPiBackend({ agentDir: () => agentDir, initialSettings: initialAi })
+    const settledWaiters: Array<() => void> = []
+    const waitSettled = () => new Promise<void>((resolve) => settledWaiters.push(resolve))
+    const manager = createBotsApi({
+      backend,
+      dataDir: () => dataDir,
+      initialSettings: initialAi,
+      emitEvent: (ev, payload) => {
+        if (ev === 'bots:event' && (payload as AppEvents['bots:event']).event.type === 'settled') {
+          for (const done of settledWaiters.splice(0)) done()
+        }
+      },
+    })
+    closeables.push(() => manager.shutdown())
+
+    const bot = await manager.api.create({
+      name: 'ExtBot',
+      instructions: 'Think deeply.',
+      reasoningEffort: 'max',
+    })
+    expect(bot.resolvedModel?.reasoningLevels).toEqual(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
+
+    const turn1 = waitSettled()
+    await manager.api.prompt(bot.id, 'First turn at max')
+    await turn1
+    expect(server.requests[0]).toMatchObject({ model: 'ext-thinker', reasoning_effort: 'max' })
+
+    // Switching to a high-capped model clamps runtime effort to high without overwriting saved bot.reasoningEffort.
+    const clampedDetail = await manager.api.setModel(bot.id, { provider: 'local', id: 'cap-high' })
+    expect(clampedDetail.bot.reasoningEffort).toBe('max')
+    expect(clampedDetail.reasoningEffort).toBe('high')
+    const turn2 = waitSettled()
+    await manager.api.prompt(bot.id, 'Second turn capped')
+    await turn2
+    expect(server.requests[1]).toMatchObject({ model: 'cap-high', reasoning_effort: 'high' })
+
+    // Switching back restores max.
+    const restoredDetail = await manager.api.setModel(bot.id, { provider: 'local', id: 'ext-thinker' })
+    expect(restoredDetail.reasoningEffort).toBe('max')
+    const turn3 = waitSettled()
+    await manager.api.prompt(bot.id, 'Third turn restored')
+    await turn3
+    expect(server.requests[2]).toMatchObject({ model: 'ext-thinker', reasoning_effort: 'max' })
+
+    // Disabling xhigh/max via syncSettings clamps without clobbering saved reasoningEffort; re-enabling restores it.
+    const disabledAi = makeAi(false)
+    await backend.syncSettings(disabledAi)
+    await manager.syncSettings(disabledAi)
+    const afterDisable = await manager.api.open(bot.id)
+    expect(afterDisable.bot.reasoningEffort).toBe('max')
+    expect(afterDisable.reasoningEffort).toBe('high')
+    const turn4 = waitSettled()
+    await manager.api.prompt(bot.id, 'Fourth turn disabled')
+    await turn4
+    expect(server.requests[3]).toMatchObject({ model: 'ext-thinker', reasoning_effort: 'high' })
+
+    const reenabledAi = makeAi(true)
+    await backend.syncSettings(reenabledAi)
+    await manager.syncSettings(reenabledAi)
+    const afterReenable = await manager.api.open(bot.id)
+    expect(afterReenable.reasoningEffort).toBe('max')
+    const turn5 = waitSettled()
+    await manager.api.prompt(bot.id, 'Fifth turn reenabled')
+    await turn5
+    expect(server.requests[4]).toMatchObject({ model: 'ext-thinker', reasoning_effort: 'max' })
+  })
 })

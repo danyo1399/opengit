@@ -11,6 +11,7 @@ import { toolOutput, toolSummary, type AgentChatEvent, type AgentModelInfo } fro
 import { resolveBotCompactionSettings, type BotCompactionSettings } from '../shared/bots'
 import {
   clampReasoningEffort,
+  customModelThinkingLevelMap,
   DEFAULT_AI_SETTINGS,
   effectiveAiReasoningEffort,
   effectivePiShellTool,
@@ -172,13 +173,20 @@ function customModelConfig(
   model: AiCustomModel,
   defaults: { api?: string; baseUrl?: string },
 ): NonNullable<ProviderConfig['models']>[number] {
+  const reasoning = model.reasoning ?? false
+  const thinkingLevelMap = reasoning ? customModelThinkingLevelMap(model) : undefined
+  const hasExtendedEffort = Boolean(thinkingLevelMap?.xhigh || thinkingLevelMap?.max)
   return {
     id: model.id.trim(),
     name: model.name?.trim() || model.id.trim(),
     ...(defaults.api ? { api: defaults.api as never } : {}),
     ...(defaults.baseUrl ? { baseUrl: defaults.baseUrl } : {}),
     input: model.images ? ['text', 'image'] : ['text'],
-    reasoning: model.reasoning ?? false,
+    reasoning,
+    ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
+    ...(defaults.api === 'anthropic-messages' && hasExtendedEffort
+      ? { compat: { forceAdaptiveThinking: true } as never }
+      : {}),
     contextWindow: model.contextWindow ?? 128_000,
     maxTokens: model.maxTokens ?? 16_384,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },

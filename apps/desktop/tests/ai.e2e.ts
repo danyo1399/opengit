@@ -616,4 +616,161 @@ describe('AI assistance', () => {
       await endpoint.close()
     }
   })
+
+  test('toggles per-custom-model Extra high and Max reasoning levels in Preferences › AI and exposes them in Agent chat and Bots across restarts', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+      await fs.mkdir(f.path('user-data'), { recursive: true })
+    })
+    const userDataDir = fixture.path('user-data')
+    app = await launchApp({ openPath: fixture.dir, userDataDir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+
+    await page.evaluate(() =>
+      window.opengit.invoke('app.updateSettings', [
+        {
+          ai: {
+            providers: [
+              {
+                id: 'local',
+                name: 'Local',
+                kind: 'custom',
+                enabled: true,
+                api: 'openai-completions',
+                baseUrl: 'http://127.0.0.1:1/v1',
+                apiKey: '',
+                models: [{ id: 'qwen-custom', name: 'Qwen Custom', images: false, reasoning: false }],
+              },
+              {
+                id: 'openai',
+                name: 'OpenAI',
+                kind: 'builtin',
+                enabled: true,
+                apiKey: 'sk-test-key',
+                models: [{ id: 'openai-custom', name: 'OpenAI Custom', images: false, reasoning: false }],
+              },
+            ],
+            defaultModel: { provider: 'local', id: 'qwen-custom' },
+            chatModel: null,
+          },
+        },
+      ]),
+    )
+
+    await page.getByRole('tablist', { name: 'Open repositories' }).getByRole('button', { name: 'Preferences', exact: true }).click()
+    await page.getByTestId('preferences').waitFor()
+    await page.locator('.og-pref__nav').getByRole('button', { name: 'AI', exact: true }).click()
+    await page.getByTestId('preferences-ai').waitFor()
+
+    // Expand both provider cards.
+    await page.getByTestId('ai-provider-local').getByRole('button', { expanded: false }).click()
+    await page.getByTestId('ai-provider-openai').getByRole('button', { expanded: false }).click()
+
+    const localRow = page.getByTestId('ai-provider-local').getByTestId('ai-model-row').first()
+    const openaiRow = page.getByTestId('ai-provider-openai').getByTestId('ai-model-row').first()
+
+    // Extended checkboxes are hidden until Reasoning is checked.
+    await expect.poll(() => localRow.getByTestId('ai-model-extended-reasoning').count()).toBe(0)
+    await expect.poll(() => openaiRow.getByTestId('ai-model-extended-reasoning').count()).toBe(0)
+
+    // Custom endpoint model: check Reasoning -> check Extra high & Max -> uncheck Reasoning clears them -> re-check & enable both.
+    await localRow.getByRole('checkbox', { name: 'Reasoning', exact: true }).check()
+    await localRow.getByTestId('ai-model-extended-reasoning').waitFor()
+    await localRow.getByRole('checkbox', { name: 'Extra high', exact: true }).check()
+    await localRow.getByRole('checkbox', { name: 'Max', exact: true }).check()
+    await waitFor(
+      () =>
+        page.evaluate(() =>
+          window.opengit.invoke<{ ai: { providers: Array<{ id: string; models: Array<{ id: string; reasoningLevels?: string[] }> }> } }>(
+            'app.getSettings',
+            [],
+          ),
+        ),
+      (res) => {
+        if (!res.ok) return false
+        const m = res.value.ai.providers.find((p) => p.id === 'local')?.models[0]
+        return JSON.stringify(m?.reasoningLevels) === JSON.stringify(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
+      },
+      'custom model reasoningLevels to persist',
+    )
+
+    await localRow.getByRole('checkbox', { name: 'Reasoning', exact: true }).uncheck()
+    await expect.poll(() => localRow.getByTestId('ai-model-extended-reasoning').count()).toBe(0)
+    await waitFor(
+      () =>
+        page.evaluate(() =>
+          window.opengit.invoke<{ ai: { providers: Array<{ id: string; models: Array<{ id: string; reasoningLevels?: string[] }> }> } }>(
+            'app.getSettings',
+            [],
+          ),
+        ),
+      (res) => {
+        if (!res.ok) return false
+        const m = res.value.ai.providers.find((p) => p.id === 'local')?.models[0]
+        return m?.reasoningLevels === undefined
+      },
+      'unchecking Reasoning to clear reasoningLevels',
+    )
+
+    await localRow.getByRole('checkbox', { name: 'Reasoning', exact: true }).check()
+    await localRow.getByTestId('ai-model-extended-reasoning').waitFor()
+    await expect.poll(() => localRow.getByRole('checkbox', { name: 'Extra high', exact: true }).isChecked()).toBe(false)
+    await expect.poll(() => localRow.getByRole('checkbox', { name: 'Max', exact: true }).isChecked()).toBe(false)
+    await localRow.getByRole('checkbox', { name: 'Extra high', exact: true }).check()
+    await localRow.getByRole('checkbox', { name: 'Max', exact: true }).check()
+
+    // User-added custom model under built-in provider: enable Max only.
+    await openaiRow.getByRole('checkbox', { name: 'Reasoning', exact: true }).check()
+    await openaiRow.getByTestId('ai-model-extended-reasoning').waitFor()
+    await openaiRow.getByRole('checkbox', { name: 'Max', exact: true }).check()
+    await waitFor(
+      () =>
+        page.evaluate(() =>
+          window.opengit.invoke<{ ai: { providers: Array<{ id: string; models: Array<{ id: string; reasoningLevels?: string[] }> }> } }>(
+            'app.getSettings',
+            [],
+          ),
+        ),
+      (res) => {
+        if (!res.ok) return false
+        const m = res.value.ai.providers.find((p) => p.id === 'openai')?.models[0]
+        return JSON.stringify(m?.reasoningLevels) === JSON.stringify(['off', 'minimal', 'low', 'medium', 'high', 'max'])
+      },
+      'built-in provider custom model reasoningLevels to persist',
+    )
+
+    // Restart and confirm Agent chat and Bots selectors expose Extra high and Max.
+    await app.close()
+    app = null
+    app = await launchApp({ openPath: fixture.dir, userDataDir })
+    await app.page.getByTestId('repo-view').waitFor()
+
+    await app.page.getByTestId('toolbar-chat').click()
+    await app.page.getByTestId('agent-chat').waitFor()
+    const chatReasoning = app.page.getByTestId('chat-reasoning')
+    await chatReasoning.waitFor()
+    await expect
+      .poll(() => chatReasoning.locator('option').evaluateAll((opts) => opts.map((o) => (o as HTMLOptionElement).value)))
+      .toEqual(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
+    await expect.poll(() => chatReasoning.locator('option[value="xhigh"]').textContent()).toBe('Reasoning: Extra high')
+    await expect.poll(() => chatReasoning.locator('option[value="max"]').textContent()).toBe('Reasoning: Max')
+
+    await app.page.getByTestId('toolbar-bots').click()
+    await app.page.getByTestId('bots-new').click()
+    const createDialog = app.page.getByRole('dialog', { name: 'New bot' })
+    await createDialog.waitFor()
+    await createDialog.getByLabel('Name').fill('Extended Effort Bot')
+    await createDialog.getByLabel('Instructions').fill('Use extended reasoning.')
+    await createDialog.getByRole('button', { name: 'Create bot' }).click()
+
+    const botReasoning = app.page.getByTestId('bot-reasoning')
+    await botReasoning.waitFor()
+    await expect
+      .poll(() => botReasoning.locator('option').evaluateAll((opts) => opts.map((o) => (o as HTMLOptionElement).value)))
+      .toEqual(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
+    await expect.poll(() => botReasoning.locator('option[value="xhigh"]').textContent()).toBe('Reasoning: Extra high')
+    await expect.poll(() => botReasoning.locator('option[value="max"]').textContent()).toBe('Reasoning: Max')
+  })
 })
