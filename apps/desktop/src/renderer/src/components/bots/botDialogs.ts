@@ -62,12 +62,12 @@ export async function openCreateBotDialog(): Promise<BotSummary | null> {
         validate: botNameError,
       },
       {
-        name: 'instructions',
+        name: 'profile',
         type: 'textarea',
-        label: 'Instructions',
+        label: 'Profile',
         rows: 5,
-        placeholder: 'Describe this bot’s role, expertise, and how it should respond (Markdown)…',
-        hint: 'Saved in SQLite and written to the bot’s generated agents.md file.',
+        placeholder: 'Describe this bot’s profile — its role, expertise, and how it should respond (Markdown)…',
+        hint: 'Bot profile saved in SQLite and written to the bot’s generated agents.md file.',
       },
       {
         name: 'model',
@@ -82,7 +82,7 @@ export async function openCreateBotDialog(): Promise<BotSummary | null> {
       const modelValue = String(values.model ?? '')
       return createBot({
         name: String(values.name ?? '').trim(),
-        instructions: String(values.instructions ?? ''),
+        profile: String(values.profile ?? ''),
         model: modelValue ? parseModelRefKey(modelValue) : null,
       })
     },
@@ -100,7 +100,7 @@ function validateNonNegativeWholeNumber(unit: string): (value: string) => string
   }
 }
 
-/** Open the "Edit bot" dialog to update name, instructions, model override, or compaction settings. */
+/** Open the "Edit bot" dialog to update name, bot profile, model override, or compaction settings. */
 export async function openEditBotDialog(bot: BotSummary): Promise<BotSummary | null> {
   const { models, defaultModel, updateBot } = useBots.getState()
   const defaultIdleMinutes = Math.round(DEFAULT_BOT_RESUME_COMPACT_IDLE_MS / 60_000)
@@ -121,12 +121,12 @@ export async function openEditBotDialog(bot: BotSummary): Promise<BotSummary | n
         validate: botNameError,
       },
       {
-        name: 'instructions',
+        name: 'profile',
         type: 'textarea',
-        label: 'Instructions',
-        value: bot.instructions,
+        label: 'Profile',
+        value: bot.profile,
         rows: 6,
-        placeholder: 'Describe this bot’s role, expertise, and how it should respond (Markdown)…',
+        placeholder: 'Describe this bot’s profile — its role, expertise, and how it should respond (Markdown)…',
       },
       {
         name: 'model',
@@ -207,7 +207,7 @@ export async function openEditBotDialog(bot: BotSummary): Promise<BotSummary | n
       const resumeCompactMinTokens = floorRaw ? Number(floorRaw) : DEFAULT_BOT_RESUME_COMPACT_MIN_TOKENS
       return updateBot(bot.id, {
         name: String(values.name ?? '').trim(),
-        instructions: String(values.instructions ?? ''),
+        profile: String(values.profile ?? ''),
         model: modelValue ? parseModelRefKey(modelValue) : null,
         settings: {
           compaction: {

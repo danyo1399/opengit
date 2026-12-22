@@ -654,10 +654,11 @@ describe('main/db/recovery openManagedDatabase', () => {
 })
 
 describe('bots.sqlite integration with migration framework', () => {
-  it('exports BOTS_MIGRATIONS v1..v6 matching BOTS_SCHEMA_VERSION = 6 and upgrades a real v1 database', async () => {
-    expect(BOTS_SCHEMA_VERSION).toBe(6)
-    expect(BOTS_MIGRATIONS.map((m) => m.version)).toEqual([1, 2, 3, 4, 5, 6])
+  it('exports BOTS_MIGRATIONS v1..v7 matching BOTS_SCHEMA_VERSION = 7 and upgrades a real v1 database', async () => {
+    expect(BOTS_SCHEMA_VERSION).toBe(7)
+    expect(BOTS_MIGRATIONS.map((m) => m.version)).toEqual([1, 2, 3, 4, 5, 6, 7])
     expect(BOTS_MIGRATIONS.find((m) => m.version === 6)?.destructive).toBe(true)
+    expect(BOTS_MIGRATIONS.find((m) => m.version === 7)?.destructive).toBeUndefined()
 
     const dir = await makeTempDir()
     const dbPath = path.join(dir, 'bots.sqlite')
@@ -680,15 +681,18 @@ describe('bots.sqlite integration with migration framework', () => {
     })
     closeables.push(() => db.close())
 
-    expect(db.getSchemaVersion()).toBe(6)
-    expect(appliedSteps).toEqual(['1->2', '2->3', '3->4', '4->5', '5->6'])
+    expect(db.getSchemaVersion()).toBe(7)
+    expect(appliedSteps).toEqual(['1->2', '2->3', '3->4', '4->5', '5->6', '6->7'])
     expect(db.listBots()).toHaveLength(1)
+    expect(db.getBot('legacy-bot')?.profile).toBe('Old instructions')
     expect(db.searchMessages('legacy-bot', { query: 'searchable' })).toHaveLength(1)
     expect(() => db.verifyFtsIntegrity()).not.toThrow()
 
     const check = openSqliteConnection(dbPath)
     try {
       expect(hasColumn(check, 'bots', 'access_mode')).toBe(false)
+      expect(hasColumn(check, 'bots', 'instructions')).toBe(false)
+      expect(hasColumn(check, 'bots', 'profile')).toBe(true)
     } finally {
       check.close()
     }
@@ -720,7 +724,7 @@ describe('bots.sqlite integration with migration framework', () => {
     expect(seenAlerts).toHaveLength(1)
 
     // Writes are blocked with a clear degraded-mode error.
-    await expect(service.api.create({ name: 'Should Fail', instructions: 'nope' })).rejects.toThrow(/degraded mode/i)
+    await expect(service.api.create({ name: 'Should Fail', profile: 'nope' })).rejects.toThrow(/degraded mode/i)
     await expect(service.api.open('any')).rejects.toThrow(/degraded mode/i)
     await expect(service.api.delete('any')).rejects.toThrow(/degraded mode/i)
     await expect(service.api.prompt('any', 'hi')).rejects.toThrow(/degraded mode/i)

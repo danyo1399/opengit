@@ -317,19 +317,21 @@ async function startFakeOpenAiServer(
 }
 
 describe('agents.md generation and parsing round-trip', () => {
-  it('round-trips frontmatter with optional model override and markdown instructions', () => {
+  it('round-trips frontmatter with optional model override and markdown profile under ## Profile', () => {
     const rendered = renderBotAgentsMd({
       id: 'reviewer-a1b2c3',
       name: 'Reviewer',
       createdAt: Date.UTC(2026, 11, 20, 12, 0, 0),
       model: { provider: 'anthropic', id: 'claude-sonnet-4-5' },
-      instructions: '# Role\n\nReview changes carefully.\n\n- Check edge cases\n- Keep feedback concise',
+      profile: '# Role\n\nReview changes carefully.\n\n- Check edge cases\n- Keep feedback concise',
     })
 
     expect(rendered).toContain('id: reviewer-a1b2c3')
     expect(rendered).toContain('name: Reviewer')
     expect(rendered).toContain('created: 2026-12-20')
     expect(rendered).toContain('model: { provider: anthropic, id: claude-sonnet-4-5 }')
+    expect(rendered).not.toContain('\nprofile:')
+    expect(rendered).toContain('\n\n## Profile\n\n# Role\n\nReview changes carefully.')
 
     const parsed = parseBotAgentsMd(rendered)
     expect(parsed).toEqual({
@@ -337,38 +339,55 @@ describe('agents.md generation and parsing round-trip', () => {
       name: 'Reviewer',
       created: '2026-12-20',
       model: { provider: 'anthropic', id: 'claude-sonnet-4-5' },
-      instructions: '# Role\n\nReview changes carefully.\n\n- Check edge cases\n- Keep feedback concise',
+      profile: '# Role\n\nReview changes carefully.\n\n- Check edge cases\n- Keep feedback concise',
     })
   })
 
-  it('omits model when null and quotes YAML-special names safely', () => {
+  it('omits model when null, handles empty profile, and stops before sibling ## sections', () => {
     const rendered = renderBotAgentsMd({
       id: 'bot-ff00aa',
       name: 'QA: "true" #1',
       createdAt: Date.UTC(2026, 11, 20),
       model: null,
-      instructions: 'Be direct.',
+      profile: 'Be direct.',
     })
     expect(rendered).not.toContain('\nmodel:')
+    expect(rendered).not.toContain('\nprofile:')
+    expect(rendered).toContain('\n\n## Profile\n\nBe direct.\n')
     const parsed = parseBotAgentsMd(rendered)
     expect(parsed).toEqual({
       id: 'bot-ff00aa',
       name: 'QA: "true" #1',
       created: '2026-12-20',
       model: null,
-      instructions: 'Be direct.',
+      profile: 'Be direct.',
     })
+
+    const emptyRendered = renderBotAgentsMd({
+      id: 'empty-001122',
+      name: 'Empty',
+      createdAt: Date.UTC(2026, 11, 20),
+      model: null,
+      profile: '',
+    })
+    expect(emptyRendered).not.toContain('## Profile')
+    expect(parseBotAgentsMd(emptyRendered).profile).toBe('')
+
+    const withSibling = `${rendered}\n## Rules\n\n- Never commit secrets.\n`
+    expect(parseBotAgentsMd(withSibling).profile).toBe('Be direct.')
   })
 
-  it('renders persona prompt explicitly from bot name, home folder, and instructions', () => {
+  it('renders persona prompt explicitly from bot name, home folder, and profile', () => {
     const prompt = renderBotPersonaPrompt({
       name: 'Docs Helper',
-      instructions: 'Write clear technical prose.',
+      profile: 'Write clear technical prose.',
       homeDir: '/tmp/profile/bots/docs-helper-123456',
     })
     expect(prompt).toContain('Docs Helper')
     expect(prompt).toContain('/tmp/profile/bots/docs-helper-123456')
-    expect(prompt).toContain('Write clear technical prose.')
+    expect(prompt).toContain('Follow your bot profile:\nWrite clear technical prose.')
+    expect(prompt).not.toContain('Follow these role instructions:')
+    expect(prompt).toContain('create_bot(name, profile, model?)')
   })
 
   it('validates bot IDs, names, initials, and previews', () => {
@@ -442,7 +461,7 @@ describe('SQLite bots database schema, WAL mode, quote persistence, and cascadin
       name: 'Helper',
       createdAt: 1000,
       updatedAt: 1000,
-      instructions: 'Help out.',
+      profile: 'Help out.',
       model: { provider: 'standin', id: 'stand-in' },
       reasoningEffort: 'low',
       settings: defaultBotSettings(),
@@ -510,7 +529,7 @@ describe('BotsApi lifecycle and edge cases', () => {
     // Create writes home folder + agents.md, without creating a pi session yet.
     const bot = await manager.api.create({
       name: 'Reviewer',
-      instructions: 'Inspect code carefully.',
+      profile: 'Inspect code carefully.',
       model: { provider: 'standin', id: 'stand-in' },
     })
     expect(bot.id).toMatch(/^reviewer-[0-9a-f]{6}$/)
@@ -519,10 +538,13 @@ describe('BotsApi lifecycle and edge cases', () => {
 
     const agentsMdPath = path.join(dataDir, 'bots', bot.id, 'agents.md')
     expect(existsSync(agentsMdPath)).toBe(true)
-    const parsedInitial = parseBotAgentsMd(await fs.readFile(agentsMdPath, 'utf8'))
+    const agentsMdRaw = await fs.readFile(agentsMdPath, 'utf8')
+    expect(agentsMdRaw).toContain('\n\n## Profile\n\nInspect code carefully.')
+    expect(agentsMdRaw).not.toContain('\nprofile:')
+    const parsedInitial = parseBotAgentsMd(agentsMdRaw)
     expect(parsedInitial.id).toBe(bot.id)
     expect(parsedInitial.name).toBe('Reviewer')
-    expect(parsedInitial.instructions).toBe('Inspect code carefully.')
+    expect(parsedInitial.profile).toBe('Inspect code carefully.')
     expect(parsedInitial.model).toEqual({ provider: 'standin', id: 'stand-in' })
 
     const piDir = path.join(dataDir, 'bots', bot.id, 'pi')
@@ -581,14 +603,14 @@ describe('BotsApi lifecycle and edge cases', () => {
     // Update rewrites agents.md and updates SQLite + live session persona prompt.
     const updated = await manager.api.update(bot.id, {
       name: 'Senior Reviewer',
-      instructions: 'Focus on security and performance.',
+      profile: 'Focus on security and performance.',
       model: null,
     })
     expect(updated.name).toBe('Senior Reviewer')
     expect(updated.model).toBeNull()
     const parsedUpdated = parseBotAgentsMd(await fs.readFile(agentsMdPath, 'utf8'))
     expect(parsedUpdated.name).toBe('Senior Reviewer')
-    expect(parsedUpdated.instructions).toBe('Focus on security and performance.')
+    expect(parsedUpdated.profile).toBe('Focus on security and performance.')
     expect(parsedUpdated.model).toBeNull()
 
     // Delete aborts/disposes live session, removes folder recursively, and removes SQLite row.
@@ -616,20 +638,20 @@ describe('BotsApi lifecycle and edge cases', () => {
     closeables.push(() => manager.shutdown())
 
     failWrites = true
-    await expect(manager.api.create({ name: 'Broken', instructions: 'nope' })).rejects.toThrow('disk full')
+    await expect(manager.api.create({ name: 'Broken', profile: 'nope' })).rejects.toThrow('disk full')
     expect((await manager.api.list()).bots).toEqual([])
 
     failWrites = false
-    const created = await manager.api.create({ name: 'Stable', instructions: 'original' })
+    const created = await manager.api.create({ name: 'Stable', profile: 'original' })
 
     failWrites = true
     await expect(
-      manager.api.update(created.id, { name: 'Should Not Persist', instructions: 'mutated' }),
+      manager.api.update(created.id, { name: 'Should Not Persist', profile: 'mutated' }),
     ).rejects.toThrow('disk full')
 
     const reloaded = await manager.api.open(created.id)
     expect(reloaded.bot.name).toBe('Stable')
-    expect(reloaded.bot.instructions).toBe('original')
+    expect(reloaded.bot.profile).toBe('original')
   })
 
   it('always runs bots with readOnly: false, executes sandbox tools without prompting, and still gates approval-required tools', async () => {
@@ -685,7 +707,7 @@ describe('BotsApi lifecycle and edge cases', () => {
     })
     closeables.push(() => manager.shutdown())
 
-    const bot = await manager.api.create({ name: 'Runner', instructions: 'Run tools.' })
+    const bot = await manager.api.create({ name: 'Runner', profile: 'Run tools.' })
 
     // 1. Sandbox mutating tool (`bash`) runs without prompting and session has `readOnly: false`.
     currentTool = 'bash'
@@ -778,7 +800,7 @@ describe('BotsApi lifecycle and edge cases', () => {
     const run1 = startInstance()
     const bot = await run1.manager.api.create({
       name: 'Persistent Bot',
-      instructions: 'Remember our conversation.',
+      profile: 'Remember our conversation.',
     })
     const settled1 = run1.waitSettled()
     await run1.manager.api.prompt(bot.id, 'First message before restart')
@@ -976,7 +998,7 @@ describe('compaction settings, near-full reserveTokens, and compaction_end event
 
     const bot = await manager.api.create({
       name: 'Compactor',
-      instructions: 'Stay sharp.',
+      profile: 'Stay sharp.',
       settings: { compaction: { enabled: true, keepRecentTokens: 6_000 } },
     })
     expect(bot.settings.compaction).toEqual({ enabled: true, reserveTokens: null, keepRecentTokens: 6_000 })
@@ -1068,7 +1090,7 @@ describe('compaction settings, near-full reserveTokens, and compaction_end event
     })
     closeables.push(() => manager.shutdown())
 
-    const bot = await manager.api.create({ name: 'LongLived', instructions: 'Be helpful.' })
+    const bot = await manager.api.create({ name: 'LongLived', profile: 'Be helpful.' })
     const s1 = waitSettled()
     await manager.api.prompt(bot.id, 'The launch code is ORION-9942.')
     await s1
@@ -1157,7 +1179,7 @@ describe('compaction settings, near-full reserveTokens, and compaction_end event
     // Trigger threshold = 4000 - 3800 = 200 tokens, keepRecentTokens = 80.
     const bot = await manager.api.create({
       name: 'AutoCompactor',
-      instructions: 'Stay compact.',
+      profile: 'Stay compact.',
       settings: { compaction: { enabled: true, reserveTokens: 3_800, keepRecentTokens: 80 } },
     })
 
@@ -1242,7 +1264,7 @@ describe('compaction settings, near-full reserveTokens, and compaction_end event
     // 1. Regression: ~27k-token conversation on 128k model with default settings must NOT auto-compact.
     const largeBot = await manager.api.create({
       name: 'NoMidTurnCompact',
-      instructions: 'Stay sharp.',
+      profile: 'Stay sharp.',
     })
     const l1 = waitSettled()
     await manager.api.prompt(largeBot.id, `Context part 1: ${'alpha '.repeat(4_000)}`)
@@ -1263,7 +1285,7 @@ describe('compaction settings, near-full reserveTokens, and compaction_end event
     // 2. Small-window clamp: 4k model with unset reserveTokens gets reserve=1000 (trigger=3000) and does not compact on small steps.
     const smallBot = await manager.api.create({
       name: 'SmallWindowBot',
-      instructions: 'Be concise.',
+      profile: 'Be concise.',
       model: { provider: 'standin', id: 'small-4k' },
     })
     const sm1 = waitSettled()
@@ -1284,7 +1306,7 @@ describe('compaction settings, near-full reserveTokens, and compaction_end event
     // 4. Manual Compact now… still works when automatic threshold compaction is disabled.
     const manualOnlyBot = await manager.api.create({
       name: 'ManualOnly',
-      instructions: 'Manual compact only.',
+      profile: 'Manual compact only.',
       model: { provider: 'standin', id: 'small-4k' },
       settings: { compaction: { enabled: false, keepRecentTokens: 20_000 } },
     })
@@ -1464,7 +1486,7 @@ describe('FTS5 history index synchronization, BM25 ranking, and retrieval tools'
       name: 'Other Bot',
       createdAt: 2000,
       updatedAt: 2000,
-      instructions: '',
+      profile: '',
       model: null,
       reasoningEffort: null,
       settings: defaultBotSettings(),
@@ -1600,7 +1622,7 @@ describe('FTS5 history index synchronization, BM25 ranking, and retrieval tools'
     })
     closeables.push(() => manager.shutdown())
 
-    const bot = await manager.api.create({ name: 'FullAccessBot', instructions: 'Run tools.' })
+    const bot = await manager.api.create({ name: 'FullAccessBot', profile: 'Run tools.' })
     const done = waitSettled()
     await manager.api.prompt(bot.id, 'Check tools')
     await done
@@ -1630,7 +1652,7 @@ describe('long-term memory: remember upsert/dedupe, recall_memories FTS search, 
       name: 'Memory Bot',
       createdAt: 1000,
       updatedAt: 1000,
-      instructions: 'Remember important facts.',
+      profile: 'Remember important facts.',
       model: null,
       reasoningEffort: null,
       settings: defaultBotSettings(),
@@ -1715,7 +1737,7 @@ describe('long-term memory: remember upsert/dedupe, recall_memories FTS search, 
 
     const prompt = renderBotPersonaPrompt({
       name: 'Archivist',
-      instructions: 'Stay organized.',
+      profile: 'Stay organized.',
       memories: [{ kind: 'preference', content: 'Always use TypeScript strict mode' }],
     })
     expect(prompt).toContain('bot_search_history')
@@ -1746,7 +1768,7 @@ describe('long-term memory: remember upsert/dedupe, recall_memories FTS search, 
         }
       },
     })
-    const bot = await mgr1.api.create({ name: 'MemoryAssistant', instructions: 'Be helpful.' })
+    const bot = await mgr1.api.create({ name: 'MemoryAssistant', profile: 'Be helpful.' })
     const p1 = new Promise<void>((r) => settled1Waiters.push(r))
     await mgr1.api.prompt(bot.id, 'My timezone is Pacific/Auckland')
     await p1
@@ -1814,7 +1836,7 @@ describe('idle compact-on-resume and optional proactive idle compaction', () => 
     const mgr1 = createBotsApi({ backend: fake.backend, dataDir: () => dataDir })
     const created = await mgr1.api.create({
       name: 'Configurable',
-      instructions: 'Stay lean.',
+      profile: 'Stay lean.',
       settings: {
         resumeCompactIdleMs: 15 * 60 * 1_000,
         resumeCompactMinTokens: 10_000,
@@ -1992,7 +2014,7 @@ describe('idle compact-on-resume and optional proactive idle compaction', () => 
     })
     closeables.push(() => manager.shutdown())
 
-    const bot = await manager.api.create({ name: 'ResumeBot', instructions: 'Be helpful.' })
+    const bot = await manager.api.create({ name: 'ResumeBot', profile: 'Be helpful.' })
 
     // Turn 1: initial message has no prior activity -> no compaction.
     const s1 = waitSettled()
@@ -2100,7 +2122,7 @@ describe('idle compact-on-resume and optional proactive idle compaction', () => 
     })
     closeables.push(() => manager.shutdown())
 
-    const bot = await manager.api.create({ name: 'Abortable', instructions: 'Test abort.' })
+    const bot = await manager.api.create({ name: 'Abortable', profile: 'Test abort.' })
     const s1 = new Promise<void>((r) => settledWaiters.push(r))
     await manager.api.prompt(bot.id, 'Turn one')
     await s1
@@ -2150,7 +2172,7 @@ describe('idle compact-on-resume and optional proactive idle compaction', () => 
     })
     closeables.push(() => mgrFake.shutdown())
 
-    const bot1 = await mgrFake.api.create({ name: 'Resilient', instructions: 'Always answer.' })
+    const bot1 = await mgrFake.api.create({ name: 'Resilient', profile: 'Always answer.' })
     const w1 = new Promise<void>((r) => settled1.push(r))
     await mgrFake.api.prompt(bot1.id, 'First message')
     await w1
@@ -2222,7 +2244,7 @@ describe('idle compact-on-resume and optional proactive idle compaction', () => 
     const run1 = startReal()
     const bot2 = await run1.manager.api.create({
       name: 'ResilientReal',
-      instructions: 'Stay helpful.',
+      profile: 'Stay helpful.',
       settings: {
         compaction: { enabled: false, keepRecentTokens: 100 },
         resumeCompactIdleMs: 30 * 60 * 1_000,
@@ -2321,7 +2343,7 @@ describe('idle compact-on-resume and optional proactive idle compaction', () => 
     const run1 = startReal()
     const bot = await run1.manager.api.create({
       name: 'ColdResumeReal',
-      instructions: 'Be concise.',
+      profile: 'Be concise.',
       settings: {
         compaction: { enabled: false, keepRecentTokens: 100 },
         resumeCompactIdleMs: 30 * 60 * 1_000,
@@ -2413,7 +2435,7 @@ describe('idle compact-on-resume and optional proactive idle compaction', () => 
     // 1. Default (proactiveIdleCompact: false): no background work while idle.
     const lazyBot = await manager.api.create({
       name: 'LazyBot',
-      instructions: 'Stay lazy.',
+      profile: 'Stay lazy.',
       settings: { resumeCompactIdleMs: 30, resumeCompactMinTokens: 5_000, proactiveIdleCompact: false },
     })
     const sLazy = waitSettled()
@@ -2425,7 +2447,7 @@ describe('idle compact-on-resume and optional proactive idle compaction', () => 
     // 2. Opt-in proactiveIdleCompact: true -> timer fires after idle threshold and compacts in background.
     const hotBot = await manager.api.create({
       name: 'HotBot',
-      instructions: 'Stay warm.',
+      profile: 'Stay warm.',
       settings: { resumeCompactIdleMs: 40, resumeCompactMinTokens: 5_000, proactiveIdleCompact: true },
     })
     const sHot1 = waitSettled()
@@ -2511,7 +2533,7 @@ describe('idle compact-on-resume and optional proactive idle compaction', () => 
 
     const bot = await manager.api.create({
       name: 'IsoBot',
-      instructions: 'Inherit default effort.',
+      profile: 'Inherit default effort.',
       reasoningEffort: null,
     })
     const turn1 = waitSettled()
@@ -2603,7 +2625,7 @@ describe('idle compact-on-resume and optional proactive idle compaction', () => 
     })
     closeables.push(() => manager.shutdown())
 
-    const bot = await manager.api.create({ name: 'WinShellBot', instructions: 'Use shell.' })
+    const bot = await manager.api.create({ name: 'WinShellBot', profile: 'Use shell.' })
 
     // 1. Default win32 bot session enables powershell (never bash) alongside custom tools.
     const turn1 = waitSettled()
@@ -2696,7 +2718,7 @@ describe('idle compact-on-resume and optional proactive idle compaction', () => 
 
     const bot = await manager.api.create({
       name: 'ExtBot',
-      instructions: 'Think deeply.',
+      profile: 'Think deeply.',
       reasoningEffort: 'max',
     })
     expect(bot.resolvedModel?.reasoningLevels).toEqual(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
@@ -2782,8 +2804,9 @@ describe('idle compact-on-resume and optional proactive idle compaction', () => 
     raw.close()
 
     const db = openBotsDb(dbPath)
-    expect(db.getSchemaVersion()).toBe(6)
+    expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
     expect(db.listBots()).toHaveLength(3)
+    expect(db.getBot('ro-bot')?.profile).toBe('Previously readonly.')
     expect(db.getBot('ask-bot')?.parentBotId).toBe('ro-bot')
     expect(db.searchMessages('ro-bot', { query: 'preserved' })).toHaveLength(1)
     expect(db.listMemories('ro-bot').map((m) => m.content)).toEqual(['v5 preserved memory'])
@@ -2851,7 +2874,7 @@ describe('per-bot showThinkingAndTools setting', () => {
     const dataDir = await makeTempDir()
     const fake = createFakeBackend()
     const mgr1 = createBotsApi({ backend: fake.backend, dataDir: () => dataDir })
-    const created = await mgr1.api.create({ name: 'Trace Bot', instructions: 'Test traces.' })
+    const created = await mgr1.api.create({ name: 'Trace Bot', profile: 'Test traces.' })
     expect(created.settings.showThinkingAndTools).toBe(false)
 
     const agentsPath = path.join(dataDir, 'bots', created.id, 'agents.md')
@@ -2879,11 +2902,66 @@ describe('per-bot showThinkingAndTools setting', () => {
     expect(list.bots.find((b) => b.id === created.id)?.settings.showThinkingAndTools).toBe(true)
 
     // Per-bot scoping: another bot defaults to false.
-    const other = await mgr2.api.create({ name: 'Clean Bot', instructions: 'Default hidden.' })
+    const other = await mgr2.api.create({ name: 'Clean Bot', profile: 'Default hidden.' })
     expect(other.settings.showThinkingAndTools).toBe(false)
 
     const disabled = await mgr2.api.update(created.id, { settings: { showThinkingAndTools: false } })
     expect(disabled.settings.showThinkingAndTools).toBe(false)
     mgr2.shutdown()
+  })
+})
+
+describe('schema v7 migration (bots.instructions -> bots.profile)', () => {
+  it('migrates v6 bots.sqlite to v7, renames instructions to profile, and preserves all rows and FTS indexes', async () => {
+    const dataDir = await makeTempDir('opengit-bot-v7-mig-')
+    const dbPath = path.join(dataDir, 'bots.sqlite')
+
+    const raw = openSqliteConnection(dbPath)
+    configureSqliteConnection(raw)
+    migrateDatabase(raw, { name: 'bots', migrations: BOTS_MIGRATIONS.slice(0, 6) })
+    raw.prepare(
+      `INSERT INTO bots (id, name, parent_bot_id, created_at, updated_at, instructions, greeted, unread)
+       VALUES (?, ?, NULL, ?, ?, ?, 0, 0)`,
+    ).run('md-bot', 'Markdown Bot', 1000, 1000, '# Role\n\nFocus on clarity.\n\n- Be thorough')
+    raw.prepare(
+      `INSERT INTO bots (id, name, parent_bot_id, created_at, updated_at, instructions, greeted, unread)
+       VALUES (?, ?, 'md-bot', ?, ?, ?, 0, 0)`,
+    ).run('empty-bot', 'Empty Bot', 1001, 1001, '')
+    raw.prepare(
+      `INSERT INTO bot_messages (bot_id, role, kind, payload, search_text, at)
+       VALUES (?, 'user', 'text', ?, ?, ?)`,
+    ).run('md-bot', JSON.stringify({ kind: 'user', text: 'v6 preserved message', at: 1100 }), 'v6 preserved message', 1100)
+    raw.prepare(
+      `INSERT INTO bot_memory (bot_id, kind, content, created_at, updated_at, last_used_at)
+       VALUES (?, 'fact', ?, 1200, 1200, 1200)`,
+    ).run('md-bot', 'v6 preserved memory')
+    raw.prepare(
+      `INSERT INTO bot_tool_approvals (bot_id, tool_name, policy, updated_at)
+       VALUES (?, 'create_issue', 'always', 1300)`,
+    ).run('md-bot')
+    raw.exec("INSERT INTO bot_messages_fts(bot_messages_fts) VALUES('rebuild');")
+    raw.exec("INSERT INTO bot_memory_fts(bot_memory_fts) VALUES('rebuild');")
+    raw.close()
+
+    const db = openBotsDb(dbPath)
+    closeables.push(() => db.close())
+    expect(db.getSchemaVersion()).toBe(7)
+    expect(BOTS_SCHEMA_VERSION).toBe(7)
+    expect(db.listBots()).toHaveLength(2)
+    expect(db.getBot('md-bot')?.profile).toBe('# Role\n\nFocus on clarity.\n\n- Be thorough')
+    expect(db.getBot('empty-bot')?.profile).toBe('')
+    expect(db.getBot('empty-bot')?.parentBotId).toBe('md-bot')
+    expect(db.searchMessages('md-bot', { query: 'preserved' })).toHaveLength(1)
+    expect(db.listMemories('md-bot').map((m) => m.content)).toEqual(['v6 preserved memory'])
+    expect([...db.getAlwaysAllowedTools('md-bot')]).toEqual(['create_issue'])
+    expect(() => db.verifyFtsIntegrity()).not.toThrow()
+
+    const verify = openSqliteConnection(dbPath)
+    try {
+      expect(hasColumn(verify, 'bots', 'profile')).toBe(true)
+      expect(hasColumn(verify, 'bots', 'instructions')).toBe(false)
+    } finally {
+      verify.close()
+    }
   })
 })

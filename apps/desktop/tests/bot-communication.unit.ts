@@ -339,7 +339,7 @@ describe('Shared origin, chain, persona, and completion tracker helpers', () => 
   it('includes bot-to-bot messaging guidance and strict reply discipline on active bot turns', () => {
     const basePrompt = renderBotPersonaPrompt({
       name: 'Reviewer',
-      instructions: 'Review carefully.',
+      profile: 'Review carefully.',
       peerBots: [{ id: 'arch-1', name: 'Architect' }],
     })
     expect(basePrompt).toContain('## Bot-to-bot messaging')
@@ -349,7 +349,7 @@ describe('Shared origin, chain, persona, and completion tracker helpers', () => 
 
     const replyPrompt = renderBotPersonaPrompt({
       name: 'Reviewer',
-      instructions: 'Review carefully.',
+      profile: 'Review carefully.',
       activeBotOrigin: { botId: 'arch-1', botName: 'Architect', hops: 1, maxHops: 5 },
     })
     expect(replyPrompt).toContain('## Active turn: replying to a bot-origin message')
@@ -386,7 +386,7 @@ describe('Bots DB persistence for origin and chain metadata', () => {
       name: 'Target',
       createdAt: 1000,
       updatedAt: 1000,
-      instructions: '',
+      profile: '',
       model: null,
       reasoningEffort: null,
       settings: {
@@ -498,8 +498,8 @@ describe('Bot manager headless runs, serialization, and loop guards', () => {
     })
     closeables.push(() => manager.shutdown())
 
-    const botA = await manager.api.create({ name: 'Alpha', instructions: 'Delegate when asked.' })
-    const botB = await manager.api.create({ name: 'Beta', instructions: 'Answer concisely.' })
+    const botA = await manager.api.create({ name: 'Alpha', profile: 'Delegate when asked.' })
+    const botB = await manager.api.create({ name: 'Beta', profile: 'Answer concisely.' })
     botBId = botB.id
 
     await manager.api.prompt(botA.id, 'Ask Beta')
@@ -576,9 +576,9 @@ describe('Bot manager headless runs, serialization, and loop guards', () => {
     })
     closeables.push(() => manager.shutdown())
 
-    const sender1 = await manager.api.create({ name: 'Sender One', instructions: '' })
-    const sender2 = await manager.api.create({ name: 'Sender Two', instructions: '' })
-    const botB = await manager.api.create({ name: 'Target', instructions: '' })
+    const sender1 = await manager.api.create({ name: 'Sender One', profile: '' })
+    const sender2 = await manager.api.create({ name: 'Sender Two', profile: '' })
+    const botB = await manager.api.create({ name: 'Target', profile: '' })
     botBId = botB.id
 
     await manager.api.prompt(sender1.id, 'Send first')
@@ -650,10 +650,10 @@ describe('Bot manager headless runs, serialization, and loop guards', () => {
     })
     closeables.push(() => depthManager.shutdown())
 
-    const b0 = await depthManager.api.create({ name: 'B0', instructions: '' })
-    const b1 = await depthManager.api.create({ name: 'B1', instructions: '' })
-    const b2 = await depthManager.api.create({ name: 'B2', instructions: '' })
-    const b3 = await depthManager.api.create({ name: 'B3', instructions: '' })
+    const b0 = await depthManager.api.create({ name: 'B0', profile: '' })
+    const b1 = await depthManager.api.create({ name: 'B1', profile: '' })
+    const b2 = await depthManager.api.create({ name: 'B2', profile: '' })
+    const b3 = await depthManager.api.create({ name: 'B3', profile: '' })
     botIds = [b0.id, b1.id, b2.id, b3.id]
 
     await depthManager.api.prompt(b0.id, 'DEPTH_TEST')
@@ -692,9 +692,9 @@ describe('Bot manager headless runs, serialization, and loop guards', () => {
     })
     closeables.push(() => budgetManager.shutdown())
 
-    const s0 = await budgetManager.api.create({ name: 'S0', instructions: '' })
-    const s1 = await budgetManager.api.create({ name: 'S1', instructions: '' })
-    const s2 = await budgetManager.api.create({ name: 'S2', instructions: '' })
+    const s0 = await budgetManager.api.create({ name: 'S0', profile: '' })
+    const s1 = await budgetManager.api.create({ name: 'S1', profile: '' })
+    const s2 = await budgetManager.api.create({ name: 'S2', profile: '' })
     targetIds = [s0.id, s1.id, s2.id]
 
     await budgetManager.api.prompt(s0.id, 'BUDGET_TEST')

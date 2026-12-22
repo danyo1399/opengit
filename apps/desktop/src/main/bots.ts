@@ -416,7 +416,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       id: record.id,
       name: record.name,
       parentBotId: record.parentBotId,
-      instructions: record.instructions,
+      profile: record.profile,
       createdAt: record.createdAt,
       updatedAt: record.updatedAt,
       model: record.model,
@@ -537,7 +537,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         : []
     return renderBotPersonaPrompt({
       name: record.name,
-      instructions: record.instructions,
+      profile: record.profile,
       homeDir,
       memories,
       peerBots,
@@ -953,7 +953,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       parentBotId,
       createdAt: timestamp,
       updatedAt: timestamp,
-      instructions: input.instructions ?? '',
+      profile: input.profile ?? '',
       model: normalizeModelRef(input.model),
       reasoningEffort: validReasoningEffort(input.reasoningEffort) ?? null,
       settings: normalizeBotSettings(input.settings),
@@ -968,7 +968,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       id: record.id,
       name: record.name,
       createdAt: record.createdAt,
-      instructions: record.instructions,
+      profile: record.profile,
       parentBotId: record.parentBotId,
       model: record.model,
     })
@@ -991,7 +991,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   async function createSubBotFromTool(input: {
     callerBotId: string
     name: string
-    instructions: string
+    profile: string
     model?: AiModelRef | null
   }): Promise<CreateSubBotResult> {
     const store = ensureDb()
@@ -1006,7 +1006,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     try {
       const created = await createBotRecord({
         name: input.name,
-        instructions: input.instructions,
+        profile: input.profile,
         parentBotId: input.callerBotId,
         model: modelCheck.model,
       })
@@ -1781,7 +1781,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       const nameError = botNameError(nextName)
       if (nameError) throw new Error(nameError)
 
-      const nextInstructions = patch.instructions !== undefined ? patch.instructions : current.instructions
+      const nextProfile = patch.profile !== undefined ? patch.profile : current.profile
       const nextModel = patch.model !== undefined ? normalizeModelRef(patch.model) : current.model
       const nextReasoning =
         patch.reasoningEffort !== undefined
@@ -1794,14 +1794,14 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       const timestamp = now()
 
       const needsAgentsMdRewrite =
-        patch.name !== undefined || patch.instructions !== undefined || patch.model !== undefined
+        patch.name !== undefined || patch.profile !== undefined || patch.model !== undefined
       if (needsAgentsMdRewrite) {
         // Write agents.md atomically BEFORE mutating SQLite; a failed write aborts the update.
         const agentsMd = renderBotAgentsMd({
           id: current.id,
           name: nextName,
           createdAt: current.createdAt,
-          instructions: nextInstructions,
+          profile: nextProfile,
           parentBotId: current.parentBotId,
           model: nextModel,
         })
@@ -1810,7 +1810,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
 
       const updated = store.updateBot(botId, {
         name: nextName,
-        instructions: nextInstructions,
+        profile: nextProfile,
         model: nextModel,
         reasoningEffort: nextReasoning,
         settings: nextSettings,
@@ -1821,7 +1821,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       const live = resolvedLive.get(botId)
       if (live && !live.disposed) {
         live.botName = updated.name
-        if (patch.name !== undefined || patch.instructions !== undefined) {
+        if (patch.name !== undefined || patch.profile !== undefined) {
           live.handle.setPersonaPrompt?.(
             buildPersonaPromptForRecord(updated, live.homeDir, activePromptContextFor(live.activeOrigin, live.activeChain)),
           )
@@ -1972,7 +1972,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         id: current.id,
         name: current.name,
         createdAt: current.createdAt,
-        instructions: current.instructions,
+        profile: current.profile,
         parentBotId: current.parentBotId,
         model: normalized,
       })

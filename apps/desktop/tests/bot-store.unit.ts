@@ -43,7 +43,7 @@ function makeBot(overrides: Partial<BotSummary> = {}): BotSummary {
     id: 'reviewer-112233',
     name: 'Reviewer',
     parentBotId: null,
-    instructions: 'Be concise.',
+    profile: 'Be concise.',
     createdAt: 1000,
     updatedAt: 1000,
     model: null,

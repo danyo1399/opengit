@@ -900,7 +900,7 @@ export interface BotsApi {
   list(): Promise<BotListInfo>
   /** Create a bot, its home folder, its generated `agents.md`, and its SQLite row. */
   create(input: CreateBotInput): Promise<BotSummary>
-  /** Update a bot's name, instructions, model, or reasoning effort (writes `agents.md` first). */
+  /** Update a bot's name, profile, model, or reasoning effort (writes `agents.md` first). */
   update(botId: string, patch: UpdateBotInput): Promise<BotSummary>
   /** Abort and dispose any live session, remove the bot's home folder recursively, and delete its SQLite row. */
   delete(botId: string): Promise<void>

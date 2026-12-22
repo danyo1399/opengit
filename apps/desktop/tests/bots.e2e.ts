@@ -167,7 +167,7 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     const dialog = page.getByRole('dialog', { name: 'New bot' })
     await dialog.waitFor()
     await dialog.getByLabel('Name').fill('Welcome Bot')
-    await dialog.getByLabel('Instructions').fill('Assist across all projects.')
+    await dialog.getByLabel('Profile').fill('Assist across all projects.')
     await dialog.getByRole('button', { name: 'Create bot' }).click()
 
     await page.getByTestId('bot-chat-title').getByText('Welcome Bot').waitFor()
@@ -179,10 +179,12 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     expect(existsSync(path.join(userDataDir, 'bots.sqlite'))).toBe(true)
 
     const agentsMd = await fs.readFile(path.join(botsDir, botFolders[0], 'agents.md'), 'utf8')
+    expect(agentsMd).toContain('\n\n## Profile\n\nAssist across all projects.')
+    expect(agentsMd).not.toContain('\nprofile:')
     expect(parseBotAgentsMd(agentsMd)).toMatchObject({
       id: botFolders[0],
       name: 'Welcome Bot',
-      instructions: 'Assist across all projects.',
+      profile: 'Assist across all projects.',
       model: null,
     })
   })
@@ -233,7 +235,7 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     const createDialog = page.getByRole('dialog', { name: 'New bot' })
     await createDialog.waitFor()
     await createDialog.getByLabel('Name').fill('SQLite Expert')
-    await createDialog.getByLabel('Instructions').fill('Be concise and focus on SQLite internals.')
+    await createDialog.getByLabel('Profile').fill('Be concise and focus on SQLite internals.')
     await createDialog.getByRole('button', { name: 'Create bot' }).click()
 
     await page.getByTestId('bot-chat-title').getByText('SQLite Expert').waitFor()
@@ -242,10 +244,12 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     const [botId] = await fs.readdir(botsDir)
     expect(botId).toMatch(/^sqlite-expert-[0-9a-f]{6}$/)
     const agentsMdPath = path.join(botsDir, botId, 'agents.md')
-    expect(parseBotAgentsMd(await fs.readFile(agentsMdPath, 'utf8'))).toMatchObject({
+    const initialAgentsMd = await fs.readFile(agentsMdPath, 'utf8')
+    expect(initialAgentsMd).toContain('\n\n## Profile\n\nBe concise and focus on SQLite internals.')
+    expect(parseBotAgentsMd(initialAgentsMd)).toMatchObject({
       id: botId,
       name: 'SQLite Expert',
-      instructions: 'Be concise and focus on SQLite internals.',
+      profile: 'Be concise and focus on SQLite internals.',
     })
     const piDir = path.join(botsDir, botId, 'pi')
     expect((await fs.readdir(piDir)).filter((name) => name.endsWith('.jsonl'))).toEqual([])
@@ -288,13 +292,15 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     const editDialog = page.getByRole('dialog', { name: 'Edit bot' })
     await editDialog.waitFor()
     await editDialog.getByLabel('Name').fill('DB Guide')
-    await editDialog.getByLabel('Instructions').fill('Updated SQLite instructions.')
+    await editDialog.getByLabel('Profile').fill('Updated SQLite profile.')
     await editDialog.getByRole('button', { name: 'Save changes' }).click()
     await page.getByTestId('bot-chat-title').getByText('DB Guide').waitFor()
-    expect(parseBotAgentsMd(await fs.readFile(agentsMdPath, 'utf8'))).toMatchObject({
+    const updatedAgentsMd = await fs.readFile(agentsMdPath, 'utf8')
+    expect(updatedAgentsMd).toContain('\n\n## Profile\n\nUpdated SQLite profile.')
+    expect(parseBotAgentsMd(updatedAgentsMd)).toMatchObject({
       id: botId,
       name: 'DB Guide',
-      instructions: 'Updated SQLite instructions.',
+      profile: 'Updated SQLite profile.',
     })
 
     // Return to list view and verify avatar initials, name, and last-message preview.
@@ -330,7 +336,7 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     expect(sizeAfterRestart).toBeGreaterThan(sizeAfterFirstTurn)
     const restartReq = endpoint.requests.at(-1)!
     expect(restartReq.messages.some((m) => m.text.includes('First hello'))).toBe(true)
-    expect(restartReq.system).toContain('Updated SQLite instructions.')
+    expect(restartReq.system).toContain('Updated SQLite profile.')
 
     // 6. Remove pi session file and restart -> DB transcript survives, next prompt creates fresh session under same bot ID.
     await app.close()
@@ -453,7 +459,7 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     const createDialog = page.getByRole('dialog', { name: 'New bot' })
     await createDialog.waitFor()
     await createDialog.getByLabel('Name').fill('Archivist')
-    await createDialog.getByLabel('Instructions').fill('Track decisions and exact details.')
+    await createDialog.getByLabel('Profile').fill('Track decisions and exact details.')
     await createDialog.getByRole('button', { name: 'Create bot' }).click()
     await page.getByTestId('bot-chat-title').getByText('Archivist').waitFor()
 
@@ -592,7 +598,7 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     const createA = page.getByRole('dialog', { name: 'New bot' })
     await createA.waitFor()
     await createA.getByLabel('Name').fill('Large Idle Bot')
-    await createA.getByLabel('Instructions').fill('Be concise.')
+    await createA.getByLabel('Profile').fill('Be concise.')
     await createA.getByRole('button', { name: 'Create bot' }).click()
     await page.getByTestId('bot-chat-title').getByText('Large Idle Bot').waitFor()
 
@@ -619,7 +625,7 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     const createB = page.getByRole('dialog', { name: 'New bot' })
     await createB.waitFor()
     await createB.getByLabel('Name').fill('Small Idle Bot')
-    await createB.getByLabel('Instructions').fill('Short answers.')
+    await createB.getByLabel('Profile').fill('Short answers.')
     await createB.getByRole('button', { name: 'Create bot' }).click()
     await page.getByTestId('bot-chat-title').getByText('Small Idle Bot').waitFor()
 
@@ -765,7 +771,7 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     const dialogA = page.getByRole('dialog', { name: 'New bot' })
     await dialogA.waitFor()
     await dialogA.getByLabel('Name').fill('Builder')
-    await dialogA.getByLabel('Instructions').fill('Write files and open files when asked.')
+    await dialogA.getByLabel('Profile').fill('Write files and open files when asked.')
     await dialogA.getByRole('button', { name: 'Create bot' }).click()
     await page.getByTestId('bot-chat-title').getByText('Builder').waitFor()
 
@@ -845,7 +851,7 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     const dialogB = page.getByRole('dialog', { name: 'New bot' })
     await dialogB.waitFor()
     await dialogB.getByLabel('Name').fill('Fresh Bot')
-    await dialogB.getByLabel('Instructions').fill('Open files when asked.')
+    await dialogB.getByLabel('Profile').fill('Open files when asked.')
     await dialogB.getByRole('button', { name: 'Create bot' }).click()
     await page.getByTestId('bot-chat-title').getByText('Fresh Bot').waitFor()
 
@@ -928,7 +934,7 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     const dialog = page.getByRole('dialog', { name: 'New bot' })
     await dialog.waitFor()
     await dialog.getByLabel('Name').fill('Unconfined Bot')
-    await dialog.getByLabel('Instructions').fill('Access files wherever requested.')
+    await dialog.getByLabel('Profile').fill('Access files wherever requested.')
     await dialog.getByRole('button', { name: 'Create bot' }).click()
     await page.getByTestId('bot-chat-title').getByText('Unconfined Bot').waitFor()
 
@@ -1054,7 +1060,7 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
       window.opengit.invoke('bots.create', [
         {
           name: 'Architect',
-          instructions: 'Coordinate tasks with peers.',
+          profile: 'Coordinate tasks with peers.',
           model: { provider: 'bot-a-ai', id: 'model-a' },
         },
       ]),
@@ -1066,7 +1072,7 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
       window.opengit.invoke('bots.create', [
         {
           name: 'Reviewer',
-          instructions: 'Review checklists concisely.',
+          profile: 'Review checklists concisely.',
           model: { provider: 'bot-b-ai', id: 'model-b' },
         },
       ]),
@@ -1206,7 +1212,7 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     for (let i = 0; i <= 6; i++) {
       const created = (await page.evaluate(
         (name: string) =>
-          window.opengit.invoke('bots.create', [{ name, instructions: 'Relay messages.' }]),
+          window.opengit.invoke('bots.create', [{ name, profile: 'Relay messages.' }]),
         `Relay ${i}`,
       )) as { ok: boolean; value: { id: string } }
       expect(created.ok).toBe(true)
@@ -1347,12 +1353,12 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
 
     const createdPing = (await page.evaluate(() =>
       window.opengit.invoke('bots.create', [
-        { name: 'Ping', instructions: 'Talk to Pong.', model: { provider: 'ping-ai', id: 'ping-model' } },
+        { name: 'Ping', profile: 'Talk to Pong.', model: { provider: 'ping-ai', id: 'ping-model' } },
       ]),
     )) as { ok: boolean; value: { id: string } }
     const createdPong = (await page.evaluate(() =>
       window.opengit.invoke('bots.create', [
-        { name: 'Pong', instructions: 'Talk to Ping.', model: { provider: 'pong-ai', id: 'pong-model' } },
+        { name: 'Pong', profile: 'Talk to Ping.', model: { provider: 'pong-ai', id: 'pong-model' } },
       ]),
     )) as { ok: boolean; value: { id: string } }
     pingId = createdPing.value.id
@@ -1412,7 +1418,7 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     const dialogA = page.getByRole('dialog', { name: 'New bot' })
     await dialogA.waitFor()
     await dialogA.getByLabel('Name').fill('Trace Bot')
-    await dialogA.getByLabel('Instructions').fill('Use tools when asked.')
+    await dialogA.getByLabel('Profile').fill('Use tools when asked.')
     await dialogA.getByRole('button', { name: 'Create bot' }).click()
     await page.getByTestId('bot-chat-title').getByText('Trace Bot').waitFor()
 
@@ -1463,7 +1469,7 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     const dialogB = page.getByRole('dialog', { name: 'New bot' })
     await dialogB.waitFor()
     await dialogB.getByLabel('Name').fill('Clean Bot')
-    await dialogB.getByLabel('Instructions').fill('Stay clean.')
+    await dialogB.getByLabel('Profile').fill('Stay clean.')
     await dialogB.getByRole('button', { name: 'Create bot' }).click()
     await page.getByTestId('bot-chat-title').getByText('Clean Bot').waitFor()
     expect(await page.getByTestId('bot-toggle-traces').getAttribute('aria-pressed')).toBe('false')

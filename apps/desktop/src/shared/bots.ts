@@ -289,7 +289,7 @@ export interface BotSummary {
   id: string
   name: string
   parentBotId: string | null
-  instructions: string
+  profile: string
   createdAt: number
   updatedAt: number
   /** Optional explicit model override stored on this bot; null means app default. */
@@ -341,7 +341,7 @@ export interface BotDetail {
 
 export interface CreateBotInput {
   name: string
-  instructions: string
+  profile: string
   parentBotId?: string | null
   model?: AiModelRef | null
   reasoningEffort?: AiReasoningEffort | null
@@ -350,7 +350,7 @@ export interface CreateBotInput {
 
 export interface UpdateBotInput {
   name?: string
-  instructions?: string
+  profile?: string
   model?: AiModelRef | null
   reasoningEffort?: AiReasoningEffort | null
   settings?: BotSettingsPatch
@@ -418,7 +418,7 @@ export interface BotAgentsMdData {
   id: string
   name: string
   createdAt: number
-  instructions: string
+  profile: string
   parentBotId?: string | null
   model?: AiModelRef | null
 }
@@ -437,9 +437,14 @@ export function renderBotAgentsMd(bot: BotAgentsMdData): string {
     lines.push(`model: { provider: ${formatYamlScalar(bot.model.provider.trim())}, id: ${formatYamlScalar(bot.model.id.trim())} }`)
   }
   lines.push('---')
-  const body = bot.instructions.replace(/\r\n/g, '\n')
-  if (!body) return `${lines.join('\n')}\n`
-  return `${lines.join('\n')}\n${body.endsWith('\n') ? body : `${body}\n`}`
+  const sections: string[] = []
+  const profileBody = bot.profile.replace(/\r\n/g, '\n')
+  if (profileBody) {
+    const normalizedProfile = profileBody.endsWith('\n') ? profileBody.slice(0, -1) : profileBody
+    sections.push(`## Profile\n\n${normalizedProfile}`)
+  }
+  if (sections.length === 0) return `${lines.join('\n')}\n`
+  return `${lines.join('\n')}\n\n${sections.join('\n\n')}\n`
 }
 
 export interface ParsedBotAgentsMd {
@@ -448,10 +453,10 @@ export interface ParsedBotAgentsMd {
   created: string
   parentBotId?: string
   model: AiModelRef | null
-  instructions: string
+  profile: string
 }
 
-/** Parse a generated `agents.md` file back into its frontmatter and instructions body (used for verification). */
+/** Parse a generated `agents.md` file back into its frontmatter and profile section (used for verification). */
 export function parseBotAgentsMd(content: string): ParsedBotAgentsMd {
   const normalized = content.replace(/\r\n/g, '\n')
   const match = /^---\n([\s\S]*?)\n---\n?([\s\S]*)$/.exec(normalized)
@@ -478,8 +483,24 @@ export function parseBotAgentsMd(content: string): ParsedBotAgentsMd {
       model = { provider: m.provider.trim(), id: m.id.trim() }
     }
   }
-  const instructions = match[2].endsWith('\n') ? match[2].slice(0, -1) : match[2]
-  return { id, name, created, ...(parentBotId ? { parentBotId } : {}), model, instructions }
+  const rawBody = match[2]
+  let profile = ''
+  const profileHeading = /(?:^|\n)## Profile[ \t]*(?:\n|$)/.exec(rawBody)
+  if (profileHeading) {
+    let after = rawBody.slice(profileHeading.index + profileHeading[0].length)
+    if (after.startsWith('\n')) after = after.slice(1)
+    const nextSibling = /\n## [^\n]+/.exec(after)
+    if (nextSibling) {
+      after = after.slice(0, nextSibling.index)
+      if (after.endsWith('\n')) after = after.slice(0, -1)
+    } else if (after.endsWith('\n')) {
+      after = after.slice(0, -1)
+    }
+    profile = after
+  } else {
+    profile = rawBody.endsWith('\n') ? rawBody.slice(0, -1) : rawBody
+  }
+  return { id, name, created, ...(parentBotId ? { parentBotId } : {}), model, profile }
 }
 
 /** Estimate token count for plain prompt text using the conservative chars/4 heuristic. */
@@ -532,7 +553,7 @@ export function renderBotMemorySection(
  */
 export function renderBotPersonaPrompt(bot: {
   name: string
-  instructions: string
+  profile: string
   homeDir?: string
   memories?: readonly BotPromptMemory[]
   peerBots?: ReadonlyArray<{ id: string; name: string }>
@@ -546,9 +567,9 @@ export function renderBotPersonaPrompt(bot: {
   if (bot.homeDir) {
     sections.push(`Your dedicated home folder is ${bot.homeDir}. You are not tied to a Git repository unless the user asks you to work with a specific path.`)
   }
-  const body = bot.instructions.trim()
+  const body = bot.profile.trim()
   if (body) {
-    sections.push(`Follow these role instructions:\n${body}`)
+    sections.push(`Follow your bot profile:\n${body}`)
   }
   sections.push(
     [
@@ -572,7 +593,7 @@ export function renderBotPersonaPrompt(bot: {
   const maxDepth = bot.maxSubBotDepth ?? DEFAULT_BOT_MAX_SUB_BOT_DEPTH
   const subBotLines = [
     '## Sub-bots and monitoring',
-    `- You can create child sub-bots with \`create_bot(name, instructions, model?)\` (approval required, max creation depth ${maxDepth} levels).`,
+    `- You can create child sub-bots with \`create_bot(name, profile, model?)\` (approval required, max creation depth ${maxDepth} levels).`,
     '- Use `list_bots()` to list your child bots and `bot_status(botId)` to inspect a descendant’s state (running/idle, last message, unread count).',
     '- Use `stop_bot(botId)` (approval required) to abort a live run on one of your descendants.',
     '- When a child sub-bot settles a run, its parent is automatically notified via a system summary message.',

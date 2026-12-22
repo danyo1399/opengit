@@ -289,7 +289,7 @@
   color: var(--text-strong);
 }
 
-.og-bots__intro-instructions {
+.og-bots__intro-profile {
   margin: 0;
   font-size: var(--font-size-sm);
   color: var(--text-muted);

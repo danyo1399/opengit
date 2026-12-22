@@ -57,7 +57,7 @@ export interface BotRecord {
   parentBotId: string | null
   createdAt: number
   updatedAt: number
-  instructions: string
+  profile: string
   model: AiModelRef | null
   reasoningEffort: AiReasoningEffort | null
   settings: BotSettings
@@ -128,7 +128,7 @@ export interface BotToolApprovalRecord {
   updatedAt: number
 }
 
-export const BOTS_SCHEMA_VERSION = 6
+export const BOTS_SCHEMA_VERSION = 7
 
 function parseModelJson(raw: unknown): AiModelRef | null {
   if (typeof raw !== 'string' || !raw.trim()) return null
@@ -156,7 +156,7 @@ function rowToBotRecord(row: Record<string, unknown>): BotRecord {
       typeof row.parent_bot_id === 'string' && row.parent_bot_id.trim() ? row.parent_bot_id.trim() : null,
     createdAt: Number(row.created_at),
     updatedAt: Number(row.updated_at),
-    instructions: String(row.instructions ?? ''),
+    profile: String(row.profile ?? ''),
     model: parseModelJson(row.model),
     reasoningEffort: reasoning,
     settings: parseBotSettingsJson(row.settings),
@@ -383,7 +383,7 @@ export interface BotsDb {
     id: string,
     patch: {
       name?: string
-      instructions?: string
+      profile?: string
       model?: AiModelRef | null
       reasoningEffort?: AiReasoningEffort | null
       settings?: BotSettings
@@ -598,6 +598,15 @@ export const BOTS_MIGRATIONS: readonly Migration[] = [
       }
     },
   },
+  {
+    version: 7,
+    description: 'Rename bots.instructions column to profile',
+    up({ db }) {
+      if (hasColumn(db, 'bots', 'instructions') && !hasColumn(db, 'bots', 'profile')) {
+        db.exec('ALTER TABLE bots RENAME COLUMN instructions TO profile;')
+      }
+    },
+  },
 ]
 
 /** Verify both external-content FTS5 indexes are internally consistent. */
@@ -629,7 +638,7 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
   const stmtGetBot = db.prepare('SELECT * FROM bots WHERE id = ?')
   const stmtInsertBot = db.prepare(`
     INSERT INTO bots (
-      id, name, parent_bot_id, created_at, updated_at, instructions, model, reasoning_effort,
+      id, name, parent_bot_id, created_at, updated_at, profile, model, reasoning_effort,
       settings, pi_session_file, greeted, last_message, last_message_at, unread
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `)
@@ -637,7 +646,7 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
     UPDATE bots SET
       name = ?,
       updated_at = ?,
-      instructions = ?,
+      profile = ?,
       model = ?,
       reasoning_effort = ?,
       settings = ?,
@@ -756,7 +765,7 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
         bot.parentBotId ?? null,
         bot.createdAt,
         bot.updatedAt,
-        bot.instructions,
+        bot.profile,
         serializeModelJson(bot.model),
         bot.reasoningEffort,
         serializeBotSettingsJson(bot.settings),
@@ -774,7 +783,7 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
       const next: BotRecord = {
         ...current,
         ...(patch.name !== undefined ? { name: patch.name } : {}),
-        ...(patch.instructions !== undefined ? { instructions: patch.instructions } : {}),
+        ...(patch.profile !== undefined ? { profile: patch.profile } : {}),
         ...(patch.model !== undefined ? { model: patch.model } : {}),
         ...(patch.reasoningEffort !== undefined ? { reasoningEffort: patch.reasoningEffort } : {}),
         ...(patch.settings !== undefined ? { settings: patch.settings } : {}),
@@ -788,7 +797,7 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
       stmtUpdateBot.run(
         next.name,
         next.updatedAt,
-        next.instructions,
+        next.profile,
         serializeModelJson(next.model),
         next.reasoningEffort,
         serializeBotSettingsJson(next.settings),

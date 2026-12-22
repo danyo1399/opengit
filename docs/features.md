@@ -179,7 +179,9 @@ per-bot compaction and trace-visibility settings, transcripts, external-content 
 and long-term memories in `bots.sqlite` (WAL mode, cascading `bot_messages` and
 `bot_memory`) alongside per-bot home folders under `bots/<botId>/{agents.md, pi/}`.
 `agents.md` is atomically generated from SQLite on create and update (write-first
-so a failed write aborts the update), pi SDK sessions are created lazily on the
+so a failed write aborts the update), rendering the bot profile under a
+`## Profile` heading while keeping frontmatter unchanged; pi SDK sessions are
+created lazily on the
 first message using the bot ID as session ID with `cwd` set to the bot home
 folder, messages support Teams/WhatsApp-style quote replies persisted in the
 payload JSON and sent as model context, and the UI transcript survives restarts
@@ -227,7 +229,7 @@ approval in v1 (with per-bot persisted `"always"` grants), bot commits inherit
 the active profile's
 `GIT_CONFIG_GLOBAL` identity, and tool chips/approval cards display the
 originating bot name. Bots can also create and monitor sub-bots through four
-`agent-management` tools: approval-gated `create_bot(name, instructions, model?)`
+`agent-management` tools: approval-gated `create_bot(name, profile, model?)`
 (with SQLite `parent_bot_id REFERENCES bots(id) ON DELETE SET NULL`, optional
 `agents.md` `parent` frontmatter, UI parent badges, and a 2-level creation depth
 cap in v1), `list_bots(includeDescendants?)`, `bot_status(botId)`, and

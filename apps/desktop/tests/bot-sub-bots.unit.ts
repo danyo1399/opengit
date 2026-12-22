@@ -243,7 +243,7 @@ function makeDbBotRecord(id: string, name: string, parentBotId: string | null = 
     parentBotId,
     createdAt: 1000,
     updatedAt: 1000,
-    instructions: '',
+    profile: '',
     model: null,
     reasoningEffort: null,
     settings: {
@@ -268,7 +268,7 @@ describe('Schema v4 parentage migration and agents.md parent frontmatter', () =>
     closeables.push(() => db.close())
 
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(6)
+    expect(BOTS_SCHEMA_VERSION).toBe(7)
 
     db.insertBot(makeDbBotRecord('parent-1', 'Parent', null))
     db.insertBot(makeDbBotRecord('child-1', 'Child One', 'parent-1'))
@@ -343,8 +343,8 @@ describe('Schema v4 parentage migration and agents.md parent frontmatter', () =>
 
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
-    expect(db.getSchemaVersion()).toBe(6)
-    expect(db.getBot('legacy-1')).toMatchObject({ id: 'legacy-1', name: 'Legacy Bot', parentBotId: null })
+    expect(db.getSchemaVersion()).toBe(7)
+    expect(db.getBot('legacy-1')).toMatchObject({ id: 'legacy-1', name: 'Legacy Bot', parentBotId: null, profile: 'Old bot.' })
 
     db.insertBot(makeDbBotRecord('legacy-child-1', 'Legacy Child', 'legacy-1'))
     expect(db.listChildBots('legacy-1').map((b) => b.id)).toEqual(['legacy-child-1'])
@@ -355,7 +355,7 @@ describe('Schema v4 parentage migration and agents.md parent frontmatter', () =>
       id: 'root-1',
       name: 'Root',
       createdAt: Date.UTC(2026, 11, 20),
-      instructions: 'Lead.',
+      profile: 'Lead.',
       parentBotId: null,
     })
     expect(topLevel).not.toContain('parent:')
@@ -366,7 +366,7 @@ describe('Schema v4 parentage migration and agents.md parent frontmatter', () =>
       id: 'child-1',
       name: 'Worker',
       createdAt: Date.UTC(2026, 11, 20),
-      instructions: 'Do work.',
+      profile: 'Do work.',
       parentBotId: 'root-1',
       model: { provider: 'standin', id: 'alt-model' },
     })
@@ -377,7 +377,7 @@ describe('Schema v4 parentage migration and agents.md parent frontmatter', () =>
       created: '2026-12-20',
       parentBotId: 'root-1',
       model: { provider: 'standin', id: 'alt-model' },
-      instructions: 'Do work.',
+      profile: 'Do work.',
     })
   })
 })
@@ -538,7 +538,7 @@ describe('Pure sub-bot parentage, depth cap, descendant access, and system-guard
 
     const prompt = renderBotPersonaPrompt({
       name: 'Parent',
-      instructions: 'Coordinate.',
+      profile: 'Coordinate.',
       childBots: [{ id: 'c1', name: 'Helper' }],
       activeSystemOrigin: { source: 'sub-bot-settle', label: 'Sub-bot Helper', hops: 2, maxHops: 5 },
     })
@@ -575,7 +575,7 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
         if (message.includes('CREATE_CHILD')) {
           const res = await callTool('create_bot', {
             name: 'Child Worker',
-            instructions: 'Run focused tasks.',
+            profile: 'Run focused tasks.',
             model: 'standin/alt-model',
           })
           toolResults[message] = res
@@ -584,7 +584,7 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
         } else if (message.includes('CREATE_GRANDCHILD')) {
           const res = await callTool('create_bot', {
             name: 'Grandchild Worker',
-            instructions: 'Leaf task runner.',
+            profile: 'Leaf task runner.',
           })
           toolResults[message] = res
           const bot = (res.details as { bot?: { id: string } } | undefined)?.bot
@@ -592,7 +592,7 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
         } else if (message.includes('CREATE_TOO_DEEP')) {
           toolResults[message] = await callTool('create_bot', {
             name: 'Too Deep Bot',
-            instructions: 'Should be blocked.',
+            profile: 'Should be blocked.',
           })
         } else if (message.includes('LIST_READONLY')) {
           toolResults[message] = await callTool('list_bots', { includeDescendants: true })
@@ -618,7 +618,7 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
     })
     closeables.push(() => manager.shutdown())
 
-    const root = await manager.api.create({ name: 'Root Lead', instructions: 'Delegate work.' })
+    const root = await manager.api.create({ name: 'Root Lead', profile: 'Delegate work.' })
 
     // 1. Even in full access mode, create_bot requires approval. Deny blocks creation.
     const denyWait = waitSettled()
@@ -644,7 +644,7 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
       id: childId,
       name: 'Child Worker',
       parentBotId: root.id,
-      instructions: 'Run focused tasks.',
+      profile: 'Run focused tasks.',
       model: { provider: 'standin', id: 'alt-model' },
     })
     expect(activityLog('bot', root.id).some((entry) => entry.label.includes('Create sub-bot') && entry.ok)).toBe(true)
@@ -739,10 +739,10 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
     })
     closeables.push(() => manager.shutdown())
 
-    const parentA = await manager.api.create({ name: 'Parent A', instructions: '' })
-    const parentB = await manager.api.create({ name: 'Parent B', instructions: '' })
-    const childA = await manager.api.create({ name: 'Child A', instructions: '', parentBotId: parentA.id })
-    const childB = await manager.api.create({ name: 'Child B', instructions: '', parentBotId: parentB.id })
+    const parentA = await manager.api.create({ name: 'Parent A', profile: '' })
+    const parentB = await manager.api.create({ name: 'Parent B', profile: '' })
+    const childA = await manager.api.create({ name: 'Child A', profile: '', parentBotId: parentA.id })
+    const childB = await manager.api.create({ name: 'Child B', profile: '', parentBotId: parentB.id })
     childId = childA.id
     otherChildId = childB.id
 
@@ -830,8 +830,8 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
     })
     closeables.push(() => manager.shutdown())
 
-    const lead = await manager.api.create({ name: 'Lead', instructions: '' })
-    const worker = await manager.api.create({ name: 'Worker', instructions: '', parentBotId: lead.id })
+    const lead = await manager.api.create({ name: 'Lead', profile: '' })
+    const worker = await manager.api.create({ name: 'Worker', profile: '', parentBotId: lead.id })
     childId = worker.id
 
     await manager.api.prompt(lead.id, 'DISPATCH')
@@ -866,7 +866,7 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
       emitEvent: () => undefined,
     })
     closeables.push(() => budgetManager.shutdown())
-    const target = await budgetManager.api.create({ name: 'Monitor Target', instructions: '' })
+    const target = await budgetManager.api.create({ name: 'Monitor Target', profile: '' })
     await budgetManager.api.prompt(target.id, 'Alert 1', { origin: { kind: 'system', label: 'Monitor' } })
     await expect(
       budgetManager.api.prompt(target.id, 'Alert 2', { origin: { kind: 'system', label: 'Monitor' } }),

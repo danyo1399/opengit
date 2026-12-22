@@ -31,7 +31,7 @@ async function readOsNotifications(userDataDir: string): Promise<LoggedNotificat
 }
 
 describe('SQLite migration framework & recovery E2E', () => {
-  test('upgrades a real v1 bots.sqlite to v6 on startup and records migrations in the Application activity log', async () => {
+  test('upgrades a real v1 bots.sqlite to v7 on startup and records migrations in the Application activity log', async () => {
     const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-mig-v1-'))
     cleanups.push(() => fs.rm(userDataDir, { recursive: true, force: true }))
 
@@ -62,12 +62,16 @@ describe('SQLite migration framework & recovery E2E', () => {
     await page.getByTestId('bots-panel').waitFor()
     await page.getByTestId('bot-row').filter({ hasText: 'Upgraded Bot' }).waitFor()
 
-    // Confirm on-disk schema was upgraded to v6 and access_mode was dropped.
+    // Confirm on-disk schema was upgraded to v7, access_mode was dropped, and instructions was renamed to profile.
     const check = openSqliteConnection(dbPath)
     try {
       expect(getUserVersion(check)).toBe(BOTS_SCHEMA_VERSION)
-      expect(BOTS_SCHEMA_VERSION).toBe(6)
+      expect(BOTS_SCHEMA_VERSION).toBe(7)
       expect(hasColumn(check, 'bots', 'access_mode')).toBe(false)
+      expect(hasColumn(check, 'bots', 'instructions')).toBe(false)
+      expect(hasColumn(check, 'bots', 'profile')).toBe(true)
+      const row = check.prepare('SELECT profile FROM bots WHERE id = ?').get('upgraded-bot-112233') as { profile?: string } | undefined
+      expect(row?.profile).toBe('Migrated from v1.')
     } finally {
       check.close()
     }
@@ -82,6 +86,7 @@ describe('SQLite migration framework & recovery E2E', () => {
       expect(activityEntries.value.some((e) => e.label === 'Database migration' && e.detail.includes('bots v3 → v4'))).toBe(true)
       expect(activityEntries.value.some((e) => e.label === 'Database migration' && e.detail.includes('bots v4 → v5'))).toBe(true)
       expect(activityEntries.value.some((e) => e.label === 'Database migration' && e.detail.includes('bots v5 → v6'))).toBe(true)
+      expect(activityEntries.value.some((e) => e.label === 'Database migration' && e.detail.includes('bots v6 → v7'))).toBe(true)
     }
   })
 
@@ -98,7 +103,7 @@ describe('SQLite migration framework & recovery E2E', () => {
       name: 'Restored Bot',
       createdAt: 1_700_000_000_000,
       updatedAt: 1_700_000_000_000,
-      instructions: 'Recovered from backup.',
+      profile: 'Recovered from backup.',
       model: null,
       reasoningEffort: null,
       settings: {

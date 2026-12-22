@@ -448,7 +448,7 @@ function BotListView({ onClose }: { onClose: () => void }) {
               </Button>
             }
           >
-            Create a persistent AI assistant for this profile. Each bot keeps its own instructions, home folder, and conversation history.
+            Create a persistent AI assistant for this profile. Each bot keeps its own bot profile, home folder, and conversation history.
           </EmptyState>
         ) : (
           <ul className="og-bots__list" data-testid="bots-list">
@@ -800,7 +800,7 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
           <IconButton
             icon={Pencil}
             label="Edit bot"
-            tip="Edit bot name, instructions, or model"
+            tip="Edit bot name, profile, or model"
             size="sm"
             onClick={() => void openEditBotDialog(bot)}
             data-testid="bot-edit"
@@ -913,8 +913,8 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
                     Sub-bot of {allBots.find((candidate) => candidate.id === bot.parentBotId)?.name ?? bot.parentBotId}
                   </span>
                 )}
-                {bot.instructions.trim() && (
-                  <p className="og-bots__intro-instructions">{bot.instructions.trim()}</p>
+                {bot.profile.trim() && (
+                  <p className="og-bots__intro-profile">{bot.profile.trim()}</p>
                 )}
                 <p className="og-bots__intro-hint">
                   Send a message to start this conversation. Home folder: <code>{bot.homeDir}</code>
