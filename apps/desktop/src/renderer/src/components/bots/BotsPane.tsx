@@ -10,6 +10,8 @@ import {
   BotMessageSquare,
   Clock,
   EllipsisVertical,
+  Eye,
+  EyeOff,
   FolderOpen,
   Info,
   LoaderCircle,
@@ -25,6 +27,7 @@ import {
 } from 'lucide-react'
 import {
   formatSessionRelativeTime,
+  visibleBotTranscriptItems,
   type AgentModelInfo,
   type AgentTranscriptItem,
   type MessageQuote,
@@ -122,6 +125,7 @@ function QuoteBlock({
 
 function BotBubbleItem({
   item,
+  showThinking,
   bot,
   allBots,
   onQuote,
@@ -130,6 +134,7 @@ function BotBubbleItem({
   highlightedId,
 }: {
   item: AgentTranscriptItem
+  showThinking: boolean
   bot: BotSummary
   allBots: readonly BotSummary[]
   onQuote: (quote: MessageQuote) => void
@@ -279,7 +284,6 @@ function BotBubbleItem({
       )
     }
     case 'assistant': {
-      const showThinking = Boolean(item.thinking || item.thinkingActive)
       const canQuote = Boolean(!item.streaming && item.id && item.text.trim())
       const highlighted = Boolean(item.id && highlightedId === item.id)
       return (
@@ -552,6 +556,7 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
     abortBot,
     setBotModel,
     setBotReasoningEffort,
+    setBotShowThinkingAndTools,
     answerApproval,
     setPendingQuote,
     setDraft,
@@ -587,6 +592,11 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
     lastScrollTop.current = el.scrollTop
   }
 
+  const showThinkingAndTools = bot.settings.showThinkingAndTools
+  const { entries: visibleItems, hiddenCount } = transcript
+    ? visibleBotTranscriptItems(transcript.items, showThinkingAndTools)
+    : { entries: [], hiddenCount: 0 }
+
   useLayoutEffect(() => {
     const el = scrollerRef.current
     if (!el) return
@@ -599,7 +609,7 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
       updatePinned(true)
       lastScrollTop.current = el.scrollTop
     }
-  }, [transcript])
+  }, [transcript, showThinkingAndTools])
 
   const syncInputHeight = () => {
     const el = inputRef.current
@@ -702,12 +712,19 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
   })
   const busy = Boolean(transcript?.busy || bot.busy || bot.compacting)
   const queuedMessages = transcript?.queued ?? []
-  const activity = activeTranscriptStatus(transcript)
+  const activity = activeTranscriptStatus(transcript, { hideThinkingAndTools: !showThinkingAndTools })
   const canSend = Boolean(effectiveModel && draft.trim() && !busy && !recall.isActive)
   const canCompact = Boolean(!busy && effectiveModel && (bot.piSessionFile || (transcript && transcript.items.length > 0)))
 
   const openBotHeaderMenu = (event: ReactMouseEvent<HTMLButtonElement>) => {
     const items: MenuItem[] = [
+      {
+        label: !showThinkingAndTools && hiddenCount > 0 ? `Show thinking & tool calls (${hiddenCount})` : 'Show thinking & tool calls',
+        icon: showThinkingAndTools ? <Eye /> : <EyeOff />,
+        checked: showThinkingAndTools,
+        onSelect: () => void setBotShowThinkingAndTools(bot.id, !showThinkingAndTools),
+      },
+      { type: 'separator' },
       {
         label: 'Compact now…',
         icon: <Minimize2 />,
@@ -756,6 +773,22 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
           {bot.name}
         </span>
         <div className="og-bots__header-actions">
+          <IconButton
+            icon={showThinkingAndTools ? Eye : EyeOff}
+            label="Show thinking & tool calls"
+            tip={
+              showThinkingAndTools
+                ? 'Hide thinking & tool calls'
+                : hiddenCount > 0
+                  ? `Show thinking & tool calls (${hiddenCount} hidden)`
+                  : 'Show thinking & tool calls'
+            }
+            size="sm"
+            active={showThinkingAndTools}
+            aria-pressed={showThinkingAndTools}
+            onClick={() => void setBotShowThinkingAndTools(bot.id, !showThinkingAndTools)}
+            data-testid="bot-toggle-traces"
+          />
           <IconButton
             icon={EllipsisVertical}
             label="Bot menu"
@@ -889,10 +922,11 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
               </div>
             ) : null}
 
-            {transcript?.items.map((item, index) => (
+            {visibleItems.map(({ item, index, showThinking }) => (
               <BotBubbleItem
                 key={item.kind === 'user' || item.kind === 'assistant' ? (item.id ?? `${item.kind}-${index}`) : `${item.kind}-${index}`}
                 item={item}
+                showThinking={showThinking}
                 bot={bot}
                 allBots={allBots}
                 onQuote={handleQuote}
@@ -901,6 +935,20 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
                 highlightedId={highlightedId}
               />
             ))}
+
+            {!showThinkingAndTools && hiddenCount > 0 && (
+              <div className="og-bots__hidden-traces-row">
+                <button
+                  type="button"
+                  className="og-bots__hidden-traces-btn"
+                  data-testid="bot-hidden-traces-hint"
+                  onClick={() => void setBotShowThinkingAndTools(bot.id, true)}
+                >
+                  <Eye className="og-bots__hidden-traces-icon" aria-hidden />
+                  <span>{`Show thinking & tool calls (${hiddenCount})`}</span>
+                </button>
+              </div>
+            )}
 
             {activity ? (
               <TranscriptActivity label={activity.label} since={activity.since} testIdPrefix="bot" />

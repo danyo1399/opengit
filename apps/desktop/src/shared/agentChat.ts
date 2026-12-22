@@ -1205,3 +1205,65 @@ export function visibleTranscriptItems(items: readonly AgentTranscriptItem[], mi
   }
   return entries
 }
+
+export interface BotTranscriptProjection {
+  entries: VisibleTranscriptEntry[]
+  /** Number of thinking traces and hidden tool/approval items omitted when hidden. */
+  hiddenCount: number
+}
+
+/**
+ * Project a bot chat transcript for rendering. When `showThinkingAndTools` is false
+ * (the default), thinking traces, non-interactive tool-call chips, and allowed
+ * standalone approvals are hidden while user/bot bubbles, errors, notices,
+ * pending approvals, denied approvals, and failed approval results stay visible.
+ */
+export function visibleBotTranscriptItems(
+  items: readonly AgentTranscriptItem[],
+  showThinkingAndTools: boolean,
+): BotTranscriptProjection {
+  const entries: VisibleTranscriptEntry[] = []
+  let hiddenCount = 0
+  for (let index = 0; index < items.length; index++) {
+    const item = items[index]
+    if (showThinkingAndTools) {
+      entries.push({
+        item,
+        index,
+        showThinking: item.kind === 'assistant' && Boolean(item.thinking || item.thinkingActive),
+      })
+      continue
+    }
+    switch (item.kind) {
+      case 'user':
+      case 'notice':
+        entries.push({ item, index, showThinking: false })
+        break
+      case 'assistant': {
+        if (item.thinking || item.thinkingActive) hiddenCount++
+        if (item.text.trim() || item.error) entries.push({ item, index, showThinking: false })
+        break
+      }
+      case 'tool': {
+        const waiting = item.approval?.answer === 'pending'
+        const denied = item.approval?.answer === 'denied'
+        const failedApproval = item.approval !== undefined && item.status === 'error'
+        if (waiting || denied || failedApproval) {
+          entries.push({ item, index, showThinking: false })
+        } else {
+          hiddenCount++
+        }
+        break
+      }
+      case 'approval': {
+        if (item.answer === 'pending' || item.answer === 'denied') {
+          entries.push({ item, index, showThinking: false })
+        } else {
+          hiddenCount++
+        }
+        break
+      }
+    }
+  }
+  return { entries, hiddenCount }
+}

@@ -167,8 +167,15 @@ gone is refused: `apps/desktop/tests/ai.unit.ts` and
 
 **Bots** (**Tested**): persistent, profile-scoped AI assistants accessible from
 the top-right **Bots** toolbar button in any repository view as well as from
-the Welcome screen with no repository open. Each profile stores bot metadata,
-per-bot compaction settings, transcripts, external-content FTS5 search indexes,
+the Welcome screen with no repository open. Bot chat hides thinking traces and
+non-interactive tool-call chips by default for a clean conversation view while
+keeping working indicators, abort controls, pending approval cards, denied
+approvals, and failed approval results visible; a per-bot persisted **Show
+thinking & tool calls** toggle in the bot header and menu (plus a subtle
+hidden-step count hint pill in the transcript) reveals the full persisted
+thinking blocks and tool-call chips independently of Agent Chat's minimal view.
+Each profile stores bot metadata,
+per-bot compaction and trace-visibility settings, transcripts, external-content FTS5 search indexes,
 and long-term memories in `bots.sqlite` (WAL mode, cascading `bot_messages` and
 `bot_memory`) alongside per-bot home folders under `bots/<botId>/{agents.md, pi/}`.
 `agents.md` is atomically generated from SQLite on create and update (write-first
@@ -229,7 +236,7 @@ via a manager-origin `system` message (`sub-bot-settle`) reusing the messaging
 and loop-prevention guards (depth, cycle, sender budget, target token budget,
 and system-inbound hourly budgets), while enforcing descendant-only access for
 sub-bot messaging, inspection, and termination (preserving peer messaging
-between top-level bots). Covered by `apps/desktop/tests/bots.e2e.ts` (9 tests,
+between top-level bots). Covered by `apps/desktop/tests/bots.e2e.ts` (10 tests,
 against stand-in AI endpoints), `apps/desktop/tests/bots-opengit-tools.e2e.ts`
 (3 tests, against a throwaway repository with stand-in AI and GitHub API
 endpoints), `apps/desktop/tests/bots-sub-bots.e2e.ts` (3 tests, against

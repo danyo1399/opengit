@@ -251,6 +251,7 @@ function makeDbBotRecord(id: string, name: string, parentBotId: string | null = 
       resumeCompactIdleMs: 1_800_000,
       resumeCompactMinTokens: 20_000,
       proactiveIdleCompact: false,
+      showThinkingAndTools: false,
     },
     piSessionFile: null,
     greeted: false,

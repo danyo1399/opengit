@@ -194,4 +194,21 @@ describe('botStore', () => {
     useBots.getState().syncBots({ bots: [], degraded: null })
     expect(useBots.getState().degraded).toBeNull()
   })
+
+  it('toggles per-bot showThinkingAndTools via api.bots.update and updates store state', async () => {
+    const bot = makeBot()
+    const updatedBot = makeBot({
+      settings: { ...defaultBotSettings(), showThinkingAndTools: true },
+    })
+    useBots.getState().syncBots({ bots: [bot], models: [MODEL], defaultModel: MODEL })
+    botsApiMock.update.mockResolvedValueOnce(updatedBot)
+
+    await useBots.getState().setBotShowThinkingAndTools(bot.id, true)
+    expect(botsApiMock.update).toHaveBeenCalledWith(bot.id, { settings: { showThinkingAndTools: true } })
+    expect(useBots.getState().bots[0].settings.showThinkingAndTools).toBe(true)
+
+    botsApiMock.update.mockRejectedValueOnce(new Error('disk full'))
+    await useBots.getState().setBotShowThinkingAndTools(bot.id, false)
+    expect(useBots.getState().bots[0].settings.showThinkingAndTools).toBe(true)
+  })
 })

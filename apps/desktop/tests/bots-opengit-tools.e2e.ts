@@ -403,7 +403,9 @@ describe('Bots OpenGit read and action tools E2E', () => {
     expect(toolOutputs.view_issue).toContain('Broken login button')
     expect(toolOutputs.view_issue).toContain('Reproduced locally.')
 
-    // Tool call chips visibly attribute each call to the originating bot.
+    // Tool-call chips are hidden by default until revealed, and then visibly attribute each call to the bot.
+    expect(await page.getByTestId('bot-tool').count()).toBe(0)
+    await page.getByTestId('bot-toggle-traces').click()
     const actors = await page.getByTestId('bot-tool-actor').allInnerTexts()
     expect(actors.length).toBe(queue.length)
     expect(actors.every((text) => text === 'Inspector Bot')).toBe(true)

@@ -106,6 +106,7 @@ describe('SQLite migration framework & recovery E2E', () => {
         resumeCompactIdleMs: 1_800_000,
         resumeCompactMinTokens: 20_000,
         proactiveIdleCompact: false,
+        showThinkingAndTools: false,
       },
       piSessionFile: null,
       greeted: false,

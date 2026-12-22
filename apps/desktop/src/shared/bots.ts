@@ -45,6 +45,12 @@ export interface BotSettings {
    * when a run settles and compacts in the background once the idle threshold elapses.
    */
   proactiveIdleCompact: boolean
+  /**
+   * Whether thinking traces and non-interactive tool-call chips are shown in the bot chat
+   * transcript (defaults to `false`). Actionable approvals and denied/failed approval results
+   * always remain visible regardless of this setting.
+   */
+  showThinkingAndTools: boolean
 }
 
 export interface BotSettingsPatch {
@@ -52,6 +58,7 @@ export interface BotSettingsPatch {
   resumeCompactIdleMs?: number
   resumeCompactMinTokens?: number
   proactiveIdleCompact?: boolean
+  showThinkingAndTools?: boolean
 }
 
 export interface ResumeCompactionCheckInput {
@@ -108,6 +115,7 @@ export const DEFAULT_BOT_COMPACTION_KEEP_RECENT_TOKENS = 20_000
 export const DEFAULT_BOT_RESUME_COMPACT_IDLE_MS = 60 * 60 * 1_000
 export const DEFAULT_BOT_RESUME_COMPACT_MIN_TOKENS = 100_000
 export const DEFAULT_BOT_PROACTIVE_IDLE_COMPACT = false
+export const DEFAULT_BOT_SHOW_THINKING_AND_TOOLS = false
 export const BOT_RESUME_COMPACTION_INSTRUCTIONS =
   'Preserve durable user facts, preferences, decisions, constraints, and standing rules in the summary so the resumed conversation retains key context without re-sending older turns.'
 export const DEFAULT_MODEL_CONTEXT_WINDOW = 128_000
@@ -135,6 +143,7 @@ export function defaultBotSettings(): BotSettings {
     resumeCompactIdleMs: DEFAULT_BOT_RESUME_COMPACT_IDLE_MS,
     resumeCompactMinTokens: DEFAULT_BOT_RESUME_COMPACT_MIN_TOKENS,
     proactiveIdleCompact: DEFAULT_BOT_PROACTIVE_IDLE_COMPACT,
+    showThinkingAndTools: DEFAULT_BOT_SHOW_THINKING_AND_TOOLS,
   }
 }
 
@@ -170,6 +179,8 @@ export function normalizeBotSettings(raw?: unknown, base: BotSettings = defaultB
       : base.resumeCompactMinTokens
   const proactiveIdleCompact =
     typeof obj?.proactiveIdleCompact === 'boolean' ? obj.proactiveIdleCompact : base.proactiveIdleCompact
+  const showThinkingAndTools =
+    typeof obj?.showThinkingAndTools === 'boolean' ? obj.showThinkingAndTools : base.showThinkingAndTools
   return {
     compaction: {
       enabled,
@@ -179,6 +190,7 @@ export function normalizeBotSettings(raw?: unknown, base: BotSettings = defaultB
     resumeCompactIdleMs,
     resumeCompactMinTokens,
     proactiveIdleCompact,
+    showThinkingAndTools,
   }
 }
 
@@ -204,6 +216,7 @@ export function serializeBotSettingsJson(settings: BotSettings): string {
     resumeCompactIdleMs: normalized.resumeCompactIdleMs,
     resumeCompactMinTokens: normalized.resumeCompactMinTokens,
     proactiveIdleCompact: normalized.proactiveIdleCompact,
+    showThinkingAndTools: normalized.showThinkingAndTools,
   })
 }
 

@@ -30,8 +30,8 @@ interface RecordedChatRequest {
 
 type FakeAiTurnReply =
   | string
-  | { type: 'text'; text: string }
-  | { type: 'tool_call'; id: string; name: string; args: Record<string, unknown> }
+  | { type: 'text'; text: string; thinking?: string }
+  | { type: 'tool_call'; id: string; name: string; args: Record<string, unknown>; thinking?: string }
 
 function extractText(content: unknown): string {
   if (typeof content === 'string') return content
@@ -88,9 +88,15 @@ async function startMultiTurnAi(reply: (req: RecordedChatRequest) => FakeAiTurnR
 
       if (parsed.stream) {
         res.writeHead(200, { 'content-type': 'text/event-stream' })
+        const thinkingChunk = answer.thinking
+          ? `data: ${JSON.stringify({
+              choices: [{ index: 0, delta: { role: 'assistant', reasoning_content: answer.thinking }, finish_reason: null }],
+            })}\n\n`
+          : ''
         if (answer.type === 'tool_call') {
           res.end(
             [
+              thinkingChunk,
               `data: ${JSON.stringify({
                 choices: [
                   {
@@ -118,6 +124,7 @@ async function startMultiTurnAi(reply: (req: RecordedChatRequest) => FakeAiTurnR
         }
         res.end(
           [
+            thinkingChunk,
             `data: ${JSON.stringify({ choices: [{ index: 0, delta: { role: 'assistant', content: answer.text }, finish_reason: null }] })}\n\n`,
             `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })}\n\n`,
             'data: [DONE]\n\n',
@@ -1361,5 +1368,137 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     await page.evaluate((id: string) => window.opengit.invoke('bots.prompt', [id, 'FORCE_LOOP']), pingId)
     await expect.poll(() => cycleRefusal, { timeout: 20_000 }).toMatch(/cycle detected/i)
     expect(pingForceTurns).toBe(2)
+  })
+
+  test('hides thinking traces and tool calls by default, keeps approvals visible, and persists per-bot reveal toggle', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# trace visibility demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+    })
+    const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-bots-traces-e2e-'))
+    cleanups.push(() => fs.rm(userDataDir, { recursive: true, force: true }))
+    const openedPathsFile = path.join(userDataDir, 'opened-paths.txt')
+
+    let callSeq = 0
+    const endpoint = await startMultiTurnAi((req) => {
+      const last = req.messages.at(-1)
+      if (last?.role === 'tool') {
+        if (last.text.includes('did not allow')) {
+          return { type: 'text', text: `DENIED:${req.lastUser}`, thinking: 'Handling denied approval.' }
+        }
+        return { type: 'text', text: `DONE:${req.lastUser}`, thinking: 'Finished tool execution.' }
+      }
+      if (req.lastUser === 'LIST_HOME') {
+        return { type: 'tool_call', id: `trace-${++callSeq}`, name: 'ls', args: { path: '.' }, thinking: 'Checking home folder first.' }
+      }
+      if (req.lastUser === 'OPEN_DENY') {
+        return { type: 'tool_call', id: `trace-${++callSeq}`, name: 'open_file_in_editor', args: { repoPath: fixture.dir, filePath: 'README.md' } }
+      }
+      if (req.lastUser === 'OPEN_ALLOW') {
+        return { type: 'tool_call', id: `trace-${++callSeq}`, name: 'open_file_in_editor', args: { repoPath: fixture.dir, filePath: 'README.md' } }
+      }
+      return { type: 'text', text: 'Clean reply.', thinking: 'Quiet reasoning.' }
+    })
+    cleanups.push(() => endpoint.close())
+
+    app = await launchApp({ openPath: fixture.dir, userDataDir, env: { OPENGIT_TEST_OPEN_PATH_FILE: openedPathsFile } })
+    let { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await configureAi(page, endpoint.url, 'stand-in', 'openai', AI_KEY, { reasoning: true })
+
+    // Create Bot A (default hidden).
+    await page.getByTestId('toolbar-bots').click()
+    await page.getByTestId('bots-new').click()
+    const dialogA = page.getByRole('dialog', { name: 'New bot' })
+    await dialogA.waitFor()
+    await dialogA.getByLabel('Name').fill('Trace Bot')
+    await dialogA.getByLabel('Instructions').fill('Use tools when asked.')
+    await dialogA.getByRole('button', { name: 'Create bot' }).click()
+    await page.getByTestId('bot-chat-title').getByText('Trace Bot').waitFor()
+
+    const toggle = page.getByTestId('bot-toggle-traces')
+    expect(await toggle.getAttribute('aria-pressed')).toBe('false')
+
+    // 1. Reply with thinking + read-only tool call hides both by default and shows the hidden-steps hint.
+    await page.getByTestId('bot-input').fill('LIST_HOME')
+    await page.getByTestId('bot-input').press('Enter')
+    await page.getByTestId('bot-message-assistant').filter({ hasText: 'DONE:LIST_HOME' }).waitFor()
+    expect(await page.getByTestId('bot-thinking').count()).toBe(0)
+    expect(await page.getByTestId('bot-tool').count()).toBe(0)
+    const hint = page.getByTestId('bot-hidden-traces-hint')
+    await hint.waitFor()
+    expect(await hint.textContent()).toMatch(/Show thinking & tool calls \(\d+\)/)
+
+    // 2. While hidden, approval-gated open_file_in_editor still surfaces; denying keeps the denied tool row visible.
+    await page.getByTestId('bot-input').fill('OPEN_DENY')
+    await page.getByTestId('bot-input').press('Enter')
+    await page.getByTestId('bot-approval').waitFor()
+    await page.getByTestId('bot-deny').click()
+    await page.getByTestId('bot-message-assistant').filter({ hasText: 'DENIED:OPEN_DENY' }).waitFor()
+    expect(await page.getByTestId('bot-tool').count()).toBe(1)
+    expect(await page.getByTestId('bot-tool').first().textContent()).toContain('denied')
+    expect(await page.getByTestId('bot-thinking').count()).toBe(0)
+
+    // 3. Allowing a second open_file_in_editor completes and hides the completed tool chip while traces remain hidden.
+    await page.getByTestId('bot-input').fill('OPEN_ALLOW')
+    await page.getByTestId('bot-input').press('Enter')
+    await page.getByTestId('bot-approval').waitFor()
+    await page.getByTestId('bot-allow').click()
+    await page.getByTestId('bot-message-assistant').filter({ hasText: 'DONE:OPEN_ALLOW' }).waitFor()
+    expect(await page.getByTestId('bot-tool').count()).toBe(1)
+    expect(await page.getByTestId('bot-tool').first().textContent()).toContain('denied')
+
+    // 4. Reveal via the header toggle: thinking blocks and all tool chips (with attribution) appear, hint disappears.
+    await toggle.click()
+    expect(await toggle.getAttribute('aria-pressed')).toBe('true')
+    expect(await page.getByTestId('bot-hidden-traces-hint').count()).toBe(0)
+    expect(await page.getByTestId('bot-thinking').count()).toBeGreaterThanOrEqual(2)
+    expect(await page.getByTestId('bot-tool').count()).toBe(3)
+    const actors = await page.getByTestId('bot-tool-actor').allInnerTexts()
+    expect(actors.every((text) => text === 'Trace Bot')).toBe(true)
+
+    // 5. Create a second bot: stays default-hidden (per-bot scoping).
+    await page.getByTestId('bot-back').click()
+    await page.getByTestId('bots-new').click()
+    const dialogB = page.getByRole('dialog', { name: 'New bot' })
+    await dialogB.waitFor()
+    await dialogB.getByLabel('Name').fill('Clean Bot')
+    await dialogB.getByLabel('Instructions').fill('Stay clean.')
+    await dialogB.getByRole('button', { name: 'Create bot' }).click()
+    await page.getByTestId('bot-chat-title').getByText('Clean Bot').waitFor()
+    expect(await page.getByTestId('bot-toggle-traces').getAttribute('aria-pressed')).toBe('false')
+
+    // 6. Restart Electron: Trace Bot retains showThinkingAndTools=true and renders persisted items from SQLite.
+    await app.close()
+    app = null
+    await releaseDataFolder(userDataDir)
+
+    app = await launchApp({ openPath: fixture.dir, userDataDir, env: { OPENGIT_TEST_OPEN_PATH_FILE: openedPathsFile } })
+    page = app.page
+    await page.getByTestId('repo-view').waitFor()
+    await page.getByTestId('toolbar-bots').click()
+    await page.getByTestId('bot-row').filter({ hasText: 'Trace Bot' }).click()
+    await page.getByTestId('bot-message-assistant').filter({ hasText: 'DONE:OPEN_ALLOW' }).waitFor()
+    expect(await page.getByTestId('bot-toggle-traces').getAttribute('aria-pressed')).toBe('true')
+    expect(await page.getByTestId('bot-thinking').count()).toBeGreaterThanOrEqual(2)
+    expect(await page.getByTestId('bot-tool').count()).toBe(3)
+
+    // 7. Toggle off via bot menu and confirm it persists as false in SQLite.
+    await page.getByTestId('bot-menu').click()
+    await page.getByRole('menuitem', { name: 'Show thinking & tool calls' }).click()
+    await expect.poll(() => page.getByTestId('bot-toggle-traces').getAttribute('aria-pressed')).toBe('false')
+    expect(await page.getByTestId('bot-thinking').count()).toBe(0)
+    expect(await page.getByTestId('bot-tool').count()).toBe(1)
+
+    const { DatabaseSync } = require('node:sqlite') as {
+      DatabaseSync: new (file: string) => {
+        prepare(sql: string): { get(...params: unknown[]): Record<string, unknown> | undefined }
+        close(): void
+      }
+    }
+    const db = new DatabaseSync(path.join(userDataDir, 'bots.sqlite'))
+    const row = db.prepare("SELECT settings FROM bots WHERE name = 'Trace Bot'").get()
+    db.close()
+    expect(JSON.parse(String(row?.settings ?? '{}'))).toMatchObject({ showThinkingAndTools: false })
   })
 })

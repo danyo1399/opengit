@@ -23,6 +23,7 @@ import {
   DEFAULT_BOT_COMPACTION_KEEP_RECENT_TOKENS,
   DEFAULT_BOT_COMPACTION_RESERVE_TOKENS,
   DEFAULT_BOT_PROACTIVE_IDLE_COMPACT,
+  DEFAULT_BOT_SHOW_THINKING_AND_TOOLS,
   DEFAULT_BOT_RESUME_COMPACT_IDLE_MS,
   DEFAULT_BOT_RESUME_COMPACT_MIN_TOKENS,
   defaultBotSettings,
@@ -837,6 +838,7 @@ describe('compaction settings, near-full reserveTokens, and compaction_end event
       resumeCompactIdleMs: 3_600_000,
       resumeCompactMinTokens: 100_000,
       proactiveIdleCompact: false,
+      showThinkingAndTools: false,
     })
     expect(DEFAULT_BOT_COMPACTION_RESERVE_TOKENS).toBe(16_384)
     expect(DEFAULT_BOT_COMPACTION_KEEP_RECENT_TOKENS).toBe(20_000)
@@ -894,6 +896,7 @@ describe('compaction settings, near-full reserveTokens, and compaction_end event
       resumeCompactIdleMs: DEFAULT_BOT_RESUME_COMPACT_IDLE_MS,
       resumeCompactMinTokens: DEFAULT_BOT_RESUME_COMPACT_MIN_TOKENS,
       proactiveIdleCompact: DEFAULT_BOT_PROACTIVE_IDLE_COMPACT,
+      showThinkingAndTools: DEFAULT_BOT_SHOW_THINKING_AND_TOOLS,
     })
     expect(normalizeBotSettings({ compaction: { reserveTokens: null } }, parseBotSettingsJson(serialized)).compaction.reserveTokens).toBeNull()
     expect(parseBotSettingsJson('not json')).toEqual(defaultBotSettings())
@@ -1385,18 +1388,21 @@ describe('compaction settings, near-full reserveTokens, and compaction_end event
       resumeCompactIdleMs: 3_600_000,
       resumeCompactMinTokens: 100_000,
       proactiveIdleCompact: false,
+      showThinkingAndTools: false,
     })
     expect(db.getBot('custom-all')?.settings).toEqual({
       compaction: { enabled: false, reserveTokens: 32_000, keepRecentTokens: 12_000 },
       resumeCompactIdleMs: 2_700_000,
       resumeCompactMinTokens: 50_000,
       proactiveIdleCompact: true,
+      showThinkingAndTools: false,
     })
     expect(db.getBot('custom-partial')?.settings).toEqual({
       compaction: { enabled: true, reserveTokens: 24_000, keepRecentTokens: 20_000 },
       resumeCompactIdleMs: 900_000,
       resumeCompactMinTokens: 100_000,
       proactiveIdleCompact: true,
+      showThinkingAndTools: false,
     })
     expect(db.getBot('empty-json')?.settings).toEqual(defaultBotSettings())
     expect(db.getBot('bad-json')?.settings).toEqual(defaultBotSettings())
@@ -1783,6 +1789,7 @@ describe('idle compact-on-resume and optional proactive idle compaction', () => 
       resumeCompactIdleMs: 60 * 60 * 1_000,
       resumeCompactMinTokens: 100_000,
       proactiveIdleCompact: false,
+      showThinkingAndTools: false,
     })
 
     // Custom values serialize and parse accurately; invalid negatives fall back to base.
@@ -1837,6 +1844,7 @@ describe('idle compact-on-resume and optional proactive idle compaction', () => 
       resumeCompactIdleMs: 60 * 60 * 1_000,
       resumeCompactMinTokens: 35_000,
       proactiveIdleCompact: true,
+      showThinkingAndTools: false,
     })
   })
 
@@ -2828,5 +2836,54 @@ describe('idle compact-on-resume and optional proactive idle compaction', () => 
       { tool: 'bash', decision: undefined },
       { tool: 'write', decision: undefined },
     ])
+  })
+})
+
+describe('per-bot showThinkingAndTools setting', () => {
+  it('defaults to false, parses legacy JSON, persists across restarts, and survives unrelated settings patches', async () => {
+    expect(defaultBotSettings().showThinkingAndTools).toBe(false)
+    expect(parseBotSettingsJson(JSON.stringify({ proactiveIdleCompact: true })).showThinkingAndTools).toBe(false)
+
+    const custom = normalizeBotSettings({ showThinkingAndTools: true })
+    expect(parseBotSettingsJson(serializeBotSettingsJson(custom)).showThinkingAndTools).toBe(true)
+    expect(normalizeBotSettings({ showThinkingAndTools: 'yes' }, custom).showThinkingAndTools).toBe(true)
+
+    const dataDir = await makeTempDir()
+    const fake = createFakeBackend()
+    const mgr1 = createBotsApi({ backend: fake.backend, dataDir: () => dataDir })
+    const created = await mgr1.api.create({ name: 'Trace Bot', instructions: 'Test traces.' })
+    expect(created.settings.showThinkingAndTools).toBe(false)
+
+    const agentsPath = path.join(dataDir, 'bots', created.id, 'agents.md')
+    const agentsBefore = await fs.readFile(agentsPath, 'utf8')
+    const statBefore = await fs.stat(agentsPath)
+
+    const enabled = await mgr1.api.update(created.id, { settings: { showThinkingAndTools: true } })
+    expect(enabled.settings.showThinkingAndTools).toBe(true)
+
+    // Unrelated settings patch (like Edit Bot dialog omitting showThinkingAndTools) must preserve true.
+    const patchedCompaction = await mgr1.api.update(created.id, {
+      settings: { compaction: { enabled: false, keepRecentTokens: 4_000 } },
+    })
+    expect(patchedCompaction.settings.showThinkingAndTools).toBe(true)
+    expect(patchedCompaction.settings.compaction.enabled).toBe(false)
+
+    // Settings-only updates do not rewrite agents.md.
+    expect(await fs.readFile(agentsPath, 'utf8')).toBe(agentsBefore)
+    expect((await fs.stat(agentsPath)).mtimeMs).toBe(statBefore.mtimeMs)
+    mgr1.shutdown()
+
+    // Persists across restart in SQLite.
+    const mgr2 = createBotsApi({ backend: fake.backend, dataDir: () => dataDir })
+    const list = await mgr2.api.list()
+    expect(list.bots.find((b) => b.id === created.id)?.settings.showThinkingAndTools).toBe(true)
+
+    // Per-bot scoping: another bot defaults to false.
+    const other = await mgr2.api.create({ name: 'Clean Bot', instructions: 'Default hidden.' })
+    expect(other.settings.showThinkingAndTools).toBe(false)
+
+    const disabled = await mgr2.api.update(created.id, { settings: { showThinkingAndTools: false } })
+    expect(disabled.settings.showThinkingAndTools).toBe(false)
+    mgr2.shutdown()
   })
 })

@@ -207,11 +207,17 @@ export function ElapsedTimer({
 }
 
 /** What the transcript shows at the bottom when the agent is working outside an active thinking block or tool call. */
-export function activeTranscriptStatus(transcript: AgentTranscript | null): { label: string; since?: number } | null {
+export function activeTranscriptStatus(
+  transcript: AgentTranscript | null,
+  options?: { hideThinkingAndTools?: boolean },
+): { label: string; since?: number } | null {
   if (!transcript?.busy) return null
   const items = transcript.items
   const waitingApproval = items.some((item) => (item.kind === 'approval' && item.answer === 'pending') || (item.kind === 'tool' && item.approval?.answer === 'pending'))
   if (waitingApproval) return null
+  if (options?.hideThinkingAndTools) {
+    return { label: 'Working…', since: transcript.activityStartedAt }
+  }
   if (items.some((item) => item.kind === 'tool' && item.status === 'running')) return null
   const last = items.at(-1)
   if (last?.kind === 'assistant' && last.streaming) {

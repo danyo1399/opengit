@@ -68,6 +68,7 @@ export interface BotStoreState {
   compactBot: (botId: string, customInstructions?: string) => Promise<boolean>
   setBotModel: (botId: string, model: AiModelRef | null) => Promise<void>
   setBotReasoningEffort: (botId: string, effort: AiReasoningEffort | null) => Promise<void>
+  setBotShowThinkingAndTools: (botId: string, show: boolean) => Promise<void>
   answerApproval: (requestId: string, answer: AgentApproval) => Promise<void>
   setPendingQuote: (botId: string, quote: MessageQuote | null) => void
   setDraft: (botId: string, text: string) => void
@@ -318,6 +319,14 @@ export const useBots = create<BotStoreState>()((set, get) => {
         adoptDetail(detail)
       } catch (cause) {
         toast('error', 'Could not change reasoning effort', errorMessage(cause))
+      }
+    },
+
+    setBotShowThinkingAndTools: async (botId, show) => {
+      try {
+        await get().updateBot(botId, { settings: { showThinkingAndTools: show } })
+      } catch (cause) {
+        toast('error', 'Could not update bot view setting', errorMessage(cause))
       }
     },
 

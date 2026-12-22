@@ -1793,16 +1793,20 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         patch.settings !== undefined ? normalizeBotSettings(patch.settings, current.settings) : current.settings
       const timestamp = now()
 
-      // Write agents.md atomically BEFORE mutating SQLite; a failed write aborts the update.
-      const agentsMd = renderBotAgentsMd({
-        id: current.id,
-        name: nextName,
-        createdAt: current.createdAt,
-        instructions: nextInstructions,
-        parentBotId: current.parentBotId,
-        model: nextModel,
-      })
-      await writeAgentsFile(botAgentsMdPath(current.id), agentsMd)
+      const needsAgentsMdRewrite =
+        patch.name !== undefined || patch.instructions !== undefined || patch.model !== undefined
+      if (needsAgentsMdRewrite) {
+        // Write agents.md atomically BEFORE mutating SQLite; a failed write aborts the update.
+        const agentsMd = renderBotAgentsMd({
+          id: current.id,
+          name: nextName,
+          createdAt: current.createdAt,
+          instructions: nextInstructions,
+          parentBotId: current.parentBotId,
+          model: nextModel,
+        })
+        await writeAgentsFile(botAgentsMdPath(current.id), agentsMd)
+      }
 
       const updated = store.updateBot(botId, {
         name: nextName,
@@ -1817,11 +1821,15 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       const live = resolvedLive.get(botId)
       if (live && !live.disposed) {
         live.botName = updated.name
-        live.handle.setPersonaPrompt?.(
-          buildPersonaPromptForRecord(updated, live.homeDir, activePromptContextFor(live.activeOrigin, live.activeChain)),
-        )
-        if (patch.settings !== undefined) {
+        if (patch.name !== undefined || patch.instructions !== undefined) {
+          live.handle.setPersonaPrompt?.(
+            buildPersonaPromptForRecord(updated, live.homeDir, activePromptContextFor(live.activeOrigin, live.activeChain)),
+          )
+        }
+        if (patch.settings?.compaction !== undefined) {
           live.handle.setCompactionSettings?.(updated.settings.compaction)
+        }
+        if (patch.settings?.proactiveIdleCompact !== undefined || patch.settings?.resumeCompactIdleMs !== undefined) {
           if (updated.settings.proactiveIdleCompact && updated.settings.resumeCompactIdleMs > 0) {
             armIdleTimer(botId, updated, live)
           } else {

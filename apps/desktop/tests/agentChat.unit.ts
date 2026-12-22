@@ -32,6 +32,7 @@ import {
   toolOutput,
   toolSummary,
   validAgentAccess,
+  visibleBotTranscriptItems,
   visibleTranscriptItems,
   type AgentChatEvent,
   type AgentGitContext,
@@ -271,6 +272,51 @@ describe('agent chat transcript', () => {
       [9, 'tool', false],
       [10, 'assistant', true],
     ])
+  })
+
+  it('hides thinking traces and non-interactive tools in bot chat while keeping approvals and denied/failed results', () => {
+    const items: AgentTranscript['items'] = [
+      { kind: 'user', text: 'do work' },
+      { kind: 'assistant', text: '', thinking: 'hidden thought only', streaming: false, thinkingDurationMs: 400 },
+      { kind: 'tool', id: 't1', name: 'ls', summary: '.', status: 'done', output: 'README.md', durationMs: 25 },
+      { kind: 'tool', id: 't2', name: 'bash', summary: 'running cmd', status: 'running', output: '', startedAt: 100 },
+      { kind: 'tool', id: 't3', name: 'bash', summary: 'non-approval error', status: 'error', output: 'exit 1', durationMs: 50 },
+      { kind: 'tool', id: 't4', name: 'write', summary: 'denied.txt', status: 'error', output: 'The user did not allow this.', approval: { requestId: 'r1', answer: 'denied' } },
+      { kind: 'tool', id: 't5', name: 'write', summary: 'failed-after-allow.txt', status: 'error', output: 'EACCES', approval: { requestId: 'r2', answer: 'allowed' } },
+      { kind: 'tool', id: 't6', name: 'write', summary: 'succeeded-after-allow.txt', status: 'done', output: 'ok', approval: { requestId: 'r3', answer: 'allowed' } },
+      { kind: 'tool', id: 't7', name: 'write', summary: 'pending.txt', status: 'running', output: '', approval: { requestId: 'r4', answer: 'pending' } },
+      { kind: 'approval', requestId: 'r5', tool: 'write', summary: 'allowed-standalone.txt', answer: 'allowed' },
+      { kind: 'approval', requestId: 'r6', tool: 'write', summary: 'denied-standalone.txt', answer: 'denied' },
+      { kind: 'approval', requestId: 'r7', tool: 'write', summary: 'pending-standalone.txt', answer: 'pending' },
+      { kind: 'assistant', text: 'All done.', thinking: 'reasoning', streaming: false, thinkingDurationMs: 300 },
+      { kind: 'assistant', text: '', thinking: '', error: 'rate limit', streaming: false },
+      { kind: 'assistant', text: '   ', thinking: 'active thought', streaming: true, thinkingActive: true },
+      { kind: 'notice', text: 'Compacted conversation.', tone: 'info' },
+    ]
+
+    const hidden = visibleBotTranscriptItems(items, false)
+    // Hidden count: 3 thinking traces (idx 1, 12, 14) + 4 tools (idx 2, 3, 4, 7) + 1 allowed approval (idx 9) = 8.
+    expect(hidden.hiddenCount).toBe(8)
+    expect(hidden.entries.map((entry) => [entry.index, entry.item.kind, entry.showThinking])).toEqual([
+      [0, 'user', false],
+      [5, 'tool', false],
+      [6, 'tool', false],
+      [8, 'tool', false],
+      [10, 'approval', false],
+      [11, 'approval', false],
+      [12, 'assistant', false],
+      [13, 'assistant', false],
+      [15, 'notice', false],
+    ])
+
+    const revealed = visibleBotTranscriptItems(items, true)
+    expect(revealed.hiddenCount).toBe(0)
+    expect(revealed.entries).toHaveLength(items.length)
+    expect(revealed.entries.map((entry) => entry.index)).toEqual(items.map((_, index) => index))
+    expect(revealed.entries[1].showThinking).toBe(true)
+    expect(revealed.entries[12].showThinking).toBe(true)
+    expect(revealed.entries[13].showThinking).toBe(false)
+    expect(revealed.entries[14].showThinking).toBe(true)
   })
 
   it('tracks queued messages, steering promotion, removal, and preserves remaining queue when a user turn starts', () => {
