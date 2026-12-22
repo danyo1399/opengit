@@ -215,6 +215,25 @@ export interface AiSettings {
   promptOverrides?: AiPromptOverrides
 }
 
+/** Profile-level configuration for persistent AI bots. */
+export interface BotsSettings {
+  /**
+   * Idle threshold in milliseconds after which an idle bot compacts its session (defaults to 60 minutes).
+   * Set to `0` to disable idle compaction (both proactive and compact-on-resume).
+   */
+  resumeCompactIdleMs: number
+  /**
+   * Estimated active context token floor below which idle compaction is skipped
+   * (defaults to 100,000 tokens).
+   */
+  resumeCompactMinTokens: number
+  /**
+   * Whether live idle bot sessions compact proactively in the background once the idle threshold elapses
+   * (defaults to `true`). When disabled, falls back to lazy compact-on-resume on the next prompt.
+   */
+  proactiveIdleCompact: boolean
+}
+
 /** Opt-in experimental feature toggles; every toggle defaults to off. */
 export interface PreviewFeatureSettings {
   /** Warn when sibling worktrees or active branches touch overlapping files or line ranges. */
@@ -309,6 +328,7 @@ export interface AppSettings {
   leftPanel: LeftPanelSettings
   ai: AiSettings
   agents: AgentSettings
+  bots: BotsSettings
 }
 
 // ---------------------------------------------------------------------------

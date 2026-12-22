@@ -16,35 +16,7 @@ import type { AiModelRef, AiReasoningEffort } from './types'
 
 export type { MessageChainMeta, MessageOrigin, MessageQuote }
 
-export interface BotCompactionSettings {
-  /** Whether automatic threshold compaction is enabled (defaults to true). */
-  enabled: boolean
-  /**
-   * Optional explicit `reserveTokens` override for threshold compaction (`contextWindow - reserveTokens`).
-   * When omitted or null, defaults to `16_384` clamped to `floor(contextWindow * 0.25)` on smaller windows.
-   */
-  reserveTokens?: number | null
-  /** Approximate recent token tail kept verbatim during compaction (defaults to 20_000). */
-  keepRecentTokens: number
-}
-
 export interface BotSettings {
-  compaction: BotCompactionSettings
-  /**
-   * Idle threshold in milliseconds after which resuming a bot compacts its session before
-   * dispatching the next user prompt (defaults to 60 minutes). Set to `0` to disable idle compaction.
-   */
-  resumeCompactIdleMs: number
-  /**
-   * Estimated active context token floor below which idle compaction is skipped
-   * (defaults to 100,000 tokens).
-   */
-  resumeCompactMinTokens: number
-  /**
-   * Optional proactive idle compaction (off by default): when enabled, the bot manager arms a timer
-   * when a run settles and compacts in the background once the idle threshold elapses.
-   */
-  proactiveIdleCompact: boolean
   /**
    * Whether thinking traces and non-interactive tool-call chips are shown in the bot chat
    * transcript (defaults to `false`). Actionable approvals and denied/failed approval results
@@ -54,10 +26,6 @@ export interface BotSettings {
 }
 
 export interface BotSettingsPatch {
-  compaction?: Partial<BotCompactionSettings>
-  resumeCompactIdleMs?: number
-  resumeCompactMinTokens?: number
-  proactiveIdleCompact?: boolean
   showThinkingAndTools?: boolean
 }
 
@@ -110,15 +78,12 @@ export interface BotPromptMemory {
   content: string
 }
 
-export const DEFAULT_BOT_COMPACTION_RESERVE_TOKENS = 16_384
-export const DEFAULT_BOT_COMPACTION_KEEP_RECENT_TOKENS = 20_000
 export const DEFAULT_BOT_RESUME_COMPACT_IDLE_MS = 60 * 60 * 1_000
 export const DEFAULT_BOT_RESUME_COMPACT_MIN_TOKENS = 100_000
-export const DEFAULT_BOT_PROACTIVE_IDLE_COMPACT = false
+export const DEFAULT_BOT_PROACTIVE_IDLE_COMPACT = true
 export const DEFAULT_BOT_SHOW_THINKING_AND_TOOLS = false
 export const BOT_RESUME_COMPACTION_INSTRUCTIONS =
   'Preserve durable user facts, preferences, decisions, constraints, and standing rules in the summary so the resumed conversation retains key context without re-sending older turns.'
-export const DEFAULT_MODEL_CONTEXT_WINDOW = 128_000
 export const BOT_MEMORY_MAX_PER_BOT = 500
 export const BOT_MEMORY_PROMPT_MAX_ITEMS = 50
 export const BOT_MEMORY_PROMPT_MAX_TOKENS = 2_000
@@ -135,61 +100,16 @@ export function validBotMemoryKind(value: unknown): BotMemoryKind {
 
 export function defaultBotSettings(): BotSettings {
   return {
-    compaction: {
-      enabled: true,
-      reserveTokens: null,
-      keepRecentTokens: DEFAULT_BOT_COMPACTION_KEEP_RECENT_TOKENS,
-    },
-    resumeCompactIdleMs: DEFAULT_BOT_RESUME_COMPACT_IDLE_MS,
-    resumeCompactMinTokens: DEFAULT_BOT_RESUME_COMPACT_MIN_TOKENS,
-    proactiveIdleCompact: DEFAULT_BOT_PROACTIVE_IDLE_COMPACT,
     showThinkingAndTools: DEFAULT_BOT_SHOW_THINKING_AND_TOOLS,
   }
 }
 
-function parseNonNegativeInt(value: unknown): number | null {
-  if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
-    return Math.floor(value)
-  }
-  return null
-}
-
-/** Merge a partial or untrusted settings object into normalized `BotSettings`. */
+/** Merge a partial or untrusted settings object into normalized `BotSettings`, ignoring legacy compaction/idle keys. */
 export function normalizeBotSettings(raw?: unknown, base: BotSettings = defaultBotSettings()): BotSettings {
   const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : null
-  const compactionRaw = obj?.compaction && typeof obj.compaction === 'object' ? (obj.compaction as Record<string, unknown>) : null
-  const enabled = typeof compactionRaw?.enabled === 'boolean' ? compactionRaw.enabled : base.compaction.enabled
-  let reserveTokens: number | null = base.compaction.reserveTokens ?? null
-  if (compactionRaw && 'reserveTokens' in compactionRaw) {
-    reserveTokens = compactionRaw.reserveTokens === null || compactionRaw.reserveTokens === undefined
-      ? null
-      : (parseNonNegativeInt(compactionRaw.reserveTokens) ?? reserveTokens)
-  }
-  const keepRecentTokens =
-    compactionRaw && 'keepRecentTokens' in compactionRaw
-      ? (parseNonNegativeInt(compactionRaw.keepRecentTokens) ?? base.compaction.keepRecentTokens)
-      : base.compaction.keepRecentTokens
-  const resumeCompactIdleMs =
-    obj && 'resumeCompactIdleMs' in obj
-      ? (parseNonNegativeInt(obj.resumeCompactIdleMs) ?? base.resumeCompactIdleMs)
-      : base.resumeCompactIdleMs
-  const resumeCompactMinTokens =
-    obj && 'resumeCompactMinTokens' in obj
-      ? (parseNonNegativeInt(obj.resumeCompactMinTokens) ?? base.resumeCompactMinTokens)
-      : base.resumeCompactMinTokens
-  const proactiveIdleCompact =
-    typeof obj?.proactiveIdleCompact === 'boolean' ? obj.proactiveIdleCompact : base.proactiveIdleCompact
   const showThinkingAndTools =
     typeof obj?.showThinkingAndTools === 'boolean' ? obj.showThinkingAndTools : base.showThinkingAndTools
   return {
-    compaction: {
-      enabled,
-      reserveTokens,
-      keepRecentTokens,
-    },
-    resumeCompactIdleMs,
-    resumeCompactMinTokens,
-    proactiveIdleCompact,
     showThinkingAndTools,
   }
 }
@@ -206,16 +126,6 @@ export function parseBotSettingsJson(raw: unknown): BotSettings {
 export function serializeBotSettingsJson(settings: BotSettings): string {
   const normalized = normalizeBotSettings(settings)
   return JSON.stringify({
-    compaction: {
-      enabled: normalized.compaction.enabled,
-      ...(normalized.compaction.reserveTokens !== null && normalized.compaction.reserveTokens !== undefined
-        ? { reserveTokens: normalized.compaction.reserveTokens }
-        : {}),
-      keepRecentTokens: normalized.compaction.keepRecentTokens,
-    },
-    resumeCompactIdleMs: normalized.resumeCompactIdleMs,
-    resumeCompactMinTokens: normalized.resumeCompactMinTokens,
-    proactiveIdleCompact: normalized.proactiveIdleCompact,
     showThinkingAndTools: normalized.showThinkingAndTools,
   })
 }
@@ -249,42 +159,6 @@ export function evaluateResumeCompaction(input: ResumeCompactionCheckInput): Res
   return { shouldCompact: true, reason: 'compact', idleMs }
 }
 
-/**
- * Resolve effective pi SDK `CompactionSettings` for a bot given the active model's context window.
- *
- * When `reserveTokens` is explicitly set, clamps it below the model's context window and uses it as-is.
- * When unset, uses the standard near-full reserve (`16_384`), clamped to `floor(window * 0.25)` for
- * smaller windows so tiny custom models never end up with a zero/negative trigger threshold.
- */
-export function resolveBotCompactionSettings(
-  compaction: BotCompactionSettings,
-  contextWindow?: number | null,
-): { enabled: boolean; reserveTokens: number; keepRecentTokens: number } {
-  const windowTokens =
-    typeof contextWindow === 'number' && Number.isFinite(contextWindow) && contextWindow >= 1_024
-      ? Math.floor(contextWindow)
-      : DEFAULT_MODEL_CONTEXT_WINDOW
-  const requestedKeep = parseNonNegativeInt(compaction.keepRecentTokens) ?? DEFAULT_BOT_COMPACTION_KEEP_RECENT_TOKENS
-
-  let reserveTokens: number
-  const explicitReserve = parseNonNegativeInt(compaction.reserveTokens)
-  if (explicitReserve !== null) {
-    reserveTokens = Math.min(explicitReserve, Math.max(0, windowTokens - 1))
-  } else {
-    reserveTokens = Math.min(DEFAULT_BOT_COMPACTION_RESERVE_TOKENS, Math.floor(windowTokens * 0.25))
-  }
-
-  const triggerThreshold = Math.max(1, windowTokens - reserveTokens)
-  const maxKeepRecent = Math.max(0, Math.floor(triggerThreshold * 0.6))
-  const keepRecentTokens = Math.min(requestedKeep, maxKeepRecent)
-
-  return {
-    enabled: Boolean(compaction.enabled),
-    reserveTokens,
-    keepRecentTokens,
-  }
-}
-
 export interface BotSummary {
   id: string
   name: string
@@ -297,7 +171,7 @@ export interface BotSummary {
   /** Resolved usable model for display, or null when no model is configured. */
   resolvedModel: AgentModelInfo | null
   reasoningEffort: AiReasoningEffort | null
-  /** Per-bot settings persisted in SQLite (compaction policy, etc.). */
+  /** Per-bot settings persisted in SQLite (transcript visibility, etc.). */
   settings: BotSettings
   /** Absolute path to the bot's home folder under the active profile. */
   homeDir: string

@@ -8,7 +8,6 @@
 import { existsSync, promises as fs } from 'node:fs'
 import type { AgentSessionEvent, ExtensionFactory, ModelRuntime, ProviderConfig, SessionEntry, ToolDefinition } from '@earendil-works/pi-coding-agent'
 import { toolInput, toolOutput, toolSummary, type AgentChatEvent, type AgentModelInfo } from '../shared/agentChat'
-import { resolveBotCompactionSettings, type BotCompactionSettings } from '../shared/bots'
 import {
   clampReasoningEffort,
   customModelThinkingLevelMap,
@@ -867,7 +866,6 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
           ? READ_ONLY_CHAT_PROMPT
           : READ_ONLY_NO_GIT_CHAT_PROMPT)
     let personaPrompt = sessionOptions.personaPrompt?.trim() ?? ''
-    let compactionConfig: BotCompactionSettings | undefined = sessionOptions.compaction
 
     const approvalsExtension: ExtensionFactory = (agentExt) => {
       agentExt.on('before_agent_start', (event) => {
@@ -895,11 +893,7 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
     }
 
     const initialModel = resolveRawModel(runtime, sessionOptions.preferredModel ?? configuredChatModel(), true)
-    const initialCompaction = compactionConfig
-      ? resolveBotCompactionSettings(compactionConfig, initialModel?.contextWindow)
-      : undefined
     const settingsManager = sdk.SettingsManager.inMemory({
-      ...(initialCompaction ? { compaction: initialCompaction } : {}),
       ...(!toolSet ? { defaultTools: [...codingChatTools(initialShellTool)] } : {}),
     })
     const customAppendPrompt = sessionOptions.appendSystemPrompt?.trim()
@@ -982,16 +976,6 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
     if (!sessionOptions.reasoningEffort && hasExistingHistory && initialModel?.reasoning && agent.thinkingLevel) {
       desiredReasoningEffort = agent.thinkingLevel as AiReasoningEffort
     }
-
-    const applyCompactionSettings = (modelLike: RawModelLike | undefined): void => {
-      if (!compactionConfig) return
-      const effective = resolveBotCompactionSettings(compactionConfig, modelLike?.contextWindow)
-      // Update auto-compaction toggle first (which rebuilds settings from globalSettings),
-      // then apply full overrides so model-aware reserveTokens and keepRecentTokens always win.
-      agent.setAutoCompactionEnabled(effective.enabled)
-      settingsManager.applyOverrides({ compaction: effective })
-    }
-    applyCompactionSettings(agent.model as unknown as RawModelLike | undefined)
 
     const applyToolMode = (nextReadOnly: boolean): void => {
       readOnly = nextReadOnly
@@ -1126,9 +1110,7 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
           throw new Error('No AI model is configured. Add a provider and model in Preferences › AI.')
         }
         const currentModel = agent.model as unknown as RawModelLike | undefined
-        const effective = compactionConfig
-          ? resolveBotCompactionSettings(compactionConfig, currentModel?.contextWindow)
-          : settingsManager.getCompactionSettings(currentModel as never)
+        const effective = settingsManager.getCompactionSettings(currentModel as never)
         const branch = sessionManager.getBranch()
         const shortSessionKeep = computeShortSessionKeepRecentTokens(sdk, branch, effective.keepRecentTokens)
         let adjusted = false
@@ -1150,17 +1132,9 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
           }
         } finally {
           if (adjusted) {
-            if (compactionConfig) {
-              applyCompactionSettings(currentModel)
-            } else {
-              settingsManager.applyOverrides({ compaction: effective })
-            }
+            settingsManager.applyOverrides({ compaction: effective })
           }
         }
-      },
-      setCompactionSettings(nextSettings) {
-        compactionConfig = nextSettings
-        applyCompactionSettings(agent.model as unknown as RawModelLike | undefined)
       },
       async setModel(provider, id) {
         if (!activeProviderIds.has(provider)) {
@@ -1173,7 +1147,6 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
         if (!model) throw new Error(`The model ${provider}/${id} is not available.`)
         await agent.setModel(model)
         applyDesiredReasoning(model as unknown as RawModelLike)
-        applyCompactionSettings(model as unknown as RawModelLike)
         return toModelInfo(model as unknown as RawModelLike, providerNames)!
       },
       async syncModel(preferred) {
@@ -1184,7 +1157,6 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
           if (refreshed) {
             await agent.setModel(refreshed)
             applyDesiredReasoning(refreshed as unknown as RawModelLike)
-            applyCompactionSettings(refreshed as unknown as RawModelLike)
             return
           }
         }
@@ -1192,7 +1164,6 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
         if (next) {
           await agent.setModel(next as never)
           applyDesiredReasoning(next)
-          applyCompactionSettings(next)
         }
       },
       setReasoningEffort(effort) {

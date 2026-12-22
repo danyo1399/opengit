@@ -24,9 +24,6 @@ import {
 import {
   BOT_MEMORY_MAX_PER_BOT,
   BOT_MEMORY_PROMPT_MAX_ITEMS,
-  DEFAULT_BOT_COMPACTION_KEEP_RECENT_TOKENS,
-  DEFAULT_BOT_RESUME_COMPACT_IDLE_MS,
-  DEFAULT_BOT_RESUME_COMPACT_MIN_TOKENS,
   parseBotSettingsJson,
   parseMessageChain,
   parseMessageOrigin,
@@ -569,16 +566,16 @@ export const BOTS_MIGRATIONS: readonly Migration[] = [
         if (compactionRaw && typeof compactionRaw === 'object' && !Array.isArray(compactionRaw)) {
           const compaction = compactionRaw as Record<string, unknown>
           if (compaction.keepRecentTokens === 8_000) {
-            compaction.keepRecentTokens = DEFAULT_BOT_COMPACTION_KEEP_RECENT_TOKENS
+            compaction.keepRecentTokens = 20_000
             changed = true
           }
         }
         if (obj.resumeCompactIdleMs === 1_800_000) {
-          obj.resumeCompactIdleMs = DEFAULT_BOT_RESUME_COMPACT_IDLE_MS
+          obj.resumeCompactIdleMs = 3_600_000
           changed = true
         }
         if (obj.resumeCompactMinTokens === 20_000) {
-          obj.resumeCompactMinTokens = DEFAULT_BOT_RESUME_COMPACT_MIN_TOKENS
+          obj.resumeCompactMinTokens = 100_000
           changed = true
         }
 

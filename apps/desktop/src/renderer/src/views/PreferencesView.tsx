@@ -5,6 +5,7 @@ import { normalizeJiraBaseUrl } from '@shared/jira'
 import {
   AUTO_FETCH_INTERVALS,
   conflictPreventionFor,
+  DEFAULT_BOTS_SETTINGS,
   LIVE_SERVER_PREFERRED_PORT,
   normalizeConflictPrevention,
   normalizeConflictRepoKey,
@@ -42,7 +43,7 @@ import { PromptsPreferences } from '@renderer/panels/PromptsPreferences'
 import { AboutContent } from '@renderer/shell/AboutContent'
 import '../styles/preferences.css'
 
-type SectionId = 'general' | 'profiles' | 'graph' | 'diffs' | 'git' | 'tools' | 'config' | 'hooks' | 'lfs' | 'gitflow' | 'conflict-prevention' | 'signing' | 'github' | 'azure' | 'jira' | 'ssh' | 'ai' | 'agents' | 'prompts' | 'workspaces' | 'preview' | 'about'
+type SectionId = 'general' | 'profiles' | 'graph' | 'diffs' | 'git' | 'tools' | 'config' | 'hooks' | 'lfs' | 'gitflow' | 'conflict-prevention' | 'signing' | 'github' | 'azure' | 'jira' | 'ssh' | 'ai' | 'agents' | 'bots' | 'prompts' | 'workspaces' | 'preview' | 'about'
 
 /** Sections marked `repo` act on the selected or most recently opened repository. */
 const NAV: { id: SectionId; label: string; repo?: boolean }[] = [
@@ -64,6 +65,7 @@ const NAV: { id: SectionId; label: string; repo?: boolean }[] = [
   { id: 'ssh', label: 'SSH' },
   { id: 'ai', label: 'AI' },
   { id: 'agents', label: 'Agents' },
+  { id: 'bots', label: 'Bots' },
   { id: 'prompts', label: 'Prompts' },
   { id: 'workspaces', label: 'Workspaces' },
   { id: 'preview', label: 'Preview features' },
@@ -105,17 +107,19 @@ function SwitchRow({
   hint,
   value,
   disabled,
+  testId,
   onChange,
 }: {
   label: string
   hint?: string
   value: boolean
   disabled?: boolean
+  testId?: string
   onChange: (value: boolean) => void
 }) {
   return (
     <Row label={label} hint={hint}>
-      <Toggle checked={value} disabled={disabled} onChange={onChange} label={label} />
+      <Toggle checked={value} disabled={disabled} testId={testId} onChange={onChange} label={label} />
     </Row>
   )
 }
@@ -2474,6 +2478,151 @@ function ConflictPreventionSection({
   )
 }
 
+function parseNonNegativeWholeNumber(value: string, unit: string): { value: number } | { error: string } {
+  const trimmed = value.trim()
+  if (!/^\d+$/.test(trimmed)) return { error: `Enter a non-negative whole number of ${unit}.` }
+  const parsed = Number(trimmed)
+  if (!Number.isSafeInteger(parsed) || parsed < 0) return { error: `Enter a non-negative whole number of ${unit}.` }
+  return { value: parsed }
+}
+
+/** Profile-level settings for persistent AI bots. */
+function BotsSection() {
+  const bots = useApp((state) => state.settings.bots)
+  const update = useApp((state) => state.updateSettings)
+  const defaultIdleMinutes = Math.round(DEFAULT_BOTS_SETTINGS.resumeCompactIdleMs / 60_000)
+  const savedIdleMinutes = String(Math.round(bots.resumeCompactIdleMs / 60_000))
+  const savedMinTokens = String(bots.resumeCompactMinTokens)
+
+  const [idleMinutesText, setIdleMinutesText] = useState(savedIdleMinutes)
+  const [idleMinutesError, setIdleMinutesError] = useState<string | undefined>()
+  const [minTokensText, setMinTokensText] = useState(savedMinTokens)
+  const [minTokensError, setMinTokensError] = useState<string | undefined>()
+
+  useEffect(() => {
+    setIdleMinutesText(savedIdleMinutes)
+    setIdleMinutesError(undefined)
+  }, [savedIdleMinutes])
+
+  useEffect(() => {
+    setMinTokensText(savedMinTokens)
+    setMinTokensError(undefined)
+  }, [savedMinTokens])
+
+  const commitIdleMinutes = () => {
+    const trimmed = idleMinutesText.trim()
+    if (!trimmed) {
+      setIdleMinutesError(undefined)
+      setIdleMinutesText(String(defaultIdleMinutes))
+      if (bots.resumeCompactIdleMs !== DEFAULT_BOTS_SETTINGS.resumeCompactIdleMs) {
+        void update({ bots: { resumeCompactIdleMs: DEFAULT_BOTS_SETTINGS.resumeCompactIdleMs } })
+      }
+      return
+    }
+    const parsed = parseNonNegativeWholeNumber(trimmed, 'minutes')
+    if ('error' in parsed) {
+      setIdleMinutesError(parsed.error)
+      return
+    }
+    setIdleMinutesError(undefined)
+    if (trimmed === savedIdleMinutes) {
+      setIdleMinutesText(trimmed)
+      return
+    }
+    setIdleMinutesText(String(parsed.value))
+    const nextMs = parsed.value * 60_000
+    if (nextMs !== bots.resumeCompactIdleMs) {
+      void update({ bots: { resumeCompactIdleMs: nextMs } })
+    }
+  }
+
+  const commitMinTokens = () => {
+    const trimmed = minTokensText.trim()
+    if (!trimmed) {
+      setMinTokensError(undefined)
+      setMinTokensText(String(DEFAULT_BOTS_SETTINGS.resumeCompactMinTokens))
+      if (bots.resumeCompactMinTokens !== DEFAULT_BOTS_SETTINGS.resumeCompactMinTokens) {
+        void update({ bots: { resumeCompactMinTokens: DEFAULT_BOTS_SETTINGS.resumeCompactMinTokens } })
+      }
+      return
+    }
+    const parsed = parseNonNegativeWholeNumber(trimmed, 'tokens')
+    if ('error' in parsed) {
+      setMinTokensError(parsed.error)
+      return
+    }
+    setMinTokensError(undefined)
+    setMinTokensText(String(parsed.value))
+    if (parsed.value !== bots.resumeCompactMinTokens) {
+      void update({ bots: { resumeCompactMinTokens: parsed.value } })
+    }
+  }
+
+  const idleDisabled = bots.resumeCompactIdleMs <= 0
+  return (
+    <Page title="Bots">
+      <Group title="Idle compaction">
+        <Row
+          label="Idle compaction threshold (minutes)"
+          hint={`Compact idle bot sessions after this many minutes to avoid uncached full-context turns (default ${defaultIdleMinutes}; 0 disables idle compaction).`}
+        >
+          <TextField
+            mono
+            inputMode="numeric"
+            aria-label="Idle compaction threshold (minutes)"
+            data-testid="bots-idle-threshold-minutes"
+            placeholder={String(defaultIdleMinutes)}
+            value={idleMinutesText}
+            error={idleMinutesError}
+            onChange={(event) => {
+              setIdleMinutesText(event.target.value)
+              if (idleMinutesError) setIdleMinutesError(undefined)
+            }}
+            onBlur={commitIdleMinutes}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter') event.currentTarget.blur()
+            }}
+          />
+        </Row>
+        <Row
+          label="Idle compaction token floor"
+          hint={`Skip idle compaction when estimated active context is below this token count (default ${DEFAULT_BOTS_SETTINGS.resumeCompactMinTokens.toLocaleString()}).`}
+        >
+          <TextField
+            mono
+            inputMode="numeric"
+            aria-label="Idle compaction token floor"
+            data-testid="bots-idle-min-tokens"
+            placeholder={String(DEFAULT_BOTS_SETTINGS.resumeCompactMinTokens)}
+            value={minTokensText}
+            error={minTokensError}
+            onChange={(event) => {
+              setMinTokensText(event.target.value)
+              if (minTokensError) setMinTokensError(undefined)
+            }}
+            onBlur={commitMinTokens}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter') event.currentTarget.blur()
+            }}
+          />
+        </Row>
+        <SwitchRow
+          label="Compact proactively while idle"
+          hint={
+            idleDisabled
+              ? 'Disabled while the idle compaction threshold is 0. Your preference is preserved.'
+              : 'Enabled by default: arm a background timer after each reply to compact once the idle threshold elapses. Turn off to fall back to lazy compact-on-resume when sending the next message.'
+          }
+          value={bots.proactiveIdleCompact}
+          disabled={idleDisabled}
+          testId="bots-proactive-idle-compact"
+          onChange={(proactiveIdleCompact) => void update({ bots: { proactiveIdleCompact } })}
+        />
+      </Group>
+    </Page>
+  )
+}
+
 /** Application preferences. */
 export function PreferencesView() {
   const tabs = useApp((state) => state.tabs)
@@ -2553,6 +2702,9 @@ export function PreferencesView() {
         break
       case 'agents':
         content = <AgentsSection repoPath={repoPath} />
+        break
+      case 'bots':
+        content = <BotsSection />
         break
       case 'prompts':
         content = <PromptsPreferences repoPath={repoPath} repoCommonDir={repoTab?.commonDir} />

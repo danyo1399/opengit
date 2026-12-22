@@ -175,7 +175,7 @@ thinking & tool calls** toggle in the bot header and menu (plus a subtle
 hidden-step count hint pill in the transcript) reveals the full persisted
 thinking blocks and tool-call chips independently of Agent Chat's minimal view.
 Each profile stores bot metadata,
-per-bot compaction and trace-visibility settings, transcripts, external-content FTS5 search indexes,
+per-bot trace-visibility settings, transcripts, external-content FTS5 search indexes,
 and long-term memories in `bots.sqlite` (WAL mode, cascading `bot_messages` and
 `bot_memory`) alongside per-bot home folders under `bots/<botId>/{agents.md, pi/}`.
 `agents.md` is atomically generated from SQLite on create and update (write-first
@@ -185,13 +185,7 @@ created lazily on the
 first message using the bot ID as session ID with `cwd` set to the bot home
 folder, messages support Teams/WhatsApp-style quote replies persisted in the
 payload JSON and sent as model context, and the UI transcript survives restarts
-even if the underlying pi session file is removed. Long-lived sessions use standard near-full auto-compaction (`16,384` reserve
-tokens clamped to `25%` of smaller context windows, `20,000`-token verbatim
-recent tail, with optional per-bot `reserveTokens` override in the **Edit bot**
-dialog), lazy idle compact-on-resume (default 60 min idle threshold and
-100,000-token floor, with optional off-by-default proactive idle compaction,
-durable facts/preferences summary instructions, prompt queueing behind
-compaction, and non-blocking failure fallback), plus a manual **Compact now…**
+even if the underlying pi session file is removed. Long-lived sessions rely directly on Pi SDK's built-in near-full auto-compaction (`enabled: true`, `16,384` reserve tokens, `20,000`-token verbatim recent tail, matching Agent Chat; **Edit bot** exposes only Name, Profile, and Model), profile-level idle compaction in **Preferences › Bots** (`AppSettings.bots`: default 60 min idle threshold where `0` disables, 100,000-token floor, proactive idle compaction enabled by default with live timer sync and no restart required, plus lazy compact-on-resume fallback, durable facts/preferences summary instructions, prompt queueing behind compaction, and non-blocking failure fallback), plus a manual **Compact now…**
 bot-menu action (with optional focus instructions and `compaction_start` /
 `compaction_end` notices) that rewrites only the pi session file while keeping
 SQLite history intact; SQLite FTS5 BM25 retrieval tools

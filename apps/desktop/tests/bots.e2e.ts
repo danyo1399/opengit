@@ -619,7 +619,7 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
       ),
     ).toBe(false)
 
-    // 2. Create Bot B with a short transcript (<100k floor) and verify all compaction settings round-trip in Edit bot dialog.
+    // 2. Create Bot B with a short transcript (<100k floor) and verify Edit bot only shows Name, Profile, and Model.
     await page.getByTestId('bot-back').click()
     await page.getByTestId('bots-new').click()
     const createB = page.getByRole('dialog', { name: 'New bot' })
@@ -632,21 +632,71 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     await page.getByTestId('bot-edit').click()
     const editB = page.getByRole('dialog', { name: 'Edit bot' })
     await editB.waitFor()
-    await editB.getByLabel('Reserve tokens (optional)').fill('24000')
-    await editB.getByLabel('Keep recent tokens').fill('16000')
-    await editB.getByLabel('Idle compaction threshold (minutes)').fill('75')
-    await editB.getByLabel('Idle compaction token floor').fill('100000')
-    await editB.getByRole('button', { name: 'Save changes' }).click()
+    expect(await editB.getByLabel('Name').isVisible()).toBe(true)
+    expect(await editB.getByLabel('Profile').isVisible()).toBe(true)
+    expect(await editB.getByLabel('Model').isVisible()).toBe(true)
+    expect(await editB.getByLabel('Auto-compact near full context').count()).toBe(0)
+    expect(await editB.getByLabel('Reserve tokens (optional)').count()).toBe(0)
+    expect(await editB.getByLabel('Keep recent tokens').count()).toBe(0)
+    expect(await editB.getByLabel('Idle compaction threshold (minutes)').count()).toBe(0)
+    expect(await editB.getByLabel('Idle compaction token floor').count()).toBe(0)
+    expect(await editB.getByLabel('Compact proactively while idle').count()).toBe(0)
+    await editB.getByRole('button', { name: 'Cancel' }).click()
     await editB.waitFor({ state: 'detached' })
 
     await page.getByTestId('bot-input').fill('Short hello before idle')
     await page.getByTestId('bot-input').press('Enter')
     await page.getByTestId('bot-message-assistant').first().getByText('Short reply.').waitFor()
 
-    // 3. Close app, simulate 90 minutes of idle in bots.sqlite (>60 min and >75 min), and relaunch.
+    // 2b. Configure global idle compaction settings in Preferences › Bots.
+    await page.keyboard.press('ControlOrMeta+,')
+    await page.getByTestId('preferences').waitFor()
+    await page.getByRole('button', { name: 'Bots', exact: true }).click()
+    await page.getByTestId('preferences-bots').waitFor()
+
+    const thresholdInput = page.getByTestId('bots-idle-threshold-minutes')
+    const floorInput = page.getByTestId('bots-idle-min-tokens')
+    const proactiveToggle = page.getByTestId('bots-proactive-idle-compact')
+    expect(await thresholdInput.inputValue()).toBe('60')
+    expect(await floorInput.inputValue()).toBe('100000')
+    expect(await proactiveToggle.getAttribute('aria-checked')).toBe('true')
+    expect(await proactiveToggle.isDisabled()).toBe(false)
+
+    // Setting threshold to 0 disables the proactive toggle while preserving its stored checked state.
+    await thresholdInput.fill('0')
+    await thresholdInput.press('Enter')
+    await page.waitForFunction(() => {
+      const toggle = document.querySelector('[data-testid="bots-proactive-idle-compact"]') as HTMLButtonElement | null
+      return Boolean(toggle?.disabled)
+    })
+    expect(await proactiveToggle.getAttribute('aria-checked')).toBe('true')
+
+    // Set 75 min threshold, 100k floor, and disable proactive mode to test lazy compact-on-resume across restart.
+    await thresholdInput.fill('75')
+    await thresholdInput.press('Enter')
+    await page.waitForFunction(() => {
+      const toggle = document.querySelector('[data-testid="bots-proactive-idle-compact"]') as HTMLButtonElement | null
+      return Boolean(toggle && !toggle.disabled)
+    })
+    await floorInput.fill('100000')
+    await floorInput.press('Enter')
+    await proactiveToggle.click()
+    await page.waitForFunction(() => {
+      const toggle = document.querySelector('[data-testid="bots-proactive-idle-compact"]') as HTMLButtonElement | null
+      return toggle?.getAttribute('aria-checked') === 'false'
+    })
+
+    // 3. Close app, simulate 90 minutes of idle in bots.sqlite (>75 min), verify settings.json and narrowed bots.settings, and relaunch.
     await app.close()
     app = null
     await releaseDataFolder(userDataDir)
+
+    const storedSettings = JSON.parse(await fs.readFile(path.join(userDataDir, 'settings.json'), 'utf8'))
+    expect(storedSettings.bots).toEqual({
+      resumeCompactIdleMs: 75 * 60 * 1_000,
+      resumeCompactMinTokens: 100_000,
+      proactiveIdleCompact: false,
+    })
 
     const { DatabaseSync } = require('node:sqlite') as {
       DatabaseSync: new (p: string) => {
@@ -658,18 +708,12 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     const idleBackdate = Date.now() - 90 * 60 * 1_000
     db.prepare('UPDATE bots SET last_message_at = ?').run(idleBackdate)
     const largeRow = db.prepare("SELECT settings FROM bots WHERE name = 'Large Idle Bot'").get()
-    expect(JSON.parse(String(largeRow?.settings ?? '{}'))).toMatchObject({
-      compaction: { enabled: true, keepRecentTokens: 20_000 },
-      resumeCompactIdleMs: 60 * 60 * 1_000,
-      resumeCompactMinTokens: 100_000,
-      proactiveIdleCompact: false,
+    expect(JSON.parse(String(largeRow?.settings ?? '{}'))).toEqual({
+      showThinkingAndTools: false,
     })
     const smallRow = db.prepare("SELECT settings FROM bots WHERE name = 'Small Idle Bot'").get()
-    expect(JSON.parse(String(smallRow?.settings ?? '{}'))).toMatchObject({
-      compaction: { enabled: true, reserveTokens: 24_000, keepRecentTokens: 16_000 },
-      resumeCompactIdleMs: 75 * 60 * 1_000,
-      resumeCompactMinTokens: 100_000,
-      proactiveIdleCompact: false,
+    expect(JSON.parse(String(smallRow?.settings ?? '{}'))).toEqual({
+      showThinkingAndTools: false,
     })
     db.close()
 

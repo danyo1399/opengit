@@ -215,6 +215,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     backend: aiBackend,
     dataDir: () => activeProfileDataDir(),
     initialSettings: initialSettings.ai,
+    initialBotsSettings: initialSettings.bots,
     getProfileIdentity: () => {
       const profile = activeProfile()
       return {
@@ -265,6 +266,9 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
           await aiBackend.syncSettings(settings.ai)
           await chat.syncSettings(settings.ai)
           await bots.syncSettings(settings.ai)
+        }
+        if (patch.bots !== undefined) {
+          bots.syncBotsSettings(settings.bots)
         }
         return settings
       },

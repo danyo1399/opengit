@@ -20,8 +20,6 @@ import {
   botInitials,
   botMessagePreview,
   botNameError,
-  DEFAULT_BOT_COMPACTION_KEEP_RECENT_TOKENS,
-  DEFAULT_BOT_COMPACTION_RESERVE_TOKENS,
   DEFAULT_BOT_PROACTIVE_IDLE_COMPACT,
   DEFAULT_BOT_SHOW_THINKING_AND_TOOLS,
   DEFAULT_BOT_RESUME_COMPACT_IDLE_MS,
@@ -38,13 +36,11 @@ import {
   renderBotAgentsMd,
   renderBotMemorySection,
   renderBotPersonaPrompt,
-  resolveBotCompactionSettings,
   serializeBotSettingsJson,
   type BotCompactionResult,
-  type BotCompactionSettings,
   type MessageQuote,
 } from '../src/shared/bots'
-import { DEFAULT_SETTINGS } from '../src/shared/settings'
+import { DEFAULT_BOTS_SETTINGS, DEFAULT_SETTINGS } from '../src/shared/settings'
 import type { AiSettings, AppEvents } from '../src/shared/types'
 import type {
   AgentChatSessionEvent,
@@ -115,7 +111,6 @@ function createFakeBackend(options: {
   const createdSessions: CreateChatSessionOptions[] = []
   const receivedPrompts: Array<{ sessionId?: string; message: string; personaPrompt: string }> = []
   const compactCalls: Array<{ sessionId?: string; customInstructions?: string }> = []
-  const compactionUpdates: Array<{ sessionId?: string; settings: BotCompactionSettings }> = []
   const callLog: string[] = []
   const models = options.models ?? [TEST_MODEL, ALT_MODEL]
 
@@ -232,9 +227,6 @@ function createFakeBackend(options: {
           alreadyCompacted = true
           return { summary: `Summary (${customInstructions ?? 'default'})`, tokensBefore: 2000, estimatedTokensAfter: 500 }
         },
-        setCompactionSettings(nextSettings) {
-          compactionUpdates.push({ sessionId: sessionOptions.sessionId, settings: nextSettings })
-        },
         async setModel(provider, id) {
           const found = models.find((m) => m.provider === provider && m.id === id)
           if (!found) throw new Error(`Unknown model ${provider}/${id}`)
@@ -264,7 +256,7 @@ function createFakeBackend(options: {
     shutdown() {},
   }
 
-  return { backend, createdSessions, receivedPrompts, compactCalls, compactionUpdates, callLog }
+  return { backend, createdSessions, receivedPrompts, compactCalls, callLog }
 }
 
 /** Minimal OpenAI-compatible SSE server for testing real `createPiBackend` session persistence. */
@@ -848,79 +840,31 @@ describe('BotsApi lifecycle and edge cases', () => {
   })
 })
 
-describe('compaction settings, near-full reserveTokens, and compaction_end event forwarding', () => {
-  it('uses standard near-full reserveTokens with small-window clamping and bounds keepRecentTokens', () => {
+describe('compaction defaults, legacy settings narrowing, and compaction_end event forwarding', () => {
+  it('narrows BotSettings to showThinkingAndTools and ignores legacy compaction/idle keys on read and write', () => {
     const defaults = defaultBotSettings()
     expect(defaults).toEqual({
-      compaction: {
-        enabled: true,
-        reserveTokens: null,
-        keepRecentTokens: 20_000,
-      },
-      resumeCompactIdleMs: 3_600_000,
-      resumeCompactMinTokens: 100_000,
-      proactiveIdleCompact: false,
       showThinkingAndTools: false,
     })
-    expect(DEFAULT_BOT_COMPACTION_RESERVE_TOKENS).toBe(16_384)
-    expect(DEFAULT_BOT_COMPACTION_KEEP_RECENT_TOKENS).toBe(20_000)
+    expect(DEFAULT_BOT_PROACTIVE_IDLE_COMPACT).toBe(true)
+    expect(DEFAULT_BOT_RESUME_COMPACT_IDLE_MS).toBe(3_600_000)
+    expect(DEFAULT_BOT_RESUME_COMPACT_MIN_TOKENS).toBe(100_000)
+    expect(DEFAULT_BOT_SHOW_THINKING_AND_TOOLS).toBe(false)
 
-    // Large models use the standard 16,384 reserve (trigger = window - 16,384) and 20k verbatim tail.
-    const r128k = resolveBotCompactionSettings(defaults.compaction, 128_000)
-    expect(r128k).toEqual({ enabled: true, reserveTokens: 16_384, keepRecentTokens: 20_000 })
-    expect(128_000 - r128k.reserveTokens).toBe(111_616)
+    // Legacy compaction and idle keys are ignored on read while showThinkingAndTools is preserved.
+    const parsedLegacy = parseBotSettingsJson(
+      JSON.stringify({
+        compaction: { enabled: false, reserveTokens: 10_000, keepRecentTokens: 4_000 },
+        resumeCompactIdleMs: 900_000,
+        resumeCompactMinTokens: 50_000,
+        proactiveIdleCompact: false,
+        showThinkingAndTools: true,
+      }),
+    )
+    expect(parsedLegacy).toEqual({ showThinkingAndTools: true })
 
-    const r200k = resolveBotCompactionSettings(defaults.compaction, 200_000)
-    expect(r200k).toEqual({ enabled: true, reserveTokens: 16_384, keepRecentTokens: 20_000 })
-
-    const r1m = resolveBotCompactionSettings(defaults.compaction, 1_000_000)
-    expect(r1m).toEqual({ enabled: true, reserveTokens: 16_384, keepRecentTokens: 20_000 })
-
-    // Smaller context windows clamp reserveTokens via min(16_384, floor(window * 0.25)) and keepRecentTokens below 60% of trigger.
-    const r32ki = resolveBotCompactionSettings(defaults.compaction, 32_768)
-    expect(r32ki.reserveTokens).toBe(8_192)
-    expect(32_768 - r32ki.reserveTokens).toBe(24_576)
-    expect(r32ki.keepRecentTokens).toBe(14_745)
-
-    const r32k = resolveBotCompactionSettings(defaults.compaction, 32_000)
-    expect(r32k.reserveTokens).toBe(8_000)
-    expect(32_000 - r32k.reserveTokens).toBe(24_000)
-    expect(r32k.keepRecentTokens).toBe(14_400)
-
-    const r16k = resolveBotCompactionSettings(defaults.compaction, 16_384)
-    expect(r16k.reserveTokens).toBe(4_096)
-    expect(16_384 - r16k.reserveTokens).toBeGreaterThan(r16k.keepRecentTokens)
-    expect(r16k.keepRecentTokens).toBe(Math.floor((16_384 - 4_096) * 0.6))
-
-    const r8k = resolveBotCompactionSettings(defaults.compaction, 8_192)
-    expect(r8k.reserveTokens).toBe(2_048)
-    expect(8_192 - r8k.reserveTokens).toBeGreaterThan(r8k.keepRecentTokens)
-
-    const r4k = resolveBotCompactionSettings(defaults.compaction, 4_000)
-    expect(r4k.reserveTokens).toBe(1_000)
-    expect(4_000 - r4k.reserveTokens).toBe(3_000)
-    expect(r4k.keepRecentTokens).toBe(1_800)
-
-    // Explicit reserveTokens overrides are respected and clamped below contextWindow.
-    const explicit = resolveBotCompactionSettings({ enabled: true, reserveTokens: 120_000, keepRecentTokens: 2_000 }, 128_000)
-    expect(explicit).toEqual({ enabled: true, reserveTokens: 120_000, keepRecentTokens: 2_000 })
-
-    const explicitClamped = resolveBotCompactionSettings({ enabled: true, reserveTokens: 500_000, keepRecentTokens: 2_000 }, 128_000)
-    expect(explicitClamped).toEqual({ enabled: true, reserveTokens: 127_999, keepRecentTokens: 0 })
-
-    const explicitZero = resolveBotCompactionSettings({ enabled: true, reserveTokens: 0, keepRecentTokens: 20_000 }, 128_000)
-    expect(explicitZero).toEqual({ enabled: true, reserveTokens: 0, keepRecentTokens: 20_000 })
-
-    // Settings JSON serialization, explicit reserve clearing back to null, and malformed fallback.
-    const serialized = serializeBotSettingsJson(normalizeBotSettings({ compaction: { enabled: false, keepRecentTokens: 4_000, reserveTokens: 10_000 } }))
-    expect(parseBotSettingsJson(serialized)).toEqual({
-      compaction: { enabled: false, reserveTokens: 10_000, keepRecentTokens: 4_000 },
-      resumeCompactIdleMs: DEFAULT_BOT_RESUME_COMPACT_IDLE_MS,
-      resumeCompactMinTokens: DEFAULT_BOT_RESUME_COMPACT_MIN_TOKENS,
-      proactiveIdleCompact: DEFAULT_BOT_PROACTIVE_IDLE_COMPACT,
-      showThinkingAndTools: DEFAULT_BOT_SHOW_THINKING_AND_TOOLS,
-    })
-    expect(normalizeBotSettings({ compaction: { reserveTokens: null } }, parseBotSettingsJson(serialized)).compaction.reserveTokens).toBeNull()
+    // Serialization omits legacy keys completely.
+    expect(JSON.parse(serializeBotSettingsJson(parsedLegacy))).toEqual({ showThinkingAndTools: true })
     expect(parseBotSettingsJson('not json')).toEqual(defaultBotSettings())
   })
 
@@ -980,7 +924,7 @@ describe('compaction settings, near-full reserveTokens, and compaction_end event
     ])
   })
 
-  it('persists per-bot compaction settings, forwards manual compact focus instructions, and guards empty sessions', async () => {
+  it('omits per-session compaction overrides, forwards manual compact focus instructions, and guards empty sessions', async () => {
     const dataDir = await makeTempDir()
     const fake = createFakeBackend()
     const settledWaiters: Array<() => void> = []
@@ -999,9 +943,8 @@ describe('compaction settings, near-full reserveTokens, and compaction_end event
     const bot = await manager.api.create({
       name: 'Compactor',
       profile: 'Stay sharp.',
-      settings: { compaction: { enabled: true, keepRecentTokens: 6_000 } },
     })
-    expect(bot.settings.compaction).toEqual({ enabled: true, reserveTokens: null, keepRecentTokens: 6_000 })
+    expect(bot.settings).toEqual({ showThinkingAndTools: false })
 
     // Compacting before any message fails cleanly.
     await expect(manager.api.compact(bot.id)).rejects.toThrow(/Nothing to compact/)
@@ -1010,7 +953,7 @@ describe('compaction settings, near-full reserveTokens, and compaction_end event
     await manager.api.prompt(bot.id, 'Hello compactor')
     await settled
 
-    expect(fake.createdSessions[0].compaction).toEqual({ enabled: true, reserveTokens: null, keepRecentTokens: 6_000 })
+    expect('compaction' in fake.createdSessions[0]).toBe(false)
     expect(fake.createdSessions[0].customTools?.map((t) => t.name)).toEqual([
       'bot_search_history',
       'bot_read_message',
@@ -1027,15 +970,6 @@ describe('compaction settings, near-full reserveTokens, and compaction_end event
     const compactResult = await manager.api.compact(bot.id, 'Preserve database schema choices')
     expect(compactResult.tokensBefore).toBe(2000)
     expect(fake.compactCalls).toEqual([{ sessionId: bot.id, customInstructions: 'Preserve database schema choices' }])
-
-    // Updating compaction settings persists to SQLite and updates the live session.
-    const updated = await manager.api.update(bot.id, {
-      settings: { compaction: { enabled: false, keepRecentTokens: 4_000 } },
-    })
-    expect(updated.settings.compaction).toEqual({ enabled: false, reserveTokens: null, keepRecentTokens: 4_000 })
-    expect(fake.compactionUpdates).toEqual([
-      { sessionId: bot.id, settings: { enabled: false, reserveTokens: null, keepRecentTokens: 4_000 } },
-    ])
   })
 
   it('runs real manual compaction with piBackend, emits compaction_start & compaction_end, rewrites only pi session, and keeps SQLite transcript intact', async () => {
@@ -1124,94 +1058,15 @@ describe('compaction settings, near-full reserveTokens, and compaction_end event
     expect(detail.transcript.items.some((item) => item.kind === 'notice' && item.text.startsWith('Compacted conversation'))).toBe(true)
   })
 
-  it('triggers threshold auto-compaction with per-bot reserveTokens and emits compaction_start & compaction_end', async () => {
-    const dataDir = await makeTempDir()
-    const server = await startFakeOpenAiServer((body) => {
-      const allText = JSON.stringify(body.messages ?? [])
-      if (allText.includes('<conversation>')) {
-        return '## Goal\nAuto-compacted summary.\n\n## Critical Context\n- Auto threshold hit.'
-      }
-      return 'Acknowledged. '.repeat(25)
-    })
-
-    const aiSettings: AiSettings = {
-      ...DEFAULT_SETTINGS.ai,
-      providers: [
-        {
-          id: 'standin',
-          name: 'Stand-in',
-          kind: 'custom',
-          enabled: true,
-          api: 'openai-completions',
-          baseUrl: server.url,
-          apiKey: 'test-key',
-          // Small contextWindow with tight reserveTokens so threshold compaction triggers after a few turns.
-          models: [{ id: 'stand-in', name: 'stand-in', images: false, contextWindow: 4_000 }],
-        },
-      ],
-      defaultModel: { provider: 'standin', id: 'stand-in' },
-      chatModel: null,
-    }
-
-    const backend = createPiBackend({
-      agentDir: () => path.join(dataDir, 'agent-runtime'),
-      initialSettings: aiSettings,
-    })
-    const events: AgentChatEvent[] = []
-    const settledWaiters: Array<() => void> = []
-    const waitSettled = () => new Promise<void>((resolve) => settledWaiters.push(resolve))
-    const manager = createBotsApi({
-      backend,
-      dataDir: () => dataDir,
-      initialSettings: aiSettings,
-      emitEvent: (event, payload) => {
-        if (event === 'bots:event') {
-          const ev = (payload as AppEvents['bots:event']).event
-          events.push(ev)
-          if (ev.type === 'settled') {
-            for (const done of settledWaiters.splice(0)) done()
-          }
-        }
-      },
-    })
-    closeables.push(() => manager.shutdown())
-
-    // Trigger threshold = 4000 - 3800 = 200 tokens, keepRecentTokens = 80.
-    const bot = await manager.api.create({
-      name: 'AutoCompactor',
-      profile: 'Stay compact.',
-      settings: { compaction: { enabled: true, reserveTokens: 3_800, keepRecentTokens: 80 } },
-    })
-
-    const s1 = waitSettled()
-    await manager.api.prompt(bot.id, `Turn one details: ${'alpha '.repeat(80)}`)
-    await s1
-
-    const s2 = waitSettled()
-    await manager.api.prompt(bot.id, `Turn two details: ${'beta '.repeat(80)}`)
-    await s2
-
-    const noticeTexts = events
-      .filter((ev): ev is Extract<AgentChatEvent, { type: 'notice' }> => ev.type === 'notice')
-      .map((ev) => ev.text)
-    expect(noticeTexts).toContain('Compacting the conversation…')
-    expect(noticeTexts.some((t) => t.startsWith('Compacted conversation'))).toBe(true)
-
-    const piDir = path.join(dataDir, 'bots', bot.id, 'pi')
-    const [piFile] = (await fs.readdir(piDir)).filter((f) => f.endsWith('.jsonl'))
-    const piJsonl = await fs.readFile(path.join(piDir, piFile), 'utf8')
-    expect(piJsonl).toContain('"type":"compaction"')
-  })
-
-  it('does not auto-compact a ~27k-token 128k conversation mid-turn, clamps small windows, supports manual compact when disabled, and re-resolves on live model change', async () => {
+  it('does not auto-compact a ~27k-token 128k conversation mid-turn with Pi SDK defaults and supports manual compact on short sessions', async () => {
     const dataDir = await makeTempDir()
     const server = await startFakeOpenAiServer((body) => {
       const allText = JSON.stringify(body.messages ?? [])
       if (allText.includes('<conversation>')) {
         return '## Goal\nManual summary.\n\n## Critical Context\n- Preserved.'
       }
-      if (allText.includes('SMALL_WINDOW_STEP')) {
-        return 'Small reply.'
+      if (allText.includes('SHORT_SESSION_STEP')) {
+        return 'Short reply.'
       }
       return 'Acknowledged details. '.repeat(2_000)
     })
@@ -1229,7 +1084,6 @@ describe('compaction settings, near-full reserveTokens, and compaction_end event
           apiKey: 'test-key',
           models: [
             { id: 'large-128k', name: 'Large 128k', images: false, contextWindow: 128_000 },
-            { id: 'small-4k', name: 'Small 4k', images: false, contextWindow: 4_000 },
             { id: 'medium-32k', name: 'Medium 32k', images: false, contextWindow: 32_768 },
           ],
         },
@@ -1261,7 +1115,7 @@ describe('compaction settings, near-full reserveTokens, and compaction_end event
     })
     closeables.push(() => manager.shutdown())
 
-    // 1. Regression: ~27k-token conversation on 128k model with default settings must NOT auto-compact.
+    // 1. Regression: ~27k-token conversation on 128k model with Pi SDK defaults (16,384 reserve / 20,000 keep) must NOT auto-compact.
     const largeBot = await manager.api.create({
       name: 'NoMidTurnCompact',
       profile: 'Stay sharp.',
@@ -1282,41 +1136,20 @@ describe('compaction settings, near-full reserveTokens, and compaction_end event
     const [largePiFile] = (await fs.readdir(largePiDir)).filter((f) => f.endsWith('.jsonl'))
     expect(await fs.readFile(path.join(largePiDir, largePiFile), 'utf8')).not.toContain('"type":"compaction"')
 
-    // 2. Small-window clamp: 4k model with unset reserveTokens gets reserve=1000 (trigger=3000) and does not compact on small steps.
-    const smallBot = await manager.api.create({
-      name: 'SmallWindowBot',
-      profile: 'Be concise.',
-      model: { provider: 'standin', id: 'small-4k' },
+    // 2. Switching between 128k and 32k models and manual Compact now… on a short session (<20,000 tokens) still works.
+    const shortBot = await manager.api.create({
+      name: 'ShortSessionBot',
+      profile: 'Short answers.',
+      model: { provider: 'standin', id: 'medium-32k' },
     })
     const sm1 = waitSettled()
-    await manager.api.prompt(smallBot.id, 'SMALL_WINDOW_STEP one')
+    await manager.api.prompt(shortBot.id, 'SHORT_SESSION_STEP first turn')
     await sm1
     const sm2 = waitSettled()
-    await manager.api.prompt(smallBot.id, 'SMALL_WINDOW_STEP two')
+    await manager.api.prompt(shortBot.id, 'SHORT_SESSION_STEP second turn')
     await sm2
-    expect(server.requests.some((r) => JSON.stringify(r).includes('<conversation>'))).toBe(false)
-
-    // 3. Switching a live bot between 128k and 32k models re-resolves compaction settings cleanly without compacting small history.
-    await manager.api.setModel(smallBot.id, { provider: 'standin', id: 'medium-32k' })
-    const sm3 = waitSettled()
-    await manager.api.prompt(smallBot.id, 'SMALL_WINDOW_STEP three after switch')
-    await sm3
-    expect(server.requests.some((r) => JSON.stringify(r).includes('<conversation>'))).toBe(false)
-
-    // 4. Manual Compact now… still works when automatic threshold compaction is disabled.
-    const manualOnlyBot = await manager.api.create({
-      name: 'ManualOnly',
-      profile: 'Manual compact only.',
-      model: { provider: 'standin', id: 'small-4k' },
-      settings: { compaction: { enabled: false, keepRecentTokens: 20_000 } },
-    })
-    const m1 = waitSettled()
-    await manager.api.prompt(manualOnlyBot.id, 'SMALL_WINDOW_STEP first turn')
-    await m1
-    const m2 = waitSettled()
-    await manager.api.prompt(manualOnlyBot.id, 'SMALL_WINDOW_STEP second turn')
-    await m2
-    const manualResult = await manager.api.compact(manualOnlyBot.id, 'Keep manual summary')
+    await manager.api.setModel(shortBot.id, { provider: 'standin', id: 'large-128k' })
+    const manualResult = await manager.api.compact(shortBot.id, 'Keep manual summary')
     expect(manualResult.summary).toContain('Manual summary.')
   })
 
@@ -1406,28 +1239,43 @@ describe('compaction settings, near-full reserveTokens, and compaction_end event
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
 
     expect(db.getBot('legacy-default')?.settings).toEqual({
-      compaction: { enabled: true, reserveTokens: null, keepRecentTokens: 20_000 },
-      resumeCompactIdleMs: 3_600_000,
-      resumeCompactMinTokens: 100_000,
-      proactiveIdleCompact: false,
       showThinkingAndTools: false,
     })
     expect(db.getBot('custom-all')?.settings).toEqual({
-      compaction: { enabled: false, reserveTokens: 32_000, keepRecentTokens: 12_000 },
-      resumeCompactIdleMs: 2_700_000,
-      resumeCompactMinTokens: 50_000,
-      proactiveIdleCompact: true,
       showThinkingAndTools: false,
     })
     expect(db.getBot('custom-partial')?.settings).toEqual({
-      compaction: { enabled: true, reserveTokens: 24_000, keepRecentTokens: 20_000 },
-      resumeCompactIdleMs: 900_000,
-      resumeCompactMinTokens: 100_000,
-      proactiveIdleCompact: true,
       showThinkingAndTools: false,
     })
     expect(db.getBot('empty-json')?.settings).toEqual(defaultBotSettings())
     expect(db.getBot('bad-json')?.settings).toEqual(defaultBotSettings())
+
+    // Verify historical migration v5 still rewrote the raw SQLite JSON inline literals correctly.
+    const verify = openSqliteConnection(dbPath)
+    try {
+      const readRawSettings = (id: string) =>
+        JSON.parse(String(verify.prepare('SELECT settings FROM bots WHERE id = ?').get(id)?.settings ?? '{}'))
+      expect(readRawSettings('legacy-default')).toEqual({
+        compaction: { enabled: true, keepRecentTokens: 20_000 },
+        resumeCompactIdleMs: 3_600_000,
+        resumeCompactMinTokens: 100_000,
+        proactiveIdleCompact: false,
+      })
+      expect(readRawSettings('custom-all')).toEqual({
+        compaction: { enabled: false, reserveTokens: 32_000, keepRecentTokens: 12_000 },
+        resumeCompactIdleMs: 2_700_000,
+        resumeCompactMinTokens: 50_000,
+        proactiveIdleCompact: true,
+      })
+      expect(readRawSettings('custom-partial')).toEqual({
+        compaction: { enabled: true, reserveTokens: 24_000, keepRecentTokens: 20_000 },
+        resumeCompactIdleMs: 900_000,
+        resumeCompactMinTokens: 100_000,
+        proactiveIdleCompact: true,
+      })
+    } finally {
+      verify.close()
+    }
   })
 })
 
@@ -1797,77 +1645,38 @@ describe('long-term memory: remember upsert/dedupe, recall_memories FTS search, 
   })
 })
 
-describe('idle compact-on-resume and optional proactive idle compaction', () => {
-  it('round-trips per-bot idle threshold, token floor, and proactive toggle through settings JSON and SQLite', async () => {
-    const defaults = defaultBotSettings()
-    expect(defaults.resumeCompactIdleMs).toBe(60 * 60 * 1_000)
-    expect(defaults.resumeCompactMinTokens).toBe(100_000)
-    expect(defaults.proactiveIdleCompact).toBe(false)
-
-    // Legacy #60 JSON without #59 fields parses cleanly with defaults.
-    const legacy = parseBotSettingsJson(JSON.stringify({ compaction: { enabled: true, keepRecentTokens: 6_000 } }))
-    expect(legacy).toEqual({
-      compaction: { enabled: true, reserveTokens: null, keepRecentTokens: 6_000 },
+describe('idle compact-on-resume and proactive idle compaction', () => {
+  it('defaults proactive idle compaction to true and ignores legacy idle keys in per-bot SQLite settings', async () => {
+    expect(DEFAULT_BOTS_SETTINGS).toEqual({
       resumeCompactIdleMs: 60 * 60 * 1_000,
       resumeCompactMinTokens: 100_000,
-      proactiveIdleCompact: false,
-      showThinkingAndTools: false,
-    })
-
-    // Custom values serialize and parse accurately; invalid negatives fall back to base.
-    const custom = normalizeBotSettings({
-      compaction: { enabled: true, keepRecentTokens: 5_000 },
-      resumeCompactIdleMs: 45 * 60 * 1_000,
-      resumeCompactMinTokens: 12_500,
       proactiveIdleCompact: true,
     })
-    expect(parseBotSettingsJson(serializeBotSettingsJson(custom))).toEqual(custom)
-    expect(
-      normalizeBotSettings({ resumeCompactIdleMs: -5, resumeCompactMinTokens: -1 }, custom),
-    ).toEqual(custom)
-    expect(normalizeBotSettings({ resumeCompactIdleMs: 0, resumeCompactMinTokens: 0 }, custom)).toMatchObject({
-      resumeCompactIdleMs: 0,
-      resumeCompactMinTokens: 0,
-    })
+    expect(defaultBotSettings()).toEqual({ showThinkingAndTools: false })
 
-    // SQLite round-trip through BotsApi create, update, and fresh restart.
-    const dataDir = await makeTempDir()
-    const fake = createFakeBackend()
-    const mgr1 = createBotsApi({ backend: fake.backend, dataDir: () => dataDir })
-    const created = await mgr1.api.create({
-      name: 'Configurable',
-      profile: 'Stay lean.',
-      settings: {
+    const legacy = parseBotSettingsJson(
+      JSON.stringify({
+        compaction: { enabled: true, keepRecentTokens: 6_000 },
         resumeCompactIdleMs: 15 * 60 * 1_000,
         resumeCompactMinTokens: 10_000,
         proactiveIdleCompact: false,
-      },
-    })
-    expect(created.settings.resumeCompactIdleMs).toBe(15 * 60 * 1_000)
-    expect(created.settings.resumeCompactMinTokens).toBe(10_000)
-    expect(created.settings.proactiveIdleCompact).toBe(false)
+      }),
+    )
+    expect(legacy).toEqual({ showThinkingAndTools: false })
 
-    const updated = await mgr1.api.update(created.id, {
-      settings: {
-        resumeCompactIdleMs: 60 * 60 * 1_000,
-        resumeCompactMinTokens: 35_000,
-        proactiveIdleCompact: true,
-      },
+    const dataDir = await makeTempDir()
+    const fake = createFakeBackend()
+    const mgr = createBotsApi({ backend: fake.backend, dataDir: () => dataDir })
+    const created = await mgr.api.create({
+      name: 'CleanSettingsBot',
+      profile: 'Stay lean.',
     })
-    expect(updated.settings.resumeCompactIdleMs).toBe(60 * 60 * 1_000)
-    expect(updated.settings.resumeCompactMinTokens).toBe(35_000)
-    expect(updated.settings.proactiveIdleCompact).toBe(true)
-    mgr1.shutdown()
+    expect(created.settings).toEqual({ showThinkingAndTools: false })
+    mgr.shutdown()
 
     const db = openBotsDb(path.join(dataDir, 'bots.sqlite'))
     closeables.push(() => db.close())
-    expect(db.getBot(created.id)?.settings).toEqual({
-      compaction: { enabled: true, reserveTokens: null, keepRecentTokens: DEFAULT_BOT_COMPACTION_KEEP_RECENT_TOKENS },
-      resumeCompactIdleMs: 60 * 60 * 1_000,
-      resumeCompactMinTokens: 35_000,
-      proactiveIdleCompact: true,
-      showThinkingAndTools: false,
-    })
+    expect(db.getBot(created.id)?.settings).toEqual({ showThinkingAndTools: false })
   })
 
   it('evaluates idle threshold, token floor, disabled state, and already-compacted state deterministically', () => {
@@ -2001,6 +1810,7 @@ describe('idle compact-on-resume and optional proactive idle compaction', () => 
     const manager = createBotsApi({
       backend: fake.backend,
       dataDir: () => dataDir,
+      initialBotsSettings: { ...DEFAULT_BOTS_SETTINGS, proactiveIdleCompact: false },
       now: () => clock,
       emitEvent: (ev, payload) => {
         if (ev === 'bots:event') {
@@ -2109,6 +1919,7 @@ describe('idle compact-on-resume and optional proactive idle compaction', () => 
     const manager = createBotsApi({
       backend: fake.backend,
       dataDir: () => dataDir,
+      initialBotsSettings: { ...DEFAULT_BOTS_SETTINGS, proactiveIdleCompact: false },
       now: () => clock,
       emitEvent: (ev, payload) => {
         if (ev === 'bots:event') {
@@ -2163,6 +1974,7 @@ describe('idle compact-on-resume and optional proactive idle compaction', () => 
     const mgrFake = createBotsApi({
       backend: fake.backend,
       dataDir: () => dataDir1,
+      initialBotsSettings: { ...DEFAULT_BOTS_SETTINGS, proactiveIdleCompact: false },
       now: () => clock1,
       emitEvent: (ev, payload) => {
         if (ev === 'bots:event' && (payload as AppEvents['bots:event']).event.type === 'settled') {
@@ -2231,6 +2043,11 @@ describe('idle compact-on-resume and optional proactive idle compaction', () => 
         backend,
         dataDir: () => dataDir2,
         initialSettings: aiSettings,
+        initialBotsSettings: {
+          resumeCompactIdleMs: 30 * 60 * 1_000,
+          resumeCompactMinTokens: 200,
+          proactiveIdleCompact: false,
+        },
         now: () => clock2,
         emitEvent: (ev, payload) => {
           if (ev === 'bots:event' && (payload as AppEvents['bots:event']).event.type === 'settled') {
@@ -2245,11 +2062,6 @@ describe('idle compact-on-resume and optional proactive idle compaction', () => 
     const bot2 = await run1.manager.api.create({
       name: 'ResilientReal',
       profile: 'Stay helpful.',
-      settings: {
-        compaction: { enabled: false, keepRecentTokens: 100 },
-        resumeCompactIdleMs: 30 * 60 * 1_000,
-        resumeCompactMinTokens: 200,
-      },
     })
     const r1 = run1.waitSettled()
     await run1.manager.api.prompt(bot2.id, `Context one: ${'alpha '.repeat(120)}`)
@@ -2326,6 +2138,11 @@ describe('idle compact-on-resume and optional proactive idle compaction', () => 
         backend,
         dataDir: () => dataDir,
         initialSettings: aiSettings,
+        initialBotsSettings: {
+          resumeCompactIdleMs: 30 * 60 * 1_000,
+          resumeCompactMinTokens: 300,
+          proactiveIdleCompact: false,
+        },
         now: () => clock,
         emitEvent: (ev, payload) => {
           if (ev === 'bots:event') {
@@ -2344,11 +2161,6 @@ describe('idle compact-on-resume and optional proactive idle compaction', () => 
     const bot = await run1.manager.api.create({
       name: 'ColdResumeReal',
       profile: 'Be concise.',
-      settings: {
-        compaction: { enabled: false, keepRecentTokens: 100 },
-        resumeCompactIdleMs: 30 * 60 * 1_000,
-        resumeCompactMinTokens: 300,
-      },
     })
     const t1 = run1.waitSettled()
     await run1.manager.api.prompt(bot.id, `Secret NEBULA-7711: ${'details '.repeat(160)}`)
@@ -2383,18 +2195,34 @@ describe('idle compact-on-resume and optional proactive idle compaction', () => 
     expect(detail.transcript.items.some((i) => i.kind === 'user' && i.text.includes('NEBULA-7711'))).toBe(true)
   })
 
-  it('keeps proactive idle compaction off by default and compacts in background + queues incoming prompts when opted in', async () => {
+  it('enables proactive idle compaction by default, respects syncBotsSettings live (including clearing and mid-turn deferral), and queues incoming prompts', async () => {
     const dataDir = await makeTempDir()
     let estimatedTokens = 25_000
     let alreadyCompacted = false
     let hasHistory = false
     let holdCompact = false
+    let holdPrompt = false
     const proactiveGate: { release: ((result: BotCompactionResult) => void) | null } = { release: null }
+    const promptGate: { release: (() => void) | null } = { release: null }
     let proactiveStartedResolve: (() => void) | null = null
+    let promptStartedResolve: (() => void) | null = null
 
     const fake = createFakeBackend({
       getContextStats: () => ({ estimatedTokens, alreadyCompacted, hasHistory }),
-      onPrompt: (_msg, emit) => {
+      onPrompt: (msg, emit) => {
+        if (holdPrompt && msg.includes('HOLD_TURN')) {
+          promptStartedResolve?.()
+          return new Promise<void>((resolve) => {
+            promptGate.release = () => {
+              hasHistory = true
+              alreadyCompacted = false
+              emit({ type: 'text', delta: 'Replied.' })
+              emit({ type: 'message_end' })
+              emit({ type: 'settled', aborted: false })
+              resolve()
+            }
+          })
+        }
         hasHistory = true
         alreadyCompacted = false
         emit({ type: 'text', delta: 'Replied.' })
@@ -2424,6 +2252,11 @@ describe('idle compact-on-resume and optional proactive idle compaction', () => 
     const manager = createBotsApi({
       backend: fake.backend,
       dataDir: () => dataDir,
+      initialBotsSettings: {
+        resumeCompactIdleMs: 30,
+        resumeCompactMinTokens: 5_000,
+        proactiveIdleCompact: false,
+      },
       emitEvent: (ev, payload) => {
         if (ev === 'bots:event' && (payload as AppEvents['bots:event']).event.type === 'settled') {
           for (const done of settledWaiters.splice(0)) done()
@@ -2432,38 +2265,35 @@ describe('idle compact-on-resume and optional proactive idle compaction', () => 
     })
     closeables.push(() => manager.shutdown())
 
-    // 1. Default (proactiveIdleCompact: false): no background work while idle.
-    const lazyBot = await manager.api.create({
-      name: 'LazyBot',
-      profile: 'Stay lazy.',
-      settings: { resumeCompactIdleMs: 30, resumeCompactMinTokens: 5_000, proactiveIdleCompact: false },
+    const waitForCompacts = (count: number) =>
+      new Promise<void>((resolve, reject) => {
+        const deadline = Date.now() + 1_000
+        const check = () => {
+          if (fake.compactCalls.length >= count) resolve()
+          else if (Date.now() > deadline) reject(new Error(`Expected ${count} compact calls, got ${fake.compactCalls.length}`))
+          else setTimeout(check, 10)
+        }
+        check()
+      })
+
+    // 1. When proactiveIdleCompact is disabled, no background work runs while idle.
+    const hotBot = await manager.api.create({
+      name: 'HotBot',
+      profile: 'Stay warm.',
     })
     const sLazy = waitSettled()
-    await manager.api.prompt(lazyBot.id, 'Lazy turn')
+    await manager.api.prompt(hotBot.id, 'Lazy turn')
     await sLazy
     await new Promise((r) => setTimeout(r, 80))
     expect(fake.compactCalls).toHaveLength(0)
 
-    // 2. Opt-in proactiveIdleCompact: true -> timer fires after idle threshold and compacts in background.
-    const hotBot = await manager.api.create({
-      name: 'HotBot',
-      profile: 'Stay warm.',
-      settings: { resumeCompactIdleMs: 40, resumeCompactMinTokens: 5_000, proactiveIdleCompact: true },
+    // 2. Enabling proactiveIdleCompact live via syncBotsSettings arms the timer on the already-idle session immediately.
+    manager.syncBotsSettings({
+      resumeCompactIdleMs: 40,
+      resumeCompactMinTokens: 5_000,
+      proactiveIdleCompact: true,
     })
-    const sHot1 = waitSettled()
-    await manager.api.prompt(hotBot.id, 'Hot turn 1')
-    await sHot1
-
-    // Wait for proactive timer to fire.
-    await new Promise<void>((resolve, reject) => {
-      const deadline = Date.now() + 1_000
-      const check = () => {
-        if (fake.compactCalls.length === 1) resolve()
-        else if (Date.now() > deadline) reject(new Error('Proactive idle compaction did not fire'))
-        else setTimeout(check, 10)
-      }
-      check()
-    })
+    await waitForCompacts(1)
     expect(fake.compactCalls[0]).toEqual({
       sessionId: hotBot.id,
       customInstructions: BOT_RESUME_COMPACTION_INSTRUCTIONS,
@@ -2475,7 +2305,36 @@ describe('idle compact-on-resume and optional proactive idle compaction', () => 
     await sHot2
     expect(fake.compactCalls).toHaveLength(1)
 
-    // 3. Prompt arriving while proactive idle compaction is in flight queues behind it and dispatches right after.
+    // 3. Setting threshold to 0 live clears the pending timer on the idle session immediately.
+    manager.syncBotsSettings({
+      resumeCompactIdleMs: 0,
+      resumeCompactMinTokens: 5_000,
+      proactiveIdleCompact: true,
+    })
+    await new Promise((r) => setTimeout(r, 80))
+    expect(fake.compactCalls).toHaveLength(1)
+
+    // 4. Updating settings mid-turn does not disturb the active turn; it takes effect when the turn settles.
+    holdPrompt = true
+    const promptStarted = new Promise<void>((r) => {
+      promptStartedResolve = r
+    })
+    const sHold = waitSettled()
+    await manager.api.prompt(hotBot.id, 'HOLD_TURN')
+    await promptStarted
+    manager.syncBotsSettings({
+      resumeCompactIdleMs: 30,
+      resumeCompactMinTokens: 5_000,
+      proactiveIdleCompact: true,
+    })
+    await new Promise((r) => setTimeout(r, 60))
+    expect(fake.compactCalls).toHaveLength(1)
+    holdPrompt = false
+    promptGate.release?.()
+    await sHold
+    await waitForCompacts(2)
+
+    // 5. Prompt arriving while proactive idle compaction is in flight queues behind it and dispatches right after.
     holdCompact = true
     const proactiveStarted = new Promise<void>((r) => {
       proactiveStartedResolve = r
@@ -2487,7 +2346,6 @@ describe('idle compact-on-resume and optional proactive idle compaction', () => 
 
     const sQueued = waitSettled()
     await manager.api.prompt(hotBot.id, 'Arrived mid-proactive-compaction')
-    // Still queued until proactive compaction finishes.
     expect(fake.receivedPrompts.at(-1)?.message).toBe('Hot turn 3')
     proactiveGate.release?.({ summary: 'Done', tokensBefore: 25_000, estimatedTokensAfter: 4_000 })
     await sQueued
@@ -2884,16 +2742,24 @@ describe('per-bot showThinkingAndTools setting', () => {
     const enabled = await mgr1.api.update(created.id, { settings: { showThinkingAndTools: true } })
     expect(enabled.settings.showThinkingAndTools).toBe(true)
 
-    // Unrelated settings patch (like Edit Bot dialog omitting showThinkingAndTools) must preserve true.
-    const patchedCompaction = await mgr1.api.update(created.id, {
-      settings: { compaction: { enabled: false, keepRecentTokens: 4_000 } },
+    // Unrelated update (like Edit Bot dialog omitting settings) must preserve showThinkingAndTools: true.
+    const renamed = await mgr1.api.update(created.id, {
+      name: 'Trace Bot Updated',
     })
-    expect(patchedCompaction.settings.showThinkingAndTools).toBe(true)
-    expect(patchedCompaction.settings.compaction.enabled).toBe(false)
+    expect(renamed.settings.showThinkingAndTools).toBe(true)
+    expect(renamed.name).toBe('Trace Bot Updated')
 
     // Settings-only updates do not rewrite agents.md.
-    expect(await fs.readFile(agentsPath, 'utf8')).toBe(agentsBefore)
-    expect((await fs.stat(agentsPath)).mtimeMs).toBe(statBefore.mtimeMs)
+    const updatedOnlySettings = await mgr1.api.update(created.id, { settings: { showThinkingAndTools: false } })
+    expect(updatedOnlySettings.settings.showThinkingAndTools).toBe(false)
+    const agentsAfterRename = await fs.readFile(agentsPath, 'utf8')
+    const statAfterRename = await fs.stat(agentsPath)
+    const reenabled = await mgr1.api.update(created.id, { settings: { showThinkingAndTools: true } })
+    expect(reenabled.settings.showThinkingAndTools).toBe(true)
+    expect(await fs.readFile(agentsPath, 'utf8')).toBe(agentsAfterRename)
+    expect((await fs.stat(agentsPath)).mtimeMs).toBe(statAfterRename.mtimeMs)
+    expect(agentsAfterRename).not.toBe(agentsBefore)
+    expect(statAfterRename.mtimeMs).toBeGreaterThanOrEqual(statBefore.mtimeMs)
     mgr1.shutdown()
 
     // Persists across restart in SQLite.

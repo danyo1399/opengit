@@ -11,6 +11,7 @@ import type {
   AiSettings,
   AiWindowsShellTool,
   AppSettings,
+  BotsSettings,
   ConflictPreventionRepoSettings,
   CustomTerminalConfig,
   GraphSettings,
@@ -21,15 +22,21 @@ import type {
   ThemeId,
 } from './types'
 import { normalizeAiPromptOverrides } from './aiPrompts'
+import {
+  DEFAULT_BOT_PROACTIVE_IDLE_COMPACT,
+  DEFAULT_BOT_RESUME_COMPACT_IDLE_MS,
+  DEFAULT_BOT_RESUME_COMPACT_MIN_TOKENS,
+} from './bots'
 import { DEFAULT_IGNORED_ARTIFACT_PATTERNS, normalizeIgnoredArtifactPatterns } from './worktreeStatus'
 
 export { DEFAULT_IGNORED_ARTIFACT_PATTERNS, normalizeAiPromptOverrides, normalizeIgnoredArtifactPatterns }
 
 /** A settings update: every part is optional, including the nested groups. */
-export type SettingsPatch = Partial<Omit<AppSettings, 'graph' | 'ai' | 'agents' | 'customTerminal' | 'previewFeatures' | 'leftPanel'>> & {
+export type SettingsPatch = Partial<Omit<AppSettings, 'graph' | 'ai' | 'agents' | 'bots' | 'customTerminal' | 'previewFeatures' | 'leftPanel'>> & {
   graph?: Partial<GraphSettings>
   ai?: Partial<AiSettings>
   agents?: Partial<AgentSettings>
+  bots?: Partial<BotsSettings>
   customTerminal?: Partial<CustomTerminalConfig>
   previewFeatures?: Partial<PreviewFeatureSettings>
   leftPanel?: Partial<LeftPanelSettings>
@@ -77,6 +84,7 @@ export function mergeSettings(current: AppSettings, patch: SettingsPatch): AppSe
     ...current.leftPanel,
     ...(patch.leftPanel ?? {}),
   })
+  const bots = patch.bots !== undefined ? normalizeBotsSettings(patch.bots, current.bots) : current.bots
   return {
     ...current,
     ...patch,
@@ -95,6 +103,7 @@ export function mergeSettings(current: AppSettings, patch: SettingsPatch): AppSe
     graph: { ...current.graph, ...(patch.graph ?? {}) },
     ai,
     agents,
+    bots,
     conflictPrevention,
     repoAliases,
     customTerminal: { ...current.customTerminal, ...(patch.customTerminal ?? {}) },
@@ -109,6 +118,13 @@ export interface PreviewFeatureDescriptor {
   key: PreviewFeatureKey
   label: string
   hint: string
+}
+
+/** Default profile-level settings for persistent AI bots. */
+export const DEFAULT_BOTS_SETTINGS: BotsSettings = {
+  resumeCompactIdleMs: DEFAULT_BOT_RESUME_COMPACT_IDLE_MS,
+  resumeCompactMinTokens: DEFAULT_BOT_RESUME_COMPACT_MIN_TOKENS,
+  proactiveIdleCompact: DEFAULT_BOT_PROACTIVE_IDLE_COMPACT,
 }
 
 /** Default state for all experimental preview features (every toggle off by default). */
@@ -434,6 +450,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     configs: {},
     autoInstalledPlugins: [],
   },
+  bots: DEFAULT_BOTS_SETTINGS,
 }
 
 const VALID_PROTOCOLS: ReadonlySet<string> = new Set(['openai-completions', 'openai-responses', 'anthropic-messages'])
@@ -968,6 +985,36 @@ export function addConflictExclusionPattern(
     ...settings.conflictPrevention,
     [key]: { enabled: current.enabled, baseBranches: nextBranches },
   })
+}
+
+function parseNonNegativeInt(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+    return Math.floor(value)
+  }
+  return null
+}
+
+/** Normalize profile-level Bots settings from disk or a partial patch, falling back to `base`. */
+export function normalizeBotsSettings(raw: unknown, base: BotsSettings = DEFAULT_BOTS_SETTINGS): BotsSettings {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ...base }
+  }
+  const obj = raw as Record<string, unknown>
+  const resumeCompactIdleMs =
+    'resumeCompactIdleMs' in obj
+      ? (parseNonNegativeInt(obj.resumeCompactIdleMs) ?? base.resumeCompactIdleMs)
+      : base.resumeCompactIdleMs
+  const resumeCompactMinTokens =
+    'resumeCompactMinTokens' in obj
+      ? (parseNonNegativeInt(obj.resumeCompactMinTokens) ?? base.resumeCompactMinTokens)
+      : base.resumeCompactMinTokens
+  const proactiveIdleCompact =
+    typeof obj.proactiveIdleCompact === 'boolean' ? obj.proactiveIdleCompact : base.proactiveIdleCompact
+  return {
+    resumeCompactIdleMs,
+    resumeCompactMinTokens,
+    proactiveIdleCompact,
+  }
 }
 
 /** Normalize preview feature toggles from disk, defaulting missing or invalid flags to off. */

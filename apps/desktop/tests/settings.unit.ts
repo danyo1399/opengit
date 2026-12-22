@@ -3,6 +3,7 @@ import {
   addLiveServerRoot,
   AUTO_FETCH_INTERVALS,
   DEFAULT_AI_WINDOWS_SHELL_TOOL,
+  DEFAULT_BOTS_SETTINGS,
   DEFAULT_SETTINGS,
   effectivePiShellTool,
   findLiveServerRoots,
@@ -11,6 +12,7 @@ import {
   liveServerRootsFor,
   mergeSettings,
   normalizeAiSettings,
+  normalizeBotsSettings,
   normalizeLiveServerRoot,
   normalizeLiveServerRoots,
   removeLiveServerRoot,
@@ -228,5 +230,105 @@ describe('Windows Pi SDK shell tool setting', () => {
 
     const stripped = mergeSettings(setPs, { ai: { windowsShellTool: 'invalid' as never } })
     expect(stripped.ai.windowsShellTool).toBeUndefined()
+  })
+})
+
+describe('profile-level bots idle compaction settings', () => {
+  it('defaults to 60 minutes, 100k tokens, and proactiveIdleCompact enabled', () => {
+    expect(DEFAULT_BOTS_SETTINGS).toEqual({
+      resumeCompactIdleMs: 60 * 60 * 1_000,
+      resumeCompactMinTokens: 100_000,
+      proactiveIdleCompact: true,
+    })
+    expect(DEFAULT_SETTINGS.bots).toEqual(DEFAULT_BOTS_SETTINGS)
+  })
+
+  it('normalizes valid values, zero, floats, and invalid inputs safely', () => {
+    expect(normalizeBotsSettings(undefined)).toEqual(DEFAULT_BOTS_SETTINGS)
+    expect(normalizeBotsSettings(null)).toEqual(DEFAULT_BOTS_SETTINGS)
+    expect(normalizeBotsSettings('bad')).toEqual(DEFAULT_BOTS_SETTINGS)
+    expect(normalizeBotsSettings([])).toEqual(DEFAULT_BOTS_SETTINGS)
+
+    expect(
+      normalizeBotsSettings({
+        resumeCompactIdleMs: 0,
+        resumeCompactMinTokens: 0,
+        proactiveIdleCompact: false,
+      }),
+    ).toEqual({
+      resumeCompactIdleMs: 0,
+      resumeCompactMinTokens: 0,
+      proactiveIdleCompact: false,
+    })
+
+    expect(
+      normalizeBotsSettings({
+        resumeCompactIdleMs: 90_000.9,
+        resumeCompactMinTokens: 12_345.7,
+        proactiveIdleCompact: true,
+      }),
+    ).toEqual({
+      resumeCompactIdleMs: 90_000,
+      resumeCompactMinTokens: 12_345,
+      proactiveIdleCompact: true,
+    })
+
+    const customBase = {
+      resumeCompactIdleMs: 45 * 60 * 1_000,
+      resumeCompactMinTokens: 50_000,
+      proactiveIdleCompact: false,
+    }
+    expect(
+      normalizeBotsSettings(
+        {
+          resumeCompactIdleMs: -1,
+          resumeCompactMinTokens: Number.NaN,
+          proactiveIdleCompact: 'yes',
+        },
+        customBase,
+      ),
+    ).toEqual(customBase)
+
+    expect(
+      normalizeBotsSettings(
+        {
+          resumeCompactIdleMs: Number.POSITIVE_INFINITY,
+          resumeCompactMinTokens: '1000',
+        },
+        customBase,
+      ),
+    ).toEqual(customBase)
+  })
+
+  it('merges partial bots patches and preserves existing values on unrelated updates', () => {
+    const disabledProactive = mergeSettings(DEFAULT_SETTINGS, {
+      bots: { proactiveIdleCompact: false },
+    })
+    expect(disabledProactive.bots).toEqual({
+      resumeCompactIdleMs: 60 * 60 * 1_000,
+      resumeCompactMinTokens: 100_000,
+      proactiveIdleCompact: false,
+    })
+
+    const adjustedThreshold = mergeSettings(disabledProactive, {
+      bots: { resumeCompactIdleMs: 15 * 60 * 1_000 },
+    })
+    expect(adjustedThreshold.bots).toEqual({
+      resumeCompactIdleMs: 15 * 60 * 1_000,
+      resumeCompactMinTokens: 100_000,
+      proactiveIdleCompact: false,
+    })
+
+    const unrelated = mergeSettings(adjustedThreshold, { wordDiff: false })
+    expect(unrelated.bots).toEqual(adjustedThreshold.bots)
+
+    const invalid = mergeSettings(adjustedThreshold, {
+      bots: {
+        resumeCompactIdleMs: -5,
+        resumeCompactMinTokens: -10,
+        proactiveIdleCompact: 'nope' as unknown as boolean,
+      },
+    })
+    expect(invalid.bots).toEqual(adjustedThreshold.bots)
   })
 })

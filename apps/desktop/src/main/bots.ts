@@ -55,9 +55,10 @@ import {
   effectiveAiReasoningEffort,
   effectivePiShellTool,
   modelReasoningLevels,
+  normalizeBotsSettings,
   validReasoningEffort,
 } from '../shared/settings'
-import type { AiModelRef, AiReasoningEffort, AiSettings, AiWindowsShellTool, AppEvents } from '../shared/types'
+import type { AiModelRef, AiReasoningEffort, AiSettings, AiWindowsShellTool, AppEvents, BotsSettings } from '../shared/types'
 import { recordActivity, recordActivityError } from './activity'
 import type { AgentChatSessionEvent, AgentChatSessionHandle, AiBackend, PreparedAttachments } from './aiBackend'
 import {
@@ -176,6 +177,8 @@ export interface CreateBotsApiOptions {
   /** Active profile data directory holding `bots.sqlite` and `bots/<botId>/`. */
   dataDir: () => string
   initialSettings?: AiSettings
+  /** Profile-level idle compaction settings (defaults to `DEFAULT_BOTS_SETTINGS`). */
+  initialBotsSettings?: BotsSettings
   /** Optional clock override for deterministic idle-threshold testing. */
   now?: () => number
   /** Resolve the active profile's git identity for `BotToolContext`. */
@@ -275,9 +278,11 @@ function latestMessagePreview(items: readonly AgentTranscriptItem[], fallbackAt:
 export function createBotsApi(options: CreateBotsApiOptions): {
   api: BotsApi
   syncSettings: (ai: AiSettings) => Promise<void>
+  syncBotsSettings: (next: BotsSettings) => void
   shutdown: () => void
 } {
   let aiSettings: AiSettings | undefined = options.initialSettings
+  let botsSettings: BotsSettings = normalizeBotsSettings(options.initialBotsSettings)
   const runtimePlatform = options.platform ?? process.platform
   const activeShellTool = (): AiWindowsShellTool => effectivePiShellTool(aiSettings, runtimePlatform)
   const now = options.now ?? Date.now
@@ -730,9 +735,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     const resumeDecision = evaluateResumeCompaction({
       now: now(),
       lastActivityAt,
-      idleThresholdMs: latestRecord.settings.resumeCompactIdleMs,
+      idleThresholdMs: botsSettings.resumeCompactIdleMs,
       estimatedTokens: stats?.estimatedTokens ?? 0,
-      minTokens: latestRecord.settings.resumeCompactMinTokens,
+      minTokens: botsSettings.resumeCompactMinTokens,
       alreadyCompacted: stats?.alreadyCompacted ?? false,
       hasHistory: stats?.hasHistory ?? false,
     })
@@ -1139,12 +1144,12 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   function armIdleTimer(botId: string, record: BotRecord, session: LiveBotSession): void {
     clearIdleTimer(botId)
     if (closed || session.disposed) return
-    if (!record.settings.proactiveIdleCompact || record.settings.resumeCompactIdleMs <= 0) return
+    if (!botsSettings.proactiveIdleCompact || botsSettings.resumeCompactIdleMs <= 0) return
     if (session.transcript.busy || session.compacting || session.queuedPrompts.length > 0) return
     const lastActivityAt = session.lastActivityAt ?? record.lastMessageAt
     if (lastActivityAt === null) return
 
-    const remainingMs = Math.max(0, lastActivityAt + record.settings.resumeCompactIdleMs - now())
+    const remainingMs = Math.max(0, lastActivityAt + botsSettings.resumeCompactIdleMs - now())
     const delayMs = Math.min(remainingMs, MAX_TIMER_DELAY_MS)
     const timer = setTimeout(() => {
       idleTimers.delete(botId)
@@ -1153,11 +1158,11 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       if (!live || live !== session || live.disposed) return
       if (live.transcript.busy || live.compacting || live.queuedPrompts.length > 0) return
       const current = ensureDb().getBot(botId)
-      if (!current || !current.settings.proactiveIdleCompact || current.settings.resumeCompactIdleMs <= 0) return
+      if (!current || !botsSettings.proactiveIdleCompact || botsSettings.resumeCompactIdleMs <= 0) return
 
       const latestActivity = live.lastActivityAt ?? current.lastMessageAt
       if (latestActivity === null) return
-      const stillRemaining = latestActivity + current.settings.resumeCompactIdleMs - now()
+      const stillRemaining = latestActivity + botsSettings.resumeCompactIdleMs - now()
       if (stillRemaining > 5) {
         armIdleTimer(botId, current, live)
         return
@@ -1165,11 +1170,11 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       if (!live.handle.compact || !live.handle.model) return
       const stats = live.handle.getContextStats?.()
       const decision = evaluateResumeCompaction({
-        now: Math.max(now(), latestActivity + current.settings.resumeCompactIdleMs),
+        now: Math.max(now(), latestActivity + botsSettings.resumeCompactIdleMs),
         lastActivityAt: latestActivity,
-        idleThresholdMs: current.settings.resumeCompactIdleMs,
+        idleThresholdMs: botsSettings.resumeCompactIdleMs,
         estimatedTokens: stats?.estimatedTokens ?? 0,
-        minTokens: current.settings.resumeCompactMinTokens,
+        minTokens: botsSettings.resumeCompactMinTokens,
         alreadyCompacted: stats?.alreadyCompacted ?? false,
         hasHistory: stats?.hasHistory ?? false,
       })
@@ -1578,7 +1583,6 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       noContextFiles: true,
       toolSet,
       customTools: toolSet.customTools,
-      compaction: record.settings.compaction,
       sessionDir: piDir,
       sessionId: record.id,
       ...(existingSessionFile ? { sessionFile: existingSessionFile } : {}),
@@ -1830,16 +1834,6 @@ export function createBotsApi(options: CreateBotsApiOptions): {
             buildPersonaPromptForRecord(updated, live.homeDir, activePromptContextFor(live.activeOrigin, live.activeChain)),
           )
         }
-        if (patch.settings?.compaction !== undefined) {
-          live.handle.setCompactionSettings?.(updated.settings.compaction)
-        }
-        if (patch.settings?.proactiveIdleCompact !== undefined || patch.settings?.resumeCompactIdleMs !== undefined) {
-          if (updated.settings.proactiveIdleCompact && updated.settings.resumeCompactIdleMs > 0) {
-            armIdleTimer(botId, updated, live)
-          } else {
-            clearIdleTimer(botId)
-          }
-        }
         if (!live.transcript.busy && !live.compacting) {
           if (patch.model !== undefined) {
             if (updated.model) {
@@ -2045,6 +2039,21 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         live.handle.syncShellTool?.(nextShellTool)
       }
       broadcastList()
+    },
+    syncBotsSettings(next: BotsSettings) {
+      botsSettings = normalizeBotsSettings(next)
+      if (closed) return
+      const store = db
+      for (const live of resolvedLive.values()) {
+        if (live.disposed) continue
+        if (live.transcript.busy || live.compacting || live.handle.isStreaming) continue
+        if (botsSettings.proactiveIdleCompact && botsSettings.resumeCompactIdleMs > 0) {
+          const record = store?.getBot(live.botId)
+          if (record) armIdleTimer(live.botId, record, live)
+        } else {
+          clearIdleTimer(live.botId)
+        }
+      }
     },
     shutdown() {
       closed = true

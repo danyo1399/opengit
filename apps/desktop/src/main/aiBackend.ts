@@ -10,7 +10,7 @@ import type {
   AgentChatEvent,
   AgentModelInfo,
 } from '../shared/agentChat'
-import type { BotCompactionResult, BotCompactionSettings } from '../shared/bots'
+import type { BotCompactionResult } from '../shared/bots'
 import type { AiCatalogProvider, AiModelRef, AiReasoningEffort, AiSettings, AiWindowsShellTool } from '../shared/types'
 
 /** A single-turn text completion request (commit messages, stash messages, connection test, session naming). */
@@ -134,8 +134,6 @@ export interface AgentChatSessionHandle {
   getContextStats?(): AgentSessionContextStats
   /** Manually compact the session context with optional focus instructions. */
   compact?(customInstructions?: string): Promise<BotCompactionResult>
-  /** Update per-session compaction settings on a live session. */
-  setCompactionSettings?(settings: BotCompactionSettings): void
   /** Switch the session's model to a configured model. */
   setModel(provider: string, id: string): Promise<AgentModelInfo>
   /** Re-validate or adopt a model after app AI settings change. */
@@ -174,8 +172,6 @@ export interface CreateChatSessionOptions {
   toolSet?: AgentSessionToolSet
   /** Optional additional custom tools exposed on this chat session (used when `toolSet` is not provided). */
   customTools?: AgentCustomTool[]
-  /** Optional per-session compaction policy (used by long-lived Bots). */
-  compaction?: BotCompactionSettings
   /** Directory where pi session files are stored when disk persistence is enabled. */
   sessionDir?: string
   /** Existing pi session file to resume. */

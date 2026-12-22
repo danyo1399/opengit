@@ -3,14 +3,7 @@
  */
 import { BotMessageSquare, Minimize2 } from 'lucide-react'
 import type { AgentModelInfo } from '@shared/agentChat'
-import {
-  botNameError,
-  DEFAULT_BOT_COMPACTION_KEEP_RECENT_TOKENS,
-  DEFAULT_BOT_COMPACTION_RESERVE_TOKENS,
-  DEFAULT_BOT_RESUME_COMPACT_IDLE_MS,
-  DEFAULT_BOT_RESUME_COMPACT_MIN_TOKENS,
-  type BotSummary,
-} from '@shared/bots'
+import { botNameError, type BotSummary } from '@shared/bots'
 import { modelRefKey, parseModelRefKey } from '@shared/settings'
 import { useBots } from '@renderer/state/botStore'
 import { confirm } from '@renderer/ui/confirm'
@@ -89,22 +82,9 @@ export async function openCreateBotDialog(): Promise<BotSummary | null> {
   })
 }
 
-function validateNonNegativeWholeNumber(unit: string): (value: string) => string | undefined {
-  return (value: string) => {
-    const trimmed = value.trim()
-    if (!trimmed) return undefined
-    if (!/^\d+$/.test(trimmed)) return `Enter a non-negative whole number of ${unit}.`
-    const parsed = Number(trimmed)
-    if (!Number.isSafeInteger(parsed) || parsed < 0) return `Enter a non-negative whole number of ${unit}.`
-    return undefined
-  }
-}
-
-/** Open the "Edit bot" dialog to update name, bot profile, model override, or compaction settings. */
+/** Open the "Edit bot" dialog to update name, bot profile, or model override. */
 export async function openEditBotDialog(bot: BotSummary): Promise<BotSummary | null> {
   const { models, defaultModel, updateBot } = useBots.getState()
-  const defaultIdleMinutes = Math.round(DEFAULT_BOT_RESUME_COMPACT_IDLE_MS / 60_000)
-  const initialIdleMinutes = String(Math.round(bot.settings.resumeCompactIdleMs / 60_000))
   return prompt<BotSummary>({
     title: 'Edit bot',
     description: 'Updates are saved to SQLite and rewrite the bot’s generated agents.md file.',
@@ -135,90 +115,14 @@ export async function openEditBotDialog(bot: BotSummary): Promise<BotSummary | n
         value: bot.model ? modelRefKey(bot.model) : '',
         options: buildModelOptions(models, defaultModel, bot.model),
       },
-      {
-        name: 'autoCompact',
-        type: 'checkbox',
-        label: 'Auto-compact near full context',
-        value: bot.settings.compaction.enabled,
-        hint: 'Automatically summarize older turns when approaching the model context window while keeping full history searchable in SQLite.',
-      },
-      {
-        name: 'reserveTokens',
-        type: 'text',
-        label: 'Reserve tokens (optional)',
-        value:
-          bot.settings.compaction.reserveTokens !== null && bot.settings.compaction.reserveTokens !== undefined
-            ? String(bot.settings.compaction.reserveTokens)
-            : '',
-        placeholder: `Auto (${DEFAULT_BOT_COMPACTION_RESERVE_TOKENS})`,
-        hint: `Tokens reserved before auto-compaction triggers (blank = auto, ${DEFAULT_BOT_COMPACTION_RESERVE_TOKENS} clamped to 25% of smaller context windows).`,
-        validate: validateNonNegativeWholeNumber('tokens'),
-      },
-      {
-        name: 'keepRecentTokens',
-        type: 'text',
-        label: 'Keep recent tokens',
-        value: String(bot.settings.compaction.keepRecentTokens),
-        placeholder: String(DEFAULT_BOT_COMPACTION_KEEP_RECENT_TOKENS),
-        hint: `Approximate recent token tail kept verbatim during compaction (default ${DEFAULT_BOT_COMPACTION_KEEP_RECENT_TOKENS}).`,
-        validate: validateNonNegativeWholeNumber('tokens'),
-      },
-      {
-        name: 'resumeCompactIdleMinutes',
-        type: 'text',
-        label: 'Idle compaction threshold (minutes)',
-        value: initialIdleMinutes,
-        placeholder: String(defaultIdleMinutes),
-        hint: `Compact before resuming after this many idle minutes to avoid uncached full-context turns (default ${defaultIdleMinutes}; 0 disables).`,
-        validate: validateNonNegativeWholeNumber('minutes'),
-      },
-      {
-        name: 'resumeCompactMinTokens',
-        type: 'text',
-        label: 'Idle compaction token floor',
-        value: String(bot.settings.resumeCompactMinTokens),
-        placeholder: String(DEFAULT_BOT_RESUME_COMPACT_MIN_TOKENS),
-        hint: `Skip idle compaction when estimated active context is below this token count (default ${DEFAULT_BOT_RESUME_COMPACT_MIN_TOKENS}).`,
-        validate: validateNonNegativeWholeNumber('tokens'),
-      },
-      {
-        name: 'proactiveIdleCompact',
-        type: 'checkbox',
-        label: 'Compact proactively while idle',
-        value: bot.settings.proactiveIdleCompact,
-        hint: 'Optional (off by default): arm a background timer after each reply to compact once the idle threshold elapses.',
-      },
     ],
     submitLabel: 'Save changes',
     onSubmit: async (values) => {
       const modelValue = String(values.model ?? '')
-      const reserveRaw = String(values.reserveTokens ?? '').trim()
-      const reserveTokens = reserveRaw ? Number(reserveRaw) : null
-      const keepRaw = String(values.keepRecentTokens ?? '').trim()
-      const keepRecentTokens = keepRaw ? Number(keepRaw) : DEFAULT_BOT_COMPACTION_KEEP_RECENT_TOKENS
-      const idleRaw = String(values.resumeCompactIdleMinutes ?? '').trim()
-      const resumeCompactIdleMs =
-        idleRaw === initialIdleMinutes
-          ? bot.settings.resumeCompactIdleMs
-          : idleRaw
-            ? Number(idleRaw) * 60_000
-            : DEFAULT_BOT_RESUME_COMPACT_IDLE_MS
-      const floorRaw = String(values.resumeCompactMinTokens ?? '').trim()
-      const resumeCompactMinTokens = floorRaw ? Number(floorRaw) : DEFAULT_BOT_RESUME_COMPACT_MIN_TOKENS
       return updateBot(bot.id, {
         name: String(values.name ?? '').trim(),
         profile: String(values.profile ?? ''),
         model: modelValue ? parseModelRefKey(modelValue) : null,
-        settings: {
-          compaction: {
-            enabled: Boolean(values.autoCompact),
-            reserveTokens,
-            keepRecentTokens,
-          },
-          resumeCompactIdleMs,
-          resumeCompactMinTokens,
-          proactiveIdleCompact: Boolean(values.proactiveIdleCompact),
-        },
       })
     },
   })
