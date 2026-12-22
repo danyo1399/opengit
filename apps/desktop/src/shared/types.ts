@@ -4,6 +4,7 @@
  */
 import type { GitProgress } from '@opengit/core'
 import type { AgentStatus } from './agentStatus'
+import type { EventBatch } from './cliAgents'
 import type { ActivityEntry } from './activity'
 import type { RepoLink } from './links'
 import type { AgentAccessMode, AgentChatEvent, AgentModelInfo, AgentSessionSummary } from './agentChat'
@@ -1105,7 +1106,9 @@ export interface AppEvents {
   'terminal:exit': { id: string; exitCode: number }
   /** An agent in a terminal told what it is doing, reported its session id, or submitted a prompt. */
   /** `agent` names the agent where the note tells which it is: one started in a plain terminal is known by it. */
-  'agent:status': { id: string; status?: AgentStatus; agent?: string; sessionId?: string; prompt?: string }
+  'agent:status': { id: string; status?: AgentStatus; agent?: string; sessionId?: string; prompt?: string; cliAgentId?: string }
+  /** Committed event-stream batch appended to `opengit.sqlite`. */
+  'events:batch': EventBatch
   /** Agent chat for the checkout at `cwd` emitted an event. */
   'chat:event': { cwd: string; sessionId: string; event: AgentChatEvent }
   /** Committed agent chat sessions for the checkout at `cwd` changed. */

@@ -128,6 +128,14 @@ import type { RepoLink } from './links'
 import type { SessionAttachment } from './agents'
 import type { AgentHooks } from './agentStatus'
 import type {
+  AgentMetadataUpdatedPayload,
+  CliAgentListFilter,
+  CliAgentRecord,
+  CliAgentsSnapshot,
+  CliAgentStatus,
+  StoredEvent,
+} from './cliAgents'
+import type {
   AgentApproval,
   AgentAttachment,
   AgentModelInfo,
@@ -772,6 +780,28 @@ export interface AiApi {
   summarizeIssue(input: SummarizeIssueInput): Promise<SummarizeIssueResult>
 }
 
+/** Optional context passed when opening a built-in terminal for a CLI agent (or plain shell). */
+export interface TerminalAgentOpenOptions {
+  /** Hook integration kind for agents that report lifecycle status notes. */
+  hooks?: AgentHooks
+  /** Known agent id from `AGENTS`, or `'custom'` for custom commands. */
+  harnessId?: string
+  /** Canonical main repository path owning the session. */
+  repoPath?: string
+  /** Linked worktree path if the terminal runs in a linked worktree, or null. */
+  worktreePath?: string | null
+  /** Active branch name if known. */
+  branch?: string | null
+  /** Initial task/prompt label. */
+  task?: string | null
+  /** Initial display name for the session. */
+  sessionName?: string | null
+  /** Harness-specific session id when resuming. */
+  harnessSessionId?: string | null
+  /** Initial status when registering the agent (`'working'` by default for launched agents). */
+  initialStatus?: CliAgentStatus
+}
+
 /** A shell started by the terminal panel. */
 export interface TerminalHandle {
   id: string
@@ -780,12 +810,14 @@ export interface TerminalHandle {
   shell: string
   /** For an agent that can tell what it is doing: the settings it is to be started with that make it. */
   agentStatus?: { settings: string }
+  /** UUIDv7 id of the persisted `cli_agents` stream created for this terminal, when registered. */
+  cliAgentId?: string
 }
 
 /** The built-in terminal panel's shells, which only the main process can start. */
 export interface TerminalApi {
   /** Start the user's shell in `cwd`. Opened for an agent of kind `agent.hooks`, what the agent tells of what it is doing is read under the shell's id. */
-  open(cwd: string, size?: { cols: number; rows: number }, agent?: { hooks: AgentHooks }): Promise<TerminalHandle>
+  open(cwd: string, size?: { cols: number; rows: number }, agent?: TerminalAgentOpenOptions): Promise<TerminalHandle>
   /** Send what was typed to a terminal's shell. */
   write(id: string, data: string): void
   /** Tell the shell how much room it has now. */
@@ -914,6 +946,26 @@ export interface PromptsApi {
   delete(id: string): Promise<PromptLibrary>
 }
 
+/** Generic event-stream read API over `opengit.sqlite` for watermark reconciliation. */
+export interface EventStreamApi {
+  /** Return events with global `seq > seq`, ordered ascending. */
+  eventsAfter(seq: number, options?: { kind?: string; streamId?: string; limit?: number }): Promise<StoredEvent[]>
+  /** Return events belonging to `streamId` with `seq_in_stream > afterSeqInStream`, ordered ascending. */
+  streamEvents(streamId: string, afterSeqInStream?: number): Promise<StoredEvent[]>
+}
+
+/** Projected `cli_agents` registry API backed by `opengit.sqlite`. */
+export interface CliAgentsApi {
+  /** Return current projected CLI agent rows and the matching global high watermark atomically. */
+  snapshot(filter?: CliAgentListFilter): Promise<CliAgentsSnapshot>
+  /** List projected CLI agent rows, optionally filtered by repo path, status, or liveness. */
+  list(filter?: CliAgentListFilter): Promise<CliAgentRecord[]>
+  /** Fetch a single projected CLI agent record by its UUIDv7 id. */
+  get(id: string): Promise<CliAgentRecord | null>
+  /** Append `agent_metadata_updated` when any supplied metadata field differs from the current row. */
+  updateMetadata(id: string, patch: AgentMetadataUpdatedPayload): Promise<CliAgentRecord | null>
+}
+
 export interface OpenGitApi {
   app: AppApi
   repo: RepoApi
@@ -930,6 +982,8 @@ export interface OpenGitApi {
   bots: BotsApi
   prompts: PromptsApi
   liveServer: LiveServerApi
+  events: EventStreamApi
+  cliAgents: CliAgentsApi
 }
 
 /**

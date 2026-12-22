@@ -77,8 +77,37 @@ export async function addTerminal(
   agent?: { id?: string; name: string; task: string; sessionName?: string; hooks?: AgentHooks; sessionId?: string; status?: AgentStatus },
   cwd?: string,
 ): Promise<string | null> {
+  const initialState = store.getState()
+  const effectiveCwd = cwd ?? initialState.path
+  const repoPath = initialState.info?.mainWorktreePath ?? initialState.path
+  const matchedWorktree = (initialState.worktrees ?? []).find((wt) => samePath(wt.path, effectiveCwd))
+  const worktreePath =
+    matchedWorktree && !matchedWorktree.isMain
+      ? matchedWorktree.path
+      : initialState.info?.isLinkedWorktree
+        ? initialState.path
+        : null
+  const head = initialState.status?.head
+  const headBranch =
+    head && (head.type === 'branch' || head.type === 'unborn')
+      ? head.name
+      : null
+  const branch = matchedWorktree?.branch ?? (samePath(effectiveCwd, initialState.path) ? headBranch : null)
+  const openAgentOptions = agent
+    ? {
+        ...(agent.hooks ? { hooks: agent.hooks } : {}),
+        harnessId: agent.id ?? 'custom',
+        repoPath,
+        worktreePath,
+        branch,
+        task: agent.task || null,
+        sessionName: agent.sessionName ?? null,
+        harnessSessionId: agent.sessionId ?? null,
+        initialStatus: agent.status?.activity === 'ready' ? ('idle' as const) : ('working' as const),
+      }
+    : undefined
   const handle = await api.terminal
-    .open(cwd ?? store.getState().path, { cols: 80, rows: 24 }, agent?.hooks ? { hooks: agent.hooks } : undefined)
+    .open(effectiveCwd, { cols: 80, rows: 24 }, openAgentOptions)
     .catch((cause: unknown) => {
       // With no shell to show, the panel would be an empty box.
       if (worktreeTerminals(store.getState()).length === 0) store.setState({ terminalOpen: false, terminalMaximized: false })
@@ -101,6 +130,7 @@ export async function addTerminal(
           ...(agent.sessionName ? { sessionName: agent.sessionName } : {}),
           ...(agent.sessionId ? { sessionId: agent.sessionId, savedAt: Date.now() } : {}),
           ...(agent.status ? { status: agent.status } : {}),
+          ...(handle.cliAgentId ? { cliAgentId: handle.cliAgentId } : {}),
           live: agent.hooks && handle.agentStatus ? { hooks: agent.hooks, settings: handle.agentStatus.settings } : undefined,
         }
       : undefined
@@ -162,6 +192,7 @@ export function setAgentSessionName(store: StoreApi<RepoState>, id: string, sess
     renameRevision.set(id, (renameRevision.get(id) ?? 0) + 1)
   }
   let persistChanged = false
+  let cliAgentIdToUpdate: string | undefined
   store.setState((state) => ({
     terminals: state.terminals.map((tab) => {
       if (tab.id !== id || !tab.agent) return tab
@@ -172,6 +203,7 @@ export function setAgentSessionName(store: StoreApi<RepoState>, id: string, sess
         ...(trimmed ? { sessionName: trimmed } : {}),
       }
       if (nextAgent.id && nextAgent.sessionId) persistChanged = true
+      if (nextAgent.cliAgentId) cliAgentIdToUpdate = nextAgent.cliAgentId
       return {
         ...tab,
         title: agentTerminalTitle(nextAgent, tab.cwd),
@@ -179,6 +211,9 @@ export function setAgentSessionName(store: StoreApi<RepoState>, id: string, sess
       }
     }),
   }))
+  if (cliAgentIdToUpdate) {
+    void api.cliAgents.updateMetadata(cliAgentIdToUpdate, { sessionName: trimmed || null }).catch(() => undefined)
+  }
   if (persistChanged) syncSavedAgentSessions()
 }
 
@@ -213,6 +248,7 @@ export function agentStatusHeard(
   agent?: string,
   sessionId?: string,
   prompt?: string,
+  cliAgentId?: string,
 ): void {
   const before = store.getState().terminals.find((tab) => tab.id === id)
   const detected = agent ? findAgentByName(agent) : undefined
@@ -224,6 +260,7 @@ export function agentStatusHeard(
         const nextId = tab.agent.id ?? detected?.id
         const nextSessionId = sessionId ?? tab.agent.sessionId
         const nextStatus = status ?? tab.agent.status
+        const nextCliAgentId = cliAgentId ?? tab.agent.cliAgentId
         const nextSavedAt = sessionId && sessionId !== tab.agent.sessionId ? Date.now() : tab.agent.savedAt
         if (
           nextId !== tab.agent.id ||
@@ -239,6 +276,7 @@ export function agentStatusHeard(
             ...(nextId ? { id: nextId } : {}),
             ...(nextSessionId ? { sessionId: nextSessionId } : {}),
             ...(nextSavedAt !== undefined ? { savedAt: nextSavedAt } : {}),
+            ...(nextCliAgentId ? { cliAgentId: nextCliAgentId } : {}),
             ...(nextStatus ? { status: nextStatus } : {}),
           },
         }
@@ -250,6 +288,7 @@ export function agentStatusHeard(
         name: agent ?? 'Agent',
         task: '',
         ...(sessionId ? { sessionId, savedAt: Date.now() } : {}),
+        ...(cliAgentId ? { cliAgentId } : {}),
         ...(status ? { status } : {}),
       }
       return {

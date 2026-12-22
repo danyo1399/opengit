@@ -27,6 +27,8 @@ import { createJiraAccountStore } from './jiraAccounts'
 import { createTrelloApi } from './trello'
 import { RepoManager } from './repos'
 import { createLiveServerApi } from './liveServer'
+import { setAgentStatusListener } from './agentStatus'
+import { createCliAgentsService } from './cliAgents'
 import { createTerminalApi } from './terminal'
 import { createAgentChatApi } from './agentChat'
 import { createBotsApi } from './bots'
@@ -113,7 +115,21 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
 
   // Whether every git call reaches the activity log follows the settings, from the first call on.
   setExtendedActivityLog(initialSettings.extendedActivityLog)
-  const terminal = createTerminalApi()
+  const cliAgentsService = createCliAgentsService({
+    dataDir: () => activeProfileDataDir(),
+    emitEvent: broadcast,
+  })
+  cliAgentsService.open()
+  setAgentStatusListener((note) =>
+    cliAgentsService.handleHookNote(note.id, {
+      status: note.status,
+      agentName: note.agent,
+      sessionId: note.sessionId,
+      prompt: note.prompt,
+      reason: note.reason,
+    }),
+  )
+  const terminal = createTerminalApi({ cliAgents: cliAgentsService.terminalHooks })
   const liveServer = createLiveServerApi({
     onChange: (servers) => broadcast('liveServer:changed', { servers }),
     preferredPort: initialSettings.liveServerUsePreferredPort ? LIVE_SERVER_PREFERRED_PORT : undefined,
@@ -277,6 +293,8 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     bots: bots.api,
     prompts,
     liveServer: liveServer.api,
+    events: cliAgentsService.eventsApi,
+    cliAgents: cliAgentsService.cliAgentsApi,
   }
 
   registerApi(api)
@@ -298,6 +316,8 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
       stopTokenRefreshTimer()
       stopAzureTokenRefreshTimer()
       terminal.shutdown()
+      setAgentStatusListener(null)
+      cliAgentsService.shutdown()
       liveServer.shutdown()
       chat.shutdown()
       bots.shutdown()

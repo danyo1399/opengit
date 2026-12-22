@@ -5,7 +5,7 @@
  */
 import { promises as fs, watch as watchFolder } from 'node:fs'
 import path from 'node:path'
-import { claudeHookSettings, promptFromHook, sessionIdFromHook, statusFromHook, type AgentHooks } from '../shared/agentStatus'
+import { claudeHookSettings, promptFromHook, sessionIdFromHook, statusFromHook, type AgentHooks, type AgentStatus } from '../shared/agentStatus'
 import { PI_EXTENSION_FILE, PI_NOTE_AGENT, PI_STATUS_EXTENSION } from '../shared/piStatusExtension'
 import { OPENCODE_NOTE_AGENT, OPENCODE_PLUGIN_FOLDER, OPENCODE_STATUS_PLUGIN } from '../shared/opencodeStatusPlugin'
 import { activeProfileDataDir } from './profiles'
@@ -39,10 +39,26 @@ const piExtension = (): string => path.join(folder(), PI_EXTENSION_FILE)
 /** The OpenCode plugin every OpenCode session opengit starts is given: a folder, as OpenCode takes a configured plugin. */
 const opencodePlugin = (): string => path.join(folder(), OPENCODE_PLUGIN_FOLDER)
 
+export interface AgentStatusNoteEvent {
+  id: string
+  status?: AgentStatus
+  agent?: string
+  sessionId?: string
+  prompt?: string
+  reason?: string
+}
+
 /** The note each terminal's session last read, by the id of its terminal: a write is reported more than once. */
 const watching = new Map<string, { last: string }>()
+/** Optional main-process listener notified before broadcasting `agent:status`. */
+let statusListener: ((event: AgentStatusNoteEvent) => string | undefined | void) | null = null
 /** One watcher on the folder serves every terminal: the note's name says whose it is. */
 let folderWatcher: { close: () => void } | null = null
+
+/** Connect a main-process listener that receives parsed hook notes (returning an optional `cliAgentId`). */
+export function setAgentStatusListener(fn: ((event: AgentStatusNoteEvent) => string | undefined | void) | null): void {
+  statusListener = fn
+}
 
 function watchNotes(): void {
   if (folderWatcher) return
@@ -115,13 +131,25 @@ async function announce(id: string): Promise<void> {
   const status = statusFromHook(note, Date.now())
   const sessionId = sessionIdFromHook(note)
   const prompt = promptFromHook(note)
+  const rawReason = (note as { reason?: unknown } | null)?.reason
+  const reason = typeof rawReason === 'string' && rawReason.trim() ? rawReason.trim() : undefined
   if (status || sessionId || prompt) {
+    const agent = agentOfNote(note)
+    const cliAgentId = statusListener?.({
+      id,
+      ...(status ? { status } : {}),
+      agent,
+      ...(sessionId ? { sessionId } : {}),
+      ...(prompt ? { prompt } : {}),
+      ...(reason ? { reason } : {}),
+    })
     broadcast('agent:status', {
       id,
       ...(status ? { status } : {}),
-      agent: agentOfNote(note),
+      agent,
       ...(sessionId ? { sessionId } : {}),
       ...(prompt ? { prompt } : {}),
+      ...(cliAgentId ? { cliAgentId } : {}),
     })
   }
 }

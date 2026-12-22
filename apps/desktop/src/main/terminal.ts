@@ -5,6 +5,7 @@ import path from 'node:path'
 import { spawn as spawnPty, type IPty } from 'node-pty'
 import type { TerminalApi, TerminalHandle } from '../shared/api'
 import { closeAgentStatus, openAgentStatus } from './agentStatus'
+import type { CliAgentTerminalHooks } from './cliAgents'
 import { recordActivityError } from './activity'
 import { clipboardFilePaths } from './clipboardFiles'
 import { currentCredentialEnv } from './gitCredentials'
@@ -89,8 +90,13 @@ function queue(id: string, session: Session, data: string): void {
   session.timer ??= setTimeout(() => flush(id, session), FLUSH_MS)
 }
 
+export interface CreateTerminalApiOptions {
+  cliAgents?: CliAgentTerminalHooks
+}
+
 /** The terminal API, and a way to end every shell, e.g. when the app quits. */
-export function createTerminalApi(): { api: TerminalApi; shutdown: () => void } {
+export function createTerminalApi(options: CreateTerminalApiOptions = {}): { api: TerminalApi; shutdown: () => void } {
+  const cliAgents = options.cliAgents
   const end = (id: string, force = false): void => {
     const session = sessions.get(id)
     if (!session) return
@@ -98,6 +104,7 @@ export function createTerminalApi(): { api: TerminalApi; shutdown: () => void } 
     flush(id, session)
     // Taken off the list first, the shell's exit is not reported: so what is kept for it goes here.
     closeAgentStatus(id)
+    cliAgents?.handleTerminalClosed(id)
     const pid = session.pty.pid
     log.debug('terminal closed', { id, pid })
     if (process.platform !== 'win32' && pid > 0) {
@@ -146,9 +153,29 @@ export function createTerminalApi(): { api: TerminalApi; shutdown: () => void } 
           log.error('terminal could not start its shell', { id, file, args, cwd, error: cause })
           throw new Error(`The terminal could not start ${file}: ${cause instanceof Error ? cause.message : String(cause)}`, { cause })
         }
-        log.info('terminal opened', { id, pid: pty.pid, shell: file, args, cwd, cols: size?.cols, rows: size?.rows, agent: agent ? { hooks: agent.hooks } : undefined })
+        log.info('terminal opened', { id, pid: pty.pid, shell: file, args, cwd, cols: size?.cols, rows: size?.rows, agent: agent ? { hooks: agent.hooks, harnessId: agent.harnessId } : undefined })
         const session: Session = { pty, pending: [], timer: null }
         sessions.set(id, session)
+        const terminalContext = {
+          cwd,
+          repoPath: agent?.repoPath ?? cwd,
+          worktreePath: agent?.worktreePath ?? null,
+          branch: agent?.branch ?? null,
+        }
+        let cliAgentId: string | undefined
+        if (agent?.harnessId || agent?.hooks) {
+          const created = cliAgents?.createFromTerminal(id, {
+            ...terminalContext,
+            harnessId: agent.harnessId ?? 'custom',
+            task: agent.task ?? null,
+            sessionName: agent.sessionName ?? null,
+            harnessSessionId: agent.harnessSessionId ?? null,
+            initialStatus: agent.initialStatus,
+          })
+          cliAgentId = created?.id
+        } else {
+          cliAgents?.registerTerminalContext(id, terminalContext)
+        }
         pty.onData((data) => queue(id, session, data))
         pty.onExit(({ exitCode, signal }) => {
           if (!sessions.has(id)) return
@@ -156,9 +183,16 @@ export function createTerminalApi(): { api: TerminalApi; shutdown: () => void } 
           sessions.delete(id)
           flush(id, session)
           closeAgentStatus(id)
+          cliAgents?.handleTerminalClosed(id, exitCode ?? null)
           broadcast('terminal:exit', { id, exitCode })
         })
-        return { id, pid: pty.pid, shell: path.basename(file), agentStatus }
+        return {
+          id,
+          pid: pty.pid,
+          shell: path.basename(file),
+          agentStatus,
+          ...(cliAgentId ? { cliAgentId } : {}),
+        }
       },
 
       write: (id, data) => sessions.get(id)?.pty.write(data),

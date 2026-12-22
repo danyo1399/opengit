@@ -21,6 +21,7 @@ import { adoptWorktreeTerminals, closeTerminals, moveTerminal } from '@renderer/
 import { followLink } from '@renderer/state/actions/links'
 import { notifyInitialUpdateState } from '@renderer/state/actions/updater'
 import { useRunningChats } from '@renderer/state/runningAgentsStore'
+import { useCliAgents } from '@renderer/state/cliAgentsStore'
 import { useBots } from '@renderer/state/botStore'
 import { notifyDatabaseAlert } from '@renderer/state/notificationsStore'
 import { usePrompts } from '@renderer/state/promptsStore'
@@ -313,6 +314,7 @@ export const useApp = create<AppState>()((set, get) => ({
     useRunningChats.getState().hydrate(runningChats)
     for (const alert of databaseAlerts) notifyDatabaseAlert(alert)
     void useBots.getState().hydrate()
+    void useCliAgents.getState().hydrate()
     void usePrompts.getState().hydrate()
     if (gitReady && Object.keys(settings.repoAliases).length > 0) void get().ensureRepoCommonDirs()
     void api.app.confirmUpdateStartup().catch(() => undefined)

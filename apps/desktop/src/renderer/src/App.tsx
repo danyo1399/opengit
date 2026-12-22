@@ -12,6 +12,7 @@ import {
   startNotificationEngagementTracking,
 } from '@renderer/state/notificationsStore'
 import { useRunningChats } from '@renderer/state/runningAgentsStore'
+import { useCliAgents } from '@renderer/state/cliAgentsStore'
 import { useBots } from '@renderer/state/botStore'
 import { usePrompts } from '@renderer/state/promptsStore'
 import { commitStaged, createBranch, followLink, newFile, openInDiffTool, stageAll, stagePaths, unstageAll, unstagePaths } from '@renderer/state/actions'
@@ -408,9 +409,10 @@ function App() {
   useAppEvent('terminal:exit', ({ id, exitCode }) => {
     for (const store of terminalsOf(id)) terminalExited(store, id, exitCode)
   })
-  useAppEvent('agent:status', ({ id, status, agent, sessionId, prompt }) => {
-    for (const store of terminalsOf(id)) agentStatusHeard(store, id, status, agent, sessionId, prompt)
+  useAppEvent('agent:status', ({ id, status, agent, sessionId, prompt, cliAgentId }) => {
+    for (const store of terminalsOf(id)) agentStatusHeard(store, id, status, agent, sessionId, prompt, cliAgentId)
   })
+  useAppEvent('events:batch', (batch) => useCliAgents.getState().receiveBatch(batch))
   useAppEvent('chat:event', ({ cwd, sessionId, event }) => {
     notifyAgentChatEvent(cwd, sessionId, event)
     useRunningChats.getState().observeEvent(cwd, sessionId, event)

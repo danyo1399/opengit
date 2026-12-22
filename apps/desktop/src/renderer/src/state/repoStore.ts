@@ -144,6 +144,8 @@ export interface TerminalTab {
     savedAt?: number
     /** The agent can tell what it is doing: by hooks of this kind, given these settings to make it. */
     live?: { hooks: AgentHooks; settings: string }
+    /** UUIDv7 id of the persisted `cli_agents` stream in `opengit.sqlite`. */
+    cliAgentId?: string
     /** What it last told of what it is doing. */
     status?: AgentStatus
   }
