@@ -1507,4 +1507,70 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     db.close()
     expect(JSON.parse(String(row?.settings ?? '{}'))).toMatchObject({ showThinkingAndTools: false })
   })
+
+  test('expands long bot tool calls in Bots chat and Activity Log Bots scope', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# bots long tool\n')
+      f.commit('Initial', '2026-11-01T10:00:00Z')
+    })
+    const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-bots-long-tool-'))
+    cleanups.push(() => fs.rm(userDataDir, { recursive: true, force: true }))
+
+    const shellTool = effectivePiShellTool(undefined)
+    const longCommand =
+      shellTool === 'powershell'
+        ? `Write-Output "bot-${'x'.repeat(160)}-BOT_TAIL_MARKER"`
+        : `echo "bot-${'x'.repeat(160)}-BOT_TAIL_MARKER"`
+
+    const endpoint = await startMultiTurnAi((req) => {
+      const last = req.messages.at(-1)
+      if (req.lastUser.includes('LONG_SHELL')) {
+        if (last?.role === 'user') {
+          return { type: 'tool_call', id: 'bot-long-1', name: shellTool, args: { command: longCommand } }
+        }
+        return 'DONE:LONG_SHELL'
+      }
+      return 'OK'
+    })
+    cleanups.push(() => endpoint.close())
+
+    app = await launchApp({ openPath: fixture.dir, userDataDir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await configureAi(page, endpoint.url, 'stand-in', 'openai', AI_KEY)
+
+    await page.getByTestId('toolbar-bots').click()
+    await page.getByTestId('bots-new').click()
+    const dialog = page.getByRole('dialog', { name: 'New bot' })
+    await dialog.waitFor()
+    await dialog.getByLabel('Name').fill('Shell Bot')
+    await dialog.getByLabel('Profile').fill('Run requested commands.')
+    await dialog.getByRole('button', { name: 'Create bot' }).click()
+    await page.getByTestId('bot-chat-title').getByText('Shell Bot').waitFor()
+
+    await page.getByTestId('bot-input').fill('LONG_SHELL')
+    await page.getByTestId('bot-input').press('Enter')
+    await page.getByTestId('bot-message-assistant').filter({ hasText: 'DONE:LONG_SHELL' }).waitFor()
+
+    // Reveal traces and expand the tool chip to inspect both the full command and output.
+    await page.getByTestId('bot-toggle-traces').click()
+    const tool = page.getByTestId('bot-tool').first()
+    await tool.waitFor()
+    await tool.getByRole('button').click()
+    await page.getByTestId('bot-tool-call').waitFor()
+    await page.getByTestId('bot-tool-output').waitFor()
+    expect(await page.getByTestId('bot-tool-call').textContent()).toBe(longCommand)
+    expect(await page.getByTestId('bot-tool-output').textContent()).toContain('BOT_TAIL_MARKER')
+
+    // Activity Log -> Bots expands the full command detail on click.
+    await page.getByRole('button', { name: 'Activity log', exact: true }).click()
+    await page.getByTestId('activity-view').waitFor()
+    await page.getByRole('radio', { name: 'Bots', exact: true }).click()
+    const row = page.getByTestId('activity-entry').filter({ hasText: `Bot (Shell Bot): ${shellTool}` }).first()
+    await row.waitFor()
+    await row.click()
+    const detail = page.getByTestId('activity-detail-full')
+    await detail.waitFor()
+    expect(await detail.textContent()).toBe(longCommand)
+  })
 })

@@ -7,7 +7,7 @@
  */
 import { existsSync, promises as fs } from 'node:fs'
 import type { AgentSessionEvent, ExtensionFactory, ModelRuntime, ProviderConfig, SessionEntry, ToolDefinition } from '@earendil-works/pi-coding-agent'
-import { toolOutput, toolSummary, type AgentChatEvent, type AgentModelInfo } from '../shared/agentChat'
+import { toolInput, toolOutput, toolSummary, type AgentChatEvent, type AgentModelInfo } from '../shared/agentChat'
 import { resolveBotCompactionSettings, type BotCompactionSettings } from '../shared/bots'
 import {
   clampReasoningEffort,
@@ -316,11 +316,14 @@ export function forwardAgentSessionEvent(
     }
     case 'tool_execution_start': {
       const customSummary = summarizeTool?.(event.toolName, event.args)
+      const summary = customSummary !== undefined ? customSummary : toolSummary(event.toolName, event.args)
+      const input = toolInput(event.toolName, event.args, summary)
       emit({
         type: 'tool_start',
         id: event.toolCallId,
         name: event.toolName,
-        summary: customSummary !== undefined ? customSummary : toolSummary(event.toolName, event.args),
+        summary,
+        ...(input !== undefined ? { input } : {}),
       })
       break
     }

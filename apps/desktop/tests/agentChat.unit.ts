@@ -3,7 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { createAgentChatApi } from '../src/main/agentChat'
-import { createPiBackend } from '../src/main/piBackend'
+import { createPiBackend, forwardAgentSessionEvent } from '../src/main/piBackend'
 import type { AgentChatSessionEvent, AgentChatSessionHandle, AiBackend, CreateChatSessionOptions } from '../src/main/aiBackend'
 import { createServer } from 'node:http'
 import {
@@ -25,12 +25,18 @@ import {
   isReadOnlyTool,
   isToolBlocked,
   looksBinary,
+  MAX_TOOL_INPUT_CHARS,
   needsApproval,
   READ_ONLY_TOOLS,
   requiresApproval,
   sanitizePersistedTranscript,
+  toolCallDisplayText,
+  toolCallSectionLabel,
+  toolInput,
   toolOutput,
   toolSummary,
+  toolSummaryPreview,
+  toolTooltipPreview,
   validAgentAccess,
   visibleBotTranscriptItems,
   visibleTranscriptItems,
@@ -416,6 +422,103 @@ describe('tool calls of agent chat', () => {
     const long = toolOutput({ content: [{ type: 'text', text: 'x'.repeat(5000) }] })
     expect(long).toMatch(/^x{4000}\n… \(1000 more characters\)$/)
     expect(toolOutput(undefined)).toBe('')
+  })
+
+  it('preserves full formatted tool input only when summary truncates or omits arguments', () => {
+    // Tools whose summary already carries the full command/path/args omit redundant input.
+    expect(toolInput('bash', { command: 'echo ' + 'a'.repeat(500) }, 'echo ' + 'a'.repeat(500))).toBeUndefined()
+    expect(toolInput('powershell', { command: 'Write-Output hi' }, 'Write-Output hi')).toBeUndefined()
+    expect(toolInput('git', { args: ['log', '-n', '5'] }, 'log -n 5')).toBeUndefined()
+    expect(toolInput('edit', { path: 'src/a.ts', oldText: 'old', newText: 'new' }, 'src/a.ts')).toBeUndefined()
+    expect(toolInput('read', { path: 'src/a.ts' }, 'src/a.ts')).toBeUndefined()
+
+    // Tools whose concise summary truncates or omits arguments preserve full text.
+    const longMemory = 'Remember '.repeat(30).trim()
+    expect(toolInput('remember', { kind: 'preference', content: longMemory }, toolSummary('remember', { kind: 'preference', content: longMemory }))).toBe(
+      `[preference] ${longMemory}`,
+    )
+    expect(toolInput('remember', { kind: 'fact', content: 'Short fact' }, '[fact] Short fact')).toBeUndefined()
+
+    const longBotMsg = 'Line one\n' + 'detail '.repeat(30).trim()
+    expect(toolInput('message_bot', { botId: 'helper-1', text: longBotMsg }, toolSummary('message_bot', { botId: 'helper-1', text: longBotMsg }))).toBe(
+      `to helper-1:\n${longBotMsg}`,
+    )
+
+    const longComment = 'First line\n' + 'comment '.repeat(25).trim()
+    expect(toolInput('comment_on_issue', { issue: '#42', body: longComment }, '#42: First line…')).toBe(`#42:\n${longComment}`)
+
+    expect(toolInput('create_issue', { title: 'Bug title', body: 'Full issue description.' }, 'Bug title')).toBe(
+      'Bug title\n\nFull issue description.',
+    )
+    expect(toolInput('create_issue', { title: 'Bug title', body: '' }, 'Bug title')).toBeUndefined()
+
+    expect(toolInput('git_commit', { message: 'Subject\n\nDetailed body.' }, 'Subject')).toBe('Subject\n\nDetailed body.')
+    expect(toolInput('git_commit', { message: 'Short subject' }, 'Short subject')).toBeUndefined()
+
+    expect(toolInput('create_bot', { name: 'Reviewer', profile: 'Review diffs carefully.' }, 'Reviewer')).toBe(
+      'Reviewer\n\nReview diffs carefully.',
+    )
+    expect(toolInput('create_bot', { name: 'Reviewer', instructions: 'Legacy instructions.' }, 'Reviewer')).toBe(
+      'Reviewer\n\nLegacy instructions.',
+    )
+
+    // Unknown/custom JSON tools over 200 chars preserve pretty-printed JSON up to MAX_TOOL_INPUT_CHARS.
+    const longArgs = { alpha: 'x'.repeat(250), beta: 42 }
+    const longSummary = toolSummary('mcp_custom', longArgs)
+    expect(toolInput('mcp_custom', longArgs, longSummary)).toBe(JSON.stringify(longArgs, null, 2))
+    // Custom-summarized tools (summary !== compact.slice(0, 200)) do not fall back to raw JSON.
+    expect(toolInput('list_repositories', longArgs, 'open favorite')).toBeUndefined()
+
+    // Capped at MAX_TOOL_INPUT_CHARS with truncation marker.
+    const hugeArgs = { payload: 'z'.repeat(MAX_TOOL_INPUT_CHARS + 500) }
+    const hugeInput = toolInput('mcp_huge', hugeArgs, toolSummary('mcp_huge', hugeArgs))
+    expect(hugeInput).toBeDefined()
+    expect(hugeInput!).toContain(`\n… (${JSON.stringify(hugeArgs, null, 2).length - MAX_TOOL_INPUT_CHARS} more characters)`)
+
+    // Display helpers.
+    expect(toolCallDisplayText({ summary: 'short', input: 'full' })).toBe('full')
+    expect(toolCallDisplayText({ summary: 'short' })).toBe('short')
+    expect(toolSummaryPreview('line 1\n  line 2\r\nline 3')).toBe('line 1 line 2 line 3')
+    expect(toolCallSectionLabel('bash')).toBe('Command')
+    expect(toolCallSectionLabel('powershell')).toBe('Command')
+    expect(toolCallSectionLabel('git')).toBe('Command')
+    expect(toolCallSectionLabel('edit')).toBe('Input')
+    expect(toolTooltipPreview('a'.repeat(700))).toMatch(/^a{599}…$/)
+    expect(toolTooltipPreview('short')).toBe('short')
+  })
+
+  it('preserves optional tool input across transcript events and forwardAgentSessionEvent', () => {
+    const transcript = fold([
+      { type: 'tool_start', id: 't1', name: 'mcp_custom', summary: 'truncated', input: '{\n  "full": true\n}' },
+      { type: 'approval', requestId: 'r1', toolCallId: 't1', tool: 'mcp_custom', summary: 'truncated' },
+      { type: 'approval', requestId: 'r2', toolCallId: 't2', tool: 'create_bot', summary: 'Reviewer', input: 'Reviewer\n\nInstructions' },
+      { type: 'tool_start', id: 't3', name: 'bash', summary: 'echo hi' },
+      { type: 'approval', requestId: 'r3', toolCallId: 't3', tool: 'bash', summary: 'echo hi', input: 'echo hi full' },
+    ])
+    expect(transcript.items[0]).toMatchObject({ kind: 'tool', id: 't1', input: '{\n  "full": true\n}', approval: { requestId: 'r1' } })
+    expect(transcript.items[1]).toMatchObject({ kind: 'approval', requestId: 'r2', input: 'Reviewer\n\nInstructions' })
+    expect(transcript.items[2]).toMatchObject({ kind: 'tool', id: 't3', input: 'echo hi full', approval: { requestId: 'r3' } })
+
+    const emitted: AgentChatEvent[] = []
+    const longArgs = { payload: 'a'.repeat(260) }
+    forwardAgentSessionEvent(
+      { type: 'tool_execution_start', toolCallId: 'c1', toolName: 'mcp_tool', args: longArgs } as Parameters<typeof forwardAgentSessionEvent>[0],
+      (ev) => emitted.push(ev),
+    )
+    expect(emitted[0]).toMatchObject({
+      type: 'tool_start',
+      id: 'c1',
+      name: 'mcp_tool',
+      input: JSON.stringify(longArgs, null, 2),
+    })
+
+    const emittedShort: AgentChatEvent[] = []
+    forwardAgentSessionEvent(
+      { type: 'tool_execution_start', toolCallId: 'c2', toolName: 'bash', args: { command: 'echo ok' } } as Parameters<typeof forwardAgentSessionEvent>[0],
+      (ev) => emittedShort.push(ev),
+    )
+    expect(emittedShort[0]).toEqual({ type: 'tool_start', id: 'c2', name: 'bash', summary: 'echo ok' })
+    expect('input' in emittedShort[0]).toBe(false)
   })
 
   it('keeps the files and images a message went with', () => {

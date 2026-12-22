@@ -12,6 +12,7 @@ import path from 'node:path'
 import {
   applyAgentChatEvent,
   hasPendingApproval,
+  toolInput,
   type AgentApproval,
   type AgentAttachmentInfo,
   type AgentChatEvent,
@@ -1405,7 +1406,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     toolCallId: string,
     tool: string,
     summary: string,
-    approvalOptions: { allowAlways: boolean },
+    approvalOptions: { allowAlways: boolean; input?: string },
   ): Promise<AgentApproval> {
     const requestId = randomUUID()
     return new Promise<AgentApproval>((resolve) => {
@@ -1424,6 +1425,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         toolCallId,
         tool,
         summary,
+        ...(approvalOptions.input !== undefined ? { input: approvalOptions.input } : {}),
         ...(approvalOptions.allowAlways ? {} : { allowAlways: false }),
       })
     })
@@ -1638,9 +1640,11 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         }
         const entry = registry.get(call.toolName)
         const summary = registry.summarizeTool(call.toolName, call.input)
+        const input = toolInput(call.toolName, call.input, summary)
         if (policy.decision === 'ask') {
           const answer = await askUser(session, call.toolCallId, call.toolName, summary, {
             allowAlways: policy.persistAlways,
+            input,
           })
           if (answer === 'always' && policy.persistAlways) {
             session.alwaysAllowed.add(call.toolName)

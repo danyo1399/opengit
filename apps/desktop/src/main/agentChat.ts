@@ -14,6 +14,7 @@ import {
   isToolBlocked,
   requiresApproval,
   sanitizePersistedTranscript,
+  toolInput,
   toolSummary,
   type AgentAccessMode,
   type AgentApproval,
@@ -673,7 +674,7 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
   }
 
   /** Ask the user about a tool call, and wait for the answer. */
-  function askUser(session: LiveSession, toolCallId: string, tool: string, summary: string): Promise<AgentApproval> {
+  function askUser(session: LiveSession, toolCallId: string, tool: string, summary: string, input?: string): Promise<AgentApproval> {
     const requestId = randomUUID()
     return new Promise<AgentApproval>((resolve) => {
       approvals.set(requestId, {
@@ -686,7 +687,14 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
           resolve(answer)
         },
       })
-      emit(session, { type: 'approval', requestId, toolCallId, tool, summary })
+      emit(session, {
+        type: 'approval',
+        requestId,
+        toolCallId,
+        tool,
+        summary,
+        ...(input !== undefined ? { input } : {}),
+      })
     })
   }
 
@@ -744,7 +752,9 @@ export function createAgentChatApi(options: CreateAgentChatOptions): {
           return { block: true, reason: `Tool "${call.toolName}" is not available in read-only mode.` }
         }
         if (!requiresApproval(call.toolName, accessMode) || session.alwaysAllowed.has(call.toolName)) return undefined
-        const answer = await askUser(session, call.toolCallId, call.toolName, toolSummary(call.toolName, call.input))
+        const summary = toolSummary(call.toolName, call.input)
+        const input = toolInput(call.toolName, call.input, summary)
+        const answer = await askUser(session, call.toolCallId, call.toolName, summary, input)
         if (answer === 'always') session.alwaysAllowed.add(call.toolName)
         return answer === 'deny' ? { block: true, reason: 'The user did not allow this.' } : undefined
       },

@@ -3,6 +3,7 @@ import { Fragment, useEffect, useRef, useState } from 'react'
 import { Eraser, Search } from 'lucide-react'
 import type { ActivityEntry, ActivityScope } from '@shared/activity'
 import { activityRepoOptions, activityText } from '@shared/activity'
+import { toolTooltipPreview } from '@shared/agentChat'
 import { copyText } from '@renderer/state/actions/repository'
 import { useActivity } from '@renderer/state/activityStore'
 import { useApp, type Tab } from '@renderer/state/appStore'
@@ -144,30 +145,42 @@ export function ActivityView() {
         {entries.length === 0 && <EmptyState title="Nothing in the log yet">What the app does from now on is listed here as it happens.</EmptyState>}
         {entries.length > 0 && shown.length === 0 && <EmptyState title={errorsOnly && !words ? 'No errors in this log' : 'Nothing matches the filter'} />}
         {shown.map((entry) => {
-          const expanded = expandedId === entry.id && entry.error !== ''
+          const expandable = entry.detail !== '' || entry.error !== ''
+          const expanded = expandedId === entry.id && expandable
           return (
             <Fragment key={entry.id}>
               <div
-                className={cx('og-activity__row', !entry.ok && 'og-activity__row--failed', entry.error && 'og-activity__row--expandable')}
+                className={cx('og-activity__row', !entry.ok && 'og-activity__row--failed', expandable && 'og-activity__row--expandable')}
                 data-testid="activity-entry"
                 data-ok={entry.ok ? 'true' : 'false'}
                 data-tip={fullDateTime(entry.at)}
                 onClick={() => {
-                  if (entry.error) setExpandedId((current) => (current === entry.id ? null : entry.id))
+                  if (expandable) setExpandedId((current) => (current === entry.id ? null : entry.id))
                 }}
               >
                 <span className="og-activity__time mono">{clock(entry.at)}</span>
                 <span className="og-activity__label">{entry.label}</span>
-                <span className="og-activity__detail og-truncate">{entry.detail}</span>
+                <span className="og-activity__detail og-truncate" data-tip={entry.detail ? toolTooltipPreview(entry.detail) : undefined}>
+                  {entry.detail}
+                </span>
                 <span className="og-activity__error og-truncate" data-tip={entry.error || undefined}>
                   {entry.error}
                 </span>
                 <span className="og-activity__ms">{Math.max(1, Math.round(entry.durationMs))} ms</span>
               </div>
               {expanded && (
-                <pre className="og-activity__error-full selectable" data-testid="activity-error-detail">
-                  {entry.error}
-                </pre>
+                <>
+                  {entry.detail !== '' && (
+                    <pre className="og-activity__detail-full selectable" data-testid="activity-detail-full">
+                      {entry.detail}
+                    </pre>
+                  )}
+                  {entry.error !== '' && (
+                    <pre className="og-activity__error-full selectable" data-testid="activity-error-detail">
+                      {entry.error}
+                    </pre>
+                  )}
+                </>
               )}
             </Fragment>
           )

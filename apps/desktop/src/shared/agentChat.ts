@@ -47,7 +47,7 @@ export type AgentChatEvent =
   | { type: 'toolcall_start'; at?: number }
   /** The assistant's message ended; with `error` when it ended because the model failed. */
   | { type: 'message_end'; error?: string; at?: number; messageId?: string; timestamp?: number }
-  | { type: 'tool_start'; id: string; name: string; summary: string; at?: number; timestamp?: number }
+  | { type: 'tool_start'; id: string; name: string; summary: string; input?: string; at?: number; timestamp?: number }
   | { type: 'tool_end'; id: string; isError: boolean; output: string; durationMs?: number; at?: number }
   /** A tool call waits for the user to allow it. */
   | {
@@ -56,6 +56,7 @@ export type AgentChatEvent =
       toolCallId: string
       tool: string
       summary: string
+      input?: string
       /** When false, hides "Always allow" because this tool requires approval on every call (`once`). */
       allowAlways?: boolean
       at?: number
@@ -105,6 +106,7 @@ export type AgentTranscriptItem =
       id: string
       name: string
       summary: string
+      input?: string
       status: 'running' | 'done' | 'error'
       output: string
       /** Optional epoch ms timestamp for when this tool call started. */
@@ -116,7 +118,7 @@ export type AgentTranscriptItem =
       approval?: { requestId: string; answer: AgentApprovalState; allowAlways?: boolean }
     }
   /** A tool call that waits for the user before the harness has reported it as started. */
-  | { kind: 'approval'; requestId: string; tool: string; summary: string; answer: AgentApprovalState; allowAlways?: boolean; at?: number }
+  | { kind: 'approval'; requestId: string; tool: string; summary: string; input?: string; answer: AgentApprovalState; allowAlways?: boolean; at?: number }
   | { kind: 'notice'; text: string; tone: 'info' | 'error'; at?: number }
 
 export interface AgentQueuedMessage {
@@ -827,6 +829,11 @@ export function requiresApproval(tool: string, access: AgentAccessMode): boolean
 }
 
 const MAX_OUTPUT_CHARS = 4_000
+export const MAX_TOOL_INPUT_CHARS = 4_000
+
+function capToolText(text: string, max: number): string {
+  return text.length > max ? `${text.slice(0, max)}\n… (${text.length - max} more characters)` : text
+}
 
 /** One line saying what a tool call does, from its arguments, e.g. `bash: git status`. */
 export function toolSummary(tool: string, args: unknown): string {
@@ -883,6 +890,107 @@ export function toolSummary(tool: string, args: unknown): string {
   }
 }
 
+/**
+ * Full formatted call text for tools whose concise single-line `summary`
+ * truncates or omits arguments. Returns `undefined` when `summary` already
+ * contains the complete call text.
+ */
+export function toolInput(tool: string, args: unknown, summary?: string): string | undefined {
+  const input = (args ?? {}) as Record<string, unknown>
+  const text = (key: string) => (typeof input[key] === 'string' ? (input[key] as string) : '')
+  switch (tool) {
+    case 'bash':
+    case 'powershell':
+    case 'git':
+    case 'read':
+    case 'write':
+    case 'edit':
+    case 'grep':
+    case 'find':
+    case 'ls':
+    case 'bot_search_history':
+    case 'bot_read_message':
+    case 'recall_memories':
+    case 'bot_status':
+    case 'stop_bot':
+    case 'list_bots':
+      return undefined
+    case 'remember': {
+      const kind = text('kind')
+      const content = text('content').trim()
+      const full = kind ? `[${kind}] ${content}` : content
+      return full && full !== summary ? capToolText(full, MAX_TOOL_INPUT_CHARS) : undefined
+    }
+    case 'message_bot': {
+      const target = text('botId').trim()
+      const body = text('text').trim()
+      const full =
+        target && body
+          ? body.includes('\n')
+            ? `to ${target}:\n${body}`
+            : `to ${target}: ${body}`
+          : target
+            ? `to ${target}`
+            : body
+      return full && full !== summary ? capToolText(full, MAX_TOOL_INPUT_CHARS) : undefined
+    }
+    case 'comment_on_issue': {
+      const issue = input.issue !== undefined ? String(input.issue) : ''
+      const body = text('body').trim()
+      const full =
+        issue && body
+          ? body.includes('\n')
+            ? `${issue}:\n${body}`
+            : `${issue}: ${body}`
+          : body || issue
+      return full && full !== summary ? capToolText(full, MAX_TOOL_INPUT_CHARS) : undefined
+    }
+    case 'create_issue': {
+      const title = text('title').trim()
+      const body = text('body').trim()
+      if (!body) return undefined
+      return capToolText(title ? `${title}\n\n${body}` : body, MAX_TOOL_INPUT_CHARS)
+    }
+    case 'git_commit': {
+      const message = text('message').trim()
+      return message && message !== summary ? capToolText(message, MAX_TOOL_INPUT_CHARS) : undefined
+    }
+    case 'create_bot': {
+      const name = text('name').trim()
+      const profile = (text('profile') || text('instructions')).trim()
+      if (!profile) return undefined
+      return capToolText(name ? `${name}\n\n${profile}` : profile, MAX_TOOL_INPUT_CHARS)
+    }
+    default: {
+      const compact = JSON.stringify(input)
+      if (!compact || compact === '{}' || compact.length <= 200) return undefined
+      if (summary !== undefined && summary !== compact.slice(0, 200)) return undefined
+      return capToolText(JSON.stringify(input, null, 2), MAX_TOOL_INPUT_CHARS)
+    }
+  }
+}
+
+/** The full text of a tool call for expanded or approval display, falling back to `summary`. */
+export function toolCallDisplayText(item: { summary: string; input?: string }): string {
+  return item.input ?? item.summary
+}
+
+/** Collapse multi-line summaries onto a single line for the compact tool-call header. */
+export function toolSummaryPreview(summary: string): string {
+  return summary.replace(/\s*\r?\n\s*/g, ' ').trim()
+}
+
+/** Label for the expanded tool call input section. */
+export function toolCallSectionLabel(toolName: string): 'Command' | 'Input' {
+  return toolName === 'bash' || toolName === 'powershell' || toolName === 'git' ? 'Command' : 'Input'
+}
+
+/** Bounded tooltip preview for truncated tool calls and Activity Log details. */
+export function toolTooltipPreview(text: string, maxChars = 600): string {
+  const trimmed = text.trim()
+  return trimmed.length > maxChars ? `${trimmed.slice(0, maxChars - 1).trimEnd()}…` : trimmed
+}
+
 /** The text of a tool's result, cut to a length the view can show. */
 export function toolOutput(result: unknown): string {
   const content = (result as { content?: unknown } | null)?.content
@@ -894,7 +1002,7 @@ export function toolOutput(result: unknown): string {
     : typeof result === 'string'
       ? result
       : ''
-  return text.length > MAX_OUTPUT_CHARS ? `${text.slice(0, MAX_OUTPUT_CHARS)}\n… (${text.length - MAX_OUTPUT_CHARS} more characters)` : text
+  return capToolText(text, MAX_OUTPUT_CHARS)
 }
 
 /** Format an elapsed duration for action timers: `0.0s`..`59.9s`, then `1m 05s`, then `1h 02m 03s`. */
@@ -1074,6 +1182,7 @@ export function applyAgentChatEvent(transcript: AgentTranscript, event: AgentCha
             id: event.id,
             name: event.name,
             summary: event.summary,
+            ...(event.input !== undefined ? { input: event.input } : {}),
             status: 'running',
             output: '',
             ...(event.timestamp !== undefined ? { at: event.timestamp } : {}),
@@ -1100,7 +1209,20 @@ export function applyAgentChatEvent(transcript: AgentTranscript, event: AgentCha
         ...(event.allowAlways === false ? { allowAlways: false } : {}),
       }
       if (items.some((item) => item.kind === 'tool' && item.id === event.toolCallId)) {
-        return { ...transcript, items: update((item) => item.kind === 'tool' && item.id === event.toolCallId, (item) => ({ ...item, approval }) as AgentTranscriptItem) }
+        return {
+          ...transcript,
+          items: update(
+            (item) => item.kind === 'tool' && item.id === event.toolCallId,
+            (item) => {
+              const toolItem = item as ToolItem
+              return {
+                ...toolItem,
+                ...(toolItem.input === undefined && event.input !== undefined ? { input: event.input } : {}),
+                approval,
+              }
+            },
+          ),
+        }
       }
       return {
         ...transcript,
@@ -1110,6 +1232,7 @@ export function applyAgentChatEvent(transcript: AgentTranscript, event: AgentCha
             kind: 'approval',
             tool: event.tool,
             summary: event.summary,
+            ...(event.input !== undefined ? { input: event.input } : {}),
             ...approval,
             ...(event.timestamp !== undefined ? { at: event.timestamp } : {}),
           },

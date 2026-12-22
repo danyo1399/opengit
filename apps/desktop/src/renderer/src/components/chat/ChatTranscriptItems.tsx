@@ -2,7 +2,7 @@
  * Reusable transcript rendering primitives shared between repository Agent Chat
  * (`AgentChatView`) and persistent profile-scoped Bots (`BotsPane`).
  */
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react'
 import { Check, ChevronRight, CircleAlert, CircleHelp, Copy, FileText, LoaderCircle, Maximize2, Wrench, X } from 'lucide-react'
 import { errorMessage } from '@renderer/api/client'
 import { toast } from '@renderer/state/uiStore'
@@ -12,6 +12,10 @@ import { gitContextIcon } from '@renderer/components/chat/ChatContextBar'
 import { cx } from '@renderer/util/cx'
 import {
   formatElapsed,
+  toolCallDisplayText,
+  toolCallSectionLabel,
+  toolSummaryPreview,
+  toolTooltipPreview,
   type AgentApproval,
   type AgentApprovalState,
   type AgentAttachmentInfo,
@@ -257,7 +261,31 @@ export function ThinkingBlock({
   )
 }
 
-/** Collapsible tool-call chip with status, output, timer, and optional inline approval buttons. */
+/** Returns true when a single-line element's content overflows its visible width. */
+function useIsOverflowing(ref: RefObject<HTMLElement | null>, content: string): boolean {
+  const [overflowing, setOverflowing] = useState(false)
+
+  useLayoutEffect(() => {
+    const el = ref.current
+    if (!el) {
+      setOverflowing(false)
+      return
+    }
+    const measure = () => {
+      setOverflowing(el.scrollWidth > el.clientWidth + 1)
+    }
+    measure()
+    if (typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(measure)
+    observer.observe(el)
+    if (el.parentElement) observer.observe(el.parentElement)
+    return () => observer.disconnect()
+  }, [ref, content])
+
+  return overflowing
+}
+
+/** Collapsible tool-call chip with status, full call text, output, timer, and optional inline approval buttons. */
 export function ToolItem({
   item,
   actorLabel,
@@ -270,9 +298,18 @@ export function ToolItem({
   testIdPrefix?: string
 }) {
   const [open, setOpen] = useState(false)
+  const summaryRef = useRef<HTMLSpanElement>(null)
   const waiting = item.approval?.answer === 'pending'
   const running = item.status === 'running' && !waiting
   const Icon = waiting ? CircleHelp : item.status === 'running' ? LoaderCircle : item.status === 'error' ? CircleAlert : Wrench
+  const fullCall = toolCallDisplayText(item)
+  const headerSummary = toolSummaryPreview(item.summary)
+  const overflowing = useIsOverflowing(summaryRef, headerSummary)
+  const hasHiddenCallDetails = Boolean(
+    fullCall && (overflowing || item.summary.includes('\n') || (item.input !== undefined && item.input !== item.summary)),
+  )
+  const showCall = Boolean(fullCall) && (open || (waiting && hasHiddenCallDetails))
+  const showOutput = open && Boolean(item.output)
   return (
     <div
       className={cx('og-chat__tool', `og-chat__tool--${item.status}`, running && 'og-chat__tool--active', waiting && 'og-chat__tool--waiting')}
@@ -287,7 +324,14 @@ export function ToolItem({
           </span>
         )}
         <span className="og-chat__tool-name">{item.name}</span>
-        <span className="og-chat__tool-summary">{item.summary}</span>
+        <span
+          ref={summaryRef}
+          className="og-chat__tool-summary"
+          data-testid={`${testIdPrefix}-tool-summary`}
+          data-tip={!showCall && hasHiddenCallDetails ? toolTooltipPreview(fullCall) : undefined}
+        >
+          {headerSummary}
+        </span>
         {item.approval && !waiting && <span className={cx('og-chat__tool-answer', `og-chat__tool-answer--${item.approval.answer}`)}>{ANSWERED[item.approval.answer]}</span>}
         {running ? (
           <ElapsedTimer since={item.startedAt} testId={`${testIdPrefix}-tool-timer`} />
@@ -300,8 +344,14 @@ export function ToolItem({
           )
         )}
       </button>
-      {/* What is to run is shown in full while it waits: the line above may be cut short. */}
-      {waiting && item.summary.length > 60 && <pre className="og-chat__tool-output selectable">{item.summary}</pre>}
+      {showCall && (
+        <div className="og-chat__tool-section og-chat__tool-section--call">
+          <div className="og-chat__tool-section-label">{toolCallSectionLabel(item.name)}</div>
+          <pre className="og-chat__tool-call selectable" data-testid={`${testIdPrefix}-tool-call`}>
+            {fullCall}
+          </pre>
+        </div>
+      )}
       {waiting && item.approval && (
         <ApprovalActions
           requestId={item.approval.requestId}
@@ -312,7 +362,14 @@ export function ToolItem({
           testIdPrefix={testIdPrefix}
         />
       )}
-      {open && item.output && <pre className="og-chat__tool-output selectable">{item.output}</pre>}
+      {showOutput && (
+        <div className="og-chat__tool-section og-chat__tool-section--output">
+          <div className="og-chat__tool-section-label">Output</div>
+          <pre className="og-chat__tool-output selectable" data-testid={`${testIdPrefix}-tool-output`}>
+            {item.output}
+          </pre>
+        </div>
+      )}
     </div>
   )
 }
@@ -329,9 +386,20 @@ export function ApprovalItem({
   onAnswer: (requestId: string, answer: AgentApproval) => Promise<void> | void
   testIdPrefix?: string
 }) {
+  const [open, setOpen] = useState(false)
+  const summaryRef = useRef<HTMLSpanElement>(null)
+  const pending = item.answer === 'pending'
+  const fullCall = toolCallDisplayText(item)
+  const headerSummary = toolSummaryPreview(item.summary)
+  const overflowing = useIsOverflowing(summaryRef, headerSummary)
+  const hasHiddenCallDetails = Boolean(
+    fullCall && (overflowing || item.summary.includes('\n') || (item.input !== undefined && item.input !== item.summary)),
+  )
+  const showCall = Boolean(fullCall) && (open || (pending && hasHiddenCallDetails))
   return (
-    <div className={cx('og-chat__tool', item.answer === 'pending' && 'og-chat__tool--waiting')} data-testid={`${testIdPrefix}-tool`}>
-      <div className="og-chat__tool-head">
+    <div className={cx('og-chat__tool', pending && 'og-chat__tool--waiting')} data-testid={`${testIdPrefix}-tool`}>
+      <button type="button" className="og-chat__tool-head" onClick={() => setOpen(!open)} aria-expanded={open}>
+        <ChevronRight className={cx('og-chat__chevron', open && 'og-chat__chevron--open')} aria-hidden />
         <CircleHelp className="og-btn__icon" aria-hidden />
         {actorLabel && (
           <span className="og-chat__tool-actor" data-testid={`${testIdPrefix}-tool-actor`}>
@@ -339,10 +407,25 @@ export function ApprovalItem({
           </span>
         )}
         <span className="og-chat__tool-name">{item.tool}</span>
-        <span className="og-chat__tool-summary">{item.summary}</span>
-        {item.answer !== 'pending' && <span className={cx('og-chat__tool-answer', `og-chat__tool-answer--${item.answer}`)}>{ANSWERED[item.answer]}</span>}
-      </div>
-      {item.answer === 'pending' && (
+        <span
+          ref={summaryRef}
+          className="og-chat__tool-summary"
+          data-testid={`${testIdPrefix}-tool-summary`}
+          data-tip={!showCall && hasHiddenCallDetails ? toolTooltipPreview(fullCall) : undefined}
+        >
+          {headerSummary}
+        </span>
+        {!pending && <span className={cx('og-chat__tool-answer', `og-chat__tool-answer--${item.answer}`)}>{ANSWERED[item.answer]}</span>}
+      </button>
+      {showCall && (
+        <div className="og-chat__tool-section og-chat__tool-section--call">
+          <div className="og-chat__tool-section-label">{toolCallSectionLabel(item.tool)}</div>
+          <pre className="og-chat__tool-call selectable" data-testid={`${testIdPrefix}-tool-call`}>
+            {fullCall}
+          </pre>
+        </div>
+      )}
+      {pending && (
         <ApprovalActions
           requestId={item.requestId}
           tool={item.tool}

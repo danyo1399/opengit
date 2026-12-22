@@ -106,6 +106,11 @@ describe('runningAgents helpers', () => {
       detail: 'bash: pnpm test',
       waitingApproval: false,
     })
+    const longCommand = `echo ${'long-segment-'.repeat(35)}END_MARKER`
+    expect(chatRunningDetailFromEvent({ type: 'tool_start', id: '2', name: 'bash', summary: longCommand })).toEqual({
+      detail: `bash: ${longCommand.slice(0, 399)}…`,
+      waitingApproval: false,
+    })
     expect(chatRunningDetailFromEvent({ type: 'tool_end', id: '1', isError: false, output: 'ok' })).toEqual({
       detail: 'Thinking…',
       waitingApproval: false,
@@ -114,6 +119,12 @@ describe('runningAgents helpers', () => {
       chatRunningDetailFromEvent({ type: 'approval', requestId: 'r1', toolCallId: 't1', tool: 'write', summary: 'src/app.ts' }),
     ).toEqual({
       detail: 'Needs approval: write (src/app.ts)',
+      waitingApproval: true,
+    })
+    expect(
+      chatRunningDetailFromEvent({ type: 'approval', requestId: 'r2', toolCallId: 't2', tool: 'bash', summary: longCommand }),
+    ).toEqual({
+      detail: `Needs approval: bash (${longCommand.slice(0, 399)}…)`,
       waitingApproval: true,
     })
     expect(chatRunningDetailFromEvent({ type: 'approval_done', requestId: 'r1', allowed: true })).toEqual({

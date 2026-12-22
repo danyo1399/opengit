@@ -401,6 +401,9 @@
   text-align: center;
 }
 .og-chat__tool {
+  flex: none;
+  min-width: 0;
+  overflow: hidden;
   font-size: var(--font-size-sm);
   background: var(--bg-panel);
   border: 1px solid var(--border-soft);
@@ -461,16 +464,31 @@
 .og-chat__spin {
   animation: og-spin 0.9s linear infinite;
 }
+.og-chat__tool-section {
+  border-top: 1px solid var(--border-soft);
+}
+.og-chat__tool-section--call {
+  background: color-mix(in srgb, var(--bg-raised) 50%, transparent);
+}
+.og-chat__tool-section-label {
+  padding: 4px 8px 0;
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-faint);
+  user-select: none;
+}
+.og-chat__tool-call,
 .og-chat__tool-output {
   max-height: 240px;
   margin: 0;
-  padding: 6px 8px;
+  padding: 4px 8px 6px;
   overflow: auto;
   font-family: var(--font-mono);
   font-size: var(--font-size-mono);
   white-space: pre-wrap;
   word-break: break-word;
-  border-top: 1px solid var(--border-soft);
 }
 .og-chat__tool--waiting {
   background: var(--bg-raised);

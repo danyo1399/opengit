@@ -2930,4 +2930,94 @@ describe('agent chat', () => {
     await modelSelect.selectOption('standin/ext-thinker')
     await expect.poll(() => reasoningSelect.inputValue()).toBe('max')
   })
+
+  test('displays the full tool call while waiting for approval, on hover tooltip, and when expanded with or without output', async () => {
+    const longCommand =
+      process.platform === 'win32'
+        ? `Write-Output "prefix-${'a'.repeat(120)}-MIDDLE-${'b'.repeat(120)}-TAIL_OK_MARKER"`
+        : `mkdir -p /tmp/opengit-tool-display-check && echo "prefix-${'a'.repeat(120)}-MIDDLE-${'b'.repeat(120)}-TAIL_OK_MARKER"`
+    const model = await standInAgentModel({ command: longCommand })
+    cleanups.push(model.close)
+
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+    })
+    app = await launchApp({ openPath: fixture.dir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await configureAi(page, model.url, 'stand-in', 'openai', 'stand-in-key')
+
+    await page.getByTestId('toolbar-chat').click()
+    await page.getByTestId('agent-chat').waitFor()
+    await expect.poll(() => page.getByTestId('chat-model').inputValue()).toBe('standin/stand-in')
+
+    await page.getByTestId('chat-input').fill('Run the long command')
+    await page.getByTestId('chat-input').press('Enter')
+
+    // While waiting for approval, the full command is automatically shown above approval buttons.
+    await page.getByTestId('chat-approval').waitFor()
+    const pendingCall = page.getByTestId('chat-tool-call')
+    await pendingCall.waitFor()
+    expect(await pendingCall.textContent()).toContain('TAIL_OK_MARKER')
+    expect(await pendingCall.textContent()).toBe(longCommand)
+
+    // After allowing and finishing, the call collapses and hovering the truncated summary shows a tooltip preview.
+    await page.getByTestId('chat-allow').click()
+    await page.getByTestId('chat-stop').waitFor({ state: 'detached' })
+    expect(await page.getByTestId('chat-tool-call').count()).toBe(0)
+
+    const summary = page.getByTestId('chat-tool-summary').first()
+    await summary.hover()
+    const tooltip = page.getByRole('tooltip')
+    await tooltip.waitFor()
+    expect(await tooltip.textContent()).toContain('TAIL_OK_MARKER')
+
+    // Expanding shows both the complete command and the output in separate labelled sections.
+    await page.getByTestId('chat-tool').first().getByRole('button').click()
+    await page.getByTestId('chat-tool-call').waitFor()
+    await page.getByTestId('chat-tool-output').waitFor()
+    expect(await page.getByTestId('chat-tool-call').textContent()).toBe(longCommand)
+    expect(await page.getByTestId('chat-tool-output').textContent()).toContain('TAIL_OK_MARKER')
+    const toolText = await page.getByTestId('chat-tool').first().textContent()
+    expect(toolText).toContain('Command')
+    expect(toolText).toContain('Output')
+
+    // Tooltip is suppressed once the full call is already visible inline.
+    expect(await summary.getAttribute('data-tip')).toBeNull()
+  })
+
+  test('expanding a silent long tool call with no output still displays the full command', async () => {
+    const silentCommand =
+      process.platform === 'win32'
+        ? `$x = "silent-${'s'.repeat(180)}-SILENT_END_MARKER"; if ($false) { Write-Output $x }`
+        : `true # silent-${'s'.repeat(180)}-SILENT_END_MARKER`
+    const model = await standInAgentModel({ command: silentCommand })
+    cleanups.push(model.close)
+
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('First', '2026-11-01T10:00:00Z')
+    })
+    app = await launchApp({ openPath: fixture.dir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await configureAi(page, model.url, 'stand-in', 'openai', 'stand-in-key')
+
+    await page.getByTestId('toolbar-chat').click()
+    await page.getByTestId('agent-chat').waitFor()
+    await expect.poll(() => page.getByTestId('chat-model').inputValue()).toBe('standin/stand-in')
+
+    await page.getByTestId('chat-input').fill('Run silent command')
+    await page.getByTestId('chat-input').press('Enter')
+    await page.getByTestId('chat-approval').waitFor()
+    await page.getByTestId('chat-allow').click()
+    await page.getByTestId('chat-stop').waitFor({ state: 'detached' })
+
+    // Expanding shows the full command even when the command produced no stdout.
+    await page.getByTestId('chat-tool').first().getByRole('button').click()
+    await page.getByTestId('chat-tool-call').waitFor()
+    expect(await page.getByTestId('chat-tool-call').textContent()).toBe(silentCommand)
+    expect(await page.getByTestId('chat-tool-output').textContent()).toContain('(no output)')
+  })
 })

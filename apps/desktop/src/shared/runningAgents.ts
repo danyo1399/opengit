@@ -136,14 +136,14 @@ export function chatRunningDetailFromEvent(event: AgentChatEvent): { detail?: st
     case 'toolcall_start':
       return { detail: 'Preparing tool call…', waitingApproval: false }
     case 'tool_start': {
-      const summary = firstNonEmptyLine(event.summary, 60)
+      const summary = firstNonEmptyLine(event.summary, 400)
       const detail = summary ? `${event.name}: ${summary}` : event.name
       return { detail, waitingApproval: false }
     }
     case 'tool_end':
       return { detail: 'Thinking…', waitingApproval: false }
     case 'approval': {
-      const summary = firstNonEmptyLine(event.summary, 60)
+      const summary = firstNonEmptyLine(event.summary, 400)
       const detail = summary ? `Needs approval: ${event.tool} (${summary})` : `Needs approval: ${event.tool}`
       return { detail, waitingApproval: true }
     }

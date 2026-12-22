@@ -146,7 +146,11 @@ export function RunningAgentsIndicator() {
             {item.workspaceName && <span className="og-running-agent__workspace">{item.workspaceName}</span>}
             <span className="og-running-agent__repo">{item.context}</span>
           </span>
-          {item.detail && <span className="og-running-agent__detail">{item.detail}</span>}
+          {item.detail && (
+            <span className="og-running-agent__detail" data-tip={item.detail}>
+              {item.detail}
+            </span>
+          )}
         </span>
       </button>
     )
