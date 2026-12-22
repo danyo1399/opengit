@@ -1469,15 +1469,13 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     const toggle = page.getByTestId('bot-toggle-traces')
     expect(await toggle.getAttribute('aria-pressed')).toBe('false')
 
-    // 1. Reply with thinking + read-only tool call hides both by default and shows the hidden-steps hint.
+    // 1. Reply with thinking + read-only tool call hides both by default without rendering an inline transcript pill.
     await page.getByTestId('bot-input').fill('LIST_HOME')
     await page.getByTestId('bot-input').press('Enter')
     await page.getByTestId('bot-message-assistant').filter({ hasText: 'DONE:LIST_HOME' }).waitFor()
     expect(await page.getByTestId('bot-thinking').count()).toBe(0)
     expect(await page.getByTestId('bot-tool').count()).toBe(0)
-    const hint = page.getByTestId('bot-hidden-traces-hint')
-    await hint.waitFor()
-    expect(await hint.textContent()).toMatch(/Show thinking & tool calls \(\d+\)/)
+    expect(await page.getByTestId('bot-hidden-traces-hint').count()).toBe(0)
 
     // 2. While hidden, approval-gated open_file_in_editor still surfaces; denying keeps the denied tool row visible.
     await page.getByTestId('bot-input').fill('OPEN_DENY')
@@ -1498,10 +1496,9 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     expect(await page.getByTestId('bot-tool').count()).toBe(1)
     expect(await page.getByTestId('bot-tool').first().textContent()).toContain('denied')
 
-    // 4. Reveal via the header toggle: thinking blocks and all tool chips (with attribution) appear, hint disappears.
+    // 4. Reveal via the header toggle: thinking blocks and all tool chips (with attribution) appear.
     await toggle.click()
     expect(await toggle.getAttribute('aria-pressed')).toBe('true')
-    expect(await page.getByTestId('bot-hidden-traces-hint').count()).toBe(0)
     expect(await page.getByTestId('bot-thinking').count()).toBeGreaterThanOrEqual(2)
     expect(await page.getByTestId('bot-tool').count()).toBe(3)
     const actors = await page.getByTestId('bot-tool-actor').allInnerTexts()

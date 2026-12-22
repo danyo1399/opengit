@@ -171,8 +171,7 @@ the Welcome screen with no repository open. Bot chat hides thinking traces and
 non-interactive tool-call chips by default for a clean conversation view while
 keeping working indicators, abort controls, pending approval cards, denied
 approvals, and failed approval results visible; a per-bot persisted **Show
-thinking & tool calls** toggle in the bot header and menu (plus a subtle
-hidden-step count hint pill in the transcript) reveals the full persisted
+thinking & tool calls** toggle in the bot header and menu reveals the full persisted
 thinking blocks and tool-call chips independently of Agent Chat's minimal view.
 Each profile stores bot metadata,
 per-bot trace-visibility settings, transcripts, external-content FTS5 search indexes,

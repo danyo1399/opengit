@@ -936,20 +936,6 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
               />
             ))}
 
-            {!showThinkingAndTools && hiddenCount > 0 && (
-              <div className="og-bots__hidden-traces-row">
-                <button
-                  type="button"
-                  className="og-bots__hidden-traces-btn"
-                  data-testid="bot-hidden-traces-hint"
-                  onClick={() => void setBotShowThinkingAndTools(bot.id, true)}
-                >
-                  <Eye className="og-bots__hidden-traces-icon" aria-hidden />
-                  <span>{`Show thinking & tool calls (${hiddenCount})`}</span>
-                </button>
-              </div>
-            )}
-
             {activity ? (
               <TranscriptActivity label={activity.label} since={activity.since} testIdPrefix="bot" />
             ) : bot.compacting ? (
