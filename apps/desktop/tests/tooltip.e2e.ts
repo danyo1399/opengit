@@ -314,4 +314,107 @@ describe('tooltip positioning', () => {
     expect(pathTipBox.x + pathTipBox.width).toBeLessThanOrEqual(pathFileBBox.x)
     assertWithinViewport(pathTipBox)
   })
+
+  test('renders remote URL hover popovers to the right of each remote row without covering adjacent rows', async () => {
+    const originUrl = 'git@github.com:octocat/opengit-demo-repository.git'
+    const upstreamFetchUrl = 'https://github.com/upstream-org/very-long-repository-name-for-wrapping-check.git'
+    const upstreamPushUrl = 'git@github.com:octocat/very-long-repository-name-for-wrapping-check.git'
+    const localUrl = '/tmp/local-bare-remote.git'
+
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# demo\n')
+      f.commit('Initial', '2026-11-01T10:00:00Z')
+      f.git(['remote', 'add', 'origin', originUrl])
+      f.git(['remote', 'add', 'upstream', upstreamFetchUrl])
+      f.git(['remote', 'set-url', '--push', 'upstream', upstreamPushUrl])
+      f.git(['remote', 'add', 'local', localUrl])
+    })
+
+    app = await launchApp({ openPath: fixture.dir })
+    const { page, screenshot } = app
+
+    await page.getByTestId('repo-view').waitFor()
+
+    const originRow = page.locator('[data-remote="origin"]')
+    const upstreamRow = page.locator('[data-remote="upstream"]')
+    const localRow = page.locator('[data-remote="local"]')
+    await originRow.waitFor()
+    await upstreamRow.waitFor()
+    await localRow.waitFor()
+
+    const originBox = (await originRow.boundingBox())!
+    const upstreamBox = (await upstreamRow.boundingBox())!
+    const localBox = (await localRow.boundingBox())!
+
+    const tooltip = page.locator('.og-tooltip')
+    const viewport = await page.evaluate(() => ({ width: window.innerWidth, height: window.innerHeight }))
+    const overlaps = (
+      a: { x: number; y: number; width: number; height: number },
+      b: { x: number; y: number; width: number; height: number },
+    ) => a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y
+    const assertWithinViewport = (box: { x: number; y: number; width: number; height: number }) => {
+      expect(box.x).toBeGreaterThanOrEqual(7.5)
+      expect(box.x + box.width).toBeLessThanOrEqual(viewport.width - 7.5)
+      expect(box.y).toBeGreaterThanOrEqual(7.5)
+      expect(box.y + box.height).toBeLessThanOrEqual(viewport.height - 7.5)
+    }
+
+    // 1. Hovering origin shows its single SSH URL to the right, vertically centered.
+    await originRow.locator('.og-row__label').hover()
+    await tooltip.waitFor({ state: 'visible' })
+    await expect.poll(() => tooltip.innerText()).toBe(originUrl)
+    await expect.poll(() => tooltip.evaluate((el) => getComputedStyle(el).opacity)).toBe('1')
+    expect(await tooltip.count()).toBe(1)
+    expect(await tooltip.getAttribute('data-side')).toBe('right')
+    const originTipBox = (await tooltip.boundingBox())!
+    expect(originTipBox.x).toBeGreaterThanOrEqual(originBox.x + originBox.width)
+    expect(Math.abs(originTipBox.y + originTipBox.height / 2 - (originBox.y + originBox.height / 2))).toBeLessThanOrEqual(2)
+    expect(overlaps(originTipBox, upstreamBox)).toBe(false)
+    expect(overlaps(originTipBox, localBox)).toBe(false)
+    assertWithinViewport(originTipBox)
+    await screenshot('tooltip-remote-origin-right')
+
+    // 2. Hovering upstream shows distinct fetch and push URLs on separate lines.
+    await upstreamRow.locator('.og-row__label').hover()
+    await tooltip.waitFor({ state: 'visible' })
+    await expect.poll(() => tooltip.innerText()).toBe(`Fetch: ${upstreamFetchUrl}\nPush: ${upstreamPushUrl}`)
+    await expect.poll(() => tooltip.evaluate((el) => getComputedStyle(el).opacity)).toBe('1')
+    expect(await tooltip.count()).toBe(1)
+    expect(await tooltip.getAttribute('data-side')).toBe('right')
+    const upstreamTipBox = (await tooltip.boundingBox())!
+    expect(upstreamTipBox.x).toBeGreaterThanOrEqual(upstreamBox.x + upstreamBox.width)
+    expect(Math.abs(upstreamTipBox.y + upstreamTipBox.height / 2 - (upstreamBox.y + upstreamBox.height / 2))).toBeLessThanOrEqual(2)
+    expect(overlaps(upstreamTipBox, originBox)).toBe(false)
+    expect(overlaps(upstreamTipBox, localBox)).toBe(false)
+    assertWithinViewport(upstreamTipBox)
+    await screenshot('tooltip-remote-upstream-right')
+
+    // 3. Hovering local shows its filesystem path URL to the right.
+    await localRow.locator('.og-row__label').hover()
+    await tooltip.waitFor({ state: 'visible' })
+    await expect.poll(() => tooltip.innerText()).toBe(localUrl)
+    await expect.poll(() => tooltip.evaluate((el) => getComputedStyle(el).opacity)).toBe('1')
+    expect(await tooltip.count()).toBe(1)
+    expect(await tooltip.getAttribute('data-side')).toBe('right')
+    const localTipBox = (await tooltip.boundingBox())!
+    expect(localTipBox.x).toBeGreaterThanOrEqual(localBox.x + localBox.width)
+    expect(Math.abs(localTipBox.y + localTipBox.height / 2 - (localBox.y + localBox.height / 2))).toBeLessThanOrEqual(2)
+    assertWithinViewport(localTipBox)
+
+    // 4. Inline row buttons keep their own tooltip without duplicates, and hovering back restores the URL popover.
+    await originRow.locator('.og-row__label').hover()
+    await expect.poll(() => tooltip.innerText()).toBe(originUrl)
+    await originRow.getByRole('button', { name: 'Fetch origin', exact: true }).hover()
+    await expect.poll(() => tooltip.innerText()).toBe('Fetch origin')
+    expect(await tooltip.count()).toBe(1)
+
+    await originRow.getByRole('button', { name: 'Open origin in browser', exact: true }).hover()
+    await expect.poll(() => tooltip.innerText()).toBe('Open origin in browser')
+    expect(await tooltip.count()).toBe(1)
+
+    await originRow.locator('.og-row__label').hover()
+    await expect.poll(() => tooltip.innerText()).toBe(originUrl)
+    expect(await tooltip.count()).toBe(1)
+    expect(await tooltip.getAttribute('data-side')).toBe('right')
+  })
 })

@@ -89,3 +89,13 @@ export function refNameTaken(name: string, existing: readonly string[]): string 
 export function spacesToDashes(name: string): string {
   return name.replaceAll(' ', '-')
 }
+
+/** Hover tooltip text for a remote row: both URLs when fetch and push differ, otherwise the single URL. */
+export function remoteUrlTooltip(remote: Pick<Remote, 'fetchUrl' | 'pushUrl'>): string | undefined {
+  const fetchUrl = remote.fetchUrl?.trim() ?? ''
+  const pushUrl = remote.pushUrl?.trim() ?? ''
+  if (fetchUrl && pushUrl && pushUrl !== fetchUrl) {
+    return `Fetch: ${fetchUrl}\nPush: ${pushUrl}`
+  }
+  return fetchUrl || pushUrl || undefined
+}

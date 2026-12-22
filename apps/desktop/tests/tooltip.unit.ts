@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest'
 import { panelSideToTooltipSide, positionSidePreview, sidePreviewMaxWidth } from '../src/renderer/src/ui/SidePreview'
 import { parseTooltipPills, positionTooltip, serializeTooltipPills, shouldHandleTooltipScroll, sideTooltipMaxWidth, TooltipContent } from '../src/renderer/src/ui/Tooltip'
 import { resolveDiffHeaderPath } from '../src/renderer/src/util/diff'
+import { remoteUrlTooltip } from '../src/renderer/src/util/refs'
 import { workflowRunTooltip } from '../src/renderer/src/util/workflowRuns'
 import type { WorkflowRun } from '../src/shared/types'
 
@@ -591,5 +592,41 @@ describe('workflowRunTooltip', () => {
         'Manual',
       ].join('\n'),
     )
+  })
+})
+
+describe('remoteUrlTooltip', () => {
+  it('returns the trimmed fetch URL for HTTPS, SSH, and local remotes', () => {
+    expect(remoteUrlTooltip({ fetchUrl: 'https://github.com/octocat/demo.git' })).toBe('https://github.com/octocat/demo.git')
+    expect(remoteUrlTooltip({ fetchUrl: '  git@github.com:octocat/demo.git  ' })).toBe('git@github.com:octocat/demo.git')
+    expect(remoteUrlTooltip({ fetchUrl: '/tmp/local-bare.git' })).toBe('/tmp/local-bare.git')
+  })
+
+  it('returns a single URL without duplication when fetch and push URLs match', () => {
+    expect(
+      remoteUrlTooltip({
+        fetchUrl: 'https://github.com/octocat/demo.git',
+        pushUrl: '  https://github.com/octocat/demo.git  ',
+      }),
+    ).toBe('https://github.com/octocat/demo.git')
+  })
+
+  it('labels both fetch and push URLs on separate lines when they differ', () => {
+    expect(
+      remoteUrlTooltip({
+        fetchUrl: 'https://github.com/upstream/demo.git',
+        pushUrl: 'git@github.com:octocat/demo.git',
+      }),
+    ).toBe('Fetch: https://github.com/upstream/demo.git\nPush: git@github.com:octocat/demo.git')
+  })
+
+  it('falls back to pushUrl when fetchUrl is absent or blank', () => {
+    expect(remoteUrlTooltip({ pushUrl: '  git@github.com:octocat/demo.git ' })).toBe('git@github.com:octocat/demo.git')
+    expect(remoteUrlTooltip({ fetchUrl: '   ', pushUrl: 'git@github.com:octocat/demo.git' })).toBe('git@github.com:octocat/demo.git')
+  })
+
+  it('returns undefined when neither URL is configured or both are blank', () => {
+    expect(remoteUrlTooltip({})).toBeUndefined()
+    expect(remoteUrlTooltip({ fetchUrl: '', pushUrl: '   ' })).toBeUndefined()
   })
 })

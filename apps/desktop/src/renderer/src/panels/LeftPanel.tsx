@@ -58,6 +58,7 @@ import { aheadBehind, countLabel, shortSha } from '@renderer/util/format'
 import { cx } from '@renderer/util/cx'
 import { compileFilterExpression, type CompiledFilter } from '@renderer/util/fileFilter'
 import { joinPath, pathKey, samePath } from '@renderer/util/paths'
+import { remoteUrlTooltip } from '@renderer/util/refs'
 import {
   allFolderPaths,
   buildBranchTree,
@@ -577,11 +578,15 @@ function RemoteGroup({
   const folderPaths = useMemo(() => allFolderPaths(tree), [tree])
   const isExpanded = expanded || (filtering && rows.length > 0)
   const webUrl = remoteWebUrl(remote)
+  const remoteTip = remoteUrlTooltip(remote)
 
   return (
     <div className="og-remote">
       <div
         className="og-row og-remote__header"
+        data-remote={remote.name}
+        data-tip={remoteTip}
+        data-tip-side={remoteTip ? 'right' : undefined}
         role="button"
         tabIndex={0}
         aria-expanded={isExpanded}
