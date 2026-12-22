@@ -126,9 +126,11 @@ function createFakeBotBackend(options: {
       const emit = (event: AgentChatSessionEvent) => {
         for (const listener of listeners) listener(event)
       }
-      const sessionFile = sessionOptions.sessionDir
-        ? path.join(sessionOptions.sessionDir, `2026-12-20T00-00-00-000Z_${sessionId}.jsonl`)
-        : undefined
+      const sessionFile =
+        sessionOptions.sessionFile ??
+        (sessionOptions.sessionDir
+          ? path.join(sessionOptions.sessionDir, `2026-12-20T00-00-00-000Z_${sessionId}.jsonl`)
+          : undefined)
       if (sessionFile && !existsSync(sessionFile)) {
         await fs.mkdir(path.dirname(sessionFile), { recursive: true })
         await fs.writeFile(sessionFile, '', 'utf8')
@@ -257,7 +259,7 @@ function makeDbBotRecord(id: string, name: string, parentBotId: string | null = 
   }
 }
 
-describe('Schema v4 parentage migration and agents.md parent frontmatter', () => {
+describe('Schema v4 parentage migration and AGENTS.md parent frontmatter', () => {
   it('creates schema v4 with parent_bot_id, lists children, and sets NULL when a parent is deleted', async () => {
     const dataDir = await makeTempDir()
     const db = openBotsDb(path.join(dataDir, 'bots.sqlite'))
@@ -346,7 +348,7 @@ describe('Schema v4 parentage migration and agents.md parent frontmatter', () =>
     expect(db.listChildBots('legacy-1').map((b) => b.id)).toEqual(['legacy-child-1'])
   })
 
-  it('round-trips optional parent frontmatter in agents.md without altering top-level bot output', () => {
+  it('round-trips optional parent frontmatter in AGENTS.md without altering top-level bot output', () => {
     const topLevel = renderBotAgentsMd({
       id: 'root-1',
       name: 'Root',
@@ -533,8 +535,6 @@ describe('Pure sub-bot parentage, depth cap, descendant access, and system-guard
     expect(summary).toContain('All checks passed.')
 
     const prompt = renderBotPersonaPrompt({
-      name: 'Parent',
-      profile: 'Coordinate.',
       childBots: [{ id: 'c1', name: 'Helper' }],
       activeSystemOrigin: { source: 'sub-bot-settle', label: 'Sub-bot Helper', hops: 2, maxHops: 5 },
     })
@@ -627,14 +627,14 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
     expect((await manager.api.list()).bots).toHaveLength(1)
     expect(activityLog('bot')).toHaveLength(0)
 
-    // 2. Allow creates child bot with DB row, home folder, agents.md, and activity audit.
+    // 2. Allow creates child bot with DB row, home folder, AGENTS.md, and activity audit.
     const allowWait = waitSettled()
     await manager.api.prompt(root.id, 'CREATE_CHILD_ALLOW')
     const allowApproval = await waitApproval()
     await manager.api.answer(allowApproval.requestId, 'once')
     await allowWait
     expect(childId).toMatch(/^child-worker-[0-9a-f]{6}$/)
-    const childAgentsPath = path.join(dataDir, 'bots', childId, 'agents.md')
+    const childAgentsPath = path.join(dataDir, 'bots', childId, 'AGENTS.md')
     expect(existsSync(childAgentsPath)).toBe(true)
     expect(parseBotAgentsMd(await fs.readFile(childAgentsPath, 'utf8'))).toMatchObject({
       id: childId,

@@ -157,7 +157,7 @@ async function startMultiTurnAi(reply: (req: RecordedChatRequest) => FakeAiTurnR
 }
 
 describe('Bots: sub-bots and monitoring', () => {
-  test('create_bot requires approval, denies cleanly, then creates child row + home folder + agents.md and lists it', async () => {
+  test('create_bot requires approval, denies cleanly, then creates child row + home folder + AGENTS.md and lists it', async () => {
     const fixture = await createFixture(async (f) => {
       await f.write('README.md', '# sub-bots demo\n')
       f.commit('First', '2026-11-01T10:00:00Z')
@@ -218,7 +218,7 @@ describe('Bots: sub-bots and monitoring', () => {
     await page.getByTestId('bot-message-assistant').filter({ hasText: 'Creation was denied.' }).waitFor()
     expect(await fs.readdir(botsDir)).toEqual([parentId])
 
-    // 2. Second invocation: allow -> child bot created with DB row, home folder, agents.md, and UI listing.
+    // 2. Second invocation: allow -> child bot created with DB row, home folder, AGENTS.md, and UI listing.
     await page.getByTestId('bot-input').fill('Spawn helper attempt 2')
     await page.getByTestId('bot-input').press('Enter')
     const approvalCard2 = page.getByTestId('bot-approval').first()
@@ -230,7 +230,7 @@ describe('Bots: sub-bots and monitoring', () => {
     const childId = folders.find((id) => id !== parentId)
     expect(childId).toMatch(/^docs-worker-[0-9a-f]{6}$/)
 
-    const agentsMd = await fs.readFile(path.join(botsDir, childId!, 'agents.md'), 'utf8')
+    const agentsMd = await fs.readFile(path.join(botsDir, childId!, 'AGENTS.md'), 'utf8')
     expect(agentsMd).toContain('\n\n## Profile\n\nWrite concise release summaries.')
     expect(parseBotAgentsMd(agentsMd)).toMatchObject({
       id: childId,

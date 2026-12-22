@@ -1,5 +1,5 @@
 /**
- * Persistent, profile-scoped AI bots: shared types, `agents.md` generation
+ * Persistent, profile-scoped AI bots: shared types, `AGENTS.md` generation
  * and parsing helpers, persona prompt rendering, and message quoting helpers.
  */
 import { parse as parseYaml } from 'yaml'
@@ -77,6 +77,8 @@ export interface BotPromptMemory {
   kind: BotMemoryKind
   content: string
 }
+
+export const BOT_CHAT_HISTORY_FILENAME = 'chat-history.jsonl'
 
 export const DEFAULT_BOT_RESUME_COMPACT_IDLE_MS = 60 * 60 * 1_000
 export const DEFAULT_BOT_RESUME_COMPACT_MIN_TOKENS = 100_000
@@ -175,7 +177,7 @@ export interface BotSummary {
   settings: BotSettings
   /** Absolute path to the bot's home folder under the active profile. */
   homeDir: string
-  /** Path to the pi session `.jsonl` file relative to `homeDir`, or null before the first message. */
+  /** Path to the session JSONL file relative to `homeDir` (normally `chat-history.jsonl`), or null before the first message. */
   piSessionFile: string | null
   greeted: boolean
   lastMessage: string | null
@@ -293,13 +295,14 @@ export interface BotAgentsMdData {
   name: string
   createdAt: number
   profile: string
+  homeDir?: string
   parentBotId?: string | null
   model?: AiModelRef | null
 }
 
 /**
- * Render a bot's generated `agents.md` file from its SQLite record.
- * SQLite is the single source of truth; this output is never read back.
+ * Render a bot's generated `AGENTS.md` file from its SQLite record.
+ * SQLite is the authoritative persistence store; this generated file is the bot's instruction source.
  */
 export function renderBotAgentsMd(bot: BotAgentsMdData): string {
   const created = new Date(bot.createdAt).toISOString().slice(0, 10)
@@ -311,13 +314,20 @@ export function renderBotAgentsMd(bot: BotAgentsMdData): string {
     lines.push(`model: { provider: ${formatYamlScalar(bot.model.provider.trim())}, id: ${formatYamlScalar(bot.model.id.trim())} }`)
   }
   lines.push('---')
-  const sections: string[] = []
+  const sections: string[] = [`You are "${bot.name.trim()}", a persistent AI assistant inside opengit.`]
+  if (bot.homeDir?.trim()) {
+    sections.push(
+      `Your dedicated home folder is ${bot.homeDir.trim()}. You are not tied to a Git repository unless the user asks you to work with a specific path.`,
+    )
+  }
   const profileBody = bot.profile.replace(/\r\n/g, '\n')
   if (profileBody) {
     const normalizedProfile = profileBody.endsWith('\n') ? profileBody.slice(0, -1) : profileBody
     sections.push(`## Profile\n\n${normalizedProfile}`)
   }
-  if (sections.length === 0) return `${lines.join('\n')}\n`
+  sections.push(
+    `## Chat history\n\nYour conversation history is stored in the \`${BOT_CHAT_HISTORY_FILENAME}\` file in your home folder.`,
+  )
   return `${lines.join('\n')}\n\n${sections.join('\n\n')}\n`
 }
 
@@ -330,16 +340,16 @@ export interface ParsedBotAgentsMd {
   profile: string
 }
 
-/** Parse a generated `agents.md` file back into its frontmatter and profile section (used for verification). */
+/** Parse a generated `AGENTS.md` file back into its frontmatter and profile section (used for verification). */
 export function parseBotAgentsMd(content: string): ParsedBotAgentsMd {
   const normalized = content.replace(/\r\n/g, '\n')
   const match = /^---\n([\s\S]*?)\n---\n?([\s\S]*)$/.exec(normalized)
   if (!match) {
-    throw new Error('agents.md is missing valid YAML frontmatter.')
+    throw new Error('AGENTS.md is missing valid YAML frontmatter.')
   }
   const raw = parseYaml(match[1]) as Record<string, unknown> | null
   if (!raw || typeof raw !== 'object') {
-    throw new Error('agents.md frontmatter is not a YAML mapping.')
+    throw new Error('AGENTS.md frontmatter is not a YAML mapping.')
   }
   const id = typeof raw.id === 'string' ? raw.id : String(raw.id ?? '')
   const name = typeof raw.name === 'string' ? raw.name : String(raw.name ?? '')
@@ -371,6 +381,8 @@ export function parseBotAgentsMd(content: string): ParsedBotAgentsMd {
       after = after.slice(0, -1)
     }
     profile = after
+  } else if (/(?:^|\n)## [^\n]+/.test(rawBody) || rawBody.trimStart().startsWith('You are "')) {
+    profile = ''
   } else {
     profile = rawBody.endsWith('\n') ? rawBody.slice(0, -1) : rawBody
   }
@@ -422,29 +434,21 @@ export function renderBotMemorySection(
 }
 
 /**
- * Render the bot's system persona prompt directly from its database record.
- * Passed explicitly into the AI backend so persona never depends on filesystem `AGENTS.md` discovery.
+ * Render app-level tool, messaging, sub-bot, active-turn origin, and long-term memory guidance
+ * for a bot session. Identity, home folder, profile, and chat-history location live solely in `AGENTS.md`.
  */
-export function renderBotPersonaPrompt(bot: {
-  name: string
-  profile: string
-  homeDir?: string
-  memories?: readonly BotPromptMemory[]
-  peerBots?: ReadonlyArray<{ id: string; name: string }>
-  parentBot?: { id: string; name: string }
-  childBots?: ReadonlyArray<{ id: string; name: string }>
-  maxSubBotDepth?: number
-  activeBotOrigin?: { botId: string; botName?: string; hops: number; maxHops: number }
-  activeSystemOrigin?: { source?: string; label?: string; hops?: number; maxHops?: number }
-}): string {
-  const sections: string[] = [`You are "${bot.name.trim()}", a persistent AI assistant inside opengit.`]
-  if (bot.homeDir) {
-    sections.push(`Your dedicated home folder is ${bot.homeDir}. You are not tied to a Git repository unless the user asks you to work with a specific path.`)
-  }
-  const body = bot.profile.trim()
-  if (body) {
-    sections.push(`Follow your bot profile:\n${body}`)
-  }
+export function renderBotPersonaPrompt(
+  bot: {
+    memories?: readonly BotPromptMemory[]
+    peerBots?: ReadonlyArray<{ id: string; name: string }>
+    parentBot?: { id: string; name: string }
+    childBots?: ReadonlyArray<{ id: string; name: string }>
+    maxSubBotDepth?: number
+    activeBotOrigin?: { botId: string; botName?: string; hops: number; maxHops: number }
+    activeSystemOrigin?: { source?: string; label?: string; hops?: number; maxHops?: number }
+  } = {},
+): string {
+  const sections: string[] = []
   sections.push(
     [
       '## Conversation history and memory',

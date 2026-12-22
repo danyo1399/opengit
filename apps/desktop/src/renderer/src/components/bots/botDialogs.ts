@@ -60,7 +60,7 @@ export async function openCreateBotDialog(): Promise<BotSummary | null> {
         label: 'Profile',
         rows: 5,
         placeholder: 'Describe this bot’s profile — its role, expertise, and how it should respond (Markdown)…',
-        hint: 'Bot profile saved in SQLite and written to the bot’s generated agents.md file.',
+        hint: 'Bot profile saved in SQLite and written to the bot’s generated AGENTS.md file.',
       },
       {
         name: 'model',
@@ -87,7 +87,7 @@ export async function openEditBotDialog(bot: BotSummary): Promise<BotSummary | n
   const { models, defaultModel, updateBot } = useBots.getState()
   return prompt<BotSummary>({
     title: 'Edit bot',
-    description: 'Updates are saved to SQLite and rewrite the bot’s generated agents.md file.',
+    description: 'Updates are saved to SQLite and rewrite the bot’s generated AGENTS.md file.',
     icon: BotMessageSquare,
     width: 'sm',
     fields: [

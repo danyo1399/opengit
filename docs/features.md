@@ -176,17 +176,22 @@ thinking blocks and tool-call chips independently of Agent Chat's minimal view.
 Each profile stores bot metadata,
 per-bot trace-visibility settings, transcripts, external-content FTS5 search indexes,
 and long-term memories in `bots.sqlite` (WAL mode, cascading `bot_messages` and
-`bot_memory`) alongside per-bot home folders under `bots/<botId>/{agents.md, pi/}`.
-`agents.md` is atomically generated from SQLite on create and update (write-first
-so a failed write aborts the update), rendering the bot profile under a
-`## Profile` heading while keeping frontmatter unchanged; pi SDK sessions are
-created lazily on the
-first message using the bot ID as session ID with `cwd` set to the bot home
-folder, messages support Teams/WhatsApp-style quote replies persisted in the
+`bot_memory`) alongside per-bot home folders under `bots/<botId>/{AGENTS.md, chat-history.jsonl}` (no `pi/` directory).
+`AGENTS.md` is atomically generated from SQLite on create and update (write-first
+so a failed write aborts the update), serving as the bot's sole instruction
+source (loaded home-only with no ancestor/global discovery) with its identity
+intro, home-folder note, `## Profile` heading, and bot-facing `## Chat history`
+reference to `chat-history.jsonl` (without duplicating those in the app-added
+system prompt), while keeping frontmatter unchanged. Sessions are created lazily
+on the first message at the single fixed `<botHome>/chat-history.jsonl` path
+using the bot ID as session ID with `cwd` set to the bot home folder; existing
+bots with legacy `agents.md` or DB-recorded `pi/*_<botId>.jsonl` files lazily
+migrate per bot on first access (with legacy fallback if migration fails).
+Messages support Teams/WhatsApp-style quote replies persisted in the
 payload JSON and sent as model context, and the UI transcript survives restarts
-even if the underlying pi session file is removed. Long-lived sessions rely directly on Pi SDK's built-in near-full auto-compaction (`enabled: true`, `16,384` reserve tokens, `20,000`-token verbatim recent tail, matching Agent Chat; **Edit bot** exposes only Name, Profile, and Model), profile-level idle compaction in **Preferences › Bots** (`AppSettings.bots`: default 60 min idle threshold where `0` disables, 100,000-token floor, proactive idle compaction enabled by default with live timer sync and no restart required, plus lazy compact-on-resume fallback, durable facts/preferences summary instructions, prompt queueing behind compaction, and non-blocking failure fallback), plus a manual **Compact now…**
+even if `chat-history.jsonl` is removed. Long-lived sessions rely directly on Pi SDK's built-in near-full auto-compaction (`enabled: true`, `16,384` reserve tokens, `20,000`-token verbatim recent tail, matching Agent Chat; **Edit bot** exposes only Name, Profile, and Model), profile-level idle compaction in **Preferences › Bots** (`AppSettings.bots`: default 60 min idle threshold where `0` disables, 100,000-token floor, proactive idle compaction enabled by default with live timer sync and no restart required, plus lazy compact-on-resume fallback, durable facts/preferences summary instructions, prompt queueing behind compaction, and non-blocking failure fallback), plus a manual **Compact now…**
 bot-menu action (with optional focus instructions and `compaction_start` /
-`compaction_end` notices) that rewrites only the pi session file while keeping
+`compaction_end` notices) that appends compaction entries to the same `chat-history.jsonl` file while keeping
 SQLite history intact; SQLite FTS5 BM25 retrieval tools
 (`bot_search_history`, `bot_read_message`) run without prompting
 to recover pre-compaction messages and tool outputs (excluding thinking); and
@@ -224,7 +229,7 @@ the active profile's
 originating bot name. Bots can also create and monitor sub-bots through four
 `agent-management` tools: approval-gated `create_bot(name, profile, model?)`
 (with SQLite `parent_bot_id REFERENCES bots(id) ON DELETE SET NULL`, optional
-`agents.md` `parent` frontmatter, UI parent badges, and a 2-level creation depth
+`AGENTS.md` `parent` frontmatter, UI parent badges, and a 2-level creation depth
 cap in v1), `list_bots(includeDescendants?)`, `bot_status(botId)`, and
 approval-gated `stop_bot(botId)`. Settled child runs auto-notify their parent
 via a manager-origin `system` message (`sub-bot-settle`) reusing the messaging

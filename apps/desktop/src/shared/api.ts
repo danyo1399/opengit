@@ -898,9 +898,9 @@ export interface AgentChatApi {
 export interface BotsApi {
   /** All bots in the active profile along with available chat models and defaults. */
   list(): Promise<BotListInfo>
-  /** Create a bot, its home folder, its generated `agents.md`, and its SQLite row. */
+  /** Create a bot, its home folder, its generated `AGENTS.md`, and its SQLite row. */
   create(input: CreateBotInput): Promise<BotSummary>
-  /** Update a bot's name, profile, model, or reasoning effort (writes `agents.md` first). */
+  /** Update a bot's name, profile, model, or reasoning effort (writes `AGENTS.md` first). */
   update(botId: string, patch: UpdateBotInput): Promise<BotSummary>
   /** Abort and dispose any live session, remove the bot's home folder recursively, and delete its SQLite row. */
   delete(botId: string): Promise<void>
@@ -912,7 +912,7 @@ export interface BotsApi {
   abort(botId: string): Promise<void>
   /** Manually compact a bot's active pi session context, with optional focus instructions. */
   compact(botId: string, customInstructions?: string): Promise<BotCompactionResult>
-  /** Set or clear a bot's model override (rewrites `agents.md` first). */
+  /** Set or clear a bot's model override (rewrites `AGENTS.md` first). */
   setModel(botId: string, model: AiModelRef | null): Promise<BotDetail>
   /** Set or clear a bot's reasoning effort override. */
   setReasoningEffort(botId: string, effort: AiReasoningEffort | null): Promise<BotDetail>

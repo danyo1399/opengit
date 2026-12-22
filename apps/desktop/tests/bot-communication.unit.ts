@@ -90,9 +90,11 @@ function createFakeBotBackend(options: {
       const emit = (event: AgentChatSessionEvent) => {
         for (const listener of listeners) listener(event)
       }
-      const sessionFile = sessionOptions.sessionDir
-        ? path.join(sessionOptions.sessionDir, `2026-12-20T00-00-00-000Z_${sessionId}.jsonl`)
-        : undefined
+      const sessionFile =
+        sessionOptions.sessionFile ??
+        (sessionOptions.sessionDir
+          ? path.join(sessionOptions.sessionDir, `2026-12-20T00-00-00-000Z_${sessionId}.jsonl`)
+          : undefined)
       if (sessionFile && !existsSync(sessionFile)) {
         await fs.mkdir(path.dirname(sessionFile), { recursive: true })
         await fs.writeFile(sessionFile, '', 'utf8')
@@ -338,8 +340,6 @@ describe('Shared origin, chain, persona, and completion tracker helpers', () => 
 
   it('includes bot-to-bot messaging guidance and strict reply discipline on active bot turns', () => {
     const basePrompt = renderBotPersonaPrompt({
-      name: 'Reviewer',
-      profile: 'Review carefully.',
       peerBots: [{ id: 'arch-1', name: 'Architect' }],
     })
     expect(basePrompt).toContain('## Bot-to-bot messaging')
@@ -348,8 +348,6 @@ describe('Shared origin, chain, persona, and completion tracker helpers', () => 
     expect(basePrompt).not.toContain('Active turn: replying to a bot-origin message')
 
     const replyPrompt = renderBotPersonaPrompt({
-      name: 'Reviewer',
-      profile: 'Review carefully.',
       activeBotOrigin: { botId: 'arch-1', botName: 'Architect', hops: 1, maxHops: 5 },
     })
     expect(replyPrompt).toContain('## Active turn: replying to a bot-origin message')

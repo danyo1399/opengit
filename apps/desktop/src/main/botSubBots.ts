@@ -370,7 +370,7 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
     readOnlySafe: false,
     mutating: true,
     promptSnippet: 'Create a child sub-bot with its own home folder and profile (approval required)',
-    description: `Create a new child sub-bot with this bot as its parent, provisioning its home folder, generated agents.md, and database row. Requires user approval. Creation depth is capped at ${maxDepth} levels.`,
+    description: `Create a new child sub-bot with this bot as its parent, provisioning its home folder, generated AGENTS.md, and database row. Requires user approval. Creation depth is capped at ${maxDepth} levels.`,
     parameters: {
       type: 'object',
       properties: {

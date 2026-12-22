@@ -148,6 +148,8 @@ export interface AgentChatSessionHandle {
   setReadOnly?(readOnly: boolean): void
   /** Update an explicit persona prompt section injected into the session's system prompt for subsequent turns. */
   setPersonaPrompt?(prompt: string): void
+  /** Update explicit context file paths reloaded before subsequent turns. */
+  setContextFiles?(paths: string[]): void
   /** Release resources held by this session. */
   dispose(): void
 }
@@ -166,6 +168,11 @@ export interface CreateChatSessionOptions {
   /** When true, skips project context file (`AGENTS.md`) auto-discovery in `cwd`. */
   noContextFiles?: boolean
   /**
+   * Explicit context files to load instead of Pi SDK's default ancestor/global discovery.
+   * When provided, only these files are loaded (when present on disk) as project context.
+   */
+  contextFiles?: string[]
+  /**
    * Optional registry-built tool set defining active tools, read-only tools,
    * custom tools, and tool summaries.
    */
@@ -174,7 +181,7 @@ export interface CreateChatSessionOptions {
   customTools?: AgentCustomTool[]
   /** Directory where pi session files are stored when disk persistence is enabled. */
   sessionDir?: string
-  /** Existing pi session file to resume. */
+  /** Existing pi session file to resume, or an explicit fixed path for a new persisted session. */
   sessionFile?: string
   /**
    * Session file to copy the history of into a new session file at `cwd`.

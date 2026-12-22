@@ -5,7 +5,8 @@
  * ambient provider API keys from `process.env`. All providers, models, and
  * credentials come exclusively from opengit's own `AiSettings`.
  */
-import { existsSync, promises as fs } from 'node:fs'
+import { existsSync, promises as fs, readFileSync, statSync } from 'node:fs'
+import path from 'node:path'
 import type { AgentSessionEvent, ExtensionFactory, ModelRuntime, ProviderConfig, SessionEntry, ToolDefinition } from '@earendil-works/pi-coding-agent'
 import { toolInput, toolOutput, toolSummary, type AgentChatEvent, type AgentModelInfo } from '../shared/agentChat'
 import {
@@ -866,9 +867,32 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
           ? READ_ONLY_CHAT_PROMPT
           : READ_ONLY_NO_GIT_CHAT_PROMPT)
     let personaPrompt = sessionOptions.personaPrompt?.trim() ?? ''
+    let explicitContextFiles = sessionOptions.contextFiles ? [...sessionOptions.contextFiles] : null
+
+    const loadExplicitContextFiles = (filePaths: readonly string[]): Array<{ path: string; content: string }> => {
+      const seen = new Set<string>()
+      const loaded: Array<{ path: string; content: string }> = []
+      for (const filePath of filePaths) {
+        const resolved = path.resolve(filePath)
+        if (seen.has(resolved)) continue
+        seen.add(resolved)
+        if (!existsSync(resolved)) continue
+        try {
+          if (!statSync(resolved).isFile()) continue
+          const content = readFileSync(resolved, 'utf8').replace(/^\uFEFF/, '')
+          loaded.push({ path: resolved, content })
+        } catch (error) {
+          log.warn('failed to read explicit context file', { path: resolved, error })
+        }
+      }
+      return loaded
+    }
 
     const approvalsExtension: ExtensionFactory = (agentExt) => {
       agentExt.on('before_agent_start', (event) => {
+        if (explicitContextFiles !== null) {
+          event.systemPromptOptions.contextFiles = loadExplicitContextFiles(explicitContextFiles)
+        }
         if (personaPrompt) {
           event.systemPromptOptions.sections.bot_persona = personaPrompt
         } else {
@@ -907,20 +931,38 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
       noSkills: true,
       noPromptTemplates: true,
       noThemes: true,
-      ...(sessionOptions.noContextFiles ? { noContextFiles: true } : {}),
+      ...(explicitContextFiles !== null
+        ? {
+            noContextFiles: true,
+            agentsFilesOverride: () => ({ agentsFiles: loadExplicitContextFiles(explicitContextFiles!) }),
+          }
+        : sessionOptions.noContextFiles
+          ? { noContextFiles: true }
+          : {}),
       ...(customAppendPrompt ? { appendSystemPromptOverride: (base: string[]) => [...base, customAppendPrompt] } : {}),
       packageCommandOutput: 'capture',
     })
     await resourceLoader.reload()
 
     let sessionManager
-    const hasExistingSessionFile = Boolean(sessionOptions.sessionDir && sessionOptions.sessionFile && existsSync(sessionOptions.sessionFile))
+    const hasExistingSessionFile = Boolean(sessionOptions.sessionFile && existsSync(sessionOptions.sessionFile))
     const forkSource = sessionOptions.forkFrom
     // A fork whose source is gone or cannot be stored must not silently become an empty session.
     if (forkSource && !sessionOptions.sessionDir) throw new Error('A session folder is required to fork a session.')
     if (forkSource && !existsSync(forkSource)) throw new Error(`The session this fork starts from is gone: ${forkSource}`)
     const hasExistingHistory = hasExistingSessionFile || Boolean(forkSource)
-    if (sessionOptions.sessionDir) {
+    if (sessionOptions.sessionFile && !forkSource) {
+      const sessionDir = sessionOptions.sessionDir ?? path.dirname(sessionOptions.sessionFile)
+      await fs.mkdir(sessionDir, { recursive: true })
+      sessionManager = sdk.SessionManager.open(sessionOptions.sessionFile, sessionDir, sessionOptions.cwd)
+      if (!hasExistingSessionFile && sessionOptions.sessionId) {
+        const explicitPath = sessionManager.getSessionFile()
+        sessionManager.newSession({ id: sessionOptions.sessionId })
+        if (explicitPath) {
+          ;(sessionManager as unknown as { sessionFile: string }).sessionFile = explicitPath
+        }
+      }
+    } else if (sessionOptions.sessionDir) {
       await fs.mkdir(sessionOptions.sessionDir, { recursive: true })
       if (forkSource) {
         // A new session file with the source's history, rooted in this cwd and linked to the file it came from.
@@ -930,8 +972,6 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
           sessionOptions.sessionDir,
           sessionOptions.sessionId ? { id: sessionOptions.sessionId } : undefined,
         )
-      } else if (hasExistingSessionFile) {
-        sessionManager = sdk.SessionManager.open(sessionOptions.sessionFile!, sessionOptions.sessionDir, sessionOptions.cwd)
       } else {
         sessionManager = sdk.SessionManager.create(
           sessionOptions.cwd,
@@ -1193,6 +1233,9 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
       },
       setPersonaPrompt(nextPrompt) {
         personaPrompt = nextPrompt.trim()
+      },
+      setContextFiles(paths) {
+        explicitContextFiles = [...paths]
       },
       dispose() {
         agent.dispose()

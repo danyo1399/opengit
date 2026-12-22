@@ -308,12 +308,14 @@ async function startFakeOpenAiServer(
   return { url, requests }
 }
 
-describe('agents.md generation and parsing round-trip', () => {
-  it('round-trips frontmatter with optional model override and markdown profile under ## Profile', () => {
+describe('AGENTS.md generation and parsing round-trip', () => {
+  it('round-trips frontmatter, identity intro, home-folder note, ## Profile, and ## Chat history', () => {
+    const homeDir = '/tmp/profile/bots/reviewer-a1b2c3'
     const rendered = renderBotAgentsMd({
       id: 'reviewer-a1b2c3',
       name: 'Reviewer',
       createdAt: Date.UTC(2026, 11, 20, 12, 0, 0),
+      homeDir,
       model: { provider: 'anthropic', id: 'claude-sonnet-4-5' },
       profile: '# Role\n\nReview changes carefully.\n\n- Check edge cases\n- Keep feedback concise',
     })
@@ -323,7 +325,14 @@ describe('agents.md generation and parsing round-trip', () => {
     expect(rendered).toContain('created: 2026-12-20')
     expect(rendered).toContain('model: { provider: anthropic, id: claude-sonnet-4-5 }')
     expect(rendered).not.toContain('\nprofile:')
+    expect(rendered).toContain('You are "Reviewer", a persistent AI assistant inside opengit.')
+    expect(rendered).toContain(
+      `Your dedicated home folder is ${homeDir}. You are not tied to a Git repository unless the user asks you to work with a specific path.`,
+    )
     expect(rendered).toContain('\n\n## Profile\n\n# Role\n\nReview changes carefully.')
+    expect(rendered).toContain('\n\n## Chat history\n\nYour conversation history is stored in the `chat-history.jsonl` file in your home folder.')
+    expect(rendered.toLowerCase()).not.toContain('sqlite')
+    expect(rendered.toLowerCase()).not.toContain('database')
 
     const parsed = parseBotAgentsMd(rendered)
     expect(parsed).toEqual({
@@ -345,7 +354,7 @@ describe('agents.md generation and parsing round-trip', () => {
     })
     expect(rendered).not.toContain('\nmodel:')
     expect(rendered).not.toContain('\nprofile:')
-    expect(rendered).toContain('\n\n## Profile\n\nBe direct.\n')
+    expect(rendered).toContain('\n\n## Profile\n\nBe direct.\n\n## Chat history\n')
     const parsed = parseBotAgentsMd(rendered)
     expect(parsed).toEqual({
       id: 'bot-ff00aa',
@@ -359,26 +368,28 @@ describe('agents.md generation and parsing round-trip', () => {
       id: 'empty-001122',
       name: 'Empty',
       createdAt: Date.UTC(2026, 11, 20),
+      homeDir: '/tmp/profile/bots/empty-001122',
       model: null,
       profile: '',
     })
     expect(emptyRendered).not.toContain('## Profile')
+    expect(emptyRendered).toContain('## Chat history')
     expect(parseBotAgentsMd(emptyRendered).profile).toBe('')
 
-    const withSibling = `${rendered}\n## Rules\n\n- Never commit secrets.\n`
+    const withSibling = rendered.replace('## Chat history', '## Rules\n\n- Never commit secrets.\n\n## Chat history')
     expect(parseBotAgentsMd(withSibling).profile).toBe('Be direct.')
   })
 
-  it('renders persona prompt explicitly from bot name, home folder, and profile', () => {
-    const prompt = renderBotPersonaPrompt({
-      name: 'Docs Helper',
-      profile: 'Write clear technical prose.',
-      homeDir: '/tmp/profile/bots/docs-helper-123456',
-    })
-    expect(prompt).toContain('Docs Helper')
-    expect(prompt).toContain('/tmp/profile/bots/docs-helper-123456')
-    expect(prompt).toContain('Follow your bot profile:\nWrite clear technical prose.')
-    expect(prompt).not.toContain('Follow these role instructions:')
+  it('keeps app persona prompt limited to tool/messaging/sub-bot/origin guidance without duplicating AGENTS.md', () => {
+    const prompt = renderBotPersonaPrompt()
+    expect(prompt).not.toContain('You are "')
+    expect(prompt).not.toContain('dedicated home folder')
+    expect(prompt).not.toContain('Follow your bot profile:')
+    expect(prompt).not.toContain('chat-history.jsonl')
+    expect(prompt).toContain('## Conversation history and memory')
+    expect(prompt).toContain('## Bot-to-bot messaging')
+    expect(prompt).toContain('## Sub-bots and monitoring')
+    expect(prompt).toContain('## OpenGit tools')
     expect(prompt).toContain('create_bot(name, profile, model?)')
   })
 
@@ -457,7 +468,7 @@ describe('SQLite bots database schema, WAL mode, quote persistence, and cascadin
       model: { provider: 'standin', id: 'stand-in' },
       reasoningEffort: 'low',
       settings: defaultBotSettings(),
-      piSessionFile: 'pi/session.jsonl',
+      piSessionFile: 'chat-history.jsonl',
       greeted: false,
       lastMessage: null,
       lastMessageAt: null,
@@ -499,7 +510,7 @@ describe('SQLite bots database schema, WAL mode, quote persistence, and cascadin
 })
 
 describe('BotsApi lifecycle and edge cases', () => {
-  it('creates home folder + agents.md, creates pi session lazily on first prompt, supports quotes, updates, and deletes', async () => {
+  it('creates home folder + AGENTS.md without pi/, creates chat-history.jsonl lazily on first prompt, supports quotes, updates, and deletes', async () => {
     const dataDir = await makeTempDir()
     const fake = createFakeBackend()
     const events: Array<{ event: string; payload: unknown }> = []
@@ -518,7 +529,7 @@ describe('BotsApi lifecycle and edge cases', () => {
     })
     closeables.push(() => manager.shutdown())
 
-    // Create writes home folder + agents.md, without creating a pi session yet.
+    // Create writes home folder + AGENTS.md, without creating a pi/ dir or session file yet.
     const bot = await manager.api.create({
       name: 'Reviewer',
       profile: 'Inspect code carefully.',
@@ -528,10 +539,17 @@ describe('BotsApi lifecycle and edge cases', () => {
     expect(bot.piSessionFile).toBeNull()
     expect(fake.createdSessions).toHaveLength(0)
 
-    const agentsMdPath = path.join(dataDir, 'bots', bot.id, 'agents.md')
+    const homeDir = path.join(dataDir, 'bots', bot.id)
+    const agentsMdPath = path.join(homeDir, 'AGENTS.md')
+    const chatHistoryPath = path.join(homeDir, 'chat-history.jsonl')
     expect(existsSync(agentsMdPath)).toBe(true)
+    expect(existsSync(path.join(homeDir, 'pi'))).toBe(false)
+    expect(existsSync(chatHistoryPath)).toBe(false)
     const agentsMdRaw = await fs.readFile(agentsMdPath, 'utf8')
+    expect(agentsMdRaw).toContain('You are "Reviewer", a persistent AI assistant inside opengit.')
+    expect(agentsMdRaw).toContain(homeDir)
     expect(agentsMdRaw).toContain('\n\n## Profile\n\nInspect code carefully.')
+    expect(agentsMdRaw).toContain('\n\n## Chat history\n\nYour conversation history is stored in the `chat-history.jsonl` file in your home folder.')
     expect(agentsMdRaw).not.toContain('\nprofile:')
     const parsedInitial = parseBotAgentsMd(agentsMdRaw)
     expect(parsedInitial.id).toBe(bot.id)
@@ -539,34 +557,33 @@ describe('BotsApi lifecycle and edge cases', () => {
     expect(parsedInitial.profile).toBe('Inspect code carefully.')
     expect(parsedInitial.model).toEqual({ provider: 'standin', id: 'stand-in' })
 
-    const piDir = path.join(dataDir, 'bots', bot.id, 'pi')
-    expect(await fs.readdir(piDir)).toEqual([])
-
-    // Opening before first message still does not create a pi session.
+    // Opening before first message still does not create a session file.
     const openedEmpty = await manager.api.open(bot.id)
     expect(openedEmpty.transcript.items).toEqual([])
     expect(fake.createdSessions).toHaveLength(0)
 
-    // First message lazily creates session linked by bot ID, with cwd = bot home and no git tool.
+    // First message lazily creates session linked by bot ID, using home-only AGENTS.md and fixed chat-history.jsonl.
     const firstSettled = waitSettled()
     await manager.api.prompt(bot.id, 'Hello Reviewer!')
     await firstSettled
     expect(fake.createdSessions).toHaveLength(1)
     expect(fake.createdSessions[0]).toMatchObject({
-      cwd: path.join(dataDir, 'bots', bot.id),
-      sessionDir: piDir,
+      cwd: homeDir,
+      sessionFile: chatHistoryPath,
       sessionId: bot.id,
       includeGitTool: false,
-      noContextFiles: true,
+      contextFiles: [agentsMdPath],
     })
-    expect(fake.createdSessions[0].personaPrompt).toContain('Inspect code carefully.')
-
-    const piFiles = await fs.readdir(piDir)
-    expect(piFiles).toHaveLength(1)
-    expect(piFiles[0]).toContain(bot.id)
+    expect(fake.createdSessions[0].sessionDir).toBeUndefined()
+    expect(fake.createdSessions[0].noContextFiles).toBeUndefined()
+    expect(fake.createdSessions[0].personaPrompt).not.toContain('You are "Reviewer"')
+    expect(fake.createdSessions[0].personaPrompt).not.toContain('Inspect code carefully.')
+    expect(fake.createdSessions[0].personaPrompt).not.toContain('chat-history.jsonl')
+    expect(existsSync(path.join(homeDir, 'pi'))).toBe(false)
+    expect(existsSync(chatHistoryPath)).toBe(true)
 
     const afterFirst = await manager.api.open(bot.id)
-    expect(afterFirst.bot.piSessionFile).toBe(`pi/${piFiles[0]}`)
+    expect(afterFirst.bot.piSessionFile).toBe('chat-history.jsonl')
     expect(afterFirst.transcript.items).toHaveLength(2)
     const assistantMsg = afterFirst.transcript.items[1]
     expect(assistantMsg.kind).toBe('assistant')
@@ -592,7 +609,7 @@ describe('BotsApi lifecycle and edge cases', () => {
       quote,
     })
 
-    // Update rewrites agents.md and updates SQLite + live session persona prompt.
+    // Update rewrites AGENTS.md and updates SQLite.
     const updated = await manager.api.update(bot.id, {
       name: 'Senior Reviewer',
       profile: 'Focus on security and performance.',
@@ -600,20 +617,22 @@ describe('BotsApi lifecycle and edge cases', () => {
     })
     expect(updated.name).toBe('Senior Reviewer')
     expect(updated.model).toBeNull()
-    const parsedUpdated = parseBotAgentsMd(await fs.readFile(agentsMdPath, 'utf8'))
+    const updatedRaw = await fs.readFile(agentsMdPath, 'utf8')
+    expect(updatedRaw).toContain('You are "Senior Reviewer", a persistent AI assistant inside opengit.')
+    const parsedUpdated = parseBotAgentsMd(updatedRaw)
     expect(parsedUpdated.name).toBe('Senior Reviewer')
     expect(parsedUpdated.profile).toBe('Focus on security and performance.')
     expect(parsedUpdated.model).toBeNull()
 
     // Delete aborts/disposes live session, removes folder recursively, and removes SQLite row.
     await manager.api.delete(bot.id)
-    expect(existsSync(path.join(dataDir, 'bots', bot.id))).toBe(false)
+    expect(existsSync(homeDir)).toBe(false)
     expect((await manager.api.list()).bots).toEqual([])
     expect(events.some((e) => e.event === 'bots:list')).toBe(true)
     expect(events.some((e) => e.event === 'bots:event')).toBe(true)
   })
 
-  it('aborts update and create without modifying SQLite when writing agents.md fails', async () => {
+  it('aborts update and create without modifying SQLite when writing AGENTS.md fails', async () => {
     const dataDir = await makeTempDir()
     const fake = createFakeBackend()
     let failWrites = false
@@ -798,15 +817,17 @@ describe('BotsApi lifecycle and edge cases', () => {
     await run1.manager.api.prompt(bot.id, 'First message before restart')
     await settled1
 
-    const piDir = path.join(dataDir, 'bots', bot.id, 'pi')
-    const piFiles1 = (await fs.readdir(piDir)).filter((f) => f.endsWith('.jsonl'))
-    expect(piFiles1).toHaveLength(1)
-    expect(piFiles1[0]).toContain(bot.id)
-    const firstSize = (await fs.stat(path.join(piDir, piFiles1[0]))).size
+    const homeDir = path.join(dataDir, 'bots', bot.id)
+    const chatHistoryPath = path.join(homeDir, 'chat-history.jsonl')
+    expect(existsSync(path.join(homeDir, 'pi'))).toBe(false)
+    expect(existsSync(chatHistoryPath)).toBe(true)
+    const firstHeader = JSON.parse((await fs.readFile(chatHistoryPath, 'utf8')).split('\n')[0]) as { type: string; id: string }
+    expect(firstHeader).toMatchObject({ type: 'session', id: bot.id })
+    const firstSize = (await fs.stat(chatHistoryPath)).size
     expect(firstSize).toBeGreaterThan(0)
     run1.manager.shutdown()
 
-    // Session 2 (restart): same .jsonl file is resumed and grown.
+    // Session 2 (restart): same chat-history.jsonl file is resumed and grown.
     const run2 = startInstance()
     const opened2 = await run2.manager.api.open(bot.id)
     expect(opened2.transcript.items.map((item) => item.kind)).toEqual(['user', 'assistant'])
@@ -814,16 +835,15 @@ describe('BotsApi lifecycle and edge cases', () => {
     await run2.manager.api.prompt(bot.id, 'Second message after restart')
     await settled2
 
-    const piFiles2 = (await fs.readdir(piDir)).filter((f) => f.endsWith('.jsonl'))
-    expect(piFiles2).toEqual(piFiles1)
-    const secondSize = (await fs.stat(path.join(piDir, piFiles2[0]))).size
+    expect(existsSync(path.join(homeDir, 'pi'))).toBe(false)
+    const secondSize = (await fs.stat(chatHistoryPath)).size
     expect(secondSize).toBeGreaterThan(firstSize)
     // Prior turn was replayed to the model from the resumed pi session.
     expect(JSON.stringify(server.requests.at(-1))).toContain('First message before restart')
     run2.manager.shutdown()
 
-    // Session 3 (missing pi file): DB transcript survives and next message starts a fresh session under same bot ID.
-    await fs.rm(path.join(piDir, piFiles1[0]), { force: true })
+    // Session 3 (missing chat-history.jsonl): DB transcript survives and next message recreates chat-history.jsonl under same bot ID.
+    await fs.rm(chatHistoryPath, { force: true })
     const run3 = startInstance()
     closeables.push(() => run3.manager.shutdown())
     const opened3 = await run3.manager.api.open(bot.id)
@@ -834,9 +854,10 @@ describe('BotsApi lifecycle and edge cases', () => {
     await run3.manager.api.prompt(bot.id, 'Fresh session message')
     await settled3
 
-    const piFiles3 = (await fs.readdir(piDir)).filter((f) => f.endsWith('.jsonl'))
-    expect(piFiles3).toHaveLength(1)
-    expect(piFiles3[0]).toContain(bot.id)
+    expect(existsSync(path.join(homeDir, 'pi'))).toBe(false)
+    expect(existsSync(chatHistoryPath)).toBe(true)
+    const recoveredHeader = JSON.parse((await fs.readFile(chatHistoryPath, 'utf8')).split('\n')[0]) as { type: string; id: string }
+    expect(recoveredHeader).toMatchObject({ type: 'session', id: bot.id })
   })
 })
 
@@ -1047,10 +1068,10 @@ describe('compaction defaults, legacy settings narrowing, and compaction_end eve
     expect(noticeTexts).toContain('Compacting the conversation…')
     expect(noticeTexts.some((t) => t.startsWith('Compacted conversation'))).toBe(true)
 
-    // Pi session .jsonl gained a compaction entry, while SQLite still holds the untouched pre-compaction messages.
-    const piDir = path.join(dataDir, 'bots', bot.id, 'pi')
-    const [piFile] = (await fs.readdir(piDir)).filter((f) => f.endsWith('.jsonl'))
-    const piJsonl = await fs.readFile(path.join(piDir, piFile), 'utf8')
+    // chat-history.jsonl gained a compaction entry, while SQLite still holds the untouched pre-compaction messages.
+    const chatHistoryPath = path.join(dataDir, 'bots', bot.id, 'chat-history.jsonl')
+    expect(existsSync(path.join(dataDir, 'bots', bot.id, 'pi'))).toBe(false)
+    const piJsonl = await fs.readFile(chatHistoryPath, 'utf8')
     expect(piJsonl).toContain('"type":"compaction"')
 
     const detail = await manager.api.open(bot.id)
@@ -1132,9 +1153,8 @@ describe('compaction defaults, legacy settings narrowing, and compaction_end eve
 
     expect(server.requests.some((r) => JSON.stringify(r).includes('<conversation>'))).toBe(false)
     expect(events.some((e) => e.type === 'notice' && e.text.includes('Compact'))).toBe(false)
-    const largePiDir = path.join(dataDir, 'bots', largeBot.id, 'pi')
-    const [largePiFile] = (await fs.readdir(largePiDir)).filter((f) => f.endsWith('.jsonl'))
-    expect(await fs.readFile(path.join(largePiDir, largePiFile), 'utf8')).not.toContain('"type":"compaction"')
+    const largeChatHistory = path.join(dataDir, 'bots', largeBot.id, 'chat-history.jsonl')
+    expect(await fs.readFile(largeChatHistory, 'utf8')).not.toContain('"type":"compaction"')
 
     // 2. Switching between 128k and 32k models and manual Compact now… on a short session (<20,000 tokens) still works.
     const shortBot = await manager.api.create({
@@ -1584,8 +1604,6 @@ describe('long-term memory: remember upsert/dedupe, recall_memories FTS search, 
     expect(tightTokenSection.split('\n').slice(1).length).toBeLessThan(10)
 
     const prompt = renderBotPersonaPrompt({
-      name: 'Archivist',
-      profile: 'Stay organized.',
       memories: [{ kind: 'preference', content: 'Always use TypeScript strict mode' }],
     })
     expect(prompt).toContain('bot_search_history')
@@ -2735,7 +2753,7 @@ describe('per-bot showThinkingAndTools setting', () => {
     const created = await mgr1.api.create({ name: 'Trace Bot', profile: 'Test traces.' })
     expect(created.settings.showThinkingAndTools).toBe(false)
 
-    const agentsPath = path.join(dataDir, 'bots', created.id, 'agents.md')
+    const agentsPath = path.join(dataDir, 'bots', created.id, 'AGENTS.md')
     const agentsBefore = await fs.readFile(agentsPath, 'utf8')
     const statBefore = await fs.stat(agentsPath)
 
@@ -2749,7 +2767,7 @@ describe('per-bot showThinkingAndTools setting', () => {
     expect(renamed.settings.showThinkingAndTools).toBe(true)
     expect(renamed.name).toBe('Trace Bot Updated')
 
-    // Settings-only updates do not rewrite agents.md.
+    // Settings-only updates do not rewrite AGENTS.md.
     const updatedOnlySettings = await mgr1.api.update(created.id, { settings: { showThinkingAndTools: false } })
     expect(updatedOnlySettings.settings.showThinkingAndTools).toBe(false)
     const agentsAfterRename = await fs.readFile(agentsPath, 'utf8')
@@ -2829,5 +2847,378 @@ describe('schema v7 migration (bots.instructions -> bots.profile)', () => {
     } finally {
       verify.close()
     }
+  })
+})
+
+describe('AGENTS.md context-file isolation and lazy per-bot migration', () => {
+  it('loads only <botHome>/AGENTS.md without ancestor/global discovery or system-prompt duplication and updates live', async () => {
+    const dataDir = await makeTempDir('opengit-bot-ctx-iso-')
+    const agentDir = path.join(dataDir, 'agent-runtime')
+    await fs.mkdir(path.join(dataDir, 'bots'), { recursive: true })
+    await fs.mkdir(agentDir, { recursive: true })
+    await fs.writeFile(path.join(dataDir, 'AGENTS.md'), 'DECOY_DATA_ROOT\n', 'utf8')
+    await fs.writeFile(path.join(dataDir, 'bots', 'AGENTS.md'), 'DECOY_BOTS_ROOT\n', 'utf8')
+    await fs.writeFile(path.join(agentDir, 'AGENTS.md'), 'DECOY_AGENT_DIR\n', 'utf8')
+
+    const server = await startFakeOpenAiServer(() => 'Acknowledged.')
+    const aiSettings: AiSettings = {
+      ...DEFAULT_SETTINGS.ai,
+      providers: [
+        {
+          id: 'standin',
+          name: 'Stand-in',
+          kind: 'custom',
+          enabled: true,
+          api: 'openai-completions',
+          baseUrl: server.url,
+          apiKey: 'test-key',
+          models: [{ id: 'stand-in', name: 'Stand-in', images: false, contextWindow: 128_000 }],
+        },
+      ],
+      defaultModel: { provider: 'standin', id: 'stand-in' },
+      chatModel: null,
+    }
+
+    const backend = createPiBackend({ agentDir: () => agentDir, initialSettings: aiSettings })
+    const settledWaiters: Array<() => void> = []
+    const waitSettled = () => new Promise<void>((resolve) => settledWaiters.push(resolve))
+    const manager = createBotsApi({
+      backend,
+      dataDir: () => dataDir,
+      initialSettings: aiSettings,
+      emitEvent: (event, payload) => {
+        if (event === 'bots:event' && (payload as AppEvents['bots:event']).event.type === 'settled') {
+          for (const done of settledWaiters.splice(0)) done()
+        }
+      },
+    })
+    closeables.push(() => manager.shutdown())
+
+    const bot = await manager.api.create({
+      name: 'Iso Bot',
+      profile: 'Unique profile marker ISO-77.',
+    })
+    const homeDir = path.join(dataDir, 'bots', bot.id)
+
+    const s1 = waitSettled()
+    await manager.api.prompt(bot.id, 'First check')
+    await s1
+
+    const req1Text = (server.requests[0].messages ?? [])
+      .filter((m) => m.role === 'system' || m.role === 'developer')
+      .map((m) => (typeof m.content === 'string' ? m.content : JSON.stringify(m.content)))
+      .join('\n')
+
+    const countOccurrences = (haystack: string, needle: string) => haystack.split(needle).length - 1
+    expect(req1Text).not.toContain('DECOY_DATA_ROOT')
+    expect(req1Text).not.toContain('DECOY_BOTS_ROOT')
+    expect(req1Text).not.toContain('DECOY_AGENT_DIR')
+    expect(countOccurrences(req1Text, 'You are "Iso Bot", a persistent AI assistant inside opengit.')).toBe(1)
+    expect(countOccurrences(req1Text, `Your dedicated home folder is ${homeDir}.`)).toBe(1)
+    expect(countOccurrences(req1Text, 'Unique profile marker ISO-77.')).toBe(1)
+    expect(countOccurrences(req1Text, 'chat-history.jsonl')).toBe(1)
+
+    const personaMatch = /<bot_persona>([\s\S]*?)<\/bot_persona>/.exec(req1Text)
+    expect(personaMatch).not.toBeNull()
+    expect(personaMatch![1]).not.toContain('You are "Iso Bot"')
+    expect(personaMatch![1]).not.toContain('dedicated home folder')
+    expect(personaMatch![1]).not.toContain('Unique profile marker ISO-77.')
+    expect(personaMatch![1]).not.toContain('chat-history.jsonl')
+
+    // Live update propagates updated AGENTS.md on the next turn without restarting.
+    await manager.api.update(bot.id, {
+      name: 'Iso Bot Renamed',
+      profile: 'Updated profile marker ISO-99.',
+    })
+    const s2 = waitSettled()
+    await manager.api.prompt(bot.id, 'Second check')
+    await s2
+
+    const req2Text = (server.requests.at(-1)!.messages ?? [])
+      .filter((m) => m.role === 'system' || m.role === 'developer')
+      .map((m) => (typeof m.content === 'string' ? m.content : JSON.stringify(m.content)))
+      .join('\n')
+    expect(req2Text).toContain('You are "Iso Bot Renamed", a persistent AI assistant inside opengit.')
+    expect(req2Text).toContain('Updated profile marker ISO-99.')
+    expect(countOccurrences(req2Text, 'Updated profile marker ISO-99.')).toBe(1)
+  })
+
+  it('lazily migrates legacy bots per bot, preserves unrelated/orphan files, and falls back when migration fails', async () => {
+    const dataDir = await makeTempDir('opengit-bot-migrate-')
+    const dbPath = path.join(dataDir, 'bots.sqlite')
+    const db = openBotsDb(dbPath)
+
+    const makeLegacySession = (id: string, cwd: string, marker: string) =>
+      [
+        JSON.stringify({
+          type: 'session',
+          version: 3,
+          id,
+          timestamp: '2026-12-20T01:02:03.000Z',
+          cwd,
+        }),
+        JSON.stringify({
+          type: 'message',
+          id: 'u1',
+          parentId: null,
+          timestamp: '2026-12-20T01:02:04.000Z',
+          message: { role: 'user', content: [{ type: 'text', text: marker }], timestamp: 1000 },
+        }),
+        JSON.stringify({
+          type: 'message',
+          id: 'a1',
+          parentId: 'u1',
+          timestamp: '2026-12-20T01:02:05.000Z',
+          message: {
+            role: 'assistant',
+            content: [{ type: 'text', text: `Noted ${marker}` }],
+            api: 'openai-completions',
+            provider: 'standin',
+            model: 'stand-in',
+            usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+            stopReason: 'stop',
+            timestamp: 1001,
+          },
+        }),
+      ].join('\n') + '\n'
+
+    const seedLegacyBot = async (id: string, name: string, profile: string, marker: string, extraFile: string, withOrphan: boolean) => {
+      const relLegacy = `pi/2026-12-20T01-02-03-000Z_${id}.jsonl`
+      const homeDir = path.join(dataDir, 'bots', id)
+      await fs.mkdir(path.join(homeDir, 'pi'), { recursive: true })
+      await fs.writeFile(path.join(homeDir, 'agents.md'), `---\nid: ${id}\nname: ${name}\ncreated: 2026-12-20\n---\n\n## Profile\n\n${profile}\n`, 'utf8')
+      await fs.writeFile(path.join(homeDir, relLegacy), makeLegacySession(id, homeDir, marker), 'utf8')
+      if (withOrphan) {
+        await fs.writeFile(path.join(homeDir, 'pi', 'orphan.jsonl'), '{"type":"orphan"}\n', 'utf8')
+      }
+      await fs.writeFile(path.join(homeDir, extraFile), 'user data\n', 'utf8')
+      db.insertBot({
+        id,
+        name,
+        createdAt: Date.UTC(2026, 11, 20),
+        updatedAt: Date.UTC(2026, 11, 20),
+        profile,
+        model: null,
+        reasoningEffort: null,
+        settings: defaultBotSettings(),
+        piSessionFile: relLegacy,
+        greeted: true,
+        lastMessage: marker,
+        lastMessageAt: 1001,
+        unread: 0,
+      })
+      return { homeDir, relLegacy }
+    }
+
+    const bot1 = await seedLegacyBot('legacy-one-112233', 'Legacy One', 'Profile one.', 'HISTORICAL_FACT_ONE', 'notes.txt', true)
+    const bot2 = await seedLegacyBot('legacy-two-445566', 'Legacy Two', 'Profile two.', 'HISTORICAL_FACT_TWO', 'keep-me.txt', false)
+    // Bot 3 has a missing recorded session file plus an orphan file that must NOT be moved.
+    const bot3Home = path.join(dataDir, 'bots', 'legacy-three-778899')
+    await fs.mkdir(path.join(bot3Home, 'pi'), { recursive: true })
+    await fs.writeFile(path.join(bot3Home, 'pi', 'orphan-only.jsonl'), '{"type":"orphan"}\n', 'utf8')
+    db.insertBot({
+      id: 'legacy-three-778899',
+      name: 'Legacy Three',
+      createdAt: Date.UTC(2026, 11, 20),
+      updatedAt: Date.UTC(2026, 11, 20),
+      profile: 'Profile three.',
+      model: null,
+      reasoningEffort: null,
+      settings: defaultBotSettings(),
+      piSessionFile: 'pi/missing.jsonl',
+      greeted: false,
+      lastMessage: null,
+      lastMessageAt: null,
+      unread: 0,
+    })
+    db.close()
+
+    const server = await startFakeOpenAiServer(() => 'Resumed reply.')
+    const aiSettings: AiSettings = {
+      ...DEFAULT_SETTINGS.ai,
+      providers: [
+        {
+          id: 'standin',
+          name: 'Stand-in',
+          kind: 'custom',
+          enabled: true,
+          api: 'openai-completions',
+          baseUrl: server.url,
+          apiKey: 'test-key',
+          models: [{ id: 'stand-in', name: 'Stand-in', images: false, contextWindow: 128_000 }],
+        },
+      ],
+      defaultModel: { provider: 'standin', id: 'stand-in' },
+      chatModel: null,
+    }
+    const backend = createPiBackend({ agentDir: () => path.join(dataDir, 'agent-runtime'), initialSettings: aiSettings })
+    const settledWaiters: Array<() => void> = []
+    const waitSettled = () => new Promise<void>((resolve) => settledWaiters.push(resolve))
+    const mgr1 = createBotsApi({
+      backend,
+      dataDir: () => dataDir,
+      initialSettings: aiSettings,
+      emitEvent: (event, payload) => {
+        if (event === 'bots:event' && (payload as AppEvents['bots:event']).event.type === 'settled') {
+          for (const done of settledWaiters.splice(0)) done()
+        }
+      },
+    })
+
+    // 1. list() must NOT eagerly migrate any bot.
+    const listed = await mgr1.api.list()
+    expect(listed.bots.find((b) => b.id === 'legacy-one-112233')?.piSessionFile).toBe(bot1.relLegacy)
+    expect(listed.bots.find((b) => b.id === 'legacy-two-445566')?.piSessionFile).toBe(bot2.relLegacy)
+    expect((await fs.readdir(bot1.homeDir)).includes('agents.md')).toBe(true)
+
+    // 2. Opening bot 1 migrates ONLY bot 1, preserves notes.txt + orphan.jsonl, and refreshes AGENTS.md.
+    const opened1 = await mgr1.api.open('legacy-one-112233')
+    expect(opened1.bot.piSessionFile).toBe('chat-history.jsonl')
+    const bot1Entries = await fs.readdir(bot1.homeDir)
+    expect(bot1Entries).toContain('AGENTS.md')
+    expect(bot1Entries).not.toContain('agents.md')
+    expect(bot1Entries).toContain('chat-history.jsonl')
+    expect(bot1Entries).toContain('notes.txt')
+    expect(existsSync(path.join(bot1.homeDir, 'pi', 'orphan.jsonl'))).toBe(true)
+    expect(existsSync(path.join(bot1.homeDir, bot1.relLegacy))).toBe(false)
+    const bot1Agents = await fs.readFile(path.join(bot1.homeDir, 'AGENTS.md'), 'utf8')
+    expect(bot1Agents).toContain('You are "Legacy One", a persistent AI assistant inside opengit.')
+    expect(bot1Agents).toContain(`Your dedicated home folder is ${bot1.homeDir}.`)
+    expect(bot1Agents).toContain('## Chat history')
+    expect(bot1Agents).toContain('chat-history.jsonl')
+    expect(bot1Agents.toLowerCase()).not.toContain('sqlite')
+
+    // Bot 2 remains unmigrated.
+    const bot2AfterBot1 = (await mgr1.api.list()).bots.find((b) => b.id === 'legacy-two-445566')
+    expect(bot2AfterBot1?.piSessionFile).toBe(bot2.relLegacy)
+    expect(existsSync(path.join(bot2.homeDir, bot2.relLegacy))).toBe(true)
+
+    // Prompting bot 1 resumes HISTORICAL_FACT_ONE from chat-history.jsonl.
+    const s1 = waitSettled()
+    await mgr1.api.prompt('legacy-one-112233', 'Continue bot 1')
+    await s1
+    expect(JSON.stringify(server.requests.at(-1))).toContain('HISTORICAL_FACT_ONE')
+
+    // 3. Bot 3 with missing recorded session must NOT move orphan-only.jsonl.
+    await mgr1.api.open('legacy-three-778899')
+    expect(existsSync(path.join(bot3Home, 'chat-history.jsonl'))).toBe(false)
+    expect(existsSync(path.join(bot3Home, 'pi', 'orphan-only.jsonl'))).toBe(true)
+    mgr1.shutdown()
+
+    // 4. Legacy fallback: simulate writeAgentsMd and moveSessionFile failure on bot 2.
+    const mgr2 = createBotsApi({
+      backend,
+      dataDir: () => dataDir,
+      initialSettings: aiSettings,
+      writeAgentsMd: async () => {
+        throw new Error('simulated EACCES')
+      },
+      moveSessionFile: async () => {
+        throw new Error('simulated EXDEV')
+      },
+      emitEvent: (event, payload) => {
+        if (event === 'bots:event' && (payload as AppEvents['bots:event']).event.type === 'settled') {
+          for (const done of settledWaiters.splice(0)) done()
+        }
+      },
+    })
+    closeables.push(() => mgr2.shutdown())
+
+    const s2 = waitSettled()
+    await mgr2.api.prompt('legacy-two-445566', 'Continue bot 2 via fallback')
+    await s2
+    const req2 = JSON.stringify(server.requests.at(-1))
+    expect(req2).toContain('HISTORICAL_FACT_TWO')
+    expect(req2).toContain('Profile two.')
+    expect(existsSync(path.join(bot2.homeDir, bot2.relLegacy))).toBe(true)
+    expect(existsSync(path.join(bot2.homeDir, 'chat-history.jsonl'))).toBe(false)
+    expect(existsSync(path.join(bot2.homeDir, 'keep-me.txt'))).toBe(true)
+  })
+
+  it('prefers chat-history.jsonl and AGENTS.md when both canonical and legacy files coexist', async () => {
+    const dataDir = await makeTempDir('opengit-bot-coexist-')
+    const botId = 'coexist-bot-112233'
+    const homeDir = path.join(dataDir, 'bots', botId)
+    const legacyRel = `pi/2026-12-20T01-02-03-000Z_${botId}.jsonl`
+    await fs.mkdir(path.join(homeDir, 'pi'), { recursive: true })
+    await fs.writeFile(
+      path.join(homeDir, 'AGENTS.md'),
+      `---\nid: ${botId}\nname: Coexist Bot\ncreated: 2026-12-20\n---\n\nYou are "Coexist Bot", a persistent AI assistant inside opengit.\n\n## Profile\n\nCANONICAL_PROFILE_MARKER\n\n## Chat history\n\nYour conversation history is stored in the \`chat-history.jsonl\` file in your home folder.\n`,
+      'utf8',
+    )
+    const makeSession = (marker: string) =>
+      [
+        JSON.stringify({ type: 'session', version: 3, id: botId, timestamp: '2026-12-20T01:02:03.000Z', cwd: homeDir }),
+        JSON.stringify({
+          type: 'message',
+          id: 'u1',
+          parentId: null,
+          timestamp: '2026-12-20T01:02:04.000Z',
+          message: { role: 'user', content: [{ type: 'text', text: marker }], timestamp: 1000 },
+        }),
+      ].join('\n') + '\n'
+    await fs.writeFile(path.join(homeDir, 'chat-history.jsonl'), makeSession('CANONICAL_SESSION_MARKER'), 'utf8')
+    await fs.writeFile(path.join(homeDir, legacyRel), makeSession('LEGACY_SESSION_MARKER'), 'utf8')
+
+    const db = openBotsDb(path.join(dataDir, 'bots.sqlite'))
+    db.insertBot({
+      id: botId,
+      name: 'Coexist Bot',
+      createdAt: Date.UTC(2026, 11, 20),
+      updatedAt: Date.UTC(2026, 11, 20),
+      profile: 'CANONICAL_PROFILE_MARKER',
+      model: null,
+      reasoningEffort: null,
+      settings: defaultBotSettings(),
+      piSessionFile: legacyRel,
+      greeted: true,
+      lastMessage: null,
+      lastMessageAt: null,
+      unread: 0,
+    })
+    db.close()
+
+    const server = await startFakeOpenAiServer(() => 'OK')
+    const aiSettings: AiSettings = {
+      ...DEFAULT_SETTINGS.ai,
+      providers: [
+        {
+          id: 'standin',
+          name: 'Stand-in',
+          kind: 'custom',
+          enabled: true,
+          api: 'openai-completions',
+          baseUrl: server.url,
+          apiKey: 'test-key',
+          models: [{ id: 'stand-in', name: 'Stand-in', images: false, contextWindow: 128_000 }],
+        },
+      ],
+      defaultModel: { provider: 'standin', id: 'stand-in' },
+      chatModel: null,
+    }
+    const backend = createPiBackend({ agentDir: () => path.join(dataDir, 'agent-runtime'), initialSettings: aiSettings })
+    const settledWaiters: Array<() => void> = []
+    const mgr = createBotsApi({
+      backend,
+      dataDir: () => dataDir,
+      initialSettings: aiSettings,
+      emitEvent: (event, payload) => {
+        if (event === 'bots:event' && (payload as AppEvents['bots:event']).event.type === 'settled') {
+          for (const done of settledWaiters.splice(0)) done()
+        }
+      },
+    })
+    closeables.push(() => mgr.shutdown())
+
+    const s1 = new Promise<void>((r) => settledWaiters.push(r))
+    await mgr.api.prompt(botId, 'Which file won?')
+    await s1
+
+    const req = JSON.stringify(server.requests.at(-1))
+    expect(req).toContain('CANONICAL_PROFILE_MARKER')
+    expect(req).toContain('CANONICAL_SESSION_MARKER')
+    expect(req).not.toContain('LEGACY_SESSION_MARKER')
+    expect((await mgr.api.open(botId)).bot.piSessionFile).toBe('chat-history.jsonl')
+    expect(existsSync(path.join(homeDir, legacyRel))).toBe(true)
   })
 })
