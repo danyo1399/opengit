@@ -159,6 +159,14 @@ export function sameStringSet(a: readonly string[], b: readonly string[]): boole
   return true
 }
 
+/** Extract a positive issue number when a search query is just `#123` or `123`, otherwise null. */
+export function issueNumberFromSearch(search: string): number | null {
+  const match = /^#?(\d+)$/.exec(search.trim())
+  if (!match) return null
+  const num = Number(match[1])
+  return Number.isSafeInteger(num) && num > 0 ? num : null
+}
+
 /** Local branches whose name references `issue`'s key or number. */
 export function matchingIssueBranches(branches: readonly Branch[], issue: Pick<Issue, 'number' | 'key'>): Branch[] {
   const key = issue.key?.trim()

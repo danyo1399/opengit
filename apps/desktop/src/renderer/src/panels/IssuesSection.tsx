@@ -631,15 +631,31 @@ export function IssuesSection({ refreshKey = 0 }: { refreshKey?: number } = {}) 
       <>
         {defaultIssues.length === 0 && (
           <div className="og-side__note">
-            {load.issues.length > 0
-              ? load.summary
-                ? 'All matching issues are shown in saved filters.'
-                : 'All issues are shown in saved filters.'
-              : load.summary
-                ? 'No issues match.'
-                : mine
-                  ? 'No issues are assigned to you.'
-                  : 'No open issues.'}
+            {load.issues.length > 0 ? (
+              load.summary ? (
+                'All matching issues are shown in saved filters.'
+              ) : (
+                'All issues are shown in saved filters.'
+              )
+            ) : load.summary && mine ? (
+              <>
+                No matching issues assigned to you.{' '}
+                <button
+                  type="button"
+                  className="og-link"
+                  data-testid="issue-search-all"
+                  onClick={() => void updateSettings({ issuesScope: 'all' })}
+                >
+                  Search all issues
+                </button>
+              </>
+            ) : load.summary ? (
+              'No issues match.'
+            ) : mine ? (
+              'No issues are assigned to you.'
+            ) : (
+              'No open issues.'
+            )}
           </div>
         )}
         {load.unsupported.length > 0 && (
@@ -660,7 +676,17 @@ export function IssuesSection({ refreshKey = 0 }: { refreshKey?: number } = {}) 
           />
         ))}
         {defaultIssues.length > SHOWN && (
-          <button type="button" className="og-side__note og-link" onClick={() => openOnGitHub(load.forge.issuesPage(load.slug))}>
+          <button
+            type="button"
+            className="og-side__note og-link"
+            onClick={() =>
+              openOnGitHub(
+                github && paused.trim()
+                  ? githubFilteredIssuesPage(load.slug, paused, { defaultState: 'all' })
+                  : load.forge.issuesPage(load.slug),
+              )
+            }
+          >
             and {defaultIssues.length - SHOWN} more on {load.forge.words.on}
           </button>
         )}

@@ -186,6 +186,18 @@ describe('issueQuery', () => {
     // The last one wins, and it is one word: `is:issue` and `is:pinned` are searches of their own.
     expect(issueQuery('is:closed is:open is:pinned')).toEqual({ state: 'open', search: 'is:pinned' })
   })
+
+  it('respects defaultState when no explicit state qualifier is provided', () => {
+    expect(issueQuery('button', { defaultState: 'all' })).toEqual({ state: 'all', search: 'button' })
+    expect(issueQuery('label:bug no:assignee', { defaultState: 'all' })).toEqual({
+      state: 'all',
+      search: 'label:bug no:assignee',
+    })
+    expect(issueQuery('is:open button', { defaultState: 'all' })).toEqual({ state: 'open', search: 'button' })
+    expect(issueQuery('state:closed button', { defaultState: 'all' })).toEqual({ state: 'closed', search: 'button' })
+    expect(issueQuery('is:closed state:open', { defaultState: 'all' })).toEqual({ state: 'open', search: '' })
+    expect(issueQuery('')).toEqual({ state: 'open', search: '' })
+  })
 })
 
 describe('branchForIssue', () => {

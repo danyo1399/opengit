@@ -83,6 +83,7 @@ async function fixtureData(f: Fixture): Promise<void> {
     write('issue-closed.json', [theIssue(3, 'The button is grey', { state: 'closed' })]),
     // One read on its own. Its comments are kept apart, as notes the tool hands back under `Notes`.
     write('mr/9.json', mergeRequest(9, 'Answer it properly', { description: 'It does now.' })),
+    write('issue/3.json', theIssue(3, 'The button is grey', { state: 'closed', description: 'Already fixed.' })),
     write('issue/7.json', theIssue(7, 'Nothing works', { author: { username: 'linus' }, assignees: [ada], labels: ['bug'], description: 'It does not work at all.\n\n- [ ] reproduce\n- [ ] then **fix** it' })),
     write('issue/8.json', theIssue(8, 'Add a dark theme', { description: 'Preferably **blue**.' })),
     fs.writeFile(
@@ -117,6 +118,7 @@ function standInScript(f: Fixture, hosts: { host: string; state: string; user?: 
     '  "mr create") echo "__MR9__" ;;',
     '  "issue list")',
     '    case "$*" in',
+    '      *--search*#3*) echo \'[]\' ;;',
     '      *--assignee*) cat "$D/issue-mine.json" ;;',
     '      *--label*) cat "$D/issue-labeled.json" ;;',
     '      *--closed*) cat "$D/issue-closed.json" ;;',
@@ -397,6 +399,14 @@ describe('GitLab issues, through the glab CLI', () => {
     expect(await page.getByTestId('issue-12').count()).toBe(1)
     await filter.fill('status = closed')
     await page.getByTestId('issue-3').waitFor()
+    await filter.fill('#3')
+    await page.getByTestId('issue-3').waitFor()
+    await page.getByTestId('issue-3').click()
+    await page.getByTestId('issue-view').waitFor()
+    expect(await page.getByTestId('issue-key').innerText()).toBe('#3')
+    expect(await page.getByTestId('issue-title').innerText()).toBe('The button is grey')
+    expect(await page.getByTestId('issue-state').innerText()).toBe('Closed')
+    await page.getByTestId('close-view').click()
     await filter.fill('')
 
     // Opened where the graph was: its state, who opened it, its labels, its text, and the comments under it.
@@ -437,8 +447,9 @@ describe('GitLab issues, through the glab CLI', () => {
 
     const log = await asked(fixture)
     expect(log).toContain(`glab issue list --repo ${ADDRESS} --output json --per-page 50 --assignee @me`)
-    expect(log).toContain(`glab issue list --repo ${ADDRESS} --output json --per-page 50 --label enhancement`)
+    expect(log).toContain(`glab issue list --repo ${ADDRESS} --output json --per-page 50 --all --label enhancement`)
     expect(log).toContain(`glab issue list --repo ${ADDRESS} --output json --per-page 50 --closed`)
+    expect(log).toContain(`glab issue view 3 --repo ${ADDRESS} --comments --output json`)
     expect(log).toContain(`glab issue view 7 --repo ${ADDRESS} --comments --output json`)
     expect(log).toContain(`glab issue note 7 --repo ${ADDRESS} --message Same here.`)
     expect(log).toContain(`glab issue close 7 --repo ${ADDRESS}`)

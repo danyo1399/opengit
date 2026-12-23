@@ -165,6 +165,9 @@ case "$1 $2" in
   'pr view') cat "$D/pull-request-9.json" ;;
   'issue list')
     case "$*" in
+      *--search*nomatch*) echo '[]' ;;
+      *--search*button*) cat "$D/closed.json" ;;
+      *--search*#3*) echo '[]' ;;
       *--assignee*) cat "$D/issues.json" ;;
       *--state=closed*) cat "$D/closed.json" ;;
       *--search*) cat "$D/matching-issue.json" ;;
@@ -945,10 +948,71 @@ describe('GitHub issues, read and worked on through the gh CLI', () => {
     const log = await fs.readFile(fixture.path('gh.log'), 'utf8')
     expect(log).toContain('gh issue list --repo octocat/demo --state=open --limit 50 --assignee @me --json number,title,state,stateReason,author,url,createdAt,updatedAt,labels,assignees')
     expect(log).toContain('gh issue list --repo octocat/demo --state=open --limit 50 --json number,title,state,stateReason')
-    expect(log).toContain('--state=open --limit 50 --search label:enhancement no:assignee --json')
+    expect(log).toContain('--state=all --limit 50 --search label:enhancement no:assignee --json')
     expect(log).toContain('gh issue list --repo octocat/demo --state=closed --limit 50 --json')
     expect(log).not.toContain('is:closed')
     expect(log).toContain('gh issue view 7 --repo octocat/demo --json body,comments,number,title,state,stateReason')
+  })
+
+  test('searches closed issues without a state qualifier, supports direct #N lookup, explicit state/assignee overrides, and broadening scope', async () => {
+    const fixture = await repository()
+    await fs.writeFile(
+      fixture.path('issue-3.json'),
+      JSON.stringify({ ...CLOSED_ISSUES[0], body: 'Fixed long ago.', comments: [] }),
+    )
+    app = await launchApp({ openPath: fixture.dir, path: fixture.path('bin') })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await ensureSectionOpen(page, 'issues')
+    await page.getByTestId('issue-7').waitFor()
+
+    const filter = page.getByTestId('issue-filter')
+
+    // 1. Direct lookup by #3 while on Assigned to me finds and opens the closed issue in-app.
+    await filter.fill('#3')
+    const closedByNumber = page.getByTestId('issue-3')
+    await closedByNumber.waitFor()
+    expect(await closedByNumber.innerText()).toContain('The button is grey')
+    expect(await closedByNumber.innerText()).toContain('Closed')
+    await closedByNumber.click()
+    await page.getByTestId('issue-view').waitFor()
+    expect(await page.getByTestId('issue-key').innerText()).toBe('#3')
+    expect(await page.getByTestId('issue-state').innerText()).toBe('Closed')
+    await page.getByTestId('close-view').click()
+
+    // 2. Empty search under Assigned to me offers one-click switch to All.
+    await filter.fill('nomatch')
+    await page.getByTestId('issue-search-all').waitFor()
+    await page.getByTestId('issue-search-all').click()
+    const allRadio = issues(page).getByRole('radio', { name: 'All', exact: true })
+    await expect.poll(() => allRadio.getAttribute('aria-checked')).toBe('true')
+    await page.getByText('No issues match.').waitFor()
+
+    // 3. Keyword search without is:closed queries all states and opens a matching closed issue.
+    await filter.fill('button')
+    await page.getByTestId('issue-3').waitFor()
+    await page.getByTestId('issue-3').click()
+    await page.getByTestId('issue-view').waitFor()
+    expect(await page.getByTestId('issue-key').innerText()).toBe('#3')
+    expect(await page.getByTestId('issue-state').innerText()).toBe('Closed')
+    await page.getByTestId('close-view').click()
+
+    // 4. Explicit is:open overrides default all-state search.
+    await filter.fill('is:open label:enhancement')
+    await page.getByTestId('issue-9').waitFor()
+
+    // 5. Explicit assignee: overrides Assigned to me.
+    await issues(page).getByRole('radio', { name: 'Assigned to me', exact: true }).click()
+    await filter.fill('assignee:guy')
+    await page.getByTestId('issue-9').waitFor()
+
+    const log = await fs.readFile(fixture.path('gh.log'), 'utf8')
+    expect(log).toContain('gh issue view 3 --repo octocat/demo --json')
+    expect(log).toContain('gh issue list --repo octocat/demo --state=all --limit 50 --assignee @me --search nomatch --json')
+    expect(log).toContain('gh issue list --repo octocat/demo --state=all --limit 50 --search nomatch --json')
+    expect(log).toContain('gh issue list --repo octocat/demo --state=all --limit 50 --search button --json')
+    expect(log).toContain('gh issue list --repo octocat/demo --state=open --limit 50 --search label:enhancement --json')
+    expect(log).toContain('gh issue list --repo octocat/demo --state=all --limit 50 --search assignee:guy --json')
   })
 
   test('persists the issues scope selection across tab switches and restarts within the active profile', async () => {

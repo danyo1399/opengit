@@ -122,6 +122,39 @@ describe('mergeRequestQuery', () => {
       '50',
     ])
   })
+
+  it('supports defaultState override for issue searches', () => {
+    expect(mergeRequestQuery('button', 'issue', { defaultState: 'all' })).toEqual({
+      state: 'all',
+      args: [],
+      search: 'button',
+      unsupported: [],
+    })
+    expect(mergeRequestQuery('Label = bug', 'issue', { defaultState: 'all' })).toEqual({
+      state: 'all',
+      args: ['--label', 'bug'],
+      search: '',
+      unsupported: [],
+    })
+    expect(mergeRequestQuery('status = opened button', 'issue', { defaultState: 'all' })).toEqual({
+      state: 'opened',
+      args: [],
+      search: 'button',
+      unsupported: [],
+    })
+    expect(mergeRequestQuery('status = closed button', 'issue', { defaultState: 'all' })).toEqual({
+      state: 'closed',
+      args: [],
+      search: 'button',
+      unsupported: [],
+    })
+    expect(mergeRequestQuery('button', 'issue')).toEqual({
+      state: 'opened',
+      args: [],
+      search: 'button',
+      unsupported: [],
+    })
+  })
 })
 
 describe('what glab answers', () => {

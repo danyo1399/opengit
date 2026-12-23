@@ -12,7 +12,7 @@ import {
   validateGitHubIssueFilterQuery,
 } from '../src/shared/githubIssueFilters'
 import { createGitHubIssueFilterStore, GITHUB_ISSUE_FILTERS_FILE } from '../src/main/githubIssueFilters'
-import { filterDefaultIssues, type SavedIssueGroupLoad } from '../src/renderer/src/util/issues'
+import { filterDefaultIssues, issueNumberFromSearch, type SavedIssueGroupLoad } from '../src/renderer/src/util/issues'
 import type { Issue } from '../src/shared/types'
 
 const tempDirs: string[] = []
@@ -137,6 +137,25 @@ describe('issueQuery translation and GitHub web URL', () => {
     expect(githubFilteredIssuesPage('ghe.example.com/octocat/demo', 'state:all')).toBe(
       'https://ghe.example.com/octocat/demo/issues?q=is%3Aissue',
     )
+    expect(githubFilteredIssuesPage('octocat/demo', 'button', { defaultState: 'all' })).toBe(
+      'https://github.com/octocat/demo/issues?q=is%3Aissue%20button',
+    )
+    expect(githubFilteredIssuesPage('octocat/demo', 'is:open button', { defaultState: 'all' })).toBe(
+      'https://github.com/octocat/demo/issues?q=is%3Aissue%20is%3Aopen%20button',
+    )
+  })
+})
+
+describe('issueNumberFromSearch', () => {
+  it('extracts positive safe integer issue numbers with optional leading #', () => {
+    expect(issueNumberFromSearch('42')).toBe(42)
+    expect(issueNumberFromSearch('#42')).toBe(42)
+    expect(issueNumberFromSearch('  #3  ')).toBe(3)
+    expect(issueNumberFromSearch('0')).toBeNull()
+    expect(issueNumberFromSearch('#0')).toBeNull()
+    expect(issueNumberFromSearch('42 bug')).toBeNull()
+    expect(issueNumberFromSearch('label:bug')).toBeNull()
+    expect(issueNumberFromSearch('')).toBeNull()
   })
 })
 

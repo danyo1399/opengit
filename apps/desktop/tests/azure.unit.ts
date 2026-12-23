@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { azurePullRequestPage, azureRepo, azureSlug, azureWorkItemPage, pullRequestListArgs, pullRequestQuery, workItemQuery } from '../src/shared/azure'
+import { azurePullRequestPage, azureRepo, azureSlug, azureWorkItemPage, parseAzureIssueFilter, pullRequestListArgs, pullRequestQuery, workItemQuery } from '../src/shared/azure'
 import { decodeEntities, htmlToMarkdown } from '../src/shared/html'
 import { parseSignedIn, parseWorkItemComments, statesOf, statesToMoveTo, toIssue, toIssueDetails, toPullRequest, azureFailure, workItemUpdateArgs } from '../src/main/azure'
 
@@ -106,9 +106,16 @@ describe('workItemQuery', () => {
     expect(workItemQuery({ filter: '', mine: false }, 'Fabrikam')).toBe(`${columns} WHERE [System.TeamProject] = 'Fabrikam' AND ${open} ${order}`)
   })
 
-  it('looks for every other word of the filter in titles, and for a state when one is named', () => {
-    expect(workItemQuery({ filter: 'login fails', mine: false }, 'Fabrikam')).toBe(`${columns} WHERE [System.TeamProject] = 'Fabrikam' AND [System.Title] CONTAINS 'login' AND [System.Title] CONTAINS 'fails' AND ${open} ${order}`)
+  it('looks for every other word of the filter in titles across all states, and for a state when one is named', () => {
+    expect(workItemQuery({ filter: 'login fails', mine: false }, 'Fabrikam')).toBe(`${columns} WHERE [System.TeamProject] = 'Fabrikam' AND [System.Title] CONTAINS 'login' AND [System.Title] CONTAINS 'fails' ${order}`)
     expect(workItemQuery({ filter: 'state=Done', mine: true }, 'Fabrikam')).toBe(`${columns} WHERE [System.TeamProject] = 'Fabrikam' AND [System.AssignedTo] = @me AND [System.State] = 'Done' ${order}`)
+  })
+
+  it('parses raw WIQL, state filter, and title search terms', () => {
+    expect(parseAzureIssueFilter('')).toEqual({ isWiql: false, state: '', terms: [] })
+    expect(parseAzureIssueFilter('login state=Done fails')).toEqual({ isWiql: false, state: 'Done', terms: ['login', 'fails'] })
+    expect(parseAzureIssueFilter('state=Active state:Closed')).toEqual({ isWiql: false, state: 'Closed', terms: [] })
+    expect(parseAzureIssueFilter('  SELECT [System.Id] FROM WorkItems')).toEqual({ isWiql: true, state: '', terms: [] })
   })
 
   it("doubles a quote inside a name, as WIQL asks, and leaves a query of the user's own as it is", () => {

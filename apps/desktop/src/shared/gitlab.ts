@@ -142,8 +142,12 @@ function tokenAt(filter: string, at: number): Token {
  * What GitLab's lists filter by but the tool has no option for is named in
  * `unsupported`, to be said so in the panel rather than dropped without a word.
  */
-export function mergeRequestQuery(filter: string, kind: 'mr' | 'issue'): GitLabQuery {
-  const query: GitLabQuery = { state: 'opened', args: [], search: '', unsupported: [] }
+export function mergeRequestQuery(
+  filter: string,
+  kind: 'mr' | 'issue',
+  options?: { defaultState?: MergeRequestState },
+): GitLabQuery {
+  const query: GitLabQuery = { state: options?.defaultState ?? 'opened', args: [], search: '', unsupported: [] }
   const words: string[] = []
   const cannot = (title: string): void => {
     if (!query.unsupported.includes(title)) query.unsupported.push(title)

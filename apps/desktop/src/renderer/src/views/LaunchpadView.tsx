@@ -216,12 +216,12 @@ function RepoTile({ card }: { card: RepoCard }) {
 
 function scopeQueryForForge(kind: 'github' | 'gitlab' | 'azure', scope: Exclude<IssueScope, 'mine'>): string {
   if (kind === 'github') {
-    if (scope === 'created') return 'author:@me'
+    if (scope === 'created') return 'is:open author:@me'
     if (scope === 'closed') return 'is:closed'
     return ''
   }
   if (kind === 'gitlab') {
-    if (scope === 'created') return 'author = @me'
+    if (scope === 'created') return 'status = opened author = @me'
     if (scope === 'closed') return 'status = closed'
     return ''
   }

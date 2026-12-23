@@ -98,6 +98,7 @@ async function fixtureData(f: Fixture): Promise<void> {
     write('wi-open.json', [workItem(7, 'Nothing works', { 'System.Tags': 'client; sample', 'System.CreatedBy': linus }), workItem(12, 'Add a login screen', { 'System.AssignedTo': null, 'System.CreatedBy': linus })]),
     write('wi-login.json', [workItem(12, 'Add a login screen', { 'System.AssignedTo': null, 'System.CreatedBy': linus })]),
     write('wi-done.json', [workItem(3, 'The button is grey', { 'System.State': 'Done', 'System.AssignedTo': null, 'System.CreatedBy': linus })]),
+    write('wi/3.json', workItem(3, 'The button is grey', { 'System.State': 'Done', 'System.AssignedTo': null, 'System.CreatedBy': linus, 'System.Description': '<p>Done.</p>' })),
     write('wi-created.json', workItem(8, 'Add a dark theme', { 'System.AssignedTo': null, 'System.Description': 'Preferably **blue**.' })),
     // The same one, read again once it is opened.
     write('wi/8.json', workItem(8, 'Add a dark theme', { 'System.AssignedTo': null, 'System.Description': 'Preferably **blue**.' })),
@@ -162,6 +163,7 @@ async function standIn(f: Fixture, refusal?: { text: string; code: number }): Pr
     '  "repos pr create") cat "$D/pr-created.json" ;;',
     '  "boards query --wiql")',
     '    case "$*" in',
+    "      *\"CONTAINS '#3'\"*) echo '[]' ;;",
     "      *\"= 'Done'\"*) cat \"$D/wi-done.json\" ;;",
     '      *"CONTAINS \'login\'"*) cat "$D/wi-login.json" ;;',
     '      *@me*) cat "$D/wi-mine.json" ;;',
@@ -305,6 +307,14 @@ describe('Azure DevOps pull requests and work items, through the az CLI', () => 
     expect(await page.getByTestId('issue-12').count()).toBe(1)
     await filter.fill('state = Done')
     await page.getByTestId('issue-3').waitFor()
+    await filter.fill('#3')
+    await page.getByTestId('issue-3').waitFor()
+    await page.getByTestId('issue-3').click()
+    await page.getByTestId('issue-view').waitFor()
+    expect(await page.getByTestId('issue-key').innerText()).toBe('#3')
+    expect(await page.getByTestId('issue-title').innerText()).toBe('The button is grey')
+    expect(await page.getByTestId('issue-state').innerText()).toBe('Closed')
+    await page.getByTestId('close-view').click()
     await filter.fill('')
 
     // Opened where the graph was: its state, who opened it, its tags, its description read from HTML, and the discussion under it.
@@ -352,8 +362,9 @@ describe('Azure DevOps pull requests and work items, through the az CLI', () => 
     const log = await asked(fixture)
     expect(log).toContain(`az boards query --wiql ${columns} WHERE [System.TeamProject] = 'Fabrikam' AND [System.AssignedTo] = @me AND ${open} ${order} ${tail}`)
     expect(log).toContain(`az boards query --wiql ${columns} WHERE [System.TeamProject] = 'Fabrikam' AND ${open} ${order} ${tail}`)
-    expect(log).toContain(`AND [System.Title] CONTAINS 'login' AND ${open} ${order} ${tail}`)
+    expect(log).toContain(`AND [System.Title] CONTAINS 'login' ${order} ${tail}`)
     expect(log).toContain(`az boards query --wiql ${columns} WHERE [System.TeamProject] = 'Fabrikam' AND [System.State] = 'Done' ${order} ${tail}`)
+    expect(log).toContain('az boards work-item show --id 3 --org https://dev.azure.com/acme --output json')
     expect(log).toContain('az boards work-item show --id 7 --org https://dev.azure.com/acme --output json')
     expect(log).toContain(
       'az devops invoke --org https://dev.azure.com/acme --area wit --resource comments --route-parameters project=Fabrikam workItemId=7 --query-parameters order=asc $top=200 --api-version 7.2-preview.4 --output json',

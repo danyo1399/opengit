@@ -10,8 +10,9 @@ import { api } from '@renderer/api/client'
 import type { CreateIssueInput, CreatePullRequestInput, ForgeConnection, Issue, IssueDetails, IssueEditOptions, PullRequest, UpdateIssueInput } from '@shared/types'
 import { githubPage, issueQuery, pullRequestQuery } from '@shared/github'
 import type { IssueProviderKind } from '@shared/issueTriage'
-import { gitlabPage, mergeRequestQuery } from '@shared/gitlab'
-import { pullRequestQuery as azurePullRequestQuery } from '@shared/azure'
+import { gitlabPage, mergeRequestQuery, type GitLabQuery } from '@shared/gitlab'
+import { parseAzureIssueFilter, pullRequestQuery as azurePullRequestQuery } from '@shared/azure'
+import { issueNumberFromSearch } from '@renderer/util/issues'
 
 /** What is listed of a repository, and how the listing was narrowed. */
 export interface Listed<T> {
@@ -103,7 +104,7 @@ const GITHUB: ForgeApi = {
     created: (number) => `Pull request #${number} created`,
     refresh: 'Refresh pull requests',
     filter: 'Filter: author:me, label:bug, is:merged…',
-    issueFilter: 'Filter: label:bug, assignee:@me, is:closed…',
+    issueFilter: 'Search issues (#123, label:bug, is:closed…)',
     on: 'GitHub',
     looking: 'Looking up pull requests…',
     none: 'No open pull requests.',
@@ -123,8 +124,20 @@ const GITHUB: ForgeApi = {
   issuesPage: (slug) => githubPage(slug, 'issues'),
   listIssuesAcross: (paths) => api.github.listIssuesAcross(paths),
   async listIssues(path, filter, mine) {
-    const { state, search } = issueQuery(filter)
-    return { items: await api.github.listIssues(path, { state, search, mine }), state, summary: [search, state !== 'open' ? state : ''].filter(Boolean).join(' '), unsupported: [] }
+    const typed = filter.trim()
+    const { state, search } = issueQuery(filter, typed ? { defaultState: 'all' } : undefined)
+    const effectiveMine = mine && !/(?:^|\s)(?:-?assignee:|no:assignee\b)/i.test(search)
+    const directNumber = issueNumberFromSearch(search)
+    const [listed, direct] = await Promise.all([
+      api.github.listIssues(path, { state, search, mine: effectiveMine }),
+      directNumber !== null ? api.github.viewIssue(path, directNumber).catch(() => null) : Promise.resolve(null),
+    ])
+    const items =
+      direct && (state === 'all' || direct.state === state)
+        ? [direct, ...listed.filter((item) => item.number !== direct.number)]
+        : listed
+    const summary = !typed ? '' : search ? [search, state !== 'all' ? state : ''].filter(Boolean).join(' ') : state
+    return { items, state, summary, unsupported: [] }
   },
   viewIssue: (path, number) => api.github.viewIssue(path, number),
   commentOnIssue: (path, number, body) => api.github.commentOnIssue(path, number, body),
@@ -163,7 +176,7 @@ const GITLAB: ForgeApi = {
     created: (number) => `Merge request #${number} created`,
     refresh: 'Refresh merge requests',
     filter: 'Filter: label = bug, assignee = @me, status = merged…',
-    issueFilter: 'Filter: label = bug, assignee = @me, status = closed…',
+    issueFilter: 'Search issues (#123, label = bug, status = closed…)',
     on: 'GitLab',
     looking: 'Looking up merge requests…',
     none: 'No open merge requests.',
@@ -183,8 +196,22 @@ const GITLAB: ForgeApi = {
   issuesPage: (slug) => gitlabPage(slug, 'issues'),
   listIssuesAcross: (paths) => api.gitlab.listIssuesAcross(paths),
   async listIssues(path, filter, mine) {
-    const query = mergeRequestQuery(mine ? `assignee = @me ${filter}` : filter, 'issue')
-    return { items: await api.gitlab.listIssues(path, query), state: query.state, summary: summaryOf(filter, query), unsupported: query.unsupported }
+    const typed = filter.trim()
+    const base = mergeRequestQuery(filter, 'issue', typed ? { defaultState: 'all' } : undefined)
+    const hasAssignee = base.args.includes('--assignee') || base.args.includes('--not-assignee')
+    const query: GitLabQuery = mine && !hasAssignee ? { ...base, args: ['--assignee', '@me', ...base.args] } : base
+    const directNumber = base.args.length === 0 ? issueNumberFromSearch(base.search) : null
+    const [listed, direct] = await Promise.all([
+      api.gitlab.listIssues(path, query),
+      directNumber !== null ? api.gitlab.viewIssue(path, directNumber).catch(() => null) : Promise.resolve(null),
+    ])
+    const matchesState = (item: Issue) =>
+      query.state === 'all' || (query.state === 'opened' ? item.state === 'open' : item.state === 'closed')
+    const items =
+      direct && matchesState(direct)
+        ? [direct, ...listed.filter((item) => item.number !== direct.number)]
+        : listed
+    return { items, state: query.state, summary: summaryOf(filter, query), unsupported: query.unsupported }
   },
   viewIssue: (path, number) => api.gitlab.viewIssue(path, number),
   commentOnIssue: (path, number, body) => api.gitlab.commentOnIssue(path, number, body),
@@ -208,7 +235,7 @@ const AZURE: ForgeApi = {
     created: (number) => `Pull request #${number} created`,
     refresh: 'Refresh pull requests',
     filter: 'Filter: words, status=completed, source=dev, target=main…',
-    issueFilter: 'Filter: words in the title, state=Done, or a WIQL query…',
+    issueFilter: 'Search work items (#123, state=Done, or WIQL…)',
     on: 'Azure DevOps',
     looking: 'Looking up pull requests…',
     none: 'No active pull requests.',
@@ -228,8 +255,17 @@ const AZURE: ForgeApi = {
   issuesPage: (slug) => `https://${slug.slice(0, slug.indexOf('/_git/'))}/_workitems`,
   listIssuesAcross: (paths) => api.azure.listIssuesAcross(paths),
   async listIssues(path, filter, mine) {
-    const query = { filter, mine }
-    return { items: await api.azure.listIssues(path, query), state: 'open', summary: filter.trim() || (mine ? '' : 'all'), unsupported: [] }
+    const parsed = parseAzureIssueFilter(filter)
+    const directNumber = !parsed.isWiql && parsed.terms.length === 1 ? issueNumberFromSearch(parsed.terms[0]) : null
+    const [listed, direct] = await Promise.all([
+      api.azure.listIssues(path, { filter, mine }),
+      directNumber !== null ? api.azure.viewIssue(path, directNumber).catch(() => null) : Promise.resolve(null),
+    ])
+    const items =
+      direct && (!parsed.state || (direct.statusName ?? '').toLowerCase() === parsed.state.toLowerCase())
+        ? [direct, ...listed.filter((item) => item.number !== direct.number)]
+        : listed
+    return { items, state: parsed.state || (filter.trim() ? 'all' : 'open'), summary: filter.trim() || (mine ? '' : 'all'), unsupported: [] }
   },
   viewIssue: (path, number) => api.azure.viewIssue(path, number),
   commentOnIssue: (path, number, body) => api.azure.commentOnIssue(path, number, body),

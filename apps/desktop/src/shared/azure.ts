@@ -221,23 +221,44 @@ export const WORK_ITEM_FIELD_NAMES: readonly string[] = WORK_ITEM_COLUMNS.map((c
 const DONE = ['Closed', 'Done', 'Removed', 'Completed']
 export const isWorkItemClosed = (state: unknown): boolean => typeof state === 'string' && DONE.includes(state)
 
-/**
- * The WIQL a list of work items is asked for: the project's open ones, those
- * assigned to the signed-in user when asked, with titles holding every other
- * word of the filter; `state=Done` names the state to list instead of the open
- * ones. A filter that starts with SELECT is a query of the user's own, used as
- * it stands.
- */
-export function workItemQuery(query: AzureIssueQuery, project: string): string {
-  if (/^\s*select\b/i.test(query.filter)) return query.filter.trim()
-  const conditions = [`[System.TeamProject] = ${quoted(project)}`]
-  if (query.mine) conditions.push('[System.AssignedTo] = @me')
+export interface ParsedAzureIssueFilter {
+  isWiql: boolean
+  state: string
+  terms: string[]
+}
+
+/** Split an Azure DevOps work item filter into raw WIQL vs. optional `state=` and title search terms. */
+export function parseAzureIssueFilter(filter: string): ParsedAzureIssueFilter {
+  if (/^\s*select\b/i.test(filter)) return { isWiql: true, state: '', terms: [] }
   let state = ''
-  for (const word of wordsOf(namedFilters(query.filter, 'state'))) {
+  const terms: string[] = []
+  for (const word of wordsOf(namedFilters(filter, 'state'))) {
     const found = /^state[:=](.+)/i.exec(word)
     if (found) state = found[1]
-    else conditions.push(`[System.Title] CONTAINS ${quoted(word)}`)
+    else terms.push(word)
   }
-  conditions.push(state ? `[System.State] = ${quoted(state)}` : DONE.map((name) => `[System.State] <> ${quoted(name)}`).join(' AND '))
+  return { isWiql: false, state, terms }
+}
+
+/**
+ * The WIQL a list of work items is asked for: the project's open ones when
+ * unfiltered, those assigned to the signed-in user when asked, and titles
+ * holding every other word of the filter. Search terms without an explicit
+ * `state=Done` search across both open and closed work items; a filter that
+ * starts with SELECT is a query of the user's own, used as it stands.
+ */
+export function workItemQuery(query: AzureIssueQuery, project: string): string {
+  const parsed = parseAzureIssueFilter(query.filter)
+  if (parsed.isWiql) return query.filter.trim()
+  const conditions = [`[System.TeamProject] = ${quoted(project)}`]
+  if (query.mine) conditions.push('[System.AssignedTo] = @me')
+  for (const word of parsed.terms) {
+    conditions.push(`[System.Title] CONTAINS ${quoted(word)}`)
+  }
+  if (parsed.state) {
+    conditions.push(`[System.State] = ${quoted(parsed.state)}`)
+  } else if (parsed.terms.length === 0) {
+    conditions.push(DONE.map((name) => `[System.State] <> ${quoted(name)}`).join(' AND '))
+  }
   return `SELECT ${WORK_ITEM_COLUMNS.join(', ')} FROM WorkItems WHERE ${conditions.join(' AND ')} ORDER BY [System.ChangedDate] DESC`
 }

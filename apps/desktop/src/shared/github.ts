@@ -107,8 +107,11 @@ function formatLabelValue(raw: string): string {
  * `-` to leave out) as well as saved-filter syntax aliases (`state:`, `creator:`,
  * `mentioned:`, `assignee:none`, `labels:a,b`, `since:`, `sort:` + `direction:`).
  */
-export function issueQuery(filter: string): { state: IssueState; search: string } {
-  let state: IssueState = 'open'
+export function issueQuery(
+  filter: string,
+  options?: { defaultState?: IssueState },
+): { state: IssueState; search: string } {
+  let state: IssueState = options?.defaultState ?? 'open'
   let sortField: string | null = null
   let direction: 'asc' | 'desc' | null = null
 
@@ -184,8 +187,12 @@ export function issueQuery(filter: string): { state: IssueState; search: string 
 }
 
 /** GitHub web URL for the issues list with the given filter query pre-applied. */
-export function githubFilteredIssuesPage(slug: string, filter: string): string {
-  const { state, search } = issueQuery(filter)
+export function githubFilteredIssuesPage(
+  slug: string,
+  filter: string,
+  options?: { defaultState?: IssueState },
+): string {
+  const { state, search } = issueQuery(filter, options)
   const base = githubPage(slug, 'issues')
   if (state === 'open' && !search) return base
   const query = ['is:issue', state === 'all' ? '' : `is:${state}`, search].filter(Boolean).join(' ')
