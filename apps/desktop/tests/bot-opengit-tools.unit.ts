@@ -170,8 +170,19 @@ function makeGitHubStub(connected = true): NonNullable<CreateOpenGitBotToolsOpti
       state.issue = { ...state.issue, comments: [...state.issue.comments, { author: 'ada', createdAt: Date.now(), body, url: '' }] }
       return state.issue
     }),
-    updateIssue: vi.fn(async (_repo, _number, input) => {
-      state.issue = { ...state.issue, ...(input.labels ? { labels: input.labels } : {}) }
+    setIssueState: vi.fn(async (_repo, number, nextState) => {
+      state.issue = { ...state.issue, number, state: nextState }
+      return state.issue
+    }),
+    updateIssue: vi.fn(async (_repo, number, input) => {
+      state.issue = {
+        ...state.issue,
+        number,
+        ...(input.title !== undefined ? { title: input.title } : {}),
+        ...(input.body !== undefined ? { body: input.body } : {}),
+        ...(input.labels !== undefined ? { labels: input.labels } : {}),
+        ...(input.assignees !== undefined ? { assignees: input.assignees } : {}),
+      }
       return state.issue
     }),
     viewPullRequest: vi.fn(async () => state.pr),
@@ -183,26 +194,50 @@ function makeGitHubStub(connected = true): NonNullable<CreateOpenGitBotToolsOpti
 }
 
 function makeGitLabStub(slug: string | null = 'https://gitlab.com/acme/demo', ready = true): NonNullable<CreateOpenGitBotToolsOptions['gitlab']> {
-  const issue = makeIssue({ number: 4, title: 'GitLab issue', labels: ['backend'] })
+  let issue = makeIssue({ number: 4, title: 'GitLab issue', labels: ['backend'], assignees: ['grace'] })
   return {
     connection: vi.fn(async () => ({ ready: Boolean(slug && ready), reason: slug ? 'Sign in to GitLab.' : 'Not GitLab.', slug, login: ready ? 'ada' : '' })),
     listIssues: vi.fn(async () => [issue]),
     viewIssue: vi.fn(async (_repo, number) => ({ ...issue, number })),
     createIssue: vi.fn(async (_repo, input) => makeIssue({ number: 5, title: input.title, body: input.body, labels: input.labels ?? [] })),
     commentOnIssue: vi.fn(async (_repo, number, body) => makeIssue({ number, comments: [{ author: 'ada', createdAt: Date.now(), body, url: '' }] })),
-    updateIssue: vi.fn(async (_repo, number, input) => makeIssue({ number, labels: input.labels ?? [] })),
+    setIssueState: vi.fn(async (_repo, number, nextState) => {
+      issue = { ...issue, number, state: nextState === 'opened' ? 'open' : 'closed' }
+      return issue
+    }),
+    updateIssue: vi.fn(async (_repo, number, input) => {
+      issue = {
+        ...issue,
+        number,
+        ...(input.title !== undefined ? { title: input.title } : {}),
+        ...(input.body !== undefined ? { body: input.body } : {}),
+        ...(input.labels !== undefined ? { labels: input.labels } : {}),
+        ...(input.assignees !== undefined ? { assignees: input.assignees } : {}),
+      }
+      return issue
+    }),
   }
 }
 
 function makeAzureStub(slug: string | null = 'dev.azure.com/acme/Proj/_git/demo', ready = true): NonNullable<CreateOpenGitBotToolsOptions['azure']> {
-  const issue = makeIssue({ number: 21, title: 'Azure work item', statusName: 'Active', labels: ['ops'] })
+  let issue = makeIssue({ number: 21, title: 'Azure work item', statusName: 'Active', labels: ['ops'], assignees: ['alex'] })
   return {
     connection: vi.fn(async () => ({ ready: Boolean(slug && ready), reason: slug ? 'Sign in to Azure.' : 'Not Azure.', slug, login: ready ? 'ada' : '' })),
     listIssues: vi.fn(async () => [issue]),
     viewIssue: vi.fn(async (_repo, number) => ({ ...issue, number })),
     createIssue: vi.fn(async (_repo, input) => makeIssue({ number: 22, title: input.title, body: input.body })),
     commentOnIssue: vi.fn(async (_repo, number, body) => makeIssue({ number, comments: [{ author: 'ada', createdAt: Date.now(), body, url: '' }] })),
-    updateIssue: vi.fn(async (_repo, number, input) => makeIssue({ number, labels: input.labels ?? [] })),
+    updateIssue: vi.fn(async (_repo, number, input) => {
+      issue = {
+        ...issue,
+        number,
+        ...(input.title !== undefined ? { title: input.title } : {}),
+        ...(input.body !== undefined ? { body: input.body } : {}),
+        ...(input.labels !== undefined ? { labels: input.labels } : {}),
+        ...(input.assignees !== undefined ? { assignees: input.assignees.slice(0, 1) } : {}),
+      }
+      return issue
+    }),
   }
 }
 
@@ -786,5 +821,209 @@ describe('opengit-action tools, identity attribution, and activity audit', () =>
     expect(last.ok).toBe(false)
     expect(last.repoPath).toBe(path.normalize(dir))
     expect(last.error).toContain('Editor exploded')
+  })
+
+  it('applies PATCH updates on GitHub without mutating omitted fields and records truncated audit diffs', async () => {
+    const { dir } = await createTestRepo()
+    const repos = new RepoManager(() => undefined)
+    const git = createGitApi({ repos, onProgress: () => undefined })
+    const github = makeGitHubStub(true)
+    const registry = new BotToolRegistry()
+    registerOpenGitBotTools(registry, { repos, git, app: makeStubApp(), github })
+    const ctx = makeCtx({ botId: 'editor-bot', botName: 'Triage Bot' })
+
+    // 1. Title-only patch calls updateIssue only.
+    const titleRes = await registry.executeTool('update_issue', { repoPath: dir, issue: 7, title: 'Renamed issue' }, ctx)
+    expect(titleRes.isError).toBeFalsy()
+    expect(github.updateIssue).toHaveBeenLastCalledWith(dir, 7, { title: 'Renamed issue' })
+    expect(github.setIssueState).not.toHaveBeenCalled()
+    expect(titleRes.text).toContain('Updated github issue #7 (title): Renamed issue')
+
+    // 2. Empty body clears description without calling setIssueState.
+    const bodyClear = await registry.executeTool('update_issue', { repoPath: dir, issue: '#7', body: '' }, ctx)
+    expect(bodyClear.isError).toBeFalsy()
+    expect(github.updateIssue).toHaveBeenLastCalledWith(dir, 7, { body: '' })
+    expect(github.setIssueState).not.toHaveBeenCalled()
+    expect(github.state.issue.body).toBe('')
+
+    // 3. Assignees patch deduplicates and allows empty array to clear.
+    const assignRes = await registry.executeTool(
+      'update_issue',
+      { repoPath: dir, issue: 7, assignees: [' bob ', 'BOB', 'carol', ''] },
+      ctx,
+    )
+    expect(assignRes.isError).toBeFalsy()
+    expect(github.updateIssue).toHaveBeenLastCalledWith(dir, 7, { assignees: ['bob', 'carol'] })
+    expect(github.setIssueState).not.toHaveBeenCalled()
+
+    const clearAssignees = await registry.executeTool('update_issue', { repoPath: dir, issue: 7, assignees: [] }, ctx)
+    expect(clearAssignees.isError).toBeFalsy()
+    expect(github.updateIssue).toHaveBeenLastCalledWith(dir, 7, { assignees: [] })
+    expect(github.state.issue.assignees).toEqual([])
+
+    // 4. State-only patch calls setIssueState and does NOT call updateIssue.
+    const updateCallsBeforeState = vi.mocked(github.updateIssue).mock.calls.length
+    const closeRes = await registry.executeTool('update_issue', { repoPath: dir, issue: 7, state: 'closed' }, ctx)
+    expect(closeRes.isError).toBeFalsy()
+    expect(github.setIssueState).toHaveBeenLastCalledWith(dir, 7, 'closed')
+    expect(vi.mocked(github.updateIssue).mock.calls.length).toBe(updateCallsBeforeState)
+    expect(github.state.issue.state).toBe('closed')
+
+    // 5. Combined patch calls updateIssue (without state) and setIssueState with long body truncation (~200 chars).
+    const longBeforeBody = `OLD\n${'a'.repeat(450)}`
+    const longAfterBody = `NEW\n${'b'.repeat(450)}`
+    github.state.issue = { ...github.state.issue, body: longBeforeBody }
+    const comboRes = await registry.executeTool(
+      'update_issue',
+      { repoPath: dir, issue: 7, title: 'Final title', body: longAfterBody, assignees: ['alice'], state: 'open' },
+      ctx,
+    )
+    expect(comboRes.isError).toBeFalsy()
+    expect(github.updateIssue).toHaveBeenLastCalledWith(dir, 7, {
+      title: 'Final title',
+      body: longAfterBody,
+      assignees: ['alice'],
+    })
+    expect(github.setIssueState).toHaveBeenLastCalledWith(dir, 7, 'open')
+
+    const comboDetails = comboRes.details as {
+      changedFields: string[]
+      changes: { field: string; before: string; after: string }[]
+    }
+    expect(comboDetails.changedFields).toEqual(['title', 'body', 'state', 'assignees'])
+    const bodyChange = comboDetails.changes.find((c) => c.field === 'body')!
+    expect(bodyChange.before.length).toBeLessThanOrEqual(200)
+    expect(bodyChange.after.length).toBeLessThanOrEqual(200)
+    expect(bodyChange.before.endsWith('…')).toBe(true)
+    expect(bodyChange.after.endsWith('…')).toBe(true)
+    expect(bodyChange.before).not.toContain('\n')
+    expect(bodyChange.after).not.toContain('\n')
+
+    const entries = activityLog('bot')
+    const titleAudit = entries[0]!
+    expect(titleAudit.scope).toBe('bot')
+    expect(titleAudit.botId).toBe('editor-bot')
+    expect(titleAudit.label).toBe('Bot (Triage Bot): Update issue')
+    expect(titleAudit.repoPath).toBe(path.normalize(dir))
+    expect(titleAudit.ok).toBe(true)
+    expect(titleAudit.detail).toContain('#7')
+    expect(titleAudit.detail).toContain('title')
+    expect(titleAudit.detail).toContain('Sample issue')
+    expect(titleAudit.detail).toContain('Renamed issue')
+
+    const comboAudit = entries.at(-1)!
+    expect(comboAudit.detail).toContain('#7 [title, body, state, assignees]')
+    expect(comboAudit.detail).toContain(bodyChange.before)
+    expect(comboAudit.detail).toContain(bodyChange.after)
+    expect(comboAudit.detail).not.toContain('a'.repeat(250))
+    expect(comboAudit.detail).not.toContain('b'.repeat(250))
+
+    // Summary helper formats issue ref and changed fields concisely.
+    const tool = registry.get('update_issue')!
+    expect(tool.summarize?.({ issue: 7, title: 'x', state: 'closed' })).toBe('#7 [title, state=closed]')
+  })
+
+  it('supports GitLab state translation, Azure field updates without state, Jira deferral, validation, and failure audits', async () => {
+    const { dir } = await createTestRepo()
+    const repos = new RepoManager(() => undefined)
+    const git = createGitApi({ repos, onProgress: () => undefined })
+    const github = makeGitHubStub(true)
+    const gitlab = makeGitLabStub('https://gitlab.com/acme/demo', true)
+    const azure = makeAzureStub('dev.azure.com/acme/Proj/_git/demo', true)
+    const jira = makeJiraStub(true)
+    const registry = new BotToolRegistry()
+    registerOpenGitBotTools(registry, { repos, git, app: makeStubApp(), github, gitlab, azure, jira })
+    const ctx = makeCtx({ botId: 'multi-forge', botName: 'Forge Bot' })
+
+    // GitLab translates open -> opened and closed -> closed.
+    const glClosed = await registry.executeTool(
+      'update_issue',
+      { repoPath: dir, provider: 'gitlab', issue: 4, title: 'Updated GL', state: 'closed' },
+      ctx,
+    )
+    expect(glClosed.isError).toBeFalsy()
+    expect(gitlab.updateIssue).toHaveBeenCalledWith(dir, 4, { title: 'Updated GL' })
+    expect(gitlab.setIssueState).toHaveBeenLastCalledWith(dir, 4, 'closed')
+
+    const glOpen = await registry.executeTool(
+      'update_issue',
+      { repoPath: dir, provider: 'gitlab', issue: 4, state: 'open' },
+      ctx,
+    )
+    expect(glOpen.isError).toBeFalsy()
+    expect(gitlab.setIssueState).toHaveBeenLastCalledWith(dir, 4, 'opened')
+
+    // Azure updates fields via updateIssue and rejects state BEFORE mutating.
+    const azRes = await registry.executeTool(
+      'update_issue',
+      { repoPath: dir, provider: 'azure', issue: 21, title: 'Updated WI', body: 'New WI body', assignees: ['sam'] },
+      ctx,
+    )
+    expect(azRes.isError).toBeFalsy()
+    expect(azure.updateIssue).toHaveBeenCalledTimes(1)
+    expect(azure.updateIssue).toHaveBeenLastCalledWith(dir, 21, {
+      title: 'Updated WI',
+      body: 'New WI body',
+      assignees: ['sam'],
+    })
+
+    const azState = await registry.executeTool(
+      'update_issue',
+      { repoPath: dir, provider: 'azure', issue: 21, title: 'Should not run', state: 'closed' },
+      ctx,
+    )
+    expect(azState.isError).toBe(true)
+    expect(azState.text).toContain('Azure DevOps')
+    expect(azure.updateIssue).toHaveBeenCalledTimes(1)
+
+    // Jira is deferred for both explicit provider and Jira issue keys.
+    const jiraExplicit = await registry.executeTool(
+      'update_issue',
+      { repoPath: dir, provider: 'jira', issue: 42, title: 'Nope' },
+      ctx,
+    )
+    expect(jiraExplicit.isError).toBe(true)
+    expect(jiraExplicit.text).toContain('Jira')
+    expect(jira.updateWorkItem).not.toHaveBeenCalled()
+
+    const jiraKey = await registry.executeTool(
+      'update_issue',
+      { repoPath: dir, issue: 'TEAM-42', title: 'Nope' },
+      ctx,
+    )
+    expect(jiraKey.isError).toBe(true)
+    expect(jiraKey.text).toContain('Jira')
+    expect(jira.updateWorkItem).not.toHaveBeenCalled()
+
+    // Validation errors.
+    expect((await registry.executeTool('update_issue', { repoPath: dir, issue: 7 }, ctx)).text).toContain(
+      'Provide at least one field',
+    )
+    expect(
+      (await registry.executeTool('update_issue', { repoPath: dir, issue: 7, labels: ['bug'] }, ctx)).text,
+    ).toContain('label_issue')
+    expect((await registry.executeTool('update_issue', { repoPath: dir, issue: 7, title: '   ' }, ctx)).text).toContain(
+      'title cannot be empty',
+    )
+    expect((await registry.executeTool('update_issue', { repoPath: dir, issue: 7, state: 'merged' }, ctx)).text).toContain(
+      'Invalid issue state',
+    )
+    expect((await registry.executeTool('update_issue', { repoPath: dir, issue: 7, assignees: 'bob' }, ctx)).text).toContain(
+      'array of strings',
+    )
+    expect((await registry.executeTool('update_issue', { repoPath: dir, issue: 0, title: 'x' }, ctx)).text).toContain(
+      'positive numeric issue number',
+    )
+    expect((await registry.executeTool('update_issue', { issue: 7, title: 'x' }, ctx)).text).toContain('Provide repoPath')
+
+    // Thrown forge error is audited with ok:false and repoPath preserved.
+    vi.mocked(github.updateIssue).mockRejectedValueOnce(new Error('GitHub 500'))
+    const failed = await registry.executeTool('update_issue', { repoPath: dir, issue: 7, title: 'Boom' }, ctx)
+    expect(failed.isError).toBe(true)
+    expect(failed.text).toContain('GitHub 500')
+    const last = activityLog('bot').at(-1)!
+    expect(last.ok).toBe(false)
+    expect(last.repoPath).toBe(path.normalize(dir))
+    expect(last.error).toContain('GitHub 500')
   })
 })

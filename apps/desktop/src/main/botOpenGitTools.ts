@@ -16,6 +16,7 @@
  * - `create_issue`: create an issue/work item on GitHub, GitLab, Azure DevOps, or Jira.
  * - `comment_on_issue`: post a comment on an issue/work item.
  * - `label_issue`: set, add, or remove labels/tags on an issue/work item.
+ * - `update_issue`: update an existing issue's title, body, open/closed state, or assignees.
  * - `merge_pull_request`: merge a GitHub pull request.
  * - `git_stage`: stage specific paths or all changes in a repository.
  * - `git_commit`: commit staged changes using the active profile's git identity.
@@ -29,7 +30,7 @@ import { WORD_BREAK, fuzzyMatch, fuzzyScore } from '../shared/fuzzy'
 import { mergeRequestQuery } from '../shared/gitlab'
 import { OWN_OPEN_WORK_ITEMS, workItemQuery } from '../shared/jira'
 import { repoAliasFor } from '../shared/settings'
-import type { Issue, IssueDetails, MergeMethod, PullRequestDetails } from '../shared/types'
+import type { Issue, IssueDetails, MergeMethod, PullRequestDetails, UpdateIssueInput } from '../shared/types'
 import { BotToolRegistry, type BotTool, type BotToolContext, type BotToolResult } from './botToolRegistry'
 import type { RepoManager } from './repos'
 
@@ -49,6 +50,7 @@ export const OPENGIT_ACTION_TOOL_NAMES: readonly string[] = [
   'create_issue',
   'comment_on_issue',
   'label_issue',
+  'update_issue',
   'merge_pull_request',
   'git_stage',
   'git_commit',
@@ -57,6 +59,9 @@ export const OPENGIT_ACTION_TOOL_NAMES: readonly string[] = [
 
 export const OPENGIT_ISSUE_PROVIDERS = ['github', 'gitlab', 'azure', 'jira'] as const
 export type OpenGitIssueProvider = (typeof OPENGIT_ISSUE_PROVIDERS)[number]
+
+const OPENGIT_UPDATE_ISSUE_PROVIDERS = ['github', 'gitlab', 'azure'] as const
+const MAX_AUDIT_VALUE_CHARS = 200
 
 const JIRA_KEY_RE = /^[A-Z][A-Z0-9_]+-\d+$/i
 const MAX_OUTPUT_BYTES = 24_576
@@ -83,9 +88,17 @@ export interface CreateOpenGitBotToolsOptions {
   app: Pick<AppApi, 'getOpenTabs' | 'getRecentRepos' | 'getFavorites' | 'getWorkspaces' | 'getSettings' | 'openInEditor'>
   github?: Pick<
     GitHubApi,
-    'connection' | 'listIssues' | 'viewIssue' | 'createIssue' | 'commentOnIssue' | 'updateIssue' | 'viewPullRequest' | 'mergePullRequest'
+    | 'connection'
+    | 'listIssues'
+    | 'viewIssue'
+    | 'createIssue'
+    | 'commentOnIssue'
+    | 'setIssueState'
+    | 'updateIssue'
+    | 'viewPullRequest'
+    | 'mergePullRequest'
   >
-  gitlab?: Pick<GitLabApi, 'connection' | 'listIssues' | 'viewIssue' | 'createIssue' | 'commentOnIssue' | 'updateIssue'>
+  gitlab?: Pick<GitLabApi, 'connection' | 'listIssues' | 'viewIssue' | 'createIssue' | 'commentOnIssue' | 'setIssueState' | 'updateIssue'>
   azure?: Pick<AzureApi, 'connection' | 'listIssues' | 'viewIssue' | 'createIssue' | 'commentOnIssue' | 'updateIssue'>
   jira?: Pick<JiraApi, 'connection' | 'listWorkItems' | 'viewWorkItem' | 'createWorkItem' | 'commentOnWorkItem' | 'updateWorkItem'>
 }
@@ -548,8 +561,22 @@ function mergeLabels(existing: readonly string[], add: readonly string[], remove
   return next
 }
 
+function deduplicateStrings(values: readonly string[]): string[] {
+  return mergeLabels(values, [], [])
+}
+
 function deduplicateLabels(labels: readonly string[]): string[] {
-  return mergeLabels(labels, [], [])
+  return deduplicateStrings(labels)
+}
+
+function truncateAuditValue(value: string, maxChars = MAX_AUDIT_VALUE_CHARS): string {
+  const normalized = value.replace(/\r?\n/g, ' ')
+  if (normalized.length <= maxChars) return normalized
+  return `${normalized.slice(0, maxChars - 1)}…`
+}
+
+function formatAssigneesForAudit(assignees: readonly string[]): string {
+  return assignees.length > 0 ? assignees.join(', ') : '(none)'
 }
 
 type ProviderResolution =
@@ -1410,7 +1437,7 @@ export function createOpenGitReadBotTools(options: CreateOpenGitBotToolsOptions)
   ]
 }
 
-/** Build the 7 mutating OpenGit tools (`category: 'opengit-action'`). */
+/** Build the 8 mutating OpenGit tools (`category: 'opengit-action'`). */
 export function createOpenGitActionBotTools(options: CreateOpenGitBotToolsOptions): BotTool[] {
   const createIssueTool: BotTool = {
     name: 'create_issue',
@@ -1671,6 +1698,208 @@ export function createOpenGitActionBotTools(options: CreateOpenGitBotToolsOption
     },
   }
 
+  const updateIssueTool: BotTool = {
+    name: 'update_issue',
+    label: 'Update issue',
+    category: 'opengit-action',
+    readOnlySafe: false,
+    mutating: true,
+    promptSnippet: 'Update an existing issue’s title, body, open/closed state, or assignees',
+    description:
+      'Update an existing issue’s title, body, open/closed state, or assignees on GitHub, GitLab, or Azure DevOps using PATCH semantics (only provided fields are changed; use label_issue for labels).',
+    parameters: {
+      type: 'object',
+      properties: {
+        repoPath: { type: 'string', description: 'Absolute path to the repository.' },
+        issue: {
+          description: 'Issue number (e.g. 7 or "#7").',
+          oneOf: [{ type: 'integer' }, { type: 'string' }],
+        },
+        provider: {
+          type: 'string',
+          enum: [...OPENGIT_UPDATE_ISSUE_PROVIDERS],
+          description: 'Optional explicit forge provider (GitHub, GitLab, or Azure DevOps).',
+        },
+        title: { type: 'string', description: 'New non-empty issue title.' },
+        body: { type: 'string', description: 'New issue description/body (empty string clears the description).' },
+        state: {
+          type: 'string',
+          enum: ['open', 'closed'],
+          description: 'New issue state ("open" or "closed"; supported on GitHub and GitLab).',
+        },
+        assignees: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Replacement list of assignees (empty array clears assignees).',
+        },
+      },
+      required: ['repoPath', 'issue'],
+      additionalProperties: false,
+    },
+    summarize(args) {
+      const params = asRecord(args)
+      const issueNum = params.issue !== undefined ? parsePositiveInt(params.issue) : null
+      const issueRef = issueNum !== null ? `#${issueNum}` : params.issue !== undefined ? String(params.issue) : ''
+      const fields: string[] = []
+      if ('title' in params && params.title !== undefined) fields.push('title')
+      if ('body' in params && params.body !== undefined) fields.push('body')
+      if ('state' in params && params.state !== undefined) {
+        const stateText = typeof params.state === 'string' ? params.state.trim().toLowerCase() : String(params.state)
+        fields.push(`state=${stateText}`)
+      }
+      if ('assignees' in params && params.assignees !== undefined) fields.push('assignees')
+      return [issueRef, fields.length > 0 ? `[${fields.join(', ')}]` : ''].filter(Boolean).join(' ')
+    },
+    async handler(ctx: BotToolContext, args: unknown) {
+      if (ctx.signal?.aborted) return abortedResult()
+      const params = asRecord(args)
+
+      if (stringParam(params.provider)?.toLowerCase() === 'jira') {
+        return errorResult('Updating Jira work items is not supported by update_issue (Jira uses workflow transitions; deferred).')
+      }
+      const providerResult = parseIssueProvider(params.provider)
+      if (!providerResult.ok) return errorResult(providerResult.error)
+
+      const rawIssue = params.issue
+      if (rawIssue === undefined || rawIssue === null || String(rawIssue).trim() === '') {
+        return errorResult('Provide an issue number.')
+      }
+      if (typeof rawIssue === 'string' && JIRA_KEY_RE.test(rawIssue.trim())) {
+        return errorResult('Updating Jira work items is not supported by update_issue (Jira uses workflow transitions; deferred).')
+      }
+      const num = parsePositiveInt(rawIssue)
+      if (num === null) {
+        return errorResult(`Provide a valid positive numeric issue number (got "${String(rawIssue)}").`)
+      }
+
+      const repoPath = stringParam(params.repoPath)
+      if (!repoPath) return errorResult('Provide repoPath.')
+
+      if ('labels' in params && params.labels !== undefined) {
+        return errorResult('Use label_issue to modify labels; update_issue only supports title, body, state, and assignees.')
+      }
+
+      const hasTitle = 'title' in params && params.title !== undefined
+      let nextTitle: string | undefined
+      if (hasTitle) {
+        if (typeof params.title !== 'string' || !params.title.trim()) {
+          return errorResult('Issue title cannot be empty.')
+        }
+        nextTitle = params.title.trim()
+      }
+
+      const hasBody = 'body' in params && params.body !== undefined
+      let nextBody: string | undefined
+      if (hasBody) {
+        if (typeof params.body !== 'string') {
+          return errorResult('Issue body must be a string.')
+        }
+        nextBody = params.body
+      }
+
+      const hasState = 'state' in params && params.state !== undefined
+      let nextState: 'open' | 'closed' | undefined
+      if (hasState) {
+        const normalizedState = typeof params.state === 'string' ? params.state.trim().toLowerCase() : ''
+        if (normalizedState !== 'open' && normalizedState !== 'closed') {
+          return errorResult(`Invalid issue state "${String(params.state)}". Expected "open" or "closed".`)
+        }
+        nextState = normalizedState
+      }
+
+      const hasAssignees = 'assignees' in params && params.assignees !== undefined
+      let nextAssignees: string[] | undefined
+      if (hasAssignees) {
+        if (!Array.isArray(params.assignees) || !params.assignees.every((item): item is string => typeof item === 'string')) {
+          return errorResult('Assignees must be an array of strings.')
+        }
+        nextAssignees = deduplicateStrings(params.assignees)
+      }
+
+      if (!hasTitle && !hasBody && !hasState && !hasAssignees) {
+        return errorResult('Provide at least one field to update: title, body, state, or assignees.')
+      }
+
+      const resolved = await resolveIssueProvider(options, {
+        explicitProvider: providerResult.provider,
+        repoPath,
+        issueKeyOrNumber: num,
+        mode: 'issue',
+      })
+      if (!resolved.ok) return errorResult(resolved.error)
+      if (resolved.provider === 'jira') {
+        return errorResult('Updating Jira work items is not supported by update_issue (Jira uses workflow transitions; deferred).')
+      }
+      if (resolved.provider === 'azure' && hasState) {
+        return errorResult(
+          'Updating open/closed state is not supported for Azure DevOps work items (Azure Boards uses process-specific workflow states). Omit state to update title, body, or assignees.',
+        )
+      }
+
+      const before = await options[resolved.provider]!.viewIssue(repoPath, num)
+      if (ctx.signal?.aborted) return abortedResult()
+
+      const fieldPatch: UpdateIssueInput = {}
+      if (hasTitle) fieldPatch.title = nextTitle
+      if (hasBody) fieldPatch.body = nextBody
+      if (hasAssignees) fieldPatch.assignees = nextAssignees
+
+      let updated: IssueDetails = before
+      if (Object.keys(fieldPatch).length > 0) {
+        updated = await options[resolved.provider]!.updateIssue(repoPath, num, fieldPatch)
+      }
+      if (hasState) {
+        if (resolved.provider === 'github') {
+          updated = await options.github!.setIssueState(repoPath, num, nextState!)
+        } else if (resolved.provider === 'gitlab') {
+          updated = await options.gitlab!.setIssueState(repoPath, num, nextState === 'open' ? 'opened' : 'closed')
+        }
+      }
+
+      const changes: { field: 'title' | 'body' | 'state' | 'assignees'; before: string; after: string }[] = []
+      if (hasTitle) {
+        changes.push({
+          field: 'title',
+          before: truncateAuditValue(before.title, MAX_AUDIT_VALUE_CHARS),
+          after: truncateAuditValue(updated.title, MAX_AUDIT_VALUE_CHARS),
+        })
+      }
+      if (hasBody) {
+        changes.push({
+          field: 'body',
+          before: truncateAuditValue(before.body, MAX_AUDIT_VALUE_CHARS),
+          after: truncateAuditValue(updated.body, MAX_AUDIT_VALUE_CHARS),
+        })
+      }
+      if (hasState) {
+        changes.push({
+          field: 'state',
+          before: truncateAuditValue(before.state, MAX_AUDIT_VALUE_CHARS),
+          after: truncateAuditValue(updated.state, MAX_AUDIT_VALUE_CHARS),
+        })
+      }
+      if (hasAssignees) {
+        changes.push({
+          field: 'assignees',
+          before: truncateAuditValue(formatAssigneesForAudit(before.assignees), MAX_AUDIT_VALUE_CHARS),
+          after: truncateAuditValue(formatAssigneesForAudit(updated.assignees), MAX_AUDIT_VALUE_CHARS),
+        })
+      }
+
+      const changedFields = changes.map((c) => c.field)
+      const ref = formatIssueRef(updated)
+      const changeSummary = changes.map((c) => `${c.field}: ${JSON.stringify(c.before)} -> ${JSON.stringify(c.after)}`).join('; ')
+      const activityDetail = `${ref} [${changedFields.join(', ')}] ${changeSummary}`
+
+      return {
+        text: `Updated ${resolved.provider} issue ${ref} (${changedFields.join(', ')}): ${updated.title}${updated.url ? `\n${updated.url}` : ''}`,
+        details: { provider: resolved.provider, repoPath, issue: updated, changedFields, changes },
+        repoPath,
+        activityDetail,
+      }
+    },
+  }
+
   const mergePullRequestTool: BotTool = {
     name: 'merge_pull_request',
     label: 'Merge pull request',
@@ -1913,6 +2142,7 @@ export function createOpenGitActionBotTools(options: CreateOpenGitBotToolsOption
     createIssueTool,
     commentOnIssueTool,
     labelIssueTool,
+    updateIssueTool,
     mergePullRequestTool,
     gitStageTool,
     gitCommitTool,

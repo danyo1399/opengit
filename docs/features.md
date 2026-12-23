@@ -215,9 +215,9 @@ directed-edge cycle detection, rolling hourly per-bot call/token budgets, and
 reply-discipline system-prompt guidance). Built on top of the tool platform,
 OpenGit registers 9 default-allowed `opengit-read` tools (`list_repositories` — supporting optional substring/fuzzy `query` matching across name, alias, and path plus combinable `open`, `favorite`, `recent`, `workspace`, and `missing` filters,
 `git_status`, `git_show_commit`, `git_list_branches`, `git_list_tags`,
-`git_search_history`, `view_issue`, `list_issues`, `view_pull_request`) and 7
+`git_search_history`, `view_issue`, `list_issues`, `view_pull_request`) and 8
 mutating `opengit-action` tools (`create_issue`, `comment_on_issue`,
-`label_issue`, `merge_pull_request`, `git_stage`, `git_commit`,
+`label_issue`, `update_issue`, `merge_pull_request`, `git_stage`, `git_commit`,
 `open_file_in_editor`) reusing the main-process repository, git, app, and forge
 services (GitHub, GitLab, Azure DevOps, and Jira); bots always run in full
 access mode (no per-bot tool access selector; all default tool categories

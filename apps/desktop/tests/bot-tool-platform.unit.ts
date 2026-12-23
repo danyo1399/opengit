@@ -15,6 +15,7 @@ import type {
   CreateChatSessionOptions,
 } from '../src/main/aiBackend'
 import { createBotsApi } from '../src/main/bots'
+import { registerOpenGitBotTools, type CreateOpenGitBotToolsOptions } from '../src/main/botOpenGitTools'
 import { BOTS_SCHEMA_VERSION, openBotsDb } from '../src/main/botsDb'
 import {
   BOT_TOOL_CATEGORIES,
@@ -1213,5 +1214,57 @@ describe('Persisted per-bot approvals, BotToolContext, and audit logging', () =>
     expect(activityLog('bot')).toHaveLength(1)
     expect(activityLog('bot')[0]?.botId).toBe('bot-beta')
     expect(activityLog('application')).toHaveLength(1)
+  })
+
+  it('registers update_issue in BotToolRegistry with opengit-action category, default approval, and no labels param', () => {
+    const registry = new BotToolRegistry()
+    const stubOptions: CreateOpenGitBotToolsOptions = {
+      repos: {} as CreateOpenGitBotToolsOptions['repos'],
+      git: {} as CreateOpenGitBotToolsOptions['git'],
+      app: {} as CreateOpenGitBotToolsOptions['app'],
+    }
+    registerOpenGitBotTools(registry, stubOptions)
+
+    const entry = registry.get('update_issue')
+    expect(entry).toMatchObject({
+      kind: 'custom',
+      name: 'update_issue',
+      label: 'Update issue',
+      category: 'opengit-action',
+      approval: 'none',
+      mutating: true,
+      readOnlySafe: false,
+    })
+
+    if (entry?.kind === 'custom') {
+      const schema = entry.tool.parameters as {
+        properties?: Record<string, unknown>
+        required?: string[]
+        additionalProperties?: boolean
+      }
+      expect(Object.keys(schema.properties ?? {}).sort()).toEqual([
+        'assignees',
+        'body',
+        'issue',
+        'provider',
+        'repoPath',
+        'state',
+        'title',
+      ])
+      expect(schema.properties).not.toHaveProperty('labels')
+      expect(schema.required).toEqual(['repoPath', 'issue'])
+      expect(schema.additionalProperties).toBe(false)
+    }
+
+    expect(registry.evaluatePolicy('update_issue', {}, { botId: 'bot-1' })).toMatchObject({
+      decision: 'allow',
+      category: 'opengit-action',
+      effectiveApproval: 'none',
+      mutating: true,
+    })
+
+    const toolSet = registry.buildSessionToolSet({ botId: 'bot-1', botName: 'Helper', homeDir: '/tmp/bot' })
+    expect(toolSet.activeTools).toContain('update_issue')
+    expect(toolSet.readOnlyTools).not.toContain('update_issue')
   })
 })
