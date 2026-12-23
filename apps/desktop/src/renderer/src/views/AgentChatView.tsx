@@ -3,7 +3,7 @@
  * process, so closing the view leaves the agent working and opening it again
  * finds the transcript as it was.
  */
-import { useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent, type MouseEvent as ReactMouseEvent } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react'
 import {
   Archive,
   ArrowDown,
@@ -38,6 +38,7 @@ import { prompt } from '@renderer/ui/prompt'
 import { MarkdownView } from '@renderer/components/code/MarkdownView'
 import { ChatComposerGhost } from '@renderer/components/chat/ChatComposerGhost'
 import { ChatContextBar } from '@renderer/components/chat/ChatContextBar'
+import { releasePendingAttachments, useFileAttachments } from '@renderer/components/chat/useFileAttachments'
 import { useMessageHistoryRecall } from '@renderer/components/chat/useMessageHistoryRecall'
 import {
   ApprovalItem,
@@ -65,7 +66,6 @@ import {
   gitContextKey,
   hasPendingApproval,
   visibleTranscriptItems,
-  type AgentAttachment,
   type AgentGitContext,
   type AgentModelInfo,
   type AgentSessionInfo,
@@ -85,60 +85,9 @@ import {
 } from '@shared/settings'
 import '../styles/agentChat.css'
 
-/** A file or image waiting in the composer to go with the next message. */
-interface Pending {
-  key: number
-  name: string
-  attachment: AgentAttachment
-  /** It is an image. */
-  image: boolean
-  /** An object URL or data URL to show the image by, where there is one. */
-  preview?: string
-}
-
 type ChatImagePreview =
   | { kind: 'pending'; key: number }
   | { kind: 'message'; items: ImagePreviewItem[]; index: number }
-
-const IMAGE_FILE = /\.(png|jpe?g|gif|webp|bmp|tiff?|heic|heif|avif)$/i
-const baseName = (file: string) => file.split(/[\\/]/).pop() || file
-let nextKey = 0
-let pastedImages = 0
-
-/** Files given to the page, by drop, paste or the file picker, as attachments. Files with no path that are not images cannot be sent. */
-async function pendingFiles(files: File[]): Promise<Pending[]> {
-  const pending: Pending[] = []
-  for (const file of files) {
-    const image = file.type.startsWith('image/') || IMAGE_FILE.test(file.name)
-    const preview = image ? URL.createObjectURL(file) : undefined
-    const path = window.opengit.pathForFile(file)
-    if (path) {
-      pending.push({ key: nextKey++, name: file.name || baseName(path), attachment: { path }, image, preview })
-    } else if (image) {
-      const data = await base64(file)
-      // A pasted image comes as `image.png` whatever it is.
-      const name = file.name && file.name !== 'image.png' ? file.name : `Pasted image ${++pastedImages}.${file.type.split('/')[1] || 'png'}`
-      pending.push({ key: nextKey++, name, attachment: { name, mimeType: file.type || 'image/png', data }, image, preview })
-    } else {
-      toast('error', `${file.name || 'The file'} could not be attached`, 'It is not a file on this computer.')
-    }
-  }
-  return pending
-}
-
-function base64(file: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader()
-    reader.onload = () => resolve(String(reader.result).replace(/^data:[^,]*,/, ''))
-    reader.onerror = () => reject(reader.error ?? new Error('The file could not be read.'))
-    reader.readAsDataURL(file)
-  })
-}
-
-const release = (items: Pending[]) =>
-  items.forEach((item) => {
-    if (item.preview?.startsWith('blob:')) URL.revokeObjectURL(item.preview)
-  })
 
 const answerChatApproval = (requestId: string, choice: 'once' | 'always' | 'deny') => api.chat.answer(requestId, choice)
 
@@ -234,16 +183,13 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
   const [loadingSession, setLoadingSession] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [draft, setDraft] = useState('')
-  const [attached, setAttached] = useState<Pending[]>([])
   const [imagePreview, setImagePreview] = useState<ChatImagePreview | null>(null)
-  const [dropping, setDropping] = useState(false)
   const [pinned, setPinned] = useState(true)
   const scroller = useRef<HTMLDivElement>(null)
   const queuedListRef = useRef<HTMLDivElement>(null)
   const pinnedRef = useRef(true)
   const lastScrollTop = useRef(0)
   const input = useRef<HTMLTextAreaElement>(null)
-  const picker = useRef<HTMLInputElement>(null)
   const activeSessionIdRef = useRef<string | null>(activeChatSessionId)
   const justCreatedIdRef = useRef<string | null>(null)
   const prevAiKeyRef = useRef(aiSessionSettingsKey)
@@ -252,10 +198,18 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
   const prefilledLaunchNonceRef = useRef<number | null>(null)
   const handledLaunchNonceRef = useRef<number | null>(null)
   const launchTokenRef = useRef(0)
-  // What is still attached when the view goes is let go of with it.
-  const attachedNow = useRef(attached)
-  attachedNow.current = attached
-  useEffect(() => () => release(attachedNow.current), [])
+  const activeModelForAttachments = session ? session.model : (draftModel ?? defaultModel)
+  const fileAttachments = useFileAttachments({
+    disabled: !listLoaded || !activeModelForAttachments,
+    onDetach: (removedKey, replacementPreviewKey) => {
+      setImagePreview((prev) => {
+        if (prev?.kind !== 'pending' || prev.key !== removedKey) return prev
+        return replacementPreviewKey !== null ? { kind: 'pending', key: replacementPreviewKey } : null
+      })
+    },
+    onClear: () => setImagePreview((prev) => (prev?.kind === 'pending' ? null : prev)),
+  })
+  const { attached, dropping, pickerRef: picker, pendingPreviewItems, detach } = fileAttachments
 
   const updatePinned = (next: boolean) => {
     if (pinnedRef.current === next) return
@@ -448,11 +402,7 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
     if (prefilledLaunchNonceRef.current !== chatLaunchRequest.nonce) {
       prefilledLaunchNonceRef.current = chatLaunchRequest.nonce
       setError(null)
-      setAttached((before) => {
-        release(before)
-        return []
-      })
-      setImagePreview((prev) => (prev?.kind === 'pending' ? null : prev))
+      fileAttachments.clear()
       setDraft(chatLaunchRequest.text)
     }
     if (!listLoaded || handledLaunchNonceRef.current === chatLaunchRequest.nonce) return
@@ -586,62 +536,9 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
 
   const activity = activeTranscriptStatus(transcript)
   const openMessageImagePreview = (items: ImagePreviewItem[], index: number) => setImagePreview({ kind: 'message', items, index })
-  const pendingPreviewItems: ImagePreviewItem[] = attached
-    .filter((item): item is Pending & { preview: string } => Boolean(item.preview))
-    .map((item) => ({
-      key: item.key,
-      name: item.name,
-      src: item.preview,
-      detail: 'path' in item.attachment ? item.attachment.path : 'Pasted image',
-    }))
   const activePendingPreviewIndex =
     imagePreview?.kind === 'pending' ? pendingPreviewItems.findIndex((item) => Number(item.key) === imagePreview.key) : -1
-
-  const attach = (items: Pending[]) => items.length && setAttached((before) => [...before, ...items])
-  const detach = (key: number) => {
-    const current = attachedNow.current
-    const removed = current.filter((item) => item.key === key)
-    const next = current.filter((item) => item.key !== key)
-    if (imagePreview?.kind === 'pending' && imagePreview.key === key) {
-      const currentPreviewable = current.filter((item) => Boolean(item.preview))
-      const removedIndex = currentPreviewable.findIndex((item) => item.key === key)
-      const nextPreviewable = next.filter((item) => Boolean(item.preview))
-      const replacement = nextPreviewable[removedIndex] ?? nextPreviewable[removedIndex - 1] ?? null
-      setImagePreview(replacement ? { kind: 'pending', key: replacement.key } : null)
-    }
-    release(removed)
-    attachedNow.current = next
-    setAttached(next)
-  }
-  const attachFiles = (files: File[]) => void pendingFiles(files).then(attach, (cause) => toast('error', 'The files could not be attached', errorMessage(cause)))
-  /** A paste of files attaches them; a paste of text is left to the box. */
-  const paste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
-    const files = [...event.clipboardData.files]
-    if (!files.length) return
-    event.preventDefault()
-    const text = event.clipboardData.getData('text/plain')
-    void (async () => {
-      // Files copied in the Finder or Explorer come as their icons: the files themselves are what was meant.
-      const copied = await api.terminal.clipboardFiles(false).catch(() => [])
-      if (copied.length) {
-        const items = await Promise.all(
-          copied.map(async (path) => {
-            const image = IMAGE_FILE.test(path)
-            const preview = image ? ((await api.app.readImage(path).catch(() => null)) ?? undefined) : undefined
-            return { key: nextKey++, name: baseName(path), attachment: { path }, image, preview }
-          }),
-        )
-        return attach(items)
-      }
-      // An image that comes with text, as a cell copied from a spreadsheet does, is only another form of the text.
-      if (text) {
-        input.current?.focus()
-        document.execCommand('insertText', false, text)
-        return
-      }
-      attachFiles(files)
-    })()
-  }
+  const paste = fileAttachments.createPasteHandler(input)
   const recall = useMessageHistoryRecall({
     transcript,
     scopeKey: `${repoPath}\0${activeChatSessionId ?? '__new__'}`,
@@ -652,14 +549,15 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
     includeQueued: true,
   })
   const hasModels = availableModels.length > 0
-  const imagesUnsupported = !!activeModel && !activeModel.images && attached.some((item) => item.image)
+  const imagesUnsupported = !!activeModel && !activeModel.images && fileAttachments.hasImages
   const hasPendingAttachments = attached.length > 0 || unsentGitContext.length > 0
   const canSend = listLoaded && !!activeModel && !recall.isActive && (!!draft.trim() || hasPendingAttachments) && !imagesUnsupported
   const send = async () => {
     if (!canSend) return
     recall.dismiss()
     const text = draft.trim()
-    const sendingFiles = attached
+    const sendScopeVersion = fileAttachments.getScopeVersion()
+    const sendingFiles = fileAttachments.takeForSend()
     await flushSettingsSaves()
     await sendManualChatMessage({
       store,
@@ -671,7 +569,6 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
       model: activeModel ? { provider: activeModel.provider, id: activeModel.id } : null,
       onBeforeSend: () => {
         setDraft('')
-        setAttached([])
         setImagePreview((prev) => (prev?.kind === 'pending' ? null : prev))
         scrollToBottom()
       },
@@ -682,10 +579,10 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
         adopt(created, false)
         promoteDraftChatContext(created.id)
       },
-      onSuccess: () => release(sendingFiles),
+      onSuccess: () => releasePendingAttachments(sendingFiles),
       onRestore: (restoredText) => {
         setDraft(restoredText)
-        setAttached(sendingFiles)
+        fileAttachments.restore(sendingFiles, sendScopeVersion)
       },
       onError: (cause) => toast('error', busy ? 'The message could not be queued' : 'The agent could not start', errorMessage(cause)),
     })
@@ -848,10 +745,7 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
     setActiveChatSession(null)
     clearChatContext()
     setDraft('')
-    setAttached((before) => {
-      release(before)
-      return []
-    })
+    fileAttachments.clear()
     requestAnimationFrame(() => input.current?.focus())
   }
 
@@ -1440,21 +1334,9 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
                     event.preventDefault()
                     void send()
                   }}
-                  onDragOver={(event) => {
-                    if (!listLoaded || !activeModel || !event.dataTransfer.types.includes('Files')) return
-                    event.preventDefault()
-                    event.dataTransfer.dropEffect = 'copy'
-                    setDropping(true)
-                  }}
-                  onDragLeave={(event) => {
-                    if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDropping(false)
-                  }}
-                  onDrop={(event) => {
-                    setDropping(false)
-                    if (!listLoaded || !activeModel || !event.dataTransfer.files.length) return
-                    event.preventDefault()
-                    attachFiles([...event.dataTransfer.files])
-                  }}
+                  onDragOver={fileAttachments.onDragOver}
+                  onDragLeave={fileAttachments.onDragLeave}
+                  onDrop={fileAttachments.onDrop}
                 >
                   {attached.length > 0 && (
                     <div className="og-chat__attachments og-chat__attachments--pending" data-testid="chat-attachments">
@@ -1537,13 +1419,10 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
                       multiple
                       hidden
                       data-testid="chat-file-input"
-                      onChange={(event) => {
-                        attachFiles([...(event.target.files ?? [])])
-                        event.target.value = ''
-                      }}
+                      onChange={fileAttachments.onFileInputChange}
                     />
                     <div className="og-chat__composer-left">
-                      <IconButton icon={Paperclip} label="Attach files" size="sm" disabled={!listLoaded || !activeModel} onClick={() => picker.current?.click()} data-testid="chat-attach" />
+                      <IconButton icon={Paperclip} label="Attach files" size="sm" disabled={!listLoaded || !activeModel} onClick={fileAttachments.openPicker} data-testid="chat-attach" />
                       <IconButton
                         icon={GitBranch}
                         label="Attach git context"

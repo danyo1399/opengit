@@ -433,6 +433,7 @@ function App() {
     notifyBotEvent(botId, event)
   })
   useAppEvent('bots:list', (payload) => useBots.getState().syncBots(payload))
+  useAppEvent('bots:attachments', (payload) => useBots.getState().syncBotAttachments(payload))
   useAppEvent('prompts:changed', (library) => usePrompts.getState().receive(library))
   useAppEvent('notification:clicked', ({ id }) => void navigateToNotificationById(id))
   useAppEvent('github:hosts', ({ hosts }) => useApp.getState().noteGitHubHosts(hosts.map((item) => item.host)))

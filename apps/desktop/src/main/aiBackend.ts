@@ -13,10 +13,12 @@ import type {
 import type { BotCompactionResult } from '../shared/bots'
 import type { AiCatalogProvider, AiModelRef, AiReasoningEffort, AiSettings, AiWindowsShellTool } from '../shared/types'
 
-/** A single-turn text completion request (commit messages, stash messages, connection test, session naming). */
+/** A single-turn text (or vision) completion request (commit messages, stash messages, connection test, session naming, image descriptions). */
 export interface AiCompleteOptions {
   system: string
   prompt: string
+  /** Optional image content blocks sent alongside `prompt` for vision-capable models. */
+  images?: Array<{ type: 'image'; data: string; mimeType: string }>
   /** Specific model to use; when omitted, uses the configured default model. */
   model?: AiModelRef
   /** Reasoning effort override for reasoning-capable models; omitted uses configured default. */
@@ -65,6 +67,8 @@ export type AgentChatSessionEvent = AgentChatEvent | { type: 'steer_delivered' }
 /** Result returned by a backend-agnostic custom tool registered on a chat session. */
 export interface AgentCustomToolResult {
   text: string
+  /** Optional image content blocks returned alongside `text` (supported by Pi SDK image tool-results). */
+  images?: Array<{ type: 'image'; data: string; mimeType: string }>
   details?: unknown
   isError?: boolean
 }
@@ -122,6 +126,8 @@ export interface AgentChatSessionHandle {
   subscribe(listener: (event: AgentChatSessionEvent) => void): () => void
   /** Prepare file/image attachments for a prompt. */
   prepareAttachments(attachments: AgentAttachment[]): Promise<PreparedAttachments>
+  /** Convert/resize an image file on disk for model limits (returns null when unsupported or unreadable). */
+  prepareImageForModel?(filePath: string): Promise<{ data: string; mimeType: string; dimensionNote?: string } | null>
   /** Send a new user message (or steer an active run). */
   prompt(message: string, images?: PreparedAttachments['images']): Promise<void>
   /** Steer an in-progress run with additional input. */

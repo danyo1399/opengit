@@ -15,6 +15,9 @@ const botsApiMock = {
   setReasoningEffort: vi.fn(),
   answer: vi.fn(),
   markRead: vi.fn<() => Promise<void>>(),
+  listAttachments: vi.fn(),
+  getAttachment: vi.fn(),
+  deleteAttachment: vi.fn(),
 }
 
 vi.mock('@renderer/api/client', () => ({
@@ -210,5 +213,41 @@ describe('botStore', () => {
     botsApiMock.update.mockRejectedValueOnce(new Error('disk full'))
     await useBots.getState().setBotShowThinkingAndTools(bot.id, false)
     expect(useBots.getState().bots[0].settings.showThinkingAndTools).toBe(true)
+  })
+
+  it('sends attachment-only prompts, forwards attachments with quote, and syncs/deletes attachment store', async () => {
+    const bot = makeBot()
+    useBots.getState().syncBots({ bots: [bot], models: [MODEL], defaultModel: MODEL })
+    botsApiMock.prompt.mockResolvedValueOnce(undefined)
+    expect(await useBots.getState().sendPrompt(bot.id, '   ', [{ path: '/tmp/report.pdf' }])).toBe(true)
+    expect(botsApiMock.prompt).toHaveBeenCalledWith(bot.id, '', {
+      attachments: [{ path: '/tmp/report.pdf' }],
+    })
+
+    const record = {
+      id: 'att-1',
+      botId: bot.id,
+      messageId: 12,
+      storedName: '0001-abcd-report.pdf',
+      storedPath: '/tmp/profile/bots/reviewer/attachments/0001-abcd-report.pdf',
+      originalPath: '/tmp/report.pdf',
+      originalName: 'report.pdf',
+      mimeType: 'application/pdf',
+      sizeBytes: 1024,
+      kind: 'document' as const,
+      extractionStatus: 'done' as const,
+      extractionError: null,
+      extractedText: 'Quarterly summary',
+      imageDescription: '',
+      createdAt: 2000,
+    }
+    useBots.getState().syncBotAttachments({ botId: bot.id, attachments: [record], totalSizeBytes: 1024 })
+    expect(useBots.getState().attachmentsByBot[bot.id]).toEqual([record])
+    expect(useBots.getState().attachmentsLoadedByBot[bot.id]).toBe(true)
+
+    botsApiMock.deleteAttachment.mockResolvedValueOnce(true)
+    expect(await useBots.getState().deleteBotAttachment(bot.id, 'att-1')).toBe(true)
+    expect(botsApiMock.deleteAttachment).toHaveBeenCalledWith(bot.id, 'att-1')
+    expect(useBots.getState().attachmentsByBot[bot.id]).toEqual([])
   })
 })

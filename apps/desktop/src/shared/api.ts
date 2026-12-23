@@ -144,6 +144,8 @@ import type {
   AgentSessionSummary,
 } from './agentChat'
 import type {
+  BotAttachmentRecord,
+  BotAttachmentsListResult,
   BotCompactionResult,
   BotDetail,
   BotListInfo,
@@ -947,6 +949,12 @@ export interface BotsApi {
   answer(requestId: string, answer: AgentApproval): Promise<void>
   /** Clear a bot's unread count. */
   markRead(botId: string): Promise<void>
+  /** List metadata for all durable attachments stored for a bot (omits large extracted text/descriptions) along with total store size. */
+  listAttachments(botId: string): Promise<BotAttachmentsListResult>
+  /** Fetch a single stored attachment record including full extracted text and image description. */
+  getAttachment(botId: string, attachmentId: string): Promise<BotAttachmentRecord | null>
+  /** Permanently delete a bot attachment (DB row, FTS row, and stored file). Message history stays intact. */
+  deleteAttachment(botId: string, attachmentId: string): Promise<boolean>
 }
 
 /** Built-in static + SSE live-reload HTTP server per (repository worktree, root folder), bound strictly to `127.0.0.1`. */

@@ -1001,6 +1001,9 @@ describe('compaction defaults, legacy settings narrowing, and compaction_end eve
       'bot_read_message',
       'remember',
       'recall_memories',
+      'bot_read_attachment',
+      'bot_attachment_add',
+      'bot_attachment_delete',
       'message_bot',
       'create_bot',
       'bot_status',
@@ -2850,8 +2853,8 @@ describe('schema v7 migration (bots.instructions -> bots.profile)', () => {
 
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
-    expect(db.getSchemaVersion()).toBe(7)
-    expect(BOTS_SCHEMA_VERSION).toBe(7)
+    expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
+    expect(BOTS_SCHEMA_VERSION).toBe(8)
     expect(db.listBots()).toHaveLength(2)
     expect(db.getBot('md-bot')?.profile).toBe('# Role\n\nFocus on clarity.\n\n- Be thorough')
     expect(db.getBot('empty-bot')?.profile).toBe('')

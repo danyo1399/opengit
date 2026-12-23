@@ -5,6 +5,7 @@
 import { parse as parseYaml } from 'yaml'
 import type {
   AgentAttachment,
+  AgentAttachmentKind,
   AgentModelInfo,
   AgentTranscript,
   MessageChainMeta,
@@ -14,7 +15,307 @@ import type {
 import { slug } from './slug'
 import type { AiModelRef, AiReasoningEffort } from './types'
 
-export type { MessageChainMeta, MessageOrigin, MessageQuote }
+export type { AgentAttachmentKind, MessageChainMeta, MessageOrigin, MessageQuote }
+
+export type BotAttachmentKind = AgentAttachmentKind
+
+export type BotAttachmentExtractionStatus =
+  | 'pending'
+  | 'extracting'
+  | 'done'
+  | 'failed'
+  | 'skipped'
+  | 'unavailable'
+
+export interface BotAttachmentRecord {
+  id: string
+  botId: string
+  messageId: number | null
+  storedName: string
+  storedPath: string
+  originalPath: string | null
+  originalName: string
+  mimeType: string
+  sizeBytes: number
+  kind: BotAttachmentKind
+  extractionStatus: BotAttachmentExtractionStatus
+  extractionError: string | null
+  extractedText: string
+  imageDescription: string
+  /** True when non-empty extracted text exists in SQLite (populated even when list responses omit full text). */
+  hasExtractedText?: boolean
+  /** True when a non-empty image description exists in SQLite (populated even when list responses omit full text). */
+  hasImageDescription?: boolean
+  createdAt: number
+}
+
+export interface BotAttachmentSearchHit {
+  attachmentId: string
+  name: string
+  storedName: string
+  kind: BotAttachmentKind
+  mimeType: string
+  messageId: number | null
+  excerpt: string
+  rank: number
+}
+
+export interface BotAttachmentsListResult {
+  attachments: BotAttachmentRecord[]
+  totalSizeBytes: number
+}
+
+export const BOT_ATTACHMENTS_DIR_NAME = 'attachments'
+export const BOT_ATTACHMENT_MAX_FILENAME_CHARS = 80
+export const BOT_ATTACHMENT_MAX_EXTRACTED_CHARS = 512_000
+export const BOT_ATTACHMENT_READ_DEFAULT_MAX_CHARS = 24_000
+
+const ATTACHMENT_MIME_BY_EXT: Readonly<Record<string, string>> = {
+  // Images
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.bmp': 'image/bmp',
+  '.tif': 'image/tiff',
+  '.tiff': 'image/tiff',
+  '.heic': 'image/heic',
+  '.heif': 'image/heif',
+  '.avif': 'image/avif',
+  '.svg': 'image/svg+xml',
+  // Videos
+  '.mp4': 'video/mp4',
+  '.m4v': 'video/mp4',
+  '.mov': 'video/quicktime',
+  '.webm': 'video/webm',
+  '.mkv': 'video/x-matroska',
+  '.avi': 'video/x-msvideo',
+  '.wmv': 'video/x-ms-wmv',
+  '.ogv': 'video/ogg',
+  // Audio
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.m4a': 'audio/mp4',
+  '.aac': 'audio/aac',
+  '.ogg': 'audio/ogg',
+  '.opus': 'audio/opus',
+  '.flac': 'audio/flac',
+  // Documents
+  '.pdf': 'application/pdf',
+  '.doc': 'application/msword',
+  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  '.xls': 'application/vnd.ms-excel',
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  '.ppt': 'application/vnd.ms-powerpoint',
+  '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  '.odt': 'application/vnd.oasis.opendocument.text',
+  '.ods': 'application/vnd.oasis.opendocument.spreadsheet',
+  '.odp': 'application/vnd.oasis.opendocument.presentation',
+  '.epub': 'application/epub+zip',
+  '.msg': 'application/vnd.ms-outlook',
+  '.rtf': 'application/rtf',
+  '.zip': 'application/zip',
+  // Text & structured formats
+  '.txt': 'text/plain',
+  '.md': 'text/markdown',
+  '.markdown': 'text/markdown',
+  '.csv': 'text/csv',
+  '.tsv': 'text/tab-separated-values',
+  '.json': 'application/json',
+  '.jsonl': 'application/x-ndjson',
+  '.xml': 'application/xml',
+  '.html': 'text/html',
+  '.htm': 'text/html',
+  '.yaml': 'application/yaml',
+  '.yml': 'application/yaml',
+  '.toml': 'application/toml',
+  '.ini': 'text/plain',
+  '.log': 'text/plain',
+  '.sql': 'application/sql',
+  '.sh': 'text/x-shellscript',
+  '.py': 'text/x-python',
+  '.js': 'text/javascript',
+  '.mjs': 'text/javascript',
+  '.cjs': 'text/javascript',
+  '.ts': 'text/typescript',
+  '.tsx': 'text/typescript',
+  '.jsx': 'text/javascript',
+  '.css': 'text/css',
+  '.scss': 'text/x-scss',
+  '.rs': 'text/x-rust',
+  '.go': 'text/x-go',
+  '.java': 'text/x-java-source',
+  '.c': 'text/x-c',
+  '.cpp': 'text/x-c++',
+  '.h': 'text/x-c',
+  '.hpp': 'text/x-c++',
+  '.diff': 'text/x-diff',
+  '.patch': 'text/x-patch',
+}
+
+const DOCUMENT_EXTENSIONS: ReadonlySet<string> = new Set([
+  '.pdf',
+  '.doc',
+  '.docx',
+  '.xls',
+  '.xlsx',
+  '.ppt',
+  '.pptx',
+  '.odt',
+  '.ods',
+  '.odp',
+  '.epub',
+  '.msg',
+  '.rtf',
+  '.zip',
+  '.html',
+  '.htm',
+])
+
+const IMAGE_EXTENSIONS: ReadonlySet<string> = new Set([
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.gif',
+  '.webp',
+  '.bmp',
+  '.tif',
+  '.tiff',
+  '.heic',
+  '.heif',
+  '.avif',
+])
+
+const VIDEO_EXTENSIONS: ReadonlySet<string> = new Set(['.mp4', '.m4v', '.mov', '.webm', '.mkv', '.avi', '.wmv', '.ogv'])
+const AUDIO_EXTENSIONS: ReadonlySet<string> = new Set(['.mp3', '.wav', '.m4a', '.aac', '.ogg', '.opus', '.flac'])
+const TEXT_EXTENSIONS: ReadonlySet<string> = new Set([
+  '.txt',
+  '.md',
+  '.markdown',
+  '.csv',
+  '.tsv',
+  '.json',
+  '.jsonl',
+  '.xml',
+  '.svg',
+  '.yaml',
+  '.yml',
+  '.toml',
+  '.ini',
+  '.log',
+  '.sql',
+  '.sh',
+  '.py',
+  '.js',
+  '.mjs',
+  '.cjs',
+  '.ts',
+  '.tsx',
+  '.jsx',
+  '.css',
+  '.scss',
+  '.rs',
+  '.go',
+  '.java',
+  '.c',
+  '.cpp',
+  '.h',
+  '.hpp',
+  '.diff',
+  '.patch',
+])
+
+function lowercaseExt(fileName: string): string {
+  const base = fileName.split(/[\\/]/).pop() ?? fileName
+  const dot = base.lastIndexOf('.')
+  if (dot <= 0) return ''
+  return base.slice(dot).toLowerCase()
+}
+
+export function inferMimeTypeFromName(fileName: string, fallback = 'application/octet-stream'): string {
+  const ext = lowercaseExt(fileName)
+  return (ext && ATTACHMENT_MIME_BY_EXT[ext]) || fallback
+}
+
+export function classifyAttachmentKind(mimeType: string, fileName: string): BotAttachmentKind {
+  const mime = mimeType.trim().toLowerCase().split(';')[0] ?? ''
+  const ext = lowercaseExt(fileName)
+  if (ext === '.svg' || mime === 'image/svg+xml') return 'text'
+  if (mime.startsWith('image/') || IMAGE_EXTENSIONS.has(ext)) return 'image'
+  if (mime.startsWith('video/') || VIDEO_EXTENSIONS.has(ext)) return 'video'
+  if (mime.startsWith('audio/') || AUDIO_EXTENSIONS.has(ext)) return 'audio'
+  if (
+    DOCUMENT_EXTENSIONS.has(ext) ||
+    mime === 'application/pdf' ||
+    mime === 'application/zip' ||
+    mime === 'application/msword' ||
+    mime === 'application/vnd.ms-excel' ||
+    mime === 'application/vnd.ms-powerpoint' ||
+    mime === 'application/vnd.ms-outlook' ||
+    mime === 'application/epub+zip' ||
+    mime === 'application/rtf' ||
+    mime === 'text/html' ||
+    mime.startsWith('application/vnd.openxmlformats-officedocument.') ||
+    mime.startsWith('application/vnd.oasis.opendocument.')
+  ) {
+    return 'document'
+  }
+  if (
+    TEXT_EXTENSIONS.has(ext) ||
+    mime.startsWith('text/') ||
+    mime === 'application/json' ||
+    mime === 'application/xml' ||
+    mime === 'application/yaml' ||
+    mime === 'application/toml' ||
+    mime === 'application/sql' ||
+    mime === 'application/x-ndjson'
+  ) {
+    return 'text'
+  }
+  return 'file'
+}
+
+/**
+ * Sanitize an original attachment filename for safe cross-platform storage under
+ * `<botHome>/attachments/<seq>-<shortid>-<sanitized-original>`.
+ */
+export function sanitizeAttachmentFilename(originalName: string, maxChars = BOT_ATTACHMENT_MAX_FILENAME_CHARS): string {
+  const base = (originalName.split(/[\\/]/).pop() ?? '')
+    .replace(/[\u0000-\u001f\u007f]/g, '')
+    .replace(/[<>:"/\\|?*]/g, '-')
+    .replace(/\s+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^[.\s-]+|[.\s-]+$/g, '')
+
+  if (!base) return 'file'
+
+  const dot = base.lastIndexOf('.')
+  if (dot > 0 && dot < base.length - 1) {
+    const rawExt = base.slice(dot)
+    const ext = rawExt.length <= 16 ? rawExt : rawExt.slice(0, 16)
+    const stemLimit = Math.max(1, maxChars - ext.length)
+    const stem = base.slice(0, dot).slice(0, stemLimit).replace(/[.\s-]+$/g, '') || 'file'
+    return `${stem}${ext}`
+  }
+  return base.slice(0, maxChars).replace(/[.\s-]+$/g, '') || 'file'
+}
+
+/** Format a unique durable storage filename: `<seq>-<shortid>-<sanitized-original>`. */
+export function formatAttachmentStorageName(seq: number, shortId: string, originalName: string): string {
+  const paddedSeq = String(Math.max(1, Math.floor(seq))).padStart(4, '0')
+  const cleanId = shortId.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 12) || '0000'
+  return `${paddedSeq}-${cleanId}-${sanitizeAttachmentFilename(originalName)}`
+}
+
+/** Human-readable byte size for manifests, UI headers, and attachment rows. */
+export function formatAttachmentBytes(bytes: number): string {
+  const size = Number.isFinite(bytes) ? Math.max(0, bytes) : 0
+  if (size < 1024) return `${Math.round(size)} B`
+  if (size < 1024 * 1024) return `${(size / 1024).toFixed(size < 10 * 1024 ? 1 : 0)} KB`
+  if (size < 1024 * 1024 * 1024) return `${(size / (1024 * 1024)).toFixed(1)} MB`
+  return `${(size / (1024 * 1024 * 1024)).toFixed(2)} GB`
+}
 
 export interface BotSettings {
   /**
@@ -213,6 +514,8 @@ export interface BotDetail {
   model: AgentModelInfo | null
   reasoningEffort: AiReasoningEffort
   models: AgentModelInfo[]
+  /** Stored attachment metadata for this bot (used to resolve live vs deleted chips and populate the attachments view). */
+  attachments?: BotAttachmentRecord[]
 }
 
 export interface CreateBotInput {
@@ -450,8 +753,18 @@ export function renderBotPersonaPrompt(
   sections.push(
     [
       '## Conversation history and memory',
-      '- Older conversation turns may be summarized to keep your active context compact. When you need exact wording, earlier decisions, or details from before the summary, use `bot_search_history` to find relevant messages and `bot_read_message` to read a specific message in full.',
+      '- Older conversation turns may be summarized to keep your active context compact. When you need exact wording, earlier decisions, or details from before the summary, use `bot_search_history` to find relevant messages and stored attachments, and `bot_read_message` to read a specific message in full.',
       '- Save durable details as they come up using `remember` (user preferences, project decisions, recurring names or entities, and standing rules). Use `recall_memories` to search your saved memories when needed.',
+    ].join('\n'),
+  )
+  sections.push(
+    [
+      '## Attachments',
+      '- User-attached files are copied into your durable attachment store (`attachments/` inside your home folder) and listed in an `<attachments-manifest>` block with each attachment’s `id`, stored path, MIME type, and size.',
+      '- Use `bot_read_attachment(attachmentId)` to fetch metadata, extracted Markdown text (for documents), image descriptions, or (for images on vision-capable models) the image itself on demand. Document text is never auto-inlined unless it is a small plain-text file.',
+      '- Use `bot_search_history` to search both messages and stored attachments (by name, extracted text, or image description) even after compaction.',
+      '- Use `bot_attachment_add(path, name?)` to save reports, exports, screenshots, or other files you create into your attachment store so the user can inspect and search them.',
+      '- Use `bot_attachment_delete(attachmentId)` only when an attachment should be permanently removed from the store (deletions are hard deletes and are audit-logged).',
     ].join('\n'),
   )
   const messagingLines = [

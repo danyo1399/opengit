@@ -189,6 +189,14 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
           cache: pnpm
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Build opengit-extract sidecar
+        shell: bash
+        run: node scripts/build-extract-sidecar.mjs
+
       - name: Install dependencies
         env:
           # Prevent restoring pnpm's side-effects cache (compiled native addons like node-pty)

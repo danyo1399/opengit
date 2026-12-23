@@ -950,6 +950,27 @@
   border-color: color-mix(in srgb, var(--accent) 45%, var(--border-soft));
   background: var(--bg-hover);
 }
+.og-chat__chip--button {
+  font: inherit;
+  cursor: pointer;
+  padding-right: 8px;
+}
+.og-chat__chip--deleted {
+  opacity: 0.68;
+  border-style: dashed;
+  color: var(--text-muted);
+}
+.og-chat__chip--deleted .og-chat__chip-name {
+  text-decoration: line-through;
+}
+.og-chat__chip-deleted-tag {
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: var(--danger);
+  margin-left: 2px;
+}
 .og-chat__chip-preview {
   display: inline-flex;
   align-items: center;

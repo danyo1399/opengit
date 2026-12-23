@@ -2,7 +2,7 @@
  * Right-side Bots pane: profile-scoped list of persistent AI assistants and
  * Teams/WhatsApp-style chat view with quote replies and shared transcript items.
  */
-import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react'
 import {
   AlertTriangle,
   ArrowDown,
@@ -12,10 +12,12 @@ import {
   EllipsisVertical,
   Eye,
   EyeOff,
+  FileText,
   FolderOpen,
   Info,
   LoaderCircle,
   Minimize2,
+  Paperclip,
   Pencil,
   Plus,
   Reply,
@@ -52,9 +54,11 @@ import { useApp } from '@renderer/state/appStore'
 import { useBots } from '@renderer/state/botStore'
 import { openContextMenu, openDropdown, type MenuItem } from '@renderer/state/uiStore'
 import { Button, IconButton } from '@renderer/ui/Button'
+import { ImagePreviewModal, type ImagePreviewItem } from '@renderer/ui/ImagePreviewModal'
 import { Banner, EmptyState } from '@renderer/ui/Misc'
 import { MarkdownView } from '@renderer/components/code/MarkdownView'
 import { ChatComposerGhost } from '@renderer/components/chat/ChatComposerGhost'
+import { releasePendingAttachments, useFileAttachments } from '@renderer/components/chat/useFileAttachments'
 import { useMessageHistoryRecall } from '@renderer/components/chat/useMessageHistoryRecall'
 import {
   ApprovalItem,
@@ -67,6 +71,7 @@ import {
 } from '@renderer/components/chat/ChatTranscriptItems'
 import { cx } from '@renderer/util/cx'
 import { joinPath } from '@renderer/util/paths'
+import { BotAttachmentsView } from './BotAttachmentsView'
 import { confirmDeleteBot, openCompactBotDialog, openCreateBotDialog, openEditBotDialog } from './botDialogs'
 import '../../styles/agentChat.css'
 import '../../styles/bots.css'
@@ -131,6 +136,9 @@ function BotBubbleItem({
   onQuote,
   onJumpToMessage,
   onAnswerApproval,
+  onPreviewImage,
+  liveAttachmentIds,
+  onInspectAttachment,
   highlightedId,
 }: {
   item: AgentTranscriptItem
@@ -140,6 +148,9 @@ function BotBubbleItem({
   onQuote: (quote: MessageQuote) => void
   onJumpToMessage: (messageId: string) => void
   onAnswerApproval: (requestId: string, answer: 'once' | 'always' | 'deny') => Promise<void>
+  onPreviewImage: (items: ImagePreviewItem[], activeIndex: number) => void
+  liveAttachmentIds?: ReadonlySet<string>
+  onInspectAttachment?: (attachmentId: string) => void
   highlightedId: string | null
 }) {
   switch (item.kind) {
@@ -160,7 +171,14 @@ function BotBubbleItem({
                 <Info className="og-bots__origin-icon" aria-hidden />
                 <span>{systemLabel ? `System · ${systemLabel}` : 'System'}</span>
               </div>
-              {item.attachments?.length ? <Attachments items={item.attachments} /> : null}
+              {item.attachments?.length ? (
+                <Attachments
+                  items={item.attachments}
+                  onPreviewImage={onPreviewImage}
+                  liveAttachmentIds={liveAttachmentIds}
+                  onInspectAttachment={onInspectAttachment}
+                />
+              ) : null}
               {item.text && <div className="og-bots__bubble-text">{item.text}</div>}
               {item.at !== undefined && (
                 <div className="og-bots__bubble-meta">
@@ -203,7 +221,14 @@ function BotBubbleItem({
                 {item.chain && <span className="og-bots__origin-hop">hop {item.chain.hops}</span>}
               </div>
               {item.quote && <QuoteBlock quote={item.quote} botName={bot.name} onJump={onJumpToMessage} />}
-              {item.attachments?.length ? <Attachments items={item.attachments} /> : null}
+              {item.attachments?.length ? (
+                <Attachments
+                  items={item.attachments}
+                  onPreviewImage={onPreviewImage}
+                  liveAttachmentIds={liveAttachmentIds}
+                  onInspectAttachment={onInspectAttachment}
+                />
+              ) : null}
               {item.text && <div className="og-bots__bubble-text">{item.text}</div>}
               {item.at !== undefined && (
                 <div className="og-bots__bubble-meta">
@@ -249,7 +274,14 @@ function BotBubbleItem({
         >
           <div className="og-bots__bubble og-bots__bubble--user selectable">
             {item.quote && <QuoteBlock quote={item.quote} botName={bot.name} onJump={onJumpToMessage} />}
-            {item.attachments?.length ? <Attachments items={item.attachments} /> : null}
+            {item.attachments?.length ? (
+              <Attachments
+                items={item.attachments}
+                onPreviewImage={onPreviewImage}
+                liveAttachmentIds={liveAttachmentIds}
+                onInspectAttachment={onInspectAttachment}
+              />
+            ) : null}
             {item.text && <div className="og-bots__bubble-text">{item.text}</div>}
             {item.at !== undefined && (
               <div className="og-bots__bubble-meta">
@@ -550,6 +582,8 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
   const loadingBotId = useBots((state) => state.loadingBotId)
   const pendingQuote = useBots((state) => state.pendingQuotes[bot.id] ?? null)
   const draft = useBots((state) => state.drafts[bot.id] ?? '')
+  const storedAttachments = useBots((state) => state.attachmentsByBot[bot.id])
+  const attachmentsLoaded = useBots((state) => Boolean(state.attachmentsLoadedByBot[bot.id]))
   const {
     showList,
     sendPrompt,
@@ -565,11 +599,43 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
 
   const [pinned, setPinned] = useState(true)
   const [highlightedId, setHighlightedId] = useState<string | null>(null)
+  const [showAttachmentsView, setShowAttachmentsView] = useState(false)
+  const [pendingJumpMessageId, setPendingJumpMessageId] = useState<string | null>(null)
+  const [imagePreview, setImagePreview] = useState<
+    | { kind: 'pending'; key: number }
+    | { kind: 'message'; items: ImagePreviewItem[]; index: number }
+    | null
+  >(null)
   const scrollerRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
   const pinnedRef = useRef(true)
   const lastScrollTop = useRef(0)
   const highlightTimerRef = useRef<number | null>(null)
+
+  const effectiveModel = botModel ?? defaultModel
+  const fileAttachments = useFileAttachments({
+    scopeKey: bot.id,
+    disabled: !effectiveModel,
+    onDetach: (removedKey, replacementPreviewKey) => {
+      setImagePreview((prev) => {
+        if (prev?.kind !== 'pending' || prev.key !== removedKey) return prev
+        return replacementPreviewKey !== null ? { kind: 'pending', key: replacementPreviewKey } : null
+      })
+    },
+    onClear: () => setImagePreview((prev) => (prev?.kind === 'pending' ? null : prev)),
+  })
+  const { attached, dropping, pickerRef, pendingPreviewItems, detach } = fileAttachments
+  const liveAttachmentIds = useMemo(() => {
+    if (!attachmentsLoaded) return undefined
+    return new Set((storedAttachments ?? []).map((item) => item.id))
+  }, [attachmentsLoaded, storedAttachments])
+  const storedAttachmentCount = storedAttachments?.length ?? 0
+
+  useEffect(() => {
+    setShowAttachmentsView(false)
+    setImagePreview(null)
+    setPendingJumpMessageId(null)
+  }, [bot.id])
 
   useEffect(
     () => () => {
@@ -627,7 +693,16 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
 
   useLayoutEffect(() => {
     syncInputHeight()
-  }, [draft, pendingQuote])
+  }, [draft, pendingQuote, attached.length])
+
+  useEffect(() => {
+    if (!pendingJumpMessageId || showAttachmentsView) return
+    const frame = requestAnimationFrame(() => {
+      jumpToMessage(pendingJumpMessageId)
+      setPendingJumpMessageId(null)
+    })
+    return () => cancelAnimationFrame(frame)
+  }, [pendingJumpMessageId, showAttachmentsView])
 
   useEffect(() => {
     requestAnimationFrame(() => inputRef.current?.focus())
@@ -695,7 +770,6 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
     openContextMenu(event, items)
   }
 
-  const effectiveModel = botModel ?? defaultModel
   const supportedEfforts = modelReasoningLevels(effectiveModel)
   const activeReasoning = clampReasoningEffort(
     botReasoning ?? bot.reasoningEffort ?? defaultReasoningEffort,
@@ -713,11 +787,27 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
   const busy = Boolean(transcript?.busy || bot.busy || bot.compacting)
   const queuedMessages = transcript?.queued ?? []
   const activity = activeTranscriptStatus(transcript, { hideThinkingAndTools: !showThinkingAndTools })
-  const canSend = Boolean(effectiveModel && draft.trim() && !busy && !recall.isActive)
+  const imagesUnsupported = Boolean(effectiveModel && !effectiveModel.images && fileAttachments.hasImages)
+  const canSend = Boolean(
+    effectiveModel && !recall.isActive && (draft.trim() || attached.length > 0) && !imagesUnsupported,
+  )
   const canCompact = Boolean(!busy && effectiveModel && (bot.piSessionFile || (transcript && transcript.items.length > 0)))
+  const paste = fileAttachments.createPasteHandler(inputRef)
+  const openMessageImagePreview = (items: ImagePreviewItem[], index: number) =>
+    setImagePreview({ kind: 'message', items, index })
+  const activePendingPreviewIndex =
+    imagePreview?.kind === 'pending'
+      ? pendingPreviewItems.findIndex((item) => Number(item.key) === imagePreview.key)
+      : -1
 
   const openBotHeaderMenu = (event: ReactMouseEvent<HTMLButtonElement>) => {
     const items: MenuItem[] = [
+      {
+        label: storedAttachmentCount > 0 ? `Attachments (${storedAttachmentCount})` : 'Attachments',
+        icon: <Paperclip />,
+        checked: showAttachmentsView,
+        onSelect: () => setShowAttachmentsView((prev) => !prev),
+      },
       {
         label: !showThinkingAndTools && hiddenCount > 0 ? `Show thinking & tool calls (${hiddenCount})` : 'Show thinking & tool calls',
         icon: showThinkingAndTools ? <Eye /> : <EyeOff />,
@@ -753,8 +843,19 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
   const handleSend = () => {
     if (!canSend) return
     recall.dismiss()
+    const sendScopeVersion = fileAttachments.getScopeVersion()
+    const sendingFiles = fileAttachments.takeForSend()
+    setImagePreview((prev) => (prev?.kind === 'pending' ? null : prev))
     scrollToBottom()
-    void sendPrompt(bot.id, draft)
+    const sentText = draft
+    void sendPrompt(
+      bot.id,
+      sentText,
+      sendingFiles.length > 0 ? sendingFiles.map((item) => item.attachment) : undefined,
+    ).then((ok) => {
+      if (ok) releasePendingAttachments(sendingFiles)
+      else fileAttachments.restore(sendingFiles, sendScopeVersion)
+    })
   }
 
   return (
@@ -773,6 +874,16 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
           {bot.name}
         </span>
         <div className="og-bots__header-actions">
+          <IconButton
+            icon={Paperclip}
+            label={storedAttachmentCount > 0 ? `Attachments (${storedAttachmentCount})` : 'Attachments'}
+            tip={storedAttachmentCount > 0 ? `Attachments (${storedAttachmentCount})` : 'View stored attachments'}
+            size="sm"
+            active={showAttachmentsView}
+            aria-pressed={showAttachmentsView}
+            onClick={() => setShowAttachmentsView((prev) => !prev)}
+            data-testid="bot-attachments-toggle"
+          />
           <IconButton
             icon={showThinkingAndTools ? Eye : EyeOff}
             label="Show thinking & tool calls"
@@ -878,6 +989,17 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
         )}
       </div>
 
+      {showAttachmentsView ? (
+        <BotAttachmentsView
+          bot={bot}
+          onBack={() => setShowAttachmentsView(false)}
+          onJumpToMessage={(messageId) => {
+            setShowAttachmentsView(false)
+            setPendingJumpMessageId(String(messageId))
+          }}
+          onPreviewImage={(item) => setImagePreview({ kind: 'message', items: [item], index: 0 })}
+        />
+      ) : (
       <div className="og-chat__body">
         <div className="og-chat__transcript-wrap">
           <div
@@ -932,6 +1054,9 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
                 onQuote={handleQuote}
                 onJumpToMessage={jumpToMessage}
                 onAnswerApproval={answerApproval}
+                onPreviewImage={openMessageImagePreview}
+                liveAttachmentIds={liveAttachmentIds}
+                onInspectAttachment={() => setShowAttachmentsView(true)}
                 highlightedId={highlightedId}
               />
             ))}
@@ -970,7 +1095,14 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
               {queuedMessages.map((item) => (
                 <div key={item.id} className="og-chat__queued-item" data-testid="bot-queued-item">
                   <div className="og-chat__queued-content">
-                    {item.attachments?.length ? <Attachments items={item.attachments} /> : null}
+                    {item.attachments?.length ? (
+                      <Attachments
+                        items={item.attachments}
+                        onPreviewImage={openMessageImagePreview}
+                        liveAttachmentIds={liveAttachmentIds}
+                        onInspectAttachment={() => setShowAttachmentsView(true)}
+                      />
+                    ) : null}
                     {item.text && <div className="og-chat__queued-text selectable">{item.text}</div>}
                   </div>
                 </div>
@@ -979,7 +1111,13 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
           </section>
         )}
 
-        <div className="og-chat__composer og-bots__composer" data-testid="bot-composer">
+        <div
+          className={cx('og-chat__composer og-bots__composer', dropping && 'og-chat__composer--dropping')}
+          data-testid="bot-composer"
+          onDragOver={fileAttachments.onDragOver}
+          onDragLeave={fileAttachments.onDragLeave}
+          onDrop={fileAttachments.onDrop}
+        >
           {pendingQuote && (
             <div className="og-bots__composer-quote" data-testid="bot-composer-quote">
               <div className="og-bots__composer-quote-body">
@@ -999,6 +1137,59 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
             </div>
           )}
 
+          {attached.length > 0 && (
+            <div className="og-chat__attachments og-chat__attachments--pending" data-testid="bot-attachments">
+              {attached.map((item) =>
+                item.preview ? (
+                  <span
+                    key={item.key}
+                    className="og-chat__chip og-chat__chip--image og-chat__chip--previewable"
+                    title={'path' in item.attachment ? item.attachment.path : item.name}
+                  >
+                    <button
+                      type="button"
+                      className="og-chat__chip-preview"
+                      aria-label={`Preview ${item.name}`}
+                      data-tip={`Preview ${item.name}`}
+                      data-testid="bot-attachment-preview"
+                      onClick={() => setImagePreview({ kind: 'pending', key: item.key })}
+                    >
+                      <img className="og-chat__chip-thumb" src={item.preview} alt="" />
+                      <span className="og-chat__chip-name">{item.name}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="og-chat__chip-remove"
+                      aria-label={`Take off ${item.name}`}
+                      onClick={() => detach(item.key)}
+                    >
+                      <X aria-hidden />
+                    </button>
+                  </span>
+                ) : (
+                  <span key={item.key} className="og-chat__chip" title={'path' in item.attachment ? item.attachment.path : item.name}>
+                    <FileText className="og-btn__icon" aria-hidden />
+                    <span className="og-chat__chip-name">{item.name}</span>
+                    <button
+                      type="button"
+                      className="og-chat__chip-remove"
+                      aria-label={`Take off ${item.name}`}
+                      onClick={() => detach(item.key)}
+                    >
+                      <X aria-hidden />
+                    </button>
+                  </span>
+                ),
+              )}
+            </div>
+          )}
+
+          {imagesUnsupported && effectiveModel && (
+            <div className="og-chat__composer-note" data-testid="bot-no-images">
+              {effectiveModel.name} cannot be given images. Pick a model that can, or take the images off.
+            </div>
+          )}
+
           <div className="og-chat__input-wrap">
             <textarea
               ref={inputRef}
@@ -1007,9 +1198,11 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
               placeholder={
                 recall.isActive
                   ? ''
-                  : effectiveModel
-                    ? `Message ${bot.name}…`
-                    : 'Configure an AI model in Preferences to chat…'
+                  : !effectiveModel
+                    ? 'Configure an AI model in Preferences to chat…'
+                    : busy
+                      ? `Queue a follow-up message for ${bot.name}…`
+                      : `Message ${bot.name}… (paste or drop files to attach)`
               }
               aria-label={`Message ${bot.name}`}
               data-testid="bot-input"
@@ -1017,6 +1210,7 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
               value={draft}
               onChange={(event) => setDraft(bot.id, event.target.value)}
               onBlur={recall.dismiss}
+              onPaste={paste}
               onKeyDown={(event) => {
                 if (recall.onKeyDown(event)) return
                 if (event.key === 'Escape' && pendingQuote) {
@@ -1034,6 +1228,25 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
           </div>
 
           <div className="og-chat__composer-actions">
+            <input
+              ref={pickerRef}
+              type="file"
+              multiple
+              hidden
+              data-testid="bot-file-input"
+              onChange={fileAttachments.onFileInputChange}
+            />
+            <div className="og-chat__composer-left">
+              <IconButton
+                icon={Paperclip}
+                label="Attach files"
+                tip="Attach images, videos, or documents"
+                size="sm"
+                disabled={!effectiveModel}
+                onClick={fileAttachments.openPicker}
+                data-testid="bot-attach"
+              />
+            </div>
             {busy && (
               <Button
                 size="sm"
@@ -1053,11 +1266,32 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
               onClick={handleSend}
               data-testid="bot-send"
             >
-              Send
+              {busy ? 'Queue' : 'Send'}
             </Button>
           </div>
         </div>
       </div>
+      )}
+      {imagePreview?.kind === 'pending' && activePendingPreviewIndex >= 0 && (
+        <ImagePreviewModal
+          items={pendingPreviewItems}
+          activeIndex={activePendingPreviewIndex}
+          onSelect={(index) => {
+            const next = pendingPreviewItems[index]
+            if (next) setImagePreview({ kind: 'pending', key: Number(next.key) })
+          }}
+          onClose={() => setImagePreview(null)}
+          onRemove={(item) => detach(Number(item.key))}
+        />
+      )}
+      {imagePreview?.kind === 'message' && (
+        <ImagePreviewModal
+          items={imagePreview.items}
+          activeIndex={imagePreview.index}
+          onSelect={(index) => setImagePreview((prev) => (prev?.kind === 'message' ? { ...prev, index } : prev))}
+          onClose={() => setImagePreview(null)}
+        />
+      )}
     </div>
   )
 }

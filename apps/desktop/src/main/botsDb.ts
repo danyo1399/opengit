@@ -30,6 +30,10 @@ import {
   parseMessageQuote,
   serializeBotSettingsJson,
   validBotMemoryKind,
+  type BotAttachmentExtractionStatus,
+  type BotAttachmentKind,
+  type BotAttachmentRecord,
+  type BotAttachmentSearchHit,
   type BotMemoryItem,
   type BotMemoryKind,
   type BotSettings,
@@ -125,7 +129,7 @@ export interface BotToolApprovalRecord {
   updatedAt: number
 }
 
-export const BOTS_SCHEMA_VERSION = 7
+export const BOTS_SCHEMA_VERSION = 8
 
 function parseModelJson(raw: unknown): AiModelRef | null {
   if (typeof raw !== 'string' || !raw.trim()) return null
@@ -199,6 +203,54 @@ function rowToToolApprovalRecord(row: Record<string, unknown>): BotToolApprovalR
     toolName: String(row.tool_name),
     policy: 'always',
     updatedAt: Number(row.updated_at),
+  }
+}
+
+function validAttachmentKind(value: unknown): BotAttachmentKind {
+  if (
+    value === 'image' ||
+    value === 'video' ||
+    value === 'audio' ||
+    value === 'document' ||
+    value === 'text' ||
+    value === 'file'
+  ) {
+    return value
+  }
+  return 'file'
+}
+
+function validExtractionStatus(value: unknown): BotAttachmentExtractionStatus {
+  if (
+    value === 'pending' ||
+    value === 'extracting' ||
+    value === 'done' ||
+    value === 'failed' ||
+    value === 'skipped' ||
+    value === 'unavailable'
+  ) {
+    return value
+  }
+  return 'pending'
+}
+
+function rowToAttachmentRecord(row: Record<string, unknown>): BotAttachmentRecord {
+  return {
+    id: String(row.id),
+    botId: String(row.bot_id),
+    messageId: row.message_id === null || row.message_id === undefined ? null : Number(row.message_id),
+    storedName: String(row.stored_name ?? ''),
+    storedPath: String(row.stored_path ?? ''),
+    originalPath: typeof row.original_path === 'string' && row.original_path.trim() ? row.original_path : null,
+    originalName: String(row.original_name ?? ''),
+    mimeType: String(row.mime_type ?? 'application/octet-stream'),
+    sizeBytes: Math.max(0, Number(row.size_bytes ?? 0) || 0),
+    kind: validAttachmentKind(row.kind),
+    extractionStatus: validExtractionStatus(row.extraction_status),
+    extractionError: typeof row.extraction_error === 'string' && row.extraction_error.trim() ? row.extraction_error : null,
+    extractedText: typeof row.extracted_text === 'string' ? row.extracted_text : '',
+    imageDescription: typeof row.image_description === 'string' ? row.image_description : '',
+    createdAt: Number(row.created_at ?? 0),
   }
 }
 
@@ -416,6 +468,23 @@ export interface BotsDb {
   setToolApproval(botId: string, toolName: string, policy: 'always', updatedAt?: number): void
   deleteToolApproval(botId: string, toolName: string): boolean
   clearToolApprovals(botId: string): number
+  nextAttachmentSeq(botId: string): number
+  insertAttachment(input: BotAttachmentRecord): BotAttachmentRecord
+  linkAttachmentsToMessage(botId: string, attachmentIds: readonly string[], messageId: number): void
+  updateAttachmentExtraction(
+    botId: string,
+    attachmentId: string,
+    patch: {
+      extractionStatus: BotAttachmentExtractionStatus
+      extractionError?: string | null
+      extractedText?: string
+      imageDescription?: string
+    },
+  ): BotAttachmentRecord | null
+  getAttachment(botId: string, attachmentId: string): BotAttachmentRecord | null
+  listAttachments(botId: string): BotAttachmentRecord[]
+  deleteAttachment(botId: string, attachmentId: string): BotAttachmentRecord | null
+  searchAttachments(botId: string, options: { query: string; limit?: number }): BotAttachmentSearchHit[]
   verifyFtsIntegrity(): void
   hydrateTranscript(botId: string): { transcript: AgentTranscript; rowIds: Map<number, number> }
   close(): void
@@ -604,12 +673,55 @@ export const BOTS_MIGRATIONS: readonly Migration[] = [
       }
     },
   },
+  {
+    version: 8,
+    description: 'Add bot_attachments table and FTS5 index for durable attachment storage and search',
+    up({ db }) {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS bot_attachments (
+          seq               INTEGER PRIMARY KEY AUTOINCREMENT,
+          id                TEXT NOT NULL UNIQUE,
+          bot_id            TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+          message_id        INTEGER REFERENCES bot_messages(id) ON DELETE SET NULL,
+          stored_name       TEXT NOT NULL,
+          stored_path       TEXT NOT NULL,
+          original_path     TEXT,
+          original_name     TEXT NOT NULL,
+          mime_type         TEXT NOT NULL,
+          size_bytes        INTEGER NOT NULL,
+          kind              TEXT NOT NULL,
+          extraction_status TEXT NOT NULL DEFAULT 'pending',
+          extraction_error  TEXT,
+          extracted_text    TEXT NOT NULL DEFAULT '',
+          image_description TEXT NOT NULL DEFAULT '',
+          created_at        INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_bot_attachments_bot_id_created ON bot_attachments(bot_id, created_at DESC, seq DESC);
+        CREATE INDEX IF NOT EXISTS idx_bot_attachments_message_id ON bot_attachments(message_id);
+        CREATE VIRTUAL TABLE IF NOT EXISTS bot_attachments_fts USING fts5(
+          original_name,
+          extracted_text,
+          image_description,
+          content='bot_attachments',
+          content_rowid='seq',
+          tokenize='unicode61'
+        );
+        INSERT INTO bot_attachments_fts(bot_attachments_fts) VALUES('rebuild');
+      `)
+    },
+  },
 ]
 
-/** Verify both external-content FTS5 indexes are internally consistent. */
+/** Verify external-content FTS5 indexes are internally consistent. */
 export function verifyBotsFtsIntegrity(db: SqliteDatabase): void {
   db.exec("INSERT INTO bot_messages_fts(bot_messages_fts) VALUES('integrity-check');")
   db.exec("INSERT INTO bot_memory_fts(bot_memory_fts) VALUES('integrity-check');")
+  const hasAttachmentsFts = db
+    .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bot_attachments_fts'")
+    .get()
+  if (hasAttachmentsFts) {
+    db.exec("INSERT INTO bot_attachments_fts(bot_attachments_fts) VALUES('integrity-check');")
+  }
 }
 
 export interface OpenBotsDbOptions {
@@ -720,6 +832,41 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
   const stmtDeleteToolApproval = db.prepare('DELETE FROM bot_tool_approvals WHERE bot_id = ? AND tool_name = ?')
   const stmtClearToolApprovals = db.prepare('DELETE FROM bot_tool_approvals WHERE bot_id = ?')
 
+  const stmtNextAttachmentSeq = db.prepare("SELECT seq FROM sqlite_sequence WHERE name = 'bot_attachments'")
+  const stmtMaxAttachmentSeq = db.prepare('SELECT COALESCE(MAX(seq), 0) AS max_seq FROM bot_attachments')
+  const stmtInsertAttachment = db.prepare(`
+    INSERT INTO bot_attachments (
+      id, bot_id, message_id, stored_name, stored_path, original_path, original_name,
+      mime_type, size_bytes, kind, extraction_status, extraction_error, extracted_text,
+      image_description, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `)
+  const stmtGetAttachment = db.prepare('SELECT * FROM bot_attachments WHERE bot_id = ? AND id = ?')
+  const stmtListAttachments = db.prepare(
+    'SELECT * FROM bot_attachments WHERE bot_id = ? ORDER BY created_at DESC, seq DESC',
+  )
+  const stmtListAttachmentsForDelete = db.prepare(
+    'SELECT seq, original_name, extracted_text, image_description FROM bot_attachments WHERE bot_id = ?',
+  )
+  const stmtLinkAttachmentMessage = db.prepare(
+    'UPDATE bot_attachments SET message_id = ? WHERE bot_id = ? AND id = ?',
+  )
+  const stmtUpdateAttachmentExtraction = db.prepare(`
+    UPDATE bot_attachments SET
+      extraction_status = ?,
+      extraction_error = ?,
+      extracted_text = ?,
+      image_description = ?
+    WHERE bot_id = ? AND id = ?
+  `)
+  const stmtDeleteAttachment = db.prepare('DELETE FROM bot_attachments WHERE bot_id = ? AND id = ?')
+  const stmtFtsInsertAttachment = db.prepare(
+    'INSERT INTO bot_attachments_fts(rowid, original_name, extracted_text, image_description) VALUES (?, ?, ?, ?)',
+  )
+  const stmtFtsDeleteAttachment = db.prepare(
+    "INSERT INTO bot_attachments_fts(bot_attachments_fts, rowid, original_name, extracted_text, image_description) VALUES ('delete', ?, ?, ?, ?)",
+  )
+
   function pruneMemoriesInTx(botId: string, maxMemories: number): number {
     const cap = Math.max(0, Math.floor(maxMemories))
     const countRow = stmtCountMemories.get(botId)
@@ -823,6 +970,15 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
         const memRows = stmtListMemoriesForDelete.all(id)
         for (const row of memRows) {
           stmtFtsDeleteMemory.run(Number(row.id), String(row.content ?? ''), String(row.kind ?? 'fact'))
+        }
+        const attRows = stmtListAttachmentsForDelete.all(id)
+        for (const row of attRows) {
+          stmtFtsDeleteAttachment.run(
+            Number(row.seq),
+            String(row.original_name ?? ''),
+            String(row.extracted_text ?? ''),
+            String(row.image_description ?? ''),
+          )
         }
         const res = stmtDeleteBot.run(id)
         return Number(res.changes) > 0
@@ -1119,9 +1275,160 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
       const res = stmtClearToolApprovals.run(botId)
       return Number(res.changes)
     },
+    nextAttachmentSeq(_botId) {
+      const seqRow = stmtNextAttachmentSeq.get()
+      if (seqRow && seqRow.seq !== undefined && seqRow.seq !== null) {
+        return Number(seqRow.seq) + 1
+      }
+      const maxRow = stmtMaxAttachmentSeq.get()
+      return Number(maxRow?.max_seq ?? 0) + 1
+    },
+    insertAttachment(input) {
+      return withTransaction(db, () => {
+        const res = stmtInsertAttachment.run(
+          input.id,
+          input.botId,
+          input.messageId ?? null,
+          input.storedName,
+          input.storedPath,
+          input.originalPath ?? null,
+          input.originalName,
+          input.mimeType,
+          Math.max(0, Math.floor(input.sizeBytes)),
+          validAttachmentKind(input.kind),
+          validExtractionStatus(input.extractionStatus),
+          input.extractionError ?? null,
+          input.extractedText ?? '',
+          input.imageDescription ?? '',
+          input.createdAt,
+        )
+        const seq = Number(res.lastInsertRowid)
+        stmtFtsInsertAttachment.run(
+          seq,
+          input.originalName,
+          input.extractedText ?? '',
+          input.imageDescription ?? '',
+        )
+        return {
+          ...input,
+          messageId: input.messageId ?? null,
+          originalPath: input.originalPath ?? null,
+          extractionError: input.extractionError ?? null,
+          extractedText: input.extractedText ?? '',
+          imageDescription: input.imageDescription ?? '',
+        }
+      })
+    },
+    linkAttachmentsToMessage(botId, attachmentIds, messageId) {
+      if (attachmentIds.length === 0) return
+      withTransaction(db, () => {
+        for (const attachmentId of attachmentIds) {
+          stmtLinkAttachmentMessage.run(messageId, botId, attachmentId)
+        }
+      })
+    },
+    updateAttachmentExtraction(botId, attachmentId, patch) {
+      return withTransaction(db, () => {
+        const existing = stmtGetAttachment.get(botId, attachmentId)
+        if (!existing) return null
+        const seq = Number(existing.seq)
+        const prevOriginalName = String(existing.original_name ?? '')
+        const prevExtracted = String(existing.extracted_text ?? '')
+        const prevDescription = String(existing.image_description ?? '')
+        const nextStatus = validExtractionStatus(patch.extractionStatus)
+        const nextError = patch.extractionError !== undefined ? patch.extractionError : (existing.extraction_error as string | null)
+        const nextExtracted = patch.extractedText !== undefined ? patch.extractedText : prevExtracted
+        const nextDescription = patch.imageDescription !== undefined ? patch.imageDescription : prevDescription
+        const ftsChanged = nextExtracted !== prevExtracted || nextDescription !== prevDescription
+        if (ftsChanged) {
+          stmtFtsDeleteAttachment.run(seq, prevOriginalName, prevExtracted, prevDescription)
+        }
+        stmtUpdateAttachmentExtraction.run(
+          nextStatus,
+          nextError ?? null,
+          nextExtracted,
+          nextDescription,
+          botId,
+          attachmentId,
+        )
+        if (ftsChanged) {
+          stmtFtsInsertAttachment.run(seq, prevOriginalName, nextExtracted, nextDescription)
+        }
+        const updated = stmtGetAttachment.get(botId, attachmentId)
+        return updated ? rowToAttachmentRecord(updated) : null
+      })
+    },
+    getAttachment(botId, attachmentId) {
+      const row = stmtGetAttachment.get(botId, attachmentId)
+      return row ? rowToAttachmentRecord(row) : null
+    },
+    listAttachments(botId) {
+      return stmtListAttachments.all(botId).map(rowToAttachmentRecord)
+    },
+    deleteAttachment(botId, attachmentId) {
+      return withTransaction(db, () => {
+        const existing = stmtGetAttachment.get(botId, attachmentId)
+        if (!existing) return null
+        const seq = Number(existing.seq)
+        stmtFtsDeleteAttachment.run(
+          seq,
+          String(existing.original_name ?? ''),
+          String(existing.extracted_text ?? ''),
+          String(existing.image_description ?? ''),
+        )
+        stmtDeleteAttachment.run(botId, attachmentId)
+        return rowToAttachmentRecord(existing)
+      })
+    },
+    searchAttachments(botId, options) {
+      const queries = buildFtsQueries(options.query)
+      if (!queries) return []
+      const limit = Math.max(1, Math.min(50, Math.floor(options.limit ?? 10)))
+      const sql = `
+        SELECT
+          a.id,
+          a.original_name,
+          a.stored_name,
+          a.kind,
+          a.mime_type,
+          a.message_id,
+          a.extracted_text,
+          a.image_description,
+          bm25(bot_attachments_fts) AS rank,
+          snippet(bot_attachments_fts, -1, '[', ']', '…', 24) AS excerpt
+        FROM bot_attachments_fts
+        JOIN bot_attachments a ON a.seq = bot_attachments_fts.rowid
+        WHERE bot_attachments_fts MATCH ? AND a.bot_id = ?
+        ORDER BY rank ASC, a.seq DESC
+        LIMIT ?
+      `
+      const stmt = db.prepare(sql)
+      let rows = stmt.all(queries.strict, botId, limit)
+      if (rows.length === 0 && queries.fallback) {
+        rows = stmt.all(queries.fallback, botId, limit)
+      }
+      return rows.map((row) => {
+        const snippetRaw = typeof row.excerpt === 'string' && row.excerpt.trim() ? row.excerpt : ''
+        const fallback =
+          String(row.image_description ?? '').trim() ||
+          String(row.extracted_text ?? '').trim() ||
+          String(row.original_name ?? '')
+        const excerptRaw = snippetRaw || fallback
+        const excerpt = excerptRaw.length > 400 ? `${excerptRaw.slice(0, 399).trimEnd()}…` : excerptRaw
+        return {
+          attachmentId: String(row.id),
+          name: String(row.original_name ?? ''),
+          storedName: String(row.stored_name ?? ''),
+          kind: validAttachmentKind(row.kind),
+          mimeType: String(row.mime_type ?? 'application/octet-stream'),
+          messageId: row.message_id === null || row.message_id === undefined ? null : Number(row.message_id),
+          excerpt,
+          rank: Number(row.rank ?? 0),
+        }
+      })
+    },
     verifyFtsIntegrity() {
-      db.exec("INSERT INTO bot_messages_fts(bot_messages_fts) VALUES('integrity-check');")
-      db.exec("INSERT INTO bot_memory_fts(bot_memory_fts) VALUES('integrity-check');")
+      verifyBotsFtsIntegrity(db)
     },
     hydrateTranscript(botId) {
       const rows = stmtListMessages.all(botId).map(rowToMessageRow)

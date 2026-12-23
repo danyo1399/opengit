@@ -268,7 +268,7 @@ describe('Schema v4 parentage migration and AGENTS.md parent frontmatter', () =>
     closeables.push(() => db.close())
 
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(7)
+    expect(BOTS_SCHEMA_VERSION).toBe(8)
 
     db.insertBot(makeDbBotRecord('parent-1', 'Parent', null))
     db.insertBot(makeDbBotRecord('child-1', 'Child One', 'parent-1'))
@@ -343,7 +343,7 @@ describe('Schema v4 parentage migration and AGENTS.md parent frontmatter', () =>
 
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
-    expect(db.getSchemaVersion()).toBe(7)
+    expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
     expect(db.getBot('legacy-1')).toMatchObject({ id: 'legacy-1', name: 'Legacy Bot', parentBotId: null, profile: 'Old bot.' })
 
     db.insertBot(makeDbBotRecord('legacy-child-1', 'Legacy Child', 'legacy-1'))

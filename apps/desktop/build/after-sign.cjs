@@ -29,7 +29,12 @@ function collectUnpackedBinaries(dir, results = []) {
       collectUnpackedBinaries(fullPath, results)
     } else if (entry.isFile()) {
       const mode = statSync(fullPath).mode
-      if (entry.name.endsWith('.node') || (mode & 0o111) !== 0) {
+      if (
+        entry.name.endsWith('.node') ||
+        entry.name.endsWith('.dylib') ||
+        entry.name.endsWith('.so') ||
+        (mode & 0o111) !== 0
+      ) {
         results.push(fullPath)
       }
     }
@@ -69,6 +74,10 @@ async function afterSign(context) {
   console.log(`[after-sign] Applying ad-hoc macOS signature to ${appName}`)
   const unpackedDir = path.join(appPath, 'Contents', 'Resources', 'app.asar.unpacked')
   for (const binaryPath of collectUnpackedBinaries(unpackedDir)) {
+    execFileSync('codesign', ['--force', '--sign', '-', binaryPath], { stdio: 'inherit' })
+  }
+  const sidecarDir = path.join(appPath, 'Contents', 'Resources', 'sidecars', 'opengit-extract')
+  for (const binaryPath of collectUnpackedBinaries(sidecarDir)) {
     execFileSync('codesign', ['--force', '--sign', '-', binaryPath], { stdio: 'inherit' })
   }
 

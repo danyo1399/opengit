@@ -27,14 +27,23 @@ import {
 export function Attachments({
   items,
   onPreviewImage,
+  liveAttachmentIds,
+  onInspectAttachment,
 }: {
   items: AgentAttachmentInfo[]
   onPreviewImage?: (items: ImagePreviewItem[], activeIndex: number) => void
+  /** When supplied, attachments carrying `attachmentId` absent from this set render as deleted. */
+  liveAttachmentIds?: ReadonlySet<string>
+  /** When supplied, clicking a live non-image attachment chip opens its inspector. */
+  onInspectAttachment?: (attachmentId: string) => void
 }) {
+  const isDeleted = (item: AgentAttachmentInfo) =>
+    Boolean(item.attachmentId && liveAttachmentIds !== undefined && !liveAttachmentIds.has(item.attachmentId))
+
   const previewItems: ImagePreviewItem[] = []
   const previewIndexByItemIndex = new Map<number, number>()
   items.forEach((item, index) => {
-    if (!item.kind && item.image) {
+    if (!item.kind && item.image && !isDeleted(item)) {
       previewIndexByItemIndex.set(index, previewItems.length)
       previewItems.push({
         key: `${index}:${item.name}`,
@@ -63,6 +72,21 @@ export function Attachments({
             </span>
           )
         }
+        if (isDeleted(item)) {
+          return (
+            <span
+              key={index}
+              className="og-chat__chip og-chat__chip--deleted"
+              data-testid="chat-attachment-deleted"
+              data-attachment-id={item.attachmentId}
+              title={`${item.name} (deleted from attachment store)`}
+            >
+              <FileText className="og-btn__icon" aria-hidden />
+              <span className="og-chat__chip-name">{item.name}</span>
+              <span className="og-chat__chip-deleted-tag">deleted</span>
+            </span>
+          )
+        }
         if (item.image) {
           const previewIndex = previewIndexByItemIndex.get(index)
           if (onPreviewImage && previewIndex !== undefined) {
@@ -85,8 +109,24 @@ export function Attachments({
           }
           return <img key={index} className="og-chat__attachment-image" src={item.image} alt={item.name} title={item.path ?? item.name} />
         }
+        if (item.attachmentId && onInspectAttachment) {
+          return (
+            <button
+              key={index}
+              type="button"
+              className="og-chat__chip og-chat__chip--previewable og-chat__chip--button"
+              data-testid="chat-attachment-chip"
+              data-attachment-id={item.attachmentId}
+              title={item.detail ?? item.path ?? item.name}
+              onClick={() => onInspectAttachment(item.attachmentId!)}
+            >
+              <FileText className="og-btn__icon" aria-hidden />
+              <span className="og-chat__chip-name">{item.name}</span>
+            </button>
+          )
+        }
         return (
-          <span key={index} className="og-chat__chip" title={item.path ?? item.name}>
+          <span key={index} className="og-chat__chip" title={item.detail ?? item.path ?? item.name}>
             <FileText className="og-btn__icon" aria-hidden />
             <span className="og-chat__chip-name">{item.name}</span>
           </span>

@@ -1,0 +1,13 @@
+[project]
+name = "opengit-extract"
+version = "0.1.0"
+description = "Bundled MarkItDown document extraction sidecar for opengit"
+requires-python = ">=3.10"
+dependencies = [
+  "markitdown[pdf,docx,pptx,xlsx,xls,outlook]>=0.1.1,<0.2.0",
+]
+
+[project.optional-dependencies]
+build = [
+  "pyinstaller>=6.10.0,<7.0.0",
+]

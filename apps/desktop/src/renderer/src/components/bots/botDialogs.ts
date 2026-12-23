@@ -3,7 +3,7 @@
  */
 import { BotMessageSquare, Minimize2 } from 'lucide-react'
 import type { AgentModelInfo } from '@shared/agentChat'
-import { botNameError, type BotSummary } from '@shared/bots'
+import { botNameError, type BotAttachmentRecord, type BotSummary } from '@shared/bots'
 import { modelRefKey, parseModelRefKey } from '@shared/settings'
 import { useBots } from '@renderer/state/botStore'
 import { confirm } from '@renderer/ui/confirm'
@@ -151,6 +151,19 @@ export async function openCompactBotDialog(bot: BotSummary): Promise<boolean> {
   if (!submitted) return false
   void useBots.getState().compactBot(bot.id, submitted.instructions || undefined)
   return true
+}
+
+/** Ask for confirmation and permanently delete a stored bot attachment. */
+export async function confirmDeleteAttachment(botId: string, attachment: BotAttachmentRecord): Promise<boolean> {
+  const confirmed = await confirm({
+    title: `Delete "${attachment.originalName}"?`,
+    description:
+      'This permanently removes the stored file and search index entry. Originating messages remain in history with a deleted chip.',
+    confirmLabel: 'Delete attachment',
+    danger: true,
+  })
+  if (!confirmed) return false
+  return useBots.getState().deleteBotAttachment(botId, attachment.id)
 }
 
 /** Ask for confirmation and delete `bot`, its live session, its home folder, and its messages. */

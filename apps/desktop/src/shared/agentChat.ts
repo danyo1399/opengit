@@ -552,6 +552,9 @@ export function gitContextDetail(context: AgentGitContext): string {
   }
 }
 
+/** Media/file classification for durable bot attachments. */
+export type AgentAttachmentKind = 'image' | 'video' | 'audio' | 'document' | 'text' | 'file'
+
 /** An attachment as the message it was sent with shows it. */
 export interface AgentAttachmentInfo {
   name: string
@@ -562,6 +565,14 @@ export interface AgentAttachmentInfo {
   kind?: AgentGitContextKind
   /** Extra detail shown in the tooltip (e.g. full SHA, worktree path, or commit summary). */
   detail?: string
+  /** Durable attachment store ID (set for bot attachments so chips can resolve live vs deleted state). */
+  attachmentId?: string
+  /** Detected MIME type of the stored attachment. */
+  mimeType?: string
+  /** Size in bytes of the stored attachment. */
+  sizeBytes?: number
+  /** Broad media category for durable bot attachments. */
+  attachmentKind?: AgentAttachmentKind
 }
 
 /** The longest text file put into a message whole. A longer one is named, for the agent to read itself. */
@@ -861,6 +872,12 @@ export function toolSummary(tool: string, args: unknown): string {
       return text('query')
     case 'bot_read_message':
       return input.messageId !== undefined ? `#${String(input.messageId)}` : ''
+    case 'bot_read_attachment':
+      return text('attachmentId')
+    case 'bot_attachment_add':
+      return text('name') || text('path')
+    case 'bot_attachment_delete':
+      return text('attachmentId')
     case 'remember': {
       const kind = text('kind')
       const content = text('content').replace(/\s+/g, ' ').trim()
@@ -910,6 +927,8 @@ export function toolInput(tool: string, args: unknown, summary?: string): string
     case 'ls':
     case 'bot_search_history':
     case 'bot_read_message':
+    case 'bot_read_attachment':
+    case 'bot_attachment_delete':
     case 'recall_memories':
     case 'bot_status':
     case 'stop_bot':
@@ -954,6 +973,11 @@ export function toolInput(tool: string, args: unknown, summary?: string): string
     case 'git_commit': {
       const message = text('message').trim()
       return message && message !== summary ? capToolText(message, MAX_TOOL_INPUT_CHARS) : undefined
+    }
+    case 'bot_attachment_add': {
+      const filePath = text('path').trim()
+      const name = text('name').trim()
+      return name && filePath && name !== filePath ? `${name}\n${filePath}` : undefined
     }
     case 'create_bot': {
       const name = text('name').trim()

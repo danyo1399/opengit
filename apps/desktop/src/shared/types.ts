@@ -8,7 +8,7 @@ import type { EventBatch } from './cliAgents'
 import type { ActivityEntry } from './activity'
 import type { RepoLink } from './links'
 import type { AgentAccessMode, AgentChatEvent, AgentModelInfo, AgentSessionSummary } from './agentChat'
-import type { BotSummary, BotsDatabaseDegradedInfo } from './bots'
+import type { BotAttachmentRecord, BotSummary, BotsDatabaseDegradedInfo } from './bots'
 import type { DatabaseAlert } from './notifications'
 import type { GitHubIssueFilter, GitHubIssueFilterInput } from './githubIssueFilters'
 import type {
@@ -1138,6 +1138,8 @@ export interface AppEvents {
   'chat:defaultModel': { model: AgentModelInfo | null }
   /** A bot emitted a transcript/streaming event. */
   'bots:event': { botId: string; event: AgentChatEvent }
+  /** A bot's durable attachment store changed (added, extracted, or deleted). */
+  'bots:attachments': { botId: string; attachments: BotAttachmentRecord[]; totalSizeBytes: number }
   /** The active profile's bot list or any bot's summary state changed. */
   'bots:list': {
     bots: BotSummary[]

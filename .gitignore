@@ -8,3 +8,8 @@ apps/desktop/tests/.screenshots/
 apps/desktop/out-*/
 apps/desktop/release/
 apps/desktop/release-local/
+apps/desktop/build/sidecars/opengit-extract/*
+!apps/desktop/build/sidecars/opengit-extract/.gitkeep
+sidecars/opengit-extract/.venv/
+sidecars/opengit-extract/build/
+sidecars/opengit-extract/dist/

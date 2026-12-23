@@ -367,8 +367,12 @@ function wrapAgentCustomTool(tool: AgentCustomTool): ToolDefinition {
     async execute(_toolCallId, params, signal) {
       const input = params && typeof params === 'object' ? (params as Record<string, unknown>) : {}
       const result = await tool.execute(input, signal)
+      const content: Array<{ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string }> = [
+        { type: 'text', text: result.text },
+        ...(result.images ?? []),
+      ]
       return {
-        content: [{ type: 'text', text: result.text }],
+        content,
         details: result.details ?? {},
         ...(result.isError ? { isError: true } : {}),
       } as ReturnType<ToolDefinition['execute']> extends Promise<infer R> ? R : never
@@ -707,13 +711,16 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
     const timeoutMs = req.timeoutMs ?? DEFAULT_TIMEOUT_MS
     const effectiveReasoning = resolveReasoningForModel(rawModel, req.reasoningEffort)
     const reasoning = effectiveReasoning === 'off' ? undefined : effectiveReasoning
+    const userContent = req.images?.length
+      ? [{ type: 'text' as const, text: req.prompt }, ...req.images]
+      : req.prompt
     let assistant
     try {
       assistant = await runtime.completeSimple(
         rawModel as never,
         {
           systemPrompt: req.system,
-          messages: [{ role: 'user', content: req.prompt, timestamp: Date.now() }],
+          messages: [{ role: 'user', content: userContent, timestamp: Date.now() }],
         },
         {
           signal: AbortSignal.timeout(timeoutMs),
@@ -1089,6 +1096,27 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
         return readAttachments(imageTools, attachments, sessionOptions.cwd, {
           readGitHubIssue: options.readGitHubIssue,
         })
+      },
+      async prepareImageForModel(filePath) {
+        const mimeType = await imageTools.detectSupportedImageMimeTypeFromFile(filePath).catch(() => null)
+        if (!mimeType) return null
+        const rawBytes = await fs.readFile(filePath).catch(() => null)
+        if (!rawBytes) return null
+        let data = rawBytes.toString('base64')
+        let type = mimeType
+        if (type !== 'image/png' && type !== 'image/jpeg' && type !== 'image/gif' && type !== 'image/webp') {
+          const png = await imageTools.convertToPng(data, type).catch(() => null)
+          if (!png) return null
+          ;({ data, mimeType: type } = png)
+        }
+        const resized = await imageTools.resizeImage(Buffer.from(data, 'base64'), type).catch(() => null)
+        if (!resized) return null
+        const dimensionNote = imageTools.formatDimensionNote(resized)
+        return {
+          data: resized.data,
+          mimeType: resized.mimeType,
+          ...(dimensionNote ? { dimensionNote } : {}),
+        }
       },
       async prompt(message, images) {
         if (!activeModel()) {

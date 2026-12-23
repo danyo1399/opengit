@@ -8,11 +8,13 @@ import {
   applyAgentChatEvent,
   EMPTY_TRANSCRIPT,
   type AgentApproval,
+  type AgentAttachment,
   type AgentChatEvent,
   type AgentModelInfo,
   type AgentTranscript,
 } from '@shared/agentChat'
 import type {
+  BotAttachmentRecord,
   BotDetail,
   BotSummary,
   BotsDatabaseDegradedInfo,
@@ -47,6 +49,10 @@ export interface BotStoreState {
   pendingQuotes: Record<string, MessageQuote | null>
   /** Unsent composer drafts keyed by `botId`. */
   drafts: Record<string, string>
+  /** Durable attachment records keyed by `botId`. */
+  attachmentsByBot: Record<string, BotAttachmentRecord[]>
+  /** Tracks which bots have loaded attachment metadata at least once. */
+  attachmentsLoadedByBot: Record<string, boolean>
 
   hydrate: () => Promise<void>
   togglePane: (open?: boolean) => void
@@ -63,7 +69,10 @@ export interface BotStoreState {
   createBot: (input: CreateBotInput) => Promise<BotSummary>
   updateBot: (botId: string, patch: UpdateBotInput) => Promise<BotSummary>
   deleteBot: (botId: string) => Promise<void>
-  sendPrompt: (botId: string, text: string) => Promise<boolean>
+  sendPrompt: (botId: string, text: string, attachments?: AgentAttachment[]) => Promise<boolean>
+  loadBotAttachments: (botId: string) => Promise<BotAttachmentRecord[]>
+  syncBotAttachments: (payload: { botId: string; attachments: BotAttachmentRecord[]; totalSizeBytes?: number }) => void
+  deleteBotAttachment: (botId: string, attachmentId: string) => Promise<boolean>
   abortBot: (botId: string) => Promise<void>
   compactBot: (botId: string, customInstructions?: string) => Promise<boolean>
   setBotModel: (botId: string, model: AiModelRef | null) => Promise<void>
@@ -92,6 +101,8 @@ const INITIAL_STATE = {
   loadingBotId: null as string | null,
   pendingQuotes: {} as Record<string, MessageQuote | null>,
   drafts: {} as Record<string, string>,
+  attachmentsByBot: {} as Record<string, BotAttachmentRecord[]>,
+  attachmentsLoadedByBot: {} as Record<string, boolean>,
 }
 
 export const useBots = create<BotStoreState>()((set, get) => {
@@ -108,6 +119,12 @@ export const useBots = create<BotStoreState>()((set, get) => {
         botModels: { ...state.botModels, [detail.bot.id]: detail.model },
         botReasoningEfforts: { ...state.botReasoningEfforts, [detail.bot.id]: detail.reasoningEffort },
         loadingBotId: state.loadingBotId === detail.bot.id ? null : state.loadingBotId,
+        ...(detail.attachments !== undefined
+          ? {
+              attachmentsByBot: { ...state.attachmentsByBot, [detail.bot.id]: detail.attachments },
+              attachmentsLoadedByBot: { ...state.attachmentsLoadedByBot, [detail.bot.id]: true },
+            }
+          : {}),
         error: null,
       }
     })
@@ -247,11 +264,15 @@ export const useBots = create<BotStoreState>()((set, get) => {
         const botReasoningEfforts = { ...state.botReasoningEfforts }
         const pendingQuotes = { ...state.pendingQuotes }
         const drafts = { ...state.drafts }
+        const attachmentsByBot = { ...state.attachmentsByBot }
+        const attachmentsLoadedByBot = { ...state.attachmentsLoadedByBot }
         delete transcripts[botId]
         delete botModels[botId]
         delete botReasoningEfforts[botId]
         delete pendingQuotes[botId]
         delete drafts[botId]
+        delete attachmentsByBot[botId]
+        delete attachmentsLoadedByBot[botId]
         return {
           bots: state.bots.filter((bot) => bot.id !== botId),
           transcripts,
@@ -259,14 +280,17 @@ export const useBots = create<BotStoreState>()((set, get) => {
           botReasoningEfforts,
           pendingQuotes,
           drafts,
+          attachmentsByBot,
+          attachmentsLoadedByBot,
           activeBotId: state.activeBotId === botId ? null : state.activeBotId,
         }
       })
     },
 
-    sendPrompt: async (botId, text) => {
+    sendPrompt: async (botId, text, attachments) => {
       const trimmed = text.trim()
-      if (!trimmed) return false
+      const hasAttachments = Boolean(attachments?.length)
+      if (!trimmed && !hasAttachments) return false
       const quote = get().pendingQuotes[botId] ?? undefined
       const prevDraft = get().drafts[botId] ?? ''
       set((state) => ({
@@ -274,7 +298,14 @@ export const useBots = create<BotStoreState>()((set, get) => {
         pendingQuotes: { ...state.pendingQuotes, [botId]: null },
       }))
       try {
-        await api.bots.prompt(botId, trimmed, quote ? { quote } : undefined)
+        const options =
+          quote || hasAttachments
+            ? {
+                ...(quote ? { quote } : {}),
+                ...(hasAttachments ? { attachments } : {}),
+              }
+            : undefined
+        await api.bots.prompt(botId, trimmed, options)
         return true
       } catch (cause) {
         set((state) => ({
@@ -282,6 +313,45 @@ export const useBots = create<BotStoreState>()((set, get) => {
           pendingQuotes: { ...state.pendingQuotes, [botId]: quote ?? null },
         }))
         toast('error', 'Could not send message', errorMessage(cause))
+        return false
+      }
+    },
+
+    loadBotAttachments: async (botId) => {
+      try {
+        const result = await api.bots.listAttachments(botId)
+        set((state) => ({
+          attachmentsByBot: { ...state.attachmentsByBot, [botId]: result.attachments },
+          attachmentsLoadedByBot: { ...state.attachmentsLoadedByBot, [botId]: true },
+        }))
+        return result.attachments
+      } catch (cause) {
+        toast('error', 'Could not load attachments', errorMessage(cause))
+        return get().attachmentsByBot[botId] ?? []
+      }
+    },
+
+    syncBotAttachments: ({ botId, attachments }) => {
+      set((state) => ({
+        attachmentsByBot: { ...state.attachmentsByBot, [botId]: attachments },
+        attachmentsLoadedByBot: { ...state.attachmentsLoadedByBot, [botId]: true },
+      }))
+    },
+
+    deleteBotAttachment: async (botId, attachmentId) => {
+      try {
+        const deleted = await api.bots.deleteAttachment(botId, attachmentId)
+        if (deleted) {
+          set((state) => ({
+            attachmentsByBot: {
+              ...state.attachmentsByBot,
+              [botId]: (state.attachmentsByBot[botId] ?? []).filter((item) => item.id !== attachmentId),
+            },
+          }))
+        }
+        return deleted
+      } catch (cause) {
+        toast('error', 'Could not delete attachment', errorMessage(cause))
         return false
       }
     },

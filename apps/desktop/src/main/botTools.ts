@@ -59,9 +59,9 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
     approval: 'none',
     readOnlySafe: true,
     mutating: false,
-    promptSnippet: 'Search this bot’s past conversation messages in SQLite (including pre-compaction history)',
+    promptSnippet: 'Search this bot’s past conversation messages and stored attachments in SQLite (including pre-compaction history)',
     description:
-      'Search this bot’s full persisted conversation history using full-text search (BM25 ranked). Useful when older turns were compacted into a summary and you need exact wording, earlier decisions, or details. Returns matching message IDs, timestamps, roles, and excerpts.',
+      'Search this bot’s full persisted conversation history and durable attachment index using full-text search (BM25 ranked). Useful when older turns were compacted into a summary and you need exact wording, earlier decisions, extracted document text, or image descriptions. Returns matching message hits and an additive attachments array.',
     parameters: {
       type: 'object',
       properties: {
@@ -102,23 +102,38 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
       const beforeMessageId = optionalInt(params.beforeMessageId)
       const afterMessageId = optionalInt(params.afterMessageId)
       const hits = getDb().searchMessages(ctx.botId, { query, limit, beforeMessageId, afterMessageId })
+      const attachments = getDb().searchAttachments(ctx.botId, { query, limit })
 
-      if (hits.length === 0) {
+      if (hits.length === 0 && attachments.length === 0) {
         return {
-          text: `No earlier messages matched "${query}".`,
-          details: { count: 0, hits: [] },
+          text: `No earlier messages or attachments matched "${query}".`,
+          details: { count: 0, hits: [], attachmentCount: 0, attachments: [] },
         }
       }
 
-      const lines = hits.map((hit) => {
-        const ts = new Date(hit.at).toISOString()
-        const label = hit.kind === 'tool' ? 'tool' : hit.role
-        const excerpt = hit.excerpt.replace(/\s+/g, ' ').trim()
-        return `- id: ${hit.id} | ${ts} | ${label}: ${excerpt}`
-      })
+      const sections: string[] = []
+      if (hits.length > 0) {
+        const lines = hits.map((hit) => {
+          const ts = new Date(hit.at).toISOString()
+          const label = hit.kind === 'tool' ? 'tool' : hit.role
+          const excerpt = hit.excerpt.replace(/\s+/g, ' ').trim()
+          return `- id: ${hit.id} | ${ts} | ${label}: ${excerpt}`
+        })
+        sections.push(`Found ${hits.length} matching ${hits.length === 1 ? 'message' : 'messages'}:\n${lines.join('\n')}`)
+      }
+      if (attachments.length > 0) {
+        const lines = attachments.map((att) => {
+          const msgRef = att.messageId !== null ? `messageId: ${att.messageId}` : 'unlinked'
+          const excerpt = att.excerpt.replace(/\s+/g, ' ').trim()
+          return `- attachmentId: ${att.attachmentId} | ${att.kind} | ${att.name} (${msgRef}): ${excerpt}`
+        })
+        sections.push(
+          `Found ${attachments.length} matching ${attachments.length === 1 ? 'attachment' : 'attachments'} (use bot_read_attachment to inspect):\n${lines.join('\n')}`,
+        )
+      }
       return {
-        text: `Found ${hits.length} matching ${hits.length === 1 ? 'message' : 'messages'}:\n${lines.join('\n')}`,
-        details: { count: hits.length, hits },
+        text: sections.join('\n\n'),
+        details: { count: hits.length, hits, attachmentCount: attachments.length, attachments },
       }
     },
   }
