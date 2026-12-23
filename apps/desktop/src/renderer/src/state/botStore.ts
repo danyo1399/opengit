@@ -5,7 +5,7 @@
  */
 import { create } from 'zustand'
 import {
-  applyAgentChatEvent,
+  applyAgentChatEvents,
   EMPTY_TRANSCRIPT,
   type AgentApproval,
   type AgentAttachment,
@@ -26,6 +26,7 @@ import type {
 import { clampReasoningEffort, DEFAULT_AI_REASONING_EFFORT, modelReasoningLevels } from '@shared/settings'
 import type { AiModelRef, AiReasoningEffort } from '@shared/types'
 import { api, errorMessage } from '@renderer/api/client'
+import { createStreamEventBatcher } from '@renderer/components/chat/streamEventBatcher'
 import { toast } from '@renderer/state/uiStore'
 
 export interface BotStoreState {
@@ -118,7 +119,18 @@ const INITIAL_STATE = {
 }
 
 export const useBots = create<BotStoreState>()((set, get) => {
+  const eventBatcher = createStreamEventBatcher<string>((botId, events) => {
+    set((current) => {
+      const existing = current.transcripts[botId]
+      if (!existing) return current
+      const nextTranscript = applyAgentChatEvents(existing, events)
+      if (nextTranscript === existing) return current
+      return { transcripts: { ...current.transcripts, [botId]: nextTranscript } }
+    })
+  })
+
   function adoptDetail(detail: BotDetail): void {
+    eventBatcher.clear(detail.bot.id)
     set((state) => {
       const exists = state.bots.some((item) => item.id === detail.bot.id)
       const bots = exists
@@ -239,12 +251,8 @@ export const useBots = create<BotStoreState>()((set, get) => {
 
     observeEvent: (botId, event) => {
       const state = get()
-      const existing = state.transcripts[botId]
-      if (existing) {
-        const nextTranscript = applyAgentChatEvent(existing, event)
-        set((current) => ({
-          transcripts: { ...current.transcripts, [botId]: nextTranscript },
-        }))
+      if (state.transcripts[botId]) {
+        eventBatcher.push(botId, event)
       }
       if (event.type === 'settled' && !event.aborted && state.paneOpen && state.activeBotId === botId) {
         void api.bots.markRead(botId).catch(() => undefined)
@@ -276,6 +284,7 @@ export const useBots = create<BotStoreState>()((set, get) => {
 
     deleteBot: async (botId) => {
       await api.bots.delete(botId)
+      eventBatcher.clear(botId)
       set((state) => {
         const transcripts = { ...state.transcripts }
         const botModels = { ...state.botModels }
@@ -493,6 +502,9 @@ export const useBots = create<BotStoreState>()((set, get) => {
         drafts: { ...state.drafts, [botId]: text },
       })),
 
-    reset: () => set({ ...INITIAL_STATE }),
+    reset: () => {
+      eventBatcher.clearAll()
+      set({ ...INITIAL_STATE })
+    },
   }
 })

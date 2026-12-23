@@ -3,7 +3,7 @@
  * process, so closing the view leaves the agent working and opening it again
  * finds the transcript as it was.
  */
-import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react'
 import {
   Archive,
   ArrowDown,
@@ -40,6 +40,8 @@ import { ChatComposerGhost } from '@renderer/components/chat/ChatComposerGhost'
 import { ChatContextBar } from '@renderer/components/chat/ChatContextBar'
 import { releasePendingAttachments, useFileAttachments } from '@renderer/components/chat/useFileAttachments'
 import { useMessageHistoryRecall } from '@renderer/components/chat/useMessageHistoryRecall'
+import { createStreamEventBatcher, type StreamEventBatcher } from '@renderer/components/chat/streamEventBatcher'
+import { useTranscriptAutoScroll } from '@renderer/components/chat/useTranscriptAutoScroll'
 import {
   ApprovalItem,
   Attachments,
@@ -60,11 +62,12 @@ import { ChatSessionSwitcher } from '@renderer/components/chat/ChatSessionSwitch
 import { cx } from '@renderer/util/cx'
 import { samePath } from '@renderer/util/paths'
 import {
-  applyAgentChatEvent,
+  applyAgentChatEvents,
   describeChatCheckout,
   forkedSessionTitle,
   gitContextKey,
   hasPendingApproval,
+  transcriptItemKey,
   visibleTranscriptItems,
   type AgentGitContext,
   type AgentModelInfo,
@@ -72,6 +75,7 @@ import {
   type AgentSessionSummary,
   type AgentTranscript,
   type AgentTranscriptItem,
+  type VisibleTranscriptEntry,
 } from '@shared/agentChat'
 import { resolveDefaultBranchCheckout } from '@shared/defaultBranch'
 import {
@@ -91,7 +95,9 @@ type ChatImagePreview =
 
 const answerChatApproval = (requestId: string, choice: 'once' | 'always' | 'deny') => api.chat.answer(requestId, choice)
 
-function Item({
+const EMPTY_VISIBLE_ITEMS: VisibleTranscriptEntry[] = []
+
+export const AgentChatTranscriptItem = memo(function Item({
   item,
   showThinking,
   repoPath,
@@ -131,7 +137,7 @@ function Item({
     case 'notice':
       return <div className={cx('og-chat__notice', item.tone === 'error' && 'og-chat__notice--error')}>{item.text}</div>
   }
-}
+})
 
 export function AgentChatView({ onClose }: { onClose: () => void }) {
   const store = useRepoStore()
@@ -184,13 +190,19 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
   const [error, setError] = useState<string | null>(null)
   const [draft, setDraft] = useState('')
   const [imagePreview, setImagePreview] = useState<ChatImagePreview | null>(null)
-  const [pinned, setPinned] = useState(true)
   const scroller = useRef<HTMLDivElement>(null)
   const queuedListRef = useRef<HTMLDivElement>(null)
-  const pinnedRef = useRef(true)
-  const lastScrollTop = useRef(0)
   const input = useRef<HTMLTextAreaElement>(null)
   const activeSessionIdRef = useRef<string | null>(activeChatSessionId)
+  const { pinned, setPinned: updatePinned, scheduleScroll, scrollToBottom, handleScroll, handleWheel } = useTranscriptAutoScroll(scroller)
+  const chatEventBatcherRef = useRef<StreamEventBatcher<string> | null>(null)
+  if (chatEventBatcherRef.current === null) {
+    chatEventBatcherRef.current = createStreamEventBatcher<string>((sessionId, events) => {
+      if (sessionId !== activeSessionIdRef.current) return
+      setTranscript((before) => (before ? applyAgentChatEvents(before, events) : before))
+    })
+  }
+  useEffect(() => () => chatEventBatcherRef.current?.clearAll(), [])
   const justCreatedIdRef = useRef<string | null>(null)
   const prevAiKeyRef = useRef(aiSessionSettingsKey)
   const prevRepoPathRef = useRef(repoPath)
@@ -211,21 +223,8 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
   })
   const { attached, dropping, pickerRef: picker, pendingPreviewItems, detach } = fileAttachments
 
-  const updatePinned = (next: boolean) => {
-    if (pinnedRef.current === next) return
-    pinnedRef.current = next
-    setPinned(next)
-  }
-
-  const scrollToBottom = () => {
-    updatePinned(true)
-    const el = scroller.current
-    if (!el) return
-    el.scrollTop = el.scrollHeight
-    lastScrollTop.current = el.scrollTop
-  }
-
   const adopt = (info: AgentSessionInfo, clearEmptySent = true) => {
+    chatEventBatcherRef.current?.clearAll()
     clearDeliveredContextIfEmpty(store, info.transcript.items.length, clearEmptySent)
     updatePinned(true)
     setModels(info.models)
@@ -273,6 +272,7 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
     const aiChanged = prevAiKeyRef.current !== aiSessionSettingsKey
     prevAiKeyRef.current = aiSessionSettingsKey
     if (!activeChatSessionId) {
+      chatEventBatcherRef.current?.clearAll()
       activeSessionIdRef.current = null
       justCreatedIdRef.current = null
       setSession(null)
@@ -284,6 +284,7 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
       justCreatedIdRef.current = null
       return
     }
+    chatEventBatcherRef.current?.clearAll()
     justCreatedIdRef.current = null
     activeSessionIdRef.current = activeChatSessionId
     let current = true
@@ -313,7 +314,7 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
 
   useAppEvent('chat:event', ({ cwd, sessionId, event }) => {
     if (!samePath(cwd, repoPath) || sessionId !== activeSessionIdRef.current) return
-    setTranscript((before) => (before ? applyAgentChatEvent(before, event) : before))
+    chatEventBatcherRef.current?.push(sessionId, event)
     if (event.type === 'settled' && !event.aborted) {
       void api.chat.setUnread(repoPath, sessionId, false).catch(() => undefined)
     }
@@ -430,6 +431,7 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
         promptFeature: chatLaunchRequest.promptFeature,
         isStale: () => launchTokenRef.current !== token,
         onBeforeSend: () => {
+          chatEventBatcherRef.current?.clearAll()
           activeSessionIdRef.current = null
           justCreatedIdRef.current = null
           setSession(null)
@@ -452,20 +454,14 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
     })()
   }, [chatLaunchRequest, listLoaded, repoPath, draftModel, defaultModel])
 
-  // Keep the newest part in view as it is written, unless the user scrolled up to read earlier messages.
-  useLayoutEffect(() => {
-    const el = scroller.current
-    if (!el) return
-    if (pinnedRef.current) {
-      el.scrollTop = el.scrollHeight
-      lastScrollTop.current = el.scrollTop
-      return
-    }
-    if (el.scrollHeight - el.scrollTop - el.clientHeight <= 4) {
-      updatePinned(true)
-      lastScrollTop.current = el.scrollTop
-    }
-  }, [transcript, unsentGitContext.length, chatMinimalView])
+  // Keep the newest part in view as it is written, throttled per animation frame.
+  useEffect(() => {
+    scheduleScroll()
+  }, [transcript, scheduleScroll])
+
+  useEffect(() => {
+    scheduleScroll({ checkIfUnpinned: true })
+  }, [unsentGitContext.length, chatMinimalView, activeChatSessionId, scheduleScroll])
 
   const syncInputHeight = () => {
     const el = input.current
@@ -479,10 +475,7 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
     const nextHeight = Math.min(contentHeight, maxHeight)
     el.style.height = `${nextHeight}px`
     el.style.overflowY = contentHeight > maxHeight + 1 ? 'auto' : 'hidden'
-    if (pinnedRef.current && scroller.current) {
-      scroller.current.scrollTop = scroller.current.scrollHeight
-      lastScrollTop.current = scroller.current.scrollTop
-    }
+    scheduleScroll()
   }
 
   const busy = transcript?.busy ?? false
@@ -517,25 +510,16 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
     return () => observer.disconnect()
   }, [])
 
-  const handleScroll = () => {
-    const el = scroller.current
-    if (!el) return
-    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight
-    const delta = el.scrollTop - lastScrollTop.current
-    lastScrollTop.current = el.scrollTop
-    if (delta < 0 && distanceFromBottom > 4) updatePinned(false)
-    else if (delta > 0 && distanceFromBottom <= 24) updatePinned(true)
-    else if (distanceFromBottom <= 4) updatePinned(true)
-  }
-
-  const handleWheel = (deltaY: number) => {
-    const el = scroller.current
-    if (!el || el.scrollHeight <= el.clientHeight) return
-    if (deltaY < 0) updatePinned(false)
-  }
-
+  const visibleItems = useMemo(
+    () => (transcript ? visibleTranscriptItems(transcript.items, chatMinimalView) : EMPTY_VISIBLE_ITEMS),
+    [transcript?.items, chatMinimalView],
+  )
+  const transcriptKeyPrefix = session?.id ?? activeChatSessionId ?? 'draft'
   const activity = activeTranscriptStatus(transcript)
-  const openMessageImagePreview = (items: ImagePreviewItem[], index: number) => setImagePreview({ kind: 'message', items, index })
+  const openMessageImagePreview = useCallback(
+    (items: ImagePreviewItem[], index: number) => setImagePreview({ kind: 'message', items, index }),
+    [],
+  )
   const activePendingPreviewIndex =
     imagePreview?.kind === 'pending' ? pendingPreviewItems.findIndex((item) => Number(item.key) === imagePreview.key) : -1
   const paste = fileAttachments.createPasteHandler(input)
@@ -717,7 +701,7 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
       toast('error', failure, errorMessage(cause))
     }
   }
-  const openFile = (path: string) => store.getState().openView({ kind: 'file', path })
+  const openFile = useCallback((path: string) => store.getState().openView({ kind: 'file', path }), [store])
 
   const openTranscriptContextMenu = (event: ReactMouseEvent<HTMLDivElement>) => {
     const selected = window.getSelection()?.toString() ?? ''
@@ -737,6 +721,7 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
   }
 
   const startNewSession = () => {
+    chatEventBatcherRef.current?.clearAll()
     launchTokenRef.current++
     setError(null)
     setDraftModel(null)
@@ -750,6 +735,7 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
   }
 
   const selectSession = (sessionId: string) => {
+    chatEventBatcherRef.current?.clearAll()
     launchTokenRef.current++
     setError(null)
     setImagePreview(null)
@@ -1196,10 +1182,16 @@ export function AgentChatView({ onClose }: { onClose: () => void }) {
                           : `It works in ${repoPath}. Reading runs at once; commands and edits wait for you to allow them.`}
                     </EmptyState>
                   )}
-                  {transcript &&
-                    visibleTranscriptItems(transcript.items, chatMinimalView).map(({ item, index, showThinking }) => (
-                      <Item key={index} item={item} showThinking={showThinking} repoPath={repoPath} openFile={openFile} onPreviewImage={openMessageImagePreview} />
-                    ))}
+                  {visibleItems.map(({ item, index, showThinking }) => (
+                    <AgentChatTranscriptItem
+                      key={`${transcriptKeyPrefix}:${transcriptItemKey(item, index)}`}
+                      item={item}
+                      showThinking={showThinking}
+                      repoPath={repoPath}
+                      openFile={openFile}
+                      onPreviewImage={openMessageImagePreview}
+                    />
+                  ))}
                   {activity && <TranscriptActivity label={activity.label} since={activity.since} />}
                 </div>
                 {!pinned && (

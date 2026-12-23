@@ -2,7 +2,7 @@
  * Right-side Bots pane: profile-scoped list of persistent AI assistants and
  * Teams/WhatsApp-style chat view with quote replies and shared transcript items.
  */
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react'
 import {
   AlertTriangle,
   ArrowDown,
@@ -31,9 +31,11 @@ import {
 } from 'lucide-react'
 import {
   formatSessionRelativeTime,
+  transcriptItemKey,
   visibleBotTranscriptItems,
   type AgentModelInfo,
   type AgentTranscriptItem,
+  type BotTranscriptProjection,
   type MessageQuote,
 } from '@shared/agentChat'
 import {
@@ -62,6 +64,7 @@ import { MarkdownView } from '@renderer/components/code/MarkdownView'
 import { ChatComposerGhost } from '@renderer/components/chat/ChatComposerGhost'
 import { releasePendingAttachments, useFileAttachments } from '@renderer/components/chat/useFileAttachments'
 import { useMessageHistoryRecall } from '@renderer/components/chat/useMessageHistoryRecall'
+import { useTranscriptAutoScroll } from '@renderer/components/chat/useTranscriptAutoScroll'
 import {
   ApprovalItem,
   Attachments,
@@ -131,37 +134,42 @@ function QuoteBlock({
   )
 }
 
-function BotBubbleItem({
+export const BotBubbleItem = memo(function BotBubbleItem({
   item,
   showThinking,
-  bot,
-  allBots,
+  botId,
+  botName,
+  botHomeDir,
+  originBotName,
   onQuote,
   onJumpToMessage,
   onAnswerApproval,
   onPreviewImage,
+  onOpenFile,
   liveAttachmentIds,
   onInspectAttachment,
-  highlightedId,
+  highlighted,
 }: {
   item: AgentTranscriptItem
   showThinking: boolean
-  bot: BotSummary
-  allBots: readonly BotSummary[]
+  botId: string
+  botName: string
+  botHomeDir: string
+  originBotName?: string
   onQuote: (quote: MessageQuote) => void
   onJumpToMessage: (messageId: string) => void
   onAnswerApproval: (requestId: string, answer: 'once' | 'always' | 'deny') => Promise<void>
   onPreviewImage: (items: ImagePreviewItem[], activeIndex: number) => void
+  onOpenFile: (rel: string) => void
   liveAttachmentIds?: ReadonlySet<string>
   onInspectAttachment?: (attachmentId: string) => void
-  highlightedId: string | null
+  highlighted: boolean
 }) {
   switch (item.kind) {
     case 'user': {
       const origin = item.origin
       if (origin?.kind === 'system') {
         const systemLabel = origin.label?.trim()
-        const highlighted = Boolean(item.id && highlightedId === item.id)
         return (
           <div
             className={cx('og-bots__row og-bots__row--origin-system', highlighted && 'og-bots__row--highlight')}
@@ -201,9 +209,8 @@ function BotBubbleItem({
       }
 
       if (origin?.kind === 'bot') {
-        const senderName = allBots.find((b) => b.id === origin.botId)?.name ?? origin.botName ?? origin.botId
+        const senderName = originBotName ?? origin.botName ?? origin.botId
         const canQuote = Boolean(item.id && item.text.trim())
-        const highlighted = Boolean(item.id && highlightedId === item.id)
         return (
           <div
             className={cx('og-bots__row og-bots__row--origin-bot', highlighted && 'og-bots__row--highlight')}
@@ -223,7 +230,7 @@ function BotBubbleItem({
                 <span>from {senderName}</span>
                 {item.chain && <span className="og-bots__origin-hop">hop {item.chain.hops}</span>}
               </div>
-              {item.quote && <QuoteBlock quote={item.quote} botName={bot.name} onJump={onJumpToMessage} />}
+              {item.quote && <QuoteBlock quote={item.quote} botName={botName} onJump={onJumpToMessage} />}
               {item.attachments?.length ? (
                 <Attachments
                   items={item.attachments}
@@ -267,7 +274,6 @@ function BotBubbleItem({
       }
 
       const canQuote = Boolean(item.id && item.text.trim())
-      const highlighted = Boolean(item.id && highlightedId === item.id)
       return (
         <div
           className={cx('og-bots__row og-bots__row--user', highlighted && 'og-bots__row--highlight')}
@@ -276,7 +282,7 @@ function BotBubbleItem({
           data-message-id={item.id ?? ''}
         >
           <div className="og-bots__bubble og-bots__bubble--user selectable">
-            {item.quote && <QuoteBlock quote={item.quote} botName={bot.name} onJump={onJumpToMessage} />}
+            {item.quote && <QuoteBlock quote={item.quote} botName={botName} onJump={onJumpToMessage} />}
             {item.attachments?.length ? (
               <Attachments
                 items={item.attachments}
@@ -320,22 +326,21 @@ function BotBubbleItem({
     }
     case 'assistant': {
       const canQuote = Boolean(!item.streaming && item.id && item.text.trim())
-      const highlighted = Boolean(item.id && highlightedId === item.id)
       return (
         <div
           className={cx('og-bots__row og-bots__row--bot', highlighted && 'og-bots__row--highlight')}
           data-testid="bot-message-assistant"
           data-message-id={item.id ?? ''}
         >
-          <BotAvatar bot={{ id: bot.id, name: bot.name, busy: false, waitingApproval: false }} size="sm" />
+          <BotAvatar bot={{ id: botId, name: botName, busy: false, waitingApproval: false }} size="sm" />
           <div className="og-bots__bubble og-bots__bubble--bot selectable">
             {showThinking && <ThinkingBlock item={item} testIdPrefix="bot" />}
             {item.text && (
               <MarkdownView
                 source={item.text}
                 path=""
-                repoPath={bot.homeDir}
-                onOpenFile={(rel) => void api.app.openPath(joinPath(bot.homeDir, rel))}
+                repoPath={botHomeDir}
+                onOpenFile={onOpenFile}
                 copyCodeBlocks
               />
             )}
@@ -375,9 +380,9 @@ function BotBubbleItem({
       )
     }
     case 'tool':
-      return <ToolItem item={item} actorLabel={bot.name} onAnswer={onAnswerApproval} testIdPrefix="bot" />
+      return <ToolItem item={item} actorLabel={botName} onAnswer={onAnswerApproval} testIdPrefix="bot" />
     case 'approval':
-      return <ApprovalItem item={item} actorLabel={bot.name} onAnswer={onAnswerApproval} testIdPrefix="bot" />
+      return <ApprovalItem item={item} actorLabel={botName} onAnswer={onAnswerApproval} testIdPrefix="bot" />
     case 'notice':
       return (
         <div className={cx('og-chat__notice', item.tone === 'error' && 'og-chat__notice--error')} data-testid="bot-notice">
@@ -385,7 +390,9 @@ function BotBubbleItem({
         </div>
       )
   }
-}
+})
+
+const EMPTY_BOT_PROJECTION: BotTranscriptProjection = { entries: [], hiddenCount: 0 }
 
 function BotListView({ onClose }: { onClose: () => void }) {
   const bots = useBots((state) => state.bots)
@@ -603,7 +610,6 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
   } = useBots.getState()
   const showPreferences = useApp((state) => state.showPreferences)
 
-  const [pinned, setPinned] = useState(true)
   const [highlightedId, setHighlightedId] = useState<string | null>(null)
   const [activeSubView, setActiveSubView] = useState<'chat' | 'attachments' | 'rules'>('chat')
   const [pendingJumpMessageId, setPendingJumpMessageId] = useState<string | null>(null)
@@ -615,9 +621,8 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
   const scrollerRef = useRef<HTMLDivElement>(null)
   const queuedListRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
-  const pinnedRef = useRef(true)
-  const lastScrollTop = useRef(0)
   const highlightTimerRef = useRef<number | null>(null)
+  const { pinned, scheduleScroll, scrollToBottom, handleScroll, handleWheel } = useTranscriptAutoScroll(scrollerRef)
 
   const effectiveModel = botModel ?? defaultModel
   const fileAttachments = useFileAttachments({
@@ -651,38 +656,20 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
     [],
   )
 
-  const updatePinned = (next: boolean) => {
-    if (pinnedRef.current === next) return
-    pinnedRef.current = next
-    setPinned(next)
-  }
-
-  const scrollToBottom = () => {
-    updatePinned(true)
-    const el = scrollerRef.current
-    if (!el) return
-    el.scrollTop = el.scrollHeight
-    lastScrollTop.current = el.scrollTop
-  }
-
   const showThinkingAndTools = bot.settings.showThinkingAndTools
-  const { entries: visibleItems, hiddenCount } = transcript
-    ? visibleBotTranscriptItems(transcript.items, showThinkingAndTools)
-    : { entries: [], hiddenCount: 0 }
+  const { entries: visibleItems, hiddenCount } = useMemo(
+    () => (transcript ? visibleBotTranscriptItems(transcript.items, showThinkingAndTools) : EMPTY_BOT_PROJECTION),
+    [transcript?.items, showThinkingAndTools],
+  )
+  const botNameById = useMemo(() => new Map(allBots.map((candidate) => [candidate.id, candidate.name])), [allBots])
 
-  useLayoutEffect(() => {
-    const el = scrollerRef.current
-    if (!el) return
-    if (pinnedRef.current) {
-      el.scrollTop = el.scrollHeight
-      lastScrollTop.current = el.scrollTop
-      return
-    }
-    if (el.scrollHeight - el.scrollTop - el.clientHeight <= 4) {
-      updatePinned(true)
-      lastScrollTop.current = el.scrollTop
-    }
-  }, [transcript, showThinkingAndTools])
+  useEffect(() => {
+    scheduleScroll()
+  }, [transcript, scheduleScroll])
+
+  useEffect(() => {
+    scheduleScroll({ checkIfUnpinned: true })
+  }, [showThinkingAndTools, bot.id, scheduleScroll])
 
   const syncInputHeight = () => {
     const el = inputRef.current
@@ -715,23 +702,15 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
     requestAnimationFrame(() => inputRef.current?.focus())
   }, [bot.id])
 
-  const handleScroll = () => {
-    const el = scrollerRef.current
-    if (!el) return
-    const distance = el.scrollHeight - el.scrollTop - el.clientHeight
-    const delta = el.scrollTop - lastScrollTop.current
-    lastScrollTop.current = el.scrollTop
-    if (delta < 0 && distance > 4) updatePinned(false)
-    else if (delta > 0 && distance <= 24) updatePinned(true)
-    else if (distance <= 4) updatePinned(true)
-  }
+  const handleQuote = useCallback(
+    (quote: MessageQuote) => {
+      setPendingQuote(bot.id, quote)
+      requestAnimationFrame(() => inputRef.current?.focus())
+    },
+    [bot.id, setPendingQuote],
+  )
 
-  const handleQuote = (quote: MessageQuote) => {
-    setPendingQuote(bot.id, quote)
-    requestAnimationFrame(() => inputRef.current?.focus())
-  }
-
-  const jumpToMessage = (messageId: string) => {
+  const jumpToMessage = useCallback((messageId: string) => {
     const container = scrollerRef.current
     if (!container) return
     const escaped = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(messageId) : messageId.replace(/"/g, '\\"')
@@ -741,7 +720,21 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
     setHighlightedId(messageId)
     if (highlightTimerRef.current !== null) window.clearTimeout(highlightTimerRef.current)
     highlightTimerRef.current = window.setTimeout(() => setHighlightedId(null), 1500)
-  }
+  }, [])
+
+  const openMessageImagePreview = useCallback(
+    (items: ImagePreviewItem[], index: number) => setImagePreview({ kind: 'message', items, index }),
+    [],
+  )
+
+  const handleInspectAttachment = useCallback(() => setActiveSubView('attachments'), [])
+
+  const handleOpenBotFile = useCallback(
+    (rel: string) => {
+      void api.app.openPath(joinPath(bot.homeDir, rel))
+    },
+    [bot.homeDir],
+  )
 
   const openTranscriptContextMenu = (event: ReactMouseEvent<HTMLDivElement>) => {
     const selected = window.getSelection()?.toString() ?? ''
@@ -804,8 +797,6 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
   )
   const canCompact = Boolean(!busy && effectiveModel && (bot.piSessionFile || (transcript && transcript.items.length > 0)))
   const paste = fileAttachments.createPasteHandler(inputRef)
-  const openMessageImagePreview = (items: ImagePreviewItem[], index: number) =>
-    setImagePreview({ kind: 'message', items, index })
   const activePendingPreviewIndex =
     imagePreview?.kind === 'pending'
       ? pendingPreviewItems.findIndex((item) => Number(item.key) === imagePreview.key)
@@ -1036,10 +1027,7 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
             className="og-chat__transcript og-bots__transcript"
             data-testid="bot-transcript"
             onScroll={handleScroll}
-            onWheel={(event) => {
-              const el = scrollerRef.current
-              if (el && el.scrollHeight > el.clientHeight && event.deltaY < 0) updatePinned(false)
-            }}
+            onWheel={(event) => handleWheel(event.deltaY)}
             onContextMenu={openTranscriptContextMenu}
           >
             {loadingBotId === bot.id && !transcript ? (
@@ -1073,22 +1061,35 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
               </div>
             ) : null}
 
-            {visibleItems.map(({ item, index, showThinking }) => (
-              <BotBubbleItem
-                key={item.kind === 'user' || item.kind === 'assistant' ? (item.id ?? `${item.kind}-${index}`) : `${item.kind}-${index}`}
-                item={item}
-                showThinking={showThinking}
-                bot={bot}
-                allBots={allBots}
-                onQuote={handleQuote}
-                onJumpToMessage={jumpToMessage}
-                onAnswerApproval={answerApproval}
-                onPreviewImage={openMessageImagePreview}
-                liveAttachmentIds={liveAttachmentIds}
-                onInspectAttachment={() => setActiveSubView('attachments')}
-                highlightedId={highlightedId}
-              />
-            ))}
+            {visibleItems.map(({ item, index, showThinking }) => {
+              const hasAttachments = item.kind === 'user' && Boolean(item.attachments?.length)
+              const originBotName =
+                item.kind === 'user' && item.origin?.kind === 'bot'
+                  ? (botNameById.get(item.origin.botId) ?? item.origin.botName ?? item.origin.botId)
+                  : undefined
+              const highlighted = Boolean(
+                (item.kind === 'user' || item.kind === 'assistant') && item.id && highlightedId === item.id,
+              )
+              return (
+                <BotBubbleItem
+                  key={`${bot.id}:${transcriptItemKey(item, index)}`}
+                  item={item}
+                  showThinking={showThinking}
+                  botId={bot.id}
+                  botName={bot.name}
+                  botHomeDir={bot.homeDir}
+                  originBotName={originBotName}
+                  onQuote={handleQuote}
+                  onJumpToMessage={jumpToMessage}
+                  onAnswerApproval={answerApproval}
+                  onPreviewImage={openMessageImagePreview}
+                  onOpenFile={handleOpenBotFile}
+                  liveAttachmentIds={hasAttachments ? liveAttachmentIds : undefined}
+                  onInspectAttachment={hasAttachments ? handleInspectAttachment : undefined}
+                  highlighted={highlighted}
+                />
+              )
+            })}
 
             {activity ? (
               <TranscriptActivity label={activity.label} since={activity.since} testIdPrefix="bot" />

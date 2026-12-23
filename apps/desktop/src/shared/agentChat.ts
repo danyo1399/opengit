@@ -1308,6 +1308,38 @@ export function applyAgentChatEvent(transcript: AgentTranscript, event: AgentCha
   }
 }
 
+/** Fold a sequence of events into `transcript` in order without mutating in place. */
+export function applyAgentChatEvents(
+  transcript: AgentTranscript,
+  events: readonly AgentChatEvent[],
+): AgentTranscript {
+  let next = transcript
+  for (const event of events) {
+    next = applyAgentChatEvent(next, event)
+  }
+  return next
+}
+
+/**
+ * Stable React key for a transcript item within a single conversation/session.
+ * Prefers intrinsic item identifiers (`id` / `requestId`) over positional indices
+ * while keeping streaming and index-only items stable across visibility toggles.
+ */
+export function transcriptItemKey(item: AgentTranscriptItem, index: number): string {
+  switch (item.kind) {
+    case 'user':
+      return item.id ? `user:${item.id}` : `user:${index}`
+    case 'assistant':
+      return item.id ? `assistant:${item.id}` : `assistant:${index}`
+    case 'tool':
+      return item.id ? `tool:${item.id}` : `tool:${index}`
+    case 'approval':
+      return item.requestId ? `approval:${item.requestId}` : `approval:${index}`
+    case 'notice':
+      return `notice:${index}`
+  }
+}
+
 export interface VisibleTranscriptEntry {
   item: AgentTranscriptItem
   /** Stable index in the underlying `transcript.items` array. */

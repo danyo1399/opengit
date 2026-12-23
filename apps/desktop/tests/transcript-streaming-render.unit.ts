@@ -1,0 +1,676 @@
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import {
+  applyAgentChatEvent,
+  applyAgentChatEvents,
+  EMPTY_TRANSCRIPT,
+  transcriptItemKey,
+  visibleBotTranscriptItems,
+  visibleTranscriptItems,
+  type AgentChatEvent,
+  type AgentModelInfo,
+  type AgentTranscript,
+  type AgentTranscriptItem,
+} from '@shared/agentChat'
+import { defaultBotSettings, type BotDetail, type BotSummary } from '@shared/bots'
+import { createStreamEventBatcher, type StreamFrameScheduler } from '@renderer/components/chat/streamEventBatcher'
+import {
+  createAutoScrollController,
+  type AutoScrollScheduler,
+  type ScrollableElementLike,
+} from '@renderer/components/chat/useTranscriptAutoScroll'
+
+const botsApiMock = {
+  list: vi.fn(),
+  create: vi.fn(),
+  update: vi.fn(),
+  delete: vi.fn(),
+  open: vi.fn<(botId: string) => Promise<BotDetail>>(),
+  prompt: vi.fn(),
+  steerQueued: vi.fn(),
+  removeQueued: vi.fn(),
+  abort: vi.fn(),
+  compact: vi.fn(),
+  setModel: vi.fn(),
+  setReasoningEffort: vi.fn(),
+  answer: vi.fn(),
+  markRead: vi.fn<() => Promise<void>>(),
+  listAttachments: vi.fn(),
+  getAttachment: vi.fn(),
+  deleteAttachment: vi.fn(),
+  listRules: vi.fn(),
+  deleteRule: vi.fn(),
+}
+
+vi.mock('@renderer/api/client', () => ({
+  api: {
+    app: {
+      openExternal: vi.fn(),
+      openPath: vi.fn(),
+      readImage: vi.fn(),
+      showItemInFolder: vi.fn(),
+    },
+    bots: botsApiMock,
+    chat: {
+      answer: vi.fn(),
+    },
+  },
+  errorMessage: (err: unknown) => (err instanceof Error ? err.message : String(err)),
+  useAppEvent: vi.fn(),
+}))
+
+vi.mock('@renderer/state/uiStore', () => ({
+  toast: vi.fn(),
+  openContextMenu: vi.fn(),
+  openDropdown: vi.fn(),
+  openDropup: vi.fn(),
+}))
+
+const { useBots } = await import('@renderer/state/botStore')
+const { MarkdownView, MARKDOWN_COMPONENTS, MARKDOWN_REMARK_PLUGINS } = await import(
+  '@renderer/components/code/MarkdownView'
+)
+const { BotBubbleItem } = await import('@renderer/components/bots/BotsPane')
+const { AgentChatTranscriptItem } = await import('@renderer/views/AgentChatView')
+
+const REACT_MEMO_SYMBOL = Symbol.for('react.memo')
+
+const MODEL: AgentModelInfo = {
+  provider: 'standin',
+  providerName: 'Stand-in',
+  id: 'stand-in',
+  name: 'Stand-in',
+  images: false,
+}
+
+function makeBot(overrides: Partial<BotSummary> = {}): BotSummary {
+  return {
+    id: 'bot-product-owner',
+    name: 'Open Git Product Owner',
+    parentBotId: null,
+    profile: 'Keep responses structured.',
+    createdAt: 1000,
+    updatedAt: 1000,
+    model: null,
+    resolvedModel: MODEL,
+    reasoningEffort: null,
+    settings: defaultBotSettings(),
+    homeDir: '/tmp/bots/bot-product-owner',
+    piSessionFile: 'chat-history.jsonl',
+    greeted: true,
+    lastMessage: null,
+    lastMessageAt: null,
+    unread: 0,
+    busy: false,
+    compacting: false,
+    waitingApproval: false,
+    ...overrides,
+  }
+}
+
+function createManualFrameScheduler(): StreamFrameScheduler &
+  AutoScrollScheduler & {
+    pendingCount: () => number
+    cancelledIds: number[]
+    runNextFrame: () => void
+    runAllFrames: () => void
+  } {
+  let nextId = 1
+  const callbacks = new Map<number, () => void>()
+  const cancelledIds: number[] = []
+  return {
+    cancelledIds,
+    pendingCount: () => callbacks.size,
+    requestFrame(callback) {
+      const id = nextId++
+      callbacks.set(id, callback)
+      return id
+    },
+    cancelFrame(id) {
+      if (callbacks.delete(id)) cancelledIds.push(id)
+    },
+    runNextFrame() {
+      const first = callbacks.entries().next()
+      if (first.done) return
+      const [id, cb] = first.value
+      callbacks.delete(id)
+      cb()
+    },
+    runAllFrames() {
+      while (callbacks.size > 0) {
+        const snapshot = [...callbacks.entries()]
+        callbacks.clear()
+        for (const [, cb] of snapshot) cb()
+      }
+    },
+  }
+}
+
+function makeLargeTranscript(messagePairs: number): AgentTranscript {
+  const items: AgentTranscriptItem[] = []
+  let rowId = 1
+  for (let i = 0; i < messagePairs; i++) {
+    items.push({ kind: 'user', id: String(rowId++), text: `Question ${i}`, at: 1000 + i * 2 })
+    items.push({
+      kind: 'assistant',
+      id: String(rowId++),
+      text: `## Answer ${i}\n\nParagraph with \`code_${i}\` and **bold** text.`,
+      thinking: `Reasoning ${i}`,
+      streaming: false,
+      at: 1000 + i * 2 + 1,
+    })
+  }
+  return { items, busy: false }
+}
+
+describe('transcriptItemKey & batch transcript reduction', () => {
+  it('prefers intrinsic message, tool, and approval IDs and stays stable across visibility toggles', () => {
+    const items: AgentTranscriptItem[] = [
+      { kind: 'user', id: '10', text: 'Hello' },
+      { kind: 'tool', id: 'call-abc', name: 'read', summary: 'README.md', status: 'done', output: 'ok' },
+      { kind: 'approval', requestId: 'req-99', tool: 'bash', summary: 'ls', answer: 'allowed' },
+      { kind: 'assistant', id: '11', text: 'Done', thinking: 'hmm', streaming: false },
+      { kind: 'notice', text: 'Compacted', tone: 'info' },
+      { kind: 'user', text: 'No ID user' },
+      { kind: 'assistant', text: 'Streaming reply', thinking: '', streaming: true },
+    ]
+
+    expect(items.map((item, idx) => transcriptItemKey(item, idx))).toEqual([
+      'user:10',
+      'tool:call-abc',
+      'approval:req-99',
+      'assistant:11',
+      'notice:4',
+      'user:5',
+      'assistant:6',
+    ])
+
+    // Toggling visibility filters preserves the same keys for every item that stays visible.
+    const fullBot = visibleBotTranscriptItems(items, true).entries
+    const compactBot = visibleBotTranscriptItems(items, false).entries
+    const fullKeysByItem = new Map(fullBot.map((e) => [e.item, transcriptItemKey(e.item, e.index)]))
+    for (const entry of compactBot) {
+      expect(transcriptItemKey(entry.item, entry.index)).toBe(fullKeysByItem.get(entry.item))
+    }
+
+    const fullChat = visibleTranscriptItems(items, false)
+    const minimalChat = visibleTranscriptItems(items, true)
+    const fullChatKeysByItem = new Map(fullChat.map((e) => [e.item, transcriptItemKey(e.item, e.index)]))
+    for (const entry of minimalChat) {
+      expect(transcriptItemKey(entry.item, entry.index)).toBe(fullChatKeysByItem.get(entry.item))
+    }
+  })
+
+  it('preserves object identity of all 400+ historical items while streaming deltas', () => {
+    const initial = makeLargeTranscript(220) // 440 historical messages
+    expect(initial.items).toHaveLength(440)
+
+    const events: AgentChatEvent[] = [
+      { type: 'user', text: 'Latest question', messageId: '441', timestamp: 9000 },
+      { type: 'text', delta: 'Part 1 ' },
+      { type: 'text', delta: 'Part 2 ' },
+      { type: 'text', delta: 'Part 3' },
+    ]
+
+    const batched = applyAgentChatEvents(initial, events)
+    let sequential = initial
+    for (const event of events) sequential = applyAgentChatEvent(sequential, event)
+    expect(batched).toEqual(sequential)
+
+    // Every single historical item keeps exact reference equality so React.memo skips re-rendering it.
+    for (let i = 0; i < initial.items.length; i++) {
+      expect(batched.items[i]).toBe(initial.items[i])
+    }
+
+    // Subsequent streamed tokens keep all prior items (including the newly sent user item) identical.
+    const afterNextToken = applyAgentChatEvents(batched, [{ type: 'text', delta: ' Part 4' }])
+    for (let i = 0; i < batched.items.length - 1; i++) {
+      expect(afterNextToken.items[i]).toBe(batched.items[i])
+    }
+    expect(afterNextToken.items.at(-1)).toMatchObject({
+      kind: 'assistant',
+      text: 'Part 1 Part 2 Part 3 Part 4',
+      streaming: true,
+    })
+  })
+})
+
+describe('createStreamEventBatcher', () => {
+  it('coalesces rapid text and thinking deltas per animation frame in strict order', () => {
+    const scheduler = createManualFrameScheduler()
+    const flushed: Array<{ key: string; events: readonly AgentChatEvent[] }> = []
+    const batcher = createStreamEventBatcher<string>((key, events) => {
+      flushed.push({ key, events })
+    }, scheduler)
+
+    batcher.push('bot-1', { type: 'thinking', delta: 'Plan ', at: 10 })
+    batcher.push('bot-1', { type: 'thinking', delta: 'step 1', at: 11 })
+    batcher.push('bot-1', { type: 'text', delta: 'Hello', at: 12 })
+    batcher.push('bot-1', { type: 'text', delta: ', ', at: 13 })
+    batcher.push('bot-1', { type: 'text', delta: 'world!', at: 14 })
+
+    // Nothing flushed yet; only one animation frame is scheduled.
+    expect(flushed).toHaveLength(0)
+    expect(scheduler.pendingCount()).toBe(1)
+    expect(batcher.hasPending('bot-1')).toBe(true)
+
+    scheduler.runNextFrame()
+
+    expect(flushed).toEqual([
+      {
+        key: 'bot-1',
+        events: [
+          { type: 'thinking', delta: 'Plan step 1', at: 11 },
+          { type: 'text', delta: 'Hello, world!', at: 14 },
+        ],
+      },
+    ])
+    expect(batcher.hasPending()).toBe(false)
+  })
+
+  it('flushes buffered deltas synchronously ahead of non-delta lifecycle events and cancels redundant frames', () => {
+    const scheduler = createManualFrameScheduler()
+    const flushed: Array<{ key: string; events: readonly AgentChatEvent[] }> = []
+    const batcher = createStreamEventBatcher<string>((key, events) => {
+      flushed.push({ key, events })
+    }, scheduler)
+
+    batcher.push('session-1', { type: 'text', delta: 'Final ' })
+    batcher.push('session-1', { type: 'text', delta: 'answer' })
+    expect(scheduler.pendingCount()).toBe(1)
+
+    batcher.push('session-1', { type: 'message_end', messageId: '50', timestamp: 2000 })
+
+    expect(flushed).toEqual([
+      {
+        key: 'session-1',
+        events: [
+          { type: 'text', delta: 'Final answer' },
+          { type: 'message_end', messageId: '50', timestamp: 2000 },
+        ],
+      },
+    ])
+    expect(scheduler.pendingCount()).toBe(0)
+    expect(scheduler.cancelledIds).toHaveLength(1)
+  })
+
+  it('isolates multiple streams and discards stale buffered deltas on clear and clearAll', () => {
+    const scheduler = createManualFrameScheduler()
+    const flushed: Array<{ key: string; events: readonly AgentChatEvent[] }> = []
+    const batcher = createStreamEventBatcher<string>((key, events) => {
+      flushed.push({ key, events })
+    }, scheduler)
+
+    batcher.push('bot-a', { type: 'text', delta: 'stale' })
+    batcher.push('bot-b', { type: 'text', delta: 'keep' })
+    batcher.clear('bot-a')
+
+    scheduler.runNextFrame()
+    expect(flushed).toEqual([{ key: 'bot-b', events: [{ type: 'text', delta: 'keep' }] }])
+
+    batcher.push('bot-b', { type: 'text', delta: 'dropped' })
+    batcher.clearAll()
+    expect(scheduler.pendingCount()).toBe(0)
+    expect(batcher.hasPending()).toBe(false)
+  })
+
+  it('delivers synchronously when no animation-frame scheduler is available', () => {
+    const flushed: AgentChatEvent[] = []
+    const batcher = createStreamEventBatcher<string>((_key, events) => {
+      flushed.push(...events)
+    }, null)
+
+    batcher.push('bot-1', { type: 'text', delta: 'sync' })
+    expect(flushed).toEqual([{ type: 'text', delta: 'sync' }])
+  })
+})
+
+describe('botStore frame-batched streaming', () => {
+  const originalRaf = globalThis.requestAnimationFrame
+  const originalCaf = globalThis.cancelAnimationFrame
+
+  beforeEach(() => {
+    useBots.getState().reset()
+    vi.clearAllMocks()
+    botsApiMock.markRead.mockResolvedValue(undefined)
+  })
+
+  afterEach(() => {
+    useBots.getState().reset()
+    globalThis.requestAnimationFrame = originalRaf
+    globalThis.cancelAnimationFrame = originalCaf
+  })
+
+  it('batches 50 streamed text tokens into one store update per frame while preserving historical item references', async () => {
+    const scheduler = createManualFrameScheduler()
+    globalThis.requestAnimationFrame = (cb) => scheduler.requestFrame(() => cb(0))
+    globalThis.cancelAnimationFrame = (id) => scheduler.cancelFrame(id)
+
+    const bot = makeBot()
+    const history = makeLargeTranscript(200) // 400 historical messages
+    botsApiMock.open.mockResolvedValue({
+      bot,
+      transcript: history,
+      model: MODEL,
+      reasoningEffort: 'medium',
+      models: [MODEL],
+    })
+
+    await useBots.getState().openBot(bot.id)
+    useBots.getState().observeEvent(bot.id, { type: 'user', text: 'Summarize', messageId: '401', timestamp: 5000 })
+
+    const beforeStreamItems = useBots.getState().transcripts[bot.id].items
+    let notifications = 0
+    const unsubscribe = useBots.subscribe(() => {
+      notifications++
+    })
+
+    for (let i = 0; i < 50; i++) {
+      useBots.getState().observeEvent(bot.id, { type: 'text', delta: `tok${i} ` })
+    }
+
+    // Zero store updates before the animation frame fires.
+    expect(notifications).toBe(0)
+    expect(scheduler.pendingCount()).toBe(1)
+
+    scheduler.runNextFrame()
+    expect(notifications).toBe(1)
+
+    const afterFrameItems = useBots.getState().transcripts[bot.id].items
+    expect(afterFrameItems).toHaveLength(beforeStreamItems.length + 1)
+    for (let i = 0; i < beforeStreamItems.length; i++) {
+      expect(afterFrameItems[i]).toBe(beforeStreamItems[i])
+    }
+    expect(afterFrameItems.at(-1)).toMatchObject({
+      kind: 'assistant',
+      streaming: true,
+      text: Array.from({ length: 50 }, (_, i) => `tok${i} `).join(''),
+    })
+
+    // Non-delta message_end flushes any buffered tail deltas synchronously in order.
+    useBots.getState().observeEvent(bot.id, { type: 'text', delta: 'END' })
+    expect(notifications).toBe(1)
+    useBots.getState().observeEvent(bot.id, { type: 'message_end', messageId: '402', timestamp: 5100 })
+    expect(notifications).toBe(2)
+    expect(useBots.getState().transcripts[bot.id].items.at(-1)).toMatchObject({
+      kind: 'assistant',
+      id: '402',
+      streaming: false,
+      text: `${Array.from({ length: 50 }, (_, i) => `tok${i} `).join('')}END`,
+    })
+
+    unsubscribe()
+  })
+
+  it('drops stale buffered deltas when a bot is reloaded via openBot or deleted', async () => {
+    const scheduler = createManualFrameScheduler()
+    globalThis.requestAnimationFrame = (cb) => scheduler.requestFrame(() => cb(0))
+    globalThis.cancelAnimationFrame = (id) => scheduler.cancelFrame(id)
+
+    const bot = makeBot()
+    botsApiMock.open.mockResolvedValue({
+      bot,
+      transcript: EMPTY_TRANSCRIPT,
+      model: MODEL,
+      reasoningEffort: 'medium',
+      models: [MODEL],
+    })
+    await useBots.getState().openBot(bot.id)
+
+    useBots.getState().observeEvent(bot.id, { type: 'text', delta: 'stale chunk' })
+    expect(scheduler.pendingCount()).toBe(1)
+
+    // Re-opening adopts a fresh snapshot and cancels the stale buffered delta.
+    await useBots.getState().openBot(bot.id)
+    expect(scheduler.pendingCount()).toBe(0)
+    scheduler.runAllFrames()
+    expect(useBots.getState().transcripts[bot.id].items).toEqual([])
+  })
+})
+
+describe('createAutoScrollController', () => {
+  function makeMockScroller(initial: { scrollTop: number; scrollHeight: number; clientHeight: number }) {
+    const ops: string[] = []
+    let scrollTop = initial.scrollTop
+    let scrollHeight = initial.scrollHeight
+    let clientHeight = initial.clientHeight
+    const element: ScrollableElementLike = {
+      get scrollTop() {
+        ops.push('read:scrollTop')
+        return scrollTop
+      },
+      set scrollTop(value: number) {
+        ops.push('write:scrollTop')
+        scrollTop = Math.max(0, Math.min(value, Math.max(0, scrollHeight - clientHeight)))
+      },
+      get scrollHeight() {
+        ops.push('read:scrollHeight')
+        return scrollHeight
+      },
+      get clientHeight() {
+        ops.push('read:clientHeight')
+        return clientHeight
+      },
+    }
+    return {
+      element,
+      ops,
+      get rawScrollTop() {
+        return scrollTop
+      },
+      setDimensions(next: { scrollHeight?: number; clientHeight?: number; scrollTop?: number }) {
+        if (next.scrollHeight !== undefined) scrollHeight = next.scrollHeight
+        if (next.clientHeight !== undefined) clientHeight = next.clientHeight
+        if (next.scrollTop !== undefined) scrollTop = next.scrollTop
+      },
+    }
+  }
+
+  it('coalesces multiple streaming scroll requests into one frame with zero post-write layout read-back', () => {
+    const scheduler = createManualFrameScheduler()
+    const scroller = makeMockScroller({ scrollTop: 0, scrollHeight: 1200, clientHeight: 400 })
+    const pinnedEvents: boolean[] = []
+    const controller = createAutoScrollController({
+      getElement: () => scroller.element,
+      onPinnedChange: (next) => pinnedEvents.push(next),
+      scheduler,
+    })
+
+    // Simulate 20 token updates arriving in a single frame.
+    for (let i = 0; i < 20; i++) {
+      scroller.setDimensions({ scrollHeight: 1200 + i * 20 })
+      controller.scheduleScroll()
+    }
+
+    // Zero layout reads happened synchronously; only one frame is scheduled.
+    expect(scroller.ops).toEqual([])
+    expect(scheduler.pendingCount()).toBe(1)
+
+    scheduler.runNextFrame()
+
+    // Dimensions are read strictly BEFORE writing scrollTop; zero read-back after write.
+    expect(scroller.ops).toEqual(['read:scrollHeight', 'read:clientHeight', 'write:scrollTop'])
+    expect(scroller.rawScrollTop).toBe(1200 + 19 * 20 - 400)
+    expect(pinnedEvents).toEqual([])
+  })
+
+  it('skips scheduling and layout reads while unpinned during streaming, and re-pins when content shrinks', () => {
+    const scheduler = createManualFrameScheduler()
+    const scroller = makeMockScroller({ scrollTop: 800, scrollHeight: 1200, clientHeight: 400 })
+    const pinnedStates: boolean[] = []
+    const controller = createAutoScrollController({
+      getElement: () => scroller.element,
+      onPinnedChange: (next) => pinnedStates.push(next),
+      scheduler,
+    })
+
+    // Scroll to bottom first so lastScrollTop is synchronized.
+    controller.scrollToBottom()
+    scroller.ops.length = 0
+
+    // User scrolls up by wheel.
+    controller.handleWheel(-40)
+    expect(controller.isPinned()).toBe(false)
+    expect(pinnedStates).toEqual([false])
+
+    scroller.setDimensions({ scrollTop: 200, scrollHeight: 1500 })
+    scroller.ops.length = 0
+
+    // Streaming tokens arrive while unpinned: no rAF scheduled, zero layout reads.
+    controller.scheduleScroll()
+    controller.scheduleScroll()
+    expect(scheduler.pendingCount()).toBe(0)
+    expect(scroller.ops).toEqual([])
+    expect(scroller.rawScrollTop).toBe(200)
+
+    // Visibility toggle shrinks transcript so user is now at the bottom again.
+    scroller.setDimensions({ scrollHeight: 600, scrollTop: 200, clientHeight: 400 })
+    controller.scheduleScroll({ checkIfUnpinned: true })
+    expect(scheduler.pendingCount()).toBe(1)
+    scheduler.runNextFrame()
+    expect(controller.isPinned()).toBe(true)
+    expect(pinnedStates).toEqual([false, true])
+  })
+
+  it('cancels pending frames on explicit scrollToBottom and dispose without post-write read-back', () => {
+    const scheduler = createManualFrameScheduler()
+    const scroller = makeMockScroller({ scrollTop: 100, scrollHeight: 1400, clientHeight: 400 })
+    const controller = createAutoScrollController({
+      getElement: () => scroller.element,
+      onPinnedChange: () => undefined,
+      scheduler,
+    })
+
+    controller.scheduleScroll()
+    expect(scheduler.pendingCount()).toBe(1)
+
+    controller.scrollToBottom()
+    expect(scheduler.pendingCount()).toBe(0)
+    expect(scroller.ops).toEqual(['read:scrollHeight', 'read:clientHeight', 'write:scrollTop'])
+    expect(scroller.rawScrollTop).toBe(1000)
+
+    controller.scheduleScroll()
+    expect(scheduler.pendingCount()).toBe(1)
+    controller.dispose()
+    expect(scheduler.pendingCount()).toBe(0)
+  })
+
+  it('does not falsely unpin on subpixel DPR scrollTop rounding after scrollToBottom when content grows', () => {
+    const scheduler = createManualFrameScheduler()
+    const scroller = makeMockScroller({ scrollTop: 200, scrollHeight: 1400, clientHeight: 400 })
+    const pinnedEvents: boolean[] = []
+    const controller = createAutoScrollController({
+      getElement: () => scroller.element,
+      onPinnedChange: (next) => pinnedEvents.push(next),
+      scheduler,
+    })
+
+    controller.setPinned(false)
+    controller.scrollToBottom()
+    expect(controller.isPinned()).toBe(true)
+
+    // Simulate HiDPI fractional scrollTop (0.5px less than integer scrollHeight - clientHeight)
+    // and content growing before the programmatic scroll event arrives.
+    scroller.setDimensions({ scrollTop: 999.5, scrollHeight: 1800 })
+    controller.handleScroll()
+    expect(controller.isPinned()).toBe(true)
+
+    // Genuine upward user scroll still unpins immediately.
+    scroller.setDimensions({ scrollTop: 950, scrollHeight: 1800 })
+    controller.handleScroll()
+    expect(controller.isPinned()).toBe(false)
+    expect(pinnedEvents).toEqual([false, true, false])
+  })
+})
+
+describe('memoized transcript components and MarkdownView hoisting', () => {
+  it('wraps MarkdownView, BotBubbleItem, and AgentChatTranscriptItem in React.memo with hoisted plugins/components', () => {
+    expect((MarkdownView as unknown as { $$typeof?: symbol }).$$typeof).toBe(REACT_MEMO_SYMBOL)
+    expect((BotBubbleItem as unknown as { $$typeof?: symbol }).$$typeof).toBe(REACT_MEMO_SYMBOL)
+    expect((AgentChatTranscriptItem as unknown as { $$typeof?: symbol }).$$typeof).toBe(REACT_MEMO_SYMBOL)
+
+    expect(Array.isArray(MARKDOWN_REMARK_PLUGINS)).toBe(true)
+    expect(MARKDOWN_REMARK_PLUGINS.length).toBeGreaterThanOrEqual(2)
+    expect(typeof MARKDOWN_COMPONENTS.pre).toBe('function')
+    expect(typeof MARKDOWN_COMPONENTS.code).toBe('function')
+    expect(typeof MARKDOWN_COMPONENTS.img).toBe('function')
+    expect(typeof MARKDOWN_COMPONENTS.a).toBe('function')
+  })
+
+  it('renders MarkdownView, BotBubbleItem, and AgentChatTranscriptItem accurately with hoisted renderers', () => {
+    const mdHtml = renderToStaticMarkup(
+      createElement(MarkdownView, {
+        source: [
+          '# Heading',
+          '',
+          '| Col A | Col B |',
+          '| --- | --- |',
+          '| 1 | `inline` |',
+          '',
+          'See [local](docs/guide.md) and [web](https://example.com).',
+          '',
+          '```ts',
+          'const x = 1',
+          '```',
+        ].join('\n'),
+        path: '',
+        repoPath: '/repo',
+        onOpenFile: () => undefined,
+        copyCodeBlocks: true,
+      }),
+    )
+
+    expect(mdHtml).toContain('<h1>Heading</h1>')
+    expect(mdHtml).toContain('<table>')
+    expect(mdHtml).toContain('class="og-markdown__inline"')
+    expect(mdHtml).toContain('href="#docs/guide.md"')
+    expect(mdHtml).toContain('href="https://example.com"')
+    expect(mdHtml).toContain('data-testid="markdown-code-copy"')
+
+    const botHtml = renderToStaticMarkup(
+      createElement(BotBubbleItem, {
+        item: {
+          kind: 'assistant',
+          id: '42',
+          text: 'Hello **bot**',
+          thinking: '',
+          streaming: false,
+          at: 1700000000000,
+        },
+        showThinking: false,
+        botId: 'bot-1',
+        botName: 'Product Owner',
+        botHomeDir: '/tmp/bot-1',
+        onQuote: () => undefined,
+        onJumpToMessage: () => undefined,
+        onAnswerApproval: async () => undefined,
+        onPreviewImage: () => undefined,
+        onOpenFile: () => undefined,
+        highlighted: true,
+      }),
+    )
+
+    expect(botHtml).toContain('data-testid="bot-message-assistant"')
+    expect(botHtml).toContain('og-bots__row--highlight')
+    expect(botHtml).toContain('<strong>bot</strong>')
+
+    const chatHtml = renderToStaticMarkup(
+      createElement(AgentChatTranscriptItem, {
+        item: {
+          kind: 'assistant',
+          text: 'Hello **agent**',
+          thinking: '',
+          streaming: false,
+        },
+        showThinking: false,
+        repoPath: '/repo',
+        openFile: () => undefined,
+        onPreviewImage: () => undefined,
+      }),
+    )
+
+    expect(chatHtml).toContain('data-testid="chat-assistant"')
+    expect(chatHtml).toContain('<strong>agent</strong>')
+  })
+})

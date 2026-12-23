@@ -8,9 +8,9 @@
  * Safe HTML <img> tags (such as GitHub screenshots) are rendered; all other HTML
  * a file holds is shown as text.
  */
-import { createContext, useContext, useEffect, useMemo, useRef, useState, type ComponentProps } from 'react'
+import { createContext, memo, useContext, useEffect, useMemo, useRef, useState, type ComponentProps } from 'react'
 import { Check, Copy } from 'lucide-react'
-import ReactMarkdown from 'react-markdown'
+import ReactMarkdown, { type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { highlightLines, languageForPath, subscribeHighlighting } from '@renderer/components/diff/highlight'
 import { renderTokens } from '@renderer/components/code/CodeView'
@@ -34,6 +34,19 @@ const MarkdownBlockContext = createContext<{ source: string; copyCodeBlocks: boo
   source: '',
   copyCodeBlocks: false,
 })
+
+const MarkdownEnvContext = createContext<{
+  path: string
+  repoPath: string
+  onOpenFile: (path: string) => void
+}>({
+  path: '',
+  repoPath: '',
+  onOpenFile: () => undefined,
+})
+
+/** Hoisted plugin list so react-markdown keeps stable plugin identity across renders. */
+export const MARKDOWN_REMARK_PLUGINS = [remarkGfm, remarkHtmlImages]
 
 /** The code of a fenced or indented block, one line after the other, with the colours of its language. */
 function CodeBlock({ className, text }: { className?: string; text: string }) {
@@ -145,8 +158,45 @@ function targetOf(address: string | undefined, file: string, repoPath: string): 
   return { url: joinPath(repoPath, inside), file: inside }
 }
 
+/** Inline `<code>` element rendered inside prose paragraphs. */
+function MarkdownInlineCode({ children }: ComponentProps<'code'>) {
+  return <code className="og-markdown__inline">{children}</code>
+}
+
+/** Link element opening repository files in-app and web URLs externally. */
+function MarkdownLink({ href, children }: ComponentProps<'a'>) {
+  const { path, repoPath, onOpenFile } = useContext(MarkdownEnvContext)
+  const target = targetOf(href, path, repoPath)
+  if (!target) return <a>{children}</a>
+  // A file of the repository is shown where this one is; the rest goes to the browser.
+  return target.file === '' ? (
+    <a
+      href={target.url}
+      title={target.url}
+      onClick={(event) => {
+        event.preventDefault()
+        void api.app.openExternal(target.url)
+      }}
+    >
+      {children}
+    </a>
+  ) : (
+    <a
+      href={`#${target.file}`}
+      title={target.file}
+      onClick={(event) => {
+        event.preventDefault()
+        onOpenFile(target.file)
+      }}
+    >
+      {children}
+    </a>
+  )
+}
+
 /** An image of the file: fetched through the app when it is a file of the repository. */
-function MarkdownImage({ src, alt, title, width, file, repoPath }: ComponentProps<'img'> & { file: string; repoPath: string }) {
+function MarkdownImage({ src, alt, title, width }: ComponentProps<'img'>) {
+  const { path: file, repoPath } = useContext(MarkdownEnvContext)
   const target = useMemo(() => targetOf(src, file, repoPath), [src, file, repoPath])
   const local = target !== null && target.file !== ''
   const [state, setState] = useState<{ status: 'loading' } | { status: 'missing' } | { status: 'ready'; url: string }>({ status: 'loading' })
@@ -196,7 +246,24 @@ function MarkdownImage({ src, alt, title, width, file, repoPath }: ComponentProp
   )
 }
 
-export function MarkdownView({
+/** Hoisted component map so react-markdown never recreates element renderers per render. */
+export const MARKDOWN_COMPONENTS: Components = {
+  pre: MarkdownPre,
+  code: MarkdownInlineCode,
+  img: MarkdownImage,
+  a: MarkdownLink,
+}
+
+/** Memoized markdown parse boundary keyed strictly on the Markdown body string. */
+const MarkdownBody = memo(function MarkdownBody({ body }: { body: string }) {
+  return (
+    <ReactMarkdown remarkPlugins={MARKDOWN_REMARK_PLUGINS} components={MARKDOWN_COMPONENTS}>
+      {body}
+    </ReactMarkdown>
+  )
+})
+
+export const MarkdownView = memo(function MarkdownView({
   source,
   path,
   repoPath,
@@ -212,50 +279,18 @@ export function MarkdownView({
     () => ({ source: extracted.body, copyCodeBlocks }),
     [extracted.body, copyCodeBlocks],
   )
-  const components = useMemo(
-    () => ({
-      pre: MarkdownPre,
-      code: (props: ComponentProps<'code'>) => <code className="og-markdown__inline">{props.children}</code>,
-      img: (props: ComponentProps<'img'>) => <MarkdownImage {...props} file={path} repoPath={repoPath} />,
-      a: ({ href, children }: ComponentProps<'a'>) => {
-        const target = targetOf(href, path, repoPath)
-        if (!target) return <a>{children}</a>
-        // A file of the repository is shown where this one is; the rest goes to the browser.
-        return target.file === '' ? (
-          <a
-            href={target.url}
-            title={target.url}
-            onClick={(event) => {
-              event.preventDefault()
-              void api.app.openExternal(target.url)
-            }}
-          >
-            {children}
-          </a>
-        ) : (
-          <a
-            href={`#${target.file}`}
-            title={target.file}
-            onClick={(event) => {
-              event.preventDefault()
-              onOpenFile(target.file)
-            }}
-          >
-            {children}
-          </a>
-        )
-      },
-    }),
+  const envContext = useMemo(
+    () => ({ path, repoPath, onOpenFile }),
     [path, repoPath, onOpenFile],
   )
   return (
-    <MarkdownBlockContext.Provider value={blockContext}>
-      <div className="og-markdown" data-testid="markdown-view">
-        {extracted.frontmatter && <MarkdownFrontmatter frontmatter={extracted.frontmatter} resetKey={path} />}
-        <ReactMarkdown remarkPlugins={[remarkGfm, remarkHtmlImages]} components={components}>
-          {extracted.body}
-        </ReactMarkdown>
-      </div>
-    </MarkdownBlockContext.Provider>
+    <MarkdownEnvContext.Provider value={envContext}>
+      <MarkdownBlockContext.Provider value={blockContext}>
+        <div className="og-markdown" data-testid="markdown-view">
+          {extracted.frontmatter && <MarkdownFrontmatter frontmatter={extracted.frontmatter} resetKey={path} />}
+          <MarkdownBody body={extracted.body} />
+        </div>
+      </MarkdownBlockContext.Provider>
+    </MarkdownEnvContext.Provider>
   )
-}
+})

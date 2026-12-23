@@ -1,0 +1,183 @@
+/**
+ * Frame-throttled transcript auto-scroll controller and React hook.
+ *
+ * Keeps the transcript pinned to the bottom while streaming without forcing
+ * synchronous layout on every token:
+ * - Coalesces multiple updates in the same animation frame into one rAF callback.
+ * - Reads `scrollHeight` and `clientHeight` before writing `scrollTop`, and
+ *   tracks `lastScrollTop` without a post-write `scrollTop` read-back.
+ * - Skips layout reads entirely while the user has scrolled up during streaming,
+ *   only re-checking bottom proximity on explicit layout-changing updates.
+ */
+import { useCallback, useEffect, useRef, useState, type RefObject } from 'react'
+
+export interface ScrollableElementLike {
+  scrollTop: number
+  readonly scrollHeight: number
+  readonly clientHeight: number
+}
+
+export interface AutoScrollScheduler {
+  requestFrame: (callback: () => void) => number
+  cancelFrame: (id: number) => void
+}
+
+export interface AutoScrollController {
+  isPinned: () => boolean
+  setPinned: (next: boolean) => void
+  /** Coalesce a bottom-scroll onto the next animation frame. */
+  scheduleScroll: (options?: { checkIfUnpinned?: boolean }) => void
+  /** Immediately pin and scroll to bottom (e.g. "Scroll to latest" click or send). */
+  scrollToBottom: () => void
+  handleScroll: () => void
+  handleWheel: (deltaY: number) => void
+  dispose: () => void
+}
+
+const DEFAULT_SCHEDULER: AutoScrollScheduler = {
+  requestFrame: (callback) =>
+    typeof globalThis.requestAnimationFrame === 'function'
+      ? globalThis.requestAnimationFrame(callback)
+      : (callback(), 0),
+  cancelFrame: (id) => {
+    if (typeof globalThis.cancelAnimationFrame === 'function') globalThis.cancelAnimationFrame(id)
+  },
+}
+
+/**
+ * Pure auto-scroll controller usable in both browser hooks and Node unit tests.
+ */
+export function createAutoScrollController(options: {
+  getElement: () => ScrollableElementLike | null
+  onPinnedChange: (pinned: boolean) => void
+  scheduler?: AutoScrollScheduler
+}): AutoScrollController {
+  const scheduler = options.scheduler ?? DEFAULT_SCHEDULER
+  let pinned = true
+  let lastScrollTop = 0
+  let frameId: number | null = null
+  let pendingCheckUnpinned = false
+
+  const setPinned = (next: boolean) => {
+    if (pinned === next) return
+    pinned = next
+    options.onPinnedChange(next)
+  }
+
+  const cancelPendingFrame = () => {
+    if (frameId !== null) {
+      scheduler.cancelFrame(frameId)
+      frameId = null
+    }
+    pendingCheckUnpinned = false
+  }
+
+  /** Read dimensions before writing `scrollTop` so there is no post-write layout read-back. */
+  const scrollElementToBottom = (el: ScrollableElementLike) => {
+    const scrollHeight = el.scrollHeight
+    const clientHeight = el.clientHeight
+    el.scrollTop = scrollHeight
+    // Subtract 2px tolerance so subpixel DPR rounding between integer scrollHeight/clientHeight
+    // and floating-point scrollTop never produces a spurious negative delta in handleScroll.
+    lastScrollTop = Math.max(0, scrollHeight - clientHeight - 2)
+  }
+
+  const flush = () => {
+    frameId = null
+    const checkUnpinned = pendingCheckUnpinned
+    pendingCheckUnpinned = false
+    const el = options.getElement()
+    if (!el) return
+    if (pinned) {
+      scrollElementToBottom(el)
+      return
+    }
+    if (checkUnpinned) {
+      const scrollHeight = el.scrollHeight
+      const scrollTop = el.scrollTop
+      const clientHeight = el.clientHeight
+      if (scrollHeight - scrollTop - clientHeight <= 4) {
+        setPinned(true)
+        lastScrollTop = scrollTop
+      }
+    }
+  }
+
+  return {
+    isPinned: () => pinned,
+    setPinned,
+
+    scheduleScroll(scheduleOptions) {
+      const checkIfUnpinned = Boolean(scheduleOptions?.checkIfUnpinned)
+      if (!pinned && !checkIfUnpinned) return
+      if (checkIfUnpinned) pendingCheckUnpinned = true
+      if (frameId !== null) return
+      frameId = scheduler.requestFrame(flush)
+    },
+
+    scrollToBottom() {
+      cancelPendingFrame()
+      setPinned(true)
+      const el = options.getElement()
+      if (!el) return
+      scrollElementToBottom(el)
+    },
+
+    handleScroll() {
+      const el = options.getElement()
+      if (!el) return
+      const scrollHeight = el.scrollHeight
+      const scrollTop = el.scrollTop
+      const clientHeight = el.clientHeight
+      const distance = scrollHeight - scrollTop - clientHeight
+      const delta = scrollTop - lastScrollTop
+      lastScrollTop = scrollTop
+      if (delta < -1 && distance > 4) setPinned(false)
+      else if (delta > 0 && distance <= 24) setPinned(true)
+      else if (distance <= 4) setPinned(true)
+    },
+
+    handleWheel(deltaY) {
+      const el = options.getElement()
+      if (!el || el.scrollHeight <= el.clientHeight) return
+      if (deltaY < 0) setPinned(false)
+    },
+
+    dispose() {
+      cancelPendingFrame()
+    },
+  }
+}
+
+/** React hook wrapping `createAutoScrollController` for a transcript scroller ref. */
+export function useTranscriptAutoScroll(scrollerRef: RefObject<HTMLDivElement | null>) {
+  const [pinned, setPinnedState] = useState(true)
+  const controllerRef = useRef<AutoScrollController | null>(null)
+  if (controllerRef.current === null) {
+    controllerRef.current = createAutoScrollController({
+      getElement: () => scrollerRef.current,
+      onPinnedChange: setPinnedState,
+    })
+  }
+  const controller = controllerRef.current
+
+  useEffect(() => () => controller.dispose(), [controller])
+
+  const setPinned = useCallback((next: boolean) => controller.setPinned(next), [controller])
+  const scheduleScroll = useCallback(
+    (options?: { checkIfUnpinned?: boolean }) => controller.scheduleScroll(options),
+    [controller],
+  )
+  const scrollToBottom = useCallback(() => controller.scrollToBottom(), [controller])
+  const handleScroll = useCallback(() => controller.handleScroll(), [controller])
+  const handleWheel = useCallback((deltaY: number) => controller.handleWheel(deltaY), [controller])
+
+  return {
+    pinned,
+    setPinned,
+    scheduleScroll,
+    scrollToBottom,
+    handleScroll,
+    handleWheel,
+  }
+}
