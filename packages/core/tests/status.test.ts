@@ -1,8 +1,8 @@
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { getStatus, listFiles } from '../src/git/status'
-import { GitError } from '../src/git/repo'
+import { getStatus, getStatusAt, listFiles } from '../src/git/status'
+import { GitError, openRepo } from '../src/git/repo'
 import { createTempRepo, type TestRepo } from './helpers'
 
 /** The status entry for `path`, asserting that it exists. */
@@ -469,5 +469,59 @@ describe('listFiles', () => {
     expect(await listFiles(origin.repo, head)).toEqual(['a.txt'])
     await expect(listFiles(t.repo, 'does-not-exist')).rejects.toBeInstanceOf(GitError)
     await expect(listFiles(t.repo, '--all')).rejects.toBeInstanceOf(GitError)
+  })
+})
+
+describe('getStatusAt', () => {
+  it('matches getStatus on the main worktree and linked worktrees', async () => {
+    const { t } = await repoWithOrigin()
+    await t.write('a.txt', 'modified\n')
+    await t.write('staged.txt', 'staged\n')
+    await t.git(['add', 'staged.txt'])
+    await t.write('untracked.txt', 'untracked\n')
+
+    expect(await getStatusAt(t.repo, t.dir)).toEqual(await getStatus(t.repo))
+
+    const wtDir = path.join(path.dirname(t.dir), `wt-${path.basename(t.dir)}`)
+    await t.git(['worktree', 'add', '-q', '-b', 'feat', wtDir])
+    try {
+      await fs.writeFile(path.join(wtDir, 'feature.txt'), 'feat\n')
+      await t.git(['add', 'feature.txt'], wtDir)
+      await t.git(['commit', '-qm', 'feat commit'], wtDir)
+      await t.git(['push', '-q', '-u', 'origin', 'feat'], wtDir)
+      await fs.writeFile(path.join(wtDir, 'ahead.txt'), 'ahead\n')
+      await t.git(['add', 'ahead.txt'], wtDir)
+      await t.git(['commit', '-qm', 'ahead commit'], wtDir)
+      await fs.writeFile(path.join(wtDir, 'dirty.txt'), 'dirty\n')
+
+      const wtRepo = await openRepo(wtDir)
+      expect(wtRepo).not.toBeNull()
+      expect(await getStatusAt(t.repo, wtDir)).toEqual(await getStatus(wtRepo!))
+    } finally {
+      await t.git(['worktree', 'remove', '--force', wtDir]).catch(() => undefined)
+      await fs.rm(wtDir, { recursive: true, force: true }).catch(() => undefined)
+    }
+  })
+
+  it('returns null for missing paths, plain directories, and broken gitfiles', async () => {
+    const t = await createTempRepo()
+    await t.write('a.txt', 'one\n')
+    await t.commit('one')
+
+    const parent = path.dirname(t.dir)
+    const missingDir = path.join(parent, `missing-${path.basename(t.dir)}`)
+    const plainDir = path.join(parent, `plain-${path.basename(t.dir)}`)
+    const brokenDir = path.join(parent, `broken-${path.basename(t.dir)}`)
+    await fs.mkdir(plainDir, { recursive: true })
+    await fs.mkdir(brokenDir, { recursive: true })
+    await fs.writeFile(path.join(brokenDir, '.git'), 'gitdir: /nonexistent/path/to/gitdir\n')
+    try {
+      expect(await getStatusAt(t.repo, missingDir)).toBeNull()
+      expect(await getStatusAt(t.repo, plainDir)).toBeNull()
+      expect(await getStatusAt(t.repo, brokenDir)).toBeNull()
+    } finally {
+      await fs.rm(plainDir, { recursive: true, force: true })
+      await fs.rm(brokenDir, { recursive: true, force: true })
+    }
   })
 })

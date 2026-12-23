@@ -1,3 +1,5 @@
+import { promises as fs } from 'node:fs'
+import path from 'node:path'
 import type { FileChange, FileChangeKind, Head, StatusCode, WorkingTreeStatus } from '../types'
 import { GitError, type Repo } from './repo'
 import { revParse } from './log'
@@ -9,6 +11,40 @@ import { revParse } from './log'
  */
 export async function getStatus(repo: Repo): Promise<WorkingTreeStatus> {
   const out = await repo.run(['status', '--porcelain=v2', '-z', '--branch', '--untracked-files=all'])
+  return parseStatus(out.stdout)
+}
+
+/**
+ * Working tree status for a worktree directory without spawning `openRepo` first.
+ * Returns `null` when `dir` is missing or not a git worktree.
+ */
+export async function getStatusAt(repo: Repo, dir: string): Promise<WorkingTreeStatus | null> {
+  const [dirStat, gitStat] = await Promise.all([
+    fs.stat(dir).catch(() => null),
+    fs.stat(path.join(dir, '.git')).catch(() => null),
+  ])
+  if (!dirStat?.isDirectory() || !gitStat) return null
+  const args =
+    dir === repo.rootDir
+      ? ['status', '--porcelain=v2', '-z', '--branch', '--untracked-files=all']
+      : ['-C', dir, 'status', '--porcelain=v2', '-z', '--branch', '--untracked-files=all']
+  const out = await repo.run(args, { allowFailure: true })
+  if (out.exitCode !== 0) {
+    if (
+      /not a git repository|cannot change to/i.test(out.stderr) ||
+      !(await fs.stat(dir).catch(() => null))?.isDirectory()
+    ) {
+      return null
+    }
+    throw new GitError(
+      (out.stderr || out.stdout).trim() || `git exited with code ${out.exitCode}`,
+      args,
+      out.exitCode,
+      out.stdout,
+      out.stderr,
+      dir,
+    )
+  }
   return parseStatus(out.stdout)
 }
 

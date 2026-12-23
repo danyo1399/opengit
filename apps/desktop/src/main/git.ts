@@ -1,9 +1,11 @@
+import { promises as fs } from 'node:fs'
+import path from 'node:path'
 import * as core from '@opengit/core/git'
 import type { GitProgress, ProgressCallback, Worktree } from '@opengit/core'
 import type { CheckoutSummary } from '../shared/types'
 import { classifyWorktreeFiles, DEFAULT_IGNORED_ARTIFACT_PATTERNS } from '../shared/worktreeStatus'
 import type { GitApi } from '../shared/api'
-import { CheckoutCache } from './checkoutCache'
+import { CheckoutCache, CheckoutScanMemo, type ReflogEntry } from './checkoutCache'
 import type { RepoManager } from './repos'
 
 /** Largest image served through IPC as a data URL. */
@@ -90,20 +92,138 @@ interface ResolvedDefaultBranch {
   refShas: Map<string, string>
 }
 
-/** Resolve the repository's default branch (remote tracking ref and/or local branch) for unpushed and merged checks. */
-async function resolveDefaultBranch(repo: core.Repo, worktrees: readonly Worktree[]): Promise<ResolvedDefaultBranch | null> {
-  const [override, listedRemotes] = await Promise.all([
-    core.getDefaultBranchOverride(repo),
-    core.listRemotes(repo).catch(() => []),
-  ])
-  const orderedRemotes = [...listedRemotes]
-    .sort((a, b) => {
-      if (a.isDefault !== b.isDefault) return a.isDefault ? -1 : 1
-      if (a.name === 'origin') return -1
-      if (b.name === 'origin') return 1
-      return a.name.localeCompare(b.name)
-    })
-    .map((remote) => remote.name)
+const NUL = '%00'
+const REMOTE_HEAD_REF = /^refs\/remotes\/([^/]+)\/HEAD$/
+const DEFAULT_REFLOG_LIMIT = 200
+const BRANCH_REFLOG_LIMIT = 50
+const FIRST_PARENT_BATCH_LIMIT = 500
+const FULL_SHA_PATTERN = /^[0-9a-f]{40,64}$/i
+const ZERO_SHA_PATTERN = /^0+$/
+
+interface RefSnapshot {
+  refShas: Map<string, string>
+  remoteHeadSymrefs: Map<string, string>
+  branchUpstreams: Map<string, string>
+  currentBranchUpstreamRemote: string | null
+  tipInfoBySha: Map<string, core.TipInfo>
+}
+
+interface DefaultBranchConfig {
+  override: string | null
+  remotes: string[]
+}
+
+function normalizeBranchOverride(raw: string): string | null {
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  const stripped = trimmed.startsWith('refs/heads/') ? trimmed.slice('refs/heads/'.length) : trimmed
+  if (!stripped || stripped === 'HEAD' || stripped === '@' || stripped.startsWith('-')) return null
+  return stripped
+}
+
+function parseNulRecords(out: string, width: number): string[][] {
+  const tokens = out.replace(/\0\r?\n/g, '\0').split('\0')
+  const rows: string[][] = []
+  for (let i = 0; i + width <= tokens.length; i += width) rows.push(tokens.slice(i, i + width))
+  return rows
+}
+
+/** Read all local and remote refs, symrefs, upstreams, and tip commit metadata in one git call. */
+async function readRefSnapshot(repo: core.Repo): Promise<RefSnapshot> {
+  const out = await repo.run(
+    [
+      'for-each-ref',
+      'refs/heads',
+      'refs/remotes',
+      `--format=%(refname)${NUL}%(objectname)${NUL}%(symref)${NUL}%(HEAD)${NUL}%(upstream)${NUL}%(tree)${NUL}%(parent)${NUL}`,
+    ],
+    { allowFailure: true },
+  )
+  const refShas = new Map<string, string>()
+  const remoteHeadSymrefs = new Map<string, string>()
+  const branchUpstreams = new Map<string, string>()
+  let currentBranchUpstreamRemote: string | null = null
+  const tipInfoBySha = new Map<string, core.TipInfo>()
+  if (out.exitCode !== 0 || !out.stdout) {
+    return { refShas, remoteHeadSymrefs, branchUpstreams, currentBranchUpstreamRemote, tipInfoBySha }
+  }
+
+  for (const [refName, objectName, symref, head, upstream, tree, parent] of parseNulRecords(out.stdout, 7)) {
+    const remoteHeadMatch = REMOTE_HEAD_REF.exec(refName)
+    if (remoteHeadMatch) {
+      if (symref) remoteHeadSymrefs.set(remoteHeadMatch[1], symref)
+      continue
+    }
+    if (objectName) refShas.set(refName, objectName)
+    if (refName.startsWith('refs/heads/') && upstream) {
+      branchUpstreams.set(refName, upstream)
+    }
+    if (head === '*' && upstream.startsWith('refs/remotes/')) {
+      const remoteName = upstream.slice('refs/remotes/'.length).split('/')[0]
+      if (remoteName) currentBranchUpstreamRemote = remoteName
+    }
+    if (objectName && tree && !tipInfoBySha.has(objectName)) {
+      tipInfoBySha.set(objectName, { tree, isMerge: parent.trim().includes(' ') })
+    }
+  }
+
+  return { refShas, remoteHeadSymrefs, branchUpstreams, currentBranchUpstreamRemote, tipInfoBySha }
+}
+
+/** Read the default-branch override and configured remote names in one git config call. */
+async function readDefaultBranchConfig(repo: core.Repo): Promise<DefaultBranchConfig> {
+  const out = await repo.run(
+    ['config', '--null', '--get-regexp', '^(opengit\\.defaultbranch|remote\\..+\\.(url|pushurl|fetch|push|vcs))$'],
+    { allowFailure: true },
+  )
+  let override: string | null = null
+  const remoteSet = new Set<string>()
+  if (out.exitCode !== 0 || !out.stdout) return { override, remotes: [] }
+
+  const trimmed = out.stdout.endsWith('\0') ? out.stdout.slice(0, -1) : out.stdout
+  if (!trimmed) return { override, remotes: [] }
+  for (const record of trimmed.split('\0')) {
+    const nl = record.indexOf('\n')
+    const key = (nl < 0 ? record : record.slice(0, nl)).toLowerCase()
+    const value = nl < 0 ? '' : record.slice(nl + 1)
+    if (key === 'opengit.defaultbranch') {
+      override = normalizeBranchOverride(value)
+    } else if (key.startsWith('remote.')) {
+      const rawKey = nl < 0 ? record : record.slice(0, nl)
+      const lastDot = rawKey.lastIndexOf('.')
+      if (lastDot > 'remote.'.length) {
+        const remoteName = rawKey.slice('remote.'.length, lastDot)
+        if (remoteName) remoteSet.add(remoteName)
+      }
+    }
+  }
+
+  return { override, remotes: [...remoteSet] }
+}
+
+/** Resolve the repository's default branch purely from batched config, ref snapshot, and worktrees. */
+function resolveDefaultBranchFromSnapshot(
+  config: DefaultBranchConfig,
+  refs: RefSnapshot,
+  worktrees: readonly Worktree[],
+): ResolvedDefaultBranch | null {
+  const remoteSet = new Set(config.remotes)
+  const defaultRemoteName = remoteSet.has('origin')
+    ? 'origin'
+    : config.remotes.length === 1
+      ? config.remotes[0]
+      : refs.currentBranchUpstreamRemote && remoteSet.has(refs.currentBranchUpstreamRemote)
+        ? refs.currentBranchUpstreamRemote
+        : null
+
+  const orderedRemotes = [...config.remotes].sort((a, b) => {
+    const aDefault = a === defaultRemoteName
+    const bDefault = b === defaultRemoteName
+    if (aDefault !== bDefault) return aDefault ? -1 : 1
+    if (a === 'origin') return -1
+    if (b === 'origin') return 1
+    return a.localeCompare(b)
+  })
   const defaultRemote = orderedRemotes[0] ?? null
 
   let name: string | null = null
@@ -113,44 +233,46 @@ async function resolveDefaultBranch(repo: core.Repo, worktrees: readonly Worktre
   const shas = new Set<string>()
   const refShas = new Map<string, string>()
 
-  const remember = (ref: string, sha: string | null): boolean => {
+  const remember = (ref: string): boolean => {
+    const sha = refs.refShas.get(ref)
     if (!sha) return false
     shas.add(sha)
     refShas.set(ref, sha)
     return true
   }
 
-  if (override) {
+  if (config.override) {
     for (const remote of orderedRemotes) {
-      const candidateRef = `refs/remotes/${remote}/${override}`
-      if (remember(candidateRef, await core.revParse(repo, candidateRef))) {
-        name = override
+      const candidateRef = `refs/remotes/${remote}/${config.override}`
+      if (remember(candidateRef)) {
+        name = config.override
         remoteName = remote
         remoteRef = candidateRef
         break
       }
     }
-    const localCandidateRef = `refs/heads/${override}`
-    if (remember(localCandidateRef, await core.revParse(repo, localCandidateRef))) {
-      name = override
+    const localCandidateRef = `refs/heads/${config.override}`
+    if (remember(localCandidateRef)) {
+      name = config.override
       localRef = localCandidateRef
     }
   }
 
   if (!name) {
     if (defaultRemote) {
-      const symbolic = await core.getDefaultBranch(repo, defaultRemote)
-      if (symbolic) {
-        const candidateRef = `refs/remotes/${defaultRemote}/${symbolic}`
-        if (remember(candidateRef, await core.revParse(repo, candidateRef))) {
+      const symref = refs.remoteHeadSymrefs.get(defaultRemote)
+      const prefix = `refs/remotes/${defaultRemote}/`
+      if (symref && symref.startsWith(prefix)) {
+        const symbolic = symref.slice(prefix.length)
+        if (symbolic && remember(symref)) {
           name = symbolic
-          remoteRef = candidateRef
+          remoteRef = symref
         }
       }
       if (!remoteRef) {
         for (const candidate of ['main', 'master']) {
           const candidateRef = `refs/remotes/${defaultRemote}/${candidate}`
-          if (remember(candidateRef, await core.revParse(repo, candidateRef))) {
+          if (remember(candidateRef)) {
             name = candidate
             remoteRef = candidateRef
             break
@@ -162,7 +284,7 @@ async function resolveDefaultBranch(repo: core.Repo, worktrees: readonly Worktre
     const localCandidates = name ? [name] : ['main', 'master']
     for (const candidate of localCandidates) {
       const candidateRef = `refs/heads/${candidate}`
-      if (remember(candidateRef, await core.revParse(repo, candidateRef))) {
+      if (remember(candidateRef)) {
         if (!name) name = candidate
         localRef = candidateRef
         break
@@ -173,7 +295,7 @@ async function resolveDefaultBranch(repo: core.Repo, worktrees: readonly Worktre
       const mainBranch = worktrees.find((worktree) => worktree.isMain)?.branch
       if (mainBranch) {
         const candidateRef = `refs/heads/${mainBranch}`
-        if (remember(candidateRef, await core.revParse(repo, candidateRef))) {
+        if (remember(candidateRef)) {
           name = mainBranch
           localRef = candidateRef
         }
@@ -185,13 +307,8 @@ async function resolveDefaultBranch(repo: core.Repo, worktrees: readonly Worktre
   return { name, remoteName, remoteRef, localRef, shas, refShas }
 }
 
-interface ReflogEntry {
-  sha: string
-  subject: string
-}
-
-/** Read recent reflog entries for `ref`, newest first. */
-async function readReflog(repo: core.Repo, ref: string, limit = 200): Promise<ReflogEntry[]> {
+/** Read recent reflog entries via `git log -g` (used for reftable repos or oversized tail lines). */
+async function readReflogViaGit(repo: core.Repo, ref: string, limit: number): Promise<ReflogEntry[]> {
   const out = await repo.run(['log', '-g', '-n', String(limit), '--format=%H%x00%gs', '--end-of-options', ref], { allowFailure: true })
   if (out.exitCode !== 0 || !out.stdout) return []
   const entries: ReflogEntry[] = []
@@ -205,16 +322,105 @@ async function readReflog(repo: core.Repo, ref: string, limit = 200): Promise<Re
 }
 
 /**
- * True when `sha` lies directly on `targetRef`'s first-parent history.
- * When `sha` is an ancestor of `targetRef` but not on its first-parent chain,
- * `sha` was merged into `targetRef` as a side branch via a merge commit.
+ * Read recent reflog entries for `ref`, newest first. For standard files-backend
+ * repositories, reads only the trailing chunk directly with stat-based caching.
  */
-async function isOnFirstParent(repo: core.Repo, sha: string, targetRef: string, targetSha: string | undefined): Promise<boolean> {
+async function readReflog(
+  repo: core.Repo,
+  ref: string,
+  limit: number,
+  usesReftable: boolean,
+  memo: CheckoutScanMemo,
+): Promise<ReflogEntry[]> {
+  if (usesReftable || !ref.startsWith('refs/')) {
+    return readReflogViaGit(repo, ref, limit)
+  }
+
+  const logsRoot = path.resolve(repo.commonDir, 'logs')
+  const logPath = path.resolve(logsRoot, ...ref.split('/'))
+  if (!logPath.startsWith(logsRoot + path.sep)) {
+    return readReflogViaGit(repo, ref, limit)
+  }
+
+  let stat: { ino: bigint; size: bigint; mtimeNs: bigint; ctimeNs: bigint }
+  try {
+    stat = await fs.stat(logPath, { bigint: true })
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code
+    if (code === 'ENOENT' || code === 'ENOTDIR') {
+      memo.deleteReflog(logPath, limit)
+      return []
+    }
+    return readReflogViaGit(repo, ref, limit)
+  }
+
+  const cached = memo.getReflog(logPath, limit, stat)
+  if (cached !== undefined) return cached
+
+  if (stat.size === 0n) {
+    const empty: ReflogEntry[] = []
+    memo.setReflog(logPath, limit, stat, empty)
+    return empty
+  }
+
+  const chunkBytes = limit <= 50 ? 16 * 1024 : 64 * 1024
+  const offset = stat.size > BigInt(chunkBytes) ? Number(stat.size - BigInt(chunkBytes)) : 0
+  let text: string
+  try {
+    if (offset === 0) {
+      text = await fs.readFile(logPath, 'utf8')
+    } else {
+      const readLen = chunkBytes
+      const handle = await fs.open(logPath, 'r')
+      try {
+        const buffer = Buffer.allocUnsafe(readLen)
+        const { bytesRead } = await handle.read(buffer, 0, readLen, offset)
+        text = buffer.subarray(0, bytesRead).toString('utf8')
+      } finally {
+        await handle.close()
+      }
+      const firstNewline = text.indexOf('\n')
+      if (firstNewline < 0) return readReflogViaGit(repo, ref, limit)
+      text = text.slice(firstNewline + 1)
+    }
+  } catch {
+    return readReflogViaGit(repo, ref, limit)
+  }
+
+  const entries: ReflogEntry[] = []
+  const lines = text.split('\n')
+  for (let i = lines.length - 1; i >= 0 && entries.length < limit; i--) {
+    const line = lines[i].endsWith('\r') ? lines[i].slice(0, -1) : lines[i]
+    if (!line) continue
+    const tab = line.indexOf('\t')
+    if (tab <= 0) continue
+    const header = line.slice(0, tab)
+    const firstSpace = header.indexOf(' ')
+    if (firstSpace < 0) continue
+    const secondSpace = header.indexOf(' ', firstSpace + 1)
+    const sha = secondSpace < 0 ? header.slice(firstSpace + 1) : header.slice(firstSpace + 1, secondSpace)
+    if (!FULL_SHA_PATTERN.test(sha) || ZERO_SHA_PATTERN.test(sha)) continue
+    entries.push({ sha, subject: line.slice(tab + 1) })
+  }
+
+  if (entries.length < limit && offset > 0) {
+    return readReflogViaGit(repo, ref, limit)
+  }
+
+  memo.setReflog(logPath, limit, stat, entries)
+  return entries
+}
+
+/**
+ * Exact check for whether `sha` lies directly on `targetSha`'s first-parent history.
+ * Returns `null` when git fails (caller falls back to treating it as first-parent without caching).
+ */
+async function checkOnFirstParentExact(repo: core.Repo, sha: string, targetSha: string): Promise<boolean | null> {
   if (targetSha === sha) return true
-  const out = await repo.run(['rev-list', '--first-parent', '--ancestry-path', '--parents', '--end-of-options', `${sha}..${targetRef}`], {
+  const out = await repo.run(['rev-list', '--first-parent', '--ancestry-path', '--parents', '--end-of-options', `${sha}..${targetSha}`], {
     allowFailure: true,
   })
-  if (out.exitCode !== 0) return true
+  if (out.exitCode !== 0) return null
   const lines = out.stdout.split('\n').filter(Boolean)
   if (lines.length === 0) return false
   const parts = lines[lines.length - 1].split(' ')
@@ -258,45 +464,6 @@ function branchReflogProducedCommit(entries: readonly ReflogEntry[], sha: string
   return false
 }
 
-/** Count commits reachable from `sha` that are not reachable from `baseRef`. */
-async function countUnpushed(
-  repo: core.Repo,
-  baseRef: string,
-  sha: string,
-  refShas: ReadonlyMap<string, string>,
-): Promise<number> {
-  if (refShas.get(baseRef) === sha) return 0
-  const out = await repo.run(['rev-list', '--count', '--end-of-options', `${baseRef}..${sha}`], { allowFailure: true })
-  if (out.exitCode !== 0) return 0
-  const count = Number.parseInt(out.stdout.trim(), 10)
-  return Number.isFinite(count) && count >= 0 ? count : 0
-}
-
-/** Memoized non-ancestor merge detection, keyed by repository root and the immutable target and tip SHAs. */
-const nonAncestorMergeCache = new Map<string, number | null>()
-const NON_ANCESTOR_MERGE_CACHE_LIMIT = 2000
-
-/**
- * Number of the tip's unique commits that landed on `targetSha` via rebase, cherry-pick,
- * or squash merge even though the tip itself is not an ancestor of the target, or `null`
- * when nothing landed. Cached because a tip SHA and a target SHA are both immutable.
- */
-async function landedMergeCommitCount(repo: core.Repo, targetSha: string, tipSha: string): Promise<number | null> {
-  const key = `${repo.rootDir}\u0000${targetSha}\u0000${tipSha}`
-  const cached = nonAncestorMergeCache.get(key)
-  if (cached !== undefined) return cached
-  let count: number | null = null
-  try {
-    const matches = await core.detectNonAncestorMerges(repo, targetSha, [tipSha])
-    count = matches.get(tipSha)?.unmergedCommitCount ?? null
-  } catch {
-    count = null
-  }
-  if (nonAncestorMergeCache.size >= NON_ANCESTOR_MERGE_CACHE_LIMIT) nonAncestorMergeCache.clear()
-  nonAncestorMergeCache.set(key, count)
-  return count
-}
-
 export function createGitApi(context: GitApiContext): GitApi {
   const repo = (repoPath: string) => context.repos.get(repoPath)
   /** Forward `--progress` output of a repository's network operations. */
@@ -305,10 +472,26 @@ export function createGitApi(context: GitApiContext): GitApi {
   const remote = <T>(run: () => Promise<T>): Promise<T> => retryingSignIn(context.signIn, run)
   // Default to ttlMs: 0 so standalone callers/tests get in-flight dedupe without TTL staleness when raw git CLI mutates repos.
   const checkoutCache = context.checkoutCache ?? new CheckoutCache({ ttlMs: 0 })
+  const scanMemo = new CheckoutScanMemo()
 
   const scanCheckouts = async (current: core.Repo, ignoredPatterns: readonly string[]): Promise<CheckoutSummary[]> => {
-    const list = (await core.listWorktrees(current)).filter((worktree) => !worktree.isBare)
-    const defaultBranch = await resolveDefaultBranch(current, list)
+    const commonDirKey = current.commonDir
+    const [worktreeStatuses, refSnapshot, defaultConfig, usesReftable] = await Promise.all([
+      core.listWorktrees(current).then(async (rawList) => {
+        const nonBare = rawList.filter((worktree) => !worktree.isBare)
+        const statuses = await Promise.all(nonBare.map((worktree) => core.getStatusAt(current, worktree.path)))
+        return { list: nonBare, statuses }
+      }),
+      readRefSnapshot(current),
+      readDefaultBranchConfig(current),
+      fs.stat(path.join(current.commonDir, 'reftable')).then(
+        () => true,
+        () => false,
+      ),
+    ])
+
+    const { list, statuses } = worktreeStatuses
+    const defaultBranch = resolveDefaultBranchFromSnapshot(defaultConfig, refSnapshot, list)
 
     const uniqueTargets = defaultBranch
       ? [defaultBranch.remoteRef, defaultBranch.localRef].filter((ref, index, refs): ref is string => {
@@ -318,23 +501,372 @@ export function createGitApi(context: GitApiContext): GitApi {
         })
       : []
 
-    let defaultReflogPromise: Promise<ReflogEntry[]> | null = null
-    const getDefaultReflog = (): Promise<ReflogEntry[]> => {
-      if (!defaultBranch?.localRef) return Promise.resolve([])
-      defaultReflogPromise ??= readReflog(current, defaultBranch.localRef)
-      return defaultReflogPromise
+    interface WorktreeEntry {
+      worktree: Worktree
+      status: Awaited<ReturnType<typeof core.getStatusAt>>
+      branch: string | undefined
+      sha: string
+      changes: { modified: number; added: number; deleted: number; conflicted: number }
+      trackedChanged: number
+      untrackedChanged: number
+      ignoredUntrackedCount: number
+      matchedTargets: string[]
+      mergedIntoDefault: boolean
+      hasMergedCommits: boolean
+      unpushed: number
     }
 
-    // What goes on in a checkout is only known by looking at it, so each is opened for itself.
-    const summarise = async (wtPath: string, name: string, isMain: boolean, locked = false): Promise<CheckoutSummary> => {
-      const own = await core.openRepo(wtPath)
-      if (!own) {
+    const entries: WorktreeEntry[] = list.map((worktree, index) => {
+      const status = statuses[index]
+      if (!status) {
         return {
-          path: wtPath,
-          name,
+          worktree,
+          status: null,
+          branch: undefined,
           sha: '',
-          isMain,
-          locked,
+          changes: { modified: 0, added: 0, deleted: 0, conflicted: 0 },
+          trackedChanged: 0,
+          untrackedChanged: 0,
+          ignoredUntrackedCount: 0,
+          matchedTargets: [],
+          mergedIntoDefault: true,
+          hasMergedCommits: false,
+          unpushed: 0,
+        }
+      }
+
+      const changes = { modified: 0, added: 0, deleted: 0, conflicted: 0 }
+      for (const file of status.files) {
+        if (file.conflicted) changes.conflicted++
+        else if (file.kind === 'added' || file.kind === 'untracked' || file.kind === 'copied') changes.added++
+        else if (file.kind === 'deleted') changes.deleted++
+        else changes.modified++
+      }
+      const { trackedChanged, untrackedChanged, ignoredUntrackedCount } = classifyWorktreeFiles(status.files, ignoredPatterns)
+      const branch = status.head.type === 'branch' || status.head.type === 'unborn' ? status.head.name : undefined
+      const sha = status.head.type === 'unborn' ? '' : status.head.sha
+
+      if (sha && branch && status.branch?.upstream && !status.branch.gone) {
+        const localRef = `refs/heads/${branch}`
+        const upstreamRef = refSnapshot.branchUpstreams.get(localRef)
+        const upstreamSha = upstreamRef ? refSnapshot.refShas.get(upstreamRef) : undefined
+        if (upstreamSha && refSnapshot.refShas.get(localRef) === sha) {
+          scanMemo.setUnpushedCount(commonDirKey, upstreamSha, sha, status.branch.ahead)
+        }
+      }
+
+      return {
+        worktree,
+        status,
+        branch,
+        sha,
+        changes,
+        trackedChanged,
+        untrackedChanged,
+        ignoredUntrackedCount,
+        matchedTargets: [],
+        mergedIntoDefault: true,
+        hasMergedCommits: false,
+        unpushed: 0,
+      }
+    })
+
+    const candidates = entries.filter(
+      (entry) => entry.status !== null && entry.sha !== '' && defaultBranch !== null && entry.branch !== defaultBranch.name,
+    )
+
+    if (candidates.length > 0 && defaultBranch) {
+      // 1. Batched + SHA-cached ancestry checks across unique targets.
+      const ancestryByTarget = new Map<string, Map<string, boolean>>()
+      await Promise.all(
+        uniqueTargets.map(async (targetRef) => {
+          const targetSha = defaultBranch.refShas.get(targetRef)
+          const results = new Map<string, boolean>()
+          ancestryByTarget.set(targetRef, results)
+          if (!targetSha) return
+
+          const branchQueryRefs = new Map<string, string>()
+          const shaQuerySet = new Set<string>()
+          for (const entry of candidates) {
+            if (entry.sha === targetSha) {
+              results.set(entry.sha, true)
+              continue
+            }
+            const cached = scanMemo.getAncestor(commonDirKey, targetSha, entry.sha)
+            if (cached !== undefined) {
+              results.set(entry.sha, cached)
+              continue
+            }
+            const localRef = entry.branch !== undefined ? `refs/heads/${entry.branch}` : undefined
+            if (localRef && refSnapshot.refShas.get(localRef) === entry.sha) {
+              branchQueryRefs.set(localRef, entry.sha)
+            } else {
+              shaQuerySet.add(entry.sha)
+            }
+          }
+
+          if (branchQueryRefs.size > 0) {
+            const refList = [...branchQueryRefs.keys()]
+            const out = await current.run(
+              ['for-each-ref', `--merged=${targetSha}`, `--format=%(refname)${NUL}%(objectname)${NUL}`, ...refList],
+              { allowFailure: true },
+            )
+            if (out.exitCode === 0) {
+              const mergedMap = new Map<string, string>()
+              for (const [refName, objectName] of parseNulRecords(out.stdout, 2)) {
+                mergedMap.set(refName, objectName)
+              }
+              for (const [refName, expectedSha] of branchQueryRefs) {
+                const matchedSha = mergedMap.get(refName)
+                if (matchedSha === expectedSha) {
+                  scanMemo.setAncestor(commonDirKey, targetSha, expectedSha, true)
+                  results.set(expectedSha, true)
+                } else if (matchedSha === undefined) {
+                  scanMemo.setAncestor(commonDirKey, targetSha, expectedSha, false)
+                  results.set(expectedSha, false)
+                } else {
+                  shaQuerySet.add(expectedSha)
+                }
+              }
+            } else {
+              for (const expectedSha of branchQueryRefs.values()) shaQuerySet.add(expectedSha)
+            }
+          }
+
+          if (shaQuerySet.size > 0) {
+            await Promise.all(
+              [...shaQuerySet].map(async (tipSha) => {
+                try {
+                  const isAnc = await core.isAncestor(current, tipSha, targetSha)
+                  scanMemo.setAncestor(commonDirKey, targetSha, tipSha, isAnc)
+                  results.set(tipSha, isAnc)
+                } catch {
+                  results.set(tipSha, false)
+                }
+              }),
+            )
+          }
+        }),
+      )
+
+      const ancestorMatched: WorktreeEntry[] = []
+      const nonAncestorCandidates: WorktreeEntry[] = []
+      for (const entry of candidates) {
+        const matched: string[] = []
+        for (const targetRef of uniqueTargets) {
+          if (ancestryByTarget.get(targetRef)?.get(entry.sha)) {
+            matched.push(targetRef)
+          }
+        }
+        entry.matchedTargets = matched
+        entry.mergedIntoDefault = matched.length > 0
+        if (entry.mergedIntoDefault) ancestorMatched.push(entry)
+        else nonAncestorCandidates.push(entry)
+      }
+
+      // 2. Batched + SHA-cached first-parent checks for ancestor-matched worktrees.
+      if (ancestorMatched.length > 0) {
+        for (const targetRef of uniqueTargets) {
+          const targetSha = defaultBranch.refShas.get(targetRef)
+          if (!targetSha) continue
+          const uncachedShas = new Set<string>()
+          for (const entry of ancestorMatched) {
+            if (entry.hasMergedCommits || !entry.matchedTargets.includes(targetRef)) continue
+            if (targetSha === entry.sha) continue
+            const cached = scanMemo.getFirstParent(commonDirKey, targetSha, entry.sha)
+            if (cached !== undefined) {
+              if (!cached) entry.hasMergedCommits = true
+            } else {
+              uncachedShas.add(entry.sha)
+            }
+          }
+
+          if (uncachedShas.size === 1) {
+            const [onlySha] = uncachedShas
+            const exact = await checkOnFirstParentExact(current, onlySha, targetSha)
+            if (exact !== null) scanMemo.setFirstParent(commonDirKey, targetSha, onlySha, exact)
+            const onFirstParent = exact ?? true
+            if (!onFirstParent) {
+              for (const entry of ancestorMatched) {
+                if (!entry.hasMergedCommits && entry.matchedTargets.includes(targetRef) && entry.sha === onlySha) {
+                  entry.hasMergedCommits = true
+                }
+              }
+            }
+          } else if (uncachedShas.size >= 2) {
+            const out = await current.run(
+              ['rev-list', '--first-parent', `--max-count=${FIRST_PARENT_BATCH_LIMIT}`, '--end-of-options', targetSha],
+              { allowFailure: true },
+            )
+            const resolved = new Map<string, boolean>()
+            const fallbackShas: string[] = []
+            if (out.exitCode === 0) {
+              const lines = out.stdout.split('\n').filter(Boolean)
+              const firstParentSet = new Set(lines)
+              const complete = lines.length < FIRST_PARENT_BATCH_LIMIT
+              for (const tipSha of uncachedShas) {
+                if (firstParentSet.has(tipSha)) {
+                  scanMemo.setFirstParent(commonDirKey, targetSha, tipSha, true)
+                  resolved.set(tipSha, true)
+                } else if (complete) {
+                  scanMemo.setFirstParent(commonDirKey, targetSha, tipSha, false)
+                  resolved.set(tipSha, false)
+                } else {
+                  fallbackShas.push(tipSha)
+                }
+              }
+            } else {
+              fallbackShas.push(...uncachedShas)
+            }
+
+            if (fallbackShas.length > 0) {
+              await Promise.all(
+                fallbackShas.map(async (tipSha) => {
+                  const exact = await checkOnFirstParentExact(current, tipSha, targetSha)
+                  if (exact !== null) scanMemo.setFirstParent(commonDirKey, targetSha, tipSha, exact)
+                  resolved.set(tipSha, exact ?? true)
+                }),
+              )
+            }
+
+            for (const entry of ancestorMatched) {
+              if (!entry.hasMergedCommits && entry.matchedTargets.includes(targetRef)) {
+                if (resolved.get(entry.sha) === false) entry.hasMergedCommits = true
+              }
+            }
+          }
+        }
+
+        // 3. Direct stat-cached reflog checks only for ancestor-matched branches still not flagged.
+        let defaultReflogPromise: Promise<ReflogEntry[]> | null = null
+        const getDefaultReflog = (): Promise<ReflogEntry[]> => {
+          if (!defaultBranch.localRef) return Promise.resolve([])
+          defaultReflogPromise ??= readReflog(current, defaultBranch.localRef, DEFAULT_REFLOG_LIMIT, usesReftable, scanMemo)
+          return defaultReflogPromise
+        }
+
+        await Promise.all(
+          ancestorMatched.map(async (entry) => {
+            if (entry.hasMergedCommits || !entry.branch) return
+            const defaultReflog = await getDefaultReflog()
+            if (defaultReflogMergedBranch(defaultReflog, entry.sha, entry.branch, defaultBranch.remoteName)) {
+              entry.hasMergedCommits = true
+            } else {
+              const branchReflog = await readReflog(current, `refs/heads/${entry.branch}`, BRANCH_REFLOG_LIMIT, usesReftable, scanMemo)
+              if (branchReflogProducedCommit(branchReflog, entry.sha)) {
+                entry.hasMergedCommits = true
+              }
+            }
+          }),
+        )
+      }
+
+      // 4. Batched + SHA-cached non-ancestor merge detection (squash / rebase / cherry-pick).
+      if (nonAncestorCandidates.length > 0) {
+        for (const targetRef of uniqueTargets) {
+          const targetSha = defaultBranch.refShas.get(targetRef)
+          if (!targetSha) continue
+
+          const pendingEntries = nonAncestorCandidates.filter((entry) => !entry.mergedIntoDefault && entry.sha !== targetSha)
+          if (pendingEntries.length === 0) break
+
+          const landedBySha = new Map<string, number | null>()
+          const uncachedShas: string[] = []
+          const seenUncached = new Set<string>()
+          for (const entry of pendingEntries) {
+            const cached = scanMemo.getNonAncestorMerge(commonDirKey, targetSha, entry.sha)
+            if (cached !== undefined) {
+              landedBySha.set(entry.sha, cached)
+            } else if (!seenUncached.has(entry.sha)) {
+              seenUncached.add(entry.sha)
+              uncachedShas.push(entry.sha)
+            }
+          }
+
+          if (uncachedShas.length > 0) {
+            try {
+              const matches = await core.detectNonAncestorMerges(current, targetSha, uncachedShas, {
+                tipInfoBySha: refSnapshot.tipInfoBySha,
+              })
+              for (const tipSha of uncachedShas) {
+                const count = matches.get(tipSha)?.unmergedCommitCount ?? null
+                scanMemo.setNonAncestorMerge(commonDirKey, targetSha, tipSha, count)
+                landedBySha.set(tipSha, count)
+              }
+            } catch {
+              for (const tipSha of uncachedShas) {
+                landedBySha.set(tipSha, null)
+              }
+            }
+          }
+
+          for (const entry of pendingEntries) {
+            const landed = landedBySha.get(entry.sha)
+            if (landed === null || landed === undefined) continue
+            entry.mergedIntoDefault = true
+            if (landed > 0) entry.hasMergedCommits = true
+          }
+        }
+      }
+    }
+
+    // 5. Compute unpushed counts after mergedIntoDefault is final (avoids unnecessary rev-list calls).
+    const unpushedQueries = new Map<string, { compareSha: string; tipSha: string }>()
+    for (const entry of entries) {
+      if (!entry.status || !entry.sha || entry.mergedIntoDefault) {
+        entry.unpushed = 0
+        continue
+      }
+      if (entry.status.branch?.upstream && !entry.status.branch.gone) {
+        entry.unpushed = entry.status.branch.ahead
+        continue
+      }
+      if (!defaultBranch) {
+        entry.unpushed = 0
+        continue
+      }
+      const compareRef = entry.branch === defaultBranch.name ? defaultBranch.remoteRef : (defaultBranch.remoteRef ?? defaultBranch.localRef)
+      const compareSha = compareRef ? defaultBranch.refShas.get(compareRef) : undefined
+      if (!compareSha || compareSha === entry.sha) {
+        entry.unpushed = 0
+        continue
+      }
+      const cached = scanMemo.getUnpushedCount(commonDirKey, compareSha, entry.sha)
+      if (cached !== undefined) {
+        entry.unpushed = cached
+        continue
+      }
+      const pairKey = `${compareSha}\0${entry.sha}`
+      if (!unpushedQueries.has(pairKey)) {
+        unpushedQueries.set(pairKey, { compareSha, tipSha: entry.sha })
+      }
+    }
+
+    const unpushedResults = new Map<string, number>()
+    if (unpushedQueries.size > 0) {
+      await Promise.all(
+        [...unpushedQueries.entries()].map(async ([pairKey, { compareSha, tipSha }]) => {
+          const out = await current.run(['rev-list', '--count', '--end-of-options', `${compareSha}..${tipSha}`], { allowFailure: true })
+          if (out.exitCode !== 0) {
+            unpushedResults.set(pairKey, 0)
+            return
+          }
+          const count = Number.parseInt(out.stdout.trim(), 10)
+          const valid = Number.isFinite(count) && count >= 0 ? count : 0
+          scanMemo.setUnpushedCount(commonDirKey, compareSha, tipSha, valid)
+          unpushedResults.set(pairKey, valid)
+        }),
+      )
+    }
+
+    return entries.map((entry): CheckoutSummary => {
+      if (!entry.status) {
+        return {
+          path: entry.worktree.path,
+          name: entry.worktree.name,
+          sha: '',
+          isMain: entry.worktree.isMain,
+          locked: entry.worktree.locked,
           missing: true,
           changed: 0,
           trackedChanged: 0,
@@ -348,96 +880,40 @@ export function createGitApi(context: GitApiContext): GitApi {
           behind: 0,
         }
       }
-      const status = await core.getStatus(own)
-      const changes = { modified: 0, added: 0, deleted: 0, conflicted: 0 }
-      for (const file of status.files) {
-        if (file.conflicted) changes.conflicted++
-        else if (file.kind === 'added' || file.kind === 'untracked' || file.kind === 'copied') changes.added++
-        else if (file.kind === 'deleted') changes.deleted++
-        else changes.modified++
-      }
-      const { trackedChanged, untrackedChanged, ignoredUntrackedCount } = classifyWorktreeFiles(status.files, ignoredPatterns)
-      const branch = status.head.type === 'branch' || status.head.type === 'unborn' ? status.head.name : undefined
-      const sha = status.head.type === 'unborn' ? '' : status.head.sha
 
-      let unpushed = 0
-      if (sha) {
-        if (status.branch?.upstream && !status.branch.gone) {
-          unpushed = status.branch.ahead
-        } else if (defaultBranch) {
-          const compareRef = branch === defaultBranch.name ? defaultBranch.remoteRef : (defaultBranch.remoteRef ?? defaultBranch.localRef)
-          if (compareRef) unpushed = await countUnpushed(current, compareRef, sha, defaultBranch.refShas)
-        }
-      }
-
-      let mergedIntoDefault = true
-      let hasMergedCommits = false
-      if (sha && defaultBranch && branch !== defaultBranch.name) {
-        const matchedTargets: string[] = []
-        for (const targetRef of uniqueTargets) {
-          if (defaultBranch.refShas.get(targetRef) === sha || (await core.isAncestor(current, sha, targetRef).catch(() => false))) {
-            matchedTargets.push(targetRef)
-          }
-        }
-        mergedIntoDefault = matchedTargets.length > 0
-        if (mergedIntoDefault) {
-          for (const targetRef of matchedTargets) {
-            if (!(await isOnFirstParent(current, sha, targetRef, defaultBranch.refShas.get(targetRef)))) {
-              hasMergedCommits = true
-              break
-            }
-          }
-          if (!hasMergedCommits && branch) {
-            const defaultReflog = await getDefaultReflog()
-            if (defaultReflogMergedBranch(defaultReflog, sha, branch, defaultBranch.remoteName)) {
-              hasMergedCommits = true
-            } else {
-              const branchReflog = await readReflog(current, `refs/heads/${branch}`)
-              if (branchReflogProducedCommit(branchReflog, sha)) {
-                hasMergedCommits = true
-              }
-            }
-          }
-        } else {
-          // A squashed or rebased branch is never an ancestor of the target, so compare
-          // what landed on each target ref by commit identity instead of by ancestry.
-          for (const targetRef of uniqueTargets) {
-            const targetSha = defaultBranch.refShas.get(targetRef)
-            if (!targetSha || targetSha === sha) continue
-            const landed = await landedMergeCommitCount(current, targetSha, sha)
-            if (landed === null) continue
-            mergedIntoDefault = true
-            if (landed > 0) hasMergedCommits = true
-            break
+      let unpushed = entry.unpushed
+      if (entry.sha && !entry.mergedIntoDefault && !(entry.status.branch?.upstream && !entry.status.branch.gone) && defaultBranch) {
+        const compareRef = entry.branch === defaultBranch.name ? defaultBranch.remoteRef : (defaultBranch.remoteRef ?? defaultBranch.localRef)
+        const compareSha = compareRef ? defaultBranch.refShas.get(compareRef) : undefined
+        if (compareSha && compareSha !== entry.sha) {
+          const pairKey = `${compareSha}\0${entry.sha}`
+          if (unpushedResults.has(pairKey)) {
+            unpushed = unpushedResults.get(pairKey) ?? 0
           }
         }
       }
-      // A branch merged by squash or rebase keeps its original commits, which are not
-      // ancestors of the default branch, so its "unpushed" count would be misleading.
-      if (mergedIntoDefault) unpushed = 0
 
       return {
-        path: wtPath,
-        name,
-        branch,
-        sha,
-        isMain,
-        locked,
+        path: entry.worktree.path,
+        name: entry.worktree.name,
+        branch: entry.branch,
+        sha: entry.sha,
+        isMain: entry.worktree.isMain,
+        locked: entry.worktree.locked,
         missing: false,
-        changed: status.files.length,
-        trackedChanged,
-        untrackedChanged,
-        ignoredUntrackedCount,
+        changed: entry.status.files.length,
+        trackedChanged: entry.trackedChanged,
+        untrackedChanged: entry.untrackedChanged,
+        ignoredUntrackedCount: entry.ignoredUntrackedCount,
         unpushed,
-        mergedIntoDefault,
-        hasMergedCommits,
+        mergedIntoDefault: entry.mergedIntoDefault,
+        hasMergedCommits: entry.hasMergedCommits,
         ...(defaultBranch ? { defaultBranch: defaultBranch.name } : {}),
-        changes,
-        ahead: status.branch?.ahead ?? 0,
-        behind: status.branch?.behind ?? 0,
+        changes: entry.changes,
+        ahead: entry.status.branch?.ahead ?? 0,
+        behind: entry.status.branch?.behind ?? 0,
       }
-    }
-    return Promise.all(list.map((worktree) => summarise(worktree.path, worktree.name, worktree.isMain, worktree.locked)))
+    })
   }
 
   return {

@@ -134,3 +134,161 @@ export class CheckoutCache {
     this.entries.clear()
   }
 }
+
+export interface ReflogEntry {
+  sha: string
+  subject: string
+}
+
+export interface ReflogFileStat {
+  ino: bigint
+  size: bigint
+  mtimeNs: bigint
+  ctimeNs: bigint
+}
+
+interface ReflogFileCacheEntry extends ReflogFileStat {
+  entries: ReflogEntry[]
+}
+
+/** Small insertion-ordered map that evicts the oldest entry when full instead of clearing everything. */
+class BoundedMap<K, V> {
+  private readonly map = new Map<K, V>()
+
+  constructor(private readonly limit: number) {}
+
+  get(key: K): V | undefined {
+    return this.map.get(key)
+  }
+
+  has(key: K): boolean {
+    return this.map.has(key)
+  }
+
+  set(key: K, value: V): void {
+    if (this.map.has(key)) {
+      this.map.delete(key)
+    } else if (this.map.size >= this.limit) {
+      const oldest = this.map.keys().next()
+      if (!oldest.done) this.map.delete(oldest.value)
+    }
+    this.map.set(key, value)
+  }
+
+  delete(key: K): void {
+    this.map.delete(key)
+  }
+
+  get size(): number {
+    return this.map.size
+  }
+
+  clear(): void {
+    this.map.clear()
+  }
+}
+
+export interface CheckoutScanMemoLimits {
+  ancestor?: number
+  firstParent?: number
+  nonAncestorMerge?: number
+  unpushedCount?: number
+  reflogFile?: number
+}
+
+/**
+ * Bounded memoization layer for immutable SHA-keyed checkout scan facts and
+ * stat-validated reflog tails. Keyed by normalized `commonDir` so linked
+ * worktrees of the same repository share cached results.
+ */
+export class CheckoutScanMemo {
+  private readonly ancestorCache: BoundedMap<string, boolean>
+  private readonly firstParentCache: BoundedMap<string, boolean>
+  private readonly nonAncestorMergeCache: BoundedMap<string, number | null>
+  private readonly unpushedCountCache: BoundedMap<string, number>
+  private readonly reflogFileCache: BoundedMap<string, ReflogFileCacheEntry>
+
+  constructor(limits: CheckoutScanMemoLimits = {}) {
+    this.ancestorCache = new BoundedMap(limits.ancestor ?? 4000)
+    this.firstParentCache = new BoundedMap(limits.firstParent ?? 4000)
+    this.nonAncestorMergeCache = new BoundedMap(limits.nonAncestorMerge ?? 2000)
+    this.unpushedCountCache = new BoundedMap(limits.unpushedCount ?? 4000)
+    this.reflogFileCache = new BoundedMap(limits.reflogFile ?? 500)
+  }
+
+  private shaKey(commonDir: string, a: string, b: string): string {
+    return `${normalizeCheckoutCacheKey(commonDir)}\0${a}\0${b}`
+  }
+
+  private reflogKey(logPath: string, limit: number): string {
+    return `${normalizeCheckoutCacheKey(logPath)}\0${limit}`
+  }
+
+  getAncestor(commonDir: string, targetSha: string, tipSha: string): boolean | undefined {
+    return this.ancestorCache.get(this.shaKey(commonDir, targetSha, tipSha))
+  }
+
+  setAncestor(commonDir: string, targetSha: string, tipSha: string, isAncestor: boolean): void {
+    this.ancestorCache.set(this.shaKey(commonDir, targetSha, tipSha), isAncestor)
+  }
+
+  getFirstParent(commonDir: string, targetSha: string, tipSha: string): boolean | undefined {
+    return this.firstParentCache.get(this.shaKey(commonDir, targetSha, tipSha))
+  }
+
+  setFirstParent(commonDir: string, targetSha: string, tipSha: string, onFirstParent: boolean): void {
+    this.firstParentCache.set(this.shaKey(commonDir, targetSha, tipSha), onFirstParent)
+  }
+
+  getNonAncestorMerge(commonDir: string, targetSha: string, tipSha: string): number | null | undefined {
+    return this.nonAncestorMergeCache.get(this.shaKey(commonDir, targetSha, tipSha))
+  }
+
+  setNonAncestorMerge(commonDir: string, targetSha: string, tipSha: string, landedCount: number | null): void {
+    this.nonAncestorMergeCache.set(this.shaKey(commonDir, targetSha, tipSha), landedCount)
+  }
+
+  getUnpushedCount(commonDir: string, baseSha: string, tipSha: string): number | undefined {
+    return this.unpushedCountCache.get(this.shaKey(commonDir, baseSha, tipSha))
+  }
+
+  setUnpushedCount(commonDir: string, baseSha: string, tipSha: string, count: number): void {
+    this.unpushedCountCache.set(this.shaKey(commonDir, baseSha, tipSha), count)
+  }
+
+  getReflog(logPath: string, limit: number, stat: ReflogFileStat): ReflogEntry[] | undefined {
+    const cached = this.reflogFileCache.get(this.reflogKey(logPath, limit))
+    if (
+      !cached ||
+      cached.ino !== stat.ino ||
+      cached.size !== stat.size ||
+      cached.mtimeNs !== stat.mtimeNs ||
+      cached.ctimeNs !== stat.ctimeNs
+    ) {
+      return undefined
+    }
+    return cached.entries
+  }
+
+  setReflog(logPath: string, limit: number, stat: ReflogFileStat, entries: ReflogEntry[]): void {
+    this.reflogFileCache.set(this.reflogKey(logPath, limit), {
+      ino: stat.ino,
+      size: stat.size,
+      mtimeNs: stat.mtimeNs,
+      ctimeNs: stat.ctimeNs,
+      entries,
+    })
+  }
+
+  deleteReflog(logPath: string, limit: number): void {
+    this.reflogFileCache.delete(this.reflogKey(logPath, limit))
+  }
+
+  clear(): void {
+    this.ancestorCache.clear()
+    this.firstParentCache.clear()
+    this.nonAncestorMergeCache.clear()
+    this.unpushedCountCache.clear()
+    this.reflogFileCache.clear()
+  }
+}

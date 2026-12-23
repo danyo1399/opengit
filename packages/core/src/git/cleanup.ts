@@ -29,7 +29,7 @@ interface TipMeta {
   summary: string
 }
 
-interface TipInfo {
+export interface TipInfo {
   tree: Sha
   isMerge: boolean
 }
@@ -187,6 +187,8 @@ export async function detectNonAncestorMerges(
         return null
       }
     }
+
+    if (mb === targetSha) return null
 
     const branchCommits = await listRevRange(repo, `${targetSha}..${sha}`, { noMerges: true })
     if (branchCommits.length === 0) return null
