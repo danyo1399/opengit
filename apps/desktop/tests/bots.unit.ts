@@ -347,6 +347,26 @@ describe('AGENTS.md generation and parsing round-trip', () => {
     expect(rendered).not.toContain('You are not tied to a Git repository')
     expect(rendered).toContain('\n\n## Profile\n\n# Role\n\nReview changes carefully.')
     expect(rendered).toContain('\n\n## Chat history\n\nYour conversation history is stored in the `chat-history.jsonl` file in your home folder.')
+    expect(rendered).toContain('\n\n## Conversation history and rules\n\n')
+    expect(rendered).toContain('bot_search_history')
+    expect(rendered).toContain('bot_read_message')
+    expect(rendered).toContain('add_rule')
+    expect(rendered).toContain('list_rules')
+    expect(rendered).toContain('remove_rule')
+    expect(rendered).toContain('\n\n## Attachments\n\n')
+    expect(rendered).toContain('bot_read_attachment')
+    expect(rendered).toContain('\n\n## Bot-to-bot messaging\n\n')
+    expect(rendered).toContain('message_bot')
+    expect(rendered).toContain("scope: 'peers'")
+    expect(rendered).toContain('\n\n## Sub-bots and monitoring\n\n')
+    expect(rendered).toContain('create_bot(name, profile, model?)')
+    expect(rendered).toContain('\n\n## OpenGit tools\n\n')
+    expect(rendered).toContain('list_repositories')
+    expect(rendered).not.toContain('Available peer bots:')
+    expect(rendered).not.toContain('Your child bots:')
+    expect(rendered).not.toContain('approval required')
+    expect(rendered).not.toContain('approval-gated')
+    expect(rendered).not.toContain('prompt for approval')
     expect(rendered.toLowerCase()).not.toContain('sqlite')
     expect(rendered.toLowerCase()).not.toContain('database')
 
@@ -396,27 +416,29 @@ describe('AGENTS.md generation and parsing round-trip', () => {
     expect(parseBotAgentsMd(withSibling).profile).toBe('Be direct.')
   })
 
-  it('keeps app persona prompt limited to tool/messaging/sub-bot/origin guidance without duplicating AGENTS.md', () => {
-    const prompt = renderBotPersonaPrompt()
-    expect(prompt).not.toContain('You are "')
-    expect(prompt).not.toContain('dedicated home folder')
-    expect(prompt).not.toContain('Follow your bot profile:')
-    expect(prompt).not.toContain('chat-history.jsonl')
-    expect(prompt).toContain('## Conversation history and rules')
-    expect(prompt).toContain('add_rule')
-    expect(prompt).toContain('list_rules')
-    expect(prompt).toContain('remove_rule')
-    expect(prompt).toContain('## Bot-to-bot messaging')
-    expect(prompt).toContain("list_bots")
-    expect(prompt).toContain("scope: 'peers'")
-    expect(prompt).not.toContain('Available peer bots:')
-    expect(prompt).not.toContain('Your child bots:')
-    expect(prompt).toContain('## Sub-bots and monitoring')
-    expect(prompt).toContain('## OpenGit tools')
-    expect(prompt).toContain('create_bot(name, profile, model?)')
-    expect(prompt).not.toContain('approval required')
-    expect(prompt).not.toContain('approval-gated')
-    expect(prompt).not.toContain('prompt for approval')
+  it('keeps app persona prompt limited to dynamic rules and active-turn origin blocks with no static guidance', () => {
+    const emptyPrompt = renderBotPersonaPrompt()
+    expect(emptyPrompt).toBe('')
+    expect(emptyPrompt).not.toContain('You are "')
+    expect(emptyPrompt).not.toContain('dedicated home folder')
+    expect(emptyPrompt).not.toContain('chat-history.jsonl')
+    expect(emptyPrompt).not.toContain('## Conversation history and rules')
+    expect(emptyPrompt).not.toContain('## Attachments')
+    expect(emptyPrompt).not.toContain('## Bot-to-bot messaging')
+    expect(emptyPrompt).not.toContain('## Sub-bots and monitoring')
+    expect(emptyPrompt).not.toContain('## OpenGit tools')
+
+    const dynamicPrompt = renderBotPersonaPrompt({
+      rules: [{ content: 'Prefer concise diffs.' }],
+      activeBotOrigin: { botId: 'peer-1', botName: 'Peer', hops: 1, maxHops: 5 },
+    })
+    expect(dynamicPrompt).toContain('## Active turn: replying to a bot-origin message')
+    expect(dynamicPrompt).toContain('## Rules\n- Prefer concise diffs.')
+    expect(dynamicPrompt).not.toContain('## Conversation history and rules')
+    expect(dynamicPrompt).not.toContain('## Attachments')
+    expect(dynamicPrompt).not.toContain('## Bot-to-bot messaging')
+    expect(dynamicPrompt).not.toContain('## Sub-bots and monitoring')
+    expect(dynamicPrompt).not.toContain('## OpenGit tools')
   })
 
   it('validates bot IDs, names, initials, and previews', () => {
@@ -629,9 +651,12 @@ describe('BotsApi lifecycle and edge cases', () => {
     })
     expect(fake.createdSessions[0].sessionDir).toBeUndefined()
     expect(fake.createdSessions[0].noContextFiles).toBeUndefined()
-    expect(fake.createdSessions[0].personaPrompt).not.toContain('You are "Reviewer"')
-    expect(fake.createdSessions[0].personaPrompt).not.toContain('Inspect code carefully.')
-    expect(fake.createdSessions[0].personaPrompt).not.toContain('chat-history.jsonl')
+    expect(fake.createdSessions[0].personaPrompt).toBe('')
+    expect(agentsMdRaw).toContain('## Conversation history and rules')
+    expect(agentsMdRaw).toContain('## Attachments')
+    expect(agentsMdRaw).toContain('## Bot-to-bot messaging')
+    expect(agentsMdRaw).toContain('## Sub-bots and monitoring')
+    expect(agentsMdRaw).toContain('## OpenGit tools')
     expect(existsSync(path.join(homeDir, 'pi'))).toBe(false)
     expect(existsSync(chatHistoryPath)).toBe(true)
 
@@ -1700,14 +1725,8 @@ describe('rules: add_rule upsert/dedupe, list_rules FTS search, deleteRule, prom
     const prompt = renderBotPersonaPrompt({
       rules: [{ content: 'Always use TypeScript strict mode' }],
     })
-    expect(prompt).toContain('## Conversation history and rules')
-    expect(prompt).toContain('bot_search_history')
-    expect(prompt).toContain('bot_read_message')
-    expect(prompt).toContain('add_rule')
-    expect(prompt).toContain('list_rules')
-    expect(prompt).toContain('remove_rule')
-    expect(prompt).toContain('## Rules')
-    expect(prompt).toContain('- Always use TypeScript strict mode')
+    expect(prompt).toBe('## Rules\n- Always use TypeScript strict mode')
+    expect(prompt).not.toContain('## Conversation history and rules')
     expect(prompt).not.toContain('[preference]')
     expect(prompt).not.toContain('## Long-term memory')
 
@@ -3030,13 +3049,11 @@ describe('AGENTS.md context-file isolation and lazy per-bot migration', () => {
     expect(countOccurrences(req1Text, `Your dedicated home folder is ${homeDir}.`)).toBe(1)
     expect(countOccurrences(req1Text, 'Unique profile marker ISO-77.')).toBe(1)
     expect(countOccurrences(req1Text, 'chat-history.jsonl')).toBe(1)
+    expect(countOccurrences(req1Text, '## Conversation history and rules')).toBe(1)
+    expect(countOccurrences(req1Text, '## OpenGit tools')).toBe(1)
 
-    const personaMatch = /<bot_persona>([\s\S]*?)<\/bot_persona>/.exec(req1Text)
-    expect(personaMatch).not.toBeNull()
-    expect(personaMatch![1]).not.toContain('You are "Iso Bot"')
-    expect(personaMatch![1]).not.toContain('dedicated home folder')
-    expect(personaMatch![1]).not.toContain('Unique profile marker ISO-77.')
-    expect(personaMatch![1]).not.toContain('chat-history.jsonl')
+    // No dynamic rules or bot/system origin on this turn -> <bot_persona> is omitted.
+    expect(/<bot_persona>([\s\S]*?)<\/bot_persona>/.exec(req1Text)).toBeNull()
 
     // Live update propagates updated AGENTS.md on the next turn without restarting.
     await manager.api.update(bot.id, {
@@ -3178,13 +3195,16 @@ describe('AGENTS.md context-file isolation and lazy per-bot migration', () => {
       },
     })
 
-    // 1. list() must NOT eagerly migrate any bot.
+    await mgr1.ready
+
+    // 1. Startup refreshes AGENTS.md for stored bots, while list() must NOT eagerly migrate piSessionFile.
     const listed = await mgr1.api.list()
     expect(listed.bots.find((b) => b.id === 'legacy-one-112233')?.piSessionFile).toBe(bot1.relLegacy)
     expect(listed.bots.find((b) => b.id === 'legacy-two-445566')?.piSessionFile).toBe(bot2.relLegacy)
-    expect((await fs.readdir(bot1.homeDir)).includes('agents.md')).toBe(true)
+    expect((await fs.readdir(bot1.homeDir)).includes('AGENTS.md')).toBe(true)
+    expect((await fs.readdir(bot1.homeDir)).includes('agents.md')).toBe(false)
 
-    // 2. Opening bot 1 migrates ONLY bot 1, preserves notes.txt + orphan.jsonl, and refreshes AGENTS.md.
+    // 2. Opening bot 1 migrates ONLY bot 1's session file and preserves notes.txt + orphan.jsonl.
     const opened1 = await mgr1.api.open('legacy-one-112233')
     expect(opened1.bot.piSessionFile).toBe('chat-history.jsonl')
     const bot1Entries = await fs.readdir(bot1.homeDir)
@@ -3199,9 +3219,10 @@ describe('AGENTS.md context-file isolation and lazy per-bot migration', () => {
     expect(bot1Agents).toContain(`Your dedicated home folder is ${bot1.homeDir}.`)
     expect(bot1Agents).toContain('## Chat history')
     expect(bot1Agents).toContain('chat-history.jsonl')
+    expect(bot1Agents).toContain('## OpenGit tools')
     expect(bot1Agents.toLowerCase()).not.toContain('sqlite')
 
-    // Bot 2 remains unmigrated.
+    // Bot 2 session file remains unmigrated.
     const bot2AfterBot1 = (await mgr1.api.list()).bots.find((b) => b.id === 'legacy-two-445566')
     expect(bot2AfterBot1?.piSessionFile).toBe(bot2.relLegacy)
     expect(existsSync(path.join(bot2.homeDir, bot2.relLegacy))).toBe(true)
@@ -3218,7 +3239,13 @@ describe('AGENTS.md context-file isolation and lazy per-bot migration', () => {
     expect(existsSync(path.join(bot3Home, 'pi', 'orphan-only.jsonl'))).toBe(true)
     mgr1.shutdown()
 
-    // 4. Legacy fallback: simulate writeAgentsMd and moveSessionFile failure on bot 2.
+    // 4. Legacy fallback: restore legacy lowercase agents.md on bot 2 and simulate writeAgentsMd + moveSessionFile failure.
+    await fs.rm(path.join(bot2.homeDir, 'AGENTS.md'), { force: true })
+    await fs.writeFile(
+      path.join(bot2.homeDir, 'agents.md'),
+      `---\nid: legacy-two-445566\nname: Legacy Two\ncreated: 2026-12-20\n---\n\n## Profile\n\nProfile two.\n`,
+      'utf8',
+    )
     const mgr2 = createBotsApi({
       backend,
       dataDir: () => dataDir,
@@ -3236,6 +3263,7 @@ describe('AGENTS.md context-file isolation and lazy per-bot migration', () => {
       },
     })
     closeables.push(() => mgr2.shutdown())
+    await mgr2.ready
 
     const s2 = waitSettled()
     await mgr2.api.prompt('legacy-two-445566', 'Continue bot 2 via fallback')
@@ -3333,6 +3361,184 @@ describe('AGENTS.md context-file isolation and lazy per-bot migration', () => {
     expect(req).not.toContain('LEGACY_SESSION_MARKER')
     expect((await mgr.api.open(botId)).bot.piSessionFile).toBe('chat-history.jsonl')
     expect(existsSync(path.join(homeDir, legacyRel))).toBe(true)
+  })
+
+  it('re-renders stale AGENTS.md on startup and ensureBotHomeLayout, skips unchanged files, isolates write failures, and propagates to live sessions', async () => {
+    const dataDir = await makeTempDir('opengit-bot-startup-refresh-')
+    const agentDir = path.join(dataDir, 'agent-runtime')
+    await fs.mkdir(agentDir, { recursive: true })
+
+    const server = await startFakeOpenAiServer(() => 'OK')
+    const aiSettings: AiSettings = {
+      ...DEFAULT_SETTINGS.ai,
+      providers: [
+        {
+          id: 'standin',
+          name: 'Stand-in',
+          kind: 'custom',
+          enabled: true,
+          api: 'openai-completions',
+          baseUrl: server.url,
+          apiKey: 'test-key',
+          models: [{ id: 'stand-in', name: 'Stand-in', images: false, contextWindow: 128_000 }],
+        },
+      ],
+      defaultModel: { provider: 'standin', id: 'stand-in' },
+      chatModel: null,
+    }
+    const backend = createPiBackend({ agentDir: () => agentDir, initialSettings: aiSettings })
+
+    // 1. Create a parent bot and a child sub-bot, then shut down.
+    const mgr1 = createBotsApi({ backend, dataDir: () => dataDir, initialSettings: aiSettings, emitEvent: () => undefined })
+    const parent = await mgr1.api.create({ name: 'Lead Bot', profile: 'Lead profile.' })
+    const child = await mgr1.api.create({ name: 'Worker Bot', profile: 'Worker profile.', parentBotId: parent.id })
+    const parentAgentsPath = path.join(dataDir, 'bots', parent.id, 'AGENTS.md')
+    const childAgentsPath = path.join(dataDir, 'bots', child.id, 'AGENTS.md')
+    expect(await fs.readFile(childAgentsPath, 'utf8')).toContain(`You are a sub-bot of "Lead Bot" (id: ${parent.id}).`)
+    mgr1.shutdown()
+
+    // 2. Simulate an older app version's AGENTS.md on parent (missing static guidance), while leaving child up to date.
+    const staleContent = `---\nid: ${parent.id}\nname: Lead Bot\ncreated: ${new Date(parent.createdAt).toISOString().slice(0, 10)}\n---\n\nYou are "Lead Bot", a persistent AI assistant inside opengit.\n\n## Profile\n\nLead profile.\n\n## Chat history\n\nYour conversation history is stored in the \`chat-history.jsonl\` file in your home folder.\n`
+    await fs.writeFile(parentAgentsPath, staleContent, 'utf8')
+    const childStatBefore = await fs.stat(childAgentsPath)
+
+    // 3. Startup sweep rewrites ONLY the stale bot and skips the unchanged child bot.
+    const writtenTargets: string[] = []
+    const mgr2 = createBotsApi({
+      backend,
+      dataDir: () => dataDir,
+      initialSettings: aiSettings,
+      emitEvent: () => undefined,
+      writeAgentsMd: async (target, content) => {
+        writtenTargets.push(target)
+        await fs.mkdir(path.dirname(target), { recursive: true })
+        await fs.writeFile(target, content, 'utf8')
+      },
+    })
+    await mgr2.ready
+    expect(writtenTargets).toEqual([parentAgentsPath])
+    expect((await fs.stat(childAgentsPath)).mtimeMs).toBe(childStatBefore.mtimeMs)
+    const refreshedParent = await fs.readFile(parentAgentsPath, 'utf8')
+    expect(refreshedParent).toContain('## Conversation history and rules')
+    expect(refreshedParent).toContain('## Attachments')
+    expect(refreshedParent).toContain('## Bot-to-bot messaging')
+    expect(refreshedParent).toContain('## Sub-bots and monitoring')
+    expect(refreshedParent).toContain('## OpenGit tools')
+
+    // Opening both bots now produces zero writes because both match rendered content.
+    writtenTargets.length = 0
+    await mgr2.api.open(parent.id)
+    await mgr2.api.open(child.id)
+    expect(writtenTargets).toEqual([])
+    mgr2.shutdown()
+
+    // 4. Restarting when all files are already up to date produces zero writes (no startup churn).
+    const churnTargets: string[] = []
+    const mgr3 = createBotsApi({
+      backend,
+      dataDir: () => dataDir,
+      initialSettings: aiSettings,
+      emitEvent: () => undefined,
+      writeAgentsMd: async (target, content) => {
+        churnTargets.push(target)
+        await fs.writeFile(target, content, 'utf8')
+      },
+    })
+    await mgr3.ready
+    expect(churnTargets).toEqual([])
+    mgr3.shutdown()
+
+    // 5. A failed rewrite on startup or open leaves the SQLite record and existing file intact.
+    await fs.writeFile(parentAgentsPath, staleContent, 'utf8')
+    const mgr4 = createBotsApi({
+      backend,
+      dataDir: () => dataDir,
+      initialSettings: aiSettings,
+      emitEvent: () => undefined,
+      writeAgentsMd: async () => {
+        throw new Error('simulated EROFS')
+      },
+    })
+    await mgr4.ready
+    expect(await fs.readFile(parentAgentsPath, 'utf8')).toBe(staleContent)
+    const openedOnFailure = await mgr4.api.open(parent.id)
+    expect(openedOnFailure.bot.name).toBe('Lead Bot')
+    expect(openedOnFailure.bot.profile).toBe('Lead profile.')
+    expect(await fs.readFile(parentAgentsPath, 'utf8')).toBe(staleContent)
+    mgr4.shutdown()
+
+    // 6. Live session picks up an AGENTS.md refreshed via ensureBotHomeLayout / parent rename on the next turn without restart.
+    const settledWaiters: Array<() => void> = []
+    const waitSettled = () => new Promise<void>((resolve) => settledWaiters.push(resolve))
+    const mgr5 = createBotsApi({
+      backend,
+      dataDir: () => dataDir,
+      initialSettings: aiSettings,
+      emitEvent: (event, payload) => {
+        if (event === 'bots:event' && (payload as AppEvents['bots:event']).event.type === 'settled') {
+          for (const done of settledWaiters.splice(0)) done()
+        }
+      },
+    })
+    closeables.push(() => mgr5.shutdown())
+    await mgr5.ready
+
+    // Start a live session for child.
+    const s1 = waitSettled()
+    await mgr5.api.prompt(child.id, 'Turn 1')
+    await s1
+    const sys1 = (server.requests.at(-1)!.messages ?? [])
+      .filter((m) => m.role === 'system' || m.role === 'developer')
+      .map((m) => (typeof m.content === 'string' ? m.content : JSON.stringify(m.content)))
+      .join('\n')
+    expect(sys1).toContain(`You are a sub-bot of "Lead Bot" (id: ${parent.id}).`)
+
+    // Overwrite child's AGENTS.md on disk with stale content, then trigger ensureBotHomeLayout via open().
+    await fs.writeFile(childAgentsPath, 'STALE_ON_DISK_MARKER\n', 'utf8')
+    await mgr5.api.open(child.id)
+    expect(await fs.readFile(childAgentsPath, 'utf8')).toContain('## OpenGit tools')
+
+    // Rename parent -> child AGENTS.md refreshes -> live child session picks up new parent name on next turn without restart.
+    await mgr5.api.update(parent.id, { name: 'Renamed Lead' })
+    expect(await fs.readFile(childAgentsPath, 'utf8')).toContain(`You are a sub-bot of "Renamed Lead" (id: ${parent.id}).`)
+    const s2 = waitSettled()
+    await mgr5.api.prompt(child.id, 'Turn 2')
+    await s2
+    const sys2 = (server.requests.at(-1)!.messages ?? [])
+      .filter((m) => m.role === 'system' || m.role === 'developer')
+      .map((m) => (typeof m.content === 'string' ? m.content : JSON.stringify(m.content)))
+      .join('\n')
+    expect(sys2).toContain(`You are a sub-bot of "Renamed Lead" (id: ${parent.id}).`)
+
+    // 7. Deleting the parent detaches the child (ON DELETE SET NULL), refreshes its AGENTS.md to remove parent
+    //    frontmatter & note, and propagates to the live child session on the next turn.
+    await mgr5.api.delete(parent.id)
+    const detachedAgentsMd = await fs.readFile(childAgentsPath, 'utf8')
+    expect(detachedAgentsMd).not.toContain('parent:')
+    expect(detachedAgentsMd).not.toContain('You are a sub-bot')
+    const s3 = waitSettled()
+    await mgr5.api.prompt(child.id, 'Turn 3')
+    await s3
+    const sys3 = (server.requests.at(-1)!.messages ?? [])
+      .filter((m) => m.role === 'system' || m.role === 'developer')
+      .map((m) => (typeof m.content === 'string' ? m.content : JSON.stringify(m.content)))
+      .join('\n')
+    expect(sys3).not.toContain('You are a sub-bot')
+  })
+
+  it('handles immediate shutdown while startup AGENTS.md refresh is in flight with sub-bots', async () => {
+    const dataDir = await makeTempDir('opengit-bot-shutdown-race-')
+    const fake = createFakeBackend()
+    const setup = createBotsApi({ backend: fake.backend, dataDir: () => dataDir, emitEvent: () => undefined })
+    const parent = await setup.api.create({ name: 'Parent', profile: 'Lead.' })
+    const child = await setup.api.create({ name: 'Child', profile: 'Work.', parentBotId: parent.id })
+    await fs.writeFile(path.join(dataDir, 'bots', child.id, 'AGENTS.md'), 'STALE_CHILD\n', 'utf8')
+    setup.shutdown()
+
+    // Start a fresh manager and shut it down immediately before startup refresh settles.
+    const racing = createBotsApi({ backend: fake.backend, dataDir: () => dataDir, emitEvent: () => undefined })
+    racing.shutdown()
+    await expect(racing.ready).resolves.toBeUndefined()
   })
 })
 

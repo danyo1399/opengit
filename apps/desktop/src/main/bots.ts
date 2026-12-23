@@ -296,6 +296,10 @@ function latestMessagePreview(items: readonly AgentTranscriptItem[], fallbackAt:
 
 export function createBotsApi(options: CreateBotsApiOptions): {
   api: BotsApi
+  /** Resolves once the initial startup `AGENTS.md` refresh sweep completes. */
+  ready: Promise<void>
+  /** Re-render and content-diff `AGENTS.md` for all stored bots on demand. */
+  refreshAgentsMd: () => Promise<void>
   syncSettings: (ai: AiSettings) => Promise<void>
   syncBotsSettings: (next: BotsSettings) => void
   shutdown: () => void
@@ -323,6 +327,26 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   const approvals = new Map<string, PendingBotApproval>()
   const idleTimers = new Map<string, ReturnType<typeof setTimeout>>()
   const activeExtractions = new Map<string, AbortController>()
+  const agentsMdLocks = new Map<string, Promise<void>>()
+
+  async function withAgentsMdLock<T>(botId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = agentsMdLocks.get(botId) ?? Promise.resolve()
+    let release!: () => void
+    const next = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const tail = prev.then(() => next)
+    agentsMdLocks.set(botId, tail)
+    await prev
+    try {
+      return await fn()
+    } finally {
+      release()
+      if (agentsMdLocks.get(botId) === tail) {
+        agentsMdLocks.delete(botId)
+      }
+    }
+  }
 
   /** Strip potentially large full extracted text / description payloads for IPC lists & broadcasts. */
   function toAttachmentSummary(record: BotAttachmentRecord): BotAttachmentRecord {
@@ -449,6 +473,25 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     return path.join(botHomeDir(botId), BOT_CHAT_HISTORY_FILENAME)
   }
 
+  function renderAgentsMdForRecord(
+    record: BotRecord,
+    store: BotsDb,
+    overrides?: { name?: string; profile?: string; model?: AiModelRef | null },
+  ): string {
+    const parentRecord = record.parentBotId ? store.getBot(record.parentBotId) ?? null : null
+    return renderBotAgentsMd({
+      id: record.id,
+      name: overrides?.name ?? record.name,
+      createdAt: record.createdAt,
+      profile: overrides?.profile ?? record.profile,
+      homeDir: botHomeDir(record.id),
+      parentBotId: record.parentBotId,
+      ...(parentRecord ? { parentBotName: parentRecord.name } : {}),
+      maxSubBotDepth,
+      model: overrides && 'model' in overrides ? overrides.model : record.model,
+    })
+  }
+
   async function writeCanonicalAgentsMd(botId: string, content: string): Promise<string> {
     const homeDir = botHomeDir(botId)
     const canonicalPath = botAgentsMdPath(botId)
@@ -465,58 +508,112 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     return canonicalPath
   }
 
-  async function ensureBotHomeLayout(record: BotRecord): Promise<{ agentsMdPath: string; sessionFile: string }> {
-    const homeDir = botHomeDir(record.id)
-    await fs.mkdir(homeDir, { recursive: true })
-    const canonicalAgentsPath = botAgentsMdPath(record.id)
-    const legacyAgentsPath = botLegacyAgentsMdPath(record.id)
-    const canonicalSessionPath = botChatHistoryPath(record.id)
-    const entries = await fs.readdir(homeDir).catch(() => [] as string[])
-    const hasCanonicalAgents = entries.includes('AGENTS.md')
-    const hasLegacyAgents = entries.includes('agents.md')
+  /**
+   * Re-render a bot's `AGENTS.md` and atomically rewrite it only when the file is missing,
+   * uses legacy casing, or differs from the rendered content. On write failure, leaves the
+   * SQLite record and any existing file intact and falls back to the existing file path.
+   */
+  async function syncBotAgentsMd(record: BotRecord, store: BotsDb): Promise<{ agentsMdPath: string; written: boolean }> {
+    return withAgentsMdLock(record.id, async () => {
+      const homeDir = botHomeDir(record.id)
+      const canonicalAgentsPath = botAgentsMdPath(record.id)
+      const legacyAgentsPath = botLegacyAgentsMdPath(record.id)
+      if (closed || !db) return { agentsMdPath: canonicalAgentsPath, written: false }
 
-    let agentsMdPath = canonicalAgentsPath
-    if (!hasCanonicalAgents) {
-      const rendered = renderBotAgentsMd({
-        id: record.id,
-        name: record.name,
-        createdAt: record.createdAt,
-        profile: record.profile,
-        homeDir,
-        parentBotId: record.parentBotId,
-        model: record.model,
-      })
+      const freshRecord = store.getBot(record.id)
+      if (!freshRecord) return { agentsMdPath: canonicalAgentsPath, written: false }
+
+      // Render synchronously while the DB handle is verified open (before any async fs work).
+      const rendered = renderAgentsMdForRecord(freshRecord, store)
+
+      const entries = await fs.readdir(homeDir).catch(() => [] as string[])
+      const hasCanonicalAgents = entries.includes('AGENTS.md')
+      const hasLegacyAgents = entries.includes('agents.md')
+
+      if (hasCanonicalAgents && !hasLegacyAgents) {
+        const existing = await fs.readFile(canonicalAgentsPath, 'utf8').catch(() => null)
+        if (existing === rendered) {
+          return { agentsMdPath: canonicalAgentsPath, written: false }
+        }
+      }
+
+      if (closed || !db) return { agentsMdPath: canonicalAgentsPath, written: false }
+
       try {
-        await writeCanonicalAgentsMd(record.id, rendered)
-        agentsMdPath = canonicalAgentsPath
+        await fs.mkdir(homeDir, { recursive: true })
+        await writeCanonicalAgentsMd(freshRecord.id, rendered)
+        const live = resolvedLive.get(freshRecord.id)
+        if (live && !live.disposed) {
+          live.handle.setContextFiles?.([canonicalAgentsPath])
+        }
+        return { agentsMdPath: canonicalAgentsPath, written: true }
       } catch (error) {
-        log.warn('failed to migrate bot AGENTS.md; falling back to legacy file if present', {
-          botId: record.id,
+        log.warn('failed to refresh bot AGENTS.md; keeping existing file if present', {
+          botId: freshRecord.id,
           error,
         })
-        agentsMdPath = hasLegacyAgents || existsSync(legacyAgentsPath) ? legacyAgentsPath : canonicalAgentsPath
+        const fallbackPath = hasCanonicalAgents
+          ? canonicalAgentsPath
+          : hasLegacyAgents
+            ? legacyAgentsPath
+            : existsSync(canonicalAgentsPath)
+              ? canonicalAgentsPath
+              : existsSync(legacyAgentsPath)
+                ? legacyAgentsPath
+                : canonicalAgentsPath
+        return { agentsMdPath: fallbackPath, written: false }
       }
-    }
+    })
+  }
 
+  async function refreshAllAgentsMd(): Promise<void> {
+    if (closed) return
+    if (!db && !existsSync(path.join(options.dataDir(), 'bots.sqlite'))) return
+    const store = tryEnsureDb()
+    if (!store || closed) return
+    let botRecords: BotRecord[]
+    try {
+      botRecords = store.listBots()
+    } catch (error) {
+      log.warn('failed to list bots for AGENTS.md refresh', { error })
+      return
+    }
+    for (const record of botRecords) {
+      if (closed || !db) return
+      await syncBotAgentsMd(record, store)
+    }
+  }
+
+  async function ensureBotHomeLayout(record: BotRecord): Promise<{ agentsMdPath: string; sessionFile: string }> {
     const store = ensureDb()
+    const homeDir = botHomeDir(record.id)
+    const { agentsMdPath } = await syncBotAgentsMd(record, store)
+    const canonicalSessionPath = botChatHistoryPath(record.id)
+    if (closed || !db) return { agentsMdPath, sessionFile: canonicalSessionPath }
+
+    const freshRecord = store.getBot(record.id)
+    if (!freshRecord) return { agentsMdPath, sessionFile: canonicalSessionPath }
+
     let sessionFile = canonicalSessionPath
     if (existsSync(canonicalSessionPath)) {
-      if (record.piSessionFile !== BOT_CHAT_HISTORY_FILENAME) {
-        store.updateBot(record.id, { piSessionFile: BOT_CHAT_HISTORY_FILENAME, updatedAt: now() })
+      if (freshRecord.piSessionFile !== BOT_CHAT_HISTORY_FILENAME) {
+        store.updateBot(freshRecord.id, { piSessionFile: BOT_CHAT_HISTORY_FILENAME, updatedAt: now() })
       }
-    } else if (record.piSessionFile && record.piSessionFile !== BOT_CHAT_HISTORY_FILENAME) {
-      const recordedPath = resolveInside(homeDir, record.piSessionFile)
+    } else if (freshRecord.piSessionFile && freshRecord.piSessionFile !== BOT_CHAT_HISTORY_FILENAME) {
+      const recordedPath = resolveInside(homeDir, freshRecord.piSessionFile)
       if (recordedPath && existsSync(recordedPath)) {
         try {
           await moveSession(recordedPath, canonicalSessionPath)
-          store.updateBot(record.id, { piSessionFile: BOT_CHAT_HISTORY_FILENAME, updatedAt: now() })
+          if (!closed && db) {
+            store.updateBot(freshRecord.id, { piSessionFile: BOT_CHAT_HISTORY_FILENAME, updatedAt: now() })
+          }
           const legacyPiDir = path.join(homeDir, 'pi')
           if (path.dirname(recordedPath) === legacyPiDir) {
             await fs.rmdir(legacyPiDir).catch(() => undefined)
           }
         } catch (error) {
           log.warn('failed to migrate bot session file; falling back to legacy path', {
-            botId: record.id,
+            botId: freshRecord.id,
             from: recordedPath,
             to: canonicalSessionPath,
             error,
@@ -795,19 +892,16 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   }
 
   function buildPersonaPromptForRecord(
-    record: BotRecord,
+    botId: string,
     activeContext?: {
       activeBotOrigin?: { botId: string; botName?: string; hops: number; maxHops: number }
       activeSystemOrigin?: { source?: string; label?: string; hops?: number; maxHops?: number }
     },
   ): string {
     const store = ensureDb()
-    const rules = store.listRulesForPrompt(record.id)
-    const parentRecord = record.parentBotId ? store.getBot(record.parentBotId) ?? null : null
+    const rules = store.listRulesForPrompt(botId)
     return renderBotPersonaPrompt({
       rules,
-      ...(parentRecord ? { parentBot: { id: parentRecord.id, name: parentRecord.name } } : {}),
-      maxSubBotDepth,
       ...(activeContext?.activeBotOrigin ? { activeBotOrigin: activeContext.activeBotOrigin } : {}),
       ...(activeContext?.activeSystemOrigin ? { activeSystemOrigin: activeContext.activeSystemOrigin } : {}),
     })
@@ -910,7 +1004,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     const latestRecord = ensureDb().getBot(session.botId)
     if (latestRecord) {
       session.handle.setPersonaPrompt?.(
-        buildPersonaPromptForRecord(latestRecord, activePromptContextFor(entry.origin, entry.chain)),
+        buildPersonaPromptForRecord(latestRecord.id, activePromptContextFor(entry.origin, entry.chain)),
       )
     }
 
@@ -1284,24 +1378,18 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       unread: 0,
     }
 
-    const agentsMd = renderBotAgentsMd({
-      id: record.id,
-      name: record.name,
-      createdAt: record.createdAt,
-      profile: record.profile,
-      homeDir,
-      parentBotId: record.parentBotId,
-      model: record.model,
-    })
+    const agentsMd = renderAgentsMdForRecord(record, store)
 
-    await fs.mkdir(homeDir, { recursive: true })
-    try {
-      await writeCanonicalAgentsMd(record.id, agentsMd)
-      store.insertBot(record)
-    } catch (error) {
-      await fs.rm(homeDir, { recursive: true, force: true }).catch(() => undefined)
-      throw error
-    }
+    await withAgentsMdLock(record.id, async () => {
+      await fs.mkdir(homeDir, { recursive: true })
+      try {
+        await writeCanonicalAgentsMd(record.id, agentsMd)
+        store.insertBot(record)
+      } catch (error) {
+        await fs.rm(homeDir, { recursive: true, force: true }).catch(() => undefined)
+        throw error
+      }
+    })
 
     const { models, defaultModel } = await currentModels()
     const summary = summaryOfRecord(record, models, defaultModel)
@@ -1887,7 +1975,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     const layout = await ensureBotHomeLayout(record)
     const store = ensureDb()
     const latestRecord = store.getBot(record.id) ?? record
-    const personaPrompt = buildPersonaPromptForRecord(latestRecord)
+    const personaPrompt = buildPersonaPromptForRecord(latestRecord.id)
 
     const { transcript, rowIds } = store.hydrateTranscript(record.id)
     const alwaysAllowed = store.getAlwaysAllowedTools(record.id)
@@ -2178,61 +2266,85 @@ export function createBotsApi(options: CreateBotsApiOptions): {
 
     async update(botId: string, patch: UpdateBotInput) {
       const store = ensureDb()
-      const current = store.getBot(botId)
-      if (!current) throw new Error('That bot no longer exists.')
+      const initial = store.getBot(botId)
+      if (!initial) throw new Error('That bot no longer exists.')
 
-      const nextName = patch.name !== undefined ? patch.name.trim() : current.name
-      const nameError = botNameError(nextName)
-      if (nameError) throw new Error(nameError)
-
-      const nextProfile = patch.profile !== undefined ? patch.profile : current.profile
-      const nextModel = patch.model !== undefined ? normalizeModelRef(patch.model) : current.model
-      const nextReasoning =
-        patch.reasoningEffort !== undefined
-          ? patch.reasoningEffort === null
-            ? null
-            : (validReasoningEffort(patch.reasoningEffort) ?? current.reasoningEffort)
-          : current.reasoningEffort
-      const nextSettings =
-        patch.settings !== undefined ? normalizeBotSettings(patch.settings, current.settings) : current.settings
-      const timestamp = now()
+      if (patch.name !== undefined) {
+        const nameError = botNameError(patch.name.trim())
+        if (nameError) throw new Error(nameError)
+      }
 
       const needsAgentsMdRewrite =
         patch.name !== undefined || patch.profile !== undefined || patch.model !== undefined
-      if (needsAgentsMdRewrite) {
-        // Write AGENTS.md atomically BEFORE mutating SQLite; a failed write aborts the update.
-        const agentsMd = renderBotAgentsMd({
-          id: current.id,
-          name: nextName,
-          createdAt: current.createdAt,
-          profile: nextProfile,
-          homeDir: botHomeDir(current.id),
-          parentBotId: current.parentBotId,
-          model: nextModel,
-        })
-        await writeCanonicalAgentsMd(current.id, agentsMd)
-      }
+      const { updated, previousName } = needsAgentsMdRewrite
+        ? await withAgentsMdLock(botId, async () => {
+            if (closed || !db) throw new Error('Bots service has shut down.')
+            const fresh = store.getBot(botId)
+            if (!fresh) throw new Error('That bot no longer exists.')
 
-      const updated = store.updateBot(botId, {
-        name: nextName,
-        profile: nextProfile,
-        model: nextModel,
-        reasoningEffort: nextReasoning,
-        settings: nextSettings,
-        updatedAt: timestamp,
-      })
+            const nextName = patch.name !== undefined ? patch.name.trim() : fresh.name
+            const nameError = botNameError(nextName)
+            if (nameError) throw new Error(nameError)
+
+            const nextProfile = patch.profile !== undefined ? patch.profile : fresh.profile
+            const nextModel = patch.model !== undefined ? normalizeModelRef(patch.model) : fresh.model
+            const nextReasoning =
+              patch.reasoningEffort !== undefined
+                ? patch.reasoningEffort === null
+                  ? null
+                  : (validReasoningEffort(patch.reasoningEffort) ?? fresh.reasoningEffort)
+                : fresh.reasoningEffort
+            const nextSettings =
+              patch.settings !== undefined ? normalizeBotSettings(patch.settings, fresh.settings) : fresh.settings
+
+            // Write AGENTS.md atomically BEFORE mutating SQLite; a failed write aborts the update.
+            const agentsMd = renderAgentsMdForRecord(fresh, store, {
+              name: nextName,
+              profile: nextProfile,
+              model: nextModel,
+            })
+            await writeCanonicalAgentsMd(fresh.id, agentsMd)
+            if (closed || !db) throw new Error('Bots service has shut down.')
+            const saved = store.updateBot(botId, {
+              name: nextName,
+              profile: nextProfile,
+              model: nextModel,
+              reasoningEffort: nextReasoning,
+              settings: nextSettings,
+              updatedAt: now(),
+            })
+            return { updated: saved, previousName: fresh.name }
+          })
+        : (() => {
+            const nextReasoning =
+              patch.reasoningEffort !== undefined
+                ? patch.reasoningEffort === null
+                  ? null
+                  : (validReasoningEffort(patch.reasoningEffort) ?? initial.reasoningEffort)
+                : initial.reasoningEffort
+            const nextSettings =
+              patch.settings !== undefined ? normalizeBotSettings(patch.settings, initial.settings) : initial.settings
+            const saved = store.updateBot(botId, {
+              reasoningEffort: nextReasoning,
+              settings: nextSettings,
+              updatedAt: now(),
+            })
+            return { updated: saved, previousName: initial.name }
+          })()
       if (!updated) throw new Error('That bot no longer exists.')
+
+      if (updated.name !== previousName && !closed && db) {
+        for (const child of store.listChildBots(updated.id)) {
+          if (closed || !db) break
+          await syncBotAgentsMd(child, store)
+        }
+      }
 
       const live = resolvedLive.get(botId)
       if (live && !live.disposed) {
         live.botName = updated.name
         if (needsAgentsMdRewrite) {
           live.handle.setContextFiles?.([botAgentsMdPath(updated.id)])
-        }
-        if (patch.name !== undefined || patch.profile !== undefined) {
-          live.handle.setPersonaPrompt?.(
-            buildPersonaPromptForRecord(updated, activePromptContextFor(live.activeOrigin, live.activeChain)),
-          )
         }
         if (!live.transcript.busy && !live.compacting) {
           if (patch.model !== undefined) {
@@ -2259,11 +2371,22 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       const existing = store.getBot(botId)
       if (!existing) return
       const homeDir = botHomeDir(botId)
+      const childIds = store.listChildBots(botId).map((child) => child.id)
       abortAllExtractionsForBot(botId)
       await disposeLiveSession(botId)
       communicationGuard.reset(botId)
-      await fs.rm(homeDir, { recursive: true, force: true })
-      store.deleteBot(botId)
+      await withAgentsMdLock(botId, async () => {
+        if (closed || !db) return
+        await fs.rm(homeDir, { recursive: true, force: true })
+        if (!closed && db) store.deleteBot(botId)
+      })
+      if (!closed && db) {
+        for (const childId of childIds) {
+          if (closed || !db) break
+          const child = store.getBot(childId)
+          if (child) await syncBotAgentsMd(child, store)
+        }
+      }
       broadcastList()
     },
 
@@ -2449,27 +2572,25 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         }
       }
 
-      const agentsMd = renderBotAgentsMd({
-        id: current.id,
-        name: current.name,
-        createdAt: current.createdAt,
-        profile: current.profile,
-        homeDir: botHomeDir(current.id),
-        parentBotId: current.parentBotId,
-        model: normalized,
+      await withAgentsMdLock(botId, async () => {
+        if (closed || !db) throw new Error('Bots service has shut down.')
+        const fresh = store.getBot(botId)
+        if (!fresh) throw new Error('That bot no longer exists.')
+
+        const agentsMd = renderAgentsMdForRecord(fresh, store, { model: normalized })
+        await writeCanonicalAgentsMd(fresh.id, agentsMd)
+        if (closed || !db) throw new Error('Bots service has shut down.')
+        store.updateBot(botId, { model: normalized, updatedAt: now() })
       })
-      await writeCanonicalAgentsMd(current.id, agentsMd)
 
       const live = resolvedLive.get(botId)
       if (live && !live.disposed) {
-        live.handle.setContextFiles?.([botAgentsMdPath(current.id)])
+        live.handle.setContextFiles?.([botAgentsMdPath(botId)])
         if (!live.transcript.busy && !live.compacting) {
           if (normalized) await live.handle.setModel(normalized.provider, normalized.id)
           else await live.handle.syncModel(aiSettings?.defaultModel ?? null)
         }
       }
-
-      store.updateBot(botId, { model: normalized, updatedAt: now() })
       broadcastList()
       return buildBotDetail(botId)
     },
@@ -2567,8 +2688,14 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     },
   }
 
+  const startupRefresh = refreshAllAgentsMd().catch((error: unknown) => {
+    log.warn('startup AGENTS.md refresh failed', { error })
+  })
+
   return {
     api,
+    ready: startupRefresh,
+    refreshAgentsMd: () => startupRefresh.then(() => refreshAllAgentsMd()),
     async syncSettings(ai: AiSettings) {
       aiSettings = ai
       if (closed) return

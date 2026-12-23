@@ -184,6 +184,11 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     expect(agentsMd).toContain(botHome)
     expect(agentsMd).toContain('\n\n## Profile\n\nAssist across all projects.')
     expect(agentsMd).toContain('\n\n## Chat history\n\nYour conversation history is stored in the `chat-history.jsonl` file in your home folder.')
+    expect(agentsMd).toContain('\n\n## Conversation history and rules\n\n')
+    expect(agentsMd).toContain('\n\n## Attachments\n\n')
+    expect(agentsMd).toContain('\n\n## Bot-to-bot messaging\n\n')
+    expect(agentsMd).toContain('\n\n## Sub-bots and monitoring\n\n')
+    expect(agentsMd).toContain('\n\n## OpenGit tools\n\n')
     expect(agentsMd.toLowerCase()).not.toContain('sqlite')
     expect(agentsMd).not.toContain('\nprofile:')
     expect(existsSync(path.join(botHome, 'pi'))).toBe(false)
@@ -257,6 +262,11 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     expect(initialAgentsMd).toContain(botHome)
     expect(initialAgentsMd).toContain('\n\n## Profile\n\nBe concise and focus on SQLite internals.')
     expect(initialAgentsMd).toContain('\n\n## Chat history\n\nYour conversation history is stored in the `chat-history.jsonl` file in your home folder.')
+    expect(initialAgentsMd).toContain('\n\n## Conversation history and rules\n\n')
+    expect(initialAgentsMd).toContain('\n\n## Attachments\n\n')
+    expect(initialAgentsMd).toContain('\n\n## Bot-to-bot messaging\n\n')
+    expect(initialAgentsMd).toContain('\n\n## Sub-bots and monitoring\n\n')
+    expect(initialAgentsMd).toContain('\n\n## OpenGit tools\n\n')
     expect(parseBotAgentsMd(initialAgentsMd)).toMatchObject({
       id: botId,
       name: 'SQLite Expert',
@@ -277,11 +287,9 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     expect(firstSystem.split(`Your dedicated home folder is ${botHome}.`)).toHaveLength(2)
     expect(firstSystem.split('Be concise and focus on SQLite internals.')).toHaveLength(2)
     expect(firstSystem.split('chat-history.jsonl')).toHaveLength(2)
-    const firstPersona = /<bot_persona>([\s\S]*?)<\/bot_persona>/.exec(firstSystem)
-    expect(firstPersona).not.toBeNull()
-    expect(firstPersona![1]).not.toContain('You are "SQLite Expert"')
-    expect(firstPersona![1]).not.toContain('Be concise and focus on SQLite internals.')
-    expect(firstPersona![1]).not.toContain('chat-history.jsonl')
+    expect(firstSystem.split('## OpenGit tools')).toHaveLength(2)
+    // No dynamic rules or bot/system origin on this turn -> <bot_persona> is omitted.
+    expect(/<bot_persona>([\s\S]*?)<\/bot_persona>/.exec(firstSystem)).toBeNull()
 
     expect(existsSync(path.join(botHome, 'pi'))).toBe(false)
     expect(existsSync(chatHistoryPath)).toBe(true)
@@ -330,14 +338,29 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     expect(await row.textContent()).toContain('DB Guide')
     expect(await row.textContent()).toContain('WAL keeps readers and writers smooth.')
 
-    // 5. Restart the app -> transcript + quote survive, and sending a message continues the same .jsonl session.
+    // 5. Simulate an outdated AGENTS.md (pre-update format) and restart the app -> startup sweep refreshes AGENTS.md,
+    //    transcript + quote survive, and sending a message continues the same .jsonl session.
     await app.close()
     app = null
     await releaseDataFolder(userDataDir)
+    await fs.writeFile(agentsMdPath, '---\nid: stale\nname: Stale\ncreated: 2026-01-01\n---\n\nStale pre-update AGENTS.md\n', 'utf8')
 
     app = await launchApp({ openPath: fixture.dir, userDataDir })
     page = app.page
     await page.getByTestId('repo-view').waitFor()
+
+    // Startup sweep refreshes AGENTS.md even before the Bots pane is opened.
+    await expect
+      .poll(async () => await fs.readFile(agentsMdPath, 'utf8'))
+      .toContain('## OpenGit tools')
+    const refreshedOnStartup = await fs.readFile(agentsMdPath, 'utf8')
+    expect(refreshedOnStartup).toContain('You are "DB Guide", a persistent AI assistant inside opengit.')
+    expect(refreshedOnStartup).toContain('\n\n## Profile\n\nUpdated SQLite profile.')
+    expect(refreshedOnStartup).toContain('\n\n## Conversation history and rules\n\n')
+    expect(refreshedOnStartup).toContain('\n\n## Attachments\n\n')
+    expect(refreshedOnStartup).toContain('\n\n## Bot-to-bot messaging\n\n')
+    expect(refreshedOnStartup).toContain('\n\n## Sub-bots and monitoring\n\n')
+
     await page.getByTestId('toolbar-bots').click()
     await page.getByTestId('bot-row').filter({ hasText: 'DB Guide' }).click()
 
@@ -356,6 +379,7 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     const restartReq = endpoint.requests.at(-1)!
     expect(restartReq.messages.some((m) => m.text.includes('First hello'))).toBe(true)
     expect(restartReq.system).toContain('Updated SQLite profile.')
+    expect(restartReq.system).toContain('## OpenGit tools')
 
     // 6. Remove chat-history.jsonl and restart -> DB transcript survives, next prompt recreates chat-history.jsonl under same bot ID.
     await app.close()
@@ -1693,7 +1717,7 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     await page.getByTestId('bot-row').filter({ hasText: 'Legacy Guide' }).click()
     await page.getByTestId('bot-message-assistant').filter({ hasText: 'Stored LEGACY_MEMORY_TOKEN_77.' }).waitFor()
 
-    // Opening the legacy bot lazily migrated AGENTS.md + chat-history.jsonl.
+    // Startup refreshed AGENTS.md and opening the legacy bot lazily migrated chat-history.jsonl.
     const entries = await fs.readdir(homeDir)
     expect(entries).toContain('AGENTS.md')
     expect(entries).not.toContain('agents.md')

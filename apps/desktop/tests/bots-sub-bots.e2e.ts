@@ -219,6 +219,8 @@ describe('Bots: sub-bots and monitoring', () => {
 
     const agentsMd = await fs.readFile(path.join(botsDir, childId!, 'AGENTS.md'), 'utf8')
     expect(agentsMd).toContain('\n\n## Profile\n\nWrite concise release summaries.')
+    expect(agentsMd).toContain('\n\n## Sub-bots and monitoring\n\n')
+    expect(agentsMd).toContain(`You are a sub-bot of "Lead Bot" (id: ${parentId}).`)
     expect(parseBotAgentsMd(agentsMd)).toMatchObject({
       id: childId,
       name: 'Docs Worker',

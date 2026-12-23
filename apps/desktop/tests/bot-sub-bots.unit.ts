@@ -361,6 +361,7 @@ describe('Schema v4 parentage migration and AGENTS.md parent frontmatter', () =>
       parentBotId: null,
     })
     expect(topLevel).not.toContain('parent:')
+    expect(topLevel).not.toContain('You are a sub-bot')
     const parsedTop = parseBotAgentsMd(topLevel)
     expect('parentBotId' in parsedTop).toBe(false)
 
@@ -370,9 +371,11 @@ describe('Schema v4 parentage migration and AGENTS.md parent frontmatter', () =>
       createdAt: Date.UTC(2026, 11, 20),
       profile: 'Do work.',
       parentBotId: 'root-1',
+      parentBotName: 'Root',
       model: { provider: 'standin', id: 'alt-model' },
     })
     expect(child).toContain('parent: root-1')
+    expect(child).toContain('\n\nYou are a sub-bot of "Root" (id: root-1).')
     expect(parseBotAgentsMd(child)).toEqual({
       id: 'child-1',
       name: 'Worker',
@@ -381,6 +384,17 @@ describe('Schema v4 parentage migration and AGENTS.md parent frontmatter', () =>
       model: { provider: 'standin', id: 'alt-model' },
       profile: 'Do work.',
     })
+
+    const childWithoutParentName = renderBotAgentsMd({
+      id: 'child-2',
+      name: 'Fallback Worker',
+      createdAt: Date.UTC(2026, 11, 20),
+      profile: 'Fallback.',
+      parentBotId: 'root-1',
+      maxSubBotDepth: 3,
+    })
+    expect(childWithoutParentName).toContain('max creation depth 3 levels')
+    expect(childWithoutParentName).toContain('\n\nYou are a sub-bot (parent id: root-1).')
   })
 })
 
@@ -538,17 +552,27 @@ describe('Pure sub-bot parentage, depth cap, descendant access, and system-guard
     expect(summary).toContain('Sub-bot "Helper" (c1) finished its run.')
     expect(summary).toContain('All checks passed.')
 
+    const childAgentsMd = renderBotAgentsMd({
+      id: 'c1',
+      name: 'Helper',
+      createdAt: Date.UTC(2026, 11, 20),
+      profile: '',
+      parentBotId: 'p1',
+      parentBotName: 'Lead',
+    })
+    expect(childAgentsMd).toContain('## Sub-bots and monitoring')
+    expect(childAgentsMd).toContain('create_bot')
+    expect(childAgentsMd).not.toMatch(/approval required|approval-gated/i)
+    expect(childAgentsMd).toContain('You are a sub-bot of "Lead" (id: p1).')
+    expect(childAgentsMd).not.toContain('Your child bots:')
+    expect(childAgentsMd).not.toContain('Available peer bots:')
+
     const prompt = renderBotPersonaPrompt({
-      parentBot: { id: 'p1', name: 'Lead' },
       activeSystemOrigin: { source: 'sub-bot-settle', label: 'Sub-bot Helper', hops: 2, maxHops: 5 },
     })
-    expect(prompt).toContain('## Sub-bots and monitoring')
-    expect(prompt).toContain('create_bot')
-    expect(prompt).not.toMatch(/approval required|approval-gated/i)
-    expect(prompt).toContain('You are a sub-bot of "Lead" (id: p1).')
-    expect(prompt).not.toContain('Your child bots:')
-    expect(prompt).not.toContain('Available peer bots:')
     expect(prompt).toContain('## Active turn: system notification')
+    expect(prompt).not.toContain('## Sub-bots and monitoring')
+    expect(prompt).not.toContain('You are a sub-bot of')
     expect(prompt).not.toContain('Active turn: replying to a bot-origin message')
   })
 
@@ -922,7 +946,9 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
 
     const fake = createFakeBotBackend({
       onPrompt: async ({ sessionId, message, personaPrompt, emit, callTool }) => {
-        capturedPrompts[sessionId] = personaPrompt
+        if (!(sessionId in capturedPrompts)) {
+          capturedPrompts[sessionId] = personaPrompt
+        }
         if (message === 'RUN_SCOPES_ROOT') {
           results.children = await callTool('list_bots', {})
           results.descendants = await callTool('list_bots', { scope: 'descendants' })
@@ -967,7 +993,7 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
 
     // Give peerB a last message and unread count so snapshot fields are verified.
     await manager.api.prompt(peerB.id, 'Hello Beta')
-    await waitFor(() => capturedPrompts[peerB.id], (val) => Boolean(val))
+    await waitFor(() => peerB.id in capturedPrompts, (val) => val)
 
     await manager.api.prompt(rootA.id, 'RUN_SCOPES_ROOT')
     await waitFor(() => results.invalid, (val) => Boolean(val))
@@ -982,16 +1008,20 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
     // Zero approval prompts.
     expect(events.filter((e) => e.event.type === 'approval')).toHaveLength(0)
 
-    // Persona prompts omit dynamic peer and child lists, while keeping the parent note on sub-bots.
-    expect(capturedPrompts[rootA.id]).toContain("list_bots")
-    expect(capturedPrompts[rootA.id]).not.toContain('Available peer bots:')
-    expect(capturedPrompts[rootA.id]).not.toContain('Your child bots:')
-    expect(capturedPrompts[rootA.id]).not.toContain(peerB.id)
-    expect(capturedPrompts[rootA.id]).not.toContain(childA.id)
-    expect(capturedPrompts[childA.id]).toContain(`You are a sub-bot of "Alpha Lead" (id: ${rootA.id}).`)
-    expect(capturedPrompts[childA.id]).not.toContain('Available peer bots:')
-    expect(capturedPrompts[childA.id]).not.toContain('Your child bots:')
-    expect(capturedPrompts[childA.id]).not.toContain(grandA.id)
+    // Persona prompts carry no static guidance or dynamic peer/child lists; AGENTS.md carries list_bots guidance and sub-bot parent note.
+    expect(capturedPrompts[rootA.id]).toBe('')
+    expect(capturedPrompts[childA.id]).toBe('')
+    const rootAgentsMd = await fs.readFile(path.join(dataDir, 'bots', rootA.id, 'AGENTS.md'), 'utf8')
+    const childAgentsMd = await fs.readFile(path.join(dataDir, 'bots', childA.id, 'AGENTS.md'), 'utf8')
+    expect(rootAgentsMd).toContain('list_bots')
+    expect(rootAgentsMd).not.toContain('Available peer bots:')
+    expect(rootAgentsMd).not.toContain('Your child bots:')
+    expect(rootAgentsMd).not.toContain(peerB.id)
+    expect(rootAgentsMd).not.toContain(childA.id)
+    expect(childAgentsMd).toContain(`You are a sub-bot of "Alpha Lead" (id: ${rootA.id}).`)
+    expect(childAgentsMd).not.toContain('Available peer bots:')
+    expect(childAgentsMd).not.toContain('Your child bots:')
+    expect(childAgentsMd).not.toContain(grandA.id)
 
     // Top-level scopes.
     expect(results.children.isError).toBe(false)

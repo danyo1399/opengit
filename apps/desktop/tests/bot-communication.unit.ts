@@ -7,6 +7,7 @@ import {
   formatOriginPrompt,
   parseMessageChain,
   parseMessageOrigin,
+  renderBotAgentsMd,
   renderBotPersonaPrompt,
 } from '../src/shared/bots'
 import { BotCompletionTracker } from '../src/shared/notifications'
@@ -338,14 +339,24 @@ describe('Shared origin, chain, persona, and completion tracker helpers', () => 
     expect(next.items[0]).toMatchObject({ kind: 'user', origin: botOrigin, chain })
   })
 
-  it('includes bot-to-bot messaging guidance pointing to list_bots and strict reply discipline on active bot turns', () => {
+  it('includes bot-to-bot messaging guidance pointing to list_bots in AGENTS.md and strict reply discipline in active bot-turn persona prompts', () => {
+    const agentsMd = renderBotAgentsMd({
+      id: 'comm-1',
+      name: 'Comm Bot',
+      createdAt: Date.UTC(2026, 11, 20),
+      profile: '',
+    })
+    expect(agentsMd).toContain('## Bot-to-bot messaging')
+    expect(agentsMd).toContain('message_bot')
+    expect(agentsMd).toContain('list_bots')
+    expect(agentsMd).toContain("scope: 'peers'")
+    expect(agentsMd).toContain("scope: 'all'")
+    expect(agentsMd).not.toContain('Available peer bots:')
+    expect(agentsMd).not.toContain('Active turn: replying to a bot-origin message')
+
     const basePrompt = renderBotPersonaPrompt()
-    expect(basePrompt).toContain('## Bot-to-bot messaging')
-    expect(basePrompt).toContain('message_bot')
-    expect(basePrompt).toContain("list_bots")
-    expect(basePrompt).toContain("scope: 'peers'")
-    expect(basePrompt).toContain("scope: 'all'")
-    expect(basePrompt).not.toContain('Available peer bots:')
+    expect(basePrompt).toBe('')
+    expect(basePrompt).not.toContain('## Bot-to-bot messaging')
     expect(basePrompt).not.toContain('Active turn: replying to a bot-origin message')
 
     const msgTool = createMessageBotTool({
@@ -359,6 +370,7 @@ describe('Shared origin, chain, persona, and completion tracker helpers', () => 
     expect(replyPrompt).toContain('## Active turn: replying to a bot-origin message')
     expect(replyPrompt).toContain('hop 1 of 5')
     expect(replyPrompt).toContain('Answer once directly')
+    expect(replyPrompt).not.toContain('## Bot-to-bot messaging')
   })
 
   it('tracks bot completions with origin and ignores aborted runs', () => {
