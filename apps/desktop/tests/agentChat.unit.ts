@@ -433,11 +433,14 @@ describe('tool calls of agent chat', () => {
     expect(toolInput('read', { path: 'src/a.ts' }, 'src/a.ts')).toBeUndefined()
 
     // Tools whose concise summary truncates or omits arguments preserve full text.
-    const longMemory = 'Remember '.repeat(30).trim()
-    expect(toolInput('remember', { kind: 'preference', content: longMemory }, toolSummary('remember', { kind: 'preference', content: longMemory }))).toBe(
-      `[preference] ${longMemory}`,
-    )
-    expect(toolInput('remember', { kind: 'fact', content: 'Short fact' }, '[fact] Short fact')).toBeUndefined()
+    const longRule = 'Always '.repeat(30).trim()
+    expect(toolInput('add_rule', { content: longRule }, toolSummary('add_rule', { content: longRule }))).toBe(longRule)
+    expect(toolInput('add_rule', { content: 'Short rule' }, 'Short rule')).toBeUndefined()
+    expect(toolSummary('list_rules', { query: 'pnpm' })).toBe('pnpm')
+    expect(toolSummary('list_rules', {})).toBe('recent')
+    expect(toolSummary('remove_rule', { id: 3 })).toBe('#3')
+    expect(toolInput('list_rules', { query: 'pnpm' }, 'pnpm')).toBeUndefined()
+    expect(toolInput('remove_rule', { id: 3 }, '#3')).toBeUndefined()
 
     const longBotMsg = 'Line one\n' + 'detail '.repeat(30).trim()
     expect(toolInput('message_bot', { botId: 'helper-1', text: longBotMsg }, toolSummary('message_bot', { botId: 'helper-1', text: longBotMsg }))).toBe(

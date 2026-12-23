@@ -150,6 +150,7 @@ import type {
   BotDetail,
   BotListInfo,
   BotPromptOptions,
+  BotRuleItem,
   BotSummary,
   CreateBotInput,
   UpdateBotInput,
@@ -964,6 +965,10 @@ export interface BotsApi {
   getAttachment(botId: string, attachmentId: string): Promise<BotAttachmentRecord | null>
   /** Permanently delete a bot attachment (DB row, FTS row, and stored file). Message history stays intact. */
   deleteAttachment(botId: string, attachmentId: string): Promise<boolean>
+  /** List all saved rules for a bot ordered most-recently-used / updated first. */
+  listRules(botId: string): Promise<BotRuleItem[]>
+  /** Permanently delete a saved rule for a bot (DB row and FTS row). */
+  deleteRule(botId: string, ruleId: number): Promise<boolean>
 }
 
 /** Built-in static + SSE live-reload HTTP server per (repository worktree, root folder), bound strictly to `127.0.0.1`. */

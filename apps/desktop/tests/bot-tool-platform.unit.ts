@@ -354,9 +354,28 @@ describe('BotToolRegistry registration, metadata, and policy evaluation', () => 
     expect(registry.names({ category: 'retrieval' })).toEqual([
       'bot_search_history',
       'bot_read_message',
-      'remember',
-      'recall_memories',
+      'add_rule',
+      'list_rules',
+      'remove_rule',
     ])
+    expect(registry.get('add_rule')).toMatchObject({
+      category: 'retrieval',
+      approval: 'none',
+      mutating: false,
+      readOnlySafe: true,
+    })
+    expect(registry.get('list_rules')).toMatchObject({
+      category: 'retrieval',
+      approval: 'none',
+      mutating: false,
+      readOnlySafe: true,
+    })
+    expect(registry.get('remove_rule')).toMatchObject({
+      category: 'retrieval',
+      approval: 'none',
+      mutating: true,
+      readOnlySafe: false,
+    })
     expect(registry.get('create_issue')).toMatchObject({
       category: 'opengit-action',
       approval: 'none',
@@ -402,8 +421,9 @@ describe('BotToolRegistry registration, metadata, and policy evaluation', () => 
         'write',
         'bot_search_history',
         'bot_read_message',
-        'remember',
-        'recall_memories',
+        'add_rule',
+        'list_rules',
+        'remove_rule',
         'git_status',
         'create_issue',
         'message_bot',
@@ -420,13 +440,14 @@ describe('BotToolRegistry registration, metadata, and policy evaluation', () => 
         'ls',
         'bot_search_history',
         'bot_read_message',
-        'remember',
-        'recall_memories',
+        'add_rule',
+        'list_rules',
         'git_status',
         'message_bot',
         'bot_status',
       ]),
     )
+    expect(toolSet.readOnlyTools).not.toContain('remove_rule')
     expect(toolSet.readOnlyTools).not.toContain('bash')
     expect(toolSet.readOnlyTools).not.toContain('powershell')
     expect(toolSet.readOnlyTools).not.toContain('write')
@@ -841,7 +862,7 @@ describe('Persisted per-bot approvals, BotToolContext, and audit logging', () =>
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(8)
+    expect(BOTS_SCHEMA_VERSION).toBe(9)
 
     const verifyCols = new DatabaseSync(dbPath) as unknown as {
       prepare(sql: string): { all(): Array<{ name: string }> }
@@ -1266,5 +1287,82 @@ describe('Persisted per-bot approvals, BotToolContext, and audit logging', () =>
     const toolSet = registry.buildSessionToolSet({ botId: 'bot-1', botName: 'Helper', homeDir: '/tmp/bot' })
     expect(toolSet.activeTools).toContain('update_issue')
     expect(toolSet.readOnlyTools).not.toContain('update_issue')
+  })
+
+  it('handles add_rule, list_rules (retaining #id without kind), and bot-scoped remove_rule', async () => {
+    const dir = await makeTempDir()
+    const db = openBotsDb(path.join(dir, 'bots.sqlite'))
+    closeables.push(() => db.close())
+    for (const id of ['bot-a', 'bot-b']) {
+      db.insertBot({
+        id,
+        name: id,
+        parentBotId: null,
+        createdAt: 1000,
+        updatedAt: 1000,
+        profile: '',
+        model: null,
+        reasoningEffort: null,
+        settings: { showThinkingAndTools: false },
+        piSessionFile: null,
+        greeted: false,
+        lastMessage: null,
+        lastMessageAt: null,
+        unread: 0,
+      })
+    }
+
+    const changed: string[] = []
+    const registry = new BotToolRegistry()
+    registerRetrievalBotTools(registry, {
+      getDb: () => db,
+      onRulesChanged: (botId) => changed.push(botId),
+    })
+
+    const ctxA = { botId: 'bot-a', homeDir: dir }
+    const toolsA = registry.buildSessionToolSet(ctxA).customTools
+    const addA = toolsA.find((t) => t.name === 'add_rule')!
+    const listA = toolsA.find((t) => t.name === 'list_rules')!
+    const removeA = toolsA.find((t) => t.name === 'remove_rule')!
+
+    const addB = registry.buildSessionToolSet({ botId: 'bot-b', homeDir: dir }).customTools.find((t) => t.name === 'add_rule')!
+
+    // Parameter schemas omit kind.
+    expect((registry.get('add_rule') as { tool: BotTool }).tool.parameters).not.toHaveProperty('properties.kind')
+    expect((registry.get('list_rules') as { tool: BotTool }).tool.parameters).not.toHaveProperty('properties.kind')
+
+    const added1 = await addA.execute({ content: 'Prefer pnpm' })
+    expect(added1.text).toMatch(/^Saved rule #\d+: Prefer pnpm$/)
+    const rule1Id = (added1.details as { rule: { id: number } }).rule.id
+
+    const addedB = await addB.execute({ content: 'Bot B private rule' })
+    const ruleBId = (addedB.details as { rule: { id: number } }).rule.id
+
+    const listed = await listA.execute({ query: 'pnpm', limit: 10 })
+    expect(listed.text).toContain(`#${rule1Id} Prefer pnpm`)
+    expect(listed.text).not.toContain('[fact]')
+    expect(listed.text).not.toContain('[preference]')
+
+    // Cross-bot and missing IDs return isError: true.
+    const crossRes = await removeA.execute({ id: ruleBId })
+    expect(crossRes.details).toMatchObject({ removed: false, id: ruleBId })
+    expect(crossRes.text).toContain(`Rule #${ruleBId} was not found`)
+    expect(crossRes.isError).toBe(true)
+
+    const invalidRes = await removeA.execute({ id: 0 })
+    expect(invalidRes.isError).toBe(true)
+
+    // Own rule deletes cleanly and returns exact message format.
+    const removeRes = await removeA.execute({ id: rule1Id })
+    expect(removeRes.text).toBe(`Removed rule #${rule1Id}: Prefer pnpm`)
+    expect(removeRes.isError).toBeUndefined()
+    expect(db.listRules('bot-a')).toEqual([])
+    expect(db.listRules('bot-b')).toHaveLength(1)
+    expect(changed).toEqual(['bot-a', 'bot-b', 'bot-a'])
+    expect(() => db.verifyFtsIntegrity()).not.toThrow()
+
+    // remove_rule triggers mutating activity log entry via BotToolRegistry.
+    const auditCalls = activityLog('bot')
+    expect(auditCalls.some((e) => e.label.includes('Remove rule') && e.ok)).toBe(true)
   })
 })

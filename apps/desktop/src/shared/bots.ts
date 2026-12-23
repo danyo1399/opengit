@@ -359,13 +359,9 @@ export interface BotCompactionResult {
   estimatedTokensAfter?: number
 }
 
-export type BotMemoryKind = 'fact' | 'preference' | 'decision' | 'entity'
-export const BOT_MEMORY_KINDS: readonly BotMemoryKind[] = ['fact', 'preference', 'decision', 'entity']
-
-export interface BotMemoryItem {
+export interface BotRuleItem {
   id: number
   botId: string
-  kind: BotMemoryKind
   content: string
   sourceMessageId: number | null
   createdAt: number
@@ -373,8 +369,7 @@ export interface BotMemoryItem {
   lastUsedAt: number | null
 }
 
-export interface BotPromptMemory {
-  kind: BotMemoryKind
+export interface BotPromptRule {
   content: string
 }
 
@@ -385,20 +380,15 @@ export const DEFAULT_BOT_RESUME_COMPACT_MIN_TOKENS = 100_000
 export const DEFAULT_BOT_PROACTIVE_IDLE_COMPACT = true
 export const DEFAULT_BOT_SHOW_THINKING_AND_TOOLS = false
 export const BOT_RESUME_COMPACTION_INSTRUCTIONS =
-  'Preserve durable user facts, preferences, decisions, constraints, and standing rules in the summary so the resumed conversation retains key context without re-sending older turns.'
-export const BOT_MEMORY_MAX_PER_BOT = 500
-export const BOT_MEMORY_PROMPT_MAX_ITEMS = 50
-export const BOT_MEMORY_PROMPT_MAX_TOKENS = 2_000
+  'Preserve durable rules — user preferences, standing instructions, decisions, constraints, and recurring names or entities — in the summary so the resumed conversation retains key context without re-sending older turns.'
+export const BOT_RULE_MAX_PER_BOT = 500
+export const BOT_RULE_PROMPT_MAX_ITEMS = 50
+export const BOT_RULE_PROMPT_MAX_TOKENS = 2_000
 export const DEFAULT_BOT_MESSAGE_MAX_HOPS = 5
 export const DEFAULT_BOT_MAX_SUB_BOT_DEPTH = 2
 export const DEFAULT_BOT_HOURLY_CALL_BUDGET = 30
 export const DEFAULT_BOT_HOURLY_TOKEN_BUDGET = 100_000
 export const DEFAULT_BOT_BUDGET_WINDOW_MS = 60 * 60 * 1_000
-
-export function validBotMemoryKind(value: unknown): BotMemoryKind {
-  if (value === 'preference' || value === 'decision' || value === 'entity') return value
-  return 'fact'
-}
 
 export function defaultBotSettings(): BotSettings {
   return {
@@ -515,6 +505,8 @@ export interface BotDetail {
   models: AgentModelInfo[]
   /** Stored attachment metadata for this bot (used to resolve live vs deleted chips and populate the attachments view). */
   attachments?: BotAttachmentRecord[]
+  /** Saved rules for this bot (ordered most-recently-used / updated first). */
+  rules?: BotRuleItem[]
 }
 
 export interface CreateBotInput {
@@ -689,26 +681,26 @@ export function estimatePromptTokens(text: string): number {
 }
 
 /**
- * Render the `## Long-term memory` persona section from pre-ordered memories,
+ * Render the `## Rules` persona section from pre-ordered rules,
  * capped by both item count (default 50) and token budget (default 2,000 tokens).
  */
-export function renderBotMemorySection(
-  memories: readonly BotPromptMemory[],
+export function renderBotRulesSection(
+  rules: readonly BotPromptRule[],
   options: { maxItems?: number; maxTokens?: number } = {},
 ): string {
-  const maxItems = Math.max(0, options.maxItems ?? BOT_MEMORY_PROMPT_MAX_ITEMS)
-  const maxTokens = Math.max(0, options.maxTokens ?? BOT_MEMORY_PROMPT_MAX_TOKENS)
-  if (memories.length === 0 || maxItems === 0 || maxTokens === 0) return ''
+  const maxItems = Math.max(0, options.maxItems ?? BOT_RULE_PROMPT_MAX_ITEMS)
+  const maxTokens = Math.max(0, options.maxTokens ?? BOT_RULE_PROMPT_MAX_TOKENS)
+  if (rules.length === 0 || maxItems === 0 || maxTokens === 0) return ''
 
-  const header = '## Long-term memory'
+  const header = '## Rules'
   let usedTokens = estimatePromptTokens(`${header}\n`)
   const lines: string[] = []
 
-  for (const memory of memories) {
+  for (const rule of rules) {
     if (lines.length >= maxItems) break
-    const text = memory.content.replace(/\s+/g, ' ').trim()
+    const text = rule.content.replace(/\s+/g, ' ').trim()
     if (!text) continue
-    const line = `- [${validBotMemoryKind(memory.kind)}] ${text}`
+    const line = `- ${text}`
     const lineTokens = estimatePromptTokens(`${line}\n`)
     if (usedTokens + lineTokens > maxTokens) {
       if (lines.length === 0) {
@@ -728,12 +720,12 @@ export function renderBotMemorySection(
 }
 
 /**
- * Render app-level tool, messaging, sub-bot, active-turn origin, and long-term memory guidance
+ * Render app-level tool, messaging, sub-bot, active-turn origin, and rules guidance
  * for a bot session. Identity, home folder, profile, and chat-history location live solely in `AGENTS.md`.
  */
 export function renderBotPersonaPrompt(
   bot: {
-    memories?: readonly BotPromptMemory[]
+    rules?: readonly BotPromptRule[]
     peerBots?: ReadonlyArray<{ id: string; name: string }>
     parentBot?: { id: string; name: string }
     childBots?: ReadonlyArray<{ id: string; name: string }>
@@ -745,9 +737,9 @@ export function renderBotPersonaPrompt(
   const sections: string[] = []
   sections.push(
     [
-      '## Conversation history and memory',
+      '## Conversation history and rules',
       '- Older conversation turns may be summarized to keep your active context compact. When you need exact wording, earlier decisions, or details from before the summary, use `bot_search_history` to find relevant messages and stored attachments, and `bot_read_message` to read a specific message in full.',
-      '- Save durable details as they come up using `remember` (user preferences, project decisions, recurring names or entities, and standing rules). Use `recall_memories` to search your saved memories when needed.',
+      '- Save durable rules as they come up using `add_rule` — user preferences and standing instructions, project decisions, recurring names or entities — so they carry across future sessions. Your current rules are listed under `## Rules`; use `list_rules` to search all saved rules and `remove_rule` to delete a rule that is outdated or that the user asks you to forget.',
     ].join('\n'),
   )
   sections.push(
@@ -823,9 +815,9 @@ export function renderBotPersonaPrompt(
       ].join('\n'),
     )
   }
-  const memorySection = bot.memories?.length ? renderBotMemorySection(bot.memories) : ''
-  if (memorySection) {
-    sections.push(memorySection)
+  const rulesSection = bot.rules?.length ? renderBotRulesSection(bot.rules) : ''
+  if (rulesSection) {
+    sections.push(rulesSection)
   }
   return sections.join('\n\n')
 }

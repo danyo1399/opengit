@@ -20,6 +20,8 @@ const botsApiMock = {
   listAttachments: vi.fn(),
   getAttachment: vi.fn(),
   deleteAttachment: vi.fn(),
+  listRules: vi.fn(),
+  deleteRule: vi.fn(),
 }
 
 vi.mock('@renderer/api/client', () => ({
@@ -291,5 +293,48 @@ describe('botStore', () => {
     const transcript = useBots.getState().transcripts[bot.id]
     expect(transcript.queued).toBeUndefined()
     expect(transcript.items.at(-1)).toMatchObject({ kind: 'user', id: '20', text: 'Steer me' })
+  })
+
+  it('loads, adopts on open, syncs, deletes, and cleans up bot rules', async () => {
+    const bot = makeBot()
+    const rule = {
+      id: 7,
+      botId: bot.id,
+      content: 'Prefer pnpm over npm',
+      sourceMessageId: 12,
+      createdAt: 1000,
+      updatedAt: 2000,
+      lastUsedAt: 3000,
+    }
+    botsApiMock.open.mockResolvedValueOnce({
+      bot,
+      transcript: EMPTY_TRANSCRIPT,
+      model: MODEL,
+      reasoningEffort: 'medium',
+      models: [MODEL],
+      rules: [rule],
+    })
+    await useBots.getState().openBot(bot.id)
+    expect(useBots.getState().rulesByBot[bot.id]).toEqual([rule])
+    expect(useBots.getState().rulesLoadedByBot[bot.id]).toBe(true)
+
+    const updated = { ...rule, id: 8, content: 'Use TypeScript strict mode' }
+    botsApiMock.listRules.mockResolvedValueOnce([updated, rule])
+    expect(await useBots.getState().loadBotRules(bot.id)).toEqual([updated, rule])
+    expect(useBots.getState().rulesByBot[bot.id]).toEqual([updated, rule])
+
+    useBots.getState().syncBotRules({ botId: bot.id, rules: [rule] })
+    expect(useBots.getState().rulesByBot[bot.id]).toEqual([rule])
+
+    botsApiMock.deleteRule.mockResolvedValueOnce(true)
+    expect(await useBots.getState().deleteBotRule(bot.id, rule.id)).toBe(true)
+    expect(botsApiMock.deleteRule).toHaveBeenCalledWith(bot.id, rule.id)
+    expect(useBots.getState().rulesByBot[bot.id]).toEqual([])
+
+    useBots.getState().syncBotRules({ botId: bot.id, rules: [rule] })
+    botsApiMock.delete.mockResolvedValueOnce(undefined)
+    await useBots.getState().deleteBot(bot.id)
+    expect(useBots.getState().rulesByBot[bot.id]).toBeUndefined()
+    expect(useBots.getState().rulesLoadedByBot[bot.id]).toBeUndefined()
   })
 })

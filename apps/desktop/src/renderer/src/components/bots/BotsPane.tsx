@@ -22,6 +22,7 @@ import {
   Pencil,
   Plus,
   Reply,
+  ScrollText,
   Send,
   Settings,
   Square,
@@ -73,6 +74,7 @@ import {
 import { cx } from '@renderer/util/cx'
 import { joinPath } from '@renderer/util/paths'
 import { BotAttachmentsView } from './BotAttachmentsView'
+import { BotRulesView } from './BotRulesView'
 import { confirmDeleteBot, openCompactBotDialog, openCreateBotDialog, openEditBotDialog } from './botDialogs'
 import '../../styles/agentChat.css'
 import '../../styles/bots.css'
@@ -585,6 +587,7 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
   const draft = useBots((state) => state.drafts[bot.id] ?? '')
   const storedAttachments = useBots((state) => state.attachmentsByBot[bot.id])
   const attachmentsLoaded = useBots((state) => Boolean(state.attachmentsLoadedByBot[bot.id]))
+  const storedRuleCount = useBots((state) => state.rulesByBot[bot.id]?.length ?? 0)
   const {
     showList,
     sendPrompt,
@@ -602,7 +605,7 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
 
   const [pinned, setPinned] = useState(true)
   const [highlightedId, setHighlightedId] = useState<string | null>(null)
-  const [showAttachmentsView, setShowAttachmentsView] = useState(false)
+  const [activeSubView, setActiveSubView] = useState<'chat' | 'attachments' | 'rules'>('chat')
   const [pendingJumpMessageId, setPendingJumpMessageId] = useState<string | null>(null)
   const [imagePreview, setImagePreview] = useState<
     | { kind: 'pending'; key: number }
@@ -636,7 +639,7 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
   const storedAttachmentCount = storedAttachments?.length ?? 0
 
   useEffect(() => {
-    setShowAttachmentsView(false)
+    setActiveSubView('chat')
     setImagePreview(null)
     setPendingJumpMessageId(null)
   }, [bot.id])
@@ -700,13 +703,13 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
   }, [draft, pendingQuote, attached.length])
 
   useEffect(() => {
-    if (!pendingJumpMessageId || showAttachmentsView) return
+    if (!pendingJumpMessageId || activeSubView !== 'chat') return
     const frame = requestAnimationFrame(() => {
       jumpToMessage(pendingJumpMessageId)
       setPendingJumpMessageId(null)
     })
     return () => cancelAnimationFrame(frame)
-  }, [pendingJumpMessageId, showAttachmentsView])
+  }, [pendingJumpMessageId, activeSubView])
 
   useEffect(() => {
     requestAnimationFrame(() => inputRef.current?.focus())
@@ -813,8 +816,14 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
       {
         label: storedAttachmentCount > 0 ? `Attachments (${storedAttachmentCount})` : 'Attachments',
         icon: <Paperclip />,
-        checked: showAttachmentsView,
-        onSelect: () => setShowAttachmentsView((prev) => !prev),
+        checked: activeSubView === 'attachments',
+        onSelect: () => setActiveSubView((prev) => (prev === 'attachments' ? 'chat' : 'attachments')),
+      },
+      {
+        label: storedRuleCount > 0 ? `Rules (${storedRuleCount})` : 'Rules',
+        icon: <ScrollText />,
+        checked: activeSubView === 'rules',
+        onSelect: () => setActiveSubView((prev) => (prev === 'rules' ? 'chat' : 'rules')),
       },
       {
         label: !showThinkingAndTools && hiddenCount > 0 ? `Show thinking & tool calls (${hiddenCount})` : 'Show thinking & tool calls',
@@ -887,10 +896,20 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
             label={storedAttachmentCount > 0 ? `Attachments (${storedAttachmentCount})` : 'Attachments'}
             tip={storedAttachmentCount > 0 ? `Attachments (${storedAttachmentCount})` : 'View stored attachments'}
             size="sm"
-            active={showAttachmentsView}
-            aria-pressed={showAttachmentsView}
-            onClick={() => setShowAttachmentsView((prev) => !prev)}
+            active={activeSubView === 'attachments'}
+            aria-pressed={activeSubView === 'attachments'}
+            onClick={() => setActiveSubView((prev) => (prev === 'attachments' ? 'chat' : 'attachments'))}
             data-testid="bot-attachments-toggle"
+          />
+          <IconButton
+            icon={ScrollText}
+            label={storedRuleCount > 0 ? `Rules (${storedRuleCount})` : 'Rules'}
+            tip={storedRuleCount > 0 ? `Rules (${storedRuleCount})` : 'View saved rules'}
+            size="sm"
+            active={activeSubView === 'rules'}
+            aria-pressed={activeSubView === 'rules'}
+            onClick={() => setActiveSubView((prev) => (prev === 'rules' ? 'chat' : 'rules'))}
+            data-testid="bot-rules-toggle"
           />
           <IconButton
             icon={showThinkingAndTools ? Eye : EyeOff}
@@ -997,16 +1016,18 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
         )}
       </div>
 
-      {showAttachmentsView ? (
+      {activeSubView === 'attachments' ? (
         <BotAttachmentsView
           bot={bot}
-          onBack={() => setShowAttachmentsView(false)}
+          onBack={() => setActiveSubView('chat')}
           onJumpToMessage={(messageId) => {
-            setShowAttachmentsView(false)
+            setActiveSubView('chat')
             setPendingJumpMessageId(String(messageId))
           }}
           onPreviewImage={(item) => setImagePreview({ kind: 'message', items: [item], index: 0 })}
         />
+      ) : activeSubView === 'rules' ? (
+        <BotRulesView bot={bot} onBack={() => setActiveSubView('chat')} />
       ) : (
       <div className="og-chat__body">
         <div className="og-chat__transcript-wrap">
@@ -1064,7 +1085,7 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
                 onAnswerApproval={answerApproval}
                 onPreviewImage={openMessageImagePreview}
                 liveAttachmentIds={liveAttachmentIds}
-                onInspectAttachment={() => setShowAttachmentsView(true)}
+                onInspectAttachment={() => setActiveSubView('attachments')}
                 highlightedId={highlightedId}
               />
             ))}
@@ -1113,7 +1134,7 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
                         items={item.attachments}
                         onPreviewImage={openMessageImagePreview}
                         liveAttachmentIds={liveAttachmentIds}
-                        onInspectAttachment={() => setShowAttachmentsView(true)}
+                        onInspectAttachment={() => setActiveSubView('attachments')}
                       />
                     ) : null}
                     {item.text && <div className="og-chat__queued-text selectable">{item.text}</div>}

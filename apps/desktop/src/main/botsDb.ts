@@ -5,7 +5,7 @@
  * `PRAGMA foreign_keys = ON`, falling back to `better-sqlite3` if `node:sqlite`
  * is unavailable in the host runtime.
  *
- * Maintains external-content FTS5 indexes (`bot_messages_fts` and `bot_memory_fts`)
+ * Maintains external-content FTS5 indexes (`bot_messages_fts`, `bot_rules_fts`, and `bot_attachments_fts`)
  * directly in the application write paths without SQLite triggers.
  */
 import { mkdirSync } from 'node:fs'
@@ -22,20 +22,18 @@ import {
   type MessageQuote,
 } from '../shared/agentChat'
 import {
-  BOT_MEMORY_MAX_PER_BOT,
-  BOT_MEMORY_PROMPT_MAX_ITEMS,
+  BOT_RULE_MAX_PER_BOT,
+  BOT_RULE_PROMPT_MAX_ITEMS,
   parseBotSettingsJson,
   parseMessageChain,
   parseMessageOrigin,
   parseMessageQuote,
   serializeBotSettingsJson,
-  validBotMemoryKind,
   type BotAttachmentExtractionStatus,
   type BotAttachmentKind,
   type BotAttachmentRecord,
   type BotAttachmentSearchHit,
-  type BotMemoryItem,
-  type BotMemoryKind,
+  type BotRuleItem,
   type BotSettings,
 } from '../shared/bots'
 import { validReasoningEffort } from '../shared/settings'
@@ -108,16 +106,15 @@ export interface BotReadableMessage {
   }
 }
 
-export interface RememberMemoryInput {
+export interface AddRuleInput {
   content: string
-  kind?: BotMemoryKind
   sourceMessageId?: number | null
   now?: number
-  maxMemories?: number
+  maxRules?: number
 }
 
-export interface RememberMemoryResult {
-  memory: BotMemoryItem
+export interface AddRuleResult {
+  rule: BotRuleItem
   updated: boolean
   pruned: number
 }
@@ -129,7 +126,7 @@ export interface BotToolApprovalRecord {
   updatedAt: number
 }
 
-export const BOTS_SCHEMA_VERSION = 8
+export const BOTS_SCHEMA_VERSION = 9
 
 function parseModelJson(raw: unknown): AiModelRef | null {
   if (typeof raw !== 'string' || !raw.trim()) return null
@@ -183,11 +180,10 @@ function rowToMessageRow(row: Record<string, unknown>): BotMessageRow {
   }
 }
 
-function rowToMemoryItem(row: Record<string, unknown>): BotMemoryItem {
+function rowToRuleItem(row: Record<string, unknown>): BotRuleItem {
   return {
     id: Number(row.id),
     botId: String(row.bot_id),
-    kind: validBotMemoryKind(row.kind),
     content: String(row.content ?? ''),
     sourceMessageId:
       row.source_message_id === null || row.source_message_id === undefined ? null : Number(row.source_message_id),
@@ -300,8 +296,8 @@ export function extractMessageSearchText(item: AgentTranscriptItem): string {
   }
 }
 
-/** Normalize memory text for duplicate detection (case-, whitespace-, and trailing-punctuation-insensitive). */
-export function normalizeMemoryKey(content: string): string {
+/** Normalize rule text for duplicate detection (case-, whitespace-, and trailing-punctuation-insensitive). */
+export function normalizeRuleKey(content: string): string {
   return content
     .trim()
     .replace(/\s+/g, ' ')
@@ -455,14 +451,15 @@ export interface BotsDb {
     options: { query: string; limit?: number; beforeMessageId?: number; afterMessageId?: number },
   ): BotMessageSearchHit[]
   readMessage(botId: string, messageId: number): BotReadableMessage | null
-  rememberMemory(botId: string, input: RememberMemoryInput): RememberMemoryResult
-  recallMemories(
+  addRule(botId: string, input: AddRuleInput): AddRuleResult
+  searchRules(
     botId: string,
-    options?: { query?: string; kind?: BotMemoryKind; limit?: number; now?: number },
-  ): BotMemoryItem[]
-  listMemoriesForPrompt(botId: string, limit?: number): BotMemoryItem[]
-  listMemories(botId: string): BotMemoryItem[]
-  pruneMemories(botId: string, maxMemories?: number): number
+    options?: { query?: string; limit?: number; now?: number },
+  ): BotRuleItem[]
+  listRulesForPrompt(botId: string, limit?: number): BotRuleItem[]
+  listRules(botId: string): BotRuleItem[]
+  deleteRule(botId: string, ruleId: number): BotRuleItem | null
+  pruneRules(botId: string, maxRules?: number): number
   getAlwaysAllowedTools(botId: string): Set<string>
   listToolApprovals(botId: string): BotToolApprovalRecord[]
   setToolApproval(botId: string, toolName: string, policy: 'always', updatedAt?: number): void
@@ -710,12 +707,55 @@ export const BOTS_MIGRATIONS: readonly Migration[] = [
       `)
     },
   },
+  {
+    version: 9,
+    description: 'Rename bot_memory to bot_rules, drop kind column, and rebuild content-only bot_rules_fts',
+    destructive: true,
+    up({ db }) {
+      db.exec('DROP TABLE IF EXISTS bot_memory_fts;')
+      db.exec('DROP INDEX IF EXISTS idx_bot_memory_bot;')
+      const hasOldTable = Boolean(
+        db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bot_memory'").get(),
+      )
+      const hasNewTable = Boolean(
+        db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bot_rules'").get(),
+      )
+      if (hasOldTable && !hasNewTable) {
+        db.exec('ALTER TABLE bot_memory RENAME TO bot_rules;')
+      }
+      if (hasColumn(db, 'bot_rules', 'kind')) {
+        db.exec('ALTER TABLE bot_rules DROP COLUMN kind;')
+      }
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_bot_rules_bot ON bot_rules(bot_id);
+        CREATE VIRTUAL TABLE IF NOT EXISTS bot_rules_fts USING fts5(
+          content,
+          content='bot_rules',
+          content_rowid='id',
+          tokenize='unicode61'
+        );
+        INSERT INTO bot_rules_fts(bot_rules_fts) VALUES('rebuild');
+      `)
+    },
+  },
 ]
 
 /** Verify external-content FTS5 indexes are internally consistent. */
 export function verifyBotsFtsIntegrity(db: SqliteDatabase): void {
   db.exec("INSERT INTO bot_messages_fts(bot_messages_fts) VALUES('integrity-check');")
-  db.exec("INSERT INTO bot_memory_fts(bot_memory_fts) VALUES('integrity-check');")
+  const hasRulesFts = db
+    .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bot_rules_fts'")
+    .get()
+  if (hasRulesFts) {
+    db.exec("INSERT INTO bot_rules_fts(bot_rules_fts) VALUES('integrity-check');")
+  } else {
+    const hasMemoryFts = db
+      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bot_memory_fts'")
+      .get()
+    if (hasMemoryFts) {
+      db.exec("INSERT INTO bot_memory_fts(bot_memory_fts) VALUES('integrity-check');")
+    }
+  }
   const hasAttachmentsFts = db
     .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bot_attachments_fts'")
     .get()
@@ -789,34 +829,34 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
     "INSERT INTO bot_messages_fts(bot_messages_fts, rowid, search_text) VALUES ('delete', ?, ?)",
   )
 
-  const stmtListMemories = db.prepare(
-    'SELECT id, bot_id, kind, content, source_message_id, created_at, updated_at, last_used_at FROM bot_memory WHERE bot_id = ? ORDER BY COALESCE(last_used_at, updated_at) DESC, updated_at DESC, id DESC',
+  const stmtListRules = db.prepare(
+    'SELECT id, bot_id, content, source_message_id, created_at, updated_at, last_used_at FROM bot_rules WHERE bot_id = ? ORDER BY COALESCE(last_used_at, updated_at) DESC, updated_at DESC, id DESC',
   )
-  const stmtListMemoriesForPrompt = db.prepare(
-    'SELECT id, bot_id, kind, content, source_message_id, created_at, updated_at, last_used_at FROM bot_memory WHERE bot_id = ? ORDER BY COALESCE(last_used_at, updated_at) DESC, updated_at DESC, id DESC LIMIT ?',
+  const stmtListRulesForPrompt = db.prepare(
+    'SELECT id, bot_id, content, source_message_id, created_at, updated_at, last_used_at FROM bot_rules WHERE bot_id = ? ORDER BY COALESCE(last_used_at, updated_at) DESC, updated_at DESC, id DESC LIMIT ?',
   )
-  const stmtListMemoriesForPromptByKind = db.prepare(
-    'SELECT id, bot_id, kind, content, source_message_id, created_at, updated_at, last_used_at FROM bot_memory WHERE bot_id = ? AND kind = ? ORDER BY COALESCE(last_used_at, updated_at) DESC, updated_at DESC, id DESC LIMIT ?',
+  const stmtGetRuleForBot = db.prepare(
+    'SELECT id, bot_id, content, source_message_id, created_at, updated_at, last_used_at FROM bot_rules WHERE id = ? AND bot_id = ?',
   )
-  const stmtInsertMemory = db.prepare(`
-    INSERT INTO bot_memory (bot_id, kind, content, source_message_id, created_at, updated_at, last_used_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
+  const stmtInsertRule = db.prepare(`
+    INSERT INTO bot_rules (bot_id, content, source_message_id, created_at, updated_at, last_used_at)
+    VALUES (?, ?, ?, ?, ?, ?)
   `)
-  const stmtUpdateMemory = db.prepare(`
-    UPDATE bot_memory
-    SET kind = ?, content = ?, source_message_id = ?, updated_at = ?, last_used_at = ?
+  const stmtUpdateRule = db.prepare(`
+    UPDATE bot_rules
+    SET content = ?, source_message_id = ?, updated_at = ?, last_used_at = ?
     WHERE id = ?
   `)
-  const stmtTouchMemory = db.prepare('UPDATE bot_memory SET last_used_at = ? WHERE id = ?')
-  const stmtCountMemories = db.prepare('SELECT COUNT(*) AS count FROM bot_memory WHERE bot_id = ?')
-  const stmtOldestMemories = db.prepare(
-    'SELECT id, content, kind FROM bot_memory WHERE bot_id = ? ORDER BY COALESCE(last_used_at, created_at) ASC, updated_at ASC, id ASC LIMIT ?',
+  const stmtTouchRule = db.prepare('UPDATE bot_rules SET last_used_at = ? WHERE id = ?')
+  const stmtCountRules = db.prepare('SELECT COUNT(*) AS count FROM bot_rules WHERE bot_id = ?')
+  const stmtOldestRules = db.prepare(
+    'SELECT id, content FROM bot_rules WHERE bot_id = ? ORDER BY COALESCE(last_used_at, created_at) ASC, updated_at ASC, id ASC LIMIT ?',
   )
-  const stmtDeleteMemoryById = db.prepare('DELETE FROM bot_memory WHERE id = ?')
-  const stmtListMemoriesForDelete = db.prepare('SELECT id, content, kind FROM bot_memory WHERE bot_id = ?')
-  const stmtFtsInsertMemory = db.prepare('INSERT INTO bot_memory_fts(rowid, content, kind) VALUES (?, ?, ?)')
-  const stmtFtsDeleteMemory = db.prepare(
-    "INSERT INTO bot_memory_fts(bot_memory_fts, rowid, content, kind) VALUES ('delete', ?, ?, ?)",
+  const stmtDeleteRuleById = db.prepare('DELETE FROM bot_rules WHERE id = ?')
+  const stmtListRulesForDelete = db.prepare('SELECT id, content FROM bot_rules WHERE bot_id = ?')
+  const stmtFtsInsertRule = db.prepare('INSERT INTO bot_rules_fts(rowid, content) VALUES (?, ?)')
+  const stmtFtsDeleteRule = db.prepare(
+    "INSERT INTO bot_rules_fts(bot_rules_fts, rowid, content) VALUES ('delete', ?, ?)",
   )
 
   const stmtListToolApprovals = db.prepare(
@@ -867,17 +907,17 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
     "INSERT INTO bot_attachments_fts(bot_attachments_fts, rowid, original_name, extracted_text, image_description) VALUES ('delete', ?, ?, ?, ?)",
   )
 
-  function pruneMemoriesInTx(botId: string, maxMemories: number): number {
-    const cap = Math.max(0, Math.floor(maxMemories))
-    const countRow = stmtCountMemories.get(botId)
+  function pruneRulesInTx(botId: string, maxRules: number): number {
+    const cap = Math.max(0, Math.floor(maxRules))
+    const countRow = stmtCountRules.get(botId)
     const total = Number(countRow?.count ?? 0)
     const excess = total - cap
     if (excess <= 0) return 0
-    const victims = stmtOldestMemories.all(botId, excess)
+    const victims = stmtOldestRules.all(botId, excess)
     for (const victim of victims) {
       const id = Number(victim.id)
-      stmtFtsDeleteMemory.run(id, String(victim.content ?? ''), String(victim.kind ?? 'fact'))
-      stmtDeleteMemoryById.run(id)
+      stmtFtsDeleteRule.run(id, String(victim.content ?? ''))
+      stmtDeleteRuleById.run(id)
     }
     return victims.length
   }
@@ -967,9 +1007,9 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
         for (const row of msgRows) {
           stmtFtsDeleteMessage.run(Number(row.id), String(row.search_text ?? ''))
         }
-        const memRows = stmtListMemoriesForDelete.all(id)
-        for (const row of memRows) {
-          stmtFtsDeleteMemory.run(Number(row.id), String(row.content ?? ''), String(row.kind ?? 'fact'))
+        const ruleRows = stmtListRulesForDelete.all(id)
+        for (const row of ruleRows) {
+          stmtFtsDeleteRule.run(Number(row.id), String(row.content ?? ''))
         }
         const attRows = stmtListAttachmentsForDelete.all(id)
         for (const row of attRows) {
@@ -1129,34 +1169,32 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
           }
       }
     },
-    rememberMemory(botId, input) {
+    addRule(botId, input) {
       const content = input.content.trim()
       if (!content) {
-        throw new Error('Memory content must not be empty.')
+        throw new Error('Rule content must not be empty.')
       }
-      const kind = validBotMemoryKind(input.kind)
       const now = input.now ?? Date.now()
-      const maxMemories = input.maxMemories ?? BOT_MEMORY_MAX_PER_BOT
+      const maxRules = input.maxRules ?? BOT_RULE_MAX_PER_BOT
       const sourceMessageId =
         typeof input.sourceMessageId === 'number' && Number.isFinite(input.sourceMessageId)
           ? Math.floor(input.sourceMessageId)
           : null
-      const normalizedKey = normalizeMemoryKey(content)
+      const normalizedKey = normalizeRuleKey(content)
 
       return withTransaction(db, () => {
-        const existingRows = stmtListMemories.all(botId).map(rowToMemoryItem)
-        const duplicate = existingRows.find((row) => normalizeMemoryKey(row.content) === normalizedKey)
+        const existingRows = stmtListRules.all(botId).map(rowToRuleItem)
+        const duplicate = existingRows.find((row) => normalizeRuleKey(row.content) === normalizedKey)
 
         if (duplicate) {
           const nextSourceId = sourceMessageId ?? duplicate.sourceMessageId
-          stmtFtsDeleteMemory.run(duplicate.id, duplicate.content, duplicate.kind)
-          stmtUpdateMemory.run(kind, content, nextSourceId, now, now, duplicate.id)
-          stmtFtsInsertMemory.run(duplicate.id, content, kind)
-          const pruned = pruneMemoriesInTx(botId, maxMemories)
+          stmtFtsDeleteRule.run(duplicate.id, duplicate.content)
+          stmtUpdateRule.run(content, nextSourceId, now, now, duplicate.id)
+          stmtFtsInsertRule.run(duplicate.id, content)
+          const pruned = pruneRulesInTx(botId, maxRules)
           return {
-            memory: {
+            rule: {
               ...duplicate,
-              kind,
               content,
               sourceMessageId: nextSourceId,
               updatedAt: now,
@@ -1167,15 +1205,14 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
           }
         }
 
-        const res = stmtInsertMemory.run(botId, kind, content, sourceMessageId, now, now, now)
+        const res = stmtInsertRule.run(botId, content, sourceMessageId, now, now, now)
         const id = Number(res.lastInsertRowid)
-        stmtFtsInsertMemory.run(id, content, kind)
-        const pruned = pruneMemoriesInTx(botId, maxMemories)
+        stmtFtsInsertRule.run(id, content)
+        const pruned = pruneRulesInTx(botId, maxRules)
         return {
-          memory: {
+          rule: {
             id,
             botId,
-            kind,
             content,
             sourceMessageId,
             createdAt: now,
@@ -1187,66 +1224,68 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
         }
       })
     },
-    recallMemories(botId, options = {}) {
+    searchRules(botId, options = {}) {
       const limit = Math.max(1, Math.min(50, Math.floor(options.limit ?? 20)))
       const now = options.now ?? Date.now()
-      const kindFilter = options.kind ? validBotMemoryKind(options.kind) : undefined
       const query = options.query?.trim() ?? ''
 
-      let results: BotMemoryItem[]
+      let results: BotRuleItem[]
       if (query) {
         const queries = buildFtsQueries(query)
         if (!queries) return []
-        const clauses = ['bot_memory_fts MATCH ?', 'm.bot_id = ?']
-        const extraParams: unknown[] = []
-        if (kindFilter) {
-          clauses.push('m.kind = ?')
-          extraParams.push(kindFilter)
-        }
         const sql = `
           SELECT
-            m.id, m.bot_id, m.kind, m.content, m.source_message_id,
-            m.created_at, m.updated_at, m.last_used_at,
-            bm25(bot_memory_fts) AS rank
-          FROM bot_memory_fts
-          JOIN bot_memory m ON m.id = bot_memory_fts.rowid
-          WHERE ${clauses.join(' AND ')}
-          ORDER BY rank ASC, COALESCE(m.last_used_at, m.updated_at) DESC, m.id DESC
+            r.id, r.bot_id, r.content, r.source_message_id,
+            r.created_at, r.updated_at, r.last_used_at,
+            bm25(bot_rules_fts) AS rank
+          FROM bot_rules_fts
+          JOIN bot_rules r ON r.id = bot_rules_fts.rowid
+          WHERE bot_rules_fts MATCH ? AND r.bot_id = ?
+          ORDER BY rank ASC, COALESCE(r.last_used_at, r.updated_at) DESC, r.id DESC
           LIMIT ?
         `
         const stmt = db.prepare(sql)
-        let rows = stmt.all(queries.strict, botId, ...extraParams, limit)
+        let rows = stmt.all(queries.strict, botId, limit)
         if (rows.length === 0 && queries.fallback) {
-          rows = stmt.all(queries.fallback, botId, ...extraParams, limit)
+          rows = stmt.all(queries.fallback, botId, limit)
         }
-        results = rows.map(rowToMemoryItem)
+        results = rows.map(rowToRuleItem)
       } else {
-        const rows = kindFilter
-          ? stmtListMemoriesForPromptByKind.all(botId, kindFilter, limit)
-          : stmtListMemoriesForPrompt.all(botId, limit)
-        results = rows.map(rowToMemoryItem)
+        results = stmtListRulesForPrompt.all(botId, limit).map(rowToRuleItem)
       }
 
       if (results.length > 0) {
         withTransaction(db, () => {
           for (const item of results) {
-            stmtTouchMemory.run(now, item.id)
+            stmtTouchRule.run(now, item.id)
           }
         })
         results = results.map((item) => ({ ...item, lastUsedAt: now }))
       }
       return results
     },
-    listMemoriesForPrompt(botId, limit = BOT_MEMORY_PROMPT_MAX_ITEMS) {
+    listRulesForPrompt(botId, limit = BOT_RULE_PROMPT_MAX_ITEMS) {
       const clamped = Math.max(0, Math.floor(limit))
       if (clamped === 0) return []
-      return stmtListMemoriesForPrompt.all(botId, clamped).map(rowToMemoryItem)
+      return stmtListRulesForPrompt.all(botId, clamped).map(rowToRuleItem)
     },
-    listMemories(botId) {
-      return stmtListMemories.all(botId).map(rowToMemoryItem)
+    listRules(botId) {
+      return stmtListRules.all(botId).map(rowToRuleItem)
     },
-    pruneMemories(botId, maxMemories = BOT_MEMORY_MAX_PER_BOT) {
-      return withTransaction(db, () => pruneMemoriesInTx(botId, maxMemories))
+    deleteRule(botId, ruleId) {
+      if (!Number.isFinite(ruleId)) return null
+      const id = Math.floor(ruleId)
+      if (id <= 0) return null
+      return withTransaction(db, () => {
+        const existing = stmtGetRuleForBot.get(id, botId)
+        if (!existing) return null
+        stmtFtsDeleteRule.run(id, String(existing.content ?? ''))
+        stmtDeleteRuleById.run(id)
+        return rowToRuleItem(existing)
+      })
+    },
+    pruneRules(botId, maxRules = BOT_RULE_MAX_PER_BOT) {
+      return withTransaction(db, () => pruneRulesInTx(botId, maxRules))
     },
     getAlwaysAllowedTools(botId) {
       const rows = stmtListToolApprovals.all(botId)

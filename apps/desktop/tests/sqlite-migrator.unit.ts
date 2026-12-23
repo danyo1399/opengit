@@ -654,12 +654,13 @@ describe('main/db/recovery openManagedDatabase', () => {
 })
 
 describe('bots.sqlite integration with migration framework', () => {
-  it('exports BOTS_MIGRATIONS v1..v8 matching BOTS_SCHEMA_VERSION = 8 and upgrades a real v1 database', async () => {
-    expect(BOTS_SCHEMA_VERSION).toBe(8)
-    expect(BOTS_MIGRATIONS.map((m) => m.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8])
+  it('exports BOTS_MIGRATIONS v1..v9 matching BOTS_SCHEMA_VERSION = 9 and upgrades a real v1 database', async () => {
+    expect(BOTS_SCHEMA_VERSION).toBe(9)
+    expect(BOTS_MIGRATIONS.map((m) => m.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9])
     expect(BOTS_MIGRATIONS.find((m) => m.version === 6)?.destructive).toBe(true)
     expect(BOTS_MIGRATIONS.find((m) => m.version === 7)?.destructive).toBeUndefined()
     expect(BOTS_MIGRATIONS.find((m) => m.version === 8)?.destructive).toBeUndefined()
+    expect(BOTS_MIGRATIONS.find((m) => m.version === 9)?.destructive).toBe(true)
 
     const dir = await makeTempDir()
     const dbPath = path.join(dir, 'bots.sqlite')
@@ -682,8 +683,8 @@ describe('bots.sqlite integration with migration framework', () => {
     })
     closeables.push(() => db.close())
 
-    expect(db.getSchemaVersion()).toBe(8)
-    expect(appliedSteps).toEqual(['1->2', '2->3', '3->4', '4->5', '5->6', '6->7', '7->8'])
+    expect(db.getSchemaVersion()).toBe(9)
+    expect(appliedSteps).toEqual(['1->2', '2->3', '3->4', '4->5', '5->6', '6->7', '7->8', '8->9'])
     expect(db.listBots()).toHaveLength(1)
     expect(db.getBot('legacy-bot')?.profile).toBe('Old instructions')
     expect(db.searchMessages('legacy-bot', { query: 'searchable' })).toHaveLength(1)

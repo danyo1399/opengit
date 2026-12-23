@@ -3,7 +3,7 @@
  */
 import { BotMessageSquare, Minimize2 } from 'lucide-react'
 import type { AgentModelInfo } from '@shared/agentChat'
-import { botNameError, type BotAttachmentRecord, type BotSummary } from '@shared/bots'
+import { botNameError, type BotAttachmentRecord, type BotRuleItem, type BotSummary } from '@shared/bots'
 import { modelRefKey, parseModelRefKey } from '@shared/settings'
 import { useBots } from '@renderer/state/botStore'
 import { confirm } from '@renderer/ui/confirm'
@@ -164,6 +164,18 @@ export async function confirmDeleteAttachment(botId: string, attachment: BotAtta
   })
   if (!confirmed) return false
   return useBots.getState().deleteBotAttachment(botId, attachment.id)
+}
+
+/** Ask for confirmation and permanently delete a saved bot rule. */
+export async function confirmDeleteRule(botId: string, rule: BotRuleItem): Promise<boolean> {
+  const confirmed = await confirm({
+    title: 'Remove rule?',
+    description: rule.content,
+    confirmLabel: 'Remove rule',
+    danger: true,
+  })
+  if (!confirmed) return false
+  return useBots.getState().deleteBotRule(botId, rule.id)
 }
 
 /** Ask for confirmation and delete `bot`, its live session, its home folder, and its messages. */

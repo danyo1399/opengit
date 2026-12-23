@@ -214,7 +214,7 @@ export interface CreateBotsApiOptions {
   /** Optional bot-to-bot communication loop-guard configuration (hop cap, hourly budgets). */
   communicationGuard?: BotCommunicationGuardConfig
   /** Optional broadcaster override for unit tests outside Electron. */
-  emitEvent?: <K extends 'bots:event' | 'bots:list' | 'bots:attachments'>(event: K, payload: AppEvents[K]) => void
+  emitEvent?: <K extends 'bots:event' | 'bots:list' | 'bots:attachments' | 'bots:rules'>(event: K, payload: AppEvents[K]) => void
   /** Optional `opengit-extract` sidecar binary override (`null` forces unavailable mode). */
   extractorBinary?: string | null
   /** Optional timeout in ms for document extraction sidecar invocations. */
@@ -659,6 +659,16 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     }
   }
 
+  function broadcastRules(botId: string): void {
+    if (closed || !db) return
+    try {
+      const rules = db.listRules(botId)
+      emitAppEvent('bots:rules', { botId, rules })
+    } catch (error) {
+      log.warn('failed to broadcast bot rules', { botId, error })
+    }
+  }
+
   function cleanupUnlinkedAttachments(botId: string, attachmentIds: readonly string[] | undefined): void {
     if (!attachmentIds?.length || !db) return
     const store = db
@@ -791,7 +801,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     },
   ): string {
     const store = ensureDb()
-    const memories = store.listMemoriesForPrompt(record.id)
+    const rules = store.listRulesForPrompt(record.id)
     const allBots = store.listBots()
     const parentRecord = record.parentBotId ? allBots.find((item) => item.id === record.parentBotId) ?? null : null
     const childBots = allBots
@@ -806,7 +816,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
             .map((item) => ({ id: item.id, name: item.name }))
         : []
     return renderBotPersonaPrompt({
-      memories,
+      rules,
       peerBots,
       ...(parentRecord ? { parentBot: { id: parentRecord.id, name: parentRecord.name } } : {}),
       ...(childBots.length > 0 ? { childBots } : {}),
@@ -1913,6 +1923,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     registerRetrievalBotTools(registry, {
       getDb: ensureDb,
       getLatestMessageId: latestMessageId,
+      onRulesChanged: (id) => broadcastRules(id),
     })
     const liveHandlePrepareImage = () =>
       session?.handle.prepareImageForModel
@@ -2166,6 +2177,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       reasoningEffort,
       models,
       attachments: store.listAttachments(botId).map(toAttachmentSummary),
+      rules: store.listRules(botId),
     }
   }
 
@@ -2537,6 +2549,34 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         error: '',
       })
       broadcastAttachments(botId)
+      return true
+    },
+
+    async listRules(botId: string) {
+      const store = ensureDb()
+      if (!store.getBot(botId)) throw new Error('That bot no longer exists.')
+      return store.listRules(botId)
+    },
+
+    async deleteRule(botId: string, ruleId: number) {
+      const store = ensureDb()
+      const botRecord = store.getBot(botId)
+      if (!botRecord) throw new Error('That bot no longer exists.')
+      const startedAt = now()
+      const deleted = store.deleteRule(botId, ruleId)
+      if (!deleted) return false
+      recordActivity({
+        scope: 'bot',
+        botId,
+        repoPath: null,
+        at: startedAt,
+        label: 'User: Remove bot rule',
+        detail: `Removed rule #${deleted.id} for ${botRecord.name}: ${deleted.content}`,
+        durationMs: Math.max(0, now() - startedAt),
+        ok: true,
+        error: '',
+      })
+      broadcastRules(botId)
       return true
     },
   }

@@ -1,15 +1,14 @@
 /**
- * Retrieval and long-term memory tools for long-lived Bots, registered as the
+ * Retrieval and rule tools for long-lived Bots, registered as the
  * first residents of `BotToolRegistry` under category `'retrieval'`:
  * - `bot_search_history`: FTS5 BM25 search over the bot's own SQLite message history.
  * - `bot_read_message`: read one full message by ID (tool output included; thinking excluded).
- * - `remember`: upsert a deduplicated long-term memory entry into `bot_memory` with LRU pruning.
- * - `recall_memories`: FTS5 search (or recent listing) over the bot's saved long-term memories.
+ * - `add_rule`: upsert a deduplicated rule entry into `bot_rules` with LRU pruning.
+ * - `list_rules`: FTS5 search (or recent listing) over the bot's saved rules.
+ * - `remove_rule`: delete one saved rule by `#id` scoped to the calling bot.
  *
- * All four tools operate strictly within `ctx.botId`'s own SQLite rows and
- * remain allowed without prompting even in read-only tool access mode.
+ * All five tools operate strictly within `ctx.botId`'s own SQLite rows.
  */
-import { BOT_MEMORY_KINDS, validBotMemoryKind, type BotMemoryKind } from '../shared/bots'
 import type { AgentCustomTool } from './aiBackend'
 import type { BotsDb } from './botsDb'
 import { BotToolRegistry, type BotTool, type BotToolContext } from './botToolRegistry'
@@ -17,8 +16,9 @@ import { BotToolRegistry, type BotTool, type BotToolContext } from './botToolReg
 export const BOT_RETRIEVAL_TOOL_NAMES: readonly string[] = [
   'bot_search_history',
   'bot_read_message',
-  'remember',
-  'recall_memories',
+  'add_rule',
+  'list_rules',
+  'remove_rule',
 ]
 
 export const BOT_INTERNAL_TOOL_NAMES: ReadonlySet<string> = new Set(BOT_RETRIEVAL_TOOL_NAMES)
@@ -36,21 +36,17 @@ function optionalInt(value: unknown): number | undefined {
   return undefined
 }
 
-function optionalKind(value: unknown): BotMemoryKind | undefined {
-  if (typeof value !== 'string' || !value.trim()) return undefined
-  const lower = value.trim().toLowerCase()
-  return (BOT_MEMORY_KINDS as readonly string[]).includes(lower) ? (lower as BotMemoryKind) : undefined
-}
-
 export interface CreateRetrievalBotToolsOptions {
   getDb: () => BotsDb
-  /** Optional lookup for the latest persisted message ID in this bot's transcript (default sourceMessageId for `remember`). */
+  /** Optional lookup for the latest persisted message ID in this bot's transcript (default sourceMessageId for `add_rule`). */
   getLatestMessageId?: () => number | null
+  /** Optional callback fired after rules are added, updated, or removed so open UI panes refresh. */
+  onRulesChanged?: (botId: string) => void
 }
 
-/** Build the four SQLite-backed retrieval and long-term memory `BotTool` definitions. */
+/** Build the five SQLite-backed retrieval and rule `BotTool` definitions. */
 export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions): BotTool[] {
-  const { getDb, getLatestMessageId } = options
+  const { getDb, getLatestMessageId, onRulesChanged } = options
 
   const searchHistoryTool: BotTool = {
     name: 'bot_search_history',
@@ -209,31 +205,26 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
     },
   }
 
-  const rememberTool: BotTool = {
-    name: 'remember',
-    label: 'Remember fact',
+  const addRuleTool: BotTool = {
+    name: 'add_rule',
+    label: 'Add rule',
     category: 'retrieval',
     approval: 'none',
     readOnlySafe: true,
     mutating: false,
-    promptSnippet: 'Save or update a durable fact, preference, decision, or entity in long-term memory',
+    promptSnippet: 'Save or update a durable rule (preference, standing instruction, decision, or entity)',
     description:
-      'Save a durable detail into this bot’s long-term memory (upserting matching facts instead of duplicating). Use for user preferences, project decisions, recurring names/entities, and standing rules that should carry across future sessions.',
+      'Save a durable rule for this bot (upserting matching rules instead of duplicating). Use for user preferences and standing instructions, project decisions, and recurring names/entities that should carry across future sessions.',
     parameters: {
       type: 'object',
       properties: {
         content: {
           type: 'string',
-          description: 'Concise, standalone statement of the fact, preference, decision, or entity to remember.',
-        },
-        kind: {
-          type: 'string',
-          enum: [...BOT_MEMORY_KINDS],
-          description: 'Category of memory: fact (default), preference, decision, or entity.',
+          description: 'Concise, standalone statement of the rule to save.',
         },
         sourceMessageId: {
           type: 'integer',
-          description: 'Optional numeric message ID where this detail came from.',
+          description: 'Optional numeric message ID where this rule came from.',
         },
       },
       required: ['content'],
@@ -241,55 +232,48 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
     },
     summarize(args) {
       const params = asRecord(args)
-      const kind = typeof params.kind === 'string' ? params.kind : ''
       const content = typeof params.content === 'string' ? params.content.replace(/\s+/g, ' ').trim() : ''
-      const snippet = content.length > 120 ? `${content.slice(0, 119).trimEnd()}…` : content
-      return kind ? `[${kind}] ${snippet}` : snippet
+      return content.length > 120 ? `${content.slice(0, 119).trimEnd()}…` : content
     },
     async handler(ctx: BotToolContext, args: unknown) {
       if (ctx.signal?.aborted) return { text: 'Aborted.', details: { aborted: true } }
       const params = asRecord(args)
       const content = typeof params.content === 'string' ? params.content.trim() : ''
       if (!content) {
-        return { text: 'Provide non-empty memory content to remember.', details: { saved: false }, isError: true }
+        return { text: 'Provide non-empty rule content to save.', details: { saved: false }, isError: true }
       }
-      const kind = validBotMemoryKind(params.kind)
       const explicitSource = optionalInt(params.sourceMessageId)
       const sourceMessageId = explicitSource ?? getLatestMessageId?.() ?? null
-      const result = getDb().rememberMemory(ctx.botId, { content, kind, sourceMessageId })
+      const result = getDb().addRule(ctx.botId, { content, sourceMessageId })
+      onRulesChanged?.(ctx.botId)
       const verb = result.updated ? 'Updated' : 'Saved'
       return {
-        text: `${verb} memory #${result.memory.id} [${result.memory.kind}]: ${result.memory.content}`,
+        text: `${verb} rule #${result.rule.id}: ${result.rule.content}`,
         details: result,
       }
     },
   }
 
-  const recallMemoriesTool: BotTool = {
-    name: 'recall_memories',
-    label: 'Recall memories',
+  const listRulesTool: BotTool = {
+    name: 'list_rules',
+    label: 'List rules',
     category: 'retrieval',
     approval: 'none',
     readOnlySafe: true,
     mutating: false,
-    promptSnippet: 'Search or list saved long-term memories for this bot',
+    promptSnippet: 'Search or list saved rules for this bot',
     description:
-      'Search this bot’s long-term memories using full-text search, or omit query to retrieve the most recently used memories.',
+      'Search this bot’s saved rules using full-text search, or omit query to list the most recently used rules. Output includes each rule’s numeric #id for use with remove_rule.',
     parameters: {
       type: 'object',
       properties: {
         query: {
           type: 'string',
-          description: 'Optional search query over saved memories. Omit to list the most recently used memories.',
-        },
-        kind: {
-          type: 'string',
-          enum: [...BOT_MEMORY_KINDS],
-          description: 'Optional filter by memory kind (fact, preference, decision, entity).',
+          description: 'Optional search query over saved rules. Omit to list the most recently used rules.',
         },
         limit: {
           type: 'integer',
-          description: 'Maximum number of memories to return (1–50, default 20).',
+          description: 'Maximum number of rules to return (1–50, default 20).',
           minimum: 1,
           maximum: 50,
         },
@@ -304,32 +288,79 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
       if (ctx.signal?.aborted) return { text: 'Aborted.', details: { aborted: true } }
       const params = asRecord(args)
       const query = typeof params.query === 'string' ? params.query.trim() : undefined
-      const kind = optionalKind(params.kind)
       const limit = optionalInt(params.limit)
-      const memories = getDb().recallMemories(ctx.botId, { query: query || undefined, kind, limit })
+      const rules = getDb().searchRules(ctx.botId, { query: query || undefined, limit })
 
-      if (memories.length === 0) {
+      if (rules.length === 0) {
         return {
-          text: query ? `No saved memories matched "${query}".` : 'No long-term memories saved yet.',
-          details: { count: 0, memories: [] },
+          text: query ? `No saved rules matched "${query}".` : 'No rules saved yet.',
+          details: { count: 0, rules: [] },
         }
       }
 
-      const lines = memories.map((mem) => {
-        const updated = new Date(mem.updatedAt).toISOString().slice(0, 10)
-        return `- #${mem.id} [${mem.kind}] ${mem.content} (updated ${updated})`
+      const lines = rules.map((rule) => {
+        const updated = new Date(rule.updatedAt).toISOString().slice(0, 10)
+        return `- #${rule.id} ${rule.content} (updated ${updated})`
       })
       return {
-        text: `Found ${memories.length} ${memories.length === 1 ? 'memory' : 'memories'}:\n${lines.join('\n')}`,
-        details: { count: memories.length, memories },
+        text: `Found ${rules.length} ${rules.length === 1 ? 'rule' : 'rules'}:\n${lines.join('\n')}`,
+        details: { count: rules.length, rules },
       }
     },
   }
 
-  return [searchHistoryTool, readMessageTool, rememberTool, recallMemoriesTool]
+  const removeRuleTool: BotTool = {
+    name: 'remove_rule',
+    label: 'Remove rule',
+    category: 'retrieval',
+    approval: 'none',
+    readOnlySafe: false,
+    mutating: true,
+    promptSnippet: 'Delete one saved rule by its numeric #id',
+    description:
+      'Delete a single saved rule belonging to this bot by its numeric #id (as shown in list_rules output).',
+    parameters: {
+      type: 'object',
+      properties: {
+        id: {
+          type: 'integer',
+          description: 'The numeric #id of the rule to remove (e.g. from list_rules output).',
+        },
+      },
+      required: ['id'],
+      additionalProperties: false,
+    },
+    summarize(args) {
+      const params = asRecord(args)
+      return params.id !== undefined ? `#${String(params.id)}` : ''
+    },
+    async handler(ctx: BotToolContext, args: unknown) {
+      if (ctx.signal?.aborted) return { text: 'Aborted.', details: { aborted: true } }
+      const params = asRecord(args)
+      const id = optionalInt(params.id)
+      if (id === undefined || id <= 0) {
+        return { text: 'Provide a valid positive numeric rule id.', details: { removed: false }, isError: true }
+      }
+      const deleted = getDb().deleteRule(ctx.botId, id)
+      if (!deleted) {
+        return {
+          text: `Rule #${id} was not found for this bot.`,
+          details: { removed: false, id },
+          isError: true,
+        }
+      }
+      onRulesChanged?.(ctx.botId)
+      return {
+        text: `Removed rule #${deleted.id}: ${deleted.content}`,
+        details: { removed: true, rule: deleted },
+      }
+    },
+  }
+
+  return [searchHistoryTool, readMessageTool, addRuleTool, listRulesTool, removeRuleTool]
 }
 
-/** Register the four retrieval and memory tools into `registry`. */
+/** Register the five retrieval and rule tools into `registry`. */
 export function registerRetrievalBotTools(
   registry: BotToolRegistry,
   options: CreateRetrievalBotToolsOptions,
@@ -343,7 +374,7 @@ export interface CreateBotSessionToolsOptions extends CreateRetrievalBotToolsOpt
 }
 
 /**
- * Build the four SQLite-backed retrieval and long-term memory tools as
+ * Build the five SQLite-backed retrieval and rule tools as
  * `AgentCustomTool[]` through `BotToolRegistry` (kept for backward compatibility
  * with #60 callers and tests).
  */

@@ -2,7 +2,7 @@
 status: implemented
 tags: ["#agent-chat", "#bots", "#chat", "#tools", "#ux"]
 created: 2026-12-22
-updated: 2026-12-22
+updated: 2026-12-23
 related: [docs/specs/bots/bots.md, docs/specs/agent-shell-tool.md, docs/specs/global-agents-indicator.md]
 ---
 
@@ -35,7 +35,7 @@ The same truncation issue appears in secondary surfaces that display tool calls:
 - **FR-2** — While a tool call is waiting for user approval (whether attached to an active tool item or shown as a standalone approval card), the full tool call text must automatically be displayed above the approval controls whenever the header summary overflows its available width, contains line breaks, or omits or truncates fuller tool arguments.
 - **FR-3** — Standalone approval cards must be collapsible and expandable (both while pending and after being answered) so users can inspect and select the full tool call text at any time.
 - **FR-4** — Hovering over a collapsed tool call summary whose full call text is truncated, multi-line, or otherwise hidden must show a bounded tooltip preview (up to 600 characters, with an ellipsis when trimmed). The tooltip must be suppressed when the full call text is already displayed inline.
-- **FR-5** — Tools whose concise single-line summary truncates or omits arguments (specifically `remember`, `message_bot`, `comment_on_issue`, `create_issue`, `git_commit`, `create_bot`, and unknown or custom JSON tools exceeding 200 characters) must preserve their full formatted call text (bounded to 4,000 characters with a trailing truncation marker showing the omitted character count) for expanded and approval display while leaving existing concise single-line summaries unchanged.
+- **FR-5** — Tools whose concise single-line summary truncates or omits arguments (specifically `add_rule`, `message_bot`, `comment_on_issue`, `create_issue`, `git_commit`, `create_bot`, and unknown or custom JSON tools exceeding 200 characters) must preserve their full formatted call text (bounded to 4,000 characters with a trailing truncation marker showing the omitted character count) for expanded and approval display while leaving existing concise single-line summaries unchanged.
 - **FR-6** — In the Activity Log (across Application, Repository, and Bots scopes), any row with detail text must show a bounded hover tooltip on the detail column and must expand on click to reveal the full selectable, wrapped detail text alongside any error detail.
 - **FR-7** — In the Global Running Agents popover, active tool call and pending-approval details must retain up to 400 characters from the first non-empty line and expose the full detail in a hover tooltip while preserving the compact two-line row layout.
 
@@ -66,7 +66,7 @@ The same truncation issue appears in secondary surfaces that display tool calls:
 | FR-2 | Electron E2E test in Agent Chat verifying a long pending-approval command automatically renders its complete text above the approval controls before expanding |
 | FR-3 | Unit review and renderer check verifying standalone approval cards toggle open and closed while pending and after answering to reveal the full call text |
 | FR-4 | Electron E2E test in Agent Chat verifying hovering a collapsed truncated summary displays a tooltip preview containing the call text, while suppressing it when expanded or shown inline |
-| FR-5 | Unit tests verifying `remember`, `message_bot`, `comment_on_issue`, `create_issue`, `git_commit`, `create_bot`, and long unknown JSON inputs retain full text up to 4,000 characters while preserving concise summaries and avoiding raw JSON for custom-summarized tools |
+| FR-5 | Unit tests verifying `add_rule`, `message_bot`, `comment_on_issue`, `create_issue`, `git_commit`, `create_bot`, and long unknown JSON inputs retain full text up to 4,000 characters while preserving concise summaries and avoiding raw JSON for custom-summarized tools |
 | FR-6 | Electron E2E test verifying clicking a bot shell entry in Activity Log › Bots expands a selectable, wrapped full detail block, and existing Activity Log error expansion remains working |
 | FR-7 | Unit test verifying running-agent detail extraction retains up to 400 characters for tool start and approval events, plus tooltip exposure in the popover |
 | TR-1 | Unit tests verifying optional input omission when redundant, preservation on tool start and approval events, and fallback to summary when absent |

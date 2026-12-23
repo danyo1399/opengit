@@ -14,7 +14,7 @@ import {
   type AgentTranscript,
 } from '../src/shared/agentChat'
 import {
-  BOT_MEMORY_MAX_PER_BOT,
+  BOT_RULE_MAX_PER_BOT,
   BOT_RESUME_COMPACTION_INSTRUCTIONS,
   botInitials,
   botMessagePreview,
@@ -33,7 +33,7 @@ import {
   parseBotSettingsJson,
   parseMessageQuote,
   renderBotAgentsMd,
-  renderBotMemorySection,
+  renderBotRulesSection,
   renderBotPersonaPrompt,
   serializeBotSettingsJson,
   type BotCompactionResult,
@@ -48,6 +48,7 @@ import type {
   AiBackend,
   CreateChatSessionOptions,
 } from '../src/main/aiBackend'
+import { activityLog } from '../src/main/activity'
 import { createBotsApi } from '../src/main/bots'
 import { BOTS_MIGRATIONS, BOTS_SCHEMA_VERSION, buildFtsQueries, openBotsDb } from '../src/main/botsDb'
 import { createBotSessionTools } from '../src/main/botTools'
@@ -401,7 +402,10 @@ describe('AGENTS.md generation and parsing round-trip', () => {
     expect(prompt).not.toContain('dedicated home folder')
     expect(prompt).not.toContain('Follow your bot profile:')
     expect(prompt).not.toContain('chat-history.jsonl')
-    expect(prompt).toContain('## Conversation history and memory')
+    expect(prompt).toContain('## Conversation history and rules')
+    expect(prompt).toContain('add_rule')
+    expect(prompt).toContain('list_rules')
+    expect(prompt).toContain('remove_rule')
     expect(prompt).toContain('## Bot-to-bot messaging')
     expect(prompt).toContain('## Sub-bots and monitoring')
     expect(prompt).toContain('## OpenGit tools')
@@ -1042,8 +1046,9 @@ describe('compaction defaults, legacy settings narrowing, and compaction_end eve
     expect(fake.createdSessions[0].customTools?.map((t) => t.name)).toEqual([
       'bot_search_history',
       'bot_read_message',
-      'remember',
-      'recall_memories',
+      'add_rule',
+      'list_rules',
+      'remove_rule',
       'bot_read_attachment',
       'bot_attachment_add',
       'bot_attachment_delete',
@@ -1524,13 +1529,13 @@ describe('FTS5 history index synchronization, BM25 ranking, and retrieval tools'
     expect(db.searchMessages('other-222222', { query: 'postgres' })).toHaveLength(1)
   })
 
-  it('allows history, memory, and sandbox tools without asking for approval', async () => {
+  it('allows history, rule, and sandbox tools without asking for approval', async () => {
     const dataDir = await makeTempDir()
     const decisions: Array<{ tool: string; decision: unknown }> = []
 
     const fake = createFakeBackend({
       onPrompt: async (_prompt, emit, sessionOptions) => {
-        for (const toolName of ['bot_search_history', 'bot_read_message', 'remember', 'recall_memories', 'bash']) {
+        for (const toolName of ['bot_search_history', 'bot_read_message', 'add_rule', 'list_rules', 'remove_rule', 'bash']) {
           const decision = await sessionOptions.beforeToolCall({
             toolCallId: `tc-${toolName}`,
             toolName,
@@ -1565,29 +1570,46 @@ describe('FTS5 history index synchronization, BM25 ranking, and retrieval tools'
     expect(fake.createdSessions[0]?.readOnly).toBe(false)
     expect(decisions.find((d) => d.tool === 'bot_search_history')?.decision).toBeUndefined()
     expect(decisions.find((d) => d.tool === 'bot_read_message')?.decision).toBeUndefined()
-    expect(decisions.find((d) => d.tool === 'remember')?.decision).toBeUndefined()
-    expect(decisions.find((d) => d.tool === 'recall_memories')?.decision).toBeUndefined()
+    expect(decisions.find((d) => d.tool === 'add_rule')?.decision).toBeUndefined()
+    expect(decisions.find((d) => d.tool === 'list_rules')?.decision).toBeUndefined()
+    expect(decisions.find((d) => d.tool === 'remove_rule')?.decision).toBeUndefined()
     expect(decisions.find((d) => d.tool === 'bash')?.decision).toBeUndefined()
 
     expect(toolSummary('bot_search_history', { query: 'ORION-9942' })).toBe('ORION-9942')
     expect(toolSummary('bot_read_message', { messageId: 42 })).toBe('#42')
-    expect(toolSummary('remember', { kind: 'preference', content: 'Prefer pnpm' })).toBe('[preference] Prefer pnpm')
-    expect(toolSummary('recall_memories', {})).toBe('recent')
+    expect(toolSummary('add_rule', { content: 'Prefer pnpm' })).toBe('Prefer pnpm')
+    expect(toolSummary('list_rules', {})).toBe('recent')
+    expect(toolSummary('remove_rule', { id: 7 })).toBe('#7')
   })
 })
 
-describe('long-term memory: remember upsert/dedupe, recall_memories FTS search, prompt injection, and 500-memory LRU pruning', () => {
-  it('upserts duplicate memories, searches with FTS5, updates last_used_at on recall, and prunes oldest last_used_at at 500', async () => {
+describe('rules: add_rule upsert/dedupe, list_rules FTS search, deleteRule, prompt injection, and 500-rule LRU pruning', () => {
+  it('upserts duplicate rules, searches with FTS5, updates last_used_at on search, deletes bot-scoped, and prunes oldest last_used_at at 500', async () => {
     const dir = await makeTempDir()
     const db = openBotsDb(path.join(dir, 'bots.sqlite'))
     closeables.push(() => db.close())
 
     db.insertBot({
-      id: 'mem-111111',
-      name: 'Memory Bot',
+      id: 'rule-111111',
+      name: 'Rule Bot',
       createdAt: 1000,
       updatedAt: 1000,
-      profile: 'Remember important facts.',
+      profile: 'Save important rules.',
+      model: null,
+      reasoningEffort: null,
+      settings: defaultBotSettings(),
+      piSessionFile: null,
+      greeted: false,
+      lastMessage: null,
+      lastMessageAt: null,
+      unread: 0,
+    })
+    db.insertBot({
+      id: 'rule-222222',
+      name: 'Other Bot',
+      createdAt: 1000,
+      updatedAt: 1000,
+      profile: 'Separate rules.',
       model: null,
       reasoningEffort: null,
       settings: defaultBotSettings(),
@@ -1598,95 +1620,101 @@ describe('long-term memory: remember upsert/dedupe, recall_memories FTS search, 
       unread: 0,
     })
 
-    const first = db.rememberMemory('mem-111111', {
+    const first = db.addRule('rule-111111', {
       content: 'User prefers pnpm over npm.',
-      kind: 'fact',
       sourceMessageId: 10,
       now: 1000,
     })
     expect(first.updated).toBe(false)
-    expect(first.memory.kind).toBe('fact')
 
-    // Repeated fact (different casing / trailing punctuation) updates in place rather than duplicating.
-    const deduped = db.rememberMemory('mem-111111', {
+    // Repeated rule (different casing / trailing punctuation) updates in place rather than duplicating.
+    const deduped = db.addRule('rule-111111', {
       content: '  user prefers pnpm over npm  ',
-      kind: 'preference',
       sourceMessageId: 15,
       now: 2000,
     })
     expect(deduped.updated).toBe(true)
-    expect(deduped.memory.id).toBe(first.memory.id)
-    expect(deduped.memory.kind).toBe('preference')
-    expect(deduped.memory.sourceMessageId).toBe(15)
-    expect(db.listMemories('mem-111111')).toHaveLength(1)
+    expect(deduped.rule.id).toBe(first.rule.id)
+    expect(deduped.rule.sourceMessageId).toBe(15)
+    expect(db.listRules('rule-111111')).toHaveLength(1)
 
-    db.rememberMemory('mem-111111', { content: 'Architecture decision: use SQLite WAL mode', kind: 'decision', now: 3000 })
-    db.rememberMemory('mem-111111', { content: 'Lead reviewer is Alice Rivera', kind: 'entity', now: 4000 })
+    const decision = db.addRule('rule-111111', { content: 'Architecture decision: use SQLite WAL mode', now: 3000 })
+    const otherBotRule = db.addRule('rule-222222', { content: 'Other bot only rule', now: 4000 })
     db.verifyFtsIntegrity()
 
-    // FTS search over memories + kind filter + last_used_at refresh.
-    const hits = db.recallMemories('mem-111111', { query: 'pnpm', now: 5000 })
+    // FTS search over rules + last_used_at refresh.
+    const hits = db.searchRules('rule-111111', { query: 'pnpm', now: 5000 })
     expect(hits).toHaveLength(1)
-    expect(hits[0].id).toBe(first.memory.id)
+    expect(hits[0].id).toBe(first.rule.id)
     expect(hits[0].lastUsedAt).toBe(5000)
 
-    const decisions = db.recallMemories('mem-111111', { kind: 'decision', now: 6000 })
-    expect(decisions).toHaveLength(1)
-    expect(decisions[0].content).toContain('WAL mode')
+    // Bot-scoped single delete rejects cross-bot and missing IDs and removes FTS + row in a tx.
+    expect(db.deleteRule('rule-111111', otherBotRule.rule.id)).toBeNull()
+    expect(db.deleteRule('rule-111111', 999999)).toBeNull()
+    const removed = db.deleteRule('rule-111111', decision.rule.id)
+    expect(removed?.id).toBe(decision.rule.id)
+    expect(removed?.content).toContain('WAL mode')
+    expect(db.searchRules('rule-111111', { query: 'WAL', now: 6000 })).toHaveLength(0)
+    expect(db.listRules('rule-222222')).toHaveLength(1)
+    db.verifyFtsIntegrity()
 
-    // Prune policy: cap at 500 memories per bot, evicting oldest last_used_at while preserving recently recalled entries.
-    const keepOldestId = first.memory.id
-    for (let i = 0; i < BOT_MEMORY_MAX_PER_BOT + 12; i++) {
-      db.rememberMemory('mem-111111', {
+    // Prune policy: cap at 500 rules per bot, evicting oldest last_used_at while preserving recently searched entries.
+    const keepOldestId = first.rule.id
+    for (let i = 0; i < BOT_RULE_MAX_PER_BOT + 12; i++) {
+      db.addRule('rule-111111', {
         content: `Durable item number ${i} with unique tag tok${i}`,
-        kind: 'fact',
         now: 10_000 + i,
       })
-      // Keep the very first memory fresh by recalling it partway through so it survives eviction.
+      // Keep the very first rule fresh by searching it partway through so it survives eviction.
       if (i === 50) {
-        db.recallMemories('mem-111111', { query: 'pnpm', now: 900_000 })
+        db.searchRules('rule-111111', { query: 'pnpm', now: 900_000 })
       }
     }
 
-    const remaining = db.listMemories('mem-111111')
-    expect(remaining).toHaveLength(BOT_MEMORY_MAX_PER_BOT)
-    // The recalled memory (last_used_at = 900_000) survived while older untouched items were evicted.
-    expect(remaining.some((m) => m.id === keepOldestId)).toBe(true)
-    expect(remaining.some((m) => m.content.includes('tok0'))).toBe(false)
-    expect(remaining.some((m) => m.content.includes(`tok${BOT_MEMORY_MAX_PER_BOT + 11}`))).toBe(true)
+    const remaining = db.listRules('rule-111111')
+    expect(remaining).toHaveLength(BOT_RULE_MAX_PER_BOT)
+    // The searched rule (last_used_at = 900_000) survived while older untouched items were evicted.
+    expect(remaining.some((r) => r.id === keepOldestId)).toBe(true)
+    expect(remaining.some((r) => r.content.includes('tok0'))).toBe(false)
+    expect(remaining.some((r) => r.content.includes(`tok${BOT_RULE_MAX_PER_BOT + 11}`))).toBe(true)
     db.verifyFtsIntegrity()
   })
 
-  it('injects capped memories into persona prompt at session start and survives restart', async () => {
-    // Verify item cap (50) and token cap on renderBotMemorySection.
-    const manyMemories = Array.from({ length: 80 }, (_, i) => ({
-      kind: 'fact' as const,
-      content: `Remembered project fact #${i}`,
+  it('injects capped rules into persona prompt at session start, broadcasts/audits deleteRule, and survives restart', async () => {
+    // Verify item cap (50) and token cap on renderBotRulesSection.
+    const manyRules = Array.from({ length: 80 }, (_, i) => ({
+      content: `Saved project rule #${i}`,
     }))
-    const section50 = renderBotMemorySection(manyMemories)
-    expect(section50.startsWith('## Long-term memory\n')).toBe(true)
+    const section50 = renderBotRulesSection(manyRules)
+    expect(section50.startsWith('## Rules\n')).toBe(true)
     expect(section50.split('\n').slice(1)).toHaveLength(50)
+    expect(section50.split('\n')[1]).toBe('- Saved project rule #0')
 
-    const tightTokenSection = renderBotMemorySection(manyMemories, { maxItems: 50, maxTokens: 60 })
+    const tightTokenSection = renderBotRulesSection(manyRules, { maxItems: 50, maxTokens: 60 })
     expect(tightTokenSection.split('\n').slice(1).length).toBeLessThan(10)
 
     const prompt = renderBotPersonaPrompt({
-      memories: [{ kind: 'preference', content: 'Always use TypeScript strict mode' }],
+      rules: [{ content: 'Always use TypeScript strict mode' }],
     })
+    expect(prompt).toContain('## Conversation history and rules')
     expect(prompt).toContain('bot_search_history')
     expect(prompt).toContain('bot_read_message')
-    expect(prompt).toContain('remember')
-    expect(prompt).toContain('recall_memories')
-    expect(prompt).toContain('## Long-term memory')
-    expect(prompt).toContain('- [preference] Always use TypeScript strict mode')
+    expect(prompt).toContain('add_rule')
+    expect(prompt).toContain('list_rules')
+    expect(prompt).toContain('remove_rule')
+    expect(prompt).toContain('## Rules')
+    expect(prompt).toContain('- Always use TypeScript strict mode')
+    expect(prompt).not.toContain('[preference]')
+    expect(prompt).not.toContain('## Long-term memory')
 
-    // End-to-end manager test: tool saves a memory -> restart -> next session prompt includes it.
+    // End-to-end manager test: tool saves a rule -> restart -> next session prompt includes it -> IPC deleteRule broadcasts & audits.
     const dataDir = await makeTempDir()
+    const ruleBroadcasts: Array<AppEvents['bots:rules']> = []
     const fake1 = createFakeBackend({
       onPrompt: async (_msg, emit, sessionOptions) => {
-        const remember = sessionOptions.customTools?.find((t) => t.name === 'remember')
-        await remember?.execute({ content: 'User timezone is Pacific/Auckland', kind: 'fact' })
-        emit({ type: 'text', delta: 'Remembered!' })
+        const addRule = sessionOptions.customTools?.find((t) => t.name === 'add_rule')
+        await addRule?.execute({ content: 'User timezone is Pacific/Auckland' })
+        emit({ type: 'text', delta: 'Rule saved!' })
         emit({ type: 'message_end' })
         emit({ type: 'settled', aborted: false })
       },
@@ -1696,24 +1724,29 @@ describe('long-term memory: remember upsert/dedupe, recall_memories FTS search, 
       backend: fake1.backend,
       dataDir: () => dataDir,
       emitEvent: (ev, payload) => {
+        if (ev === 'bots:rules') ruleBroadcasts.push(payload as AppEvents['bots:rules'])
         if (ev === 'bots:event' && (payload as AppEvents['bots:event']).event.type === 'settled') {
           for (const done of settled1Waiters.splice(0)) done()
         }
       },
     })
-    const bot = await mgr1.api.create({ name: 'MemoryAssistant', profile: 'Be helpful.' })
+    const bot = await mgr1.api.create({ name: 'RulesAssistant', profile: 'Be helpful.' })
     const p1 = new Promise<void>((r) => settled1Waiters.push(r))
     await mgr1.api.prompt(bot.id, 'My timezone is Pacific/Auckland')
     await p1
+    expect(ruleBroadcasts.at(-1)?.botId).toBe(bot.id)
+    expect(ruleBroadcasts.at(-1)?.rules.map((r) => r.content)).toEqual(['User timezone is Pacific/Auckland'])
     mgr1.shutdown()
 
     // Restart with a fresh BotsApi instance pointing to the same dataDir.
     const fake2 = createFakeBackend()
     const settled2Waiters: Array<() => void> = []
+    const restartsBroadcasts: Array<AppEvents['bots:rules']> = []
     const mgr2 = createBotsApi({
       backend: fake2.backend,
       dataDir: () => dataDir,
       emitEvent: (ev, payload) => {
+        if (ev === 'bots:rules') restartsBroadcasts.push(payload as AppEvents['bots:rules'])
         if (ev === 'bots:event' && (payload as AppEvents['bots:event']).event.type === 'settled') {
           for (const done of settled2Waiters.splice(0)) done()
         }
@@ -1725,8 +1758,17 @@ describe('long-term memory: remember upsert/dedupe, recall_memories FTS search, 
     await mgr2.api.prompt(bot.id, 'What timezone am I in?')
     await p2
 
-    expect(fake2.createdSessions[0].personaPrompt).toContain('## Long-term memory')
-    expect(fake2.createdSessions[0].personaPrompt).toContain('[fact] User timezone is Pacific/Auckland')
+    expect(fake2.createdSessions[0].personaPrompt).toContain('## Rules')
+    expect(fake2.createdSessions[0].personaPrompt).toContain('- User timezone is Pacific/Auckland')
+
+    const listed = await mgr2.api.listRules(bot.id)
+    expect(listed).toHaveLength(1)
+    expect(await mgr2.api.deleteRule(bot.id, listed[0].id)).toBe(true)
+    expect(await mgr2.api.deleteRule(bot.id, listed[0].id)).toBe(false)
+    expect(await mgr2.api.listRules(bot.id)).toEqual([])
+    expect(restartsBroadcasts.at(-1)).toEqual({ botId: bot.id, rules: [] })
+    const botActivity = activityLog('bot')
+    expect(botActivity.some((e) => e.label === 'User: Remove bot rule' && e.detail.includes('Pacific/Auckland'))).toBe(true)
   })
 })
 
@@ -2265,7 +2307,7 @@ describe('idle compact-on-resume and proactive idle compaction', () => {
     await t3
 
     expect(requestOrder).toEqual(['compaction', 'resumed_prompt'])
-    expect(compactionPromptText).toContain('Preserve durable user facts, preferences')
+    expect(compactionPromptText).toContain('Preserve durable rules — user preferences')
     expect(resumedTurnPayload).toContain('Durable preferences preserved.')
     expect(resumedTurnPayload).not.toContain('NEBULA-7711')
 
@@ -2576,7 +2618,7 @@ describe('idle compact-on-resume and proactive idle compaction', () => {
     await turn1
     expect(recorded[0]!.tools).toContain('powershell')
     expect(recorded[0]!.tools).not.toContain('bash')
-    expect(recorded[0]!.tools).toContain('remember')
+    expect(recorded[0]!.tools).toContain('add_rule')
 
     // 2. Idle syncSettings switches bot session to bash immediately.
     const bashAi: AiSettings = { ...baseAi, windowsShellTool: 'bash' }
@@ -2752,7 +2794,7 @@ describe('idle compact-on-resume and proactive idle compaction', () => {
     expect(db.getBot('ro-bot')?.profile).toBe('Previously readonly.')
     expect(db.getBot('ask-bot')?.parentBotId).toBe('ro-bot')
     expect(db.searchMessages('ro-bot', { query: 'preserved' })).toHaveLength(1)
-    expect(db.listMemories('ro-bot').map((m) => m.content)).toEqual(['v5 preserved memory'])
+    expect(db.listRules('ro-bot').map((r) => r.content)).toEqual(['v5 preserved memory'])
     expect([...db.getAlwaysAllowedTools('ro-bot')]).toEqual(['create_issue'])
     expect(() => db.verifyFtsIntegrity()).not.toThrow()
     db.close()
@@ -2897,13 +2939,13 @@ describe('schema v7 migration (bots.instructions -> bots.profile)', () => {
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(8)
+    expect(BOTS_SCHEMA_VERSION).toBe(9)
     expect(db.listBots()).toHaveLength(2)
     expect(db.getBot('md-bot')?.profile).toBe('# Role\n\nFocus on clarity.\n\n- Be thorough')
     expect(db.getBot('empty-bot')?.profile).toBe('')
     expect(db.getBot('empty-bot')?.parentBotId).toBe('md-bot')
     expect(db.searchMessages('md-bot', { query: 'preserved' })).toHaveLength(1)
-    expect(db.listMemories('md-bot').map((m) => m.content)).toEqual(['v6 preserved memory'])
+    expect(db.listRules('md-bot').map((r) => r.content)).toEqual(['v6 preserved memory'])
     expect([...db.getAlwaysAllowedTools('md-bot')]).toEqual(['create_issue'])
     expect(() => db.verifyFtsIntegrity()).not.toThrow()
 
@@ -3572,5 +3614,77 @@ describe('BotsApi queued message steering and removal', () => {
     expect(abortFake.clearQueueCalls.length).toBeGreaterThanOrEqual(1)
     expect((await abortMgr.api.open(abortBot.id)).transcript.queued).toBeUndefined()
     expect(abortFake.receivedPrompts.map((p) => p.message)).toEqual(['hold'])
+  })
+})
+
+describe('schema v9 migration (bot_memory -> bot_rules, drop kind, content-only FTS)', () => {
+  it('migrates v8 bots.sqlite destructively to v9, preserves rows/linkage/timestamps, and rebuilds bot_rules_fts', async () => {
+    const dataDir = await makeTempDir('opengit-bot-v9-mig-')
+    const dbPath = path.join(dataDir, 'bots.sqlite')
+
+    const raw = openSqliteConnection(dbPath)
+    configureSqliteConnection(raw)
+    migrateDatabase(raw, { name: 'bots', migrations: BOTS_MIGRATIONS.slice(0, 8) })
+    raw.prepare(
+      `INSERT INTO bots (id, name, created_at, updated_at, profile, greeted, unread)
+       VALUES (?, ?, ?, ?, ?, 0, 0)`,
+    ).run('rules-bot', 'Rules Bot', 1000, 1000, 'Keep rules.')
+    raw.prepare(
+      `INSERT INTO bot_memory (bot_id, kind, content, source_message_id, created_at, updated_at, last_used_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    ).run('rules-bot', 'fact', 'Timezone is Pacific/Auckland', 11, 1001, 1002, 2001)
+    raw.prepare(
+      `INSERT INTO bot_memory (bot_id, kind, content, source_message_id, created_at, updated_at, last_used_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    ).run('rules-bot', 'preference', 'Always use pnpm', 12, 1003, 1004, 2002)
+    raw.prepare(
+      `INSERT INTO bot_memory (bot_id, kind, content, source_message_id, created_at, updated_at, last_used_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    ).run('rules-bot', 'decision', 'Use SQLite WAL mode', 13, 1005, 1006, 2003)
+    raw.prepare(
+      `INSERT INTO bot_memory (bot_id, kind, content, source_message_id, created_at, updated_at, last_used_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    ).run('rules-bot', 'entity', 'Lead reviewer is Alice', 14, 1007, 1008, 2004)
+    raw.exec("INSERT INTO bot_memory_fts(bot_memory_fts) VALUES('rebuild');")
+    raw.close()
+
+    const db = openBotsDb(dbPath)
+    closeables.push(() => db.close())
+    expect(db.getSchemaVersion()).toBe(9)
+    expect(BOTS_SCHEMA_VERSION).toBe(9)
+
+    const rules = db.listRules('rules-bot')
+    expect(rules.map((r) => r.content)).toEqual([
+      'Lead reviewer is Alice',
+      'Use SQLite WAL mode',
+      'Always use pnpm',
+      'Timezone is Pacific/Auckland',
+    ])
+    expect(rules.find((r) => r.content === 'Always use pnpm')).toMatchObject({
+      sourceMessageId: 12,
+      createdAt: 1003,
+      updatedAt: 1004,
+      lastUsedAt: 2002,
+    })
+
+    // FTS search and single delete work on rebuilt content-only bot_rules_fts.
+    const found = db.searchRules('rules-bot', { query: 'pnpm', now: 3000 })
+    expect(found).toHaveLength(1)
+    expect(db.deleteRule('rules-bot', found[0].id)?.content).toBe('Always use pnpm')
+    expect(db.searchRules('rules-bot', { query: 'pnpm', now: 3001 })).toHaveLength(0)
+    expect(() => db.verifyFtsIntegrity()).not.toThrow()
+
+    const verify = openSqliteConnection(dbPath)
+    try {
+      const tables = (verify.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>).map((t) => t.name)
+      expect(tables).toContain('bot_rules')
+      expect(tables).toContain('bot_rules_fts')
+      expect(tables).not.toContain('bot_memory')
+      expect(tables).not.toContain('bot_memory_fts')
+      expect(hasColumn(verify, 'bot_rules', 'kind')).toBe(false)
+      expect(hasColumn(verify, 'bot_rules', 'content')).toBe(true)
+    } finally {
+      verify.close()
+    }
   })
 })

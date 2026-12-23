@@ -175,8 +175,8 @@ thinking & tool calls** toggle in the bot header and menu reveals the full persi
 thinking blocks and tool-call chips independently of Agent Chat's minimal view.
 Each profile stores bot metadata,
 per-bot trace-visibility settings, transcripts, external-content FTS5 search indexes,
-and long-term memories in `bots.sqlite` (WAL mode, cascading `bot_messages` and
-`bot_memory`) alongside per-bot home folders under `bots/<botId>/{AGENTS.md, chat-history.jsonl}` (no `pi/` directory).
+and saved rules in `bots.sqlite` (WAL mode, cascading `bot_messages` and
+`bot_rules`) alongside per-bot home folders under `bots/<botId>/{AGENTS.md, chat-history.jsonl}` (no `pi/` directory).
 `AGENTS.md` is atomically generated from SQLite on create and update (write-first
 so a failed write aborts the update), serving as the bot's sole instruction
 source (loaded home-only with no ancestor/global discovery) with its identity
@@ -195,10 +195,12 @@ bot-menu action (with optional focus instructions and `compaction_start` /
 SQLite history intact; SQLite FTS5 BM25 retrieval tools
 (`bot_search_history`, `bot_read_message`) run without prompting
 to recover pre-compaction messages and tool outputs (excluding thinking); and
-agent-driven long-term memory tools (`remember` with upsert deduplication and
-500-entry LRU pruning, `recall_memories`) inject the newest/most-relevant memories
-(capped at 50 items and by tokens) into each session's `## Long-term memory`
-persona prompt at startup. Bot tools run on a formal tool registry
+agent-driven rule tools (`add_rule` with upsert deduplication and
+500-entry LRU pruning, `list_rules` with `#id` output, and bot-scoped
+`remove_rule`) inject the newest/most-relevant rules (capped at 50 items and by
+tokens) as plain bullets into each session's `## Rules` persona prompt at
+startup, and users can inspect and remove saved rules from the Bots pane
+**Rules** panel. Bot tools run on a formal tool registry
 (`BotToolRegistry`) with permission categories (`sandbox`, `retrieval`,
 `communication`, `opengit-read`, `opengit-action`, `agent-management`), default
 approval policies, shared `BotToolContext` (`{ botId, profileIdentity, emit,

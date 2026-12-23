@@ -878,14 +878,14 @@ export function toolSummary(tool: string, args: unknown): string {
       return text('name') || text('path')
     case 'bot_attachment_delete':
       return text('attachmentId')
-    case 'remember': {
-      const kind = text('kind')
+    case 'add_rule': {
       const content = text('content').replace(/\s+/g, ' ').trim()
-      const snippet = content.length > 120 ? `${content.slice(0, 119).trimEnd()}…` : content
-      return kind ? `[${kind}] ${snippet}` : snippet
+      return content.length > 120 ? `${content.slice(0, 119).trimEnd()}…` : content
     }
-    case 'recall_memories':
+    case 'list_rules':
       return text('query') || 'recent'
+    case 'remove_rule':
+      return input.id !== undefined ? `#${String(input.id)}` : ''
     case 'message_bot': {
       const target = text('botId')
       const body = text('text').replace(/\s+/g, ' ').trim()
@@ -929,16 +929,15 @@ export function toolInput(tool: string, args: unknown, summary?: string): string
     case 'bot_read_message':
     case 'bot_read_attachment':
     case 'bot_attachment_delete':
-    case 'recall_memories':
+    case 'list_rules':
+    case 'remove_rule':
     case 'bot_status':
     case 'stop_bot':
     case 'list_bots':
       return undefined
-    case 'remember': {
-      const kind = text('kind')
+    case 'add_rule': {
       const content = text('content').trim()
-      const full = kind ? `[${kind}] ${content}` : content
-      return full && full !== summary ? capToolText(full, MAX_TOOL_INPUT_CHARS) : undefined
+      return content && content !== summary ? capToolText(content, MAX_TOOL_INPUT_CHARS) : undefined
     }
     case 'message_bot': {
       const target = text('botId').trim()

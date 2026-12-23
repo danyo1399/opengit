@@ -62,15 +62,21 @@ describe('SQLite migration framework & recovery E2E', () => {
     await page.getByTestId('bots-panel').waitFor()
     await page.getByTestId('bot-row').filter({ hasText: 'Upgraded Bot' }).waitFor()
 
-    // Confirm on-disk schema was upgraded to v8, access_mode was dropped, instructions was renamed to profile, and bot_attachments exists.
+    // Confirm on-disk schema was upgraded to v9, access_mode was dropped, instructions was renamed to profile, bot_attachments exists, and bot_memory became bot_rules without kind.
     const check = openSqliteConnection(dbPath)
     try {
       expect(getUserVersion(check)).toBe(BOTS_SCHEMA_VERSION)
-      expect(BOTS_SCHEMA_VERSION).toBe(8)
+      expect(BOTS_SCHEMA_VERSION).toBe(9)
       expect(hasColumn(check, 'bots', 'access_mode')).toBe(false)
       expect(hasColumn(check, 'bots', 'instructions')).toBe(false)
       expect(hasColumn(check, 'bots', 'profile')).toBe(true)
       expect(hasColumn(check, 'bot_attachments', 'stored_path')).toBe(true)
+      expect(hasColumn(check, 'bot_rules', 'content')).toBe(true)
+      expect(hasColumn(check, 'bot_rules', 'kind')).toBe(false)
+      const tableNames = (check.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>).map((r) => r.name)
+      expect(tableNames).not.toContain('bot_memory')
+      expect(tableNames).not.toContain('bot_memory_fts')
+      expect(tableNames).toContain('bot_rules_fts')
       const row = check.prepare('SELECT profile FROM bots WHERE id = ?').get('upgraded-bot-112233') as { profile?: string } | undefined
       expect(row?.profile).toBe('Migrated from v1.')
     } finally {
@@ -89,6 +95,7 @@ describe('SQLite migration framework & recovery E2E', () => {
       expect(activityEntries.value.some((e) => e.label === 'Database migration' && e.detail.includes('bots v5 → v6'))).toBe(true)
       expect(activityEntries.value.some((e) => e.label === 'Database migration' && e.detail.includes('bots v6 → v7'))).toBe(true)
       expect(activityEntries.value.some((e) => e.label === 'Database migration' && e.detail.includes('bots v7 → v8'))).toBe(true)
+      expect(activityEntries.value.some((e) => e.label === 'Database migration' && e.detail.includes('bots v8 → v9'))).toBe(true)
     }
   })
 

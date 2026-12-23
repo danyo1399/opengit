@@ -388,7 +388,7 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     expect(existsSync(path.join(botsDir, botId))).toBe(false)
   })
 
-  test('supports manual compaction with notices, post-compaction history lookup, and long-term memory injection after restart', async () => {
+  test('supports manual compaction with notices, post-compaction history lookup, and rules injection after restart', async () => {
     const fixture = await createFixture(async (f) => {
       await f.write('README.md', '# long-lived bot demo\n')
       f.commit('First', '2026-11-01T10:00:00Z')
@@ -410,16 +410,16 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
 
       const lastMsg = req.messages.at(-1)
 
-      // Turn 1: user shares a secret code + a durable preference -> bot calls remember(), then replies.
+      // Turn 1: user shares a secret code + a durable rule -> bot calls add_rule(), then replies.
       if (req.lastUser.includes('ORION-9942')) {
-        if (lastMsg?.role === 'tool' && lastMsg.text.includes('Saved memory')) {
+        if (lastMsg?.role === 'tool' && lastMsg.text.includes('Saved rule')) {
           return 'Saved your pnpm preference and noted deployment code ORION-9942.'
         }
         return {
           type: 'tool_call',
-          id: 'call-remember-1',
-          name: 'remember',
-          args: { content: 'User always prefers pnpm over npm', kind: 'preference' },
+          id: 'call-add-rule-1',
+          name: 'add_rule',
+          args: { content: 'User always prefers pnpm over npm' },
         }
       }
 
@@ -487,7 +487,7 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     const [botId] = await fs.readdir(botsDir)
     const chatHistoryPath = path.join(botsDir, botId, 'chat-history.jsonl')
 
-    // Turn 1: saves long-term memory via `remember` without requiring user approval.
+    // Turn 1: saves rule via `add_rule` without requiring user approval.
     await page.getByTestId('bot-input').fill('Remember deployment code ORION-9942, and I always prefer pnpm over npm.')
     await page.getByTestId('bot-input').press('Enter')
     await page.getByTestId('bot-message-assistant').filter({ hasText: 'Saved your pnpm preference' }).waitFor()
@@ -551,8 +551,9 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     await page.getByTestId('bot-message-assistant').filter({ hasText: 'You prefer pnpm over npm.' }).waitFor()
 
     expect(postRestartRequest).not.toBeNull()
-    expect(postRestartRequest!.system).toContain('## Long-term memory')
-    expect(postRestartRequest!.system).toContain('[preference] User always prefers pnpm over npm')
+    expect(postRestartRequest!.system).toContain('## Rules')
+    expect(postRestartRequest!.system).toContain('- User always prefers pnpm over npm')
+    expect(postRestartRequest!.system).not.toContain('## Long-term memory')
     expect(postRestartRequest!.system).toContain('bot_search_history')
   })
 
@@ -758,7 +759,7 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
 
     expect(resumePhaseOrder).toEqual(['compaction', 'large_prompt'])
     expect(resumeCompactionReq).not.toBeNull()
-    expect(resumeCompactionReq!.lastUser).toContain('Preserve durable user facts, preferences')
+    expect(resumeCompactionReq!.lastUser).toContain('Preserve durable rules — user preferences')
     expect(largeResumePromptReq).not.toBeNull()
     expect(largeResumePromptReq!.messages.some((m) => m.text.includes('Compacted idle summary preserved.'))).toBe(true)
     expect(largeResumePromptReq!.messages.some((m) => m.text.includes('COLD-CACHE-SECRET-8821'))).toBe(false)

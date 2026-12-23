@@ -16,6 +16,7 @@ import {
 import type {
   BotAttachmentRecord,
   BotDetail,
+  BotRuleItem,
   BotSummary,
   BotsDatabaseDegradedInfo,
   CreateBotInput,
@@ -53,6 +54,10 @@ export interface BotStoreState {
   attachmentsByBot: Record<string, BotAttachmentRecord[]>
   /** Tracks which bots have loaded attachment metadata at least once. */
   attachmentsLoadedByBot: Record<string, boolean>
+  /** Saved rules keyed by `botId`. */
+  rulesByBot: Record<string, BotRuleItem[]>
+  /** Tracks which bots have loaded rules at least once. */
+  rulesLoadedByBot: Record<string, boolean>
 
   hydrate: () => Promise<void>
   togglePane: (open?: boolean) => void
@@ -75,6 +80,9 @@ export interface BotStoreState {
   loadBotAttachments: (botId: string) => Promise<BotAttachmentRecord[]>
   syncBotAttachments: (payload: { botId: string; attachments: BotAttachmentRecord[]; totalSizeBytes?: number }) => void
   deleteBotAttachment: (botId: string, attachmentId: string) => Promise<boolean>
+  loadBotRules: (botId: string) => Promise<BotRuleItem[]>
+  syncBotRules: (payload: { botId: string; rules: BotRuleItem[] }) => void
+  deleteBotRule: (botId: string, ruleId: number) => Promise<boolean>
   abortBot: (botId: string) => Promise<void>
   compactBot: (botId: string, customInstructions?: string) => Promise<boolean>
   setBotModel: (botId: string, model: AiModelRef | null) => Promise<void>
@@ -105,6 +113,8 @@ const INITIAL_STATE = {
   drafts: {} as Record<string, string>,
   attachmentsByBot: {} as Record<string, BotAttachmentRecord[]>,
   attachmentsLoadedByBot: {} as Record<string, boolean>,
+  rulesByBot: {} as Record<string, BotRuleItem[]>,
+  rulesLoadedByBot: {} as Record<string, boolean>,
 }
 
 export const useBots = create<BotStoreState>()((set, get) => {
@@ -125,6 +135,12 @@ export const useBots = create<BotStoreState>()((set, get) => {
           ? {
               attachmentsByBot: { ...state.attachmentsByBot, [detail.bot.id]: detail.attachments },
               attachmentsLoadedByBot: { ...state.attachmentsLoadedByBot, [detail.bot.id]: true },
+            }
+          : {}),
+        ...(detail.rules !== undefined
+          ? {
+              rulesByBot: { ...state.rulesByBot, [detail.bot.id]: detail.rules },
+              rulesLoadedByBot: { ...state.rulesLoadedByBot, [detail.bot.id]: true },
             }
           : {}),
         error: null,
@@ -268,6 +284,8 @@ export const useBots = create<BotStoreState>()((set, get) => {
         const drafts = { ...state.drafts }
         const attachmentsByBot = { ...state.attachmentsByBot }
         const attachmentsLoadedByBot = { ...state.attachmentsLoadedByBot }
+        const rulesByBot = { ...state.rulesByBot }
+        const rulesLoadedByBot = { ...state.rulesLoadedByBot }
         delete transcripts[botId]
         delete botModels[botId]
         delete botReasoningEfforts[botId]
@@ -275,6 +293,8 @@ export const useBots = create<BotStoreState>()((set, get) => {
         delete drafts[botId]
         delete attachmentsByBot[botId]
         delete attachmentsLoadedByBot[botId]
+        delete rulesByBot[botId]
+        delete rulesLoadedByBot[botId]
         return {
           bots: state.bots.filter((bot) => bot.id !== botId),
           transcripts,
@@ -284,6 +304,8 @@ export const useBots = create<BotStoreState>()((set, get) => {
           drafts,
           attachmentsByBot,
           attachmentsLoadedByBot,
+          rulesByBot,
+          rulesLoadedByBot,
           activeBotId: state.activeBotId === botId ? null : state.activeBotId,
         }
       })
@@ -370,6 +392,45 @@ export const useBots = create<BotStoreState>()((set, get) => {
         return deleted
       } catch (cause) {
         toast('error', 'Could not delete attachment', errorMessage(cause))
+        return false
+      }
+    },
+
+    loadBotRules: async (botId) => {
+      try {
+        const rules = await api.bots.listRules(botId)
+        set((state) => ({
+          rulesByBot: { ...state.rulesByBot, [botId]: rules },
+          rulesLoadedByBot: { ...state.rulesLoadedByBot, [botId]: true },
+        }))
+        return rules
+      } catch (cause) {
+        toast('error', 'Could not load rules', errorMessage(cause))
+        return get().rulesByBot[botId] ?? []
+      }
+    },
+
+    syncBotRules: ({ botId, rules }) => {
+      set((state) => ({
+        rulesByBot: { ...state.rulesByBot, [botId]: rules },
+        rulesLoadedByBot: { ...state.rulesLoadedByBot, [botId]: true },
+      }))
+    },
+
+    deleteBotRule: async (botId, ruleId) => {
+      try {
+        const deleted = await api.bots.deleteRule(botId, ruleId)
+        if (deleted) {
+          set((state) => ({
+            rulesByBot: {
+              ...state.rulesByBot,
+              [botId]: (state.rulesByBot[botId] ?? []).filter((item) => item.id !== ruleId),
+            },
+          }))
+        }
+        return deleted
+      } catch (cause) {
+        toast('error', 'Could not remove rule', errorMessage(cause))
         return false
       }
     },
