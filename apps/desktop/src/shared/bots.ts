@@ -316,9 +316,7 @@ export function renderBotAgentsMd(bot: BotAgentsMdData): string {
   lines.push('---')
   const sections: string[] = [`You are "${bot.name.trim()}", a persistent AI assistant inside opengit.`]
   if (bot.homeDir?.trim()) {
-    sections.push(
-      `Your dedicated home folder is ${bot.homeDir.trim()}. You are not tied to a Git repository unless the user asks you to work with a specific path.`,
-    )
+    sections.push(`Your dedicated home folder is ${bot.homeDir.trim()}.`)
   }
   const profileBody = bot.profile.replace(/\r\n/g, '\n')
   if (profileBody) {

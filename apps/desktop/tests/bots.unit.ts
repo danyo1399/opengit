@@ -326,9 +326,8 @@ describe('AGENTS.md generation and parsing round-trip', () => {
     expect(rendered).toContain('model: { provider: anthropic, id: claude-sonnet-4-5 }')
     expect(rendered).not.toContain('\nprofile:')
     expect(rendered).toContain('You are "Reviewer", a persistent AI assistant inside opengit.')
-    expect(rendered).toContain(
-      `Your dedicated home folder is ${homeDir}. You are not tied to a Git repository unless the user asks you to work with a specific path.`,
-    )
+    expect(rendered).toContain(`Your dedicated home folder is ${homeDir}.`)
+    expect(rendered).not.toContain('You are not tied to a Git repository')
     expect(rendered).toContain('\n\n## Profile\n\n# Role\n\nReview changes carefully.')
     expect(rendered).toContain('\n\n## Chat history\n\nYour conversation history is stored in the `chat-history.jsonl` file in your home folder.')
     expect(rendered.toLowerCase()).not.toContain('sqlite')
