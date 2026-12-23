@@ -7,6 +7,7 @@ import { MIN_GIT_VERSION } from '../shared/gitStatus'
 import { LIVE_SERVER_PREFERRED_PORT } from '../shared/settings'
 import { createAiApi } from './ai'
 import { createAppApi } from './appApi'
+import { CheckoutCache, DEFAULT_CHECKOUT_CACHE_TTL_MS } from './checkoutCache'
 import { createGitApi, retryingSignIn, type SignInRecovery } from './git'
 import { applyStoredCredentials, checkStoredTokens, createGitHubApi, refusedSignInHint, repositoryAccessHint, stopTokenRefreshTimer } from './github'
 import { createGitHubAccountStore } from './githubAccounts'
@@ -63,7 +64,14 @@ export interface StartApiOptions {
  * start answering the renderer's calls.
  */
 export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle> {
-  const repos = new RepoManager((repoPath, reason) => broadcast('repo:changed', { repoPath, reason }))
+  const checkoutCache = new CheckoutCache({
+    ttlMs: DEFAULT_CHECKOUT_CACHE_TTL_MS,
+    onUpdated: (commonDir, checkouts) => broadcast('git:checkouts', { commonDir, checkouts }),
+  })
+  const repos = new RepoManager((repoPath, reason, commonDir) => {
+    checkoutCache.invalidate(commonDir ?? repoPath)
+    broadcast('repo:changed', { repoPath, reason, ...(commonDir ? { commonDir } : {}) })
+  })
   let gitStatus: GitStatus = { status: 'missing', path: '', version: '', minVersion: MIN_GIT_VERSION }
 
   /** Point the engine at the configured git executable. Hooks inherit its PATH. */
@@ -95,6 +103,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     return next
   }
   const initialSettings = await loadSettings()
+  let lastIgnoredPatternsKey = initialSettings.agents.ignoredArtifactPatterns.join('\0')
   await configureGit(initialSettings.gitPath, { broadcast: false })
   // Native surfaces such as dialogs and scrollbars follow the chosen theme.
   applyWindowTheme(initialSettings.theme)
@@ -173,6 +182,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     signIn,
     onProgress: (repoPath, progress) => broadcast('git:progress', { repoPath, progress }),
     getIgnoredArtifactPatterns: async () => (await loadSettings()).agents.ignoredArtifactPatterns,
+    checkoutCache,
   })
   const gitlab = createGitLabApi({
     onIssueCreateProgress: (progress) => broadcast('issue:createProgress', progress),
@@ -196,6 +206,11 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
       chat.setAccess(settings.agents.chatAccess)
       liveServer.setPreferredPort(settings.liveServerUsePreferredPort ? LIVE_SERVER_PREFERRED_PORT : undefined)
       updaterRef?.setOneClickUpdates(settings.previewFeatures.oneClickUpdates)
+      const nextIgnoredPatternsKey = settings.agents.ignoredArtifactPatterns.join('\0')
+      if (nextIgnoredPatternsKey !== lastIgnoredPatternsKey) {
+        lastIgnoredPatternsKey = nextIgnoredPatternsKey
+        checkoutCache.invalidateAll()
+      }
       broadcast('settings:changed', settings)
     },
     updater: {
@@ -306,7 +321,9 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     database: databaseService.api,
   }
 
-  registerApi(api)
+  registerApi(api, {
+    onRepoMutated: (repoPath) => checkoutCache.invalidate(repos.cachedCommonDir(repoPath) ?? repoPath),
+  })
   updaterRef.start()
   // A token revoked while the app was closed is found out now, before a push or a pull runs into it.
   void checkStoredTokens().catch((error: unknown) => {
@@ -332,6 +349,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
       chat.shutdown()
       bots.shutdown()
       aiBackend.shutdown()
+      checkoutCache.clear()
       repos.close()
     },
   }

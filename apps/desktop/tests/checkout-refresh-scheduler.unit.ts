@@ -275,6 +275,45 @@ describe('CheckoutRefreshScheduler', () => {
     await vi.advanceTimersByTimeAsync(20_000)
     expect(run).toHaveBeenCalledTimes(1)
   })
+
+  it('pushes the backstop poll timer forward and clears pending debounce on noteExternalCompletion', async () => {
+    const run = vi.fn(async () => undefined)
+    const scheduler = new CheckoutRefreshScheduler({ run, working: false })
+
+    await scheduler.start()
+    expect(run).toHaveBeenCalledTimes(1)
+
+    // Schedule a debounced refresh at t = 2000ms (due at t = 3000ms).
+    await vi.advanceTimersByTimeAsync(2_000)
+    scheduler.schedule()
+
+    // External update completes at t = 2500ms -> clears debounce and resets idle timer to t = 7500ms.
+    await vi.advanceTimersByTimeAsync(500)
+    scheduler.noteExternalCompletion()
+
+    await vi.advanceTimersByTimeAsync(CHECKOUT_POLL_IDLE_MS - 1)
+    expect(run).toHaveBeenCalledTimes(1)
+
+    await vi.advanceTimersByTimeAsync(1)
+    expect(run).toHaveBeenCalledTimes(2)
+
+    // Calling noteExternalCompletion while a scan is in flight or after dispose is a no-op.
+    const slow = deferred()
+    const slowRun = vi.fn(() => slow.promise)
+    const slowScheduler = new CheckoutRefreshScheduler({ run: slowRun, working: false })
+    const startPromise = slowScheduler.start()
+    slowScheduler.noteExternalCompletion()
+    slow.resolve()
+    await startPromise
+    expect(slowRun).toHaveBeenCalledTimes(1)
+
+    slowScheduler.dispose()
+    slowScheduler.noteExternalCompletion()
+    await vi.advanceTimersByTimeAsync(CHECKOUT_POLL_IDLE_MS * 2)
+    expect(slowRun).toHaveBeenCalledTimes(1)
+
+    scheduler.dispose()
+  })
 })
 
 describe('checkout refresh trigger keys', () => {

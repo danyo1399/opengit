@@ -3,7 +3,7 @@ status: implemented
 tags: ["#agents", "#worktrees", "#checkout", "#git"]
 created: 2026-12-23
 updated: 2026-12-23
-related: [docs/specs/agents-panel-merged-worktree-detection.md, docs/specs/global-agents-indicator.md]
+related: [docs/specs/agents-panel-merged-worktree-detection.md, docs/specs/global-agents-indicator.md, docs/specs/unified-checkout-refresh.md]
 ---
 
 # Agents panel checkout refresh cadence
@@ -23,7 +23,7 @@ Previously, the panel re-ran a full checkout scan whenever its view state receiv
 
 ## Non-goals
 
-- Unifying checkout polling across the Agents panel, commit-graph WIP rows, and the global agents indicator (tracked separately).
+- Unifying checkout polling across the Agents panel, commit-graph WIP rows, and the global agents indicator (specified in `docs/specs/unified-checkout-refresh.md`).
 - Changing git subprocess logging verbosity or levels (tracked separately).
 - Batching or optimizing the individual git commands executed inside a single checkout scan (tracked separately).
 - Adding filesystem watchers to every linked worktree checkout.

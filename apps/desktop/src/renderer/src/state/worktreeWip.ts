@@ -1,97 +1,59 @@
 /**
  * What the graph shows of the repository's linked worktrees: each one with
  * uncommitted changes gets a WIP row of its own (along with any active agent
- * status). The checkouts are looked at again when this one's changes or HEAD
- * change, and every few seconds, as another checkout reports nothing by itself.
+ * status). Checkout summaries are sourced from the shared `checkoutCoordinator`
+ * so the graph, left panel, Agents panel, and global agents indicator all share
+ * a single refresh path per canonical repository.
  */
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type { StoreApi } from 'zustand'
 import type { CheckoutSummary } from '@shared/types'
 import { agentStatusText } from '@shared/agentStatus'
 import { selectWorktreeWip } from '@shared/worktreeStatus'
-import { api } from '@renderer/api/client'
 import { useApp } from '@renderer/state/appStore'
+import {
+  refreshCheckoutsForRepo,
+  resolveCheckoutRepoKey,
+  useRepoCheckouts,
+} from '@renderer/state/checkoutStore'
 import type { RepoState } from '@renderer/state/repoStore'
 import { pathKey } from '@renderer/util/paths'
 
-const REFRESH_MS = 5000
-
-/** Shared checkout summaries per repository so the graph and left panel poll once together. */
-interface CheckoutChannel {
-  checkouts: CheckoutSummary[]
-  signature: string
-  listeners: Set<(checkouts: CheckoutSummary[]) => void>
-  timer: number | null
-  inFlight: boolean
-}
-
-const channels = new Map<string, CheckoutChannel>()
-
-function refreshChannel(repoPath: string, channel: CheckoutChannel): void {
-  if (channel.inFlight) return
-  channel.inFlight = true
-  void api.git
-    .checkouts(repoPath)
-    .then(
-      (next) => {
-        const sig = JSON.stringify(next)
-        if (sig === channel.signature) return
-        channel.signature = sig
-        channel.checkouts = next
-        for (const listener of channel.listeners) listener(next)
-      },
-      () => undefined,
-    )
-    .finally(() => {
-      channel.inFlight = false
-    })
-}
+const EMPTY_CHECKOUTS: CheckoutSummary[] = []
 
 /** Trigger an immediate checkout summary refresh for `repoPath` if any view is subscribed. */
 export function refreshCheckouts(repoPath: string): void {
-  const channel = channels.get(repoPath)
-  if (channel) refreshChannel(repoPath, channel)
+  void refreshCheckoutsForRepo(repoPath)
 }
 
 /**
  * Every checkout of the repository with its dirty counts and ahead/behind status.
- * Multiple views of the same repository share one polling timer.
+ * Shares the unified per-repository checkout coordinator with all other views.
  */
 export function useCheckouts(repoPath: string, enabled: boolean, changeKey?: unknown): CheckoutSummary[] {
-  const [checkouts, setCheckouts] = useState<CheckoutSummary[]>(() => (enabled ? (channels.get(repoPath)?.checkouts ?? []) : []))
+  const info = useApp((state) => state.repoStores[repoPath]?.getState().info ?? null)
+  const repoKey = resolveCheckoutRepoKey(repoPath, info)
+  const fetchPath = info?.mainWorktreePath ?? repoPath
+  const { checkouts, schedule } = useRepoCheckouts({
+    repoKey,
+    fetchPath,
+    enabled,
+  })
+  const changeBaselineRef = useRef<{ repoKey: string; changeKey: unknown } | null>(null)
 
   useEffect(() => {
     if (!enabled) {
-      setCheckouts([])
+      changeBaselineRef.current = null
       return
     }
-    let channel = channels.get(repoPath)
-    if (!channel) {
-      channel = { checkouts: [], signature: '', listeners: new Set(), timer: null, inFlight: false }
-      channels.set(repoPath, channel)
+    const previous = changeBaselineRef.current
+    changeBaselineRef.current = { repoKey, changeKey }
+    if (previous && previous.repoKey === repoKey && previous.changeKey !== changeKey) {
+      schedule()
     }
-    setCheckouts(channel.checkouts)
-    channel.listeners.add(setCheckouts)
-    if (channel.timer === null) {
-      channel.timer = window.setInterval(() => refreshChannel(repoPath, channel!), REFRESH_MS)
-    }
-    refreshChannel(repoPath, channel)
-    return () => {
-      channel!.listeners.delete(setCheckouts)
-      if (channel!.listeners.size === 0) {
-        if (channel!.timer !== null) window.clearInterval(channel!.timer)
-        channels.delete(repoPath)
-      }
-    }
-  }, [repoPath, enabled])
+  }, [repoKey, enabled, changeKey, schedule])
 
-  useEffect(() => {
-    if (!enabled) return
-    const channel = channels.get(repoPath)
-    if (channel) refreshChannel(repoPath, channel)
-  }, [repoPath, enabled, changeKey])
-
-  return checkouts
+  return enabled ? (checkouts ?? EMPTY_CHECKOUTS) : EMPTY_CHECKOUTS
 }
 
 /** An agent at work in a checkout, and where its terminal is. */

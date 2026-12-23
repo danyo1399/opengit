@@ -1109,7 +1109,8 @@ export type FormatDocumentResult =
 export type RepoChangeReason = 'refs' | 'head' | 'index' | 'worktree' | 'operation'
 
 export interface AppEvents {
-  'repo:changed': { repoPath: string; reason: RepoChangeReason }
+  'repo:changed': { repoPath: string; reason: RepoChangeReason; commonDir?: string }
+  'git:checkouts': { commonDir: string; checkouts: CheckoutSummary[] }
   'git:status': GitStatus
   'git:progress': { repoPath: string; progress: GitProgress }
   'op:busy': { repoPath: string; busy: boolean; label: string }

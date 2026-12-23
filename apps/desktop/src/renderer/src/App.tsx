@@ -11,6 +11,7 @@ import {
   notifyDatabaseAlert,
   startNotificationEngagementTracking,
 } from '@renderer/state/notificationsStore'
+import { checkoutCoordinator } from '@renderer/state/checkoutStore'
 import { useRunningChats } from '@renderer/state/runningAgentsStore'
 import { useCliAgents } from '@renderer/state/cliAgentsStore'
 import { useBots } from '@renderer/state/botStore'
@@ -402,7 +403,13 @@ function App() {
   useReposLifecycle()
 
   // React to what the main process reports.
-  useAppEvent('repo:changed', ({ repoPath, reason }) => useApp.getState().repoChanged(repoPath, reason))
+  useAppEvent('repo:changed', ({ repoPath, reason, commonDir }) => {
+    useApp.getState().repoChanged(repoPath, reason)
+    checkoutCoordinator.notifyRepoChanged(repoPath, reason, commonDir)
+  })
+  useAppEvent('git:checkouts', ({ commonDir, checkouts }) => {
+    checkoutCoordinator.receiveExternalUpdate(commonDir, checkouts)
+  })
   useAppEvent('git:status', (gitStatus) => useApp.getState().setGitStatus(gitStatus))
   useAppEvent('op:busy', ({ repoPath, busy, label }) => useApp.getState().setBusy(repoPath, busy ? label : undefined))
   useAppEvent('git:progress', ({ repoPath, progress }) => useApp.getState().setProgress(repoPath, progress))

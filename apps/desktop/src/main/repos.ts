@@ -25,7 +25,7 @@ interface Watcher {
 }
 
 /** Reason for a change inside a repository, inferred from the file that changed. */
-export function classifyChange(relativePath: string): RepoChangeReason {
+export function classifyChange(relativePath: string, options?: { inGitDir?: boolean }): RepoChangeReason {
   const file = relativePath.split(/[\\/]/).join('/')
   const base = file.slice(file.lastIndexOf('/') + 1)
   if (
@@ -43,7 +43,9 @@ export function classifyChange(relativePath: string): RepoChangeReason {
     file === 'config' ||
     file === 'config.worktree' ||
     /(^|\/)\.git\/(config|config\.worktree)$/.test(file) ||
-    /(^|\/)worktrees\/[^/]+\/config\.worktree$/.test(file)
+    /(^|\/)worktrees\/[^/]+\/(config\.worktree|gitdir|locked|commondir)$/.test(file) ||
+    /(^|\/)\.git\/worktrees(\/[^/]+)?$/.test(file) ||
+    (options?.inGitDir === true && /^worktrees(\/[^/]+)?$/.test(file))
   ) {
     return 'refs'
   }
@@ -59,7 +61,7 @@ export class RepoManager {
   private readonly debounceMs: number
 
   constructor(
-    private onChange: (repoPath: string, reason: RepoChangeReason) => void,
+    private onChange: (repoPath: string, reason: RepoChangeReason, commonDir?: string) => void,
     options: { debounceMs?: number } = {},
   ) {
     this.debounceMs = options.debounceMs ?? 200
@@ -106,6 +108,11 @@ export class RepoManager {
       this.repos.set(key, repo)
     }
     return repo
+  }
+
+  /** Cached canonical Git common directory for an already-opened repository handle, or null. */
+  cachedCommonDir(repoPath: string): string | null {
+    return this.repos.get(path.normalize(repoPath))?.commonDir ?? null
   }
 
   /** Forget a repository, e.g. after it was moved or deleted on disk. */
@@ -208,8 +215,8 @@ export class RepoManager {
     const watcher: Watcher = { handles: [], timer: null, reasons: new Set() }
     this.watchers.set(key, watcher)
 
-    const schedule = (relative: string): void => {
-      watcher.reasons.add(classifyChange(relative))
+    const schedule = (relative: string, inGitDir: boolean): void => {
+      watcher.reasons.add(classifyChange(relative, { inGitDir }))
       if (watcher.timer) clearTimeout(watcher.timer)
       watcher.timer = setTimeout(() => {
         watcher.timer = null
@@ -217,22 +224,22 @@ export class RepoManager {
         const reason = reasonFor(watcher.reasons)
         log.debug('repository changed on disk', { repoPath: key, reason, seen: [...watcher.reasons] })
         watcher.reasons.clear()
-        this.onChange(key, reason)
+        this.onChange(key, reason, repo.commonDir)
       }, this.debounceMs)
     }
 
     // A linked worktree keeps its HEAD and index in a private git directory,
     // while the refs live in the shared one: both must be watched.
-    const targets = [repo.gitDir]
-    if (repo.commonDir !== repo.gitDir) targets.push(repo.commonDir)
-    if (!repo.isBare) targets.push(repo.rootDir)
+    const targets: Array<{ dir: string; inGitDir: boolean }> = [{ dir: repo.gitDir, inGitDir: true }]
+    if (repo.commonDir !== repo.gitDir) targets.push({ dir: repo.commonDir, inGitDir: true })
+    if (!repo.isBare) targets.push({ dir: repo.rootDir, inGitDir: false })
 
-    for (const target of targets) {
+    for (const { dir: target, inGitDir } of targets) {
       try {
         const handle = await new Promise<FSWatcher>((resolve, reject) => {
           const watcher = watch(target, { recursive: true }, (_eventType, filename) => {
             const name = filename ?? ''
-            schedule(path.isAbsolute(name) ? path.relative(target, name) : name)
+            schedule(path.isAbsolute(name) ? path.relative(target, name) : name, inGitDir)
           })
           watcher.once('error', reject)
           watcher.on('error', (error) => {
@@ -249,7 +256,7 @@ export class RepoManager {
         recordActivityError({ scope: 'repository', repoPath: key, label: 'File watcher', detail: target, error })
       }
     }
-    log.debug('watching repository', { repoPath: key, targets, watching: watcher.handles.length })
+    log.debug('watching repository', { repoPath: key, targets: targets.map((t) => t.dir), watching: watcher.handles.length })
   }
 
   unwatch(repoPath: string): void {

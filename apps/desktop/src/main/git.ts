@@ -3,6 +3,7 @@ import type { GitProgress, ProgressCallback, Worktree } from '@opengit/core'
 import type { CheckoutSummary } from '../shared/types'
 import { classifyWorktreeFiles, DEFAULT_IGNORED_ARTIFACT_PATTERNS } from '../shared/worktreeStatus'
 import type { GitApi } from '../shared/api'
+import { CheckoutCache } from './checkoutCache'
 import type { RepoManager } from './repos'
 
 /** Largest image served through IPC as a data URL. */
@@ -34,6 +35,8 @@ export interface GitApiContext {
   signIn?: SignInRecovery
   /** Configured untracked artifact patterns to ignore by default in checkout summaries. */
   getIgnoredArtifactPatterns?: () => Promise<readonly string[]>
+  /** Shared cache and in-flight deduplicator for checkout scans across worktrees and windows. */
+  checkoutCache?: CheckoutCache
 }
 
 /** What can be done when git could not sign in to a remote with a token opengit gave it. */
@@ -300,6 +303,142 @@ export function createGitApi(context: GitApiContext): GitApi {
   const progress = (repoPath: string): ProgressCallback => (value) => context.onProgress(repoPath, value)
   /** Run a command that talks to a remote, recovering from a refused token. */
   const remote = <T>(run: () => Promise<T>): Promise<T> => retryingSignIn(context.signIn, run)
+  // Default to ttlMs: 0 so standalone callers/tests get in-flight dedupe without TTL staleness when raw git CLI mutates repos.
+  const checkoutCache = context.checkoutCache ?? new CheckoutCache({ ttlMs: 0 })
+
+  const scanCheckouts = async (current: core.Repo, ignoredPatterns: readonly string[]): Promise<CheckoutSummary[]> => {
+    const list = (await core.listWorktrees(current)).filter((worktree) => !worktree.isBare)
+    const defaultBranch = await resolveDefaultBranch(current, list)
+
+    const uniqueTargets = defaultBranch
+      ? [defaultBranch.remoteRef, defaultBranch.localRef].filter((ref, index, refs): ref is string => {
+          if (!ref) return false
+          const sha = defaultBranch.refShas.get(ref)
+          return refs.findIndex((other) => other && defaultBranch.refShas.get(other) === sha) === index
+        })
+      : []
+
+    let defaultReflogPromise: Promise<ReflogEntry[]> | null = null
+    const getDefaultReflog = (): Promise<ReflogEntry[]> => {
+      if (!defaultBranch?.localRef) return Promise.resolve([])
+      defaultReflogPromise ??= readReflog(current, defaultBranch.localRef)
+      return defaultReflogPromise
+    }
+
+    // What goes on in a checkout is only known by looking at it, so each is opened for itself.
+    const summarise = async (wtPath: string, name: string, isMain: boolean, locked = false): Promise<CheckoutSummary> => {
+      const own = await core.openRepo(wtPath)
+      if (!own) {
+        return {
+          path: wtPath,
+          name,
+          sha: '',
+          isMain,
+          locked,
+          missing: true,
+          changed: 0,
+          trackedChanged: 0,
+          untrackedChanged: 0,
+          ignoredUntrackedCount: 0,
+          unpushed: 0,
+          mergedIntoDefault: true,
+          hasMergedCommits: false,
+          ...(defaultBranch ? { defaultBranch: defaultBranch.name } : {}),
+          ahead: 0,
+          behind: 0,
+        }
+      }
+      const status = await core.getStatus(own)
+      const changes = { modified: 0, added: 0, deleted: 0, conflicted: 0 }
+      for (const file of status.files) {
+        if (file.conflicted) changes.conflicted++
+        else if (file.kind === 'added' || file.kind === 'untracked' || file.kind === 'copied') changes.added++
+        else if (file.kind === 'deleted') changes.deleted++
+        else changes.modified++
+      }
+      const { trackedChanged, untrackedChanged, ignoredUntrackedCount } = classifyWorktreeFiles(status.files, ignoredPatterns)
+      const branch = status.head.type === 'branch' || status.head.type === 'unborn' ? status.head.name : undefined
+      const sha = status.head.type === 'unborn' ? '' : status.head.sha
+
+      let unpushed = 0
+      if (sha) {
+        if (status.branch?.upstream && !status.branch.gone) {
+          unpushed = status.branch.ahead
+        } else if (defaultBranch) {
+          const compareRef = branch === defaultBranch.name ? defaultBranch.remoteRef : (defaultBranch.remoteRef ?? defaultBranch.localRef)
+          if (compareRef) unpushed = await countUnpushed(current, compareRef, sha, defaultBranch.refShas)
+        }
+      }
+
+      let mergedIntoDefault = true
+      let hasMergedCommits = false
+      if (sha && defaultBranch && branch !== defaultBranch.name) {
+        const matchedTargets: string[] = []
+        for (const targetRef of uniqueTargets) {
+          if (defaultBranch.refShas.get(targetRef) === sha || (await core.isAncestor(current, sha, targetRef).catch(() => false))) {
+            matchedTargets.push(targetRef)
+          }
+        }
+        mergedIntoDefault = matchedTargets.length > 0
+        if (mergedIntoDefault) {
+          for (const targetRef of matchedTargets) {
+            if (!(await isOnFirstParent(current, sha, targetRef, defaultBranch.refShas.get(targetRef)))) {
+              hasMergedCommits = true
+              break
+            }
+          }
+          if (!hasMergedCommits && branch) {
+            const defaultReflog = await getDefaultReflog()
+            if (defaultReflogMergedBranch(defaultReflog, sha, branch, defaultBranch.remoteName)) {
+              hasMergedCommits = true
+            } else {
+              const branchReflog = await readReflog(current, `refs/heads/${branch}`)
+              if (branchReflogProducedCommit(branchReflog, sha)) {
+                hasMergedCommits = true
+              }
+            }
+          }
+        } else {
+          // A squashed or rebased branch is never an ancestor of the target, so compare
+          // what landed on each target ref by commit identity instead of by ancestry.
+          for (const targetRef of uniqueTargets) {
+            const targetSha = defaultBranch.refShas.get(targetRef)
+            if (!targetSha || targetSha === sha) continue
+            const landed = await landedMergeCommitCount(current, targetSha, sha)
+            if (landed === null) continue
+            mergedIntoDefault = true
+            if (landed > 0) hasMergedCommits = true
+            break
+          }
+        }
+      }
+      // A branch merged by squash or rebase keeps its original commits, which are not
+      // ancestors of the default branch, so its "unpushed" count would be misleading.
+      if (mergedIntoDefault) unpushed = 0
+
+      return {
+        path: wtPath,
+        name,
+        branch,
+        sha,
+        isMain,
+        locked,
+        missing: false,
+        changed: status.files.length,
+        trackedChanged,
+        untrackedChanged,
+        ignoredUntrackedCount,
+        unpushed,
+        mergedIntoDefault,
+        hasMergedCommits,
+        ...(defaultBranch ? { defaultBranch: defaultBranch.name } : {}),
+        changes,
+        ahead: status.branch?.ahead ?? 0,
+        behind: status.branch?.behind ?? 0,
+      }
+    }
+    return Promise.all(list.map((worktree) => summarise(worktree.path, worktree.name, worktree.isMain, worktree.locked)))
+  }
 
   return {
     status: async (p) => core.getStatus(await repo(p)),
@@ -311,144 +450,13 @@ export function createGitApi(context: GitApiContext): GitApi {
     stashes: async (p) => core.listStashes(await repo(p)),
     submodules: async (p) => core.listSubmodules(await repo(p)),
     worktrees: async (p) => core.listWorktrees(await repo(p)),
-    checkouts: async (p) => {
+    checkouts: async (p, options) => {
       const current = await repo(p)
-      const list = (await core.listWorktrees(current)).filter((worktree) => !worktree.isBare)
-      const [defaultBranch, ignoredPatterns] = await Promise.all([
-        resolveDefaultBranch(current, list),
-        context.getIgnoredArtifactPatterns
-          ? context.getIgnoredArtifactPatterns()
-          : Promise.resolve(DEFAULT_IGNORED_ARTIFACT_PATTERNS),
-      ])
-
-      const uniqueTargets = defaultBranch
-        ? [defaultBranch.remoteRef, defaultBranch.localRef].filter((ref, index, refs): ref is string => {
-            if (!ref) return false
-            const sha = defaultBranch.refShas.get(ref)
-            return refs.findIndex((other) => other && defaultBranch.refShas.get(other) === sha) === index
-          })
-        : []
-
-      let defaultReflogPromise: Promise<ReflogEntry[]> | null = null
-      const getDefaultReflog = (): Promise<ReflogEntry[]> => {
-        if (!defaultBranch?.localRef) return Promise.resolve([])
-        defaultReflogPromise ??= readReflog(current, defaultBranch.localRef)
-        return defaultReflogPromise
-      }
-
-      // What goes on in a checkout is only known by looking at it, so each is opened for itself.
-      const summarise = async (wtPath: string, name: string, isMain: boolean, locked = false): Promise<CheckoutSummary> => {
-        const own = await core.openRepo(wtPath)
-        if (!own) {
-          return {
-            path: wtPath,
-            name,
-            sha: '',
-            isMain,
-            locked,
-            missing: true,
-            changed: 0,
-            trackedChanged: 0,
-            untrackedChanged: 0,
-            ignoredUntrackedCount: 0,
-            unpushed: 0,
-            mergedIntoDefault: true,
-            hasMergedCommits: false,
-            ...(defaultBranch ? { defaultBranch: defaultBranch.name } : {}),
-            ahead: 0,
-            behind: 0,
-          }
-        }
-        const status = await core.getStatus(own)
-        const changes = { modified: 0, added: 0, deleted: 0, conflicted: 0 }
-        for (const file of status.files) {
-          if (file.conflicted) changes.conflicted++
-          else if (file.kind === 'added' || file.kind === 'untracked' || file.kind === 'copied') changes.added++
-          else if (file.kind === 'deleted') changes.deleted++
-          else changes.modified++
-        }
-        const { trackedChanged, untrackedChanged, ignoredUntrackedCount } = classifyWorktreeFiles(status.files, ignoredPatterns)
-        const branch = status.head.type === 'branch' || status.head.type === 'unborn' ? status.head.name : undefined
-        const sha = status.head.type === 'unborn' ? '' : status.head.sha
-
-        let unpushed = 0
-        if (sha) {
-          if (status.branch?.upstream && !status.branch.gone) {
-            unpushed = status.branch.ahead
-          } else if (defaultBranch) {
-            const compareRef = branch === defaultBranch.name ? defaultBranch.remoteRef : (defaultBranch.remoteRef ?? defaultBranch.localRef)
-            if (compareRef) unpushed = await countUnpushed(current, compareRef, sha, defaultBranch.refShas)
-          }
-        }
-
-        let mergedIntoDefault = true
-        let hasMergedCommits = false
-        if (sha && defaultBranch && branch !== defaultBranch.name) {
-          const matchedTargets: string[] = []
-          for (const targetRef of uniqueTargets) {
-            if (defaultBranch.refShas.get(targetRef) === sha || (await core.isAncestor(current, sha, targetRef).catch(() => false))) {
-              matchedTargets.push(targetRef)
-            }
-          }
-          mergedIntoDefault = matchedTargets.length > 0
-          if (mergedIntoDefault) {
-            for (const targetRef of matchedTargets) {
-              if (!(await isOnFirstParent(current, sha, targetRef, defaultBranch.refShas.get(targetRef)))) {
-                hasMergedCommits = true
-                break
-              }
-            }
-            if (!hasMergedCommits && branch) {
-              const defaultReflog = await getDefaultReflog()
-              if (defaultReflogMergedBranch(defaultReflog, sha, branch, defaultBranch.remoteName)) {
-                hasMergedCommits = true
-              } else {
-                const branchReflog = await readReflog(current, `refs/heads/${branch}`)
-                if (branchReflogProducedCommit(branchReflog, sha)) {
-                  hasMergedCommits = true
-                }
-              }
-            }
-          } else {
-            // A squashed or rebased branch is never an ancestor of the target, so compare
-            // what landed on each target ref by commit identity instead of by ancestry.
-            for (const targetRef of uniqueTargets) {
-              const targetSha = defaultBranch.refShas.get(targetRef)
-              if (!targetSha || targetSha === sha) continue
-              const landed = await landedMergeCommitCount(current, targetSha, sha)
-              if (landed === null) continue
-              mergedIntoDefault = true
-              if (landed > 0) hasMergedCommits = true
-              break
-            }
-          }
-        }
-        // A branch merged by squash or rebase keeps its original commits, which are not
-        // ancestors of the default branch, so its "unpushed" count would be misleading.
-        if (mergedIntoDefault) unpushed = 0
-
-        return {
-          path: wtPath,
-          name,
-          branch,
-          sha,
-          isMain,
-          locked,
-          missing: false,
-          changed: status.files.length,
-          trackedChanged,
-          untrackedChanged,
-          ignoredUntrackedCount,
-          unpushed,
-          mergedIntoDefault,
-          hasMergedCommits,
-          ...(defaultBranch ? { defaultBranch: defaultBranch.name } : {}),
-          changes,
-          ahead: status.branch?.ahead ?? 0,
-          behind: status.branch?.behind ?? 0,
-        }
-      }
-      return Promise.all(list.map((worktree) => summarise(worktree.path, worktree.name, worktree.isMain, worktree.locked)))
+      const ignoredPatterns = context.getIgnoredArtifactPatterns
+        ? await context.getIgnoredArtifactPatterns()
+        : DEFAULT_IGNORED_ARTIFACT_PATTERNS
+      const patternsKey = ignoredPatterns.join('\0')
+      return checkoutCache.getOrScan(current.commonDir, patternsKey, () => scanCheckouts(current, ignoredPatterns), options)
     },
     log: async (p, options) => core.getLog(await repo(p), options),
     commit: async (p, sha) => core.getCommit(await repo(p), sha),
@@ -509,7 +517,11 @@ export function createGitApi(context: GitApiContext): GitApi {
     fastForward: async (p, branch, to) => core.fastForward(await repo(p), branch, to),
     defaultBranch: async (p, remote) => core.getDefaultBranch(await repo(p), remote),
     defaultBranchOverride: async (p) => core.getDefaultBranchOverride(await repo(p)),
-    setDefaultBranchOverride: async (p, branch) => core.setDefaultBranchOverride(await repo(p), branch),
+    setDefaultBranchOverride: async (p, branch) => {
+      const handle = await repo(p)
+      await core.setDefaultBranchOverride(handle, branch)
+      checkoutCache.invalidate(handle.commonDir)
+    },
     branchBase: async (p, branch) => core.getBranchBase(await repo(p), branch),
     findMergedBranches: async (p, target, options) => core.findMergedBranches(await repo(p), target, options),
 

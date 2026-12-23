@@ -24,7 +24,7 @@ const UNLOGGED_METHODS: ReadonlySet<string> = new Set([
 ])
 
 /** Events not logged, for there being a great many of them, or their being logged elsewhere. */
-const UNLOGGED_EVENTS: ReadonlySet<string> = new Set(['terminal:data', 'git:progress', 'activity:entry', 'chat:event', 'chat:sessions', 'chat:defaultModel', 'bots:event', 'bots:list', 'bots:attachments', 'events:batch', 'context-menu:editable'])
+const UNLOGGED_EVENTS: ReadonlySet<string> = new Set(['terminal:data', 'git:progress', 'git:checkouts', 'activity:entry', 'chat:event', 'chat:sessions', 'chat:defaultModel', 'bots:event', 'bots:list', 'bots:attachments', 'events:batch', 'context-menu:editable'])
 
 const senderStorage = new AsyncLocalStorage<WebContents>()
 
@@ -95,7 +95,7 @@ function formatFailureError(failure: IpcError): string {
  * Handle `opengit:invoke` for every window. Results are wrapped so that
  * structured errors survive IPC.
  */
-export function registerApi(api: OpenGitApi): void {
+export function registerApi(api: OpenGitApi, options: { onRepoMutated?: (repoPath: string) => void } = {}): void {
   const busy = new Map<string, number>()
   let nextCall = 1
   setActivityBroadcaster((entry) => broadcast('activity:entry', { entry }))
@@ -179,6 +179,7 @@ export function registerApi(api: OpenGitApi): void {
       return { ok: false, error: failure }
     } finally {
       if (repoPath) {
+        options.onRepoMutated?.(repoPath)
         const remaining = (busy.get(repoPath) ?? 1) - 1
         if (remaining <= 0) {
           busy.delete(repoPath)

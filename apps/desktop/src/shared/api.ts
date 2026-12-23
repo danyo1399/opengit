@@ -338,6 +338,11 @@ export interface RepoApi {
   lsRemote(url: string, options?: { heads?: boolean }): Promise<{ ref: string; sha: Sha }[]>
 }
 
+export interface CheckoutsOptions {
+  /** Bypass any short-lived main-process cache and run a fresh scan once any in-flight scan for the same generation settles. */
+  force?: boolean
+}
+
 export interface GitApi {
   status(repoPath: string): Promise<WorkingTreeStatus>
   refs(repoPath: string): Promise<Ref[]>
@@ -351,7 +356,7 @@ export interface GitApi {
   addSubmodule(repoPath: string, url: string, submodulePath: string): Promise<void>
   worktrees(repoPath: string): Promise<Worktree[]>
   /** The repository's checkouts, its own and its linked worktrees, with what is going on in each. */
-  checkouts(repoPath: string): Promise<CheckoutSummary[]>
+  checkouts(repoPath: string, options?: CheckoutsOptions): Promise<CheckoutSummary[]>
   log(repoPath: string, options?: LogOptions): Promise<Commit[]>
   commit(repoPath: string, sha: string): Promise<Commit | null>
   revParse(repoPath: string, rev: string): Promise<string | null>

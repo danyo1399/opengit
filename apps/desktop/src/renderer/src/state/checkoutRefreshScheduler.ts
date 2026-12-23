@@ -152,6 +152,14 @@ export class CheckoutRefreshScheduler {
     return this.execute()
   }
 
+  /** Record that a fresh scan completed externally (e.g., broadcast from another window) and push the backstop timer forward. */
+  noteExternalCompletion(): void {
+    if (this.disposed || !this.started || this.inFlight) return
+    this.lastCompletedAt = this.now()
+    this.pendingDebounceDueAt = null
+    this.armTimer()
+  }
+
   /** Cancel pending timers, unblock waiting immediate callers, and ignore future calls. */
   dispose(): void {
     this.disposed = true

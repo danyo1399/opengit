@@ -20,12 +20,12 @@ import { useForge, type Proposals } from '@renderer/state/forge'
 import { useRepoPullRequests } from '@renderer/state/graphGitHub'
 import { useRepo, useRepoStore, type TerminalTab } from '@renderer/state/repoStore'
 import {
-  CheckoutRefreshScheduler,
   checkoutStatusKey,
   checkoutWorktreesKey,
   hasWorkingAgentForRepo,
   ignoredArtifactPatternsKey,
 } from '@renderer/state/checkoutRefreshScheduler'
+import { canonicalCheckoutRepoKey, useRepoCheckouts } from '@renderer/state/checkoutStore'
 import { useRunningChats } from '@renderer/state/runningAgentsStore'
 import { openMenuAt, toast, type MenuItem } from '@renderer/state/uiStore'
 import { baseName } from '@renderer/util/format'
@@ -587,9 +587,7 @@ export function AgentsPanel() {
   const head = useRepo((state) => state.commits[0]?.sha)
   const worktrees = useRepo((state) => state.worktrees)
   const branches = useRepo((state) => state.branches)
-  const [checkouts, setCheckouts] = useState<CheckoutSummary[] | null>(null)
   const [agents, setAgents] = useState<AgentInfo[]>([])
-  const [error, setError] = useState('')
   // The selected filter is kept across worktree switches, tabs and restarts.
   const [filter, chooseFilter] = useState<Filter>(loadWorktreeFilter)
   const setFilter = (next: Filter) => {
@@ -627,6 +625,14 @@ export function AgentsPanel() {
   const settingsAgent = useApp((state) => state.settings.agents.defaultAgent)
   const ignoredArtifactPatterns = useApp((state) => state.settings.agents.ignoredArtifactPatterns)
 
+  const checkoutRepoKey = canonicalCheckoutRepoKey(repoPath, info)
+  const checkoutFetchPath = info?.mainWorktreePath ?? repoPath
+  const { checkouts, error, schedule: scheduleCheckouts, refreshNow: refreshCheckoutsNow, setWorking: setCheckoutsWorking } =
+    useRepoCheckouts({
+      repoKey: checkoutRepoKey,
+      fetchPath: checkoutFetchPath,
+    })
+
   const statusKey = useMemo(() => checkoutStatusKey(status), [status])
   const worktreesKey = useMemo(() => checkoutWorktreesKey(worktrees), [worktrees])
   const ignoredPatternsKey = useMemo(() => ignoredArtifactPatternsKey(ignoredArtifactPatterns), [ignoredArtifactPatterns])
@@ -646,40 +652,12 @@ export function AgentsPanel() {
     () => hasWorkingAgentForRepo({ checkoutPaths, sessions, runningChats }),
     [checkoutPaths, sessions, runningChats],
   )
-  const schedulerRef = useRef<CheckoutRefreshScheduler | null>(null)
-  const workingRef = useRef(working)
-  workingRef.current = working
-  const reactiveBaselineRef = useRef<{ repoPath: string; statusKey: string; head: string | undefined } | null>(null)
-  const structuralBaselineRef = useRef<{ repoPath: string; worktreesKey: string; ignoredPatternsKey: string } | null>(null)
+  const reactiveBaselineRef = useRef<{ repoKey: string; statusKey: string; head: string | undefined } | null>(null)
+  const structuralBaselineRef = useRef<{ repoKey: string; worktreesKey: string; ignoredPatternsKey: string } | null>(null)
 
   useEffect(() => {
-    let active = true
-    const scheduler = new CheckoutRefreshScheduler({
-      working: workingRef.current,
-      run: async () => {
-        try {
-          const next = await api.git.checkouts(repoPath)
-          if (!active) return
-          setCheckouts(next)
-          setError('')
-        } catch (cause) {
-          if (!active) return
-          setError(errorMessage(cause))
-        }
-      },
-    })
-    schedulerRef.current = scheduler
-    void scheduler.start()
-    return () => {
-      active = false
-      scheduler.dispose()
-      if (schedulerRef.current === scheduler) schedulerRef.current = null
-    }
-  }, [repoPath])
-
-  useEffect(() => {
-    schedulerRef.current?.setWorking(working)
-  }, [working])
+    setCheckoutsWorking(working)
+  }, [working, setCheckoutsWorking])
 
   useEffect(() => {
     if (!loaded) {
@@ -687,11 +665,11 @@ export function AgentsPanel() {
       return
     }
     const previous = reactiveBaselineRef.current
-    reactiveBaselineRef.current = { repoPath, statusKey, head }
-    if (previous && previous.repoPath === repoPath && (previous.statusKey !== statusKey || previous.head !== head)) {
-      schedulerRef.current?.schedule()
+    reactiveBaselineRef.current = { repoKey: checkoutRepoKey, statusKey, head }
+    if (previous && previous.repoKey === checkoutRepoKey && (previous.statusKey !== statusKey || previous.head !== head)) {
+      scheduleCheckouts()
     }
-  }, [repoPath, loaded, statusKey, head])
+  }, [checkoutRepoKey, loaded, statusKey, head, scheduleCheckouts])
 
   useEffect(() => {
     if (!loaded) {
@@ -699,15 +677,15 @@ export function AgentsPanel() {
       return
     }
     const previous = structuralBaselineRef.current
-    structuralBaselineRef.current = { repoPath, worktreesKey, ignoredPatternsKey }
+    structuralBaselineRef.current = { repoKey: checkoutRepoKey, worktreesKey, ignoredPatternsKey }
     if (
       previous &&
-      previous.repoPath === repoPath &&
+      previous.repoKey === checkoutRepoKey &&
       (previous.worktreesKey !== worktreesKey || previous.ignoredPatternsKey !== ignoredPatternsKey)
     ) {
-      void schedulerRef.current?.refreshNow()
+      void refreshCheckoutsNow({ force: true })
     }
-  }, [repoPath, loaded, worktreesKey, ignoredPatternsKey])
+  }, [checkoutRepoKey, loaded, worktreesKey, ignoredPatternsKey, refreshCheckoutsNow])
   useEffect(() => {
     void api.app.listAgents().then(setAgents, () => setAgents([]))
   }, [])
@@ -811,12 +789,12 @@ export function AgentsPanel() {
         setPinnedWorktrees(next)
       }
     }
-    if (!removingCurrent) await schedulerRef.current?.refreshNow()
+    if (!removingCurrent) await refreshCheckoutsNow({ force: true })
   }
   const lock = async (checkout: CheckoutSummary, locked: boolean) => {
     try {
       await api.git.setWorktreeLocked(repoPath, checkout.path, locked)
-      await schedulerRef.current?.refreshNow()
+      await refreshCheckoutsNow({ force: true })
     } catch (cause) {
       toast('error', locked ? 'The worktree could not be locked' : 'The worktree could not be unlocked', errorMessage(cause))
     }

@@ -3,7 +3,7 @@
  * (terminal sessions and built-in Agent Chat runs) across all repositories,
  * worktrees, and workspaces.
  */
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { useCallback, useMemo, useRef, useSyncExternalStore } from 'react'
 import { create } from 'zustand'
 import type { StoreApi } from 'zustand'
 import type { AgentChatEvent, AgentSessionSummary } from '@shared/agentChat'
@@ -20,9 +20,13 @@ import {
 } from '@shared/runningAgents'
 import type { CheckoutSummary, RepoInfo, Workspace } from '@shared/types'
 import { isRunningAgentSession } from '@shared/worktreeStatus'
-import { api } from '@renderer/api/client'
 import { navigateToAgentTerminal } from '@renderer/state/actions/terminal'
 import { useApp } from '@renderer/state/appStore'
+import {
+  canonicalCheckoutRepoKey,
+  useMultiRepoCheckouts,
+  type MultiRepoCheckoutTarget,
+} from '@renderer/state/checkoutStore'
 import { repoContextLabel } from '@renderer/state/notificationsStore'
 import type { RepoState, TerminalTab } from '@renderer/state/repoStore'
 import { isSameOrSubpath, pathKey, samePath } from '@renderer/util/paths'
@@ -197,6 +201,8 @@ interface InspectableRepoTarget {
   repoKey: string
   fetchPath: string
   seq: number
+  hasWorkingTerminal: boolean
+  checkoutPaths: string[]
 }
 
 interface TerminalSnapshot {
@@ -206,10 +212,9 @@ interface TerminalSnapshot {
 }
 
 const EMPTY_SNAPSHOT: TerminalSnapshot = { entries: [], inspectTargets: [], inspectSignature: '' }
-const CHECKOUT_POLL_MS = 5_000
 
 function canonicalRepoKey(repoPath: string, info: RepoInfo | null): string {
-  return pathKey(info?.commonDir ?? info?.mainWorktreePath ?? repoPath)
+  return canonicalCheckoutRepoKey(repoPath, info)
 }
 
 function findCheckoutForCwd(checkouts: readonly CheckoutSummary[], cwd: string): CheckoutSummary | undefined {
@@ -265,15 +270,33 @@ export function useRunningAgents(options: { refreshKey?: number } = {}): Running
     const entries: TerminalSnapshotEntry[] = []
     const inspectRepoPaths = new Map<string, string>()
     const seqByRepo = new Map<string, number>()
+    const workingByRepo = new Map<string, boolean>()
+    const pathsByRepo = new Map<string, Set<string>>()
+
+    const addRepoPath = (repoKey: string, candidate: string | undefined) => {
+      if (!candidate) return
+      let set = pathsByRepo.get(repoKey)
+      if (!set) {
+        set = new Set()
+        pathsByRepo.set(repoKey, set)
+      }
+      set.add(pathKey(candidate))
+    }
 
     for (const [repoPath, store] of Object.entries(repoStores)) {
       const state = store.getState()
       const repoKey = canonicalRepoKey(repoPath, state.info)
       seqByRepo.set(repoKey, (seqByRepo.get(repoKey) ?? 0) + state.worktreeChangeSeq)
+      addRepoPath(repoKey, repoPath)
+      addRepoPath(repoKey, state.info?.mainWorktreePath)
+      for (const wt of state.worktrees) addRepoPath(repoKey, wt.path)
 
       for (const tab of state.terminals) {
         if (!isTerminalAgentRunning(tab) && !isTerminalAgentInspectable(tab)) continue
         entries.push({ tab, repoPath, info: state.info })
+        if (isTerminalAgentRunning(tab)) {
+          workingByRepo.set(repoKey, true)
+        }
         if (isTerminalAgentInspectable(tab) && !inspectRepoPaths.has(repoKey)) {
           inspectRepoPaths.set(repoKey, state.info?.mainWorktreePath ?? repoPath)
         }
@@ -286,8 +309,12 @@ export function useRunningAgents(options: { refreshKey?: number } = {}): Running
         repoKey,
         fetchPath,
         seq: seqByRepo.get(repoKey) ?? 0,
+        hasWorkingTerminal: workingByRepo.get(repoKey) ?? false,
+        checkoutPaths: [...(pathsByRepo.get(repoKey) ?? [])].sort(),
       }))
-    const inspectSignature = inspectTargets.map((target) => `${target.repoKey}\0${target.seq}`).join('\n')
+    const inspectSignature = inspectTargets
+      .map((target) => `${target.repoKey}\0${target.seq}\0${target.hasWorkingTerminal ? 1 : 0}\0${target.checkoutPaths.join('\x01')}`)
+      .join('\n')
 
     const previous = last.current
     if (
@@ -305,55 +332,21 @@ export function useRunningAgents(options: { refreshKey?: number } = {}): Running
     return next
   }, [repoStores])
 
-  const { entries: agentTerminals, inspectTargets, inspectSignature } = useSyncExternalStore(subscribe, snapshot, snapshot)
-  const targetsRef = useRef<InspectableRepoTarget[]>(inspectTargets)
-  targetsRef.current = inspectTargets
+  const { entries: agentTerminals, inspectTargets } = useSyncExternalStore(subscribe, snapshot, snapshot)
+  const checkoutTargets = useMemo<MultiRepoCheckoutTarget[]>(() => {
+    if (inspectTargets.length === 0) return []
+    const activeChats = Object.values(chatSessions).filter((entry) => !entry.waitingApproval)
+    return inspectTargets.map((target) => ({
+      repoKey: target.repoKey,
+      fetchPath: target.fetchPath,
+      seq: target.seq,
+      working:
+        target.hasWorkingTerminal ||
+        activeChats.some((chat) => target.checkoutPaths.some((candidate) => isSameOrSubpath(chat.cwd, candidate))),
+    }))
+  }, [inspectTargets, chatSessions])
 
-  const [checkoutsByRepo, setCheckoutsByRepo] = useState<Readonly<Record<string, readonly CheckoutSummary[]>>>({})
-  const hasInspectTargets = inspectTargets.length > 0
-
-  useEffect(() => {
-    const targets = targetsRef.current
-    if (targets.length === 0) {
-      setCheckoutsByRepo((prev) => (Object.keys(prev).length === 0 ? prev : {}))
-      return
-    }
-    if (!api.git?.checkouts) return
-
-    let cancelled = false
-    const activeKeys = new Set(targets.map((target) => target.repoKey))
-
-    const refresh = async () => {
-      const results = await Promise.all(
-        targets.map(async (target) => {
-          try {
-            const list = await api.git.checkouts(target.fetchPath)
-            return [target.repoKey, list] as const
-          } catch {
-            return null
-          }
-        }),
-      )
-      if (cancelled) return
-      setCheckoutsByRepo((prev) => {
-        const next: Record<string, readonly CheckoutSummary[]> = {}
-        for (const [key, list] of Object.entries(prev)) {
-          if (activeKeys.has(key)) next[key] = list
-        }
-        for (const entry of results) {
-          if (entry) next[entry[0]] = entry[1]
-        }
-        return next
-      })
-    }
-
-    void refresh()
-    const timer = window.setInterval(() => void refresh(), CHECKOUT_POLL_MS)
-    return () => {
-      cancelled = true
-      window.clearInterval(timer)
-    }
-  }, [inspectSignature, hasInspectTargets, refreshKey])
+  const checkoutsByRepo = useMultiRepoCheckouts(checkoutTargets, { refreshKey })
 
   return useMemo(() => {
     const items: RunningAgentItem[] = []
