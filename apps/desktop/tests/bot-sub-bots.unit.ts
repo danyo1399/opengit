@@ -643,7 +643,7 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
     await manager.api.prompt(root.id, 'CREATE_CHILD_ALLOW')
     await allowWait
     expect(events.filter((e) => e.event.type === 'approval')).toHaveLength(0)
-    expect(childId).toMatch(/^child-worker-[0-9a-f]{6}$/)
+    expect(childId).toMatch(/^bot-[0-9a-f]{10}$/)
     const childAgentsPath = path.join(dataDir, 'bots', childId, 'AGENTS.md')
     expect(existsSync(childAgentsPath)).toBe(true)
     expect(parseBotAgentsMd(await fs.readFile(childAgentsPath, 'utf8'))).toMatchObject({
@@ -767,11 +767,12 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
   it('auto-notifies parent via system-origin message on child settle and enforces guards on settle notifications', async () => {
     const dataDir = await makeTempDir()
     const parentSystemMessages: string[] = []
+    let leadId = ''
     let childId = ''
 
     const fake = createFakeBotBackend({
       onPrompt: async ({ sessionId, message, personaPrompt, emit, callTool }) => {
-        if (sessionId.startsWith('lead-') && message.includes('DISPATCH')) {
+        if (sessionId === leadId && message.includes('DISPATCH')) {
           await callTool('message_bot', { botId: childId, text: 'Run smoke audit.' })
           emit({ type: 'text', delta: 'Delegated to child.' })
           emit({ type: 'message_end' })
@@ -804,6 +805,7 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
 
     const lead = await manager.api.create({ name: 'Lead', profile: '' })
     const worker = await manager.api.create({ name: 'Worker', profile: '', parentBotId: lead.id })
+    leadId = lead.id
     childId = worker.id
 
     await manager.api.prompt(lead.id, 'DISPATCH')

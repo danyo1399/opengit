@@ -453,12 +453,13 @@ describe('Bot manager headless runs, serialization, and loop guards', () => {
   it('delivers message_bot headless, records origin/chain, increments unread, and applies reply-discipline prompt', async () => {
     const dataDir = await makeTempDir()
     const events: Array<{ event: string; payload: unknown }> = []
+    let botAId = ''
     let botBId = ''
     let botAToolResult = ''
 
     const fake = createFakeBotBackend({
       onPrompt: async ({ sessionId, message, personaPrompt, emit, callTool }) => {
-        if (sessionId.startsWith('alpha-') && message.includes('Ask Beta')) {
+        if (sessionId === botAId && message.includes('Ask Beta')) {
           const result = await callTool('message_bot', { botId: botBId, text: 'Please summarize status.' })
           botAToolResult = result.text
           emit({ type: 'text', delta: 'Sent request to Beta.' })
@@ -494,6 +495,7 @@ describe('Bot manager headless runs, serialization, and loop guards', () => {
 
     const botA = await manager.api.create({ name: 'Alpha', profile: 'Delegate when asked.' })
     const botB = await manager.api.create({ name: 'Beta', profile: 'Answer concisely.' })
+    botAId = botA.id
     botBId = botB.id
 
     await manager.api.prompt(botA.id, 'Ask Beta')
@@ -539,11 +541,12 @@ describe('Bot manager headless runs, serialization, and loop guards', () => {
     const firstGate = new Promise<void>((resolve) => {
       releaseFirst = resolve
     })
+    const senderIds = new Set<string>()
     let botBId = ''
 
     const fake = createFakeBotBackend({
       onPrompt: async ({ sessionId, message, emit, callTool }) => {
-        if (sessionId.startsWith('sender-')) {
+        if (senderIds.has(sessionId)) {
           await callTool('message_bot', { botId: botBId, text: message.includes('first') ? 'MSG-1' : 'MSG-2' })
           emit({ type: 'text', delta: 'Dispatched.' })
           emit({ type: 'message_end' })
@@ -573,6 +576,8 @@ describe('Bot manager headless runs, serialization, and loop guards', () => {
     const sender1 = await manager.api.create({ name: 'Sender One', profile: '' })
     const sender2 = await manager.api.create({ name: 'Sender Two', profile: '' })
     const botB = await manager.api.create({ name: 'Target', profile: '' })
+    senderIds.add(sender1.id)
+    senderIds.add(sender2.id)
     botBId = botB.id
 
     await manager.api.prompt(sender1.id, 'Send first')

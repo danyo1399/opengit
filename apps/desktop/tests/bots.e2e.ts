@@ -175,7 +175,7 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     const botsDir = path.join(userDataDir, 'bots')
     const botFolders = await fs.readdir(botsDir)
     expect(botFolders).toHaveLength(1)
-    expect(botFolders[0]).toMatch(/^welcome-bot-[0-9a-f]{6}$/)
+    expect(botFolders[0]).toMatch(/^bot-[0-9a-f]{10}$/)
     expect(existsSync(path.join(userDataDir, 'bots.sqlite'))).toBe(true)
 
     const botHome = path.join(botsDir, botFolders[0])
@@ -248,7 +248,7 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     expect(await page.getByRole('radiogroup', { name: 'Bot tool access' }).count()).toBe(0)
     const botsDir = path.join(userDataDir, 'bots')
     const [botId] = await fs.readdir(botsDir)
-    expect(botId).toMatch(/^sqlite-expert-[0-9a-f]{6}$/)
+    expect(botId).toMatch(/^bot-[0-9a-f]{10}$/)
     const botHome = path.join(botsDir, botId)
     const agentsMdPath = path.join(botHome, 'AGENTS.md')
     const chatHistoryPath = path.join(botHome, 'chat-history.jsonl')

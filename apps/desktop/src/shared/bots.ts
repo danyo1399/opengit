@@ -12,7 +12,6 @@ import type {
   MessageOrigin,
   MessageQuote,
 } from './agentChat'
-import { slug } from './slug'
 import type { AiModelRef, AiReasoningEffort } from './types'
 
 export type { AgentAttachmentKind, MessageChainMeta, MessageOrigin, MessageQuote }
@@ -546,12 +545,6 @@ export const BOT_ID_PATTERN = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/
 
 export function isValidBotId(id: string): boolean {
   return id.length > 0 && id.length <= 64 && BOT_ID_PATTERN.test(id)
-}
-
-/** Readable slug prefix for minting a new bot ID from its display name. */
-export function botIdPrefix(name: string): string {
-  const base = slug(name).slice(0, 32).replace(/-+$/g, '')
-  return base || 'bot'
 }
 
 /** Validate a bot's name before creation or update; returns an error message or undefined. */

@@ -26,7 +26,6 @@ import type { BotsApi } from '../shared/api'
 import {
   BOT_CHAT_HISTORY_FILENAME,
   BOT_RESUME_COMPACTION_INSTRUCTIONS,
-  botIdPrefix,
   botMessagePreview,
   botNameError,
   DEFAULT_BOT_MAX_SUB_BOT_DEPTH,
@@ -527,12 +526,10 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     return { agentsMdPath, sessionFile }
   }
 
-  function mintBotId(name: string): string {
+  function mintBotId(): string {
     const store = ensureDb()
-    const prefix = botIdPrefix(name)
     for (let attempt = 0; attempt < 100; attempt++) {
-      const suffix = randomBytes(3).toString('hex')
-      const candidate = `${prefix}-${suffix}`
+      const candidate = `bot-${randomBytes(5).toString('hex')}`
       if (!store.getBot(candidate) && !existsSync(path.join(botsRootDir(), candidate))) {
         return candidate
       }
@@ -1263,7 +1260,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     }
 
     const timestamp = now()
-    const id = mintBotId(input.name)
+    const id = mintBotId()
     const homeDir = botHomeDir(id)
     const record: BotRecord = {
       id,

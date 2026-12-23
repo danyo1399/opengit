@@ -16,7 +16,6 @@ import {
 import {
   BOT_MEMORY_MAX_PER_BOT,
   BOT_RESUME_COMPACTION_INSTRUCTIONS,
-  botIdPrefix,
   botInitials,
   botMessagePreview,
   botNameError,
@@ -396,11 +395,10 @@ describe('AGENTS.md generation and parsing round-trip', () => {
   })
 
   it('validates bot IDs, names, initials, and previews', () => {
+    expect(isValidBotId('bot-3f9a2c1b7d')).toBe(true)
     expect(isValidBotId('reviewer-a1b2c3')).toBe(true)
     expect(isValidBotId('../escape')).toBe(false)
     expect(isValidBotId('-leading')).toBe(false)
-    expect(botIdPrefix('Code Reviewer!')).toBe('code-reviewer')
-    expect(botIdPrefix('!!!')).toBe('bot')
     expect(botInitials('Code Reviewer')).toBe('CR')
     expect(botInitials('Reviewer')).toBe('RE')
     expect(botNameError('   ')).toBeTruthy()
@@ -512,6 +510,34 @@ describe('SQLite bots database schema, WAL mode, quote persistence, and cascadin
 })
 
 describe('BotsApi lifecycle and edge cases', () => {
+  it('mints unique short opaque bot IDs independent of display names', async () => {
+    const dataDir = await makeTempDir()
+    const fake = createFakeBackend()
+    const manager = createBotsApi({
+      backend: fake.backend,
+      dataDir: () => dataDir,
+      emitEvent: () => undefined,
+    })
+    closeables.push(() => manager.shutdown())
+
+    const names = ['Open Git Product Owner', 'Code Reviewer', 'Code Reviewer', 'Release Manager']
+    const forbiddenSlugs = ['open', 'git', 'product', 'owner', 'reviewer', 'release', 'manager']
+    const ids: string[] = []
+
+    for (const name of names) {
+      const bot = await manager.api.create({ name, profile: '' })
+      expect(bot.id).toMatch(/^bot-[0-9a-f]{10}$/)
+      expect(bot.id).toHaveLength(14)
+      expect(isValidBotId(bot.id)).toBe(true)
+      for (const word of forbiddenSlugs) {
+        expect(bot.id).not.toContain(word)
+      }
+      ids.push(bot.id)
+    }
+
+    expect(new Set(ids).size).toBe(ids.length)
+  })
+
   it('creates home folder + AGENTS.md without pi/, creates chat-history.jsonl lazily on first prompt, supports quotes, updates, and deletes', async () => {
     const dataDir = await makeTempDir()
     const fake = createFakeBackend()
@@ -537,7 +563,7 @@ describe('BotsApi lifecycle and edge cases', () => {
       profile: 'Inspect code carefully.',
       model: { provider: 'standin', id: 'stand-in' },
     })
-    expect(bot.id).toMatch(/^reviewer-[0-9a-f]{6}$/)
+    expect(bot.id).toMatch(/^bot-[0-9a-f]{10}$/)
     expect(bot.piSessionFile).toBeNull()
     expect(fake.createdSessions).toHaveLength(0)
 
