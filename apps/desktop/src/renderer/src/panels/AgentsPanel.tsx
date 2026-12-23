@@ -19,6 +19,13 @@ import { useApp } from '@renderer/state/appStore'
 import { useForge, type Proposals } from '@renderer/state/forge'
 import { useRepoPullRequests } from '@renderer/state/graphGitHub'
 import { useRepo, useRepoStore, type TerminalTab } from '@renderer/state/repoStore'
+import {
+  CheckoutRefreshScheduler,
+  checkoutStatusKey,
+  checkoutWorktreesKey,
+  hasWorkingAgentForRepo,
+  ignoredArtifactPatternsKey,
+} from '@renderer/state/checkoutRefreshScheduler'
 import { useRunningChats } from '@renderer/state/runningAgentsStore'
 import { openMenuAt, toast, type MenuItem } from '@renderer/state/uiStore'
 import { baseName } from '@renderer/util/format'
@@ -570,6 +577,7 @@ export function AgentsPanel() {
   const store = useRepoStore()
   const repoPath = useRepo((state) => state.path)
   const info = useRepo((state) => state.info)
+  const loaded = useRepo((state) => state.loaded)
   const repoKey = pathKey(info?.commonDir ?? repoPath)
   const activeTerminal = useRepo((state) => state.activeTerminal)
   const terminalOpen = useRepo((state) => state.terminalOpen)
@@ -579,7 +587,6 @@ export function AgentsPanel() {
   const head = useRepo((state) => state.commits[0]?.sha)
   const worktrees = useRepo((state) => state.worktrees)
   const branches = useRepo((state) => state.branches)
-  const tabs = useApp((state) => state.tabs)
   const [checkouts, setCheckouts] = useState<CheckoutSummary[] | null>(null)
   const [agents, setAgents] = useState<AgentInfo[]>([])
   const [error, setError] = useState('')
@@ -620,21 +627,87 @@ export function AgentsPanel() {
   const settingsAgent = useApp((state) => state.settings.agents.defaultAgent)
   const ignoredArtifactPatterns = useApp((state) => state.settings.agents.ignoredArtifactPatterns)
 
-  const load = useCallback(async () => {
-    try {
-      setCheckouts(await api.git.checkouts(repoPath))
-      setError('')
-    } catch (cause) {
-      setError(errorMessage(cause))
+  const statusKey = useMemo(() => checkoutStatusKey(status), [status])
+  const worktreesKey = useMemo(() => checkoutWorktreesKey(worktrees), [worktrees])
+  const ignoredPatternsKey = useMemo(() => ignoredArtifactPatternsKey(ignoredArtifactPatterns), [ignoredArtifactPatterns])
+  const checkoutPaths = useMemo(() => {
+    const seen = new Set<string>()
+    const paths: string[] = []
+    for (const candidate of [repoPath, ...worktrees.map((wt) => wt.path), ...(checkouts?.map((c) => c.path) ?? [])]) {
+      const key = pathKey(candidate)
+      if (seen.has(key)) continue
+      seen.add(key)
+      paths.push(candidate)
+    }
+    return paths
+  }, [repoPath, worktrees, checkouts])
+  // A worktree reports nothing by itself: look again from time to time, and more often while an agent works in this repository.
+  const working = useMemo(
+    () => hasWorkingAgentForRepo({ checkoutPaths, sessions, runningChats }),
+    [checkoutPaths, sessions, runningChats],
+  )
+  const schedulerRef = useRef<CheckoutRefreshScheduler | null>(null)
+  const workingRef = useRef(working)
+  workingRef.current = working
+  const reactiveBaselineRef = useRef<{ repoPath: string; statusKey: string; head: string | undefined } | null>(null)
+  const structuralBaselineRef = useRef<{ repoPath: string; worktreesKey: string; ignoredPatternsKey: string } | null>(null)
+
+  useEffect(() => {
+    let active = true
+    const scheduler = new CheckoutRefreshScheduler({
+      working: workingRef.current,
+      run: async () => {
+        try {
+          const next = await api.git.checkouts(repoPath)
+          if (!active) return
+          setCheckouts(next)
+          setError('')
+        } catch (cause) {
+          if (!active) return
+          setError(errorMessage(cause))
+        }
+      },
+    })
+    schedulerRef.current = scheduler
+    void scheduler.start()
+    return () => {
+      active = false
+      scheduler.dispose()
+      if (schedulerRef.current === scheduler) schedulerRef.current = null
     }
   }, [repoPath])
-  useEffect(() => void load(), [load, status, head, tabs, sessions, ignoredArtifactPatterns])
-  // A worktree reports nothing by itself: look again from time to time, and more often while an agent works in one.
-  const working = Object.values(sessions).some((list) => list.some(({ tab }) => tab.exitCode === null))
+
   useEffect(() => {
-    const timer = window.setInterval(() => void load(), working ? 2000 : 5000)
-    return () => window.clearInterval(timer)
-  }, [load, working])
+    schedulerRef.current?.setWorking(working)
+  }, [working])
+
+  useEffect(() => {
+    if (!loaded) {
+      reactiveBaselineRef.current = null
+      return
+    }
+    const previous = reactiveBaselineRef.current
+    reactiveBaselineRef.current = { repoPath, statusKey, head }
+    if (previous && previous.repoPath === repoPath && (previous.statusKey !== statusKey || previous.head !== head)) {
+      schedulerRef.current?.schedule()
+    }
+  }, [repoPath, loaded, statusKey, head])
+
+  useEffect(() => {
+    if (!loaded) {
+      structuralBaselineRef.current = null
+      return
+    }
+    const previous = structuralBaselineRef.current
+    structuralBaselineRef.current = { repoPath, worktreesKey, ignoredPatternsKey }
+    if (
+      previous &&
+      previous.repoPath === repoPath &&
+      (previous.worktreesKey !== worktreesKey || previous.ignoredPatternsKey !== ignoredPatternsKey)
+    ) {
+      void schedulerRef.current?.refreshNow()
+    }
+  }, [repoPath, loaded, worktreesKey, ignoredPatternsKey])
   useEffect(() => {
     void api.app.listAgents().then(setAgents, () => setAgents([]))
   }, [])
@@ -738,12 +811,12 @@ export function AgentsPanel() {
         setPinnedWorktrees(next)
       }
     }
-    if (!removingCurrent) await load()
+    if (!removingCurrent) await schedulerRef.current?.refreshNow()
   }
   const lock = async (checkout: CheckoutSummary, locked: boolean) => {
     try {
       await api.git.setWorktreeLocked(repoPath, checkout.path, locked)
-      await load()
+      await schedulerRef.current?.refreshNow()
     } catch (cause) {
       toast('error', locked ? 'The worktree could not be locked' : 'The worktree could not be unlocked', errorMessage(cause))
     }
