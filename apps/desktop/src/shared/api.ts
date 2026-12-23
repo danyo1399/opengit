@@ -156,6 +156,33 @@ import type { IssueState, PullRequestState } from './github'
 import type { GitLabQuery } from './gitlab'
 import type { AzureIssueQuery, AzurePullRequestQuery } from './azure'
 import type { ActivityEntry, ActivityScope } from './activity'
+import type {
+  DatabaseAddColumnInput,
+  DatabaseApplyEditsRequest,
+  DatabaseApplyEditsResult,
+  DatabaseConnectionConfig,
+  DatabaseConnectionInput,
+  DatabaseConnectionState,
+  DatabaseCreateIndexInput,
+  DatabaseCreateTableInput,
+  DatabaseDriverInfo,
+  DatabaseDropObjectInput,
+  DatabaseExportRequest,
+  DatabaseHistoryEntry,
+  DatabaseInfo,
+  DatabaseMaintenanceActionId,
+  DatabaseMaintenanceResult,
+  DatabaseQueryResult,
+  DatabaseRenameTableInput,
+  DatabaseSavedQuery,
+  DatabaseSchemaInfo,
+  DatabaseStatementResult,
+  DatabaseTableDataRequest,
+  DatabaseTableDataResult,
+  DatabaseTableStructure,
+  DatabaseTestResult,
+  DiscoveredDatabaseFile,
+} from './database'
 import type { DatabaseAlert, SystemNotificationInput } from './notifications'
 import type { SettingsPatch } from './settings'
 import type { Profile, ProfileInput, ProfileList, ProfilePatch } from './profiles'
@@ -966,6 +993,41 @@ export interface CliAgentsApi {
   updateMetadata(id: string, patch: AgentMetadataUpdatedPayload): Promise<CliAgentRecord | null>
 }
 
+/** Database querying and maintenance workbench (SQLite first, extensible to other engines). */
+export interface DatabaseApi {
+  listDrivers(): Promise<DatabaseDriverInfo[]>
+  listConnections(): Promise<DatabaseConnectionConfig[]>
+  saveConnection(input: DatabaseConnectionInput): Promise<DatabaseConnectionConfig>
+  deleteConnection(id: string): Promise<void>
+  testConnection(input: DatabaseConnectionInput): Promise<DatabaseTestResult>
+  createDatabase(input: DatabaseConnectionInput): Promise<DatabaseConnectionConfig>
+  connect(id: string): Promise<DatabaseConnectionState>
+  disconnect(id: string): Promise<void>
+  getInfo(id: string): Promise<DatabaseInfo>
+  introspect(id: string): Promise<DatabaseSchemaInfo[]>
+  getTableStructure(id: string, schema: string | undefined, table: string): Promise<DatabaseTableStructure>
+  executeQuery(id: string, sql: string, options?: { maxRows?: number }): Promise<DatabaseQueryResult>
+  explainQuery(id: string, sql: string): Promise<DatabaseStatementResult>
+  runSqlFile(id: string, filePath: string, options?: { maxRows?: number }): Promise<DatabaseQueryResult>
+  getTableData(request: DatabaseTableDataRequest): Promise<DatabaseTableDataResult>
+  applyTableEdits(request: DatabaseApplyEditsRequest): Promise<DatabaseApplyEditsResult>
+  createTable(input: DatabaseCreateTableInput): Promise<string>
+  addColumn(input: DatabaseAddColumnInput): Promise<string>
+  createIndex(input: DatabaseCreateIndexInput): Promise<string>
+  renameTable(input: DatabaseRenameTableInput): Promise<string>
+  dropObject(input: DatabaseDropObjectInput): Promise<string>
+  truncateTable(id: string, schema: string | undefined, table: string): Promise<number>
+  runMaintenance(id: string, action: DatabaseMaintenanceActionId): Promise<DatabaseMaintenanceResult>
+  backupToFile(id: string, destinationPath: string): Promise<void>
+  listHistory(): Promise<DatabaseHistoryEntry[]>
+  clearHistory(): Promise<void>
+  listSavedQueries(): Promise<DatabaseSavedQuery[]>
+  saveQuery(input: { id?: string; name: string; sql: string; connectionId?: string }): Promise<DatabaseSavedQuery>
+  deleteSavedQuery(id: string): Promise<void>
+  exportResults(request: DatabaseExportRequest): Promise<void>
+  discoverSqliteFiles(repoPaths: string[]): Promise<DiscoveredDatabaseFile[]>
+}
+
 export interface OpenGitApi {
   app: AppApi
   repo: RepoApi
@@ -984,6 +1046,7 @@ export interface OpenGitApi {
   liveServer: LiveServerApi
   events: EventStreamApi
   cliAgents: CliAgentsApi
+  database: DatabaseApi
 }
 
 /**

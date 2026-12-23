@@ -663,6 +663,15 @@ describe('open tabs persistence', () => {
       repoPaths: ['/repo/a'],
       activeTab: { kind: 'launchpad' },
     })
+    expect(
+      parseOpenTabs({
+        repoPaths: ['/repo/a'],
+        activeTab: { kind: 'database' },
+      }),
+    ).toEqual({
+      repoPaths: ['/repo/a'],
+      activeTab: { kind: 'database' },
+    })
     expect(parseOpenTabs({ repoPaths: ['/repo/a'], activeTab: { kind: 'repo', repoPath: '' } })).toEqual({
       repoPaths: ['/repo/a'],
       activeTab: null,
@@ -675,6 +684,7 @@ describe('open tabs persistence', () => {
     const repoA = { id: 'repo:/repo/a', kind: 'repo' as const, repoPath: '/repo/a' }
     const repoB = { id: 'repo:/repo/b', kind: 'repo' as const, repoPath: '/repo/b' }
     const launchpad = { id: 'launchpad', kind: 'launchpad' as const }
+    const database = { id: 'database', kind: 'database' as const }
     const prefs = { id: 'preferences', kind: 'preferences' as const }
 
     const first = snapshotOpenTabs([repoA, repoB], repoA.id, null)
@@ -692,6 +702,11 @@ describe('open tabs persistence', () => {
     const onLaunchpad = snapshotOpenTabs([repoA, repoB, launchpad], launchpad.id, first.activeTab)
     expect(onLaunchpad).toEqual({ repoPaths: ['/repo/a', '/repo/b'], activeTab: { kind: 'launchpad' } })
     expect(snapshotOpenTabs([launchpad], launchpad.id, onLaunchpad.activeTab)).toEqual({ repoPaths: [], activeTab: null })
+
+    // Database tab follows the same persistence rule.
+    const onDatabase = snapshotOpenTabs([repoA, repoB, database], database.id, first.activeTab)
+    expect(onDatabase).toEqual({ repoPaths: ['/repo/a', '/repo/b'], activeTab: { kind: 'database' } })
+    expect(snapshotOpenTabs([database], database.id, onDatabase.activeTab)).toEqual({ repoPaths: [], activeTab: null })
   })
 })
 

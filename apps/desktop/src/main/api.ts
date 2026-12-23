@@ -29,6 +29,7 @@ import { RepoManager } from './repos'
 import { createLiveServerApi } from './liveServer'
 import { setAgentStatusListener } from './agentStatus'
 import { createCliAgentsService } from './cliAgents'
+import { createDatabaseService } from './database/service'
 import { createTerminalApi } from './terminal'
 import { createAgentChatApi } from './agentChat'
 import { createBotsApi } from './bots'
@@ -120,6 +121,9 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     emitEvent: broadcast,
   })
   cliAgentsService.open()
+  const databaseService = createDatabaseService({
+    dataDir: () => activeProfileDataDir(),
+  })
   setAgentStatusListener((note) =>
     cliAgentsService.handleHookNote(note.id, {
       status: note.status,
@@ -299,6 +303,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     liveServer: liveServer.api,
     events: cliAgentsService.eventsApi,
     cliAgents: cliAgentsService.cliAgentsApi,
+    database: databaseService.api,
   }
 
   registerApi(api)
@@ -322,6 +327,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
       terminal.shutdown()
       setAgentStatusListener(null)
       cliAgentsService.shutdown()
+      databaseService.shutdown()
       liveServer.shutdown()
       chat.shutdown()
       bots.shutdown()

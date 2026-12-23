@@ -7,6 +7,7 @@ import {
   Bot,
   ArrowUpToLine,
   CloudDownload,
+  Database,
   Download,
   ExternalLink,
   FilePen,
@@ -380,6 +381,7 @@ function commands(
     { key: 'workspace', group: 'Commands', label: 'Create a workspace…', icon: FolderGit2, run: () => void createWorkspaceDialog() },
     { key: 'launchpad', group: 'Commands', label: 'Open the Launchpad', icon: Rocket, run: () => app.showLaunchpad() },
     { key: 'repo-management', group: 'Commands', label: 'Open Repository Management', keywords: 'repos workspaces favorites', icon: Folder, run: () => app.showRepoManagement() },
+    { key: 'database', group: 'Commands', label: 'Open Database Tool', keywords: 'sql sqlite query table maintenance datagrip', icon: Database, run: () => app.showDatabase() },
     { key: 'preferences', group: 'Commands', label: 'Open Preferences', icon: Settings, run: () => app.showPreferences() },
     {
       key: 'theme',
@@ -535,9 +537,11 @@ function tabCandidates(
           ? 'Launchpad'
           : tab.kind === 'repo-management'
             ? 'Repo Management'
-            : tab.kind === 'preferences'
-              ? 'Preferences'
-              : 'Activity',
+            : tab.kind === 'database'
+              ? 'Database'
+              : tab.kind === 'preferences'
+                ? 'Preferences'
+                : 'Activity',
       icon: PanelTop,
       run: () => app.activateTab(tab.id),
     }

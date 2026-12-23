@@ -1,5 +1,5 @@
 import { useRef, useState, type ReactNode } from 'react'
-import { BotMessageSquare, Download, FolderGit2, FolderPlus, Layers, Ellipsis, Star } from 'lucide-react'
+import { BotMessageSquare, Database, Download, FolderGit2, FolderPlus, Layers, Ellipsis, Star } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import type { RecentRepo } from '@shared/types'
 import { resolveRepoDisplayName } from '@shared/settings'
@@ -170,6 +170,13 @@ export function WelcomeView() {
               active={botsOpen}
               testId="welcome-bots"
               onClick={() => useBots.getState().togglePane()}
+            />
+            <ActionCard
+              icon={Database}
+              title="Database"
+              description="Query, edit, and maintain local SQLite databases"
+              testId="welcome-database"
+              onClick={() => useApp.getState().showDatabase()}
             />
           </div>
 

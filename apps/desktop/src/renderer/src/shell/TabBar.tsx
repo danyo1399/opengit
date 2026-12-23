@@ -1,5 +1,5 @@
 import type { MouseEvent } from 'react'
-import { Folder, FolderTree, Menu, Plus, Rocket, Settings, X } from 'lucide-react'
+import { Database, Folder, FolderTree, Menu, Plus, Rocket, Settings, X } from 'lucide-react'
 import { useApp, type Tab } from '@renderer/state/appStore'
 import { DEFAULT_PROFILE, profileInitials, profileLabel } from '@shared/profiles'
 import { formatRepoTabLabel, resolveRepoDisplayName } from '@shared/settings'
@@ -146,7 +146,7 @@ export function TabBar() {
   const tabs = useApp((state) => state.tabs)
   const activeId = useApp((state) => state.activeTabId)
   const busy = useApp((state) => state.busy)
-  const { goHome, showLaunchpad, showRepoManagement } = useApp.getState()
+  const { goHome, showLaunchpad, showRepoManagement, showDatabase } = useApp.getState()
 
   const appMenu = (anchor: HTMLElement) => {
     const app = useApp.getState()
@@ -159,6 +159,7 @@ export function TabBar() {
       { type: 'separator' },
       { label: 'Repository Management', onSelect: showRepoManagement },
       { label: 'Launchpad', shortcut: shortcutLabel('Mod+Shift+L', platform()), onSelect: showLaunchpad },
+      { label: 'Database', onSelect: showDatabase },
       { label: 'Preferences…', shortcut: shortcutLabel('Mod+,', platform()), onSelect: () => app.showPreferences() },
       { type: 'separator' },
       {
@@ -204,6 +205,17 @@ export function TabBar() {
       >
         <Rocket className="og-tab__icon" aria-hidden />
         <span className="og-tab__label">Launchpad</span>
+      </button>
+      <button
+        type="button"
+        role="tab"
+        aria-selected={activeId === 'database'}
+        data-testid="tab-database"
+        className={cx('og-tab og-tab--fixed', activeId === 'database' && 'og-tab--active')}
+        onClick={showDatabase}
+      >
+        <Database className="og-tab__icon" aria-hidden />
+        <span className="og-tab__label">Database</span>
       </button>
       {tabs
         .filter((tab): tab is ClosableTab => tab.kind === 'repo' || tab.kind === 'preferences' || tab.kind === 'activity')

@@ -84,6 +84,7 @@ export function CodeEditor({
   onOpenReplace,
   onFormatDocument,
   onAddToChat,
+  onKeyDown: onExternalKeyDown,
   className,
 }: {
   ref?: Ref<CodeEditorHandle>
@@ -105,6 +106,7 @@ export function CodeEditor({
     endColumn?: number
     selectedText: string
   }) => void
+  onKeyDown?: (event: KeyboardEvent<HTMLTextAreaElement>) => void
   className?: string
 }) {
   const scroller = useRef<HTMLDivElement>(null)
@@ -287,6 +289,8 @@ export function CodeEditor({
   // browser's own text insertion, so they can be undone with the rest of the typing.
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (event.nativeEvent.isComposing) return
+    onExternalKeyDown?.(event)
+    if (event.defaultPrevented) return
     const element = event.currentTarget
     const os = platform()
     const selStart = element.selectionStart

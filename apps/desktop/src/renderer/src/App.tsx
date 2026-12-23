@@ -36,6 +36,7 @@ import { UiHost } from '@renderer/ui/UiHost'
 import { FuzzyFinder, openFuzzy } from '@renderer/views/FuzzyFinder'
 import { LaunchpadView } from '@renderer/views/LaunchpadView'
 import { RepoManagementView } from '@renderer/views/RepoManagementView'
+import { DatabaseView } from '@renderer/views/DatabaseView'
 import { ActivityView } from '@renderer/views/ActivityView'
 import { useActivity } from '@renderer/state/activityStore'
 import { PreferencesView } from '@renderer/views/PreferencesView'
@@ -96,6 +97,9 @@ export function runShortcut(action: MenuAction, app: AppState = useApp.getState(
       break
     case 'repo-management':
       app.showRepoManagement()
+      break
+    case 'database':
+      app.showDatabase()
       break
     case 'toggle-theme':
       void app.updateSettings({ theme: app.settings.theme === 'dark' ? 'light' : 'dark' })
@@ -194,13 +198,15 @@ function tabOrder(app: AppState): string[] {
   return [
     'repo-management',
     'launchpad',
-    ...app.tabs.filter((tab) => tab.kind !== 'launchpad' && tab.kind !== 'repo-management').map((tab) => tab.id),
+    'database',
+    ...app.tabs.filter((tab) => tab.kind !== 'launchpad' && tab.kind !== 'repo-management' && tab.kind !== 'database').map((tab) => tab.id),
   ]
 }
 
 function activateTab(app: AppState, id: string): void {
   if (id === 'repo-management') app.showRepoManagement()
   else if (id === 'launchpad') app.showLaunchpad()
+  else if (id === 'database') app.showDatabase()
   else app.activateTab(id)
 }
 
@@ -485,6 +491,8 @@ function App() {
     content = <LaunchpadView />
   } else if (activeTab.kind === 'repo-management') {
     content = <RepoManagementView />
+  } else if (activeTab.kind === 'database') {
+    content = <DatabaseView />
   } else if (activeTab.kind === 'preferences') {
     content = <PreferencesView />
   } else if (activeTab.kind === 'activity') {

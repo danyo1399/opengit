@@ -364,7 +364,7 @@ export interface Workspace {
 }
 
 /** The tab that was selected when the app last ran, when it is one that can be restored. */
-export type SavedActiveTab = { kind: 'repo'; repoPath: string } | { kind: 'launchpad' } | { kind: 'repo-management' }
+export type SavedActiveTab = { kind: 'repo'; repoPath: string } | { kind: 'launchpad' } | { kind: 'repo-management' } | { kind: 'database' }
 
 /** The open repository tabs written down for the next launch, and which tab was selected. */
 export interface OpenTabs {
@@ -995,6 +995,7 @@ export type MenuAction =
   | 'activity'
   | 'launchpad'
   | 'repo-management'
+  | 'database'
   | 'toggle-theme'
   | 'shortcuts'
   | 'about'

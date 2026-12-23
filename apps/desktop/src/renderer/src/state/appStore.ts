@@ -33,11 +33,13 @@ export type Tab =
   | { id: string; kind: 'repo'; repoPath: string; commonDir: string; name: string; worktree?: string }
   | { id: string; kind: 'launchpad' }
   | { id: string; kind: 'repo-management' }
+  | { id: string; kind: 'database' }
   | { id: string; kind: 'preferences' }
   | { id: string; kind: 'activity' }
 
 const LAUNCHPAD_TAB: Tab = { id: 'launchpad', kind: 'launchpad' }
 const REPO_MANAGEMENT_TAB: Tab = { id: 'repo-management', kind: 'repo-management' }
+const DATABASE_TAB: Tab = { id: 'database', kind: 'database' }
 const PREFERENCES_TAB: Tab = { id: 'preferences', kind: 'preferences' }
 const ACTIVITY_TAB: Tab = { id: 'activity', kind: 'activity' }
 /** Where earlier versions kept the open tabs; read once, when the main process has none written down yet. */
@@ -109,6 +111,7 @@ export interface AppState {
   activateTab: (id: string | null) => void
   showLaunchpad: () => void
   showRepoManagement: () => void
+  showDatabase: () => void
   showPreferences: (section?: string, repoPath?: string) => void
   refreshProfiles: () => Promise<void>
   /** Note the GitHub hosts `gh` is signed in to, once the main process has asked: repositories on them count as GitHub's. */
@@ -352,6 +355,8 @@ export const useApp = create<AppState>()((set, get) => ({
         get().showLaunchpad()
       } else if (wantedActive?.kind === 'repo-management') {
         get().showRepoManagement()
+      } else if (wantedActive?.kind === 'database') {
+        get().showDatabase()
       } else {
         const repoTabs = get().tabs.filter((tab) => tab.kind === 'repo')
         const active = matchedActive && repoTabs.some((tab) => tab.id === matchedActive.id) ? matchedActive : repoTabs.at(-1)
@@ -671,6 +676,12 @@ export const useApp = create<AppState>()((set, get) => ({
     set((state) => ({
       tabs: state.tabs.some((tab) => tab.id === REPO_MANAGEMENT_TAB.id) ? state.tabs : [...state.tabs, REPO_MANAGEMENT_TAB],
       activeTabId: REPO_MANAGEMENT_TAB.id,
+    })),
+
+  showDatabase: () =>
+    set((state) => ({
+      tabs: state.tabs.some((tab) => tab.id === DATABASE_TAB.id) ? state.tabs : [...state.tabs, DATABASE_TAB],
+      activeTabId: DATABASE_TAB.id,
     })),
 
   showPreferences: (section = 'general', repoPath) =>

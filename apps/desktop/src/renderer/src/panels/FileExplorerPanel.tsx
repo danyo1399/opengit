@@ -90,6 +90,8 @@ import { platform } from '@renderer/util/platform'
 import { shortcutLabel } from '@renderer/ui/Misc'
 import { isHtmlPath } from '@renderer/components/code/htmlUtils'
 import { isRasterImagePath } from '@renderer/components/code/imageUtils'
+import { useDatabase } from '@renderer/state/databaseStore'
+import { isSqliteFilePath } from '@shared/sqlUtils'
 import './FileExplorerPanel.css'
 
 const VIEW_KEY = 'og.explorer.view'
@@ -540,6 +542,17 @@ export function FileExplorerPanel({ onClose }: { onClose: () => void }) {
             { label: 'Open in default app', onSelect: () => void openPathInDefaultApp(absolute) },
             ...(isHtmlPath(filePath)
               ? [{ label: 'Open with Live Server', onSelect: () => void openWithLiveServer(repoPath, filePath) }]
+              : []),
+            ...(isSqliteFilePath(filePath)
+              ? [
+                  {
+                    label: 'Open in Database',
+                    onSelect: () => {
+                      useApp.getState().showDatabase()
+                      void useDatabase.getState().openSqliteFile(absolute)
+                    },
+                  },
+                ]
               : []),
           ]
         : []),

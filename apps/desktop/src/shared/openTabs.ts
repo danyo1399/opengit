@@ -2,7 +2,7 @@ import type { OpenTabs, SavedActiveTab } from './types'
 
 export interface TabLike {
   id: string
-  kind: 'repo' | 'launchpad' | 'repo-management' | 'preferences' | 'activity'
+  kind: 'repo' | 'launchpad' | 'repo-management' | 'database' | 'preferences' | 'activity'
   repoPath?: string
 }
 
@@ -16,6 +16,7 @@ function parseActiveTab(value: unknown): SavedActiveTab | null {
   const candidate = value as { kind?: unknown; repoPath?: unknown }
   if (candidate.kind === 'launchpad') return { kind: 'launchpad' }
   if (candidate.kind === 'repo-management') return { kind: 'repo-management' }
+  if (candidate.kind === 'database') return { kind: 'database' }
   if (candidate.kind === 'repo' && typeof candidate.repoPath === 'string' && candidate.repoPath.length > 0) {
     return { kind: 'repo', repoPath: candidate.repoPath }
   }
@@ -64,10 +65,13 @@ export function snapshotOpenTabs(
   if (current?.kind === 'repo-management') {
     return { repoPaths, activeTab: repoPaths.length > 0 ? { kind: 'repo-management' } : null }
   }
+  if (current?.kind === 'database') {
+    return { repoPaths, activeTab: repoPaths.length > 0 ? { kind: 'database' } : null }
+  }
   if (repoPaths.length === 0) {
     return { repoPaths, activeTab: null }
   }
-  if (previousActive?.kind === 'launchpad' || previousActive?.kind === 'repo-management') {
+  if (previousActive?.kind === 'launchpad' || previousActive?.kind === 'repo-management' || previousActive?.kind === 'database') {
     return { repoPaths, activeTab: previousActive }
   }
   if (previousActive?.kind === 'repo' && repoPaths.some((repoPath) => sameTabPath(repoPath, previousActive.repoPath))) {
