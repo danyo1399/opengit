@@ -12,7 +12,7 @@
  * - `list_issues`: list/search issues/work items via the connected forge integration.
  * - `view_pull_request`: view a GitHub pull request with checks, reviews, and merge methods.
  *
- * Action tools (`category: 'opengit-action'`, approval required in v1, mutating):
+ * Action tools (`category: 'opengit-action'`, allowed by default in full access mode, mutating):
  * - `create_issue`: create an issue/work item on GitHub, GitLab, Azure DevOps, or Jira.
  * - `comment_on_issue`: post a comment on an issue/work item.
  * - `label_issue`: set, add, or remove labels/tags on an issue/work item.
@@ -1410,17 +1410,16 @@ export function createOpenGitReadBotTools(options: CreateOpenGitBotToolsOptions)
   ]
 }
 
-/** Build the 7 approval-gated mutating OpenGit tools (`category: 'opengit-action'`). */
+/** Build the 7 mutating OpenGit tools (`category: 'opengit-action'`). */
 export function createOpenGitActionBotTools(options: CreateOpenGitBotToolsOptions): BotTool[] {
   const createIssueTool: BotTool = {
     name: 'create_issue',
     label: 'Create issue',
     category: 'opengit-action',
-    approval: 'required',
     readOnlySafe: false,
     mutating: true,
-    promptSnippet: 'Create an issue or work item on GitHub, GitLab, Azure DevOps, or Jira (requires approval)',
-    description: 'Create a new issue or work item on GitHub, GitLab, Azure DevOps, or Jira. Always requires user approval.',
+    promptSnippet: 'Create an issue or work item on GitHub, GitLab, Azure DevOps, or Jira',
+    description: 'Create a new issue or work item on GitHub, GitLab, Azure DevOps, or Jira.',
     parameters: {
       type: 'object',
       properties: {
@@ -1509,11 +1508,10 @@ export function createOpenGitActionBotTools(options: CreateOpenGitBotToolsOption
     name: 'comment_on_issue',
     label: 'Comment on issue',
     category: 'opengit-action',
-    approval: 'required',
     readOnlySafe: false,
     mutating: true,
-    promptSnippet: 'Post a comment on an issue or work item (requires approval)',
-    description: 'Post a comment on an issue or work item in GitHub, GitLab, Azure DevOps, or Jira. Always requires user approval.',
+    promptSnippet: 'Post a comment on an issue or work item',
+    description: 'Post a comment on an issue or work item in GitHub, GitLab, Azure DevOps, or Jira.',
     parameters: {
       type: 'object',
       properties: {
@@ -1580,12 +1578,11 @@ export function createOpenGitActionBotTools(options: CreateOpenGitBotToolsOption
     name: 'label_issue',
     label: 'Label issue',
     category: 'opengit-action',
-    approval: 'required',
     readOnlySafe: false,
     mutating: true,
-    promptSnippet: 'Set, add, or remove labels/tags on an issue or work item (requires approval)',
+    promptSnippet: 'Set, add, or remove labels/tags on an issue or work item',
     description:
-      'Replace, add, or remove labels/tags on an issue or work item in GitHub, GitLab, Azure DevOps, or Jira. Always requires user approval.',
+      'Replace, add, or remove labels/tags on an issue or work item in GitHub, GitLab, Azure DevOps, or Jira.',
     parameters: {
       type: 'object',
       properties: {
@@ -1678,11 +1675,10 @@ export function createOpenGitActionBotTools(options: CreateOpenGitBotToolsOption
     name: 'merge_pull_request',
     label: 'Merge pull request',
     category: 'opengit-action',
-    approval: 'required',
     readOnlySafe: false,
     mutating: true,
-    promptSnippet: 'Merge a GitHub pull request (requires approval)',
-    description: 'Merge a GitHub pull request using merge, squash, or rebase. Always requires user approval.',
+    promptSnippet: 'Merge a GitHub pull request',
+    description: 'Merge a GitHub pull request using merge, squash, or rebase.',
     parameters: {
       type: 'object',
       properties: {
@@ -1748,11 +1744,10 @@ export function createOpenGitActionBotTools(options: CreateOpenGitBotToolsOption
     name: 'git_stage',
     label: 'Git stage',
     category: 'opengit-action',
-    approval: 'required',
     readOnlySafe: false,
     mutating: true,
-    promptSnippet: 'Stage specific files or all changes in a Git repository (requires approval)',
-    description: 'Stage specific repository-relative paths or all changes in a repository. Always requires user approval.',
+    promptSnippet: 'Stage specific files or all changes in a Git repository',
+    description: 'Stage specific repository-relative paths or all changes in a repository.',
     parameters: {
       type: 'object',
       properties: {
@@ -1803,12 +1798,11 @@ export function createOpenGitActionBotTools(options: CreateOpenGitBotToolsOption
     name: 'git_commit',
     label: 'Git commit',
     category: 'opengit-action',
-    approval: 'required',
     readOnlySafe: false,
     mutating: true,
-    promptSnippet: 'Commit staged changes under the active profile’s git identity (requires approval)',
+    promptSnippet: 'Commit staged changes under the active profile’s git identity',
     description:
-      'Commit staged changes in a repository using the active profile’s configured git identity (GIT_CONFIG_GLOBAL). Always requires user approval.',
+      'Commit staged changes in a repository using the active profile’s configured git identity (GIT_CONFIG_GLOBAL).',
     parameters: {
       type: 'object',
       properties: {
@@ -1858,11 +1852,10 @@ export function createOpenGitActionBotTools(options: CreateOpenGitBotToolsOption
     name: 'open_file_in_editor',
     label: 'Open file in editor',
     category: 'opengit-action',
-    approval: 'required',
     readOnlySafe: false,
     mutating: true,
-    promptSnippet: 'Open a repository or a file inside it in the configured editor (requires approval)',
-    description: 'Open a repository folder or a file contained within it in the user’s configured editor (or OS default). Always requires user approval.',
+    promptSnippet: 'Open a repository or a file inside it in the configured editor',
+    description: 'Open a repository folder or a file contained within it in the user’s configured editor (or OS default).',
     parameters: {
       type: 'object',
       properties: {

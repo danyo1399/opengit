@@ -5,7 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import { cleanupFixtures, createFixture } from './fixture'
-import { AI_KEY, configureAi, launchApp, releaseDataFolder, waitFor, type LaunchedApp } from './harness'
+import { AI_KEY, configureAi, launchApp, releaseDataFolder, type LaunchedApp } from './harness'
 
 let app: LaunchedApp | null = null
 const cleanups: (() => Promise<void>)[] = []
@@ -411,7 +411,7 @@ describe('Bots OpenGit read and action tools E2E', () => {
     expect(actors.every((text) => text === 'Inspector Bot')).toBe(true)
   })
 
-  test('gates opengit-action tools behind approval in full access mode, persists always per bot across restart, and records scope:bot activity', async () => {
+  test('runs opengit-action tools without approval prompts in full access mode (including across restart) and records scope:bot activity', async () => {
     const fixture = await createFixture(async (f) => {
       await f.write('README.md', '# actions demo\n')
       f.commit('First', '2026-11-01T10:00:00Z')
@@ -492,30 +492,18 @@ describe('Bots OpenGit read and action tools E2E', () => {
 
     await createBot(page, 'Release Bot', 'Help manage issues and PRs.')
 
-    // 1. Deny blocks comment_on_issue and approval card names the bot.
-    await page.getByTestId('bot-input').fill('COMMENT:should-not-post')
+    // 1. comment_on_issue executes directly without approval prompt.
+    await page.getByTestId('bot-input').fill('COMMENT:posted-without-prompt')
     await page.getByTestId('bot-input').press('Enter')
-    const approvalCard = page.getByTestId('bot-approval')
-    await approvalCard.waitFor()
-    expect(await approvalCard.textContent()).toContain('Allow Release Bot to run this?')
-    await page.getByTestId('bot-deny').click()
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'DENIED:COMMENT:should-not-post' }).waitFor()
-    expect(fakeGh.state.issues.get(7)!.comments.some((c) => c.body === 'should-not-post')).toBe(false)
+    await page.getByTestId('bot-message-assistant').filter({ hasText: 'OK:COMMENT:posted-without-prompt' }).waitFor()
+    expect(await page.getByTestId('bot-approval').count()).toBe(0)
+    expect(fakeGh.state.issues.get(7)!.comments.some((c) => c.body === 'posted-without-prompt')).toBe(true)
 
-    // 2. Bots always run in full access mode, which does NOT bypass opengit-action approval in v1.
-    await page.getByTestId('bot-input').fill('COMMENT:posted-after-allow')
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-approval').waitFor()
-    await page.getByTestId('bot-allow').click()
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'OK:COMMENT:posted-after-allow' }).waitFor()
-    expect(fakeGh.state.issues.get(7)!.comments.some((c) => c.body === 'posted-after-allow')).toBe(true)
-
-    // 3. "Always allow label_issue" skips subsequent prompts.
+    // 2. label_issue executes directly without prompting.
     await page.getByTestId('bot-input').fill('LABEL:triaged')
     await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-approval').waitFor()
-    await page.getByTestId('bot-allow-always').click()
     await page.getByTestId('bot-message-assistant').filter({ hasText: 'OK:LABEL:triaged' }).waitFor()
+    expect(await page.getByTestId('bot-approval').count()).toBe(0)
     expect(fakeGh.state.issues.get(7)!.labels).toContain('triaged')
 
     await page.getByTestId('bot-input').fill('LABEL:priority')
@@ -524,30 +512,27 @@ describe('Bots OpenGit read and action tools E2E', () => {
     expect(await page.getByTestId('bot-approval').count()).toBe(0)
     expect(fakeGh.state.issues.get(7)!.labels).toContain('priority')
 
-    // 4. Create issue, merge PR, and open file in editor (all gated).
+    // 3. Create issue, merge PR, and open file in editor (all unprompted).
     await page.getByTestId('bot-input').fill('CREATE:Bot follow-up')
     await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-approval').waitFor()
-    await page.getByTestId('bot-allow').click()
     await page.getByTestId('bot-message-assistant').filter({ hasText: 'OK:CREATE:Bot follow-up' }).waitFor()
+    expect(await page.getByTestId('bot-approval').count()).toBe(0)
     expect(fakeGh.state.issues.get(8)?.title).toBe('Bot follow-up')
 
     await page.getByTestId('bot-input').fill('MERGE_PR')
     await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-approval').waitFor()
-    await page.getByTestId('bot-allow').click()
     await page.getByTestId('bot-message-assistant').filter({ hasText: 'OK:MERGE_PR' }).waitFor()
+    expect(await page.getByTestId('bot-approval').count()).toBe(0)
     expect(fakeGh.state.mergedPrs).toEqual([{ number: 12, method: 'squash' }])
 
     await page.getByTestId('bot-input').fill('OPEN_README')
     await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-approval').waitFor()
-    await page.getByTestId('bot-allow').click()
     await page.getByTestId('bot-message-assistant').filter({ hasText: 'OK:OPEN_README' }).waitFor()
+    expect(await page.getByTestId('bot-approval').count()).toBe(0)
     const openedPaths = await fs.readFile(path.join(userDataDir, 'opened-paths.txt'), 'utf8')
     expect(openedPaths).toContain(path.join(await fs.realpath(fixture.dir), 'README.md'))
 
-    // 5. Activity log -> Bots shows executed actions with bot attribution and omits denied call.
+    // 4. Activity log -> Bots shows all executed actions with bot attribution.
     await page.getByRole('button', { name: 'Activity log', exact: true }).click()
     await page.getByTestId('activity-view').waitFor()
     await page.getByRole('radio', { name: 'Bots', exact: true }).click()
@@ -558,9 +543,8 @@ describe('Bots OpenGit read and action tools E2E', () => {
     expect(activityText).toContain('Bot (Release Bot): Create issue')
     expect(activityText).toContain('Bot (Release Bot): Merge pull request')
     expect(activityText).toContain('Bot (Release Bot): Open file in editor')
-    expect(activityText).not.toContain('should-not-post')
 
-    // 6. Restart Electron -> "always" grant for label_issue persists.
+    // 5. Restart Electron -> opengit-action tools continue to run without prompting.
     await app.close()
     app = null
     await releaseDataFolder(userDataDir)
@@ -638,18 +622,10 @@ describe('Bots OpenGit read and action tools E2E', () => {
     await page.getByTestId('bot-input').fill('Stage and commit bot-note.txt')
     await page.getByTestId('bot-input').press('Enter')
 
-    // Approve git_stage, then approve git_commit.
-    await page.getByTestId('bot-approval').waitFor()
-    await page.getByTestId('bot-allow').click()
-    await waitFor(
-      async () => page.getByTestId('bot-approval').count(),
-      (count) => count === 1,
-      'git_commit approval card',
-      15_000,
-    )
-    await page.getByTestId('bot-allow').click()
+    // git_stage and git_commit run without approval prompts in full access mode.
     const reply = page.getByTestId('bot-message-assistant').filter({ hasText: 'Commit completed:' })
     await reply.waitFor()
+    expect(await page.getByTestId('bot-approval').count()).toBe(0)
     const replyText = await reply.innerText()
     expect(replyText).toContain('Profile Bot Author')
     expect(replyText).toContain('profile-bot-author@example.com')

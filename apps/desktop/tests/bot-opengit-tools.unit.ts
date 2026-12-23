@@ -239,7 +239,7 @@ afterEach(async () => {
 })
 
 describe('OpenGit bot tool policy and registration', () => {
-  it('registers all opengit-read and opengit-action tools with v1 approval gating', () => {
+  it('registers all opengit-read and opengit-action tools with unprompted full-access defaults', () => {
     const repos = new RepoManager(() => undefined)
     const git = createGitApi({ repos, onProgress: () => undefined })
     const registry = new BotToolRegistry()
@@ -260,23 +260,23 @@ describe('OpenGit bot tool policy and registration', () => {
     for (const name of OPENGIT_ACTION_TOOL_NAMES) {
       const entry = registry.get(name)
       expect(entry?.category).toBe('opengit-action')
+      expect(entry?.approval).toBe('none')
       expect(entry?.mutating).toBe(true)
       expect(entry?.readOnlySafe).toBe(false)
 
-      // Always requires approval in v1 under always-on full access mode.
+      if (entry?.kind === 'custom') {
+        expect(entry.tool.description).not.toMatch(/requires.*approval|approval required/i)
+        expect(entry.tool.promptSnippet ?? '').not.toMatch(/requires.*approval|approval required/i)
+      }
+
+      // Allowed without prompting under always-on full access mode.
       const policy = registry.evaluatePolicy(name, {}, { botId: 'b1' })
       expect(policy).toMatchObject({
-        decision: 'ask',
+        decision: 'allow',
         category: 'opengit-action',
-        persistAlways: true,
+        effectiveApproval: 'none',
+        mutating: true,
       })
-
-      // Allowed only when explicitly granted "always" for this tool and bot.
-      const allowed = registry.evaluatePolicy(name, {}, {
-        botId: 'b1',
-        alwaysAllowedTools: new Set([name]),
-      })
-      expect(allowed).toMatchObject({ decision: 'allow', reason: 'persisted-always' })
     }
   })
 })

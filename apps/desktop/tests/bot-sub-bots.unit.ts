@@ -3,7 +3,7 @@ import { createRequire } from 'node:module'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { toolSummary, type AgentChatEvent, type AgentModelInfo } from '../src/shared/agentChat'
+import { toolSummary, type AgentModelInfo } from '../src/shared/agentChat'
 import {
   DEFAULT_BOT_MAX_SUB_BOT_DEPTH,
   parseBotAgentsMd,
@@ -30,7 +30,9 @@ import {
   isDescendantBot,
   listDescendantBots,
   parseCreateBotModelArg,
+  registerSubBotTools,
 } from '../src/main/botSubBots'
+import { BotToolRegistry } from '../src/main/botToolRegistry'
 
 const require = createRequire(import.meta.url)
 
@@ -540,6 +542,7 @@ describe('Pure sub-bot parentage, depth cap, descendant access, and system-guard
     })
     expect(prompt).toContain('## Sub-bots and monitoring')
     expect(prompt).toContain('create_bot')
+    expect(prompt).not.toMatch(/approval required|approval-gated/i)
     expect(prompt).toContain('Helper (id: c1)')
     expect(prompt).toContain('## Active turn: system notification')
     expect(prompt).not.toContain('Active turn: replying to a bot-origin message')
@@ -547,20 +550,39 @@ describe('Pure sub-bot parentage, depth cap, descendant access, and system-guard
 })
 
 describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify-on-settle, and guardrails', () => {
-  it('enforces approval on create_bot (including full mode), persists always grants, and enforces the 2-level depth cap before prompting', async () => {
+  it('registers create_bot and stop_bot without approval prompts or approval-required wording', () => {
+    const registry = new BotToolRegistry()
+    registerSubBotTools(registry, {
+      createSubBot: async () => ({ ok: false, code: 'error', reason: 'unused' }),
+      getBotStatus: async () => ({ ok: false, code: 'not_found', reason: 'unused' }),
+      listChildBots: async () => ({ ok: true, bots: [] }),
+      stopSubBot: async () => ({ ok: false, code: 'not_found', reason: 'unused' }),
+    })
+
+    for (const name of ['create_bot', 'stop_bot']) {
+      const entry = registry.get(name)
+      expect(entry?.category).toBe('agent-management')
+      expect(entry?.approval).toBe('none')
+      expect(entry?.mutating).toBe(true)
+      expect(entry?.readOnlySafe).toBe(false)
+      if (entry?.kind === 'custom') {
+        expect(entry.tool.description).not.toMatch(/requires.*approval|approval required/i)
+        expect(entry.tool.promptSnippet ?? '').not.toMatch(/requires.*approval|approval required/i)
+      }
+      expect(registry.evaluatePolicy(name, {}, { botId: 'root' })).toMatchObject({
+        decision: 'allow',
+        category: 'agent-management',
+        effectiveApproval: 'none',
+        mutating: true,
+      })
+    }
+  })
+
+  it('runs create_bot without prompting and enforces the 2-level depth cap', async () => {
     const dataDir = await makeTempDir()
     const events: Array<AppEvents['bots:event']> = []
     const settledWaiters: Array<() => void> = []
     const waitSettled = () => new Promise<void>((resolve) => settledWaiters.push(resolve))
-    const waitApproval = () =>
-      new Promise<Extract<AgentChatEvent, { type: 'approval' }>>((resolve) => {
-        const check = () => {
-          const found = [...events].reverse().find((e) => e.event.type === 'approval')
-          if (found && found.event.type === 'approval') resolve(found.event)
-          else setTimeout(check, 5)
-        }
-        check()
-      })
 
     const toolResults: Record<string, FakeToolResult> = {}
     let childId = ''
@@ -616,23 +638,11 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
 
     const root = await manager.api.create({ name: 'Root Lead', profile: 'Delegate work.' })
 
-    // 1. Even in full access mode, create_bot requires approval. Deny blocks creation.
-    const denyWait = waitSettled()
-    await manager.api.prompt(root.id, 'CREATE_CHILD_DENY')
-    const denyApproval = await waitApproval()
-    expect(denyApproval.tool).toBe('create_bot')
-    await manager.api.answer(denyApproval.requestId, 'deny')
-    await denyWait
-    expect(toolResults.CREATE_CHILD_DENY.blocked).toBe(true)
-    expect((await manager.api.list()).bots).toHaveLength(1)
-    expect(activityLog('bot')).toHaveLength(0)
-
-    // 2. Allow creates child bot with DB row, home folder, AGENTS.md, and activity audit.
+    // 1. In full access mode, create_bot runs without prompting and creates DB row, home folder, AGENTS.md, and activity audit.
     const allowWait = waitSettled()
     await manager.api.prompt(root.id, 'CREATE_CHILD_ALLOW')
-    const allowApproval = await waitApproval()
-    await manager.api.answer(allowApproval.requestId, 'once')
     await allowWait
+    expect(events.filter((e) => e.event.type === 'approval')).toHaveLength(0)
     expect(childId).toMatch(/^child-worker-[0-9a-f]{6}$/)
     const childAgentsPath = path.join(dataDir, 'bots', childId, 'AGENTS.md')
     expect(existsSync(childAgentsPath)).toBe(true)
@@ -645,42 +655,30 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
     })
     expect(activityLog('bot', root.id).some((entry) => entry.label.includes('Create sub-bot') && entry.ok)).toBe(true)
 
-    // 3. Depth 1 child can create depth 2 grandchild (approval allowed).
+    // 2. Depth 1 child can create depth 2 grandchild without prompting.
     await manager.api.prompt(childId, 'CREATE_GRANDCHILD')
-    const grandApproval = await waitApproval()
-    await manager.api.answer(grandApproval.requestId, 'once')
     await waitFor(() => grandchildId, (id) => Boolean(id))
+    expect(events.filter((e) => e.event.type === 'approval')).toHaveLength(0)
 
-    // 4. Depth 2 grandchild is BLOCKED before any approval card is shown.
-    const approvalsBeforeTooDeep = events.filter((e) => e.event.type === 'approval').length
+    // 3. Depth 2 grandchild is still blocked by the depth cap (with no approval prompt).
     await manager.api.prompt(grandchildId, 'CREATE_TOO_DEEP')
     await waitFor(() => toolResults.CREATE_TOO_DEEP, (res) => Boolean(res))
     expect(toolResults.CREATE_TOO_DEEP.blocked).toBe(true)
     expect(toolResults.CREATE_TOO_DEEP.text).toMatch(/depth/i)
-    expect(events.filter((e) => e.event.type === 'approval').length).toBe(approvalsBeforeTooDeep)
+    expect(events.filter((e) => e.event.type === 'approval')).toHaveLength(0)
 
-    // 5. list_bots works without prompting.
-    const approvalsBeforeList = events.filter((e) => e.event.type === 'approval').length
+    // 4. list_bots works without prompting.
     await manager.api.prompt(root.id, 'LIST_READONLY')
     await waitFor(() => toolResults.LIST_READONLY, (res) => Boolean(res))
-    expect(events.filter((e) => e.event.type === 'approval').length).toBe(approvalsBeforeList)
+    expect(events.filter((e) => e.event.type === 'approval')).toHaveLength(0)
     expect(toolResults.LIST_READONLY.isError).toBe(false)
     expect(toolResults.LIST_READONLY.text).toContain('Child Worker')
     expect(toolResults.LIST_READONLY.text).toContain('Grandchild Worker')
   })
 
-  it('monitors running/idle state via bot_status and list_bots, gates stop_bot behind approval, and blocks non-descendants', async () => {
+  it('monitors running/idle state via bot_status and list_bots, runs stop_bot without prompting, and blocks non-descendants', async () => {
     const dataDir = await makeTempDir()
     const events: Array<AppEvents['bots:event']> = []
-    const waitApproval = (toolName: string) =>
-      new Promise<Extract<AgentChatEvent, { type: 'approval' }>>((resolve) => {
-        const check = () => {
-          const found = [...events].reverse().find((e) => e.event.type === 'approval' && e.event.tool === toolName)
-          if (found && found.event.type === 'approval') resolve(found.event)
-          else setTimeout(check, 5)
-        }
-        check()
-      })
 
     let releaseChild!: () => void
     const childGate = new Promise<void>((resolve) => {
@@ -710,7 +708,6 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
         if (message.includes('INSPECT_AND_STOP')) {
           results.statusRunning = await callTool('bot_status', { botId: childId })
           results.listRunning = await callTool('list_bots', {})
-          results.stopDenied = await callTool('stop_bot', { botId: childId })
           results.stopAllowed = await callTool('stop_bot', { botId: childId })
           results.statusAfterStop = await callTool('bot_status', { botId: childId })
           results.stopIdle = await callTool('stop_bot', { botId: childId })
@@ -746,40 +743,19 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
     await manager.api.prompt(childA.id, 'LONG_TASK')
     await childRunning
 
-    // Parent A inspects, denies stop, approves stop, tries stopping idle, tries stopping/inspecting Parent B's child.
+    // Parent A inspects, stops live child, tries stopping idle, and tries stopping/inspecting Parent B's child — all without prompts.
     await manager.api.prompt(parentA.id, 'INSPECT_AND_STOP')
-    const stopDenyPrompt = await waitApproval('stop_bot')
-    await manager.api.answer(stopDenyPrompt.requestId, 'deny')
-
-    const stopAllowPrompt = await waitFor(
-      () => events.filter((e) => e.event.type === 'approval' && e.event.tool === 'stop_bot'),
-      (list) => list.length >= 2,
-    )
-    const secondStop = stopAllowPrompt[1].event
-    if (secondStop.type !== 'approval') throw new Error('Expected approval event')
-    await manager.api.answer(secondStop.requestId, 'once')
-
-    const stopIdlePrompt = await waitFor(
-      () => events.filter((e) => e.event.type === 'approval' && e.event.tool === 'stop_bot'),
-      (list) => list.length >= 3,
-    )
-    const thirdStop = stopIdlePrompt[2].event
-    if (thirdStop.type !== 'approval') throw new Error('Expected approval event')
-    await manager.api.answer(thirdStop.requestId, 'once')
-
     await waitFor(() => results.statusOther, (val) => Boolean(val))
 
+    expect(events.filter((e) => e.event.type === 'approval')).toHaveLength(0)
     expect(results.statusRunning.text).toContain('State: running')
     expect(results.listRunning.text).toContain('running')
-    expect(results.stopDenied.blocked).toBe(true)
     expect(results.stopAllowed.text).toContain('Stopped live run')
     expect(results.statusAfterStop.text).toContain('State: idle')
     expect(results.stopIdle.text).toContain('already idle')
     expect(results.stopOther.blocked).toBe(true)
     expect(results.stopOther.text).toMatch(/not a descendant/i)
     expect(results.statusOther.blocked).toBe(true)
-    // Non-descendant stop_bot must NOT trigger a 4th approval card.
-    expect(events.filter((e) => e.event.type === 'approval' && e.event.tool === 'stop_bot')).toHaveLength(3)
 
     // Aborted child run must NOT auto-notify its parent.
     await new Promise((resolve) => setTimeout(resolve, 60))

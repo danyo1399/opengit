@@ -157,7 +157,7 @@ async function startMultiTurnAi(reply: (req: RecordedChatRequest) => FakeAiTurnR
 }
 
 describe('Bots: sub-bots and monitoring', () => {
-  test('create_bot requires approval, denies cleanly, then creates child row + home folder + AGENTS.md and lists it', async () => {
+  test('create_bot executes without approval prompts, creating child row + home folder + AGENTS.md and listing it', async () => {
     const fixture = await createFixture(async (f) => {
       await f.write('README.md', '# sub-bots demo\n')
       f.commit('First', '2026-11-01T10:00:00Z')
@@ -207,24 +207,11 @@ describe('Bots: sub-bots and monitoring', () => {
     const botsDir = path.join(userDataDir, 'bots')
     const [parentId] = await fs.readdir(botsDir)
 
-    // 1. First invocation: deny -> no child bot created.
-    await page.getByTestId('bot-input').fill('Spawn helper attempt 1')
+    // create_bot runs without prompting and creates child bot with DB row, home folder, AGENTS.md, and UI listing.
+    await page.getByTestId('bot-input').fill('Spawn helper')
     await page.getByTestId('bot-input').press('Enter')
-    const approvalCard1 = page.getByTestId('bot-approval').first()
-    await approvalCard1.waitFor()
-    expect(await approvalCard1.textContent()).toContain('Lead Bot')
-    expect(await approvalCard1.textContent()).toContain('create_bot')
-    await approvalCard1.getByTestId('bot-deny').click()
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'Creation was denied.' }).waitFor()
-    expect(await fs.readdir(botsDir)).toEqual([parentId])
-
-    // 2. Second invocation: allow -> child bot created with DB row, home folder, AGENTS.md, and UI listing.
-    await page.getByTestId('bot-input').fill('Spawn helper attempt 2')
-    await page.getByTestId('bot-input').press('Enter')
-    const approvalCard2 = page.getByTestId('bot-approval').first()
-    await approvalCard2.waitFor()
-    await approvalCard2.getByTestId('bot-allow').click()
     await page.getByTestId('bot-message-assistant').filter({ hasText: 'Child bot created.' }).waitFor()
+    expect(await page.getByTestId('bot-approval').count()).toBe(0)
 
     const folders = await fs.readdir(botsDir)
     const childId = folders.find((id) => id !== parentId)
@@ -335,7 +322,7 @@ describe('Bots: sub-bots and monitoring', () => {
     await page.getByTestId('bot-message-assistant').filter({ hasText: 'Received summary from Runner.' }).waitFor()
   })
 
-  test('list_bots and bot_status report live state without approval, and stop_bot aborts a live child behind approval', async () => {
+  test('list_bots and bot_status report live state and stop_bot aborts a live child without approval prompts', async () => {
     const fixture = await createFixture(async (f) => {
       await f.write('README.md', '# monitoring demo\n')
       f.commit('First', '2026-11-01T10:00:00Z')
@@ -423,14 +410,11 @@ describe('Bots: sub-bots and monitoring', () => {
     expect(toolReplies.some((t) => t.includes('Long Runner') && t.includes('running'))).toBe(true)
     expect(toolReplies.some((t) => t.includes('State: running'))).toBe(true)
 
-    // stop_bot prompts for approval -> allow -> aborts live child run.
+    // stop_bot runs without prompting and aborts the live child run.
     await page.getByTestId('bot-input').fill('Stop child')
     await page.getByTestId('bot-input').press('Enter')
-    const stopCard = page.getByTestId('bot-approval').first()
-    await stopCard.waitFor()
-    expect(await stopCard.textContent()).toContain('stop_bot')
-    await stopCard.getByTestId('bot-allow').click()
     await page.getByTestId('bot-message-assistant').filter({ hasText: 'Child stopped.' }).waitFor()
+    expect(await page.getByTestId('bot-approval').count()).toBe(0)
     expect(toolReplies.some((t) => t.includes('Stopped live run'))).toBe(true)
 
     // Follow-up bot_status confirms idle.

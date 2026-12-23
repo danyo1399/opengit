@@ -2,10 +2,10 @@
  * Sub-bots and monitoring: parentage helpers, depth/descendant guardrails,
  * notify-on-settle summary formatting, and the four `agent-management` tools
  * registered into `BotToolRegistry`:
- * - `create_bot(name, profile, model?)` — approval required, depth-capped
+ * - `create_bot(name, profile, model?)` — depth-capped
  * - `bot_status(botId)` — inspect descendant state (running/idle/last message/unread)
  * - `list_bots(includeDescendants?)` — list children (or all descendants)
- * - `stop_bot(botId)` — approval required, abort a live descendant run
+ * - `stop_bot(botId)` — abort a live descendant run
  */
 import { botNameError, DEFAULT_BOT_MAX_SUB_BOT_DEPTH } from '../shared/bots'
 import type { AiModelRef } from '../shared/types'
@@ -366,11 +366,10 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
     name: 'create_bot',
     label: 'Create sub-bot',
     category: 'agent-management',
-    approval: 'required',
     readOnlySafe: false,
     mutating: true,
-    promptSnippet: 'Create a child sub-bot with its own home folder and profile (approval required)',
-    description: `Create a new child sub-bot with this bot as its parent, provisioning its home folder, generated AGENTS.md, and database row. Requires user approval. Creation depth is capped at ${maxDepth} levels.`,
+    promptSnippet: 'Create a child sub-bot with its own home folder and profile',
+    description: `Create a new child sub-bot with this bot as its parent, provisioning its home folder, generated AGENTS.md, and database row. Creation depth is capped at ${maxDepth} levels.`,
     parameters: {
       type: 'object',
       properties: {
@@ -562,12 +561,11 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
     name: 'stop_bot',
     label: 'Stop sub-bot',
     category: 'agent-management',
-    approval: 'required',
     readOnlySafe: false,
     mutating: true,
-    promptSnippet: 'Abort a live run on one of this bot’s descendants (approval required)',
+    promptSnippet: 'Abort a live run on one of this bot’s descendants',
     description:
-      'Abort an active live run on one of this bot’s descendant sub-bots. Requires user approval. You may only stop your own descendants.',
+      'Abort an active live run on one of this bot’s descendant sub-bots. You may only stop your own descendants.',
     parameters: {
       type: 'object',
       properties: {

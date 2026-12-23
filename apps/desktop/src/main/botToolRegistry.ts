@@ -124,8 +124,8 @@ export const DEFAULT_CATEGORY_APPROVAL: Readonly<Record<BotToolCategory, BotTool
   retrieval: 'none',
   communication: 'none',
   'opengit-read': 'none',
-  'opengit-action': 'required',
-  'agent-management': 'required',
+  'opengit-action': 'none',
+  'agent-management': 'none',
 }
 
 export function defaultApprovalForCategory(category: BotToolCategory): BotToolApprovalPolicy {

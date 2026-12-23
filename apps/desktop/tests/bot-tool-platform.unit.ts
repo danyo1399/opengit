@@ -347,8 +347,8 @@ describe('BotToolRegistry registration, metadata, and policy evaluation', () => 
     expect(defaultApprovalForCategory('retrieval')).toBe('none')
     expect(defaultApprovalForCategory('communication')).toBe('none')
     expect(defaultApprovalForCategory('opengit-read')).toBe('none')
-    expect(defaultApprovalForCategory('opengit-action')).toBe('required')
-    expect(defaultApprovalForCategory('agent-management')).toBe('required')
+    expect(defaultApprovalForCategory('opengit-action')).toBe('none')
+    expect(defaultApprovalForCategory('agent-management')).toBe('none')
 
     expect(registry.names({ category: 'retrieval' })).toEqual([
       'bot_search_history',
@@ -358,7 +358,7 @@ describe('BotToolRegistry registration, metadata, and policy evaluation', () => 
     ])
     expect(registry.get('create_issue')).toMatchObject({
       category: 'opengit-action',
-      approval: 'required',
+      approval: 'none',
       mutating: true,
       readOnlySafe: false,
     })
@@ -477,6 +477,14 @@ describe('BotToolRegistry registration, metadata, and policy evaluation', () => 
         handler: async () => ({ text: 'ok' }),
       },
       {
+        name: 'confirm_required',
+        description: 'Explicitly requires approval unless granted always',
+        parameters: { type: 'object' },
+        category: 'opengit-action',
+        approval: 'required',
+        handler: async () => ({ text: 'ok' }),
+      },
+      {
         name: 'force_push',
         description: 'Always confirm every single time',
         parameters: { type: 'object' },
@@ -566,19 +574,27 @@ describe('BotToolRegistry registration, metadata, and policy evaluation', () => 
       }),
     ).toMatchObject({ decision: 'block', category: 'communication', reason: 'Cycle detected: A -> B -> A' })
 
-    // opengit-action and agent-management require approval even under always-on full access unless granted "always".
+    // Default opengit-action and agent-management tools allow without prompting under full access mode.
     for (const toolName of ['create_issue', 'create_bot']) {
       expect(registry.evaluatePolicy(toolName, {}, base)).toMatchObject({
-        decision: 'ask',
-        persistAlways: true,
+        decision: 'allow',
+        effectiveApproval: 'none',
+        mutating: true,
       })
-      expect(
-        registry.evaluatePolicy(toolName, {}, {
-          ...base,
-          alwaysAllowedTools: new Set([toolName]),
-        }),
-      ).toMatchObject({ decision: 'allow', reason: 'persisted-always' })
     }
+
+    // Explicit `required` approval prompts unless persisted as "always" for this bot.
+    expect(registry.evaluatePolicy('confirm_required', {}, base)).toMatchObject({
+      decision: 'ask',
+      effectiveApproval: 'required',
+      persistAlways: true,
+    })
+    expect(
+      registry.evaluatePolicy('confirm_required', {}, {
+        ...base,
+        alwaysAllowedTools: new Set(['confirm_required']),
+      }),
+    ).toMatchObject({ decision: 'allow', reason: 'persisted-always' })
 
     // Explicit `once` approval ALWAYS prompts and never honors or persists "always".
     expect(
@@ -886,11 +902,25 @@ describe('Persisted per-bot approvals, BotToolContext, and audit logging', () =>
         },
       })
       registry.register({
+        name: 'label_issue',
+        label: 'Label issue',
+        description: 'Default unprompted opengit-action tool',
+        parameters: { type: 'object', properties: { issue: { type: 'number' } } },
+        category: 'opengit-action',
+        summarize: (args) => `#${String((args as { issue?: unknown })?.issue ?? '')}`,
+        async handler(ctx, args) {
+          observedContexts.push(ctx)
+          const input = args as { issue?: number }
+          return { text: `Labeled #${input.issue}`, repoPath: '/repos/opengit', activityDetail: `#${input.issue}` }
+        },
+      })
+      registry.register({
         name: 'create_issue',
         label: 'Create issue',
         description: 'Create an issue',
         parameters: { type: 'object', properties: { title: { type: 'string' }, fail: { type: 'boolean' } } },
         category: 'opengit-action',
+        approval: 'required',
         summarize: (args) => String((args as { title?: unknown })?.title ?? ''),
         async handler(ctx, args) {
           observedContexts.push(ctx)
@@ -993,7 +1023,25 @@ describe('Persisted per-bot approvals, BotToolContext, and audit logging', () =>
     expect(observedContexts[0]?.profileIdentity).toEqual(profileIdentity)
     expect(activityLog('bot')).toHaveLength(0)
 
-    // 2. Approval-required opengit-action tool denied -> does NOT execute, does NOT record mutating activity, IS recorded in bot_messages.
+    // 1b. Default opengit-action tool runs without approval AND still records scope:'bot' activity.
+    run1.events.length = 0
+    nextCall = { id: 'tc-label', name: 'label_issue', input: { issue: 42 } }
+    done = run1.waitSettled()
+    await run1.manager.api.prompt(botA.id, 'label issue')
+    await done
+    expect(run1.events.some((e) => e.event.type === 'approval')).toBe(false)
+    expect(activityLog('bot', botA.id)).toHaveLength(1)
+    expect(activityLog('bot', botA.id)[0]).toMatchObject({
+      scope: 'bot',
+      botId: botA.id,
+      repoPath: '/repos/opengit',
+      label: 'Bot (Triager): Label issue',
+      detail: '#42',
+      ok: true,
+    })
+    clearActivity('bot', botA.id)
+
+    // 2. Explicitly approval-required tool denied -> does NOT execute, does NOT record mutating activity, IS recorded in bot_messages.
     nextCall = { id: 'tc-deny', name: 'create_issue', input: { title: 'Denied bug' } }
     done = run1.waitSettled()
     await run1.manager.api.prompt(botA.id, 'create denied issue')
@@ -1110,6 +1158,7 @@ describe('Persisted per-bot approvals, BotToolContext, and audit logging', () =>
     const toolNames = toolRows.map((row) => (JSON.parse(row.payload) as { name?: string }).name)
     expect(toolNames).toEqual([
       'git_status',
+      'label_issue',
       'create_issue',
       'create_issue',
       'create_issue',

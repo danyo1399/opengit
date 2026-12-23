@@ -391,6 +391,9 @@ describe('AGENTS.md generation and parsing round-trip', () => {
     expect(prompt).toContain('## Sub-bots and monitoring')
     expect(prompt).toContain('## OpenGit tools')
     expect(prompt).toContain('create_bot(name, profile, model?)')
+    expect(prompt).not.toContain('approval required')
+    expect(prompt).not.toContain('approval-gated')
+    expect(prompt).not.toContain('prompt for approval')
   })
 
   it('validates bot IDs, names, initials, and previews', () => {
@@ -665,7 +668,7 @@ describe('BotsApi lifecycle and edge cases', () => {
     expect(reloaded.bot.profile).toBe('original')
   })
 
-  it('always runs bots with readOnly: false, executes sandbox tools without prompting, and still gates approval-required tools', async () => {
+  it('always runs bots with readOnly: false, executes sandbox and default opengit-action tools without prompting, and still gates explicitly approval-required tools', async () => {
     const dataDir = await makeTempDir()
     const decisions = new Map<string, unknown>()
     let actionCallSeq = 0
@@ -696,11 +699,22 @@ describe('BotsApi lifecycle and edge cases', () => {
       dataDir: () => dataDir,
       registerTools: (registry) => {
         registry.register({
-          name: 'custom_action',
-          label: 'Custom action',
-          description: 'Approval-gated test action.',
+          name: 'default_action',
+          label: 'Default action',
+          description: 'Default unprompted opengit-action test tool.',
           parameters: { type: 'object' },
           category: 'opengit-action',
+          async handler() {
+            return { text: 'ok' }
+          },
+        })
+        registry.register({
+          name: 'gated_action',
+          label: 'Gated action',
+          description: 'Explicitly approval-required test action.',
+          parameters: { type: 'object' },
+          category: 'opengit-action',
+          approval: 'required',
           async handler() {
             return { text: 'ok' }
           },
@@ -729,8 +743,16 @@ describe('BotsApi lifecycle and edge cases', () => {
     expect(decisions.get('bash')).toBeUndefined()
     expect(receivedEvents.some((e) => e.event.type === 'approval')).toBe(false)
 
-    // 2. Approval-required `opengit-action` tool still prompts: allow once succeeds, deny blocks.
-    currentTool = 'custom_action'
+    // 1b. Default `opengit-action` tool also runs without prompting under full access mode.
+    currentTool = 'default_action'
+    const settled1b = waitSettled()
+    await manager.api.prompt(bot.id, 'run default action')
+    await settled1b
+    expect(decisions.get('default_action')).toBeUndefined()
+    expect(receivedEvents.some((e) => e.event.type === 'approval')).toBe(false)
+
+    // 2. Explicitly `approval: 'required'` tool still prompts: allow once succeeds, deny blocks.
+    currentTool = 'gated_action'
     const settled2 = waitSettled()
     await manager.api.prompt(bot.id, 'run action allow')
     const approval1 = await new Promise<Extract<AgentChatEvent, { type: 'approval' }>>((resolve) => {
@@ -743,7 +765,7 @@ describe('BotsApi lifecycle and edge cases', () => {
     })
     await manager.api.answer(approval1.requestId, 'once')
     await settled2
-    expect(decisions.get('custom_action')).toBeUndefined()
+    expect(decisions.get('gated_action')).toBeUndefined()
 
     const countBeforeDeny = receivedEvents.filter((e) => e.event.type === 'approval').length
     const settled3 = waitSettled()
@@ -759,7 +781,7 @@ describe('BotsApi lifecycle and edge cases', () => {
     })
     await manager.api.answer(approval2.requestId, 'deny')
     await settled3
-    expect(decisions.get('custom_action')).toMatchObject({ block: true })
+    expect(decisions.get('gated_action')).toMatchObject({ block: true })
   })
 
   it('survives restarts with real piBackend, resumes the same .jsonl file, and recovers when the pi file is missing', async () => {

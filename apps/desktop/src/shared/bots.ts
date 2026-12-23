@@ -471,9 +471,9 @@ export function renderBotPersonaPrompt(
   const maxDepth = bot.maxSubBotDepth ?? DEFAULT_BOT_MAX_SUB_BOT_DEPTH
   const subBotLines = [
     '## Sub-bots and monitoring',
-    `- You can create child sub-bots with \`create_bot(name, profile, model?)\` (approval required, max creation depth ${maxDepth} levels).`,
+    `- You can create child sub-bots with \`create_bot(name, profile, model?)\` (max creation depth ${maxDepth} levels).`,
     '- Use `list_bots()` to list your child bots and `bot_status(botId)` to inspect a descendant’s state (running/idle, last message, unread count).',
-    '- Use `stop_bot(botId)` (approval required) to abort a live run on one of your descendants.',
+    '- Use `stop_bot(botId)` to abort a live run on one of your descendants.',
     '- When a child sub-bot settles a run, its parent is automatically notified via a system summary message.',
     '- You may only inspect or stop your own descendants, and sub-bot messaging is restricted to descendants.',
   ]
@@ -493,7 +493,7 @@ export function renderBotPersonaPrompt(
     [
       '## OpenGit tools',
       '- You have read-only OpenGit tools to inspect repositories, git status/history/branches/tags/commits, pull requests, and issues across connected integrations (GitHub, GitLab, Azure DevOps, and Jira). Start with `list_repositories` (optionally filtering by `query` or status flags) when you need a repository path.',
-      '- You also have approval-gated OpenGit action tools to create, label, or comment on issues, merge pull requests, stage and commit changes (using the user’s active profile git identity), and open files in the editor. Always ask by invoking the appropriate tool when the user wants a mutating action; the app will prompt for approval before executing it.',
+      '- You also have OpenGit action tools to create, label, or comment on issues, merge pull requests, stage and commit changes (using the user’s active profile git identity), and open files in the editor.',
     ].join('\n'),
   )
   if (bot.activeBotOrigin) {

@@ -216,22 +216,23 @@ reply-discipline system-prompt guidance). Built on top of the tool platform,
 OpenGit registers 9 default-allowed `opengit-read` tools (`list_repositories` — supporting optional substring/fuzzy `query` matching across name, alias, and path plus combinable `open`, `favorite`, `recent`, `workspace`, and `missing` filters,
 `git_status`, `git_show_commit`, `git_list_branches`, `git_list_tags`,
 `git_search_history`, `view_issue`, `list_issues`, `view_pull_request`) and 7
-approval-gated `opengit-action` tools (`create_issue`, `comment_on_issue`,
+mutating `opengit-action` tools (`create_issue`, `comment_on_issue`,
 `label_issue`, `merge_pull_request`, `git_stage`, `git_commit`,
 `open_file_in_editor`) reusing the main-process repository, git, app, and forge
 services (GitHub, GitLab, Azure DevOps, and Jira); bots always run in full
-access mode (no per-bot tool access selector; sandbox file/shell tools run
-without prompting and do not inherit the global Agent chat access setting),
-while mutating `opengit-action` and `agent-management` tools always require
-approval in v1 (with per-bot persisted `"always"` grants), bot commits inherit
+access mode (no per-bot tool access selector; all default tool categories
+including sandbox, `opengit-action`, and `agent-management` execute without
+prompting and do not inherit the global Agent chat access setting), while
+retaining `bot_tool_approvals` persistence for any tool that explicitly opts
+into `approval: 'required'`, bot commits inherit
 the active profile's
 `GIT_CONFIG_GLOBAL` identity, and tool chips/approval cards display the
 originating bot name. Bots can also create and monitor sub-bots through four
-`agent-management` tools: approval-gated `create_bot(name, profile, model?)`
+`agent-management` tools: `create_bot(name, profile, model?)`
 (with SQLite `parent_bot_id REFERENCES bots(id) ON DELETE SET NULL`, optional
 `AGENTS.md` `parent` frontmatter, UI parent badges, and a 2-level creation depth
 cap in v1), `list_bots(includeDescendants?)`, `bot_status(botId)`, and
-approval-gated `stop_bot(botId)`. Settled child runs auto-notify their parent
+`stop_bot(botId)`. Settled child runs auto-notify their parent
 via a manager-origin `system` message (`sub-bot-settle`) reusing the messaging
 and loop-prevention guards (depth, cycle, sender budget, target token budget,
 and system-inbound hourly budgets), while enforcing descendant-only access for

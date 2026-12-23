@@ -782,7 +782,7 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     expect(await page.getByTestId('bot-notice').count()).toBe(0)
   })
 
-  test('runs sandbox write without prompting, gates approval-required tools (deny, allow once, persisted always per tool per bot across restart), and logs mutating bot actions', async () => {
+  test('runs sandbox write and opengit-action tools without prompting (including across restart and for new bots) and logs mutating bot actions', async () => {
     const fixture = await createFixture(async (f) => {
       await f.write('README.md', '# approval demo\n')
       f.commit('First', '2026-11-01T10:00:00Z')
@@ -850,49 +850,31 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     expect(await page.getByTestId('bot-approval').count()).toBe(0)
     expect(await fs.readFile(path.join(botAHome, 'direct.txt'), 'utf8')).toBe('full-access-body')
 
-    // 2. Deny path on approval-required `open_file_in_editor`: card surfaces -> click Deny -> NOT opened.
-    await page.getByTestId('bot-input').fill('OPEN:denied')
+    // 2. opengit-action `open_file_in_editor` executes directly without prompting in full access mode.
+    await page.getByTestId('bot-input').fill('OPEN:first')
     await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-approval').waitFor()
-    await page.getByTestId('bot-deny').click()
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'DENIED:OPEN:denied' }).waitFor()
-    expect(existsSync(openedPathsFile)).toBe(false)
-    expect(await page.getByTestId('bot-tool').filter({ hasText: 'denied' }).count()).toBeGreaterThanOrEqual(1)
-
-    // 3. Allow once path: approval card surfaces -> click Allow -> opened once.
-    await page.getByTestId('bot-input').fill('OPEN:once')
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-approval').waitFor()
-    await page.getByTestId('bot-allow').click()
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'OPENED:OPEN:once' }).waitFor()
+    await page.getByTestId('bot-message-assistant').filter({ hasText: 'OPENED:OPEN:first' }).waitFor()
+    expect(await page.getByTestId('bot-approval').count()).toBe(0)
     expect((await fs.readFile(openedPathsFile, 'utf8')).trim().split('\n').filter(Boolean)).toEqual([readmePath])
 
-    // 4. Always allow path: next call STILL prompts (proving "once" did not persist) -> click "Always allow".
-    await page.getByTestId('bot-input').fill('OPEN:always1')
+    // 3. Subsequent calls in the same session also execute without prompting.
+    await page.getByTestId('bot-input').fill('OPEN:second')
     await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-approval').waitFor()
-    await page.getByTestId('bot-allow-always').click()
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'OPENED:OPEN:always1' }).waitFor()
+    await page.getByTestId('bot-message-assistant').filter({ hasText: 'OPENED:OPEN:second' }).waitFor()
+    expect(await page.getByTestId('bot-approval').count()).toBe(0)
     expect((await fs.readFile(openedPathsFile, 'utf8')).trim().split('\n').filter(Boolean)).toHaveLength(2)
 
-    // 5. Subsequent call in same session skips the approval card completely.
-    await page.getByTestId('bot-input').fill('OPEN:always2')
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'OPENED:OPEN:always2' }).waitFor()
-    expect(await page.getByTestId('bot-approval').count()).toBe(0)
-    expect((await fs.readFile(openedPathsFile, 'utf8')).trim().split('\n').filter(Boolean)).toHaveLength(3)
-
-    // 6. Activity log under the Bots scope recorded the executed mutating actions with bot attribution.
+    // 4. Activity log under the Bots scope recorded the executed mutating actions with bot attribution.
     await page.getByRole('button', { name: 'Activity log', exact: true }).click()
     await page.getByTestId('activity-view').waitFor()
     await page.getByRole('radio', { name: 'Bots', exact: true }).click()
-    await expect.poll(() => page.getByTestId('activity-entry').count()).toBeGreaterThanOrEqual(4)
+    await expect.poll(() => page.getByTestId('activity-entry').count()).toBeGreaterThanOrEqual(3)
     const activityLines = (await page.getByTestId('activity-entry').allInnerTexts()).join('\n')
     expect(activityLines).toContain('Bot (Builder): write')
     expect(activityLines).toContain('direct.txt')
     expect(activityLines).toContain('Bot (Builder): Open file in editor')
 
-    // 7. Restart Electron -> Bot A's "always" grant persists across restart!
+    // 5. Restart Electron -> Bot A still executes open_file_in_editor without prompting.
     await app.close()
     app = null
     await releaseDataFolder(userDataDir)
@@ -907,9 +889,9 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     await page.getByTestId('bot-input').press('Enter')
     await page.getByTestId('bot-message-assistant').filter({ hasText: 'OPENED:OPEN:after-restart' }).waitFor()
     expect(await page.getByTestId('bot-approval').count()).toBe(0)
-    expect((await fs.readFile(openedPathsFile, 'utf8')).trim().split('\n').filter(Boolean)).toHaveLength(4)
+    expect((await fs.readFile(openedPathsFile, 'utf8')).trim().split('\n').filter(Boolean)).toHaveLength(3)
 
-    // 8. Create Bot B -> does NOT inherit Bot A's "always" grant; approval card surfaces for Bot B.
+    // 6. Create Bot B -> also runs open_file_in_editor without prompting in full access mode.
     await page.getByTestId('bot-back').click()
     await page.getByTestId('bots-new').click()
     const dialogB = page.getByRole('dialog', { name: 'New bot' })
@@ -921,9 +903,8 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
 
     await page.getByTestId('bot-input').fill('OPEN:fresh')
     await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-approval').waitFor()
-    await page.getByTestId('bot-deny').click()
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'DENIED:OPEN:fresh' }).waitFor()
+    await page.getByTestId('bot-message-assistant').filter({ hasText: 'OPENED:OPEN:fresh' }).waitFor()
+    expect(await page.getByTestId('bot-approval').count()).toBe(0)
     expect((await fs.readFile(openedPathsFile, 'utf8')).trim().split('\n').filter(Boolean)).toHaveLength(4)
   })
 
@@ -1440,7 +1421,7 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     expect(pingForceTurns).toBe(2)
   })
 
-  test('hides thinking traces and tool calls by default, keeps approvals visible, and persists per-bot reveal toggle', async () => {
+  test('hides thinking traces and tool calls by default and persists per-bot reveal toggle', async () => {
     const fixture = await createFixture(async (f) => {
       await f.write('README.md', '# trace visibility demo\n')
       f.commit('First', '2026-11-01T10:00:00Z')
@@ -1497,34 +1478,24 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     expect(await page.getByTestId('bot-tool').count()).toBe(0)
     expect(await page.getByTestId('bot-hidden-traces-hint').count()).toBe(0)
 
-    // 2. While hidden, approval-gated open_file_in_editor still surfaces; denying keeps the denied tool row visible.
-    await page.getByTestId('bot-input').fill('OPEN_DENY')
-    await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-approval').waitFor()
-    await page.getByTestId('bot-deny').click()
-    await page.getByTestId('bot-message-assistant').filter({ hasText: 'DENIED:OPEN_DENY' }).waitFor()
-    expect(await page.getByTestId('bot-tool').count()).toBe(1)
-    expect(await page.getByTestId('bot-tool').first().textContent()).toContain('denied')
-    expect(await page.getByTestId('bot-thinking').count()).toBe(0)
-
-    // 3. Allowing a second open_file_in_editor completes and hides the completed tool chip while traces remain hidden.
+    // 2. While hidden, unprompted open_file_in_editor completes without prompting and keeps its tool chip hidden.
     await page.getByTestId('bot-input').fill('OPEN_ALLOW')
     await page.getByTestId('bot-input').press('Enter')
-    await page.getByTestId('bot-approval').waitFor()
-    await page.getByTestId('bot-allow').click()
     await page.getByTestId('bot-message-assistant').filter({ hasText: 'DONE:OPEN_ALLOW' }).waitFor()
-    expect(await page.getByTestId('bot-tool').count()).toBe(1)
-    expect(await page.getByTestId('bot-tool').first().textContent()).toContain('denied')
+    expect(await page.getByTestId('bot-approval').count()).toBe(0)
+    expect(await page.getByTestId('bot-thinking').count()).toBe(0)
+    expect(await page.getByTestId('bot-tool').count()).toBe(0)
+    expect(await page.getByTestId('bot-hidden-traces-hint').count()).toBe(0)
 
-    // 4. Reveal via the header toggle: thinking blocks and all tool chips (with attribution) appear.
+    // 3. Reveal via the header toggle: thinking blocks and both tool chips (with attribution) appear.
     await toggle.click()
     expect(await toggle.getAttribute('aria-pressed')).toBe('true')
     expect(await page.getByTestId('bot-thinking').count()).toBeGreaterThanOrEqual(2)
-    expect(await page.getByTestId('bot-tool').count()).toBe(3)
+    expect(await page.getByTestId('bot-tool').count()).toBe(2)
     const actors = await page.getByTestId('bot-tool-actor').allInnerTexts()
     expect(actors.every((text) => text === 'Trace Bot')).toBe(true)
 
-    // 5. Create a second bot: stays default-hidden (per-bot scoping).
+    // 4. Create a second bot: stays default-hidden (per-bot scoping).
     await page.getByTestId('bot-back').click()
     await page.getByTestId('bots-new').click()
     const dialogB = page.getByRole('dialog', { name: 'New bot' })
@@ -1535,7 +1506,7 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     await page.getByTestId('bot-chat-title').getByText('Clean Bot').waitFor()
     expect(await page.getByTestId('bot-toggle-traces').getAttribute('aria-pressed')).toBe('false')
 
-    // 6. Restart Electron: Trace Bot retains showThinkingAndTools=true and renders persisted items from SQLite.
+    // 5. Restart Electron: Trace Bot retains showThinkingAndTools=true and renders persisted items from SQLite.
     await app.close()
     app = null
     await releaseDataFolder(userDataDir)
@@ -1548,14 +1519,14 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     await page.getByTestId('bot-message-assistant').filter({ hasText: 'DONE:OPEN_ALLOW' }).waitFor()
     expect(await page.getByTestId('bot-toggle-traces').getAttribute('aria-pressed')).toBe('true')
     expect(await page.getByTestId('bot-thinking').count()).toBeGreaterThanOrEqual(2)
-    expect(await page.getByTestId('bot-tool').count()).toBe(3)
+    expect(await page.getByTestId('bot-tool').count()).toBe(2)
 
-    // 7. Toggle off via bot menu and confirm it persists as false in SQLite.
+    // 6. Toggle off via bot menu and confirm it persists as false in SQLite.
     await page.getByTestId('bot-menu').click()
     await page.getByRole('menuitem', { name: 'Show thinking & tool calls' }).click()
     await expect.poll(() => page.getByTestId('bot-toggle-traces').getAttribute('aria-pressed')).toBe('false')
     expect(await page.getByTestId('bot-thinking').count()).toBe(0)
-    expect(await page.getByTestId('bot-tool').count()).toBe(1)
+    expect(await page.getByTestId('bot-tool').count()).toBe(0)
 
     const { DatabaseSync } = require('node:sqlite') as {
       DatabaseSync: new (file: string) => {
