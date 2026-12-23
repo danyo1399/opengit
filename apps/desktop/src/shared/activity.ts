@@ -114,6 +114,8 @@ export function describeCall(method: string, args: readonly unknown[], extended:
         case 'unstage':
         case 'discard':
           return list((args[1] as readonly string[]) ?? [])
+        case 'discardAll':
+          return (args[1] as { includeStaged?: boolean } | undefined)?.includeStaged ? 'all changes' : 'unstaged changes'
         case 'ignore':
           return `${list((args[1] as readonly string[]) ?? [])} (${String(args[2] ?? 'file')})`
         case 'fetch': {

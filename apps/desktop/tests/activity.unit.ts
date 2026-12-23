@@ -7,6 +7,12 @@ describe('describeCall', () => {
   it('names an operation by what it does, and by what it was on', () => {
     expect(describeCall('git.stage', [repo, ['a.txt', 'b.txt']], false)).toEqual({ scope: 'repository', label: 'Staging', detail: 'a.txt, b.txt' })
     expect(describeCall('git.stageAll', [repo], false)).toEqual({ scope: 'repository', label: 'Staging', detail: '' })
+    expect(describeCall('git.discardAll', [repo], false)).toEqual({ scope: 'repository', label: 'Discarding', detail: 'unstaged changes' })
+    expect(describeCall('git.discardAll', [repo, { includeStaged: true }], false)).toEqual({
+      scope: 'repository',
+      label: 'Discarding',
+      detail: 'all changes',
+    })
     expect(describeCall('git.commitChanges', [repo, { message: 'Add the answer\n\nA longer story', amend: true }], false)).toEqual({
       scope: 'repository',
       label: 'Committing',

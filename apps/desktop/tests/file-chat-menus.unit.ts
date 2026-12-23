@@ -10,6 +10,7 @@ vi.mock('@renderer/state/actions', () => ({
   copyText: vi.fn(),
   deleteEntry: vi.fn(),
   deleteFile: vi.fn(),
+  discardAllUnstaged: vi.fn(),
   discardPaths: vi.fn(),
   duplicateEntry: vi.fn(),
   exportWorkingTreePatch: vi.fn(),

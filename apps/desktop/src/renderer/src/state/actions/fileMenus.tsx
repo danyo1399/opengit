@@ -9,6 +9,7 @@ import {
   copyText,
   deleteEntry,
   deleteFile,
+  discardAllUnstaged,
   discardPaths,
   duplicateEntry,
   exportWorkingTreePatch,
@@ -172,6 +173,19 @@ export function changeGroupMenu(
         repoName: repoDisplayName(store.getState()),
       }),
     },
+    ...(side === 'unstaged'
+      ? [
+          { type: 'separator' as const },
+          {
+            label: options.filtered
+              ? `Discard unstaged changes of ${countLabel(files.length, 'matching file')}…`
+              : 'Discard all unstaged changes…',
+            danger: true,
+            disabled: files.length === 0,
+            onSelect: () => void (options.filtered ? discardPaths(store, files.map((file) => file.path)) : discardAllUnstaged(store)),
+          },
+        ]
+      : []),
     { type: 'separator' },
     {
       label: 'Scan changes for TODOs',

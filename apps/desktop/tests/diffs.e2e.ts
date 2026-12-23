@@ -444,6 +444,106 @@ describe('staging and discarding parts of files', () => {
     await waitFor(text, (content) => content.includes('3 changed'), 'the discarded change to come back')
   })
 
+  test('discards all unstaged changes while keeping staged changes, and undoes it', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('staged.txt', 'staged base\n')
+      await f.write('both.txt', 'both base\n')
+      await f.write('unstaged.txt', 'unstaged base\n')
+      f.commit('Base')
+      await f.write('staged.txt', 'staged v2\n')
+      await f.write('both.txt', 'both staged\n')
+      f.git(['add', 'staged.txt', 'both.txt'])
+      await f.write('both.txt', 'both unstaged\n')
+      await f.write('unstaged.txt', 'unstaged v2\n')
+      await f.write('untracked.txt', 'throw away\n')
+    })
+    const { page } = await open(fixture)
+    await openChanges(page)
+    await page.locator('[data-testid="staged-files"] [data-file="staged.txt"]').waitFor()
+    await page.locator('[data-testid="unstaged-files"] [data-file="unstaged.txt"]').waitFor()
+
+    // Trigger via the Unstaged Files header icon button.
+    await page.getByTestId('discard-unstaged').click()
+    const dialog = page.getByRole('dialog')
+    await dialog.getByRole('heading', { name: 'Discard all unstaged changes?' }).waitFor()
+    expect(await dialog.innerText()).toContain('Staged changes will be kept.')
+    await dialog.getByRole('button', { name: 'Discard unstaged' }).click()
+
+    await waitFor(() => fixture.read('unstaged.txt'), (content) => content === 'unstaged base\n', 'unstaged.txt to revert')
+    await waitFor(() => fixture.read('both.txt'), (content) => content === 'both staged\n', 'both.txt to revert to staged content')
+    await waitFor(() => fixture.exists('untracked.txt'), (exists) => !exists, 'untracked.txt to be deleted')
+    expect(fixture.git(['show', ':staged.txt'])).toBe('staged v2\n')
+    expect(fixture.git(['show', ':both.txt'])).toBe('both staged\n')
+    await expect.poll(() => page.getByTestId('unstaged-files').count()).toBe(0)
+    await page.locator('[data-testid="staged-files"] [data-file="both.txt"]').waitFor()
+
+    // Undo brings back the tracked unstaged edits while staged changes stay staged.
+    const undoBtn = page.getByRole('button', { name: 'Undo', exact: true })
+    await expect.poll(() => undoBtn.getAttribute('data-tip')).toContain('Undo: Discard all unstaged changes')
+    await undoBtn.click()
+    await page.getByRole('dialog').getByRole('button', { name: 'Undo' }).click()
+    await waitFor(() => fixture.read('unstaged.txt'), (content) => content === 'unstaged v2\n', 'unstaged.txt edit to return')
+    await waitFor(() => fixture.read('both.txt'), (content) => content === 'both unstaged\n', 'both.txt unstaged edit to return')
+    expect(fixture.git(['show', ':staged.txt'])).toBe('staged v2\n')
+    expect(fixture.git(['show', ':both.txt'])).toBe('both staged\n')
+
+    // Trigger the same unstaged-only discard from the Unstaged Files overflow menu.
+    await page.getByTestId('unstaged-more').click()
+    await page.getByRole('menuitem', { name: 'Discard all unstaged changes…' }).click()
+    await page.getByRole('dialog').getByRole('button', { name: 'Discard unstaged' }).click()
+    await waitFor(() => fixture.read('unstaged.txt'), (content) => content === 'unstaged base\n', 'unstaged.txt to revert via menu')
+    expect(fixture.git(['show', ':staged.txt'])).toBe('staged v2\n')
+    expect(fixture.git(['show', ':both.txt'])).toBe('both staged\n')
+  })
+
+  test('discards only matching unstaged files under a filter, and discards both staged and unstaged changes via Discard all changes with undo', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('staged.txt', 'staged base\n')
+      await f.write('one.txt', 'one base\n')
+      await f.write('two.txt', 'two base\n')
+      f.commit('Base')
+      await f.write('staged.txt', 'staged v2\n')
+      f.git(['add', 'staged.txt'])
+      await f.write('one.txt', 'one v2\n')
+      await f.write('two.txt', 'two v2\n')
+    })
+    const { page } = await open(fixture)
+    await openChanges(page)
+    await page.locator('[data-testid="unstaged-files"] [data-file="one.txt"]').waitFor()
+    await page.locator('[data-testid="unstaged-files"] [data-file="two.txt"]').waitFor()
+
+    // Filter to one.txt and discard matching unstaged only.
+    const filter = page.getByTestId('file-filter')
+    await filter.fill('one')
+    await expect.poll(() => page.getByTestId('discard-unstaged').getAttribute('aria-label')).toBe('Discard unstaged changes of 1 matching file')
+    await page.getByTestId('discard-unstaged').click()
+    await page.getByRole('dialog').getByRole('button', { name: 'Discard', exact: true }).click()
+    await waitFor(() => fixture.read('one.txt'), (content) => content === 'one base\n', 'one.txt to revert')
+    expect(await fixture.read('two.txt')).toBe('two v2\n')
+    expect(fixture.git(['show', ':staged.txt'])).toBe('staged v2\n')
+
+    // Clear filter and use top-level Discard all changes: discards both staged and unstaged.
+    await page.getByRole('button', { name: 'Clear the file filter' }).click()
+    await page.locator('[data-testid="staged-files"] [data-file="staged.txt"]').waitFor()
+    await page.getByTestId('discard-all').click()
+    const dialog = page.getByRole('dialog')
+    await dialog.getByRole('heading', { name: 'Discard all changes?' }).waitFor()
+    expect(await dialog.innerText()).toContain('Staged and unstaged changes')
+    await dialog.getByRole('button', { name: 'Discard all' }).click()
+    await waitFor(() => fixture.git(['status', '--porcelain'], { GIT_OPTIONAL_LOCKS: '0' }).trim(), (out) => out === '', 'both staged and unstaged changes to be discarded')
+    expect(await fixture.read('staged.txt')).toBe('staged base\n')
+    expect(await fixture.read('two.txt')).toBe('two base\n')
+
+    // Undo restores staged changes as staged and unstaged changes as unstaged.
+    const undoBtn = page.getByRole('button', { name: 'Undo', exact: true })
+    await expect.poll(() => undoBtn.getAttribute('data-tip')).toContain('Undo: Discard all changes')
+    await undoBtn.click()
+    await page.getByRole('dialog').getByRole('button', { name: 'Undo' }).click()
+    await waitFor(() => fixture.git(['show', ':staged.txt']), (content) => content === 'staged v2\n', 'staged.txt to be restored as staged')
+    expect(await fixture.read('two.txt')).toBe('two v2\n')
+    expect(fixture.git(['diff', '--name-only']).trim()).toBe('two.txt')
+  })
+
   test('unstages a file without touching its content', async () => {
     const fixture = await hunkFixture()
     const { page } = await open(fixture)

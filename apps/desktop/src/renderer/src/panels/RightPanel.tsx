@@ -28,6 +28,7 @@ import {
   canCommitChanges,
   commitStaged,
   discardAll,
+  discardAllUnstaged,
   discardPaths,
   hasSomethingToCommit,
   runOperation,
@@ -654,7 +655,15 @@ export function RightPanel() {
 
   const toggleGroup = (side: ChangeSide) => setCollapsed((current) => ({ ...current, [side]: !current[side] }))
 
-  const shownFiles = shownConflicted.length + shownUnstaged.length + shownStaged.length
+  const shownUniqueFiles = useMemo(() => {
+    const seen = new Set<string>()
+    return [...shownConflicted, ...shownUnstaged, ...shownStaged].filter((file) => {
+      if (seen.has(file.path)) return false
+      seen.add(file.path)
+      return true
+    })
+  }, [shownConflicted, shownUnstaged, shownStaged])
+  const shownFiles = shownUniqueFiles.length
 
   return (
     <div className="og-side og-side--right og-wip" data-testid="commit-panel" ref={panelRef}>
@@ -665,7 +674,7 @@ export function RightPanel() {
           size="sm"
           className="og-wip__discard"
           disabled={shownFiles === 0}
-          onClick={() => void (filtering ? discardPaths(store, pathsOf([...shownUnstaged, ...shownStaged])) : discardAll(store))}
+          onClick={() => void (filtering ? discardPaths(store, pathsOf(shownUniqueFiles), { includeStaged: true }) : discardAll(store))}
           data-testid="discard-all"
         />
         <div className="og-wip__title og-commit__branch">
@@ -838,15 +847,25 @@ export function RightPanel() {
               action={
                 <>
                   {shownUnstaged.length > 0 && (
-                    <Button
-                      size="sm"
-                      className="og-wip__bulk og-wip__bulk--stage"
-                      aria-label={filtering ? `Stage the ${shownUnstaged.length} matching files` : 'Stage all changes'}
-                      onClick={() => void (filtering ? stagePaths(store, pathsOf(shownUnstaged)) : stageAll(store))}
-                      data-testid="stage-all"
-                    >
-                      {filtering ? 'Stage Matching' : 'Stage All Changes'}
-                    </Button>
+                    <>
+                      <IconButton
+                        icon={RotateCcw}
+                        label={filtering ? `Discard unstaged changes of ${countLabel(shownUnstaged.length, 'matching file')}` : 'Discard all unstaged changes'}
+                        size="sm"
+                        className="og-wip__discard-unstaged"
+                        onClick={() => void (filtering ? discardPaths(store, pathsOf(shownUnstaged)) : discardAllUnstaged(store))}
+                        data-testid="discard-unstaged"
+                      />
+                      <Button
+                        size="sm"
+                        className="og-wip__bulk og-wip__bulk--stage"
+                        aria-label={filtering ? `Stage the ${shownUnstaged.length} matching files` : 'Stage all changes'}
+                        onClick={() => void (filtering ? stagePaths(store, pathsOf(shownUnstaged)) : stageAll(store))}
+                        data-testid="stage-all"
+                      >
+                        {filtering ? 'Stage Matching' : 'Stage All Changes'}
+                      </Button>
+                    </>
                   )}
                   <IconButton
                     icon={Ellipsis}

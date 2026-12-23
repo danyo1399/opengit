@@ -27,21 +27,67 @@ async function unstagePaths(repo: Repo, paths: string[]): Promise<void> {
   await repo.run(head.exitCode === 0 ? ['reset', '--quiet', 'HEAD', '--', ...paths] : ['rm', '--cached', '-r', '-q', '--', ...paths])
 }
 
-/** Throw away working tree changes: tracked files return to their index content, untracked files are deleted. */
-export async function discard(repo: Repo, paths: string[]): Promise<void> {
+export interface DiscardOptions {
+  /** Also reset non-conflicted staged index entries back to HEAD (or drop them on an unborn branch). */
+  includeStaged?: boolean
+}
+
+/** Throw away working tree changes: tracked files return to their index content, untracked files are deleted. With `includeStaged`, non-conflicted staged changes are reset too. */
+export async function discard(repo: Repo, paths: string[], options: DiscardOptions = {}): Promise<void> {
   if (paths.length === 0) return
-  await repo.mutate(() => discardPaths(repo, paths))
+  await repo.mutate(() => discardPaths(repo, paths, options))
 }
 
-export async function discardAll(repo: Repo): Promise<void> {
-  await repo.mutate(() => discardPaths(repo, ['.']))
+export async function discardAll(repo: Repo, options: DiscardOptions = {}): Promise<void> {
+  await repo.mutate(() => discardPaths(repo, ['.'], options))
 }
 
-async function discardPaths(repo: Repo, paths: string[]): Promise<void> {
-  const tracked = await trackedPathspecs(repo, paths)
+async function discardPaths(repo: Repo, paths: string[], options: DiscardOptions): Promise<void> {
+  let targetPaths = paths
+  if (options.includeStaged) {
+    const unstaged = await unstageNonConflictedPaths(repo, paths)
+    if (unstaged.length > 0 && !(paths.length === 1 && paths[0] === '.')) {
+      targetPaths = [...new Set([...paths, ...unstaged])]
+    }
+  }
+  const tracked = await trackedPathspecs(repo, targetPaths)
   if (tracked.length > 0) await restoreFromIndex(repo, tracked)
   // Without -x ignored files are left alone.
-  await repo.run(['clean', '-f', '-d', '--', ...paths])
+  await repo.run(['clean', '-f', '-d', '--', ...targetPaths])
+}
+
+/**
+ * Reset staged index entries for `paths` while leaving unmerged conflict entries
+ * untouched. Returns the exact file paths that were reset (empty on the whole-repo
+ * fast path when there are no unmerged entries).
+ */
+async function unstageNonConflictedPaths(repo: Repo, paths: string[]): Promise<string[]> {
+  const head = await repo.run(['rev-parse', '--verify', '--quiet', 'HEAD'], { allowFailure: true })
+  const hasHead = head.exitCode === 0
+  const unmerged = new Set<string>()
+  for (const entry of splitNul((await repo.run(['ls-files', '--unmerged', '-z', '--', ...paths])).stdout)) {
+    const tab = entry.indexOf('\t')
+    if (tab >= 0) unmerged.add(entry.slice(tab + 1))
+  }
+
+  if (paths.length === 1 && paths[0] === '.' && unmerged.size === 0) {
+    await repo.run(hasHead ? ['reset', '--quiet', 'HEAD', '--', '.'] : ['rm', '--cached', '-f', '-r', '--ignore-unmatch', '-q', '--', '.'])
+    return []
+  }
+
+  if (hasHead) {
+    const staged = splitNul((await repo.run(['diff', '--cached', '--name-only', '-z', '--diff-filter=ACDMRT', '--no-renames', '--', ...paths])).stdout)
+    if (staged.length > 0) {
+      await repo.run(['reset', '--quiet', 'HEAD', '--', ...staged.map((file) => `:(literal)${file}`)])
+    }
+    return staged
+  }
+
+  const staged = splitNul((await repo.run(['ls-files', '--cached', '-z', '--', ...paths])).stdout).filter((file) => !unmerged.has(file))
+  if (staged.length > 0) {
+    await repo.run(['rm', '--cached', '-f', '--ignore-unmatch', '-q', '--', ...staged.map((file) => `:(literal)${file}`)])
+  }
+  return staged
 }
 
 /**

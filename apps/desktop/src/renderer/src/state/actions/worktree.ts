@@ -68,29 +68,50 @@ export async function applyPatch(
 }
 
 /**
- * Throw away changes to files. Untracked files are deleted. The tracked
- * changes are backed up first, so the discard can be undone.
+ * Throw away changes to files. Untracked files are deleted. By default only
+ * unstaged working-tree changes are discarded (staged changes stay in the
+ * index); with `includeStaged`, staged changes for the matching paths are
+ * reset as well. Tracked changes are backed up first so the discard can be
+ * undone.
  */
-export async function discardPaths(store: StoreApi<RepoState>, paths: readonly string[]): Promise<boolean> {
+export async function discardPaths(
+  store: StoreApi<RepoState>,
+  paths: readonly string[],
+  options: { includeStaged?: boolean } = {},
+): Promise<boolean> {
   if (paths.length === 0) return false
+  const includeStaged = options.includeStaged === true
   const state = store.getState()
-  const files = (state.status?.files ?? []).filter((file) => paths.includes(file.path))
-  if (!(await confirmDiscard(files))) return false
+  const pathSet = new Set(paths)
+  const matching = (state.status?.files ?? []).filter((file) => pathSet.has(file.path))
+  const files = includeStaged ? matching : matching.filter((file) => file.unstaged || file.untracked || file.conflicted)
+  if (files.length === 0) return false
 
+  const hasStaged = files.some((file) => file.staged)
+  const hasUnstaged = files.some((file) => file.unstaged || file.untracked)
+  if (!(await confirmDiscard(files, { scope: 'paths', includeStaged, hasStaged, hasUnstaged }))) return false
+
+  const targetPaths = includeStaged
+    ? [...new Set(files.flatMap((file) => (file.originalPath ? [file.path, file.originalPath] : [file.path])))]
+    : files.map((file) => file.path)
   const path = state.path
   // Untracked files cannot be backed up, so only offer undo when tracked files were changed.
-  const backup = files.some((file) => !file.untracked) ? await api.git.backupWorktree(path).catch(() => null) : null
-  const ok = await runOperation(store, 'Discarding', () => api.git.discard(path, [...paths]), 'worktree')
+  const hasTracked = includeStaged ? files.some((file) => !file.untracked) : files.some((file) => file.unstaged)
+  const backup = hasTracked ? await api.git.backupWorktree(path).catch(() => null) : null
+  const discardOptions = includeStaged ? { includeStaged: true } : undefined
+  const ok = await runOperation(store, 'Discarding', () => api.git.discard(path, targetPaths, discardOptions), 'worktree')
   if (ok && backup) {
     state.pushUndo({
       label: 'Discard changes',
-      description: 'Restore the discarded changes to tracked files. Untracked files are not restored.',
+      description: includeStaged
+        ? 'Restore the discarded staged and unstaged changes to tracked files. Untracked files are not restored.'
+        : 'Restore the discarded changes to tracked files. Untracked files are not restored.',
       undo: async () => {
-        await api.git.restoreWorktree(path, backup)
+        await api.git.restoreWorktree(path, backup, { mode: includeStaged ? 'all' : 'worktree', paths: targetPaths })
         await store.getState().refresh('worktree')
       },
       redo: async () => {
-        await api.git.discard(path, [...paths])
+        await api.git.discard(path, targetPaths, discardOptions)
         await store.getState().refresh('worktree')
       },
     })
@@ -98,14 +119,57 @@ export async function discardPaths(store: StoreApi<RepoState>, paths: readonly s
   return ok
 }
 
+/**
+ * Throw away all unstaged changes while leaving staged and conflicted files
+ * untouched. Tracked unstaged changes are backed up first so the discard can
+ * be undone.
+ */
+export async function discardAllUnstaged(store: StoreApi<RepoState>): Promise<boolean> {
+  const state = store.getState()
+  const allFiles = state.status?.files ?? []
+  const files = allFiles.filter((file) => file.unstaged || file.untracked)
+  if (files.length === 0) return false
+
+  const hasStaged = allFiles.some((file) => file.staged)
+  if (!(await confirmDiscard(files, { scope: 'unstaged-all', hasStaged }))) return false
+
+  const hasConflicted = allFiles.some((file) => file.conflicted)
+  const unstagedPaths = files.map((file) => file.path)
+  const path = state.path
+  const backup = files.some((file) => file.unstaged) ? await api.git.backupWorktree(path).catch(() => null) : null
+  const runDiscard = () => (hasConflicted ? api.git.discard(path, unstagedPaths) : api.git.discardAll(path))
+  const ok = await runOperation(store, 'Discarding', runDiscard, 'worktree')
+  if (ok && backup) {
+    state.pushUndo({
+      label: 'Discard all unstaged changes',
+      description: 'Restore the discarded unstaged changes to tracked files. Untracked files are not restored.',
+      undo: async () => {
+        await api.git.restoreWorktree(path, backup, { mode: 'worktree', paths: hasConflicted ? unstagedPaths : undefined })
+        await store.getState().refresh('worktree')
+      },
+      redo: async () => {
+        await runDiscard()
+        await store.getState().refresh('worktree')
+      },
+    })
+  }
+  return ok
+}
+
+/**
+ * Throw away all staged and unstaged changes (leaving ignored files and
+ * unmerged conflict entries untouched).
+ */
 export async function discardAll(store: StoreApi<RepoState>): Promise<boolean> {
   const state = store.getState()
   const files = state.status?.files ?? []
   if (files.length === 0) return false
-  if (!(await confirmDiscard(files, true))) return false
+  const hasStaged = files.some((file) => file.staged)
+  const hasUnstaged = files.some((file) => file.unstaged || file.untracked)
+  if (!(await confirmDiscard(files, { scope: 'all', hasStaged, hasUnstaged }))) return false
   const path = state.path
   const backup = files.some((file) => !file.untracked) ? await api.git.backupWorktree(path).catch(() => null) : null
-  const ok = await runOperation(store, 'Discarding', () => api.git.discardAll(path), 'worktree')
+  const ok = await runOperation(store, 'Discarding', () => api.git.discardAll(path, { includeStaged: true }), 'worktree')
   if (ok && backup) {
     state.pushUndo({
       label: 'Discard all changes',
@@ -115,7 +179,7 @@ export async function discardAll(store: StoreApi<RepoState>): Promise<boolean> {
         await store.getState().refresh('worktree')
       },
       redo: async () => {
-        await api.git.discardAll(path)
+        await api.git.discardAll(path, { includeStaged: true })
         await store.getState().refresh('worktree')
       },
     })
@@ -123,22 +187,63 @@ export async function discardAll(store: StoreApi<RepoState>): Promise<boolean> {
   return ok
 }
 
+interface ConfirmDiscardOptions {
+  scope: 'paths' | 'unstaged-all' | 'all'
+  includeStaged?: boolean
+  hasStaged?: boolean
+  hasUnstaged?: boolean
+}
+
 /**
  * Ask before discarding, unless the user turned that confirmation off. Only
  * tracked changes can be restored afterwards; untracked files are deleted.
  */
-async function confirmDiscard(files: readonly FileChange[], all = false): Promise<boolean> {
+async function confirmDiscard(files: readonly FileChange[], options: ConfirmDiscardOptions): Promise<boolean> {
   if (!useApp.getState().settings.confirmDiscardAll) return true
   const untracked = files.filter((file) => file.untracked).length
+  const untrackedNote = untracked > 0 ? `${countLabel(untracked, 'untracked file')} will be deleted.` : ''
+  const fileCount = countLabel(files.length, 'file')
+
+  if (options.scope === 'all') {
+    const scopeLine =
+      options.hasStaged && options.hasUnstaged
+        ? `Staged and unstaged changes to ${fileCount} will be lost for good.`
+        : options.hasStaged
+          ? `Staged changes to ${fileCount} will be lost for good.`
+          : `Changes to ${fileCount} will be lost for good.`
+    return confirm({
+      title: 'Discard all changes?',
+      description: [scopeLine, untrackedNote].filter(Boolean).join(' '),
+      confirmLabel: 'Discard all',
+      danger: true,
+    })
+  }
+
+  if (options.scope === 'unstaged-all') {
+    return confirm({
+      title: 'Discard all unstaged changes?',
+      description: [
+        `Unstaged changes to ${fileCount} will be lost for good.`,
+        untrackedNote,
+        options.hasStaged ? 'Staged changes will be kept.' : '',
+      ]
+        .filter(Boolean)
+        .join(' '),
+      confirmLabel: 'Discard unstaged',
+      danger: true,
+    })
+  }
+
+  const scopeLine =
+    options.includeStaged && options.hasStaged && options.hasUnstaged
+      ? `Staged and unstaged changes to ${fileCount} will be lost for good.`
+      : options.includeStaged && options.hasStaged
+        ? `Staged changes to ${fileCount} will be lost for good.`
+        : `Changes to ${fileCount} will be lost for good.`
   return confirm({
-    title: all ? 'Discard all changes?' : 'Discard changes?',
-    description: [
-      `Changes to ${countLabel(files.length, 'file')} will be lost for good.`,
-      untracked > 0 ? `${countLabel(untracked, 'untracked file')} will be deleted.` : '',
-    ]
-      .filter(Boolean)
-      .join(' '),
-    confirmLabel: all ? 'Discard all' : 'Discard',
+    title: 'Discard changes?',
+    description: [scopeLine, untrackedNote].filter(Boolean).join(' '),
+    confirmLabel: 'Discard',
     danger: true,
   })
 }

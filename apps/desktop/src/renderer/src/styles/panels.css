@@ -833,6 +833,15 @@ body.og-dragging-section * {
   color: var(--danger);
 }
 
+.og-wip__discard-unstaged {
+  color: var(--danger);
+}
+
+.og-wip__discard-unstaged:hover:not(:disabled) {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
 .og-wip__title {
   display: flex;
   flex: 1;

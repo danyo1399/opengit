@@ -6,8 +6,8 @@ import type { GitProgress, ProgressCallback } from '../types'
 export interface RunOptions {
   /** Extra environment; `undefined` removes a variable. */
   env?: Record<string, string | undefined>
-  /** Text written to stdin. */
-  input?: string
+  /** Bytes or text written to stdin. */
+  input?: string | Buffer
   /** Resolve with the exit code instead of throwing a GitError. */
   allowFailure?: boolean
   encoding?: 'utf8' | 'buffer'

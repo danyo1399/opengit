@@ -398,8 +398,8 @@ export interface GitApi {
   stageAll(repoPath: string, options?: { includeUntracked?: boolean }): Promise<void>
   unstage(repoPath: string, paths: string[]): Promise<void>
   unstageAll(repoPath: string): Promise<void>
-  discard(repoPath: string, paths: string[]): Promise<void>
-  discardAll(repoPath: string): Promise<void>
+  discard(repoPath: string, paths: string[], options?: { includeStaged?: boolean }): Promise<void>
+  discardAll(repoPath: string, options?: { includeStaged?: boolean }): Promise<void>
   /** Files in the index that the ignore rule for `file` covers. */
   ignoreTracked(repoPath: string, file: string, scope: IgnoreScope): Promise<string[]>
   /** Add a rule for each file to the `.gitignore` at the root; with `untrack`, remove the files it covers from the index. */
@@ -516,7 +516,7 @@ export interface GitApi {
   restoreRefs(repoPath: string, snapshot: RefSnapshot, options?: { restoreHead?: boolean }): Promise<void>
   /** Capture tracked changes before discarding them; null when nothing is modified. */
   backupWorktree(repoPath: string): Promise<string | null>
-  restoreWorktree(repoPath: string, sha: string): Promise<void>
+  restoreWorktree(repoPath: string, sha: string, options?: { mode?: 'all' | 'worktree'; paths?: string[] }): Promise<void>
   /** The index as a tree object, for putting it back later; null while there are conflicts. */
   indexTree(repoPath: string): Promise<string | null>
   /** Replace the index with a tree's content, leaving the working tree untouched. */

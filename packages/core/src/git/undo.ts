@@ -57,10 +57,37 @@ export async function createWorktreeBackup(repo: Repo): Promise<Sha | null> {
   return repo.mutate(async () => (await repo.text(['stash', 'create'])) || null)
 }
 
-/** Apply a backup commit's changes onto the working tree. */
-export async function applyWorktreeBackup(repo: Repo, sha: Sha): Promise<void> {
-  // --index puts staged changes back as staged, the way the backup recorded them.
-  await repo.mutate(() => repo.run(['stash', 'apply', '--index', sha]))
+export interface ApplyWorktreeBackupOptions {
+  /** `all` restores both staged index changes and working tree changes; `worktree` restores working tree changes only. */
+  mode?: 'all' | 'worktree'
+  /** Optional exact paths to restore, leaving changes outside this list untouched. */
+  paths?: readonly string[]
+}
+
+/** Apply a backup commit's changes onto the working tree (and index when `mode` is `'all'`). */
+export async function applyWorktreeBackup(repo: Repo, sha: Sha, options: ApplyWorktreeBackupOptions = {}): Promise<void> {
+  const mode = options.mode ?? 'all'
+  const paths = options.paths?.filter((p) => p !== '')
+  if (mode === 'all' && (!paths || paths.length === 0)) {
+    // --index puts staged changes back as staged, the way the backup recorded them.
+    await repo.mutate(() => repo.run(['stash', 'apply', '--index', sha]))
+    return
+  }
+
+  await repo.mutate(async () => {
+    const pathArgs = paths && paths.length > 0 ? ['--', ...paths.map((p) => `:(literal)${p}`)] : []
+    const diffBase = ['diff', '--binary', '--no-ext-diff', '--no-color', '--no-renames', '--src-prefix=a/', '--dst-prefix=b/']
+    if (mode === 'all') {
+      const indexDiff = (await repo.run([...diffBase, `${sha}^1`, `${sha}^2`, ...pathArgs], { encoding: 'buffer' })).stdout as unknown as Buffer
+      if (indexDiff.length > 0) {
+        await repo.run(['apply', '--index', '--whitespace=nowarn', '-'], { input: indexDiff })
+      }
+    }
+    const worktreeDiff = (await repo.run([...diffBase, `${sha}^2`, sha, ...pathArgs], { encoding: 'buffer' })).stdout as unknown as Buffer
+    if (worktreeDiff.length > 0) {
+      await repo.run(['apply', '--whitespace=nowarn', '-'], { input: worktreeDiff })
+    }
+  })
 }
 
 async function readRefs(repo: Repo): Promise<Record<string, Sha>> {

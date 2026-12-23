@@ -342,4 +342,87 @@ describe('applyWorktreeBackup', () => {
     expect(await out(r, ['diff', '--name-only', '--diff-filter=U'])).toBe('a.txt')
     expect(await out(r, ['log', '-1', '--format=%s'])).toBe('moved on')
   })
+
+  it('restores working-tree-only changes (including partially staged, binary, CRLF, and executable mode) while staged changes remain in the index', async () => {
+    const r = await fixture()
+    const binInitial = Buffer.from([0x00, 0x01, 0x02, 0x03])
+    const binUpdated = Buffer.from([0x00, 0xff, 0xee, 0x04])
+    const fs = await import('node:fs/promises')
+    const pathMod = await import('node:path')
+    await fs.writeFile(pathMod.join(r.dir, 'bin.dat'), binInitial)
+    await r.write('crlf.txt', 'line1\r\nline2\r\n')
+    await r.write('run.sh', '#!/bin/sh\necho one\n')
+    await r.commit('assets')
+
+    await r.write('b.txt', 'staged only\n')
+    await r.git(['add', 'b.txt'])
+    await r.write('a.txt', 'staged half\n')
+    await r.git(['add', 'a.txt'])
+    await r.write('a.txt', 'unstaged half\n')
+    await fs.writeFile(pathMod.join(r.dir, 'bin.dat'), binUpdated)
+    await r.write('crlf.txt', 'line1\r\nCHANGED\r\n')
+    await fs.chmod(pathMod.join(r.dir, 'run.sh'), 0o755)
+    const before = await status(r)
+
+    const backup = await createWorktreeBackup(r.repo)
+    // Simulate discardAllUnstaged: revert working tree to index, keep staged changes.
+    await r.git(['checkout', '--', '.'])
+    expect(await status(r)).toBe('M  a.txt\nA  b.txt')
+
+    await applyWorktreeBackup(r.repo, backup ?? '', { mode: 'worktree' })
+    expect(await status(r)).toBe(before)
+    expect(await r.read('a.txt')).toBe('unstaged half\n')
+    expect(await out(r, ['show', ':a.txt'])).toBe('staged half')
+    expect(await r.read('b.txt')).toBe('staged only\n')
+    expect(await fs.readFile(pathMod.join(r.dir, 'bin.dat'))).toEqual(binUpdated)
+    expect(await r.read('crlf.txt')).toBe('line1\r\nCHANGED\r\n')
+    expect((await fs.stat(pathMod.join(r.dir, 'run.sh'))).mode & 0o111).toBeTruthy()
+  })
+
+  it('restores only the specified paths in worktree mode without disturbing staged or other unstaged changes', async () => {
+    const r = await fixture()
+    await r.write('c.txt', 'base c\n')
+    await r.commit('add c')
+    await r.write('b.txt', 'staged\n')
+    await r.git(['add', 'b.txt'])
+    await r.write('a.txt', 'unstaged a\n')
+    await r.write('c.txt', 'unstaged c\n')
+    const backup = await createWorktreeBackup(r.repo)
+
+    await r.git(['checkout', '--', 'a.txt'])
+    expect(await r.read('a.txt')).not.toBe('unstaged a\n')
+    expect(await r.read('c.txt')).toBe('unstaged c\n')
+
+    await applyWorktreeBackup(r.repo, backup ?? '', { mode: 'worktree', paths: ['a.txt'] })
+    expect(await r.read('a.txt')).toBe('unstaged a\n')
+    expect(await r.read('c.txt')).toBe('unstaged c\n')
+    expect(await r.read('b.txt')).toBe('staged\n')
+    expect(await status(r)).toBe(' M a.txt\nA  b.txt\n M c.txt')
+  })
+
+  it('restores both staged and unstaged changes for only the specified paths in all mode', async () => {
+    const r = await fixture()
+    await r.write('c.txt', 'base c\n')
+    await r.commit('add c')
+
+    await r.write('a.txt', 'staged a\n')
+    await r.git(['add', 'a.txt'])
+    await r.write('a.txt', 'unstaged a\n')
+    await r.write('b.txt', 'keep staged\n')
+    await r.git(['add', 'b.txt'])
+    await r.write('c.txt', 'keep unstaged\n')
+    const backup = await createWorktreeBackup(r.repo)
+
+    // Discard only a.txt (staged + unstaged).
+    await r.git(['reset', '--quiet', 'HEAD', '--', 'a.txt'])
+    await r.git(['checkout', '--', 'a.txt'])
+    expect(await status(r)).toBe('A  b.txt\n M c.txt')
+
+    await applyWorktreeBackup(r.repo, backup ?? '', { mode: 'all', paths: ['a.txt'] })
+    expect(await status(r)).toBe('MM a.txt\nA  b.txt\n M c.txt')
+    expect(await out(r, ['show', ':a.txt'])).toBe('staged a')
+    expect(await r.read('a.txt')).toBe('unstaged a\n')
+    expect(await out(r, ['show', ':b.txt'])).toBe('keep staged')
+    expect(await r.read('c.txt')).toBe('keep unstaged\n')
+  })
 })
