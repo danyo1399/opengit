@@ -8,8 +8,12 @@
  * The files are in `<base data folder>/logs` (macOS: `~/Library/Application
  * Support/opengit/logs`), one a day: `opengit-YYYY-MM-DD.log` for the default
  * profile and `opengit.<profile>-YYYY-MM-DD.log` for another, a part `.1`,
- * `.2`… when one grows past 20 MB. Seven days are kept. `OPENGIT_LOG_LEVEL`
- * (debug, info, warn, error) sets how much is written; debug, everything, by default.
+ * `.2`… when one grows past 20 MB. Seven days and up to 100 MB total are kept
+ * (older files across profiles are pruned past the cap without touching active
+ * files). High-frequency read-only git commands log compactly at DEBUG and
+ * identical git DEBUG calls are deduplicated into periodic summaries.
+ * `OPENGIT_LOG_LEVEL` (debug, info, warn, error) sets how much is written;
+ * debug, everything, by default.
  *
  * Unlike the activity log, which is for the user and lives in memory, this is
  * for diagnosis and lives on disk. Credentials are taken out of every line.
@@ -19,9 +23,11 @@ import os from 'node:os'
 import path from 'node:path'
 import { onGitCommand, type GitCommandRecord } from '@opengit/core/git'
 import { formatLine, levelRank, parseLogLevel, RollingLog, type LogLevel } from './logFile'
+import { gitCommandLine, GitLogThrottler, tail } from './gitLog'
 import { recordActivityError } from './activity'
 import { appVersion } from './version'
 
+export { gitCommandLine }
 export type { LogLevel }
 
 export interface Logger {
@@ -32,6 +38,7 @@ export interface Logger {
 }
 
 let file: RollingLog | null = null
+let gitThrottler: GitLogThrottler | null = null
 /** Lines logged before the file is known: written to it as soon as it is. */
 const early: string[] = []
 const threshold: LogLevel = parseLogLevel(process.env.OPENGIT_LOG_LEVEL, 'debug')
@@ -69,6 +76,7 @@ const log = logger('app')
 
 /** Write every line waiting in memory, e.g. before the process ends. */
 export function flushLogs(): void {
+  gitThrottler?.flushAll()
   file?.flushSync()
 }
 
@@ -257,39 +265,26 @@ export function installFetchLogging(): void {
   globalThis.fetch = logged as typeof fetch
 }
 
-/** The end of `text`, which is where git says what went wrong after its progress lines. */
-const tail = (text: string, max: number): string => (text.length <= max ? text : `…[${text.length - max} chars before]${text.slice(-max)}`)
-
-/** How a git command is written in a line: its arguments, cut short when it names a great many paths. */
-export function gitCommandLine(args: readonly string[]): string {
-  const text = `git ${args.map((arg) => (/[\s"']/.test(arg) || arg === '' ? JSON.stringify(arg) : arg)).join(' ')}`
-  return text.length <= 600 ? text : `${text.slice(0, 600)}…[+${args.length} args in all]`
-}
-
 /**
  * Log every git command the engine runs: what it ran, where, how it ended and
- * how long it took, with git's stderr. A failure the caller did not expect is
- * a warning, with the start of stdout as well; one it asked to be told of
- * (`allowFailure`, as when probing for a ref) is not.
+ * how long it took, with git's stderr. High-frequency read-only commands log
+ * only the command and exit code at DEBUG, and repeated DEBUG calls within a
+ * short window are folded into a summary. A failure the caller did not expect
+ * is always logged immediately as a warning, with full context and the start
+ * of stdout; one it asked to be told of (`allowFailure`, as when probing for a
+ * ref) is not.
  */
 export function installGitLogging(): void {
+  gitThrottler?.dispose()
+  const throttler = new GitLogThrottler({
+    emit: (level, message, context) => writeLog(level, 'git', message, context),
+  })
+  gitThrottler = throttler
   onGitCommand((record: GitCommandRecord) => {
     const failed = record.exitCode !== 0 || record.error !== ''
     const level: LogLevel = failed && !record.allowFailure ? 'warn' : 'debug'
     if (!shouldLog(level)) return
-    const context: Record<string, unknown> = {
-      cwd: record.cwd,
-      exit: record.exitCode,
-      durationMs: record.durationMs,
-      stdoutBytes: record.stdoutBytes,
-    }
-    if (record.signal) context.signal = record.signal
-    if (record.inputBytes) context.stdinBytes = record.inputBytes
-    // A plain non-zero exit is said by `exit` and stderr; what else went wrong (git not found, a timeout, too much output) is not.
-    if (record.error && (record.exitCode === null || !record.error.startsWith('Command failed'))) context.error = record.error
-    if (record.stderr.trim()) context.stderr = tail(record.stderr.trim(), failed ? 4000 : 1000)
-    if (failed && record.stdoutHead.trim()) context.stdoutHead = record.stdoutHead.trim()
-    writeLog(level, 'git', `${gitCommandLine(record.args)}${failed ? ' (failed)' : ''}`, context)
+    throttler.log(record)
   })
 }
 

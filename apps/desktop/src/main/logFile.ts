@@ -175,6 +175,12 @@ export function formatLine(date: Date, level: LogLevel, scope: string, message: 
 // The files
 // ---------------------------------------------------------------------------
 
+export const DEFAULT_RETENTION_DAYS = 7
+export const DEFAULT_MAX_FILE_BYTES = 20 * 1024 * 1024
+export const DEFAULT_MAX_TOTAL_BYTES = 100 * 1024 * 1024
+export const DEFAULT_MAX_DIR_BYTES = 100 * 1024 * 1024
+export const DEFAULT_MAX_FILES = 20
+
 export interface RollingLogOptions {
   dir: string
   /** The start of every file's name, e.g. `opengit` or `opengit.work` for a profile. */
@@ -185,6 +191,10 @@ export interface RollingLogOptions {
   maxFileBytes?: number
   /** All the files of this prefix together; the oldest go first past it. */
   maxTotalBytes?: number
+  /** All log files in the directory together (across profiles); the oldest unprotected go first past it. */
+  maxDirBytes?: number
+  /** Maximum number of log files kept for this prefix; the oldest go first past it. */
+  maxFiles?: number
   /** How long lines wait in memory before they are written. */
   flushMs?: number
   now?: () => Date
@@ -197,14 +207,15 @@ export function logFileName(prefix: string, day: string, part: number): string {
   return part === 0 ? `${prefix}-${day}.log` : `${prefix}-${day}.${part}.log`
 }
 
-/** The file names under `dir` to remove: those of days before the last `retentionDays`, and this prefix's oldest past `maxTotalBytes`. */
+/** The file names under `dir` to remove: those of days before the last `retentionDays`, this prefix's oldest past `maxTotalBytes` / `maxFiles`, and oldest unprotected across profiles past `maxDirBytes`. */
 export function filesToPrune(
   files: readonly { name: string; size: number }[],
-  options: { prefix: string; today: Date; retentionDays: number; maxTotalBytes: number; keep?: string },
+  options: { prefix: string; today: Date; retentionDays: number; maxTotalBytes: number; maxDirBytes?: number; maxFiles?: number; keep?: string },
 ): string[] {
   const first = new Date(options.today.getFullYear(), options.today.getMonth(), options.today.getDate() - (options.retentionDays - 1))
   const oldestKept = dayOf(first)
   const doomed = new Set<string>()
+  const remaining: { name: string; size: number; prefix: string; day: string; part: number }[] = []
   const ours: { name: string; size: number; day: string; part: number }[] = []
   for (const file of files) {
     const match = FILE.exec(file.name)
@@ -215,15 +226,44 @@ export function filesToPrune(
       doomed.add(file.name)
       continue
     }
-    if (prefix === options.prefix) ours.push({ ...file, day, part: Number(part ?? 0) })
+    const entry = { ...file, prefix, day, part: Number(part ?? 0) }
+    remaining.push(entry)
+    if (prefix === options.prefix) ours.push(entry)
   }
   ours.sort((a, b) => (a.day === b.day ? a.part - b.part : a.day < b.day ? -1 : 1))
   let total = ours.reduce((sum, file) => sum + file.size, 0)
+  let keptCount = ours.length
   for (const file of ours) {
-    if (total <= options.maxTotalBytes) break
+    if (total <= options.maxTotalBytes && (options.maxFiles === undefined || keptCount <= options.maxFiles)) break
     if (file.name === options.keep) continue
     doomed.add(file.name)
     total -= file.size
+    keptCount--
+  }
+  if (options.maxDirBytes !== undefined) {
+    const protectedFiles = new Set<string>()
+    if (options.keep) protectedFiles.add(options.keep)
+    const todayStr = dayOf(options.today)
+    const latestOtherByPrefix = new Map<string, { name: string; part: number }>()
+    for (const file of remaining) {
+      if (file.prefix === options.prefix || file.day !== todayStr) continue
+      const current = latestOtherByPrefix.get(file.prefix)
+      if (!current || file.part > current.part) {
+        latestOtherByPrefix.set(file.prefix, { name: file.name, part: file.part })
+      }
+    }
+    for (const entry of latestOtherByPrefix.values()) protectedFiles.add(entry.name)
+
+    const survivors = remaining
+      .filter((file) => !doomed.has(file.name))
+      .sort((a, b) => (a.day !== b.day ? (a.day < b.day ? -1 : 1) : a.part !== b.part ? a.part - b.part : a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+    let dirTotal = survivors.reduce((sum, file) => sum + file.size, 0)
+    for (const file of survivors) {
+      if (dirTotal <= options.maxDirBytes) break
+      if (protectedFiles.has(file.name)) continue
+      doomed.add(file.name)
+      dirTotal -= file.size
+    }
   }
   return [...doomed]
 }
@@ -234,6 +274,8 @@ export class RollingLog {
   private readonly retentionDays: number
   private readonly maxFileBytes: number
   private readonly maxTotalBytes: number
+  private readonly maxDirBytes: number
+  private readonly maxFiles: number
   private readonly flushMs: number
   private readonly now: () => Date
   private fd: number | null = null
@@ -247,9 +289,11 @@ export class RollingLog {
   constructor(options: RollingLogOptions) {
     this.dir = options.dir
     this.prefix = options.prefix
-    this.retentionDays = options.retentionDays ?? 7
-    this.maxFileBytes = options.maxFileBytes ?? 20 * 1024 * 1024
-    this.maxTotalBytes = options.maxTotalBytes ?? 500 * 1024 * 1024
+    this.retentionDays = options.retentionDays ?? DEFAULT_RETENTION_DAYS
+    this.maxFileBytes = options.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES
+    this.maxTotalBytes = options.maxTotalBytes ?? DEFAULT_MAX_TOTAL_BYTES
+    this.maxDirBytes = options.maxDirBytes ?? Math.max(this.maxTotalBytes, DEFAULT_MAX_DIR_BYTES)
+    this.maxFiles = options.maxFiles ?? DEFAULT_MAX_FILES
     this.flushMs = options.flushMs ?? 200
     this.now = options.now ?? (() => new Date())
   }
@@ -276,10 +320,12 @@ export class RollingLog {
     const data = this.pending.join('')
     this.pending = []
     try {
-      this.ensureFile(Buffer.byteLength(data))
+      const bytes = Buffer.byteLength(data)
+      const opened = this.ensureFile(bytes)
       if (this.fd === null) return
       writeSync(this.fd, data)
-      this.size += Buffer.byteLength(data)
+      this.size += bytes
+      if (opened) this.prune()
     } catch (error) {
       // A log that cannot be written is not worth breaking the app for; say so once where someone may see it.
       this.broken = true
@@ -303,8 +349,16 @@ export class RollingLog {
           return []
         }
       })
-      const keep = logFileName(this.prefix, this.day, this.part)
-      for (const name of filesToPrune(files, { prefix: this.prefix, today: this.now(), retentionDays: this.retentionDays, maxTotalBytes: this.maxTotalBytes, keep })) {
+      const keep = this.day ? logFileName(this.prefix, this.day, this.part) : undefined
+      for (const name of filesToPrune(files, {
+        prefix: this.prefix,
+        today: this.now(),
+        retentionDays: this.retentionDays,
+        maxTotalBytes: this.maxTotalBytes,
+        maxDirBytes: this.maxDirBytes,
+        maxFiles: this.maxFiles,
+        keep,
+      })) {
         try {
           unlinkSync(path.join(this.dir, name))
         } catch {
@@ -316,10 +370,10 @@ export class RollingLog {
     }
   }
 
-  /** Open the file for today, a new part of it when this one is full, or the first file of a new day. */
-  private ensureFile(incoming: number): void {
+  /** Open the file for today, a new part of it when this one is full, or the first file of a new day. Returns true if a file was opened/rotated. */
+  private ensureFile(incoming: number): boolean {
     const today = dayOf(this.now())
-    if (this.fd !== null && today === this.day && this.size + incoming <= this.maxFileBytes) return
+    if (this.fd !== null && today === this.day && this.size + incoming <= this.maxFileBytes) return false
     if (this.fd !== null) closeSync(this.fd)
     this.fd = null
     mkdirSync(this.dir, { recursive: true })
@@ -338,7 +392,7 @@ export class RollingLog {
       this.part++
     }
     this.fd = openSync(path.join(this.dir, logFileName(this.prefix, this.day, this.part)), 'a')
-    this.prune()
+    return true
   }
 
   private sizeOf(part: number): number | null {
