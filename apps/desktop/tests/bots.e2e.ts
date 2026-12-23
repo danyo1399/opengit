@@ -1707,4 +1707,177 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     await page.getByTestId('bot-input').press('Enter')
     await page.getByTestId('bot-message-assistant').filter({ hasText: 'Resumed with LEGACY_MEMORY_TOKEN_77!' }).waitFor()
   })
+
+  test('steers a streaming bot run with a queued message via Pi SDK and removes queued messages', async () => {
+    const fixture = await createFixture(async (f) => {
+      await f.write('README.md', '# steer bots\n')
+      f.commit('Initial commit', '2026-12-23T10:00:00Z')
+    })
+    const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-bots-steer-e2e-'))
+    cleanups.push(async () => {
+      await releaseDataFolder(userDataDir)
+    })
+
+    let releaseFirst!: () => void
+    const firstHold = new Promise<void>((resolve) => {
+      releaseFirst = resolve
+    })
+    const requests: RecordedChatRequest[] = []
+    const server = createServer((req, res) => {
+      let raw = ''
+      req.on('data', (chunk) => {
+        raw += String(chunk)
+      })
+      req.on('end', () => {
+        if (req.method === 'GET' && req.url?.endsWith('/models')) {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ object: 'list', data: [{ id: 'stand-in', object: 'model' }] }))
+          return
+        }
+        const parsed = JSON.parse(raw) as {
+          messages?: Array<{ role?: string; content?: unknown; tool_call_id?: string }>
+          tools?: Array<{ function?: { name?: string }; name?: string }>
+        }
+        const msgs = (parsed.messages ?? []).map((m) => ({
+          role: m.role ?? '',
+          text: extractText(m.content),
+          ...(m.tool_call_id ? { toolCallId: m.tool_call_id } : {}),
+        }))
+        const system = msgs
+          .filter((m) => m.role === 'system' || m.role === 'developer')
+          .map((m) => m.text)
+          .join('\n')
+        const userMsgs = msgs.filter((m) => m.role === 'user')
+        const tools = (parsed.tools ?? [])
+          .map((t) => t.function?.name ?? t.name ?? '')
+          .filter((name): name is string => Boolean(name))
+        const record: RecordedChatRequest = {
+          system,
+          messages: msgs,
+          lastUser: userMsgs.at(-1)?.text ?? '',
+          tools,
+        }
+        requests.push(record)
+
+        res.writeHead(200, { 'content-type': 'text/event-stream' })
+        if (requests.length === 1) {
+          res.write(
+            `data: ${JSON.stringify({
+              choices: [{ index: 0, delta: { role: 'assistant', content: 'Working on the first task…' }, finish_reason: null }],
+            })}\n\n`,
+          )
+          void firstHold.then(() => {
+            res.end(
+              [
+                `data: ${JSON.stringify({
+                  choices: [
+                    {
+                      index: 0,
+                      delta: {
+                        tool_calls: [
+                          {
+                            index: 0,
+                            id: 'call_read_agents',
+                            type: 'function',
+                            function: { name: 'read', arguments: JSON.stringify({ path: 'AGENTS.md' }) },
+                          },
+                        ],
+                      },
+                      finish_reason: null,
+                    },
+                  ],
+                })}\n\n`,
+                `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] })}\n\n`,
+                'data: [DONE]\n\n',
+              ].join(''),
+            )
+          })
+          return
+        }
+
+        const replyText = record.lastUser.includes('Wait for later')
+          ? 'Handled queued follow-up!'
+          : record.lastUser.includes('Steer me now')
+            ? 'Acknowledged steer!'
+            : 'Done.'
+        res.end(
+          [
+            `data: ${JSON.stringify({ choices: [{ index: 0, delta: { role: 'assistant', content: replyText }, finish_reason: null }] })}\n\n`,
+            `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })}\n\n`,
+            'data: [DONE]\n\n',
+          ].join(''),
+        )
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()))
+    const { port } = server.address() as { port: number }
+    cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())))
+
+    app = await launchApp({ openPath: fixture.dir, userDataDir })
+    const { page } = app
+    await page.getByTestId('repo-view').waitFor()
+    await configureAi(page, `http://127.0.0.1:${port}/v1`, 'stand-in', 'openai', AI_KEY)
+
+    await page.getByTestId('toolbar-bots').click()
+    await page.getByTestId('bots-new').click()
+    const createDialog = page.getByRole('dialog', { name: 'New bot' })
+    await createDialog.waitFor()
+    await createDialog.getByLabel('Name').fill('Steer Bot')
+    await createDialog.getByRole('button', { name: 'Create bot' }).click()
+    await page.getByTestId('bot-chat-title').getByText('Steer Bot').waitFor()
+
+    // Start the first turn and hold its SSE stream open after an initial text delta.
+    await page.getByTestId('bot-input').fill('Start working')
+    await page.getByTestId('bot-input').press('Enter')
+    await page.getByTestId('bot-message-assistant').filter({ hasText: 'Working on the first task…' }).waitFor()
+    await expect.poll(() => page.getByTestId('bot-send').textContent()).toBe('Queue')
+
+    // Queue three follow-up messages while the bot is streaming.
+    await page.getByTestId('bot-input').fill('Wait for later')
+    await page.getByTestId('bot-input').press('Enter')
+    await page.getByTestId('bot-input').fill('Steer me now')
+    await page.getByTestId('bot-input').press('Enter')
+    await page.getByTestId('bot-input').fill('Cancel me')
+    await page.getByTestId('bot-input').press('Enter')
+
+    const queuedItems = page.getByTestId('bot-queued-item')
+    await expect.poll(() => queuedItems.count()).toBe(3)
+
+    // Remove "Cancel me" before it runs.
+    await queuedItems.filter({ hasText: 'Cancel me' }).getByTestId('bot-queued-remove').click()
+    await expect.poll(() => queuedItems.count()).toBe(2)
+
+    // Promote "Steer me now" via Steer.
+    const steerTarget = queuedItems.filter({ hasText: 'Steer me now' })
+    const steerBtn = steerTarget.getByTestId('bot-queued-steer')
+    await steerBtn.click()
+    await expect.poll(() => steerTarget.getAttribute('data-steering')).toBe('true')
+    expect(await steerBtn.textContent()).toContain('Steering…')
+    expect(await steerBtn.isDisabled()).toBe(true)
+    await steerTarget.getByTestId('bot-queued-remove').waitFor({ state: 'detached' })
+
+    // Release turn 1 so it calls `read`, letting Pi SDK deliver the steer right after the tool step.
+    releaseFirst()
+    await page.getByTestId('bot-message-assistant').filter({ hasText: 'Acknowledged steer!' }).waitFor()
+    await page.getByTestId('bot-message-assistant').filter({ hasText: 'Handled queued follow-up!' }).waitFor()
+    await page.getByTestId('bot-abort').waitFor({ state: 'detached' })
+    await page.getByTestId('bot-queued').waitFor({ state: 'detached' })
+
+    const userTexts = await page.getByTestId('bot-message-user').allTextContents()
+    expect(userTexts.some((t) => t.includes('Cancel me'))).toBe(false)
+    const startIdx = userTexts.findIndex((t) => t.includes('Start working'))
+    const steerIdx = userTexts.findIndex((t) => t.includes('Steer me now'))
+    const laterIdx = userTexts.findIndex((t) => t.includes('Wait for later'))
+    expect(startIdx).toBe(0)
+    expect(steerIdx).toBeGreaterThan(startIdx)
+    expect(laterIdx).toBeGreaterThan(steerIdx)
+
+    // Verify request ordering: request 1 included the steered message (not the later follow-up), request 2 ran the later follow-up.
+    expect(requests.length).toBeGreaterThanOrEqual(3)
+    const req1Text = JSON.stringify(requests[1])
+    const req2Text = JSON.stringify(requests[2])
+    expect(req1Text).toContain('Steer me now')
+    expect(req1Text).not.toContain('Wait for later')
+    expect(req2Text).toContain('Wait for later')
+  })
 })

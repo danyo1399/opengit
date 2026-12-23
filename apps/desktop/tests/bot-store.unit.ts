@@ -9,6 +9,8 @@ const botsApiMock = {
   delete: vi.fn(),
   open: vi.fn<(botId: string) => Promise<BotDetail>>(),
   prompt: vi.fn(),
+  steerQueued: vi.fn(),
+  removeQueued: vi.fn(),
   abort: vi.fn(),
   compact: vi.fn(),
   setModel: vi.fn(),
@@ -27,8 +29,9 @@ vi.mock('@renderer/api/client', () => ({
   errorMessage: (err: unknown) => (err instanceof Error ? err.message : String(err)),
 }))
 
+const toastMock = vi.fn()
 vi.mock('@renderer/state/uiStore', () => ({
-  toast: vi.fn(),
+  toast: toastMock,
 }))
 
 const { useBots } = await import('@renderer/state/botStore')
@@ -249,5 +252,44 @@ describe('botStore', () => {
     expect(await useBots.getState().deleteBotAttachment(bot.id, 'att-1')).toBe(true)
     expect(botsApiMock.deleteAttachment).toHaveBeenCalledWith(bot.id, 'att-1')
     expect(useBots.getState().attachmentsByBot[bot.id]).toEqual([])
+  })
+
+  it('steers and removes queued messages via api.bots, surfaces errors via toast, and folds steering events', async () => {
+    const bot = makeBot()
+    botsApiMock.open.mockResolvedValue({
+      bot,
+      transcript: EMPTY_TRANSCRIPT,
+      model: MODEL,
+      reasoningEffort: 'medium',
+      models: [MODEL],
+    })
+    await useBots.getState().openBot(bot.id)
+
+    botsApiMock.steerQueued.mockResolvedValueOnce(undefined)
+    await useBots.getState().steerQueuedMessage(bot.id, 'q-1')
+    expect(botsApiMock.steerQueued).toHaveBeenCalledWith(bot.id, 'q-1')
+
+    botsApiMock.removeQueued.mockResolvedValueOnce(undefined)
+    await useBots.getState().removeQueuedMessage(bot.id, 'q-2')
+    expect(botsApiMock.removeQueued).toHaveBeenCalledWith(bot.id, 'q-2')
+
+    botsApiMock.steerQueued.mockRejectedValueOnce(new Error('steer boom'))
+    await useBots.getState().steerQueuedMessage(bot.id, 'q-1')
+    expect(toastMock).toHaveBeenCalledWith('error', 'Could not steer the bot', 'steer boom')
+
+    botsApiMock.removeQueued.mockRejectedValueOnce(new Error('remove boom'))
+    await useBots.getState().removeQueuedMessage(bot.id, 'q-2')
+    expect(toastMock).toHaveBeenCalledWith('error', 'Could not remove queued message', 'remove boom')
+
+    // Fold queued -> queued_steering -> queued_removed -> user
+    useBots.getState().observeEvent(bot.id, { type: 'queued', id: 'q-1', text: 'Steer me' })
+    useBots.getState().observeEvent(bot.id, { type: 'queued_steering', id: 'q-1' })
+    expect(useBots.getState().transcripts[bot.id].queued).toEqual([{ id: 'q-1', text: 'Steer me', steering: true }])
+
+    useBots.getState().observeEvent(bot.id, { type: 'queued_removed', id: 'q-1' })
+    useBots.getState().observeEvent(bot.id, { type: 'user', text: 'Steer me', messageId: '20', timestamp: 9000 })
+    const transcript = useBots.getState().transcripts[bot.id]
+    expect(transcript.queued).toBeUndefined()
+    expect(transcript.items.at(-1)).toMatchObject({ kind: 'user', id: '20', text: 'Steer me' })
   })
 })

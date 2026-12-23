@@ -160,8 +160,10 @@ interface LiveBotSession {
   activeTurnPromptText: string
   /** Accumulated assistant reply text for the currently running turn (for token budget accounting). */
   activeTurnReplyText: string
-  /** Prompts queued behind an active compaction (resume, manual, or proactive). */
+  /** Prompts queued behind an active turn or compaction (resume, manual, or proactive). */
   queuedPrompts: QueuedBotPrompt[]
+  /** Queued prompts promoted via Steer and awaiting backend delivery. */
+  pendingSteers: QueuedBotPrompt[]
   /** Image attachment IDs from the active turn awaiting async description after settle. */
   pendingImageDescriptions: string[]
   /** Monotonically incremented on abort/dispose/error to cancel queued dispatches. */
@@ -772,8 +774,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   }
 
   function clearQueuedPrompts(session: LiveBotSession): void {
-    if (session.queuedPrompts.length === 0) return
-    const removed = session.queuedPrompts.splice(0)
+    if (session.queuedPrompts.length === 0 && session.pendingSteers.length === 0) return
+    const removed = [...session.pendingSteers.splice(0), ...session.queuedPrompts.splice(0)]
+    session.handle.clearQueue?.()
     for (const entry of removed) {
       emit(session, { type: 'queued_removed', id: entry.id })
       cleanupUnlinkedAttachments(session.botId, entry.attachmentIds)
@@ -855,7 +858,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       lastMessage: record.lastMessage,
       lastMessageAt: record.lastMessageAt,
       unread: record.unread,
-      queuedCount: activeLive ? activeLive.queuedPrompts.length : 0,
+      queuedCount: activeLive ? activeLive.queuedPrompts.length + activeLive.pendingSteers.length : 0,
       model: activeLive?.handle.model
         ? { provider: activeLive.handle.model.provider, id: activeLive.handle.model.id }
         : record.model,
@@ -877,21 +880,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     session.handle.syncShellTool?.(next)
   }
 
-  function dispatchBotPrompt(session: LiveBotSession, botName: string, entry: QueuedBotPrompt): string | undefined {
-    clearIdleTimer(session.botId)
-    applyPendingShellTool(session)
-    session.activeOrigin = entry.origin
-    session.activeChain = entry.chain
-    session.activeTurnPromptText = entry.text
-    session.activeTurnReplyText = ''
-
-    const latestRecord = ensureDb().getBot(session.botId)
-    if (latestRecord) {
-      session.handle.setPersonaPrompt?.(
-        buildPersonaPromptForRecord(latestRecord, activePromptContextFor(entry.origin, entry.chain)),
-      )
-    }
-
+  function emitUserPromptEntry(session: LiveBotSession, entry: QueuedBotPrompt): string | undefined {
     const userMessageId = emit(session, {
       type: 'user',
       text: entry.text,
@@ -910,6 +899,25 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     if (entry.imageAttachmentIds?.length) {
       session.pendingImageDescriptions.push(...entry.imageAttachmentIds)
     }
+    return userMessageId
+  }
+
+  function dispatchBotPrompt(session: LiveBotSession, botName: string, entry: QueuedBotPrompt): string | undefined {
+    clearIdleTimer(session.botId)
+    applyPendingShellTool(session)
+    session.activeOrigin = entry.origin
+    session.activeChain = entry.chain
+    session.activeTurnPromptText = entry.text
+    session.activeTurnReplyText = ''
+
+    const latestRecord = ensureDb().getBot(session.botId)
+    if (latestRecord) {
+      session.handle.setPersonaPrompt?.(
+        buildPersonaPromptForRecord(latestRecord, activePromptContextFor(entry.origin, entry.chain)),
+      )
+    }
+
+    const userMessageId = emitUserPromptEntry(session, entry)
     session.handle.prompt(entry.modelMessage, entry.images).catch((error: unknown) => {
       if (session.disposed || closed) return
       log.error('bot prompt failed', { botId: session.botId, model: session.handle.model, error })
@@ -1458,7 +1466,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     clearIdleTimer(botId)
     if (closed || session.disposed) return
     if (!botsSettings.proactiveIdleCompact || botsSettings.resumeCompactIdleMs <= 0) return
-    if (session.transcript.busy || session.compacting || session.queuedPrompts.length > 0) return
+    if (session.transcript.busy || session.compacting || session.queuedPrompts.length > 0 || session.pendingSteers.length > 0) return
     const lastActivityAt = session.lastActivityAt ?? record.lastMessageAt
     if (lastActivityAt === null) return
 
@@ -1469,7 +1477,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       if (closed || session.disposed) return
       const live = resolvedLive.get(botId)
       if (!live || live !== session || live.disposed) return
-      if (live.transcript.busy || live.compacting || live.queuedPrompts.length > 0) return
+      if (live.transcript.busy || live.compacting || live.queuedPrompts.length > 0 || live.pendingSteers.length > 0) return
       const current = ensureDb().getBot(botId)
       if (!current || !botsSettings.proactiveIdleCompact || botsSettings.resumeCompactIdleMs <= 0) return
 
@@ -1751,7 +1759,34 @@ export function createBotsApi(options: CreateBotsApiOptions): {
 
   function handleBackendEvent(session: LiveBotSession, event: AgentChatSessionEvent): void {
     if (session.disposed || closed) return
-    if (event.type === 'steer_delivered') return
+    if (event.type === 'steer_delivered') {
+      const delivered = session.pendingSteers.shift()
+      if (!delivered) return
+      emit(session, { type: 'queued_removed', id: delivered.id })
+      const currentExternal = session.activeOrigin?.kind === 'bot' || session.activeOrigin?.kind === 'system'
+      const deliveredExternal = delivered.origin?.kind === 'bot' || delivered.origin?.kind === 'system'
+      if (currentExternal && !deliveredExternal) {
+        const turnTokens =
+          estimatePromptTokens(session.activeTurnPromptText) + estimatePromptTokens(session.activeTurnReplyText)
+        communicationGuard.recordTurnTokens(session.botId, turnTokens)
+        session.activeOrigin = undefined
+        session.activeChain = undefined
+        session.activeTurnPromptText = delivered.text
+        session.activeTurnReplyText = ''
+      } else if (deliveredExternal) {
+        session.activeOrigin = delivered.origin
+        session.activeChain = delivered.chain
+        session.activeTurnPromptText = session.activeTurnPromptText
+          ? `${session.activeTurnPromptText}\n${delivered.text}`
+          : delivered.text
+      } else {
+        session.activeTurnPromptText = session.activeTurnPromptText
+          ? `${session.activeTurnPromptText}\n${delivered.text}`
+          : delivered.text
+      }
+      emitUserPromptEntry(session, delivered)
+      return
+    }
     if (event.type === 'settled') {
       const settledOrigin = session.activeOrigin
       const settledChain = session.activeChain ?? null
@@ -1782,6 +1817,10 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           session.handle.model,
           session.handle.prepareImageForModel ? (filePath) => session.handle.prepareImageForModel!(filePath) : undefined,
         )
+      }
+      if (session.pendingSteers.length > 0) {
+        session.queuedPrompts.unshift(...session.pendingSteers.splice(0))
+        session.handle.clearQueue?.()
       }
       if (session.queuedPrompts.length > 0) {
         const token = session.runToken
@@ -2041,6 +2080,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       activeTurnPromptText: '',
       activeTurnReplyText: '',
       queuedPrompts: [],
+      pendingSteers: [],
       pendingImageDescriptions: [],
       runToken: 0,
       pendingBuiltinAudit: new Map(),
@@ -2264,14 +2304,83 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       })
     },
 
+    async steerQueued(botId: string, queueId: string) {
+      const live = resolvedLive.get(botId)
+      if (!live || live.disposed || live.compacting) return
+      const idx = live.queuedPrompts.findIndex((item) => item.id === queueId)
+      if (idx < 0) return
+      const [entry] = live.queuedPrompts.splice(idx, 1)
+      if (live.handle.isStreaming) {
+        live.pendingSteers.push(entry)
+        emit(live, { type: 'queued_steering', id: entry.id })
+        try {
+          await live.handle.steer(entry.modelMessage, entry.images)
+        } catch (error) {
+          const pendingIdx = live.pendingSteers.indexOf(entry)
+          if (pendingIdx >= 0) {
+            live.pendingSteers.splice(pendingIdx, 1)
+            live.queuedPrompts.splice(Math.min(idx, live.queuedPrompts.length), 0, entry)
+            emit(live, { type: 'queued_removed', id: entry.id })
+            emit(live, {
+              type: 'queued',
+              id: entry.id,
+              text: entry.text,
+              ...(entry.attachments ? { attachments: entry.attachments } : {}),
+            })
+          }
+          throw error
+        }
+        // Race guard: if the run settled while `steer()` was awaiting, `steer_delivered` may never fire.
+        if (!live.handle.isStreaming && live.pendingSteers.includes(entry) && !live.disposed && !closed) {
+          const pendingIdx = live.pendingSteers.indexOf(entry)
+          if (pendingIdx >= 0) live.pendingSteers.splice(pendingIdx, 1)
+          live.handle.clearQueue?.()
+          emit(live, { type: 'queued_removed', id: entry.id })
+          if (live.compacting) {
+            live.queuedPrompts.unshift(entry)
+            emit(live, {
+              type: 'queued',
+              id: entry.id,
+              text: entry.text,
+              ...(entry.attachments ? { attachments: entry.attachments } : {}),
+            })
+            return
+          }
+          const record = ensureDb().getBot(botId)
+          if (record) dispatchBotPrompt(live, record.name, entry)
+          else cleanupUnlinkedAttachments(botId, entry.attachmentIds)
+        }
+        return
+      }
+      emit(live, { type: 'queued_removed', id: entry.id })
+      const record = ensureDb().getBot(botId)
+      if (record) dispatchBotPrompt(live, record.name, entry)
+      else cleanupUnlinkedAttachments(botId, entry.attachmentIds)
+    },
+
+    async removeQueued(botId: string, queueId: string) {
+      const live = resolvedLive.get(botId)
+      if (!live || live.disposed) return
+      const idx = live.queuedPrompts.findIndex((item) => item.id === queueId)
+      if (idx < 0) return
+      const [removed] = live.queuedPrompts.splice(idx, 1)
+      emit(live, { type: 'queued_removed', id: queueId })
+      cleanupUnlinkedAttachments(botId, removed.attachmentIds)
+    },
+
     async abort(botId: string) {
       clearIdleTimer(botId)
       const live = resolvedLive.get(botId)
       if (!live || live.disposed) return
       live.runToken++
+      const hadQueued = live.queuedPrompts.length > 0 || live.pendingSteers.length > 0
       clearQueuedPrompts(live)
       denyPendingForBot(botId)
-      await abortHandle(live.handle)
+      if (live.handle.isStreaming || live.compacting) {
+        await abortHandle(live.handle)
+      } else if (live.transcript.busy || hadQueued) {
+        emit(live, { type: 'settled', aborted: true })
+      }
     },
 
     async compact(botId: string, customInstructions?: string) {
@@ -2280,7 +2389,14 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       if (!record) throw new Error('That bot no longer exists.')
 
       const existingLive = resolvedLive.get(botId)
-      if (existingLive && !existingLive.disposed && (existingLive.transcript.busy || existingLive.compacting)) {
+      if (
+        existingLive &&
+        !existingLive.disposed &&
+        (existingLive.transcript.busy ||
+          existingLive.compacting ||
+          existingLive.queuedPrompts.length > 0 ||
+          existingLive.pendingSteers.length > 0)
+      ) {
         throw new Error('Wait for the bot to finish its current task before compacting.')
       }
 
@@ -2293,7 +2409,12 @@ export function createBotsApi(options: CreateBotsApiOptions): {
 
       clearIdleTimer(botId)
       const live = await ensureLiveSession(botId)
-      if (live.transcript.busy || live.compacting) {
+      if (
+        live.transcript.busy ||
+        live.compacting ||
+        live.queuedPrompts.length > 0 ||
+        live.pendingSteers.length > 0
+      ) {
         throw new Error('Wait for the bot to finish its current task before compacting.')
       }
       if (!live.handle.compact) {
@@ -2451,7 +2572,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       const store = db
       for (const live of resolvedLive.values()) {
         if (live.disposed) continue
-        if (live.transcript.busy || live.compacting || live.handle.isStreaming) continue
+        if (live.transcript.busy || live.compacting || live.handle.isStreaming || live.queuedPrompts.length > 0 || live.pendingSteers.length > 0) continue
         if (botsSettings.proactiveIdleCompact && botsSettings.resumeCompactIdleMs > 0) {
           const record = store?.getBot(live.botId)
           if (record) armIdleTimer(live.botId, record, live)
@@ -2471,6 +2592,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       for (const live of resolvedLive.values()) {
         live.runToken++
         live.queuedPrompts.length = 0
+        live.pendingSteers.length = 0
+        live.handle.clearQueue?.()
         live.disposed = true
         live.unsubscribe()
         void live.handle.abort().catch(() => undefined)

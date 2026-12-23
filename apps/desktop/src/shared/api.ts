@@ -937,6 +937,10 @@ export interface BotsApi {
   open(botId: string): Promise<BotDetail>
   /** Send a message to a bot (lazily creating its pi session on the first message). */
   prompt(botId: string, text: string, options?: BotPromptOptions): Promise<void>
+  /** Promote a queued bot message to steer the active run after the current step. */
+  steerQueued(botId: string, queueId: string): Promise<void>
+  /** Remove a queued bot message before it runs (cleaning up any unlinked attachments). */
+  removeQueued(botId: string, queueId: string): Promise<void>
   /** Abort an active bot run. */
   abort(botId: string): Promise<void>
   /** Manually compact a bot's active pi session context, with optional focus instructions. */

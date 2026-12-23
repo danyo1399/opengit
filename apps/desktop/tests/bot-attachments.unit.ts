@@ -102,6 +102,7 @@ function createFakeBackend(options: {
 }) {
   const models = options.models ?? [VISION_MODEL, TEXT_MODEL]
   const prompts: Array<{ message: string; images?: Array<{ type: 'image'; data: string; mimeType: string }> }> = []
+  const steerCalls: Array<{ message: string; images?: Array<{ type: 'image'; data: string; mimeType: string }> }> = []
   const completeCalls: AiCompleteOptions[] = []
   let activeEmit: ((event: AgentChatSessionEvent) => void) | null = null
   let activeAbort: (() => void) | null = null
@@ -189,7 +190,10 @@ function createFakeBackend(options: {
           busy = false
           emit({ type: 'settled', aborted: false })
         },
-        async steer() {},
+        async steer(message, images) {
+          steerCalls.push({ message, images })
+        },
+        clearQueue() {},
         async abort() {
           activeAbort?.()
           busy = false
@@ -214,6 +218,7 @@ function createFakeBackend(options: {
   return {
     backend,
     prompts,
+    steerCalls,
     completeCalls,
     emitActive: (event: AgentChatSessionEvent) => activeEmit?.(event),
     setAbortHandler: (fn: () => void) => {
@@ -627,6 +632,79 @@ describe('copy-on-attach storage, extraction, tools, queueing, and audit logging
     await firstP
     await waitFor(async () => (await abortMgr.api.listAttachments(abortBot.id)).attachments.length === 0)
     await waitFor(() => !existsSync(abortStoredPath))
+  })
+
+  it('cleans up unlinked attachments on removeQueued and links steered image attachments on steer_delivered', async () => {
+    const dataDir = await makeTempDir('opengit-bots-att-steer-')
+    const srcDir = await makeTempDir('opengit-bots-att-steer-src-')
+    const removedFile = path.join(srcDir, 'remove-me.txt')
+    await fs.writeFile(removedFile, 'Remove this queued attachment', 'utf8')
+    const steeredImage = path.join(srcDir, 'steer-pic.png')
+    await fs.writeFile(steeredImage, Buffer.from(TINY_PNG_BASE64, 'base64'))
+
+    let releaseFirst!: () => void
+    const firstTurnDone = new Promise<void>((r) => {
+      releaseFirst = r
+    })
+    let turnCount = 0
+    const fake = createFakeBackend({
+      models: [VISION_MODEL],
+      onComplete: async () => 'Steered image description',
+      onPrompt: async (_msg, _imgs, emit, setBusy) => {
+        turnCount++
+        setBusy(true)
+        if (turnCount === 1) await firstTurnDone
+        emit({ type: 'text', delta: `Reply ${turnCount}` })
+        emit({ type: 'message_end' })
+        setBusy(false)
+        emit({ type: 'settled', aborted: false })
+      },
+    })
+    const manager = createBotsApi({
+      backend: fake.backend,
+      dataDir: () => dataDir,
+      extractorBinary: null,
+      emitEvent: () => {},
+    })
+    closeables.push(() => manager.shutdown())
+
+    const bot = await manager.api.create({ name: 'Steer Att Bot', profile: '' })
+    const p1 = manager.api.prompt(bot.id, 'First turn')
+    await waitFor(() => turnCount === 1)
+
+    // Queue a text file and remove it -> row + stored file must be deleted.
+    await manager.api.prompt(bot.id, '', { attachments: [{ path: removedFile }] })
+    const withRemoved = await manager.api.listAttachments(bot.id)
+    expect(withRemoved.attachments).toHaveLength(1)
+    const removedStoredPath = withRemoved.attachments[0].storedPath
+    expect(existsSync(removedStoredPath)).toBe(true)
+
+    const removeQueueId = (await manager.api.open(bot.id)).transcript.queued![0].id
+    await manager.api.removeQueued(bot.id, removeQueueId)
+    await waitFor(async () => (await manager.api.listAttachments(bot.id)).attachments.length === 0)
+    await waitFor(() => !existsSync(removedStoredPath))
+
+    // Queue an image attachment, steer it, deliver steer, and verify linking + post-turn description.
+    await manager.api.prompt(bot.id, 'Inspect steered image', { attachments: [{ path: steeredImage }] })
+    const steerQueueId = (await manager.api.open(bot.id)).transcript.queued![0].id
+    await manager.api.steerQueued(bot.id, steerQueueId)
+    expect(fake.steerCalls).toHaveLength(1)
+    expect(fake.steerCalls[0].message).toContain('steer-pic.png')
+    expect(fake.steerCalls[0].images).toHaveLength(1)
+
+    fake.emitActive({ type: 'steer_delivered' })
+    const afterSteer = await manager.api.listAttachments(bot.id)
+    expect(afterSteer.attachments).toHaveLength(1)
+    expect(afterSteer.attachments[0].messageId).not.toBeNull()
+
+    releaseFirst()
+    await p1
+    await waitFor(async () => {
+      const att = (await manager.api.listAttachments(bot.id)).attachments[0]
+      return att?.extractionStatus === 'done' && att?.hasImageDescription === true
+    })
+    const described = await manager.api.getAttachment(bot.id, afterSteer.attachments[0].id)
+    expect(described?.imageDescription).toBe('Steered image description')
   })
 
   it('supports bot_search_history additive attachment hits, bot_read_attachment image tool-results, bot_attachment_add, and bot_attachment_delete', async () => {

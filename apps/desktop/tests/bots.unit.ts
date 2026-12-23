@@ -3,7 +3,7 @@ import { createServer } from 'node:http'
 import { createRequire } from 'node:module'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { AgentSessionEvent } from '@earendil-works/pi-coding-agent'
 import {
   applyAgentChatEvent,
@@ -106,9 +106,16 @@ function createFakeBackend(options: {
     emit: (event: AgentChatSessionEvent) => void,
     sessionOptions: CreateChatSessionOptions,
   ) => Promise<void> | void
+  onSteer?: (
+    message: string,
+    emit: (event: AgentChatSessionEvent) => void,
+    sessionOptions: CreateChatSessionOptions,
+  ) => Promise<void> | void
 } = {}) {
   const createdSessions: CreateChatSessionOptions[] = []
   const receivedPrompts: Array<{ sessionId?: string; message: string; personaPrompt: string }> = []
+  const steerCalls: Array<{ sessionId?: string; message: string; images?: Array<{ type: 'image'; data: string; mimeType: string }> }> = []
+  const clearQueueCalls: Array<string | undefined> = []
   const compactCalls: Array<{ sessionId?: string; customInstructions?: string }> = []
   const callLog: string[] = []
   const models = options.models ?? [TEST_MODEL, ALT_MODEL]
@@ -208,7 +215,17 @@ function createFakeBackend(options: {
             streaming = false
           }
         },
-        async steer() {},
+        async steer(message, images) {
+          callLog.push(`steer:${message}`)
+          steerCalls.push({ sessionId: sessionOptions.sessionId, message, images })
+          if (options.onSteer) {
+            await options.onSteer(message, emit, sessionOptions)
+          }
+        },
+        clearQueue() {
+          callLog.push('clearQueue')
+          clearQueueCalls.push(sessionOptions.sessionId)
+        },
         async abort() {
           streaming = false
           emit({ type: 'settled', aborted: true })
@@ -255,7 +272,7 @@ function createFakeBackend(options: {
     shutdown() {},
   }
 
-  return { backend, createdSessions, receivedPrompts, compactCalls, callLog }
+  return { backend, createdSessions, receivedPrompts, steerCalls, clearQueueCalls, compactCalls, callLog }
 }
 
 /** Minimal OpenAI-compatible SSE server for testing real `createPiBackend` session persistence. */
@@ -3270,5 +3287,290 @@ describe('AGENTS.md context-file isolation and lazy per-bot migration', () => {
     expect(req).not.toContain('LEGACY_SESSION_MARKER')
     expect((await mgr.api.open(botId)).bot.piSessionFile).toBe('chat-history.jsonl')
     expect(existsSync(path.join(homeDir, legacyRel))).toBe(true)
+  })
+})
+
+describe('BotsApi queued message steering and removal', () => {
+  it('queues messages while busy, removes one, steers another with quote persistence, and drains the rest in order', async () => {
+    const dataDir = await makeTempDir()
+    let releaseFirst!: () => void
+    const firstHold = new Promise<void>((resolve) => {
+      releaseFirst = resolve
+    })
+    let emitActive: ((event: AgentChatSessionEvent) => void) | null = null
+    const events: AgentChatEvent[] = []
+    const settledWaiters: Array<() => void> = []
+
+    const fake = createFakeBackend({
+      onPrompt: async (message, emit) => {
+        emitActive = emit
+        if (message === 'first') {
+          emit({ type: 'text', delta: 'Working on first' })
+          await firstHold
+        } else {
+          emit({ type: 'text', delta: `Done: ${message}` })
+        }
+        emit({ type: 'message_end' })
+        emit({ type: 'settled', aborted: false })
+      },
+    })
+
+    const manager = createBotsApi({
+      backend: fake.backend,
+      dataDir: () => dataDir,
+      emitEvent: (ev, payload) => {
+        if (ev === 'bots:event') {
+          const event = (payload as AppEvents['bots:event']).event
+          events.push(event)
+          if (event.type === 'settled') {
+            for (const done of settledWaiters.splice(0)) done()
+          }
+        }
+      },
+    })
+    closeables.push(() => manager.shutdown())
+
+    const bot = await manager.api.create({ name: 'Steerable Bot', profile: '' })
+    const s1 = new Promise<void>((r) => settledWaiters.push(r))
+    await manager.api.prompt(bot.id, 'first')
+    await vi.waitFor(() => {
+      expect(fake.receivedPrompts.some((p) => p.message === 'first')).toBe(true)
+    })
+
+    // Queue three follow-up messages while busy.
+    await manager.api.prompt(bot.id, 'q1')
+    await manager.api.prompt(bot.id, 'q2', { quote: { messageId: '1', author: 'user', excerpt: 'first' } })
+    await manager.api.prompt(bot.id, 'q3')
+    expect(fake.steerCalls).toEqual([])
+    expect(fake.receivedPrompts.map((p) => p.message)).toEqual(['first'])
+
+    const queuedState = await manager.api.open(bot.id)
+    expect(queuedState.transcript.queued?.map((q) => q.text)).toEqual(['q1', 'q2', 'q3'])
+
+    // Remove q3 before it runs.
+    const q3Id = queuedState.transcript.queued![2].id
+    await manager.api.removeQueued(bot.id, q3Id)
+    expect((await manager.api.open(bot.id)).transcript.queued?.map((q) => q.text)).toEqual(['q1', 'q2'])
+
+    // Promote q2 via steerQueued: emits queued_steering and forwards quoted modelMessage to handle.steer.
+    const q1Id = queuedState.transcript.queued![0].id
+    const q2Id = queuedState.transcript.queued![1].id
+    await manager.api.steerQueued(bot.id, q2Id)
+    expect(fake.steerCalls).toHaveLength(1)
+    expect(fake.steerCalls[0].message).toContain('q2')
+    expect(fake.steerCalls[0].message).toContain('first')
+    expect((await manager.api.open(bot.id)).transcript.queued).toEqual([
+      { id: q1Id, text: 'q1' },
+      { id: q2Id, text: 'q2', steering: true },
+    ])
+
+    // Deliver steer: q2 leaves queued dock, enters transcript.items & SQLite with quote intact; q1 stays queued.
+    emitActive!({ type: 'steer_delivered' })
+    const afterSteer = await manager.api.open(bot.id)
+    expect(afterSteer.transcript.queued?.map((q) => q.text)).toEqual(['q1'])
+    const userItems = afterSteer.transcript.items.filter((i) => i.kind === 'user')
+    expect(userItems.map((i) => i.text)).toEqual(['first', 'q2'])
+    expect(userItems[1]).toMatchObject({ quote: { messageId: '1', author: 'user', excerpt: 'first' } })
+
+    const db = openBotsDb(path.join(dataDir, 'bots.sqlite'))
+    try {
+      const hydrated = db.hydrateTranscript(bot.id).transcript
+      const persistedUsers = hydrated.items.filter((i) => i.kind === 'user')
+      expect(persistedUsers.map((i) => i.text)).toEqual(['first', 'q2'])
+      expect(persistedUsers[1]).toMatchObject({ quote: { messageId: '1', author: 'user', excerpt: 'first' } })
+    } finally {
+      db.close()
+    }
+
+    // Release first turn: q1 drains automatically with no extra settled event in between.
+    releaseFirst()
+    await s1
+    expect(fake.receivedPrompts.map((p) => p.message)).toEqual(['first', 'q1'])
+    expect(events.filter((e) => e.type === 'settled')).toHaveLength(1)
+    const finalTranscript = (await manager.api.open(bot.id)).transcript
+    expect(finalTranscript.queued).toBeUndefined()
+    expect(finalTranscript.items.filter((i) => i.kind === 'user').map((i) => i.text)).toEqual(['first', 'q2', 'q1'])
+    expect(finalTranscript.items.some((i) => i.kind === 'assistant' && i.text === 'Done: q1')).toBe(true)
+  })
+
+  it('falls back to front-of-queue dispatch when the run settles before steer_delivered', async () => {
+    const dataDir = await makeTempDir()
+    let releaseFirst!: () => void
+    const firstHold = new Promise<void>((resolve) => {
+      releaseFirst = resolve
+    })
+    const settledWaiters: Array<() => void> = []
+
+    const fake = createFakeBackend({
+      onPrompt: async (message, emit) => {
+        if (message === 'first') {
+          emit({ type: 'text', delta: 'First' })
+          await firstHold
+        } else {
+          emit({ type: 'text', delta: `Handled: ${message}` })
+        }
+        emit({ type: 'message_end' })
+        emit({ type: 'settled', aborted: false })
+      },
+    })
+
+    const manager = createBotsApi({
+      backend: fake.backend,
+      dataDir: () => dataDir,
+      emitEvent: (ev, payload) => {
+        if (ev === 'bots:event' && (payload as AppEvents['bots:event']).event.type === 'settled') {
+          for (const done of settledWaiters.splice(0)) done()
+        }
+      },
+    })
+    closeables.push(() => manager.shutdown())
+
+    const bot = await manager.api.create({ name: 'Fallback Bot', profile: '' })
+    const s1 = new Promise<void>((r) => settledWaiters.push(r))
+    await manager.api.prompt(bot.id, 'first')
+    await vi.waitFor(() => {
+      expect(fake.receivedPrompts.some((p) => p.message === 'first')).toBe(true)
+    })
+
+    await manager.api.prompt(bot.id, 'later')
+    await manager.api.prompt(bot.id, 'steer-me')
+    const steerId = (await manager.api.open(bot.id)).transcript.queued![1].id
+    await manager.api.steerQueued(bot.id, steerId)
+
+    // Release first turn without ever emitting steer_delivered.
+    releaseFirst()
+    await s1
+
+    expect(fake.clearQueueCalls.length).toBeGreaterThanOrEqual(1)
+    expect(fake.receivedPrompts.map((p) => p.message)).toEqual(['first', 'steer-me', 'later'])
+  })
+
+  it('rolls back queued item state when handle.steer throws', async () => {
+    const dataDir = await makeTempDir()
+    let releaseFirst!: () => void
+    const firstHold = new Promise<void>((resolve) => {
+      releaseFirst = resolve
+    })
+    const fake = createFakeBackend({
+      onPrompt: async (message, emit) => {
+        if (message === 'first') await firstHold
+        emit({ type: 'text', delta: message })
+        emit({ type: 'message_end' })
+        emit({ type: 'settled', aborted: false })
+      },
+      onSteer: async () => {
+        throw new Error('steer failed')
+      },
+    })
+
+    const manager = createBotsApi({ backend: fake.backend, dataDir: () => dataDir, emitEvent: () => undefined })
+    closeables.push(() => manager.shutdown())
+
+    const bot = await manager.api.create({ name: 'Rollback Bot', profile: '' })
+    await manager.api.prompt(bot.id, 'first')
+    await vi.waitFor(() => {
+      expect(fake.receivedPrompts.some((p) => p.message === 'first')).toBe(true)
+    })
+
+    await manager.api.prompt(bot.id, 'q1')
+    const q1Id = (await manager.api.open(bot.id)).transcript.queued![0].id
+    await expect(manager.api.steerQueued(bot.id, q1Id)).rejects.toThrow('steer failed')
+
+    expect((await manager.api.open(bot.id)).transcript.queued).toEqual([{ id: q1Id, text: 'q1' }])
+    releaseFirst()
+    await vi.waitFor(async () => {
+      expect((await manager.api.open(bot.id)).transcript.busy).toBe(false)
+    })
+  })
+
+  it('ignores steerQueued during compaction, allows removeQueued during compaction, and clears pending steers on abort', async () => {
+    const dataDir = await makeTempDir()
+    let clock = 1_700_000_000_000
+    const compactGate: { resolve: ((val: BotCompactionResult) => void) | null } = { resolve: null }
+    let compactStarted!: () => void
+    const waitCompactStart = new Promise<void>((r) => {
+      compactStarted = r
+    })
+    const settledWaiters: Array<() => void> = []
+
+    const fake = createFakeBackend({
+      getContextStats: () => ({ estimatedTokens: 110_000, alreadyCompacted: false, hasHistory: true }),
+      onCompact: (_instructions, emit) => {
+        emit({ type: 'notice', tone: 'info', text: 'Compacting…' })
+        compactStarted()
+        return new Promise<BotCompactionResult>((resolve) => {
+          compactGate.resolve = resolve
+        })
+      },
+    })
+
+    const manager = createBotsApi({
+      backend: fake.backend,
+      dataDir: () => dataDir,
+      initialBotsSettings: { ...DEFAULT_BOTS_SETTINGS, proactiveIdleCompact: false },
+      now: () => clock,
+      emitEvent: (ev, payload) => {
+        if (ev === 'bots:event' && (payload as AppEvents['bots:event']).event.type === 'settled') {
+          for (const done of settledWaiters.splice(0)) done()
+        }
+      },
+    })
+    closeables.push(() => manager.shutdown())
+
+    const bot = await manager.api.create({ name: 'Compact Queue Bot', profile: '' })
+    const s1 = new Promise<void>((r) => settledWaiters.push(r))
+    await manager.api.prompt(bot.id, 'initial')
+    await s1
+
+    clock += 70 * 60 * 1_000
+    await manager.api.prompt(bot.id, 'queued-behind-compact')
+    await waitCompactStart
+
+    const qId = (await manager.api.open(bot.id)).transcript.queued![0].id
+    await manager.api.steerQueued(bot.id, qId)
+    expect(fake.steerCalls).toEqual([])
+    expect(fake.receivedPrompts.map((p) => p.message)).toEqual(['initial'])
+
+    await manager.api.removeQueued(bot.id, qId)
+    expect((await manager.api.open(bot.id)).transcript.queued).toBeUndefined()
+    compactGate.resolve?.({ summary: 'Done', tokensBefore: 110_000, estimatedTokensAfter: 10_000 })
+    await new Promise((r) => setTimeout(r, 20))
+    expect(fake.receivedPrompts.map((p) => p.message)).toEqual(['initial'])
+
+    // Verify abort clears both queuedPrompts and pendingSteers and calls clearQueue.
+    const abortDataDir = await makeTempDir()
+    let releaseHold!: () => void
+    const hold = new Promise<void>((r) => {
+      releaseHold = r
+    })
+    const abortFake = createFakeBackend({
+      onPrompt: async (message, emit) => {
+        if (message === 'hold') await hold
+        emit({ type: 'text', delta: message })
+        emit({ type: 'message_end' })
+        emit({ type: 'settled', aborted: false })
+      },
+    })
+    const abortMgr = createBotsApi({ backend: abortFake.backend, dataDir: () => abortDataDir, emitEvent: () => undefined })
+    closeables.push(() => abortMgr.shutdown())
+
+    const abortBot = await abortMgr.api.create({ name: 'Abort Steer Bot', profile: '' })
+    await abortMgr.api.prompt(abortBot.id, 'hold')
+    await vi.waitFor(() => {
+      expect(abortFake.receivedPrompts.some((p) => p.message === 'hold')).toBe(true)
+    })
+    await abortMgr.api.prompt(abortBot.id, 's1')
+    await abortMgr.api.prompt(abortBot.id, 'q2')
+    const s1Id = (await abortMgr.api.open(abortBot.id)).transcript.queued![0].id
+    await abortMgr.api.steerQueued(abortBot.id, s1Id)
+    await abortMgr.api.abort(abortBot.id)
+    releaseHold()
+    await vi.waitFor(async () => {
+      expect((await abortMgr.api.open(abortBot.id)).transcript.busy).toBe(false)
+    })
+
+    expect(abortFake.clearQueueCalls.length).toBeGreaterThanOrEqual(1)
+    expect((await abortMgr.api.open(abortBot.id)).transcript.queued).toBeUndefined()
+    expect(abortFake.receivedPrompts.map((p) => p.message)).toEqual(['hold'])
   })
 })

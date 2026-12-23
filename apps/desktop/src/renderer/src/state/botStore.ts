@@ -70,6 +70,8 @@ export interface BotStoreState {
   updateBot: (botId: string, patch: UpdateBotInput) => Promise<BotSummary>
   deleteBot: (botId: string) => Promise<void>
   sendPrompt: (botId: string, text: string, attachments?: AgentAttachment[]) => Promise<boolean>
+  steerQueuedMessage: (botId: string, queueId: string) => Promise<void>
+  removeQueuedMessage: (botId: string, queueId: string) => Promise<void>
   loadBotAttachments: (botId: string) => Promise<BotAttachmentRecord[]>
   syncBotAttachments: (payload: { botId: string; attachments: BotAttachmentRecord[]; totalSizeBytes?: number }) => void
   deleteBotAttachment: (botId: string, attachmentId: string) => Promise<boolean>
@@ -314,6 +316,22 @@ export const useBots = create<BotStoreState>()((set, get) => {
         }))
         toast('error', 'Could not send message', errorMessage(cause))
         return false
+      }
+    },
+
+    steerQueuedMessage: async (botId, queueId) => {
+      try {
+        await api.bots.steerQueued(botId, queueId)
+      } catch (cause) {
+        toast('error', 'Could not steer the bot', errorMessage(cause))
+      }
+    },
+
+    removeQueuedMessage: async (botId, queueId) => {
+      try {
+        await api.bots.removeQueued(botId, queueId)
+      } catch (cause) {
+        toast('error', 'Could not remove queued message', errorMessage(cause))
       }
     },
 

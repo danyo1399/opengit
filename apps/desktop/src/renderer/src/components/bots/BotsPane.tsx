@@ -9,6 +9,7 @@ import {
   ArrowLeft,
   BotMessageSquare,
   Clock,
+  CornerDownRight,
   EllipsisVertical,
   Eye,
   EyeOff,
@@ -587,6 +588,8 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
   const {
     showList,
     sendPrompt,
+    steerQueuedMessage,
+    removeQueuedMessage,
     abortBot,
     setBotModel,
     setBotReasoningEffort,
@@ -607,6 +610,7 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
     | null
   >(null)
   const scrollerRef = useRef<HTMLDivElement>(null)
+  const queuedListRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
   const pinnedRef = useRef(true)
   const lastScrollTop = useRef(0)
@@ -786,6 +790,10 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
   })
   const busy = Boolean(transcript?.busy || bot.busy || bot.compacting)
   const queuedMessages = transcript?.queued ?? []
+  useLayoutEffect(() => {
+    const el = queuedListRef.current
+    if (el) el.scrollTop = el.scrollHeight
+  }, [queuedMessages.length])
   const activity = activeTranscriptStatus(transcript, { hideThinkingAndTools: !showThinkingAndTools })
   const imagesUnsupported = Boolean(effectiveModel && !effectiveModel.images && fileAttachments.hasImages)
   const canSend = Boolean(
@@ -1091,9 +1099,14 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
                 <span className="og-chat__queued-count">{queuedMessages.length}</span>
               </span>
             </div>
-            <div className="og-chat__queued-list">
+            <div ref={queuedListRef} className="og-chat__queued-list">
               {queuedMessages.map((item) => (
-                <div key={item.id} className="og-chat__queued-item" data-testid="bot-queued-item">
+                <div
+                  key={item.id}
+                  className={cx('og-chat__queued-item', item.steering && 'og-chat__queued-item--steering')}
+                  data-testid="bot-queued-item"
+                  data-steering={item.steering ? 'true' : 'false'}
+                >
                   <div className="og-chat__queued-content">
                     {item.attachments?.length ? (
                       <Attachments
@@ -1104,6 +1117,41 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
                       />
                     ) : null}
                     {item.text && <div className="og-chat__queued-text selectable">{item.text}</div>}
+                  </div>
+                  <div className="og-chat__queued-actions">
+                    <button
+                      type="button"
+                      className={cx('og-chat__steer-btn', item.steering && 'og-chat__steer-btn--active')}
+                      disabled={item.steering || bot.compacting}
+                      data-tip={
+                        item.steering
+                          ? 'Will steer the bot after the current step'
+                          : bot.compacting
+                            ? 'Waiting for compaction to finish'
+                            : 'Steer the bot with this message now'
+                      }
+                      data-testid="bot-queued-steer"
+                      onClick={() => void steerQueuedMessage(bot.id, item.id)}
+                    >
+                      {item.steering ? (
+                        <LoaderCircle className="og-btn__icon og-chat__spin" aria-hidden />
+                      ) : (
+                        <CornerDownRight className="og-btn__icon" aria-hidden />
+                      )}
+                      <span>{item.steering ? 'Steering…' : 'Steer'}</span>
+                    </button>
+                    {!item.steering && (
+                      <button
+                        type="button"
+                        className="og-chat__queued-remove"
+                        aria-label="Remove queued message"
+                        data-tip="Remove queued message"
+                        data-testid="bot-queued-remove"
+                        onClick={() => void removeQueuedMessage(bot.id, item.id)}
+                      >
+                        <X aria-hidden />
+                      </button>
+                    )}
                   </div>
                 </div>
               ))}
