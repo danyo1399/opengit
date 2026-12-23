@@ -17,7 +17,7 @@ import type {
   AiBackend,
   CreateChatSessionOptions,
 } from '../src/main/aiBackend'
-import { BotCommunicationGuard } from '../src/main/botCommunication'
+import { BotCommunicationGuard, createMessageBotTool } from '../src/main/botCommunication'
 import { createBotsApi } from '../src/main/bots'
 import { openBotsDb } from '../src/main/botsDb'
 
@@ -338,14 +338,20 @@ describe('Shared origin, chain, persona, and completion tracker helpers', () => 
     expect(next.items[0]).toMatchObject({ kind: 'user', origin: botOrigin, chain })
   })
 
-  it('includes bot-to-bot messaging guidance and strict reply discipline on active bot turns', () => {
-    const basePrompt = renderBotPersonaPrompt({
-      peerBots: [{ id: 'arch-1', name: 'Architect' }],
-    })
+  it('includes bot-to-bot messaging guidance pointing to list_bots and strict reply discipline on active bot turns', () => {
+    const basePrompt = renderBotPersonaPrompt()
     expect(basePrompt).toContain('## Bot-to-bot messaging')
     expect(basePrompt).toContain('message_bot')
-    expect(basePrompt).toContain('Architect (id: arch-1)')
+    expect(basePrompt).toContain("list_bots")
+    expect(basePrompt).toContain("scope: 'peers'")
+    expect(basePrompt).toContain("scope: 'all'")
+    expect(basePrompt).not.toContain('Available peer bots:')
     expect(basePrompt).not.toContain('Active turn: replying to a bot-origin message')
+
+    const msgTool = createMessageBotTool({
+      dispatchMessage: async () => ({ ok: false, code: 'not_found', reason: 'unused' }),
+    })
+    expect(msgTool.description).toContain('list_bots')
 
     const replyPrompt = renderBotPersonaPrompt({
       activeBotOrigin: { botId: 'arch-1', botName: 'Architect', hops: 1, maxHops: 5 },

@@ -726,9 +726,7 @@ export function renderBotRulesSection(
 export function renderBotPersonaPrompt(
   bot: {
     rules?: readonly BotPromptRule[]
-    peerBots?: ReadonlyArray<{ id: string; name: string }>
     parentBot?: { id: string; name: string }
-    childBots?: ReadonlyArray<{ id: string; name: string }>
     maxSubBotDepth?: number
     activeBotOrigin?: { botId: string; botName?: string; hops: number; maxHops: number }
     activeSystemOrigin?: { source?: string; label?: string; hops?: number; maxHops?: number }
@@ -755,20 +753,15 @@ export function renderBotPersonaPrompt(
   const messagingLines = [
     '## Bot-to-bot messaging',
     '- You can message another bot with `message_bot(botId, text)` when collaboration is explicitly requested or needed. Messages are guarded by a hop limit, cycle detection, and an hourly per-bot budget.',
+    "- Use `list_bots` with `scope: 'peers'` (top-level bots other than you) or `scope: 'all'` to find a bot you can message.",
     '- When replying to a message from another bot, answer once directly in your response and do not continue a back-and-forth loop or send acknowledgements with `message_bot`.',
   ]
-  if (bot.peerBots?.length) {
-    messagingLines.push('Available peer bots:')
-    for (const peer of bot.peerBots) {
-      messagingLines.push(`- ${peer.name} (id: ${peer.id})`)
-    }
-  }
   sections.push(messagingLines.join('\n'))
   const maxDepth = bot.maxSubBotDepth ?? DEFAULT_BOT_MAX_SUB_BOT_DEPTH
   const subBotLines = [
     '## Sub-bots and monitoring',
     `- You can create child sub-bots with \`create_bot(name, profile, model?)\` (max creation depth ${maxDepth} levels).`,
-    '- Use `list_bots()` to list your child bots and `bot_status(botId)` to inspect a descendant’s state (running/idle, last message, unread count).',
+    "- Use `list_bots()` (or `scope: 'descendants'`) to list your child or descendant bots and `bot_status(botId)` to inspect a descendant’s state (running/idle, last message, unread count).",
     '- Use `stop_bot(botId)` to abort a live run on one of your descendants.',
     '- When a child sub-bot settles a run, its parent is automatically notified via a system summary message.',
     '- You may only inspect or stop your own descendants, and sub-bot messaging is restricted to descendants.',
@@ -777,12 +770,6 @@ export function renderBotPersonaPrompt(
     subBotLines.push(
       `You are a sub-bot of "${bot.parentBot.name}" (id: ${bot.parentBot.id}). When you finish a run, a summary of your response is automatically sent to your parent.`,
     )
-  }
-  if (bot.childBots?.length) {
-    subBotLines.push('Your child bots:')
-    for (const child of bot.childBots) {
-      subBotLines.push(`- ${child.name} (id: ${child.id})`)
-    }
   }
   sections.push(subBotLines.join('\n'))
   sections.push(

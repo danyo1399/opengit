@@ -28,9 +28,11 @@ import {
   formatSubBotSettleSummary,
   getBotDepth,
   isDescendantBot,
+  listBotsByScope,
   listDescendantBots,
   parseCreateBotModelArg,
   registerSubBotTools,
+  resolveListBotsScope,
 } from '../src/main/botSubBots'
 import { BotToolRegistry } from '../src/main/botToolRegistry'
 
@@ -537,27 +539,93 @@ describe('Pure sub-bot parentage, depth cap, descendant access, and system-guard
     expect(summary).toContain('All checks passed.')
 
     const prompt = renderBotPersonaPrompt({
-      childBots: [{ id: 'c1', name: 'Helper' }],
+      parentBot: { id: 'p1', name: 'Lead' },
       activeSystemOrigin: { source: 'sub-bot-settle', label: 'Sub-bot Helper', hops: 2, maxHops: 5 },
     })
     expect(prompt).toContain('## Sub-bots and monitoring')
     expect(prompt).toContain('create_bot')
     expect(prompt).not.toMatch(/approval required|approval-gated/i)
-    expect(prompt).toContain('Helper (id: c1)')
+    expect(prompt).toContain('You are a sub-bot of "Lead" (id: p1).')
+    expect(prompt).not.toContain('Your child bots:')
+    expect(prompt).not.toContain('Available peer bots:')
     expect(prompt).toContain('## Active turn: system notification')
     expect(prompt).not.toContain('Active turn: replying to a bot-origin message')
+  })
+
+  it('resolves list_bots scopes (including includeDescendants back-compat) and filters bots by scope', () => {
+    expect(resolveListBotsScope({})).toEqual({ ok: true, scope: 'children' })
+    expect(resolveListBotsScope({ scope: 'children' })).toEqual({ ok: true, scope: 'children' })
+    expect(resolveListBotsScope({ scope: 'descendants' })).toEqual({ ok: true, scope: 'descendants' })
+    expect(resolveListBotsScope({ scope: 'peers' })).toEqual({ ok: true, scope: 'peers' })
+    expect(resolveListBotsScope({ scope: 'all' })).toEqual({ ok: true, scope: 'all' })
+    expect(resolveListBotsScope({ includeDescendants: true })).toEqual({ ok: true, scope: 'descendants' })
+    expect(resolveListBotsScope({ scope: 'peers', includeDescendants: true })).toEqual({ ok: true, scope: 'peers' })
+    expect(resolveListBotsScope({ scope: 'invalid' }).ok).toBe(false)
+
+    expect(listBotsByScope('missing', tree, 'peers')).toMatchObject({ ok: false, code: 'not_found' })
+
+    const rootChildren = listBotsByScope('root-a', tree, 'children')
+    expect(rootChildren.ok && rootChildren.callerIsSubBot).toBe(false)
+    expect(rootChildren.ok && rootChildren.bots.map((b) => b.id)).toEqual(['child-a1', 'child-a2'])
+
+    const rootDescendants = listBotsByScope('root-a', tree, 'descendants')
+    expect(rootDescendants.ok && rootDescendants.bots.map((b) => ({ id: b.id, depth: b.depth }))).toEqual([
+      { id: 'child-a1', depth: 1 },
+      { id: 'child-a2', depth: 1 },
+      { id: 'grand-a1', depth: 2 },
+    ])
+
+    const rootPeers = listBotsByScope('root-a', tree, 'peers')
+    expect(rootPeers.ok && rootPeers.bots.map((b) => ({ id: b.id, depth: b.depth }))).toEqual([
+      { id: 'root-b', depth: 0 },
+    ])
+
+    const rootAll = listBotsByScope('root-a', tree, 'all')
+    expect(rootAll.ok && rootAll.bots.map((b) => b.id)).toEqual([
+      'root-b',
+      'child-a1',
+      'child-a2',
+      'grand-a1',
+    ])
+
+    const subPeers = listBotsByScope('child-a1', tree, 'peers')
+    expect(subPeers).toEqual({ ok: true, callerIsSubBot: true, bots: [] })
+
+    const subAll = listBotsByScope('child-a1', tree, 'all')
+    expect(subAll.ok && subAll.bots.map((b) => b.id)).toEqual(['grand-a1'])
+
+    expect(toolSummary('list_bots', {})).toBe('children')
+    expect(toolSummary('list_bots', { scope: 'peers' })).toBe('peers')
+    expect(toolSummary('list_bots', { scope: 'all' })).toBe('all')
+    expect(toolSummary('list_bots', { scope: 'descendants' })).toBe('all descendants')
+    expect(toolSummary('list_bots', { includeDescendants: true })).toBe('all descendants')
   })
 })
 
 describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify-on-settle, and guardrails', () => {
-  it('registers create_bot and stop_bot without approval prompts or approval-required wording', () => {
+  it('registers create_bot, stop_bot, and list_bots with expected metadata and policies', () => {
     const registry = new BotToolRegistry()
     registerSubBotTools(registry, {
       createSubBot: async () => ({ ok: false, code: 'error', reason: 'unused' }),
       getBotStatus: async () => ({ ok: false, code: 'not_found', reason: 'unused' }),
-      listChildBots: async () => ({ ok: true, bots: [] }),
+      listBots: async () => ({ ok: true, bots: [] }),
       stopSubBot: async () => ({ ok: false, code: 'not_found', reason: 'unused' }),
     })
+
+    const listEntry = registry.get('list_bots')
+    expect(listEntry?.category).toBe('agent-management')
+    expect(listEntry?.approval).toBe('none')
+    expect(listEntry?.readOnlySafe).toBe(true)
+    if (listEntry?.kind === 'custom') {
+      expect(listEntry.tool.label).toBe('List bots')
+      expect(listEntry.tool.description).toMatch(/peers/i)
+      expect(listEntry.tool.promptSnippet ?? '').toMatch(/peer/i)
+      expect(listEntry.tool.summarize?.({})).toBe('children')
+      expect(listEntry.tool.summarize?.({ scope: 'peers' })).toBe('peers')
+      expect(listEntry.tool.summarize?.({ scope: 'all' })).toBe('all')
+      expect(listEntry.tool.summarize?.({ scope: 'descendants' })).toBe('all descendants')
+      expect(listEntry.tool.summarize?.({ includeDescendants: true })).toBe('all descendants')
+    }
 
     for (const name of ['create_bot', 'stop_bot']) {
       const entry = registry.get(name)
@@ -845,5 +913,138 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
     await expect(
       budgetManager.api.prompt(target.id, 'Alert 2', { origin: { kind: 'system', label: 'Monitor' } }),
     ).rejects.toThrow(/budget/i)
+  })
+
+  it('supports list_bots scopes without injecting peer or child lists into persona prompts', async () => {
+    const dataDir = await makeTempDir()
+    const capturedPrompts: Record<string, string> = {}
+    const results: Record<string, FakeToolResult> = {}
+
+    const fake = createFakeBotBackend({
+      onPrompt: async ({ sessionId, message, personaPrompt, emit, callTool }) => {
+        capturedPrompts[sessionId] = personaPrompt
+        if (message === 'RUN_SCOPES_ROOT') {
+          results.children = await callTool('list_bots', {})
+          results.descendants = await callTool('list_bots', { scope: 'descendants' })
+          results.legacyDescendants = await callTool('list_bots', { includeDescendants: true })
+          results.peers = await callTool('list_bots', { scope: 'peers' })
+          results.all = await callTool('list_bots', { scope: 'all' })
+          results.invalid = await callTool('list_bots', { scope: 'bogus' })
+        } else if (message === 'RUN_SCOPES_SUB') {
+          results.subPeers = await callTool('list_bots', { scope: 'peers' })
+          results.subAll = await callTool('list_bots', { scope: 'all' })
+        } else if (message === 'RUN_SCOPES_SOLO') {
+          results.soloPeers = await callTool('list_bots', { scope: 'peers' })
+        }
+        emit({ type: 'text', delta: 'OK' })
+        emit({ type: 'message_end' })
+        emit({ type: 'settled', aborted: false })
+      },
+    })
+
+    const soloDir = await makeTempDir('opengit-solo-peers-')
+    const events: Array<AppEvents['bots:event']> = []
+    const manager = createBotsApi({
+      backend: fake.backend,
+      dataDir: () => dataDir,
+      emitEvent: (event, payload) => {
+        if (event === 'bots:event') events.push(payload as AppEvents['bots:event'])
+      },
+    })
+    const soloManager = createBotsApi({
+      backend: fake.backend,
+      dataDir: () => soloDir,
+      emitEvent: () => undefined,
+    })
+    closeables.push(() => manager.shutdown())
+    closeables.push(() => soloManager.shutdown())
+
+    const rootA = await manager.api.create({ name: 'Alpha Lead', profile: '' })
+    const peerB = await manager.api.create({ name: 'Beta Peer', profile: '' })
+    const childA = await manager.api.create({ name: 'Alpha Child', profile: '', parentBotId: rootA.id })
+    const grandA = await manager.api.create({ name: 'Alpha Grandchild', profile: '', parentBotId: childA.id })
+    const otherChild = await manager.api.create({ name: 'Beta Child', profile: '', parentBotId: peerB.id })
+
+    // Give peerB a last message and unread count so snapshot fields are verified.
+    await manager.api.prompt(peerB.id, 'Hello Beta')
+    await waitFor(() => capturedPrompts[peerB.id], (val) => Boolean(val))
+
+    await manager.api.prompt(rootA.id, 'RUN_SCOPES_ROOT')
+    await waitFor(() => results.invalid, (val) => Boolean(val))
+
+    await manager.api.prompt(childA.id, 'RUN_SCOPES_SUB')
+    await waitFor(() => results.subAll, (val) => Boolean(val))
+
+    const solo = await soloManager.api.create({ name: 'Solo Bot', profile: '' })
+    await soloManager.api.prompt(solo.id, 'RUN_SCOPES_SOLO')
+    await waitFor(() => results.soloPeers, (val) => Boolean(val))
+
+    // Zero approval prompts.
+    expect(events.filter((e) => e.event.type === 'approval')).toHaveLength(0)
+
+    // Persona prompts omit dynamic peer and child lists, while keeping the parent note on sub-bots.
+    expect(capturedPrompts[rootA.id]).toContain("list_bots")
+    expect(capturedPrompts[rootA.id]).not.toContain('Available peer bots:')
+    expect(capturedPrompts[rootA.id]).not.toContain('Your child bots:')
+    expect(capturedPrompts[rootA.id]).not.toContain(peerB.id)
+    expect(capturedPrompts[rootA.id]).not.toContain(childA.id)
+    expect(capturedPrompts[childA.id]).toContain(`You are a sub-bot of "Alpha Lead" (id: ${rootA.id}).`)
+    expect(capturedPrompts[childA.id]).not.toContain('Available peer bots:')
+    expect(capturedPrompts[childA.id]).not.toContain('Your child bots:')
+    expect(capturedPrompts[childA.id]).not.toContain(grandA.id)
+
+    // Top-level scopes.
+    expect(results.children.isError).toBe(false)
+    expect(results.children.text).toContain('Alpha Child')
+    expect(results.children.text).not.toContain('Alpha Grandchild')
+    expect(results.children.text).not.toContain('Beta Peer')
+
+    expect(results.descendants.text).toContain('Alpha Child')
+    expect(results.descendants.text).toContain('Alpha Grandchild')
+    expect(results.descendants.text).not.toContain('Beta Peer')
+    expect(results.legacyDescendants.text).toContain('Alpha Grandchild')
+
+    expect(results.peers.isError).toBe(false)
+    expect(results.peers.text).toContain(`Beta Peer (${peerB.id})`)
+    expect(results.peers.text).toContain('peer')
+    expect(results.peers.text).toContain('unread:')
+    expect(results.peers.text).toMatch(/idle|running/)
+    expect(results.peers.text).not.toContain('Alpha Lead')
+    expect(results.peers.text).not.toContain('Beta Child')
+    expect(results.peers.text).not.toContain('Alpha Child')
+    const peerDetails = results.peers.details as { scope: string; count: number; bots: Array<Record<string, unknown>> }
+    expect(peerDetails.scope).toBe('peers')
+    expect(peerDetails.count).toBe(1)
+    expect(peerDetails.bots[0]).toMatchObject({
+      id: peerB.id,
+      name: 'Beta Peer',
+      parentBotId: null,
+      depth: 0,
+      waitingApproval: false,
+    })
+
+    expect(results.all.isError).toBe(false)
+    expect(results.all.text).toContain('Beta Peer')
+    expect(results.all.text).toContain('Alpha Child')
+    expect(results.all.text).toContain('Alpha Grandchild')
+    expect(results.all.text).not.toContain(otherChild.id)
+
+    expect(results.invalid.isError).toBe(true)
+    expect(results.invalid.text).toMatch(/Invalid scope/i)
+
+    // Sub-bot scopes: explanatory empty result (not an error) for peers; own descendants only for all.
+    expect(results.subPeers.isError).toBe(false)
+    expect(results.subPeers.text).toMatch(/Sub-bots cannot message peer bots/i)
+    expect(results.subPeers.details).toEqual({ scope: 'peers', count: 0, bots: [] })
+
+    expect(results.subAll.isError).toBe(false)
+    expect(results.subAll.text).toContain('Alpha Grandchild')
+    expect(results.subAll.text).not.toContain('Beta Peer')
+    expect(results.subAll.text).not.toContain('Alpha Lead')
+
+    // Solo top-level bot calling peers returns explanatory empty result.
+    expect(results.soloPeers.isError).toBe(false)
+    expect(results.soloPeers.text).toBe('No peer bots found.')
+    expect(results.soloPeers.details).toEqual({ scope: 'peers', count: 0, bots: [] })
   })
 })

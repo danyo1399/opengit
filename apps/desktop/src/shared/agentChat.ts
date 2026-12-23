@@ -898,8 +898,14 @@ export function toolSummary(tool: string, args: unknown): string {
     case 'bot_status':
     case 'stop_bot':
       return text('botId')
-    case 'list_bots':
+    case 'list_bots': {
+      const scope = text('scope')
+      if (scope === 'peers') return 'peers'
+      if (scope === 'all') return 'all'
+      if (scope === 'descendants') return 'all descendants'
+      if (scope === 'children') return 'children'
       return input.includeDescendants ? 'all descendants' : 'children'
+    }
     default: {
       const json = JSON.stringify(input)
       return json === '{}' ? '' : json.slice(0, 200)

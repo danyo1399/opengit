@@ -89,10 +89,11 @@ import {
   canCreateSubBot,
   formatSubBotSettleSummary,
   getBotDepth,
-  listDescendantBots,
+  listBotsByScope,
   registerSubBotTools,
   type CreateSubBotResult,
   type GetSubBotStatusResult,
+  type ListBotsScope,
   type ListSubBotsResult,
   type StopSubBotResult,
   type SubBotStatusSnapshot,
@@ -802,24 +803,10 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   ): string {
     const store = ensureDb()
     const rules = store.listRulesForPrompt(record.id)
-    const allBots = store.listBots()
-    const parentRecord = record.parentBotId ? allBots.find((item) => item.id === record.parentBotId) ?? null : null
-    const childBots = allBots
-      .filter((item) => item.parentBotId === record.id)
-      .map((item) => ({ id: item.id, name: item.name }))
-    // Top-level bots may message top-level peers (preserving #62) and their own descendants;
-    // sub-bots may only message their own descendants.
-    const peerBots =
-      record.parentBotId === null
-        ? allBots
-            .filter((item) => item.id !== record.id && item.parentBotId === null)
-            .map((item) => ({ id: item.id, name: item.name }))
-        : []
+    const parentRecord = record.parentBotId ? store.getBot(record.parentBotId) ?? null : null
     return renderBotPersonaPrompt({
       rules,
-      peerBots,
       ...(parentRecord ? { parentBot: { id: parentRecord.id, name: parentRecord.name } } : {}),
-      ...(childBots.length > 0 ? { childBots } : {}),
       maxSubBotDepth,
       ...(activeContext?.activeBotOrigin ? { activeBotOrigin: activeContext.activeBotOrigin } : {}),
       ...(activeContext?.activeSystemOrigin ? { activeSystemOrigin: activeContext.activeSystemOrigin } : {}),
@@ -1381,21 +1368,20 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     return { ok: true, status: statusSnapshotOfRecord(target, getBotDepth(target.id, allBots)) }
   }
 
-  async function listSubBotsFromTool(input: {
+  async function listBotsFromTool(input: {
     callerBotId: string
-    includeDescendants: boolean
+    scope: ListBotsScope
   }): Promise<ListSubBotsResult> {
     const store = ensureDb()
     const allBots = store.listBots()
-    if (!allBots.some((b) => b.id === input.callerBotId)) {
-      return { ok: false, code: 'not_found', reason: `Caller bot "${input.callerBotId}" does not exist.` }
+    const listed = listBotsByScope(input.callerBotId, allBots, input.scope)
+    if (!listed.ok) {
+      return { ok: false, code: listed.code, reason: listed.reason }
     }
-    const descendants = listDescendantBots(input.callerBotId, allBots, {
-      includeDescendants: input.includeDescendants,
-    })
     return {
       ok: true,
-      bots: descendants.map((record) => statusSnapshotOfRecord(record, record.depth)),
+      callerIsSubBot: listed.callerIsSubBot,
+      bots: listed.bots.map((record) => statusSnapshotOfRecord(record, record.depth)),
     }
   }
 
@@ -1964,7 +1950,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       maxDepth: maxSubBotDepth,
       createSubBot: createSubBotFromTool,
       getBotStatus: getSubBotStatusFromTool,
-      listChildBots: listSubBotsFromTool,
+      listBots: listBotsFromTool,
       stopSubBot: stopSubBotFromTool,
     })
     options.registerTools?.(registry, { botId: record.id, homeDir })

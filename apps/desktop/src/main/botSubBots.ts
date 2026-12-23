@@ -4,7 +4,7 @@
  * registered into `BotToolRegistry`:
  * - `create_bot(name, profile, model?)` — depth-capped
  * - `bot_status(botId)` — inspect descendant state (running/idle/last message/unread)
- * - `list_bots(includeDescendants?)` — list children (or all descendants)
+ * - `list_bots(scope?)` — list children (default), descendants, messageable peers, or all
  * - `stop_bot(botId)` — abort a live descendant run
  */
 import { botNameError, DEFAULT_BOT_MAX_SUB_BOT_DEPTH } from '../shared/bots'
@@ -89,6 +89,85 @@ export function isDescendantBot(
     current = parent
   }
   return false
+}
+
+export type ListBotsScope = 'children' | 'descendants' | 'peers' | 'all'
+
+const LIST_BOTS_SCOPES: readonly ListBotsScope[] = ['children', 'descendants', 'peers', 'all']
+
+/** Resolve `list_bots` scope from `scope` or deprecated `includeDescendants` alias. */
+export function resolveListBotsScope(args: {
+  scope?: unknown
+  includeDescendants?: unknown
+}): { ok: true; scope: ListBotsScope } | { ok: false; reason: string } {
+  if (args.scope !== undefined && args.scope !== null && args.scope !== '') {
+    if (typeof args.scope === 'string' && (LIST_BOTS_SCOPES as readonly string[]).includes(args.scope)) {
+      return { ok: true, scope: args.scope as ListBotsScope }
+    }
+    return {
+      ok: false,
+      reason: 'Invalid scope. Must be one of "children", "descendants", "peers", or "all".',
+    }
+  }
+  if (args.includeDescendants) {
+    return { ok: true, scope: 'descendants' }
+  }
+  return { ok: true, scope: 'children' }
+}
+
+export type ListBotsByScopeResult<T extends BotParentageNode> =
+  | { ok: true; callerIsSubBot: boolean; bots: Array<T & { depth: number }> }
+  | { ok: false; code: 'not_found'; reason: string }
+
+/** List bots visible to `callerBotId` for the given `list_bots` scope, preserving list order. */
+export function listBotsByScope<T extends BotParentageNode>(
+  callerBotId: string,
+  bots: ReadonlyArray<T>,
+  scope: ListBotsScope,
+): ListBotsByScopeResult<T> {
+  const caller = bots.find((bot) => bot.id === callerBotId)
+  if (!caller) {
+    return {
+      ok: false,
+      code: 'not_found',
+      reason: `Caller bot "${callerBotId}" does not exist.`,
+    }
+  }
+  const callerIsSubBot = caller.parentBotId !== null
+  const result: Array<T & { depth: number }> = []
+  switch (scope) {
+    case 'children':
+      for (const bot of bots) {
+        if (bot.parentBotId === callerBotId) {
+          result.push({ ...bot, depth: getBotDepth(bot.id, bots) })
+        }
+      }
+      break
+    case 'descendants':
+      for (const bot of bots) {
+        if (isDescendantBot(callerBotId, bot.id, bots)) {
+          result.push({ ...bot, depth: getBotDepth(bot.id, bots) })
+        }
+      }
+      break
+    case 'peers':
+      if (!callerIsSubBot) {
+        for (const bot of bots) {
+          if (bot.id !== callerBotId && bot.parentBotId === null) {
+            result.push({ ...bot, depth: 0 })
+          }
+        }
+      }
+      break
+    case 'all':
+      for (const bot of bots) {
+        if (bot.id !== callerBotId && canBotMessageTarget(callerBotId, bot.id, bots).allowed) {
+          result.push({ ...bot, depth: getBotDepth(bot.id, bots) })
+        }
+      }
+      break
+  }
+  return { ok: true, callerIsSubBot, bots: result }
 }
 
 /** List direct children (default) or all strict descendants of `ancestorId`, preserving list order. */
@@ -334,7 +413,7 @@ export type GetSubBotStatusResult =
   | { ok: false; code: 'invalid_args' | 'not_found' | 'access_denied'; reason: string }
 
 export type ListSubBotsResult =
-  | { ok: true; bots: SubBotStatusSnapshot[] }
+  | { ok: true; bots: SubBotStatusSnapshot[]; callerIsSubBot?: boolean }
   | { ok: false; code: 'not_found'; reason: string }
 
 export type StopSubBotResult =
@@ -350,7 +429,7 @@ export interface CreateSubBotToolsOptions {
     model?: AiModelRef | null
   }) => Promise<CreateSubBotResult>
   getBotStatus: (input: { callerBotId: string; targetBotId: string }) => Promise<GetSubBotStatusResult>
-  listChildBots: (input: { callerBotId: string; includeDescendants: boolean }) => Promise<ListSubBotsResult>
+  listBots: (input: { callerBotId: string; scope: ListBotsScope }) => Promise<ListSubBotsResult>
   stopSubBot: (input: { callerBotId: string; targetBotId: string }) => Promise<StopSubBotResult>
 }
 
@@ -503,26 +582,36 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
 
   const listBotsTool: BotTool = {
     name: 'list_bots',
-    label: 'List sub-bots',
+    label: 'List bots',
     category: 'agent-management',
     approval: 'none',
     readOnlySafe: true,
     mutating: false,
-    promptSnippet: 'List this bot’s child sub-bots (or all descendants) and their status',
+    promptSnippet: 'List child/descendant sub-bots or messageable peer bots and their status',
     description:
-      'List this bot’s direct child sub-bots (or all descendants when includeDescendants is true), showing ID, name, running/idle state, last message, and unread count.',
+      'List bots visible to this caller by scope: "children" (default, direct child sub-bots), "descendants" (all descendant sub-bots), "peers" (other top-level bots this bot can message; sub-bots receive an explanatory empty result), or "all" (messageable peers plus descendants). Shows ID, name, running/idle state, waiting-approval tag, unread count, and last message.',
     parameters: {
       type: 'object',
       properties: {
+        scope: {
+          type: 'string',
+          enum: ['children', 'descendants', 'peers', 'all'],
+          description:
+            'Which bots to list: "children" (default), "descendants", "peers" (other top-level bots for top-level callers), or "all" (peers plus descendants).',
+        },
         includeDescendants: {
           type: 'boolean',
-          description: 'When true, include grandchildren and deeper descendants as well as direct children (default false).',
+          description: 'Deprecated alias for scope: "descendants" when true (ignored if scope is provided).',
         },
       },
       additionalProperties: false,
     },
     summarize(args) {
       const params = asRecord(args)
+      if (params.scope === 'peers') return 'peers'
+      if (params.scope === 'all') return 'all'
+      if (params.scope === 'descendants') return 'all descendants'
+      if (params.scope === 'children') return 'children'
       return params.includeDescendants ? 'all descendants' : 'children'
     },
     async handler(ctx: BotToolContext, args: unknown) {
@@ -530,8 +619,16 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
         return { text: 'Aborted.', details: { aborted: true }, isError: true }
       }
       const params = asRecord(args)
-      const includeDescendants = Boolean(params.includeDescendants)
-      const result = await options.listChildBots({ callerBotId: ctx.botId, includeDescendants })
+      const resolved = resolveListBotsScope(params)
+      if (!resolved.ok) {
+        return {
+          text: resolved.reason,
+          details: { code: 'invalid_args', reason: resolved.reason },
+          isError: true,
+        }
+      }
+      const scope = resolved.scope
+      const result = await options.listBots({ callerBotId: ctx.botId, scope })
       if (!result.ok) {
         return {
           text: result.reason,
@@ -540,19 +637,36 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
         }
       }
       if (result.bots.length === 0) {
+        let emptyText: string
+        if (scope === 'peers' && result.callerIsSubBot) {
+          emptyText = 'Sub-bots cannot message peer bots. Use list_bots (scope: "children" or "descendants") to list your descendants.'
+        } else if (scope === 'peers') {
+          emptyText = 'No peer bots found.'
+        } else if (scope === 'all' && result.callerIsSubBot) {
+          emptyText = 'No messageable bots found (sub-bots can only message their own descendants, and this bot has no descendant sub-bots).'
+        } else if (scope === 'all') {
+          emptyText = 'No peer or descendant bots found.'
+        } else if (scope === 'descendants') {
+          emptyText = 'This bot has no descendant sub-bots.'
+        } else {
+          emptyText = 'This bot has no child sub-bots.'
+        }
         return {
-          text: includeDescendants ? 'This bot has no descendant sub-bots.' : 'This bot has no child sub-bots.',
-          details: { count: 0, bots: [] },
+          text: emptyText,
+          details: { scope, count: 0, bots: [] },
         }
       }
       const lines = result.bots.map((b) => {
         const last = b.lastMessage ? `last: "${b.lastMessage}"` : 'no messages yet'
         const approvalTag = b.waitingApproval ? ', waiting approval' : ''
-        return `- ${b.name} (${b.id}) — depth ${b.depth}, ${b.state}${approvalTag}, unread: ${b.unread}, ${last}`
+        const relation = b.depth === 0 ? 'peer' : `depth ${b.depth}`
+        return `- ${b.name} (${b.id}) — ${relation}, ${b.state}${approvalTag}, unread: ${b.unread}, ${last}`
       })
+      const singular = scope === 'peers' ? 'peer bot' : scope === 'all' ? 'bot' : 'sub-bot'
+      const plural = scope === 'peers' ? 'peer bots' : scope === 'all' ? 'bots' : 'sub-bots'
       return {
-        text: `Found ${result.bots.length} ${result.bots.length === 1 ? 'sub-bot' : 'sub-bots'}:\n${lines.join('\n')}`,
-        details: { count: result.bots.length, bots: result.bots },
+        text: `Found ${result.bots.length} ${result.bots.length === 1 ? singular : plural}:\n${lines.join('\n')}`,
+        details: { scope, count: result.bots.length, bots: result.bots },
       }
     },
   }

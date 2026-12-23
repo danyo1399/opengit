@@ -233,7 +233,7 @@ originating bot name. Bots can also create and monitor sub-bots through four
 `agent-management` tools: `create_bot(name, profile, model?)`
 (with SQLite `parent_bot_id REFERENCES bots(id) ON DELETE SET NULL`, optional
 `AGENTS.md` `parent` frontmatter, UI parent badges, and a 2-level creation depth
-cap in v1), `list_bots(includeDescendants?)`, `bot_status(botId)`, and
+cap in v1), `list_bots(scope?)` (`children`, `descendants`, `peers`, and `all` for peer discovery and sub-bot monitoring, keeping `includeDescendants` as a compatibility alias), `bot_status(botId)`, and
 `stop_bot(botId)`. Settled child runs auto-notify their parent
 via a manager-origin `system` message (`sub-bot-settle`) reusing the messaging
 and loop-prevention guards (depth, cycle, sender budget, target token budget,
