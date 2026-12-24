@@ -194,6 +194,7 @@ export interface DatabaseState {
   deleteConnection: (id: string) => Promise<void>
   connect: (id: string) => Promise<boolean>
   disconnect: (id: string) => Promise<void>
+  disconnectAll: () => Promise<void>
   refreshSchema: (id: string) => Promise<void>
   loadTableStructure: (connectionId: string, schema: string, table: string, force?: boolean) => Promise<DatabaseTableStructure | null>
 
@@ -250,6 +251,13 @@ export const useDatabase = create<DatabaseState>()((set, get) => {
   const patchTab = <T extends DatabaseWorkspaceTab>(tabId: string, updater: (tab: T) => T) => {
     set((state) => ({
       tabs: state.tabs.map((t) => (t.id === tabId ? updater(t as T) : t)),
+    }))
+  }
+
+  const markConnected = (id: string) => {
+    if (get().connectionStates[id]?.connected) return
+    set((prev) => ({
+      connectionStates: { ...prev.connectionStates, [id]: { id, connected: true } },
     }))
   }
 
@@ -439,7 +447,25 @@ export const useDatabase = create<DatabaseState>()((set, get) => {
       await api.database.disconnect(id)
       set((prev) => ({
         connectionStates: { ...prev.connectionStates, [id]: { id, connected: false } },
+        expandedNodes: { ...prev.expandedNodes, [`conn:${id}`]: false },
       }))
+    },
+
+    disconnectAll: async () => {
+      const connectedIds = Object.entries(get().connectionStates)
+        .filter(([, state]) => state.connected)
+        .map(([id]) => id)
+      if (connectedIds.length === 0) return
+      set((prev) => {
+        const connectionStates = { ...prev.connectionStates }
+        const expandedNodes = { ...prev.expandedNodes }
+        for (const id of connectedIds) {
+          connectionStates[id] = { id, connected: false }
+          expandedNodes[`conn:${id}`] = false
+        }
+        return { connectionStates, expandedNodes }
+      })
+      await Promise.all(connectedIds.map((id) => api.database.disconnect(id).catch(() => undefined)))
     },
 
     refreshSchema: async (id) => {
@@ -662,6 +688,7 @@ export const useDatabase = create<DatabaseState>()((set, get) => {
       patchTab<ConsoleTabState>(tabId, (t) => ({ ...t, running: true }))
       try {
         const result = await api.database.executeQuery(tab.connectionId, sqlToRun, { maxRows: tab.maxRows })
+        markConnected(tab.connectionId)
         const firstRowsIdx = result.statements.findIndex((s) => s.kind === 'rows')
         const activeResultIndex =
           result.error && result.statements.length === 0
@@ -712,6 +739,7 @@ export const useDatabase = create<DatabaseState>()((set, get) => {
       patchTab<ConsoleTabState>(tabId, (t) => ({ ...t, running: true }))
       try {
         const explainResult = await api.database.explainQuery(tab.connectionId, sqlToExplain)
+        markConnected(tab.connectionId)
         patchTab<ConsoleTabState>(tabId, (t) => ({
           ...t,
           running: false,
@@ -744,6 +772,7 @@ export const useDatabase = create<DatabaseState>()((set, get) => {
       patchTab<ConsoleTabState>(tabId, (t) => ({ ...t, running: true }))
       try {
         const result = await api.database.runSqlFile(tab.connectionId, filePath, { maxRows: tab.maxRows })
+        markConnected(tab.connectionId)
         patchTab<ConsoleTabState>(tabId, (t) => ({
           ...t,
           running: false,
@@ -780,6 +809,7 @@ export const useDatabase = create<DatabaseState>()((set, get) => {
           sortDirection: next.sortDirection,
           whereClause: next.appliedWhereClause || undefined,
         })
+        markConnected(next.connectionId)
         patchTab<TableDataTabState>(tabId, (t) => ({
           ...t,
           data,
@@ -1000,6 +1030,7 @@ export const useDatabase = create<DatabaseState>()((set, get) => {
       patchTab<MaintenanceTabState>(tabId, (t) => ({ ...t, loading: true, error: null }))
       try {
         const info = await api.database.getInfo(tab.connectionId)
+        markConnected(tab.connectionId)
         patchTab<MaintenanceTabState>(tabId, (t) => ({ ...t, info, loading: false }))
       } catch (error) {
         patchTab<MaintenanceTabState>(tabId, (t) => ({ ...t, loading: false, error: errorMessage(error) }))
@@ -1012,6 +1043,7 @@ export const useDatabase = create<DatabaseState>()((set, get) => {
       patchTab<MaintenanceTabState>(tabId, (t) => ({ ...t, runningAction: action }))
       try {
         const result = await api.database.runMaintenance(tab.connectionId, action)
+        markConnected(tab.connectionId)
         const entry: MaintenanceLogEntry = { id: makeTabId('mlog'), at: Date.now(), result }
         patchTab<MaintenanceTabState>(tabId, (t) => ({
           ...t,

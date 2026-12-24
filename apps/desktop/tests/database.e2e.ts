@@ -167,5 +167,57 @@ describe('database workbench', () => {
     await fileRow.click({ button: 'right' })
     await page.getByRole('menuitem', { name: 'Open in Database' }).click()
     await page.getByTestId('database-view').waitFor()
+
+    // Close the Database tab via its close button: removes the tab, returns to repo, and disconnects cleanly.
+    const dbTab = page.locator('[data-tab-id="database"]')
+    await dbTab.waitFor()
+    await page.getByRole('button', { name: 'Close Database' }).click()
+    await expect.poll(() => dbTab.count()).toBe(0)
+    await page.getByTestId('repo-view').waitFor()
+
+    // Reopen from tab bar button, verify connection is collapsed/disconnected and reconnects cleanly, then close via context menu.
+    await page.getByTestId('tab-database').click()
+    await page.getByTestId('database-view').waitFor()
+    await dbTab.waitFor()
+    await expect.poll(() => page.getByTestId('db-tree-table-users').count()).toBe(0)
+    await page.getByTestId('db-tree-conn-Sample DB').locator('.og-db-tree-row__chev').click()
+    await page.getByTestId('db-tree-table-users').waitFor()
+    await dbTab.click({ button: 'right' })
+    await page.getByRole('menuitem', { name: /^Close/ }).click()
+    await expect.poll(() => dbTab.count()).toBe(0)
+    await page.getByTestId('repo-view').waitFor()
+
+    // Reopen and close via Mod+W.
+    await page.getByTestId('tab-database').click()
+    await page.getByTestId('database-view').waitFor()
+    await dbTab.waitFor()
+    await page.keyboard.press('ControlOrMeta+w')
+    await expect.poll(() => dbTab.count()).toBe(0)
+    await page.getByTestId('repo-view').waitFor()
+
+    // Reopen and close via middle-click.
+    await page.getByTestId('tab-database').click()
+    await page.getByTestId('database-view').waitFor()
+    await dbTab.waitFor()
+    await dbTab.click({ button: 'middle' })
+    await expect.poll(() => dbTab.count()).toBe(0)
+    await page.getByTestId('repo-view').waitFor()
+  })
+
+  test('opens Database from the welcome screen and returns to welcome when closed', async () => {
+    app = await launchApp()
+    const { page } = app
+    await page.getByTestId('welcome-view').waitFor()
+
+    const dbTab = page.locator('[data-tab-id="database"]')
+    expect(await dbTab.count()).toBe(0)
+
+    await page.getByTestId('welcome-database').click()
+    await page.getByTestId('database-view').waitFor()
+    await dbTab.waitFor()
+
+    await page.getByRole('button', { name: 'Close Database' }).click()
+    await expect.poll(() => dbTab.count()).toBe(0)
+    await page.getByTestId('welcome-view').waitFor()
   })
 })

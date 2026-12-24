@@ -23,6 +23,7 @@ import { notifyInitialUpdateState } from '@renderer/state/actions/updater'
 import { useRunningChats } from '@renderer/state/runningAgentsStore'
 import { useCliAgents } from '@renderer/state/cliAgentsStore'
 import { useBots } from '@renderer/state/botStore'
+import { useDatabase } from '@renderer/state/databaseStore'
 import { notifyDatabaseAlert } from '@renderer/state/notificationsStore'
 import { usePrompts } from '@renderer/state/promptsStore'
 import { toast } from '@renderer/state/uiStore'
@@ -575,7 +576,9 @@ export const useApp = create<AppState>()((set, get) => ({
     const activeId = get().activeTabId === id ? (remaining[Math.min(index, remaining.length - 1)]?.id ?? null) : get().activeTabId
     set({ tabs: remaining, activeTabId: activeId })
 
-    if (closing.kind === 'repo') {
+    if (closing.kind === 'database') {
+      void useDatabase.getState().disconnectAll()
+    } else if (closing.kind === 'repo') {
       const stillOpen = remaining.some((tab) => tab.kind === 'repo' && samePath(tab.commonDir, closing.commonDir))
       if (!stillOpen) {
         const repoStores = { ...get().repoStores }

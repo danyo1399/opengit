@@ -2,7 +2,7 @@
 status: implemented
 tags: ["#database", "#sqlite", "#tools", "#query", "#maintenance", "#ux"]
 created: 2026-12-23
-updated: 2026-12-23
+updated: 2026-12-25
 related: [docs/specs/app/sqlite-migrations.md]
 ---
 
@@ -31,7 +31,7 @@ This spec defines a DataGrip-inspired database workbench built as a first-class 
 
 ## Functional requirements
 
-- **FR-1** — OpenGit must expose a top-level **Database** tab reachable from the tab bar, application menu, command palette, and welcome screen, and must persist the active **Database** tab choice across restarts when repository tabs are open.
+- **FR-1** — OpenGit must expose a top-level closable **Database** tab reachable from the tab bar, application menu, command palette, and welcome screen, supporting closing via its tab close button, middle-click, tab context menu, and `Mod+W` (removing the tab from the tab bar and returning to the adjacent open tab or welcome screen), and must persist the active **Database** tab choice across restarts when repository tabs are open (clearing the persisted choice when the tab is closed).
 - **FR-2** — Users must be able to create, edit, test, connect, disconnect, and delete named database connections scoped to the active OpenGit profile, with connection engine selection showing SQLite as supported and PostgreSQL/MySQL clearly marked as planned (not yet selectable for connection).
 - **FR-3** — For SQLite connections, users must be able to open an existing database file, create a new database file on disk, optionally open the connection in read-only mode, configure a busy timeout, and assign an optional accent color.
 - **FR-4** — Testing or connecting to a SQLite file path that does not exist must report an explicit error without silently creating an empty file; only explicit database creation may create a new file.
@@ -62,7 +62,7 @@ This spec defines a DataGrip-inspired database workbench built as a first-class 
 - **TR-4** — Opening an existing user SQLite database must not silently alter `journal_mode` or `foreign_keys`; writable connections may set `busy_timeout` only.
 - **TR-5** — Per-profile persistence for saved connections, query history (capped at 200 entries), and saved queries must use serialized atomic writes so concurrent updates cannot corrupt stored JSON files.
 - **TR-6** — Query execution must bound returned rows per statement by the requested row limit (default 1 000 rows) and report truncation without buffering unbounded result sets in memory.
-- **TR-7** — Active database connections must be closed cleanly when updated, deleted, disconnected, or when the application shuts down; stale or unsupported engine requests must fail with clear, descriptive errors.
+- **TR-7** — Active database connections must be closed cleanly when updated, deleted, disconnected, when the **Database** tab is closed, or when the application shuts down; stale or unsupported engine requests must fail with clear, descriptive errors.
 - **TR-8** — Pure SQL parsing, formatting, quoting, export serialization, and cell-value helpers must contain zero Node or DOM dependencies so they are shared safely across main and renderer processes and testable in isolation.
 - **TR-9** — Pure SQL/cell utilities, the SQLite driver (against real temporary SQLite files), the persistence/discovery service, and tab snapshot logic must be covered by unit tests, and the interactive Database workbench and File Explorer integration must be covered by an Electron E2E test against a real SQLite fixture.
 
@@ -84,7 +84,7 @@ This spec defines a DataGrip-inspired database workbench built as a first-class 
 
 | Requirement | How it is shown |
 | --- | --- |
-| FR-1 | Unit test (tab snapshot/restore for `database` kind) and Electron E2E test (opens **Database** tab from tab bar) |
+| FR-1 | Unit test (tab snapshot/restore for `database` kind, including clearing persisted selection after close) and Electron E2E test (opens **Database** tab from tab bar and welcome screen, closes it via close button, middle-click, context menu, and `Mod+W`) |
 | FR-2 | Unit test (driver registry lists SQLite supported and Postgres/MySQL unsupported; service CRUD) and Electron E2E test (creates and tests a connection in the dialog) |
 | FR-3 | Unit test (driver creates new DB file, honors `readOnly`, `busyTimeoutMs`) and Electron E2E test (connection dialog fields and test connection) |
 | FR-4 | Unit test (test/connect on missing path throws error and does not create file) |
@@ -112,7 +112,7 @@ This spec defines a DataGrip-inspired database workbench built as a first-class 
 | TR-4 | Unit test (connecting to an existing DELETE-mode DB leaves `journal_mode` and `foreign_keys` unchanged) |
 | TR-5 | Unit test (serialized atomic persistence of connections, history, and saved queries) |
 | TR-6 | Unit test (`maxRows` caps returned rows and sets `truncated: true`) |
-| TR-7 | Unit test (service closes sessions on update/delete/disconnect/shutdown) |
+| TR-7 | Unit test (service closes sessions on update/delete/disconnect/shutdown) and Electron E2E test (closing the **Database** tab disconnects active sessions cleanly and allows reconnecting on reopen) |
 | TR-8 | Module structure verified by typecheck and standalone unit tests importing shared SQL/cell helpers without Node/DOM |
 | TR-9 | `pnpm typecheck`, `pnpm --filter opengit test`, and `pnpm --filter opengit e2e -- tests/database.e2e.ts` pass |
 

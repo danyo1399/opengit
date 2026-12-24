@@ -71,7 +71,10 @@ export function snapshotOpenTabs(
   if (repoPaths.length === 0) {
     return { repoPaths, activeTab: null }
   }
-  if (previousActive?.kind === 'launchpad' || previousActive?.kind === 'repo-management' || previousActive?.kind === 'database') {
+  if (previousActive?.kind === 'launchpad' || previousActive?.kind === 'repo-management') {
+    return { repoPaths, activeTab: previousActive }
+  }
+  if (previousActive?.kind === 'database' && tabs.some((tab) => tab.kind === 'database')) {
     return { repoPaths, activeTab: previousActive }
   }
   if (previousActive?.kind === 'repo' && repoPaths.some((repoPath) => sameTabPath(repoPath, previousActive.repoPath))) {

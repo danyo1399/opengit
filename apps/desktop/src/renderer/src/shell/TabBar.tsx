@@ -17,7 +17,7 @@ import { UpdateButton } from './UpdateButton'
 import { triggerUpdateAction } from '@renderer/state/actions/updater'
 import { IconButton } from '@renderer/ui/Button'
 
-type ClosableTab = Extract<Tab, { kind: 'repo' } | { kind: 'preferences' } | { kind: 'activity' }>
+type ClosableTab = Extract<Tab, { kind: 'repo' } | { kind: 'preferences' } | { kind: 'activity' } | { kind: 'database' }>
 
 /** The app's mark: a stylised branch. */
 export function AppLogo({ size = 24 }: { size?: number }) {
@@ -43,7 +43,9 @@ function RepoTab({ tab, active, busy }: { tab: ClosableTab; active: boolean; bus
         )
       : tab.kind === 'preferences'
         ? 'Preferences'
-        : 'Activity log'
+        : tab.kind === 'database'
+          ? 'Database'
+          : 'Activity log'
 
   const onContext = (event: MouseEvent) => {
     const closeItem: MenuItem = { label: 'Close', shortcut: shortcutLabel('Mod+W', platform()), onSelect: () => closeTab(tab.id) }
@@ -78,6 +80,8 @@ function RepoTab({ tab, active, busy }: { tab: ClosableTab; active: boolean; bus
         <span className="og-spinner" />
       ) : tab.kind === 'repo' && tab.worktree ? (
         <FolderTree className="og-tab__icon" aria-hidden />
+      ) : tab.kind === 'database' ? (
+        <Database className="og-tab__icon" aria-hidden />
       ) : (
         <span className="og-tab__dot" />
       )}
@@ -206,19 +210,8 @@ export function TabBar() {
         <Rocket className="og-tab__icon" aria-hidden />
         <span className="og-tab__label">Launchpad</span>
       </button>
-      <button
-        type="button"
-        role="tab"
-        aria-selected={activeId === 'database'}
-        data-testid="tab-database"
-        className={cx('og-tab og-tab--fixed', activeId === 'database' && 'og-tab--active')}
-        onClick={showDatabase}
-      >
-        <Database className="og-tab__icon" aria-hidden />
-        <span className="og-tab__label">Database</span>
-      </button>
       {tabs
-        .filter((tab): tab is ClosableTab => tab.kind === 'repo' || tab.kind === 'preferences' || tab.kind === 'activity')
+        .filter((tab): tab is ClosableTab => tab.kind === 'repo' || tab.kind === 'preferences' || tab.kind === 'activity' || tab.kind === 'database')
         .map((tab) => (
           <RepoTab key={tab.id} tab={tab} active={tab.id === activeId} busy={tab.kind === 'repo' && Boolean(busy[tab.repoPath])} />
         ))}
@@ -237,6 +230,7 @@ export function TabBar() {
         <RunningAgentsIndicator />
         <NotificationBell />
         <ProfileButton />
+        <IconButton icon={Database} label="Database" tip="Database" active={activeId === 'database'} data-testid="tab-database" onClick={showDatabase} />
         <IconButton icon={Settings} label="Preferences" tip={`Preferences (${shortcutLabel('Mod+,', platform())})`} onClick={() => useApp.getState().showPreferences()} />
       </div>
     </div>

@@ -200,15 +200,13 @@ function tabOrder(app: AppState): string[] {
   return [
     'repo-management',
     'launchpad',
-    'database',
-    ...app.tabs.filter((tab) => tab.kind !== 'launchpad' && tab.kind !== 'repo-management' && tab.kind !== 'database').map((tab) => tab.id),
+    ...app.tabs.filter((tab) => tab.kind !== 'launchpad' && tab.kind !== 'repo-management').map((tab) => tab.id),
   ]
 }
 
 function activateTab(app: AppState, id: string): void {
   if (id === 'repo-management') app.showRepoManagement()
   else if (id === 'launchpad') app.showLaunchpad()
-  else if (id === 'database') app.showDatabase()
   else app.activateTab(id)
 }
 

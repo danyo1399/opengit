@@ -703,9 +703,17 @@ describe('open tabs persistence', () => {
     expect(onLaunchpad).toEqual({ repoPaths: ['/repo/a', '/repo/b'], activeTab: { kind: 'launchpad' } })
     expect(snapshotOpenTabs([launchpad], launchpad.id, onLaunchpad.activeTab)).toEqual({ repoPaths: [], activeTab: null })
 
-    // Database tab follows the same persistence rule.
+    // Database tab follows the same persistence rule and clears when closed.
     const onDatabase = snapshotOpenTabs([repoA, repoB, database], database.id, first.activeTab)
     expect(onDatabase).toEqual({ repoPaths: ['/repo/a', '/repo/b'], activeTab: { kind: 'database' } })
+    expect(snapshotOpenTabs([repoA, repoB, database, prefs], prefs.id, onDatabase.activeTab)).toEqual({
+      repoPaths: ['/repo/a', '/repo/b'],
+      activeTab: { kind: 'database' },
+    })
+    expect(snapshotOpenTabs([repoA, repoB, prefs], prefs.id, onDatabase.activeTab)).toEqual({
+      repoPaths: ['/repo/a', '/repo/b'],
+      activeTab: null,
+    })
     expect(snapshotOpenTabs([database], database.id, onDatabase.activeTab)).toEqual({ repoPaths: [], activeTab: null })
   })
 })
