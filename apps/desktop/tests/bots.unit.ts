@@ -1244,6 +1244,10 @@ describe('compaction defaults, legacy settings narrowing, and compaction_end eve
       'add_rule',
       'list_rules',
       'remove_rule',
+      'list_skills',
+      'get_skill',
+      'add_skill',
+      'remove_skill',
       'bot_read_attachment',
       'bot_attachment_add',
       'bot_attachment_delete',
@@ -1952,7 +1956,7 @@ describe('rules: add_rule upsert/dedupe, list_rules FTS search, deleteRule, prom
     // remove_rule refreshes AGENTS.md, restart keeps AGENTS.md and empty personaPrompt,
     // IPC deleteRule broadcasts/audits/refreshes AGENTS.md, and write failures are best-effort.
     const dataDir = await makeTempDir()
-    const ruleBroadcasts: Array<AppEvents['bots:rules']> = []
+    const ruleBroadcasts: Array<AppEvents['bots:knowledge']> = []
     let failWrites = false
     let writeCount = 0
     const writeSpy = async (target: string, content: string) => {
@@ -1994,7 +1998,7 @@ describe('rules: add_rule upsert/dedupe, list_rules FTS search, deleteRule, prom
       dataDir: () => dataDir,
       writeAgentsMd: writeSpy,
       emitEvent: (ev, payload) => {
-        if (ev === 'bots:rules') ruleBroadcasts.push(payload as AppEvents['bots:rules'])
+        if (ev === 'bots:knowledge') ruleBroadcasts.push(payload as AppEvents['bots:knowledge'])
         if (ev === 'bots:event' && (payload as AppEvents['bots:event']).event.type === 'settled') {
           for (const done of settled1Waiters.splice(0)) done()
         }
@@ -2045,12 +2049,12 @@ describe('rules: add_rule upsert/dedupe, list_rules FTS search, deleteRule, prom
     // while personaPrompt stays empty (no ## Rules).
     const fake2 = createFakeBackend()
     const settled2Waiters: Array<() => void> = []
-    const restartsBroadcasts: Array<AppEvents['bots:rules']> = []
+    const restartsBroadcasts: Array<AppEvents['bots:knowledge']> = []
     const mgr2 = createBotsApi({
       backend: fake2.backend,
       dataDir: () => dataDir,
       emitEvent: (ev, payload) => {
-        if (ev === 'bots:rules') restartsBroadcasts.push(payload as AppEvents['bots:rules'])
+        if (ev === 'bots:knowledge') restartsBroadcasts.push(payload as AppEvents['bots:knowledge'])
         if (ev === 'bots:event' && (payload as AppEvents['bots:event']).event.type === 'settled') {
           for (const done of settled2Waiters.splice(0)) done()
         }
@@ -2077,7 +2081,7 @@ describe('rules: add_rule upsert/dedupe, list_rules FTS search, deleteRule, prom
     }
     expect(await mgr2.api.deleteRule(bot.id, listed[0].id)).toBe(false)
     expect(await mgr2.api.listRules(bot.id)).toEqual([])
-    expect(restartsBroadcasts.at(-1)).toEqual({ botId: bot.id, rules: [] })
+    expect(restartsBroadcasts.at(-1)).toEqual({ botId: bot.id, items: [] })
     expect(await fs.readFile(agentsMdPath, 'utf8')).not.toContain('\n## Rules\n')
     const botActivity = activityLog('bot')
     expect(botActivity.some((e) => e.label === 'User: Remove bot rule' && e.detail.includes('Pacific/Auckland'))).toBe(true)
@@ -3251,7 +3255,7 @@ describe('schema v7 migration (bots.instructions -> bots.profile)', () => {
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(11)
+    expect(BOTS_SCHEMA_VERSION).toBe(12)
     expect(db.listBots()).toHaveLength(2)
     expect(db.getBot('md-bot')?.profile).toBe('# Role\n\nFocus on clarity.\n\n- Be thorough')
     expect(db.getBot('empty-bot')?.profile).toBe('')
@@ -4150,7 +4154,7 @@ describe('schema v9 migration (bot_memory -> bot_rules, drop kind, content-only 
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(11)
+    expect(BOTS_SCHEMA_VERSION).toBe(12)
 
     const rules = db.listRules('rules-bot')
     expect(rules.map((r) => r.content)).toEqual([
@@ -4166,7 +4170,7 @@ describe('schema v9 migration (bot_memory -> bot_rules, drop kind, content-only 
       lastUsedAt: 2002,
     })
 
-    // FTS search and single delete work on rebuilt content-only bot_rules_fts.
+    // FTS search and single delete work on rebuilt bot_knowledge_fts.
     const found = db.searchRules('rules-bot', { query: 'pnpm', now: 3000 })
     expect(found).toHaveLength(1)
     expect(db.deleteRule('rules-bot', found[0].id)?.content).toBe('Always use pnpm')
@@ -4176,12 +4180,14 @@ describe('schema v9 migration (bot_memory -> bot_rules, drop kind, content-only 
     const verify = openSqliteConnection(dbPath)
     try {
       const tables = (verify.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>).map((t) => t.name)
-      expect(tables).toContain('bot_rules')
-      expect(tables).toContain('bot_rules_fts')
+      expect(tables).toContain('bot_knowledge')
+      expect(tables).toContain('bot_knowledge_fts')
       expect(tables).not.toContain('bot_memory')
       expect(tables).not.toContain('bot_memory_fts')
-      expect(hasColumn(verify, 'bot_rules', 'kind')).toBe(false)
-      expect(hasColumn(verify, 'bot_rules', 'content')).toBe(true)
+      expect(tables).not.toContain('bot_rules')
+      expect(tables).not.toContain('bot_rules_fts')
+      expect(hasColumn(verify, 'bot_knowledge', 'kind')).toBe(true)
+      expect(hasColumn(verify, 'bot_knowledge', 'content')).toBe(true)
     } finally {
       verify.close()
     }
@@ -4189,7 +4195,7 @@ describe('schema v9 migration (bot_memory -> bot_rules, drop kind, content-only 
 })
 
 describe('schema v10 migration and top-level bot pinning', () => {
-  it('migrates v9 bots.sqlite to v10 adding pinned DEFAULT 0 and toggles pinned without bumping updated_at or SQL order', async () => {
+  it('migrates v9 bots.sqlite to v10+ adding pinned DEFAULT 0 and toggles pinned without bumping updated_at or SQL order', async () => {
     const dataDir = await makeTempDir('opengit-bot-v10-mig-')
     const dbPath = path.join(dataDir, 'bots.sqlite')
 
@@ -4209,7 +4215,7 @@ describe('schema v10 migration and top-level bot pinning', () => {
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(11)
+    expect(BOTS_SCHEMA_VERSION).toBe(12)
 
     const verify = openSqliteConnection(dbPath)
     try {
@@ -4321,5 +4327,212 @@ describe('schema v10 migration and top-level bot pinning', () => {
     const childSummary = listAfterTamper.bots.find((b) => b.id === child.id)
     expect(childSummary?.pinned).toBe(false)
     expect(listAfterTamper.bots.map((b) => b.id)).toEqual([gamma.id, child.id, beta.id, alpha.id])
+  })
+})
+
+describe('schema v12 migration, generalized bot_knowledge store, skills, and knowledge attachments', () => {
+  it('migrates v11 bots.sqlite to v12 preserving rules, rebuilding bot_knowledge_fts, enforcing unique skill names, and adding bot_attachments.knowledge_id', async () => {
+    const dataDir = await makeTempDir('opengit-bot-v12-mig-')
+    const dbPath = path.join(dataDir, 'bots.sqlite')
+
+    const raw = openSqliteConnection(dbPath)
+    configureSqliteConnection(raw)
+    migrateDatabase(raw, { name: 'bots', migrations: BOTS_MIGRATIONS.slice(0, 11) })
+    raw.prepare(
+      `INSERT INTO bots (id, name, created_at, updated_at, profile, greeted, unread, pinned)
+       VALUES (?, ?, ?, ?, ?, 0, 0, 0)`,
+    ).run('know-bot', 'Knowledge Bot', 1000, 1000, 'Be accurate.')
+    raw.prepare(
+      `INSERT INTO bot_rules (bot_id, content, source_message_id, created_at, updated_at, last_used_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    ).run('know-bot', 'Prefer Vitest over Jest', 5, 1100, 1200, 1300)
+    raw.exec("INSERT INTO bot_rules_fts(bot_rules_fts) VALUES('rebuild');")
+    raw.close()
+
+    const db = openBotsDb(dbPath)
+    closeables.push(() => db.close())
+    expect(db.getSchemaVersion()).toBe(12)
+    expect(BOTS_SCHEMA_VERSION).toBe(12)
+
+    const all = db.listKnowledge('know-bot')
+    expect(all).toHaveLength(1)
+    expect(all[0]).toMatchObject({
+      botId: 'know-bot',
+      kind: 'rule',
+      name: null,
+      description: null,
+      content: 'Prefer Vitest over Jest',
+      sourceMessageId: 5,
+      createdAt: 1100,
+      updatedAt: 1200,
+      lastUsedAt: 1300,
+    })
+
+    // Rebuilt FTS finds migrated rules immediately; UI listKnowledge search must NOT touch last_used_at.
+    const uiHits = db.listKnowledge('know-bot', { query: 'Vitest' })
+    expect(uiHits).toHaveLength(1)
+    expect(db.listKnowledge('know-bot')[0].lastUsedAt).toBe(1300)
+
+    // Tool searchKnowledge DOES touch last_used_at.
+    const toolHits = db.searchKnowledge('know-bot', { kind: 'rule', query: 'Vitest', now: 9000 })
+    expect(toolHits).toHaveLength(1)
+    expect(toolHits[0].lastUsedAt).toBe(9000)
+    expect(db.listKnowledge('know-bot')[0].lastUsedAt).toBe(9000)
+
+    // Unique index (bot_id, kind, name) WHERE name IS NOT NULL is enforced at SQLite level.
+    const verify = openSqliteConnection(dbPath)
+    try {
+      expect(hasColumn(verify, 'bot_knowledge', 'kind')).toBe(true)
+      expect(hasColumn(verify, 'bot_knowledge', 'name')).toBe(true)
+      expect(hasColumn(verify, 'bot_knowledge', 'description')).toBe(true)
+      expect(hasColumn(verify, 'bot_attachments', 'knowledge_id')).toBe(true)
+      const indexes = (
+        verify.prepare("SELECT name FROM sqlite_master WHERE type = 'index'").all() as Array<{ name: string }>
+      ).map((r) => r.name)
+      expect(indexes).toContain('idx_bot_knowledge_bot_kind')
+      expect(indexes).toContain('idx_bot_knowledge_bot_kind_name')
+      expect(indexes).toContain('idx_bot_attachments_knowledge_id')
+
+      verify
+        .prepare(
+          "INSERT INTO bot_knowledge (bot_id, kind, name, description, content, created_at, updated_at) VALUES ('know-bot', 'skill', 'dup-test', 'd1', 'c1', 1, 1)",
+        )
+        .run()
+      expect(() =>
+        verify
+          .prepare(
+            "INSERT INTO bot_knowledge (bot_id, kind, name, description, content, created_at, updated_at) VALUES ('know-bot', 'skill', 'dup-test', 'd2', 'c2', 2, 2)",
+          )
+          .run(),
+      ).toThrow(/UNIQUE/)
+      verify.prepare("DELETE FROM bot_knowledge WHERE name = 'dup-test'").run()
+      verify.exec("INSERT INTO bot_knowledge_fts(bot_knowledge_fts) VALUES('rebuild');")
+    } finally {
+      verify.close()
+    }
+    expect(() => db.verifyFtsIntegrity()).not.toThrow()
+  })
+
+  it('scopes the 500-rule LRU cap strictly to kind=rule so skills neither count toward nor get evicted by pruning', async () => {
+    const dataDir = await makeTempDir('opengit-bot-knowledge-cap-')
+    const db = openBotsDb(path.join(dataDir, 'bots.sqlite'))
+    closeables.push(() => db.close())
+    db.insertBot({
+      id: 'cap-bot',
+      name: 'Cap Bot',
+      createdAt: 1000,
+      updatedAt: 1000,
+      profile: '',
+      model: null,
+      reasoningEffort: null,
+      settings: defaultBotSettings(),
+      piSessionFile: null,
+      greeted: false,
+      lastMessage: null,
+      lastMessageAt: null,
+      unread: 0,
+    })
+
+    // Add 3 skills with very old timestamps (would be evicted first if pruning were not scoped to rules).
+    for (let i = 1; i <= 3; i++) {
+      db.upsertKnowledge('cap-bot', {
+        kind: 'skill',
+        name: `skill-${i}`,
+        description: `Skill ${i} description`,
+        content: `Skill ${i} instructions`,
+        now: 100 + i,
+      })
+    }
+
+    // Add 5 rules with maxRules = 3 -> only 3 rules remain, all 3 skills remain intact.
+    for (let i = 1; i <= 5; i++) {
+      db.addRule('cap-bot', { content: `Rule number ${i}`, now: 1000 + i, maxRules: 3 })
+    }
+    expect(db.listKnowledge('cap-bot', { kind: 'rule' })).toHaveLength(3)
+    expect(db.listKnowledge('cap-bot', { kind: 'skill' })).toHaveLength(3)
+    expect(db.pruneKnowledge('cap-bot', 'skill', 1)).toBe(0)
+    expect(db.listKnowledge('cap-bot', { kind: 'skill' })).toHaveLength(3)
+    expect(() => db.verifyFtsIntegrity()).not.toThrow()
+  })
+
+  it('renders AGENTS.md with rules only (never skills) plus skills guidance bullet, supports saveSkill attachments and cascade delete, and keeps knowledge-linked attachments during unlinked cleanup', async () => {
+    const dataDir = await makeTempDir('opengit-bot-skills-mgr-')
+    const fixtureFile = path.join(dataDir, 'guide.txt')
+    await fs.writeFile(fixtureFile, 'Deploy checklist reference content', 'utf8')
+
+    let writeCount = 0
+    const writeSpy = async (target: string, content: string) => {
+      writeCount++
+      await fs.mkdir(path.dirname(target), { recursive: true })
+      await fs.writeFile(target, content, 'utf8')
+    }
+    const broadcasts: Array<AppEvents['bots:knowledge']> = []
+    const fake = createFakeBackend()
+    const mgr = createBotsApi({
+      backend: fake.backend,
+      dataDir: () => dataDir,
+      writeAgentsMd: writeSpy,
+      extractorBinary: null,
+      emitEvent: (ev, payload) => {
+        if (ev === 'bots:knowledge') broadcasts.push(payload as AppEvents['bots:knowledge'])
+      },
+    })
+    closeables.push(() => mgr.shutdown())
+    await mgr.ready
+
+    const bot = await mgr.api.create({ name: 'SkillsBot', profile: 'Help with releases.' })
+    const agentsMdPath = path.join(dataDir, 'bots', bot.id, 'AGENTS.md')
+    const initialAgentsMd = await fs.readFile(agentsMdPath, 'utf8')
+    expect(initialAgentsMd).toContain('list_skills')
+    expect(initialAgentsMd).toContain('get_skill')
+    expect(initialAgentsMd).toContain('add_skill')
+    expect(initialAgentsMd).toContain('remove_skill')
+
+    const writesBeforeSkill = writeCount
+    const saved = await mgr.api.saveSkill(bot.id, {
+      name: 'deploy-runbook',
+      description: 'How to deploy safely to production',
+      content: '1. Verify CI\n2. Run deploy script',
+      addAttachments: [{ path: fixtureFile }],
+    })
+    expect(saved.kind).toBe('skill')
+    expect(saved.name).toBe('deploy-runbook')
+    // Skill changes broadcast bots:knowledge but MUST NOT rewrite AGENTS.md.
+    expect(writeCount).toBe(writesBeforeSkill)
+    expect(await fs.readFile(agentsMdPath, 'utf8')).not.toContain('deploy-runbook')
+    expect(broadcasts.at(-1)?.items.some((i) => i.id === saved.id && i.kind === 'skill')).toBe(true)
+
+    // Attachment is stored on disk with knowledgeId set and messageId null.
+    const attList = await mgr.api.listAttachments(bot.id)
+    expect(attList.attachments).toHaveLength(1)
+    expect(attList.attachments[0].knowledgeId).toBe(saved.id)
+    expect(attList.attachments[0].messageId).toBeNull()
+    const storedPath = attList.attachments[0].storedPath
+    await expect(fs.stat(storedPath)).resolves.toBeDefined()
+
+    // Duplicate name on new skill (no id) is rejected cleanly.
+    await expect(
+      mgr.api.saveSkill(bot.id, {
+        name: 'deploy-runbook',
+        description: 'Duplicate',
+        content: 'Duplicate',
+      }),
+    ).rejects.toThrow(/already exists/)
+
+    // listKnowledge supports kind filter and FTS query without touching last_used_at.
+    const beforeSearch = (await mgr.api.listKnowledge(bot.id, { kind: 'skill' }))[0]
+    const searched = await mgr.api.listKnowledge(bot.id, { kind: 'skill', query: 'production' })
+    expect(searched.map((i) => i.id)).toEqual([saved.id])
+    expect((await mgr.api.listKnowledge(bot.id, { kind: 'skill' }))[0].lastUsedAt).toBe(beforeSearch.lastUsedAt)
+    expect(await mgr.api.listKnowledge(bot.id, { kind: 'rule', query: 'production' })).toEqual([])
+
+    // Deleting the skill cascades attachment DB/FTS rows and deletes the stored file on disk without rewriting AGENTS.md.
+    expect(await mgr.api.deleteKnowledge(bot.id, saved.id)).toBe(true)
+    expect(writeCount).toBe(writesBeforeSkill)
+    expect((await mgr.api.listAttachments(bot.id)).attachments).toEqual([])
+    await expect(fs.stat(storedPath)).rejects.toThrow()
+    const botActivity = activityLog('bot', bot.id)
+    expect(botActivity.some((e) => e.label === 'User: Add bot skill' && e.ok)).toBe(true)
+    expect(botActivity.some((e) => e.label === 'User: Remove bot skill' && e.ok)).toBe(true)
   })
 })

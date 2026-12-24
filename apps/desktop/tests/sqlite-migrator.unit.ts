@@ -654,15 +654,16 @@ describe('main/db/recovery openManagedDatabase', () => {
 })
 
 describe('bots.sqlite integration with migration framework', () => {
-  it('exports BOTS_MIGRATIONS v1..v11 matching BOTS_SCHEMA_VERSION = 11 and upgrades a real v1 database', async () => {
-    expect(BOTS_SCHEMA_VERSION).toBe(11)
-    expect(BOTS_MIGRATIONS.map((m) => m.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])
+  it('exports BOTS_MIGRATIONS v1..v12 matching BOTS_SCHEMA_VERSION = 12 and upgrades a real v1 database', async () => {
+    expect(BOTS_SCHEMA_VERSION).toBe(12)
+    expect(BOTS_MIGRATIONS.map((m) => m.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])
     expect(BOTS_MIGRATIONS.find((m) => m.version === 6)?.destructive).toBe(true)
     expect(BOTS_MIGRATIONS.find((m) => m.version === 7)?.destructive).toBeUndefined()
     expect(BOTS_MIGRATIONS.find((m) => m.version === 8)?.destructive).toBeUndefined()
     expect(BOTS_MIGRATIONS.find((m) => m.version === 9)?.destructive).toBe(true)
     expect(BOTS_MIGRATIONS.find((m) => m.version === 10)?.destructive).toBeUndefined()
     expect(BOTS_MIGRATIONS.find((m) => m.version === 11)?.destructive).toBeUndefined()
+    expect(BOTS_MIGRATIONS.find((m) => m.version === 12)?.destructive).toBeUndefined()
 
     const dir = await makeTempDir()
     const dbPath = path.join(dir, 'bots.sqlite')
@@ -685,8 +686,8 @@ describe('bots.sqlite integration with migration framework', () => {
     })
     closeables.push(() => db.close())
 
-    expect(db.getSchemaVersion()).toBe(11)
-    expect(appliedSteps).toEqual(['1->2', '2->3', '3->4', '4->5', '5->6', '6->7', '7->8', '8->9', '9->10', '10->11'])
+    expect(db.getSchemaVersion()).toBe(12)
+    expect(appliedSteps).toEqual(['1->2', '2->3', '3->4', '4->5', '5->6', '6->7', '7->8', '8->9', '9->10', '10->11', '11->12'])
     expect(db.listBots()).toHaveLength(1)
     expect(db.getBot('legacy-bot')?.profile).toBe('Old instructions')
     expect(db.getBot('legacy-bot')?.pinned).toBe(false)
@@ -702,6 +703,10 @@ describe('bots.sqlite integration with migration framework', () => {
       expect(hasColumn(check, 'bots', 'pinned')).toBe(true)
       expect(hasColumn(check, 'bots', 'mcp_servers')).toBe(true)
       expect(hasColumn(check, 'bot_attachments', 'stored_path')).toBe(true)
+      expect(hasColumn(check, 'bot_attachments', 'knowledge_id')).toBe(true)
+      expect(hasColumn(check, 'bot_knowledge', 'kind')).toBe(true)
+      expect(hasColumn(check, 'bot_knowledge', 'name')).toBe(true)
+      expect(hasColumn(check, 'bot_knowledge', 'description')).toBe(true)
     } finally {
       check.close()
     }

@@ -62,23 +62,28 @@ describe('SQLite migration framework & recovery E2E', () => {
     await page.getByTestId('bots-panel').waitFor()
     await page.getByTestId('bot-row').filter({ hasText: 'Upgraded Bot' }).waitFor()
 
-    // Confirm on-disk schema was upgraded to v10, access_mode was dropped, instructions was renamed to profile, bot_attachments exists, bot_memory became bot_rules without kind, and pinned was added.
+    // Confirm on-disk schema was upgraded to v12, access_mode was dropped, instructions was renamed to profile, bot_attachments has knowledge_id, bot_memory became bot_knowledge with kind/name/description, pinned and mcp_servers were added.
     const check = openSqliteConnection(dbPath)
     try {
       expect(getUserVersion(check)).toBe(BOTS_SCHEMA_VERSION)
-      expect(BOTS_SCHEMA_VERSION).toBe(11)
+      expect(BOTS_SCHEMA_VERSION).toBe(12)
       expect(hasColumn(check, 'bots', 'access_mode')).toBe(false)
       expect(hasColumn(check, 'bots', 'instructions')).toBe(false)
       expect(hasColumn(check, 'bots', 'profile')).toBe(true)
       expect(hasColumn(check, 'bots', 'pinned')).toBe(true)
       expect(hasColumn(check, 'bots', 'mcp_servers')).toBe(true)
       expect(hasColumn(check, 'bot_attachments', 'stored_path')).toBe(true)
-      expect(hasColumn(check, 'bot_rules', 'content')).toBe(true)
-      expect(hasColumn(check, 'bot_rules', 'kind')).toBe(false)
+      expect(hasColumn(check, 'bot_attachments', 'knowledge_id')).toBe(true)
+      expect(hasColumn(check, 'bot_knowledge', 'content')).toBe(true)
+      expect(hasColumn(check, 'bot_knowledge', 'kind')).toBe(true)
+      expect(hasColumn(check, 'bot_knowledge', 'name')).toBe(true)
+      expect(hasColumn(check, 'bot_knowledge', 'description')).toBe(true)
       const tableNames = (check.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>).map((r) => r.name)
       expect(tableNames).not.toContain('bot_memory')
       expect(tableNames).not.toContain('bot_memory_fts')
-      expect(tableNames).toContain('bot_rules_fts')
+      expect(tableNames).not.toContain('bot_rules')
+      expect(tableNames).not.toContain('bot_rules_fts')
+      expect(tableNames).toContain('bot_knowledge_fts')
       const row = check.prepare('SELECT profile FROM bots WHERE id = ?').get('upgraded-bot-112233') as { profile?: string } | undefined
       expect(row?.profile).toBe('Migrated from v1.')
     } finally {
@@ -99,6 +104,8 @@ describe('SQLite migration framework & recovery E2E', () => {
       expect(activityEntries.value.some((e) => e.label === 'Database migration' && e.detail.includes('bots v7 → v8'))).toBe(true)
       expect(activityEntries.value.some((e) => e.label === 'Database migration' && e.detail.includes('bots v8 → v9'))).toBe(true)
       expect(activityEntries.value.some((e) => e.label === 'Database migration' && e.detail.includes('bots v9 → v10'))).toBe(true)
+      expect(activityEntries.value.some((e) => e.label === 'Database migration' && e.detail.includes('bots v10 → v11'))).toBe(true)
+      expect(activityEntries.value.some((e) => e.label === 'Database migration' && e.detail.includes('bots v11 → v12'))).toBe(true)
     }
   })
 

@@ -175,8 +175,8 @@ thinking & tool calls** toggle in the bot header and menu reveals the full persi
 thinking blocks and tool-call chips independently of Agent Chat's minimal view.
 Each profile stores bot metadata,
 per-bot trace-visibility settings, transcripts, external-content FTS5 search indexes,
-and saved rules in `bots.sqlite` (WAL mode, cascading `bot_messages` and
-`bot_rules`) alongside per-bot home folders under `bots/<botId>/{AGENTS.md, chat-history.jsonl}` (no `pi/` directory).
+and per-bot knowledge (rules and skills) in `bots.sqlite` (WAL mode, cascading `bot_messages`,
+`bot_knowledge`, and `bot_attachments`) alongside per-bot home folders under `bots/<botId>/{AGENTS.md, chat-history.jsonl}` (no `pi/` directory).
 `AGENTS.md` is atomically generated from SQLite on create and update (write-first
 so a failed write aborts the update), serving as the bot's sole instruction
 source (loaded home-only with no ancestor/global discovery) with its identity
@@ -196,12 +196,18 @@ SQLite history intact; SQLite FTS5 BM25 retrieval tools
 (`bot_search_history`, `bot_read_message`) run without prompting
 to recover pre-compaction messages and tool outputs (excluding thinking); and
 agent-driven rule tools (`add_rule` with upsert deduplication and
-500-entry LRU pruning, `list_rules` with `#id` output, and bot-scoped
+500-entry LRU pruning scoped to rules, `list_rules` with `#id` output, and bot-scoped
 `remove_rule`) render saved rules in stable `updated_at DESC, id DESC` order
 (capped at 50 items and 4,000 tokens with a truncation note) into each bot's
 `AGENTS.md` `## Rules` section and refresh the file best-effort on rule
-changes, while users can inspect and remove saved rules from the Bots pane
-**Rules** panel. Bot tools run on a formal tool registry
+changes, while on-demand skill tools (`list_skills`, `get_skill` with attachment
+manifest, `add_skill` with Agent Skills slug/description/content validation and
+upsert-by-name, and `remove_skill`, audited in the activity log) store reusable
+skills (never listed in `AGENTS.md`, which carries only a short discovery
+bullet) with optional skill-owned attachments (`bot_attachments.knowledge_id`
+with cascade file cleanup); users can search, filter (`All · Rules · Skills`),
+author/edit skills with attachments, jump to bot-created source messages, and
+remove items from the unified Bots pane **Knowledge** panel. Bot tools run on a formal tool registry
 (`BotToolRegistry`) with permission categories (`sandbox`, `retrieval`,
 `communication`, `opengit-read`, `opengit-action`, `agent-management`), default
 approval policies, shared `BotToolContext` (`{ botId, profileIdentity, emit,
@@ -247,7 +253,9 @@ pinned and unpinned groups, while sub-bots remain non-pinnable). Covered by `app
 against stand-in AI endpoints), `apps/desktop/tests/bots-opengit-tools.e2e.ts`
 (3 tests, against a throwaway repository with stand-in AI and GitHub API
 endpoints), `apps/desktop/tests/bots-sub-bots.e2e.ts` (3 tests, against
-stand-in AI endpoints), `apps/desktop/tests/bots-pin.e2e.ts` (1 test), `apps/desktop/tests/bots.unit.ts`,
+stand-in AI endpoints), `apps/desktop/tests/bots-rules.e2e.ts` (Knowledge panel,
+rules regression, skills authoring/attachments, and `list_skills` → `get_skill`
+stand-in model flow), `apps/desktop/tests/bots-pin.e2e.ts` (1 test), `apps/desktop/tests/bots.unit.ts`,
 `apps/desktop/tests/bot-tool-platform.unit.ts`,
 `apps/desktop/tests/bot-communication.unit.ts`,
 `apps/desktop/tests/bot-sub-bots.unit.ts`,

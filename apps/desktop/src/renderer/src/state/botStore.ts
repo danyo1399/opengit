@@ -17,11 +17,12 @@ import {
   sortBotSummariesForList,
   type BotAttachmentRecord,
   type BotDetail,
-  type BotRuleItem,
+  type BotKnowledgeItem,
   type BotSummary,
   type BotsDatabaseDegradedInfo,
   type CreateBotInput,
   type MessageQuote,
+  type SaveBotSkillInput,
   type UpdateBotInput,
 } from '@shared/bots'
 import { clampReasoningEffort, DEFAULT_AI_REASONING_EFFORT, modelReasoningLevels } from '@shared/settings'
@@ -56,10 +57,10 @@ export interface BotStoreState {
   attachmentsByBot: Record<string, BotAttachmentRecord[]>
   /** Tracks which bots have loaded attachment metadata at least once. */
   attachmentsLoadedByBot: Record<string, boolean>
-  /** Saved rules keyed by `botId`. */
-  rulesByBot: Record<string, BotRuleItem[]>
-  /** Tracks which bots have loaded rules at least once. */
-  rulesLoadedByBot: Record<string, boolean>
+  /** Saved knowledge entries (rules and skills) keyed by `botId`. */
+  knowledgeByBot: Record<string, BotKnowledgeItem[]>
+  /** Tracks which bots have loaded knowledge at least once. */
+  knowledgeLoadedByBot: Record<string, boolean>
 
   hydrate: () => Promise<void>
   togglePane: (open?: boolean) => void
@@ -83,9 +84,10 @@ export interface BotStoreState {
   loadBotAttachments: (botId: string) => Promise<BotAttachmentRecord[]>
   syncBotAttachments: (payload: { botId: string; attachments: BotAttachmentRecord[]; totalSizeBytes?: number }) => void
   deleteBotAttachment: (botId: string, attachmentId: string) => Promise<boolean>
-  loadBotRules: (botId: string) => Promise<BotRuleItem[]>
-  syncBotRules: (payload: { botId: string; rules: BotRuleItem[] }) => void
-  deleteBotRule: (botId: string, ruleId: number) => Promise<boolean>
+  loadBotKnowledge: (botId: string) => Promise<BotKnowledgeItem[]>
+  syncBotKnowledge: (payload: { botId: string; items: BotKnowledgeItem[] }) => void
+  saveBotSkill: (botId: string, input: SaveBotSkillInput) => Promise<BotKnowledgeItem>
+  deleteBotKnowledge: (botId: string, id: number) => Promise<boolean>
   abortBot: (botId: string) => Promise<void>
   compactBot: (botId: string, customInstructions?: string) => Promise<boolean>
   setBotModel: (botId: string, model: AiModelRef | null) => Promise<void>
@@ -116,8 +118,8 @@ const INITIAL_STATE = {
   drafts: {} as Record<string, string>,
   attachmentsByBot: {} as Record<string, BotAttachmentRecord[]>,
   attachmentsLoadedByBot: {} as Record<string, boolean>,
-  rulesByBot: {} as Record<string, BotRuleItem[]>,
-  rulesLoadedByBot: {} as Record<string, boolean>,
+  knowledgeByBot: {} as Record<string, BotKnowledgeItem[]>,
+  knowledgeLoadedByBot: {} as Record<string, boolean>,
 }
 
 export const useBots = create<BotStoreState>()((set, get) => {
@@ -151,12 +153,25 @@ export const useBots = create<BotStoreState>()((set, get) => {
               attachmentsLoadedByBot: { ...state.attachmentsLoadedByBot, [detail.bot.id]: true },
             }
           : {}),
-        ...(detail.rules !== undefined
+        ...(detail.knowledge !== undefined
           ? {
-              rulesByBot: { ...state.rulesByBot, [detail.bot.id]: detail.rules },
-              rulesLoadedByBot: { ...state.rulesLoadedByBot, [detail.bot.id]: true },
+              knowledgeByBot: { ...state.knowledgeByBot, [detail.bot.id]: detail.knowledge },
+              knowledgeLoadedByBot: { ...state.knowledgeLoadedByBot, [detail.bot.id]: true },
             }
-          : {}),
+          : detail.rules !== undefined
+            ? {
+                knowledgeByBot: {
+                  ...state.knowledgeByBot,
+                  [detail.bot.id]: detail.rules.map((rule) => ({
+                    ...rule,
+                    kind: 'rule' as const,
+                    name: null,
+                    description: null,
+                  })),
+                },
+                knowledgeLoadedByBot: { ...state.knowledgeLoadedByBot, [detail.bot.id]: true },
+              }
+            : {}),
         error: null,
       }
     })
@@ -308,8 +323,8 @@ export const useBots = create<BotStoreState>()((set, get) => {
         const drafts = { ...state.drafts }
         const attachmentsByBot = { ...state.attachmentsByBot }
         const attachmentsLoadedByBot = { ...state.attachmentsLoadedByBot }
-        const rulesByBot = { ...state.rulesByBot }
-        const rulesLoadedByBot = { ...state.rulesLoadedByBot }
+        const knowledgeByBot = { ...state.knowledgeByBot }
+        const knowledgeLoadedByBot = { ...state.knowledgeLoadedByBot }
         delete transcripts[botId]
         delete botModels[botId]
         delete botReasoningEfforts[botId]
@@ -317,8 +332,8 @@ export const useBots = create<BotStoreState>()((set, get) => {
         delete drafts[botId]
         delete attachmentsByBot[botId]
         delete attachmentsLoadedByBot[botId]
-        delete rulesByBot[botId]
-        delete rulesLoadedByBot[botId]
+        delete knowledgeByBot[botId]
+        delete knowledgeLoadedByBot[botId]
         return {
           bots: state.bots.filter((bot) => bot.id !== botId),
           transcripts,
@@ -328,8 +343,8 @@ export const useBots = create<BotStoreState>()((set, get) => {
           drafts,
           attachmentsByBot,
           attachmentsLoadedByBot,
-          rulesByBot,
-          rulesLoadedByBot,
+          knowledgeByBot,
+          knowledgeLoadedByBot,
           activeBotId: state.activeBotId === botId ? null : state.activeBotId,
         }
       })
@@ -420,41 +435,54 @@ export const useBots = create<BotStoreState>()((set, get) => {
       }
     },
 
-    loadBotRules: async (botId) => {
+    loadBotKnowledge: async (botId) => {
       try {
-        const rules = await api.bots.listRules(botId)
+        const items = await api.bots.listKnowledge(botId)
         set((state) => ({
-          rulesByBot: { ...state.rulesByBot, [botId]: rules },
-          rulesLoadedByBot: { ...state.rulesLoadedByBot, [botId]: true },
+          knowledgeByBot: { ...state.knowledgeByBot, [botId]: items },
+          knowledgeLoadedByBot: { ...state.knowledgeLoadedByBot, [botId]: true },
         }))
-        return rules
+        return items
       } catch (cause) {
-        toast('error', 'Could not load rules', errorMessage(cause))
-        return get().rulesByBot[botId] ?? []
+        toast('error', 'Could not load knowledge', errorMessage(cause))
+        return get().knowledgeByBot[botId] ?? []
       }
     },
 
-    syncBotRules: ({ botId, rules }) => {
+    syncBotKnowledge: ({ botId, items }) => {
       set((state) => ({
-        rulesByBot: { ...state.rulesByBot, [botId]: rules },
-        rulesLoadedByBot: { ...state.rulesLoadedByBot, [botId]: true },
+        knowledgeByBot: { ...state.knowledgeByBot, [botId]: items },
+        knowledgeLoadedByBot: { ...state.knowledgeLoadedByBot, [botId]: true },
       }))
     },
 
-    deleteBotRule: async (botId, ruleId) => {
+    saveBotSkill: async (botId, input) => {
+      const saved = await api.bots.saveSkill(botId, input)
+      set((state) => {
+        const existing = state.knowledgeByBot[botId] ?? []
+        const rest = existing.filter((item) => item.id !== saved.id)
+        return {
+          knowledgeByBot: { ...state.knowledgeByBot, [botId]: [saved, ...rest] },
+          knowledgeLoadedByBot: { ...state.knowledgeLoadedByBot, [botId]: true },
+        }
+      })
+      return saved
+    },
+
+    deleteBotKnowledge: async (botId, id) => {
       try {
-        const deleted = await api.bots.deleteRule(botId, ruleId)
+        const deleted = await api.bots.deleteKnowledge(botId, id)
         if (deleted) {
           set((state) => ({
-            rulesByBot: {
-              ...state.rulesByBot,
-              [botId]: (state.rulesByBot[botId] ?? []).filter((item) => item.id !== ruleId),
+            knowledgeByBot: {
+              ...state.knowledgeByBot,
+              [botId]: (state.knowledgeByBot[botId] ?? []).filter((item) => item.id !== id),
             },
           }))
         }
         return deleted
       } catch (cause) {
-        toast('error', 'Could not remove rule', errorMessage(cause))
+        toast('error', 'Could not remove knowledge item', errorMessage(cause))
         return false
       }
     },

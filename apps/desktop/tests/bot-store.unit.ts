@@ -21,6 +21,9 @@ const botsApiMock = {
   listAttachments: vi.fn(),
   getAttachment: vi.fn(),
   deleteAttachment: vi.fn(),
+  listKnowledge: vi.fn(),
+  saveSkill: vi.fn(),
+  deleteKnowledge: vi.fn(),
   listRules: vi.fn(),
   deleteRule: vi.fn(),
 }
@@ -298,16 +301,31 @@ describe('botStore', () => {
     expect(transcript.items.at(-1)).toMatchObject({ kind: 'user', id: '20', text: 'Steer me' })
   })
 
-  it('loads, adopts on open, syncs, deletes, and cleans up bot rules', async () => {
+  it('loads, adopts on open, syncs, saves skills, deletes, and cleans up bot knowledge', async () => {
     const bot = makeBot()
     const rule = {
       id: 7,
       botId: bot.id,
+      kind: 'rule' as const,
+      name: null,
+      description: null,
       content: 'Prefer pnpm over npm',
       sourceMessageId: 12,
       createdAt: 1000,
       updatedAt: 2000,
       lastUsedAt: 3000,
+    }
+    const skill = {
+      id: 9,
+      botId: bot.id,
+      kind: 'skill' as const,
+      name: 'release-checklist',
+      description: 'Steps to cut a release',
+      content: '1. Bump version\n2. Tag release',
+      sourceMessageId: null,
+      createdAt: 2500,
+      updatedAt: 2600,
+      lastUsedAt: 2600,
     }
     botsApiMock.open.mockResolvedValueOnce({
       bot,
@@ -315,30 +333,41 @@ describe('botStore', () => {
       model: MODEL,
       reasoningEffort: 'medium',
       models: [MODEL],
-      rules: [rule],
+      knowledge: [rule],
     })
     await useBots.getState().openBot(bot.id)
-    expect(useBots.getState().rulesByBot[bot.id]).toEqual([rule])
-    expect(useBots.getState().rulesLoadedByBot[bot.id]).toBe(true)
+    expect(useBots.getState().knowledgeByBot[bot.id]).toEqual([rule])
+    expect(useBots.getState().knowledgeLoadedByBot[bot.id]).toBe(true)
 
-    const updated = { ...rule, id: 8, content: 'Use TypeScript strict mode' }
-    botsApiMock.listRules.mockResolvedValueOnce([updated, rule])
-    expect(await useBots.getState().loadBotRules(bot.id)).toEqual([updated, rule])
-    expect(useBots.getState().rulesByBot[bot.id]).toEqual([updated, rule])
+    botsApiMock.listKnowledge.mockResolvedValueOnce([skill, rule])
+    expect(await useBots.getState().loadBotKnowledge(bot.id)).toEqual([skill, rule])
+    expect(useBots.getState().knowledgeByBot[bot.id]).toEqual([skill, rule])
 
-    useBots.getState().syncBotRules({ botId: bot.id, rules: [rule] })
-    expect(useBots.getState().rulesByBot[bot.id]).toEqual([rule])
+    const editedSkill = { ...skill, description: 'Updated release steps' }
+    botsApiMock.saveSkill.mockResolvedValueOnce(editedSkill)
+    expect(
+      await useBots.getState().saveBotSkill(bot.id, {
+        id: skill.id,
+        name: skill.name!,
+        description: editedSkill.description!,
+        content: skill.content,
+      }),
+    ).toEqual(editedSkill)
+    expect(useBots.getState().knowledgeByBot[bot.id]?.[0]).toEqual(editedSkill)
 
-    botsApiMock.deleteRule.mockResolvedValueOnce(true)
-    expect(await useBots.getState().deleteBotRule(bot.id, rule.id)).toBe(true)
-    expect(botsApiMock.deleteRule).toHaveBeenCalledWith(bot.id, rule.id)
-    expect(useBots.getState().rulesByBot[bot.id]).toEqual([])
+    useBots.getState().syncBotKnowledge({ botId: bot.id, items: [rule] })
+    expect(useBots.getState().knowledgeByBot[bot.id]).toEqual([rule])
 
-    useBots.getState().syncBotRules({ botId: bot.id, rules: [rule] })
+    botsApiMock.deleteKnowledge.mockResolvedValueOnce(true)
+    expect(await useBots.getState().deleteBotKnowledge(bot.id, rule.id)).toBe(true)
+    expect(botsApiMock.deleteKnowledge).toHaveBeenCalledWith(bot.id, rule.id)
+    expect(useBots.getState().knowledgeByBot[bot.id]).toEqual([])
+
+    useBots.getState().syncBotKnowledge({ botId: bot.id, items: [rule] })
     botsApiMock.delete.mockResolvedValueOnce(undefined)
     await useBots.getState().deleteBot(bot.id)
-    expect(useBots.getState().rulesByBot[bot.id]).toBeUndefined()
-    expect(useBots.getState().rulesLoadedByBot[bot.id]).toBeUndefined()
+    expect(useBots.getState().knowledgeByBot[bot.id]).toBeUndefined()
+    expect(useBots.getState().knowledgeLoadedByBot[bot.id]).toBeUndefined()
   })
 
   it('pins and unpins top-level bots via api.bots.setPinned, reorders list, keeps pinned above new bots, and surfaces errors', async () => {

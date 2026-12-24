@@ -68,11 +68,13 @@ const EMPTY_ATTACHMENTS: BotAttachmentRecord[] = []
 function AttachmentRow({
   botId,
   record,
+  skillName,
   onJumpToMessage,
   onPreviewImage,
 }: {
   botId: string
   record: BotAttachmentRecord
+  skillName?: string | null
   onJumpToMessage: (messageId: number) => void
   onPreviewImage: (item: ImagePreviewItem) => void
 }) {
@@ -176,6 +178,15 @@ function AttachmentRow({
             <span className="og-bots__att-name" title={record.originalName}>
               {record.originalName}
             </span>
+            {record.knowledgeId !== null && record.knowledgeId !== undefined && (
+              <span
+                className="og-bots__att-skill-badge"
+                data-testid="bot-attachment-skill-badge"
+                title={`Attached to skill ${skillName ?? `#${record.knowledgeId}`}`}
+              >
+                Skill: {skillName ?? `#${record.knowledgeId}`}
+              </span>
+            )}
             <span
               className={cx('og-bots__att-status', `og-bots__att-status--${record.extractionStatus}`)}
               data-testid="bot-attachment-status"
@@ -269,6 +280,10 @@ export function BotAttachmentsView({
 }) {
   const attachments = useBots((state) => state.attachmentsByBot[bot.id] ?? EMPTY_ATTACHMENTS)
   const loaded = useBots((state) => Boolean(state.attachmentsLoadedByBot[bot.id]))
+  const knowledge = useBots((state) => state.knowledgeByBot[bot.id])
+  const skillNameById = new Map(
+    (knowledge ?? []).filter((item) => item.kind === 'skill' && item.name).map((item) => [item.id, item.name!]),
+  )
 
   useEffect(() => {
     void useBots.getState().loadBotAttachments(bot.id)
@@ -312,6 +327,7 @@ export function BotAttachmentsView({
                 key={record.id}
                 botId={bot.id}
                 record={record}
+                skillName={record.knowledgeId != null ? skillNameById.get(record.knowledgeId) ?? null : null}
                 onJumpToMessage={onJumpToMessage}
                 onPreviewImage={onPreviewImage}
               />

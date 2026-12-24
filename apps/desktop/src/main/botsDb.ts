@@ -5,7 +5,7 @@
  * `PRAGMA foreign_keys = ON`, falling back to `better-sqlite3` if `node:sqlite`
  * is unavailable in the host runtime.
  *
- * Maintains external-content FTS5 indexes (`bot_messages_fts`, `bot_rules_fts`, and `bot_attachments_fts`)
+ * Maintains external-content FTS5 indexes (`bot_messages_fts`, `bot_knowledge_fts`, and `bot_attachments_fts`)
  * directly in the application write paths without SQLite triggers.
  */
 import { mkdirSync } from 'node:fs'
@@ -23,15 +23,22 @@ import {
 } from '../shared/agentChat'
 import {
   BOT_RULE_MAX_PER_BOT,
+  isValidBotKnowledgeKind,
+  normalizeSkillNameKey,
   parseBotSettingsJson,
   parseMessageChain,
   parseMessageOrigin,
   parseMessageQuote,
   serializeBotSettingsJson,
+  skillContentError,
+  skillDescriptionError,
+  skillNameError,
   type BotAttachmentExtractionStatus,
   type BotAttachmentKind,
   type BotAttachmentRecord,
   type BotAttachmentSearchHit,
+  type BotKnowledgeItem,
+  type BotKnowledgeKind,
   type BotRuleItem,
   type BotSettings,
 } from '../shared/bots'
@@ -108,6 +115,26 @@ export interface BotReadableMessage {
   }
 }
 
+export interface UpsertKnowledgeInput {
+  kind: BotKnowledgeKind
+  id?: number
+  name?: string | null
+  description?: string | null
+  content: string
+  sourceMessageId?: number | null
+  now?: number
+  /** Cap applied only when `kind === 'rule'` (defaults to `BOT_RULE_MAX_PER_BOT`). */
+  maxRules?: number
+  /** When true and `id` is omitted for a skill, throw instead of updating an existing skill with the same normalized name. */
+  rejectDuplicateName?: boolean
+}
+
+export interface UpsertKnowledgeResult {
+  item: BotKnowledgeItem
+  updated: boolean
+  pruned: number
+}
+
 export interface AddRuleInput {
   content: string
   sourceMessageId?: number | null
@@ -128,7 +155,7 @@ export interface BotToolApprovalRecord {
   updatedAt: number
 }
 
-export const BOTS_SCHEMA_VERSION = 11
+export const BOTS_SCHEMA_VERSION = 12
 
 function parseModelJson(raw: unknown): AiModelRef | null {
   if (typeof raw !== 'string' || !raw.trim()) return null
@@ -199,16 +226,32 @@ function rowToMessageRow(row: Record<string, unknown>): BotMessageRow {
   }
 }
 
-function rowToRuleItem(row: Record<string, unknown>): BotRuleItem {
+function rowToKnowledgeItem(row: Record<string, unknown>): BotKnowledgeItem {
+  const kind: BotKnowledgeKind = row.kind === 'skill' ? 'skill' : 'rule'
   return {
     id: Number(row.id),
     botId: String(row.bot_id),
+    kind,
+    name: typeof row.name === 'string' && row.name.trim() ? row.name : null,
+    description: typeof row.description === 'string' && row.description.trim() ? row.description : null,
     content: String(row.content ?? ''),
     sourceMessageId:
       row.source_message_id === null || row.source_message_id === undefined ? null : Number(row.source_message_id),
     createdAt: Number(row.created_at),
     updatedAt: Number(row.updated_at),
     lastUsedAt: row.last_used_at === null || row.last_used_at === undefined ? null : Number(row.last_used_at),
+  }
+}
+
+function knowledgeToRuleItem(item: BotKnowledgeItem): BotRuleItem {
+  return {
+    id: item.id,
+    botId: item.botId,
+    content: item.content,
+    sourceMessageId: item.sourceMessageId,
+    createdAt: item.createdAt,
+    updatedAt: item.updatedAt,
+    lastUsedAt: item.lastUsedAt,
   }
 }
 
@@ -254,6 +297,7 @@ function rowToAttachmentRecord(row: Record<string, unknown>): BotAttachmentRecor
     id: String(row.id),
     botId: String(row.bot_id),
     messageId: row.message_id === null || row.message_id === undefined ? null : Number(row.message_id),
+    knowledgeId: row.knowledge_id === null || row.knowledge_id === undefined ? null : Number(row.knowledge_id),
     storedName: String(row.stored_name ?? ''),
     storedPath: String(row.stored_path ?? ''),
     originalPath: typeof row.original_path === 'string' && row.original_path.trim() ? row.original_path : null,
@@ -478,6 +522,22 @@ export interface BotsDb {
     options: { query: string; limit?: number; beforeMessageId?: number; afterMessageId?: number },
   ): BotMessageSearchHit[]
   readMessage(botId: string, messageId: number): BotReadableMessage | null
+  listKnowledge(
+    botId: string,
+    options?: { kind?: BotKnowledgeKind; query?: string; limit?: number },
+  ): BotKnowledgeItem[]
+  listKnowledgeForAgentsMd(botId: string): BotKnowledgeItem[]
+  getKnowledge(
+    botId: string,
+    options: { id?: number; name?: string; kind?: BotKnowledgeKind; touch?: boolean; now?: number },
+  ): BotKnowledgeItem | null
+  upsertKnowledge(botId: string, input: UpsertKnowledgeInput): UpsertKnowledgeResult
+  searchKnowledge(
+    botId: string,
+    options?: { kind?: BotKnowledgeKind; query?: string; limit?: number; now?: number; touch?: boolean },
+  ): BotKnowledgeItem[]
+  deleteKnowledge(botId: string, id: number, kind?: BotKnowledgeKind): BotKnowledgeItem | null
+  pruneKnowledge(botId: string, kind: BotKnowledgeKind, maxItems?: number): number
   addRule(botId: string, input: AddRuleInput): AddRuleResult
   searchRules(
     botId: string,
@@ -495,6 +555,8 @@ export interface BotsDb {
   nextAttachmentSeq(botId: string): number
   insertAttachment(input: BotAttachmentRecord): BotAttachmentRecord
   linkAttachmentsToMessage(botId: string, attachmentIds: readonly string[], messageId: number): void
+  linkAttachmentsToKnowledge(botId: string, attachmentIds: readonly string[], knowledgeId: number): void
+  listAttachmentsByKnowledge(botId: string, knowledgeId: number): BotAttachmentRecord[]
   updateAttachmentExtraction(
     botId: string,
     attachmentId: string,
@@ -783,22 +845,77 @@ export const BOTS_MIGRATIONS: readonly Migration[] = [
       }
     },
   },
+  {
+    version: 12,
+    description:
+      'Generalize bot_rules into bot_knowledge (kind/name/description), rebuild bot_knowledge_fts, and add bot_attachments.knowledge_id',
+    up({ db }) {
+      db.exec('DROP TABLE IF EXISTS bot_rules_fts;')
+      db.exec('DROP INDEX IF EXISTS idx_bot_rules_bot;')
+      const hasOldTable = Boolean(
+        db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bot_rules'").get(),
+      )
+      const hasNewTable = Boolean(
+        db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bot_knowledge'").get(),
+      )
+      if (hasOldTable && !hasNewTable) {
+        db.exec('ALTER TABLE bot_rules RENAME TO bot_knowledge;')
+      }
+      if (!hasColumn(db, 'bot_knowledge', 'kind')) {
+        db.exec("ALTER TABLE bot_knowledge ADD COLUMN kind TEXT NOT NULL DEFAULT 'rule';")
+      }
+      if (!hasColumn(db, 'bot_knowledge', 'name')) {
+        db.exec('ALTER TABLE bot_knowledge ADD COLUMN name TEXT;')
+      }
+      if (!hasColumn(db, 'bot_knowledge', 'description')) {
+        db.exec('ALTER TABLE bot_knowledge ADD COLUMN description TEXT;')
+      }
+      db.exec("UPDATE bot_knowledge SET kind = 'rule' WHERE kind IS NULL OR kind = '';")
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_bot_knowledge_bot_kind ON bot_knowledge(bot_id, kind);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_bot_knowledge_bot_kind_name
+          ON bot_knowledge(bot_id, kind, name) WHERE name IS NOT NULL;
+        CREATE VIRTUAL TABLE IF NOT EXISTS bot_knowledge_fts USING fts5(
+          content,
+          name,
+          description,
+          content='bot_knowledge',
+          content_rowid='id',
+          tokenize='unicode61'
+        );
+        INSERT INTO bot_knowledge_fts(bot_knowledge_fts) VALUES('rebuild');
+      `)
+      if (!hasColumn(db, 'bot_attachments', 'knowledge_id')) {
+        db.exec(
+          'ALTER TABLE bot_attachments ADD COLUMN knowledge_id INTEGER REFERENCES bot_knowledge(id) ON DELETE CASCADE;',
+        )
+      }
+      db.exec('CREATE INDEX IF NOT EXISTS idx_bot_attachments_knowledge_id ON bot_attachments(knowledge_id);')
+    },
+  },
 ]
 
 /** Verify external-content FTS5 indexes are internally consistent. */
 export function verifyBotsFtsIntegrity(db: SqliteDatabase): void {
   db.exec("INSERT INTO bot_messages_fts(bot_messages_fts) VALUES('integrity-check');")
-  const hasRulesFts = db
-    .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bot_rules_fts'")
+  const hasKnowledgeFts = db
+    .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bot_knowledge_fts'")
     .get()
-  if (hasRulesFts) {
-    db.exec("INSERT INTO bot_rules_fts(bot_rules_fts) VALUES('integrity-check');")
+  if (hasKnowledgeFts) {
+    db.exec("INSERT INTO bot_knowledge_fts(bot_knowledge_fts) VALUES('integrity-check');")
   } else {
-    const hasMemoryFts = db
-      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bot_memory_fts'")
+    const hasRulesFts = db
+      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bot_rules_fts'")
       .get()
-    if (hasMemoryFts) {
-      db.exec("INSERT INTO bot_memory_fts(bot_memory_fts) VALUES('integrity-check');")
+    if (hasRulesFts) {
+      db.exec("INSERT INTO bot_rules_fts(bot_rules_fts) VALUES('integrity-check');")
+    } else {
+      const hasMemoryFts = db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bot_memory_fts'")
+        .get()
+      if (hasMemoryFts) {
+        db.exec("INSERT INTO bot_memory_fts(bot_memory_fts) VALUES('integrity-check');")
+      }
     }
   }
   const hasAttachmentsFts = db
@@ -876,37 +993,52 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
     "INSERT INTO bot_messages_fts(bot_messages_fts, rowid, search_text) VALUES ('delete', ?, ?)",
   )
 
-  const stmtListRules = db.prepare(
-    'SELECT id, bot_id, content, source_message_id, created_at, updated_at, last_used_at FROM bot_rules WHERE bot_id = ? ORDER BY COALESCE(last_used_at, updated_at) DESC, updated_at DESC, id DESC',
+  const stmtListKnowledgeAll = db.prepare(
+    'SELECT id, bot_id, kind, name, description, content, source_message_id, created_at, updated_at, last_used_at FROM bot_knowledge WHERE bot_id = ? ORDER BY COALESCE(last_used_at, updated_at) DESC, updated_at DESC, id DESC',
   )
-  const stmtListRecentRules = db.prepare(
-    'SELECT id, bot_id, content, source_message_id, created_at, updated_at, last_used_at FROM bot_rules WHERE bot_id = ? ORDER BY COALESCE(last_used_at, updated_at) DESC, updated_at DESC, id DESC LIMIT ?',
+  const stmtListKnowledgeByKind = db.prepare(
+    'SELECT id, bot_id, kind, name, description, content, source_message_id, created_at, updated_at, last_used_at FROM bot_knowledge WHERE bot_id = ? AND kind = ? ORDER BY COALESCE(last_used_at, updated_at) DESC, updated_at DESC, id DESC',
   )
-  const stmtListRulesForAgentsMd = db.prepare(
-    'SELECT id, bot_id, content, source_message_id, created_at, updated_at, last_used_at FROM bot_rules WHERE bot_id = ? ORDER BY updated_at DESC, id DESC',
+  const stmtListRecentKnowledgeAll = db.prepare(
+    'SELECT id, bot_id, kind, name, description, content, source_message_id, created_at, updated_at, last_used_at FROM bot_knowledge WHERE bot_id = ? ORDER BY COALESCE(last_used_at, updated_at) DESC, updated_at DESC, id DESC LIMIT ?',
   )
-  const stmtGetRuleForBot = db.prepare(
-    'SELECT id, bot_id, content, source_message_id, created_at, updated_at, last_used_at FROM bot_rules WHERE id = ? AND bot_id = ?',
+  const stmtListRecentKnowledgeByKind = db.prepare(
+    'SELECT id, bot_id, kind, name, description, content, source_message_id, created_at, updated_at, last_used_at FROM bot_knowledge WHERE bot_id = ? AND kind = ? ORDER BY COALESCE(last_used_at, updated_at) DESC, updated_at DESC, id DESC LIMIT ?',
   )
-  const stmtInsertRule = db.prepare(`
-    INSERT INTO bot_rules (bot_id, content, source_message_id, created_at, updated_at, last_used_at)
-    VALUES (?, ?, ?, ?, ?, ?)
+  const stmtListKnowledgeForAgentsMd = db.prepare(
+    "SELECT id, bot_id, kind, name, description, content, source_message_id, created_at, updated_at, last_used_at FROM bot_knowledge WHERE bot_id = ? AND kind = 'rule' ORDER BY updated_at DESC, id DESC",
+  )
+  const stmtGetKnowledgeForBot = db.prepare(
+    'SELECT id, bot_id, kind, name, description, content, source_message_id, created_at, updated_at, last_used_at FROM bot_knowledge WHERE id = ? AND bot_id = ?',
+  )
+  const stmtGetKnowledgeForBotAndKind = db.prepare(
+    'SELECT id, bot_id, kind, name, description, content, source_message_id, created_at, updated_at, last_used_at FROM bot_knowledge WHERE id = ? AND bot_id = ? AND kind = ?',
+  )
+  const stmtInsertKnowledge = db.prepare(`
+    INSERT INTO bot_knowledge (bot_id, kind, name, description, content, source_message_id, created_at, updated_at, last_used_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
   `)
-  const stmtUpdateRule = db.prepare(`
-    UPDATE bot_rules
-    SET content = ?, source_message_id = ?, updated_at = ?, last_used_at = ?
+  const stmtUpdateKnowledge = db.prepare(`
+    UPDATE bot_knowledge
+    SET name = ?, description = ?, content = ?, source_message_id = ?, updated_at = ?, last_used_at = ?
     WHERE id = ?
   `)
-  const stmtTouchRule = db.prepare('UPDATE bot_rules SET last_used_at = ? WHERE id = ?')
-  const stmtCountRules = db.prepare('SELECT COUNT(*) AS count FROM bot_rules WHERE bot_id = ?')
-  const stmtOldestRules = db.prepare(
-    'SELECT id, content FROM bot_rules WHERE bot_id = ? ORDER BY COALESCE(last_used_at, created_at) ASC, updated_at ASC, id ASC LIMIT ?',
+  const stmtTouchKnowledge = db.prepare('UPDATE bot_knowledge SET last_used_at = ? WHERE id = ?')
+  const stmtCountKnowledgeByKind = db.prepare(
+    'SELECT COUNT(*) AS count FROM bot_knowledge WHERE bot_id = ? AND kind = ?',
   )
-  const stmtDeleteRuleById = db.prepare('DELETE FROM bot_rules WHERE id = ?')
-  const stmtListRulesForDelete = db.prepare('SELECT id, content FROM bot_rules WHERE bot_id = ?')
-  const stmtFtsInsertRule = db.prepare('INSERT INTO bot_rules_fts(rowid, content) VALUES (?, ?)')
-  const stmtFtsDeleteRule = db.prepare(
-    "INSERT INTO bot_rules_fts(bot_rules_fts, rowid, content) VALUES ('delete', ?, ?)",
+  const stmtOldestKnowledgeByKind = db.prepare(
+    'SELECT id, content, name, description FROM bot_knowledge WHERE bot_id = ? AND kind = ? ORDER BY COALESCE(last_used_at, created_at) ASC, updated_at ASC, id ASC LIMIT ?',
+  )
+  const stmtDeleteKnowledgeById = db.prepare('DELETE FROM bot_knowledge WHERE id = ?')
+  const stmtListKnowledgeForDelete = db.prepare(
+    'SELECT id, content, name, description FROM bot_knowledge WHERE bot_id = ?',
+  )
+  const stmtFtsInsertKnowledge = db.prepare(
+    'INSERT INTO bot_knowledge_fts(rowid, content, name, description) VALUES (?, ?, ?, ?)',
+  )
+  const stmtFtsDeleteKnowledge = db.prepare(
+    "INSERT INTO bot_knowledge_fts(bot_knowledge_fts, rowid, content, name, description) VALUES ('delete', ?, ?, ?, ?)",
   )
 
   const stmtListToolApprovals = db.prepare(
@@ -926,20 +1058,29 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
   const stmtMaxAttachmentSeq = db.prepare('SELECT COALESCE(MAX(seq), 0) AS max_seq FROM bot_attachments')
   const stmtInsertAttachment = db.prepare(`
     INSERT INTO bot_attachments (
-      id, bot_id, message_id, stored_name, stored_path, original_path, original_name,
+      id, bot_id, message_id, knowledge_id, stored_name, stored_path, original_path, original_name,
       mime_type, size_bytes, kind, extraction_status, extraction_error, extracted_text,
       image_description, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `)
   const stmtGetAttachment = db.prepare('SELECT * FROM bot_attachments WHERE bot_id = ? AND id = ?')
   const stmtListAttachments = db.prepare(
     'SELECT * FROM bot_attachments WHERE bot_id = ? ORDER BY created_at DESC, seq DESC',
   )
+  const stmtListAttachmentsByKnowledge = db.prepare(
+    'SELECT * FROM bot_attachments WHERE bot_id = ? AND knowledge_id = ? ORDER BY created_at DESC, seq DESC',
+  )
   const stmtListAttachmentsForDelete = db.prepare(
     'SELECT seq, original_name, extracted_text, image_description FROM bot_attachments WHERE bot_id = ?',
   )
+  const stmtListAttachmentsForKnowledgeDelete = db.prepare(
+    'SELECT seq, original_name, extracted_text, image_description FROM bot_attachments WHERE bot_id = ? AND knowledge_id = ?',
+  )
   const stmtLinkAttachmentMessage = db.prepare(
     'UPDATE bot_attachments SET message_id = ? WHERE bot_id = ? AND id = ?',
+  )
+  const stmtLinkAttachmentKnowledge = db.prepare(
+    'UPDATE bot_attachments SET knowledge_id = ? WHERE bot_id = ? AND id = ?',
   )
   const stmtUpdateAttachmentExtraction = db.prepare(`
     UPDATE bot_attachments SET
@@ -957,19 +1098,75 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
     "INSERT INTO bot_attachments_fts(bot_attachments_fts, rowid, original_name, extracted_text, image_description) VALUES ('delete', ?, ?, ?, ?)",
   )
 
-  function pruneRulesInTx(botId: string, maxRules: number): number {
-    const cap = Math.max(0, Math.floor(maxRules))
-    const countRow = stmtCountRules.get(botId)
+  function cleanAttachmentFtsForKnowledge(botId: string, knowledgeId: number): void {
+    const linked = stmtListAttachmentsForKnowledgeDelete.all(botId, knowledgeId)
+    for (const att of linked) {
+      stmtFtsDeleteAttachment.run(
+        Number(att.seq),
+        String(att.original_name ?? ''),
+        String(att.extracted_text ?? ''),
+        String(att.image_description ?? ''),
+      )
+    }
+  }
+
+  function pruneKnowledgeInTx(botId: string, kind: BotKnowledgeKind, maxItems: number): number {
+    // Only rules have a bounded LRU cap (500); skills are never pruned.
+    if (kind !== 'rule') return 0
+    const cap = Math.max(0, Math.floor(maxItems))
+    const countRow = stmtCountKnowledgeByKind.get(botId, 'rule')
     const total = Number(countRow?.count ?? 0)
     const excess = total - cap
     if (excess <= 0) return 0
-    const victims = stmtOldestRules.all(botId, excess)
+    const victims = stmtOldestKnowledgeByKind.all(botId, 'rule', excess)
     for (const victim of victims) {
       const id = Number(victim.id)
-      stmtFtsDeleteRule.run(id, String(victim.content ?? ''))
-      stmtDeleteRuleById.run(id)
+      cleanAttachmentFtsForKnowledge(botId, id)
+      stmtFtsDeleteKnowledge.run(
+        id,
+        String(victim.content ?? ''),
+        victim.name === null || victim.name === undefined ? null : String(victim.name),
+        victim.description === null || victim.description === undefined ? null : String(victim.description),
+      )
+      stmtDeleteKnowledgeById.run(id)
     }
     return victims.length
+  }
+
+  function queryKnowledgeFts(
+    botId: string,
+    query: string,
+    kind: BotKnowledgeKind | undefined,
+    limit: number | undefined,
+  ): BotKnowledgeItem[] {
+    const queries = buildFtsQueries(query)
+    if (!queries) return []
+    const clauses = ['bot_knowledge_fts MATCH ?', 'k.bot_id = ?']
+    const baseParams: unknown[] = [botId]
+    if (kind) {
+      clauses.push('k.kind = ?')
+      baseParams.push(kind)
+    }
+    const limitClause = limit !== undefined ? 'LIMIT ?' : ''
+    const sql = `
+      SELECT
+        k.id, k.bot_id, k.kind, k.name, k.description, k.content,
+        k.source_message_id, k.created_at, k.updated_at, k.last_used_at,
+        bm25(bot_knowledge_fts) AS rank
+      FROM bot_knowledge_fts
+      JOIN bot_knowledge k ON k.id = bot_knowledge_fts.rowid
+      WHERE ${clauses.join(' AND ')}
+      ORDER BY rank ASC, COALESCE(k.last_used_at, k.updated_at) DESC, k.id DESC
+      ${limitClause}
+    `
+    const stmt = db.prepare(sql)
+    const runQuery = (ftsQuery: string) =>
+      limit !== undefined ? stmt.all(ftsQuery, ...baseParams, limit) : stmt.all(ftsQuery, ...baseParams)
+    let rows = runQuery(queries.strict)
+    if (rows.length === 0 && queries.fallback) {
+      rows = runQuery(queries.fallback)
+    }
+    return rows.map(rowToKnowledgeItem)
   }
 
   return {
@@ -1072,9 +1269,14 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
         for (const row of msgRows) {
           stmtFtsDeleteMessage.run(Number(row.id), String(row.search_text ?? ''))
         }
-        const ruleRows = stmtListRulesForDelete.all(id)
-        for (const row of ruleRows) {
-          stmtFtsDeleteRule.run(Number(row.id), String(row.content ?? ''))
+        const knowledgeRows = stmtListKnowledgeForDelete.all(id)
+        for (const row of knowledgeRows) {
+          stmtFtsDeleteKnowledge.run(
+            Number(row.id),
+            String(row.content ?? ''),
+            row.name === null || row.name === undefined ? null : String(row.name),
+            row.description === null || row.description === undefined ? null : String(row.description),
+          )
         }
         const attRows = stmtListAttachmentsForDelete.all(id)
         for (const row of attRows) {
@@ -1234,50 +1436,221 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
           }
       }
     },
-    addRule(botId, input) {
-      const content = input.content.trim()
-      if (!content) {
-        throw new Error('Rule content must not be empty.')
+    listKnowledge(botId, options = {}) {
+      const kind = options.kind
+      if (kind !== undefined && !isValidBotKnowledgeKind(kind)) {
+        throw new Error(`Invalid knowledge kind: ${String(kind)}`)
+      }
+      const query = options.query?.trim() ?? ''
+      const limit =
+        options.limit !== undefined && Number.isFinite(options.limit)
+          ? Math.max(1, Math.min(500, Math.floor(options.limit)))
+          : undefined
+
+      if (query) {
+        return queryKnowledgeFts(botId, query, kind, limit)
+      }
+      if (limit !== undefined) {
+        return (kind ? stmtListRecentKnowledgeByKind.all(botId, kind, limit) : stmtListRecentKnowledgeAll.all(botId, limit)).map(
+          rowToKnowledgeItem,
+        )
+      }
+      return (kind ? stmtListKnowledgeByKind.all(botId, kind) : stmtListKnowledgeAll.all(botId)).map(rowToKnowledgeItem)
+    },
+    listKnowledgeForAgentsMd(botId) {
+      return stmtListKnowledgeForAgentsMd.all(botId).map(rowToKnowledgeItem)
+    },
+    getKnowledge(botId, options) {
+      const kind = options.kind
+      if (kind !== undefined && !isValidBotKnowledgeKind(kind)) {
+        throw new Error(`Invalid knowledge kind: ${String(kind)}`)
+      }
+      let found: BotKnowledgeItem | null = null
+      if (typeof options.id === 'number' && Number.isFinite(options.id)) {
+        const id = Math.floor(options.id)
+        if (id > 0) {
+          const row = kind
+            ? stmtGetKnowledgeForBotAndKind.get(id, botId, kind)
+            : stmtGetKnowledgeForBot.get(id, botId)
+          found = row ? rowToKnowledgeItem(row) : null
+        }
+      } else if (typeof options.name === 'string' && options.name.trim()) {
+        const lookupKind: BotKnowledgeKind = kind ?? 'skill'
+        const targetKey = normalizeSkillNameKey(options.name)
+        const trimmedName = options.name.trim()
+        const rows = stmtListKnowledgeByKind.all(botId, lookupKind).map(rowToKnowledgeItem)
+        found =
+          rows.find((row) => row.name === trimmedName) ??
+          (targetKey ? rows.find((row) => row.name !== null && normalizeSkillNameKey(row.name) === targetKey) : undefined) ??
+          null
+      }
+
+      if (found && options.touch) {
+        const now = options.now ?? Date.now()
+        stmtTouchKnowledge.run(now, found.id)
+        return { ...found, lastUsedAt: now }
+      }
+      return found
+    },
+    upsertKnowledge(botId, input) {
+      if (!isValidBotKnowledgeKind(input.kind)) {
+        throw new Error(`Invalid knowledge kind: ${String(input.kind)}`)
       }
       const now = input.now ?? Date.now()
-      const maxRules = input.maxRules ?? BOT_RULE_MAX_PER_BOT
       const sourceMessageId =
         typeof input.sourceMessageId === 'number' && Number.isFinite(input.sourceMessageId)
           ? Math.floor(input.sourceMessageId)
           : null
-      const normalizedKey = normalizeRuleKey(content)
+
+      if (input.kind === 'rule') {
+        const content = input.content.trim()
+        if (!content) {
+          throw new Error('Rule content must not be empty.')
+        }
+        const maxRules = input.maxRules ?? BOT_RULE_MAX_PER_BOT
+        const normalizedKey = normalizeRuleKey(content)
+
+        return withTransaction(db, () => {
+          const existingRows = stmtListKnowledgeByKind.all(botId, 'rule').map(rowToKnowledgeItem)
+          const duplicate = existingRows.find((row) => normalizeRuleKey(row.content) === normalizedKey)
+
+          if (duplicate) {
+            const nextSourceId = sourceMessageId ?? duplicate.sourceMessageId
+            stmtFtsDeleteKnowledge.run(duplicate.id, duplicate.content, duplicate.name, duplicate.description)
+            stmtUpdateKnowledge.run(null, null, content, nextSourceId, now, now, duplicate.id)
+            stmtFtsInsertKnowledge.run(duplicate.id, content, null, null)
+            const pruned = pruneKnowledgeInTx(botId, 'rule', maxRules)
+            return {
+              item: {
+                ...duplicate,
+                name: null,
+                description: null,
+                content,
+                sourceMessageId: nextSourceId,
+                updatedAt: now,
+                lastUsedAt: now,
+              },
+              updated: true,
+              pruned,
+            }
+          }
+
+          const res = stmtInsertKnowledge.run(botId, 'rule', null, null, content, sourceMessageId, now, now, now)
+          const id = Number(res.lastInsertRowid)
+          stmtFtsInsertKnowledge.run(id, content, null, null)
+          const pruned = pruneKnowledgeInTx(botId, 'rule', maxRules)
+          return {
+            item: {
+              id,
+              botId,
+              kind: 'rule',
+              name: null,
+              description: null,
+              content,
+              sourceMessageId,
+              createdAt: now,
+              updatedAt: now,
+              lastUsedAt: now,
+            },
+            updated: false,
+            pruned,
+          }
+        })
+      }
+
+      // Skill upsert
+      const nameErr = skillNameError(input.name ?? '')
+      if (nameErr) throw new Error(nameErr)
+      const descErr = skillDescriptionError(input.description ?? '')
+      if (descErr) throw new Error(descErr)
+      const contentErr = skillContentError(input.content)
+      if (contentErr) throw new Error(contentErr)
+
+      const name = (input.name ?? '').trim()
+      const description = (input.description ?? '').trim()
+      const content = input.content.trim()
+      const normalizedKey = normalizeSkillNameKey(name)
 
       return withTransaction(db, () => {
-        const existingRows = stmtListRules.all(botId).map(rowToRuleItem)
-        const duplicate = existingRows.find((row) => normalizeRuleKey(row.content) === normalizedKey)
+        const existingSkills = stmtListKnowledgeByKind.all(botId, 'skill').map(rowToKnowledgeItem)
 
-        if (duplicate) {
-          const nextSourceId = sourceMessageId ?? duplicate.sourceMessageId
-          stmtFtsDeleteRule.run(duplicate.id, duplicate.content)
-          stmtUpdateRule.run(content, nextSourceId, now, now, duplicate.id)
-          stmtFtsInsertRule.run(duplicate.id, content)
-          const pruned = pruneRulesInTx(botId, maxRules)
+        if (typeof input.id === 'number' && Number.isFinite(input.id)) {
+          const targetId = Math.floor(input.id)
+          const existing = existingSkills.find((row) => row.id === targetId)
+          if (!existing) {
+            throw new Error(`Skill #${targetId} was not found for this bot.`)
+          }
+          const collision = existingSkills.find(
+            (row) => row.id !== targetId && row.name !== null && normalizeSkillNameKey(row.name) === normalizedKey,
+          )
+          if (collision) {
+            throw new Error(`A skill named "${name}" already exists.`)
+          }
+          const nextSourceId = sourceMessageId ?? existing.sourceMessageId
+          stmtFtsDeleteKnowledge.run(existing.id, existing.content, existing.name, existing.description)
+          stmtUpdateKnowledge.run(name, description, content, nextSourceId, now, now, existing.id)
+          stmtFtsInsertKnowledge.run(existing.id, content, name, description)
           return {
-            rule: {
-              ...duplicate,
+            item: {
+              ...existing,
+              name,
+              description,
               content,
               sourceMessageId: nextSourceId,
               updatedAt: now,
               lastUsedAt: now,
             },
             updated: true,
-            pruned,
+            pruned: 0,
           }
         }
 
-        const res = stmtInsertRule.run(botId, content, sourceMessageId, now, now, now)
+        const duplicate = existingSkills.find(
+          (row) => row.name !== null && normalizeSkillNameKey(row.name) === normalizedKey,
+        )
+        if (duplicate) {
+          if (input.rejectDuplicateName) {
+            throw new Error(`A skill named "${name}" already exists.`)
+          }
+          const nextSourceId = sourceMessageId ?? duplicate.sourceMessageId
+          stmtFtsDeleteKnowledge.run(duplicate.id, duplicate.content, duplicate.name, duplicate.description)
+          stmtUpdateKnowledge.run(name, description, content, nextSourceId, now, now, duplicate.id)
+          stmtFtsInsertKnowledge.run(duplicate.id, content, name, description)
+          return {
+            item: {
+              ...duplicate,
+              name,
+              description,
+              content,
+              sourceMessageId: nextSourceId,
+              updatedAt: now,
+              lastUsedAt: now,
+            },
+            updated: true,
+            pruned: 0,
+          }
+        }
+
+        const res = stmtInsertKnowledge.run(
+          botId,
+          'skill',
+          name,
+          description,
+          content,
+          sourceMessageId,
+          now,
+          now,
+          now,
+        )
         const id = Number(res.lastInsertRowid)
-        stmtFtsInsertRule.run(id, content)
-        const pruned = pruneRulesInTx(botId, maxRules)
+        stmtFtsInsertKnowledge.run(id, content, name, description)
         return {
-          rule: {
+          item: {
             id,
             botId,
+            kind: 'skill',
+            name,
+            description,
             content,
             sourceMessageId,
             createdAt: now,
@@ -1285,70 +1658,103 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
             lastUsedAt: now,
           },
           updated: false,
-          pruned,
+          pruned: 0,
         }
       })
     },
-    searchRules(botId, options = {}) {
+    searchKnowledge(botId, options = {}) {
+      const kind = options.kind
+      if (kind !== undefined && !isValidBotKnowledgeKind(kind)) {
+        throw new Error(`Invalid knowledge kind: ${String(kind)}`)
+      }
       const limit = Math.max(1, Math.min(50, Math.floor(options.limit ?? 20)))
       const now = options.now ?? Date.now()
       const query = options.query?.trim() ?? ''
+      const shouldTouch = options.touch !== false
 
-      let results: BotRuleItem[]
+      let results: BotKnowledgeItem[]
       if (query) {
-        const queries = buildFtsQueries(query)
-        if (!queries) return []
-        const sql = `
-          SELECT
-            r.id, r.bot_id, r.content, r.source_message_id,
-            r.created_at, r.updated_at, r.last_used_at,
-            bm25(bot_rules_fts) AS rank
-          FROM bot_rules_fts
-          JOIN bot_rules r ON r.id = bot_rules_fts.rowid
-          WHERE bot_rules_fts MATCH ? AND r.bot_id = ?
-          ORDER BY rank ASC, COALESCE(r.last_used_at, r.updated_at) DESC, r.id DESC
-          LIMIT ?
-        `
-        const stmt = db.prepare(sql)
-        let rows = stmt.all(queries.strict, botId, limit)
-        if (rows.length === 0 && queries.fallback) {
-          rows = stmt.all(queries.fallback, botId, limit)
-        }
-        results = rows.map(rowToRuleItem)
+        results = queryKnowledgeFts(botId, query, kind, limit)
       } else {
-        results = stmtListRecentRules.all(botId, limit).map(rowToRuleItem)
+        results = (
+          kind ? stmtListRecentKnowledgeByKind.all(botId, kind, limit) : stmtListRecentKnowledgeAll.all(botId, limit)
+        ).map(rowToKnowledgeItem)
       }
 
-      if (results.length > 0) {
+      if (shouldTouch && results.length > 0) {
         withTransaction(db, () => {
           for (const item of results) {
-            stmtTouchRule.run(now, item.id)
+            stmtTouchKnowledge.run(now, item.id)
           }
         })
         results = results.map((item) => ({ ...item, lastUsedAt: now }))
       }
       return results
     },
-    listRulesForAgentsMd(botId) {
-      return stmtListRulesForAgentsMd.all(botId).map(rowToRuleItem)
-    },
-    listRules(botId) {
-      return stmtListRules.all(botId).map(rowToRuleItem)
-    },
-    deleteRule(botId, ruleId) {
-      if (!Number.isFinite(ruleId)) return null
-      const id = Math.floor(ruleId)
+    deleteKnowledge(botId, knowledgeId, kind) {
+      if (!Number.isFinite(knowledgeId)) return null
+      const id = Math.floor(knowledgeId)
       if (id <= 0) return null
+      if (kind !== undefined && !isValidBotKnowledgeKind(kind)) {
+        throw new Error(`Invalid knowledge kind: ${String(kind)}`)
+      }
       return withTransaction(db, () => {
-        const existing = stmtGetRuleForBot.get(id, botId)
+        const existing = kind
+          ? stmtGetKnowledgeForBotAndKind.get(id, botId, kind)
+          : stmtGetKnowledgeForBot.get(id, botId)
         if (!existing) return null
-        stmtFtsDeleteRule.run(id, String(existing.content ?? ''))
-        stmtDeleteRuleById.run(id)
-        return rowToRuleItem(existing)
+        cleanAttachmentFtsForKnowledge(botId, id)
+        stmtFtsDeleteKnowledge.run(
+          id,
+          String(existing.content ?? ''),
+          existing.name === null || existing.name === undefined ? null : String(existing.name),
+          existing.description === null || existing.description === undefined ? null : String(existing.description),
+        )
+        stmtDeleteKnowledgeById.run(id)
+        return rowToKnowledgeItem(existing)
       })
     },
+    pruneKnowledge(botId, kind, maxItems = BOT_RULE_MAX_PER_BOT) {
+      if (!isValidBotKnowledgeKind(kind)) {
+        throw new Error(`Invalid knowledge kind: ${String(kind)}`)
+      }
+      return withTransaction(db, () => pruneKnowledgeInTx(botId, kind, maxItems))
+    },
+    addRule(botId, input) {
+      const result = this.upsertKnowledge(botId, {
+        kind: 'rule',
+        content: input.content,
+        sourceMessageId: input.sourceMessageId,
+        now: input.now,
+        maxRules: input.maxRules,
+      })
+      return {
+        rule: knowledgeToRuleItem(result.item),
+        updated: result.updated,
+        pruned: result.pruned,
+      }
+    },
+    searchRules(botId, options = {}) {
+      return this.searchKnowledge(botId, {
+        kind: 'rule',
+        query: options.query,
+        limit: options.limit,
+        now: options.now,
+        touch: true,
+      }).map(knowledgeToRuleItem)
+    },
+    listRulesForAgentsMd(botId) {
+      return this.listKnowledgeForAgentsMd(botId).map(knowledgeToRuleItem)
+    },
+    listRules(botId) {
+      return this.listKnowledge(botId, { kind: 'rule' }).map(knowledgeToRuleItem)
+    },
+    deleteRule(botId, ruleId) {
+      const deleted = this.deleteKnowledge(botId, ruleId, 'rule')
+      return deleted ? knowledgeToRuleItem(deleted) : null
+    },
     pruneRules(botId, maxRules = BOT_RULE_MAX_PER_BOT) {
-      return withTransaction(db, () => pruneRulesInTx(botId, maxRules))
+      return this.pruneKnowledge(botId, 'rule', maxRules)
     },
     getAlwaysAllowedTools(botId) {
       const rows = stmtListToolApprovals.all(botId)
@@ -1391,6 +1797,7 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
           input.id,
           input.botId,
           input.messageId ?? null,
+          input.knowledgeId ?? null,
           input.storedName,
           input.storedPath,
           input.originalPath ?? null,
@@ -1414,6 +1821,7 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
         return {
           ...input,
           messageId: input.messageId ?? null,
+          knowledgeId: input.knowledgeId ?? null,
           originalPath: input.originalPath ?? null,
           extractionError: input.extractionError ?? null,
           extractedText: input.extractedText ?? '',
@@ -1428,6 +1836,17 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
           stmtLinkAttachmentMessage.run(messageId, botId, attachmentId)
         }
       })
+    },
+    linkAttachmentsToKnowledge(botId, attachmentIds, knowledgeId) {
+      if (attachmentIds.length === 0) return
+      withTransaction(db, () => {
+        for (const attachmentId of attachmentIds) {
+          stmtLinkAttachmentKnowledge.run(knowledgeId, botId, attachmentId)
+        }
+      })
+    },
+    listAttachmentsByKnowledge(botId, knowledgeId) {
+      return stmtListAttachmentsByKnowledge.all(botId, knowledgeId).map(rowToAttachmentRecord)
     },
     updateAttachmentExtraction(botId, attachmentId, patch) {
       return withTransaction(db, () => {
@@ -1494,6 +1913,7 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
           a.kind,
           a.mime_type,
           a.message_id,
+          a.knowledge_id,
           a.extracted_text,
           a.image_description,
           bm25(bot_attachments_fts) AS rank,
@@ -1524,6 +1944,7 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
           kind: validAttachmentKind(row.kind),
           mimeType: String(row.mime_type ?? 'application/octet-stream'),
           messageId: row.message_id === null || row.message_id === undefined ? null : Number(row.message_id),
+          knowledgeId: row.knowledge_id === null || row.knowledge_id === undefined ? null : Number(row.knowledge_id),
           excerpt,
           rank: Number(row.rank ?? 0),
         }

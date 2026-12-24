@@ -441,6 +441,21 @@ describe('tool calls of agent chat', () => {
     expect(toolSummary('remove_rule', { id: 3 })).toBe('#3')
     expect(toolInput('list_rules', { query: 'pnpm' }, 'pnpm')).toBeUndefined()
     expect(toolInput('remove_rule', { id: 3 }, '#3')).toBeUndefined()
+    expect(toolSummary('list_skills', { query: 'release' })).toBe('release')
+    expect(toolSummary('list_skills', {})).toBe('recent')
+    expect(toolSummary('get_skill', { name: 'release-checklist' })).toBe('release-checklist')
+    expect(toolSummary('get_skill', { id: 4 })).toBe('#4')
+    expect(toolSummary('remove_skill', { name: 'release-checklist' })).toBe('release-checklist')
+    expect(toolSummary('add_skill', { name: 'release-checklist', description: 'Cut a release' })).toBe(
+      'release-checklist: Cut a release',
+    )
+    expect(
+      toolInput(
+        'add_skill',
+        { name: 'release-checklist', description: 'Cut a release', content: '1. Bump version' },
+        'release-checklist: Cut a release',
+      ),
+    ).toBe('name: release-checklist\n\ndescription: Cut a release\n\n1. Bump version')
 
     const longBotMsg = 'Line one\n' + 'detail '.repeat(30).trim()
     expect(toolInput('message_bot', { botId: 'helper-1', text: longBotMsg }, toolSummary('message_bot', { botId: 'helper-1', text: longBotMsg }))).toBe(

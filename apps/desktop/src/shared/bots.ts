@@ -30,6 +30,7 @@ export interface BotAttachmentRecord {
   id: string
   botId: string
   messageId: number | null
+  knowledgeId?: number | null
   storedName: string
   storedPath: string
   originalPath: string | null
@@ -55,6 +56,7 @@ export interface BotAttachmentSearchHit {
   kind: BotAttachmentKind
   mimeType: string
   messageId: number | null
+  knowledgeId?: number | null
   excerpt: string
   rank: number
 }
@@ -359,6 +361,84 @@ export interface BotCompactionResult {
   estimatedTokensAfter?: number
 }
 
+export type BotKnowledgeKind = 'rule' | 'skill'
+
+export function isValidBotKnowledgeKind(value: unknown): value is BotKnowledgeKind {
+  return value === 'rule' || value === 'skill'
+}
+
+export interface BotKnowledgeItem {
+  id: number
+  botId: string
+  kind: BotKnowledgeKind
+  name: string | null
+  description: string | null
+  content: string
+  sourceMessageId: number | null
+  createdAt: number
+  updatedAt: number
+  lastUsedAt: number | null
+}
+
+export interface BotKnowledgeListOptions {
+  kind?: BotKnowledgeKind
+  query?: string
+}
+
+export interface SaveBotSkillInput {
+  id?: number
+  name: string
+  description: string
+  content: string
+  /** New files to copy into `<botHome>/attachments/` and link to this skill. */
+  addAttachments?: AgentAttachment[]
+  /** Stored attachment IDs linked to this skill to permanently remove. */
+  removeAttachmentIds?: string[]
+}
+
+export const BOT_SKILL_NAME_MAX_CHARS = 64
+export const BOT_SKILL_DESCRIPTION_MAX_CHARS = 1024
+/** Agent Skills convention: lowercase ASCII letters, digits, and single internal hyphens (1–64 chars). */
+export const BOT_SKILL_NAME_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
+
+/** Normalize a skill name for case-, whitespace-, and punctuation-insensitive lookup/upsert matching. */
+export function normalizeSkillNameKey(name: string): string {
+  return name
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+}
+
+/** Validate a skill's slug name; returns an error message or undefined. */
+export function skillNameError(name: string): string | undefined {
+  const trimmed = name.trim()
+  if (!trimmed) return 'Skill name is required.'
+  if (trimmed.length > BOT_SKILL_NAME_MAX_CHARS) {
+    return `Skill name must be ${BOT_SKILL_NAME_MAX_CHARS} characters or fewer.`
+  }
+  if (!BOT_SKILL_NAME_PATTERN.test(trimmed)) {
+    return 'Skill name must use lowercase letters, digits, and single hyphens (no leading, trailing, or consecutive hyphens).'
+  }
+  return undefined
+}
+
+/** Validate a skill's description; returns an error message or undefined. */
+export function skillDescriptionError(description: string): string | undefined {
+  const trimmed = description.trim()
+  if (!trimmed) return 'Skill description is required.'
+  if (trimmed.length > BOT_SKILL_DESCRIPTION_MAX_CHARS) {
+    return `Skill description must be ${BOT_SKILL_DESCRIPTION_MAX_CHARS} characters or fewer.`
+  }
+  return undefined
+}
+
+/** Validate a skill's markdown instructions; returns an error message or undefined. */
+export function skillContentError(content: string): string | undefined {
+  if (!content.trim()) return 'Skill instructions are required.'
+  return undefined
+}
+
 export interface BotRuleItem {
   id: number
   botId: string
@@ -534,7 +614,9 @@ export interface BotDetail {
   models: AgentModelInfo[]
   /** Stored attachment metadata for this bot (used to resolve live vs deleted chips and populate the attachments view). */
   attachments?: BotAttachmentRecord[]
-  /** Saved rules for this bot (ordered most-recently-used / updated first). */
+  /** Saved knowledge entries (rules and skills) for this bot ordered most-recently-used / updated first. */
+  knowledge?: BotKnowledgeItem[]
+  /** Saved rules for this bot (ordered most-recently-used / updated first; compatibility view). */
   rules?: BotRuleItem[]
 }
 
@@ -656,6 +738,7 @@ export function renderBotAgentsMd(bot: BotAgentsMdData): string {
       '',
       '- Older turns may be summarized to keep context compact; use `bot_search_history` and `bot_read_message` for exact wording or earlier details.',
       '- Rules are how you remember durable context across sessions (preferences, standing instructions, decisions, entities, and reference facts). Save them with `add_rule` as concise, standalone statements — do not save open questions, deliberation notes, or issue-design logs. Current rules are listed under `## Rules`; keep them clean with `list_rules` and `remove_rule`.',
+      '- Skills are reusable, on-demand instructions (and optional attached reference files or scripts) stored separately from rules and never listed in this file; search them with `list_skills`, load with `get_skill`, save taught repeatable procedures with `add_skill`, and remove obsolete ones with `remove_skill`.',
     ].join('\n'),
   )
   sections.push(

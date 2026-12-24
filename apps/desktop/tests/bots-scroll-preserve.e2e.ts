@@ -193,9 +193,9 @@ describe('Bots chat scroll preservation across sub-views E2E', () => {
     const beforeRules = await readScrollMetrics()
     expect(Math.abs(beforeRules.scrollTop - savedTarget)).toBeLessThanOrEqual(4)
 
-    await page.getByTestId('bot-rules-toggle').click()
-    await page.getByTestId('bot-rules-view').waitFor()
-    await page.getByTestId('bot-rules-back').click()
+    await page.getByTestId('bot-knowledge-toggle').click()
+    await page.getByTestId('bot-knowledge-view').waitFor()
+    await page.getByTestId('bot-knowledge-back').click()
     await page.getByTestId('bot-transcript').waitFor()
 
     const afterRules = await readScrollMetrics()
@@ -203,9 +203,9 @@ describe('Bots chat scroll preservation across sub-views E2E', () => {
     expect(afterRules.scrollTop).toBeGreaterThan(50)
     expect(await page.getByTestId('bot-scroll-bottom').isVisible()).toBe(true)
 
-    // Also preserve the saved position when hopping Rules -> Attachments -> Chat.
-    await page.getByTestId('bot-rules-toggle').click()
-    await page.getByTestId('bot-rules-view').waitFor()
+    // Also preserve the saved position when hopping Knowledge -> Attachments -> Chat.
+    await page.getByTestId('bot-knowledge-toggle').click()
+    await page.getByTestId('bot-knowledge-view').waitFor()
     await page.getByTestId('bot-attachments-toggle').click()
     await page.getByTestId('bot-attachments-view').waitFor()
     await page.getByTestId('bot-attachments-back').click()

@@ -39,6 +39,9 @@ const botsApiMock = {
   listAttachments: vi.fn(),
   getAttachment: vi.fn(),
   deleteAttachment: vi.fn(),
+  listKnowledge: vi.fn(),
+  saveSkill: vi.fn(),
+  deleteKnowledge: vi.fn(),
   listRules: vi.fn(),
   deleteRule: vi.fn(),
 }

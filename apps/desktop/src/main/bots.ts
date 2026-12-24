@@ -43,12 +43,14 @@ import {
   sortBotSummariesForList,
   type BotAttachmentRecord,
   type BotDetail,
+  type BotKnowledgeListOptions,
   type BotListInfo,
   type BotPromptOptions,
   type BotsDatabaseDegradedInfo,
   type BotSummary,
   type CreateBotInput,
   type MessageQuote,
+  type SaveBotSkillInput,
   type UpdateBotInput,
 } from '../shared/bots'
 import { formatMcpToolLabel, normalizeBotMcpServerNames } from '../shared/mcp'
@@ -110,7 +112,12 @@ import {
 } from './botToolRegistry'
 import { registerRetrievalBotTools } from './botTools'
 import { describeImageAttachment, extractAttachmentContent } from './botAttachmentExtractor'
-import { copyAttachmentsToBotStore, hardDeleteBotAttachment } from './botAttachmentStore'
+import {
+  addAttachmentsToKnowledge,
+  copyAttachmentsToBotStore,
+  hardDeleteBotAttachment,
+  hardDeleteBotKnowledge,
+} from './botAttachmentStore'
 import { registerAttachmentBotTools } from './botAttachmentTools'
 import { logger } from './log'
 import type { McpService } from './mcp'
@@ -222,7 +229,7 @@ export interface CreateBotsApiOptions {
   /** Optional bot-to-bot communication loop-guard configuration (hop cap, hourly budgets). */
   communicationGuard?: BotCommunicationGuardConfig
   /** Optional broadcaster override for unit tests outside Electron. */
-  emitEvent?: <K extends 'bots:event' | 'bots:list' | 'bots:attachments' | 'bots:rules'>(event: K, payload: AppEvents[K]) => void
+  emitEvent?: <K extends 'bots:event' | 'bots:list' | 'bots:attachments' | 'bots:knowledge'>(event: K, payload: AppEvents[K]) => void
   /** Optional `opengit-extract` sidecar binary override (`null` forces unavailable mode). */
   extractorBinary?: string | null
   /** Optional timeout in ms for document extraction sidecar invocations. */
@@ -490,7 +497,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     overrides?: { name?: string; profile?: string; model?: AiModelRef | null },
   ): string {
     const parentRecord = record.parentBotId ? store.getBot(record.parentBotId) ?? null : null
-    const rules = store.listRulesForAgentsMd(record.id)
+    const rules = store.listKnowledgeForAgentsMd(record.id)
     return renderBotAgentsMd({
       id: record.id,
       name: overrides?.name ?? record.name,
@@ -772,13 +779,13 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     }
   }
 
-  function broadcastRules(botId: string): void {
+  function broadcastKnowledge(botId: string): void {
     if (closed || !db) return
     try {
-      const rules = db.listRules(botId)
-      emitAppEvent('bots:rules', { botId, rules })
+      const items = db.listKnowledge(botId)
+      emitAppEvent('bots:knowledge', { botId, items })
     } catch (error) {
-      log.warn('failed to broadcast bot rules', { botId, error })
+      log.warn('failed to broadcast bot knowledge', { botId, error })
     }
   }
 
@@ -789,7 +796,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     for (const attachmentId of attachmentIds) {
       abortExtraction(attachmentId)
       const existing = store.getAttachment(botId, attachmentId)
-      if (existing && existing.messageId === null) {
+      if (existing && existing.messageId === null && (existing.knowledgeId ?? null) === null) {
         deletedAny = true
         void hardDeleteBotAttachment(store, botId, attachmentId).then(() => {
           broadcastAttachments(botId)
@@ -2085,13 +2092,18 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     registerRetrievalBotTools(registry, {
       getDb: ensureDb,
       getLatestMessageId: latestMessageId,
-      onRulesChanged: async (id) => {
-        broadcastRules(id)
-        if (closed || !db) return
+      onKnowledgeChanged: async (id, kind) => {
+        broadcastKnowledge(id)
+        if (kind !== 'rule' || closed || !db) return
         const current = db.getBot(id)
         if (current) {
           await syncBotAgentsMd(current, db)
         }
+      },
+      onAttachmentsRemoved: (id, removed) => {
+        if (removed.length === 0) return
+        for (const att of removed) abortExtraction(att.id)
+        broadcastAttachments(id)
       },
     })
     const liveHandlePrepareImage = () =>
@@ -2372,6 +2384,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       reasoningEffort,
       models,
       attachments: store.listAttachments(botId).map(toAttachmentSummary),
+      knowledge: store.listKnowledge(botId),
       rules: store.listRules(botId),
     }
   }
@@ -2821,6 +2834,123 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       return true
     },
 
+    async listKnowledge(botId: string, options?: BotKnowledgeListOptions) {
+      const store = ensureDb()
+      if (!store.getBot(botId)) throw new Error('That bot no longer exists.')
+      return store.listKnowledge(botId, {
+        ...(options?.kind ? { kind: options.kind } : {}),
+        ...(options?.query?.trim() ? { query: options.query } : {}),
+      })
+    },
+
+    async saveSkill(botId: string, input: SaveBotSkillInput) {
+      const store = ensureDb()
+      const botRecord = store.getBot(botId)
+      if (!botRecord) throw new Error('That bot no longer exists.')
+      const startedAt = now()
+      const isEdit = input.id !== undefined
+      const result = store.upsertKnowledge(botId, {
+        kind: 'skill',
+        id: input.id,
+        name: input.name,
+        description: input.description,
+        content: input.content,
+        now: startedAt,
+        rejectDuplicateName: !isEdit,
+      })
+
+      let attachmentsChanged = false
+      if (input.removeAttachmentIds?.length) {
+        for (const attachmentId of input.removeAttachmentIds) {
+          const existing = store.getAttachment(botId, attachmentId)
+          if (!existing || existing.knowledgeId !== result.item.id) continue
+          abortExtraction(attachmentId)
+          const deleted = await hardDeleteBotAttachment(store, botId, attachmentId)
+          if (deleted) attachmentsChanged = true
+        }
+      }
+
+      let addedRecords: BotAttachmentRecord[] = []
+      if (input.addAttachments?.length) {
+        addedRecords = await addAttachmentsToKnowledge({
+          botId,
+          homeDir: botHomeDir(botId),
+          knowledgeId: result.item.id,
+          attachments: input.addAttachments,
+          store,
+          now,
+        })
+        if (addedRecords.length > 0) {
+          attachmentsChanged = true
+          const live = resolvedLive.get(botId)
+          const activeLive = live && !live.disposed ? live : null
+          const { models, defaultModel } = await currentModels()
+          const model = activeLive?.handle.model ?? resolveModelForRecord(botRecord, models, defaultModel)
+          const prepareImage = activeLive?.handle.prepareImageForModel
+            ? (filePath: string) => activeLive.handle.prepareImageForModel!(filePath)
+            : undefined
+          const imageIds: string[] = []
+          for (const rec of addedRecords) {
+            if (rec.kind === 'image') {
+              imageIds.push(rec.id)
+            } else {
+              runBackgroundExtraction(botId, rec)
+            }
+          }
+          if (imageIds.length > 0) {
+            runBackgroundImageDescriptions(botId, imageIds, model, prepareImage)
+          }
+        }
+      }
+
+      recordActivity({
+        scope: 'bot',
+        botId,
+        repoPath: null,
+        at: startedAt,
+        label: isEdit ? 'User: Edit bot skill' : 'User: Add bot skill',
+        detail: `${isEdit ? 'Updated' : 'Added'} skill "${result.item.name}" (#${result.item.id}) for ${botRecord.name}`,
+        durationMs: Math.max(0, now() - startedAt),
+        ok: true,
+        error: '',
+      })
+      broadcastKnowledge(botId)
+      if (attachmentsChanged) broadcastAttachments(botId)
+      return result.item
+    },
+
+    async deleteKnowledge(botId: string, id: number) {
+      const store = ensureDb()
+      const botRecord = store.getBot(botId)
+      if (!botRecord) throw new Error('That bot no longer exists.')
+      const startedAt = now()
+      const removed = await hardDeleteBotKnowledge(store, botId, id)
+      if (!removed) return false
+      for (const att of removed.removedAttachments) {
+        abortExtraction(att.id)
+      }
+      const isSkill = removed.item.kind === 'skill'
+      recordActivity({
+        scope: 'bot',
+        botId,
+        repoPath: null,
+        at: startedAt,
+        label: isSkill ? 'User: Remove bot skill' : 'User: Remove bot rule',
+        detail: isSkill
+          ? `Removed skill "${removed.item.name}" (#${removed.item.id}) for ${botRecord.name}`
+          : `Removed rule #${removed.item.id} for ${botRecord.name}: ${removed.item.content}`,
+        durationMs: Math.max(0, now() - startedAt),
+        ok: true,
+        error: '',
+      })
+      broadcastKnowledge(botId)
+      if (removed.removedAttachments.length > 0) broadcastAttachments(botId)
+      if (!isSkill) {
+        await syncBotAgentsMd(botRecord, store)
+      }
+      return true
+    },
+
     async listRules(botId: string) {
       const store = ensureDb()
       if (!store.getBot(botId)) throw new Error('That bot no longer exists.')
@@ -2832,20 +2962,24 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       const botRecord = store.getBot(botId)
       if (!botRecord) throw new Error('That bot no longer exists.')
       const startedAt = now()
-      const deleted = store.deleteRule(botId, ruleId)
-      if (!deleted) return false
+      const removed = await hardDeleteBotKnowledge(store, botId, ruleId, 'rule')
+      if (!removed) return false
+      for (const att of removed.removedAttachments) {
+        abortExtraction(att.id)
+      }
       recordActivity({
         scope: 'bot',
         botId,
         repoPath: null,
         at: startedAt,
         label: 'User: Remove bot rule',
-        detail: `Removed rule #${deleted.id} for ${botRecord.name}: ${deleted.content}`,
+        detail: `Removed rule #${removed.item.id} for ${botRecord.name}: ${removed.item.content}`,
         durationMs: Math.max(0, now() - startedAt),
         ok: true,
         error: '',
       })
-      broadcastRules(botId)
+      broadcastKnowledge(botId)
+      if (removed.removedAttachments.length > 0) broadcastAttachments(botId)
       await syncBotAgentsMd(botRecord, store)
       return true
     },

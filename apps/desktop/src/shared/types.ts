@@ -8,7 +8,7 @@ import type { EventBatch } from './cliAgents'
 import type { ActivityEntry } from './activity'
 import type { RepoLink } from './links'
 import type { AgentAccessMode, AgentChatEvent, AgentModelInfo, AgentSessionSummary } from './agentChat'
-import type { BotAttachmentRecord, BotRuleItem, BotSummary, BotsDatabaseDegradedInfo } from './bots'
+import type { BotAttachmentRecord, BotKnowledgeItem, BotSummary, BotsDatabaseDegradedInfo } from './bots'
 import type { DatabaseAlert } from './notifications'
 import type { GitHubIssueFilter, GitHubIssueFilterInput } from './githubIssueFilters'
 import type {
@@ -1158,8 +1158,8 @@ export interface AppEvents {
   'bots:event': { botId: string; event: AgentChatEvent }
   /** A bot's durable attachment store changed (added, extracted, or deleted). */
   'bots:attachments': { botId: string; attachments: BotAttachmentRecord[]; totalSizeBytes: number }
-  /** A bot's saved rules changed (added, updated, pruned, or removed). */
-  'bots:rules': { botId: string; rules: BotRuleItem[] }
+  /** A bot's saved knowledge entries (rules or skills) changed (added, updated, pruned, or removed). */
+  'bots:knowledge': { botId: string; items: BotKnowledgeItem[] }
   /** The active profile's bot list or any bot's summary state changed. */
   'bots:list': {
     bots: BotSummary[]

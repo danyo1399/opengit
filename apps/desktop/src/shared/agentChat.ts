@@ -886,6 +886,18 @@ export function toolSummary(tool: string, args: unknown): string {
       return text('query') || 'recent'
     case 'remove_rule':
       return input.id !== undefined ? `#${String(input.id)}` : ''
+    case 'list_skills':
+      return text('query') || 'recent'
+    case 'get_skill':
+      return text('name') || (input.id !== undefined ? `#${String(input.id)}` : '')
+    case 'add_skill': {
+      const name = text('name')
+      const description = text('description').replace(/\s+/g, ' ').trim()
+      const combined = name && description ? `${name}: ${description}` : name || description
+      return combined.length > 120 ? `${combined.slice(0, 119).trimEnd()}…` : combined
+    }
+    case 'remove_skill':
+      return text('name') || (input.id !== undefined ? `#${String(input.id)}` : '')
     case 'message_bot': {
       const target = text('botId')
       const body = text('text').replace(/\s+/g, ' ').trim()
@@ -937,6 +949,9 @@ export function toolInput(tool: string, args: unknown, summary?: string): string
     case 'bot_attachment_delete':
     case 'list_rules':
     case 'remove_rule':
+    case 'list_skills':
+    case 'get_skill':
+    case 'remove_skill':
     case 'bot_status':
     case 'stop_bot':
     case 'list_bots':
@@ -944,6 +959,18 @@ export function toolInput(tool: string, args: unknown, summary?: string): string
     case 'add_rule': {
       const content = text('content').trim()
       return content && content !== summary ? capToolText(content, MAX_TOOL_INPUT_CHARS) : undefined
+    }
+    case 'add_skill': {
+      const name = text('name').trim()
+      const description = text('description').trim()
+      const content = text('content').trim()
+      const parts = [
+        ...(name ? [`name: ${name}`] : []),
+        ...(description ? [`description: ${description}`] : []),
+        ...(content ? [content] : []),
+      ]
+      const full = parts.join('\n\n')
+      return full && full !== summary ? capToolText(full, MAX_TOOL_INPUT_CHARS) : undefined
     }
     case 'message_bot': {
       const target = text('botId').trim()

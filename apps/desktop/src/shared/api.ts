@@ -148,11 +148,14 @@ import type {
   BotAttachmentsListResult,
   BotCompactionResult,
   BotDetail,
+  BotKnowledgeItem,
+  BotKnowledgeListOptions,
   BotListInfo,
   BotPromptOptions,
   BotRuleItem,
   BotSummary,
   CreateBotInput,
+  SaveBotSkillInput,
   UpdateBotInput,
 } from './bots'
 import type { IssueState, PullRequestState } from './github'
@@ -983,9 +986,15 @@ export interface BotsApi {
   getAttachment(botId: string, attachmentId: string): Promise<BotAttachmentRecord | null>
   /** Permanently delete a bot attachment (DB row, FTS row, and stored file). Message history stays intact. */
   deleteAttachment(botId: string, attachmentId: string): Promise<boolean>
-  /** List all saved rules for a bot ordered most-recently-used / updated first. */
+  /** List saved knowledge entries (rules and/or skills) for a bot, optionally filtered by kind and/or FTS query (does not touch `last_used_at`). */
+  listKnowledge(botId: string, options?: BotKnowledgeListOptions): Promise<BotKnowledgeItem[]>
+  /** Create or update a user-authored or bot-authored skill (and optionally add/remove its linked attachments). */
+  saveSkill(botId: string, input: SaveBotSkillInput): Promise<BotKnowledgeItem>
+  /** Permanently delete a saved knowledge entry (rule or skill) along with its FTS row and any linked attachments. */
+  deleteKnowledge(botId: string, id: number): Promise<boolean>
+  /** List all saved rules for a bot ordered most-recently-used / updated first (thin compatibility wrapper over `listKnowledge`). */
   listRules(botId: string): Promise<BotRuleItem[]>
-  /** Permanently delete a saved rule for a bot (DB row and FTS row). */
+  /** Permanently delete a saved rule for a bot (thin compatibility wrapper over `deleteKnowledge`). */
   deleteRule(botId: string, ruleId: number): Promise<boolean>
 }
 

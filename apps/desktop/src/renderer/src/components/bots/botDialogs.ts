@@ -4,7 +4,7 @@
 import { createElement } from 'react'
 import { BotMessageSquare, Minimize2 } from 'lucide-react'
 import type { AgentModelInfo } from '@shared/agentChat'
-import { botNameError, type BotAttachmentRecord, type BotRuleItem, type BotSummary } from '@shared/bots'
+import { botNameError, type BotAttachmentRecord, type BotKnowledgeItem, type BotSummary } from '@shared/bots'
 import { modelRefKey, parseModelRefKey } from '@shared/settings'
 import { useBots } from '@renderer/state/botStore'
 import { useMcp } from '@renderer/state/mcpStore'
@@ -209,16 +209,19 @@ export async function confirmDeleteAttachment(botId: string, attachment: BotAtta
   return useBots.getState().deleteBotAttachment(botId, attachment.id)
 }
 
-/** Ask for confirmation and permanently delete a saved bot rule. */
-export async function confirmDeleteRule(botId: string, rule: BotRuleItem): Promise<boolean> {
+/** Ask for confirmation and permanently delete a saved bot knowledge entry (rule or skill). */
+export async function confirmDeleteKnowledge(botId: string, item: BotKnowledgeItem): Promise<boolean> {
+  const isSkill = item.kind === 'skill'
   const confirmed = await confirm({
-    title: 'Remove rule?',
-    description: rule.content,
-    confirmLabel: 'Remove rule',
+    title: isSkill ? 'Remove skill?' : 'Remove rule?',
+    description: isSkill
+      ? `${item.name ?? `Skill #${item.id}`}${item.description ? ` — ${item.description}` : ''}. Any attachments linked to this skill will also be permanently removed.`
+      : item.content,
+    confirmLabel: isSkill ? 'Remove skill' : 'Remove rule',
     danger: true,
   })
   if (!confirmed) return false
-  return useBots.getState().deleteBotRule(botId, rule.id)
+  return useBots.getState().deleteBotKnowledge(botId, item.id)
 }
 
 /** Ask for confirmation and delete `bot`, its live session, its home folder, and its messages. */

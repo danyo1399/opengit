@@ -7,6 +7,7 @@ import {
   AlertTriangle,
   ArrowDown,
   ArrowLeft,
+  BookOpen,
   BotMessageSquare,
   Clock,
   CornerDownRight,
@@ -24,7 +25,6 @@ import {
   PinOff,
   Plus,
   Reply,
-  ScrollText,
   Send,
   Settings,
   Square,
@@ -79,7 +79,7 @@ import {
 import { cx } from '@renderer/util/cx'
 import { joinPath } from '@renderer/util/paths'
 import { BotAttachmentsView } from './BotAttachmentsView'
-import { BotRulesView } from './BotRulesView'
+import { BotKnowledgeView } from './BotKnowledgeView'
 import { confirmDeleteBot, openCompactBotDialog, openCreateBotDialog, openEditBotDialog } from './botDialogs'
 import '../../styles/agentChat.css'
 import '../../styles/bots.css'
@@ -624,7 +624,7 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
   const draft = useBots((state) => state.drafts[bot.id] ?? '')
   const storedAttachments = useBots((state) => state.attachmentsByBot[bot.id])
   const attachmentsLoaded = useBots((state) => Boolean(state.attachmentsLoadedByBot[bot.id]))
-  const storedRuleCount = useBots((state) => state.rulesByBot[bot.id]?.length ?? 0)
+  const storedKnowledgeCount = useBots((state) => state.knowledgeByBot[bot.id]?.length ?? 0)
   const {
     showList,
     sendPrompt,
@@ -641,7 +641,7 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
   const showPreferences = useApp((state) => state.showPreferences)
 
   const [highlightedId, setHighlightedId] = useState<string | null>(null)
-  const [activeSubView, setActiveSubView] = useState<'chat' | 'attachments' | 'rules'>('chat')
+  const [activeSubView, setActiveSubView] = useState<'chat' | 'attachments' | 'knowledge'>('chat')
   const [pendingJumpMessageId, setPendingJumpMessageId] = useState<string | null>(null)
   const [imagePreview, setImagePreview] = useState<
     | { kind: 'pending'; key: number }
@@ -652,9 +652,9 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
   const queuedListRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
   const highlightTimerRef = useRef<number | null>(null)
-  const activeSubViewRef = useRef<'chat' | 'attachments' | 'rules'>('chat')
+  const activeSubViewRef = useRef<'chat' | 'attachments' | 'knowledge'>('chat')
   activeSubViewRef.current = activeSubView
-  const prevSubViewRef = useRef<'chat' | 'attachments' | 'rules'>('chat')
+  const prevSubViewRef = useRef<'chat' | 'attachments' | 'knowledge'>('chat')
   const botIdRef = useRef(bot.id)
   botIdRef.current = bot.id
   const savedScrollRef = useRef<(AutoScrollSnapshot & { botId: string }) | null>(null)
@@ -673,8 +673,8 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
       next:
         | 'chat'
         | 'attachments'
-        | 'rules'
-        | ((prev: 'chat' | 'attachments' | 'rules') => 'chat' | 'attachments' | 'rules'),
+        | 'knowledge'
+        | ((prev: 'chat' | 'attachments' | 'knowledge') => 'chat' | 'attachments' | 'knowledge'),
     ) => {
       const prev = activeSubViewRef.current
       const target = typeof next === 'function' ? next(prev) : next
@@ -898,10 +898,10 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
         onSelect: () => switchSubView((prev) => (prev === 'attachments' ? 'chat' : 'attachments')),
       },
       {
-        label: storedRuleCount > 0 ? `Rules (${storedRuleCount})` : 'Rules',
-        icon: <ScrollText />,
-        checked: activeSubView === 'rules',
-        onSelect: () => switchSubView((prev) => (prev === 'rules' ? 'chat' : 'rules')),
+        label: storedKnowledgeCount > 0 ? `Knowledge (${storedKnowledgeCount})` : 'Knowledge',
+        icon: <BookOpen />,
+        checked: activeSubView === 'knowledge',
+        onSelect: () => switchSubView((prev) => (prev === 'knowledge' ? 'chat' : 'knowledge')),
       },
       {
         label: !showThinkingAndTools && hiddenCount > 0 ? `Show thinking & tool calls (${hiddenCount})` : 'Show thinking & tool calls',
@@ -980,14 +980,14 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
             data-testid="bot-attachments-toggle"
           />
           <IconButton
-            icon={ScrollText}
-            label={storedRuleCount > 0 ? `Rules (${storedRuleCount})` : 'Rules'}
-            tip={storedRuleCount > 0 ? `Rules (${storedRuleCount})` : 'View saved rules'}
+            icon={BookOpen}
+            label={storedKnowledgeCount > 0 ? `Knowledge (${storedKnowledgeCount})` : 'Knowledge'}
+            tip={storedKnowledgeCount > 0 ? `Knowledge (${storedKnowledgeCount})` : 'View knowledge (rules and skills)'}
             size="sm"
-            active={activeSubView === 'rules'}
-            aria-pressed={activeSubView === 'rules'}
-            onClick={() => switchSubView((prev) => (prev === 'rules' ? 'chat' : 'rules'))}
-            data-testid="bot-rules-toggle"
+            active={activeSubView === 'knowledge'}
+            aria-pressed={activeSubView === 'knowledge'}
+            onClick={() => switchSubView((prev) => (prev === 'knowledge' ? 'chat' : 'knowledge'))}
+            data-testid="bot-knowledge-toggle"
           />
           <IconButton
             icon={showThinkingAndTools ? Eye : EyeOff}
@@ -1105,8 +1105,16 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
           }}
           onPreviewImage={(item) => setImagePreview({ kind: 'message', items: [item], index: 0 })}
         />
-      ) : activeSubView === 'rules' ? (
-        <BotRulesView bot={bot} onBack={() => switchSubView('chat')} />
+      ) : activeSubView === 'knowledge' ? (
+        <BotKnowledgeView
+          bot={bot}
+          onBack={() => switchSubView('chat')}
+          onJumpToMessage={(messageId) => {
+            savedScrollRef.current = null
+            switchSubView('chat')
+            setPendingJumpMessageId(String(messageId))
+          }}
+        />
       ) : (
       <div className="og-chat__body">
         <div className="og-chat__transcript-wrap">

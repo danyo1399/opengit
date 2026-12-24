@@ -1,15 +1,28 @@
 /**
- * Retrieval and rule tools for long-lived Bots, registered as the
- * first residents of `BotToolRegistry` under category `'retrieval'`:
+ * Retrieval, rule, and skill tools for long-lived Bots, registered in
+ * `BotToolRegistry` under category `'retrieval'`:
  * - `bot_search_history`: FTS5 BM25 search over the bot's own SQLite message history.
  * - `bot_read_message`: read one full message by ID (tool output included; thinking excluded).
- * - `add_rule`: upsert a deduplicated rule entry into `bot_rules` with LRU pruning.
+ * - `add_rule`: upsert a deduplicated rule entry into `bot_knowledge` (`kind='rule'`) with 500-item LRU pruning.
  * - `list_rules`: FTS5 search (or recent listing) over the bot's saved rules.
  * - `remove_rule`: delete one saved rule by `#id` scoped to the calling bot.
+ * - `list_skills`: FTS5 search (or recent listing) over the bot's saved skills (`kind='skill'`).
+ * - `get_skill`: load a skill's full Markdown instructions and attachment manifest by name or id.
+ * - `add_skill`: validate and upsert a skill by normalized name (mutating, audited).
+ * - `remove_skill`: delete a skill by id or name along with any linked attachments (mutating, audited).
  *
- * All five tools operate strictly within `ctx.botId`'s own SQLite rows.
+ * All tools operate strictly within `ctx.botId`'s own SQLite rows.
  */
+import {
+  formatAttachmentBytes,
+  skillContentError,
+  skillDescriptionError,
+  skillNameError,
+  type BotAttachmentRecord,
+  type BotKnowledgeKind,
+} from '../shared/bots'
 import type { AgentCustomTool } from './aiBackend'
+import { hardDeleteBotKnowledge } from './botAttachmentStore'
 import type { BotsDb } from './botsDb'
 import { BotToolRegistry, type BotTool, type BotToolContext } from './botToolRegistry'
 
@@ -19,6 +32,10 @@ export const BOT_RETRIEVAL_TOOL_NAMES: readonly string[] = [
   'add_rule',
   'list_rules',
   'remove_rule',
+  'list_skills',
+  'get_skill',
+  'add_skill',
+  'remove_skill',
 ]
 
 export const BOT_INTERNAL_TOOL_NAMES: ReadonlySet<string> = new Set(BOT_RETRIEVAL_TOOL_NAMES)
@@ -38,15 +55,19 @@ function optionalInt(value: unknown): number | undefined {
 
 export interface CreateRetrievalBotToolsOptions {
   getDb: () => BotsDb
-  /** Optional lookup for the latest persisted message ID in this bot's transcript (default sourceMessageId for `add_rule`). */
+  /** Optional lookup for the latest persisted message ID in this bot's transcript (default sourceMessageId for `add_rule` / `add_skill`). */
   getLatestMessageId?: () => number | null
-  /** Optional callback fired after rules are added, updated, or removed so open UI panes and `AGENTS.md` refresh. */
+  /** Optional callback fired after rules are added, updated, or removed (compatibility hook). */
   onRulesChanged?: (botId: string) => void | Promise<void>
+  /** Optional callback fired after rules or skills change so UI panes refresh (and `AGENTS.md` refreshes for rules). */
+  onKnowledgeChanged?: (botId: string, kind: BotKnowledgeKind) => void | Promise<void>
+  /** Optional callback fired when deleting a knowledge entry cascades stored attachments. */
+  onAttachmentsRemoved?: (botId: string, attachments: BotAttachmentRecord[]) => void
 }
 
-/** Build the five SQLite-backed retrieval and rule `BotTool` definitions. */
+/** Build the SQLite-backed retrieval, rule, and skill `BotTool` definitions. */
 export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions): BotTool[] {
-  const { getDb, getLatestMessageId, onRulesChanged } = options
+  const { getDb, getLatestMessageId, onRulesChanged, onKnowledgeChanged, onAttachmentsRemoved } = options
 
   const searchHistoryTool: BotTool = {
     name: 'bot_search_history',
@@ -119,9 +140,14 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
       }
       if (attachments.length > 0) {
         const lines = attachments.map((att) => {
-          const msgRef = att.messageId !== null ? `messageId: ${att.messageId}` : 'unlinked'
+          const ref =
+            att.messageId !== null
+              ? `messageId: ${att.messageId}`
+              : att.knowledgeId !== null && att.knowledgeId !== undefined
+                ? `knowledgeId: ${att.knowledgeId}`
+                : 'unlinked'
           const excerpt = att.excerpt.replace(/\s+/g, ' ').trim()
-          return `- attachmentId: ${att.attachmentId} | ${att.kind} | ${att.name} (${msgRef}): ${excerpt}`
+          return `- attachmentId: ${att.attachmentId} | ${att.kind} | ${att.name} (${ref}): ${excerpt}`
         })
         sections.push(
           `Found ${attachments.length} matching ${attachments.length === 1 ? 'attachment' : 'attachments'} (use bot_read_attachment to inspect):\n${lines.join('\n')}`,
@@ -247,6 +273,7 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
       const explicitSource = optionalInt(params.sourceMessageId)
       const sourceMessageId = explicitSource ?? getLatestMessageId?.() ?? null
       const result = getDb().addRule(ctx.botId, { content, sourceMessageId })
+      await onKnowledgeChanged?.(ctx.botId, 'rule')
       await onRulesChanged?.(ctx.botId)
       const verb = result.updated ? 'Updated' : 'Saved'
       return {
@@ -351,6 +378,7 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
           isError: true,
         }
       }
+      await onKnowledgeChanged?.(ctx.botId, 'rule')
       await onRulesChanged?.(ctx.botId)
       return {
         text: `Removed rule #${deleted.id}: ${deleted.content}`,
@@ -359,7 +387,356 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
     },
   }
 
-  return [searchHistoryTool, readMessageTool, addRuleTool, listRulesTool, removeRuleTool]
+  const listSkillsTool: BotTool = {
+    name: 'list_skills',
+    label: 'List skills',
+    category: 'retrieval',
+    approval: 'none',
+    readOnlySafe: true,
+    mutating: false,
+    promptSnippet: 'Search or list saved skills (name, description, and id) for this bot',
+    description:
+      'Search this bot’s saved skills by name, description, or instructions using full-text search, or omit query to list the most recently used skills. Returns summaries (- <name>: <description> (id: <id>)); call get_skill to load full instructions and any attached files.',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: {
+          type: 'string',
+          description: 'Optional search query over skill names, descriptions, and instructions. Omit to list recent skills.',
+        },
+        limit: {
+          type: 'integer',
+          description: 'Maximum number of skills to return (1–50, default 20).',
+          minimum: 1,
+          maximum: 50,
+        },
+      },
+      additionalProperties: false,
+    },
+    summarize(args) {
+      const params = asRecord(args)
+      return typeof params.query === 'string' && params.query ? params.query : 'recent'
+    },
+    async handler(ctx: BotToolContext, args: unknown) {
+      if (ctx.signal?.aborted) return { text: 'Aborted.', details: { aborted: true } }
+      const params = asRecord(args)
+      const query = typeof params.query === 'string' ? params.query.trim() : undefined
+      const limit = optionalInt(params.limit)
+      const skills = getDb().searchKnowledge(ctx.botId, {
+        kind: 'skill',
+        query: query || undefined,
+        limit,
+        touch: true,
+      })
+
+      if (skills.length === 0) {
+        return {
+          text: query ? `No saved skills matched "${query}".` : 'No skills saved yet.',
+          details: { count: 0, skills: [] },
+        }
+      }
+
+      const lines = skills.map((skill) => {
+        const name = skill.name ?? `skill-${skill.id}`
+        const desc = (skill.description ?? '').replace(/\s+/g, ' ').trim()
+        return `- ${name}: ${desc} (id: ${skill.id})`
+      })
+      return {
+        text: `Found ${skills.length} ${skills.length === 1 ? 'skill' : 'skills'}:\n${lines.join('\n')}`,
+        details: {
+          count: skills.length,
+          skills: skills.map((skill) => ({
+            id: skill.id,
+            name: skill.name,
+            description: skill.description,
+            updatedAt: skill.updatedAt,
+            lastUsedAt: skill.lastUsedAt,
+          })),
+        },
+      }
+    },
+  }
+
+  const getSkillTool: BotTool = {
+    name: 'get_skill',
+    label: 'Get skill',
+    category: 'retrieval',
+    approval: 'none',
+    readOnlySafe: true,
+    mutating: false,
+    promptSnippet: 'Load a saved skill’s full Markdown instructions and attachment manifest by name or id',
+    description:
+      'Load one saved skill belonging to this bot by its slug name or numeric id. Returns the full Markdown instructions and a manifest of any attached reference files or scripts (use bot_read_attachment(attachmentId) to read extracted text/descriptions, or storedPath with sandbox tools for scripts).',
+    parameters: {
+      type: 'object',
+      properties: {
+        name: {
+          type: 'string',
+          description: 'Slug name of the skill to load (e.g. from list_skills).',
+        },
+        id: {
+          type: 'integer',
+          description: 'Numeric id of the skill to load (e.g. from list_skills).',
+        },
+      },
+      additionalProperties: false,
+    },
+    summarize(args) {
+      const params = asRecord(args)
+      if (typeof params.name === 'string' && params.name.trim()) return params.name.trim()
+      return params.id !== undefined ? `#${String(params.id)}` : ''
+    },
+    async handler(ctx: BotToolContext, args: unknown) {
+      if (ctx.signal?.aborted) return { text: 'Aborted.', details: { aborted: true } }
+      const params = asRecord(args)
+      const rawName = typeof params.name === 'string' ? params.name.trim() : ''
+      const hasIdArg = params.id !== undefined && params.id !== null && params.id !== ''
+      const id = hasIdArg ? optionalInt(params.id) : undefined
+
+      if (!rawName && !hasIdArg) {
+        return { text: 'Provide either a skill name or numeric id.', details: { found: false }, isError: true }
+      }
+      if (hasIdArg && (id === undefined || id <= 0)) {
+        return { text: 'Provide a valid positive numeric skill id.', details: { found: false }, isError: true }
+      }
+
+      const db = getDb()
+      let skill = null
+      if (id !== undefined && rawName) {
+        const byId = db.getKnowledge(ctx.botId, { id, kind: 'skill', touch: false })
+        const byName = db.getKnowledge(ctx.botId, { name: rawName, kind: 'skill', touch: false })
+        if (!byId && !byName) {
+          return {
+            text: `Skill "${rawName}" (#${id}) was not found for this bot.`,
+            details: { found: false },
+            isError: true,
+          }
+        }
+        if (!byId || !byName || byId.id !== byName.id) {
+          return {
+            text: `Ambiguous skill lookup: id #${id} and name "${rawName}" do not refer to the same skill.`,
+            details: { found: false, ambiguous: true },
+            isError: true,
+          }
+        }
+        skill = db.getKnowledge(ctx.botId, { id: byId.id, kind: 'skill', touch: true })
+      } else {
+        skill = db.getKnowledge(ctx.botId, {
+          ...(id !== undefined ? { id } : { name: rawName }),
+          kind: 'skill',
+          touch: true,
+        })
+      }
+
+      if (!skill) {
+        const label = rawName ? `"${rawName}"` : `#${id}`
+        return { text: `Skill ${label} was not found for this bot.`, details: { found: false }, isError: true }
+      }
+
+      const attachments = db.listAttachmentsByKnowledge(ctx.botId, skill.id)
+      const sections: string[] = [
+        `Skill "${skill.name}" (id: ${skill.id})`,
+        ...(skill.description ? [`Description: ${skill.description}`] : []),
+        skill.content,
+      ]
+      const manifest = attachments.map((att) => ({
+        id: att.id,
+        originalName: att.originalName,
+        storedPath: att.storedPath,
+        mimeType: att.mimeType,
+        size: att.sizeBytes,
+      }))
+      if (manifest.length > 0) {
+        const attLines = manifest.map(
+          (att) =>
+            `- ${att.originalName} (id: ${att.id}, mimeType: ${att.mimeType}, size: ${formatAttachmentBytes(att.size)} [${att.size} bytes], storedPath: ${att.storedPath})`,
+        )
+        sections.push(
+          `Attachments (use bot_read_attachment(attachmentId) for extracted text/descriptions, or storedPath for scripts via sandbox tools):\n${attLines.join('\n')}`,
+        )
+      }
+
+      return {
+        text: sections.join('\n\n'),
+        details: { found: true, skill, attachments: manifest },
+      }
+    },
+  }
+
+  const addSkillTool: BotTool = {
+    name: 'add_skill',
+    label: 'Add skill',
+    category: 'retrieval',
+    approval: 'none',
+    readOnlySafe: false,
+    mutating: true,
+    promptSnippet: 'Save or update a reusable skill (name slug, description, and Markdown instructions)',
+    description:
+      'Save a reusable skill for this bot (or update an existing skill with the same normalized name). Follow Agent Skills conventions: name must be lowercase letters/digits/single hyphens (≤64 chars), description is required (≤1024 chars) explaining when to use the skill, and content is the Markdown instructions.',
+    parameters: {
+      type: 'object',
+      properties: {
+        name: {
+          type: 'string',
+          description: 'Unique skill slug: lowercase letters, digits, and single internal hyphens (≤64 chars), e.g. "release-checklist".',
+        },
+        description: {
+          type: 'string',
+          description: 'Concise description of what the skill does and when to use it (required, ≤1024 chars).',
+        },
+        content: {
+          type: 'string',
+          description: 'Full Markdown instructions for carrying out the skill (required).',
+        },
+        sourceMessageId: {
+          type: 'integer',
+          description: 'Optional numeric message ID where this skill came from.',
+        },
+      },
+      required: ['name', 'description', 'content'],
+      additionalProperties: false,
+    },
+    summarize(args) {
+      const params = asRecord(args)
+      const name = typeof params.name === 'string' ? params.name.trim() : ''
+      const desc = typeof params.description === 'string' ? params.description.replace(/\s+/g, ' ').trim() : ''
+      const combined = name && desc ? `${name}: ${desc}` : name || desc
+      return combined.length > 120 ? `${combined.slice(0, 119).trimEnd()}…` : combined
+    },
+    async handler(ctx: BotToolContext, args: unknown) {
+      if (ctx.signal?.aborted) return { text: 'Aborted.', details: { aborted: true } }
+      const params = asRecord(args)
+      const name = typeof params.name === 'string' ? params.name.trim() : ''
+      const description = typeof params.description === 'string' ? params.description.trim() : ''
+      const content = typeof params.content === 'string' ? params.content.trim() : ''
+
+      const validationError = skillNameError(name) ?? skillDescriptionError(description) ?? skillContentError(content)
+      if (validationError) {
+        return { text: validationError, details: { saved: false }, isError: true }
+      }
+
+      const explicitSource = optionalInt(params.sourceMessageId)
+      const sourceMessageId = explicitSource ?? getLatestMessageId?.() ?? null
+      const result = getDb().upsertKnowledge(ctx.botId, {
+        kind: 'skill',
+        name,
+        description,
+        content,
+        sourceMessageId,
+      })
+      await onKnowledgeChanged?.(ctx.botId, 'skill')
+      const verb = result.updated ? 'Updated' : 'Saved'
+      return {
+        text: `${verb} skill "${result.item.name}" (id: ${result.item.id}): ${result.item.description}`,
+        activityDetail: `${verb} skill "${result.item.name}" (#${result.item.id})`,
+        details: { saved: true, updated: result.updated, skill: result.item },
+      }
+    },
+  }
+
+  const removeSkillTool: BotTool = {
+    name: 'remove_skill',
+    label: 'Remove skill',
+    category: 'retrieval',
+    approval: 'none',
+    readOnlySafe: false,
+    mutating: true,
+    promptSnippet: 'Delete one saved skill by its numeric id or slug name',
+    description:
+      'Permanently delete a saved skill belonging to this bot by its numeric id or slug name (and any attachments linked to that skill).',
+    parameters: {
+      type: 'object',
+      properties: {
+        id: {
+          type: 'integer',
+          description: 'Numeric id of the skill to remove (e.g. from list_skills).',
+        },
+        name: {
+          type: 'string',
+          description: 'Slug name of the skill to remove.',
+        },
+      },
+      additionalProperties: false,
+    },
+    summarize(args) {
+      const params = asRecord(args)
+      if (typeof params.name === 'string' && params.name.trim()) return params.name.trim()
+      return params.id !== undefined ? `#${String(params.id)}` : ''
+    },
+    async handler(ctx: BotToolContext, args: unknown) {
+      if (ctx.signal?.aborted) return { text: 'Aborted.', details: { aborted: true } }
+      const params = asRecord(args)
+      const rawName = typeof params.name === 'string' ? params.name.trim() : ''
+      const hasIdArg = params.id !== undefined && params.id !== null && params.id !== ''
+      const id = hasIdArg ? optionalInt(params.id) : undefined
+
+      if (!rawName && !hasIdArg) {
+        return { text: 'Provide either a skill id or name to remove.', details: { removed: false }, isError: true }
+      }
+      if (hasIdArg && (id === undefined || id <= 0)) {
+        return { text: 'Provide a valid positive numeric skill id.', details: { removed: false }, isError: true }
+      }
+
+      const db = getDb()
+      let target = null
+      if (id !== undefined && rawName) {
+        const byId = db.getKnowledge(ctx.botId, { id, kind: 'skill', touch: false })
+        const byName = db.getKnowledge(ctx.botId, { name: rawName, kind: 'skill', touch: false })
+        if (!byId && !byName) {
+          return {
+            text: `Skill "${rawName}" (#${id}) was not found for this bot.`,
+            details: { removed: false },
+            isError: true,
+          }
+        }
+        if (!byId || !byName || byId.id !== byName.id) {
+          return {
+            text: `Ambiguous skill removal: id #${id} and name "${rawName}" do not refer to the same skill.`,
+            details: { removed: false, ambiguous: true },
+            isError: true,
+          }
+        }
+        target = byId
+      } else {
+        target = db.getKnowledge(ctx.botId, {
+          ...(id !== undefined ? { id } : { name: rawName }),
+          kind: 'skill',
+          touch: false,
+        })
+      }
+
+      if (!target) {
+        const label = rawName ? `"${rawName}"` : `#${id}`
+        return { text: `Skill ${label} was not found for this bot.`, details: { removed: false }, isError: true }
+      }
+
+      const deleted = await hardDeleteBotKnowledge(db, ctx.botId, target.id, 'skill')
+      if (!deleted) {
+        return { text: `Skill #${target.id} was not found for this bot.`, details: { removed: false }, isError: true }
+      }
+      if (deleted.removedAttachments.length > 0) {
+        onAttachmentsRemoved?.(ctx.botId, deleted.removedAttachments)
+      }
+      await onKnowledgeChanged?.(ctx.botId, 'skill')
+      return {
+        text: `Removed skill "${deleted.item.name}" (id: ${deleted.item.id}).`,
+        activityDetail: `Removed skill "${deleted.item.name}" (#${deleted.item.id})`,
+        details: { removed: true, skill: deleted.item, removedAttachments: deleted.removedAttachments.length },
+      }
+    },
+  }
+
+  return [
+    searchHistoryTool,
+    readMessageTool,
+    addRuleTool,
+    listRulesTool,
+    removeRuleTool,
+    listSkillsTool,
+    getSkillTool,
+    addSkillTool,
+    removeSkillTool,
+  ]
 }
 
 /** Register the five retrieval and rule tools into `registry`. */

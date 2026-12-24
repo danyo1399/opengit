@@ -289,7 +289,7 @@ describe('schema v7 -> v8 migration and bot_attachments FTS5', () => {
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(11)
+    expect(BOTS_SCHEMA_VERSION).toBe(12)
 
     const msgId = db.insertMessage('bot-a', { kind: 'user', text: 'See attached', at: 1100 }, 1100)
     const rec: BotAttachmentRecord = {
@@ -673,16 +673,36 @@ describe('copy-on-attach storage, extraction, tools, queueing, and audit logging
     await waitFor(() => turnCount === 1)
 
     // Queue a text file and remove it -> row + stored file must be deleted.
+    // Also link a second attachment to a skill (messageId === null, knowledgeId !== null)
+    // and verify unlinked cleanup NEVER deletes knowledge-owned attachments.
+    const skill = await manager.api.saveSkill(bot.id, {
+      name: 'cleanup-guard',
+      description: 'Verifies knowledge attachments survive unlinked cleanup',
+      content: 'Keep my attachment safe.',
+      addAttachments: [{ path: removedFile }],
+    })
+    const skillAtt = (await manager.api.listAttachments(bot.id)).attachments.find((a) => a.knowledgeId === skill.id)!
+    expect(skillAtt).toBeDefined()
+    expect(skillAtt.messageId).toBeNull()
+    expect(existsSync(skillAtt.storedPath)).toBe(true)
+
     await manager.api.prompt(bot.id, '', { attachments: [{ path: removedFile }] })
     const withRemoved = await manager.api.listAttachments(bot.id)
-    expect(withRemoved.attachments).toHaveLength(1)
-    const removedStoredPath = withRemoved.attachments[0].storedPath
+    expect(withRemoved.attachments).toHaveLength(2)
+    const unlinkedAtt = withRemoved.attachments.find((a) => a.knowledgeId === null)!
+    const removedStoredPath = unlinkedAtt.storedPath
     expect(existsSync(removedStoredPath)).toBe(true)
 
     const removeQueueId = (await manager.api.open(bot.id)).transcript.queued![0].id
     await manager.api.removeQueued(bot.id, removeQueueId)
-    await waitFor(async () => (await manager.api.listAttachments(bot.id)).attachments.length === 0)
+    await waitFor(async () => (await manager.api.listAttachments(bot.id)).attachments.length === 1)
     await waitFor(() => !existsSync(removedStoredPath))
+    expect(existsSync(skillAtt.storedPath)).toBe(true)
+
+    // Clean up the skill before continuing the steer test so attachment count assertions stay exact.
+    expect(await manager.api.deleteKnowledge(bot.id, skill.id)).toBe(true)
+    await waitFor(() => !existsSync(skillAtt.storedPath))
+    expect((await manager.api.listAttachments(bot.id)).attachments).toHaveLength(0)
 
     // Queue an image attachment, steer it, deliver steer, and verify linking + post-turn description.
     await manager.api.prompt(bot.id, 'Inspect steered image', { attachments: [{ path: steeredImage }] })

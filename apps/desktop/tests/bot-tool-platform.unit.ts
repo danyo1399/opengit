@@ -5,6 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { AgentChatEvent, AgentModelInfo } from '../src/shared/agentChat'
+import { defaultBotSettings } from '../src/shared/bots'
 import { DEFAULT_SETTINGS, effectivePiShellTool } from '../src/shared/settings'
 import type { AiSettings, AppEvents } from '../src/shared/types'
 import { activityLog, clearActivity, recordActivity } from '../src/main/activity'
@@ -359,6 +360,10 @@ describe('BotToolRegistry registration, metadata, and policy evaluation', () => 
       'add_rule',
       'list_rules',
       'remove_rule',
+      'list_skills',
+      'get_skill',
+      'add_skill',
+      'remove_skill',
     ])
     expect(registry.get('add_rule')).toMatchObject({
       category: 'retrieval',
@@ -373,6 +378,30 @@ describe('BotToolRegistry registration, metadata, and policy evaluation', () => 
       readOnlySafe: true,
     })
     expect(registry.get('remove_rule')).toMatchObject({
+      category: 'retrieval',
+      approval: 'none',
+      mutating: true,
+      readOnlySafe: false,
+    })
+    expect(registry.get('list_skills')).toMatchObject({
+      category: 'retrieval',
+      approval: 'none',
+      mutating: false,
+      readOnlySafe: true,
+    })
+    expect(registry.get('get_skill')).toMatchObject({
+      category: 'retrieval',
+      approval: 'none',
+      mutating: false,
+      readOnlySafe: true,
+    })
+    expect(registry.get('add_skill')).toMatchObject({
+      category: 'retrieval',
+      approval: 'none',
+      mutating: true,
+      readOnlySafe: false,
+    })
+    expect(registry.get('remove_skill')).toMatchObject({
       category: 'retrieval',
       approval: 'none',
       mutating: true,
@@ -426,6 +455,10 @@ describe('BotToolRegistry registration, metadata, and policy evaluation', () => 
         'add_rule',
         'list_rules',
         'remove_rule',
+        'list_skills',
+        'get_skill',
+        'add_skill',
+        'remove_skill',
         'git_status',
         'create_issue',
         'message_bot',
@@ -444,12 +477,16 @@ describe('BotToolRegistry registration, metadata, and policy evaluation', () => 
         'bot_read_message',
         'add_rule',
         'list_rules',
+        'list_skills',
+        'get_skill',
         'git_status',
         'message_bot',
         'bot_status',
       ]),
     )
     expect(toolSet.readOnlyTools).not.toContain('remove_rule')
+    expect(toolSet.readOnlyTools).not.toContain('add_skill')
+    expect(toolSet.readOnlyTools).not.toContain('remove_skill')
     expect(toolSet.readOnlyTools).not.toContain('bash')
     expect(toolSet.readOnlyTools).not.toContain('powershell')
     expect(toolSet.readOnlyTools).not.toContain('write')
@@ -864,7 +901,7 @@ describe('Persisted per-bot approvals, BotToolContext, and audit logging', () =>
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(11)
+    expect(BOTS_SCHEMA_VERSION).toBe(12)
 
     const verifyCols = new DatabaseSync(dbPath) as unknown as {
       prepare(sql: string): { all(): Array<{ name: string }> }
@@ -1391,5 +1428,169 @@ describe('Persisted per-bot approvals, BotToolContext, and audit logging', () =>
     // remove_rule triggers mutating activity log entry via BotToolRegistry.
     const auditCalls = activityLog('bot')
     expect(auditCalls.some((e) => e.label.includes('Remove rule') && e.ok)).toBe(true)
+  })
+
+  it('handles list_skills, get_skill (with attachment manifest), add_skill validation/upsert, and remove_skill auditing', async () => {
+    const dir = await makeTempDir()
+    const db = openBotsDb(path.join(dir, 'bots.sqlite'))
+    closeables.push(() => db.close())
+    db.insertBot({
+      id: 'bot-a',
+      name: 'Bot A',
+      createdAt: 1000,
+      updatedAt: 1000,
+      profile: 'Bot A',
+      model: null,
+      reasoningEffort: null,
+      settings: defaultBotSettings(),
+      piSessionFile: null,
+      greeted: false,
+      lastMessage: null,
+      lastMessageAt: null,
+      unread: 0,
+    })
+    db.insertBot({
+      id: 'bot-b',
+      name: 'Bot B',
+      createdAt: 1000,
+      updatedAt: 1000,
+      profile: 'Bot B',
+      model: null,
+      reasoningEffort: null,
+      settings: defaultBotSettings(),
+      piSessionFile: null,
+      greeted: false,
+      lastMessage: null,
+      lastMessageAt: null,
+      unread: 0,
+    })
+
+    const changes: Array<{ botId: string; kind: string }> = []
+    const removedAtts: string[] = []
+    const registry = new BotToolRegistry()
+    registerRetrievalBotTools(registry, {
+      getDb: () => db,
+      getLatestMessageId: () => 42,
+      onKnowledgeChanged: (botId, kind) => {
+        changes.push({ botId, kind })
+      },
+      onAttachmentsRemoved: (_botId, atts) => {
+        removedAtts.push(...atts.map((a) => a.id))
+      },
+    })
+
+    const toolsA = registry.buildSessionToolSet({ botId: 'bot-a', botName: 'Bot A', homeDir: dir }).customTools
+    const listSkillsA = toolsA.find((t) => t.name === 'list_skills')!
+    const getSkillA = toolsA.find((t) => t.name === 'get_skill')!
+    const addSkillA = toolsA.find((t) => t.name === 'add_skill')!
+    const removeSkillA = toolsA.find((t) => t.name === 'remove_skill')!
+
+    const toolsB = registry.buildSessionToolSet({ botId: 'bot-b', botName: 'Bot B', homeDir: dir }).customTools
+    const addSkillB = toolsB.find((t) => t.name === 'add_skill')!
+
+    // Validation: invalid slug, overly long name/description, missing content.
+    expect((await addSkillA.execute({ name: 'BadSlug', description: 'desc', content: 'steps' })).isError).toBe(true)
+    expect((await addSkillA.execute({ name: '-leading', description: 'desc', content: 'steps' })).isError).toBe(true)
+    expect((await addSkillA.execute({ name: 'trailing-', description: 'desc', content: 'steps' })).isError).toBe(true)
+    expect((await addSkillA.execute({ name: 'double--hyphen', description: 'desc', content: 'steps' })).isError).toBe(true)
+    expect((await addSkillA.execute({ name: 'a'.repeat(65), description: 'desc', content: 'steps' })).isError).toBe(true)
+    expect((await addSkillA.execute({ name: 'ok-slug', description: '', content: 'steps' })).isError).toBe(true)
+    expect((await addSkillA.execute({ name: 'ok-slug', description: 'x'.repeat(1025), content: 'steps' })).isError).toBe(true)
+    expect((await addSkillA.execute({ name: 'ok-slug', description: 'desc', content: '   ' })).isError).toBe(true)
+    expect(changes).toEqual([])
+
+    // Save skill + upsert by normalized name.
+    const saved = await addSkillA.execute({
+      name: 'release-checklist',
+      description: 'Release verification workflow',
+      content: '## Steps\n1. Run tests\n2. Tag release',
+    })
+    expect(saved.isError).toBeUndefined()
+    expect(saved.text).toContain('Saved skill "release-checklist"')
+    const skillId = (saved.details as { skill: { id: number; sourceMessageId: number | null } }).skill.id
+    expect((saved.details as { skill: { sourceMessageId: number | null } }).skill.sourceMessageId).toBe(42)
+
+    const upserted = await addSkillA.execute({
+      name: '  release-checklist  ',
+      description: 'Updated release workflow',
+      content: '## Steps\n1. Run typecheck and tests\n2. Tag release',
+    })
+    expect(upserted.isError).toBeUndefined()
+    expect(upserted.text).toContain('Updated skill "release-checklist"')
+    expect((upserted.details as { skill: { id: number } }).skill.id).toBe(skillId)
+
+    // Bot B can have its own skill with the same slug (bot-scoped unique index).
+    const savedB = await addSkillB.execute({
+      name: 'release-checklist',
+      description: 'Bot B private skill',
+      content: 'Private steps',
+    })
+    expect(savedB.isError).toBeUndefined()
+    const skillBId = (savedB.details as { skill: { id: number } }).skill.id
+
+    // Attach a stored file to Bot A's skill and verify get_skill returns the attachment manifest.
+    const attFile = path.join(dir, 'deploy.sh')
+    await fs.writeFile(attFile, '#!/bin/sh\necho deploy\n', 'utf8')
+    db.insertAttachment({
+      id: 'skill-att-1',
+      botId: 'bot-a',
+      messageId: null,
+      knowledgeId: skillId,
+      storedName: '0001-aaaa-deploy.sh',
+      storedPath: attFile,
+      originalPath: attFile,
+      originalName: 'deploy.sh',
+      mimeType: 'text/x-shellscript',
+      sizeBytes: 22,
+      kind: 'text',
+      extractionStatus: 'done',
+      extractionError: null,
+      extractedText: 'echo deploy',
+      imageDescription: '',
+      createdAt: 2000,
+    })
+
+    // list_skills searches name/description/content and returns "- <name>: <description> (id: <id>)".
+    const listed = await listSkillsA.execute({ query: 'typecheck' })
+    expect(listed.text).toContain(`- release-checklist: Updated release workflow (id: ${skillId})`)
+    expect(listed.text).not.toContain('Bot B private skill')
+
+    // get_skill by name or id returns full instructions + attachment manifest and handles errors/ambiguity.
+    const fetched = await getSkillA.execute({ name: 'Release Checklist' })
+    expect(fetched.isError).toBeUndefined()
+    expect(fetched.text).toContain('1. Run typecheck and tests')
+    expect(fetched.text).toContain('deploy.sh')
+    expect(fetched.text).toContain('skill-att-1')
+    expect((fetched.details as { attachments: Array<{ id: string; originalName: string; storedPath: string; mimeType: string; size: number }> }).attachments).toEqual([
+      {
+        id: 'skill-att-1',
+        originalName: 'deploy.sh',
+        storedPath: attFile,
+        mimeType: 'text/x-shellscript',
+        size: 22,
+      },
+    ])
+
+    expect((await getSkillA.execute({})).isError).toBe(true)
+    expect((await getSkillA.execute({ name: 'non-existent' })).isError).toBe(true)
+    expect((await getSkillA.execute({ id: skillBId })).isError).toBe(true)
+    expect((await getSkillA.execute({ id: skillId, name: 'other-skill' })).isError).toBe(true)
+
+    // Cross-bot remove_skill fails cleanly.
+    expect((await removeSkillA.execute({ id: skillBId })).isError).toBe(true)
+
+    // Removing own skill by name cascades attachment DB/FTS rows and deletes stored file on disk.
+    const removed = await removeSkillA.execute({ name: 'release-checklist' })
+    expect(removed.isError).toBeUndefined()
+    expect(removed.text).toContain('Removed skill "release-checklist"')
+    expect(removedAtts).toEqual(['skill-att-1'])
+    expect(db.getAttachment('bot-a', 'skill-att-1')).toBeNull()
+    await expect(fs.stat(attFile)).rejects.toThrow()
+    expect(() => db.verifyFtsIntegrity()).not.toThrow()
+
+    // Activity log audited both add_skill and remove_skill with bot attribution.
+    const auditCalls = activityLog('bot')
+    expect(auditCalls.some((e) => e.label.includes('Add skill') && e.ok)).toBe(true)
+    expect(auditCalls.some((e) => e.label.includes('Remove skill') && e.ok)).toBe(true)
   })
 })

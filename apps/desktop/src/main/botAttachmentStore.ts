@@ -24,6 +24,8 @@ import {
   inferMimeTypeFromName,
   type BotAttachmentExtractionStatus,
   type BotAttachmentRecord,
+  type BotKnowledgeItem,
+  type BotKnowledgeKind,
 } from '../shared/bots'
 import { MAX_ATTACHMENTS } from './agentAttachments'
 import type { PreparedAttachments } from './aiBackend'
@@ -136,6 +138,7 @@ export interface AddFileToBotStoreOptions {
   sourcePath: string
   displayName?: string
   messageId?: number | null
+  knowledgeId?: number | null
   store: BotsDb
   now?: () => number
 }
@@ -177,6 +180,7 @@ export async function addFileToBotAttachmentStore(options: AddFileToBotStoreOpti
     id: randomUUID(),
     botId,
     messageId: options.messageId ?? null,
+    knowledgeId: options.knowledgeId ?? null,
     storedName,
     storedPath,
     originalPath: resolved,
@@ -388,4 +392,156 @@ export async function hardDeleteBotAttachment(
     await fs.rm(deleted.storedPath, { force: true }).catch(() => undefined)
   }
   return deleted
+}
+
+export interface AddAttachmentsToKnowledgeOptions {
+  botId: string
+  homeDir: string
+  knowledgeId: number
+  attachments: AgentAttachment[]
+  store: BotsDb
+  now?: () => number
+}
+
+/**
+ * Copy files or pasted blobs into `<botHome>/attachments/` and link them to a
+ * `bot_knowledge` row (`knowledge_id = knowledgeId`, `message_id = null`).
+ */
+export async function addAttachmentsToKnowledge(
+  options: AddAttachmentsToKnowledgeOptions,
+): Promise<BotAttachmentRecord[]> {
+  const { botId, homeDir, knowledgeId, attachments, store } = options
+  const nowFn = options.now ?? Date.now
+  const fileAttachments = attachments.filter((att) => !isGitContextAttachment(att))
+  if (fileAttachments.length === 0) return []
+  if (fileAttachments.length > MAX_ATTACHMENTS) {
+    throw new Error(`At most ${MAX_ATTACHMENTS} files can be attached at once.`)
+  }
+
+  const attachmentsDir = path.join(homeDir, BOT_ATTACHMENTS_DIR_NAME)
+  await fs.mkdir(attachmentsDir, { recursive: true })
+
+  const records: BotAttachmentRecord[] = []
+  const createdFiles: string[] = []
+  const createdIds: string[] = []
+
+  try {
+    for (const attachment of fileAttachments) {
+      if ('kind' in attachment) continue
+
+      let record: BotAttachmentRecord
+      if ('path' in attachment) {
+        const resolved = path.resolve(attachment.path)
+        const info = await fs.stat(resolved).catch(() => null)
+        if (!info) throw new Error(`${resolved} could not be found.`)
+        if (!info.isFile()) {
+          throw new Error(`${resolved} is a folder; attach individual files instead.`)
+        }
+        const originalName = path.basename(resolved) || 'file'
+        const mimeType = inferMimeTypeFromName(originalName)
+        const kind = classifyAttachmentKind(mimeType, originalName)
+        if (kind === 'image' && info.size > MAX_IMAGE_BYTES) {
+          throw new Error(`${originalName} is too large to attach (max ${formatAttachmentBytes(MAX_IMAGE_BYTES)}).`)
+        }
+        const { storedName, storedPath } = await copyFileExclusively(
+          attachmentsDir,
+          store,
+          botId,
+          originalName,
+          resolved,
+        )
+        createdFiles.push(storedPath)
+        record = store.insertAttachment({
+          id: randomUUID(),
+          botId,
+          messageId: null,
+          knowledgeId,
+          storedName,
+          storedPath,
+          originalPath: resolved,
+          originalName,
+          mimeType,
+          sizeBytes: info.size,
+          kind,
+          extractionStatus: initialExtractionStatus(kind),
+          extractionError: null,
+          extractedText: '',
+          imageDescription: '',
+          createdAt: nowFn(),
+        })
+        createdIds.push(record.id)
+      } else {
+        const bytes = Buffer.from(attachment.data, 'base64')
+        if (bytes.length > MAX_IMAGE_BYTES) {
+          throw new Error(`${attachment.name} is too large to attach (max ${formatAttachmentBytes(MAX_IMAGE_BYTES)}).`)
+        }
+        const originalName = attachment.name.trim() || 'file'
+        const mimeType = attachment.mimeType.trim() || inferMimeTypeFromName(originalName)
+        const kind = classifyAttachmentKind(mimeType, originalName)
+        const { storedName, storedPath } = await writeBufferExclusively(
+          attachmentsDir,
+          store,
+          botId,
+          originalName,
+          bytes,
+        )
+        createdFiles.push(storedPath)
+        record = store.insertAttachment({
+          id: randomUUID(),
+          botId,
+          messageId: null,
+          knowledgeId,
+          storedName,
+          storedPath,
+          originalPath: null,
+          originalName,
+          mimeType,
+          sizeBytes: bytes.length,
+          kind,
+          extractionStatus: initialExtractionStatus(kind),
+          extractionError: null,
+          extractedText: '',
+          imageDescription: '',
+          createdAt: nowFn(),
+        })
+        createdIds.push(record.id)
+      }
+      records.push(record)
+    }
+  } catch (error) {
+    for (const id of createdIds) {
+      try {
+        store.deleteAttachment(botId, id)
+      } catch {
+        // Best-effort cleanup.
+      }
+    }
+    for (const file of createdFiles) {
+      await fs.rm(file, { force: true }).catch(() => undefined)
+    }
+    throw error
+  }
+
+  return records
+}
+
+/**
+ * Permanently delete a knowledge entry along with its FTS row, cascaded
+ * `bot_attachments` rows (and their FTS entries), and stored files on disk.
+ */
+export async function hardDeleteBotKnowledge(
+  store: BotsDb,
+  botId: string,
+  knowledgeId: number,
+  kind?: BotKnowledgeKind,
+): Promise<{ item: BotKnowledgeItem; removedAttachments: BotAttachmentRecord[] } | null> {
+  const linked = store.listAttachmentsByKnowledge(botId, knowledgeId)
+  const deleted = store.deleteKnowledge(botId, knowledgeId, kind)
+  if (!deleted) return null
+  for (const att of linked) {
+    if (att.storedPath) {
+      await fs.rm(att.storedPath, { force: true }).catch(() => undefined)
+    }
+  }
+  return { item: deleted, removedAttachments: linked }
 }
