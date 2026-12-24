@@ -52,8 +52,13 @@ import type {
 } from '../src/main/aiBackend'
 import { activityLog } from '../src/main/activity'
 import { createBotsApi } from '../src/main/bots'
+import { createAttachmentBotTools } from '../src/main/botAttachmentTools'
+import { createMessageBotTool } from '../src/main/botCommunication'
+import { createOpenGitBotTools, type CreateOpenGitBotToolsOptions } from '../src/main/botOpenGitTools'
 import { BOTS_MIGRATIONS, BOTS_SCHEMA_VERSION, buildFtsQueries, openBotsDb } from '../src/main/botsDb'
-import { createBotSessionTools } from '../src/main/botTools'
+import { createSubBotTools } from '../src/main/botSubBots'
+import type { BotTool } from '../src/main/botToolRegistry'
+import { createBotSessionTools, createRetrievalBotTools } from '../src/main/botTools'
 import { migrateDatabase } from '../src/main/db/migrator'
 import { configureSqliteConnection, hasColumn, openSqliteConnection } from '../src/main/db/sqlite'
 import { createPiBackend, forwardAgentSessionEvent } from '../src/main/piBackend'
@@ -350,28 +355,42 @@ describe('AGENTS.md generation and parsing round-trip', () => {
     expect(rendered).toContain('\n\n## Profile\n\n# Role\n\nReview changes carefully.')
     expect(rendered).toContain('\n\n## Chat history\n\nYour conversation history is stored in the `chat-history.jsonl` file in your home folder.')
     expect(rendered).toContain('\n\n## Conversation history and rules\n\n')
+    expect(rendered).toContain('Older turns may be summarized to keep context compact')
     expect(rendered).toContain('bot_search_history')
     expect(rendered).toContain('bot_read_message')
     expect(rendered).toContain('add_rule')
     expect(rendered).toContain('list_rules')
     expect(rendered).toContain('remove_rule')
-    expect(rendered).toContain('remember user preferences and other durable context across sessions')
-    expect(rendered).toContain('reference facts (such as repo paths, project keys, or procedures)')
-    expect(rendered).toContain('concise, standalone statements (one or two sentences each)')
+    expect(rendered).toContain('remember durable context across sessions')
+    expect(rendered).toContain('preferences, standing instructions, decisions, entities, and reference facts')
+    expect(rendered).toContain('concise, standalone statements')
     expect(rendered).toContain('do not save open questions, deliberation notes, or issue-design logs')
-    expect(rendered).toContain('keep the list clean using `list_rules` and `remove_rule` to update outdated rules and remove obsolete ones')
-    expect(rendered.indexOf('user preferences, standing instructions')).toBeLessThan(
-      rendered.indexOf('reference facts'),
-    )
+    expect(rendered).toContain('Current rules are listed under `## Rules`; keep them clean with `list_rules` and `remove_rule`.')
     expect(rendered).toContain('\n\n## Attachments\n\n')
-    expect(rendered).toContain('bot_read_attachment')
+    expect(rendered).toContain('`attachments/` in your home folder')
+    expect(rendered).toContain('<attachments-manifest>')
+    expect(rendered).toContain('Document text is never auto-inlined unless it is a small plain-text file')
     expect(rendered).toContain('\n\n## Bot-to-bot messaging\n\n')
+    expect(rendered).toContain('answer once directly in your response')
     expect(rendered).toContain('message_bot')
-    expect(rendered).toContain("scope: 'peers'")
     expect(rendered).toContain('\n\n## Sub-bots and monitoring\n\n')
-    expect(rendered).toContain('create_bot(name, profile, model?)')
+    expect(rendered).toContain('When a child sub-bot settles a run, its parent is automatically notified via a system summary message.')
     expect(rendered).toContain('\n\n## OpenGit tools\n\n')
     expect(rendered).toContain('list_repositories')
+
+    // Per-tool usage prose lives in BotTool descriptions/snippets, not AGENTS.md.
+    expect(rendered).not.toContain('bot_read_attachment')
+    expect(rendered).not.toContain('bot_attachment_add')
+    expect(rendered).not.toContain('bot_attachment_delete')
+    expect(rendered).not.toContain('create_bot')
+    expect(rendered).not.toContain('list_bots')
+    expect(rendered).not.toContain('bot_status')
+    expect(rendered).not.toContain('stop_bot')
+    expect(rendered).not.toContain("scope: 'peers'")
+    expect(rendered).not.toContain('hop limit')
+    expect(rendered).not.toContain('only inspect or stop your own descendants')
+    expect(rendered).not.toContain('OpenGit action tools')
+    expect(rendered).not.toContain('stage and commit changes')
     expect(rendered).not.toContain('Available peer bots:')
     expect(rendered).not.toContain('Your child bots:')
     expect(rendered).not.toContain('approval required')
@@ -379,6 +398,15 @@ describe('AGENTS.md generation and parsing round-trip', () => {
     expect(rendered).not.toContain('prompt for approval')
     expect(rendered.toLowerCase()).not.toContain('sqlite')
     expect(rendered.toLowerCase()).not.toContain('database')
+
+    // Guidance sections stay concise (~200-250 words total).
+    const guidanceStart = rendered.indexOf('## Conversation history and rules')
+    const guidanceWords = rendered
+      .slice(guidanceStart)
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean)
+    expect(guidanceWords.length).toBeLessThanOrEqual(250)
 
     const parsed = parseBotAgentsMd(rendered)
     expect(parsed).toEqual({
@@ -463,6 +491,120 @@ describe('AGENTS.md generation and parsing round-trip', () => {
     expect(dynamicPrompt).not.toContain('## Bot-to-bot messaging')
     expect(dynamicPrompt).not.toContain('## Sub-bots and monitoring')
     expect(dynamicPrompt).not.toContain('## OpenGit tools')
+  })
+
+  it('carries dropped per-tool nuances in BotTool descriptions and keeps promptSnippets one-line', () => {
+    const unusedDb = () => {
+      throw new Error('unused')
+    }
+    const openGitStub = {} as unknown as CreateOpenGitBotToolsOptions
+    const allTools: BotTool[] = [
+      ...createRetrievalBotTools({ getDb: unusedDb }),
+      ...createAttachmentBotTools({
+        getDb: unusedDb,
+        getHomeDir: () => '/tmp/bot',
+        activeModelSupportsImages: () => true,
+      }),
+      createMessageBotTool({
+        dispatchMessage: async () => ({ ok: false, code: 'not_found', reason: 'unused' }),
+      }),
+      ...createSubBotTools({
+        maxDepth: 2,
+        createSubBot: async () => ({ ok: false, code: 'error', reason: 'unused' }),
+        getBotStatus: async () => ({ ok: false, code: 'not_found', reason: 'unused' }),
+        listBots: async () => ({ ok: true, bots: [] }),
+        stopSubBot: async () => ({ ok: false, code: 'not_found', reason: 'unused' }),
+      }),
+      ...createOpenGitBotTools(openGitStub),
+    ]
+
+    const byName = new Map(allTools.map((tool) => [tool.name, tool]))
+    const toolOf = (name: string): BotTool => {
+      const tool = byName.get(name)
+      expect(tool, `expected tool ${name}`).toBeDefined()
+      return tool!
+    }
+
+    // Every registered tool keeps a non-empty description and a single-line promptSnippet.
+    for (const tool of allTools) {
+      expect(tool.description.trim().length, `${tool.name} description`).toBeGreaterThan(0)
+      expect(tool.promptSnippet?.trim().length ?? 0, `${tool.name} promptSnippet`).toBeGreaterThan(0)
+      expect(tool.promptSnippet ?? '', `${tool.name} promptSnippet one-line`).not.toContain('\n')
+    }
+
+    // Retrieval & rules details dropped from AGENTS.md live in tool metadata.
+    const searchHistory = toolOf('bot_search_history')
+    expect(searchHistory.description).toMatch(/attachment names/i)
+    expect(searchHistory.description).toMatch(/extracted document text/i)
+    expect(searchHistory.description).toMatch(/image descriptions/i)
+    expect(searchHistory.description).toMatch(/compacted/i)
+
+    const removeRule = toolOf('remove_rule')
+    expect(removeRule.description).toMatch(/forget/i)
+
+    // Attachment tool details dropped from AGENTS.md live in attachment tool metadata.
+    const readAttachment = toolOf('bot_read_attachment')
+    expect(readAttachment.description).toMatch(/metadata/i)
+    expect(readAttachment.description).toMatch(/extracted Markdown text/i)
+    expect(readAttachment.description).toMatch(/image description/i)
+    expect(readAttachment.description).toMatch(/vision-capable models/i)
+
+    const addAttachment = toolOf('bot_attachment_add')
+    expect(addAttachment.description).toMatch(/reports, exports, screenshots/i)
+    expect(addAttachment.description).toMatch(/durable attachment store/i)
+
+    const deleteAttachment = toolOf('bot_attachment_delete')
+    expect(deleteAttachment.description).toMatch(/hard-delete/i)
+    expect(deleteAttachment.description).toMatch(/audit-logged/i)
+
+    // Communication tool details dropped from AGENTS.md live in message_bot and list_bots.
+    const messageBot = toolOf('message_bot')
+    expect(messageBot.description).toMatch(/list_bots.*peers.*all/i)
+    expect(messageBot.description).toMatch(/hop limit/i)
+    expect(messageBot.description).toMatch(/cycle detection/i)
+    expect(messageBot.description).toMatch(/hourly per-bot budget/i)
+    expect(messageBot.description).toMatch(/sub-bots may only message their own descendants/i)
+
+    // Sub-bot tool details dropped from AGENTS.md live in agent-management tool metadata.
+    const createBot = toolOf('create_bot')
+    expect(createBot.description).toContain('2 levels')
+    expect(createBot.promptSnippet).toContain('max depth 2')
+
+    const customCreateBot = createSubBotTools({
+      maxDepth: 3,
+      createSubBot: async () => ({ ok: false, code: 'error', reason: 'unused' }),
+      getBotStatus: async () => ({ ok: false, code: 'not_found', reason: 'unused' }),
+      listBots: async () => ({ ok: true, bots: [] }),
+      stopSubBot: async () => ({ ok: false, code: 'not_found', reason: 'unused' }),
+    }).find((tool) => tool.name === 'create_bot')!
+    expect(customCreateBot.description).toContain('3 levels')
+    expect(customCreateBot.promptSnippet).toContain('max depth 3')
+
+    const listBots = toolOf('list_bots')
+    expect(listBots.description).toMatch(/"children"/)
+    expect(listBots.description).toMatch(/"descendants"/)
+    expect(listBots.description).toMatch(/"peers"/)
+    expect(listBots.description).toMatch(/"all"/)
+
+    const botStatus = toolOf('bot_status')
+    expect(botStatus.description).toMatch(/running or idle/i)
+    expect(botStatus.description).toMatch(/unread/i)
+    expect(botStatus.description).toMatch(/only inspect your own descendants/i)
+
+    const stopBot = toolOf('stop_bot')
+    expect(stopBot.description).toMatch(/live run/i)
+    expect(stopBot.description).toMatch(/only stop your own descendants/i)
+
+    // OpenGit inventory details dropped from AGENTS.md live in OpenGit tool metadata.
+    const listRepos = toolOf('list_repositories')
+    expect(listRepos.description).toMatch(/query/i)
+    expect(listRepos.description).toMatch(/filter flags/i)
+
+    const gitCommit = toolOf('git_commit')
+    expect(gitCommit.description).toMatch(/active profile’s configured git identity/i)
+
+    const viewIssue = toolOf('view_issue')
+    expect(viewIssue.description).toMatch(/GitHub, GitLab, Azure DevOps, or Jira/i)
   })
 
   it('validates bot IDs, names, initials, and previews', () => {

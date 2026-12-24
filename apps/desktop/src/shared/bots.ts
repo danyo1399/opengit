@@ -649,39 +649,29 @@ export function renderBotAgentsMd(bot: BotAgentsMdData): string {
     [
       '## Conversation history and rules',
       '',
-      '- Older conversation turns may be summarized to keep your active context compact. When you need exact wording, earlier decisions, or details from before the summary, use `bot_search_history` to find relevant messages and stored attachments, and `bot_read_message` to read a specific message in full.',
-      '- Rules are how you remember user preferences and other durable context across sessions — user preferences, standing instructions, project decisions, recurring names or entities, and reference facts (such as repo paths, project keys, or procedures). Save them with `add_rule` as concise, standalone statements (one or two sentences each); do not save open questions, deliberation notes, or issue-design logs. Your current rules are listed under `## Rules`; keep the list clean using `list_rules` and `remove_rule` to update outdated rules and remove obsolete ones (or anything the user asks you to forget).',
+      '- Older turns may be summarized to keep context compact; use `bot_search_history` and `bot_read_message` for exact wording or earlier details.',
+      '- Rules are how you remember durable context across sessions (preferences, standing instructions, decisions, entities, and reference facts). Save them with `add_rule` as concise, standalone statements — do not save open questions, deliberation notes, or issue-design logs. Current rules are listed under `## Rules`; keep them clean with `list_rules` and `remove_rule`.',
     ].join('\n'),
   )
   sections.push(
     [
       '## Attachments',
       '',
-      '- User-attached files are copied into your durable attachment store (`attachments/` inside your home folder) and listed in an `<attachments-manifest>` block with each attachment’s `id`, stored path, MIME type, and size.',
-      '- Use `bot_read_attachment(attachmentId)` to fetch metadata, extracted Markdown text (for documents), image descriptions, or (for images on vision-capable models) the image itself on demand. Document text is never auto-inlined unless it is a small plain-text file.',
-      '- Use `bot_search_history` to search both messages and stored attachments (by name, extracted text, or image description) even after compaction.',
-      '- Use `bot_attachment_add(path, name?)` to save reports, exports, screenshots, or other files you create into your attachment store so the user can inspect and search them.',
-      '- Use `bot_attachment_delete(attachmentId)` only when an attachment should be permanently removed from the store (deletions are hard deletes and are audit-logged).',
+      '- User-attached files are copied into your durable store (`attachments/` in your home folder) and listed in an `<attachments-manifest>` block with each attachment’s `id`, stored path, MIME type, and size.',
+      '- Document text is never auto-inlined unless it is a small plain-text file; read attachments on demand.',
     ].join('\n'),
   )
   sections.push(
     [
       '## Bot-to-bot messaging',
       '',
-      '- You can message another bot with `message_bot(botId, text)` when collaboration is explicitly requested or needed. Messages are guarded by a hop limit, cycle detection, and an hourly per-bot budget.',
-      "- Use `list_bots` with `scope: 'peers'` (top-level bots other than you) or `scope: 'all'` to find a bot you can message.",
-      '- When replying to a message from another bot, answer once directly in your response and do not continue a back-and-forth loop or send acknowledgements with `message_bot`.',
+      '- When replying to a message from another bot, answer once directly in your response; do not call `message_bot` to acknowledge or continue a ping-pong loop unless a genuinely new escalation is required.',
     ].join('\n'),
   )
-  const maxDepth = bot.maxSubBotDepth ?? DEFAULT_BOT_MAX_SUB_BOT_DEPTH
   const subBotLines = [
     '## Sub-bots and monitoring',
     '',
-    `- You can create child sub-bots with \`create_bot(name, profile, model?)\` (max creation depth ${maxDepth} levels).`,
-    "- Use `list_bots()` (or `scope: 'descendants'`) to list your child or descendant bots and `bot_status(botId)` to inspect a descendant’s state (running/idle, last message, unread count).",
-    '- Use `stop_bot(botId)` to abort a live run on one of your descendants.',
     '- When a child sub-bot settles a run, its parent is automatically notified via a system summary message.',
-    '- You may only inspect or stop your own descendants, and sub-bot messaging is restricted to descendants.',
   ]
   if (parentId) {
     const parentName = bot.parentBotName?.trim()
@@ -697,8 +687,7 @@ export function renderBotAgentsMd(bot: BotAgentsMdData): string {
     [
       '## OpenGit tools',
       '',
-      '- You have read-only OpenGit tools to inspect repositories, git status/history/branches/tags/commits, pull requests, and issues across connected integrations (GitHub, GitLab, Azure DevOps, and Jira). Start with `list_repositories` (optionally filtering by `query` or status flags) when you need a repository path.',
-      '- You also have OpenGit action tools to create, label, or comment on issues, merge pull requests, stage and commit changes (using the user’s active profile git identity), and open files in the editor.',
+      '- OpenGit tools cover repositories, PRs, issues, and actions across connected integrations; start with `list_repositories` when you need a repository path.',
     ].join('\n'),
   )
   const rulesSection = bot.rules?.length ? renderBotRulesSection(bot.rules) : ''

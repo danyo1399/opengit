@@ -405,7 +405,7 @@ export function createMessageBotTool(options: CreateCommunicationBotToolsOptions
     mutating: false,
     promptSnippet: 'Send a message to another bot and wake it to run headless',
     description:
-      'Send a message to another bot by its botId, recording the message with origin attribution in the target bot’s transcript and waking it to run headless. Use list_bots (scope: "peers" or "all") to discover bots you can message. Guarded by a hop limit (max 5), cycle detection, and an hourly per-bot budget. When replying to a bot-origin message, answer once directly rather than continuing a loop.',
+      'Send a message to another bot by its botId when collaboration is needed, recording the message with origin attribution in the target bot’s transcript and waking it to run headless. Use list_bots (scope: "peers" or "all") to discover bots you can message; sub-bots may only message their own descendants. Guarded by a hop limit (max 5), cycle detection, and an hourly per-bot budget. When replying to a bot-origin message, answer once directly rather than continuing a loop.',
     parameters: {
       type: 'object',
       properties: {

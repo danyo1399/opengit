@@ -80,7 +80,7 @@ export function createAttachmentBotTools(options: CreateAttachmentBotToolsOption
     mutating: false,
     promptSnippet: 'Read metadata, extracted Markdown text, image description, or image bytes for a stored attachment',
     description:
-      'Retrieve a stored attachment by its attachmentId (from the prompt manifest or bot_search_history). Returns full metadata, extracted text (for documents/text files), image description, and for images on vision-capable models returns the image itself so you can inspect it on demand.',
+      'Retrieve a stored attachment by its attachmentId (from the prompt manifest or bot_search_history). Returns full metadata, extracted Markdown text (for documents/text files), image description, and for images on vision-capable models returns the image itself so you can inspect it on demand.',
     parameters: {
       type: 'object',
       properties: {
@@ -212,7 +212,7 @@ export function createAttachmentBotTools(options: CreateAttachmentBotToolsOption
     mutating: true,
     promptSnippet: 'Copy a file from disk into this bot’s durable, searchable attachment store',
     description:
-      'Copy a file from an absolute path (or path relative to your home folder) into this bot’s durable attachment store, making it user-visible and searchable. Starts best-effort content extraction/indexing asynchronously.',
+      'Copy a file (e.g. reports, exports, screenshots, or other files you create) from an absolute path or a path relative to your home folder into this bot’s durable attachment store so the user can inspect and search it. Starts best-effort content extraction/indexing asynchronously.',
     parameters: {
       type: 'object',
       properties: {
@@ -279,7 +279,7 @@ export function createAttachmentBotTools(options: CreateAttachmentBotToolsOption
     mutating: true,
     promptSnippet: 'Permanently delete a stored attachment (DB row, search index, and stored file)',
     description:
-      'Permanently delete an attachment from this bot’s durable attachment store (removes the DB row, search index entry, and stored file on disk). Message history stays intact with a deleted chip. Deletions are audit-logged.',
+      'Permanently hard-delete an attachment from this bot’s durable attachment store (removes the DB row, search index entry, and stored file on disk). Use only when an attachment should be permanently removed; message history stays intact with a deleted chip and deletions are audit-logged.',
     parameters: {
       type: 'object',
       properties: {

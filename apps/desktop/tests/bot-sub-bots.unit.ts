@@ -393,7 +393,8 @@ describe('Schema v4 parentage migration and AGENTS.md parent frontmatter', () =>
       parentBotId: 'root-1',
       maxSubBotDepth: 3,
     })
-    expect(childWithoutParentName).toContain('max creation depth 3 levels')
+    expect(childWithoutParentName).not.toContain('create_bot')
+    expect(childWithoutParentName).toContain('When a child sub-bot settles a run, its parent is automatically notified via a system summary message.')
     expect(childWithoutParentName).toContain('\n\nYou are a sub-bot (parent id: root-1).')
   })
 })
@@ -561,7 +562,8 @@ describe('Pure sub-bot parentage, depth cap, descendant access, and system-guard
       parentBotName: 'Lead',
     })
     expect(childAgentsMd).toContain('## Sub-bots and monitoring')
-    expect(childAgentsMd).toContain('create_bot')
+    expect(childAgentsMd).toContain('When a child sub-bot settles a run, its parent is automatically notified via a system summary message.')
+    expect(childAgentsMd).not.toContain('create_bot')
     expect(childAgentsMd).not.toMatch(/approval required|approval-gated/i)
     expect(childAgentsMd).toContain('You are a sub-bot of "Lead" (id: p1).')
     expect(childAgentsMd).not.toContain('Your child bots:')
@@ -1008,12 +1010,13 @@ describe('Sub-bots manager integration: create_bot, monitoring, stop_bot, notify
     // Zero approval prompts.
     expect(events.filter((e) => e.event.type === 'approval')).toHaveLength(0)
 
-    // Persona prompts carry no static guidance or dynamic peer/child lists; AGENTS.md carries list_bots guidance and sub-bot parent note.
+    // Persona prompts carry no static guidance or dynamic peer/child lists; AGENTS.md keeps sub-bot parent note and omits dynamic bot lists or duplicated list_bots bullets.
     expect(capturedPrompts[rootA.id]).toBe('')
     expect(capturedPrompts[childA.id]).toBe('')
     const rootAgentsMd = await fs.readFile(path.join(dataDir, 'bots', rootA.id, 'AGENTS.md'), 'utf8')
     const childAgentsMd = await fs.readFile(path.join(dataDir, 'bots', childA.id, 'AGENTS.md'), 'utf8')
-    expect(rootAgentsMd).toContain('list_bots')
+    expect(rootAgentsMd).toContain('## Sub-bots and monitoring')
+    expect(rootAgentsMd).not.toContain('list_bots')
     expect(rootAgentsMd).not.toContain('Available peer bots:')
     expect(rootAgentsMd).not.toContain('Your child bots:')
     expect(rootAgentsMd).not.toContain(peerB.id)

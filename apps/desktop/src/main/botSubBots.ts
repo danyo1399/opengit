@@ -447,7 +447,7 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
     category: 'agent-management',
     readOnlySafe: false,
     mutating: true,
-    promptSnippet: 'Create a child sub-bot with its own home folder and profile',
+    promptSnippet: `Create a child sub-bot with its own home folder and profile (max depth ${maxDepth})`,
     description: `Create a new child sub-bot with this bot as its parent, provisioning its home folder, generated AGENTS.md, and database row. Creation depth is capped at ${maxDepth} levels.`,
     parameters: {
       type: 'object',
@@ -530,7 +530,7 @@ export function createSubBotTools(options: CreateSubBotToolsOptions): BotTool[] 
     mutating: false,
     promptSnippet: 'Check a descendant sub-bot’s state (running/idle, last message, unread)',
     description:
-      'Inspect the current state of one of this bot’s descendants: whether it is running or idle, its last message preview and timestamp, unread count, queued messages, depth, and model.',
+      'Inspect the current state of one of this bot’s descendants: whether it is running or idle, its last message preview and timestamp, unread count, queued messages, depth, and model. You may only inspect your own descendants.',
     parameters: {
       type: 'object',
       properties: {

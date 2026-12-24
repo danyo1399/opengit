@@ -339,7 +339,7 @@ describe('Shared origin, chain, persona, and completion tracker helpers', () => 
     expect(next.items[0]).toMatchObject({ kind: 'user', origin: botOrigin, chain })
   })
 
-  it('includes bot-to-bot messaging guidance pointing to list_bots in AGENTS.md and strict reply discipline in active bot-turn persona prompts', () => {
+  it('keeps reply-once protocol in AGENTS.md, list_bots discovery and guards in message_bot metadata, and strict reply discipline in active bot-turn persona prompts', () => {
     const agentsMd = renderBotAgentsMd({
       id: 'comm-1',
       name: 'Comm Bot',
@@ -348,9 +348,11 @@ describe('Shared origin, chain, persona, and completion tracker helpers', () => 
     })
     expect(agentsMd).toContain('## Bot-to-bot messaging')
     expect(agentsMd).toContain('message_bot')
-    expect(agentsMd).toContain('list_bots')
-    expect(agentsMd).toContain("scope: 'peers'")
-    expect(agentsMd).toContain("scope: 'all'")
+    expect(agentsMd).toContain('answer once directly in your response')
+    expect(agentsMd).not.toContain('list_bots')
+    expect(agentsMd).not.toContain("scope: 'peers'")
+    expect(agentsMd).not.toContain("scope: 'all'")
+    expect(agentsMd).not.toContain('hop limit')
     expect(agentsMd).not.toContain('Available peer bots:')
     expect(agentsMd).not.toContain('Active turn: replying to a bot-origin message')
 
@@ -363,6 +365,12 @@ describe('Shared origin, chain, persona, and completion tracker helpers', () => 
       dispatchMessage: async () => ({ ok: false, code: 'not_found', reason: 'unused' }),
     })
     expect(msgTool.description).toContain('list_bots')
+    expect(msgTool.description).toContain('"peers"')
+    expect(msgTool.description).toContain('"all"')
+    expect(msgTool.description).toMatch(/hop limit/i)
+    expect(msgTool.description).toMatch(/cycle detection/i)
+    expect(msgTool.description).toMatch(/hourly per-bot budget/i)
+    expect(msgTool.description).toMatch(/sub-bots may only message their own descendants/i)
 
     const replyPrompt = renderBotPersonaPrompt({
       activeBotOrigin: { botId: 'arch-1', botName: 'Architect', hops: 1, maxHops: 5 },

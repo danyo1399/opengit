@@ -57,7 +57,7 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
     mutating: false,
     promptSnippet: 'Search this bot’s past conversation messages and stored attachments in SQLite (including pre-compaction history)',
     description:
-      'Search this bot’s full persisted conversation history and durable attachment index using full-text search (BM25 ranked). Useful when older turns were compacted into a summary and you need exact wording, earlier decisions, extracted document text, or image descriptions. Returns matching message hits and an additive attachments array.',
+      'Search this bot’s full persisted conversation history and durable attachment index using full-text search (BM25 ranked). Useful when older turns were compacted into a summary and you need exact wording, earlier decisions, attachment names, extracted document text, or image descriptions. Returns matching message hits and an additive attachments array.',
     parameters: {
       type: 'object',
       properties: {
@@ -320,7 +320,7 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
     mutating: true,
     promptSnippet: 'Delete one saved rule by its numeric #id',
     description:
-      'Delete a single saved rule belonging to this bot by its numeric #id (as shown in list_rules output).',
+      'Delete a single saved rule belonging to this bot by its numeric #id (as shown in list_rules output). Use to remove outdated or obsolete rules, or anything the user asks you to forget.',
     parameters: {
       type: 'object',
       properties: {
