@@ -40,6 +40,7 @@ import {
   parseMessageQuote,
   renderBotAgentsMd,
   renderBotPersonaPrompt,
+  sortBotSummariesForList,
   type BotAttachmentRecord,
   type BotDetail,
   type BotListInfo,
@@ -673,6 +674,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       lastMessage: record.lastMessage,
       lastMessageAt: record.lastMessageAt,
       unread: record.unread,
+      pinned: record.pinned && record.parentBotId === null,
       busy: activeLive ? (activeLive.transcript.busy || activeLive.compacting) : false,
       compacting: activeLive ? activeLive.compacting : false,
       waitingApproval: activeLive ? hasPendingApproval(activeLive.transcript) : false,
@@ -704,7 +706,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     }
     const records = store.listBots()
     return {
-      bots: records.map((record) => summaryOfRecord(record, models, defaultModel)),
+      bots: sortBotSummariesForList(records.map((record) => summaryOfRecord(record, models, defaultModel))),
       defaultModel,
       defaultReasoningEffort: defaultReasoningEffort(),
       models,
@@ -1371,6 +1373,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       lastMessage: null,
       lastMessageAt: null,
       unread: 0,
+      pinned: false,
     }
 
     const agentsMd = renderAgentsMdForRecord(record, store)
@@ -2362,6 +2365,34 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         }
       }
 
+      const { models, defaultModel } = await currentModels()
+      const summary = summaryOfRecord(updated, models, defaultModel)
+      broadcastList()
+      return summary
+    },
+
+    async setPinned(botId: string, pinned: boolean) {
+      const store = ensureDb()
+      const existing = store.getBot(botId)
+      if (!existing) throw new Error('That bot no longer exists.')
+      if (existing.parentBotId !== null) {
+        throw new Error('Sub-bots cannot be pinned.')
+      }
+      const nextPinned = Boolean(pinned)
+      const startedAt = now()
+      const updated = store.setBotPinned(botId, nextPinned, startedAt)
+      if (!updated) throw new Error('That bot no longer exists.')
+      recordActivity({
+        scope: 'bot',
+        botId,
+        repoPath: null,
+        at: startedAt,
+        label: nextPinned ? 'User: Pin bot' : 'User: Unpin bot',
+        detail: nextPinned ? `Pinned ${updated.name} to top` : `Unpinned ${updated.name} from top`,
+        durationMs: Math.max(0, now() - startedAt),
+        ok: true,
+        error: '',
+      })
       const { models, defaultModel } = await currentModels()
       const summary = summaryOfRecord(updated, models, defaultModel)
       broadcastList()

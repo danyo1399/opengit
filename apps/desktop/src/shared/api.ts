@@ -937,6 +937,8 @@ export interface BotsApi {
   create(input: CreateBotInput): Promise<BotSummary>
   /** Update a bot's name, profile, model, or reasoning effort (writes `AGENTS.md` first). */
   update(botId: string, patch: UpdateBotInput): Promise<BotSummary>
+  /** Pin or unpin a top-level bot to the top of the Bots list. Rejects sub-bots. */
+  setPinned(botId: string, pinned: boolean): Promise<BotSummary>
   /** Abort and dispose any live session, remove the bot's home folder recursively, and delete its SQLite row. */
   delete(botId: string): Promise<void>
   /** Open a bot's conversation, returning its persisted transcript and effective model/settings. */

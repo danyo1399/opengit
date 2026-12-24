@@ -6,6 +6,7 @@ const botsApiMock = {
   list: vi.fn<() => Promise<BotListInfo>>(),
   create: vi.fn(),
   update: vi.fn(),
+  setPinned: vi.fn(),
   delete: vi.fn(),
   open: vi.fn<(botId: string) => Promise<BotDetail>>(),
   prompt: vi.fn(),
@@ -64,6 +65,7 @@ function makeBot(overrides: Partial<BotSummary> = {}): BotSummary {
     lastMessage: null,
     lastMessageAt: null,
     unread: 0,
+    pinned: false,
     busy: false,
     compacting: false,
     waitingApproval: false,
@@ -336,5 +338,41 @@ describe('botStore', () => {
     await useBots.getState().deleteBot(bot.id)
     expect(useBots.getState().rulesByBot[bot.id]).toBeUndefined()
     expect(useBots.getState().rulesLoadedByBot[bot.id]).toBeUndefined()
+  })
+
+  it('pins and unpins top-level bots via api.bots.setPinned, reorders list, keeps pinned above new bots, and surfaces errors', async () => {
+    const older = makeBot({ id: 'bot-older', name: 'Older', createdAt: 1000, updatedAt: 1000 })
+    const newer = makeBot({ id: 'bot-newer', name: 'Newer', createdAt: 2000, updatedAt: 2000 })
+    useBots.getState().syncBots({ bots: [newer, older], models: [MODEL], defaultModel: MODEL })
+
+    const pinnedOlder = { ...older, pinned: true }
+    botsApiMock.setPinned.mockResolvedValueOnce(pinnedOlder)
+    const result = await useBots.getState().setBotPinned(older.id, true)
+    expect(result).toEqual(pinnedOlder)
+    expect(botsApiMock.setPinned).toHaveBeenCalledWith(older.id, true)
+    expect(useBots.getState().bots.map((b) => b.id)).toEqual([older.id, newer.id])
+
+    // Creating a new unpinned bot keeps the pinned bot at the top.
+    const newest = makeBot({ id: 'bot-newest', name: 'Newest', createdAt: 3000, updatedAt: 3000 })
+    botsApiMock.create.mockResolvedValueOnce(newest)
+    botsApiMock.open.mockResolvedValueOnce({
+      bot: newest,
+      transcript: EMPTY_TRANSCRIPT,
+      model: MODEL,
+      reasoningEffort: 'medium',
+      models: [MODEL],
+    })
+    await useBots.getState().createBot({ name: 'Newest', profile: 'Fresh' })
+    expect(useBots.getState().bots.map((b) => b.id)).toEqual([older.id, newest.id, newer.id])
+
+    // Unpinning moves Older back to its recency slot.
+    botsApiMock.setPinned.mockResolvedValueOnce({ ...older, pinned: false })
+    await useBots.getState().setBotPinned(older.id, false)
+    expect(useBots.getState().bots.map((b) => b.id)).toEqual([newest.id, newer.id, older.id])
+
+    // Failure surfaces an error toast and returns null.
+    botsApiMock.setPinned.mockRejectedValueOnce(new Error('Sub-bots cannot be pinned.'))
+    expect(await useBots.getState().setBotPinned('child-1', true)).toBeNull()
+    expect(toastMock).toHaveBeenCalledWith('error', 'Could not pin bot', 'Sub-bots cannot be pinned.')
   })
 })

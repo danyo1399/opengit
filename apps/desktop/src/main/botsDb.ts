@@ -64,6 +64,7 @@ export interface BotRecord {
   lastMessage: string | null
   lastMessageAt: number | null
   unread: number
+  pinned: boolean
 }
 
 export interface BotMessageRow {
@@ -125,7 +126,7 @@ export interface BotToolApprovalRecord {
   updatedAt: number
 }
 
-export const BOTS_SCHEMA_VERSION = 9
+export const BOTS_SCHEMA_VERSION = 10
 
 function parseModelJson(raw: unknown): AiModelRef | null {
   if (typeof raw !== 'string' || !raw.trim()) return null
@@ -162,6 +163,7 @@ function rowToBotRecord(row: Record<string, unknown>): BotRecord {
     lastMessage: typeof row.last_message === 'string' ? row.last_message : null,
     lastMessageAt: row.last_message_at === null || row.last_message_at === undefined ? null : Number(row.last_message_at),
     unread: Math.max(0, Number(row.unread ?? 0) || 0),
+    pinned: Number(row.pinned ?? 0) !== 0,
   }
 }
 
@@ -422,7 +424,7 @@ export interface BotsDb {
   listBots(): BotRecord[]
   listChildBots(parentBotId: string): BotRecord[]
   getBot(id: string): BotRecord | null
-  insertBot(bot: Omit<BotRecord, 'parentBotId'> & { parentBotId?: string | null }): void
+  insertBot(bot: Omit<BotRecord, 'parentBotId' | 'pinned'> & { parentBotId?: string | null; pinned?: boolean }): void
   updateBot(
     id: string,
     patch: {
@@ -439,6 +441,7 @@ export interface BotsDb {
       updatedAt: number
     },
   ): BotRecord | null
+  setBotPinned(id: string, pinned: boolean, now?: number): BotRecord | null
   incrementUnread(id: string, updatedAt: number): void
   clearUnread(id: string): boolean
   deleteBot(id: string): boolean
@@ -737,6 +740,15 @@ export const BOTS_MIGRATIONS: readonly Migration[] = [
       `)
     },
   },
+  {
+    version: 10,
+    description: 'Add pinned column to bots for pinning top-level bots to the top of the list',
+    up({ db }) {
+      if (!hasColumn(db, 'bots', 'pinned')) {
+        db.exec('ALTER TABLE bots ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;')
+      }
+    },
+  },
 ]
 
 /** Verify external-content FTS5 indexes are internally consistent. */
@@ -787,8 +799,8 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
   const stmtInsertBot = db.prepare(`
     INSERT INTO bots (
       id, name, parent_bot_id, created_at, updated_at, profile, model, reasoning_effort,
-      settings, pi_session_file, greeted, last_message, last_message_at, unread
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      settings, pi_session_file, greeted, last_message, last_message_at, unread, pinned
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `)
   const stmtUpdateBot = db.prepare(`
     UPDATE bots SET
@@ -805,6 +817,7 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
       unread = ?
     WHERE id = ?
   `)
+  const stmtSetBotPinned = db.prepare('UPDATE bots SET pinned = ? WHERE id = ?')
   const stmtDeleteBot = db.prepare('DELETE FROM bots WHERE id = ?')
   const stmtIncrementUnread = db.prepare('UPDATE bots SET unread = unread + 1, updated_at = ? WHERE id = ?')
   const stmtClearUnread = db.prepare('UPDATE bots SET unread = 0 WHERE id = ? AND unread > 0')
@@ -960,6 +973,7 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
         bot.lastMessage,
         bot.lastMessageAt,
         bot.unread,
+        bot.pinned ? 1 : 0,
       )
     },
     updateBot(id, patch) {
@@ -995,6 +1009,13 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
         id,
       )
       return next
+    },
+    setBotPinned(id, pinned, _now) {
+      const existing = stmtGetBot.get(id)
+      if (!existing) return null
+      stmtSetBotPinned.run(pinned ? 1 : 0, id)
+      const updated = stmtGetBot.get(id)
+      return updated ? rowToBotRecord(updated) : null
     },
     incrementUnread(id, updatedAt) {
       stmtIncrementUnread.run(updatedAt, id)

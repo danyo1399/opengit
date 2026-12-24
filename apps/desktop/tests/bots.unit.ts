@@ -3109,7 +3109,7 @@ describe('schema v7 migration (bots.instructions -> bots.profile)', () => {
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(9)
+    expect(BOTS_SCHEMA_VERSION).toBe(10)
     expect(db.listBots()).toHaveLength(2)
     expect(db.getBot('md-bot')?.profile).toBe('# Role\n\nFocus on clarity.\n\n- Be thorough')
     expect(db.getBot('empty-bot')?.profile).toBe('')
@@ -4007,8 +4007,8 @@ describe('schema v9 migration (bot_memory -> bot_rules, drop kind, content-only 
 
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
-    expect(db.getSchemaVersion()).toBe(9)
-    expect(BOTS_SCHEMA_VERSION).toBe(9)
+    expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
+    expect(BOTS_SCHEMA_VERSION).toBe(10)
 
     const rules = db.listRules('rules-bot')
     expect(rules.map((r) => r.content)).toEqual([
@@ -4043,5 +4043,141 @@ describe('schema v9 migration (bot_memory -> bot_rules, drop kind, content-only 
     } finally {
       verify.close()
     }
+  })
+})
+
+describe('schema v10 migration and top-level bot pinning', () => {
+  it('migrates v9 bots.sqlite to v10 adding pinned DEFAULT 0 and toggles pinned without bumping updated_at or SQL order', async () => {
+    const dataDir = await makeTempDir('opengit-bot-v10-mig-')
+    const dbPath = path.join(dataDir, 'bots.sqlite')
+
+    const raw = openSqliteConnection(dbPath)
+    configureSqliteConnection(raw)
+    migrateDatabase(raw, { name: 'bots', migrations: BOTS_MIGRATIONS.slice(0, 9) })
+    raw.prepare(
+      `INSERT INTO bots (id, name, created_at, updated_at, profile, greeted, unread)
+       VALUES (?, ?, ?, ?, ?, 0, 0)`,
+    ).run('bot-older', 'Older Bot', 1000, 1500, 'Older profile.')
+    raw.prepare(
+      `INSERT INTO bots (id, name, created_at, updated_at, profile, greeted, unread)
+       VALUES (?, ?, ?, ?, ?, 0, 0)`,
+    ).run('bot-newer', 'Newer Bot', 2000, 2500, 'Newer profile.')
+    raw.close()
+
+    const db = openBotsDb(dbPath)
+    closeables.push(() => db.close())
+    expect(db.getSchemaVersion()).toBe(10)
+    expect(BOTS_SCHEMA_VERSION).toBe(10)
+
+    const verify = openSqliteConnection(dbPath)
+    try {
+      expect(hasColumn(verify, 'bots', 'pinned')).toBe(true)
+    } finally {
+      verify.close()
+    }
+
+    expect(db.getBot('bot-older')?.pinned).toBe(false)
+    expect(db.getBot('bot-newer')?.pinned).toBe(false)
+
+    // Pinning updates ONLY pinned — updated_at stays untouched and raw listBots() SQL order stays recency-based.
+    const pinned = db.setBotPinned('bot-older', true, 9999)
+    expect(pinned?.pinned).toBe(true)
+    expect(pinned?.updatedAt).toBe(1500)
+    expect(db.listBots().map((b) => b.id)).toEqual(['bot-newer', 'bot-older'])
+
+    // Unpinning toggles back to false without bumping updated_at.
+    const unpinned = db.setBotPinned('bot-older', false, 12345)
+    expect(unpinned?.pinned).toBe(false)
+    expect(unpinned?.updatedAt).toBe(1500)
+
+    // Unknown bot returns null.
+    expect(db.setBotPinned('missing-bot', true)).toBeNull()
+    expect(() => db.verifyFtsIntegrity()).not.toThrow()
+  })
+
+  it('sorts pinned top-level bots first in buildListInfo, rejects sub-bots, logs activity, and skips AGENTS.md rewrites', async () => {
+    const dataDir = await makeTempDir('opengit-bot-pin-api-')
+    let clock = 10_000
+    const broadcasts: Array<AppEvents['bots:list']> = []
+    const mgr = createBotsApi({
+      backend: createFakeBackend().backend,
+      dataDir: () => dataDir,
+      now: () => clock,
+      emitEvent: (event, payload) => {
+        if (event === 'bots:list') broadcasts.push(payload as AppEvents['bots:list'])
+      },
+    })
+    closeables.push(() => mgr.shutdown())
+    await mgr.ready
+
+    clock = 10_000
+    const alpha = await mgr.api.create({ name: 'Alpha', profile: 'First bot.' })
+    clock = 20_000
+    const beta = await mgr.api.create({ name: 'Beta', profile: 'Second bot.' })
+    clock = 30_000
+    const gamma = await mgr.api.create({ name: 'Gamma', profile: 'Third bot.' })
+    clock = 40_000
+    const child = await mgr.api.create({ name: 'Child', profile: 'Sub-bot.', parentBotId: alpha.id })
+
+    expect(alpha.pinned).toBe(false)
+    expect(child.pinned).toBe(false)
+
+    // Initial order is strictly recency DESC (child, gamma, beta, alpha).
+    expect((await mgr.api.list()).bots.map((b) => b.id)).toEqual([child.id, gamma.id, beta.id, alpha.id])
+
+    // Snapshot AGENTS.md content and mtime before pinning Alpha.
+    const agentsMdPath = path.join(alpha.homeDir, 'AGENTS.md')
+    const agentsMdBefore = await fs.readFile(agentsMdPath, 'utf8')
+    const statBefore = await fs.stat(agentsMdPath)
+
+    broadcasts.length = 0
+    clock = 50_000
+    const pinnedAlpha = await mgr.api.setPinned(alpha.id, true)
+    expect(pinnedAlpha.pinned).toBe(true)
+    expect(pinnedAlpha.updatedAt).toBe(alpha.updatedAt)
+
+    // AGENTS.md was neither modified nor rewritten.
+    const agentsMdAfter = await fs.readFile(agentsMdPath, 'utf8')
+    const statAfter = await fs.stat(agentsMdPath)
+    expect(agentsMdAfter).toBe(agentsMdBefore)
+    expect(statAfter.mtimeMs).toBe(statBefore.mtimeMs)
+
+    // Pin Gamma as well: Gamma (30_000) sorts ahead of Alpha (10_000) within the pinned group.
+    clock = 60_000
+    await mgr.api.setPinned(gamma.id, true)
+    expect((await mgr.api.list()).bots.map((b) => b.id)).toEqual([gamma.id, alpha.id, child.id, beta.id])
+
+    // Broadcast was emitted with the sorted list.
+    await new Promise((r) => setTimeout(r, 20))
+    expect(broadcasts.length).toBeGreaterThanOrEqual(2)
+    expect(broadcasts.at(-1)?.bots.map((b) => b.id)).toEqual([gamma.id, alpha.id, child.id, beta.id])
+
+    // Unpin Alpha and confirm order + activity-log entries under scope: 'bot'.
+    clock = 70_000
+    const unpinnedAlpha = await mgr.api.setPinned(alpha.id, false)
+    expect(unpinnedAlpha.pinned).toBe(false)
+    expect(unpinnedAlpha.updatedAt).toBe(alpha.updatedAt)
+    expect((await mgr.api.list()).bots.map((b) => b.id)).toEqual([gamma.id, child.id, beta.id, alpha.id])
+
+    const botActivity = activityLog('bot', alpha.id)
+    expect(botActivity.some((e) => e.label === 'User: Pin bot' && e.ok)).toBe(true)
+    expect(botActivity.some((e) => e.label === 'User: Unpin bot' && e.ok)).toBe(true)
+
+    // Server-side setPinned rejects sub-bots for both true and false, and rejects missing bots.
+    await expect(mgr.api.setPinned(child.id, true)).rejects.toThrow('Sub-bots cannot be pinned.')
+    await expect(mgr.api.setPinned(child.id, false)).rejects.toThrow('Sub-bots cannot be pinned.')
+    await expect(mgr.api.setPinned('does-not-exist', true)).rejects.toThrow(/no longer exists/i)
+
+    // Defensively, even if a sub-bot row has pinned=1 in SQLite, BotSummary reports pinned: false and buildListInfo never sorts it into the pinned group.
+    const raw = openSqliteConnection(path.join(dataDir, 'bots.sqlite'))
+    try {
+      raw.prepare('UPDATE bots SET pinned = 1 WHERE id = ?').run(child.id)
+    } finally {
+      raw.close()
+    }
+    const listAfterTamper = await mgr.api.list()
+    const childSummary = listAfterTamper.bots.find((b) => b.id === child.id)
+    expect(childSummary?.pinned).toBe(false)
+    expect(listAfterTamper.bots.map((b) => b.id)).toEqual([gamma.id, child.id, beta.id, alpha.id])
   })
 })

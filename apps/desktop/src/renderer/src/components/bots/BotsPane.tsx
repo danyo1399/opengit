@@ -20,6 +20,8 @@ import {
   Minimize2,
   Paperclip,
   Pencil,
+  Pin,
+  PinOff,
   Plus,
   Reply,
   ScrollText,
@@ -399,7 +401,7 @@ function BotListView({ onClose }: { onClose: () => void }) {
   const loaded = useBots((state) => state.loaded)
   const error = useBots((state) => state.error)
   const degraded = useBots((state) => state.degraded)
-  const { openBot } = useBots.getState()
+  const { openBot, setBotPinned } = useBots.getState()
   const showPreferences = useApp((state) => state.showPreferences)
   const showActivity = useApp((state) => state.showActivity)
 
@@ -416,6 +418,15 @@ function BotListView({ onClose }: { onClose: () => void }) {
     event.preventDefault()
     const items: MenuItem[] = [
       { label: 'Open chat', onSelect: () => void openBot(bot.id) },
+      ...(bot.parentBotId === null
+        ? [
+            {
+              label: bot.pinned ? 'Unpin from top' : 'Pin to top',
+              icon: bot.pinned ? <PinOff /> : <Pin />,
+              onSelect: () => void setBotPinned(bot.id, !bot.pinned),
+            },
+          ]
+        : []),
       {
         label: 'Compact now…',
         icon: <Minimize2 />,
@@ -509,10 +520,11 @@ function BotListView({ onClose }: { onClose: () => void }) {
               return (
                 <li
                   key={bot.id}
-                  className="og-bots__list-item"
+                  className={cx('og-bots__list-item', bot.pinned && 'og-bots__list-item--pinned')}
                   data-testid="bot-row"
                   data-bot-id={bot.id}
                   data-parent-bot-id={bot.parentBotId ?? ''}
+                  data-pinned={bot.pinned ? 'true' : 'false'}
                   data-busy={bot.busy ? 'true' : 'false'}
                   data-unread={String(bot.unread)}
                   onContextMenu={(event) => openBotContextMenu(event, bot)}
@@ -525,7 +537,12 @@ function BotListView({ onClose }: { onClose: () => void }) {
                     <BotAvatar bot={bot} size="md" />
                     <span className="og-bots__row-content">
                       <span className="og-bots__row-top">
-                        <span className="og-bots__row-name">{bot.name}</span>
+                        <span className="og-bots__row-name-wrap">
+                          {bot.pinned && (
+                            <Pin className="og-bots__pin-indicator" aria-label="Pinned" data-testid="bot-pin-indicator" />
+                          )}
+                          <span className="og-bots__row-name">{bot.name}</span>
+                        </span>
                         <span className="og-bots__row-time">{formatSessionRelativeTime(timestamp)}</span>
                       </span>
                       {parentName && (
@@ -550,6 +567,19 @@ function BotListView({ onClose }: { onClose: () => void }) {
                     </span>
                   </button>
                   <div className="og-bots__row-hover-actions">
+                    {bot.parentBotId === null && (
+                      <IconButton
+                        icon={bot.pinned ? PinOff : Pin}
+                        label={bot.pinned ? `Unpin ${bot.name}` : `Pin ${bot.name}`}
+                        tip={bot.pinned ? 'Unpin from top' : 'Pin to top'}
+                        size="sm"
+                        data-testid="bot-row-pin-btn"
+                        onClick={(event) => {
+                          event.stopPropagation()
+                          void setBotPinned(bot.id, !bot.pinned)
+                        }}
+                      />
+                    )}
                     <IconButton
                       icon={Pencil}
                       label={`Edit ${bot.name}`}

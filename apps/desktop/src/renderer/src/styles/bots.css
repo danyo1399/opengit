@@ -160,9 +160,23 @@
 
 .og-bots__row-top {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
   gap: 8px;
+}
+
+.og-bots__row-name-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.og-bots__pin-indicator {
+  flex: none;
+  width: 12px;
+  height: 12px;
+  color: var(--accent);
 }
 
 .og-bots__row-name {

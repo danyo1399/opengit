@@ -473,9 +473,36 @@ export interface BotSummary {
   lastMessage: string | null
   lastMessageAt: number | null
   unread: number
+  pinned: boolean
   busy: boolean
   compacting: boolean
   waitingApproval: boolean
+}
+
+/** Whether a bot is effectively pinned for UI list ordering (sub-bots can never be pinned). */
+export function isEffectivelyPinnedBot(bot: Pick<BotSummary, 'pinned' | 'parentBotId'>): boolean {
+  return bot.pinned === true && bot.parentBotId === null
+}
+
+/**
+ * Sort bot summaries for the Bots sidebar list: pinned top-level bots first,
+ * then all other bots, preserving existing recency ordering
+ * (`COALESCE(lastMessageAt, createdAt) DESC, updatedAt DESC, createdAt DESC`)
+ * within each group.
+ */
+export function sortBotSummariesForList<
+  T extends Pick<BotSummary, 'pinned' | 'parentBotId' | 'lastMessageAt' | 'createdAt' | 'updatedAt'>,
+>(bots: readonly T[]): T[] {
+  return [...bots].sort((a, b) => {
+    const aPinned = isEffectivelyPinnedBot(a) ? 1 : 0
+    const bPinned = isEffectivelyPinnedBot(b) ? 1 : 0
+    if (aPinned !== bPinned) return bPinned - aPinned
+    const aRecency = a.lastMessageAt ?? a.createdAt
+    const bRecency = b.lastMessageAt ?? b.createdAt
+    if (aRecency !== bRecency) return bRecency - aRecency
+    if (a.updatedAt !== b.updatedAt) return b.updatedAt - a.updatedAt
+    return b.createdAt - a.createdAt
+  })
 }
 
 export type BotsDatabaseDegradedReason = 'newer-version' | 'migration-failed' | 'corrupt' | 'open-failed'

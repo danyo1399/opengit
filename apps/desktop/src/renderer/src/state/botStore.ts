@@ -13,15 +13,16 @@ import {
   type AgentModelInfo,
   type AgentTranscript,
 } from '@shared/agentChat'
-import type {
-  BotAttachmentRecord,
-  BotDetail,
-  BotRuleItem,
-  BotSummary,
-  BotsDatabaseDegradedInfo,
-  CreateBotInput,
-  MessageQuote,
-  UpdateBotInput,
+import {
+  sortBotSummariesForList,
+  type BotAttachmentRecord,
+  type BotDetail,
+  type BotRuleItem,
+  type BotSummary,
+  type BotsDatabaseDegradedInfo,
+  type CreateBotInput,
+  type MessageQuote,
+  type UpdateBotInput,
 } from '@shared/bots'
 import { clampReasoningEffort, DEFAULT_AI_REASONING_EFFORT, modelReasoningLevels } from '@shared/settings'
 import type { AiModelRef, AiReasoningEffort } from '@shared/types'
@@ -74,6 +75,7 @@ export interface BotStoreState {
   observeEvent: (botId: string, event: AgentChatEvent) => void
   createBot: (input: CreateBotInput) => Promise<BotSummary>
   updateBot: (botId: string, patch: UpdateBotInput) => Promise<BotSummary>
+  setBotPinned: (botId: string, pinned: boolean) => Promise<BotSummary | null>
   deleteBot: (botId: string) => Promise<void>
   sendPrompt: (botId: string, text: string, attachments?: AgentAttachment[]) => Promise<boolean>
   steerQueuedMessage: (botId: string, queueId: string) => Promise<void>
@@ -135,7 +137,7 @@ export const useBots = create<BotStoreState>()((set, get) => {
       const exists = state.bots.some((item) => item.id === detail.bot.id)
       const bots = exists
         ? state.bots.map((item) => (item.id === detail.bot.id ? detail.bot : item))
-        : [detail.bot, ...state.bots]
+        : sortBotSummariesForList([detail.bot, ...state.bots])
       return {
         bots,
         models: detail.models,
@@ -262,7 +264,7 @@ export const useBots = create<BotStoreState>()((set, get) => {
     createBot: async (input) => {
       const created = await api.bots.create(input)
       set((state) => ({
-        bots: [created, ...state.bots.filter((bot) => bot.id !== created.id)],
+        bots: sortBotSummariesForList([created, ...state.bots.filter((bot) => bot.id !== created.id)]),
         transcripts: { ...state.transcripts, [created.id]: EMPTY_TRANSCRIPT },
         botModels: { ...state.botModels, [created.id]: created.resolvedModel },
         paneOpen: true,
@@ -280,6 +282,19 @@ export const useBots = create<BotStoreState>()((set, get) => {
         botModels: { ...state.botModels, [botId]: updated.resolvedModel },
       }))
       return updated
+    },
+
+    setBotPinned: async (botId, pinned) => {
+      try {
+        const updated = await api.bots.setPinned(botId, pinned)
+        set((state) => ({
+          bots: sortBotSummariesForList(state.bots.map((bot) => (bot.id === botId ? updated : bot))),
+        }))
+        return updated
+      } catch (cause) {
+        toast('error', pinned ? 'Could not pin bot' : 'Could not unpin bot', errorMessage(cause))
+        return null
+      }
     },
 
     deleteBot: async (botId) => {

@@ -102,6 +102,7 @@ function makeBot(overrides: Partial<BotSummary> = {}): BotSummary {
     lastMessage: null,
     lastMessageAt: null,
     unread: 0,
+    pinned: false,
     busy: false,
     compacting: false,
     waitingApproval: false,

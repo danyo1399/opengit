@@ -240,11 +240,14 @@ via a manager-origin `system` message (`sub-bot-settle`) reusing the messaging
 and loop-prevention guards (depth, cycle, sender budget, target token budget,
 and system-inbound hourly budgets), while enforcing descendant-only access for
 sub-bot messaging, inspection, and termination (preserving peer messaging
-between top-level bots). Covered by `apps/desktop/tests/bots.e2e.ts` (10 tests,
+between top-level bots). Top-level bots can also be pinned and unpinned to the
+top of the Bots sidebar list via row context menu or hover pin action (with
+pinned rows displaying a pin indicator and preserving recency order within
+pinned and unpinned groups, while sub-bots remain non-pinnable). Covered by `apps/desktop/tests/bots.e2e.ts` (10 tests,
 against stand-in AI endpoints), `apps/desktop/tests/bots-opengit-tools.e2e.ts`
 (3 tests, against a throwaway repository with stand-in AI and GitHub API
 endpoints), `apps/desktop/tests/bots-sub-bots.e2e.ts` (3 tests, against
-stand-in AI endpoints), `apps/desktop/tests/bots.unit.ts`,
+stand-in AI endpoints), `apps/desktop/tests/bots-pin.e2e.ts` (1 test), `apps/desktop/tests/bots.unit.ts`,
 `apps/desktop/tests/bot-tool-platform.unit.ts`,
 `apps/desktop/tests/bot-communication.unit.ts`,
 `apps/desktop/tests/bot-sub-bots.unit.ts`,
