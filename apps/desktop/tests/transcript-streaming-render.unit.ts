@@ -582,6 +582,102 @@ describe('createAutoScrollController', () => {
     expect(controller.isPinned()).toBe(false)
     expect(pinnedEvents).toEqual([false, true, false])
   })
+
+  it('restores unpinned scrollTop clamped to scrollHeight - clientHeight without post-write read-back', () => {
+    const scheduler = createManualFrameScheduler()
+    let currentScroller = makeMockScroller({ scrollTop: 0, scrollHeight: 1600, clientHeight: 400 })
+    const pinnedEvents: boolean[] = []
+    const controller = createAutoScrollController({
+      getElement: () => currentScroller.element,
+      onPinnedChange: (next) => pinnedEvents.push(next),
+      scheduler,
+    })
+
+    // Seed stale high lastScrollTop on the old element before simulating unmount/remount.
+    controller.scrollToBottom()
+    expect(controller.isPinned()).toBe(true)
+
+    // Remount fresh element starting at scrollTop = 0 and restore an unpinned position.
+    currentScroller = makeMockScroller({ scrollTop: 0, scrollHeight: 1600, clientHeight: 400 })
+    controller.restore({ scrollTop: 320, pinned: false })
+
+    expect(currentScroller.ops).toEqual(['read:scrollHeight', 'read:clientHeight', 'write:scrollTop'])
+    expect(currentScroller.rawScrollTop).toBe(320)
+    expect(controller.isPinned()).toBe(false)
+    expect(pinnedEvents).toEqual([false])
+
+    // Async scroll event from programmatic restore keeps unpinned state and stays unpinned while streaming.
+    controller.handleScroll()
+    expect(controller.isPinned()).toBe(false)
+    currentScroller.ops.length = 0
+    controller.scheduleScroll()
+    expect(scheduler.pendingCount()).toBe(0)
+    expect(currentScroller.ops).toEqual([])
+
+    // Upper-bound clamping: saved scrollTop exceeding scrollHeight - clientHeight clamps to maxScroll and pins.
+    currentScroller = makeMockScroller({ scrollTop: 0, scrollHeight: 1200, clientHeight: 400 })
+    controller.restore({ scrollTop: 5000, pinned: false })
+    expect(currentScroller.rawScrollTop).toBe(800)
+    expect(controller.isPinned()).toBe(true)
+    currentScroller.setDimensions({ scrollTop: 799.5, scrollHeight: 1500 })
+    controller.handleScroll()
+    expect(controller.isPinned()).toBe(true)
+
+    // Lower-bound clamping: negative scrollTop clamps to 0 and stays unpinned when overflow exists.
+    currentScroller = makeMockScroller({ scrollTop: 0, scrollHeight: 1200, clientHeight: 400 })
+    controller.restore({ scrollTop: -50, pinned: false })
+    expect(currentScroller.rawScrollTop).toBe(0)
+    expect(controller.isPinned()).toBe(false)
+  })
+
+  it('restores pinned state to bottom, cancels pending frames, and seeds lastScrollTop so async scroll does not unpin', () => {
+    const scheduler = createManualFrameScheduler()
+    let currentScroller: ReturnType<typeof makeMockScroller> | null = makeMockScroller({
+      scrollTop: 0,
+      scrollHeight: 2400,
+      clientHeight: 400,
+    })
+    const pinnedEvents: boolean[] = []
+    const controller = createAutoScrollController({
+      getElement: () => currentScroller?.element ?? null,
+      onPinnedChange: (next) => pinnedEvents.push(next),
+      scheduler,
+    })
+
+    // Previous element had lastScrollTop ~ 1998.
+    controller.scrollToBottom()
+    controller.scheduleScroll()
+    expect(scheduler.pendingCount()).toBe(1)
+
+    // Remount fresh element with smaller maxScroll (1000 < stale 1998) and restore pinned.
+    currentScroller = makeMockScroller({ scrollTop: 0, scrollHeight: 1400, clientHeight: 400 })
+    controller.restore({ scrollTop: 400, pinned: true })
+
+    expect(scheduler.pendingCount()).toBe(0)
+    expect(currentScroller.ops).toEqual(['read:scrollHeight', 'read:clientHeight', 'write:scrollTop'])
+    expect(currentScroller.rawScrollTop).toBe(1000)
+    expect(controller.isPinned()).toBe(true)
+
+    // Even if content grows before the async scroll event fires (and HiDPI rounds down by 0.5px),
+    // seeded lastScrollTop prevents handleScroll from misreading it as an upward user scroll.
+    currentScroller.setDimensions({ scrollTop: 999.5, scrollHeight: 1800 })
+    controller.handleScroll()
+    expect(controller.isPinned()).toBe(true)
+    expect(pinnedEvents).toEqual([])
+
+    // Genuine upward user scroll still unpins immediately.
+    currentScroller.setDimensions({ scrollTop: 900, scrollHeight: 1800 })
+    controller.handleScroll()
+    expect(controller.isPinned()).toBe(false)
+    expect(pinnedEvents).toEqual([false])
+
+    // Calling restore while element is detached still synchronizes pinned state without throwing.
+    currentScroller = null
+    controller.restore({ scrollTop: 200, pinned: true })
+    expect(controller.isPinned()).toBe(true)
+    controller.restore({ scrollTop: 200, pinned: false })
+    expect(controller.isPinned()).toBe(false)
+  })
 })
 
 describe('memoized transcript components and MarkdownView hoisting', () => {

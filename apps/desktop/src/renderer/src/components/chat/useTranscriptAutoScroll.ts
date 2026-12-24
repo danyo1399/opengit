@@ -22,6 +22,11 @@ export interface AutoScrollScheduler {
   cancelFrame: (id: number) => void
 }
 
+export interface AutoScrollSnapshot {
+  scrollTop: number
+  pinned: boolean
+}
+
 export interface AutoScrollController {
   isPinned: () => boolean
   setPinned: (next: boolean) => void
@@ -29,6 +34,8 @@ export interface AutoScrollController {
   scheduleScroll: (options?: { checkIfUnpinned?: boolean }) => void
   /** Immediately pin and scroll to bottom (e.g. "Scroll to latest" click or send). */
   scrollToBottom: () => void
+  /** Restore a saved scroll position and pinned state (e.g. after remounting the scroller). */
+  restore: (snapshot: AutoScrollSnapshot) => void
   handleScroll: () => void
   handleWheel: (deltaY: number) => void
   dispose: () => void
@@ -123,6 +130,30 @@ export function createAutoScrollController(options: {
       scrollElementToBottom(el)
     },
 
+    restore(snapshot) {
+      cancelPendingFrame()
+      const el = options.getElement()
+      if (snapshot.pinned) {
+        setPinned(true)
+        if (!el) return
+        scrollElementToBottom(el)
+        return
+      }
+      if (!el) {
+        setPinned(false)
+        return
+      }
+      const scrollHeight = el.scrollHeight
+      const clientHeight = el.clientHeight
+      const maxScroll = Math.max(0, scrollHeight - clientHeight)
+      const rawScrollTop = Number.isNaN(snapshot.scrollTop) ? 0 : snapshot.scrollTop
+      const targetScrollTop = Math.max(0, Math.min(rawScrollTop, maxScroll))
+      const atBottom = maxScroll - targetScrollTop <= 4
+      el.scrollTop = targetScrollTop
+      lastScrollTop = atBottom ? Math.max(0, targetScrollTop - 2) : targetScrollTop
+      setPinned(atBottom)
+    },
+
     handleScroll() {
       const el = options.getElement()
       if (!el) return
@@ -163,20 +194,24 @@ export function useTranscriptAutoScroll(scrollerRef: RefObject<HTMLDivElement | 
 
   useEffect(() => () => controller.dispose(), [controller])
 
+  const isPinned = useCallback(() => controller.isPinned(), [controller])
   const setPinned = useCallback((next: boolean) => controller.setPinned(next), [controller])
   const scheduleScroll = useCallback(
     (options?: { checkIfUnpinned?: boolean }) => controller.scheduleScroll(options),
     [controller],
   )
   const scrollToBottom = useCallback(() => controller.scrollToBottom(), [controller])
+  const restore = useCallback((snapshot: AutoScrollSnapshot) => controller.restore(snapshot), [controller])
   const handleScroll = useCallback(() => controller.handleScroll(), [controller])
   const handleWheel = useCallback((deltaY: number) => controller.handleWheel(deltaY), [controller])
 
   return {
     pinned,
+    isPinned,
     setPinned,
     scheduleScroll,
     scrollToBottom,
+    restore,
     handleScroll,
     handleWheel,
   }

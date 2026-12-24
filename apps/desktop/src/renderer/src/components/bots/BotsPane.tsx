@@ -64,7 +64,7 @@ import { MarkdownView } from '@renderer/components/code/MarkdownView'
 import { ChatComposerGhost } from '@renderer/components/chat/ChatComposerGhost'
 import { releasePendingAttachments, useFileAttachments } from '@renderer/components/chat/useFileAttachments'
 import { useMessageHistoryRecall } from '@renderer/components/chat/useMessageHistoryRecall'
-import { useTranscriptAutoScroll } from '@renderer/components/chat/useTranscriptAutoScroll'
+import { useTranscriptAutoScroll, type AutoScrollSnapshot } from '@renderer/components/chat/useTranscriptAutoScroll'
 import {
   ApprovalItem,
   Attachments,
@@ -622,7 +622,48 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
   const queuedListRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
   const highlightTimerRef = useRef<number | null>(null)
-  const { pinned, scheduleScroll, scrollToBottom, handleScroll, handleWheel } = useTranscriptAutoScroll(scrollerRef)
+  const activeSubViewRef = useRef<'chat' | 'attachments' | 'rules'>('chat')
+  activeSubViewRef.current = activeSubView
+  const prevSubViewRef = useRef<'chat' | 'attachments' | 'rules'>('chat')
+  const botIdRef = useRef(bot.id)
+  botIdRef.current = bot.id
+  const savedScrollRef = useRef<(AutoScrollSnapshot & { botId: string }) | null>(null)
+  const {
+    pinned,
+    isPinned,
+    scheduleScroll,
+    scrollToBottom,
+    restore: restoreScroll,
+    handleScroll,
+    handleWheel,
+  } = useTranscriptAutoScroll(scrollerRef)
+
+  const switchSubView = useCallback(
+    (
+      next:
+        | 'chat'
+        | 'attachments'
+        | 'rules'
+        | ((prev: 'chat' | 'attachments' | 'rules') => 'chat' | 'attachments' | 'rules'),
+    ) => {
+      const prev = activeSubViewRef.current
+      const target = typeof next === 'function' ? next(prev) : next
+      if (prev === 'chat' && target !== 'chat') {
+        const el = scrollerRef.current
+        if (el) {
+          savedScrollRef.current = {
+            botId: botIdRef.current,
+            scrollTop: el.scrollTop,
+            pinned: isPinned(),
+          }
+        }
+      }
+      if (target === prev) return
+      activeSubViewRef.current = target
+      setActiveSubView(target)
+    },
+    [isPinned],
+  )
 
   const effectiveModel = botModel ?? defaultModel
   const fileAttachments = useFileAttachments({
@@ -644,6 +685,8 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
   const storedAttachmentCount = storedAttachments?.length ?? 0
 
   useEffect(() => {
+    savedScrollRef.current = null
+    activeSubViewRef.current = 'chat'
     setActiveSubView('chat')
     setImagePreview(null)
     setPendingJumpMessageId(null)
@@ -689,6 +732,20 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
     syncInputHeight()
   }, [draft, pendingQuote, attached.length])
 
+  useLayoutEffect(() => {
+    const prevSubView = prevSubViewRef.current
+    prevSubViewRef.current = activeSubView
+    if (prevSubView === 'chat' || activeSubView !== 'chat') return
+    const saved = savedScrollRef.current
+    savedScrollRef.current = null
+    if (pendingJumpMessageId) return
+    if (saved && saved.botId === bot.id) {
+      restoreScroll({ scrollTop: saved.scrollTop, pinned: saved.pinned })
+    } else {
+      scrollToBottom()
+    }
+  }, [activeSubView, bot.id, pendingJumpMessageId, restoreScroll, scrollToBottom])
+
   useEffect(() => {
     if (!pendingJumpMessageId || activeSubView !== 'chat') return
     const frame = requestAnimationFrame(() => {
@@ -727,7 +784,7 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
     [],
   )
 
-  const handleInspectAttachment = useCallback(() => setActiveSubView('attachments'), [])
+  const handleInspectAttachment = useCallback(() => switchSubView('attachments'), [switchSubView])
 
   const handleOpenBotFile = useCallback(
     (rel: string) => {
@@ -808,13 +865,13 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
         label: storedAttachmentCount > 0 ? `Attachments (${storedAttachmentCount})` : 'Attachments',
         icon: <Paperclip />,
         checked: activeSubView === 'attachments',
-        onSelect: () => setActiveSubView((prev) => (prev === 'attachments' ? 'chat' : 'attachments')),
+        onSelect: () => switchSubView((prev) => (prev === 'attachments' ? 'chat' : 'attachments')),
       },
       {
         label: storedRuleCount > 0 ? `Rules (${storedRuleCount})` : 'Rules',
         icon: <ScrollText />,
         checked: activeSubView === 'rules',
-        onSelect: () => setActiveSubView((prev) => (prev === 'rules' ? 'chat' : 'rules')),
+        onSelect: () => switchSubView((prev) => (prev === 'rules' ? 'chat' : 'rules')),
       },
       {
         label: !showThinkingAndTools && hiddenCount > 0 ? `Show thinking & tool calls (${hiddenCount})` : 'Show thinking & tool calls',
@@ -889,7 +946,7 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
             size="sm"
             active={activeSubView === 'attachments'}
             aria-pressed={activeSubView === 'attachments'}
-            onClick={() => setActiveSubView((prev) => (prev === 'attachments' ? 'chat' : 'attachments'))}
+            onClick={() => switchSubView((prev) => (prev === 'attachments' ? 'chat' : 'attachments'))}
             data-testid="bot-attachments-toggle"
           />
           <IconButton
@@ -899,7 +956,7 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
             size="sm"
             active={activeSubView === 'rules'}
             aria-pressed={activeSubView === 'rules'}
-            onClick={() => setActiveSubView((prev) => (prev === 'rules' ? 'chat' : 'rules'))}
+            onClick={() => switchSubView((prev) => (prev === 'rules' ? 'chat' : 'rules'))}
             data-testid="bot-rules-toggle"
           />
           <IconButton
@@ -1010,15 +1067,16 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
       {activeSubView === 'attachments' ? (
         <BotAttachmentsView
           bot={bot}
-          onBack={() => setActiveSubView('chat')}
+          onBack={() => switchSubView('chat')}
           onJumpToMessage={(messageId) => {
-            setActiveSubView('chat')
+            savedScrollRef.current = null
+            switchSubView('chat')
             setPendingJumpMessageId(String(messageId))
           }}
           onPreviewImage={(item) => setImagePreview({ kind: 'message', items: [item], index: 0 })}
         />
       ) : activeSubView === 'rules' ? (
-        <BotRulesView bot={bot} onBack={() => setActiveSubView('chat')} />
+        <BotRulesView bot={bot} onBack={() => switchSubView('chat')} />
       ) : (
       <div className="og-chat__body">
         <div className="og-chat__transcript-wrap">
@@ -1135,7 +1193,7 @@ function BotChatView({ bot, onClose }: { bot: BotSummary; onClose: () => void })
                         items={item.attachments}
                         onPreviewImage={openMessageImagePreview}
                         liveAttachmentIds={liveAttachmentIds}
-                        onInspectAttachment={() => setActiveSubView('attachments')}
+                        onInspectAttachment={handleInspectAttachment}
                       />
                     ) : null}
                     {item.text && <div className="og-chat__queued-text selectable">{item.text}</div>}
