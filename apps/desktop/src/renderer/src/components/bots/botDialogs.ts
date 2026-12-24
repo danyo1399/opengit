@@ -1,13 +1,16 @@
 /**
  * Modal dialogs for creating, editing, and deleting profile-scoped Bots.
  */
+import { createElement } from 'react'
 import { BotMessageSquare, Minimize2 } from 'lucide-react'
 import type { AgentModelInfo } from '@shared/agentChat'
 import { botNameError, type BotAttachmentRecord, type BotRuleItem, type BotSummary } from '@shared/bots'
 import { modelRefKey, parseModelRefKey } from '@shared/settings'
 import { useBots } from '@renderer/state/botStore'
+import { useMcp } from '@renderer/state/mcpStore'
 import { confirm } from '@renderer/ui/confirm'
 import { prompt } from '@renderer/ui/prompt'
+import { BotMcpServersChecklist } from './BotMcpServersSection'
 
 function buildModelOptions(
   models: readonly AgentModelInfo[],
@@ -37,9 +40,25 @@ function buildModelOptions(
   return options
 }
 
+function parseSelectedMcpServers(raw: unknown, fallback: readonly string[]): string[] {
+  if (typeof raw !== 'string') return [...fallback]
+  try {
+    const parsed = JSON.parse(raw) as unknown
+    return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === 'string') : [...fallback]
+  } catch {
+    return [...fallback]
+  }
+}
+
 /** Open the "New bot" dialog and create the bot when submitted. */
 export async function openCreateBotDialog(): Promise<BotSummary | null> {
   const { models, defaultModel, createBot } = useBots.getState()
+  await useMcp.getState().hydrate().catch(() => null)
+  const mcpServersList = useMcp.getState().servers
+  const defaultSelected = mcpServersList
+    .filter((server) => server.enabled && server.defaultForNewBots)
+    .map((server) => server.name)
+
   return prompt<BotSummary>({
     title: 'New bot',
     description: 'Create a persistent AI assistant with its own home folder in this profile.',
@@ -70,21 +89,35 @@ export async function openCreateBotDialog(): Promise<BotSummary | null> {
         options: buildModelOptions(models, defaultModel),
       },
     ],
+    after: (form) => {
+      const selected = parseSelectedMcpServers(form.values.mcpServers, defaultSelected)
+      return createElement(BotMcpServersChecklist, {
+        servers: mcpServersList,
+        selected,
+        onChange: (next) => form.setValue('mcpServers', JSON.stringify(next)),
+      })
+    },
     submitLabel: 'Create bot',
     onSubmit: async (values) => {
       const modelValue = String(values.model ?? '')
+      const selectedMcp = parseSelectedMcpServers(values.mcpServers, defaultSelected)
       return createBot({
         name: String(values.name ?? '').trim(),
         profile: String(values.profile ?? ''),
         model: modelValue ? parseModelRefKey(modelValue) : null,
+        mcpServers: selectedMcp,
       })
     },
   })
 }
 
-/** Open the "Edit bot" dialog to update name, bot profile, or model override. */
+/** Open the "Edit bot" dialog to update name, bot profile, model override, or MCP servers. */
 export async function openEditBotDialog(bot: BotSummary): Promise<BotSummary | null> {
   const { models, defaultModel, updateBot } = useBots.getState()
+  await useMcp.getState().hydrate().catch(() => null)
+  const mcpServersList = useMcp.getState().servers
+  const initialSelected = [...(bot.mcpServers ?? [])]
+
   return prompt<BotSummary>({
     title: 'Edit bot',
     description: 'Updates are saved to SQLite and rewrite the bot’s generated AGENTS.md file.',
@@ -116,13 +149,23 @@ export async function openEditBotDialog(bot: BotSummary): Promise<BotSummary | n
         options: buildModelOptions(models, defaultModel, bot.model),
       },
     ],
+    after: (form) => {
+      const selected = parseSelectedMcpServers(form.values.mcpServers, initialSelected)
+      return createElement(BotMcpServersChecklist, {
+        servers: mcpServersList,
+        selected,
+        onChange: (next) => form.setValue('mcpServers', JSON.stringify(next)),
+      })
+    },
     submitLabel: 'Save changes',
     onSubmit: async (values) => {
       const modelValue = String(values.model ?? '')
+      const selectedMcp = parseSelectedMcpServers(values.mcpServers, initialSelected)
       return updateBot(bot.id, {
         name: String(values.name ?? '').trim(),
         profile: String(values.profile ?? ''),
         model: modelValue ? parseModelRefKey(modelValue) : null,
+        mcpServers: selectedMcp,
       })
     },
   })

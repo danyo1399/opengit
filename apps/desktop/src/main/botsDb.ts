@@ -35,6 +35,7 @@ import {
   type BotRuleItem,
   type BotSettings,
 } from '../shared/bots'
+import { normalizeBotMcpServerNames } from '../shared/mcp'
 import { validReasoningEffort } from '../shared/settings'
 import type { AiModelRef, AiReasoningEffort } from '../shared/types'
 import { migrateDatabase, type Migration, type MigratorOptions } from './db/migrator'
@@ -59,6 +60,7 @@ export interface BotRecord {
   model: AiModelRef | null
   reasoningEffort: AiReasoningEffort | null
   settings: BotSettings
+  mcpServers: string[]
   piSessionFile: string | null
   greeted: boolean
   lastMessage: string | null
@@ -126,7 +128,7 @@ export interface BotToolApprovalRecord {
   updatedAt: number
 }
 
-export const BOTS_SCHEMA_VERSION = 10
+export const BOTS_SCHEMA_VERSION = 11
 
 function parseModelJson(raw: unknown): AiModelRef | null {
   if (typeof raw !== 'string' || !raw.trim()) return null
@@ -145,6 +147,21 @@ function serializeModelJson(model: AiModelRef | null): string | null {
   return JSON.stringify({ provider: model.provider.trim(), id: model.id.trim() })
 }
 
+function parseMcpServersJson(raw: unknown): string[] {
+  if (typeof raw !== 'string' || !raw.trim()) return []
+  try {
+    const parsed = JSON.parse(raw) as unknown
+    return normalizeBotMcpServerNames(Array.isArray(parsed) ? parsed : [])
+  } catch {
+    return []
+  }
+}
+
+function serializeMcpServersJson(names: readonly string[] | null | undefined): string | null {
+  if (names === null || names === undefined) return null
+  return JSON.stringify(normalizeBotMcpServerNames(names))
+}
+
 function rowToBotRecord(row: Record<string, unknown>): BotRecord {
   const reasoning = validReasoningEffort(row.reasoning_effort) ?? null
   return {
@@ -158,6 +175,7 @@ function rowToBotRecord(row: Record<string, unknown>): BotRecord {
     model: parseModelJson(row.model),
     reasoningEffort: reasoning,
     settings: parseBotSettingsJson(row.settings),
+    mcpServers: parseMcpServersJson(row.mcp_servers),
     piSessionFile: typeof row.pi_session_file === 'string' && row.pi_session_file.trim() ? row.pi_session_file.trim() : null,
     greeted: Number(row.greeted ?? 0) !== 0,
     lastMessage: typeof row.last_message === 'string' ? row.last_message : null,
@@ -424,7 +442,13 @@ export interface BotsDb {
   listBots(): BotRecord[]
   listChildBots(parentBotId: string): BotRecord[]
   getBot(id: string): BotRecord | null
-  insertBot(bot: Omit<BotRecord, 'parentBotId' | 'pinned'> & { parentBotId?: string | null; pinned?: boolean }): void
+  insertBot(
+    bot: Omit<BotRecord, 'parentBotId' | 'pinned' | 'mcpServers'> & {
+      parentBotId?: string | null
+      pinned?: boolean
+      mcpServers?: string[]
+    },
+  ): void
   updateBot(
     id: string,
     patch: {
@@ -433,6 +457,7 @@ export interface BotsDb {
       model?: AiModelRef | null
       reasoningEffort?: AiReasoningEffort | null
       settings?: BotSettings
+      mcpServers?: string[]
       piSessionFile?: string | null
       greeted?: boolean
       lastMessage?: string | null
@@ -749,6 +774,15 @@ export const BOTS_MIGRATIONS: readonly Migration[] = [
       }
     },
   },
+  {
+    version: 11,
+    description: 'Add nullable mcp_servers JSON array column to bots for per-bot MCP server selection',
+    up({ db }) {
+      if (!hasColumn(db, 'bots', 'mcp_servers')) {
+        db.exec('ALTER TABLE bots ADD COLUMN mcp_servers TEXT;')
+      }
+    },
+  },
 ]
 
 /** Verify external-content FTS5 indexes are internally consistent. */
@@ -799,8 +833,8 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
   const stmtInsertBot = db.prepare(`
     INSERT INTO bots (
       id, name, parent_bot_id, created_at, updated_at, profile, model, reasoning_effort,
-      settings, pi_session_file, greeted, last_message, last_message_at, unread, pinned
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      settings, mcp_servers, pi_session_file, greeted, last_message, last_message_at, unread, pinned
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `)
   const stmtUpdateBot = db.prepare(`
     UPDATE bots SET
@@ -810,6 +844,7 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
       model = ?,
       reasoning_effort = ?,
       settings = ?,
+      mcp_servers = ?,
       pi_session_file = ?,
       greeted = ?,
       last_message = ?,
@@ -968,6 +1003,7 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
         serializeModelJson(bot.model),
         bot.reasoningEffort,
         serializeBotSettingsJson(bot.settings),
+        serializeMcpServersJson(bot.mcpServers ?? []),
         bot.piSessionFile,
         bot.greeted ? 1 : 0,
         bot.lastMessage,
@@ -987,6 +1023,7 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
         ...(patch.model !== undefined ? { model: patch.model } : {}),
         ...(patch.reasoningEffort !== undefined ? { reasoningEffort: patch.reasoningEffort } : {}),
         ...(patch.settings !== undefined ? { settings: patch.settings } : {}),
+        ...(patch.mcpServers !== undefined ? { mcpServers: normalizeBotMcpServerNames(patch.mcpServers) } : {}),
         ...(patch.piSessionFile !== undefined ? { piSessionFile: patch.piSessionFile } : {}),
         ...(patch.greeted !== undefined ? { greeted: patch.greeted } : {}),
         ...(patch.lastMessage !== undefined ? { lastMessage: patch.lastMessage } : {}),
@@ -994,6 +1031,10 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
         ...(patch.unread !== undefined ? { unread: patch.unread } : {}),
         updatedAt: patch.updatedAt,
       }
+      const nextMcpServersJson =
+        patch.mcpServers !== undefined
+          ? serializeMcpServersJson(next.mcpServers)
+          : (existing.mcp_servers as string | null)
       stmtUpdateBot.run(
         next.name,
         next.updatedAt,
@@ -1001,6 +1042,7 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
         serializeModelJson(next.model),
         next.reasoningEffort,
         serializeBotSettingsJson(next.settings),
+        nextMcpServersJson,
         next.piSessionFile,
         next.greeted ? 1 : 0,
         next.lastMessage,

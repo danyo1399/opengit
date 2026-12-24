@@ -465,6 +465,8 @@ export interface BotSummary {
   reasoningEffort: AiReasoningEffort | null
   /** Per-bot settings persisted in SQLite (transcript visibility, etc.). */
   settings: BotSettings
+  /** Names of profile-level MCP servers assigned to this bot. */
+  mcpServers: string[]
   /** Absolute path to the bot's home folder under the active profile. */
   homeDir: string
   /** Path to the session JSONL file relative to `homeDir` (normally `chat-history.jsonl`), or null before the first message. */
@@ -543,6 +545,8 @@ export interface CreateBotInput {
   model?: AiModelRef | null
   reasoningEffort?: AiReasoningEffort | null
   settings?: BotSettingsPatch
+  /** Optional explicit MCP server assignment; when omitted on a top-level bot, defaults from servers with `defaultForNewBots`. */
+  mcpServers?: string[]
 }
 
 export interface UpdateBotInput {
@@ -551,6 +555,7 @@ export interface UpdateBotInput {
   model?: AiModelRef | null
   reasoningEffort?: AiReasoningEffort | null
   settings?: BotSettingsPatch
+  mcpServers?: string[]
 }
 
 export interface BotPromptOptions {

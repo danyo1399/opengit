@@ -51,6 +51,7 @@ import {
   type MessageQuote,
   type UpdateBotInput,
 } from '../shared/bots'
+import { formatMcpToolLabel, normalizeBotMcpServerNames } from '../shared/mcp'
 import type { DatabaseAlert } from '../shared/notifications'
 import {
   clampReasoningEffort,
@@ -112,6 +113,7 @@ import { describeImageAttachment, extractAttachmentContent } from './botAttachme
 import { copyAttachmentsToBotStore, hardDeleteBotAttachment } from './botAttachmentStore'
 import { registerAttachmentBotTools } from './botAttachmentTools'
 import { logger } from './log'
+import type { McpService } from './mcp'
 import { broadcast } from './rpc'
 
 const log = logger('bots')
@@ -176,6 +178,10 @@ interface LiveBotSession {
   compacting: boolean
   /** Deferred shell tool update queued while a turn or compaction is active. */
   pendingShellTool: AiWindowsShellTool | null
+  /** Deferred MCP extension reload queued while a turn or compaction is active. */
+  pendingMcpReload: boolean
+  /** Currently enabled MCP server names assigned to this live session. */
+  assignedEnabledMcpServers: Set<string>
   unsubscribe: () => void
   disposed: boolean
 }
@@ -231,6 +237,8 @@ export interface CreateBotsApiOptions {
   onDatabaseAlert?: (alert: DatabaseAlert) => void
   /** Optional platform override (defaults to `process.platform`), used by tests. */
   platform?: NodeJS.Platform
+  /** Optional profile-scoped MCP service wiring bots to configured MCP servers. */
+  mcp?: McpService
 }
 
 async function abortHandle(handle: AgentChatSessionHandle): Promise<void> {
@@ -301,6 +309,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   ready: Promise<void>
   /** Re-render and content-diff `AGENTS.md` for all stored bots on demand. */
   refreshAgentsMd: () => Promise<void>
+  /** Reload MCP extensions on affected live bot sessions (immediately if idle, deferred if busy). */
+  reloadMcpForBots: (filter?: { serverNames?: readonly string[]; botIds?: readonly string[] }) => Promise<void>
   syncSettings: (ai: AiSettings) => Promise<void>
   syncBotsSettings: (next: BotsSettings) => void
   shutdown: () => void
@@ -668,6 +678,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       resolvedModel: resolveModelForRecord(record, models, defaultModel),
       reasoningEffort: record.reasoningEffort,
       settings: record.settings,
+      mcpServers: [...record.mcpServers],
       homeDir: botHomeDir(record.id),
       piSessionFile: record.piSessionFile,
       greeted: record.greeted,
@@ -969,6 +980,68 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     session.pendingShellTool = null
     session.registry.setActiveShellTool(next)
     session.handle.syncShellTool?.(next)
+  }
+
+  async function reloadLiveBotMcp(session: LiveBotSession): Promise<void> {
+    if (closed || session.disposed || !options.mcp) return
+    if (session.transcript.busy || session.compacting || session.handle.isStreaming) {
+      session.pendingMcpReload = true
+      return
+    }
+    session.pendingMcpReload = false
+    const store = tryEnsureDb()
+    const record = store?.getBot(session.botId)
+    if (!record || closed || session.disposed) return
+    const resolved = await options.mcp.resolveBotMcpConfig(record.mcpServers)
+    if (closed || session.disposed) return
+    if (session.transcript.busy || session.compacting || session.handle.isStreaming) {
+      session.pendingMcpReload = true
+      return
+    }
+    session.assignedEnabledMcpServers = new Set(resolved.assignedEnabledNames)
+    try {
+      await session.handle.reloadExtensions?.({
+        servers: resolved.servers,
+        errors: resolved.errors,
+      })
+    } catch (error) {
+      log.warn('failed to reload MCP extensions for live bot session', { botId: session.botId, error })
+    }
+  }
+
+  function applyPendingMcpReload(session: LiveBotSession): void {
+    if (closed || session.disposed || !session.pendingMcpReload) return
+    void reloadLiveBotMcp(session)
+  }
+
+  async function reloadMcpForBots(filter?: {
+    serverNames?: readonly string[]
+    botIds?: readonly string[]
+  }): Promise<void> {
+    if (closed || !options.mcp) return
+    const store = tryEnsureDb()
+    const targetBotIds = filter?.botIds ? new Set(filter.botIds) : null
+    const affectedServers = filter?.serverNames ? new Set(filter.serverNames) : null
+
+    const reloads: Promise<void>[] = []
+    for (const live of resolvedLive.values()) {
+      if (live.disposed) continue
+      if (targetBotIds && !targetBotIds.has(live.botId)) continue
+      if (affectedServers) {
+        const record = store?.getBot(live.botId)
+        const assignedInDb = record?.mcpServers ?? []
+        const touchesBot =
+          assignedInDb.some((name) => affectedServers.has(name)) ||
+          [...live.assignedEnabledMcpServers].some((name) => affectedServers.has(name))
+        if (!touchesBot) continue
+      }
+      if (live.transcript.busy || live.compacting || live.handle.isStreaming) {
+        live.pendingMcpReload = true
+        continue
+      }
+      reloads.push(reloadLiveBotMcp(live))
+    }
+    await Promise.all(reloads)
   }
 
   function emitUserPromptEntry(session: LiveBotSession, entry: QueuedBotPrompt): string | undefined {
@@ -1348,12 +1421,21 @@ export function createBotsApi(options: CreateBotsApiOptions): {
 
     const parentBotId =
       typeof input.parentBotId === 'string' && input.parentBotId.trim() ? input.parentBotId.trim() : null
+    let parentRecord: BotRecord | null = null
     if (parentBotId) {
       const check = canCreateSubBot(parentBotId, store.listBots(), maxSubBotDepth)
       if (!check.allowed) {
         throw new Error(check.reason)
       }
+      parentRecord = store.getBot(parentBotId)
     }
+
+    const mcpServers =
+      input.mcpServers !== undefined
+        ? normalizeBotMcpServerNames(input.mcpServers)
+        : parentRecord
+          ? [...parentRecord.mcpServers]
+          : ((await options.mcp?.defaultServerNamesForNewBots()) ?? [])
 
     const timestamp = now()
     const id = mintBotId()
@@ -1368,6 +1450,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       model: normalizeModelRef(input.model),
       reasoningEffort: validReasoningEffort(input.reasoningEffort) ?? null,
       settings: normalizeBotSettings(input.settings),
+      mcpServers,
       piSessionFile: null,
       greeted: false,
       lastMessage: null,
@@ -1411,11 +1494,14 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       return { ok: false, code: 'invalid_args', reason: modelCheck.reason }
     }
     try {
+      const parentRecord = store.getBot(input.callerBotId)
       const created = await createBotRecord({
         name: input.name,
         profile: input.profile,
         parentBotId: input.callerBotId,
         model: modelCheck.model,
+        // Sub-bots inherit their parent's MCP server selection rather than global defaults.
+        mcpServers: parentRecord ? [...parentRecord.mcpServers] : [],
       })
       return {
         ok: true,
@@ -1540,7 +1626,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       session.compacting = false
       applyPendingShellTool(session)
       if (!closed) broadcastList()
-      drainQueuedPrompt(session, startToken)
+      if (!drainQueuedPrompt(session, startToken)) {
+        applyPendingMcpReload(session)
+      }
     }
   }
 
@@ -1887,6 +1975,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         session.pendingImageDescriptions.length = 0
         clearQueuedPrompts(session)
         emit(session, event)
+        applyPendingMcpReload(session)
         const record = ensureDb().getBot(session.botId)
         if (record) armIdleTimer(session.botId, record, session)
         return
@@ -1928,6 +2017,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         cleanupUnlinkedAttachments(session.botId, next.attachmentIds)
       }
       emit(session, event)
+      applyPendingMcpReload(session)
       const record = ensureDb().getBot(session.botId)
       if (record?.parentBotId) {
         let replyText = settledReplyText.trim()
@@ -2059,6 +2149,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       },
     })
 
+    const resolvedMcp = options.mcp ? await options.mcp.resolveBotMcpConfig(latestRecord.mcpServers) : null
+
     const handle = await options.backend.createChatSession({
       cwd: homeDir,
       preferredModel: latestRecord.model ?? aiSettings?.defaultModel ?? null,
@@ -2071,12 +2163,26 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       sessionId: record.id,
       sessionFile: layout.sessionFile,
       readOnly: false,
+      ...(resolvedMcp
+        ? {
+            mcp: {
+              config: {
+                servers: resolvedMcp.servers,
+                errors: resolvedMcp.errors,
+              },
+              onNotice: (message, level) => options.mcp?.recordSessionNotice(message, level),
+            },
+          }
+        : {}),
       beforeToolCall: async (call) => {
         if (!session || session.disposed) return undefined
         const usage = communicationGuard.getUsage(session.botId)
+        const mcpMetadata = session.handle.getToolInfo?.(call.toolName)
         const policy = registry.evaluatePolicy(call.toolName, call.input, {
           botId: session.botId,
           alwaysAllowedTools: session.alwaysAllowed,
+          assignedMcpServers: session.assignedEnabledMcpServers,
+          getMcpToolMetadata: (name) => session!.handle.getToolInfo?.(name),
           communicationLimits: {
             depth: session.activeChain?.hops ?? 0,
             maxDepth: communicationGuard.maxHops,
@@ -2127,7 +2233,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
           return { block: true, reason: policy.reason }
         }
         const entry = registry.get(call.toolName)
-        const summary = registry.summarizeTool(call.toolName, call.input)
+        const summary = registry.summarizeTool(call.toolName, call.input, mcpMetadata)
         const input = toolInput(call.toolName, call.input, summary)
         if (policy.decision === 'ask') {
           const answer = await askUser(session, call.toolCallId, call.toolName, summary, {
@@ -2147,6 +2253,14 @@ export function createBotsApi(options: CreateBotsApiOptions): {
             toolName: entry.name,
             toolLabel: entry.label,
             category: entry.category,
+            detail: summary,
+            startedAt: Date.now(),
+          })
+        } else if (policy.category === 'mcp' && policy.mutating) {
+          session.pendingBuiltinAudit.set(call.toolCallId, {
+            toolName: call.toolName,
+            toolLabel: formatMcpToolLabel(call.toolName, mcpMetadata),
+            category: 'mcp',
             detail: summary,
             startedAt: Date.now(),
           })
@@ -2176,6 +2290,8 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       pendingBuiltinAudit: new Map(),
       compacting: false,
       pendingShellTool: null,
+      pendingMcpReload: false,
+      assignedEnabledMcpServers: new Set(resolvedMcp?.assignedEnabledNames ?? []),
       unsubscribe: () => undefined,
       disposed: false,
     }
@@ -2281,7 +2397,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
 
       const needsAgentsMdRewrite =
         patch.name !== undefined || patch.profile !== undefined || patch.model !== undefined
-      const { updated, previousName } = needsAgentsMdRewrite
+      const nextMcpServersPatch =
+        patch.mcpServers !== undefined ? normalizeBotMcpServerNames(patch.mcpServers) : undefined
+      const { updated, previousName, previousMcpServers } = needsAgentsMdRewrite
         ? await withAgentsMdLock(botId, async () => {
             if (closed || !db) throw new Error('Bots service has shut down.')
             const fresh = store.getBot(botId)
@@ -2316,9 +2434,10 @@ export function createBotsApi(options: CreateBotsApiOptions): {
               model: nextModel,
               reasoningEffort: nextReasoning,
               settings: nextSettings,
+              ...(nextMcpServersPatch !== undefined ? { mcpServers: nextMcpServersPatch } : {}),
               updatedAt: now(),
             })
-            return { updated: saved, previousName: fresh.name }
+            return { updated: saved, previousName: fresh.name, previousMcpServers: fresh.mcpServers }
           })
         : (() => {
             const nextReasoning =
@@ -2332,11 +2451,17 @@ export function createBotsApi(options: CreateBotsApiOptions): {
             const saved = store.updateBot(botId, {
               reasoningEffort: nextReasoning,
               settings: nextSettings,
+              ...(nextMcpServersPatch !== undefined ? { mcpServers: nextMcpServersPatch } : {}),
               updatedAt: now(),
             })
-            return { updated: saved, previousName: initial.name }
+            return { updated: saved, previousName: initial.name, previousMcpServers: initial.mcpServers }
           })()
       if (!updated) throw new Error('That bot no longer exists.')
+
+      const mcpServersChanged =
+        nextMcpServersPatch !== undefined &&
+        (updated.mcpServers.length !== previousMcpServers.length ||
+          updated.mcpServers.some((name, idx) => name !== previousMcpServers[idx]))
 
       if (updated.name !== previousName && !closed && db) {
         for (const child of store.listChildBots(updated.id)) {
@@ -2363,6 +2488,10 @@ export function createBotsApi(options: CreateBotsApiOptions): {
             live.handle.setReasoningEffort?.(updated.reasoningEffort ?? defaultReasoningEffort())
           }
         }
+      }
+
+      if (mcpServersChanged) {
+        await reloadMcpForBots({ botIds: [botId] })
       }
 
       const { models, defaultModel } = await currentModels()
@@ -2730,6 +2859,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     api,
     ready: startupRefresh,
     refreshAgentsMd: () => startupRefresh.then(() => refreshAllAgentsMd()),
+    reloadMcpForBots,
     async syncSettings(ai: AiSettings) {
       aiSettings = ai
       if (closed) return

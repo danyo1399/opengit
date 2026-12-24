@@ -59,6 +59,7 @@ function makeBot(overrides: Partial<BotSummary> = {}): BotSummary {
     resolvedModel: MODEL,
     reasoningEffort: null,
     settings: defaultBotSettings(),
+    mcpServers: [],
     homeDir: '/tmp/profile/bots/reviewer-112233',
     piSessionFile: null,
     greeted: false,

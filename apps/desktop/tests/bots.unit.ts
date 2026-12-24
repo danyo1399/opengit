@@ -3251,7 +3251,7 @@ describe('schema v7 migration (bots.instructions -> bots.profile)', () => {
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(10)
+    expect(BOTS_SCHEMA_VERSION).toBe(11)
     expect(db.listBots()).toHaveLength(2)
     expect(db.getBot('md-bot')?.profile).toBe('# Role\n\nFocus on clarity.\n\n- Be thorough')
     expect(db.getBot('empty-bot')?.profile).toBe('')
@@ -4150,7 +4150,7 @@ describe('schema v9 migration (bot_memory -> bot_rules, drop kind, content-only 
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(10)
+    expect(BOTS_SCHEMA_VERSION).toBe(11)
 
     const rules = db.listRules('rules-bot')
     expect(rules.map((r) => r.content)).toEqual([
@@ -4208,8 +4208,8 @@ describe('schema v10 migration and top-level bot pinning', () => {
 
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
-    expect(db.getSchemaVersion()).toBe(10)
-    expect(BOTS_SCHEMA_VERSION).toBe(10)
+    expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
+    expect(BOTS_SCHEMA_VERSION).toBe(11)
 
     const verify = openSqliteConnection(dbPath)
     try {

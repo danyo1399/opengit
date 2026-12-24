@@ -11,6 +11,7 @@ import type {
   AgentModelInfo,
 } from '../shared/agentChat'
 import type { BotCompactionResult } from '../shared/bots'
+import type { McpServerConfig } from '../shared/mcp'
 import type { AiCatalogProvider, AiModelRef, AiReasoningEffort, AiSettings, AiWindowsShellTool } from '../shared/types'
 
 /** A single-turn text (or vision) completion request (commit messages, stash messages, connection test, session naming, image descriptions). */
@@ -96,6 +97,44 @@ export interface AgentSessionContextStats {
   hasHistory: boolean
 }
 
+/** Optional metadata exposed by registered session tools (including MCP tools). */
+export interface AgentToolMetadata {
+  label?: string
+  description?: string
+  annotations?: {
+    readOnlyHint?: boolean
+    destructiveHint?: boolean
+    idempotentHint?: boolean
+    openWorldHint?: boolean
+  }
+}
+
+/** One resolved MCP server entry handed to a bot session's MCP extension. */
+export interface SessionMcpServerEntry {
+  name: string
+  config: McpServerConfig
+  source: string
+  scope?: 'global' | 'project' | 'extension'
+}
+
+/** Snapshot of resolved MCP server entries and config errors for a session. */
+export interface SessionMcpConfig {
+  servers: SessionMcpServerEntry[]
+  errors: string[]
+}
+
+/** Optional MCP extension wiring for interactive bot sessions. */
+export interface CreateChatSessionMcpOptions {
+  /** Initial resolved MCP servers (direct exposure, secrets already resolved in memory). */
+  config: SessionMcpConfig
+  /** Optional sink for MCP extension notices and connection errors. */
+  onNotice?: (message: string, level?: 'info' | 'warning' | 'error') => void
+  /** Optional browser opener for OAuth prompts. */
+  openUrl?: (url: string) => void
+  /** Optional startup wait timeout in ms for direct MCP servers. */
+  startupWaitMs?: number
+}
+
 /** Resolved tool set for an interactive chat session (e.g. built from `BotToolRegistry`). */
 export interface AgentSessionToolSet {
   /** Custom tools to register on the session. */
@@ -156,6 +195,10 @@ export interface AgentChatSessionHandle {
   setPersonaPrompt?(prompt: string): void
   /** Update explicit context file paths reloaded before subsequent turns. */
   setContextFiles?(paths: string[]): void
+  /** Reload session extensions (e.g. after MCP config, assignment, or OAuth changes). Requires an idle session. */
+  reloadExtensions?(nextMcpConfig?: SessionMcpConfig): Promise<void>
+  /** Inspect metadata (label, description, MCP annotations) for a currently registered tool. */
+  getToolInfo?(toolName: string): AgentToolMetadata | undefined
   /** Release resources held by this session. */
   dispose(): void
 }
@@ -198,6 +241,8 @@ export interface CreateChatSessionOptions {
   sessionId?: string
   /** When true, only read-only inspection tools are exposed and write tools are disabled. */
   readOnly?: boolean
+  /** Optional bot-session MCP configuration (omitted for Agent Chat so MCP stays off there). */
+  mcp?: CreateChatSessionMcpOptions
 }
 
 /** Black-box AI and agent chat engine. */

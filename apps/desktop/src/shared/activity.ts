@@ -71,6 +71,7 @@ const SERVICE_NAMES: Readonly<Record<string, string>> = {
   ai: 'AI',
   chat: 'Agent chat',
   bots: 'Bots',
+  mcp: 'MCP',
   prompts: 'Prompts',
   secrets: 'Secrets',
   terminal: 'Terminal',
@@ -223,6 +224,24 @@ export function describeCall(method: string, args: readonly unknown[], extended:
       }
     case 'secrets.delete':
       return { scope: 'application', label: 'Secret deleted', detail: typeof args[0] === 'string' ? args[0] : '' }
+    case 'mcp.saveServer':
+      return {
+        scope: 'application',
+        label: 'MCP server saved',
+        detail: typeof (args[0] as { name?: unknown } | undefined)?.name === 'string' ? (args[0] as { name: string }).name : '',
+      }
+    case 'mcp.deleteServer':
+      return { scope: 'application', label: 'MCP server deleted', detail: typeof args[0] === 'string' ? args[0] : '' }
+    case 'mcp.setDefaultForNewBots':
+      return {
+        scope: 'application',
+        label: 'MCP default updated',
+        detail: `${typeof args[0] === 'string' ? args[0] : ''} (${args[1] ? 'default on' : 'default off'})`.trim(),
+      }
+    case 'mcp.signIn':
+      return { scope: 'application', label: 'MCP sign-in', detail: typeof args[0] === 'string' ? args[0] : '' }
+    case 'mcp.signOut':
+      return { scope: 'application', label: 'MCP sign-out', detail: typeof args[0] === 'string' ? args[0] : '' }
     default:
       return null
   }

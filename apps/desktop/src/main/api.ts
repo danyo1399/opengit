@@ -36,6 +36,7 @@ import { createAgentChatApi } from './agentChat'
 import { createBotsApi } from './bots'
 import { registerOpenGitBotTools } from './botOpenGitTools'
 import { createPromptStore } from './prompts'
+import { createMcpService, type McpService } from './mcp'
 import { createSecretsStore } from './secrets'
 import { createPiBackend } from './piBackend'
 import { broadcast, registerApi } from './rpc'
@@ -123,8 +124,12 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     () => activeProfileDataDir(),
     (library) => broadcast('prompts:changed', library),
   )
+  let mcpRef: McpService | null = null
   const secrets = createSecretsStore(() => activeProfileDataDir(), {
-    onChanged: (state) => broadcast('secrets:changed', state),
+    onChanged: (state) => {
+      broadcast('secrets:changed', state)
+      void mcpRef?.notifySecretsChanged()
+    },
   })
 
   // Whether every git call reaches the activity log follows the settings, from the first call on.
@@ -234,11 +239,25 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
       },
     },
   })
+  let botsRef: ReturnType<typeof createBotsApi> | null = null
+  const mcp = createMcpService({
+    dataDir: () => activeProfileDataDir(),
+    agentDir: () => path.join(activeProfileDataDir(), 'agent-runtime'),
+    secrets,
+    openExternal: (url) => app.openExternal(url),
+    onChanged: (state) => broadcast('mcp:changed', state),
+    onConfigChanged: (reason) => {
+      void botsRef?.reloadMcpForBots(reason)
+      void secrets.list().then((state) => broadcast('secrets:changed', state)).catch(() => undefined)
+    },
+  })
+  mcpRef = mcp
   const bots = createBotsApi({
     backend: aiBackend,
     dataDir: () => activeProfileDataDir(),
     initialSettings: initialSettings.ai,
     initialBotsSettings: initialSettings.bots,
+    mcp,
     getProfileIdentity: () => {
       const profile = activeProfile()
       return {
@@ -261,6 +280,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
       }),
     emitEvent: broadcast,
   })
+  botsRef = bots
   updaterRef = createDefaultUpdater({
     broadcast: (state) => broadcast('update:state', state),
     onDownloadedChanged: (updateReady) => installMenu({ updateReady }),
@@ -318,6 +338,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     terminal: terminal.api,
     chat: chat.api,
     bots: bots.api,
+    mcp: mcp.api,
     prompts,
     secrets: secrets.api,
     liveServer: liveServer.api,
@@ -353,6 +374,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
       liveServer.shutdown()
       chat.shutdown()
       bots.shutdown()
+      mcp.shutdown()
       aiBackend.shutdown()
       checkoutCache.clear()
       repos.close()

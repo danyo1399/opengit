@@ -29,6 +29,7 @@ import type {
   SecretsListResult,
   SecretUpdateDescriptionInput,
 } from './secrets'
+import type { McpListResult } from './mcp'
 
 export type {
   GitHubIssueFilter,
@@ -1187,4 +1188,6 @@ export interface AppEvents {
   'prompts:changed': PromptLibrary
   /** Managed secret metadata changed in the active profile (never includes secret values). */
   'secrets:changed': SecretsListResult
+  /** Profile MCP server configuration or connection status changed. */
+  'mcp:changed': McpListResult
 }

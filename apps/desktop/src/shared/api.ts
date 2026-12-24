@@ -198,6 +198,14 @@ import type {
   SecretsListResult,
   SecretUpdateDescriptionInput,
 } from './secrets'
+import type {
+  McpListResult,
+  McpSaveServerInput,
+  McpServerRecord,
+  McpSignInResult,
+  McpSignOutResult,
+  McpTestConnectionResult,
+} from './mcp'
 
 export interface OpenTerminalOptions {
   /** Shell command to execute once the terminal opens in `repoPath` (e.g. starting an AI coding agent). */
@@ -1076,6 +1084,26 @@ export interface DatabaseApi {
   discoverSqliteFiles(repoPaths: string[]): Promise<DiscoveredDatabaseFile[]>
 }
 
+/** Profile-scoped MCP server configuration, connection testing, and OAuth sign-in. */
+export interface McpApi {
+  /** Return configured profile MCP servers, their opengit metadata (`defaultForNewBots`), and latest known status. */
+  list(options?: { probe?: boolean }): Promise<McpListResult>
+  /** Create, update, or rename a profile MCP server in `agent-runtime/mcp.json`. */
+  saveServer(input: McpSaveServerInput): Promise<McpServerRecord>
+  /** Delete a profile MCP server and its opengit metadata. */
+  deleteServer(name: string): Promise<McpListResult>
+  /** Toggle whether newly created bots include this server by default. */
+  setDefaultForNewBots(name: string, defaultForNewBots: boolean): Promise<McpServerRecord>
+  /** Test connectivity to a configured MCP server and return discovered tools or errors. */
+  testConnection(name: string): Promise<McpTestConnectionResult>
+  /** Start interactive OAuth browser sign-in for an OAuth-capable HTTP MCP server. */
+  signIn(name: string, options?: { timeoutSeconds?: number }): Promise<McpSignInResult>
+  /** Cancel an in-progress OAuth browser sign-in for a server. */
+  cancelSignIn(name: string): Promise<boolean>
+  /** Remove stored OAuth credentials for a server. */
+  signOut(name: string): Promise<McpSignOutResult>
+}
+
 export interface OpenGitApi {
   app: AppApi
   repo: RepoApi
@@ -1090,6 +1118,7 @@ export interface OpenGitApi {
   terminal: TerminalApi
   chat: AgentChatApi
   bots: BotsApi
+  mcp: McpApi
   prompts: PromptsApi
   secrets: SecretsApi
   liveServer: LiveServerApi

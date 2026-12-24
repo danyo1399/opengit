@@ -9,6 +9,13 @@
  */
 import type { ActivityEntry } from '../shared/activity'
 import { toolSummary, type AgentChatEvent } from '../shared/agentChat'
+import {
+  formatMcpToolLabel,
+  isMcpResourceToolName,
+  isMcpToolName,
+  mcpServerNamespace,
+  mcpToolBelongsToServer,
+} from '../shared/mcp'
 import { DEFAULT_PROFILE } from '../shared/profiles'
 import { effectivePiShellTool } from '../shared/settings'
 import type { AiWindowsShellTool } from '../shared/types'
@@ -22,6 +29,7 @@ export const BOT_TOOL_CATEGORIES = [
   'opengit-read',
   'opengit-action',
   'agent-management',
+  'mcp',
 ] as const
 
 export type BotToolCategory = (typeof BOT_TOOL_CATEGORIES)[number]
@@ -126,6 +134,7 @@ export const DEFAULT_CATEGORY_APPROVAL: Readonly<Record<BotToolCategory, BotTool
   'opengit-read': 'none',
   'opengit-action': 'none',
   'agent-management': 'none',
+  mcp: 'none',
 }
 
 export function defaultApprovalForCategory(category: BotToolCategory): BotToolApprovalPolicy {
@@ -141,6 +150,7 @@ export function isBotToolMutating(tool: Pick<BotTool, 'name' | 'category' | 'mut
   switch (tool.category) {
     case 'opengit-action':
     case 'agent-management':
+    case 'mcp':
       return true
     case 'sandbox':
       return SANDBOX_MUTATING_SET.has(tool.name)
@@ -165,6 +175,7 @@ export function isBotToolReadOnlySafe(
       return !isBotToolMutating(tool)
     case 'opengit-action':
     case 'agent-management':
+    case 'mcp':
       return false
   }
 }
@@ -211,10 +222,38 @@ export interface BotToolPolicyBlock {
   reason: string
 }
 
+/** Optional tool metadata exposed by MCP tool definitions (e.g. `readOnlyHint`). */
+export interface McpToolPolicyMetadata {
+  label?: string
+  description?: string
+  annotations?: {
+    readOnlyHint?: boolean
+    destructiveHint?: boolean
+    idempotentHint?: boolean
+    openWorldHint?: boolean
+  }
+}
+
+/**
+ * Classify whether an MCP tool call is mutating for activity-log auditing.
+ * - MCP resource tools (`list_mcp_resources`, `list_mcp_resource_templates`, `read_mcp_resource`) are read-only.
+ * - Tools with explicit `annotations.readOnlyHint === true` are read-only.
+ * - Tools with `readOnlyHint === false` or unknown/missing annotations are treated as mutating.
+ */
+export function classifyMcpToolMutating(toolName: string, metadata?: McpToolPolicyMetadata): boolean {
+  if (isMcpResourceToolName(toolName)) return false
+  if (metadata?.annotations?.readOnlyHint === true) return false
+  return true
+}
+
 export interface EvaluateBotToolPolicyOptions {
   botId: string
   /** Tool names permanently granted "always" approval for this bot. */
   alwaysAllowedTools?: ReadonlySet<string>
+  /** Enabled MCP server names assigned to this bot (MCP tools outside this set are blocked). */
+  assignedMcpServers?: ReadonlySet<string>
+  /** Optional MCP tool metadata lookup used to inspect `readOnlyHint` annotations. */
+  getMcpToolMetadata?: (toolName: string) => McpToolPolicyMetadata | undefined
   /** Optional depth/budget limits applied to `communication` tools. */
   communicationLimits?: CommunicationLimits
   /** Optional custom communication guard callback (e.g. cycle detection / hourly budget from #62). */
@@ -304,6 +343,60 @@ export function evaluateRegisteredBotToolPolicy(
   options: EvaluateBotToolPolicyOptions,
 ): BotToolPolicyResult {
   if (!entry) {
+    if (isMcpToolName(toolName)) {
+      const assigned = options.assignedMcpServers
+      if (isMcpResourceToolName(toolName)) {
+        if (!assigned || assigned.size === 0) {
+          return {
+            decision: 'block',
+            category: 'mcp',
+            reason: `MCP resource tool "${toolName}" is not available because no enabled MCP servers are assigned to this bot.`,
+          }
+        }
+        const requestedServer =
+          input && typeof input === 'object' && typeof (input as { server?: unknown }).server === 'string'
+            ? (input as { server: string }).server.trim()
+            : ''
+        if (requestedServer) {
+          const requestedNs = mcpServerNamespace(requestedServer)
+          const allowed = [...assigned].some(
+            (name) => name === requestedServer || mcpServerNamespace(name) === requestedNs,
+          )
+          if (!allowed) {
+            return {
+              decision: 'block',
+              category: 'mcp',
+              reason: `MCP server "${requestedServer}" is not enabled or assigned to this bot.`,
+            }
+          }
+        }
+        return {
+          decision: 'allow',
+          category: 'mcp',
+          effectiveApproval: 'none',
+          mutating: false,
+        }
+      }
+
+      const assignedMatch = assigned
+        ? [...assigned].some((serverName) => mcpToolBelongsToServer(toolName, serverName))
+        : false
+      if (!assignedMatch) {
+        return {
+          decision: 'block',
+          category: 'mcp',
+          reason: `MCP tool "${toolName}" belongs to a server that is not enabled or assigned to this bot.`,
+        }
+      }
+
+      const metadata = options.getMcpToolMetadata?.(toolName)
+      return {
+        decision: 'allow',
+        category: 'mcp',
+        effectiveApproval: 'none',
+        mutating: classifyMcpToolMutating(toolName, metadata),
+      }
+    }
     return {
       decision: 'block',
       reason: `Tool "${toolName}" is not registered in the bot tool registry.`,
@@ -524,10 +617,21 @@ export class BotToolRegistry {
   }
 
   /** Format a concise summary for a tool call using the registered formatter or shared fallback. */
-  summarizeTool(toolName: string, args: unknown): string {
+  summarizeTool(toolName: string, args: unknown, mcpMetadata?: McpToolPolicyMetadata): string {
     const entry = this.entries.get(toolName)
     const customSummary = entry?.summarize?.(args)
-    return customSummary !== undefined ? customSummary : toolSummary(toolName, args)
+    if (customSummary !== undefined) return customSummary
+    if (isMcpToolName(toolName)) {
+      const label = formatMcpToolLabel(toolName, mcpMetadata)
+      const fallback = toolSummary(toolName, args)
+      if (!fallback || fallback === toolName) return label
+      const rawArgs =
+        args && typeof args === 'object' && !Array.isArray(args) ? (args as Record<string, unknown>) : null
+      if (!rawArgs || Object.keys(rawArgs).length === 0) return label
+      const detail = fallback.startsWith(`${toolName} `) ? fallback.slice(toolName.length + 1) : fallback
+      return detail && detail !== label ? `${label} · ${detail}` : label
+    }
+    return toolSummary(toolName, args)
   }
 
   /** Evaluate permission category, read-only, communication, and approval policy for one call. */

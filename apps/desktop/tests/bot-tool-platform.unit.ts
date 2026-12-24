@@ -343,6 +343,7 @@ describe('BotToolRegistry registration, metadata, and policy evaluation', () => 
       'opengit-read',
       'opengit-action',
       'agent-management',
+      'mcp',
     ])
     expect(defaultApprovalForCategory('sandbox')).toBe('none')
     expect(defaultApprovalForCategory('retrieval')).toBe('none')
@@ -350,6 +351,7 @@ describe('BotToolRegistry registration, metadata, and policy evaluation', () => 
     expect(defaultApprovalForCategory('opengit-read')).toBe('none')
     expect(defaultApprovalForCategory('opengit-action')).toBe('none')
     expect(defaultApprovalForCategory('agent-management')).toBe('none')
+    expect(defaultApprovalForCategory('mcp')).toBe('none')
 
     expect(registry.names({ category: 'retrieval' })).toEqual([
       'bot_search_history',
@@ -862,7 +864,7 @@ describe('Persisted per-bot approvals, BotToolContext, and audit logging', () =>
     const db = openBotsDb(dbPath)
     closeables.push(() => db.close())
     expect(db.getSchemaVersion()).toBe(BOTS_SCHEMA_VERSION)
-    expect(BOTS_SCHEMA_VERSION).toBe(10)
+    expect(BOTS_SCHEMA_VERSION).toBe(11)
 
     const verifyCols = new DatabaseSync(dbPath) as unknown as {
       prepare(sql: string): { all(): Array<{ name: string }> }

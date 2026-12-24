@@ -177,9 +177,10 @@ interface CheckboxProps {
   onChange: (checked: boolean) => void
   disabled?: boolean
   hint?: ReactNode
+  'data-testid'?: string
 }
 
-export function Checkbox({ label, checked, onChange, disabled, hint }: CheckboxProps) {
+export function Checkbox({ label, checked, onChange, disabled, hint, 'data-testid': testId }: CheckboxProps) {
   const id = useId()
   return (
     <div>
@@ -190,6 +191,7 @@ export function Checkbox({ label, checked, onChange, disabled, hint }: CheckboxP
           className="og-check__input"
           checked={checked}
           disabled={disabled}
+          data-testid={testId}
           onChange={(event) => onChange(event.target.checked)}
         />
         <span>{label}</span>

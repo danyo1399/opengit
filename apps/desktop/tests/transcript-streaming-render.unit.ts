@@ -96,6 +96,7 @@ function makeBot(overrides: Partial<BotSummary> = {}): BotSummary {
     resolvedModel: MODEL,
     reasoningEffort: null,
     settings: defaultBotSettings(),
+    mcpServers: [],
     homeDir: '/tmp/bots/bot-product-owner',
     piSessionFile: 'chat-history.jsonl',
     greeted: true,

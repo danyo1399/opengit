@@ -9,6 +9,7 @@ import { existsSync, promises as fs, readFileSync, statSync } from 'node:fs'
 import path from 'node:path'
 import type { AgentSessionEvent, ExtensionFactory, ModelRuntime, ProviderConfig, SessionEntry, ToolDefinition } from '@earendil-works/pi-coding-agent'
 import { toolInput, toolOutput, toolSummary, type AgentChatEvent, type AgentModelInfo } from '../shared/agentChat'
+import { formatMcpToolLabel, isMcpResourceToolName, isMcpToolName } from '../shared/mcp'
 import {
   clampReasoningEffort,
   customModelThinkingLevelMap,
@@ -26,14 +27,17 @@ import type {
   AgentChatSessionEvent,
   AgentChatSessionHandle,
   AgentCustomTool,
+  AgentToolMetadata,
   AiBackend,
   AiCompleteOptions,
   AiCompleteResult,
   AiReadOnlyTaskOptions,
   CreateChatSessionOptions,
+  SessionMcpConfig,
 } from './aiBackend'
 import { recordActivityError } from './activity'
 import { logger } from './log'
+import { createMcpCliAdapter } from './mcpCli'
 import { createReadOnlyGitTool } from './readOnlyGitTool'
 
 const log = logger('ai-backend')
@@ -49,6 +53,83 @@ const READ_ONLY_NON_GIT_TOOLS = ['read', 'grep', 'find', 'ls'] as const
 
 function codingChatTools(shellTool: AiWindowsShellTool): readonly string[] {
   return ['read', shellTool, 'edit', 'write']
+}
+
+/**
+ * Combine base coding/custom active tools with any currently active MCP tools
+ * (`mcp__*` and MCP resource tools) so `applyToolMode` / `syncShellTool` never drop
+ * MCP tools that the MCP extension registered and activated.
+ */
+export function mergeActiveToolsPreservingMcp(
+  baseTools: readonly string[],
+  currentActiveTools: readonly string[],
+  options?: { allowMcpTool?: (toolName: string) => boolean },
+): string[] {
+  const seen = new Set<string>()
+  const merged: string[] = []
+  for (const name of baseTools) {
+    if (seen.has(name)) continue
+    seen.add(name)
+    merged.push(name)
+  }
+  for (const name of currentActiveTools) {
+    if (!isMcpToolName(name) || seen.has(name)) continue
+    if (options?.allowMcpTool && !options.allowMcpTool(name)) continue
+    seen.add(name)
+    merged.push(name)
+  }
+  return merged
+}
+
+function createSilentExtensionUiContext(
+  onNotice?: (message: string, level?: 'info' | 'warning' | 'error') => void,
+): Record<string, unknown> {
+  return {
+    select: async () => undefined,
+    confirm: async () => false,
+    input: async () => undefined,
+    notify: (message: string, type?: 'info' | 'warning' | 'error') => {
+      onNotice?.(message, type)
+    },
+    onTerminalInput: () => () => undefined,
+    setStatus: () => undefined,
+    setWorkingMessage: () => undefined,
+    setWorkingVisible: () => undefined,
+    setWorkingIndicator: () => undefined,
+    setHiddenThinkingLabel: () => undefined,
+    setWidget: () => undefined,
+    setFooter: () => undefined,
+    setHeader: () => undefined,
+    setTitle: () => undefined,
+    custom: async () => undefined,
+    pasteToEditor: () => undefined,
+    setEditorText: () => undefined,
+    getEditorText: () => '',
+    editor: async () => undefined,
+    addAutocompleteProvider: () => undefined,
+    setEditorComponent: () => undefined,
+    getEditorComponent: () => undefined,
+    getAllThemes: () => [],
+    getTheme: () => undefined,
+    setTheme: () => ({ success: false, error: 'UI not available' }),
+    getToolsExpanded: () => false,
+    setToolsExpanded: () => undefined,
+  }
+}
+
+function summarizeMcpToolCall(
+  toolName: string,
+  args: unknown,
+  metadata?: AgentToolMetadata,
+): string {
+  const label = formatMcpToolLabel(toolName, metadata)
+  const fallback = toolSummary(toolName, args)
+  if (!fallback || fallback === toolName) return label
+  const rawArgs =
+    args && typeof args === 'object' && !Array.isArray(args) ? (args as Record<string, unknown>) : null
+  if (!rawArgs || Object.keys(rawArgs).length === 0) return label
+  const detail = fallback.startsWith(`${toolName} `) ? fallback.slice(toolName.length + 1) : fallback
+  return detail && detail !== label ? `${label} · ${detail}` : label
 }
 
 function swapShellTool(tools: readonly string[], nextShell: AiWindowsShellTool): string[] {
@@ -928,11 +1009,40 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
       ...(!toolSet ? { defaultTools: [...codingChatTools(initialShellTool)] } : {}),
     })
     const customAppendPrompt = sessionOptions.appendSystemPrompt?.trim()
+    let currentMcpConfig: SessionMcpConfig | null = sessionOptions.mcp
+      ? {
+          servers: [...sessionOptions.mcp.config.servers],
+          errors: [...sessionOptions.mcp.config.errors],
+        }
+      : null
+    let mcpExtensionFactory: ExtensionFactory | null = null
+    if (sessionOptions.mcp) {
+      const mcpCredentials = await createMcpCliAdapter()
+        .createCredentialStore(agentDir)
+        .catch((error) => {
+          log.warn('failed to initialize profile-scoped MCP credential store', { agentDir, error })
+          return null
+        })
+      mcpExtensionFactory = sdk.createMcpExtension({
+        loadConfig: () => ({
+          servers: (currentMcpConfig?.servers ?? []) as never,
+          errors: [...(currentMcpConfig?.errors ?? [])],
+          autoEnableCodemode: false,
+        }),
+        ...(mcpCredentials ? { credentials: mcpCredentials as never } : {}),
+        logPath: path.join(agentDir, 'mcp.log'),
+        ...(sessionOptions.mcp.openUrl ? { openUrl: sessionOptions.mcp.openUrl } : {}),
+        ...(sessionOptions.mcp.startupWaitMs !== undefined ? { startupWaitMs: sessionOptions.mcp.startupWaitMs } : {}),
+      })
+    }
     const resourceLoader = new sdk.DefaultResourceLoader({
       cwd: sessionOptions.cwd,
       agentDir,
       settingsManager,
-      extensionFactories: [{ name: 'opengit-approvals', factory: approvalsExtension, hidden: true }],
+      extensionFactories: [
+        { name: 'opengit-approvals', factory: approvalsExtension, hidden: true },
+        ...(mcpExtensionFactory ? [{ name: 'opengit-mcp', factory: mcpExtensionFactory, hidden: true }] : []),
+      ],
       // Strictly app-only: never discover external ~/.pi/agent extensions, skills, prompts, or themes.
       noExtensions: true,
       noSkills: true,
@@ -1020,13 +1130,60 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
       throw error
     }
 
+    let mcpBound = false
+    if (sessionOptions.mcp) {
+      await agent.bindExtensions({
+        uiContext: createSilentExtensionUiContext(sessionOptions.mcp.onNotice) as never,
+        onError: (err) => {
+          const message = err?.error ? String(err.error) : 'MCP extension error'
+          log.warn('MCP extension error in bot session', {
+            extensionPath: err?.extensionPath,
+            event: err?.event,
+            error: message,
+          })
+          sessionOptions.mcp?.onNotice?.(message, 'error')
+        },
+      })
+      mcpBound = true
+    }
+
     if (!sessionOptions.reasoningEffort && hasExistingHistory && initialModel?.reasoning && agent.thinkingLevel) {
       desiredReasoningEffort = agent.thinkingLevel as AiReasoningEffort
     }
 
+    const readToolMetadata = (toolName: string): AgentToolMetadata | undefined => {
+      const def = agent.getToolDefinition(toolName)
+      if (!def) return undefined
+      return {
+        ...(typeof def.label === 'string' && def.label ? { label: def.label } : {}),
+        ...(typeof def.description === 'string' && def.description ? { description: def.description } : {}),
+        ...(def.annotations ? { annotations: { ...def.annotations } } : {}),
+      }
+    }
+
+    const effectiveSummarizeTool = (toolName: string, args: unknown): string | undefined => {
+      const custom = summarizeTool?.(toolName, args)
+      if (custom !== undefined) return custom
+      if (isMcpToolName(toolName)) {
+        return summarizeMcpToolCall(toolName, args, readToolMetadata(toolName))
+      }
+      return undefined
+    }
+
     const applyToolMode = (nextReadOnly: boolean): void => {
       readOnly = nextReadOnly
-      agent.setActiveToolsByName(nextReadOnly ? [...readOnlyTools] : [...activeTools])
+      const baseTools = nextReadOnly ? readOnlyTools : activeTools
+      const nextTools = mergeActiveToolsPreservingMcp(
+        baseTools,
+        agent.getActiveToolNames(),
+        nextReadOnly
+          ? {
+              allowMcpTool: (name) =>
+                isMcpResourceToolName(name) || agent.getToolDefinition(name)?.annotations?.readOnlyHint === true,
+            }
+          : undefined,
+      )
+      agent.setActiveToolsByName(nextTools)
     }
     applyToolMode(readOnly)
 
@@ -1089,7 +1246,7 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
             lastSteeringCount = event.steering.length
             return
           }
-          forwardEvent(event, listener, summarizeTool)
+          forwardEvent(event, listener, effectiveSummarizeTool)
         })
       },
       prepareAttachments(attachments) {
@@ -1265,7 +1422,34 @@ export function createPiBackend(options: CreatePiBackendOptions): AiBackend {
       setContextFiles(paths) {
         explicitContextFiles = [...paths]
       },
+      async reloadExtensions(nextMcpConfig) {
+        if (nextMcpConfig) {
+          currentMcpConfig = {
+            servers: [...nextMcpConfig.servers],
+            errors: [...nextMcpConfig.errors],
+          }
+        }
+        if (!mcpBound) return
+        if (agent.isStreaming || agent.isCompacting) {
+          throw new Error('Cannot reload extensions while the session is busy.')
+        }
+        await agent.reload()
+        applyToolMode(readOnly)
+      },
+      getToolInfo(toolName) {
+        return readToolMetadata(toolName)
+      },
       dispose() {
+        if (mcpBound) {
+          mcpBound = false
+          void agent.extensionRunner
+            .emit({ type: 'session_shutdown', reason: 'exit' } as never)
+            .catch(() => undefined)
+            .finally(() => {
+              agent.dispose()
+            })
+          return
+        }
         agent.dispose()
       },
     }
