@@ -16,6 +16,7 @@ import { useRunningChats } from '@renderer/state/runningAgentsStore'
 import { useCliAgents } from '@renderer/state/cliAgentsStore'
 import { useBots } from '@renderer/state/botStore'
 import { usePrompts } from '@renderer/state/promptsStore'
+import { useSecrets } from '@renderer/state/secretsStore'
 import { commitStaged, createBranch, followLink, newFile, openInDiffTool, stageAll, stagePaths, unstageAll, unstagePaths } from '@renderer/state/actions'
 import { syncRepository } from '@renderer/state/actions/remote'
 import { startAgentSession } from '@renderer/state/actions/agents'
@@ -443,6 +444,7 @@ function App() {
   useAppEvent('bots:attachments', (payload) => useBots.getState().syncBotAttachments(payload))
   useAppEvent('bots:rules', (payload) => useBots.getState().syncBotRules(payload))
   useAppEvent('prompts:changed', (library) => usePrompts.getState().receive(library))
+  useAppEvent('secrets:changed', (state) => useSecrets.getState().receive(state))
   useAppEvent('notification:clicked', ({ id }) => void navigateToNotificationById(id))
   useAppEvent('github:hosts', ({ hosts }) => useApp.getState().noteGitHubHosts(hosts.map((item) => item.host)))
   useAppEvent('jira:account', () => useApp.getState().noteJiraAccountChanged())

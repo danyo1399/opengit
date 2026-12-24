@@ -72,6 +72,7 @@ const SERVICE_NAMES: Readonly<Record<string, string>> = {
   chat: 'Agent chat',
   bots: 'Bots',
   prompts: 'Prompts',
+  secrets: 'Secrets',
   terminal: 'Terminal',
   repo: 'Repository',
   app: 'App',
@@ -202,6 +203,26 @@ export function describeCall(method: string, args: readonly unknown[], extended:
       return { scope: 'application', label: 'Prompt saved', detail: named(args, 0) }
     case 'prompts.delete':
       return { scope: 'application', label: 'Prompt deleted', detail: '' }
+    case 'secrets.set':
+      return {
+        scope: 'application',
+        label: 'Secret created',
+        detail: typeof (args[0] as { name?: unknown } | undefined)?.name === 'string' ? (args[0] as { name: string }).name : '',
+      }
+    case 'secrets.replaceValue':
+      return {
+        scope: 'application',
+        label: 'Secret value replaced',
+        detail: typeof (args[0] as { name?: unknown } | undefined)?.name === 'string' ? (args[0] as { name: string }).name : '',
+      }
+    case 'secrets.updateDescription':
+      return {
+        scope: 'application',
+        label: 'Secret description updated',
+        detail: typeof (args[0] as { name?: unknown } | undefined)?.name === 'string' ? (args[0] as { name: string }).name : '',
+      }
+    case 'secrets.delete':
+      return { scope: 'application', label: 'Secret deleted', detail: typeof args[0] === 'string' ? args[0] : '' }
     default:
       return null
   }

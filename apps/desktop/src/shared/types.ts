@@ -20,6 +20,15 @@ import type {
   PromptScope,
   StoredPrompt,
 } from './prompts'
+import type {
+  SecretMetadata,
+  SecretMutationResult,
+  SecretReference,
+  SecretReplaceValueInput,
+  SecretSetInput,
+  SecretsListResult,
+  SecretUpdateDescriptionInput,
+} from './secrets'
 
 export type {
   GitHubIssueFilter,
@@ -31,6 +40,13 @@ export type {
   PromptSaveResult,
   PromptScope,
   StoredPrompt,
+  SecretMetadata,
+  SecretMutationResult,
+  SecretReference,
+  SecretReplaceValueInput,
+  SecretSetInput,
+  SecretsListResult,
+  SecretUpdateDescriptionInput,
 }
 
 // ---------------------------------------------------------------------------
@@ -1169,4 +1185,6 @@ export interface AppEvents {
   'context-menu:editable': EditableContextMenuPayload
   /** Saved prompt library entries changed in the active profile. */
   'prompts:changed': PromptLibrary
+  /** Managed secret metadata changed in the active profile (never includes secret values). */
+  'secrets:changed': SecretsListResult
 }

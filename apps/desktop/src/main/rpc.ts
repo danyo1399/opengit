@@ -12,7 +12,7 @@ import { shapeOf } from './logFile'
 
 const log = logger('rpc')
 
-/** Calls not logged: keystrokes in a terminal (which may be a password), its every resize, and clipboard text. */
+/** Calls not logged: keystrokes in a terminal (which may be a password), its every resize, clipboard text, and write-only secret mutations. */
 const UNLOGGED_METHODS: ReadonlySet<string> = new Set([
   'terminal.write',
   'terminal.resize',
@@ -21,6 +21,8 @@ const UNLOGGED_METHODS: ReadonlySet<string> = new Set([
   'app.replaceMisspelling',
   'app.addWordToDictionary',
   'app.editCommand',
+  'secrets.set',
+  'secrets.replaceValue',
 ])
 
 /** Events not logged, for there being a great many of them, or their being logged elsewhere. */

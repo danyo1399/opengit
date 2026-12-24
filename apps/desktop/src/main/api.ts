@@ -36,6 +36,7 @@ import { createAgentChatApi } from './agentChat'
 import { createBotsApi } from './bots'
 import { registerOpenGitBotTools } from './botOpenGitTools'
 import { createPromptStore } from './prompts'
+import { createSecretsStore } from './secrets'
 import { createPiBackend } from './piBackend'
 import { broadcast, registerApi } from './rpc'
 import { recordActivityError, setExtendedActivityLog } from './activity'
@@ -122,6 +123,9 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     () => activeProfileDataDir(),
     (library) => broadcast('prompts:changed', library),
   )
+  const secrets = createSecretsStore(() => activeProfileDataDir(), {
+    onChanged: (state) => broadcast('secrets:changed', state),
+  })
 
   // Whether every git call reaches the activity log follows the settings, from the first call on.
   setExtendedActivityLog(initialSettings.extendedActivityLog)
@@ -315,6 +319,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     chat: chat.api,
     bots: bots.api,
     prompts,
+    secrets: secrets.api,
     liveServer: liveServer.api,
     events: cliAgentsService.eventsApi,
     cliAgents: cliAgentsService.cliAgentsApi,

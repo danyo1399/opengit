@@ -190,6 +190,14 @@ import type { DatabaseAlert, SystemNotificationInput } from './notifications'
 import type { SettingsPatch } from './settings'
 import type { Profile, ProfileInput, ProfileList, ProfilePatch } from './profiles'
 import type { PromptLibrary, PromptListResult, PromptSaveInput, PromptSaveResult } from './prompts'
+import type {
+  SecretMutationResult,
+  SecretReference,
+  SecretReplaceValueInput,
+  SecretSetInput,
+  SecretsListResult,
+  SecretUpdateDescriptionInput,
+} from './secrets'
 
 export interface OpenTerminalOptions {
   /** Shell command to execute once the terminal opens in `repoPath` (e.g. starting an AI coding agent). */
@@ -997,6 +1005,22 @@ export interface PromptsApi {
   delete(id: string): Promise<PromptLibrary>
 }
 
+/** Profile-scoped managed secrets store. Secret values are write-only and never returned over IPC. */
+export interface SecretsApi {
+  /** List secret metadata, encryption availability, and known configuration references. Never returns secret values. */
+  list(): Promise<SecretsListResult>
+  /** Create a new secret with an immutable name, write-only value, and optional description. */
+  set(input: SecretSetInput): Promise<SecretMutationResult>
+  /** Replace the stored value of an existing secret without exposing the previous value. */
+  replaceValue(input: SecretReplaceValueInput): Promise<SecretMutationResult>
+  /** Update an existing secret's description without modifying its stored value. */
+  updateDescription(input: SecretUpdateDescriptionInput): Promise<SecretMutationResult>
+  /** Delete a secret by name and return the updated metadata list. */
+  delete(name: string): Promise<SecretsListResult>
+  /** Look up known configuration references for a secret name. */
+  findReferences(name: string): Promise<SecretReference[]>
+}
+
 /** Generic event-stream read API over `opengit.sqlite` for watermark reconciliation. */
 export interface EventStreamApi {
   /** Return events with global `seq > seq`, ordered ascending. */
@@ -1067,6 +1091,7 @@ export interface OpenGitApi {
   chat: AgentChatApi
   bots: BotsApi
   prompts: PromptsApi
+  secrets: SecretsApi
   liveServer: LiveServerApi
   events: EventStreamApi
   cliAgents: CliAgentsApi

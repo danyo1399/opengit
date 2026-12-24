@@ -758,3 +758,176 @@
   font-size: var(--font-size-sm);
   border-top: 1px solid var(--border-soft);
 }
+
+/* Managed secrets store in Preferences › Secrets. */
+.og-secrets-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin-top: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--warning);
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--warning) 10%, transparent);
+  color: var(--text);
+}
+
+.og-secrets-banner__icon {
+  width: 16px;
+  height: 16px;
+  margin-top: 2px;
+  flex: none;
+  color: var(--warning);
+}
+
+.og-secrets-banner__body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.og-secrets-banner__title {
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.og-secrets-banner__detail {
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+
+.og-secrets-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 10px;
+}
+
+.og-secrets-list {
+  display: flex;
+  flex-direction: column;
+  margin-top: 8px;
+  border-top: 1px solid var(--border-soft);
+}
+
+.og-secret-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.og-secret-row__main {
+  flex: 1;
+  min-width: 0;
+}
+
+.og-secret-row__head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.og-secret-row__name {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.og-secret-row__masked {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  letter-spacing: 0.08em;
+  color: var(--text-muted);
+}
+
+.og-secret-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: var(--radius);
+  font-size: var(--font-size-xs);
+  font-weight: 500;
+  line-height: 1.4;
+}
+
+.og-secret-badge--ok {
+  background: var(--bg-graph);
+  border: 1px solid var(--border-soft);
+  color: var(--text-muted);
+}
+
+.og-secret-badge--warn {
+  background: color-mix(in srgb, var(--warning) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--warning) 45%, transparent);
+  color: var(--warning);
+}
+
+.og-secret-row__description {
+  margin-top: 3px;
+  font-size: var(--font-size-xs);
+  color: var(--text);
+}
+
+.og-secret-row__meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+}
+
+.og-secret-row__actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+}
+
+.og-secrets-empty {
+  margin-top: 10px;
+  padding: 12px 0;
+  font-size: var(--font-size-sm);
+  border-top: 1px solid var(--border-soft);
+}
+
+.og-secret-delete-refs {
+  margin: 4px 0 0;
+  padding-left: 18px;
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  color: var(--text);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.og-secret-input {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.og-secret-missing {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--warning);
+  font-size: var(--font-size-xs);
+}
+
+.og-secret-missing__icon {
+  width: 13px;
+  height: 13px;
+  flex: none;
+}
