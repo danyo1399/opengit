@@ -255,6 +255,14 @@ describe('Bots rules panel E2E', () => {
     expect(await page.getByTestId('bot-rule-item').count()).toBe(5)
 
     // Expand again and remove Rule Alpha via "..." menu -> Remove -> confirm.
+    const botsDir = path.join(userDataDir, 'bots')
+    const [botId] = await fs.readdir(botsDir)
+    const agentsMdPath = path.join(botsDir, botId, 'AGENTS.md')
+    const agentsBeforeUiDelete = await fs.readFile(agentsMdPath, 'utf8')
+    expect(agentsBeforeUiDelete).toContain('## Rules\n\n')
+    expect(agentsBeforeUiDelete).toContain('- Rule Alpha: prefer pnpm')
+    expect(agentsBeforeUiDelete).not.toContain('temporary rule')
+
     await showMoreBtn.click()
     const alphaRow = page.getByTestId('bot-rule-item').filter({ hasText: 'Rule Alpha: prefer pnpm' })
     await alphaRow.getByTestId('bot-rule-menu').click()
@@ -267,6 +275,11 @@ describe('Bots rules panel E2E', () => {
     expect(await page.getByTestId('bot-rule-item').count()).toBe(5)
     expect(await page.getByTestId('bot-rules-show-more').count()).toBe(0)
     expect(await page.getByTestId('bot-rule-item').filter({ hasText: 'Rule Alpha: prefer pnpm' }).count()).toBe(0)
+
+    // UI removal (deleteRule IPC) refreshes AGENTS.md on disk.
+    const agentsAfterUiDelete = await fs.readFile(agentsMdPath, 'utf8')
+    expect(agentsAfterUiDelete).not.toContain('Rule Alpha: prefer pnpm')
+    expect(agentsAfterUiDelete).toContain('- Rule Zeta: never touch main directly')
 
     // Close and reopen the panel to verify removal persisted in SQLite.
     await page.getByTestId('bot-rules-back').click()

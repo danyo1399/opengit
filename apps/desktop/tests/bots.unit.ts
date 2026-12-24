@@ -15,6 +15,7 @@ import {
 } from '../src/shared/agentChat'
 import {
   BOT_RULE_MAX_PER_BOT,
+  BOT_RULE_PROMPT_MAX_TOKENS,
   BOT_RESUME_COMPACTION_INSTRUCTIONS,
   botInitials,
   botMessagePreview,
@@ -24,6 +25,7 @@ import {
   DEFAULT_BOT_RESUME_COMPACT_IDLE_MS,
   DEFAULT_BOT_RESUME_COMPACT_MIN_TOKENS,
   defaultBotSettings,
+  estimatePromptTokens,
   evaluateResumeCompaction,
   formatQuotedPrompt,
   isValidBotId,
@@ -422,9 +424,23 @@ describe('AGENTS.md generation and parsing round-trip', () => {
 
     const withSibling = rendered.replace('## Chat history', '## Rules\n\n- Never commit secrets.\n\n## Chat history')
     expect(parseBotAgentsMd(withSibling).profile).toBe('Be direct.')
+
+    // Rules are appended after ## OpenGit tools when present, and omitted when empty.
+    expect(rendered).not.toContain('\n## Rules\n')
+    const withRules = renderBotAgentsMd({
+      id: 'bot-ff00aa',
+      name: 'QA: "true" #1',
+      createdAt: Date.UTC(2026, 11, 20),
+      model: null,
+      profile: 'Be direct.',
+      rules: [{ content: 'Prefer pnpm over npm.' }, { content: 'Keep diffs minimal.' }],
+    })
+    expect(withRules).toContain('\n\n## Rules\n\n- Prefer pnpm over npm.\n- Keep diffs minimal.\n')
+    expect(withRules.indexOf('\n## OpenGit tools\n')).toBeLessThan(withRules.indexOf('\n## Rules\n'))
+    expect(parseBotAgentsMd(withRules).profile).toBe('Be direct.')
   })
 
-  it('keeps app persona prompt limited to dynamic rules and active-turn origin blocks with no static guidance', () => {
+  it('keeps app persona prompt limited to active-turn origin blocks with no rules or static guidance', () => {
     const emptyPrompt = renderBotPersonaPrompt()
     expect(emptyPrompt).toBe('')
     expect(emptyPrompt).not.toContain('You are "')
@@ -435,13 +451,13 @@ describe('AGENTS.md generation and parsing round-trip', () => {
     expect(emptyPrompt).not.toContain('## Bot-to-bot messaging')
     expect(emptyPrompt).not.toContain('## Sub-bots and monitoring')
     expect(emptyPrompt).not.toContain('## OpenGit tools')
+    expect(emptyPrompt).not.toContain('## Rules')
 
     const dynamicPrompt = renderBotPersonaPrompt({
-      rules: [{ content: 'Prefer concise diffs.' }],
       activeBotOrigin: { botId: 'peer-1', botName: 'Peer', hops: 1, maxHops: 5 },
     })
     expect(dynamicPrompt).toContain('## Active turn: replying to a bot-origin message')
-    expect(dynamicPrompt).toContain('## Rules\n- Prefer concise diffs.')
+    expect(dynamicPrompt).not.toContain('## Rules')
     expect(dynamicPrompt).not.toContain('## Conversation history and rules')
     expect(dynamicPrompt).not.toContain('## Attachments')
     expect(dynamicPrompt).not.toContain('## Bot-to-bot messaging')
@@ -1679,11 +1695,24 @@ describe('rules: add_rule upsert/dedupe, list_rules FTS search, deleteRule, prom
     const otherBotRule = db.addRule('rule-222222', { content: 'Other bot only rule', now: 4000 })
     db.verifyFtsIntegrity()
 
-    // FTS search over rules + last_used_at refresh.
+    // FTS search over rules + last_used_at refresh (for Rules panel recency & LRU pruning),
+    // while listRulesForAgentsMd keeps stable updated_at DESC, id DESC order.
+    const tiedRuleA = db.addRule('rule-111111', { content: 'Tie timestamp rule A', now: 3000 })
+    const tiedRuleB = db.addRule('rule-111111', { content: 'Tie timestamp rule B', now: 3000 })
+    const orderBeforeSearch = db.listRulesForAgentsMd('rule-111111').map((r) => r.id)
+    expect(orderBeforeSearch).toEqual([tiedRuleB.rule.id, tiedRuleA.rule.id, decision.rule.id, first.rule.id])
+
     const hits = db.searchRules('rule-111111', { query: 'pnpm', now: 5000 })
     expect(hits).toHaveLength(1)
     expect(hits[0].id).toBe(first.rule.id)
     expect(hits[0].lastUsedAt).toBe(5000)
+
+    // Rules panel listRules reflects recency (first rule touched to 5000 moves first),
+    // but listRulesForAgentsMd remains strictly updated_at DESC, id DESC.
+    expect(db.listRules('rule-111111')[0].id).toBe(first.rule.id)
+    expect(db.listRulesForAgentsMd('rule-111111').map((r) => r.id)).toEqual(orderBeforeSearch)
+    db.deleteRule('rule-111111', tiedRuleA.rule.id)
+    db.deleteRule('rule-111111', tiedRuleB.rule.id)
 
     // Bot-scoped single delete rejects cross-bot and missing IDs and removes FTS + row in a tx.
     expect(db.deleteRule('rule-111111', otherBotRule.rule.id)).toBeNull()
@@ -1717,35 +1746,102 @@ describe('rules: add_rule upsert/dedupe, list_rules FTS search, deleteRule, prom
     db.verifyFtsIntegrity()
   })
 
-  it('injects capped rules into persona prompt at session start, broadcasts/audits deleteRule, and survives restart', async () => {
-    // Verify item cap (50) and token cap on renderBotRulesSection.
+  it('renders capped rules into AGENTS.md with truncation note, refreshes on mutations only, survives restart, and isolates write failures', async () => {
+    expect(BOT_RULE_PROMPT_MAX_TOKENS).toBe(4_000)
+
+    // Verify 50-item cap and plural/singular truncation notes on renderBotRulesSection.
+    const exact50 = Array.from({ length: 50 }, (_, i) => ({
+      content: `Saved project rule #${i}`,
+    }))
+    const sectionExact50 = renderBotRulesSection(exact50)
+    expect(sectionExact50.startsWith('## Rules\n\n')).toBe(true)
+    expect(sectionExact50.split('\n').filter((line) => line.startsWith('- '))).toHaveLength(50)
+    expect(sectionExact50).not.toContain('list_rules')
+
+    const rules51 = Array.from({ length: 51 }, (_, i) => ({
+      content: `Saved project rule #${i}`,
+    }))
+    const section51 = renderBotRulesSection(rules51)
+    expect(section51.split('\n').filter((line) => line.startsWith('- '))).toHaveLength(50)
+    expect(section51).toContain('\n\n…and 1 more rule; use `list_rules`')
+
     const manyRules = Array.from({ length: 80 }, (_, i) => ({
       content: `Saved project rule #${i}`,
     }))
     const section50 = renderBotRulesSection(manyRules)
-    expect(section50.startsWith('## Rules\n')).toBe(true)
-    expect(section50.split('\n').slice(1)).toHaveLength(50)
-    expect(section50.split('\n')[1]).toBe('- Saved project rule #0')
+    expect(section50.startsWith('## Rules\n\n')).toBe(true)
+    const section50Bullets = section50.split('\n').filter((line) => line.startsWith('- '))
+    expect(section50Bullets).toHaveLength(50)
+    expect(section50Bullets[0]).toBe('- Saved project rule #0')
+    expect(section50).toContain('\n\n…and 30 more rules; use `list_rules`')
 
+    // Verify tight token cap stays within budget and appends truncation note.
     const tightTokenSection = renderBotRulesSection(manyRules, { maxItems: 50, maxTokens: 60 })
-    expect(tightTokenSection.split('\n').slice(1).length).toBeLessThan(10)
+    const tightBullets = tightTokenSection.split('\n').filter((line) => line.startsWith('- '))
+    expect(tightBullets.length).toBeGreaterThan(0)
+    expect(tightBullets.length).toBeLessThan(10)
+    expect(estimatePromptTokens(tightTokenSection)).toBeLessThanOrEqual(60)
+    expect(tightTokenSection).toContain(`…and ${80 - tightBullets.length} more rules; use \`list_rules\``)
 
-    const prompt = renderBotPersonaPrompt({
-      rules: [{ content: 'Always use TypeScript strict mode' }],
-    })
-    expect(prompt).toBe('## Rules\n- Always use TypeScript strict mode')
-    expect(prompt).not.toContain('## Conversation history and rules')
-    expect(prompt).not.toContain('[preference]')
-    expect(prompt).not.toContain('## Long-term memory')
+    // Verify 4,000-token cap allows >2,000 tokens without truncation and caps >4,000 tokens with note.
+    const mediumRules = Array.from({ length: 12 }, (_, i) => ({
+      content: `Rule ${i}: ${'detail '.repeat(140).trim()}`,
+    }))
+    const sectionMedium = renderBotRulesSection(mediumRules)
+    expect(estimatePromptTokens(sectionMedium)).toBeGreaterThan(2_000)
+    expect(estimatePromptTokens(sectionMedium)).toBeLessThanOrEqual(4_000)
+    expect(sectionMedium.split('\n').filter((line) => line.startsWith('- '))).toHaveLength(12)
+    expect(sectionMedium).not.toContain('list_rules')
 
-    // End-to-end manager test: tool saves a rule -> restart -> next session prompt includes it -> IPC deleteRule broadcasts & audits.
+    const largeRules = Array.from({ length: 30 }, (_, i) => ({
+      content: `Large rule ${i}: ${'detail '.repeat(140).trim()}`,
+    }))
+    const sectionLarge = renderBotRulesSection(largeRules)
+    const largeBullets = sectionLarge.split('\n').filter((line) => line.startsWith('- '))
+    expect(largeBullets.length).toBeGreaterThan(10)
+    expect(largeBullets.length).toBeLessThan(30)
+    expect(estimatePromptTokens(sectionLarge)).toBeLessThanOrEqual(4_000)
+    expect(sectionLarge).toContain(`…and ${30 - largeBullets.length} more rules; use \`list_rules\``)
+
+    // Persona prompt never contains rules.
+    expect(renderBotPersonaPrompt()).toBe('')
+
+    // End-to-end manager test: add_rule refreshes AGENTS.md, list_rules does NOT rewrite it,
+    // remove_rule refreshes AGENTS.md, restart keeps AGENTS.md and empty personaPrompt,
+    // IPC deleteRule broadcasts/audits/refreshes AGENTS.md, and write failures are best-effort.
     const dataDir = await makeTempDir()
     const ruleBroadcasts: Array<AppEvents['bots:rules']> = []
+    let failWrites = false
+    let writeCount = 0
+    const writeSpy = async (target: string, content: string) => {
+      writeCount++
+      if (failWrites) throw new Error('simulated EACCES')
+      await fs.mkdir(path.dirname(target), { recursive: true })
+      await fs.writeFile(target, content, 'utf8')
+    }
+    let turn = 0
+    let secondRuleId = 0
     const fake1 = createFakeBackend({
       onPrompt: async (_msg, emit, sessionOptions) => {
+        turn++
         const addRule = sessionOptions.customTools?.find((t) => t.name === 'add_rule')
-        await addRule?.execute({ content: 'User timezone is Pacific/Auckland' })
-        emit({ type: 'text', delta: 'Rule saved!' })
+        const listRules = sessionOptions.customTools?.find((t) => t.name === 'list_rules')
+        const removeRule = sessionOptions.customTools?.find((t) => t.name === 'remove_rule')
+        if (turn === 1) {
+          await addRule?.execute({ content: 'User timezone is Pacific/Auckland' })
+          const added2 = await addRule?.execute({ content: 'Temporary formatting note' })
+          secondRuleId = (added2?.details as { rule: { id: number } }).rule.id
+          emit({ type: 'text', delta: 'Rules saved!' })
+        } else if (turn === 2) {
+          await listRules?.execute({ query: 'timezone' })
+          emit({ type: 'text', delta: 'Listed rules.' })
+        } else if (turn === 3) {
+          await removeRule?.execute({ id: secondRuleId })
+          emit({ type: 'text', delta: 'Removed temporary rule.' })
+        } else if (turn === 4) {
+          await addRule?.execute({ content: 'Saved during disk failure' })
+          emit({ type: 'text', delta: 'Saved despite disk error.' })
+        }
         emit({ type: 'message_end' })
         emit({ type: 'settled', aborted: false })
       },
@@ -1754,6 +1850,7 @@ describe('rules: add_rule upsert/dedupe, list_rules FTS search, deleteRule, prom
     const mgr1 = createBotsApi({
       backend: fake1.backend,
       dataDir: () => dataDir,
+      writeAgentsMd: writeSpy,
       emitEvent: (ev, payload) => {
         if (ev === 'bots:rules') ruleBroadcasts.push(payload as AppEvents['bots:rules'])
         if (ev === 'bots:event' && (payload as AppEvents['bots:event']).event.type === 'settled') {
@@ -1762,14 +1859,48 @@ describe('rules: add_rule upsert/dedupe, list_rules FTS search, deleteRule, prom
       },
     })
     const bot = await mgr1.api.create({ name: 'RulesAssistant', profile: 'Be helpful.' })
+    const agentsMdPath = path.join(dataDir, 'bots', bot.id, 'AGENTS.md')
+    expect(await fs.readFile(agentsMdPath, 'utf8')).not.toContain('\n## Rules\n')
+
+    // Turn 1: add_rule refreshes AGENTS.md with both rules in updated_at DESC, id DESC order.
     const p1 = new Promise<void>((r) => settled1Waiters.push(r))
-    await mgr1.api.prompt(bot.id, 'My timezone is Pacific/Auckland')
+    await mgr1.api.prompt(bot.id, 'Save my timezone and temp note')
     await p1
     expect(ruleBroadcasts.at(-1)?.botId).toBe(bot.id)
-    expect(ruleBroadcasts.at(-1)?.rules.map((r) => r.content)).toEqual(['User timezone is Pacific/Auckland'])
+    expect(fake1.createdSessions[0].personaPrompt).toBe('')
+    const afterAdd = await fs.readFile(agentsMdPath, 'utf8')
+    expect(afterAdd).toContain('\n\n## Rules\n\n- Temporary formatting note\n- User timezone is Pacific/Auckland')
+    expect(afterAdd.indexOf('\n## OpenGit tools\n')).toBeLessThan(afterAdd.indexOf('\n## Rules\n'))
+
+    // Turn 2: read-only list_rules touches last_used_at but MUST NOT rewrite AGENTS.md or alter order.
+    const writesBeforeList = writeCount
+    const p2 = new Promise<void>((r) => settled1Waiters.push(r))
+    await mgr1.api.prompt(bot.id, 'Check my timezone rule')
+    await p2
+    expect(writeCount).toBe(writesBeforeList)
+    expect(await fs.readFile(agentsMdPath, 'utf8')).toBe(afterAdd)
+
+    // Turn 3: remove_rule refreshes AGENTS.md without the deleted rule.
+    const p3 = new Promise<void>((r) => settled1Waiters.push(r))
+    await mgr1.api.prompt(bot.id, 'Remove the temporary note')
+    await p3
+    const afterRemove = await fs.readFile(agentsMdPath, 'utf8')
+    expect(afterRemove).toContain('## Rules\n\n- User timezone is Pacific/Auckland')
+    expect(afterRemove).not.toContain('Temporary formatting note')
+
+    // Turn 4: best-effort write failure keeps new rule in SQLite and leaves old AGENTS.md intact.
+    failWrites = true
+    const p4 = new Promise<void>((r) => settled1Waiters.push(r))
+    await mgr1.api.prompt(bot.id, 'Save rule while disk fails')
+    await p4
+    expect(await fs.readFile(agentsMdPath, 'utf8')).toBe(afterRemove)
+    expect((await mgr1.api.listRules(bot.id)).some((r) => r.content === 'Saved during disk failure')).toBe(true)
+    failWrites = false
     mgr1.shutdown()
 
-    // Restart with a fresh BotsApi instance pointing to the same dataDir.
+    // Restart with a fresh BotsApi instance pointing to the same dataDir:
+    // startup refresh reconciles the rule saved during the earlier write failure into AGENTS.md,
+    // while personaPrompt stays empty (no ## Rules).
     const fake2 = createFakeBackend()
     const settled2Waiters: Array<() => void> = []
     const restartsBroadcasts: Array<AppEvents['bots:rules']> = []
@@ -1784,20 +1915,28 @@ describe('rules: add_rule upsert/dedupe, list_rules FTS search, deleteRule, prom
       },
     })
     closeables.push(() => mgr2.shutdown())
+    await mgr2.ready
 
-    const p2 = new Promise<void>((r) => settled2Waiters.push(r))
+    const afterRestartAgentsMd = await fs.readFile(agentsMdPath, 'utf8')
+    expect(afterRestartAgentsMd).toContain('- Saved during disk failure')
+    expect(afterRestartAgentsMd).toContain('- User timezone is Pacific/Auckland')
+
+    const p5 = new Promise<void>((r) => settled2Waiters.push(r))
     await mgr2.api.prompt(bot.id, 'What timezone am I in?')
-    await p2
+    await p5
 
-    expect(fake2.createdSessions[0].personaPrompt).toContain('## Rules')
-    expect(fake2.createdSessions[0].personaPrompt).toContain('- User timezone is Pacific/Auckland')
+    expect(fake2.createdSessions[0].personaPrompt).toBe('')
+    expect(fake2.createdSessions[0].personaPrompt).not.toContain('## Rules')
 
     const listed = await mgr2.api.listRules(bot.id)
-    expect(listed).toHaveLength(1)
-    expect(await mgr2.api.deleteRule(bot.id, listed[0].id)).toBe(true)
+    expect(listed).toHaveLength(2)
+    for (const rule of listed) {
+      expect(await mgr2.api.deleteRule(bot.id, rule.id)).toBe(true)
+    }
     expect(await mgr2.api.deleteRule(bot.id, listed[0].id)).toBe(false)
     expect(await mgr2.api.listRules(bot.id)).toEqual([])
     expect(restartsBroadcasts.at(-1)).toEqual({ botId: bot.id, rules: [] })
+    expect(await fs.readFile(agentsMdPath, 'utf8')).not.toContain('\n## Rules\n')
     const botActivity = activityLog('bot')
     expect(botActivity.some((e) => e.label === 'User: Remove bot rule' && e.detail.includes('Pacific/Auckland'))).toBe(true)
   })

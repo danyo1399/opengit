@@ -423,6 +423,7 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     let preCompactSearchRequest: RecordedChatRequest | null = null
     let compactionRequest: RecordedChatRequest | null = null
     let postRestartRequest: RecordedChatRequest | null = null
+    let postRemoveRequest: RecordedChatRequest | null = null
 
     const endpoint = await startMultiTurnAi((req) => {
       // Compaction summarization request from pi SDK.
@@ -478,12 +479,45 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
         }
       }
 
-      // Turn 4 (after app restart): memory is already injected into the system prompt without a tool call.
+      // Turn 4 (after app restart): rules are loaded from AGENTS.md into the system prompt without a tool call.
       if (req.lastUser.includes('package manager do I prefer')) {
         postRestartRequest = req
         return req.system.includes('User always prefers pnpm over npm')
           ? 'You prefer pnpm over npm.'
           : 'I do not see a saved package manager preference.'
+      }
+
+      // Turn 5: remove the saved rule via list_rules + remove_rule.
+      if (req.lastUser.includes('Forget my package manager preference')) {
+        if (lastMsg?.role === 'user') {
+          return {
+            type: 'tool_call',
+            id: 'call-list-rules-1',
+            name: 'list_rules',
+            args: { query: 'pnpm' },
+          }
+        }
+        if (lastMsg?.role === 'tool' && lastMsg.text.includes('Found 1 rule')) {
+          const match = /#(\d+)/.exec(lastMsg.text)
+          const id = match ? Number(match[1]) : 1
+          return {
+            type: 'tool_call',
+            id: 'call-remove-rule-1',
+            name: 'remove_rule',
+            args: { id },
+          }
+        }
+        if (lastMsg?.role === 'tool' && lastMsg.text.includes('Removed rule')) {
+          return 'Removed your package manager preference.'
+        }
+      }
+
+      // Turn 6: verify updated AGENTS.md no longer carries the removed rule on the next turn.
+      if (req.lastUser.includes('Confirm rules cleared')) {
+        postRemoveRequest = req
+        return req.system.includes('User always prefers pnpm over npm')
+          ? 'Still saw pnpm rule.'
+          : 'No package manager preference is saved.'
       }
 
       return 'Fallback answer.'
@@ -509,12 +543,17 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
 
     const botsDir = path.join(userDataDir, 'bots')
     const [botId] = await fs.readdir(botsDir)
+    const agentsMdPath = path.join(botsDir, botId, 'AGENTS.md')
     const chatHistoryPath = path.join(botsDir, botId, 'chat-history.jsonl')
+    expect(await fs.readFile(agentsMdPath, 'utf8')).not.toContain('\n## Rules\n')
 
-    // Turn 1: saves rule via `add_rule` without requiring user approval.
+    // Turn 1: saves rule via `add_rule` without requiring user approval and refreshes AGENTS.md.
     await page.getByTestId('bot-input').fill('Remember deployment code ORION-9942, and I always prefer pnpm over npm.')
     await page.getByTestId('bot-input').press('Enter')
     await page.getByTestId('bot-message-assistant').filter({ hasText: 'Saved your pnpm preference' }).waitFor()
+    const agentsAfterAdd = await fs.readFile(agentsMdPath, 'utf8')
+    expect(agentsAfterAdd).toContain('\n\n## Rules\n\n- User always prefers pnpm over npm')
+    expect(agentsAfterAdd.indexOf('\n## OpenGit tools\n')).toBeLessThan(agentsAfterAdd.indexOf('\n## Rules\n'))
 
     // Turn 2: another topic so Turn 1 is older history ready to compact.
     await page.getByTestId('bot-input').fill('Now give me quick gardening tips.')
@@ -575,10 +614,26 @@ describe('Bots: persistent profile-scoped AI assistants', () => {
     await page.getByTestId('bot-message-assistant').filter({ hasText: 'You prefer pnpm over npm.' }).waitFor()
 
     expect(postRestartRequest).not.toBeNull()
-    expect(postRestartRequest!.system).toContain('## Rules')
-    expect(postRestartRequest!.system).toContain('- User always prefers pnpm over npm')
+    expect(postRestartRequest!.system).toContain('## Rules\n\n- User always prefers pnpm over npm')
     expect(postRestartRequest!.system).not.toContain('## Long-term memory')
     expect(postRestartRequest!.system).toContain('bot_search_history')
+    // Rules live in AGENTS.md, not in <bot_persona>.
+    expect(/<bot_persona>([\s\S]*?)<\/bot_persona>/.exec(postRestartRequest!.system)).toBeNull()
+
+    // Turn 5: remove_rule refreshes AGENTS.md on disk and live next-turn context drops the rule.
+    await page.getByTestId('bot-input').fill('Forget my package manager preference.')
+    await page.getByTestId('bot-input').press('Enter')
+    await page.getByTestId('bot-message-assistant').filter({ hasText: 'Removed your package manager preference.' }).waitFor()
+    const agentsAfterRemove = await fs.readFile(agentsMdPath, 'utf8')
+    expect(agentsAfterRemove).not.toContain('\n## Rules\n')
+    expect(agentsAfterRemove).not.toContain('User always prefers pnpm over npm')
+
+    await page.getByTestId('bot-input').fill('Confirm rules cleared.')
+    await page.getByTestId('bot-input').press('Enter')
+    await page.getByTestId('bot-message-assistant').filter({ hasText: 'No package manager preference is saved.' }).waitFor()
+    expect(postRemoveRequest).not.toBeNull()
+    expect(postRemoveRequest!.system).not.toContain('## Rules\n\n- User always prefers pnpm over npm')
+    expect(/<bot_persona>([\s\S]*?)<\/bot_persona>/.exec(postRemoveRequest!.system)).toBeNull()
   })
 
   test('compacts idle sessions before resuming when above the token floor and skips compaction below the floor', async () => {

@@ -23,7 +23,6 @@ import {
 } from '../shared/agentChat'
 import {
   BOT_RULE_MAX_PER_BOT,
-  BOT_RULE_PROMPT_MAX_ITEMS,
   parseBotSettingsJson,
   parseMessageChain,
   parseMessageOrigin,
@@ -456,7 +455,7 @@ export interface BotsDb {
     botId: string,
     options?: { query?: string; limit?: number; now?: number },
   ): BotRuleItem[]
-  listRulesForPrompt(botId: string, limit?: number): BotRuleItem[]
+  listRulesForAgentsMd(botId: string): BotRuleItem[]
   listRules(botId: string): BotRuleItem[]
   deleteRule(botId: string, ruleId: number): BotRuleItem | null
   pruneRules(botId: string, maxRules?: number): number
@@ -832,8 +831,11 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
   const stmtListRules = db.prepare(
     'SELECT id, bot_id, content, source_message_id, created_at, updated_at, last_used_at FROM bot_rules WHERE bot_id = ? ORDER BY COALESCE(last_used_at, updated_at) DESC, updated_at DESC, id DESC',
   )
-  const stmtListRulesForPrompt = db.prepare(
+  const stmtListRecentRules = db.prepare(
     'SELECT id, bot_id, content, source_message_id, created_at, updated_at, last_used_at FROM bot_rules WHERE bot_id = ? ORDER BY COALESCE(last_used_at, updated_at) DESC, updated_at DESC, id DESC LIMIT ?',
+  )
+  const stmtListRulesForAgentsMd = db.prepare(
+    'SELECT id, bot_id, content, source_message_id, created_at, updated_at, last_used_at FROM bot_rules WHERE bot_id = ? ORDER BY updated_at DESC, id DESC',
   )
   const stmtGetRuleForBot = db.prepare(
     'SELECT id, bot_id, content, source_message_id, created_at, updated_at, last_used_at FROM bot_rules WHERE id = ? AND bot_id = ?',
@@ -1251,7 +1253,7 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
         }
         results = rows.map(rowToRuleItem)
       } else {
-        results = stmtListRulesForPrompt.all(botId, limit).map(rowToRuleItem)
+        results = stmtListRecentRules.all(botId, limit).map(rowToRuleItem)
       }
 
       if (results.length > 0) {
@@ -1264,10 +1266,8 @@ export function createBotsDbHandle(db: SqliteDatabase, filePath: string): BotsDb
       }
       return results
     },
-    listRulesForPrompt(botId, limit = BOT_RULE_PROMPT_MAX_ITEMS) {
-      const clamped = Math.max(0, Math.floor(limit))
-      if (clamped === 0) return []
-      return stmtListRulesForPrompt.all(botId, clamped).map(rowToRuleItem)
+    listRulesForAgentsMd(botId) {
+      return stmtListRulesForAgentsMd.all(botId).map(rowToRuleItem)
     },
     listRules(botId) {
       return stmtListRules.all(botId).map(rowToRuleItem)

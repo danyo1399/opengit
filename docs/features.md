@@ -197,9 +197,10 @@ SQLite history intact; SQLite FTS5 BM25 retrieval tools
 to recover pre-compaction messages and tool outputs (excluding thinking); and
 agent-driven rule tools (`add_rule` with upsert deduplication and
 500-entry LRU pruning, `list_rules` with `#id` output, and bot-scoped
-`remove_rule`) inject the newest/most-relevant rules (capped at 50 items and by
-tokens) as plain bullets into each session's `## Rules` persona prompt at
-startup, and users can inspect and remove saved rules from the Bots pane
+`remove_rule`) render saved rules in stable `updated_at DESC, id DESC` order
+(capped at 50 items and 4,000 tokens with a truncation note) into each bot's
+`AGENTS.md` `## Rules` section and refresh the file best-effort on rule
+changes, while users can inspect and remove saved rules from the Bots pane
 **Rules** panel. Bot tools run on a formal tool registry
 (`BotToolRegistry`) with permission categories (`sandbox`, `retrieval`,
 `communication`, `opengit-read`, `opengit-action`, `agent-management`), default

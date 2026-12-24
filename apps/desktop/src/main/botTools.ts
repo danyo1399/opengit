@@ -40,8 +40,8 @@ export interface CreateRetrievalBotToolsOptions {
   getDb: () => BotsDb
   /** Optional lookup for the latest persisted message ID in this bot's transcript (default sourceMessageId for `add_rule`). */
   getLatestMessageId?: () => number | null
-  /** Optional callback fired after rules are added, updated, or removed so open UI panes refresh. */
-  onRulesChanged?: (botId: string) => void
+  /** Optional callback fired after rules are added, updated, or removed so open UI panes and `AGENTS.md` refresh. */
+  onRulesChanged?: (botId: string) => void | Promise<void>
 }
 
 /** Build the five SQLite-backed retrieval and rule `BotTool` definitions. */
@@ -247,7 +247,7 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
       const explicitSource = optionalInt(params.sourceMessageId)
       const sourceMessageId = explicitSource ?? getLatestMessageId?.() ?? null
       const result = getDb().addRule(ctx.botId, { content, sourceMessageId })
-      onRulesChanged?.(ctx.botId)
+      await onRulesChanged?.(ctx.botId)
       const verb = result.updated ? 'Updated' : 'Saved'
       return {
         text: `${verb} rule #${result.rule.id}: ${result.rule.content}`,
@@ -351,7 +351,7 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
           isError: true,
         }
       }
-      onRulesChanged?.(ctx.botId)
+      await onRulesChanged?.(ctx.botId)
       return {
         text: `Removed rule #${deleted.id}: ${deleted.content}`,
         details: { removed: true, rule: deleted },

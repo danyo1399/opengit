@@ -383,7 +383,7 @@ export const BOT_RESUME_COMPACTION_INSTRUCTIONS =
   'Preserve durable rules — user preferences, standing instructions, decisions, constraints, and recurring names or entities — in the summary so the resumed conversation retains key context without re-sending older turns.'
 export const BOT_RULE_MAX_PER_BOT = 500
 export const BOT_RULE_PROMPT_MAX_ITEMS = 50
-export const BOT_RULE_PROMPT_MAX_TOKENS = 2_000
+export const BOT_RULE_PROMPT_MAX_TOKENS = 4_000
 export const DEFAULT_BOT_MESSAGE_MAX_HOPS = 5
 export const DEFAULT_BOT_MAX_SUB_BOT_DEPTH = 2
 export const DEFAULT_BOT_HOURLY_CALL_BUDGET = 30
@@ -588,6 +588,7 @@ export interface BotAgentsMdData {
   parentBotName?: string | null
   maxSubBotDepth?: number
   model?: AiModelRef | null
+  rules?: readonly BotPromptRule[]
 }
 
 /**
@@ -673,6 +674,10 @@ export function renderBotAgentsMd(bot: BotAgentsMdData): string {
       '- You also have OpenGit action tools to create, label, or comment on issues, merge pull requests, stage and commit changes (using the user’s active profile git identity), and open files in the editor.',
     ].join('\n'),
   )
+  const rulesSection = bot.rules?.length ? renderBotRulesSection(bot.rules) : ''
+  if (rulesSection) {
+    sections.push(rulesSection)
+  }
   return `${lines.join('\n')}\n\n${sections.join('\n\n')}\n`
 }
 
@@ -740,51 +745,77 @@ export function estimatePromptTokens(text: string): number {
 }
 
 /**
- * Render the `## Rules` persona section from pre-ordered rules,
- * capped by both item count (default 50) and token budget (default 2,000 tokens).
+ * Render the `## Rules` section for `AGENTS.md` from pre-ordered rules,
+ * capped by both item count (default 50) and token budget (default 4,000 tokens).
+ * Appends a truncation note when any rules are omitted by either cap.
  */
 export function renderBotRulesSection(
   rules: readonly BotPromptRule[],
-  options: { maxItems?: number; maxTokens?: number } = {},
+  options: { maxItems?: number; maxTokens?: number; totalCount?: number } = {},
 ): string {
   const maxItems = Math.max(0, options.maxItems ?? BOT_RULE_PROMPT_MAX_ITEMS)
   const maxTokens = Math.max(0, options.maxTokens ?? BOT_RULE_PROMPT_MAX_TOKENS)
-  if (rules.length === 0 || maxItems === 0 || maxTokens === 0) return ''
+  const normalized = rules
+    .map((rule) => rule.content.replace(/\s+/g, ' ').trim())
+    .filter((text) => text.length > 0)
+  if (normalized.length === 0 || maxItems === 0 || maxTokens === 0) return ''
 
-  const header = '## Rules'
-  let usedTokens = estimatePromptTokens(`${header}\n`)
+  const totalCount = Math.max(normalized.length, Math.floor(options.totalCount ?? 0))
+  const header = '## Rules\n\n'
+  const formatNote = (omitted: number): string =>
+    `…and ${omitted} more ${omitted === 1 ? 'rule' : 'rules'}; use \`list_rules\``
+
+  let usedTokens = estimatePromptTokens(header)
   const lines: string[] = []
+  const lineTokenCosts: number[] = []
 
-  for (const rule of rules) {
+  for (const text of normalized) {
     if (lines.length >= maxItems) break
-    const text = rule.content.replace(/\s+/g, ' ').trim()
-    if (!text) continue
     const line = `- ${text}`
     const lineTokens = estimatePromptTokens(`${line}\n`)
     if (usedTokens + lineTokens > maxTokens) {
       if (lines.length === 0) {
-        const remainingChars = Math.max(0, (maxTokens - usedTokens) * 4)
-        if (remainingChars > 16) {
-          lines.push(`${line.slice(0, remainingChars - 1).trimEnd()}…`)
+        const noteReserve = totalCount > 1 ? estimatePromptTokens(`\n\n${formatNote(totalCount - 1)}`) : 0
+        const remainingChars = Math.max(0, (maxTokens - usedTokens - noteReserve) * 4)
+        const budgetChars = remainingChars > 16 ? remainingChars : Math.max(0, (maxTokens - usedTokens) * 4)
+        if (budgetChars > 16) {
+          const truncatedLine = `${line.slice(0, budgetChars - 1).trimEnd()}…`
+          lines.push(truncatedLine)
+          lineTokenCosts.push(estimatePromptTokens(`${truncatedLine}\n`))
+          usedTokens += lineTokenCosts[0]
         }
       }
       break
     }
     lines.push(line)
+    lineTokenCosts.push(lineTokens)
     usedTokens += lineTokens
   }
 
   if (lines.length === 0) return ''
-  return `${header}\n${lines.join('\n')}`
+
+  let omitted = Math.max(0, totalCount - lines.length)
+  while (omitted > 0 && lines.length > 1) {
+    const note = formatNote(omitted)
+    if (usedTokens + estimatePromptTokens(`\n\n${note}`) <= maxTokens) break
+    lines.pop()
+    usedTokens -= lineTokenCosts.pop() ?? 0
+    omitted = Math.max(0, totalCount - lines.length)
+  }
+
+  const body = lines.join('\n')
+  if (omitted > 0) {
+    return `${header}${body}\n\n${formatNote(omitted)}`
+  }
+  return `${header}${body}`
 }
 
 /**
- * Render dynamic per-turn/per-bot prompt additions (active-turn origin guidance and capped `## Rules`).
- * Identity, home folder, profile, chat-history location, and static tool/messaging/sub-bot guidance live solely in `AGENTS.md`.
+ * Render dynamic per-turn prompt additions (active-turn origin and system-notification guidance).
+ * Identity, home folder, profile, chat-history location, static tool/messaging/sub-bot guidance, and capped `## Rules` live solely in `AGENTS.md`.
  */
 export function renderBotPersonaPrompt(
   bot: {
-    rules?: readonly BotPromptRule[]
     activeBotOrigin?: { botId: string; botName?: string; hops: number; maxHops: number }
     activeSystemOrigin?: { source?: string; label?: string; hops?: number; maxHops?: number }
   } = {},
@@ -812,10 +843,6 @@ export function renderBotPersonaPrompt(
         'Summarize or act on it cleanly for the user. Do not bounce unnecessary follow-up messages back to child bots.',
       ].join('\n'),
     )
-  }
-  const rulesSection = bot.rules?.length ? renderBotRulesSection(bot.rules) : ''
-  if (rulesSection) {
-    sections.push(rulesSection)
   }
   return sections.join('\n\n')
 }

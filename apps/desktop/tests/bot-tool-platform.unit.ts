@@ -1313,10 +1313,15 @@ describe('Persisted per-bot approvals, BotToolContext, and audit logging', () =>
     }
 
     const changed: string[] = []
+    const awaitedCompletions: string[] = []
     const registry = new BotToolRegistry()
     registerRetrievalBotTools(registry, {
       getDb: () => db,
-      onRulesChanged: (botId) => changed.push(botId),
+      onRulesChanged: async (botId) => {
+        changed.push(botId)
+        await Promise.resolve()
+        awaitedCompletions.push(botId)
+      },
     })
 
     const ctxA = { botId: 'bot-a', homeDir: dir }
@@ -1347,17 +1352,21 @@ describe('Persisted per-bot approvals, BotToolContext, and audit logging', () =>
 
     const added1 = await addA.execute({ content: 'Prefer pnpm' })
     expect(added1.text).toMatch(/^Saved rule #\d+: Prefer pnpm$/)
+    expect(awaitedCompletions).toEqual(['bot-a'])
     const rule1Id = (added1.details as { rule: { id: number } }).rule.id
 
     const addedB = await addB.execute({ content: 'Bot B private rule' })
+    expect(awaitedCompletions).toEqual(['bot-a', 'bot-b'])
     const ruleBId = (addedB.details as { rule: { id: number } }).rule.id
 
+    // Read-only list_rules must not trigger onRulesChanged.
     const listed = await listA.execute({ query: 'pnpm', limit: 10 })
     expect(listed.text).toContain(`#${rule1Id} Prefer pnpm`)
     expect(listed.text).not.toContain('[fact]')
     expect(listed.text).not.toContain('[preference]')
+    expect(changed).toEqual(['bot-a', 'bot-b'])
 
-    // Cross-bot and missing IDs return isError: true.
+    // Cross-bot and missing IDs return isError: true and do not trigger onRulesChanged.
     const crossRes = await removeA.execute({ id: ruleBId })
     expect(crossRes.details).toMatchObject({ removed: false, id: ruleBId })
     expect(crossRes.text).toContain(`Rule #${ruleBId} was not found`)
@@ -1365,14 +1374,16 @@ describe('Persisted per-bot approvals, BotToolContext, and audit logging', () =>
 
     const invalidRes = await removeA.execute({ id: 0 })
     expect(invalidRes.isError).toBe(true)
+    expect(changed).toEqual(['bot-a', 'bot-b'])
 
-    // Own rule deletes cleanly and returns exact message format.
+    // Own rule deletes cleanly, awaits onRulesChanged, and returns exact message format.
     const removeRes = await removeA.execute({ id: rule1Id })
     expect(removeRes.text).toBe(`Removed rule #${rule1Id}: Prefer pnpm`)
     expect(removeRes.isError).toBeUndefined()
     expect(db.listRules('bot-a')).toEqual([])
     expect(db.listRules('bot-b')).toHaveLength(1)
     expect(changed).toEqual(['bot-a', 'bot-b', 'bot-a'])
+    expect(awaitedCompletions).toEqual(['bot-a', 'bot-b', 'bot-a'])
     expect(() => db.verifyFtsIntegrity()).not.toThrow()
 
     // remove_rule triggers mutating activity log entry via BotToolRegistry.

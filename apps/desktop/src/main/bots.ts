@@ -479,6 +479,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     overrides?: { name?: string; profile?: string; model?: AiModelRef | null },
   ): string {
     const parentRecord = record.parentBotId ? store.getBot(record.parentBotId) ?? null : null
+    const rules = store.listRulesForAgentsMd(record.id)
     return renderBotAgentsMd({
       id: record.id,
       name: overrides?.name ?? record.name,
@@ -489,6 +490,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
       ...(parentRecord ? { parentBotName: parentRecord.name } : {}),
       maxSubBotDepth,
       model: overrides && 'model' in overrides ? overrides.model : record.model,
+      rules,
     })
   }
 
@@ -892,16 +894,12 @@ export function createBotsApi(options: CreateBotsApiOptions): {
   }
 
   function buildPersonaPromptForRecord(
-    botId: string,
     activeContext?: {
       activeBotOrigin?: { botId: string; botName?: string; hops: number; maxHops: number }
       activeSystemOrigin?: { source?: string; label?: string; hops?: number; maxHops?: number }
     },
   ): string {
-    const store = ensureDb()
-    const rules = store.listRulesForPrompt(botId)
     return renderBotPersonaPrompt({
-      rules,
       ...(activeContext?.activeBotOrigin ? { activeBotOrigin: activeContext.activeBotOrigin } : {}),
       ...(activeContext?.activeSystemOrigin ? { activeSystemOrigin: activeContext.activeSystemOrigin } : {}),
     })
@@ -1001,12 +999,9 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     session.activeTurnPromptText = entry.text
     session.activeTurnReplyText = ''
 
-    const latestRecord = ensureDb().getBot(session.botId)
-    if (latestRecord) {
-      session.handle.setPersonaPrompt?.(
-        buildPersonaPromptForRecord(latestRecord.id, activePromptContextFor(entry.origin, entry.chain)),
-      )
-    }
+    session.handle.setPersonaPrompt?.(
+      buildPersonaPromptForRecord(activePromptContextFor(entry.origin, entry.chain)),
+    )
 
     const userMessageId = emitUserPromptEntry(session, entry)
     session.handle.prompt(entry.modelMessage, entry.images).catch((error: unknown) => {
@@ -1975,7 +1970,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     const layout = await ensureBotHomeLayout(record)
     const store = ensureDb()
     const latestRecord = store.getBot(record.id) ?? record
-    const personaPrompt = buildPersonaPromptForRecord(latestRecord.id)
+    const personaPrompt = buildPersonaPromptForRecord()
 
     const { transcript, rowIds } = store.hydrateTranscript(record.id)
     const alwaysAllowed = store.getAlwaysAllowedTools(record.id)
@@ -1997,7 +1992,14 @@ export function createBotsApi(options: CreateBotsApiOptions): {
     registerRetrievalBotTools(registry, {
       getDb: ensureDb,
       getLatestMessageId: latestMessageId,
-      onRulesChanged: (id) => broadcastRules(id),
+      onRulesChanged: async (id) => {
+        broadcastRules(id)
+        if (closed || !db) return
+        const current = db.getBot(id)
+        if (current) {
+          await syncBotAgentsMd(current, db)
+        }
+      },
     })
     const liveHandlePrepareImage = () =>
       session?.handle.prepareImageForModel
@@ -2684,6 +2686,7 @@ export function createBotsApi(options: CreateBotsApiOptions): {
         error: '',
       })
       broadcastRules(botId)
+      await syncBotAgentsMd(botRecord, store)
       return true
     },
   }
