@@ -353,6 +353,14 @@ describe('AGENTS.md generation and parsing round-trip', () => {
     expect(rendered).toContain('add_rule')
     expect(rendered).toContain('list_rules')
     expect(rendered).toContain('remove_rule')
+    expect(rendered).toContain('remember user preferences and other durable context across sessions')
+    expect(rendered).toContain('reference facts (such as repo paths, project keys, or procedures)')
+    expect(rendered).toContain('concise, standalone statements (one or two sentences each)')
+    expect(rendered).toContain('do not save open questions, deliberation notes, or issue-design logs')
+    expect(rendered).toContain('keep the list clean using `list_rules` and `remove_rule` to update outdated rules and remove obsolete ones')
+    expect(rendered.indexOf('user preferences, standing instructions')).toBeLessThan(
+      rendered.indexOf('reference facts'),
+    )
     expect(rendered).toContain('\n\n## Attachments\n\n')
     expect(rendered).toContain('bot_read_attachment')
     expect(rendered).toContain('\n\n## Bot-to-bot messaging\n\n')

@@ -212,15 +212,17 @@ export function createRetrievalBotTools(options: CreateRetrievalBotToolsOptions)
     approval: 'none',
     readOnlySafe: true,
     mutating: false,
-    promptSnippet: 'Save or update a durable rule (preference, standing instruction, decision, or entity)',
+    promptSnippet:
+      'Save or update a concise, standalone durable rule (user preference, standing instruction, decision, entity, or reference fact)',
     description:
-      'Save a durable rule for this bot (upserting matching rules instead of duplicating). Use for user preferences and standing instructions, project decisions, and recurring names/entities that should carry across future sessions.',
+      'Save a durable rule for this bot as a concise, standalone statement (one or two sentences), upserting matching rules instead of duplicating. Use to remember user preferences, standing instructions, project decisions, recurring names or entities, and reference facts (repo paths, project keys, procedures) across sessions. Do not save open questions, deliberation notes, or issue-design logs; use list_rules and remove_rule to clean up outdated or obsolete rules.',
     parameters: {
       type: 'object',
       properties: {
         content: {
           type: 'string',
-          description: 'Concise, standalone statement of the rule to save.',
+          description:
+            'Concise, standalone statement (one or two sentences) of the durable rule to save — not open questions, deliberation notes, or issue-design logs.',
         },
         sourceMessageId: {
           type: 'integer',

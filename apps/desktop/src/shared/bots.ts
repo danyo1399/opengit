@@ -622,7 +622,7 @@ export function renderBotAgentsMd(bot: BotAgentsMdData): string {
       '## Conversation history and rules',
       '',
       '- Older conversation turns may be summarized to keep your active context compact. When you need exact wording, earlier decisions, or details from before the summary, use `bot_search_history` to find relevant messages and stored attachments, and `bot_read_message` to read a specific message in full.',
-      '- Save durable rules as they come up using `add_rule` — user preferences and standing instructions, project decisions, recurring names or entities — so they carry across future sessions. Your current rules are listed under `## Rules`; use `list_rules` to search all saved rules and `remove_rule` to delete a rule that is outdated or that the user asks you to forget.',
+      '- Rules are how you remember user preferences and other durable context across sessions — user preferences, standing instructions, project decisions, recurring names or entities, and reference facts (such as repo paths, project keys, or procedures). Save them with `add_rule` as concise, standalone statements (one or two sentences each); do not save open questions, deliberation notes, or issue-design logs. Your current rules are listed under `## Rules`; keep the list clean using `list_rules` and `remove_rule` to update outdated rules and remove obsolete ones (or anything the user asks you to forget).',
     ].join('\n'),
   )
   sections.push(

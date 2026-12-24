@@ -1327,9 +1327,23 @@ describe('Persisted per-bot approvals, BotToolContext, and audit logging', () =>
 
     const addB = registry.buildSessionToolSet({ botId: 'bot-b', homeDir: dir }).customTools.find((t) => t.name === 'add_rule')!
 
-    // Parameter schemas omit kind.
-    expect((registry.get('add_rule') as { tool: BotTool }).tool.parameters).not.toHaveProperty('properties.kind')
+    // Parameter schemas omit kind, and add_rule metadata enforces concise standalone durable statements.
+    const addRuleMeta = (registry.get('add_rule') as { tool: BotTool }).tool
+    expect(addRuleMeta.parameters).not.toHaveProperty('properties.kind')
     expect((registry.get('list_rules') as { tool: BotTool }).tool.parameters).not.toHaveProperty('properties.kind')
+    expect(addRuleMeta.promptSnippet).toContain('concise, standalone durable rule')
+    expect(addRuleMeta.promptSnippet).toContain('user preference')
+    expect(addRuleMeta.promptSnippet).toContain('reference fact')
+    expect(addRuleMeta.description).toContain('concise, standalone statement (one or two sentences)')
+    expect(addRuleMeta.description).toContain('upserting matching rules instead of duplicating')
+    expect(addRuleMeta.description).toContain('user preferences')
+    expect(addRuleMeta.description).toContain('reference facts')
+    expect(addRuleMeta.description).toContain('Do not save open questions, deliberation notes, or issue-design logs')
+    const contentParam = (
+      addRuleMeta.parameters as { properties?: { content?: { description?: string } } }
+    ).properties?.content?.description
+    expect(contentParam).toContain('Concise, standalone statement (one or two sentences)')
+    expect(contentParam).toContain('not open questions, deliberation notes, or issue-design logs')
 
     const added1 = await addA.execute({ content: 'Prefer pnpm' })
     expect(added1.text).toMatch(/^Saved rule #\d+: Prefer pnpm$/)
