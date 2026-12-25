@@ -1,0 +1,864 @@
+/**
+ * Zustand store for the dedicated Remote Web Bots client.
+ * Manages auth session, live SSE updates via the shared stream event batcher
+ * and `applyAgentChatEvents` reducer, reconnect snapshot refresh, URL routing,
+ * theme preference, and toast notifications.
+ */
+import { create } from 'zustand'
+import {
+  applyAgentChatEvents,
+  EMPTY_TRANSCRIPT,
+  type AgentApproval,
+  type AgentChatEvent,
+  type AgentModelInfo,
+  type AgentTranscript,
+} from '@shared/agentChat'
+import {
+  sortBotSummariesForList,
+  type BotKnowledgeItem,
+  type BotMessagePin,
+  type CreateBotInput,
+  type MessageQuote,
+  type UpdateBotInput,
+} from '@shared/bots'
+import type {
+  RemoteWebAttachmentRecord,
+  RemoteWebBotDetailResponse,
+  RemoteWebBotSummary,
+  RemoteWebDegradedInfo,
+  RemoteWebMcpServerSummary,
+} from '@shared/remoteWeb'
+import { clampReasoningEffort, DEFAULT_AI_REASONING_EFFORT, modelReasoningLevels } from '@shared/settings'
+import type { AiModelRef, AiReasoningEffort, ThemeId } from '@shared/types'
+import { createStreamEventBatcher } from '@renderer/components/chat/streamEventBatcher'
+import { openRemoteEventStream, remoteApi, remoteErrorMessage, setUnauthorizedHandler } from './api'
+
+export type AuthStatus = 'checking' | 'unauthenticated' | 'authenticated'
+export type ConnectionStatus = 'disconnected' | 'connecting' | 'connected' | 'reconnecting'
+export type ThemePreference = 'system' | ThemeId
+
+export interface RemoteToast {
+  id: number
+  tone: 'info' | 'error'
+  title: string
+  detail?: string
+}
+
+const THEME_STORAGE_KEY = 'opengit-remote-theme'
+
+function loadStoredThemePreference(): ThemePreference {
+  try {
+    const raw = window.localStorage.getItem(THEME_STORAGE_KEY)
+    if (raw === 'dark' || raw === 'light' || raw === 'system') return raw
+  } catch {
+    // Ignore storage access errors.
+  }
+  return 'system'
+}
+
+export function resolveEffectiveTheme(pref: ThemePreference, serverTheme?: ThemeId): ThemeId {
+  if (pref === 'dark' || pref === 'light') return pref
+  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+    return window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark'
+  }
+  return serverTheme ?? 'dark'
+}
+
+export function applyDocumentTheme(theme: ThemeId): void {
+  if (typeof document !== 'undefined') {
+    document.documentElement.dataset.theme = theme
+  }
+}
+
+export function parseBotIdFromPathname(pathname: string): string | null {
+  const match = /^\/b\/([^/]+)\/?$/.exec(pathname)
+  if (!match) return null
+  try {
+    return decodeURIComponent(match[1])
+  } catch {
+    return null
+  }
+}
+
+export function botUrlPath(botId: string | null): string {
+  return botId ? `/b/${encodeURIComponent(botId)}` : '/'
+}
+
+export interface RemoteBotsStore {
+  authStatus: AuthStatus
+  apiKeyConfigured: boolean
+  profileName: string
+  serverTheme: ThemeId
+  themePreference: ThemePreference
+  connectionStatus: ConnectionStatus
+  sessionNotice: string | null
+
+  bots: RemoteWebBotSummary[]
+  mcpServers: RemoteWebMcpServerSummary[]
+  loaded: boolean
+  loading: boolean
+  error: string | null
+  degraded: RemoteWebDegradedInfo | null
+  models: AgentModelInfo[]
+  defaultModel: AgentModelInfo | null
+  defaultReasoningEffort: AiReasoningEffort
+
+  activeBotId: string | null
+  loadingBotId: string | null
+  transcripts: Record<string, AgentTranscript>
+  botModels: Record<string, AgentModelInfo | null>
+  botReasoningEfforts: Record<string, AiReasoningEffort>
+  pendingQuotes: Record<string, MessageQuote | null>
+  drafts: Record<string, string>
+  attachmentsByBot: Record<string, RemoteWebAttachmentRecord[]>
+  attachmentsLoadedByBot: Record<string, boolean>
+  knowledgeByBot: Record<string, BotKnowledgeItem[]>
+  knowledgeLoadedByBot: Record<string, boolean>
+  pinsByBot: Record<string, BotMessagePin[]>
+  pinsLoadedByBot: Record<string, boolean>
+
+  toasts: RemoteToast[]
+
+  bootstrap: () => Promise<void>
+  login: (apiKey: string) => Promise<{ ok: boolean; error?: string; retryAfterSeconds?: number }>
+  logout: () => Promise<void>
+  handleUnauthorized: (notice?: string) => void
+  setThemePreference: (pref: ThemePreference) => void
+  pushToast: (tone: 'info' | 'error', title: string, detail?: string) => void
+  dismissToast: (id: number) => void
+
+  hydrate: () => Promise<void>
+  openBot: (botId: string, options?: { pushHistory?: boolean }) => Promise<RemoteWebBotDetailResponse | null>
+  showList: (options?: { pushHistory?: boolean }) => void
+  syncRouteFromLocation: () => void
+
+  createBot: (input: CreateBotInput) => Promise<RemoteWebBotSummary>
+  updateBot: (botId: string, patch: UpdateBotInput) => Promise<RemoteWebBotSummary>
+  setBotPinned: (botId: string, pinned: boolean) => Promise<RemoteWebBotSummary | null>
+  deleteBot: (botId: string) => Promise<void>
+  markRead: (botId: string) => Promise<void>
+
+  sendPrompt: (botId: string, text: string, uploadIds?: string[]) => Promise<boolean>
+  steerQueuedMessage: (botId: string, queueId: string) => Promise<void>
+  removeQueuedMessage: (botId: string, queueId: string) => Promise<void>
+  abortBot: (botId: string) => Promise<void>
+  compactBot: (botId: string, customInstructions?: string) => Promise<boolean>
+  setBotModel: (botId: string, model: AiModelRef | null) => Promise<void>
+  setBotReasoningEffort: (botId: string, effort: AiReasoningEffort | null) => Promise<void>
+  setBotShowThinkingAndTools: (botId: string, show: boolean) => Promise<void>
+  answerApproval: (botId: string, requestId: string, answer: AgentApproval) => Promise<void>
+  setPendingQuote: (botId: string, quote: MessageQuote | null) => void
+  setDraft: (botId: string, text: string) => void
+
+  loadBotAttachments: (botId: string) => Promise<RemoteWebAttachmentRecord[]>
+  deleteBotAttachment: (botId: string, attachmentId: string) => Promise<boolean>
+  loadBotKnowledge: (botId: string) => Promise<BotKnowledgeItem[]>
+  saveBotSkill: (
+    botId: string,
+    input: {
+      id?: number
+      name: string
+      description: string
+      content: string
+      addUploadIds?: string[]
+      removeAttachmentIds?: string[]
+    },
+  ) => Promise<BotKnowledgeItem>
+  deleteBotKnowledge: (botId: string, id: number) => Promise<boolean>
+  loadBotPins: (botId: string) => Promise<BotMessagePin[]>
+  setMessagePinned: (botId: string, messageId: number, pinned: boolean) => Promise<BotMessagePin[] | null>
+}
+
+const INITIAL_DATA_STATE = {
+  bots: [] as RemoteWebBotSummary[],
+  mcpServers: [] as RemoteWebMcpServerSummary[],
+  loaded: false,
+  loading: false,
+  error: null as string | null,
+  degraded: null as RemoteWebDegradedInfo | null,
+  models: [] as AgentModelInfo[],
+  defaultModel: null as AgentModelInfo | null,
+  defaultReasoningEffort: DEFAULT_AI_REASONING_EFFORT as AiReasoningEffort,
+  activeBotId: null as string | null,
+  loadingBotId: null as string | null,
+  transcripts: {} as Record<string, AgentTranscript>,
+  botModels: {} as Record<string, AgentModelInfo | null>,
+  botReasoningEfforts: {} as Record<string, AiReasoningEffort>,
+  pendingQuotes: {} as Record<string, MessageQuote | null>,
+  drafts: {} as Record<string, string>,
+  attachmentsByBot: {} as Record<string, RemoteWebAttachmentRecord[]>,
+  attachmentsLoadedByBot: {} as Record<string, boolean>,
+  knowledgeByBot: {} as Record<string, BotKnowledgeItem[]>,
+  knowledgeLoadedByBot: {} as Record<string, boolean>,
+  pinsByBot: {} as Record<string, BotMessagePin[]>,
+  pinsLoadedByBot: {} as Record<string, boolean>,
+}
+
+let nextToastId = 1
+
+export const useRemoteBots = create<RemoteBotsStore>()((set, get) => {
+  let closeSse: (() => void) | null = null
+  let verifyingSessionOnSseError = false
+
+  const eventBatcher = createStreamEventBatcher<string>((botId, events) => {
+    set((current) => {
+      const existing = current.transcripts[botId]
+      if (!existing) return current
+      const nextTranscript = applyAgentChatEvents(existing, events)
+      if (nextTranscript === existing) return current
+      return { transcripts: { ...current.transcripts, [botId]: nextTranscript } }
+    })
+  })
+
+  const disconnectSse = () => {
+    if (closeSse) {
+      closeSse()
+      closeSse = null
+    }
+    set({ connectionStatus: 'disconnected' })
+  }
+
+  const adoptDetail = (detail: RemoteWebBotDetailResponse) => {
+    eventBatcher.clear(detail.bot.id)
+    set((state) => {
+      const exists = state.bots.some((item) => item.id === detail.bot.id)
+      const bots = exists
+        ? state.bots.map((item) => (item.id === detail.bot.id ? detail.bot : item))
+        : sortBotSummariesForList([detail.bot, ...state.bots])
+      return {
+        bots,
+        models: detail.models,
+        transcripts: { ...state.transcripts, [detail.bot.id]: detail.transcript },
+        botModels: { ...state.botModels, [detail.bot.id]: detail.model },
+        botReasoningEfforts: { ...state.botReasoningEfforts, [detail.bot.id]: detail.reasoningEffort },
+        loadingBotId: state.loadingBotId === detail.bot.id ? null : state.loadingBotId,
+        attachmentsByBot: { ...state.attachmentsByBot, [detail.bot.id]: detail.attachments },
+        attachmentsLoadedByBot: { ...state.attachmentsLoadedByBot, [detail.bot.id]: true },
+        knowledgeByBot: { ...state.knowledgeByBot, [detail.bot.id]: detail.knowledge },
+        knowledgeLoadedByBot: { ...state.knowledgeLoadedByBot, [detail.bot.id]: true },
+        pinsByBot: { ...state.pinsByBot, [detail.bot.id]: detail.pins },
+        pinsLoadedByBot: { ...state.pinsLoadedByBot, [detail.bot.id]: true },
+        error: null,
+      }
+    })
+  }
+
+  const connectSse = () => {
+    disconnectSse()
+    set({ connectionStatus: 'connecting' })
+    closeSse = openRemoteEventStream({
+      onOpen: (isReconnect) => {
+        set({ connectionStatus: 'connected' })
+        if (isReconnect) {
+          void get().hydrate()
+          const activeId = get().activeBotId
+          if (activeId) {
+            void get().openBot(activeId, { pushHistory: false })
+          }
+        }
+      },
+      onError: () => {
+        if (get().authStatus !== 'authenticated') return
+        set({ connectionStatus: 'reconnecting' })
+        if (verifyingSessionOnSseError) return
+        verifyingSessionOnSseError = true
+        void remoteApi
+          .getSession()
+          .then((session) => {
+            if (!session.authenticated) {
+              get().handleUnauthorized('Your session ended. Sign in again with your API key.')
+            }
+          })
+          .catch(() => {
+            // Network blip: EventSource will retry automatically.
+          })
+          .finally(() => {
+            verifyingSessionOnSseError = false
+          })
+      },
+      onEvent: (name, payload) => {
+        if (name === 'bots:list') {
+          const data = payload as {
+            bots: RemoteWebBotSummary[]
+            models?: AgentModelInfo[]
+            defaultModel?: AgentModelInfo | null
+            defaultReasoningEffort?: AiReasoningEffort
+            degraded?: RemoteWebDegradedInfo | null
+          }
+          set((state) => {
+            const nextDegraded = data.degraded === undefined ? state.degraded : data.degraded
+            const activeExists =
+              !nextDegraded && (!state.activeBotId || data.bots.some((bot) => bot.id === state.activeBotId))
+            const nextDefaultModel = data.defaultModel !== undefined ? data.defaultModel : state.defaultModel
+            const nextDefaultEffort =
+              data.defaultReasoningEffort !== undefined
+                ? data.defaultReasoningEffort
+                : state.defaultReasoningEffort
+            const botModels = { ...state.botModels }
+            const botReasoningEfforts = { ...state.botReasoningEfforts }
+            for (const bot of data.bots) {
+              if (bot.id in botModels) botModels[bot.id] = bot.resolvedModel
+              if (bot.id in botReasoningEfforts) {
+                botReasoningEfforts[bot.id] = clampReasoningEffort(
+                  bot.reasoningEffort ?? nextDefaultEffort,
+                  modelReasoningLevels(bot.resolvedModel ?? nextDefaultModel),
+                )
+              }
+            }
+            return {
+              bots: data.bots,
+              ...(data.models !== undefined ? { models: data.models } : {}),
+              ...(data.defaultModel !== undefined ? { defaultModel: data.defaultModel } : {}),
+              ...(data.defaultReasoningEffort !== undefined
+                ? { defaultReasoningEffort: data.defaultReasoningEffort }
+                : {}),
+              ...(data.degraded !== undefined ? { degraded: nextDegraded } : {}),
+              loaded: true,
+              botModels,
+              botReasoningEfforts,
+              activeBotId: activeExists ? state.activeBotId : null,
+            }
+          })
+          return
+        }
+        if (name === 'bots:event') {
+          const data = payload as { botId: string; event: AgentChatEvent }
+          const state = get()
+          if (state.transcripts[data.botId]) {
+            eventBatcher.push(data.botId, data.event)
+          }
+          if (data.event.type === 'settled' && !data.event.aborted && state.activeBotId === data.botId) {
+            void remoteApi.markRead(data.botId).catch(() => undefined)
+          }
+          return
+        }
+        if (name === 'bots:attachments') {
+          const data = payload as { botId: string; attachments: RemoteWebAttachmentRecord[] }
+          set((state) => ({
+            attachmentsByBot: { ...state.attachmentsByBot, [data.botId]: data.attachments },
+            attachmentsLoadedByBot: { ...state.attachmentsLoadedByBot, [data.botId]: true },
+          }))
+          return
+        }
+        if (name === 'bots:knowledge') {
+          const data = payload as { botId: string; items: BotKnowledgeItem[] }
+          set((state) => ({
+            knowledgeByBot: { ...state.knowledgeByBot, [data.botId]: data.items },
+            knowledgeLoadedByBot: { ...state.knowledgeLoadedByBot, [data.botId]: true },
+          }))
+          return
+        }
+        if (name === 'bots:pins') {
+          const data = payload as { botId: string; pins: BotMessagePin[] }
+          set((state) => ({
+            pinsByBot: { ...state.pinsByBot, [data.botId]: data.pins },
+            pinsLoadedByBot: { ...state.pinsLoadedByBot, [data.botId]: true },
+          }))
+          return
+        }
+        if (name === 'mcp:changed') {
+          const data = payload as { servers: RemoteWebMcpServerSummary[] }
+          set({ mcpServers: data.servers })
+        }
+      },
+    })
+  }
+
+  const startAuthenticatedSession = async () => {
+    connectSse()
+    await get().hydrate()
+    const routeBotId = parseBotIdFromPathname(window.location.pathname)
+    if (routeBotId) {
+      const exists = get().bots.some((b) => b.id === routeBotId)
+      if (exists) {
+        await get().openBot(routeBotId, { pushHistory: false })
+      } else {
+        window.history.replaceState(null, '', '/')
+      }
+    }
+  }
+
+  const store: RemoteBotsStore = {
+    authStatus: 'checking',
+    apiKeyConfigured: false,
+    profileName: 'Default',
+    serverTheme: 'dark',
+    themePreference: loadStoredThemePreference(),
+    connectionStatus: 'disconnected',
+    sessionNotice: null,
+    ...INITIAL_DATA_STATE,
+    toasts: [],
+
+    bootstrap: async () => {
+      setUnauthorizedHandler(() => {
+        get().handleUnauthorized('Your session expired. Sign in again with your API key.')
+      })
+      const initialPref = loadStoredThemePreference()
+      applyDocumentTheme(resolveEffectiveTheme(initialPref))
+
+      try {
+        const session = await remoteApi.getSession()
+        const serverTheme = session.theme ?? 'dark'
+        applyDocumentTheme(resolveEffectiveTheme(initialPref, serverTheme))
+        set({
+          apiKeyConfigured: session.apiKeyConfigured,
+          profileName: session.profileName ?? 'Default',
+          serverTheme,
+          themePreference: initialPref,
+          authStatus: session.authenticated ? 'authenticated' : 'unauthenticated',
+        })
+        if (session.authenticated) {
+          await startAuthenticatedSession()
+        }
+      } catch {
+        set({ authStatus: 'unauthenticated' })
+      }
+    },
+
+    login: async (apiKey) => {
+      try {
+        const res = await remoteApi.login(apiKey)
+        const serverTheme = res.theme ?? get().serverTheme
+        applyDocumentTheme(resolveEffectiveTheme(get().themePreference, serverTheme))
+        set({
+          authStatus: 'authenticated',
+          apiKeyConfigured: res.apiKeyConfigured,
+          profileName: res.profileName ?? 'Default',
+          serverTheme,
+          sessionNotice: null,
+        })
+        await startAuthenticatedSession()
+        return { ok: true }
+      } catch (cause) {
+        const err = cause as { message?: string; retryAfterSeconds?: number }
+        return {
+          ok: false,
+          error: remoteErrorMessage(cause),
+          retryAfterSeconds: err?.retryAfterSeconds,
+        }
+      }
+    },
+
+    logout: async () => {
+      disconnectSse()
+      eventBatcher.clearAll()
+      try {
+        await remoteApi.logout()
+      } catch {
+        // Always clear local state even if server already expired the session.
+      }
+      set({
+        authStatus: 'unauthenticated',
+        sessionNotice: null,
+        ...INITIAL_DATA_STATE,
+      })
+      if (window.location.pathname !== '/') {
+        window.history.replaceState(null, '', '/')
+      }
+    },
+
+    handleUnauthorized: (notice) => {
+      disconnectSse()
+      eventBatcher.clearAll()
+      set({
+        authStatus: 'unauthenticated',
+        sessionNotice: notice ?? 'Your session expired. Sign in again.',
+        ...INITIAL_DATA_STATE,
+      })
+    },
+
+    setThemePreference: (pref) => {
+      try {
+        window.localStorage.setItem(THEME_STORAGE_KEY, pref)
+      } catch {
+        // Ignore storage errors.
+      }
+      applyDocumentTheme(resolveEffectiveTheme(pref, get().serverTheme))
+      set({ themePreference: pref })
+    },
+
+    pushToast: (tone, title, detail) => {
+      const id = nextToastId++
+      set((state) => ({ toasts: [...state.toasts.slice(-3), { id, tone, title, detail }] }))
+      window.setTimeout(() => {
+        set((state) => ({ toasts: state.toasts.filter((item) => item.id !== id) }))
+      }, 4500)
+    },
+
+    dismissToast: (id) => {
+      set((state) => ({ toasts: state.toasts.filter((item) => item.id !== id) }))
+    },
+
+    hydrate: async () => {
+      set({ loading: true })
+      try {
+        const list = await remoteApi.listBots()
+        const degraded = list.degraded ?? null
+        set((state) => {
+          const activeExists =
+            !degraded && (!state.activeBotId || list.bots.some((bot) => bot.id === state.activeBotId))
+          return {
+            bots: list.bots,
+            mcpServers: list.mcpServers,
+            models: list.models,
+            defaultModel: list.defaultModel,
+            defaultReasoningEffort: list.defaultReasoningEffort,
+            degraded,
+            loaded: true,
+            loading: false,
+            error: null,
+            activeBotId: activeExists ? state.activeBotId : null,
+          }
+        })
+      } catch (cause) {
+        set({ loading: false, loaded: true, error: remoteErrorMessage(cause) })
+      }
+    },
+
+    openBot: async (botId, opts) => {
+      set({ activeBotId: botId, loadingBotId: botId, error: null })
+      const targetUrl = botUrlPath(botId)
+      if (opts?.pushHistory !== false && window.location.pathname !== targetUrl) {
+        window.history.pushState({ botId }, '', targetUrl)
+      }
+      try {
+        const detail = await remoteApi.openBot(botId)
+        adoptDetail(detail)
+        return detail
+      } catch (cause) {
+        const message = remoteErrorMessage(cause)
+        set((state) => ({
+          loadingBotId: state.loadingBotId === botId ? null : state.loadingBotId,
+          error: message,
+        }))
+        get().pushToast('error', 'Could not open bot', message)
+        return null
+      }
+    },
+
+    showList: (opts) => {
+      set({ activeBotId: null, error: null })
+      if (opts?.pushHistory !== false && window.location.pathname !== '/') {
+        window.history.pushState({ botId: null }, '', '/')
+      }
+    },
+
+    syncRouteFromLocation: () => {
+      if (get().authStatus !== 'authenticated') return
+      const botId = parseBotIdFromPathname(window.location.pathname)
+      if (!botId) {
+        set({ activeBotId: null })
+        return
+      }
+      if (get().activeBotId !== botId) {
+        void get().openBot(botId, { pushHistory: false })
+      }
+    },
+
+    createBot: async (input) => {
+      const created = await remoteApi.createBot(input)
+      set((state) => ({
+        bots: sortBotSummariesForList([created, ...state.bots.filter((bot) => bot.id !== created.id)]),
+        transcripts: { ...state.transcripts, [created.id]: EMPTY_TRANSCRIPT },
+        botModels: { ...state.botModels, [created.id]: created.resolvedModel },
+        activeBotId: created.id,
+        error: null,
+      }))
+      void get().openBot(created.id)
+      return created
+    },
+
+    updateBot: async (botId, patch) => {
+      const updated = await remoteApi.updateBot(botId, patch)
+      set((state) => ({
+        bots: state.bots.map((bot) => (bot.id === botId ? updated : bot)),
+        botModels: { ...state.botModels, [botId]: updated.resolvedModel },
+      }))
+      return updated
+    },
+
+    setBotPinned: async (botId, pinned) => {
+      try {
+        const updated = await remoteApi.setBotPinned(botId, pinned)
+        set((state) => ({
+          bots: sortBotSummariesForList(state.bots.map((bot) => (bot.id === botId ? updated : bot))),
+        }))
+        return updated
+      } catch (cause) {
+        get().pushToast('error', pinned ? 'Could not pin bot' : 'Could not unpin bot', remoteErrorMessage(cause))
+        return null
+      }
+    },
+
+    deleteBot: async (botId) => {
+      await remoteApi.deleteBot(botId)
+      eventBatcher.clear(botId)
+      const wasActive = get().activeBotId === botId
+      set((state) => {
+        const transcripts = { ...state.transcripts }
+        const botModels = { ...state.botModels }
+        const botReasoningEfforts = { ...state.botReasoningEfforts }
+        const pendingQuotes = { ...state.pendingQuotes }
+        const drafts = { ...state.drafts }
+        const attachmentsByBot = { ...state.attachmentsByBot }
+        const attachmentsLoadedByBot = { ...state.attachmentsLoadedByBot }
+        const knowledgeByBot = { ...state.knowledgeByBot }
+        const knowledgeLoadedByBot = { ...state.knowledgeLoadedByBot }
+        const pinsByBot = { ...state.pinsByBot }
+        const pinsLoadedByBot = { ...state.pinsLoadedByBot }
+        delete transcripts[botId]
+        delete botModels[botId]
+        delete botReasoningEfforts[botId]
+        delete pendingQuotes[botId]
+        delete drafts[botId]
+        delete attachmentsByBot[botId]
+        delete attachmentsLoadedByBot[botId]
+        delete knowledgeByBot[botId]
+        delete knowledgeLoadedByBot[botId]
+        delete pinsByBot[botId]
+        delete pinsLoadedByBot[botId]
+        return {
+          bots: state.bots.filter((bot) => bot.id !== botId),
+          transcripts,
+          botModels,
+          botReasoningEfforts,
+          pendingQuotes,
+          drafts,
+          attachmentsByBot,
+          attachmentsLoadedByBot,
+          knowledgeByBot,
+          knowledgeLoadedByBot,
+          pinsByBot,
+          pinsLoadedByBot,
+          activeBotId: state.activeBotId === botId ? null : state.activeBotId,
+        }
+      })
+      if (wasActive && window.location.pathname !== '/') {
+        window.history.replaceState(null, '', '/')
+      }
+    },
+
+    markRead: async (botId) => {
+      try {
+        await remoteApi.markRead(botId)
+        set((state) => ({
+          bots: state.bots.map((bot) => (bot.id === botId ? { ...bot, unread: 0 } : bot)),
+        }))
+      } catch (cause) {
+        get().pushToast('error', 'Could not mark bot read', remoteErrorMessage(cause))
+      }
+    },
+
+    sendPrompt: async (botId, text, uploadIds) => {
+      const trimmed = text.trim()
+      const hasUploads = Boolean(uploadIds?.length)
+      if (!trimmed && !hasUploads) return false
+      const quote = get().pendingQuotes[botId] ?? undefined
+      const prevDraft = get().drafts[botId] ?? ''
+      set((state) => ({
+        drafts: { ...state.drafts, [botId]: '' },
+        pendingQuotes: { ...state.pendingQuotes, [botId]: null },
+      }))
+      try {
+        await remoteApi.prompt(botId, {
+          text: trimmed,
+          ...(quote ? { quote } : {}),
+          ...(hasUploads ? { uploadIds } : {}),
+        })
+        return true
+      } catch (cause) {
+        set((state) => ({
+          drafts: { ...state.drafts, [botId]: prevDraft || text },
+          pendingQuotes: { ...state.pendingQuotes, [botId]: quote ?? null },
+        }))
+        get().pushToast('error', 'Could not send message', remoteErrorMessage(cause))
+        return false
+      }
+    },
+
+    steerQueuedMessage: async (botId, queueId) => {
+      try {
+        await remoteApi.steerQueued(botId, queueId)
+      } catch (cause) {
+        get().pushToast('error', 'Could not steer bot', remoteErrorMessage(cause))
+      }
+    },
+
+    removeQueuedMessage: async (botId, queueId) => {
+      try {
+        await remoteApi.removeQueued(botId, queueId)
+      } catch (cause) {
+        get().pushToast('error', 'Could not remove queued message', remoteErrorMessage(cause))
+      }
+    },
+
+    abortBot: async (botId) => {
+      try {
+        await remoteApi.abort(botId)
+      } catch (cause) {
+        get().pushToast('error', 'Could not stop bot', remoteErrorMessage(cause))
+      }
+    },
+
+    compactBot: async (botId, customInstructions) => {
+      try {
+        await remoteApi.compact(botId, customInstructions)
+        get().pushToast('info', 'Conversation compacted')
+        return true
+      } catch (cause) {
+        get().pushToast('error', 'Could not compact conversation', remoteErrorMessage(cause))
+        return false
+      }
+    },
+
+    setBotModel: async (botId, model) => {
+      try {
+        const detail = await remoteApi.setModel(botId, model)
+        adoptDetail(detail)
+      } catch (cause) {
+        get().pushToast('error', 'Could not change model', remoteErrorMessage(cause))
+      }
+    },
+
+    setBotReasoningEffort: async (botId, effort) => {
+      try {
+        const detail = await remoteApi.setReasoning(botId, effort)
+        adoptDetail(detail)
+      } catch (cause) {
+        get().pushToast('error', 'Could not change reasoning effort', remoteErrorMessage(cause))
+      }
+    },
+
+    setBotShowThinkingAndTools: async (botId, show) => {
+      try {
+        const updated = await remoteApi.updateSettings(botId, { showThinkingAndTools: show })
+        set((state) => ({
+          bots: state.bots.map((bot) => (bot.id === botId ? updated : bot)),
+        }))
+      } catch (cause) {
+        get().pushToast('error', 'Could not update bot settings', remoteErrorMessage(cause))
+      }
+    },
+
+    answerApproval: async (botId, requestId, answer) => {
+      try {
+        await remoteApi.answerApproval(botId, requestId, answer)
+      } catch (cause) {
+        get().pushToast('error', 'Could not send approval response', remoteErrorMessage(cause))
+      }
+    },
+
+    setPendingQuote: (botId, quote) =>
+      set((state) => ({ pendingQuotes: { ...state.pendingQuotes, [botId]: quote } })),
+
+    setDraft: (botId, text) =>
+      set((state) => ({ drafts: { ...state.drafts, [botId]: text } })),
+
+    loadBotAttachments: async (botId) => {
+      try {
+        const result = await remoteApi.listAttachments(botId)
+        set((state) => ({
+          attachmentsByBot: { ...state.attachmentsByBot, [botId]: result.attachments },
+          attachmentsLoadedByBot: { ...state.attachmentsLoadedByBot, [botId]: true },
+        }))
+        return result.attachments
+      } catch (cause) {
+        get().pushToast('error', 'Could not load attachments', remoteErrorMessage(cause))
+        return get().attachmentsByBot[botId] ?? []
+      }
+    },
+
+    deleteBotAttachment: async (botId, attachmentId) => {
+      try {
+        const res = await remoteApi.deleteAttachment(botId, attachmentId)
+        if (res.deleted) {
+          set((state) => ({
+            attachmentsByBot: {
+              ...state.attachmentsByBot,
+              [botId]: (state.attachmentsByBot[botId] ?? []).filter((item) => item.id !== attachmentId),
+            },
+          }))
+        }
+        return res.deleted
+      } catch (cause) {
+        get().pushToast('error', 'Could not delete attachment', remoteErrorMessage(cause))
+        return false
+      }
+    },
+
+    loadBotKnowledge: async (botId) => {
+      try {
+        const items = await remoteApi.listKnowledge(botId)
+        set((state) => ({
+          knowledgeByBot: { ...state.knowledgeByBot, [botId]: items },
+          knowledgeLoadedByBot: { ...state.knowledgeLoadedByBot, [botId]: true },
+        }))
+        return items
+      } catch (cause) {
+        get().pushToast('error', 'Could not load knowledge', remoteErrorMessage(cause))
+        return get().knowledgeByBot[botId] ?? []
+      }
+    },
+
+    saveBotSkill: async (botId, input) => {
+      const saved = await remoteApi.saveSkill(botId, input)
+      set((state) => {
+        const existing = state.knowledgeByBot[botId] ?? []
+        const rest = existing.filter((item) => item.id !== saved.id)
+        return {
+          knowledgeByBot: { ...state.knowledgeByBot, [botId]: [saved, ...rest] },
+          knowledgeLoadedByBot: { ...state.knowledgeLoadedByBot, [botId]: true },
+        }
+      })
+      return saved
+    },
+
+    deleteBotKnowledge: async (botId, id) => {
+      try {
+        const res = await remoteApi.deleteKnowledge(botId, id)
+        if (res.deleted) {
+          set((state) => ({
+            knowledgeByBot: {
+              ...state.knowledgeByBot,
+              [botId]: (state.knowledgeByBot[botId] ?? []).filter((item) => item.id !== id),
+            },
+          }))
+        }
+        return res.deleted
+      } catch (cause) {
+        get().pushToast('error', 'Could not remove knowledge item', remoteErrorMessage(cause))
+        return false
+      }
+    },
+
+    loadBotPins: async (botId) => {
+      try {
+        const pins = await remoteApi.listPinnedMessages(botId)
+        set((state) => ({
+          pinsByBot: { ...state.pinsByBot, [botId]: pins },
+          pinsLoadedByBot: { ...state.pinsLoadedByBot, [botId]: true },
+        }))
+        return pins
+      } catch (cause) {
+        get().pushToast('error', 'Could not load pinned messages', remoteErrorMessage(cause))
+        return get().pinsByBot[botId] ?? []
+      }
+    },
+
+    setMessagePinned: async (botId, messageId, pinned) => {
+      try {
+        const pins = await remoteApi.setMessagePinned(botId, messageId, pinned)
+        set((state) => ({
+          pinsByBot: { ...state.pinsByBot, [botId]: pins },
+          pinsLoadedByBot: { ...state.pinsLoadedByBot, [botId]: true },
+        }))
+        return pins
+      } catch (cause) {
+        get().pushToast('error', pinned ? 'Could not pin message' : 'Could not unpin message', remoteErrorMessage(cause))
+        return null
+      }
+    },
+  }
+
+  return store
+})

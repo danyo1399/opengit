@@ -1,0 +1,370 @@
+/**
+ * Browser-only HTTP JSON + SSE client adapter for the Remote Web Bots interface.
+ * Never imports Electron or desktop preload APIs.
+ */
+import type { AgentApproval, MessageQuote } from '@shared/agentChat'
+import type {
+  BotCompactionResult,
+  BotKnowledgeItem,
+  BotKnowledgeListOptions,
+  BotMessagePin,
+  BotMessageSearchHit,
+  BotSettingsPatch,
+  CreateBotInput,
+  UpdateBotInput,
+} from '@shared/bots'
+import {
+  REMOTE_WEB_CSRF_HEADER,
+  type RemoteWebAttachmentRecord,
+  type RemoteWebBotDetailResponse,
+  type RemoteWebBotListResponse,
+  type RemoteWebBotSummary,
+  type RemoteWebSessionResponse,
+  type RemoteWebSseEventMap,
+  type RemoteWebUploadedAttachment,
+} from '@shared/remoteWeb'
+import type { AiModelRef, AiReasoningEffort } from '@shared/types'
+
+export class RemoteApiError extends Error {
+  override readonly name = 'RemoteApiError'
+  readonly status: number
+  readonly retryAfterSeconds?: number
+
+  constructor(status: number, message: string, retryAfterSeconds?: number) {
+    super(message)
+    this.status = status
+    this.retryAfterSeconds = retryAfterSeconds
+  }
+}
+
+export function remoteErrorMessage(error: unknown): string {
+  if (error instanceof RemoteApiError) return error.message
+  if (error instanceof Error) return error.message
+  return String(error)
+}
+
+type UnauthorizedHandler = () => void
+
+let unauthorizedHandler: UnauthorizedHandler | null = null
+
+export function setUnauthorizedHandler(fn: UnauthorizedHandler | null): void {
+  unauthorizedHandler = fn
+}
+
+async function parseErrorResponse(res: Response): Promise<RemoteApiError> {
+  let message = `Request failed (${res.status})`
+  let retryAfterSeconds: number | undefined
+  const retryHeader = res.headers.get('retry-after')
+  if (retryHeader) {
+    const parsed = Number(retryHeader)
+    if (Number.isFinite(parsed) && parsed > 0) retryAfterSeconds = Math.ceil(parsed)
+  }
+  try {
+    const data = (await res.json()) as { error?: unknown; retryAfterSeconds?: unknown }
+    if (typeof data?.error === 'string' && data.error.trim()) {
+      message = data.error.trim()
+    }
+    if (typeof data?.retryAfterSeconds === 'number' && Number.isFinite(data.retryAfterSeconds)) {
+      retryAfterSeconds = Math.ceil(data.retryAfterSeconds)
+    }
+  } catch {
+    // Fallback to HTTP status message.
+  }
+  return new RemoteApiError(res.status, message, retryAfterSeconds)
+}
+
+async function requestJson<T>(
+  url: string,
+  options: {
+    method?: 'GET' | 'POST' | 'PATCH' | 'DELETE'
+    body?: unknown
+    notifyUnauthorized?: boolean
+  } = {},
+): Promise<T> {
+  const method = options.method ?? 'GET'
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+    [REMOTE_WEB_CSRF_HEADER]: '1',
+  }
+  let body: string | undefined
+  if (options.body !== undefined) {
+    headers['Content-Type'] = 'application/json'
+    body = JSON.stringify(options.body)
+  }
+  const res = await fetch(url, {
+    method,
+    headers,
+    body,
+    credentials: 'same-origin',
+    cache: 'no-store',
+  })
+  if (!res.ok) {
+    const err = await parseErrorResponse(res)
+    if (res.status === 401 && options.notifyUnauthorized !== false) {
+      unauthorizedHandler?.()
+    }
+    throw err
+  }
+  return (await res.json()) as T
+}
+
+export const remoteApi = {
+  getSession(): Promise<RemoteWebSessionResponse> {
+    return requestJson<RemoteWebSessionResponse>('/api/session', { notifyUnauthorized: false })
+  },
+
+  login(apiKey: string): Promise<RemoteWebSessionResponse> {
+    return requestJson<RemoteWebSessionResponse>('/api/auth/login', {
+      method: 'POST',
+      body: { apiKey },
+      notifyUnauthorized: false,
+    })
+  },
+
+  logout(): Promise<{ ok: boolean }> {
+    return requestJson<{ ok: boolean }>('/api/auth/logout', {
+      method: 'POST',
+      notifyUnauthorized: false,
+    })
+  },
+
+  listBots(): Promise<RemoteWebBotListResponse> {
+    return requestJson<RemoteWebBotListResponse>('/api/bots')
+  },
+
+  createBot(input: CreateBotInput): Promise<RemoteWebBotSummary> {
+    return requestJson<RemoteWebBotSummary>('/api/bots', { method: 'POST', body: input })
+  },
+
+  openBot(botId: string): Promise<RemoteWebBotDetailResponse> {
+    return requestJson<RemoteWebBotDetailResponse>(`/api/bots/${encodeURIComponent(botId)}`)
+  },
+
+  updateBot(botId: string, patch: UpdateBotInput): Promise<RemoteWebBotSummary> {
+    return requestJson<RemoteWebBotSummary>(`/api/bots/${encodeURIComponent(botId)}`, {
+      method: 'PATCH',
+      body: patch,
+    })
+  },
+
+  deleteBot(botId: string): Promise<{ ok: boolean }> {
+    return requestJson<{ ok: boolean }>(`/api/bots/${encodeURIComponent(botId)}`, { method: 'DELETE' })
+  },
+
+  setBotPinned(botId: string, pinned: boolean): Promise<RemoteWebBotSummary> {
+    return requestJson<RemoteWebBotSummary>(`/api/bots/${encodeURIComponent(botId)}/pin`, {
+      method: 'POST',
+      body: { pinned },
+    })
+  },
+
+  markRead(botId: string): Promise<{ ok: boolean }> {
+    return requestJson<{ ok: boolean }>(`/api/bots/${encodeURIComponent(botId)}/read`, { method: 'POST' })
+  },
+
+  prompt(
+    botId: string,
+    payload: { text: string; quote?: MessageQuote; uploadIds?: string[] },
+  ): Promise<{ ok: boolean }> {
+    return requestJson<{ ok: boolean }>(`/api/bots/${encodeURIComponent(botId)}/prompt`, {
+      method: 'POST',
+      body: payload,
+    })
+  },
+
+  abort(botId: string): Promise<{ ok: boolean }> {
+    return requestJson<{ ok: boolean }>(`/api/bots/${encodeURIComponent(botId)}/abort`, { method: 'POST' })
+  },
+
+  compact(botId: string, customInstructions?: string): Promise<BotCompactionResult> {
+    return requestJson<BotCompactionResult>(`/api/bots/${encodeURIComponent(botId)}/compact`, {
+      method: 'POST',
+      body: customInstructions ? { customInstructions } : {},
+    })
+  },
+
+  setModel(botId: string, model: AiModelRef | null): Promise<RemoteWebBotDetailResponse> {
+    return requestJson<RemoteWebBotDetailResponse>(`/api/bots/${encodeURIComponent(botId)}/model`, {
+      method: 'POST',
+      body: { model },
+    })
+  },
+
+  setReasoning(botId: string, effort: AiReasoningEffort | null): Promise<RemoteWebBotDetailResponse> {
+    return requestJson<RemoteWebBotDetailResponse>(`/api/bots/${encodeURIComponent(botId)}/reasoning`, {
+      method: 'POST',
+      body: { effort },
+    })
+  },
+
+  updateSettings(botId: string, settings: BotSettingsPatch): Promise<RemoteWebBotSummary> {
+    return requestJson<RemoteWebBotSummary>(`/api/bots/${encodeURIComponent(botId)}/settings`, {
+      method: 'PATCH',
+      body: settings,
+    })
+  },
+
+  answerApproval(botId: string, requestId: string, answer: AgentApproval): Promise<{ ok: boolean }> {
+    return requestJson<{ ok: boolean }>(`/api/bots/${encodeURIComponent(botId)}/answer`, {
+      method: 'POST',
+      body: { requestId, answer },
+    })
+  },
+
+  steerQueued(botId: string, queueId: string): Promise<{ ok: boolean }> {
+    return requestJson<{ ok: boolean }>(
+      `/api/bots/${encodeURIComponent(botId)}/queued/${encodeURIComponent(queueId)}/steer`,
+      { method: 'POST' },
+    )
+  },
+
+  removeQueued(botId: string, queueId: string): Promise<{ ok: boolean }> {
+    return requestJson<{ ok: boolean }>(
+      `/api/bots/${encodeURIComponent(botId)}/queued/${encodeURIComponent(queueId)}`,
+      { method: 'DELETE' },
+    )
+  },
+
+  listAttachments(botId: string): Promise<{ attachments: RemoteWebAttachmentRecord[]; totalSizeBytes: number }> {
+    return requestJson(`/api/bots/${encodeURIComponent(botId)}/attachments`)
+  },
+
+  getAttachment(botId: string, attachmentId: string): Promise<RemoteWebAttachmentRecord> {
+    return requestJson(`/api/bots/${encodeURIComponent(botId)}/attachments/${encodeURIComponent(attachmentId)}`)
+  },
+
+  deleteAttachment(botId: string, attachmentId: string): Promise<{ deleted: boolean }> {
+    return requestJson(`/api/bots/${encodeURIComponent(botId)}/attachments/${encodeURIComponent(attachmentId)}`, {
+      method: 'DELETE',
+    })
+  },
+
+  async uploadAttachment(botId: string, file: File): Promise<RemoteWebUploadedAttachment> {
+    const res = await fetch(`/api/bots/${encodeURIComponent(botId)}/attachments/upload`, {
+      method: 'POST',
+      headers: {
+        [REMOTE_WEB_CSRF_HEADER]: '1',
+        'X-Filename': encodeURIComponent(file.name || 'file'),
+        'Content-Type': file.type || 'application/octet-stream',
+      },
+      body: file,
+      credentials: 'same-origin',
+      cache: 'no-store',
+    })
+    if (!res.ok) {
+      const err = await parseErrorResponse(res)
+      if (res.status === 401) unauthorizedHandler?.()
+      throw err
+    }
+    return (await res.json()) as RemoteWebUploadedAttachment
+  },
+
+  deleteUploadedAttachment(botId: string, uploadId: string): Promise<{ ok: boolean }> {
+    return requestJson(
+      `/api/bots/${encodeURIComponent(botId)}/attachments/upload/${encodeURIComponent(uploadId)}`,
+      { method: 'DELETE' },
+    )
+  },
+
+  async listKnowledge(botId: string, options?: BotKnowledgeListOptions): Promise<BotKnowledgeItem[]> {
+    const params = new URLSearchParams()
+    if (options?.kind) params.set('kind', options.kind)
+    if (options?.query?.trim()) params.set('query', options.query.trim())
+    const qs = params.toString()
+    const res = await requestJson<{ items: BotKnowledgeItem[] }>(
+      `/api/bots/${encodeURIComponent(botId)}/knowledge${qs ? `?${qs}` : ''}`,
+    )
+    return res.items
+  },
+
+  saveSkill(
+    botId: string,
+    input: {
+      id?: number
+      name: string
+      description: string
+      content: string
+      addUploadIds?: string[]
+      removeAttachmentIds?: string[]
+    },
+  ): Promise<BotKnowledgeItem> {
+    return requestJson<BotKnowledgeItem>(`/api/bots/${encodeURIComponent(botId)}/knowledge/skills`, {
+      method: 'POST',
+      body: input,
+    })
+  },
+
+  deleteKnowledge(botId: string, knowledgeId: number): Promise<{ deleted: boolean }> {
+    return requestJson<{ deleted: boolean }>(
+      `/api/bots/${encodeURIComponent(botId)}/knowledge/${encodeURIComponent(String(knowledgeId))}`,
+      { method: 'DELETE' },
+    )
+  },
+
+  async listPinnedMessages(botId: string): Promise<BotMessagePin[]> {
+    const res = await requestJson<{ pins: BotMessagePin[] }>(`/api/bots/${encodeURIComponent(botId)}/pins`)
+    return res.pins
+  },
+
+  async setMessagePinned(botId: string, messageId: number, pinned: boolean): Promise<BotMessagePin[]> {
+    const res = await requestJson<{ pins: BotMessagePin[] }>(`/api/bots/${encodeURIComponent(botId)}/pins`, {
+      method: 'POST',
+      body: { messageId, pinned },
+    })
+    return res.pins
+  },
+
+  async searchMessages(botId: string, query: string, limit = 50): Promise<BotMessageSearchHit[]> {
+    const params = new URLSearchParams({ q: query, limit: String(limit) })
+    const res = await requestJson<{ hits: BotMessageSearchHit[] }>(
+      `/api/bots/${encodeURIComponent(botId)}/messages/search?${params.toString()}`,
+    )
+    return res.hits
+  },
+}
+
+export interface EventStreamHandlers {
+  onOpen: (isReconnect: boolean) => void
+  onError: () => void
+  onEvent: <K extends keyof RemoteWebSseEventMap>(name: K, payload: RemoteWebSseEventMap[K]) => void
+}
+
+const SSE_EVENTS: ReadonlyArray<keyof RemoteWebSseEventMap> = [
+  'bots:list',
+  'bots:event',
+  'bots:attachments',
+  'bots:knowledge',
+  'bots:pins',
+  'mcp:changed',
+]
+
+/** Connect to `/api/events` with cookie auth and automatic reconnect detection. */
+export function openRemoteEventStream(handlers: EventStreamHandlers): () => void {
+  const source = new EventSource('/api/events', { withCredentials: true })
+  let openedOnce = false
+
+  source.onopen = () => {
+    const isReconnect = openedOnce
+    openedOnce = true
+    handlers.onOpen(isReconnect)
+  }
+
+  source.onerror = () => {
+    handlers.onError()
+  }
+
+  for (const name of SSE_EVENTS) {
+    source.addEventListener(name, (event) => {
+      try {
+        const parsed = JSON.parse((event as MessageEvent<string>).data) as RemoteWebSseEventMap[typeof name]
+        handlers.onEvent(name, parsed)
+      } catch {
+        // Ignore malformed event frame.
+      }
+    })
+  }
+
+  return () => {
+    source.close()
+  }
+}

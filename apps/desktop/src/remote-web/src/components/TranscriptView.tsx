@@ -1,0 +1,769 @@
+/**
+ * Shared transcript item renderers for the Remote Web Bots client:
+ * avatars (CSP-safe data-avatar-tone), message bubbles, quote replies,
+ * attachment chips/images, thinking traces, collapsible tools, inline
+ * approval controls, copy buttons, and elapsed activity timers.
+ */
+import { memo, useEffect, useRef, useState } from 'react'
+import {
+  Check,
+  ChevronRight,
+  CircleAlert,
+  CircleHelp,
+  Copy,
+  FileText,
+  Info,
+  LoaderCircle,
+  Maximize2,
+  Pin,
+  PinOff,
+  Reply,
+  Wrench,
+  X,
+} from 'lucide-react'
+import {
+  formatElapsed,
+  toolCallDisplayText,
+  toolCallSectionLabel,
+  toolSummaryPreview,
+  type AgentApproval,
+  type AgentApprovalState,
+  type AgentAttachmentInfo,
+  type AgentTranscript,
+  type AgentTranscriptItem,
+  type MessageQuote,
+} from '@shared/agentChat'
+import {
+  botInitials,
+  formatBotMessageTime,
+  formatPinAttributionLabel,
+  makeQuoteExcerpt,
+  type BotMessagePin,
+} from '@shared/bots'
+import {
+  botAvatarToneIndex,
+  remoteWebAttachmentContentUrl,
+  type RemoteWebBotSummary,
+} from '@shared/remoteWeb'
+import { cx } from '@renderer/util/cx'
+import { MarkdownContent } from './MarkdownContent'
+
+export interface RemoteImagePreviewItem {
+  key: string
+  name: string
+  src: string
+  downloadUrl?: string
+  detail?: string
+}
+
+export function BotAvatar({
+  bot,
+  size = 'md',
+}: {
+  bot: Pick<RemoteWebBotSummary, 'id' | 'name' | 'busy' | 'waitingApproval'>
+  size?: 'sm' | 'md' | 'lg'
+}) {
+  return (
+    <span
+      className={cx('rw-avatar', `rw-avatar--${size}`)}
+      data-avatar-tone={String(botAvatarToneIndex(bot.id))}
+      aria-hidden
+    >
+      <span className="rw-avatar__initials">{botInitials(bot.name)}</span>
+      {bot.busy && (
+        <span className="rw-avatar__status rw-avatar__status--busy" data-testid="bot-working-indicator">
+          <LoaderCircle className="rw-spin" />
+        </span>
+      )}
+      {!bot.busy && bot.waitingApproval && (
+        <span className="rw-avatar__status rw-avatar__status--waiting" data-testid="bot-waiting-indicator" />
+      )}
+    </span>
+  )
+}
+
+export function parseNumericMessageId(id: string | undefined): number | null {
+  if (!id) return null
+  const num = Number(id)
+  return Number.isInteger(num) && num > 0 ? num : null
+}
+
+/** Split an excerpt into plain and matched segments for search highlighting. */
+export function highlightSearchExcerpt(
+  excerpt: string,
+  query: string,
+): Array<{ text: string; match: boolean }> {
+  if (!excerpt) return []
+  const tokens: string[] = []
+  const tokenPattern = /"([^"]+)"|(\S+)/g
+  let m: RegExpExecArray | null
+  while ((m = tokenPattern.exec(query)) !== null) {
+    const raw = (m[1] ?? m[2] ?? '').trim()
+    if (!raw || !/[\p{L}\p{N}]/u.test(raw)) continue
+    tokens.push(raw)
+  }
+  if (tokens.length === 0) return [{ text: excerpt, match: false }]
+  const unique = [...new Set(tokens)].sort((a, b) => b.length - a.length)
+  const escaped = unique.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+  const regex = new RegExp(`(${escaped.join('|')})`, 'gi')
+  const parts: Array<{ text: string; match: boolean }> = []
+  let lastIndex = 0
+  let hit: RegExpExecArray | null
+  while ((hit = regex.exec(excerpt)) !== null) {
+    if (hit.index > lastIndex) parts.push({ text: excerpt.slice(lastIndex, hit.index), match: false })
+    if (hit[0]) parts.push({ text: hit[0], match: true })
+    lastIndex = regex.lastIndex
+  }
+  if (lastIndex < excerpt.length) parts.push({ text: excerpt.slice(lastIndex), match: false })
+  return parts.length > 0 ? parts : [{ text: excerpt, match: false }]
+}
+
+export function ElapsedTimer({ since, baseMs = 0 }: { since?: number; baseMs?: number }) {
+  const fallback = useRef(Date.now())
+  const start = since ?? fallback.current
+  const [now, setNow] = useState(() => Date.now())
+  const elapsed = baseMs + Math.max(0, now - start)
+  const subMinute = elapsed < 60_000
+
+  useEffect(() => {
+    setNow(Date.now())
+    const id = window.setInterval(() => setNow(Date.now()), subMinute ? 100 : 1_000)
+    return () => window.clearInterval(id)
+  }, [start, subMinute])
+
+  return (
+    <span className="rw-timer" aria-live="off">
+      {formatElapsed(elapsed)}
+    </span>
+  )
+}
+
+export function activeTranscriptStatus(
+  transcript: AgentTranscript | null,
+  options?: { hideThinkingAndTools?: boolean },
+): { label: string; since?: number } | null {
+  if (!transcript?.busy) return null
+  const items = transcript.items
+  const waitingApproval = items.some(
+    (item) =>
+      (item.kind === 'approval' && item.answer === 'pending') ||
+      (item.kind === 'tool' && item.approval?.answer === 'pending'),
+  )
+  if (waitingApproval) return null
+  if (options?.hideThinkingAndTools) {
+    return { label: 'Working…', since: transcript.activityStartedAt }
+  }
+  if (items.some((item) => item.kind === 'tool' && item.status === 'running')) return null
+  const last = items.at(-1)
+  if (last?.kind === 'assistant' && last.streaming) {
+    if (last.thinkingActive) return null
+    if (last.preparingTool) return { label: 'Preparing tool call…', since: transcript.activityStartedAt }
+    if (last.text) return { label: 'Working…', since: transcript.activityStartedAt }
+  }
+  return { label: 'Thinking…', since: transcript.activityStartedAt }
+}
+
+function CopyButton({ text, testId = 'bot-copy-btn' }: { text: string; testId?: string }) {
+  const [copied, setCopied] = useState(false)
+  const timer = useRef<number | null>(null)
+  useEffect(
+    () => () => {
+      if (timer.current !== null) window.clearTimeout(timer.current)
+    },
+    [],
+  )
+  return (
+    <button
+      type="button"
+      className={cx('rw-action-btn', copied && 'rw-action-btn--active')}
+      aria-label={copied ? 'Copied' : 'Copy message'}
+      data-testid={testId}
+      onClick={(event) => {
+        event.stopPropagation()
+        void navigator.clipboard.writeText(text).then(
+          () => {
+            setCopied(true)
+            if (timer.current !== null) window.clearTimeout(timer.current)
+            timer.current = window.setTimeout(() => setCopied(false), 1500)
+          },
+          () => undefined,
+        )
+      }}
+    >
+      {copied ? <Check className="rw-icon" aria-hidden /> : <Copy className="rw-icon" aria-hidden />}
+    </button>
+  )
+}
+
+export function MessageAttachments({
+  botId,
+  items,
+  liveAttachmentIds,
+  onPreviewImage,
+  onInspectAttachment,
+}: {
+  botId: string
+  items: AgentAttachmentInfo[]
+  liveAttachmentIds?: ReadonlySet<string>
+  onPreviewImage?: (items: RemoteImagePreviewItem[], index: number) => void
+  onInspectAttachment?: (attachmentId: string) => void
+}) {
+  const isDeleted = (item: AgentAttachmentInfo) =>
+    Boolean(item.attachmentId && liveAttachmentIds !== undefined && !liveAttachmentIds.has(item.attachmentId))
+
+  const previewItems: RemoteImagePreviewItem[] = []
+  const previewIndexByItemIndex = new Map<number, number>()
+  items.forEach((item, index) => {
+    const src =
+      item.image ??
+      (item.attachmentId && item.attachmentKind === 'image'
+        ? remoteWebAttachmentContentUrl(botId, item.attachmentId)
+        : undefined)
+    if (!item.kind && src && !isDeleted(item)) {
+      previewIndexByItemIndex.set(index, previewItems.length)
+      previewItems.push({
+        key: `${index}:${item.attachmentId ?? item.name}`,
+        name: item.name,
+        src,
+        downloadUrl: item.attachmentId ? remoteWebAttachmentContentUrl(botId, item.attachmentId, true) : undefined,
+        detail: item.detail,
+      })
+    }
+  })
+
+  return (
+    <div className="rw-attachments">
+      {items.map((item, index) => {
+        if (isDeleted(item)) {
+          return (
+            <span
+              key={index}
+              className="rw-chip rw-chip--deleted"
+              data-testid="chat-attachment-deleted"
+              data-attachment-id={item.attachmentId}
+            >
+              <FileText className="rw-icon" aria-hidden />
+              <span className="rw-chip__name">{item.name}</span>
+              <span className="rw-chip__tag">deleted</span>
+            </span>
+          )
+        }
+        const previewIdx = previewIndexByItemIndex.get(index)
+        if (previewIdx !== undefined) {
+          const preview = previewItems[previewIdx]
+          return (
+            <button
+              key={index}
+              type="button"
+              className="rw-att-img-btn"
+              aria-label={`Preview ${item.name}`}
+              data-testid="chat-message-image-preview"
+              onClick={() => onPreviewImage?.(previewItems, previewIdx)}
+            >
+              <img className="rw-att-img" src={preview.src} alt={item.name} />
+              <span className="rw-att-img-badge" aria-hidden>
+                <Maximize2 className="rw-icon" />
+              </span>
+            </button>
+          )
+        }
+        if (item.attachmentId && onInspectAttachment) {
+          return (
+            <button
+              key={index}
+              type="button"
+              className="rw-chip rw-chip--button"
+              data-testid="chat-attachment-chip"
+              data-attachment-id={item.attachmentId}
+              onClick={() => onInspectAttachment(item.attachmentId!)}
+            >
+              <FileText className="rw-icon" aria-hidden />
+              <span className="rw-chip__name">{item.name}</span>
+            </button>
+          )
+        }
+        return (
+          <span key={index} className="rw-chip">
+            <FileText className="rw-icon" aria-hidden />
+            <span className="rw-chip__name">{item.name}</span>
+          </span>
+        )
+      })}
+    </div>
+  )
+}
+
+const ANSWERED_LABEL: Record<AgentApprovalState, string> = { pending: '', allowed: 'allowed', denied: 'denied' }
+
+function ApprovalActions({
+  requestId,
+  tool,
+  allowAlways = true,
+  actorLabel,
+  onAnswer,
+}: {
+  requestId: string
+  tool: string
+  allowAlways?: boolean
+  actorLabel: string
+  onAnswer: (requestId: string, answer: AgentApproval) => Promise<void>
+}) {
+  return (
+    <div className="rw-approval-actions" data-testid="bot-approval">
+      <span className="rw-approval-ask">Allow {actorLabel} to run this?</span>
+      <div className="rw-approval-btns">
+        <button
+          type="button"
+          className="rw-btn rw-btn--primary rw-btn--sm"
+          data-testid="bot-allow"
+          onClick={() => void onAnswer(requestId, 'once')}
+        >
+          <Check className="rw-icon" aria-hidden />
+          Allow
+        </button>
+        {allowAlways && (
+          <button
+            type="button"
+            className="rw-btn rw-btn--sm"
+            data-testid="bot-allow-always"
+            onClick={() => void onAnswer(requestId, 'always')}
+          >
+            Always allow {tool}
+          </button>
+        )}
+        <button
+          type="button"
+          className="rw-btn rw-btn--ghost rw-btn--sm"
+          data-testid="bot-deny"
+          onClick={() => void onAnswer(requestId, 'deny')}
+        >
+          <X className="rw-icon" aria-hidden />
+          Deny
+        </button>
+      </div>
+    </div>
+  )
+}
+
+function ThinkingBlock({ item }: { item: Extract<AgentTranscriptItem, { kind: 'assistant' }> }) {
+  return (
+    <details className={cx('rw-thinking', item.thinkingActive && 'rw-thinking--active')} data-testid="bot-thinking">
+      <summary className="rw-thinking__head">
+        <ChevronRight className="rw-chevron" aria-hidden />
+        {item.thinkingActive && <LoaderCircle className="rw-icon rw-spin" aria-hidden />}
+        <span>{item.thinkingActive ? 'Thinking…' : 'Thinking'}</span>
+        {item.thinkingActive ? (
+          <ElapsedTimer since={item.thinkingStartedAt} baseMs={item.thinkingDurationMs} />
+        ) : (
+          item.thinkingDurationMs !== undefined && (
+            <span className="rw-timer">{formatElapsed(item.thinkingDurationMs)}</span>
+          )
+        )}
+      </summary>
+      {item.thinking && <div className="rw-thinking__body selectable">{item.thinking}</div>}
+    </details>
+  )
+}
+
+function ToolRow({
+  item,
+  botName,
+  onAnswer,
+}: {
+  item: Extract<AgentTranscriptItem, { kind: 'tool' }>
+  botName: string
+  onAnswer: (requestId: string, answer: AgentApproval) => Promise<void>
+}) {
+  const [open, setOpen] = useState(false)
+  const waiting = item.approval?.answer === 'pending'
+  const running = item.status === 'running' && !waiting
+  const Icon = waiting ? CircleHelp : running ? LoaderCircle : item.status === 'error' ? CircleAlert : Wrench
+  const fullCall = toolCallDisplayText(item)
+  const headerSummary = toolSummaryPreview(item.summary)
+  const showCall = Boolean(fullCall) && (open || waiting)
+
+  return (
+    <div
+      className={cx('rw-tool', `rw-tool--${item.status}`, waiting && 'rw-tool--waiting')}
+      data-testid="bot-tool"
+    >
+      <button type="button" className="rw-tool__head" aria-expanded={open} onClick={() => setOpen(!open)}>
+        <ChevronRight className={cx('rw-chevron', open && 'rw-chevron--open')} aria-hidden />
+        <Icon className={cx('rw-icon', running && 'rw-spin')} aria-hidden />
+        <span className="rw-tool__name">{item.name}</span>
+        <span className="rw-tool__summary">{headerSummary}</span>
+        {item.approval && !waiting && (
+          <span className={cx('rw-tool__answer', `rw-tool__answer--${item.approval.answer}`)}>
+            {ANSWERED_LABEL[item.approval.answer]}
+          </span>
+        )}
+        {running ? (
+          <ElapsedTimer since={item.startedAt} />
+        ) : (
+          !waiting && item.durationMs !== undefined && <span className="rw-timer">{formatElapsed(item.durationMs)}</span>
+        )}
+      </button>
+      {showCall && (
+        <div className="rw-tool__section">
+          <div className="rw-tool__label">{toolCallSectionLabel(item.name)}</div>
+          <pre className="rw-tool__pre selectable">{fullCall}</pre>
+        </div>
+      )}
+      {waiting && item.approval && (
+        <ApprovalActions
+          requestId={item.approval.requestId}
+          tool={item.name}
+          allowAlways={item.approval.allowAlways}
+          actorLabel={botName}
+          onAnswer={onAnswer}
+        />
+      )}
+      {open && item.output && (
+        <div className="rw-tool__section">
+          <div className="rw-tool__label">Output</div>
+          <pre className="rw-tool__pre selectable">{item.output}</pre>
+        </div>
+      )}
+    </div>
+  )
+}
+
+function ApprovalRow({
+  item,
+  botName,
+  onAnswer,
+}: {
+  item: Extract<AgentTranscriptItem, { kind: 'approval' }>
+  botName: string
+  onAnswer: (requestId: string, answer: AgentApproval) => Promise<void>
+}) {
+  const [open, setOpen] = useState(false)
+  const pending = item.answer === 'pending'
+  const fullCall = toolCallDisplayText(item)
+  const headerSummary = toolSummaryPreview(item.summary)
+
+  return (
+    <div className={cx('rw-tool', pending && 'rw-tool--waiting')} data-testid="bot-tool">
+      <button type="button" className="rw-tool__head" aria-expanded={open} onClick={() => setOpen(!open)}>
+        <ChevronRight className={cx('rw-chevron', open && 'rw-chevron--open')} aria-hidden />
+        <CircleHelp className="rw-icon" aria-hidden />
+        <span className="rw-tool__name">{item.tool}</span>
+        <span className="rw-tool__summary">{headerSummary}</span>
+        {!pending && (
+          <span className={cx('rw-tool__answer', `rw-tool__answer--${item.answer}`)}>{ANSWERED_LABEL[item.answer]}</span>
+        )}
+      </button>
+      {(open || pending) && fullCall && (
+        <div className="rw-tool__section">
+          <div className="rw-tool__label">{toolCallSectionLabel(item.tool)}</div>
+          <pre className="rw-tool__pre selectable">{fullCall}</pre>
+        </div>
+      )}
+      {pending && (
+        <ApprovalActions
+          requestId={item.requestId}
+          tool={item.tool}
+          allowAlways={item.allowAlways}
+          actorLabel={botName}
+          onAnswer={onAnswer}
+        />
+      )}
+    </div>
+  )
+}
+
+function QuoteBlock({
+  quote,
+  botName,
+  onJump,
+}: {
+  quote: MessageQuote
+  botName: string
+  onJump: (messageId: string) => void
+}) {
+  return (
+    <button
+      type="button"
+      className="rw-quote-block"
+      data-testid="bot-message-quote"
+      data-quote-message-id={quote.messageId}
+      onClick={() => onJump(quote.messageId)}
+    >
+      <span className="rw-quote-block__author">{quote.author === 'user' ? 'You' : botName}</span>
+      <span className="rw-quote-block__excerpt">{quote.excerpt}</span>
+    </button>
+  )
+}
+
+export const TranscriptBubble = memo(function TranscriptBubble({
+  item,
+  showThinking,
+  botId,
+  botName,
+  originBotName,
+  pin,
+  highlighted,
+  liveAttachmentIds,
+  onTogglePin,
+  onQuote,
+  onJumpToMessage,
+  onAnswerApproval,
+  onPreviewImage,
+  onInspectAttachment,
+}: {
+  item: AgentTranscriptItem
+  showThinking: boolean
+  botId: string
+  botName: string
+  originBotName?: string
+  pin?: BotMessagePin
+  highlighted: boolean
+  liveAttachmentIds?: ReadonlySet<string>
+  onTogglePin: (messageId: number, pinned: boolean) => void
+  onQuote: (quote: MessageQuote) => void
+  onJumpToMessage: (messageId: string) => void
+  onAnswerApproval: (requestId: string, answer: AgentApproval) => Promise<void>
+  onPreviewImage: (items: RemoteImagePreviewItem[], index: number) => void
+  onInspectAttachment: (attachmentId: string) => void
+}) {
+  const pinLabel = pin ? formatPinAttributionLabel(pin.pinnedBy) : null
+  const isPinned = Boolean(pin)
+
+  switch (item.kind) {
+    case 'user': {
+      if (item.origin?.kind === 'system') {
+        const label = item.origin.label?.trim()
+        return (
+          <div
+            className={cx('rw-msg-row rw-msg-row--system', highlighted && 'rw-msg-row--highlight')}
+            data-testid="bot-message-system"
+            data-message-id={item.id ?? ''}
+          >
+            <div className="rw-bubble rw-bubble--system selectable">
+              <div className="rw-origin-head">
+                <Info className="rw-icon" aria-hidden />
+                <span>{label ? `System · ${label}` : 'System'}</span>
+              </div>
+              {item.attachments?.length ? (
+                <MessageAttachments
+                  botId={botId}
+                  items={item.attachments}
+                  liveAttachmentIds={liveAttachmentIds}
+                  onPreviewImage={onPreviewImage}
+                  onInspectAttachment={onInspectAttachment}
+                />
+              ) : null}
+              {item.text && <div className="rw-bubble__text">{item.text}</div>}
+              {item.at !== undefined && (
+                <div className="rw-bubble__meta">
+                  <time>{formatBotMessageTime(item.at)}</time>
+                </div>
+              )}
+            </div>
+          </div>
+        )
+      }
+
+      const botOrigin = item.origin?.kind === 'bot' ? item.origin : null
+      const isFromBot = botOrigin !== null
+      const senderName = botOrigin ? (originBotName ?? botOrigin.botName ?? botOrigin.botId) : 'You'
+      const numericId = parseNumericMessageId(item.id)
+      const canQuote = Boolean(item.id && item.text.trim())
+      const canPin = Boolean(numericId)
+
+      return (
+        <div
+          className={cx(
+            'rw-msg-row',
+            isFromBot ? 'rw-msg-row--bot-origin' : 'rw-msg-row--user',
+            highlighted && 'rw-msg-row--highlight',
+          )}
+          data-testid="bot-message-user"
+          data-origin={isFromBot ? 'bot' : 'user'}
+          data-message-id={item.id ?? ''}
+          data-pinned={isPinned ? 'true' : 'false'}
+        >
+          {isFromBot && item.origin?.kind === 'bot' && (
+            <BotAvatar bot={{ id: item.origin.botId, name: senderName, busy: false, waitingApproval: false }} size="sm" />
+          )}
+          <div
+            className={cx(
+              'rw-bubble selectable',
+              isFromBot ? 'rw-bubble--bot-origin' : 'rw-bubble--user',
+              isPinned && 'rw-bubble--pinned',
+            )}
+          >
+            {isFromBot && (
+              <div className="rw-origin-head">
+                <span>from {senderName}</span>
+                {item.chain && <span className="rw-origin-hop">hop {item.chain.hops}</span>}
+              </div>
+            )}
+            {item.quote && <QuoteBlock quote={item.quote} botName={botName} onJump={onJumpToMessage} />}
+            {item.attachments?.length ? (
+              <MessageAttachments
+                botId={botId}
+                items={item.attachments}
+                liveAttachmentIds={liveAttachmentIds}
+                onPreviewImage={onPreviewImage}
+                onInspectAttachment={onInspectAttachment}
+              />
+            ) : null}
+            {item.text && <div className="rw-bubble__text">{item.text}</div>}
+            <div className="rw-bubble__footer">
+              <div className="rw-bubble__meta">
+                {pinLabel && pin && (
+                  <span
+                    className="rw-pin-badge"
+                    title={pinLabel}
+                    aria-label={pinLabel}
+                    data-testid="bot-message-pinned-indicator"
+                    data-pinned-by-kind={pin.pinnedBy.kind}
+                  >
+                    <Pin className="rw-icon-xs" aria-hidden />
+                  </span>
+                )}
+                {item.at !== undefined && <time>{formatBotMessageTime(item.at)}</time>}
+              </div>
+              {(canPin || canQuote || item.text.trim()) && (
+                <div className="rw-bubble__actions">
+                  {canPin && numericId !== null && (
+                    <button
+                      type="button"
+                      className={cx('rw-action-btn', isPinned && 'rw-action-btn--active')}
+                      aria-label={isPinned ? 'Unpin message' : 'Pin message'}
+                      data-testid="bot-pin-btn"
+                      data-pinned={isPinned ? 'true' : 'false'}
+                      onClick={() => onTogglePin(numericId, !isPinned)}
+                    >
+                      {isPinned ? <PinOff className="rw-icon" aria-hidden /> : <Pin className="rw-icon" aria-hidden />}
+                    </button>
+                  )}
+                  {canQuote && (
+                    <button
+                      type="button"
+                      className="rw-action-btn"
+                      aria-label="Quote message"
+                      data-testid="bot-quote-btn"
+                      onClick={() =>
+                        onQuote({
+                          messageId: item.id!,
+                          author: 'user',
+                          excerpt: makeQuoteExcerpt(item.text),
+                        })
+                      }
+                    >
+                      <Reply className="rw-icon" aria-hidden />
+                    </button>
+                  )}
+                  {item.text.trim() && <CopyButton text={item.text} />}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )
+    }
+
+    case 'assistant': {
+      const numericId = !item.streaming ? parseNumericMessageId(item.id) : null
+      const canQuote = Boolean(!item.streaming && item.id && item.text.trim())
+      const canPin = Boolean(!item.streaming && numericId && (item.text.trim() || item.error))
+      return (
+        <div
+          className={cx('rw-msg-row rw-msg-row--bot', highlighted && 'rw-msg-row--highlight')}
+          data-testid="bot-message-assistant"
+          data-message-id={item.id ?? ''}
+          data-pinned={isPinned ? 'true' : 'false'}
+        >
+          <BotAvatar bot={{ id: botId, name: botName, busy: false, waitingApproval: false }} size="sm" />
+          <div className={cx('rw-bubble rw-bubble--bot selectable', isPinned && 'rw-bubble--pinned')}>
+            {showThinking && <ThinkingBlock item={item} />}
+            {item.text && <MarkdownContent source={item.text} />}
+            {item.error && <div className="rw-bubble__error selectable">{item.error}</div>}
+            {!item.streaming && (
+              <div className="rw-bubble__footer">
+                <div className="rw-bubble__meta">
+                  {pinLabel && pin && (
+                    <span
+                      className="rw-pin-badge"
+                      title={pinLabel}
+                      aria-label={pinLabel}
+                      data-testid="bot-message-pinned-indicator"
+                      data-pinned-by-kind={pin.pinnedBy.kind}
+                    >
+                      <Pin className="rw-icon-xs" aria-hidden />
+                    </span>
+                  )}
+                  {item.at !== undefined && <time>{formatBotMessageTime(item.at)}</time>}
+                </div>
+                {(canPin || canQuote || item.text.trim()) && (
+                  <div className="rw-bubble__actions">
+                    {canPin && numericId !== null && (
+                      <button
+                        type="button"
+                        className={cx('rw-action-btn', isPinned && 'rw-action-btn--active')}
+                        aria-label={isPinned ? 'Unpin message' : 'Pin message'}
+                        data-testid="bot-pin-btn"
+                        data-pinned={isPinned ? 'true' : 'false'}
+                        onClick={() => onTogglePin(numericId, !isPinned)}
+                      >
+                        {isPinned ? (
+                          <PinOff className="rw-icon" aria-hidden />
+                        ) : (
+                          <Pin className="rw-icon" aria-hidden />
+                        )}
+                      </button>
+                    )}
+                    {canQuote && (
+                      <button
+                        type="button"
+                        className="rw-action-btn"
+                        aria-label="Quote message"
+                        data-testid="bot-quote-btn"
+                        onClick={() =>
+                          onQuote({
+                            messageId: item.id!,
+                            author: 'bot',
+                            excerpt: makeQuoteExcerpt(item.text),
+                          })
+                        }
+                      >
+                        <Reply className="rw-icon" aria-hidden />
+                      </button>
+                    )}
+                    {item.text.trim() && <CopyButton text={item.text} />}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      )
+    }
+
+    case 'tool':
+      return <ToolRow item={item} botName={botName} onAnswer={onAnswerApproval} />
+    case 'approval':
+      return <ApprovalRow item={item} botName={botName} onAnswer={onAnswerApproval} />
+    case 'notice':
+      return (
+        <div
+          className={cx('rw-notice', item.tone === 'error' && 'rw-notice--error')}
+          data-testid="bot-notice"
+        >
+          {item.text}
+        </div>
+      )
+  }
+})
+
+export function TranscriptActivityRow({ label, since }: { label: string; since?: number }) {
+  return (
+    <div className="rw-activity" role="status" data-testid="bot-activity">
+      <LoaderCircle className="rw-icon rw-spin" aria-hidden />
+      <span>{label}</span>
+      <ElapsedTimer since={since} />
+    </div>
+  )
+}

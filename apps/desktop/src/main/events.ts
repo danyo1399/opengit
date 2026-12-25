@@ -1516,6 +1516,7 @@ export const RENDERER_EVENT_BRIDGE = {
   'secrets.changed': 'secrets:changed',
   'mcp.changed': 'mcp:changed',
   'liveServer.changed': 'liveServer:changed',
+  'remoteWeb.status': 'remoteWeb:status',
   'update.state': 'update:state',
   'agent.status': 'agent:status',
   'cliAgent.events': 'events:batch',

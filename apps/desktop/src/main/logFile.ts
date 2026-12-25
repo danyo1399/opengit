@@ -54,8 +54,8 @@ const SECRET_TEXT: readonly [RegExp, string][] = [
   [/\b(Basic)\s+(?=[A-Za-z0-9+/]*[0-9+/=])[A-Za-z0-9+/]{12,}={0,2}/g, '$1 [redacted]'],
   // token=, key=, password=... in query strings and key=value text
   [/([?&;\s](?:access_token|refresh_token|private_token|token|key|api_key|apikey|password|secret|client_secret|sig|signature)=)[^&\s"']+/gi, '$1[redacted]'],
-  // Well-known token shapes: GitHub, GitLab, Anthropic, OpenAI, Slack, Atlassian.
-  [/\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|sk-ant-[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9_-]{20,}|xox[abpr]-[A-Za-z0-9-]{10,}|ATATT[A-Za-z0-9_=-]{20,})\b/g, '[redacted]'],
+  // Well-known token shapes: GitHub, GitLab, Anthropic, OpenAI, Slack, Atlassian, OpenGit remote API key.
+  [/\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|sk-ant-[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9_-]{20,}|xox[abpr]-[A-Za-z0-9-]{10,}|ATATT[A-Za-z0-9_=-]{20,}|ogk_[A-Za-z0-9_-]{32,})\b/g, '[redacted]'],
   // password=... in git credential protocol text
   [/^(password=).*$/gim, '$1[redacted]'],
 ]

@@ -1,0 +1,1834 @@
+/**
+ * Mobile-first Remote Web interface for OpenGit AI Bots.
+ * Supports API-key cookie login, responsive list ↔ chat navigation (split pane
+ * on wide screens, full-screen stack on mobile), deep-linkable `/b/:botId`
+ * routes, live SSE updates, attachments, knowledge, message pinning, and search.
+ */
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type ClipboardEvent,
+  type DragEvent,
+  type FormEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from 'react'
+import {
+  AlertTriangle,
+  ArrowDown,
+  ArrowLeft,
+  BookOpen,
+  BotMessageSquare,
+  Camera,
+  CheckCheck,
+  ChevronDown,
+  Clock,
+  CornerDownRight,
+  EllipsisVertical,
+  Eye,
+  EyeOff,
+  FileText,
+  KeyRound,
+  LoaderCircle,
+  LogOut,
+  Minimize2,
+  Moon,
+  Paperclip,
+  Pencil,
+  Pin,
+  PinOff,
+  Plus,
+  Search,
+  Send,
+  Square,
+  Sun,
+  Trash2,
+  WifiOff,
+  X,
+} from 'lucide-react'
+import {
+  formatSessionRelativeTime,
+  transcriptItemKey,
+  visibleBotTranscriptItems,
+  type AgentModelInfo,
+  type AgentTranscriptItem,
+  type BotTranscriptProjection,
+  type MessageQuote,
+} from '@shared/agentChat'
+import {
+  formatBotMessageTime,
+  formatPinAttributionLabel,
+  type BotKnowledgeItem,
+  type BotMessagePin,
+  type BotMessageSearchHit,
+} from '@shared/bots'
+import type {
+  RemoteWebAttachmentRecord,
+  RemoteWebBotSummary,
+  RemoteWebUploadedAttachment,
+} from '@shared/remoteWeb'
+import {
+  AI_REASONING_EFFORT_LABELS,
+  clampReasoningEffort,
+  modelReasoningLevels,
+  modelRefKey,
+  parseModelRefKey,
+  validReasoningEffort,
+} from '@shared/settings'
+import { ChatComposerGhost } from '@renderer/components/chat/ChatComposerGhost'
+import { useMessageHistoryRecall } from '@renderer/components/chat/useMessageHistoryRecall'
+import { useTranscriptAutoScroll, type AutoScrollSnapshot } from '@renderer/components/chat/useTranscriptAutoScroll'
+import { cx } from '@renderer/util/cx'
+import { remoteApi, remoteErrorMessage } from './api'
+import { AttachmentsSubView } from './components/AttachmentsSubView'
+import { BotFormDialog, CompactDialog, ConfirmDialog, ImageLightbox } from './components/Dialogs'
+import { KnowledgeSubView } from './components/KnowledgeSubView'
+import {
+  BotAvatar,
+  MessageAttachments,
+  TranscriptActivityRow,
+  TranscriptBubble,
+  activeTranscriptStatus,
+  highlightSearchExcerpt,
+  parseNumericMessageId,
+  type RemoteImagePreviewItem,
+} from './components/TranscriptView'
+import { applyDocumentTheme, resolveEffectiveTheme, useRemoteBots } from './store'
+
+const EMPTY_PINS: BotMessagePin[] = []
+const EMPTY_PROJECTION: BotTranscriptProjection = { entries: [], hiddenCount: 0 }
+const SEARCH_DEBOUNCE_MS = 200
+
+interface PendingUpload {
+  upload: RemoteWebUploadedAttachment
+  previewUrl?: string
+}
+
+interface ConfirmState {
+  title: string
+  description: string
+  confirmLabel: string
+  onConfirm: () => Promise<void> | void
+}
+
+function LoginScreen() {
+  const apiKeyConfigured = useRemoteBots((state) => state.apiKeyConfigured)
+  const sessionNotice = useRemoteBots((state) => state.sessionNotice)
+  const login = useRemoteBots((state) => state.login)
+
+  const [apiKey, setApiKey] = useState('')
+  const [showKey, setShowKey] = useState(false)
+  const [submitting, setSubmitting] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [retryCountdown, setRetryCountdown] = useState(0)
+
+  useEffect(() => {
+    if (retryCountdown <= 0) return
+    const timer = window.setInterval(() => {
+      setRetryCountdown((prev) => (prev <= 1 ? 0 : prev - 1))
+    }, 1000)
+    return () => window.clearInterval(timer)
+  }, [retryCountdown])
+
+  const handleSubmit = async (event: FormEvent) => {
+    event.preventDefault()
+    const trimmed = apiKey.trim()
+    if (!trimmed) {
+      setError('Enter your Remote Access API key.')
+      return
+    }
+    setSubmitting(true)
+    setError(null)
+    const result = await login(trimmed)
+    setSubmitting(false)
+    if (!result.ok) {
+      setError(result.error ?? 'Sign in failed.')
+      if (result.retryAfterSeconds && result.retryAfterSeconds > 0) {
+        setRetryCountdown(result.retryAfterSeconds)
+      }
+      return
+    }
+    setApiKey('')
+  }
+
+  return (
+    <main className="rw-login" data-testid="remote-login-screen">
+      <form className="rw-login__card" onSubmit={(e) => void handleSubmit(e)}>
+        <div className="rw-login__brand">
+          <span className="rw-login__logo" aria-hidden>
+            <BotMessageSquare className="rw-icon-lg" />
+          </span>
+          <div>
+            <h1>OpenGit Bots</h1>
+            <p>Remote Access</p>
+          </div>
+        </div>
+
+        {sessionNotice && (
+          <div className="rw-banner rw-banner--info" role="status" data-testid="remote-session-notice">
+            {sessionNotice}
+          </div>
+        )}
+
+        {!apiKeyConfigured && (
+          <div className="rw-banner rw-banner--warn" role="status" data-testid="remote-no-key-banner">
+            No API key is configured on the desktop app yet. Generate one in OpenGit Preferences › Remote Access.
+          </div>
+        )}
+
+        <label className="rw-field">
+          <span className="rw-field__label">API key</span>
+          <div className="rw-password-wrap">
+            <KeyRound className="rw-icon rw-password-wrap__icon" aria-hidden />
+            <input
+              type={showKey ? 'text' : 'password'}
+              className="rw-input rw-password-wrap__input"
+              data-testid="remote-login-key"
+              value={apiKey}
+              onChange={(e) => setApiKey(e.target.value)}
+              placeholder="Paste your profile API key…"
+              autoComplete="current-password"
+              autoCapitalize="off"
+              autoCorrect="off"
+              spellCheck={false}
+              autoFocus
+              disabled={submitting || retryCountdown > 0}
+            />
+            <button
+              type="button"
+              className="rw-icon-btn"
+              aria-label={showKey ? 'Hide API key' : 'Show API key'}
+              onClick={() => setShowKey((prev) => !prev)}
+            >
+              {showKey ? <EyeOff className="rw-icon" aria-hidden /> : <Eye className="rw-icon" aria-hidden />}
+            </button>
+          </div>
+        </label>
+
+        {error && (
+          <div className="rw-form-error" role="alert" data-testid="remote-login-error">
+            {error}
+            {retryCountdown > 0 ? ` Retry in ${retryCountdown}s.` : ''}
+          </div>
+        )}
+
+        <button
+          type="submit"
+          className="rw-btn rw-btn--primary rw-btn--full rw-btn--lg"
+          disabled={submitting || retryCountdown > 0}
+          data-testid="remote-login-submit"
+        >
+          {submitting ? 'Signing in…' : retryCountdown > 0 ? `Locked (${retryCountdown}s)` : 'Sign in'}
+        </button>
+      </form>
+    </main>
+  )
+}
+
+function BotListPanel({
+  onNewBot,
+  onEditBot,
+  onDeleteBot,
+}: {
+  onNewBot: () => void
+  onEditBot: (bot: RemoteWebBotSummary) => void
+  onDeleteBot: (bot: RemoteWebBotSummary) => void
+}) {
+  const bots = useRemoteBots((state) => state.bots)
+  const activeBotId = useRemoteBots((state) => state.activeBotId)
+  const loaded = useRemoteBots((state) => state.loaded)
+  const error = useRemoteBots((state) => state.error)
+  const degraded = useRemoteBots((state) => state.degraded)
+  const profileName = useRemoteBots((state) => state.profileName)
+  const connectionStatus = useRemoteBots((state) => state.connectionStatus)
+  const themePreference = useRemoteBots((state) => state.themePreference)
+  const serverTheme = useRemoteBots((state) => state.serverTheme)
+  const openBot = useRemoteBots((state) => state.openBot)
+  const setBotPinned = useRemoteBots((state) => state.setBotPinned)
+  const markRead = useRemoteBots((state) => state.markRead)
+  const setThemePreference = useRemoteBots((state) => state.setThemePreference)
+  const logout = useRemoteBots((state) => state.logout)
+
+  const effectiveTheme = resolveEffectiveTheme(themePreference, serverTheme)
+
+  const toggleTheme = () => {
+    setThemePreference(effectiveTheme === 'dark' ? 'light' : 'dark')
+  }
+
+  return (
+    <aside className="rw-sidebar" data-testid="remote-bot-list-view">
+      <header className="rw-topbar">
+        <div className="rw-topbar__brand">
+          <BotMessageSquare className="rw-icon" aria-hidden />
+          <span className="rw-topbar__title">Bots</span>
+          <span className="rw-topbar__profile" data-testid="remote-profile-name">
+            {profileName}
+          </span>
+        </div>
+        <div className="rw-topbar__actions">
+          <button
+            type="button"
+            className="rw-btn rw-btn--primary rw-btn--sm"
+            disabled={Boolean(degraded)}
+            data-testid="bots-new"
+            onClick={onNewBot}
+          >
+            <Plus className="rw-icon" aria-hidden />
+            <span>New</span>
+          </button>
+          <button
+            type="button"
+            className="rw-icon-btn"
+            aria-label={effectiveTheme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+            title={effectiveTheme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+            data-testid="remote-theme-toggle"
+            onClick={toggleTheme}
+          >
+            {effectiveTheme === 'dark' ? <Sun className="rw-icon" aria-hidden /> : <Moon className="rw-icon" aria-hidden />}
+          </button>
+          <button
+            type="button"
+            className="rw-icon-btn"
+            aria-label="Sign out"
+            title="Sign out"
+            data-testid="remote-logout"
+            onClick={() => void logout()}
+          >
+            <LogOut className="rw-icon" aria-hidden />
+          </button>
+        </div>
+      </header>
+
+      {connectionStatus === 'reconnecting' && (
+        <div className="rw-banner rw-banner--warn" role="status" data-testid="remote-reconnecting">
+          <WifiOff className="rw-icon" aria-hidden />
+          <span>Reconnecting live updates…</span>
+        </div>
+      )}
+
+      <div className="rw-list-scroll">
+        {degraded && (
+          <div className="rw-banner rw-banner--danger" role="alert" data-testid="bots-degraded-banner">
+            <AlertTriangle className="rw-icon" aria-hidden />
+            <div>
+              <strong>Bots database unavailable</strong>
+              <div>{degraded.message}</div>
+            </div>
+          </div>
+        )}
+        {error && <div className="rw-banner rw-banner--danger">{error}</div>}
+        {degraded ? null : !loaded ? (
+          <div className="rw-empty">Loading bots…</div>
+        ) : bots.length === 0 ? (
+          <div className="rw-empty">
+            <strong>No bots yet</strong>
+            <p>Create a persistent AI assistant for this profile.</p>
+            <button type="button" className="rw-btn rw-btn--primary" data-testid="bots-empty-new" onClick={onNewBot}>
+              <Plus className="rw-icon" aria-hidden />
+              <span>New bot</span>
+            </button>
+          </div>
+        ) : (
+          <ul className="rw-bot-list" data-testid="bots-list">
+            {bots.map((bot) => {
+              const preview = bot.compacting
+                ? 'Compacting…'
+                : bot.waitingApproval
+                  ? 'Waiting for approval…'
+                  : bot.busy
+                    ? 'Working…'
+                    : bot.lastMessage || 'No messages yet'
+              const timestamp = bot.lastMessageAt ?? bot.createdAt
+              const parentName = bot.parentBotId
+                ? (bots.find((candidate) => candidate.id === bot.parentBotId)?.name ?? bot.parentBotId)
+                : null
+              const isSelected = activeBotId === bot.id
+              return (
+                <li
+                  key={bot.id}
+                  className={cx(
+                    'rw-bot-row',
+                    bot.pinned && 'rw-bot-row--pinned',
+                    isSelected && 'rw-bot-row--selected',
+                  )}
+                  data-testid="bot-row"
+                  data-bot-id={bot.id}
+                  data-pinned={bot.pinned ? 'true' : 'false'}
+                  data-busy={bot.busy ? 'true' : 'false'}
+                  data-unread={String(bot.unread)}
+                >
+                  <button
+                    type="button"
+                    className={cx('rw-bot-row__btn', bot.unread > 0 && 'rw-bot-row__btn--unread')}
+                    onClick={() => void openBot(bot.id)}
+                  >
+                    <BotAvatar bot={bot} size="md" />
+                    <span className="rw-bot-row__content">
+                      <span className="rw-bot-row__top">
+                        <span className="rw-bot-row__name-wrap">
+                          {bot.pinned && (
+                            <Pin className="rw-icon-xs rw-pin-icon" aria-label="Pinned" data-testid="bot-pin-indicator" />
+                          )}
+                          <span className="rw-bot-row__name">{bot.name}</span>
+                        </span>
+                        <span className="rw-bot-row__time">{formatSessionRelativeTime(timestamp)}</span>
+                      </span>
+                      {parentName && (
+                        <span className="rw-parent-tag" data-testid="bot-parent-badge">
+                          Sub-bot of {parentName}
+                        </span>
+                      )}
+                      <span className="rw-bot-row__bottom">
+                        <span className={cx('rw-bot-row__preview', (bot.busy || bot.waitingApproval) && 'rw-bot-row__preview--active')}>
+                          {preview}
+                        </span>
+                        {bot.unread > 0 && (
+                          <span className="rw-unread-badge" data-testid="bot-unread-badge">
+                            {bot.unread > 99 ? '99+' : bot.unread}
+                          </span>
+                        )}
+                      </span>
+                    </span>
+                  </button>
+                  <div className="rw-bot-row__actions">
+                    {bot.unread > 0 && (
+                      <button
+                        type="button"
+                        className="rw-icon-btn"
+                        aria-label={`Mark ${bot.name} as read`}
+                        title="Mark read"
+                        data-testid="bot-row-read-btn"
+                        onClick={() => void markRead(bot.id)}
+                      >
+                        <CheckCheck className="rw-icon" aria-hidden />
+                      </button>
+                    )}
+                    {bot.parentBotId === null && (
+                      <button
+                        type="button"
+                        className="rw-icon-btn"
+                        aria-label={bot.pinned ? `Unpin ${bot.name}` : `Pin ${bot.name}`}
+                        title={bot.pinned ? 'Unpin from top' : 'Pin to top'}
+                        data-testid="bot-row-pin-btn"
+                        onClick={() => void setBotPinned(bot.id, !bot.pinned)}
+                      >
+                        {bot.pinned ? <PinOff className="rw-icon" aria-hidden /> : <Pin className="rw-icon" aria-hidden />}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="rw-icon-btn"
+                      aria-label={`Edit ${bot.name}`}
+                      title="Edit bot"
+                      data-testid="bot-row-edit-btn"
+                      onClick={() => onEditBot(bot)}
+                    >
+                      <Pencil className="rw-icon" aria-hidden />
+                    </button>
+                    <button
+                      type="button"
+                      className="rw-icon-btn rw-icon-btn--danger"
+                      aria-label={`Delete ${bot.name}`}
+                      title="Delete bot"
+                      data-testid="bot-row-delete-btn"
+                      onClick={() => onDeleteBot(bot)}
+                    >
+                      <Trash2 className="rw-icon" aria-hidden />
+                    </button>
+                  </div>
+                </li>
+              )
+            })}
+          </ul>
+        )}
+      </div>
+    </aside>
+  )
+}
+
+function BotChatPanel({
+  bot,
+  onEditBot,
+  onCompactBot,
+  onDeleteBot,
+  onRequestDeleteAttachment,
+  onRequestDeleteKnowledge,
+}: {
+  bot: RemoteWebBotSummary
+  onEditBot: (bot: RemoteWebBotSummary) => void
+  onCompactBot: (bot: RemoteWebBotSummary) => void
+  onDeleteBot: (bot: RemoteWebBotSummary) => void
+  onRequestDeleteAttachment: (botId: string, record: RemoteWebAttachmentRecord) => void
+  onRequestDeleteKnowledge: (botId: string, item: BotKnowledgeItem) => void
+}) {
+  const allBots = useRemoteBots((state) => state.bots)
+  const models = useRemoteBots((state) => state.models)
+  const defaultModel = useRemoteBots((state) => state.defaultModel)
+  const defaultReasoningEffort = useRemoteBots((state) => state.defaultReasoningEffort)
+  const transcript = useRemoteBots((state) => state.transcripts[bot.id] ?? null)
+  const botModel = useRemoteBots((state) => (bot.id in state.botModels ? state.botModels[bot.id] : bot.resolvedModel))
+  const botReasoning = useRemoteBots((state) => state.botReasoningEfforts[bot.id])
+  const loadingBotId = useRemoteBots((state) => state.loadingBotId)
+  const pendingQuote = useRemoteBots((state) => state.pendingQuotes[bot.id] ?? null)
+  const draft = useRemoteBots((state) => state.drafts[bot.id] ?? '')
+  const storedAttachments = useRemoteBots((state) => state.attachmentsByBot[bot.id])
+  const attachmentsLoaded = useRemoteBots((state) => Boolean(state.attachmentsLoadedByBot[bot.id]))
+  const storedKnowledgeCount = useRemoteBots((state) => state.knowledgeByBot[bot.id]?.length ?? 0)
+  const pinnedMessages = useRemoteBots((state) => state.pinsByBot[bot.id] ?? EMPTY_PINS)
+  const pinsLoaded = useRemoteBots((state) => Boolean(state.pinsLoadedByBot[bot.id]))
+  const connectionStatus = useRemoteBots((state) => state.connectionStatus)
+
+  const {
+    showList,
+    sendPrompt,
+    steerQueuedMessage,
+    removeQueuedMessage,
+    abortBot,
+    setBotModel,
+    setBotReasoningEffort,
+    setBotShowThinkingAndTools,
+    answerApproval,
+    setPendingQuote,
+    setDraft,
+    loadBotPins,
+    setMessagePinned,
+    pushToast,
+    logout,
+  } = useRemoteBots.getState()
+
+  const [activeSubView, setActiveSubView] = useState<'chat' | 'attachments' | 'knowledge'>('chat')
+  const [menuOpen, setMenuOpen] = useState(false)
+  const [pinsOpen, setPinsOpen] = useState(false)
+  const [searchOpen, setSearchOpen] = useState(false)
+  const [searchQuery, setSearchQuery] = useState('')
+  const [searchCommitted, setSearchCommitted] = useState('')
+  const [searchResults, setSearchResults] = useState<BotMessageSearchHit[]>([])
+  const [searchLoading, setSearchLoading] = useState(false)
+  const [searchError, setSearchError] = useState<string | null>(null)
+  const [searchActiveIndex, setSearchActiveIndex] = useState(0)
+  const [highlightedId, setHighlightedId] = useState<string | null>(null)
+  const [pendingJumpId, setPendingJumpId] = useState<string | null>(null)
+  const [pendingUploads, setPendingUploads] = useState<PendingUpload[]>([])
+  const [uploadingFiles, setUploadingFiles] = useState(false)
+  const [dropping, setDropping] = useState(false)
+  const [imagePreview, setImagePreview] = useState<{ items: RemoteImagePreviewItem[]; index: number } | null>(null)
+
+  const scrollerRef = useRef<HTMLDivElement>(null)
+  const inputRef = useRef<HTMLTextAreaElement>(null)
+  const searchInputRef = useRef<HTMLInputElement>(null)
+  const fileInputRef = useRef<HTMLInputElement>(null)
+  const cameraInputRef = useRef<HTMLInputElement>(null)
+  const searchSeqRef = useRef(0)
+  const highlightTimerRef = useRef<number | null>(null)
+  const activeSubViewRef = useRef(activeSubView)
+  activeSubViewRef.current = activeSubView
+  const prevSubViewRef = useRef(activeSubView)
+  const savedScrollRef = useRef<(AutoScrollSnapshot & { botId: string }) | null>(null)
+  const pendingUploadsRef = useRef(pendingUploads)
+  pendingUploadsRef.current = pendingUploads
+  const botIdRef = useRef(bot.id)
+  botIdRef.current = bot.id
+
+  const { pinned, isPinned, scheduleScroll, scrollToBottom, restore: restoreScroll, handleScroll, handleWheel } =
+    useTranscriptAutoScroll(scrollerRef)
+
+  const releaseUploadPreviews = (items: readonly PendingUpload[]) => {
+    for (const item of items) {
+      if (item.previewUrl?.startsWith('blob:')) URL.revokeObjectURL(item.previewUrl)
+    }
+  }
+
+  useEffect(() => {
+    savedScrollRef.current = null
+    setActiveSubView('chat')
+    setMenuOpen(false)
+    setPinsOpen(false)
+    setSearchOpen(false)
+    setSearchQuery('')
+    setSearchResults([])
+    setImagePreview(null)
+    // Clean up any unsent uploads from previous bot
+    const prevUploads = pendingUploadsRef.current
+    if (prevUploads.length > 0) {
+      releaseUploadPreviews(prevUploads)
+      setPendingUploads([])
+    }
+  }, [bot.id])
+
+  useEffect(
+    () => () => {
+      if (highlightTimerRef.current !== null) window.clearTimeout(highlightTimerRef.current)
+      releaseUploadPreviews(pendingUploadsRef.current)
+    },
+    [],
+  )
+
+  useEffect(() => {
+    if (!pinsLoaded && loadingBotId !== bot.id) {
+      void loadBotPins(bot.id)
+    }
+  }, [bot.id, pinsLoaded, loadingBotId, loadBotPins])
+
+  useEffect(() => {
+    if (!searchOpen) {
+      searchSeqRef.current++
+      setSearchLoading(false)
+      return
+    }
+    const trimmed = searchQuery.trim()
+    if (!trimmed) {
+      searchSeqRef.current++
+      setSearchLoading(false)
+      setSearchCommitted('')
+      setSearchResults([])
+      setSearchError(null)
+      setSearchActiveIndex(0)
+      return
+    }
+    const seq = ++searchSeqRef.current
+    setSearchLoading(true)
+    setSearchError(null)
+    const timer = window.setTimeout(() => {
+      void remoteApi
+        .searchMessages(bot.id, trimmed, 50)
+        .then((hits) => {
+          if (searchSeqRef.current !== seq) return
+          setSearchResults(hits)
+          setSearchCommitted(trimmed)
+          setSearchLoading(false)
+          setSearchActiveIndex(0)
+        })
+        .catch((cause) => {
+          if (searchSeqRef.current !== seq) return
+          setSearchResults([])
+          setSearchCommitted(trimmed)
+          setSearchLoading(false)
+          setSearchError(remoteErrorMessage(cause))
+          setSearchActiveIndex(0)
+        })
+    }, SEARCH_DEBOUNCE_MS)
+    return () => window.clearTimeout(timer)
+  }, [bot.id, searchOpen, searchQuery])
+
+  const switchSubView = useCallback(
+    (next: 'chat' | 'attachments' | 'knowledge') => {
+      const prev = activeSubViewRef.current
+      if (prev === 'chat' && next !== 'chat') {
+        const el = scrollerRef.current
+        if (el) {
+          savedScrollRef.current = { botId: botIdRef.current, scrollTop: el.scrollTop, pinned: isPinned() }
+        }
+      }
+      if (next !== 'chat') {
+        setPinsOpen(false)
+        setSearchOpen(false)
+      }
+      setMenuOpen(false)
+      setActiveSubView(next)
+    },
+    [isPinned],
+  )
+
+  const jumpToMessage = useCallback((messageId: string) => {
+    const container = scrollerRef.current
+    if (!container) return
+    const escaped =
+      typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+        ? CSS.escape(messageId)
+        : messageId.replace(/"/g, '\\"')
+    const target = container.querySelector<HTMLElement>(`[data-message-id="${escaped}"]`)
+    if (!target) return
+    target.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    setHighlightedId(messageId)
+    if (highlightTimerRef.current !== null) window.clearTimeout(highlightTimerRef.current)
+    highlightTimerRef.current = window.setTimeout(() => setHighlightedId(null), 1500)
+  }, [])
+
+  const jumpFromOverlay = useCallback(
+    (messageId: number) => {
+      const id = String(messageId)
+      setPinsOpen(false)
+      setSearchOpen(false)
+      if (activeSubViewRef.current !== 'chat') {
+        savedScrollRef.current = null
+        setActiveSubView('chat')
+        setPendingJumpId(id)
+      } else {
+        jumpToMessage(id)
+      }
+    },
+    [jumpToMessage],
+  )
+
+  useLayoutEffect(() => {
+    const prev = prevSubViewRef.current
+    prevSubViewRef.current = activeSubView
+    if (prev === 'chat' || activeSubView !== 'chat') return
+    const saved = savedScrollRef.current
+    savedScrollRef.current = null
+    if (pendingJumpId) return
+    if (saved && saved.botId === bot.id) {
+      restoreScroll({ scrollTop: saved.scrollTop, pinned: saved.pinned })
+    } else {
+      scrollToBottom()
+    }
+  }, [activeSubView, bot.id, pendingJumpId, restoreScroll, scrollToBottom])
+
+  useEffect(() => {
+    if (!pendingJumpId || activeSubView !== 'chat') return
+    const frame = requestAnimationFrame(() => {
+      jumpToMessage(pendingJumpId)
+      setPendingJumpId(null)
+    })
+    return () => cancelAnimationFrame(frame)
+  }, [pendingJumpId, activeSubView, jumpToMessage])
+
+  useEffect(() => {
+    scheduleScroll()
+  }, [transcript, scheduleScroll])
+
+  const showThinkingAndTools = bot.settings.showThinkingAndTools
+
+  useEffect(() => {
+    scheduleScroll({ checkIfUnpinned: true })
+  }, [showThinkingAndTools, bot.id, scheduleScroll])
+
+  const { entries: visibleItems, hiddenCount } = useMemo(
+    () => (transcript ? visibleBotTranscriptItems(transcript.items, showThinkingAndTools) : EMPTY_PROJECTION),
+    [transcript?.items, showThinkingAndTools],
+  )
+  const botNameById = useMemo(() => new Map(allBots.map((candidate) => [candidate.id, candidate.name])), [allBots])
+  const pinByMessageId = useMemo(() => new Map(pinnedMessages.map((pin) => [pin.messageId, pin])), [pinnedMessages])
+  const transcriptItemById = useMemo(() => {
+    const map = new Map<string, AgentTranscriptItem>()
+    for (const item of transcript?.items ?? []) {
+      if ((item.kind === 'user' || item.kind === 'assistant') && item.id) {
+        map.set(item.id, item)
+      }
+    }
+    return map
+  }, [transcript?.items])
+
+  const resolveMessageAuthor = useCallback(
+    (messageId: number, role: 'user' | 'assistant' | 'system'): string => {
+      if (role === 'assistant') return bot.name
+      const item = transcriptItemById.get(String(messageId))
+      if (item?.kind === 'user' && item.origin?.kind === 'bot') {
+        return botNameById.get(item.origin.botId) ?? item.origin.botName ?? item.origin.botId
+      }
+      return 'You'
+    },
+    [bot.name, botNameById, transcriptItemById],
+  )
+
+  const liveAttachmentIds = useMemo(() => {
+    if (!attachmentsLoaded) return undefined
+    return new Set((storedAttachments ?? []).map((item) => item.id))
+  }, [attachmentsLoaded, storedAttachments])
+  const storedAttachmentCount = storedAttachments?.length ?? 0
+
+  const effectiveModel = botModel ?? defaultModel
+  const supportedEfforts = modelReasoningLevels(effectiveModel)
+  const activeReasoning = clampReasoningEffort(
+    botReasoning ?? bot.reasoningEffort ?? defaultReasoningEffort,
+    supportedEfforts,
+  )
+  const busy = Boolean(transcript?.busy || bot.busy || bot.compacting)
+  const queuedMessages = transcript?.queued ?? []
+  const activity = activeTranscriptStatus(transcript, { hideThinkingAndTools: !showThinkingAndTools })
+  const hasPendingImages = pendingUploads.some((item) => item.upload.kind === 'image')
+  const imagesUnsupported = Boolean(effectiveModel && !effectiveModel.images && hasPendingImages)
+  const canCompact = Boolean(!busy && effectiveModel && (bot.hasSession || (transcript && transcript.items.length > 0)))
+
+  const recall = useMessageHistoryRecall({
+    transcript,
+    scopeKey: bot.id,
+    value: draft,
+    onAccept: (text) => setDraft(bot.id, text),
+    textareaRef: inputRef,
+    disabled: !effectiveModel,
+    includeQueued: false,
+  })
+
+  const canSend = Boolean(
+    effectiveModel && !uploadingFiles && !recall.isActive && (draft.trim() || pendingUploads.length > 0) && !imagesUnsupported,
+  )
+
+  const handleFilesSelected = async (files: File[]) => {
+    if (files.length === 0 || !effectiveModel) return
+    setUploadingFiles(true)
+    try {
+      const added: PendingUpload[] = []
+      for (const file of files) {
+        const upload = await remoteApi.uploadAttachment(bot.id, file)
+        const previewUrl = upload.kind === 'image' ? URL.createObjectURL(file) : undefined
+        added.push({ upload, previewUrl })
+      }
+      setPendingUploads((prev) => [...prev, ...added])
+    } catch (cause) {
+      pushToast('error', 'Could not upload file', remoteErrorMessage(cause))
+    } finally {
+      setUploadingFiles(false)
+    }
+  }
+
+  const handleFileInput = (event: ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(event.target.files ?? [])
+    event.target.value = ''
+    void handleFilesSelected(files)
+  }
+
+  const handlePaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
+    const files = Array.from(event.clipboardData?.files ?? [])
+    if (files.length > 0) {
+      event.preventDefault()
+      void handleFilesSelected(files)
+    }
+  }
+
+  const handleDrop = (event: DragEvent<HTMLDivElement>) => {
+    event.preventDefault()
+    setDropping(false)
+    const files = Array.from(event.dataTransfer?.files ?? [])
+    if (files.length > 0) void handleFilesSelected(files)
+  }
+
+  const removePendingUpload = (uploadId: string) => {
+    setPendingUploads((prev) => {
+      const target = prev.find((item) => item.upload.uploadId === uploadId)
+      if (target) releaseUploadPreviews([target])
+      return prev.filter((item) => item.upload.uploadId !== uploadId)
+    })
+    void remoteApi.deleteUploadedAttachment(bot.id, uploadId).catch(() => undefined)
+  }
+
+  const handleSend = () => {
+    if (!canSend) return
+    recall.dismiss()
+    const currentUploads = pendingUploads
+    const uploadIds = currentUploads.map((item) => item.upload.uploadId)
+    setPendingUploads([])
+    scrollToBottom()
+    const textToSend = draft
+    void sendPrompt(bot.id, textToSend, uploadIds.length > 0 ? uploadIds : undefined).then((ok) => {
+      if (ok) {
+        releaseUploadPreviews(currentUploads)
+      } else {
+        // Staged uploads are cleaned up server-side on failure; release local blob previews.
+        releaseUploadPreviews(currentUploads)
+      }
+    })
+  }
+
+  const openSearch = useCallback(() => {
+    switchSubView('chat')
+    setPinsOpen(false)
+    setSearchOpen(true)
+    requestAnimationFrame(() => {
+      searchInputRef.current?.focus()
+      searchInputRef.current?.select()
+    })
+  }, [switchSubView])
+
+  const handlePanelKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (event.nativeEvent.isComposing) return
+    if (
+      activeSubView === 'chat' &&
+      (event.metaKey || event.ctrlKey) &&
+      !event.altKey &&
+      !event.shiftKey &&
+      event.key.toLowerCase() === 'f'
+    ) {
+      event.preventDefault()
+      event.stopPropagation()
+      openSearch()
+      return
+    }
+    if (event.key === 'Escape') {
+      if (searchOpen) {
+        event.preventDefault()
+        setSearchOpen(false)
+      } else if (pinsOpen) {
+        event.preventDefault()
+        setPinsOpen(false)
+      } else if (menuOpen) {
+        event.preventDefault()
+        setMenuOpen(false)
+      }
+    }
+  }
+
+  const providers = new Map<string, { label: string; models: AgentModelInfo[] }>()
+  for (const model of models) {
+    const group = providers.get(model.provider) ?? { label: model.providerName || model.provider, models: [] }
+    group.models.push(model)
+    providers.set(model.provider, group)
+  }
+  const selectedModelValue = bot.model ? modelRefKey(bot.model) : ''
+  const overrideMissing = Boolean(
+    bot.model && !models.some((m) => m.provider === bot.model!.provider && m.id === bot.model!.id),
+  )
+
+  return (
+    <section className="rw-chat" data-testid="remote-bot-chat-view" tabIndex={-1} onKeyDown={handlePanelKeyDown}>
+      <header className="rw-topbar rw-topbar--chat">
+        <button
+          type="button"
+          className="rw-icon-btn rw-mobile-only"
+          aria-label="Back to bots"
+          data-testid="bot-back"
+          onClick={() => showList()}
+        >
+          <ArrowLeft className="rw-icon" aria-hidden />
+        </button>
+        <BotAvatar bot={bot} size="sm" />
+        <span className="rw-topbar__title" data-testid="bot-chat-title">
+          {bot.name}
+        </span>
+        <div className="rw-topbar__actions">
+          <button
+            type="button"
+            className={cx('rw-icon-btn', searchOpen && 'rw-icon-btn--active')}
+            aria-label="Search messages"
+            aria-pressed={searchOpen}
+            data-testid="bot-search-toggle"
+            onClick={() => (searchOpen ? setSearchOpen(false) : openSearch())}
+          >
+            <Search className="rw-icon" aria-hidden />
+          </button>
+          <button
+            type="button"
+            className={cx('rw-icon-btn', activeSubView === 'attachments' && 'rw-icon-btn--active')}
+            aria-label={storedAttachmentCount > 0 ? `Attachments (${storedAttachmentCount})` : 'Attachments'}
+            aria-pressed={activeSubView === 'attachments'}
+            data-testid="bot-attachments-toggle"
+            onClick={() => switchSubView(activeSubView === 'attachments' ? 'chat' : 'attachments')}
+          >
+            <Paperclip className="rw-icon" aria-hidden />
+          </button>
+          <button
+            type="button"
+            className={cx('rw-icon-btn', activeSubView === 'knowledge' && 'rw-icon-btn--active')}
+            aria-label={storedKnowledgeCount > 0 ? `Knowledge (${storedKnowledgeCount})` : 'Knowledge'}
+            aria-pressed={activeSubView === 'knowledge'}
+            data-testid="bot-knowledge-toggle"
+            onClick={() => switchSubView(activeSubView === 'knowledge' ? 'chat' : 'knowledge')}
+          >
+            <BookOpen className="rw-icon" aria-hidden />
+          </button>
+          <button
+            type="button"
+            className={cx('rw-icon-btn', menuOpen && 'rw-icon-btn--active')}
+            aria-label="Bot menu"
+            aria-expanded={menuOpen}
+            data-testid="bot-menu"
+            onClick={() => setMenuOpen((prev) => !prev)}
+          >
+            <EllipsisVertical className="rw-icon" aria-hidden />
+          </button>
+        </div>
+      </header>
+
+      {connectionStatus === 'reconnecting' && (
+        <div className="rw-banner rw-banner--warn" role="status" data-testid="remote-reconnecting">
+          <WifiOff className="rw-icon" aria-hidden />
+          <span>Reconnecting live updates…</span>
+        </div>
+      )}
+
+      <div className="rw-controls-bar">
+        <select
+          className="rw-select rw-select--compact"
+          aria-label="Bot model"
+          data-testid="bot-model"
+          value={selectedModelValue}
+          disabled={busy || models.length === 0}
+          onChange={(event) => {
+            const raw = event.target.value
+            void setBotModel(bot.id, raw ? parseModelRefKey(raw) : null)
+          }}
+        >
+          <option value="">{defaultModel ? `App default (${defaultModel.name})` : 'No model configured'}</option>
+          {overrideMissing && bot.model && (
+            <option value={modelRefKey(bot.model)}>
+              {bot.model.provider}/{bot.model.id} (unavailable)
+            </option>
+          )}
+          {[...providers].map(([providerId, group]) => (
+            <optgroup key={providerId} label={group.label}>
+              {group.models.map((model) => (
+                <option key={modelRefKey(model)} value={modelRefKey(model)}>
+                  {model.name}
+                </option>
+              ))}
+            </optgroup>
+          ))}
+        </select>
+
+        {effectiveModel?.reasoning && (
+          <select
+            className="rw-select rw-select--compact rw-select--reasoning"
+            aria-label="Bot reasoning effort"
+            data-testid="bot-reasoning"
+            value={activeReasoning}
+            disabled={busy || supportedEfforts.length <= 1}
+            onChange={(event) => {
+              const next = validReasoningEffort(event.target.value)
+              if (next) void setBotReasoningEffort(bot.id, next)
+            }}
+          >
+            {supportedEfforts.map((level) => (
+              <option key={level} value={level}>
+                Reasoning: {AI_REASONING_EFFORT_LABELS[level]}
+              </option>
+            ))}
+          </select>
+        )}
+      </div>
+
+      {activeSubView === 'attachments' ? (
+        <AttachmentsSubView
+          bot={bot}
+          onBack={() => switchSubView('chat')}
+          onJumpToMessage={jumpFromOverlay}
+          onPreviewImage={(item) => setImagePreview({ items: [item], index: 0 })}
+          onRequestDelete={(record) => onRequestDeleteAttachment(bot.id, record)}
+        />
+      ) : activeSubView === 'knowledge' ? (
+        <KnowledgeSubView
+          bot={bot}
+          onBack={() => switchSubView('chat')}
+          onJumpToMessage={jumpFromOverlay}
+          onRequestDelete={(item) => onRequestDeleteKnowledge(bot.id, item)}
+        />
+      ) : (
+        <div className="rw-chat__body">
+          {searchOpen && (
+            <section className="rw-search-panel" aria-label="Search messages" data-testid="bot-search-panel">
+              <div className="rw-search-bar">
+                <Search className="rw-icon" aria-hidden />
+                <input
+                  ref={searchInputRef}
+                  type="text"
+                  className="rw-search-box__input"
+                  placeholder={`Search messages with ${bot.name}…`}
+                  aria-label="Search chat messages"
+                  data-testid="bot-search-input"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape') {
+                      e.preventDefault()
+                      setSearchOpen(false)
+                    } else if (e.key === 'ArrowDown' && searchResults.length > 0) {
+                      e.preventDefault()
+                      setSearchActiveIndex((prev) => (prev + 1) % searchResults.length)
+                    } else if (e.key === 'ArrowUp' && searchResults.length > 0) {
+                      e.preventDefault()
+                      setSearchActiveIndex((prev) => (prev - 1 + searchResults.length) % searchResults.length)
+                    } else if (e.key === 'Enter' && searchResults.length > 0) {
+                      e.preventDefault()
+                      const target = searchResults[searchActiveIndex] ?? searchResults[0]
+                      if (target) jumpFromOverlay(target.id)
+                    }
+                  }}
+                />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    className="rw-icon-btn"
+                    aria-label="Clear search"
+                    data-testid="bot-search-clear"
+                    onClick={() => {
+                      setSearchQuery('')
+                      searchInputRef.current?.focus()
+                    }}
+                  >
+                    <X className="rw-icon-xs" aria-hidden />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="rw-icon-btn"
+                  aria-label="Close search"
+                  data-testid="bot-search-close"
+                  onClick={() => setSearchOpen(false)}
+                >
+                  <X className="rw-icon" aria-hidden />
+                </button>
+              </div>
+              <div className="rw-search-results-wrap">
+                {!searchQuery.trim() ? (
+                  <div className="rw-search-status">Type keywords to search persisted messages.</div>
+                ) : searchLoading ? (
+                  <div className="rw-search-status">Searching…</div>
+                ) : searchError ? (
+                  <div className="rw-search-status rw-search-status--error">{searchError}</div>
+                ) : searchCommitted && searchResults.length === 0 ? (
+                  <div className="rw-search-status" data-testid="bot-search-empty">
+                    No messages match &ldquo;{searchCommitted}&rdquo;
+                  </div>
+                ) : (
+                  <ul className="rw-search-results" role="listbox" data-testid="bot-search-results">
+                    {searchResults.map((hit, idx) => {
+                      const author = resolveMessageAuthor(hit.id, hit.role)
+                      const hitPin = pinByMessageId.get(hit.id)
+                      const parts = highlightSearchExcerpt(hit.excerpt, searchCommitted || searchQuery)
+                      return (
+                        <li key={hit.id}>
+                          <button
+                            type="button"
+                            className={cx('rw-search-hit', idx === searchActiveIndex && 'rw-search-hit--active')}
+                            data-testid="bot-search-result"
+                            data-message-id={String(hit.id)}
+                            onClick={() => jumpFromOverlay(hit.id)}
+                          >
+                            <span className="rw-search-hit__top">
+                              <strong>{author}</strong>
+                              <span className="rw-search-hit__right">
+                                {hitPin && <Pin className="rw-icon-xs rw-pin-icon" aria-hidden />}
+                                <time>{formatBotMessageTime(hit.at)}</time>
+                              </span>
+                            </span>
+                            <span className="rw-search-hit__excerpt">
+                              {parts.map((part, pIdx) =>
+                                part.match ? (
+                                  <mark key={pIdx} className="rw-search-mark">
+                                    {part.text}
+                                  </mark>
+                                ) : (
+                                  <span key={pIdx}>{part.text}</span>
+                                ),
+                              )}
+                            </span>
+                          </button>
+                        </li>
+                      )
+                    })}
+                  </ul>
+                )}
+              </div>
+            </section>
+          )}
+
+          {pinnedMessages.length > 0 && (
+            <button
+              type="button"
+              className="rw-pinned-bar"
+              aria-expanded={pinsOpen}
+              data-testid="bot-pinned-bar"
+              onClick={() => setPinsOpen((prev) => !prev)}
+            >
+              <Pin className="rw-icon-xs rw-pin-icon" aria-hidden />
+              <span className="rw-pinned-bar__count" data-testid="bot-pinned-count">
+                {pinnedMessages.length}
+              </span>
+              <span className="rw-pinned-bar__excerpt" data-testid="bot-pinned-bar-excerpt">
+                {pinnedMessages[0].excerpt || 'Pinned message'}
+              </span>
+              <ChevronDown className={cx('rw-icon-xs', pinsOpen && 'rw-rotated')} aria-hidden />
+            </button>
+          )}
+
+          <div className="rw-transcript-wrap">
+            <div
+              ref={scrollerRef}
+              className="rw-transcript"
+              data-testid="bot-transcript"
+              onScroll={handleScroll}
+              onWheel={(event) => handleWheel(event.deltaY)}
+            >
+              {loadingBotId === bot.id && !transcript ? (
+                <div className="rw-empty">Opening {bot.name}…</div>
+              ) : !effectiveModel && (!transcript || transcript.items.length === 0) ? (
+                <div className="rw-empty">
+                  <strong>No AI model configured</strong>
+                  <p>Configure an AI provider and model in OpenGit desktop Preferences to chat with {bot.name}.</p>
+                </div>
+              ) : !transcript || transcript.items.length === 0 ? (
+                <div className="rw-intro">
+                  <BotAvatar bot={bot} size="lg" />
+                  <div className="rw-intro__name">{bot.name}</div>
+                  {bot.profile.trim() && <p className="rw-intro__profile">{bot.profile.trim()}</p>}
+                  <p className="rw-intro__hint">Send a message to start this conversation.</p>
+                </div>
+              ) : null}
+
+              {visibleItems.map(({ item, index, showThinking }) => {
+                const hasAttachments = item.kind === 'user' && Boolean(item.attachments?.length)
+                const originBotName =
+                  item.kind === 'user' && item.origin?.kind === 'bot'
+                    ? (botNameById.get(item.origin.botId) ?? item.origin.botName ?? item.origin.botId)
+                    : undefined
+                const highlighted = Boolean(
+                  (item.kind === 'user' || item.kind === 'assistant') && item.id && highlightedId === item.id,
+                )
+                const numericId =
+                  item.kind === 'user' || item.kind === 'assistant' ? parseNumericMessageId(item.id) : null
+                const pin = numericId !== null ? pinByMessageId.get(numericId) : undefined
+                return (
+                  <TranscriptBubble
+                    key={`${bot.id}:${transcriptItemKey(item, index)}`}
+                    item={item}
+                    showThinking={showThinking}
+                    botId={bot.id}
+                    botName={bot.name}
+                    originBotName={originBotName}
+                    pin={pin}
+                    highlighted={highlighted}
+                    liveAttachmentIds={hasAttachments ? liveAttachmentIds : undefined}
+                    onTogglePin={(messageId, nextPinned) => void setMessagePinned(bot.id, messageId, nextPinned)}
+                    onQuote={(quote: MessageQuote) => {
+                      setPendingQuote(bot.id, quote)
+                      requestAnimationFrame(() => inputRef.current?.focus())
+                    }}
+                    onJumpToMessage={jumpToMessage}
+                    onAnswerApproval={(requestId, answer) => answerApproval(bot.id, requestId, answer)}
+                    onPreviewImage={(items, idx) => setImagePreview({ items, index: idx })}
+                    onInspectAttachment={() => switchSubView('attachments')}
+                  />
+                )
+              })}
+
+              {activity ? (
+                <TranscriptActivityRow label={activity.label} since={activity.since} />
+              ) : bot.compacting ? (
+                <TranscriptActivityRow label="Compacting…" />
+              ) : null}
+            </div>
+
+            {!pinned && (
+              <button
+                type="button"
+                className="rw-scroll-bottom"
+                aria-label="Scroll to latest"
+                data-testid="bot-scroll-bottom"
+                onClick={scrollToBottom}
+              >
+                <ArrowDown className="rw-icon" aria-hidden />
+              </button>
+            )}
+          </div>
+
+          {queuedMessages.length > 0 && (
+            <section className="rw-queued" aria-label="Queued messages" data-testid="bot-queued">
+              <div className="rw-queued__head">
+                <Clock className="rw-icon-xs" aria-hidden />
+                <span>Queued ({queuedMessages.length})</span>
+              </div>
+              <div className="rw-queued__list">
+                {queuedMessages.map((item) => (
+                  <div
+                    key={item.id}
+                    className={cx('rw-queued__item', item.steering && 'rw-queued__item--steering')}
+                    data-testid="bot-queued-item"
+                    data-steering={item.steering ? 'true' : 'false'}
+                  >
+                    <div className="rw-queued__content">
+                      {item.attachments?.length ? (
+                        <MessageAttachments
+                          botId={bot.id}
+                          items={item.attachments}
+                          liveAttachmentIds={liveAttachmentIds}
+                          onPreviewImage={(items, idx) => setImagePreview({ items, index: idx })}
+                          onInspectAttachment={() => switchSubView('attachments')}
+                        />
+                      ) : null}
+                      {item.text && <div className="rw-queued__text selectable">{item.text}</div>}
+                    </div>
+                    <div className="rw-queued__actions">
+                      <button
+                        type="button"
+                        className="rw-btn rw-btn--sm"
+                        disabled={item.steering || bot.compacting}
+                        data-testid="bot-queued-steer"
+                        onClick={() => void steerQueuedMessage(bot.id, item.id)}
+                      >
+                        {item.steering ? (
+                          <LoaderCircle className="rw-icon rw-spin" aria-hidden />
+                        ) : (
+                          <CornerDownRight className="rw-icon" aria-hidden />
+                        )}
+                        <span>{item.steering ? 'Steering…' : 'Steer'}</span>
+                      </button>
+                      {!item.steering && (
+                        <button
+                          type="button"
+                          className="rw-icon-btn"
+                          aria-label="Remove queued message"
+                          data-testid="bot-queued-remove"
+                          onClick={() => void removeQueuedMessage(bot.id, item.id)}
+                        >
+                          <X className="rw-icon" aria-hidden />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
+
+          <div
+            className={cx('rw-composer', dropping && 'rw-composer--dropping')}
+            data-testid="bot-composer"
+            onDragOver={(e) => {
+              e.preventDefault()
+              if (effectiveModel) setDropping(true)
+            }}
+            onDragLeave={() => setDropping(false)}
+            onDrop={handleDrop}
+          >
+            {pendingQuote && (
+              <div className="rw-composer__quote" data-testid="bot-composer-quote">
+                <div className="rw-composer__quote-body">
+                  <span className="rw-composer__quote-label">
+                    Replying to {pendingQuote.author === 'user' ? 'You' : bot.name}
+                  </span>
+                  <span className="rw-composer__quote-excerpt">{pendingQuote.excerpt}</span>
+                </div>
+                <button
+                  type="button"
+                  className="rw-icon-btn"
+                  aria-label="Remove quote"
+                  data-testid="bot-composer-quote-clear"
+                  onClick={() => setPendingQuote(bot.id, null)}
+                >
+                  <X className="rw-icon" aria-hidden />
+                </button>
+              </div>
+            )}
+
+            {pendingUploads.length > 0 && (
+              <div className="rw-composer__pending" data-testid="bot-attachments">
+                {pendingUploads.map((item) => (
+                  <span key={item.upload.uploadId} className="rw-chip rw-chip--pending">
+                    {item.previewUrl ? (
+                      <button
+                        type="button"
+                        className="rw-chip__preview-btn"
+                        aria-label={`Preview ${item.upload.name}`}
+                        onClick={() =>
+                          setImagePreview({
+                            items: [{ key: item.upload.uploadId, name: item.upload.name, src: item.previewUrl! }],
+                            index: 0,
+                          })
+                        }
+                      >
+                        <img className="rw-chip__thumb" src={item.previewUrl} alt="" />
+                        <span className="rw-chip__name">{item.upload.name}</span>
+                      </button>
+                    ) : (
+                      <>
+                        <FileText className="rw-icon" aria-hidden />
+                        <span className="rw-chip__name">{item.upload.name}</span>
+                      </>
+                    )}
+                    <button
+                      type="button"
+                      className="rw-chip__remove"
+                      aria-label={`Remove ${item.upload.name}`}
+                      onClick={() => removePendingUpload(item.upload.uploadId)}
+                    >
+                      <X className="rw-icon-xs" aria-hidden />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
+
+            {imagesUnsupported && effectiveModel && (
+              <div className="rw-composer__note" data-testid="bot-no-images">
+                {effectiveModel.name} does not support image attachments.
+              </div>
+            )}
+
+            <div className="rw-composer__input-wrap">
+              <textarea
+                ref={inputRef}
+                className="rw-composer__textarea"
+                rows={2}
+                placeholder={
+                  recall.isActive
+                    ? ''
+                    : !effectiveModel
+                      ? 'Configure an AI model in OpenGit desktop…'
+                      : busy
+                        ? `Queue a follow-up for ${bot.name}…`
+                        : `Message ${bot.name}…`
+                }
+                aria-label={`Message ${bot.name}`}
+                data-testid="bot-input"
+                disabled={!effectiveModel}
+                value={draft}
+                onChange={(e) => setDraft(bot.id, e.target.value)}
+                onBlur={recall.dismiss}
+                onPaste={handlePaste}
+                onKeyDown={(e) => {
+                  if (recall.onKeyDown(e)) return
+                  if (e.key === 'Escape' && pendingQuote) {
+                    e.preventDefault()
+                    setPendingQuote(bot.id, null)
+                    return
+                  }
+                  if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                    e.preventDefault()
+                    handleSend()
+                  }
+                }}
+              />
+              <ChatComposerGhost text={recall.ghostText} testIdPrefix="bot-input" />
+            </div>
+
+            <div className="rw-composer__actions">
+              <input
+                ref={fileInputRef}
+                type="file"
+                multiple
+                hidden
+                data-testid="bot-file-input"
+                onChange={handleFileInput}
+              />
+              <input
+                ref={cameraInputRef}
+                type="file"
+                accept="image/*"
+                capture="environment"
+                hidden
+                data-testid="bot-camera-input"
+                onChange={handleFileInput}
+              />
+              <div className="rw-composer__left">
+                <button
+                  type="button"
+                  className="rw-icon-btn"
+                  aria-label="Attach files"
+                  title="Attach files"
+                  disabled={!effectiveModel || uploadingFiles}
+                  data-testid="bot-attach"
+                  onClick={() => fileInputRef.current?.click()}
+                >
+                  <Paperclip className="rw-icon" aria-hidden />
+                </button>
+                <button
+                  type="button"
+                  className="rw-icon-btn rw-mobile-only"
+                  aria-label="Take photo"
+                  title="Take photo"
+                  disabled={!effectiveModel || uploadingFiles}
+                  data-testid="bot-camera"
+                  onClick={() => cameraInputRef.current?.click()}
+                >
+                  <Camera className="rw-icon" aria-hidden />
+                </button>
+                {uploadingFiles && <span className="rw-uploading-label">Uploading…</span>}
+              </div>
+
+              <div className="rw-composer__right">
+                {busy && (
+                  <button
+                    type="button"
+                    className="rw-btn rw-btn--danger rw-btn--sm"
+                    data-testid="bot-abort"
+                    onClick={() => void abortBot(bot.id)}
+                  >
+                    <Square className="rw-icon" aria-hidden />
+                    <span>Stop</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="rw-btn rw-btn--primary rw-btn--sm"
+                  disabled={!canSend}
+                  data-testid="bot-send"
+                  onClick={handleSend}
+                >
+                  <Send className="rw-icon" aria-hidden />
+                  <span>{busy ? 'Queue' : 'Send'}</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {menuOpen && (
+        <div className="rw-backdrop" role="dialog" aria-modal="true" aria-label="Bot menu" data-testid="bot-overflow-sheet" onClick={() => setMenuOpen(false)}>
+          <div className="rw-sheet rw-sheet--menu" onClick={(e) => e.stopPropagation()}>
+            <div className="rw-sheet__head">
+              <h2>{bot.name}</h2>
+              <button type="button" className="rw-icon-btn" aria-label="Close menu" onClick={() => setMenuOpen(false)}>
+                <X className="rw-icon" aria-hidden />
+              </button>
+            </div>
+            <div className="rw-menu-list">
+              <button
+                type="button"
+                className="rw-menu-item"
+                data-testid="bot-menu-pins"
+                onClick={() => {
+                  setMenuOpen(false)
+                  switchSubView('chat')
+                  setPinsOpen(true)
+                }}
+              >
+                <Pin className="rw-icon" aria-hidden />
+                <span>Pinned messages ({pinnedMessages.length})</span>
+              </button>
+              <button
+                type="button"
+                className="rw-menu-item"
+                data-testid="bot-menu-attachments"
+                onClick={() => switchSubView(activeSubView === 'attachments' ? 'chat' : 'attachments')}
+              >
+                <Paperclip className="rw-icon" aria-hidden />
+                <span>Attachments{storedAttachmentCount > 0 ? ` (${storedAttachmentCount})` : ''}</span>
+              </button>
+              <button
+                type="button"
+                className="rw-menu-item"
+                data-testid="bot-menu-knowledge"
+                onClick={() => switchSubView(activeSubView === 'knowledge' ? 'chat' : 'knowledge')}
+              >
+                <BookOpen className="rw-icon" aria-hidden />
+                <span>Knowledge{storedKnowledgeCount > 0 ? ` (${storedKnowledgeCount})` : ''}</span>
+              </button>
+              <button
+                type="button"
+                className="rw-menu-item"
+                data-testid="bot-toggle-traces"
+                onClick={() => {
+                  setMenuOpen(false)
+                  void setBotShowThinkingAndTools(bot.id, !showThinkingAndTools)
+                }}
+              >
+                {showThinkingAndTools ? <Eye className="rw-icon" aria-hidden /> : <EyeOff className="rw-icon" aria-hidden />}
+                <span>
+                  {showThinkingAndTools
+                    ? 'Hide thinking & tool calls'
+                    : hiddenCount > 0
+                      ? `Show thinking & tool calls (${hiddenCount})`
+                      : 'Show thinking & tool calls'}
+                </span>
+              </button>
+              <hr className="rw-menu-sep" />
+              <button
+                type="button"
+                className="rw-menu-item"
+                disabled={!canCompact}
+                data-testid="bot-menu-compact"
+                onClick={() => {
+                  setMenuOpen(false)
+                  onCompactBot(bot)
+                }}
+              >
+                <Minimize2 className="rw-icon" aria-hidden />
+                <span>Compact conversation…</span>
+              </button>
+              <button
+                type="button"
+                className="rw-menu-item"
+                data-testid="bot-edit"
+                onClick={() => {
+                  setMenuOpen(false)
+                  onEditBot(bot)
+                }}
+              >
+                <Pencil className="rw-icon" aria-hidden />
+                <span>Edit bot…</span>
+              </button>
+              <button
+                type="button"
+                className="rw-menu-item rw-menu-item--danger"
+                data-testid="bot-delete"
+                onClick={() => {
+                  setMenuOpen(false)
+                  onDeleteBot(bot)
+                }}
+              >
+                <Trash2 className="rw-icon" aria-hidden />
+                <span>Delete bot…</span>
+              </button>
+              <hr className="rw-menu-sep" />
+              <button
+                type="button"
+                className="rw-menu-item"
+                onClick={() => {
+                  setMenuOpen(false)
+                  void logout()
+                }}
+              >
+                <LogOut className="rw-icon" aria-hidden />
+                <span>Sign out</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {pinsOpen && (
+        <div className="rw-backdrop" role="dialog" aria-modal="true" aria-label="Pinned messages" data-testid="bot-pinned-popover" onClick={() => setPinsOpen(false)}>
+          <div className="rw-sheet" onClick={(e) => e.stopPropagation()}>
+            <div className="rw-sheet__head">
+              <h2>Pinned messages ({pinnedMessages.length})</h2>
+              <button
+                type="button"
+                className="rw-icon-btn"
+                aria-label="Close pinned messages"
+                data-testid="bot-pinned-popover-close"
+                onClick={() => setPinsOpen(false)}
+              >
+                <X className="rw-icon" aria-hidden />
+              </button>
+            </div>
+            <div className="rw-sheet__body">
+              {pinnedMessages.length === 0 ? (
+                <div className="rw-empty" data-testid="bot-pinned-empty">
+                  No pinned messages yet.
+                </div>
+              ) : (
+                <ul className="rw-pinned-list" data-testid="bot-pinned-list">
+                  {pinnedMessages.map((pin) => {
+                    const author = resolveMessageAuthor(pin.messageId, pin.role)
+                    const attribution = formatPinAttributionLabel(pin.pinnedBy)
+                    return (
+                      <li
+                        key={pin.messageId}
+                        className="rw-pinned-item"
+                        data-testid="bot-pinned-item"
+                        data-message-id={String(pin.messageId)}
+                      >
+                        <button
+                          type="button"
+                          className="rw-pinned-item__main"
+                          data-testid="bot-pinned-item-jump"
+                          onClick={() => jumpFromOverlay(pin.messageId)}
+                        >
+                          <span className="rw-pinned-item__top">
+                            <strong>{author}</strong>
+                            <time>{formatBotMessageTime(pin.at)}</time>
+                          </span>
+                          <span className="rw-pinned-item__excerpt">{pin.excerpt || '(no text)'}</span>
+                          <span className="rw-pinned-item__attr" data-testid="bot-pinned-item-attribution">
+                            {attribution}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          className="rw-icon-btn"
+                          aria-label="Unpin message"
+                          data-testid="bot-pinned-item-unpin"
+                          onClick={() => void setMessagePinned(bot.id, pin.messageId, false)}
+                        >
+                          <PinOff className="rw-icon" aria-hidden />
+                        </button>
+                      </li>
+                    )
+                  })}
+                </ul>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {imagePreview && (
+        <ImageLightbox
+          items={imagePreview.items}
+          activeIndex={imagePreview.index}
+          onSelect={(index) => setImagePreview((prev) => (prev ? { ...prev, index } : null))}
+          onClose={() => setImagePreview(null)}
+        />
+      )}
+    </section>
+  )
+}
+
+export function App() {
+  const authStatus = useRemoteBots((state) => state.authStatus)
+  const bots = useRemoteBots((state) => state.bots)
+  const activeBotId = useRemoteBots((state) => state.activeBotId)
+  const models = useRemoteBots((state) => state.models)
+  const defaultModel = useRemoteBots((state) => state.defaultModel)
+  const mcpServers = useRemoteBots((state) => state.mcpServers)
+  const themePreference = useRemoteBots((state) => state.themePreference)
+  const serverTheme = useRemoteBots((state) => state.serverTheme)
+  const toasts = useRemoteBots((state) => state.toasts)
+
+  const {
+    bootstrap,
+    syncRouteFromLocation,
+    createBot,
+    updateBot,
+    deleteBot,
+    compactBot,
+    deleteBotAttachment,
+    deleteBotKnowledge,
+    dismissToast,
+  } = useRemoteBots.getState()
+
+  const [botDialog, setBotDialog] = useState<{ mode: 'create' } | { mode: 'edit'; bot: RemoteWebBotSummary } | null>(
+    null,
+  )
+  const [compactTarget, setCompactTarget] = useState<RemoteWebBotSummary | null>(null)
+  const [confirmState, setConfirmState] = useState<ConfirmState | null>(null)
+
+  useEffect(() => {
+    void bootstrap()
+  }, [bootstrap])
+
+  useEffect(() => {
+    const onPopState = () => syncRouteFromLocation()
+    window.addEventListener('popstate', onPopState)
+    return () => window.removeEventListener('popstate', onPopState)
+  }, [syncRouteFromLocation])
+
+  useEffect(() => {
+    if (themePreference !== 'system' || typeof window.matchMedia !== 'function') return
+    const media = window.matchMedia('(prefers-color-scheme: light)')
+    const sync = () => applyDocumentTheme(resolveEffectiveTheme('system', serverTheme))
+    media.addEventListener?.('change', sync)
+    return () => media.removeEventListener?.('change', sync)
+  }, [themePreference, serverTheme])
+
+  const activeBot = activeBotId ? (bots.find((bot) => bot.id === activeBotId) ?? null) : null
+
+  const requestDeleteBot = (bot: RemoteWebBotSummary) => {
+    setConfirmState({
+      title: `Delete "${bot.name}"?`,
+      description:
+        'Any active session will be stopped, and all conversation history and attachments will be permanently deleted.',
+      confirmLabel: 'Delete bot',
+      onConfirm: () => deleteBot(bot.id),
+    })
+  }
+
+  const requestDeleteAttachment = (botId: string, record: RemoteWebAttachmentRecord) => {
+    setConfirmState({
+      title: `Delete "${record.originalName}"?`,
+      description:
+        'This permanently removes the stored file and search index entry. Originating messages remain in history with a deleted chip.',
+      confirmLabel: 'Delete attachment',
+      onConfirm: async () => {
+        await deleteBotAttachment(botId, record.id)
+      },
+    })
+  }
+
+  const requestDeleteKnowledge = (botId: string, item: BotKnowledgeItem) => {
+    const isSkill = item.kind === 'skill'
+    setConfirmState({
+      title: isSkill ? 'Remove skill?' : 'Remove rule?',
+      description: isSkill
+        ? `${item.name ?? `Skill #${item.id}`}${item.description ? ` — ${item.description}` : ''}. Linked attachments will also be deleted.`
+        : item.content,
+      confirmLabel: isSkill ? 'Remove skill' : 'Remove rule',
+      onConfirm: async () => {
+        await deleteBotKnowledge(botId, item.id)
+      },
+    })
+  }
+
+  return (
+    <div className="rw-root">
+      {authStatus === 'checking' ? (
+        <main className="rw-loading" data-testid="remote-loading">
+          <LoaderCircle className="rw-icon-lg rw-spin" aria-hidden />
+          <span>Connecting…</span>
+        </main>
+      ) : authStatus === 'unauthenticated' ? (
+        <LoginScreen />
+      ) : (
+        <div
+          className={cx('rw-shell', activeBot ? 'rw-shell--chat-open' : 'rw-shell--list-open')}
+          data-testid="remote-app-shell"
+        >
+          <BotListPanel
+            onNewBot={() => setBotDialog({ mode: 'create' })}
+            onEditBot={(bot) => setBotDialog({ mode: 'edit', bot })}
+            onDeleteBot={requestDeleteBot}
+          />
+          <main className="rw-main">
+            {activeBot ? (
+              <BotChatPanel
+                bot={activeBot}
+                onEditBot={(bot) => setBotDialog({ mode: 'edit', bot })}
+                onCompactBot={(bot) => setCompactTarget(bot)}
+                onDeleteBot={requestDeleteBot}
+                onRequestDeleteAttachment={requestDeleteAttachment}
+                onRequestDeleteKnowledge={requestDeleteKnowledge}
+              />
+            ) : (
+              <div className="rw-desktop-placeholder">
+                <BotMessageSquare className="rw-icon-xl" aria-hidden />
+                <h2>Select a bot</h2>
+                <p>Pick a bot from the list or create a new one to start chatting.</p>
+              </div>
+            )}
+          </main>
+        </div>
+      )}
+
+      {botDialog && (
+        <BotFormDialog
+          bot={botDialog.mode === 'edit' ? botDialog.bot : null}
+          models={models}
+          defaultModel={defaultModel}
+          mcpServers={mcpServers}
+          onClose={() => setBotDialog(null)}
+          onSave={async (data) => {
+            if (botDialog.mode === 'create') {
+              await createBot(data as Parameters<typeof createBot>[0])
+            } else {
+              await updateBot(botDialog.bot.id, data)
+            }
+          }}
+        />
+      )}
+
+      {compactTarget && (
+        <CompactDialog
+          botName={compactTarget.name}
+          onClose={() => setCompactTarget(null)}
+          onConfirm={async (instructions) => {
+            await compactBot(compactTarget.id, instructions)
+          }}
+        />
+      )}
+
+      {confirmState && (
+        <ConfirmDialog
+          title={confirmState.title}
+          description={confirmState.description}
+          confirmLabel={confirmState.confirmLabel}
+          onClose={() => setConfirmState(null)}
+          onConfirm={confirmState.onConfirm}
+        />
+      )}
+
+      {toasts.length > 0 && (
+        <div className="rw-toasts" aria-live="polite">
+          {toasts.map((toast) => (
+            <div
+              key={toast.id}
+              className={cx('rw-toast', `rw-toast--${toast.tone}`)}
+              data-testid="remote-toast"
+            >
+              <div className="rw-toast__body">
+                <strong>{toast.title}</strong>
+                {toast.detail && <div>{toast.detail}</div>}
+              </div>
+              <button type="button" className="rw-icon-btn" aria-label="Dismiss" onClick={() => dismissToast(toast.id)}>
+                <X className="rw-icon-xs" aria-hidden />
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}

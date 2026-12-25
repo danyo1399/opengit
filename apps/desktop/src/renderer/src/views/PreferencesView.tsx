@@ -41,11 +41,12 @@ import { AgentPluginList, PLUGINS_HINT } from '@renderer/panels/AgentPlugins'
 import { AiPreferences } from '@renderer/panels/AiPreferences'
 import { McpPreferences } from '@renderer/panels/McpPreferences'
 import { PromptsPreferences } from '@renderer/panels/PromptsPreferences'
+import { RemoteAccessPreferences } from '@renderer/panels/RemoteAccessPreferences'
 import { SecretsPreferences } from '@renderer/panels/SecretsPreferences'
 import { AboutContent } from '@renderer/shell/AboutContent'
 import '../styles/preferences.css'
 
-type SectionId = 'general' | 'profiles' | 'graph' | 'diffs' | 'git' | 'tools' | 'config' | 'hooks' | 'lfs' | 'gitflow' | 'conflict-prevention' | 'signing' | 'github' | 'azure' | 'jira' | 'ssh' | 'ai' | 'agents' | 'bots' | 'mcp' | 'prompts' | 'secrets' | 'workspaces' | 'preview' | 'about'
+type SectionId = 'general' | 'profiles' | 'graph' | 'diffs' | 'git' | 'tools' | 'config' | 'hooks' | 'lfs' | 'gitflow' | 'conflict-prevention' | 'signing' | 'github' | 'azure' | 'jira' | 'ssh' | 'ai' | 'agents' | 'bots' | 'remote-access' | 'mcp' | 'prompts' | 'secrets' | 'workspaces' | 'preview' | 'about'
 
 /** Sections marked `repo` act on the selected or most recently opened repository. */
 const NAV: { id: SectionId; label: string; repo?: boolean }[] = [
@@ -68,6 +69,7 @@ const NAV: { id: SectionId; label: string; repo?: boolean }[] = [
   { id: 'ai', label: 'AI' },
   { id: 'agents', label: 'Agents' },
   { id: 'bots', label: 'Bots' },
+  { id: 'remote-access', label: 'Remote Access' },
   { id: 'mcp', label: 'MCP' },
   { id: 'prompts', label: 'Prompts' },
   { id: 'secrets', label: 'Secrets' },
@@ -2724,6 +2726,9 @@ export function PreferencesView() {
         break
       case 'bots':
         content = <BotsSection />
+        break
+      case 'remote-access':
+        content = <RemoteAccessPreferences />
         break
       case 'mcp':
         content = <McpPreferences />

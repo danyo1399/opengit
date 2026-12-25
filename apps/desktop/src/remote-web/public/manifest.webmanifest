@@ -1,0 +1,9 @@
+{
+  "name": "OpenGit Bots",
+  "short_name": "OpenGit Bots",
+  "description": "Remote mobile interface for OpenGit AI Bots",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#202328",
+  "theme_color": "#202328"
+}

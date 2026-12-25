@@ -31,7 +31,10 @@ import type {
 } from './secrets'
 import type { McpListResult } from './mcp'
 import type { JobsChangedPayload } from './jobs'
+import type { RemoteWebSettings, RemoteWebStatus } from './remoteWeb'
 import type { WorkflowHostActionEvent, WorkflowsChangedPayload } from './workflows'
+
+export type { RemoteWebSettings, RemoteWebStatus }
 
 export type {
   GitHubIssueFilter,
@@ -355,6 +358,7 @@ export interface AppSettings {
   ai: AiSettings
   agents: AgentSettings
   bots: BotsSettings
+  remoteWeb: RemoteWebSettings
 }
 
 // ---------------------------------------------------------------------------
@@ -1195,6 +1199,8 @@ export interface AppEvents {
   'update:state': UpdateState
   /** Running persistent Live Servers changed (started or stopped). */
   'liveServer:changed': { servers: LiveServerInfo[] }
+  /** Built-in remote web server status or auth state changed (never includes secrets). */
+  'remoteWeb:status': RemoteWebStatus
   /** Electron emitted a context-menu event over an editable text input or textarea. */
   'context-menu:editable': EditableContextMenuPayload
   /** Saved prompt library entries changed in the active profile. */

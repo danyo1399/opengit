@@ -19,8 +19,10 @@ import type {
   LeftPanelSettings,
   MergeMethod,
   PreviewFeatureSettings,
+  RemoteWebSettings,
   ThemeId,
 } from './types'
+import { DEFAULT_REMOTE_WEB_SETTINGS, normalizeRemoteWebSettings } from './remoteWeb'
 import { normalizeAiPromptOverrides } from './aiPrompts'
 import {
   DEFAULT_BOT_PROACTIVE_IDLE_COMPACT,
@@ -30,14 +32,21 @@ import {
 } from './bots'
 import { DEFAULT_IGNORED_ARTIFACT_PATTERNS, normalizeIgnoredArtifactPatterns } from './worktreeStatus'
 
-export { DEFAULT_IGNORED_ARTIFACT_PATTERNS, normalizeAiPromptOverrides, normalizeIgnoredArtifactPatterns }
+export {
+  DEFAULT_IGNORED_ARTIFACT_PATTERNS,
+  DEFAULT_REMOTE_WEB_SETTINGS,
+  normalizeAiPromptOverrides,
+  normalizeIgnoredArtifactPatterns,
+  normalizeRemoteWebSettings,
+}
 
 /** A settings update: every part is optional, including the nested groups. */
-export type SettingsPatch = Partial<Omit<AppSettings, 'graph' | 'ai' | 'agents' | 'bots' | 'customTerminal' | 'previewFeatures' | 'leftPanel'>> & {
+export type SettingsPatch = Partial<Omit<AppSettings, 'graph' | 'ai' | 'agents' | 'bots' | 'remoteWeb' | 'customTerminal' | 'previewFeatures' | 'leftPanel'>> & {
   graph?: Partial<GraphSettings>
   ai?: Partial<AiSettings>
   agents?: Partial<AgentSettings>
   bots?: Partial<BotsSettings>
+  remoteWeb?: Partial<RemoteWebSettings>
   customTerminal?: Partial<CustomTerminalConfig>
   previewFeatures?: Partial<PreviewFeatureSettings>
   leftPanel?: Partial<LeftPanelSettings>
@@ -93,6 +102,7 @@ export function mergeSettings(current: AppSettings, patch: SettingsPatch): AppSe
     ...(patch.leftPanel ?? {}),
   })
   const bots = patch.bots !== undefined ? normalizeBotsSettings(patch.bots, current.bots) : current.bots
+  const remoteWeb = patch.remoteWeb !== undefined ? normalizeRemoteWebSettings(patch.remoteWeb, current.remoteWeb) : current.remoteWeb
   return {
     ...current,
     ...patch,
@@ -112,6 +122,7 @@ export function mergeSettings(current: AppSettings, patch: SettingsPatch): AppSe
     ai,
     agents,
     bots,
+    remoteWeb,
     conflictPrevention,
     repoAliases,
     customTerminal: { ...current.customTerminal, ...(patch.customTerminal ?? {}) },
@@ -461,6 +472,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     autoInstalledPlugins: [],
   },
   bots: DEFAULT_BOTS_SETTINGS,
+  remoteWeb: DEFAULT_REMOTE_WEB_SETTINGS,
 }
 
 const VALID_PROTOCOLS: ReadonlySet<string> = new Set(['openai-completions', 'openai-responses', 'anthropic-messages'])

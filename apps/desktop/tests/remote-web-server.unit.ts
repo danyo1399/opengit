@@ -1,0 +1,888 @@
+import { existsSync, promises as fs } from 'node:fs'
+import http from 'node:http'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, describe, expect, test, vi } from 'vitest'
+import { createEventBus } from '../src/main/events'
+import { redact } from '../src/main/logFile'
+import { createRemoteWebServer, type RemoteWebServerHandle } from '../src/main/remoteWebServer'
+import type { BotsApi, McpApi } from '../src/shared/api'
+import { EMPTY_TRANSCRIPT, type AgentModelInfo } from '../src/shared/agentChat'
+import {
+  BOT_ATTACHMENTS_DIR_NAME,
+  defaultBotSettings,
+  type BotAttachmentRecord,
+  type BotDetail,
+  type BotKnowledgeItem,
+  type BotMessagePin,
+  type BotSummary,
+} from '../src/shared/bots'
+import {
+  REMOTE_WEB_COOKIE_NAME,
+  REMOTE_WEB_CSRF_HEADER,
+  REMOTE_WEB_HOST,
+  REMOTE_WEB_HOST_COOKIE_NAME,
+  sanitizeErrorForWeb,
+} from '../src/shared/remoteWeb'
+
+const cleanups: Array<() => Promise<void>> = []
+
+afterEach(async () => {
+  for (const fn of cleanups.splice(0).reverse()) {
+    await fn().catch(() => undefined)
+  }
+})
+
+const SAMPLE_MODEL: AgentModelInfo = {
+  provider: 'openai',
+  providerName: 'OpenAI',
+  id: 'gpt-4o',
+  name: 'GPT-4o',
+  reasoning: true,
+  images: true,
+}
+
+function makeBotSummary(overrides: Partial<BotSummary> = {}): BotSummary {
+  return {
+    id: 'helper',
+    name: 'Helper',
+    parentBotId: null,
+    profile: 'A helpful assistant',
+    createdAt: 1_700_000_000_000,
+    updatedAt: 1_700_000_000_000,
+    model: null,
+    resolvedModel: SAMPLE_MODEL,
+    reasoningEffort: 'medium',
+    settings: defaultBotSettings(),
+    mcpServers: ['docs'],
+    homeDir: '/Users/alice/Library/Application Support/opengit/bots/helper',
+    piSessionFile: 'chat-history.jsonl',
+    greeted: true,
+    lastMessage: 'Hello there',
+    lastMessageAt: 1_700_000_001_000,
+    unread: 1,
+    pinned: false,
+    busy: false,
+    compacting: false,
+    waitingApproval: false,
+    ...overrides,
+  }
+}
+
+function makeMockBots(homeDir: string) {
+  const summary = makeBotSummary({ homeDir })
+  const storedPngPath = path.join(homeDir, BOT_ATTACHMENTS_DIR_NAME, '0001-abcd-photo.png')
+  const storedSvgPath = path.join(homeDir, BOT_ATTACHMENTS_DIR_NAME, '0002-ef01-diagram.svg')
+  const storedHtmlPath = path.join(homeDir, BOT_ATTACHMENTS_DIR_NAME, '0003-ef02-page.html')
+  const attachments: BotAttachmentRecord[] = [
+    {
+      id: 'att-png',
+      botId: 'helper',
+      messageId: 10,
+      knowledgeId: null,
+      storedName: '0001-abcd-photo.png',
+      storedPath: storedPngPath,
+      originalPath: '/Users/alice/Desktop/photo.png',
+      originalName: 'photo.png',
+      mimeType: 'image/png',
+      sizeBytes: 68,
+      kind: 'image',
+      extractionStatus: 'done',
+      extractionError: null,
+      extractedText: '',
+      imageDescription: 'A test PNG image',
+      hasImageDescription: true,
+      createdAt: 1_700_000_002_000,
+    },
+    {
+      id: 'att-svg',
+      botId: 'helper',
+      messageId: 10,
+      knowledgeId: null,
+      storedName: '0002-ef01-diagram.svg',
+      storedPath: storedSvgPath,
+      originalPath: '/Users/alice/Desktop/diagram.svg',
+      originalName: 'diagram.svg',
+      mimeType: 'image/svg+xml',
+      sizeBytes: 42,
+      kind: 'text',
+      extractionStatus: 'done',
+      extractionError: null,
+      extractedText: '<svg/>',
+      imageDescription: '',
+      hasExtractedText: true,
+      createdAt: 1_700_000_003_000,
+    },
+    {
+      id: 'att-html',
+      botId: 'helper',
+      messageId: 10,
+      knowledgeId: null,
+      storedName: '0003-ef02-page.html',
+      storedPath: storedHtmlPath,
+      originalPath: '/Users/alice/Desktop/page.html',
+      originalName: 'page.html',
+      mimeType: 'text/html',
+      sizeBytes: 36,
+      kind: 'document',
+      extractionStatus: 'done',
+      extractionError: null,
+      extractedText: 'hello',
+      imageDescription: '',
+      hasExtractedText: true,
+      createdAt: 1_700_000_004_000,
+    },
+  ]
+
+  const knowledge: BotKnowledgeItem[] = [
+    {
+      id: 1,
+      botId: 'helper',
+      kind: 'rule',
+      name: null,
+      description: null,
+      content: 'Always answer concisely.',
+      sourceMessageId: 10,
+      createdAt: 1_700_000_005_000,
+      updatedAt: 1_700_000_005_000,
+      lastUsedAt: null,
+    },
+  ]
+
+  const pins: BotMessagePin[] = [
+    {
+      messageId: 10,
+      botId: 'helper',
+      role: 'assistant',
+      kind: 'text',
+      at: 1_700_000_001_000,
+      pinnedAt: 1_700_000_006_000,
+      pinnedBy: { kind: 'user' },
+      excerpt: 'Important answer',
+    },
+  ]
+
+  const detail: BotDetail = {
+    bot: summary,
+    transcript: {
+      ...EMPTY_TRANSCRIPT,
+      items: [
+        {
+          kind: 'user',
+          id: '9',
+          text: 'Check this photo',
+          at: 1_700_000_000_500,
+          attachments: [
+            {
+              attachmentId: 'att-png',
+              name: 'photo.png',
+              path: storedPngPath,
+              mimeType: 'image/png',
+              sizeBytes: 68,
+              attachmentKind: 'image',
+              detail: `photo.png (68 B)\nOriginal: /Users/alice/Desktop/photo.png\nStored: ${storedPngPath}`,
+            },
+          ],
+        },
+        { kind: 'assistant', id: '10', text: 'Important answer', thinking: '', streaming: false, at: 1_700_000_001_000 },
+      ],
+    },
+    model: SAMPLE_MODEL,
+    reasoningEffort: 'medium',
+    models: [SAMPLE_MODEL],
+    attachments,
+    knowledge,
+    pins,
+  }
+
+  const bots: BotsApi = {
+    list: vi.fn(async () => ({
+      bots: [summary],
+      defaultModel: SAMPLE_MODEL,
+      defaultReasoningEffort: 'medium' as const,
+      models: [SAMPLE_MODEL],
+      degraded: {
+        reason: 'corrupt' as const,
+        message: 'Quarantined /Users/alice/opengit/bots.sqlite',
+        quarantinePath: '/Users/alice/opengit/bots.sqlite.corrupt',
+      },
+    })),
+    create: vi.fn(async (input) => makeBotSummary({ id: 'new-bot', name: input.name, profile: input.profile, homeDir })),
+    update: vi.fn(async (_botId, patch) =>
+      makeBotSummary({
+        homeDir,
+        name: patch.name ?? summary.name,
+        profile: patch.profile ?? summary.profile,
+        settings: { ...summary.settings, ...(patch.settings ?? {}) },
+      }),
+    ),
+    setPinned: vi.fn(async (_botId, pinned) => makeBotSummary({ homeDir, pinned })),
+    delete: vi.fn(async () => undefined),
+    open: vi.fn(async () => detail),
+    prompt: vi.fn(async () => undefined),
+    steerQueued: vi.fn(async () => undefined),
+    removeQueued: vi.fn(async () => undefined),
+    abort: vi.fn(async () => undefined),
+    compact: vi.fn(async () => ({ summary: 'Compacted', tokensBefore: 1000, estimatedTokensAfter: 200 })),
+    setModel: vi.fn(async () => detail),
+    setReasoningEffort: vi.fn(async () => detail),
+    answer: vi.fn(async () => undefined),
+    markRead: vi.fn(async () => undefined),
+    listAttachments: vi.fn(async () => ({ attachments, totalSizeBytes: 146 })),
+    getAttachment: vi.fn(async (_botId, id) => attachments.find((a) => a.id === id) ?? null),
+    deleteAttachment: vi.fn(async () => true),
+    listKnowledge: vi.fn(async () => knowledge),
+    saveSkill: vi.fn(async (_botId, input) => ({
+      id: input.id ?? 2,
+      botId: 'helper',
+      kind: 'skill' as const,
+      name: input.name,
+      description: input.description,
+      content: input.content,
+      sourceMessageId: null,
+      createdAt: 1_700_000_007_000,
+      updatedAt: 1_700_000_007_000,
+      lastUsedAt: null,
+    })),
+    deleteKnowledge: vi.fn(async () => true),
+    listRules: vi.fn(async () => []),
+    deleteRule: vi.fn(async () => true),
+    listPinnedMessages: vi.fn(async () => pins),
+    setMessagePinned: vi.fn(async () => pins),
+    searchMessages: vi.fn(async () => [
+      { id: 10, role: 'assistant' as const, kind: 'text' as const, at: 1_700_000_001_000, excerpt: 'Important answer', rank: -1 },
+    ]),
+    getAiExchange: vi.fn(async () => null),
+    listAiExchanges: vi.fn(async () => []),
+  }
+
+  const mcp: Pick<McpApi, 'list'> = {
+    list: vi.fn(async () => ({
+      servers: [
+        {
+          name: 'docs',
+          transport: 'stdio' as const,
+          enabled: true,
+          defaultForNewBots: true,
+          usesOAuth: false,
+          config: {
+            command: '/usr/local/bin/secret-mcp',
+            args: ['--token', 'super-secret-arg'],
+            env: { API_KEY: 'super-secret-env' },
+            description: 'Internal docs server',
+          },
+          status: { state: 'connected' as const, toolCount: 3, tools: [] },
+        },
+      ],
+      errors: [],
+      cliAvailable: true,
+    })),
+  }
+
+  return { bots, mcp, storedPngPath, storedSvgPath, storedHtmlPath, attachments, detail }
+}
+
+async function setupServer(opts: {
+  now?: () => number
+  rateLimit?: Parameters<typeof createRemoteWebServer>[0]['rateLimit']
+  sessionTtlMs?: number
+  sessionRenewalIntervalMs?: number
+  sseHeartbeatMs?: number
+  enableOnStart?: boolean
+} = {}) {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'opengit-remote-web-unit-'))
+  const dataDir = path.join(root, 'profile')
+  const botHomeDir = path.join(dataDir, 'bots', 'helper')
+  const webDistDir = path.join(root, 'web-dist')
+  await fs.mkdir(path.join(botHomeDir, BOT_ATTACHMENTS_DIR_NAME), { recursive: true })
+  await fs.mkdir(path.join(webDistDir, 'assets'), { recursive: true })
+  await fs.writeFile(path.join(webDistDir, 'index.html'), '<!doctype html><html><body>SPA</body></html>', 'utf8')
+  await fs.writeFile(path.join(webDistDir, 'assets', 'app-123.js'), 'console.log("ok")', 'utf8')
+
+  const mocks = makeMockBots(botHomeDir)
+  // Write real files in the bot's attachment directory
+  await fs.writeFile(mocks.storedPngPath, Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex'))
+  await fs.writeFile(mocks.storedSvgPath, '<svg><script>alert(1)</script></svg>', 'utf8')
+  await fs.writeFile(mocks.storedHtmlPath, '<html><script>alert(1)</script></html>', 'utf8')
+
+  const eventBus = createEventBus({ validatePayloads: false })
+  const server = createRemoteWebServer({
+    dataDir: () => dataDir,
+    bots: mocks.bots,
+    getBotHomeDir: (id) => (id === 'helper' ? botHomeDir : null),
+    mcp: mocks.mcp,
+    eventBus,
+    getProfileName: () => 'Work',
+    getTheme: () => 'dark',
+    webDistDir,
+    initialSettings: { enabled: opts.enableOnStart ?? true, port: 0 },
+    allowEphemeralPort: true,
+    now: opts.now,
+    rateLimit: opts.rateLimit,
+    sessionTtlMs: opts.sessionTtlMs,
+    sessionRenewalIntervalMs: opts.sessionRenewalIntervalMs,
+    sseHeartbeatMs: opts.sseHeartbeatMs,
+  })
+
+  cleanups.push(async () => {
+    await server.close()
+    eventBus.dispose()
+    await fs.rm(root, { recursive: true, force: true })
+  })
+
+  const status = await server.start()
+  return { root, dataDir, botHomeDir, webDistDir, server, status, eventBus, ...mocks }
+}
+
+function extractCookieValue(setCookies: string[], name: string): string | null {
+  for (const raw of setCookies) {
+    const first = raw.split(';')[0] ?? ''
+    const idx = first.indexOf('=')
+    if (idx > 0 && first.slice(0, idx).trim() === name) {
+      return first.slice(idx + 1).trim()
+    }
+  }
+  return null
+}
+
+function getSetCookies(res: Response): string[] {
+  const hdrs = res.headers as Headers & { getSetCookie?: () => string[] }
+  if (typeof hdrs.getSetCookie === 'function') return hdrs.getSetCookie()
+  const single = res.headers.get('set-cookie')
+  return single ? [single] : []
+}
+
+async function loginClient(baseUrl: string, apiKey: string, extraHeaders: Record<string, string> = {}) {
+  const res = await fetch(`${baseUrl}/api/auth/login`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Origin: extraHeaders['X-Forwarded-Proto'] === 'https'
+        ? `https://${extraHeaders['X-Forwarded-Host'] ?? new URL(baseUrl).host}`
+        : new URL(baseUrl).origin,
+      ...extraHeaders,
+    },
+    body: JSON.stringify({ apiKey }),
+  })
+  const setCookies = getSetCookies(res)
+  const isHttps = extraHeaders['X-Forwarded-Proto'] === 'https'
+  const cookieName = isHttps ? REMOTE_WEB_HOST_COOKIE_NAME : REMOTE_WEB_COOKIE_NAME
+  const token = extractCookieValue(setCookies, cookieName)
+  return { res, setCookies, cookieHeader: token ? `${cookieName}=${token}` : '' }
+}
+
+describe('RemoteWebServer: auth, sessions, hardening, API, DTOs, uploads, SSE, and lifecycle', () => {
+  test('generates scrypt-hashed 256-bit API key stored at 0600, redacts in logs, and verifies constant-time', async () => {
+    const { dataDir, server, status } = await setupServer()
+    expect(status.running).toBe(true)
+    expect(status.host).toBe(REMOTE_WEB_HOST)
+    expect(status.hasApiKey).toBe(false)
+    expect(status.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/)
+
+    // Unconfigured key login fails cleanly
+    const noKeyLogin = await loginClient(status.url!, 'ogk_not-configured-yet-1234567890abcdef')
+    expect(noKeyLogin.res.status).toBe(401)
+
+    const generated = await server.api.generateApiKey()
+    expect(generated.apiKey.startsWith('ogk_')).toBe(true)
+    expect(generated.apiKey.length).toBeGreaterThanOrEqual(40)
+    expect(generated.status.hasApiKey).toBe(true)
+    expect(redact(`leaked ${generated.apiKey} here`)).toBe('leaked [redacted] here')
+
+    // Store file has 0600 permissions and never contains plaintext key
+    const storePath = path.join(dataDir, 'remote-access.json')
+    const rawFile = await fs.readFile(storePath, 'utf8')
+    expect(rawFile).not.toContain(generated.apiKey)
+    const parsed = JSON.parse(rawFile) as { apiKey: { salt: string; hash: string }; sessions: unknown[] }
+    expect(parsed.apiKey.salt.length).toBeGreaterThan(10)
+    expect(parsed.apiKey.hash.length).toBeGreaterThan(40)
+    if (process.platform !== 'win32') {
+      const stat = await fs.stat(storePath)
+      expect(stat.mode & 0o777).toBe(0o600)
+    }
+
+    // Wrong key rejected, right key accepted
+    const wrong = await loginClient(status.url!, 'ogk_wrong_key_00000000000000000000000000')
+    expect(wrong.res.status).toBe(401)
+
+    const right = await loginClient(status.url!, generated.apiKey)
+    expect(right.res.status).toBe(200)
+    expect(right.cookieHeader).toContain(`${REMOTE_WEB_COOKIE_NAME}=`)
+
+    // Raw session token must not be stored on disk (only SHA-256 hash)
+    const rawToken = right.cookieHeader.split('=')[1]!
+    const afterLoginFile = await fs.readFile(storePath, 'utf8')
+    expect(afterLoginFile).not.toContain(rawToken)
+  })
+
+  test('sets hardened cookie attributes including __Host- + Secure over HTTPS proxy and rejects non-__Host- on HTTPS', async () => {
+    const { server, status } = await setupServer()
+    const { apiKey } = await server.api.generateApiKey()
+
+    // Loopback HTTP cookie
+    const httpLogin = await loginClient(status.url!, apiKey)
+    expect(httpLogin.res.status).toBe(200)
+    const httpCookie = httpLogin.setCookies[0] ?? ''
+    expect(httpCookie).toContain(`${REMOTE_WEB_COOKIE_NAME}=`)
+    expect(httpCookie).toContain('HttpOnly')
+    expect(httpCookie).toContain('SameSite=Lax')
+    expect(httpCookie).toContain('Path=/')
+    expect(httpCookie).not.toMatch(/\bDomain=/i)
+
+    // HTTPS forwarded cookie
+    const httpsLogin = await loginClient(status.url!, apiKey, {
+      'X-Forwarded-Proto': 'https',
+      'X-Forwarded-Host': 'bots.example.com',
+    })
+    expect(httpsLogin.res.status).toBe(200)
+    const httpsCookie = httpsLogin.setCookies[0] ?? ''
+    expect(httpsCookie).toContain(`${REMOTE_WEB_HOST_COOKIE_NAME}=`)
+    expect(httpsCookie).toContain('HttpOnly')
+    expect(httpsCookie).toContain('Secure')
+    expect(httpsCookie).toContain('SameSite=Lax')
+    expect(httpsCookie).toContain('Path=/')
+    expect(httpsCookie).not.toMatch(/\bDomain=/i)
+
+    // Over HTTPS, plain HTTP cookie must be rejected (prevents cookie tossing)
+    const tossed = await fetch(`${status.url}/api/bots`, {
+      headers: {
+        Cookie: httpLogin.cookieHeader,
+        'X-Forwarded-Proto': 'https',
+        'X-Forwarded-Host': 'bots.example.com',
+      },
+    })
+    expect(tossed.status).toBe(401)
+
+    // Valid __Host- cookie works over HTTPS
+    const validHttps = await fetch(`${status.url}/api/bots`, {
+      headers: {
+        Cookie: httpsLogin.cookieHeader,
+        'X-Forwarded-Proto': 'https',
+        'X-Forwarded-Host': 'bots.example.com',
+      },
+    })
+    expect(validHttps.status).toBe(200)
+  })
+
+  test('enforces per-IP and global login rate limiting with Retry-After and resets on success', async () => {
+    let clock = 1_700_000_000_000
+    const { server, status } = await setupServer({
+      now: () => clock,
+      rateLimit: {
+        windowMs: 60_000,
+        maxIpFailures: 3,
+        baseLockoutMs: 10_000,
+        maxLockoutMs: 60_000,
+        maxGlobalFailures: 5,
+      },
+    })
+    const { apiKey } = await server.api.generateApiKey()
+
+    const failFrom = (ip: string) =>
+      loginClient(status.url!, 'ogk_bad_key_00000000000000000000000000000', { 'CF-Connecting-IP': ip })
+
+    expect((await failFrom('203.0.113.10')).res.status).toBe(401)
+    expect((await failFrom('203.0.113.10')).res.status).toBe(401)
+    // 3rd failure locks out IP 1
+    const third = await failFrom('203.0.113.10')
+    expect(third.res.status).toBe(429)
+    expect(Number(third.res.headers.get('retry-after'))).toBeGreaterThanOrEqual(1)
+
+    // Even valid key is blocked for locked IP 1 until lockout expires
+    const blockedValid = await loginClient(status.url!, apiKey, { 'CF-Connecting-IP': '203.0.113.10' })
+    expect(blockedValid.res.status).toBe(429)
+
+    // Different IP is still allowed until global cap
+    const otherIpValid = await loginClient(status.url!, apiKey, { 'CF-Connecting-IP': '203.0.113.20' })
+    expect(otherIpValid.res.status).toBe(200)
+
+    // Trigger global cap with 2 more failures from another IP (3 + 2 = 5)
+    expect((await failFrom('203.0.113.30')).res.status).toBe(401)
+    expect((await failFrom('203.0.113.30')).res.status).toBe(401)
+    const globalCapped = await loginClient(status.url!, apiKey, { 'CF-Connecting-IP': '203.0.113.40' })
+    expect(globalCapped.res.status).toBe(429)
+
+    // Advance past window & lockout -> IP 1 succeeds again
+    clock += 65_000
+    const recovered = await loginClient(status.url!, apiKey, { 'CF-Connecting-IP': '203.0.113.10' })
+    expect(recovered.res.status).toBe(200)
+  })
+
+  test('supports 30-day sliding expiry, restart persistence, logout, key rotation/revocation, and signOutAll', async () => {
+    let clock = 1_700_000_000_000
+    const TTL = 30 * 24 * 60 * 60 * 1000
+    const { dataDir, bots, webDistDir, server, status } = await setupServer({
+      now: () => clock,
+      sessionTtlMs: TTL,
+      sessionRenewalIntervalMs: 1_000,
+    })
+    const { apiKey } = await server.api.generateApiKey()
+    const { cookieHeader } = await loginClient(status.url!, apiKey)
+
+    // Advance 10 days -> sliding renewal extends expiresAt
+    clock += 10 * 24 * 60 * 60 * 1000
+    const sessionRes = await fetch(`${status.url}/api/session`, { headers: { Cookie: cookieHeader } })
+    const sessionJson = (await sessionRes.json()) as { authenticated: boolean; session: { expiresAt: number } }
+    expect(sessionJson.authenticated).toBe(true)
+    expect(sessionJson.session.expiresAt).toBe(clock + TTL)
+    expect(getSetCookies(sessionRes).length).toBeGreaterThan(0)
+
+    // Close and start a brand-new server on the same dataDir -> session persists across restart
+    await server.close()
+    const restarted: RemoteWebServerHandle = createRemoteWebServer({
+      dataDir: () => dataDir,
+      bots,
+      webDistDir,
+      initialSettings: { enabled: true, port: 0 },
+      allowEphemeralPort: true,
+      now: () => clock,
+      sessionTtlMs: TTL,
+      sessionRenewalIntervalMs: 1_000,
+    })
+    cleanups.push(() => restarted.close())
+    const restartedStatus = await restarted.start()
+    expect(restartedStatus.activeSessionCount).toBe(1)
+
+    const afterRestart = await fetch(`${restartedStatus.url}/api/bots`, { headers: { Cookie: cookieHeader } })
+    expect(afterRestart.status).toBe(200)
+
+    // Advance past 30-day TTL -> expired
+    clock += TTL + 1000
+    const expiredRes = await fetch(`${restartedStatus.url}/api/bots`, { headers: { Cookie: cookieHeader } })
+    expect(expiredRes.status).toBe(401)
+
+    // Login twice, test logout of one and signOutAll / key rotation / key revocation
+    const s1 = await loginClient(restartedStatus.url!, apiKey)
+    const s2 = await loginClient(restartedStatus.url!, apiKey)
+    expect((await restarted.api.status()).activeSessionCount).toBe(2)
+
+    // Logout s1 only
+    const logoutRes = await fetch(`${restartedStatus.url}/api/auth/logout`, {
+      method: 'POST',
+      headers: { Cookie: s1.cookieHeader, [REMOTE_WEB_CSRF_HEADER]: '1', Origin: restartedStatus.url! },
+    })
+    expect(logoutRes.status).toBe(200)
+    expect((await fetch(`${restartedStatus.url}/api/bots`, { headers: { Cookie: s1.cookieHeader } })).status).toBe(401)
+    expect((await fetch(`${restartedStatus.url}/api/bots`, { headers: { Cookie: s2.cookieHeader } })).status).toBe(200)
+
+    // Sign out all kills s2 but keeps API key valid
+    await restarted.api.signOutAll()
+    expect((await fetch(`${restartedStatus.url}/api/bots`, { headers: { Cookie: s2.cookieHeader } })).status).toBe(401)
+    const s3 = await loginClient(restartedStatus.url!, apiKey)
+    expect(s3.res.status).toBe(200)
+
+    // Key rotation invalidates s3 and old key
+    const rotated = await restarted.api.generateApiKey()
+    expect((await fetch(`${restartedStatus.url}/api/bots`, { headers: { Cookie: s3.cookieHeader } })).status).toBe(401)
+    expect((await loginClient(restartedStatus.url!, apiKey)).res.status).toBe(401)
+    const s4 = await loginClient(restartedStatus.url!, rotated.apiKey)
+    expect(s4.res.status).toBe(200)
+
+    // Key revocation invalidates s4 and rotated key
+    await restarted.api.revokeApiKey()
+    expect((await fetch(`${restartedStatus.url}/api/bots`, { headers: { Cookie: s4.cookieHeader } })).status).toBe(401)
+    expect((await loginClient(restartedStatus.url!, rotated.apiKey)).res.status).toBe(401)
+  })
+
+  test('enforces CSRF protection, zero CORS headers, strict security headers, body limits, and auth gate', async () => {
+    const { server, status } = await setupServer()
+    const { apiKey } = await server.api.generateApiKey()
+    const { cookieHeader } = await loginClient(status.url!, apiKey)
+
+    // Security headers on HTML and API
+    const htmlRes = await fetch(`${status.url}/`)
+    expect(htmlRes.status).toBe(200)
+    expect(htmlRes.headers.get('content-security-policy')).toContain("default-src 'self'")
+    expect(htmlRes.headers.get('content-security-policy')).toContain("frame-ancestors 'none'")
+    expect(htmlRes.headers.get('x-content-type-options')).toBe('nosniff')
+    expect(htmlRes.headers.get('referrer-policy')).toBe('no-referrer')
+    expect(htmlRes.headers.get('x-frame-options')).toBe('DENY')
+    expect(htmlRes.headers.get('permissions-policy')).toContain('camera=()')
+    expect(htmlRes.headers.get('access-control-allow-origin')).toBeNull()
+    expect(htmlRes.headers.get('cache-control')).toContain('no-cache')
+
+    // Hashed asset gets immutable cache
+    const assetRes = await fetch(`${status.url}/assets/app-123.js`)
+    expect(assetRes.status).toBe(200)
+    expect(assetRes.headers.get('cache-control')).toContain('immutable')
+
+    // SPA fallback on /b/helper, never on /api/unknown
+    const spaRes = await fetch(`${status.url}/b/helper`)
+    expect(spaRes.status).toBe(200)
+    expect(await spaRes.text()).toContain('SPA')
+
+    const api404 = await fetch(`${status.url}/api/does-not-exist`, { headers: { Cookie: cookieHeader } })
+    expect(api404.status).toBe(404)
+    expect(api404.headers.get('cache-control')).toBe('no-store')
+    expect(api404.headers.get('content-type')).toContain('application/json')
+
+    // Unauthenticated API endpoints return 401
+    for (const ep of ['/api/bots', '/api/bots/helper', '/api/events', '/api/bots/helper/attachments']) {
+      const res = await fetch(`${status.url}${ep}`)
+      expect(res.status).toBe(401)
+    }
+
+    // OPTIONS rejected with no CORS headers
+    const optRes = await fetch(`${status.url}/api/bots`, { method: 'OPTIONS' })
+    expect(optRes.status).toBe(405)
+    expect(optRes.headers.get('access-control-allow-origin')).toBeNull()
+
+    // Cross-origin Origin rejected
+    const badOrigin = await fetch(`${status.url}/api/bots/helper/read`, {
+      method: 'POST',
+      headers: { Cookie: cookieHeader, Origin: 'https://evil.example', [REMOTE_WEB_CSRF_HEADER]: '1' },
+    })
+    expect(badOrigin.status).toBe(403)
+
+    // Cross-site Sec-Fetch-Site rejected
+    const badFetchSite = await fetch(`${status.url}/api/bots/helper/read`, {
+      method: 'POST',
+      headers: { Cookie: cookieHeader, 'Sec-Fetch-Site': 'cross-site', [REMOTE_WEB_CSRF_HEADER]: '1' },
+    })
+    expect(badFetchSite.status).toBe(403)
+
+    // Simple form POST without JSON or custom header rejected
+    const formCsrf = await fetch(`${status.url}/api/bots/helper/read`, {
+      method: 'POST',
+      headers: { Cookie: cookieHeader, 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: 'a=1',
+    })
+    expect(formCsrf.status).toBe(403)
+
+    // Malformed JSON -> 400
+    const badJson = await fetch(`${status.url}/api/bots`, {
+      method: 'POST',
+      headers: { Cookie: cookieHeader, 'Content-Type': 'application/json', Origin: status.url! },
+      body: '{invalid',
+    })
+    expect(badJson.status).toBe(400)
+
+    // Oversized login body -> 413
+    const hugeLogin = await fetch(`${status.url}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: status.url! },
+      body: JSON.stringify({ apiKey: 'x'.repeat(10_000) }),
+    })
+    expect(hugeLogin.status).toBe(413)
+
+    // Static path traversal rejected (sent raw via http.request to bypass client-side URL normalization)
+    const traversalStatus = await new Promise<number>((resolve, reject) => {
+      const target = new URL(status.url!)
+      const req = http.request(
+        { host: target.hostname, port: Number(target.port), path: '/%2e%2e/profile/remote-access.json', method: 'GET' },
+        (res) => {
+          res.resume()
+          resolve(res.statusCode ?? 0)
+        },
+      )
+      req.on('error', reject)
+      req.end()
+    })
+    expect(traversalStatus).toBe(403)
+  })
+
+  test('maps all Bots REST routes cleanly and strips all local paths and secrets from DTOs and errors', async () => {
+    const { server, status, bots } = await setupServer()
+    const { apiKey } = await server.api.generateApiKey()
+    const { cookieHeader } = await loginClient(status.url!, apiKey)
+
+    const headers = {
+      Cookie: cookieHeader,
+      'Content-Type': 'application/json',
+      [REMOTE_WEB_CSRF_HEADER]: '1',
+      Origin: status.url!,
+    }
+
+    // List bots + MCP summaries (no homeDir, no quarantinePath, no MCP secrets)
+    const listRes = await fetch(`${status.url}/api/bots`, { headers: { Cookie: cookieHeader } })
+    expect(listRes.status).toBe(200)
+    const listText = await listRes.text()
+    expect(listText).not.toContain('homeDir')
+    expect(listText).not.toContain('quarantinePath')
+    expect(listText).not.toContain('/Users/alice')
+    expect(listText).not.toContain('super-secret')
+    const listJson = JSON.parse(listText) as { bots: Array<{ hasSession: boolean }>; mcpServers: Array<{ name: string }> }
+    expect(listJson.bots[0]?.hasSession).toBe(true)
+    expect(listJson.mcpServers[0]?.name).toBe('docs')
+
+    // Open bot detail (no storedPath, no originalPath, no homeDir)
+    const detailRes = await fetch(`${status.url}/api/bots/helper`, { headers: { Cookie: cookieHeader } })
+    expect(detailRes.status).toBe(200)
+    const detailText = await detailRes.text()
+    expect(detailText).not.toContain('storedPath')
+    expect(detailText).not.toContain('originalPath')
+    expect(detailText).not.toContain('homeDir')
+    expect(detailText).not.toContain('/Users/alice')
+    expect(detailText).toContain('/api/bots/helper/attachments/att-png/content')
+
+    // Create, update, pin, read, prompt, abort, compact, model, reasoning, settings, answer, queued steer/remove, delete
+    expect((await fetch(`${status.url}/api/bots`, { method: 'POST', headers, body: JSON.stringify({ name: 'New', profile: 'Hi' }) })).status).toBe(201)
+    expect((await fetch(`${status.url}/api/bots/helper`, { method: 'PATCH', headers, body: JSON.stringify({ name: 'Helper 2' }) })).status).toBe(200)
+    expect((await fetch(`${status.url}/api/bots/helper/pin`, { method: 'POST', headers, body: JSON.stringify({ pinned: true }) })).status).toBe(200)
+    expect((await fetch(`${status.url}/api/bots/helper/read`, { method: 'POST', headers })).status).toBe(200)
+    expect((await fetch(`${status.url}/api/bots/helper/prompt`, { method: 'POST', headers, body: JSON.stringify({ text: 'Hello' }) })).status).toBe(200)
+    expect((await fetch(`${status.url}/api/bots/helper/abort`, { method: 'POST', headers })).status).toBe(200)
+    expect((await fetch(`${status.url}/api/bots/helper/compact`, { method: 'POST', headers, body: JSON.stringify({ customInstructions: 'Keep facts' }) })).status).toBe(200)
+    expect((await fetch(`${status.url}/api/bots/helper/model`, { method: 'POST', headers, body: JSON.stringify({ model: { provider: 'openai', id: 'gpt-4o' } }) })).status).toBe(200)
+    expect((await fetch(`${status.url}/api/bots/helper/reasoning`, { method: 'POST', headers, body: JSON.stringify({ effort: 'high' }) })).status).toBe(200)
+    expect((await fetch(`${status.url}/api/bots/helper/settings`, { method: 'PATCH', headers, body: JSON.stringify({ showThinkingAndTools: true }) })).status).toBe(200)
+    expect((await fetch(`${status.url}/api/bots/helper/answer`, { method: 'POST', headers, body: JSON.stringify({ requestId: 'req-1', answer: 'once' }) })).status).toBe(200)
+    expect((await fetch(`${status.url}/api/bots/helper/queued/q-1/steer`, { method: 'POST', headers })).status).toBe(200)
+    expect((await fetch(`${status.url}/api/bots/helper/queued/q-1`, { method: 'DELETE', headers })).status).toBe(200)
+    expect((await fetch(`${status.url}/api/bots/helper/attachments`, { headers: { Cookie: cookieHeader } })).status).toBe(200)
+    expect((await fetch(`${status.url}/api/bots/helper/attachments/att-png`, { headers: { Cookie: cookieHeader } })).status).toBe(200)
+    expect((await fetch(`${status.url}/api/bots/helper/attachments/att-png`, { method: 'DELETE', headers })).status).toBe(200)
+    expect((await fetch(`${status.url}/api/bots/helper/knowledge?kind=rule&query=concise`, { headers: { Cookie: cookieHeader } })).status).toBe(200)
+    expect((await fetch(`${status.url}/api/bots/helper/knowledge/skills`, { method: 'POST', headers, body: JSON.stringify({ name: 'deploy', description: 'Deploy steps', content: '1. Build' }) })).status).toBe(200)
+    expect((await fetch(`${status.url}/api/bots/helper/knowledge/1`, { method: 'DELETE', headers })).status).toBe(200)
+    expect((await fetch(`${status.url}/api/bots/helper/pins`, { headers: { Cookie: cookieHeader } })).status).toBe(200)
+    expect((await fetch(`${status.url}/api/bots/helper/pins`, { method: 'POST', headers, body: JSON.stringify({ messageId: 10, pinned: true }) })).status).toBe(200)
+    expect((await fetch(`${status.url}/api/bots/helper/messages/search?q=Important`, { headers: { Cookie: cookieHeader } })).status).toBe(200)
+    expect((await fetch(`${status.url}/api/bots/helper`, { method: 'DELETE', headers })).status).toBe(200)
+
+    expect(bots.create).toHaveBeenCalledTimes(1)
+    expect(bots.update).toHaveBeenCalledTimes(2)
+    expect(bots.setPinned).toHaveBeenCalledWith('helper', true)
+    expect(bots.prompt).toHaveBeenCalledWith('helper', 'Hello', {})
+    expect(bots.answer).toHaveBeenCalledWith('req-1', 'once')
+    expect(bots.steerQueued).toHaveBeenCalledWith('helper', 'q-1')
+    expect(bots.removeQueued).toHaveBeenCalledWith('helper', 'q-1')
+    expect(bots.setMessagePinned).toHaveBeenCalledWith('helper', 10, true)
+    expect(bots.searchMessages).toHaveBeenCalledWith('helper', { query: 'Important' })
+
+    // Error sanitization strips stack traces & local paths
+    const sanitized = sanitizeErrorForWeb(new Error('ENOENT: /Users/alice/secret/file.txt\n    at internal.ts:42:10'))
+    expect(sanitized).not.toContain('/Users/alice')
+    expect(sanitized).not.toContain('at internal.ts')
+  })
+
+  test('handles attachment uploads with failure cleanup and hardened MIME/Content-Disposition downloads', async () => {
+    const { dataDir, server, status, bots } = await setupServer()
+    const { apiKey } = await server.api.generateApiKey()
+    const { cookieHeader } = await loginClient(status.url!, apiKey)
+
+    // 1. Safe inline PNG vs forced download
+    const pngInline = await fetch(`${status.url}/api/bots/helper/attachments/att-png/content`, {
+      headers: { Cookie: cookieHeader },
+    })
+    expect(pngInline.status).toBe(200)
+    expect(pngInline.headers.get('content-type')).toBe('image/png')
+    expect(pngInline.headers.get('content-disposition')).toContain('inline')
+    expect(pngInline.headers.get('content-security-policy')).toBe('sandbox')
+
+    const pngDownload = await fetch(`${status.url}/api/bots/helper/attachments/att-png/content?download=1`, {
+      headers: { Cookie: cookieHeader },
+    })
+    expect(pngDownload.status).toBe(200)
+    expect(pngDownload.headers.get('content-disposition')).toContain('attachment')
+
+    // 2. Dangerous SVG and HTML are NEVER served inline and forced to octet-stream + attachment + sandbox
+    for (const id of ['att-svg', 'att-html']) {
+      const res = await fetch(`${status.url}/api/bots/helper/attachments/${id}/content`, {
+        headers: { Cookie: cookieHeader },
+      })
+      expect(res.status).toBe(200)
+      expect(res.headers.get('content-type')).toBe('application/octet-stream')
+      expect(res.headers.get('content-disposition')).toContain('attachment')
+      expect(res.headers.get('content-security-policy')).toBe('sandbox')
+    }
+
+    // 3. Upload staging & cleanup on prompt failure
+    const uploadRes = await fetch(`${status.url}/api/bots/helper/attachments/upload`, {
+      method: 'POST',
+      headers: {
+        Cookie: cookieHeader,
+        [REMOTE_WEB_CSRF_HEADER]: '1',
+        Origin: status.url!,
+        'X-Filename': encodeURIComponent('../evil/../notes.txt'),
+        'Content-Type': 'text/plain',
+      },
+      body: 'hello remote upload',
+    })
+    expect(uploadRes.status).toBe(201)
+    const uploaded = (await uploadRes.json()) as { uploadId: string; name: string }
+    expect(uploaded.name).toBe('notes.txt')
+    const stagedDir = path.join(dataDir, '.remote-web-staging', uploaded.uploadId)
+    expect(existsSync(stagedDir)).toBe(true)
+
+    // Force bots.prompt to fail and confirm staged upload is cleaned up anyway
+    vi.mocked(bots.prompt).mockRejectedValueOnce(new Error('Prompt failed'))
+    const promptFail = await fetch(`${status.url}/api/bots/helper/prompt`, {
+      method: 'POST',
+      headers: {
+        Cookie: cookieHeader,
+        'Content-Type': 'application/json',
+        Origin: status.url!,
+      },
+      body: JSON.stringify({ text: 'with file', uploadIds: [uploaded.uploadId] }),
+    })
+    expect(promptFail.status).toBe(500)
+    expect(existsSync(stagedDir)).toBe(false)
+  })
+
+  test('streams sanitized SSE events and closes SSE connections on signOutAll', async () => {
+    const { server, status, eventBus, botHomeDir } = await setupServer({ sseHeartbeatMs: 500 })
+    const { apiKey } = await server.api.generateApiKey()
+    const { cookieHeader } = await loginClient(status.url!, apiKey)
+
+    const controller = new AbortController()
+    const sseRes = await fetch(`${status.url}/api/events`, {
+      headers: { Cookie: cookieHeader },
+      signal: controller.signal,
+    })
+    expect(sseRes.status).toBe(200)
+    expect(sseRes.headers.get('content-type')).toContain('text/event-stream')
+
+    const reader = sseRes.body!.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+
+    const readUntil = async (needle: string): Promise<string> => {
+      const deadline = Date.now() + 3000
+      while (Date.now() < deadline) {
+        if (buffer.includes(needle)) return buffer
+        const { value, done } = await reader.read()
+        if (done) break
+        buffer += decoder.decode(value, { stream: true })
+      }
+      return buffer
+    }
+
+    await readUntil(': connected')
+
+    eventBus.publish('bot.list', { bots: [makeBotSummary({ homeDir: botHomeDir })] })
+    const chunk = await readUntil('event: bots:list')
+    expect(chunk).toContain('event: bots:list')
+    expect(chunk).not.toContain('homeDir')
+    expect(chunk).not.toContain(botHomeDir)
+
+    // Sign out all terminates the SSE stream promptly
+    await server.api.signOutAll()
+    let closed = false
+    for (let i = 0; i < 10; i++) {
+      const { done } = await reader.read()
+      if (done) {
+        closed = true
+        break
+      }
+    }
+    expect(closed).toBe(true)
+    controller.abort()
+  })
+
+  test('surfaces clear bind error when port is already in use and shuts down cleanly', async () => {
+    const blocker = http.createServer((_req, res) => res.end('busy'))
+    await new Promise<void>((resolve) => blocker.listen(0, REMOTE_WEB_HOST, () => resolve()))
+    cleanups.push(() => new Promise<void>((resolve) => blocker.close(() => resolve())))
+    const occupiedPort = (blocker.address() as { port: number }).port
+
+    const { server } = await setupServer({ enableOnStart: false })
+    const failed = await server.applySettings({ enabled: true, port: occupiedPort })
+    expect(failed.running).toBe(false)
+    expect(failed.error).toContain(`Port ${occupiedPort} is already in use`)
+
+    const stopped = await server.applySettings({ enabled: false, port: occupiedPort })
+    expect(stopped.running).toBe(false)
+    expect(stopped.error).toBeNull()
+  })
+})

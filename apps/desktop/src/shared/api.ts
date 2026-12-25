@@ -125,6 +125,7 @@ import type {
   WorktreeEntry,
 } from './types'
 import type { RepoLink } from './links'
+import type { RemoteWebGenerateKeyResult, RemoteWebStatus } from './remoteWeb'
 import type { SessionAttachment } from './agents'
 import type { AgentHooks } from './agentStatus'
 import type {
@@ -1148,6 +1149,18 @@ export interface McpApi {
   signOut(name: string): Promise<McpSignOutResult>
 }
 
+/** Built-in loopback-only remote web server and API-key/session controls for the Bots panel. */
+export interface RemoteWebApi {
+  /** Return the current running status, bound port/URL, key status, and active session count. */
+  status(): Promise<RemoteWebStatus>
+  /** Generate (or rotate) the profile's single 256-bit API key, invalidating all active sessions. Returns the plaintext key once. */
+  generateApiKey(): Promise<RemoteWebGenerateKeyResult>
+  /** Revoke the profile's API key and invalidate all active sessions and live SSE streams. */
+  revokeApiKey(): Promise<RemoteWebStatus>
+  /** Sign out all active remote web sessions and close their SSE streams while keeping the API key. */
+  signOutAll(): Promise<RemoteWebStatus>
+}
+
 export interface OpenGitApi {
   app: AppApi
   repo: RepoApi
@@ -1166,6 +1179,7 @@ export interface OpenGitApi {
   prompts: PromptsApi
   secrets: SecretsApi
   liveServer: LiveServerApi
+  remoteWeb: RemoteWebApi
   events: EventStreamApi
   cliAgents: CliAgentsApi
   database: DatabaseApi

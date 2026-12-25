@@ -97,6 +97,7 @@ export interface EventMap {
   'secrets.changed': AppEvents['secrets:changed']
   'mcp.changed': AppEvents['mcp:changed']
   'liveServer.changed': AppEvents['liveServer:changed']
+  'remoteWeb.status': AppEvents['remoteWeb:status']
   'update.state': AppEvents['update:state']
 
   // CLI Agents & Terminal Agent Status

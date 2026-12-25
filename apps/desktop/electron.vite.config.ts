@@ -2,7 +2,7 @@ import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, realpathSync
 import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
 import { defineConfig, externalizeDepsPlugin } from 'electron-vite'
-import type { Plugin } from 'vite'
+import { build as viteBuild, type Plugin } from 'vite'
 import react from '@vitejs/plugin-react'
 import { buildIdentity } from './build/buildIdentity'
 
@@ -128,6 +128,28 @@ function runtimePackages(names: readonly string[]): Plugin {
   }
 }
 
+function remoteWebBundle(): Plugin {
+  let outDir = ''
+  return {
+    name: 'opengit:remote-web',
+    apply: 'build',
+    configResolved(config) {
+      outDir = resolve(config.root, config.build.outDir)
+    },
+    async closeBundle() {
+      const targetOutDir = join(outDir, '..', 'remote-web')
+      await viteBuild({
+        configFile: resolve(import.meta.dirname, 'vite.remote-web.config.ts'),
+        logLevel: 'warn',
+        build: {
+          outDir: targetOutDir,
+          emptyOutDir: true,
+        },
+      })
+    },
+  }
+}
+
 function alias(): { alias: Record<string, string> } {
   return {
     alias: {
@@ -163,7 +185,7 @@ export default defineConfig(() => ({
     },
   },
   renderer: {
-    plugins: [react()],
+    plugins: [react(), remoteWebBundle()],
     resolve: alias(),
   },
 }))

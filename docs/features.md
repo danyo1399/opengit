@@ -299,6 +299,25 @@ turn, inspector views, preferences toggle, restart persistence, and log clear),
 `apps/desktop/tests/bot-opengit-tools.unit.ts`, and
 `apps/desktop/tests/bot-store.unit.ts`.
 
+**Remote Access (Remote Mobile Web Interface for Bots)** (**Tested**): built-in,
+loopback-only (`127.0.0.1`, off by default, configurable port defaulting to
+`8787`) HTTP JSON + SSE server managed by **Preferences › Remote Access**
+(`AppSettings.remoteWeb`, persisted per profile), serving a dedicated
+mobile-first web bundle for the active profile's Bots panel so users can expose
+it remotely via Cloudflare Tunnel + Cloudflare Access. Supports single revocable
+256-bit per-profile API keys (shown once, scrypt-hashed with per-key salt in
+`0600` main-only `remote-access.json`), rate-limited login exchanging keys for
+opaque SHA-256-hashed sessions with 30-day sliding expiry and `HttpOnly;
+SameSite=Lax` cookies (`__Host-` + `Secure` over HTTPS / forwarded HTTPS),
+logout and **Sign out all devices**, same-origin CSRF checks with zero CORS
+headers, strict CSP and security headers, local-path stripping from all web
+DTOs, authenticated attachment upload/preview/download, full Bots panel feature
+parity (including live SSE updates, approvals, queueing, attachments,
+knowledge, and message pinning/search), and mobile-first responsive navigation
+with deep-linkable `/b/:botId` routes. Covered by
+`apps/desktop/tests/remote-web-server.unit.ts` and
+`apps/desktop/tests/remote-web.e2e.ts`.
+
 ## Agent workflows
 
 | Feature | State | Evidence and notes |

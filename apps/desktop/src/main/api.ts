@@ -31,6 +31,7 @@ import { createJiraAccountStore } from './jiraAccounts'
 import { createTrelloApi } from './trello'
 import { RepoManager } from './repos'
 import { createLiveServerApi } from './liveServer'
+import { createRemoteWebServer } from './remoteWebServer'
 import { setAgentStatusEventBus, setAgentStatusListener } from './agentStatus'
 import { createCliAgentsService } from './cliAgents'
 import { createDatabaseService } from './database/service'
@@ -151,6 +152,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     return next
   }
   const initialSettings = await loadSettings()
+  let currentTheme = initialSettings.theme
   let lastIgnoredPatternsKey = initialSettings.agents.ignoredArtifactPatterns.join('\0')
   await configureGit(initialSettings.gitPath, { broadcast: false })
   // Native surfaces such as dialogs and scrollbars follow the chosen theme.
@@ -415,6 +417,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     recheckGit: async () => configureGit((await loadSettings()).gitPath, { refreshPath: true, broadcast: true }),
     parentWindow: () => BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0] ?? null,
     onSettingsChanged: (settings: AppSettings) => {
+      currentTheme = settings.theme
       applyWindowTheme(settings.theme)
       setExtendedActivityLog(settings.extendedActivityLog)
       applyZoom(settings.zoom)
@@ -507,6 +510,18 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
   })
   botsRef = bots
 
+  const remoteWeb = createRemoteWebServer({
+    dataDir: () => activeProfileDataDir(),
+    bots: bots.api,
+    getBotHomeDir: (botId) => bots.getBotContext(botId)?.homeDir ?? null,
+    mcp: mcp.api,
+    eventBus: events,
+    getProfileName: () => activeProfile().name,
+    getTheme: () => currentTheme,
+    initialSettings: initialSettings.remoteWeb,
+    onStatusChanged: (status) => events.publish('remoteWeb.status', status),
+  })
+
   const workflows = createWorkflowsService({
     sharedDb: sharedOpengitDb,
     queues,
@@ -564,6 +579,9 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
         if (patch.bots !== undefined) {
           bots.syncBotsSettings(settings.bots)
         }
+        if (patch.remoteWeb !== undefined) {
+          await remoteWeb.applySettings(settings.remoteWeb)
+        }
         return settings
       },
     },
@@ -590,6 +608,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
     prompts,
     secrets: secrets.api,
     liveServer: liveServer.api,
+    remoteWeb: remoteWeb.api,
     events: cliAgentsService.eventsApi,
     cliAgents: cliAgentsService.cliAgentsApi,
     database: databaseService.api,
@@ -606,6 +625,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
   jobs.start()
   workflows.start()
   updaterRef.start()
+  void remoteWeb.start()
   // A token revoked while the app was closed is found out now, before a push or a pull runs into it.
   void checkStoredTokens().catch((error: unknown) => {
     log.warn('could not check the GitHub tokens', { error })
@@ -637,6 +657,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHandle
       cliAgentsService.shutdown()
       databaseService.shutdown()
       liveServer.shutdown()
+      remoteWeb.shutdown()
       chat.shutdown()
       bots.shutdown()
       mcp.shutdown()

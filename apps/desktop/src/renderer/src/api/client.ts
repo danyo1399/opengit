@@ -59,6 +59,7 @@ function createClient(bridge: OpenGitBridge): OpenGitApi {
     prompts: domain('prompts'),
     secrets: domain('secrets'),
     liveServer: domain('liveServer'),
+    remoteWeb: domain('remoteWeb'),
     events: domain('events'),
     cliAgents: domain('cliAgents'),
     database: domain('database'),
