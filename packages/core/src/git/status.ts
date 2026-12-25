@@ -31,7 +31,9 @@ export async function getStatusAt(repo: Repo, dir: string): Promise<WorkingTreeS
   const out = await repo.run(args, { allowFailure: true })
   if (out.exitCode !== 0) {
     if (
-      /not a git repository|cannot change to/i.test(out.stderr) ||
+      /not a git repository|gitfile does not point to a valid repository|cannot change to/i.test(
+        out.stderr,
+      ) ||
       !(await fs.stat(dir).catch(() => null))?.isDirectory()
     ) {
       return null
